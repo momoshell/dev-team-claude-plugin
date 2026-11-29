@@ -27,6 +27,7 @@ import { appendFile, lstat, mkdir, readFile, realpath, stat, writeFile } from 'n
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { resolveAgents } from './agents.mjs'
+import { readBaseCi } from './base-ci.mjs'
 import {
   CHECK_REASONS, FINISH_REVIEW_ROUNDS, MAX_CI_REPAIRS, ciActions, commitChanges, openPullRequest, parseStatus, pushCiRepair, rebaseBranch, runSuite, validFastChecks, validGenerated, validSuiteSlots, validTimeout, waitForRequiredChecks,
 } from './checks.mjs'
@@ -409,6 +410,11 @@ export async function runLoop(spec, deps = {}) {
         try { journalError = describe(error) } catch { journalError = { code: null, message: 'unprintable error' } }
       }
     }
+  }
+  const recordBaseCi = async (onto) => {
+    if (!ciGate || onto === currentBase || typeof onto !== 'string' || !HEX_OID.test(onto)) return
+    const observation = await readBaseCi(cwd, spec.base, onto, deps.baseCiCommand)
+    await emit('check', { check: 'base-ci', ...observation })
   }
   let reviewRound = null
   const stop = async (reason, observation) => {
@@ -1114,6 +1120,7 @@ export async function runLoop(spec, deps = {}) {
               const moved = await moveBuild(worktree.status, true)
               if (moved.halt) return moved.halt
               await emit('pre-check-base-move', { from: currentBase, onto: moved.rebased.onto, review: !isFinish && tier === 'mechanical' ? 'none' : 'full', counted: isFinish || tier !== 'mechanical' })
+              await recordBaseCi(moved.rebased.onto)
               buildBase = currentBase = moved.rebased.onto
               reviewedTree = reserveBase = recheckScope = null
               // A moved base needs a full counted review even when the lane's tree id is unchanged, so no earlier pass is reused.
@@ -1409,6 +1416,7 @@ export async function runLoop(spec, deps = {}) {
     const conflictsBeforeRebase = conflictTurns
     rebased = await resolveConflict(await rebaseOnBase())
     if (rebased.status !== 'green' || !text(rebased.head)) return stop(rebased.reason ?? 'runner-threw', rebased)
+    await recordBaseCi(rebased.onto)
 
     if (rebased.head !== committed.head) {
       if (typeof rebased.onto !== 'string' || !HEX_OID.test(rebased.onto)) return stop('runner-threw', rebased)

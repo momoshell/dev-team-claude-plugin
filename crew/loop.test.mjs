@@ -8,6 +8,7 @@ import { projectHash } from './onboard.mjs'
 import { git as repoGit, gitResult, scratchDir } from '../test/helpers.mjs'
 import { decideFinish, FinishRefusal, finishLane } from './finish.mjs'
 import { LOOP_REASONS, runLoop } from './loop.mjs'
+import { main as lanes } from './lanes.mjs'
 import { resolveAgents } from './agents.mjs'
 import { composeLanePrBody, runSuite } from './checks.mjs'
 import { stateless } from './lean-journal-order.mjs'
@@ -1355,7 +1356,10 @@ test('the loop imports only its pinned modules and only the lean bridge imports 
   const dir = fileURLToPath(new URL('.', import.meta.url))
   const source = readFileSync(join(dir, 'loop.mjs'), 'utf8')
   const specifiers = [...source.matchAll(/^(?:import|} from|export [^\n]* from)[^'\n]*'([^']+)'/gm)].map((m) => m[1]).sort()
-  assert.deepEqual(specifiers, ['./agents.mjs', './checks.mjs', './lane-core.mjs', './onboard.mjs', './proof.mjs', './protocols.mjs', 'node:async_hooks', 'node:crypto', 'node:fs/promises', 'node:path', 'node:util'])
+  assert.deepEqual(specifiers, ['./agents.mjs', './base-ci.mjs', './checks.mjs', './lane-core.mjs', './onboard.mjs', './proof.mjs', './protocols.mjs', 'node:async_hooks', 'node:crypto', 'node:fs/promises', 'node:path', 'node:util'])
+  const baseCi = readFileSync(join(dir, 'base-ci.mjs'), 'utf8')
+  const baseCiImports = [...baseCi.matchAll(/from ['"]([^'"]+)['"]/g)].map((m) => m[1]).sort()
+  assert.deepEqual(baseCiImports, ['./checks.mjs', 'node:child_process', 'node:util'])
   const laneCore = readFileSync(join(dir, 'lane-core.mjs'), 'utf8')
   const laneCoreImports = [...laneCore.matchAll(/from ['"]([^'"]+)['"]/g)].map((m) => m[1])
   assert.ok(laneCoreImports.length > 0 && laneCoreImports.every((name) => name.startsWith('node:')))
@@ -2165,6 +2169,30 @@ test('pre-check moves do not spend publishing rechecks (#2403)', async () => {
     assert.equal(f.calls.filter((c) => c === 'suite').length, mechanical ? 2 : 4)
     assert.equal(f.rows.filter((r) => r.event === 'recheck-scope' && r.review === 'skipped').length, mode === 'skip-at-bound' ? 1 : 0)
   }
+
+  const root = scratchDir('loop-base-ci-'), laneDir = join(root, 'dt-lane', 'lane'), taskDir = join(laneDir, 'task')
+  const repository = 'github.com/o/r'
+  const f = fakes({ spec: { suiteGate: 'ci', taskDir }, checkBase: { ...green(), stdout: O },
+    rebase: answers(MOVED, { ...MOVED, onto: O }), proof: { status: 'unmeasured', reason: 'timeout', rows: [] },
+    deps: { now: () => 1_000, baseCiCommand: (file, args) => {
+      if (file === 'git' && args.slice(-3).join(' ') === 'remote get-url origin') return { status: 0, stdout: 'git@github.com:o/r.git\n' }
+      if (file === 'gh' && args[args.indexOf('--commit') + 1] === O) return { status: 0, stdout: JSON.stringify([{
+        headSha: O, workflowName: 'CI', databaseId: 42, attempt: 1, status: 'completed', conclusion: 'failure', url: `https://${repository}/actions/runs/42`,
+      }]) }
+      return { status: 1 }
+    } },
+  })
+  mkdirSync(taskDir, { recursive: true })
+  writeFileSync(join(laneDir, 'crew.json'), JSON.stringify({ members: { planner: { agent: 'pi' } } }))
+  writeFileSync(join(taskDir, 'lean.json'), JSON.stringify(f.spec))
+  const start = { event: 'check', check: 'base-ci', state: 'running', baseCommit: MOVED.onto, repository, base: 'main', at: 1, lane: f.spec.id, runs: [] }
+  await f.go()
+  const proof = f.rows.findIndex((r) => r.event === 'stage-start' && r.stage === 'proof')
+  assert.ok(proof > 0, 'the red base must not stop the lane before proof')
+  writeFileSync(join(taskDir, 'journal.jsonl'), [start, ...f.rows.slice(0, proof)].map((r) => JSON.stringify(r)).join('\n') + '\n')
+  let out = ''
+  lanes([], { root, archiveRoot: join(root, 'archive'), stdout: (line) => { out += line } })
+  assert.ok(out.startsWith(`Base CI ${repository} main: red ${O.slice(0, 8)} `), out)
 })
 
 test('pre-check rebasing preserves ignored and generated file rules (#2403)', async () => {

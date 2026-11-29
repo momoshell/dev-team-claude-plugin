@@ -168,7 +168,7 @@
         <ul>
           {#each baseCi.bases as { key, repository, branch, state, reason, sha, lane, recorded_at } (key)}
             <li>{repository ?? 'Repository not recorded'} {branch ?? 'Branch not recorded'}: <strong>{state ?? 'unmeasured'}</strong>{reason ? ` (${reason})` : ''}
-              {sha?.slice(0, 8) ?? 'SHA not recorded'} (recorded at lane start: {lane}, {#if recorded_at}<time datetime={recorded_at}>{recorded_at}</time>{:else}time not recorded{/if})</li>
+              {sha?.slice(0, 8) ?? 'SHA not recorded'} (recorded by {lane} at {#if recorded_at}<time datetime={recorded_at}>{recorded_at}</time>{:else}time not recorded{/if})</li>
           {/each}
           {#each baseCi.stops as { link, count } (link)}
             <li>ci-base-red: {count} {count === 1 ? 'lane' : 'lanes'} stopped · <a href={leanHttpUrl(link)}>{link}</a></li>

@@ -47,7 +47,7 @@ export function main(argv = process.argv.slice(2), deps = {}) {
   else {
     const { bases, stops } = summarizeBaseCi(runs)
     for (const { repository, branch, state, reason, sha, recorded_at, lane } of bases) {
-      d.stdout(`Base CI ${shown(repository)} ${shown(branch)}: ${shown(state)}${reason ? ` (${reason})` : ''} ${shown(sha?.slice(0, 8))} (recorded at lane start: ${lane}, ${shown(recorded_at)})\n`)
+      d.stdout(`Base CI ${shown(repository)} ${shown(branch)}: ${shown(state)}${reason ? ` (${reason})` : ''} ${shown(sha?.slice(0, 8))} (recorded by ${lane} at ${shown(recorded_at)})\n`)
     }
     for (const { link, count } of stops) d.stdout(`ci-base-red: ${count} lane${count === 1 ? '' : 's'} stopped | ${link}\n`)
     for (const run of runs) {

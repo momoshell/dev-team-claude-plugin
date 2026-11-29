@@ -13,7 +13,8 @@ import { homedir } from 'node:os'
 import { basename, dirname, join, posix, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { GIT_STATUS_ARGS, LANE } from './lane-core.mjs'
-import { failedAction, runSuite } from './checks.mjs'
+import { runSuite } from './checks.mjs'
+import { failedBaseRun, readBaseCi } from './base-ci.mjs'
 import { ISSUE_SOURCE, parseBrief, TIERS } from './protocols.mjs'
 import { resolveAgents, loadRoster, snapshotRoster } from './agents.mjs'
 import { writeRunPid } from './run-pid.mjs'
@@ -83,45 +84,6 @@ function git(d, checkout, args) {
 function suiteSpec(suite, timeoutMs = SUITE_TIMEOUT_DEFAULT_MS) {
   const [command, ...args] = suite.trim().split(/\s+/)
   return { command, args, timeoutMs }
-}
-
-function failedBaseRun({ status, conclusion }) {
-  return status === 'completed' && failedAction(conclusion)
-}
-
-function readBaseCi(d, checkout, base, baseCommit) {
-  let repository = null
-  const observation = { base, baseCommit }
-  const unmeasured = (reason, runs = []) => ({ ...observation, repository, state: 'unmeasured', reason, runs })
-  try {
-    // Accept URL and scp-style remotes, but keep only the host and owner/repo.
-    const origin = git(d, checkout, ['remote', 'get-url', 'origin']) ?? ''
-    const url = new URL(origin.includes('://') ? origin : origin.replace(/^(?:[^@/:]+@)?([\w.-]+):(?=[^/])/, 'ssh://$1/'))
-    const path = url.pathname.replace(/\/$/, '').replace(/\.git$/i, '')
-    if (!['https:', 'http:', 'ssh:', 'git:'].includes(url.protocol) || !/^[\w.-]+$/.test(url.hostname)
-      || !/^\/[\w.-]+\/[\w.-]+$/.test(path)) return unmeasured('read-failed')
-    repository = `${url.hostname}${path}`.toLowerCase()
-    // GitHub caps filtered lists at 1,000. At the cap, completeness is unknown.
-    const limit = 1000
-    const result = d.spawnSync('gh', ['run', 'list', '--repo', repository, '--commit', baseCommit,
-      '--branch', base, '--event', 'push', '--all', '--limit', String(limit),
-      '--json', 'workflowName,databaseId,attempt,status,conclusion,url,headSha'], { cwd: checkout, timeout: 30_000, killSignal: 'SIGKILL' })
-    if (result.error || result.status !== 0) return unmeasured('read-failed')
-    const rows = JSON.parse(result.stdout)
-    if (!Array.isArray(rows) || rows.some((row) => row?.headSha !== baseCommit || typeof row.workflowName !== 'string'
-      || !Number.isSafeInteger(row.databaseId) || row.databaseId < 1 || !Number.isSafeInteger(row.attempt) || row.attempt < 1
-      || typeof row.status !== 'string' || !row.status.trim() || typeof row.conclusion !== 'string'
-      || typeof row.url !== 'string' || row.url.toLowerCase() !== `https://${repository}/actions/runs/${row.databaseId}`)
-      || new Set(rows.map((row) => row.databaseId)).size !== rows.length) return unmeasured('read-failed')
-    const runs = rows.map(({ workflowName: workflow, databaseId: id, attempt, status, conclusion, url: link }) => ({ workflow, id, attempt, status, conclusion, link }))
-    const measured = { ...observation, repository, runs }
-    if (runs.some(failedBaseRun)) return { ...measured, state: 'red' }
-    if (runs.length >= limit) return unmeasured('read-failed', runs)
-    if (!runs.length) return unmeasured('no-runs')
-    if (runs.some(({ status }) => status !== 'completed')) return { ...measured, state: 'running' }
-    return runs.every(({ conclusion }) => ['success', 'skipped', 'neutral'].includes(conclusion))
-      ? { ...measured, state: 'green' } : unmeasured('not-green', runs)
-  } catch { return unmeasured('read-failed') }
 }
 
 export async function startLane({ briefPath, checkout, allowRedBase = false, deps = {} }) {
@@ -223,7 +185,7 @@ export async function startLane({ briefPath, checkout, allowRedBase = false, dep
       suiteGate = 'lane'
     }
   }
-  const baseCi = suiteGate === 'ci' ? readBaseCi(d, checkout, base, baseCommit) : null
+  const baseCi = suiteGate === 'ci' ? await readBaseCi(checkout, base, baseCommit, d.spawnSync.bind(d)) : null
   if (baseCi?.state === 'red' && !allowRedBase) {
     throw new StartRefusal(baseCi.runs.filter(failedBaseRun).map(({ link }) => `base-red: ${baseCommit} ${link}`).join('\n'))
   }

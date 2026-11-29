@@ -196,6 +196,7 @@ function fakes(options = {}) {
     // Keep the pre-proof probes separate from the scripted post-rebase and status reads.
     run: (input) => input.args.includes('reset') && input.args.includes('--soft') ? resetOrClean(spec.shape === 'finish' && !calls.includes('seat:builder') ? 'base-restore' : 'uncommit', green(), input)
       : input.args.includes('reset') || input.args.includes('clean') ? resetOrClean('discard', options.discard ?? green(), input)
+      : input.args[0] === 'worktree' ? measured(`worktree-${input.args[1]}`, green())(input)
       : input.args.includes('add') ? measured('suite-stage', options.stageResult ?? green())(input)
       : input.args.includes('write-tree') ? measured('checked-tree', options.checkedTree ?? { ...green(), stdout: `${'e'.repeat(40)}\n` })(input)
       : input.args.includes('--no-ext-diff') ? Promise.resolve({ ...green(), stdout: 'lib.mjs\0' })
@@ -2141,11 +2142,12 @@ async function uncommittedLaneAtBase(shape, move) {
 }
 
 test('pre-check moves do not spend publishing rechecks (#2403)', async () => {
-  for (const tier of ['build', 'judge', 'mechanical']) for (const mode of ['three', 'bound', 'skip-at-bound', 'proof-red']) {
-    const mechanical = tier === 'mechanical'
+  for (const tier of ['build', 'judge', 'mechanical']) for (const mode of ['three', 'bound', 'skip-at-bound', 'proof-red', 'base-red']) {
+    const mechanical = tier === 'mechanical', baseRed = mode === 'base-red'
     if (mechanical && !['three', 'bound'].includes(mode)) continue
     const A = 'a'.repeat(40), moves = mode === 'three' ? 3 : 4
-    const f = fakes({ spec: { tier }, checkBase: { ...green(), stdout: O }, cleanHead: `${MOVED.head}\n`,
+    const f = fakes({ spec: { tier, ...(baseRed ? { fastChecks: ['catalogue --check'], fastChecksTimeoutMs: 5000, suiteGate: tier === 'judge' ? 'ci' : 'lane' } : {}) },
+      checkBase: { ...green(), stdout: O }, cleanHead: `${MOVED.head}\n`,
       rebase: answers({ ...MOVED, head: A }, { ...MOVED, onto: O }, ...Array(moves).fill({ ...MOVED, onto: O }), { ...MOVED, head: A, onto: O }),
       edit: (v) => { if (v.role === 'builder') v.details.subject = 'fix: lane'; return v },
     })
@@ -2159,7 +2161,30 @@ test('pre-check moves do not spend publishing rechecks (#2403)', async () => {
         return input.base === 'HEAD' ? result : { status: 'red', reason: 'proof-unproven', rows: [], sleep_credited_s: 30 }
       }
     }
+    const baseRuns = []
+    if (baseRed) {
+      const run = f.deps.run
+      f.deps.run = (input) => {
+        if (input.command !== 'catalogue') return run(input)
+        if (input.cwd === f.spec.cwd) return { ...redRun(), stderr: 'lane catalogue diagnostic' }
+        baseRuns.push(input)
+        return { ...redRun(), stderr: 'base catalogue diagnostic' }
+      }
+    }
     const result = await f.go()
+    if (baseRed) {
+      assert.deepEqual(result, stopped('base-red'), tier)
+      const { args } = f.seen['worktree-add']
+      const scratch = args[4]
+      assert.notEqual(scratch, f.spec.cwd)
+      assert.deepEqual(args, ['worktree', 'add', '--detach', '--quiet', scratch, O])
+      assert.deepEqual(baseRuns, [{ cwd: scratch, command: 'catalogue', args: ['--check'], lane: f.spec.id, timeoutMs: 5000 }])
+      assert.deepEqual(f.seen['worktree-remove'].args, ['worktree', 'remove', '--force', '--force', scratch])
+      const last = f.rows.at(-1)
+      assert.deepEqual([last.event, last.status, last.reason, last.observation], ['verdict', 'stopped', 'base-red', { onto: O, command: 'catalogue --check', outputTail: ['base catalogue diagnostic'] }])
+      assert.deepEqual(f.requests.map((request) => request.role), ['planner', 'builder'])
+      continue
+    }
     assert.equal(result.status, !mechanical && ['bound', 'proof-red'].includes(mode) ? 'stopped' : 'done', `${tier}/${mode}`)
     if (result.status === 'stopped') assert.equal(result.reason, 'recheck-bound')
     assert.ok(f.calls.indexOf('uncommit') < f.calls.indexOf('proof'))
@@ -2466,6 +2491,7 @@ test('a moved-head recheck uses full review when scope is unmeasured and scoped 
     let comparisons = 0, wrote = false
     f.deps.run = (input) => {
       if (input.command === 'fast-check') {
+        if (input.cwd !== f.spec.cwd) return green()
         wrote = comparisons === 3
         return wrote ? redRun() : green()
       }

@@ -33,7 +33,7 @@ import {
 } from './checks.mjs'
 import { HEX_OID, describeError as describe, GIT_STATUS_ARGS, gitRepoState } from './lane-core.mjs'
 import { OnboardRefusal, readRegular, requireOnboarded, SUITE_TIMEOUT_DEFAULT_MS, validEnvironmentSignatures, validProtectedPaths, validSuiteGate } from './onboard.mjs'
-import { PROOF_TIMEOUT_DEFAULT_MS, proveTests } from './proof.mjs'
+import { PROOF_TIMEOUT_DEFAULT_MS, proveTests, withBaseWorktree } from './proof.mjs'
 import { TIERS, AGENT_ROLES, runOverrideDefects, validateEnvelope } from './protocols.mjs'
 
 export const DEFAULT_ROUNDS = 2
@@ -468,6 +468,17 @@ export async function runLoop(spec, deps = {}) {
     const paths = protectedPaths(filesInScope)
     return paths.length ? await raise('protected-path', { paths }) : null
   }
+  const measureCheck = (result, { command, fast, cancellable }) => {
+    const sound = object(result)
+      && (result.reason === null || CHECK_REASONS.includes(result.reason))
+      && (['green', 'red', 'unmeasured'].includes(result.status)
+        || (cancellable && result.status === 'cancelled' && result.reason === 'cancelled' && result.cleanup === 'proven' && result.timedOut === false))
+      && (result.status === 'green') === (result.reason === null)
+      && (!command || result.status !== 'green' || (result.code === 0 && !result.signal && result.timedOut === false))
+      && (!fast || result.status === 'unmeasured' || (result.signal === null && (result.cleanup === undefined || result.cleanup === 'proven')))
+      && (!fast || result.status !== 'red' || (result.reason === 'exit-nonzero' && Number.isInteger(result.code) && result.code !== 0 && result.timedOut === false))
+    return sound ? result : { status: 'unmeasured', reason: 'runner-threw' }
+  }
   // Runs one check seam; a throw or a result that contradicts its own status is unmeasured, never trusted.
   let outputNumber = 0
   const callCheck = async (name, fn, input, { command = false, cancellable = false, configuredCommand, row = {} } = {}) => {
@@ -505,14 +516,7 @@ export async function runLoop(spec, deps = {}) {
         }
       }
     }
-    const sound = result !== null && typeof result === 'object' && !Array.isArray(result)
-      && (result.reason === null || CHECK_REASONS.includes(result.reason))
-      && (['green', 'red', 'unmeasured'].includes(result.status)
-        || (cancellable && name === 'suite' && result.status === 'cancelled' && result.reason === 'cancelled' && result.cleanup === 'proven' && result.timedOut === false))
-      && (result.status === 'green') === (result.reason === null)
-      && (!command || result.status !== 'green' || (result.code === 0 && !result.signal && result.timedOut === false))
-      && (!fast || result.status !== 'red' || (result.reason === 'exit-nonzero' && Number.isInteger(result.code) && result.code !== 0 && !result.signal && result.timedOut === false))
-    const measured = sound ? result : { status: 'unmeasured', reason: 'runner-threw' }
+    const measured = measureCheck(result, { command, fast, cancellable: cancellable && name === 'suite' })
     await emit('check', { check: name, result: journaled(fast ? measured : result), ...metadata, ...row })
     return measured
   }
@@ -529,9 +533,29 @@ export async function runLoop(spec, deps = {}) {
     if (oid !== head) return { reason: 'dirty-worktree', observation: measured, changed: HEX_OID.test(oid) }
     return null
   }
-  const fastCheck = (configuredCommand) => {
+  const fastCheckInput = (configuredCommand, dir) => {
     const [command, ...args] = configuredCommand.trim().split(/\s+/)
-    return stage(FAST_CHECK, () => callCheck(FAST_CHECK, d.run, { cwd, command, args, lane: spec.id, timeoutMs: spec.fastChecksTimeoutMs }, { command: true, configuredCommand }))
+    return { cwd: dir, command, args, lane: spec.id, timeoutMs: spec.fastChecksTimeoutMs }
+  }
+  const fastCheck = (configuredCommand) => stage(FAST_CHECK, () => callCheck(FAST_CHECK, d.run, fastCheckInput(configuredCommand, cwd), { command: true, configuredCommand }))
+  const baseChecks = new Map()
+  const checkBaseFailure = async (onto) => {
+    // After publication, CI repair keeps its own failure routing; finish cannot return a published lane.
+    if (published || !spec.fastChecks?.length || typeof onto !== 'string' || !HEX_OID.test(onto)) return null
+    if (!baseChecks.has(onto)) {
+      const runCommand = async (input) => measureCheck(await d.run({ ...input, lane: spec.id }), { command: true, fast: true })
+      const result = await withBaseWorktree({ cwd, base: onto, timeoutMs: spec.fastChecksTimeoutMs, runCommand }, async (root) => {
+        for (const command of spec.fastChecks) {
+          const check = await runCommand(fastCheckInput(command, root))
+          if (check.status !== 'green') return { status: check.status, reason: check.reason, command, outputTail: suiteFailures([check]).tail }
+        }
+        return { status: 'green', reason: null }
+      })
+      baseChecks.set(onto, result)
+      await emit('check', { check: 'base-fast-check', onto, result })
+    }
+    const { status, command, outputTail } = baseChecks.get(onto)
+    return status === 'red' ? { onto, command, outputTail } : null
   }
   const checkBuildPaths = async (name, feedback) => {
     const status = await readStatus(name)
@@ -953,18 +977,29 @@ export async function runLoop(spec, deps = {}) {
   const suiteRun = (signal) => withCheckRerun('suite', (retryRow) => withBudget(spec.suite.timeoutMs, 'suiteTimeoutMs', SUITE_TIMEOUT_DEFAULT_MS, ({ timeoutMs, row }) =>
     callCheck('suite', d.runSuite, { cwd, command: spec.suite.command, args: spec.suite.args, timeoutMs, suiteLock: spec.suiteLock, lane: spec.id,
       ...(spec.suiteSlots === undefined ? {} : { suiteSlots: spec.suiteSlots }), ...(signal ? { signal } : {}) }, { command: true, cancellable: !!signal, row: { ...row, ...retryRow } })))
-  const proofRun = (base) => withCheckRerun('proof', () => withBudget(spec.proofTimeoutMs, 'proofTimeoutMs', PROOF_TIMEOUT_DEFAULT_MS, ({ timeoutMs, row }) =>
-    callCheck('proof', async (input) => {
+  const proofRun = async (base, onto) => {
+    const attempt = ({ timeoutMs, row }) => callCheck('proof', async (input) => {
       const result = await d.proveTests(input, { onWorktreeSetup: (setup) => emit('worktree-setup', setup) })
       if (!object(result) || result.status !== 'red' || result.reason !== 'proof-unproven' || !Array.isArray(result.rows)) return result
       const unproven = result.rows.filter((test) => test?.proven !== true)
       if (!unproven.length || !unproven.every((test) => test?.reason === 'timeout'
         && [test.base, test.build].some((side) => side?.reason === 'timeout' && side.state === null))) return result
       return { ...result, status: 'unmeasured', reason: 'proof-timeout', proofTimeoutMs: timeoutMs ?? PROOF_TIMEOUT_DEFAULT_MS }
-    }, { cwd, base, tests: namedTests, timeoutMs, lane: spec.id }, { row })))
-  const reproveCommit = async (head) => {
+    }, { cwd, base, tests: namedTests, timeoutMs, lane: spec.id }, { row })
+    const check = await withCheckRerun('proof', () => withBudget(spec.proofTimeoutMs, 'proofTimeoutMs', PROOF_TIMEOUT_DEFAULT_MS, attempt))
+    const { result } = check
+    if (result.status === 'red' && result.reason === 'proof-unproven' && Array.isArray(result.rows)) {
+      const unproven = result.rows.filter((row) => row?.proven !== true)
+      if (unproven.length && unproven.every((row) => row?.build?.state === null && row.build.reason === 'no-report')) {
+        const baseFailure = await checkBaseFailure(onto)
+        if (baseFailure) return { ...check, baseFailure }
+      }
+    }
+    return check
+  }
+  const reproveCommit = async (head, onto) => {
     if (!namedTests.length) return null
-    const check = await proofRun(`${head}^`)
+    const check = await proofRun(`${head}^`, onto)
     const { result, stopAfterRerun } = check
     if (stopAfterRerun || result.status !== 'green' || !Array.isArray(result.rows) || result.rows.length !== namedTests.length
       || !namedTests.every(({ file, title }, i) => result.rows[i]?.proven === true && result.rows[i].file === file && result.rows[i].title === title)) return check
@@ -1138,6 +1173,8 @@ export async function runLoop(spec, deps = {}) {
               const check = await fastCheck(configuredCommand)
               if (check.status === 'green') continue
               if (check.status === 'unmeasured') break
+              const baseFailure = await checkBaseFailure(currentBase)
+              if (baseFailure) return stop('base-red', baseFailure)
               const { tests: failingTests, files: failingFiles, tail: outputTail } = suiteFailures([check])
               const diagnostics = { command: configuredCommand, failingTests, failingFiles, ...(outputTail.length ? { outputTail } : {}) }
               const failure = { role: 'builder', failure: FAST_CHECK, ...diagnostics }
@@ -1153,7 +1190,8 @@ export async function runLoop(spec, deps = {}) {
         recheck = false
         if (!namedTests.length && !isFinish && !testsRequired) proofLines = [tier === 'mechanical' ? '- proof: none, mechanical lane, not reviewed' : '- proof: none, no criterion is machine-checked']
         if (!lockOnly && namedTests.length) {
-          const { result: proof, stopAfterRerun } = await proofRun(published ? rebased.onto : 'HEAD')
+          const { result: proof, stopAfterRerun, baseFailure } = await proofRun(published ? rebased.onto : 'HEAD', currentBase)
+          if (baseFailure) return stop('base-red', baseFailure)
           if (stopAfterRerun) return stopAfterRerun()
           const rows = Array.isArray(proof.rows) ? proof.rows : []
           const proofOK = proof.status === 'green' && proof.reason === null && rows.length === namedTests.length && rows.every((row) => row?.proven === true)
@@ -1443,21 +1481,33 @@ export async function runLoop(spec, deps = {}) {
           recheckScope = baseChanges ? scope : null
           let reason = baseChanges ? null : 'scope-unmeasured'
           const comparable = baseChanges && conflictTurns === conflictsBeforeRebase && before.size === after.size && before.isSubsetOf(after)
-          if (comparable && before.isDisjointFrom(baseChanges) && !await reproveCommit(rebased.head)) {
-            recheckSkip = { ...scope, oldBase: currentBase, reason: 'clean-disjoint' }
-            if (ciGate) reviewedTree = null
-            await emit('recheck-scope', { scope: 'measured', review: 'skipped', ...recheckSkip })
-            break
+          if (comparable && before.isDisjointFrom(baseChanges)) {
+            const failed = await reproveCommit(rebased.head, rebased.onto)
+            if (failed?.baseFailure) return stop('base-red', failed.baseFailure)
+            if (!failed) {
+              recheckSkip = { ...scope, oldBase: currentBase, reason: 'clean-disjoint' }
+              if (ciGate) reviewedTree = null
+              await emit('recheck-scope', { scope: 'measured', review: 'skipped', ...recheckSkip })
+              break
+            }
           }
           if (comparable && rechecks < MAX_RECHECKS && spec.fastChecks?.length) {
             const shared = [...before.intersection(baseChanges)]
             if (shared.length && shared.every((path) => LOCK_FILES.includes(path.split('/').at(-1)))) {
               let green = !await checkRebasedTree(rebased.head)
-                && (!namedTests.length || (!await reproveCommit(rebased.head) && !await checkRebasedTree(rebased.head)))
+              if (green && namedTests.length) {
+                const failed = await reproveCommit(rebased.head, rebased.onto)
+                if (failed?.baseFailure) return stop('base-red', failed.baseFailure)
+                green = !failed && !await checkRebasedTree(rebased.head)
+              }
               for (const command of spec.fastChecks) {
                 if (!green) break
                 const check = await fastCheck(command)
                 const tree = await checkRebasedTree(rebased.head)
+                if (check.status === 'red') {
+                  const baseFailure = await checkBaseFailure(rebased.onto)
+                  if (baseFailure) return stop('base-red', baseFailure)
+                }
                 if (tree?.changed) {
                   recheckScope = null
                   reason = 'fast-check-write'
@@ -1494,7 +1544,8 @@ export async function runLoop(spec, deps = {}) {
 
     if (!published && rebased.head !== committed.head) {
       if (!recheckSkip) {
-        const failed = await reproveCommit(rebased.head)
+        const failed = await reproveCommit(rebased.head, rebased.onto)
+        if (failed?.baseFailure) return stop('base-red', failed.baseFailure)
         if (failed) return failed.stopAfterRerun ? failed.stopAfterRerun() : stop(failed.result.reason ?? 'runner-threw', journaled(failed.result))
         if (!ciGate) {
           const postCheck = await suiteRun()

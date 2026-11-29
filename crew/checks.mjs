@@ -13,7 +13,7 @@ export const FINISH_REVIEW_ROUNDS = 3
 export const CHECK_REASONS = Object.freeze([
   'invalid-input', 'unsupported-platform', 'exit-nonzero', 'signal', 'spawn-error', 'timeout', 'output-limit',
   'suite-lock-timeout', 'suite-lock-unavailable', 'cancelled', 'cleanup-unproven', 'proof-unproven', 'proof-timeout', 'invalid-project-config', 'setup-failed', 'runner-threw', 'nothing-to-commit', 'commit-failed', 'rebase-conflict', 'rebase-failed',
-  'dirty-worktree', 'push-unmeasured', 'pr-unmeasured', 'invalid-remote-data',
+  'dirty-worktree', 'push-unmeasured', 'pr-unmeasured', 'invalid-remote-data', 'base-red',
   'ci-red', 'ci-unmeasured', 'ci-timeout', 'ci-no-required-checks', 'ci-base-red',
 ])
 

@@ -1,6 +1,6 @@
 // Red on the old source and green on the build shows that a test depends on the change.
 // A new package or opted-in new test file can instead prove on green alone; neither is a kill proof.
-import { copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, extname, join, matchesGlob, relative, sep } from 'node:path'
 import { literalRelative, runSuite } from './checks.mjs'
@@ -172,6 +172,58 @@ export const PROOF_TIMEOUT_DEFAULT_MS = 120_000
 export const WORKTREE_SETUP_TIMEOUT_MS = 600_000
 export const validWorktreeSetup = (config) => !Object.hasOwn(config, 'worktreeSetup') || (typeof config.worktreeSetup === 'string' && config.worktreeSetup.trim() && !config.worktreeSetup.includes('\0'))
 
+const unmeasured = (reason) => ({ status: 'unmeasured', reason })
+
+export async function withBaseWorktree({ cwd, base, timeoutMs, runCommand, onWorktreeSetup }, work) {
+  let tmp, root, added = false, result
+  try {
+    tmp = mkdtempSync(join(tmpdir(), 'crew-proof-'))
+    // The old source runs in a detached worktree, a checkout like the build's, so an environment difference
+    // (a missing .git, for one) can never supply the red.
+    root = join(tmp, 'base')
+    const addRun = await runCommand({ cwd, command: 'git', args: ['worktree', 'add', '--detach', '--quiet', root, base], timeoutMs })
+    if (addRun.status !== 'green') result = unmeasured(addRun.reason)
+    else {
+      added = true
+      let entries = [], worktreeSetup
+      try {
+        const configPath = '.crew/project.json'
+        if (!safePath(root, configPath, false)) throw new Error('unsafe config')
+        if (lstatSync(join(root, configPath), { throwIfNoEntry: false })) {
+          const config = JSON.parse(readFileSync(join(root, configPath), 'utf8'))
+          if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error('invalid config')
+          entries = config.proof ?? (Object.hasOwn(config, 'proof') ? null : [])
+          if (!Array.isArray(entries) || !entries.every(validProofEntry) || !validWorktreeSetup(config)) throw new Error('invalid proof config')
+          if (Object.hasOwn(config, 'worktreeSetup')) worktreeSetup = config.worktreeSetup
+        }
+      } catch { result = unmeasured('invalid-project-config') }
+      if (!result && worktreeSetup !== undefined) {
+        const [command, ...args] = worktreeSetup.trim().split(/\s+/)
+        let setup
+        try {
+          setup = await runCommand({ cwd: root, command, args, timeoutMs: WORKTREE_SETUP_TIMEOUT_MS })
+          if (!setup || !['green', 'red', 'unmeasured'].includes(setup.status) || (setup.status !== 'green' && (typeof setup.reason !== 'string' || !setup.reason))) throw new Error('malformed result')
+        } catch { setup = { status: 'unmeasured', reason: 'runner-threw' } }
+        const reason = setup.status === 'green' ? null : setup.reason
+        try { await onWorktreeSetup?.({ command: worktreeSetup, status: setup.status, reason }) } catch { /* Instrumentation must not affect the check. */ }
+        if (setup.status !== 'green') result = unmeasured(setup.status === 'red' ? 'setup-failed' : reason)
+      }
+      if (!result) result = await work(root, tmp, entries)
+    }
+  } catch { result = unmeasured('runner-threw') } finally {
+    // A second --force removes a locked worktree too; one that still will not go is kept and reported, never
+    // deleted under git, so no registered worktree points at a missing path.
+    let kept = null
+    // A checkout hook can fail after Git has already registered the worktree.
+    if (added || (root && existsSync(join(root, '.git')))) {
+      const removed = await runCommand({ cwd, command: 'git', args: ['worktree', 'remove', '--force', '--force', root], timeoutMs }).catch(() => null)
+      if (removed?.status !== 'green') { kept = root; result = { ...unmeasured('cleanup-unproven'), kept } }
+    }
+    if (tmp && !kept) try { rmSync(tmp, { recursive: true, force: true }) } catch { result = unmeasured('cleanup-unproven') }
+  }
+  return result
+}
+
 export async function proveTests(input = {}, deps = {}) {
   const credit = {}
   // Null until a runner returns that stream: a runner that threw captured nothing, which is not an empty stream.
@@ -191,46 +243,15 @@ export async function proveTests(input = {}, deps = {}) {
       throw error
     }
   }
-  const unmeasured = (reason, rows = []) => ({ status: 'unmeasured', reason, rows, stdout, stderr })
-  let tmp, added = null, result, rows = []
+  let result, rows = []
   try {
     const { cwd, base = 'HEAD', tests, timeoutMs = PROOF_TIMEOUT_DEFAULT_MS } = input ?? {}
-    if (typeof cwd !== 'string' || !cwd || typeof base !== 'string' || !/^[^-\s]\S*$/.test(base) || !Array.isArray(tests) || !tests.length || !tests.every((t) => t && typeof t.file === 'string' && t.file && typeof t.title === 'string' && t.title && (!Object.hasOwn(t, 'support') || (Array.isArray(t.support) && t.support.length > 0 && t.support.every((p) => typeof p === 'string' && p))))) return unmeasured('invalid-input')
+    if (typeof cwd !== 'string' || !cwd || typeof base !== 'string' || !/^[^-\s]\S*$/.test(base) || !Array.isArray(tests) || !tests.length || !tests.every((t) => t && typeof t.file === 'string' && t.file && typeof t.title === 'string' && t.title && (!Object.hasOwn(t, 'support') || (Array.isArray(t.support) && t.support.length > 0 && t.support.every((p) => typeof p === 'string' && p))))) return { ...unmeasured('invalid-input'), rows, stdout, stderr }
     const notRun = () => ({ state: null, reason: 'not-run' })
     rows = tests.map(({ file, title }) => ({ file, title, base: notRun(), build: notRun(), proven: false, reason: null }))
-    tmp = mkdtempSync(join(tmpdir(), 'crew-proof-'))
-    // The old source runs in a detached worktree, a checkout like the build's, so an environment difference
-    // (a missing .git, for one) can never supply the red.
-    const root = join(tmp, 'base')
-    const addRun = await runCommand({ cwd, command: 'git', args: ['worktree', 'add', '--detach', '--quiet', root, base], timeoutMs })
-    if (addRun.status !== 'green') result = unmeasured(addRun.reason, rows)
-    else {
-      added = { cwd, root, timeoutMs }
-      let entries = [], worktreeSetup
-      try {
-        const configPath = '.crew/project.json'
-        if (!safePath(root, configPath, false)) throw new Error('unsafe config')
-        if (lstatSync(join(root, configPath), { throwIfNoEntry: false })) {
-          const config = JSON.parse(readFileSync(join(root, configPath), 'utf8'))
-          if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error('invalid config')
-          entries = config.proof ?? (Object.hasOwn(config, 'proof') ? null : [])
-          if (!Array.isArray(entries) || !entries.every(validProofEntry) || !validWorktreeSetup(config)) throw new Error('invalid proof config')
-          if (Object.hasOwn(config, 'worktreeSetup')) worktreeSetup = config.worktreeSetup
-        }
-      } catch { result = unmeasured('invalid-project-config', rows) }
-      if (!result && worktreeSetup !== undefined) {
-        const [command, ...args] = worktreeSetup.trim().split(/\s+/)
-        let setup
-        try {
-          setup = await runCommand({ cwd: root, command, args, timeoutMs: WORKTREE_SETUP_TIMEOUT_MS })
-          if (!setup || !['green', 'red', 'unmeasured'].includes(setup.status) || (setup.status !== 'green' && (typeof setup.reason !== 'string' || !setup.reason))) throw new Error('malformed result')
-        } catch { setup = { status: 'unmeasured', reason: 'runner-threw' } }
-        const reason = setup.status === 'green' ? null : setup.reason
-        try { await deps.onWorktreeSetup?.({ command: worktreeSetup, status: setup.status, reason }) } catch { /* Instrumentation must not affect proof. */ }
-        if (setup.status !== 'green') result = unmeasured(setup.status === 'red' ? 'setup-failed' : reason, rows)
-      }
+    result = await withBaseWorktree({ cwd, base, timeoutMs, runCommand, onWorktreeSetup: deps.onWorktreeSetup }, async (root, tmp, entries) => {
       const runners = new Map()
-      for (const [i, row] of (result ? [] : rows).entries()) {
+      for (const [i, row] of rows.entries()) {
         const paths = [row.file, ...(tests[i].support ?? [])]
         const entry = entries.find((e) => matchesGlob(row.file, e.match))
         if (entry) runners.set(row, entry)
@@ -246,10 +267,9 @@ export async function proveTests(input = {}, deps = {}) {
         if (!entry.setup) continue
         const [command, ...args] = entry.setup.trim().split(/\s+/)
         const setup = await runCommand({ cwd: root, command, args, timeoutMs })
-        if (setup.status !== 'green') { result = unmeasured(setup.status === 'red' ? 'setup-failed' : setup.reason, rows); break }
+        if (setup.status !== 'green') return unmeasured(setup.status === 'red' ? 'setup-failed' : setup.reason)
       }
       for (const [i, row] of rows.entries()) {
-        if (result) break
         const entry = runners.get(row)
         if (!entry || row.reason) continue
         for (const [side, dir] of [['base', root], ['build', cwd]]) {
@@ -277,7 +297,7 @@ export async function proveTests(input = {}, deps = {}) {
         row.reason = row.proven ? null : !baseProven ? 'proof-not-red-on-base' : 'proof-not-green'
       }
       const files = [...new Set(rows.filter((r) => !r.reason && !runners.has(r)).map((r) => r.file))]
-      for (const file of result ? [] : files) {
+      for (const file of files) {
         const fileRows = rows.filter((r) => !r.reason && !runners.has(r) && r.file === file)
         const hits = (events, dir, row) => events.filter((e) => {
           if (e?.name !== row.title || typeof e.file !== 'string') return false
@@ -301,17 +321,8 @@ export async function proveTests(input = {}, deps = {}) {
           row.reason = row.proven ? null : row.base.state !== 'red' ? 'proof-not-red-on-base' : 'proof-not-green'
         }
       }
-      if (!result) result = rows.every((r) => r.proven) ? { status: 'green', reason: null, rows } : { status: 'red', reason: 'proof-unproven', rows }
-    }
-  } catch { result = unmeasured('runner-threw', rows) } finally {
-    // A second --force removes a locked worktree too; one that still will not go is kept and reported, never
-    // deleted under git, so no registered worktree points at a missing path.
-    let kept = null
-    if (added) {
-      const removed = await runCommand({ cwd: added.cwd, command: 'git', args: ['worktree', 'remove', '--force', '--force', added.root], timeoutMs: added.timeoutMs }).catch(() => null)
-      if (removed?.status !== 'green') { kept = added.root; result = { ...unmeasured('cleanup-unproven', rows), kept } }
-    }
-    if (tmp && !kept) try { rmSync(tmp, { recursive: true, force: true }) } catch { result = unmeasured('cleanup-unproven', rows) }
-  }
-  return { ...(result.status === 'green' ? result : { ...result, stdout, stderr }), ...credit }
+      return rows.every((r) => r.proven) ? { status: 'green', reason: null } : { status: 'red', reason: 'proof-unproven' }
+    })
+  } catch { result = unmeasured('runner-threw') }
+  return { ...result, rows, ...(result.status === 'green' ? {} : { stdout, stderr }), ...credit }
 }

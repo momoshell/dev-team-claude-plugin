@@ -136,13 +136,21 @@ Before creating a worktree in `ci` mode, `crew start` gives GitHub 30 seconds
 to list push runs for the fetched base commit. It refuses a measured red as
 `base-red: <sha> <run url>`. Use `--allow-red-base` for a lane that fixes the
 base. Start does not wait for running checks and allows an unmeasured read.
-It records the result in a `base-ci` journal row when it boots. `lane` mode,
-planning resumes and finish passes do not repeat this check.
+It records the result in a `base-ci` journal row when it boots. In `ci` mode the
+loop appends another `base-ci` row after each pre-check move and publishing
+rebase onto a new base commit; a failed read is recorded as `unmeasured` and
+never stops the lane. `lane` mode records none, and only start refuses.
 
-`crew lanes` and the visualizer show the last recorded start state per base,
+`crew lanes` and the visualizer show the newest recorded state per base,
 not live CI, and count lanes stopped on each matching base run. `crew lanes
 --json` includes the lane's `base_ci` snapshot or `null` if none was recorded.
 The start refusal is separate from the post-PR `ci-base-red` stop.
+
+Before a PR, in either suite gate, a red fast-check or a proof whose every
+unproven test has no build-side report runs `fastChecks` once on a detached
+worktree at the rebase target. If any of them fails there, the lane stops
+`base-red` with the base commit, command and output tail, and no seat turn.
+Fix the base, then run `crew finish <lane> --return <file>`.
 
 `ci` lanes never run the local suite, including on a publishing rebase or in a
 finish pass. They keep fast checks, proof and the applicable reviews. Commit

@@ -43,8 +43,13 @@ Read first, decide second, remove last.
 A `base-red` start refusal means no worktree was created. Use
 `crew start --allow-red-base <brief.md>` for a lane that fixes the base. Start does
 not wait for running checks. The `crew lanes` and visualizer headers show the
-last observation recorded at lane start, not live CI, plus counts of post-PR
-`ci-base-red` stops grouped by base run link.
+newest observation a lane recorded (at start, or in `ci` mode after a pre-check
+or publishing base move), not live CI, plus counts of post-PR `ci-base-red`
+stops grouped by base run link.
+
+A `base-red` stop from a running lane means its fast-check or proof failed and
+the same `fastChecks` also failed on the bare rebase target, so no seat turn was
+spent. Wait for the base to be fixed, then run `crew finish <lane> --return <file>`.
 
 A `ci` stage follows the recorded PR on a loop-published `suiteGate: ci` lane.
 While it waits or repairs, `crew lanes` shows the lane running with the PR URL.
@@ -122,7 +127,8 @@ with earlier findings retained; the journal records the move and full scope.
 It spends no publishing recheck and grants no rounds. Initial finish, pre-check and
 publishing rebases share up to three builder conflict turns per run. After the first
 turn, the attempted base must differ from the previous turn's base. A conflict that
-gets no turn or remains unresolved stops `rebase-conflict`. Failed moves restore
+gets no turn or remains unresolved stops `rebase-conflict`. A builder that completes the
+rebase and then escalates keeps the rebased head and stops `seat-escalated`. Failed moves restore
 uncommitted work only when cleanup is proven. A mechanical lane is finished on its brief; one
 whose diff reaches a protected path stops `raise-needs-plan`, and you restart it
 from its brief as a build lane.

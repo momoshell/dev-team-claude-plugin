@@ -8,6 +8,7 @@
 // Initial finish, pre-check and publishing rebases share up to three builder conflict turns per run.
 // After the first turn, the attempted base must differ from the previous turn's base.
 // An unresolved conflict stops rebase-conflict, restoring uncommitted work only when cleanup is proven.
+// A builder escalation after a completed rebase keeps the rebased head and stops seat-escalated.
 // A mechanical finish uses its brief and publishes nothing.
 // Mechanical: rebase -> build -> refresh base -> proof -> suite -> PR. A fix turn repeats checks.
 // With suiteGate: ci, skip the local suite and wait for required checks after loop publication.

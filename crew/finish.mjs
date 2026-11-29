@@ -7,7 +7,8 @@
 // A needed review after finish suite repair is uncounted.
 // Initial, pre-check and publishing rebases share up to three builder conflict turns per pass.
 // After the first turn, the attempted base must differ from the previous turn's base.
-// An unresolved conflict stops rebase-conflict. A failed move restores uncommitted work only when cleanup is proven.
+// An unresolved conflict stops rebase-conflict; an escalation after a completed rebase keeps it and stops
+// seat-escalated. A failed move restores uncommitted work only when cleanup is proven.
 // A mechanical lane is finished on its brief. Only the checked tree is committed; the post-suite rebase
 // still repeats proof, review and suite when it moves the head. Post-build passes never re-plan or publish.
 // Neither entry re-runs the baseline. A pre-build planning stop can resume its planner or lead, then run its

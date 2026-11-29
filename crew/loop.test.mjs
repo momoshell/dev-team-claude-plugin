@@ -2264,18 +2264,24 @@ const moved = (options = {}) => fakes({ rebase: MOVED, spec: { tier: 'mechanical
 test('a failed conflict turn is undone and a second publishing conflict gets a turn only on a moved base', async () => {
   const A = 'a'.repeat(40), C = 'c'.repeat(40)
   const conflict = { status: 'red', reason: 'rebase-conflict', onto: O, conflicts: ['list.txt'] }
-  for (const mode of ['insufficient', 'follow-up', 'unmeasured', 'refused', 'reset', 'clean', 'same-base', 'moved-base']) {
+  const resolved = { ...MOVED, onto: O }, question = 'Can you restore a green base?'
+  for (const mode of ['insufficient', 'follow-up', 'unmeasured', 'refused', 'reset', 'clean', 'same-base', 'moved-base', 'resolved-escalation']) {
     const second = mode === 'same-base' || mode === 'moved-base'
     const onto = mode === 'moved-base' ? 'f'.repeat(40) : O
+    let escalation
     const f = fakes({ checkBase: second ? { ...green(), stdout: O } : undefined,
       cleanHead: mode === 'moved-base' ? MOVED.head : undefined,
       rebase: answers({ ...MOVED, head: A }, conflict, ...(second ? [
         { ...MOVED, onto: O }, { ...conflict, onto }, { ...MOVED, onto }, { ...MOVED, head: C, onto },
-      ] : [conflict])),
+      ] : [mode === 'resolved-escalation' ? resolved : conflict])),
       checkedTree: () => ({ ...green(), stdout: (f.discardArgs.length < 2 ? 'e' : 'f').repeat(40) }),
       commit: answers({ status: 'green', reason: null, head: A, files: ['lib.mjs'] }, { status: 'green', reason: null, head: C, files: ['lib.mjs'] }),
       discard: (input) => input.args.includes(mode) ? { ...green(), status: 'red', reason: 'exit-nonzero', code: 1 } : green(),
-      edit: (v, r) => r.feedback[0]?.id === 'rebase-conflict' ? mode === 'insufficient' ? { ...v, status: 'insufficient' } : mode === 'unmeasured' ? '' : mode === 'refused' ? 'not JSON' : v : v,
+      edit: (v, r) => {
+        if (r.feedback[0]?.id !== 'rebase-conflict') return v
+        if (mode === 'resolved-escalation') return (escalation = { ...v, status: 'escalate', details: { ...v.details, question } })
+        return mode === 'insufficient' ? { ...v, status: 'insufficient' } : mode === 'unmeasured' ? '' : mode === 'refused' ? 'not JSON' : v
+      },
     })
     const gitArgs = [], run = f.deps.run
     let comparisons = 0
@@ -2287,6 +2293,14 @@ test('a failed conflict turn is undone and a second publishing conflict gets a t
     }
     const result = await f.go()
     assert.equal(builderTurns(f).filter((r) => r.feedback[0]?.id === 'rebase-conflict').length, mode === 'moved-base' ? 2 : 1, mode)
+    if (mode === 'resolved-escalation') {
+      assert.deepEqual(result, stopped('seat-escalated'))
+      assert.deepEqual(f.rows.at(-1).observation, { role: 'builder', reason: 'escalate', envelope: escalation, question })
+      assert.deepEqual(f.rows.findLast((r) => r.event === 'stage-end' && r.stage === 'rebase').outcome, resolved)
+      assert.deepEqual(f.discardArgs, [])
+      assert.deepEqual(f.calls.filter((call) => call === 'conflict-undo' || call === 'publish'), [])
+      continue
+    }
     if (mode === 'moved-base') {
       assert.deepEqual(result, { status: 'done', reason: null, pr: PR })
       assert.deepEqual(f.discardArgs, [['reset', '--soft', O], ['reset', '--soft', onto]])

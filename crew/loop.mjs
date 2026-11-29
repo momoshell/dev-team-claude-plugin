@@ -842,17 +842,20 @@ export async function runLoop(spec, deps = {}) {
     conflictTurns++
     lastConflictBase = onto
     const turn = await stage('conflict', () => seatTurn('builder', [item], { free: true, hold: true }))
-    let outcome = turn.held
-    if (turn.envelope?.status === 'done') {
-      outcome = await rebaseOnBase()
-      if ((outcome.status === 'green' && text(outcome.head)) || outcome.reason === 'cleanup-unproven') return outcome
+    const outcome = await rebaseOnBase()
+    if (outcome.reason === 'cleanup-unproven') return outcome
+    if (outcome.status === 'green' && text(outcome.head)) {
+      const envelope = turn.held?.envelope
+      if (envelope?.status === 'escalate') return { halt: await stop('seat-escalated', { role: 'builder', reason: 'escalate', envelope, question: envelope.details.question }) }
+      return outcome
     }
     await stage('conflict-undo', () => callCheck('conflict-undo', d.run, { cwd, command: 'git', args: ['rebase', '--abort'] }, { command: true }))
     for (const args of [['reset', '--hard', before], ['clean', '-f', '-d']]) {
       const undone = await stage('conflict-undo', () => callCheck('conflict-undo', d.run, { cwd, command: 'git', args }, { command: true }))
       if (undone.status !== 'green') return undone
     }
-    return { ...rebased, ...(outcome?.reason === 'authentication_failed' ? { reason: 'authentication_failed' } : {}), turn: outcome }
+    const failure = turn.held ?? outcome
+    return { ...rebased, ...(failure.reason === 'authentication_failed' ? { reason: 'authentication_failed' } : {}), turn: failure }
   }
   // Snapshot only measured lane paths; both finish bootstrap and pre-check moves use the rebase safety policy.
   const moveBuild = async (status, precheck = false) => {
@@ -871,6 +874,7 @@ export async function runLoop(spec, deps = {}) {
       if (wip.status !== 'green' || !text(wip.head)) return { halt: await stop(wip.reason ?? 'runner-threw', wip) }
     }
     const rebased = await resolveConflict(await rebaseOnBase())
+    if (rebased.halt) return rebased
     const baseFailure = rebased.status !== 'green' ? rebased.reason
       : typeof rebased.onto !== 'string' || !HEX_OID.test(rebased.onto) || typeof rebased.head !== 'string' || !HEX_OID.test(rebased.head) ? 'runner-threw' : null
     if (baseFailure) {
@@ -1408,6 +1412,7 @@ export async function runLoop(spec, deps = {}) {
 
     const conflictsBeforeRebase = conflictTurns
     rebased = await resolveConflict(await rebaseOnBase())
+    if (rebased.halt) return rebased.halt
     if (rebased.status !== 'green' || !text(rebased.head)) return stop(rebased.reason ?? 'runner-threw', rebased)
 
     if (rebased.head !== committed.head) {

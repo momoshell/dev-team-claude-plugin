@@ -79,6 +79,8 @@ the fetch fails; it does not probe seats. The probe is implemented in
    force `suiteGate: "lane"` for all new lanes on the machine; any other
    personal `suiteGate` value refuses start. Start snapshots the effective
    gate and CI timeout for the lane, including resumes and finish passes.
+   Optionally set `reviewPartLines` to a positive safe integer to split reviews
+   above that many changed non-test lines. See `crew/README.md` for the count.
    Optionally set `suiteTimeoutMs` to a safe integer from 1 to `2**31-1` ms;
    if absent, the suite timeout is `SUITE_TIMEOUT_DEFAULT_MS` (`crew/onboard.mjs`).
    Optionally set boolean `suiteLock: true` to queue project suites across this
@@ -210,7 +212,7 @@ the fetch fails; it does not probe seats. The probe is implemented in
    old-source worktree. Re-run
    onboarding after changing the suite, proof entries or `worktreeSetup`. Changing only
    `suiteGate`, `ciTimeoutMs`, `suiteLock`, `suiteSlots`, `suiteTimeoutMs`, `proofTimeoutMs`, `builderChecks`,
-   `fastChecks`, `fastChecksTimeoutMs`, `environmentSignatures` or `protectedPaths`
+   `fastChecks`, `fastChecksTimeoutMs`, `environmentSignatures`, `protectedPaths` or `reviewPartLines`
    in `.crew/project.json` does not require re-onboarding.
    Write a brief with
    `skills/lane-brief/SKILL.md`, then run `crew start <brief>` in the checkout.

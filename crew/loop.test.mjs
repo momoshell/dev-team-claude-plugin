@@ -1831,6 +1831,39 @@ test('a green finish run writes a fused report and a finish-ready row with the m
   assert.equal(BODY.includes('## Finish'), false)
   assert.equal(Object.hasOwn(ready, 'mutations'), false)
 
+  const split = fakes({ spec: { ...finishSpec(), reviewPartLines: 4 }, unseated: ['planner'],
+    reviewPaths: ' M lib/a.mjs\0 M cli/b.mjs\0', paths: 'M  lib/a.mjs\0M  cli/b.mjs\0' })
+  const run = split.deps.run
+  split.deps.run = (input) => input.args.includes('--numstat')
+    ? { ...green(), stdout: ['2\t1\tlib/a.mjs', '3\t1\tcli/b.mjs', ''].join('\0') } : run(input)
+  assert.equal((await split.go()).status, 'done')
+  const envelopes = split.rows.filter((row) => row.event === 'envelope' && row.role === 'reviewer')
+    .sort((a, b) => Number(a.id.split('.').at(-1)) - Number(b.id.split('.').at(-1)))
+  const assignments = envelopes.map((row) => row.reviewAssignment)
+  const parts = [{ id: 'part-1', paths: ['cli/b.mjs'] }, { id: 'part-2', paths: ['lib/a.mjs'] }]
+  assert.deepEqual(assignments.map((a) => a && (a.paths ? { id: a.id, paths: a.paths } : { id: a.id, parts: a.parts })), [...parts, { id: 'seam', parts }])
+  assert.equal(new Set(envelopes.map((row) => row.id)).size, 3)
+  assert.deepEqual([...new Set(assignments.map((a) => a.roundId))], [envelopes[0].id])
+  const splitReport = JSON.parse(split.writes.get('/virtual/task/finish-report.json'))
+  assert.deepEqual(splitReport.reviews, [{ verdict: 'pass', findings: [] }])
+  assert.deepEqual(split.rows.filter((row) => row.status === 'reviewed').map(({ verdict, findings }) => ({ verdict, findings })), splitReport.reviews)
+  assert.equal(splitReport.reviewRounds, 1)
+  assert.equal(split.rows.at(-1).reviewRounds, 1)
+
+  const root = scratchDir(), task = join(root, 'dt-lane', 'lane', 'task'), file = join(root, 'return.md')
+  const planner = { role: 'planner', id: 'lane.planner.1', status: 'done', summary: 'planned', details: { subject: ready.subject, plan_path: '/virtual/task/plan.md' } }
+  mkdirSync(task, { recursive: true })
+  writeFileSync(join(task, 'lean.json'), JSON.stringify({ ...fakes().spec, cwd: root, taskDir: task, reviewPartLines: 4 }))
+  writeFileSync(join(task, 'planner-1.json'), JSON.stringify(planner))
+  writeFileSync(join(task, 'journal.jsonl'), [{ event: 'envelope', role: 'planner', id: planner.id, parsed: planner, defects: [], error: null },
+    { event: 'verdict', status: 'stopped', ...STOP }, ...split.rows].map((row) => `${JSON.stringify(row)}\n`).join(''))
+  writeFileSync(file, 'Keep the cap')
+  const returned = await decideFinish({ lane: 'lane', root, choice: 'return', file,
+    deps: { platform: 'linux', log: () => {}, spawnDetached: () => 4242 } })
+  const resumed = JSON.parse(readFileSync(returned.specPath, 'utf8'))
+  assert.equal(resumed.finish.priorReviewRounds, splitReport.reviewRounds)
+  assert.equal(resumed.reviewPartLines, 4)
+
   const g = fakes({ spec: finishSpec({ guidance: 'Fix it first', priorReviewRounds: 2 }), unseated: ['planner'], review: 2, bounds: { builder: 3 } })
   assert.deepEqual(await g.go(), stopped('round-bound'))
   assert.deepEqual(g.requests[0].feedback.slice(0, 2), [{ id: 'finish-stop', summary: 'The previous lane stopped with the given reason and observation.', reason: STOP.reason, observation: STOP.observation }, { id: 'finish-return', summary: 'The operator supplied guidance for this finish run. It stands for the whole finish run and outranks the plan and a lead ruling where they differ.', guidance: 'Fix it first' }])

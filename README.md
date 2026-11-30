@@ -93,7 +93,9 @@ before its first lane.
   `frontend-svelte`, `ui-design`, `devops`, `ux`, `code-less`, `prose-plain`)
   work in any repo the moment the plugin is installed; the runtime skills
   (`lane-brief`, `crew-recovery`) drive the crew CLI and need
-  this source tree. The operator invokes the runtime skill
+  this source tree. Use [`phase-plan`](skills/phase-plan/SKILL.md) to cut a phase,
+  milestone or epic into lanes before `lane-brief` starts an individual lane.
+  The operator invokes the runtime skill
   [`lane-lessons`](skills/lane-lessons/SKILL.md) to read lane journals and
   propose rules or checks for approval.
   `crew-onboard` owns the split and the foreign-checkout

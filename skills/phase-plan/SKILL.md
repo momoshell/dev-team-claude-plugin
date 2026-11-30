@@ -1,0 +1,34 @@
+---
+name: phase-plan
+description: Use when planning a phase, milestone or epic into lanes.
+---
+
+# Phase plan
+
+1. **Start with the source design and the current base.** Check what already
+   exists before listing work. Separate what the source asks for from what a
+   design note adds.
+2. **Close decisions before filing.** Get the operator's answer to every open
+   question in the source design before filing the board.
+3. **Make each task a complete feature.** A caller or operator must be able to
+   use it end to end. Include every layer it needs. Never split by layer. Put
+   shared groundwork in the first feature that needs it.
+4. **Split only at a real boundary.** Split along sub-behaviours a user can see,
+   where a decision gates part of the work, or where a blocker from another
+   feature lands partway through the work.
+5. **Write the gate first.** Keep a gate per phase. Make its lines executable
+   checks and run them to confirm they fail on the base before feature work
+   starts. Assign each task to one gate line. In its issue, name all the gate
+   lines it turns green. The task is done when those checks pass, including
+   their negative cases.
+6. **Take a thin path through a chain first.** The first task takes one example
+   through the whole flow with pass-through steps and creates the shared tables
+   and interfaces. Include a check that proves a production configuration
+   refuses each pass-through step. Later tasks can run side by side, each
+   replacing one step.
+7. **Decompose late.** File the feature, its decisions and its gate lines. Do
+   not file a step list, a layer split or source line numbers. The lane planner
+   derives the steps against the base.
+8. **Schedule by blockers, not phase order.** A task may start when every
+   blocker it names is closed, regardless of phase. Its gate stays with its
+   phase.

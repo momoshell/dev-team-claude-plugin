@@ -52,12 +52,14 @@ regenerate handling in `crew/checks.mjs` (`rebase-conflict` and its `regenerate`
    that cannot both hold to the operator before dispatch.
    Keep files this change must edit out of `out_of_scope`, name the sibling lane beside each file
    fenced because that lane owns it, and leave other fences intact.
-3. Write the brief to `~/.crew/briefs/<lane>.md`. Use `<project>-<issue>-<slug>` for the lane name (for example,
+3. If the issue names gate lines, run each named check on the base to verify that it exists and fails.
+   Name those gate lines in the brief's Context.
+4. Write the brief to `~/.crew/briefs/<lane>.md`. Use `<project>-<issue>-<slug>` for the lane name (for example,
    `devteam-1962-lane-names`); see `LANE` in `crew/lane-core.mjs` for the allowed characters. Choose `source`, the issue bound by `closes`, whether the
    work is `mechanical`, and what is `out_of_scope`. Use Context pointers to the files and symbols the planner
    should read. A mechanical lane has no planner; use it only for work with no behaviour to judge and no
    protected paths. A new lane uses `shape: standard`.
-4. Start with `crew start ~/.crew/briefs/<lane>.md`. Fix any refusal and retry. In this repo, the checkout's
+5. Start with `crew start ~/.crew/briefs/<lane>.md`. Fix any refusal and retry. In this repo, the checkout's
    copy is `node crew/start.mjs <brief>`. In `ci` mode, `base-red` refuses before creating a worktree.
    Use `--allow-red-base` only for a lane that fixes the base. Start does not wait for running checks;
    `crew lanes` shows the newest base CI state a lane recorded, not live CI.

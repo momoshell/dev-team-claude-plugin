@@ -431,7 +431,8 @@ function retainReturnNotes(d, taskDir, notes) {
 
 const reviewCount = (rows) => Math.max(
   rows.filter((row) => row.counted !== false && row.event === 'verdict' && row.status === 'reviewed').length,
-  new Set(rows.flatMap((row, index) => row.counted !== false && row.event === 'envelope' && row.role === 'reviewer' ? [typeof row.id === 'string' ? row.id : index] : [])).size,
+  new Set(rows.flatMap((row, index) => row.counted !== false && row.event === 'envelope' && row.role === 'reviewer'
+    ? [typeof row.reviewAssignment?.roundId === 'string' ? row.reviewAssignment.roundId : typeof row.id === 'string' ? row.id : index] : [])).size,
 )
 
 // One decision per stop or ready row: the claim is exclusive and taken before any effect, so overlapping decisions cannot both act.

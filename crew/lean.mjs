@@ -124,7 +124,8 @@ function repairPromptFor({ request, spec }) {
 }
 
 function promptFor({ request, spec, source, charters, body, section }) {
-  const { role, id, returnPath, brief, planPath, feedback } = request
+  const { role, id, returnPath, brief, planPath, feedback, reviewAssignment } = request
+  const reviewDiff = 'git diff --no-ext-diff --no-textconv --no-renames --no-relative --ignore-submodules=none'
   const ciGate = spec.suiteGate === 'ci'
   const ciStages = spec.shape === 'finish' && !spec.finish?.planning
     ? 'The loop proves the named tests but does not run the suite (`suiteGate: ci`). CI runs it after the operator publishes the PR. Do not run these stages yourself.'
@@ -140,13 +141,28 @@ function promptFor({ request, spec, source, charters, body, section }) {
     brief,
     ...(planPath ? ['', `Plan path: ${planPath}`] : []),
     ...(role === 'builder' && Array.isArray(spec.builderChecks) && spec.builderChecks.length ? ['', '## Project checks', "Before returning, run each line below in the checkout, as written. They are this project's own fast checks and an exception to the rule against running whole packages. Report each line's command and result in `notes`. The loop does not run them or read their result; " + (ciGate ? "the PR's required CI checks stay the gate." : 'the suite stays the gate.'), ...spec.builderChecks.map((check) => `- ${check}`)] : []),
-    ...(role === 'reviewer' && (spec.shape !== 'finish' || spec.finish?.planning) && !request.deltaReview && !request.reserveReview && !request.recheckReview ? ['', '## Full review', 'No earlier reviewed tree is given: review the whole diff. The round-2 must-fix limit does not apply; any defect in the diff may be a must-fix. Still carry or close each earlier must-fix.'] : []),
+    ...(role === 'reviewer' && (spec.shape !== 'finish' || spec.finish?.planning) && !request.deltaReview && !request.reserveReview && !request.recheckReview ? ['', '## Full review', reviewAssignment ? 'No earlier reviewed tree is given: any defect in your assignment may be a must-fix. Still carry or close each earlier must-fix in Feedback.' : 'No earlier reviewed tree is given: review the whole diff. The round-2 must-fix limit does not apply; any defect in the diff may be a must-fix. Still carry or close each earlier must-fix.'] : []),
     ...(request.recheckReview ? ['', '## Recheck review', `Compare git diff ${request.recheckReview.reviewed}^ ${request.recheckReview.reviewed} with git diff ${request.recheckReview.onto} ${request.recheckReview.rebased} to inspect lane code the rebase or the conflict turn altered. Use git diff ${request.recheckReview.reviewed}^ ${request.recheckReview.onto} to inspect the base's new commits. A must-fix is an earlier finding still unresolved, a defect in lane code the rebase or the conflict turn altered, or a defect where the base's new commits meet the lane's change. A new problem elsewhere in the already-reviewed diff is a should-fix.`] : []),
     ...(request.deltaReview ? ['', '## Delta review', `A must-fix must be an earlier finding still unresolved or a defect in code changed since tree ${request.deltaReview.baseTree}. Use git diff ${request.deltaReview.baseTree} to inspect the delta. Raise a new problem elsewhere as a should-fix.`] : []),
     ...(['reviewer', 'tech-lead'].includes(role) ? ['', '## Builder report', `Tests: ${JSON.stringify(request.builderReport?.tests ?? [])}`, `Notes: ${JSON.stringify(request.builderReport?.notes ?? null)}`, '', '## Changed paths', ...request.changedPaths.map((path) => `- ${JSON.stringify(path)}`)] : []),
     ...(section ? ['', section] : []),
     ...(request.reserveReview ? ['', '## Reserve re-review', `Review only the fix since tree ${request.reserveReview.baseTree} against the prior findings below, including regressions introduced by that fix. Use git diff ${request.reserveReview.baseTree} to inspect the fix. Do not raise unrelated defects in the earlier diff. This is the final review: pass or stop.`] : []),
     '',
+    ...(reviewAssignment ? [
+      `## Review assignment: ${reviewAssignment.id}`,
+      `Whole diff for context: ${reviewDiff} ${reviewAssignment.wholeBase} ${reviewAssignment.tree} --`,
+      `Assignment range: ${reviewDiff} ${reviewAssignment.base} ${reviewAssignment.tree} --`,
+      ...(reviewAssignment.parts ? [
+        `Parts: ${JSON.stringify(reviewAssignment.parts)}`,
+        'Review only behaviour that crosses parts: callers and callees, or producers and consumers of types, schemas and wire shapes. Do not report defects local to a part.',
+      ] : [
+        `Assigned paths: ${JSON.stringify(reviewAssignment.paths)}`,
+        'Read each assigned path in full (read deleted paths on the base) and report on those paths only. Other paths and the whole diff are context.',
+      ]),
+      'Scope requirements, failure modes, test-diff checks and coverage to this assignment. Report the paths you inspected, not coverage of the whole diff. The review limits above still apply.',
+      'The prior findings in Feedback belong only to this assignment. Carry or close them under their original IDs, even if their paths moved or are outside this range. List at most five findings for this assignment.',
+      '',
+    ] : []),
     '## Feedback',
     JSON.stringify(feedback ?? []),
     '',

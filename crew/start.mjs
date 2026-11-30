@@ -261,6 +261,7 @@ export async function startLane({ briefPath, checkout, allowRedBase = false, dep
     suiteGate, ciTimeoutMs: project.ciTimeoutMs,
     ...(suiteLock === undefined ? {} : { suiteLock }),
     ...(project.suiteSlots === undefined ? {} : { suiteSlots: project.suiteSlots }),
+    ...(project.reviewPartLines === undefined ? {} : { reviewPartLines: project.reviewPartLines }),
     ...(project.builderChecks === undefined ? {} : { builderChecks: project.builderChecks }),
     ...(project.fastChecks === undefined ? {} : { fastChecks: project.fastChecks }),
     ...(project.fastChecksTimeoutMs === undefined ? {} : { fastChecksTimeoutMs: project.fastChecksTimeoutMs }),

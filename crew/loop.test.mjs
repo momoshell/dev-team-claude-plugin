@@ -1831,17 +1831,19 @@ test('a green finish run writes a fused report and a finish-ready row with the m
   assert.equal(BODY.includes('## Finish'), false)
   assert.equal(Object.hasOwn(ready, 'mutations'), false)
 
-  const split = fakes({ spec: { ...finishSpec(), reviewPartLines: 4 }, unseated: ['planner'],
-    reviewPaths: ' M lib/a.mjs\0 M cli/b.mjs\0', paths: 'M  lib/a.mjs\0M  cli/b.mjs\0' })
+  const splitOptions = { spec: { ...finishSpec(), reviewPartLines: 4 }, unseated: ['planner'],
+    reviewPaths: ' M lib/a.mjs\0 M cli/b.mjs\0', paths: 'M  lib/a.mjs\0M  cli/b.mjs\0' }
+  const splitStat = '2\t1\tlib/a.mjs\0' + '3\t1\tcli/b.mjs\0'
+  const split = fakes(splitOptions)
   const run = split.deps.run
-  split.deps.run = (input) => input.args.includes('--numstat')
-    ? { ...green(), stdout: ['2\t1\tlib/a.mjs', '3\t1\tcli/b.mjs', ''].join('\0') } : run(input)
+  split.deps.run = (input) => input.args.includes('--numstat') ? { ...green(), stdout: splitStat } : run(input)
   assert.equal((await split.go()).status, 'done')
   const envelopes = split.rows.filter((row) => row.event === 'envelope' && row.role === 'reviewer')
     .sort((a, b) => Number(a.id.split('.').at(-1)) - Number(b.id.split('.').at(-1)))
   const assignments = envelopes.map((row) => row.reviewAssignment)
   const parts = [{ id: 'part-1', paths: ['cli/b.mjs'] }, { id: 'part-2', paths: ['lib/a.mjs'] }]
-  assert.deepEqual(assignments.map((a) => a && (a.paths ? { id: a.id, paths: a.paths } : { id: a.id, parts: a.parts })), [...parts, { id: 'seam', parts }])
+  const splitAssignments = [...parts, { id: 'seam', parts }]
+  assert.deepEqual(assignments.map((a) => a && (a.paths ? { id: a.id, paths: a.paths } : { id: a.id, parts: a.parts })), splitAssignments)
   assert.equal(new Set(envelopes.map((row) => row.id)).size, 3)
   assert.deepEqual([...new Set(assignments.map((a) => a.roundId))], [envelopes[0].id])
   const splitReport = JSON.parse(split.writes.get('/virtual/task/finish-report.json'))
@@ -1870,6 +1872,26 @@ test('a green finish run writes a fused report and a finish-ready row with the m
   assert.equal(count(g, 'reviewer'), 1)
   for (const bad of [{ guidance: 5 }, { priorReviewRounds: -1 }, { priorReviewRounds: 1.5 }]) {
     assert.deepEqual(await fakes({ spec: finishSpec(bad), unseated: ['planner'] }).go(), stopped('invalid-input'))
+  }
+
+  const smallStat = '1\t1\tlib/a.mjs\0'
+  const wholeBase = 'c'.repeat(40), firstTree = 'e'.repeat(40), repairedTree = 'f'.repeat(40)
+  for (const [stat, expected] of [[smallStat, []], [splitStat, splitAssignments]]) {
+    const repair = fakes({ ...splitOptions, review: 1,
+      checkedTree: answers({ ...green(), stdout: firstTree }, { ...green(), stdout: repairedTree }) })
+    const numstat = [], run = repair.deps.run
+    repair.deps.run = (input) => {
+      if (!input.args.includes('--numstat')) return run(input)
+      numstat.push(input.args.slice(-3, -1))
+      return { ...green(), stdout: numstat.length === 1 ? smallStat : stat }
+    }
+    assert.equal((await repair.go()).status, 'done')
+    assert.deepEqual(numstat, [[wholeBase, firstTree], [firstTree, repairedTree]])
+    const rereviews = repair.requests.filter((request) => request.role === 'reviewer').slice(1)
+    assert.deepEqual(rereviews.map((request) => request.reviewAssignment), expected.length ? expected.map((assignment) => ({
+      ...assignment, base: firstTree, tree: repairedTree, wholeBase, roundId: rereviews[0]?.id,
+    })) : [undefined])
+    for (const request of rereviews) assert.equal(Object.hasOwn(request, 'deltaReview'), false)
   }
 })
 

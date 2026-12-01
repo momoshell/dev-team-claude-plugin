@@ -19,7 +19,8 @@ const HERE = dirname(fileURLToPath(import.meta.url))
 const SERVER = join(HERE, 'acp-server.ts')
 const BRIDGE = join(HERE, '..', 'acp-bridge.mjs')
 const SESSION = 'pi-session-under-test'
-const sleep = (ms) => new Promise((done) => setTimeout(done, ms))
+const realSetTimeout = setTimeout // Socket polling still uses real time when a test mocks the warning clock.
+const sleep = (ms) => new Promise((done) => realSetTimeout(done, ms))
 // A bounded wait whose timer is cleared, so a won race never holds the file open.
 function within(value, ms, fallback) {
   let timer
@@ -41,19 +42,24 @@ function withEnv(vars, fn) {
 function stubPi() {
   const handlers = new Map()
   const prompts = []
+  const steers = []
   const pi = {
     on(name, fn) { if (!handlers.has(name)) handlers.set(name, []); handlers.get(name).push(fn) },
     sendUserMessage(content) { prompts.push(content) },
+    sendMessage(message, options) { steers.push({ message, options }) },
   }
-  return { pi, handlers, prompts }
+  return { pi, handlers, prompts, steers }
 }
 
 async function harness({ env = {}, connect = true, sessionId = () => SESSION } = {}) {
   const dir = scratchDir('acp-srv-')
   const socketPath = join(dir, 'acp.sock')
   const ctx = { aborts: 0, idle: false, sessionManager: { getSessionId: sessionId }, abort() { ctx.aborts += 1 }, isIdle() { return ctx.idle } }
-  const { pi, handlers, prompts } = stubPi()
-  withEnv({ CREW_ACP_SOCKET: socketPath, CREW_ACP_GATED_TOOLS: undefined, CREW_ACP_PERMISSION_TIMEOUT_MS: undefined, ...env }, () => acpServer(pi))
+  const { pi, handlers, prompts, steers } = stubPi()
+  withEnv({
+    CREW_ACP_SOCKET: socketPath, CREW_ACP_GATED_TOOLS: undefined, CREW_ACP_PERMISSION_TIMEOUT_MS: undefined,
+    CREW_ACP_WAIT_S: undefined, CREW_ACP_PARTIAL_RETURN_ELIGIBLE: undefined, ...env,
+  }, () => acpServer(pi))
   const emit = (name, fields = {}) => {
     let last
     for (const fn of handlers.get(name) || []) last = fn({ type: name, ...fields }, ctx)
@@ -89,7 +95,7 @@ async function harness({ env = {}, connect = true, sessionId = () => SESSION } =
   const answer = (req, optionId) => send({ jsonrpc: '2.0', id: req.id, result: { outcome: { outcome: 'selected', optionId } } })
   const permissionRequests = () => frames.filter((f) => f.method === 'session/request_permission')
   const close = () => { try { client?.destroy() } catch {} emit('session_shutdown', { reason: 'quit' }) }
-  return { ctx, emit, frames, send, wait, request, flush, answer, permissionRequests, prompts, open, close, socketPath, get client() { return client } }
+  return { ctx, emit, frames, send, wait, request, flush, answer, permissionRequests, prompts, steers, open, close, socketPath, get client() { return client } }
 }
 
 async function withSession(options = {}) {
@@ -124,13 +130,32 @@ test('pi publishes cumulative usage after each assistant message before settleme
   } finally { h.close() }
 })
 
-test('running pi accounting resets per prompt without changing final agent_end usage', async () => {
-  const h = await withSession()
+test('running pi accounting resets per prompt without changing final agent_end usage', async (t) => {
+  const env = { CREW_ACP_WAIT_S: '1', CREW_ROLE: 'builder' }
+  const h = await withSession({ env: { ...env, CREW_ACP_PARTIAL_RETURN_ELIGIBLE: '1' } })
   try {
+    let ms = 0
+    t.mock.method(process.hrtime, 'bigint', () => BigInt(ms) * 1_000_000n)
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const tick = (delta) => { ms += delta; t.mock.timers.tick(delta) }
     h.emit('message_end', { message: { role: 'assistant', usage: { input: 999 } } })
     for (const id of [5, 6]) {
       h.send({ jsonrpc: '2.0', id, method: 'session/prompt', params: { sessionId: SESSION, prompt: [{ type: 'text', text: 'work' }] } })
       await h.flush()
+      if (id === 5) tick(500)
+      else {
+        tick(350)
+        assert.equal(h.steers.length, 0, 'the settled first prompt does not steer the second')
+        tick(499)
+        assert.equal(h.steers.length, 0, 'no warning at 849ms into the second prompt')
+        tick(1)
+        assert.equal(h.steers.length, 1, 'the active prompt gets a warning at 850ms')
+        const { message, options } = h.steers[0]
+        assert.deepEqual(options, { deliverAs: 'steer' })
+        assert.match(message.content, /Return now.*status: "insufficient".*summary and details\.summary.*omit details\.gap.*details\.notes.*what is built, what is verified, and what remains/)
+        tick(150)
+        assert.equal(h.steers.length, 1, 'the warning is sent only once')
+      }
       const message = { role: 'assistant', usage: { input: 2 } }
       h.emit('message_end', { message })
       h.emit('agent_end', { messages: [message] })
@@ -140,6 +165,14 @@ test('running pi accounting resets per prompt without changing final agent_end u
       assert.deepEqual(done.result.usage, { inputTokens: 2 })
     }
     assert.deepEqual(h.frames.filter((f) => f.params?.update?.sessionUpdate === 'usage_update').map((f) => f.params.update.usage), [{ inputTokens: 2 }, { inputTokens: 2 }])
+
+    const ineligible = await withSession({ env })
+    try {
+      ineligible.send({ jsonrpc: '2.0', id: 5, method: 'session/prompt', params: { sessionId: SESSION, prompt: [{ type: 'text', text: 'work' }] } })
+      await ineligible.flush()
+      tick(850)
+      assert.equal(ineligible.steers.length, 0, 'a builder without the eligibility flag gets no warning')
+    } finally { ineligible.close() }
   } finally { h.close() }
 })
 

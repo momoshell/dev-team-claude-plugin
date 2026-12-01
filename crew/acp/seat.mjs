@@ -257,7 +257,7 @@ function laneContext({ arms, role, laneTaskDir, workdir, definition, deps, requi
   if (role !== 'planner' && advisorContext({ taskDir: laneTaskDir, env: { CREW_TASK_DIR: laneTaskDir } }).scope_source === 'absent') refusal(`the advisor cannot read the lane's planner return`)
 }
 
-export async function runAcpSeat({ definition, cwd, taskDir, prompt, sessionFile, binaries = {}, deps = {} }) {
+export async function runAcpSeat({ definition, cwd, taskDir, prompt, sessionFile, partialReturnEligible, binaries = {}, deps = {} }) {
   if (!definition || typeof definition !== 'object') throw new Error('definition must be an object')
   if (!['claude', 'pi', 'muse'].includes(definition.agent)) throw new Error(`unsupported agent: ${definition.agent}`)
   if (!nonempty(cwd)) throw new Error('cwd must be a nonempty string')
@@ -494,7 +494,10 @@ export async function runAcpSeat({ definition, cwd, taskDir, prompt, sessionFile
         if (!statSync(file).isFile()) throw new Error(`granted skill ${JSON.stringify(file)} is not a file`)
       }
       writePiAgentDir({ agentDir: piAdapter.piSeatAgentDir({ taskDir: runtime, role }), grants, cwd: workdir, env, role })
-      launch = piAdapter.acpLaunch({ ...spec, bin: pi, model: piModel })
+      launch = piAdapter.acpLaunch({
+        ...spec, bin: pi, model: piModel,
+        env: { ...spec.env, CREW_ACP_WAIT_S: String(waitS), CREW_ACP_PARTIAL_RETURN_ELIGIBLE: partialReturnEligible === true ? '1' : '0' },
+      })
     } else {
       museAdapter.writeSeatSkills({ taskDir: runtime, grants })
       launch = museAdapter.acpLaunch({ ...spec, bin: muse, model, writes, piBinary: grants.subagent ? resolveConsultPi().command : undefined })

@@ -251,6 +251,7 @@ export async function runLean(spec, deps = {}) {
       try {
         turn = await d.runAcpSeat({
           definition, cwd: spec.cwd, taskDir: spec.taskDir, prompt, sessionFile, briefText: spec.brief,
+          partialReturnEligible: request.partialReturnEligible,
           deps: { appendFileSync: guardedAppend },
         })
         if (recordError) throw recordError

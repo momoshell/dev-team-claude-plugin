@@ -46,7 +46,8 @@ After an `acp-seat-deadline` cut, the one rerun gets the original prompt plus a 
 the previous attempt was cut after its effective limit without a return, partial
 changes remain in the worktree, a long-running command may have been killed, and
 the seat must return before the limit. Other turn errors keep the prompt unchanged;
-a second cut stops `seat-unmeasured`.
+a second cut stops `seat-unmeasured`. A pi builder turn that can continue gets one
+warning at 85% of the limit to return its partial work instead.
 See [ADR-060](../../docs/adr/adr-060-local-roster-overrides.md).
 
 ## Checking seat availability

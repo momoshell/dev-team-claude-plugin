@@ -2400,7 +2400,9 @@ test('a failed conflict turn is undone and a second publishing conflict gets a t
         ? { ...green(), stdout: 'list.txt\0' } : run(input)
     }
     const result = await f.go()
-    assert.equal(builderTurns(f).filter((r) => r.feedback[0]?.id === 'rebase-conflict').length, mode === 'moved-base' ? 2 : 1, mode)
+    const conflictRequests = builderTurns(f).filter((r) => r.feedback[0]?.id === 'rebase-conflict')
+    assert.equal(conflictRequests.length, mode === 'moved-base' ? 2 : 1, mode)
+    for (const request of conflictRequests) assert.equal(request.partialReturnEligible, false, mode)
     if (mode === 'resolved-escalation') {
       assert.deepEqual(result, stopped('seat-escalated'))
       assert.deepEqual(f.rows.at(-1).observation, { role: 'builder', reason: 'escalate', envelope: escalation, question })

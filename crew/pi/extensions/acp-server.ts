@@ -32,7 +32,9 @@ import { unlinkSync } from 'node:fs'
 import { readOnlyCommandResult } from '../../acp-permission.mjs'
 import { SIGNAL_REFUSAL, signalCommandResult } from '../../acp-signal.mjs'
 import { ACP_PROTOCOL_VERSION, ACP_STOP_REASONS, ACP_UPDATE_KINDS } from '../../acp-client.mjs'
+import { sampledBudget } from '../../host-sleep.mjs'
 
+const WAIT_WARNING_FRACTION = 0.85
 const GATED_TOOLS_ENV = 'CREW_ACP_GATED_TOOLS'
 const PERMISSION_TIMEOUT_ENV = 'CREW_ACP_PERMISSION_TIMEOUT_MS'
 const DEFAULT_GATED_TOOLS = Object.freeze(['bash', 'edit', 'write', 'powershell'])
@@ -112,6 +114,10 @@ export default function acpServerExtension(pi: any) {
   // Fixed at launch: only a read-only seat has its refused commands explained.
   const readOnlySeat = process.env.CREW_READ_ONLY === '1'
   const seatPid = Number(process.env.CREW_SEAT_PID)
+  const waitS = Number(process.env.CREW_ACP_WAIT_S)
+  const partialReturnEligible = process.env.CREW_ROLE === 'builder' && process.env.CREW_ACP_PARTIAL_RETURN_ELIGIBLE === '1'
+  const warningMs = partialReturnEligible && Number.isSafeInteger(waitS) && waitS > 0 ? waitS * 1000 * WAIT_WARNING_FRACTION : 0
+  const returnNow = 'Pi wait limit warning: Return now by writing the issued return file. Set status: "insufficient", include summary and details.summary, omit details.gap, and use details.notes to say what is built, what is verified, and what remains.'
 
   let ctx: any = null
   let server: any = null
@@ -142,6 +148,7 @@ export default function acpServerExtension(pi: any) {
   function finishPrompt(stopReason: any) {
     if (!prompt) return undefined
     const { id, messages, outcome, lastStopReason, lastErrorMessage } = prompt
+    prompt.stopWaitWarning?.()
     prompt = null
     const usage = usageFrom(messages)
     const reason = stopReason ?? stopReasonFor(outcome, lastStopReason)
@@ -178,6 +185,7 @@ export default function acpServerExtension(pi: any) {
 
   function cancel(params: any) {
     if (!prompt || (params?.sessionId != null && params.sessionId !== sessionId)) return
+    prompt.stopWaitWarning?.()
     dropPermissions('ACP permission cancelled')
     cancelledRun = true
     if (ctx) ctx.abort()
@@ -209,6 +217,13 @@ export default function acpServerExtension(pi: any) {
       const text = blocks.filter((block: any) => block?.type === 'text' && typeof block.text === 'string').map((block: any) => ({ type: 'text', text: block.text }))
       if (!text.length) return fail(id, INVALID_PARAMS, 'session/prompt carried no text block')
       prompt = { id, messages: [], runningUsage: {}, outcome: null, lastStopReason: null, lastErrorMessage: undefined }
+      if (warningMs) prompt.stopWaitWarning = sampledBudget(warningMs).watch(() => {
+        try {
+          if (client && !client.destroyed && !client.readableEnded && ctx?.isIdle() === false) {
+            pi.sendMessage({ customType: 'crew-wait-limit-warning', content: returnNow, display: true }, { deliverAs: 'steer' })
+          }
+        } catch (err: any) { note(`wait limit warning failed: ${err?.message || err}`) }
+      })
       pi.sendUserMessage(text)
       return undefined
     }
@@ -246,6 +261,7 @@ export default function acpServerExtension(pi: any) {
   }
 
   function detach() {
+    prompt?.stopWaitWarning?.()
     client = null
     buffer = ''
     prompt = null

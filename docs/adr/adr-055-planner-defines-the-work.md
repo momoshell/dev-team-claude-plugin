@@ -1,6 +1,6 @@
 # ADR-055 — The planner defines the work, code checks red and green, the reviewer judges
 
-**Status:** builder (§3) and planner (§2) parts ratified 2026-11-03 by operator decision on `~/.crew/reviews/adr-055-readout-2026-11-03.md`; §1, §7, §8 and §12 ratified 2026-11-04 by operator decision D14 in `~/.crew/reviews/codebase-2026-11-04.md`; §6 pre-check base refresh (#2403), first-round-only refresh (#2433) and concurrent judge reviews (#2425) ratified 2026-11-16 by operator decision; 2026-11-17 amendment (#2437) supersedes §§2–3 test selection and §10's logic mandate and extends §5 review with the no-test default; 2026-11-18 amendment (#2459) records §6 pending build-suite cancellation; clarifications 2026-11-17 (#2438, tests named in issues) and 2026-11-16 (#2419, retired brief suite and escalation/review counting) record the current rules; §6 round budgets stay proposed until about 10 lanes run on b1514's round budgets · **Owner:** operator ·
+**Status:** builder (§3) and planner (§2) parts ratified 2026-11-03 by operator decision on `~/.crew/reviews/adr-055-readout-2026-11-03.md`; §1, §7, §8 and §12 ratified 2026-11-04 by operator decision D14 in `~/.crew/reviews/codebase-2026-11-04.md`; §6 pre-check base refresh (#2403), first-round-only refresh (#2433) and concurrent judge reviews (#2425) ratified 2026-11-16 by operator decision; 2026-11-17 amendment (#2437) supersedes §§2–3 test selection and §10's logic mandate and extends §5 review with the no-test default; 2026-11-18 amendment (#2459) records §6 pending build-suite cancellation; clarifications 2026-11-17 (#2438, tests named in issues) and 2026-11-16 (#2419, retired brief suite and escalation/review counting) record the current rules; §6 round budgets stay proposed until about 10 lanes run on b1514's round budgets; §12 amendment 2026-12-01 (#2614): unnamed interfaces or harness shapes and planner split proposals over verification infrastructure (#2615) require an operator decision · **Owner:** operator ·
 **Relates to:** ADR-052 (P1 brief, P3 acceptance gate, §6 the loop), ADR-053 (rejected here), ADR-054 (amended
 here), ADR-038 (superseded here), ADR-030 (superseded here), ADR-051 (finish shape), ADR-048 and ADR-049 (superseded
 here)
@@ -298,8 +298,11 @@ to extend the plan's scope, which the builder may not edit. Earlier tallies agre
 A lane stops for the operator only when it needs a decision or something only the operator can give:
 
 1. The ask cannot be done as written: a brief premise is false on main, or the ask contradicts the code or itself.
-2. The fix needs a decision outside the brief: changing `out_of_scope`, breaking a public contract, dropping data, or
-   a security trade-off.
+2. The fix needs a decision outside the brief: changing `out_of_scope`, breaking a public contract, dropping data,
+   a security trade-off, or a new interface or harness shape the issue does not name.
+   If part of a feature needs verification infrastructure that the brief's gate check does not use, the planner
+   returns `escalate` before the build with a split proposal for the operator to decide, not `insufficient` or a
+   unilateral split (#2615).
 3. The lane needs something only the operator has: credentials, an account, or a provider authentication failure
    (401 or 403).
 4. On a judge lane, the builder and reviewer still dispute a must-fix after the tech-lead's second review.
@@ -311,7 +314,7 @@ Everything else goes to the seat that can fix it:
 |---|---|
 | Unfinished work, a large change | the builder keeps working; it is never a reason to return |
 | A file the change reaches is missing from `files_in_scope` | the builder edits it and names it (ADR-045) |
-| A gap in the plan | the planner, which revises the plan |
+| A gap in the plan that needs no operator decision | the planner, which revises the plan |
 | A test or the suite breaks after the change, a reviewer must-fix, a rebase conflict | the builder |
 | A provider 429, 529 or 5xx | the bounded retry |
 | An envelope that fails the schema | the repair turn |

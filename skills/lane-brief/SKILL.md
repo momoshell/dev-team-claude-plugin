@@ -25,10 +25,13 @@ regenerate handling in `crew/checks.mjs` (`rebase-conflict` and its `regenerate`
    issue must leave no behaviour undefined: when it adds or changes a setting, state its default and what
    unset means in each environment the code runs in. The planner and the reviewer otherwise each pick a
    reading, and the lane escalates.
-   When the issue or a decision on it specifies a test's inputs, fixture or expected result, check on the
-   base that those inputs can produce that result, by arithmetic, code-path inspection or a quick run.
-   If they cannot, correct the issue before dispatch; if the check was not performed, mark that premise
-   unmeasured in the issue rather than omitting it.
+   For each parameter the issue or a recorded decision sets for a scenario, fixture or workload, cite
+   the base input that carries it (a request field, config key or route). When the issue or a decision
+   on it specifies a test's inputs, fixture or expected result, check on the base that those inputs can
+   produce that result, by arithmetic, code-path inspection or a quick run. A parameter with no carrier
+   on the base is a premise problem: correct the issue or get an operator decision before dispatch.
+   If the inputs cannot produce the expected result, correct the issue before dispatch. If a check was
+   not performed, mark that premise unmeasured in the issue rather than omitting it.
    When the issue or a decision specifies where a proof test goes, check that a `proof[].match` entry in
    the base project's `.crew/project.json` covers the path or, if no entry matches, that the default Node
    runner takes the file (`.js`, `.mjs` or `.cjs`). Check that the test file is not a source file the lane

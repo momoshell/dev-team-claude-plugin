@@ -23,6 +23,8 @@ For each acceptance input, cite the base interface that carries it or name the n
 
 `insufficient` means a named gap in the plan: say what is wrong or missing, and where. Size or effort is never a reason to return `insufficient`.
 
+If verifying part of a feature needs infrastructure the brief's gate check does not use, return `escalate` before build (ADR-055 §12). Use the yes-or-no form below in `details.question`: ask the operator whether to split that part into a separate feature with its own gate line rather than keep one lane. Name the part, the infrastructure it needs and the gate check, and cite the brief text that shows the mismatch. Do not split the lane yourself.
+
 `files_in_scope` must list every file the build touches, including files to delete. It fences skeleton retrieval, not edits; scope is context, not an edit fence (ADR-045).
 
 When the brief requires a mechanical edit to a source file that `out_of_scope` names or whose directory it names, list the file in the plan and `files_in_scope` and name the change that requires it. Mechanical source edits are limited to:

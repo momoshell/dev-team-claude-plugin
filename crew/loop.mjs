@@ -1208,7 +1208,7 @@ export async function runLoop(spec, deps = {}) {
         return { ...previous.result, reused: true }
       }
       if (role === 'reviewer' && spec.reviewPartLines !== undefined) {
-        const base = options.reserveReview?.baseTree ?? options.deltaReview?.baseTree ?? wholeBase
+        const base = (isFinish ? reviewedTree : options.reserveReview?.baseTree ?? options.deltaReview?.baseTree) ?? wholeBase
         const stat = await callCheck('review-numstat', d.run, { cwd, command: 'git', args: ['diff', ...REVIEW_DIFF_FLAGS, '--numstat', '-z', base, checkedTree, '--'] }, { command: true })
         const parts = stat.status === 'green' ? partitionReview(stat.stdout, spec.reviewPartLines) : null
         if (!parts) return { halt: await stop('paths-unmeasured', journaled(stat)) }
@@ -1445,9 +1445,7 @@ export async function runLoop(spec, deps = {}) {
         if (halt) return halt
 
         // ADR-051 Amendment 2: repair and moved-head reviews run even at the cap.
-        const reviewed = await stage('review', () => reviewTurn('reviewer', priorFindings, { singleTurn: isFinish, free: uncountedReview,
-          ...(spec.reviewPartLines !== undefined && reviewedTree ? { deltaReview: { baseTree: reviewedTree } } : {}),
-        }))
+        const reviewed = await stage('review', () => reviewTurn('reviewer', priorFindings, { singleTurn: isFinish, free: uncountedReview }))
         if (reviewed.halt) return reviewed.halt
         if (reviewed.reused) break
         const review = reviewed.envelope

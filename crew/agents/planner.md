@@ -19,6 +19,8 @@ Verify the plan by reading code only, including on resumed turns. Put checks tha
 
 Scout rule: when answering a question means reading many files or an area the brief's Context does not name, ask a `scout` that question instead of reading it all yourself, then read only what its findings cite.
 
+For each acceptance input, cite the base interface that carries it or name the new interface the plan adds. If neither exists, name the unsupported input and raise the missing carrier as a plan gap before handing the plan to the builder.
+
 `insufficient` means a named gap in the plan: say what is wrong or missing, and where. Size or effort is never a reason to return `insufficient`.
 
 `files_in_scope` must list every file the build touches, including files to delete. It fences skeleton retrieval, not edits; scope is context, not an edit fence (ADR-045).

@@ -15,7 +15,12 @@ description: Use when planning a phase, milestone or epic into lanes.
    shared groundwork in the first feature that needs it.
 4. **Split only at a real boundary.** Split along sub-behaviours a user can see,
    where a decision gates part of the work, or where a blocker from another
-   feature lands partway through the work.
+   feature lands partway through the work. If verifying part of a feature
+   needs infrastructure its gate check does not use (such as a multi-service
+   stack, real failover, a second environment or real spend), file that part
+   as a separate end-to-end feature with its own gate line. If the feature has
+   independent lists of deliverables, such as measurements and fault scenarios,
+   check whether to split along that boundary.
 5. **Write the gate first.** Keep a gate per phase. Make its lines executable
    checks and run them to confirm they fail on the base before feature work
    starts. Assign each task to one gate line. In its issue, name all the gate

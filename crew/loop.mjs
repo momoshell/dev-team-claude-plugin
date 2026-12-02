@@ -15,7 +15,8 @@
 // A red suite or proof with at least 30 seconds of run sleep credit gets one unchanged-tree re-run (ADR-054 §1).
 // Otherwise a red suite can re-run once on a project-declared environment signature.
 // Finish repairs its first ordinary suite red and stops on a second red or an unmeasured suite.
-// Only the checked tree is committed. A clean disjoint publishing rebase on build or judge repeats only proof;
+// Only the checked tree is committed for publishing; stops checkpoint on a separate ref.
+// A clean disjoint publishing rebase on build or judge repeats only proof;
 // lock-only moves can repeat proof, fast checks and scoped review without the suite.
 // Reviewed moves spend one of at most three rechecks.
 // Git dropping the change as upstream stops nothing-to-commit at either move.
@@ -29,6 +30,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { resolveAgents } from './agents.mjs'
 import { readBaseCi } from './base-ci.mjs'
+import { captureCheckpoint } from './checkpoint.mjs'
 import {
   CHECK_REASONS, FINISH_REVIEW_ROUNDS, MAX_CI_REPAIRS, ciActions, commitChanges, openPullRequest, parseStatus, pushCiRepair, rebaseBranch, runSuite, validFastChecks, validGenerated, validReviewPartLines, validSuiteSlots, validTimeout, waitForRequiredChecks,
 } from './checks.mjs'
@@ -297,6 +299,15 @@ export function commitBody({ source, isFinish, tier, stop, finishReviews, measur
 
 export async function runLoop(spec, deps = {}) {
   if (!spec || typeof spec !== 'object' || Array.isArray(spec)) return refusal('invalid-input')
+  const checkpoint = async () => {
+    try {
+      const capture = deps.captureCheckpoint ?? captureCheckpoint
+      const result = await capture({ lane: spec.id, cwd: spec.cwd, taskDir: spec.taskDir })
+      if (typeof result?.checkpoint === 'string' && HEX_OID.test(result.checkpoint)) return { checkpoint: result.checkpoint }
+      if (text(result?.checkpointReason)) return { checkpoint: null, checkpointReason: result.checkpointReason }
+    } catch { /* a capture seam must not change the stop */ }
+    return { checkpoint: null, checkpointReason: 'checkpoint capture unmeasured' }
+  }
   const early = async (reason) => {
     const result = refusal(reason)
     const journal = { journal: async (row) => appendFile(join(spec.taskDir, 'journal.jsonl'), `${JSON.stringify(row)}\n`), ...deps }.journal
@@ -304,7 +315,7 @@ export async function runLoop(spec, deps = {}) {
     let at
     try { at = (deps.now ?? Date.now)() } catch {}
     try {
-      await journal({ event: 'verdict', lane: spec.id, stage: null, status: 'stopped', reason, ...(Number.isFinite(at) ? { at } : {}) })
+      await journal({ event: 'verdict', lane: spec.id, stage: null, status: 'stopped', reason, ...await checkpoint(), ...(Number.isFinite(at) ? { at } : {}) })
     } catch (error) {
       let detail
       try { detail = describe(error) } catch { detail = { code: null, message: 'unprintable error' } }
@@ -471,7 +482,7 @@ export async function runLoop(spec, deps = {}) {
       reviewRound.halt ??= { reason: closed, observation }
       return refusal(reviewRound.halt.reason)
     }
-    await emit('verdict', { status: 'stopped', reason: closed, observation })
+    await emit('verdict', { status: 'stopped', reason: closed, observation, ...await checkpoint() })
     return refusal(closed)
   }
   // ADR-055 §7: a raise replaces seats without widening existing round bounds.

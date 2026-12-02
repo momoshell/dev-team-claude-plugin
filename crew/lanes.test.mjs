@@ -207,19 +207,29 @@ test('a finish return preserves a concurrent stop in either order without revivi
   try {
     const ready = { event: 'finish-ready' }, decision = { event: 'finish-decision', choice: 'return' }
     const stop = { event: 'verdict', stage: null, status: 'stopped', reason: 'seat-unmeasured' }
+    const question = 'Which contract applies?\nShould we keep the old one?'
+    const seat = { role: 'builder', envelope: { status: 'escalate', summary: 'Builder blocked' }, question }
+    const seatStop = { ...stop, reason: 'seat-escalated', observation: { ...seat, lead: 'Lead accepted' } }
+    const leadStop = { ...stop, reason: 'lead-escalated', observation: { ...seat, lead: { summary: 'Operator input needed', details: { decision: 'escalate' } } } }
     const start = { event: 'stage-start', stage: 'build' }
-    for (const [name, rows, status, reason] of [
+    for (const [name, rows, status, reason, summary = null, stopQuestion = null] of [
+      ['lead-stop', [ready, decision, leadStop, { event: 'stage-end' }], 'stopped', 'lead-escalated', 'Operator input needed', question],
+      ['seat-stop', [ready, seatStop, decision], 'stopped', 'seat-escalated', 'Builder blocked', question],
       ['stop-first', [ready, stop, decision], 'stopped', 'seat-unmeasured'],
       ['decision-first', [ready, decision, stop], 'stopped', 'seat-unmeasured'],
-      ['stop-after-ready', [ready, { ...stop, reason: 'invalid-input' }], 'stopped', 'invalid-input'],
-      ['returned', [stop, ready, decision], 'returned', null],
-      ['run-before-decision', [ready, stop, start, decision], 'running', null],
-      ['run-after-decision', [ready, decision, stop, start], 'running', null],
+      ['stop-after-ready', [leadStop, ready, { ...stop, reason: 'invalid-input' }], 'stopped', 'invalid-input'],
+      ['question-only', [{ ...leadStop, observation: { question } }], 'stopped', 'lead-escalated', null, question],
+      ['returned', [leadStop, ready, decision], 'returned', null],
+      ['run-before-decision', [ready, leadStop, start, decision], 'running', null],
+      ['run-after-decision', [ready, decision, seatStop, start], 'running', null],
+      ['done', [leadStop, { event: 'pr', pr: { url: PR } }], 'done', null],
     ]) {
       w.lane(name, rows)
       const row = JSON.parse(w.run(['--json']).out).find((r) => r.lane === name)
       assert.equal(row.status, status, name)
       assert.equal(row.reason, reason, name)
+      assert.equal(row.stop_summary, summary, name)
+      assert.equal(row.stop_question, stopQuestion, name)
     }
   } finally { w.done() }
 })

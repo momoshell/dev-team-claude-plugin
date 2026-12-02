@@ -80,7 +80,59 @@ function firstRowTime(path) {
   return null
 }
 
-export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, now = Date.now } = {}) {
+export function journalState(rows) {
+  // Ignore stage ends, advisor rows and in-flight checks after a stop when choosing the state.
+  let lastIndex = rows.findLastIndex((row, index) => !stateless(rows, row, index) && !supersededReturn(rows, row, index))
+  if (lastIndex < 0) lastIndex = rows.findLastIndex((row) => row.event !== 'ci-progress' && !baseCiCheck(row))
+  // `crew finish --accept` appends a `pr` row then a `finish-decision` row: a pr row after the last
+  // finish-ready, followed only by those, is the lane's state.
+  const ready = rows.findLastIndex((row) => row.event === 'finish-ready')
+  if (rows[lastIndex]?.event === 'finish-decision') {
+    const tailIndex = rows.findLastIndex((row, index) => !stateless(rows, row, index) && row.event !== 'finish-decision')
+    const tail = rows[tailIndex]
+    // A returned finish can start or stop before its parent records the decision.
+    if ((tail?.event === 'pr' && isObject(tail.pr) && tailIndex > ready)
+      || (rows[lastIndex].choice === 'return' && ready >= 0 && tailIndex > ready)) lastIndex = tailIndex
+  }
+  const last = rows[lastIndex]
+  const terminalIndex = rows.findLastIndex((row, index) => row.event === 'finish-ready' || (row.event === 'finish-decision' && !supersededReturn(rows, row, index)))
+  const terminal = rows[terminalIndex]
+  let status = 'unknown', reason = null, running = false
+  if (!last) return { last, status, reason, running, stop: null }
+  if (terminal?.event === 'finish-ready' && !(last.event === VERDICT_EVENT && last.status === 'stopped' && lastIndex > terminalIndex)
+    && !(last.event === 'pr' && isObject(last.pr) && last.actor === 'operator' && lastIndex > terminalIndex)
+    && !rows.some((row, index) => index > terminalIndex && row.launchedAt > terminalIndex && supersededReturn(rows, row, index))) {
+    status = 'ready-for-operator'
+  } else if (terminal?.choice === 'abandon') {
+    status = 'abandoned'
+  } else if (terminal?.choice === 'return' && !rows.slice(ready >= 0 ? ready + 1 : terminalIndex + 1).some((row) => row.event === 'stage-start' || (row.event === VERDICT_EVENT && row.status === 'stopped'))) {
+    status = 'returned'
+  } else if (last.event === VERDICT_EVENT) {
+    status = nonEmpty(last.status) ? last.status : 'unknown'
+    reason = typeof last.reason === 'string' ? last.reason : null
+    if (!nonEmpty(last.status)) reason = 'final verdict records no status'
+    running = status === 'reviewed'
+  } else if (last.event === 'pr' && isObject(last.pr) && last.awaitingCi !== true) {
+    status = 'done'
+  } else {
+    status = 'running'; running = true
+  }
+  return { last, status, reason, running, stop: status === 'stopped' ? stopDetails(last.observation) : null }
+}
+
+function stopDetails(observation) {
+  const lead = isObject(observation?.lead)
+  const envelope = lead ? observation.lead : observation?.envelope
+  const text = (value) => nonEmpty(value) ? value : null
+  return {
+    seat: lead ? 'lead' : text(observation?.role),
+    decision: text(envelope?.details?.decision) ?? (lead ? null : text(envelope?.status)),
+    summary: text(envelope?.summary),
+    question: text(observation?.question),
+  }
+}
+
+export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, now = Date.now, includeStopText = false } = {}) {
   if (!nonEmpty(crewRoot)) throw new TypeError('crewRoot must be a non-empty path')
   const root = resolve(crewRoot)
   const archive = resolve(archiveRoot ?? join(dirname(root), '.crew-journal-archive'))
@@ -280,7 +332,7 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
       reason: nonEmpty(baseCheck.reason) ? baseCheck.reason : null, sha: nonEmpty(baseCheck.baseCommit) ? baseCheck.baseCommit : null,
       recorded_at: rowTime(baseCheck.at), override: baseCheck.override === true } : null
     let ci, ciSettled = false
-    let latest_stage = null, status = 'unknown', reason = null, running = false, started_at = null, lastAt = null
+    let latest_stage = null, started_at = null, lastAt = null
     for (const row of rows) {
       if (baseCiCheck(row)) continue
       const at = rowTime(row.at)
@@ -348,45 +400,15 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
     }
     const open_stages = openPhases.map((phase) => phase.name)
     latest_stage = open_stages.at(-1) ?? latest_stage
-    // Ignore stage ends, advisor rows and in-flight checks after a stop when choosing the state.
-    let last = rows.findLast((row, index) => !stateless(rows, row, index) && !supersededReturn(rows, row, index))
-      ?? rows.findLast((row) => row.event !== 'ci-progress' && !baseCiCheck(row))
-    // `crew finish --accept` appends a `pr` row then a `finish-decision` row: a pr row after the last
-    // finish-ready, followed only by those, is the lane's state.
-    const ready = rows.findLastIndex((row) => row.event === 'finish-ready')
-    if (last?.event === 'finish-decision') {
-      const tail = rows.findLast((row, index) => !stateless(rows, row, index) && row.event !== 'finish-decision')
-      // A returned finish can start or stop before its parent records the decision.
-      if ((tail?.event === 'pr' && isObject(tail.pr) && tail.index > ready)
-        || (last.choice === 'return' && ready >= 0 && tail?.index > ready)) last = tail
-    }
-    const terminalIndex = rows.findLastIndex((row, index) => row.event === 'finish-ready' || (row.event === 'finish-decision' && !supersededReturn(rows, row, index)))
-    const terminal = rows[terminalIndex]
+    let { last, status, reason, running, stop } = journalState(rows)
     if (error || !last) {
       reason = error ?? (rows.length ? 'task journal has no state rows' : skipped_malformed ? 'task journal has no readable rows' : 'task journal is empty')
-    } else if (terminal?.event === 'finish-ready' && !(last.event === VERDICT_EVENT && last.status === 'stopped' && last.index > terminalIndex)
-      && !(last.event === 'pr' && isObject(last.pr) && last.actor === 'operator' && last.index > terminalIndex)
-      && !rows.some((row, index) => index > terminalIndex && row.launchedAt > terminalIndex && supersededReturn(rows, row, index))) {
-      status = 'ready-for-operator'
-    } else if (terminal?.choice === 'abandon') {
-      status = 'abandoned'
-    } else if (terminal?.choice === 'return' && !rows.slice(ready >= 0 ? ready + 1 : terminalIndex + 1).some((row) => row.event === 'stage-start' || (row.event === VERDICT_EVENT && row.status === 'stopped'))) {
-      status = 'returned'
-    } else if (last.event === VERDICT_EVENT) {
-      status = nonEmpty(last.status) ? last.status : 'unknown'
-      reason = typeof last.reason === 'string' ? last.reason : null
-      if (!nonEmpty(last.status)) reason = 'final verdict records no status'
-      running = status === 'reviewed'
-    } else if (last.event === 'pr' && isObject(last.pr) && last.awaitingCi !== true) {
-      status = 'done'
-    } else {
-      status = 'running'; running = true
     }
     if (found.archived && running) { status = 'stopped'; reason = 'archived-without-terminal-row'; running = false }
     if (!found.archived && !error && deadRun({ rows, taskDir: join(found.dir, 'task'), alive: memoAlive, readFileSync: (path, encoding) => {
       if (!within(found.dir, path)) throw new Error('run pid resolves outside the lane')
       return readFileSync(path, encoding)
-    } })) { status = 'stopped'; reason = 'run-died'; running = false }
+    } })) { status = 'stopped'; reason = 'run-died'; running = false; stop = null }
     if (ci && status === 'stopped') {
       if ((reason?.startsWith('ci-') && CHECK_REASONS.includes(reason)) || reason === 'red-after-environment-rerun') {
         const observation = last?.observation
@@ -448,6 +470,8 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
     return {
       source: 'lean', adw_id: leanIdentity(found.lane), goal: found.lane, repo_slug: `dt-${found.lane}`, task_slug: found.lane,
       latest_stage, open_stages, status, reason, running, phases, seats, pr, hand_finished, pr_actor,
+      // The visualizer also serializes run summaries; only the CLI opts into stop text.
+      ...(includeStopText ? { stop_summary: stop?.summary ?? null, stop_question: stop?.question ?? null } : {}),
       ...(ci ? { ci } : {}),
       base_ci, base_ci_repository: nonEmpty(baseCheck?.repository) ? baseCheck.repository : null,
       base_ci_branch: nonEmpty(baseCheck?.base) ? baseCheck.base : null,

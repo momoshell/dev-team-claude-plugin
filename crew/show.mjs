@@ -1,7 +1,7 @@
 // crew show <lane> [<role>] [--json]
 //
 // Read-only view of a lane's recorded seat sessions (ADR-052 section 1). With a lane alone it
-// lists each seat and the session files it recorded; with a role it prints that seat's
+// shows the current stop, if any, and lists each seat and its session files; with a role it prints that seat's
 // sessions as readable text, or with --json the recorded JSONL bytes untouched. A lane is the
 // live crew directory or, when that is gone, its newest archive. Nothing here launches a seat
 // or writes a file.
@@ -13,7 +13,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { LANE, isObject } from './lane-core.mjs'
 import { deriveMembers } from './protocols.mjs'
-import { createLeanSource } from './lean-source.mjs'
+import { createLeanSource, journalState } from './lean-source.mjs'
 const ROLE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$/
 class ShowRefusal extends Error {}
 
@@ -129,7 +129,10 @@ export function showLane({ lane, role, json = false, deps = {} }) {
   }
 
   if (role === undefined) {
-    return seats.map(([name]) => {
+    const { reason, stop } = journalState(rows)
+    const missing = 'not recorded'
+    const heading = stop ? `Stop reason: ${reason || missing}\nSeat: ${stop.seat ?? missing}\nDecision: ${stop.decision ?? missing}\nSummary: ${stop.summary ?? missing}\nQuestion:\n${stop.question ?? missing}\n\n` : ''
+    return heading + seats.map(([name]) => {
       const { agent, model, transport } = seatOf(name)
       const { files, reason } = sessionsOf(name, transport)
       return `${name}  ${agent}  ${model}  ${transport}\n${files.length ? files.map((file) => `  ${file.rel}\n`).join('') : `  ${reason}\n`}`

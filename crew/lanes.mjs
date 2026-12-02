@@ -15,7 +15,7 @@ import { probeAlive } from './run-pid.mjs'
 const shown = (value) => (typeof value === 'string' && value !== '' ? value : 'not recorded')
 
 function listedRuns({ root, archiveRoot, all, alive = probeAlive }) {
-  return createLeanSource({ crewRoot: root, archiveRoot, alive }).listRuns().filter((run) => all || !run.archived)
+  return createLeanSource({ crewRoot: root, archiveRoot, alive, includeStopText: true }).listRuns().filter((run) => all || !run.archived)
 }
 
 const laneRow = (run) => ({
@@ -23,6 +23,8 @@ const laneRow = (run) => ({
   status: run.status,
   latest_stage: run.latest_stage,
   reason: run.reason,
+  stop_summary: run.stop_summary,
+  stop_question: run.stop_question,
   pr: run.pr?.url ?? null,
   archived: run.archived,
   // null when the journal itself could not be read: its rows were never counted.

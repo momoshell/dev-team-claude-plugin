@@ -10,7 +10,7 @@ crew onboard (--check <draft.json> | --seats) [--checkout <dir>] # calibrate the
 crew start <brief.md> [--checkout <dir>] [--allow-red-base] # worktree + journal + a detached lane
 crew lanes [--all] [--json]                          # list lanes from their journals
 crew steps [--since <ISO date>] [--json]             # report lane steps, stops and conflict paths
-crew show <lane> [<role>] [--json]                   # read a lane's recorded seat sessions
+crew show <lane> [<role>] [--json]                   # a lane's current stop, checkpoint and recorded seat sessions
 crew finish <lane>                                   # report a stopped or ready lane, read-only
 crew finish <lane> --accept [--notes <file>] | --return <file> | --abandon
 crew record-pr <lane> --pr <url>                     # record a hand-opened PR for a stopped or quiet ready-for-operator lane

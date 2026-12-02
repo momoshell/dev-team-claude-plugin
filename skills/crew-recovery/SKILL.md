@@ -14,12 +14,15 @@ Read first, decide second, remove last.
 ## Read a stopped lane
 
 - `crew lanes [--all] [--json]` lists lanes with status, latest stage, stop
-  reason and PR, read from each lane journal (`crew/lanes.mjs`). A run its
+  reason and PR, read from each lane journal (`crew/lanes.mjs`). `--json` also
+  carries `stop_summary` and `stop_question` from the latest stop, null while the
+  lane runs, after it is done, or when the stop recorded neither. A run its
   recorded pid proves dead lists as `stopped` with reason `run-died` (`deadRun`
   in `crew/run-pid.mjs`). It never reports a process as alive. `crew lanes`
   signals no process; `crew closeout`, and `crew finish --return` or
   `--abandon` of a dead run, stop proven seat groups.
-- `crew show <lane>` lists the last recorded checkpoint, each seat and its recorded sessions;
+- `crew show <lane>` prints the current stop (reason, seat, decision, summary and the full
+  question), the last recorded checkpoint, and each seat with its recorded sessions;
   `crew show <lane> <role>` prints that seat's session as text and `--json`
   prints the recorded JSONL untouched (`crew/show.mjs`). Read-only.
 - The lane journal is `~/.crew/dt-<lane>/<lane>/task/journal.jsonl`: one JSON row per

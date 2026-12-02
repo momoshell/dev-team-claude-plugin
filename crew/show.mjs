@@ -11,7 +11,8 @@ import { readFileSync, readdirSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { LANE, isObject } from './lane-core.mjs'
+import { HEX_OID, LANE, isObject } from './lane-core.mjs'
+import { checkpointRef } from './checkpoint.mjs'
 import { deriveMembers } from './protocols.mjs'
 import { createLeanSource, journalState } from './lean-source.mjs'
 const ROLE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$/
@@ -75,7 +76,7 @@ export function showLane({ lane, role, json = false, deps = {} }) {
   const text = (path) => attempt(path, (file) => d.readFileSync(file, 'utf8'))
 
   const laneDir = join(d.crewRoot, `dt-${lane}`)
-  let crewDir = null
+  let crewDir = null, archived = false
   const liveStat = stat(join(laneDir, lane))
   if (liveStat) {
     if (!liveStat.isDirectory()) throw new ShowRefusal(`lane ${lane}: ${join(laneDir, lane)} is not a directory`)
@@ -83,9 +84,14 @@ export function showLane({ lane, role, json = false, deps = {} }) {
   } else {
     const archives = (attempt(laneDir, d.readdirSync) ?? []).filter((name) => name.startsWith(`${lane}.archive-`)).sort().reverse()
     crewDir = archives.map((name) => join(laneDir, name)).find((path) => stat(path)?.isDirectory()) ?? null
+    archived = crewDir !== null
   }
   const archiveRoot = d.archiveRoot ?? join(dirname(d.crewRoot), '.crew-journal-archive')
-  if (!crewDir) crewDir = createLeanSource({ crewRoot: d.crewRoot, archiveRoot }).resolveLane(lane)?.dir ?? null
+  if (!crewDir) {
+    const found = createLeanSource({ crewRoot: d.crewRoot, archiveRoot }).resolveLane(lane)
+    crewDir = found?.dir ?? null
+    archived = found?.archived ?? false
+  }
   if (!crewDir) throw new ShowRefusal(`unknown lane ${lane}: no crew directory ${join(laneDir, lane)}, no ${lane}.archive-* beside it, and none in ${archiveRoot}`)
 
   const crewPath = join(crewDir, 'crew.json')
@@ -132,7 +138,12 @@ export function showLane({ lane, role, json = false, deps = {} }) {
     const { reason, stop } = journalState(rows)
     const missing = 'not recorded'
     const heading = stop ? `Stop reason: ${reason || missing}\nSeat: ${stop.seat ?? missing}\nDecision: ${stop.decision ?? missing}\nSummary: ${stop.summary ?? missing}\nQuestion:\n${stop.question ?? missing}\n\n` : ''
-    return heading + seats.map(([name]) => {
+    const stops = rows.filter((row) => row.event === 'verdict' && row.status === 'stopped' && Object.hasOwn(row, 'checkpoint'))
+    const last = stops.findLast((row) => typeof row.checkpoint === 'string' && HEX_OID.test(row.checkpoint))
+    const checkpoint = stops.length === 0 ? '' : `${archived ? 'historical checkpoint' : 'checkpoint'} ${checkpointRef(lane)}`
+      + `${last ? ` (last recorded: ${last.checkpoint})` : ' (no SHA recorded)'}`
+      + `${stops.at(-1).checkpoint === null ? '; latest capture failed' : ''}\n`
+    return heading + checkpoint + seats.map(([name]) => {
       const { agent, model, transport } = seatOf(name)
       const { files, reason } = sessionsOf(name, transport)
       return `${name}  ${agent}  ${model}  ${transport}\n${files.length ? files.map((file) => `  ${file.rel}\n`).join('') : `  ${reason}\n`}`

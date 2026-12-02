@@ -5,7 +5,7 @@ import { cpSync, mkdirSync, readdirSync, readFileSync, renameSync, symlinkSync, 
 import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 import { projectHash } from './onboard.mjs'
-import { git as repoGit, gitResult, scratchDir } from '../test/helpers.mjs'
+import { git as repoGit, gitResult, scratchDir, treeDigest } from '../test/helpers.mjs'
 import { decideFinish, FinishRefusal, finishLane } from './finish.mjs'
 import { LOOP_REASONS, runLoop } from './loop.mjs'
 import { main as lanes } from './lanes.mjs'
@@ -17,6 +17,7 @@ const PR = { number: 73, url: 'https://example.test/pr/73', state: 'OPEN', headR
 const finding = { id: 'R1', severity: 'must-fix', location: 'lib.mjs:1', summary: 'Fix the defect', trigger: 'bad input' }
 const green = () => ({ status: 'green', reason: null, code: 0, signal: null, stdout: '', stderr: '', timedOut: false })
 const MUTATION = { check: 'A1', file: 'lib.mjs', find: 'old', replace: 'new' }
+const fakeCheckpoint = { checkpoint: null, checkpointReason: 'virtual worktree' }
 
 test('non-green proof checks name their full captured output artifact (#2410)', async () => {
   const taskDir = scratchDir('loop-proof-output-')
@@ -171,6 +172,7 @@ function fakes(options = {}) {
     realpath: async (path) => path,
     writeFile: async (path, content) => { if (options.writeError) throw Object.assign(new Error('denied'), { code: options.writeError }); writes.set(path, String(content)) },
     journal: options.journal ?? (async (row) => { rows.push(structuredClone(row)) }),
+    captureCheckpoint: () => fakeCheckpoint,
     now: () => 0,
     runSeat: async (request) => {
       calls.push(`seat:${request.role}`); requests.push(structuredClone(request))
@@ -462,7 +464,7 @@ test('a judge lane with no tech-lead seat stops seat-unmeasured at the start and
   for (const tier of ['judge', 'build']) {
     const f = fakes({ spec: { tier }, unseated: ['tech-lead'], edit: (v) => { if (v.role === 'planner') v.details.judge = 'needs review'; return v } })
     assert.deepEqual(await f.go(), stopped('seat-unmeasured'))
-    if (tier === 'judge') { assert.deepEqual(f.calls, []); assert.deepEqual(f.rows, [{ event: 'verdict', lane: 'lane', stage: null, status: 'stopped', reason: 'seat-unmeasured', at: 0 }]) }
+    if (tier === 'judge') { assert.deepEqual(f.calls, []); assert.deepEqual(f.rows, [{ event: 'verdict', lane: 'lane', stage: null, status: 'stopped', reason: 'seat-unmeasured', ...fakeCheckpoint, at: 0 }]) }
     else assert.equal(count(f, 'builder'), 0)
   }
 })
@@ -770,7 +772,7 @@ test('a suite timeoutMs above 2147483647 is refused as invalid-input before any 
     const f = fakes({ spec: { suite: { command: 'node', timeoutMs } } })
     assert.deepEqual(await f.go(), stopped('invalid-input'))
     assert.deepEqual(f.calls, [])
-    assert.deepEqual(f.rows, [{ event: 'verdict', lane: 'lane', stage: null, status: 'stopped', reason: 'invalid-input', at: 0 }])
+    assert.deepEqual(f.rows, [{ event: 'verdict', lane: 'lane', stage: null, status: 'stopped', reason: 'invalid-input', ...fakeCheckpoint, at: 0 }])
   }
   const f = fakes({ spec: { suite: { command: 'node', timeoutMs: 2147483647 } } })
   assert.equal((await f.go()).status, 'done')
@@ -1288,13 +1290,13 @@ test('an unsupported shape, invalid input or unsound seam is refused before depe
     const f = fakes({ spec })
     assert.deepEqual(await f.go(), stopped(reason), JSON.stringify(spec))
     assert.deepEqual(f.calls, [])
-    assert.deepEqual(f.rows, spec.id === '' || Object.hasOwn(spec, 'taskDir') && spec.taskDir === undefined ? [] : [{ event: 'verdict', lane: 'lane', stage: null, status: 'stopped', reason, at: 0 }])
+    assert.deepEqual(f.rows, spec.id === '' || Object.hasOwn(spec, 'taskDir') && spec.taskDir === undefined ? [] : [{ event: 'verdict', lane: 'lane', stage: null, status: 'stopped', reason, ...fakeCheckpoint, at: 0 }])
   }
   for (const name of ['runSeat', 'journal', 'readFile', 'proveTests', 'openPullRequest', 'run']) {
     const f = fakes({ deps: { [name]: undefined } })
     assert.deepEqual(await f.go(), stopped('invalid-input'), name)
     assert.deepEqual(f.calls, [])
-    assert.deepEqual(f.rows, name === 'journal' ? [] : [{ event: 'verdict', lane: 'lane', stage: null, status: 'stopped', reason: 'invalid-input', at: 0 }])
+    assert.deepEqual(f.rows, name === 'journal' ? [] : [{ event: 'verdict', lane: 'lane', stage: null, status: 'stopped', reason: 'invalid-input', ...fakeCheckpoint, at: 0 }])
   }
   assert.deepEqual(await runLoop(null, {}), stopped('invalid-input'))
   const { status, reason, pr } = await runLoop(fakes().spec)
@@ -1357,7 +1359,9 @@ test('the loop imports only its pinned modules and only the lean bridge imports 
   const dir = fileURLToPath(new URL('.', import.meta.url))
   const source = readFileSync(join(dir, 'loop.mjs'), 'utf8')
   const specifiers = [...source.matchAll(/^(?:import|} from|export [^\n]* from)[^'\n]*'([^']+)'/gm)].map((m) => m[1]).sort()
-  assert.deepEqual(specifiers, ['./agents.mjs', './base-ci.mjs', './checks.mjs', './lane-core.mjs', './onboard.mjs', './proof.mjs', './protocols.mjs', 'node:async_hooks', 'node:crypto', 'node:fs/promises', 'node:path', 'node:util'])
+  assert.deepEqual(specifiers, ['./agents.mjs', './base-ci.mjs', './checkpoint.mjs', './checks.mjs', './lane-core.mjs', './onboard.mjs', './proof.mjs', './protocols.mjs', 'node:async_hooks', 'node:crypto', 'node:fs/promises', 'node:path', 'node:util'])
+  const checkpointImports = [...readFileSync(join(dir, 'checkpoint.mjs'), 'utf8').matchAll(/from ['"]([^'"]+)['"]/g)].map((m) => m[1]).sort()
+  assert.deepEqual(checkpointImports, ['./lane-core.mjs', 'node:child_process', 'node:crypto', 'node:fs', 'node:path'])
   const baseCi = readFileSync(join(dir, 'base-ci.mjs'), 'utf8')
   const baseCiImports = [...baseCi.matchAll(/from ['"]([^'"]+)['"]/g)].map((m) => m[1]).sort()
   assert.deepEqual(baseCiImports, ['./checks.mjs', 'node:child_process', 'node:util'])
@@ -1951,7 +1955,7 @@ test('an early refusal journals one stopped verdict row with its reason, and non
     const f = fakes(options)
     assert.deepEqual(await f.go(), stopped(reason))
     assert.deepEqual(f.calls, [])
-    assert.deepEqual(f.rows, [{ event: 'verdict', lane: 'lane', stage: null, status: 'stopped', reason, at: 0 }])
+    assert.deepEqual(f.rows, [{ event: 'verdict', lane: 'lane', stage: null, status: 'stopped', reason, ...fakeCheckpoint, at: 0 }])
   }
   for (const options of [{ spec: { id: '' } }, { spec: { taskDir: undefined } }, { deps: { journal: undefined } }]) {
     const f = fakes(options)
@@ -1966,22 +1970,59 @@ test('an early refusal journals one stopped verdict row with its reason, and non
   const f = fakes({ spec: { taskDir, brief: '' } })
   delete f.deps.journal
   assert.deepEqual(await f.go(), stopped('invalid-input'))
-  assert.deepEqual(JSON.parse(readFileSync(join(taskDir, 'journal.jsonl'), 'utf8')), { event: 'verdict', lane: 'lane', stage: null, status: 'stopped', reason: 'invalid-input', at: 0 })
+  assert.deepEqual(JSON.parse(readFileSync(join(taskDir, 'journal.jsonl'), 'utf8')), { event: 'verdict', lane: 'lane', stage: null, status: 'stopped', reason: 'invalid-input', ...fakeCheckpoint, at: 0 })
   for (const now of [() => NaN, () => { throw new Error('clock') }]) {
     const f = fakes({ spec: { brief: '' }, deps: { now } })
     assert.deepEqual(await f.go(), stopped('invalid-input'))
-    assert.deepEqual(f.rows, [{ event: 'verdict', lane: 'lane', stage: null, status: 'stopped', reason: 'invalid-input' }])
+    assert.deepEqual(f.rows, [{ event: 'verdict', lane: 'lane', stage: null, status: 'stopped', reason: 'invalid-input', ...fakeCheckpoint }])
   }
 })
 
 test('a lead accept of a mechanical builder escalate stops seat-escalated with the builder question and never commits (S1-4)', async () => {
-  const f = fakes({ spec: { tier: 'mechanical' }, lead: 'accept', edit: (v) => {
+  const root = scratchDir('loop-checkpoint-'), cwd = join(root, 'dt-lane'), taskDir = join(root, 'task')
+  mkdirSync(taskDir)
+  repoGit(root, 'init', '-qb', 'main')
+  writeFileSync(join(root, '.gitignore'), 'ignored.txt\nstaged.txt\n')
+  writeFileSync(join(root, 'lib.mjs'), 'base\n')
+  writeFileSync(join(root, 'deleted.txt'), 'delete me\n')
+  repoGit(root, 'add', '.gitignore', 'lib.mjs', 'deleted.txt')
+  repoGit(root, 'commit', '-qm', 'base')
+  repoGit(root, 'worktree', 'add', '-qb', 'lane', cwd)
+
+  const g = (...args) => repoGit(cwd, ...args).trim()
+  writeFileSync(join(cwd, 'lib.mjs'), 'staged\n')
+  writeFileSync(join(cwd, 'staged.txt'), 'staged addition\n')
+  g('add', '-f', 'lib.mjs', 'staged.txt')
+  writeFileSync(join(cwd, 'lib.mjs'), 'on disk\n')
+  writeFileSync(join(cwd, 'staged.txt'), 'addition on disk\n')
+  unlinkSync(join(cwd, 'deleted.txt'))
+  mkdirSync(join(cwd, 'tests'))
+  writeFileSync(join(cwd, 'tests', 'unplanned.txt'), 'new file\n')
+  writeFileSync(join(cwd, 'ignored.txt'), 'not in checkpoint\n')
+  const head = g('rev-parse', 'HEAD'), indexPath = g('rev-parse', '--path-format=absolute', '--git-path', 'index')
+  const index = readFileSync(indexPath), worktree = treeDigest(cwd)
+
+  const f = fakes({ spec: { tier: 'mechanical', cwd, taskDir }, deps: { repoState: () => '' }, lead: 'accept', edit: (v) => {
     if (v.role === 'builder') { v.status = 'escalate'; v.details.question = 'Which file?' }
     return v
   } })
+  delete f.deps.captureCheckpoint
   assert.deepEqual(await f.go(), stopped('seat-escalated'))
-  assert.equal(f.rows.find((r) => r.event === 'verdict' && r.reason === 'seat-escalated').observation.question, 'Which file?')
+  const verdict = f.rows.find((r) => r.event === 'verdict' && r.reason === 'seat-escalated')
+  assert.equal(verdict.observation.question, 'Which file?')
   assert.equal(f.calls.some((c) => c === 'commit' || c === 'publish'), false)
+  const { checkpoint } = verdict
+  assert.match(checkpoint ?? '', /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/, `missing checkpoint: ${verdict.checkpointReason}`)
+  assert.equal(g('rev-parse', 'refs/crew/lane/checkpoint'), checkpoint)
+  assert.equal(g('rev-list', '--parents', '-1', checkpoint), `${checkpoint} ${head}`)
+  assert.equal(g('ls-tree', '-r', '--name-only', checkpoint), '.gitignore\nlib.mjs\nstaged.txt\ntests/unplanned.txt')
+  assert.equal(g('show', `${checkpoint}:lib.mjs`), 'on disk')
+  assert.equal(g('show', `${checkpoint}:staged.txt`), 'addition on disk')
+  assert.equal(g('show', `${checkpoint}:tests/unplanned.txt`), 'new file')
+  assert.equal(g('symbolic-ref', 'HEAD'), 'refs/heads/lane')
+  assert.equal(g('rev-parse', 'HEAD'), head)
+  assert.deepEqual(readFileSync(indexPath), index)
+  assert.equal(treeDigest(cwd), worktree)
 })
 
 test('a test proven as base-package-absent says so in the commit and PR body, never red on the old source', async () => {

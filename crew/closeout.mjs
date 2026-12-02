@@ -1,19 +1,19 @@
 // crew closeout <lane> — close a merged lane or discard an ended lane with no PR or a CLOSED PR.
 //
-// Three steps, in this order, each checked:
-//   1. git worktree remove <worktree>   (never --force, so git refuses a worktree with uncommitted changes)
-//   2. git branch -D <lane>             (local only)
-//   3. move ~/.crew/dt-<lane> to ~/.crew-journal-archive/dt-<lane> (or a free .archive-<n> suffix on re-archive)
+// Remove the worktree without force, delete the local branch and checkpoint ref,
+// then move ~/.crew/dt-<lane> to ~/.crew-journal-archive/dt-<lane> (or a free .archive-<n> suffix).
 // Plain closeout requires a MERGED PR in the worktree's origin repository, with the lane branch's tip as its head.
 // Discard permits stopped or abandoned lanes, published lanes with a done verdict, and quiet lanes without journal state.
 // A recorded PR must be CLOSED, including after accept or a planning return.
-// It refuses tips on neither a remote-tracking ref nor the base. Discard skips git for an absent worktree.
-// Checks precede removal; a failed archive move leaves the lane directory for a retry.
+// It refuses tips on neither a remote-tracking ref nor the base. With an absent worktree,
+// discard skips branch checks and uses the saved repository locator for the checkpoint.
+// Checks precede removal; a failed checkpoint deletion or archive move leaves the lane directory for a retry.
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { homedir } from 'node:os'
-import { basename, dirname, join } from 'node:path'
+import { basename, dirname, isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { checkpointGitEnv, checkpointRef, readCheckpointRepo } from './checkpoint.mjs'
 import { createLeanSource } from './lean-source.mjs'
 import { stateless, supersededReturn } from './lean-journal-order.mjs'
 import { LANE, isObject, parseJournalRows, within } from './lane-core.mjs'
@@ -144,9 +144,11 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
     if (view?.state !== 'MERGED') refuse(`pull request #${pr.number} is not merged (${String(view?.state)})`)
   }
 
-  let tip, branch = 'unchecked'
+  let tip, commonDir, branch = 'unchecked'
   if (!absent) {
-  const mainCheckout = dirname(must(run, 'git rev-parse', 'git', ['-C', worktree, 'rev-parse', '--path-format=absolute', '--git-common-dir']).trim())
+  commonDir = must(run, 'git rev-parse', 'git', ['-C', worktree, 'rev-parse', '--path-format=absolute', '--git-common-dir']).replace(/\n$/, '')
+  if (!isAbsolute(commonDir)) refuse('git rev-parse did not name an absolute common directory')
+  const mainCheckout = dirname(commonDir)
   if (!discard) {
     const origin = repoOf(must(run, 'git remote get-url', 'git', ['-C', worktree, 'remote', 'get-url', 'origin']).trim())
     const prRepo = repoOf(pr.url.replace(/\/pull\/\d+$/, ''))
@@ -205,6 +207,12 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
     } else branch = 'absent'
   }
   const reaped = reapLaneSeats({ dir: found.dir, alive, kill, spawnSync: run, sleep, now })
+  if (absent) {
+    try { commonDir = readCheckpointRepo(taskDir) } catch (error) { refuse(`cannot read checkpoint repository: ${error.code ?? error.message}`) }
+  }
+  if (commonDir) must(run, 'git checkpoint deletion', 'git', [
+    '-c', 'core.hooksPath=/dev/null', `--git-dir=${commonDir}`, 'update-ref', '--no-deref', '-d', checkpointRef(lane),
+  ], { cwd: commonDir, env: checkpointGitEnv() })
   try {
     mkdir(archive, { recursive: true })
     rename(laneDir, archivedDir)

@@ -76,8 +76,8 @@ refuses OPEN or MERGED PRs (use plain closeout after merge or discard after clos
 other finish records, runs not proven stopped, dirty worktrees, and tips on neither
 a remote-tracking ref nor the base. An absent worktree is skipped on retry; its
 branch is not checked. It
-removes the worktree without force before deleting only the local branch and
-archiving the journal; the remote branch and visualizer are unchanged. Closeout
+removes the worktree without force before deleting the local branch and
+checkpoint ref and archiving the journal; the remote branch and visualizer are unchanged. Closeout
 and discard stop proven seat groups and report unproven ones (`reapLaneSeats` in
 `crew/seat-reap.mjs`). Before removing a present worktree, both commands also
 send SIGTERM to individual processes whose executable resolves inside it, then
@@ -88,6 +88,24 @@ directories could not be checked. Unproven stops and unavailable checks do not
 block removal. If the worktree is already absent, both process checks are skipped.
 
 `crew update` refuses unless the crew home is on branch `stable` with no tracked changes; `--force` only overrides the refusal when processes still run from the home.
+
+### Stop checkpoints
+
+On each recorded stop, crew snapshots the lane's tracked files and non-ignored
+untracked files at `refs/crew/<lane>/checkpoint`. This is a local commit with the
+lane's HEAD as its parent. It does not move the lane branch, stage files, or
+publish anything. `crew finish <lane> --return <file>` still uses the worktree.
+A crash does not create a checkpoint. A failed capture leaves the stop unchanged
+and records `checkpoint: null` and `checkpointReason` in the verdict.
+
+`crew show <lane>` reports the last recorded checkpoint and flags a failed latest
+capture. In the repository that owns the lane, use
+`git show refs/crew/<lane>/checkpoint` to inspect the ref and
+`git diff <older-sha> <newer-sha>` to compare two SHAs from the journal. To restore
+files, run `git worktree add --detach <fresh-path> refs/crew/<lane>/checkpoint`
+(or use the wanted SHA). Inspect that checkout and copy the files you want back
+into the lane worktree before returning. Save wanted work before either form of
+`crew closeout` deletes the checkpoint ref. An archived listing is historical.
 
 ## The model
 

@@ -19,7 +19,7 @@ Read first, decide second, remove last.
   in `crew/run-pid.mjs`). It never reports a process as alive. `crew lanes`
   signals no process; `crew closeout`, and `crew finish --return` or
   `--abandon` of a dead run, stop proven seat groups.
-- `crew show <lane>` lists each seat and its recorded sessions;
+- `crew show <lane>` lists the last recorded checkpoint, each seat and its recorded sessions;
   `crew show <lane> <role>` prints that seat's session as text and `--json`
   prints the recorded JSONL untouched (`crew/show.mjs`). Read-only.
 - The lane journal is `~/.crew/dt-<lane>/<lane>/task/journal.jsonl`: one JSON row per
@@ -39,6 +39,25 @@ Read first, decide second, remove last.
   `secondsReason: 'clock-unmeasured'` means unknown timing, not a zero-length run.
   After closeout, use the archived journal and resolve the filename beside it in
   the archived task directory; closeout keeps the output files with the journal.
+
+### Recover files from a stop
+
+A recorded stop can leave a local commit at `refs/crew/<lane>/checkpoint` without
+moving the lane branch or publishing. A killed process or `run-died` does not
+create a checkpoint. If the last capture failed, the verdict has
+`checkpoint: null` and `checkpointReason`; do not assume the previous checkpoint
+contains the latest work.
+
+In the repository that owns the lane, use `git show refs/crew/<lane>/checkpoint`
+to inspect the latest ref and `git diff <older-sha> <newer-sha>` to compare SHAs
+from two stopped verdicts. To recover files without overwriting the lane, run
+`git worktree add --detach <fresh-path> refs/crew/<lane>/checkpoint` (or use the
+wanted SHA). Inspect the detached checkout and copy the files you want into the
+lane worktree. A return uses the worktree, not the checkpoint. Save wanted work
+before plain or discard closeout deletes the ref. An archive can show a recorded
+SHA but does not keep the ref alive.
+
+## Read check results
 
 A `base-red` start refusal means no worktree was created. Use
 `crew start --allow-red-base <brief.md>` for a lane that fixes the base. Start does

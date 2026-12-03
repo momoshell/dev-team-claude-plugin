@@ -124,9 +124,13 @@ function repairPromptFor({ request, spec }) {
 }
 
 function promptFor({ request, spec, source, charters, body, section }) {
-  const { role, id, returnPath, brief, planPath, feedback, reviewAssignment } = request
+  const { role, id, returnPath, brief, planPath, feedback, reviewAssignment, reviewBase } = request
   const reviewDiff = 'git diff --no-ext-diff --no-textconv --no-renames --no-relative --ignore-submodules=none'
   const ciGate = spec.suiteGate === 'ci'
+  const republish = spec.finish?.republish
+  const republishStages = 'This pass rebases and updates the existing PR. The loop runs proof, review and fast checks. ' + (ciGate
+    ? 'It skips the local suite, pushes with a lease and waits for required PR checks. Leave CI repairs uncommitted for the loop to check and push.'
+    : 'It runs the local suite before pushing with a lease.') + ' Do not push, edit the PR or run the gates yourself.'
   const ciStages = spec.shape === 'finish' && !spec.finish?.planning
     ? 'The loop proves the named tests but does not run the suite (`suiteGate: ci`). CI runs it after the operator publishes the PR. Do not run these stages yourself.'
     : 'The loop proves the named tests, commits, rebases and opens the PR without running the suite (`suiteGate: ci`). CI runs the suite after the PR opens. The loop waits for the required checks and may ask the builder to repair a CI failure. Leave repairs uncommitted: the loop checks them and pushes a new commit without rebasing or editing the PR. Do not run these stages yourself.'
@@ -135,14 +139,15 @@ function promptFor({ request, spec, source, charters, body, section }) {
     '',
     `Definition source: ${source}`,
     ...charters.map((charter) => `Charter file (relative links in the definition resolve from ${dirname(source)}): ${charter}`),
-    ...(ciGate ? ['', ciStages] : role === 'builder' ? [] : ['', LOOP_STAGES]),
+    ...(republish ? ['', republishStages] : ciGate ? ['', ciStages] : role === 'builder' ? [] : ['', LOOP_STAGES]),
     '',
     '## Brief',
     brief,
     ...(planPath ? ['', `Plan path: ${planPath}`] : []),
     ...(role === 'builder' && Array.isArray(spec.builderChecks) && spec.builderChecks.length ? ['', '## Project checks', "Before returning, run each line below in the checkout, as written. They are this project's own fast checks and an exception to the rule against running whole packages. Report each line's command and result in `notes`. The loop does not run them or read their result; " + (ciGate ? "the PR's required CI checks stay the gate." : 'the suite stays the gate.'), ...spec.builderChecks.map((check) => `- ${check}`)] : []),
-    ...(role === 'reviewer' && (spec.shape !== 'finish' || spec.finish?.planning) && !request.deltaReview && !request.reserveReview && !request.recheckReview ? ['', '## Full review', reviewAssignment ? 'No earlier reviewed tree is given: any defect in your assignment may be a must-fix. Still carry or close each earlier must-fix in Feedback.' : 'No earlier reviewed tree is given: review the whole diff. The round-2 must-fix limit does not apply; any defect in the diff may be a must-fix. Still carry or close each earlier must-fix.'] : []),
-    ...(request.recheckReview ? ['', '## Recheck review', `Compare git diff ${request.recheckReview.reviewed}^ ${request.recheckReview.reviewed} with git diff ${request.recheckReview.onto} ${request.recheckReview.rebased} to inspect lane code the rebase or the conflict turn altered. Use git diff ${request.recheckReview.reviewed}^ ${request.recheckReview.onto} to inspect the base's new commits. A must-fix is an earlier finding still unresolved, a defect in lane code the rebase or the conflict turn altered, or a defect where the base's new commits meet the lane's change. A new problem elsewhere in the already-reviewed diff is a should-fix.`] : []),
+    ...(reviewBase ? ['', `Review the lane range with ${reviewDiff} ${reviewBase} -- (plain git diff omits committed changes).`] : []),
+    ...((role === 'reviewer' && (spec.shape !== 'finish' || spec.finish?.planning || republish) || role === 'tech-lead' && republish) && !request.deltaReview && !request.reserveReview && !request.recheckReview ? ['', '## Full review', reviewAssignment ? 'No earlier reviewed tree is given: any defect in your assignment may be a must-fix. Still carry or close each earlier must-fix in Feedback.' : 'No earlier reviewed tree is given: review the whole diff. The round-2 must-fix limit does not apply; any defect in the diff may be a must-fix. Still carry or close each earlier must-fix.'] : []),
+    ...(request.recheckReview ? ['', '## Recheck review', `Compare git diff ${request.recheckReview.oldBase ?? `${request.recheckReview.reviewed}^`} ${request.recheckReview.reviewed} with git diff ${request.recheckReview.onto} ${request.recheckReview.rebased} to inspect lane code the rebase or the conflict turn altered. Use git diff ${request.recheckReview.oldBase ?? `${request.recheckReview.reviewed}^`} ${request.recheckReview.onto} to inspect the base's new commits. A must-fix is an earlier finding still unresolved, a defect in lane code the rebase or the conflict turn altered, or a defect where the base's new commits meet the lane's change. A new problem elsewhere in the already-reviewed diff is a should-fix.`] : []),
     ...(request.deltaReview ? ['', '## Delta review', `A must-fix must be an earlier finding still unresolved or a defect in code changed since tree ${request.deltaReview.baseTree}. Use git diff ${request.deltaReview.baseTree} to inspect the delta. Raise a new problem elsewhere as a should-fix.`] : []),
     ...(['reviewer', 'tech-lead'].includes(role) ? ['', '## Builder report', `Tests: ${JSON.stringify(request.builderReport?.tests ?? [])}`, `Notes: ${JSON.stringify(request.builderReport?.notes ?? null)}`, '', '## Changed paths', ...request.changedPaths.map((path) => `- ${JSON.stringify(path)}`)] : []),
     ...(section ? ['', section] : []),

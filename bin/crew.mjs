@@ -8,6 +8,7 @@
 //   crew finish <lane>           report a stopped or ready lane, read-only (crew/finish.mjs)
 //   crew finish <lane> --return <file>  start a pass with guidance on a finishable stop, dead run or ready lane
 //   crew finish <lane> --accept [--notes <file>]  publish a ready finish run
+//   crew finish <lane> --rebase   rebase and update a done lane's open, conflicting PR
 //   crew finish <lane> --abandon  end a stopped or ready lane unpublished
 //   crew closeout <lane>         remove a merged lean lane's worktree and branch, archive its lane directory (crew/closeout.mjs)
 //   crew closeout <lane> --discard  archive a stopped lane with no PR or a CLOSED PR; delete only its local branch

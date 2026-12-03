@@ -154,6 +154,13 @@ the fetch fails; it does not probe seats. The probe is implemented in
    place. With `"drill"`, the planner plans offline proof and records unproved
    live steps for the phase gate drill, without asking whether to split the lane.
    Start snapshots the setting for planning and planning resumes.
+   Optionally set `baseGaps` to an object with a required `policy` (`"build"`
+   or `"prerequisite"`) and an optional one-line string `note`. No other keys
+   are allowed. Unset or `"prerequisite"` keeps the prerequisite question.
+   With `"build"`, missing mechanisms the gate needs, including time-bound
+   paths, stay in the lane. Separate features go under `## Follow-ups` in the
+   plan for the operator to file without blocking the lane. Start snapshots
+   the checkout setting for the lane, including resumes and finish passes.
    Use `fastChecks` instead for cheap checks the loop should run itself. Set it
    to a list of nonblank, NUL-free commands; omit it or use an empty list to
    skip the stage. Onboarding validates and keeps the fields. Start snapshots
@@ -219,7 +226,7 @@ the fetch fails; it does not probe seats. The probe is implemented in
    old-source worktree. Re-run
    onboarding after changing the suite, proof entries or `worktreeSetup`. Changing only
    `suiteGate`, `ciTimeoutMs`, `suiteLock`, `suiteSlots`, `suiteTimeoutMs`, `proofTimeoutMs`, `builderChecks`,
-   `verificationBoundary`, `fastChecks`, `fastChecksTimeoutMs`, `environmentSignatures`, `protectedPaths`
+   `verificationBoundary`, `baseGaps`, `fastChecks`, `fastChecksTimeoutMs`, `environmentSignatures`, `protectedPaths`
    or `reviewPartLines` in `.crew/project.json` does not require re-onboarding.
    Write a brief with
    `skills/lane-brief/SKILL.md`, then run `crew start <brief>` in the checkout.

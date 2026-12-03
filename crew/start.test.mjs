@@ -608,36 +608,45 @@ async function mainWithStderr(argv, deps) {
 const LEAN = fileURLToPath(new URL('./lean.mjs', import.meta.url))
 const leanLaunch = (calls) => calls.find(([kind, , args]) => kind === 'detached' && args[0] === LEAN)
 
-test('start snapshots builderChecks and verificationBoundary and refuses invalid verificationBoundary before worktree creation', async () => {
+test('start snapshots project planning policies and refuses invalid settings before worktree creation', async () => {
   const checks = ['cargo clippy -- -D warnings', 'cargo test -p fence']
   const note = 'Run the live steps in the phase gate drill.'
+  const gapNote = 'Build needed mechanisms in the lane.'
   const project = projectFile()
+  const baseProject = { ...project, baseGaps: { policy: 'build', note: 'Base note.' } }
   for (const field of [
     { builderChecks: checks }, {},
     { verificationBoundary: { policy: 'ask' } },
     { verificationBoundary: { policy: 'ask', note } },
     { verificationBoundary: { policy: 'drill' } },
     { verificationBoundary: { policy: 'drill', note } },
+    { baseGaps: { policy: 'prerequisite' } },
+    { baseGaps: { policy: 'prerequisite', note: gapNote } },
+    { baseGaps: { policy: 'build' } },
+    { baseGaps: { policy: 'build', note: gapNote }, verificationBoundary: { policy: 'drill', note } },
   ]) {
-    const { deps, calls } = fakes({ project: { ...project, ...field }, baseProject: project })
+    const { deps, calls } = fakes({ project: { ...project, ...field }, baseProject })
     await startLane({ briefPath: '/d/b1.md', checkout: '/repo/checkout', deps })
     const spec = JSON.parse(written(calls, '/task/lean.json')[2])
     assert.equal(spec.onboarded, project.onboarded.hash)
-    for (const key of ['builderChecks', 'verificationBoundary']) {
+    for (const key of ['builderChecks', 'verificationBoundary', 'baseGaps']) {
       assert.equal(Object.hasOwn(spec, key), Object.hasOwn(field, key), key)
       assert.deepEqual(spec[key], field[key])
     }
   }
-  for (const [verificationBoundary, suffix, input = 'project'] of [
-    ['drill', ''], [null, ''], [[], ''],
-    [{}, '.policy'], [{ policy: 1 }, '.policy'], [{ policy: 'split' }, '.policy'], [{ policy: 'other' }, '.policy'],
-    [{ policy: 'drill', note: 1 }, '.note'], [{ policy: 'drill', note: 'a\nb' }, '.note'],
-    [{ policy: 'drill', extra: true }, '.extra'], [{ policy: 'split' }, '.policy', 'baseProject'],
-  ]) {
-    const { deps, calls } = fakes({ project, baseProject: project, [input]: { ...project, verificationBoundary } })
-    await assert.rejects(startLane({ briefPath: '/d/b1.md', checkout: '/repo/checkout', deps }), (error) =>
-      error instanceof StartRefusal && error.message.includes('.crew/project.json') && error.message.includes(`verificationBoundary${suffix}`), JSON.stringify(verificationBoundary))
-    assert.equal(spawned(calls, 'worktree'), undefined)
+  for (const [key, policy, wrongPolicy] of [['verificationBoundary', 'drill', 'split'], ['baseGaps', 'build', 'drill']]) {
+    for (const [value, suffix, input = 'project'] of [
+      [policy, ''], [null, ''], [[], ''],
+      [{}, '.policy'], [{ policy: 1 }, '.policy'], [{ policy: wrongPolicy }, '.policy'], [{ policy: 'other' }, '.policy'],
+      [{ policy, note: 1 }, '.note'], [{ policy, note: 'a\nb' }, '.note'], [{ policy, note: 'a\u2028b' }, '.note'],
+      [{ policy, extra: true }, '.extra'], [{ policy: wrongPolicy }, '.policy', 'baseProject'],
+    ]) {
+      const { deps, calls } = fakes({ project, baseProject: project, [input]: { ...project, [key]: value } })
+      await assert.rejects(startLane({ briefPath: '/d/b1.md', checkout: '/repo/checkout', deps }), (error) =>
+        error instanceof StartRefusal && error.message.includes('.crew/project.json') && error.message.includes(`${key}${suffix}`), JSON.stringify(value))
+      assert.equal(spawned(calls, 'worktree'), undefined)
+      assert.equal(written(calls, '/task/lean.json'), undefined)
+    }
   }
 })
 

@@ -21,6 +21,20 @@ description: Use when planning a phase, milestone or epic into lanes.
    as a separate end-to-end feature with its own gate line. If the feature has
    independent lists of deliverables, such as measurements and fault scenarios,
    check whether to split along that boundary.
+
+   Keep the production change the source design asks for in the lane. Before
+   filing, bring all other production mechanisms the gate check needs but the
+   base lacks to the operator together, even if rule 3 would otherwise put
+   them in the lane as shared groundwork. This is a missing-code decision, not
+   a split over verification infrastructure. Ask one numbered yes-or-no
+   question per gap and cite the text that forces each choice. For each gap,
+   propose a small prerequisite task with its own acceptance that merges
+   first and blocks the lane. Name “build it in this lane” as the alternative.
+   Reverse the proposal only if the mechanism takes a few lines and does not
+   change behaviour for existing callers; still ask.
+   If the operator approves a prerequisite, they file it. An already-started
+   lane stays stopped until the prerequisite merges, then the operator returns
+   it with `crew finish --return`.
 5. **Write the gate first.** Keep a gate per phase. Make its lines executable
    checks and run them to confirm they fail on the base before feature work
    starts. Assign each task to one gate line. In its issue, name all the gate

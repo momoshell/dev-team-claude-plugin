@@ -1279,7 +1279,7 @@ export async function runLoop(spec, deps = {}) {
       checkedTree = tree.status === 'green' && typeof tree.stdout === 'string' ? tree.stdout.trim() : ''
       return HEX_OID.test(checkedTree) ? null : stop('paths-unmeasured', tree)
     }
-    const laneBody = (drillSteps, head, ci) => {
+    const laneBody = (planSections, head, ci) => {
       const entries = [...openFindings.reviewer.values(), ...(tier === 'judge' && !isFinish ? openFindings['tech-lead'].values() : [])].sort((a, b) => a.order - b.order)
       const open = entries.map(({ finding }) => finding)
       const issue = /^issue ([1-9]\d*)$/.exec(spec.source)
@@ -1317,7 +1317,7 @@ export async function runLoop(spec, deps = {}) {
             : republish ? ['Proof: no test was named for this build.'] : !isFinish && !testsRequired ? ['Proof: no criterion is machine-checked.'] : ['Proof: unmeasured.']),
         ...suiteMeasurements(republish ? null : recheckSkip?.reviewed),
         ...(open.length ? ['', '## Open points', ...open.map((f) => `- ${oneLine(f.summary)} (${oneLine(f.location)})`)] : []),
-        ...(drillSteps ? ['', drillSteps] : []),
+        ...planSections.flatMap((section) => ['', section]),
       ].join('\n')
     }
     for (;;) {
@@ -1800,17 +1800,20 @@ export async function runLoop(spec, deps = {}) {
       if (dirty) return stop(dirty.reason, dirty.observation)
     }
 
-    let drillSteps = ''
+    let planSections = []
     if (planPath !== null) {
       const { file } = await planArtifact(planPath)
       if (file) {
-        try { drillSteps = markdownSection(await d.readFile(file, 'utf8'), '## Drill steps') } catch { /* Unreadable plan text adds no PR prose. */ }
+        try {
+          const plan = await d.readFile(file, 'utf8')
+          planSections = ['## Drill steps', '## Follow-ups'].map((heading) => markdownSection(plan, heading)).filter(Boolean)
+        } catch { /* Unreadable plan text adds no PR prose. */ }
       }
     }
     if (isFinish) {
       // The fused report the deciding session reads instead of the journal; a run that cannot write it is not ready.
       const reviewRounds = (fin.priorReviewRounds ?? 0) + rounds.reviewer
-      const body = laneBody(drillSteps)
+      const body = laneBody(planSections)
       const report = { schema: 'finish-report/1', lane: spec.id, stop: { reason: fin.stop.reason, observation: fin.stop.observation ?? null }, subject, body, head: rebased.head, reviewRounds, reviews: finishReviews, measurements: checkMeasurements() }
       await d.writeFile(join(spec.taskDir, 'finish-report.json'), `${JSON.stringify(report, null, 2)}\n`)
       await emit('finish-ready', { status: 'ready-for-operator', head: rebased.head, subject, body, reviewRounds, ...(Object.hasOwn(spec, 'onboarded') ? { proofChecked: namedTests.length > 0 } : {}), ...(builderNotes ? { builderNotes } : {}) })
@@ -1819,7 +1822,7 @@ export async function runLoop(spec, deps = {}) {
 
     const branch = spec.branch
     const updateBody = (head, ci) => stage('publish', () => callCheck('pr-body', (input) => updateRepublishedBody(input, { run: d.run }), {
-      cwd, pr: published.pr, body: laneBody(drillSteps, head, ci), closes: spec.closes ?? [], builderNotes,
+      cwd, pr: published.pr, body: laneBody(planSections, head, ci), closes: spec.closes ?? [], builderNotes,
     }))
     const publicationEvidence = () => republish ? { head: pushed.head, onto: currentBase, buildId, reviewed: reviewMeasured === true } : {}
     const firstPush = !published
@@ -1839,7 +1842,7 @@ export async function runLoop(spec, deps = {}) {
       }))
     } else {
       pushed = published = await stage('publish', () => callCheck('publish', d.openPullRequest, {
-        cwd, branch, base: spec.base, title: subject, body: laneBody(drillSteps), closes: spec.closes ?? [], ...(builderNotes ? { builderNotes } : {}),
+        cwd, branch, base: spec.base, title: subject, body: laneBody(planSections), closes: spec.closes ?? [], ...(builderNotes ? { builderNotes } : {}),
         ...(ciGate ? { suiteGate: 'ci', head: rebased.head } : {}),
       }))
     }

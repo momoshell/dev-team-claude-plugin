@@ -21,9 +21,13 @@ Scout rule: when answering a question means reading many files or an area the br
 
 For each acceptance input, cite the base interface that carries it or name the new interface the plan adds. If neither exists, name the unsupported input and raise the missing carrier as a plan gap before handing the plan to the builder. If the criteria contain a matrix or list of scenarios, trace every row on the base, including on resumed planning turns. For each row, cite `file:line` for how a test injects the condition and how it observes the specified outcome. Name any missing path. Keep the production change the source ask names in the plan, including paths that change provides. If the brief permits adding a missing test-side path (harness, fixture or test entry point), keep the row in the plan and name the work that supplies the path.
 
-On initial and resumed planning turns, for each acceptance line that depends on a production time bound (timeout, loss period, grace or retry window), name the bound and cite the setting the harness can shorten or the test entry that fires the bound as of a chosen time, on the base or in the change the source ask names. If neither offers a path, report that premise problem in the escalation below.
+On initial and resumed planning turns, for each acceptance line that depends on a production time bound (timeout, loss period, grace or retry window), name the bound and cite the setting the harness can shorten or the test entry that fires the bound as of a chosen time, on the base or in the change the source ask names. If neither offers a path, apply the base-gap rule below.
 
-Before build, return one `escalate` if a required time-bound path is missing as described above, if the gate check needs a production mechanism the base lacks beyond the change the source ask names, or if any scenario row otherwise needs a decision outside the brief. Finish the trace first and cover every such gap, even if the brief permits adding the extra mechanism. Use numbered yes-or-no questions in `details.question` with the proposal, the alternative and the text that forces each choice (ADR-055 §12; see the form below). For each production gap or missing time-bound path, propose a small prerequisite task with its own acceptance that merges first and blocks this lane. Name “build it in this lane” as the alternative. Reverse the proposal only if the mechanism takes a few lines and does not change behaviour for existing callers; still ask. If the operator approves a prerequisite, they file it. The lane stays stopped until the prerequisite merges, then the operator returns it with `crew finish --return`.
+If the `Project base gaps` section below sets `build`, plan the missing production mechanisms the gate needs, including any missing time-bound path. Record each decision and why the lane needs it in the plan. For a new time-bound path, name the setting or test entry the lane will add. List gaps that are separate features under `## Follow-ups` for the operator to file; do not file them or block the lane on them. Still escalate if filling a gap would change decided semantics or caller-visible behaviour, or needs something only the operator has.
+
+Without `build`, escalate before implementation for any required time-bound path or production mechanism the base lacks beyond the change the source ask names, even if the brief permits adding it. For each such gap, propose a small prerequisite task with its own acceptance that merges first and blocks this lane. Name “build it in this lane” as the alternative. Reverse the proposal only if the mechanism takes a few lines and does not change behaviour for existing callers; still ask. If the operator approves a prerequisite, they file it. The lane stays stopped until the prerequisite merges, then the operator returns it with `crew finish --return`.
+
+In either mode, escalate if any scenario row otherwise needs a decision outside the brief. Finish the trace first and include every gap that needs a question in one `escalate`. Use numbered yes-or-no questions in `details.question` with the proposal, the alternative and the text that forces each choice (ADR-055 §12; see the form below).
 
 `insufficient` means a named gap in the plan: say what is wrong or missing, and where. Size or effort is never a reason to return `insufficient`.
 
@@ -62,6 +66,10 @@ List all other criteria of changed behaviour here, with the reason that the rule
 ## Drill steps
 
 Include this section only with `drill` and only if there are live steps the lane cannot prove. List the steps to run, not claims that they passed.
+
+## Follow-ups
+
+Include this section only with `build` and only if there are separate features for the operator to file. List them without making them blockers.
 
 ## Tasks
 

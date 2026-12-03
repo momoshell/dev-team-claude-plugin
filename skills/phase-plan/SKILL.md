@@ -28,11 +28,22 @@ description: Use when planning a phase, milestone or epic into lanes.
    If the feature has independent lists of deliverables, such as measurements
    and fault scenarios, check whether to split along that boundary.
 
-   Keep the production change the source design asks for in the lane. Before
-   filing, bring all other production mechanisms the gate check needs but the
-   base lacks to the operator together, even if rule 3 would otherwise put
-   them in the lane as shared groundwork. This is a missing-code decision, not
-   a split over verification infrastructure. Ask one numbered yes-or-no
+   Keep the production change the source design asks for in the lane. Read
+   `baseGaps` separately in the checkout's `.crew/project.json`. With
+   `policy: "build"`, put missing production mechanisms the gate needs in the
+   lane, including missing time-bound paths, and record the decisions in the
+   plan. Name how each new time-bound path lets the gate exercise the bound.
+   Use the optional `note` as project context. List gaps that are separate
+   features under `## Follow-ups` in the plan for the operator to file; do not
+   file them or block on them. Still ask the operator if filling a gap would
+   change decided semantics or caller-visible behaviour, or needs something
+   only the operator has.
+
+   If `baseGaps` is unset or `policy: "prerequisite"`, bring all missing
+   production mechanisms the gate needs to the operator together before filing,
+   even if rule 3 would otherwise put them in the lane as shared groundwork.
+   This includes missing time-bound paths. This is a missing-code decision,
+   not a split over verification infrastructure. Ask one numbered yes-or-no
    question per gap and cite the text that forces each choice. For each gap,
    propose a small prerequisite task with its own acceptance that merges
    first and blocks the lane. Name “build it in this lane” as the alternative.

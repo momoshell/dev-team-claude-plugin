@@ -37,6 +37,11 @@ input. Keep an example test for the shape.
   behaviour by hand, observe red and restore; nothing requires it (ADR-055 §9).
 - Never derive the expected value from the implementation. Use an independent
   literal, fixture, or capture.
+- Never sleep for a production time constant. Read the bound from configuration,
+  not a literal. Fire the bound and assert the observed behaviour on both sides:
+  not yet one tick before the bound, done one tick after. If you pin a timer's
+  default value, assert it in one unit test only. This rule does not require
+  adding a test; no-test-by-default still applies.
 - Never assert over input that cannot reach the subject. Change the fixture,
   not the assertion, when the input is unreachable.
 - Never let a detector's key be the only guard against drift; pin the detector.

@@ -36,6 +36,8 @@ place that runs the review flow.
   remedy is new machinery for a defect outside the changed behaviour is dropped
   — never one about vacuity or required proof, never an undeferred
   out-of-context repair, and never a must-fix (`references/falsification.md`).
+- A test diff that adds a sleep of one second or more justified by a production
+  time constant is a `must-fix`. Name both the constant and the sleep in `trigger`.
 - Historically, the gate was a floor and review the filter (F6, F19); ADR-055 retired that gate.
 - **Two reviewers disagreeing on the same line is itself a finding**; record
   both positions and resolve it using `references/divergence.md`.

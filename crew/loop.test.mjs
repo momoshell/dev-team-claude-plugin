@@ -1588,7 +1588,8 @@ test('a committed finish-ready return after conflict resolution proves against t
 })
 
 test('a published rebase replaces only the journal-leased PR head', async () => {
-  for (const republish of ['matched', 'stale']) await committedReadyReturn(true, { republish })
+  // unknown: GitHub recomputes mergeability after admission; the detached run must not re-require CONFLICTING.
+  for (const republish of ['matched', 'stale', 'unknown']) await committedReadyReturn(true, { republish })
 })
 
 async function committedReadyReturn(conflict, { stop = false, commitDuringBuild = false, republish } = {}) {
@@ -1636,14 +1637,14 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
   const journal = join(taskDir, 'journal.jsonl')
   const pr = { number: 12, url: 'https://github.com/o/r/pull/12', state: 'OPEN', headRefName: 'lane', baseRefName: 'main' }
   const ref = 'refs/heads/lane'
-  let body, competing, pushArgs
+  let body, competing, pushArgs, mergeable = 'CONFLICTING'
   const publishRun = async (input) => {
     const { args } = input
     if (input.command === 'gh') {
       if (args[1] === 'edit') { assert.equal(args[2], String(pr.number)); body = args.at(-1); return green() }
       assert.equal(args[1], 'view')
       assert.equal(args[2], String(pr.number))
-      const record = args.at(-1) === 'body' ? { body } : { ...pr, mergeable: 'CONFLICTING', headRefOid: head, isCrossRepository: false }
+      const record = args.at(-1) === 'body' ? { body } : { ...pr, mergeable, headRefOid: head, isCrossRepository: false }
       return { ...green(), stdout: JSON.stringify(record) }
     }
     if (args.includes('get-url')) return { ...green(), stdout: 'https://github.com/o/r.git\n' }
@@ -1674,6 +1675,7 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
   if (republish) {
     assert.equal(await finishMain(['lane', '--rebase'], { ...launchDeps, crewRoot: root, run: publishRun }), 0)
     launched = { specPath: join(taskDir, 'finish.json') }
+    if (republish === 'unknown') mergeable = 'UNKNOWN'
   } else launched = await decideFinish({ lane: 'lane', root, choice: 'return', file: guidance, deps: launchDeps })
   assert.equal(spawned, 1)
   const finish = JSON.parse(readFileSync(launched.specPath, 'utf8'))

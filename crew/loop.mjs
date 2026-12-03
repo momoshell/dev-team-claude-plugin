@@ -1181,7 +1181,8 @@ export async function runLoop(spec, deps = {}) {
 
     let feedback = finishEntry && !republish ? [{ id: 'finish-stop', summary: 'The previous lane stopped with the given reason and observation.', reason: fin.stop.reason, observation: promptObservation(fin.stop.observation) }, ...(guidanceItem ? [guidanceItem] : []), ...fin.findings] : []
     if (republish) {
-      const checked = await stage('republish-checkout', () => callCheck('republish-checkout', (input) => checkRepublish(input, { run: d.run }), { cwd, branch: spec.branch, base: spec.base, ...republish }))
+      // Admission proved CONFLICTING; GitHub may report UNKNOWN while it recomputes, so recheck identity and head only.
+      const checked = await stage('republish-checkout', () => callCheck('republish-checkout', (input) => checkRepublish(input, { run: d.run }), { cwd, branch: spec.branch, base: spec.base, ...republish, conflicting: false }))
       if (checked.status !== 'green') return stop(checked.reason, checked)
       buildBase = currentBase = republish.onto
     } else if (isFinish) {

@@ -15,7 +15,7 @@ A new package's own tests can prove via `base-package-absent` when its configure
 
 Bounce requests another turn. Accept releases an actual schema-valid returned envelope, not an invented measurement. When the held seat's bound is spent with no envelope, there is nothing to accept: an `accept` is a bounce to that seat. Escalate stops for operator attention. No decision bypasses the per-test proof or the configured gate: the lane suite by default, PR required checks with `suiteGate: ci`. Do not run either gate yourself. Never make a test red on the old source through a file the build adds, such as a fixture or golden missing from the old tree.
 
-Escalate only for a case in ADR-055 §12: the ask cannot be done as written, the fix needs a decision outside the brief, the lane needs something only the operator has, or the builder and reviewer still dispute a must-fix after the tech-lead's review.
+Escalate only for a case in ADR-055 §12: the ask cannot be done as written, the fix needs a decision outside the brief, the lane needs something only the operator has, or the builder and reviewer still dispute a must-fix after the tech-lead's review. If the `Project verification boundary` section below sets `drill`, do not escalate or propose a separate task just because the gate cannot prove a live step. Keep the offline proof in the lane and the live steps in the plan's `## Drill steps`.
 
 For any `decision: escalate`, including on a finish pass or planning resume:
 

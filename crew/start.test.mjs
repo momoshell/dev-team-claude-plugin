@@ -194,7 +194,7 @@ out_of_scope: the visualizer
 // resolution is injected too; the default resolves the committed definitions.
 const projectFile = (suite = 'npm test', proof = [], suiteTimeoutMs, proofTimeoutMs) => ({ suite, proof, ...(suiteTimeoutMs === undefined ? {} : { suiteTimeoutMs }), ...(proofTimeoutMs === undefined ? {} : { proofTimeoutMs }), onboarded: { hash: createHash('sha256').update(JSON.stringify([suite, proof.map((e) => [e.match, e.setup ?? null, e.run])])).digest('hex') } })
 
-function fakes({ brief = BRIEF, project = projectFile(), overrides = {}, exists = () => false, worktreeStatus = 0, originHead = 'origin/main', inGit = true, issueBody = 'Refuse roster edits that cannot boot.\n', issueTitle = 'Refuse roster edits', issues = {}, resolve = (tier) => resolveAgents(tier), write = () => {} } = {}) {
+function fakes({ brief = BRIEF, project = projectFile(), baseProject = project, overrides = {}, exists = () => false, worktreeStatus = 0, originHead = 'origin/main', inGit = true, issueBody = 'Refuse roster edits that cannot boot.\n', issueTitle = 'Refuse roster edits', issues = {}, resolve = (tier) => resolveAgents(tier), write = () => {} } = {}) {
   const calls = []
   const deps = {
     platform: 'linux',
@@ -228,7 +228,7 @@ function fakes({ brief = BRIEF, project = projectFile(), overrides = {}, exists 
         return { status: 0, stdout: `${path.includes('.') ? '100644 blob' : '040000 tree'} ${'a'.repeat(40)}\t${path}\0` }
       }
       if (file === 'git' && args.includes('worktree')) return { status: worktreeStatus, stdout: '' }
-      if (file === 'git' && args.includes('show')) return { status: 0, stdout: JSON.stringify(project) }
+      if (file === 'git' && args.includes('show')) return { status: 0, stdout: JSON.stringify(baseProject) }
       if (file === 'git' && args.includes('rev-parse')) return inGit ? { status: 0, stdout: args.includes('--verify') ? `${'a'.repeat(40)}\n` : '/repo/checkout\n' } : { status: 128, stdout: '' }
       return { status: 0, stdout: '', stderr: '' }
     },
@@ -608,14 +608,36 @@ async function mainWithStderr(argv, deps) {
 const LEAN = fileURLToPath(new URL('./lean.mjs', import.meta.url))
 const leanLaunch = (calls) => calls.find(([kind, , args]) => kind === 'detached' && args[0] === LEAN)
 
-test('a configured builderChecks in project.json reaches the lane spec and an absent one writes no key', async () => {
+test('start snapshots builderChecks and verificationBoundary and refuses invalid verificationBoundary before worktree creation', async () => {
   const checks = ['cargo clippy -- -D warnings', 'cargo test -p fence']
-  for (const field of [{ builderChecks: checks }, {}]) {
-    const { deps, calls } = fakes({ project: { ...projectFile(), ...field } })
+  const note = 'Run the live steps in the phase gate drill.'
+  const project = projectFile()
+  for (const field of [
+    { builderChecks: checks }, {},
+    { verificationBoundary: { policy: 'ask' } },
+    { verificationBoundary: { policy: 'ask', note } },
+    { verificationBoundary: { policy: 'drill' } },
+    { verificationBoundary: { policy: 'drill', note } },
+  ]) {
+    const { deps, calls } = fakes({ project: { ...project, ...field }, baseProject: project })
     await startLane({ briefPath: '/d/b1.md', checkout: '/repo/checkout', deps })
     const spec = JSON.parse(written(calls, '/task/lean.json')[2])
-    assert.equal(Object.hasOwn(spec, 'builderChecks'), Object.hasOwn(field, 'builderChecks'))
-    assert.deepEqual(spec.builderChecks, field.builderChecks)
+    assert.equal(spec.onboarded, project.onboarded.hash)
+    for (const key of ['builderChecks', 'verificationBoundary']) {
+      assert.equal(Object.hasOwn(spec, key), Object.hasOwn(field, key), key)
+      assert.deepEqual(spec[key], field[key])
+    }
+  }
+  for (const [verificationBoundary, suffix, input = 'project'] of [
+    ['drill', ''], [null, ''], [[], ''],
+    [{}, '.policy'], [{ policy: 1 }, '.policy'], [{ policy: 'split' }, '.policy'], [{ policy: 'other' }, '.policy'],
+    [{ policy: 'drill', note: 1 }, '.note'], [{ policy: 'drill', note: 'a\nb' }, '.note'],
+    [{ policy: 'drill', extra: true }, '.extra'], [{ policy: 'split' }, '.policy', 'baseProject'],
+  ]) {
+    const { deps, calls } = fakes({ project, baseProject: project, [input]: { ...project, verificationBoundary } })
+    await assert.rejects(startLane({ briefPath: '/d/b1.md', checkout: '/repo/checkout', deps }), (error) =>
+      error instanceof StartRefusal && error.message.includes('.crew/project.json') && error.message.includes(`verificationBoundary${suffix}`), JSON.stringify(verificationBoundary))
+    assert.equal(spawned(calls, 'worktree'), undefined)
   }
 })
 

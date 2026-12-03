@@ -127,6 +127,8 @@ function promptFor({ request, spec, source, charters, body, section }) {
   const { role, id, returnPath, brief, planPath, feedback, reviewAssignment, reviewBase } = request
   const reviewDiff = 'git diff --no-ext-diff --no-textconv --no-renames --no-relative --ignore-submodules=none'
   const ciGate = spec.suiteGate === 'ci'
+  const boundary = spec.verificationBoundary
+  const drill = boundary?.policy === 'drill' && (role === 'planner' || role === 'lead')
   const republish = spec.finish?.republish
   const republishStages = 'This pass rebases and updates the existing PR. The loop runs proof, review and fast checks. ' + (ciGate
     ? 'It skips the local suite, pushes with a lease and waits for required PR checks. Leave CI repairs uncommitted for the loop to check and push.'
@@ -144,6 +146,7 @@ function promptFor({ request, spec, source, charters, body, section }) {
     '## Brief',
     brief,
     ...(planPath ? ['', `Plan path: ${planPath}`] : []),
+    ...(drill ? ['', '## Project verification boundary', 'Policy: drill', ...(boundary.note === undefined ? [] : [`Project note: ${JSON.stringify(boundary.note)}`])] : []),
     ...(role === 'builder' && Array.isArray(spec.builderChecks) && spec.builderChecks.length ? ['', '## Project checks', "Before returning, run each line below in the checkout, as written. They are this project's own fast checks and an exception to the rule against running whole packages. Report each line's command and result in `notes`. The loop does not run them or read their result; " + (ciGate ? "the PR's required CI checks stay the gate." : 'the suite stays the gate.'), ...spec.builderChecks.map((check) => `- ${check}`)] : []),
     ...(reviewBase ? ['', `Review the lane range with ${reviewDiff} ${reviewBase} -- (plain git diff omits committed changes).`] : []),
     ...((role === 'reviewer' && (spec.shape !== 'finish' || spec.finish?.planning || republish) || role === 'tech-lead' && republish) && !request.deltaReview && !request.reserveReview && !request.recheckReview ? ['', '## Full review', reviewAssignment ? 'No earlier reviewed tree is given: any defect in your assignment may be a must-fix. Still carry or close each earlier must-fix in Feedback.' : 'No earlier reviewed tree is given: review the whole diff. The round-2 must-fix limit does not apply; any defect in the diff may be a must-fix. Still carry or close each earlier must-fix.'] : []),

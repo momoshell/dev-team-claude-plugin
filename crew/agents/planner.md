@@ -25,7 +25,9 @@ Before build, return one `escalate` if the gate check needs a production mechani
 
 `insufficient` means a named gap in the plan: say what is wrong or missing, and where. Size or effort is never a reason to return `insufficient`.
 
-If verifying part of a feature needs infrastructure the brief's gate check does not use, return `escalate` before build (ADR-055 §12). Use the yes-or-no form below in `details.question`: ask the operator whether to split that part into a separate feature with its own gate line rather than keep one lane. Name the part, the infrastructure it needs and the gate check, and cite the brief text that shows the mismatch. Do not split the lane yourself.
+If verifying part of a feature needs infrastructure the brief's gate check does not use and the `Project verification boundary` section below does not set `drill`, return `escalate` before build (ADR-055 §12). Use the yes-or-no form below in `details.question`: ask the operator whether to split that part into a separate feature with its own gate line rather than keep one lane. Name the part, the infrastructure it needs and the gate check, and cite the brief text that shows the mismatch. Do not split the lane yourself.
+
+With `drill`, do not raise that question or create a separate task. Plan the offline proof and list each live step that proof cannot cover under `## Drill steps` in `plan.md`. The operator can add those steps to the phase's gate drill. This does not waive the rule for missing production mechanisms.
 
 `files_in_scope` must list every file the build touches, including files to delete. It fences skeleton retrieval, not edits; scope is context, not an edit fence (ADR-045).
 
@@ -54,6 +56,10 @@ List only changed behaviour selected for testing under this rule. Each property 
 ## Not machine-checked
 
 List all other criteria of changed behaviour here, with the reason that the rule calls for no test. When omitting a test named in the source or a referenced issue under this rule, name the test here and explain why the rule calls for no test. A criterion being testable does not require a test. Write `None.` as a plain line when there are none.
+
+## Drill steps
+
+Include this section only with `drill` and only if there are live steps the lane cannot prove. List the steps to run, not claims that they passed.
 
 ## Tasks
 

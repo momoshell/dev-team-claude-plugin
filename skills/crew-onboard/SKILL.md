@@ -148,6 +148,12 @@ the fetch fails; it does not probe seats. The probe is implemented in
    Optionally set `builderChecks` to a list of non-empty, one-line commands,
    such as a lint or one package's tests. The builder runs them before returning
    and reports each result in `notes`; the loop does not run them or read results.
+   Optionally set `verificationBoundary` to an object with a required `policy`
+   (`"ask"` or `"drill"`) and an optional one-line string `note`. No other keys
+   are allowed. Unset or `"ask"` leaves the verification-boundary question in
+   place. With `"drill"`, the planner plans offline proof and records unproved
+   live steps for the phase gate drill, without asking whether to split the lane.
+   Start snapshots the setting for planning and planning resumes.
    Use `fastChecks` instead for cheap checks the loop should run itself. Set it
    to a list of nonblank, NUL-free commands; omit it or use an empty list to
    skip the stage. Onboarding validates and keeps the fields. Start snapshots
@@ -213,8 +219,8 @@ the fetch fails; it does not probe seats. The probe is implemented in
    old-source worktree. Re-run
    onboarding after changing the suite, proof entries or `worktreeSetup`. Changing only
    `suiteGate`, `ciTimeoutMs`, `suiteLock`, `suiteSlots`, `suiteTimeoutMs`, `proofTimeoutMs`, `builderChecks`,
-   `fastChecks`, `fastChecksTimeoutMs`, `environmentSignatures`, `protectedPaths` or `reviewPartLines`
-   in `.crew/project.json` does not require re-onboarding.
+   `verificationBoundary`, `fastChecks`, `fastChecksTimeoutMs`, `environmentSignatures`, `protectedPaths`
+   or `reviewPartLines` in `.crew/project.json` does not require re-onboarding.
    Write a brief with
    `skills/lane-brief/SKILL.md`, then run `crew start <brief>` in the checkout.
    The start checks the base.

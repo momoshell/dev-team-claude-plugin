@@ -15,12 +15,18 @@ description: Use when planning a phase, milestone or epic into lanes.
    shared groundwork in the first feature that needs it.
 4. **Split only at a real boundary.** Split along sub-behaviours a user can see,
    where a decision gates part of the work, or where a blocker from another
-   feature lands partway through the work. If verifying part of a feature
-   needs infrastructure its gate check does not use (such as a multi-service
-   stack, real failover, a second environment or real spend), file that part
-   as a separate end-to-end feature with its own gate line. If the feature has
-   independent lists of deliverables, such as measurements and fault scenarios,
-   check whether to split along that boundary.
+   feature lands partway through the work. Read `verificationBoundary` in the
+   checkout's `.crew/project.json`. If verifying part of a feature needs
+   infrastructure its gate check does not use (such as a multi-service stack,
+   real failover, a second environment or real spend), use that setting:
+   - Unset or `policy: "ask"`: file that part as a separate end-to-end feature
+     with its own gate line.
+   - `policy: "drill"`: plan offline proof and assign the unproved live steps
+     to the phase gate drill. Use the optional `note` as project context. Do not
+     file a separate feature for live proof.
+
+   If the feature has independent lists of deliverables, such as measurements
+   and fault scenarios, check whether to split along that boundary.
 
    Keep the production change the source design asks for in the lane. Before
    filing, bring all other production mechanisms the gate check needs but the

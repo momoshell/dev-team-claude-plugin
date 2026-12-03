@@ -55,34 +55,42 @@ function value(raw) {
   return quoted ? quoted[2] : text
 }
 
-// The body's lines grouped by level-1 or level-2 heading, skipping fenced text: a
-// heading or item quoted inside a fence is an example, as the driver reads it.
-// `includeFences` retains fenced lines as content without treating headings inside them as boundaries.
-// A heading the body repeats is listed in `repeated`; the driver reads only the first.
-function sections(body, { includeFences = false } = {}) {
-  const out = new Map()
-  const repeated = []
-  const askQuotes = new Set()
-  let current = null
-  let fence = null
-  for (const [index, line] of body.split('\n').entries()) {
-    if (current === '## The ask' && /^ {0,3}>/.test(line)) askQuotes.add(index)
+// Crew artifacts use ATX headings. Fenced lines stay in the section but do not start one.
+function* markdownSections(body) {
+  const lines = body.split('\n')
+  let start = null, fence = null
+  for (const [index, line] of lines.entries()) {
     const mark = /^\s{0,3}(`{3,}|~{3,})/.exec(line)?.[1]
     if (fence) {
-      if (includeFences && current) out.get(current).push(line)
       if (mark && mark[0] === fence[0] && mark.length >= fence.length && line.trim() === mark) fence = null
-      continue
+    } else if (mark) fence = mark
+    else if (/^ {0,3}#{1,2}\s+/.test(line)) {
+      if (start !== null) yield { start, lines: lines.slice(start, index), followed: true }
+      start = index
     }
-    if (mark) { if (includeFences && current) out.get(current).push(line); fence = mark; continue }
-    if (/^ {0,3}#{1,2}\s+/.test(line)) {
-      current = line.trim()
-      if (out.has(current)) repeated.push(current)
-      else out.set(current, [])
-      continue
-    }
-    if (current) out.get(current).push(line)
   }
-  return { parts: out, repeated, askQuotes }
+  if (start !== null) yield { start, lines: lines.slice(start) }
+}
+
+export function markdownSection(body, heading) {
+  for (const { lines, followed } of markdownSections(body)) {
+    if (lines[0].trim() === heading) return lines.join('\n') + (followed ? '\n' : '')
+  }
+  return ''
+}
+
+function sections(body) {
+  const parts = new Map(), repeated = [], askQuotes = new Set()
+  for (const { start, lines: [heading, ...lines] } of markdownSections(body)) {
+    const key = heading.trim()
+    if (parts.has(key)) repeated.push(key)
+    else parts.set(key, [])
+    for (const [offset, line] of lines.entries()) {
+      if (key === '## The ask' && /^ {0,3}>/.test(line)) askQuotes.add(start + 1 + offset)
+      parts.get(key).push(line)
+    }
+  }
+  return { parts, repeated, askQuotes }
 }
 
 // Returns { fields, body, ask, paths, issues, defects }. An empty defects list is a brief code can start.
@@ -124,7 +132,7 @@ export function parseBrief(text) {
   for (const key of ['regenerate']) {
     if (typeof fields[key] === 'string' && /["'\\]/.test(fields[key])) defects.push(`${key} is split on whitespace and run without a shell: quotes and backslashes are refused`)
   }
-  const { parts, repeated, askQuotes } = sections(body, { includeFences: true })
+  const { parts, repeated, askQuotes } = sections(body)
   if (repeated.length) defects.push(`the body repeats ${[...new Set(repeated)].join(', ')}; the driver reads only the first`)
   for (const line of body.split('\n')) {
     if (/^ {0,3}#{1,2}\s+/.test(line)) break

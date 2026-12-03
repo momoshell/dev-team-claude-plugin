@@ -11,8 +11,8 @@ export const SUITE_TIMEOUT_DEFAULT_MS = 1800000
 export { WORKTREE_SETUP_TIMEOUT_MS }
 export const ONBOARD_REASONS = Object.freeze(['not-onboarded', 'onboarding-stale'])
 export class OnboardRefusal extends Error {
-  constructor(reason) {
-    super(`${reason}: run /onboard to calibrate this checkout`)
+  constructor(reason, message = 'run /onboard to calibrate this checkout') {
+    super(`${reason}: ${message}`)
     if (!ONBOARD_REASONS.includes(reason)) throw new TypeError(`unknown onboarding refusal: ${reason}`)
     this.reason = reason
   }
@@ -31,6 +31,15 @@ export const validProtectedPaths = (v) => Array.isArray(v) && [...v].every((path
 const SUITE_GATES = Object.freeze(['lane', 'ci'])
 export const validSuiteGate = (v) => v === undefined || SUITE_GATES.includes(v)
 const validBuilderChecks = (v) => Array.isArray(v) && v.every((s) => typeof s === 'string' && s.trim() !== '' && !/[\r\n]/.test(s))
+const VERIFICATION_POLICIES = Object.freeze(['ask', 'drill'])
+function verificationBoundaryDefect(v) {
+  if (v === undefined) return null
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return 'verificationBoundary must be an object'
+  if (!VERIFICATION_POLICIES.includes(v.policy)) return `verificationBoundary.policy must be one of: ${VERIFICATION_POLICIES.join(', ')}`
+  if (v.note !== undefined && (typeof v.note !== 'string' || /[\r\n\u2028\u2029]/.test(v.note))) return 'verificationBoundary.note must be a one-line string'
+  const extra = Object.keys(v).find((key) => key !== 'policy' && key !== 'note')
+  return extra === undefined ? null : `unknown key verificationBoundary.${JSON.stringify(extra).slice(1, -1)}`
+}
 const validProject = (p) => p && typeof p === 'object' && !Array.isArray(p) && typeof p.suite === 'string' && p.suite.trim() && !/["'\\\0]/.test(p.suite) && Array.isArray(p.proof) && p.proof.every(validProofEntry) && (p.suiteLock === undefined || typeof p.suiteLock === 'boolean') && (p.suiteTimeoutMs === undefined || validTimeout(p.suiteTimeoutMs)) && (p.proofTimeoutMs === undefined || validTimeout(p.proofTimeoutMs)) && (p.builderChecks === undefined || validBuilderChecks(p.builderChecks)) && validWorktreeSetup(p)
   && (p.suiteSlots === undefined || validSuiteSlots(p.suiteSlots))
   && (p.reviewPartLines === undefined || validReviewPartLines(p.reviewPartLines))
@@ -43,14 +52,18 @@ const validProject = (p) => p && typeof p === 'object' && !Array.isArray(p) && t
 export const readRegular = (path, encoding) => { if (!statSync(path).isFile()) throw new Error('not a regular file'); return readFileSync(path, encoding) }
 
 export function requireOnboarded(checkout, read = readRegular) {
+  const path = join(checkout, '.crew', 'project.json')
   let p
-  try { p = JSON.parse(read(join(checkout, '.crew', 'project.json'), 'utf8')) } catch (error) {
+  try { p = JSON.parse(read(path, 'utf8')) } catch (error) {
     throw new OnboardRefusal(error?.code === 'ENOENT' ? 'not-onboarded' : 'onboarding-stale')
   }
   if (!p || typeof p !== 'object' || Array.isArray(p)) throw new OnboardRefusal('onboarding-stale')
+  const defect = verificationBoundaryDefect(p.verificationBoundary)
+  if (defect) throw new OnboardRefusal('onboarding-stale', `${path}: ${defect}`)
   if (!Object.hasOwn(p, 'onboarded')) throw new OnboardRefusal('not-onboarded')
   if (!validProject(p) || !p.onboarded || typeof p.onboarded !== 'object' || (p.onboarded.hash !== projectHash(p) && (Object.hasOwn(p, 'worktreeSetup') || p.onboarded.hash !== nullListHash(p)))) throw new OnboardRefusal('onboarding-stale')
   return { suite: p.suite, proof: p.proof, hash: p.onboarded.hash, suiteTimeoutMs: p.suiteTimeoutMs ?? SUITE_TIMEOUT_DEFAULT_MS, proofTimeoutMs: p.proofTimeoutMs ?? PROOF_TIMEOUT_DEFAULT_MS, ...(p.suiteLock === undefined ? {} : { suiteLock: p.suiteLock }), ...(p.builderChecks === undefined ? {} : { builderChecks: p.builderChecks }), ...(p.worktreeSetup === undefined ? {} : { worktreeSetup: p.worktreeSetup }),
+    ...(p.verificationBoundary === undefined ? {} : { verificationBoundary: p.verificationBoundary }),
     suiteGate: p.suiteGate ?? 'lane', ciTimeoutMs: p.ciTimeoutMs ?? CI_TIMEOUT_DEFAULT_MS,
     ...(p.suiteSlots === undefined ? {} : { suiteSlots: p.suiteSlots }),
     ...(p.reviewPartLines === undefined ? {} : { reviewPartLines: p.reviewPartLines }),
@@ -64,6 +77,8 @@ export async function checkOnboarding({ checkout, draft, timeoutMs = 120_000 }) 
   try {
     const p = JSON.parse(readFileSync(draft, 'utf8'))
     if (!validProject(p)) throw new Error('invalid suite or proof')
+    const defect = verificationBoundaryDefect(p.verificationBoundary)
+    if (defect) throw new Error(`${draft}: ${defect}`)
     rows = p.proof.map((e) => ({ match: e.match, reason: 'not-run' }))
     for (const [i, e] of p.proof.entries()) {
       const c = e.calibrate
@@ -114,6 +129,7 @@ export async function checkOnboarding({ checkout, draft, timeoutMs = 120_000 }) 
     }
     rmSync(tmp, { recursive: true, force: true }); tmp = null
     const project = { suite: p.suite, proof, ...(p.suiteLock === undefined ? {} : { suiteLock: p.suiteLock }), ...(p.suiteTimeoutMs === undefined ? {} : { suiteTimeoutMs: p.suiteTimeoutMs }), ...(p.proofTimeoutMs === undefined ? {} : { proofTimeoutMs: p.proofTimeoutMs }), ...(p.builderChecks === undefined ? {} : { builderChecks: p.builderChecks }), ...(p.worktreeSetup === undefined ? {} : { worktreeSetup: p.worktreeSetup }),
+      ...(p.verificationBoundary === undefined ? {} : { verificationBoundary: p.verificationBoundary }),
       ...(p.suiteGate === undefined ? {} : { suiteGate: p.suiteGate }), ...(p.ciTimeoutMs === undefined ? {} : { ciTimeoutMs: p.ciTimeoutMs }),
       ...(p.suiteSlots === undefined ? {} : { suiteSlots: p.suiteSlots }),
       ...(p.reviewPartLines === undefined ? {} : { reviewPartLines: p.reviewPartLines }),

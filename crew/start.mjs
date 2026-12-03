@@ -263,6 +263,7 @@ export async function startLane({ briefPath, checkout, allowRedBase = false, dep
     ...(project.suiteSlots === undefined ? {} : { suiteSlots: project.suiteSlots }),
     ...(project.reviewPartLines === undefined ? {} : { reviewPartLines: project.reviewPartLines }),
     ...(project.builderChecks === undefined ? {} : { builderChecks: project.builderChecks }),
+    ...(project.verificationBoundary === undefined ? {} : { verificationBoundary: project.verificationBoundary }),
     ...(project.fastChecks === undefined ? {} : { fastChecks: project.fastChecks }),
     ...(project.fastChecksTimeoutMs === undefined ? {} : { fastChecksTimeoutMs: project.fastChecksTimeoutMs }),
     ...(project.environmentSignatures === undefined ? {} : { environmentSignatures: project.environmentSignatures }),

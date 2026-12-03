@@ -37,7 +37,7 @@ import {
 import { HEX_OID, describeError as describe, GIT_STATUS_ARGS, gitRepoState } from './lane-core.mjs'
 import { OnboardRefusal, readRegular, requireOnboarded, SUITE_TIMEOUT_DEFAULT_MS, validEnvironmentSignatures, validProtectedPaths, validSuiteGate } from './onboard.mjs'
 import { PROOF_TIMEOUT_DEFAULT_MS, proveTests, withBaseWorktree } from './proof.mjs'
-import { TIERS, AGENT_ROLES, runOverrideDefects, validateEnvelope } from './protocols.mjs'
+import { TIERS, AGENT_ROLES, markdownSection, runOverrideDefects, validateEnvelope } from './protocols.mjs'
 
 export const DEFAULT_ROUNDS = 2
 const MAX_ENVELOPE_REPAIRS = 1
@@ -449,20 +449,19 @@ export async function runLoop(spec, deps = {}) {
     const rel = relative(root, target)
     return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
   }
-  const artifactDefects = async (details) => {
-    const defects = []
-    let root = null
-    try { root = await d.realpath(resolve(spec.taskDir)) } catch (error) { return [`details.plan_path cannot be checked: the task dir is unreadable (${describe(error).message})`] }
-    for (const key of ['plan_path']) {
-      const target = resolve(spec.taskDir, details[key])
-      if (/:\d+(-\d+)?$/.test(details[key])) { defects.push(`details.${key} must be a bare file path, without a line-range suffix: ${details[key]}`); continue }
-      if (!within(resolve(spec.taskDir), target)) { defects.push(`details.${key} must be a file inside the task dir ${spec.taskDir}`); continue }
-      try {
-        if (!(await d.stat(target)).isFile()) { defects.push(`details.${key} must be an existing regular file inside the task dir, not ${details[key]}`); continue }
-        if (!within(root, await d.realpath(target))) defects.push(`details.${key} must be a file inside the task dir ${spec.taskDir}`)
-      } catch (error) { defects.push(`details.${key} must be an existing regular file inside the task dir: ${describe(error).message}`) }
-    }
-    return defects
+  const planArtifact = async (path) => {
+    let root
+    try { root = await d.realpath(resolve(spec.taskDir)) } catch (error) { return { defect: `details.plan_path cannot be checked: the task dir is unreadable (${describe(error).message})` } }
+    const target = resolve(spec.taskDir, path)
+    if (/:\d+(-\d+)?$/.test(path)) return { defect: `details.plan_path must be a bare file path, without a line-range suffix: ${path}` }
+    const outside = { defect: `details.plan_path must be a file inside the task dir ${spec.taskDir}` }
+    if (!within(resolve(spec.taskDir), target)) return outside
+    try {
+      const file = await d.realpath(target)
+      if (!within(root, file)) return outside
+      if (!(await d.stat(file)).isFile()) return { defect: `details.plan_path must be an existing regular file inside the task dir, not ${path}` }
+      return { file }
+    } catch (error) { return { defect: `details.plan_path must be an existing regular file inside the task dir: ${describe(error).message}` } }
   }
 
   let unwritten = 0, journalError = null
@@ -727,7 +726,10 @@ export async function runLoop(spec, deps = {}) {
             await emit('seat-turn', seatTurnRow({ role, id: asked.id, recording, turnError, parsed, started, ended, turnBefore, turnAfter }))
           } catch { /* journal measurements must not affect the turn */ }
           if (!fixedPlan && tier === 'mechanical' && role === 'builder' && checked.envelope?.status === 'done' && checked.envelope.details && !Object.hasOwn(checked.envelope.details, 'subject')) checked.defects.push('details.subject is required on a mechanical lane for the commit and PR')
-          if (role === 'planner' && checked.envelope?.status === 'done' && checked.defects.length === 0 && Object.hasOwn(checked.envelope.details, 'plan_path')) checked.defects.push(...await artifactDefects(checked.envelope.details))
+          if (role === 'planner' && checked.envelope?.status === 'done' && checked.defects.length === 0 && Object.hasOwn(checked.envelope.details, 'plan_path')) {
+            const { defect } = await planArtifact(checked.envelope.details.plan_path)
+            if (defect) checked.defects.push(defect)
+          }
           return { failure, parsed, raw, parseError, checked, turnError, turnReason, routed, providerKind, method, turnBefore, turnAfter }
         }
         const observe = (a) => emit('envelope', { role, id, returnPath, parsed: a.parsed, dropped: a.checked.dropped ?? [], defects: a.checked.defects, error: a.failure?.error ?? null, turnError: a.turnError, ...(uncounted ? { counted: false } : {}), ...(reviewAssignment ? { reviewAssignment } : {}) })
@@ -1277,7 +1279,7 @@ export async function runLoop(spec, deps = {}) {
       checkedTree = tree.status === 'green' && typeof tree.stdout === 'string' ? tree.stdout.trim() : ''
       return HEX_OID.test(checkedTree) ? null : stop('paths-unmeasured', tree)
     }
-    const laneBody = (head, ci) => {
+    const laneBody = (drillSteps, head, ci) => {
       const entries = [...openFindings.reviewer.values(), ...(tier === 'judge' && !isFinish ? openFindings['tech-lead'].values() : [])].sort((a, b) => a.order - b.order)
       const open = entries.map(({ finding }) => finding)
       const issue = /^issue ([1-9]\d*)$/.exec(spec.source)
@@ -1315,6 +1317,7 @@ export async function runLoop(spec, deps = {}) {
             : republish ? ['Proof: no test was named for this build.'] : !isFinish && !testsRequired ? ['Proof: no criterion is machine-checked.'] : ['Proof: unmeasured.']),
         ...suiteMeasurements(republish ? null : recheckSkip?.reviewed),
         ...(open.length ? ['', '## Open points', ...open.map((f) => `- ${oneLine(f.summary)} (${oneLine(f.location)})`)] : []),
+        ...(drillSteps ? ['', drillSteps] : []),
       ].join('\n')
     }
     for (;;) {
@@ -1797,10 +1800,17 @@ export async function runLoop(spec, deps = {}) {
       if (dirty) return stop(dirty.reason, dirty.observation)
     }
 
+    let drillSteps = ''
+    if (planPath !== null) {
+      const { file } = await planArtifact(planPath)
+      if (file) {
+        try { drillSteps = markdownSection(await d.readFile(file, 'utf8'), '## Drill steps') } catch { /* Unreadable plan text adds no PR prose. */ }
+      }
+    }
     if (isFinish) {
       // The fused report the deciding session reads instead of the journal; a run that cannot write it is not ready.
       const reviewRounds = (fin.priorReviewRounds ?? 0) + rounds.reviewer
-      const body = laneBody()
+      const body = laneBody(drillSteps)
       const report = { schema: 'finish-report/1', lane: spec.id, stop: { reason: fin.stop.reason, observation: fin.stop.observation ?? null }, subject, body, head: rebased.head, reviewRounds, reviews: finishReviews, measurements: checkMeasurements() }
       await d.writeFile(join(spec.taskDir, 'finish-report.json'), `${JSON.stringify(report, null, 2)}\n`)
       await emit('finish-ready', { status: 'ready-for-operator', head: rebased.head, subject, body, reviewRounds, ...(Object.hasOwn(spec, 'onboarded') ? { proofChecked: namedTests.length > 0 } : {}), ...(builderNotes ? { builderNotes } : {}) })
@@ -1809,7 +1819,7 @@ export async function runLoop(spec, deps = {}) {
 
     const branch = spec.branch
     const updateBody = (head, ci) => stage('publish', () => callCheck('pr-body', (input) => updateRepublishedBody(input, { run: d.run }), {
-      cwd, pr: published.pr, body: laneBody(head, ci), closes: spec.closes ?? [], builderNotes,
+      cwd, pr: published.pr, body: laneBody(drillSteps, head, ci), closes: spec.closes ?? [], builderNotes,
     }))
     const publicationEvidence = () => republish ? { head: pushed.head, onto: currentBase, buildId, reviewed: reviewMeasured === true } : {}
     const firstPush = !published
@@ -1829,7 +1839,7 @@ export async function runLoop(spec, deps = {}) {
       }))
     } else {
       pushed = published = await stage('publish', () => callCheck('publish', d.openPullRequest, {
-        cwd, branch, base: spec.base, title: subject, body: laneBody(), closes: spec.closes ?? [], ...(builderNotes ? { builderNotes } : {}),
+        cwd, branch, base: spec.base, title: subject, body: laneBody(drillSteps), closes: spec.closes ?? [], ...(builderNotes ? { builderNotes } : {}),
         ...(ciGate ? { suiteGate: 'ci', head: rebased.head } : {}),
       }))
     }

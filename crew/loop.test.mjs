@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 import { projectHash } from './onboard.mjs'
 import { git as repoGit, gitResult, scratchDir, treeDigest } from '../test/helpers.mjs'
-import { decideFinish, FinishRefusal, finishLane } from './finish.mjs'
+import { decideFinish, FinishRefusal, finishLane, main as finishMain } from './finish.mjs'
 import { LOOP_REASONS, runLoop } from './loop.mjs'
 import { main as lanes } from './lanes.mjs'
 import { resolveAgents } from './agents.mjs'
@@ -1587,7 +1587,11 @@ test('a committed finish-ready return after conflict resolution proves against t
   await committedReadyReturn(true, { commitDuringBuild: true })
 })
 
-async function committedReadyReturn(conflict, { stop = false, commitDuringBuild = false } = {}) {
+test('a published rebase replaces only the journal-leased PR head', async () => {
+  for (const republish of ['matched', 'stale']) await committedReadyReturn(true, { republish })
+})
+
+async function committedReadyReturn(conflict, { stop = false, commitDuringBuild = false, republish } = {}) {
   const root = scratchDir('finish-return-'), cwd = join(root, 'checkout'), remote = join(root, 'origin.git')
   const taskDir = join(root, 'dt-lane', 'lane', 'task')
   mkdirSync(cwd); mkdirSync(taskDir, { recursive: true })
@@ -1598,6 +1602,7 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
   g('remote', 'add', 'origin', remote)
   writeFileSync(join(cwd, 'lib.mjs'), "export const value = 'old'\n")
   g('add', '.'); g('commit', '-qm', 'base'); g('push', '-q', 'origin', 'main')
+  const base = g('rev-parse', 'HEAD').trim()
   g('checkout', '-qb', 'lane')
   const named = { file: 'new.test.mjs', title: 'the returned build works' }
   writeFileSync(join(cwd, 'lib.mjs'), "export const value = 'new'\n")
@@ -1629,14 +1634,47 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
   writeFileSync(join(taskDir, 'planner-1.json'), JSON.stringify(planner))
   writeFileSync(join(taskDir, 'lean.json'), JSON.stringify(spec))
   const journal = join(taskDir, 'journal.jsonl')
+  const pr = { number: 12, url: 'https://github.com/o/r/pull/12', state: 'OPEN', headRefName: 'lane', baseRefName: 'main' }
+  const ref = 'refs/heads/lane'
+  let body, competing, pushArgs
+  const publishRun = async (input) => {
+    const { args } = input
+    if (input.command === 'gh') {
+      if (args[1] === 'edit') { assert.equal(args[2], String(pr.number)); body = args.at(-1); return green() }
+      assert.equal(args[1], 'view')
+      assert.equal(args[2], String(pr.number))
+      const record = args.at(-1) === 'body' ? { body } : { ...pr, mergeable: 'CONFLICTING', headRefOid: head, isCrossRepository: false }
+      return { ...green(), stdout: JSON.stringify(record) }
+    }
+    if (args.includes('get-url')) return { ...green(), stdout: 'https://github.com/o/r.git\n' }
+    if (input.command === 'git' && args[0] === 'push') {
+      pushArgs = args
+      if (republish === 'stale') {
+        // Move the remote after the live PR validation, immediately before the actual push.
+        competing = g('commit-tree', `${head}^{tree}`, '-p', head, '-m', 'other publisher').trim()
+        g('push', '-q', 'origin', `${competing}:${ref}`)
+      }
+    }
+    return runSuite(input)
+  }
+  if (republish) {
+    g('push', '-q', 'origin', 'lane')
+    history[2].stage = 'build'
+    history.splice(3, 3, { event: 'verdict', status: 'reviewed', verdict: 'pass' }, history[4],
+      { event: 'stage-end', stage: 'rebase', outcome: { status: 'green', head, onto: base } },
+      { event: 'stage-end', stage: 'publish', outcome: { status: 'green', pr } }, { event: 'pr', pr })
+  }
   writeFileSync(journal, history.map((row) => JSON.stringify(row)).join('\n') + '\n')
   const guidance = join(root, 'guidance.txt')
   writeFileSync(guidance, 'Add the return edit and keep the original build.')
   assert.equal(g('status', '--porcelain'), '')
   let spawned = 0
-  const launched = await decideFinish({ lane: 'lane', root, choice: 'return', file: guidance, deps: {
-    platform: 'linux', spawnDetached: () => { spawned++; return 4242 }, log: () => {},
-  } })
+  const launchDeps = { platform: 'linux', spawnDetached: () => { spawned++; return 4242 }, log: () => {} }
+  let launched
+  if (republish) {
+    assert.equal(await finishMain(['lane', '--rebase'], { ...launchDeps, crewRoot: root, run: publishRun }), 0)
+    launched = { specPath: join(taskDir, 'finish.json') }
+  } else launched = await decideFinish({ lane: 'lane', root, choice: 'return', file: guidance, deps: launchDeps })
   assert.equal(spawned, 1)
   const finish = JSON.parse(readFileSync(launched.specPath, 'utf8'))
   const seats = fakes({ edit: (value) => {
@@ -1652,6 +1690,7 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
   const triageHeads = [], resolutions = []
   let builderHead = null
   const result = await runLoop(finish, {
+    ...(republish ? { run: publishRun } : {}),
     resolveAgents: seats.deps.resolveAgents,
     runSeat: async (request) => {
       if (request.role === 'builder') {
@@ -1673,6 +1712,23 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
     },
   })
   const rows = readFileSync(journal, 'utf8').trim().split('\n').map((row) => JSON.parse(row)).slice(history.length)
+  if (republish) {
+    const checked = g('rev-parse', 'HEAD').trim()
+    assert.deepEqual(pushArgs, ['push', '--porcelain', `--force-with-lease=${ref}:${head}`, 'origin', `${checked}:${ref}`], JSON.stringify(rows.at(-1)))
+    assert.notEqual(checked, head)
+    assert.equal(repoGit(remote, 'rev-parse', ref).trim(), republish === 'stale' ? competing : checked)
+    if (republish === 'stale') {
+      assert.equal(result.reason, 'push-unmeasured')
+      assert.equal(body, undefined)
+      assert.ok(!rows.some((row) => row.event === 'pr' || (row.event === 'verdict' && row.status === 'done')))
+    } else {
+      assert.equal(result.status, 'done')
+      assert.equal(result.pr.url, pr.url)
+      assert.equal(rows.at(-1).head, checked)
+      assert.ok(body.includes(checked))
+    }
+    return
+  }
   if (stop) {
     assert.equal(result.reason, 'lead-escalated')
     assert.equal(g('rev-parse', 'HEAD').trim(), onto)

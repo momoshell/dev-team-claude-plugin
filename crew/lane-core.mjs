@@ -25,6 +25,8 @@ export function within(root, path) {
   } catch { return false }
 }
 
+export const githubRepo = (remote) => /^(?:https:\/\/(?:[^@/\s]+@)?github\.com\/|(?:ssh:\/\/)?git@github\.com[:/])([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/.exec(remote)?.slice(1, 3).join('/').toLowerCase() ?? null
+
 export const HEX_OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
 export const describeError = (error) => ({ code: error?.code ?? null, message: String(error?.message ?? error) })
 export const GIT_STATUS_ARGS = Object.freeze(['status', '--porcelain=v1', '-z', '--untracked-files=all'])

@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url'
 import { checkpointGitEnv, checkpointRef, readCheckpointRepo } from './checkpoint.mjs'
 import { createLeanSource } from './lean-source.mjs'
 import { stateless, supersededReturn } from './lean-journal-order.mjs'
-import { LANE, isObject, parseJournalRows, within } from './lane-core.mjs'
+import { LANE, githubRepo as repoOf, isObject, parseJournalRows, within } from './lane-core.mjs'
 import { reapLaneSeats } from './seat-reap.mjs'
 import { reapWorktreeProcesses } from './worktree-processes.mjs'
 import { parsePrUrl } from './record-pr.mjs'
@@ -42,9 +42,6 @@ function lastPr(rows, lane, taskDir, alive) {
   }
   try { return parsePrUrl(pr.url) } catch { refuse(`task journal records a malformed pull request url: ${pr.url}`) }
 }
-
-// owner/repo of a GitHub remote URL (https or ssh), lowercased; null for anything else.
-const repoOf = (remote) => /^(?:https:\/\/(?:[^@/\s]+@)?github\.com\/|(?:ssh:\/\/)?git@github\.com[:/])([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/.exec(remote)?.slice(1, 3).join('/').toLowerCase() ?? null
 
 // Run a command and refuse unless it exits 0.
 function must(run, what, cmd, args, options) {

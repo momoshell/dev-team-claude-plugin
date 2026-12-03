@@ -14,6 +14,7 @@
 // Neither entry re-runs the baseline. A pre-build planning stop can resume its planner or lead, then run its
 // normal tier checks and publish its PR without `--accept`. Merging stays the operator's.
 // `--accept [--notes <file>]` publishes the PR a ready finish pass measured.
+// `--rebase` starts a fresh publishing pass for a done lane's open, conflicting PR.
 // `--return <file>` uses the file as guidance for the whole run: it resumes planning or runs a post-build
 // finish pass on a finishable stop, dead run or ready lane (counted reviews across passes share three rounds).
 // `--abandon` ends a stopped, dead run or ready lane unpublished. Each appends a `finish-decision` row; a lane takes one decision per stop or ready.
@@ -34,10 +35,12 @@ import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { FINISH_REVIEW_ROUNDS, composeLanePrBody, openPullRequest, runSuite, validTimeout, withoutIssueTokens } from './checks.mjs'
-import { HEX_OID, LANE, describeError, isObject, parseJournalRows } from './lane-core.mjs'
+import { isDeepStrictEqual } from 'node:util'
+import { FINISH_REVIEW_ROUNDS, checkRepublish, composeLanePrBody, openPullRequest, runSuite, validTimeout, withoutIssueTokens } from './checks.mjs'
+import { HEX_OID, LANE, describeError, isObject, parseJournalRows, within } from './lane-core.mjs'
+import { journalState } from './lean-source.mjs'
 import { AGENT_ROLES, TIERS, validateEnvelope } from './protocols.mjs'
 import { deadRun, parsePidRecord, pidRecord, probeAlive, selfStartedAt, writeRunPid } from './run-pid.mjs'
 import { holdIdleSleep } from './host-sleep.mjs'
@@ -51,7 +54,7 @@ const LEAN = join(HOME, 'crew', 'lean.mjs')
 export const FINISH_REASONS = Object.freeze([
   'finish-unreadable', 'finish-worktree', 'finish-premise', 'finish-running', 'finish-published', 'finish-committed',
   'finish-no-build', 'finish-not-ready', 'finish-decided', 'finish-head-moved', 'finish-publish', 'finish-rounds-spent',
-  'not-onboarded', 'onboarding-stale',
+  'not-onboarded', 'onboarding-stale', 'finish-not-done', 'finish-rebase-evidence', 'finish-rebase-pr',
 ])
 
 export class FinishRefusal extends Error {
@@ -209,7 +212,7 @@ function launch(d, { crewRoot, taskDir, spec, finish, claim, recovery }) {
   try { d.holdIdleSleep(pid, d) } catch { /* best-effort idle assertion */ }
   writeRunPid(taskDir, pid, d, startedAt)
   try { d.writeFileSync(claim, pidRecord(pid, startedAt)) } catch { /* the detached run may already be active */ }
-  d.log(`crew finish: lane=${spec.id} stop=${finish.stop.reason} findings=${finish.findings.length} pid=${pid}`)
+  d.log(`crew finish: lane=${spec.id} ${finish.republish ? `rebase=${finish.republish.pr.url}` : `stop=${finish.stop.reason} findings=${finish.findings.length}`} pid=${pid}`)
   d.log(`  worktree ${spec.cwd}`)
   d.log(`  log      ${log}`)
   d.log(`  spec     ${specPath}`)
@@ -638,14 +641,107 @@ export async function decideFinish({ lane, root, choice, file, deps = {} }) {
   }
 }
 
-const USAGE = 'usage: crew finish <lane> [--accept [--notes <file>] | --return <file> | --abandon]\n'
+// Read lease and build evidence from this publication, not the current remote or an unrelated commit row.
+function publishedBuild(rows, last, prRow, tier) {
+  const prAt = rows.lastIndexOf(prRow), before = rows.slice(0, prAt), tail = rows.slice(prAt + 1, rows.lastIndexOf(last) + 1)
+  const fail = () => { throw new FinishRefusal('finish-rebase-evidence', 'the journal does not prove the published head, base and accepted build') }
+  if (prRow.actor === 'operator') fail()
+  const accepted = last === prRow && prRow.stage === 'publish' && rows.slice(prAt + 1).some((row) => row.event === 'finish-decision' && row.choice === 'accept')
+  const ready = accepted ? before.findLast((row) => row.event === 'finish-ready') : null
+  const rebaseAt = before.findLastIndex((row) => row.event === 'stage-end' && row.stage === 'rebase')
+  const publishAt = before.findLastIndex((row) => row.event === 'stage-end' && row.stage === 'publish')
+  const rebase = before[rebaseAt]?.outcome, published = before[publishAt]?.outcome
+  const originalCommitAt = before.findLastIndex((row) => row.event === 'commit')
+  const explicit = prRow.rebased === true
+  if (!explicit && (originalCommitAt < 0 || rebaseAt <= originalCommitAt || rebase?.status !== 'green')) fail()
+  if (!explicit && !ready && (publishAt <= rebaseAt || published?.status !== 'green' || published.pr?.url !== prRow.pr.url || published.pr.number !== prRow.pr.number)) fail()
+  if (ready && (rebase?.status !== 'green' || rebase.head !== ready.head || before.slice(before.lastIndexOf(ready) + 1).some((row) => row.event === 'stage-start'))) fail()
+  const originalHead = explicit ? prRow.head : ready?.head ?? published?.head ?? rebase?.head
+  if (!explicit && !ready && published?.head !== undefined && published.head !== rebase?.head) fail()
+  const onto = explicit ? prRow.onto : rebase?.onto
+  let head = originalHead, buildId = prRow.buildId
+  if (prRow.awaitingCi === true) {
+    const wait = tail.findLast((row) => row.event === 'check' && row.check === 'ci' && row.action === 'wait')?.result
+    const push = tail.findLast((row) => row.event === 'check' && row.check === 'push')?.result
+    if (last.status !== 'done' || wait?.status !== 'green' || (push && push.status !== 'green') || wait.head !== (push?.head ?? originalHead)) fail()
+    head = wait.head
+    if (explicit) {
+      if (last.head !== head || last.onto !== onto) fail()
+      buildId = last.buildId
+    }
+  } else if (last !== prRow) fail()
+  if (![originalHead, head, onto].every((oid) => typeof oid === 'string' && HEX_OID.test(oid)) || head === onto) fail()
+  const repaired = head !== originalHead
+  const buildRows = repaired && !explicit ? tail : before
+  const commitAt = buildRows.findLastIndex((row) => row.event === 'commit')
+  if (!explicit && (commitAt < 0 || (repaired && buildRows[commitAt].head !== head))) fail()
+  const buildStage = (row) => ['build', 'suite-repair', 'ci-repair'].includes(row.stage)
+  const builder = (row) => buildStage(row) && row.event === 'envelope' && row.role === 'builder'
+  const build = explicit ? rows.findLast((row) => builder(row) && row.id === buildId)
+    : buildRows.slice(0, commitAt).findLast(builder)
+  if (typeof build?.id !== 'string' || build.id !== build.parsed?.id || build.parsed.status !== 'done' || build.error || !Array.isArray(build.defects) || build.defects.length || validateEnvelope('builder', build.parsed, { archived: true }).defects.length) fail()
+  const buildAt = buildRows.indexOf(build)
+  const afterBuild = buildRows.slice(buildAt + 1)
+  if (!explicit && buildRows.slice(buildAt + 1, commitAt).some((row) => buildStage(row) && row.event === 'stage-start')) fail()
+  const carried = !repaired && before.findLast((row) => row.event === 'recheck-scope')?.reason === 'clean-disjoint'
+  const roles = tier === 'judge' && !ready ? ['reviewer', 'tech-lead'] : ['reviewer']
+  const reviewed = explicit ? last.reviewed === true : !carried && roles.every((role) => afterBuild.findLast((row) => row.event === 'verdict'
+    && row.status === 'reviewed' && (row.role ?? 'reviewer') === role)?.verdict === 'pass')
+  return { expectedHead: head, onto, reviewed, buildId: build.id, tests: build.parsed.details.tests ?? [], builderSummary: build.parsed.details.summary }
+}
 
-// [lane] | [lane, --accept [--notes file]] | [lane, --return file] | [lane, --abandon]
+async function republishLane(lane, deps) {
+  const d = { ...defaultDeps(), ...deps }, crewRoot = d.crewRoot
+  const loaded = loadLane(d, lane, crewRoot)
+  const { taskDir, rows, spec, recordedTier } = loaded
+  if (spec.id !== lane || spec.taskDir !== taskDir) throw new FinishRefusal('finish-unreadable', `lane ${lane}'s spec does not match its journal location`)
+  const { last, status, running } = journalState(rows)
+  const requireQuiet = () => {
+    let record
+    try { record = parsePidRecord(d.readFileSync(join(taskDir, 'run.pid'), 'utf8')) } catch (error) {
+      if (error?.code === 'ENOENT') return
+    }
+    if (!record || d.alive(record.pid, record.startedAt) !== false) throw new FinishRefusal('finish-running', `lane ${lane}'s previous run is not proven quiet`)
+  }
+  if (running) throw new FinishRefusal('finish-running', `lane ${lane} is running`)
+  if (status !== 'done') throw new FinishRefusal('finish-not-done', `lane ${lane}'s last run did not end done (${status})`)
+  requireQuiet()
+  const publication = rows.findLast((row) => row.event === 'pr')
+  if (!isObject(publication?.pr) || typeof publication.pr.url !== 'string' || !Number.isSafeInteger(publication.pr.number)) throw new FinishRefusal('finish-rebase-evidence', `lane ${lane} has no measured pull request identity`)
+  requireWorktree(d, spec)
+  const evidence = publishedBuild(rows, last, publication, spec.tier)
+  const plan = planFor(d, lane, taskDir, recordedTier, rows)
+  if (plan.plan_path !== null) {
+    const file = resolve(taskDir, plan.plan_path)
+    let accessible = false
+    try { accessible = within(taskDir, file) && d.statSync(file).isFile() } catch { /* report a named refusal */ }
+    if (!accessible) throw new FinishRefusal('finish-premise', `lane ${lane}'s accepted plan is not an accessible file in the task directory`)
+  }
+  const finish = {
+    ...finishFor(d, taskDir, rows, { reason: 'published-rebase' }, rows.length, plan, false, rows.length),
+    findings: [],
+  }
+  const checked = await checkRepublish({ cwd: spec.cwd, branch: spec.branch, base: spec.base, pr: publication.pr, ...evidence }, { run: d.run })
+  if (checked.status !== 'green') throw new FinishRefusal(checked.reason === 'dirty-worktree' ? 'finish-head-moved'
+    : checked.reason === 'invalid-remote-data' ? 'finish-rebase-evidence' : 'finish-rebase-pr', checked.detail ?? checked.reason)
+  finish.republish = { pr: checked.pr, ...evidence }
+  const claim = claimStop(d, lane, taskDir, rows.lastIndexOf(last))
+  try {
+    if (!isDeepStrictEqual(loadLane(d, lane, crewRoot), loaded)) throw new FinishRefusal('finish-running', `lane ${lane} changed while claiming its publication`)
+    requireQuiet()
+    return launch(d, { crewRoot, taskDir, spec, finish, claim })
+  } catch (error) {
+    try { d.rmSync(claim, { force: true }) } catch { /* preserve the refusal */ }
+    throw error
+  }
+}
+
+const USAGE = 'usage: crew finish <lane> [--accept [--notes <file>] | --return <file> | --abandon | --rebase]\n'
 function parseArgs(argv) {
   const [lane, flag, ...rest] = argv
   if (typeof lane !== 'string' || lane.startsWith('--')) return null
   if (flag === undefined) return { lane }
-  if (flag === '--abandon' && rest.length === 0) return { lane, choice: 'abandon' }
+  if (['--abandon', '--rebase'].includes(flag) && rest.length === 0) return { lane, choice: flag.slice(2) }
   if (flag === '--return' && rest.length === 1 && !rest[0].startsWith('--')) return { lane, choice: 'return', file: rest[0] }
   if (flag === '--accept' && rest.length === 0) return { lane, choice: 'accept' }
   if (flag === '--accept' && rest.length === 2 && rest[0] === '--notes' && !rest[1].startsWith('--')) return { lane, choice: 'accept', file: rest[1] }
@@ -659,7 +755,8 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
     return 2
   }
   try {
-    if (parsed.choice) await decideFinish({ ...parsed, deps })
+    if (parsed.choice === 'rebase') await republishLane(parsed.lane, deps)
+    else if (parsed.choice) await decideFinish({ ...parsed, deps })
     else reportLane({ lane: parsed.lane, deps })
     return 0
   } catch (error) {

@@ -85,9 +85,9 @@ checking each repair before pushing a new commit. A third repairable red stops
 
 `ci-unmeasured`, `ci-timeout` and `ci-no-required-checks` are not measured reds.
 Inspect the PR for the head, the last check state, missing checks or a merge
-conflict. After any terminal stop the PR stays open and `crew finish` refuses
-with `finish-published`. Fix the branch by hand; close out after merge or use
-`--discard` after the PR is closed.
+conflict. After a terminal CI stop the PR stays open. `--return` refuses with
+`finish-published`, and `--rebase` requires a done lane. Fix the branch by hand;
+close out after merge or use `--discard` after the PR is closed.
 
 A `proof-timeout` stop means every unproven named test timed out on the old
 source or the build. No builder or lead turn follows. The verdict observation
@@ -113,6 +113,14 @@ below, not a journal edit or an assumed automatic restart.
 ## Finish it
 
 `crew finish <lane>` reports the stop or ready state without changing the lane.
+
+Use `crew finish <lane> --rebase` only when a done lane's recorded PR is open
+and GitHub reports it as conflicting. The checkout must still be clean at the
+journal's published head. The conflict builder gets the original brief and
+plan. The loop checks the result, pushes with a lease on the recorded head and
+updates the same PR's body. A CI-gated lane waits for required PR checks rather
+than running the suite locally.
+
 `crew finish <lane> --return <file>` resumes a pre-build planning stop or starts
 a finish pass on a finishable post-build stop, including an escalation or a
 provably dead run. `<file>` is a notes file, not inline text.

@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { isAbsolute, join, relative, resolve } from 'node:path'
-import { GIT_STATUS_ARGS, HEX_OID, describeError } from './lane-core.mjs'
+import { GIT_STATUS_ARGS, HEX_OID, describeError, githubRepo } from './lane-core.mjs'
 import { sampledBudget } from './host-sleep.mjs'
 import { acquireSuiteLock } from './suite-lock.mjs'
 
@@ -650,16 +650,18 @@ async function branchHead(git, branch) {
   return { head }
 }
 
+async function remoteBranchHead(git, remote, ref) {
+  const listed = await git(['ls-remote', '--heads', remote, ref])
+  if (listed.status !== 'green') return null
+  const lines = listed.stdout.split('\n').filter(Boolean)
+  if (!lines.length) return ''
+  const [oid, name] = lines[0].split('\t')
+  return lines.length === 1 && name === ref && HEX_OID.test(oid) ? oid : null
+}
+
 async function confirmBranchPush(git, { remote, branch, head, parent, pinned }) {
   const ref = `refs/heads/${branch}`
-  const read = async () => {
-    const listed = await git(['ls-remote', '--heads', remote, ref])
-    if (listed.status !== 'green') return null
-    const lines = listed.stdout.split('\n').filter(Boolean)
-    if (!lines.length) return ''
-    const [oid, name] = lines[0].split('\t')
-    return lines.length === 1 && name === ref && HEX_OID.test(oid) ? oid : null
-  }
+  const read = () => remoteBranchHead(git, remote, ref)
   let remoteOid = await read()
   if (parent !== undefined && remoteOid !== parent) return unmeasured('push-unmeasured', { detail: 'remote branch no longer names the published head', remoteOid })
   if (remoteOid !== head) {
@@ -683,6 +685,66 @@ export async function pushCiRepair({ cwd, branch, head, parent, tree }, deps = {
   }
   const pushed = await confirmBranchPush(git, { remote: 'origin', branch, head, parent, pinned: true })
   return pushed.status === 'green' ? { ...pushed, parent, ciGraceMs: CI_NO_CHECKS_MS } : pushed
+}
+
+async function confirmPrBody(gh, target, body) {
+  const edited = await gh(['pr', 'edit', ...target, '--body', body])
+  if (edited.status !== 'green') return notGreen(edited, 'pr-unmeasured')
+  const viewed = await gh(['pr', 'view', ...target, '--json', 'body'])
+  return readJson(viewed)?.body === body ? { status: 'green', reason: null } : unmeasured('pr-unmeasured')
+}
+
+const validOid = (value) => typeof value === 'string' && HEX_OID.test(value)
+const prTarget = (pr, repo) => [String(pr.number), '--repo', `github.com/${repo.join('/')}`]
+
+// Read-only admission check, repeated in the detached run before it can move the checkout.
+export async function checkRepublish({ cwd, branch, base, pr, expectedHead, onto, head = expectedHead, conflicting = true }, deps = {}) {
+  const repo = ciRepo(pr)
+  if (!repo || !validOid(expectedHead) || !validOid(head) || branch === base
+    || (pr.headRefName !== undefined && pr.headRefName !== branch) || (pr.baseRefName !== undefined && pr.baseRefName !== base)) return unmeasured('invalid-input')
+  const git = (args) => runCommand({ cwd, command: 'git', args: ['--no-optional-locks', ...args], timeoutMs: DEFAULT_TIMEOUT_MS }, deps)
+  const gh = (args) => runCommand({ cwd, command: 'gh', args, timeoutMs: DEFAULT_TIMEOUT_MS }, deps)
+  const bad = await refProblem(git, branch) ?? await refProblem(git, base)
+  if (bad) return bad
+  const checkout = await readCheckout(git, cwd)
+  if (checkout.problem || checkout.head !== head || checkout.branch !== branch || checkout.status !== '' || checkout.busy.length) return unmeasured('dirty-worktree', { detail: 'checkout is not clean on the expected branch and head' })
+  if (onto !== undefined && (!validOid(onto) || (await git(['merge-base', '--is-ancestor', onto, expectedHead])).status !== 'green')) {
+    return unmeasured('invalid-remote-data', { detail: 'published head is not proven on its recorded base' })
+  }
+  for (const flags of [[], ['--push']]) {
+    const result = await git(['remote', 'get-url', ...flags, '--all', 'origin'])
+    const remote = result.status === 'green' && githubRepo(result.stdout.trim())
+    if (remote !== repo.join('/').toLowerCase()) return unmeasured('pr-unmeasured', { detail: 'origin does not name the recorded PR repository' })
+  }
+  const live = readJson(await gh(['pr', 'view', ...prTarget(pr, repo), '--json', 'number,url,state,mergeable,headRefName,headRefOid,baseRefName,isCrossRepository']))
+  if (!live || live.number !== pr.number || live.url !== pr.url || live.isCrossRepository !== false || live.headRefName !== branch || live.baseRefName !== base || live.headRefOid !== expectedHead) {
+    return unmeasured('pr-unmeasured', { detail: 'live PR identity, branch, base or head does not match the publication' })
+  }
+  if (live.state !== 'OPEN' || (conflicting && live.mergeable !== 'CONFLICTING')) return unmeasured('pr-unmeasured', { detail: conflicting ? 'PR is not open and conflicting' : 'PR is not open' })
+  return { status: 'green', reason: null, pr: { number: live.number, url: live.url, state: live.state, headRefName: branch, baseRefName: base } }
+}
+
+// Only this writer can replace a published branch. The server, not a tracking ref, enforces the lease.
+export async function pushRepublish(input, deps = {}) {
+  const { cwd, branch, expectedHead, head } = input
+  if (!validOid(head) || head === expectedHead) return unmeasured('push-unmeasured', { detail: 'rebase did not produce a replacement head' })
+  const checked = await checkRepublish({ ...input, conflicting: false }, deps)
+  if (checked.status !== 'green') return checked
+  const git = (args) => runCommand({ cwd, command: 'git', args, timeoutMs: DEFAULT_TIMEOUT_MS }, deps)
+  const ref = `refs/heads/${branch}`
+  const result = await git(['push', '--porcelain', `--force-with-lease=${ref}:${expectedHead}`, 'origin', `${head}:${ref}`])
+  // Up-to-date pushes bypass the lease; only credit a successful update of this exact ref.
+  if (result.status !== 'green') return notGreen(result, 'push-unmeasured')
+  if (!result.stdout.split('\n').some((line) => ['+', ' '].includes(line[0]) && line.slice(1).startsWith(`\t${head}:${ref}\t`))) return unmeasured('push-unmeasured', { detail: 'git did not report replacing the leased ref' })
+  if (await remoteBranchHead(git, 'origin', ref) !== head) return unmeasured('push-unmeasured', { detail: 'replacement head was not confirmed on origin' })
+  return { ...checked, head, parent: expectedHead, ciGraceMs: CI_NO_CHECKS_MS }
+}
+
+export async function updateRepublishedBody({ cwd, pr, body, closes = [], builderNotes }, deps = {}) {
+  const repo = ciRepo(pr), closing = issueList(closes)
+  if (!repo || !closing || typeof body !== 'string') return unmeasured('invalid-input')
+  const gh = (args) => runCommand({ cwd, command: 'gh', args, timeoutMs: DEFAULT_TIMEOUT_MS }, deps)
+  return confirmPrBody(gh, prTarget(pr, repo), composeLanePrBody({ body, closes: closing, refs: [], builderNotes }))
 }
 
 // Pushes the lane branch (never forced) and opens its PR, or returns the PR already open. Every claim is read back.
@@ -727,13 +789,8 @@ export async function openPullRequest(spec = {}, deps = {}) {
       const evidence = () => grace ? { head, ciGraceMs: grace.remaining() } : {}
       const composedBody = composeLanePrBody({ body, closes: closing, refs: referenced, builderNotes })
       if (existing.length === 1) {
-        const edited = await gh(['pr', 'edit', String(existing[0].number), '--body', composedBody])
-        if (edited.status !== 'green') return notGreen(edited, 'pr-unmeasured')
-        const viewed = await gh(['pr', 'view', String(existing[0].number), '--json', 'body'])
-        if (viewed.status !== 'green') return unmeasured('pr-unmeasured')
-        let confirmedBody
-        try { confirmedBody = JSON.parse(viewed.stdout)?.body } catch { return unmeasured('pr-unmeasured') }
-        if (confirmedBody !== composedBody) return unmeasured('pr-unmeasured')
+        const edited = await confirmPrBody(gh, [String(existing[0].number)], composedBody)
+        if (edited.status !== 'green') return edited
         return { status: 'green', reason: null, pr: existing[0], reused: true, ...evidence() }
       }
       await gh(['pr', 'create', '--base', base, '--head', branch, '--title', withoutIssueTokens(title), '--body', composedBody])

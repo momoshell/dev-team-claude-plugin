@@ -12,7 +12,7 @@ crew lanes [--all] [--json]                          # list lanes from their jou
 crew steps [--since <ISO date>] [--json]             # report lane steps, stops and conflict paths
 crew show <lane> [<role>] [--json]                   # a lane's current stop, checkpoint and recorded seat sessions
 crew finish <lane>                                   # report a stopped or ready lane, read-only
-crew finish <lane> --accept [--notes <file>] | --return <file> | --abandon
+crew finish <lane> --accept [--notes <file>] | --return <file> | --abandon | --rebase
 crew record-pr <lane> --pr <url>                     # record a hand-opened PR for a stopped or quiet ready-for-operator lane
 crew closeout <lane>                                 # remove a merged lane's worktree and branch, archive its directory
 crew closeout <lane> --discard                       # archive a stopped lane with no PR or a CLOSED PR
@@ -210,9 +210,19 @@ at most two CI repair turns; a third repairable red stops `ci-red`. `check: ci`
 rows separate waits, reruns and base comparisons. `crew steps` counts only waits
 as CI checks. `crew lanes` keeps the PR URL visible throughout.
 
-After a terminal CI stop, the PR stays open and `crew finish` refuses the lane.
-Fix the branch by hand, then use `crew closeout <lane>` once merged or
-`crew closeout <lane> --discard` once closed.
+After a terminal CI stop, fix the branch by hand. Then use
+`crew closeout <lane>` once merged or `crew closeout <lane> --discard` once closed.
+
+If a **done** lane's recorded PR is still open and now conflicts with its base,
+run `crew finish <lane> --rebase`. The checkout must be clean on the head the
+journal recorded for that PR. The pass fetches the base and gives the builder up
+to three conflict turns with the lane's brief and plan (just the brief on a
+mechanical lane). A builder-resolved conflict gets fresh proof and full review;
+a clean rebase uses the publishing recheck scope. The push uses a lease on the
+recorded head, so it cannot replace a newer remote commit. The pass updates the
+same PR's body. It runs the local suite in lane mode; in CI mode it runs fast
+checks and waits for required PR checks, updating the body again if it pushes a
+repair. `--rebase` does not resume a stopped lane.
 
 ### Lane suite settings
 

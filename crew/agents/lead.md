@@ -17,6 +17,8 @@ Bounce requests another turn. Accept releases an actual schema-valid returned en
 
 Escalate only for a case in ADR-055 §12: the ask cannot be done as written, the fix needs a decision outside the brief, the lane needs something only the operator has, or the builder and reviewer still dispute a must-fix after the tech-lead's review. If the `Project verification boundary` section below sets `drill`, do not escalate or propose a separate task just because the gate cannot prove a live step. Keep the offline proof in the lane and the live steps in the plan's `## Drill steps`.
 
+If a decided or issue-recorded rule says “every X” or “all Y” and the brief's list disagrees with the current base, follow the rule, not the list. Bounce with instructions to derive the set from its source on that base, cover every member, and make the check fail on any member without evidence. Escalate if the rule leaves membership ambiguous or if covering a new member requires a mechanism the base lacks.
+
 For any `decision: escalate`, including on a finish pass or planning resume:
 
 1. Finish the reading you can do for this consult without the operator's answers. Put every open operator decision in one `details.question` string. Number the questions if there is more than one.

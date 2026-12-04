@@ -121,7 +121,7 @@ mechanical: rebase -> build -> refresh base -> [fast checks] -> per-test proof -
 
 Authors write bare `issue N` pointers in `## Context`, not a `## Referenced issues` section. For both issue and operator-request briefs, `crew start` fetches each distinct Context issue other than the source and puts its title and whole quoted body in that section immediately after Context. Referenced issues are context, not asks; only `closes` binds an issue. An unreadable reference refuses start before worktree creation and names the issue. An empty or whitespace-only body appears as `empty body` with its title. `PR N` pointers are not fetched. Finish passes use the same enriched run brief.
 
-On judge lanes, review rounds start the reviewer and tech-lead independently on the same checked tree after a green suite (after proof in `ci` mode), including raised lanes and full moved-head rechecks. A lock-file recheck starts both seats after proof and fast checks instead. A proof-only publishing rebase starts neither seat. The tech-lead stage remains `second-review`. The loop waits for both returns before giving the builder both seats' findings and omission notices in one feedback list, or publishing after both pass. A halt from either seat drains and journals its sibling before the loop returns stopped. Seat bounds and counting do not change; moved-head recheck turns remain free. Build, mechanical and finish runs do not seat the tech-lead.
+On judge lanes, review rounds start the reviewer and tech-lead independently on the same checked tree after a green suite (after proof in `ci` mode), including raised lanes and full moved-head rechecks. A lock-file recheck starts both seats after proof and fast checks instead. A proof-only publishing rebase starts neither seat. The tech-lead stage remains `second-review`. The loop waits for both returns before giving the builder both seats' findings and omission notices in one feedback list, or publishing after both pass. A halt from either seat drains and journals its sibling before the loop returns stopped. Ordinary publishing rechecks are free. Build and mechanical lanes and fixed-plan `crew finish --return` passes do not seat the tech-lead. A judge `crew finish --rebase` pass seats both reviewers when review runs and counts those turns against its own budget.
 
 On non-finish build lanes in `lane` mode, once all reviews return a valid `changes-needed` verdict, the loop requests cancellation of a still-running suite. Before another builder turn, it proves the POSIX process group absent and its pipes closed; if cleanup cannot be proven, it keeps the ordinary wait/completion/deadline path. Completed suites, red or green, keep their results, and passing reviews still wait for the suite. A cancelled suite journals `status: 'cancelled'` with elapsed `seconds` and retained output, not green or red. It adds no suite-repair finding and cannot supply the PR's suite citation; publication still needs a later green suite. The cost is potentially learning of a red-suite failure one round later. This cancellation rule does not apply to judge, mechanical, finish, proof or setup runs. See the dated issue-2459 amendment in [ADR-054 §2](../docs/adr/adr-054-each-tier-runs-its-own-loop.md).
 
@@ -204,8 +204,10 @@ runs above it counts as missing evidence. A failed base run with all of the same
 For a repairable red, the builder gets check names and links, failing tests and
 files when extracted, and bounded logs. The loop repeats fast checks, proof and
 the tier's reviews (reusing passes on the same tree), then pushes a new commit
-without rebasing or editing the PR body. The CI repair and its review are not
-refused by spent seat bounds. A non-done repair return stops the lane. There are
+without rebasing. An ordinary CI repair does not edit the PR body. The builder's
+CI repair turn is free, as is any fresh review on an ordinary CI repair. A fresh
+review on republish counts against that pass's three-round review budget.
+A non-done repair return stops the lane. There are
 at most two CI repair turns; a third repairable red stops `ci-red`. `check: ci`
 rows separate waits, reruns and base comparisons. `crew steps` counts only waits
 as CI checks. `crew lanes` keeps the PR URL visible throughout.
@@ -220,9 +222,12 @@ to three conflict turns with the lane's brief and plan (just the brief on a
 mechanical lane). A builder-resolved conflict gets fresh proof and full review;
 a clean rebase uses the publishing recheck scope. The push uses a lease on the
 recorded head, so it cannot replace a newer remote commit. The pass updates the
-same PR's body. It runs the local suite in lane mode; in CI mode it runs fast
-checks and waits for required PR checks, updating the body again if it pushes a
-repair. `--rebase` does not resume a stopped lane.
+same PR's body, carrying forward still-open should-fixes and the last builder
+notes from the journal. Reviews can add, update or close their own points, and
+new builder notes are appended. The pass runs the local suite in lane mode. In
+CI mode it runs fast checks and waits for required PR checks, updating the body
+after each push and again when the checks pass. `--rebase` does not resume a
+stopped lane.
 
 ### Lane suite settings
 

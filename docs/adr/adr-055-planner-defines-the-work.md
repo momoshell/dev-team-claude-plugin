@@ -190,21 +190,23 @@ existing suite and uncounted recheck review within `MAX_RECHECKS`. Mechanical
 publishing rechecks still run on the committed rebased head. This amendment does
 not change publishing rechecks or ratify the proposed round budgets.
 
-Amended 2026-12-04, operator decision (#2671): after green named proof and before
-review, fetch the base and predict conflict on the checked tree once per review
-round. This is separate from the first-round refresh, and does not move HEAD,
+Amended 2026-12-04, operator decisions (#2671, widened by #2682): after
+configured fast checks and any required green proof, fetch the base and predict
+conflict on the checked tree once per review round, even when no tests were
+named. This is separate from the first-round refresh, and does not move HEAD,
 the index or the worktree. Record `conflict-prediction` with the measured base
 commit and result, paths on conflict, or the failing step and reason if
 unmeasured. Failed fetches and unmeasurable comparisons leave the round alone,
 as does a clean prediction.
 On conflict, protect the build and use the shared conflict-turn rules against
-the measured commit. Repeat proof before reviewing the resolved tree. This
-keeps the pending round's review budget and spends no publishing recheck.
+the measured commit. Repeat configured fast checks and, if tests were named,
+proof before reviewing the resolved tree. This keeps the pending round's review
+budget and spends no publishing recheck.
 
-This includes lock-file rechecks with green proof, planning returns once in
-build, and finish reviews. It excludes proof-only rechecks, mechanical rounds
-without review, and post-push CI repairs under ADR-054. The publishing rebase
-and moved-head checks still run; the base can move during review.
+This includes lock-file rechecks, planning returns once in build, and finish
+reviews. It excludes proof-only rechecks, mechanical rounds without review, and
+post-push CI repairs under ADR-054. The publishing rebase and moved-head checks
+still run; the base can move during review.
 
 ### 7. Choosing the loop
 

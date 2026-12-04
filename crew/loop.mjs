@@ -4,7 +4,8 @@
 // All tiers run configured fast checks after the builder and first-round base refresh, before proof.
 // Only the first check round refreshes the base before proof.
 // A pre-check move snapshots, rebases and uncommits the build for a full, counted review.
-// After green proof, pending reviews predict conflicts without moving the checkout (except post-push CI repairs).
+// After fast checks and any proof, predict conflicts before pending reviews without moving the checkout.
+// Post-push CI repairs skip prediction.
 // A predicted conflict uses the same snapshot policy and repeats checks without spending a review or recheck.
 // Initial finish, pre-check, prediction and publishing rebases share up to three builder conflict turns per run.
 // After the first turn, the attempted base must differ from the previous turn's base.
@@ -1526,8 +1527,8 @@ export async function runLoop(spec, deps = {}) {
 
         const staged = await stageChecked()
         if (staged) return staged
-        // Lock-only rounds carry green proof. Predict only once while this review is pending.
-        if (!published && namedTests.length && !predictionRetry) {
+        // Predict once per pending review, even when no proof ran.
+        if (!published && !predictionRetry) {
           const prediction = await predictConflict({ cwd, base: spec.base, tree: checkedTree }, { run: d.run })
           await emit('conflict-prediction', prediction)
           if (prediction.result === 'conflict') {

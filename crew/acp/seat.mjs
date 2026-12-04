@@ -9,7 +9,7 @@ import { ACP_UPDATE_KINDS, acpClient } from '../acp-client.mjs'
 import { permissionHandler, readOnlyCommand } from '../acp-permission.mjs'
 import { SIGNAL_REFUSAL, signalCommandResult } from '../acp-signal.mjs'
 import { armGrants, PI_AGENT_DIR_ENV, refuse } from './grants.mjs'
-import { resolveBinary } from './resolve-binary.mjs'
+import { resolveBinary, resolveNodeBinary } from './resolve-binary.mjs'
 import { AGENT_ROLES, validateEnvelope } from '../protocols.mjs'
 import { gitRepoState } from '../lane-core.mjs'
 import { sampledBudget } from '../host-sleep.mjs'
@@ -302,6 +302,7 @@ export async function runAcpSeat({ definition, cwd, taskDir, prompt, sessionFile
   const append = deps.appendFileSync ?? appendFileSync
   const real = deps.realpathSync ?? realpathSync
   const laneTaskDir = nonempty(taskDir) ? resolve(taskDir) : null
+  const nodeBin = resolveNodeBinary(deps.execPath ?? process.execPath, env, laneTaskDir ? journalPathOf(laneTaskDir) : null)
   const readgate = grants.readgate ? createReadGate({ cwd: workdir, taskDir: laneTaskDir, env: { ...env, CREW_FFF: grants.mcp_servers.some((server) => server.name === 'fff') ? '1' : '0' }, recordFailure: (row) => {
     if (laneTaskDir) append(journalPathOf(laneTaskDir), `${JSON.stringify({ at: Date.now(), ...row })}\n`)
   } }) : null
@@ -454,13 +455,13 @@ export async function runAcpSeat({ definition, cwd, taskDir, prompt, sessionFile
     const writableDirs = writes === 'none' || !laneTaskDir ? [] : [laneTaskDir]
     // taskDir stays the per-seat runtime, where materialised resources live; the lane's task dir reaches the seat through its environment.
     const spec = {
-      role, cwd: workdir, effort: definition.effort, promptFile, taskDir: runtime, grants, tools, deny, writableDirs,
+      role, cwd: workdir, effort: definition.effort, promptFile, taskDir: runtime, grants, tools, deny, writableDirs, nodeBin,
       env: {
         ...(laneTaskDir ? { CREW_ROLE: role, CREW_TASK_DIR: laneTaskDir } : { CREW_ROLE: role }),
         CREW_SCOUT_TURN_ID: laneTaskDir && turnId ? turnId : '',
         CREW_PARENT_RECORDING: basename(recordTo),
         // Launch-authoritative: an inherited value never decides whether the seat's refusals carry a reason.
-        CREW_READ_ONLY: writes === 'repo' ? '0' : '1', CREW_READ_ONLY_ROOT: workdir, CREW_READ_ONLY_NODE: process.execPath, CREW_READ_ONLY_HOOK: READ_ONLY_HOOK,
+        CREW_READ_ONLY: writes === 'repo' ? '0' : '1', CREW_READ_ONLY_ROOT: workdir, CREW_READ_ONLY_NODE: nodeBin, CREW_READ_ONLY_HOOK: READ_ONLY_HOOK,
       },
     }
     let launch

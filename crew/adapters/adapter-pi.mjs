@@ -1,5 +1,6 @@
 import { fileURLToPath } from 'node:url'
 import { join, isAbsolute } from 'node:path'
+import { resolveNodeBinary } from '../acp/resolve-binary.mjs'
 
 // ACP launch for pi seats.
 // pi namespaces models as <pi-provider>/<id>. openai -> openai-codex is
@@ -207,7 +208,7 @@ export function acpLaunch(spec = {}) {
   const seat = piSeatParts(spec)
   const seatArgs = seat.args
   return {
-    bin: process.execPath,
+    bin: spec.nodeBin ?? resolveNodeBinary(process.execPath, { ...process.env, ...spec.env }),
     args: [bridge, ...seatArgs],
     env: { ...seat.env, CREW_PI_BIN: bin, CREW_ACP_GATED_TOOLS: gated.join(',') },
     sessionParams: { cwd, mcpServers: [] },

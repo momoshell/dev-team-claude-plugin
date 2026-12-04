@@ -508,7 +508,7 @@ export function createAdvisor({ env = process.env, deps = {} } = {}) {
     try { return statSync(path).mtimeMs } catch { return null }
   })
   const spawn = deps.spawn || nodeSpawn
-  const resolveBinary = deps.resolveBinary || resolvePiBinary
+  const resolveBinary = deps.resolveBinary || ((binaryDeps) => resolvePiBinary({ ...binaryDeps, env, taskDir }))
   const consultTimeoutMs = deps.consultTimeoutMs ?? CONSULT_TIMEOUT_MS
   const childKillGraceMs = deps.childKillGraceMs ?? CHILD_KILL_GRACE_MS
   const scheduleTimeout = deps.setTimeout || setTimeout

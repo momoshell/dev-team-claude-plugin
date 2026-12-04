@@ -82,6 +82,12 @@ A `base-red` stop from a running lane means its fast-check or proof failed and
 the same `fastChecks` also failed on the bare rebase target, so no seat turn was
 spent. Wait for the base to be fixed, then run `crew finish <lane> --return <file>`.
 
+A `recheck-bound` stop means repeated base moves during publishing exhausted
+the recheck allowance. The lane's work is usually fine. Wait until sibling
+merges settle, then run `crew finish <lane> --return <file>` with a note in the
+file saying only the rebase is needed. The note guides the builder; the finish
+pass still runs its checks.
+
 A `ci` stage follows the recorded PR on a loop-published `suiteGate: ci` lane.
 While it waits or repairs, `crew lanes` shows the lane running with the PR URL.
 Read the `check: 'ci'` rows for waits, reruns and base comparisons. A wait's

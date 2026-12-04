@@ -303,20 +303,21 @@ test('rebaseBranch refuses a dirty or busy checkout without starting a rebase', 
   const calls = []
   const run = through((spec) => { calls.push(spec) })
   const cases = [
-    (cwd) => writeFileSync(join(cwd, 'untracked.txt'), 'x\n'),
-    (cwd) => writeFileSync(join(cwd, 'a.txt'), 'edited\n'),
-    (cwd) => { writeFileSync(join(cwd, 'a.txt'), 'edited\n'); git(cwd, 'add', 'a.txt') },
-    (cwd) => mkdirSync(join(cwd, '.git', 'rebase-merge')),
-    (cwd) => writeFileSync(join(cwd, '.git', 'index.lock'), ''),
-    (cwd) => writeFileSync(join(cwd, '.git', 'MERGE_HEAD'), `${git(cwd, 'rev-parse', 'HEAD').trim()}\n`),
+    [['untracked.txt'], (cwd) => writeFileSync(join(cwd, 'untracked.txt'), 'x\n')],
+    [['a.txt'], (cwd) => writeFileSync(join(cwd, 'a.txt'), 'edited\n')],
+    [['a.txt'], (cwd) => { writeFileSync(join(cwd, 'a.txt'), 'edited\n'); git(cwd, 'add', 'a.txt') }],
+    [[], (cwd) => mkdirSync(join(cwd, '.git', 'rebase-merge'))],
+    [[], (cwd) => writeFileSync(join(cwd, '.git', 'index.lock'), '')],
+    [[], (cwd) => writeFileSync(join(cwd, '.git', 'MERGE_HEAD'), `${git(cwd, 'rev-parse', 'HEAD').trim()}\n`)],
   ]
-  for (const arrange of cases) {
+  for (const [paths, arrange] of cases) {
     const cwd = laneRepo()
     arrange(cwd)
     const before = snapshot(cwd)
     const result = await rebaseBranch({ cwd, base: 'main' }, { run })
     assert.equal(result.status, 'red')
     assert.equal(reasonOf(result), 'dirty-worktree')
+    assert.deepEqual(result.paths, paths)
     assert.deepEqual(snapshot(cwd), before)
   }
   assert.ok(!calls.some((spec) => has(spec, 'rebase')))

@@ -32,7 +32,7 @@ import { resolveAgents } from './agents.mjs'
 import { readBaseCi } from './base-ci.mjs'
 import { captureCheckpoint } from './checkpoint.mjs'
 import {
-  CHECK_REASONS, FINISH_REVIEW_ROUNDS, MAX_CI_REPAIRS, checkRepublish, ciActions, commitChanges, openPullRequest, parseStatus, pushCiRepair, pushRepublish, rebaseBranch, runSuite, updateRepublishedBody, validFastChecks, validGenerated, validReviewPartLines, validSuiteSlots, validTimeout, waitForRequiredChecks,
+  CHECK_REASONS, DIRTY_PATHS_MAX, FINISH_REVIEW_ROUNDS, MAX_CI_REPAIRS, checkRepublish, ciActions, commitChanges, openPullRequest, parseStatus, pushCiRepair, pushRepublish, rebaseBranch, runSuite, updateRepublishedBody, validFastChecks, validGenerated, validReviewPartLines, validSuiteSlots, validTimeout, waitForRequiredChecks,
 } from './checks.mjs'
 import { HEX_OID, describeError as describe, GIT_STATUS_ARGS, gitRepoState } from './lane-core.mjs'
 import { OnboardRefusal, readRegular, requireOnboarded, SUITE_TIMEOUT_DEFAULT_MS, validEnvironmentSignatures, validProtectedPaths, validSuiteGate } from './onboard.mjs'
@@ -591,7 +591,7 @@ export async function runLoop(spec, deps = {}) {
     const status = await readStatus('post-rebase-clean')
     const paths = status.status === 'green' && typeof status.stdout === 'string' ? parseChangedPaths(status.stdout) : null
     if (paths === null) return { reason: 'paths-unmeasured', observation: status }
-    if (paths.length > 0) return { reason: 'dirty-worktree', observation: status, changed: true }
+    if (paths.length > 0) return { reason: 'dirty-worktree', observation: { ...status, paths: paths.slice(0, DIRTY_PATHS_MAX) }, changed: true }
     const measured = await stage('post-rebase-clean', () => callCheck('post-rebase-clean', d.run, { cwd, command: 'git', args: ['rev-parse', 'HEAD'] }, { command: true }))
     if (measured.status !== 'green') return { reason: measured.reason, observation: measured }
     const oid = typeof measured.stdout === 'string' ? measured.stdout.trim() : ''
@@ -1614,11 +1614,15 @@ export async function runLoop(spec, deps = {}) {
     if (!files) return stop('paths-unmeasured', status)
     // A protected path first seen after the review-time check (the suite wrote it) never met the raise: never commit it.
     const unraised = protectedPaths(files).filter((path) => !protectedPaths(changedPaths).includes(path))
-    if (unraised.length) return stop('dirty-worktree', { paths: unraised })
+    if (unraised.length) return stop('dirty-worktree', { paths: unraised.slice(0, DIRTY_PATHS_MAX) })
     {
       // Only an added-then-deleted path remains unstaged after suite-stage; all other work-tree changes are new.
       const reviewed = new Set(worktreeRecords(reviewStatus).filter((record) => record.startsWith('AD ')))
-      if (worktreeRecords(status.stdout).some((record) => !reviewed.has(record))) return stop('dirty-worktree', status)
+      const unexpected = worktreeRecords(status.stdout).filter((record) => !reviewed.has(record))
+      if (unexpected.length) {
+        const paths = [...new Set(unexpected.flatMap((record) => record.slice(3).split('\0')))].slice(0, DIRTY_PATHS_MAX)
+        return stop('dirty-worktree', { ...status, paths })
+      }
       const tree = await readTree()
       const oid = tree.status === 'green' && typeof tree.stdout === 'string' ? tree.stdout.trim() : ''
       if (!HEX_OID.test(oid)) return stop('paths-unmeasured', tree)

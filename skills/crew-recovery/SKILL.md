@@ -21,10 +21,15 @@ Read first, decide second, remove last.
   in `crew/run-pid.mjs`). It never reports a process as alive. `crew lanes`
   signals no process; `crew closeout`, and `crew finish --return` or
   `--abandon` of a dead run, stop proven seat groups.
-- `crew show <lane>` prints the current stop (reason, seat, decision, summary and the full
-  question), the last recorded checkpoint, and each seat with its recorded sessions;
-  `crew show <lane> <role>` prints that seat's session as text and `--json`
-  prints the recorded JSONL untouched (`crew/show.mjs`). Read-only.
+- `crew show <lane>` prints the current stop reason, the last recorded checkpoint,
+  and each seat with its recorded sessions. For an escalation it prints the seat,
+  decision, summary and full question. For other stops it shows recorded facts
+  such as dirty paths, rebase conflicts and their target, or timed-out tests.
+  If it cannot display facts from an observation, it points to the line in the
+  journal. Like `crew lanes`, it shows `run-died` for a live lane whose run is
+  proven dead, even without a stopped verdict. `crew show <lane> <role>` prints
+  that seat's session as text; `--json` prints the recorded JSONL untouched
+  (`crew/show.mjs`). Read-only.
 - The lane journal is `~/.crew/dt-<lane>/<lane>/task/journal.jsonl`: one JSON row per
   event. The last rows say why the lane stopped. Never edit it by hand.
 - For a red or unmeasured suite or proof, find its `check` row (`check: 'suite'`
@@ -113,6 +118,7 @@ below, not a journal edit or an assumed automatic restart.
 ## Finish it
 
 `crew finish <lane>` reports the stop or ready state without changing the lane.
+For an escalation it also prints the recorded summary and full question.
 
 Use `crew finish <lane> --rebase` only when a done lane's recorded PR is open
 and GitHub reports it as conflicting. The checkout must still be clean at the

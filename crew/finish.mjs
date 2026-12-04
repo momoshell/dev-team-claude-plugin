@@ -40,7 +40,7 @@ import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 import { FINISH_REVIEW_ROUNDS, checkRepublish, composeLanePrBody, openPullRequest, runSuite, validTimeout, withoutIssueTokens } from './checks.mjs'
 import { HEX_OID, LANE, describeError, isObject, parseJournalRows, within } from './lane-core.mjs'
-import { journalState } from './lean-source.mjs'
+import { journalState, stopDetails } from './lean-source.mjs'
 import { AGENT_ROLES, TIERS, validateEnvelope } from './protocols.mjs'
 import { deadRun, parsePidRecord, pidRecord, probeAlive, selfStartedAt, writeRunPid } from './run-pid.mjs'
 import { holdIdleSleep } from './host-sleep.mjs'
@@ -336,6 +336,11 @@ function reportLane({ lane, root, deps = {} }) {
   const { stopped, stopAt } = stoppedLane(d, lane, taskDir, rows, true)
   if (rows.slice(stopAt + 1).some((row) => row.event === 'stage-start' || row.event === 'finish-ready' || (row.choice === 'return' && decidedAt(row, stopAt)))) throw new FinishRefusal('finish-running', `lane ${lane} has run again since it stopped`)
   d.log(`crew finish: lane=${lane} stop=${stopped.reason}`)
+  if (stopped.reason === 'seat-escalated' || stopped.reason === 'lead-escalated') {
+    const { summary, question } = stopDetails(stopped.observation)
+    if (summary !== null) d.log(`Summary: ${summary}`)
+    if (question !== null) d.log(`Question:\n${question}`)
+  }
 }
 
 function reapDeadRunSeats(d, taskDir) {

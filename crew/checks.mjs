@@ -9,6 +9,7 @@ import { sampledBudget } from './host-sleep.mjs'
 import { acquireSuiteLock } from './suite-lock.mjs'
 
 export const FINISH_REVIEW_ROUNDS = 3
+export const DIRTY_PATHS_MAX = 40
 
 export const CHECK_REASONS = Object.freeze([
   'invalid-input', 'unsupported-platform', 'exit-nonzero', 'signal', 'spawn-error', 'timeout', 'output-limit',
@@ -322,23 +323,25 @@ async function readCheckout(git, cwd) {
     await git([...GIT_STATUS_ARGS]),
     await git(['ls-files', '--stage', '-z']),
   ]
-  const bad = reads.find((read) => read.status !== 'green')
-  if (bad) return { problem: bad }
   const [head, branch, paths, status, entries] = reads.map((read) => read.stdout)
+  const parsed = reads[3].status === 'green' ? parseStatus(status) : null
+  const named = [...new Set((parsed ?? []).flatMap(({ path, from }) => from === null ? [path] : [path, from]))]
+  const dirtyPaths = parsed && (status === '' || status.endsWith('\0')) ? { paths: named.slice(0, DIRTY_PATHS_MAX) } : {}
+  const bad = reads.find((read) => read.status !== 'green')
+  if (bad) return { problem: bad, dirtyPaths }
   const lines = paths.split('\n').filter((line) => line !== '')
-  if (!HEX_OID.test(head.trim()) || lines.length !== GIT_PATHS.length) return { problem: unmeasured('invalid-remote-data') }
+  if (!HEX_OID.test(head.trim()) || lines.length !== GIT_PATHS.length) return { problem: unmeasured('invalid-remote-data'), dirtyPaths }
   const where = (name) => resolve(cwd, lines[GIT_PATHS.indexOf(name)])
   // Status labels say a path changed, not what it holds; the bytes of every path status names are compared too.
-  const named = (parseStatus(status) ?? []).flatMap((entry) => (entry.from === null ? [entry.path] : [entry.path, entry.from]))
   const digest = createHash('sha256')
-  for (const path of [...new Set(named)].sort()) {
+  for (const path of named.sort()) {
     let bytes = null
     try { bytes = lstatSync(join(cwd, path)).isFile() ? readFileSync(join(cwd, path)) : null } catch {}
     digest.update(`${path}\0${bytes === null ? 'absent' : createHash('sha256').update(bytes).digest('hex')}\0`)
   }
   return {
     head: head.trim(), branch: branch.trim(), status, entries, contents: digest.digest('hex'), indexPath: where('index'),
-    busy: GIT_PATHS.filter((name) => name !== 'index' && existsSync(where(name))),
+    dirtyPaths, busy: GIT_PATHS.filter((name) => name !== 'index' && existsSync(where(name))),
   }
 }
 
@@ -385,7 +388,7 @@ export async function commitChanges(spec = {}, deps = {}) {
     if (before.problem) return notGreen(before.problem, 'commit-failed')
     const status = parseStatus(before.status)
     if (!status) return unmeasured('invalid-remote-data')
-    if (before.busy.length > 0 || status.some(isUnmerged)) return red('dirty-worktree', { busy: before.busy })
+    if (before.busy.length > 0 || status.some(isUnmerged)) return red('dirty-worktree', { busy: before.busy, ...before.dirtyPaths })
     for (const entry of status) {
       if (entry.from !== null && files.includes(entry.path) !== files.includes(entry.from)) {
         return unmeasured('invalid-input', { detail: `${entry.from} -> ${entry.path} must be committed together` })
@@ -433,7 +436,7 @@ export async function rebaseBranch(spec = {}, deps = {}) {
     if (bad) return bad
     const before = await readCheckout(git, cwd)
     if (before.problem) return notGreen(before.problem, 'rebase-failed')
-    if (before.busy.length > 0 || before.status !== '') return red('dirty-worktree', { busy: before.busy })
+    if (before.busy.length > 0 || before.status !== '') return red('dirty-worktree', { busy: before.busy, ...before.dirtyPaths })
     if (before.branch === 'HEAD') return unmeasured('invalid-input', { detail: 'a detached HEAD has no lane branch to rebase' })
     // A bare name can resolve to a tag of the same name, so it is resolved to a branch: the remote-tracking
     // origin/<base> first, because a local base may lag it. The caller fetches before rebasing.
@@ -455,7 +458,7 @@ export async function rebaseBranch(spec = {}, deps = {}) {
     if (ignored.status !== 'green' || tracked.status !== 'green') return unmeasured('rebase-failed', { detail: 'ignored or base paths could not be listed' })
     const baseFiles = tracked.stdout.split('\0').filter(Boolean)
     const colliding = ignored.stdout.split('\0').filter((path) => path !== '' && baseFiles.some((file) => path.endsWith('/') ? file.startsWith(path) : file === path))
-    if (colliding.length > 0) return red('dirty-worktree', { detail: 'ignored files the base tracks would be overwritten', paths: colliding })
+    if (colliding.length > 0) return red('dirty-worktree', { detail: 'ignored files the base tracks would be overwritten', paths: colliding.slice(0, DIRTY_PATHS_MAX) })
     const count = generated ? await git(['rev-list', '--count', `${onto}..${before.head}`]) : null
     if (count && (count.status !== 'green' || !/^\d+$/.test(count.stdout.trim()))) return unmeasured('rebase-failed', { detail: 'lane commits could not be counted' })
     let outcome = await git([...NO_HOOKS, '-c', 'rebase.autoStash=false', 'rebase', onto])
@@ -579,7 +582,7 @@ export async function rebaseBranch(spec = {}, deps = {}) {
               }
               if (failure) break
             }
-            if (!failure && paths.length) failure = red('dirty-worktree', { paths })
+            if (!failure && paths.length) failure = red('dirty-worktree', { paths: paths.slice(0, DIRTY_PATHS_MAX) })
           }
           if (!failure) {
             const reset = await git(['reset', '-q', '--keep', newHead])
@@ -707,7 +710,9 @@ export async function checkRepublish({ cwd, branch, base, pr, expectedHead, onto
   const bad = await refProblem(git, branch) ?? await refProblem(git, base)
   if (bad) return bad
   const checkout = await readCheckout(git, cwd)
-  if (checkout.problem || checkout.head !== head || checkout.branch !== branch || checkout.status !== '' || checkout.busy.length) return unmeasured('dirty-worktree', { detail: 'checkout is not clean on the expected branch and head' })
+  if (checkout.problem || checkout.head !== head || checkout.branch !== branch || checkout.status !== '' || checkout.busy.length) {
+    return unmeasured('dirty-worktree', { detail: 'checkout is not clean on the expected branch and head', ...checkout.dirtyPaths })
+  }
   if (onto !== undefined && (!validOid(onto) || (await git(['merge-base', '--is-ancestor', onto, expectedHead])).status !== 'green')) {
     return unmeasured('invalid-remote-data', { detail: 'published head is not proven on its recorded base' })
   }

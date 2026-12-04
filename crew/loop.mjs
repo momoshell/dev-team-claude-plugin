@@ -1412,12 +1412,10 @@ export async function runLoop(spec, deps = {}) {
       const proofTarget = republish ? `commit ${head} against base ${currentBase}.` : recheckSkip ? `rebased commit ${recheckSkip.rebased} (proof repeated against the new base).` : 'the build.'
       const title = issue && /^\s*(?:>\s*)?issue title:\s*(.+)$/im.exec(spec.brief)?.[1]
       const ask = !issue ? briefAsk(spec.brief) : ''
-      const subjectPurpose = tier === 'mechanical' && !planSummary
-      const purpose = subjectPurpose
-        ? oneLine(subject).replace(/^[a-z]+(?:\([^)]*\))?!?:\s*/i, '')
-        : oneLine(planSummary).replace(/^(?:the plan|plan)(?:\s+|$)/i, '')
+      let purpose = oneLine(planSummary).replace(/^(?:the plan|plan)(?:\s+|$)/i, '')
+      if (!purpose || /plan\.md|^(?:written|drafted)\b/i.test(purpose)) purpose = oneLine(subject).replace(/^[a-z]+(?:\([^)]*\))?!?:\s*/i, '')
       return [
-        '## Summary', `Purpose: ${purpose && (subjectPurpose || !/plan\.md|^(?:written|drafted)\b/i.test(purpose)) ? purpose[0].toUpperCase() + purpose.slice(1) : 'unmeasured.'}`,
+        '## Summary', `Purpose: ${purpose ? purpose[0].toUpperCase() + purpose.slice(1) : 'unmeasured.'}`,
         ...(issue ? [`${closing ? 'Closes issue' : 'Issue'} ${issue[1]}${title ? `: ${oneLine(title)}` : ''}`] : ask ? [`Operator request: ${ask}`] : []),
         `How: ${oneLine(builderSummary) || oneLine(subject)}`,
         ...(!issue && !ask ? ['', `Source: ${oneLine(spec.source)}`] : []),

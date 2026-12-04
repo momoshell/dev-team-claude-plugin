@@ -243,7 +243,7 @@ function laneContext({ arms, role, laneTaskDir, workdir, definition, deps, requi
   if (role !== 'planner' && advisorContext({ taskDir: laneTaskDir, env: { CREW_TASK_DIR: laneTaskDir } }).scope_source === 'absent') refusal(`the advisor cannot read the lane's planner return`)
 }
 
-export async function runAcpSeat({ definition, cwd, taskDir, prompt, sessionFile, partialReturnEligible, binaries = {}, deps = {} }) {
+export async function runAcpSeat({ definition, cwd, taskDir, prompt, sessionFile, turnId, partialReturnEligible, binaries = {}, deps = {} }) {
   if (!definition || typeof definition !== 'object') throw new Error('definition must be an object')
   if (!['claude', 'pi', 'muse'].includes(definition.agent)) throw new Error(`unsupported agent: ${definition.agent}`)
   if (!nonempty(cwd)) throw new Error('cwd must be a nonempty string')
@@ -457,6 +457,7 @@ export async function runAcpSeat({ definition, cwd, taskDir, prompt, sessionFile
       role, cwd: workdir, effort: definition.effort, promptFile, taskDir: runtime, grants, tools, deny, writableDirs,
       env: {
         ...(laneTaskDir ? { CREW_ROLE: role, CREW_TASK_DIR: laneTaskDir } : { CREW_ROLE: role }),
+        CREW_SCOUT_TURN_ID: laneTaskDir && turnId ? turnId : '',
         // Launch-authoritative: an inherited value never decides whether the seat's refusals carry a reason.
         CREW_READ_ONLY: writes === 'repo' ? '0' : '1', CREW_READ_ONLY_ROOT: workdir, CREW_READ_ONLY_NODE: process.execPath, CREW_READ_ONLY_HOOK: READ_ONLY_HOOK,
       },

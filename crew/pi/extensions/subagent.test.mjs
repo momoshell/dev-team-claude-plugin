@@ -92,6 +92,7 @@ async function drive(extension, {
   const seatEnv = {
     CREW_ROLE: 'planner',
     CREW_TASK_DIR: taskDir,
+    CREW_SCOUT_TURN_ID: 'lane.planner.1',
     [extension.AGENTS_ENV]: JSON.stringify([{ name: 'scout', def: definitionPath }]),
     ...env,
   }
@@ -439,81 +440,58 @@ test('cleanup removes the prompt file and its temp dir on every path', async () 
 // Budget refusals interpolate `at ${path}`. Every assertion in this block
 // therefore uses a sentence this file owns or structured data; no refusal
 // assertion may match a bare token that can occur in a filesystem path.
-test('an absent spawn counter starts at zero while other read errors refuse', () => {
-  const absent = mod.readSpawnCount('/tmp/missing-counter', () => {
-    const error = new Error('missing')
-    error.code = 'ENOENT'
-    throw error
-  })
-  assert.equal(absent.count, 0)
-  assert.equal(absent.error, undefined)
-
-  const denied = mod.readSpawnCount('/tmp/denied-counter', () => {
-    const error = new Error('permission denied')
-    error.code = 'EPERM'
-    throw error
-  })
-  assert.match(denied.error, /could not be read/)
-  assert.equal(denied.count, undefined)
-
-  const unknown = mod.readSpawnCount('/tmp/unknown-counter', () => { throw new Error('unknown read failure') })
-  assert.match(unknown.error, /could not be read/)
-  for (const body of ['', 'not json', '{"spawns":', '{"spawns":"3"}', '{"spawns":-1}', '{"spawns":1.5}', '{}']) {
-    const malformed = mod.readSpawnCount('/tmp/malformed-counter', () => body)
-    assert.equal(typeof malformed.error, 'string', body)
-    assert.equal(malformed.count, undefined, body)
-  }
-})
-
 test('the last allowance spawns and the next does not', async () => {
   const root = scratchDir('subagent-budget-last-')
-  const taskDir = join(root, 'task')
-  mkdirSync(taskDir, { recursive: true })
-  const counter = join(taskDir, 'subagent-spawns.json')
-  writeFileSync(counter, `${JSON.stringify({ spawns: mod.SUBAGENT_SPAWN_BUDGET - 1 })}\n`)
-  const first = await driven(mod, { root })
-  assert.equal(first.calls.length, 1)
-  assert.equal(first.result.details.refused, undefined)
-  const second = await driven(mod, { root })
-  assert.equal(second.calls.length, 0)
-  assert.equal(second.result.details.refused.startsWith('refused: '), true)
-  assert.equal(second.result.details.refused.includes('The seat is fine and nothing failed; the budget is spent'), true)
-  assert.equal(JSON.parse(second.journal[first.journal.length]).usage, null)
-  assert.equal(readFileSync(counter, 'utf8'), `${JSON.stringify({ spawns: mod.SUBAGENT_SPAWN_BUDGET })}\n`)
+  for (let slot = 0; slot < 24; slot += 1) {
+    const run = await driven(mod, { root })
+    assert.equal(run.calls.length, 1)
+    assert.equal(run.result.details.refused, undefined)
+  }
+  const denied = await driven(mod, { root })
+  assert.equal(denied.calls.length, 0)
+  const next = await driven(mod, { root, env: { CREW_SCOUT_TURN_ID: 'lane.planner.2' } })
+  assert.equal(next.calls.length, 1, 'the next turn of the same seat starts with a fresh allowance')
+  assert.equal(next.result.details.refused, undefined)
+  assert.equal((await driven(mod, { root })).calls.length, 0, 'the next turn did not reset the earlier turn')
+  assert.match(refusedOf(denied.result), /^refused: this seat turn has spent its subagent spawn budget/)
+  assert.match(refusedOf(denied.result), /The seat is fine and nothing failed; the budget is spent/)
+  const row = JSON.parse(denied.journal[24])
+  assert.equal(row.usage, null)
+  assert.equal(row.subagent_usage.outcome, 'budget-refused')
 })
 
-test('a corrupt spawn counter refuses rather than resetting', async () => {
-  for (const bytes of ['not json', '{"spawns":"3"}', '{"spawns":-1}', '{"spawns":1.5}', '{}']) {
-    const root = scratchDir('subagent-budget-corrupt-')
-    const taskDir = join(root, 'task')
-    mkdirSync(taskDir, { recursive: true })
-    const counter = join(taskDir, 'subagent-spawns.json')
-    writeFileSync(counter, bytes)
-    const run = await driven(mod, { root })
-    assert.equal(run.calls.length, 0, bytes)
+test('a file blocking the spawn reservation directory refuses rather than being replaced', async () => {
+  const root = scratchDir('subagent-budget-blocked-')
+  const taskDir = join(root, 'task')
+  mkdirSync(taskDir, { recursive: true })
+  const path = join(taskDir, 'subagent-spawns')
+  writeFileSync(path, 'existing file')
+  const run = await driven(mod, { root })
+  assert.equal(run.calls.length, 0)
+  assert.equal(refusedOf(run.result).startsWith('refused: '), true)
+  assert.equal(readFileSync(path, 'utf8'), 'existing file')
+})
+
+test('an unset CREW_TASK_DIR or CREW_SCOUT_TURN_ID refuses because the budget cannot be scoped', async () => {
+  for (const key of ['CREW_TASK_DIR', 'CREW_SCOUT_TURN_ID']) {
+    const run = await driven(mod, { env: { [key]: undefined } })
+    assert.equal(run.calls.length, 0)
     assert.equal(refusedOf(run.result).startsWith('refused: '), true)
-    assert.equal(readFileSync(counter, 'utf8'), bytes, bytes)
+    assert.equal(refusedOf(run.result).includes('cannot be scoped'), true)
   }
 })
 
-test('an unset CREW_TASK_DIR refuses because the budget cannot be scoped', async () => {
-  const run = await driven(mod, { env: { CREW_TASK_DIR: undefined } })
-  assert.equal(run.calls.length, 0)
-  assert.equal(refusedOf(run.result).startsWith('refused: '), true)
-  assert.equal(refusedOf(run.result).includes('cannot be scoped'), true)
-})
-
-test('a counter that cannot be written refuses', async () => {
+test('a spawn reservation that cannot be written refuses', async () => {
   const run = await driven(mod, {
     writeFile: () => {
-      const error = new Error('counter denied')
+      const error = new Error('reservation denied')
       error.code = 'EACCES'
       throw error
     },
   })
   assert.equal(run.calls.length, 0)
   assert.equal(refusedOf(run.result).startsWith('refused: '), true)
-  assert.equal(refusedOf(run.result).includes('counter could not be recorded'), true)
+  assert.equal(refusedOf(run.result).includes('reservation could not be recorded'), true)
 })
 
 test('toolResultPatch flags a refusal and only a refusal', () => {

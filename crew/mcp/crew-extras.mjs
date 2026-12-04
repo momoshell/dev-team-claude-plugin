@@ -30,11 +30,13 @@ async function handle(message) {
 
 let pending = Promise.resolve()
 createInterface({ input: process.stdin }).on('line', (line) => {
-  pending = pending.then(async () => {
-    let message
-    try { message = JSON.parse(line) } catch { return }
-    if (!Object.hasOwn(message, 'id')) return
+  let message
+  try { message = JSON.parse(line) } catch { return }
+  if (!message || !Object.hasOwn(message, 'id')) return
+  const response = pending.then(async () => {
     try { process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: message.id, result: await handle(message) })}\n`) }
     catch { process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32603, message: 'request failed' } })}\n`) }
   })
+  // The agent tool owns scout scheduling. Other requests keep their serial order.
+  if (!(enabled.agent && message.method === 'tools/call' && message.params?.name === 'agent')) pending = response
 })

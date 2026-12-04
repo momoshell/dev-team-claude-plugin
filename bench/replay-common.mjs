@@ -309,7 +309,7 @@ export async function callSeat({ deps, definition, prep, outDir }) {
   let turn = null
   let error = null
   try {
-    turn = await runAcpSeat({ definition, cwd: prep.cwd, taskDir: prep.taskDir, prompt: prep.prompt, briefText: prep.briefText, sessionFile: join(outDir, 'session.jsonl'), deps: { runtimeRoot: join(outDir, 'seat-runtime') } })
+    turn = await runAcpSeat({ definition, cwd: prep.cwd, taskDir: prep.taskDir, turnId: prep.returnName, prompt: prep.prompt, briefText: prep.briefText, sessionFile: join(outDir, 'session.jsonl'), deps: { runtimeRoot: join(outDir, 'seat-runtime') } })
     // A returned refusal or a turn with no stop reason is not a measured turn (crew/lean.mjs fails it the same way).
     if (turn?.refusal) error = `seat refused${turn.refusal.code ? ` ${turn.refusal.code}` : ''}: ${turn.refusal.message ?? JSON.stringify(turn.refusal)}`
     else if (!turn?.stopReason) error = 'seat turn returned no stop reason'

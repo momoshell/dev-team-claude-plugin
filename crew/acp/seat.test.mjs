@@ -4,6 +4,7 @@ import {
   appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync,
 } from 'node:fs'
 import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
 import { tmpdir } from 'node:os'
@@ -1883,33 +1884,34 @@ test('a claude reviewer granted subagent boots with exactly one read-only Haiku 
   assert.equal(bare.env.CREW_SCOUT, '0')
 })
 
+const scoutTurn = 'lane.reviewer.1'
 function runScoutHook(taskDir, toolName, toolInput, toolUseId = 'spawn-1') {
   const settings = JSON.parse(readFileSync(join(ROOT, 'crew/adapters/claude-seat.settings.json'), 'utf8'))
   const command = settings.hooks.PreToolUse.find((entry) => entry.matcher.includes('Agent'))?.hooks?.[0]?.command ?? 'exit 0'
   const result = spawnSync('/bin/sh', ['-c', command], {
-    encoding: 'utf8', env: { PATH: process.env.PATH, CREW_SCOUT: '1', CREW_SCOUT_NODE: process.execPath, CREW_SCOUT_HOOK: join(ROOT, 'crew/adapters/adapter-claude.mjs'), CREW_TASK_DIR: taskDir, CREW_ROLE: 'reviewer' },
+    encoding: 'utf8', env: { PATH: process.env.PATH, CREW_SCOUT: '1', CREW_SCOUT_NODE: process.execPath, CREW_SCOUT_HOOK: join(ROOT, 'crew/adapters/adapter-claude.mjs'), CREW_TASK_DIR: taskDir, CREW_ROLE: 'reviewer', CREW_SCOUT_TURN_ID: scoutTurn },
     input: JSON.stringify({ session_id: 'session', transcript_path: '/tmp/transcript', cwd: ROOT, hook_event_name: 'PreToolUse', tool_name: toolName, tool_input: toolInput, tool_use_id: toolUseId }),
   })
   assert.equal(result.status, 0, result.stderr)
   return result.stdout.trim() ? JSON.parse(result.stdout).hookSpecificOutput : undefined
 }
 
-test("the claude scout hook spends the lane's shared spawn budget and refuses at 24", () => {
+test('the claude scout hook spends the seat turn spawn budget and refuses at 24', () => {
   const taskDir = scratchDir('claude-scout-budget-')
   try {
-    const counter = join(taskDir, 'subagent-spawns.json')
+    const slots = join(taskDir, 'subagent-spawns', createHash('sha256').update(scoutTurn).digest('hex'))
     const input = { description: 'recon', prompt: 'question', subagent_type: 'scout' }
-    writeFileSync(counter, JSON.stringify({ spawns: 24 }))
+    mkdirSync(slots, { recursive: true })
+    for (let slot = 1; slot < 24; slot += 1) writeFileSync(join(slots, String(slot)), '')
+    assert.equal(runScoutHook(taskDir, 'Agent', input), undefined)
+    assert.equal(readdirSync(slots).length, 24)
     const denied = runScoutHook(taskDir, 'Agent', input)
     assert.equal(denied?.permissionDecision, 'deny')
-    assert.match(denied.permissionDecisionReason, /budget.*spent/i)
-    assert.ok(denied.permissionDecisionReason.includes(counter))
-    assert.equal(JSON.parse(readFileSync(counter, 'utf8')).spawns, 24)
-    writeFileSync(counter, JSON.stringify({ spawns: 23 }))
-    assert.equal(runScoutHook(taskDir, 'Agent', input), undefined)
-    assert.equal(JSON.parse(readFileSync(counter, 'utf8')).spawns, 24)
+    assert.match(denied.permissionDecisionReason, /this seat turn.*budget.*spent/i)
+    assert.ok(denied.permissionDecisionReason.includes(slots))
+    assert.equal(readdirSync(slots).length, 24)
     const rows = readFileSync(join(taskDir, 'journal.jsonl'), 'utf8').trim().split('\n').map(JSON.parse)
-    assert.deepEqual(rows.map((row) => row.subagent_usage.outcome), ['budget-refused', 'ok'])
+    assert.deepEqual(rows.map((row) => row.subagent_usage.outcome), ['ok', 'budget-refused'])
     for (const row of rows) {
       assert.equal(row.subagent_usage.agent, 'scout')
       assert.equal(row.subagent_usage.model, 'anthropic/claude-haiku-5-5')
@@ -1955,7 +1957,7 @@ test('the claude scout hook refuses another agent type or a model override', () 
       const denied = runScoutHook(taskDir, tool, { description: 'recon', prompt: 'question', ...input })
       assert.equal(denied?.permissionDecision, 'deny')
       assert.match(denied.permissionDecisionReason, /scout/i)
-      assert.equal(existsSync(join(taskDir, 'subagent-spawns.json')), false)
+      assert.equal(existsSync(join(taskDir, 'subagent-spawns')), false)
     }
   } finally { rmSync(taskDir, { recursive: true, force: true }) }
 })

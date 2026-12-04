@@ -88,7 +88,7 @@ export function fffHookDecision(payload, options = {}) {
   return hookDeny(`Refusing ${program}: use ${replacement} instead.`)
 }
 
-export function scoutHookDecision(payload, { env = process.env, readFile = fsReadFileSync, writeFile = writeFileSync, appendFile = appendFileSync } = {}) {
+export function scoutHookDecision(payload, { env = process.env, writeFile = writeFileSync, appendFile = appendFileSync } = {}) {
   if (env.CREW_SCOUT !== '1') return undefined
   let value = hookInput(payload)
   if (typeof value === 'string') {
@@ -108,7 +108,7 @@ export function scoutHookDecision(payload, { env = process.env, readFile = fsRea
   } else {
     try {
       const { reserveSpawn, SPAWN_BUDGET_OUTCOME } = require('../pi/extensions/subagent.ts')
-      const reservation = reserveSpawn({ taskDir: env.CREW_TASK_DIR, env, readFile, writeFile })
+      const reservation = reserveSpawn({ taskDir: env.CREW_TASK_DIR, env, writeFile })
       reason = reservation.error
       outcome = reason ? SPAWN_BUDGET_OUTCOME : 'ok'
     } catch {

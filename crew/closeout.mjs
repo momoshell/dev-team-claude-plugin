@@ -88,7 +88,11 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
     const accepted = lastFinish?.event === 'finish-decision' && lastFinish.choice === 'accept'
     const publishedAfterReturn = lastFinish?.event === 'finish-decision' && lastFinish.choice === 'return'
       && (prAt > finishAt || (prAt >= lastFinish.launchedAt && supersededReturn(rows, lastFinish, finishAt)))
-    if (lastFinish && !abandoned && !(accepted && prAt >= 0) && !publishedAfterReturn) refuse(`lane has a finish record; use crew finish ${lane}`)
+    if (lastFinish && !abandoned && !(accepted && prAt >= 0) && !publishedAfterReturn) {
+      const last = rows.findLast((row, index) => !stateless(rows, row, index) && !supersededReturn(rows, row, index))
+      const abandon = prAt < 0 && last?.event === 'finish-ready' ? ' --abandon' : ''
+      refuse(`lane has a finish record; use crew finish ${lane}${abandon}`)
+    }
     if (prAt >= 0) {
       pr = lastPr(rows, lane, taskDir, alive)
       const viewText = must(run, 'gh pr view', 'gh', ['pr', 'view', pr.url, '--json', 'state'])

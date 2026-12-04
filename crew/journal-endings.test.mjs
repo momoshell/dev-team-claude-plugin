@@ -47,6 +47,7 @@ const DONE = ['done', null], STOP = ['stopped', 'seat-escalated'], DIED = ['stop
 const READY = ['ready-for-operator', null], RETURNED = ['returned', null], ABANDONED = ['abandoned', null]
 const NO_PR = /task journal records no pull request/, DEAD_NO_PR = /run-died: .* died with no pull request recorded/
 const USE_FINISH = /lane has a finish record; use crew finish endings/, NOT_STOPPED = /lane endings is not stopped/
+const USE_ABANDON = /lane has a finish record; use crew finish endings --abandon\n$/
 const HAS_PR = /already records a pull request/, NO_STOP = /finish-premise: lane endings has not stopped/
 const FINISH_RUNNING = /finish-running: lane endings has run again since it stopped/
 const PUBLISHED = `published ${pr.url}`
@@ -58,10 +59,10 @@ const endings = [
   ['lane-mode publication', published, null, [2, 4], null, DONE, PUBLISHED, true, NOT_STOPPED, HAS_PR, true],
   ['CI-mode done', ciDone, null, [2, 4, 7, 9], null, DONE, PUBLISHED, true, true, HAS_PR, true],
   ['stopped before publication with in-flight check', inFlight, null, [4, 5, 6], null, STOP, 'stop=seat-escalated', NO_PR, true, true, true],
-  ['CI-mode stopped after publication', ciStop, null, [2, 4, 7, 9], null, ['stopped', 'ci-red'], PUBLISHED, true, true, HAS_PR, true],
+  ['CI-mode stopped after publication', ciStop, null, [2, 4, 7, 9], null, ['stopped', 'ci-red'], `stop=ci-red ${pr.url}`, true, true, HAS_PR, true],
   ['dead in open stage', openBuild, dead, [], dead, DIED, 'stop=run-died', DEAD_NO_PR, true, true, true],
-  ['dead awaiting CI', awaiting, dead, [2, 4, 7], dead, DIED, PUBLISHED, true, true, HAS_PR, true],
-  ['finish ready', ready, null, [3, 6], null, READY, 'stop=finish-ready', NO_PR, USE_FINISH, true, true],
+  ['dead awaiting CI', awaiting, dead, [2, 4, 7], dead, DIED, `stop=run-died ${pr.url}`, true, true, HAS_PR, true],
+  ['finish ready', ready, null, [3, 6], null, READY, 'stop=finish-ready', NO_PR, USE_ABANDON, true, true],
   ['returned planning stop', returned(planStop), live, [3], null, RETURNED, FINISH_RUNNING, NO_PR, USE_FINISH, NOT_STOPPED, true],
   ['returned post-build stop', returned(stopped), live, [3], null, RETURNED, FINISH_RUNNING, NO_PR, USE_FINISH, NOT_STOPPED, true],
   ['returned from death', returned(openBuild), live, [], null, RETURNED, NO_STOP, NO_PR, USE_FINISH, NOT_STOPPED, true],
@@ -155,19 +156,25 @@ test('lane endings through journal readers', async (t) => {
 
     // Assert finish in the parent body so proof sees the failure, not just a failed subtest.
     const logs = [], write = process.stderr.write
-    let error = '', status
+    const deps = { crewRoot: f.root, alive, log: (text) => logs.push(text), spawnDetached: unexpected, run: unexpected, kill: unexpected }
+    let error = ''
     process.stderr.write = (text) => { error += text; return true }
     try {
-      status = await finish([lane], { crewRoot: f.root, alive, log: (text) => logs.push(text), spawnDetached: unexpected, run: unexpected, kill: unexpected })
+      const status = await finish([lane], deps)
+      if (typeof report === 'string') {
+        assert.equal(status, 0, `${name}: ${error}`)
+        assert.deepEqual(logs, [`crew finish: lane=${lane} ${report}`], name)
+      } else {
+        assert.equal(status, 1, `${name}: ${logs.join('\n')}`)
+        assert.match(error, report, name)
+      }
+      assert.equal(readFileSync(f.journal, 'utf8'), f.text, name)
+      if (history === ciStop) {
+        assert.equal(await finish([lane, '--abandon'], deps), 1, name)
+        assert.match(error, /finish-published: .*close the PR.*fix the branch by hand/, name)
+        assert.equal(readFileSync(f.journal, 'utf8'), f.text, name)
+      }
     } finally { process.stderr.write = write }
-    if (typeof report === 'string') {
-      assert.equal(status, 0, `${name}: ${error}`)
-      assert.deepEqual(logs, [`crew finish: lane=${lane} ${report}`], name)
-    } else {
-      assert.equal(status, 1, `${name}: ${logs.join('\n')}`)
-      assert.match(error, report, name)
-    }
-    assert.equal(readFileSync(f.journal, 'utf8'), f.text, name)
 
     await t.test(name, async (t) => {
       await t.test('stateless', () => assert.deepEqual(rows.flatMap((row, i) => stateless(rows, row, i) ? [i] : []), ignored))

@@ -140,7 +140,7 @@ than running the suite locally.
 
 `crew finish <lane> --return <file>` resumes a pre-build planning stop or starts
 a finish pass on a finishable post-build stop, including an escalation or a
-provably dead run. `<file>` is a notes file, not inline text.
+provably dead run. Pass a notes filename or `-` to read stdin through EOF, not inline text.
 Before any build, a planning stop resumes in the same lane, worktree and branch,
 keeping seeded files and prior returns and sessions. If the current planner done
 return was accepted and only the lead is unresolved, the lead sees the answer
@@ -210,8 +210,8 @@ When that run is ready, decide once:
 - `crew finish <lane> --accept [--notes <file>]` publishes the PR the run
   measured. In `ci` mode, acceptance needs no suite row and does not wait for
   required checks. Merging stays yours.
-- `crew finish <lane> --return <file>` runs one more finish pass with the file
-  as the builder's guidance. Reviews count against the three review rounds,
+- `crew finish <lane> --return <file|->` runs one more finish pass with guidance
+  from a file or stdin (`-`). Reviews count against the three review rounds,
   except needed suite-repair and post-suite moved-head recheck reviews; those
   are uncounted and run even when the cap is spent. The reviewer reuses its latest
   pass on an identical tree in the same finish run instead of reviewing again.
@@ -272,7 +272,8 @@ already absent.
   forced), deletes the lane branch and moves the lane directory to
   `~/.crew-journal-archive/` (`crew/closeout.mjs`). It refuses unless the
   recorded PR is merged. With the worktree present, it checks its origin and
-  requires the branch tip to match the PR head. With the worktree absent, it
+  fast-forwards a clean lane to the exact merged PR head if the tip is behind.
+  If it cannot fast-forward safely, it leaves the lane in place. With the worktree absent, it
   looks for a sibling checkout of the PR repository: if the branch is present,
   its tip must match the PR head before deletion; if the branch is gone, it
   archives the lane. If no checkout of the PR repository is found, it refuses.

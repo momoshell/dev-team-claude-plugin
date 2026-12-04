@@ -872,7 +872,7 @@ const REQUIRED_CHECKS_QUERY = `query($owner: String!, $repo: String!, $number: I
         __typename
         ... on StatusContext { context state targetUrl createdAt isRequired(pullRequestNumber: $number) }
         ... on CheckRun {
-          name status conclusion detailsUrl startedAt isRequired(pullRequestNumber: $number)
+          name status conclusion detailsUrl startedAt completedAt isRequired(pullRequestNumber: $number)
           checkSuite { app { slug } workflowRun { resourcePath event workflow { name } } }
         }
       }
@@ -902,6 +902,11 @@ function requiredRows(nodes, repo) {
     const previous = latest.get(key)
     if (previous && (previous.time > time || (previous.time === time && priority.indexOf(previous.row.bucket) >= priority.indexOf(bucket)))) continue
     const row = { name, workflow, bucket, link }
+    for (const field of ['startedAt', 'completedAt']) {
+      const value = legacy ? null : node[field]
+      row[field] = typeof value === 'string' && Number.isFinite(Date.parse(value)) ? value : null
+      if (row[field] === null) row[`${field}Reason`] = 'not-reported'
+    }
     const job = /^https:\/\/github\.com(\/[\w.-]+\/[\w.-]+\/actions\/runs\/([1-9]\d*))\/job\/([1-9]\d*)$/.exec(link)
     if (job && typeof run?.resourcePath === 'string' && job[1].toLowerCase() === run.resourcePath.toLowerCase()
       && job[1].toLowerCase() === `/${repo.toLowerCase()}/actions/runs/${job[2]}`) {

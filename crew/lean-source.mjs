@@ -1,7 +1,7 @@
 // Read-only view of lean lanes (ADR-052): ~/.crew/dt-<lane>/<lane>/{crew.json,task/...}.
 // Lanes are found live, then as the newest sibling <lane>.archive-*, then under the separate
 // archive root ordered by the first journal row's time. Nothing here writes, spawns, or trusts a path the lane's own files name.
-import { closeSync, openSync, readFileSync, readdirSync, readSync, statSync } from 'node:fs'
+import { closeSync, openSync, readFileSync, readdirSync, readSync, realpathSync, statSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { baseCiCheck, stateless, supersededReturn } from './lean-journal-order.mjs'
 import { deadRun, probeAlive } from './run-pid.mjs'
@@ -190,8 +190,9 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
   }
 
   function resolveLane(lane) { return resolveIn(lane, dirs(archive)) }
-  function resolveIn(lane, archiveNames) {
-    if (typeof lane !== 'string' || !LANE.test(lane)) return null
+  function resolveIn(lane, archiveNames) { return validRuns(lane, archiveNames).next().value ?? null }
+  function* validRuns(lane, archiveNames) {
+    if (typeof lane !== 'string' || !LANE.test(lane)) return
     const choices = archiveNames === null ? [{ base: root, dir: join(root, `dt-${lane}`, lane), archived: false }] : candidates(lane, archiveNames)
     for (const candidate of choices) {
       if (!isDir(candidate.dir) || !within(candidate.base, candidate.dir)) continue
@@ -201,9 +202,8 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
       if (!isObject(crew) || !isObject(crew.members)) continue
       const seats = Object.entries(crew.members)
       if (!seats.length || seats.some(([name, member]) => !ROLE.test(name) || !isObject(member))) continue
-      return { lane, dir: candidate.dir, base: candidate.base, archived: candidate.archived, spec, members: crew.members }
+      yield { lane, dir: candidate.dir, base: candidate.base, archived: candidate.archived, spec, members: crew.members }
     }
-    return null
   }
 
   // A root that does not exist holds no lanes; any other read failure (not a directory, permission denied)
@@ -215,15 +215,31 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
     }
   }
 
-  function lanes(liveOnly = false) {
-    if (liveOnly) return laneNames(root).filter((name) => name.startsWith('dt-')).map((name) => resolveIn(name.slice(3), null)).filter(Boolean)
+  function allLaneNames() {
     const names = new Set()
     const archiveNames = laneNames(archive)
     for (const base of [root, archive]) for (const name of base === archive ? archiveNames : laneNames(base)) {
       const lane = (base === archive ? name.replace(/\.archive-[1-9]\d*$/, '') : name).slice(3)
       if (name.startsWith('dt-') && LANE.test(lane)) names.add(lane)
     }
-    return [...names].sort().map((lane) => resolveIn(lane, archiveNames)).filter(Boolean)
+    return { names: [...names].sort(), archiveNames }
+  }
+
+  function lanes(liveOnly = false) {
+    if (liveOnly) return laneNames(root).filter((name) => name.startsWith('dt-')).map((name) => resolveIn(name.slice(3), null)).filter(Boolean)
+    const { names, archiveNames } = allLaneNames()
+    return names.map((lane) => resolveIn(lane, archiveNames)).filter(Boolean)
+  }
+
+  function* allRuns() {
+    const { names, archiveNames } = allLaneNames(), seen = new Set()
+    for (const lane of names) for (const found of validRuns(lane, archiveNames)) {
+      let path
+      try { path = realpathSync(found.dir) } catch { continue }
+      if (seen.has(path)) continue
+      seen.add(path)
+      yield found
+    }
   }
 
   // Resolve a request's identity: all three of repo_slug, task_slug and adw_id must name the same lane.
@@ -514,5 +530,5 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
     }).filter((run) => !filters.mode && (!filters.status || filters.status === run.status) && inWindow(run))
   }
 
-  return { lanes, listRuns, identify, readJournalRows, readSeatSessions, resolveLane }
+  return { lanes, allRuns, listRuns, identify, readJournalRows, readSeatSessions, resolveLane }
 }

@@ -1,4 +1,4 @@
-// crew finish <lane> reports a stopped lane; --return <file> resumes planning or starts a finish pass (ADR-051).
+// crew finish <lane> reports a stopped lane; --return <file|-> resumes planning or starts a finish pass (ADR-051).
 //
 // A finish pass re-enters the lane in its own worktree: rebase onto the current base ->
 // builder triage -> refresh base -> proof -> review -> suite -> commit -> rebase.
@@ -16,7 +16,7 @@
 // normal tier checks and publish its PR without `--accept`. Merging stays the operator's.
 // `--accept [--notes <file>]` publishes the PR a ready finish pass measured.
 // `--rebase` starts a fresh publishing pass for a done lane's open, conflicting PR.
-// `--return <file>` uses the file as guidance for the whole run: it resumes planning or runs a post-build
+// `--return <file|->` uses a file or stdin as guidance for the whole run: it resumes planning or runs a post-build
 // finish pass on a finishable stop, dead run or ready lane (counted reviews across passes share three rounds).
 // `--abandon` ends a stopped, dead run or ready lane unpublished. Each appends a `finish-decision` row; a lane takes one decision per stop or ready.
 // Refusals write no decision: `finish-worktree` (the worktree is gone), `finish-premise` (the lane never reached
@@ -433,9 +433,11 @@ export function finishLane({ lane, root, deps = {}, guidance, priorReviewRounds 
 
 const NOTES_HEADING = '## Operator notes'
 
-function readText(d, file, what) {
-  try { return d.readFileSync(file, 'utf8') } catch (error) {
-    throw new FinishRefusal('finish-unreadable', `cannot read ${what} ${file}: ${error?.code ?? error?.message}`)
+function readDecisionNotes(d, choice, file) {
+  const stdin = choice === 'return' && file === '-'
+  const source = stdin ? 'stdin' : `the ${choice === 'return' ? 'guidance' : 'notes'} file ${file}`
+  try { return d.readFileSync(stdin ? 0 : file, 'utf8') } catch (error) {
+    throw new FinishRefusal('finish-unreadable', `cannot read ${source}: ${error?.code ?? error?.message}`)
   }
 }
 
@@ -488,8 +490,8 @@ export async function decideFinish({ lane, root, choice, file, deps = {} }) {
   const stopAt = rows.findLastIndex((row) => row.event === 'verdict' && row.status === 'stopped')
   if (choice === 'return' && stopAt > readyAt) {
     if (rows.slice(stopAt + 1).some((row) => decidedAt(row, stopAt))) throw new FinishRefusal('finish-decided', `lane ${lane} already has a decision on this stop`)
-    if (typeof file !== 'string') throw new FinishRefusal('finish-unreadable', '--return needs a guidance file')
-    const notes = readText(d, file, 'the guidance file')
+    if (typeof file !== 'string') throw new FinishRefusal('finish-unreadable', '--return needs a guidance file or - for stdin')
+    const notes = readDecisionNotes(d, choice, file)
     let recoveredStopAt, previous, hasPrevious = false
     try { previous = JSON.parse(d.readFileSync(join(taskDir, 'finish.json'), 'utf8'))?.finish; hasPrevious = true } catch (error) {
       if (error?.code !== 'ENOENT') throw new FinishRefusal('finish-unreadable', `cannot read the previous finish spec: ${error?.code ?? error?.message}`)
@@ -546,7 +548,7 @@ export async function decideFinish({ lane, root, choice, file, deps = {} }) {
   if (readyAt < 0 || stopAt > readyAt || rows.slice(readyAt + 1).some((row) => row.event === 'stage-start')) throw new FinishRefusal('finish-not-ready', `lane ${lane}'s last run did not end finish-ready`)
   if (rows.slice(readyAt + 1).some((row) => decidedAt(row, readyAt))) throw new FinishRefusal('finish-decided', `lane ${lane} already has a decision on this finish run`)
   const ready = rows[readyAt]
-  if (choice === 'return' && typeof file !== 'string') throw new FinishRefusal('finish-unreadable', '--return needs a guidance file')
+  if (choice === 'return' && typeof file !== 'string') throw new FinishRefusal('finish-unreadable', '--return needs a guidance file or - for stdin')
   let stopped, priorReviewRounds, recoveredStopAt, reviewStart
   if (choice === 'return') {
     stopped = rows.slice(0, readyAt).findLast((row) => row.event === 'verdict' && row.status === 'stopped')
@@ -613,7 +615,7 @@ export async function decideFinish({ lane, root, choice, file, deps = {} }) {
   }
   const claim = claimDecision(d, lane, taskDir, readyAt)
   try {
-    const notes = typeof file === 'string' ? readText(d, file, choice === 'return' ? 'the guidance file' : 'the notes file') : null
+    const notes = typeof file === 'string' ? readDecisionNotes(d, choice, file) : null
     const journal = join(taskDir, 'journal.jsonl')
     const decision = () => d.appendFileSync(journal, `${JSON.stringify({ event: 'finish-decision', lane, choice, at: d.now(), ...(choice === 'return' ? { launchedAt: rows.length } : {}), notesSha256: notes === null ? null : createHash('sha256').update(notes).digest('hex'), ...(choice === 'return' ? retainReturnNotes(d, taskDir, notes) : {}), ...(choice === 'accept' && Object.hasOwn(spec, 'onboarded') ? { onboarding: { start: spec.onboarded, finish: project.hash } } : {}) })}\n`)
 
@@ -859,7 +861,7 @@ async function republishLane(lane, deps) {
   }
 }
 
-const USAGE = 'usage: crew finish <lane> [--accept [--notes <file>] | --return <file> | --abandon | --rebase]\n'
+const USAGE = 'usage: crew finish <lane> [--accept [--notes <file>] | --return <file|-> | --abandon | --rebase]\nUse --return - to read guidance from stdin.\n'
 function parseArgs(argv) {
   const [lane, flag, ...rest] = argv
   if (typeof lane !== 'string' || lane.startsWith('--')) return null

@@ -15,7 +15,7 @@ project suite must pass in the lane before publication. With `suiteGate: ci`,
 the loop skips that suite and waits for the PR's required checks after it
 opens the PR (ADR-054). A stopped finishable lane, including an escalated
 or provably dead run, can be picked up
-with `crew finish <lane> --return <file>`. The same flag starts another pass on a ready lane. Every seat's full session is
+with `crew finish <lane> --return <file>` (use `-` to read stdin). The same flag starts another pass on a ready lane. Every seat's full session is
 recorded, so any lane can be inspected afterwards, and the visualizer reads
 those journals and session files.
 
@@ -33,7 +33,7 @@ crew lanes                              # list lanes from their journals
 crew steps                              # count lane steps and repeat builder triggers
 crew show <lane> [<role>]               # read a seat's recorded session
 crew finish <lane>                      # report a stopped or ready lane; record a proven dead run
-crew finish <lane> --accept | --return <file> | --abandon
+crew finish <lane> --accept | --return <file|-> | --abandon
 crew record-pr <lane> --pr <url>        # record a PR you finished by hand
 crew closeout <lane>                    # remove a merged lane's worktree and branch
 crew viz                                # serve the visualizer

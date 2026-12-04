@@ -450,7 +450,7 @@ On lane or finish suite invocations, the lane change is uncommitted
 over the held base commit at `HEAD`, not necessarily the latest remote tip.
 Only the first check round refreshes the base before proof. A new finish pass
 refreshes on its first check round again. A conflict prediction can move the
-build after proof and before review.
+build after fast checks and any proof, before review.
 The same uncommitted state holds after first-round pre-check base moves,
 conflict prediction moves and full build, judge or finish publishing-rebase
 rechecks: the loop soft-resets to

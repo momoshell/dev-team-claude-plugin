@@ -2617,8 +2617,9 @@ const moved = (options = {}) => fakes({ rebase: MOVED, spec: { tier: 'mechanical
 test('a failed conflict turn is undone and a second publishing conflict gets a turn only on a moved base', async () => {
   const A = 'a'.repeat(40), C = 'c'.repeat(40)
   const conflict = { status: 'red', reason: 'rebase-conflict', onto: O, conflicts: ['list.txt'] }
-  const resolved = { ...MOVED, onto: O }, question = 'Can you restore a green base?'
-  for (const mode of ['insufficient', 'follow-up', 'unmeasured', 'refused', 'reset', 'clean', 'same-base', 'moved-base', 'resolved-escalation']) {
+  const resolved = { ...MOVED, onto: O }, question = 'Can you restore a green base?', gap = 'Missing criterion'
+  for (const mode of ['insufficient', 'follow-up', 'unmeasured', 'refused', 'reset', 'clean', 'same-base', 'moved-base', 'resolved-escalation', 'resolved-with-gap']) {
+    const resolvedWithGap = mode === 'resolved-with-gap'
     const second = mode === 'same-base' || mode === 'moved-base'
     const onto = mode === 'moved-base' ? 'f'.repeat(40) : O
     let escalation
@@ -2626,13 +2627,14 @@ test('a failed conflict turn is undone and a second publishing conflict gets a t
       cleanHead: mode === 'moved-base' ? MOVED.head : undefined,
       rebase: answers({ ...MOVED, head: A }, conflict, ...(second ? [
         { ...MOVED, onto: O }, { ...conflict, onto }, { ...MOVED, onto }, { ...MOVED, head: C, onto },
-      ] : [mode === 'resolved-escalation' ? resolved : conflict])),
+      ] : [mode === 'resolved-escalation' || resolvedWithGap ? resolved : conflict])),
       checkedTree: () => ({ ...green(), stdout: (f.discardArgs.length < 2 ? 'e' : 'f').repeat(40) }),
       commit: answers({ status: 'green', reason: null, head: A, files: ['lib.mjs'] }, { status: 'green', reason: null, head: C, files: ['lib.mjs'] }),
       discard: (input) => input.args.includes(mode) ? { ...green(), status: 'red', reason: 'exit-nonzero', code: 1 } : green(),
       edit: (v, r) => {
         if (r.feedback[0]?.id !== 'rebase-conflict') return v
         if (mode === 'resolved-escalation') return (escalation = { ...v, status: 'escalate', details: { ...v.details, question } })
+        if (resolvedWithGap) return { ...v, status: 'insufficient', details: { ...v.details, gap } }
         return mode === 'insufficient' ? { ...v, status: 'insufficient' } : mode === 'unmeasured' ? '' : mode === 'refused' ? 'not JSON' : v
       },
     })
@@ -2648,9 +2650,17 @@ test('a failed conflict turn is undone and a second publishing conflict gets a t
     const conflictRequests = builderTurns(f).filter((r) => r.feedback[0]?.id === 'rebase-conflict')
     assert.equal(conflictRequests.length, mode === 'moved-base' ? 2 : 1, mode)
     for (const request of conflictRequests) assert.equal(request.partialReturnEligible, false, mode)
-    if (mode === 'resolved-escalation') {
-      assert.deepEqual(result, stopped('seat-escalated'))
-      assert.deepEqual(f.rows.at(-1).observation, { role: 'builder', reason: 'escalate', envelope: escalation, question })
+    if (mode === 'resolved-escalation' || resolvedWithGap) {
+      if (resolvedWithGap) {
+        assert.deepEqual(result, stopped('lead-escalated'))
+        const held = f.requests.find((r) => r.role === 'lead').feedback[0].held
+        assert.equal(held.details.gap, gap)
+        assert.deepEqual(f.rows.at(-1).observation.envelope, held)
+        assert.equal(f.rows.at(-1).observation.question, 'Which way should the lane go?')
+      } else {
+        assert.deepEqual(result, stopped('seat-escalated'))
+        assert.deepEqual(f.rows.at(-1).observation, { role: 'builder', reason: 'escalate', envelope: escalation, question })
+      }
       assert.deepEqual(f.rows.findLast((r) => r.event === 'stage-end' && r.stage === 'rebase').outcome, resolved)
       assert.deepEqual(f.discardArgs, [])
       assert.deepEqual(f.calls.filter((call) => call === 'conflict-undo' || call === 'publish'), [])

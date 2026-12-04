@@ -645,6 +645,29 @@ test('dirty discard prints a recoverable checkpoint before removing the worktree
       assert.ok(!calls.some(([cmd]) => cmd === 'gh'))
     } finally { w.done() }
   }
+  for (const malformed of [false, true]) {
+    const w = world({ rows: STOPPED })
+    try {
+      const taskDir = join(w.leaf, 'task'), head = tipOf(w)
+      const capture = captureCheckpoint({ lane: LANE, cwd: w.worktree, taskDir })
+      assert.ok(capture.checkpoint, capture.checkpointReason)
+      rmSync(w.worktree, { recursive: true })
+      rmSync(w.checkout, { recursive: true })
+      if (malformed) writeFileSync(join(taskDir, 'checkpoint-repo.json'), '{')
+      const result = close(w, { argv: [LANE, '--discard'], head })
+      const archived = join(w.archiveRoot, `dt-${LANE}`, LANE, 'task', 'journal.jsonl')
+      assert.ok(!result.calls.some((args) => args.includes('update-ref')))
+      if (malformed) {
+        assert.equal(result.status, 1)
+        assert.match(result.err, /cannot read checkpoint repository/)
+        assert.ok(!existsSync(archived))
+      } else {
+        assert.equal(result.status, 0, result.err)
+        assert.match(result.out, /checkpoint repository is gone; its checkpoint ref is already gone/)
+        assert.equal(readFileSync(archived, 'utf8'), w.journalText)
+      }
+    } finally { w.done() }
+  }
 })
 
 test('discard refuses a lean.json naming another lane worktree, with nothing changed', () => {

@@ -104,7 +104,7 @@ test('CH5: the lead charter keeps the rules the loop depends on', () => {
   boilerplate(charter)
   for (const text of ['an `accept` is a bounce to that seat', 'No decision bypasses the per-test proof']) has(charter, text)
   has(charter, 'If a decided or issue-recorded rule says “every X” or “all Y” and the brief\'s list disagrees with the current base, follow the rule, not the list.')
-  has(charter, 'Bounce with instructions to derive the set from its source on that base, cover every member, and make the check fail on any member without evidence.')
+  has(charter, 'Require the check itself to derive the set from its source on the current base at run time and fail for any member without evidence; do not use a list written once.')
   has(charter, 'Escalate if the rule leaves membership ambiguous. If covering a new member requires a mechanism the base lacks, apply the base-gap rule below.')
 })
 

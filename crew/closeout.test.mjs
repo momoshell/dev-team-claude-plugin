@@ -716,22 +716,36 @@ test('merged closeout lists open findings through CI settlement without duplicat
   const reviewed = { event: 'verdict', status: 'reviewed', verdict: 'pass' }
   const priorReview = { ...reviewed, findings: [prior] }
   const repairReview = { verdict: 'pass', findings: [repair] }
-  for (const [rows, expected] of [
-    [[start, priorReview, { ...PR_ROW, awaitingCi: true }, { event: 'stage-start', stage: 'ci-repair' },
+  const unpushedReview = { verdict: 'pass', findings: [{ ...repair, id: 'RV3-1', summary: 'Unpushed finding' }] }
+  const pushed = [start, priorReview, { ...PR_ROW, awaitingCi: true }, { event: 'stage-start', stage: 'ci-repair' },
+    { event: 'stage-end', stage: 'review', outcome: { envelope: { status: 'done',
+      details: { ...repairReview, closed: [{ id: prior.id, evidence: 'Fixed during CI repair' }] },
+    } } },
+    { ...reviewed, ...repairReview }, { event: 'check', check: 'push', result: { status: 'green', reason: null } },
+  ]
+  const wait = { event: 'check', check: 'ci', action: 'wait' }
+  const stopped = { event: 'verdict', status: 'stopped' }
+  for (const [scenario, rows, expected = 'should-fix: src/repair.mjs:1 — Repair finding'] of [
+    ['green', [...pushed, { ...wait, result: { status: 'green', reason: null } }, { event: 'verdict', status: 'done' }]],
+    ['stopped', [...pushed, { ...wait, result: { status: 'unmeasured', reason: 'ci-unmeasured' } }, { ...stopped, reason: 'ci-unmeasured' }]],
+    ['later push failed', [...pushed, { ...wait, result: { status: 'red', reason: 'ci-red' } }, { event: 'stage-start', stage: 'ci-repair' },
       { event: 'stage-end', stage: 'review', outcome: { envelope: { status: 'done',
-        details: { ...repairReview, closed: [{ id: prior.id, evidence: 'Fixed during CI repair' }] },
+        details: { ...unpushedReview, closed: [{ id: repair.id, evidence: 'Fixed in the next repair' }] },
       } } },
-      { ...reviewed, ...repairReview }, { event: 'verdict', status: 'done' },
-    ], 'should-fix: src/repair.mjs:1 — Repair finding'],
-    [[start, priorReview, PR_ROW, start, { event: 'stage-start', stage: 'republish-checkout' },
+      { ...reviewed, ...unpushedReview }, { event: 'check', check: 'push', result: { status: 'unmeasured', reason: 'push-unmeasured' } },
+      { ...stopped, reason: 'push-unmeasured' },
+    ]],
+    ['died', [...pushed, { event: 'stage-start', stage: 'ci' }]],
+    ['republished', [start, priorReview, PR_ROW, start, { event: 'stage-start', stage: 'republish-checkout' },
       priorReview, { ...PR_ROW, rebased: true },
     ], 'should-fix: src/old.mjs:1 — Old finding'],
   ]) {
     const w = world({ rows })
     try {
-      const result = close(w)
+      if (scenario === 'died') writeFileSync(join(w.leaf, 'task', 'run.pid'), '123\n')
+      const result = close(w, scenario === 'died' ? { alive: () => false, now: () => 10 } : {})
       assert.equal(result.status, 0, result.err)
-      assert.deepEqual(result.out.split('\n').filter((line) => line.startsWith('should-fix:')), [expected])
+      assert.deepEqual(result.out.split('\n').filter((line) => line.startsWith('should-fix:')), [expected], scenario)
     } finally { w.done() }
   }
 })

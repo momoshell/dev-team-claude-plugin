@@ -723,7 +723,7 @@ function publishedBuild(rows, last, prRow, tier) {
 }
 
 // Replay each completed publication once. CI repairs belong to the publication they settled.
-// Without a done CI verdict, closeout reads the last publication at its body write.
+// Without a done CI verdict, closeout reads through the last successful repair push, or the body write.
 function publishedBodySeed(rows, last, publication, recordedTier, closeout = false) {
   const history = rows.slice(0, rows.lastIndexOf(last) + 1)
   const samePr = (row) => row.event === 'pr' && row.actor !== 'operator' && row.pr?.url === publication.pr.url && row.pr.number === publication.pr.number
@@ -767,11 +767,13 @@ function publishedBodySeed(rows, last, publication, recordedTier, closeout = fal
       const imported = closeout ? initial.filter(isObject) : initial
       remember('reviewer', imported.map(({ role, ...finding }) => finding))
     }
+    const pending = readingBody && pr.awaitingCi ? history.slice(at + 1, settled < 0 ? history.length : end) : []
+    const lastPush = pending.findLastIndex((row) => row.event === 'check' && row.check === 'push' && row.result?.status === 'green')
     // The normal PR row records the body write. Only rebase writes the body again during CI.
-    const laterEdit = readingBody && pr.rebased === true && pr.awaitingCi
-      ? history.slice(at + 1, settled < 0 ? history.length : end).findLastIndex((row) => row.event === 'check' && row.check === 'pr-body' && row.result?.status === 'green')
+    const laterEdit = lastPush < 0 && pr.rebased === true
+      ? pending.findLastIndex((row) => row.event === 'check' && row.check === 'pr-body' && row.result?.status === 'green')
       : -1
-    const through = !readingBody ? end : readyAt >= 0 ? readyAt : at + 1 + laterEdit
+    const through = !readingBody ? end : lastPush >= 0 ? at + 1 + lastPush : readyAt >= 0 ? readyAt : at + 1 + laterEdit
     const logical = new Map(), returnedNotes = []
     for (const row of history.slice(start, through + 1)) {
       if (row.event === 'stage-end' && ['review', 'second-review'].includes(row.stage)) {

@@ -58,6 +58,9 @@ regenerate handling in `crew/checks.mjs` (`rebase-conflict` and its `regenerate`
    that cannot both hold to the operator before dispatch.
    Keep files this change must edit out of `out_of_scope`, name the sibling lane beside each file
    fenced because that lane owns it, and leave other fences intact.
+   If lanes change the same core files, serialize them with GitHub “blocked by” dependencies
+   or merge their PRs back to back. Each merge forces a full publishing recheck when another
+   open lane that shares those files rebases onto it.
 3. If the issue names gate lines, run each named check on the base to verify that it exists and fails.
    Name those gate lines in the brief's Context.
 4. Write the brief to `~/.crew/briefs/<lane>.md`. Use `<project>-<issue>-<slug>` for the lane name (for example,

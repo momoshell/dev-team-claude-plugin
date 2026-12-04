@@ -15,7 +15,7 @@ import { probeAlive } from './run-pid.mjs'
 const shown = (value) => (typeof value === 'string' && value !== '' ? value : 'not recorded')
 
 function listedRuns({ root, archiveRoot, all, alive = probeAlive }) {
-  return createLeanSource({ crewRoot: root, archiveRoot, alive, includeStopText: true }).listRuns().filter((run) => all || !run.archived)
+  return createLeanSource({ crewRoot: root, archiveRoot, alive, includeStopText: true }).listRuns({ liveOnly: !all })
 }
 
 const laneRow = (run) => ({

@@ -1,8 +1,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import fs, { mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
+import { dirname, join, sep } from 'node:path'
 import { laneRows, main } from './lanes.mjs'
 import { main as steps } from './steps.mjs'
 import { scratchDir, trackProcessGroupFile } from '../test/helpers.mjs'
@@ -30,7 +31,7 @@ function world() {
     const status = main(argv, { root, archiveRoot, alive, stdout: (t) => out.push(t), stderr: (t) => err.push(t) })
     return { status, out: out.join(''), err: err.join('') }
   }
-  return { root, archiveRoot, run, lane: (name, rows) => lane(root, name, rows), done: () => rmSync(home, { recursive: true, force: true }) }
+  return { root, archiveRoot, run, lane: (name, rows, base = root) => lane(base, name, rows), done: () => rmSync(home, { recursive: true, force: true }) }
 }
 const lines = (text) => text.trim().split('\n')
 
@@ -174,6 +175,39 @@ test('an archived lane with no terminal row lists as stopped archived-without-te
       { state: 'green', reason: null, sha, recorded_at: at, override: false })
     assert.equal(json.find((row) => row.lane === 'alpha').base_ci, null)
     assert.ok(lines(w.run(['--all'], alive).out).includes('delta | stopped | gate | archived-without-terminal-row | not recorded | archived'))
+
+    const sibling = join(w.root, 'dt-alpha', 'alpha.archive-2')
+    renameSync(join(w.root, 'dt-alpha', 'alpha'), sibling)
+    for (const name of ['beta', 'gamma']) rmSync(join(w.root, `dt-${name}`), { recursive: true })
+    for (let i = 0; i < 128; i++) w.lane(`archived-${i}`, [{ event: 'stage-start', stage: 'build' }], w.archiveRoot)
+
+    const attempts = []
+    const original = { readdirSync: fs.readdirSync, openSync: fs.openSync, readFileSync: fs.readFileSync }
+    const siblingJournal = join(sibling, 'task', 'journal.jsonl')
+    let result
+    try {
+      fs.readdirSync = (path, ...args) => {
+        if (path === w.archiveRoot) attempts.push(`readdirSync ${path}`)
+        return original.readdirSync(path, ...args)
+      }
+      for (const method of ['openSync', 'readFileSync']) {
+        fs[method] = (path, ...args) => {
+          if (typeof path === 'string' && (path === siblingJournal || (path.startsWith(w.archiveRoot + sep) && path.endsWith(`${sep}journal.jsonl`)))) {
+            attempts.push(`${method} ${path}`)
+            throw new Error('archived journal is unreadable')
+          }
+          return original[method](path, ...args)
+        }
+      }
+      syncBuiltinESMExports()
+      result = w.run([])
+    } finally {
+      Object.assign(fs, original)
+      syncBuiltinESMExports()
+    }
+    assert.equal(result.status, 0, result.err)
+    assert.equal(result.out, '')
+    assert.equal(attempts.length, 0, `unexpected archive I/O: ${attempts.slice(0, 4).join(', ')}`)
   } finally { w.done() }
 })
 

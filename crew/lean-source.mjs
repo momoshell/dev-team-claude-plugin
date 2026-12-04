@@ -192,7 +192,8 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
   function resolveLane(lane) { return resolveIn(lane, dirs(archive)) }
   function resolveIn(lane, archiveNames) {
     if (typeof lane !== 'string' || !LANE.test(lane)) return null
-    for (const candidate of candidates(lane, archiveNames)) {
+    const choices = archiveNames === null ? [{ base: root, dir: join(root, `dt-${lane}`, lane), archived: false }] : candidates(lane, archiveNames)
+    for (const candidate of choices) {
       if (!isDir(candidate.dir) || !within(candidate.base, candidate.dir)) continue
       const spec = readJson(join(candidate.dir, 'task', LEAN_SPEC_FILE), candidate.dir)
       if (!isObject(spec) || spec.id !== lane) continue
@@ -214,7 +215,8 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
     }
   }
 
-  function lanes() {
+  function lanes(liveOnly = false) {
+    if (liveOnly) return laneNames(root).filter((name) => name.startsWith('dt-')).map((name) => resolveIn(name.slice(3), null)).filter(Boolean)
     const names = new Set()
     const archiveNames = laneNames(archive)
     for (const base of [root, archive]) for (const name of base === archive ? archiveNames : laneNames(base)) {
@@ -502,7 +504,7 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
       const at = Date.parse(run.started_at)
       return (!filters.since || at >= Date.parse(filters.since)) && (!filters.until || at < Date.parse(filters.until))
     }
-    return lanes().map((found) => {
+    return lanes(filters.liveOnly).map((found) => {
       const entry = found.archived ? cacheEntry(join(found.dir, 'task', LEAN_JOURNAL_FILE), found.dir) : null
       const fingerprint = entry ? JSON.stringify([found.members, found.spec, dirs(join(found.dir, 'task', LEAN_SESSIONS_DIR))]) : null
       if (entry?.summary && entry.fingerprint === fingerprint) return entry.summary

@@ -1,6 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { resolve as resolvePath } from 'node:path'
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { delimiter, dirname, join, resolve as resolvePath } from 'node:path'
+import { scratchDir } from '../../test/helpers.mjs'
 import {
   CAPABILITY_REFUSALS, armGrants,
   grantsFor, pathExists, pathMessage, refuse,
@@ -61,6 +63,21 @@ test('armGrants arms fff from the register binary, not a hard-coded path', () =>
   server.command = null
   server.url = 'http://x'
   assert.throws(() => armGrants(spec, { register, exists: () => true }), (error) => error.reason === 'extension-missing' && error.message.includes('no command'))
+
+  const root = scratchDir('arm-fff-')
+  const skipped = join(root, 'first', 'fff-mcp'), selected = join(root, 'second', 'fff-mcp')
+  for (const [bin, mode] of [[skipped, 0o644], [selected, 0o755]]) {
+    mkdirSync(dirname(bin))
+    writeFileSync(bin, '', { mode })
+  }
+  const resolve = (PATH) => {
+    try { return armGrants(spec, { env: { PATH }, exists: () => false }) } catch (error) { return error }
+  }
+  const result = resolve([dirname(skipped), dirname(selected)].join(delimiter))
+  assert.equal(result.mcp_servers?.[0].command.bin, selected, result.message)
+  const missing = resolve('')
+  assert.equal(missing.reason, 'extension-missing')
+  assert.match(missing.message, /fff-mcp.*PATH/)
 })
 
 test('exportEntries scans exports with lines, spans and signatures', () => {

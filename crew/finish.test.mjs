@@ -435,7 +435,7 @@ test('bare crew finish reports resumable pre-build plan stops without side effec
   }
 })
 
-test('bare report and return retain pre-build refusal guards (#2395)', async () => {
+test('bare finish reports pre-build stops that return still refuses (#2395)', async () => {
   for (const kind of ['baseline-explicit', 'baseline-closed', 'builder-row', 'builder-file', 'builder-session']) {
     const stage = kind.startsWith('baseline') ? 'baseline' : 'plan'
     const rows = [
@@ -461,15 +461,14 @@ test('bare report and return retain pre-build refusal guards (#2395)', async () 
       const stderr = process.stderr.write
       process.stderr.write = (chunk) => { errors.push(String(chunk)); return true }
       try {
-        for (const argv of [['lane9'], ['lane9', '--return', file]]) {
-          assert.equal(await main(argv, deps), 1, `${kind}: ${argv.join(' ')}`)
+        for (const [argv, code] of [[['lane9'], 0], [['lane9', '--return', file], 1]]) {
+          assert.equal(await main(argv, deps), code, `${kind}: ${argv.join(' ')}`)
           assert.deepEqual(Object.fromEntries(readdirSync(f.taskDir, { recursive: true }).filter((name) => statSync(join(f.taskDir, name)).isFile()).map((name) => [name, readFileSync(join(f.taskDir, name), 'utf8')])), before, kind)
         }
       } finally { process.stderr.write = stderr }
-      assert.equal(errors.length, 2, kind)
+      assert.equal(errors.length, 1, kind)
       assert.match(errors[0], /finish-premise/, kind)
-      assert.equal(errors[1], errors[0], kind)
-      assert.deepEqual(logs, [], kind)
+      assert.deepEqual(logs, ['crew finish: lane=lane9 stop=envelope-refused'], kind)
     } finally { cleanup(f) }
   }
 })
@@ -917,7 +916,7 @@ test('--accept is not refused for a raised proof or suite timeout in the worktre
 })
 
 // MUTATION: skip the ready test and a decision publishes a lane that never finished.
-test('a decision on a lane whose last run did not end finish-ready is refused as finish-not-ready (FD8)', async () => {
+test('a decision distinguishes a non-ready stop from a running lane (FD8)', async () => {
   const stoppedAfter = { event: 'verdict', stage: null, status: 'stopped', reason: 'round-bound' }
   const none = fixture()
   try {
@@ -925,10 +924,20 @@ test('a decision on a lane whose last run did not end finish-ready is refused as
     assert.equal(await reasonOf(decideFinish({ lane: 'lane9', root: none.root, choice: 'accept', deps: { openPullRequest: async (i) => { published.push(i) }, log: () => {} } })), 'finish-not-ready')
     assert.equal(published.length, 0)
   } finally { cleanup(none) }
-  for (const [choice, extra] of [['accept', [stoppedAfter]], ['accept', [{ event: 'stage-start', stage: 'build' }]], ['abandon', [{ event: 'stage-start', stage: 'build' }]]]) {
-    const r = ready(extra)
+  const building = { event: 'stage-start', stage: 'build' }
+  for (const [choice, row, expected, dead] of [
+    ['accept', stoppedAfter, 'finish-not-ready'],
+    ['accept', building, 'finish-running'],
+    ['abandon', building, 'finish-running'],
+    ['accept', { event: 'run-start' }, 'finish-not-ready', true],
+  ]) {
+    const r = ready([row])
     try {
-      assert.equal(await reasonOf(r.decide(choice)), 'finish-not-ready')
+      if (dead) {
+        writeFileSync(join(r.f.taskDir, 'run.pid'), '123\n')
+        r.deps.alive = () => false
+      }
+      assert.equal(await reasonOf(r.decide(choice)), expected)
       assert.deepEqual([r.published.length, r.spawned.length], [0, 0])
     } finally { cleanup(r.f) }
   }
@@ -1125,18 +1134,25 @@ test('a committed, unpublished build at HEAD on the lane branch is uncommitted a
       }
       const journal = join(f.taskDir, 'journal.jsonl')
       const original = readFileSync(journal, 'utf8')
-      const attempt = run(f, { git: gitProbe, ...(mode === 'retry' ? { spawnDetached: () => { throw new Error('spawn failed') } } : {}) })
+      const attempt = run(f, { git: gitProbe })
+      const file = join(f.base, 'guidance')
+      const decide = (spawnDetached) => decideFinish({ lane: 'lane9', root: f.root, choice: 'return', file, deps: { git: gitProbe, spawnDetached, log: () => {}, platform: 'linux' } })
       if (mode === 'success' || mode === 'retry') {
-        if (mode === 'retry') assert.throws(attempt.go, /spawn failed/)
-        else { assert.doesNotThrow(attempt.go); assert.equal(attempt.spawned.length, 1) }
+        if (mode === 'retry') {
+          writeFileSync(file, 'answer')
+          await assert.rejects(decide(() => { throw new Error('spawn failed') }), /spawn failed/)
+        } else { assert.doesNotThrow(attempt.go); assert.equal(attempt.spawned.length, 1) }
         assert.deepEqual(calls.filter((args) => args[0] === 'reset'), [['reset', '--soft', `${head}^`]])
         const last = JSON.parse(readFileSync(journal, 'utf8').trim().split('\n').at(-1))
         assert.ok(Number.isFinite(last.at))
         assert.deepEqual({ ...last, at: 0 }, { event: 'finish-uncommit', lane: 'lane9', at: 0, head, onto: `${head}^` })
         if (mode === 'retry') {
-          const retry = run(f, { git: gitProbe })
-          retry.go()
-          assert.equal(retry.spawned.length, 1)
+          const logs = []
+          assert.equal(await main(['lane9'], { crewRoot: f.root, log: (line) => logs.push(line) }), 0)
+          assert.deepEqual(logs, ['crew finish: lane=lane9 stop=rebase-conflict'])
+          let spawned = 0
+          await decide(() => { spawned++; return 4242 })
+          assert.equal(spawned, 1)
           assert.equal(calls.filter((args) => args[0] === 'reset').length, 1)
         }
       } else {

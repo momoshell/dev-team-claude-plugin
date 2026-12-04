@@ -90,7 +90,8 @@ checking each repair before pushing a new commit. A third repairable red stops
 
 `ci-unmeasured`, `ci-timeout` and `ci-no-required-checks` are not measured reds.
 Inspect the PR for the head, the last check state, missing checks or a merge
-conflict. After a terminal CI stop the PR stays open. `--return` refuses with
+conflict. After a terminal CI stop, `crew finish <lane>` reports the stop reason
+and PR URL. The PR stays open. `--return` and `--abandon` refuse with
 `finish-published`, and `--rebase` requires a done lane. Fix the branch by hand;
 close out after merge or use `--discard` after the PR is closed.
 
@@ -117,8 +118,9 @@ below, not a journal edit or an assumed automatic restart.
 
 ## Finish it
 
-`crew finish <lane>` reports the stop or ready state without changing the lane.
-For an escalation it also prints the recorded summary and full question.
+`crew finish <lane>` reports the current stop, readiness or publication without
+changing the lane. For an escalation it also prints the recorded summary and
+full question.
 
 Use `crew finish <lane> --rebase` only when a done lane's recorded PR is open
 and GitHub reports it as conflicting. The checkout must still be clean at the
@@ -207,7 +209,8 @@ When that run is ready, decide once:
   A first-round pre-check base move requires a full, counted review, so a spent
   cap stops it.
 - `crew finish <lane> --abandon` ends the lane unpublished. It also decides a
-  stopped lane, once per stop.
+  stopped lane, once per stop. If the lane has a recorded PR, fix the branch by
+  hand or close the PR before discarding the lane.
 
 It refuses, writing nothing, for a cause in `FINISH_REASONS` in
 `crew/finish.mjs`; read the refusal, it names the cause. A committed, unpublished
@@ -223,8 +226,10 @@ a journal can be discarded if its run is not live. It removes the worktree and
 local branch and archives the lane; it leaves the remote branch and visualizer
 unchanged. It refuses an OPEN or MERGED PR (use plain closeout after merge or
 discard after close), other finish records, a run not proven stopped, uncommitted
-changes, or a tip on neither a remote-tracking ref nor the base. Removal is never
-forced. An absent worktree is skipped on retry and its branch is not checked.
+changes, or a tip on neither a remote-tracking ref nor the base. For an unpublished
+finish-ready lane, run `crew finish <lane> --abandon` before discarding. Removal
+is never forced. An absent worktree is skipped on retry and its branch is not
+checked.
 Inspect the lane first: discard removes its worktree.
 
 Closeout and discard stop proven seat groups and report unproven ones

@@ -344,7 +344,7 @@ test('a lane whose returned finish pass died is abandoned with crew finish and t
     const decide = (alive) => decideFinish({ lane: LANE, root: w.root, choice: 'abandon', deps: { log: () => {}, alive } })
     for (const [hasPid, alive] of [[false, () => false], [true, () => true], [true, () => null]]) {
       if (hasPid) writeFileSync(pidFile, '123\n')
-      await assert.rejects(decide(alive), { reason: 'finish-decided' })
+      await assert.rejects(decide(alive), { reason: 'finish-running' })
       assert.equal(readFileSync(journal, 'utf8'), w.journalText)
     }
     let result

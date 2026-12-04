@@ -11,16 +11,38 @@ import { readFileSync, readdirSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { HEX_OID, LANE, isObject } from './lane-core.mjs'
+import { HEX_OID, LANE, isObject, within } from './lane-core.mjs'
 import { checkpointRef } from './checkpoint.mjs'
 import { deriveMembers } from './protocols.mjs'
 import { createLeanSource, journalState } from './lean-source.mjs'
+import { deadRun } from './run-pid.mjs'
+
 const ROLE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$/
 class ShowRefusal extends Error {}
 
 const defaultDeps = () => ({ readFileSync, readdirSync, statSync, crewRoot: join(homedir(), '.crew') })
 
 const pretty = (value) => JSON.stringify(value, null, 2)
+const nonEmpty = (value) => typeof value === 'string' && value !== ''
+
+function stopFacts(reason, observation) {
+  const list = (label, value) => {
+    const items = Array.isArray(value) ? value.filter(nonEmpty) : []
+    return items.length ? [`${label}: ${JSON.stringify(items)}`] : []
+  }
+  switch (reason) {
+    case 'dirty-worktree':
+      return [...list('Paths', observation?.paths), ...list('Busy', observation?.busy)]
+    case 'rebase-conflict':
+      return [...list('Conflicts', observation?.conflicts), ...(nonEmpty(observation?.onto) ? [`Onto: ${JSON.stringify(observation.onto)}`] : [])]
+    case 'proof-timeout':
+      return Array.isArray(observation?.rows) ? observation.rows.flatMap((test) =>
+        test?.proven !== true && [test?.base, test?.build].some((side) => side?.reason === 'timeout' && side.state === null)
+        && nonEmpty(test?.file) && nonEmpty(test?.title) ? [`Test: ${JSON.stringify(test.file)} ${JSON.stringify(test.title)}`] : []) : []
+    default:
+      return []
+  }
+}
 
 // ACP recordings: a {type:'prompt'} head record, then {sessionId, update} frames. Adjacent chunks of
 // one kind are one utterance, so their text joins without separators.
@@ -106,9 +128,10 @@ export function showLane({ lane, role, json = false, deps = {} }) {
     if (!ROLE.test(name)) throw new ShowRefusal(`lane ${lane}: ${crewPath} names unsafe member ${JSON.stringify(name)}`)
     if (!isObject(member)) throw new ShowRefusal(`lane ${lane}: member ${name} in ${crewPath} is not an object`)
   }
-  const journal = text(join(crewDir, 'task', 'journal.jsonl')) ?? ''
-  const rows = journal.split('\n').flatMap((line) => {
-    try { const row = JSON.parse(line); return isObject(row) ? [row] : [] } catch { return [] }
+  const taskDir = join(crewDir, 'task'), journalPath = join(taskDir, 'journal.jsonl')
+  const journal = text(journalPath) ?? ''
+  const rows = journal.split('\n').flatMap((line, index) => {
+    try { const row = JSON.parse(line); return isObject(row) ? [{ ...row, line_number: index + 1 }] : [] } catch { return [] }
   })
   const leanRoles = rows.some((row) => row.event === 'tier-raised')
     ? (attempt(join(crewDir, 'task', 'lean'), (path) => d.readdirSync(path, { withFileTypes: true })) ?? []).filter((entry) => entry.isDirectory()).map((entry) => entry.name)
@@ -135,9 +158,24 @@ export function showLane({ lane, role, json = false, deps = {} }) {
   }
 
   if (role === undefined) {
-    const { reason, stop } = journalState(rows)
-    const missing = 'not recorded'
-    const heading = stop ? `Stop reason: ${reason || missing}\nSeat: ${stop.seat ?? missing}\nDecision: ${stop.decision ?? missing}\nSummary: ${stop.summary ?? missing}\nQuestion:\n${stop.question ?? missing}\n\n` : ''
+    const { last: current, reason, stop } = journalState(rows)
+    const died = !archived && within(crewDir, journalPath) && deadRun({ rows, taskDir, alive: d.alive, readFileSync: (path, encoding) => {
+      if (!within(crewDir, path)) throw new Error('run pid resolves outside the lane')
+      return d.readFileSync(path, encoding)
+    } })
+    let heading = died ? 'Stop reason: run-died\n\n' : ''
+    if (!died && stop) {
+      heading = `Stop reason: ${reason || 'unknown'}\n`
+      if (reason === 'seat-escalated' || reason === 'lead-escalated') {
+        const missing = 'not recorded'
+        heading += `Seat: ${stop.seat ?? missing}\nDecision: ${stop.decision ?? missing}\nSummary: ${stop.summary ?? missing}\nQuestion:\n${stop.question ?? missing}\n`
+      } else {
+        const facts = stopFacts(reason, current.observation)
+        if (!facts.length && current.observation != null) facts.push(`see the observation in journal row ${current.line_number}`)
+        if (facts.length) heading += `${facts.join('\n')}\n`
+      }
+      heading += '\n'
+    }
     const stops = rows.filter((row) => row.event === 'verdict' && row.status === 'stopped' && Object.hasOwn(row, 'checkpoint'))
     const last = stops.findLast((row) => typeof row.checkpoint === 'string' && HEX_OID.test(row.checkpoint))
     const checkpoint = stops.length === 0 ? '' : `${archived ? 'historical checkpoint' : 'checkpoint'} ${checkpointRef(lane)}`

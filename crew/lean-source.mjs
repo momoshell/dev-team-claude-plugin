@@ -120,7 +120,7 @@ export function journalState(rows) {
   return { last, status, reason, running, stop: status === 'stopped' ? stopDetails(last.observation) : null }
 }
 
-function stopDetails(observation) {
+export function stopDetails(observation) {
   const lead = isObject(observation?.lead)
   const envelope = lead ? observation.lead : observation?.envelope
   const text = (value) => nonEmpty(value) ? value : null

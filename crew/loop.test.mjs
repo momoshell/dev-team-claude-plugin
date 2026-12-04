@@ -252,8 +252,8 @@ test('every seat turn journals one seat-turn row whose unmeasured values are nul
       assert.equal(rows.slice(index + 1).find((row) => row.event === 'envelope' && row.id === turn.id)?.role, turn.role)
     }
     const [failed, planner, builder, reviewer] = turns
-    assert.deepEqual(Object.fromEntries(['agent', 'model', 'effort', 'tool_calls', 'stop_reason', 'usage', 'seconds', 'status', 'worktree_changed', 'unmeasured'].map((key) => [key, builder[key]])), {
-      agent: 'pi', model: 'local/model', effort: 'high', tool_calls: 3, stop_reason: 'end_turn', usage: { inputTokens: 12 }, seconds: 0, status: 'done', worktree_changed: true, unmeasured: {},
+    assert.deepEqual(Object.fromEntries(['agent', 'model', 'effort', 'tool_calls', 'stop_reason', 'usage', 'cost', 'seconds', 'status', 'worktree_changed', 'unmeasured'].map((key) => [key, builder[key]])), {
+      agent: 'pi', model: 'local/model', effort: 'high', tool_calls: 3, stop_reason: 'end_turn', usage: { inputTokens: 12 }, cost: null, seconds: 0, status: 'done', worktree_changed: true, unmeasured: { cost: 'not-reported' },
     })
     for (const [row, reason] of [[failed, 'turn-failed'], [planner, 'not-reported'], [reviewer, 'not-reported']]) {
       for (const field of ['agent', 'model', 'effort', 'tool_calls', 'stop_reason', 'usage']) {
@@ -976,6 +976,26 @@ test('an unseated, refusing or insufficient lead stops without recursion', async
 
 const redRun = (code = 1, reason = 'exit-nonzero') => ({ ...green(), status: 'red', code, reason })
 const timeoutRun = () => ({ ...green(), status: 'unmeasured', code: null, reason: 'timeout', timedOut: true })
+
+test('a timed-out fast check is reported in Verification and runs only once on the same tree', async () => {
+  const configuredCommand = 'verify quick', first = 'a'.repeat(40), second = 'b'.repeat(40)
+  for (const changed of [false, true]) {
+    const f = fakes({ review: 1, spec: { fastChecks: [configuredCommand] } })
+    f.deps.measureWorktreeTree = () => changed && builderTurns(f).length > 1 ? second : first
+    let invocations = 0
+    const run = f.deps.run
+    f.deps.run = (input) => input.command === 'verify' ? (++invocations === 1 ? timeoutRun() : green()) : run(input)
+    assert.equal((await f.go()).status, 'done')
+    assert.equal(builderTurns(f).length, 2)
+    assert.equal(invocations, changed ? 2 : 1)
+    assert.deepEqual(f.rows.filter((row) => row.check === 'fast-check').map(({ command, tree, result }) => [command, tree, result.reason]), [
+      [configuredCommand, first, 'timeout'], ...(changed ? [[configuredCommand, second, null]] : []),
+    ])
+    const verification = f.seen.publish.body.split('## Verification\n')[1].split('\n## ')[0]
+    assert.deepEqual(verification.split('\n').filter((line) => line.includes(configuredCommand)), changed ? [] : [`- Fast check: unmeasured (timeout), ${configuredCommand}`])
+  }
+})
+
 // A suite seam that answers from a sequence and counts every invocation; an exhausted sequence throws.
 function sequenced(sequence, options = {}) {
   const inputs = []

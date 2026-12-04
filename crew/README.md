@@ -41,7 +41,8 @@ not require a PR.
 
 After the first builder turn, the report lists each repeat and its journaled
 trigger: `suite-red`, `fast-check-red` (a measured red fast check),
-`proof-unproven`, `rebase-conflict`, `review-changes`, `finish-triage`, `replan`
+`proof-unproven`, `rebase-conflict`, `review-changes`, `finish-triage`, `replan`,
+`ci-red`, `builder-continue`, `lead-bound-refund`, `lead-bounce`, `finish-return`
 or `unclassified` when the journal does not establish one.
 Totals show minimal lanes out of lanes with a PR, repeats by trigger out of
 all builder turns, red suites out of suite runs, red CI checks out of all CI
@@ -255,7 +256,7 @@ Optional `fastChecks` in `.crew/project.json` lists nonblank, NUL-free commands 
 
 After a builder turn passes the worktree path and symlink check, and after the first-round base refresh, the loop runs the commands in order before proof, even on lanes that require no proof tests. It splits each command on whitespace without a shell and runs it in the lane worktree without the suite lock. The default deadline is 120 seconds per command. Set `fastChecksTimeoutMs` to a safe integer from 1 to `2**31-1` to override it in milliseconds. Publishing-only checks skip fast checks except on lock-file rechecks, which run them after proof. A lock-file recheck runs fast checks on the clean, committed rebased head, so a command that scopes itself to the change must run everything on a clean tree. Unchanged-tree proof re-runs do not repeat fast checks.
 
-Each attempt writes a `check` journal row with `check: 'fast-check'`, the configured `command`, `result.status`, `result.reason` and elapsed `seconds`. After a builder turn, if all commands are green, the loop continues to proof. The first nonzero exit returns to the builder with one must-fix item naming the command and carrying bounded output, under the same round rules as a red proof. No remaining command, proof, review or suite runs on that tree. A timeout or a command that cannot be measured skips any remaining commands and continues to proof without a must-fix item. Fast checks do not replace the lane suite or required CI checks. See [ADR-054 §1](../docs/adr/adr-054-each-tier-runs-its-own-loop.md#1-the-rule) for the measurements behind the stage.
+Each attempt writes a `check` journal row with `check: 'fast-check'`, the configured `command`, input `tree` (null if unmeasured), `result.status`, `result.reason` and elapsed `seconds`. After a builder turn, if all commands are green, the loop continues to proof. The first nonzero exit returns to the builder with one must-fix item naming the command and carrying bounded output, under the same round rules as a red proof. No remaining command, proof, review or suite runs on that tree. A timeout or a command that cannot be measured skips any remaining commands and continues to proof without a must-fix item. If a command's latest attempt timed out on the same measured tree, the loop reuses that result without running the command or writing another check row. A changed or unknown tree requires a new attempt. Verification in the PR body or finish report lists `Fast check: unmeasured (timeout), <command>` for each command whose latest measurement was a timeout. Ordinary CI repair pushes do not edit the PR body. Fast checks do not replace the lane suite or required CI checks. See [ADR-054 §1](../docs/adr/adr-054-each-tier-runs-its-own-loop.md#1-the-rule) for the measurements behind the stage.
 
 `DEFAULT_ROUNDS` in `crew/loop.mjs` bounds seat rounds. When the reviewer's last round returns `changes-needed` or a red suite, `reservePending` and `reserveSpent` grant a reserve re-review after repair; once spent, the loop stops at `round-bound` before another builder turn. `MAX_ENVELOPE_REPAIRS` in `crew/loop.mjs` permits one envelope repair turn.
 
@@ -483,6 +484,10 @@ ending, add a row with each reader's expected result in
   `usage`, `worktree_changed` and `unmeasured`; each null field has one reason
   in `unmeasured`: `not-reported`, `turn-failed`, `usage-unavailable`,
   `no-return`, `clock-unmeasured`, `not-repo-seat` or `worktree-unmeasured`.
+  Pi records `cost: null` with `not-reported` in `unmeasured.cost` on the
+  journal row and `cost_reason` on the session's turn record. A prompt refusal's
+  `envelope.turnError.message` carries the provider text when available, or the
+  protocol fallback, capped at 1,024 Unicode code points.
   `tool_calls` counts the distinct `toolCallId`s of the `tool_call` updates relayed into the turn's session file (`crew/lean.mjs`); it is null when a session-file write failed.
   An interrupted or refused prompt with running measurements but no final usage
   also carries `usage_partial`: `{ kind: 'tokens', ...reportedTokenFields }`
@@ -492,8 +497,12 @@ ending, add a row with each reader's expected result in
   earlier ones; context size is not token spend. `usage` stays null with its
   existing unmeasured reason. Normal completion and turns with no running
   measurement omit `usage_partial`; unknown is not zero. Snapshots do not carry
-  into another prompt or attempt. `crew show` and visualizer token totals still
-  read only `usage`, never `usage_partial`.
+  into another prompt or attempt. `crew show` reports final seat usage and
+  attributable scout usage separately, never `usage_partial`. Scout journal
+  rows can name the parent recording, and older rows count only when the
+  recording can be identified. Unmeasured usage or incomplete attribution is
+  marked in the readout. Pi turns show `cost unmeasured`, including older turns
+  without a cost field. `crew show --json` leaves the recorded bytes untouched.
   Suite and proof `check` rows record elapsed `seconds` around the runner, excluding
   output-file writes. Unknown timing is `seconds: null` with
   `secondsReason: 'clock-unmeasured'`. Non-green checks save captured output as

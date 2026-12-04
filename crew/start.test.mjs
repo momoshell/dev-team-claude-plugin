@@ -1044,12 +1044,12 @@ test('lean journals partial usage from interrupted and refused seats separately 
     { kind: 'context', used: 25474, cost: { amount: 0.114063, currency: 'USD' } },
   ]) {
     for (const mode of ['acp-seat-deadline', 'acp-seat-closed', 'refusal']) {
-      const rows = []
+      const rows = [], provider = `Provider refused: ${'🪑'.repeat(1024)} tail marker`
       let attempts = 0
       const f = leanFixture({ loopDeps: { journal: async (row) => rows.push(row) }, acp: async () => {
         if (attempts++ > 0) throw new Error('next attempt has no measurements')
         if (mode !== 'refusal') throw Object.assign(new Error(mode), { reason: mode, usage_partial })
-        return { stopReason: null, usage: null, usage_partial, refusal: { code: 1, message: 'refused', errorKind: null } }
+        return { stopReason: null, usage: null, usage_partial, refusal: { code: 1, message: 'generic refusal', errorKind: null, errorMessage: provider } }
       } })
       await f.go()
       const turns = rows.filter((row) => row.event === 'seat-turn')
@@ -1059,6 +1059,10 @@ test('lean journals partial usage from interrupted and refused seats separately 
       assert.equal(turns[0].unmeasured.usage, 'turn-failed', mode)
       for (const turn of turns.slice(1)) assert.equal(Object.hasOwn(turn, 'usage_partial'), false, mode)
       if (mode === 'refusal') {
+        const { turnError } = rows.find((row) => row.event === 'envelope' && row.id === turns[0].id)
+        assert.equal(turnError.message.slice(0, 17), 'Provider refused:')
+        assert.equal([...turnError.message].length, 1024)
+        assert.ok(turnError.message.endsWith('🪑'))
         const recorded = readFileSync(f.requests[0].sessionFile, 'utf8').trim().split('\n').map((line) => JSON.parse(line)).find((row) => row.type === 'turn')
         assert.deepEqual(recorded.usage_partial, usage_partial)
         assert.equal(recorded.usage, null)

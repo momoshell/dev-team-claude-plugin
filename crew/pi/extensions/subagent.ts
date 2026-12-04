@@ -487,10 +487,11 @@ export function reserveSpawn({ taskDir, env, writeFile, budget = SUBAGENT_SPAWN_
 }
 
 // A bare presence key is how every other journal row discriminates itself.
-function usageRow({ at, role, agent, spawnId, model, usage, outcome }: any): any {
+function usageRow({ at, role, parentRecording, agent, spawnId, model, usage, outcome }: any): any {
   return {
     at,
-    subagent_usage: { spawn_id: spawnId, parent_role: role, agent, model: model ?? null, outcome },
+    subagent_usage: { spawn_id: spawnId, parent_role: role, agent, model: model ?? null, outcome,
+      ...(parentRecording ? { parent_recording: parentRecording } : {}) },
     role,
     usage: usage ?? null,
   }
@@ -864,7 +865,7 @@ export function createAgentTool(deps: any = {}) {
         try {
           if (taskDir && outcome) {
             appendFile(journalPathOf(taskDir), `${JSON.stringify(usageRow({
-              at: now(), role, agent: agentName, spawnId, model, usage, outcome,
+              at: now(), role, parentRecording: env.CREW_PARENT_RECORDING, agent: agentName, spawnId, model, usage, outcome,
             }))}\n`)
           }
         } catch { /* nothing to do */ }

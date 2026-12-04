@@ -72,12 +72,68 @@ function renderAcp(events) {
   return parts.map(({ heading, text }) => `${heading}\n${text}`)
 }
 
-function renderSession({ rel, raw }) {
-  const lines = raw.split('\n').flatMap((line, index) => (line.trim() === '' ? [] : [[index + 1, line]]))
-  const events = lines.map(([number, line]) => {
-    try { return JSON.parse(line) } catch (error) { throw new ShowRefusal(`${rel} line ${number} is not a complete JSON record (${error.message})`) }
+function sessionEvents({ rel, raw }) {
+  return raw.split('\n').flatMap((line, index) => {
+    if (!line.trim()) return []
+    try { return [JSON.parse(line)] } catch (error) { throw new ShowRefusal(`${rel} line ${index + 1} is not a complete JSON record (${error.message})`) }
   })
-  return `=== ${rel} ===\n${(events.length ? renderAcp(events) : ['no recorded events']).join('\n\n')}\n`
+}
+
+const TOKEN_LABELS = ['input', 'output', 'cache read', 'cache write']
+const SEAT_TOKENS = ['inputTokens', 'outputTokens', 'cachedReadTokens', 'cachedWriteTokens']
+const SCOUT_TOKENS = ['billed_input_tokens', 'billed_output_tokens', 'billed_cache_read_tokens', 'billed_cache_write_tokens']
+const measuredToken = (value) => Number.isFinite(value) && value >= 0
+const tokenText = (counts) => TOKEN_LABELS.map((label, i) => `${label} ${measuredToken(counts[i]) ? counts[i] : 'unmeasured'}`).join(', ')
+const stamp = (at) => typeof at === 'string' ? Date.parse(at) : at
+
+function turnMeasurements(sessions, rows, lane, role, agent) {
+  const laneRows = rows.filter((row) => row.lane === undefined || row.lane === lane)
+  const turns = laneRows.filter((row) => row.event === 'seat-turn' && row.role === role)
+  const attempts = sessions.map((session) => {
+    const { id, events } = session
+    const matching = turns.filter((row) => row.id === id)
+    const journal = matching.length === 1 && sessions.filter((file) => file.id === id).length === 1 ? matching[0] : null
+    const turn = events.findLast((event) => event?.type === 'turn')
+    const updates = events.filter((event) => event?.update)
+    const times = updates.map((event) => stamp(event.at)).filter(Number.isFinite)
+    return {
+      ...session, journal, turn, scouts: [], agent: journal?.agent ?? agent,
+      first: times[0], last: times.at(-1),
+      spawnIds: new Set(updates.map((event) => event.update.rawOutput?.details?.spawn_id).filter(nonEmpty)),
+      callIds: new Set(updates.map((event) => event.update.toolCallId).filter(nonEmpty)),
+    }
+  })
+  let unattributed = false
+  for (const row of laneRows) {
+    const scout = row.subagent_usage
+    if (scout?.parent_role !== role || (row.role !== undefined && row.role !== role)) continue
+    let matches
+    if (Object.hasOwn(scout, 'parent_recording')) {
+      // A journal identifier can match a listed file, never cause a path to be read.
+      matches = attempts.filter((attempt) => attempt.file === scout.parent_recording)
+    } else {
+      matches = attempts.filter((attempt) => attempt.spawnIds.has(scout.spawn_id) || (attempt.agent === 'claude' && attempt.callIds.has(scout.spawn_id)))
+      if (!matches.length) {
+        const at = stamp(row.at)
+        // Bracket the spend with frames from the same session. Split reviewers can
+        // overlap, so a sibling with no bounding frames is not evidence of absence.
+        if (Number.isFinite(at)) matches = attempts.filter((attempt) => attempt.first < at && at < attempt.last
+          && (role !== 'reviewer' || attempts.every((peer) => peer.id === attempt.id || stamp(peer.journal?.at) < at)))
+      }
+    }
+    if (matches.length === 1) matches[0].scouts.push(row.usage)
+    else unattributed = true
+  }
+  return new Map(attempts.map(({ rel, turn, journal, agent, scouts }) => {
+    if (agent !== 'pi' && !turn && !journal && !scouts.length && !unattributed) return [rel, '']
+    const usage = turn ? turn.usage : journal?.usage
+    const counts = SEAT_TOKENS.map((key) => usage?.[key])
+    const measured = scouts.filter((usage) => SCOUT_TOKENS.every((key) => measuredToken(usage?.[key])))
+    const scoutCounts = SCOUT_TOKENS.map((key) => measured.reduce((sum, usage) => sum + usage[key], 0))
+    const coverage = scouts.length ? `${measured.length} of ${scouts.length} scouts measured` : 'no attributable scout usage recorded'
+    return [rel, `Seat tokens: ${counts.some(measuredToken) ? tokenText(counts) : 'unmeasured'}${agent === 'pi' || turn?.cost_reason === 'not-reported' ? '; cost unmeasured' : ''}`
+      + `\nScout tokens: ${measured.length ? tokenText(scoutCounts) : 'unmeasured'} (${coverage}${unattributed ? '; attribution incomplete' : ''})`]
+  }))
 }
 
 export function showLane({ lane, role, json = false, deps = {} }) {
@@ -94,7 +150,7 @@ export function showLane({ lane, role, json = false, deps = {} }) {
     }
   }
   const stat = (path) => attempt(path, d.statSync)
-  // shortcut: whole-session buffering; stream incrementally if recordings outgrow CLI memory
+  // shortcut: whole-session buffering, including listing for usage; stream frames if recordings outgrow CLI memory
   const text = (path) => attempt(path, (file) => d.readFileSync(file, 'utf8'))
 
   const laneDir = join(d.crewRoot, `dt-${lane}`)
@@ -142,12 +198,12 @@ export function showLane({ lane, role, json = false, deps = {} }) {
 
   const sessionsOf = (name, transport) => {
     if (transport === 'lean-acp') {
-      const turn = new RegExp(`^[A-Za-z0-9._-]+\\.${name}\\.([0-9]+)(\\.repair)?(\\.rerun)?(?:\\.retry-([1-9][0-9]*))?\\.jsonl$`)
+      const turn = new RegExp(`^([A-Za-z0-9._-]+\\.${name}\\.([0-9]+))(\\.repair)?(\\.rerun)?(?:\\.retry-([1-9][0-9]*))?\\.jsonl$`)
       const turns = (attempt(join(crewDir, 'task', 'lean', name), d.readdirSync) ?? []).flatMap((file) => {
         const match = file.match(turn)
-        return match ? [[Number(match[1]), (match[2] ? 2 : 0) + (match[3] ? 1 : 0), Number(match[4] ?? 0), file]] : []
+        return match ? [[Number(match[2]), (match[3] ? 2 : 0) + (match[4] ? 1 : 0), Number(match[5] ?? 0), file, match[1]]] : []
       }).sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2] || (a[3] < b[3] ? -1 : a[3] > b[3] ? 1 : 0))
-      return { files: turns.map(([, , , file]) => ({ rel: `task/lean/${name}/${file}`, prompt: undefined })), reason: 'no session file recorded' }
+      return { files: turns.map(([, , , file, id]) => ({ file, id, rel: `task/lean/${name}/${file}` })), reason: 'no session file recorded' }
     }
     return { files: [], reason: `no session file: transport ${transport} records none this reads` }
   }
@@ -184,11 +240,22 @@ export function showLane({ lane, role, json = false, deps = {} }) {
     return heading + checkpoint + seats.map(([name]) => {
       const { agent, model, transport } = seatOf(name)
       const { files, reason } = sessionsOf(name, transport)
-      return `${name}  ${agent}  ${model}  ${transport}\n${files.length ? files.map((file) => `  ${file.rel}\n`).join('') : `  ${reason}\n`}`
+      const sessions = files.map((file) => {
+        const path = join(crewDir, file.rel)
+        let events = []
+        // A broken recording does not hide the rest of the inventory.
+        try { if (within(crewDir, path)) events = sessionEvents({ ...file, raw: text(path) ?? '' }) } catch {}
+        return { ...file, events }
+      })
+      const measurements = turnMeasurements(sessions, rows, lane, name, agent)
+      return `${name}  ${agent}  ${model}  ${transport}\n${files.length ? files.map(({ rel }) => {
+        const usage = measurements.get(rel)
+        return `  ${rel}\n${usage ? usage.replace(/^/gm, '    ') + '\n' : ''}`
+      }).join('') : `  ${reason}\n`}`
     }).join('')
   }
 
-  const { transport } = seatOf(role)
+  const { agent, transport } = seatOf(role)
   const { files, reason } = sessionsOf(role, transport)
   if (files.length === 0) throw new ShowRefusal(`lane ${lane} role ${role} has no session: ${reason}`)
   const streams = files.map((file) => {
@@ -198,7 +265,12 @@ export function showLane({ lane, role, json = false, deps = {} }) {
   })
   if (streams.every((session) => session.raw.trim() === '')) throw new ShowRefusal(`lane ${lane} role ${role} recorded no events: ${streams.map((session) => session.rel).join(', ')} is empty`)
   if (json) return streams.map((session) => session.raw).join('')
-  return streams.map((session) => renderSession(session)).join('\n')
+  const sessions = streams.map((session) => ({ ...session, events: sessionEvents(session) }))
+  const measurements = turnMeasurements(sessions, rows, lane, role, agent)
+  return sessions.map(({ rel, events }) => {
+    const usage = measurements.get(rel)
+    return `=== ${rel} ===\n${usage ? `${usage}\n\n` : ''}${(events.length ? renderAcp(events) : ['no recorded events']).join('\n\n')}\n`
+  }).join('\n')
 }
 
 export function main(argv = process.argv.slice(2), deps = {}) {

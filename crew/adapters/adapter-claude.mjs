@@ -119,7 +119,8 @@ export function scoutHookDecision(payload, { env = process.env, writeFile = writ
     if (env.CREW_TASK_DIR) {
       const { model } = JSON.parse(fsReadFileSync(SCOUT_DEFINITION, 'utf8'))
       appendFile(journalPathOf(env.CREW_TASK_DIR), `${JSON.stringify({
-        at: Date.now(), subagent_usage: { spawn_id: value?.tool_use_id ?? randomUUID(), parent_role: env.CREW_ROLE, agent: 'scout', model, outcome },
+        at: Date.now(), subagent_usage: { spawn_id: value?.tool_use_id ?? randomUUID(), parent_role: env.CREW_ROLE, agent: 'scout', model, outcome,
+          ...(env.CREW_PARENT_RECORDING ? { parent_recording: env.CREW_PARENT_RECORDING } : {}) },
         role: env.CREW_ROLE, usage: null, usage_reason: outcome === 'ok' ? 'sdk-reports-no-subagent-usage' : 'not-spawned',
       })}\n`)
     }

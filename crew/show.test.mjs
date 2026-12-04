@@ -9,7 +9,7 @@ import { main, showLane } from './show.mjs'
 import { scratchDir } from '../test/helpers.mjs'
 
 const SHOW = fileURLToPath(new URL('./show.mjs', import.meta.url))
-const frame = (update) => `${JSON.stringify({ sessionId: 's', update })}\n`
+const frame = (update, at) => `${JSON.stringify({ sessionId: 's', update, at })}\n`
 const chunk = (sessionUpdate, text) => frame({ sessionUpdate, content: { type: 'text', text } })
 const RAW = chunk('agent_message_chunk', 'hello')
 const MEMBERS = {
@@ -165,9 +165,9 @@ test('CS6 listing, text and --json reads of live and archived lanes leave the cr
 
 const LEAN = { builder: { agent: 'pi', model: 'test/model', transport: 'lean-acp' }, reviewer: { agent: 'claude', model: 'claude-opus-5', transport: 'lean-acp' } }
 
-function leanLane(crewRoot, name, turns, { suffix = '' } = {}) {
+function leanLane(crewRoot, name, turns, { suffix = '', members = LEAN } = {}) {
   const dir = join(crewRoot, `dt-${name}`, `${name}${suffix}`)
-  put(join(dir, 'crew.json'), JSON.stringify({ members: LEAN }))
+  put(join(dir, 'crew.json'), JSON.stringify({ members }))
   for (const [role, turn, raw] of turns) put(join(dir, 'task', 'lean', role, `${name}.${role}.${turn}.jsonl`), raw)
   return dir
 }
@@ -176,26 +176,46 @@ function leanLane(crewRoot, name, turns, { suffix = '' } = {}) {
 test('WL7 lean ACP turns list and render per role in numeric order, chunks joined, --json bytes untouched', () => {
   const { crewRoot } = fixture()
   const prompt = (text) => `${JSON.stringify({ type: 'prompt', text })}\n`
-  const second = prompt('PROMPT-TEN') + chunk('agent_message_chunk', 'ten ') + chunk('agent_message_chunk', 'done')
+  const done = (inputTokens, cost = {}) => `${JSON.stringify({ type: 'turn', usage: { inputTokens, outputTokens: 2, cachedReadTokens: 0, cachedWriteTokens: 3 }, ...cost })}\n`
+  const second = prompt('PROMPT-TEN') + frame({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ten ' } }, 11)
+    + frame({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done' } }, 30) + done(20, { cost: null, cost_reason: 'not-reported' })
   const first = prompt('PROMPT-TWO') + chunk('agent_thought_chunk', 'hm') + chunk('agent_thought_chunk', 'mm') + chunk('agent_message_chunk', 'two')
-    + frame({ sessionUpdate: 'tool_call', toolCallId: 'tc1', title: 'Read file', rawInput: { path: 'a.mjs' } })
-    + frame({ sessionUpdate: 'tool_call_update', toolCallId: 'tc1', status: 'completed', content: [{ type: 'text', text: 'ok' }] })
-    + frame({ sessionUpdate: 'usage_update', used: 3 })
-    + chunk('user_message_chunk', 'echo')
-  leanLane(crewRoot, 'lean1', [['builder', 10, second], ['builder', 2, first], ['reviewer', 1, prompt('REVIEW')]])
+    + frame({ sessionUpdate: 'tool_call', toolCallId: 'tc1', title: 'Read file', rawInput: { path: 'a.mjs' } }, 10)
+    + frame({ sessionUpdate: 'tool_call_update', toolCallId: 'tc1', status: 'completed', content: [{ type: 'text', text: 'ok' }] }, 20)
+    + frame({ sessionUpdate: 'tool_call_update', toolCallId: 'tc2', status: 'completed', rawOutput: { details: { spawn_id: 'legacy' } } }, 21)
+    + frame({ sessionUpdate: 'usage_update', used: 3 }, 25)
+    + chunk('user_message_chunk', 'echo') + done(10)
+  const dir = leanLane(crewRoot, 'lean1', [['reviewer', 10, second], ['reviewer', 2, first], ['builder', 1, prompt('BUILD')]],
+    { members: { reviewer: LEAN.builder, builder: LEAN.reviewer } })
+  const scout = (spawn_id, input, parent_recording) => ({
+    at: 15, role: 'reviewer', subagent_usage: { spawn_id, parent_role: 'reviewer', parent_recording },
+    usage: input === null ? null : { billed_input_tokens: input, billed_output_tokens: 5, billed_cache_read_tokens: 6, billed_cache_write_tokens: 7 },
+  })
+  put(join(dir, 'task/journal.jsonl'), [scout('legacy', 4), scout('no-frame', 19, 'lean1.reviewer.10.jsonl'),
+    scout('null-usage', null, 'lean1.reviewer.10.jsonl'), scout('ambiguous', 100)].map((row) => JSON.stringify(row)).join('\n') + '\n')
   // Files that are not this role's turns are ignored.
-  put(join(crewRoot, 'dt-lean1', 'lean1', 'task', 'lean', 'builder', 'lean1.reviewer.3.jsonl'), 'ignored')
-  put(join(crewRoot, 'dt-lean1', 'lean1', 'task', 'lean', 'builder', 'notes.txt'), 'ignored')
+  put(join(dir, 'task/lean/reviewer/lean1.builder.3.jsonl'), 'ignored')
+  put(join(dir, 'task/lean/reviewer/notes.txt'), 'ignored')
   const before = fingerprint(crewRoot)
+  const firstUsage = [
+    'Seat tokens: input 10, output 2, cache read 0, cache write 3; cost unmeasured',
+    'Scout tokens: input 4, output 5, cache read 6, cache write 7 (1 of 1 scouts measured; attribution incomplete)',
+  ]
+  const secondUsage = [
+    'Seat tokens: input 20, output 2, cache read 0, cache write 3; cost unmeasured',
+    'Scout tokens: input 19, output 5, cache read 6, cache write 7 (1 of 2 scouts measured; attribution incomplete)',
+  ]
   assert.equal(showLane({ lane: 'lean1', deps: { crewRoot } }), [
-    'builder  pi  test/model  lean-acp',
-    '  task/lean/builder/lean1.builder.2.jsonl',
-    '  task/lean/builder/lean1.builder.10.jsonl',
-    'reviewer  claude  claude-opus-5  lean-acp',
-    '  task/lean/reviewer/lean1.reviewer.1.jsonl',
+    'reviewer  pi  test/model  lean-acp',
+    '  task/lean/reviewer/lean1.reviewer.2.jsonl', ...firstUsage.map((line) => `    ${line}`),
+    '  task/lean/reviewer/lean1.reviewer.10.jsonl', ...secondUsage.map((line) => `    ${line}`),
+    'builder  claude  claude-opus-5  lean-acp',
+    '  task/lean/builder/lean1.builder.1.jsonl',
     '',
   ].join('\n'))
-  const text = showLane({ lane: 'lean1', role: 'builder', deps: { crewRoot } })
+  const text = showLane({ lane: 'lean1', role: 'reviewer', deps: { crewRoot } })
+  assert.ok(text.includes(`=== task/lean/reviewer/lean1.reviewer.2.jsonl ===\n${firstUsage.join('\n')}\n`))
+  assert.ok(text.includes(`=== task/lean/reviewer/lean1.reviewer.10.jsonl ===\n${secondUsage.join('\n')}\n`))
   assert.ok(text.indexOf('PROMPT-TWO') < text.indexOf('PROMPT-TEN'))
   assert.match(text, /THINKING\nhmmm\n\nASSISTANT\ntwo/)
   assert.match(text, /ASSISTANT\nten done/)
@@ -203,7 +223,7 @@ test('WL7 lean ACP turns list and render per role in numeric order, chunks joine
   assert.match(text, /TOOL UPDATE tc1 completed/)
   assert.match(text, /EVENT\n\{[^]*"usage_update"[^]*\}/)
   assert.match(text, /USER\necho/)
-  assert.equal(showLane({ lane: 'lean1', role: 'builder', json: true, deps: { crewRoot } }), first + second)
+  assert.equal(showLane({ lane: 'lean1', role: 'reviewer', json: true, deps: { crewRoot } }), first + second)
   assert.equal(fingerprint(crewRoot), before)
 })
 
@@ -217,7 +237,8 @@ test('WL7 lean ACP repair, rerun and retry session files list and render in the 
   const rels = turns.map((turn) => `task/lean/builder/lean6.builder.${turn}.jsonl`)
   assert.equal(showLane({ lane: 'lean6', deps: { crewRoot } }), [
     'builder  pi  test/model  lean-acp',
-    ...rels.map((rel) => `  ${rel}`),
+    ...rels.flatMap((rel) => [`  ${rel}`, '    Seat tokens: unmeasured; cost unmeasured',
+      '    Scout tokens: unmeasured (no attributable scout usage recorded)']),
     'reviewer  claude  claude-opus-5  lean-acp',
     '  no session file recorded',
     '',

@@ -205,7 +205,8 @@ export async function runLean(spec, deps = {}) {
   const runSeat = async (request, { emit }) => {
     const { definition, source, charters, memory } = definitionFor(request, request.tier ?? spec.tier, d, spec.roster?.snapshot ?? spec.roster?.overrides)
     const { role, id } = request
-    let recording = { definition }
+    const cost = definition.agent === 'pi' ? { cost: null, cost_reason: 'not-reported' } : {}
+    let recording = { definition, ...cost }
     const credit = {}
     try {
     let sectionText = ''
@@ -266,7 +267,7 @@ export async function runLean(spec, deps = {}) {
         })
         if (recordError) throw recordError
         // The runtime writes the one turn row of every turn, accepted or not.
-        guardedAppend(sessionFile, `${JSON.stringify({ type: 'turn', stopReason: turn?.stopReason ?? null, usage: turn?.usage ?? null, refusal: turn?.refusal ?? null, ...(!turn?.usage && turn?.usage_partial ? { usage_partial: turn.usage_partial } : {}), ...(typeof turn?.usage_reason === 'string' ? { usage_reason: turn.usage_reason } : {}), ...addSleepCredit({}, turn) })}\n`, 'utf8')
+        guardedAppend(sessionFile, `${JSON.stringify({ type: 'turn', stopReason: turn?.stopReason ?? null, usage: turn?.usage ?? null, refusal: turn?.refusal ?? null, ...(!turn?.usage && turn?.usage_partial ? { usage_partial: turn.usage_partial } : {}), ...(typeof turn?.usage_reason === 'string' ? { usage_reason: turn.usage_reason } : {}), ...cost, ...addSleepCredit({}, turn) })}\n`, 'utf8')
       } catch (error) {
         failed = true
         if (error?.method === 'session/new' && acpProviderFailureKind(error.errorKind, error.errorMessage) === 'authentication_failed') {
@@ -288,7 +289,7 @@ export async function runLean(spec, deps = {}) {
           if (update?.sessionUpdate === 'tool_call' && typeof update.toolCallId === 'string') toolIds.add(update.toolCallId)
         } catch { /* skip malformed session lines */ }
       }
-      recording = { definition, stopReason: turn?.stopReason ?? null, usage: turn?.usage ?? null, ...(!turn?.usage && (turnError?.usage_partial ?? turn?.usage_partial) ? { usage_partial: turnError?.usage_partial ?? turn.usage_partial } : {}), ...(typeof turn?.usage_reason === 'string' ? { usage_reason: turn.usage_reason } : {}), toolCalls: recordError ? null : toolIds.size, ...credit }
+      recording = { definition, stopReason: turn?.stopReason ?? null, usage: turn?.usage ?? null, ...(!turn?.usage && (turnError?.usage_partial ?? turn?.usage_partial) ? { usage_partial: turnError?.usage_partial ?? turn.usage_partial } : {}), ...(typeof turn?.usage_reason === 'string' ? { usage_reason: turn.usage_reason } : {}), toolCalls: recordError ? null : toolIds.size, ...cost, ...credit }
       if (checkRecords) {
         const after = fingerprint()
         if (typeof after !== 'string') throw violation('acp-seat-record-unmeasured')
@@ -297,7 +298,9 @@ export async function runLean(spec, deps = {}) {
       if ((checkRecords || sessionFiles.size > 1) && !intact) throw violation('acp-seat-wrote-record')
       if (failed) throw turnError
       if (turn?.refusal || !turn?.stopReason) {
-        const failure = Object.assign(new Error(turn?.refusal?.message ?? 'ACP seat turn returned no stop reason'), { code: turn?.refusal?.code ?? null, errorKind: turn?.refusal?.errorKind ?? null })
+        const provider = turn?.refusal?.errorMessage
+        const message = typeof provider === 'string' && provider.trim() ? provider : turn?.refusal?.message ?? 'ACP seat turn returned no stop reason'
+        const failure = Object.assign(new Error(String(message).match(/^[\s\S]{0,1024}/u)[0]), { code: turn?.refusal?.code ?? null, errorKind: turn?.refusal?.errorKind ?? null })
         if (!turn?.refusal) throw failure
         const kind = acpProviderFailureKind(turn?.refusal?.errorKind, turn?.refusal?.errorMessage)
         if (kind !== null) failure.providerKind = kind
@@ -312,7 +315,7 @@ export async function runLean(spec, deps = {}) {
         // The refused attempt's envelope was never earned: the replacement must write its own or leave none.
         if (request.returnPath) d.rmSync(request.returnPath, { force: true })
         attempts += 1
-        recording = { definition, ...credit }
+        recording = { definition, ...cost, ...credit }
         continue
       }
       return recording

@@ -5,7 +5,7 @@ import { createLeanSource } from './lean-source.mjs'
 import { TIERS } from './protocols.mjs'
 
 const REPAIR = Object.freeze({ 'suite-repair': 'suite-red', 'ci-repair': 'ci-red', conflict: 'rebase-conflict' })
-const TRIGGERS = Object.freeze([...Object.values(REPAIR), 'fast-check-red', 'proof-unproven', 'review-changes', 'finish-triage', 'replan', 'unclassified'])
+const TRIGGERS = Object.freeze([...Object.values(REPAIR), 'fast-check-red', 'proof-unproven', 'review-changes', 'finish-triage', 'replan', 'builder-continue', 'lead-bound-refund', 'lead-bounce', 'finish-return', 'unclassified'])
 
 function isoTime(value) {
   const date = /^(\d{4}-\d{2}-\d{2})(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/.exec(value)?.[1]
@@ -45,21 +45,32 @@ function conflictPaths(rows) {
 function summarize(rows, spec) {
   const seat_turns = Object.create(null), finish_decisions = Object.create(null), repeat_builders = []
   let tier = TIERS.indexOf(spec.tier), suite_runs = 0, red_suites = 0, proof_runs = 0, has_pr = false
-  let ci_checks = 0, greenCI = 0, red_ci_checks = 0, repair = null
-  const buildReasons = new Map()
+  let ci_checks = 0, greenCI = 0, red_ci_checks = 0, repair = null, routing = null, returned = false
+  const buildReasons = new Map(), returns = new Set()
+  // A return decision can be appended after the child has already written its turn.
+  for (const [index, row] of rows.entries()) {
+    if (row.event === 'finish-decision' && row.choice === 'return') {
+      const { launchedAt } = row
+      returns.add(Number.isSafeInteger(launchedAt) && launchedAt >= 0 && launchedAt <= index ? launchedAt : index + 1)
+    }
+  }
   // Keep the latest evidence per source; a result can replace or withdraw it.
   const reason = (source, trigger) => {
     buildReasons.delete(source)
     if (trigger) buildReasons.set(source, trigger)
   }
-  for (const row of rows) {
+  for (const [index, row] of rows.entries()) {
+    if (returns.has(index)) returned = true
     const { event, stage, role, result } = row
     if (event === 'roster' || event === 'tier-raised') tier = Math.max(tier, TIERS.indexOf(event === 'roster' ? row.tier : row.to))
     if (event === 'pr') has_pr = true
     if (event === 'run-start' || event === 'pr' || event === 'finish-ready' || (event === 'verdict' && row.status === 'stopped')) {
-      repair = null
+      repair = routing = null
+      if (event !== 'run-start') returned = false
       buildReasons.clear()
     }
+    if (event === 'builder-continue' || event === 'lead-bound-refund') routing = event
+    if (event === 'lead-rulings' && Array.isArray(row.rulings) && row.rulings.some((ruling) => ruling?.id === 'lead-bounce')) routing ??= 'lead-bounce'
     if (event === 'stage-start') {
       if (Object.hasOwn(REPAIR, stage)) repair = stage
       if (stage === 'base-paths') reason(stage, 'finish-triage')
@@ -88,9 +99,10 @@ function summarize(rows, spec) {
       const turn = seat_turns[role] = (seat_turns[role] ?? 0) + 1
       if (role !== 'builder') continue
       // The stage chosen by the loop settles overlapping review and suite results.
-      const trigger = repair && repair === stage ? REPAIR[repair] : stage === 'build' ? [...buildReasons.values()].at(-1) : null
-      if (turn > 1) repeat_builders.push({ turn, trigger: trigger ?? 'unclassified' })
-      repair = null
+      const trigger = routing ?? (repair && repair === stage ? REPAIR[repair] : stage === 'build' ? [...buildReasons.values()].at(-1) : null)
+      if (turn > 1) repeat_builders.push({ turn, trigger: trigger ?? (returned ? 'finish-return' : 'unclassified') })
+      repair = routing = null
+      returned = false
       buildReasons.clear()
     }
   }

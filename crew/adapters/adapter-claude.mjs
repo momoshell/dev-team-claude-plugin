@@ -4,6 +4,7 @@ import { isAbsolute, join, basename, dirname } from 'node:path'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { journalPathOf } from '../pi/context-layout.mjs'
+import { resolveNodeBinary } from '../acp/resolve-binary.mjs'
 
 const require = createRequire(import.meta.url)
 let sharedFffSearchProgram
@@ -21,10 +22,10 @@ function hasFffGrant(grants = NO_GRANTS) {
   ))
 }
 
-function fffEnvironment(grants = NO_GRANTS) {
+function fffEnvironment(grants, nodeBin) {
   return {
     CREW_FFF: hasFffGrant(grants) ? '1' : '0',
-    CREW_FFF_NODE: hasFffGrant(grants) ? process.execPath : '',
+    CREW_FFF_NODE: hasFffGrant(grants) ? nodeBin : '',
     CREW_FFF_HOOK: hasFffGrant(grants) ? FFF_HOOK_PATH : '',
   }
 }
@@ -322,6 +323,7 @@ export function acpLaunch(spec = {}) {
     throw new Error(`adapter-claude.acpLaunch: claudeBin must be an ABSOLUTE frozen worker path, got ${JSON.stringify(claudeBin)}`)
   }
   const agents = claudeAgents(grants)
+  const nodeBin = spec.nodeBin ?? (agents || hasFffGrant(grants) ? resolveNodeBinary(process.execPath, { ...process.env, ...env }) : undefined)
   const hasSkills = (grants?.skills?.length ?? 0) > 0
   const hasMcpServers = (grants?.mcp_servers?.length ?? 0) > 0
   const mcpServers = {}
@@ -344,7 +346,7 @@ export function acpLaunch(spec = {}) {
   return {
     bin,
     args: [],
-    env: { ...env, CLAUDE_CODE_EXECUTABLE: claudeBin, CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1', CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1', ...fffEnvironment(grants), CREW_SCOUT: agents ? '1' : '0', ...(agents ? { CREW_SCOUT_NODE: process.execPath, CREW_SCOUT_HOOK: FFF_HOOK_PATH } : {}) },
+    env: { ...env, CLAUDE_CODE_EXECUTABLE: claudeBin, CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1', CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1', ...fffEnvironment(grants, nodeBin), CREW_SCOUT: agents ? '1' : '0', ...(agents ? { CREW_SCOUT_NODE: nodeBin, CREW_SCOUT_HOOK: FFF_HOOK_PATH } : {}) },
     mode: 'acceptEdits',
     sessionParams: {
       cwd,

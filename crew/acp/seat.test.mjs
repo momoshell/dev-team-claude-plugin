@@ -633,15 +633,56 @@ test('a cwd-relative skill path is accepted', async () => {
 })
 
 test('the Pi launch runs this checkout bridge with the full provider/id model and the frozen worker path', async () => {
-  await use('pi-turn', {}, (run) => {
+  const taskDir = scratchDir('acp-live-node-')
+  const execPath = join(taskDir, 'original-node')
+  const node = join(taskDir, 'node')
+  const journal = join(taskDir, 'journal.jsonl')
+  const deps = { execPath, env: { PATH: taskDir } }
+  for (const path of [execPath, node, join(taskDir, 'fff-mcp')]) writeFileSync(path, '', { mode: 0o755 })
+  writeFileSync(journal, '')
+  const bridge = resolve(ROOT, 'crew/pi/acp-bridge.mjs')
+  for (const interpreter of [execPath, node]) {
+    await use('pi-turn', { taskDir, deps }, (run) => {
+      assert.equal(run.error, undefined)
+      const [, args, spawnOptions] = run.launches[0]
+      const shell = args[1]
+      assert.ok(shell.includes(bridge))
+      assert.ok(shell.includes('--model') && shell.includes('openai-codex/gpt-6.1-sol'))
+      assert.ok(!shell.includes(' openai/gpt-6.1-sol'))
+      assert.ok(shell.includes('--thinking') && shell.includes('high'))
+      assert.equal(spawnOptions.env.CREW_PI_BIN, BIN)
+      assert.ok(shell.includes(`'${interpreter}' '${bridge}'`), `expected bridge interpreter ${interpreter}`)
+      assert.equal(run.result.stopReason, 'end_turn')
+      assert.deepEqual(run.rows.slice(1), run.expected)
+    })
+    if (interpreter === execPath) {
+      assert.equal(readFileSync(journal, 'utf8'), '')
+      rmSync(execPath)
+    }
+  }
+  const [{ at, ...diagnostic }, ...extraRows] = readFileSync(journal, 'utf8').trim().split('\n').map((line) => JSON.parse(line))
+  assert.equal(typeof at, 'number')
+  assert.deepEqual(diagnostic, { node_binary_substitution: { old_path: execPath, new_path: node } })
+  assert.deepEqual(extraRows, [])
+
+  await use('claude-turn', { deps, definition: { role: 'planner', writes: 'task-dir', extensions: ['fff', 'subagent'] } }, (run) => {
     assert.equal(run.error, undefined)
-    const [, args, spawnOptions] = run.launches[0]
-    const shell = args[1]
-    assert.ok(shell.includes(resolve(ROOT, 'crew/pi/acp-bridge.mjs')))
-    assert.ok(shell.includes('--model') && shell.includes('openai-codex/gpt-6.1-sol'))
-    assert.ok(!shell.includes(' openai/gpt-6.1-sol'))
-    assert.ok(shell.includes('--thinking') && shell.includes('high'))
-    assert.equal(spawnOptions.env.CREW_PI_BIN, BIN)
+    const env = run.launches[0][2].env
+    for (const key of ['CREW_READ_ONLY_NODE', 'CREW_FFF_NODE', 'CREW_SCOUT_NODE']) assert.equal(env[key], node, key)
+    assert.equal(env.CLAUDE_CODE_EXECUTABLE, BIN)
+  })
+  await use('pi-turn', { deps, agent: 'muse', model: 'meta/muse-spark-1.3', definition: { role: 'builder', extensions: ['subagent'] } }, (run) => {
+    assert.equal(run.error, undefined)
+    const server = sessionNew(run).params.mcpServers.find(({ name }) => name === 'crew-extras')
+    assert.equal(server.command, node)
+    assert.equal(server.env.find(({ name }) => name === 'CREW_PI_BINARY').value, BIN)
+  })
+  rmSync(node)
+  await use('pi-turn', { taskDir, deps }, (run) => {
+    assert.equal(run.error?.code, 'ACP_BINARY_MISSING')
+    assert.ok(run.error.message.includes(execPath))
+    assert.match(run.error.message, /"node".*PATH/)
+    assert.deepEqual(run.launches, [])
   })
 })
 

@@ -58,6 +58,7 @@ import { dirname, join } from 'node:path'
 // so the file stays free of third-party dependencies; the granting seat of this
 // extension is a pi seat by construction, so adapter-pi IS the granting seat's adapter.
 import { modelString } from '../../adapters/adapter-pi.mjs'
+import { resolveNodeBinary } from '../../acp/resolve-binary.mjs'
 import { journalPathOf, spawnCountPathOf } from '../context-layout.mjs'
 
 const AGENT_TOOL_NAME = 'agent'
@@ -327,9 +328,7 @@ export function childArgs({ def, task, promptFile, model, thinking }: any): stri
 // on: node reports a spawn failure as an `error` event followed by close(-2)
 // (evidence/spawn-error-ordering.out), so ENOENT is only distinguishable from a
 // child exiting 1 while the command is one the OS can either execute or fail on
-// for a knowable reason. process.execPath is always absolute; when neither tier
-// applies we REFUSE rather than guess PATH, and the absoluteness is checked
-// structurally rather than assumed.
+// for a knowable reason. Only a Node-hosted script may use PATH for its interpreter.
 export function resolvePiBinary(deps: any = {}): any {
   const argv = deps.argv || process.argv
   const execPath = deps.execPath || process.execPath
@@ -338,10 +337,15 @@ export function resolvePiBinary(deps: any = {}): any {
     ? { command, args }
     : { error: 'the pi executable could not be resolved to an absolute path' })
   const script = argv[1]
-  if (script && !String(script).startsWith('/$bunfs/root/') && exists(script)) {
-    return absolute(execPath, [String(script)])
-  }
   const base = String(execPath).split('/').pop() || ''
+  if (script && !String(script).startsWith('/$bunfs/root/') && exists(script)) {
+    const launch = absolute(execPath, [String(script)])
+    if (launch.error || base === 'bun' || process.versions.bun) return launch
+    try {
+      launch.command = resolveNodeBinary(execPath, deps.env ?? process.env, deps.taskDir ? journalPathOf(deps.taskDir) : null)
+    } catch (error) { return { error: error.message } }
+    return launch
+  }
   if (base && base !== 'node' && base !== 'bun') return absolute(execPath, [])
   return { error: 'the pi executable could not be resolved to an absolute path' }
 }
@@ -615,7 +619,7 @@ export function createAgentTool(deps: any = {}) {
       if (!cwd.startsWith('/') || !isDirectory(cwd)) {
         return refuseEarly(`refused: the session cwd is not an existing absolute directory, at ${cwd}`)
       }
-      const binary = resolvePiBinary(deps)
+      const binary = resolvePiBinary({ ...deps, env, taskDir })
       if (binary.error) return refuseEarly(`refused: ${binary.error}`)
 
       if (signal?.aborted) return refuseEarly('refused: the call was aborted')

@@ -123,8 +123,8 @@ async function drive(extension, {
   const deps = {
     env: seatEnv,
     spawn,
-    argv: ['/abs/node', '/abs/pi-cli.js'],
-    execPath: '/abs/node',
+    argv: [process.execPath, '/abs/pi-cli.js'],
+    execPath: process.execPath,
     existsSync: () => true,
     now,
     randomId: () => 's1',
@@ -163,12 +163,14 @@ async function driven(extension, options) {
 
 test('the module is zero-dep, erasable, and carries the vendored MIT notice', () => {
   const source = readFileSync(EXTENSION, 'utf8')
-  const imports = [...source.matchAll(/^import[\s\S]*?from\s+["']([^"']+)["']/gm)].map((match) => match[1]); const allNodeImports = imports.every((specifier) => specifier.startsWith('node:'))
+  const importsOf = (text) => [...text.matchAll(/^import[\s\S]*?from\s+["']([^"']+)["']/gm)].map((match) => match[1])
+  const imports = importsOf(source)
   assert.ok(imports.length > 0)
-  assert.ok(allNodeImports || imports.every((specifier) => specifier.startsWith('node:') || ['../../adapters/adapter-pi.mjs', '../context-layout.mjs'].includes(specifier)), imports.join(', '))
+  assert.ok(imports.every((specifier) => specifier.startsWith('node:') || ['../../adapters/adapter-pi.mjs', '../context-layout.mjs', '../../acp/resolve-binary.mjs'].includes(specifier)), imports.join(', '))
   const adapterSource = readFileSync(join(dirname(EXTENSION), '../../adapters/adapter-pi.mjs'), 'utf8')
-  const adapterImports = [...adapterSource.matchAll(/^import[\s\S]*?from\s+["']([^"']+)["']/gm)].map((match) => match[1])
-  assert.deepEqual(adapterImports.filter((specifier) => !specifier.startsWith('node:')), [])
+  assert.deepEqual(importsOf(adapterSource).filter((specifier) => !specifier.startsWith('node:')), ['../acp/resolve-binary.mjs'])
+  const resolverSource = readFileSync(join(dirname(EXTENSION), '../../acp/resolve-binary.mjs'), 'utf8')
+  assert.deepEqual(importsOf(resolverSource).filter((specifier) => !specifier.startsWith('node:')), [])
   assert.doesNotMatch(source, /^\s*enum\s/m)
   assert.doesNotMatch(source, /^\s*namespace\s/m)
   for (const phrase of [
@@ -328,8 +330,8 @@ test('the child is spawned under a deadline that escalates to SIGKILL', async ()
 })
 
 test('the child is spawned into a validated cwd from an absolutely resolved executable', async () => {
-  const tier1 = mod.resolvePiBinary({ argv: ['/abs/node', '/script.js'], execPath: '/abs/node', existsSync: () => true })
-  assert.deepEqual(tier1, { command: '/abs/node', args: ['/script.js'] })
+  const tier1 = mod.resolvePiBinary({ argv: [process.execPath, '/script.js'], execPath: process.execPath, existsSync: () => true })
+  assert.deepEqual(tier1, { command: process.execPath, args: ['/script.js'] })
   const compiled = mod.resolvePiBinary({ argv: ['/abs/pi', '/$bunfs/root/pi'], execPath: '/abs/pi', existsSync: () => true })
   assert.deepEqual(compiled, { command: '/abs/pi', args: [] })
   assert.ok(mod.resolvePiBinary({ argv: ['node', 'cli.js'], execPath: 'node', existsSync: () => false }).error)
@@ -341,7 +343,7 @@ test('the child is spawned into a validated cwd from an absolutely resolved exec
   }
   const valid = await driven(mod)
   assert.equal(valid.calls.length, 1)
-  assert.equal(valid.calls[0].command, '/abs/node')
+  assert.equal(valid.calls[0].command, process.execPath)
   assert.equal(valid.calls[0].options.cwd, valid.context.cwd)
   assert.equal(valid.calls[0].options.shell, false)
   assert.deepEqual(valid.calls[0].options.stdio, ['ignore', 'pipe', 'pipe'])

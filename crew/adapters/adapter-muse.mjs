@@ -1,6 +1,7 @@
 import { cpSync, lstatSync, mkdirSync, statSync, symlinkSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { resolveNodeBinary } from '../acp/resolve-binary.mjs'
 
 const EXTRAS = fileURLToPath(new URL('../mcp/crew-extras.mjs', import.meta.url))
 const builtServers = new WeakSet()
@@ -75,7 +76,8 @@ export function acpLaunch(spec = {}) {
   const servers = [...(grants.mcp_servers || [])]
   const extras = [...(grants.skeletonread ? ['retrieve', 'skeleton'] : []), ...(grants.subagent ? ['agent'] : [])]
   if (extras.length) {
-    const server = { name: 'crew-extras', command: { bin: process.execPath, args: [EXTRAS] }, url: null, env: {
+    const nodeBin = spec.nodeBin ?? resolveNodeBinary(process.execPath, { ...process.env, ...env })
+    const server = { name: 'crew-extras', command: { bin: nodeBin, args: [EXTRAS] }, url: null, env: {
       CREW_TASK_DIR: env.CREW_TASK_DIR || '', CREW_ROLE: env.CREW_ROLE || '', CREW_SCOUT_TURN_ID: env.CREW_SCOUT_TURN_ID || '',
       CREW_PARENT_RECORDING: env.CREW_PARENT_RECORDING || '',
       CREW_EXTRAS: JSON.stringify(extras), CREW_PI_AGENTS: JSON.stringify(grants.agents || []), CREW_PI_BINARY: piBinary || '',

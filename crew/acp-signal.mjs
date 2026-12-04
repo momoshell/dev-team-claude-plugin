@@ -16,14 +16,14 @@ const wrappers = new Set(['xargs', 'sudo', 'env', 'command', 'builtin', 'exec', 
 
 export function signalCommandResult(command, { root, processTable = readProcessTable, refuseNested = false } = {}) {
   const allow = { allowed: true, reason: null }
-  const refuse = { allowed: false, reason: SIGNAL_REFUSAL }
   if (typeof command !== 'string') return allow
   // The shell joins a backslash-newline before it reads words, so the gate does too.
   command = command.replace(/\\\n/g, '')
-  // Quotes and backslashes can split a command word ('ki''ll'), and an expansion can supply one ("$k"),
-  // so only a command with neither a signalling word after unquoting nor an expansion skips the parse.
-  if (!SIGNAL_WORD.test(command.replace(/['"\\]/g, '')) && !/[$`*?[]/.test(command)) return allow
-  let rows
+  // Quotes and backslashes can split a signalling word. Check the whole submitted text before
+  // allowing an opaque expansion; a command-position glob still needs checking without that word.
+  const hasSignal = SIGNAL_WORD.test(command.replace(/['"\\]/g, ''))
+  if (!hasSignal && !/[$`*?[]/.test(command)) return allow
+  let rows, refusedSegment
   function owned(pid) {
     const seen = new Set()
     while (pid !== root) {
@@ -61,13 +61,15 @@ export function signalCommandResult(command, { root, processTable = readProcessT
       return rows.has(n) && owned(n)
     })
   }
-  function segment(words, piped) {
-    while (words.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0]) || ['if', 'then', 'elif', 'else', 'while', 'until', 'do', '!'].includes(words[0]))) words.shift()
+  function segment(words, globs, piped) {
+    while (words.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0]) || ['if', 'then', 'elif', 'else', 'while', 'until', 'do', '!'].includes(words[0]))) {
+      words.shift()
+      globs.shift()
+    }
     if (!words.length) return true
-    // A command word that comes from an expansion or a glob, or an argument a wrapper or runner may run as one, cannot be checked.
-    if (/[$`*?[]/.test(words[0])) return false
+    if (globs[0] || (hasSignal && /[$`]/.test(words[0]))) return false
     const name = basename(words[0])
-    if ((wrappers.has(name) || runners.has(name)) && words.slice(1).some((word) => /[$`]/.test(word))) return false
+    if (hasSignal && (wrappers.has(name) || runners.has(name)) && words.slice(1).some((word) => /[$`]/.test(word))) return false
     if ((wrappers.has(name) || (refuseNested && runners.has(name))) && words.slice(1).some((word) => SIGNAL_WORD.test(word))) return false
     if (['sh', 'bash', 'zsh'].includes(name)) {
       const index = words.findIndex((word, i) => i > 0 && /^-[^-]*c/.test(word))
@@ -92,15 +94,31 @@ export function signalCommandResult(command, { root, processTable = readProcessT
     }
     return checkTargets(targets)
   }
-  function parse(text) {
-    let words = [], token = '', started = false, quote = null, piped = false, redirect = false
+  function parse(text, heredocBody) {
+    let words = [], globs = [], token = '', glob = false, started = false, quote = null, piped = false, redirect = false
+    let segmentStart = 0, commentStart
     const heredocs = []
-    const finish = () => { if (started) { if (!redirect) words.push(token); redirect = false }; token = ''; started = false }
-    const close = (pipe) => { finish(); const ok = !redirect && segment(words, piped); words = []; piped = pipe; return ok }
+    const fail = (end = text.length, start = segmentStart) => {
+      refusedSegment ??= (heredocBody ?? text.slice(start, end)).trim()
+      return false
+    }
+    const finish = () => {
+      if (started) {
+        if (!redirect) { words.push(token); globs.push(glob) }
+        redirect = false
+      }
+      token = ''; glob = false; started = false
+    }
+    const close = (end, pipe) => {
+      finish()
+      if (redirect || !segment(words, globs, piped)) return fail(end)
+      words = []; globs = []; piped = pipe
+      return true
+    }
     for (let i = 0; i < text.length; i++) {
       const c = text[i]
       if (c === '\\' && quote !== "'") {
-        if (++i >= text.length) return false
+        if (++i >= text.length) return fail()
         token += text[i]; started = true; continue
       }
       if (quote === "'") {
@@ -121,28 +139,33 @@ export function signalCommandResult(command, { root, processTable = readProcessT
           if (backtick ? ch === '`' : ch === ')') { if (--depth === 0) break }
           else if (!backtick && ch === '(') depth++
         }
-        if (j >= text.length || !parse(text.slice(start, j))) return false
+        if (j >= text.length) return fail()
+        if (!parse(text.slice(start, j))) return false
         token += text.slice(i, j + 1); started = true; i = j; continue
       }
       if (!quote && c === '<' && text[i + 1] === '<' && text[i + 2] !== '<') {
         const match = text.slice(i).match(/^<<(-?)[ \t]*(?:'([^'\n]+)'|"([^"\n]+)"|([^\s;|&<>]+))/)
-        if (!match) return false
-        heredocs.push({ delimiter: match[2] ?? match[3] ?? match[4], tabs: !!match[1], expand: match[4] !== undefined })
+        if (!match) return fail(i + 2)
+        heredocs.push({ delimiter: match[2] ?? match[3] ?? match[4], tabs: !!match[1], expand: match[4] !== undefined, start: segmentStart, end: i + match[0].length })
         i += match[0].length - 1; continue
       }
       if (!quote && (c === '<' || c === '>')) {
         if (started && /^\d+$/.test(token)) { token = ''; started = false } else finish()
-        if (redirect) return false
+        if (redirect) return fail(i + 1)
         redirect = true
         if (text[i + 1] === c || text[i + 1] === '&' || text[i + 1] === '|') i++
         continue
       }
-      if (!quote && (c === '(' || c === ')' || c === '{' || c === '}')) {
-        if (!close(false)) return false
+      // Braces in a word are not group delimiters (for example, crew/{*.mjs,loop.mjs}).
+      const groupBrace = !started && (c === '{' || c === '}') && /[\s;|&<>()]/.test(text[i + 1] ?? ' ')
+      if (!quote && (c === '(' || c === ')' || groupBrace)) {
+        if (!close(i, false)) return false
+        segmentStart = i + 1
         continue
       }
       if (!quote && (c === ';' || c === '|' || c === '&' || c === '\n')) {
-        if (!close(c === '|' && text[i + 1] !== '|')) return false
+        if (!close(commentStart ?? i, c === '|' && text[i + 1] !== '|')) return false
+        commentStart = undefined
         if ((c === '|' || c === '&') && text[i + 1] === c) i++
         if (c === '\n') for (const doc of heredocs.splice(0)) {
           let found = false, body = ''
@@ -154,20 +177,25 @@ export function signalCommandResult(command, { root, processTable = readProcessT
             if (line === doc.delimiter) { found = true; break }
             body += line + '\n'
           }
-          if (!found || (doc.expand && !parse(`echo "${body.replaceAll('"', '\\"')}"`))) return false
+          if (!found) return fail(doc.end, doc.start)
+          if (doc.expand && !parse(`echo "${body.replaceAll('"', '\\"')}"`, body)) return false
         }
+        segmentStart = i + 1
         continue
       }
       if (!quote && c === '#' && !started) {
+        commentStart = i
         const end = text.indexOf('\n', i)
         if (end < 0) break
         i = end - 1; continue
       }
       if (!quote && /\s/.test(c)) { finish(); continue }
+      if (!quote && /[*?[]/.test(c)) glob = true
       token += c; started = true
     }
-    if (quote || heredocs.length) return false
-    return close(false)
+    if (quote) return fail()
+    if (heredocs.length) return fail(heredocs[0].end, heredocs[0].start)
+    return close(commentStart ?? text.length, false)
   }
-  return parse(command) ? allow : refuse
+  return parse(command) ? allow : { allowed: false, reason: `Refused segment: ${JSON.stringify(refusedSegment)}. ${SIGNAL_REFUSAL}` }
 }

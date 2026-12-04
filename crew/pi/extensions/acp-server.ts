@@ -30,7 +30,7 @@
 import net from 'node:net'
 import { unlinkSync } from 'node:fs'
 import { readOnlyCommandResult } from '../../acp-permission.mjs'
-import { SIGNAL_REFUSAL, signalCommandResult } from '../../acp-signal.mjs'
+import { signalCommandResult } from '../../acp-signal.mjs'
 import { ACP_PROTOCOL_VERSION, ACP_STOP_REASONS, ACP_UPDATE_KINDS } from '../../acp-client.mjs'
 import { sampledBudget } from '../../host-sleep.mjs'
 
@@ -306,8 +306,9 @@ export default function acpServerExtension(pi: any) {
       const verdict = readOnlyCommandResult(event.input?.command)
       if (!verdict.allowed) return { block: true, reason: verdict.reason }
     }
-    if (!readOnlySeat && toolKindFor(event.toolName) === 'execute' && !signalCommandResult(event.input?.command, { root: seatPid, refuseNested: true }).allowed) {
-      return { block: true, reason: SIGNAL_REFUSAL }
+    if (!readOnlySeat && toolKindFor(event.toolName) === 'execute') {
+      const verdict = signalCommandResult(event.input?.command, { root: seatPid, refuseNested: true })
+      if (!verdict.allowed) return { block: true, reason: verdict.reason }
     }
     permissionSeq += 1
     const id = permissionSeq

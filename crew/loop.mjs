@@ -39,7 +39,7 @@ import {
 import { HEX_OID, describeError as describe, GIT_STATUS_ARGS, gitRepoState, parseJournalRows } from './lane-core.mjs'
 import { OnboardRefusal, readRegular, requireOnboarded, SUITE_TIMEOUT_DEFAULT_MS, validEnvironmentSignatures, validProtectedPaths, validSuiteGate } from './onboard.mjs'
 import { PROOF_TIMEOUT_DEFAULT_MS, proveTests, withBaseWorktree } from './proof.mjs'
-import { TIERS, AGENT_ROLES, markdownSection, runOverrideDefects, validateEnvelope } from './protocols.mjs'
+import { TIERS, AGENT_ROLES, FINDING_SEVERITIES, markdownSection, runOverrideDefects, validateEnvelope } from './protocols.mjs'
 
 export const DEFAULT_ROUNDS = 2
 const MAX_ENVELOPE_REPAIRS = 1
@@ -93,6 +93,49 @@ function partitionReview(out, limit) {
   }
   flush()
   return parts
+}
+
+const splitFindingAssignment = (id) => typeof id === 'string' ? /^(part-[1-9]\d*|seam)-\d+-[a-f0-9]{24}$/.exec(id)?.[1] : undefined
+
+// Group only at the builder boundary; each review still carries and closes its original IDs.
+function groupSplitFeedback(feedback, assignmentOf) {
+  const roots = feedback.map((_, i) => i), byFile = new Map()
+  const root = (index) => {
+    while (roots[index] !== index) index = roots[index]
+    return index
+  }
+  for (const [i, item] of feedback.entries()) {
+    const assignment = assignmentOf(item)
+    if (!assignment || !FINDING_SEVERITIES.includes(item.severity) || typeof item.location !== 'string' || typeof item.summary !== 'string') continue
+    const location = /^([^:\r\n]+?)(?::(\d+)(?:-(\d+)|:\d+)?)?$/.exec(item.location.trim())
+    if (!location) continue
+    const [, file, line, last] = location
+    const start = item.start_line ?? Number(line), end = item.end_line ?? (last === undefined ? start : Number(last))
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 1 || end < start) continue
+    if (!byFile.has(file)) byFile.set(file, [])
+    const ranges = byFile.get(file)
+    for (const previous of ranges) {
+      if (assignment === previous.assignment || start > previous.end || previous.start > end) continue
+      const a = root(i), b = root(previous.i)
+      roots[Math.max(a, b)] = Math.min(a, b)
+    }
+    ranges.push({ i, assignment, start, end })
+  }
+  const groups = new Map()
+  for (const [i, item] of feedback.entries()) {
+    const key = root(i)
+    if (!groups.has(key)) groups.set(key, [])
+    groups.get(key).push(item)
+  }
+  return [...groups.values()].map((findings) => {
+    const [first] = findings
+    if (findings.length === 1) return first
+    return {
+      id: first.id, location: first.location, findings,
+      severity: FINDING_SEVERITIES.find((severity) => findings.some((item) => item.severity === severity)),
+      summary: findings.map(({ id, location, summary }) => `${id} (${location}): ${summary}`).join('\n'),
+    }
+  })
 }
 
 export const LOOP_REASONS = Object.freeze([
@@ -434,6 +477,8 @@ export async function runLoop(spec, deps = {}) {
   const lastProved = new Set()
   let priorFindings = isFinish ? fin.findings : []
   const importedTechFindings = new Set(isFinish ? fin.findings.filter((f) => fin.findingsRole === 'tech-lead' || f.role === 'tech-lead') : [])
+  // Finish specs retain the IDs issued by the original split review.
+  const splitAssignments = new Map(priorFindings.filter((f) => !importedTechFindings.has(f)).map(({ id }) => [id, splitFindingAssignment(id)]))
   let reservePending = false, reserveSpent = false, reserveBase = null
   let secondFindings = []
   let reviewedTree = null, recheckScope = null
@@ -712,7 +757,7 @@ export async function runLoop(spec, deps = {}) {
         const returnPath = join(spec.taskDir, returnFile)
         const request = {
           partialReturnEligible: role === 'builder' && !hold && !singleTurn && (isFinish || tier !== 'mechanical'),
-          role, tier, seat: seats[role], id, returnPath, brief: spec.brief, planPath, feedback: role === 'builder' ? [...feedback, ...rulings] : feedback, ...(role === 'builder' ? { testsRequired } : {}), ...(['builder', 'reviewer', 'tech-lead'].includes(role) ? { filesInScope: filesInScope === null ? null : [...filesInScope] } : {}), ...(['reviewer', 'tech-lead'].includes(role) ? { changedPaths, builderReport, ...(republish ? { reviewBase: currentBase } : {}) } : {}), ...(reserveReview ? { reserveReview } : {}), ...(deltaReview ? { deltaReview } : {}), ...(recheckReview ? { recheckReview } : {}), ...(reviewAssignment ? { reviewAssignment } : {}),
+          role, tier, seat: seats[role], id, returnPath, brief: spec.brief, planPath, feedback: role === 'builder' ? [...groupSplitFeedback(feedback, (item) => priorFindings.includes(item) && splitAssignments.get(item.id)), ...rulings] : feedback, ...(role === 'builder' ? { testsRequired } : {}), ...(['builder', 'reviewer', 'tech-lead'].includes(role) ? { filesInScope: filesInScope === null ? null : [...filesInScope] } : {}), ...(['reviewer', 'tech-lead'].includes(role) ? { changedPaths, builderReport, ...(republish ? { reviewBase: currentBase } : {}) } : {}), ...(reserveReview ? { reserveReview } : {}), ...(deltaReview ? { deltaReview } : {}), ...(recheckReview ? { recheckReview } : {}), ...(reviewAssignment ? { reviewAssignment } : {}),
         }
         const earlierFindings = role === 'reviewer' ? reviewAssignment ? feedback.filter((item) => item.severity) : priorFindings : role === 'tech-lead' ? secondFindings : []
         const earlierIds = new Set(earlierFindings.map((finding) => finding.id))
@@ -891,7 +936,7 @@ export async function runLoop(spec, deps = {}) {
     for (const item of feedback) {
       if (!item.severity) { guidance.push(item); continue }
       const path = item.location ?? ''
-      const owner = parts.length > 1 && /^seam-\d+-[a-f0-9]{24}$/.test(item.id) ? 'seam'
+      const owner = parts.length > 1 && splitFindingAssignment(item.id) === 'seam' ? 'seam'
         : owners.get(path) ?? owners.get(path.replace(/:\d+(?::\d+|-\d+)?$/, '')) ?? parts[0].id
       owned.get(owner).push(item)
     }
@@ -912,8 +957,11 @@ export async function runLoop(spec, deps = {}) {
     const findings = details.flatMap((detail, index) => {
       const { id } = assignments[index]
       const prior = new Set(owned.get(id).map((finding) => finding.id))
-      return detail.findings.map((finding) => prior.has(finding.id) ? finding : {
-        ...finding, id: `${id}-${round}-${createHash('sha256').update(finding.id).digest('hex').slice(0, 24)}`,
+      return detail.findings.map((finding) => {
+        if (prior.has(finding.id)) return finding
+        const findingId = `${id}-${round}-${createHash('sha256').update(finding.id).digest('hex').slice(0, 24)}`
+        splitAssignments.set(findingId, id)
+        return { ...finding, id: findingId }
       })
     })
     const omissions = details.reduce((sum, detail) => sum + (detail.findings_omitted ?? 0), 0)
@@ -1976,7 +2024,7 @@ export async function runLoop(spec, deps = {}) {
       for (;;) {
         let previous
         const onProgress = async ({ head, checks }) => {
-          const snapshot = JSON.stringify(checks.map(({ name, workflow, bucket, run, job }) => JSON.stringify([name, workflow, bucket, run, job])).sort())
+          const snapshot = JSON.stringify(checks.map(({ name, workflow, bucket, run, job, startedAt, completedAt }) => JSON.stringify([name, workflow, bucket, run, job, startedAt, completedAt])).sort())
           if (snapshot === previous) return
           previous = snapshot
           await emit('ci-progress', { head, checks })

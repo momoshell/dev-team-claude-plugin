@@ -57,14 +57,26 @@ test('steps counts a red fast check as a builder repeat but not an unmeasured on
       fetch, builder, finishReturn(rows.length), builder, stopped)
     // Fixed-plan finish passes retain triage, with or without a return row.
     rows.push(finishReturn(rows.length), basePaths, fetch, builder, stopped, basePaths, fetch, builder)
+    const sibling = '2026-11-19T00:00:00.000Z', plain = '2026-11-18T00:00:00.000Z', numbered = '2026-11-17T00:00:00.000Z'
+    w.lane('fast-checks', [{ ...stopped, at: sibling }])
+    renameSync(join(w.root, 'dt-fast-checks', 'fast-checks'), join(w.root, 'dt-fast-checks', 'fast-checks.archive-2'))
+    w.lane('fast-checks', [{ ...stopped, at: Date.parse(numbered) }], w.archiveRoot)
+    renameSync(join(w.archiveRoot, 'dt-fast-checks'), join(w.archiveRoot, 'dt-fast-checks.archive-2'))
+    w.lane('fast-checks', [{ ...stopped, at: Date.parse(plain) }], w.archiveRoot)
     w.lane('fast-checks', rows)
     const run = (flags) => {
       let out = '', err = ''
-      const status = steps(['--since', at, ...flags], { root: w.root, archiveRoot: w.archiveRoot, stdout: (t) => { out += t }, stderr: (t) => { err += t } })
+      const status = steps(['--since', numbered, ...flags], { root: w.root, archiveRoot: w.archiveRoot, now: () => Date.parse('2026-11-24'), stdout: (t) => { out += t }, stderr: (t) => { err += t } })
       assert.equal(status, 0, err)
       return out
     }
-    const { lanes, totals } = JSON.parse(run(['--json']))
+    const { lanes, stops, stops_by_kind: groups, totals } = JSON.parse(run(['--json']))
+    const copies = lanes.filter((lane) => lane.lane === 'fast-checks')
+    assert.deepEqual(copies.map((lane) => [lane.started_at, lane.archived]), [[at, false], [sibling, true], [plain, true], [numbered, true]])
+    assert.deepEqual(stops.filter(({ stage }) => stage === null).map(({ lane, at, reason }) => [lane, at, reason]),
+      [at, sibling, plain, numbered].map((time) => ['fast-checks', time, 'round-bound']))
+    const kind = groups.kinds.find(({ stage }) => stage === null)
+    assert.deepEqual([groups.lanes_listed, groups.lanes_with_stops, kind.lanes, kind.stops, totals.excluded], [8, 4, 4, 4, 4])
     const triggers = ['fast-check-red', 'unclassified', 'builder-continue', 'lead-bound-refund', 'lead-bounce', 'unclassified',
       'finish-return', 'unclassified', 'finish-triage', 'finish-triage']
     const builderTurns = triggers.length + 1

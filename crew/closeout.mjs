@@ -2,7 +2,7 @@
 //
 // Remove the worktree (forcing only a checkpointed dirty discard), delete the local branch and checkpoint ref,
 // then move ~/.crew/dt-<lane> to ~/.crew-journal-archive/dt-<lane> (or a free .archive-<n> suffix).
-// Plain closeout requires a MERGED PR in the worktree's origin repository, with the lane branch's tip as its head.
+// Plain closeout requires a MERGED PR in the worktree's origin; a clean lane can fast-forward to its exact head.
 // Discard permits stopped or abandoned lanes, published lanes with a done verdict, and quiet lanes without journal state.
 // A recorded PR must be CLOSED, including after accept or a planning return.
 // It refuses tips on neither a remote-tracking ref nor the base. With an absent worktree,
@@ -198,10 +198,12 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
   }
 
   const env = checkpointGitEnv()
+  if (!discard) env.GIT_NO_REPLACE_OBJECTS = '1'
   const git = (prefix, args, mutation) => must(run, `git ${args.slice(0, 2).join(' ')}`, 'git', [...prefix, ...args], { env, ...mutation }, !mutation)
   const laneRef = `refs/heads/${lane}`
   const commonArgs = ['rev-parse', '--path-format=absolute', '--git-common-dir']
   let tip, commonDir, branch = 'unchecked', repo, removePath, force = false
+  const mismatch = () => `branch ${lane} is at ${tip}, not the merged head ${typeof view.headRefOid === 'string' ? view.headRefOid : '(invalid OID)'}`
   const receipt = join(taskDir, 'closeout-start.json')
   let approval, recordApproval
   if (partial) {
@@ -255,22 +257,51 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
     } else {
       tip = git(repo, ['rev-parse', '--verify', `${laneRef}^{commit}`]).trim()
       if (!HEX_OID.test(tip)) refuse(`could not measure branch ${lane}`)
-      if (!discard) {
-        if (typeof view.headRefOid !== 'string' || tip !== view.headRefOid) refuse(`branch ${lane} is at ${tip}, not the merged head ${String(view.headRefOid)}`)
-      } else {
+      if (discard) {
         const refs = ['refs/remotes/', ...(typeof base === 'string' ? [`refs/heads/${base}`] : [])]
         const reachable = git(repo, ['for-each-ref', '--contains', tip, '--format=%(refname)', ...refs]).trim().split('\n')
         if (!reachable.some((ref) => ref.startsWith('refs/remotes/') || (ref !== laneRef && ref === `refs/heads/${base}`))) refuse(`branch ${lane} tip ${tip} is on neither a remote-tracking ref nor ${base}; push it or delete the branch by hand`)
       }
       const at = ['-C', registeredPath]
-      const status = git(at, ['-c', 'core.fsmonitor=false', ...GIT_STATUS_ARGS, '--ignore-submodules=none'])
-      if (status && (!status.endsWith('\0') || !recoverDirty)) refuse(`worktree ${worktree} has uncommitted changes or git status could not be measured`)
-      const modules = git(at, ['rev-parse', '--path-format=absolute', '--git-path', 'modules']).replace(/\n$/, '')
-      if (!isAbsolute(modules)) refuse('git did not name an absolute submodule directory')
-      const index = git(at, ['ls-files', '--stage', '-z'])
-      if (index && !index.endsWith('\0')) refuse('git did not return a complete index listing')
-      if (statIfPresent(modules) || index.split('\0').some((row) => row.startsWith('160000 ') && statIfPresent(join(registeredPath, row.slice(row.indexOf('\t') + 1), '.git')))) refuse('cannot remove a worktree with populated submodules')
-      force = !!status
+      const worktreeStatus = () => {
+        const status = git(at, ['-c', 'core.fsmonitor=false', ...GIT_STATUS_ARGS, '--ignore-submodules=none'])
+        if (status && (!status.endsWith('\0') || !recoverDirty)) refuse(`worktree ${worktree} has uncommitted changes or git status could not be measured; save any changes and retry`)
+        const modules = git(at, ['rev-parse', '--path-format=absolute', '--git-path', 'modules']).replace(/\n$/, '')
+        if (!isAbsolute(modules)) refuse('git did not name an absolute submodule directory')
+        const index = git(at, ['ls-files', '--stage', '-z'])
+        if (index && !index.endsWith('\0')) refuse('git did not return a complete index listing')
+        if (statIfPresent(modules) || index.split('\0').some((row) => row.startsWith('160000 ') && statIfPresent(join(registeredPath, row.slice(row.indexOf('\t') + 1), '.git')))) refuse('cannot remove a worktree with populated submodules')
+        return status
+      }
+      if (!discard && tip !== view.headRefOid) {
+        const merged = view.headRefOid, context = mismatch()
+        const noHooks = [...at, '-c', 'core.hooksPath=/dev/null']
+        try {
+          worktreeStatus()
+          if (typeof merged !== 'string' || merged.length !== tip.length || !HEX_OID.test(merged)) refuse('invalid merged head')
+          const haveCommit = () => {
+            const found = run('git', [...at, 'rev-parse', '--verify', '--quiet', `${merged}^{commit}`], { env })
+            return !found?.error && found?.status === 0 && !found.stderr && found.stdout?.trim() === merged
+          }
+          if (!haveCommit()) {
+            git(noHooks, ['fetch', '--no-tags', '--no-recurse-submodules', '--no-write-fetch-head', '--refmap=', 'origin', merged], {})
+            if (!haveCommit()) refuse('origin did not supply the merged commit')
+            worktreeStatus()
+          }
+          const ancestor = run('git', [...at, 'merge-base', '--is-ancestor', tip, merged], { env })
+          if (ancestor?.status === 1 && !ancestor.error && !ancestor.stderr) refuse('not a fast-forward; preserve the local tip on another branch before reconciling it by hand')
+          if (ancestor?.status !== 0 || ancestor.error || ancestor.stderr) refuse('could not verify ancestry')
+          const laneHead = () => git(at, ['symbolic-ref', '-q', 'HEAD']).trim() === laneRef && git(at, ['rev-parse', '--verify', 'HEAD']).trim()
+          if (laneHead() !== tip) refuse('worktree head changed during closeout')
+          git([...noHooks, '-c', 'submodule.recurse=false'], ['merge', '--ff-only', '--no-autostash', '--no-overwrite-ignore', merged], {})
+          tip = laneHead()
+          if (tip !== merged) refuse('fast-forward did not reach the merged head')
+          worktreeStatus()
+        } catch (error) {
+          if (!(error instanceof CloseoutRefusal)) throw error
+          refuse(`${context}; ${error.message}; fetch and inspect the head of PR #${pr.number} before retrying crew closeout ${lane}`)
+        }
+      } else force = !!worktreeStatus()
       branch = 'deleted'
       if (partial) {
         const expected = JSON.stringify({ worktree, commonDir, tip })
@@ -302,7 +333,7 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
       tip = oid
     }
     if (holder) {
-      if (typeof view.headRefOid !== 'string' || tip !== view.headRefOid) refuse(`branch ${lane} is at ${tip}, not the merged head ${String(view.headRefOid)}`)
+      if (tip !== view.headRefOid) refuse(`${mismatch()}; worktree ${worktree} is absent; preserve the local tip, restore the worktree and reconcile it with PR #${pr.number} before retrying crew closeout ${lane}`)
       repo = ['-C', holder]
       const entries = registrations(git(repo, ['worktree', 'list', '--porcelain', '-z']))
       const entry = entries.find(({ path }) => path === worktree)

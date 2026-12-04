@@ -65,7 +65,8 @@ regenerate handling in `crew/checks.mjs` (`rebase-conflict` and its `regenerate`
    work is `mechanical`, and what is `out_of_scope`. Use Context pointers to the files and symbols the planner
    should read. A mechanical lane has no planner; use it only for work with no behaviour to judge and no
    protected paths. A new lane uses `shape: standard`.
-5. Start with `crew start ~/.crew/briefs/<lane>.md`. Fix any refusal and retry. In this repo, the checkout's
+5. Do a task that asks a seat to build an attack or a probe that hunts for secrets in other processes by hand; do not dispatch it.
+   Start with `crew start ~/.crew/briefs/<lane>.md`. Fix any refusal and retry. In this repo, the checkout's
    copy is `node crew/start.mjs <brief>`. In `ci` mode, `base-red` refuses before creating a worktree.
    Use `--allow-red-base` only for a lane that fixes the base. Start does not wait for running checks;
    `crew lanes` shows the newest base CI state a lane recorded, not live CI.

@@ -2004,6 +2004,45 @@ test('a green finish run writes a fused report and a finish-ready row with the m
   assert.equal(splitReport.reviewRounds, 1)
   assert.equal(split.rows.at(-1).reviewRounds, 1)
 
+  const byPart = {
+    'part-1': [
+      { ...finding, id: 'typed', severity: 'should-fix', location: 'cli/b.mjs', start_line: 10, end_line: 12, summary: 'First bound is unchecked' },
+      { ...finding, id: 'point', location: 'cli/b.mjs:3:13', summary: 'Column is not an end line' },
+      { ...finding, id: 'same-a', location: 'cli/b.mjs:40', summary: 'Same-part first' },
+      { ...finding, id: 'same-b', location: 'cli/b.mjs:40', summary: 'Same-part second' },
+    ],
+    'part-2': [
+      { ...finding, location: 'cli/b.mjs:12-14', summary: 'Other caller misses the bound' },
+      { ...finding, id: 'other-file', location: 'lib/a.mjs:12', summary: 'Different file' },
+    ],
+    seam: [
+      { ...finding, location: 'cli/b.mjs:14:2', summary: 'Seam reads past the bound' },
+      { ...finding, id: 'adjacent', location: 'cli/b.mjs:15', summary: 'Adjacent, not overlapping' },
+    ],
+  }
+  let firstRound
+  const grouped = fakes({ ...splitOptions, edit: (v, request) => {
+    if (!request.reviewAssignment) return v
+    const { id, roundId } = request.reviewAssignment
+    firstRound ??= roundId
+    if (roundId === firstRound) Object.assign(v.details, { verdict: 'changes-needed', findings: byPart[id] })
+    return v
+  } })
+  const groupedRun = grouped.deps.run
+  grouped.deps.run = (input) => input.args.includes('--numstat') ? { ...green(), stdout: splitStat } : groupedRun(input)
+  assert.equal((await grouped.go()).status, 'done')
+  const raw = grouped.rows.find((row) => row.status === 'reviewed').findings
+  assert.deepEqual(raw.map(({ summary }) => summary), Object.values(byPart).flat().map(({ summary }) => summary))
+  assert.equal(new Set(raw.map(({ id }) => id)).size, raw.length)
+  const [, nextBuild] = grouped.requests.filter(({ role }) => role === 'builder')
+  const [item, ...separate] = nextBuild.feedback
+  assert.deepEqual(item.findings, [raw[0], raw[4], raw[6]])
+  assert.equal(item.severity, 'must-fix')
+  assert.ok(item.findings.every(({ summary }) => item.summary.includes(summary)))
+  assert.deepEqual(separate, [raw[1], raw[2], raw[3], raw[5], raw[7]])
+  const nextReview = grouped.requests.filter(({ reviewAssignment }) => reviewAssignment && reviewAssignment.roundId !== firstRound)
+  assert.deepEqual(nextReview.flatMap(({ feedback }) => feedback.map(({ id }) => id)).sort(), raw.map(({ id }) => id).sort())
+
   const root = scratchDir(), task = join(root, 'dt-lane', 'lane', 'task'), file = join(root, 'return.md')
   const planner = { role: 'planner', id: 'lane.planner.1', status: 'done', summary: 'planned', details: { subject: ready.subject, plan_path: '/virtual/task/plan.md' } }
   mkdirSync(task, { recursive: true })
@@ -2934,10 +2973,14 @@ test('the PR body states proof and suite honestly when no test is named, the lan
       },
     })
     const f = mode === 'repair' ? sequenced([redRun(7), green()], options) : fakes(options)
-    const check = { name: 'test', workflow: '', bucket: 'pass', link: 'https://example.test/runs/1' }
+    const missingStart = { startedAt: null, startedAtReason: 'not-reported' }, missingEnd = { completedAt: null, completedAtReason: 'not-reported' }
+    const startedAt = '2026-11-28T00:00:00Z', completedAt = '2026-11-28T00:01:00Z'
+    const checkRow = { name: 'test', workflow: '', bucket: 'pass', link: 'https://example.test/runs/1' }
+    const check = { ...checkRow, ...missingStart, ...missingEnd }
+    const timedCheck = { ...checkRow, name: 'timed' }
     const runPath = '/o/r/actions/runs/123', step = 'Run tests', jobFailure = 'cancelled job assertion'
     const passingStep = `After ${step}`
-    const cancelledCheck = { name: check.name, workflow: 'CI', bucket: 'cancel', link: `https://github.com${runPath}/job/456`, run: '123', job: '456' }
+    const cancelledCheck = { name: check.name, workflow: 'CI', bucket: 'cancel', link: `https://github.com${runPath}/job/456`, run: '123', job: '456', startedAt, completedAt }
     const jobRead = ['api', 'repos/o/r/actions/jobs/456', '--hostname', 'github.com']
     const ghArgs = [], gitArgs = []
     if (ciGate) {
@@ -2979,11 +3022,17 @@ test('the PR body states proof and suite honestly when no test is named, the lan
           const oid = wrongHead ? successor : repaired && successorReads++ === 0 ? head : remoteHead
           const state = closedRed ? 'CLOSED' : repaired && oid === successor ? 'MERGED' : pr.state
           const checkState = mode === 'ci' && polls++ < 2 ? 'PENDING' : red ? 'FAILURE' : 'SUCCESS'
+          const legacy = { __typename: 'StatusContext', context: check.name, isRequired: true, state: checkState, targetUrl: check.link, createdAt: startedAt }
           const node = cancelled && remoteHead === head ? {
             __typename: 'CheckRun', name: cancelledCheck.name, isRequired: true, status: 'COMPLETED', conclusion: 'CANCELLED', detailsUrl: cancelledCheck.link,
+            startedAt, completedAt,
             checkSuite: { app: { slug: 'github-actions' }, workflowRun: { resourcePath: runPath, event: 'pull_request', workflow: { name: cancelledCheck.workflow } } },
-          } : { __typename: 'StatusContext', context: check.name, isRequired: true, state: checkState, targetUrl: check.link }
-          const statusCheckRollup = { contexts: { pageInfo: { hasNextPage: false }, nodes: empty ? [] : [node] } }
+          } : mode === 'ci' ? {
+            __typename: 'CheckRun', name: timedCheck.name, isRequired: true, detailsUrl: timedCheck.link,
+            status: polls === 1 ? 'QUEUED' : polls === 2 ? 'IN_PROGRESS' : 'COMPLETED', conclusion: checkState,
+            startedAt: polls > 1 ? startedAt : null, completedAt: polls === 3 ? completedAt : null,
+          } : legacy
+          const statusCheckRollup = { contexts: { pageInfo: { hasNextPage: false }, nodes: empty ? [] : mode === 'ci' ? [legacy, node] : [node] } }
           return json({ data: { repository: { pullRequest: {
             headRefOid: oid, baseRefName: pr.baseRefName, state, mergeable: conflict ? 'CONFLICTING' : 'MERGEABLE',
             commits: { nodes: [{ commit: { oid, statusCheckRollup } }] },
@@ -3010,16 +3059,19 @@ test('the PR body states proof and suite honestly when no test is named, the lan
       assert.equal(evidence[0].awaitingCi, true)
       assert.deepEqual(evidence[0].pr, pr)
       const { sleep_credited_s, ...ci } = evidence.at(-2).result
-      const finalCheck = cancelled && !repair ? cancelledCheck : closedRed ? { ...check, bucket: 'fail' } : check
-      assert.deepEqual(ci, { status: reason ? 'unmeasured' : 'green', reason, head: repair ? successor : head, checks: wrongHead ? null : empty ? [] : [finalCheck],
+      const finalChecks = wrongHead ? null : empty ? [] : cancelled && !repair ? [cancelledCheck] : closedRed ? [{ ...check, bucket: 'fail' }]
+        : mode === 'ci' ? [check, { ...timedCheck, startedAt, completedAt }] : [check]
+      assert.deepEqual(ci, { status: reason ? 'unmeasured' : 'green', reason, head: repair ? successor : head, checks: finalChecks,
         ...(conflict ? { detail: 'pr-conflicting' } : wrongHead ? { detail: 'pr-head-or-target-changed', observedHead: successor } : closedRed ? { detail: 'pr-not-open' } : {}) })
       assert.ok(Number.isFinite(sleep_credited_s) && sleep_credited_s >= 0)
       assert.equal(evidence.at(-2).seconds, mode === 'ci' ? 60 : repair ? 30 : 0)
       if (mode === 'ci') {
         assert.equal(polls, 3)
+        const pending = { ...check, bucket: 'pending' }
         assert.deepEqual(f.rows.filter(({ event }) => event === 'ci-progress').map(({ stage, head, checks }) => ({ stage, head, checks })), [
-          { stage: 'ci', head, checks: [{ ...check, bucket: 'pending' }] },
-          { stage: 'ci', head, checks: [check] },
+          { stage: 'ci', head, checks: [pending, { ...timedCheck, bucket: 'pending', ...missingStart, ...missingEnd }] },
+          { stage: 'ci', head, checks: [pending, { ...timedCheck, bucket: 'pending', startedAt, ...missingEnd }] },
+          { stage: 'ci', head, checks: finalChecks },
         ])
       }
       const turns = f.rows.filter((r) => r.event === 'seat-turn' && r.role === 'builder' && r.stage === 'ci-repair')

@@ -119,7 +119,7 @@ function report(source, since, now) {
     ci: { red: 0, checks: 0 },
     excluded: 0,
   }
-  for (const found of source.lanes()) {
+  for (const found of source.allRuns()) {
     const { rows, skipped_malformed, skipped_line_numbers, error } = source.readJournalRows(found)
     const first = rows[0]
     const at = journalTime(first?.at)
@@ -154,7 +154,7 @@ function report(source, since, now) {
       if (!kinds.has(key)) kinds.set(key, { reason, stage, role, stops: 0, lanes: new Set(), first_at: Infinity, last_at: -Infinity, buckets: Object.create(null) })
       const group = kinds.get(key)
       group.stops++
-      group.lanes.add(found.lane)
+      group.lanes.add(found.dir)
       laneStops++
       if (Number.isFinite(time)) {
         group.first_at = Math.min(group.first_at, time)

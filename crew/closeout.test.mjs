@@ -142,8 +142,10 @@ test('closeout with the worktree directory gone refuses a branch whose tip is no
     assert.equal(r.status, 1)
     assert.match(r.err, /not the merged head/)
     assert.ok(r.err.includes(tip) && r.err.includes(head))
-    assert.ok(existsSync(w.laneDir))
-    assert.ok(branchExists(w))
+    assert.match(r.err, /preserve the local tip, restore the worktree/)
+    assert.equal(readFileSync(join(w.leaf, 'task', 'journal.jsonl'), 'utf8'), w.journalText)
+    assert.equal(tipOf(w), tip)
+    assert.ok(!r.calls.some((c) => c.includes('remove') || c.includes('-D') || c.includes('merge') || c.includes('fetch')))
     assert.ok(!existsSync(join(w.archiveRoot, `dt-${LANE}`)))
   } finally { w.done() }
 })
@@ -944,12 +946,22 @@ test('an unmerged closeout does not signal a proven seat', () => {
 test('CL5 a worktree with uncommitted changes is refused with nothing changed', () => {
   const w = world()
   try {
+    const tip = tipOf(w)
+    git(w.checkout, 'commit', '--allow-empty', '-qm', 'merged update')
+    const merged = git(w.checkout, 'rev-parse', 'HEAD').trim()
     writeFileSync(join(w.worktree, 'dirty.txt'), 'x\n')
-    const r = close(w)
-    assert.equal(r.status, 1)
-    assert.match(r.err, /worktree .* has uncommitted changes/)
-    assertUnchanged(w)
-    assert.ok(existsSync(join(w.worktree, 'dirty.txt')))
+    for (const [head, refusal] of [
+      [tip, /worktree .* has uncommitted changes/],
+      [merged, /not the merged head.*worktree .* has uncommitted changes.*save any changes and retry/],
+    ]) {
+      const r = close(w, { head })
+      assert.equal(r.status, 1)
+      assert.match(r.err, refusal)
+      assertUnchanged(w)
+      assert.equal(tipOf(w), tip)
+      assert.equal(readFileSync(join(w.worktree, 'dirty.txt'), 'utf8'), 'x\n')
+      assert.ok(!r.calls.some((c) => c.includes('remove') || c.includes('-D') || c.includes('merge') || c.includes('fetch')))
+    }
   } finally { w.done() }
 })
 
@@ -982,16 +994,48 @@ test('a lean.json naming another lane worktree is refused with nothing changed',
 
 // MUTATION: drop the head comparison and a branch carrying commits GitHub never merged is deleted.
 test('a branch whose tip is not the merged PR head is refused with nothing changed', () => {
+  for (const fetch of [false, true]) {
+    const w = world()
+    try {
+      const source = fetch ? join(w.home, 'origin') : w.checkout
+      if (fetch) git(w.checkout, 'clone', '-q', w.checkout, source)
+      writeFileSync(join(source, 'tracked.txt'), 'merged update\n')
+      git(source, 'commit', '-qam', 'merged update')
+      const merged = git(source, 'rev-parse', 'HEAD').trim()
+      if (fetch) assert.notEqual(gitResult(w.checkout, 'cat-file', '-t', merged).status, 0)
+      const calls = [], run = runner('MERGED', merged, calls)
+      let removedAt
+      const r = close(w, { run: (cmd, args, options) => {
+        if (cmd === 'git' && args.includes('fetch')) {
+          assert.deepEqual(args.slice(-2), ['origin', merged])
+          args = [...args.slice(0, -2), source, merged]
+        }
+        if (cmd === 'git' && args.slice(1, 3).join(' ') === 'worktree remove') removedAt = tipOf(w)
+        return run(cmd, args, options)
+      } })
+      assert.equal(r.status, 0, r.err)
+      assert.equal(removedAt, merged)
+      assert.ok(r.out.includes(`(was ${merged})`))
+      assert.equal(calls.some((c) => c.includes('fetch')), fetch)
+      assert.ok(!existsSync(w.worktree) && !branchExists(w) && !existsSync(w.laneDir))
+      assert.equal(readFileSync(join(w.archiveRoot, `dt-${LANE}`, LANE, 'task', 'journal.jsonl'), 'utf8'), w.journalText)
+    } finally { w.done() }
+  }
+
   const w = world()
   try {
     const merged = tipOf(w)
     writeFileSync(join(w.worktree, 'later.txt'), 'x\n')
     git(w.worktree, 'add', '.')
     git(w.worktree, 'commit', '-qm', 'after the merge')
-    const r = close(w, { head: merged })
+    const tip = tipOf(w), r = close(w, { head: merged })
     assert.equal(r.status, 1)
     assert.match(r.err, /not the merged head/)
+    assert.match(r.err, /preserve the local tip on another branch/)
     assertUnchanged(w)
+    assert.equal(tipOf(w), tip)
+    assert.equal(readFileSync(join(w.worktree, 'later.txt'), 'utf8'), 'x\n')
+    assert.ok(!r.calls.some((c) => c.includes('remove') || c.includes('-D') || c.includes('merge')))
   } finally { w.done() }
 })
 

@@ -12,7 +12,7 @@ crew lanes [--all] [--json]                          # list lanes from their jou
 crew steps [--since <ISO date>] [--json]             # report lane steps, stops and conflict paths
 crew show <lane> [<role>] [--json]                   # a lane's current stop, checkpoint and recorded seat sessions
 crew finish <lane>                                   # report a stopped or ready lane; record a proven dead run
-crew finish <lane> --accept [--notes <file>] | --return <file> | --abandon | --rebase
+crew finish <lane> --accept [--notes <file>] | --return <file|-> | --abandon | --rebase
 crew record-pr <lane> --pr <url>                     # record a hand-opened PR for a stopped or quiet ready-for-operator lane
 crew closeout <lane>                                 # remove a merged lane's worktree and branch, archive its directory
 crew closeout <lane> --discard                       # archive a stopped lane with no PR or a CLOSED PR
@@ -25,8 +25,8 @@ crew update [--force]                                # fast-forward the crew hom
 resolved), or `CREW_HOME` when set. State lives under `~/.crew/dt-<lane>/<lane>/`:
 the brief, the task directory, the lane journal and every seat's session file.
 
-`crew steps` uses the live and archived lanes found by `crew lanes --all`.
-It includes lanes whose first journal row is at or after `--since` (for example,
+`crew steps` counts each live and archived run separately, including older `.archive-N` copies.
+It includes runs whose first journal row is at or after `--since` (for example,
 `2026-11-20`), or within the last seven days by default. `--json` prints the same
 report as one object. Unreadable journals and journals with no usable first-row
 time are listed with a reason and contribute no steps, stops or paths.
@@ -293,8 +293,9 @@ dead-run recovery does not send a notification retroactively.
 The lane name is the brief's file name. `crew start` runs the `standard` shape
 only; `finish` (ADR-051) is the second entry path. `crew finish <lane> --return <file>`
 resumes a planning stop before any build, or starts a finish pass on a finishable
-post-build stop, provably dead run or ready lane. `<file>` is a notes file, not
-inline text; its guidance stands for the whole run and a new return replaces it.
+post-build stop, provably dead run or ready lane. Pass a notes filename or `-`
+to read stdin through EOF, not inline text. The guidance stands for the whole
+run and a new return replaces it.
 A pre-build planning stop resumes in the same lane, branch and worktree, preserving
 seeded files and previous returns and sessions. An accepted current planner done
 return with an unresolved lead decision resumes at the lead; otherwise the planner

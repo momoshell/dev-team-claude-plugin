@@ -2,10 +2,10 @@
 //
 // A finish pass re-enters the lane in its own worktree: rebase onto the current base ->
 // builder triage -> refresh base -> proof -> review -> suite -> commit -> rebase.
-// Only the first check round of each invocation fetches before checks; a moved base snapshots, rebases and uncommits the build.
-// That move requires a full, counted review without spending a publishing recheck.
+// Only the first check round refreshes the base before proof; a move requires a full, counted review.
+// After green proof, predict conflicts before review. A conflict repeats checks without spending a publishing recheck.
 // A needed review after finish suite repair is uncounted.
-// Initial, pre-check and publishing rebases share up to three builder conflict turns per pass.
+// Initial, pre-check, prediction and publishing rebases share up to three builder conflict turns per pass.
 // After the first turn, the attempted base must differ from the previous turn's base.
 // An unresolved conflict stops rebase-conflict; an escalation after a completed rebase keeps it and stops
 // seat-escalated. A failed move restores uncommitted work only when cleanup is proven.

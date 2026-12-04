@@ -2,10 +2,11 @@
 // Judge: plan -> rebase -> build -> refresh base -> proof -> suite -> (review || second review) -> PR.
 // Finish: rebase -> builder triage -> refresh base -> proof -> review -> suite -> commit -> rebase.
 // All tiers run configured fast checks after the builder and first-round base refresh, before proof.
-// Only the first check round fetches the base; later repairs hold it until publishing.
-// A moved base snapshots, rebases and uncommits the build;
-// its next review is full and counted, not a publishing recheck, and spends none of MAX_RECHECKS.
-// Initial finish, pre-check and publishing rebases share up to three builder conflict turns per run.
+// Only the first check round refreshes the base before proof.
+// A pre-check move snapshots, rebases and uncommits the build for a full, counted review.
+// After green proof, pending reviews predict conflicts without moving the checkout (except post-push CI repairs).
+// A predicted conflict uses the same snapshot policy and repeats checks without spending a review or recheck.
+// Initial finish, pre-check, prediction and publishing rebases share up to three builder conflict turns per run.
 // After the first turn, the attempted base must differ from the previous turn's base.
 // An unresolved conflict stops rebase-conflict, restoring uncommitted work only when cleanup is proven.
 // A builder escalation after a completed rebase keeps the rebased head and stops seat-escalated.
@@ -32,7 +33,7 @@ import { resolveAgents } from './agents.mjs'
 import { readBaseCi } from './base-ci.mjs'
 import { captureCheckpoint, measureWorktreeTree } from './checkpoint.mjs'
 import {
-  CHECK_REASONS, DIRTY_PATHS_MAX, FINISH_REVIEW_ROUNDS, MAX_CI_REPAIRS, checkRepublish, ciActions, commitChanges, openPullRequest, parseStatus, pushCiRepair, pushRepublish, rebaseBranch, runSuite, updateRepublishedBody, validFastChecks, validGenerated, validReviewPartLines, validSuiteSlots, validTimeout, waitForRequiredChecks,
+  CHECK_REASONS, DIRTY_PATHS_MAX, FINISH_REVIEW_ROUNDS, MAX_CI_REPAIRS, checkRepublish, ciActions, commitChanges, openPullRequest, parseStatus, predictConflict, pushCiRepair, pushRepublish, rebaseBranch, runSuite, updateRepublishedBody, validFastChecks, validGenerated, validReviewPartLines, validSuiteSlots, validTimeout, waitForRequiredChecks,
 } from './checks.mjs'
 import { HEX_OID, describeError as describe, GIT_STATUS_ARGS, gitRepoState, parseJournalRows } from './lane-core.mjs'
 import { OnboardRefusal, readRegular, requireOnboarded, SUITE_TIMEOUT_DEFAULT_MS, validEnvironmentSignatures, validProtectedPaths, validSuiteGate } from './onboard.mjs'
@@ -1015,7 +1016,9 @@ export async function runLoop(spec, deps = {}) {
       await d.sleep(attempt * 1000)
     }
   })
-  const rebaseOnBase = () => stage('rebase', () => callCheck('rebase', d.rebaseBranch, { cwd, base: spec.base, ...(spec.generated ? { generated: spec.generated } : {}) }))
+  const rebaseOnBase = (onto) => stage('rebase', () => callCheck('rebase', d.rebaseBranch, {
+    cwd, base: spec.base, ...(onto ? { onto } : {}), ...(spec.generated ? { generated: spec.generated } : {}),
+  }))
   let conflictTurns = 0, lastConflictBase = null
   const resolveConflict = async (rebased) => {
     if (rebased.status !== 'red' || rebased.reason !== 'rebase-conflict' || conflictTurns >= MAX_CONFLICT_TURNS) return rebased
@@ -1037,7 +1040,7 @@ export async function runLoop(spec, deps = {}) {
     conflictTurns++
     lastConflictBase = onto
     const turn = await stage('conflict', () => seatTurn('builder', [item], { free: true, hold: true }))
-    const outcome = await rebaseOnBase()
+    const outcome = await rebaseOnBase(onto)
     if (outcome.reason === 'cleanup-unproven') return outcome
     if (outcome.status === 'green' && text(outcome.head)) {
       const envelope = turn.held?.envelope
@@ -1052,12 +1055,15 @@ export async function runLoop(spec, deps = {}) {
     const failure = turn.held ?? outcome
     return { ...rebased, ...(failure.reason === 'authentication_failed' ? { reason: 'authentication_failed' } : {}), turn: failure }
   }
-  // Snapshot only measured lane paths; both finish bootstrap and pre-check moves use the rebase safety policy.
-  const moveBuild = async (status, precheck = false) => {
+  // Snapshot only measured lane paths before a rebase that precedes review.
+  const moveBuild = async (status, precheck = false, onto) => {
     const files = status.status === 'green' && typeof status.stdout === 'string' ? parseChangedPaths(status.stdout) : null
-    if (files === null) return { halt: await stop('paths-unmeasured', status) }
+    if (files === null || files.some((path) => path.includes('\uFFFD'))) return { halt: await stop('paths-unmeasured', status) }
+    const unstaged = worktreeRecords(status.stdout)
+    // For prediction the tree was already staged. Do not snapshot edits made after that point.
+    if (onto && unstaged.some((record) => !record.startsWith('AD '))) return { halt: await stop('dirty-worktree', status) }
     // Added-then-deleted entries are not part of the build and would leave the snapshot dirty.
-    const dropped = worktreeRecords(status.stdout).filter((record) => record.startsWith('AD ')).map((record) => record.slice(3))
+    const dropped = unstaged.filter((record) => record.startsWith('AD ')).map((record) => record.slice(3))
     if (dropped.length) {
       const unstaged = await stage('base-unstage', () => callCheck('base-unstage', d.run, { cwd, command: 'git', args: ['--literal-pathspecs', 'rm', '--cached', '--quiet', '--ignore-unmatch', '--', ...dropped] }, { command: true }))
       if (unstaged.status !== 'green') return { halt: await stop(unstaged.reason, unstaged) }
@@ -1068,7 +1074,7 @@ export async function runLoop(spec, deps = {}) {
       wip = await stage('base-commit', () => callCheck('base-commit', d.commitChanges, { cwd, files: kept, subject: precheck ? 'wip: crew pre-check base' : 'wip: crew finish base' }))
       if (wip.status !== 'green' || !text(wip.head)) return { halt: await stop(wip.reason ?? 'runner-threw', wip) }
     }
-    const rebased = await resolveConflict(await rebaseOnBase())
+    const rebased = await resolveConflict(await rebaseOnBase(onto))
     if (rebased.halt) return rebased
     const baseFailure = rebased.status !== 'green' ? rebased.reason
       : typeof rebased.onto !== 'string' || !HEX_OID.test(rebased.onto) || typeof rebased.head !== 'string' || !HEX_OID.test(rebased.head) ? 'runner-threw' : null
@@ -1265,7 +1271,7 @@ export async function runLoop(spec, deps = {}) {
     let builderSummary = republish?.builderSummary ?? ''
     const finishReviews = []
     let firstCheck = !republish
-    let repairing = false, recheck = false, rechecks = 0, uncountedReview = false
+    let repairing = false, recheck = false, rechecks = 0, uncountedReview = false, retryAfterPrediction = false
     let enteringRepublish = Boolean(republish), candidate = null, candidatePaths, reviewMeasured = republish?.reviewed, reviewScope, fastHead
     let committed = republish ? { head: republish.expectedHead } : null
     let rebased, reviewStatus, checkedTree, recheckSkip
@@ -1369,8 +1375,10 @@ export async function runLoop(spec, deps = {}) {
     for (;;) {
       buildRound: for (;;) {
         const lockOnly = recheckSkip?.reason === 'lockfile-only'
+        const predictionRetry = retryAfterPrediction
+        retryAfterPrediction = false
         proofLines = [PROOF_UNMEASURED]
-        if (!recheck) {
+        if (!recheck && !predictionRetry) {
           if (!ciRepairPending && reserveSpent && rounds.reviewer >= (seats.reviewer.rounds ?? DEFAULT_ROUNDS)) return stop('round-bound', { role: 'reviewer', reason: 'round-bound', findings: priorFindings, feedback })
           const built = await stage(ciRepairPending ? 'ci-repair' : repairing ? 'suite-repair' : 'build', () => seatTurn('builder', feedback, {
             singleTurn: ciRepairPending || repairing && (isFinish || tier === 'mechanical'), free: ciRepairPending, ciRepair: ciRepairPending,
@@ -1417,26 +1425,27 @@ export async function runLoop(spec, deps = {}) {
               uncountedReview = false
             }
           }
-          if (spec.fastChecks?.length) {
-            feedback = feedback.filter((item) => item?.id !== FAST_CHECK)
-            for (const configuredCommand of spec.fastChecks) {
-              const check = await fastCheck(configuredCommand)
-              if (check.status === 'green') continue
-              if (check.status === 'unmeasured') {
-                if (republish) return stop(check.reason, check)
-                break
-              }
-              const baseFailure = await checkBaseFailure(currentBase)
-              if (baseFailure) return stop('base-red', baseFailure)
-              const { tests: failingTests, files: failingFiles, tail: outputTail } = suiteFailures([check])
-              const diagnostics = { command: configuredCommand, failingTests, failingFiles, ...(outputTail.length ? { outputTail } : {}) }
-              const failure = { role: 'builder', failure: FAST_CHECK, ...diagnostics }
-              if (repeatsFailure(failure)) return stop('no-progress', failure)
-              feedback = [{ id: FAST_CHECK, severity: 'must-fix', summary: `Fast check failed: ${oneLine(configuredCommand)}.`, checkout: cwd, ...diagnostics }, ...feedback]
-              continue buildRound
+        } else if (recheck && !predictionRetry) uncountedReview = isFinish
+        if ((!recheck || predictionRetry) && spec.fastChecks?.length) {
+          feedback = feedback.filter((item) => item?.id !== FAST_CHECK)
+          for (const configuredCommand of spec.fastChecks) {
+            const check = await fastCheck(configuredCommand)
+            if (check.status === 'green') continue
+            if (check.status === 'unmeasured') {
+              if (republish) return stop(check.reason, check)
+              break
             }
+            const baseFailure = await checkBaseFailure(currentBase)
+            if (baseFailure) return stop('base-red', baseFailure)
+            const { tests: failingTests, files: failingFiles, tail: outputTail } = suiteFailures([check])
+            const diagnostics = { command: configuredCommand, failingTests, failingFiles, ...(outputTail.length ? { outputTail } : {}) }
+            const failure = { role: 'builder', failure: FAST_CHECK, ...diagnostics }
+            if (repeatsFailure(failure)) return stop('no-progress', failure)
+            feedback = [{ id: FAST_CHECK, severity: 'must-fix', summary: `Fast check failed: ${oneLine(configuredCommand)}.`, checkout: cwd, ...diagnostics }, ...feedback]
+            recheck = false
+            continue buildRound
           }
-        } else uncountedReview = isFinish
+        }
         const rebaseOnly = recheck && !isFinish
         const recheckReview = rebaseOnly ? recheckScope : null
         recheckScope = null
@@ -1493,9 +1502,39 @@ export async function runLoop(spec, deps = {}) {
           if (halt) return halt
         }
 
+        const staged = await stageChecked()
+        if (staged) return staged
+        // Lock-only rounds carry green proof. Predict only once while this review is pending.
+        if (!published && namedTests.length && !predictionRetry) {
+          const prediction = await predictConflict({ cwd, base: spec.base, tree: checkedTree }, { run: d.run })
+          await emit('conflict-prediction', prediction)
+          if (prediction.result === 'conflict') {
+            if (candidate || lockOnly) {
+              const dirty = await checkRebasedTree(candidate ?? recheckSkip.rebased)
+              if (dirty) return stop(dirty.reason, dirty.observation)
+            }
+            const status = await readStatus('conflict-paths')
+            const tree = await readTree()
+            const oid = tree.status === 'green' && typeof tree.stdout === 'string' ? tree.stdout.trim() : ''
+            if (!HEX_OID.test(oid)) return stop('paths-unmeasured', tree)
+            if (oid !== checkedTree) return stop('dirty-worktree', tree)
+            const moved = await moveBuild(status, true, prediction.onto)
+            if (moved.halt) return moved.halt
+            await recordBaseCi(moved.rebased.onto)
+            buildBase = currentBase = moved.rebased.onto
+            candidate = reviewedTree = reserveBase = recheckSkip = reviewScope = null
+            reviewMeasured = false
+            suiteLine = fastHead = undefined
+            for (const role of Object.keys(latestReviews)) delete latestReviews[role]
+            for (const key of lastProved) provedTests.delete(key)
+            lastProved.clear()
+            recheck = rebaseOnly
+            retryAfterPrediction = true
+            continue
+          }
+        }
+
         if (!isFinish) {
-          const halt = await stageChecked()
-          if (halt) return halt
           const ciReview = ciReviewPending
           ciReviewPending = false
           const freeReview = !republish && (rebaseOnly || ciReview)
@@ -1586,9 +1625,6 @@ export async function runLoop(spec, deps = {}) {
           reviewScope = recheckReview
           break
         }
-
-        const halt = await stageChecked()
-        if (halt) return halt
 
         // ADR-051 Amendment 2: repair and moved-head reviews run even at the cap.
         const reviewed = await stage('review', () => reviewTurn('reviewer', priorFindings, { singleTurn: isFinish, free: uncountedReview }))

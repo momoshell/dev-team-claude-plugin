@@ -425,12 +425,46 @@ export async function commitChanges(spec = {}, deps = {}) {
   })
 }
 
-// Rebases the lane onto `base`; a rebase that stops is aborted and the checkout proven back to where it started.
+// Measure the checked tree without updating the lane branch, index or worktree.
+export async function predictConflict(spec = {}, deps = {}) {
+  const { cwd, base, tree } = spec ?? {}
+  const missed = (step, reason, onto = null) => ({ onto, result: 'unmeasured', step, reason })
+  if (typeof cwd !== 'string' || !cwd || typeof tree !== 'string' || !HEX_OID.test(tree)) return missed('input', 'invalid-input')
+  const git = (args) => runCommand({ cwd, command: 'git', args, timeoutMs: DEFAULT_TIMEOUT_MS }, deps ?? {})
+  const bad = await refProblem(git, base)
+  if (bad) return missed('check-ref-format', bad.reason)
+  const ref = `refs/remotes/origin/${base}`
+  // Fetch the named branch explicitly: a successful default fetch need not update this ref.
+  const fetched = await git(['fetch', '--refmap=', 'origin', `+refs/heads/${base}:${ref}`])
+  if (fetched.status !== 'green') return missed('fetch', fetched.reason)
+  const resolved = await git(['rev-parse', '--verify', `${ref}^{commit}`])
+  if (resolved.status !== 'green') return missed('rev-parse', resolved.reason)
+  const onto = resolved.stdout.trim()
+  if (!HEX_OID.test(onto)) return missed('rev-parse', 'invalid-remote-data')
+  const commit = await git(['commit-tree', '--no-gpg-sign', tree, '-p', 'HEAD', '-m', 'crew conflict prediction'])
+  if (commit.status !== 'green') return missed('commit-tree', commit.reason, onto)
+  const head = commit.stdout.trim()
+  if (!HEX_OID.test(head)) return missed('commit-tree', 'invalid-remote-data', onto)
+  const merge = await git(['merge-tree', '--write-tree', '--name-only', '--no-messages', '-z', onto, head])
+  const conflict = merge.status === 'red' && merge.reason === 'exit-nonzero' && merge.code === 1 && !merge.signal && merge.timedOut !== true
+  if (merge.status !== 'green' && !conflict) return missed('merge-tree', merge.reason, onto)
+  const [mergedTree, ...conflicts] = merge.stdout.slice(0, -1).split('\0')
+  // NUL framing preserves newlines and backslashes. The runner decodes UTF-8, so replacement characters are ambiguous.
+  if (!merge.stdout.endsWith('\0') || mergedTree.length !== onto.length || !HEX_OID.test(mergedTree)
+    || conflict !== (conflicts.length > 0) || conflicts.some((path) => path.includes('\uFFFD')
+      || path.split('/').some((part) => !part || part === '.' || part === '..' || part.toLowerCase() === '.git'))) {
+    return missed('merge-tree', 'invalid-remote-data', onto)
+  }
+  return conflict ? { onto, result: 'conflict', conflicts } : { onto, result: 'clean' }
+}
+
+// Rebases the lane onto `base` (or a pinned `onto`); a stopped rebase is aborted and the checkout proven restored.
 export async function rebaseBranch(spec = {}, deps = {}) {
   return guarded(async () => {
-    const { cwd, base, generated, timeoutMs = DEFAULT_TIMEOUT_MS } = spec ?? {}
+    const { cwd, base, onto: pinned, generated, timeoutMs = DEFAULT_TIMEOUT_MS } = spec ?? {}
     deps ??= {}
-    if (typeof cwd !== 'string' || cwd === '' || !validTimeout(timeoutMs) || (Object.hasOwn(spec ?? {}, 'generated') && !validGenerated(generated))) return unmeasured('invalid-input')
+    if (typeof cwd !== 'string' || cwd === '' || !validTimeout(timeoutMs) || (pinned !== undefined && (typeof pinned !== 'string' || !HEX_OID.test(pinned)))
+      || (Object.hasOwn(spec ?? {}, 'generated') && !validGenerated(generated))) return unmeasured('invalid-input')
     const git = (args) => runCommand({ cwd, command: 'git', args, timeoutMs }, deps)
     const bad = await refProblem(git, base)
     if (bad) return bad
@@ -440,16 +474,18 @@ export async function rebaseBranch(spec = {}, deps = {}) {
     if (before.branch === 'HEAD') return unmeasured('invalid-input', { detail: 'a detached HEAD has no lane branch to rebase' })
     // A bare name can resolve to a tag of the same name, so it is resolved to a branch: the remote-tracking
     // origin/<base> first, because a local base may lag it. The caller fetches before rebasing.
-    let target = null, onto = null
-    for (const ref of [`refs/remotes/origin/${base}`, `refs/remotes/${base}`, `refs/heads/${base}`]) {
-      const resolved = await git(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`])
-      if (resolved.status === 'green') {
-        onto = resolved.stdout.trim()
-        if (!HEX_OID.test(onto)) return unmeasured('invalid-remote-data')
-        target = ref; break
+    let onto = pinned
+    if (onto === undefined) {
+      for (const ref of [`refs/remotes/origin/${base}`, `refs/remotes/${base}`, `refs/heads/${base}`]) {
+        const resolved = await git(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`])
+        if (resolved.status === 'green') {
+          onto = resolved.stdout.trim()
+          if (!HEX_OID.test(onto)) return unmeasured('invalid-remote-data')
+          break
+        }
       }
+      if (onto === undefined) return red('rebase-failed', { detail: `${base} is neither a local nor a remote-tracking branch` })
     }
-    if (target === null) return red('rebase-failed', { detail: `${base} is neither a local nor a remote-tracking branch` })
     // Every step below uses the resolved commit, never the ref: lanes share origin/<base>, and a fetch by another lane
     // between the resolve and the rebase would move it under this one.
     // An ignored file the base tracks can be overwritten by a rebase, and an abort does not bring it back.

@@ -176,19 +176,35 @@ Amended 2026-11-16, operator decision (#2433): narrow #2403's pre-check refresh 
 **the first check round of each run**. A start run or finish pass fetches and
 measures the base once at its first check opportunity, after the required-test-name
 gate, whether or not that measurement moves the base. Later check rounds do not
-fetch, measure or move it before proof, suite or review. Proof retries, review
+refresh it before proof. Proof retries, review
 findings, suite repairs, replanning, tier restarts and builder repairs after a
 publishing recheck do not reopen this allowance. Builder and conflict turns are
 not themselves check rounds. The rule covers build, judge, mechanical and finish;
 a new finish pass starts a new invocation with its own first-round refresh.
 
 The first-round move still leaves the build uncommitted; its next review stays
-full and counted. The shared single builder conflict turn is unchanged. Later
-checks use the held base at `HEAD`, not necessarily the latest remote tip.
+full and counted. Later checks start from the held base, not necessarily the
+latest remote tip. Conflict turns share the bound in the #2498 amendment.
 Publishing still commits and rebases after checks pass; a moved head gets the
 existing suite and uncounted recheck review within `MAX_RECHECKS`. Mechanical
 publishing rechecks still run on the committed rebased head. This amendment does
 not change publishing rechecks or ratify the proposed round budgets.
+
+Amended 2026-12-04, operator decision (#2671): after green named proof and before
+review, fetch the base and predict conflict on the checked tree once per review
+round. This is separate from the first-round refresh, and does not move HEAD,
+the index or the worktree. Record `conflict-prediction` with the measured base
+commit and result, paths on conflict, or the failing step and reason if
+unmeasured. Failed fetches and unmeasurable comparisons leave the round alone,
+as does a clean prediction.
+On conflict, protect the build and use the shared conflict-turn rules against
+the measured commit. Repeat proof before reviewing the resolved tree. This
+keeps the pending round's review budget and spends no publishing recheck.
+
+This includes lock-file rechecks with green proof, planning returns once in
+build, and finish reviews. It excludes proof-only rechecks, mechanical rounds
+without review, and post-push CI repairs under ADR-054. The publishing rebase
+and moved-head checks still run; the base can move during review.
 
 ### 7. Choosing the loop
 
@@ -504,8 +520,9 @@ The exceptions, proof and suite contracts are unchanged.
 ## Amendment 2026-11-19: conflict turns on a moved base (#2498)
 
 The operator supersedes the one-turn limit. Initial finish, pre-check and
-publishing rebases share at most three builder conflict turns per run. The first
-conflict gets a turn. A later conflict gets one only if its attempted base commit
+publishing rebases share at most three builder conflict turns per run. The
+2026-12-04 amendment (#2671) also counts pre-review predictions that reach the
+builder against this bound. The first conflict gets a turn. A later conflict gets one only if its attempted base commit
 differs from the previous turn's target. An unchanged or unmeasured target, a
 conflict after the third turn, or an unresolved turn stops `rebase-conflict` with
 the existing cleanup. The moved-head recheck and review and suite bounds are

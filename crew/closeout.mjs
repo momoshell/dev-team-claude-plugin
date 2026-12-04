@@ -1,22 +1,22 @@
 // crew closeout <lane> — close a merged lane or discard an ended lane with no PR or a CLOSED PR.
 //
-// Remove the worktree without force, delete the local branch and checkpoint ref,
+// Remove the worktree (forcing only a checkpointed dirty discard), delete the local branch and checkpoint ref,
 // then move ~/.crew/dt-<lane> to ~/.crew-journal-archive/dt-<lane> (or a free .archive-<n> suffix).
 // Plain closeout requires a MERGED PR in the worktree's origin repository, with the lane branch's tip as its head.
 // Discard permits stopped or abandoned lanes, published lanes with a done verdict, and quiet lanes without journal state.
 // A recorded PR must be CLOSED, including after accept or a planning return.
 // It refuses tips on neither a remote-tracking ref nor the base. With an absent worktree,
-// discard skips branch checks and uses the saved repository locator for the checkpoint.
+// ordinary discard skips branch checks and uses the saved repository locator for the checkpoint.
 // Checks precede removal; a failed checkpoint deletion or archive move leaves the lane directory for a retry.
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { accessSync, appendFileSync, constants, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { checkpointGitEnv, checkpointRef, readCheckpointRepo } from './checkpoint.mjs'
+import { captureCheckpoint, checkpointGitEnv, checkpointRef, readCheckpointRepo } from './checkpoint.mjs'
 import { createLeanSource, journalState } from './lean-source.mjs'
-import { stateless, supersededReturn } from './lean-journal-order.mjs'
-import { LANE, githubRepo as repoOf, isObject, parseJournalRows, within } from './lane-core.mjs'
+import { baseCiCheck, stateless, supersededReturn } from './lean-journal-order.mjs'
+import { GIT_STATUS_ARGS, HEX_OID, LANE, githubRepo as repoOf, isObject, parseJournalRows, within } from './lane-core.mjs'
 import { reapLaneSeats } from './seat-reap.mjs'
 import { reapWorktreeProcesses } from './worktree-processes.mjs'
 import { parsePrUrl } from './record-pr.mjs'
@@ -44,46 +44,82 @@ function lastPr(rows, lane) {
 }
 
 // Run a command and refuse unless it exits 0.
-function must(run, what, cmd, args, options) {
+function must(run, what, cmd, args, options, inspect = false) {
   const result = run(cmd, args, options)
-  if (!result || result.error || result.status !== 0) refuse(`${what} failed: ${String(result?.stderr || result?.error?.message || '').trim()}`)
+  if (!result || result.error || result.status !== 0 || (inspect && (typeof result.stdout !== 'string' || result.stderr))) refuse(`${what} failed: ${String(result?.stderr || result?.error?.message || '').trim()}`)
   return String(result.stdout ?? '')
+}
+
+function statIfPresent(path) {
+  try { return lstatSync(path) } catch (error) {
+    if (error.code !== 'ENOENT') refuse(`could not inspect ${path}: ${error.code ?? error.message}`)
+    return null
+  }
+}
+
+const canonical = (path) => { try { return typeof path === 'string' && isAbsolute(path) && realpathSync(path) === path } catch { return false } }
+
+function branchAt(run, prefix, ref, env) {
+  const result = run('git', [...prefix, 'rev-parse', '--verify', '--quiet', `${ref}^{commit}`], { env })
+  if (result && !result.error && !result.stderr) {
+    const oid = String(result.stdout ?? '').trim()
+    if (result.status === 0 && HEX_OID.test(oid)) return oid
+    if (result.status === 1 && !oid) return null
+  }
+  refuse(`could not check branch ${ref.slice(11)} in ${prefix.at(-1)}`)
+}
+
+function registrations(text) {
+  if (!text.endsWith('\0\0')) refuse('git worktree list returned no complete registrations')
+  return text.slice(0, -2).split('\0\0').map((entry, index) => {
+    const [path, ...fields] = entry.split('\0')
+    if (!path.startsWith('worktree ') || !isAbsolute(path.slice(9))) refuse('git worktree list returned an invalid registration')
+    return { path: path.slice(9), main: index === 0, head: fields.find((field) => field.startsWith('branch '))?.slice(7),
+      locked: fields.some((field) => /^locked(?: |$)/.test(field)), prunable: fields.some((field) => /^prunable(?: |$)/.test(field)) }
+  })
 }
 
 function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), archiveRoot, stdout, run = defaultRun, renameSync: rename = renameSync, mkdirSync: mkdir = mkdirSync, appendFileSync: append = appendFileSync, alive = probeAlive, kill = process.kill, sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms), now = Date.now } = {}) {
   if (typeof lane !== 'string' || !LANE.test(lane)) refuse('lane must be a lean lane slug')
   const archive = archiveRoot ?? join(dirname(root), '.crew-journal-archive')
+  const laneDir = join(root, `dt-${lane}`)
+  const leaf = join(laneDir, lane), liveTask = join(leaf, 'task')
   const found = createLeanSource({ crewRoot: root, archiveRoot: archive }).resolveLane(lane)
-  if (!found) refuse(`no lean lane ${lane}`)
-  if (found.archived) refuse(`lane ${lane} is already archived`)
-  const taskDir = join(found.dir, 'task'), journal = join(taskDir, 'journal.jsonl')
-  let text
-  if (!within(found.dir, journal) || !within(found.dir, taskDir)) {
-    try { lstatSync(journal); refuse('task journal is missing or resolves outside the lane') } catch (error) {
-      if (!discard || error?.code !== 'ENOENT' || !within(found.dir, dirname(journal))) refuse('task journal is missing or resolves outside the lane')
-      text = null
-    }
+  const journalOnly = discard && (!found || found.archived) && [laneDir, leaf, liveTask].every((path) => statIfPresent(path)?.isDirectory())
+    && !statIfPresent(join(liveTask, 'lean.json')) && statIfPresent(join(liveTask, 'journal.jsonl'))?.isFile()
+    && within(root, liveTask)
+  if (!journalOnly && !found) refuse(`no lean lane ${lane}`)
+  if (!journalOnly && found.archived) refuse(`lane ${lane} is already archived`)
+  const dir = journalOnly ? leaf : found.dir
+  const taskDir = join(dir, 'task')
+  const journal = join(taskDir, 'journal.jsonl')
+  if (!within(root, taskDir) || !within(dir, taskDir)) refuse('task directory resolves outside the lane')
+  const journalStat = statIfPresent(journal)
+  let text = null
+  if (!journalStat) {
+    if (!discard || journalOnly) refuse('task journal is missing or resolves outside the lane')
   } else {
+    if (!journalStat.isFile() || !within(dir, journal)) refuse('task journal is not a contained regular file')
     try { text = readFileSync(journal, 'utf8') } catch (error) { refuse(`task journal unreadable: ${error?.code ?? error?.message}`) }
   }
-  let rows = []
+  let rows = text === null ? [] : journalRows(text)
   const d = { writeFileSync, readFileSync, rmSync, appendFileSync: append, now, alive }
   const notStopped = () => new CloseoutRefusal(`lane ${lane} is not stopped`)
-  if (text !== null) ({ text, rows } = recordDeadRun({ lane, taskDir, journal, text, rows: journalRows(text) }, d, {
+  const locator = rows[0]?.event === 'start-locator' ? rows[0] : null
+  const preLaunch = rows.length > 0 && rows.slice(locator ? 1 : 0).every((row) => row.event === 'worktree-setup' || baseCiCheck(row))
+  if (journalOnly && !preLaunch) refuse(`lane ${lane} has no spec and no pre-launch history`)
+  if (journalOnly && !locator) {
+    const quoted = `'${laneDir.replaceAll("'", "'\\''")}'`
+    refuse(`lane ${lane} has no start locator; identify the owning checkout and lane worktree, then run: git -C '<owning-checkout>' worktree remove '<lane-worktree>' (save any changes before adding --force if dirty); git -C '<owning-checkout>' branch -D ${lane}; rm -rf -- ${quoted}`)
+  }
+  const partial = discard && preLaunch && locator !== null
+  if (text !== null) ({ text, rows } = recordDeadRun({ lane, taskDir, journal, text, rows }, d, {
     changed: notStopped,
     unreadable: (error) => new CloseoutRefusal(`could not record run-died in the task journal: ${error?.code ?? error?.message}`),
   }))
-  let pr, claim, moved = false
+  let pr, claim, moved = false, recoverDirty = partial
   let archivedDir = join(archive, `dt-${lane}`)
-  for (let n = 2; ; n++) {
-    if (!existsSync(archivedDir)) {
-      try { lstatSync(archivedDir) } catch (error) {
-        if (error?.code === 'ENOENT') break
-        refuse(`could not check ${archivedDir}: ${error?.code ?? error?.message}`)
-      }
-    }
-    archivedDir = join(archive, `dt-${lane}.archive-${n}`)
-  }
+  for (let n = 2; statIfPresent(archivedDir); n++) archivedDir = join(archive, `dt-${lane}.archive-${n}`)
   try {
   if (discard) {
     const finishAt = rows.findLastIndex((row) => row.event === 'finish-ready' || row.event === 'finish-decision')
@@ -111,8 +147,10 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
     // A legacy operator PR can follow an open dead run. Only use its prefix for discard eligibility.
     const died = deadRun({ rows: stopRows, taskDir, alive })
     const publishedDone = prAt >= 0 && tail?.event === 'verdict' && tail.status === 'done'
-    if (tail && !(last?.event === 'verdict' && last.status === 'stopped') && !((abandoned || accepted) && tail === lastFinish) && !publishedDone && !died) refuse(`lane ${lane} is not stopped`)
-    const stopAt = !tail ? 0 : died ? stopRows.length : rows.lastIndexOf(last)
+    const stopped = last?.event === 'verdict' && last.status === 'stopped'
+    if (!partial && (tail ? !(stopped || ((abandoned || accepted) && tail === lastFinish) || publishedDone || died) : locator)) refuse(`lane ${lane} is not stopped`)
+    recoverDirty ||= stopped || abandoned || !!died
+    const stopAt = partial || !tail ? 0 : died ? stopRows.length : rows.lastIndexOf(last)
     try { claim = claimStopFile(d, taskDir, stopAt, notStopped, notStopped) } catch { throw notStopped() }
     if (text === null) {
       try { lstatSync(journal); refuse(`lane ${lane} is not stopped`) } catch (error) { if (error?.code !== 'ENOENT') refuse(`lane ${lane} is not stopped`) }
@@ -123,7 +161,11 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
     try { claims = readdirSync(taskDir).filter((name) => /^finish-\d+\.(claim|reclaim)$/.test(name) && name !== basename(claim)) } catch { refuse(`lane ${lane} is not stopped`) }
     for (const name of ['run.pid', ...claims]) {
       let text
-      try { text = readFileSync(join(taskDir, name), 'utf8') } catch (error) {
+      try {
+        const path = join(taskDir, name)
+        if (!lstatSync(path).isFile()) refuse(`lane ${lane} is not stopped`)
+        text = readFileSync(path, 'utf8')
+      } catch (error) {
         if (name === 'run.pid' && error?.code === 'ENOENT') continue
         refuse(`lane ${lane} is not stopped`)
       }
@@ -131,18 +173,21 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
       if (!record || alive(record.pid, record.startedAt) !== false) refuse(`lane ${lane} is not stopped`)
     }
     if (died && !deadRun({ rows: stopRows, taskDir, alive })) refuse(`lane ${lane} is not stopped`)
+    if (partial && (!Number.isSafeInteger(locator.pid) || locator.pid <= 0 || !Number.isSafeInteger(locator.startedAt)
+      || alive(locator.pid, locator.startedAt) !== false || statIfPresent(join(taskDir, 'launch.pending')))) refuse(`lane ${lane} may still be starting`)
   } else pr = lastPr(rows, lane)
 
-  const worktree = found.spec.cwd
-  if (typeof worktree !== 'string' || !worktree) refuse('lean.json names no existing worktree')
+  const spec = found?.archived ? null : found?.spec
+  const worktree = partial ? locator.worktree : spec.cwd
+  if (typeof worktree !== 'string' || !isAbsolute(worktree)) refuse('lane names no absolute worktree')
   if (basename(worktree) !== `dt-${lane}`) refuse(`worktree ${worktree} is not dt-${lane}`)
-  let absent = false
-  try { lstatSync(worktree) } catch (error) {
-    if (error?.code === 'ENOENT') absent = true
-    else refuse('lean.json names no existing worktree')
-  }
-  if (!absent && !isDir(worktree)) refuse('lean.json names no existing worktree')
-  const laneDir = join(root, `dt-${lane}`)
+  const worktreeStat = statIfPresent(worktree)
+  const absent = !worktreeStat
+  if (!absent && (!worktreeStat.isDirectory() || within(worktree, laneDir) || within(laneDir, worktree))) refuse('lane names no worktree directory separate from its crew directory')
+  const base = partial ? locator.base : spec.base
+  if (partial && (locator.lane !== lane || !canonical(locator.commonDir) || typeof base !== 'string' || !base
+    || dir !== leaf || ![laneDir, leaf, taskDir].every((path) => statIfPresent(path)?.isDirectory())
+    || (spec && (spec.cwd !== worktree || spec.branch !== lane || spec.base !== base)))) refuse('invalid start locator')
 
   let view
   if (!discard) {
@@ -151,35 +196,84 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
     if (view?.state !== 'MERGED') refuse(`pull request #${pr.number} is not merged (${String(view?.state)})`)
   }
 
-  let tip, commonDir, branch = 'unchecked'
-  if (!absent) {
-  commonDir = must(run, 'git rev-parse', 'git', ['-C', worktree, 'rev-parse', '--path-format=absolute', '--git-common-dir']).replace(/\n$/, '')
-  if (!isAbsolute(commonDir)) refuse('git rev-parse did not name an absolute common directory')
-  const mainCheckout = dirname(commonDir)
-  if (!discard) {
-    const origin = repoOf(must(run, 'git remote get-url', 'git', ['-C', worktree, 'remote', 'get-url', 'origin']).trim())
-    const prRepo = repoOf(pr.url.replace(/\/pull\/\d+$/, ''))
-    if (!origin || origin !== prRepo) refuse(`pull request ${pr.url} is not in this worktree's origin (${origin ?? 'not a GitHub remote'})`)
+  const env = checkpointGitEnv()
+  const git = (prefix, args, mutation) => must(run, `git ${args.slice(0, 2).join(' ')}`, 'git', [...prefix, ...args], { env, ...mutation }, !mutation)
+  const laneRef = `refs/heads/${lane}`
+  const commonArgs = ['rev-parse', '--path-format=absolute', '--git-common-dir']
+  let tip, commonDir, branch = 'unchecked', repo, removePath, force = false
+  const receipt = join(taskDir, 'closeout-start.json')
+  let approval, recordApproval
+  if (partial) {
+    const saved = statIfPresent(receipt)
+    if (saved) {
+      if (!saved.isFile()) refuse('partial closeout receipt is not a regular file')
+      try { approval = readFileSync(receipt, 'utf8') } catch { refuse('cannot read partial closeout receipt') }
+    }
   }
-  const head = must(run, 'git symbolic-ref', 'git', ['-C', worktree, 'symbolic-ref', '-q', 'HEAD']).trim()
-  if (head !== `refs/heads/${lane}`) refuse(`worktree ${worktree} is on ${head || 'a detached HEAD'}, not ${lane}`)
-  tip = must(run, 'git rev-parse', 'git', ['-C', mainCheckout, 'rev-parse', '--verify', `refs/heads/${lane}^{commit}`]).trim()
-  if (!discard) {
-    if (typeof view.headRefOid !== 'string' || tip !== view.headRefOid) refuse(`branch ${lane} is at ${tip}, not the merged head ${String(view.headRefOid)}`)
-  } else {
-    const base = found.spec.base
-    const refs = ['refs/remotes/', ...(typeof base === 'string' ? [`refs/heads/${base}`] : [])]
-    if (!must(run, 'git for-each-ref', 'git', ['-C', mainCheckout, 'for-each-ref', '--contains', tip, '--format=%(refname)', ...refs]).trim()) refuse(`branch ${lane} tip ${tip} is on neither a remote-tracking ref nor ${base}; push it or delete the branch by hand`)
+  if (absent) {
+    try { commonDir = readCheckpointRepo(taskDir) } catch (error) { refuse(`cannot read checkpoint repository: ${error.code ?? error.message}`) }
+    if (commonDir && git([`--git-dir=${commonDir}`], commonArgs).replace(/\n$/, '') !== commonDir) refuse('invalid checkpoint repository')
   }
-  const processes = reapWorktreeProcesses(worktree, { alive: probeAlive, sleep, now })
-  const printable = (path) => path.replace(/\p{Cc}+/gu, ' ')
-  for (const { pid, executable } of processes.stopped) stdout(`stopped process PID ${pid}: ${printable(executable)}\n`)
-  for (const { pid, executable } of processes.unproven) stdout(`process PID ${pid}: ${printable(executable)}: not proven stopped\n`)
-  for (const { pid, cwd } of processes.cwdOnly) stdout(`process PID ${pid}: cwd only, left running: ${printable(cwd)}\n`)
-  if (!processes.cwdsChecked) stdout('working directories not checked\n')
-  must(run, 'git worktree remove', 'git', ['-C', mainCheckout, 'worktree', 'remove', worktree], { timeout: 0 })
-  must(run, 'git branch -D', 'git', ['-C', mainCheckout, 'branch', '-D', lane])
-  branch = 'deleted'
+  if (!absent || partial) {
+    let registeredPath = worktree
+    if (!absent) {
+      registeredPath = realpathSync(worktree)
+      const at = ['-C', registeredPath]
+      if (git(at, ['rev-parse', '--show-toplevel']).replace(/\n$/, '') !== registeredPath) refuse('lane path is not the worktree root')
+      commonDir = git(at, commonArgs).replace(/\n$/, '')
+      if (!isAbsolute(commonDir)) refuse('git rev-parse did not name an absolute common directory')
+      commonDir = realpathSync(commonDir)
+      if (!discard) {
+        const origin = repoOf(git(at, ['remote', 'get-url', 'origin']).trim())
+        const prRepo = repoOf(pr.url.replace(/\/pull\/\d+$/, ''))
+        if (!origin || origin !== prRepo) refuse(`pull request ${pr.url} is not in this worktree's origin (${origin ?? 'not a GitHub remote'})`)
+      }
+      const head = git(at, ['symbolic-ref', '-q', 'HEAD']).trim()
+      if (head !== laneRef) refuse(`worktree ${worktree} is on ${head || 'a detached HEAD'}, not ${lane}`)
+    }
+    if (partial && (registeredPath !== worktree || (commonDir && commonDir !== locator.commonDir))) refuse('start locator does not match the worktree repository')
+    if (absent) commonDir = locator.commonDir
+    repo = [`--git-dir=${commonDir}`]
+    const entries = registrations(git(repo, ['worktree', 'list', '--porcelain', '-z']))
+    const entry = entries.find(({ path }) => path === registeredPath)
+    if ((!absent && (!entry || entry.prunable)) || (entry && (entry.main || entry.locked || entry.head !== laneRef))
+      || entries.some((other) => other !== entry && other.head === laneRef)) refuse(`worktree ${worktree} is not a removable registration on ${lane}`)
+    if (entry) removePath = registeredPath
+    if (absent) {
+      // A partial start can only retry after a previous closeout validated its live registration.
+      let approved
+      try { if (approval !== undefined) approved = JSON.parse(approval) } catch { refuse('cannot read partial closeout receipt') }
+      if (approved?.worktree !== worktree || approved?.commonDir !== commonDir || !HEX_OID.test(approved?.tip ?? '')) refuse('partial start worktree is absent and has no matching closeout receipt')
+      tip = branchAt(run, repo, laneRef, env)
+      if (tip === approved.tip) branch = 'deleted'
+      else if (tip === null && !entry) branch = 'absent'
+      else refuse(`could not verify branch ${lane} for partial closeout retry`)
+    } else {
+      tip = git(repo, ['rev-parse', '--verify', `${laneRef}^{commit}`]).trim()
+      if (!HEX_OID.test(tip)) refuse(`could not measure branch ${lane}`)
+      if (!discard) {
+        if (typeof view.headRefOid !== 'string' || tip !== view.headRefOid) refuse(`branch ${lane} is at ${tip}, not the merged head ${String(view.headRefOid)}`)
+      } else {
+        const refs = ['refs/remotes/', ...(typeof base === 'string' ? [`refs/heads/${base}`] : [])]
+        const reachable = git(repo, ['for-each-ref', '--contains', tip, '--format=%(refname)', ...refs]).trim().split('\n')
+        if (!reachable.some((ref) => ref.startsWith('refs/remotes/') || (ref !== laneRef && ref === `refs/heads/${base}`))) refuse(`branch ${lane} tip ${tip} is on neither a remote-tracking ref nor ${base}; push it or delete the branch by hand`)
+      }
+      const at = ['-C', registeredPath]
+      const status = git(at, ['-c', 'core.fsmonitor=false', ...GIT_STATUS_ARGS, '--ignore-submodules=none'])
+      if (status && (!status.endsWith('\0') || !recoverDirty)) refuse(`worktree ${worktree} has uncommitted changes or git status could not be measured`)
+      const modules = git(at, ['rev-parse', '--path-format=absolute', '--git-path', 'modules']).replace(/\n$/, '')
+      if (!isAbsolute(modules)) refuse('git did not name an absolute submodule directory')
+      const index = git(at, ['ls-files', '--stage', '-z'])
+      if (index && !index.endsWith('\0')) refuse('git did not return a complete index listing')
+      if (statIfPresent(modules) || index.split('\0').some((row) => row.startsWith('160000 ') && statIfPresent(join(registeredPath, row.slice(row.indexOf('\t') + 1), '.git')))) refuse('cannot remove a worktree with populated submodules')
+      force = !!status
+      branch = 'deleted'
+      if (partial) {
+        const expected = JSON.stringify({ worktree, commonDir, tip })
+        if (approval === undefined) recordApproval = expected
+        else if (approval !== expected) refuse('partial closeout receipt no longer matches the worktree')
+      }
+    }
   } else if (!discard) {
     const parent = dirname(worktree)
     let siblings
@@ -189,39 +283,62 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
     for (const name of siblings) {
       const checkout = join(parent, name)
       if (name === basename(worktree) || !isDir(join(checkout, '.git'))) continue
-      const origin = run('git', ['-C', checkout, 'remote', 'get-url', 'origin'])
+      const origin = run('git', ['-C', checkout, 'remote', 'get-url', 'origin'], { env })
       if (origin && !origin.error && origin.status === 2) continue
-      if (!origin || origin.error || origin.status !== 0) refuse(`could not check origin in ${checkout}; branch ${lane} not checked`)
+      if (!origin || origin.error || origin.status !== 0 || origin.stderr || typeof origin.stdout !== 'string') refuse(`could not check origin in ${checkout}; branch ${lane} not checked`)
       if (repoOf(String(origin.stdout ?? '').trim()) === prRepo) matches.push(checkout)
     }
     if (!matches.length) refuse(`worktree ${worktree} is absent and no checkout of ${prRepo} sits beside it; branch ${lane} not checked`)
     let holder
     for (const checkout of matches) {
-      const result = run('git', ['-C', checkout, 'rev-parse', '--verify', '--quiet', `refs/heads/${lane}^{commit}`])
-      if (!result || result.error || (result.status !== 0 && !(result.status === 1 && !String(result.stdout ?? '').trim()))) refuse(`could not check branch ${lane} in ${checkout}`)
-      if (result.status === 0) {
-        if (holder) refuse(`branch ${lane} is present in more than one checkout; checkout is ambiguous`)
-        holder = checkout
-        tip = String(result.stdout ?? '').trim()
-      }
+      const oid = branchAt(run, ['-C', checkout], laneRef, env)
+      if (oid === null) continue
+      if (holder) refuse(`branch ${lane} is present in more than one checkout; checkout is ambiguous`)
+      holder = checkout
+      tip = oid
     }
     if (holder) {
       if (typeof view.headRefOid !== 'string' || tip !== view.headRefOid) refuse(`branch ${lane} is at ${tip}, not the merged head ${String(view.headRefOid)}`)
-      const worktrees = must(run, 'git worktree list', 'git', ['-C', holder, 'worktree', 'list', '--porcelain'])
-      if (worktrees.split('\n').includes(`worktree ${worktree}`)) must(run, 'git worktree remove', 'git', ['-C', holder, 'worktree', 'remove', worktree], { timeout: 0 })
-      must(run, 'git branch -D', 'git', ['-C', holder, 'branch', '-D', lane])
+      repo = ['-C', holder]
+      const entries = registrations(git(repo, ['worktree', 'list', '--porcelain', '-z']))
+      const entry = entries.find(({ path }) => path === worktree)
+      if ((entry && (entry.main || entry.locked || entry.head !== laneRef)) || entries.some((other) => other !== entry && other.head === laneRef)) refuse(`branch ${lane} is held by a worktree that cannot be removed`)
+      if (entry) removePath = worktree
       branch = 'deleted'
     } else branch = 'absent'
   }
-  const reaped = reapLaneSeats({ dir: found.dir, alive, kill, spawnSync: run, sleep, now })
-  if (absent) {
-    try { commonDir = readCheckpointRepo(taskDir) } catch (error) { refuse(`cannot read checkpoint repository: ${error.code ?? error.message}`) }
+  try {
+    mkdir(archive, { recursive: true })
+    if (within(laneDir, archive) || (!absent && within(worktree, archive)) || statSync(archive).dev !== lstatSync(laneDir).dev) refuse('archive must be outside the lane and on the same filesystem')
+    for (const parent of [archive, dirname(laneDir)]) accessSync(parent, constants.W_OK | constants.X_OK)
+  } catch (error) {
+    if (error instanceof CloseoutRefusal) throw error
+    refuse(`could not prepare archive ${archive}: ${error.code ?? error.message}`)
   }
+  if (force) {
+    const { checkpoint, checkpointReason } = captureCheckpoint({ lane, cwd: worktree, taskDir: realpathSync(taskDir), reuseFrom: commonDir })
+    if (!checkpoint) refuse(`cannot checkpoint dirty worktree: ${checkpointReason}`)
+    stdout(`checkpoint ${checkpoint}: recover with git branch <name> ${checkpoint} before Git collects it\n`)
+  }
+  if (recordApproval) {
+    try { writeFileSync(receipt, recordApproval, { flag: 'wx', mode: 0o600 }) }
+    catch (error) { refuse(`cannot record partial closeout receipt: ${error.code ?? error.message}`) }
+  }
+  if (!absent) {
+    const processes = reapWorktreeProcesses(worktree, { alive: probeAlive, sleep, now })
+    const printable = (path) => path.replace(/\p{Cc}+/gu, ' ')
+    for (const { pid, executable } of processes.stopped) stdout(`stopped process PID ${pid}: ${printable(executable)}\n`)
+    for (const { pid, executable } of processes.unproven) stdout(`process PID ${pid}: ${printable(executable)}: not proven stopped\n`)
+    for (const { pid, cwd } of processes.cwdOnly) stdout(`process PID ${pid}: cwd only, left running: ${printable(cwd)}\n`)
+    if (!processes.cwdsChecked) stdout('working directories not checked\n')
+  }
+  if (removePath) git(repo, ['worktree', 'remove', ...(force ? ['--force'] : []), removePath], { timeout: 0 })
+  if (branch === 'deleted') git(repo, ['branch', '-D', lane], {})
+  const reaped = reapLaneSeats({ dir, alive, kill, spawnSync: run, sleep, now })
   if (commonDir) must(run, 'git checkpoint deletion', 'git', [
     '-c', 'core.hooksPath=/dev/null', `--git-dir=${commonDir}`, 'update-ref', '--no-deref', '-d', checkpointRef(lane),
   ], { cwd: commonDir, env: checkpointGitEnv() })
   try {
-    mkdir(archive, { recursive: true })
     rename(laneDir, archivedDir)
     moved = true
   } catch (error) { refuse(`could not move ${laneDir} to ${archivedDir}: ${error?.code ?? error?.message}`) }
@@ -229,7 +346,7 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
   } finally {
     if (claim) {
       rmSync(claim, { force: true })
-      if (moved) rmSync(join(archivedDir, basename(found.dir), 'task', basename(claim)), { force: true })
+      if (moved) rmSync(join(archivedDir, basename(dir), 'task', basename(claim)), { force: true })
     }
   }
 }

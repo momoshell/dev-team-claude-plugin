@@ -10,14 +10,15 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, dirname, join, posix, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, posix, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { GIT_STATUS_ARGS, LANE } from './lane-core.mjs'
 import { runSuite } from './checks.mjs'
 import { failedBaseRun, readBaseCi } from './base-ci.mjs'
 import { ISSUE_SOURCE, parseBrief, TIERS } from './protocols.mjs'
 import { resolveAgents, loadRoster, snapshotRoster } from './agents.mjs'
-import { writeRunPid } from './run-pid.mjs'
+import { selfStartedAt, writeRunPid } from './run-pid.mjs'
+import { checkpointGitEnv } from './checkpoint.mjs'
 import { holdIdleSleep } from './host-sleep.mjs'
 import { askProvenance, readOperatorMessages } from './brief-provenance.mjs'
 import { OnboardRefusal, requireOnboarded, SUITE_TIMEOUT_DEFAULT_MS, WORKTREE_SETUP_TIMEOUT_MS } from './onboard.mjs'
@@ -58,7 +59,7 @@ function logStdout(line) {
 }
 
 const defaultDeps = () => ({
-  readFileSync, existsSync, mkdirSync, writeFileSync, appendFileSync, rmSync, openSync, closeSync, resolveAgents, snapshotRoster, runSuite, holdIdleSleep,
+  readFileSync, realpathSync, existsSync, mkdirSync, writeFileSync, appendFileSync, rmSync, openSync, closeSync, resolveAgents, snapshotRoster, runSuite, holdIdleSleep,
   spawnSync: (file, args, options) => spawnSync(file, args, { encoding: 'utf8', timeout: 60_000, maxBuffer: 16 * 1024 * 1024, ...options }),
   spawnDetached: (file, args, { cwd, log, env }) => {
     const out = openSync(log, 'a')
@@ -76,7 +77,7 @@ const defaultDeps = () => ({
 })
 
 function git(d, checkout, args) {
-  const result = d.spawnSync('git', ['-C', checkout, ...args])
+  const result = d.spawnSync('git', ['-C', checkout, ...args], { env: checkpointGitEnv() })
   return result.status === 0 ? String(result.stdout).trim() : null
 }
 
@@ -129,6 +130,9 @@ export async function startLane({ briefPath, checkout, allowRedBase = false, dep
   } catch (cause) {
     throw new StartRefusal(`cannot resolve roster ${roster?.files.map((file) => file.path).join(', ') ?? ''}: ${cause.message}`, { cause })
   }
+  try { checkout = d.realpathSync(checkout) } catch (cause) {
+    throw new StartRefusal(`cannot resolve checkout ${checkout}: ${cause.code ?? cause.message}`, { cause })
+  }
   const worktree = join(dirname(checkout), `dt-${lane}`)
   const crewDir = join(d.crewRoot, `dt-${lane}`, lane)
   if (d.existsSync(crewDir)) throw new StartRefusal(`crew lane directory ${crewDir} already exists; pick another lane name or use crew closeout ${lane} or crew closeout ${lane} --discard`)
@@ -136,7 +140,7 @@ export async function startLane({ briefPath, checkout, allowRedBase = false, dep
   const remoteHead = git(d, checkout, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'])
   if (!remoteHead) throw new StartRefusal('cannot read origin/HEAD; repair it with git remote set-head origin --auto')
   const base = remoteHead.replace(/^origin\//, '')
-  const fetch = d.spawnSync('git', ['-C', checkout, 'fetch', '--refmap=', 'origin', `+refs/heads/${base}:refs/remotes/origin/${base}`])
+  const fetch = d.spawnSync('git', ['-C', checkout, 'fetch', '--refmap=', 'origin', `+refs/heads/${base}:refs/remotes/origin/${base}`], { env: checkpointGitEnv() })
   if (fetch.status !== 0) throw new StartRefusal(`cannot fetch ${base} from origin: ${fetch.error?.message || String(fetch.stderr ?? '').trim() || (fetch.signal ? 'git interrupted' : `git exited with status ${fetch.status}`)}${fetch.signal ? ` (signal ${fetch.signal})` : ''}; the lane was not started and the local branch was not used`)
   const baseCommit = git(d, checkout, ['rev-parse', '--verify', `refs/remotes/origin/${base}^{commit}`])
   if (!baseCommit) throw new StartRefusal(`cannot resolve lane base origin/${base}`)
@@ -225,7 +229,26 @@ export async function startLane({ briefPath, checkout, allowRedBase = false, dep
     references.push({ number, title: issueTitle, body })
   }
   const run = runBrief(text, fields.closes, ask, title, references)
-  if (git(d, checkout, ['worktree', 'add', '-b', lane, worktree, baseCommit]) === null) throw new StartRefusal(`git worktree add -b ${lane} ${worktree} ${base} failed in ${checkout}`)
+  const env = checkpointGitEnv()
+  const common = d.spawnSync('git', ['-C', checkout, 'rev-parse', '--path-format=absolute', '--git-common-dir'], { env })
+  const commonPath = String(common.stdout ?? '').replace(/\n$/, '')
+  if (common.error || common.status !== 0 || !isAbsolute(commonPath)) throw new StartRefusal(`cannot measure the Git common directory in ${checkout}`)
+  let commonDir
+  try { commonDir = d.realpathSync(commonPath) } catch (cause) {
+    throw new StartRefusal(`cannot resolve Git common directory ${commonPath}: ${cause.code ?? cause.message}`, { cause })
+  }
+  const added = d.spawnSync('git', ['-C', checkout, 'worktree', 'add', '-b', lane, worktree, baseCommit], { env })
+  if (added.error || added.status !== 0) throw new StartRefusal(`git worktree add -b ${lane} ${worktree} ${base} failed in ${checkout}`)
+  const taskDir = join(crewDir, 'task')
+  const journal = join(taskDir, 'journal.jsonl')
+  const left = `the worktree ${worktree} and branch ${lane} are left for inspection`
+  try {
+    d.mkdirSync(taskDir, { recursive: true })
+    d.appendFileSync(journal, `${JSON.stringify({ event: 'start-locator', lane, at: d.now(), worktree, commonDir, base, pid: process.pid, startedAt: selfStartedAt() })}\n`, { flag: 'wx' })
+  } catch (cause) {
+    throw new StartRefusal(`cannot record recovery journal ${journal}: ${cause.code ?? cause.message}; ${left}; inspect ${crewDir} and clean up by hand`, { cause })
+  }
+  const recover = `${left}; use crew closeout ${lane} --discard`
 
   let setup
   if (project.worktreeSetup !== undefined) {
@@ -234,25 +257,22 @@ export async function startLane({ briefPath, checkout, allowRedBase = false, dep
       if (!setup || !['green', 'red', 'unmeasured'].includes(setup.status) || (setup.status !== 'green' && (typeof setup.reason !== 'string' || !setup.reason))) throw new Error('malformed result')
     } catch { setup = { status: 'unmeasured', reason: 'runner-threw' } }
     const reason = setup.status === 'green' ? null : setup.reason
-    const taskDir = join(crewDir, 'task')
     try {
-      d.mkdirSync(taskDir, { recursive: true })
-      d.appendFileSync(join(taskDir, 'journal.jsonl'), `${JSON.stringify({ event: 'worktree-setup', lane, stage: null, status: setup.status, reason, command: project.worktreeSetup, at: d.now() })}\n`)
+      d.appendFileSync(journal, `${JSON.stringify({ event: 'worktree-setup', lane, stage: null, status: setup.status, reason, command: project.worktreeSetup, at: d.now() })}\n`)
     } catch (error) { logLine(`crew start: worktree setup journal not recorded: ${error.message}`) }
     logLine(`crew start: worktree setup ${setup.status}${reason === null ? '' : `: ${reason}`}`)
     let result
-    try { result = d.spawnSync('git', ['-C', worktree, ...GIT_STATUS_ARGS]) } catch {}
+    try { result = d.spawnSync('git', ['-C', worktree, ...GIT_STATUS_ARGS], { env }) } catch {}
     const prefix = `worktree setup ${setup.status}${setup.status === 'green' ? '' : `: ${setup.reason}`}`
-    const left = `the worktree ${worktree} and branch ${lane} are left for inspection`
-    if (result?.status !== 0 || typeof result.stdout !== 'string' || (result.stdout && !result.stdout.endsWith('\0'))) throw new StartRefusal(`${prefix}; git status could not be read; ${left}`)
+    if (result?.status !== 0 || typeof result.stdout !== 'string' || (result.stdout && !result.stdout.endsWith('\0'))) throw new StartRefusal(`${prefix}; git status could not be read; ${recover}`)
     const fields = result.stdout.split('\0'), paths = []
     for (let i = 0; i < fields.length && fields[i]; i++) {
       const entry = fields[i]
-      if (entry.length < 4 || entry[2] !== ' ' || ((entry[0] === 'R' || entry[0] === 'C') && !fields[i + 1])) throw new StartRefusal(`${prefix}; git status could not be read; ${left}`)
+      if (entry.length < 4 || entry[2] !== ' ' || ((entry[0] === 'R' || entry[0] === 'C') && !fields[i + 1])) throw new StartRefusal(`${prefix}; git status could not be read; ${recover}`)
       paths.push(entry.slice(3))
       if (entry[0] === 'R' || entry[0] === 'C') i++
     }
-    if (paths.length) throw new StartRefusal(`${prefix}; changed or untracked paths:\n- ${paths.join('\n- ')}; ${left}`)
+    if (paths.length) throw new StartRefusal(`${prefix}; changed or untracked paths:\n- ${paths.join('\n- ')}; ${recover}`)
   }
 
   // The run reads a snapshot, so editing the draft cannot change a running lane.
@@ -262,14 +282,13 @@ export async function startLane({ briefPath, checkout, allowRedBase = false, dep
     d.mkdirSync(started, { recursive: true })
     d.writeFileSync(brief, run)
   } catch (cause) {
-    throw new StartRefusal(`cannot snapshot lane ${lane} into ${started}: ${cause.code ?? cause.message}; the worktree ${worktree} and branch ${lane} are left for inspection`, { cause })
+    throw new StartRefusal(`cannot snapshot lane ${lane} into ${started}: ${cause.code ?? cause.message}; ${recover}`, { cause })
   }
 
   const log = join(started, `${lane}.run.log`)
 
   // The lean loop has no boot: the crew directory holds the member metadata `crew show` reads
   // and the spec the detached bridge runs, and the bridge plays each turn itself.
-  const taskDir = join(crewDir, 'task')
   const specPath = join(taskDir, 'lean.json')
   const members = Object.fromEntries(Object.entries(resolved.seats)
     .filter(([, cell]) => cell)
@@ -293,28 +312,43 @@ export async function startLane({ briefPath, checkout, allowRedBase = false, dep
     roster,
   }
   try {
-    d.mkdirSync(taskDir, { recursive: true })
     d.writeFileSync(join(crewDir, 'crew.json'), `${JSON.stringify({ members }, null, 2)}\n`)
-    d.writeFileSync(specPath, `${JSON.stringify(spec, null, 2)}\n`)
+    try { d.writeFileSync(specPath, `${JSON.stringify(spec, null, 2)}\n`, { flag: 'wx' }) }
+    catch (error) {
+      if (error.code === 'EEXIST') throw error
+      // Leave a missing spec, not a partial JSON file that closeout must refuse.
+      try { d.rmSync(specPath, { force: true }) } catch (cause) {
+        throw new Error(`${error.code ?? error.message}; could not clear ${specPath}: ${cause.code ?? cause.message}`, { cause })
+      }
+      throw error
+    }
     if (baseCi) {
       // The archive reader recognizes this prefix when the run list makes the row large.
       const row = { event: 'check', check: 'base-ci', at: d.now(), lane, ...baseCi,
         ...(baseCi.state === 'red' ? { override: true } : {}) }
-      d.appendFileSync(join(taskDir, 'journal.jsonl'), `${JSON.stringify(row)}\n`)
+      d.appendFileSync(journal, `${JSON.stringify(row)}\n`)
     }
   } catch (cause) {
-    throw new StartRefusal(`cannot record lean lane ${lane} in ${crewDir}: ${cause.code ?? cause.message}; the worktree ${worktree} and branch ${lane} are left for inspection`, { cause })
+    throw new StartRefusal(`cannot record lean lane ${lane} in ${crewDir}: ${cause.code ?? cause.message}; ${recover}`, { cause })
   }
+  // A detached child can outlive the starter before either its PID or its first row is recorded.
+  const pending = join(taskDir, 'launch.pending')
+  try { d.writeFileSync(pending, '', { flag: 'wx' }) } catch (cause) {
+    throw new StartRefusal(`cannot record launch intent for ${lane}: ${cause.code ?? cause.message}; ${recover}`, { cause })
+  }
+  const clearPending = () => { try { d.rmSync(pending, { force: true }) } catch (error) { logLine(`crew start: cannot clear launch intent: ${error.message}`) } }
   let pid, startedAt
   try {
     pid = d.spawnDetached(process.execPath, [LEAN, specPath], { cwd: worktree, log, env: process.env })
     startedAt = d.now()
     if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error('no valid pid')
   } catch (cause) {
-    throw new StartRefusal(`cannot launch lane ${lane}; the worktree ${worktree} and branch ${lane} are left for inspection`, { cause })
+    clearPending()
+    throw new StartRefusal(`cannot launch lane ${lane}; ${recover}`, { cause })
   }
   try { d.holdIdleSleep(pid, d) } catch { /* best-effort idle assertion */ }
-  if (!writeRunPid(taskDir, pid, d, startedAt)) logLine('crew start: run pid not recorded; finish, record-pr and closeout cannot prove this run dead')
+  if (writeRunPid(taskDir, pid, d, startedAt)) clearPending()
+  else logLine('crew start: run pid not recorded; finish, record-pr and closeout cannot prove this run dead')
   logLine(`crew start: lane=${lane} loop=lean tier=${tier} shape=${fields.shape} closes=${fields.closes ?? 'none'} pid=${pid}`)
   logLine(`  worktree ${worktree}`)
   logLine(`  brief    ${brief}`)

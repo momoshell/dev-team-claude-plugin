@@ -61,9 +61,13 @@ to inspect the latest ref and `git diff <older-sha> <newer-sha>` to compare SHAs
 from two stopped verdicts. To recover files without overwriting the lane, run
 `git worktree add --detach <fresh-path> refs/crew/<lane>/checkpoint` (or use the
 wanted SHA). Inspect the detached checkout and copy the files you want into the
-lane worktree. A return uses the worktree, not the checkpoint. Save wanted work
-before plain or discard closeout deletes the ref. An archive can show a recorded
-SHA but does not keep the ref alive.
+lane worktree. A return uses the worktree, not the checkpoint. Closeout deletes
+the ref. Before forcing removal of a dirty worktree, discard prints the full
+SHA of a checkpoint of its on-disk tracked and nonignored untracked files. It
+reuses the current ref if the contents match. Run `git branch <name> <commit>`
+in the owning repository before Git collects the commit. The archive does not
+keep it alive. The checkpoint does not save ignored files, index-only changes
+or files inside submodules.
 
 ## Read check results
 
@@ -98,8 +102,10 @@ close out after merge or use `--discard` after the PR is closed.
 A `proof-timeout` stop means every unproven named test timed out on the old
 source or the build. No builder or lead turn follows. The verdict observation
 names the tests, the side that timed out and the `proofTimeoutMs` used. The
-usual recovery is to raise `proofTimeoutMs` in `.crew/project.json` and run
-`crew finish <lane> --return <file>`.
+usual recovery is to raise `proofTimeoutMs` in the lane worktree's
+`.crew/project.json`, then run `crew finish <lane> --return <file>`. After
+rebasing, the finish pass uses the larger of the recorded and approved local
+settings. It falls back to the recorded limit if it cannot verify the change.
 
 A `seat-unmeasured` stop means the seat failed to produce a usable turn after
 its existing single rerun. Inspect both sessions and their `seat-turn` rows
@@ -150,9 +156,9 @@ Merging stays with you. Another planning stop before any build can resume the
 same way. Baseline-only stops still refuse.
 After a build, use `--return` when the existing plan still fits. That finish pass
 keeps the plan and recorded roster; it cannot return work to the planner.
-If a post-build stop's lead names a plan gap or asks to reopen planning, end the lane with
-`crew finish <lane> --abandon` and `crew closeout <lane> --discard`, then start
-it again from its brief so the planner writes a new plan.
+If a post-build stop's lead names a plan gap or asks to reopen planning, run
+`crew closeout <lane> --discard` and start again from the brief. If a returned
+finish pass stopped, run `crew finish <lane> --abandon` before discarding.
 On an escalation, answer the operator question in the file. State the answer for
 the whole class of defects it covers, not just the reported instance. The pass
 re-enters the lane in its own worktree and rebases onto the current base,
@@ -228,12 +234,20 @@ For a stopped lane with no PR or a PR GitHub reports CLOSED, use
 a journal can be discarded if its run is not live. It removes the worktree and
 local branch and archives the lane; it leaves the remote branch and visualizer
 unchanged. It refuses an OPEN or MERGED PR (use plain closeout after merge or
-discard after close), other finish records, a run not proven stopped, uncommitted
-changes, or a tip on neither a remote-tracking ref nor the base. For an unpublished
-finish-ready lane, run `crew finish <lane> --abandon` before discarding. Removal
-is never forced. An absent worktree is skipped on retry and its branch is not
-checked.
-Inspect the lane first: discard removes its worktree.
+discard after close), other finish records, a run not proven stopped, or a tip
+on neither a remote-tracking ref nor the base. For an unpublished finish-ready
+lane, run `crew finish <lane> --abandon` before discarding. Discard can force
+removal of a dirty stopped lane only after saving and printing its checkpoint.
+Plain closeout refuses dirt and never forces removal. Inspect the lane first:
+discard removes its worktree. On retry of an ordinary discard, if the worktree
+is already absent, closeout skips removal and does not check the branch.
+
+If `crew start` left a worktree, branch and journal but no spec, use
+`crew closeout <lane> --discard` from any directory after start has ended.
+Closeout checks the journal's locator against Git's worktree registration.
+For older starts without a locator, closeout refuses and prints the manual
+cleanup commands. Identify the owning checkout and worktree before running
+those commands, and save any changes before forcing removal.
 
 Closeout and discard stop proven seat groups and report unproven ones
 (`reapLaneSeats` in `crew/seat-reap.mjs`). Before removing a present worktree,

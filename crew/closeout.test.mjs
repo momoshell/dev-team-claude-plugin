@@ -6,6 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { main } from './closeout.mjs'
+import { captureCheckpoint, checkpointRef } from './checkpoint.mjs'
 import { decideFinish } from './finish.mjs'
 import { laneRows } from './lanes.mjs'
 import { probeAlive } from './run-pid.mjs'
@@ -48,10 +49,10 @@ function world({ rows = [{ event: 'run-start', lane: LANE }, PR_ROW], cwd, origi
 
 // Records every call in order; git runs for real, gh answers `state` and `headRefOid` (default: the lane tip).
 function runner(state, head, calls) {
-  return (cmd, args) => {
+  return (cmd, args, options) => {
     calls.push([cmd, ...args])
     if (cmd === 'gh') return { status: 0, stdout: JSON.stringify({ state, headRefOid: head }), stderr: '' }
-    return spawnSync(cmd, args, { encoding: 'utf8' })
+    return spawnSync(cmd, args, { encoding: 'utf8', ...options })
   }
 }
 
@@ -59,8 +60,8 @@ const tipOf = (w) => String(git(w.checkout, 'rev-parse', `refs/heads/${LANE}`)).
 
 function close(w, { state = 'MERGED', head = tipOf(w), argv = [LANE], psCommand, psStart = 0, ...extra } = {}) {
   const calls = [], err = [], out = [], run = runner(state, head, calls)
-  const status = main(argv, { root: w.root, archiveRoot: w.archiveRoot, run: (cmd, args) => {
-    if (cmd !== 'ps') return run(cmd, args)
+  const status = main(argv, { root: w.root, archiveRoot: w.archiveRoot, run: (cmd, args, options) => {
+    if (cmd !== 'ps') return run(cmd, args, options)
     const file = join(w.leaf, 'seat-runtime', 'acp-seat-test', 'acp', 'planner', 'pgid')
     const marker = JSON.parse(readFileSync(join(file, '..', '..', '.planner.active.json'), 'utf8'))
     const date = new Date(marker.startedAt + psStart).toString().split(' ')
@@ -299,7 +300,7 @@ test('a lane stopped in plan with no pull request is discarded: worktree and bra
     assert.equal(journal, w.journalText)
     const row = journal.trim().split('\n').map(JSON.parse).find((r) => r.event === 'check')
     assert.deepEqual(JSON.parse(readFileSync(join(archivedTask, row.outputFile), 'utf8')), output)
-    assert.deepEqual(r.calls.filter((c) => c[0] === 'git' && (c.includes('remove') || c.includes('-D'))).map((c) => c.slice(3, 5).join(' ')), ['worktree remove', 'branch -D'])
+    assert.deepEqual(r.calls.filter((c) => c[0] === 'git' && (c.includes('remove') || c.includes('-D'))).map((c) => c.slice(2, 4).join(' ')), ['worktree remove', 'branch -D'])
     assert.ok(!r.calls.some((c) => c[0] === 'gh'))
   } finally { w.done() }
 })
@@ -405,7 +406,7 @@ test('discard tears down a stopped or done lane whose recorded PR is closed unme
       assert.ok(!existsSync(w.laneDir))
       assert.equal(readFileSync(join(w.archiveRoot, `dt-${LANE}`, LANE, 'task', 'journal.jsonl'), 'utf8'), w.journalText)
       assert.deepEqual(r.calls.filter((c) => c[0] === 'gh'), [['gh', 'pr', 'view', PR_ROW.pr.url, '--json', 'state']])
-      assert.deepEqual(r.calls.filter((c) => c[0] === 'git' && (c.includes('remove') || c.includes('-D'))).map((c) => c.slice(3, 5).join(' ')), ['worktree remove', 'branch -D'])
+      assert.deepEqual(r.calls.filter((c) => c[0] === 'git' && (c.includes('remove') || c.includes('-D'))).map((c) => c.slice(2, 4).join(' ')), ['worktree remove', 'branch -D'])
       assert.ok(!r.calls.some((c) => c.includes('push') || c.includes('--force')))
     } finally { w.done() }
   }
@@ -608,17 +609,42 @@ test('discard refuses a lane whose recorded pid is still alive, with nothing cha
   }
 })
 
-test('discard refuses a worktree with uncommitted changes, with nothing changed', () => {
-  const w = world({ rows: STOPPED })
-  try {
-    writeFileSync(join(w.worktree, 'dirty.txt'), 'x\n')
-    const r = close(w, { argv: [LANE, '--discard'] })
-    assert.equal(r.status, 1)
-    assert.match(r.err, /git worktree remove failed/)
-    assert.ok(!r.calls.some((c) => c.includes('--force') || c.includes('-D') || c[0] === 'gh'))
-    assertUnchanged(w)
-    assert.ok(existsSync(join(w.worktree, 'dirty.txt')))
-  } finally { w.done() }
+test('dirty discard prints a recoverable checkpoint before removing the worktree', () => {
+  for (const version of ['no ref', 'same', 'changed']) {
+    const w = world({ rows: STOPPED })
+    try {
+      writeFileSync(join(w.worktree, 'tracked.txt'), 'on disk\n')
+      writeFileSync(join(w.worktree, 'dirty.txt'), 'first\n')
+      let prior
+      if (version !== 'no ref') {
+        const capture = captureCheckpoint({ lane: LANE, cwd: w.worktree, taskDir: join(w.leaf, 'task') })
+        assert.ok(capture.checkpoint, capture.checkpointReason)
+        prior = capture.checkpoint
+      }
+      const content = version === 'changed' ? 'later\n' : 'first\n'
+      writeFileSync(join(w.worktree, 'dirty.txt'), content)
+      const ref = checkpointRef(LANE), calls = [], run = runner('MERGED', tipOf(w), calls)
+      let output = '', printed
+      const r = close(w, { argv: [LANE, '--discard'], stdout: (text) => { output += text }, run: (cmd, args, options) => {
+        if (cmd === 'git' && args.includes('remove') && args.includes('--force')) {
+          printed = /^checkpoint ([a-f0-9]+):/m.exec(output)?.[1]
+          assert.equal(printed, git(w.checkout, 'rev-parse', ref).trim())
+          assert.ok(output.includes(`git branch <name> ${printed}`))
+        }
+        return run(cmd, args, options)
+      } })
+      assert.equal(r.status, 0, r.err)
+      assert.ok(printed, 'forced removal saw the printed checkpoint')
+      if (version === 'same') assert.equal(printed, prior)
+      if (version === 'changed') assert.notEqual(printed, prior)
+      assert.equal(git(w.checkout, 'show', `${printed}:tracked.txt`), 'on disk\n')
+      assert.equal(git(w.checkout, 'show', `${printed}:dirty.txt`), content)
+      assert.equal(gitResult(w.checkout, 'rev-parse', '--verify', '--quiet', ref).status, 1)
+      assert.ok(!existsSync(w.worktree) && !branchExists(w))
+      assert.equal(readFileSync(join(w.archiveRoot, `dt-${LANE}`, LANE, 'task', 'journal.jsonl'), 'utf8'), w.journalText)
+      assert.ok(!calls.some(([cmd]) => cmd === 'gh'))
+    } finally { w.done() }
+  }
 })
 
 test('discard refuses a lean.json naming another lane worktree, with nothing changed', () => {
@@ -713,17 +739,17 @@ test('CL1-CL3 a merged clean lane loses worktree and branch and moves to the arc
     const calls = [], run = runner('MERGED', tipOf(w), calls)
     const r = close(w, { run: (cmd, args, options) => {
       const timeout = options?.timeout ?? 60_000
-      if (cmd === 'git' && args[2] === 'worktree' && args[3] === 'remove' && timeout !== 0 && timeout < 61_000) {
+      if (cmd === 'git' && args[1] === 'worktree' && args[2] === 'remove' && timeout !== 0 && timeout < 61_000) {
         return { error: new Error('spawnSync git ETIMEDOUT') }
       }
-      return run(cmd, args)
+      return run(cmd, args, options)
     } })
     assert.equal(r.status, 0, r.err)
     assert.ok(!existsSync(w.worktree))
     assert.ok(!branchExists(w))
     assert.ok(!existsSync(w.laneDir))
     assert.equal(readFileSync(join(w.archiveRoot, `dt-${LANE}`, LANE, 'task', 'journal.jsonl'), 'utf8'), w.journalText)
-    const effects = calls.filter((c) => c[0] === 'git' && (c.includes('remove') || c.includes('-D'))).map((c) => c.slice(3, 5).join(' '))
+    const effects = calls.filter((c) => c[0] === 'git' && (c.includes('remove') || c.includes('-D'))).map((c) => c.slice(2, 4).join(' '))
     assert.deepEqual(effects, ['worktree remove', 'branch -D'])
     assert.deepEqual(calls.find((c) => c[0] === 'gh'), ['gh', 'pr', 'view', PR_ROW.pr.url, '--json', 'state,headRefOid'])
     assert.equal(probeAlive(execPid), false, 'the detached executable is gone')
@@ -871,7 +897,7 @@ test('CL5 a worktree with uncommitted changes is refused with nothing changed', 
     writeFileSync(join(w.worktree, 'dirty.txt'), 'x\n')
     const r = close(w)
     assert.equal(r.status, 1)
-    assert.match(r.err, /git worktree remove failed/)
+    assert.match(r.err, /worktree .* has uncommitted changes/)
     assertUnchanged(w)
     assert.ok(existsSync(join(w.worktree, 'dirty.txt')))
   } finally { w.done() }

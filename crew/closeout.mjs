@@ -8,20 +8,20 @@
 // It refuses tips on neither a remote-tracking ref nor the base. With an absent worktree,
 // discard skips branch checks and uses the saved repository locator for the checkpoint.
 // Checks precede removal; a failed checkpoint deletion or archive move leaves the lane directory for a retry.
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { checkpointGitEnv, checkpointRef, readCheckpointRepo } from './checkpoint.mjs'
-import { createLeanSource } from './lean-source.mjs'
+import { createLeanSource, journalState } from './lean-source.mjs'
 import { stateless, supersededReturn } from './lean-journal-order.mjs'
 import { LANE, githubRepo as repoOf, isObject, parseJournalRows, within } from './lane-core.mjs'
 import { reapLaneSeats } from './seat-reap.mjs'
 import { reapWorktreeProcesses } from './worktree-processes.mjs'
 import { parsePrUrl } from './record-pr.mjs'
 import { deadRun, parsePidRecord, probeAlive } from './run-pid.mjs'
-import { claimStop } from './finish.mjs'
+import { claimStopFile, recordDeadRun } from './run-died.mjs'
 
 class CloseoutRefusal extends Error {}
 
@@ -33,11 +33,11 @@ function journalRows(text) {
   return parseJournalRows(text, (kind) => refuse(kind === 'malformed' ? 'task journal has a malformed row' : 'task journal has a non-object row'))
 }
 
-function lastPr(rows, lane, taskDir, alive) {
-  const pr = rows.findLast((row) => row.event === 'pr')?.pr
+function lastPr(rows, lane) {
+  const publication = rows.findLast((row) => row.event === 'pr'), pr = publication?.pr
   if (!isObject(pr) || typeof pr.url !== 'string') {
-    const died = deadRun({ rows, taskDir, alive })
-    if (died && !rows.some((row) => row.event === 'pr')) refuse(`run-died: lane ${lane}'s run (pid ${died.pid}) died with no pull request recorded; record it with crew record-pr ${lane} --pr <url>`)
+    const { last, reason } = journalState(rows)
+    if (!publication && reason === 'run-died' && Number.isSafeInteger(last.observation?.pid)) refuse(`run-died: lane ${lane}'s run (pid ${last.observation.pid}) died with no pull request recorded; record it with crew record-pr ${lane} --pr <url>`)
     refuse('task journal records no pull request')
   }
   try { return parsePrUrl(pr.url) } catch { refuse(`task journal records a malformed pull request url: ${pr.url}`) }
@@ -50,15 +50,15 @@ function must(run, what, cmd, args, options) {
   return String(result.stdout ?? '')
 }
 
-function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), archiveRoot, stdout, run = defaultRun, renameSync: rename = renameSync, mkdirSync: mkdir = mkdirSync, alive = probeAlive, kill = process.kill, sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms), now = Date.now } = {}) {
+function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), archiveRoot, stdout, run = defaultRun, renameSync: rename = renameSync, mkdirSync: mkdir = mkdirSync, appendFileSync: append = appendFileSync, alive = probeAlive, kill = process.kill, sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms), now = Date.now } = {}) {
   if (typeof lane !== 'string' || !LANE.test(lane)) refuse('lane must be a lean lane slug')
   const archive = archiveRoot ?? join(dirname(root), '.crew-journal-archive')
   const found = createLeanSource({ crewRoot: root, archiveRoot: archive }).resolveLane(lane)
   if (!found) refuse(`no lean lane ${lane}`)
   if (found.archived) refuse(`lane ${lane} is already archived`)
-  const journal = join(found.dir, 'task', 'journal.jsonl')
+  const taskDir = join(found.dir, 'task'), journal = join(taskDir, 'journal.jsonl')
   let text
-  if (!within(found.dir, journal)) {
+  if (!within(found.dir, journal) || !within(found.dir, taskDir)) {
     try { lstatSync(journal); refuse('task journal is missing or resolves outside the lane') } catch (error) {
       if (!discard || error?.code !== 'ENOENT' || !within(found.dir, dirname(journal))) refuse('task journal is missing or resolves outside the lane')
       text = null
@@ -66,9 +66,14 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
   } else {
     try { text = readFileSync(journal, 'utf8') } catch (error) { refuse(`task journal unreadable: ${error?.code ?? error?.message}`) }
   }
-  const rows = text === null ? [] : journalRows(text)
+  let rows = []
+  const d = { writeFileSync, readFileSync, rmSync, appendFileSync: append, now, alive }
+  const notStopped = () => new CloseoutRefusal(`lane ${lane} is not stopped`)
+  if (text !== null) ({ text, rows } = recordDeadRun({ lane, taskDir, journal, text, rows: journalRows(text) }, d, {
+    changed: notStopped,
+    unreadable: (error) => new CloseoutRefusal(`could not record run-died in the task journal: ${error?.code ?? error?.message}`),
+  }))
   let pr, claim, moved = false
-  const taskDir = join(found.dir, 'task')
   let archivedDir = join(archive, `dt-${lane}`)
   for (let n = 2; ; n++) {
     if (!existsSync(archivedDir)) {
@@ -94,7 +99,7 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
       refuse(`lane has a finish record; use crew finish ${lane}${abandon}`)
     }
     if (prAt >= 0) {
-      pr = lastPr(rows, lane, taskDir, alive)
+      pr = lastPr(rows, lane)
       const viewText = must(run, 'gh pr view', 'gh', ['pr', 'view', pr.url, '--json', 'state'])
       let view
       try { view = JSON.parse(viewText) } catch { refuse('gh pr view returned unparseable output') }
@@ -103,11 +108,12 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
     const tail = rows.findLast((row, index) => !stateless(rows, row, index) && !(publishedAfterReturn && index === finishAt))
     const stopRows = tail?.event === 'pr' ? rows.slice(0, rows.lastIndexOf(tail)) : rows
     const last = stopRows.findLast((row, index) => !stateless(rows, row, index))
+    // A legacy operator PR can follow an open dead run. Only use its prefix for discard eligibility.
     const died = deadRun({ rows: stopRows, taskDir, alive })
     const publishedDone = prAt >= 0 && tail?.event === 'verdict' && tail.status === 'done'
     if (tail && !(last?.event === 'verdict' && last.status === 'stopped') && !((abandoned || accepted) && tail === lastFinish) && !publishedDone && !died) refuse(`lane ${lane} is not stopped`)
     const stopAt = !tail ? 0 : died ? stopRows.length : rows.lastIndexOf(last)
-    try { claim = claimStop({ writeFileSync, readFileSync, rmSync, alive }, lane, taskDir, stopAt) } catch { refuse(`lane ${lane} is not stopped`) }
+    try { claim = claimStopFile(d, taskDir, stopAt, notStopped, notStopped) } catch { throw notStopped() }
     if (text === null) {
       try { lstatSync(journal); refuse(`lane ${lane} is not stopped`) } catch (error) { if (error?.code !== 'ENOENT') refuse(`lane ${lane} is not stopped`) }
     } else {
@@ -125,7 +131,7 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
       if (!record || alive(record.pid, record.startedAt) !== false) refuse(`lane ${lane} is not stopped`)
     }
     if (died && !deadRun({ rows: stopRows, taskDir, alive })) refuse(`lane ${lane} is not stopped`)
-  } else pr = lastPr(rows, lane, join(found.dir, 'task'), alive)
+  } else pr = lastPr(rows, lane)
 
   const worktree = found.spec.cwd
   if (typeof worktree !== 'string' || !worktree) refuse('lean.json names no existing worktree')
@@ -236,7 +242,7 @@ export function main(argv = process.argv.slice(2), deps = {}) {
     return 2
   }
   try {
-    const done = closeoutLane({ lane, discard: extra.length === 1, root: d.root, archiveRoot: d.archiveRoot, stdout: d.stdout, run: d.run, renameSync: d.renameSync, mkdirSync: d.mkdirSync, alive: d.alive, kill: d.kill, sleep: d.sleep, now: d.now })
+    const done = closeoutLane({ lane, discard: extra.length === 1, root: d.root, archiveRoot: d.archiveRoot, stdout: d.stdout, run: d.run, renameSync: d.renameSync, mkdirSync: d.mkdirSync, appendFileSync: d.appendFileSync, alive: d.alive, kill: d.kill, sleep: d.sleep, now: d.now })
     const removal = !done.absent ? `removed ${done.worktree}, deleted branch ${lane} (was ${done.tip})`
       : done.branch === 'deleted' ? `worktree ${done.worktree} already absent; deleted branch ${lane} (was ${done.tip})`
       : done.branch === 'absent' ? `worktree ${done.worktree} and branch ${lane} already absent`

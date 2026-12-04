@@ -332,12 +332,18 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
       reason: nonEmpty(baseCheck.reason) ? baseCheck.reason : null, sha: nonEmpty(baseCheck.baseCommit) ? baseCheck.baseCommit : null,
       recorded_at: rowTime(baseCheck.at), override: baseCheck.override === true } : null
     let ci, ciSettled = false
-    let latest_stage = null, started_at = null, lastAt = null
+    let latest_stage = null, started_at = null, lastAt = null, runDied = false
     for (const row of rows) {
       if (baseCiCheck(row)) continue
       const at = rowTime(row.at)
-      if (row.event === 'run-start') { started_at = at; lastAt = null; ciSettled = false }
-      else if (at !== null && row.event !== 'ci-progress') lastAt = at
+      if (row.event === 'run-start') { started_at = at; lastAt = null; ciSettled = false; runDied = false }
+      else if (row.event === VERDICT_EVENT && row.status === 'stopped' && row.reason === 'run-died') { runDied = true; lastAt = null }
+      else {
+        // Finish passes do not emit run-start. An operator decision or PR alone does not resume the run.
+        if (runDied && (row.event === 'stage-start' || row.event === 'finish-ready'
+          || (row.event === VERDICT_EVENT && ['done', 'stopped'].includes(row.status)))) runDied = false
+        if (!runDied && at !== null && row.event !== 'ci-progress') lastAt = at
+      }
       const stage = nonEmpty(row.stage) ? row.stage : null
       if (stage && row.event !== 'ci-progress') latest_stage = stage
       if (row.event === 'stage-start' && stage) {
@@ -442,7 +448,7 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
     const hand_finished = published?.actor === 'operator'
     const pr_actor = !published ? null : hand_finished ? 'operator' : 'loop'
     let ended_at = null, duration_ms = null
-    if (!running && lastAt !== null) ended_at = lastAt
+    if (!running && !runDied && lastAt !== null) ended_at = lastAt
     if (started_at !== null && ended_at !== null) duration_ms = Date.parse(ended_at) - Date.parse(started_at)
     const turns = rows.filter((row) => row.event === 'seat-turn')
     const fields = { inputTokens: 'billed_input_tokens', outputTokens: 'billed_output_tokens', cachedReadTokens: 'billed_cache_read_tokens', cachedWriteTokens: 'billed_cache_write_tokens' }
@@ -455,13 +461,14 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
     if (!turns.length) pending.tokens = 'no seat-turn rows recorded'
     else if (missing) pending.tokens = nonEmpty(missing.unmeasured?.usage) ? missing.unmeasured.usage : 'usage-malformed'
     const startIndex = rows.findLastIndex((row) => row.event === 'run-start')
-    const endReason = error || !last ? reason : running ? 'the lane is still open: no terminal row recorded'
-      : startIndex >= 0 && startIndex === rows.length - 1 ? 'the lane journal records no row after run-start'
-        : 'lean journal rows after run-start carry no timestamps'
+    const endReason = error || !last ? reason : runDied ? 'run-died: discovery does not establish when the run ended'
+      : running ? 'the lane is still open: no terminal row recorded'
+        : startIndex >= 0 && startIndex === rows.length - 1 ? 'the lane journal records no row after run-start'
+          : 'lean journal rows after run-start carry no timestamps'
     if (ended_at !== null) delete pending.ended_at
     else pending.ended_at = endReason
     if (duration_ms !== null) delete pending.duration_ms
-    else pending.duration_ms = started_at === null ? 'the lane journal records no valid run-start time' : endReason
+    else pending.duration_ms = !runDied && started_at === null ? 'the lane journal records no valid run-start time' : endReason
     if (started_at === null) pending.started_at = 'the lane journal records no valid run-start time'
     const seats = Object.entries(members).map(([role, member]) => ({
       role, agent: nonEmpty(member.agent) ? member.agent : null, model: nonEmpty(member.model) ? member.model : null,

@@ -118,8 +118,11 @@ below, not a journal edit or an assumed automatic restart.
 
 ## Finish it
 
-`crew finish <lane>` reports the current stop, readiness or publication without
-changing the lane. For an escalation it also prints the recorded summary and
+`crew finish <lane>` reports the current stop, readiness or publication.
+If `finish`, `record-pr` or `closeout` finds a proven dead run with no ending
+row, it first records a `run-died` stop. `crew show` and `crew steps` label
+when it was found and the unattributed time since the last journal row.
+For an escalation, `crew finish <lane>` also prints the recorded summary and
 full question.
 
 Use `crew finish <lane> --rebase` only when a done lane's recorded PR is open
@@ -247,8 +250,8 @@ already absent.
   lane recorded as `origin/<base>` (`base` in `task/lean.json`; a local `<base>` does not move on fetch). Then, on
   that rebased tree, run the builder's named tests against old source and build, run the suite,
   and push only if both pass.
-  Then open the PR and run `crew record-pr <lane> --pr <url>`, which appends one
-  operator-marked `pr` row so the lane lists as `done` with the PR URL.
+  Then open the PR and run `crew record-pr <lane> --pr <url>`, which records
+  the operator's PR so the lane lists as `done` with the PR URL.
   `record-pr` accepts a stopped or quiet `ready-for-operator` lane with no
   recorded PR. It does not check that the PR holds the build (`crew/record-pr.mjs`).
 - After the PR merges: `crew closeout <lane>` removes the worktree (never

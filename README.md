@@ -32,7 +32,7 @@ crew start /abs/path/brief.md          # worktree + journal + a detached lane
 crew lanes                              # list lanes from their journals
 crew steps                              # count lane steps and repeat builder triggers
 crew show <lane> [<role>]               # read a seat's recorded session
-crew finish <lane>                      # report a stopped or ready lane, read-only
+crew finish <lane>                      # report a stopped or ready lane; record a proven dead run
 crew finish <lane> --accept | --return <file> | --abandon
 crew record-pr <lane> --pr <url>        # record a PR you finished by hand
 crew closeout <lane>                    # remove a merged lane's worktree and branch

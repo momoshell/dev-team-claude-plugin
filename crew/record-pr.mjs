@@ -1,16 +1,16 @@
 // crew record-pr <lane> --pr <url> — record the PR an operator opened by hand.
 //
-// This appends one operator-marked `pr` row without rewriting or creating the journal.
+// Record a proven dead run before appending the operator-marked `pr` row.
 // The lane must be stopped or quiet and ready-for-operator, with no recorded PR.
-// There is no arbitration against a concurrent writer.
-import { appendFileSync, lstatSync, readFileSync, realpathSync } from 'node:fs'
+import { appendFileSync, lstatSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createLeanSource } from './lean-source.mjs'
 import { stateless, supersededReturn } from './lean-journal-order.mjs'
 import { LANE, parseJournalRows, within } from './lane-core.mjs'
-import { deadRun, parsePidRecord, probeAlive } from './run-pid.mjs'
+import { parsePidRecord, probeAlive } from './run-pid.mjs'
+import { claimStopFile, recordDeadRun } from './run-died.mjs'
 
 class RecordPrRefusal extends Error {}
 
@@ -50,22 +50,35 @@ export function recordPr({ lane, url, root = join(homedir(), '.crew'), append = 
   if (!found) refuse(`no lean lane ${lane}`)
   const taskDir = join(found.dir, 'task')
   const journal = join(taskDir, 'journal.jsonl')
-  if (!within(found.dir, journal)) refuse('task journal is missing or resolves outside the lane')
-  let text
-  try { text = readFileSync(journal, 'utf8') } catch (error) { refuse(`task journal unreadable: ${error?.code ?? error?.message}`) }
-  const rows = parseRows(text)
+  if (!within(found.dir, taskDir) || !within(found.dir, journal)) refuse('task journal is missing or resolves outside the lane')
+  let original
+  try { original = readFileSync(journal, 'utf8') } catch (error) { refuse(`task journal unreadable: ${error?.code ?? error?.message}`) }
+  const changed = () => new RecordPrRefusal(`lane ${lane} is not stopped; stop it and let it go quiet first`)
+  const unreadable = (error) => new RecordPrRefusal(`could not append to the task journal: ${error?.code ?? error?.message}`)
+  const d = { readFileSync, writeFileSync, rmSync, appendFileSync: append, now, alive }
+  const { rows, text } = recordDeadRun({ lane, taskDir, journal, text: original, rows: parseRows(original) }, d, { changed, unreadable })
   if (rows.some((row) => row.event === 'pr')) refuse(`lane ${lane} already records a pull request`)
-  const last = rows.findLast((row, index) => !stateless(rows, row, index) && !supersededReturn(rows, row, index))
+  const at = rows.findLastIndex((row, index) => !stateless(rows, row, index) && !supersededReturn(rows, row, index))
+  const last = rows[at]
   if (last?.event === 'finish-decision' && last.choice === 'abandon') refuse(`lane ${lane} was abandoned with crew finish --abandon and ended unpublished; record-pr does not record a pull request for it`)
   if (last?.event === 'finish-ready') {
     if (!quietReady(found.dir, taskDir, alive)) refuse(`lane ${lane} is ready-for-operator but not proven quiet; wait for its run to exit`)
-  } else if ((last?.event !== 'verdict' || last.status !== 'stopped') && !deadRun({ rows, taskDir, alive })) {
-    refuse(`lane ${lane} is not stopped; stop it and let it go quiet first`)
-  }
-  const row = { event: 'pr', lane, stage: 'operator', actor: 'operator', at: now(), pr }
+  } else if (last?.event !== 'verdict' || last.status !== 'stopped') throw changed()
+  let claim
   try {
+    if (last?.reason === 'run-died' || rows.slice(at + 1).some((row) => row.event === 'finish-uncommit')) {
+      // A finish can be spawning from this stop before its new run.pid or first run row exists.
+      claim = claimStopFile(d, taskDir, at, changed, unreadable)
+      if (readFileSync(journal, 'utf8') !== text || !quietReady(found.dir, taskDir, alive)) throw changed()
+    }
+    const row = { event: 'pr', lane, stage: 'operator', actor: 'operator', at: now(), pr }
     append(realpathSync(journal), `${text.endsWith('\n') ? '' : '\n'}${JSON.stringify(row)}\n`)
-  } catch (error) { refuse(`could not append to the task journal: ${error?.code ?? error?.message}`) }
+  } catch (error) {
+    if (error instanceof RecordPrRefusal) throw error
+    throw unreadable(error)
+  } finally {
+    if (claim) rmSync(claim, { force: true })
+  }
   return { lane, journal, archived: found.archived, pr }
 }
 

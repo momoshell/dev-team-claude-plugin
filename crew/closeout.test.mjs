@@ -71,10 +71,10 @@ function close(w, { state = 'MERGED', head = tipOf(w), argv = [LANE], psCommand,
 
 const branchExists = (w) => gitResult(w.checkout, 'rev-parse', '--verify', '--quiet', `refs/heads/${LANE}`).status === 0
 
-function assertUnchanged(w) {
+function assertUnchanged(w, journalText = w.journalText) {
   assert.ok(existsSync(w.worktree), 'worktree kept')
   assert.ok(branchExists(w), 'branch kept')
-  assert.equal(readFileSync(join(w.leaf, 'task', 'journal.jsonl'), 'utf8'), w.journalText)
+  assert.equal(readFileSync(join(w.leaf, 'task', 'journal.jsonl'), 'utf8'), journalText)
   assert.ok(!existsSync(join(w.archiveRoot, `dt-${LANE}`)), 'no archive destination')
 }
 
@@ -341,7 +341,7 @@ test('a lane whose returned finish pass died is abandoned with crew finish and t
   try {
     const journal = join(w.leaf, 'task', 'journal.jsonl')
     const pidFile = join(w.leaf, 'task', 'run.pid')
-    const decide = (alive) => decideFinish({ lane: LANE, root: w.root, choice: 'abandon', deps: { log: () => {}, alive } })
+    const decide = (alive) => decideFinish({ lane: LANE, root: w.root, choice: 'abandon', deps: { log: () => {}, alive, now: () => 10 } })
     for (const [hasPid, alive] of [[false, () => false], [true, () => true], [true, () => null]]) {
       if (hasPid) writeFileSync(pidFile, '123\n')
       await assert.rejects(decide(alive), { reason: 'finish-running' })
@@ -352,7 +352,8 @@ test('a lane whose returned finish pass died is abandoned with crew finish and t
     assert.deepEqual(result, { lane: LANE, choice: 'abandon' })
     const recorded = readFileSync(journal, 'utf8')
     const rows = recorded.trim().split('\n').map(JSON.parse)
-    assert.equal(rows.length, 6)
+    assert.equal(rows.length, 7)
+    assert.ok(recorded.startsWith(withDeathStop(w, 'triage', 4)))
     assert.ok(Number.isFinite(rows.at(-1).at))
     assert.deepEqual({ ...rows.at(-1), at: 0 }, { event: 'finish-decision', lane: LANE, choice: 'abandon', at: 0, notesSha256: null })
     await assert.rejects(decide((pid) => pid !== 123), { reason: 'finish-decided' })
@@ -466,15 +467,19 @@ test('discard of a closed-PR lane still refuses a finish record and a lane not p
   }
 })
 
+const withDeathStop = (w, stage, index = 0) => w.journalText + jsonl([{ event: 'verdict', lane: LANE, stage: null, status: 'stopped', reason: 'run-died', at: 10, observation: {
+  pid: 123, lastRow: { index, event: 'stage-start', stage, role: null, at: null }, unattributedMs: null, unmeasured: { unattributedMs: 'missing-last-row-time' },
+} }])
+
 test('a dead run with no pull request and no stop verdict is discarded', () => {
   const w = world({ rows: [{ event: 'stage-start', stage: 'plan' }] })
   try {
     writeFileSync(join(w.leaf, 'task', 'run.pid'), '123\n')
-    const r = close(w, { argv: [LANE, '--discard'], alive: () => false })
+    const r = close(w, { argv: [LANE, '--discard'], alive: () => false, now: () => 10 })
     assert.equal(r.status, 0, r.err)
     assert.ok(!existsSync(w.worktree))
     assert.ok(!branchExists(w))
-    assert.equal(readFileSync(join(w.archiveRoot, `dt-${LANE}`, LANE, 'task', 'journal.jsonl'), 'utf8'), w.journalText)
+    assert.equal(readFileSync(join(w.archiveRoot, `dt-${LANE}`, LANE, 'task', 'journal.jsonl'), 'utf8'), withDeathStop(w, 'plan'))
     assert.ok(!r.calls.some((c) => c[0] === 'gh'))
   } finally { w.done() }
 })
@@ -643,15 +648,15 @@ test('closeout usage names --discard and bad discard usage exits 2', () => {
   } finally { w.done() }
 })
 
-test('a dead run with no pull request is refused as run-died naming crew record-pr, with nothing changed', () => {
+test('a dead run with no pull request is refused as run-died naming crew record-pr, with only its stop recorded', () => {
   const w = world({ rows: [{ event: 'stage-start', stage: 'build' }] })
   try {
     writeFileSync(join(w.leaf, 'task', 'run.pid'), '123\n')
-    const r = close(w, { alive: (pid) => pid === 123 ? false : null })
+    const r = close(w, { alive: (pid) => pid === 123 ? false : null, now: () => 10 })
     assert.equal(r.status, 1)
     assert.match(r.err, /run-died.*pid 123.*crew record-pr demo --pr <url>/)
     assert.equal(r.calls.length, 0)
-    assertUnchanged(w)
+    assertUnchanged(w, withDeathStop(w, 'build'))
   } finally { w.done() }
 })
 

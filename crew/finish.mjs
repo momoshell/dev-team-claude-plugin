@@ -18,7 +18,7 @@
 // `--return <file>` uses the file as guidance for the whole run: it resumes planning or runs a post-build
 // finish pass on a finishable stop, dead run or ready lane (counted reviews across passes share three rounds).
 // `--abandon` ends a stopped, dead run or ready lane unpublished. Each appends a `finish-decision` row; a lane takes one decision per stop or ready.
-// Refused, with nothing written: `finish-worktree` (the worktree is gone), `finish-premise` (the lane never reached
+// Refusals write no decision: `finish-worktree` (the worktree is gone), `finish-premise` (the lane never reached
 // a build), `finish-running` (a run is active or has claimed the lane), `finish-published` and
 // `finish-committed` (the build is committed and cannot be proven to be the unpublished HEAD), `finish-no-build`
 // (no schema-valid builder envelope in the journal). A claim whose run is provably gone is
@@ -42,7 +42,8 @@ import { FINISH_REVIEW_ROUNDS, checkRepublish, composeLanePrBody, openPullReques
 import { HEX_OID, LANE, describeError, isObject, parseJournalRows, within } from './lane-core.mjs'
 import { journalState, stopDetails } from './lean-source.mjs'
 import { AGENT_ROLES, TIERS, validateEnvelope } from './protocols.mjs'
-import { deadRun, parsePidRecord, pidRecord, probeAlive, selfStartedAt, writeRunPid } from './run-pid.mjs'
+import { parsePidRecord, pidRecord, probeAlive, writeRunPid } from './run-pid.mjs'
+import { claimStopFile, recordDeadRun } from './run-died.mjs'
 import { holdIdleSleep } from './host-sleep.mjs'
 import { OnboardRefusal, requireOnboarded } from './onboard.mjs'
 import { reapLaneSeats } from './seat-reap.mjs'
@@ -96,17 +97,28 @@ function loadLane(d, lane, crewRoot) {
   if (typeof lane !== 'string' || !LANE.test(lane)) throw new FinishRefusal('finish-unreadable', `${JSON.stringify(lane)} is not a lane name`)
   const taskDir = join(crewRoot, `dt-${lane}`, lane, 'task')
   const spec = readJson(d, join(taskDir, 'lean.json'), 'the lane spec')
-  let journalText
-  try { journalText = d.readFileSync(join(taskDir, 'journal.jsonl'), 'utf8') } catch (error) {
+  const journal = join(taskDir, 'journal.jsonl')
+  let text
+  try { text = d.readFileSync(journal, 'utf8') } catch (error) {
     throw new FinishRefusal('finish-unreadable', `cannot read the lane journal: ${error?.code ?? error?.message}`)
   }
-  const rows = parseJournalRows(journalText, (kind) => {
+  const rows = parseJournalRows(text, (kind) => {
     if (kind === 'malformed') throw new FinishRefusal('finish-unreadable', 'the lane journal has a malformed row')
   })
   const recordedTier = spec.tier
   // ADR-055 §7: a recorded raise survives a finish run.
   for (const row of rows) if (row.event === 'tier-raised' && TIERS.includes(row.to) && TIERS.indexOf(row.to) > TIERS.indexOf(spec.tier)) spec.tier = row.to
-  return { taskDir, spec, rows, recordedTier }
+  return { lane, taskDir, journal, text, spec, rows, recordedTier }
+}
+
+function recordLaneEnd(d, crewRoot, loaded) {
+  const { lane, journal, spec, taskDir } = loaded
+  if (spec?.id !== lane) throw new FinishRefusal('finish-unreadable', `lane ${lane}'s spec does not match its journal location`)
+  if (!within(crewRoot, taskDir) || !within(dirname(taskDir), taskDir) || !within(dirname(taskDir), journal)) throw new FinishRefusal('finish-unreadable', 'the lane journal resolves outside the lane')
+  return { ...loaded, ...recordDeadRun(loaded, d, {
+    changed: (claim) => new FinishRefusal('finish-running', claim ? `lane ${lane} may still be running; claim ${claim}` : `lane ${lane} changed while recording its stop`),
+    unreadable: (error) => new FinishRefusal('finish-unreadable', `cannot record run-died in the lane journal: ${error?.code ?? error?.message}`),
+  }) }
 }
 
 function requireWorktree(d, spec) {
@@ -224,27 +236,9 @@ function launch(d, { crewRoot, taskDir, spec, finish, claim, recovery }) {
 }
 
 export function claimStop(d, lane, taskDir, at) {
-  // The claim is exclusive and names the stop it finishes, so two calls before the run's first row cannot both spawn.
-  const claim = join(taskDir, `finish-${at}.claim`)
-  const self = pidRecord(process.pid, selfStartedAt())
-  try { d.writeFileSync(claim, self, { flag: 'wx' }) } catch (error) {
-    if (error?.code !== 'EEXIST') throw new FinishRefusal('finish-unreadable', `cannot claim lane ${lane}: ${error?.code ?? error?.message}`)
-    const running = () => new FinishRefusal('finish-running', `lane ${lane} may still be running; claim ${claim}`)
-    let text, record
-    try {
-      text = d.readFileSync(claim, 'utf8')
-      record = parsePidRecord(text)
-      if (!record || d.alive(record.pid, record.startedAt) !== false) throw running()
-    } catch { throw running() }
-    const lock = join(taskDir, `finish-${at}.reclaim`)
-    try { d.writeFileSync(lock, self, { flag: 'wx' }) } catch { throw running() }
-    try {
-      if (d.readFileSync(claim, 'utf8') !== text || d.alive(record.pid, record.startedAt) !== false) throw running()
-      d.rmSync(claim)
-      d.writeFileSync(claim, self, { flag: 'wx' })
-    } catch { throw running() } finally { d.rmSync(lock, { force: true }) }
-  }
-  return claim
+  return claimStopFile(d, taskDir, at,
+    (claim) => new FinishRefusal('finish-running', `lane ${lane} may still be running; claim ${claim}`),
+    (error) => new FinishRefusal('finish-unreadable', `cannot claim lane ${lane}: ${error?.code ?? error?.message}`))
 }
 
 const onLaneBranch = (d, spec) => {
@@ -306,19 +300,15 @@ function planningReturn(d, taskDir, rows, stopped, stopAt) {
   }
 }
 
-// The parent records the reset before launch; it is not run evidence. Keep decision row offsets.
-const finishStateRows = (rows) => rows.map((row) => row.event === 'finish-uncommit' ? {} : row)
-
 function stoppedLane(d, lane, taskDir, rows, allowPlanning = false) {
-  const died = deadRun({ rows: finishStateRows(rows), taskDir, readFileSync: d.readFileSync, alive: d.alive })
-  const stopped = died ? { event: 'verdict', status: 'stopped', stage: null, reason: 'run-died', observation: died } : rows.findLast((row) => row.event === 'verdict' && row.status === 'stopped')
+  const stopped = rows.findLast((row) => row.event === 'verdict' && row.status === 'stopped')
   if (!stopped) throw new FinishRefusal('finish-premise', `lane ${lane} has not stopped`)
   // A stop the loop writes after a stage closed carries stage null, so the stage it stopped in is the last one started.
-  const stopAt = died ? rows.length : rows.lastIndexOf(stopped)
+  const stopAt = rows.lastIndexOf(stopped)
   const stoppedIn = rows.slice(0, stopAt).findLast((row) => row.event === 'stage-start')?.stage ?? stopped.stage
   const planning = allowPlanning ? planningReturn(d, taskDir, rows, stopped, stopAt) : null
   if (!planning && [stopped.stage, stoppedIn].some((stage) => stage === 'plan' || stage === 'baseline')) throw new FinishRefusal('finish-premise', `lane ${lane} stopped in the ${stoppedIn} stage, before any build`)
-  return { stopped, stopAt, died, planning }
+  return { stopped, stopAt, planning }
 }
 
 // Legacy decisions have no launch boundary and retain their chronological meaning.
@@ -326,10 +316,10 @@ const decidedAt = (row, at) => row.event === 'finish-decision' && (row.launchedA
 
 function reportLane({ lane, root, deps = {} }) {
   const d = { ...defaultDeps(), ...deps }
-  const { taskDir, spec, rows } = loadLane(d, lane, root ?? d.crewRoot)
+  const crewRoot = root ?? d.crewRoot
+  const { spec, rows } = recordLaneEnd(d, crewRoot, loadLane(d, lane, crewRoot))
   requireWorktree(d, spec)
-  const stateRows = finishStateRows(rows)
-  const { last, status } = journalState(stateRows)
+  const { last, status } = journalState(rows)
   const pr = rows.findLast((row) => row.event === 'pr'), url = pr?.pr?.url
   if (pr && (status === 'done' || (last === pr && isObject(pr.pr) && pr.awaitingCi !== true))) {
     d.log(`crew finish: lane=${lane} published ${url ?? ''}`)
@@ -343,12 +333,11 @@ function reportLane({ lane, root, deps = {} }) {
     d.log(`crew finish: lane=${lane} stop=finish-ready`)
     return
   }
-  const died = deadRun({ rows: stateRows, taskDir, readFileSync: d.readFileSync, alive: d.alive })
-  if (!died && !(last?.event === 'verdict' && last.status === 'stopped')) {
+  if (!(last?.event === 'verdict' && last.status === 'stopped')) {
     if (rows.some((row) => row.event === 'verdict' && row.status === 'stopped')) throw new FinishRefusal('finish-running', `lane ${lane} has run again since it stopped`)
     throw new FinishRefusal('finish-premise', `lane ${lane} has not stopped`)
   }
-  const reason = died ? 'run-died' : last.reason
+  const { reason } = last
   d.log(`crew finish: lane=${lane} stop=${reason}${url ? ` ${url}` : ''}`)
   if (reason === 'seat-escalated' || reason === 'lead-escalated') {
     const { summary, question } = stopDetails(last.observation)
@@ -363,14 +352,26 @@ function reapDeadRunSeats(d, taskDir) {
   for (const record of reaped.unproven) d.log(`seat ${record.role}${record.pgid == null ? '' : ` pgid ${record.pgid}`}: not proven stopped`)
 }
 
+// The recorded stop is history. Re-prove ownership under the current stop claim before recovering seats or launching.
+function requireDeadRecovery(d, lane, taskDir, stopped) {
+  let record
+  try {
+    record = parsePidRecord(d.readFileSync(join(taskDir, 'run.pid'), 'utf8'))
+    if (record && record.pid === stopped.observation?.pid && record.startedAt === stopped.observation?.startedAt && d.alive(record.pid, record.startedAt) === false) return record
+  } catch { /* no current proof */ }
+  throw new FinishRefusal('finish-running', `lane ${lane}'s run is no longer proven dead`)
+}
+
 export function finishLane({ lane, root, deps = {}, guidance, priorReviewRounds = 0, recoveredStopAt, expected }) {
   const d = { ...defaultDeps(), ...deps }
   const crewRoot = root ?? d.crewRoot
-  const { taskDir, spec, rows, recordedTier } = loadLane(d, lane, crewRoot)
-  if (expected && (JSON.stringify(rows) !== JSON.stringify(expected.rows) || JSON.stringify(spec) !== JSON.stringify(expected.spec) || recordedTier !== expected.recordedTier)) throw new FinishRefusal('finish-running', `lane ${lane} changed while claiming its decision`)
+  const current = loadLane(d, lane, crewRoot)
+  if (expected && !isDeepStrictEqual(current, expected)) throw new FinishRefusal('finish-running', `lane ${lane} changed while claiming its decision`)
+  const loaded = expected ? current : recordLaneEnd(d, crewRoot, current)
+  const { taskDir, spec, rows, recordedTier } = loaded
   requireWorktree(d, spec)
-  const { stopped, stopAt, died, planning } = stoppedLane(d, lane, taskDir, rows, guidance !== undefined)
-  if (expected?.died && died?.pid !== expected.died.pid) throw new FinishRefusal('finish-running', `lane ${lane}'s run is no longer proven dead`)
+  const { stopped, stopAt, planning } = stoppedLane(d, lane, taskDir, rows, guidance !== undefined)
+  const died = stopped.reason === 'run-died'
   // A row after the stop means a run has re-entered the lane since: a second finish would race it.
   if (rows.slice(stopAt + 1).some((row) => row.event === 'stage-start' || row.event === 'finish-ready')) throw new FinishRefusal('finish-running', `lane ${lane} has run again since it stopped`)
 
@@ -405,11 +406,12 @@ export function finishLane({ lane, root, deps = {}, guidance, priorReviewRounds 
   if (guidance !== undefined) Object.assign(finish, { guidance, priorReviewRounds })
   if (!planning && (died || recoveredStopAt !== undefined)) finish.recoveredStopAt = Math.min(recoveredStopAt ?? stopAt, stopAt)
   const claim = claimStop(d, lane, taskDir, stopAt)
+  let recovery
   try {
     // A previous claimant may have finished while this call was probing the remote.
-    const current = loadLane(d, lane, crewRoot)
-    if (JSON.stringify(current.rows) !== JSON.stringify(rows) || JSON.stringify(current.spec) !== JSON.stringify(spec) || current.recordedTier !== recordedTier) throw new FinishRefusal('finish-running', `lane ${lane} changed while claiming its stop`)
+    if (!isDeepStrictEqual(loadLane(d, lane, crewRoot), loaded)) throw new FinishRefusal('finish-running', `lane ${lane} changed while claiming its stop`)
     requireWorktree(d, spec)
+    if (died) recovery = requireDeadRecovery(d, lane, taskDir, stopped)
     if (standing) {
       const local = d.git(spec.cwd, ['rev-parse', 'HEAD'])
       if (local?.status !== 'green' || String(local.stdout ?? '').trim() !== undo.head) throw new FinishRefusal('finish-committed', `lane ${lane}'s committed build is not the checkout HEAD`)
@@ -425,7 +427,7 @@ export function finishLane({ lane, root, deps = {}, guidance, priorReviewRounds 
     try { d.rmSync(claim, { force: true }) } catch { /* the validation, reset or journal error is the one reported */ }
     throw error
   }
-  return launch(d, { crewRoot, taskDir, spec, finish, claim, recovery: died })
+  return launch(d, { crewRoot, taskDir, spec, finish, claim, recovery })
 }
 
 const NOTES_HEADING = '## Operator notes'
@@ -473,18 +475,17 @@ export async function decideFinish({ lane, root, choice, file, deps = {} }) {
   const d = { ...defaultDeps(), ...deps }
   const crewRoot = root ?? d.crewRoot
   if (!['accept', 'return', 'abandon'].includes(choice)) throw new FinishRefusal('finish-unreadable', `${JSON.stringify(choice)} is not a decision`)
-  const { taskDir, spec, rows, recordedTier } = loadLane(d, lane, crewRoot)
-  const stateRows = finishStateRows(rows)
-  const { status, running } = journalState(stateRows)
+  const loaded = recordLaneEnd(d, crewRoot, loadLane(d, lane, crewRoot))
+  const { taskDir, spec, rows, recordedTier } = loaded
+  const { status, running } = journalState(rows)
   const readyAt = rows.findLastIndex((row) => row.event === 'finish-ready')
   // A stage in the new run can precede the parent's return decision, leaving journalState ready.
   const active = running || status === 'returned' || (status === 'ready-for-operator' && rows.slice(readyAt + 1).some((row) => row.event === 'run-start' || row.event === 'stage-start'))
   const published = rows.some((row) => row.event === 'pr')
-  const died = !(published && choice === 'abandon') && deadRun({ rows: stateRows, taskDir, readFileSync: d.readFileSync, alive: d.alive })
-  if (published && (choice === 'abandon' || !active || died)) throw new FinishRefusal('finish-published', `lane ${lane} already has a recorded PR; close the PR before discarding the lane or fix the branch by hand`)
-  if (active && !died) throw new FinishRefusal('finish-running', `lane ${lane} is running`)
-  const stopAt = died ? rows.length : rows.findLastIndex((row) => row.event === 'verdict' && row.status === 'stopped')
-  if (choice === 'return' && (died || stopAt > readyAt)) {
+  if (published && (choice === 'abandon' || !active)) throw new FinishRefusal('finish-published', `lane ${lane} already has a recorded PR; close the PR before discarding the lane or fix the branch by hand`)
+  if (active) throw new FinishRefusal('finish-running', `lane ${lane} is running`)
+  const stopAt = rows.findLastIndex((row) => row.event === 'verdict' && row.status === 'stopped')
+  if (choice === 'return' && stopAt > readyAt) {
     if (rows.slice(stopAt + 1).some((row) => decidedAt(row, stopAt))) throw new FinishRefusal('finish-decided', `lane ${lane} already has a decision on this stop`)
     if (typeof file !== 'string') throw new FinishRefusal('finish-unreadable', '--return needs a guidance file')
     const notes = readText(d, file, 'the guidance file')
@@ -508,7 +509,7 @@ export async function decideFinish({ lane, root, choice, file, deps = {} }) {
     const claim = claimDecision(d, lane, taskDir, stopAt)
     let launched = false
     try {
-      const started = finishLane({ lane, root: crewRoot, deps: d, guidance: notes, priorReviewRounds, recoveredStopAt, expected: { rows, spec, recordedTier, died } })
+      const started = finishLane({ lane, root: crewRoot, deps: d, guidance: notes, priorReviewRounds, recoveredStopAt, expected: loaded })
       launched = true
       d.appendFileSync(join(taskDir, 'journal.jsonl'), `${JSON.stringify({ event: 'finish-decision', lane, choice, at: d.now(), launchedAt: rows.length, notesSha256: createHash('sha256').update(notes).digest('hex'), ...retainReturnNotes(d, taskDir, notes) })}\n`)
       return { ...started, choice }
@@ -522,22 +523,26 @@ export async function decideFinish({ lane, root, choice, file, deps = {} }) {
     if (rows.slice(stopAt + 1).some((row) => decidedAt(row, stopAt))) throw new FinishRefusal('finish-decided', `lane ${lane} already has a decision on this stop`)
     if (rows.slice(stopAt + 1).some((row) => row.event === 'stage-start' || row.event === 'finish-ready')) throw new FinishRefusal('finish-running', `lane ${lane} has run again since it stopped`)
     const claim = claimDecision(d, lane, taskDir, stopAt)
+    let stopClaim
     try {
-      if (died) {
-        const current = loadLane(d, lane, crewRoot).rows
-        if (current.length !== rows.length || deadRun({ rows: finishStateRows(current), taskDir, readFileSync: d.readFileSync, alive: d.alive })?.pid !== died.pid) throw new FinishRefusal('finish-running', `lane ${lane}'s run is no longer proven dead`)
+      if (rows[stopAt].reason === 'run-died') {
+        stopClaim = claimStop(d, lane, taskDir, stopAt)
+        if (!isDeepStrictEqual(loadLane(d, lane, crewRoot), loaded)) throw new FinishRefusal('finish-running', `lane ${lane} changed while claiming its stop`)
+        requireDeadRecovery(d, lane, taskDir, rows[stopAt])
         reapDeadRunSeats(d, taskDir)
       }
       d.appendFileSync(join(taskDir, 'journal.jsonl'), `${JSON.stringify({ event: 'finish-decision', lane, choice, at: d.now(), notesSha256: null })}\n`)
     } catch (error) {
       try { d.rmSync(claim, { force: true }) } catch { /* the decision error is the one reported */ }
       throw error
+    } finally {
+      if (stopClaim) d.rmSync(stopClaim, { force: true })
     }
     d.log(`crew finish: lane=${lane} abandoned`)
     return { lane, choice }
   }
   // A run that started or stopped after the ready row means the lane's last run did not end finish-ready.
-  if (died || readyAt < 0 || rows.slice(readyAt + 1).some((row) => row.event === 'stage-start' || (row.event === 'verdict' && row.status === 'stopped'))) throw new FinishRefusal('finish-not-ready', `lane ${lane}'s last run did not end finish-ready`)
+  if (readyAt < 0 || stopAt > readyAt || rows.slice(readyAt + 1).some((row) => row.event === 'stage-start')) throw new FinishRefusal('finish-not-ready', `lane ${lane}'s last run did not end finish-ready`)
   if (rows.slice(readyAt + 1).some((row) => decidedAt(row, readyAt))) throw new FinishRefusal('finish-decided', `lane ${lane} already has a decision on this finish run`)
   const ready = rows[readyAt]
   if (choice === 'return' && typeof file !== 'string') throw new FinishRefusal('finish-unreadable', '--return needs a guidance file')
@@ -549,7 +554,8 @@ export async function decideFinish({ lane, root, choice, file, deps = {} }) {
     if (previous?.stop?.reason === 'run-died' && Number.isSafeInteger(previous.recoveredStopAt)
       && previous.recoveredStopAt >= 0 && previous.recoveredStopAt <= readyAt) {
       recoveredStopAt = previous.recoveredStopAt
-      stopped = { reason: 'run-died', observation: previous.stop.observation }
+      // Older finish specs were launched without a journaled death stop.
+      if (stopped?.reason !== 'run-died') stopped = { reason: 'run-died', observation: previous.stop.observation }
     }
     if (!stopped) throw new FinishRefusal('finish-premise', `lane ${lane} has no stop before its finish-ready row`)
     reviewStart = finishReviewStart(rows, readyAt, recoveredStopAt)
@@ -787,9 +793,10 @@ function publishedBodySeed(rows, last, publication, recordedTier) {
 
 async function republishLane(lane, deps) {
   const d = { ...defaultDeps(), ...deps }, crewRoot = d.crewRoot
-  const loaded = loadLane(d, lane, crewRoot)
+  const initial = loadLane(d, lane, crewRoot)
+  if (initial.spec.id !== lane || initial.spec.taskDir !== initial.taskDir) throw new FinishRefusal('finish-unreadable', `lane ${lane}'s spec does not match its journal location`)
+  const loaded = recordLaneEnd(d, crewRoot, initial)
   const { taskDir, rows, spec, recordedTier } = loaded
-  if (spec.id !== lane || spec.taskDir !== taskDir) throw new FinishRefusal('finish-unreadable', `lane ${lane}'s spec does not match its journal location`)
   const { last, status, running } = journalState(rows)
   const requireQuiet = () => {
     let record

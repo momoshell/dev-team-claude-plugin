@@ -18,6 +18,15 @@ export function parseJournalRows(text, refuse) {
   return rows
 }
 
+export function isoTime(value) {
+  const date = /^(\d{4}-\d{2}-\d{2})(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/.exec(value)?.[1]
+  // Date.parse accepts dates such as February 30 by rolling into March.
+  if (!date || new Date(date).toJSON()?.slice(0, 10) !== date) return NaN
+  return Date.parse(value)
+}
+
+export const journalTime = (at) => typeof at === 'string' ? isoTime(at) : Number.isFinite(at) ? new Date(at).getTime() : NaN
+
 export function within(root, path) {
   try {
     const base = realpathSync(root), real = realpathSync(path)

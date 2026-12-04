@@ -1,20 +1,13 @@
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { parseArgs } from 'node:util'
+import { isoTime, journalTime } from './lane-core.mjs'
 import { createLeanSource } from './lean-source.mjs'
 import { TIERS } from './protocols.mjs'
 
 const REPAIR = Object.freeze({ 'suite-repair': 'suite-red', 'ci-repair': 'ci-red', conflict: 'rebase-conflict' })
 const TRIGGERS = Object.freeze([...Object.values(REPAIR), 'fast-check-red', 'proof-unproven', 'review-changes', 'finish-triage', 'replan', 'unclassified'])
 
-function isoTime(value) {
-  const date = /^(\d{4}-\d{2}-\d{2})(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/.exec(value)?.[1]
-  // Date.parse accepts dates such as February 30 by rolling into March.
-  if (!date || new Date(date).toJSON()?.slice(0, 10) !== date) return NaN
-  return Date.parse(value)
-}
-
-const journalTime = (at) => typeof at === 'string' ? isoTime(at) : Number.isFinite(at) ? new Date(at).getTime() : NaN
 const printTime = (at) => new Date(at).toJSON()
 
 function* stoppedVerdicts(rows) {
@@ -141,8 +134,11 @@ function report(source, since, now) {
     for (const { row, kind } of stoppedVerdicts(rows)) {
       const [reason, stage, role] = kind
       const key = JSON.stringify(kind), time = journalTime(row.at)
-      const { question, checks } = row.observation ?? {}
-      stops.push({ lane: found.lane, at: printTime(time), reason, stage, role, question })
+      const { question, checks, unattributedMs } = row.observation ?? {}
+      const at = printTime(time)
+      stops.push({ lane: found.lane, at, reason, stage, role, question, ...(reason === 'run-died' ? {
+        found_at: at, unattributed_ms: Number.isFinite(unattributedMs) && unattributedMs >= 0 ? unattributedMs : null,
+      } : {}) })
       if (!kinds.has(key)) kinds.set(key, { reason, stage, role, stops: 0, lanes: new Set(), first_at: Infinity, last_at: -Infinity, buckets: Object.create(null) })
       const group = kinds.get(key)
       group.stops++
@@ -192,7 +188,7 @@ function report(source, since, now) {
 
 const counts = (values) => Object.entries(values).map(([key, count]) => `${key}: ${count}`).join(', ') || 'none'
 
-function printText({ lanes, totals, stops_by_kind, rebase_conflict_paths }, stdout) {
+function printText({ lanes, totals, stops_by_kind, stops, rebase_conflict_paths }, stdout) {
   for (const lane of lanes) {
     const name = `${lane.lane}${lane.archived ? ' (archived)' : ''}`
     stdout(lane.reason ? `${name} | excluded: ${lane.reason}\n` : [
@@ -212,6 +208,9 @@ function printText({ lanes, totals, stops_by_kind, rebase_conflict_paths }, stdo
     const label = [kind.reason ?? 'unknown reason', kind.stage ?? 'unknown stage', kind.role].filter((value) => value !== null).join(' / ')
     const buckets = Object.entries(kind.buckets).map(([bucket, n]) => `${bucket}: ${n} of ${kind.stops} stops`)
     stdout(`${label}${kind.new ? ' (new)' : ''} | ${kind.stops} stops in ${kind.lanes} lanes | first: ${kind.first_at ?? 'unknown'}, last: ${kind.last_at ?? 'unknown'}${buckets.length ? ` | ${buckets.join(', ')}` : ''}\n`)
+  }
+  for (const stop of stops) if (stop.reason === 'run-died') {
+    stdout(`${stop.lane} | run-died found at: ${stop.found_at ?? 'unknown'} | unattributed: ${stop.unattributed_ms === null ? 'unknown' : `${stop.unattributed_ms} ms`}\n`)
   }
   const { lanes_with_conflicts_lists, paths } = rebase_conflict_paths
   stdout(`Rebase-conflict paths: ${lanes_with_conflicts_lists} lanes with a conflicts list\n`)

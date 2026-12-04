@@ -277,6 +277,8 @@ already absent.
   its tip must match the PR head before deletion; if the branch is gone, it
   archives the lane. If no checkout of the PR repository is found, it refuses.
   A previously archived lane name moves to `dt-<lane>.archive-<n>`, using the smallest free
-  `n` from 2 and keeping the earlier archive.
+  `n` from 2 and keeping the earlier archive. Report any open should-fix findings
+  that closeout prints to the operator. Check each against main, and file only
+  those that still apply and that the operator asks you to file.
 
 Before discarding a closed PR, check whether the worktree is the only copy of the build.

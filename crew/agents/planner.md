@@ -91,7 +91,7 @@ Before returning `insufficient` or `escalate`:
 
 1. Finish the reading you can do without the operator's answers. Put every open operator decision you find in one `details.question` string. Number the questions if there is more than one.
 2. Ask a yes-or-no question for each decision. Name your proposal, the alternative, and the file or issue text that makes the decision necessary.
-3. If a later decision depends on an earlier answer, say which answer it depends on and ask the later question assuming the operator accepts your earlier proposal.
+3. Include every follow-up question that would arise from either answer in the same `escalate`. Label each with the answer it depends on: “If yes to Q1, …?” or “If no to Q1, …?” Skip branches with no decision.
 
 If `details.question` is absent or invalid, `summary` carries the question. The loop stops as an escalation without requiring a plan artifact. Unknown, empty or invalid detail fields are dropped and named in `dropped` on each journal `envelope` row; valid allowed fields survive, and `parsed` preserves the raw return. This tolerance does not apply to `done` or builder returns.
 

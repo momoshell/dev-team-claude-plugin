@@ -7,6 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import net from 'node:net'
 import { scratchDir } from '../../../test/helpers.mjs'
 import { ACP_PROTOCOL_VERSION, ACP_STOP_REASONS, ACP_UPDATE_KINDS, acpClient } from '../../acp-client.mjs'
+import { signalCommandResult } from '../../acp-signal.mjs'
 import acpServer, { PERMISSION_OPTIONS, gatedToolsFrom, stopReasonFor, usageFrom } from './acp-server.ts'
 
 // Every server test drives the REAL extension the way pi does: each handler is
@@ -656,15 +657,47 @@ test('a read-only Pi seat blocks a refused command with a reason naming its firs
 })
 
 test('a repo-writing Pi seat blocks a signal to a process it did not start with the reason, before any ACP request (#2379)', async () => {
-  const h = await withSession({ env: { CREW_READ_ONLY: '0', CREW_SEAT_PID: String(process.pid) } })
+  const root = process.pid
+  const processTable = () => `1 0 1\n${root} 1 ${root}\n`
+  const h = await withSession({ env: { CREW_READ_ONLY: '0', CREW_SEAT_PID: String(root) } })
+  const guidance = 'refused: this command may signal a process your own commands did not start, or the gate could not check who started it. Stop only processes your own commands started, by a pid you can read.'
+  const cases = [
+    ["rg -n 'foo' crew/{*checks*,loop.mjs}"],
+    [`d=$(mktemp -d); trap 'rm -rf "$d"' EXIT; echo ok`],
+    ["nohup sh -c 'cargo check; echo $?' > /tmp/x.log 2>&1 &"],
+    ['bin=$(ls target/debug/it-*); "$bin" --list'],
+    ['env "$k" -0 1'], ['sh -c "$cmd"'], ['ls *.mjs'],
+    ['echo before; "$k" -0 1; grep kill after', '"$k" -0 1'],
+    ['/bin/k?ll 1', '/bin/k?ll 1'], ['/bin/k[i]ll 1', '/bin/k[i]ll 1'],
+    ['echo before; kill 1; echo after', 'kill 1'],
+    ['pkill -f nextest', 'pkill -f nextest'], ['killall cargo', 'killall cargo'],
+    ["sh -c 'echo before; kill 1; echo after'", 'kill 1'],
+    ["nohup sh -c 'kill 1'", "nohup sh -c 'kill 1'"],
+    ['printf 1 | xargs kill', 'xargs kill'],
+    ["env sh -c 'kill 1'", "env sh -c 'kill 1'"],
+    ["trap 'kill 1' EXIT", "trap 'kill 1' EXIT"],
+  ]
   try {
-    for (const command of ['pkill -f nextest', 'kill 1']) {
-      const result = await Promise.race([
-        h.emit('tool_call', bashCall(command, command)),
-        h.wait((f) => f.method === 'session/request_permission', 'permission request', 100).then(() => 'requested', () => 'timed out'),
+    for (const [command, segment] of cases) {
+      const reason = segment === undefined ? null : `Refused segment: ${JSON.stringify(segment)}. ${guidance}`
+      const node = signalCommandResult(command, { root, processTable, refuseNested: true })
+      assert.deepEqual(node, { allowed: segment === undefined, reason }, command)
+      const count = h.permissionRequests().length
+      const pending = h.emit('tool_call', bashCall(command, command))
+      const first = await Promise.race([
+        pending.then((result) => ({ result })),
+        h.wait((f) => f.method === 'session/request_permission' && f.params.toolCall.toolCallId === command, 'permission request', 500)
+          .then((request) => ({ request }), () => ({ timedOut: true })),
       ])
-      assert.deepEqual(result, { block: true, reason: 'refused: this command may signal a process your own commands did not start, or the gate could not check who started it. Stop only processes your own commands started, by a pid you can read.' })
-      assert.equal(h.permissionRequests().length, 0)
+      if (node.allowed) {
+        assert.ok(first.request, `Pi did not request permission: ${command} (${JSON.stringify(first)})`)
+        h.answer(first.request, 'reject_once')
+        assert.deepEqual(await settle(pending), { block: true, reason: 'ACP permission rejected' }, command)
+      } else {
+        assert.deepEqual(first, { result: { block: true, reason: node.reason } }, command)
+        await h.flush()
+        assert.equal(h.permissionRequests().length, count, command)
+      }
     }
   } finally { h.close() }
 })

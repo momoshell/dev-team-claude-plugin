@@ -1026,7 +1026,7 @@ test('a Muse repo seat receives the reason for a refused signal (#2379)', async 
     const processTable = () => '901 1 901\n96587 1 96587\n'
     const muse = await decide(tree, 'repo', [shell('kill 96587')], { agent: 'muse', model: 'meta/test', permissionsOnlyFirst: true, deps: { processTable } })
     const prompts = muse.run.sent.filter((frame) => frame.method === 'session/prompt')
-    assert.equal(prompts[1]?.params.prompt[0].text, 'refused: this command may signal a process your own commands did not start, or the gate could not check who started it. Stop only processes your own commands started, by a pid you can read.')
+    assert.equal(prompts[1]?.params.prompt[0].text, 'Refused segment: "kill 96587". refused: this command may signal a process your own commands did not start, or the gate could not check who started it. Stop only processes your own commands started, by a pid you can read.')
     assert.deepEqual(muse.verdicts, ['reject'])
   })
 })
@@ -1065,8 +1065,8 @@ test('a repo seat ignores shell comments after a kill target (#2379)', async () 
 test('a repo seat refuses signalling words in command positions it cannot check, not in plain arguments (#2379)', async () => {
   await withPermissionTree(async (tree) => {
     const processTable = () => '901 1 901\n950 901 950\n96587 1 96587\n'
-    const refused = ["sh -c 'kill 96587'", "eval 'kill 950'", "env sh -c 'kill 950'", "nohup sh -c 'pkill cargo'", "timeout 1 sh -c 'killall cargo'", 'find . -exec kill 950 ;', "xargs sh -c 'kill 950'", "'ki''ll' -0 96587", 'k\\ill -0 96587', 'k=kill; "$k" -0 96587', 'env "$k" -0 96587', 'sh -c "$cmd"', "trap 'kill 96587' EXIT", '/bin/k?ll 96587', '/bin/k[i]ll 96587', 'ki\\\nll 96587', "alias k='kill -0'\nk 96587"]
-    const allowed = ["sh -c 'kill 950'", 'grep kill file', 'git log --grep "kill"', 'grep -rn pkill crew', 'ls *.mjs', 'rm -f dist/*.js']
+    const refused = ["sh -c 'kill 96587'", "eval 'kill 950'", "env sh -c 'kill 950'", "nohup sh -c 'pkill cargo'", "timeout 1 sh -c 'killall cargo'", 'find . -exec kill 950 ;', "xargs sh -c 'kill 950'", "'ki''ll' -0 96587", 'k\\ill -0 96587', 'k=kill; "$k" -0 96587', "trap 'kill 96587' EXIT", '/bin/k?ll 96587', '/bin/k[i]ll 96587', 'ki\\\nll 96587', "alias k='kill -0'\nk 96587"]
+    const allowed = ["sh -c 'kill 950'", 'grep kill file', 'git log --grep "kill"', 'grep -rn pkill crew', 'ls *.mjs', 'rm -f dist/*.js', 'env "$k" -0 96587', 'sh -c "$cmd"']
     const commands = [...refused, ...allowed]
     assert.deepEqual((await decide(tree, 'repo', commands.map(shell), { deps: { processTable } })).verdicts, [...refused.map(() => 'reject'), ...allowed.map(() => 'allow')])
   })

@@ -1130,11 +1130,13 @@ test('a Muse seat refused at session/new for being logged out stops as authentic
 })
 
 test("a builder prompt's P2 example names tests only when the lane requires them", async () => {
+  const section = '## Referenced issues\n\nThese are context, not asks; only closes binds an issue.\n\n### issue 12: Keep imported labels\n\n> Imported labels must keep their original casing.\n\n'
   for (const [tier, planTests, required, finish] of [
     ['mechanical', undefined, false, false], ['build', [], false, false], ['build', undefined, true, false],
     ['mechanical', undefined, false, true], ['build', [], false, true], ['build', undefined, true, true],
   ]) {
     const f = leanFixture({ tier, planTests, repairBuilder: true })
+    f.spec.brief += `- issue 12\n\n${section}`
     if (finish) {
       f.spec.shape = 'finish'
       f.spec.finish = { planPath: tier === 'mechanical' ? null : 'plan.md', subject: 'fix: test', filesInScope: ['src/a.mjs'], testsRequired: required, stop: { reason: 'stopped' }, findings: [], turnOffset: 3 }
@@ -1143,6 +1145,8 @@ test("a builder prompt's P2 example names tests only when the lane requires them
     await f.go()
     const prompts = f.requests.filter((r) => r.definition.role === 'builder').map((r) => r.prompt)
     assert.equal(prompts.length, 2)
+    if (tier === 'mechanical') assert.ok(prompts[0].includes(section), 'mechanical builder gets the whole referenced issues section')
+    else assert.doesNotMatch(prompts[0], /^## Referenced issues$|> Imported labels must keep their original casing\./m)
     for (const prompt of prompts) {
       const example = JSON.parse(prompt.slice(prompt.lastIndexOf('{\n  "role"'), prompt.lastIndexOf('}') + 1))
       assert.equal(Object.hasOwn(example.details, 'tests'), required)

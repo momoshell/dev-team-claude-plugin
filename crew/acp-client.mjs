@@ -371,12 +371,12 @@ export function acpClient({ launch, dir, cwd, role = 'builder', sinks = {}, onPe
   function proveDead() {
     const pgid = Number(child?.pid)
     if (!Number.isSafeInteger(pgid) || pgid <= 1) return { liveness: LIVENESS.UNKNOWN, reason: 'invalid-pgid' }
-    const gone = probeGroup()
+    const gone = probeOnce(pgid)
     if (gone.liveness === LIVENESS.DEAD) return gone
     try { kill(-pgid, 'SIGTERM') } catch {}
     const deadline = now() + 5000
     while (now() < deadline) {
-      const proof = probeGroup()
+      const proof = probeOnce(pgid)
       if (proof.liveness === LIVENESS.DEAD) return proof
       sleep(ACP_POLL_MS)
     }

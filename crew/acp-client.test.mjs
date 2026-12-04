@@ -482,7 +482,7 @@ test('import boundary rejects comment-separated package and nonliteral imports',
 })
 
 // A seat whose leader already exited (marker written) while `group` says what the rest of its process group is doing.
-function exitedLeader({ group = 'live', dies = null }) {
+function exitedLeader({ group = 'live', dies = null, afterSignal = 'gone' }) {
   const root = scratchDir('acp-liveness-')
   const acpRoot = join(root, 'acp')
   const runtimeRoot = join(root, 'seat-runtime')
@@ -498,30 +498,40 @@ function exitedLeader({ group = 'live', dies = null }) {
       kill: (target, signal) => {
         if (target !== -901) return true
         if (signal !== 0) {
-          signals.push(signal)
-          if (signal === dies) state = 'gone'
+          signals.push([signal, clock])
+          if (signal === dies) state = afterSignal
           return true
         }
         if (state === 'gone') throw Object.assign(new Error('no such process'), { code: 'ESRCH' })
         if (state === 'eperm' || state === 'eio') throw Object.assign(new Error(state), { code: state.toUpperCase() })
         return true
       },
-      spawnSync: () => ({ status: 0, stdout: state === 'gone' ? '' : '901 Zs\n901 S\n' }),
+      spawnSync: () => ({ status: 0, stdout: state === 'gone' ? '' : state === 'zombie' ? '901 Zs\n901 Z\n' : '901 Zs\n901 S\n' }),
       now: () => clock++, sleep: (ms) => { clock += ms }, log: () => {},
     },
   })
   api.start()
   writeFileSync(paths.fifo, '')
-  return { api, paths, signals, root, end() { state = 'gone' }, cleanup() { rmSync(root, { recursive: true, force: true }) } }
+  return { api, paths, signals, root, get clock() { return clock }, end() { state = 'gone' }, cleanup() { rmSync(root, { recursive: true, force: true }) } }
 }
 
 test('RW2 a teardown signals what remains of the seat group after the leader exits, TERM then KILL', () => {
-  for (const [dies, expected] of [['SIGTERM', ['SIGTERM']], ['SIGKILL', ['SIGTERM', 'SIGKILL']]]) {
-    const run = exitedLeader({ dies })
+  for (const [label, options, reason, expected] of [
+    ['initially gone', { group: 'gone' }, 'exit-marker', []],
+    ['initially all zombie', { group: 'zombie' }, 'zombie-group', []],
+    ['dies on TERM', { dies: 'SIGTERM' }, 'exit-marker', ['SIGTERM']],
+    ['all zombie after TERM', { dies: 'SIGTERM', afterSignal: 'zombie' }, 'zombie-group', ['SIGTERM']],
+    ['ignores TERM', { dies: 'SIGKILL' }, 'exit-marker', ['SIGTERM', 'SIGKILL']],
+  ]) {
+    const run = exitedLeader(options)
     try {
       assert.equal(existsSync(run.paths.exit), true)
-      assert.deepEqual(run.api.close(), { outcome: 'proven', reason: 'exit-marker' })
-      assert.deepEqual(run.signals, expected)
+      const started = run.clock
+      assert.deepEqual(run.api.close(), { outcome: 'proven', reason }, label)
+      const elapsed = run.clock - started
+      if (!expected.includes('SIGKILL')) assert.ok(elapsed < 500, `${label}: close took ${elapsed} client ms`)
+      assert.deepEqual(run.signals.map(([signal]) => signal), expected, label)
+      if (expected.includes('SIGKILL')) assert.ok(run.signals[1][1] - run.signals[0][1] >= 5000, 'KILL must follow the TERM grace')
     } finally { run.cleanup() }
   }
 })

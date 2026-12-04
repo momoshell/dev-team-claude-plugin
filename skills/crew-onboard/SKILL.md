@@ -156,10 +156,12 @@ the fetch fails; it does not probe seats. The probe is implemented in
    Start snapshots the setting for planning and planning resumes.
    Optionally set `baseGaps` to an object with a required `policy` (`"build"`
    or `"prerequisite"`) and an optional one-line string `note`. No other keys
-   are allowed. Unset or `"prerequisite"` keeps the prerequisite question.
-   With `"build"`, missing mechanisms the gate needs, including time-bound
-   paths, stay in the lane. Separate features go under `## Follow-ups` in the
-   plan for the operator to file without blocking the lane. Start snapshots
+   are allowed. Unset means `"build"`: missing mechanisms the gate needs,
+   including time-bound paths, stay in the lane. Separate features go under
+   `## Follow-ups` in the plan for the operator to file without blocking the
+   lane. Set `"prerequisite"` to opt in to the prerequisite question. With
+   either policy, `drill` puts live-only mechanisms under `## Drill steps`;
+   only mechanisms the offline proof needs are base gaps. Start snapshots
    the checkout setting for the lane, including resumes and finish passes.
    Use `fastChecks` instead for cheap checks the loop should run itself. Set it
    to a list of nonblank, NUL-free commands; omit it or use an empty list to

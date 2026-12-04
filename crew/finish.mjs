@@ -3,7 +3,7 @@
 // A finish pass re-enters the lane in its own worktree: rebase onto the current base ->
 // builder triage -> refresh base -> proof -> review -> suite -> commit -> rebase.
 // Only the first check round refreshes the base before proof; a move requires a full, counted review.
-// After green proof, predict conflicts before review. A conflict repeats checks without spending a publishing recheck.
+// After fast checks and any proof, predict conflicts before review. A conflict repeats checks without spending a publishing recheck.
 // A needed review after finish suite repair is uncounted.
 // Initial, pre-check, prediction and publishing rebases share up to three builder conflict turns per pass.
 // After the first turn, the attempted base must differ from the previous turn's base.

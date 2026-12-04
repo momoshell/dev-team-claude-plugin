@@ -25,6 +25,9 @@ regenerate handling in `crew/checks.mjs` (`rebase-conflict` and its `regenerate`
    issue must leave no behaviour undefined: when it adds or changes a setting, state its default and what
    unset means in each environment the code runs in. The planner and the reviewer otherwise each pick a
    reading, and the lane escalates.
+   For a new charter or loop rule that makes a seat stop and ask the operator, follow the 2026-12-04
+   entry in `docs/conventions.md`. Before dispatch, name the `.crew/project.json` setting in the issue
+   body and state that leaving it unset does not trigger the new stop.
    For each parameter the issue or a recorded decision sets for a scenario, fixture or workload, cite
    the base input that carries it (a request field, config key or route). When the issue or a decision
    on it specifies a test's inputs, fixture or expected result, check on the base that those inputs can

@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
 import { tmpdir } from 'node:os'
-import { basename, dirname, join, relative, resolve } from 'node:path'
+import { basename, delimiter, dirname, join, relative, resolve } from 'node:path'
 import { ROOT, git, scratchDir } from '../../test/helpers.mjs'
 import { runAcpSeat } from './seat.mjs'
 import { parseAgent } from '../protocols.mjs'
@@ -339,11 +339,12 @@ test('a muse seat that writes task-dir, names a non-meta model or declares an un
 })
 
 test('a muse seat granted fff launches with the fff MCP server and CREW_FFF, and one without has neither', async () => {
-  const register = REGISTER
-  const server = Object.values(register.roles).flatMap((role) => [role, ...Object.values(role.by_agent ?? {})]).flatMap((role) => role.mcp_servers ?? []).find((entry) => entry.name === 'fff')
-  for (const granted of [true, false]) await use('pi-turn', { agent: 'muse', model: 'meta/muse-spark-1.3', grant: true, definition: { extensions: granted ? ['fff'] : [], writes: 'none' }, deps: { exists: () => true } }, (run) => {
+  const binDir = scratchDir('muse-fff-bin-')
+  const fff = join(binDir, 'fff-mcp')
+  symlinkSync(BIN, fff)
+  for (const granted of [true, false]) await use('pi-turn', { agent: 'muse', model: 'meta/muse-spark-1.3', grant: true, definition: { extensions: granted ? ['fff'] : [], writes: 'none' }, deps: { env: { PATH: binDir } } }, (run) => {
     assert.equal(run.error, undefined)
-    assert.deepEqual(sessionNew(run).params.mcpServers, granted ? [{ name: 'fff', command: server.command.bin, args: server.command.args, env: [] }] : [])
+    assert.deepEqual(sessionNew(run).params.mcpServers, granted ? [{ name: 'fff', command: fff, args: [], env: [] }] : [])
     assert.equal(run.launches[0][2].env.CREW_FFF, granted ? '1' : '0')
     assert.deepEqual(run.museSkills[0].files.map(([name]) => name), ['alpha', 'beta'])
     assert.match(run.museSkills[0].files[0][1], /name: alpha/)
@@ -367,11 +368,12 @@ test('a muse readgate seat refuses search and whole-file shell reads at the perm
   try {
     writeFileSync(join(root, 'large'), 'line\n'.repeat(351))
     writeFileSync(join(root, 'small'), 'one\n')
+    symlinkSync(BIN, join(root, 'fff-mcp'))
     const permissions = [
       ...['grep x large', 'rg x', ...['grep x', 'rg x', 'find .', 'fd x'].map((command) => `cd ${root} && ${command}`), 'cat large', 'git status', 'echo $UNKNOWN'].map((command, i) => ({ toolCallId: `c${i}`, _update: { sessionUpdate: 'tool_call', toolCallId: `c${i}`, kind: 'execute', title: 'bash', rawInput: { command } } })),
       ...['large', 'small'].map((path, i) => ({ toolCallId: `r${i}`, _update: { sessionUpdate: 'tool_call', toolCallId: `r${i}`, kind: 'read', title: 'read_file', rawInput: { path } } })),
     ]
-    await use('pi-turn', { agent: 'muse', model: 'meta/muse-spark-1.3', cwd: root, definition: { writes: 'repo', extensions: ['fff', 'readgate'] }, permissions, deps: { exists: () => true } }, (run) => {
+    await use('pi-turn', { agent: 'muse', model: 'meta/muse-spark-1.3', cwd: root, definition: { writes: 'repo', extensions: ['fff', 'readgate'] }, permissions, deps: { env: { PATH: root } } }, (run) => {
       assert.equal(run.error, undefined)
       assert.deepEqual(run.replies.map((reply) => reply?.optionId), ['deny', 'deny', 'deny', 'deny', 'deny', 'deny', 'deny', 'yes', 'yes', 'deny', 'yes'])
       const prompt = run.sent.find((frame) => frame.method === 'session/prompt').params.prompt[0].text
@@ -851,10 +853,16 @@ async function decide(tree, writes, requests, { name = 'pi-turn', ...options } =
 test('read-only seat launches carry a launch-authoritative flag, repo seats disable it, and chains are decided per segment', async () => {
   await withPermissionTree(async (tree) => {
     const commands = ['git status --short && git diff --stat', 'git status && git push']
-    const requests = commands.map((command) => ({ kind: 'execute', title: 'shell', rawInput: { command } }))
+    mkdirSync(join(tree.work, 'child'))
+    const requests = commands.map(shell)
+    const scoped = [shell(`git -C '${tree.work}' status`), shell('git -C child ls-tree HEAD'), shell('git -C child add f'), shell('git -C .. status')]
+    scoped[3].rawInput.seatRoot = tree.root
     for (const name of ['pi-turn', 'claude-turn']) for (const writes of ['none', 'task-dir', 'repo']) {
-      const { verdicts, run } = (await decide(tree, writes, requests, { name }))
-      assert.deepEqual(verdicts, writes === 'repo' ? ['allow', 'allow'] : ['allow', 'reject'], `${name}/${writes}`)
+      const claudeReadOnly = name === 'claude-turn' && writes !== 'repo'
+      const { verdicts, run } = (await decide(tree, writes, claudeReadOnly ? [...requests, ...scoped] : requests, { name }))
+      const expected = writes === 'repo' ? ['allow', 'allow'] : ['allow', 'reject']
+      if (claudeReadOnly) expected.push('allow', 'allow', 'reject', 'reject')
+      assert.deepEqual(verdicts, expected, `${name}/${writes}`)
       const env = run.launches[0][2].env
       assert.equal(env.CREW_READ_ONLY, writes === 'repo' ? '0' : '1', `${name}/${writes}`)
       assert.equal(env.CREW_READ_ONLY_NODE, process.execPath)
@@ -1798,7 +1806,9 @@ function armLaunch(agent, role, arms, { env = {}, ...options } = {}) {
   const taskDir = join(root, 'lane')
   const runtimeRoot = join(root, 'runtime')
   const baseAgentDir = join(root, 'base-agent')
-  for (const dir of [cwd, taskDir, runtimeRoot, baseAgentDir]) mkdirSync(dir, { recursive: true })
+  const fff = join(root, 'bin', 'fff-mcp')
+  for (const dir of [cwd, taskDir, runtimeRoot, baseAgentDir, dirname(fff)]) mkdirSync(dir, { recursive: true })
+  writeFileSync(fff, '', { mode: 0o755 })
   writeFileSync(join(baseAgentDir, 'auth.json'), '{}')
   writeFileSync(join(baseAgentDir, 'settings.json'), JSON.stringify({ theme: 'dark', codemode: { mode: 'off', keep: 1 } }))
   const created = []
@@ -1810,8 +1820,7 @@ function armLaunch(agent, role, arms, { env = {}, ...options } = {}) {
     definition, cwd, taskDir, prompt: 'p', sessionFile: join(taskDir, 'session.jsonl'),
     binaries: { pi: BIN, claude: BIN, claudeAcp: BIN, muse: BIN },
     deps: {
-      // The fff server binary is a host install; the launch shape must not depend on this host having it.
-      runtimeRoot, env: { PATH: process.env.PATH, PI_CODING_AGENT_DIR: baseAgentDir, ...env }, exists: (path) => path === '/opt/homebrew/bin/fff-mcp' || existsSync(path), ...options.deps,
+      runtimeRoot, env: { PATH: [dirname(fff), process.env.PATH].join(delimiter), PI_CODING_AGENT_DIR: baseAgentDir, ...env }, ...options.deps,
       clientFactory(input) {
         created.push(input.launch)
         return {
@@ -1821,7 +1830,7 @@ function armLaunch(agent, role, arms, { env = {}, ...options } = {}) {
       },
     },
   })
-  return { run, created, cwd, taskDir, runtimeRoot, baseAgentDir }
+  return { run, created, cwd, taskDir, runtimeRoot, baseAgentDir, fff }
 }
 const armed = async (...args) => { const probe = armLaunch(...args); await probe.run(); return { ...probe, launch: probe.created[0] } }
 const claudeOptions = (launch) => launch.sessionParams._meta.claudeCode.options
@@ -1952,13 +1961,13 @@ test('the claude scout hook refuses another agent type or a model override', () 
 })
 
 test('a claude seat that declares fff launches with the fff server, its tools and CREW_FFF; one that does not has none', async () => {
-  const { launch } = (await armed('claude', 'planner', { extensions: ['fff'] }))
+  const { launch, fff } = (await armed('claude', 'planner', { extensions: ['fff'] }))
   const options = claudeOptions(launch)
-  assert.deepEqual(options.mcpServers, { fff: { command: '/opt/homebrew/bin/fff-mcp', args: [] } })
+  assert.deepEqual(options.mcpServers, { fff: { command: fff, args: [] } })
   for (const tool of FFF_TOOLS) { assert.ok(options.allowedTools.includes(tool)); assert.ok(options.tools.includes(tool)) }
   assert.equal(launch.env.CREW_FFF, '1')
   for (const tool of ['Glob', 'Grep']) assert.ok(options.disallowedTools.includes(tool), `fff denies native ${tool}`)
-  const bare = (await armed('claude', 'planner', {}))
+  const bare = (await armed('claude', 'planner', {}, { env: { PATH: '' } }))
   assert.equal(claudeOptions(bare.launch).mcpServers, undefined)
   for (const tool of ['Glob', 'Grep']) assert.ok(!claudeOptions(bare.launch).disallowedTools.includes(tool))
   assert.equal(bare.launch.env.CREW_FFF, '0')
@@ -2456,7 +2465,7 @@ test('a pi seat that declares fff gets builtin MCP, its tools and a runtime agen
   assert.ok(agentDir.startsWith(probe.runtimeRoot), 'the agent dir is runtime, never the lane task dir')
   assert.equal(agentDir, join(readdirSync(probe.runtimeRoot).map((name) => join(probe.runtimeRoot, name))[0], 'pi-agent', 'planner'))
   const mcp = JSON.parse(readFileSync(join(agentDir, 'mcp.json'), 'utf8')).mcpServers
-  assert.deepEqual(mcp.fff, { command: '/opt/homebrew/bin/fff-mcp', args: [], exposure: 'direct' })
+  assert.deepEqual(mcp.fff, { command: probe.fff, args: [], exposure: 'direct' })
   assert.equal(JSON.parse(readFileSync(join(agentDir, 'settings.json'), 'utf8')).codemode.mode, 'off')
   assert.equal(readFileSync(join(agentDir, 'auth.json'), 'utf8'), '{}')
 })
@@ -2476,7 +2485,7 @@ test('a pi seat refuses an MCP grant that a project MCP config would override', 
 })
 
 test('a declared asset that is missing refuses the seat, and an unknown extension is not guessed', async () => {
-  const missing = armLaunch('claude', 'planner', { extensions: ['fff'] }, { deps: { exists: () => false } })
+  const missing = armLaunch('claude', 'planner', { extensions: ['fff'] }, { env: { PATH: '' } })
   await assert.rejects(() => missing.run(), { reason: 'extension-missing' })
   const ext = armLaunch('pi', 'planner', { extensions: ['readgate'] }, { deps: { exists: () => false } })
   await assert.rejects(() => ext.run(), { reason: 'extension-missing' })

@@ -1,9 +1,10 @@
 // crew/acp/grants.mjs — the runtime capability register and grant policy the lean seat path arms from.
 
 import { existsSync, readFileSync } from 'node:fs'
-import { join, dirname, resolve as resolvePath } from 'node:path'
+import { basename, isAbsolute, join, dirname, resolve as resolvePath } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { SUBAGENT_EXTENSION } from '../adapters/adapter-pi.mjs'
+import { resolveBinary } from './resolve-binary.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 
@@ -28,7 +29,7 @@ export const REGISTER = deepFreeze({ roles: {
   lead: { agents: [], mcp_servers: [] },
   planner: { agents: [], mcp_servers: [], by_agent: { pi: {
     agents: [{ name: 'scout', def: 'crew/pi/agents/scout.json' }],
-    mcp_servers: [{ name: 'fff', command: { bin: '/opt/homebrew/bin/fff-mcp', args: [] }, url: null }],
+    mcp_servers: [{ name: 'fff', command: { bin: 'fff-mcp', args: [] }, url: null }],
   } } },
   builder: { agents: [], mcp_servers: [] },
   reviewer: { agents: [], mcp_servers: [] },
@@ -124,16 +125,24 @@ function registeredAgents(register, role, agent) {
 // becomes its checkout extension, fff becomes the register's MCP server, and subagent brings
 // the registered agent definitions it needs. Resolution and refusals are grantsFor's own; a declared
 // asset that is missing refuses instead of leaving a weaker seat.
-export function armGrants({ role, agent, extensions = [] }, { register = REGISTER, root = REGISTER_ROOT, exists = existsSync, readFile = readFileSync } = {}) {
+export function armGrants({ role, agent, extensions = [] }, { register = REGISTER, root = REGISTER_ROOT, exists = existsSync, readFile = readFileSync, env = process.env } = {}) {
   const paths = []
   const mcp_servers = []
   for (const name of extensions) {
     if (LEAN_MCP_ARMS.includes(name)) {
       const server = registeredMcpServer(register, name)
       if (!server) throw refuse('unknown-grant', `seat ${role} extension ${JSON.stringify(name)} has no MCP server in the register`)
-      const bin = server.command?.bin
-      if (typeof bin !== 'string' || !bin.trim() || !pathExists(exists, bin)) throw pathMessage('extension-missing', role, 'fff MCP server', 'an installed fff-mcp binary', 'missing', bin ?? 'no command')
-      mcp_servers.push(server)
+      let bin = server.command?.bin
+      if (typeof bin !== 'string' || !bin.trim() || (isAbsolute(bin) ? !pathExists(exists, bin) : basename(bin) !== bin)) {
+        throw pathMessage('extension-missing', role, 'fff MCP server', 'an installed fff-mcp binary', 'missing', bin ?? 'no command')
+      }
+      if (!isAbsolute(bin)) {
+        try { bin = resolveBinary('fff MCP server', undefined, bin, env) } catch (error) {
+          if (error.code !== 'ACP_BINARY_MISSING') throw error
+          throw refuse('extension-missing', `seat ${role}: ${error.message}`)
+        }
+      }
+      mcp_servers.push({ ...server, command: { ...server.command, bin } })
     } else if ((agent === 'muse' && ['skeletonread', 'subagent'].includes(name)) || (agent === 'claude' && name === 'subagent')) {
       continue
     } else if (/^[a-z]+$/.test(name)) {

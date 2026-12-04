@@ -1,14 +1,15 @@
 import {
-  accessSync, appendFileSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync,
+  appendFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync,
 } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { homedir, tmpdir } from 'node:os'
-import { basename, delimiter, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { ACP_UPDATE_KINDS, acpClient } from '../acp-client.mjs'
 import { permissionHandler, readOnlyCommand } from '../acp-permission.mjs'
 import { SIGNAL_REFUSAL, signalCommandResult } from '../acp-signal.mjs'
 import { armGrants, PI_AGENT_DIR_ENV, refuse } from './grants.mjs'
+import { resolveBinary } from './resolve-binary.mjs'
 import { AGENT_ROLES, validateEnvelope } from '../protocols.mjs'
 import { gitRepoState } from '../lane-core.mjs'
 import { sampledBudget } from '../host-sleep.mjs'
@@ -37,21 +38,6 @@ const SKILLS_ROOT = fileURLToPath(new URL('../../skills', import.meta.url))
 // A plain string replaces claude-agent-acp's claude_code preset; the role prompt arrives in the turn itself.
 const LEAN_CLAUDE_SYSTEM_PROMPT = 'You are a coding agent. Work in the current directory with the tools you have. Prefer short command output: use quiet or dot reporters and tail long logs. Be concise.'
 
-function resolveBinary(label, explicit, name, env) {
-  const executable = (path) => { try { accessSync(path, fsConstants.X_OK); return statSync(path).isFile() } catch { return false } }
-  if (explicit !== undefined) {
-    if (typeof explicit !== 'string' || !isAbsolute(explicit)) throw new Error(`${label} binary must be an absolute path, got ${JSON.stringify(explicit)}`)
-    if (!executable(explicit)) throw new Error(`${label} binary ${JSON.stringify(explicit)} is not an executable file`)
-    return explicit
-  }
-  for (const dir of String(env?.PATH ?? '').split(delimiter)) {
-    if (!isAbsolute(dir)) continue
-    const candidate = join(dir, name)
-    if (executable(candidate)) return candidate
-  }
-  throw Object.assign(new Error(`${label} binary "${name}" was not found on an absolute PATH directory`), { code: 'ACP_BINARY_MISSING' })
-}
-
 // A bare identifier names a checkout skill; a string with a slash or .md suffix is a path.
 function resolveSkill(skill, cwd) {
   if (typeof skill !== 'string' || skill === '') throw new Error(`skill must be a nonempty string, got ${JSON.stringify(skill)}`)
@@ -72,13 +58,13 @@ const CONTEXT_EXTENSIONS = Object.freeze(['skeletonread'])
 const nonempty = (value) => typeof value === 'string' && value !== ''
 
 // armGrants resolves extension assets; muse handles readgate at its permission boundary.
-function seatGrants(definition, { role, isPi, skills, deps }) {
+function seatGrants(definition, { role, isPi, skills, env, deps }) {
   const extensions = definition.extensions ?? []
   if (!Array.isArray(extensions) || !extensions.every(nonempty)) throw new Error('extensions must be a list of extension names')
   const advisor = definition.advisor !== undefined && definition.advisor !== null
   if ((isPi || definition.agent === 'muse') && advisor && !ADVISED_ROLES.has(role)) throw refuse('grant-unsupported', `advisor grant is unsupported for seat ${role}`)
   const readgate = definition.agent === 'muse' && extensions.includes('readgate')
-  const armed = armGrants({ role, agent: definition.agent, extensions: readgate ? extensions.filter((name) => name !== 'readgate') : extensions }, { register: deps.register, root: deps.root, exists: deps.exists })
+  const armed = armGrants({ role, agent: definition.agent, extensions: readgate ? extensions.filter((name) => name !== 'readgate') : extensions }, { register: deps.register, root: deps.root, exists: deps.exists, env })
   const mcp = armed.mcp_servers.length > 0
   const piBuiltins = isPi && mcp ? ['builtin:mcp'] : []
   return {
@@ -304,7 +290,7 @@ export async function runAcpSeat({ definition, cwd, taskDir, prompt, sessionFile
   const pi = isPi ? resolveBinary('pi', binaries.pi, 'pi', env) : null
   const muse = isMuse ? resolveBinary('muse', binaries.muse, 'muse', env) : null
   const grantedSkills = skills.map((skill) => resolveSkill(skill, workdir))
-  const grants = seatGrants(definition, { role, isPi, skills: grantedSkills, deps })
+  const grants = seatGrants(definition, { role, isPi, skills: grantedSkills, env, deps })
   if (isMuse) museAdapter.assertSupportedGrants(grants)
   // fff replaces native search; pi reads Glob and Grep as find and grep.
   if (grants.mcp_servers.some((server) => server.name === 'fff')) deny = [deny, 'Glob,Grep'].filter(Boolean).join(',')
@@ -321,6 +307,7 @@ export async function runAcpSeat({ definition, cwd, taskDir, prompt, sessionFile
   } }) : null
   if (contextArms.length) laneContext({ arms: contextArms, role, laneTaskDir, workdir, definition, deps, requirePlan: isMuse && grants.skeletonread })
   const workRoot = canonicalRoot(workdir, real)
+  const shellPolicy = isClaude ? { claude: true, seatRoot: workdir } : undefined
   const taskRoot = laneTaskDir ? canonicalRoot(laneTaskDir, real) : null
   // Refuse edit, write and delete requests under <taskDir>/lean; repo Bash is not confined.
   // crew/lean.mjs protects records with the relayed in-memory copy and lean/ fingerprint.
@@ -412,7 +399,7 @@ export async function runAcpSeat({ definition, cwd, taskDir, prompt, sessionFile
     }
     if (toolCall?.kind === 'execute') {
       if (!nonempty(toolCall.rawInput?.command)) return false
-      if (writes !== 'repo') return readOnlyCommand(toolCall?.rawInput?.command)
+      if (writes !== 'repo') return readOnlyCommand(toolCall.rawInput.command, shellPolicy)
       const result = signalCommandResult(toolCall.rawInput.command, { root: seatPid, processTable: deps.processTable, refuseNested: true })
       // ACP rejection has no reason field; Muse receives it in the next prompt.
       if (isMuse && !result.allowed) advisorNotes.push(result.reason)

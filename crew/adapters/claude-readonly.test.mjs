@@ -1,9 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { spawnSync } from 'node:child_process'
+import { scratchDir } from '../../test/helpers.mjs'
+import { readOnlyCommand } from '../acp-permission.mjs'
 import { readOnlyHookDecision } from './claude-readonly.mjs'
 import { CLAUDE_SEAT_SETTINGS } from './adapter-claude.mjs'
 
@@ -23,6 +25,71 @@ test('a recorded chained read with a cd, a quoted backslash and a stderr redirec
   const out = readOnlyHookDecision(payload('cd crew && rm loop.mjs 2>/dev/null'), on).hookSpecificOutput
   assert.equal(out.permissionDecision, 'deny')
   assert.ok(out.permissionDecisionReason.includes('rm loop.mjs'))
+
+  const base = realpathSync(scratchDir('claude-readonly-'))
+  const work = join(base, 'work'), child = join(work, 'child'), sibling = `${work}-sibling`
+  const nested = join(work, 'nested'), bare = join(work, 'bare')
+  for (const dir of [child, sibling, join(nested, 'child'), bare]) mkdirSync(dir, { recursive: true })
+  symlinkSync(sibling, join(work, 'link'))
+  writeFileSync(join(nested, '.git'), 'gitdir: elsewhere')
+  writeFileSync(join(bare, 'HEAD'), 'ref: refs/heads/main\n')
+  const env = { ...on, CREW_READ_ONLY_ROOT: work }
+  const policy = { claude: true, seatRoot: work }
+  const prefix = 'cat f; echo ---; '
+  const suffix = '; ls'
+  const admit = (segment) => {
+    const command = prefix + segment + suffix
+    assert.equal(readOnlyHookDecision(payload(command, work), env), undefined, command)
+    assert.equal(readOnlyCommand(command, policy), true, command)
+  }
+  const deny = (segment, command = prefix + segment + suffix, seat = policy) => {
+    const checked = readOnlyHookDecision(payload(command, work), { ...env, CREW_READ_ONLY_ROOT: seat.seatRoot })?.hookSpecificOutput
+    assert.equal(checked?.permissionDecision, 'deny', command)
+    assert.ok(checked.permissionDecisionReason.includes(JSON.stringify(segment)), checked.permissionDecisionReason)
+    assert.equal(readOnlyCommand(command, seat), false, command)
+  }
+  for (const [read, ...writes] of [
+    ['echo ---', 'echo --- > out'],
+    [String.raw`printf '%s\n' ok`, String.raw`printf '%s\n' ok > out`, "printf -v result '%s' ok", "printf '%n' result"],
+    ['sort -u f', 'sort -u -o out f', 'sort -oout f', 'sort -uoout f', 'sort --output=out f', 'sort --compress-program=helper f'],
+    ['cut -d: -f1 f', 'cut -d: -f1 f > out', 'cut -d --unknown -f1 f'],
+    ['cat f | tr a b', 'tr a b > out'],
+    ['uniq -c f', 'uniq -c f out', 'uniq -c -- f out', 'uniq -c f -- out', 'uniq -c *'],
+    ['diff -u f g', 'diff -u --output=out f g', 'diff --out=out f g'],
+    ['shasum -a 256 f', 'shasum -a 256 f > out'],
+    ["grep -n 'foo$' f", "grep -n 'foo$' f > out", 'grep -n "foo$" f', 'grep -n foo$ f'],
+    ["grep -n 'foo`' f", "grep -n 'foo`' f > out", 'grep -n "foo`" f', 'grep -n foo` f'],
+  ]) {
+    admit(read)
+    for (const write of writes) deny(write)
+  }
+  for (const read of ['git cat-file -p HEAD', 'git ls-tree HEAD', 'git merge-base HEAD main', 'git rev-list --count HEAD', 'git range-diff A..B C..D']) {
+    admit(read)
+    deny(`${read} > out`)
+    for (const arg of ['--output=out', '--ext-diff', '-Ofoo', '--open-files-in-pager=x', '-lOrm', '--open=rm', '--open-files=rm', '--out=out']) deny(`${read} ${arg}`)
+  }
+  deny('git cat-file --filters HEAD:f')
+  deny('git cat-file --textc HEAD:f')
+  deny('git range-diff --textconv A..B C..D')
+  for (const dir of [`'${work}'`, 'child', `'${child}'`]) {
+    admit(`git -C ${dir} cat-file -p HEAD`)
+    deny(`git -C ${dir} add f`)
+    deny(`git -C ${dir} diff --output=out`)
+  }
+  for (const dir of [`'${sibling}'`, '../work-sibling', 'link', 'link/..', 'missing', 'nested/child', 'bare', 'ch*', '$HOME', '~']) deny(`git -C ${dir} status`)
+  deny('git -C child -C . status')
+  deny('git -C child -c core.pager=other status')
+  deny('git -C child status', undefined, { claude: true })
+  deny('git -C child status', undefined, { ...policy, seatRoot: join(base, 'missing') })
+  deny('git -C child status', 'cd child; git -C child status; ls')
+  const prefixed = 'git -C child status'
+  for (const cwd of [child, null]) {
+    const checked = readOnlyHookDecision(payload(prefix + prefixed + suffix, cwd), env)?.hookSpecificOutput
+    assert.equal(checked?.permissionDecision, 'deny')
+    assert.ok(checked.permissionDecisionReason.includes(JSON.stringify(prefixed)))
+    assert.match(checked.permissionDecisionReason, /git runs only in the seat's root directory/)
+  }
+  for (const command of ['python3 script', 'node script', 'awk program f', 'jq . f']) deny(command)
 })
 
 test('a refused command is denied with the first offending segment', () => {

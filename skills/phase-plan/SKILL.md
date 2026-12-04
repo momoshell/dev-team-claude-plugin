@@ -22,15 +22,17 @@ description: Use when planning a phase, milestone or epic into lanes.
    - Unset or `policy: "ask"`: file that part as a separate end-to-end feature
      with its own gate line.
    - `policy: "drill"`: plan offline proof and assign the unproved live steps
-     to the phase gate drill. Use the optional `note` as project context. Do not
-     file a separate feature for live proof.
+     to the phase gate drill. List them under `## Drill steps`, including any
+     mechanism needed only for a live step. Apply `baseGaps` only to missing
+     mechanisms the offline proof needs. Use the optional `note` as project
+     context. Do not file a separate feature for live proof.
 
    If the feature has independent lists of deliverables, such as measurements
    and fault scenarios, check whether to split along that boundary.
 
    Keep the production change the source design asks for in the lane. Read
-   `baseGaps` separately in the checkout's `.crew/project.json`. With
-   `policy: "build"`, put missing production mechanisms the gate needs in the
+   `baseGaps` separately in the checkout's `.crew/project.json`. Unset means
+   `policy: "build"`: put missing production mechanisms the gate needs in the
    lane, including missing time-bound paths, and record the decisions in the
    plan. Name how each new time-bound path lets the gate exercise the bound.
    Use the optional `note` as project context. List gaps that are separate
@@ -39,7 +41,7 @@ description: Use when planning a phase, milestone or epic into lanes.
    change decided semantics or caller-visible behaviour, or needs something
    only the operator has.
 
-   If `baseGaps` is unset or `policy: "prerequisite"`, bring all missing
+   If `baseGaps` sets `policy: "prerequisite"`, bring all missing
    production mechanisms the gate needs to the operator together before filing,
    even if rule 3 would otherwise put them in the lane as shared groundwork.
    This includes missing time-bound paths. This is a missing-code decision,

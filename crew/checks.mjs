@@ -388,7 +388,16 @@ export async function commitChanges(spec = {}, deps = {}) {
     if (before.problem) return notGreen(before.problem, 'commit-failed')
     const status = parseStatus(before.status)
     if (!status) return unmeasured('invalid-remote-data')
-    if (before.busy.length > 0 || status.some(isUnmerged)) return red('dirty-worktree', { busy: before.busy, ...before.dirtyPaths })
+    const unmerged = new Set(status.filter(isUnmerged).map(({ path }) => path))
+    if (before.busy.length > 0 || unmerged.size) {
+      let { paths } = before.dirtyPaths
+      if (paths && unmerged.size) {
+        const others = new Set(status.flatMap(({ path, from }) => from === null ? [path] : [path, from]))
+        for (const path of unmerged) others.delete(path)
+        paths = [...unmerged, ...Array.from(others).slice(0, Math.max(0, DIRTY_PATHS_MAX - unmerged.size))]
+      }
+      return red('dirty-worktree', { busy: before.busy, ...(paths ? { paths } : {}) })
+    }
     for (const entry of status) {
       if (entry.from !== null && files.includes(entry.path) !== files.includes(entry.from)) {
         return unmeasured('invalid-input', { detail: `${entry.from} -> ${entry.path} must be committed together` })

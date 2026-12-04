@@ -870,30 +870,12 @@ export async function runLoop(spec, deps = {}) {
       }
       const decided = await consultLead(role, held, given, progressed)
       if (decided.halt) return decided
-      if (decided.decision === 'accept') {
-        if (!isFinish && tier === 'mechanical' && role === 'builder' && held.envelope?.status !== 'done') return { halt: await stop('seat-escalated', { role, reason: held.envelope.status, envelope: held.envelope, question: held.envelope.details?.question ?? null, lead: decided.summary }) }
-        return { envelope: held.envelope }
-      }
-      if (!fixedPlan && role === 'builder' && decided.target === 'planner') {
-        const mechanical = tier === 'mechanical'
-        // ADR-055 §7 and §12: a planner bounce spends the planner's round, or restarts a mechanical lane.
-        if (!mechanical) seats.planner = { ...seats.planner, rounds: Math.max(seats.planner.rounds ?? DEFAULT_ROUNDS, rounds.planner + 1) }
-        const revised = mechanical
-          ? await restart('build', 'lead-bounce-planner', { envelope: held.envelope ?? last.builder ?? null, lead: decided.summary })
-          : await replan(held.envelope ?? last.builder ?? null, decided.summary)
-        if (revised.halt) return revised
-        if (mechanical) { singleTurn = false; given = [] }
-        feedback = mechanical ? [] : [{ id: 'plan-revised', summary: 'The planner revised the plan at plan_path: continue on the revised plan.', plan_path: planPath }, ...given]
-      } else if (role === 'builder') {
-        rulings.unshift({ id: 'lead-bounce', summary: decided.summary })
-        await emit('lead-rulings', { rulings: [...rulings] })
-        feedback = given
-      } else feedback = [{ id: 'lead-bounce', summary: decided.summary }, ...given]
-      // bounce: exactly one more turn for this role, beyond its bound only if the bound is spent; the counter keeps its history
-      seats[role] = { ...seats[role], rounds: Math.max(seats[role].rounds ?? DEFAULT_ROUNDS, rounds[role] + 1) }
-      if (!fixedPlan && role === 'builder') for (const reviewer of ['reviewer', 'tech-lead']) {
-        if (seats[reviewer]) seats[reviewer] = { ...seats[reviewer], rounds: Math.max(seats[reviewer].rounds ?? DEFAULT_ROUNDS, rounds[reviewer] + 1) }
-      }
+      if (decided.decision === 'accept') return { envelope: held.envelope }
+      const mechanical = !fixedPlan && role === 'builder' && decided.target === 'planner' && tier === 'mechanical'
+      const bounced = await bounce(role, decided, held.envelope ?? last[role] ?? null, given, mechanical)
+      if (bounced.halt) return bounced
+      if (mechanical) { singleTurn = false; given = [] }
+      feedback = bounced.feedback
     }
   }
   // Admission and lead consultation belong to the logical turn, not to its assignments.
@@ -971,6 +953,7 @@ export async function runLoop(spec, deps = {}) {
       }
       // ADR-055 §7: pass the lead's instruction to the bounced seat, falling back to its summary.
       if (decision === 'accept' && (!held.envelope || (['planner', 'reviewer', 'tech-lead'].includes(role) && held.envelope.status !== 'done' && validateEnvelope(role, { ...held.envelope, status: 'done' }).defects.length > 0))) return { decision: 'bounce', target: role, summary: instructions ?? asked.envelope.summary }
+      if (decision === 'accept' && !isFinish && tier === 'mechanical' && role === 'builder' && held.envelope.status !== 'done') return { halt: await stop('seat-escalated', { role, ...held, question: held.envelope.details?.question ?? null, lead: instructions ?? asked.envelope.summary }) }
       if (decision === 'bounce' && target === 'builder' && role === 'builder' && progressed && !(held.reason === 'round-bound' && carried) && progressTurns < MAX_PROGRESS_TURNS) {
         rounds.lead = Math.max(0, rounds.lead - 1)
         progressTurns += 1
@@ -986,6 +969,28 @@ export async function runLoop(spec, deps = {}) {
     if (rulings.length) { rulings.length = 0; await emit('lead-rulings', { rulings: [] }) }
     const halt = await acceptPlan(planned.envelope)
     return halt ? { halt } : {}
+  }
+
+  const bounce = async (role, { target, summary }, envelope, given, restartBuild = false) => {
+    let feedback = given
+    if (!fixedPlan && role === 'builder' && target === 'planner') {
+      // ADR-055 §7 and §12: a planner bounce spends the planner's round, or restarts a mechanical lane.
+      if (!restartBuild) seats.planner = { ...seats.planner, rounds: Math.max(seats.planner.rounds ?? DEFAULT_ROUNDS, rounds.planner + 1) }
+      const revised = restartBuild
+        ? await restart('build', 'lead-bounce-planner', { envelope, lead: summary })
+        : await replan(envelope, summary)
+      if (revised.halt) return revised
+      feedback = restartBuild ? [] : [{ id: 'plan-revised', summary: 'The planner revised the plan at plan_path: continue on the revised plan.', plan_path: planPath }, ...given]
+    } else if (role === 'builder') {
+      rulings.unshift({ id: 'lead-bounce', summary })
+      await emit('lead-rulings', { rulings: [...rulings] })
+    } else feedback = [{ id: 'lead-bounce', summary }, ...given]
+    // Give the bounced seat one more turn, widening its bound only if spent.
+    seats[role] = { ...seats[role], rounds: Math.max(seats[role].rounds ?? DEFAULT_ROUNDS, rounds[role] + 1) }
+    if (!fixedPlan && role === 'builder') for (const reviewer of ['reviewer', 'tech-lead']) {
+      if (seats[reviewer]) seats[reviewer] = { ...seats[reviewer], rounds: Math.max(seats[reviewer].rounds ?? DEFAULT_ROUNDS, rounds[reviewer] + 1) }
+    }
+    return { feedback }
   }
 
   // ADR-055 §7: discard the entire mechanical build before planning the raised lane.
@@ -1020,7 +1025,7 @@ export async function runLoop(spec, deps = {}) {
     cwd, base: spec.base, ...(onto ? { onto } : {}), ...(spec.generated ? { generated: spec.generated } : {}),
   }))
   let conflictTurns = 0, lastConflictBase = null
-  const resolveConflict = async (rebased) => {
+  const resolveConflict = async (rebased, feedback) => {
     if (rebased.status !== 'red' || rebased.reason !== 'rebase-conflict' || conflictTurns >= MAX_CONFLICT_TURNS) return rebased
     const onto = typeof rebased.onto === 'string' && HEX_OID.test(rebased.onto) ? rebased.onto : null
     if (conflictTurns > 0 && (onto === null || lastConflictBase === null || onto === lastConflictBase)) return rebased
@@ -1045,6 +1050,18 @@ export async function runLoop(spec, deps = {}) {
     if (outcome.status === 'green' && text(outcome.head)) {
       const envelope = turn.held?.envelope
       if (envelope?.status === 'escalate') return { halt: await stop('seat-escalated', { role: 'builder', reason: 'escalate', envelope, question: envelope.details.question }) }
+      if (envelope?.status === 'insufficient' && envelope.details.gap) {
+        const decided = await consultLead('builder', turn.held, [item, ...feedback], builderMark?.changed === true)
+        if (decided.halt) return decided
+        if (decided.decision === 'bounce') {
+          if (!fixedPlan && tier === 'mechanical' && decided.target === 'planner') {
+            const halt = await raise('lead-bounce-planner', { envelope, lead: decided.summary }, 'build')
+            if (halt) return { halt }
+          }
+          const bounced = await bounce('builder', decided, envelope, feedback)
+          return bounced.halt ? bounced : { ...outcome, ...bounced }
+        }
+      }
       return outcome
     }
     await stage('conflict-undo', () => callCheck('conflict-undo', d.run, { cwd, command: 'git', args: ['rebase', '--abort'] }, { command: true }))
@@ -1056,7 +1073,7 @@ export async function runLoop(spec, deps = {}) {
     return { ...rebased, ...(failure.reason === 'authentication_failed' ? { reason: 'authentication_failed' } : {}), turn: failure }
   }
   // Snapshot only measured lane paths before a rebase that precedes review.
-  const moveBuild = async (status, precheck = false, onto) => {
+  const moveBuild = async (status, feedback, precheck = false, onto) => {
     const files = status.status === 'green' && typeof status.stdout === 'string' ? parseChangedPaths(status.stdout) : null
     if (files === null || files.some((path) => path.includes('\uFFFD'))) return { halt: await stop('paths-unmeasured', status) }
     const unstaged = worktreeRecords(status.stdout)
@@ -1074,7 +1091,7 @@ export async function runLoop(spec, deps = {}) {
       wip = await stage('base-commit', () => callCheck('base-commit', d.commitChanges, { cwd, files: kept, subject: precheck ? 'wip: crew pre-check base' : 'wip: crew finish base' }))
       if (wip.status !== 'green' || !text(wip.head)) return { halt: await stop(wip.reason ?? 'runner-threw', wip) }
     }
-    const rebased = await resolveConflict(await rebaseOnBase(onto))
+    const rebased = await resolveConflict(await rebaseOnBase(onto), feedback)
     if (rebased.halt) return rebased
     const baseFailure = rebased.status !== 'green' ? rebased.reason
       : typeof rebased.onto !== 'string' || !HEX_OID.test(rebased.onto) || typeof rebased.head !== 'string' || !HEX_OID.test(rebased.head) ? 'runner-threw' : null
@@ -1086,7 +1103,7 @@ export async function runLoop(spec, deps = {}) {
       }
       return { halt: await stop(baseFailure, rebased) }
     }
-    if (precheck && rebased.head === rebased.onto) return { halt: await stop('nothing-to-commit', rebased) }
+    if (precheck && !rebased.feedback && rebased.head === rebased.onto) return { halt: await stop('nothing-to-commit', rebased) }
     // Record uncommit so finishLane can resume a pass stopped before its next commit.
     if (wip || rebased.head !== rebased.onto) {
       const restored = await stage('uncommit', () => callCheck('uncommit', d.run, { cwd, command: 'git', args: ['reset', '--soft', rebased.onto] }, { command: true }))
@@ -1244,9 +1261,10 @@ export async function runLoop(spec, deps = {}) {
       if (worktree.halt) return worktree.halt
       const fetched = await fetchOrigin()
       if (fetched.status !== 'green') return stop(fetched.reason, fetched)
-      const moved = await moveBuild(worktree.status)
+      const moved = await moveBuild(worktree.status, feedback)
       if (moved.halt) return moved.halt
       buildBase = currentBase = moved.rebased.onto
+      feedback = moved.rebased.feedback ?? feedback
     } else {
       const fetched = await fetchOrigin()
       if (fetched.status !== 'green') return stop(fetched.reason, fetched)
@@ -1414,7 +1432,7 @@ export async function runLoop(spec, deps = {}) {
             const freshBase = typeof measured.stdout === 'string' ? measured.stdout.trim() : ''
             if (!HEX_OID.test(freshBase) || typeof currentBase !== 'string' || !HEX_OID.test(currentBase)) return stop('runner-threw', measured)
             if (freshBase !== currentBase) {
-              const moved = await moveBuild(worktree.status, true)
+              const moved = await moveBuild(worktree.status, feedback, true)
               if (moved.halt) return moved.halt
               await emit('pre-check-base-move', { from: currentBase, onto: moved.rebased.onto, review: !isFinish && tier === 'mechanical' ? 'none' : 'full', counted: isFinish || tier !== 'mechanical' })
               await recordBaseCi(moved.rebased.onto)
@@ -1423,6 +1441,10 @@ export async function runLoop(spec, deps = {}) {
               // A moved base needs a full counted review even when the lane's tree id is unchanged, so no earlier pass is reused.
               for (const role of Object.keys(latestReviews)) delete latestReviews[role]
               uncountedReview = false
+              if (moved.rebased.feedback) {
+                feedback = moved.rebased.feedback
+                continue buildRound
+              }
             }
           }
         } else if (recheck && !predictionRetry) uncountedReview = isFinish
@@ -1518,7 +1540,7 @@ export async function runLoop(spec, deps = {}) {
             const oid = tree.status === 'green' && typeof tree.stdout === 'string' ? tree.stdout.trim() : ''
             if (!HEX_OID.test(oid)) return stop('paths-unmeasured', tree)
             if (oid !== checkedTree) return stop('dirty-worktree', tree)
-            const moved = await moveBuild(status, true, prediction.onto)
+            const moved = await moveBuild(status, feedback, true, prediction.onto)
             if (moved.halt) return moved.halt
             await recordBaseCi(moved.rebased.onto)
             buildBase = currentBase = moved.rebased.onto
@@ -1528,8 +1550,11 @@ export async function runLoop(spec, deps = {}) {
             for (const role of Object.keys(latestReviews)) delete latestReviews[role]
             for (const key of lastProved) provedTests.delete(key)
             lastProved.clear()
-            recheck = rebaseOnly
-            retryAfterPrediction = true
+            if (moved.rebased.feedback) feedback = moved.rebased.feedback
+            else {
+              recheck = rebaseOnly
+              retryAfterPrediction = true
+            }
             continue
           }
         }
@@ -1728,10 +1753,22 @@ export async function runLoop(spec, deps = {}) {
     }
 
     const conflictsBeforeRebase = conflictTurns
-    rebased = await resolveConflict(await rebaseOnBase())
+    rebased = await resolveConflict(await rebaseOnBase(), feedback)
     if (rebased.halt) return rebased.halt
     if (rebased.status !== 'green' || !text(rebased.head)) return stop(rebased.reason ?? 'runner-threw', rebased)
     await recordBaseCi(rebased.onto)
+    if (rebased.feedback) {
+      if (!HEX_OID.test(rebased.onto) || !HEX_OID.test(rebased.head)) return stop('runner-threw', rebased)
+      // Keep the resolution staged, then check the next build instead of publishing the rechecked head.
+      const halt = await uncommit(rebased.onto)
+      if (halt) return halt
+      currentBase = rebased.onto
+      candidate = reviewedTree = null
+      for (const role of Object.keys(latestReviews)) delete latestReviews[role]
+      feedback = rebased.feedback
+      enterPhase('recheck')
+      continue
+    }
     if (originalPublication && rebased.head === committed.head) return stop('push-unmeasured', { detail: 'rebase did not produce a replacement head' })
 
     if (rebased.head !== committed.head || republish && rebased.onto !== currentBase) {

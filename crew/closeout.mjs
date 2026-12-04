@@ -212,7 +212,10 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
     }
   }
   if (absent) {
-    try { commonDir = readCheckpointRepo(taskDir) } catch (error) { refuse(`cannot read checkpoint repository: ${error.code ?? error.message}`) }
+    try { commonDir = readCheckpointRepo(taskDir) } catch (error) {
+      if (!discard || partial || !error.checkpointRepoMissing) refuse(`cannot read checkpoint repository: ${error.code ?? error.message}`)
+      stdout('checkpoint repository is gone; its checkpoint ref is already gone\n')
+    }
     if (commonDir && git([`--git-dir=${commonDir}`], commonArgs).replace(/\n$/, '') !== commonDir) refuse('invalid checkpoint repository')
   }
   if (!absent || partial) {

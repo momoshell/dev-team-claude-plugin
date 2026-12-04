@@ -73,7 +73,7 @@ Include this section only with `build` and only if there are separate features f
 
 ## Tasks
 
-Write an ordered checklist of the minimal implementation changes and their callers, at most two levels deep. Each task cites its criteria and the test that proves it, or `not machine-checked` when its criteria have no test. The loop reads `tests`, never `plan.md`, to decide whether a test is required. A builder `insufficient` reaches you as feedback; revise the plan, `files_in_scope` and `tests` to close the gap it names. Under `build`, choose a missing mechanism the gate needs and record the choice and rationale, including on planning resume. When a revision instead answers a builder finding that a criterion cannot be met, narrow or drop that criterion rather than add mechanism to keep it.
+Write an ordered checklist of the minimal implementation changes and their callers, at most two levels deep. Each task cites its criteria and the test that proves it, or `not machine-checked` when its criteria have no test. The loop reads `tests`, never `plan.md`, to decide whether a test is required. A builder `insufficient` reaches you as feedback; revise the plan, `files_in_scope` and `tests` to close the gap it names. Under `build`, if a criterion cannot be met because the gate needs a mechanism the base lacks, plan that mechanism and record the choice and rationale, including on planning resume. If the criterion cannot be met for another reason, narrow or drop that criterion. The base-gap escalation exceptions above still apply.
 
 A `lead-bounce` item in your feedback is the lead's instruction for this turn.
 

@@ -113,8 +113,14 @@ test('commitChanges refuses a checkout with a merge, lock or unmerged state in p
   }
   const cwd = conflictLane()
   assert.throws(() => git(cwd, 'merge', 'main'))
+  const ordinary = Array.from({ length: 40 }, (_, i) => `0-${String(i).padStart(2, '0')}.txt`)
+  for (const path of ordinary) writeFileSync(join(cwd, path), 'ordinary\n')
+  git(cwd, 'add', '--', ...ordinary)
+  const before = snapshot(cwd)
   const result = await commitChanges({ cwd, files: ['a.txt'], subject: 'feat: x' })
   assert.equal(reasonOf(result), 'dirty-worktree')
+  assert.deepEqual(result.paths, ['a.txt', 'outside.txt', ...ordinary.slice(0, 38)])
+  assert.deepEqual(snapshot(cwd), before)
 })
 
 test('commitChanges restores HEAD, index and tree when staging or the commit fails after taking effect', async () => {

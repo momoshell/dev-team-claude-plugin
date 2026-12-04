@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { linkSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
-import { basename, isAbsolute, join, sep } from 'node:path'
+import { basename, isAbsolute, join, resolve, sep } from 'node:path'
 import { HEX_OID, LANE } from './lane-core.mjs'
 
 const REPO_FILE = 'checkpoint-repo.json'
@@ -20,7 +20,13 @@ export function readCheckpointRepo(taskDir) {
   }
   if (!stat.isFile()) throw new Error('checkpoint repository locator is not a regular file')
   const { commonDir } = JSON.parse(readFileSync(path, 'utf8'))
-  if (typeof commonDir !== 'string' || !isAbsolute(commonDir) || realpathSync(commonDir) !== commonDir) throw new Error('invalid checkpoint repository directory')
+  if (typeof commonDir !== 'string' || !isAbsolute(commonDir) || resolve(commonDir) !== commonDir) throw new Error('invalid checkpoint repository directory')
+  try {
+    if (realpathSync(commonDir) !== commonDir) throw new Error('invalid checkpoint repository directory')
+  } catch (error) {
+    if (error.code === 'ENOENT') error.checkpointRepoMissing = true
+    throw error
+  }
   return commonDir
 }
 

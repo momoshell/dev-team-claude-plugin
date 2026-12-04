@@ -145,7 +145,7 @@ function promptFor({ request, spec, source, charters, body, section }) {
     ...(republish ? ['', republishStages] : ciGate ? ['', ciStages] : role === 'builder' ? [] : ['', LOOP_STAGES]),
     '',
     '## Brief',
-    role === 'builder' || role === 'lead'
+    role === 'lead' || (role === 'builder' && (request.tier ?? spec.tier) !== 'mechanical')
       ? brief.replace(/^## Referenced issues\r?\n[\s\S]*?(?=^ {0,3}#{1,2}(?:[ \t]|$)|(?![\s\S]))/m, '')
       : brief,
     ...(planPath ? ['', `Plan path: ${planPath}`] : []),

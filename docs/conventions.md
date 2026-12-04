@@ -10,8 +10,9 @@ Cross-cutting conventions that bind the lean runtime. Earlier-runtime history is
 > **2026-08-08
 > (use the local checkout for this repo's tooling)**, **2026-09-15
 > (the runtime stays dependency-free; visualizer build dependencies are named)**,
-> **2026-11-03 (seats and suites run with the operator's environment)**, and
-> **2026-11-07 (prose names its source of truth)**.
+> **2026-11-03 (seats and suites run with the operator's environment)**,
+> **2026-11-07 (prose names its source of truth)**, and
+> **2026-12-04 (new stop-and-ask rules ship opt-in)**.
 > The token-fenced locks in `crew/reclaim.mjs` inherit the concurrency entry.
 
 ## Implementation files
@@ -37,3 +38,4 @@ The still-binding entries above govern the lean runtime's files:
 - **2026-11-03** — Seats and suites run with the operator's environment. For suites and per-test proof, `INHERITED_ENV` and `cleanEnv` in `crew/checks.mjs` own the environment changes. `piSeatSpawnEnv` in `crew/adapters/adapter-pi.mjs` owns the keys withheld from the inherited environment. Neither is a secrets boundary; a real boundary is one lane that scrubs both together. *Why:* review finding A14 (`~/.crew/reviews/codebase-2026-11-03.md`) and the operator decision of 2026-11-03.
 - **2026-11-07** — Prose names the symbol owning a list, enum, default or rule instead of restating it. *Why:* copied rules drift when code changes.
   *Amended 2026-11-17, operator decision:* When a copy is unavoidable, `test/seat-charters.test.mjs` pins charter copies; other copies are checked by the release-time prose-drift audit on main before tagging (`CLAUDE.md`).
+- **2026-12-04** — A new charter or loop rule that makes a seat stop and ask the operator must ship behind a setting in `.crew/project.json`. Leaving the setting unset must not trigger the new stop. Make the rule default-on only after it has run on about ten lanes in a project that opted in and a tally of what was asked and how the operator answered shows the stop is worth keeping. Lane count alone is not enough. This does not apply to existing rules or changes that only remove a stop or change wording. *Why:* The verification-boundary and prerequisite rules shipped default-on and repeatedly stopped lanes to ask the same questions (issue 2643).

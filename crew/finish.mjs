@@ -722,7 +722,8 @@ function publishedBuild(rows, last, prRow, tier) {
 }
 
 // Replay each completed publication once. CI repairs belong to the publication they settled.
-function publishedBodySeed(rows, last, publication, recordedTier) {
+// Closeout stops the last replay at its body write instead of its settlement.
+function publishedBodySeed(rows, last, publication, recordedTier, atBodyWrite = false) {
   const history = rows.slice(0, rows.lastIndexOf(last) + 1)
   const samePr = (row) => row.event === 'pr' && row.actor !== 'operator' && row.pr?.url === publication.pr.url && row.pr.number === publication.pr.number
   const original = history.findLastIndex((row) => samePr(row) && row.rebased !== true)
@@ -730,7 +731,7 @@ function publishedBodySeed(rows, last, publication, recordedTier) {
   const open = new Map(), notes = []
   const remember = (role, findings, closed = []) => {
     for (const finding of findings) {
-      if (finding?.severity !== 'should-fix') continue
+      if (finding?.severity !== 'should-fix' || (atBodyWrite && typeof finding.id !== 'string')) continue
       const key = `${role}:${finding.id}`
       open.delete(key)
       open.set(key, { role, finding })
@@ -744,7 +745,8 @@ function publishedBodySeed(rows, last, publication, recordedTier) {
     const settled = pr.awaitingCi ? history.slice(at + 1).findIndex((row) => row.event === 'pr' || row.event === 'run-start'
       || stageStart(row, 'republish-checkout') || (row.event === 'verdict' && ['stopped', 'done'].includes(row.status))) : -1
     const end = pr.awaitingCi ? at + 1 + settled : at
-    if (pr.awaitingCi && (settled < 0 || history[end].status !== 'done')) continue
+    const readingBody = atBodyWrite && pr === publication
+    if (!readingBody && pr.awaitingCi && (settled < 0 || history[end].status !== 'done')) continue
     const before = history.slice(0, at)
     const readyAt = pr.rebased !== true && pr.stage === 'publish' && rows.slice(at + 1).some((row) => row.event === 'finish-decision' && row.choice === 'accept')
       ? before.findLastIndex((row) => row.event === 'finish-ready') : -1
@@ -760,10 +762,17 @@ function publishedBodySeed(rows, last, publication, recordedTier) {
       start = resumedAt ?? (basePaths >= 0 ? basePaths : start)
       const judge = recordedTier === 'judge' || before.slice(0, start).some((row) => row.event === 'tier-raised' && row.to === 'judge')
       const initial = finishFindings(rows, start, judge, finishReviewStart(rows, start)).findings
-      remember('reviewer', initial.map(({ role, ...finding }) => finding))
+      const imported = atBodyWrite ? initial.filter(isObject) : initial
+      remember('reviewer', imported.map(({ role, ...finding }) => finding))
     }
+    // The normal PR row records the body write. Only rebase writes the body again during CI.
+    // Earlier publications still seed a rebase through settlement, as they did at launch.
+    const laterEdit = readingBody && pr.rebased === true && pr.awaitingCi
+      ? history.slice(at + 1, settled < 0 ? history.length : end).findLastIndex((row) => row.event === 'check' && row.check === 'pr-body' && row.result?.status === 'green')
+      : -1
+    const through = !readingBody ? end : readyAt >= 0 ? readyAt : at + 1 + laterEdit
     const logical = new Map(), returnedNotes = []
-    for (const row of history.slice(start, end + 1)) {
+    for (const row of history.slice(start, through + 1)) {
       if (row.event === 'stage-end' && ['review', 'second-review'].includes(row.stage)) {
         const result = row.outcome
         logical.set(row.stage === 'review' ? 'reviewer' : 'tech-lead', !result?.reused && !result?.halt && result?.envelope?.status === 'done' ? result.envelope.details : null)
@@ -777,18 +786,26 @@ function publishedBodySeed(rows, last, publication, recordedTier) {
         // The verdict accepts the logical round. Split review parts do not have the published IDs.
         const closed = review?.verdict === row.verdict && isDeepStrictEqual(review.findings, findings) && Array.isArray(review.closed) ? review.closed : []
         remember(role, findings, closed)
-      } else if (row.event === 'envelope' && row.role === 'builder' && !row.error && Array.isArray(row.defects) && row.defects.length === 0
+      } else if (!atBodyWrite && row.event === 'envelope' && row.role === 'builder' && !row.error && Array.isArray(row.defects) && row.defects.length === 0
         && row.id === row.parsed?.id && validateEnvelope('builder', row.parsed, { archived: true }).defects.length === 0) {
         const turn = /\.builder\.(\d+)$/.exec(row.id)?.[1], text = row.parsed.details.notes
         if (turn && text?.trim()) returnedNotes.push({ text, file: `task/builder-${turn}.json` })
       }
     }
+    if (atBodyWrite) continue
     const readyNotes = history[readyAt]?.builderNotes
     const priorNotes = typeof readyNotes?.text === 'string' && readyNotes.text.trim() ? readyNotes : returnedNotes.at(-1)
     if (pr.rebased === true) notes.push(...returnedNotes)
     else if (priorNotes) notes.push(priorNotes)
   }
   return open.size || notes.length ? { findings: [...open.values()], notes } : undefined
+}
+
+export function publishedOpenFindings(rows, recordedTier) {
+  const publication = rows.findLast((row) => row.event === 'pr')
+  if (publication?.actor === 'operator' || typeof publication?.pr?.url !== 'string') return []
+  const body = publishedBodySeed(rows, rows.at(-1), publication, recordedTier, true)
+  return body?.findings.map(({ finding }) => finding).filter(({ location, summary }) => typeof location === 'string' && typeof summary === 'string') ?? []
 }
 
 async function republishLane(lane, deps) {

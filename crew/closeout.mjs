@@ -14,6 +14,7 @@ import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { captureCheckpoint, checkpointGitEnv, checkpointRef, readCheckpointRepo } from './checkpoint.mjs'
+import { publishedOpenFindings } from './finish.mjs'
 import { createLeanSource, journalState } from './lean-source.mjs'
 import { baseCiCheck, stateless, supersededReturn } from './lean-journal-order.mjs'
 import { GIT_STATUS_ARGS, HEX_OID, LANE, githubRepo as repoOf, isObject, parseJournalRows, within } from './lane-core.mjs'
@@ -307,6 +308,7 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
       branch = 'deleted'
     } else branch = 'absent'
   }
+  const findings = discard ? [] : publishedOpenFindings(rows, spec.tier)
   try {
     mkdir(archive, { recursive: true })
     if (within(laneDir, archive) || (!absent && within(worktree, archive)) || statSync(archive).dev !== lstatSync(laneDir).dev) refuse('archive must be outside the lane and on the same filesystem')
@@ -342,7 +344,7 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
     rename(laneDir, archivedDir)
     moved = true
   } catch (error) { refuse(`could not move ${laneDir} to ${archivedDir}: ${error?.code ?? error?.message}`) }
-  return { lane, pr, worktree, archivedDir, absent, tip, branch, ...reaped }
+  return { lane, pr, worktree, archivedDir, absent, tip, branch, ...reaped, findings }
   } finally {
     if (claim) {
       rmSync(claim, { force: true })
@@ -367,6 +369,8 @@ export function main(argv = process.argv.slice(2), deps = {}) {
     d.stdout(`${extra.length ? 'discarded' : 'closed out'} ${lane}: ${removal}, archived to ${done.archivedDir}\n`)
     for (const record of done.stopped) d.stdout(`stopped seat ${record.role} pgid ${record.pgid}\n`)
     for (const record of done.unproven) d.stdout(`seat ${record.role}${record.pgid == null ? '' : ` pgid ${record.pgid}`}: not proven stopped\n`)
+    const pointText = (text) => text.replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, ' ').trim()
+    for (const { location, summary } of done.findings) d.stdout(`should-fix: ${pointText(location)} — ${pointText(summary)}\n`)
     return 0
   } catch (error) {
     if (!(error instanceof CloseoutRefusal)) throw error

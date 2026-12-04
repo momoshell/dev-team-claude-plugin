@@ -69,7 +69,7 @@ test('CH2: the planner charter keeps the rules the loop depends on', () => {
   for (const text of [insufficient, 'It fences skeleton retrieval, not edits', 'skeletonread', 'advisor', 'failing validation runs', '## Criteria', '## Properties', '## Not machine-checked', '## Tasks', 'only changes wording in a charter, skill or doc']) has(charter, text)
   has(charter, 'without a line-range suffix')
   const tail = charter.split('Details keys:')[1]
-  const anchors = ['The `subject` is the conventional-commit subject', '`plan_path` is a bare file path', 'Give `tests` as the test of each property', 'Give `files_in_scope` (the repo-relative files', '`validation_lane` (the repository-appropriate command that checks the change)', 'Optionally give `judge`']
+  const anchors = ['The `subject` is the conventional-commit subject', '`plan_path` is a bare file path', 'Give `tests` as the test of each property', 'Give `files_in_scope` (the repo-relative files', 'If the builder has the advisor arm, give the repository-appropriate check command in `validation_lane`.', 'Optionally give `judge`']
   let previous = -1
   for (const anchor of anchors) { const at = tail.indexOf(anchor); assert.ok(at > previous, anchor); previous = at }
 })
@@ -93,6 +93,7 @@ test('CH4: the tech-lead charter is a delta over the reviewer charter', () => {
     if (sentences.has(sentence)) assert.ok([
       'Your writes: task-dir permits the return and any requested task artifacts, never repo edits.',
       'These keys are for `done`; `insufficient` and `escalate` carry `summary` and a `details` object, which may be empty (`{}`), plus `details.question` for `escalate`.',
+      'If `details.question` is absent or invalid, `summary` carries the question.',
     ].includes(sentence), sentence)
   }
 })

@@ -448,6 +448,13 @@ export async function runLoop(spec, deps = {}) {
     for (const entry of details.closed ?? []) open.delete(entry.id)
   }
   for (const { role, finding } of bodySeed?.findings ?? []) rememberFindings(role, { findings: [finding] })
+  const openReviewFindings = () => [...openFindings.reviewer.values(), ...(tier === 'judge' && !isFinish ? openFindings['tech-lead'].values() : [])]
+    .sort((a, b) => a.order - b.order).map(({ finding }) => finding)
+  // Before review, a previous must-fix is still open until the reviewing seat closes it.
+  const pendingReviewFeedback = () => withGuidance([
+    ...[...priorFindings, ...secondFindings].filter((finding) => finding.severity === 'must-fix'),
+    ...openReviewFindings(),
+  ])
   const reviewFeedback = (role, findings) => {
     if (!republish) return findings
     const active = new Map(findings.filter((finding) => finding.severity !== 'should-fix').map((finding) => [finding.id, finding]))
@@ -1034,32 +1041,36 @@ export async function runLoop(spec, deps = {}) {
     if (head.status !== 'green') return head
     const before = typeof head.stdout === 'string' ? head.stdout.trim() : ''
     if (!HEX_OID.test(before)) return { status: 'unmeasured', reason: 'runner-threw', head }
-    const item = {
-      id: 'rebase-conflict', severity: 'must-fix', checkout: cwd, base: spec.base, onto, conflicts: rebased.conflicts,
-      summary: `Rebase ${cwd} onto ${onto ?? `origin/${spec.base}`} and resolve conflicts in ${JSON.stringify(rebased.conflicts)}. `
+    const targetBase = onto ?? `origin/${spec.base}`
+    const conflict = { checkout: cwd, base: spec.base, onto, conflicts: rebased.conflicts }
+    const current = [{
+      id: 'rebase-conflict', severity: 'must-fix', ...conflict,
+      summary: `Rebase ${cwd} onto ${targetBase} and resolve conflicts in ${JSON.stringify(rebased.conflicts)}. `
         + (onto ? `Inspect the base-side commits with \`git log HEAD..${onto}\` before rebasing. ` : '')
         + 'Keep both sides unless they contradict. '
         + (republish ? 'Recompute count ratchets from both sides. ' : '')
         + (republish && spec.generated ? `Regenerate ${JSON.stringify(spec.generated.paths)} with ${JSON.stringify(spec.generated.command)}; never hand-merge generated files. ` : '')
         + 'Complete the rebase, leave a clean tree, and record what you resolved in details.notes.',
-    }
+    }, ...feedback]
     conflictTurns++
     lastConflictBase = onto
-    const turn = await stage('conflict', () => seatTurn('builder', [item], { free: true, hold: true }))
+    const turn = await stage('conflict', () => seatTurn('builder', current, { free: true, hold: true }))
     const outcome = await rebaseOnBase(onto)
     if (outcome.reason === 'cleanup-unproven') return outcome
     if (outcome.status === 'green' && text(outcome.head)) {
       const envelope = turn.held?.envelope
       if (envelope?.status === 'escalate') return { halt: await stop('seat-escalated', { role: 'builder', reason: 'escalate', envelope, question: envelope.details.question }) }
       if (envelope?.status === 'insufficient' && envelope.details.gap) {
-        const decided = await consultLead('builder', turn.held, [item, ...feedback], builderMark?.changed === true)
+        if (!fixedPlan && tier === 'mechanical') {
+          const halt = await raise('builder-insufficient', { envelope }, 'build')
+          if (halt) return { halt }
+        }
+        // Only the held turn gets rebase-conflict, which tells the builder to rebase.
+        current[0] = { id: 'rebase-resolved', ...conflict, summary: `The rebase onto ${targetBase} is complete. Keep the conflict resolution in the current tree.` }
+        const decided = await consultLead('builder', turn.held, current, builderMark?.changed === true)
         if (decided.halt) return decided
         if (decided.decision === 'bounce') {
-          if (!fixedPlan && tier === 'mechanical' && decided.target === 'planner') {
-            const halt = await raise('lead-bounce-planner', { envelope, lead: decided.summary }, 'build')
-            if (halt) return { halt }
-          }
-          const bounced = await bounce('builder', decided, envelope, feedback)
+          const bounced = await bounce('builder', decided, envelope, current)
           return bounced.halt ? bounced : { ...outcome, ...bounced }
         }
       }
@@ -1346,8 +1357,7 @@ export async function runLoop(spec, deps = {}) {
       return HEX_OID.test(checkedTree) ? null : stop('paths-unmeasured', tree)
     }
     const laneBody = (planSections, head, ci) => {
-      const entries = [...openFindings.reviewer.values(), ...(tier === 'judge' && !isFinish ? openFindings['tech-lead'].values() : [])].sort((a, b) => a.order - b.order)
-      const open = entries.map(({ finding }) => finding)
+      const open = openReviewFindings()
       const issue = /^issue ([1-9]\d*)$/.exec(spec.source)
       const closing = issue && (spec.closes ?? []).includes(Number(issue[1]))
       const proved = [...provedTests.entries()].filter(([key]) => !republish || lastProved.has(key)).map(([, row]) => row)
@@ -1433,7 +1443,7 @@ export async function runLoop(spec, deps = {}) {
             const freshBase = typeof measured.stdout === 'string' ? measured.stdout.trim() : ''
             if (!HEX_OID.test(freshBase) || typeof currentBase !== 'string' || !HEX_OID.test(currentBase)) return stop('runner-threw', measured)
             if (freshBase !== currentBase) {
-              const moved = await moveBuild(worktree.status, feedback, true)
+              const moved = await moveBuild(worktree.status, pendingReviewFeedback(), true)
               if (moved.halt) return moved.halt
               await emit('pre-check-base-move', { from: currentBase, onto: moved.rebased.onto, review: !isFinish && tier === 'mechanical' ? 'none' : 'full', counted: isFinish || tier !== 'mechanical' })
               await recordBaseCi(moved.rebased.onto)
@@ -1541,7 +1551,7 @@ export async function runLoop(spec, deps = {}) {
             const oid = tree.status === 'green' && typeof tree.stdout === 'string' ? tree.stdout.trim() : ''
             if (!HEX_OID.test(oid)) return stop('paths-unmeasured', tree)
             if (oid !== checkedTree) return stop('dirty-worktree', tree)
-            const moved = await moveBuild(status, feedback, true, prediction.onto)
+            const moved = await moveBuild(status, pendingReviewFeedback(), true, prediction.onto)
             if (moved.halt) return moved.halt
             await recordBaseCi(moved.rebased.onto)
             buildBase = currentBase = moved.rebased.onto
@@ -1754,7 +1764,7 @@ export async function runLoop(spec, deps = {}) {
     }
 
     const conflictsBeforeRebase = conflictTurns
-    rebased = await resolveConflict(await rebaseOnBase(), feedback)
+    rebased = await resolveConflict(await rebaseOnBase(), withGuidance(openReviewFindings()))
     if (rebased.halt) return rebased.halt
     if (rebased.status !== 'green' || !text(rebased.head)) return stop(rebased.reason ?? 'runner-threw', rebased)
     await recordBaseCi(rebased.onto)

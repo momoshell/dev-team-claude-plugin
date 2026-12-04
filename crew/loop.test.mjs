@@ -2624,6 +2624,7 @@ test('a failed conflict turn is undone and a second publishing conflict gets a t
     const onto = mode === 'moved-base' ? 'f'.repeat(40) : O
     let escalation
     const f = fakes({ checkBase: second ? { ...green(), stdout: O } : undefined,
+      ...(resolvedWithGap ? { spec: { tier: 'mechanical' }, unseated: ['planner', 'reviewer', 'lead'], suite: answers(redRun(), green()) } : {}),
       cleanHead: mode === 'moved-base' ? MOVED.head : undefined,
       rebase: answers({ ...MOVED, head: A }, conflict, ...(second ? [
         { ...MOVED, onto: O }, { ...conflict, onto }, { ...MOVED, onto }, { ...MOVED, head: C, onto },
@@ -2632,6 +2633,7 @@ test('a failed conflict turn is undone and a second publishing conflict gets a t
       commit: answers({ status: 'green', reason: null, head: A, files: ['lib.mjs'] }, { status: 'green', reason: null, head: C, files: ['lib.mjs'] }),
       discard: (input) => input.args.includes(mode) ? { ...green(), status: 'red', reason: 'exit-nonzero', code: 1 } : green(),
       edit: (v, r) => {
+        if (resolvedWithGap && v.role === 'builder') v.details.subject = 'fix: mechanical'
         if (r.feedback[0]?.id !== 'rebase-conflict') return v
         if (mode === 'resolved-escalation') return (escalation = { ...v, status: 'escalate', details: { ...v.details, question } })
         if (resolvedWithGap) return { ...v, status: 'insufficient', details: { ...v.details, gap } }
@@ -2647,14 +2649,27 @@ test('a failed conflict turn is undone and a second publishing conflict gets a t
         ? { ...green(), stdout: 'list.txt\0' } : run(input)
     }
     const result = await f.go()
-    const conflictRequests = builderTurns(f).filter((r) => r.feedback[0]?.id === 'rebase-conflict')
-    assert.equal(conflictRequests.length, mode === 'moved-base' ? 2 : 1, mode)
-    for (const request of conflictRequests) assert.equal(request.partialReturnEligible, false, mode)
+    const conflictRows = f.rows.filter((r) => r.event === 'envelope' && r.stage === 'conflict')
+    assert.equal(conflictRows.length, mode === 'moved-base' ? 2 : 1, mode)
+    for (const row of conflictRows) {
+      const request = f.requests.find((r) => r.id === row.id)
+      assert.equal(request.feedback[0]?.id, 'rebase-conflict', mode)
+      assert.equal(request.partialReturnEligible, false, mode)
+    }
     if (mode === 'resolved-escalation' || resolvedWithGap) {
       if (resolvedWithGap) {
+        const lead = f.requests.find((r) => r.role === 'lead')
+        assert.ok(lead, 'the resolved mechanical gap must reach the build lead')
+        assert.equal(lead.tier, 'build')
+        const raised = f.rows.findIndex((r) => r.event === 'tier-raised' && r.from === 'mechanical' && r.to === 'build' && r.reason === 'builder-insufficient')
+        assert.ok(raised > f.rows.indexOf(conflictRows[0]) && raised < f.rows.findIndex((r) => r.event === 'stage-start' && r.stage === 'lead'))
         assert.deepEqual(result, stopped('lead-escalated'))
-        const held = f.requests.find((r) => r.role === 'lead').feedback[0].held
+        const { held, feedback } = lead.feedback[0]
+        assert.deepEqual(held, conflictRows[0].parsed)
         assert.equal(held.details.gap, gap)
+        assert.deepEqual(builderTurns(f).map((r) => r.feedback.map((item) => item.id)), [[], ['suite-repair'], ['rebase-conflict']])
+        assert.deepEqual(feedback.map((item) => item.id), ['rebase-resolved'])
+        assert.deepEqual(f.rows.filter((r) => r.event === 'check' && r.check === 'suite').map((r) => r.result.status), ['red', 'green'])
         assert.deepEqual(f.rows.at(-1).observation.envelope, held)
         assert.equal(f.rows.at(-1).observation.question, 'Which way should the lane go?')
       } else {
@@ -2694,6 +2709,66 @@ test('a failed conflict turn is undone and a second publishing conflict gets a t
     assert.deepEqual(await f.go(), stopped(mode === 'failed-head' ? 'exit-nonzero' : 'runner-threw'))
     assert.equal(builderTurns(f).filter((r) => r.feedback[0]?.id === 'rebase-conflict').length, 0)
     assert.deepEqual(f.discardArgs, [])
+  }
+
+  const open = { ...finding, id: 'R2', severity: 'should-fix', summary: 'An open follow-up' }
+  const guidance = 'Keep the original constraint.', instructions = 'Proceed with the resolved tree.'
+  const plan = { role: 'planner', id: 'lane.planner.1', status: 'done', summary: 'Held plan', details: {
+    subject: 'fix(crew): held plan', plan_path: '/virtual/task/plan.md', tests: [], files_in_scope: ['lib.mjs'],
+  } }
+  for (const mode of ['builder', 'planner', 'finish', 'planning']) {
+    const finish = mode === 'finish', planning = mode === 'planning', guided = finish || planning
+    const fixed = finishSpec({ guidance })
+    const resumed = finishSpec({ guidance, subject: null, planPath: null, findings: [], planning: {
+      entry: 'lead', plan, planner: { returnPath: '/virtual/task/planner-1.json', parsed: plan, defects: [], error: null }, observation: STOP.observation,
+    } })
+    const f = fakes({ spec: finish ? fixed : planning ? resumed : {}, unseated: finish ? ['planner'] : [],
+      review: guided ? 0 : 1, lead: 'bounce', target: mode === 'planner' ? 'planner' : 'builder',
+      rebase: answers({ ...MOVED, head: A }, conflict, resolved, { ...resolved, head: C }),
+      commit: answers({ ...MOVED, head: A }, { ...MOVED, head: C }),
+      edit: (v, r) => {
+        if (v.role === 'builder' && !r.partialReturnEligible && r.feedback[0]?.id === 'rebase-conflict') {
+          return { ...v, status: 'insufficient', details: { ...v.details, gap } }
+        }
+        if (v.role === 'lead') {
+          if (r.feedback[0].role === 'planner') v.details = { decision: 'accept' }
+          else v.details.instructions = instructions
+        }
+        if (v.role === 'reviewer') {
+          if (r.feedback.some((item) => item.id === open.id)) v.details.closed = v.details.closed.filter((item) => item.id !== open.id)
+          else v.details.findings.push(open)
+        }
+        return v
+      },
+    })
+    const result = await f.go()
+    const builders = builderTurns(f), [turn, next] = builders.slice(-2)
+    const lead = f.requests.find((r) => r.role === 'lead' && r.feedback[0].role === 'builder')
+    assert.ok(lead, mode)
+    const { held, feedback, targets } = lead.feedback[0]
+    assert.equal(held.id, turn.id, mode)
+    assert.equal(held.details.gap, gap, mode)
+    assert.deepEqual(targets, finish ? ['builder'] : ['builder', 'planner'], mode)
+    assert.equal(turn.partialReturnEligible, false, mode)
+    assert.equal(next.partialReturnEligible, true, mode)
+    if (guided) {
+      assert.deepEqual(builders[0].feedback.map((item) => item.id), ['finish-stop', 'finish-return', ...(finish ? [finding.id] : [])], mode)
+      for (const items of [turn.feedback, feedback, next.feedback]) assert.equal(items.find((item) => item.id === 'finish-return')?.guidance, guidance, mode)
+    } else assert.deepEqual(builders[1].feedback, [finding, open], mode)
+    const current = [...(guided ? ['finish-return'] : []), open.id]
+    assert.deepEqual(turn.feedback.map((item) => item.id), ['rebase-conflict', ...current], mode)
+    assert.deepEqual(feedback.map((item) => item.id).sort(), ['rebase-resolved', ...current].sort(), mode)
+    assert.deepEqual(next.feedback.map((item) => item.id), [...(mode === 'planner' ? ['plan-revised'] : []), 'rebase-resolved', ...current, ...(mode === 'planner' ? [] : ['lead-bounce'])], mode)
+    for (const items of [turn.feedback, feedback, next.feedback]) assert.deepEqual(items.find((item) => item.id === open.id), open, mode)
+    assert.deepEqual(next.feedback.find((item) => item.id === 'rebase-resolved'), feedback.find((item) => item.id === 'rebase-resolved'), mode)
+    if (mode === 'planner') {
+      assert.deepEqual(f.requests.findLast((r) => r.role === 'planner').feedback, [{ id: 'plan-gap', role: 'builder', envelope: held, lead: instructions }])
+      assert.equal(next.feedback[0].plan_path, next.planPath)
+    } else assert.equal(next.feedback.at(-1).summary, instructions, mode)
+    assert.deepEqual(f.discardArgs, [...(finish ? [['reset', '--soft', C]] : []), ['reset', '--soft', O]], mode)
+    assert.ok(f.calls.lastIndexOf('uncommit') < f.calls.lastIndexOf('seat:builder') && f.calls.lastIndexOf('seat:builder') < f.calls.lastIndexOf('suite'), mode)
+    if (!finish) assert.ok(f.calls.indexOf('publish') > f.calls.lastIndexOf('suite'), mode)
+    assert.deepEqual(result, { status: 'done', reason: null, pr: finish ? null : PR }, mode)
   }
 })
 

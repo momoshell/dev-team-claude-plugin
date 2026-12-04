@@ -358,12 +358,18 @@ export async function runLoop(spec, deps = {}) {
     && (fin.guidance === undefined || typeof fin.guidance === 'string')
     && (fin.rulings === undefined || (Array.isArray(fin.rulings) && fin.rulings.every((r) => plainObject(r) && text(r.summary))))
     && (fin.priorReviewRounds === undefined || (Number.isSafeInteger(fin.priorReviewRounds) && fin.priorReviewRounds >= 0)))) return early('invalid-input')
-  const republish = fin?.republish
+  const republish = fin?.republish, bodySeed = republish?.bodySeed
+  const validBodySeed = bodySeed === undefined || (plainObject(bodySeed)
+    && Array.isArray(bodySeed.findings) && bodySeed.findings.every((entry) => plainObject(entry)
+      && ['reviewer', 'tech-lead'].includes(entry.role) && entry.finding?.severity === 'should-fix'
+      && validateEnvelope(entry.role, { role: entry.role, id: 'seed', status: 'done', summary: 'Open point', details: { verdict: 'pass', findings: [entry.finding] } }, { archived: true }).defects.length === 0)
+    && Array.isArray(bodySeed.notes) && bodySeed.notes.every((note) => plainObject(note) && typeof note.text === 'string' && note.text.trim()
+      && typeof note.file === 'string' && /^task\/(?:builder-\d+\.json|journal\.jsonl)$/.test(note.file)))
   if (republish !== undefined && !(finishEntry && !planning && plainObject(republish) && object(republish.pr)
     && [republish.expectedHead, republish.onto].every((oid) => text(oid) && HEX_OID.test(oid)) && republish.expectedHead !== republish.onto
     && typeof republish.reviewed === 'boolean' && text(republish.buildId) && text(republish.builderSummary)
     && validateEnvelope('builder', { role: 'builder', id: republish.buildId, status: 'done', summary: republish.builderSummary, details: { summary: republish.builderSummary, tests: republish.tests } }, { archived: true }).defects.length === 0
-    && Array.isArray(republish.tests))) return early('invalid-input')
+    && Array.isArray(republish.tests) && validBodySeed)) return early('invalid-input')
   const isFinish = finishEntry && !planning && !republish
   const fixedPlan = isFinish || Boolean(republish)
   const ciGate = spec.suiteGate === 'ci'
@@ -438,7 +444,15 @@ export async function runLoop(spec, deps = {}) {
     }
     for (const entry of details.closed ?? []) open.delete(entry.id)
   }
-  let builderReport = republish ? { tests: namedTests, notes: null } : null, builderNotes
+  for (const { role, finding } of bodySeed?.findings ?? []) rememberFindings(role, { findings: [finding] })
+  const reviewFeedback = (role, findings) => {
+    if (!republish) return findings
+    const active = new Map(findings.filter((finding) => finding.severity !== 'should-fix').map((finding) => [finding.id, finding]))
+    for (const [id, { finding }] of openFindings[role]) if (!active.has(id)) active.set(id, finding)
+    return [...active.values()]
+  }
+  let builderReport = republish ? { tests: namedTests, notes: null } : null
+  let builderNotes = bodySeed?.notes.length > 1 ? { text: bodySeed.notes.map((note) => note.text).join('\n\n'), file: 'task/journal.jsonl' } : bodySeed?.notes[0]
   let filesInScope = fixedPlan ? fin.filesInScope ?? null : null
   let changedPaths = []
   let stagePaths = []
@@ -763,7 +777,8 @@ export async function runLoop(spec, deps = {}) {
         if (role === 'builder') {
           builderMark = { changed: progressed, refunded: false }
           const notes = checked.envelope.details.notes
-          builderNotes = text(notes) ? { text: notes, file: `task/${returnFile}` } : undefined
+          if (!republish || notes?.trim()) builderNotes = !text(notes) ? undefined
+            : republish && builderNotes ? { text: `${builderNotes.text}\n\n${notes}`, file: 'task/journal.jsonl' } : { text: notes, file: `task/${returnFile}` }
         }
         if (hold && checked.envelope.status !== 'done') return { held: { reason: checked.envelope.status, envelope: checked.envelope } }
         // Decision seats may stop with their summary as the operator question.
@@ -1459,14 +1474,14 @@ export async function runLoop(spec, deps = {}) {
           ciReviewPending = false
           const freeReview = !republish && (rebaseOnly || ciReview)
           const fullRepublishReview = republish && conflictTurns > 0
-          const runReview = () => stage('review', () => reviewTurn('reviewer', priorFindings, { free: freeReview, recheckReview, singleTurn: Boolean(republish) || !freeReview && reservePending, ...(!freeReview && reservePending && reserveBase ? { reserveReview: { baseTree: reserveBase } } : !fullRepublishReview && !rebaseOnly && reviewedTree ? { deltaReview: { baseTree: reviewedTree } } : {}) }, rebaseOnly || republish ? currentBase : buildBase))
+          const runReview = () => stage('review', () => reviewTurn('reviewer', reviewFeedback('reviewer', priorFindings), { free: freeReview, recheckReview, singleTurn: Boolean(republish) || !freeReview && reservePending, ...(!freeReview && reservePending && reserveBase ? { reserveReview: { baseTree: reserveBase } } : !fullRepublishReview && !rebaseOnly && reviewedTree ? { deltaReview: { baseTree: reviewedTree } } : {}) }, rebaseOnly || republish ? currentBase : buildBase))
           const runReviews = async () => {
             const ready = tier === 'judge' ? { reviewer: Promise.withResolvers(), 'tech-lead': Promise.withResolvers() } : null
             const round = reviewRound = { ready, halt: null }
             try {
               const results = await Promise.allSettled([
                 runReview().finally(() => ready?.reviewer.resolve()),
-                ...(ready ? [stage('second-review', () => reviewTurn('tech-lead', secondFindings, { free: freeReview, recheckReview, singleTurn: Boolean(republish) })).finally(() => ready['tech-lead'].resolve())] : []),
+                ...(ready ? [stage('second-review', () => reviewTurn('tech-lead', reviewFeedback('tech-lead', secondFindings), { free: freeReview, recheckReview, singleTurn: Boolean(republish) })).finally(() => ready['tech-lead'].resolve())] : []),
               ])
               return { reviews: results.map(({ value }) => value), halt: round.halt, failed: results.find(({ status }) => status === 'rejected') }
             } finally { reviewRound = null }

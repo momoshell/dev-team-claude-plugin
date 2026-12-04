@@ -1634,7 +1634,7 @@ test('a committed finish-ready return after conflict resolution proves against t
 
 test('a published rebase replaces only the journal-leased PR head', async () => {
   // unknown: GitHub recomputes mergeability after admission; the detached run must not re-require CONFLICTING.
-  for (const republish of ['matched', 'stale', 'unknown']) await committedReadyReturn(true, { republish })
+  for (const republish of ['clean', 'matched', 'stale', 'unknown']) await committedReadyReturn(republish !== 'clean', { republish })
 })
 
 async function committedReadyReturn(conflict, { stop = false, commitDuringBuild = false, republish } = {}) {
@@ -1656,9 +1656,10 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
   writeFileSync(join(cwd, named.file), `import { test } from 'node:test'\nimport assert from 'node:assert/strict'\nimport { value } from './lib.mjs'\ntest('${named.title}', () => assert.equal(value, 'new'))\n`)
   g('add', '.'); g('commit', '-qm', 'committed build')
   const head = g('rev-parse', 'HEAD').trim()
-  if (conflict) {
+  if (conflict || republish) {
     g('checkout', '-q', 'main')
-    writeFileSync(join(cwd, 'lib.mjs'), "export const value = 'upstream'\n")
+    if (conflict) writeFileSync(join(cwd, 'lib.mjs'), "export const value = 'upstream'\n")
+    else writeFileSync(join(cwd, 'upstream.txt'), 'disjoint base change\n')
     g('add', '.'); g('commit', '-qm', 'advance base'); g('push', '-q', 'origin', 'main')
     g('checkout', '-q', 'lane')
   }
@@ -1703,10 +1704,20 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
     }
     return runSuite(input)
   }
+  const surviving = { ...finding, severity: 'should-fix', id: 'carry', summary: 'Keep the historical open point' }
+  const closed = { ...surviving, id: 'closed', summary: 'Already closed before republish' }
+  const resolved = { ...surviving, id: 'resolved', summary: 'Resolved last open point during republish' }
+  const added = { ...surviving, id: 'added', summary: 'New open point from republish' }
+  const oldNotes = 'Historical builder notes', newNotes = 'Notes from resolving the conflict'
   if (republish) {
     g('push', '-q', 'origin', 'lane')
     history[2].stage = 'build'
-    history.splice(3, 3, { event: 'verdict', status: 'reviewed', verdict: 'pass' }, history[4],
+    history[2].parsed.details.notes = oldNotes
+    history.splice(3, 3,
+      { event: 'verdict', status: 'reviewed', verdict: 'pass', findings: [surviving, closed, resolved] },
+      { event: 'stage-end', stage: 'review', outcome: { envelope: { role: 'reviewer', id: 'lane.reviewer.4', status: 'done', summary: 'Reviewed',
+        details: { verdict: 'pass', findings: [], closed: [{ id: closed.id, evidence: 'Rechecked the change' }] } } } },
+      { event: 'verdict', status: 'reviewed', verdict: 'pass', findings: [] }, history[4],
       { event: 'stage-end', stage: 'rebase', outcome: { status: 'green', head, onto: base } },
       { event: 'stage-end', stage: 'publish', outcome: { status: 'green', pr } }, { event: 'pr', pr })
   }
@@ -1727,10 +1738,14 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
   const seats = fakes({ edit: (value) => {
     if (value.role === 'builder') {
       value.details.tests = [named]
+      if (republish === 'matched') value.details.notes = newNotes
       if (stop) {
         value.status = 'escalate'
         value.details.question = 'Which return edit should be kept?'
       }
+    } else if (republish && value.role === 'reviewer') {
+      value.details.findings = [added]
+      value.details.closed = value.details.closed.filter(({ id }) => id === resolved.id)
     }
     return value
   } })
@@ -1773,6 +1788,11 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
       assert.equal(result.pr.url, pr.url)
       assert.equal(rows.at(-1).head, checked)
       assert.ok(body.includes(checked))
+      const points = (conflict ? [surviving, added] : [surviving, resolved]).map(({ summary, location }) => `- ${summary} (${location})`).join('\n')
+      assert.equal(body.split('## Open points\n')[1]?.trimEnd().split('\n\n')[0], points)
+      assert.equal(body.split('## Builder notes\n\n').length, 2)
+      assert.ok(body.includes(`## Builder notes\n\n${oldNotes}${republish === 'matched' ? `\n\n${newNotes}` : ''}\n\nCloses: #12`))
+      assert.deepEqual(seats.requests.map(({ role }) => role), conflict ? ['builder', 'reviewer'] : [])
     }
     return
   }

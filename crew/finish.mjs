@@ -161,9 +161,8 @@ function finishReviewStart(rows, before, recoveredStopAt = before) {
   return Math.min(before, recoveredStopAt, boundary < 0 ? before : boundary)
 }
 
-// The finish spec for a stop: the stop, the findings still open at that point of the journal, and the turn offset.
-function finishFor(d, taskDir, rows, stopped, before, plan, judge, reviewStart) {
-  const { subject, plan_path: planPath } = plan
+// The blocking feedback imported by a fixed-plan finish, not a history of open points.
+function finishFindings(rows, before, judge, reviewStart) {
   const latest = new Map()
   for (let index = 0; index < before; index++) {
     const row = rows[index]
@@ -174,12 +173,17 @@ function finishFor(d, taskDir, rows, stopped, before, plan, judge, reviewStart) 
   }
   const open = [...latest.values()].filter((row) => row.verdict === 'changes-needed' && Array.isArray(row.findings) && row.findings.length)
   const findings = open.flatMap((row) => row.findings.map((finding) => open.length > 1 && row.role === 'tech-lead' ? { ...finding, role: 'tech-lead' } : finding))
+  return { findings, ...((judge ? open.length === 1 && open[0].role === 'tech-lead' : latest.has('tech-lead')) ? { findingsRole: 'tech-lead' } : {}) }
+}
+
+// The finish spec for a stop: the stop, the findings still open at that point of the journal, and the turn offset.
+function finishFor(d, taskDir, rows, stopped, before, plan, judge, reviewStart) {
+  const { subject, plan_path: planPath } = plan
   const rulings = rows.slice(0, before).findLast((row) => row.event === 'lead-rulings')?.rulings
   return {
     planPath, subject, filesInScope: plan.files_in_scope ?? null, testsRequired: planPath !== null && (!Array.isArray(plan.tests) || plan.tests.length > 0), ...(plan.planSummary ? { planSummary: plan.planSummary } : {}),
     stop: { reason: stopped.reason, observation: stopped.observation ?? null },
-    findings,
-    ...((judge ? open.length === 1 && open[0].role === 'tech-lead' : latest.has('tech-lead')) ? { findingsRole: 'tech-lead' } : {}),
+    ...finishFindings(rows, before, judge, reviewStart),
     ...(Array.isArray(rulings) && rulings.length ? { rulings } : {}),
     turnOffset: issuedTurns(d, taskDir, rows).turnOffset,
   }
@@ -695,6 +699,76 @@ function publishedBuild(rows, last, prRow, tier) {
   return { expectedHead: head, onto, reviewed, buildId: build.id, tests: build.parsed.details.tests ?? [], builderSummary: build.parsed.details.summary }
 }
 
+// Replay each completed publication once. CI repairs belong to the publication they settled.
+function publishedBodySeed(rows, last, publication, recordedTier) {
+  const history = rows.slice(0, rows.lastIndexOf(last) + 1)
+  const samePr = (row) => row.event === 'pr' && row.actor !== 'operator' && row.pr?.url === publication.pr.url && row.pr.number === publication.pr.number
+  const original = history.findLastIndex((row) => samePr(row) && row.rebased !== true)
+  const stageStart = (row, stage) => row.event === 'stage-start' && row.stage === stage
+  const open = new Map(), notes = []
+  const remember = (role, findings, closed = []) => {
+    for (const finding of findings) {
+      if (finding?.severity !== 'should-fix') continue
+      const key = `${role}:${finding.id}`
+      open.delete(key)
+      open.set(key, { role, finding })
+    }
+    for (const entry of closed) if (typeof entry?.id === 'string') open.delete(`${role}:${entry.id}`)
+  }
+  let previousEnd = -1
+  for (let at = Math.max(0, original); at < history.length; at++) {
+    const pr = history[at]
+    if (!samePr(pr)) continue
+    const settled = pr.awaitingCi ? history.slice(at + 1).findIndex((row) => row.event === 'pr' || row.event === 'run-start'
+      || stageStart(row, 'republish-checkout') || (row.event === 'verdict' && ['stopped', 'done'].includes(row.status))) : -1
+    const end = pr.awaitingCi ? at + 1 + settled : at
+    if (pr.awaitingCi && (settled < 0 || history[end].status !== 'done')) continue
+    const before = history.slice(0, at)
+    const readyAt = pr.rebased !== true && pr.stage === 'publish' && rows.slice(at + 1).some((row) => row.event === 'finish-decision' && row.choice === 'accept')
+      ? before.findLastIndex((row) => row.event === 'finish-ready') : -1
+    let start = 1 + before.slice(0, readyAt < 0 ? at : readyAt).findLastIndex((row) => row.event === 'run-start' || row.event === 'finish-ready'
+      || (row.event === 'verdict' && row.status === 'stopped') || stageStart(row, 'discard') || stageStart(row, 'republish-checkout'))
+    start = Math.max(start, previousEnd + 1)
+    previousEnd = end
+    if (readyAt >= 0) {
+      // Only the accepted finish pass starts with this blocking feedback, under its single reviewer.
+      const resumedAt = rows.findLast((row) => row.event === 'finish-decision' && row.choice === 'return'
+        && Number.isSafeInteger(row.launchedAt) && row.launchedAt >= start && row.launchedAt < readyAt)?.launchedAt
+      const basePaths = before.findIndex((row, index) => index >= start && stageStart(row, 'base-paths'))
+      start = resumedAt ?? (basePaths >= 0 ? basePaths : start)
+      const judge = recordedTier === 'judge' || before.slice(0, start).some((row) => row.event === 'tier-raised' && row.to === 'judge')
+      const initial = finishFindings(rows, start, judge, finishReviewStart(rows, start)).findings
+      remember('reviewer', initial.map(({ role, ...finding }) => finding))
+    }
+    const logical = new Map(), returnedNotes = []
+    for (const row of history.slice(start, end + 1)) {
+      if (row.event === 'stage-end' && ['review', 'second-review'].includes(row.stage)) {
+        const result = row.outcome
+        logical.set(row.stage === 'review' ? 'reviewer' : 'tech-lead', !result?.reused && !result?.halt && result?.envelope?.status === 'done' ? result.envelope.details : null)
+      } else if (row.event === 'verdict' && row.status === 'reviewed') {
+        const role = row.role ?? 'reviewer'
+        const review = logical.get(role)
+        logical.delete(role)
+        if (!['reviewer', 'tech-lead'].includes(role)) continue
+        const findings = row.findings ?? []
+        if (!Array.isArray(findings)) continue
+        // The verdict accepts the logical round. Split review parts do not have the published IDs.
+        const closed = review?.verdict === row.verdict && isDeepStrictEqual(review.findings, findings) && Array.isArray(review.closed) ? review.closed : []
+        remember(role, findings, closed)
+      } else if (row.event === 'envelope' && row.role === 'builder' && !row.error && Array.isArray(row.defects) && row.defects.length === 0
+        && row.id === row.parsed?.id && validateEnvelope('builder', row.parsed, { archived: true }).defects.length === 0) {
+        const turn = /\.builder\.(\d+)$/.exec(row.id)?.[1], text = row.parsed.details.notes
+        if (turn && text?.trim()) returnedNotes.push({ text, file: `task/builder-${turn}.json` })
+      }
+    }
+    const readyNotes = history[readyAt]?.builderNotes
+    const priorNotes = typeof readyNotes?.text === 'string' && readyNotes.text.trim() ? readyNotes : returnedNotes.at(-1)
+    if (pr.rebased === true) notes.push(...returnedNotes)
+    else if (priorNotes) notes.push(priorNotes)
+  }
+  return open.size || notes.length ? { findings: [...open.values()], notes } : undefined
+}
+
 async function republishLane(lane, deps) {
   const d = { ...defaultDeps(), ...deps }, crewRoot = d.crewRoot
   const loaded = loadLane(d, lane, crewRoot)
@@ -729,7 +803,8 @@ async function republishLane(lane, deps) {
   const checked = await checkRepublish({ cwd: spec.cwd, branch: spec.branch, base: spec.base, pr: publication.pr, ...evidence }, { run: d.run })
   if (checked.status !== 'green') throw new FinishRefusal(checked.reason === 'dirty-worktree' ? 'finish-head-moved'
     : checked.reason === 'invalid-remote-data' ? 'finish-rebase-evidence' : 'finish-rebase-pr', checked.detail ?? checked.reason)
-  finish.republish = { pr: checked.pr, ...evidence }
+  const bodySeed = publishedBodySeed(rows, last, publication, recordedTier)
+  finish.republish = { pr: checked.pr, ...evidence, ...(bodySeed ? { bodySeed } : {}) }
   const claim = claimStop(d, lane, taskDir, rows.lastIndexOf(last))
   try {
     if (!isDeepStrictEqual(loadLane(d, lane, crewRoot), loaded)) throw new FinishRefusal('finish-running', `lane ${lane} changed while claiming its publication`)

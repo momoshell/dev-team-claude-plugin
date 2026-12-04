@@ -11,7 +11,6 @@ import { LOOP_REASONS, runLoop } from './loop.mjs'
 import { main as lanes } from './lanes.mjs'
 import { resolveAgents } from './agents.mjs'
 import { composeLanePrBody, runSuite } from './checks.mjs'
-import { stateless } from './lean-journal-order.mjs'
 
 const PR = { number: 73, url: 'https://example.test/pr/73', state: 'OPEN', headRefName: 'lane', baseRefName: 'main' }
 const finding = { id: 'R1', severity: 'must-fix', location: 'lib.mjs:1', summary: 'Fix the defect', trigger: 'bad input' }
@@ -402,7 +401,7 @@ test('judge halts drain the sibling review and retain seat bounds (#2425)', asyn
   for (const [role, mode] of [['reviewer', 'escalate'], ['tech-lead', 'escalate'], ['reviewer', 'escalate-red'], ['reviewer', 'unmeasured'], ['tech-lead', 'unmeasured'], ['tech-lead', 'bound'], ['reviewer', 'sibling-bound']]) {
     const sibling = role === 'reviewer' ? 'tech-lead' : 'reviewer'
     const bounded = mode === 'bound' || mode === 'sibling-bound'
-    const f = fakes({ spec: { tier: 'judge' }, ...(bounded ? { review: 1, secondReview: 1, bounds: { 'tech-lead': 1 } } : mode === 'escalate-red' ? { secondReview: 1 } : {}),
+    const f = fakes({ spec: { tier: 'judge' }, ...(bounded ? { review: 1, secondReview: 1, bounds: { 'tech-lead': 1 } } : role === 'tech-lead' ? { review: 1 } : mode === 'escalate-red' ? { secondReview: 1 } : {}),
       checkedTree: () => ({ ...green(), stdout: String(count(f, 'builder')).repeat(40) }),
       edit: (v) => {
         if (v.role !== role || mode === 'bound' || (mode === 'sibling-bound' && count(f, 'builder') === 1)) return v
@@ -430,17 +429,21 @@ test('judge halts drain the sibling review and retain seat bounds (#2425)', asyn
     }
     const reason = mode === 'bound' ? 'lead-escalated' : mode === 'unmeasured' ? 'seat-unmeasured' : 'seat-escalated'
     assert.deepEqual(await pending, stopped(reason))
-    const tail = f.rows.findLast((row, index) => !stateless(f.rows, row, index))
+    const tail = f.rows.at(-1)
     assert.equal(tail.event, 'verdict')
     assert.equal(tail.status, 'stopped')
     assert.equal(tail.reason, reason)
     if (reason === 'seat-escalated') assert.equal(tail.observation.question, 'Which contract applies?')
-    assert.equal(f.rows.slice(f.rows.indexOf(tail) + 1).some((r) => r.event === 'verdict' && r.status === 'reviewed'), false)
+    const start = f.rows.findLastIndex((r) => r.event === 'stage-start' && r.stage === 'review')
+    const reviewed = f.rows.slice(start, -1).filter((r) => r.event === 'verdict' && r.status === 'reviewed')
+    const findings = mode === 'escalate-red' ? [{ ...finding, id: 'T1' }] : role === 'tech-lead' && !bounded ? [finding] : []
+    assert.deepEqual(reviewed.map(({ role, verdict, findings }) => ({ role, verdict, findings })), mode === 'sibling-bound' ? [] : [
+      { role: sibling === 'tech-lead' ? sibling : undefined, verdict: findings.length ? 'changes-needed' : 'pass', findings },
+    ], `${role}/${mode}`)
     if (mode === 'escalate-red') {
       const returned = f.rows.findLast((r) => r.event === 'envelope' && r.role === sibling)
       assert.equal(returned.parsed.details.verdict, 'changes-needed')
       assert.ok(f.rows.indexOf(returned) < f.rows.indexOf(tail))
-      assert.equal(f.rows.some((r) => r.event === 'verdict' && r.status === 'reviewed' && r.role === sibling), false)
     }
     for (const seatRole of ['reviewer', 'tech-lead']) {
       const stage = seatRole === 'reviewer' ? 'review' : 'second-review'
@@ -1441,31 +1444,73 @@ const finishSpec = (over = {}) => ({
   shape: 'finish',
   finish: { planPath: '/virtual/task/plan.md', subject: 'fix(crew): planned lane', mutations: [MUTATION], stop: STOP, findings: [finding], turnOffset: 3, ...over },
 })
-test('a build suite re-run stop preserves the review finding for the returned builder', async () => {
-  const root = scratchDir(), taskDir = join(root, 'dt-lane', 'lane', 'task')
-  mkdirSync(taskDir, { recursive: true })
-  const plan = 'Preserve the review finding.\n'
+test('a stopped review round preserves findings and checkpoints only after the suite ends (#2655)', async () => {
   const red = { ...redRun(), stderr: 'open test store: Database(PoolTimedOut)' }
-  const f = sequenced([red, red], { review: 1, plan, spec: { cwd: root, taskDir, environmentSignatures: ['PoolTimedOut'] } })
-  assert.deepEqual(await f.go(), stopped('red-after-environment-rerun'))
+  for (const [reason, suite] of [
+    ['red-after-environment-rerun', [red, red]],
+    ['timeout', [timeoutRun()]],
+    ['signal', [{ ...green(), status: 'unmeasured', reason: 'signal', code: null, signal: 'SIGKILL' }]],
+    ['suite-lock-timeout', [{ ...green(), status: 'unmeasured', reason: 'suite-lock-timeout', code: null }]],
+  ]) {
+    const root = scratchDir(), taskDir = join(root, 'dt-lane', 'lane', 'task')
+    mkdirSync(taskDir, { recursive: true })
+    const plan = 'Preserve the review finding.\n'
+    const f = sequenced(suite, { review: 1, plan, spec: { cwd: root, taskDir, environmentSignatures: ['PoolTimedOut'], suiteLock: reason === 'suite-lock-timeout' } })
+    assert.deepEqual(await f.go(), stopped(reason))
 
-  writeFileSync(join(taskDir, 'lean.json'), JSON.stringify(f.spec))
-  writeFileSync(join(taskDir, 'plan.md'), plan)
-  writeFileSync(join(taskDir, 'planner-1.json'), await f.deps.readFile(f.requests[0].returnPath))
-  writeFileSync(join(taskDir, 'journal.jsonl'), f.rows.map((row) => JSON.stringify(row)).join('\n') + '\n')
-  const guidance = join(root, 'guidance.txt')
-  writeFileSync(guidance, 'Fix the review finding.')
-  const launched = await decideFinish({ lane: 'lane', root, choice: 'return', file: guidance, deps: {
-    spawnDetached: () => 4242, holdIdleSleep: () => {}, log: () => {},
-  } })
-  const returned = fakes({ spec: JSON.parse(readFileSync(launched.specPath, 'utf8')) })
-  assert.deepEqual(await returned.go(), { status: 'done', reason: null, pr: null })
-  assert.deepEqual(builderTurns(returned)[0].feedback.filter((item) => item.id === finding.id), [finding])
+    const verdicts = f.rows.filter((row) => row.event === 'verdict')
+    assert.deepEqual(verdicts.map((row) => row.status), ['reviewed', 'stopped'], reason)
+    assert.equal(verdicts[0].role, undefined)
+    assert.equal(verdicts[0].verdict, 'changes-needed')
+    assert.deepEqual(verdicts[0].findings, [finding])
+    assert.equal(verdicts[1].reason, reason)
+    assert.equal(f.rows.at(-1), verdicts[1])
 
+    writeFileSync(join(taskDir, 'lean.json'), JSON.stringify(f.spec))
+    writeFileSync(join(taskDir, 'plan.md'), plan)
+    writeFileSync(join(taskDir, 'planner-1.json'), await f.deps.readFile(f.requests[0].returnPath))
+    writeFileSync(join(taskDir, 'journal.jsonl'), f.rows.map((row) => JSON.stringify(row)).join('\n') + '\n')
+    const guidance = join(root, 'guidance.txt')
+    writeFileSync(guidance, 'Fix the review finding.')
+    const launched = await decideFinish({ lane: 'lane', root, choice: 'return', file: guidance, deps: {
+      spawnDetached: () => 4242, holdIdleSleep: () => {}, log: () => {},
+    } })
+    const returned = fakes({ spec: JSON.parse(readFileSync(launched.specPath, 'utf8')) })
+    assert.deepEqual(await returned.go(), { status: 'done', reason: null, pr: null })
+    assert.deepEqual(builderTurns(returned)[0].feedback.filter((item) => item.id === finding.id), [finding])
+  }
+
+  const f = fakes({ seatThrows: 'reviewer' })
+  const gate = Promise.withResolvers(), events = []
+  let aborted = false
+  f.deps.runSuite = async ({ signal }) => {
+    signal?.addEventListener('abort', () => { aborted = true }, { once: true })
+    await gate.promise
+    events.push('suite ended')
+    return timeoutRun()
+  }
+  f.deps.captureCheckpoint = () => { events.push('checkpoint'); return fakeCheckpoint }
+  const journal = f.deps.journal
+  f.deps.journal = async (row) => {
+    await journal(row)
+    if (row.event === 'check' && row.check === 'suite') events.push('suite check')
+    if (row.event === 'stage-end' && ['review', 'suite'].includes(row.stage)) events.push(`${row.stage} stage-end`)
+    if (row.event === 'verdict' && row.status === 'stopped') events.push('stop')
+  }
+  const pending = f.go()
+  try {
+    await new Promise(setImmediate)
+    assert.deepEqual(events, ['review stage-end'], 'no capture or stop while the suite is held')
+    assert.equal(aborted, true, 'the failed review aborts the suite')
+  } finally {
+    gate.resolve()
+    await pending
+  }
+  assert.deepEqual(await pending, stopped('seat-unmeasured'))
+  assert.deepEqual(events, ['review stage-end', 'suite ended', 'suite check', 'suite stage-end', 'checkpoint', 'stop'])
   const verdicts = f.rows.filter((row) => row.event === 'verdict')
-  assert.deepEqual(verdicts.map((row) => row.status), ['reviewed', 'stopped'])
-  assert.equal(verdicts[0].verdict, 'changes-needed')
-  assert.deepEqual(verdicts[0].findings, [finding])
+  assert.deepEqual(verdicts.map(({ status, reason, stage }) => ({ status, reason, stage })), [{ status: 'stopped', reason: 'seat-unmeasured', stage: 'review' }])
+  assert.equal(f.rows.at(-1), verdicts[0])
 })
 
 test('a finish consult distinguishes imported tech-lead findings from reviewer findings with the same id (#2375)', async () => {

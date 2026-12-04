@@ -481,14 +481,14 @@ export async function runLoop(spec, deps = {}) {
     await emit('check', { check: 'base-ci', ...observation })
   }
   let reviewRound = null
-  const stop = async (reason, observation) => {
+  const stop = async (reason, observation, stage = context.getStore() ?? null) => {
     const closed = LOOP_REASONS.includes(reason) ? reason : 'runner-threw'
-    // A judge stop stays pending until both seats have journaled their returns.
+    // During review, let the coordinator drain the other work before taking the checkpoint.
     if (reviewRound) {
-      reviewRound.halt ??= { reason: closed, observation }
+      reviewRound.halt ??= { reason: closed, observation, stage }
       return refusal(reviewRound.halt.reason)
     }
-    await emit('verdict', { status: 'stopped', reason: closed, observation, ...await checkpoint() })
+    await emit('verdict', { status: 'stopped', reason: closed, observation, stage, ...await checkpoint() })
     return refusal(closed)
   }
   // ADR-055 §7: a raise replaces seats without widening existing round bounds.
@@ -829,7 +829,7 @@ export async function runLoop(spec, deps = {}) {
           continue
         }
       }
-      if (reviewRound?.ready[role]) {
+      if (reviewRound?.ready?.[role]) {
         // A spent seat waits for the sibling's initial turn before asking for more work.
         reviewRound.ready[role].resolve()
         await Promise.all(Object.values(reviewRound.ready).map((ready) => ready.promise))
@@ -882,10 +882,11 @@ export async function runLoop(spec, deps = {}) {
     const settled = await Promise.allSettled(assignments.map((assignment) => seatTurn(role, [...guidance, ...owned.get(assignment.id)], {
       ...options, free: true, hold: true, counted, reviewAssignment: { ...assignment, ...range, roundId },
     })))
-    if (reviewRound?.halt) return { halt: refusal(reviewRound.halt.reason) }
     const rejected = settled.find((result) => result.status === 'rejected')
     if (rejected) throw rejected.reason
     const results = settled.map(({ value }) => value)
+    const halted = results.find((result) => result.halt)
+    if (halted) return halted
     const held = results.find((result) => result.held)?.held
     if (held) return { halt: held.envelope
       ? await stop('seat-escalated', { role, ...held, question: held.envelope.details.question ?? held.envelope.summary })
@@ -1460,48 +1461,43 @@ export async function runLoop(spec, deps = {}) {
           const fullRepublishReview = republish && conflictTurns > 0
           const runReview = () => stage('review', () => reviewTurn('reviewer', priorFindings, { free: freeReview, recheckReview, singleTurn: Boolean(republish) || !freeReview && reservePending, ...(!freeReview && reservePending && reserveBase ? { reserveReview: { baseTree: reserveBase } } : !fullRepublishReview && !rebaseOnly && reviewedTree ? { deltaReview: { baseTree: reviewedTree } } : {}) }, rebaseOnly || republish ? currentBase : buildBase))
           const runReviews = async () => {
-            const round = tier === 'judge' ? { ready: { reviewer: Promise.withResolvers(), 'tech-lead': Promise.withResolvers() }, halt: null } : null
-            reviewRound = round
-            let results
+            const ready = tier === 'judge' ? { reviewer: Promise.withResolvers(), 'tech-lead': Promise.withResolvers() } : null
+            const round = reviewRound = { ready, halt: null }
             try {
-              results = await Promise.allSettled([
-                runReview().finally(() => round?.ready.reviewer.resolve()),
-                ...(round ? [stage('second-review', () => reviewTurn('tech-lead', secondFindings, { free: freeReview, recheckReview, singleTurn: Boolean(republish) })).finally(() => round.ready['tech-lead'].resolve())] : []),
+              const results = await Promise.allSettled([
+                runReview().finally(() => ready?.reviewer.resolve()),
+                ...(ready ? [stage('second-review', () => reviewTurn('tech-lead', secondFindings, { free: freeReview, recheckReview, singleTurn: Boolean(republish) })).finally(() => ready['tech-lead'].resolve())] : []),
               ])
+              return { reviews: results.map(({ value }) => value), halt: round.halt, failed: results.find(({ status }) => status === 'rejected') }
             } finally { reviewRound = null }
-            if (round?.halt) return [{ halt: await stop(round.halt.reason, round.halt.observation) }]
-            const failed = results.find((result) => result.status === 'rejected')
-            if (failed) throw failed.reason
-            return results.map((result) => result.value)
           }
-          let suiteCheck, reviews = []
-          if (lockOnly && !republish || ciGate) reviews = await runReviews()
+          let suiteCheck, reviewCheck, failed
+          if (lockOnly && !republish || ciGate) reviewCheck = await runReviews()
           else if (tier === 'build') {
             const cancellation = new AbortController()
-            const pair = await Promise.allSettled([suiteRun(cancellation.signal), runReviews().then((results) => {
-              if (results.every((result) => !result.halt && result.envelope)
-                && results.some((result) => !result.reused && result.envelope.details.verdict === 'changes-needed')) cancellation.abort()
-              return results
+            const pair = await Promise.allSettled([suiteRun(cancellation.signal), runReviews().then((check) => {
+              const [review] = check.reviews
+              if (check.halt || check.failed || (!review?.reused && review?.envelope?.details.verdict === 'changes-needed')) cancellation.abort()
+              return check
             })])
-            const failed = pair.find((result) => result.status === 'rejected')
-            if (failed) throw failed.reason
-            ;[suiteCheck, reviews] = pair.map((result) => result.value)
+            failed = pair.find((result) => result.status === 'rejected')
+            ;[suiteCheck, reviewCheck] = pair.map((result) => result.value)
           }
           else {
             suiteCheck = await suiteRun()
-            if (suiteCheck.result.status === 'green') reviews = await runReviews()
+            if (suiteCheck.result.status === 'green') reviewCheck = await runReviews()
           }
+          const { reviews = [], halt: reviewHalt } = reviewCheck ?? {}
           const [reviewed, second] = reviews
-          const reviewHalt = reviews.find((result) => result.halt)?.halt
-          if (reviewHalt) return reviewHalt
-          const { result: suite, stopAfterRerun } = suiteCheck ?? {}
           const review = reviewed?.reused ? null : reviewed?.envelope
           const secondReview = second?.reused ? null : second?.envelope
-          if (stopAfterRerun) {
-            if (review) await recordReviewed(review.details)
-            if (secondReview) await recordReviewed(secondReview.details, 'tech-lead')
-            return stopAfterRerun()
-          }
+          if (review) await recordReviewed(review.details)
+          if (secondReview) await recordReviewed(secondReview.details, 'tech-lead')
+          if (reviewHalt) return stop(reviewHalt.reason, reviewHalt.observation, reviewHalt.stage)
+          failed ??= reviewCheck?.failed
+          if (failed) throw failed.reason
+          const { result: suite, stopAfterRerun } = suiteCheck ?? {}
+          if (stopAfterRerun) return stopAfterRerun()
           if (suiteCheck) {
             if (suite.status === 'green') recordSuitePass(suiteCheck, `tree ${checkedTree}`)
             const cancelled = tier === 'build' && suite.status === 'cancelled'
@@ -1513,7 +1509,6 @@ export async function runLoop(spec, deps = {}) {
             priorFindings = review.details.findings
             rememberFindings('reviewer', review.details)
             if (freeReview || !reservePending) reviewedTree = checkedTree
-            await recordReviewed(review.details)
             if (!freeReview && reservePending) {
               reservePending = false
               if (review.details.verdict === 'changes-needed') return stop('round-bound', { role: 'reviewer', reason: 'round-bound', envelope: review, findings: priorFindings })
@@ -1528,7 +1523,6 @@ export async function runLoop(spec, deps = {}) {
           if (secondReview) {
             secondFindings = secondReview.details.findings
             rememberFindings('tech-lead', secondReview.details)
-            await recordReviewed(secondReview.details, 'tech-lead')
             if (secondReview.details.verdict === 'changes-needed') reviewRed = true
           }
           if (suite?.status === 'red' || reviewRed) {

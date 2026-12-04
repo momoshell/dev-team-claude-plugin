@@ -719,6 +719,7 @@ test('merged closeout lists open findings through CI settlement without duplicat
   const priorReview = { ...reviewed, findings: [prior] }
   const repairReview = { verdict: 'pass', findings: [repair] }
   const unpushedReview = { verdict: 'pass', findings: [{ ...repair, id: 'RV3-1', summary: 'Unpushed finding' }] }
+  const secondRepairReview = { verdict: 'pass', findings: [{ ...repair, id: 'RV3-1', summary: 'Second repair finding' }] }
   const pushed = [start, priorReview, { ...PR_ROW, awaitingCi: true }, { event: 'stage-start', stage: 'ci-repair' },
     { event: 'stage-end', stage: 'review', outcome: { envelope: { status: 'done',
       details: { ...repairReview, closed: [{ id: prior.id, evidence: 'Fixed during CI repair' }] },
@@ -737,6 +738,13 @@ test('merged closeout lists open findings through CI settlement without duplicat
       { ...reviewed, ...unpushedReview }, { event: 'check', check: 'push', result: { status: 'unmeasured', reason: 'push-unmeasured' } },
       { ...stopped, reason: 'push-unmeasured' },
     ]],
+    ['two pushes then ci-red', [...pushed, { ...wait, result: { status: 'red', reason: 'ci-red' } }, { event: 'stage-start', stage: 'ci-repair' },
+      { event: 'stage-end', stage: 'review', outcome: { envelope: { status: 'done',
+        details: { ...secondRepairReview, closed: [{ id: repair.id, evidence: 'Fixed in the second repair' }] },
+      } } },
+      { ...reviewed, ...secondRepairReview }, { event: 'check', check: 'push', result: { status: 'green', reason: null } },
+      { ...wait, result: { status: 'red', reason: 'ci-red' } }, { ...stopped, reason: 'ci-red' },
+    ], 'should-fix: src/repair.mjs:1 — Second repair finding'],
     ['died', [...pushed, { event: 'stage-start', stage: 'ci' }]],
     ['republished', [start, priorReview, PR_ROW, start, { event: 'stage-start', stage: 'republish-checkout' },
       priorReview, { ...PR_ROW, rebased: true },

@@ -145,7 +145,9 @@ function promptFor({ request, spec, source, charters, body, section }) {
     ...(republish ? ['', republishStages] : ciGate ? ['', ciStages] : role === 'builder' ? [] : ['', LOOP_STAGES]),
     '',
     '## Brief',
-    brief,
+    role === 'builder' || role === 'lead'
+      ? brief.replace(/^## Referenced issues\r?\n[\s\S]*?(?=^ {0,3}#{1,2}(?:[ \t]|$)|(?![\s\S]))/m, '')
+      : brief,
     ...(planPath ? ['', `Plan path: ${planPath}`] : []),
     ...(plans && boundary?.policy === 'drill' ? ['', '## Project verification boundary', 'Policy: drill', ...(boundary.note === undefined ? [] : [`Project note: ${JSON.stringify(boundary.note)}`])] : []),
     ...(plans ? ['', '## Project base gaps', `Policy: ${baseGaps?.policy ?? 'build'}`, ...(baseGaps?.note === undefined ? [] : [`Project note: ${JSON.stringify(baseGaps.note)}`])] : []),

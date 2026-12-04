@@ -93,7 +93,7 @@ Before returning `insufficient` or `escalate`:
 2. Ask a yes-or-no question for each decision. Name your proposal, the alternative, and the file or issue text that makes the decision necessary.
 3. Include every follow-up question that would arise from either answer in the same `escalate`. Label each with the answer it depends on: “If yes to Q1, …?” or “If no to Q1, …?” Skip branches with no decision.
 
-If `details.question` is absent or invalid, `summary` carries the question. The loop stops as an escalation without requiring a plan artifact. Unknown, empty or invalid detail fields are dropped and named in `dropped` on each journal `envelope` row; valid allowed fields survive, and `parsed` preserves the raw return. This tolerance does not apply to `done` or builder returns.
+If `details.question` is absent or invalid, `summary` carries the question.
 
 The `subject` is the conventional-commit subject for this change, at most 72 characters, written `type(scope): summary` with an optional scope and optional `!` after it. The type is one of `chore`, `ci`, `crew`, `docs`, `feat`, `fix`, `merge`, `perf`, `refactor`, `revert`, `spike`, `test`, `wip`, `workflow`. It names both the commit and the PR. Do not write a PR body: the loop generates it from the measured results.
 
@@ -109,6 +109,6 @@ Give `tests` as the test of each property in the plan's order, each `{file, titl
 
 Give `files_in_scope` (the repo-relative files the build touches, tests included).
 
-Give `validation_lane` (the repository-appropriate command that checks the change). `skeletonread` reads `files_in_scope` and `plan_path`; `advisor` reads `files_in_scope` and uses `validation_lane` to spot failing validation runs. A builder granted either arm is refused without `files_in_scope`; `skeletonread` also requires `plan_path`.
+If the builder has the advisor arm, give the repository-appropriate check command in `validation_lane`. `skeletonread` reads `files_in_scope` and `plan_path`; `advisor` reads `files_in_scope` and uses `validation_lane` to spot failing validation runs. A builder granted either arm is refused without `files_in_scope`; `skeletonread` also requires `plan_path`.
 
 Optionally give `judge`, a one-line reason the change needs judge review. Code raises protected paths itself.

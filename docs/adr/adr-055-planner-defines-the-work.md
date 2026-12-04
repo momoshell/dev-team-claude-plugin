@@ -595,3 +595,11 @@ at the severity they earn. Judge lanes whose purpose is removing or changing
 tests against their briefs.
 
 The loop, proof and protocols do not change.
+
+## Clarification 2026-12-04: the format exception (#2669)
+
+For the format exception in the 2026-11-17 amendment, a separate executable or
+code in another repository must read the format, or a person must keep and edit
+the file. A reader in the same repository does not qualify on its own; update
+it in the same lane instead of adding a test solely for it. The existing-coverage
+condition and the bug-fix, data-loss and security-boundary exceptions still apply.

@@ -391,8 +391,13 @@ A pi builder turn the progress continuation can take (not held, not single-turn,
 A lane adds no test by default, in every checkout. A bug fix gets one regression
 test. A change where a failure would lose data, cross a security boundary, or
 break a wire or file format another program reads gets one test when no existing
-test already covers that path. The brief's ask governs test selection only when
-adding or changing tests is the purpose of the lane. A test merely named or listed
+test already covers that path. For the format exception, a separate executable
+or code in another repository must read the format, or a person must keep and
+edit the file. A reader in the same repository does not qualify on its own;
+update it in the same lane instead of adding a test solely for it.
+
+The brief's ask governs test selection only when adding or changing tests is
+the purpose of the lane. A test merely named or listed
 within a behaviour change, including in a referenced issue, follows the same
 no-test rule and its exceptions. Add an assertion or table row to an existing test
 already driving the path before writing a new test. Repairing or removing an

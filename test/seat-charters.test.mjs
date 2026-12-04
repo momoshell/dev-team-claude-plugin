@@ -78,7 +78,7 @@ test('CH2: the planner charter keeps the rules the loop depends on', () => {
 test('CH3: the reviewer charter keeps the rules the loop depends on', () => {
   const charter = body('crew/agents/reviewer.md')
   boilerplate(charter)
-  for (const text of ['Read every skill granted for the lane', 'read every listed untracked file directly', 'no unmet requirement', 'incomplete review is never a pass', 'Read the `## Builder report`', 'A new test in the diff that the plan does not name', 'Raise a missing-test finding only where an exception applies and no existing test covers the path', 'Do not flag a missing or weak test for a property that only changes wording in a charter, skill or doc, unless code reads that text or the wording fixes a measured seat failure.']) has(charter, text)
+  for (const text of ['Read every skill granted for the lane', 'read every listed untracked file directly', 'no unmet requirement', 'incomplete review is never a pass', 'Read the `## Builder report`', 'A new test in the diff that the plan does not name', 'Raise a missing-test finding only when an exception applies (use the reader definition above for format changes) and no existing test covers the path', 'Do not flag a missing or weak test for a property that only changes wording in a charter, skill or doc, unless code reads that text or the wording fixes a measured seat failure.']) has(charter, text)
 })
 
 // MUTATION: restore a reviewer sentence in the tech-lead charter.

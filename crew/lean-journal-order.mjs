@@ -4,6 +4,7 @@ export const JOURNAL_EVENTS = Object.freeze({
   check: true,
   'ci-progress': false,
   commit: true,
+  'conflict-prediction': false,
   envelope: true,
   'finish-decision': true,
   'finish-ready': true,

@@ -194,8 +194,13 @@ function fakes(options = {}) {
       if (result.status === 'green') { commitParent = checkoutHead; checkoutHead = result.head }
       return result
     },
-    // Keep the pre-proof probes separate from the scripted post-rebase and status reads.
-    run: (input) => input.args.includes('reset') && input.args.includes('--soft') ? resetOrClean(spec.shape === 'finish' && !calls.includes('seat:builder') ? 'base-restore' : 'uncommit', green(), input)
+    // Prediction fetches the explicit base ref, not the refresh or publishing sequence's next answer.
+    run: (input) => input.args[0] === 'fetch' && input.args[1] === '--refmap=' ? green()
+      : input.args[0] === 'check-ref-format' ? green()
+      : input.args.at(-1) === `refs/remotes/origin/${spec.base}^{commit}` ? { ...green(), stdout: `${baseOid}\n` }
+      : input.args[0] === 'commit-tree' ? { ...green(), stdout: `${checkoutHead}\n` }
+      : input.args[0] === 'merge-tree' ? { ...green(), stdout: `${'e'.repeat(40)}\0` }
+      : input.args.includes('reset') && input.args.includes('--soft') ? resetOrClean(spec.shape === 'finish' && !calls.includes('seat:builder') ? 'base-restore' : 'uncommit', green(), input)
       : input.args.includes('reset') || input.args.includes('clean') ? resetOrClean('discard', options.discard ?? green(), input)
       : input.args[0] === 'worktree' ? measured(`worktree-${input.args[1]}`, green())(input)
       : input.args.includes('add') ? measured('suite-stage', options.stageResult ?? green())(input)
@@ -2246,16 +2251,19 @@ test('a reviewer findings_omitted count reaches the builder fix turn (S6-12)', a
   }
 })
 
-for (const shape of ['build', 'finish']) for (const move of ['none', 'precheck', 'publishing']) {
-  if (shape === 'build' && move === 'publishing') continue
-  test(`suite sees the uncommitted lane change at the base on first and moved-base checks (#2426) [${shape}/${move}]`, () => uncommittedLaneAtBase(shape, move))
+for (const shape of ['build', 'finish']) for (const move of ['none', 'precheck', 'postproof-conflict', 'publishing']) {
+  if (shape === 'build' && move === 'publishing' || shape === 'finish' && move === 'postproof-conflict') continue
+  test(`suite sees the uncommitted lane change at the base on first and moved-base checks (#2426) [${shape}/${move}]`, async () => {
+    await uncommittedLaneAtBase(shape, move)
+    if (move === 'postproof-conflict') await uncommittedLaneAtBase(shape, move, 'ci')
+  })
 }
 
 test('a clean disjoint publishing rebase publishes after proof without repeating the suite or reviews (#2532)', async () => {
   for (const tier of ['build', 'judge']) await uncommittedLaneAtBase(tier, 'publishing')
 })
 
-async function uncommittedLaneAtBase(shape, move) {
+async function uncommittedLaneAtBase(shape, move, suiteGate = 'lane') {
   const finish = shape === 'finish'
   const skip = !finish && move === 'publishing'
   const root = scratchDir('precheck-tree-'), cwd = join(root, 'lane'), upstream = join(root, 'upstream'), remote = join(root, 'origin.git'), taskDir = join(root, 'task')
@@ -2279,22 +2287,41 @@ async function uncommittedLaneAtBase(shape, move) {
   writeFileSync(join(taskDir, 'plan.md'), 'Build the lane.')
   const oldBase = g('rev-parse', 'HEAD').trim()
   const proofs = [], reviews = []
-  let suites = 0, publication, linkFeedback
+  const postproof = move === 'postproof-conflict'
+  const lib = join(cwd, 'lib.mjs'), contents = () => readFileSync(lib, 'utf8')
+  const resolved = 'upstream\nlane\n'
+  let suites = 0, publication, linkFeedback, onto, firstReview, conflictRequest
   const checkTree = () => {
     assert.equal(g('rev-parse', 'HEAD').trim(), g('rev-parse', 'origin/main').trim())
     assert.equal(g('rev-list', '--count', 'origin/main..HEAD').trim(), '0')
-    assert.equal(readFileSync(join(cwd, 'lib.mjs'), 'utf8'), 'lane\n')
+    assert.equal(contents(), postproof ? resolved : 'lane\n')
     assert.equal(readFileSync(join(cwd, 'new.txt'), 'utf8'), 'new\n')
     const paths = g('diff', '--name-only', '-z', 'HEAD') + g('ls-files', '--others', '--exclude-standard', '-z')
     assert.deepEqual([...new Set(paths.split('\0').filter(Boolean))].sort(), ['deleted.txt', 'lib.mjs', 'new.txt'])
     assert.match(g('diff', '--name-status', 'HEAD'), /D\s+deleted.txt/)
     assert.doesNotMatch(g('ls-files'), /scratch.txt/)
   }
-  const result = await runLoop({ ...seats.spec, cwd, taskDir, ...(finish ? { finish: { ...seats.spec.finish, planPath: join(taskDir, 'plan.md') } } : {}) }, {
+  const result = await runLoop({ ...seats.spec, cwd, taskDir, suiteGate, ...(finish ? { finish: { ...seats.spec.finish, planPath: join(taskDir, 'plan.md') } } : {}) }, {
     resolveAgents: seats.deps.resolveAgents,
     journal: seats.deps.journal,
+    ...(suiteGate === 'ci' ? {
+      baseCiCommand: () => ({ status: 1 }), // The move must be recorded even if base CI is unavailable.
+      run: (input) => {
+        if (input.command === 'git') return runSuite(input)
+        assert.deepEqual(input.args.slice(0, 2), ['api', 'graphql'])
+        const oid = publication.head
+        const contexts = { pageInfo: { hasNextPage: false }, nodes: [{ __typename: 'StatusContext', context: 'test', isRequired: true, state: 'SUCCESS' }] }
+        const pullRequest = { ...PR, headRefOid: oid, mergeable: 'MERGEABLE', commits: { nodes: [{ commit: { oid, statusCheckRollup: { contexts } } }] } }
+        return { ...green(), stdout: JSON.stringify({ data: { repository: { pullRequest } } }) }
+      },
+    } : {}),
     runSeat: async (request) => {
-      if (request.role === 'builder' && seats.requests.some((r) => r.role === 'builder')) {
+      const conflict = request.feedback.find((item) => item.id === 'rebase-conflict')
+      if (postproof && request.role === 'builder' && conflict) {
+        conflictRequest = conflict
+        assert.equal(gitResult(cwd, 'rebase', conflict.onto).status, 1)
+        writeFileSync(lib, resolved); g('add', 'lib.mjs'); g('-c', 'core.editor=true', 'rebase', '--continue')
+      } else if (request.role === 'builder' && seats.requests.some((r) => r.role === 'builder')) {
         linkFeedback = request.feedback.find((item) => item.id === 'worktree-symlink')
         for (const path of linkPaths) {
           unlinkSync(join(cwd, path)); renameSync(join(taskDir, path), join(cwd, path))
@@ -2315,16 +2342,25 @@ async function uncommittedLaneAtBase(shape, move) {
           writeFileSync(join(upstream, 'base.txt'), 'advanced\n'); repoGit(upstream, 'add', '.'); repoGit(upstream, 'commit', '-qm', 'advance'); repoGit(upstream, 'push', '-q', 'origin', 'main')
         }
       }
-      if (['reviewer', 'tech-lead'].includes(request.role)) { if (!skip || !reviews.includes(request.role)) checkTree(); reviews.push(request.role) }
+      if (['reviewer', 'tech-lead'].includes(request.role)) {
+        if (postproof) firstReview ??= contents()
+        else if (!skip || !reviews.includes(request.role)) checkTree()
+        reviews.push(request.role)
+      }
       await seats.deps.runSeat(request); writeFileSync(request.returnPath, await seats.deps.readFile(request.returnPath))
     },
     proveTests: async (input) => {
-      if (!skip || !proofs.length) { checkTree(); assert.equal(input.base, 'HEAD') }
-      proofs.push({ base: input.base, baseOid: g('rev-parse', input.base).trim(), head: g('rev-parse', 'HEAD').trim() })
+      if (!postproof && (!skip || !proofs.length)) { checkTree(); assert.equal(input.base, 'HEAD') }
+      proofs.push({ base: input.base, baseOid: g('rev-parse', input.base).trim(), head: g('rev-parse', 'HEAD').trim(), ...(postproof ? { contents: contents() } : {}) })
+      if (postproof && proofs.length === 1) {
+        writeFileSync(join(upstream, 'lib.mjs'), 'upstream\n')
+        repoGit(upstream, 'add', '.'); repoGit(upstream, 'commit', '-qm', 'advance'); repoGit(upstream, 'push', '-q', 'origin', 'main')
+        onto = repoGit(upstream, 'rev-parse', 'HEAD').trim()
+      }
       return { status: 'green', reason: null, rows: [{ file: 'lib.test.mjs', title: 'works', proven: true }] }
     },
     runSuite: async () => {
-      if (++suites === 1 || !skip) {
+      if ((++suites === 1 || !skip) && (!postproof || g('rev-parse', 'HEAD').trim() === onto)) {
         checkTree()
         assert.deepEqual(g('diff', '--name-only', 'HEAD').trim().split('\n').sort(), ['deleted.txt', 'lib.mjs', 'new.txt'])
       }
@@ -2335,7 +2371,9 @@ async function uncommittedLaneAtBase(shape, move) {
     },
     openPullRequest: async (input) => {
       publication = { ...input, head: g('rev-parse', 'HEAD').trim() }
-      return { status: 'green', reason: null, pr: PR }
+      return suiteGate === 'ci'
+        ? { status: 'green', reason: null, pr: { ...PR, url: `https://github.com/o/r/pull/${PR.number}` }, head: publication.head, ciGraceMs: 0 }
+        : { status: 'green', reason: null, pr: PR }
     },
   })
   if (linkPaths.length) {
@@ -2347,12 +2385,35 @@ async function uncommittedLaneAtBase(shape, move) {
     for (const check of ['check-base', 'base-commit', 'proof']) assert.ok(seats.rows.findIndex((r) => r.event === 'check' && r.check === check) > repair, check)
     assert.equal(readFileSync(join(cwd, 'base.txt'), 'utf8'), 'advanced\n')
   }
+  if (postproof) {
+    assert.equal(firstReview, resolved, 'the first review must see both sides of the resolved conflict')
+    const predictions = seats.rows.filter((r) => r.event === 'conflict-prediction')
+    assert.deepEqual(predictions.map(({ onto, result, conflicts }) => ({ onto, result, conflicts })), [{ onto, result: 'conflict', conflicts: ['lib.mjs'] }])
+    assert.equal(conflictRequest?.onto, onto)
+    assert.deepEqual(proofs, [
+      { base: 'HEAD', baseOid: oldBase, head: oldBase, contents: 'lane\n' },
+      { base: 'HEAD', baseOid: onto, head: onto, contents: resolved },
+    ])
+    const trace = seats.rows.flatMap((r) => r.event === 'conflict-prediction' ? [r.event]
+      : r.event === 'stage-start' && ['build', 'proof', 'conflict', 'review', 'publish'].includes(r.stage) ? [r.stage] : [])
+    assert.deepEqual(trace, ['build', 'proof', 'conflict-prediction', 'conflict', 'proof', 'review', 'publish'])
+    if (suiteGate === 'ci') {
+      const observations = seats.rows.filter((r) => r.event === 'check' && r.check === 'base-ci')
+      assert.deepEqual(observations.map(({ baseCommit, state }) => [baseCommit, state]), [[onto, 'unmeasured']])
+      assert.ok(seats.rows.indexOf(observations[0]) < seats.rows.findIndex((r) => r.event === 'stage-start' && r.stage === 'review'))
+    }
+    assert.equal(publication?.head, g('rev-parse', 'HEAD').trim())
+    assert.equal(g('rev-parse', 'HEAD^').trim(), onto)
+    assert.equal(g('show', 'HEAD:lib.mjs'), resolved)
+    assert.equal(g('show', 'HEAD:new.txt'), 'new\n')
+    assert.equal(g('ls-tree', 'HEAD', '--', 'deleted.txt'), '')
+  }
   assert.equal(result.status, 'done', JSON.stringify(result))
   const rounds = move === 'publishing' && !skip ? 2 : 1
-  assert.equal(suites, rounds, shape)
+  assert.equal(suites, suiteGate === 'ci' ? 0 : rounds, shape)
   assert.equal(reviews.filter((role) => role === 'reviewer').length, rounds, shape)
   assert.equal(reviews.filter((role) => role === 'tech-lead').length, shape === 'judge' ? 1 : 0)
-  assert.equal(proofs.length, move === 'publishing' ? 2 : 1)
+  assert.equal(proofs.length, move === 'publishing' || postproof ? 2 : 1)
   assert.equal(Boolean(publication), !finish)
   const scopeRows = seats.rows.filter((r) => r.event === 'recheck-scope')
   if (skip) {

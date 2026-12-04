@@ -2657,17 +2657,19 @@ test('a failed conflict turn is undone and a second publishing conflict gets a t
   const A = 'a'.repeat(40), C = 'c'.repeat(40)
   const conflict = { status: 'red', reason: 'rebase-conflict', onto: O, conflicts: ['list.txt'] }
   const resolved = { ...MOVED, onto: O }, question = 'Can you restore a green base?', gap = 'Missing criterion'
-  for (const mode of ['insufficient', 'follow-up', 'unmeasured', 'refused', 'reset', 'clean', 'same-base', 'moved-base', 'resolved-escalation', 'resolved-with-gap']) {
-    const resolvedWithGap = mode === 'resolved-with-gap'
+  for (const mode of ['insufficient', 'follow-up', 'unmeasured', 'refused', 'reset', 'clean', 'same-base', 'moved-base', 'resolved-escalation', 'resolved-with-gap', 'resolved-with-gap-publish']) {
+    const publishesGap = mode === 'resolved-with-gap-publish'
+    const resolvedWithGap = mode === 'resolved-with-gap' || publishesGap
     const second = mode === 'same-base' || mode === 'moved-base'
     const onto = mode === 'moved-base' ? 'f'.repeat(40) : O
     let escalation
     const f = fakes({ checkBase: second ? { ...green(), stdout: O } : undefined,
       ...(resolvedWithGap ? { spec: { tier: 'mechanical' }, unseated: ['planner', 'reviewer', 'lead'], suite: answers(redRun(), green()) } : {}),
+      ...(publishesGap ? { lead: 'bounce', target: 'builder' } : {}),
       cleanHead: mode === 'moved-base' ? MOVED.head : undefined,
       rebase: answers({ ...MOVED, head: A }, conflict, ...(second ? [
         { ...MOVED, onto: O }, { ...conflict, onto }, { ...MOVED, onto }, { ...MOVED, head: C, onto },
-      ] : [mode === 'resolved-escalation' || resolvedWithGap ? resolved : conflict])),
+      ] : [mode === 'resolved-escalation' || resolvedWithGap ? resolved : conflict]), ...(publishesGap ? [{ ...resolved, head: C }] : [])),
       checkedTree: () => ({ ...green(), stdout: (f.discardArgs.length < 2 ? 'e' : 'f').repeat(40) }),
       commit: answers({ status: 'green', reason: null, head: A, files: ['lib.mjs'] }, { status: 'green', reason: null, head: C, files: ['lib.mjs'] }),
       discard: (input) => input.args.includes(mode) ? { ...green(), status: 'red', reason: 'exit-nonzero', code: 1 } : green(),
@@ -2702,12 +2704,19 @@ test('a failed conflict turn is undone and a second publishing conflict gets a t
         assert.equal(lead.tier, 'build')
         const raised = f.rows.findIndex((r) => r.event === 'tier-raised' && r.from === 'mechanical' && r.to === 'build' && r.reason === 'builder-insufficient')
         assert.ok(raised > f.rows.indexOf(conflictRows[0]) && raised < f.rows.findIndex((r) => r.event === 'stage-start' && r.stage === 'lead'))
-        assert.deepEqual(result, stopped('lead-escalated'))
         const { held, feedback } = lead.feedback[0]
         assert.deepEqual(held, conflictRows[0].parsed)
         assert.equal(held.details.gap, gap)
-        assert.deepEqual(builderTurns(f).map((r) => r.feedback.map((item) => item.id)), [[], ['suite-repair'], ['rebase-conflict']])
         assert.deepEqual(feedback.map((item) => item.id), ['rebase-resolved'])
+        if (publishesGap) {
+          assert.deepEqual(result, { status: 'done', reason: null, pr: PR })
+          assert.equal(builderTurns(f).at(-1).tier, 'build')
+          assert.equal(f.requests.some((r) => r.role === 'planner'), false)
+          assert.match(f.seen.publish.body, /^Purpose: Mechanical$/m)
+          continue
+        }
+        assert.deepEqual(result, stopped('lead-escalated'))
+        assert.deepEqual(builderTurns(f).map((r) => r.feedback.map((item) => item.id)), [[], ['suite-repair'], ['rebase-conflict']])
         assert.deepEqual(f.rows.filter((r) => r.event === 'check' && r.check === 'suite').map((r) => r.result.status), ['red', 'green'])
         assert.deepEqual(f.rows.at(-1).observation.envelope, held)
         assert.equal(f.rows.at(-1).observation.question, 'Which way should the lane go?')

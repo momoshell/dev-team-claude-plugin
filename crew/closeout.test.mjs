@@ -709,6 +709,33 @@ test('a dead run with no pull request is refused as run-died naming crew record-
   } finally { w.done() }
 })
 
+test('merged closeout lists open findings through CI settlement without duplicates', () => {
+  const prior = { id: 'RV1-1', severity: 'should-fix', location: 'src/old.mjs:1', summary: 'Old finding' }
+  const repair = { id: 'RV2-1', severity: 'should-fix', location: 'src/repair.mjs:1', summary: 'Repair finding' }
+  const start = { event: 'run-start', lane: LANE }
+  const reviewed = { event: 'verdict', status: 'reviewed', verdict: 'pass' }
+  const priorReview = { ...reviewed, findings: [prior] }
+  const repairReview = { verdict: 'pass', findings: [repair] }
+  for (const [rows, expected] of [
+    [[start, priorReview, { ...PR_ROW, awaitingCi: true }, { event: 'stage-start', stage: 'ci-repair' },
+      { event: 'stage-end', stage: 'review', outcome: { envelope: { status: 'done',
+        details: { ...repairReview, closed: [{ id: prior.id, evidence: 'Fixed during CI repair' }] },
+      } } },
+      { ...reviewed, ...repairReview }, { event: 'verdict', status: 'done' },
+    ], 'should-fix: src/repair.mjs:1 — Repair finding'],
+    [[start, priorReview, PR_ROW, start, { event: 'stage-start', stage: 'republish-checkout' },
+      priorReview, { ...PR_ROW, rebased: true },
+    ], 'should-fix: src/old.mjs:1 — Old finding'],
+  ]) {
+    const w = world({ rows })
+    try {
+      const result = close(w)
+      assert.equal(result.status, 0, result.err)
+      assert.deepEqual(result.out.split('\n').filter((line) => line.startsWith('should-fix:')), [expected])
+    } finally { w.done() }
+  }
+})
+
 test('CL1-CL3 a merged clean lane loses worktree and branch and moves to the archive, in order', async () => {
   const w = world()
   let supervisor, exited

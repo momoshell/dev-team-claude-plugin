@@ -191,18 +191,38 @@ export async function startLane({ briefPath, checkout, allowRedBase = false, dep
   }
   let ask = null, title = null
   const source = ISSUE_SOURCE.exec(fields.source)?.[1]
+  if (source) {
+    const result = d.spawnSync('gh', ['issue', 'view', source, '--json', 'body,title,blockedBy'], { cwd: checkout })
+    const unreadable = `cannot read the body, title and blockedBy of issue ${source}`
+    if (result.error || result.status !== 0) throw new StartRefusal(`${unreadable}: ${result.error?.message || String(result.stderr ?? '').trim() || `gh exited with status ${result.status}`}`)
+    let issue
+    try { issue = JSON.parse(result.stdout) } catch (cause) { throw new StartRefusal(`${unreadable}: invalid JSON`, { cause }) }
+    const { nodes, totalCount } = issue?.blockedBy ?? {}
+    const badBlockers = `cannot read blockedBy of issue ${source}: expected a complete list of blocking issues`
+    if (!Array.isArray(nodes) || totalCount !== nodes.length) throw new StartRefusal(badBlockers)
+    const open = []
+    for (const blocker of nodes) {
+      if (blocker?.state === 'CLOSED') continue
+      if (blocker?.state !== 'OPEN' || !Number.isSafeInteger(blocker.number) || blocker.number < 1 || typeof blocker.title !== 'string' || !blocker.title.trim()) throw new StartRefusal(badBlockers)
+      open.push(`#${blocker.number}: ${blocker.title.replace(/\s+/g, ' ').trim()}`)
+    }
+    if (open.length) throw new StartRefusal(`issue ${source} is blocked by open issues:\n- ${open.join('\n- ')}`)
+    if (typeof issue.body !== 'string' || !/[\p{L}\p{N}]/u.test(issue.body)) throw new StartRefusal(`issue ${source} has an empty body: no letter or digit`)
+    ask = issue.body
+    title = typeof issue.title === 'string' ? issue.title.replace(/\s+/g, ' ').trim() : ''
+    if (!title) throw new StartRefusal(`issue ${source} has an empty title`)
+  }
   const references = []
-  for (const number of [...(source ? [source] : []), ...issues.filter((number) => number !== source)]) {
+  for (const number of issues) {
+    if (number === source) continue
     const result = d.spawnSync('gh', ['issue', 'view', number, '--json', 'body', '--jq', '.body'], { cwd: checkout })
     if (result.status !== 0) throw new StartRefusal(`cannot read the body of issue ${number}: ${result.error?.message || String(result.stderr ?? '').trim() || `gh exited with status ${result.status}`}`)
     const body = String(result.stdout ?? '')
-    if (number === source && !/[\p{L}\p{N}]/u.test(body)) throw new StartRefusal(`issue ${number} has an empty body: no letter or digit`)
     const titleResult = d.spawnSync('gh', ['issue', 'view', number, '--json', 'title', '--jq', '.title'], { cwd: checkout })
     if (titleResult.status !== 0) throw new StartRefusal(`cannot read the title of issue ${number}: ${titleResult.error?.message || String(titleResult.stderr ?? '').trim() || `gh exited with status ${titleResult.status}`}`)
     const issueTitle = String(titleResult.stdout ?? '').replace(/\s+/g, ' ').trim()
     if (!issueTitle) throw new StartRefusal(`issue ${number} has an empty title`)
-    if (number === source) { ask = body; title = issueTitle }
-    else references.push({ number, title: issueTitle, body })
+    references.push({ number, title: issueTitle, body })
   }
   const run = runBrief(text, fields.closes, ask, title, references)
   if (git(d, checkout, ['worktree', 'add', '-b', lane, worktree, baseCommit]) === null) throw new StartRefusal(`git worktree add -b ${lane} ${worktree} ${base} failed in ${checkout}`)

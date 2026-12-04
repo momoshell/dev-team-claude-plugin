@@ -194,7 +194,10 @@ out_of_scope: the visualizer
 // resolution is injected too; the default resolves the committed definitions.
 const projectFile = (suite = 'npm test', proof = [], suiteTimeoutMs, proofTimeoutMs) => ({ suite, proof, ...(suiteTimeoutMs === undefined ? {} : { suiteTimeoutMs }), ...(proofTimeoutMs === undefined ? {} : { proofTimeoutMs }), onboarded: { hash: createHash('sha256').update(JSON.stringify([suite, proof.map((e) => [e.match, e.setup ?? null, e.run])])).digest('hex') } })
 
-function fakes({ brief = BRIEF, project = projectFile(), baseProject = project, overrides = {}, exists = () => false, worktreeStatus = 0, originHead = 'origin/main', inGit = true, issueBody = 'Refuse roster edits that cannot boot.\n', issueTitle = 'Refuse roster edits', issues = {}, resolve = (tier) => resolveAgents(tier), write = () => {} } = {}) {
+const EMPTY_BLOCKED_BY = { nodes: [], totalCount: 0 }
+const SOURCE_ISSUE = { body: 'issue body', title: 'issue title', blockedBy: EMPTY_BLOCKED_BY }
+
+function fakes({ brief = BRIEF, project = projectFile(), baseProject = project, overrides = {}, exists = () => false, worktreeStatus = 0, originHead = 'origin/main', inGit = true, issueBody = 'Refuse roster edits that cannot boot.\n', issueTitle = 'Refuse roster edits', blockedBy = EMPTY_BLOCKED_BY, issues = {}, resolve = (tier) => resolveAgents(tier), write = () => {} } = {}) {
   const calls = []
   const deps = {
     platform: 'linux',
@@ -216,6 +219,7 @@ function fakes({ brief = BRIEF, project = projectFile(), baseProject = project, 
     spawnSync: (file, args, options) => {
       calls.push(['spawn', file, args, options?.cwd ?? null])
       if (file === 'gh') {
+        if (args.at(-1) === 'body,title,blockedBy') return { status: 0, stdout: JSON.stringify({ body: issueBody, title: issueTitle, blockedBy }) }
         const field = args.at(-1) === '.title' ? 'title' : 'body'
         const value = issues[args[2]]?.[field] ?? (field === 'title' ? issueTitle : issueBody)
         if (value !== null && typeof value === 'object') return value
@@ -378,7 +382,7 @@ const deps = {
   readFileSync: (path) => (path.endsWith('/agents.json') || path === '/virtual/crew/settings.json') ? (() => { throw Object.assign(new Error('missing'), { code: 'ENOENT' }) })() : path.endsWith('/.crew/project.json') ? ${JSON.stringify(JSON.stringify({suite:'npm test',proof:[],onboarded:{hash:createHash('sha256').update(JSON.stringify(['npm test',[]])).digest('hex')}}))} : invalid ? ${JSON.stringify(BRIEF)}.replace('shape: standard', 'tier: build\\nshape: standard') : ${JSON.stringify(BRIEF)},
   resolveAgents: () => ({ seats: {} }), existsSync: () => false,
   mkdirSync: () => {}, writeFileSync: () => {},
-  spawnSync: (file, args) => ({ status: 0, stdout: args.includes('ls-tree') ? (args.at(-1) === '.crew/project.json' ? '100644 blob ' + 'a'.repeat(40) + '\\t.crew/project.json' : (args.at(-1).includes('.') ? '100644 blob ' : '040000 tree ') + 'a'.repeat(40) + '\\t' + args.at(-1) + '\\0') : args.includes('show') ? ${JSON.stringify(JSON.stringify({suite:'npm test',proof:[],onboarded:{hash:createHash('sha256').update(JSON.stringify(['npm test',[]])).digest('hex')}}))} : args.includes('--verify') ? 'a'.repeat(40) : 'origin/main' }),
+  spawnSync: (file, args) => ({ status: 0, stdout: file === 'gh' ? ${JSON.stringify(JSON.stringify(SOURCE_ISSUE))} : args.includes('ls-tree') ? (args.at(-1) === '.crew/project.json' ? '100644 blob ' + 'a'.repeat(40) + '\\t.crew/project.json' : (args.at(-1).includes('.') ? '100644 blob ' : '040000 tree ') + 'a'.repeat(40) + '\\t' + args.at(-1) + '\\0') : args.includes('show') ? ${JSON.stringify(JSON.stringify({suite:'npm test',proof:[],onboarded:{hash:createHash('sha256').update(JSON.stringify(['npm test',[]])).digest('hex')}}))} : args.includes('--verify') ? 'a'.repeat(40) : 'origin/main' }),
   platform: 'linux', spawnDetached: () => { writeSync(3, 'started\\n'); return 4242 }, crewRoot: '/virtual/crew',
 }
 const argv = invalid ? ['/d/b1.md'] :
@@ -498,45 +502,54 @@ test('a start needs a checkout', async () => {
 })
 
 test('an issue brief starts with the issue body quoted as its ask, and an unreadable or empty issue refuses before the worktree', async () => {
-  const issueBody = 'First $& line\n  \n## Not a heading\n  last line  \n'
+  const closed = { state: 'CLOSED', number: 23, title: 'Already done' }
+  const blocked = fakes({ blockedBy: { totalCount: 3, nodes: [
+    { state: 'OPEN', number: 21, title: 'Ship the API' },
+    closed,
+    { state: 'OPEN', number: 22, title: 'Publish the docs' },
+  ] } })
+  await assert.rejects(startLane({ briefPath: '/d/b1.md', checkout: '/repo/checkout', deps: blocked.deps }), (error) => {
+    assert.ok(error instanceof StartRefusal)
+    assert.match(error.message, /#21: Ship the API/)
+    assert.match(error.message, /#22: Publish the docs/)
+    assert.doesNotMatch(error.message, /#23|Already done/)
+    return true
+  })
+  assert.equal(spawned(blocked.calls, 'worktree'), undefined)
+  assert.equal(leanLaunch(blocked.calls), undefined)
+
+  const issueBody = 'First $& line\n  \n## Not a heading\n  Blocked by issue 42  \n'
   const f = fakes({ issueBody, issueTitle: '  Refuse\n roster   edits  ' })
   await startLane({ briefPath: '/d/b1.md', checkout: '/repo/checkout', deps: f.deps })
   const calls = f.calls
   const gh = calls.filter(([kind, file]) => kind === 'spawn' && file === 'gh')
   assert.deepEqual(gh, [
-    ['spawn', 'gh', ['issue', 'view', '1961', '--json', 'body', '--jq', '.body'], '/repo/checkout'],
-    ['spawn', 'gh', ['issue', 'view', '1961', '--json', 'title', '--jq', '.title'], '/repo/checkout'],
+    ['spawn', 'gh', ['issue', 'view', '1961', '--json', 'body,title,blockedBy'], '/repo/checkout'],
   ])
   assert.ok(calls.indexOf(spawned(calls, 'symbolic-ref')) < calls.indexOf(gh[0]))
-  assert.ok(calls.indexOf(gh[1]) < calls.indexOf(spawned(calls, 'worktree')))
-  const expected = runBrief(BRIEF, 1961).replace('---\n## Context', () => '---\nIssue title: Refuse roster edits\n## The ask\n\n> First $& line\n>\n> ## Not a heading\n>   last line\n\n## Context')
+  assert.ok(calls.indexOf(gh[0]) < calls.indexOf(spawned(calls, 'worktree')))
+  const expected = runBrief(BRIEF, 1961).replace('---\n## Context', () => '---\nIssue title: Refuse roster edits\n## The ask\n\n> First $& line\n>\n> ## Not a heading\n>   Blocked by issue 42\n\n## Context')
   assert.equal(written(calls, '/briefs/started/b1.md')[2], expected)
   assert.equal(JSON.parse(written(calls, '/task/lean.json')[2]).brief, expected)
-  const spaced = fakes({ brief: BRIEF.replace('---\n## Context', '---  \n## Context') })
+  const spaced = fakes({ brief: BRIEF.replace('---\n## Context', '---  \n## Context'), blockedBy: { nodes: [closed], totalCount: 1 } })
   await startLane({ briefPath: '/d/b1.md', checkout: '/repo/checkout', deps: spaced.deps })
   assert.match(written(spaced.calls, '/briefs/started/b1.md')[2], /---  \nIssue title: Refuse roster edits\n## The ask\n\n> Refuse/)
   for (const [result, message] of [
-    [{ status: null, error: new Error('spawnSync gh ENOENT') }, /issue 1961: spawnSync gh ENOENT/],
-    [{ status: 1, stderr: 'authentication required\n' }, /issue 1961: authentication required/],
-    [{ status: 1 }, /issue 1961: gh exited with status 1/],
-    ...['', ' \n\t', '>\n> > \n', '---\n'].map((stdout) => [{ status: 0, stdout }, /issue 1961 has an empty body/]),
+    [{ status: null, error: new Error('spawnSync gh ENOENT') }, /blockedBy of issue 1961: spawnSync gh ENOENT/],
+    [{ status: 1, stderr: 'authentication required\n' }, /blockedBy of issue 1961: authentication required/],
+    [{ status: 1 }, /blockedBy of issue 1961: gh exited with status 1/],
+    [{ status: 1, stderr: 'Unknown JSON field: "blockedBy"\n' }, /blockedBy of issue 1961: Unknown JSON field/],
+    [{ status: 0, stdout: JSON.stringify({ body: 'issue body', title: 'issue title' }) }, /cannot read blockedBy of issue 1961/],
+    ...['', ' \n\t', '>\n> > \n', '---\n'].map((body) => [
+      { status: 0, stdout: JSON.stringify({ ...SOURCE_ISSUE, body }) }, /issue 1961 has an empty body/,
+    ]),
+    ...['', ' \n\t'].map((title) => [
+      { status: 0, stdout: JSON.stringify({ ...SOURCE_ISSUE, title }) }, /issue 1961 has an empty title/,
+    ]),
   ]) {
     const failed = fakes()
     const spawnSync = failed.deps.spawnSync
     failed.deps.spawnSync = (file, args, options) => file === 'gh' ? (spawnSync(file, args, options), result) : spawnSync(file, args, options)
-    await assert.rejects(startLane({ briefPath: '/d/b1.md', checkout: '/repo/checkout', deps: failed.deps }), (error) => error instanceof StartRefusal && message.test(error.message))
-    assert.equal(spawned(failed.calls, 'worktree'), undefined)
-    assert.equal(failed.calls.some(([kind]) => ['mkdir', 'write', 'detached'].includes(kind)), false)
-  }
-  for (const [result, message] of [
-    [{ status: null, error: new Error('spawnSync gh ENOENT') }, /issue 1961: spawnSync gh ENOENT/],
-    [{ status: 1, stderr: 'authentication required\n' }, /issue 1961: authentication required/],
-    [{ status: 1 }, /issue 1961: gh exited with status 1/],
-    ...['', ' \n\t'].map((stdout) => [{ status: 0, stdout }, /issue 1961 has an empty title/]),
-  ]) {
-    const failed = fakes()
-    const spawnSync = failed.deps.spawnSync
-    failed.deps.spawnSync = (file, args, options) => file === 'gh' && args.at(-1) === '.title' ? (spawnSync(file, args, options), result) : spawnSync(file, args, options)
     await assert.rejects(startLane({ briefPath: '/d/b1.md', checkout: '/repo/checkout', deps: failed.deps }), (error) => error instanceof StartRefusal && message.test(error.message))
     assert.equal(spawned(failed.calls, 'worktree'), undefined)
     assert.equal(failed.calls.some(([kind]) => ['mkdir', 'write', 'detached'].includes(kind)), false)
@@ -577,9 +590,10 @@ test('crew start snapshots distinct referenced issues as quoted context for both
     if (source.startsWith('issue')) assert.ok(snapshot.includes('> Source ask\n> ## Context\n> ```\n> ## The ask\n> ```'))
     else assert.ok(snapshot.includes(crlf ? ask.trimEnd().replace(/\n/g, '\r\n') : ask.trimEnd()))
     const gh = f.calls.filter(([kind, file]) => kind === 'spawn' && file === 'gh')
-    assert.deepEqual(gh.map(([, , args, cwd]) => [args[2], args.at(-1), cwd]), (source.startsWith('issue') ? ['1961', '12', '34'] : ['12', '34']).flatMap((number) => [
-      [number, '.body', '/repo/checkout'], [number, '.title', '/repo/checkout'],
-    ]))
+    assert.deepEqual(gh.map(([, , args, cwd]) => [args[2], args.at(-1), cwd]), [
+      ...(source.startsWith('issue') ? [['1961', 'body,title,blockedBy', '/repo/checkout']] : []),
+      ...['12', '34'].flatMap((number) => [[number, '.body', '/repo/checkout'], [number, '.title', '/repo/checkout']]),
+    ])
     assert.ok(f.calls.indexOf(gh.at(-1)) < f.calls.indexOf(spawned(f.calls, 'worktree')))
   }
 })
@@ -685,7 +699,7 @@ test('start refuses when the selected lane base lacks the approved onboarding', 
       crewRoot: join(root, 'crew'), resolveAgents: () => ({ seats: {} }),
       spawnSync: (file, args, options) => {
         calls.push([file, args])
-        return file === 'git' ? spawnSync(file, args, { ...options, encoding: 'utf8' }) : { status: 0, stdout: 'issue body' }
+        return file === 'git' ? spawnSync(file, args, { ...options, encoding: 'utf8' }) : { status: 0, stdout: JSON.stringify(SOURCE_ISSUE) }
       },
       platform: 'linux', spawnDetached: () => { calls.push(['launch']); return 1 }, log: () => {},
     }
@@ -731,7 +745,7 @@ function originBaseFixture(change) {
     crewRoot: join(root, 'crew'), transcriptRoot: '/virtual/no-transcripts', resolveAgents: () => ({ seats: {} }),
     spawnSync: (file, args, options) => {
       calls.push([file, args])
-      return file === 'git' ? spawnSync(file, args, { ...options, encoding: 'utf8' }) : { status: 0, stdout: 'issue body' }
+      return file === 'git' ? spawnSync(file, args, { ...options, encoding: 'utf8' }) : { status: 0, stdout: JSON.stringify(SOURCE_ISSUE) }
     },
     platform: 'linux', spawnDetached: () => { calls.push(['launch']); return 1 }, log: () => {},
   }

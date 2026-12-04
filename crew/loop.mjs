@@ -1822,7 +1822,7 @@ export async function runLoop(spec, deps = {}) {
       const halt = await uncommit(rebased.onto)
       if (halt) return halt
       currentBase = rebased.onto
-      candidate = reviewedTree = null
+      candidate = reviewedTree = recheckSkip = null
       for (const role of Object.keys(latestReviews)) delete latestReviews[role]
       feedback = rebased.feedback
       enterPhase('recheck')

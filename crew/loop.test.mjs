@@ -2761,14 +2761,17 @@ test('a failed conflict turn is undone and a second publishing conflict gets a t
     const resumed = finishSpec({ guidance, subject: null, planPath: null, findings: [], planning: {
       entry: 'lead', plan, planner: { returnPath: '/virtual/task/planner-1.json', parsed: plan, defects: [], error: null }, observation: STOP.observation,
     } })
+    let tree = 'e'.repeat(40)
     const f = fakes({ spec: finish ? fixed : planning ? resumed : {}, unseated: finish ? ['planner'] : [],
       review: guided ? 0 : 1, lead: 'bounce', target: mode === 'planner' ? 'planner' : 'builder',
       rebase: answers({ ...MOVED, head: A }, conflict, resolved, { ...resolved, head: C }),
       commit: answers({ ...MOVED, head: A }, { ...MOVED, head: C }),
+      checkedTree: () => ({ ...green(), stdout: `${tree}\n` }),
       edit: (v, r) => {
         if (v.role === 'builder' && !r.partialReturnEligible && r.feedback[0]?.id === 'rebase-conflict') {
           return { ...v, status: 'insufficient', details: { ...v.details, gap } }
         }
+        if (mode === 'builder' && v.role === 'builder' && r.feedback.some((item) => item.id === 'rebase-resolved')) tree = 'f'.repeat(40)
         if (v.role === 'lead') {
           if (r.feedback[0].role === 'planner') v.details = { decision: 'accept' }
           else v.details.instructions = instructions
@@ -2807,6 +2810,13 @@ test('a failed conflict turn is undone and a second publishing conflict gets a t
     assert.deepEqual(f.discardArgs, [...(finish ? [['reset', '--soft', C]] : []), ['reset', '--soft', O]], mode)
     assert.ok(f.calls.lastIndexOf('uncommit') < f.calls.lastIndexOf('seat:builder') && f.calls.lastIndexOf('seat:builder') < f.calls.lastIndexOf('suite'), mode)
     if (!finish) assert.ok(f.calls.indexOf('publish') > f.calls.lastIndexOf('suite'), mode)
+    if (mode === 'builder') {
+      const build = f.calls.lastIndexOf('seat:builder')
+      const commit = f.calls.indexOf('commit', build + 1)
+      assert.ok(commit > build && commit < f.calls.indexOf('publish'))
+      const checks = f.calls.slice(build + 1, commit)
+      for (const call of ['suite', 'seat:reviewer']) assert.ok(checks.includes(call), call)
+    }
     assert.deepEqual(result, { status: 'done', reason: null, pr: finish ? null : PR }, mode)
   }
 })

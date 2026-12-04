@@ -11,7 +11,7 @@ import { readFileSync, readdirSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { HEX_OID, LANE, isObject, within } from './lane-core.mjs'
+import { HEX_OID, LANE, isObject, journalTime, within } from './lane-core.mjs'
 import { checkpointRef } from './checkpoint.mjs'
 import { deriveMembers } from './protocols.mjs'
 import { createLeanSource, journalState } from './lean-source.mjs'
@@ -25,7 +25,7 @@ const defaultDeps = () => ({ readFileSync, readdirSync, statSync, crewRoot: join
 const pretty = (value) => JSON.stringify(value, null, 2)
 const nonEmpty = (value) => typeof value === 'string' && value !== ''
 
-function stopFacts(reason, observation) {
+function stopFacts({ reason, observation, at }) {
   const list = (label, value) => {
     const items = Array.isArray(value) ? value.filter(nonEmpty) : []
     return items.length ? [`${label}: ${JSON.stringify(items)}`] : []
@@ -35,6 +35,12 @@ function stopFacts(reason, observation) {
       return [...list('Paths', observation?.paths), ...list('Busy', observation?.busy)]
     case 'rebase-conflict':
       return [...list('Conflicts', observation?.conflicts), ...(nonEmpty(observation?.onto) ? [`Onto: ${JSON.stringify(observation.onto)}`] : [])]
+    case 'run-died': {
+      const { lastRow, unattributedMs } = observation ?? {}
+      return [`Found at: ${new Date(journalTime(at)).toJSON() ?? 'unknown'}`,
+        `Last row: ${isObject(lastRow) ? JSON.stringify(lastRow) : 'unknown'}`,
+        `Unattributed: ${Number.isFinite(unattributedMs) && unattributedMs >= 0 ? `${unattributedMs} ms` : 'unknown'}`]
+    }
     case 'proof-timeout':
       return Array.isArray(observation?.rows) ? observation.rows.flatMap((test) =>
         test?.proven !== true && [test?.base, test?.build].some((side) => side?.reason === 'timeout' && side.state === null)
@@ -170,7 +176,7 @@ export function showLane({ lane, role, json = false, deps = {} }) {
         const missing = 'not recorded'
         heading += `Seat: ${stop.seat ?? missing}\nDecision: ${stop.decision ?? missing}\nSummary: ${stop.summary ?? missing}\nQuestion:\n${stop.question ?? missing}\n`
       } else {
-        const facts = stopFacts(reason, current.observation)
+        const facts = stopFacts(current)
         if (!facts.length && current.observation != null) facts.push(`see the observation in journal row ${current.line_number}`)
         if (facts.length) heading += `${facts.join('\n')}\n`
       }

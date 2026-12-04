@@ -5,7 +5,7 @@
 //   crew start <brief.md>        run crew/start.mjs: start a lane from a P1 brief (ADR-052)
 //   crew show <lane> [<role>] [--json]  read a lane's recorded sessions (crew/show.mjs)
 //   crew record-pr <lane> --pr <url>  record a hand-opened PR for a stopped or quiet ready-for-operator lane (crew/record-pr.mjs)
-//   crew finish <lane>           report a stopped or ready lane, read-only (crew/finish.mjs)
+//   crew finish <lane>           report a stopped or ready lane; record a proven dead run (crew/finish.mjs)
 //   crew finish <lane> --return <file>  start a pass with guidance on a finishable stop, dead run or ready lane
 //   crew finish <lane> --accept [--notes <file>]  publish a ready finish run
 //   crew finish <lane> --rebase   rebase and update a done lane's open, conflicting PR

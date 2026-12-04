@@ -11,7 +11,7 @@ crew start <brief.md> [--checkout <dir>] [--allow-red-base] # worktree + journal
 crew lanes [--all] [--json]                          # list lanes from their journals
 crew steps [--since <ISO date>] [--json]             # report lane steps, stops and conflict paths
 crew show <lane> [<role>] [--json]                   # a lane's current stop, checkpoint and recorded seat sessions
-crew finish <lane>                                   # report a stopped or ready lane, read-only
+crew finish <lane>                                   # report a stopped or ready lane; record a proven dead run
 crew finish <lane> --accept [--notes <file>] | --return <file> | --abandon | --rebase
 crew record-pr <lane> --pr <url>                     # record a hand-opened PR for a stopped or quiet ready-for-operator lane
 crew closeout <lane>                                 # remove a merged lane's worktree and branch, archive its directory
@@ -95,7 +95,7 @@ On each recorded stop, crew snapshots the lane's tracked files and non-ignored
 untracked files at `refs/crew/<lane>/checkpoint`. This is a local commit with the
 lane's HEAD as its parent. It does not move the lane branch, stage files, or
 publish anything. `crew finish <lane> --return <file>` still uses the worktree.
-A crash does not create a checkpoint. A failed capture leaves the stop unchanged
+A `run-died` stop recorded after a crash does not create a checkpoint. A failed capture leaves the stop unchanged
 and records `checkpoint: null` and `checkpointReason` in the verdict.
 
 `crew show <lane>` reports the last recorded checkpoint and flags a failed latest
@@ -304,7 +304,10 @@ Baseline-only stops still refuse. Post-build passes stop at `finish-ready` for
 restart from the brief when the build needs a new plan (ADR-051).
 A `--return` pass whose branch equals its base after the initial rebase still runs the build; a later pre-check move that drops the change, or the commit stage, can stop `nothing-to-commit`.
 In a `lane` mode finish pass, the first repairable suite red after applying ADR-054 §1's re-run rules gives the builder its one repair turn. The repair repeats proof and the suite, and repeats review unless the reviewer already passed the same tree in this finish run. The finish report lists only reviews actually performed. After repair, the suite must pass, either on its first attempt or on a permitted re-run. An unmeasured suite stops without repair.
-Bare `crew finish <lane>` reports without writing.
+`crew finish`, `crew record-pr` and `crew closeout` record a `run-died` stop
+before continuing if the run is proven dead and has no ending row. The stop
+records when the death was found, not when it happened. `crew show` and
+`crew steps` label the interval since the last journal row as unattributed.
 A claim whose run is provably gone is taken over. A committed
 build with no remote branch is uncommitted and finished if HEAD is the commit or
 its journal-recorded one-commit rebase. The latter is reset onto the rebase base;

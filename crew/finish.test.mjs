@@ -52,6 +52,11 @@ const run = (f, extra = {}) => {
 }
 const refusal = (f) => { try { run(f).go() } catch (e) { return e } return null }
 const cleanup = (f) => rmSync(f.base, { recursive: true, force: true })
+const deathStop = (f) => {
+  const row = readFileSync(join(f.taskDir, 'journal.jsonl'), 'utf8').trim().split('\n').map(JSON.parse).find((row) => row.event === 'verdict' && row.status === 'stopped' && row.reason === 'run-died')
+  assert.equal(row.observation.pid, 123)
+  return { reason: row.reason, observation: row.observation }
+}
 
 test('finish skips scalar journal rows and refuses malformed rows (#2324)', () => {
   for (const [text, malformed] of [['3\n', false], ['{torn\n', true]]) {
@@ -145,10 +150,11 @@ test('--abandon of a dead run stops its proven seat process groups and logs unpr
 
 // MUTATION: replace the dead-run re-check under the claim with false and the abandon is recorded for a run that is alive again.
 test('--abandon refuses finish-running, appends nothing and releases the claim when the dead run is no longer proven dead under the claim', async () => {
-  for (const change of ['alive', 'journal']) {
+  for (const recorded of [false, true]) for (const change of ['alive', 'journal']) {
     const f = fixture({ rows: [{ event: 'stage-start', stage: 'build' }, builderRow, { event: 'verdict', status: 'reviewed' }] })
     try {
       writeFileSync(join(f.taskDir, 'run.pid'), '123\n')
+      if (recorded) assert.equal(await main(['lane9'], { crewRoot: f.root, alive: (pid) => pid !== 123, log: () => {} }), 0)
       // A recorded seat whose owner (123) stays dead in the journal case, so a reap before the re-check would probe it.
       const file = join(f.taskDir, '..', 'seat-runtime', 'acp-seat-test', 'acp', 'planner', 'pgid'), startedAt = Date.now()
       mkdirSync(join(file, '..'), { recursive: true })
@@ -163,7 +169,7 @@ test('--abandon refuses finish-running, appends nothing and releases the claim w
         kill: (...args) => signals.push(args), log: () => {},
         writeFileSync: (path, ...args) => {
           writeFileSync(path, ...args)
-          if (path.endsWith('.claim')) {
+          if (/^finish-\d+\.claim$/.test(basename(path))) {
             if (change === 'alive') revived = true
             else appendFileSync(journal, added)
           }
@@ -171,7 +177,7 @@ test('--abandon refuses finish-running, appends nothing and releases the claim w
       }
       await assert.rejects(decideFinish({ lane: 'lane9', root: f.root, choice: 'abandon', deps }), { reason: 'finish-running' }, change)
       assert.equal(readFileSync(journal, 'utf8'), before + (change === 'journal' ? added : ''), change)
-      assert.ok(!readdirSync(f.taskDir).some((name) => /^finish-decision-.*\.claim$/.test(name)), change)
+      assert.ok(!readdirSync(f.taskDir).some((name) => /^finish-.*\.claim$/.test(name)), change)
       assert.deepEqual(signals, [], change)
     } finally { cleanup(f) }
   }
@@ -189,7 +195,7 @@ test('a dead open tail remains recoverable after finish spawning fails', () => {
       assert.equal(readFileSync(path, 'utf8'), '123\n')
       if (recovery === 'finish') {
         run(f, { alive }).go()
-        assert.deepEqual(JSON.parse(readFileSync(join(f.taskDir, 'finish.json'), 'utf8')).finish.stop, { reason: 'run-died', observation: { pid: 123 } })
+        assert.deepEqual(JSON.parse(readFileSync(join(f.taskDir, 'finish.json'), 'utf8')).finish.stop, deathStop(f))
       } else {
         writeFileSync(join(f.root, 'dt-lane9', 'lane9', 'crew.json'), JSON.stringify({ members: { planner: { agent: 'pi' } } }))
         recordPr({ lane: 'lane9', root: f.root, url: 'https://github.com/owner/repo/pull/1', alive })
@@ -215,7 +221,7 @@ test('a recovered dead run can return from finish-ready without resetting review
       else {
         await assert.doesNotReject(decide())
         const finish = JSON.parse(readFileSync(join(f.taskDir, 'finish.json'), 'utf8')).finish
-        assert.deepEqual(finish.stop, { reason: 'run-died', observation: { pid: 123 } })
+        assert.deepEqual(finish.stop, deathStop(f))
         assert.equal(finish.priorReviewRounds, 1)
         assert.equal(finish.guidance, 'fix it')
       }
@@ -239,7 +245,7 @@ test('an open tail with a live, unknown or unrecorded run pid is still refused',
     writeFileSync(join(f.root, 'dt-lane9', 'lane9', 'crew.json'), JSON.stringify({ members: { planner: { agent: 'pi' } } }))
     const alive = (pid) => pid !== 123
     assert.throws(run(f, { alive, spawnDetached: () => {
-      assert.throws(run(f, { alive }).go, { reason: 'finish-premise' })
+      assert.throws(run(f, { alive }).go, { reason: 'finish-running' })
       assert.throws(() => recordPr({ lane: 'lane9', root: f.root, url: 'https://github.com/owner/repo/pull/1', alive }), /not stopped/)
       throw new Error('EAGAIN')
     } }).go, /EAGAIN/)
@@ -564,7 +570,7 @@ test('a provably dead returned finish pass is relaunched by --return as run-died
       assert.equal(spawned.length, reviews === 3 ? 0 : 1)
       if (reviews !== 3) {
         const finish = JSON.parse(readFileSync(join(f.taskDir, 'finish.json'), 'utf8')).finish
-        assert.deepEqual(finish.stop, { reason: 'run-died', observation: { pid: 123 } })
+        assert.deepEqual(finish.stop, deathStop(f))
         assert.equal(finish.priorReviewRounds, reviews)
         assert.equal(finish.recoveredStopAt, (recovered ? original.length : rows.length) + 1)
         assert.equal(finish.guidance, 'answer')
@@ -1147,11 +1153,17 @@ test('a committed, unpublished build at HEAD on the lane branch is uncommitted a
         assert.ok(Number.isFinite(last.at))
         assert.deepEqual({ ...last, at: 0 }, { event: 'finish-uncommit', lane: 'lane9', at: 0, head, onto: `${head}^` })
         if (mode === 'retry') {
-          const logs = []
-          assert.equal(await main(['lane9'], { crewRoot: f.root, log: (line) => logs.push(line) }), 0)
+          const logs = [], alive = (pid) => pid !== 123
+          writeFileSync(join(f.taskDir, 'run.pid'), '123\n')
+          assert.equal(await main(['lane9'], { crewRoot: f.root, alive, log: (line) => logs.push(line) }), 0)
           assert.deepEqual(logs, ['crew finish: lane=lane9 stop=rebase-conflict'])
+          writeFileSync(join(f.taskDir, '..', 'crew.json'), JSON.stringify({ members: { planner: { agent: 'pi' } } }))
           let spawned = 0
-          await decide(() => { spawned++; return 4242 })
+          await decide(() => {
+            assert.throws(() => recordPr({ lane: 'lane9', root: f.root, url: PR.url, alive }), /not stopped/)
+            spawned++
+            return 4242
+          })
           assert.equal(spawned, 1)
           assert.equal(calls.filter((args) => args[0] === 'reset').length, 1)
         }

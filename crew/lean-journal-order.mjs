@@ -7,7 +7,7 @@ export const JOURNAL_EVENTS = Object.freeze({
   envelope: true,
   'finish-decision': true,
   'finish-ready': true,
-  'finish-uncommit': true,
+  'finish-uncommit': false, // The parent records the reset before launch; it is not run evidence.
   'lead-bound-refund': true,
   'lead-rulings': true,
   'loop-result': true,

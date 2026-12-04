@@ -232,6 +232,7 @@ out_of_scope: everything else
       return JSON.stringify({ suite: 'npm test', proof: [], onboarded: { hash: createHash('sha256').update(JSON.stringify(['npm test', []])).digest('hex') } })
     },
     resolveAgents: () => { resolutions++; return { seats: {}, advisor: null } },
+    realpathSync: (path) => path,
     existsSync: () => true, mkdirSync: forbidden('mkdirSync'),
     writeFileSync: forbidden('writeFileSync'), openSync: forbidden('openSync'),
     closeSync: forbidden('closeSync'), spawnSync: forbidden('spawnSync'),

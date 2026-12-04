@@ -213,6 +213,7 @@ function fakes({ brief = BRIEF, project = projectFile(), baseProject = project, 
     },
     resolveAgents: resolve,
     existsSync: (path) => exists(path),
+    realpathSync: (path) => path,
     mkdirSync: (path) => { calls.push(['mkdir', path]); write('mkdir', path) },
     writeFileSync: (path, text) => { calls.push(['write', path, text]); write('write', path, text) },
     appendFileSync: (path, text) => { calls.push(['append', path, text]) },
@@ -233,6 +234,7 @@ function fakes({ brief = BRIEF, project = projectFile(), baseProject = project, 
       }
       if (file === 'git' && args.includes('worktree')) return { status: worktreeStatus, stdout: '' }
       if (file === 'git' && args.includes('show')) return { status: 0, stdout: JSON.stringify(baseProject) }
+      if (file === 'git' && args.includes('--git-common-dir')) return { status: 0, stdout: '/repo/checkout/.git\n' }
       if (file === 'git' && args.includes('rev-parse')) return inGit ? { status: 0, stdout: args.includes('--verify') ? `${'a'.repeat(40)}\n` : '/repo/checkout\n' } : { status: 128, stdout: '' }
       return { status: 0, stdout: '', stderr: '' }
     },
@@ -381,8 +383,8 @@ const { main } = await import(${JSON.stringify(new URL('./start.mjs', import.met
 const deps = {
   readFileSync: (path) => (path.endsWith('/agents.json') || path === '/virtual/crew/settings.json') ? (() => { throw Object.assign(new Error('missing'), { code: 'ENOENT' }) })() : path.endsWith('/.crew/project.json') ? ${JSON.stringify(JSON.stringify({suite:'npm test',proof:[],onboarded:{hash:createHash('sha256').update(JSON.stringify(['npm test',[]])).digest('hex')}}))} : invalid ? ${JSON.stringify(BRIEF)}.replace('shape: standard', 'tier: build\\nshape: standard') : ${JSON.stringify(BRIEF)},
   resolveAgents: () => ({ seats: {} }), existsSync: () => false,
-  mkdirSync: () => {}, writeFileSync: () => {},
-  spawnSync: (file, args) => ({ status: 0, stdout: file === 'gh' ? ${JSON.stringify(JSON.stringify(SOURCE_ISSUE))} : args.includes('ls-tree') ? (args.at(-1) === '.crew/project.json' ? '100644 blob ' + 'a'.repeat(40) + '\\t.crew/project.json' : (args.at(-1).includes('.') ? '100644 blob ' : '040000 tree ') + 'a'.repeat(40) + '\\t' + args.at(-1) + '\\0') : args.includes('show') ? ${JSON.stringify(JSON.stringify({suite:'npm test',proof:[],onboarded:{hash:createHash('sha256').update(JSON.stringify(['npm test',[]])).digest('hex')}}))} : args.includes('--verify') ? 'a'.repeat(40) : 'origin/main' }),
+  mkdirSync: () => {}, writeFileSync: () => {}, appendFileSync: () => {}, realpathSync: (path) => path,
+  spawnSync: (file, args) => ({ status: 0, stdout: file === 'gh' ? ${JSON.stringify(JSON.stringify(SOURCE_ISSUE))} : args.includes('ls-tree') ? (args.at(-1) === '.crew/project.json' ? '100644 blob ' + 'a'.repeat(40) + '\\t.crew/project.json' : (args.at(-1).includes('.') ? '100644 blob ' : '040000 tree ') + 'a'.repeat(40) + '\\t' + args.at(-1) + '\\0') : args.includes('show') ? ${JSON.stringify(JSON.stringify({suite:'npm test',proof:[],onboarded:{hash:createHash('sha256').update(JSON.stringify(['npm test',[]])).digest('hex')}}))} : args.includes('--git-common-dir') ? '/virtual/repo/.git' : args.includes('--verify') ? 'a'.repeat(40) : 'origin/main' }),
   platform: 'linux', spawnDetached: () => { writeSync(3, 'started\\n'); return 4242 }, crewRoot: '/virtual/crew',
 }
 const argv = invalid ? ['/d/b1.md'] :
@@ -488,11 +490,16 @@ test('main reports usage, refusals and success as exit codes', async () => {
     } else {
       assert.deepEqual(result, { code: 0, stderr: '' })
       assert.ok(spawned(calls, 'worktree'))
-      assert.equal(appends.length, 1)
+      assert.equal(appends.length, 2)
+      const { pid, startedAt, ...locator } = JSON.parse(appends[0][2])
+      assert.equal(pid, process.pid)
+      assert.ok(Number.isSafeInteger(startedAt))
+      assert.deepEqual(locator, { event: 'start-locator', lane: 'b1', at, worktree: '/repo/dt-b1', commonDir: '/repo/checkout/.git', base: 'main' })
       assert.equal(appends[0][1], '/home/.crew/dt-b1/b1/task/journal.jsonl')
-      assert.deepEqual(JSON.parse(appends[0][2]), { event: 'check', check: 'base-ci', at, lane: 'b1', repository,
+      assert.equal(appends[1][1], appends[0][1])
+      assert.deepEqual(JSON.parse(appends[1][2]), { event: 'check', check: 'base-ci', at, lane: 'b1', repository,
         base: 'main', baseCommit, state: 'red', runs: [run], override: true })
-      assert.ok(calls.indexOf(appends[0]) < calls.indexOf(leanLaunch(calls)))
+      assert.ok(calls.indexOf(appends[1]) < calls.indexOf(leanLaunch(calls)))
     }
   }
 })
@@ -782,9 +789,12 @@ test('crew start refuses a worktreeSetup that leaves changed or untracked paths,
     assert.equal(existsSync(join(task, 'lean.json')), false)
     assert.equal(existsSync(join(task, 'journal.jsonl')), true)
     const rows = readFileSync(join(task, 'journal.jsonl'), 'utf8').trim().split('\n').map(JSON.parse)
-    assert.equal(rows.length, 1)
-    assert.equal(rows[0].status, status)
-    assert.equal(rows[0].reason, reason)
+    assert.equal(rows.length, 2)
+    assert.equal(rows[0].event, 'start-locator')
+    assert.equal(rows[0].worktree, fs.realpathSync(join(f.root, 'dt-b1')))
+    assert.equal(rows[0].commonDir, fs.realpathSync(join(f.checkout, '.git')))
+    assert.equal(rows[1].status, status)
+    assert.equal(rows[1].reason, reason)
   }
 })
 
@@ -882,8 +892,8 @@ test('a lean start refuses before any effect when the agent definitions do not r
 
 // MUTATION: swallow the metadata failure and the bridge launches without a spec.
 test('a denied lean metadata write stops the launch and names the left worktree', async () => {
-  for (const [failing, at] of [['mkdir', 2], ['write', 2], ['write', 3]]) {
-    // mkdir 1 and write 1 are the brief snapshot (lean writes no roster); the lean directory and its two files follow.
+  for (const [failing, at] of [['mkdir', 1], ['write', 2], ['write', 3]]) {
+    // The journal directory is created first, then the brief directory. The two metadata writes follow the brief write.
     const seen = { mkdir: 0, write: 0 }
     const { deps, calls } = fakes({ write: (kind) => { if (++seen[kind] === at && kind === failing) throw Object.assign(new Error('EPERM injected'), { code: 'EPERM' }) } })
     await assert.rejects(startLane({ briefPath: '/d/b1.md', checkout: '/repo/checkout', deps }), (error) => error instanceof StartRefusal && error.message.includes('EPERM') && /worktree \/repo\/dt-b1 and branch b1 are left for inspection/.test(error.message), `${failing} ${at}`)

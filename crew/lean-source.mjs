@@ -83,7 +83,7 @@ function firstRowTime(path) {
 export function journalState(rows) {
   // Ignore stage ends, advisor rows and in-flight checks after a stop when choosing the state.
   let lastIndex = rows.findLastIndex((row, index) => !stateless(rows, row, index) && !supersededReturn(rows, row, index))
-  if (lastIndex < 0) lastIndex = rows.findLastIndex((row) => row.event !== 'ci-progress' && !baseCiCheck(row))
+  if (lastIndex < 0) lastIndex = rows.findLastIndex((row) => row.event !== 'ci-progress' && row.event !== 'start-locator' && !baseCiCheck(row))
   // `crew finish --accept` appends a `pr` row then a `finish-decision` row: a pr row after the last
   // finish-ready, followed only by those, is the lane's state.
   const ready = rows.findLastIndex((row) => row.event === 'finish-ready')
@@ -334,7 +334,7 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
     let ci, ciSettled = false
     let latest_stage = null, started_at = null, lastAt = null, runDied = false
     for (const row of rows) {
-      if (baseCiCheck(row)) continue
+      if (row.event === 'start-locator' || baseCiCheck(row)) continue
       const at = rowTime(row.at)
       if (row.event === 'run-start') { started_at = at; lastAt = null; ciSettled = false; runDied = false }
       else if (row.event === VERDICT_EVENT && row.status === 'stopped' && row.reason === 'run-died') { runDied = true; lastAt = null }

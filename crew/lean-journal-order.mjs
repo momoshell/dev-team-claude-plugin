@@ -22,6 +22,7 @@ export const JOURNAL_EVENTS = Object.freeze({
   'seat-turn': true,
   'stage-end': false,
   'stage-start': true,
+  'start-locator': false,
   'tier-raised': true,
   verdict: true,
   'worktree-setup': true,

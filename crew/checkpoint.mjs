@@ -33,20 +33,22 @@ export function checkpointGitEnv() {
   return env
 }
 
-function withPrivateIndex({ lane, cwd, taskDir }, work) {
+function withPrivateIndex({ lane, cwd, taskDir }, work, reuseFrom = null) {
   let temp
   try {
     if (typeof cwd !== 'string' || !isAbsolute(cwd)) throw new Error('checkpoint needs an absolute worktree path')
     cwd = realpathSync(cwd)
     if (basename(cwd) !== `dt-${lane}`) throw new Error('checkpoint needs the lane worktree')
     const env = checkpointGitEnv()
-    const git = (args, index = null, input) => {
+    const git = (args, index = null, input, missingStatus) => {
       const result = spawnSync('git', ['--no-replace-objects', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false',
         '-c', 'core.splitIndex=false', '-c', 'user.name=crew', '-c', 'user.email=crew@localhost', ...args], {
         cwd, env: index === null ? env : { ...env, GIT_INDEX_FILE: index }, input,
         timeout: 10_000, killSignal: 'SIGKILL', maxBuffer: 64 * 1024 * 1024,
       })
+      if (!result.error && missingStatus !== undefined && result.status === missingStatus) return null
       if (result.error || result.status !== 0) throw new Error(`git ${args[0]} failed (${result.error?.code ?? result.signal ?? result.status})`)
+      if (reuseFrom && result.stderr.length) throw new Error(`git ${args[0]}: ${result.stderr.toString().trim()}`)
       return result.stdout
     }
     const line = (args, index) => git(args, index).toString('utf8').replace(/\n$/, '')
@@ -65,7 +67,15 @@ function withPrivateIndex({ lane, cwd, taskDir }, work) {
       // to stage zero so add can record the file as it exists on disk.
       const staged = git(['ls-files', '--stage', '-z']).toString('latin1').replace(/(^|\0)([0-7]+ [a-f0-9]+) [123]\t/g, '$1$2 0\t')
       if (staged) git(['update-index', '-z', '--index-info'], index, Buffer.from(staged, 'latin1'))
-      git(['add', '-A'], index)
+      git(reuseFrom ? ['add', '--sparse', '-A'] : ['add', '-A'], index)
+      if (reuseFrom) {
+        // Gitlinks record commits, not the files inside their worktrees.
+        for (const entry of git(['ls-files', '--stage', '-z'], index).toString('utf8').split('\0')) {
+          if (!entry.startsWith('160000 ')) continue
+          const path = join(cwd, entry.slice(entry.indexOf('\t') + 1))
+          if (statSync(path, { throwIfNoEntry: false }) && readdirSync(path).length) throw new Error(`checkpoint cannot save files inside ${path}`)
+        }
+      }
       const tree = git(['write-tree'], index).toString('ascii').trim()
       if (!HEX_OID.test(tree)) throw new Error('worktree snapshot SHA is invalid')
       return tree
@@ -83,11 +93,21 @@ export function measureWorktreeTree(input) {
 export function captureCheckpoint(input) {
   try {
     const ref = checkpointRef(input.lane)
+    const { reuseFrom = null } = input
     return withPrivateIndex(input, ({ git, line, head, taskDir, temp, index, snapshot }) => {
       const common = line(['rev-parse', '--path-format=absolute', '--git-common-dir'])
       if (!isAbsolute(common)) throw new Error('checkpoint could not measure the Git common directory')
       const commonDir = realpathSync(common)
-      const checkpoint = line(['commit-tree', snapshot(), '--no-gpg-sign', '-p', head, '-m', `crew stop checkpoint ${randomUUID()}`], index)
+      if (reuseFrom && commonDir !== reuseFrom) throw new Error('checkpoint repository changed')
+      const tree = snapshot()
+      let prior
+      // --exists reports missing as 2 and other lookup failures as 1.
+      if (reuseFrom && git(['show-ref', '--exists', ref], null, undefined, 2) !== null) {
+        prior = line(['rev-parse', '--verify', ref])
+        if (!HEX_OID.test(prior) || line(['cat-file', '-t', prior]) !== 'commit') throw new Error('checkpoint ref does not name a commit')
+        if (line(['rev-parse', '--verify', `${prior}^{tree}`]) !== tree) prior = undefined
+      }
+      const checkpoint = prior ?? line(['commit-tree', tree, '--no-gpg-sign', '-p', head, '-m', `crew stop checkpoint ${randomUUID()}`], index)
       if (!HEX_OID.test(checkpoint)) throw new Error('checkpoint commit SHA is invalid')
 
       if (readCheckpointRepo(taskDir) === null) {
@@ -96,9 +116,9 @@ export function captureCheckpoint(input) {
         try { linkSync(locator, join(taskDir, REPO_FILE)) } catch (error) { if (error.code !== 'EEXIST') throw error }
       }
       if (readCheckpointRepo(taskDir) !== commonDir) throw new Error('checkpoint repository changed')
-      git(['update-ref', '--no-deref', '--create-reflog', '-m', 'crew stop checkpoint', ref, checkpoint])
+      if (!prior) git(['update-ref', '--no-deref', '--create-reflog', '-m', 'crew stop checkpoint', ref, checkpoint])
       return { checkpoint }
-    })
+    }, reuseFrom)
   } catch (error) {
     return { checkpoint: null, checkpointReason: error.code ?? error.message }
   }

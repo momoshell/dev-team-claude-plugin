@@ -33,10 +33,9 @@ export function checkpointGitEnv() {
   return env
 }
 
-export function captureCheckpoint({ lane, cwd, taskDir }) {
+function withPrivateIndex({ lane, cwd, taskDir }, work) {
   let temp
   try {
-    const ref = checkpointRef(lane)
     if (typeof cwd !== 'string' || !isAbsolute(cwd)) throw new Error('checkpoint needs an absolute worktree path')
     cwd = realpathSync(cwd)
     if (basename(cwd) !== `dt-${lane}`) throw new Error('checkpoint needs the lane worktree')
@@ -50,40 +49,57 @@ export function captureCheckpoint({ lane, cwd, taskDir }) {
       if (result.error || result.status !== 0) throw new Error(`git ${args[0]} failed (${result.error?.code ?? result.signal ?? result.status})`)
       return result.stdout
     }
-    const line = (args) => git(args).toString('utf8').replace(/\n$/, '')
+    const line = (args, index) => git(args, index).toString('utf8').replace(/\n$/, '')
     const top = line(['rev-parse', '--show-toplevel'])
     if (!isAbsolute(top) || realpathSync(top) !== cwd) throw new Error('checkpoint needs the worktree root')
     const head = line(['rev-parse', '--verify', 'HEAD^{commit}'])
     if (!HEX_OID.test(head)) throw new Error('checkpoint could not measure HEAD')
-    const common = line(['rev-parse', '--path-format=absolute', '--git-common-dir'])
-    if (!isAbsolute(common)) throw new Error('checkpoint could not measure the Git common directory')
-    const commonDir = realpathSync(common)
     if (typeof taskDir !== 'string' || !isAbsolute(taskDir)) throw new Error('checkpoint needs an absolute task directory')
     taskDir = realpathSync(taskDir)
     if (taskDir === cwd || taskDir.startsWith(`${cwd}${sep}`)) throw new Error('checkpoint task directory is inside the worktree')
     temp = mkdtempSync(join(taskDir, '.checkpoint-'))
     const index = join(temp, 'index')
-    git(['read-tree', head], index)
-    // Include staged additions and HEAD paths staged for removal. Reset conflict stages
-    // to stage zero so add can record the file as it exists on disk.
-    const staged = git(['ls-files', '--stage', '-z']).toString('latin1').replace(/(^|\0)([0-7]+ [a-f0-9]+) [123]\t/g, '$1$2 0\t')
-    if (staged) git(['update-index', '-z', '--index-info'], index, Buffer.from(staged, 'latin1'))
-    git(['add', '-A'], index)
-    const tree = git(['write-tree'], index).toString('ascii').trim()
-    const checkpoint = git(['commit-tree', tree, '--no-gpg-sign', '-p', head, '-m', `crew stop checkpoint ${randomUUID()}`], index).toString('ascii').trim()
-    if (!HEX_OID.test(checkpoint)) throw new Error('checkpoint commit SHA is invalid')
-
-    if (readCheckpointRepo(taskDir) === null) {
-      const locator = join(temp, REPO_FILE)
-      writeFileSync(locator, `${JSON.stringify({ commonDir })}\n`, { mode: 0o600 })
-      try { linkSync(locator, join(taskDir, REPO_FILE)) } catch (error) { if (error.code !== 'EEXIST') throw error }
+    const snapshot = () => {
+      git(['read-tree', head], index)
+      // Include staged additions and HEAD paths staged for removal. Reset conflict stages
+      // to stage zero so add can record the file as it exists on disk.
+      const staged = git(['ls-files', '--stage', '-z']).toString('latin1').replace(/(^|\0)([0-7]+ [a-f0-9]+) [123]\t/g, '$1$2 0\t')
+      if (staged) git(['update-index', '-z', '--index-info'], index, Buffer.from(staged, 'latin1'))
+      git(['add', '-A'], index)
+      const tree = git(['write-tree'], index).toString('ascii').trim()
+      if (!HEX_OID.test(tree)) throw new Error('worktree snapshot SHA is invalid')
+      return tree
     }
-    if (readCheckpointRepo(taskDir) !== commonDir) throw new Error('checkpoint repository changed')
-    git(['update-ref', '--no-deref', '--create-reflog', '-m', 'crew stop checkpoint', ref, checkpoint])
-    return { checkpoint }
+    return work({ git, line, head, taskDir, temp, index, snapshot })
+  } finally {
+    if (temp) try { rmSync(temp, { recursive: true, force: true }) } catch { /* do not hide the result */ }
+  }
+}
+
+export function measureWorktreeTree(input) {
+  return withPrivateIndex(input, ({ snapshot }) => snapshot())
+}
+
+export function captureCheckpoint(input) {
+  try {
+    const ref = checkpointRef(input.lane)
+    return withPrivateIndex(input, ({ git, line, head, taskDir, temp, index, snapshot }) => {
+      const common = line(['rev-parse', '--path-format=absolute', '--git-common-dir'])
+      if (!isAbsolute(common)) throw new Error('checkpoint could not measure the Git common directory')
+      const commonDir = realpathSync(common)
+      const checkpoint = line(['commit-tree', snapshot(), '--no-gpg-sign', '-p', head, '-m', `crew stop checkpoint ${randomUUID()}`], index)
+      if (!HEX_OID.test(checkpoint)) throw new Error('checkpoint commit SHA is invalid')
+
+      if (readCheckpointRepo(taskDir) === null) {
+        const locator = join(temp, REPO_FILE)
+        writeFileSync(locator, `${JSON.stringify({ commonDir })}\n`, { mode: 0o600 })
+        try { linkSync(locator, join(taskDir, REPO_FILE)) } catch (error) { if (error.code !== 'EEXIST') throw error }
+      }
+      if (readCheckpointRepo(taskDir) !== commonDir) throw new Error('checkpoint repository changed')
+      git(['update-ref', '--no-deref', '--create-reflog', '-m', 'crew stop checkpoint', ref, checkpoint])
+      return { checkpoint }
+    })
   } catch (error) {
     return { checkpoint: null, checkpointReason: error.code ?? error.message }
-  } finally {
-    if (temp) try { rmSync(temp, { recursive: true, force: true }) } catch { /* do not hide a published checkpoint */ }
   }
 }

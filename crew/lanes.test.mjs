@@ -38,10 +38,25 @@ test('steps counts a red fast check as a builder repeat but not an unmeasured on
   const w = world(), at = '2026-11-20T00:00:00.000Z'
   const builder = { event: 'seat-turn', stage: 'build', role: 'builder', at }
   try {
-    w.lane('fast-checks', [
+    const bounce = { event: 'lead-rulings', rulings: [{ id: 'lead-bounce', summary: 'Continue as directed' }] }
+    const stopped = { event: 'verdict', status: 'stopped', reason: 'round-bound', at }
+    const fetch = { event: 'stage-start', stage: 'fetch' }
+    const basePaths = { event: 'stage-start', stage: 'base-paths' }
+    const finishReturn = (launchedAt) => ({ event: 'finish-decision', choice: 'return', launchedAt, at })
+    const rows = [
       builder, { event: 'check', check: 'fast-check', result: { status: 'red', reason: 'exit-nonzero' } },
       builder, { event: 'check', check: 'fast-check', result: { status: 'unmeasured', reason: 'timeout' } }, builder,
-    ])
+      { event: 'builder-continue', id: 'fast-checks.builder.3', progressTurns: 1 }, builder,
+      { event: 'lead-bound-refund', id: 'fast-checks.builder.4', progressTurns: 2 }, bounce, builder,
+      bounce, builder, { event: 'lead-rulings', rulings: [] }, builder,
+      stopped,
+    ]
+    // A planning return has no base-paths triage; its decision can arrive late.
+    rows.push({ event: 'stage-start', stage: 'plan' }, { event: 'seat-turn', stage: 'plan', role: 'planner', at },
+      fetch, builder, finishReturn(rows.length), builder, stopped)
+    // Fixed-plan finish passes retain triage, with or without a return row.
+    rows.push(finishReturn(rows.length), basePaths, fetch, builder, stopped, basePaths, fetch, builder)
+    w.lane('fast-checks', rows)
     const run = (flags) => {
       let out = '', err = ''
       const status = steps(['--since', at, ...flags], { root: w.root, archiveRoot: w.archiveRoot, stdout: (t) => { out += t }, stderr: (t) => { err += t } })
@@ -49,14 +64,18 @@ test('steps counts a red fast check as a builder repeat but not an unmeasured on
       return out
     }
     const { lanes, totals } = JSON.parse(run(['--json']))
-    assert.deepEqual(lanes.find((lane) => lane.lane === 'fast-checks').repeat_builders, [
-      { turn: 2, trigger: 'fast-check-red' }, { turn: 3, trigger: 'unclassified' },
-    ])
-    assert.equal(totals.repeat_builders.by_trigger['fast-check-red'], 1)
-    assert.equal(totals.repeat_builders.builder_turns, 3)
+    const triggers = ['fast-check-red', 'unclassified', 'builder-continue', 'lead-bound-refund', 'lead-bounce', 'unclassified',
+      'finish-return', 'unclassified', 'finish-triage', 'finish-triage']
+    const builderTurns = triggers.length + 1
+    assert.deepEqual(lanes.find((lane) => lane.lane === 'fast-checks').repeat_builders, triggers.map((trigger, i) => ({ turn: i + 2, trigger })))
+    assert.equal(totals.repeat_builders.builder_turns, builderTurns)
     const text = run([])
-    assert.match(text, /builder repeats: #2 fast-check-red, #3 unclassified/)
-    assert.match(text, /fast-check-red: 1 of 3/)
+    assert.ok(text.includes(`builder repeats: ${triggers.map((trigger, i) => `#${i + 2} ${trigger}`).join(', ')}`))
+    for (const trigger of new Set(triggers)) {
+      const count = triggers.filter((value) => value === trigger).length
+      assert.equal(totals.repeat_builders.by_trigger[trigger], count, trigger)
+      assert.ok(text.includes(`${trigger}: ${count} of ${builderTurns}`), trigger)
+    }
   } finally { w.done() }
 })
 

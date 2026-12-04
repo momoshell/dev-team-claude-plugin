@@ -30,11 +30,11 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { resolveAgents } from './agents.mjs'
 import { readBaseCi } from './base-ci.mjs'
-import { captureCheckpoint } from './checkpoint.mjs'
+import { captureCheckpoint, measureWorktreeTree } from './checkpoint.mjs'
 import {
   CHECK_REASONS, DIRTY_PATHS_MAX, FINISH_REVIEW_ROUNDS, MAX_CI_REPAIRS, checkRepublish, ciActions, commitChanges, openPullRequest, parseStatus, pushCiRepair, pushRepublish, rebaseBranch, runSuite, updateRepublishedBody, validFastChecks, validGenerated, validReviewPartLines, validSuiteSlots, validTimeout, waitForRequiredChecks,
 } from './checks.mjs'
-import { HEX_OID, describeError as describe, GIT_STATUS_ARGS, gitRepoState } from './lane-core.mjs'
+import { HEX_OID, describeError as describe, GIT_STATUS_ARGS, gitRepoState, parseJournalRows } from './lane-core.mjs'
 import { OnboardRefusal, readRegular, requireOnboarded, SUITE_TIMEOUT_DEFAULT_MS, validEnvironmentSignatures, validProtectedPaths, validSuiteGate } from './onboard.mjs'
 import { PROOF_TIMEOUT_DEFAULT_MS, proveTests, withBaseWorktree } from './proof.mjs'
 import { TIERS, AGENT_ROLES, markdownSection, runOverrideDefects, validateEnvelope } from './protocols.mjs'
@@ -268,6 +268,7 @@ export function seatTurnRow({ role, id, recording, turnError, parsed, started, e
   measure('stop_reason', stopReason, typeof stopReason === 'string', reason)
   measure('usage', usage, usage !== null && typeof usage === 'object' && (Object.getPrototypeOf(usage) === Object.prototype || Object.getPrototypeOf(usage) === null), turnError ? reason : recording?.usage_reason === 'usage-unavailable' ? 'usage-unavailable' : reason)
   if (row.usage === null && recording?.usage_partial) row.usage_partial = recording.usage_partial
+  if (row.agent === 'pi') measure('cost', null, false, 'not-reported')
   const seconds = (ended - started) / 1000
   measure('seconds', seconds, typeof started === 'number' && typeof ended === 'number' && Number.isFinite(seconds), 'clock-unmeasured')
   const status = parsed?.status
@@ -616,7 +617,23 @@ export async function runLoop(spec, deps = {}) {
     const [command, ...args] = configuredCommand.trim().split(/\s+/)
     return { cwd: dir, command, args, lane: spec.id, timeoutMs: spec.fastChecksTimeoutMs }
   }
-  const fastCheck = (configuredCommand) => stage(FAST_CHECK, () => callCheck(FAST_CHECK, d.run, fastCheckInput(configuredCommand, cwd), { command: true, configuredCommand }))
+  const fastMeasurements = new Map()
+  const timedOut = (command) => {
+    const result = fastMeasurements.get(command)?.result
+    return result?.status === 'unmeasured' && result.reason === 'timeout'
+  }
+  const fastCheck = async (configuredCommand) => {
+    let tree = null
+    try {
+      const measured = await (deps.measureWorktreeTree ?? measureWorktreeTree)({ lane: spec.id, cwd, taskDir: spec.taskDir })
+      if (typeof measured === 'string' && HEX_OID.test(measured)) tree = measured
+    } catch { /* An unknown tree cannot authorize skipping the check. */ }
+    const previous = fastMeasurements.get(configuredCommand)
+    if (tree !== null && previous?.tree === tree && timedOut(configuredCommand)) return previous.result
+    const result = await stage(FAST_CHECK, () => callCheck(FAST_CHECK, d.run, fastCheckInput(configuredCommand, cwd), { command: true, configuredCommand, row: { tree } }))
+    fastMeasurements.set(configuredCommand, { result, tree })
+    return result
+  }
   const baseChecks = new Map()
   const checkBaseFailure = async (onto) => {
     // After publication, CI repair keeps its own failure routing; finish cannot return a published lane.
@@ -1165,6 +1182,14 @@ export async function runLoop(spec, deps = {}) {
     try { await d.mkdir(spec.taskDir, { recursive: true }) } catch (error) { return await stop('runner-threw', { mkdir: describe(error) }) }
     // The lane's own start, written once: the arms of every seat (and every retry) date the planner's return against it.
     // A finish entry appends none: the original row stays the anchor the arms date the accepted plan against.
+    if (finishEntry && spec.fastChecks?.length) {
+      try {
+        const rows = parseJournalRows(await d.readFile(join(spec.taskDir, 'journal.jsonl'), 'utf8'), () => { throw new Error('incomplete journal') })
+        for (const row of rows) {
+          if (row.event === 'check' && row.lane === spec.id && row.check === FAST_CHECK && spec.fastChecks.includes(row.command)) fastMeasurements.set(row.command, row)
+        }
+      } catch { /* No usable history; the configured commands still run. */ }
+    }
     if (!finishEntry) {
       await emit('run-start', { run_id: spec.id })
       await emit('roster', { tier, seats: rosterCells(seats), files: spec.roster?.files ?? [] })
@@ -1315,17 +1340,18 @@ export async function runLoop(spec, deps = {}) {
         ...(!issue && !ask ? ['', `Source: ${oneLine(spec.source)}`] : []),
         ...(isFinish ? ['', `The lane stopped with reason ${oneLine(fin.stop.reason)}. This report covers only this finish run.`, `${finishReviews.length} ${finishReviews.length === 1 ? 'review' : 'reviews'} in this finish run; final verdict: ${oneLine(finishReviews.at(-1)?.verdict) || 'unmeasured'}.`] : []),
         '', '## Verification',
+        ...[...fastMeasurements.keys()].filter(timedOut).map((command) => `- Fast check: unmeasured (timeout), ${oneLine(command)}`),
         ...(republish ? [
           `- Re-published commit ${head} on base ${currentBase}.`,
           ...(recheckSkip?.reason === 'clean-disjoint' ? [`- Carried the review from ${recheckSkip.reviewed} on ${recheckSkip.oldBase}: the clean rebase shared no path with the base changes.`]
             : [`- ${reviewScope ? 'Scoped review' : 'Review'} on ${head}: pass (${tier === 'judge' ? 'reviewer and tech-lead' : 'reviewer'}).`]),
-          ...(spec.fastChecks ?? []).map((command) => `- Fast check on the build for ${head}: green; ${oneLine(command)}.`),
+          ...(spec.fastChecks ?? []).filter((command) => !timedOut(command)).map((command) => `- Fast check on the build for ${head}: green; ${oneLine(command)}.`),
           ...(ciGate ? [ci ? `- Required PR checks on ${head}: green.` : `- Required PR checks on ${head}: awaiting confirmation.`] : []),
         ] : recheckSkip?.reason === 'lockfile-only' ? [
           `${ciGate
             ? `- The clean rebase from ${recheckSkip.reviewed} on old base ${recheckSkip.oldBase} to ${recheckSkip.rebased} on new base ${recheckSkip.onto} shared only these lock files`
             : `- The suite ran on pre-rebase commit ${recheckSkip.reviewed} on old base ${recheckSkip.oldBase}. It was not repeated on rebased commit ${recheckSkip.rebased} on new base ${recheckSkip.onto} because the clean rebase shared only these lock files`}: ${recheckSkip.shared.map((path) => JSON.stringify(path)).join(', ')}.`,
-          ...spec.fastChecks.map((command) => `- Fast check on rebased commit ${recheckSkip.rebased}: green; ${oneLine(command)}.`),
+          ...spec.fastChecks.filter((command) => !timedOut(command)).map((command) => `- Fast check on rebased commit ${recheckSkip.rebased}: green; ${oneLine(command)}.`),
           `- Scoped review on rebased commit ${recheckSkip.rebased}: pass (${tier === 'judge' ? 'reviewer and tech-lead' : 'reviewer'}).`,
         ] : recheckSkip ? [`- ${ciGate ? 'Reviews' : 'The suite and reviews'} checked pre-rebase commit ${recheckSkip.reviewed} on old base ${recheckSkip.oldBase}. They were not repeated on rebased commit ${recheckSkip.rebased} on new base ${recheckSkip.onto} because the rebase was clean and shared no path.`] : []),
         ...(proved.length ? [...proved.map(({ file, title, base }) => `- ${oneLine(file)}: ${oneLine(title)} ${base?.reason === 'base-package-absent' ? 'had its package absent on the old source (base-package-absent)' : base?.reason === 'base-test-absent' ? 'had its test file absent on the old source (base-test-absent)' : 'was red on the old source'}, green on ${lastProved.has(`${file}\0${title}`) ? proofTarget : 'an earlier build turn; the last build turn did not name it.'}`), ...(!fixedPlan && tier === 'mechanical' ? ['Review: none, mechanical lane, not reviewed.'] : [])]

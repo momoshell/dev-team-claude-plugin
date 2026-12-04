@@ -49,8 +49,9 @@
 // record and the journal row are this repo's own.
 
 import { spawn as nodeSpawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { StringDecoder } from 'node:string_decoder'
-import { appendFileSync, existsSync as nodeExists, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync as nodeExists, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 // adapter-pi is this checkout's own module and itself imports only `node:url`,
@@ -150,33 +151,18 @@ export const AGENT_NAME_CAP_BYTES = 128
 // leaves execute pending forever (evidence/spawn-timeout.out).
 export const CHILD_TIMEOUT_MS = 10 * 60 * 1000
 
-// The cumulative per-RUN spawn budget. NOT a concurrency limit: children are
-// already serialised by executionMode 'sequential' below, so what is missing is
-// a bound on how many are ever CREATED, not on how many run at once. Only the
-// cumulative one bounds cost.
-//
-// 24, argued from OUR seat costs rather than copied from the neighbour's 64.
-// The legitimate side: a historical sizing assumption was 2-4 scouts per
-// sweep, and the seats that scout at all
-// (planner, tech-lead, reviewer) run at most about three rounds each, so the
-// busiest seat has roughly 4 x 3 = 12 warranted spawns in a run; 24 is that
-// with a doubling of headroom for a scout that has to be re-asked.
-// The ceiling side: a builder seat waits 2400s (crew/acp/seat.mjs) and a child
-// may run for CHILD_TIMEOUT_MS, so wall-clock alone already bounds a SLOW loop
-// at about four children. This budget exists for the FAST loop — a child that
-// fails in a second costs a full spawn each time and a 2400s wait buys
-// thousands of them, which is exactly the unbounded fan-out #696 names.
-// A STATED DEFAULT, revisable when measured again — the SUBSTRATE_GRACE_MS
-// posture (crew/acp/seat.mjs).
+// The per-seat-turn budget bounds cost even when children fail immediately.
+// The concurrency cap separately bounds how many Pi children run at once.
 export const SUBAGENT_SPAWN_BUDGET = 24
+const MAX_CONCURRENT_SCOUTS = 3
 
 // The outcome a budget refusal carries in its subagent_usage row. Distinct from
 // 'ok' and from 'refused' on purpose: a bound that is indistinguishable from a
 // subagent that ran and failed is a bound nobody can tune.
 export const SPAWN_BUDGET_OUTCOME = 'budget-refused'
 
-// The counter sits inside the task directory beside the journal.
-const SPAWN_COUNT_FILE = 'subagent-spawns.json'
+// Reservations live beside the journal, in one directory per issued turn.
+const SPAWN_SLOTS_DIR = 'subagent-spawns'
 
 // Every code this validator can return, as a closed set. The refusal text is
 // built from these and NOTHING else, which is what bounds it: a payload cannot
@@ -476,51 +462,28 @@ function boundAgentName(name: string): string {
   return new StringDecoder('utf8').write(Buffer.from(out, 'utf8').subarray(0, AGENT_NAME_CAP_BYTES))
 }
 
-// A sentinel, so the unparseable branch is one decidable line rather than a
-// control-flow trick inside a catch.
-const SPAWN_COUNT_UNPARSEABLE = Symbol('spawn-count-unparseable')
-
-// FAILS CLOSED, in every direction. An unbounded default is the bug this file
-// is fixing; reintroducing it as an error path would fix nothing. Absent is the
-// ONLY value that means zero, and absence is decided by ENOENT rather than by a
-// failed read: an existing-but-unreadable counter refuses.
-export function readSpawnCount(path: string, readFile: any): any {
-  let text
+// Exclusive creation reserves a slot across processes. Reserve before launch,
+// never refund a failed start, and fail closed when the reservation cannot be made.
+export function reserveSpawn({ taskDir, env, writeFile, budget = SUBAGENT_SPAWN_BUDGET }: any): any {
+  const turnId = env?.CREW_SCOUT_TURN_ID
+  if (!taskDir || typeof turnId !== 'string' || !turnId.trim()) {
+    return { error: 'refused: the subagent spawn budget cannot be scoped to a seat turn without CREW_TASK_DIR and CREW_SCOUT_TURN_ID' }
+  }
+  const path = spawnCountPathOf(taskDir, join(SPAWN_SLOTS_DIR, createHash('sha256').update(turnId).digest('hex')))
   try {
-    text = readFile(path, 'utf8')
+    mkdirSync(path, { recursive: true, mode: 0o700 })
+    for (let slot = 1; slot <= budget; slot += 1) {
+      try {
+        writeFile(join(path, String(slot)), '', { flag: 'wx', mode: 0o600 })
+        return { count: slot }
+      } catch (err: any) {
+        if (err?.code !== 'EEXIST') throw err
+      }
+    }
   } catch (err: any) {
-    if (err?.code === 'ENOENT') return { count: 0 }
-    return { error: `the run's spawn counter exists but could not be read (${err?.message})` }
+    return { error: `refused: the seat turn's spawn reservation could not be recorded (${err?.message}), at ${path}` }
   }
-  let parsed: any
-  try { parsed = JSON.parse(String(text)) } catch { parsed = SPAWN_COUNT_UNPARSEABLE }
-  if (parsed === SPAWN_COUNT_UNPARSEABLE) return { error: "the run's spawn counter is unparseable" }
-  const value = parsed?.spawns
-  if (!Number.isInteger(value) || value < 0) return { error: "the run's spawn counter is not a non-negative integer" }
-  return { count: value }
-}
-
-// Check-and-RESERVE, in one place: the count is incremented BEFORE the child is
-// spawned, because a child that fails in a second is exactly the loop the budget
-// bounds — counting only successes would leave the fast loop unbounded. A
-// counter that cannot be written refuses too: an uncountable spawn is an
-// unbounded spawn.
-export function reserveSpawn({ taskDir, env, readFile, writeFile, budget = SUBAGENT_SPAWN_BUDGET }: any): any {
-  const dir = String(taskDir || '')
-  if (!dir) return { error: `refused: the subagent spawn budget cannot be scoped to a run because CREW_TASK_DIR is unset; the budget of ${budget} spawns per run is enforced against the task dir` }
-  const path = spawnCountPathOf(dir, SPAWN_COUNT_FILE)
-  const read = readSpawnCount(path, readFile)
-  if (read.error) return { error: `refused: ${read.error}, at ${path}` }
-  const count = read.count
-  if (count >= budget) {
-    return { error: `refused: this run has spent its subagent spawn budget — ${count} of ${budget} cumulative spawns are already recorded for this run, and the budget does not reset per seat. The seat is fine and nothing failed; the budget is spent (SUBAGENT_SPAWN_BUDGET, counted at ${path})` }
-  }
-  try {
-    writeFile(path, `${JSON.stringify({ spawns: count + 1 })}\n`, { mode: 0o600 })
-  } catch (err: any) {
-    return { error: `refused: the run's spawn counter could not be recorded (${err?.message}), at ${path}` }
-  }
-  return { count: count + 1 }
+  return { error: `refused: this seat turn has spent its subagent spawn budget: ${budget} of ${budget} spawns are already recorded. The seat is fine and nothing failed; the budget is spent (SUBAGENT_SPAWN_BUDGET, counted at ${path})` }
 }
 
 // A bare presence key is how every other journal row discriminates itself.
@@ -559,15 +522,21 @@ export function createAgentTool(deps: any = {}) {
   const setTimer = deps.setTimeout || setTimeout
   const clearTimer = deps.clearTimeout || clearTimeout
   const killGraceMs = deps.killGraceMs ?? 2000
+  const waiting = new Set<() => void>()
+  let running = 0
+  const release = () => {
+    // Hand off the permit before a newly arriving call can take it.
+    const next = waiting.values().next().value
+    if (next) next()
+    else running -= 1
+  }
 
   return {
     name: AGENT_TOOL_NAME,
     label: 'Agent',
     description: 'Spawn a read-only scout subagent from the crew capability register and return its schema-validated findings.',
     parameters: agentParams(parseAgentAllowlist(env[AGENTS_ENV])),
-    // One child at a time — the honest reading of blocking semantics. One
-    // sequential call makes the whole batch sequential (agent-loop.js:289).
-    executionMode: 'sequential',
+    executionMode: 'parallel',
     async execute(_toolCallId: string, params: any, signal: any, _onUpdate: any, ctx: any) {
       const role = String(env.CREW_ROLE || 'unknown')
       const taskDir = String(env.CREW_TASK_DIR || '')
@@ -648,47 +617,49 @@ export function createAgentTool(deps: any = {}) {
       const binary = resolvePiBinary(deps)
       if (binary.error) return refuseEarly(`refused: ${binary.error}`)
 
-      // The SECOND, independent bound. Depth (above) says a subagent may not
-      // fan out again; this says a run may not fan out for ever. Placed last
-      // among the pre-spawn refusals so a malformed call cannot spend an
-      // allowance, and before the spawn so a fast-failing child still costs one.
-      const reserved = reserveSpawn({ taskDir, env, readFile, writeFile })
-      if (reserved.error) {
-        // Unlike every other pre-spawn refusal this one JOURNALS. A bound that
-        // hides its own operation is a bound nobody can tune (#696): the row
-        // carries an outcome distinct from a child that ran and failed, and a
-        // null model, because no child was ever chosen.
-        try {
-          if (taskDir) {
-            appendFile(journalPathOf(taskDir), `${JSON.stringify(usageRow({
-              at: now(), role, agent: agentName, spawnId, model: null, usage: null, outcome: SPAWN_BUDGET_OUTCOME,
-            }))}\n`)
+      if (signal?.aborted) return refuseEarly('refused: the call was aborted')
+      if (running < MAX_CONCURRENT_SCOUTS) running += 1
+      else {
+        const acquired = await new Promise<boolean>((resolve) => {
+          const abort = () => {
+            waiting.delete(admit)
+            resolve(false)
           }
-        } catch { /* nothing to do */ }
-        return finish({ refused: reserved.error })
+          const admit = () => {
+            waiting.delete(admit)
+            signal?.removeEventListener?.('abort', abort)
+            resolve(true)
+          }
+          waiting.add(admit)
+          signal?.addEventListener?.('abort', abort, { once: true })
+        })
+        if (!acquired) return refuseEarly('refused: the call was aborted')
       }
 
-      // pi hands the session's authoritative model, thinking level and cwd on the
-      // FIFTH argument (dist/core/extensions/types.d.ts:217, :223, :230). There is
-      // no process-wide inheritance: without this, a definition that omits `model`
-      // runs under pi's unrelated configured default, in the wrong directory.
-      const parentModel = ctx?.model?.provider && ctx?.model?.id ? `${ctx.model.provider}/${ctx.model.id}` : undefined
-      const model = def.model ?? parentModel
-      // The parent's thinking level belongs to the parent's model; it does not
-      // ride along onto a model the definition pinned itself. A definition may carry
-      // its OWN thinking level, which rides along with its own model pin; with no
-      // `thinking` key the pin still suppresses the parent's level.
-      const thinking = def.thinking ?? (def.model ? undefined : ctx?.thinkingLevel)
-
+      let model: string | undefined
       let dir: string | undefined
       let promptFile = ''
       let usage: any = null
       let piUsage: any = null
-      let outcome = 'refused'
+      let outcome: string | null = null
       let refused: string | null = null
       let findings: any = null
 
       try {
+        if (signal?.aborted) return refuseEarly('refused: the call was aborted')
+        // Validate and check cancellation before charging an allowance. Budget
+        // refusals still journal a distinct outcome and a null model (#696).
+        outcome = SPAWN_BUDGET_OUTCOME
+        const reserved = reserveSpawn({ taskDir, env, writeFile })
+        if (reserved.error) return finish({ refused: reserved.error })
+        outcome = 'refused'
+
+        // Pi hands the session's model and thinking level on the fifth argument.
+        // The parent's thinking level does not carry over to a pinned model.
+        const parentModel = ctx?.model?.provider && ctx?.model?.id ? `${ctx.model.provider}/${ctx.model.id}` : undefined
+        model = def.model ?? parentModel
+        const thinking = def.thinking ?? (def.model ? undefined : ctx?.thinkingLevel)
+
         dir = mkTempDir()
         promptFile = join(dir as string, 'agent-prompt.md')
         writeFile(promptFile, def.prompt, { mode: 0o600 })
@@ -891,12 +862,13 @@ export function createAgentTool(deps: any = {}) {
         // erase the spend record.
         try { if (dir) removeDir(dir) } catch { /* nothing to do */ }
         try {
-          if (taskDir) {
+          if (taskDir && outcome) {
             appendFile(journalPathOf(taskDir), `${JSON.stringify(usageRow({
-              at: now(), role, agent: agentName, spawnId, model, usage, outcome: findings ? 'ok' : 'refused',
+              at: now(), role, agent: agentName, spawnId, model, usage, outcome,
             }))}\n`)
           }
         } catch { /* nothing to do */ }
+        release()
       }
 
       // The nested LLM call happened whether or not it produced findings, so

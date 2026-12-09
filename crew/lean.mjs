@@ -228,6 +228,8 @@ export async function runLean(spec, deps = {}) {
     const baseStem = request.repair ? `${id}.repair` : id
     const previous = prompts.get(baseStem)
     let prompt = request.rerun && previous ? previous.prompt : request.repair ? repairPromptFor({ request, spec }) : promptFor({ request, spec, source, charters, body: definition.body, section: sectionText })
+    // Claude seats get no warning near the deadline, so state it up front; a rerun's prompt already carries it.
+    if (definition.agent === 'claude' && !(request.rerun && previous)) prompt += `\n## Wait limit\nThis turn has a ${definition.wait_s ?? 2400}-second wait limit. Write your return before it; a turn with no return by then is cancelled.\n`
     if (request.rerun?.reason === 'acp-seat-deadline') {
       const waitS = previous?.wait_s ?? definition.wait_s ?? 2400
       prompt += `\n## Wait limit restart\nThe previous attempt was cut after ${waitS} seconds without a return. Its partial changes remain in the worktree. A long-running command may have been killed. You must return before the ${waitS}-second wait limit.\n`

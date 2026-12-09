@@ -1153,6 +1153,18 @@ const TAP_OUT = ['not ok 1 - exhibit census remains current', '  ---', "  locati
 const redOut = (stdout) => ({ ...redRun(1), stdout })
 const builderTurns = (f) => f.requests.filter((r) => r.role === 'builder')
 
+// MUTATION: drop the omitted count from suite-repair feedback.
+test('suite-repair feedback counts the failing tests past the list bound', async () => {
+  const many = sequenced([redOut(Array.from({ length: 45 }, (_, i) => `not ok ${i + 1} - failure ${i + 1}`).join('\n')), green()])
+  await many.go()
+  const feedback = builderTurns(many)[1].feedback.find((item) => item.id === 'suite-repair')
+  assert.equal(feedback.failingTests.length, 40)
+  assert.equal(feedback.failingTestsOmitted, 5)
+  const few = sequenced([redOut('not ok 1 - only failure'), green()])
+  await few.go()
+  assert.ok(!Object.hasOwn(builderTurns(few)[1].feedback.find((item) => item.id === 'suite-repair'), 'failingTestsOmitted'))
+})
+
 test('a red suite tail keeps the failing line past the tail bound', async () => {
   for (const line of ['FAIL [ 0.123s] crate::module test_name', 'test path::name ... FAILED', ' FAIL  src/widget.test.ts > widget > renders', '  × handles input 12ms', '✖ node failure (2ms)', 'not ok 1 - tap failure']) {
     const f = sequenced([redOut(`${line}\n${'trailing output\n'.repeat(200)}`), green()])

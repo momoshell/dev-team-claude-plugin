@@ -225,7 +225,7 @@ function suiteFailures(results, listMax = SUITE_LIST_MAX) {
     const remaining = SUITE_TAIL_MAX - (prefix ? prefix.length + 1 : 0)
     tails.push(prefix ? `${prefix}\n${remaining ? out.slice(-remaining) : ''}` : out.slice(-SUITE_TAIL_MAX))
   }
-  return { tests: [...tests].slice(0, listMax), files: [...files].slice(0, listMax), tail: tails.filter((t) => t !== '') }
+  return { tests: [...tests].slice(0, listMax), files: [...files].slice(0, listMax), testsOmitted: Math.max(0, tests.size - listMax), filesOmitted: Math.max(0, files.size - listMax), tail: tails.filter((t) => t !== '') }
 }
 
 function promptObservation(observation) {
@@ -245,8 +245,8 @@ function promptObservation(observation) {
   if (!changed) return observation
   const fields = Object.fromEntries(entries)
   if (!clip) return fields
-  const { tests, files, tail } = suiteFailures([observation])
-  return { ...fields, failingTests: tests, failingFiles: files, outputTail: tail }
+  const { tests, files, testsOmitted, filesOmitted, tail } = suiteFailures([observation])
+  return { ...fields, outputClipped: `stdout and stderr were over ${SUITE_TAIL_MAX} characters and are replaced by the failure lists and output tail`, failingTests: tests, failingFiles: files, ...(testsOmitted ? { failingTestsOmitted: testsOmitted } : {}), ...(filesOmitted ? { failingFilesOmitted: filesOmitted } : {}), outputTail: tail }
 }
 
 // `git status --porcelain=v1 -z`: `XY path` records, a rename or copy (in either column) followed by its
@@ -1516,8 +1516,8 @@ export async function runLoop(spec, deps = {}) {
             }
             const baseFailure = await checkBaseFailure(currentBase)
             if (baseFailure) return stop('base-red', baseFailure)
-            const { tests: failingTests, files: failingFiles, tail: outputTail } = suiteFailures([check])
-            const diagnostics = { command: configuredCommand, failingTests, failingFiles, ...(outputTail.length ? { outputTail } : {}) }
+            const { tests: failingTests, files: failingFiles, testsOmitted, filesOmitted, tail: outputTail } = suiteFailures([check])
+            const diagnostics = { command: configuredCommand, failingTests, failingFiles, ...(testsOmitted ? { failingTestsOmitted: testsOmitted } : {}), ...(filesOmitted ? { failingFilesOmitted: filesOmitted } : {}), ...(outputTail.length ? { outputTail } : {}) }
             const failure = { role: 'builder', failure: FAST_CHECK, ...diagnostics }
             if (repeatsFailure(failure)) return stop('no-progress', failure)
             feedback = [{ id: FAST_CHECK, severity: 'must-fix', summary: `Fast check failed: ${oneLine(configuredCommand)}.`, checkout: cwd, ...diagnostics }, ...feedback]
@@ -1697,7 +1697,7 @@ export async function runLoop(spec, deps = {}) {
             }
             if (suite?.status === 'red') {
               const failures = suiteFailures([suite])
-              feedback.push({ id: 'suite-repair', severity: 'must-fix', summary: `The project suite is red after your change: ${suiteCommand}. Fix the failing tests.`, checkout: cwd, failingTests: failures.tests, failingFiles: failures.files, ...(failures.tail.length ? { outputTail: failures.tail } : {}) })
+              feedback.push({ id: 'suite-repair', severity: 'must-fix', summary: `The project suite is red after your change: ${suiteCommand}. Fix the failing tests.`, checkout: cwd, failingTests: failures.tests, failingFiles: failures.files, ...(failures.testsOmitted ? { failingTestsOmitted: failures.testsOmitted } : {}), ...(failures.filesOmitted ? { failingFilesOmitted: failures.filesOmitted } : {}), ...(failures.tail.length ? { outputTail: failures.tail } : {}) })
               repairing = true
             }
             feedback = withGuidance(feedback)

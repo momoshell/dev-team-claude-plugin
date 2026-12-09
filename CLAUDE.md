@@ -27,27 +27,26 @@ npm run viz:serve     # local visualizer, reads .env.local
 crew lanes            # lane state, from the lane journals
 ```
 
-`npm test` is the project suite in `lane` mode. `npm run viz:build` is a RELEASE-TIME check the
-operator runs on main before tagging; it is never a lane's done-means. Before tagging, also run the prose-drift audit on main: read every skill, charter and doc against the code. This is a release-time check, never a lane's done-means.
+`npm test` is the project suite in `lane` mode. `npm run viz:build` and the prose-drift
+audit (read every skill, charter and doc against the code) are release-time checks the
+operator runs on main before tagging; neither is ever a lane's done-means.
 
 ## Rules that are easy to get wrong
 
 **Run this repo's own scripts from the local checkout, never from
 `$CLAUDE_PLUGIN_ROOT`.** The installed plugin cache is version-pinned and can
-sit dozens of versions behind `main`. This is not hypothetical: a stale cache
-once reproduced a false positive that HEAD had already fixed, 31 versions of
-skew. Prefer `node bin/crew.mjs <verb>` from the repo root, and treat any
+sit dozens of versions behind `main`. Prefer `node bin/crew.mjs <verb>` from the repo root, and treat any
 finding from a cache-path invocation as unverified until cross-checked against
 HEAD. (`docs/conventions.md`, entry 2026-08-08.)
 
 **`.claude-plugin/plugin.json` and `.claude-plugin/marketplace.json` must always
 agree.** `test/version-agreement.test.mjs` enforces it. Bump both or neither.
-Do **not** bump on a feature commit — bump on release. Earlier history bumped
-per-commit, and it was missed five times in two days (#137).
+Do **not** bump on a feature commit — bump on release; per-commit bumps were
+easy to miss.
 
 **Grep `docs/adr/README.md` before minting an ADR number.** A number is burned
 once *proposed*, and the register lists proposed and abandoned numbers for
-exactly that reason. Two decisions have collided here before. ADR numbers are
+exactly that reason. ADR numbers are
 cited from shipped code as the authority for invariants, so a citation that
 resolves to nothing is a real defect.
 
@@ -104,7 +103,7 @@ writing the brief and starting the lane; `/dispatch` names it.
 | Lane recovery and closeout | `skills/crew-recovery/` |
 | Worktrees, PRs, orphans | `skills/devops/` |
 | Test authoring | `skills/qa-test-writing/` |
-| The review *procedure* layer | `.agents/skills/review-procedure/` |
+| The review *procedure* layer | `skills/review-procedure/` |
 
 `docs/conventions.md` holds only binding entries. Earlier-runtime history is in
 `docs/archive/conventions-earlier-runtimes.md`. Read the conventions header

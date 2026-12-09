@@ -15,6 +15,7 @@ import { runEndCommand } from './run-end-command.mjs'
 import { withRunOverride } from './agents.mjs'
 import { AGENT_ROLES, parseAgent } from './protocols.mjs'
 import { loadMap, resolveSeatSkills } from '../hooks/skill-gate.mjs'
+import { loadGuidelines } from '../skills/review-procedure/scripts/load-guidelines.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const CHARTER_LINK = /\]\((\.\.?\/[^)\s]+\.md)\)/g
@@ -156,7 +157,8 @@ function promptFor({ request, spec, source, charters, body, section }) {
     ...((role === 'reviewer' && (spec.shape !== 'finish' || spec.finish?.planning || republish) || role === 'tech-lead' && republish) && !request.deltaReview && !request.reserveReview && !request.recheckReview ? ['', '## Full review', reviewAssignment ? 'No earlier reviewed tree is given: any defect in your assignment may be a must-fix. Still carry or close each earlier must-fix in Feedback.' : 'No earlier reviewed tree is given: review the whole diff. The round-2 must-fix limit does not apply; any defect in the diff may be a must-fix. Still carry or close each earlier must-fix.'] : []),
     ...(request.recheckReview ? ['', '## Recheck review', `Compare git diff ${request.recheckReview.oldBase ?? `${request.recheckReview.reviewed}^`} ${request.recheckReview.reviewed} with git diff ${request.recheckReview.onto} ${request.recheckReview.rebased} to inspect lane code the rebase or the conflict turn altered. Use git diff ${request.recheckReview.oldBase ?? `${request.recheckReview.reviewed}^`} ${request.recheckReview.onto} to inspect the base's new commits. A must-fix is an earlier finding still unresolved, a defect in lane code the rebase or the conflict turn altered, or a defect where the base's new commits meet the lane's change. A new problem elsewhere in the already-reviewed diff is a should-fix.`] : []),
     ...(request.deltaReview ? ['', '## Delta review', `A must-fix must be an earlier finding still unresolved or a defect in code changed since tree ${request.deltaReview.baseTree}. Use git diff ${request.deltaReview.baseTree} to inspect the delta. Raise a new problem elsewhere as a should-fix.`] : []),
-    ...(['reviewer', 'tech-lead'].includes(role) ? ['', '## Builder report', `Tests: ${JSON.stringify(request.builderReport?.tests ?? [])}`, `Notes: ${JSON.stringify(request.builderReport?.notes ?? null)}`, '', '## Changed paths', ...request.changedPaths.map((path) => `- ${JSON.stringify(path)}`)] : []),
+    ...(['reviewer', 'tech-lead'].includes(role) ? ['', '## Builder report', `Tests: ${JSON.stringify(request.builderReport?.tests ?? [])}`, `Notes: ${JSON.stringify(request.builderReport?.notes ?? null)}`, '', '## Changed paths', ...request.changedPaths.map((path) => `- ${JSON.stringify(path)}`),
+      '', '## Do-not-flag list', 'Apply this list before writing findings.', '', loadGuidelines(spec.cwd).text.trimEnd()] : []),
     ...(section ? ['', section] : []),
     ...(request.reserveReview ? ['', '## Reserve re-review', `Review only the fix since tree ${request.reserveReview.baseTree} against the prior findings below, including regressions introduced by that fix. Use git diff ${request.reserveReview.baseTree} to inspect the fix. Do not raise unrelated defects in the earlier diff. This is the final review: pass or stop.`] : []),
     '',
@@ -226,6 +228,8 @@ export async function runLean(spec, deps = {}) {
     const baseStem = request.repair ? `${id}.repair` : id
     const previous = prompts.get(baseStem)
     let prompt = request.rerun && previous ? previous.prompt : request.repair ? repairPromptFor({ request, spec }) : promptFor({ request, spec, source, charters, body: definition.body, section: sectionText })
+    // Claude seats get no warning near the deadline, so state it up front; a rerun's prompt already carries it.
+    if (definition.agent === 'claude' && !(request.rerun && previous)) prompt += `\n## Wait limit\nThis turn has a ${definition.wait_s ?? 2400}-second wait limit. Write your return before it; a turn with no return by then is cancelled.\n`
     if (request.rerun?.reason === 'acp-seat-deadline') {
       const waitS = previous?.wait_s ?? definition.wait_s ?? 2400
       prompt += `\n## Wait limit restart\nThe previous attempt was cut after ${waitS} seconds without a return. Its partial changes remain in the worktree. A long-running command may have been killed. You must return before the ${waitS}-second wait limit.\n`

@@ -1156,6 +1156,46 @@ test("a builder prompt's P2 example names tests only when the lane requires them
   }
 })
 
+// MUTATION: show the wait limit to pi seats too, or drop it from Claude seats.
+test('Claude seat prompts state their wait limit; pi seat prompts do not', async () => {
+  const f = leanFixture({ tier: 'judge' })
+  assert.equal((await f.go()).status, 'done')
+  for (const request of f.requests) {
+    const shown = request.prompt.split('\n## Wait limit\n').length - 1
+    assert.equal(shown, request.definition.agent === 'claude' ? 1 : 0, `${request.definition.role} ${request.definition.agent}`)
+    if (shown) assert.match(request.prompt, /This turn has a \d+-second wait limit\./)
+  }
+  assert.ok(f.requests.some((r) => r.definition.agent === 'claude') && f.requests.some((r) => r.definition.agent !== 'claude'))
+
+  let attempts = 0
+  const rerun = leanFixture({ acp: async () => {
+    if (attempts++ > 0) throw new Error('stop after the rerun prompt')
+    throw Object.assign(new Error('acp-seat-deadline'), { reason: 'acp-seat-deadline' })
+  } })
+  await rerun.go()
+  const [first, second] = rerun.requests
+  assert.equal(second.prompt.split('\n## Wait limit\n').length - 1, 1)
+  assert.ok(second.prompt.startsWith(first.prompt) && second.prompt.includes('\n## Wait limit restart\n'))
+})
+
+// MUTATION: drop the do-not-flag section from review prompts, or give it to the builder.
+test('review turns carry the do-not-flag list: the bundled one, or the repository override', async () => {
+  const bundled = readFileSync(new URL('../skills/review-procedure/references/do-not-flag.md', import.meta.url), 'utf8').trimEnd()
+  const f = leanFixture({ tier: 'judge' })
+  assert.equal((await f.go()).status, 'done')
+  for (const role of ['reviewer', 'tech-lead']) {
+    const prompt = f.requests.find((r) => r.definition.role === role).prompt
+    assert.ok(prompt.includes(`## Do-not-flag list\nApply this list before writing findings.\n\n${bundled}\n`), role)
+  }
+  assert.ok(!f.requests.find((r) => r.definition.role === 'builder').prompt.includes('## Do-not-flag list'))
+  const o = leanFixture({ tier: 'build' })
+  mkdirSync(join(o.spec.cwd, 'crew/guidelines'), { recursive: true })
+  writeFileSync(join(o.spec.cwd, 'package.json'), '{}')
+  writeFileSync(join(o.spec.cwd, 'crew/guidelines/review-do-not-flag.md'), 'repo list\n')
+  assert.equal((await o.go()).status, 'done')
+  assert.match(o.requests.find((r) => r.definition.role === 'reviewer').prompt, /## Do-not-flag list\nApply this list before writing findings.\n\nrepo list\n/)
+})
+
 test('a judge tech-lead turn gets the reviewer map grants by scope, the builder report, the changed paths and a valid P2 tech-lead example', async () => {
   const f = leanFixture({ tier: 'judge', scope: ['crew/lean.mjs', 'elsewhere/a.spec.ts'] })
   assert.equal((await f.go()).status, 'done')

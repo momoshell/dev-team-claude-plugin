@@ -5,7 +5,7 @@ argument-hint: <pull request number> | --local [--base <ref>]
 
 Use `/review 123` to review a pull request, or `/review --local` to review the current branch against its base.
 
-Load the `pr-review` skill (`skills/pr-review/SKILL.md`) and follow the review procedure in `.agents/skills/review-procedure/SKILL.md` for the review named by $ARGUMENTS. This command only names the procedure and passes the argument through.
+Load this plugin's `pr-review` skill and `review-procedure` skill, and follow the review procedure for the review named by $ARGUMENTS. This command only names the procedure and passes the argument through.
 
 What is under review:
 - A pull request: `gh pr diff <number>`, with every file read at the PR head (`gh pr view <number> --json headRefOid,baseRefOid`, then `git fetch origin pull/<number>/head <base>`, which also works for a fork, and `git show <head>:<path>`; a file the PR deletes is read at its base, `git show <base>:<path>`), never from the local checkout.

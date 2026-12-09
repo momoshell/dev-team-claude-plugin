@@ -10,9 +10,9 @@ description: >-
 
 This skill is **measured, not asserted**: every ordering rule cites its exhibit
 from the b152 register, and rules without an exhibit are listed as such in
-`references/evidence.md`. The plugin skill is the knowledge layer; the existing
-`.agents/skills/review-procedure` skill is the procedure layer and remains the
-place that runs the review flow.
+`references/evidence.md`. This skill is the knowledge layer; the
+`review-procedure` skill is the `/review` procedure. Lane seats get the
+do-not-flag list in their prompt.
 
 ## Routing
 
@@ -48,8 +48,8 @@ place that runs the review flow.
   `validateEnvelope` in `crew/protocols.mjs`; `crew/agents/reviewer.md` states
   them for the seat. `confidence` appears only in the scout shape.
 
-- The do-not-flag guidelines are repo data loaded by the procedure layer, and a
-  review is in exactly one of two states: the guidelines loaded, or they did not
+- The do-not-flag guidelines are repo data, in the lane prompt's `## Do-not-flag list`
+  or loaded by the `/review` procedure, and a review is in exactly one of two states: the guidelines loaded, or they did not
   and the list is a stated **empty list** — a blind spot to declare, never a
   clear, and never a claim that the repository under review is defective.
 

@@ -23,7 +23,7 @@ For any `decision: escalate`, including on a finish pass or planning resume:
 
 1. Finish the reading you can do for this consult without the operator's answers. Put every open operator decision in one `details.question` string. Number the questions if there is more than one.
 2. Ask a yes-or-no question for each decision. Name your proposal, the alternative, and the file or issue text that makes the decision necessary.
-3. If a later decision depends on an earlier answer, say which answer it depends on and ask the later question assuming the operator accepts your earlier proposal.
+3. Include every follow-up question that would arise from either answer in the same escalation. Label each with the answer it depends on: “If yes to Q1, …?” or “If no to Q1, …?” Skip branches with no decision.
 
 Keep the production change the source ask names in the plan. If the `Project base gaps` section below sets `build`, keep missing production mechanisms the gate needs, including missing time-bound paths, in the lane. Record each decision and why the lane needs it in the plan. List gaps that are separate features under `## Follow-ups` for the operator to file; do not file them or block the lane on them. Still escalate if filling a gap would change decided semantics or caller-visible behaviour, or needs something only the operator has. Bounce plan changes to the planner when the consult can route them there. On a finish pass with no planner target, record those decisions and follow-ups in the supplied task-dir plan yourself and direct any in-lane work to the builder within the consult's targets.
 

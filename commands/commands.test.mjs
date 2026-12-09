@@ -15,7 +15,7 @@ const DISPATCHES_TO = {
   'close-out.md': ['crew-recovery'],
   'status.md': ['devops', 'crew-recovery'],
   'onboard.md': ['crew-onboard'],
-  'review.md': ['pr-review'],
+  'review.md': ['pr-review', 'review-procedure'],
 }
 
 function parts(name) {

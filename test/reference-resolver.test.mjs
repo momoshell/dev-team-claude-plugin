@@ -51,7 +51,9 @@ const scan = (documents, sources) => {
       const first = path.split('/')[0]
       // Bare filenames can also be relative links, task artifacts or external sources.
       if (!path.includes('/') && !/^[\w.-]+\.(?:md|mjs|js|ts|json)$/.test(path)) continue
-      if (path === 'plan.md' && file === 'crew/agents/planner.md') continue
+      if (path === 'plan.md' && ['crew/agents/planner.md', 'skills/review-procedure/references/do-not-flag.md'].includes(file)) continue
+      // The override path lives in the repository under review, not in this one.
+      if (path === 'crew/guidelines/review-do-not-flag.md' && file.startsWith('skills/review-procedure/')) continue
       if (path === 'vercel-web-interface-guidelines.md' && /\/references\/sources\.md$/.test(file)) continue
       // Runtime envelopes, teaching examples and a retired script are not repo paths.
       if ((file === 'skills/qa-test-writing/references/dev-team-evidence.md' && ['builder-2.json', 'reviewer-1.json'].includes(path)) ||

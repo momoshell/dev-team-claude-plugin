@@ -70,7 +70,7 @@ an already-modified line. Two classes are never subject to the bar:
   grades vacuity should-fix by default, even when the proof lands in a test file
   the change did not touch;
 - **an out-of-context repair** the plan or an ADR has not deferred
-  (`crew/guidelines/review-do-not-flag.md`) — it stays visible.
+  (`skills/review-procedure/references/do-not-flag.md`) — it stays visible.
 
 A `must-fix` is never dropped or demoted on fix cost. Whether closing it is
 worth the machinery is the lead's call, on the full evidence; demoting it here

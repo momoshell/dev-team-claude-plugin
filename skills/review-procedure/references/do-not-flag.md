@@ -1,9 +1,9 @@
 # Reviewer guidelines — do not flag
 
-Repo-owned judgment data for the `/review` command's procedure only:
-`commands/review.md` follows `.agents/skills/review-procedure/SKILL.md`, which
-loads this file. No lane seat receives it; a lane reviewer works from
-`crew/agents/reviewer.md`, which does not name it.
+Judgment data for reviews. The `review-procedure` skill loads it in a `/review`
+session, and `crew/lean.mjs` puts it in every lane reviewer and tech-lead
+prompt. A repository can replace this list with its own copy at
+`crew/guidelines/review-do-not-flag.md`.
 
 ## Do not flag
 

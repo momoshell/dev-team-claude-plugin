@@ -104,7 +104,7 @@ writing the brief and starting the lane; `/dispatch` names it.
 | Lane recovery and closeout | `skills/crew-recovery/` |
 | Worktrees, PRs, orphans | `skills/devops/` |
 | Test authoring | `skills/qa-test-writing/` |
-| The review *procedure* layer | `.agents/skills/review-procedure/` |
+| The review *procedure* layer | `skills/review-procedure/` |
 
 `docs/conventions.md` holds only binding entries. Earlier-runtime history is in
 `docs/archive/conventions-earlier-runtimes.md`. Read the conventions header

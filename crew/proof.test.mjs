@@ -241,8 +241,9 @@ test('a report with zero test cases is title-unmatched on both sides with neares
     // An exit-0 base built: a named path or an absent test file does not outrank its unreadable report.
     [malformed, 0, undefined, '', null, { state: null, reason: 'base-report-malformed', reportBytes: Buffer.byteLength(malformed), reportHead }, { say: 'error in test.xml' }],
     [malformed, 0, undefined, '', null, { state: null, reason: 'base-report-malformed', reportBytes: Buffer.byteLength(malformed), reportHead }, { entry: { newTestFile: true } }],
+    [malformed, 0, undefined, '', null, { state: null, reason: 'base-report-malformed', reportBytes: Buffer.byteLength(malformed), reportHead }, { entry: { manifest: 'pkg.json' }, buildOnly: 'pkg.json' }],
   ]
-  for (const [xml, exit, list, script, nearest, base, { say, entry } = {}] of cases) {
+  for (const [xml, exit, list, script, nearest, base, { say, entry, buildOnly } = {}] of cases) {
     const cwd = scratchDir('proof-zero-cases-')
     git(cwd, 'init', '-q'); mkdirSync(join(cwd, '.crew'))
     writeFileSync(join(cwd, '.crew/project.json'), JSON.stringify({ proof: [{ match: '*.xml', run: 'node run.mjs {report}', list, ...entry }] }))
@@ -250,6 +251,7 @@ test('a report with zero test cases is title-unmatched on both sides with neares
     writeFileSync(join(cwd, 'list.mjs'), script)
     git(cwd, 'add', '.'); git(cwd, '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-qm', 'base')
     writeFileSync(join(cwd, 'test.xml'), '')
+    if (buildOnly) writeFileSync(join(cwd, buildOnly), '{}')
     const result = await proveTests({ cwd, tests: [{ file: 'test.xml', title: 'works' }] })
     for (const side of ['base', 'build']) {
       const expected = nearest === null ? { state: null, reason: side === 'base' ? 'base-build-unmeasured' : 'no-report' } : { state: null, reason: 'title-unmatched', nearest }

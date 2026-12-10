@@ -293,7 +293,16 @@ test('a failed base run that names a copied test path is base-test-uncompilable 
   writeFileSync(join(cwd, 'build.mjs'), "import { join } from 'node:path'; console.error('error: cannot find function in ' + join(process.cwd(), 'tests/new.xml')); process.exit(1)\n")
   git(cwd, 'add', '.'); git(cwd, '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-qm', 'base')
   writeFileSync(join(cwd, 'build.mjs'), "import { copyFileSync } from 'node:fs'; copyFileSync(process.argv[2], process.argv[3])\n")
-  for (const name of ['new', 'old']) writeFileSync(join(cwd, `tests/${name}.xml`), '<testsuite><testcase name="works"/></testsuite>')
+  for (const name of ['new', 'old', 'third']) writeFileSync(join(cwd, `tests/${name}.xml`), '<testsuite><testcase name="works"/></testsuite>')
+  writeFileSync(join(cwd, 'tests/helper.txt'), 'support\n')
+  // The third row's own file is never named; its support path is named, and only on stdout.
+  const named = await proveTests({ cwd, tests: [{ file: 'tests/new.xml', title: 'works' }, { file: 'tests/old.xml', title: 'works' }, { file: 'tests/third.xml', title: 'works', support: ['tests/helper.txt'] }] }, {
+    runSuite: async (spec) => {
+      const run = await runSuite(spec)
+      return spec.cwd === cwd || run.status !== 'red' ? run : { ...run, stdout: `${run.stdout}note: required by tests/helper.txt\n` }
+    },
+  })
+  assert.deepEqual(named.rows.map((row) => row.base), [{ state: null, reason: 'base-test-uncompilable' }, { state: null, reason: 'base-does-not-build' }, { state: null, reason: 'base-test-uncompilable' }])
   const result = await proveTests({ cwd, tests: [{ file: 'tests/new.xml', title: 'works' }, { file: 'tests/old.xml', title: 'works' }] })
   assert.deepEqual(result.rows.map((row) => row.base), [{ state: null, reason: 'base-test-uncompilable' }, { state: null, reason: 'base-does-not-build' }])
   for (const row of result.rows) { assert.equal(row.build.state, 'green'); assert.equal(row.proven, false); assert.equal(row.reason, 'proof-not-red-on-base') }

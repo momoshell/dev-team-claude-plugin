@@ -7,10 +7,10 @@ worktree and a journal, then plays five seats over ACP: a **planner** explores
 the code and writes the plan, a **builder** edits the repo, a **reviewer** gives
 a verdict, a **lead** answers escalations with one closed decision, and a
 **tech-lead** gives judge lanes a second review. Code only checks the result: each named test normally is red on the
-old source and green on the build. Configured green-only exceptions are
-`base-package-absent` (a new package's manifest is absent on the old source) and
-`base-test-absent` (a test file is absent there with `newTestFile: true`); see
-[crew/README.md](crew/README.md) for their proof conditions. By default the
+old source and green on the build. Both exceptions require a passing build
+report and no old-source report: `base-package-absent` (a new package's manifest
+is absent on the old source) and `base-test-absent` (a test file is absent there
+with `newTestFile: true`). See [crew/README.md](crew/README.md). By default the
 project suite must pass in the lane before publication. With `suiteGate: ci`,
 the loop skips that suite and waits for the PR's required checks after it
 opens the PR (ADR-054). A stopped finishable lane, including an escalated

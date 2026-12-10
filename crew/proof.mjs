@@ -1,5 +1,5 @@
 // Red on the old source and green on the build shows that a test depends on the change.
-// A new package or opted-in new test file can instead prove on green alone; neither is a kill proof.
+// If the old source writes no report, a new package or opted-in new test file can prove on green alone; neither is a kill proof.
 import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, extname, join, matchesGlob, relative, sep } from 'node:path'
@@ -294,8 +294,8 @@ export async function proveTests(input = {}, deps = {}) {
           }
           const candidates = events?.length ? events.flatMap((e) => e.classname ? [e.name, `${e.classname}.${e.name}`, `${e.classname}::${e.name}`] : [e.name]) : (listing?.status === 'green' ? listing.stdout.split('\n').map((line) => line.trim()).filter(Boolean) : [])
           row[side] = hits?.length ? testState(hits) : events || (xml === undefined && (run.status === 'green' || (run.status === 'red' && listing?.status === 'green'))) ? { state: null, reason: 'title-unmatched', nearest: nearestTitle(candidates, row.title) } : { state: null, reason: side === 'base' ? 'base-does-not-build' : 'no-report' }
-          if (side === 'base' && row.base.reason === 'base-does-not-build' && entry.manifest && await packageAbsent(cwd, base, row.file, entry.manifest, timeoutMs, runCommand)) row.base.reason = 'base-package-absent'
-          if (side === 'base' && row.base.reason === 'base-does-not-build' && entry.newTestFile === true && await commitAbsent(cwd, base, row.file, timeoutMs, runCommand)) row.base.reason = 'base-test-absent'
+          if (side === 'base' && xml === undefined && row.base.reason === 'base-does-not-build' && entry.manifest && await packageAbsent(cwd, base, row.file, entry.manifest, timeoutMs, runCommand)) row.base.reason = 'base-package-absent'
+          if (side === 'base' && xml === undefined && row.base.reason === 'base-does-not-build' && entry.newTestFile === true && await commitAbsent(cwd, base, row.file, timeoutMs, runCommand)) row.base.reason = 'base-test-absent'
           if (side === 'base' && row.base.reason === 'base-does-not-build') {
             const output = [run.stdout, run.stderr]
             const names = (path) => output.some((stream) => typeof stream === 'string' && stream.includes(path))

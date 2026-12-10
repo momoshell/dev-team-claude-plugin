@@ -1178,7 +1178,8 @@ export async function runLoop(spec, deps = {}) {
     // Let the caller join any parallel review before journaling the stop.
     const stopped = (reason, result, detail) => ({ result, stopAfterRerun: () => stop(reason, { stage: name, result: journaled(result), ...detail }) })
     let result = await attempt()
-    if (result.status === 'red' && Number.isFinite(result.sleep_credited_s) && result.sleep_credited_s >= 30) {
+    // A base build that names no lane test can be the environment the host's sleep broke: it gets the same single re-run.
+    if ((result.status === 'red' || result.reason === 'base-build-unmeasured') && Number.isFinite(result.sleep_credited_s) && result.sleep_credited_s >= 30) {
       result = await attempt()
       if (result.status === 'red') return stopped('red-after-sleep-rerun', result)
     } else if (name === 'suite') {
@@ -1231,7 +1232,8 @@ export async function runLoop(spec, deps = {}) {
       if (!object(result) || result.status !== 'red' || result.reason !== 'proof-unproven' || !Array.isArray(result.rows)) return result
       const unproven = result.rows.filter((test) => test?.proven !== true)
       if (!unproven.length) return result
-      if (unproven.every((test) => test?.base?.reason === 'base-build-unmeasured' && test.base.state === null)) {
+      // Only a test green on the build: a builder turn can still fix a build side that is not green.
+      if (unproven.every((test) => test?.base?.reason === 'base-build-unmeasured' && test.base.state === null && test.build?.state === 'green')) {
         return { ...result, status: 'unmeasured', reason: 'base-build-unmeasured' }
       }
       if (!unproven.every((test) => test?.reason === 'timeout'
@@ -1246,6 +1248,11 @@ export async function runLoop(spec, deps = {}) {
         const baseFailure = await checkBaseFailure(onto)
         if (baseFailure) return { ...check, baseFailure }
       }
+    }
+    // A base that fails its own fast checks is base-red, which names the failing command.
+    if (result.status === 'unmeasured' && result.reason === 'base-build-unmeasured') {
+      const baseFailure = await checkBaseFailure(onto)
+      if (baseFailure) return { ...check, baseFailure }
     }
     return check
   }

@@ -3235,3 +3235,41 @@ test('a planner return whose plan_path is missing, a directory or carries a line
   assert.equal((await denied.go()).reason, 'envelope-refused')
   assert.ok(denied.requests[1].repair.defects.some((d) => d.includes('plan_path') && d.includes('denied')))
 })
+
+test('a proof whose every unproven test is base-build-unmeasured and green on the build stops without a builder turn, after a sleep re-run and the base-red check (#2706)', async () => {
+  const row = (build) => ({ file: 'lib.test.mjs', title: 'works', proven: false, reason: 'proof-not-red-on-base', base: { state: null, reason: 'base-build-unmeasured' }, build })
+  const unmeasured = (build, extra = {}) => ({ status: 'red', reason: 'proof-unproven', rows: [row(build)], stdout: '', stderr: 'extern location does not exist', ...extra })
+  const proven = { status: 'green', reason: null, rows: [{ file: 'lib.test.mjs', title: 'works', proven: true }] }
+  const builderTurnsAfterProof = (f) => f.calls.slice(f.calls.indexOf('proof') + 1).filter((call) => call === 'seat:builder')
+  for (const mode of ['stop', 'build-not-green', 'slept', 'base-red']) {
+    const green = { state: 'green' }
+    const proof = mode === 'build-not-green' ? answers(unmeasured({ state: null, reason: 'no-report' }), proven)
+      : mode === 'slept' ? answers(unmeasured(green, { sleep_credited_s: 30 }), proven)
+      : unmeasured(green)
+    const f = fakes({ proof, spec: mode === 'base-red' ? { fastChecks: ['catalogue --check'], fastChecksTimeoutMs: 5000 } : {} })
+    if (mode === 'base-red') {
+      const run = f.deps.run
+      f.deps.run = (input) => input.command === 'catalogue' && input.cwd !== f.spec.cwd ? { ...redRun(), stderr: 'base catalogue diagnostic' } : run(input)
+    }
+    const outcome = await f.go()
+    const proofs = f.rows.filter((r) => r.event === 'check' && r.check === 'proof')
+    if (mode === 'stop') {
+      assert.deepEqual(outcome, stopped('base-build-unmeasured'))
+      assert.deepEqual(builderTurnsAfterProof(f), [])
+      assert.deepEqual(f.rows.findLast((r) => r.event === 'verdict').observation.rows, [row(green)])
+    }
+    if (mode === 'build-not-green') {
+      assert.equal(outcome.status, 'done', mode)
+      assert.deepEqual(builderTurnsAfterProof(f), ['seat:builder'])
+    }
+    if (mode === 'slept') {
+      assert.equal(outcome.status, 'done', mode)
+      assert.equal(proofs.length, 2)
+      assert.deepEqual(builderTurnsAfterProof(f), [])
+    }
+    if (mode === 'base-red') {
+      assert.deepEqual(outcome, stopped('base-red'))
+      assert.equal(f.rows.findLast((r) => r.event === 'verdict').observation.command, 'catalogue --check')
+    }
+  }
+})

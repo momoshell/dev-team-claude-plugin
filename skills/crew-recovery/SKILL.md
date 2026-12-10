@@ -120,8 +120,9 @@ environment (a stale or missing build artifact, a toolchain fault), or a
 project runner that builds more than the named test's target. Read the
 proof's `outputFile` in the journal. Fix the environment or the runner. On
 an unpublished lane, then run `crew finish <lane> --return <file>`. Once the
-lane's PR is recorded, `--return` refuses with `finish-published`; fix the
-open PR by hand.
+lane's PR is recorded, `--return` refuses with `finish-published`: fix the
+PR by hand while it is open, and close the lane out once it is merged or
+closed.
 
 A `seat-unmeasured` stop means the seat failed to produce a usable turn after
 its existing single rerun. Inspect both sessions and their `seat-turn` rows

@@ -2493,21 +2493,30 @@ async function uncommittedLaneAtBase(shape, move, suiteGate = 'lane') {
 }
 
 test('pre-check moves do not spend publishing rechecks (#2403)', async () => {
-  for (const tier of ['build', 'judge', 'mechanical']) for (const mode of ['three', 'bound', 'skip-at-bound', 'proof-red', 'proof-unmeasured', 'base-red']) {
+  for (const tier of ['build', 'judge', 'mechanical']) for (const mode of ['three', 'bound', 'skip-at-bound', 'proof-red', 'proof-unmeasured', 'base-red', 'timeout-disjoint', 'timeout-lockfile']) {
     const mechanical = tier === 'mechanical', baseRed = mode === 'base-red'
-    if (mechanical && !['three', 'bound'].includes(mode)) continue
+    const timeout = mode.startsWith('timeout-'), lockfile = mode === 'timeout-lockfile', proofTimeoutMs = 5_000
+    if (mechanical && !['three', 'bound'].includes(mode) || timeout && tier !== 'build') continue
     const A = 'a'.repeat(40), moves = mode === 'three' ? 3 : 4
-    const f = fakes({ spec: { tier, ...(baseRed ? { fastChecks: ['catalogue --check'], fastChecksTimeoutMs: 5000, suiteGate: tier === 'judge' ? 'ci' : 'lane' } : {}) },
+    const f = fakes({ spec: { tier, ...(timeout ? { proofTimeoutMs } : {}),
+      ...(baseRed || lockfile ? { fastChecks: ['catalogue --check'], fastChecksTimeoutMs: 5000, suiteGate: tier === 'judge' ? 'ci' : 'lane' } : {}) },
       checkBase: { ...green(), stdout: O }, cleanHead: `${MOVED.head}\n`,
       rebase: answers({ ...MOVED, head: A }, { ...MOVED, onto: O }, ...Array(moves).fill({ ...MOVED, onto: O }), { ...MOVED, head: A, onto: O }),
       edit: (v) => { if (v.role === 'builder') v.details.subject = 'fix: lane'; return v },
     })
     const unmeasuredReproof = mode === 'proof-unmeasured'
-    if (mode === 'skip-at-bound' || mode === 'proof-red' || unmeasuredReproof) {
+    if (mode === 'skip-at-bound' || mode === 'proof-red' || unmeasuredReproof || timeout) {
       const run = f.deps.run, prove = f.deps.proveTests
       let comparisons = 0
-      f.deps.run = (input) => input.args.includes('--no-ext-diff') && ++comparisons % 3 === 0 && (mode === 'proof-red' || unmeasuredReproof || comparisons === 12)
-        ? { ...green(), stdout: 'base.txt\0' } : run(input)
+      f.deps.run = (input) => {
+        if (lockfile && input.command === 'catalogue') return green()
+        if (input.args.includes('--no-ext-diff')) {
+          const baseDiff = ++comparisons % 3 === 0
+          if (lockfile) return { ...green(), stdout: baseDiff ? 'package-lock.json\0' : 'lib.mjs\0package-lock.json\0' }
+          if (baseDiff && (mode === 'proof-red' || unmeasuredReproof || timeout || comparisons === 12)) return { ...green(), stdout: 'base.txt\0' }
+        }
+        return run(input)
+      }
       if (mode === 'proof-red') f.deps.proveTests = async (input) => {
         const result = await prove(input)
         return input.base === 'HEAD' ? result : { status: 'red', reason: 'proof-unproven', rows: [], sleep_credited_s: 30 }
@@ -2517,6 +2526,11 @@ test('pre-check moves do not spend publishing rechecks (#2403)', async () => {
         const result = await prove(input)
         return input.base === 'HEAD' ? result : { status: 'red', reason: 'proof-unproven', rows: [{ file: 'lib.test.mjs', title: 'works', proven: false, reason: 'proof-not-red-on-base',
           base: { state: null, reason: 'base-build-unmeasured' }, build: { state: 'green' } }] }
+      }
+      if (timeout) f.deps.proveTests = async (input) => {
+        const result = await prove(input)
+        return input.base === 'HEAD' ? result : { status: 'red', reason: 'proof-unproven', rows: [{ file: 'lib.test.mjs', title: 'works', proven: false, reason: 'timeout',
+          base: { state: null, reason: 'timeout' }, build: { state: null, reason: 'not-run' } }] }
       }
     }
     const baseRuns = []
@@ -2530,6 +2544,17 @@ test('pre-check moves do not spend publishing rechecks (#2403)', async () => {
       }
     }
     const result = await f.go()
+    if (timeout) {
+      assert.deepEqual(result, stopped('proof-timeout'), mode)
+      assert.equal(f.calls.filter((c) => c === 'proof').length, 2, mode)
+      assert.ok(!f.calls.slice(f.calls.lastIndexOf('proof') + 1).includes('uncommit'), mode)
+      const check = f.rows.findLast((r) => r.event === 'check' && r.check === 'proof')
+      const verdict = f.rows.at(-1)
+      assert.deepEqual([verdict.event, verdict.status, verdict.reason], ['verdict', 'stopped', 'proof-timeout'], mode)
+      assert.deepEqual(verdict.observation, check.result, mode)
+      assert.equal(verdict.observation.proofTimeoutMs, proofTimeoutMs, mode)
+      continue
+    }
     if (unmeasuredReproof) {
       assert.deepEqual(result, stopped('base-build-unmeasured'), tier)
       assert.equal(f.calls.filter((c) => c === 'proof').length, 2, tier)

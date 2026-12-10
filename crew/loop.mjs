@@ -1885,7 +1885,7 @@ export async function runLoop(spec, deps = {}) {
           if (comparable && before.isDisjointFrom(baseChanges)) {
             const failed = await reproveCommit(rebased.head, rebased.onto)
             if (failed?.baseFailure) return stop('base-red', failed.baseFailure)
-            if (baseProofUnmeasured(failed?.result.reason)) return stop(failed.result.reason, journaled(failed.result))
+            if (baseProofUnmeasured(failed?.result.reason) || failed?.result.reason === 'proof-timeout') return stop(failed.result.reason, journaled(failed.result))
             if (!failed) {
               recheckSkip = { ...scope, oldBase: currentBase, reason: 'clean-disjoint' }
               if (ciGate) reviewedTree = null
@@ -1901,7 +1901,7 @@ export async function runLoop(spec, deps = {}) {
               if (green && namedTests.length) {
                 const failed = await reproveCommit(rebased.head, rebased.onto)
                 if (failed?.baseFailure) return stop('base-red', failed.baseFailure)
-                if (baseProofUnmeasured(failed?.result.reason)) return stop(failed.result.reason, journaled(failed.result))
+                if (baseProofUnmeasured(failed?.result.reason) || failed?.result.reason === 'proof-timeout') return stop(failed.result.reason, journaled(failed.result))
                 green = !failed && !await checkRebasedTree(rebased.head)
               }
               for (const command of republish ? [] : spec.fastChecks) {

@@ -238,12 +238,15 @@ test('a report with zero test cases is title-unmatched on both sides with neares
     ['<testsuite><!-- <error/> --><![CDATA[<failure/>]]><?info <error/>?></testsuite>', 4, undefined, '', []],
     [null, 1, undefined, '', null],
     [malformed, 0, undefined, '', null, { state: null, reason: 'base-report-malformed', reportBytes: Buffer.byteLength(malformed), reportHead }],
+    // An exit-0 base built: a named path or an absent test file does not outrank its unreadable report.
+    [malformed, 0, undefined, '', null, { state: null, reason: 'base-report-malformed', reportBytes: Buffer.byteLength(malformed), reportHead }, { say: 'error in test.xml' }],
+    [malformed, 0, undefined, '', null, { state: null, reason: 'base-report-malformed', reportBytes: Buffer.byteLength(malformed), reportHead }, { entry: { newTestFile: true } }],
   ]
-  for (const [xml, exit, list, script, nearest, base] of cases) {
+  for (const [xml, exit, list, script, nearest, base, { say, entry } = {}] of cases) {
     const cwd = scratchDir('proof-zero-cases-')
     git(cwd, 'init', '-q'); mkdirSync(join(cwd, '.crew'))
-    writeFileSync(join(cwd, '.crew/project.json'), JSON.stringify({ proof: [{ match: '*.xml', run: 'node run.mjs {report}', list }] }))
-    writeFileSync(join(cwd, 'run.mjs'), `import { writeFileSync } from 'node:fs'\n${xml === null ? '' : `writeFileSync(process.argv[2], ${JSON.stringify(xml)})`}\nprocess.exit(${exit})\n`)
+    writeFileSync(join(cwd, '.crew/project.json'), JSON.stringify({ proof: [{ match: '*.xml', run: 'node run.mjs {report}', list, ...entry }] }))
+    writeFileSync(join(cwd, 'run.mjs'), `import { writeFileSync } from 'node:fs'\n${xml === null ? '' : `writeFileSync(process.argv[2], ${JSON.stringify(xml)})`}\n${say ? `console.log(${JSON.stringify(say)})` : ''}\nprocess.exit(${exit})\n`)
     writeFileSync(join(cwd, 'list.mjs'), script)
     git(cwd, 'add', '.'); git(cwd, '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-qm', 'base')
     writeFileSync(join(cwd, 'test.xml'), '')

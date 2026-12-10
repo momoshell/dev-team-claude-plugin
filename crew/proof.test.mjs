@@ -242,8 +242,10 @@ test('a report with zero test cases is title-unmatched on both sides with neares
     [malformed, 0, undefined, '', null, { state: null, reason: 'base-report-malformed', reportBytes: Buffer.byteLength(malformed), reportHead }, { say: 'error in test.xml' }],
     [malformed, 0, undefined, '', null, { state: null, reason: 'base-report-malformed', reportBytes: Buffer.byteLength(malformed), reportHead }, { entry: { newTestFile: true } }],
     [malformed, 0, undefined, '', null, { state: null, reason: 'base-report-malformed', reportBytes: Buffer.byteLength(malformed), reportHead }, { entry: { manifest: 'pkg.json' }, buildOnly: 'pkg.json' }],
+    [malformed, 1, undefined, '', null, undefined, { entry: { newTestFile: true }, buildPasses: true }],
+    [malformed, 1, undefined, '', null, undefined, { entry: { manifest: 'pkg.json' }, buildOnly: 'pkg.json', buildPasses: true }],
   ]
-  for (const [xml, exit, list, script, nearest, base, { say, entry, buildOnly } = {}] of cases) {
+  for (const [xml, exit, list, script, nearest, base, { say, entry, buildOnly, buildPasses } = {}] of cases) {
     const cwd = scratchDir('proof-zero-cases-')
     git(cwd, 'init', '-q'); mkdirSync(join(cwd, '.crew'))
     writeFileSync(join(cwd, '.crew/project.json'), JSON.stringify({ proof: [{ match: '*.xml', run: 'node run.mjs {report}', list, ...entry }] }))
@@ -252,7 +254,18 @@ test('a report with zero test cases is title-unmatched on both sides with neares
     git(cwd, 'add', '.'); git(cwd, '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-qm', 'base')
     writeFileSync(join(cwd, 'test.xml'), '')
     if (buildOnly) writeFileSync(join(cwd, buildOnly), '{}')
+    if (buildPasses) writeFileSync(join(cwd, 'run.mjs'), `import { writeFileSync } from 'node:fs'; writeFileSync(process.argv[2], '<testsuite><testcase name="works"/></testsuite>')\n`)
     const result = await proveTests({ cwd, tests: [{ file: 'test.xml', title: 'works' }] })
+    if (buildPasses) {
+      const { base, build, proven, reason } = result.rows[0]
+      assert.deepEqual({ base, build, proven, reason }, {
+        base: { state: null, reason: 'base-build-unmeasured' },
+        build: { state: 'green', reason: null },
+        proven: false,
+        reason: 'proof-not-red-on-base',
+      })
+      continue
+    }
     for (const side of ['base', 'build']) {
       const expected = nearest === null ? { state: null, reason: side === 'base' ? 'base-build-unmeasured' : 'no-report' } : { state: null, reason: 'title-unmatched', nearest }
       assert.deepEqual(result.rows[0][side], side === 'base' && base ? base : expected)

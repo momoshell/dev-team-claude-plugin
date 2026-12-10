@@ -192,14 +192,14 @@ the fetch fails; it does not probe seats. The probe is implemented in
    `fail` test titles. The source must contain a passing test and a test that
    fails in its own body. The runner must write JUnit XML to `{report}`. Its
    command can use `{file}`, `{title}`, `{report}` and `{stem}` as substitutions.
-   Optionally set `manifest` to a bare file name such as `Cargo.toml`. If the
-   nearest manifest above a test in the build is absent from the old-source
-   commit, the new package's own test is proven by a green build report alone
-   (`base-package-absent`), without a red side. Optionally set `newTestFile: true`
-   to let a test file absent from the old-source commit prove on a green build
-   report when the old-source run writes no report (`base-test-absent`). Both
-   exceptions are weaker evidence: a vacuous test can pass. Setup and run
-   commands are whitespace-split without a shell. For example:
+   Both absence exceptions require the old-source run to write no report and
+   the build report to show a pass. Optionally set `manifest` to a bare file name
+   such as `Cargo.toml`. If the nearest manifest above a test in the build is
+   absent from the old-source commit, the new package's own test can prove
+   (`base-package-absent`). With `newTestFile: true`, a test can prove if its file
+   is absent from the old-source commit (`base-test-absent`). Neither exception
+   has a red side: a vacuous test can pass. Setup and run commands are
+   whitespace-split without a shell. For example:
 
    ```json
    {

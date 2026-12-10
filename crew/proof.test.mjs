@@ -228,6 +228,8 @@ test('a report with zero test cases is title-unmatched on both sides with neares
   const nextest = `<?xml version="1.0" encoding="UTF-8"?>
 <testsuites name="nextest-run" tests="0" skipped="0" failures="0" errors="0" uuid="828c3f15-7663-4cfa-b642-140f3f2b7eec" timestamp="2026-11-08T17:39:17.839+01:00" time="0.004">
 </testsuites>`
+  const reportHead = '<testsuite>\n' + 'é'.repeat(487) + '🙂'
+  const malformed = reportHead + 'tail'
   const cases = [
     [nextest, 4, undefined, '', []],
     [nextest, 4, 'node list.mjs', "console.log('app::works')\n", ['app::works']],
@@ -235,8 +237,9 @@ test('a report with zero test cases is title-unmatched on both sides with neares
     ['<testsuite/>', 0, undefined, '', []],
     ['<testsuite><!-- <error/> --><![CDATA[<failure/>]]><?info <error/>?></testsuite>', 4, undefined, '', []],
     [null, 1, undefined, '', null],
+    [malformed, 0, undefined, '', null, { state: null, reason: 'base-report-malformed', reportBytes: Buffer.byteLength(malformed), reportHead }],
   ]
-  for (const [xml, exit, list, script, nearest] of cases) {
+  for (const [xml, exit, list, script, nearest, base] of cases) {
     const cwd = scratchDir('proof-zero-cases-')
     git(cwd, 'init', '-q'); mkdirSync(join(cwd, '.crew'))
     writeFileSync(join(cwd, '.crew/project.json'), JSON.stringify({ proof: [{ match: '*.xml', run: 'node run.mjs {report}', list }] }))
@@ -247,7 +250,7 @@ test('a report with zero test cases is title-unmatched on both sides with neares
     const result = await proveTests({ cwd, tests: [{ file: 'test.xml', title: 'works' }] })
     for (const side of ['base', 'build']) {
       const expected = nearest === null ? { state: null, reason: side === 'base' ? 'base-build-unmeasured' : 'no-report' } : { state: null, reason: 'title-unmatched', nearest }
-      assert.deepEqual(result.rows[0][side], expected)
+      assert.deepEqual(result.rows[0][side], side === 'base' && base ? base : expected)
     }
   }
 })

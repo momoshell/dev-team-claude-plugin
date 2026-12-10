@@ -113,15 +113,23 @@ usual recovery is to raise `proofTimeoutMs` in the lane worktree's
 rebasing, the finish pass uses the larger of the recorded and approved local
 settings. It falls back to the recorded limit if it cannot verify the change.
 
-A `base-build-unmeasured` stop means every unproven named test was green on
-the build, and its old-source run failed without naming any test file the
-proof copied. No builder or lead turn follows. The usual cause is the
-environment (a stale or missing build artifact, a toolchain fault), or a
-project runner that builds more than the named test's target. Read the
-proof's `outputFile` in the journal. Fix the environment or the runner. On
-an unpublished lane, then run `crew finish <lane> --return <file>`. Once the
-lane's PR is recorded, `--return` refuses with `finish-published`: fix the
-PR by hand while it is open, and close the lane out once it is merged or
+A `base-report-malformed` stop means every unproven test was green on the
+build and its base runner exited 0 but wrote a JUnit report that proof could
+not parse. `base-build-unmeasured` means the unproven rows instead have base
+build failures without a named copied path, or a mix of such failures and
+malformed reports. No builder or lead turn follows either stop.
+
+For malformed rows, read `observation.rows[].base.reportHead` (the first 500
+characters) and `reportBytes` in the stop. The temporary report is gone. If
+needed, run the runner's command on the base by hand, then fix the runner or
+report path in `.crew/project.json`. For build failures, read the proof's
+`outputFile` in the journal. Check for stale or missing build artifacts, a
+toolchain fault, or a runner that builds more than the named test's target.
+Fix the environment or the runner.
+
+On an unpublished lane, then run `crew finish <lane> --return <file>`. Once
+the lane's PR is recorded, `--return` refuses with `finish-published`: fix
+the PR by hand while it is open, and close the lane out once it is merged or
 closed.
 
 A `seat-unmeasured` stop means the seat failed to produce a usable turn after

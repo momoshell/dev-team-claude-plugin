@@ -280,8 +280,12 @@ export async function proveTests(input = {}, deps = {}) {
           const [command, ...args] = entryCommand(entry.run, values)
           const run = await runCommand({ cwd: dir, command, args, timeoutMs })
           if (run.status === 'unmeasured') { row[side] = { state: null, reason: run.reason }; row.reason = run.reason; break }
-          let xml, events = null
-          try { xml = readFileSync(report, 'utf8'); events = junitEvents(xml) } catch {}
+          let bytes, xml, events
+          try { bytes = readFileSync(report); xml = bytes.toString('utf8'); events = junitEvents(xml) } catch {}
+          if (side === 'base' && run.status === 'green' && xml !== undefined && events === null) {
+            row.base = { state: null, reason: 'base-report-malformed', reportBytes: bytes.length, reportHead: xml.match(/^.{0,500}/su)[0] }
+            continue
+          }
           const hits = events?.filter((e) => row.title === e.name || (e.classname && (row.title === `${e.classname}.${e.name}` || row.title === `${e.classname}::${e.name}`)))
           let listing
           if ((xml === undefined || events?.length === 0) && entry.list) {

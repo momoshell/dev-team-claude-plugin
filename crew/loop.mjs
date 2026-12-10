@@ -149,6 +149,7 @@ const text = (v) => typeof v === 'string' && v !== ''
 const strings = (v) => Array.isArray(v) && v.every(text)
 const object = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
 const plainObject = (v) => object(v) && (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null)
+const baseProofUnmeasured = (reason) => reason === 'base-build-unmeasured' || reason === 'base-report-malformed'
 const JOURNAL_OUTPUT_TAIL = 4096
 function journaled(result) {
   if (!plainObject(result)) return result
@@ -1178,8 +1179,8 @@ export async function runLoop(spec, deps = {}) {
     // Let the caller join any parallel review before journaling the stop.
     const stopped = (reason, result, detail) => ({ result, stopAfterRerun: () => stop(reason, { stage: name, result: journaled(result), ...detail }) })
     let result = await attempt()
-    // A base build that names no lane test can be the environment the host's sleep broke: it gets the same single re-run.
-    if ((result.status === 'red' || result.reason === 'base-build-unmeasured') && Number.isFinite(result.sleep_credited_s) && result.sleep_credited_s >= 30) {
+    // An unmeasured base build or malformed report gets the same single sleep re-run as a red check.
+    if ((result.status === 'red' || baseProofUnmeasured(result.reason)) && Number.isFinite(result.sleep_credited_s) && result.sleep_credited_s >= 30) {
       result = await attempt()
       if (result.status === 'red') return stopped('red-after-sleep-rerun', result)
     } else if (name === 'suite') {
@@ -1233,8 +1234,9 @@ export async function runLoop(spec, deps = {}) {
       const unproven = result.rows.filter((test) => test?.proven !== true)
       if (!unproven.length) return result
       // Only a test green on the build: a builder turn can still fix a build side that is not green.
-      if (unproven.every((test) => test?.base?.reason === 'base-build-unmeasured' && test.base.state === null && test.build?.state === 'green')) {
-        return { ...result, status: 'unmeasured', reason: 'base-build-unmeasured' }
+      if (unproven.every((test) => baseProofUnmeasured(test?.base?.reason) && test.base.state === null && test.build?.state === 'green')) {
+        const reason = unproven.every((test) => test.base.reason === 'base-report-malformed') ? 'base-report-malformed' : 'base-build-unmeasured'
+        return { ...result, status: 'unmeasured', reason }
       }
       if (!unproven.every((test) => test?.reason === 'timeout'
         && [test.base, test.build].some((side) => side?.reason === 'timeout' && side.state === null))) return result
@@ -1250,7 +1252,7 @@ export async function runLoop(spec, deps = {}) {
       }
     }
     // A base that fails its own fast checks is base-red, which names the failing command.
-    if (result.status === 'unmeasured' && result.reason === 'base-build-unmeasured') {
+    if (result.status === 'unmeasured' && baseProofUnmeasured(result.reason)) {
       const baseFailure = await checkBaseFailure(onto)
       if (baseFailure) return { ...check, baseFailure }
     }
@@ -1883,7 +1885,7 @@ export async function runLoop(spec, deps = {}) {
           if (comparable && before.isDisjointFrom(baseChanges)) {
             const failed = await reproveCommit(rebased.head, rebased.onto)
             if (failed?.baseFailure) return stop('base-red', failed.baseFailure)
-            if (failed?.result.reason === 'base-build-unmeasured') return stop(failed.result.reason, journaled(failed.result))
+            if (baseProofUnmeasured(failed?.result.reason)) return stop(failed.result.reason, journaled(failed.result))
             if (!failed) {
               recheckSkip = { ...scope, oldBase: currentBase, reason: 'clean-disjoint' }
               if (ciGate) reviewedTree = null
@@ -1899,7 +1901,7 @@ export async function runLoop(spec, deps = {}) {
               if (green && namedTests.length) {
                 const failed = await reproveCommit(rebased.head, rebased.onto)
                 if (failed?.baseFailure) return stop('base-red', failed.baseFailure)
-                if (failed?.result.reason === 'base-build-unmeasured') return stop(failed.result.reason, journaled(failed.result))
+                if (baseProofUnmeasured(failed?.result.reason)) return stop(failed.result.reason, journaled(failed.result))
                 green = !failed && !await checkRebasedTree(rebased.head)
               }
               for (const command of republish ? [] : spec.fastChecks) {

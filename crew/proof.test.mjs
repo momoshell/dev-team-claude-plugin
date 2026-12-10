@@ -295,14 +295,14 @@ test('a failed base run that names a copied test path is base-test-uncompilable 
   writeFileSync(join(cwd, 'build.mjs'), "import { copyFileSync } from 'node:fs'; copyFileSync(process.argv[2], process.argv[3])\n")
   for (const name of ['new', 'old', 'third']) writeFileSync(join(cwd, `tests/${name}.xml`), '<testsuite><testcase name="works"/></testsuite>')
   writeFileSync(join(cwd, 'tests/helper.txt'), 'support\n')
-  // The third row's own file is never named; its support path is named, and only on stdout.
+  // The base output names only the third row's support path, and only on stdout: that row is uncompilable, its siblings are not unmeasured.
   const named = await proveTests({ cwd, tests: [{ file: 'tests/new.xml', title: 'works' }, { file: 'tests/old.xml', title: 'works' }, { file: 'tests/third.xml', title: 'works', support: ['tests/helper.txt'] }] }, {
     runSuite: async (spec) => {
       const run = await runSuite(spec)
-      return spec.cwd === cwd || run.status !== 'red' ? run : { ...run, stdout: `${run.stdout}note: required by tests/helper.txt\n` }
+      return spec.cwd === cwd || run.status !== 'red' ? run : { ...run, stdout: 'note: required by tests/helper.txt\n', stderr: '' }
     },
   })
-  assert.deepEqual(named.rows.map((row) => row.base), [{ state: null, reason: 'base-test-uncompilable' }, { state: null, reason: 'base-does-not-build' }, { state: null, reason: 'base-test-uncompilable' }])
+  assert.deepEqual(named.rows.map((row) => row.base), [{ state: null, reason: 'base-does-not-build' }, { state: null, reason: 'base-does-not-build' }, { state: null, reason: 'base-test-uncompilable' }])
   const result = await proveTests({ cwd, tests: [{ file: 'tests/new.xml', title: 'works' }, { file: 'tests/old.xml', title: 'works' }] })
   assert.deepEqual(result.rows.map((row) => row.base), [{ state: null, reason: 'base-test-uncompilable' }, { state: null, reason: 'base-does-not-build' }])
   for (const row of result.rows) { assert.equal(row.build.state, 'green'); assert.equal(row.proven, false); assert.equal(row.reason, 'proof-not-red-on-base') }

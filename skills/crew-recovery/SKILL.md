@@ -119,9 +119,9 @@ proof copied. No builder or lead turn follows. The usual cause is the
 environment (a stale or missing build artifact, a toolchain fault), or a
 project runner that builds more than the named test's target. Read the
 proof's `outputFile` in the journal. Fix the environment or the runner. On
-an unpublished lane, then run `crew finish <lane> --return <file>`. After the
-PR is open, `--return` refuses with `finish-published`; fix the open PR by
-hand.
+an unpublished lane, then run `crew finish <lane> --return <file>`. Once the
+lane's PR is recorded, `--return` refuses with `finish-published`; fix the
+open PR by hand.
 
 A `seat-unmeasured` stop means the seat failed to produce a usable turn after
 its existing single rerun. Inspect both sessions and their `seat-turn` rows

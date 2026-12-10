@@ -880,8 +880,23 @@ const REQUIRED_CHECKS_QUERY = `query($owner: String!, $repo: String!, $number: I
   } }
 }`
 
+function checkTimes(source) {
+  const times = {}
+  for (const field of ['startedAt', 'completedAt']) {
+    const value = source[field]
+    times[field] = typeof value === 'string' && Number.isFinite(Date.parse(value)) ? value : null
+    if (times[field] === null) times[`${field}Reason`] = 'not-reported'
+  }
+  return times
+}
+
+const failedStep = (steps) => Array.isArray(steps)
+  ? steps.find((step) => step?.conclusion === 'failure' && typeof step.name === 'string' && step.name.trim())?.name
+  : undefined
+const actionJobId = (job) => Number.isSafeInteger(job?.databaseId) && job.databaseId > 0 ? String(job.databaseId) : null
+
 function requiredRows(nodes, repo) {
-  const latest = new Map()
+  const latest = new Map(), requiredJobs = new Set()
   const priority = ['pass', 'skipping', 'cancel', 'fail', 'pending']
   for (const node of nodes) {
     if (typeof node?.isRequired !== 'boolean') return null
@@ -899,23 +914,20 @@ function requiredRows(nodes, repo) {
     const key = JSON.stringify(legacy ? [name] : [name, workflow, run?.event ?? '', node.checkSuite?.app?.slug ?? ''])
     // A queued replacement can lack startedAt. Do not let an older completed job hide it.
     const time = Date.parse(legacy ? node.createdAt : node.startedAt) || (bucket === 'pending' ? Infinity : 0)
+    const job = /^https:\/\/github\.com(\/[\w.-]+\/[\w.-]+\/actions\/runs\/([1-9]\d*))\/job\/([1-9]\d*)$/.exec(link)
+    const linked = job && typeof run?.resourcePath === 'string' && job[1].toLowerCase() === run.resourcePath.toLowerCase()
+      && job[1].toLowerCase() === `/${repo.toLowerCase()}/actions/runs/${job[2]}`
+    if (linked) requiredJobs.add(job[3])
     const previous = latest.get(key)
     if (previous && (previous.time > time || (previous.time === time && priority.indexOf(previous.row.bucket) >= priority.indexOf(bucket)))) continue
-    const row = { name, workflow, bucket, link }
-    for (const field of ['startedAt', 'completedAt']) {
-      const value = legacy ? null : node[field]
-      row[field] = typeof value === 'string' && Number.isFinite(Date.parse(value)) ? value : null
-      if (row[field] === null) row[`${field}Reason`] = 'not-reported'
-    }
-    const job = /^https:\/\/github\.com(\/[\w.-]+\/[\w.-]+\/actions\/runs\/([1-9]\d*))\/job\/([1-9]\d*)$/.exec(link)
-    if (job && typeof run?.resourcePath === 'string' && job[1].toLowerCase() === run.resourcePath.toLowerCase()
-      && job[1].toLowerCase() === `/${repo.toLowerCase()}/actions/runs/${job[2]}`) {
+    const row = { name, workflow, bucket, link, ...checkTimes(legacy ? {} : node) }
+    if (linked) {
       row.run = job[2]
       row.job = job[3]
     }
     latest.set(key, { time, row })
   }
-  return [...latest.values()].map(({ row }) => row)
+  return { rows: [...latest.values()].map(({ row }) => row), requiredJobs }
 }
 
 export function ciActions({ cwd, pr }, deps) {
@@ -983,6 +995,12 @@ export async function waitForRequiredChecks({ cwd, pr, head, parent, ciGraceMs, 
     const remaining = budget.remaining()
     return remaining > 0 ? runCommand({ cwd, command: 'gh', args, timeoutMs: Math.ceil(Math.min(CI_POLL_MS, remaining)) }, deps) : unmeasured('timeout')
   }
+  const repoName = repo.join('/')
+  const readRun = async (run, fields, flags = []) => readJson(await gh(['run', 'view', run, ...flags, '--json', fields, '-R', `github.com/${repoName}`]))
+  const readRunJobs = async (run, flags) => {
+    const jobs = (await readRun(run, 'jobs', flags))?.jobs
+    return Array.isArray(jobs) ? jobs : []
+  }
   const awake = () => timeoutMs - budget.remaining()
   const readChecks = async () => {
     const nodes = [], cursors = new Set()
@@ -1019,8 +1037,8 @@ export async function waitForRequiredChecks({ cwd, pr, head, parent, ciGraceMs, 
       if (typeof cursor !== 'string' || !cursor || cursors.has(cursor)) return { error: 'malformed required check cursor' }
       cursors.add(cursor)
     } while (cursor)
-    const rows = requiredRows(nodes, repo.join('/'))
-    return rows ? { rows, mergeable, open } : { error: 'malformed required checks' }
+    const required = requiredRows(nodes, repoName)
+    return required ? { ...required, mergeable, open } : { error: 'malformed required checks' }
   }
   try {
     budget.watch(() => {})
@@ -1029,31 +1047,58 @@ export async function waitForRequiredChecks({ cwd, pr, head, parent, ciGraceMs, 
       // Wait for a newer completed attempt before reading checks. Even after completion, the old jobs
       // can remain visible until the required rollup catches up.
       let attemptsReady = true
-      for (const { run, attempt } of reruns) {
-        const seen = readJson(await gh(['run', 'view', run, '--json', 'attempt,status', '-R', `github.com/${repo.join('/')}`]))
-        if (seen?.status !== 'completed' || !Number.isSafeInteger(seen.attempt) || seen.attempt <= attempt) attemptsReady = false
+      const attemptJobs = new Map()
+      for (const { run, attempt, failed } of reruns) {
+        const seen = await readRun(run, 'attempt,status')
+        if (seen?.status !== 'completed' || !Number.isSafeInteger(seen.attempt) || seen.attempt <= attempt) {
+          attemptsReady = false
+        } else if (failed.some(({ required }) => required === false)) {
+          // Non-required jobs have no row in the required rollup to prove replacement.
+          const jobs = await readRunJobs(run, ['--attempt', String(seen.attempt)])
+          attemptJobs.set(run, jobs)
+          if (!failed.every((old) => old.required !== false || jobs.some((job) => {
+            const id = actionJobId(job)
+            return id && id !== old.job && job.name === old.name
+          }))) attemptsReady = false
+        }
       }
-      const { rows, changed, observedHead, mergeable, open, catchingUp, error } = await readChecks()
+      const { rows, requiredJobs, changed, observedHead, mergeable, open, catchingUp, error } = await readChecks()
       if (changed) { checks = null; return result('unmeasured', 'ci-unmeasured', { detail: 'pr-head-or-target-changed', observedHead }) }
       if (rows) {
         checks = rows
         reported ||= rows.length > 0
         await deps.onProgress?.({ head, checks })
       } else lastReadError = error
-      const refreshed = attemptsReady && reruns.every(({ failed }) => failed.every((old) => rows?.some((row) => row.name === old.name
-        && row.workflow === old.workflow && row.run === old.run && row.job !== old.job)))
+      const refreshed = attemptsReady
+        && reruns.every(({ failed }) => failed.every((old) => old.required === false || rows?.some((row) => row.name === old.name
+          && row.workflow === old.workflow && row.run === old.run && row.job !== old.job)))
+        // After a sibling-job rerun, wait out stale cancellations and failures. Green jobs need not have rerun.
+        && !rows?.some(({ bucket, run, job }) => (bucket === 'cancel' || bucket === 'fail')
+          && attemptJobs.get(run)?.every((candidate) => actionJobId(candidate) !== job))
       if (refreshed && rows?.length && rows.every(({ bucket }) => bucket === 'pass' || bucket === 'skipping')) return result('green', null)
       if (open === false) return result('unmeasured', 'ci-unmeasured', { detail: 'pr-not-open' })
       if (refreshed && rows?.length && !rows.some(({ bucket }) => bucket === 'pending')) {
         checks = rows.slice()
         for (const [index, check] of rows.entries()) {
           if (check.bucket !== 'cancel' || !check.job) continue
-          const steps = readJson(await gh(['api', `repos/${repo.join('/')}/actions/jobs/${check.job}`, '--hostname', 'github.com']))?.steps
-          const failed = Array.isArray(steps) && steps.find((step) => step?.conclusion === 'failure' && typeof step.name === 'string' && step.name.trim())
-          if (failed) checks[index] = { ...check, bucket: 'fail', originalBucket: 'cancel', failedStep: failed.name }
+          const steps = readJson(await gh(['api', `repos/${repoName}/actions/jobs/${check.job}`, '--hostname', 'github.com']))?.steps
+          const failed = failedStep(steps)
+          if (failed) checks[index] = { ...check, bucket: 'fail', originalBucket: 'cancel', failedStep: failed }
         }
         if (checks.some(({ bucket }) => bucket === 'fail')) return result('red', 'ci-red')
-        return result('unmeasured', 'ci-unmeasured')
+        const cancelledRuns = new Map(rows.filter(({ bucket, run }) => bucket === 'cancel' && run).map(({ run, workflow }) => [run, workflow]))
+        for (const [run, workflow] of cancelledRuns) {
+          for (const candidate of attemptJobs.get(run) ?? await readRunJobs(run)) {
+            const job = actionJobId(candidate)
+            if (!job || requiredJobs.has(job) || !singleLine(candidate.name) || !['cancelled', 'failure'].includes(candidate.conclusion)) continue
+            const failed = failedStep(candidate.steps)
+            if (!failed) continue
+            checks.push({ name: candidate.name, workflow, required: false, bucket: 'fail',
+              originalBucket: candidate.conclusion === 'cancelled' ? 'cancel' : 'fail', failedStep: failed,
+              run, job, link: `https://github.com/${repoName}/actions/runs/${run}/job/${job}`, ...checkTimes(candidate) })
+          }
+        }
+        return checks.length > rows.length ? result('red', 'ci-red') : result('unmeasured', 'ci-unmeasured')
       }
       if (budget.remaining() <= 0) break
       if (rows && !reported && !reruns.length && awake() >= ciGraceMs) {

@@ -3043,15 +3043,16 @@ test('a forged source or builder summary cannot forge a section or measurement i
 })
 
 test('the PR body states proof and suite honestly when no test is named, the lane is mechanical, or proof is unmeasured', async () => {
-  for (const mode of ['ci-repair', 'ci-cancel-failed-step', 'ci-cancel-mixed-steps', 'ci-cancel-clean-step', 'ci-wrong-head', 'ci-closed-red', 'none', 'mechanical', 'mechanical-named', 'unmeasured', 'repair', 'ci', 'ci-empty', 'ci-conflicting']) {
+  for (const mode of ['ci-repair', 'ci-cancel-failed-step', 'ci-cancel-mixed-steps', 'ci-cancel-sibling-failure', 'ci-cancel-clean-step', 'ci-wrong-head', 'ci-closed-red', 'none', 'mechanical', 'mechanical-named', 'unmeasured', 'repair', 'ci', 'ci-empty', 'ci-conflicting']) {
     const finish = ['unmeasured', 'repair'].includes(mode)
     const mechanical = mode.startsWith('mechanical')
     const ciGate = mode.startsWith('ci')
     const empty = ['ci-empty', 'ci-conflicting'].includes(mode)
     const conflict = mode === 'ci-conflicting', wrongHead = mode === 'ci-wrong-head', closedRed = mode === 'ci-closed-red'
     const cancelled = mode.startsWith('ci-cancel-')
-    const mixedSteps = mode === 'ci-cancel-mixed-steps'
-    const repair = mode === 'ci-repair' || mode === 'ci-cancel-failed-step' || mixedSteps
+    const mixedSteps = mode === 'ci-cancel-mixed-steps', siblingFailure = mode === 'ci-cancel-sibling-failure'
+    const repair = mode === 'ci-repair' || mode === 'ci-cancel-failed-step' || mixedSteps || siblingFailure
+    const scanJobs = cancelled && (!repair || siblingFailure)
     const reason = conflict || wrongHead || closedRed || (cancelled && !repair) ? 'ci-unmeasured' : empty ? 'ci-no-required-checks' : null
     const noProof = mode === 'none' || ciGate
     const head = 'a'.repeat(40), successor = 'b'.repeat(40), repairTree = 'f'.repeat(40)
@@ -3068,7 +3069,7 @@ test('the PR body states proof and suite honestly when no test is named, the lan
     } }
     // For an empty read, publication has already used the ten-minute grace.
     if (ciGate) options.publish = { status: 'green', reason: null, pr, head, ciGraceMs: empty ? 0 : 600_000 }
-    if (repair || mode === 'ci') options.deps = { now: () => clock, sleep: (ms) => { clock += Math.min(ms, 1_000) } }
+    if (repair || cancelled || mode === 'ci') options.deps = { now: () => clock, sleep: (ms) => { clock += Math.min(ms, 1_000) } }
     if (repair) Object.assign(options, {
       bounds: { builder: 1, reviewer: 1 },
       checkedTree: () => ({ ...green(), stdout: dirty ? repairTree : 'e'.repeat(40) }),
@@ -3085,9 +3086,12 @@ test('the PR body states proof and suite honestly when no test is named, the lan
     const check = { ...checkRow, ...missingStart, ...missingEnd }
     const timedCheck = { ...checkRow, name: 'timed' }
     const runPath = '/o/r/actions/runs/123', step = 'Run tests', jobFailure = 'cancelled job assertion'
-    const passingStep = `After ${step}`
+    const passingStep = `After ${step}`, packagesStep = 'Test packages', stopStep = 'Stop the run on failure'
     const cancelledCheck = { name: check.name, workflow: 'CI', bucket: 'cancel', link: `https://github.com${runPath}/job/456`, run: '123', job: '456', startedAt, completedAt }
+    const infra = { ...cancelledCheck, name: 'infra', bucket: 'pass', link: `https://github.com${runPath}/job/455`, job: '455' }
+    const packages = { ...cancelledCheck, name: 'packages', link: `https://github.com${runPath}/job/789`, job: '789', ...missingStart, ...missingEnd }
     const jobRead = ['api', 'repos/o/r/actions/jobs/456', '--hostname', 'github.com']
+    const jobsRead = ['run', 'view', '123', '--json', 'jobs', '-R', 'github.com/o/r']
     const ghArgs = [], gitArgs = []
     if (ciGate) {
       const run = f.deps.run
@@ -3112,14 +3116,27 @@ test('the PR body states proof and suite honestly when no test is named, the lan
         // Keep the old source's read working so the proof fails on the missing repair, not the command fake.
         if (args[1] === 'checks') return json([{ ...check, bucket: red ? 'fail' : 'pass' }])
         if (cancelled && args[0] === 'api' && args[1] === jobRead[1]) {
-          const steps = [{ name: step, conclusion: repair ? 'failure' : 'cancelled' }]
+          const steps = [{ name: step, conclusion: repair && !siblingFailure ? 'failure' : 'cancelled' }]
           if (mixedSteps) steps.push({ name: passingStep, conclusion: 'success' })
           return json({ id: 456, run_id: 123, conclusion: 'cancelled', steps })
         }
+        if (args[0] === 'run' && args[1] === 'view' && args[4] === 'jobs') {
+          assert.deepEqual(args, jobsRead)
+          return json({ jobs: [
+            { databaseId: 455, name: infra.name, conclusion: 'success' },
+            { databaseId: 456, name: cancelledCheck.name, conclusion: 'cancelled', steps: [{ name: step, conclusion: 'cancelled' }] },
+            { databaseId: 789, name: packages.name, conclusion: 'cancelled', steps: [
+              { name: packagesStep, conclusion: siblingFailure ? 'failure' : 'cancelled' },
+              { name: stopStep, conclusion: siblingFailure ? 'success' : 'skipped' },
+            ] },
+          ] })
+        }
         if (cancelled && args[0] === 'run' && args[1] === 'view' && args.includes('--log')) {
-          assert.deepEqual(args, ['run', 'view', '123', '--log', '--job', '456', '-R', 'github.com/o/r'])
-          const failure = `test\t${step}\t2026-11-28T00:00:00Z \x1b[31mnot ok 1 - ${jobFailure}\x1b[0m`
-          return { ...green(), stdout: mixedSteps ? `${failure}\ntest\t${passingStep}\t2026-11-28T00:00:01Z not ok 2 - passing step noise` : failure }
+          const failed = siblingFailure ? packages : cancelledCheck
+          assert.deepEqual(args, ['run', 'view', '123', '--log', '--job', failed.job, '-R', 'github.com/o/r'])
+          const failure = `${failed.name}\t${siblingFailure ? packagesStep : step}\t2026-11-28T00:00:00Z \x1b[31mnot ok 1 - ${jobFailure}\x1b[0m`
+          const noise = `${failed.name}\t${siblingFailure ? stopStep : passingStep}\t2026-11-28T00:00:01Z not ok 2 - passing step noise`
+          return { ...green(), stdout: mixedSteps || siblingFailure ? `${failure}\n${noise}` : failure }
         }
         if (args[1] === 'view') return json({ headRefOid: remoteHead, baseRefName: pr.baseRefName, state: pr.state })
         if (args[0] === 'api' && args[1] === 'graphql') {
@@ -3138,7 +3155,9 @@ test('the PR body states proof and suite honestly when no test is named, the lan
             status: polls === 1 ? 'QUEUED' : polls === 2 ? 'IN_PROGRESS' : 'COMPLETED', conclusion: checkState,
             startedAt: polls > 1 ? startedAt : null, completedAt: polls === 3 ? completedAt : null,
           } : legacy
-          const statusCheckRollup = { contexts: { pageInfo: { hasNextPage: false }, nodes: empty ? [] : mode === 'ci' ? [legacy, node] : [node] } }
+          const nodes = empty ? [] : mode === 'ci' ? [legacy, node] : scanJobs && remoteHead === head
+            ? [{ ...node, name: infra.name, detailsUrl: infra.link, conclusion: 'SUCCESS' }, node] : [node]
+          const statusCheckRollup = { contexts: { pageInfo: { hasNextPage: false }, nodes } }
           return json({ data: { repository: { pullRequest: {
             headRefOid: oid, baseRefName: pr.baseRefName, state, mergeable: conflict ? 'CONFLICTING' : 'MERGEABLE',
             commits: { nodes: [{ commit: { oid, statusCheckRollup } }] },
@@ -3149,7 +3168,7 @@ test('the PR body states proof and suite honestly when no test is named, the lan
     }
     const outcome = await f.go()
     if (reason) assert.deepEqual(outcome, stopped(reason), mode)
-    else assert.equal(outcome.status, 'done', mode)
+    else assert.equal(outcome.status, 'done', `${mode}: ${outcome.reason}`)
     const body = finish ? JSON.parse(f.writes.get('/virtual/task/finish-report.json')).body : f.seen.publish.body
     assert.match(body, noProof ? /Proof: no criterion is machine-checked/ : mode === 'mechanical-named' ? /Review: none, mechanical lane, not reviewed/ : mechanical ? /Proof: mechanical lane, not reviewed/ : /Proof: unmeasured/)
     if (mode === 'mechanical-named') assert.match(body, /lib\.test\.mjs: works was red on the old source, green on the build/)
@@ -3165,7 +3184,7 @@ test('the PR body states proof and suite honestly when no test is named, the lan
       assert.equal(evidence[0].awaitingCi, true)
       assert.deepEqual(evidence[0].pr, pr)
       const { sleep_credited_s, ...ci } = evidence.at(-2).result
-      const finalChecks = wrongHead ? null : empty ? [] : cancelled && !repair ? [cancelledCheck] : closedRed ? [{ ...check, bucket: 'fail' }]
+      const finalChecks = wrongHead ? null : empty ? [] : cancelled && !repair ? [infra, cancelledCheck] : closedRed ? [{ ...check, bucket: 'fail' }]
         : mode === 'ci' ? [check, { ...timedCheck, startedAt, completedAt }] : [check]
       assert.deepEqual(ci, { status: reason ? 'unmeasured' : 'green', reason, head: repair ? successor : head, checks: finalChecks,
         ...(conflict ? { detail: 'pr-conflicting' } : wrongHead ? { detail: 'pr-head-or-target-changed', observedHead: successor } : closedRed ? { detail: 'pr-not-open' } : {}) })
@@ -3189,10 +3208,16 @@ test('the PR body states proof and suite honestly when no test is named, the lan
         assert.ok(!ghArgs.some(([verb, sub]) => verb === 'pr' && sub === 'edit'))
         assert.deepEqual(f.calls.slice(f.calls.indexOf('publish') + 1).filter((call) => ['rebase', 'fetch', 'publish'].includes(call)), [])
       }
-      if (cancelled) assert.deepEqual(ghArgs.filter(([, endpoint]) => endpoint === jobRead[1]), [jobRead])
+      if (cancelled) {
+        assert.deepEqual(ghArgs.filter(([, endpoint]) => endpoint === jobRead[1]), [jobRead])
+        assert.deepEqual(ghArgs.filter(([verb, sub, , flag, field]) => verb === 'run' && sub === 'view' && flag === '--json' && field === 'jobs'), scanJobs ? [jobsRead] : [])
+      }
       if (repair) {
-        const failedCheck = cancelled ? { ...cancelledCheck, bucket: 'fail', originalBucket: 'cancel', failedStep: step } : { ...check, bucket: 'fail' }
-        assert.deepEqual(evidence[1].result.checks, [failedCheck])
+        const failedCheck = siblingFailure ? { ...packages, required: false, bucket: 'fail', originalBucket: 'cancel', failedStep: packagesStep }
+          : cancelled ? { ...cancelledCheck, bucket: 'fail', originalBucket: 'cancel', failedStep: step } : { ...check, bucket: 'fail' }
+        assert.equal(evidence[1].result.status, 'red')
+        assert.equal(evidence[1].result.reason, 'ci-red')
+        assert.deepEqual(evidence[1].result.checks, siblingFailure ? [infra, cancelledCheck, failedCheck] : [failedCheck])
         assert.equal(evidence[1].result.head, head)
         assert.deepEqual(f.rows.filter(({ event }) => event === 'commit').map((row) => row.head), [head, successor])
         const item = f.requests.find(({ id }) => id === turns[0].id).feedback[0]
@@ -3200,6 +3225,7 @@ test('the PR body states proof and suite honestly when no test is named, the lan
         assert.equal(item.severity, 'must-fix')
         assert.equal(item.checks[0].link, failedCheck.link)
         if (cancelled) {
+          assert.equal(item.checks[0].name, failedCheck.name)
           assert.deepEqual(item.checks[0].failingTests, [jobFailure])
           assert.deepEqual(item.checks[0].outputTail, [`not ok 1 - ${jobFailure}`])
         }

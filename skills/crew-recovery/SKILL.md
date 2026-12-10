@@ -113,6 +113,17 @@ usual recovery is to raise `proofTimeoutMs` in the lane worktree's
 rebasing, the finish pass uses the larger of the recorded and approved local
 settings. It falls back to the recorded limit if it cannot verify the change.
 
+A `base-build-unmeasured` stop means every unproven named test was green on
+the build, and its old-source run failed without naming any test file the
+proof copied. No builder or lead turn follows. The usual cause is the
+environment (a stale or missing build artifact, a toolchain fault), or a
+project runner that builds more than the named test's target. Read the
+proof's `outputFile` in the journal. Fix the environment or the runner. On
+an unpublished lane, then run `crew finish <lane> --return <file>`. Once the
+lane's PR is recorded, `--return` refuses with `finish-published`: fix the
+PR by hand while it is open, and close the lane out once it is merged or
+closed.
+
 A `seat-unmeasured` stop means the seat failed to produce a usable turn after
 its existing single rerun. Inspect both sessions and their `seat-turn` rows
 before choosing recovery. `sleep_credited_s` records seconds excluded from the

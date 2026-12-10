@@ -2493,7 +2493,7 @@ async function uncommittedLaneAtBase(shape, move, suiteGate = 'lane') {
 }
 
 test('pre-check moves do not spend publishing rechecks (#2403)', async () => {
-  for (const tier of ['build', 'judge', 'mechanical']) for (const mode of ['three', 'bound', 'skip-at-bound', 'proof-red', 'base-red']) {
+  for (const tier of ['build', 'judge', 'mechanical']) for (const mode of ['three', 'bound', 'skip-at-bound', 'proof-red', 'proof-unmeasured', 'base-red']) {
     const mechanical = tier === 'mechanical', baseRed = mode === 'base-red'
     if (mechanical && !['three', 'bound'].includes(mode)) continue
     const A = 'a'.repeat(40), moves = mode === 'three' ? 3 : 4
@@ -2502,14 +2502,21 @@ test('pre-check moves do not spend publishing rechecks (#2403)', async () => {
       rebase: answers({ ...MOVED, head: A }, { ...MOVED, onto: O }, ...Array(moves).fill({ ...MOVED, onto: O }), { ...MOVED, head: A, onto: O }),
       edit: (v) => { if (v.role === 'builder') v.details.subject = 'fix: lane'; return v },
     })
-    if (mode === 'skip-at-bound' || mode === 'proof-red') {
+    const unmeasuredReproof = mode === 'proof-unmeasured'
+    if (mode === 'skip-at-bound' || mode === 'proof-red' || unmeasuredReproof) {
       const run = f.deps.run, prove = f.deps.proveTests
       let comparisons = 0
-      f.deps.run = (input) => input.args.includes('--no-ext-diff') && ++comparisons % 3 === 0 && (mode === 'proof-red' || comparisons === 12)
+      f.deps.run = (input) => input.args.includes('--no-ext-diff') && ++comparisons % 3 === 0 && (mode === 'proof-red' || unmeasuredReproof || comparisons === 12)
         ? { ...green(), stdout: 'base.txt\0' } : run(input)
       if (mode === 'proof-red') f.deps.proveTests = async (input) => {
         const result = await prove(input)
         return input.base === 'HEAD' ? result : { status: 'red', reason: 'proof-unproven', rows: [], sleep_credited_s: 30 }
+      }
+      // A clean-disjoint reproof whose old-source build names no lane test stops at once (#2706).
+      if (unmeasuredReproof) f.deps.proveTests = async (input) => {
+        const result = await prove(input)
+        return input.base === 'HEAD' ? result : { status: 'red', reason: 'proof-unproven', rows: [{ file: 'lib.test.mjs', title: 'works', proven: false, reason: 'proof-not-red-on-base',
+          base: { state: null, reason: 'base-build-unmeasured' }, build: { state: 'green' } }] }
       }
     }
     const baseRuns = []
@@ -2523,6 +2530,11 @@ test('pre-check moves do not spend publishing rechecks (#2403)', async () => {
       }
     }
     const result = await f.go()
+    if (unmeasuredReproof) {
+      assert.deepEqual(result, stopped('base-build-unmeasured'), tier)
+      assert.equal(f.calls.filter((c) => c === 'proof').length, 2, tier)
+      continue
+    }
     if (baseRed) {
       assert.deepEqual(result, stopped('base-red'), tier)
       const { args } = f.seen['worktree-add']
@@ -3234,4 +3246,47 @@ test('a planner return whose plan_path is missing, a directory or carries a line
   const denied = fakes({ deps: { stat: async () => { throw Object.assign(new Error('denied'), { code: 'EACCES' }) } } })
   assert.equal((await denied.go()).reason, 'envelope-refused')
   assert.ok(denied.requests[1].repair.defects.some((d) => d.includes('plan_path') && d.includes('denied')))
+})
+
+test('a proof whose every unproven test is base-build-unmeasured and green on the build stops without a builder turn, after a sleep re-run and the base-red check (#2706)', async () => {
+  const row = (build) => ({ file: 'lib.test.mjs', title: 'works', proven: false, reason: 'proof-not-red-on-base', base: { state: null, reason: 'base-build-unmeasured' }, build })
+  const unmeasured = (build, extra = {}) => ({ status: 'red', reason: 'proof-unproven', rows: [row(build)], stdout: '', stderr: 'extern location does not exist', ...extra })
+  const proven = { status: 'green', reason: null, rows: [{ file: 'lib.test.mjs', title: 'works', proven: true }] }
+  const builderTurnsAfterProof = (f) => f.calls.slice(f.calls.indexOf('proof') + 1).filter((call) => call === 'seat:builder')
+  for (const mode of ['stop', 'build-not-green', 'mixed', 'slept', 'base-red']) {
+    const green = { state: 'green' }
+    const proof = mode === 'build-not-green' ? answers(unmeasured({ state: null, reason: 'no-report' }), proven)
+      : mode === 'slept' ? answers(unmeasured(green, { sleep_credited_s: 30 }), proven)
+      : mode === 'mixed' ? answers({ ...unmeasured(green), rows: [row(green), { ...row(green), title: 'other', base: { state: null, reason: 'base-test-uncompilable' } }] }, proven)
+      : unmeasured(green)
+    const f = fakes({ proof, spec: mode === 'base-red' ? { fastChecks: ['catalogue --check'], fastChecksTimeoutMs: 5000 } : {} })
+    if (mode === 'base-red') {
+      const run = f.deps.run
+      f.deps.run = (input) => input.command === 'catalogue' && input.cwd !== f.spec.cwd ? { ...redRun(), stderr: 'base catalogue diagnostic' } : run(input)
+    }
+    const outcome = await f.go()
+    const proofs = f.rows.filter((r) => r.event === 'check' && r.check === 'proof')
+    if (mode === 'stop') {
+      assert.deepEqual(outcome, stopped('base-build-unmeasured'))
+      assert.deepEqual(builderTurnsAfterProof(f), [])
+      assert.deepEqual(f.rows.findLast((r) => r.event === 'verdict').observation.rows, [row(green)])
+    }
+    if (mode === 'build-not-green' || mode === 'mixed') {
+      assert.equal(outcome.status, 'done', mode)
+      assert.deepEqual(builderTurnsAfterProof(f), ['seat:builder'])
+    }
+    if (mode === 'mixed') {
+      const tests = f.requests.filter((r) => r.role === 'builder').at(-1).feedback.find((item) => item.id === 'proof-unproven').tests
+      assert.deepEqual(tests.map((test) => test.base.reason), ['base-build-unmeasured', 'base-test-uncompilable'])
+    }
+    if (mode === 'slept') {
+      assert.equal(outcome.status, 'done', mode)
+      assert.equal(proofs.length, 2)
+      assert.deepEqual(builderTurnsAfterProof(f), [])
+    }
+    if (mode === 'base-red') {
+      assert.deepEqual(outcome, stopped('base-red'))
+      assert.equal(f.rows.findLast((r) => r.event === 'verdict').observation.command, 'catalogue --check')
+    }
+  }
 })

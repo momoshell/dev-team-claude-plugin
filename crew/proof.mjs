@@ -251,6 +251,7 @@ export async function proveTests(input = {}, deps = {}) {
     rows = tests.map(({ file, title }) => ({ file, title, base: notRun(), build: notRun(), proven: false, reason: null }))
     result = await withBaseWorktree({ cwd, base, timeoutMs, runCommand, onWorktreeSetup: deps.onWorktreeSetup }, async (root, tmp, entries) => {
       const runners = new Map()
+      const copiedPaths = new Set()
       for (const [i, row] of rows.entries()) {
         const paths = [row.file, ...(tests[i].support ?? [])]
         const entry = entries.find((e) => matchesGlob(row.file, e.match))
@@ -261,6 +262,7 @@ export async function proveTests(input = {}, deps = {}) {
           const dest = join(root, p)
           mkdirSync(dirname(dest), { recursive: true })
           copyFileSync(join(cwd, p), dest)
+          copiedPaths.add(p)
         }
       }
       for (const entry of new Set([...runners].filter(([row]) => !row.reason).map(([, entry]) => entry))) {
@@ -290,6 +292,12 @@ export async function proveTests(input = {}, deps = {}) {
           row[side] = hits?.length ? testState(hits) : events || (xml === undefined && (run.status === 'green' || (run.status === 'red' && listing?.status === 'green'))) ? { state: null, reason: 'title-unmatched', nearest: nearestTitle(candidates, row.title) } : { state: null, reason: side === 'base' ? 'base-does-not-build' : 'no-report' }
           if (side === 'base' && row.base.reason === 'base-does-not-build' && entry.manifest && await packageAbsent(cwd, base, row.file, entry.manifest, timeoutMs, runCommand)) row.base.reason = 'base-package-absent'
           if (side === 'base' && row.base.reason === 'base-does-not-build' && entry.newTestFile === true && await commitAbsent(cwd, base, row.file, timeoutMs, runCommand)) row.base.reason = 'base-test-absent'
+          if (side === 'base' && row.base.reason === 'base-does-not-build') {
+            const output = [run.stdout, run.stderr]
+            const names = (path) => output.some((stream) => typeof stream === 'string' && stream.includes(path))
+            if ([row.file, ...(tests[i].support ?? [])].some(names)) row.base.reason = 'base-test-uncompilable'
+            else if (![...copiedPaths].some(names)) row.base.reason = 'base-build-unmeasured'
+          }
         }
         if (row.reason) continue
         const baseProven = row.base.state === 'red' || row.base.reason === 'base-package-absent' || row.base.reason === 'base-test-absent'

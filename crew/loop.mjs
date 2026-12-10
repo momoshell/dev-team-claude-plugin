@@ -1230,7 +1230,11 @@ export async function runLoop(spec, deps = {}) {
       const result = await d.proveTests(input, { onWorktreeSetup: (setup) => emit('worktree-setup', setup) })
       if (!object(result) || result.status !== 'red' || result.reason !== 'proof-unproven' || !Array.isArray(result.rows)) return result
       const unproven = result.rows.filter((test) => test?.proven !== true)
-      if (!unproven.length || !unproven.every((test) => test?.reason === 'timeout'
+      if (!unproven.length) return result
+      if (unproven.every((test) => test?.base?.reason === 'base-build-unmeasured' && test.base.state === null)) {
+        return { ...result, status: 'unmeasured', reason: 'base-build-unmeasured' }
+      }
+      if (!unproven.every((test) => test?.reason === 'timeout'
         && [test.base, test.build].some((side) => side?.reason === 'timeout' && side.state === null))) return result
       return { ...result, status: 'unmeasured', reason: 'proof-timeout', proofTimeoutMs: timeoutMs ?? PROOF_TIMEOUT_DEFAULT_MS }
     }, { cwd, base, tests: namedTests, timeoutMs, lane: spec.id }, { row })
@@ -1872,6 +1876,7 @@ export async function runLoop(spec, deps = {}) {
           if (comparable && before.isDisjointFrom(baseChanges)) {
             const failed = await reproveCommit(rebased.head, rebased.onto)
             if (failed?.baseFailure) return stop('base-red', failed.baseFailure)
+            if (failed?.result.reason === 'base-build-unmeasured') return stop(failed.result.reason, journaled(failed.result))
             if (!failed) {
               recheckSkip = { ...scope, oldBase: currentBase, reason: 'clean-disjoint' }
               if (ciGate) reviewedTree = null
@@ -1887,6 +1892,7 @@ export async function runLoop(spec, deps = {}) {
               if (green && namedTests.length) {
                 const failed = await reproveCommit(rebased.head, rebased.onto)
                 if (failed?.baseFailure) return stop('base-red', failed.baseFailure)
+                if (failed?.result.reason === 'base-build-unmeasured') return stop(failed.result.reason, journaled(failed.result))
                 green = !failed && !await checkRebasedTree(rebased.head)
               }
               for (const command of republish ? [] : spec.fastChecks) {

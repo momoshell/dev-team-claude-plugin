@@ -246,13 +246,13 @@ test('a report with zero test cases is title-unmatched on both sides with neares
     writeFileSync(join(cwd, 'test.xml'), '')
     const result = await proveTests({ cwd, tests: [{ file: 'test.xml', title: 'works' }] })
     for (const side of ['base', 'build']) {
-      const expected = nearest === null ? { state: null, reason: side === 'base' ? 'base-does-not-build' : 'no-report' } : { state: null, reason: 'title-unmatched', nearest }
+      const expected = nearest === null ? { state: null, reason: side === 'base' ? 'base-build-unmeasured' : 'no-report' } : { state: null, reason: 'title-unmatched', nearest }
       assert.deepEqual(result.rows[0][side], expected)
     }
   }
 })
 
-test('a no-report run whose list succeeds is title-unmatched with the nearest listed name, and a failing list keeps the old reasons', async () => {
+test('a no-report run is title-unmatched with a successful list and unmeasured on base with a failing list', async () => {
   const cwd = scratchDir('proof-list-')
   git(cwd, 'init', '-q'); mkdirSync(join(cwd, '.crew'))
   writeFileSync(join(cwd, '.crew/project.json'), JSON.stringify({ proof: [{ match: '*.xml', run: 'node run.mjs', list: 'node list.mjs {file} {title} {report} {stem}' }] }))
@@ -271,7 +271,7 @@ console.log(' unrelated \\n  app::' + readFileSync('side', 'utf8').trim() + '::w
   writeFileSync(join(cwd, 'list.mjs'), 'process.exit(1)\n')
   git(cwd, 'add', 'list.mjs'); git(cwd, '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-qm', 'failing list')
   const failed = await proveTests({ cwd, tests })
-  for (const [side, reason] of [['base', 'base-does-not-build'], ['build', 'no-report']]) assert.deepEqual(failed.rows[0][side], { state: null, reason })
+  for (const [side, reason] of [['base', 'base-build-unmeasured'], ['build', 'no-report']]) assert.deepEqual(failed.rows[0][side], { state: null, reason })
 })
 
 test('a blank list in a proof entry is unmeasured invalid-project-config', async () => {
@@ -285,7 +285,7 @@ test('a blank list in a proof entry is unmeasured invalid-project-config', async
   }
 })
 
-test('a runner that writes no report on the old source is base-does-not-build, not red', async () => {
+test('a failed base run without a report or named path is base-build-unmeasured, not red', async () => {
   const cwd = scratchDir('proof-no-report-')
   git(cwd, 'init', '-q'); mkdirSync(join(cwd, '.crew')); mkdirSync(join(cwd, 'tests'))
   writeFileSync(join(cwd, '.crew/project.json'), JSON.stringify({ proof: [{ match: '**/*.xml', run: 'node build.mjs {file} {report}' }] }))
@@ -294,7 +294,7 @@ test('a runner that writes no report on the old source is base-does-not-build, n
   writeFileSync(join(cwd, 'build.mjs'), "import { copyFileSync } from 'node:fs'; copyFileSync(process.argv[2], process.argv[3])\n")
   writeFileSync(join(cwd, 'tests/report.xml'), '<testsuite><testcase name="works"/></testsuite>')
   const result = await proveTests({ cwd, tests: [{ file: 'tests/report.xml', title: 'works' }] })
-  assert.deepEqual(result.rows[0].base, { state: null, reason: 'base-does-not-build' })
+  assert.deepEqual(result.rows[0].base, { state: null, reason: 'base-build-unmeasured' })
   assert.equal(result.rows[0].build.state, 'green'); assert.equal(result.rows[0].reason, 'proof-not-red-on-base')
   for (const xml of ['<testsuite><testcase name="works"/>', 'not XML']) {
     writeFileSync(join(cwd, 'tests/report.xml'), xml)
@@ -356,9 +356,9 @@ test('a proof entry whose newTestFile is not a boolean is invalid-project-config
   }
 })
 
-test('an existing test file that writes no report on the old source stays base-does-not-build with newTestFile', async () => {
+test('newTestFile does not prove an existing test file on a failed base run without diagnostics', async () => {
   const result = await proveTests({ cwd: newTestFileProof({ present: true }), tests: [{ file: 'crates/a/tests/m.xml', title: 'works' }] })
-  assert.equal(result.rows[0].base.reason, 'base-does-not-build'); assert.equal(result.rows[0].proven, false)
+  assert.equal(result.rows[0].base.reason, 'base-build-unmeasured'); assert.equal(result.rows[0].proven, false)
 })
 
 test('a differently cased test file does not prove an existing file absent', async () => {
@@ -366,15 +366,15 @@ test('a differently cased test file does not prove an existing file absent', asy
   const file = 'crates/a/tests/M.xml'
   const result = await proveTests({ cwd, tests: [{ file, title: 'works' }] })
   if (existsSync(join(cwd, file))) {
-    assert.equal(result.rows[0].base.reason, 'base-does-not-build')
+    assert.equal(result.rows[0].base.reason, 'base-build-unmeasured')
     assert.equal(result.rows[0].build.state, 'green')
   } else assert.equal(result.rows[0].reason, 'unsafe-path')
   assert.notEqual(result.rows[0].base.reason, 'base-test-absent'); assert.equal(result.rows[0].proven, false)
 })
 
-test('an entry without newTestFile reads a new test file as base-does-not-build', async () => {
+test('a new test file without newTestFile stays unproven on a failed base run without diagnostics', async () => {
   const result = await proveTests({ cwd: newTestFileProof({ optIn: false }), tests: [{ file: 'crates/a/tests/m.xml', title: 'works' }] })
-  assert.equal(result.rows[0].base.reason, 'base-does-not-build'); assert.equal(result.rows[0].proven, false)
+  assert.equal(result.rows[0].base.reason, 'base-build-unmeasured'); assert.equal(result.rows[0].proven, false)
 })
 
 function newPackageProof({ manifest = true, present = false } = {}) {
@@ -400,7 +400,7 @@ test('a test in a package the build adds is proven as base-package-absent when t
   writeFileSync(join(cwd, 'pkg.json'), '{}')
   symlinkSync('../../pkg.json', join(cwd, 'crates/new/pkg.json'))
   const unsafe = await proveTests({ cwd, tests: [{ file: 'crates/new/tests/x.xml', title: 'works' }] })
-  assert.deepEqual(unsafe.rows[0].base, { state: null, reason: 'base-does-not-build' })
+  assert.deepEqual(unsafe.rows[0].base, { state: null, reason: 'base-build-unmeasured' })
   assert.equal(unsafe.rows[0].proven, false)
 })
 
@@ -429,7 +429,7 @@ test('a differently cased manifest does not prove a broken package absent', asyn
   writeFileSync(join(cwd, '.crew/project.json'), JSON.stringify({ proof: [{ match: '**/*.xml', run: 'node build.mjs {file} {report}', manifest: 'PKG.json' }] }))
   git(cwd, 'add', '.crew/project.json'); git(cwd, '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-qm', 'case mismatch')
   const result = await proveTests({ cwd, tests: [{ file: 'crates/new/tests/x.xml', title: 'works' }] })
-  assert.deepEqual(result.rows[0].base, { state: null, reason: 'base-does-not-build' })
+  assert.deepEqual(result.rows[0].base, { state: null, reason: 'base-build-unmeasured' })
   assert.equal(result.rows[0].reason, 'proof-not-red-on-base'); assert.equal(result.rows[0].proven, false)
 })
 
@@ -440,21 +440,21 @@ test('a missing build manifest does not prove a package absent', async () => {
   assert.equal(absent.rows[0].base.reason, 'base-package-absent')
   rmSync(join(cwd, 'crates/new/pkg.json'))
   const result = await proveTests({ cwd, tests })
-  assert.deepEqual(result.rows[0].base, { state: null, reason: 'base-does-not-build' })
+  assert.deepEqual(result.rows[0].base, { state: null, reason: 'base-build-unmeasured' })
   assert.equal(result.rows[0].reason, 'proof-not-red-on-base'); assert.equal(result.rows[0].proven, false)
 })
 
-test('a package present on the old source that writes no report stays base-does-not-build', async () => {
+test('a package present on the old source stays unproven on a failed base run without diagnostics', async () => {
   const cwd = newPackageProof({ present: true })
   const result = await proveTests({ cwd, tests: [{ file: 'crates/new/tests/x.xml', title: 'works' }] })
-  assert.deepEqual(result.rows[0].base, { state: null, reason: 'base-does-not-build' })
+  assert.deepEqual(result.rows[0].base, { state: null, reason: 'base-build-unmeasured' })
   assert.equal(result.rows[0].reason, 'proof-not-red-on-base'); assert.equal(result.rows[0].proven, false)
 })
 
-test('an entry with no manifest key reads an absent package as base-does-not-build', async () => {
+test('an absent package without a manifest key stays unproven on a failed base run without diagnostics', async () => {
   const cwd = newPackageProof({ manifest: false })
   const result = await proveTests({ cwd, tests: [{ file: 'crates/new/tests/x.xml', title: 'works' }] })
-  assert.deepEqual(result.rows[0].base, { state: null, reason: 'base-does-not-build' })
+  assert.deepEqual(result.rows[0].base, { state: null, reason: 'base-build-unmeasured' })
   assert.equal(result.rows[0].reason, 'proof-not-red-on-base'); assert.equal(result.rows[0].proven, false)
 })
 

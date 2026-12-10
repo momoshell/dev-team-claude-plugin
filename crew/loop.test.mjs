@@ -2947,33 +2947,54 @@ test('a moved-head recheck uses full review when scope is unmeasured and scoped 
     const { scope, review, reason, reviewed: r, onto, rebased: h } = rows[0]
     assert.deepEqual({ scope, review, reason, reviewed: r, onto, rebased: h }, { scope: 'unmeasured', review: 'full', reason: 'scope-unmeasured', reviewed, onto: O, rebased })
   }
-  for (const [mode, failed] of [['failed', 0], ['failed', 1], ['failed', 2], ['missing', 2], ['truncated', 2], ['shared'], ['rename'], ['changed'], ['lock-file-write']]) {
+  for (const [mode, failed] of [['failed', 0], ['failed', 1], ['failed', 2], ['missing', 2], ['truncated', 2], ['shared'], ['rename'], ['changed'], ['lock-file-write'], ['base-build-unmeasured'], ['base-red']]) {
     const writes = mode === 'lock-file-write'
+    const baseRed = mode === 'base-red', reproofStops = baseRed || mode === 'base-build-unmeasured'
+    const lockfile = writes || reproofStops
     const scoped = failed === undefined && !writes
-    const f = fakes({ spec: { tier: 'judge', ...(writes ? { fastChecks: ['fast-check'] } : {}) },
+    const f = fakes({ spec: { tier: 'judge', ...(lockfile ? { fastChecks: ['fast-check'] } : {}) },
       rebase: answers({ ...MOVED, head: A }, { ...MOVED, onto: O }, { ...MOVED, head: C }),
       cleanHead: MOVED.head,
       ...(writes ? { reviewPaths: ' M Cargo.lock\0', paths: 'M  Cargo.lock\0' } : {}),
       checkedTree: () => ({ ...green(), stdout: String(1 + f.calls.filter((c) => c === 'uncommit').length).repeat(40) }),
       commit: answers({ status: 'green', reason: null, head: A }, { status: 'green', reason: null, head: C }) })
+    const proofBases = []
+    if (reproofStops) {
+      const prove = f.deps.proveTests
+      f.deps.proveTests = async (input) => {
+        proofBases.push(input.base)
+        const result = await prove(input)
+        return input.base === `${MOVED.head}^` ? { status: 'red', reason: 'proof-unproven', rows: [{ file: 'lib.test.mjs', title: 'works', proven: false, reason: 'proof-not-red-on-base',
+          base: { state: null, reason: 'base-build-unmeasured' }, build: { state: 'green' } }] } : result
+      }
+    }
     const run = f.deps.run
     let comparisons = 0, wrote = false
     f.deps.run = (input) => {
       if (input.command === 'fast-check') {
-        if (input.cwd !== f.spec.cwd) return green()
-        wrote = comparisons === 3
+        if (input.cwd !== f.spec.cwd) return baseRed ? { ...redRun(), stderr: 'base fast-check diagnostic' } : green()
+        wrote = writes && comparisons === 3
         return wrote ? redRun() : green()
       }
       if (input.args[0] === 'status' && wrote && !f.calls.includes('uncommit')) return { ...green(), stdout: ' M Cargo.lock\0' }
       if (!input.args.includes('--no-ext-diff')) return run(input)
       const comparison = comparisons++
       if (comparison === failed) return mode === 'failed' ? redRun() : { ...green(), stdout: mode === 'truncated' ? 'base.txt' : undefined }
-      let stdout = writes ? 'Cargo.lock\0' : 'lib.mjs\0'
+      let stdout = lockfile ? 'Cargo.lock\0' : 'lib.mjs\0'
       if (mode === 'changed') stdout = ['lib.mjs\0', 'other.mjs\0', 'base.txt\0'][comparison]
       if (mode === 'rename' && comparison === 2) stdout = input.args.includes('--no-renames') ? 'lib.mjs\0other.mjs\0' : 'other.mjs\0'
       return { ...green(), stdout }
     }
-    assert.equal((await f.go()).status, 'done', mode)
+    const outcome = await f.go()
+    if (reproofStops) {
+      assert.deepEqual(outcome, stopped(mode), mode)
+      assert.deepEqual(proofBases, ['HEAD', `${MOVED.head}^`], mode)
+      assert.equal(f.calls.slice(f.calls.lastIndexOf('proof') + 1).includes('seat:builder'), false, mode)
+      if (baseRed) assert.deepEqual(f.rows.at(-1).observation, { onto: O, command: 'fast-check', outputTail: ['base fast-check diagnostic'] })
+      else assert.equal(f.rows.find((r) => r.event === 'check' && r.check === 'base-fast-check' && r.onto === O)?.result.status, 'green')
+      continue
+    }
+    assert.equal(outcome.status, 'done', mode)
     assert.equal(f.calls.filter((c) => c === 'uncommit').length, 1, mode)
     assert.equal(f.calls.filter((c) => c === 'suite').length, 2, mode)
     for (const role of ['reviewer', 'tech-lead']) {

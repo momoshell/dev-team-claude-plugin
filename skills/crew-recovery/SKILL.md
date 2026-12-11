@@ -107,11 +107,20 @@ close out after merge or use `--discard` after the PR is closed.
 
 A `proof-timeout` stop means every unproven named test timed out on the old
 source or the build. No builder or lead turn follows. The verdict observation
-names the tests, the side that timed out and the `proofTimeoutMs` used. The
-usual recovery is to raise `proofTimeoutMs` in the lane worktree's
+names the tests, the side that timed out and the `proofTimeoutMs` used. If
+no PR is recorded, raise `proofTimeoutMs` in the lane worktree's
 `.crew/project.json`, then run `crew finish <lane> --return <file>`. After
-rebasing, the finish pass uses the larger of the recorded and approved local
-settings. It falls back to the recorded limit if it cannot verify the change.
+rebasing, the finish pass uses the larger of the recorded and local limits
+only if the edit is staged or the loop will stage it. If the finish pass
+cannot verify the change, it uses the recorded limit. The raise ships in
+the lane's PR: `--accept` refuses with `onboarding-stale` if the measured
+commit does not carry a `proofTimeoutMs` at least as large as the budget
+proof used.
+
+If the lane already has a recorded PR, `--return` refuses with
+`finish-published`. Fix the PR branch by hand while the PR is open. Run
+`crew closeout <lane>` after merge, or `crew closeout <lane> --discard` if
+the PR was closed without merging.
 
 A `base-report-malformed` stop means every unproven test was green on the
 build and its base runner exited 0 but wrote a JUnit report that proof could

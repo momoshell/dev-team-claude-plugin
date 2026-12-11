@@ -124,6 +124,8 @@ Authors write bare `issue N` pointers in `## Context`, not a `## Referenced issu
 
 Reviewer and tech-lead prompts end with a `## Do-not-flag list`: the reviewed repository's own copy when it has one, otherwise the plugin's `skills/review-procedure/references/do-not-flag.md`, which names the override path.
 
+A done reviewer or tech-lead return includes `quality`, even when empty. It holds up to three report-only items under the [reviewer charter](agents/reviewer.md). Items do not affect findings, verdicts or builder feedback. The PR body shows each role's latest list in `## Quality` after `## Open points` if present. Empty lists add no section. A fresh review replaces its role's list; an unchanged-tree pass reuses it. A finish-ready body's quality list comes only from the finish review. A mechanical lane has no quality list.
+
 On judge lanes, review rounds start the reviewer and tech-lead independently on the same checked tree after a green suite (after proof in `ci` mode), including raised lanes and full moved-head rechecks. A lock-file recheck starts both seats after proof and fast checks instead. A proof-only publishing rebase starts neither seat. The tech-lead stage remains `second-review`. The loop waits for both returns before giving the builder both seats' findings and omission notices in one feedback list, or publishing after both pass. A halt from either seat drains and journals its sibling before the loop returns stopped. Ordinary publishing rechecks are free. Build and mechanical lanes and fixed-plan `crew finish --return` passes do not seat the tech-lead. A judge `crew finish --rebase` pass on a crew-finished lane seats both reviewers when review runs and counts those turns against its own budget.
 
 On non-finish build lanes in `lane` mode, once all reviews return a valid `changes-needed` verdict, the loop requests cancellation of a still-running suite. Before another builder turn, it proves the POSIX process group absent and its pipes closed; if cleanup cannot be proven, it keeps the ordinary wait/completion/deadline path. Completed suites, red or green, keep their results, and passing reviews still wait for the suite. A cancelled suite journals `status: 'cancelled'` with elapsed `seconds` and retained output, not green or red. It adds no suite-repair finding and cannot supply the PR's suite citation; publication still needs a later green suite. The cost is potentially learning of a red-suite failure one round later. This cancellation rule does not apply to judge, mechanical, finish, proof or setup runs. See the dated issue-2459 amendment in [ADR-054 §2](../docs/adr/adr-054-each-tier-runs-its-own-loop.md).
@@ -234,7 +236,8 @@ stopped lane.
 For a crew-finished lane, admission uses the head recorded in the journal. A
 builder-resolved conflict gets fresh proof and full review; a clean rebase uses
 the publishing recheck scope. The loop updates the PR body with open review
-points and builder notes, and updates it again when required CI checks pass.
+points, the latest quality list from each role and builder notes. It updates the
+body again when required CI checks pass.
 
 For a lane closed with `crew record-pr`, admission pins the live PR head only
 if it matches the local tip. The loop skips proof and review and leaves the PR
@@ -248,7 +251,7 @@ Set `suiteSlots` only in `.crew/project.json`, to an integer from 1 to 8 (defaul
 
 Set `reviewPartLines` in `.crew/project.json` to a positive safe integer to split large reviews. Unset, or at or below the limit, the reviewer takes one turn. The limit counts added plus deleted lines in the checked diff, or the review delta in later rounds. Paths in directories named `test`, `tests` or `__tests__`, and files named like `*.test.*`, `*.spec.*`, `test_*.py` or `*_test.*`, count zero but are still assigned. Binary and mode-only changes also count zero. Renames are counted as a deletion and an addition.
 
-Above the limit, the loop packs changed paths by directory up to the limit and gives an oversized file its own part. Each part gets a concurrent reviewer turn with the whole diff as context. Two or more parts get one extra turn to check their seams. The five-finding limit is per turn; any must-fix blocks the round. All of those turns spend one review round together. The judge's tech-lead review is not split.
+Above the limit, the loop packs changed paths by directory up to the limit and gives an oversized file its own part. Each part gets a concurrent reviewer turn with the whole diff as context. Two or more parts get one extra turn to check their seams. The five-finding limit is per turn; any must-fix blocks the round. All of those turns spend one review round together. The loop takes the first three quality items in assignment order for the logical reviewer. The judge's tech-lead review is not split.
 
 `crew start` reads the personal file once and snapshots the effective lock and project count for the lane, including planning resumes, finish passes and publishing-rebase rechecks. Edits do not affect running lanes or require re-onboarding. A missing personal file is fine. If the file cannot otherwise be read, is not a JSON object, or has a non-boolean `suiteLock`, start names the file and key and refuses before creating a worktree. `suiteGate` is validated separately. Onboarding does not read the personal file. Proof, worktree setup, onboarding and builder checks are not locked, and lane concurrency is unchanged.
 
@@ -406,7 +409,7 @@ A frontmatter tier override replaces only the fields it names and keeps a raw ov
 |---|---|---|
 | `planner` | explores the code and writes the plan: criteria, properties with tests, and tasks | none (task dir only) |
 | `builder` | edits the repo and names tests to prove | the only seat that writes the repo |
-| `reviewer` | verdict, requirements, ranked findings, failure modes and coverage | none |
+| `reviewer` | verdict, requirements, ranked findings, quality, failure modes and coverage | none |
 | `lead` | answers an escalation with one closed decision | none |
 | `tech-lead` | judge loop's automatic second review | none |
 

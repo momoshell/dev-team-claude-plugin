@@ -236,6 +236,11 @@ function promptObservation(observation) {
     return items.some((item, i) => !Object.is(item, observation[i])) ? items : observation
   }
   if (!plainObject(observation)) return observation
+  // A stopped review's envelope is context, not a source of quality feedback for the finish.
+  if (['reviewer', 'tech-lead'].includes(observation.role) && plainObject(observation.details) && Object.hasOwn(observation.details, 'quality')) {
+    const { quality, ...details } = observation.details
+    observation = { ...observation, details }
+  }
   const clip = [observation.stdout, observation.stderr].some((stream) => typeof stream === 'string' && stream.length > SUITE_TAIL_MAX)
   let changed = clip
   const entries = Object.entries(observation).flatMap(([key, value]) => {
@@ -414,6 +419,8 @@ export async function runLoop(spec, deps = {}) {
     && Array.isArray(bodySeed.findings) && bodySeed.findings.every((entry) => plainObject(entry)
       && ['reviewer', 'tech-lead'].includes(entry.role) && entry.finding?.severity === 'should-fix'
       && validateEnvelope(entry.role, { role: entry.role, id: 'seed', status: 'done', summary: 'Open point', details: { verdict: 'pass', findings: [entry.finding] } }, { archived: true }).defects.length === 0)
+    && (!Object.hasOwn(bodySeed, 'quality') || (plainObject(bodySeed.quality) && Object.entries(bodySeed.quality).every(([role, quality]) => ['reviewer', 'tech-lead'].includes(role)
+      && validateEnvelope(role, { role, id: 'seed', status: 'done', summary: 'Quality', details: { verdict: 'pass', findings: [], quality } }, { archived: true }).defects.length === 0)))
     && Array.isArray(bodySeed.notes) && bodySeed.notes.every((note) => plainObject(note) && typeof note.text === 'string' && note.text.trim()
       && typeof note.file === 'string' && /^task\/(?:builder-\d+\.json|journal\.jsonl)$/.test(note.file)))
   if (republish !== undefined && !(finishEntry && !planning && plainObject(republish) && object(republish.pr)
@@ -500,6 +507,7 @@ export async function runLoop(spec, deps = {}) {
     for (const entry of details.closed ?? []) open.delete(entry.id)
   }
   for (const { role, finding } of bodySeed?.findings ?? []) rememberFindings(role, { findings: [finding] })
+  const latestQuality = { reviewer: [], 'tech-lead': [], ...bodySeed?.quality }
   const openReviewFindings = () => [...openFindings.reviewer.values(), ...(tier === 'judge' && !isFinish ? openFindings['tech-lead'].values() : [])]
     .sort((a, b) => a.order - b.order).map(({ finding }) => finding)
   // Before review, a previous must-fix is still open until the reviewing seat closes it.
@@ -1032,6 +1040,7 @@ export async function runLoop(spec, deps = {}) {
       findings,
       closed: details.flatMap((detail) => detail.closed ?? []),
       findings_omitted: omissions,
+      quality: details.flatMap((detail) => detail.quality).slice(0, 3),
       requirements: details.flatMap((detail) => detail.requirements),
       failure_modes: details.flatMap((detail) => detail.failure_modes),
       coverage: { read: [...new Set(details.flatMap((detail) => detail.coverage.read))], complete: details.every((detail) => detail.coverage.complete) },
@@ -1496,6 +1505,8 @@ export async function runLoop(spec, deps = {}) {
     }
     const laneBody = (planSections, head, ci) => {
       const open = openReviewFindings()
+      const quality = Object.entries(latestQuality).flatMap(([role, items]) => items.map((item) =>
+        `- ${role} (${item.class}): ${oneLine(item.location)}: ${oneLine(item.summary)} Better: ${oneLine(item.better)}`))
       const issue = /^issue ([1-9]\d*)$/.exec(spec.source)
       const closing = issue && (spec.closes ?? []).includes(Number(issue[1]))
       const proved = [...provedTests.entries()].filter(([key]) => !republish || lastProved.has(key)).map(([, row]) => row)
@@ -1530,6 +1541,7 @@ export async function runLoop(spec, deps = {}) {
             : republish ? ['Proof: no test was named for this build.'] : !isFinish && !testsRequired ? ['Proof: no criterion is machine-checked.'] : ['Proof: unmeasured.']),
         ...suiteMeasurements(republish ? null : recheckSkip?.reviewed),
         ...(open.length ? ['', '## Open points', ...open.map((f) => `- ${oneLine(f.summary)} (${oneLine(f.location)})`)] : []),
+        ...(quality.length ? ['', '## Quality', ...quality] : []),
         ...planSections.flatMap((section) => ['', section]),
       ].join('\n')
     }
@@ -1775,6 +1787,7 @@ export async function runLoop(spec, deps = {}) {
           if (review) {
             priorFindings = review.details.findings
             rememberFindings('reviewer', review.details)
+            latestQuality.reviewer = review.details.quality
             if (freeReview || !reservePending) reviewedTree = checkedTree
             if (!freeReview && reservePending) {
               reservePending = false
@@ -1790,6 +1803,7 @@ export async function runLoop(spec, deps = {}) {
           if (secondReview) {
             secondFindings = secondReview.details.findings
             rememberFindings('tech-lead', secondReview.details)
+            latestQuality['tech-lead'] = secondReview.details.quality
             if (secondReview.details.verdict === 'changes-needed') reviewRed = true
           }
           if (suite?.status === 'red' || reviewRed) {
@@ -1821,6 +1835,7 @@ export async function runLoop(spec, deps = {}) {
         reviewedTree = checkedTree
         priorFindings = review.details.findings
         rememberFindings('reviewer', review.details)
+        latestQuality.reviewer = review.details.quality
         finishReviews.push({ verdict: review.details.verdict, findings: review.details.findings })
         await emit('verdict', { status: 'reviewed', verdict: review.details.verdict, findings: review.details.findings, ...(uncountedReview ? { counted: false } : {}) })
         if (review.details.verdict === 'changes-needed') {

@@ -307,7 +307,8 @@ export const LEAD_DECISIONS = Object.freeze(['bounce', 'accept', 'escalate'])
 export const FINDING_SEVERITIES = Object.freeze(['must-fix', 'should-fix', 'consider'])
 export const FINDING_DISPOSITIONS = Object.freeze(['auto-fix', 'ask-user', 'no-op'])
 const FINDING_ID = /^[A-Za-z0-9_-]{1,64}$/
-const REVIEW_KEYS = Object.freeze(['verdict', 'findings', 'requirements', 'failure_modes', 'coverage'])
+const QUALITY_CLASSES = Object.freeze(['reuse', 'shape'])
+const REVIEW_KEYS = Object.freeze(['verdict', 'findings', 'quality', 'requirements', 'failure_modes', 'coverage'])
 const DETAIL_KEYS = Object.freeze({
   planner: ['subject', 'plan_path', 'tests', 'files_in_scope'],
   builder: ['summary'],
@@ -323,7 +324,8 @@ const OPTIONAL_DETAIL_KEYS = Object.freeze({
   'tech-lead': ['question', 'closed', 'findings_omitted'],
   lead: ['question', 'target', 'instructions'],
 })
-const ARCHIVED_OPTIONAL = Object.freeze({ planner: ['tests', 'files_in_scope'], reviewer: ['requirements', 'failure_modes', 'coverage'], 'tech-lead': ['requirements', 'failure_modes', 'coverage'] })
+const ARCHIVED_REVIEW_OPTIONAL = Object.freeze(['quality', 'requirements', 'failure_modes', 'coverage'])
+const ARCHIVED_OPTIONAL = Object.freeze({ planner: ['tests', 'files_in_scope'], reviewer: ARCHIVED_REVIEW_OPTIONAL, 'tech-lead': ARCHIVED_REVIEW_OPTIONAL })
 // ADR-055 §8: archived planner returns still carry these fields.
 const LEGACY_DETAIL_KEYS = Object.freeze({
   planner: ['acceptance', 'gate_path', 'gate_cmd', 'mutations'],
@@ -340,6 +342,10 @@ const DETAIL_RULES = {
   judge: [(v) => nonempty(v) && !/[\x00-\x1f\x7f]/.test(v), 'is a one-line reason the lane needs judge review'],
   summary: [nonempty, 'is a nonempty string'],
   verdict: [(v) => REVIEW_VERDICTS.includes(v), `is one of ${REVIEW_VERDICTS.join(', ')}`],
+  quality: [(v) => Array.isArray(v) && v.length <= 3 && v.every((item) => plain(item) && QUALITY_CLASSES.includes(item.class)
+    && [item.id, item.location, item.summary, item.better].every((field) => nonempty(field) && field.trim())
+    && (item.class === 'reuse' ? Object.keys(item).length === 6 && nonempty(item.existing) && item.existing.match(/^([^\r\n]+):[1-9]\d*(?:-[1-9]\d*)?$/)?.[1].trim() : Object.keys(item).length === 5)),
+  `is a list of at most three {id, class, location, summary, better} with nonblank strings, class one of ${QUALITY_CLASSES.join(', ')}, and existing as path:line or path:line-line for reuse only`],
   decision: [(v) => LEAD_DECISIONS.includes(v), `is one of ${LEAD_DECISIONS.join(', ')}`],
   tests: [(v) => Array.isArray(v) && v.every((t) => plain(t) && Object.keys(t).every((k) => ['file', 'title', 'support'].includes(k)) && nonempty(t.file) && nonempty(t.title) && (!Object.hasOwn(t, 'support') || (Array.isArray(t.support) && t.support.length > 0 && t.support.every(nonempty)))), 'is a list of {file, title, support?} with nonempty strings and optional nonempty support list'],
   notes: [nonempty, 'is a nonempty string'],

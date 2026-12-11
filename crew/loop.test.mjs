@@ -143,7 +143,7 @@ function fakes(options = {}) {
           const turns = second ? ++secondTurns : ++reviewTurns
           const changes = turns <= (second ? options.secondReview ?? 0 : options.review ?? 0)
           const current = second ? { ...finding, id: 'T1' } : finding
-          return { verdict: changes ? 'changes-needed' : 'pass', findings: changes ? [current] : [], requirements: [{ requirement: 'build', status: 'met', evidence: 'read' }], failure_modes: [], coverage: { read: ['lib.mjs'], complete: true }, closed: request.feedback.filter((f) => f.id && !(changes && f.id === current.id)).map((f) => ({ id: f.id, evidence: 'fixed' })) }
+          return { verdict: changes ? 'changes-needed' : 'pass', findings: changes ? [current] : [], quality: [], requirements: [{ requirement: 'build', status: 'met', evidence: 'read' }], failure_modes: [], coverage: { read: ['lib.mjs'], complete: true }, closed: request.feedback.filter((f) => f.id && !(changes && f.id === current.id)).map((f) => ({ id: f.id, evidence: 'fixed' })) }
         })(),
   })
   const measured = (name, result) => async (input) => {

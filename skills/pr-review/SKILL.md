@@ -27,7 +27,12 @@ do-not-flag list in their prompt.
 
 ## Critical rules
 
-- A hand-rolled shape where the ladder in skills/code-less/SKILL.md names an accepted one is a finding.
+- In `/review`, a hand-rolled shape where the ladder in
+  `skills/code-less/SKILL.md` names an accepted one is a finding. In a lane,
+  report evidenced reuse and function shape in `quality` under the rubric in
+  `crew/agents/reviewer.md`. Quality is report-only. Correctness defects and
+  other over-building, such as dead code or a missed standard-library helper,
+  still follow the lane's finding rules: name a concrete failure, not style.
 - State a finding as *state → wrong observable* in one sentence, or grade it a
   consider; this is the measured distinction in F10 and F11.
 - **Falsify before you write.** A candidate survives only when its input, call
@@ -62,7 +67,7 @@ Adapted from ponytail-review by Dietrich Gebert (MIT).
 
 ## Rubric, ordered by measured yield
 
-When this rubric finds over-building, open the finding's `summary` with one of the five complexity tags in `references/findings-shape.md` and name what to use instead. The finding carries no `category` key.
+For complexity findings, open the `summary` with one of the five tags in `references/findings-shape.md` and name what to use instead. The finding carries no `category` key. In a lane, apply the `quality` rule above before using row 8b.
 
 | # | area | exhibit | measured |
 |---|---|---|---|
@@ -74,7 +79,7 @@ When this rubric finds over-building, open the finding's `summary` with one of t
 | 6 | rendering joined by array position | F9 | 71% must-fix (10 of 14) |
 | 7 | vacuous tests / surviving mutations | F13 | 24% must-fix (11 of 46) |
 | 8 | plan conformance and out-of-plan edits | F12 | 0 must-fix in 5 out-of-plan |
-| 8b | shape: a new single-caller or one-line helper; a function mixing I/O, logic and logging; a parameter used only for a log line; a parameter name disagreeing with its type; nesting growth; non-null assertions; comments narrating review history | none | unmeasured; no exhibit or yield claimed; should-fix; must-fix only when it hides a correctness defect |
+| 8b | complexity: a new single-caller or one-line helper; a function mixing I/O, logic and logging; a parameter used only for a log line; a parameter name disagreeing with its type; nesting growth; non-null assertions; comments narrating review history | none | unmeasured; no exhibit or yield claimed; should-fix; must-fix only when it hides a correctness defect |
 | 9 | stale comments, docs, charters | F12 | 0 must-fix in 23 |
 | 10 | carried-forward findings | F12 | 0 must-fix in 10 |
 

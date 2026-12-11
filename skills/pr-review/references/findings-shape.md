@@ -20,9 +20,9 @@ The reviewer envelope's finding is a different object — `{id, severity,
 location, summary, disposition, patch, trigger, start_line, end_line, uncertain}` — declared in the reviewer definition
 (`crew/agents/reviewer.md`) and enforced by `crew/protocols.mjs`. Never fill one shape with the other's keys. The scout
 shape is for one narrow, cited answer; the reviewer shape is the optional finding
-entry in a review envelope. A reviewer must-fix needs `trigger`; the line fields and `uncertain` are optional. Reviewer details also carry `requirements`, `failure_modes` and `coverage`, with optional `closed` and `findings_omitted`.
+entry in a review envelope. A reviewer must-fix needs `trigger`; the line fields and `uncertain` are optional. Reviewer details also carry `requirements`, `failure_modes`, `coverage` and a separate report-only `quality` list, with optional `closed` and `findings_omitted`.
 
-A complexity finding (over-building) has no field of its own: the reviewer finding is closed to the keys above. Open the `summary` with one tag, then name what to cut and its replacement: `delete` (dead code, unused flexibility), `stdlib` (a hand-rolled thing the standard library ships), `native` (a dependency for what the platform does), `yagni` (one implementation, one caller, config nobody sets) or `shrink` (same logic, fewer lines). Every such finding names a concrete replacement, never only a complaint. Scope is complexity only; correctness, security and performance go through the normal findings.
+A complexity finding (over-building) has no field of its own: the reviewer finding is closed to the keys above. Open the `summary` with one tag, then name what to cut and its replacement: `delete` (dead code, unused flexibility), `stdlib` (a hand-rolled thing the standard library ships), `native` (a dependency for what the platform does), `yagni` (one implementation, one caller, config nobody sets) or `shrink` (same logic, fewer lines). Every such finding names a concrete replacement, never only a complaint. The lane exception for reuse and function shape is in `skills/pr-review/SKILL.md`. Correctness, security and performance go through the normal findings.
 Close the summary of the review with the total removable code as `net: -N lines possible`.
 
 The disposition set is exactly: `auto-fix` · `ask-user` · `no-op`

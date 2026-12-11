@@ -2496,10 +2496,15 @@ async function uncommittedLaneAtBase(shape, move, suiteGate = 'lane') {
   g('init', '-qb', 'main'); g('config', 'user.name', 'Test'); g('config', 'user.email', 'test@example.invalid')
   writeFileSync(join(cwd, 'lib.mjs'), 'old\n'); writeFileSync(join(cwd, 'deleted.txt'), 'delete me\n')
   const started = join(taskDir, 'compile-started'), release = join(taskDir, 'compile-release'), tracePath = join(taskDir, 'proof.jsonl')
-  let overlapped = false
+  const otherStarted = join(taskDir, 'other-started'), otherRelease = join(taskDir, 'other-release')
+  let overlapped = false, otherOverlapped = false
   if (skip) {
     mkdirSync(join(cwd, '.crew'))
-    writeFileSync(join(cwd, '.crew/project.json'), JSON.stringify({ proof: [{ match: 'lib.test.mjs', build: 'node proof-fixture.mjs build', run: 'node proof-fixture.mjs run {file} {report}' }] }))
+    const run = 'node proof-fixture.mjs run {file} {report}'
+    writeFileSync(join(cwd, '.crew/project.json'), JSON.stringify({ proof: [
+      { match: 'lib.test.mjs', build: 'node proof-fixture.mjs build', run },
+      { match: 'other.test.mjs', build: 'node proof-fixture.mjs other', run },
+    ] }))
     writeFileSync(join(cwd, 'lib.test.mjs'), 'lane\n')
     writeFileSync(join(cwd, 'proof-fixture.mjs'), `import { appendFileSync, existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
@@ -2516,8 +2521,18 @@ if (process.argv[2] === 'build') {
     if (!existsSync(${JSON.stringify(release)})) process.exit(1)
   }
   writeFileSync('artifact', artifact)
+} else if (process.argv[2] === 'other') {
+  writeFileSync('artifact', 'other')
+  record('other', 'other')
+  writeFileSync(${JSON.stringify(otherStarted)}, '')
+  const deadline = Date.now() + 15000
+  while (!existsSync(${JSON.stringify(otherRelease)}) && Date.now() < deadline) await delay(20)
+  if (!existsSync(${JSON.stringify(otherRelease)})) writeFileSync(${JSON.stringify(otherRelease)}, 'watchdog')
 } else {
-  if (statSync('.git').isFile()) record('base-run', existsSync('artifact') ? readFileSync('artifact', 'utf8') : 'missing')
+  if (statSync('.git').isFile()) {
+    if (!existsSync(${JSON.stringify(otherRelease)})) writeFileSync(${JSON.stringify(otherRelease)}, 'proof')
+    record('base-run', existsSync('artifact') ? readFileSync('artifact', 'utf8') : 'missing')
+  }
   const pass = readFileSync('lib.mjs', 'utf8') === readFileSync(process.argv[3], 'utf8')
   writeFileSync(process.argv[4], '<testsuite><testcase name="works">' + (pass ? '' : '<failure/>') + '</testcase></testsuite>')
 }
@@ -2575,6 +2590,7 @@ if (process.argv[2] === 'build') {
         writeFileSync(lib, resolved); g('add', 'lib.mjs'); g('-c', 'core.editor=true', 'rebase', '--continue')
       } else if (request.role === 'builder' && seats.requests.some((r) => r.role === 'builder')) {
         linkFeedback = request.feedback.find((item) => item.id === 'worktree-symlink')
+        if (skip && linkFeedback) unlinkSync(join(cwd, 'proof-link'))
         for (const path of linkPaths) {
           unlinkSync(join(cwd, path)); renameSync(join(taskDir, path), join(cwd, path))
         }
@@ -2585,6 +2601,9 @@ if (process.argv[2] === 'build') {
           while (!existsSync(started) && Date.now() < deadline) await delay(20)
           overlapped = existsSync(started)
           writeFileSync(release, '')
+          const otherDeadline = Date.now() + 5000
+          while (!existsSync(otherStarted) && Date.now() < otherDeadline) await delay(20)
+          symlinkSync('lib.mjs', join(cwd, 'proof-link'))
         }
         for (const path of linkPaths) {
           renameSync(join(cwd, path), join(taskDir, path)); symlinkSync(join(taskDir, path), join(cwd, path))
@@ -2615,7 +2634,14 @@ if (process.argv[2] === 'build') {
         repoGit(upstream, 'add', '.'); repoGit(upstream, 'commit', '-qm', 'advance'); repoGit(upstream, 'push', '-q', 'origin', 'main')
         onto = repoGit(upstream, 'rev-parse', 'HEAD').trim()
       }
-      return skip ? proveTests(input, deps) : { status: 'green', reason: null, rows: [{ file: 'lib.test.mjs', title: 'works', proven: true }] }
+      if (!skip) return { status: 'green', reason: null, rows: [{ file: 'lib.test.mjs', title: 'works', proven: true }] }
+      if (proofs.length !== 1) return proveTests(input, deps)
+      otherOverlapped = existsSync(otherStarted) && !existsSync(otherRelease)
+      // On the old source proof waits for B; release it normally so the test fails at an assertion.
+      const watchdog = setTimeout(() => {
+        if (!existsSync(otherRelease)) writeFileSync(otherRelease, 'watchdog')
+      }, 5000)
+      try { return await proveTests(input, deps) } finally { clearTimeout(watchdog) }
     },
     runSuite: async () => {
       if ((++suites === 1 || !skip) && (!postproof || g('rev-parse', 'HEAD').trim() === onto)) {
@@ -2681,8 +2707,14 @@ if (process.argv[2] === 'build') {
     assert.notEqual(reviewed, rebased)
     assert.deepEqual(proofs, [{ base: 'HEAD', baseOid: oldBase, head: oldBase }, { base: `${rebased}^`, baseOid: onto, head: rebased }])
     assert.ok(overlapped, 'the builder entered before the base compile was released')
+    assert.deepEqual(linkFeedback?.paths, ['proof-link'])
+    assert.ok(otherOverlapped, 'the unrelated compile was outstanding at proof entry')
+    assert.equal(readFileSync(otherRelease, 'utf8'), 'proof', 'proof did not wait for the unrelated compile to finish normally')
     const trace = readFileSync(tracePath, 'utf8').trim().split('\n').map((line) => JSON.parse(line))
     const compiles = trace.filter(({ kind }) => kind === 'compile')
+    const others = trace.filter(({ kind }) => kind === 'other')
+    assert.deepEqual(others.map(({ oid }) => oid), [oldBase])
+    assert.notEqual(others[0].cwd, compiles[0].cwd)
     assert.deepEqual(compiles.map(({ oid }) => oid), [oldBase, onto])
     assert.ok(compiles.every((row) => row.cwd !== realpathSync(cwd)))
     assert.notEqual(compiles[0].artifact, compiles[1].artifact)

@@ -9,6 +9,7 @@ import { git as repoGit, gitResult, scratchDir, treeDigest } from '../test/helpe
 import { decideFinish, FinishRefusal, finishLane, main as finishMain } from './finish.mjs'
 import { LOOP_REASONS, runLoop } from './loop.mjs'
 import { main as lanes } from './lanes.mjs'
+import { showLane } from './show.mjs'
 import { resolveAgents } from './agents.mjs'
 import { composeLanePrBody, runSuite } from './checks.mjs'
 
@@ -982,22 +983,49 @@ test('an unseated, refusing or insufficient lead stops without recursion', async
 const redRun = (code = 1, reason = 'exit-nonzero') => ({ ...green(), status: 'red', code, reason })
 const timeoutRun = () => ({ ...green(), status: 'unmeasured', code: null, reason: 'timeout', timedOut: true })
 
-test('a timed-out fast check is reported in Verification and runs only once on the same tree', async () => {
+test('a fast-check timeout retries once before proof and warns in lanes and show', async () => {
   const configuredCommand = 'verify quick', first = 'a'.repeat(40), second = 'b'.repeat(40)
-  for (const changed of [false, true]) {
-    const f = fakes({ review: 1, spec: { fastChecks: [configuredCommand] } })
-    f.deps.measureWorktreeTree = () => changed && builderTurns(f).length > 1 ? second : first
-    let invocations = 0
-    const run = f.deps.run
-    f.deps.run = (input) => input.command === 'verify' ? (++invocations === 1 ? timeoutRun() : green()) : run(input)
-    assert.equal((await f.go()).status, 'done')
-    assert.equal(builderTurns(f).length, 2)
-    assert.equal(invocations, changed ? 2 : 1)
-    assert.deepEqual(f.rows.filter((row) => row.check === 'fast-check').map(({ command, tree, result }) => [command, tree, result.reason]), [
-      [configuredCommand, first, 'timeout'], ...(changed ? [[configuredCommand, second, null]] : []),
-    ])
+  const root = scratchDir('loop-fast-check-'), laneDir = join(root, 'dt-lane', 'lane'), taskDir = join(laneDir, 'task')
+  mkdirSync(taskDir, { recursive: true })
+  writeFileSync(join(laneDir, 'crew.json'), JSON.stringify({ members: { planner: { agent: 'pi' } } }))
+  for (const mode of ['recovered', 'unchanged', 'changed']) {
+    const recovered = mode === 'recovered', changed = mode === 'changed', timeoutMs = 1
+    const f = fakes({ review: recovered ? 0 : 1, spec: { fastChecks: [configuredCommand], fastChecksTimeoutMs: timeoutMs } })
+    const inputs = [], run = f.deps.run
+    // In the recovery case the first attempt itself changes the tree.
+    f.deps.measureWorktreeTree = () => (recovered && inputs.length > 0) || (changed && builderTurns(f).length > 1) ? second : first
+    f.deps.run = (input) => {
+      if (input.command !== 'verify') return run(input)
+      return inputs.push(input) <= (recovered ? 1 : 2) ? timeoutRun() : green()
+    }
+    assert.equal((await f.go()).status, 'done', mode)
+    assert.equal(builderTurns(f).length, recovered ? 1 : 2, mode)
+    const attempts = f.rows.filter((row) => row.event === 'check' && row.check === 'fast-check')
+    assert.deepEqual(attempts.map(({ command, tree, result, retry }) => [command, tree, result.status, result.reason, retry]), [
+      [configuredCommand, first, 'unmeasured', 'timeout', undefined],
+      [configuredCommand, recovered ? second : first, recovered ? 'green' : 'unmeasured', recovered ? null : 'timeout', true],
+      ...(changed ? [[configuredCommand, second, 'green', null, undefined]] : []),
+    ], mode)
+    const proof = f.rows.findIndex((row) => row.event === 'stage-start' && row.stage === 'proof')
+    assert.ok(proof > 0, mode)
+    assert.deepEqual(f.rows.slice(0, proof).filter((row) => attempts.includes(row)), attempts.slice(0, 2), mode)
+    assert.deepEqual(inputs, Array(changed ? 3 : 2).fill({ cwd: f.spec.cwd, command: 'verify', args: ['quick'], lane: f.spec.id, timeoutMs }), mode)
     const verification = f.seen.publish.body.split('## Verification\n')[1].split('\n## ')[0]
-    assert.deepEqual(verification.split('\n').filter((line) => line.includes(configuredCommand)), changed ? [] : [`- Fast check: unmeasured (timeout), ${configuredCommand}`])
+    assert.deepEqual(verification.split('\n').filter((line) => line.includes(configuredCommand)), mode === 'unchanged' ? [`- Fast check: unmeasured (timeout), ${configuredCommand}`] : [])
+
+    writeFileSync(join(taskDir, 'lean.json'), JSON.stringify(f.spec))
+    writeFileSync(join(taskDir, 'journal.jsonl'), f.rows.map((row) => JSON.stringify(row)).join('\n') + '\n')
+    for (const argv of [[], ['--json']]) {
+      let out = ''
+      lanes(argv, { root, stdout: (line) => { out += line } })
+      if (argv.length === 0) assert.match(out, /^lane \| done \| .* \| Warning: fast-check timeout$/m)
+      else {
+        const [row] = JSON.parse(out)
+        assert.deepEqual([row.status, row.reason, row.warning], ['done', null, 'fast-check timeout'])
+      }
+    }
+    const overview = showLane({ lane: 'lane', deps: { crewRoot: root } })
+    assert.equal(overview.match(/^Warning: fast-check timeout$/gm)?.length, 1)
   }
 })
 

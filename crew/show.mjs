@@ -14,7 +14,7 @@ import { fileURLToPath } from 'node:url'
 import { HEX_OID, LANE, isObject, journalTime, within } from './lane-core.mjs'
 import { checkpointRef } from './checkpoint.mjs'
 import { deriveMembers } from './protocols.mjs'
-import { createLeanSource, journalState } from './lean-source.mjs'
+import { createLeanSource, FAST_CHECK_TIMEOUT_WARNING, fastCheckTimedOut, journalState } from './lean-source.mjs'
 import { deadRun } from './run-pid.mjs'
 
 const ROLE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$/
@@ -238,6 +238,7 @@ export function showLane({ lane, role, json = false, deps = {} }) {
       }
       heading += '\n'
     }
+    if (rows.some(fastCheckTimedOut)) heading += `Warning: ${FAST_CHECK_TIMEOUT_WARNING}\n\n`
     const stops = rows.filter((row) => row.event === 'verdict' && row.status === 'stopped' && Object.hasOwn(row, 'checkpoint'))
     const last = stops.findLast((row) => typeof row.checkpoint === 'string' && HEX_OID.test(row.checkpoint))
     const checkpoint = stops.length === 0 ? '' : `${archived ? 'historical checkpoint' : 'checkpoint'} ${checkpointRef(lane)}`

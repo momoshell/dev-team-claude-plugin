@@ -136,8 +136,10 @@ the fetch fails; it does not probe seats. The probe is implemented in
    list without hashing it. Start snapshots it for the lane and its finish
    passes and planning resumes.
    Optionally set top-level `proofTimeoutMs` to a safe integer from 1 to
-   `2**31-1` ms for every proof run; if absent, it defaults to
-   `PROOF_TIMEOUT_DEFAULT_MS` (`crew/proof.mjs`). It is not set per runner entry.
+   `2**31-1` ms for each proof command, including `proof[].build`; if absent,
+   it defaults to `PROOF_TIMEOUT_DEFAULT_MS` (`crew/proof.mjs`). Allow enough
+   time for a cold compile even when it runs in the background. This budget
+   is not set per runner entry.
    Optionally set `worktreeSetup` to a non-blank command, split on whitespace
    without a shell like proof `setup`. `crew start` runs it once in the new
    worktree before launch, with a 10-minute timeout. Failure or timeout is
@@ -186,10 +188,9 @@ the fetch fails; it does not probe seats. The probe is implemented in
    commands pass without changing the Git worktree or `HEAD`. See
    [ADR-054 §1](../../docs/adr/adr-054-each-tier-runs-its-own-loop.md#1-the-rule)
    for the measured cost of finding cheap failures in the suite.
-3. For each other runner, add `match` (a file glob), optional `setup`, `run`, and
-   `calibrate`. The latter holds `file` (a literal relative path matched first
-   by this entry), `text` (the throwaway test source), and distinct `pass` and
-   `fail` test titles. The source must contain a passing test and a test that
+3. For each other runner, add `match` (a file glob), `run`, and `calibrate`.
+   `calibrate` holds `file` (a literal relative path matched first by this entry),
+   `text` (the throwaway test source), and distinct `pass` and `fail` test titles. The source must contain a passing test and a test that
    fails in its own body. The runner must write JUnit XML to `{report}`. Its
    command can use `{file}`, `{title}`, `{report}` and `{stem}` as substitutions.
    Both absence exceptions require the old-source run to write no report and
@@ -198,8 +199,15 @@ the fetch fails; it does not probe seats. The probe is implemented in
    absent from the old-source commit, the new package's own test can prove
    (`base-package-absent`). With `newTestFile: true`, a test can prove if its file
    is absent from the old-source commit (`base-test-absent`). Neither exception
-   has a red side: a vacuous test can pass. Setup and run commands are
-   whitespace-split without a shell. For example:
+   has a red side: a vacuous test can pass. Commands are whitespace-split
+   without a shell. Optional `setup` runs after tests are copied to the base.
+   Optional `build` warms the runner's artifacts in a detached copy of the
+   base, after `worktreeSetup` and alongside the builder. Like `setup`, it
+   takes literal arguments with no title, file, or report substitutions.
+   It runs before the builder can supply test files. `run` must pick up new
+   or changed tests, recompiling as needed rather than replaying an old binary.
+   A base move discards the artifacts. There is no build-side prebuild.
+   Omit `build` to keep the cold proof path. For example:
 
    ```json
    {
@@ -218,8 +226,10 @@ the fetch fails; it does not probe seats. The probe is implemented in
    ```
 
 4. Run `crew onboard --check <draft.json> --checkout <dir>`. It runs each probe
-   in a scratch worktree and writes `.crew/project.json` only when the passing
-   title reads green and the failing title reads red by JUnit `<failure>`.
+   in a scratch worktree. If any entry declares `build`, onboarding runs
+   `worktreeSetup` if configured, then the build commands before writing any
+   probe files. It writes `.crew/project.json` only when the passing title
+   reads green and the failing title reads red by JUnit `<failure>`.
    Correct any reported failure and retry. No probe is left in the checkout.
 5. Commit `.crew/project.json` on the base branch named by `origin/HEAD` and push
    it before starting a lane. `crew start` reads onboarding from the fetched

@@ -143,6 +143,19 @@ the fetch fails; it does not probe seats. The probe is implemented in
    An absent or empty list adds nothing. Onboarding validates and keeps the
    list without hashing it. Start snapshots it for the lane and its finish
    passes and planning resumes.
+   Set `laneOverlapStop: true` to check accepted planner scopes against other
+   open lanes' branch diffs and recorded scopes, and the files of open PRs in
+   the same GitHub repository. Branch diffs do not include uncommitted peer
+   worktree edits. Crew logs and journals unreadable sources and stops only
+   for a confirmed overlap. Unset or `false` leaves the check off.
+   Onboarding keeps this boolean without hashing it. Start snapshots it for
+   planning resumes and finish passes. At a stop, use `crew finish <lane>
+   --return <file>`: enter `chain` on the first line to stay stopped, then send
+   a new return with ordinary guidance after the holders merge. Crew creates
+   no dependency or automatic release. To continue, enter `merge-order:
+   <ordered holder IDs>` on the first line, using every ID in the question,
+   including this lane. Add any guidance on later lines. `crew lanes` shows
+   all recorded orders. They are advisory; crew does not merge PRs for you.
    Optionally set top-level `proofTimeoutMs` to a safe integer from 1 to
    `2**31-1` ms for each proof command, including `proof[].build`; if absent,
    it defaults to `PROOF_TIMEOUT_DEFAULT_MS` (`crew/proof.mjs`). Allow enough
@@ -250,8 +263,8 @@ the fetch fails; it does not probe seats. The probe is implemented in
    old-source worktree. Re-run
    onboarding after changing the suite, proof entries or `worktreeSetup`. Changing only
    `suiteGate`, `ciTimeoutMs`, `suiteLock`, `suiteSlots`, `maxActiveLanes`, `suiteTimeoutMs`, `proofTimeoutMs`, `builderChecks`,
-   `verificationBoundary`, `baseGaps`, `fastChecks`, `fastChecksTimeoutMs`, `environmentSignatures`, `protectedPaths`
-   or `reviewPartLines` in `.crew/project.json` does not require re-onboarding.
+   `verificationBoundary`, `baseGaps`, `fastChecks`, `fastChecksTimeoutMs`, `environmentSignatures`, `protectedPaths`,
+   `laneOverlapStop` or `reviewPartLines` in `.crew/project.json` does not require re-onboarding.
    Write a brief with
    `skills/lane-brief/SKILL.md`, then run `crew start <brief>` in the checkout.
    The start checks the base.

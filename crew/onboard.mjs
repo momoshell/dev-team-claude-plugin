@@ -58,6 +58,7 @@ const validProject = (p) => p && typeof p === 'object' && !Array.isArray(p) && t
   && (p.fastChecks === undefined || validFastChecks(p.fastChecks)) && (p.fastChecksTimeoutMs === undefined || validTimeout(p.fastChecksTimeoutMs))
   && (p.environmentSignatures === undefined || validEnvironmentSignatures(p.environmentSignatures))
   && (p.protectedPaths === undefined || validProtectedPaths(p.protectedPaths))
+  && (p.laneOverlapStop === undefined || typeof p.laneOverlapStop === 'boolean')
 
 // Only a regular file is read: a project.json that is a symlink to a FIFO would block the caller.
 export const readRegular = (path, encoding) => { if (!statSync(path).isFile()) throw new Error('not a regular file'); return readFileSync(path, encoding) }
@@ -96,7 +97,8 @@ export function requireOnboarded(checkout, read = readRegular) {
     ...(p.reviewPartLines === undefined ? {} : { reviewPartLines: p.reviewPartLines }),
     ...(p.fastChecks === undefined ? {} : { fastChecks: p.fastChecks }), ...(p.fastChecksTimeoutMs === undefined ? {} : { fastChecksTimeoutMs: p.fastChecksTimeoutMs }),
     ...(p.environmentSignatures === undefined ? {} : { environmentSignatures: p.environmentSignatures }),
-    ...(p.protectedPaths === undefined ? {} : { protectedPaths: p.protectedPaths }) }
+    ...(p.protectedPaths === undefined ? {} : { protectedPaths: p.protectedPaths }),
+    ...(p.laneOverlapStop === undefined ? {} : { laneOverlapStop: p.laneOverlapStop }) }
 }
 
 export async function checkOnboarding({ checkout, draft, timeoutMs = 120_000 }) {
@@ -178,7 +180,8 @@ export async function checkOnboarding({ checkout, draft, timeoutMs = 120_000 }) 
       ...(p.reviewPartLines === undefined ? {} : { reviewPartLines: p.reviewPartLines }),
       ...(p.fastChecks === undefined ? {} : { fastChecks: p.fastChecks }), ...(p.fastChecksTimeoutMs === undefined ? {} : { fastChecksTimeoutMs: p.fastChecksTimeoutMs }),
       ...(p.environmentSignatures === undefined ? {} : { environmentSignatures: p.environmentSignatures }),
-      ...(p.protectedPaths === undefined ? {} : { protectedPaths: p.protectedPaths }) }
+      ...(p.protectedPaths === undefined ? {} : { protectedPaths: p.protectedPaths }),
+      ...(p.laneOverlapStop === undefined ? {} : { laneOverlapStop: p.laneOverlapStop }) }
     const dir = join(checkout, '.crew'), target = join(dir, 'project.json')
     const dirStat = lstatSync(dir, { throwIfNoEntry: false })
     const fileStat = dirStat?.isDirectory() ? lstatSync(target, { throwIfNoEntry: false }) : null

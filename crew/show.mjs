@@ -231,6 +231,8 @@ export function showLane({ lane, role, json = false, deps = {} }) {
       if (reason === 'seat-escalated' || reason === 'lead-escalated') {
         const missing = 'not recorded'
         heading += `Seat: ${stop.seat ?? missing}\nDecision: ${stop.decision ?? missing}\nSummary: ${stop.summary ?? missing}\nQuestion:\n${stop.question ?? missing}\n`
+      } else if (reason === 'lane-overlap' && stop.question !== null) {
+        heading += `Question:\n${stop.question}\n`
       } else {
         const facts = stopFacts(current)
         if (!facts.length && current.observation != null) facts.push(`see the observation in journal row ${current.line_number}`)

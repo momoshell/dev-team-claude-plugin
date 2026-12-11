@@ -195,14 +195,18 @@ function finishFindings(rows, before, judge, reviewStart) {
 }
 
 // The finish spec for a stop: the stop, the findings still open at that point of the journal, and the turn offset.
-function finishFor(d, taskDir, rows, stopped, before, plan, judge, reviewStart) {
+function finishFor(d, taskDir, rows, stopped, before, plan, judge, reviewStart, laneOverlapStop) {
   const { subject, plan_path: planPath } = plan
   const rulings = rows.slice(0, before).findLast((row) => row.event === 'lead-rulings')?.rulings
+  // The choice for this stop is later than its verdict, unlike the imported findings.
+  const overlapAccepted = laneOverlapStop === true ? rows.flatMap((row, index) => (index < before || row.stopAt === before)
+    && row.event === 'lane-overlap-decision' && row.choice === 'accept' && Array.isArray(row.pairs) ? row.pairs : []) : []
   return {
     planPath, subject, filesInScope: plan.files_in_scope ?? null, testsRequired: planPath !== null && (!Array.isArray(plan.tests) || plan.tests.length > 0), ...(plan.planSummary ? { planSummary: plan.planSummary } : {}),
     stop: { reason: stopped.reason, observation: stopped.observation ?? null },
     ...finishFindings(rows, before, judge, reviewStart),
     ...(Array.isArray(rulings) && rulings.length ? { rulings } : {}),
+    ...(overlapAccepted.length ? { overlapAccepted } : {}),
     turnOffset: issuedTurns(d, taskDir, rows).turnOffset,
   }
 }
@@ -313,7 +317,8 @@ function stoppedLane(d, lane, taskDir, rows, allowPlanning = false) {
   const stopAt = rows.lastIndexOf(stopped)
   const stoppedIn = rows.slice(0, stopAt).findLast((row) => row.event === 'stage-start')?.stage ?? stopped.stage
   const planning = allowPlanning ? planningReturn(d, taskDir, rows, stopped, stopAt) : null
-  if (!planning && [stopped.stage, stoppedIn].some((stage) => stage === 'plan' || stage === 'baseline')) throw new FinishRefusal('finish-premise', `lane ${lane} stopped in the ${stoppedIn} stage, before any build`)
+  const postBuildOverlap = stopped.reason === 'lane-overlap' && rows.slice(0, stopAt).some(buildEvidence)
+  if (!planning && !postBuildOverlap && [stopped.stage, stoppedIn].some((stage) => stage === 'plan' || stage === 'baseline')) throw new FinishRefusal('finish-premise', `lane ${lane} stopped in the ${stoppedIn} stage, before any build`)
   return { stopped, stopAt, planning }
 }
 
@@ -349,6 +354,8 @@ function reportLane({ lane, root, deps = {} }) {
     const { summary, question } = stopDetails(last.observation)
     if (summary !== null) d.log(`Summary: ${summary}`)
     if (question !== null) d.log(`Question:\n${question}`)
+  } else if (reason === 'lane-overlap' && typeof last.observation?.question === 'string') {
+    d.log(`Question:\n${last.observation.question}`)
   }
 }
 
@@ -377,6 +384,7 @@ export function finishLane({ lane, root, deps = {}, guidance, priorReviewRounds 
   const { taskDir, spec, rows, recordedTier } = loaded
   requireWorktree(d, spec)
   const { stopped, stopAt, planning } = stoppedLane(d, lane, taskDir, rows, guidance !== undefined)
+  if (stopped.reason === 'lane-overlap' && (!expected || guidance === undefined)) throw new FinishRefusal('finish-premise', 'use --return to answer the overlap stop')
   const died = stopped.reason === 'run-died'
   // A row after the stop means a run has re-entered the lane since: a second finish would race it.
   if (rows.slice(stopAt + 1).some((row) => row.event === 'stage-start' || row.event === 'finish-ready')) throw new FinishRefusal('finish-running', `lane ${lane} has run again since it stopped`)
@@ -407,7 +415,7 @@ export function finishLane({ lane, root, deps = {}, guidance, priorReviewRounds 
 
   const plan = planning ? planning.planning.plan : null
   const reviewStart = finishReviewStart(rows, stopAt, recoveredStopAt)
-  const finish = finishFor(d, taskDir, rows, stopped, stopAt, planning ? (plan ? { ...plan.details, planSummary: plan.summary } : { subject: null, plan_path: null }) : planFor(d, lane, taskDir, recordedTier, rows), spec.tier === 'judge', reviewStart)
+  const finish = finishFor(d, taskDir, rows, stopped, stopAt, planning ? (plan ? { ...plan.details, planSummary: plan.summary } : { subject: null, plan_path: null }) : planFor(d, lane, taskDir, recordedTier, rows), spec.tier === 'judge', reviewStart, spec.laneOverlapStop)
   if (planning) Object.assign(finish, planning)
   if (guidance !== undefined) Object.assign(finish, { guidance, priorReviewRounds })
   if (!planning && (died || recoveredStopAt !== undefined)) finish.recoveredStopAt = Math.min(recoveredStopAt ?? stopAt, stopAt)
@@ -477,6 +485,39 @@ function claimDecision(d, lane, taskDir, at) {
   return claim
 }
 
+// Overlap choices are scoped to one verdict. Repeating a Chain directive never releases it.
+function overlapResponse(lane, rows, stopAt, notes) {
+  const stop = rows[stopAt]
+  if (stop.reason !== 'lane-overlap') return null
+  const { pairs, question } = stop.observation ?? {}
+  const self = `lane:${lane}`
+  if (!Array.isArray(pairs) || !pairs.length || pairs.some((pair) => typeof pair?.path !== 'string' || !pair.path || pair.holder === self
+    || typeof pair.holder !== 'string' || !/^(?:lane:[a-z0-9][a-z0-9-]{0,62}|pr:[1-9]\d*)$/.test(pair.holder))) {
+    throw new FinishRefusal('finish-unreadable', 'the overlap stop has invalid holder or path evidence')
+  }
+  const previous = rows.slice(stopAt + 1).find((row) => row.event === 'lane-overlap-decision' && row.stopAt === stopAt)
+  const refuse = () => new FinishRefusal('finish-unreadable', typeof question === 'string' ? question : 'provide chain or a complete merge-order on the first line')
+  let line = notes.split(/\r?\n/, 1)[0].trim()
+  if (previous && line !== 'chain' && !line.startsWith('merge-order:')) {
+    if (previous.choice !== 'accept') return null // An ordinary return releases Chain.
+    if (!Array.isArray(previous.mergeOrder)) throw refuse()
+    line = `merge-order: ${previous.mergeOrder.join(' ')}`
+    notes = `${line}\n${notes}`
+  }
+  let choice, mergeOrder
+  if (line === 'chain') choice = 'chain'
+  else if (line.startsWith('merge-order:')) {
+    choice = 'accept'
+    mergeOrder = line.slice('merge-order:'.length).trim().split(/\s+/)
+    const ids = new Set([self, ...pairs.map(({ holder }) => holder)])
+    if (mergeOrder.length !== ids.size || !mergeOrder.every((id) => ids.delete(id))) throw refuse()
+  } else throw refuse()
+  if (previous && (previous.choice !== choice || !isDeepStrictEqual(previous.mergeOrder, mergeOrder))) {
+    throw new FinishRefusal('finish-decided', 'the overlap decision was already recorded; send ordinary guidance to continue')
+  }
+  return { choice, guidance: notes, record: previous ? null : { choice, stopAt, pairs, ...(mergeOrder ? { mergeOrder } : {}) } }
+}
+
 // The operator's decision on a ready lane: accept (publish), return (one more pass) or abandon; a stopped lane can also be returned or abandoned.
 // The claim is kept once the decision is recorded and released on any failure, so a failed decision can be retried.
 export async function decideFinish({ lane, root, choice, file, deps = {} }) {
@@ -531,6 +572,7 @@ async function decideLoadedFinish(d, crewRoot, current, choice, file) {
     if (rows.slice(stopAt + 1).some((row) => decidedAt(row, stopAt))) throw new FinishRefusal('finish-decided', `lane ${lane} already has a decision on this stop`)
     if (typeof file !== 'string') throw new FinishRefusal('finish-unreadable', '--return needs a guidance file or - for stdin')
     const notes = readDecisionNotes(d, choice, file)
+    const overlap = overlapResponse(lane, rows, stopAt, notes)
     let recoveredStopAt, previous, hasPrevious = false
     try { previous = JSON.parse(d.readFileSync(join(taskDir, 'finish.json'), 'utf8'))?.finish; hasPrevious = true } catch (error) {
       if (error?.code !== 'ENOENT') throw new FinishRefusal('finish-unreadable', `cannot read the previous finish spec: ${error?.code ?? error?.message}`)
@@ -547,18 +589,32 @@ async function decideLoadedFinish(d, crewRoot, current, choice, file) {
         priorReviewRounds = Math.max(priorReviewRounds, ready.reviewRounds + reviewCount(finishRows.slice(i + 1)))
       }
     }
-    if (priorReviewRounds >= FINISH_REVIEW_ROUNDS) throw new FinishRefusal('finish-rounds-spent', `lane ${lane} has spent its finish review rounds`)
+    if (overlap?.choice !== 'chain' && priorReviewRounds >= FINISH_REVIEW_ROUNDS) throw new FinishRefusal('finish-rounds-spent', `lane ${lane} has spent its finish review rounds`)
     const claim = claimDecision(d, lane, taskDir, stopAt)
     let launched = false
     try {
-      const started = finishLane({ lane, root: crewRoot, deps: d, guidance: notes, priorReviewRounds, recoveredStopAt, expected: loaded })
+      let expected = loaded
+      if (overlap) {
+        if (!isDeepStrictEqual(loadLane(d, lane, crewRoot), loaded)) throw new FinishRefusal('finish-running', `lane ${lane} changed while claiming its decision`)
+        requireWorktree(d, spec)
+        if (overlap.record) {
+          const row = { event: 'lane-overlap-decision', lane, at: d.now(), ...overlap.record }
+          const suffix = `${loaded.text.endsWith('\n') ? '' : '\n'}${JSON.stringify(row)}\n`
+          d.appendFileSync(loaded.journal, suffix)
+          expected = { ...loaded, text: loaded.text + suffix, rows: [...rows, row] }
+        }
+        if (overlap.choice === 'chain') {
+          d.log(`crew finish: lane=${lane} stays stopped. After the named holders merge, run crew finish ${lane} --return <file> with ordinary guidance.`)
+          return { lane, choice: 'chain' }
+        }
+      }
+      const started = finishLane({ lane, root: crewRoot, deps: d, guidance: overlap?.guidance ?? notes, priorReviewRounds, recoveredStopAt, expected })
       launched = true
-      d.appendFileSync(join(taskDir, 'journal.jsonl'), `${JSON.stringify({ event: 'finish-decision', lane, choice, at: d.now(), launchedAt: rows.length, notesSha256: createHash('sha256').update(notes).digest('hex'), ...retainReturnNotes(d, taskDir, notes) })}\n`)
+      d.appendFileSync(join(taskDir, 'journal.jsonl'), `${JSON.stringify({ event: 'finish-decision', lane, choice, at: d.now(), launchedAt: expected.rows.length, notesSha256: createHash('sha256').update(notes).digest('hex'), ...retainReturnNotes(d, taskDir, notes) })}\n`)
       return { ...started, choice }
-    } catch (error) {
-      // Once spawned, keep the decision claim even if recording fails: a retry must not launch another pass.
-      if (!launched) try { d.rmSync(claim, { force: true }) } catch { /* the decision error is the one reported */ }
-      throw error
+    } finally {
+      // Chain and failed launches leave the ordinary return claim free. After spawning, keep it even if recording fails.
+      if (!launched) try { d.rmSync(claim, { force: true }) } catch { /* preserve any decision error */ }
     }
   }
   if (choice === 'abandon' && stopAt >= 0 && stopAt > readyAt) {
@@ -699,7 +755,7 @@ async function decideLoadedFinish(d, crewRoot, current, choice, file) {
     // return: the same finish spec the first pass had, plus the guidance, with the review rounds already spent.
     const plan = planFor(d, lane, taskDir, recordedTier, rows)
     const finish = {
-      ...finishFor(d, taskDir, rows, stopped, readyAt, plan, spec.tier === 'judge', reviewStart),
+      ...finishFor(d, taskDir, rows, stopped, readyAt, plan, spec.tier === 'judge', reviewStart, spec.laneOverlapStop),
       ...(recoveredStopAt === undefined ? {} : { recoveredStopAt }),
       guidance: notes,
       priorReviewRounds,
@@ -902,7 +958,7 @@ async function republishLane(lane, deps) {
     }
   }
   const finish = {
-    ...finishFor(d, taskDir, rows, { reason: 'published-rebase' }, rows.length, plan, false, rows.length),
+    ...finishFor(d, taskDir, rows, { reason: 'published-rebase' }, rows.length, plan, false, rows.length, spec.laneOverlapStop),
     findings: [],
   }
   const checked = await checkRepublish({ cwd: spec.cwd, branch: spec.branch, base: spec.base, pr: publication.pr, ...evidence }, { run: d.run })

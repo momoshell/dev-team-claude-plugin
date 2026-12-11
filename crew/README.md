@@ -358,6 +358,30 @@ the brief, envelope and agent-definition validators. ADR-055 §7 raises lanes to
 
 Optional `protectedPaths` in `.crew/project.json` adds to the built-in protected paths. Use literal repo-relative entries, not globs. For example, `["migrations/", "config/billing.toml"]` protects the entire migrations directory and only the billing file under config. An absent or empty list adds nothing. `crew onboard` validates and keeps the list without hashing it. `crew start` snapshots it for the lane, including planning resumes and finish passes. Later edits affect only new lanes and do not require re-onboarding.
 
+Set `laneOverlapStop: true` in `.crew/project.json` to check a planner's accepted
+file list before the next build. Crew compares it with other open lanes'
+branch diffs against their bases, their recorded planner scopes, and the files
+of open PRs in the same GitHub repository. Branch diffs do not include
+uncommitted peer worktree edits. A source crew cannot read is named in the run
+log and journal. Only a confirmed overlap stops the lane. Unset or
+`false` leaves the check off. `crew onboard` keeps the setting without hashing
+it. `crew start` snapshots it for the lane, including planning resumes and
+finish passes. A finish pass that reuses the plan does not scan it again.
+
+At a `lane-overlap` stop, use `crew finish <lane> --return <file>` (or `--return -`
+for stdin). The question lists the shared paths and holder IDs. Put one of these
+on the first line:
+
+- `chain`: record the choice and leave the lane stopped. Crew creates no
+  dependency. After the named holders merge, run `crew finish <lane> --return
+  <file>` again with ordinary guidance. Crew does not resume the lane for you.
+- `merge-order: lane:other pr:42 lane:this`: accept the overlap. Use exactly the
+  IDs from the question, including this lane, ordered first to last. Put any
+  guidance on later lines. `crew lanes` shows all recorded orders even before
+  this lane opens a PR. The orders are advisory. The resumed lane follows its usual
+  checks and publishing rules. New holder/path pairs on a revised plan can stop
+  the lane again.
+
 Local roster files layer project `<checkout>/.crew/agents.json` over personal `~/.crew/agents.json` over the committed defaults. They may change only `agent`, `model`, `effort`, `advisor`, `wait_s` and `tiers`; the charter and other fields stay with the plugin. Start validates the layers and records the effective run fields for every tier, even without override files. Later plugin or override changes do not reseat that lane, including finish passes. Like `effort`, `wait_s` can be set on a role or tier; tier values win over role values. A named tier entry replaces that tier's lower-layer run fields rather than deep-merging them, while retaining the definition's non-run fields. The journal records file hashes and effective cells. See [ADR-060](../docs/adr/adr-060-local-roster-overrides.md).
 
 A frontmatter tier override replaces only the fields it names and keeps a raw override model id exactly as written, with no namespace translation. A provider failure does not reseat the seat on another cell: the retry ladder in `crew/acp/provider.mjs` backs off and retries, and once the retry bound is exhausted the lane stops with the provider failure named.

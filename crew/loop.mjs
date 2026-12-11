@@ -37,6 +37,7 @@ import {
   CHECK_REASONS, DIRTY_PATHS_MAX, FINISH_REVIEW_ROUNDS, MAX_CI_REPAIRS, checkRepublish, ciActions, commitChanges, openPullRequest, parseStatus, predictConflict, proofRetryTimeoutMs, pushCiRepair, pushRepublish, rebaseBranch, runSuite, updateRepublishedBody, validFastChecks, validGenerated, validReviewPartLines, validSuiteSlots, validTimeout, waitForRequiredChecks,
 } from './checks.mjs'
 import { HEX_OID, describeError as describe, GIT_STATUS_ARGS, gitRepoState, parseJournalRows } from './lane-core.mjs'
+import { readLaneOverlap } from './lane-overlap.mjs'
 import { OnboardRefusal, readRegular, requireOnboarded, SUITE_TIMEOUT_DEFAULT_MS, validEnvironmentSignatures, validProtectedPaths, validSuiteGate } from './onboard.mjs'
 import { prepareBaseProof, PROOF_TIMEOUT_DEFAULT_MS, proveTests, withBaseWorktree } from './proof.mjs'
 import { TIERS, AGENT_ROLES, FINDING_SEVERITIES, markdownSection, runOverrideDefects, validateEnvelope } from './protocols.mjs'
@@ -140,7 +141,7 @@ function groupSplitFeedback(feedback, assignmentOf) {
 
 export const LOOP_REASONS = Object.freeze([
   ...CHECK_REASONS, 'unsupported-shape', 'envelope-refused', 'seat-unmeasured', 'authentication_failed', 'lead-escalated', 'lead-unavailable',
-  'lead-refused', 'seat-escalated', 'round-bound', 'paths-unmeasured', 'head-moved', 'no-progress', 'raise-needs-plan', 'recheck-bound', 'red-after-sleep-rerun', 'red-after-environment-rerun',
+  'lead-refused', 'seat-escalated', 'round-bound', 'paths-unmeasured', 'head-moved', 'no-progress', 'raise-needs-plan', 'recheck-bound', 'red-after-sleep-rerun', 'red-after-environment-rerun', 'lane-overlap',
 ])
 
 const REQUIRED_ROLES = ['planner', 'builder', 'reviewer']
@@ -381,6 +382,7 @@ export async function runLoop(spec, deps = {}) {
     && (spec.fastChecksTimeoutMs === undefined || validTimeout(spec.fastChecksTimeoutMs))
     && (spec.environmentSignatures === undefined || validEnvironmentSignatures(spec.environmentSignatures))
     && (spec.protectedPaths === undefined || validProtectedPaths(spec.protectedPaths))
+    && (spec.laneOverlapStop === undefined || typeof spec.laneOverlapStop === 'boolean')
     && (spec.suiteLock === undefined || typeof spec.suiteLock === 'boolean')
     && (spec.suiteSlots === undefined || validSuiteSlots(spec.suiteSlots))
     && (spec.reviewPartLines === undefined || validReviewPartLines(spec.reviewPartLines))
@@ -403,6 +405,7 @@ export async function runLoop(spec, deps = {}) {
     && (fin.findingsRole === undefined || fin.findingsRole === 'tech-lead')
     && Number.isSafeInteger(fin.turnOffset) && fin.turnOffset >= 0
     && (fin.filesInScope == null || strings(fin.filesInScope))
+    && (fin.overlapAccepted === undefined || (Array.isArray(fin.overlapAccepted) && fin.overlapAccepted.every((pair) => text(pair?.holder) && text(pair?.path))))
     && (fin.testsRequired === undefined || typeof fin.testsRequired === 'boolean')
     && (fin.guidance === undefined || typeof fin.guidance === 'string')
     && (fin.rulings === undefined || (Array.isArray(fin.rulings) && fin.rulings.every((r) => plainObject(r) && text(r.summary))))
@@ -616,7 +619,30 @@ export async function runLoop(spec, deps = {}) {
       if (halt) return halt
     }
     const paths = protectedPaths(filesInScope)
-    return paths.length ? await raise('protected-path', { paths }) : null
+    const halt = paths.length ? await raise('protected-path', { paths }) : null
+    if (halt || spec.laneOverlapStop !== true) return halt
+
+    const { matches, unreadable } = await (deps.readLaneOverlap ?? readLaneOverlap)(spec, filesInScope ?? [], { run: d.run })
+    for (const diagnostic of unreadable) {
+      await emit('lane-overlap-unreadable', diagnostic)
+      deps.log?.(`crew: lane-overlap: could not read ${diagnostic.source}: ${JSON.stringify(diagnostic.reason)}`)
+    }
+    const key = ({ holder, path }) => JSON.stringify([holder, path])
+    const accepted = new Set((fin?.overlapAccepted ?? []).map(key))
+    const pairs = matches.filter((pair) => !accepted.has(key(pair)))
+    if (!pairs.length) return null
+    const self = `lane:${spec.id}`
+    const ids = [...new Set(pairs.map(({ holder }) => holder)), self]
+    const question = [
+      'Plan files overlap open work:',
+      ...pairs.map(({ holder, path, pr }) => `- ${holder}${pr && holder.startsWith('lane:') ? ` (PR #${pr})` : ''}: ${JSON.stringify(path)}`),
+      `Choose Chain or Accept with a merge order. Run crew finish ${spec.id} --return <file> (${self} is this lane).`,
+      'For Chain, write `chain` on the first line. The lane stays stopped. After the named holders merge, send a new return file with ordinary guidance.',
+      `To accept, put all these IDs on the first line in the order they should merge (first to last), for example: merge-order: ${ids.join(' ')}`,
+      'For Accept, put any guidance on subsequent lines. Crew does not merge PRs or create dependencies.',
+    ].join('\n')
+    deps.log?.(`crew: lane-overlap\n${question}`)
+    return stop('lane-overlap', { pairs, question })
   }
   const measureCheck = (result, { command, fast, cancellable }) => {
     const sound = object(result)

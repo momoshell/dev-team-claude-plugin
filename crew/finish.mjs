@@ -31,7 +31,8 @@
 // has one), `finish-head-moved` (accept: the checkout is no longer the head the run measured) or `finish-publish`
 // (the PR did not open; nothing is recorded, so it can be retried), or `finish-rounds-spent` (return has no review
 // rounds left). Gated accept compares the calibrated worktree and rebase base onboarding hashes when the base is
-// readable, and requires the suite to match the lane's and the measured commit to carry the budgets used by the checks.
+// readable, and requires the suite to match the lane's and the measured commit to cover the budgets used by the checks
+// (the first attempt's budget for a verified automatic proof retry).
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
@@ -39,7 +40,7 @@ import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
-import { FINISH_REVIEW_ROUNDS, checkRepublish, composeLanePrBody, openPullRequest, runSuite, validTimeout, withoutIssueTokens } from './checks.mjs'
+import { FINISH_REVIEW_ROUNDS, checkRepublish, composeLanePrBody, openPullRequest, proofRetryTimeoutMs, runSuite, validTimeout, withoutIssueTokens } from './checks.mjs'
 import { HEX_OID, LANE, describeError, isObject, parseJournalRows, within } from './lane-core.mjs'
 import { journalState, stopDetails } from './lean-source.mjs'
 import { AGENT_ROLES, TIERS, validateEnvelope } from './protocols.mjs'
@@ -644,7 +645,18 @@ async function decideLoadedFinish(d, crewRoot, current, choice, file) {
       for (const [name, row] of checks) {
         if (name === 'proof' && !row && !ready.proofChecked && !round.some((r) => r.event === 'stage-start' && r.stage === 'proof')) continue
         const field = `${name}TimeoutMs`
-        if (row?.result?.status !== 'green' || !validTimeout(row.timeoutMs) || !(measured[field] >= row.timeoutMs)) throw new FinishRefusal('onboarding-stale', `lane ${lane}'s measured commit does not verify the ${field} budget used by the finish checks: run /onboard and start the lane again`)
+        let timeoutMs = row?.timeoutMs
+        const original = row?.retryOfTimeoutMs
+        if (name === 'proof' && validTimeout(original) && timeoutMs === proofRetryTimeoutMs(original)) {
+          // An automatic retry follows its timeout without another check in between.
+          const prior = round.slice(0, round.indexOf(row)).findLast((r) => r.event === 'check')
+          const timedOut = prior?.result, tests = row.result?.rows
+          if (row.lane === lane && prior?.lane === lane && prior.check === 'proof' && prior.timeoutMs === original
+            && timedOut?.status === 'unmeasured' && timedOut.reason === 'proof-timeout' && timedOut.proofTimeoutMs === original
+            && Array.isArray(tests) && tests.length && Array.isArray(timedOut.rows) && timedOut.rows.length === tests.length
+            && tests.every((test, i) => test?.proven === true && test.file === timedOut.rows[i]?.file && test.title === timedOut.rows[i]?.title)) timeoutMs = original
+        }
+        if (row?.result?.status !== 'green' || !validTimeout(timeoutMs) || !(measured[field] >= timeoutMs)) throw new FinishRefusal('onboarding-stale', `lane ${lane}'s measured commit does not verify the ${field} budget used by the finish checks: run /onboard and start the lane again`)
       }
     }
     const raised = (field, current, started) => field.endsWith('TimeoutMs') && typeof started === 'number' && current >= started && measured.hash === project.hash && measured[field] === current

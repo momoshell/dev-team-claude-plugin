@@ -106,16 +106,19 @@ and PR URL. The PR stays open. `--return` and `--abandon` refuse with
 close out after merge or use `--discard` after the PR is closed.
 
 A `proof-timeout` stop means every unproven named test timed out on the old
-source or the build. No builder or lead turn follows. The verdict observation
-names the tests, the side that timed out and the `proofTimeoutMs` used. If
-no PR is recorded, raise `proofTimeoutMs` in the lane worktree's
+source or the build after one automatic retry. The retry doubles the first
+budget, capped at 2^31−1 ms. No builder or lead turn follows. The verdict
+observation names the tests, the side that timed out and the retry's
+`proofTimeoutMs`.
+
+If no PR is recorded, raise `proofTimeoutMs` in the lane worktree's
 `.crew/project.json`, then run `crew finish <lane> --return <file>`. After
 rebasing, the finish pass uses the larger of the recorded and local limits
 only if the edit is staged or the loop will stage it. If the finish pass
 cannot verify the change, it uses the recorded limit. The raise ships in
 the lane's PR: `--accept` refuses with `onboarding-stale` if the measured
-commit does not carry a `proofTimeoutMs` at least as large as the budget
-proof used.
+commit does not cover the initial proof budget. A verified automatic retry
+does not require a further increase in the commit.
 
 If the lane already has a recorded PR, `--return` refuses with
 `finish-published`. Fix the PR branch by hand while the PR is open. Run

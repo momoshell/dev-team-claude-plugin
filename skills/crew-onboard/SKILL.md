@@ -80,6 +80,14 @@ the fetch fails; it does not probe seats. The probe is implemented in
    force `suiteGate: "lane"` for all new lanes on the machine; any other
    personal `suiteGate` value refuses start. Start snapshots the effective
    gate and CI timeout for the lane, including resumes and finish passes.
+   Optionally set `maxActiveLanes` to a positive safe integer in the project's
+   main worktree (or the starting checkout if Git registers no main worktree).
+   `crew start` and `crew finish --return` read the current limit and refuse
+   with `max-active-lanes` without writing when all slots are taken. They count
+   live runs sharing the same Git common directory, excluding lanes in `ci`,
+   stopped, done, archived, or otherwise inactive. A returning lane does not
+   count itself. If another admission is still in progress, retry after it
+   finishes. Omit the setting for no cap.
    Optionally set `reviewPartLines` to a positive safe integer to split reviews
    above that many changed non-test lines. See `crew/README.md` for the count.
    Optionally set `suiteTimeoutMs` to a safe integer from 1 to `2**31-1` ms;
@@ -231,7 +239,7 @@ the fetch fails; it does not probe seats. The probe is implemented in
    have matching onboarding; proof reads runner entries from the lane's
    old-source worktree. Re-run
    onboarding after changing the suite, proof entries or `worktreeSetup`. Changing only
-   `suiteGate`, `ciTimeoutMs`, `suiteLock`, `suiteSlots`, `suiteTimeoutMs`, `proofTimeoutMs`, `builderChecks`,
+   `suiteGate`, `ciTimeoutMs`, `suiteLock`, `suiteSlots`, `maxActiveLanes`, `suiteTimeoutMs`, `proofTimeoutMs`, `builderChecks`,
    `verificationBoundary`, `baseGaps`, `fastChecks`, `fastChecksTimeoutMs`, `environmentSignatures`, `protectedPaths`
    or `reviewPartLines` in `.crew/project.json` does not require re-onboarding.
    Write a brief with

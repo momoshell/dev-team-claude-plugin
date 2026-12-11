@@ -1091,7 +1091,7 @@ test('--return on a legacy ready row counts the finish reviews already in the jo
 test('FinishRefusal accepts only a reason in the frozen FINISH_REASONS list', () => {
   const reasons = finishModule.FINISH_REASONS
   assert.ok(Array.isArray(reasons))
-  assert.deepEqual(reasons, ['finish-unreadable', 'finish-worktree', 'finish-premise', 'finish-running', 'finish-published', 'finish-committed', 'finish-no-build', 'finish-not-ready', 'finish-decided', 'finish-head-moved', 'finish-publish', 'finish-rounds-spent', 'not-onboarded', 'onboarding-stale', 'finish-not-done', 'finish-rebase-evidence', 'finish-rebase-pr'])
+  assert.deepEqual(reasons, ['finish-unreadable', 'finish-worktree', 'finish-premise', 'finish-running', 'finish-published', 'finish-committed', 'finish-no-build', 'finish-not-ready', 'finish-decided', 'finish-head-moved', 'finish-publish', 'finish-rounds-spent', 'not-onboarded', 'onboarding-stale', 'finish-not-done', 'finish-rebase-evidence', 'finish-rebase-pr', 'max-active-lanes'])
   assert.ok(Object.isFrozen(reasons))
   assert.equal(new Set(reasons).size, reasons.length)
   for (const reason of reasons) assert.equal(new FinishRefusal(reason, 'x').reason, reason)

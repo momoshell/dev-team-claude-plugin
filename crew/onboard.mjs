@@ -47,8 +47,9 @@ function planningPolicyDefect(project) {
   }
   return null
 }
+const validMaxActiveLanes = (n) => n === undefined || (Number.isSafeInteger(n) && n > 0)
 const validProject = (p) => p && typeof p === 'object' && !Array.isArray(p) && typeof p.suite === 'string' && p.suite.trim() && !/["'\\\0]/.test(p.suite) && Array.isArray(p.proof) && p.proof.every(validProofEntry) && (p.suiteLock === undefined || typeof p.suiteLock === 'boolean') && (p.suiteTimeoutMs === undefined || validTimeout(p.suiteTimeoutMs)) && (p.proofTimeoutMs === undefined || validTimeout(p.proofTimeoutMs)) && (p.builderChecks === undefined || validBuilderChecks(p.builderChecks)) && validWorktreeSetup(p)
-  && (p.suiteSlots === undefined || validSuiteSlots(p.suiteSlots))
+  && (p.suiteSlots === undefined || validSuiteSlots(p.suiteSlots)) && validMaxActiveLanes(p.maxActiveLanes)
   && (p.reviewPartLines === undefined || validReviewPartLines(p.reviewPartLines))
   && validSuiteGate(p.suiteGate) && (p.ciTimeoutMs === undefined || validTimeout(p.ciTimeoutMs))
   && (p.fastChecks === undefined || validFastChecks(p.fastChecks)) && (p.fastChecksTimeoutMs === undefined || validTimeout(p.fastChecksTimeoutMs))
@@ -57,6 +58,20 @@ const validProject = (p) => p && typeof p === 'object' && !Array.isArray(p) && t
 
 // Only a regular file is read: a project.json that is a symlink to a FIFO would block the caller.
 export const readRegular = (path, encoding) => { if (!statSync(path).isFile()) throw new Error('not a regular file'); return readFileSync(path, encoding) }
+
+// Admission policy is editable without calibrating proof runners.
+export function readMaxActiveLanes(checkout, read = readRegular) {
+  const path = join(checkout, '.crew', 'project.json')
+  let project
+  try { project = JSON.parse(read(path, 'utf8')) } catch (error) {
+    if (error?.code === 'ENOENT') return undefined
+    throw new OnboardRefusal('onboarding-stale', `cannot read ${path}: ${error?.code ?? error?.message}`)
+  }
+  if (!project || typeof project !== 'object' || Array.isArray(project) || !validMaxActiveLanes(project.maxActiveLanes)) {
+    throw new OnboardRefusal('onboarding-stale', `${path}: expected a project object with an optional positive safe integer maxActiveLanes`)
+  }
+  return project.maxActiveLanes
+}
 
 export function requireOnboarded(checkout, read = readRegular) {
   const path = join(checkout, '.crew', 'project.json')
@@ -73,6 +88,7 @@ export function requireOnboarded(checkout, read = readRegular) {
     ...(p.verificationBoundary === undefined ? {} : { verificationBoundary: p.verificationBoundary }),
     ...(p.baseGaps === undefined ? {} : { baseGaps: p.baseGaps }),
     suiteGate: p.suiteGate ?? 'lane', ciTimeoutMs: p.ciTimeoutMs ?? CI_TIMEOUT_DEFAULT_MS,
+    ...(p.maxActiveLanes === undefined ? {} : { maxActiveLanes: p.maxActiveLanes }),
     ...(p.suiteSlots === undefined ? {} : { suiteSlots: p.suiteSlots }),
     ...(p.reviewPartLines === undefined ? {} : { reviewPartLines: p.reviewPartLines }),
     ...(p.fastChecks === undefined ? {} : { fastChecks: p.fastChecks }), ...(p.fastChecksTimeoutMs === undefined ? {} : { fastChecksTimeoutMs: p.fastChecksTimeoutMs }),
@@ -140,6 +156,7 @@ export async function checkOnboarding({ checkout, draft, timeoutMs = 120_000 }) 
       ...(p.verificationBoundary === undefined ? {} : { verificationBoundary: p.verificationBoundary }),
       ...(p.baseGaps === undefined ? {} : { baseGaps: p.baseGaps }),
       ...(p.suiteGate === undefined ? {} : { suiteGate: p.suiteGate }), ...(p.ciTimeoutMs === undefined ? {} : { ciTimeoutMs: p.ciTimeoutMs }),
+      ...(p.maxActiveLanes === undefined ? {} : { maxActiveLanes: p.maxActiveLanes }),
       ...(p.suiteSlots === undefined ? {} : { suiteSlots: p.suiteSlots }),
       ...(p.reviewPartLines === undefined ? {} : { reviewPartLines: p.reviewPartLines }),
       ...(p.fastChecks === undefined ? {} : { fastChecks: p.fastChecks }), ...(p.fastChecksTimeoutMs === undefined ? {} : { fastChecksTimeoutMs: p.fastChecksTimeoutMs }),

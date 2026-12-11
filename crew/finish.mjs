@@ -36,7 +36,7 @@ import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 import { FINISH_REVIEW_ROUNDS, checkRepublish, composeLanePrBody, openPullRequest, runSuite, validTimeout, withoutIssueTokens } from './checks.mjs'
@@ -46,7 +46,8 @@ import { AGENT_ROLES, TIERS, validateEnvelope } from './protocols.mjs'
 import { parsePidRecord, pidRecord, probeAlive, writeRunPid } from './run-pid.mjs'
 import { claimStopFile, recordDeadRun } from './run-died.mjs'
 import { holdIdleSleep } from './host-sleep.mjs'
-import { OnboardRefusal, requireOnboarded } from './onboard.mjs'
+import { OnboardRefusal, readMaxActiveLanes, requireOnboarded } from './onboard.mjs'
+import { admitLane, gitCommonDir, gitWorktrees, MAX_ACTIVE_LANES } from './active-lanes.mjs'
 import { reapLaneSeats } from './seat-reap.mjs'
 import { runEndCommand } from './run-end-command.mjs'
 
@@ -56,7 +57,7 @@ const LEAN = join(HOME, 'crew', 'lean.mjs')
 export const FINISH_REASONS = Object.freeze([
   'finish-unreadable', 'finish-worktree', 'finish-premise', 'finish-running', 'finish-published', 'finish-committed',
   'finish-no-build', 'finish-not-ready', 'finish-decided', 'finish-head-moved', 'finish-publish', 'finish-rounds-spent',
-  'not-onboarded', 'onboarding-stale', 'finish-not-done', 'finish-rebase-evidence', 'finish-rebase-pr',
+  'not-onboarded', 'onboarding-stale', 'finish-not-done', 'finish-rebase-evidence', 'finish-rebase-pr', MAX_ACTIVE_LANES,
 ])
 
 export class FinishRefusal extends Error {
@@ -68,7 +69,7 @@ export class FinishRefusal extends Error {
 }
 
 const defaultDeps = () => ({
-  readFileSync, readdirSync, existsSync, statSync, mkdirSync, writeFileSync, appendFileSync, rmSync, openPullRequest, run: runSuite,
+  readFileSync, readdirSync, realpathSync, existsSync, statSync, mkdirSync, writeFileSync, appendFileSync, rmSync, openPullRequest, run: runSuite,
   holdIdleSleep, alive: probeAlive, kill: process.kill, spawnSync, sleep: (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms), now: Date.now,
   git: (cwd, args) => {
     const r = spawnSync('git', args, { cwd, encoding: 'utf8', timeout: 60_000, maxBuffer: 16 * 1024 * 1024 })
@@ -481,8 +482,42 @@ export async function decideFinish({ lane, root, choice, file, deps = {} }) {
   const d = { ...defaultDeps(), ...deps }
   const crewRoot = root ?? d.crewRoot
   if (!['accept', 'return', 'abandon'].includes(choice)) throw new FinishRefusal('finish-unreadable', `${JSON.stringify(choice)} is not a decision`)
-  const loaded = recordLaneEnd(d, crewRoot, loadLane(d, lane, crewRoot))
-  const { taskDir, spec, rows, recordedTier } = loaded
+  const current = loadLane(d, lane, crewRoot)
+  const cwd = current.spec?.cwd
+  let release
+  if (choice === 'return' && typeof cwd === 'string' && isAbsolute(cwd)) {
+    const locator = current.rows[0]?.event === 'start-locator' && current.rows[0].lane === lane ? current.rows[0] : null
+    let commonDir
+    try { commonDir = gitCommonDir(d, cwd) } catch {
+      // Legacy lanes without a resolvable project stay on the old return path.
+      if (locator?.worktree === cwd && typeof locator.commonDir === 'string' && isAbsolute(locator.commonDir)) {
+        try { commonDir = d.realpathSync(locator.commonDir) } catch { /* no owning checkout remains */ }
+      }
+    }
+    if (commonDir) {
+      let limit
+      try {
+        let owner = gitWorktrees(d, commonDir)[0]
+        if (owner === commonDir && typeof locator?.projectCheckout === 'string' && isAbsolute(locator.projectCheckout)) {
+          try { if (gitCommonDir(d, locator.projectCheckout) === commonDir) owner = locator.projectCheckout } catch { /* the saved checkout may have moved */ }
+        }
+        limit = readMaxActiveLanes(owner, deps.readFileSync)
+      } catch (error) {
+        throw new FinishRefusal(error instanceof OnboardRefusal ? error.reason : 'finish-unreadable', error.message)
+      }
+      release = await admitLane({ crewRoot, commonDir, limit, exclude: lane }, d,
+        (reason, message) => new FinishRefusal(reason === MAX_ACTIVE_LANES ? reason : reason === 'busy' ? 'finish-running' : 'finish-unreadable', message))
+    }
+  }
+  try {
+    if (release && !isDeepStrictEqual(loadLane(d, lane, crewRoot), current)) throw new FinishRefusal('finish-running', `lane ${lane} changed while admitting its return`)
+    return await decideLoadedFinish(d, crewRoot, current, choice, file)
+  } finally { release?.() }
+}
+
+async function decideLoadedFinish(d, crewRoot, current, choice, file) {
+  const loaded = recordLaneEnd(d, crewRoot, current)
+  const { lane, taskDir, spec, rows, recordedTier } = loaded
   const { status, running } = journalState(rows)
   const readyAt = rows.findLastIndex((row) => row.event === 'finish-ready')
   // A stage in the new run can precede the parent's return decision, leaving journalState ready.

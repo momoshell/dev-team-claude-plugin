@@ -38,7 +38,7 @@ test('non-green proof checks name their full captured output artifact (#2410)', 
     const outcome = await f.go()
     if (allTimeout) assert.deepEqual(outcome, stopped('proof-timeout'))
     const checks = f.rows.filter((r) => r.event === 'check' && r.check === 'proof' && r.result.status !== 'green')
-    assert.equal(checks.length, mode === 'repair' ? 2 : 1)
+    assert.equal(checks.length, mode === 'repair' || allTimeout ? 2 : 1)
     for (const row of checks) {
       assert.equal(typeof row.outputFile, 'string')
       assert.deepEqual(JSON.parse(readFileSync(join(taskDir, row.outputFile), 'utf8')), { stdout: failed.stdout, stderr: failed.stderr })
@@ -51,8 +51,9 @@ test('non-green proof checks name their full captured output artifact (#2410)', 
       if (allTimeout) {
         assert.equal(stopped.observation.status, 'unmeasured')
         assert.deepEqual(stopped.observation.rows, rows)
-        assert.equal(stopped.observation.proofTimeoutMs, proofTimeoutMs)
-        assert.equal(f.seen.proof.timeoutMs, proofTimeoutMs)
+        assert.equal(checks[0].result.proofTimeoutMs, proofTimeoutMs)
+        assert.equal(stopped.observation.proofTimeoutMs, 2 * proofTimeoutMs)
+        assert.equal(f.seen.proof.timeoutMs, 2 * proofTimeoutMs)
         assert.deepEqual(f.calls.slice(f.calls.indexOf('proof') + 1).filter((call) => call === 'seat:builder' || call === 'seat:lead'), [])
       }
       for (const stream of ['stdout', 'stderr']) {
@@ -1078,8 +1079,14 @@ test('a finish pass runs its proof and suite under the larger of the lane\'s and
     writeFileSync(join(cwd, '.crew', 'project.json'), JSON.stringify({ ...body, onboarded: { hash: projectHash(body) } }))
   }
   const path = '.crew/project.json'
+  const onboardedHash = projectHash({ suite: 'node --test lane.test.mjs', proof: [] })
   const raised = { proofTimeoutMs: 900_000, suiteTimeoutMs: 1_800_000 }
-  for (const [name, project, onboarded, expected, fallback] of [
+  const timedOut = { status: 'red', reason: 'proof-unproven', rows: [{ file: 'lib.test.mjs', title: 'works', proven: false, reason: 'timeout',
+    base: { state: null, reason: 'timeout' }, build: { state: null, reason: 'not-run' } }] }
+  const proven = { status: 'green', reason: null, rows: [{ file: 'lib.test.mjs', title: 'works', proven: true }] }
+  for (const [name, project, onboarded, expected, fallback, retry] of [
+    ['retry at twice the original budget', { proofTimeoutMs: 120_000, suiteTimeoutMs: 600_000 }, true, [120_000, 600_000], undefined, 240_000],
+    ['retry a rebased budget at the cap', { proofTimeoutMs: 1_500_000_000, suiteTimeoutMs: 600_000 }, true, [1_500_000_000, 600_000], undefined, 2_147_483_647],
     ['raised by the rebase', { ...raised, builderChecks: ['echo —'] }, true, [900_000, 1_800_000]],
     ['hidden by skip-worktree', raised, true, [120_000, 600_000], 'onboarding-tree-mismatch'],
     ['lowered', { proofTimeoutMs: 1_000, suiteTimeoutMs: 1_000 }, true, [120_000, 600_000]],
@@ -1098,7 +1105,10 @@ test('a finish pass runs its proof and suite under the larger of the lane\'s and
       write(cwd, project)
       assert.equal(repoGit(cwd, 'status', '--porcelain=v1', '--', path), '')
     }
-    const f = fakes({ spec: { ...(onboarded === 'standard' ? {} : finishSpec()), cwd, ...(onboarded ? { onboarded: 'a'.repeat(64) } : {}), proofTimeoutMs: 120_000, suite: { command: 'node', args: ['--test', 'lane.test.mjs'], timeoutMs: 600_000 } } })
+    const f = fakes({ proof: retry ? answers(timedOut, proven) : undefined,
+      spec: { ...(onboarded === 'standard' ? {} : finishSpec()), cwd, ...(onboarded ? { onboarded: retry ? onboardedHash : 'a'.repeat(64) } : {}), proofTimeoutMs: 120_000, suite: { command: 'node', args: ['--test', 'lane.test.mjs'], timeoutMs: 600_000 } } })
+    const proofInputs = [], prove = f.deps.proveTests
+    f.deps.proveTests = (input) => { proofInputs.push(input); return prove(input) }
     const run = f.deps.run
     f.deps.run = (input) => input.args.at(-1) === path ? { ...green(), stdout: repoGit(cwd, ...input.args) } : run(input)
     const rebase = f.deps.rebaseBranch
@@ -1106,11 +1116,47 @@ test('a finish pass runs its proof and suite under the larger of the lane\'s and
       if (project && !hidden) { write(cwd, project); repoGit(cwd, 'add', '-f', '--', path) }
       return rebase(input)
     }
-    assert.equal((await f.go()).status, 'done', name)
-    assert.deepEqual([f.seen.proof.timeoutMs, f.seen.suite.timeoutMs], expected, name)
-    const rows = f.rows.filter((r) => r.event === 'check' && (r.check === 'proof' || r.check === 'suite')).map((r) => [r.check, r.timeoutMs, r.timeoutFallback])
-    assert.deepEqual(rows, !onboarded || onboarded === 'standard' ? [['proof', undefined, undefined], ['suite', undefined, undefined]]
-      : [['proof', expected[0], fallback], ['suite', expected[1], fallback]], name)
+    const outcome = await f.go()
+    assert.equal(outcome.status, 'done', `${name}: ${outcome.reason ?? 'no stop'}`)
+    assert.deepEqual(proofInputs.map((input) => input.timeoutMs), retry ? [expected[0], retry] : [expected[0]], name)
+    assert.equal(f.seen.suite.timeoutMs, expected[1], name)
+    const checks = f.rows.filter((r) => r.event === 'check' && (r.check === 'proof' || r.check === 'suite'))
+    assert.deepEqual(checks.map((r) => [r.check, r.timeoutMs, r.timeoutFallback]),
+      !onboarded || onboarded === 'standard' ? [['proof', undefined, undefined], ['suite', undefined, undefined]]
+        : [['proof', expected[0], fallback], ...(retry ? [['proof', retry, fallback]] : []), ['suite', expected[1], fallback]], name)
+    if (!retry) continue
+    assert.deepEqual(proofInputs[1], { ...proofInputs[0], timeoutMs: retry }, name)
+    assert.deepEqual(checks.slice(0, 2).map(({ result, retryOfTimeoutMs }) => [result.status, result.reason, result.proofTimeoutMs, retryOfTimeoutMs]),
+      [['unmeasured', 'proof-timeout', expected[0], undefined], ['green', null, undefined, expected[0]]], name)
+
+    const ready = f.rows.findLast((row) => row.event === 'finish-ready')
+    assert.equal(ready?.proofChecked, true, name)
+    const { onto } = f.rows.findLast((row) => row.event === 'stage-end' && row.stage === 'rebase').outcome
+    const calibrated = readFileSync(join(cwd, path), 'utf8')
+    const root = scratchDir(), taskDir = join(root, 'dt-lane', 'lane', 'task')
+    mkdirSync(taskDir, { recursive: true })
+    writeFileSync(join(taskDir, 'lean.json'), JSON.stringify({ ...f.spec, taskDir }))
+    const first = f.rows.indexOf(checks[0]), second = f.rows.indexOf(checks[1])
+    for (const mode of [...(retry === 240_000 ? ['unpaired', 'prior round', 'suite row', 'unrelated test', 'uncommitted original budget'] : []), 'paired']) {
+      const journal = structuredClone(f.rows)
+      if (mode === 'unpaired') journal.splice(first, 1)
+      if (mode === 'prior round') journal.splice(second - 1, 0, { event: 'stage-start', stage: 'suite-repair' })
+      if (mode === 'suite row') journal[first].check = 'suite'
+      if (mode === 'unrelated test') journal[first].result.rows[0].title = 'another test'
+      writeFileSync(join(taskDir, 'journal.jsonl'), journal.map((row) => JSON.stringify(row)).join('\n') + '\n')
+      const measured = mode === 'uncommitted original budget' ? JSON.stringify({ ...JSON.parse(calibrated), proofTimeoutMs: expected[0] - 1 }) : calibrated
+      let published = 0
+      const decision = decideFinish({ lane: 'lane', root, choice: 'accept', deps: {
+        git: (_cwd, args) => args[0] !== 'show' ? redRun() : args[1] === `${ready.head}:${path}` ? { ...green(), stdout: measured }
+          : args[1] === `${onto}:${path}` ? { ...green(), stdout: calibrated } : redRun(),
+        run: async () => ({ ...green(), stdout: `${ready.head}\n` }),
+        openPullRequest: async () => { published++; return { status: 'green', reason: null, pr: PR } },
+        log: () => {},
+      } })
+      if (mode === 'paired') assert.deepEqual((await decision).pr, PR, name)
+      else await assert.rejects(decision, { reason: 'onboarding-stale' }, mode)
+      assert.equal(published, mode === 'paired' ? 1 : 0, mode)
+    }
   }
 })
 
@@ -2700,13 +2746,14 @@ test('pre-check moves do not spend publishing rechecks (#2403)', async () => {
     const result = await f.go()
     if (timeout) {
       assert.deepEqual(result, stopped('proof-timeout'), mode)
-      assert.equal(f.calls.filter((c) => c === 'proof').length, 2, mode)
-      assert.ok(!f.calls.slice(f.calls.lastIndexOf('proof') + 1).includes('uncommit'), mode)
+      assert.equal(f.calls.filter((c) => c === 'proof').length, 3, mode)
+      const lastProof = f.calls.lastIndexOf('proof')
+      assert.ok(!f.calls.slice(f.calls.lastIndexOf('proof', lastProof - 1) + 1).includes('uncommit'), mode)
       const check = f.rows.findLast((r) => r.event === 'check' && r.check === 'proof')
       const verdict = f.rows.at(-1)
       assert.deepEqual([verdict.event, verdict.status, verdict.reason], ['verdict', 'stopped', 'proof-timeout'], mode)
       assert.deepEqual(verdict.observation, check.result, mode)
-      assert.equal(verdict.observation.proofTimeoutMs, proofTimeoutMs, mode)
+      assert.equal(verdict.observation.proofTimeoutMs, 2 * proofTimeoutMs, mode)
       continue
     }
     if (unmeasuredReproof) {

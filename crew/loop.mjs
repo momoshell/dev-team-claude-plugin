@@ -34,7 +34,7 @@ import { resolveAgents } from './agents.mjs'
 import { readBaseCi } from './base-ci.mjs'
 import { captureCheckpoint, measureWorktreeTree } from './checkpoint.mjs'
 import {
-  CHECK_REASONS, DIRTY_PATHS_MAX, FINISH_REVIEW_ROUNDS, MAX_CI_REPAIRS, checkRepublish, ciActions, commitChanges, openPullRequest, parseStatus, predictConflict, pushCiRepair, pushRepublish, rebaseBranch, runSuite, updateRepublishedBody, validFastChecks, validGenerated, validReviewPartLines, validSuiteSlots, validTimeout, waitForRequiredChecks,
+  CHECK_REASONS, DIRTY_PATHS_MAX, FINISH_REVIEW_ROUNDS, MAX_CI_REPAIRS, checkRepublish, ciActions, commitChanges, openPullRequest, parseStatus, predictConflict, proofRetryTimeoutMs, pushCiRepair, pushRepublish, rebaseBranch, runSuite, updateRepublishedBody, validFastChecks, validGenerated, validReviewPartLines, validSuiteSlots, validTimeout, waitForRequiredChecks,
 } from './checks.mjs'
 import { HEX_OID, describeError as describe, GIT_STATUS_ARGS, gitRepoState, parseJournalRows } from './lane-core.mjs'
 import { OnboardRefusal, readRegular, requireOnboarded, SUITE_TIMEOUT_DEFAULT_MS, validEnvironmentSignatures, validProtectedPaths, validSuiteGate } from './onboard.mjs'
@@ -1278,7 +1278,16 @@ export async function runLoop(spec, deps = {}) {
         && [test.base, test.build].some((side) => side?.reason === 'timeout' && side.state === null))) return result
       return { ...result, status: 'unmeasured', reason: 'proof-timeout', proofTimeoutMs: timeoutMs ?? PROOF_TIMEOUT_DEFAULT_MS }
     }, { cwd, base, tests: namedTests, timeoutMs, lane: spec.id }, { row })
-    const check = await withCheckRerun('proof', () => withBudget(spec.proofTimeoutMs, 'proofTimeoutMs', PROOF_TIMEOUT_DEFAULT_MS, attempt))
+    let attemptRow
+    let check = await withCheckRerun('proof', () => withBudget(spec.proofTimeoutMs, 'proofTimeoutMs', PROOF_TIMEOUT_DEFAULT_MS, (selected) => {
+      attemptRow = selected.row
+      return attempt(selected)
+    }))
+    if (check.result.status === 'unmeasured' && check.result.reason === 'proof-timeout') {
+      const retryOfTimeoutMs = check.result.proofTimeoutMs
+      const timeoutMs = proofRetryTimeoutMs(retryOfTimeoutMs)
+      check = { result: await stage('proof', () => attempt({ timeoutMs, row: { ...attemptRow, retryOfTimeoutMs, timeoutMs } })) }
+    }
     const { result } = check
     if (result.status === 'red' && result.reason === 'proof-unproven' && Array.isArray(result.rows)) {
       const unproven = result.rows.filter((row) => row?.proven !== true)

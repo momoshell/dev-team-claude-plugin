@@ -85,9 +85,13 @@ the fetch fails; it does not probe seats. The probe is implemented in
    `crew start` and `crew finish --return` read the current limit and refuse
    with `max-active-lanes` without writing when all slots are taken. They count
    live runs sharing the same Git common directory, excluding lanes in `ci`,
-   stopped, done, archived, or otherwise inactive. A returning lane does not
-   count itself. If another admission is still in progress, retry after it
-   finishes. Omit the setting for no cap.
+   stopped, done, archived, or otherwise inactive. A start reserves a slot in
+   its journal before fetching and holds it while the starter is live, until
+   the run takes over. A returning lane does not count itself. Both commands
+   wait up to 30 seconds for the admission lock, not for a free slot. On Linux,
+   the lock uses an abstract socket and does not serialize processes in
+   different network namespaces that share the repository and crew root.
+   Omit the setting for no cap or admission lock.
    Optionally set `reviewPartLines` to a positive safe integer to split reviews
    above that many changed non-test lines. See `crew/README.md` for the count.
    Optionally set `suiteTimeoutMs` to a safe integer from 1 to `2**31-1` ms;

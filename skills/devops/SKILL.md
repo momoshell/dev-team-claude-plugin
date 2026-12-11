@@ -25,7 +25,10 @@ description: >-
   a `How:` line for the implementation, a `Source:` line only when the issue or
   request line does not name the source, `## Verification` for measured checks,
   and `## Open points` for unresolved should-fix findings when present.
-  Crew lanes generate this body themselves. Follow `prose-plain` for PR prose.
+  Follow `prose-plain` for PR prose.
+- Crew lanes generate their own body. They add `## Quality` after `## Open points`
+  when both are present, or on its own when there are no open points. The section
+  is omitted when the latest reviews report no quality items.
 - Push the lane branch: `git push -u origin <lane>`.
 - Write the body to a file and open with an absolute path:
   `gh pr create --head <lane> --title <title> --body-file <absolute-path>`.
@@ -45,3 +48,6 @@ description: >-
   rebuilds what changed (`bin/crew.mjs`). It refuses unless the home is on
   `stable` with no local changes, and refuses while processes run from the home
   unless `--force`; with `--force`, restart those processes afterwards.
+  Make the review-quality update when no lane is mid-review. A seat can read
+  the new charter while the running loop still uses the old validator, and
+  the envelope repair turn is not known to recover every time.

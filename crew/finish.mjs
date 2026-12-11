@@ -837,7 +837,7 @@ function publishedBodySeed(rows, last, publication, recordedTier, closeout = fal
   const samePr = (row) => row.event === 'pr' && row.actor !== 'operator' && row.handFinished !== true && row.pr?.url === publication.pr.url && row.pr.number === publication.pr.number
   const original = history.findLastIndex((row) => samePr(row) && row.rebased !== true)
   const stageStart = (row, stage) => row.event === 'stage-start' && row.stage === stage
-  const open = new Map(), notes = []
+  const open = new Map(), notes = [], quality = {}
   const remember = (role, findings, closed = []) => {
     for (const finding of findings) {
       if (finding?.severity !== 'should-fix' || (closeout && typeof finding.id !== 'string')) continue
@@ -895,8 +895,9 @@ function publishedBodySeed(rows, last, publication, recordedTier, closeout = fal
         const findings = row.findings ?? []
         if (!Array.isArray(findings)) continue
         // The verdict accepts the logical round. Split review parts do not have the published IDs.
-        const closed = review?.verdict === row.verdict && isDeepStrictEqual(review.findings, findings) && Array.isArray(review.closed) ? review.closed : []
-        remember(role, findings, closed)
+        const accepted = review && review.verdict === row.verdict && isDeepStrictEqual(review.findings, findings) ? review : null
+        remember(role, findings, Array.isArray(accepted?.closed) ? accepted.closed : [])
+        if (!closeout) quality[role] = accepted?.quality ?? []
       } else if (!closeout && row.event === 'envelope' && row.role === 'builder' && !row.error && Array.isArray(row.defects) && row.defects.length === 0
         && row.id === row.parsed?.id && validateEnvelope('builder', row.parsed, { archived: true }).defects.length === 0) {
         const turn = /\.builder\.(\d+)$/.exec(row.id)?.[1], text = row.parsed.details.notes
@@ -909,7 +910,8 @@ function publishedBodySeed(rows, last, publication, recordedTier, closeout = fal
     if (pr.rebased === true) notes.push(...returnedNotes)
     else if (priorNotes) notes.push(priorNotes)
   }
-  return open.size || notes.length ? { findings: [...open.values()], notes } : undefined
+  const hasQuality = Object.values(quality).some((items) => items.length > 0)
+  return open.size || notes.length || hasQuality ? { findings: [...open.values()], notes, ...(hasQuality ? { quality } : {}) } : undefined
 }
 
 export function publishedOpenFindings(rows, recordedTier) {

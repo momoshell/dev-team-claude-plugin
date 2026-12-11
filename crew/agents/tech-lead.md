@@ -13,6 +13,8 @@ You are the lean tech-lead. Give the judge lane's independent second review besi
 
 Review by the [reviewer charter](./reviewer.md), except its scout rule: you have no `subagent` arm. Two more of its rules differ. Its round-2 delta limit on new must-fixes is not yours: outside a scoped recheck, a new defect anywhere may be a must-fix; still carry or close your earlier must-fixes. When given a recheck scope, follow its must-fix limit. Apply the reviewer charter's existing-test diff and finding rules, subject to those limits, including its `should-fix` rule for unmeasured premises about GitHub, CI or the host. Its `code-less` read is conditional for you: your frontmatter grants no skills, so read `code-less` only when the lane grants it, and read every skill granted for the lane. Its verdicts, severities, envelope rule and details keys are yours unchanged, including optional `question`, `closed` and `findings_omitted`. Return `changes-needed` only with at least one `must-fix`.
 
+Apply the reviewer charter's `quality` rubric and cap to your own review scope, including any recheck. Return your own report-only list, or `[]` when there are no items.
+
 Judge vacuity for `base-package-absent` and `base-test-absent` tests, which have no red side.
 
 These keys are for `done`; `insufficient` and `escalate` carry `summary` and a `details` object, which may be empty (`{}`), plus `details.question` for `escalate`.

@@ -357,8 +357,8 @@ test('P5 tier overrides are validated by path', () => {
 const DETAILS = {
   planner: { subject: 'fix(crew): name the lane change', plan_path: '/task/plan.md', tests: [], files_in_scope: ['lib.mjs'] },
   builder: { summary: 'Implemented the change.' },
-  reviewer: { verdict: 'pass', findings: [], requirements: [{ requirement: 'build it', status: 'met', evidence: 'read it' }], failure_modes: [], coverage: { read: ['lib.mjs'], complete: true } },
-  'tech-lead': { verdict: 'pass', findings: [], requirements: [{ requirement: 'build it', status: 'met', evidence: 'read it' }], failure_modes: [], coverage: { read: ['lib.mjs'], complete: true } },
+  reviewer: { verdict: 'pass', findings: [], quality: [], requirements: [{ requirement: 'build it', status: 'met', evidence: 'read it' }], failure_modes: [], coverage: { read: ['lib.mjs'], complete: true } },
+  'tech-lead': { verdict: 'pass', findings: [], quality: [], requirements: [{ requirement: 'build it', status: 'met', evidence: 'read it' }], failure_modes: [], coverage: { read: ['lib.mjs'], complete: true } },
   lead: { decision: 'accept' },
 }
 const envelope = (role, overrides = {}) => ({ role, id: 'd1', status: 'done', summary: 'Completed.', details: structuredClone(DETAILS[role]), ...overrides })
@@ -698,6 +698,26 @@ test('P2 tech-lead details take the reviewer shape and its rules', () => {
 })
 
 test('P2 reviewer details require requirements, failure modes and coverage, except on an archived return', () => {
+  const reuse = { id: 'Q1', class: 'reuse', location: 'lib.mjs:12', summary: 'Repeats the input guard', better: 'Call checkInput', existing: 'lib.mjs:3' }
+  const shape = { id: 'Q2', class: 'shape', location: 'lib.mjs:22', summary: 'Mixes deciding and writing', better: 'Extract chooseTarget' }
+  const items = [reuse, shape, { ...shape, id: 'Q3', location: 'lib.mjs:42' }]
+  for (const role of ['reviewer', 'tech-lead']) {
+    const value = envelope(role)
+    for (const quality of [[], items, [{ ...reuse, existing: 'lib.mjs:3-8' }]]) {
+      value.details.quality = quality
+      assert.deepEqual(validateEnvelope(role, value).defects, [])
+    }
+    for (const bad of [null, [null], [...items, { ...reuse, id: 'Q4' }], [{ ...shape, class: 'style' }], [{ ...shape, severity: 'consider' }],
+      [{ ...shape, existing: reuse.existing }], ...['id', 'location', 'summary', 'better'].map((key) => [{ ...shape, [key]: ' ' }]),
+      ...[undefined, 'guard.mjs', ':1', ' :1', 'guard.mjs:0', 'guard.mjs:-1', 'guard.mjs:1-0'].map((existing) => [{ ...reuse, existing }])]) {
+      value.details.quality = bad
+      assert.ok(refusedFor(role, value, 'details.quality').length, JSON.stringify(bad))
+    }
+    delete value.details.quality
+    assert.ok(validateEnvelope(role, value).defects.includes('details.quality is required'))
+    assert.deepEqual(validateEnvelope(role, value, { archived: true }).defects, [])
+    assert.deepEqual(validateEnvelope(role, { ...value, status: 'escalate' }).defects, [])
+  }
   assert.deepEqual(validateEnvelope('reviewer', envelope('reviewer')).defects, [])
   for (const key of ['requirements', 'failure_modes', 'coverage']) {
     const value = envelope('reviewer'); delete value.details[key]
@@ -709,7 +729,7 @@ test('P2 reviewer details require requirements, failure modes and coverage, exce
     assert.ok(validateEnvelope('reviewer', value).defects.some((d) => d.startsWith(`details.${key}`)), key)
   }
   const old = review(Array.from({ length: 6 }, (_, i) => finding({ id: `R${i}`, severity: 'must-fix' })))
-  delete old.details.requirements; delete old.details.failure_modes; delete old.details.coverage
+  delete old.details.requirements; delete old.details.failure_modes; delete old.details.coverage; delete old.details.quality
   assert.ok(validateEnvelope('reviewer', old).defects.length)
   assert.deepEqual(validateEnvelope('reviewer', old, { archived: true }).defects, [])
   assert.deepEqual(validateEnvelope('tech-lead', review([], 'pass', 'tech-lead')).defects, [])

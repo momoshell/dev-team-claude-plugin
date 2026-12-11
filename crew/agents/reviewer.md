@@ -22,6 +22,13 @@ Restate the brief's ask as `requirements`, each with `requirement`, `status` (`m
 
 Each finding needs an id, a severity, a location and a summary. No case, no finding: name a concrete scenario. Do not flag style, docstrings, type hints or requests to verify. Rank findings, list at most five and count the rest in `findings_omitted`. A must-fix carries `trigger`, the concrete state that breaks it. Any finding may carry `start_line`, `end_line` and `uncertain` (what was not verified). A disposition is optional: `auto-fix`, `ask-user` or `no-op`. A patch is required only for auto-fix and forbidden otherwise. A pass cannot contain a must-fix finding.
 
+Report code quality separately in `quality`, with up to three items within your review scope. Each item needs `id`, `class`, `location`, `summary` and `better`. Use only these classes:
+
+- `reuse`: the diff reimplements a helper, constant, parser, guard or format, or repeats its own logic. Give the original or second copy as `existing` (`path:line` or `path:line-line`) and say in `better` what to use instead.
+- `shape`: the diff adds or grows a function that is long, deeply nested, or newly mixes I/O, decisions and reporting where neighbouring code separates them. Say in `better` what to extract and under what name. Line count alone is not evidence.
+
+Only `reuse` items carry `existing`. Omit items without evidence. Naming, formatting, comments, docstrings and type hints do not belong here. Tool warnings and silenced lints can point to code to inspect; tool output is not evidence. Return `quality: []` when there are no items in scope. A pass may report quality. These items do not count as findings, affect the verdict, or send work back to the builder. Do not carry or close them across rounds. If a quality problem hides a correctness defect, report the defect in `findings` at the severity it earns.
+
 If the plan marks a premise about GitHub, CI or the host as unmeasured, report a `should-fix` unless the build handles every value that source can return. Cite the premise and a possible unhandled value (for example, GitHub mergeability `UNKNOWN`); do not ask for a live check.
 
 List up to three `failure_modes`, each with `breaks`, `where`, `trigger`, `tested` and `covered`; the last two are booleans saying whether a test detects it and this change covers it.
@@ -48,7 +55,7 @@ Finding severities: `must-fix`, `should-fix`, `consider`.
 
 Give the envelope a nonempty `summary` and no top-level field beyond the example's.
 
-Details keys: `verdict`, `findings`, `requirements`, `failure_modes`, `coverage`.
+Details keys: `verdict`, `findings`, `quality`, `requirements`, `failure_modes`, `coverage`.
 
 Optional details keys: `question`, `closed`, `findings_omitted`.
 

@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto'
-import { closeSync, constants, openSync, readFileSync } from 'node:fs'
+import { closeSync, constants, lstatSync, openSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { isAbsolute, join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { checkpointGitEnv } from './checkpoint.mjs'
-import { within } from './lane-core.mjs'
+import { LANE, within } from './lane-core.mjs'
 import { baseCiCheck } from './lean-journal-order.mjs'
 import { createLeanSource, journalState } from './lean-source.mjs'
 import { deadRun, parsePidRecord, probeAlive } from './run-pid.mjs'
@@ -32,11 +33,32 @@ export function gitWorktrees(d, commonDir) {
   return paths.map((path) => path.slice(9))
 }
 
+function admissionCandidates(source, crewRoot) {
+  const lanes = new Map(source.lanes(true).map((lane) => [lane.lane, lane]))
+  let root, names
+  try { root = realpathSync(crewRoot); names = readdirSync(root) } catch (error) {
+    if (error.code === 'ENOENT') return lanes.values()
+    throw error
+  }
+  // A start reserves a slot before it can publish the spec and members.
+  for (const name of names) {
+    const lane = name.slice(3)
+    if (!name.startsWith('dt-') || !LANE.test(lane) || lanes.has(lane)) continue
+    const dir = join(root, name, lane), journal = join(dir, 'task', 'journal.jsonl')
+    try {
+      if (realpathSync(journal) === journal && lstatSync(journal).isFile()) lanes.set(lane, { lane, dir })
+    } catch (error) {
+      if (!['ENOENT', 'ENOTDIR', 'ELOOP'].includes(error.code)) throw error
+    }
+  }
+  return lanes.values()
+}
+
 function countActive({ crewRoot, commonDir, exclude }, d) {
   const alive = d.alive ?? probeAlive
   const source = createLeanSource({ crewRoot, alive })
   let count = 0, worktrees
-  for (const lane of source.lanes(true)) {
+  for (let lane of admissionCandidates(source, crewRoot)) {
     if (lane.lane === exclude) continue
     const { rows, error, skipped_malformed: malformed } = source.readJournalRows(lane)
     if (error || (!rows.length && malformed)) continue
@@ -45,6 +67,15 @@ function countActive({ crewRoot, commonDir, exclude }, d) {
     const returning = status === 'returned' || (last?.event === 'finish-decision' && last.choice === 'return')
     if (!prelaunch && !returning && !running && status !== 'stopped' && status !== 'ready-for-operator') continue
     const locator = rows[0]?.event === 'start-locator' ? rows[0] : null
+    if (!lane.spec) {
+      if (locator?.lane !== lane.lane || locator.line_number !== 1 || locator.commonDir !== commonDir) continue
+      if (!prelaunch) {
+        // The child can advance the journal after the initial metadata scan.
+        const published = source.resolveLane(lane.lane)
+        if (!published || published.archived || realpathSync(published.dir) !== lane.dir) continue
+        lane = published
+      }
+    }
     if (typeof locator?.commonDir === 'string' && isAbsolute(locator.commonDir)) {
       if (locator.commonDir !== commonDir) continue
     } else {
@@ -59,9 +90,16 @@ function countActive({ crewRoot, commonDir, exclude }, d) {
       return readFileSync(path, encoding)
     }
     if (prelaunch) {
+      if (locator?.lane === lane.lane && locator.commonDir === commonDir && Number.isSafeInteger(locator.pid) && locator.pid > 0
+        && Number.isSafeInteger(locator.startedAt) && locator.startedAt > 0 && alive(locator.pid, locator.startedAt) !== false) {
+        count++
+        continue
+      }
+      // The starter writes run.pid before clearing launch.pending. Read in reverse order.
+      const pending = within(lane.dir, join(taskDir, 'launch.pending'))
       let pid
       try { pid = parsePidRecord(read(join(taskDir, 'run.pid'), 'utf8')) } catch { /* no recorded PID */ }
-      if (pid ? alive(pid.pid, pid.startedAt) !== false : within(lane.dir, join(taskDir, 'launch.pending'))) count++
+      if (pid ? alive(pid.pid, pid.startedAt) !== false : pending) count++
     } else if (returning || running) {
       const stage = rows.findLast((row) => row.event !== 'ci-progress' && typeof row.stage === 'string' && row.stage.trim())?.stage
       if ((returning || stage !== 'ci') && !deadRun({ rows, taskDir, readFileSync: read, alive })) count++
@@ -78,7 +116,7 @@ function countActive({ crewRoot, commonDir, exclude }, d) {
 }
 
 // Take a kernel-owned lock: even a capacity refusal racing a launch must not write a lock file.
-// Both forms release on process exit. The lock covers admission and launch, not the run itself.
+// Both forms release on process exit. The lock covers the count and reservation, not a new lane's launch.
 async function lockProject(commonDir) {
   if (process.platform === 'darwin') {
     const O_EXLOCK = 0x20 // BSD open(2); Node does not expose this flag.
@@ -97,20 +135,27 @@ async function lockProject(commonDir) {
 
 export async function admitLane(options, d, refuse) {
   if (options.limit === undefined) return
+  const now = d.admissionNow ?? (() => performance.now()), wait = d.admissionDelay ?? delay
+  const deadline = now() + 30_000
   let release
-  try { release = await lockProject(options.commonDir) } catch (error) {
-    if (!['EAGAIN', 'EADDRINUSE'].includes(error.code)) throw refuse('unreadable', `cannot guard lane admission: ${error.code ?? error.message}`)
-  }
+  do {
+    try { release = await lockProject(options.commonDir); break } catch (error) {
+      if (!['EAGAIN', 'EADDRINUSE'].includes(error.code)) throw refuse('unreadable', `cannot guard lane admission: ${error.code ?? error.message}`)
+    }
+    const remaining = deadline - now()
+    if (remaining <= 0) break
+    await wait(Math.min(100, remaining))
+  } while (now() < deadline)
+  if (!release) throw refuse('busy', 'another lane admission is in progress; retry after it finishes')
   try {
     let count
     try { count = countActive(options, d) } catch (error) {
       throw refuse('unreadable', `cannot count active lanes: ${error.code ?? error.message}`)
     }
     if (count >= options.limit) throw refuse(MAX_ACTIVE_LANES, `${count} active lanes hold slots (maxActiveLanes: ${options.limit})`)
-    if (!release) throw refuse('busy', 'another lane admission is in progress; retry after it launches')
     return release
   } catch (error) {
-    release?.()
+    release()
     throw error
   }
 }

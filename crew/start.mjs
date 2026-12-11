@@ -8,7 +8,7 @@
 // The start stands on the brief parser and the agent definitions alone. It refuses before any
 // git call when the brief is not P1 or the definitions do not resolve.
 import { spawn, spawnSync } from 'node:child_process'
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, rmdirSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, join, posix, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -60,7 +60,7 @@ function logStdout(line) {
 }
 
 const defaultDeps = () => ({
-  readFileSync, realpathSync, existsSync, mkdirSync, writeFileSync, appendFileSync, rmSync, openSync, closeSync, resolveAgents, snapshotRoster, runSuite, holdIdleSleep,
+  readFileSync, realpathSync, existsSync, mkdirSync, writeFileSync, appendFileSync, rmSync, rmdirSync, openSync, closeSync, resolveAgents, snapshotRoster, runSuite, holdIdleSleep,
   spawnSync: (file, args, options) => spawnSync(file, args, { encoding: 'utf8', timeout: 60_000, maxBuffer: 16 * 1024 * 1024, ...options }),
   spawnDetached: (file, args, { cwd, log, env }) => {
     const out = openSync(log, 'a')
@@ -146,19 +146,53 @@ export async function startLane({ briefPath, checkout, allowRedBase = false, dep
     if (owner === commonDir) projectCheckout = checkout
     limit = owner === checkout || projectCheckout ? project.maxActiveLanes : readMaxActiveLanes(owner, deps.readFileSync)
   } catch (cause) { throw new StartRefusal(cause.message, { cause }) }
-  const release = await admitLane({ crewRoot: d.crewRoot, commonDir, limit }, d, (reason, message) => {
-    const name = reason === MAX_ACTIVE_LANES ? reason : `lane-admission-${reason}`
-    return Object.assign(new StartRefusal(`${name}: ${message}`), { reason: name })
-  })
+  const taskDir = join(crewDir, 'task'), journal = join(taskDir, 'journal.jsonl')
+  const writeLocator = (base, target = journal) => d.appendFileSync(target, `${JSON.stringify({ event: 'start-locator', lane, at: d.now(), worktree, commonDir, base, pid: process.pid, startedAt: selfStartedAt(), ...(projectCheckout ? { projectCheckout } : {}) })}\n`, { flag: 'wx' })
+  const cleanups = []
   try {
-    return await launchLane({ d, lane, briefPath, text, fields, paths, issues, checkout, worktree, crewDir, commonDir, projectCheckout, project, roster, resolved, tier, allowRedBase, logLine })
-  } finally { release?.() }
+    const release = await admitLane({ crewRoot: d.crewRoot, commonDir, limit }, d, (reason, message) => {
+      const name = reason === MAX_ACTIVE_LANES ? reason : `lane-admission-${reason}`
+      return Object.assign(new StartRefusal(`${name}: ${message}`), { reason: name })
+    })
+    let base
+    try {
+      const remoteHead = git(d, checkout, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'])
+      if (!remoteHead) throw new StartRefusal('cannot read origin/HEAD; repair it with git remote set-head origin --auto')
+      base = remoteHead.replace(/^origin\//, '')
+      if (release) {
+        try {
+          const outer = dirname(crewDir)
+          d.mkdirSync(d.crewRoot, { recursive: true })
+          try {
+            d.mkdirSync(outer)
+            cleanups.push(() => d.rmdirSync(outer))
+          } catch (error) { if (error.code !== 'EEXIST') throw error }
+          if (d.realpathSync(outer) !== join(d.realpathSync(d.crewRoot), basename(outer))) throw new Error('lane parent is not canonical')
+          d.mkdirSync(crewDir)
+          cleanups.push(() => d.rmdirSync(crewDir))
+          d.mkdirSync(taskDir)
+          cleanups.push(() => d.rmdirSync(taskDir))
+          const fd = d.openSync(journal, 'wx')
+          cleanups.push(() => d.rmSync(journal, { force: true }))
+          try { writeLocator(base, fd) } finally { d.closeSync(fd) }
+        } catch (cause) {
+          throw new StartRefusal(`cannot reserve lane ${lane} in ${crewDir}: ${cause.code ?? cause.message}`, { cause })
+        }
+      }
+    } finally { release?.() }
+    return await launchLane({ d, lane, briefPath, text, fields, paths, issues, checkout, worktree, crewDir, project, roster, resolved, tier, allowRedBase, logLine, base, taskDir, journal,
+      recordLocator: release ? () => { cleanups.length = 0 } : () => {
+        d.mkdirSync(taskDir, { recursive: true })
+        writeLocator(base)
+      } })
+  } finally {
+    for (const cleanup of cleanups.reverse()) {
+      try { cleanup() } catch (error) { logLine(`crew start: cannot clear reservation in ${crewDir}: ${error.code ?? error.message}`) }
+    }
+  }
 }
 
-async function launchLane({ d, lane, briefPath, text, fields, paths, issues, checkout, worktree, crewDir, commonDir, projectCheckout, project, roster, resolved, tier, allowRedBase, logLine }) {
-  const remoteHead = git(d, checkout, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'])
-  if (!remoteHead) throw new StartRefusal('cannot read origin/HEAD; repair it with git remote set-head origin --auto')
-  const base = remoteHead.replace(/^origin\//, '')
+async function launchLane({ d, lane, briefPath, text, fields, paths, issues, checkout, worktree, crewDir, project, roster, resolved, tier, allowRedBase, logLine, base, taskDir, journal, recordLocator }) {
   const fetch = d.spawnSync('git', ['-C', checkout, 'fetch', '--refmap=', 'origin', `+refs/heads/${base}:refs/remotes/origin/${base}`], { env: checkpointGitEnv() })
   if (fetch.status !== 0) throw new StartRefusal(`cannot fetch ${base} from origin: ${fetch.error?.message || String(fetch.stderr ?? '').trim() || (fetch.signal ? 'git interrupted' : `git exited with status ${fetch.status}`)}${fetch.signal ? ` (signal ${fetch.signal})` : ''}; the lane was not started and the local branch was not used`)
   const baseCommit = git(d, checkout, ['rev-parse', '--verify', `refs/remotes/origin/${base}^{commit}`])
@@ -251,13 +285,8 @@ async function launchLane({ d, lane, briefPath, text, fields, paths, issues, che
   const env = checkpointGitEnv()
   const added = d.spawnSync('git', ['-C', checkout, 'worktree', 'add', '-b', lane, worktree, baseCommit], { env })
   if (added.error || added.status !== 0) throw new StartRefusal(`git worktree add -b ${lane} ${worktree} ${base} failed in ${checkout}`)
-  const taskDir = join(crewDir, 'task')
-  const journal = join(taskDir, 'journal.jsonl')
   const left = `the worktree ${worktree} and branch ${lane} are left for inspection`
-  try {
-    d.mkdirSync(taskDir, { recursive: true })
-    d.appendFileSync(journal, `${JSON.stringify({ event: 'start-locator', lane, at: d.now(), worktree, commonDir, base, pid: process.pid, startedAt: selfStartedAt(), ...(projectCheckout ? { projectCheckout } : {}) })}\n`, { flag: 'wx' })
-  } catch (cause) {
+  try { recordLocator() } catch (cause) {
     throw new StartRefusal(`cannot record recovery journal ${journal}: ${cause.code ?? cause.message}; ${left}; inspect ${crewDir} and clean up by hand`, { cause })
   }
   const recover = `${left}; use crew closeout ${lane} --discard`

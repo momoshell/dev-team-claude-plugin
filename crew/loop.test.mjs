@@ -828,7 +828,8 @@ test('from round 2 the reviewer hears the earlier findings, and a return that dr
   for (const cleanup of ['proven', 'delayed', 'unknown']) {
     const cwd = scratchDir('loop-cancel-suite-'), ready = join(cwd, 'ready.json')
     // Start the detached child's pipe-close delay at cancellation, not at startup.
-    const descendant = `process.on('SIGUSR2', () => setTimeout(() => process.exit(0), 3000)); console.log('suite ready'); require('node:fs').writeFileSync(${JSON.stringify(ready)}, JSON.stringify({ pgid: process.ppid, pid: process.pid })); setTimeout(() => process.exit(0), 10_000)`
+    // Publish readiness atomically so the review never reads a partially written JSON file.
+    const descendant = `process.on('SIGUSR2', () => setTimeout(() => process.exit(0), 3000)); console.log('suite ready'); const { writeFileSync, renameSync } = require('node:fs'), ready = ${JSON.stringify(ready)}; writeFileSync(ready + '.tmp', JSON.stringify({ pgid: process.ppid, pid: process.pid })); renameSync(ready + '.tmp', ready); setTimeout(() => process.exit(0), 10_000)`
     const source = `const child = require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(descendant)}], { stdio: 'inherit', detached: ${cleanup === 'delayed'} }); process.on('SIGTERM', () => ${cleanup === 'delayed' ? "{ child.kill('SIGUSR2'); process.exit(0) }" : "child.kill('SIGTERM')"}); child.on('exit', () => process.exit(0))`
     const f = fakes({ review: 1, deps: { now: Date.now } })
     const suite = f.deps.runSuite, seat = f.deps.runSeat
@@ -874,7 +875,7 @@ test('from round 2 the reviewer hears the earlier findings, and a return that dr
       if (cleanup !== 'unknown') {
         assert.equal(check.result.reason, 'cancelled')
         assert.equal(check.result.cleanup, 'proven')
-        assert.equal(result.status, 'done')
+        assert.equal(result.status, 'done', `${cleanup}: ${JSON.stringify(result)}`)
         assert.equal(f.rows.filter((row) => row.event === 'check' && row.check === 'suite').at(-1).result.status, 'green')
         assert.match(f.seen.publish.body, /- Suite: green; exit 0;/)
         assert.doesNotMatch(f.seen.publish.body, /Suite: cancelled/)

@@ -8,6 +8,7 @@ import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { laneName, main, runBrief, startLane, StartRefusal } from './start.mjs'
 import { projectHash } from './onboard.mjs'
+import { admitLane } from './active-lanes.mjs'
 import { holdIdleSleep } from './host-sleep.mjs'
 import { main as leanMain, runLean } from './lean.mjs'
 import { runAcpSeat } from './acp/seat.mjs'
@@ -773,6 +774,82 @@ function worktreeSetupFixture(dirty) {
   writeFileSync(join(f.checkout, '.crew', 'project.json'), readFileSync(join(f.root, 'seed', '.crew', 'project.json')))
   return f
 }
+
+test('capped admission waits for the lock and counts a live prelaunch start', async () => {
+  const f = originBaseFixture((seed) => {
+    writeFileSync(join(seed, 'origin-only'), '')
+    const project = { suite: 'npm test', proof: [], maxActiveLanes: 2, worktreeSetup: 'node setup.mjs' }
+    writeFileSync(join(seed, '.crew', 'project.json'), JSON.stringify({ ...project, onboarded: { hash: projectHash(project) } }))
+  })
+  cpSync(join(f.root, 'seed', '.crew', 'project.json'), join(f.checkout, '.crew', 'project.json'))
+  const options = { crewRoot: f.deps.crewRoot, commonDir: fs.realpathSync(join(f.checkout, '.git')), limit: 2 }
+  const refuse = (reason, message) => Object.assign(new Error(message), { reason })
+  const holder = await admitLane(options, f.deps, refuse)
+  let elapsed = 0, releaseHolder = holder, contender
+  try {
+    contender = await admitLane(options, {
+      ...f.deps, admissionNow: () => elapsed, admissionDelay: async (ms) => {
+        elapsed += ms
+        releaseHolder?.()
+        releaseHolder = undefined
+      },
+    }, refuse).catch((error) => error.reason)
+    assert.equal(typeof contender, 'function', `admission returned ${contender}`)
+    assert.ok(elapsed > 0)
+  } finally {
+    releaseHolder?.()
+    if (typeof contender === 'function') contender()
+  }
+
+  const blocker = await admitLane(options, f.deps, refuse)
+  elapsed = 0
+  let timedOut
+  try {
+    timedOut = await admitLane(options, {
+      ...f.deps, admissionNow: () => elapsed, admissionDelay: async (ms) => { elapsed += ms },
+    }, refuse).catch((error) => error.reason)
+    assert.equal(timedOut, 'busy')
+    assert.equal(elapsed, 30_000)
+    assert.equal(existsSync(options.crewRoot), false)
+  } finally {
+    if (typeof timedOut === 'function') timedOut()
+    blocker()
+  }
+
+  const task = join(options.crewRoot, 'dt-b1', 'b1', 'task'), journal = join(task, 'journal.jsonl')
+  let locatorAtFetch, waited = false, below, atCap
+  const spawn = f.deps.spawnSync
+  f.deps.spawnSync = (file, args, opts) => {
+    if (file === 'git' && args[2] === 'fetch' && existsSync(journal)) locatorAtFetch = readFileSync(journal, 'utf8')
+    return spawn(file, args, opts)
+  }
+  const setup = Promise.withResolvers(), unblock = Promise.withResolvers()
+  f.deps.runSuite = async () => { setup.resolve(true); await unblock.promise; return { status: 'green' } }
+  const started = startLane({ briefPath: f.briefPath, checkout: f.checkout, deps: f.deps })
+  const deps = { ...f.deps, admissionNow: () => 0, admissionDelay: async () => { waited = true; throw new Error('setup must not hold the lock') } }
+  try {
+    assert.equal(await Promise.race([setup.promise, started]), true)
+    const before = readFileSync(journal, 'utf8'), locator = JSON.parse(before)
+    assert.equal(locatorAtFetch, before)
+    assert.equal(locator.event, 'start-locator')
+    assert.equal(locator.pid, process.pid)
+    assert.ok(Number.isSafeInteger(locator.startedAt))
+    assert.equal(existsSync(join(task, 'lean.json')), false)
+    below = await admitLane(options, deps, refuse)
+    assert.equal(typeof below, 'function')
+    below()
+    below = undefined
+    atCap = await admitLane({ ...options, limit: 1 }, deps, refuse).catch((error) => error.reason)
+    assert.equal(atCap, 'max-active-lanes')
+    assert.equal(waited, false)
+    assert.equal(readFileSync(journal, 'utf8'), before)
+  } finally {
+    below?.()
+    if (typeof atCap === 'function') atCap()
+    unblock.resolve()
+    await started
+  }
+})
 
 test('crew start refuses a worktreeSetup that leaves changed or untracked paths, names them and starts no run', async () => {
   for (const [status, reason] of [['green', null], ['red', 'exit-nonzero'], ['unmeasured', 'timeout']]) {

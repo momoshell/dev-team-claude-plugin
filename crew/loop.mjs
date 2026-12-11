@@ -38,7 +38,7 @@ import {
 } from './checks.mjs'
 import { HEX_OID, describeError as describe, GIT_STATUS_ARGS, gitRepoState, parseJournalRows } from './lane-core.mjs'
 import { OnboardRefusal, readRegular, requireOnboarded, SUITE_TIMEOUT_DEFAULT_MS, validEnvironmentSignatures, validProtectedPaths, validSuiteGate } from './onboard.mjs'
-import { PROOF_TIMEOUT_DEFAULT_MS, proveTests, withBaseWorktree } from './proof.mjs'
+import { prepareBaseProof, PROOF_TIMEOUT_DEFAULT_MS, proveTests, withBaseWorktree } from './proof.mjs'
 import { TIERS, AGENT_ROLES, FINDING_SEVERITIES, markdownSection, runOverrideDefects, validateEnvelope } from './protocols.mjs'
 
 export const DEFAULT_ROUNDS = 2
@@ -553,6 +553,16 @@ export async function runLoop(spec, deps = {}) {
     const observation = await readBaseCi(cwd, spec.base, onto, deps.baseCiCommand)
     await emit('check', { check: 'base-ci', ...observation })
   }
+  let preparedBase
+  const onWorktreeSetup = (setup) => emit('worktree-setup', setup)
+  const startBaseProof = (base, tests) => {
+    preparedBase = prepareBaseProof({ cwd, base, tests, lane: spec.id, timeoutMs: spec.proofTimeoutMs }, { onWorktreeSetup })
+  }
+  const discardBaseProof = async () => {
+    const previous = preparedBase
+    preparedBase = undefined
+    return previous?.dispose()
+  }
   let reviewRound = null
   const stop = async (reason, observation, stage = context.getStore() ?? null) => {
     const closed = LOOP_REASONS.includes(reason) ? reason : 'runner-threw'
@@ -561,8 +571,10 @@ export async function runLoop(spec, deps = {}) {
       reviewRound.halt ??= { reason: closed, observation, stage }
       return refusal(reviewRound.halt.reason)
     }
-    await emit('verdict', { status: 'stopped', reason: closed, observation, stage, ...await checkpoint() })
-    return refusal(closed)
+    const cleanup = await discardBaseProof()
+    const stopReason = cleanup?.reason ?? closed
+    await emit('verdict', { status: 'stopped', reason: stopReason, observation: cleanup ? { ...cleanup, stoppedFor: closed } : observation, stage, ...await checkpoint() })
+    return refusal(stopReason)
   }
   // ADR-055 §7: a raise replaces seats without widening existing round bounds.
   const raise = async (reason, detail, to = 'judge') => {
@@ -749,7 +761,7 @@ export async function runLoop(spec, deps = {}) {
   // One role's turn: issue, await, read back, validate (an envelope attempt gets one repair turn that
   // costs no round). Returns { envelope } for a done envelope or { halt }.
   // Non-done returns route under ADR-055 §12; an exhausted bound goes to the lead, unless singleTurn or the lead's own bound stops it.
-  const seatTurn = async (role, feedback = [], { singleTurn = false, ciRepair = false, free = false, hold = false, reserveReview = null, deltaReview = null, recheckReview = null, reviewParts = null, reviewAssignment = null, counted = true } = {}) => {
+  const seatTurn = async (role, feedback = [], { singleTurn = false, ciRepair = false, free = false, hold = false, reserveReview = null, deltaReview = null, recheckReview = null, reviewParts = null, reviewAssignment = null, counted = true, proofBase } = {}) => {
     if (role === 'reviewer' && !reviewAssignment) enterPhase('review')
     if (planningEntry && ['planner', 'lead'].includes(role)) feedback = [...feedback, guidanceItem, planningHistory]
     const checkHead = role === 'builder' && context.getStore() === 'build'
@@ -794,6 +806,7 @@ export async function runLoop(spec, deps = {}) {
           try { started = d.now() } catch {}
           let turnAfter = null
           try {
+            if (proofBase && !preparedBase) startBaseProof(proofBase)
             try { recording = await d.runSeat(asked, { emit }) } finally {
               try { ended = d.now() } catch {}
               turnAfter = role === 'builder' ? await fingerprint() : null
@@ -1035,6 +1048,8 @@ export async function runLoop(spec, deps = {}) {
     }
   }
   const replan = async (envelope, lead) => {
+    const cleanup = await discardBaseProof()
+    if (cleanup) return { halt: await stop(cleanup.reason, cleanup) }
     const planned = await stage('replan', () => seatTurn('planner', withGuidance([{ id: 'plan-gap', role: 'builder', envelope, ...(lead ? { lead } : {}) }])))
     if (planned.halt) return planned
     if (rulings.length) { rulings.length = 0; await emit('lead-rulings', { rulings: [] }) }
@@ -1067,6 +1082,8 @@ export async function runLoop(spec, deps = {}) {
   // ADR-055 §7: discard the entire mechanical build before planning the raised lane.
   const restart = async (to, reason, detail) => {
     if (published) return { halt: await stop('raise-needs-plan', { reason, ...detail }) }
+    const cleanup = await discardBaseProof()
+    if (cleanup) return { halt: await stop(cleanup.reason, cleanup) }
     for (const args of [['reset', '--hard', buildBase], ['clean', '-f', '-d']]) {
       const discarded = await stage('discard', () => callCheck('discard', d.run, { cwd, command: 'git', args }, { command: true }))
       if (discarded.status !== 'green') return { halt: await stop(discarded.reason, discarded) }
@@ -1244,7 +1261,11 @@ export async function runLoop(spec, deps = {}) {
       ...(spec.suiteSlots === undefined ? {} : { suiteSlots: spec.suiteSlots }), ...(signal ? { signal } : {}) }, { command: true, cancellable: !!signal, row: { ...row, ...retryRow } })))
   const proofRun = async (base, onto) => {
     const attempt = ({ timeoutMs, row }) => callCheck('proof', async (input) => {
-      const result = await d.proveTests(input, { onWorktreeSetup: (setup) => emit('worktree-setup', setup) })
+      let result
+      try { result = await d.proveTests(input, { onWorktreeSetup, preparedBase }) }
+      catch (error) { result = { status: 'unmeasured', reason: 'runner-threw', error: describe(error) } }
+      const cleanup = await discardBaseProof()
+      if (cleanup) return { ...result, ...cleanup }
       if (!object(result) || result.status !== 'red' || result.reason !== 'proof-unproven' || !Array.isArray(result.rows)) return result
       const unproven = result.rows.filter((test) => test?.proven !== true)
       if (!unproven.length) return result
@@ -1489,7 +1510,11 @@ export async function runLoop(spec, deps = {}) {
         proofLines = [PROOF_UNMEASURED]
         if (!recheck && !predictionRetry) {
           if (!ciRepairPending && reserveSpent && rounds.reviewer >= (seats.reviewer.rounds ?? DEFAULT_ROUNDS)) return stop('round-bound', { role: 'reviewer', reason: 'round-bound', findings: priorFindings, feedback })
+          const cleanup = await discardBaseProof()
+          if (cleanup) return stop(cleanup.reason, cleanup)
           const built = await stage(ciRepairPending ? 'ci-repair' : repairing ? 'suite-repair' : 'build', () => seatTurn('builder', feedback, {
+            // Initial proof uses HEAD (the builder's starting commit), except on published CI repairs.
+            proofBase: published ? rebased.onto : buildBase,
             singleTurn: ciRepairPending || repairing && (isFinish || tier === 'mechanical'), free: ciRepairPending, ciRepair: ciRepairPending,
           }))
           ciRepairPending = false
@@ -1502,6 +1527,10 @@ export async function runLoop(spec, deps = {}) {
           builderSummary = oneLine(built.envelope.details.summary) || oneLine(built.envelope.summary)
           // Every return names its own tests; an earlier turn's names never stand in for this build.
           namedTests = Array.isArray(built.envelope.details.tests) ? built.envelope.details.tests : []
+          if (!namedTests.length) {
+            const cleanup = await discardBaseProof()
+            if (cleanup) return stop(cleanup.reason, cleanup)
+          }
           lastProved.clear()
           builderReport = { tests: namedTests, notes: built.envelope.details.notes ?? null }
           const worktree = await checkBuildPaths('build-paths', feedback)
@@ -1525,6 +1554,9 @@ export async function runLoop(spec, deps = {}) {
             if (freshBase !== currentBase) {
               const moved = await moveBuild(worktree.status, pendingReviewFeedback(), true)
               if (moved.halt) return moved.halt
+              const cleanup = await discardBaseProof()
+              if (cleanup) return stop(cleanup.reason, cleanup)
+              if (namedTests.length && !moved.rebased.feedback) startBaseProof(moved.rebased.onto, namedTests)
               await emit('pre-check-base-move', { from: currentBase, onto: moved.rebased.onto, review: !isFinish && tier === 'mechanical' ? 'none' : 'full', counted: isFinish || tier !== 'mechanical' })
               await recordBaseCi(moved.rebased.onto)
               buildBase = currentBase = moved.rebased.onto
@@ -1633,6 +1665,7 @@ export async function runLoop(spec, deps = {}) {
             if (oid !== checkedTree) return stop('dirty-worktree', tree)
             const moved = await moveBuild(status, pendingReviewFeedback(), true, prediction.onto)
             if (moved.halt) return moved.halt
+            if (namedTests.length && !moved.rebased.feedback) startBaseProof(moved.rebased.onto, namedTests)
             await recordBaseCi(moved.rebased.onto)
             buildBase = currentBase = moved.rebased.onto
             candidate = reviewedTree = reserveBase = recheckSkip = reviewScope = null
@@ -1875,6 +1908,8 @@ export async function runLoop(spec, deps = {}) {
     if (rebased.head !== committed.head || republish && rebased.onto !== currentBase) {
       if (typeof rebased.onto !== 'string' || !HEX_OID.test(rebased.onto)) return stop('runner-threw', rebased)
       if (rebased.head === rebased.onto) return stop('nothing-to-commit', { head: rebased.head, onto: rebased.onto, committed: committed.head })
+      // In a standard reproof the parent ref is resolved again at consumption; onto is the expected parent.
+      if (namedTests.length) startBaseProof(rebased.onto, namedTests)
       if (fixedPlan || tier !== 'mechanical') {
         if (!isFinish) {
           const scope = { reviewed: committed.head, onto: rebased.onto, rebased: rebased.head, ...(republish ? { oldBase: currentBase } : {}) }
@@ -1916,7 +1951,7 @@ export async function runLoop(spec, deps = {}) {
           if (comparable && before.isDisjointFrom(baseChanges)) {
             const failed = await reproveCommit(rebased.head, rebased.onto)
             if (failed?.baseFailure) return stop('base-red', failed.baseFailure)
-            if (baseProofUnmeasured(failed?.result.reason) || failed?.result.reason === 'proof-timeout') return stop(failed.result.reason, journaled(failed.result))
+            if (baseProofUnmeasured(failed?.result.reason) || ['proof-timeout', 'cleanup-unproven'].includes(failed?.result.reason)) return stop(failed.result.reason, journaled(failed.result))
             if (!failed) {
               recheckSkip = { ...scope, oldBase: currentBase, reason: 'clean-disjoint' }
               if (ciGate) reviewedTree = null
@@ -1932,7 +1967,7 @@ export async function runLoop(spec, deps = {}) {
               if (green && namedTests.length) {
                 const failed = await reproveCommit(rebased.head, rebased.onto)
                 if (failed?.baseFailure) return stop('base-red', failed.baseFailure)
-                if (baseProofUnmeasured(failed?.result.reason) || failed?.result.reason === 'proof-timeout') return stop(failed.result.reason, journaled(failed.result))
+                if (baseProofUnmeasured(failed?.result.reason) || ['proof-timeout', 'cleanup-unproven'].includes(failed?.result.reason)) return stop(failed.result.reason, journaled(failed.result))
                 green = !failed && !await checkRebasedTree(rebased.head)
               }
               for (const command of republish ? [] : spec.fastChecks) {
@@ -2015,6 +2050,8 @@ export async function runLoop(spec, deps = {}) {
       if (dirty) return stop(dirty.reason, dirty.observation)
     }
 
+    const cleanup = await discardBaseProof()
+    if (cleanup) return stop(cleanup.reason, cleanup)
     let planSections = []
     if (!handFinished && planPath !== null) {
       const { file } = await planArtifact(planPath)

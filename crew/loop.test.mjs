@@ -1,7 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { cpSync, mkdirSync, readdirSync, readFileSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 import { projectHash } from './onboard.mjs'
@@ -13,6 +14,7 @@ import { main as lanes } from './lanes.mjs'
 import { showLane } from './show.mjs'
 import { resolveAgents } from './agents.mjs'
 import { composeLanePrBody, runSuite } from './checks.mjs'
+import { proveTests } from './proof.mjs'
 
 const PR = { number: 73, url: 'https://example.test/pr/73', state: 'OPEN', headRefName: 'lane', baseRefName: 'main' }
 const finding = { id: 'R1', severity: 'must-fix', location: 'lib.mjs:1', summary: 'Fix the defect', trigger: 'bad input' }
@@ -2433,6 +2435,34 @@ async function uncommittedLaneAtBase(shape, move, suiteGate = 'lane') {
   const g = (...args) => repoGit(cwd, ...args)
   g('init', '-qb', 'main'); g('config', 'user.name', 'Test'); g('config', 'user.email', 'test@example.invalid')
   writeFileSync(join(cwd, 'lib.mjs'), 'old\n'); writeFileSync(join(cwd, 'deleted.txt'), 'delete me\n')
+  const started = join(taskDir, 'compile-started'), release = join(taskDir, 'compile-release'), tracePath = join(taskDir, 'proof.jsonl')
+  let overlapped = false
+  if (skip) {
+    mkdirSync(join(cwd, '.crew'))
+    writeFileSync(join(cwd, '.crew/project.json'), JSON.stringify({ proof: [{ match: 'lib.test.mjs', build: 'node proof-fixture.mjs build', run: 'node proof-fixture.mjs run {file} {report}' }] }))
+    writeFileSync(join(cwd, 'lib.test.mjs'), 'lane\n')
+    writeFileSync(join(cwd, 'proof-fixture.mjs'), `import { appendFileSync, existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
+const record = (kind, artifact) => appendFileSync(${JSON.stringify(tracePath)}, JSON.stringify({ kind, artifact, cwd: process.cwd(), oid: execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim() }) + '\\n')
+if (process.argv[2] === 'build') {
+  const artifact = randomUUID()
+  record('compile', artifact)
+  if (!existsSync(${JSON.stringify(started)})) {
+    writeFileSync(${JSON.stringify(started)}, '')
+    const deadline = Date.now() + 10000
+    while (!existsSync(${JSON.stringify(release)}) && Date.now() < deadline) await delay(20)
+    if (!existsSync(${JSON.stringify(release)})) process.exit(1)
+  }
+  writeFileSync('artifact', artifact)
+} else {
+  if (statSync('.git').isFile()) record('base-run', existsSync('artifact') ? readFileSync('artifact', 'utf8') : 'missing')
+  const pass = readFileSync('lib.mjs', 'utf8') === readFileSync(process.argv[3], 'utf8')
+  writeFileSync(process.argv[4], '<testsuite><testcase name="works">' + (pass ? '' : '<failure/>') + '</testcase></testsuite>')
+}
+`)
+  }
   const linkPaths = !finish && move === 'precheck' ? ['fixtures', 'tracked.txt'] : []
   if (linkPaths.length) {
     g('config', 'core.symlinks', 'true')
@@ -2490,6 +2520,12 @@ async function uncommittedLaneAtBase(shape, move, suiteGate = 'lane') {
         }
         if (linkPaths.length) g('restore', '--staged', '--worktree', '--', 'tracked.txt', 'existing-link')
       } else if (request.role === 'builder') {
+        if (skip) {
+          const deadline = Date.now() + 5000
+          while (!existsSync(started) && Date.now() < deadline) await delay(20)
+          overlapped = existsSync(started)
+          writeFileSync(release, '')
+        }
         for (const path of linkPaths) {
           renameSync(join(cwd, path), join(taskDir, path)); symlinkSync(join(taskDir, path), join(cwd, path))
         }
@@ -2511,7 +2547,7 @@ async function uncommittedLaneAtBase(shape, move, suiteGate = 'lane') {
       }
       await seats.deps.runSeat(request); writeFileSync(request.returnPath, await seats.deps.readFile(request.returnPath))
     },
-    proveTests: async (input) => {
+    proveTests: async (input, deps) => {
       if (!postproof && (!skip || !proofs.length)) { checkTree(); assert.equal(input.base, 'HEAD') }
       proofs.push({ base: input.base, baseOid: g('rev-parse', input.base).trim(), head: g('rev-parse', 'HEAD').trim(), ...(postproof ? { contents: contents() } : {}) })
       if (postproof && proofs.length === 1) {
@@ -2519,7 +2555,7 @@ async function uncommittedLaneAtBase(shape, move, suiteGate = 'lane') {
         repoGit(upstream, 'add', '.'); repoGit(upstream, 'commit', '-qm', 'advance'); repoGit(upstream, 'push', '-q', 'origin', 'main')
         onto = repoGit(upstream, 'rev-parse', 'HEAD').trim()
       }
-      return { status: 'green', reason: null, rows: [{ file: 'lib.test.mjs', title: 'works', proven: true }] }
+      return skip ? proveTests(input, deps) : { status: 'green', reason: null, rows: [{ file: 'lib.test.mjs', title: 'works', proven: true }] }
     },
     runSuite: async () => {
       if ((++suites === 1 || !skip) && (!postproof || g('rev-parse', 'HEAD').trim() === onto)) {
@@ -2584,6 +2620,13 @@ async function uncommittedLaneAtBase(shape, move, suiteGate = 'lane') {
     assert.notEqual(oldBase, onto)
     assert.notEqual(reviewed, rebased)
     assert.deepEqual(proofs, [{ base: 'HEAD', baseOid: oldBase, head: oldBase }, { base: `${rebased}^`, baseOid: onto, head: rebased }])
+    assert.ok(overlapped, 'the builder entered before the base compile was released')
+    const trace = readFileSync(tracePath, 'utf8').trim().split('\n').map((line) => JSON.parse(line))
+    const compiles = trace.filter(({ kind }) => kind === 'compile')
+    assert.deepEqual(compiles.map(({ oid }) => oid), [oldBase, onto])
+    assert.ok(compiles.every((row) => row.cwd !== realpathSync(cwd)))
+    assert.notEqual(compiles[0].artifact, compiles[1].artifact)
+    assert.deepEqual(trace.filter(({ kind }) => kind === 'base-run'), compiles.map((row) => ({ ...row, kind: 'base-run' })))
     const afterRebase = seats.rows.slice(seats.rows.findLastIndex((r) => r.event === 'stage-end' && r.stage === 'rebase') + 1)
     assert.deepEqual(afterRebase.filter((r) => r.event === 'stage-start').map((r) => r.stage), ['proof', 'post-rebase-clean', 'post-rebase-clean', 'publish'])
     assert.equal(scopeRows.length, 1)

@@ -18,8 +18,11 @@ export class OnboardRefusal extends Error {
   }
 }
 
-// An entry without `list` hashes as it did before `list` existed, so older onboardings stay valid.
-export const projectHash = ({ suite, proof, worktreeSetup }) => createHash('sha256').update(JSON.stringify([suite, proof.map((e) => e.newTestFile !== undefined ? [e.match, e.setup ?? null, e.run, e.list ?? null, e.manifest ?? null, e.newTestFile] : e.manifest !== undefined ? [e.match, e.setup ?? null, e.run, e.list ?? null, e.manifest] : e.list === undefined ? [e.match, e.setup ?? null, e.run] : [e.match, e.setup ?? null, e.run, e.list]), ...(worktreeSetup === undefined ? [] : [worktreeSetup])])).digest('hex')
+// Preserve hashes for entries that omit newer fields. A tagged object cannot be mistaken for a positional field.
+export const projectHash = ({ suite, proof, worktreeSetup }) => createHash('sha256').update(JSON.stringify([suite, proof.map((e) => {
+  const fields = e.newTestFile !== undefined ? [e.match, e.setup ?? null, e.run, e.list ?? null, e.manifest ?? null, e.newTestFile] : e.manifest !== undefined ? [e.match, e.setup ?? null, e.run, e.list ?? null, e.manifest] : e.list === undefined ? [e.match, e.setup ?? null, e.run] : [e.match, e.setup ?? null, e.run, e.list]
+  return e.build === undefined ? fields : [...fields, { build: e.build }]
+}), ...(worktreeSetup === undefined ? [] : [worktreeSetup])])).digest('hex')
 // PR 2243 briefly wrote an absent list as null; records onboarded then stay readable.
 const nullListHash = ({ suite, proof }) => createHash('sha256').update(JSON.stringify([suite, proof.map((e) => e.newTestFile !== undefined ? [e.match, e.setup ?? null, e.run, e.list ?? null, e.manifest ?? null, e.newTestFile] : e.manifest === undefined ? [e.match, e.setup ?? null, e.run, e.list ?? null] : [e.match, e.setup ?? null, e.run, e.list ?? null, e.manifest])])).digest('hex')
 export const validEnvironmentSignatures = (v) => Array.isArray(v) && [...v].every((s) => typeof s === 'string' && s.trim() !== '')
@@ -83,7 +86,7 @@ export function requireOnboarded(checkout, read = readRegular) {
   const defect = planningPolicyDefect(p)
   if (defect) throw new OnboardRefusal('onboarding-stale', `${path}: ${defect}`)
   if (!Object.hasOwn(p, 'onboarded')) throw new OnboardRefusal('not-onboarded')
-  if (!validProject(p) || !p.onboarded || typeof p.onboarded !== 'object' || (p.onboarded.hash !== projectHash(p) && (Object.hasOwn(p, 'worktreeSetup') || p.onboarded.hash !== nullListHash(p)))) throw new OnboardRefusal('onboarding-stale')
+  if (!validProject(p) || !p.onboarded || typeof p.onboarded !== 'object' || (p.onboarded.hash !== projectHash(p) && (Object.hasOwn(p, 'worktreeSetup') || p.proof.some((e) => Object.hasOwn(e, 'build')) || p.onboarded.hash !== nullListHash(p)))) throw new OnboardRefusal('onboarding-stale')
   return { suite: p.suite, proof: p.proof, hash: p.onboarded.hash, suiteTimeoutMs: p.suiteTimeoutMs ?? SUITE_TIMEOUT_DEFAULT_MS, proofTimeoutMs: p.proofTimeoutMs ?? PROOF_TIMEOUT_DEFAULT_MS, ...(p.suiteLock === undefined ? {} : { suiteLock: p.suiteLock }), ...(p.builderChecks === undefined ? {} : { builderChecks: p.builderChecks }), ...(p.worktreeSetup === undefined ? {} : { worktreeSetup: p.worktreeSetup }),
     ...(p.verificationBoundary === undefined ? {} : { verificationBoundary: p.verificationBoundary }),
     ...(p.baseGaps === undefined ? {} : { baseGaps: p.baseGaps }),
@@ -113,6 +116,20 @@ export async function checkOnboarding({ checkout, draft, timeoutMs = 120_000 }) 
     const add = await runSuite({ cwd: checkout, command: 'git', args: ['worktree', 'add', '--detach', '--quiet', root, 'HEAD'], timeoutMs })
     if (add.status !== 'green') throw new Error(`worktree add: ${add.reason ?? add.status}`)
     added = true
+    if (p.proof.some((e) => e.build)) {
+      if (p.worktreeSetup) {
+        const [command, ...args] = p.worktreeSetup.trim().split(/\s+/)
+        const setup = await runSuite({ cwd: root, command, args, timeoutMs: WORKTREE_SETUP_TIMEOUT_MS })
+        if (setup.status !== 'green') throw new Error(`worktreeSetup: ${setup.reason ?? setup.status}`)
+      }
+      for (const [i, e] of p.proof.entries()) {
+        if (!e.build) continue
+        const [command, ...args] = e.build.trim().split(/\s+/)
+        const build = await runSuite({ cwd: root, command, args, timeoutMs: p.proofTimeoutMs ?? timeoutMs })
+        if (build.status !== 'green') rows[i].reason = `build: ${build.reason ?? build.status}`
+      }
+      if (rows.some((row) => row.reason !== 'not-run')) return { status: 'red', rows }
+    }
     for (const [i, e] of p.proof.entries()) {
       try {
         const c = e.calibrate

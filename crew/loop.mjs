@@ -677,17 +677,28 @@ export async function runLoop(spec, deps = {}) {
     const result = fastMeasurements.get(command)?.result
     return result?.status === 'unmeasured' && result.reason === 'timeout'
   }
-  const fastCheck = async (configuredCommand) => {
-    let tree = null
+  const fastCheckTree = async () => {
     try {
       const measured = await (deps.measureWorktreeTree ?? measureWorktreeTree)({ lane: spec.id, cwd, taskDir: spec.taskDir })
-      if (typeof measured === 'string' && HEX_OID.test(measured)) tree = measured
+      if (typeof measured === 'string' && HEX_OID.test(measured)) return measured
     } catch { /* An unknown tree cannot authorize skipping the check. */ }
+    return null
+  }
+  const fastCheck = async (configuredCommand) => {
+    const tree = await fastCheckTree()
     const previous = fastMeasurements.get(configuredCommand)
-    if (tree !== null && previous?.tree === tree && timedOut(configuredCommand)) return previous.result
-    const result = await stage(FAST_CHECK, () => callCheck(FAST_CHECK, d.run, fastCheckInput(configuredCommand, cwd), { command: true, configuredCommand, row: { tree } }))
-    fastMeasurements.set(configuredCommand, { result, tree })
-    return result
+    const retry = tree !== null && previous?.tree === tree && timedOut(configuredCommand)
+    if (retry && previous.retry === true) return previous.result
+    return stage(FAST_CHECK, async () => {
+      const attempt = async (tree, retry) => {
+        const row = retry ? { tree, retry } : { tree }
+        const result = await callCheck(FAST_CHECK, d.run, fastCheckInput(configuredCommand, cwd), { command: true, configuredCommand, row })
+        fastMeasurements.set(configuredCommand, { ...row, result })
+        return result
+      }
+      const result = await attempt(tree, retry)
+      return !retry && timedOut(configuredCommand) ? attempt(await fastCheckTree(), true) : result
+    })
   }
   const baseChecks = new Map()
   const checkBaseFailure = async (onto) => {

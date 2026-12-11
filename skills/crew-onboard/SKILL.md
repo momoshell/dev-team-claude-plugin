@@ -174,15 +174,19 @@ the fetch fails; it does not probe seats. The probe is implemented in
    the clean, committed rebased head, so a command that scopes itself to the
    change must run everything on a clean tree. Unchanged-tree proof re-runs do not
    repeat fast checks. Commands split on whitespace without a shell and do not take
-   the suite lock. Each gets 120 seconds by default. Set `fastChecksTimeoutMs`
+   the suite lock. Each attempt gets 120 seconds by default. Set `fastChecksTimeoutMs`
    to a safe integer from 1 to `2**31-1` to override the deadline in milliseconds.
    Each attempt writes a `fast-check` check row with the command, status, reason
    and elapsed seconds. After a builder turn, a green list continues to proof.
    A nonzero exit skips the rest of the list, proof, review and suite on that tree, and returns the
    command and bounded output to the builder as one must-fix item, spending
-   rounds like a red proof. A timeout or other unmeasured command skips the
-   rest of the list but continues to proof. Fast checks do not replace the
-   initial suite. A lock-file recheck can skip the second suite only if all
+   rounds like a red proof. The first timeout gets one immediate retry with the
+   same deadline. A second timeout or other unmeasured result skips the rest of
+   the list but continues to proof. The loop reuses an exhausted timeout on the
+   same measured input tree. Verification lists a timeout only if it was the
+   command's latest result. `crew lanes` and the `crew show` lane overview warn
+   about any recorded fast-check timeout, even after a later pass. Fast checks
+   do not replace the initial suite. A lock-file recheck can skip the second suite only if all
    commands pass without changing the Git worktree or `HEAD`. See
    [ADR-054 §1](../../docs/adr/adr-054-each-tier-runs-its-own-loop.md#1-the-rule)
    for the measured cost of finding cheap failures in the suite.

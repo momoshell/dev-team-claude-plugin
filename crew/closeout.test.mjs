@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
 import { setTimeout as delay } from 'node:timers/promises'
-import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { main } from './closeout.mjs'
 import { captureCheckpoint, checkpointRef } from './checkpoint.mjs'
@@ -259,6 +259,65 @@ test('discard ends a lane with only a base-ci row when its run pid is absent or 
         assertUnchanged(w)
       } else {
         assert.equal(readFileSync(join(w.archiveRoot, `dt-${LANE}`, LANE, 'task', 'journal.jsonl'), 'utf8'), w.journalText)
+      }
+    } finally { w.done() }
+  }
+})
+
+test('discard archives a prelaunch orphan only after proving the starter, registration and branch are gone', () => {
+  const pid = 123, startedAt = 456
+  for (const [state, live, extraRows = []] of [
+    ['orphan', false],
+    ['orphan', false, [
+      { event: 'worktree-setup', lane: LANE, stage: null, status: 'green', reason: null, command: 'true', at: 2 },
+      { event: 'check', check: 'base-ci', lane: LANE, at: 3, base: 'main', baseCommit: 'a'.repeat(40), repository: 'github.com/o/r', state: 'unmeasured', reason: 'no-runs', runs: [] },
+    ]],
+    ['live', true], ['unknown', null], ['registered', false], ['branch', false], ['post-add', false], ['retry', false],
+  ]) {
+    const w = world()
+    try {
+      const task = join(w.leaf, 'task'), commonDir = join(w.checkout, '.git'), tip = tipOf(w), ref = checkpointRef(LANE)
+      rmSync(join(task, 'lean.json'))
+      rmSync(join(w.leaf, 'crew.json'))
+      const journal = Buffer.from(jsonl([{ event: 'start-locator', lane: LANE, at: 1, worktree: w.worktree, commonDir, base: 'main', pid, startedAt }, ...extraRows]))
+      writeFileSync(join(task, 'journal.jsonl'), journal)
+      if (state === 'retry') writeFileSync(join(task, 'closeout-start.json'), JSON.stringify({ worktree: w.worktree, commonDir, tip }))
+      if (state === 'registered') {
+        git(w.worktree, 'checkout', '--detach')
+        rmSync(w.worktree, { recursive: true })
+      } else if (state !== 'post-add') git(w.checkout, 'worktree', 'remove', w.worktree)
+      if (!['branch', 'post-add', 'retry'].includes(state)) git(w.checkout, 'branch', '-D', LANE)
+      const registrationList = git(w.checkout, 'worktree', 'list', '--porcelain')
+      const inventory = readdirSync(w.laneDir, { recursive: true }).sort()
+      const orphan = state === 'orphan', control = state === 'post-add' || state === 'retry'
+      if (orphan) git(w.checkout, 'update-ref', ref, tip)
+
+      const archived = join(w.archiveRoot, `dt-${LANE}`)
+      const r = close(w, { argv: [LANE, '--discard'], head: null, alive: (p, at) => p === pid && at === startedAt ? live : null,
+        renameSync: (from, to) => {
+          if (orphan) assert.deepEqual(readdirSync(from, { recursive: true }).sort(), inventory, 'no claim or receipt at move')
+          renameSync(from, to)
+        },
+      })
+      assert.equal(r.status, orphan || control ? 0 : 1, `${state}: ${r.err}`)
+      if (orphan) {
+        assert.match(r.out, /worktree .* and branch demo already absent, archived to /)
+        assert.deepEqual(readdirSync(archived, { recursive: true }).sort(), inventory)
+        assert.ok(r.calls.every(([cmd, , verb, sub]) => cmd === 'git' && (verb === 'rev-parse' || verb === 'show-ref' || (verb === 'worktree' && sub === 'list'))))
+        assert.equal(git(w.checkout, 'rev-parse', ref).trim(), tip)
+      }
+      if (orphan || control) {
+        assert.ok(!existsSync(w.laneDir) && existsSync(archived))
+        assert.ok(!existsSync(w.worktree) && !branchExists(w))
+        assert.deepEqual(readFileSync(join(archived, LANE, 'task', 'journal.jsonl')), journal)
+        if (control) assert.deepEqual(r.calls.filter((c) => c[0] === 'git' && (c.includes('remove') || c.includes('-D'))).map((c) => c.slice(2, 4).join(' ')),
+          state === 'post-add' ? ['worktree remove', 'branch -D'] : ['branch -D'])
+      } else {
+        assert.ok(existsSync(w.laneDir) && !existsSync(archived))
+        assert.deepEqual(readFileSync(join(task, 'journal.jsonl')), journal)
+        assert.equal(git(w.checkout, 'worktree', 'list', '--porcelain'), registrationList)
+        if (state === 'branch') assert.equal(tipOf(w), tip)
+        else assert.ok(!branchExists(w))
       }
     } finally { w.done() }
   }

@@ -69,19 +69,30 @@ test('checkOnboarding records a valid builderChecks list in project.json and ref
 })
 
 test('checkOnboarding records a configured proofTimeoutMs in project.json and refuses an invalid one without writing it', async () => {
-  for (const [field, status] of [[{ proofTimeoutMs: 360000 }, 'green'], [{}, 'green'], [{ proofTimeoutMs: 0 }, 'red']]) {
+  for (const [field, status] of [
+    [{ proofTimeoutMs: 360000 }, 'green'], [{}, 'green'], [{ proofTimeoutMs: 0 }, 'red'],
+    [{ maxActiveLanes: 1 }, 'green'], [{ maxActiveLanes: Number.MAX_SAFE_INTEGER }, 'green'],
+    ...[0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, '1', null].map((maxActiveLanes) => [{ maxActiveLanes }, 'red']),
+  ]) {
     const repo = scratchDir('onboard-proof-timeout-')
     git(repo, 'init'); writeFileSync(join(repo, 'initial'), 'initial')
     git(repo, 'add', 'initial'); git(repo, 'commit', '-m', 'initial')
     const draft = join(repo, 'draft.json'), target = join(repo, '.crew', 'project.json')
-    writeFileSync(draft, JSON.stringify({ suite: 'npm test', proof: [], ...field }))
+    const config = { suite: 'npm test', proof: [], ...field }
+    writeFileSync(draft, JSON.stringify(config))
     assert.equal((await checkOnboarding({ checkout: repo, draft })).status, status)
     assert.equal(existsSync(target), status === 'green')
     if (status === 'green') {
-      const project = JSON.parse(readFileSync(target, 'utf8'))
+      const project = JSON.parse(readFileSync(target, 'utf8')), loaded = requireOnboarded(repo)
       assert.equal(Object.hasOwn(project, 'proofTimeoutMs'), Object.hasOwn(field, 'proofTimeoutMs'))
       assert.equal(project.proofTimeoutMs, field.proofTimeoutMs)
-      assert.equal(requireOnboarded(repo).proofTimeoutMs, field.proofTimeoutMs ?? 120000)
+      assert.equal(loaded.proofTimeoutMs, field.proofTimeoutMs ?? 120000)
+      for (const object of [project, loaded]) {
+        assert.equal(Object.hasOwn(object, 'maxActiveLanes'), Object.hasOwn(field, 'maxActiveLanes'))
+        assert.equal(object.maxActiveLanes, field.maxActiveLanes)
+      }
+    } else if (Object.hasOwn(field, 'maxActiveLanes')) {
+      assert.throws(() => requireOnboarded(repo, () => JSON.stringify({ ...config, onboarded: { hash: projectHash(config) } })), { reason: 'onboarding-stale' })
     }
   }
 })

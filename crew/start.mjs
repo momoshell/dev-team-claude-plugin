@@ -10,7 +10,7 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, dirname, isAbsolute, join, posix, resolve } from 'node:path'
+import { basename, dirname, join, posix, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { GIT_STATUS_ARGS, LANE } from './lane-core.mjs'
 import { runSuite } from './checks.mjs'
@@ -21,7 +21,8 @@ import { selfStartedAt, writeRunPid } from './run-pid.mjs'
 import { checkpointGitEnv } from './checkpoint.mjs'
 import { holdIdleSleep } from './host-sleep.mjs'
 import { askProvenance, readOperatorMessages } from './brief-provenance.mjs'
-import { OnboardRefusal, requireOnboarded, SUITE_TIMEOUT_DEFAULT_MS, WORKTREE_SETUP_TIMEOUT_MS } from './onboard.mjs'
+import { OnboardRefusal, readMaxActiveLanes, requireOnboarded, SUITE_TIMEOUT_DEFAULT_MS, WORKTREE_SETUP_TIMEOUT_MS } from './onboard.mjs'
+import { admitLane, gitCommonDir, gitWorktrees, MAX_ACTIVE_LANES } from './active-lanes.mjs'
 
 const HOME = dirname(dirname(fileURLToPath(import.meta.url)))
 const LEAN = join(HOME, 'crew', 'lean.mjs')
@@ -137,6 +138,24 @@ export async function startLane({ briefPath, checkout, allowRedBase = false, dep
   const crewDir = join(d.crewRoot, `dt-${lane}`, lane)
   if (d.existsSync(crewDir)) throw new StartRefusal(`crew lane directory ${crewDir} already exists; pick another lane name or use crew closeout ${lane} or crew closeout ${lane} --discard`)
   if (d.existsSync(worktree)) throw new StartRefusal(`worktree ${worktree} already exists; pick another lane name or use crew closeout ${lane} or crew closeout ${lane} --discard`)
+  let commonDir, projectCheckout, limit
+  try {
+    commonDir = gitCommonDir(d, checkout)
+    const owner = commonDir === join(checkout, '.git') ? checkout : gitWorktrees(d, commonDir)[0]
+    // A bare or separate Git directory has no primary checkout in the registrations.
+    if (owner === commonDir) projectCheckout = checkout
+    limit = owner === checkout || projectCheckout ? project.maxActiveLanes : readMaxActiveLanes(owner, deps.readFileSync)
+  } catch (cause) { throw new StartRefusal(cause.message, { cause }) }
+  const release = await admitLane({ crewRoot: d.crewRoot, commonDir, limit }, d, (reason, message) => {
+    const name = reason === MAX_ACTIVE_LANES ? reason : `lane-admission-${reason}`
+    return Object.assign(new StartRefusal(`${name}: ${message}`), { reason: name })
+  })
+  try {
+    return await launchLane({ d, lane, briefPath, text, fields, paths, issues, checkout, worktree, crewDir, commonDir, projectCheckout, project, roster, resolved, tier, allowRedBase, logLine })
+  } finally { release?.() }
+}
+
+async function launchLane({ d, lane, briefPath, text, fields, paths, issues, checkout, worktree, crewDir, commonDir, projectCheckout, project, roster, resolved, tier, allowRedBase, logLine }) {
   const remoteHead = git(d, checkout, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'])
   if (!remoteHead) throw new StartRefusal('cannot read origin/HEAD; repair it with git remote set-head origin --auto')
   const base = remoteHead.replace(/^origin\//, '')
@@ -230,13 +249,6 @@ export async function startLane({ briefPath, checkout, allowRedBase = false, dep
   }
   const run = runBrief(text, fields.closes, ask, title, references)
   const env = checkpointGitEnv()
-  const common = d.spawnSync('git', ['-C', checkout, 'rev-parse', '--path-format=absolute', '--git-common-dir'], { env })
-  const commonPath = String(common.stdout ?? '').replace(/\n$/, '')
-  if (common.error || common.status !== 0 || !isAbsolute(commonPath)) throw new StartRefusal(`cannot measure the Git common directory in ${checkout}`)
-  let commonDir
-  try { commonDir = d.realpathSync(commonPath) } catch (cause) {
-    throw new StartRefusal(`cannot resolve Git common directory ${commonPath}: ${cause.code ?? cause.message}`, { cause })
-  }
   const added = d.spawnSync('git', ['-C', checkout, 'worktree', 'add', '-b', lane, worktree, baseCommit], { env })
   if (added.error || added.status !== 0) throw new StartRefusal(`git worktree add -b ${lane} ${worktree} ${base} failed in ${checkout}`)
   const taskDir = join(crewDir, 'task')
@@ -244,7 +256,7 @@ export async function startLane({ briefPath, checkout, allowRedBase = false, dep
   const left = `the worktree ${worktree} and branch ${lane} are left for inspection`
   try {
     d.mkdirSync(taskDir, { recursive: true })
-    d.appendFileSync(journal, `${JSON.stringify({ event: 'start-locator', lane, at: d.now(), worktree, commonDir, base, pid: process.pid, startedAt: selfStartedAt() })}\n`, { flag: 'wx' })
+    d.appendFileSync(journal, `${JSON.stringify({ event: 'start-locator', lane, at: d.now(), worktree, commonDir, base, pid: process.pid, startedAt: selfStartedAt(), ...(projectCheckout ? { projectCheckout } : {}) })}\n`, { flag: 'wx' })
   } catch (cause) {
     throw new StartRefusal(`cannot record recovery journal ${journal}: ${cause.code ?? cause.message}; ${left}; inspect ${crewDir} and clean up by hand`, { cause })
   }

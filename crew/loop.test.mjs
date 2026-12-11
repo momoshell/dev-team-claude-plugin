@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { projectHash } from './onboard.mjs'
 import { git as repoGit, gitResult, scratchDir, treeDigest } from '../test/helpers.mjs'
 import { decideFinish, FinishRefusal, finishLane, main as finishMain } from './finish.mjs'
+import { recordPr } from './record-pr.mjs'
 import { LOOP_REASONS, runLoop } from './loop.mjs'
 import { main as lanes } from './lanes.mjs'
 import { showLane } from './show.mjs'
@@ -1697,12 +1698,17 @@ test('a committed finish-ready return after conflict resolution proves against t
   await committedReadyReturn(true, { commitDuringBuild: true })
 })
 
-test('a published rebase replaces only the journal-leased PR head', async () => {
+test('a published rebase replaces only the journal-leased PR head', async (t) => {
+  for (const republish of ['hand-ci', 'hand-lane']) await committedReadyReturn(true, { republish })
+  for (const refusal of ['mismatch', 'dirty', 'mergeable', 'closed', 'merged', 'unknown']) {
+    await committedReadyReturn(true, { republish: 'hand-ci', refusal, mock: t.mock })
+  }
   // unknown: GitHub recomputes mergeability after admission; the detached run must not re-require CONFLICTING.
   for (const republish of ['clean', 'matched', 'stale', 'unknown']) await committedReadyReturn(republish !== 'clean', { republish })
 })
 
-async function committedReadyReturn(conflict, { stop = false, commitDuringBuild = false, republish } = {}) {
+async function committedReadyReturn(conflict, { stop = false, commitDuringBuild = false, republish, refusal, mock } = {}) {
+  const hand = republish?.startsWith('hand-'), ci = republish === 'hand-ci'
   const root = scratchDir('finish-return-'), cwd = join(root, 'checkout'), remote = join(root, 'origin.git')
   const taskDir = join(root, 'dt-lane', 'lane', 'task')
   mkdirSync(cwd); mkdirSync(taskDir, { recursive: true })
@@ -1720,6 +1726,10 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
   writeFileSync(join(cwd, 'build.txt'), 'original build\n')
   writeFileSync(join(cwd, named.file), `import { test } from 'node:test'\nimport assert from 'node:assert/strict'\nimport { value } from './lib.mjs'\ntest('${named.title}', () => assert.equal(value, 'new'))\n`)
   g('add', '.'); g('commit', '-qm', 'committed build')
+  if (hand) {
+    writeFileSync(join(cwd, 'build.txt'), 'operator follow-up\n')
+    g('commit', '-qam', 'operator follow-up')
+  }
   const head = g('rev-parse', 'HEAD').trim()
   if (conflict || republish) {
     g('checkout', '-q', 'main')
@@ -1733,7 +1743,10 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
   const planner = { role: 'planner', id: 'lane.planner.1', status: 'done', summary: 'planned', details: {
     subject: 'fix(crew): returned build', plan_path: planPath, tests: [named], files_in_scope: ['lib.mjs', 'build.txt', named.file, 'return.txt'],
   } }
-  const spec = { ...fakes().spec, cwd, taskDir, suite: { command: process.execPath, args: ['--test', named.file] } }
+  const spec = { ...fakes().spec, cwd, taskDir, suite: { command: process.execPath, args: ['--test', named.file] },
+    ...(hand ? { fastChecks: ['node --check lib.mjs'], tier: 'judge' } : {}),
+    ...(ci ? { suiteGate: 'ci', ciTimeoutMs: 90_000 } : {}),
+  }
   const history = [
     { event: 'run-start', run_id: 'lane' },
     { event: 'envelope', role: 'planner', id: planner.id, parsed: planner, defects: [], error: null },
@@ -1742,21 +1755,38 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
     { event: 'commit', stage: 'commit', head },
     { event: 'finish-ready', status: 'ready-for-operator', head, subject: planner.details.subject, body: 'measured', reviewRounds: 1 },
   ]
-  writeFileSync(planPath, 'Return the committed build.\n')
-  writeFileSync(join(taskDir, 'planner-1.json'), JSON.stringify(planner))
+  if (!ci) {
+    writeFileSync(planPath, 'Return the committed build.\n')
+    writeFileSync(join(taskDir, 'planner-1.json'), JSON.stringify(planner))
+  }
   writeFileSync(join(taskDir, 'lean.json'), JSON.stringify(spec))
   const journal = join(taskDir, 'journal.jsonl')
   const pr = { number: 12, url: 'https://github.com/o/r/pull/12', state: 'OPEN', headRefName: 'lane', baseRefName: 'main' }
   const ref = 'refs/heads/lane'
-  let body, competing, pushArgs, mergeable = 'CONFLICTING'
+  const originalBody = hand ? 'Operator PR description.' : undefined
+  const fast = [], commands = [], ciHeads = []
+  let body = originalBody, competing, pushArgs, clock = 0
+  let mergeable = ['mergeable', 'unknown'].includes(refusal) ? refusal.toUpperCase() : 'CONFLICTING'
+  const state = ['closed', 'merged'].includes(refusal) ? refusal.toUpperCase() : pr.state
   const publishRun = async (input) => {
-    const { args } = input
-    if (input.command === 'gh') {
+    const { args, command } = input
+    commands.push([command, ...(args[0] === '--no-optional-locks' ? args.slice(1) : args)])
+    if (command === 'node' && args[0] === '--check') fast.push([g('rev-parse', 'HEAD').trim(), repoGit(remote, 'rev-parse', ref).trim()])
+    if (command === 'gh') {
+      const json = (record) => ({ ...green(), stdout: JSON.stringify(record) })
+      if (ci && args[0] === 'api' && args[1] === 'graphql') {
+        const oid = repoGit(remote, 'rev-parse', ref).trim()
+        ciHeads.push(oid)
+        const node = { __typename: 'StatusContext', context: 'test', isRequired: true, state: ciHeads.length === 1 ? 'PENDING' : 'SUCCESS', targetUrl: 'https://example.test/runs/1', createdAt: '2026-11-28T00:00:00Z' }
+        const statusCheckRollup = { contexts: { pageInfo: { hasNextPage: false }, nodes: [node] } }
+        return json({ data: { repository: { pullRequest: { headRefOid: oid, baseRefName: pr.baseRefName, state, mergeable: 'MERGEABLE',
+          commits: { nodes: [{ commit: { oid, statusCheckRollup } }] },
+        } } } })
+      }
       if (args[1] === 'edit') { assert.equal(args[2], String(pr.number)); body = args.at(-1); return green() }
       assert.equal(args[1], 'view')
       assert.equal(args[2], String(pr.number))
-      const record = args.at(-1) === 'body' ? { body } : { ...pr, mergeable, headRefOid: head, isCrossRepository: false }
-      return { ...green(), stdout: JSON.stringify(record) }
+      return json(args.at(-1) === 'body' ? { body } : { ...pr, state, mergeable, headRefOid: refusal === 'mismatch' ? base : head, isCrossRepository: false })
     }
     if (args.includes('get-url')) return { ...green(), stdout: 'https://github.com/o/r.git\n' }
     if (input.command === 'git' && args[0] === 'push') {
@@ -1774,8 +1804,11 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
   const resolved = { ...surviving, id: 'resolved', summary: 'Resolved last open point during republish' }
   const added = { ...surviving, id: 'added', summary: 'New open point from republish' }
   const oldNotes = 'Historical builder notes', newNotes = 'Notes from resolving the conflict'
-  if (republish) {
-    g('push', '-q', 'origin', 'lane')
+  if (republish) g('push', '-q', 'origin', 'lane')
+  if (hand) {
+    writeFileSync(join(taskDir, '..', 'crew.json'), JSON.stringify({ members: { builder: { agent: 'pi' } } }))
+    history.splice(ci ? 1 : 2, history.length, { event: 'verdict', status: 'stopped', ...STOP })
+  } else if (republish) {
     history[2].stage = 'build'
     history[2].parsed.details.notes = oldNotes
     history.splice(3, 3,
@@ -1787,6 +1820,7 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
       { event: 'stage-end', stage: 'publish', outcome: { status: 'green', pr } }, { event: 'pr', pr })
   }
   writeFileSync(journal, history.map((row) => JSON.stringify(row)).join('\n') + '\n')
+  if (hand) recordPr({ lane: 'lane', url: pr.url, root })
   const guidance = join(root, 'guidance.txt')
   writeFileSync(guidance, 'Add the return edit and keep the original build.')
   assert.equal(g('status', '--porcelain'), '')
@@ -1794,7 +1828,23 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
   const launchDeps = { platform: 'linux', spawnDetached: () => { spawned++; return 4242 }, log: () => {} }
   let launched
   if (republish) {
-    assert.equal(await finishMain(['lane', '--rebase'], { ...launchDeps, crewRoot: root, run: publishRun }), 0)
+    const go = () => finishMain(['lane', '--rebase'], { ...launchDeps, crewRoot: root, run: publishRun })
+    if (refusal) {
+      if (refusal === 'dirty') writeFileSync(join(cwd, 'dirty.txt'), 'do not touch\n')
+      const before = treeDigest(root)
+      let stderr = ''
+      const write = mock.method(process.stderr, 'write', (line) => { stderr += line; return true })
+      try { assert.equal(await go(), 1, refusal) } finally { write.mock.restore() }
+      assert.match(stderr, refusal === 'dirty' ? /finish-head-moved: checkout is not clean/ : refusal === 'mismatch'
+        ? /finish-rebase-pr: .*head does not match/ : /finish-rebase-pr: PR is not open and conflicting/)
+      assert.equal(spawned, 0)
+      assert.ok(commands.every(([command, first, second]) => command === 'git'
+        ? ['check-ref-format', 'rev-parse', 'status', 'ls-files'].includes(first) || first === 'remote' && second === 'get-url'
+        : command === 'gh' && first === 'pr' && second === 'view'), JSON.stringify(commands))
+      assert.equal(treeDigest(root), before, `${refusal}: task files, checkout and remote must not change`)
+      return
+    }
+    assert.equal(await go(), 0, republish)
     launched = { specPath: join(taskDir, 'finish.json') }
     if (republish === 'unknown') mergeable = 'UNKNOWN'
   } else launched = await decideFinish({ lane: 'lane', root, choice: 'return', file: guidance, deps: launchDeps })
@@ -1818,6 +1868,7 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
   let builderHead = null
   const result = await runLoop(finish, {
     ...(republish ? { run: publishRun } : {}),
+    ...(ci ? { now: () => clock, sleep: (ms) => { clock += Math.min(ms, 1_000) } } : {}),
     resolveAgents: seats.deps.resolveAgents,
     runSeat: async (request) => {
       if (request.role === 'builder') {
@@ -1838,7 +1889,7 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
       writeFileSync(request.returnPath, await seats.deps.readFile(request.returnPath))
     },
   })
-  const rows = readFileSync(journal, 'utf8').trim().split('\n').map((row) => JSON.parse(row)).slice(history.length)
+  const rows = readFileSync(journal, 'utf8').trim().split('\n').map((row) => JSON.parse(row)).slice(history.length + (hand ? 1 : 0))
   if (republish) {
     const checked = g('rev-parse', 'HEAD').trim()
     assert.deepEqual(pushArgs, ['push', '--porcelain', `--force-with-lease=${ref}:${head}`, 'origin', `${checked}:${ref}`], JSON.stringify(rows.at(-1)))
@@ -1848,6 +1899,38 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
       assert.equal(result.reason, 'push-unmeasured')
       assert.equal(body, undefined)
       assert.ok(!rows.some((row) => row.event === 'pr' || (row.event === 'verdict' && row.status === 'done')))
+    } else if (hand) {
+      assert.deepEqual(result, { status: 'done', reason: null, pr, head: checked })
+      assert.deepEqual(resolutions, [1])
+      assert.equal(g('status', '--porcelain'), '')
+      assert.equal(g('rev-parse', 'HEAD~2').trim(), onto)
+      assert.match(readFileSync(join(cwd, 'lib.mjs'), 'utf8'), /export const resolved = true/)
+      assert.deepEqual(seats.requests.map(({ role }) => role), ['builder'])
+      const [request] = seats.requests
+      assert.equal(request.brief, spec.brief)
+      assert.equal(request.planPath, ci ? null : planPath)
+      assert.equal(request.testsRequired, false)
+      assert.deepEqual(request.feedback.filter(({ id }) => id === 'rebase-conflict').map(({ onto, conflicts }) => ({ onto, conflicts })), [{ onto, conflicts: ['lib.mjs'] }])
+      assert.deepEqual(fast, [[checked, head]])
+      assert.equal(rows.some(({ check }) => check === 'proof' || check === 'pr-body'), false)
+      assert.equal(body, originalBody)
+      assert.deepEqual(rows.filter(({ check }) => check === 'suite').map(({ result }) => result.status), ci ? [] : ['green'])
+      const ending = rows.filter((r) => r.event === 'pr' || (r.check === 'ci' && r.action === 'wait') || (r.event === 'verdict' && r.status === 'done'))
+      assert.deepEqual(ending.map(({ event, check }) => check ?? event), ci ? ['pr', 'ci', 'verdict'] : ['pr'])
+      const [publication, wait, verdict] = ending
+      assert.deepEqual(publication.pr, pr)
+      assert.equal(publication.head, checked)
+      assert.equal(publication.onto, onto)
+      assert.equal(publication.handFinished, true)
+      assert.equal(Object.hasOwn(publication, 'buildId') || Object.hasOwn(publication, 'reviewed'), false)
+      if (ci) {
+        assert.equal(publication.awaitingCi, true)
+        assert.deepEqual(ciHeads, [checked, checked])
+        assert.equal(wait.seconds, 30)
+        assert.equal(wait.result.status, 'green')
+        assert.equal(wait.result.head, checked)
+        assert.equal(verdict.head, checked)
+      }
     } else {
       assert.equal(result.status, 'done')
       assert.equal(result.pr.url, pr.url)

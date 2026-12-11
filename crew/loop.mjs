@@ -392,11 +392,13 @@ export async function runLoop(spec, deps = {}) {
   const protectedPaths = (paths) => (paths ?? []).map((path) => path.replace(/^(\.\/)+/, '')).filter((path) => protectedEntries.some((entry) => entry.endsWith('/') ? path === entry.slice(0, -1) || path.startsWith(entry) : path === entry))
   const fin = spec.finish
   const planning = finishEntry ? fin?.planning : null
+  const republish = fin?.republish, bodySeed = republish?.bodySeed
+  const handFinished = republish?.handFinished === true
   if (planning != null && !(plainObject(planning) && ['planner', 'lead'].includes(planning.entry)
     && plainObject(planning.planner) && typeof fin.guidance === 'string'
     && (planning.entry !== 'lead' || (validateEnvelope('planner', planning.plan, { archived: true }).defects.length === 0 && planning.plan?.status === 'done')))) return early('invalid-input')
-  // Only a pre-build planning resume may enter without a subject or plan.
-  if (finishEntry && !(fin && typeof fin === 'object' && (planning || text(fin.subject)) && (fin.planPath === null || text(fin.planPath))
+  // A hand publication needs no builder subject; a planning resume has not chosen one yet.
+  if (finishEntry && !(fin && typeof fin === 'object' && (planning || handFinished || text(fin.subject)) && (fin.planPath === null || text(fin.planPath))
     && Array.isArray(fin.findings) && text(fin.stop?.reason)
     && (fin.findingsRole === undefined || fin.findingsRole === 'tech-lead')
     && Number.isSafeInteger(fin.turnOffset) && fin.turnOffset >= 0
@@ -405,7 +407,6 @@ export async function runLoop(spec, deps = {}) {
     && (fin.guidance === undefined || typeof fin.guidance === 'string')
     && (fin.rulings === undefined || (Array.isArray(fin.rulings) && fin.rulings.every((r) => plainObject(r) && text(r.summary))))
     && (fin.priorReviewRounds === undefined || (Number.isSafeInteger(fin.priorReviewRounds) && fin.priorReviewRounds >= 0)))) return early('invalid-input')
-  const republish = fin?.republish, bodySeed = republish?.bodySeed
   const validBodySeed = bodySeed === undefined || (plainObject(bodySeed)
     && Array.isArray(bodySeed.findings) && bodySeed.findings.every((entry) => plainObject(entry)
       && ['reviewer', 'tech-lead'].includes(entry.role) && entry.finding?.severity === 'should-fix'
@@ -413,10 +414,12 @@ export async function runLoop(spec, deps = {}) {
     && Array.isArray(bodySeed.notes) && bodySeed.notes.every((note) => plainObject(note) && typeof note.text === 'string' && note.text.trim()
       && typeof note.file === 'string' && /^task\/(?:builder-\d+\.json|journal\.jsonl)$/.test(note.file)))
   if (republish !== undefined && !(finishEntry && !planning && plainObject(republish) && object(republish.pr)
-    && [republish.expectedHead, republish.onto].every((oid) => text(oid) && HEX_OID.test(oid)) && republish.expectedHead !== republish.onto
-    && typeof republish.reviewed === 'boolean' && text(republish.buildId) && text(republish.builderSummary)
-    && validateEnvelope('builder', { role: 'builder', id: republish.buildId, status: 'done', summary: republish.builderSummary, details: { summary: republish.builderSummary, tests: republish.tests } }, { archived: true }).defects.length === 0
-    && Array.isArray(republish.tests) && validBodySeed)) return early('invalid-input')
+    && text(republish.expectedHead) && HEX_OID.test(republish.expectedHead)
+    && (handFinished ? Object.keys(republish).every((key) => ['handFinished', 'pr', 'expectedHead'].includes(key))
+      : republish.handFinished === undefined && text(republish.onto) && HEX_OID.test(republish.onto) && republish.expectedHead !== republish.onto
+        && typeof republish.reviewed === 'boolean' && text(republish.buildId) && text(republish.builderSummary)
+        && validateEnvelope('builder', { role: 'builder', id: republish.buildId, status: 'done', summary: republish.builderSummary, details: { summary: republish.builderSummary, tests: republish.tests } }, { archived: true }).defects.length === 0
+        && Array.isArray(republish.tests) && validBodySeed))) return early('invalid-input')
   const isFinish = finishEntry && !planning && !republish
   const fixedPlan = isFinish || Boolean(republish)
   const ciGate = spec.suiteGate === 'ci'
@@ -434,7 +437,7 @@ export async function runLoop(spec, deps = {}) {
   let resolved
   try { resolved = d.resolveAgents(spec.tier, undefined, spec.roster?.snapshot ?? spec.roster?.overrides) } catch { return early('seat-unmeasured') }
   const seats = { ...resolved?.seats }
-  const requiredRoles = (tier) => fixedPlan ? [...FINISH_ROLES, ...(republish && tier === 'judge' ? ['tech-lead'] : [])] : tier === 'mechanical' && !planning ? ['builder'] : tier === 'judge' ? [...REQUIRED_ROLES, 'tech-lead'] : REQUIRED_ROLES
+  const requiredRoles = (tier) => handFinished ? ['builder'] : fixedPlan ? [...FINISH_ROLES, ...(republish && tier === 'judge' ? ['tech-lead'] : [])] : tier === 'mechanical' && !planning ? ['builder'] : tier === 'judge' ? [...REQUIRED_ROLES, 'tech-lead'] : REQUIRED_ROLES
   if (!requiredRoles(spec.tier).every((role) => seats[role] && typeof seats[role] === 'object')) return early('seat-unmeasured')
   const bounded = (cell) => cell.rounds === undefined || (Number.isSafeInteger(cell.rounds) && cell.rounds > 0)
   if (!Object.values(seats).every(bounded)) return early('invalid-input')
@@ -456,7 +459,7 @@ export async function runLoop(spec, deps = {}) {
   let progressTurns = 0
   let builderMark = null, consultMustFix = null
   let tier = spec.tier
-  let testsRequired = fixedPlan ? fin.testsRequired ?? fin.planPath !== null : tier !== 'mechanical'
+  let testsRequired = !handFinished && (fixedPlan ? fin.testsRequired ?? fin.planPath !== null : tier !== 'mechanical')
   let buildBase = null, currentBase = null, published = null
   let repaired = false
   let planPath = finishEntry ? fin.planPath : null
@@ -507,7 +510,7 @@ export async function runLoop(spec, deps = {}) {
     for (const [id, { finding }] of openFindings[role]) if (!active.has(id)) active.set(id, finding)
     return [...active.values()]
   }
-  let builderReport = republish ? { tests: namedTests, notes: null } : null
+  let builderReport = republish && !handFinished ? { tests: namedTests, notes: null } : null
   let builderNotes = bodySeed?.notes.length > 1 ? { text: bodySeed.notes.map((note) => note.text).join('\n\n'), file: 'task/journal.jsonl' } : bodySeed?.notes[0]
   let filesInScope = fixedPlan ? fin.filesInScope ?? null : null
   let changedPaths = []
@@ -1089,11 +1092,11 @@ export async function runLoop(spec, deps = {}) {
       await d.sleep(attempt * 1000)
     }
   })
-  const rebaseOnBase = (onto) => stage('rebase', () => callCheck('rebase', d.rebaseBranch, {
-    cwd, base: spec.base, ...(onto ? { onto } : {}), ...(spec.generated ? { generated: spec.generated } : {}),
+  const rebaseOnBase = (onto, expectedHead) => stage('rebase', () => callCheck('rebase', d.rebaseBranch, {
+    cwd, base: spec.base, ...(onto ? { onto } : {}), ...(expectedHead ? { expectedHead, branch: spec.branch } : {}), ...(spec.generated ? { generated: spec.generated } : {}),
   }))
   let conflictTurns = 0, lastConflictBase = null
-  const resolveConflict = async (rebased, feedback) => {
+  const resolveConflict = async (rebased, feedback, expectedHead) => {
     if (rebased.status !== 'red' || rebased.reason !== 'rebase-conflict' || conflictTurns >= MAX_CONFLICT_TURNS) return rebased
     const onto = typeof rebased.onto === 'string' && HEX_OID.test(rebased.onto) ? rebased.onto : null
     if (conflictTurns > 0 && (onto === null || lastConflictBase === null || onto === lastConflictBase)) return rebased
@@ -1101,6 +1104,7 @@ export async function runLoop(spec, deps = {}) {
     if (head.status !== 'green') return head
     const before = typeof head.stdout === 'string' ? head.stdout.trim() : ''
     if (!HEX_OID.test(before)) return { status: 'unmeasured', reason: 'runner-threw', head }
+    if (expectedHead !== undefined && before !== expectedHead) return { status: 'unmeasured', reason: 'head-moved', head: before, expectedHead }
     const targetBase = onto ?? `origin/${spec.base}`
     const conflict = { checkout: cwd, base: spec.base, onto, conflicts: rebased.conflicts }
     const current = [{
@@ -1289,7 +1293,7 @@ export async function runLoop(spec, deps = {}) {
     try { await d.mkdir(spec.taskDir, { recursive: true }) } catch (error) { return await stop('runner-threw', { mkdir: describe(error) }) }
     // The lane's own start, written once: the arms of every seat (and every retry) date the planner's return against it.
     // A finish entry appends none: the original row stays the anchor the arms date the accepted plan against.
-    if (finishEntry && spec.fastChecks?.length) {
+    if (finishEntry && !handFinished && spec.fastChecks?.length) {
       try {
         const rows = parseJournalRows(await d.readFile(join(spec.taskDir, 'journal.jsonl'), 'utf8'), () => { throw new Error('incomplete journal') })
         for (const row of rows) {
@@ -1319,7 +1323,7 @@ export async function runLoop(spec, deps = {}) {
     }
     if (fixedPlan) {
       // --return shares its past review count; a published rebase starts with a fresh budget.
-      for (const role of ['reviewer', ...(republish && tier === 'judge' ? ['tech-lead'] : [])]) {
+      for (const role of handFinished ? [] : ['reviewer', ...(republish && tier === 'judge' ? ['tech-lead'] : [])]) {
         seats[role] = { ...seats[role], rounds: FINISH_REVIEW_ROUNDS - (isFinish ? fin.priorReviewRounds ?? 0 : 0) }
       }
       const scopePaths = protectedPaths(filesInScope)
@@ -1332,9 +1336,15 @@ export async function runLoop(spec, deps = {}) {
     let feedback = finishEntry && !republish ? [{ id: 'finish-stop', summary: 'The previous lane stopped with the given reason and observation.', reason: fin.stop.reason, observation: promptObservation(fin.stop.observation) }, ...(guidanceItem ? [guidanceItem] : []), ...fin.findings] : []
     if (republish) {
       // Admission proved CONFLICTING; GitHub may report UNKNOWN while it recomputes, so recheck identity and head only.
-      const checked = await stage('republish-checkout', () => callCheck('republish-checkout', (input) => checkRepublish(input, { run: d.run }), { cwd, branch: spec.branch, base: spec.base, ...republish, conflicting: false }))
+      const checked = await stage('republish-checkout', () => callCheck('republish-checkout', (input) => checkRepublish(input, { run: d.run }), {
+        cwd, branch: spec.branch, base: spec.base, pr: republish.pr, expectedHead: republish.expectedHead, onto: republish.onto, conflicting: false,
+      }))
       if (checked.status !== 'green') return stop(checked.reason, checked)
-      buildBase = currentBase = republish.onto
+      if (!handFinished) buildBase = currentBase = republish.onto
+      else if (planPath !== null) {
+        const { defect } = await planArtifact(planPath)
+        if (defect) return stop('invalid-input', { defect })
+      }
     } else if (isFinish) {
       let worktree = await checkBuildPaths('base-paths', feedback)
       while (!worktree.halt && !worktree.status) {
@@ -1829,14 +1839,24 @@ export async function runLoop(spec, deps = {}) {
     // UTF-8 decoding may have replaced path bytes, so these operands are not safe to remove.
     if (dropped.some((path) => path.includes('\uFFFD'))) return stop('paths-unmeasured', publishStatus)
     if (dropped.length) {
+      if (handFinished) return stop('dirty-worktree', publishStatus)
       const unstaged = await stage('publish-unstage', () => callCheck('publish-unstage', d.run, { cwd, command: 'git', args: ['--literal-pathspecs', 'rm', '--cached', '--quiet', '--ignore-unmatch', '--', ...dropped] }, { command: true }))
       if (unstaged.status !== 'green') return stop(unstaged.reason, unstaged)
     }
 
     const conflictsBeforeRebase = conflictTurns
-    rebased = await resolveConflict(await rebaseOnBase(), withGuidance(openReviewFindings()))
+    const expectedHead = handFinished ? republish.expectedHead : undefined
+    rebased = await resolveConflict(await rebaseOnBase(undefined, expectedHead), withGuidance(openReviewFindings()), expectedHead)
     if (rebased.halt) return rebased.halt
     if (rebased.status !== 'green' || !text(rebased.head)) return stop(rebased.reason ?? 'runner-threw', rebased)
+    if (handFinished) {
+      if (!HEX_OID.test(rebased.head) || !HEX_OID.test(rebased.onto ?? '')) return stop('runner-threw', rebased)
+      if (rebased.feedback) return stop('rebase-conflict', rebased)
+      if (rebased.head === expectedHead) return stop('push-unmeasured', { detail: 'rebase did not produce a replacement head' })
+      if (rebased.head === rebased.onto) return stop('nothing-to-commit', { head: rebased.head, onto: rebased.onto, committed: expectedHead })
+      currentBase = rebased.onto
+      break
+    }
     await recordBaseCi(rebased.onto)
     if (rebased.feedback) {
       if (!HEX_OID.test(rebased.onto) || !HEX_OID.test(rebased.head)) return stop('runner-threw', rebased)
@@ -1965,15 +1985,15 @@ export async function runLoop(spec, deps = {}) {
     }
 
     if (!published && republish) {
-      if (recheckSkip?.reason === 'clean-disjoint' && !ciGate) {
+      if (fastHead !== rebased.head) for (const command of spec.fastChecks ?? []) {
+        const result = await fastCheck(command)
+        if (result.status !== 'green') return stop(result.reason, result)
+      }
+      if (!ciGate && (handFinished || recheckSkip?.reason === 'clean-disjoint')) {
         const checked = await suiteRun()
         if (checked.stopAfterRerun) return checked.stopAfterRerun()
         if (checked.result.status !== 'green') return stop(checked.result.reason, checked.result)
         recordSuitePass(checked, `commit ${rebased.head}`)
-      }
-      if (fastHead !== rebased.head) for (const command of spec.fastChecks ?? []) {
-        const result = await fastCheck(command)
-        if (result.status !== 'green') return stop(result.reason, result)
       }
       const dirty = await checkRebasedTree(rebased.head)
       if (dirty) return stop(dirty.reason, dirty.observation)
@@ -1996,7 +2016,7 @@ export async function runLoop(spec, deps = {}) {
     }
 
     let planSections = []
-    if (planPath !== null) {
+    if (!handFinished && planPath !== null) {
       const { file } = await planArtifact(planPath)
       if (file) {
         try {
@@ -2019,7 +2039,9 @@ export async function runLoop(spec, deps = {}) {
     const updateBody = (head, ci) => stage('publish', () => callCheck('pr-body', (input) => updateRepublishedBody(input, { run: d.run }), {
       cwd, pr: published.pr, body: laneBody(planSections, head, ci), closes: spec.closes ?? [], builderNotes,
     }))
-    const publicationEvidence = () => republish ? { head: pushed.head, onto: currentBase, buildId, reviewed: reviewMeasured === true } : {}
+    const publicationEvidence = () => republish ? { head: pushed.head, onto: currentBase,
+      ...(handFinished ? { handFinished: true } : { buildId, reviewed: reviewMeasured === true }),
+    } : {}
     const firstPush = !published
     if (published) {
       if (republish) {
@@ -2042,7 +2064,7 @@ export async function runLoop(spec, deps = {}) {
       }))
     }
     if (pushed.status !== 'green' || !object(published.pr)) return stop(pushed.reason ?? 'runner-threw', pushed)
-    if (republish) {
+    if (republish && !handFinished) {
       const edited = await updateBody(pushed.head)
       if (edited.status !== 'green') return stop(edited.reason, edited)
     }
@@ -2066,7 +2088,7 @@ export async function runLoop(spec, deps = {}) {
         const ci = await callCheck('ci', (input) => waitForRequiredChecks(input, { run: d.run, now: deps.now, sleep: d.sleep, onProgress }), {
           cwd, pr, head, parent, ciGraceMs, timeoutMs: spec.ciTimeoutMs, reruns,
         }, { row: { action: 'wait', ...(environmentSignature === undefined ? {} : { environmentSignature }) } })
-        if (ci.reason !== 'ci-red') return ci
+        if (handFinished || ci.reason !== 'ci-red') return ci
         const failed = ci.checks.filter(({ bucket }) => bucket === 'fail')
         const failures = []
         for (const check of failed) {
@@ -2135,7 +2157,7 @@ export async function runLoop(spec, deps = {}) {
     const ci = await stage('ci', diagnose)
     if (!ci.repair) {
       if (ci.status !== 'green') return stop(ci.reason, ci)
-      if (republish) {
+      if (republish && !handFinished) {
         const edited = await updateBody(head, ci)
         if (edited.status !== 'green') return stop(edited.reason, edited)
       }

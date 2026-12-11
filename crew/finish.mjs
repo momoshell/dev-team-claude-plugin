@@ -128,6 +128,9 @@ function requireWorktree(d, spec) {
   if (!isDir) throw new FinishRefusal('finish-worktree', `the lane worktree ${spec?.cwd} does not exist`)
 }
 
+const acceptedPlanner = (row) => row.event === 'envelope' && row.role === 'planner'
+  && Array.isArray(row.defects) && row.defects.length === 0 && !row.error && row.parsed?.status === 'done'
+
 // The lane's accepted plan and subject, including archived planner returns. Newest first, a planner file that is a
 // valid done return is resumed only when the journal records it as accepted.
 // One the journal records as refused is skipped. One the journal does not mention
@@ -136,7 +139,7 @@ function requireWorktree(d, spec) {
 function loadPlan(d, lane, taskDir, rows = []) {
   const numberOf = (row) => Number(/\.planner\.(\d+)$/.exec(String(row.id ?? row.parsed?.id ?? ''))?.[1])
   const recorded = rows.filter((row) => row.event === 'envelope' && row.role === 'planner')
-  const accepted = new Set(recorded.filter((row) => Array.isArray(row.defects) && row.defects.length === 0 && !row.error && row.parsed?.status === 'done').map(numberOf))
+  const accepted = new Set(recorded.filter(acceptedPlanner).map(numberOf))
   const mentioned = new Set(recorded.map(numberOf))
   const files = d.readdirSync(taskDir).map((name) => ({ name, n: Number(/^planner-(\d+)\.json$/.exec(name)?.[1]) }))
     .filter(({ n }) => Number.isInteger(n) && n > 0).sort((a, b) => b.n - a.n)
@@ -679,7 +682,7 @@ export async function decideFinish({ lane, root, choice, file, deps = {} }) {
 function publishedBuild(rows, last, prRow, tier) {
   const prAt = rows.lastIndexOf(prRow), before = rows.slice(0, prAt), tail = rows.slice(prAt + 1, rows.lastIndexOf(last) + 1)
   const fail = () => { throw new FinishRefusal('finish-rebase-evidence', 'the journal does not prove the published head, base and accepted build') }
-  if (prRow.actor === 'operator') fail()
+  if (prRow.actor === 'operator' || prRow.handFinished === true) fail()
   const accepted = last === prRow && prRow.stage === 'publish' && rows.slice(prAt + 1).some((row) => row.event === 'finish-decision' && row.choice === 'accept')
   const ready = accepted ? before.findLast((row) => row.event === 'finish-ready') : null
   const rebaseAt = before.findLastIndex((row) => row.event === 'stage-end' && row.stage === 'rebase')
@@ -728,7 +731,7 @@ function publishedBuild(rows, last, prRow, tier) {
 // Without a done CI verdict, closeout reads through the last successful repair push, or the body write.
 function publishedBodySeed(rows, last, publication, recordedTier, closeout = false) {
   const history = rows.slice(0, rows.lastIndexOf(last) + 1)
-  const samePr = (row) => row.event === 'pr' && row.actor !== 'operator' && row.pr?.url === publication.pr.url && row.pr.number === publication.pr.number
+  const samePr = (row) => row.event === 'pr' && row.actor !== 'operator' && row.handFinished !== true && row.pr?.url === publication.pr.url && row.pr.number === publication.pr.number
   const original = history.findLastIndex((row) => samePr(row) && row.rebased !== true)
   const stageStart = (row, stage) => row.event === 'stage-start' && row.stage === stage
   const open = new Map(), notes = []
@@ -808,7 +811,7 @@ function publishedBodySeed(rows, last, publication, recordedTier, closeout = fal
 
 export function publishedOpenFindings(rows, recordedTier) {
   const publication = rows.findLast((row) => row.event === 'pr')
-  if (publication?.actor === 'operator' || typeof publication?.pr?.url !== 'string') return []
+  if (publication?.actor === 'operator' || publication?.handFinished === true || typeof publication?.pr?.url !== 'string') return []
   const body = publishedBodySeed(rows, rows.at(-1), publication, recordedTier, true)
   return body?.findings.map(({ finding }) => finding).filter(({ location, summary }) => typeof location === 'string' && typeof summary === 'string') ?? []
 }
@@ -833,13 +836,23 @@ async function republishLane(lane, deps) {
   const publication = rows.findLast((row) => row.event === 'pr')
   if (!isObject(publication?.pr) || typeof publication.pr.url !== 'string' || !Number.isSafeInteger(publication.pr.number)) throw new FinishRefusal('finish-rebase-evidence', `lane ${lane} has no measured pull request identity`)
   requireWorktree(d, spec)
-  const evidence = publishedBuild(rows, last, publication, spec.tier)
-  const plan = planFor(d, lane, taskDir, recordedTier, rows)
+  const origin = publication.handFinished === true ? rows.findLast((row) => row.event === 'pr' && row.handFinished !== true) : publication
+  const handFinished = origin?.actor === 'operator' && origin.pr?.url === publication.pr.url && origin.pr.number === publication.pr.number
+    && (origin === publication || publication.rebased === true)
+  const evidence = handFinished ? { admitHand: true } : publishedBuild(rows, last, publication, spec.tier)
+  let plan
+  if (handFinished) {
+    const { envelope, defects } = validateEnvelope('planner', rows.findLast(acceptedPlanner)?.parsed, { archived: true })
+    plan = defects.length ? { plan_path: null } : envelope.details
+  } else plan = planFor(d, lane, taskDir, recordedTier, rows)
   if (plan.plan_path !== null) {
     const file = resolve(taskDir, plan.plan_path)
     let accessible = false
-    try { accessible = within(taskDir, file) && d.statSync(file).isFile() } catch { /* report a named refusal */ }
-    if (!accessible) throw new FinishRefusal('finish-premise', `lane ${lane}'s accepted plan is not an accessible file in the task directory`)
+    try { accessible = within(taskDir, file) && d.statSync(file).isFile() } catch { /* plan unavailable */ }
+    if (!accessible) {
+      if (!handFinished) throw new FinishRefusal('finish-premise', `lane ${lane}'s accepted plan is not an accessible file in the task directory`)
+      plan = { plan_path: null }
+    }
   }
   const finish = {
     ...finishFor(d, taskDir, rows, { reason: 'published-rebase' }, rows.length, plan, false, rows.length),
@@ -848,8 +861,13 @@ async function republishLane(lane, deps) {
   const checked = await checkRepublish({ cwd: spec.cwd, branch: spec.branch, base: spec.base, pr: publication.pr, ...evidence }, { run: d.run })
   if (checked.status !== 'green') throw new FinishRefusal(checked.reason === 'dirty-worktree' ? 'finish-head-moved'
     : checked.reason === 'invalid-remote-data' ? 'finish-rebase-evidence' : 'finish-rebase-pr', checked.detail ?? checked.reason)
-  const bodySeed = publishedBodySeed(rows, last, publication, recordedTier)
-  finish.republish = { pr: checked.pr, ...evidence, ...(bodySeed ? { bodySeed } : {}) }
+  if (handFinished) {
+    finish.testsRequired = false
+    finish.republish = { pr: checked.pr, handFinished: true, expectedHead: checked.expectedHead }
+  } else {
+    const bodySeed = publishedBodySeed(rows, last, publication, recordedTier)
+    finish.republish = { pr: checked.pr, ...evidence, ...(bodySeed ? { bodySeed } : {}) }
+  }
   const claim = claimStop(d, lane, taskDir, rows.lastIndexOf(last))
   try {
     if (!isDeepStrictEqual(loadLane(d, lane, crewRoot), loaded)) throw new FinishRefusal('finish-running', `lane ${lane} changed while claiming its publication`)

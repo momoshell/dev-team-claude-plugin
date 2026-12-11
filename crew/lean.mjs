@@ -132,8 +132,10 @@ function promptFor({ request, spec, source, charters, body, section }) {
   const boundary = spec.verificationBoundary
   const baseGaps = spec.baseGaps
   const republish = spec.finish?.republish
-  const republishStages = 'This pass rebases and updates the existing PR. The loop runs proof, review and fast checks. ' + (ciGate
-    ? 'It skips the local suite, pushes with a lease and waits for required PR checks. Leave CI repairs uncommitted for the loop to check and push.'
+  const republishStages = 'This pass rebases and updates the existing PR. ' + (republish?.handFinished === true
+    ? 'The loop runs fast checks without proof or review and leaves the PR body alone. '
+    : 'The loop runs proof, review and fast checks. ') + (ciGate
+    ? 'It skips the local suite, pushes with a lease and waits for required PR checks. ' + (republish?.handFinished === true ? 'A CI failure stops the pass.' : 'Leave CI repairs uncommitted for the loop to check and push.')
     : 'It runs the local suite before pushing with a lease.') + ' Do not push, edit the PR or run the gates yourself.'
   const ciStages = spec.shape === 'finish' && !spec.finish?.planning
     ? 'The loop proves the named tests but does not run the suite (`suiteGate: ci`). CI runs it after the operator publishes the PR. Do not run these stages yourself.'

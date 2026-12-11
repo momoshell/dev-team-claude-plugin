@@ -320,6 +320,7 @@ async function launchLane({ d, lane, briefPath, text, fields, paths, issues, che
     ...(project.fastChecksTimeoutMs === undefined ? {} : { fastChecksTimeoutMs: project.fastChecksTimeoutMs }),
     ...(project.environmentSignatures === undefined ? {} : { environmentSignatures: project.environmentSignatures }),
     ...(project.protectedPaths === undefined ? {} : { protectedPaths: project.protectedPaths }),
+    ...(project.laneOverlapStop === undefined ? {} : { laneOverlapStop: project.laneOverlapStop }),
     ...(fields.generated === undefined ? {} : { generated: { paths: fields.generated, ...suiteSpec(fields.regenerate) } }),
     roster,
   }

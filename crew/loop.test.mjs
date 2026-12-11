@@ -1476,7 +1476,16 @@ test('the loop imports only its pinned modules and only the lean bridge imports 
   const dir = fileURLToPath(new URL('.', import.meta.url))
   const source = readFileSync(join(dir, 'loop.mjs'), 'utf8')
   const specifiers = [...source.matchAll(/^(?:import|} from|export [^\n]* from)[^'\n]*'([^']+)'/gm)].map((m) => m[1]).sort()
-  assert.deepEqual(specifiers, ['./agents.mjs', './base-ci.mjs', './checkpoint.mjs', './checks.mjs', './lane-core.mjs', './onboard.mjs', './proof.mjs', './protocols.mjs', 'node:async_hooks', 'node:crypto', 'node:fs/promises', 'node:path', 'node:util'])
+  assert.deepEqual(specifiers, ['./agents.mjs', './base-ci.mjs', './checkpoint.mjs', './checks.mjs', './lane-core.mjs', './lane-overlap.mjs', './onboard.mjs', './proof.mjs', './protocols.mjs', 'node:async_hooks', 'node:crypto', 'node:fs/promises', 'node:path', 'node:util'])
+  for (const [file, expected] of [
+    ['lane-overlap.mjs', ['./lane-core.mjs', './lean-source.mjs', './protocols.mjs', 'node:fs', 'node:path', 'node:util']],
+    ['lean-source.mjs', ['./checks.mjs', './lane-core.mjs', './lean-journal-order.mjs', './protocols.mjs', './run-pid.mjs', 'node:fs', 'node:path']],
+    ['lean-journal-order.mjs', []],
+    ['run-pid.mjs', ['./lean-journal-order.mjs', 'node:child_process', 'node:fs', 'node:path']],
+  ]) {
+    const imports = [...readFileSync(join(dir, file), 'utf8').matchAll(/from ['"]([^'"]+)['"]/g)].map((m) => m[1]).sort()
+    assert.deepEqual(imports, expected, file)
+  }
   const checkpointImports = [...readFileSync(join(dir, 'checkpoint.mjs'), 'utf8').matchAll(/from ['"]([^'"]+)['"]/g)].map((m) => m[1]).sort()
   assert.deepEqual(checkpointImports, ['./lane-core.mjs', 'node:child_process', 'node:crypto', 'node:fs', 'node:path'])
   const baseCi = readFileSync(join(dir, 'base-ci.mjs'), 'utf8')
@@ -1746,16 +1755,14 @@ test('a committed finish-ready return after conflict resolution proves against t
   await committedReadyReturn(true, { commitDuringBuild: true })
 })
 
-test('a published rebase replaces only the journal-leased PR head', async (t) => {
+test('a published rebase replaces only the journal-leased PR head', { timeout: 120_000 }, async (t) => {
   for (const republish of ['hand-ci', 'hand-lane']) await committedReadyReturn(true, { republish })
-  for (const refusal of ['mismatch', 'dirty', 'mergeable', 'closed', 'merged', 'unknown']) {
-    await committedReadyReturn(true, { republish: 'hand-ci', refusal, mock: t.mock })
-  }
+  await committedReadyReturn(true, { republish: 'hand-ci', refusals: ['mismatch', 'dirty', 'mergeable', 'closed', 'merged', 'unknown'], mock: t.mock })
   // unknown: GitHub recomputes mergeability after admission; the detached run must not re-require CONFLICTING.
   for (const republish of ['clean', 'matched', 'stale', 'unknown']) await committedReadyReturn(republish !== 'clean', { republish })
 })
 
-async function committedReadyReturn(conflict, { stop = false, commitDuringBuild = false, republish, refusal, mock } = {}) {
+async function committedReadyReturn(conflict, { stop = false, commitDuringBuild = false, republish, refusals, mock } = {}) {
   const hand = republish?.startsWith('hand-'), ci = republish === 'hand-ci'
   const root = scratchDir('finish-return-'), cwd = join(root, 'checkout'), remote = join(root, 'origin.git')
   const taskDir = join(root, 'dt-lane', 'lane', 'task')
@@ -1766,7 +1773,7 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
   repoGit(root, 'init', '--bare', '-q', remote)
   g('remote', 'add', 'origin', remote)
   writeFileSync(join(cwd, 'lib.mjs'), "export const value = 'old'\n")
-  g('add', '.'); g('commit', '-qm', 'base'); g('push', '-q', 'origin', 'main')
+  g('add', '.'); g('commit', '-qm', 'base')
   const base = g('rev-parse', 'HEAD').trim()
   g('checkout', '-qb', 'lane')
   const named = { file: 'new.test.mjs', title: 'the returned build works' }
@@ -1783,9 +1790,10 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
     g('checkout', '-q', 'main')
     if (conflict) writeFileSync(join(cwd, 'lib.mjs'), "export const value = 'upstream'\n")
     else writeFileSync(join(cwd, 'upstream.txt'), 'disjoint base change\n')
-    g('add', '.'); g('commit', '-qm', 'advance base'); g('push', '-q', 'origin', 'main')
+    g('add', '.'); g('commit', '-qm', 'advance base')
     g('checkout', '-q', 'lane')
   }
+  g('push', '-q', 'origin', 'main', ...(republish ? ['lane'] : []))
   const onto = g('rev-parse', 'refs/remotes/origin/main').trim()
   const planPath = join(taskDir, 'plan.md')
   const planner = { role: 'planner', id: 'lane.planner.1', status: 'done', summary: 'planned', details: {
@@ -1813,15 +1821,15 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
   const ref = 'refs/heads/lane'
   const originalBody = hand ? 'Operator PR description.' : undefined
   const fast = [], commands = [], ciHeads = []
-  let body = originalBody, competing, pushArgs, clock = 0
-  let mergeable = ['mergeable', 'unknown'].includes(refusal) ? refusal.toUpperCase() : 'CONFLICTING'
-  const state = ['closed', 'merged'].includes(refusal) ? refusal.toUpperCase() : pr.state
+  let body = originalBody, competing, pushArgs, clock = 0, refusal
+  let mergeable = 'CONFLICTING'
   const publishRun = async (input) => {
     const { args, command } = input
     commands.push([command, ...(args[0] === '--no-optional-locks' ? args.slice(1) : args)])
     if (command === 'node' && args[0] === '--check') fast.push([g('rev-parse', 'HEAD').trim(), repoGit(remote, 'rev-parse', ref).trim()])
     if (command === 'gh') {
       const json = (record) => ({ ...green(), stdout: JSON.stringify(record) })
+      const state = ['closed', 'merged'].includes(refusal) ? refusal.toUpperCase() : pr.state
       if (ci && args[0] === 'api' && args[1] === 'graphql') {
         const oid = repoGit(remote, 'rev-parse', ref).trim()
         ciHeads.push(oid)
@@ -1852,7 +1860,6 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
   const resolved = { ...surviving, id: 'resolved', summary: 'Resolved last open point during republish' }
   const added = { ...surviving, id: 'added', summary: 'New open point from republish' }
   const oldNotes = 'Historical builder notes', newNotes = 'Notes from resolving the conflict'
-  if (republish) g('push', '-q', 'origin', 'lane')
   if (hand) {
     writeFileSync(join(taskDir, '..', 'crew.json'), JSON.stringify({ members: { builder: { agent: 'pi' } } }))
     history.splice(ci ? 1 : 2, history.length, { event: 'verdict', status: 'stopped', ...STOP })
@@ -1877,19 +1884,26 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
   let launched
   if (republish) {
     const go = () => finishMain(['lane', '--rebase'], { ...launchDeps, crewRoot: root, run: publishRun })
-    if (refusal) {
-      if (refusal === 'dirty') writeFileSync(join(cwd, 'dirty.txt'), 'do not touch\n')
-      const before = treeDigest(root)
-      let stderr = ''
-      const write = mock.method(process.stderr, 'write', (line) => { stderr += line; return true })
-      try { assert.equal(await go(), 1, refusal) } finally { write.mock.restore() }
-      assert.match(stderr, refusal === 'dirty' ? /finish-head-moved: checkout is not clean/ : refusal === 'mismatch'
-        ? /finish-rebase-pr: .*head does not match/ : /finish-rebase-pr: PR is not open and conflicting/)
-      assert.equal(spawned, 0)
-      assert.ok(commands.every(([command, first, second]) => command === 'git'
-        ? ['check-ref-format', 'rev-parse', 'status', 'ls-files'].includes(first) || first === 'remote' && second === 'get-url'
-        : command === 'gh' && first === 'pr' && second === 'view'), JSON.stringify(commands))
-      assert.equal(treeDigest(root), before, `${refusal}: task files, checkout and remote must not change`)
+    if (refusals) {
+      // The digest verifies that each refusal leaves the fixture safe for the next case.
+      const dirty = join(cwd, 'dirty.txt')
+      for (refusal of refusals) {
+        commands.length = 0
+        mergeable = ['mergeable', 'unknown'].includes(refusal) ? refusal.toUpperCase() : 'CONFLICTING'
+        if (refusal === 'dirty') writeFileSync(dirty, 'do not touch\n')
+        const before = treeDigest(root)
+        let stderr = ''
+        const write = mock.method(process.stderr, 'write', (line) => { stderr += line; return true })
+        try { assert.equal(await go(), 1, refusal) } finally { write.mock.restore() }
+        assert.match(stderr, refusal === 'dirty' ? /finish-head-moved: checkout is not clean/ : refusal === 'mismatch'
+          ? /finish-rebase-pr: .*head does not match/ : /finish-rebase-pr: PR is not open and conflicting/)
+        assert.equal(spawned, 0)
+        assert.ok(commands.every(([command, first, second]) => command === 'git'
+          ? ['check-ref-format', 'rev-parse', 'status', 'ls-files'].includes(first) || first === 'remote' && second === 'get-url'
+          : command === 'gh' && first === 'pr' && second === 'view'), JSON.stringify(commands))
+        assert.equal(treeDigest(root), before, `${refusal}: task files, checkout and remote must not change`)
+        if (refusal === 'dirty') unlinkSync(dirty)
+      }
       return
     }
     assert.equal(await go(), 0, republish)

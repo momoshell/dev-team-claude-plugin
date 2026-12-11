@@ -342,7 +342,7 @@ export async function runLean(spec, deps = {}) {
   }
 
   let result
-  try { result = await runLoop(spec, { ...d.loopDeps, runSeat }) } catch (error) {
+  try { result = await runLoop(spec, { log: d.log, ...d.loopDeps, runSeat }) } catch (error) {
     let described
     try { described = { code: error?.code ?? null, message: String(error?.message ?? error) } } catch { described = { code: null, message: 'unprintable error' } }
     result = { ...stopped('runner-threw'), error: described }

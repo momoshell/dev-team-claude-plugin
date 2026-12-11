@@ -32,6 +32,7 @@ const laneRow = (run) => ({
   unreadable_rows_reason: run.journal_error,
   base_ci: run.base_ci,
   ...(run.warning ? { warning: run.warning } : {}),
+  ...(run.merge_orders ? { merge_orders: run.merge_orders } : {}),
 })
 
 export function laneRows(options = {}) {
@@ -55,7 +56,8 @@ export function main(argv = process.argv.slice(2), deps = {}) {
     for (const { link, count } of stops) d.stdout(`ci-base-red: ${count} lane${count === 1 ? '' : 's'} stopped | ${link}\n`)
     for (const run of runs) {
       const row = laneRow(run)
-      d.stdout(`${[row.lane, row.unreadable_rows > 0 ? `${shown(row.status)} (journal has ${row.unreadable_rows} unreadable rows)` : shown(row.status), shown(row.latest_stage), shown(row.reason), shown(row.pr), row.archived ? 'archived' : 'not archived'].join(' | ')}${row.warning ? ` | Warning: ${row.warning}` : ''}\n`)
+      const orders = row.merge_orders?.map((order) => ` | merge order: ${order.join(' -> ')}`).join('') ?? ''
+      d.stdout(`${[row.lane, row.unreadable_rows > 0 ? `${shown(row.status)} (journal has ${row.unreadable_rows} unreadable rows)` : shown(row.status), shown(row.latest_stage), shown(row.reason), shown(row.pr), row.archived ? 'archived' : 'not archived'].join(' | ')}${row.warning ? ` | Warning: ${row.warning}` : ''}${orders}\n`)
     }
   }
   return 0

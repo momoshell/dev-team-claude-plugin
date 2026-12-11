@@ -9,6 +9,8 @@ export const JOURNAL_EVENTS = Object.freeze({
   'finish-decision': true,
   'finish-ready': true,
   'finish-uncommit': false, // The parent records the reset before launch; it is not run evidence.
+  'lane-overlap-decision': false,
+  'lane-overlap-unreadable': false,
   'lead-bound-refund': true,
   'lead-rulings': true,
   'loop-result': true,

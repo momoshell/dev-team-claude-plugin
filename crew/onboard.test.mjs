@@ -52,7 +52,7 @@ test('requireOnboarded distinguishes missing and stale project records', () => {
 
 test('checkOnboarding records a valid builderChecks list in project.json and refuses a string, an empty entry or a multi-line entry without writing', async () => {
   const checks = ['cargo clippy -- -D warnings', 'cargo test -p fence']
-  for (const [field, status] of [[{ builderChecks: checks }, 'green'], [{}, 'green'], [{ builderChecks: 'cargo test' }, 'red'], [{ builderChecks: [''] }, 'red'], [{ builderChecks: ['  '] }, 'red'], [{ builderChecks: ['a\nb'] }, 'red']]) {
+  for (const [field, status] of [[{ builderChecks: checks, laneOverlapStop: true }, 'green'], [{}, 'green'], [{ builderChecks: 'cargo test' }, 'red'], [{ builderChecks: [''] }, 'red'], [{ builderChecks: ['  '] }, 'red'], [{ builderChecks: ['a\nb'] }, 'red']]) {
     const repo = scratchDir('onboard-builder-checks-')
     git(repo, 'init'); writeFileSync(join(repo, 'initial'), 'initial')
     git(repo, 'add', 'initial'); git(repo, 'commit', '-m', 'initial')
@@ -62,6 +62,8 @@ test('checkOnboarding records a valid builderChecks list in project.json and ref
     assert.equal(existsSync(target), status === 'green')
     if (status === 'green') {
       const project = JSON.parse(readFileSync(target, 'utf8'))
+      assert.equal(project.laneOverlapStop, field.laneOverlapStop)
+      assert.equal(requireOnboarded(repo).laneOverlapStop, field.laneOverlapStop)
       assert.equal(Object.hasOwn(project, 'builderChecks'), Object.hasOwn(field, 'builderChecks'))
       assert.deepEqual(project.builderChecks, field.builderChecks)
     }

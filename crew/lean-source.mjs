@@ -497,12 +497,14 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
       role, agent: nonEmpty(member.agent) ? member.agent : null, model: nonEmpty(member.model) ? member.model : null,
       transport: nonEmpty(member.transport) ? member.transport : null,
     }))
+    const mergeOrders = includeStopText ? rows.flatMap((row) => row.event === 'lane-overlap-decision' && row.choice === 'accept' && Array.isArray(row.mergeOrder) ? [row.mergeOrder] : []) : []
     return {
       source: 'lean', adw_id: leanIdentity(found.lane), goal: found.lane, repo_slug: `dt-${found.lane}`, task_slug: found.lane,
       latest_stage, open_stages, status, reason, running, phases, seats, pr, hand_finished, pr_actor,
       // The visualizer also serializes run summaries; only the CLI opts into these fields.
       ...(includeStopText ? { stop_summary: stop?.summary ?? null, stop_question: stop?.question ?? null } : {}),
       ...(includeStopText && rows.some(fastCheckTimedOut) ? { warning: FAST_CHECK_TIMEOUT_WARNING } : {}),
+      ...(mergeOrders.length ? { merge_orders: mergeOrders } : {}),
       ...(ci ? { ci } : {}),
       base_ci, base_ci_repository: nonEmpty(baseCheck?.repository) ? baseCheck.repository : null,
       base_ci_branch: nonEmpty(baseCheck?.base) ? baseCheck.base : null,

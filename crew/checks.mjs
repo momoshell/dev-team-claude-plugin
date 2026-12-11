@@ -470,9 +470,10 @@ export async function predictConflict(spec = {}, deps = {}) {
 // Rebases the lane onto `base` (or a pinned `onto`); a stopped rebase is aborted and the checkout proven restored.
 export async function rebaseBranch(spec = {}, deps = {}) {
   return guarded(async () => {
-    const { cwd, base, onto: pinned, generated, timeoutMs = DEFAULT_TIMEOUT_MS } = spec ?? {}
+    const { cwd, base, onto: pinned, generated, expectedHead, branch, timeoutMs = DEFAULT_TIMEOUT_MS } = spec ?? {}
     deps ??= {}
-    if (typeof cwd !== 'string' || cwd === '' || !validTimeout(timeoutMs) || (pinned !== undefined && (typeof pinned !== 'string' || !HEX_OID.test(pinned)))
+    if (typeof cwd !== 'string' || cwd === '' || !validTimeout(timeoutMs) || (pinned !== undefined && !validOid(pinned))
+      || (expectedHead !== undefined && (!validOid(expectedHead) || typeof branch !== 'string'))
       || (Object.hasOwn(spec ?? {}, 'generated') && !validGenerated(generated))) return unmeasured('invalid-input')
     const git = (args) => runCommand({ cwd, command: 'git', args, timeoutMs }, deps)
     const bad = await refProblem(git, base)
@@ -481,6 +482,7 @@ export async function rebaseBranch(spec = {}, deps = {}) {
     if (before.problem) return notGreen(before.problem, 'rebase-failed')
     if (before.busy.length > 0 || before.status !== '') return red('dirty-worktree', { busy: before.busy, ...before.dirtyPaths })
     if (before.branch === 'HEAD') return unmeasured('invalid-input', { detail: 'a detached HEAD has no lane branch to rebase' })
+    if (expectedHead !== undefined && (before.head !== expectedHead || before.branch !== branch)) return unmeasured('dirty-worktree', { detail: 'checkout moved before rebase' })
     // A bare name can resolve to a tag of the same name, so it is resolved to a branch: the remote-tracking
     // origin/<base> first, because a local base may lag it. The caller fetches before rebasing.
     let onto = pinned
@@ -745,17 +747,18 @@ async function confirmPrBody(gh, target, body) {
 const validOid = (value) => typeof value === 'string' && HEX_OID.test(value)
 const prTarget = (pr, repo) => [String(pr.number), '--repo', `github.com/${repo.join('/')}`]
 
-// Read-only admission check, repeated in the detached run before it can move the checkout.
-export async function checkRepublish({ cwd, branch, base, pr, expectedHead, onto, head = expectedHead, conflicting = true }, deps = {}) {
+// Only hand admission may pin a head from the checkout. Detached runs and pushes must supply the lease.
+export async function checkRepublish({ cwd, branch, base, pr, expectedHead, onto, head = expectedHead, conflicting = true, admitHand = false }, deps = {}) {
   const repo = ciRepo(pr)
-  if (!repo || !validOid(expectedHead) || !validOid(head) || branch === base
+  if (!repo || (admitHand === true ? conflicting !== true || expectedHead !== undefined || head !== undefined || onto !== undefined
+    : !validOid(expectedHead) || !validOid(head)) || branch === base
     || (pr.headRefName !== undefined && pr.headRefName !== branch) || (pr.baseRefName !== undefined && pr.baseRefName !== base)) return unmeasured('invalid-input')
   const git = (args) => runCommand({ cwd, command: 'git', args: ['--no-optional-locks', ...args], timeoutMs: DEFAULT_TIMEOUT_MS }, deps)
   const gh = (args) => runCommand({ cwd, command: 'gh', args, timeoutMs: DEFAULT_TIMEOUT_MS }, deps)
   const bad = await refProblem(git, branch) ?? await refProblem(git, base)
   if (bad) return bad
   const checkout = await readCheckout(git, cwd)
-  if (checkout.problem || checkout.head !== head || checkout.branch !== branch || checkout.status !== '' || checkout.busy.length) {
+  if (checkout.problem || (admitHand !== true && checkout.head !== head) || checkout.branch !== branch || checkout.status !== '' || checkout.busy.length) {
     return unmeasured('dirty-worktree', { detail: 'checkout is not clean on the expected branch and head', ...checkout.dirtyPaths })
   }
   if (onto !== undefined && (!validOid(onto) || (await git(['merge-base', '--is-ancestor', onto, expectedHead])).status !== 'green')) {
@@ -767,11 +770,12 @@ export async function checkRepublish({ cwd, branch, base, pr, expectedHead, onto
     if (remote !== repo.join('/').toLowerCase()) return unmeasured('pr-unmeasured', { detail: 'origin does not name the recorded PR repository' })
   }
   const live = readJson(await gh(['pr', 'view', ...prTarget(pr, repo), '--json', 'number,url,state,mergeable,headRefName,headRefOid,baseRefName,isCrossRepository']))
-  if (!live || live.number !== pr.number || live.url !== pr.url || live.isCrossRepository !== false || live.headRefName !== branch || live.baseRefName !== base || live.headRefOid !== expectedHead) {
+  const lease = admitHand === true ? checkout.head : expectedHead
+  if (!live || live.number !== pr.number || live.url !== pr.url || live.isCrossRepository !== false || live.headRefName !== branch || live.baseRefName !== base || live.headRefOid !== lease) {
     return unmeasured('pr-unmeasured', { detail: 'live PR identity, branch, base or head does not match the publication' })
   }
   if (live.state !== 'OPEN' || (conflicting && live.mergeable !== 'CONFLICTING')) return unmeasured('pr-unmeasured', { detail: conflicting ? 'PR is not open and conflicting' : 'PR is not open' })
-  return { status: 'green', reason: null, pr: { number: live.number, url: live.url, state: live.state, headRefName: branch, baseRefName: base } }
+  return { status: 'green', reason: null, pr: { number: live.number, url: live.url, state: live.state, headRefName: branch, baseRefName: base }, ...(admitHand === true ? { expectedHead: live.headRefOid } : {}) }
 }
 
 // Only this writer can replace a published branch. The server, not a tracking ref, enforces the lease.

@@ -124,7 +124,7 @@ Authors write bare `issue N` pointers in `## Context`, not a `## Referenced issu
 
 Reviewer and tech-lead prompts end with a `## Do-not-flag list`: the reviewed repository's own copy when it has one, otherwise the plugin's `skills/review-procedure/references/do-not-flag.md`, which names the override path.
 
-On judge lanes, review rounds start the reviewer and tech-lead independently on the same checked tree after a green suite (after proof in `ci` mode), including raised lanes and full moved-head rechecks. A lock-file recheck starts both seats after proof and fast checks instead. A proof-only publishing rebase starts neither seat. The tech-lead stage remains `second-review`. The loop waits for both returns before giving the builder both seats' findings and omission notices in one feedback list, or publishing after both pass. A halt from either seat drains and journals its sibling before the loop returns stopped. Ordinary publishing rechecks are free. Build and mechanical lanes and fixed-plan `crew finish --return` passes do not seat the tech-lead. A judge `crew finish --rebase` pass seats both reviewers when review runs and counts those turns against its own budget.
+On judge lanes, review rounds start the reviewer and tech-lead independently on the same checked tree after a green suite (after proof in `ci` mode), including raised lanes and full moved-head rechecks. A lock-file recheck starts both seats after proof and fast checks instead. A proof-only publishing rebase starts neither seat. The tech-lead stage remains `second-review`. The loop waits for both returns before giving the builder both seats' findings and omission notices in one feedback list, or publishing after both pass. A halt from either seat drains and journals its sibling before the loop returns stopped. Ordinary publishing rechecks are free. Build and mechanical lanes and fixed-plan `crew finish --return` passes do not seat the tech-lead. A judge `crew finish --rebase` pass on a crew-finished lane seats both reviewers when review runs and counts those turns against its own budget.
 
 On non-finish build lanes in `lane` mode, once all reviews return a valid `changes-needed` verdict, the loop requests cancellation of a still-running suite. Before another builder turn, it proves the POSIX process group absent and its pipes closed; if cleanup cannot be proven, it keeps the ordinary wait/completion/deadline path. Completed suites, red or green, keep their results, and passing reviews still wait for the suite. A cancelled suite journals `status: 'cancelled'` with elapsed `seconds` and retained output, not green or red. It adds no suite-repair finding and cannot supply the PR's suite citation; publication still needs a later green suite. The cost is potentially learning of a red-suite failure one round later. This cancellation rule does not apply to judge, mechanical, finish, proof or setup runs. See the dated issue-2459 amendment in [ADR-054 §2](../docs/adr/adr-054-each-tier-runs-its-own-loop.md).
 
@@ -224,18 +224,21 @@ After a terminal CI stop, fix the branch by hand. Then use
 `crew closeout <lane>` once merged or `crew closeout <lane> --discard` once closed.
 
 If a **done** lane's recorded PR is still open and now conflicts with its base,
-run `crew finish <lane> --rebase`. The checkout must be clean on the head the
-journal recorded for that PR. The pass fetches the base and gives the builder up
-to three conflict turns with the lane's brief and plan (just the brief on a
-mechanical lane). A builder-resolved conflict gets fresh proof and full review;
-a clean rebase uses the publishing recheck scope. The push uses a lease on the
-recorded head, so it cannot replace a newer remote commit. The pass updates the
-same PR's body, carrying forward still-open should-fixes and the last builder
-notes from the journal. Reviews can add, update or close their own points, and
-new builder notes are appended. The pass runs the local suite in lane mode. In
-CI mode it runs fast checks and waits for required PR checks, updating the body
-after each push and again when the checks pass. `--rebase` does not resume a
+run `crew finish <lane> --rebase`. The checkout must be clean on the lane
+branch. The push uses a lease on the admitted PR head, so it cannot replace a
+newer remote commit. The conflict builder gets the lane's brief and its plan
+if available. The pass runs fast checks and the local suite in lane mode, or
+fast checks and the required PR checks in CI mode. `--rebase` does not resume a
 stopped lane.
+
+For a crew-finished lane, admission uses the head recorded in the journal. A
+builder-resolved conflict gets fresh proof and full review; a clean rebase uses
+the publishing recheck scope. The loop updates the PR body with open review
+points and builder notes, and updates it again when required CI checks pass.
+
+For a lane closed with `crew record-pr`, admission pins the live PR head only
+if it matches the local tip. The loop skips proof and review and leaves the PR
+body alone. A CI failure stops the pass for the operator.
 
 ### Lane suite settings
 

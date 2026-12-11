@@ -157,11 +157,13 @@ For an escalation, `crew finish <lane>` also prints the recorded summary and
 full question.
 
 Use `crew finish <lane> --rebase` only when a done lane's recorded PR is open
-and GitHub reports it as conflicting. The checkout must still be clean at the
-journal's published head. The conflict builder gets the original brief and
-plan. The loop checks the result, pushes with a lease on the recorded head and
-updates the same PR's body. A CI-gated lane waits for required PR checks rather
-than running the suite locally.
+and GitHub reports it as conflicting. The lane checkout must be clean. A
+crew-finished lane must match the journal's published head; a lane closed with
+`crew record-pr` must match the live PR head. The loop pushes with a lease on
+that head. The conflict builder gets the original brief and any accepted plan.
+The loop runs fast checks and runs the suite locally or waits for required PR
+checks, according to the lane's gate. For a hand-finished lane it skips proof
+and review, leaves the PR body alone, and stops if CI fails.
 
 `crew finish <lane> --return <file>` resumes a pre-build planning stop or starts
 a finish pass on a finishable post-build stop, including an escalation or a

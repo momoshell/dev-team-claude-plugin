@@ -99,8 +99,9 @@ export function journalState(rows) {
   const terminal = rows[terminalIndex]
   let status = 'unknown', reason = null, running = false
   if (!last) return { last, status, reason, running, stop: null }
+  // A recorded PR supersedes finish-ready, including during subsequent rebases of that PR.
   if (terminal?.event === 'finish-ready' && !(last.event === VERDICT_EVENT && last.status === 'stopped' && lastIndex > terminalIndex)
-    && !(last.event === 'pr' && isObject(last.pr) && last.actor === 'operator' && lastIndex > terminalIndex)
+    && !rows.some((row, index) => index > terminalIndex && row.event === 'pr' && isObject(row.pr) && row.actor === 'operator')
     && !rows.some((row, index) => index > terminalIndex && row.launchedAt > terminalIndex && supersededReturn(rows, row, index))) {
     status = 'ready-for-operator'
   } else if (terminal?.choice === 'abandon') {
@@ -463,8 +464,8 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
     const published = rows.findLast((row) => row.event === 'pr' && isObject(row.pr)
       && (row.awaitingCi === true || (row === last && status === 'done')))
     const pr = published?.pr ?? null
-    const hand_finished = published?.actor === 'operator'
-    const pr_actor = !published ? null : hand_finished ? 'operator' : 'loop'
+    const hand_finished = published?.actor === 'operator' || published?.handFinished === true
+    const pr_actor = !published ? null : published.actor === 'operator' ? 'operator' : 'loop'
     let ended_at = null, duration_ms = null
     if (!running && !runDied && lastAt !== null) ended_at = lastAt
     if (started_at !== null && ended_at !== null) duration_ms = Date.parse(ended_at) - Date.parse(started_at)

@@ -159,7 +159,8 @@ export async function runSuite({ cwd, command, args = [], timeoutMs = DEFAULT_TI
       if (timedOut || overflow || spawnError || closed) void stop(true)
     }
     const cancel = () => {
-      if (!closed && child.exitCode === null && child.signalCode === null) void stop(true, true)
+      // The leader can exit while a compiler descendant still holds the pipes.
+      if (!closed && ((child.exitCode === null && child.signalCode === null) || groupState(probe, pgid) === 'live')) void stop(true, true)
     }
     const append = (chunk, target) => {
       if (overflow) return

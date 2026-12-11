@@ -1545,11 +1545,14 @@ export async function runLoop(spec, deps = {}) {
         proofLines = [PROOF_UNMEASURED]
         if (!recheck && !predictionRetry) {
           if (!ciRepairPending && reserveSpent && rounds.reviewer >= (seats.reviewer.rounds ?? DEFAULT_ROUNDS)) return stop('round-bound', { role: 'reviewer', reason: 'round-bound', findings: priorFindings, feedback })
-          const cleanup = await discardBaseProof()
-          if (cleanup) return stop(cleanup.reason, cleanup)
+          // Initial proof uses HEAD (the builder's starting commit), except on published CI repairs.
+          const proofBase = published ? rebased.onto : buildBase
+          if (preparedBase && (preparedBase.base !== proofBase || preparedBase.filtered)) {
+            const cleanup = await discardBaseProof()
+            if (cleanup) return stop(cleanup.reason, cleanup)
+          }
           const built = await stage(ciRepairPending ? 'ci-repair' : repairing ? 'suite-repair' : 'build', () => seatTurn('builder', feedback, {
-            // Initial proof uses HEAD (the builder's starting commit), except on published CI repairs.
-            proofBase: published ? rebased.onto : buildBase,
+            proofBase,
             singleTurn: ciRepairPending || repairing && (isFinish || tier === 'mechanical'), free: ciRepairPending, ciRepair: ciRepairPending,
           }))
           ciRepairPending = false
@@ -1562,10 +1565,6 @@ export async function runLoop(spec, deps = {}) {
           builderSummary = oneLine(built.envelope.details.summary) || oneLine(built.envelope.summary)
           // Every return names its own tests; an earlier turn's names never stand in for this build.
           namedTests = Array.isArray(built.envelope.details.tests) ? built.envelope.details.tests : []
-          if (!namedTests.length) {
-            const cleanup = await discardBaseProof()
-            if (cleanup) return stop(cleanup.reason, cleanup)
-          }
           lastProved.clear()
           builderReport = { tests: namedTests, notes: built.envelope.details.notes ?? null }
           const worktree = await checkBuildPaths('build-paths', feedback)
@@ -1630,6 +1629,10 @@ export async function runLoop(spec, deps = {}) {
         const recheckReview = rebaseOnly ? recheckScope : null
         recheckScope = null
         recheck = false
+        if (!namedTests.length && preparedBase) {
+          const cleanup = await discardBaseProof()
+          if (cleanup) return stop(cleanup.reason, cleanup)
+        }
         if (!namedTests.length && !isFinish && !testsRequired) proofLines = [tier === 'mechanical' ? '- proof: none, mechanical lane, not reviewed' : '- proof: none, no criterion is machine-checked']
         if (!lockOnly && namedTests.length) {
           const { result: proof, stopAfterRerun, baseFailure } = await proofRun(published ? rebased.onto : candidate ? currentBase : 'HEAD', currentBase)

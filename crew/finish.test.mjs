@@ -53,8 +53,9 @@ const run = (f, extra = {}) => {
 }
 const refusal = (f) => { try { run(f).go() } catch (e) { return e } return null }
 const cleanup = (f) => rmSync(f.base, { recursive: true, force: true })
+const rowsOf = (journalPath) => readFileSync(journalPath, 'utf8').trim().split('\n').map(JSON.parse)
 const deathStop = (f) => {
-  const row = readFileSync(join(f.taskDir, 'journal.jsonl'), 'utf8').trim().split('\n').map(JSON.parse).find((row) => row.event === 'verdict' && row.status === 'stopped' && row.reason === 'run-died')
+  const row = rowsOf(join(f.taskDir, 'journal.jsonl')).find((row) => row.event === 'verdict' && row.status === 'stopped' && row.reason === 'run-died')
   assert.equal(row.observation.pid, 123)
   return { reason: row.reason, observation: row.observation }
 }
@@ -631,7 +632,7 @@ test('a return decision recorded after its child ends belongs to the original st
         assert.equal(spawned, 1)
         assert.equal(JSON.parse(readFileSync(join(f.taskDir, 'finish.json'), 'utf8')).finish.stop.reason, 'seat-escalated')
       }
-      const decisions = readFileSync(journal, 'utf8').trim().split('\n').map(JSON.parse)
+      const decisions = rowsOf(journal)
         .filter((row) => row.event === 'finish-decision' && row.choice === 'return')
       assert.equal(decisions.length, notes.length)
       assert.equal(new Set(decisions.map((row) => row.notesFile)).size, decisions.length)
@@ -681,9 +682,8 @@ function ready(extra = [], { before = [], legacy = false, spec = {} } = {}) {
     platform: 'linux', spawnDetached: (file, args, opts) => { spawned.push({ file, args, opts }); return 4242 }, log: () => {},
     run: async () => ({ status: 'green', code: 0, reason: null, signal: null, timedOut: false, stdout: `${'b'.repeat(40)}\n`, stderr: '' }),
   }
-  const rowsOf = () => readFileSync(join(f.taskDir, 'journal.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l))
   const decide = (choice, file) => decideFinish({ lane: 'lane9', root: f.root, choice, file, deps })
-  return { f, published, spawned, rowsOf, decide, deps }
+  return { f, published, spawned, rowsOf: () => rowsOf(join(f.taskDir, 'journal.jsonl')), decide, deps }
 }
 const reasonOf = async (promise) => { try { await promise } catch (e) { return e.reason } return null }
 
@@ -1189,7 +1189,7 @@ test('a committed, unpublished build at HEAD on the lane branch is uncommitted a
       assert.equal(reason, mode === 'success' ? null : 'finish-committed')
       assert.equal(spawned.length, mode === 'success' ? 1 : 0)
       assert.equal(calls.filter((args) => args[0] === 'reset').length, mode === 'success' ? 1 : 0)
-      const rows = readFileSync(join(f.taskDir, 'journal.jsonl'), 'utf8').trim().split('\n').map(JSON.parse)
+      const rows = rowsOf(join(f.taskDir, 'journal.jsonl'))
       assert.equal(rows.filter((row) => row.event === 'finish-uncommit').length, mode === 'success' ? 1 : 0)
     } finally { cleanup(f) }
   }
@@ -1275,7 +1275,6 @@ test('an overlap under a directory can be chained at capacity and accepted on th
   }
   const spec = optIn(f)
   const journal = ({ taskDir }) => join(taskDir, 'journal.jsonl')
-  const rowsOf = (lane) => readFileSync(journal(lane), 'utf8').trim().split('\n').map(JSON.parse)
   const peerTask = join(f.root, 'dt-peer', 'peer', 'task')
   mkdirSync(peerTask, { recursive: true })
   const families = ['plan', 'diff', 'pr']
@@ -1354,7 +1353,7 @@ test('an overlap under a directory can be chained at capacity and accepted on th
   assert.deepEqual(await send(f, 'chain'), { lane: 'lane9', choice: 'chain' })
   assert.equal(admissions, 0)
   assert.equal(logs.filter((line) => line.includes('stays stopped')).length, 2)
-  assert.deepEqual(rowsOf(f), [...planRows, stop, chain])
+  assert.deepEqual(rowsOf(journal(f)), [...planRows, stop, chain])
   assert.equal(existsSync(join(f.taskDir, 'finish.json')), false)
 
   const chained = readFileSync(journal(f), 'utf8')
@@ -1372,7 +1371,7 @@ test('an overlap under a directory can be chained at capacity and accepted on th
 
   for (const ids of ['lane:! pr:42 lane:lane9', 'lane:peer lane:lane9', 'lane:peer lane:peer lane:lane9', 'lane:peer pr:99 lane:lane9']) {
     await assert.rejects(send(f, `merge-order: ${ids}`), { reason: 'finish-unreadable' })
-    assert.deepEqual(rowsOf(f), [...planRows, stop, chain])
+    assert.deepEqual(rowsOf(journal(f)), [...planRows, stop, chain])
   }
   assert.deepEqual(spawned, [])
   for (const [seed, notes, decisionRows, guidance] of [
@@ -1384,16 +1383,16 @@ test('an overlap under a directory can be chained at capacity and accepted on th
     const lane = seed ? fixture({ rows: [...planRows, stop, ...seed] }) : f
     if (seed) { t.after(() => cleanup(lane)); optIn(lane) }
     if (seed?.includes(accept) && notes === order) {
-      const before = rowsOf(lane), launchCount = spawned.length
+      const before = rowsOf(journal(lane)), launchCount = spawned.length
       for (const conflict of ['chain', `merge-order: ${[...mergeOrder].reverse().join(' ')}`]) {
         await assert.rejects(send(lane, conflict), { reason: 'finish-decided' })
-        assert.deepEqual(rowsOf(lane), before)
+        assert.deepEqual(rowsOf(journal(lane)), before)
         assert.equal(spawned.length, launchCount)
       }
     }
     const launchCount = spawned.length
     const result = await send(lane, notes, seed ? notesFile : '-')
-    const rows = rowsOf(lane), { finish } = JSON.parse(readFileSync(result.specPath, 'utf8'))
+    const rows = rowsOf(journal(lane)), { finish } = JSON.parse(readFileSync(result.specPath, 'utf8'))
     assert.equal(spawned.length, launchCount + 1)
     assert.deepEqual(rows.slice(0, -1), [...planRows, stop, ...decisionRows])
     assert.deepEqual([rows.at(-1).event, rows.at(-1).choice, rows.at(-1).launchedAt], ['finish-decision', 'return', rows.length - 1])
@@ -1401,7 +1400,7 @@ test('an overlap under a directory can be chained at capacity and accepted on th
     assert.equal(finish.guidance, guidance)
     await assert.rejects(send(lane, notes), { reason: 'finish-running' })
     assert.equal(spawned.length, launchCount + 1)
-    assert.deepEqual(rowsOf(lane), rows)
+    assert.deepEqual(rowsOf(journal(lane)), rows)
   }
 })
 

@@ -124,7 +124,7 @@ Authors write bare `issue N` pointers in `## Context`, not a `## Referenced issu
 
 Reviewer and tech-lead prompts end with a `## Do-not-flag list`: the reviewed repository's own copy when it has one, otherwise the plugin's `skills/review-procedure/references/do-not-flag.md`, which names the override path.
 
-A done reviewer or tech-lead return includes `quality`, even when empty. It holds up to three report-only items under the [reviewer charter](agents/reviewer.md). Items do not affect findings, verdicts or builder feedback. The PR body shows each role's latest list in `## Quality` after `## Open points` if present. Empty lists add no section. A fresh review replaces its role's list; an unchanged-tree pass reuses it. A finish-ready body's quality list comes only from the finish review. A mechanical lane has no quality list.
+A done reviewer or tech-lead return includes `quality`, even when empty. It holds up to three report-only items under the [reviewer charter](agents/reviewer.md). Items do not affect findings, verdicts or builder feedback. The PR body shows distinct items from all review rounds in `## Quality`, after `## Open points` if present. For the same class and location, the latest item and reporting role win. Reuse items show both locations. The body has no cap of its own and omits the section if no review reported an item. An empty list or reused pass does not erase earlier items. A finish-ready body includes only quality reported in that finish pass. A mechanical lane has no quality list.
 
 On judge lanes, review rounds start the reviewer and tech-lead independently on the same checked tree after a green suite (after proof in `ci` mode), including raised lanes and full moved-head rechecks. A lock-file recheck starts both seats after proof and fast checks instead. A proof-only publishing rebase starts neither seat. The tech-lead stage remains `second-review`. The loop waits for both returns before giving the builder both seats' findings and omission notices in one feedback list, or publishing after both pass. A halt from either seat drains and journals its sibling before the loop returns stopped. Ordinary publishing rechecks are free. Build and mechanical lanes and fixed-plan `crew finish --return` passes do not seat the tech-lead. A judge `crew finish --rebase` pass on a crew-finished lane seats both reviewers when review runs and counts those turns against its own budget.
 
@@ -214,9 +214,11 @@ runs above it counts as missing evidence. A failed base run with all of the same
 For a repairable red, the builder gets check names and links, failing tests and
 files when extracted, and bounded logs. The loop repeats fast checks, proof and
 the tier's reviews (reusing passes on the same tree), then pushes a new commit
-without rebasing. An ordinary CI repair does not edit the PR body. The builder's
-CI repair turn is free, as is any fresh review on an ordinary CI repair. A fresh
-review on republish counts against that pass's three-round review budget.
+without rebasing. After pushing a reviewed repair, the loop updates and confirms
+`## Open points` and `## Quality` in the same PR body before waiting again.
+A reviewless mechanical repair leaves the body alone. The builder's CI repair
+turn is free, as is any fresh review on an ordinary CI repair. A fresh review
+on republish counts against that pass's three-round review budget.
 A non-done repair return stops the lane. There are
 at most two CI repair turns; a third repairable red stops `ci-red`. `check: ci`
 rows separate waits, reruns and base comparisons. `crew steps` counts only waits
@@ -236,8 +238,8 @@ stopped lane.
 For a crew-finished lane, admission uses the head recorded in the journal. A
 builder-resolved conflict gets fresh proof and full review; a clean rebase uses
 the publishing recheck scope. The loop updates the PR body with open review
-points, the latest quality list from each role and builder notes. It updates the
-body again when required CI checks pass.
+points, quality items carried from earlier reviews and updated by this pass,
+and builder notes. It updates the body again when required CI checks pass.
 
 For a lane closed with `crew record-pr`, admission pins the live PR head only
 if it matches the local tip. The loop skips proof and review and leaves the PR
@@ -269,7 +271,7 @@ Optional `fastChecks` in `.crew/project.json` lists nonblank, NUL-free commands 
 
 After a builder turn passes the worktree path and symlink check, and after the first-round base refresh, the loop runs the commands in order before proof, even on lanes that require no proof tests. It splits each command on whitespace without a shell and runs it in the lane worktree without the suite lock. The default deadline is 120 seconds per attempt. Set `fastChecksTimeoutMs` to a safe integer from 1 to `2**31-1` to override it in milliseconds. Publishing-only checks skip fast checks except on lock-file rechecks, which run them after proof. A lock-file recheck runs fast checks on the clean, committed rebased head, so a command that scopes itself to the change must run everything on a clean tree. Unchanged-tree proof re-runs do not repeat fast checks.
 
-Each attempt writes a `check` journal row with `check: 'fast-check'`, the configured `command`, input `tree` (null if unmeasured), `result.status`, `result.reason` and elapsed `seconds`. After a builder turn, if all commands are green, the loop continues to proof. The first nonzero exit returns to the builder with one must-fix item naming the command and carrying bounded output, under the same round rules as a red proof. No remaining command, proof, review or suite runs on that tree. The first timeout gets one immediate retry with the same deadline. The retry row records `retry: true`. A second timeout or other unmeasured result skips any remaining commands and continues to proof without a must-fix item. The loop reuses an exhausted timeout for the same command and measured input tree without writing another check row. A changed or unknown tree requires a new attempt. Verification in the PR body or finish report lists `Fast check: unmeasured (timeout), <command>` only if the latest result for that command was a timeout. `crew lanes` and the `crew show` lane overview warn if any fast-check attempt timed out, even after a later pass. Ordinary CI repair pushes do not edit the PR body. Fast checks do not replace the lane suite or required CI checks. See [ADR-054 §1](../docs/adr/adr-054-each-tier-runs-its-own-loop.md#1-the-rule) for the measurements behind the stage.
+Each attempt writes a `check` journal row with `check: 'fast-check'`, the configured `command`, input `tree` (null if unmeasured), `result.status`, `result.reason` and elapsed `seconds`. After a builder turn, if all commands are green, the loop continues to proof. The first nonzero exit returns to the builder with one must-fix item naming the command and carrying bounded output, under the same round rules as a red proof. No remaining command, proof, review or suite runs on that tree. The first timeout gets one immediate retry with the same deadline. The retry row records `retry: true`. A second timeout or other unmeasured result continues to the next command without a must-fix item. On republish, an unmeasured result stops the pass. The loop reuses an exhausted timeout for the same command and measured input tree without writing another check row. A changed or unknown tree requires a new attempt. Verification in the PR body or finish report lists each unmeasured fast check with its latest reason and names any configured command that did not run. A later green result clears the warning in Verification. `crew lanes` and the `crew show` lane overview warn if any fast-check attempt timed out, even after a later pass. Fast checks do not replace the lane suite or required CI checks. See [ADR-054 §1](../docs/adr/adr-054-each-tier-runs-its-own-loop.md#1-the-rule) for the measurements behind the stage.
 
 `DEFAULT_ROUNDS` in `crew/loop.mjs` bounds seat rounds. When the reviewer's last round returns `changes-needed` or a red suite, `reservePending` and `reserveSpent` grant a reserve re-review after repair; once spent, the loop stops at `round-bound` before another builder turn. `MAX_ENVELOPE_REPAIRS` in `crew/loop.mjs` permits one envelope repair turn.
 

@@ -990,33 +990,43 @@ const timeoutRun = () => ({ ...green(), status: 'unmeasured', code: null, reason
 
 test('a fast-check timeout retries once before proof and warns in lanes and show', async () => {
   const configuredCommand = 'verify quick', first = 'a'.repeat(40), second = 'b'.repeat(40)
+  const later = [['cleanup', 'cleanup-unproven'], ['spawn', 'spawn-error'], ['throw', 'runner-threw'], ['last', null]]
   const root = scratchDir('loop-fast-check-'), laneDir = join(root, 'dt-lane', 'lane'), taskDir = join(laneDir, 'task')
   mkdirSync(taskDir, { recursive: true })
   writeFileSync(join(laneDir, 'crew.json'), JSON.stringify({ members: { planner: { agent: 'pi' } } }))
   for (const mode of ['recovered', 'unchanged', 'changed']) {
     const recovered = mode === 'recovered', changed = mode === 'changed', timeoutMs = 1
-    const f = fakes({ review: recovered ? 0 : 1, spec: { fastChecks: [configuredCommand], fastChecksTimeoutMs: timeoutMs } })
+    const f = fakes({ review: recovered ? 0 : 1, spec: { fastChecks: [configuredCommand, ...later.map(([command]) => command)], fastChecksTimeoutMs: timeoutMs } })
     const inputs = [], run = f.deps.run
     // In the recovery case the first attempt itself changes the tree.
     f.deps.measureWorktreeTree = () => (recovered && inputs.length > 0) || (changed && builderTurns(f).length > 1) ? second : first
     f.deps.run = (input) => {
-      if (input.command !== 'verify') return run(input)
-      return inputs.push(input) <= (recovered ? 1 : 2) ? timeoutRun() : green()
+      if (input.command === 'verify') return inputs.push(input) <= (recovered ? 1 : 2) ? timeoutRun() : green()
+      const next = later.find(([command]) => command === input.command)
+      if (!next) return run(input)
+      const [, reason] = next
+      if (reason === 'runner-threw') throw new Error('fast-check runner failed')
+      return reason ? { ...green(), status: 'unmeasured', reason } : green()
     }
     assert.equal((await f.go()).status, 'done', mode)
     assert.equal(builderTurns(f).length, recovered ? 1 : 2, mode)
     const attempts = f.rows.filter((row) => row.event === 'check' && row.check === 'fast-check')
-    assert.deepEqual(attempts.map(({ command, tree, result, retry }) => [command, tree, result.status, result.reason, retry]), [
+    assert.deepEqual(attempts.filter(({ command }) => command === configuredCommand).map(({ command, tree, result, retry }) => [command, tree, result.status, result.reason, retry]), [
       [configuredCommand, first, 'unmeasured', 'timeout', undefined],
       [configuredCommand, recovered ? second : first, recovered ? 'green' : 'unmeasured', recovered ? null : 'timeout', true],
       ...(changed ? [[configuredCommand, second, 'green', null, undefined]] : []),
     ], mode)
     const proof = f.rows.findIndex((row) => row.event === 'stage-start' && row.stage === 'proof')
     assert.ok(proof > 0, mode)
-    assert.deepEqual(f.rows.slice(0, proof).filter((row) => attempts.includes(row)), attempts.slice(0, 2), mode)
+    assert.deepEqual(f.rows.slice(0, proof).filter((row) => attempts.includes(row)).map(({ command, result }) => [command, result.reason]), [
+      [configuredCommand, 'timeout'], [configuredCommand, recovered ? null : 'timeout'], ...later,
+    ], mode)
     assert.deepEqual(inputs, Array(changed ? 3 : 2).fill({ cwd: f.spec.cwd, command: 'verify', args: ['quick'], lane: f.spec.id, timeoutMs }), mode)
     const verification = f.seen.publish.body.split('## Verification\n')[1].split('\n## ')[0]
-    assert.deepEqual(verification.split('\n').filter((line) => line.includes(configuredCommand)), mode === 'unchanged' ? [`- Fast check: unmeasured (timeout), ${configuredCommand}`] : [])
+    assert.deepEqual(verification.split('\n').filter((line) => line.startsWith('- Fast check:')), [
+      ...(mode === 'unchanged' ? [`- Fast check: unmeasured (timeout), ${configuredCommand}`] : []),
+      ...later.filter(([, reason]) => reason).map(([command, reason]) => `- Fast check: unmeasured (${reason}), ${command}`),
+    ], mode)
 
     writeFileSync(join(taskDir, 'lean.json'), JSON.stringify(f.spec))
     writeFileSync(join(taskDir, 'journal.jsonl'), f.rows.map((row) => JSON.stringify(row)).join('\n') + '\n')
@@ -3363,13 +3373,26 @@ test('the PR body states proof and suite honestly when no test is named, the lan
     const noProof = mode === 'none' || ciGate
     const head = 'a'.repeat(40), successor = 'b'.repeat(40), repairTree = 'f'.repeat(40)
     const pr = { ...PR, url: `https://github.com/o/r/pull/${PR.number}` }
-    let remoteHead = head, localHead = head, dirty = false, staged = false, clock = 0, successorReads = 0, polls = 0
+    const closed = { ...finding, severity: 'should-fix', summary: 'Close this point' }
+    const surviving = { ...closed, id: 'keep', location: 'lib.mjs:2', summary: 'Keep this point' }
+    const added = { ...closed, id: 'new', location: 'lib.mjs:3', summary: 'Add this point' }
+    const reuse = { id: 'Q1', class: 'reuse', location: 'lib.mjs:12', summary: 'Repeats the guard', better: 'Call checkInput', existing: 'guard.mjs:3-8' }
+    const updated = { ...reuse, id: 'Q4', summary: 'Repeats the new guard', existing: 'guard.mjs:20' }
+    const shape = { id: 'Q2', class: 'shape', location: reuse.location, summary: 'Mixes input and output', better: 'Extract readInput' }
+    let remoteHead = head, localHead = head, dirty = false, staged = false, clock = 0, successorReads = 0, polls = 0, editedBody
     const options = { spec: ciGate ? { suiteGate: 'ci', ciTimeoutMs: mode === 'ci' ? 90_000 : repair ? 60_000 : 1_000 } : finish ? finishSpec() : mechanical ? { tier: 'mechanical' } : {}, edit: (v, request) => {
       if (v.role === 'planner' && noProof) v.details.tests = []
       if (v.role === 'builder') {
         if (mechanical) v.details.subject = 'fix: mechanical'
         if (noProof || ['mechanical', 'unmeasured', 'repair'].includes(mode)) v.details.tests = []
         if (request.feedback.some(({ id }) => id === 'ci-repair')) dirty = true
+      }
+      if (mode === 'ci-repair' && v.role === 'reviewer') {
+        v.details.findings = dirty ? [added] : [closed, surviving]
+        v.details.closed = v.details.closed.filter(({ id }) => id === closed.id)
+        v.details.quality = dirty
+          ? [updated, { ...shape, id: 'Q5', location: 'lib.mjs:40' }, { ...shape, id: 'Q6', location: 'lib.mjs:50' }]
+          : [reuse, shape, { ...shape, id: 'Q3', location: 'lib.mjs:30' }]
       }
       return v
     } }
@@ -3444,6 +3467,8 @@ test('the PR body states proof and suite honestly when no test is named, the lan
           const noise = `${failed.name}\t${siblingFailure ? stopStep : passingStep}\t2026-11-28T00:00:01Z not ok 2 - passing step noise`
           return { ...green(), stdout: mixedSteps || siblingFailure ? `${failure}\n${noise}` : failure }
         }
+        if (args[0] === 'pr' && args[1] === 'edit') { editedBody = args.at(-1); return green() }
+        if (args[0] === 'pr' && args[1] === 'view' && args.at(-1) === 'body') return json({ body: editedBody })
         if (args[1] === 'view') return json({ headRefOid: remoteHead, baseRefName: pr.baseRefName, state: pr.state })
         if (args[0] === 'api' && args[1] === 'graphql') {
           // The PR API can lag behind ls-remote, then report a merged PR once checks pass.
@@ -3511,8 +3536,22 @@ test('the PR body states proof and suite honestly when no test is named, the lan
       if (repair || wrongHead) {
         assert.deepEqual(gitArgs.filter(([verb]) => verb === 'push'), repair ? [['push', 'origin', `${successor}:refs/heads/lane`]] : [])
         assert.ok(!gitArgs.some(([verb]) => verb === 'rebase' || verb === 'fetch'))
-        assert.ok(!ghArgs.some(([verb, sub]) => verb === 'pr' && sub === 'edit'))
+        assert.deepEqual(ghArgs.filter(([verb, sub]) => verb === 'pr' && sub === 'edit'), repair
+          ? [['pr', 'edit', String(pr.number), '--repo', 'github.com/o/r', '--body', editedBody]] : [])
+        assert.deepEqual(ghArgs.filter(([verb, sub, ...args]) => verb === 'pr' && sub === 'view' && args.at(-1) === 'body'), repair
+          ? [['pr', 'view', String(pr.number), '--repo', 'github.com/o/r', '--json', 'body']] : [])
+        const publicationChecks = f.rows.filter(({ event, check, action }) => event === 'check' && (['push', 'pr-body'].includes(check) || check === 'ci' && action === 'wait'))
+        assert.deepEqual(publicationChecks.map(({ check }) => check), repair ? ['ci', 'push', 'pr-body', 'ci'] : ['ci'])
+        if (repair) assert.equal(publicationChecks[2].result.status, 'green')
         assert.deepEqual(f.calls.slice(f.calls.indexOf('publish') + 1).filter((call) => ['rebase', 'fetch', 'publish'].includes(call)), [])
+      }
+      if (mode === 'ci-repair') {
+        const section = (text, heading) => text.split(`## ${heading}\n`)[1]?.split('\n\n')[0].split('\n').sort()
+        assert.deepEqual(section(body, 'Open points'), [closed, surviving].map(({ summary, location }) => `- ${summary} (${location})`).sort())
+        assert.deepEqual(section(editedBody, 'Open points'), [surviving, added].map(({ summary, location }) => `- ${summary} (${location})`).sort())
+        const shapeLines = (locations) => locations.map((location) => `- reviewer (shape): lib.mjs:${location}: Mixes input and output Better: Extract readInput`)
+        assert.deepEqual(section(body, 'Quality'), ['- reviewer (reuse): lib.mjs:12: Repeats the guard Better: Call checkInput Existing: guard.mjs:3-8', ...shapeLines([12, 30])].sort())
+        assert.deepEqual(section(editedBody, 'Quality'), ['- reviewer (reuse): lib.mjs:12: Repeats the new guard Better: Call checkInput Existing: guard.mjs:20', ...shapeLines([12, 30, 40, 50])].sort())
       }
       if (cancelled) {
         assert.deepEqual(ghArgs.filter(([, endpoint]) => endpoint === jobRead[1]), [jobRead])

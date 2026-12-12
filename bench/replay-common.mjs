@@ -1,18 +1,17 @@
-// Shared helpers for the seat replays (replay-builder.mjs, replay-planner.mjs).
-// Import-safe: no CLI, no model client and no crew module is loaded here.
+// Shared helpers for the seat replays.
+// Import-safe: no CLI or model client is loaded; crew/protocols.mjs has no imports.
 import { spawnSync } from 'node:child_process'
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { EXTENSIONS as ARMS } from '../crew/protocols.mjs'
 
 const BENCH_DIR = dirname(fileURLToPath(import.meta.url))
 export const CHECKOUT = resolve(BENCH_DIR, '..')
 export const CORPUS_DIR = join(BENCH_DIR, 'corpus')
 
-// The closed arm vocabulary: crew/protocols.mjs EXTENSIONS. Kept as a list so a
-// prototype name such as "constructor" is never mistaken for an arm.
-export const ARMS = Object.freeze(['readgate', 'skeletonread', 'subagent', 'fff'])
+export { ARMS }
 
 // Pre-parity planner returns lack the scope keys the arms read; give every arm the files the lane's merged PR touched.
 export const SCOPE_BACKFILL = Object.freeze({
@@ -240,6 +239,21 @@ export function readCellFile(file) {
   try { return JSON.parse(readFileSync(file, 'utf8')) } catch (e) { throw new Error(`cell file ${file}: ${e.message}`) }
 }
 
+export function stagePlannerFiles({ dir, task, rewrite, lane, gateCmd }) {
+  for (const name of ['plan.md', 'gate.mjs', 'planner-1.json', 'lean.json']) writeFileSync(join(task, name), rewrite(readFileSync(join(dir, name), 'utf8')))
+  const file = join(task, 'planner-1.json')
+  const ret = JSON.parse(readFileSync(file, 'utf8'))
+  ret.details ??= {}
+  const scope = SCOPE_BACKFILL[lane]
+  if (scope) {
+    ret.details.files_in_scope ??= scope
+    ret.details.validation_lane ??= `node --test ${scope.filter((f) => f.endsWith('.test.mjs')).join(' ')}`
+  }
+  if (gateCmd !== undefined) ret.details.gate_cmd ??= gateCmd
+  writeFileSync(file, JSON.stringify(ret, null, 2))
+  return ret.details
+}
+
 // Default run preparation: a detached worktree at the lane's base under out/tree, a task dir
 // under out/task, the rewritten first prompt, and (builder only) the recorded plan and gate.
 export function prepareLane({ role, lane, outDir, onCleanup, charterBody, deps = {} }) {
@@ -260,19 +274,7 @@ export function prepareLane({ role, lane, outDir, onCleanup, charterBody, deps =
   const rewrite = rewriter(manifest, task, tree)
   addWorktree({ repo: deps.repoDir ?? CHECKOUT, base: manifest.base, tree, onCleanup })
   writeJournalStart(task, deps.sleepMs ?? sleepMs)
-  let planDetails = null
-  if (role === 'builder') {
-    for (const name of ['plan.md', 'gate.mjs', 'planner-1.json', 'lean.json']) writeFileSync(join(task, name), rewrite(readFileSync(join(dir, name), 'utf8')))
-    const file = join(task, 'planner-1.json')
-    const ret = JSON.parse(readFileSync(file, 'utf8'))
-    ret.details ??= {}
-    if (SCOPE_BACKFILL[lane]) {
-      ret.details.files_in_scope ??= SCOPE_BACKFILL[lane]
-      ret.details.validation_lane ??= `node --test ${SCOPE_BACKFILL[lane].filter((f) => f.endsWith('.test.mjs')).join(' ')}`
-    }
-    writeFileSync(file, JSON.stringify(ret, null, 2))
-    planDetails = ret.details
-  }
+  const planDetails = role === 'builder' ? stagePlannerFiles({ dir, task, rewrite, lane }) : null
   const prompt = rewrite(recordedPrompt ?? readFileSync(join(dir, `${role}-prompt.txt`), 'utf8'))
   const returnName = prompt.match(new RegExp(`${role}-\\d+\\.json`))?.[0]
   if (!returnName) throw new Error(`the ${role} prompt for ${lane} names no return file`)

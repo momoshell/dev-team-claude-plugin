@@ -312,6 +312,22 @@ export const LEAD_DECISIONS = Object.freeze(['bounce', 'accept', 'escalate'])
 export const FINDING_SEVERITIES = Object.freeze(['must-fix', 'should-fix', 'consider'])
 export const FINDING_DISPOSITIONS = Object.freeze(['auto-fix', 'ask-user', 'no-op'])
 const FINDING_ID = /^[A-Za-z0-9_-]{1,64}$/
+const OUTWARD_KINDS = Object.freeze(['entry-point', 'reader', 'silent', 'order', 'docs'])
+const OUTWARD_FIELDS = Object.freeze(['id', 'kind', 'location', 'other', 'summary', 'fix'])
+const OUTWARD_REASONS = Object.freeze(['turn-failed', 'turn-refused', 'turn-timeout', 'authentication-failed', 'integrity-check-failed', 'return-unreadable', 'return-empty', 'return-invalid-json', 'return-wrong-id', 'return-not-done', 'report-refused'])
+const citation = (value) => Boolean(/^([^\x00-\x1f\x7f]+):[1-9]\d*$/.exec(value)?.[1].trim())
+const validOutwardItems = (items) => Array.isArray(items) && items.every((item) => plain(item)
+  && Object.keys(item).length === OUTWARD_FIELDS.length && OUTWARD_FIELDS.every((key) => nonempty(item[key]) && item[key].trim())
+  && OUTWARD_KINDS.includes(item.kind) && citation(item.location) && citation(item.other))
+
+// The journal records closure IDs separately from the report's original IDs.
+export function validOutwardReport(report) {
+  if (!plain(report) || Object.keys(report).length !== 3 || !Array.isArray(report.docsIds)) return false
+  const { items, reason, docsIds } = report
+  if (items === null) return OUTWARD_REASONS.includes(reason) && docsIds.length === 0
+  return reason === null && validOutwardItems(items) && docsIds.length === items.filter(({ kind }) => kind === 'docs').length
+    && new Set(docsIds).size === docsIds.length && docsIds.every((id) => typeof id === 'string' && /^outward-doc-[1-9]\d*$/.test(id) && FINDING_ID.test(id))
+}
 const QUALITY_CLASSES = Object.freeze(['reuse', 'shape'])
 const REVIEW_KEYS = Object.freeze(['verdict', 'findings', 'quality', 'requirements', 'failure_modes', 'coverage'])
 const DETAIL_KEYS = Object.freeze({
@@ -391,7 +407,7 @@ const FINDING_RULES = {
 
 // Returns { envelope, defects, dropped? }. An empty defects list is an envelope the loop can act on;
 // a refused object root is still returned, a non-object root is null.
-export function validateEnvelope(role, envelope, { archived = false, prior = [] } = {}) {
+export function validateEnvelope(role, envelope, { archived = false, prior = [], outwardReview = false } = {}) {
   if (!plain(envelope)) return { envelope: null, defects: ['envelope is a JSON object'] }
   const defects = []
   for (const key of Object.keys(envelope)) {
@@ -403,6 +419,15 @@ export function validateEnvelope(role, envelope, { archived = false, prior = [] 
   if (!nonempty(envelope.id)) defects.push('id is a nonempty string')
   if (!ENVELOPE_STATUSES.includes(envelope.status)) defects.push(`status is one of ${ENVELOPE_STATUSES.join(', ')}`)
   if (!nonempty(envelope.summary)) defects.push('summary is a nonempty string')
+  if (outwardReview) {
+    if (role !== 'reviewer') defects.push('outward review requires the reviewer role')
+    if (nonempty(envelope.summary) && !envelope.summary.trim()) defects.push('outward review summary is nonblank')
+    if (envelope.status !== 'done') defects.push('outward review status must be done')
+    if (!plain(envelope.details) || Object.keys(envelope.details).length !== 1 || !validOutwardItems(envelope.details.items)) {
+      defects.push(`details must contain only items: a list of {${OUTWARD_FIELDS.join(', ')}} with nonblank strings, kind one of ${OUTWARD_KINDS.join(', ')}, and location and other as path:line with positive lines`)
+    }
+    return { envelope, defects }
+  }
   const required = AGENT_ROLES.includes(role) ? DETAIL_KEYS[role] : null
   const tolerant = ['planner', 'reviewer', 'tech-lead', 'lead'].includes(role) && ['insufficient', 'escalate'].includes(envelope.status)
   const dropped = []

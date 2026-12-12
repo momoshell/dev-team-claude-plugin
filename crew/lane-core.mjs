@@ -24,6 +24,20 @@ export function parseJournalRows(text, refuse) {
   return rows
 }
 
+// Seed entries accumulate; only an accepted review replaces that role's considers.
+export function mergeReviewFindings(state, role, { findings, closed = [] }, { seed = false, outward } = {}) {
+  const { open, consider, closedDocs } = state
+  if (!seed && consider) for (const [key, entry] of consider) if (entry.role === role) consider.delete(key)
+  for (const finding of findings) {
+    const target = finding?.severity === 'should-fix' ? open : finding?.severity === 'consider' ? consider : null
+    if (target) target.set(`${role}:${finding.id}`, { role, finding, order: state.order++ })
+  }
+  for (const entry of closed) if (typeof entry?.id === 'string') {
+    open.delete(`${role}:${entry.id}`)
+    if (role === 'reviewer' && outward?.docsIds.includes(entry.id) && typeof entry.evidence === 'string' && entry.evidence.trim()) closedDocs.add(entry.id)
+  }
+}
+
 export function isoTime(value) {
   const date = /^(\d{4}-\d{2}-\d{2})(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/.exec(value)?.[1]
   // Date.parse accepts dates such as February 30 by rolling into March.

@@ -6,7 +6,7 @@ import { createLeanSource } from './lean-source.mjs'
 import { TIERS } from './protocols.mjs'
 
 const REPAIR = Object.freeze({ 'suite-repair': 'suite-red', 'ci-repair': 'ci-red', conflict: 'rebase-conflict' })
-const TRIGGERS = Object.freeze([...Object.values(REPAIR), 'fast-check-red', 'proof-unproven', 'review-changes', 'finish-triage', 'replan', 'builder-continue', 'lead-bound-refund', 'lead-bounce', 'finish-return', 'unclassified'])
+const TRIGGERS = Object.freeze([...Object.values(REPAIR), 'fast-check-red', 'proof-unproven', 'review-changes', 'finish-triage', 'replan', 'builder-continue', 'lead-bound-refund', 'lead-bounce', 'finish-return', 'open-findings', 'unclassified'])
 
 const printTime = (at) => new Date(at).toJSON()
 
@@ -38,7 +38,7 @@ function conflictPaths(rows) {
 function summarize(rows, spec) {
   const seat_turns = Object.create(null), finish_decisions = Object.create(null), repeat_builders = []
   let tier = TIERS.indexOf(spec.tier), suite_runs = 0, red_suites = 0, proof_runs = 0, has_pr = false
-  let ci_checks = 0, greenCI = 0, red_ci_checks = 0, repair = null, routing = null, returned = false
+  let ci_checks = 0, greenCI = 0, red_ci_checks = 0, outward = 0, repair = null, routing = null, returned = false
   const buildReasons = new Map(), returns = new Set()
   // A return decision can be appended after the child has already written its turn.
   for (const [index, row] of rows.entries()) {
@@ -90,9 +90,10 @@ function summarize(rows, spec) {
     if (event === 'finish-decision') finish_decisions[row.choice] = (finish_decisions[row.choice] ?? 0) + 1
     if (event === 'seat-turn') {
       const turn = seat_turns[role] = (seat_turns[role] ?? 0) + 1
+      if (role === 'reviewer' && stage === 'outward-review') outward++
       if (role !== 'builder') continue
       // The stage chosen by the loop settles overlapping review and suite results.
-      const trigger = routing ?? (repair && repair === stage ? REPAIR[repair] : stage === 'build' ? [...buildReasons.values()].at(-1) : null)
+      const trigger = row.openFindingsFix === true ? 'open-findings' : routing ?? (repair && repair === stage ? REPAIR[repair] : stage === 'build' ? [...buildReasons.values()].at(-1) : null)
       if (turn > 1) repeat_builders.push({ turn, trigger: trigger ?? (returned ? 'finish-return' : 'unclassified') })
       repair = routing = null
       returned = false
@@ -103,7 +104,7 @@ function summarize(rows, spec) {
   const { planner = 0, builder = 0, reviewer = 0, 'tech-lead': techLead = 0, ...extra } = seat_turns
   const gate = spec.suiteGate === 'ci' ? suite_runs === 0 && ci_checks === 1 && greenCI === 1 : suite_runs === 1
   const minimal = tier >= 0 && builder === 1 && gate && !Object.keys(finish_decisions).length && !Object.keys(extra).length
-    && planner <= (mechanical ? 0 : 1) && reviewer === (mechanical ? 0 : 1) && techLead === (judge ? 1 : 0)
+    && planner <= (mechanical ? 0 : 1) && outward <= (mechanical ? 0 : 1) && reviewer - outward === (mechanical ? 0 : 1) && techLead === (judge ? 1 : 0)
   return { seat_turns, suite_runs, red_suites, ci_checks, red_ci_checks, proof_runs, finish_decisions, has_pr, minimal, repeat_builders }
 }
 

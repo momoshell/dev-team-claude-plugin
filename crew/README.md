@@ -35,15 +35,15 @@ Each lane shows seat turns by role, suite runs and red suites, proof runs, and
 hand decisions by choice. A minimal lane has one builder turn, no hand decision
 and no extra seat turns. It has one suite run in `lane` mode, or no suite runs
 and exactly one green CI check in `ci` mode. Build and judge lanes allow at most
-one planner turn and require one reviewer turn; judge also requires one tech-lead
-turn. Mechanical lanes have no planner or reviewer turn. The per-lane flag does
-not require a PR.
+one planner turn and one outward review in addition to the required ordinary
+reviewer turn. Judge also requires one tech-lead turn. Mechanical lanes have no
+planner or reviewer turn. The per-lane flag does not require a PR.
 
 After the first builder turn, the report lists each repeat and its journaled
 trigger: `suite-red`, `fast-check-red` (a measured red fast check),
 `proof-unproven`, `rebase-conflict`, `review-changes`, `finish-triage`, `replan`,
-`ci-red`, `builder-continue`, `lead-bound-refund`, `lead-bounce`, `finish-return`
-or `unclassified` when the journal does not establish one.
+`ci-red`, `builder-continue`, `lead-bound-refund`, `lead-bounce`, `finish-return`,
+`open-findings` or `unclassified` when the journal does not establish one.
 Totals show minimal lanes out of lanes with a PR, repeats by trigger out of
 all builder turns, red suites out of suite runs, red CI checks out of all CI
 checks, and the number of excluded lanes.
@@ -125,16 +125,16 @@ collects it.
 body has the quoted operator ask and bare Context pointers, or bare Context pointers alone for an issue; `crew start` quotes the issue body as the ask). `crew/loop.mjs` runs it. Default (`suiteGate: lane`) paths:
 
 ```
-build:      plan -> rebase -> build -> refresh base -> [fast checks] -> per-test proof -> (project suite || review) -> PR
-judge:      plan -> rebase -> build -> refresh base -> [fast checks] -> per-test proof -> project suite -> (review || second review) -> PR
+build:      plan -> rebase -> build -> refresh base -> [fast checks] -> per-test proof -> (project suite || review) -> outward review -> PR
+judge:      plan -> rebase -> build -> refresh base -> [fast checks] -> per-test proof -> project suite -> (review || second review) -> outward review -> PR
 mechanical: rebase -> build -> refresh base -> [fast checks] -> per-test proof -> project suite -> PR
 ```
 
 Authors write bare `issue N` pointers in `## Context`, not a `## Referenced issues` section. For both issue and operator-request briefs, `crew start` fetches each distinct Context issue other than the source and puts its title and whole quoted body in that section immediately after Context. Planner, reviewer and tech-lead prompts include the section, as do mechanical builder prompts. Lead and non-mechanical builder prompts omit it. Referenced issues are context, not asks; only `closes` binds an issue. An unreadable reference refuses start before worktree creation and names the issue. An empty or whitespace-only body appears as `empty body` with its title. `PR N` pointers are not fetched. Finish passes use the same enriched run brief.
 
-Reviewer and tech-lead prompts end with a `## Do-not-flag list`: the reviewed repository's own copy when it has one, otherwise the plugin's `skills/review-procedure/references/do-not-flag.md`, which names the override path.
+Ordinary reviewer and tech-lead prompts include a `## Do-not-flag list`: the reviewed repository's own copy when it has one, otherwise the plugin's `skills/review-procedure/references/do-not-flag.md`, which names the override path.
 
-A done reviewer or tech-lead return includes `quality`, even when empty. It holds up to three report-only items under the [reviewer charter](agents/reviewer.md). Items do not affect findings, verdicts or builder feedback. The PR body shows distinct items from all review rounds in `## Quality`, after `## Open points` if present. For the same class and location, the latest item and reporting role win. Reuse items show both locations. The body has no cap of its own and omits the section if no review reported an item. An empty list or reused pass does not erase earlier items. A finish-ready body includes only quality reported in that finish pass. A mechanical lane has no quality list.
+A done ordinary reviewer or tech-lead return includes `quality`, even when empty. It holds up to three report-only items under the [reviewer charter](agents/reviewer.md). Items do not affect findings, verdicts or builder feedback. The PR body shows distinct items from all review rounds in `## Quality`, after `## Open points` if present. For the same class and location, the latest item and reporting role win. Reuse items show both locations. The body has no cap of its own and omits the section if no review reported an item. An empty list or reused pass does not erase earlier items. A finish-ready body includes only quality reported in that finish pass. A mechanical lane has no quality list.
 
 On judge lanes, review rounds start the reviewer and tech-lead independently on the same checked tree after a green suite (after proof in `ci` mode), including raised lanes and full moved-head rechecks. A lock-file recheck starts both seats after proof and fast checks instead. A proof-only publishing rebase starts neither seat. The tech-lead stage remains `second-review`. The loop waits for both returns before giving the builder both seats' findings and omission notices in one feedback list, or publishing after both pass. A halt from either seat drains and journals its sibling before the loop returns stopped. Ordinary publishing rechecks are free. Build and mechanical lanes and fixed-plan `crew finish --return` passes do not seat the tech-lead. A judge `crew finish --rebase` pass on a crew-finished lane seats both reviewers when review runs and counts those turns against its own budget.
 
@@ -147,6 +147,10 @@ Optional `environmentSignatures` in `.crew/project.json` lists non-blank strings
 Only the first check round of each start run or finish pass refreshes the base before proof. An unchanged base adds only fetch and base measurement, and still consumes that run's refresh. Later proof retries, review fixes and suite repairs start checks on the held base, including repairs after a publishing recheck. A new finish pass gets its own first-round refresh. If the base moved, the loop temporarily commits the measured lane paths, rebases through the existing ignored/generated-file rules, then soft-resets onto the new base, leaving the build uncommitted. Proof's old source is that fresh base. The next review stays full and counted; earlier findings remain, but delta/reserve/recheck scopes do not. The `pre-check-base-move` journal row records old/new base and review intent. This move grants no rounds and spends none of `MAX_RECHECKS`. A dropped change stops `nothing-to-commit` before checks; a terminal fetch failure stops before snapshotting, with the existing ref-lock retries.
 
 Once per review round, after configured fast checks and any required green proof, the loop fetches the base and predicts conflict on the checked tree without changing the checkout. On ref-lock errors it retries the prediction fetch up to twice, after one and two seconds. Unlike a terminal failure of the pre-check refresh, a terminal failure of the prediction fetch does not stop the round. The `conflict-prediction` row names the base commit (`null` if unknown) and the result. It includes paths on conflict, or the failing step and reason if unmeasured. Clean and unmeasured predictions leave the round alone. A conflict uses the measured base and the shared conflict-turn policy. The loop repeats configured fast checks, repeats proof if tests were named, and takes a full review with the same budget. This includes finish and lock-file reviews even when no tests were named, but not proof-only rechecks, mechanical rounds without review, or post-push CI repairs.
+
+After ordinary reviews pass and local checks clear, build and judge lanes run one fresh, read-only, unsplit [outward review](agents/charters/outward.md) on the reviewer seat. Its done return contains only `details.items`, not a verdict. It checks sibling entry points, readers and copies, failures and unknowns, check order, and documentation. `## Outward review` lists every item, says the list was empty, or names why the turn was not measured. The journal records the report or failure; neither can block publication on its own.
+
+Any still-open `should-fix` from either seat and any outward `docs` item go together to the builder once. The fix gets the usual checks, including proof of named tests and the suite in `lane` mode. The builder turn and its fix review do not spend ordinary rounds. The turn gets the usual provider retry and envelope repair. If the builder returns `insufficient` without a plan gap and the measured worktree is unchanged, the previous build still stands. Blocking failures follow ordinary routing without resending the batch. The loop reuses a pass on an unchanged tree. Accepted closures need reviewer evidence. `## Open points` shows unresolved items and each seat's latest `consider` findings. Non-doc outward items are report-only. No second open-findings turn runs. This also applies before `finish-ready`, with the finish pass's single reviewer, and after a planning resume. Mechanical lanes skip both steps. Publishing rechecks, CI repairs and `crew finish --rebase` do not rerun them.
 
 Before publishing, each lane still commits and rebases. If Git still reports added-then-deleted (`AD`) paths after commit, `publish-unstage` removes only those entries from the index. The publishing rebase still refuses any other uncommitted changes. Initial finish, pre-check, prediction and publishing rebases share up to three builder conflict turns per run. After the first turn, the attempted base must differ from the previous turn's base. A conflict that gets no turn or remains unresolved stops `rebase-conflict`. After a successful conflict rebase, a gapless `insufficient` continues on measured progress under the lane's shared cap, or goes to the lead with its envelope. The follow-up keeps the resolution and spends no conflict slot. An escalation without a question goes back to the builder under the normal bounds. An escalation with a question stops `seat-escalated` without undoing the rebase. Failed moves restore uncommitted work only when cleanup is proven. If Git drops the commit as already upstream, the lane stops.
 
@@ -227,7 +231,7 @@ For a repairable red, the builder gets check names and links, failing tests and
 files when extracted, and bounded logs. The loop repeats fast checks, proof and
 the tier's reviews (reusing passes on the same tree), then pushes a new commit
 without rebasing. After pushing a reviewed repair, the loop updates and confirms
-`## Open points` and `## Quality` in the same PR body before waiting again.
+`## Open points`, `## Quality` and the existing `## Outward review` report in the same PR body before waiting again.
 A reviewless mechanical repair leaves the body alone. The builder's CI repair
 turn is free, as is any fresh review on an ordinary CI repair. A fresh review
 on republish counts against that pass's three-round review budget.
@@ -442,13 +446,13 @@ A Muse seat with the `subagent` grant needs an executable `pi`, either an
 explicit binary or one found in an absolute `PATH` directory. If none resolves,
 the seat refuses to start with `grant-unsupported`.
 
-**The seats** (ACP sessions, each played from its `crew/agents/<role>.md`):
+**The seats** (ACP sessions configured by `crew/agents/<role>.md`):
 
 | Seat | Job | Repo writes |
 |---|---|---|
 | `planner` | explores the code and writes the plan: criteria, properties with tests, and tasks | none (task dir only) |
 | `builder` | edits the repo and names tests to prove | the only seat that writes the repo |
-| `reviewer` | verdict, requirements, ranked findings, quality, failure modes and coverage | none |
+| `reviewer` | ordinary verdict and findings, or the separate outward report | none |
 | `lead` | answers an escalation with one closed decision | none |
 | `tech-lead` | judge loop's automatic second review | none |
 
@@ -649,7 +653,8 @@ ending, add a row with each reader's expected result in
 - `adapters/adapter-*.mjs` — per-agent launch shapes for `claude`, `pi` and `muse`.
 - `pi/extensions/`: pi arms (readgate, subagent, advisor) and shared code for Muse skeletonread.
 - `memory.mjs` — lane memory.
-- `agents/*.md` — delivered seat definitions and instructions.
+- `agents/*.md`: seat definitions and default instructions.
+- `crew/agents/charters/outward.md`: the report-only outward review instructions.
 - Tests sit beside the code as `*.test.mjs`.
 
 ## Posture

@@ -87,7 +87,8 @@ before its first lane.
   PR), `agents.mjs` and `protocols.mjs` (seat definitions and the closed
   protocols), `acp/` and `acp-client.mjs` (the ACP seat transport), and the
   verbs `show`, `finish`, `record-pr`, `closeout`, `lanes` and `steps`. Seat definitions
-  and instructions are delivered from `crew/agents/*.md`.
+  live in `crew/agents/*.md`. Outward review uses the reviewer seat with its own
+  [charter](crew/agents/charters/outward.md).
 - **`skills/`, `commands/`** — the operating knowledge as Claude Code surfaces.
   The knowledge skills (`pr-review`, `qa-test-writing`, `test-economy`, `test-strength`, `backend-node`,
   `frontend-svelte`, `ui-design`, `devops`, `ux`, `code-less`, `prose-plain`)

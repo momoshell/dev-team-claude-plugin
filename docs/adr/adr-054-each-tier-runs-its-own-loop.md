@@ -157,6 +157,17 @@ repairable red check after applying §1's re-run rules -> one builder fix turn w
   behaviour, and adds a second review by the tech-lead seat, a different model family from the reviewer. Escalations go
   to the lead, then the tech-lead.
 
+#### Amendment 2026-12-12: outward review before publication (#2779)
+
+After ordinary review and applicable local checks pass, build and judge lanes
+run one report-only outward review. If either reviewing role left a `should-fix`
+open or the outward report lists a `docs` item, the builder gets one turn for
+those items together, followed by the usual fix checks. The PR records the scan
+under `## Outward review` and any unresolved findings under `## Open points`.
+Finish passes do the same before `finish-ready`. Mechanical lanes are unchanged,
+and publishing rechecks do not repeat either step. See ADR-055 for the round and
+reporting rules.
+
 #### Amendment 2026-11-18: cancel a discarded build suite (#2459)
 
 In a non-finish build round, after all reviews return and the valid verdict is

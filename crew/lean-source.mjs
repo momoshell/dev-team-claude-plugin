@@ -19,7 +19,7 @@ const ROLE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$/
 const PREFIX = 'lean:'
 const nonEmpty = (value) => typeof value === 'string' && value.trim() !== ''
 // Seat stages follow the stage(...seatTurn(...)) calls in crew/loop.mjs.
-const SEAT_STAGES = { plan: 'planner', replan: 'planner', build: 'builder', 'suite-repair': 'builder', 'ci-repair': 'builder', conflict: 'builder', review: 'reviewer', lead: 'lead', 'second-review': 'tech-lead' }
+const SEAT_STAGES = { plan: 'planner', replan: 'planner', build: 'builder', 'suite-repair': 'builder', 'ci-repair': 'builder', conflict: 'builder', review: 'reviewer', 'outward-review': 'reviewer', lead: 'lead', 'second-review': 'tech-lead' }
 const BILLED_FIELDS = ['billed_input_tokens', 'billed_output_tokens', 'billed_cache_write_tokens', 'billed_cache_read_tokens']
 
 function sideUsage(rows, getUsage) {
@@ -347,6 +347,7 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
     if (typeof outcome?.code === 'number') return { status: outcome.code !== 0 ? 'failed' : 'done', reason: null }
     if (outcome?.halt) return { status: nonEmpty(outcome.halt.status) ? outcome.halt.status : 'stopped', reason: outcome.halt.reason ?? null }
     if (outcome?.held) return { status: 'held', reason: outcome.held.reason ?? null }
+    if (nonEmpty(outcome?.skippedOpenFindings)) return { status: 'skipped', reason: 'The open-findings turn left the checked build unchanged.' }
     if (outcome?.envelope) {
       const { status, details } = outcome.envelope
       if (!nonEmpty(status)) return { status: 'unknown', reason: 'envelope records no status' }

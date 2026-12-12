@@ -44,7 +44,7 @@ function recordState(leanDir, sessionFiles) {
 }
 
 // The P2 shape this turn must write; the role's own detail keys, with the issued role and id.
-function exampleEnvelope(role, id, tier, testsRequired) {
+function exampleEnvelope(role, id, tier, testsRequired, outwardReview) {
   const review = {
     verdict: 'changes-needed',
     findings: [{ id: 'R1', severity: 'must-fix', location: 'path/to/file.mjs:10', summary: 'what breaks', trigger: 'the concrete state that breaks it', start_line: 10, end_line: 10, uncertain: 'what was not verified' }],
@@ -67,7 +67,7 @@ function exampleEnvelope(role, id, tier, testsRequired) {
       ...(testsRequired === false ? {} : { tests: [{ file: '<repo-relative test file>', title: '<exact test title>' }] }),
       notes: '<what you did not test, the guards you relied on, the checks you ran>',
     },
-    reviewer: review,
+    reviewer: outwardReview ? { items: [{ id: 'O1', kind: 'docs', location: 'src/file.mjs:10', other: 'README.md:20', summary: 'what disagrees', fix: 'what to correct' }] } : review,
     'tech-lead': review,
     lead: { decision: 'bounce', target: 'builder', instructions: '<what the bounced seat must do>' },
   }[role]
@@ -76,11 +76,11 @@ function exampleEnvelope(role, id, tier, testsRequired) {
 
 // The definition one turn runs: the file's fields with the tier override applied, then the
 // received cell's agent, effort and model, which the loop resolved from the same definitions.
-function definitionFor({ role, seat, filesInScope }, tier, d, overrides) {
+function definitionFor({ role, seat, filesInScope, outwardReview }, tier, d, overrides) {
   if (!AGENT_ROLES.includes(role)) throw new Error(`unknown role ${JSON.stringify(role)}`)
   const source = join(HERE, 'agents', `${role}.md`)
   const parsed = parseAgent(d.readFileSync(source, 'utf8'))
-  const { body, defects } = parsed
+  const { defects } = parsed
   if (defects.length) throw new Error(`agent definition ${source} is refused:\n- ${defects.join('\n- ')}`)
   const fields = withRunOverride(parsed.fields, Object.hasOwn(overrides ?? {}, role) ? overrides[role] : undefined)
   const override = fields.tiers?.[tier]
@@ -94,14 +94,17 @@ function definitionFor({ role, seat, filesInScope }, tier, d, overrides) {
     const selected = resolveSeatSkills({ map: loaded.map, role, files: filesInScope ?? null })
     skills = [...new Set([...skills, ...selected.skills.map((path) => path.split('/')[1])])]
   }
-  const charters = [...body.matchAll(CHARTER_LINK)].map((link) => resolve(dirname(source), link[1]))
+  const outward = role === 'reviewer' && outwardReview
+  const charter = outward ? join(HERE, 'agents', 'charters', 'outward.md') : source
+  const body = outward ? d.readFileSync(charter, 'utf8') : parsed.body
+  const charters = [...body.matchAll(CHARTER_LINK)].map((link) => resolve(dirname(charter), link[1]))
   return {
     definition: { role, agent: seat.agent, model: `${seat.provider}/${seat.id}`, effort: seat.effort, writes: effective.writes ?? 'none', skills, requires: effective.requires ?? [],
       tools: effective.tools,
       extensions: effective.extensions, advisor: effective.advisor,
       wait_s: effective.wait_s,
       body },
-    source, charters, memory: effective.memory,
+    source: charter, charters, memory: effective.memory,
   }
 }
 
@@ -127,7 +130,7 @@ function repairPromptFor({ request, spec }) {
 }
 
 function promptFor({ request, spec, source, charters, body, section }) {
-  const { role, id, returnPath, brief, planPath, feedback, reviewAssignment, reviewBase } = request
+  const { role, id, returnPath, brief, planPath, feedback, reviewAssignment, reviewBase, outwardReview } = request
   const reviewDiff = 'git diff --no-ext-diff --no-textconv --no-renames --no-relative --ignore-submodules=none'
   const ciGate = spec.suiteGate === 'ci'
   const plans = role === 'planner' || role === 'lead'
@@ -147,7 +150,7 @@ function promptFor({ request, spec, source, charters, body, section }) {
     '',
     `Definition source: ${source}`,
     ...charters.map((charter) => `Charter file (relative links in the definition resolve from ${dirname(source)}): ${charter}`),
-    ...(republish ? ['', republishStages] : ciGate ? ['', ciStages] : role === 'builder' ? [] : ['', LOOP_STAGES]),
+    ...(outwardReview ? [] : republish ? ['', republishStages] : ciGate ? ['', ciStages] : role === 'builder' ? [] : ['', LOOP_STAGES]),
     '',
     '## Brief',
     role === 'lead' || (role === 'builder' && (request.tier ?? spec.tier) !== 'mechanical')
@@ -158,11 +161,14 @@ function promptFor({ request, spec, source, charters, body, section }) {
     ...(plans ? ['', '## Project base gaps', `Policy: ${baseGaps?.policy ?? 'build'}`, ...(baseGaps?.note === undefined ? [] : [`Project note: ${JSON.stringify(baseGaps.note)}`])] : []),
     ...(role === 'builder' && Array.isArray(spec.builderChecks) && spec.builderChecks.length ? ['', '## Project checks', "Before returning, run each line below in the checkout, as written. They are this project's own fast checks and an exception to the rule against running whole packages. Report each line's command and result in `notes`. The loop does not run them or read their result; " + (ciGate ? "the PR's required CI checks stay the gate." : 'the suite stays the gate.'), ...spec.builderChecks.map((check) => `- ${check}`)] : []),
     ...(reviewBase ? ['', `Review the lane range with ${reviewDiff} ${reviewBase} -- (plain git diff omits committed changes).`] : []),
-    ...((role === 'reviewer' && (spec.shape !== 'finish' || spec.finish?.planning || republish) || role === 'tech-lead' && republish) && !request.deltaReview && !request.reserveReview && !request.recheckReview ? ['', '## Full review', reviewAssignment ? 'No earlier reviewed tree is given: any defect in your assignment may be a must-fix. Still carry or close each earlier must-fix in Feedback.' : 'No earlier reviewed tree is given: review the whole diff. The round-2 must-fix limit does not apply; any defect in the diff may be a must-fix. Still carry or close each earlier must-fix.'] : []),
+    ...(!outwardReview && (role === 'reviewer' && (spec.shape !== 'finish' || spec.finish?.planning || republish) || role === 'tech-lead' && republish) && !request.deltaReview && !request.reserveReview && !request.recheckReview ? ['', '## Full review', reviewAssignment ? 'No earlier reviewed tree is given: any defect in your assignment may be a must-fix. Still carry or close each earlier must-fix in Feedback.' : 'No earlier reviewed tree is given: review the whole diff. The round-2 must-fix limit does not apply; any defect in the diff may be a must-fix. Still carry or close each earlier must-fix.'] : []),
     ...(request.recheckReview ? ['', '## Recheck review', `Compare git diff ${request.recheckReview.oldBase ?? `${request.recheckReview.reviewed}^`} ${request.recheckReview.reviewed} with git diff ${request.recheckReview.onto} ${request.recheckReview.rebased} to inspect lane code the rebase or the conflict turn altered. Use git diff ${request.recheckReview.oldBase ?? `${request.recheckReview.reviewed}^`} ${request.recheckReview.onto} to inspect the base's new commits. A must-fix is an earlier finding still unresolved, a defect in lane code the rebase or the conflict turn altered, or a defect where the base's new commits meet the lane's change. A new problem elsewhere in the already-reviewed diff is a should-fix. Report quality only in lane code altered by the rebase or conflict turn, or where the base changes meet the lane diff.`] : []),
     ...(request.deltaReview ? ['', '## Delta review', `A must-fix must be an earlier finding still unresolved or a defect in code changed since tree ${request.deltaReview.baseTree}. Use git diff ${request.deltaReview.baseTree} to inspect the delta. Raise a new problem elsewhere as a should-fix. Report quality only in code changed since that tree.`] : []),
-    ...(['reviewer', 'tech-lead'].includes(role) ? ['', '## Builder report', `Tests: ${JSON.stringify(request.builderReport?.tests ?? [])}`, `Notes: ${JSON.stringify(request.builderReport?.notes ?? null)}`, '', '## Changed paths', ...request.changedPaths.map((path) => `- ${JSON.stringify(path)}`),
-      '', '## Do-not-flag list', 'Apply this list before writing findings.', '', loadGuidelines(spec.cwd).text.trimEnd()] : []),
+    ...(['reviewer', 'tech-lead'].includes(role) ? [
+      ...(outwardReview ? [] : ['', '## Builder report', `Tests: ${JSON.stringify(request.builderReport?.tests ?? [])}`, `Notes: ${JSON.stringify(request.builderReport?.notes ?? null)}`]),
+      '', '## Changed paths', ...request.changedPaths.map((path) => `- ${JSON.stringify(path)}`),
+      ...(outwardReview ? [] : ['', '## Do-not-flag list', 'Apply this list before writing findings.', '', loadGuidelines(spec.cwd).text.trimEnd()]),
+    ] : []),
     ...(section ? ['', section] : []),
     ...(request.reserveReview ? ['', '## Reserve re-review', `Review only the fix since tree ${request.reserveReview.baseTree} against the prior findings below, including regressions introduced by that fix. Use git diff ${request.reserveReview.baseTree} to inspect the fix. Do not raise unrelated defects in the earlier diff. Report quality only in the fix since that tree. This is the final review: pass or stop.`] : []),
     '',
@@ -178,7 +184,7 @@ function promptFor({ request, spec, source, charters, body, section }) {
         'Read each assigned path in full (read deleted paths on the base) and report on those paths only. Other paths and the whole diff are context.',
       ]),
       'Scope requirements, failure modes, test-diff checks and coverage to this assignment. Report quality only on assigned paths, or across parts on the seam. Report the paths you inspected, not coverage of the whole diff. The review limits above still apply.',
-      'The prior findings in Feedback belong only to this assignment. Carry or close them under their original IDs, even if their paths moved or are outside this range. List at most five findings for this assignment.',
+      'The prior findings in Feedback belong only to this assignment. Apply the carry and closure rules above under the original IDs, even if paths moved or are outside this range. List at most five findings for this assignment.',
       '',
     ] : []),
     '## Feedback',
@@ -191,8 +197,9 @@ function promptFor({ request, spec, source, charters, body, section }) {
     `Envelope id: ${id}`,
     `Return path: ${returnPath}`,
     `Task directory: ${spec.taskDir}`,
-    JSON.stringify(exampleEnvelope(role, id, request.tier ?? spec.tier, request.testsRequired), null, 2),
-    'status is done, insufficient or escalate; use insufficient or escalate instead of faking a done.',
+    JSON.stringify(exampleEnvelope(role, id, request.tier ?? spec.tier, request.testsRequired, outwardReview), null, 2),
+    outwardReview ? 'Use status done for a completed report, including an empty list. Do not report a verdict.'
+      : 'status is done, insufficient or escalate; use insufficient or escalate instead of faking a done.',
     '',
   ]
   return lines.join('\n')
@@ -314,6 +321,7 @@ export async function runLean(spec, deps = {}) {
         if (!turn?.refusal) throw failure
         const kind = acpProviderFailureKind(turn?.refusal?.errorKind, turn?.refusal?.errorMessage)
         if (kind !== null) failure.providerKind = kind
+        if (request.outwardReview) throw Object.assign(failure, { reason: 'acp-seat-refused' })
         const at = d.now()
         const reset = kind === 'rate_limit' ? acpTextReset(turn.refusal.message, at) : null
         const decision = providerRetryDecision({ kind, reset, attempts, waitedMs, at })

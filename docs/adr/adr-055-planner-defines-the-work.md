@@ -652,3 +652,27 @@ items do not affect the verdict or go into repair feedback.
 The PR body prints nonempty output under `## Quality`, after `## Open points`
 when present. It carries items from earlier reviews and keeps the latest item
 for each class and location (#2747).
+
+## Amendment 2026-12-12: outward review and one open-findings turn (#2779)
+
+After ordinary reviews pass and local checks clear, build and judge lanes run
+one fresh, unsplit, read-only turn on the reviewer seat. Its return lists
+outward items, not a verdict. The journal and `## Outward review` in the PR
+record the items, an empty list, or why the turn was not measured. Failure to
+measure the report does not block the lane.
+
+Give the builder one turn for all open `should-fix` findings and outward `docs`
+items together. The fix gets ordinary verification, including named proof,
+review of changes and the suite in `lane` mode. Neither that builder turn nor
+its fix review spends an ordinary round. Use ordinary provider retry and
+envelope repair. A measured unchanged worktree and a gapless `insufficient`
+return leave the previous build in force. Route blockers without resending the
+batch. Only the owning reviewer can close an item with evidence.
+`## Open points` shows unresolved items and each seat's latest `consider`
+findings; other outward items stay only in the report. Do not grant a second
+open-findings turn.
+
+No setting enables this. It applies to planning resumes and before
+`finish-ready`, without changing the finish reviewer or shared cap. It does
+not apply to mechanical lanes and does not repeat on publishing rechecks,
+CI repairs or `crew finish --rebase`.

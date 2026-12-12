@@ -36,7 +36,7 @@ const ID = /^[A-Za-z][A-Za-z0-9._-]*$/
 const AGENTS = Object.freeze(['claude', 'pi', 'muse'])
 const EFFORTS = Object.freeze(['low', 'medium', 'high', 'xhigh', 'max'])
 const WRITES = Object.freeze(['none', 'task-dir', 'repo'])
-const EXTENSIONS = Object.freeze(['readgate', 'skeletonread', 'subagent', 'fff'])
+export const EXTENSIONS = Object.freeze(['readgate', 'skeletonread', 'subagent', 'fff'])
 const AGENT_FIELDS = Object.freeze(['name', 'description', 'role', 'writes', 'envelope', 'agent', 'model', 'effort', 'skills', 'requires', 'tools', 'extensions', 'advisor', 'memory', 'rounds', 'wait_s', 'tiers'])
 const AGENT_REQUIRED = Object.freeze(['name', 'description', 'role', 'agent', 'model', 'effort'])
 // A tier may override how a seat runs, never who it is or which tiers exist.

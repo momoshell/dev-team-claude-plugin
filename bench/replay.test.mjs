@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { ARMS, CHECKOUT, CORPUS_DIR, addedLines, createOutDir, parseCli, validateArms, writeDiff } from './replay-common.mjs'
 import { openMemory, renderSection } from '../crew/memory.mjs'
-import { parseAgent } from '../crew/protocols.mjs'
+import { EXTENSIONS, parseAgent } from '../crew/protocols.mjs'
 import { runBuilder } from './replay-builder.mjs'
 import { runPlanner } from './replay-planner.mjs'
 
@@ -106,7 +106,7 @@ test('missing planner prompts refuse early without blocking builders', async () 
 // MUTATION: add a retired arm back to ARMS.
 test('validateArms accepts the closed vocabulary and the empty list, and refuses everything else', () => {
   assert.deepEqual(validateArms([]), [])
-  assert.deepEqual(ARMS, ['readgate', 'skeletonread', 'subagent', 'fff'])
+  assert.equal(ARMS, EXTENSIONS)
   assert.ok(Object.isFrozen(ARMS))
   assert.deepEqual(validateArms([...ARMS]), [...ARMS])
   for (const bad of ['lab', 'builderloop', 'reminders', 'nope', 'constructor', '__proto__', 'toString', 'FFF', '']) {

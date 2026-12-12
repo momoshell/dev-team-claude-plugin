@@ -56,10 +56,18 @@ export function within(root, path) {
 
 export const githubRepo = (remote) => /^(?:https:\/\/(?:[^@/\s]+@)?github\.com\/|(?:ssh:\/\/)?git@github\.com[:/])([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/.exec(remote)?.slice(1, 3).join('/').toLowerCase() ?? null
 
+const gitLine = (text) => text.replace(/\n$/, '')
+
 export function resolveCommonDir(text, realpath, onInvalid) {
-  const path = text.replace(/\n$/, '')
+  const path = gitLine(text)
   if (!isAbsolute(path)) throw onInvalid()
   return realpath(path)
+}
+
+export function readGitCommonDir(read, { absolute = true, realpath, onInvalid } = {}) {
+  const decode = (out) => realpath ? resolveCommonDir(out, realpath, onInvalid) : absolute ? gitLine(out) : out.trim()
+  const output = read(['rev-parse', ...(absolute ? ['--path-format=absolute'] : []), '--git-common-dir'])
+  return typeof output === 'string' ? decode(output) : output.then(decode)
 }
 
 export const refMissing = (result) => result?.status === 2 && !result.error && result.stdout === ''
@@ -82,6 +90,26 @@ export function worktreeRegistered(text, path) {
 
 export const describeError = (error) => ({ code: error?.code ?? null, message: String(error?.message ?? error) })
 export const GIT_STATUS_ARGS = Object.freeze(['status', '--porcelain=v1', '-z', '--untracked-files=all'])
+export const REVIEW_DIFF_FLAGS = Object.freeze(['--no-ext-diff', '--no-textconv', '--no-renames', '--no-relative', '--ignore-submodules=none'])
+export const REPO_VIOLATIONS = Object.freeze(['acp-seat-wrote-repo', 'acp-seat-repo-unmeasured', 'acp-seat-wrote-record', 'acp-seat-record-unmeasured'])
+
+export function parseStatus(stdout) {
+  const parts = stdout.split('\0')
+  if (parts.at(-1) === '') parts.pop()
+  const entries = []
+  for (let at = 0; at < parts.length; at++) {
+    const record = parts[at]
+    if (record.length < 4 || record[2] !== ' ') return null
+    const [x, y] = record
+    let from = null
+    if ('RC'.includes(x) || 'RC'.includes(y)) {
+      from = parts[++at]
+      if (from === undefined || from === '') return null
+    }
+    entries.push({ x, y, path: record.slice(3), from })
+  }
+  return entries
+}
 
 // Limits: ignored files, outside writes (including the main repo's .git), restored edits,
 // index-only changes and writes after unproven teardown escape detection; directories are status-only.
@@ -92,13 +120,12 @@ export function gitRepoState(cwd) {
     if (result.stdout === '') return ''
     const root = spawnSync('git', ['rev-parse', '--show-toplevel'], { cwd, encoding: 'utf8', timeout: 10000, maxBuffer: 64 * 1024 * 1024 })
     if (root.status !== 0 || typeof root.stdout !== 'string' || !root.stdout.endsWith('\n')) return null
-    const fields = result.stdout.split('\0')
+    const parsed = result.stdout.endsWith('\0') ? parseStatus(result.stdout) : null
+    if (!parsed) return null
     const entries = []
-    for (let i = 0; i < fields.length; i++) {
-      let entry = fields[i]
-      if (!entry) continue
-      const path = join(root.stdout.slice(0, -1), entry.slice(3))
-      if (entry[0] === 'R' || entry[0] === 'C') entry += ` <- ${fields[++i]}`
+    for (const { x, y, path: name, from } of parsed) {
+      const path = join(root.stdout.slice(0, -1), name)
+      const entry = `${x}${y} ${name}${from === null ? '' : ` <- ${from}`}`
       let digest
       try {
         const stat = lstatSync(path)

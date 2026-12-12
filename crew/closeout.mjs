@@ -13,12 +13,12 @@ import { spawnSync } from 'node:child_process'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { parseWorktrees, resolveCommonDir } from './active-lanes.mjs'
+import { parseWorktrees } from './active-lanes.mjs'
 import { captureCheckpoint, checkpointGitEnv, checkpointRef, readCheckpointRepo } from './checkpoint.mjs'
 import { publishedOpenFindings } from './finish.mjs'
 import { createLeanSource, journalState } from './lean-source.mjs'
 import { baseCiCheck, stateless, supersededReturn } from './lean-journal-order.mjs'
-import { GIT_STATUS_ARGS, HEX_OID, LANE, RUN_OPTIONS, githubRepo as repoOf, isObject, parseJournalRows, refMissing, sleepSync, within } from './lane-core.mjs'
+import { GIT_STATUS_ARGS, HEX_OID, LANE, RUN_OPTIONS, githubRepo as repoOf, isObject, parseJournalRows, readGitCommonDir, refMissing, sleepSync, within } from './lane-core.mjs'
 import { reapLaneSeats } from './seat-reap.mjs'
 import { reapWorktreeProcesses } from './worktree-processes.mjs'
 import { parsePrUrl } from './record-pr.mjs'
@@ -135,7 +135,7 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
   if (!discard) env.GIT_NO_REPLACE_OBJECTS = '1'
   const git = (prefix, args, mutation) => must(run, `git ${args.slice(0, 2).join(' ')}`, 'git', [...prefix, ...args], { env, ...mutation }, !mutation)
   const laneRef = `refs/heads/${lane}`
-  const commonArgs = ['rev-parse', '--path-format=absolute', '--git-common-dir']
+  const readCommonDir = (prefix, options) => readGitCommonDir((args) => git(prefix, args), options)
   const listWorktrees = (repo) => {
     const text = git(repo, ['worktree', 'list', '--porcelain', '-z'])
     try { return parseWorktrees(text) } catch (error) { refuse(`git worktree list ${error.message}`) }
@@ -144,7 +144,7 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
   const orphanRepo = () => {
     if (!canonical(locator.commonDir)) return false
     const repo = [`--git-dir=${locator.commonDir}`]
-    if (git(repo, commonArgs).replace(/\n$/, '') !== locator.commonDir
+    if (readCommonDir(repo) !== locator.commonDir
       || listWorktrees(repo).some(({ path, head }) => path === worktree || head === laneRef)) return false
     // Unlike rev-parse of a commit, this distinguishes a missing ref from a broken ref or lookup.
     return refMissing(run('git', [...repo, 'show-ref', '--exists', laneRef], { env }))
@@ -269,7 +269,7 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
       if (!discard || partial || !error.checkpointRepoMissing) refuse(`cannot read checkpoint repository: ${error.code ?? error.message}`)
       stdout('checkpoint repository is gone; its checkpoint ref is already gone\n')
     }
-    if (commonDir && git([`--git-dir=${commonDir}`], commonArgs).replace(/\n$/, '') !== commonDir) refuse('invalid checkpoint repository')
+    if (commonDir && readCommonDir([`--git-dir=${commonDir}`]) !== commonDir) refuse('invalid checkpoint repository')
   }
   if (orphanSource) {
     if (!absent || approval !== undefined || (commonDir && commonDir !== locator.commonDir)) refuse('start locator does not match the worktree repository')
@@ -280,8 +280,9 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
       registeredPath = realpathSync(worktree)
       const at = ['-C', registeredPath]
       if (git(at, ['rev-parse', '--show-toplevel']).replace(/\n$/, '') !== registeredPath) refuse('lane path is not the worktree root')
-      commonDir = resolveCommonDir(git(at, commonArgs), realpathSync,
-        () => new CloseoutRefusal('git rev-parse did not name an absolute common directory'))
+      commonDir = readCommonDir(at, {
+        realpath: realpathSync, onInvalid: () => new CloseoutRefusal('git rev-parse did not name an absolute common directory'),
+      })
       if (!discard) {
         const origin = repoOf(git(at, ['remote', 'get-url', 'origin']).trim())
         const prRepo = repoOf(pr.url.replace(/\/pull\/\d+$/, ''))

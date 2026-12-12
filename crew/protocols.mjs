@@ -10,16 +10,15 @@ export const TIERS = Object.freeze(['mechanical', 'build', 'judge'])
 
 // Shared by lane readers; keep this module import-free at the visualizer boundary.
 export function deriveMembers({ members, rows, leanRoles, tier }) {
-  const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
   const roleName = /^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$/
   const derived = { ...members }
-  const raises = rows.filter((row) => isObject(row) && row.event === 'tier-raised')
+  const raises = rows.filter((row) => plain(row) && row.event === 'tier-raised')
   let highest = TIERS.indexOf(tier)
   for (const row of raises) {
     highest = Math.max(highest, TIERS.indexOf(row.to))
-    if (!isObject(row.seats)) continue
+    if (!plain(row.seats)) continue
     for (const [role, cell] of Object.entries(row.seats)) {
-      if (roleName.test(role) && isObject(cell) && (cell.agent != null || cell.model != null) && !Object.hasOwn(derived, role)) {
+      if (roleName.test(role) && plain(cell) && (cell.agent != null || cell.model != null) && !Object.hasOwn(derived, role)) {
         derived[role] = { agent: cell.agent ?? null, model: cell.model ?? null, transport: 'lean-acp' }
       }
     }
@@ -112,7 +111,7 @@ export function parseBrief(text) {
     if (!BRIEF_FIELDS.includes(pair[1])) { defects.push(`unknown field ${pair[1]}; the fields are ${BRIEF_FIELDS.join(', ')}`); continue }
     fields[pair[1]] = value(pair[2])
   }
-  for (const key of BRIEF_FIELDS) if (!['out_of_scope', 'suite', 'mechanical', 'generated', 'regenerate'].includes(key) && !Object.hasOwn(fields, key)) defects.push(`missing field ${key}`)
+  for (const key of BRIEF_FIELDS) if (!['out_of_scope', 'mechanical', 'generated', 'regenerate'].includes(key) && !Object.hasOwn(fields, key)) defects.push(`missing field ${key}`)
   const body = lines.slice(end + 1).join('\n')
   if (typeof fields.source !== 'string' || !fields.source) defects.push('source names the issue or operator command the lane starts from')
   if (fields.closes !== null && !(Number.isSafeInteger(fields.closes) && fields.closes > 0)) defects.push('closes is null or one issue number')

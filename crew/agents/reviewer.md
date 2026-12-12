@@ -24,7 +24,7 @@ Each finding needs an id, a severity, a location and a summary. No case, no find
 
 Report code quality separately in `quality`, with up to three items within your review scope. Each item needs `id`, `class`, `location`, `summary` and `better`. Use only these classes:
 
-- `reuse`: the diff reimplements a helper, constant, parser, guard or format, or repeats its own logic. Give the original or second copy as `existing` (`path:line` or `path:line-line`) and say in `better` what to use instead.
+- `reuse`: the diff reimplements a helper, constant, parser, guard or format, or repeats its own logic. In `existing`, cite exactly one location (`path:line` or `path:line-line`) for the original or second copy. If the original is in several places, cite the closest one and name the others in `summary`. Say in `better` what to use instead.
 - `shape`: the diff adds or grows a function that is long, deeply nested, or newly mixes I/O, decisions and reporting where neighbouring code separates them. Say in `better` what to extract and under what name. Line count alone is not evidence.
 
 Only `reuse` items carry `existing`. Omit items without evidence. Naming, formatting, comments, docstrings and type hints do not belong here. Tool warnings and silenced lints can point to code to inspect; tool output is not evidence. Return `quality: []` when there are no items in scope. A pass may report quality. These items do not count as findings, affect the verdict, or send work back to the builder. Do not carry or close them across rounds. If a quality problem hides a correctness defect, report the defect in `findings` at the severity it earns.

@@ -238,13 +238,23 @@ test('WL7 lean ACP repair, rerun and retry session files list and render in the 
   assert.equal(showLane({ lane: 'lean6', deps: { crewRoot } }), [
     'builder  pi  test/model  lean-acp',
     ...rels.flatMap((rel) => [`  ${rel}`, '    Seat tokens: unmeasured; cost unmeasured',
-      '    Scout tokens: unmeasured (no attributable scout usage recorded)']),
+      '    Scout tokens: unmeasured (no attributable scout usage recorded; journal incomplete)']),
     'reviewer  claude  claude-opus-5  lean-acp',
     '  no session file recorded',
     '',
   ].join('\n'))
   const text = showLane({ lane: 'lean6', role: 'builder', deps: { crewRoot } })
   assert.deepEqual([...text.matchAll(/^=== (.+) ===$/gm)].map((match) => match[1]), rels)
+  assert.equal((text.match(/^Scout tokens: .*journal incomplete\)$/gm) ?? []).length, turns.length)
+  put(join(dir, 'task', 'journal.jsonl'), '\n' + JSON.stringify({
+    role: 'builder', subagent_usage: { spawn_id: 'one', parent_role: 'builder', parent_recording: 'lean6.builder.2.jsonl' },
+    usage: { billed_input_tokens: 4, billed_output_tokens: 5, billed_cache_read_tokens: 6, billed_cache_write_tokens: 7 },
+  }) + '\n42\n{"subagent_usage":\n')
+  for (const role of [undefined, 'builder']) {
+    const damaged = showLane({ lane: 'lean6', role, deps: { crewRoot } })
+    assert.equal((damaged.match(/^ *Scout tokens: .*journal incomplete\)$/gm) ?? []).length, turns.length)
+    assert.match(damaged, /Scout tokens: input 4, output 5, cache read 6, cache write 7 \(1 of 1 scouts measured; journal incomplete\)/)
+  }
   assert.equal(showLane({ lane: 'lean6', role: 'builder', json: true, deps: { crewRoot } }), turns.map(raw).join(''))
 })
 

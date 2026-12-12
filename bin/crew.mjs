@@ -4,15 +4,17 @@
 //   crew onboard --check <draft.json>  calibrate project proof runners (ADR-057)
 //   crew start <brief.md>        run crew/start.mjs: start a lane from a P1 brief (ADR-052)
 //   crew show <lane> [<role>] [--json]  read a lane's recorded sessions (crew/show.mjs)
-//   crew record-pr <lane> --pr <url>  record a hand-opened PR for a stopped or quiet ready-for-operator lane (crew/record-pr.mjs)
+//   crew record-pr <lane> --pr <url>  record a hand-opened PR for a quiet stopped or ready-for-operator lane (crew/record-pr.mjs)
 //   crew finish <lane>           report a stopped or ready lane; record a proven dead run (crew/finish.mjs)
 //   crew finish <lane> --return <file|->  resume a stopped or ready lane with guidance from a file or stdin (-)
 //   crew finish <lane> --accept [--notes <file>]  publish a ready finish run
 //   crew finish <lane> --rebase   rebase and update a done lane's open, conflicting PR
 //   crew finish <lane> --abandon  end a stopped or ready lane unpublished
-//   crew closeout <lane>         remove a merged lean lane's worktree and branch, archive its lane directory (crew/closeout.mjs)
+//   crew closeout <lane>         remove a quiet merged lane's worktree and branch, archive its lane directory (crew/closeout.mjs)
 //   crew closeout <lane> --discard  archive a stopped lane with no PR or a CLOSED PR; delete only its local branch
-//                                accepts an accepted lane after its PR closes; refuses OPEN or MERGED PRs and live runs
+//                                accepts an accepted lane after its PR closes; refuses OPEN or MERGED PRs
+//                                both forms refuse live or uncertain ownership and report the checkpoint ref outcome
+//                                discard saves and records a final checkpoint before forcing dirty removal
 //                                a quiet lane without a journal can be discarded; unpushed tips are refused
 //                                an absent worktree is skipped on retry; use crew finish for other finish records
 //   crew lanes [--all] [--json]  list lean lanes from their journals (crew/lanes.mjs)

@@ -83,7 +83,7 @@ function firstRowTime(path) {
 export function journalState(rows) {
   // Ignore stage ends, advisor rows and in-flight checks after a stop when choosing the state.
   let lastIndex = rows.findLastIndex((row, index) => !stateless(rows, row, index) && !supersededReturn(rows, row, index))
-  if (lastIndex < 0) lastIndex = rows.findLastIndex((row) => row.event !== 'ci-progress' && row.event !== 'start-locator' && !baseCiCheck(row))
+  if (lastIndex < 0) lastIndex = rows.findLastIndex((row) => row.event !== 'ci-progress' && row.event !== 'start-locator' && row.event !== 'closeout-checkpoint' && !baseCiCheck(row))
   // `crew finish --accept` appends a `pr` row then a `finish-decision` row: a pr row after the last
   // finish-ready, followed only by those, is the lane's state.
   const ready = rows.findLastIndex((row) => row.event === 'finish-ready')

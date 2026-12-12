@@ -41,7 +41,9 @@ export function reapLaneSeats({ dir, alive, kill, spawnSync, sleep, now }) {
         marker = JSON.parse(readFileSync(markerFile, 'utf8'))
       } catch { continue }
       if (!isObject(marker) || marker.evidence?.kind !== 'pgid' || marker.evidence?.file !== file || marker.pid !== pgid || marker.phase !== 'running' || marker.dir !== dirname(file) || !Number.isSafeInteger(marker.owner?.pid) || marker.owner.pid <= 0 || ![marker.startedAt, marker.owner.startedAt, marker.at].every(Number.isFinite)) continue
-      try { if (alive(marker.owner.pid) !== false) continue } catch { continue }
+      const { pid, processStartedAt } = marker.owner
+      if (processStartedAt !== undefined && (!Number.isSafeInteger(processStartedAt) || processStartedAt <= 0)) continue
+      try { if (alive(pid, processStartedAt) !== false) continue } catch { continue }
       record.marker = marker
       record.valid = true
     }

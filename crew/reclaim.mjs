@@ -2,6 +2,7 @@ import { existsSync as fsExistsSync, readFileSync as fsReadFileSync, writeFileSy
 import { join } from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import { readJsonAt, JSON_STATES } from './json-leaf.mjs'
+import { probeAlive, selfStartedAt } from './run-pid.mjs'
 
 export const PHASES = { RESERVED: 'reserved', SPAWNING: 'spawning', RUNNING: 'running' }
 const VERDICTS = { FREE: 'free', RECLAIMABLE: 'reclaimable', BUSY: 'busy', UNRESOLVABLE: 'unresolvable' }
@@ -32,6 +33,7 @@ function normalDeps(deps) {
     renameSync: deps.renameSync || fsRenameSync,
     linkSync: deps.linkSync || fsLinkSync,
     kill: deps.kill || ((pid, signal) => process.kill(pid, signal)),
+    alive: deps.alive ?? probeAlive,
     now: deps.now || (() => Date.now()),
     uuid: deps.uuid || randomUUID,
     sleep: deps.sleep || defaultSleep,
@@ -41,7 +43,14 @@ function normalDeps(deps) {
 
 function ownerState(owner, d) {
   if (!owner || !Number.isSafeInteger(owner.pid) || owner.pid <= 0) return LIVENESS.UNKNOWN
-  // The probe stays authoritative even for our own pid: an injected kill can report it dead.
+  if (owner.processStartedAt !== undefined) {
+    try {
+      if (Number.isSafeInteger(owner.processStartedAt) && owner.processStartedAt > 0
+        && d.alive(owner.pid, owner.processStartedAt) === false) return LIVENESS.DEAD
+    } catch { /* not proven dead */ }
+    return LIVENESS.ALIVE
+  }
+  // Legacy owners have only a PID to probe.
   try { d.kill(owner.pid, 0); return LIVENESS.ALIVE } catch (err) {
     return err?.code === 'ESRCH' ? LIVENESS.DEAD : LIVENESS.ALIVE
   }
@@ -289,7 +298,8 @@ function reservationEngine({ dir, phases, evidencePolicy, deps, lock }) {
         const verdict = verdictOf(key, item)
         if (verdict.verdict !== VERDICTS.FREE) return { ok: false, reason: verdict.verdict === VERDICTS.UNRESOLVABLE ? 'unresolvable' : 'busy' }
         const reservation_id = d.uuid()
-        const marker = { ...record, reservation_id, key, phase: record.phase, owner: { pid: d.pid, startedAt: d.now() }, evidence: record.evidence, at: d.now() }
+        const owner = { pid: d.pid, startedAt: d.now(), ...(d.pid === process.pid ? { processStartedAt: selfStartedAt() } : {}) }
+        const marker = { ...record, reservation_id, key, phase: record.phase, owner, evidence: record.evidence, at: d.now() }
         if (!validPhase(marker.phase)) return { ok: false, reason: 'unresolvable' }
         try { writeNew(pathOf(key), marker) } catch (err) {
           if (err?.code === 'EEXIST') return { ok: false, reason: 'busy' }

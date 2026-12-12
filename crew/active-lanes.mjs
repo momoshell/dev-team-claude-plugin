@@ -61,9 +61,10 @@ function countActive({ crewRoot, commonDir, exclude }, d) {
   for (let lane of admissionCandidates(source, crewRoot)) {
     if (lane.lane === exclude) continue
     const { rows, error, skipped_malformed: malformed } = source.readJournalRows(lane)
-    if (error || (!rows.length && malformed)) continue
+    if (error === 'task journal was not recorded' || (!error && !rows.length && malformed)) continue
+    if (error) throw new Error(`lane ${lane.lane}: ${error}`)
     const { last, status, running } = journalState(rows)
-    const prelaunch = rows.every((row) => row.event === 'start-locator' || row.event === 'worktree-setup' || baseCiCheck(row))
+    const prelaunch = rows.every((row) => row.event === 'start-locator' || row.event === 'worktree-setup' || row.event === 'closeout-checkpoint' || baseCiCheck(row))
     const returning = status === 'returned' || (last?.event === 'finish-decision' && last.choice === 'return')
     if (!prelaunch && !returning && !running && status !== 'stopped' && status !== 'ready-for-operator') continue
     const locator = rows[0]?.event === 'start-locator' ? rows[0] : null

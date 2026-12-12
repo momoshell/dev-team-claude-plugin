@@ -63,6 +63,15 @@ test('HF1 appends exactly one operator pr row after the original bytes, live and
     put(join(dirname(ready), 'run.pid'), '123 1000\n')
     for (const [name, file] of [['a', live], ['b', sib], ['c', arch], ['d', bare], ['ready', ready]]) {
       const before = readFileSync(file, 'utf8')
+      if (file === live) {
+        const claim = join(dirname(live), 'finish-1.claim')
+        put(claim, '123 1000\n')
+        const result = run(w, name, URL1, { alive: (pid, at) => pid === 123 && at === 1000 })
+        assert.equal(result.status, 1)
+        assert.match(result.err, /not stopped/)
+        assert.equal(readFileSync(live, 'utf8'), before)
+        rmSync(claim)
+      }
       if (file === ready) {
         for (const liveness of [true, null]) {
           assert.equal(run(w, name, URL1, { alive: () => liveness }).status, 1)

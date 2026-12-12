@@ -213,20 +213,23 @@ still run; the base can move during review.
 
 ### 7. Choosing the loop
 
-1. At dispatch: `mechanical` only when the issue shows it and names no protected paths (built-in or project),
+1. At dispatch: `mechanical` only when the issue shows it and names no paths protected by the project,
    otherwise `build`.
 2. After planning: the planner may raise the lane to `judge` with its `judge` reason.
-3. Code raises the lane to `judge` if the accepted plan's `files_in_scope` or the build diff touches a protected path.
-   The built-ins include `crew/loop.mjs`, `crew/checks.mjs`, `crew/finish.mjs`, `crew/lean.mjs`, the proof module,
-   `crew/protocols.mjs`, `crew/acp/grants.mjs`, `hooks/`, `crew/agents/`, `.github/workflows/` and `docs/adr/`.
-   Amended 2026-11-04, operator decision D3: the checker, finish and lean modules are protected too.
+3. Code raises the lane to `judge` if the accepted plan's `files_in_scope` or the build diff touches a path protected by the project.
 
-Amended 2026-11-21 (#2530), operator decision: `.crew/project.json` may add
-`protectedPaths` to the built-in list. An entry is a literal repo-relative path:
-a trailing `/` protects a directory tree, otherwise it matches one exact file.
-No globs. An absent or empty list adds nothing. The list is not part of the
-onboarding hash. Start snapshots it for the lane, including finish passes and
-planning resumes. A lane that edits the list still uses its start snapshot.
+The former built-in list included `crew/loop.mjs`, the proof and proof reporter modules,
+`crew/protocols.mjs`, `crew/acp/grants.mjs`, `hooks/`, `crew/agents/`, `.github/workflows/` and `docs/adr/`.
+Operator decision D3 (2026-11-04) added `crew/checks.mjs`, `crew/finish.mjs` and `crew/lean.mjs`.
+The 2026-11-21 operator amendment (#2530) let `.crew/project.json` add
+`protectedPaths` to that list.
+
+Amended 2026-12-12 (#2763), operator decision: `protectedPaths` in `.crew/project.json`
+is the only source of protected paths. An absent or empty list protects nothing.
+An entry is a literal repo-relative path: a trailing `/` protects a directory tree,
+otherwise it matches one exact file. No globs. The list is not part of the onboarding
+hash. Start snapshots it for the lane, including finish passes and planning resumes.
+A lane that edits the list still uses its start snapshot.
 
 Code raises a lane and never lowers one. A build lane raised after its build continues on the judge loop from the
 proof. A mechanical lane has no plan, so when it is raised, its builder returns `insufficient`, or the lead bounces its builder to the planner, it restarts from

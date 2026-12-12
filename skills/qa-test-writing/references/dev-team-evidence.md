@@ -335,7 +335,7 @@ code that already exists.
 
 ### Protected paths
 
-A change touching a path in `PROTECTED` in `crew/loop.mjs` belongs at the judge tier.
+A change matching `protectedPaths` in `.crew/project.json` belongs at the judge tier.
 Decide that when you plan, not after the build.
 
 

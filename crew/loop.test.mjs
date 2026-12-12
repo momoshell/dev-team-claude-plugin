@@ -358,7 +358,7 @@ test('a tier raise and a finish run seat the roster recorded at start', async ()
   const roster = { overrides: { builder: { model: 'local/recorded', tiers: { judge: { model: 'local/raised' } } } }, files: [{ layer: 'project', path, sha256: 'a'.repeat(64) }] }
   writeFileSync(path, JSON.stringify({ builder: { model: 'local/changed' } }))
   for (const finish of [false, true]) {
-    const f = fakes({ spec: { ...(finish ? finishSpec({ filesInScope: ['crew/loop.mjs'] }) : {}), roster }, edit: (v) => { if (v.role === 'planner') v.details.files_in_scope = ['crew/loop.mjs']; return v } })
+    const f = fakes({ spec: { ...(finish ? finishSpec({ filesInScope: ['crew/loop.mjs'] }) : {}), protectedPaths: ['crew/loop.mjs'], roster }, edit: (v) => { if (v.role === 'planner') v.details.files_in_scope = ['crew/loop.mjs']; return v } })
     f.deps.resolveAgents = resolveAgents
     await f.go()
     assert.equal(f.requests.find((r) => r.role === 'builder').seat.id, 'raised')
@@ -379,7 +379,7 @@ test('a tier raise and a finish run seat the roster recorded at start', async ()
   const builder = join(dir, 'builder.md')
   writeFileSync(builder, readFileSync(builder, 'utf8').replace('model: openai/gpt-6.1-terra', 'model: local/changed').replace('"judge":{"effort":"xhigh"}', '"judge":null'))
   for (const finish of [false, true]) {
-    const f = fakes({ spec: { ...(finish ? finishSpec({ filesInScope: ['crew/loop.mjs'] }) : {}), roster: { overrides: {}, files: [], snapshot } }, edit: (v) => { if (v.role === 'planner') v.details.files_in_scope = ['crew/loop.mjs']; return v } })
+    const f = fakes({ spec: { ...(finish ? finishSpec({ filesInScope: ['crew/loop.mjs'] }) : {}), protectedPaths: ['crew/loop.mjs'], roster: { overrides: {}, files: [], snapshot } }, edit: (v) => { if (v.role === 'planner') v.details.files_in_scope = ['crew/loop.mjs']; return v } })
     f.deps.resolveAgents = (tier, _, overrides) => resolveAgents(tier, dir, overrides)
     await f.go()
     assert.equal(f.requests.find((r) => r.role === 'builder').seat.id, original.judge.seats.builder.id)
@@ -417,7 +417,7 @@ test('a mechanical lane discards its build and restarts from planning: as judge 
     let builds = 0
     const project = mode === 'project-path'
     const paths = project ? ['migrations/0007.sql', 'config/billing.toml'] : mode === 'insufficient' ? null : ['crew/loop.mjs']
-    const f = fakes({ spec: { tier: 'mechanical', ...(project ? { protectedPaths: ['migrations/', 'config/billing.toml'] } : {}) }, unseated: ['planner', 'reviewer', 'lead'], bounds: { builder: 1 },
+    const f = fakes({ spec: { tier: 'mechanical', ...(paths ? { protectedPaths: project ? ['migrations/', 'config/billing.toml'] : ['crew/loop.mjs'] } : {}) }, unseated: ['planner', 'reviewer', 'lead'], bounds: { builder: 1 },
       reviewPaths: paths ? [paths.map((path) => ` M ${path}\0`).join('') + (project ? ' M config/billing.toml.bak\0' : ''), ' M lib.mjs\0'] : undefined,
       discard: mode.startsWith('discard-') ? (input) => input.args.includes(mode.slice(8)) ? { ...green(), status: 'red', reason: 'exit-nonzero', code: 1 } : green() : undefined,
       edit: (v) => {
@@ -1533,13 +1533,13 @@ test('a task directory that cannot be made stops the lane before any seat', asyn
 
 test('a protected path the suite writes after the review-time path check stops the lane before the commit', async () => {
   for (const spec of [{ tier: 'mechanical' }, {}]) {
-    const f = fakes({ spec, unseated: spec.tier ? ['planner', 'reviewer', 'lead'] : [], paths: ' M lib.mjs\0 M crew/loop.mjs\0',
+    const f = fakes({ spec: { ...spec, protectedPaths: ['crew/loop.mjs'] }, unseated: spec.tier ? ['planner', 'reviewer', 'lead'] : [], paths: ' M lib.mjs\0 M crew/loop.mjs\0',
       edit: (v) => { if (v.role === 'builder') v.details.subject = 'docs(crew): fix typo'; return v } })
     assert.deepEqual(await f.go(), stopped('dirty-worktree'), spec.tier ?? 'build')
     assert.equal(f.calls.includes('commit'), false)
     assert.equal(f.rows.some((r) => r.event === 'tier-raised'), false)
   }
-  const raised = fakes({ reviewPaths: ' M crew/loop.mjs\0', paths: 'M  crew/loop.mjs\0' })
+  const raised = fakes({ spec: { protectedPaths: ['crew/loop.mjs'] }, reviewPaths: ' M crew/loop.mjs\0', paths: 'M  crew/loop.mjs\0' })
   assert.equal((await raised.go()).status, 'done')
 })
 
@@ -2266,13 +2266,13 @@ test('an uncounted finish review that asks for changes with the cap spent stops 
 
 // MUTATION: raise a planless finish and its next builder boots judge seats that refuse without a plan.
 test('a mechanical finish whose diff reaches a protected path stops raise-needs-plan before the raise or the review', async () => {
-  const f = fakes({ spec: { ...finishSpec({ planPath: null }), tier: 'mechanical' }, reviewPaths: ' M crew/loop.mjs\0' })
+  const f = fakes({ spec: { ...finishSpec({ planPath: null }), tier: 'mechanical', protectedPaths: ['crew/loop.mjs'] }, reviewPaths: ' M crew/loop.mjs\0' })
   assert.deepEqual(await f.go(), stopped('raise-needs-plan'))
   assert.deepEqual(f.requests.map((r) => r.role), ['builder'])
   assert.equal(f.rows.some((r) => r.event === 'tier-raised'), false)
   assert.deepEqual(f.rows.findLast((r) => r.status === 'stopped').observation, { reason: 'protected-path', paths: ['crew/loop.mjs'] })
   assert.equal(f.writes.size, 0)
-  const planned = fakes({ spec: { ...finishSpec(), tier: 'build' }, reviewPaths: ' M crew/loop.mjs\0' })
+  const planned = fakes({ spec: { ...finishSpec(), tier: 'build', protectedPaths: ['crew/loop.mjs'] }, reviewPaths: ' M crew/loop.mjs\0' })
   assert.equal((await planned.go()).status, 'done')
 })
 

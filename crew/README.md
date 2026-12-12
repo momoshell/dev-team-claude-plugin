@@ -373,9 +373,9 @@ default model, agent (`claude`, `pi` or `muse`), effort, skills, `requires`
 and extensions, and the body is the charter. Tiers are
 `mechanical`, `build` and `judge`; a tier entry overrides how a seat runs there
 or unseats it. `crew/agents.mjs` resolves a tier and `crew/protocols.mjs` holds
-the brief, envelope and agent-definition validators. ADR-055 §7 raises lanes to judge for the planner's reason or protected paths; it never lowers them.
+the brief, envelope and agent-definition validators. ADR-055 §7 raises lanes to judge for the planner's reason or a match against the project's protected paths; it never lowers them.
 
-Optional `protectedPaths` in `.crew/project.json` adds to the built-in protected paths. Use literal repo-relative entries, not globs. For example, `["migrations/", "config/billing.toml"]` protects the entire migrations directory and only the billing file under config. An absent or empty list adds nothing. `crew onboard` validates and keeps the list without hashing it. `crew start` snapshots it for the lane, including planning resumes and finish passes. Later edits affect only new lanes and do not require re-onboarding.
+`protectedPaths` in `.crew/project.json` is the only source of protected paths. An absent or empty list protects nothing. Use literal repo-relative entries, not globs. For example, `["migrations/", "config/billing.toml"]` protects the entire migrations directory and only the billing file under config. `crew onboard` validates and keeps the list without hashing it. `crew start` snapshots it for the lane, including planning resumes and finish passes. Later edits affect only new lanes and do not require re-onboarding.
 
 Set `laneOverlapStop: true` in `.crew/project.json` to check a planner's accepted
 file list before the next build. Crew compares it with other open lanes'

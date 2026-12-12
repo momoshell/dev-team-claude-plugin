@@ -285,9 +285,6 @@ function worktreeRecords(stdout) {
   return parseStatus(stdout).filter(({ y }) => y !== ' ').map(({ x, y, path, from }) => `${x}${y} ${path}${from === null ? '' : `\0${from}`}`)
 }
 
-// ADR-055 §7: exact files and directory trees that require judge review.
-const PROTECTED = ['crew/loop.mjs', 'crew/checks.mjs', 'crew/finish.mjs', 'crew/lean.mjs', 'crew/proof.mjs', 'crew/proof-reporter.mjs', 'crew/protocols.mjs', 'crew/acp/grants.mjs', 'hooks/', 'crew/agents/', '.github/workflows/', 'docs/adr/']
-
 const oneLine = (v) => String(v ?? '').replace(/\s*[\r\n]+\s*/g, ' ').trim()
 
 function briefAsk(brief) {
@@ -397,7 +394,8 @@ export async function runLoop(spec, deps = {}) {
     && (spec.closes === undefined || Array.isArray(spec.closes))
     && (!Object.hasOwn(spec, 'roster') || rosterSound(spec.roster))
   if (!sound) return early('invalid-input')
-  const protectedEntries = [...PROTECTED, ...(spec.protectedPaths ?? [])]
+  // ADR-055 §7: the project's exact files and directory trees that require judge review.
+  const protectedEntries = spec.protectedPaths ?? []
   const protectedPaths = (paths) => (paths ?? []).map((path) => path.replace(/^(\.\/)+/, '')).filter((path) => protectedEntries.some((entry) => entry.endsWith('/') ? path === entry.slice(0, -1) || path.startsWith(entry) : path === entry))
   const fin = spec.finish
   const planning = finishEntry ? fin?.planning : null

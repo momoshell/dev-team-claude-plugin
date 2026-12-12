@@ -143,11 +143,12 @@ the fetch fails; it does not probe seats. The probe is implemented in
    list or use `[]` to leave suite behavior unchanged. Onboarding validates and
    keeps the list without hashing it. Start snapshots it for the lane and its
    finish passes.
-   Optionally set `protectedPaths` to add to the built-in paths that require
-   judge review. Use literal repo-relative entries, not globs. For example,
-   `["migrations/", "config/billing.toml"]` protects the entire migrations
-   directory and only the billing file under config.
-   An absent or empty list adds nothing. Onboarding validates and keeps the
+   Ask the operator which paths should require judge review, such as CI
+   configuration, migrations, auth or billing. Set `protectedPaths` to that
+   list; Crew supplies no defaults. Use literal repo-relative entries, not
+   globs. For example, `["migrations/", "config/billing.toml"]` protects the
+   entire migrations directory and only the billing file under config.
+   An absent or empty list protects nothing. Onboarding validates and keeps the
    list without hashing it. Start snapshots it for the lane and its finish
    passes and planning resumes.
    Set `laneOverlapStop: true` to check accepted planner scopes against other

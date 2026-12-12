@@ -875,7 +875,10 @@ function publishedBuild(rows, last, prRow, tier) {
   const commitAt = buildRows.findLastIndex((row) => row.event === 'commit')
   if (!explicit && (commitAt < 0 || (repaired && buildRows[commitAt].head !== head))) fail()
   const buildStage = (row) => ['build', 'suite-repair', 'ci-repair'].includes(row.stage)
-  const builder = (row) => buildStage(row) && row.event === 'envelope' && row.role === 'builder'
+  // A marked conflict return is eligible once it reaches a checked publication,
+  // unlike the conflict-only turn that did not replace the build evidence.
+  const builder = (row) => (buildStage(row) || (row.stage === 'conflict' && row.conflictFollowUp === true))
+    && row.event === 'envelope' && row.role === 'builder'
   const build = explicit ? rows.findLast((row) => builder(row) && row.id === buildId)
     : buildRows.slice(0, commitAt).findLast(builder)
   if (typeof build?.id !== 'string' || build.id !== build.parsed?.id || build.parsed.status !== 'done' || build.error || !Array.isArray(build.defects) || build.defects.length || validateEnvelope('builder', build.parsed, { archived: true }).defects.length) fail()
@@ -942,7 +945,8 @@ function publishedBodySeed(rows, last, publication, recordedTier, closeout = fal
       : -1
     const through = !readingBody ? end : lastPush >= 0 ? at + 1 + lastPush : readyAt >= 0 ? readyAt : at + 1 + laterEdit
     const logical = new Map(), returnedNotes = []
-    for (const row of history.slice(start, through + 1)) {
+    for (let i = start; i <= through; i++) {
+      const row = history[i]
       if (row.event === 'stage-end' && ['review', 'second-review'].includes(row.stage)) {
         const result = row.outcome
         logical.set(row.stage === 'review' ? 'reviewer' : 'tech-lead', !result?.reused && !result?.halt && result?.envelope?.status === 'done' ? result.envelope.details : null)
@@ -958,7 +962,7 @@ function publishedBodySeed(rows, last, publication, recordedTier, closeout = fal
         remember(role, findings, Array.isArray(accepted?.closed) ? accepted.closed : [])
         // Older journals could accept reversed reuse ranges. Do not seed invalid items.
         if (!closeout && Array.isArray(accepted?.quality)) mergeQuality(reviewQuality, role, accepted.quality.filter(validQualityItem))
-      } else if (!closeout && row.event === 'envelope' && row.role === 'builder' && !row.error && Array.isArray(row.defects) && row.defects.length === 0
+      } else if (!closeout && (pr.rebased === true || i < at) && row.event === 'envelope' && row.role === 'builder' && !row.error && Array.isArray(row.defects) && row.defects.length === 0
         && row.id === row.parsed?.id && validateEnvelope('builder', row.parsed, { archived: true }).defects.length === 0) {
         const turn = /\.builder\.(\d+)$/.exec(row.id)?.[1], text = row.parsed.details.notes
         if (turn && text?.trim()) returnedNotes.push({ text, file: `task/builder-${turn}.json` })

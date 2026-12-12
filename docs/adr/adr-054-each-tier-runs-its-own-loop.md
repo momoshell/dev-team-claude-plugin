@@ -124,6 +124,9 @@ per target SHA. A measured base failure stops `base-red`
 with `onto`, `command` and `outputTail`, without a seat turn. A green or
 unmeasured base leaves the ordinary routing unchanged.
 
+**Clarification (2026-12-12, #2778):** This comparison runs only before
+publication. It does not run during post-push CI repair.
+
 **Amendment (2026-12-12, #2722):** The [ADR-058 proof timeout retry](README.md)
 is separate from fast checks and from the sleep re-run. Only an all-timeout
 set of unproven rows gets one retry at a larger budget.
@@ -341,8 +344,8 @@ turns are allowed per run; a third repairable red stops `ci-red`.
 
 The journal separates waits, reruns and base comparisons in `ci` check rows.
 `crew steps` counts waits as CI checks and repeat `ci-repair` builders as
-`ci-red`. A terminal stop does not close the PR. Lane mode and finish
-publication are unchanged.
+`ci-red`. A terminal stop still leaves the PR open for manual recovery. Lane
+mode and finish publication are unchanged.
 
 **Amendment (2026-12-12, issues #2546 and #2750):** After a confirmed CI repair
 push, an open PR can still report the parent head. Allow up to ten awake minutes
@@ -357,3 +360,7 @@ At capacity, `crew start` and a slot-taking `crew finish --return` refuse with
 `max-active-lanes`. The count is shared across the checkout's worktrees. Active
 runs use slots; a parked CI wait does not. Recording a `chain` decision for a
 stopped overlap does not take a slot; returning to work does.
+
+**Clarification (2026-12-12, #2778; decision in #2751):** `crew finish --rebase`
+also refuses with `max-active-lanes` at capacity. It excludes the target lane
+from the count.

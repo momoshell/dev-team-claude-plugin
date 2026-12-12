@@ -11,6 +11,8 @@ import { tmpdir } from 'node:os'
 import { basename, delimiter, dirname, join, relative, resolve } from 'node:path'
 import { ROOT, git, scratchDir } from '../../test/helpers.mjs'
 import { runAcpSeat } from './seat.mjs'
+import { ACP_UPDATE_KINDS, acpClient } from '../acp-client.mjs'
+import { stateless } from '../lean-journal-order.mjs'
 import { parseAgent } from '../protocols.mjs'
 import * as claude from '../adapters/adapter-claude.mjs'
 import * as muse from '../adapters/adapter-muse.mjs'
@@ -145,10 +147,6 @@ async function replaySeat(name, options = {}) {
       },
       closeSync: () => {},
       existsSync: (path) => existsSync(path) || String(path).endsWith('cmd.fifo'),
-      readFileSync: (path, ...args) => {
-        if (String(path).endsWith('stream.jsonl')) stream = path
-        return readFileSync(path, ...args)
-      },
       mkdirSync: (path, opts) => {
         mkdirSync(path, opts)
         if (basename(dirname(path)) === 'acp') {
@@ -161,6 +159,7 @@ async function replaySeat(name, options = {}) {
         if (pid !== -901) return true
         if (signal === 0) {
           if (groupGone) throw Object.assign(new Error('no such process'), { code: 'ESRCH' })
+          if (options.probeError) throw Object.assign(new Error('probe failed'), { code: options.probeError })
           return true
         }
         if (stream && !options.noExit) { writeFileSync(join(dirname(stream), 'exit'), '0'); groupGone = true }
@@ -656,11 +655,11 @@ test('the Pi launch runs this checkout bridge with the full provider/id model an
       assert.deepEqual(run.rows.slice(1), run.expected)
     })
     if (interpreter === execPath) {
-      assert.equal(readFileSync(journal, 'utf8'), '')
+      assert.deepEqual(readFileSync(journal, 'utf8').split('\n').filter(Boolean).map(JSON.parse).filter((row) => row.node_binary_substitution), [])
       rmSync(execPath)
     }
   }
-  const [{ at, ...diagnostic }, ...extraRows] = readFileSync(journal, 'utf8').trim().split('\n').map((line) => JSON.parse(line))
+  const [{ at, ...diagnostic }, ...extraRows] = readFileSync(journal, 'utf8').trim().split('\n').map(JSON.parse).filter((row) => row.node_binary_substitution)
   assert.equal(typeof at, 'number')
   assert.deepEqual(diagnostic, { node_binary_substitution: { old_path: execPath, new_path: node } })
   assert.deepEqual(extraRows, [])
@@ -848,12 +847,49 @@ test('a prompt transport failure is preserved and the client is still closed', a
 })
 
 test('the runtime is removed once teardown is proven and retained when it is not', async () => {
-  await use('claude-turn', {}, (run) => assert.deepEqual(run.leftover, []))
-  await use('claude-turn', { noExit: true }, (run) => {
-    assert.equal(run.error, undefined)
-    assert.equal(run.leftover.length, 1)
-    assert.ok(existsSync(run.leftover[0]))
-  })
+  const taskDir = scratchDir('acp-seat-journal-')
+  const journal = join(taskDir, 'journal.jsonl')
+  const role = 'builder'
+  const diagnostics = [
+    { acp_unknown_request: { role, method: 'future/request' } },
+    { acp_unknown_notification: { role, method: 'future/notification' } },
+    { acp_cancel_failed: { role, reason: 'EIO', bytesWritten: 0 } },
+    { acp_cancel_skipped: { role, reason: 'torn-frame', bytesWritten: 5 } },
+  ].map((row) => ({ at: 1234, ...row }))
+  const clientFactory = (spec) => {
+    for (const row of diagnostics) spec.deps.log?.(row)
+    return acpClient(spec)
+  }
+  try {
+    for (const [name, outcome, reason, options] of [
+      ['claude-turn', 'proven', 'exit-marker', { unknown: true, permissions: [edit(join(taskDir, 'plan.md'), 'file_path')], deps: { clientFactory } }],
+      ['claude-turn', 'failed', 'probe', { noExit: true }],
+      ['claude-turn', 'unproven', 'probe', { noExit: true, probeError: 'EIO' }],
+      ['claude-refusal-ratelimit', 'proven', 'exit-marker', {}],
+    ]) {
+      await use(name, { taskDir, definition: { role, writes: 'repo' }, ...options }, (run) => {
+        assert.equal(run.error, undefined)
+        assert.equal(run.leftover.length, outcome === 'proven' ? 0 : 1)
+        for (const dir of run.leftover) assert.ok(existsSync(dir))
+        const refused = fixture(name).find(({ frame }) => frame?.error)?.frame.error
+        const refusal = refused ? { code: refused.code, message: refused.message, errorKind: refused.data.errorKind } : null
+        assert.equal(run.result.stopReason, refused ? null : 'end_turn')
+        assert.deepEqual(run.result.refusal, refusal)
+        assert.deepEqual(run.rows.filter((row) => row.update), run.expected)
+        assert.ok(run.rows.every((row) => !Object.keys(row).some((key) => key.startsWith('acp_'))))
+
+        const rows = existsSync(journal) ? readFileSync(journal, 'utf8').trim().split('\n').map(JSON.parse) : []
+        assert.deepEqual(rows.filter((row) => row.acp_teardown).map((row) => row.acp_teardown), [{ role, outcome, reason }])
+        assert.deepEqual(rows.filter((row) => row.at === 1234), options.deps ? diagnostics : [])
+        assert.ok(rows.every((row, i) => Number.isFinite(row.at) && stateless(rows, row, i)))
+        assert.deepEqual(rows.filter((row) => row.acp_turn_refused).map((row) => row.acp_turn_refused), refusal ? [{ role, ...refusal }] : [])
+        assert.deepEqual(rows.filter((row) => row.acp_permission).map((row) => row.acp_permission), options.permissions ? [{ role, policy: 'injected', optionId: 'yes', tool: 'edit' }] : [])
+        assert.deepEqual(rows.filter((row) => row.acp_unknown_update).map((row) => row.acp_unknown_update), run.expected
+          .map(({ update }) => update.sessionUpdate).filter((kind) => !ACP_UPDATE_KINDS.includes(kind)).map((sessionUpdate) => ({ role, sessionUpdate })))
+      })
+      rmSync(journal, { force: true })
+    }
+  } finally { rmSync(taskDir, { recursive: true, force: true }) }
 })
 
 test('the session file and granted skill sources survive the run', async () => {
@@ -959,8 +995,10 @@ test("a task-dir or repo seat never writes the lane journal or another seat's re
     const denied = [join(tree.task, 'journal.jsonl'), relative(tree.work, join(tree.task, 'journal.jsonl')), join(tree.task, 'JOURNAL.jsonl'), join(tree.work, 'journal-alias'), ...['reviewer-1.json', 'builder-2.json', 'tech-lead-1.json'].map((name) => join(tree.task, name))]
     const allowed = ['planner-1.json', 'plan.md', 'new/artifact.json', 'reviewer-notes.md'].map((name) => join(tree.task, name))
     for (const [name, key] of [['pi-turn', 'path'], ['claude-turn', 'file_path']]) for (const writes of ['task-dir', 'repo']) for (const kind of ['edit', 'write', 'delete']) {
-      const { verdicts } = await decide(tree, writes, [...denied, ...allowed].map((path) => ({ ...edit(path, key), kind })), { name })
-      assert.deepEqual(verdicts, [...denied.map(() => 'reject'), ...allowed.map(() => 'allow')], `${name}/${writes}/${kind}`)
+      const { verdicts, run } = await decide(tree, writes, [...denied, ...allowed].map((path) => ({ ...edit(path, key), kind })), { name })
+      const label = `${name}/${writes}/${kind}`
+      if (name === 'claude-turn') assertClaudeApproval(run, TOOL_DEFAULTS[writes], writes, label)
+      assert.deepEqual(verdicts, [...denied.map(() => 'reject'), ...allowed.map(() => 'allow')], label)
     }
   })
 })
@@ -996,8 +1034,9 @@ test('a task-dir or repo seat never edits, writes or deletes a lean session reco
           for (const writes of ['task-dir', 'repo']) {
             for (const kind of ['edit', 'write', 'delete']) {
               const request = (path) => ({ ...edit(path, key), kind })
-              const { verdicts } = (await decide({ work, task: taskDir }, writes, [...denied, ...allowed].map(request), { name }))
+              const { verdicts, run } = await decide({ work, task: taskDir }, writes, [...denied, ...allowed].map(request), { name })
               const label = `${placement}/${existing}/${name}/${writes}/${kind}`
+              if (name === 'claude-turn') assertClaudeApproval(run, TOOL_DEFAULTS[writes], writes, label)
               assert.deepEqual(verdicts, [...denied.map(() => 'reject'), ...allowed.map(() => 'allow')], label)
             }
           }
@@ -1232,25 +1271,27 @@ const TOOL_DEFAULTS = {
   none: ['Read', 'Glob', 'Grep'],
 }
 
-const MUTATORS = ['Write', 'Edit', 'NotebookEdit', 'Bash']
-const approved = (tools) => tools.filter((tool) => !MUTATORS.includes(tool))
+// Replay pins the options sent to Claude. Only the live turn showed that the SDK asked.
+function assertClaudeApproval(run, available, writes, label) {
+  const modes = run.sent.filter((frame) => frame.method === 'session/set_mode').map((frame) => frame.params.modeId)
+  assert.deepEqual(modes, ['default'], label)
+  const launched = launchTools(run)
+  assert.deepEqual(launched.tools, available, label)
+  const unasked = writes === 'repo' ? /^(?:Write|Edit|NotebookEdit)\b/ : /^(?:Write|Edit|NotebookEdit|Bash)\b/
+  assert.deepEqual(launched.allowedTools, available.filter((tool) => !unasked.test(tool)), label)
+}
 
-const setModes = (run) => run.sent.filter((frame) => frame.method === 'session/set_mode').map((frame) => frame.params.modeId)
-
-test('a Claude seat asks for every edit unless its definition writes repo, whatever its role or tools', async () => {
-  const explicit = ['Read', 'Glob', 'Grep', 'Write', 'Edit', 'Bash', 'NotebookEdit']
+test('a Claude seat asks for every edit whatever its role or tools', async () => {
+  const explicit = ['Read', 'Glob', 'Grep', 'Write', 'Edit', 'Bash', 'NotebookEdit', 'Write(task/*.md)', 'Edit(task/*.md)', 'NotebookEdit(task/*.ipynb)', 'Bash(git status:*)']
   for (const role of ['reviewer', 'lead', 'tech-lead', 'builder']) {
     for (const tools of [undefined, explicit]) {
-      for (const [writes, mode] of [['task-dir', 'default'], ['none', 'default'], [undefined, 'default'], ['bogus', 'default'], ['repo', 'acceptEdits']]) {
+      for (const writes of ['task-dir', 'none', undefined, 'bogus', 'repo']) {
         const definition = { role, writes, ...(tools ? { tools } : {}) }
         await use('claude-turn', { definition }, (run) => {
           const label = JSON.stringify(definition)
           assert.equal(run.error, undefined, label)
-          assert.deepEqual(setModes(run), [mode], label)
-          const launched = launchTools(run)
           const available = tools ?? TOOL_DEFAULTS[['task-dir', 'repo'].includes(writes) ? writes : 'none']
-          assert.deepEqual(launched.tools, available, label)
-          assert.deepEqual(launched.allowedTools, writes === 'repo' ? available : approved(available), label)
+          assertClaudeApproval(run, available, writes, label)
         })
       }
     }
@@ -1984,8 +2025,8 @@ test('a claude scout completion does not treat the last SDK response as total us
     }))
     await use('claude-turn', { taskDir, definition: { role: 'reviewer', extensions: ['subagent'] }, permissions: [{ kind: 'read', rawInput: { path: '/tmp/a' }, _update: updates }] }, (run) => {
       assert.equal(run.error, undefined)
-      const rows = readFileSync(join(taskDir, 'journal.jsonl'), 'utf8').trim().split('\n').map(JSON.parse)
-      assert.deepEqual(rows.map((row) => row.subagent_usage?.spawn_id), ['completed', 'background'])
+      const rows = readFileSync(join(taskDir, 'journal.jsonl'), 'utf8').trim().split('\n').map(JSON.parse).filter((row) => row.subagent_usage)
+      assert.deepEqual(rows.map((row) => row.subagent_usage.spawn_id), ['completed', 'background'])
       for (const row of rows) {
         assert.equal(row.usage, null)
         assert.equal(row.usage_reason, 'sdk-reports-no-subagent-usage')
@@ -2105,13 +2146,24 @@ test('a muse seat granted subagent launches crew-extras agent with the registere
   })
   const binDir = scratchDir('muse-pi-bin-')
   try {
-    for (const available of [false, true]) {
-      if (available) symlinkSync(BIN, join(binDir, 'pi'))
-      await use('pi-turn', { agent: 'muse', model: 'meta/muse-spark-1.3', definition: { role: 'builder', extensions: ['subagent'] }, binaries: { muse: BIN }, deps: { env: { PATH: binDir } } }, (run) => {
-        assert.equal(run.error, undefined)
-        assert.equal(sessionNew(run).params.mcpServers[0].env.find((entry) => entry.name === 'CREW_PI_BINARY')?.value, available ? join(binDir, 'pi') : '')
-      })
-    }
+    const options = { agent: 'muse', model: 'meta/muse-spark-1.3', binaries: { muse: BIN }, deps: { env: { PATH: binDir } } }
+    const definition = { role: 'builder', extensions: ['subagent'] }
+    await use('pi-turn', { ...options, definition }, (run) => {
+      assert.equal(run.error?.reason, 'grant-unsupported')
+      assert.equal(run.launches.length, 0)
+    })
+    await use('pi-turn', { ...options, definition: { role: 'builder' } }, (run) => {
+      assert.equal(run.error, undefined)
+      assert.equal(run.launches.length, 1)
+      assert.deepEqual(sessionNew(run).params.mcpServers, [])
+    })
+    symlinkSync(BIN, join(binDir, 'pi'))
+    await use('pi-turn', { ...options, definition }, (run) => {
+      assert.equal(run.error, undefined)
+      const { env } = sessionNew(run).params.mcpServers[0]
+      assert.equal(env.find((entry) => entry.name === 'CREW_PI_BINARY')?.value, join(binDir, 'pi'))
+      assert.deepEqual(JSON.parse(env.find((entry) => entry.name === 'CREW_PI_AGENTS').value).map((entry) => entry.name), ['scout'])
+    })
   } finally { rmSync(binDir, { recursive: true, force: true }) }
   const register = structuredClone(REGISTER)
   for (const role of Object.values(register.roles)) for (const group of [role, ...Object.values(role.by_agent ?? {})]) group.agents = []

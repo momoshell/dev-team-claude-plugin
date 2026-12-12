@@ -4,7 +4,9 @@ import { extname } from 'node:path'
 
 const CODE_EXTENSIONS = Object.freeze(['.js', '.mjs', '.ts'])
 const UNSUPPORTED_EXPORT_FORMS = Object.freeze(['var', 'star', 'interface'])
-const EXPORTED_DECLARATION = /^export\s+(?:(?:async)\s+)?(function|const|let|class|var|interface)\s+([A-Za-z_$][\w$]*)/gm
+const DECLARATION = /(?:(declare)\s+)?(?:(?:async|abstract)\s+)?(function\s*\*|function|const|let|class|var|interface|type|enum)(?:\s+|(?<=\*))([A-Za-z_$][\w$]*)/
+const EXPORTED_DECLARATION = new RegExp(`^export\\s+${DECLARATION.source}`, 'gm')
+const LOCAL_DECLARATION = new RegExp(`(?:^|(?<=[;\\n]))[ \\t]*(?:export\\s+)?${DECLARATION.source}`, 'gm')
 const EXPORTED_DEFAULT = /^export\s+default\b/gm
 const EXPORTED_LIST = /^export\s*\{/gm
 
@@ -313,7 +315,7 @@ function scanExportListEnd(source, masked, start) {
 }
 
 function declarationBlockKind(masked, start, kind) {
-  if (kind === 'function' || kind === 'class') return kind
+  if (kind === 'function' || kind === 'class' || kind === 'enum') return kind
   if (kind !== 'default') return null
   let cursor = masked.indexOf('default', start)
   if (cursor < 0) return null
@@ -380,7 +382,7 @@ function declarationEnd(source, masked, start, kind) {
       return index + 1
     } else if (character === '\n' && stack.length === 0 && sawCode) {
       const next = skipLexicalWhitespace(masked, index + 1)
-      const startsDeclaration = /^export\b|^(?:const|let|function|class|var|interface)\b/.test(masked.slice(next))
+      const startsDeclaration = /^(?:export|import|const|let|function|class|var|interface|type|enum|async|abstract|declare)\b/.test(masked.slice(next, next + 10))
       const previous = masked.slice(start, index).trimEnd().at(-1)
       if (startsDeclaration && previous && !'=,+-*/%?:.'.includes(previous)) return index
     }
@@ -399,9 +401,6 @@ function signatureFor(source, masked, start, end, kind, lineOf) {
   if (declarationBlockKind(masked, start, kind)) {
     const open = declarationBodyOpen(masked, start, declarationBlockKind(masked, start, kind))
     if (open >= 0 && open < end) signatureEnd = open + 1
-  } else if (kind === 'const' || kind === 'let') {
-    const equals = masked.indexOf('=', start)
-    if (equals >= 0 && equals < end) signatureEnd = equals + 1
   }
   return {
     signatureSpan: spanFor(source, start, signatureEnd, lineOf),
@@ -416,47 +415,66 @@ function addLocalDeclaration(locals, name, start, span) {
   locals.set(name, list)
 }
 
-function variableNames(source, masked, start, end, kind) {
-  if (kind !== 'const' && kind !== 'let') return []
-  const keyword = masked.slice(start, end).match(/\b(?:const|let)\b/)
-  if (!keyword) return []
-  const keywordEnd = start + keyword.index + keyword[0].length
-  const names = []
-  let cursor = keywordEnd
-  let expectName = true
+const declarationKind = ([, ambient, form]) => ambient && form === 'function' ? 'declare' : form.replace(/\s*\*$/, '')
+const variable = (kind) => kind === 'const' || kind === 'let'
+
+function variableBindings(masked, start, end, kind) {
+  const keyword = /(?:export\s+)?(?:declare\s+)?(?:const|let)\b/y
+  keyword.lastIndex = start
+  keyword.exec(masked)
+  const keywordEnd = keyword.lastIndex
+  const binding = /[A-Za-z_$][\w$]*/y
+  const bindings = []
+  const nameAt = (from) => {
+    const start = skipLexicalWhitespace(masked, from)
+    binding.lastIndex = start
+    const name = binding.exec(masked)?.[0]
+    if (!name) return null
+    let after = skipLexicalWhitespace(masked, binding.lastIndex)
+    if (masked[after] === '!') after = skipLexicalWhitespace(masked, after + 1)
+    // The first name already matched the declaration. For later names, check
+    // for a binding marker: the line scan does not parse TS angle brackets.
+    if (from === keywordEnd || masked[after] === ':' || masked[after] === '=' || (kind === 'let' && (after >= end || /[,;]/.test(masked[after])))) return { name, start }
+    return null
+  }
+  let current = nameAt(keywordEnd)
+  let first = true
+  let equals = null
   const stack = []
-  for (; cursor < end; cursor += 1) {
+  const add = (pieceEnd) => {
+    if (current) bindings.push({ ...current, end: equals ?? pieceEnd, first })
+  }
+  for (let cursor = keywordEnd; cursor < end; cursor += 1) {
     const character = masked[cursor]
     if (character === '(') stack.push(')')
     else if (character === '[') stack.push(']')
     else if (character === '{') stack.push('}')
     else if (character === ')' || character === ']' || character === '}') stack.pop()
-    if (stack.length !== 0) continue
-    if (expectName) {
-      const match = masked.slice(cursor).match(/^[ \t]*([A-Za-z_$][\w$]*)/)
-      if (match) {
-        names.push(match[1])
-        cursor += match[0].length - 1
-        expectName = false
-      }
-    } else if (character === ',') {
-      expectName = true
+    else if (stack.length === 0 && character === '=' && masked[cursor + 1] !== '>') equals ??= cursor + 1
+    else if (stack.length === 0 && character === ',') {
+      const next = nameAt(cursor + 1)
+      if (!next) continue
+      add(cursor)
+      current = next
+      first = false
+      equals = null
     }
   }
-  return names
+  add(end)
+  return { keywordEnd, bindings }
 }
 
-function localDeclarationMap(source, masked, lineOf) {
+function localDeclarationMap(source, masked, lineOf, unsupported) {
   const locals = new Map()
-  const declaration = /(?:^|(?<=[;\n]))[ \t]*(?:export\s+)?(?:(?:async)\s+)?(function|class|const|let)\s+([A-Za-z_$][\w$]*)/gm
-  for (const match of masked.matchAll(declaration)) {
-    const start = match.index + match[0].search(/(?:export|function|class|const|let)/)
-    const kind = match[1]
+  for (const match of masked.matchAll(LOCAL_DECLARATION)) {
+    const kind = declarationKind(match)
+    if (unsupported.has(kind)) continue
+    const start = match.index + match[0].length - match[0].trimStart().length
     const end = declarationEnd(source, masked, start, kind)
     if (end === null) continue
     const span = spanFor(source, start, end, lineOf)
-    for (const name of variableNames(source, masked, start, end, kind)) addLocalDeclaration(locals, name, start, span)
-    if (kind === 'function' || kind === 'class') addLocalDeclaration(locals, match[2], start, span)
+    const names = variable(kind) ? variableBindings(masked, start, end, kind).bindings.map(({ name }) => name) : [match[3]]
+    for (const name of names) addLocalDeclaration(locals, name, start, span)
   }
   return locals
 }
@@ -484,21 +502,30 @@ function exportedSymbolEntries(source) {
   const entries = []
   const lineOf = lineIndex(source)
   const masked = maskLexical(source)
-  const locals = localDeclarationMap(source, masked, lineOf)
   const unsupported = new Set(UNSUPPORTED_EXPORT_FORMS)
+  const locals = localDeclarationMap(source, masked, lineOf, unsupported)
   const add = (name, start, end, kind, bodySpan = null) => {
     const signature = signatureFor(source, masked, start, end, kind, lineOf)
     entries.push({ name, line: lineOf(start), ...signature, bodySpan })
   }
 
   for (const match of masked.matchAll(EXPORTED_DECLARATION)) {
-    const form = match[1]
-    if (unsupported.has(form)) continue
+    const kind = declarationKind(match)
+    if (unsupported.has(kind)) continue
     const start = match.index
-    const end = declarationEnd(source, masked, start, form)
+    const end = declarationEnd(source, masked, start, kind)
     if (end === null) continue
     const bodySpan = spanFor(source, start, end, lineOf)
-    add(match[2], start, end, form, bodySpan)
+    if (variable(kind)) {
+      const { keywordEnd, bindings } = variableBindings(masked, start, end, kind)
+      for (const binding of bindings) {
+        const sigStart = binding.first ? start : binding.start
+        const signatureSpan = spanFor(source, sigStart, binding.end, lineOf)
+        const text = source.slice(sigStart, binding.end).trim()
+        const signature = binding.first ? text : `${source.slice(start, keywordEnd)} ${text}`
+        entries.push({ name: binding.name, line: lineOf(start), signatureSpan, signature, bodySpan })
+      }
+    } else add(match[3], start, end, kind, bodySpan)
   }
 
   for (const match of masked.matchAll(EXPORTED_DEFAULT)) {

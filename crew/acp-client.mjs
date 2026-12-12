@@ -1,6 +1,6 @@
 import { spawn as cpSpawn, spawnSync as cpSpawnSync } from 'node:child_process'
 import {
-  existsSync as fsExistsSync, readFileSync as fsReadFileSync, writeFileSync as fsWriteFileSync,
+  existsSync as fsExistsSync, statSync as fsStatSync, readSync as fsReadSync, writeFileSync as fsWriteFileSync,
   mkdirSync as fsMkdirSync, openSync as fsOpenSync, writeSync as fsWriteSync, closeSync as fsCloseSync,
   unlinkSync as fsUnlinkSync, constants as fsConstants, rmdirSync as fsRmdirSync,
 } from 'node:fs'
@@ -58,7 +58,10 @@ export function acpClient({ launch, dir, cwd, role = 'builder', sinks = {}, onPe
   const writeFd = deps.writeSync || fsWriteSync
   const closeFd = deps.closeSync || fsCloseSync
   const exists = deps.existsSync || fsExistsSync
-  const read = deps.readFileSync || fsReadFileSync
+  const stat = deps.statSync || fsStatSync
+  const readStream = deps.readSync || fsReadSync
+  const openStream = deps.openStreamSync || fsOpenSync
+  const closeStream = deps.closeStreamSync || fsCloseSync
   const write = deps.writeFileSync || fsWriteFileSync
   const mkdir = deps.mkdirSync || fsMkdirSync
   const unlink = deps.unlinkSync || fsUnlinkSync
@@ -116,11 +119,15 @@ export function acpClient({ launch, dir, cwd, role = 'builder', sinks = {}, onPe
       throw error
     }
   }
+  const streamStat = () => stat(paths.stream, { throwIfNoEntry: false })
   function streamEnd() {
     try {
-      if (!exists(paths.stream)) return 0
-      const buffer = read(paths.stream)
-      return Buffer.isBuffer(buffer) ? buffer.length : Buffer.byteLength(String(buffer), 'utf8')
+      const info = streamStat()
+      if (!info) return 0
+      if (!info.isFile()) throw new Error('not a regular file')
+      // Check readability at startup without reading the old stream.
+      closeStream(openStream(paths.stream, 'r'))
+      return info.size
     } catch (err) {
       throw acpRefuse('acp-spawn-failed', `acp stream for seat ${role} is unreadable: ${err?.message || err}`)
     }
@@ -214,12 +221,22 @@ export function acpClient({ launch, dir, cwd, role = 'builder', sinks = {}, onPe
   }
 
   function pump(setupLimit = null) {
-    if (!exists(paths.stream)) return
-    const buffer = read(paths.stream)
-    const bytes = Buffer.isBuffer(buffer) ? buffer : Buffer.from(String(buffer), 'utf8')
-    if (bytes.length <= offset) return
-    const fresh = Buffer.concat([rest, bytes.subarray(offset)])
-    offset = bytes.length
+    const length = (streamStat()?.size ?? 0) - offset
+    if (length <= 0) return
+    const bytes = Buffer.allocUnsafe(length)
+    let count = 0
+    const streamFd = openStream(paths.stream, 'r')
+    try {
+      while (count < length) {
+        const n = readStream(streamFd, bytes, count, length - count, offset + count)
+        if (n === 0) break
+        count += n
+      }
+    } finally { closeStream(streamFd) }
+    if (count === 0) return
+    const growth = bytes.subarray(0, count)
+    const fresh = rest.length ? Buffer.concat([rest, growth]) : growth
+    offset += count
     const { lines, rest: tail } = splitFrames(fresh)
     rest = tail
     const staged = []

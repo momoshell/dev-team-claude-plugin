@@ -1567,7 +1567,7 @@ test('a build-lane planner bounce after builder edits replans through a real mus
               return { stopReason: 'end_turn' }
             }, close: () => ({ outcome: 'proven' }) }
           return runAcpSeat({ ...input, definition: { ...input.definition, agent: 'muse', model: 'meta/muse-wonder-1.0' },
-            binaries: { muse: process.execPath }, deps: { ...input.deps, clientFactory: () => client } })
+            binaries: { muse: process.execPath, pi: process.execPath }, deps: { ...input.deps, clientFactory: () => client } })
         }
         const turn = await answered(input)
         if (role === 'lead' || role === 'builder') {

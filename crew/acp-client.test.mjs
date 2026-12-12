@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import assert from 'node:assert/strict'
 import {
-  appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync,
+  appendFileSync, existsSync, mkdirSync, readFileSync, readSync, readdirSync, rmSync, statSync, writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
 import { scratchDir } from '../test/helpers.mjs'
@@ -20,6 +20,16 @@ test('acpClient exposes no prompt, resumeSession or reprove', () => {
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
+function memoryStream(streamPath, content) {
+  return {
+    readFileSync: (path, ...args) => path === streamPath ? Buffer.from(content()) : readFileSync(path, ...args),
+    statSync: (path, options) => path === streamPath ? { size: Buffer.byteLength(content()), isFile: () => true } : statSync(path, options),
+    openStreamSync: () => 8,
+    closeStreamSync() {},
+    readSync: (_fd, buffer, start, length, position) => Buffer.from(content()).copy(buffer, start, position, position + length),
+  }
+}
+
 test('a session/new logged-out refusal carries the recorded message for provider classification', () => {
   const message = 'log in to Muse before opening a session'
   for (const [data, expectedKind, expectedMessage] of [[undefined, null, message], [{ errorKind: 'verification_required', errorMessage: 'verify' }, 'verification_required', 'verify'], [{ errorKind: 'other', errorMessage: 42 }, 'other', message]]) {
@@ -35,7 +45,7 @@ test('a session/new logged-out refusal carries the recorded message for provider
         return length
       },
       existsSync: (path) => path === paths.stream || existsSync(path),
-      readFileSync: (path, ...args) => path === paths.stream ? Buffer.from(bytes) : readFileSync(path, ...args),
+      ...memoryStream(paths.stream, () => bytes),
       kill() { throw Object.assign(new Error('gone'), { code: 'ESRCH' }) },
     } })
     try {
@@ -63,7 +73,7 @@ test('requests fail promptly on seat exit but consume final responses', () => {
           else { pending = frame; if (mode === 'queued') { answer(frame); exited = true } else if (mode === 'race') exited = true }
           return length
         },
-        readFileSync(path, ...args) { return path === paths.stream ? Buffer.from(bytes) : readFileSync(path, ...args) },
+        ...memoryStream(paths.stream, () => bytes),
         existsSync(path) {
           if (path === paths.stream) return true
           if (path === paths.exit) { if (mode === 'race' && pending) { answer(pending); pending = null }; return exited }
@@ -103,7 +113,7 @@ test('S2-16 blocked setup writes respect the shared budget and preserve torn fra
         throw Object.assign(new Error('blocked'), { code: 'EAGAIN' })
       },
       existsSync: (path) => path === paths.stream || existsSync(path),
-      readFileSync: (path, ...args) => path === paths.stream ? Buffer.from(bytes) : readFileSync(path, ...args),
+      ...memoryStream(paths.stream, () => bytes),
       now: () => clock,
       sleep(ms) {
         clock += ms
@@ -193,8 +203,12 @@ function replay(name, options = {}) {
   const seatDir = join(acpRoot, 'builder')
   mkdirSync(seatDir, { recursive: true })
   const streamPath = join(seatDir, 'stream.jsonl')
-  writeFileSync(streamPath, '')
+  const prefix = options.splitPrompt ? 'bytes from a previous run\n' : ''
+  writeFileSync(streamPath, prefix)
 
+  const reads = []
+  let wholeReads = 0
+  const tail = []
   const sent = []
   const journal = []
   const delivered = []
@@ -208,7 +222,7 @@ function replay(name, options = {}) {
   let promptMark = 0
   let api = null
 
-  const emitRecordedRun = () => {
+  const emitRecordedRun = (split) => {
     while (cursor < records.length && records[cursor].dir !== 'client->agent') {
       const record = records[cursor++]
       if (record.dir !== 'agent->client' || !record.frame) continue
@@ -218,7 +232,14 @@ function replay(name, options = {}) {
         else frame.error.data = options.refusalData
       }
       if (Object.hasOwn(frame, 'id') && !frame.method && responseIds.has(frame.id)) frame.id = responseIds.get(frame.id)
-      appendFileSync(streamPath, `${JSON.stringify(frame)}\n`)
+      const bytes = Buffer.from(`${JSON.stringify(frame)}\n`)
+      if (!split) appendFileSync(streamPath, bytes)
+      else if (tail.length) tail.push(bytes)
+      else {
+        const at = Math.floor(bytes.length / 2)
+        appendFileSync(streamPath, bytes.subarray(0, at))
+        tail.push(bytes.subarray(at))
+      }
     }
   }
 
@@ -262,7 +283,7 @@ function replay(name, options = {}) {
       emitCorruptRun()
       return
     }
-    emitRecordedRun()
+    emitRecordedRun(options.splitPrompt && frame.method === 'session/prompt')
   }
 
   const makeSink = (kind) => (payload) => {
@@ -285,6 +306,15 @@ function replay(name, options = {}) {
     openSync: () => 7,
     writeSync: (_fd, line) => receiveOutgoing(String(line)),
     closeSync: () => {},
+    readFileSync(path, ...args) {
+      if (path === streamPath) wholeReads++
+      return readFileSync(path, ...args)
+    },
+    readSync(fd, buffer, start, length, position) {
+      const count = readSync(fd, buffer, start, reads.length === 0 ? Math.min(17, length) : length, position)
+      reads.push([position, count])
+      return count
+    },
     existsSync: (path) => existsSync(path) || String(path).endsWith('cmd.fifo'),
     // The marker is only the leader's exit; the group is gone once a signal has landed.
     kill: (target, signal) => {
@@ -329,6 +359,13 @@ function replay(name, options = {}) {
   try {
     out.promptId = api.beginPrompt(firstPrompt)
     out.outcome = api.pollPrompt(out.promptId)
+    if (options.splitPrompt) {
+      out.partial = { outcome: out.outcome, delivered: delivered.length - promptMark }
+      const readsBeforeIdle = reads.length + wholeReads
+      out.idle = { outcome: api.pollPrompt(out.promptId), reads: reads.length + wholeReads - readsBeforeIdle }
+      appendFileSync(streamPath, Buffer.concat(tail))
+      out.stream = { start: Buffer.byteLength(prefix), end: statSync(streamPath).size, reads, get wholeReads() { return wholeReads } }
+    }
     if (!options.nonblocking) for (let polls = 0; polls < 100 && !out.outcome; polls += 1) out.outcome = api.pollPrompt(out.promptId)
   } catch (err) { out.promptError = err }
   if (!options.keepOpen) out.teardown = api.close()
@@ -346,7 +383,7 @@ function runWithCleanup(name, options, check) {
 
 test('recorded ACP fixtures replay to their hand-written outcomes', () => {
   for (const [name, expected] of OUTCOMES) {
-    runWithCleanup(name, { cancelOnFirstUpdate: expected.cancel === true, onPermission: expected.permission ? () => expected.permission : null, stopAfter: expected.initialize ? 'initialize' : undefined }, (run) => {
+    runWithCleanup(name, { splitPrompt: name === 'claude-turn.ndjson', cancelOnFirstUpdate: expected.cancel === true, onPermission: expected.permission ? () => expected.permission : null, stopAfter: expected.initialize ? 'initialize' : undefined }, (run) => {
       assert.deepEqual(run.mismatches, [], name)
       assert.equal(run.promptError, undefined, name)
       if (expected.initialize) {
@@ -356,6 +393,21 @@ test('recorded ACP fixtures replay to their hand-written outcomes', () => {
         assert.equal(run.outcome?.refusal?.errorKind, expected.errorKind, name)
       } else {
         assert.equal(run.outcome?.stopReason, expected.stopReason, name)
+      }
+      if (name === 'claude-turn.ndjson') {
+        const { start, end, reads, wholeReads } = run.stream
+        assert.equal(wholeReads, 0, 'never read the whole stream, even at startup')
+        assert.deepEqual(run.partial, { outcome: null, delivered: 0 })
+        assert.deepEqual(run.idle, { outcome: null, reads: 0 })
+        let next = start
+        for (const [position, count] of reads) {
+          assert.equal(position, next, 'read only new bytes, including after a short read')
+          assert.ok(count > 0)
+          next += count
+        }
+        assert.equal(next, end)
+        const updates = run.records.flatMap(({ dir, frame }) => dir === 'agent->client' && frame?.method === 'session/update' ? [frame.params.update] : [])
+        assert.deepEqual(run.delivered.map(({ payload }) => payload.update), updates)
       }
     })
   }

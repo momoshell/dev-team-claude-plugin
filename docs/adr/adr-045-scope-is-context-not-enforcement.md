@@ -10,6 +10,16 @@ Git worktrees already isolate every lane (ADR-043); collision is settled at `reb
 builder may edit any file its change needs, including a test or an inventory the plan did not name, and
 the gate, review, mutation proof and full suite decide whether the result is right.
 
+**Amendment (2026-12-12, issues #2719 and #2738):** With `laneOverlapStop: true`,
+plan acceptance checks the accepted scope against peer lane scopes, branch diffs
+and open PR files. Confirmed shared paths stop the lane before build as
+`lane-overlap`. Unreadable sources are reported, not counted as matches.
+`finish --return` with `chain` records a decision and leaves the lane stopped;
+after the other work merges, send ordinary return guidance. A `merge-order:`
+listing this lane and every holder accepts the recorded overlaps and resumes
+work. Crew does not merge or create dependencies. This is a pre-build stop,
+not a write fence.
+
 Retired, as refusals:
 
 - **The scope gate's out-of-scope write refusal.** An edit outside `files_in_scope` is recorded, never

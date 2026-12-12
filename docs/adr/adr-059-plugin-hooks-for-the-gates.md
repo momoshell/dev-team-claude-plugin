@@ -1,6 +1,6 @@
 # ADR-059 — Plugin hooks for the crew gates
 
-**Status:** proposed 2026-11-04, operator decision · **Amends:** ADR-050 Amendment 1 (2026-10-17) · **Depends on:** ADR-056 and ADR-057
+**Status:** accepted 2026-12-12 by operator decision (#2760); proposed 2026-11-04 by operator decision (issue #2195) · **Amends:** ADR-050 Amendment 1 (2026-10-17) · **Depends on:** ADR-056 and ADR-057
 
 The operator was asked whether the hooks should go in too and answered: "yes, all; probably best as followup".
 

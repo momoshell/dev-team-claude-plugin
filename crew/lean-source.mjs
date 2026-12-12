@@ -387,7 +387,10 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
       } else if (row.event === 'check' && stage) {
         const phase = phases.findLast((entry) => entry.name === stage)
         const check = { check: row.check ?? null, result: summarizeCheckResult(row.result),
-          ...(row.check === 'ci' && nonEmpty(row.action) ? { action: row.action } : {}) }
+          ...(row.check === 'ci' && nonEmpty(row.action) ? { action: row.action } : {}),
+          ...(row.check === 'proof' && validTimeout(row.timeoutMs) ? { timeoutMs: row.timeoutMs } : {}),
+          ...(row.check === 'proof' && validTimeout(row.retryOfTimeoutMs) ? { retryOfTimeoutMs: row.retryOfTimeoutMs } : {}),
+          ...(row.check === 'fast-check' && row.retry === true ? { retry: true } : {}) }
         if (phase) phase.checks.push(check)
         else phases.push({ id: phases.length + 1, name: stage, status: 'running', checks: [check], started_at: null, ended_at: null })
       } else if (row.event === VERDICT_EVENT && stage && !phases.some((entry) => entry.name === stage)) {
@@ -433,11 +436,16 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
     if (error || !last) {
       reason = error ?? (rows.length ? 'task journal has no state rows' : skipped_malformed ? 'task journal has no readable rows' : 'task journal is empty')
     }
-    if (found.archived && running) { status = 'stopped'; reason = 'archived-without-terminal-row'; running = false }
+    const diedReason = 'run-died: discovery does not establish when the run ended'
+    let inferredEndReason = null
+    if (found.archived && running) {
+      status = 'stopped'; reason = 'archived-without-terminal-row'; running = false
+      inferredEndReason = 'the lane was archived without a terminal row'
+    }
     if (!found.archived && !error && deadRun({ rows, taskDir: join(found.dir, 'task'), alive: memoAlive, readFileSync: (path, encoding) => {
       if (!within(found.dir, path)) throw new Error('run pid resolves outside the lane')
       return readFileSync(path, encoding)
-    } })) { status = 'stopped'; reason = 'run-died'; running = false; stop = null }
+    } })) { status = 'stopped'; reason = 'run-died'; running = false; stop = null; inferredEndReason = diedReason }
     if (ci && status === 'stopped') {
       if ((reason?.startsWith('ci-') && CHECK_REASONS.includes(reason)) || reason === 'red-after-environment-rerun') {
         const observation = last?.observation
@@ -470,8 +478,9 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
     const pr = published?.pr ?? null
     const hand_finished = published?.actor === 'operator' || published?.handFinished === true
     const pr_actor = !published ? null : published.actor === 'operator' ? 'operator' : 'loop'
+    const unmeasuredEnd = inferredEndReason ?? (runDied ? diedReason : null)
     let ended_at = null, duration_ms = null
-    if (!running && !runDied && lastAt !== null) ended_at = lastAt
+    if (!running && !unmeasuredEnd && lastAt !== null) ended_at = lastAt
     if (started_at !== null && ended_at !== null) duration_ms = Date.parse(ended_at) - Date.parse(started_at)
     const turns = rows.filter((row) => row.event === 'seat-turn')
     const fields = { inputTokens: 'billed_input_tokens', outputTokens: 'billed_output_tokens', cachedReadTokens: 'billed_cache_read_tokens', cachedWriteTokens: 'billed_cache_write_tokens' }
@@ -484,14 +493,14 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
     if (!turns.length) pending.tokens = 'no seat-turn rows recorded'
     else if (missing) pending.tokens = nonEmpty(missing.unmeasured?.usage) ? missing.unmeasured.usage : 'usage-malformed'
     const startIndex = rows.findLastIndex((row) => row.event === 'run-start')
-    const endReason = error || !last ? reason : runDied ? 'run-died: discovery does not establish when the run ended'
+    const endReason = error || !last ? reason : unmeasuredEnd ? unmeasuredEnd
       : running ? 'the lane is still open: no terminal row recorded'
         : startIndex >= 0 && startIndex === rows.length - 1 ? 'the lane journal records no row after run-start'
           : 'lean journal rows after run-start carry no timestamps'
     if (ended_at !== null) delete pending.ended_at
     else pending.ended_at = endReason
     if (duration_ms !== null) delete pending.duration_ms
-    else pending.duration_ms = !runDied && started_at === null ? 'the lane journal records no valid run-start time' : endReason
+    else pending.duration_ms = !unmeasuredEnd && started_at === null ? 'the lane journal records no valid run-start time' : endReason
     if (started_at === null) pending.started_at = 'the lane journal records no valid run-start time'
     const seats = Object.entries(members).map(([role, member]) => ({
       role, agent: nonEmpty(member.agent) ? member.agent : null, model: nonEmpty(member.model) ? member.model : null,
@@ -503,7 +512,7 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
       latest_stage, open_stages, status, reason, running, phases, seats, pr, hand_finished, pr_actor,
       // The visualizer also serializes run summaries; only the CLI opts into these fields.
       ...(includeStopText ? { stop_summary: stop?.summary ?? null, stop_question: stop?.question ?? null } : {}),
-      ...(includeStopText && rows.some(fastCheckTimedOut) ? { warning: FAST_CHECK_TIMEOUT_WARNING } : {}),
+      ...(rows.some(fastCheckTimedOut) ? { warning: FAST_CHECK_TIMEOUT_WARNING } : {}),
       ...(mergeOrders.length ? { merge_orders: mergeOrders } : {}),
       ...(ci ? { ci } : {}),
       base_ci, base_ci_repository: nonEmpty(baseCheck?.repository) ? baseCheck.repository : null,

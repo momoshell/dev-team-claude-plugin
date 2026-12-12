@@ -4,7 +4,7 @@
 <script>
   import { onMount, onDestroy, tick } from 'svelte'
   import { Plus, FileText, Download, Pencil, ArrowLeft, Search, Terminal } from 'lucide-svelte'
-  import { getAgentLibrary, saveAgentFile, saveHarnessSettings, proposeAgentEdit } from './api.js'
+  import { getAgentLibrary, saveAgentFile, proposeAgentEdit } from './api.js'
   import DiffBlock from './DiffBlock.svelte'
   import { parseAgentFile, composeAgentFile, validateAgentFile, AGENT_FILE_LIMIT } from '../../../shared/agent-files.js'
 
@@ -12,8 +12,7 @@
   import { SKILL_ROLES } from '../../../shared/skill-files.js'
 
   let payload = $state({definitions:[],harnesses:[],notes:[],scanned:[],writable:false})
-  let harnessModeInput = $state()
-  let pageView = $state('agents'), harnessDraft = $state(null), harnessSaving = $state(false), harnessMessage = $state(''), harnessError = $state('')
+  let pageView = $state('agents')
   let loaded = $state(false)
 
   // Crew role definitions: a read-only preview of a one-line crew/agents/<role>.md frontmatter edit.
@@ -35,24 +34,6 @@
   let localCount = $derived(payload.definitions.filter(agent=>agent.local).length)
   let systemCount = $derived(payload.definitions.filter(agent=>!agent.local).length)
 
-  async function configureHarness(harness) {
-    harnessDraft={binary:harness.binary,name:harness.name,mode:harness.default_transport || '',revision:payload.config_revision}; harnessError=''; harnessMessage=''
-    await tick(); harnessModeInput?.focus()
-  }
-  async function cancelHarness() {
-    const binary=harnessDraft?.binary; harnessDraft=null; harnessError=''
-    await tick(); document.getElementById(`configure-${binary}`)?.focus()
-  }
-  async function saveHarness(event) {
-    event.preventDefault(); if(harnessSaving || !harnessDraft) return
-    harnessSaving=true; harnessError=''; harnessMessage=''
-    try {
-      await saveHarnessSettings({name:harnessDraft.binary,default_transport:harnessDraft.mode || null,expected_revision:harnessDraft.revision})
-      harnessMessage=`Saved ${harnessDraft.name} execution preference. It applies at the next boot; running tasks keep their recorded transport.`
-      harnessDraft=null; await load()
-    } catch(cause) { harnessError=`${cause.message} Your selection is kept.` }
-    finally { harnessSaving=false }
-  }
   async function load() {
     loading=true; error=''
     try { payload=await getAgentLibrary(); loaded=true } catch(cause) { error=`Could not read agents: ${cause.message}. Try again.` }
@@ -119,7 +100,7 @@
 
 <svelte:window onbeforeunload={beforeUnload} />
 <section class="agents-page" aria-label="Agent library">
-  {#if !editor}<nav class="tabs" aria-label="Agent configuration"><button type="button" class:active={pageView==='agents'} aria-pressed={pageView==='agents'} disabled={harnessSaving} onclick={()=>pageView='agents'}>Agent library</button><button type="button" class:active={pageView==='harnesses'} aria-pressed={pageView==='harnesses'} disabled={harnessSaving} onclick={()=>pageView='harnesses'}>Harness configuration</button></nav>{/if}
+  {#if !editor}<nav class="tabs" aria-label="Agent library and harnesses"><button type="button" class:active={pageView==='agents'} aria-pressed={pageView==='agents'} onclick={()=>pageView='agents'}>Agent library</button><button type="button" class:active={pageView==='harnesses'} aria-pressed={pageView==='harnesses'} onclick={()=>pageView='harnesses'}>Harness capabilities</button></nav>{/if}
   {#if editor}
     <button class="back" type="button" onclick={closeEditor} disabled={saving}><ArrowLeft size={16} aria-hidden="true" /> Back to agents</button>
     {#if discarding}<div class="discard-notice" role="alert"><div><strong>Discard your unsaved changes?</strong><p>Your saved agent file will stay unchanged.</p></div><div class="actions"><button type="button" bind:this={keepEditingButton} onclick={()=>{discarding=false;nameInput?.focus()}}>Keep editing</button><button type="button" onclick={discardEditor}>Discard changes</button></div></div>{/if}
@@ -171,28 +152,18 @@
       {/if}
     </section>
     {:else}
-    <section class="harnesses" aria-label="Harness configuration"><header class="section-heading"><h2>Harness configuration</h2><span class="hint">{loaded ? `${payload.harnesses.filter(h=>h.available).length} found on PATH` : 'Not read yet'}</span></header>
-      <p>Provider and execution support comes from Crew’s installed integrations. These are supported options, not a check of provider sign-in or credentials.</p>
-      <p class="notice">Defaults apply to future tasks. Explicit launch options take priority; running tasks stay unchanged.</p>
-      {#if harnessMessage}<p class="notice success" role="status">{harnessMessage}</p>{/if}
-      {#if harnessError}<p class="notice error" role="alert">{harnessError}</p>{/if}
+    <section class="harnesses" aria-label="Harness capabilities"><header class="section-heading"><h2>Harness capabilities</h2><span class="hint">{loaded ? `${payload.harnesses.filter(h=>h.available).length} found on PATH` : 'Not read yet'}</span></header>
+      <p>The capability register lists supported providers and ways to run. It does not check provider sign-in or credentials.</p>
       {#if error}<p class="notice error" role="alert">{error} <button type="button" onclick={load}>Retry</button></p>{/if}
-      {#if loading}<p class="hint" role="status">Reading harness configuration…</p>{/if}
-      {#if loaded && !payload.writable}<p class="notice">Harness settings are read-only in this installation. Open a source checkout to save changes.</p>{/if}
+      {#if loading}<p class="hint" role="status">Reading harness capabilities…</p>{/if}
       <div class="harness-grid">{#each [...payload.harnesses].sort((a,b)=>Number(b.registered===true)-Number(a.registered===true)) as harness}<article><Terminal size={18} aria-hidden="true" /><div class="harness-body"><h3>{harness.name}</h3><span class:found={harness.available}>{harness.available ? 'Found on PATH' : 'Not found on PATH'}</span>
-
-        {#if harness.registered === true}
-          {#if harnessDraft?.binary===harness.binary}
-            <form class="harness-form" onsubmit={saveHarness}><label>Preferred execution mode<select bind:this={harnessModeInput} bind:value={harnessDraft.mode} disabled={harnessSaving}><option value="">Runtime default</option>{#each harness.transports || [] as transport}<option value={transport}>{transportLabel(transport)}</option>{/each}</select></label><p class="hint">Only supported modes are listed. Background-only launches ignore a Visible terminal preference.</p><div class="actions"><button type="button" disabled={harnessSaving} onclick={cancelHarness}>Cancel</button><button class="primary" type="submit" disabled={harnessSaving || !payload.writable || harnessDraft.mode===(harness.default_transport || '')}>{harnessSaving ? 'Saving…' : 'Save harness settings'}</button></div></form>
-          {:else}<div class="harness-default"><span class="hint">Preferred execution mode</span><strong>{harness.default_transport ? transportLabel(harness.default_transport) : 'Runtime default'}</strong><button type="button" class="edit" id={`configure-${harness.binary}`} disabled={harnessSaving || !payload.writable} onclick={()=>configureHarness(harness)}>Configure {harness.name}</button></div>{/if}
-        {:else}<p class="hint">{harness.registered===false ? 'Configuration becomes available when a Crew integration is implemented.' : 'Reload the capability register to configure this harness.'}</p>{/if}
         {#if harness.registered===true}
         <dl class="harness-facts">
         <div><dt>Supported providers</dt><dd>{#if harness.providers?.length}<div class="chips">{#each harness.providers as provider}<span class="chip">{provider}</span>{/each}</div>{:else}{harness.providers ? 'None declared' : 'Not recorded'}{/if}</dd></div>
         <div><dt>Supported ways to run</dt><dd>{#if harness.transports?.length}<div class="chips">{#each harness.transports as transport}<span class="chip">{transportLabel(transport)}</span>{/each}</div>{:else}{harness.transports ? 'None declared' : 'Not recorded'}{/if}</dd></div>
         <div><dt>Unsupported features</dt><dd>{harness.unsupported?.length ? harness.unsupported.map(capabilityLabel).join(', ') : harness.unsupported ? 'No exclusions recorded' : 'Not recorded'}</dd></div></dl>
-        {/if}
-        <details class="integration"><summary>Integration details</summary><p>The adapter is the code connecting Crew to this harness. Its capabilities are maintained by the integration, not by an agent definition.</p><p>Adapter: <code>{harness.adapter || 'Not registered'}</code></p><p>Executable: <code>{harness.path || 'Not found on PATH'}</code></p></details>
+        {:else}<p class="hint">{harness.registered===false ? 'No Crew integration is registered.' : 'The capability register could not be read.'}</p>{/if}
+        <details class="integration"><summary>Integration details</summary><p>The adapter is the code connecting Crew to this harness. Its capabilities are maintained by the integration, not by an agent definition.</p><p>Adapter: <code>{harness.adapter ?? (harness.registered===false ? 'Not registered' : harness.registered===null ? 'Register unavailable' : 'Not recorded')}</code></p><p>Executable: <code>{harness.path || 'Not found on PATH'}</code></p></details>
       </div></article>{/each}</div>
     </section>
     {/if}
@@ -212,7 +183,6 @@
   .catalog-heading { display:flex; justify-content:space-between; align-items:center; gap:1rem; flex-wrap:wrap; }.catalog-heading p,.hint,.source { color:var(--muted); font-size:.85rem; }.search { display:flex; align-items:center; gap:.5rem; }.search input { width:15rem; max-width:100%; }.agent-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:1rem; }
   .agent-card { display:flex; flex-direction:column; gap:1rem; padding:1.15rem; background:var(--panel); border:1px solid var(--line); border-radius:var(--radius); }.card-title { display:flex; align-items:center; gap:.8rem; }.agent-icon { display:grid; place-items:center; flex-shrink:0; width:2.5rem; height:2.5rem; border-radius:var(--radius-sm); color:var(--accent); background:var(--accent-surface); }.source { display:block; margin-top:.3rem; }.description { flex:1; font-size:.9rem; overflow-wrap:anywhere; }.agent-card footer { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:.5rem; border-top:1px solid var(--line); padding-top:1rem; }.file-name { font-size:.8rem; color:var(--muted); overflow-wrap:anywhere; }.validation { font-size:.85rem; color:var(--status-escalated); }.empty { grid-column:1/-1; border:1px dashed var(--line); padding:2rem; display:grid; justify-items:center; gap:.7rem; text-align:center; }.empty p { color:var(--muted); }
   .harnesses { display:grid; gap:1rem; }
-  .harness-form,.harness-default { display:grid; gap:.8rem; margin:1rem 0; padding-top:1rem; border-top:1px solid var(--line); }.harness-default button { justify-self:start; }.harness-form .actions { justify-content:flex-end; }.harness-form select { font-size:1rem; }
   .harness-body { width:100%; }.harness-facts { display:grid; gap:1rem; margin:1rem 0; }.harness-facts dt { font-size:.8rem; color:var(--muted); margin-bottom:.4rem; }.harness-facts dd { margin:0; font-size:.9rem; overflow-wrap:anywhere; }.chips { display:flex; flex-wrap:wrap; gap:.4rem; }.harness-facts .chip { display:inline-block; padding:.25rem .5rem; border-radius:var(--radius-sm); color:var(--accent); background:var(--accent-surface); }.integration { border-top:1px solid var(--line); padding-top:.7rem; }.integration summary { font-size:.85rem; }.harness-grid .integration code { display:inline; }
   .harnesses,.discovery,.advanced { border-top:1px solid var(--line); padding-top:1rem; }summary { cursor:pointer; font-weight:600; }summary .hint { font-weight:400; margin-inline-start:.7rem; }details p { margin:1rem 0; font-size:.85rem; color:var(--muted); }.harness-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:1rem; }.harness-grid article { display:flex; align-items:flex-start; gap:.7rem; padding:1rem; background:var(--panel); border:1px solid var(--line); border-radius:var(--radius-sm); }.harness-grid article>div { min-width:0; }.harness-grid span { font-size:.85rem; color:var(--muted); }.harness-grid .found { color:var(--status-ok); }.harness-grid code { display:block; margin-top:.5rem; font-size:.75rem; }code { overflow-wrap:anywhere; }
   .editor { display:grid; gap:1.5rem; }.eyebrow { color:var(--accent); font-size:.75rem; font-weight:650; }.badge { color:var(--accent); background:var(--accent-surface); border-radius:var(--radius-sm); padding:.35rem .65rem; font-size:.8rem; }.identity-fields { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1.5fr); gap:1.5rem; }fieldset { border:0; margin:0; padding:0; min-width:0; display:grid; gap:1.5rem; }label { display:grid; gap:.5rem; font-size:.9rem; font-weight:600; }label .hint { font-weight:400; }input,textarea,select { box-sizing:border-box; width:100%; min-width:0; border:1px solid var(--line); border-radius:var(--radius-sm); background:var(--panel); color:var(--text); padding:.7rem; font:inherit; font-weight:400; }input[readonly] { background:var(--bg); }textarea { resize:vertical; line-height:1.6; }.mono { font-family:monospace; }.instructions textarea { min-height:18rem; }.editor-footer { border-top:1px solid var(--line); padding-top:1rem; display:flex; align-items:center; justify-content:space-between; gap:1rem; flex-wrap:wrap; }.editor-footer p { color:var(--muted); font-size:.8rem; max-width:28rem; }.notice { padding:1rem; background:var(--panel); border:1px solid var(--line); border-radius:var(--radius-sm); }.error { color:var(--status-escalated); }.success { border-inline-start:3px solid var(--status-ok); }.file-input { display:none; }.sr-only { position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; border:0; }

@@ -1,7 +1,8 @@
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { cpSync, mkdtempSync, rmSync, existsSync, readFileSync, mkdirSync, writeFileSync, readdirSync, statSync, symlinkSync } from 'node:fs'
+import { appendFileSync, cpSync, mkdtempSync, realpathSync, rmSync, existsSync, readFileSync, mkdirSync, writeFileSync, readdirSync, statSync, symlinkSync } from 'node:fs'
+import { EventEmitter } from 'node:events'
 import { tmpdir } from 'node:os'
 import { dirname, join, posix } from 'node:path'
 import { connect } from 'node:net'
@@ -467,21 +468,23 @@ test('LH3 read host guard refuses foreign malformed or unavailable interfaces', 
 
 const DROPPED_ROUTES = ['/api/agents', '/api/returns', '/api/roster', '/api/roster/pick', '/api/roster/propose', '/api/roster/agent/propose', '/api/roster/ladder', '/api/roster/ladder/stage', '/api/roster/ladder/compose', '/api/roster/ladder/apply',
   '/api/workflows', '/api/workflows/propose', '/api/workflows/editor', '/api/workflows/save', '/api/workflows/library', '/api/workflows/preview', '/api/prepared-tasks', '/api/assurances', '/api/assurances/preview', '/api/assurances/propose',
-  '/api/model-catalog', '/api/model-catalog/key', '/api/skills/propose', '/api/prompts/propose', '/api/prompt-library', '/api/prompt-library/preview', '/api/prompt-library/save', '/api/cell-health', '/api/run-set', '/api/intake', '/api/intake/brake', '/api/seat-teardowns', '/api/cell-attribution', '/api/triage']
+  '/api/model-catalog', '/api/model-catalog/key', '/api/skills/propose', '/api/prompts/propose', '/api/prompt-library', '/api/prompt-library/preview', '/api/prompt-library/save', '/api/cell-health', '/api/run-set', '/api/intake', '/api/intake/brake', '/api/seat-teardowns', '/api/cell-attribution', '/api/triage', '/api/events', '/api/harness-settings']
 
 function leanLane(crewRoot, id, rows = [{ event: 'run-start', at: Date.now() }, { event: 'stage-start', stage: 'plan' }]) {
   const laneDir = join(crewRoot, `dt-${id}`, id)
   mkdirSync(join(laneDir, 'task'), { recursive: true })
   writeFileSync(join(laneDir, 'crew.json'), JSON.stringify({ members: { planner: { agent: 'pi' }, builder: { agent: 'pi' } } }))
   writeFileSync(join(laneDir, 'task', 'lean.json'), JSON.stringify({ id, tier: 'build' }))
-  writeFileSync(join(laneDir, 'task', 'journal.jsonl'), rows.map(row => JSON.stringify(row)).join('\n') + '\n')
+  const journal = join(laneDir, 'task', 'journal.jsonl')
+  writeFileSync(journal, rows.map(row => JSON.stringify(row)).join('\n') + '\n')
+  return journal
 }
 
 // MUTATION: re-add '/api/prompts/propose': [] to ROUTE_PARAMS
 test('route tombstones: every removed server.mjs route is unregistered and has no handler', async () => {
   for (const route of DROPPED_ROUTES) assert.equal(Object.hasOwn(ROUTE_PARAMS, route), false, `${route} must not be in ROUTE_PARAMS`)
   for (const name of ['model-catalog.mjs', 'openrouter-catalog.mjs', 'model-directory.mjs', 'local-env.mjs']) assert.equal(existsSync(join(ROOT, 'visualizer/server', name)), false, name)
-  for (const route of ['/api/sessions', '/api/events', '/api/journal', '/api/seat-sessions', '/api/agents/propose', '/api/agent-library', '/api/skill-library', '/api/health', '/api/plugin-write-mode']) assert.ok(Object.hasOwn(ROUTE_PARAMS, route), `${route} stays`)
+  for (const route of ['/api/sessions', '/api/journal', '/api/seat-sessions', '/api/agents/propose', '/api/agent-library', '/api/skill-library', '/api/health', '/api/plugin-write-mode']) assert.ok(Object.hasOwn(ROUTE_PARAMS, route), `${route} stays`)
   const crewRoot = scratchDir('visualizer-dropped-routes-')
   let started
   try {
@@ -495,6 +498,10 @@ test('route tombstones: every removed server.mjs route is unregistered and has n
       assert.equal(post.status, 405, `POST ${route}`)
       assert.equal(post.allow, 'GET', `POST ${route} allow`)
     }
+    const health = await json(started.base, '/api/health')
+    assert.doesNotMatch(health.json.writes.join('\n'), /harness/i)
+    const page = readFileSync(join(ROOT, 'visualizer/web/src/lib/AgentsPage.svelte'), 'utf8')
+    assert.doesNotMatch(page, /Save harness settings|harness-form|saveHarness/)
   } finally {
     await stopInProcess(started?.server)
     rmSync(crewRoot, { recursive: true, force: true })
@@ -516,26 +523,103 @@ test('/api/sessions validates and canonicalises its optional window', async () =
   }
 })
 
-test('/api/events serves a lean lane from its journal and states absence for a non-lean lane', async () => {
-  const crewRoot = scratchDir('visualizer-lean-events-')
+async function streamFixture(t, failInstall = () => false) {
+  const root = realpathSync(scratchDir('visualizer-stream-'))
+  const crewRoot = join(root, 'live'), archiveRoot = join(root, 'archive')
+  mkdirSync(crewRoot); mkdirSync(archiveRoot)
+  const calls = [], clients = new Set()
   let started
-  try {
-    leanLane(crewRoot, 'evlane')
-    started = await startInProcess({}, { crewRoot })
-    const lean = await json(started.base, '/api/events?adw_id=lean:evlane')
-    assert.equal(lean.status, 200)
-    assert.equal(lean.json.degraded, false)
-    assert.deepEqual(lean.json.events.map((event) => event.type), ['run-start', 'stage-start'])
-    const ledger = await json(started.base, '/api/events?adw_id=0123-ledger-run')
-    assert.equal(ledger.status, 200)
-    assert.deepEqual(ledger.json.events, [])
-    assert.equal(ledger.json.degraded, true)
-    assert.match(ledger.json.absent, /ledger event source removed/)
-    assert.equal((await json(started.base, '/api/events?adw_id=lean:evlane&after=99999999999999999999')).status, 400)
-  } finally {
-    await stopInProcess(started?.server)
-    rmSync(crewRoot, { recursive: true, force: true })
+  t.after(async () => {
+    for (const res of clients) res.emit('close')
+    await stopInProcess(started)
+    rmSync(root, { recursive: true, force: true })
+  })
+  started = await startInProcess({}, { crewRoot, leanArchiveRoot: archiveRoot, watch(path, { recursive }, notify) {
+    const call = { path, recursive }; calls.push(call)
+    if (failInstall(path, recursive)) throw Object.assign(new Error('watch limit'), { code: 'ENOSPC' })
+    const watcher = new EventEmitter()
+    call.watcher = watcher
+    watcher.notify = name => notify('change', name)
+    watcher.close = () => { watcher.closed = true }
+    return watcher
+  } })
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const log = t.mock.method(process.stderr, 'write', () => true)
+  function subscribe() {
+    const frames = [], res = new EventEmitter(), port = started.server.address().port
+    res.writeHead = (status, headers) => { res.status = status; res.headers = headers }
+    res.write = (frame) => frames.push(frame)
+    res.end = () => res.emit('close')
+    clients.add(res)
+    res.once('close', () => clients.delete(res))
+    started.server.emit('request', { method: 'GET', url: '/api/stream', headers: { host: `127.0.0.1:${port}` }, socket: { localPort: port } }, res)
+    assert.equal(res.status, 200)
+    assert.equal(res.headers['content-type'], 'text/event-stream')
+    assert.deepEqual(frames, [': connected\n\n'])
+    return { frames, close: res.end }
   }
+  return { root, crewRoot, archiveRoot, calls, subscribe, stderr: () => log.mock.calls.map(({ arguments: [line] }) => line).join('') }
+}
+
+const journalNotice = 'data: {"type":"journal","lane":"lane"}\n\n'
+const journalName = join('dt-lane', 'lane', 'task', 'journal.jsonl')
+
+test('a failed recursive journal watch logs and promotes from the parent', async t => {
+  let denied = true
+  const { root, crewRoot, calls, subscribe, stderr } = await streamFixture(t, (path, recursive) => denied && recursive && path === crewRoot)
+  const { frames } = subscribe()
+  const parent = calls.find(call => call.path === root && !call.recursive)?.watcher
+  assert.ok(parent, 'a failed root watch falls back to the parent')
+  assert.ok(!parent.closed, 'a failed promotion leaves the parent watch active')
+  assert.match(stderr(), /cannot install recursive journal watch .*ENOSPC/)
+  denied = false
+  parent.notify('live')
+  assert.equal(parent.closed, true)
+  const promoted = calls.findLast(call => call.path === crewRoot && call.recursive).watcher
+  promoted.notify(journalName)
+  t.mock.timers.tick(250)
+  assert.deepEqual(frames.slice(1), [journalNotice])
+})
+
+test('a journal watcher error logs and restores the watch for connected clients', async t => {
+  const { crewRoot, calls, subscribe, stderr } = await streamFixture(t)
+  const { frames } = subscribe()
+  const first = calls.find(call => call.path === crewRoot).watcher
+  first.emit('error', Object.assign(new Error('watch failed'), { code: 'EIO' }))
+  assert.equal(first.closed, true)
+  assert.match(stderr(), /journal watch error .*EIO/)
+  const live = calls.filter(call => call.path === crewRoot && call.recursive)
+  assert.equal(live.length, 2)
+  live[1].watcher.notify(journalName)
+  t.mock.timers.tick(250)
+  assert.deepEqual(frames.slice(1), [journalNotice])
+})
+
+test('the stream catches a missed first append with one live-only diff', async t => {
+  const { crewRoot, archiveRoot, subscribe } = await streamFixture(t)
+  const live = leanLane(crewRoot, 'lane'), archived = leanLane(archiveRoot, 'archived')
+  const append = path => appendFileSync(path, '{"event":"stage-end"}\n')
+  const first = subscribe()
+  append(live); append(archived)
+  t.mock.timers.tick(1000)
+  t.mock.timers.tick(250)
+  assert.deepEqual(first.frames.slice(1), [journalNotice])
+  append(live)
+  t.mock.timers.tick(3000)
+  assert.deepEqual(first.frames.slice(1), [journalNotice], 'no periodic scan')
+  first.close()
+
+  const canceled = subscribe()
+  t.mock.timers.tick(500)
+  canceled.close()
+  const reconnected = subscribe()
+  append(live)
+  t.mock.timers.tick(500)
+  t.mock.timers.tick(250)
+  assert.deepEqual(reconnected.frames.slice(1), [], 'the old timer did not run')
+  t.mock.timers.tick(250)
+  t.mock.timers.tick(250)
+  assert.deepEqual(reconnected.frames.slice(1), [journalNotice])
 })
 
 test('VC1 visualizer server imports only admitted crew modules and pins run-pid dependencies', () => {

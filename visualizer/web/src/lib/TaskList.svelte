@@ -90,12 +90,13 @@
               {#if ci?.detail}<small class="ci-state">{ci.detail}</small>{/if}
               {#if ci?.failed && !ci.failed.href}<small>Check link not recorded</small>{/if}
               {#if ciNote}<small class="ci-state">{ciNote}</small>{/if}
+              {#if run.warning}<small>{run.warning}</small>{/if}
               {#if prNumber != null}<small>{#if prUrl}<a href={prUrl} target="_blank" rel="noreferrer">PR #{prNumber}</a>{:else}PR link not recorded{/if}</small>{/if}
               {#if needsAttention(status.key)}<details class="row-reason"><summary>Why review?</summary><p>{status.why || (status.key === 'ready' ? 'The run is ready for an operator decision: accept, return or abandon with crew finish.' : 'Open the run to inspect its last recorded outcome and evidence.')}</p></details>{/if}
             </td>
             <td class="run-setup"><div><strong class:missing={assuranceCell.dashed} class:dashed={assuranceCell.dashed}>{assuranceCell.text}</strong></div><small title={`${assuranceCell.summary ?? ''} ${executionCell.summary ?? ''}`}><span class:dashed={executionCell.dashed}>{executionCell.text}</span></small></td>
             <td class="execution"><strong>{leanLatestStage(run) ? leanLabel(leanLatestStage(run)) : 'Not started'}</strong><small>{run.phases?.length || 0} recorded phases</small></td>
-            <td class="time"><strong>{run.running === true ? (duration.dashed ? duration.text : `running for ${duration.text}`) : duration.dashed ? '—' : duration.text}</strong>{#if run.running !== true || !duration.dashed}<small>{formatDate(run.started_at)}</small>{/if}</td>
+            <td class="time"><strong>{run.running === true ? (duration.dashed ? duration.text : `running for ${duration.text}`) : duration.dashed ? '—' : duration.text}</strong>{#if run.running !== true || !duration.dashed}<small>{formatDate(run.started_at)}</small>{/if}{#if run.running !== true && duration.dashed}<small>{duration.text}</small>{/if}</td>
             <td class="usage"><strong>{tokens.dashed ? '—' : shortNumber(tokens.value)}</strong><small title={tokens.dashed ? tokens.title : (tokens.cacheRate == null ? tokens.cachePending : 'Cache reads ÷ input, cache writes, and cache reads')}>{tokens.dashed ? tokens.text : tokens.cacheRate == null ? 'Cache hit not measured' : cacheRate(tokens.cacheRate)}</small>{#if tokens.turns}<small>{tokens.turns}</small>{/if}{#if tokens.subagents}<small>{tokens.subagents}</small>{/if}{#if tokens.advisor}<small>{tokens.advisor}</small>{/if}</td>
             <td><button class="open" type="button" aria-label={`Open ${run.goal || 'task'}`} onclick={(event) => { event.stopPropagation(); onopen(run) }}>→</button></td>
           </tr>
@@ -146,6 +147,7 @@ small a { color:var(--accent); }
 
 
 
+.time small { max-width:13rem; white-space:normal; }
 .time strong, .usage strong { font-family:var(--mono); font-size:.82rem; font-weight:600; white-space:nowrap; }.open { width:2rem; min-height:2rem; border:1px solid var(--line); border-radius:50%; background:var(--panel-raised); cursor:pointer; }
 tr:hover .open { border-color:var(--accent); color:var(--accent); }.empty { height:14rem; text-align:center; color:var(--muted); }.empty strong,.empty span { display:block; }.empty strong { margin-bottom:.35rem; }
 .sr-only { position:absolute; width:1px; height:1px; overflow:hidden; clip:rect(0,0,0,0); }

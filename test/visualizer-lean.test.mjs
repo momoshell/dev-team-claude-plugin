@@ -4,7 +4,7 @@ import { appendFileSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkS
 import { dirname, join } from 'node:path'
 import { startServer } from '../visualizer/server/server.mjs'
 import { createLeanSource } from '../crew/lean-source.mjs'
-import { taskBoard, leanStatus, tokenCell } from '../visualizer/web/src/lib/fleet.js'
+import { taskBoard, leanStatus, tokenCell, durationCell } from '../visualizer/web/src/lib/fleet.js'
 import { leanCheckStatus, leanCiPresentation, leanStageStatus, leanView } from '../visualizer/web/src/lib/lean.js'
 import { scratchDir } from './helpers.mjs'
 
@@ -105,10 +105,22 @@ test('proof check evidence keeps the recorded reason and each test row', () => {
   const root = scratchDir('lean-proof-'), crewRoot = join(root, 'crew'), archiveRoot = join(root, 'archive')
   try {
     const rows = [{ file: 'test/a.test.mjs', title: 'example', base: { state: 'green' }, build: { state: 'green' }, proven: false, reason: 'proof-not-red-on-base' }]
-    lane(crewRoot, 'proof', [{ event: 'stage-start', stage: 'proof' }, { event: 'check', stage: 'proof', check: 'proof', result: { status: 'red', reason: 'proof-unproven', rows } }])
-    const result = createLeanSource({ crewRoot, archiveRoot }).listRuns()[0].phases[0].checks[0].result
-    assert.equal(result.reason, 'proof-unproven')
-    assert.deepEqual(result.rows, [{ file: rows[0].file, title: rows[0].title, proven: false, reason: rows[0].reason }])
+    const timedOut = [{ ...rows[0], reason: 'timeout', base: { state: null, reason: 'timeout' } }]
+    const stage = { event: 'stage-start', stage: 'proof' }, check = { event: 'check', stage: 'proof', check: 'proof' }
+    const initial = { ...check, timeoutMs: 120_000, result: { status: 'unmeasured', reason: 'proof-timeout', proofTimeoutMs: 120_000, rows: timedOut } }
+    const retry = { ...check, retryOfTimeoutMs: 120_000, timeoutMs: 240_000, result: { status: 'red', reason: 'proof-unproven', rows } }
+    const end = { event: 'stage-end', stage: 'proof' }
+    lane(crewRoot, 'proof', [stage, initial, { ...end, outcome: initial.result }, stage, retry, { ...end, outcome: retry.result }])
+    const checks = createLeanSource({ crewRoot, archiveRoot }).listRuns()[0].phases.map(phase => phase.checks[0])
+    assert.deepEqual(checks.map(({ timeoutMs, retryOfTimeoutMs }) => [timeoutMs, retryOfTimeoutMs]), [[120_000, undefined], [240_000, 120_000]])
+    const labels = ['Unmeasured · timed out (120000 ms budget)', 'Checks failed · retry after 120000 ms budget · new budget 240000 ms']
+    assert.deepEqual(checks.map(check => leanCheckStatus(check).label), labels)
+    assert.deepEqual(leanView({}, { rows: [initial, retry] }).lines.map(line => line.detail), labels.map(label => `proof: ${label}`))
+    for (const [i, { result }] of checks.entries()) {
+      const recorded = [initial, retry][i].result
+      assert.equal(result.reason, recorded.reason)
+      assert.deepEqual(result.rows, recorded.rows.map(({ file, title, proven, reason }) => ({ file, title, proven, reason })))
+    }
     assert.match(readFileSync(new URL('../visualizer/web/src/lib/LeanRunDetail.svelte', import.meta.url), 'utf8'), /check\.result\.rows/)
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
@@ -181,15 +193,25 @@ test('an archived lane with no terminal row reads stopped, never running, in lis
   const sandbox = scratchDir('lean-viz-')
   try {
     const crewRoot = join(sandbox, '.crew'), archiveRoot = join(sandbox, '.crew-journal-archive')
-    lane(archiveRoot, 'x-open', [{ event: 'stage-start', stage: 'gate' }])
-    lane(crewRoot, 'y-rev', [{ event: 'verdict', stage: 'review', status: 'reviewed' }], '.archive-2026-11-01')
+    const at = 1_700_000_000_000, start = { event: 'run-start', at }
+    const activity = { event: 'stage-start', stage: 'gate', at: at + 60_000 }
+    lane(archiveRoot, 'x-open', [start, activity])
+    lane(crewRoot, 'y-rev', [start, { event: 'verdict', stage: 'review', status: 'reviewed', at: activity.at }], '.archive-2026-11-01')
     lane(archiveRoot, 'z-stop', [{ event: 'verdict', status: 'stopped', reason: 'seat-unmeasured' }, { event: 'stage-end' }])
     lane(crewRoot, 'w-live', [{ event: 'stage-start', stage: 'build' }])
-    const runs = createLeanSource({ crewRoot, archiveRoot }).listRuns()
-    for (const name of ['x-open', 'y-rev']) {
+    const dead = lane(crewRoot, 'dead', [start, activity])
+    put(join(dead, 'task', 'run.pid'), '42\n')
+    const runs = createLeanSource({ crewRoot, archiveRoot, alive: () => false }).listRuns()
+    for (const name of ['x-open', 'y-rev', 'dead']) {
       const run = runs.find((r) => r.task_slug === name)
-      assert.deepEqual([run.status, run.reason, run.running], ['stopped', 'archived-without-terminal-row', false])
-      assert.deepEqual([leanStatus(run).key, leanStatus(run).word, leanStatus(run).why], ['aborted', 'stopped', 'archived-without-terminal-row'])
+      const reason = name === 'dead' ? 'run-died' : 'archived-without-terminal-row'
+      const pending = name === 'dead' ? /discovery does not establish when the run ended/ : /archived without a terminal row/
+      assert.deepEqual([run.status, run.reason, run.running], ['stopped', reason, false], name)
+      assert.deepEqual([leanStatus(run).key, leanStatus(run).word, leanStatus(run).why], ['aborted', 'stopped', reason], name)
+      assert.deepEqual([run.ended_at, run.duration_ms], [null, null], name)
+      assert.match(run.pending.ended_at, pending)
+      assert.match(run.pending.duration_ms, pending)
+      assert.deepEqual(durationCell(run), { value: null, dashed: true, text: run.pending.duration_ms, title: run.pending.duration_ms })
     }
     const live = runs.find((r) => r.task_slug === 'w-live'), stopped = runs.find((r) => r.task_slug === 'z-stop')
     assert.deepEqual([live.status, live.reason, live.running], ['running', null, true])
@@ -219,13 +241,33 @@ test('VS2 listed check statuses match full journal rows', async () => {
     ]
     const rows = cases.map(([result], i) => ({ event: 'check', stage: 'build', ...(i ? { check: `check-${i}` } : {}), result }))
     lane(crewRoot, 'statuses', [{ event: 'stage-start', stage: 'build' }, ...rows])
-    const checks = (await get('/api/sessions')).body.runs.find((r) => r.goal === 'statuses').phases[0].checks
+    const fast = { event: 'check', check: 'fast-check', stage: 'fast-check', command: 'verify quick' }
+    lane(crewRoot, 'recovered', [
+      { event: 'stage-start', stage: 'fast-check' },
+      { ...fast, result: { status: 'unmeasured', reason: 'timeout' } },
+      { ...fast, retry: true, result: { status: 'green', reason: null } },
+      { event: 'stage-end', stage: 'fast-check', outcome: { status: 'green' } },
+      { event: 'verdict', status: 'done' },
+    ])
+    const runs = (await get('/api/sessions')).body.runs
+    const ordinary = runs.find((r) => r.goal === 'statuses'), recovered = runs.find((r) => r.goal === 'recovered')
+    const checks = ordinary.phases[0].checks
     assert.equal(checks[0].check, null)
     assert.equal(checks.length, rows.length)
     cases.forEach(([, label, tone], i) => {
       assert.deepEqual(leanCheckStatus(rows[i]), { label, tone })
       assert.deepEqual(leanCheckStatus(checks[i]), { label, tone })
     })
+    const raw = (await get(`/api/journal?${q('recovered')}`)).body.rows.filter(row => row.event === 'check')
+    const listed = recovered.phases[0].checks
+    assert.deepEqual(listed.map(check => check.retry), [undefined, true])
+    const outcomes = [{ label: 'Unmeasured · timed out', tone: 'quiet' }, { label: 'Checks passed · retry', tone: 'ok' }]
+    assert.deepEqual(raw.map(leanCheckStatus), outcomes)
+    assert.deepEqual(listed.map(leanCheckStatus), outcomes)
+    assert.deepEqual([recovered.status, recovered.warning, ordinary.warning], ['done', 'fast-check timeout', undefined])
+    for (const field of ['stop_summary', 'stop_question', 'merge_orders']) assert.equal(Object.hasOwn(recovered, field), false)
+    const task = readFileSync(new URL('../visualizer/web/src/lib/TaskList.svelte', import.meta.url), 'utf8')
+    assert.match(task, /\{#if run\.warning\}<small>\{run\.warning\}<\/small>\{\/if\}/)
   })
 })
 
@@ -275,7 +317,6 @@ test('the stream reports a lane after its task journal changes', async () => {
     const dir = lane(crewRoot, 'live', [{ event: 'stage-start', stage: 'ci' }])
     for (let i = 0; i < 50; i++) lane(archiveRoot, `archived-${i}`, [])
     const controller = new AbortController()
-    let appendRetry
     try {
       const response = await fetch(`${base}/api/stream`, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]) })
       assert.equal(response.status, 200)
@@ -290,18 +331,17 @@ test('the stream reports a lane after its task journal changes', async () => {
           if (!connected && frame === ': connected\n\n') {
             connected = true
             assert.deepEqual(calls, [crewRoot, archiveRoot].map((root) => [realpathSync(root), { recursive: true }]))
-            const append = () => appendFileSync(join(dir, 'task', 'journal.jsonl'), jsonl([{ event: 'ci-progress', stage: 'ci', checks: [] }]))
-            append()
-            // The SSE acknowledgement does not guarantee the OS watcher is ready.
-            appendRetry = setInterval(append, 250)
+            appendFileSync(join(dir, 'task', 'journal.jsonl'), jsonl([{ event: 'ci-progress', stage: 'ci', checks: [] }]))
           }
           if (frame.startsWith(':')) continue
           assert.ok(connected, 'stream must acknowledge the subscription before sending data')
+          const notice = /^data: \{"type":"journal","lane":"([a-z0-9][a-z0-9-]{0,62})"\}\n\n$/.exec(frame)
+          if (notice && notice[1] !== 'live') continue
           return assert.equal(frame, 'data: {"type":"journal","lane":"live"}\n\n')
         }
       }
       assert.fail('stream closed before delivering a journal event')
-    } finally { clearInterval(appendRetry); controller.abort() }
+    } finally { controller.abort() }
   }, { watch(path, options, notify) {
     calls.push([path, options])
     return watch(path, options, notify)
@@ -428,32 +468,6 @@ test('LV-HF a lane whose last row is an operator pr row is done and hand-finishe
     assert.equal(runs['hf-loop'].status, 'done')
     assert.equal(runs['hf-loop'].hand_finished, false)
     assert.equal(runs['hf-loop'].pr_actor, 'loop')
-  })
-})
-
-test('VJ4 events: a lean lane answers its journal rows in order with a cursor and null timestamps, no ledger read', async () => {
-  await withServer(async ({ crewRoot, get }) => {
-    lane(crewRoot, 'vj4', [{ event: 'stage-start', stage: 'plan' }, { event: 'check', stage: 'plan' }, { event: 'verdict', stage: 'plan', at: 1700000000000 }])
-    const { body } = await get('/api/events?adw_id=lean%3Avj4')
-    assert.equal(body.degraded, false); assert.equal(body.absent, null)
-    assert.deepEqual(body.events.map((e) => e.event), ['stage-start', 'check', 'verdict'])
-    assert.deepEqual(body.events.map((e) => e.cursor), [1, 2, 3]); assert.equal(body.cursor, 3)
-    assert.equal(body.events[0].timestamp, null); assert.match(body.events[0].timestamp_reason, /no timestamp/)
-    assert.equal(body.events[2].timestamp, new Date(1700000000000).toISOString()); assert.equal(body.events[2].timestamp_reason, null)
-    const page = (await get('/api/events?adw_id=lean%3Avj4&after=1&limit=1')).body
-    assert.deepEqual(page.events.map((e) => e.event), ['check']); assert.equal(page.cursor, 2)
-    const missing = (await get('/api/events?adw_id=lean%3Anone')).body
-    assert.deepEqual(missing.events, []); assert.match(missing.absent, /no lean lane/)
-  })
-})
-
-test('VJ5 events: phase_id on a lean lane is refused, never answered with unfiltered rows', async () => {
-  await withServer(async ({ crewRoot, get }) => {
-    lane(crewRoot, 'vj5', [{ event: 'stage-start', stage: 'plan' }, { event: 'stage-start', stage: 'build' }])
-    const refused = await get('/api/events?adw_id=lean%3Avj5&phase_id=1')
-    assert.equal(refused.status, 400); assert.match(refused.body.error, /phase_id/)
-    assert.equal(refused.body.events, undefined)
-    assert.equal((await get('/api/events?adw_id=lean%3Avj5')).body.events.length, 2)
   })
 })
 

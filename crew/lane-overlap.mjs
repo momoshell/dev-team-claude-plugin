@@ -31,7 +31,7 @@ const readRegular = (path, dir) => {
 }
 const relativePath = (name) => {
   if (typeof name !== 'string' || /[\0\uFFFD]/.test(name)) return null
-  const path = name.replace(/^(\.\/)+/, '')
+  const path = name.replace(/^(\.\/)+/, '').replace(/\/+$/, '')
   return path && path.split('/').every((part) => part !== '' && part !== '.' && part !== '..') ? path : null
 }
 const jsonFile = (dir, name) => JSON.parse(readRegular(join(dir, name), dir))
@@ -70,7 +70,10 @@ export async function readLaneOverlap(spec, scope, { run }) {
     let invalid = false
     for (const path of paths.map(relativePath)) {
       if (path === null) { invalid = true; continue }
-      if (scoped.has(path)) matches.set(JSON.stringify([holder, path]), { holder, path, ...(pr ? { pr } : {}) })
+      for (const entry of scoped) {
+        const shared = path === entry || path.startsWith(`${entry}/`) ? path : entry.startsWith(`${path}/`) ? entry : null
+        if (shared) matches.set(JSON.stringify([holder, shared]), { holder, path: shared, ...(pr ? { pr } : {}) })
+      }
     }
     if (invalid) warn(source, 'contains an invalid repository path')
   }

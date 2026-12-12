@@ -30,7 +30,7 @@ const DEFAULT_TOOLS = Object.freeze({
   none: 'Read,Glob,Grep',
 })
 // Tools claude-agent-acp would run without asking when listed in allowedTools.
-const UNASKED_TOOLS = Object.freeze(['Write', 'Edit', 'NotebookEdit', 'Bash'])
+const UNASKED_WRITES = Object.freeze(['Write', 'Edit', 'NotebookEdit'])
 const EFFORTS =Object.freeze(['low', 'medium', 'high', 'xhigh', 'max'])
 const MODEL = /^[a-z0-9-]+\/[A-Za-z0-9._-]+$/
 const READ_ONLY_HOOK = fileURLToPath(new URL('../adapters/claude-readonly.mjs', import.meta.url))
@@ -83,10 +83,9 @@ function seatGrants(definition, { role, isPi, skills, env, deps }) {
 // pi reads settings and MCP servers from its agent dir. A seat that needs either gets its own dir in the
 // per-seat runtime: the operator's dir symlinked in, settings.json and mcp.json written for the seat.
 function writePiAgentDir({ agentDir, grants, cwd, env, role }) {
-  const mcp = grants.extensions.includes('builtin:mcp')
-  if (!mcp) return
+  if (!grants.extensions.includes('builtin:mcp')) return
   try {
-    if (mcp && existsSync(join(cwd, '.pi', 'mcp.json'))) throw new Error(`project MCP config ${join(cwd, '.pi', 'mcp.json')} would add to or override the granted servers`)
+    if (existsSync(join(cwd, '.pi', 'mcp.json'))) throw new Error(`project MCP config ${join(cwd, '.pi', 'mcp.json')} would add to or override the granted servers`)
     if (env[PI_AGENT_DIR_ENV] === '') throw new Error(`${PI_AGENT_DIR_ENV} must not be empty`)
     const baseDir = resolve(env[PI_AGENT_DIR_ENV] ?? join(homedir(), '.pi', 'agent'))
     const inside = relative(agentDir, baseDir)
@@ -98,13 +97,11 @@ function writePiAgentDir({ agentDir, grants, cwd, env, role }) {
     try { names = readdirSync(baseDir) } catch (error) { if (error.code !== 'ENOENT') throw error }
     mkdirSync(agentDir, { recursive: true })
     writeFileSync(join(agentDir, 'settings.json'), JSON.stringify(base, null, 2))
-    if (mcp) {
-      const mcpServers = {}
-      for (const server of grants.mcp_servers) {
-        mcpServers[server.name] = { command: server.command.bin, args: [...server.command.args], exposure: 'direct' }
-      }
-      writeFileSync(join(agentDir, 'mcp.json'), JSON.stringify({ mcpServers }, null, 2))
+    const mcpServers = {}
+    for (const server of grants.mcp_servers) {
+      mcpServers[server.name] = { command: server.command.bin, args: [...server.command.args], exposure: 'direct' }
     }
+    writeFileSync(join(agentDir, 'mcp.json'), JSON.stringify({ mcpServers }, null, 2))
     for (const name of names) if (name !== 'settings.json' && name !== 'mcp.json') symlinkSync(join(baseDir, name), join(agentDir, name))
   } catch (error) {
     throw refuse('grant-unsupported', `seat ${role} pi agent directory materialisation failed: ${error.message}`)
@@ -472,12 +469,12 @@ export async function runAcpSeat({ definition, cwd, taskDir, prompt, sessionFile
       // The target checkout's permissions.allow would approve calls before they reach onPermission.
       // An explicit empty list overrides the SDK defaults; the usage settings and plugins stay.
       options.settingSources = []
-      if (writes !== 'repo') {
-        // `default` (Manual) asks before every change; acceptEdits would take an edit in cwd silently.
-        // Listed tools stay available but lose auto-approval, so each write or shell call reaches onPermission.
-        launch.mode = 'default'
-        options.allowedTools = options.allowedTools.filter((tool) => !UNASKED_TOOLS.includes(tool.split('(')[0].trim()))
-      }
+      // Ask before file changes even for repo seats; their Bash calls still use the hook.
+      launch.mode = 'default'
+      options.allowedTools = options.allowedTools.filter((tool) => {
+        const name = tool.split('(')[0].trim()
+        return !UNASKED_WRITES.includes(name) && (name !== 'Bash' || writes === 'repo')
+      })
     } else if (isPi) {
       for (const file of grantedSkills) {
         if (!statSync(file).isFile()) throw new Error(`granted skill ${JSON.stringify(file)} is not a file`)
@@ -488,14 +485,20 @@ export async function runAcpSeat({ definition, cwd, taskDir, prompt, sessionFile
         env: { ...spec.env, CREW_ACP_WAIT_S: String(waitS), CREW_ACP_PARTIAL_RETURN_ELIGIBLE: partialReturnEligible === true ? '1' : '0' },
       })
     } else {
+      const piBinary = grants.subagent ? resolveConsultPi().command : undefined
+      if (grants.subagent && !piBinary) throw refuse('grant-unsupported', 'muse subagent grant requires an executable pi binary')
       museAdapter.writeSeatSkills({ taskDir: runtime, grants })
-      launch = museAdapter.acpLaunch({ ...spec, bin: muse, model, writes, piBinary: grants.subagent ? resolveConsultPi().command : undefined })
+      launch = museAdapter.acpLaunch({ ...spec, bin: muse, model, writes, piBinary })
     }
     const sinkKinds = [...ACP_UPDATE_KINDS, 'unknown']
     client = (deps.clientFactory ?? acpClient)({
       launch, dir: join(runtime, 'acp'), cwd: workdir, role, onPermission,
       sinks: Object.fromEntries(sinkKinds.map((kind) => [kind, recordUpdate])),
-      deps: { seatCommandRoot: runtime, ...deps.clientDeps },
+      deps: {
+        seatCommandRoot: runtime,
+        ...(laneTaskDir ? { log: (row) => appendFileSync(journalPathOf(laneTaskDir), `${JSON.stringify(row)}\n`) } : {}),
+        ...deps.clientDeps,
+      },
     })
     seatPid = client.start()?.pid ?? null
     started = true

@@ -103,6 +103,29 @@ test('exportEntries scans exports with lines, spans and signatures', () => {
   assert.deepEqual(dflt.map(({ name, line }) => ({ name, line })), [{ name: 'default', line: 1 }])
   assert.match(dflt[0].signature, /export default function defaultThing/)
 
+  const typed = [
+    'export type T = 1',
+    'export enum E {', '  A', '}',
+    'export abstract class B {}',
+    'export function* h(){}',
+    'export async function* g(){}',
+    'export declare function d(): void',
+    'function notExported() {}',
+    'export const a = 1,', '  b = 2',
+  ].join('\n')
+  assert.deepEqual(exportEntries(typed, 'fixture.ts'), [
+    ['T', 'export type T = 1', 1, 1, 1],
+    ['E', 'export enum E {', 2, 4, 2],
+    ['B', 'export abstract class B {', 5, 5, 5],
+    ['h', 'export function* h(){', 6, 6, 6],
+    ['g', 'export async function* g(){', 7, 7, 7],
+    ['d', 'export declare function d(): void', 8, 8, 8],
+    ['a', 'export const a =', 10, 11, 10],
+    ['b', 'export const b =', 10, 11, 11],
+  ].map(([name, signature, line, end, signatureLine]) => ({
+    name, signature, line, bodySpan: { start: line, end }, signatureSpan: { start: signatureLine, end: signatureLine },
+  })))
+
   const unsupported = ['export var unsupportedVar = 1;', "export * from './everything.mjs';", 'export interface UnsupportedInterface { value: string }', 'export const supportedValue = 2;'].join('\n') + '\n'
   assert.deepEqual(exportEntries(unsupported, 'fixture.ts').map((row) => row.name), ['supportedValue'])
   assert.deepEqual(exportEntries('export const typedValue: number = 1;\n', 'fixture.ts').map(({ name, line }) => ({ name, line })), [{ name: 'typedValue', line: 1 }])

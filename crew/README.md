@@ -422,6 +422,10 @@ A frontmatter tier override replaces only the fields it names and keeps a raw ov
 | Visualizer | `visualizer/web/src/lib/LeanRunDetail.svelte`, `visualizer/web/src/lib/LeanWaterfall.svelte` | - | [Visualizer](../visualizer/README.md) |
 | ACP | `crew/acp-client.mjs` | ADR-036 ([decision](../docs/adr/adr-036-acp-seat-transport.md)) | [ACP decision](../docs/adr/adr-036-acp-seat-transport.md) |
 
+A Muse seat with the `subagent` grant needs an executable `pi`, either an
+explicit binary or one found in an absolute `PATH` directory. If none resolves,
+the seat refuses to start with `grant-unsupported`.
+
 **The seats** (ACP sessions, each played from its `crew/agents/<role>.md`):
 
 | Seat | Job | Repo writes |
@@ -554,8 +558,10 @@ ending, add a row with each reader's expected result in
 - **P3 gate**: retired by ADR-055; proof reads builder `details.tests`.
 - **P4 journal and sessions**: one append-only JSONL per lane and one session
   file per seat turn holding its full ACP update stream, under
-  `<task>/lean/<role>/`. Each `seat-turn` journal row carries `role`, `id`,
-  `agent`, `model`, `effort`, `seconds`, `tool_calls`, `stop_reason`, `status`,
+  `<task>/lean/<role>/`. ACP client diagnostics, including failed or unproven
+  teardown, go to the lane journal as rows with no `event`. They do not change
+  lane state or go into the session file. Each `seat-turn` journal row carries
+  `role`, `id`, `agent`, `model`, `effort`, `seconds`, `tool_calls`, `stop_reason`, `status`,
   `usage`, `worktree_changed` and `unmeasured`; each null field has one reason
   in `unmeasured`: `not-reported`, `turn-failed`, `usage-unavailable`,
   `no-return`, `clock-unmeasured`, `not-repo-seat` or `worktree-unmeasured`.
@@ -629,6 +635,10 @@ a prompt. Only the builder is granted repo writes; other seats write their
 envelope and task-dir artifacts. Worktree isolation separates lanes, not seats
 within a lane. The loop opens a PR after a green suite (with `suiteGate: ci`, after proof and
 review, then waits for the required checks) and never merges.
+
+Claude seats use `default` permission mode. `Write`, `Edit` and `NotebookEdit`
+are not auto-approved, even for repo seats. File changes that ask for permission
+are checked against the seat's write grant. Repo Bash still uses its hook.
 
 A repo seat may signal only processes descended from its own agent. The gate
 checks ancestry with `ps` at call time and refuses when `ps` cannot tell. It

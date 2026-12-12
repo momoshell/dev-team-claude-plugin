@@ -143,7 +143,7 @@ test('paused, hidden and disposed ledger refreshes do not restart themselves', a
 })
 
 
-test('the kept frontend imports nothing from crew/ or scripts/', () => {
+test('the frontend admits only the import-free base CI summary from crew/ and nothing from scripts/', () => {
   const found = []
   const walk = (dir) => {
     for (const name of readdirSync(dir)) {
@@ -159,5 +159,7 @@ test('the kept frontend imports nothing from crew/ or scripts/', () => {
     }
   }
   walk(join(ROOT, 'visualizer/web/src'))
-  assert.deepEqual(found, [])
+  assert.deepEqual(found, ['visualizer/web/src/lib/base-ci-summary.js -> ../../../../crew/base-ci-summary.mjs'])
+  const summary = readFileSync(join(ROOT, 'crew/base-ci-summary.mjs'), 'utf8')
+  assert.doesNotMatch(summary, /^\s*import\b|\bimport\s*\(|\bfrom\s*['"]/m)
 })

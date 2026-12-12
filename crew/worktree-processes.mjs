@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process'
 import { readdirSync, realpathSync } from 'node:fs'
 import { isAbsolute, sep } from 'node:path'
-import { isInside } from './lane-core.mjs'
+import { isInside } from '../hooks/hook-helpers.mjs'
 
 const linux = process.platform === 'linux'
 const mac = process.platform === 'darwin'

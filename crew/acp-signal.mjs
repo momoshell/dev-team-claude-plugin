@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process'
 import { basename } from 'node:path'
+import { ASSIGNMENT, scanShell } from '../hooks/shell-tokenizer.mjs'
 
 export const SIGNAL_REFUSAL = 'refused: this command may signal a process your own commands did not start, or the gate could not check who started it. Stop only processes your own commands started, by a pid you can read.'
 
@@ -36,6 +37,32 @@ function findPatternsOnly(args, globs) {
   return !globs.some(Boolean) && !args.some((arg) => /^-(?:exec|execdir|ok|okdir)$/.test(arg) || /[{}]/.test(arg))
 }
 
+// Return the next argument index, or a terminal verdict for an opaque option or lookup.
+function skipWrapperOptions(args, globs, i, name, opaque, appendsArgs, signalArg) {
+  const options = wrapperOptions.get(name)
+  if (!options) return !signalArg
+  const [flag, valueFlag] = options
+  for (; args[i]?.startsWith('-'); i++) {
+    const arg = args[i]
+    if (opaque(i)) return !signalArg
+    if (arg === '--') return i + 1
+    if (name === 'command' && /^-[vV]$/.test(arg)) return !signalArg || !appendsArgs
+    if (flag?.test(arg)) continue
+    if (name === 'xargs' && /^(?:--eof|--max-lines)(?:=|$)/.test(arg)) {
+      // Bare optional flags take no value. Keep refusals for signal words and ambiguous globs.
+      if (!arg.includes('=') && (signalArg || globs.slice(i + 1).some(Boolean))) return false
+      continue
+    }
+    if (valueFlag?.test(arg)) {
+      if (args[++i] === undefined || opaque(i)) return !signalArg
+    } else {
+      const option = arg.startsWith('--') ? arg.split('=', 1)[0] : arg.slice(0, 2)
+      if (arg === option || !valueFlag?.test(option)) return !signalArg
+    }
+  }
+  return i
+}
+
 function wrappedAllowed(args, globs, signalArg) {
   let i = 0, appendsArgs = false
   const opaque = (index) => globs[index] || /[$`{}]/.test(args[index])
@@ -51,29 +78,11 @@ function wrappedAllowed(args, globs, signalArg) {
       if (name === 'rg') return !appendsArgs && !globs.slice(i).some(Boolean) && !args.slice(i).some((arg) => /^(?:--pre|--host)|[{}]/.test(arg))
       return name === 'find' && !appendsArgs && findPatternsOnly(args.slice(i), globs.slice(i))
     }
-    const options = wrapperOptions.get(name)
-    if (!options) return !signalArg
-    const [flag, valueFlag] = options
     appendsArgs ||= name === 'xargs'
-    for (; args[i]?.startsWith('-'); i++) {
-      const arg = args[i]
-      if (opaque(i)) return !signalArg
-      if (arg === '--') { i++; break }
-      if (name === 'command' && /^-[vV]$/.test(arg)) return !signalArg || !appendsArgs
-      if (flag?.test(arg)) continue
-      if (name === 'xargs' && /^(?:--eof|--max-lines)(?:=|$)/.test(arg)) {
-        // Bare optional flags take no value. Keep refusals for signal words and ambiguous globs.
-        if (!arg.includes('=') && (signalArg || globs.slice(i + 1).some(Boolean))) return false
-        continue
-      }
-      if (valueFlag?.test(arg)) {
-        if (args[++i] === undefined || opaque(i)) return !signalArg
-      } else {
-        const option = arg.startsWith('--') ? arg.split('=', 1)[0] : arg.slice(0, 2)
-        if (arg === option || !valueFlag?.test(option)) return !signalArg
-      }
-    }
-    if (name === 'env') while (/^[A-Za-z_][A-Za-z0-9_]*=/.test(args[i] ?? '')) {
+    const next = skipWrapperOptions(args, globs, i, name, opaque, appendsArgs, signalArg)
+    if (typeof next === 'boolean') return next
+    i = next
+    if (name === 'env') while (ASSIGNMENT.test(args[i] ?? '')) {
       if (opaque(i++)) return !signalArg
     }
     if (name === 'timeout') {
@@ -133,7 +142,7 @@ export function signalCommandResult(command, { root, processTable = readProcessT
     })
   }
   function segment(words, globs, piped) {
-    while (words.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0]) || ['if', 'then', 'elif', 'else', 'while', 'until', 'do', '!'].includes(words[0]))) {
+    while (words.length && (ASSIGNMENT.test(words[0]) || ['if', 'then', 'elif', 'else', 'while', 'until', 'do', '!'].includes(words[0]))) {
       words.shift()
       globs.shift()
     }
@@ -171,107 +180,15 @@ export function signalCommandResult(command, { root, processTable = readProcessT
     return checkTargets(targets)
   }
   function parse(text, heredocBody) {
-    let words = [], globs = [], token = '', glob = false, started = false, quote = null, piped = false, redirect = false
-    let segmentStart = 0, commentStart
-    const heredocs = []
-    const fail = (end = text.length, start = segmentStart) => {
+    const fail = (start, end) => {
       refusedSegment ??= (heredocBody ?? text.slice(start, end)).trim()
       return false
     }
-    const finish = () => {
-      if (started) {
-        if (!redirect) { words.push(token); globs.push(glob) }
-        redirect = false
-      }
-      token = ''; glob = false; started = false
-    }
-    const close = (end, pipe) => {
-      finish()
-      if (redirect || !segment(words, globs, piped)) return fail(end)
-      words = []; globs = []; piped = pipe
-      return true
-    }
-    for (let i = 0; i < text.length; i++) {
-      const c = text[i]
-      if (c === '\\' && quote !== "'") {
-        if (++i >= text.length) return fail()
-        token += text[i]; started = true; continue
-      }
-      if (quote === "'") {
-        if (c === "'") quote = null
-        else token += c
-        started = true; continue
-      }
-      if (c === '"') { quote = quote ? null : '"'; started = true; continue }
-      if (!quote && c === "'") { quote = "'"; started = true; continue }
-      if (c === '`' || (c === '$' && text[i + 1] === '(')) {
-        const backtick = c === '`', start = i + (backtick ? 1 : 2)
-        let j = start, depth = 1, q = null
-        for (; j < text.length; j++) {
-          const ch = text[j]
-          if (ch === '\\' && q !== "'") { j++; continue }
-          if (q) { if (ch === q) q = null; continue }
-          if (ch === "'" || ch === '"') { q = ch; continue }
-          if (backtick ? ch === '`' : ch === ')') { if (--depth === 0) break }
-          else if (!backtick && ch === '(') depth++
-        }
-        if (j >= text.length) return fail()
-        if (!parse(text.slice(start, j))) return false
-        token += text.slice(i, j + 1); started = true; i = j; continue
-      }
-      if (!quote && c === '<' && text[i + 1] === '<' && text[i + 2] !== '<') {
-        const match = text.slice(i).match(/^<<(-?)[ \t]*(?:'([^'\n]+)'|"([^"\n]+)"|([^\s;|&<>]+))/)
-        if (!match) return fail(i + 2)
-        heredocs.push({ delimiter: match[2] ?? match[3] ?? match[4], tabs: !!match[1], expand: match[4] !== undefined, start: segmentStart, end: i + match[0].length })
-        i += match[0].length - 1; continue
-      }
-      if (!quote && (c === '<' || c === '>')) {
-        if (started && /^\d+$/.test(token)) { token = ''; started = false } else finish()
-        if (redirect) return fail(i + 1)
-        redirect = true
-        if (text[i + 1] === c || text[i + 1] === '&' || text[i + 1] === '|') i++
-        continue
-      }
-      // Braces in a word are not group delimiters (for example, crew/{*.mjs,loop.mjs}).
-      const groupBrace = !started && (c === '{' || c === '}') && /[\s;|&<>()]/.test(text[i + 1] ?? ' ')
-      if (!quote && (c === '(' || c === ')' || groupBrace)) {
-        if (!close(i, false)) return false
-        segmentStart = i + 1
-        continue
-      }
-      if (!quote && (c === ';' || c === '|' || c === '&' || c === '\n')) {
-        if (!close(commentStart ?? i, c === '|' && text[i + 1] !== '|')) return false
-        commentStart = undefined
-        if ((c === '|' || c === '&') && text[i + 1] === c) i++
-        if (c === '\n') for (const doc of heredocs.splice(0)) {
-          let found = false, body = ''
-          while (i + 1 < text.length) {
-            const end = text.indexOf('\n', i + 1), last = end < 0 ? text.length : end
-            let line = text.slice(i + 1, last)
-            if (doc.tabs) line = line.replace(/^\t+/, '')
-            i = last
-            if (line === doc.delimiter) { found = true; break }
-            body += line + '\n'
-          }
-          if (!found) return fail(doc.end, doc.start)
-          if (doc.expand && !parse(`echo "${body.replaceAll('"', '\\"')}"`, body)) return false
-        }
-        segmentStart = i + 1
-        continue
-      }
-      if (!quote && c === '#' && !started) {
-        commentStart = i
-        const end = text.indexOf('\n', i)
-        if (end < 0) break
-        i = end - 1; continue
-      }
-      if (!quote && (c === ' ' || c === '\t')) { finish(); continue }
-      if (!quote && /[*?[]/.test(c)) glob = true
-      token += c; started = true
-    }
-    if (quote) return fail()
-    if (heredocs.length) return fail(heredocs[0].end, heredocs[0].start)
-    return close(commentStart ?? text.length, false)
+    return scanShell(text, 'signal', {
+      fail,
+      nested: parse,
+      segment: (words, { globs, piped, start, end }) => segment(words, globs, piped) ? null : fail(start, end),
+    }) === null
   }
   return parse(command) ? allow : { allowed: false, reason: `Refused segment: ${JSON.stringify(refusedSegment)}. ${SIGNAL_REFUSAL}` }
 }

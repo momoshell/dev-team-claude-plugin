@@ -42,9 +42,10 @@ Unknown or interrupted loader results remain indeterminate until observed.
 No dedicated local test distinguishes an interrupted adapter source read from an
 empty import list.
 
-`crew/pi/extensions/subagent.test.mjs` pins the adapter's only non-builtin
-import to `crew/acp/resolve-binary.mjs` and the resolver to builtins. It does not
-cover an interrupted read.
+`crew/pi/extensions/subagent.test.mjs` pins the adapter's two non-builtin
+imports to `crew/acp/resolve-binary.mjs` and `crew/acp/refusal.mjs`. It checks
+that the resolver imports only builtins and the refusal leaf has no imports.
+It does not cover an interrupted read.
 
 Keep that edge marked unbacked in `import-firewall.md` until a mutation pins it.
 

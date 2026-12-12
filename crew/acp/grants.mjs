@@ -5,23 +5,17 @@ import { basename, isAbsolute, join, dirname, resolve as resolvePath } from 'nod
 import { fileURLToPath } from 'node:url'
 import { SUBAGENT_EXTENSION } from '../adapters/adapter-pi.mjs'
 import { resolveBinary } from './resolve-binary.mjs'
+import { refuse } from './refusal.mjs'
+
+export { CAPABILITY_REFUSALS, refuse } from './refusal.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
-
-export const CAPABILITY_REFUSALS = Object.freeze([
-  'register-invalid', 'unknown-grant', 'grant-unsupported', 'extension-missing', 'agent-def-invalid',
-])
 export const REGISTER_ROOT = resolvePath(join(HERE, '..', '..'))
 
 function deepFreeze(value) {
   if (!value || typeof value !== 'object' || Object.isFrozen(value)) return value
   for (const child of Object.values(value)) deepFreeze(child)
   return Object.freeze(value)
-}
-
-export function refuse(reason, message) {
-  if (!CAPABILITY_REFUSALS.includes(reason)) throw new Error(`unknown capability refusal reason ${JSON.stringify(reason)}`)
-  return Object.assign(new Error(`${message} [${reason}]`), { reason })
 }
 
 // Grant paths resolve against the runtime checkout, not the target checkout.

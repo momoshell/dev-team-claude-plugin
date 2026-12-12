@@ -1,7 +1,8 @@
 // Best-effort shell inspection, not a shell parser; uncommon forms and symlinks may be missed.
 import { accessSync, constants, existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from 'node:fs'
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
-import { isInside } from '../crew/lane-core.mjs'
+import { hookDeny, isInside, readHookInput } from './hook-helpers.mjs'
+import { ASSIGNMENT, scanShell } from './shell-tokenizer.mjs'
 
 function checkoutAt(cwd) {
   if (typeof cwd !== 'string' || !isAbsolute(cwd)) return null
@@ -102,9 +103,10 @@ function staleCrew(words, cwd, home) {
 
 function inspectBash(command, initialCwd) {
   // Quotes keep whitespace and operators inside a word; expansions other than HOME are unknown.
-  const tokens = command.match(/\d*>>?|\d*<|(?:[^\s'";&|<>]+|'[^']*'|"[^"]*")+|&&|\|\||[;|\n]/g) ?? []
-  let cwd = initialCwd, segment = []
-  function inspect() {
+  let cwd = initialCwd
+  return scanShell(command, 'operator', { segment: inspect })
+
+  function inspect(segment) {
     const words = [], targets = []
     for (let i = 0; i < segment.length; i++) {
       if (/^\d*[<>]/.test(segment[i])) {
@@ -113,7 +115,7 @@ function inspectBash(command, initialCwd) {
       } else words.push(segment[i].replace(/['"]/g, ''))
     }
     let home = process.env.CREW_HOME
-    while (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0] ?? '')) {
+    while (ASSIGNMENT.test(words[0] ?? '')) {
       const assignment = words.shift()
       if (assignment.startsWith('CREW_HOME=')) home = assignment.slice('CREW_HOME='.length)
     }
@@ -131,19 +133,11 @@ function inspectBash(command, initialCwd) {
     if (words[0] === 'cd' && words[1]) cwd = resolve(cwd, expand(words[1]))
     return null
   }
-  for (const token of tokens) {
-    if (['&&', '||', ';', '|', '\n'].includes(token)) {
-      const reason = inspect()
-      if (reason) return reason
-      segment = []
-    } else segment.push(token)
-  }
-  return inspect()
 }
 
 async function main() {
   if (process.env.CREW_ROLE !== undefined) return
-  const input = JSON.parse(readFileSync(0, 'utf8'))
+  const input = JSON.parse(readHookInput())
   const checkout = checkoutAt(input.cwd)
   if (!checkout) return
   if (process.argv[2] === 'session-start') {
@@ -159,7 +153,7 @@ async function main() {
       const root = protectedRoot(input.tool_input.file_path, input.cwd)
       if (root) reason = `Writes to ${root} are protected.`
     } else if (input.tool_name === 'Bash' && typeof input.tool_input?.command === 'string') reason = inspectBash(input.tool_input.command, input.cwd)
-    if (reason) console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } }))
+    if (reason) console.log(JSON.stringify(hookDeny(reason)))
   }
 }
 

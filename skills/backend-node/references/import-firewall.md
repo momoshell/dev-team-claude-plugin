@@ -6,10 +6,11 @@ dependency graph.
 `crew/pi/extensions/subagent.test.mjs` checks static `from` clauses. It admits
 builtins and the first-party paths listed in `zero-dep.md`.
 
-The same test pins `crew/adapters/adapter-pi.mjs` to builtins and
-`crew/acp/resolve-binary.mjs`. It pins the resolver, `crew/pi/pi-child.mjs` and
-`crew/pi/text-bounds.mjs` to builtins only. It does not separately pin the
-imports of `crew/pi/context-layout.mjs`.
+The same test pins `crew/adapters/adapter-pi.mjs` to builtins,
+`crew/acp/resolve-binary.mjs` and `crew/acp/refusal.mjs`. It pins the resolver,
+`crew/pi/pi-child.mjs` and `crew/pi/text-bounds.mjs` to builtins only and checks
+that the refusal module has no imports. It does not separately pin the imports
+of `crew/pi/context-layout.mjs`.
 
 Admission and the leaf check are separate. For a new leaf, add the allowlist
 entry and assert that the leaf imports only builtins.

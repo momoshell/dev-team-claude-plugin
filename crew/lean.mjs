@@ -15,7 +15,7 @@ import { runLoop } from './loop.mjs'
 import { runEndCommand } from './run-end-command.mjs'
 import { withRunOverride } from './agents.mjs'
 import { AGENT_ROLES, parseAgent } from './protocols.mjs'
-import { loadMap, resolveSeatSkills } from '../hooks/skill-gate.mjs'
+import { loadMap, MAP_SCHEMA_REPAIR, resolveSeatSkills } from '../hooks/skill-gate.mjs'
 import { loadGuidelines } from '../skills/review-procedure/scripts/load-guidelines.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -90,7 +90,7 @@ function definitionFor({ role, seat, filesInScope, outwardReview }, tier, d, ove
   let skills = effective.skills ?? []
   if (laneRole) {
     const loaded = loadMap(dirname(HERE), { requireSkillFiles: false })
-    if (!loaded.ok) throw new Error(`skill map: ${loaded.reason}`)
+    if (!loaded.ok) throw new Error(`skill map: ${loaded.reason}${loaded.reason === 'map-schema' ? `. ${MAP_SCHEMA_REPAIR}` : ''}`)
     const selected = resolveSeatSkills({ map: loaded.map, role, files: filesInScope ?? null })
     skills = [...new Set([...skills, ...selected.skills.map((path) => path.split('/')[1])])]
   }

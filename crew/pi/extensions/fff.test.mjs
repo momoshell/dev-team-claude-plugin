@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { spawnSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
+import { basename, join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 
 import { createReadGate } from './readgate.ts'
 import {
@@ -54,11 +56,12 @@ test('A1 granted claude Bash search is refused with the fff replacement', () => 
   assert.equal(environment.CREW_FFF, '1')
   assert.equal(environment.CREW_FFF_NODE, process.execPath)
   assert.equal(environment.CREW_FFF_HOOK, FFF_HOOK_PATH)
-  const result = runHook(hookCommand(), environment, {
+  const payload = {
     session_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', cwd: '/tmp', permission_mode: 'default',
     hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'rg needle' },
     tool_use_id: 'toolu_fff_a1', transcript_path: '/tmp/transcript.jsonl',
-  })
+  }
+  const result = runHook(hookCommand(), environment, payload)
   assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`)
   assert.equal(result.stderr, '')
   assert.deepEqual(JSON.parse(result.stdout), {
@@ -67,6 +70,15 @@ test('A1 granted claude Bash search is refused with the fff replacement', () => 
       permissionDecisionReason: 'Refusing rg: use mcp__fff__grep instead.',
     },
   })
+  // A child path under the hook file cannot resolve, even though the basename matches.
+  const entry = join(FFF_HOOK_PATH, basename(FFF_HOOK_PATH))
+  const script = `process.argv[1] = ${JSON.stringify(entry)}; await import(${JSON.stringify(pathToFileURL(FFF_HOOK_PATH).href)});`
+  const fallback = spawnSync(process.execPath, ['--input-type=module', '--eval', script], {
+    input: `${JSON.stringify(payload)}\n`, encoding: 'utf8', env: { ...process.env, ...environment },
+  })
+  assert.equal(fallback.status, 0, fallback.stderr)
+  assert.equal(fallback.stderr, '')
+  assert.equal(fallback.stdout, result.stdout)
 })
 
 test('cd-prefixed grep, find and fd searches are refused by pi readgate and the claude hook alike', () => {

@@ -13,7 +13,7 @@ const content=(name='example')=>composeSkillFile({name,description:'Use for rele
 function fixture(t,factory=createSkillLibrary){
  const root=realpathSync(scratchDir('skill-library-'));t.after(()=>rmSync(root,{recursive:true,force:true}))
  mkdirSync(join(root,'skills/example/references'),{recursive:true});writeFileSync(join(root,'skills/example/SKILL.md'),content());writeFileSync(join(root,'skills/example/references/gates.md'),'Gate evidence\n')
- const map={version:1,exempt:['docs/audits/**'],rules:[{when:{roles:['planner']},delivery:'inline',skills:['dev-team:example#gates']}]}
+ const map={version:1,exempt:['docs/audits/**'],rules:[{when:{roles:['planner']},skills:['dev-team:example']}]}
  writeFileSync(join(root,'skills/skill-map.json'),JSON.stringify(map))
  return {root,map,library:factory({root})}
 }
@@ -36,24 +36,30 @@ test('file validation refuses traversal, mismatched names, missing instructions 
  assert.equal(library.save({name:'invalid-revision',text:content('invalid-revision'),expected_revision:42}).ok,false);assert.equal(existsSync(join(root,'skills/invalid-revision')),false)
  const original=readFileSync(join(root,'skills/example/SKILL.md'),'utf8');assert.equal(library.save({name:'example',text:content(),expected_revision:42}).ok,false);assert.equal(readFileSync(join(root,'skills/example/SKILL.md'),'utf8'),original)
 })
-test('saved selection rules drive actual runtime matching, slices and inline precedence',t=>{
+test('saved whole-skill rules drive runtime matching and deduplicate overlaps',t=>{
  const {library,map}=fixture(t),revision=library.read().map_revision
- map.rules.push({when:{roles:['builder'],paths:['src/**/*.js']},delivery:'grant',skills:['dev-team:example']})
+ const example={skills:['skills/example/SKILL.md']}
+ map.rules.push({when:{roles:['builder'],paths:['src/**/*.js']},skills:['dev-team:example']})
  assert.equal(library.saveRules({map,expected_revision:revision}).ok,true)
  const saved=library.read().map
- assert.equal(resolveSeatSkills({map:saved,role:'builder',files:['src/main.js']}).entries[0].delivery,'grant')
- assert.deepEqual(resolveSeatSkills({map:saved,role:'reviewer',files:['src/main.js']}).entries,[])
- assert.deepEqual(resolveSeatSkills({map:saved,role:'builder',files:['docs/readme.md']}).entries,[])
- assert.equal(resolveSeatSkills({map:saved,role:'planner',files:[]}).entries[0].path,'skills/example/references/gates.md')
- saved.rules.push({when:{roles:['builder']},delivery:'inline',skills:['dev-team:example']})
+ assert.deepEqual(resolveSeatSkills({map:saved,role:'builder',files:['src/main.js']}),example)
+ assert.deepEqual(resolveSeatSkills({map:saved,role:'reviewer',files:['src/main.js']}),{skills:[]})
+ assert.deepEqual(resolveSeatSkills({map:saved,role:'builder',files:['docs/readme.md']}),{skills:[]})
+ assert.deepEqual(resolveSeatSkills({map:saved,role:'planner',files:null}),example)
+ saved.rules.push({when:{roles:['builder']},skills:['dev-team:example']})
  assert.equal(library.saveRules({map:saved,expected_revision:library.read().map_revision}).ok,true)
- assert.equal(resolveSeatSkills({map:library.read().map,role:'builder',files:['src/main.js']}).entries[0].delivery,'inline')
+ assert.deepEqual(resolveSeatSkills({map:library.read().map,role:'builder',files:['src/main.js']}),example)
  assert.equal(library.saveRules({map:saved,expected_revision:revision}).status,409)
 })
 test('invalid map and unavailable or linked resources cannot become active selection rules',t=>{
  const {library,root,map}=fixture(t),revision=library.read().map_revision
- for(const change of [m=>m.rules[0].skills=['dev-team:missing'],m=>m.rules[0].when.roles=['invented'],m=>m.rules[0].when.paths=['../escape'],m=>m.rules[0].delivery='magic',m=>m.rules=[]]){const value=structuredClone(map);change(value);assert.equal(library.saveRules({map:value,expected_revision:revision}).ok,false)}
- const path=join(root,'skills/example/references/gates.md');rmSync(path);symlinkSync(join(root,'skills/example/SKILL.md'),path)
+ const mapPath=join(root,'skills/skill-map.json'), before=readFileSync(mapPath)
+ for(const change of [m=>m.rules[0].skills=['dev-team:missing'],m=>m.rules[0].when.roles=['invented'],m=>m.rules[0].when.paths=['../escape'],m=>m.rules[0].delivery='magic',m=>m.rules=[],m=>m.rules[0].delivery='inline',m=>m.rules[0].delivery='grant',m=>m.rules[0].skills=['dev-team:example#gates']]){
+   const value=structuredClone(map);change(value)
+   assert.equal(library.saveRules({map:value,expected_revision:revision}).ok,false,JSON.stringify(value))
+   assert.deepEqual(readFileSync(mapPath),before)
+ }
+ const path=join(root,'skills/example/SKILL.md');rmSync(path);symlinkSync(join(root,'skills/example/references/gates.md'),path)
  assert.equal(library.saveRules({map,expected_revision:revision}).ok,false)
 })
 test('linked directories, dangling symlinks and installed-copy writes are refused',t=>{

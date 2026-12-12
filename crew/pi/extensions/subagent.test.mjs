@@ -172,9 +172,10 @@ test('the module is zero-dep, erasable, and carries the vendored MIT notice', ()
     assert.deepEqual(importsOf(leafSource).filter((specifier) => !specifier.startsWith('node:')), [], leaf)
   }
   const adapterSource = readFileSync(join(dirname(EXTENSION), '../../adapters/adapter-pi.mjs'), 'utf8')
-  assert.deepEqual(importsOf(adapterSource).filter((specifier) => !specifier.startsWith('node:')), ['../acp/resolve-binary.mjs'])
+  assert.deepEqual(importsOf(adapterSource).filter((specifier) => !specifier.startsWith('node:')), ['../acp/resolve-binary.mjs', '../acp/refusal.mjs'])
   const resolverSource = readFileSync(join(dirname(EXTENSION), '../../acp/resolve-binary.mjs'), 'utf8')
   assert.deepEqual(importsOf(resolverSource).filter((specifier) => !specifier.startsWith('node:')), [])
+  assert.doesNotMatch(readFileSync(join(dirname(EXTENSION), '../../acp/refusal.mjs'), 'utf8'), /^\s*import\b|\bimport\s*\(|\bfrom\s+['"]/m)
   assert.doesNotMatch(source, /^\s*enum\s/m)
   assert.doesNotMatch(source, /^\s*namespace\s/m)
   for (const phrase of [

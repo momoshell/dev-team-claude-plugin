@@ -47,10 +47,6 @@ export function isoTime(value) {
 
 export const journalTime = (at) => typeof at === 'string' ? isoTime(at) : Number.isFinite(at) ? new Date(at).getTime() : NaN
 
-// Lexical only; callers can keep a literal descendant prefix instead of normalizing the separator.
-export const isInside = (root, path, prefix) => root != null
-  && (path === root || path.startsWith(prefix ?? (root.endsWith(sep) ? root : `${root}${sep}`)))
-
 export function within(root, path) {
   try {
     const base = realpathSync(root), real = realpathSync(path)

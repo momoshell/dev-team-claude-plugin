@@ -1,6 +1,7 @@
 import { fileURLToPath } from 'node:url'
 import { join, isAbsolute } from 'node:path'
 import { resolveNodeBinary } from '../acp/resolve-binary.mjs'
+import { refuse } from '../acp/refusal.mjs'
 
 // ACP launch for pi seats.
 // pi namespaces models as <pi-provider>/<id>. openai -> openai-codex is
@@ -61,10 +62,7 @@ export function translateDeny(deny) {
 // crew/pi/extensions/unknown-registering-extension.ts, so the token appeared via
 // the interpolated path no matter which refusal fired.
 function piExtensionRefusal(extension, expected, found, diagnosis = 'malformed-extension-declaration') {
-  const error = new Error(`adapter-pi: ${diagnosis} "${extension}": expected ${expected}, found ${found} [grant-unsupported]`)
-  error.reason = 'grant-unsupported'
-  error.diagnosis = diagnosis
-  return error
+  return Object.assign(refuse('grant-unsupported', `adapter-pi: ${diagnosis} "${extension}": expected ${expected}, found ${found}`), { diagnosis })
 }
 
 // The extension whose declaration backs an `agents` grant. Named here, beside

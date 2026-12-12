@@ -1,7 +1,7 @@
 import { lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { createHash, randomUUID } from 'node:crypto'
 import { dirname, join, relative, resolve } from 'node:path'
-import { validateMap } from '../../hooks/skill-gate.mjs'
+import { MAP_SCHEMA_REPAIR, validateMap } from '../../hooks/skill-gate.mjs'
 import { parseSkillFile, validateSkillFile, SKILL_FILE_LIMIT, SKILL_ROLES } from '../shared/skill-files.js'
 
 const hash = text => createHash('sha256').update(text).digest('hex')
@@ -50,7 +50,7 @@ export function createSkillLibrary({root=process.cwd(),writable=true}={}) {
     let map=null,map_revision=null,map_error=null
     try {
       regular(mapPath); const text=readFileSync(mapPath,'utf8'); map=JSON.parse(text); map_revision=hash(text)
-      if(!validateMap(map,root,{requireSkillFiles:false})) throw new Error('The skill map has an unsupported format. Repair skills/skill-map.json in the checkout.')
+      if(!validateMap(map,root,{requireSkillFiles:false})) throw new Error(`The skill map has an unsupported format. ${MAP_SCHEMA_REPAIR}`)
     } catch(error) { map=null; map_error=error.message }
     return {definitions,notes,directory,writable,map,map_revision,map_error}
   }
@@ -94,15 +94,13 @@ export function createSkillLibrary({root=process.cwd(),writable=true}={}) {
   function saveRules({map,expected_revision}={}) {
     if(!writable) return problem('Open a source checkout to configure skills; installed plugins are read-only.',409)
     if(typeof expected_revision!=='string') return problem('Reload the skill map before saving.')
-    if(!validateMap(map,root)) return problem('Choose existing skills or references, valid relative file patterns and at least one rule. Patterns support * and **, not ?.')
+    if(!validateMap(map,root)) return problem('Choose existing whole skills, valid relative file patterns and at least one rule. Rules do not accept delivery or reference slices. Patterns support * and **, not ?.')
     if(map.rules.some(rule=>rule.when.roles?.some(role=>!SKILL_ROLES.includes(role)))) return problem('Choose roles available in Crew.')
     try {
-      // validateMap follows reads; additionally refuse linked skill/reference targets.
+      // validateMap follows reads; additionally refuse linked skill targets.
       for(const rule of map.rules) for(const entry of rule.skills) {
-        const [name,ref]=entry.slice(9).split('#')
-        const folder=join(directory,name); regular(folder,'directory')
-        if(ref) regular(join(folder,'references'),'directory')
-        regular(ref ? join(folder,'references',`${ref}.md`) : join(folder,'SKILL.md'))
+        const folder=join(directory,entry.slice('dev-team:'.length)); regular(folder,'directory')
+        regular(join(folder,'SKILL.md'))
       }
       return replace(mapPath,JSON.stringify(map,null,2)+'\n',expected_revision)
     } catch(error) { return problem(`Could not save rules: ${error.message}`) }

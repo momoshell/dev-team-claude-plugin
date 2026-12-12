@@ -52,7 +52,6 @@ import { createHash } from 'node:crypto'
 import { appendFileSync, existsSync as nodeExists, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-// adapter-pi is first-party and imports only builtins and the binary resolver.
 // The granting seat is a pi seat, so adapter-pi is its adapter.
 import { modelString } from '../../adapters/adapter-pi.mjs'
 import { resolveNodeBinary } from '../../acp/resolve-binary.mjs'

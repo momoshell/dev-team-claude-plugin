@@ -11,7 +11,8 @@ import { SIGNAL_REFUSAL, signalCommandResult } from '../acp-signal.mjs'
 import { armGrants, PI_AGENT_DIR_ENV, refuse } from './grants.mjs'
 import { resolveBinary, resolveNodeBinary } from './resolve-binary.mjs'
 import { AGENT_ROLES, validateEnvelope } from '../protocols.mjs'
-import { DEFAULT_WAIT_S, gitRepoState, isInside } from '../lane-core.mjs'
+import { DEFAULT_WAIT_S, gitRepoState } from '../lane-core.mjs'
+import { isInside } from '../../hooks/hook-helpers.mjs'
 import { sampledBudget } from '../host-sleep.mjs'
 import * as claudeAdapter from '../adapters/adapter-claude.mjs'
 import * as piAdapter from '../adapters/adapter-pi.mjs'
@@ -489,7 +490,7 @@ export async function runAcpSeat({ definition, cwd, taskDir, prompt, sessionFile
       sinks: Object.fromEntries(sinkKinds.map((kind) => [kind, recordUpdate])),
       deps: {
         seatCommandRoot: runtime,
-        ...(laneTaskDir ? { log: (row) => appendFileSync(journalPathOf(laneTaskDir), `${JSON.stringify(row)}\n`) } : {}),
+        ...(laneTaskDir ? { log: (row) => append(journalPathOf(laneTaskDir), `${JSON.stringify(row)}\n`) } : {}),
         ...deps.clientDeps,
       },
     })

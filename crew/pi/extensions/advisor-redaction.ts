@@ -8,8 +8,16 @@ const PEM_TAIL = /^[ \t]*[A-Za-z0-9+/]{2,75}={1,2}[ \t]*\r?$/
 const PEM_BODY = /^[ \t]*[A-Za-z0-9+/]{1,76}={0,2}[ \t]*\r?$/
 const PEM_HEADER = /^[ \t]*(?:Proc-Type|DEK-Info):/
 
+// Grounded paths containing `:digits: ` remain ambiguous: the first delimiter wins.
+export function parseGroundLine(line, { allowEmptyPath = true } = {}) {
+  // The diff fallback needs a nonempty path; redaction also recognizes empty ones.
+  const offset = !allowEmptyPath && line.startsWith(':') ? 1 : 0
+  const match = /^(.*?):\d+: (?:\(removed\) )?/.exec(line.slice(offset))
+  return match ? { path: line.slice(0, offset + match[1].length), prefix: line.slice(0, offset + match[0].length) } : null
+}
+
 function groundPrefix(line, grounded) {
-  return (grounded && /^.*?:\d+: (?:\(removed\) )?/.exec(line)?.[0]) || ''
+  return (grounded && parseGroundLine(line)?.prefix) || ''
 }
 
 function* completeKeys(text, grounded) {
@@ -114,9 +122,8 @@ function* ruleMatches(text, { kind, pattern, render }) {
   for (const m of text.matchAll(pattern)) yield [m.index, m.index + m[0].length, render ? render(m) : redactionPlaceholder(kind)]
 }
 
-// Rules preserve newlines so the scrub can run before line selection. Count
-// only removals intersecting the chosen window, once per block or token.
-export function redactDelta(value, { grounded = false, start = 0, end = Infinity } = {}) {
+// Rules preserve newlines so the scrub can run before line selection.
+export function scrubDelta(value, { grounded = false } = {}) {
   let text = String(value ?? '')
   const removals = []
   const mark = (kind, first, last) => removals.push({ kind, first, last })
@@ -146,11 +153,19 @@ export function redactDelta(value, { grounded = false, start = 0, end = Infinity
   for (const rule of HEADER_RULES) replace(rule.kind, ruleMatches(text, rule))
   replace('credential', credentials(text))
   for (const rule of TOKEN_RULES) replace(rule.kind, ruleMatches(text, rule))
-  const scrubbed = text.split('\n')
-  const stop = typeof end === 'function' ? end(scrubbed) : end
+  return { lines: text.split('\n'), removals }
+}
+
+// Count only removals intersecting the chosen window, once per block or token.
+export function redactedWindow({ lines, removals }, { start = 0, end = Infinity } = {}) {
+  const stop = typeof end === 'function' ? end(lines) : end
   const counts = {}
   for (const { kind, first, last } of removals) {
     if (start < stop && first < stop && last >= start) counts[kind] = (counts[kind] || 0) + 1
   }
-  return { text: scrubbed.slice(start, stop).join('\n'), counts }
+  return { text: lines.slice(start, stop).join('\n'), counts }
+}
+
+export function redactDelta(value, options = {}) {
+  return redactedWindow(scrubDelta(value, options), options)
 }

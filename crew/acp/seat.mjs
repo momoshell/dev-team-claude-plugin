@@ -16,7 +16,7 @@ import { sampledBudget } from '../host-sleep.mjs'
 import * as claudeAdapter from '../adapters/adapter-claude.mjs'
 import * as piAdapter from '../adapters/adapter-pi.mjs'
 import * as museAdapter from '../adapters/adapter-muse.mjs'
-import { journalPathOf, plannerReturnNumber } from '../pi/context-layout.mjs'
+import { journalPathOf, newestAcceptedPlannerReturn } from '../pi/context-layout.mjs'
 import { ADVISOR_MANIFEST_FILE, ADVISOR_CONFIG_VERSION, SAFE_MODEL, ADVISED_ROLES, READ_CAP_BYTES, boundText, createAdvisor, loadContext as advisorContext } from '../pi/extensions/advisor.ts'
 import { loadAcceptedContext } from '../pi/extensions/skeletonread.ts'
 import { createReadGate } from '../pi/extensions/readgate.ts'
@@ -195,17 +195,12 @@ function laneContext({ arms, role, laneTaskDir, workdir, definition, deps, requi
   if (role !== 'planner' || requirePlan) {
     const needs = [...new Set(arms.flatMap((arm) => CONTEXT_ARMS[arm]))]
     try {
-      const dir = laneTaskDir
-      const candidates = readdirSync(dir)
-        .map((name) => ({ name, number: plannerReturnNumber(name) }))
-        .filter((entry) => entry.number !== null && statSync(join(dir, entry.name)).mtimeMs >= anchor)
-        .sort((a, b) => b.number - a.number)
-      for (const candidate of candidates) {
-        const value = JSON.parse(read(join(dir, candidate.name), 'utf8'))
-        if (value?.status === 'done' && validateEnvelope('planner', value, { archived: true }).defects.length === 0) { planner = value; break }
-      }
+      planner = newestAcceptedPlannerReturn({
+        taskDir: laneTaskDir, since: anchor, strict: true, readDir: readdirSync,
+        fileMtime: (path) => statSync(path).mtimeMs, readFile: read, validateEnvelope,
+      })?.envelope ?? null
     } catch (error) { return refusal(`the lane's planner return could not be checked (${error?.code ?? error?.message})`) }
-    const details = planner?.status === 'done' && validateEnvelope('planner', planner, { archived: true }).defects.length === 0 ? planner.details : null
+    const details = planner?.details ?? null
     const missing = details === null ? needs : needs.filter((key) => (Array.isArray(details[key]) ? details[key].length === 0 : !nonempty(details[key])))
     if (missing.length) return refusal(`the lane's planner return written since its start does not carry ${missing.join(', ')}`)
     // The arms' own readers have the last word, so a return this check accepts is one each arm can read.

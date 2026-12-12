@@ -519,8 +519,7 @@ function exportedSymbolEntries(source) {
   const masked = maskLexical(source)
   const unsupported = new Set(UNSUPPORTED_EXPORT_FORMS)
   const locals = localDeclarationMap(source, masked, lineOf, unsupported)
-  const add = (name, start, end, kind, bodySpan = null) => {
-    const signature = signatureFor(source, masked, start, end, kind, lineOf)
+  const add = (name, start, end, kind, bodySpan = null, signature = signatureFor(source, masked, start, end, kind, lineOf)) => {
     const row = { name, line: lineOf(start), ...signature, bodySpan }
     if (kind === 'type') aliases.push(row)
     else entries.push(row)
@@ -540,7 +539,7 @@ function exportedSymbolEntries(source) {
         const signatureSpan = spanFor(source, sigStart, binding.end, lineOf)
         const text = source.slice(sigStart, binding.end).trim()
         const signature = binding.first ? text : `${source.slice(start, keywordEnd)} ${text}`
-        entries.push({ name: binding.name, line: lineOf(start), signatureSpan, signature, bodySpan })
+        add(binding.name, start, binding.end, kind, bodySpan, { signatureSpan, signature })
         values.add(binding.name)
       }
     } else {

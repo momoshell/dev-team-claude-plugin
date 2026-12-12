@@ -3,7 +3,7 @@
 //
 // Why .ts: pi loads extensions through jiti with no build step, while this
 // repository imports the file directly with Node's erasable type stripping.
-// The file therefore uses only erasable syntax and node:-only imports.
+// The file therefore uses only erasable syntax, builtins and first-party helpers.
 //
 // Why zero-dep: pi is not a dependency of this checkout. Keeping the extension
 // self-contained makes its closed configuration testable
@@ -20,19 +20,19 @@
 // invented: that checkout is not present in the build environment.
 
 import { createHash, randomUUID } from 'node:crypto'
-import { spawn as nodeSpawn } from 'node:child_process'
 import { appendFileSync, readFileSync, readdirSync, statSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { StringDecoder } from 'node:string_decoder'
 import { isAbsolute, join, relative, resolve } from 'node:path'
-import { journalPathOf, plannerReturnNumber, plannerReturnsDirOf } from '../context-layout.mjs'
+import { journalPathOf, matchesFencePath, newestAcceptedPlannerReturn, normalizeScopePath as normalizePath } from '../context-layout.mjs'
+import { byteLength, utf8Prefix as boundText } from '../text-bounds.mjs'
 import { validateEnvelope } from '../../protocols.mjs'
-import { resolvePiBinary, createStreamReducer, carriesOwnSpend, STREAM_CAP_BYTES } from './subagent.ts'
+import { runPiChild } from '../pi-child.mjs'
+import { resolvePiBinary } from './subagent.ts'
 import { modelString } from '../../adapters/adapter-pi.mjs'
 import { redactDelta } from './advisor-redaction.ts'
 import { gitDiffSize, gitDiffLines, preReturnDiff, EXCERPT_LINES, PRE_RETURN_DIFF_BUDGET_BYTES, PRE_RETURN_INCOMPLETE } from './advisor-diff.ts'
 
-export { redactDelta, gitDiffLines, preReturnDiff, PRE_RETURN_DIFF_BUDGET_BYTES, PRE_RETURN_INCOMPLETE }
+export { boundText, redactDelta, gitDiffLines, preReturnDiff, PRE_RETURN_DIFF_BUDGET_BYTES, PRE_RETURN_INCOMPLETE }
 
 export const ADVISOR_CONFIG_VERSION = 1
 export const ADVISOR_GRANT_ENV = 'CREW_ADVISOR'
@@ -74,6 +74,16 @@ const CONSULT_TIMEOUT_MS = 20_000
 // A judgment child that ignores SIGTERM gets SIGKILL after this grace, and a
 // consult settles only once the child has closed (or a second grace has passed).
 const CHILD_KILL_GRACE_MS = 2_000
+const CONSULT_POLICY = {
+  failOnBadFrame: true,
+  failOnOversize: true,
+  failOnStreamError: true,
+  failOnCancel: true,
+  settleOnChildError: true,
+  hardSettle: true,
+  replyCapBytes: RESPONSE_CAP_BYTES,
+  stderrTailBytes: RESPONSE_CAP_BYTES,
+}
 export const JUDGMENT_CLASSES = Object.freeze(['edge-path', 'over-claim'])
 export const SEVERITIES = Object.freeze(['low', 'medium', 'high'])
 // A model id reaches a shell command line, so it is an allowlist, not a filter.
@@ -92,17 +102,6 @@ const DEFAULT_APPEND = (path, text) => appendFileSync(path, text)
 
 function unique(values) {
   return [...new Set(values)]
-}
-
-function byteLength(value) {
-  return Buffer.byteLength(String(value ?? ''), 'utf8')
-}
-
-export function boundText(value, cap) {
-  const text = String(value ?? '')
-  if (byteLength(text) <= cap) return text
-  const decoder = new StringDecoder('utf8')
-  return decoder.write(Buffer.from(text, 'utf8').subarray(0, cap))
 }
 
 function boundTarget(value) {
@@ -176,10 +175,6 @@ function manifestText({ taskDir, readFile }) {
   } catch { return null }
 }
 
-function normalizePath(value) {
-  return String(value ?? '').replaceAll('\\', '/').replace(/^\.\//, '')
-}
-
 function repoRelative(cwd, path) {
   if (typeof path !== 'string' || !path) return null
   let absolute
@@ -194,45 +189,19 @@ function scopeMatcher(files) {
   const entries = Array.isArray(files) ? files.map(normalizePath).filter(Boolean) : []
   return (path) => {
     const candidate = normalizePath(path)
-    return entries.some((entry) => entry.endsWith('/') ? candidate.startsWith(entry) : candidate === entry)
+    return entries.some((entry) => matchesFencePath(entry, candidate))
   }
 }
 
-function plannerReturn({ taskDir, manifest, deps, env }) {
-  const epoch = epochMilliseconds(manifest?.run_started_at)
-  if (epoch === null) return { files_in_scope: [], validation_lane: null, source: 'absent' }
-  const readDir = deps.readDir || readdirSync
-  const fileMtime = deps.fileMtime || ((path) => {
-    try { return statSync(path).mtimeMs } catch { return null }
+const statMtime = (path) => statSync(path).mtimeMs
+
+function plannerReturn({ taskDir, manifest, deps }) {
+  const since = epochMilliseconds(manifest?.run_started_at)
+  const candidate = since === null ? null : newestAcceptedPlannerReturn({
+    taskDir, since, readDir: deps.readDir || readdirSync, fileMtime: deps.fileMtime || statMtime,
+    readFile: deps.readFile || DEFAULT_READ, maxBytes: READ_CAP_BYTES, validateEnvelope,
   })
-  let names
-  try { names = readDir(plannerReturnsDirOf(taskDir)) } catch { return { files_in_scope: [], validation_lane: null, source: 'absent' } }
-  const candidates = []
-  for (const name of names || []) {
-    const number = plannerReturnNumber(name)
-    if (number === null) continue
-    const path = join(plannerReturnsDirOf(taskDir), String(name))
-    let mtime
-    try { mtime = fileMtime(path) } catch { mtime = null }
-    if (typeof mtime !== 'number' || !Number.isFinite(mtime)) return { files_in_scope: [], validation_lane: null, source: 'absent' }
-    if (mtime < epoch) continue
-    candidates.push({ number, path })
-  }
-  candidates.sort((a, b) => b.number - a.number)
-  const readFile = deps.readFile || DEFAULT_READ
-  let candidate, envelope
-  for (const entry of candidates) {
-    let raw
-    try { raw = readFile(entry.path, 'utf8') } catch { return { files_in_scope: [], validation_lane: null, source: 'absent' } }
-    const text = Buffer.isBuffer(raw) ? raw.toString('utf8') : String(raw ?? '')
-    if (byteLength(text) > READ_CAP_BYTES) return { files_in_scope: [], validation_lane: null, source: 'absent' }
-    try { envelope = JSON.parse(text) } catch { return { files_in_scope: [], validation_lane: null, source: 'absent' } }
-    if (envelope?.status !== 'done' || validateEnvelope('planner', envelope, { archived: true }).defects.length) continue
-    candidate = entry
-    break
-  }
-  if (!candidate) return { files_in_scope: [], validation_lane: null, source: 'absent' }
-  const details = envelope && typeof envelope === 'object' && !Array.isArray(envelope) ? envelope.details : null
+  const details = candidate?.envelope.details
   if (!details || typeof details !== 'object' || Array.isArray(details)) return { files_in_scope: [], validation_lane: null, source: 'absent' }
   const files = Array.isArray(details.files_in_scope)
     ? details.files_in_scope.filter((item) => typeof item === 'string').map(normalizePath)
@@ -246,7 +215,7 @@ function plannerReturn({ taskDir, manifest, deps, env }) {
   }
 }
 
-export function loadContext({ taskDir, deps = {}, env = process.env } = {}) {
+export function loadContext({ taskDir, deps = {} } = {}) {
   const readFile = deps.readFile || DEFAULT_READ
   const manifest = manifestText({ taskDir, readFile })
   if (!manifest) {
@@ -255,7 +224,7 @@ export function loadContext({ taskDir, deps = {}, env = process.env } = {}) {
       criteria: [], tests: [], run_started_at: null, cell: null,
     }
   }
-  const planner = plannerReturn({ taskDir, manifest, deps, env })
+  const planner = plannerReturn({ taskDir, manifest, deps })
   return {
     files_in_scope: planner.files_in_scope,
     validation_lane: planner.validation_lane,
@@ -398,6 +367,10 @@ export function stripAdvisorNotes(text, injected) {
   return cleaned.trim() ? cleaned : ''
 }
 
+function diffEntries({ entries, entry_redactions }) {
+  return entries.map((text, i) => ({ text, redactions: entry_redactions[i] }))
+}
+
 function entryFromText(text, cap = DELTA_ENTRY_CAP_BYTES) {
   const bounded = cap === null ? String(text ?? '') : boundText(text, cap)
   const anchors = new Set()
@@ -448,10 +421,7 @@ export function validateJudgment(value, { anchors = new Set(), scopeFiles = [] }
     codes.push('evidence-invalid')
   } else if (!anchors.has(value.evidence[0])) {
     const file = String(value.evidence[0]).split(':')[0]
-    const scoped = Array.isArray(scopeFiles) && scopeFiles.some((entry) => {
-      const normalized = normalizePath(entry)
-      return normalized.endsWith('/') ? file.startsWith(normalized) : file === normalized
-    })
+    const scoped = Array.isArray(scopeFiles) && scopeFiles.some((entry) => matchesFencePath(normalizePath(entry), file))
     if (!scoped) codes.push('evidence-unanchored')
   }
   return { codes: errorCodeSet(codes), ...(codes.length ? {} : { judgment: value }) }
@@ -490,10 +460,7 @@ export function createAdvisor({ env = process.env, deps = {} } = {}) {
   const appendFile = deps.appendFile || DEFAULT_APPEND
   const readFile = deps.readFile || DEFAULT_READ
   const readDir = deps.readDir || readdirSync
-  const fileMtime = deps.fileMtime || ((path) => {
-    try { return statSync(path).mtimeMs } catch { return null }
-  })
-  const spawn = deps.spawn || nodeSpawn
+  const fileMtime = deps.fileMtime || statMtime
   const resolveBinary = deps.resolveBinary || ((binaryDeps) => resolvePiBinary({ ...binaryDeps, env, taskDir }))
   const consultTimeoutMs = deps.consultTimeoutMs ?? CONSULT_TIMEOUT_MS
   const childKillGraceMs = deps.childKillGraceMs ?? CHILD_KILL_GRACE_MS
@@ -580,7 +547,7 @@ export function createAdvisor({ env = process.env, deps = {} } = {}) {
       context = null
       contextRowEpoch = null
     }
-    const fresh = loadContext({ taskDir, env, deps: { ...deps, readFile, readDir, fileMtime } })
+    const fresh = loadContext({ taskDir, deps: { ...deps, readFile, readDir, fileMtime } })
     if (freshKey === null) return fresh
     context = fresh
     if (contextRowEpoch !== freshKey && fresh.scope_source !== 'absent') {
@@ -809,8 +776,8 @@ export function createAdvisor({ env = process.env, deps = {} } = {}) {
     if (diffBaselineLines === null) { diffBaselineLines = measured.lines; return }
     if (measured.lines - diffBaselineLines < DIFF_GROWTH_LINES) return
     const entries = Array.isArray(measured.entries) ? measured.entries.map(String) : [String(measured.text ?? '')]
-    for (const entry of entries.map((text, i) => ({ text, counts: measured.entry_redactions?.[i] }))
-      .filter((entry) => entry.text).slice(0, DELTA_ENTRIES)) appendDelta(entry)
+    for (const { text, redactions } of diffEntries({ entries, entry_redactions: measured.entry_redactions ?? [] })
+      .filter((entry) => entry.text).slice(0, DELTA_ENTRIES)) appendDelta({ text, counts: redactions })
     diffBaselineLines = measured.lines
     queue(id, 'diff-growth', callOrdinals.get(id) ?? calls)
   }
@@ -915,8 +882,8 @@ export function createAdvisor({ env = process.env, deps = {} } = {}) {
     // Injected advisor notes are stripped here exactly as from the session snapshot, so a note the builder copied
     // into a file is not handed back; anchors come from the cleaned text and an emptied entry is dropped.
     const wholeDiff = preReturn
-      ? preReturn.entries.map((text, i) => ({ ...entryFromText(stripAdvisorNotes(text, injected), null),
-        redactions: preReturn.entry_redactions[i] })).filter((entry) => entry.text)
+      ? diffEntries(preReturn).map(({ text, redactions }) => ({
+        ...entryFromText(stripAdvisorNotes(text, injected), null), redactions })).filter((entry) => entry.text)
       : []
     const wholeAnchors = new Set(wholeDiff.flatMap((entry) => entry.anchors))
     if (!anchors.size && !wholeAnchors.size) {
@@ -976,8 +943,8 @@ export function createAdvisor({ env = process.env, deps = {} } = {}) {
       // frame carries complete usage (enforced by the reducer). Anything else is
       // usage-incomplete, or usage-unavailable if there were no own-spend frames.
       // The consult row keeps a complete fold on failed runs (#1535) with usage_partial.
-      let ownSpendFrames = 0 // frames the shared reducer counts as the child's own spend
-      let consultFailed = false // fail(): abort, cap, stream/stdin error; or spawn error
+      let ownSpendFrames = 0
+      let consultFailed = false
       let epochAborted = false
       let timedOut = false
       let parseFault = false // an invalid frame, mid-stream or trailing partial at close
@@ -994,98 +961,23 @@ export function createAdvisor({ env = process.env, deps = {} } = {}) {
           try {
             writeFileSync(promptFile, systemPrompt(trigger, context), { mode: 0o600 })
             const childArgs = ['-p','--mode','json','--no-session','--model',consultModel(cell),'--thinking',cell.effort,'--no-tools','--no-context-files','--no-extensions','--no-skills','--append-system-prompt',promptFile]
-            const child = spawn(binary, [...prefix, ...childArgs], { cwd, stdio: ['pipe','pipe','pipe'] })
-            childStderr = ''
-            const reducer = createStreamReducer()
-            const pushFrame = (frame: any) => {
-              if (carriesOwnSpend(frame)) ownSpendFrames += 1
-              reducer.push(frame)
-            }
-            let stdout = '', settled = false, streamBytes = 0
-            // Incremental decoding: a UTF-8 character split across two chunks
-            // must not be decoded half by half (the shared subagent reader's rule).
-            const outDecoder = new StringDecoder('utf8'), errDecoder = new StringDecoder('utf8')
-            const childResult = await new Promise((resolveChild, rejectChild) => {
-              let timeout, killTimer, hardTimer, failure = null
-              // Preserve a complete fold on transport failure. An incomplete usage
-              // frame still invalidates the fold.
-              const settle = (error, value) => {
-                if (settled) return; settled = true
-                cancelTimeout(timeout); cancelTimeout(killTimer); cancelTimeout(hardTimer)
-                captured.controller.signal.removeEventListener('abort', abort)
-                if (error) { error.usage = reducer.usage(); rejectChild(error) } else resolveChild(value)
-              }
-              // A failure stops the child and settles only once it has closed:
-              // SIGTERM, then SIGKILL after a grace, then settle anyway after a
-              // second grace so a child that never closes cannot hang the consult.
-              const fail = (error) => {
-                if (settled || failure) return
-                failure = error
-                consultFailed = true
-                try { child.kill('SIGTERM') } catch {}
-                killTimer = scheduleTimeout(() => {
-                  try { child.kill('SIGKILL') } catch {}
-                  hardTimer = scheduleTimeout(() => settle(failure), childKillGraceMs)
-                }, childKillGraceMs)
-              }
-              // A cause is recorded only when it is the FIRST failure: a timeout or an epoch
-              // abort arriving after a stream failure must not relabel or clear that failure.
-              const onTimeout = () => { if (!settled && !failure) timedOut = true; fail(new Error('timeout')) }
-              timeout = scheduleTimeout(onTimeout, consultTimeoutMs)
-              const abort = () => { if (!settled && !failure) epochAborted = true; fail(new Error('aborted')) }
-              captured.controller.signal.addEventListener('abort', abort, { once: true })
-              // The total stream cap bounds every line, including pi's input replays.
-              // The response cap bounds the folded assistant reply, not those replays.
-              const oversize = () => fail(Object.assign(new Error('oversize'), { code: 'body-too-large' }))
-              child.stdout?.on('data', (chunk) => {
-                if (failure) return
-                const bytes = Buffer.from(chunk)
-                streamBytes += bytes.length
-                if (streamBytes > STREAM_CAP_BYTES) { oversize(); return }
-                stdout += outDecoder.write(bytes)
-                let index
-                while ((index = stdout.indexOf('\n')) >= 0) {
-                  const frameLine = stdout.slice(0, index); stdout = stdout.slice(index + 1)
-                  if (!frameLine.trim()) continue
-                  let frame
-                  try { frame = JSON.parse(frameLine); pushFrame(frame) } catch { parseFault = true; fail(Object.assign(new Error('invalid frame'), { code: 'body-not-json' })); return }
-                  if (carriesOwnSpend(frame) && byteLength(reducer.text()) > RESPONSE_CAP_BYTES) { oversize(); return }
-                }
-              })
-              child.stderr?.on('data', (chunk) => {
-                childStderr += errDecoder.write(Buffer.from(chunk))
-                if (byteLength(childStderr) > RESPONSE_CAP_BYTES) {
-                  if (!failure) fail(Object.assign(new Error('oversize'), { code: 'body-too-large' }))
-                  childStderr = Buffer.from(childStderr).subarray(-RESPONSE_CAP_BYTES).toString('utf8')
-                }
-              })
-              if (typeof child.stdout?.on === 'function') child.stdout.on('error', () => fail(new Error('stdout failed')))
-              if (typeof child.stderr?.on === 'function') child.stderr.on('error', () => fail(new Error('stderr failed')))
-              child.on('error', () => { consultFailed = true; settle(new Error('spawn failed')) })
-              child.on('close', (code, signal) => {
-                childExit = { code, signal: signal ?? null }
-                if (settled) return
-                if (failure) { settle(failure); return }
-                stdout += outDecoder.end()
-                childStderr += errDecoder.end()
-                if (stdout.trim()) {
-                  let frame
-                  try { frame = JSON.parse(stdout); pushFrame(frame) } catch { parseFault = true; settle(Object.assign(new Error('invalid frame'), { code: 'body-not-json' })); return }
-                  if (carriesOwnSpend(frame) && byteLength(reducer.text()) > RESPONSE_CAP_BYTES) { consultFailed = true; settle(Object.assign(new Error('oversize'), { code: 'body-too-large' })); return }
-                }
-                if (code !== 0 || signal) { settle(new Error('child failed')); return }
-                settle(null, { text: reducer.text(), usage: reducer.usage() })
-              })
-              // A child that closes stdin before the write lands raises EPIPE
-              // ASYNCHRONOUSLY on the stream; unhandled, that 'error' event kills
-              // the seat. It takes the consult's failure path instead.
-              if (typeof child.stdin?.on === 'function') child.stdin.on('error', () => fail(new Error('stdin failed')))
-              try { child.stdin.end(JSON.stringify(window
-                ? { trigger, delta: captured.snapshot, criteria: context?.criteria ?? [], tests: context?.tests ?? [], omitted_files: window.omitted_files }
-                : { trigger, delta: captured.snapshot })) } catch { consultFailed = true; settle(new Error('stdin failed')) }
+            const stdin = JSON.stringify(window
+              ? { trigger, delta: captured.snapshot, criteria: context?.criteria ?? [], tests: context?.tests ?? [], omitted_files: window.omitted_files }
+              : { trigger, delta: captured.snapshot })
+            const { text: content, usage, ownSpendFrames: frames, stderr, error, flags } = await runPiChild({
+              binary, args: [...prefix, ...childArgs], cwd, stdin, signal: captured.controller.signal,
+              policy: CONSULT_POLICY, timeoutMs: consultTimeoutMs, graceMs: childKillGraceMs,
+              spawn: deps.spawn || undefined, setTimer: scheduleTimeout, clearTimer: cancelTimeout,
             })
-            foldedUsage = childResult.usage
-            const content = childResult.text
+            foldedUsage = usage
+            ownSpendFrames = frames
+            childStderr = stderr
+            childExit = flags.exit
+            timedOut = flags.timedOut
+            epochAborted = flags.aborted
+            parseFault = flags.parseFault
+            if (error || flags.spawnFailed) throw error
+            if (childExit?.code !== 0 || childExit.signal) throw new Error('child failed')
             if (!content) codes = ['content-missing']
             else {
               replyText = content

@@ -263,12 +263,12 @@ test('E1 advisor module is node-only, erasable, and exposes no callable registra
   const source = readFileSync(new URL('./advisor.ts', import.meta.url), 'utf8')
   const imports = [...source.matchAll(/^import[\s\S]*?from\s+["']([^"']+)["']/gm)].map((match) => match[1])
   assert.ok(imports.length > 0)
-  assert.ok(imports.every((specifier) => specifier.startsWith('node:') || ['./subagent.ts', './advisor-redaction.ts', './advisor-diff.ts', '../context-layout.mjs', '../../adapters/adapter-pi.mjs', '../../protocols.mjs'].includes(specifier)))
-  for (const leaf of ['./advisor-redaction.ts', './advisor-diff.ts']) {
+  assert.ok(imports.every((specifier) => specifier.startsWith('node:') || ['./subagent.ts', './advisor-redaction.ts', './advisor-diff.ts', '../context-layout.mjs', '../pi-child.mjs', '../text-bounds.mjs', '../../adapters/adapter-pi.mjs', '../../protocols.mjs'].includes(specifier)))
+  for (const leaf of ['./advisor-redaction.ts', './advisor-diff.ts', '../pi-child.mjs', '../text-bounds.mjs']) {
     const leafSource = readFileSync(new URL(leaf, import.meta.url), 'utf8')
     const leafImports = [...leafSource.matchAll(/^import[\s\S]*?from\s+["']([^"']+)["']/gm)].map((match) => match[1])
     assert.ok(leafImports.every((specifier) => specifier.startsWith('node:')
-      || (leaf === './advisor-diff.ts' && specifier === './advisor-redaction.ts')), leaf)
+      || (leaf === './advisor-diff.ts' && ['./advisor-redaction.ts', '../text-bounds.mjs'].includes(specifier))), leaf)
   }
   assert.doesNotMatch(readFileSync(new URL('../../protocols.mjs', import.meta.url), 'utf8'), /^import\s/m)
   assert.doesNotMatch(source, /registerTool/)

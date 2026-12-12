@@ -163,10 +163,14 @@ async function driven(extension, options) {
 
 test('the module is zero-dep, erasable, and carries the vendored MIT notice', () => {
   const source = readFileSync(EXTENSION, 'utf8')
-  const importsOf = (text) => [...text.matchAll(/^import[\s\S]*?from\s+["']([^"']+)["']/gm)].map((match) => match[1])
+  const importsOf = (text) => [...text.matchAll(/^(?:import[\s\S]*?|export\s+\{[^}]*\}\s*)from\s+["']([^"']+)["']/gm)].map((match) => match[1])
   const imports = importsOf(source)
   assert.ok(imports.length > 0)
-  assert.ok(imports.every((specifier) => specifier.startsWith('node:') || ['../../adapters/adapter-pi.mjs', '../context-layout.mjs', '../../acp/resolve-binary.mjs'].includes(specifier)), imports.join(', '))
+  assert.ok(imports.every((specifier) => specifier.startsWith('node:') || ['../../adapters/adapter-pi.mjs', '../context-layout.mjs', '../pi-child.mjs', '../text-bounds.mjs', '../../acp/resolve-binary.mjs'].includes(specifier)), imports.join(', '))
+  for (const leaf of ['../pi-child.mjs', '../text-bounds.mjs']) {
+    const leafSource = readFileSync(new URL(leaf, import.meta.url), 'utf8')
+    assert.deepEqual(importsOf(leafSource).filter((specifier) => !specifier.startsWith('node:')), [], leaf)
+  }
   const adapterSource = readFileSync(join(dirname(EXTENSION), '../../adapters/adapter-pi.mjs'), 'utf8')
   assert.deepEqual(importsOf(adapterSource).filter((specifier) => !specifier.startsWith('node:')), ['../acp/resolve-binary.mjs'])
   const resolverSource = readFileSync(join(dirname(EXTENSION), '../../acp/resolve-binary.mjs'), 'utf8')

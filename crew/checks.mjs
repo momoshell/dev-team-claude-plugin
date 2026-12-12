@@ -3,7 +3,7 @@ import { stripVTControlCharacters } from 'node:util'
 import { createHash } from 'node:crypto'
 import { existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { isAbsolute, join, relative, resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 import { GIT_STATUS_ARGS, HEX_OID, describeError, githubRepo } from './lane-core.mjs'
 import { sampledBudget } from './host-sleep.mjs'
 import { acquireSuiteLock } from './suite-lock.mjs'
@@ -446,8 +446,13 @@ export async function predictConflict(spec = {}, deps = {}) {
   if (bad) return missed('check-ref-format', bad.reason)
   const ref = `refs/remotes/origin/${base}`
   // Fetch the named branch explicitly: a successful default fetch need not update this ref.
-  const fetched = await git(['fetch', '--refmap=', 'origin', `+refs/heads/${base}:${ref}`])
-  if (fetched.status !== 'green') return missed('fetch', fetched.reason)
+  for (let attempt = 1; ; attempt++) {
+    const fetched = await git(['fetch', '--refmap=', 'origin', `+refs/heads/${base}:${ref}`])
+    if (fetched.status === 'green') break
+    if (attempt === 3 || fetched.status !== 'red' || fetched.reason !== 'exit-nonzero'
+      || !/cannot lock ref|unable to update local ref/.test(fetched.stderr)) return missed('fetch', fetched.reason)
+    await (deps?.sleep ?? sleep)(attempt * 1000)
+  }
   const resolved = await git(['rev-parse', '--verify', `${ref}^{commit}`])
   if (resolved.status !== 'green') return missed('rev-parse', resolved.reason)
   const onto = resolved.stdout.trim()
@@ -685,7 +690,7 @@ export async function rebaseBranch(spec = {}, deps = {}) {
   })
 }
 
-function validPr(record, branch, base) {
+function validPr(record, branch) {
   if (!record || typeof record !== 'object' || !Number.isSafeInteger(record.number) || record.number <= 0) return false
   try { if (new URL(record.url).protocol !== 'https:') return false } catch { return false }
   return record.state === 'OPEN' && record.headRefName === branch && typeof record.baseRefName === 'string' && record.isCrossRepository === false
@@ -830,7 +835,7 @@ export async function openPullRequest(spec = {}, deps = {}) {
       if (listed.status !== 'green') return null
       let records
       try { records = JSON.parse(listed.stdout) } catch { return null }
-      if (!Array.isArray(records) || !records.every((record) => validPr(record, branch, base))) return null
+      if (!Array.isArray(records) || !records.every((record) => validPr(record, branch))) return null
       return records.map(({ number, url, state, headRefName, baseRefName }) => ({ number, url, state, headRefName, baseRefName }))
     }
     const existing = await openPrs()
@@ -1010,7 +1015,7 @@ export async function waitForRequiredChecks({ cwd, pr, head, parent, ciGraceMs, 
   const awake = () => timeoutMs - budget.remaining()
   const readChecks = async () => {
     const nodes = [], cursors = new Set()
-    let cursor, mergeable, open = true
+    let cursor, mergeable, open = true, closed = false
     do {
       const read = await gh(['api', 'graphql', '--hostname', 'github.com', '-f', `query=${REQUIRED_CHECKS_QUERY}`,
         '-f', `owner=${repo[0]}`, '-f', `repo=${repo[1]}`, '-F', `number=${pr.number}`, ...(cursor ? ['-f', `endCursor=${cursor}`] : [])])
@@ -1032,6 +1037,7 @@ export async function waitForRequiredChecks({ cwd, pr, head, parent, ciGraceMs, 
         return { changed: true, observedHead: pull.headRefOid }
       }
       open &&= pull.state === 'OPEN'
+      closed ||= pull.state === 'CLOSED'
       mergeable = pull.mergeable
       const rollup = commit.statusCheckRollup
       if (rollup === null && !cursor) break
@@ -1044,7 +1050,7 @@ export async function waitForRequiredChecks({ cwd, pr, head, parent, ciGraceMs, 
       cursors.add(cursor)
     } while (cursor)
     const required = requiredRows(nodes, repoName)
-    return required ? { ...required, mergeable, open } : { error: 'malformed required checks' }
+    return required ? { ...required, mergeable, open, closed } : { error: 'malformed required checks' }
   }
   try {
     budget.watch(() => {})
@@ -1068,7 +1074,7 @@ export async function waitForRequiredChecks({ cwd, pr, head, parent, ciGraceMs, 
           }))) attemptsReady = false
         }
       }
-      const { rows, requiredJobs, changed, observedHead, mergeable, open, catchingUp, error } = await readChecks()
+      const { rows, requiredJobs, changed, observedHead, mergeable, open, closed, catchingUp, error } = await readChecks()
       if (changed) { checks = null; return result('unmeasured', 'ci-unmeasured', { detail: 'pr-head-or-target-changed', observedHead }) }
       if (rows) {
         checks = rows
@@ -1081,7 +1087,7 @@ export async function waitForRequiredChecks({ cwd, pr, head, parent, ciGraceMs, 
         // After a sibling-job rerun, wait out stale cancellations and failures. Green jobs need not have rerun.
         && !rows?.some(({ bucket, run, job }) => (bucket === 'cancel' || bucket === 'fail')
           && attemptJobs.get(run)?.every((candidate) => actionJobId(candidate) !== job))
-      if (refreshed && rows?.length && rows.every(({ bucket }) => bucket === 'pass' || bucket === 'skipping')) return result('green', null)
+      if (!closed && refreshed && rows?.length && rows.every(({ bucket }) => bucket === 'pass' || bucket === 'skipping')) return result('green', null)
       if (open === false) return result('unmeasured', 'ci-unmeasured', { detail: 'pr-not-open' })
       if (refreshed && rows?.length && !rows.some(({ bucket }) => bucket === 'pending')) {
         checks = rows.slice()

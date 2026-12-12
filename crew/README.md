@@ -136,7 +136,7 @@ Optional `environmentSignatures` in `.crew/project.json` lists non-blank strings
 
 Only the first check round of each start run or finish pass refreshes the base before proof. An unchanged base adds only fetch and base measurement, and still consumes that run's refresh. Later proof retries, review fixes and suite repairs start checks on the held base, including repairs after a publishing recheck. A new finish pass gets its own first-round refresh. If the base moved, the loop temporarily commits the measured lane paths, rebases through the existing ignored/generated-file rules, then soft-resets onto the new base, leaving the build uncommitted. Proof's old source is that fresh base. The next review stays full and counted; earlier findings remain, but delta/reserve/recheck scopes do not. The `pre-check-base-move` journal row records old/new base and review intent. This move grants no rounds and spends none of `MAX_RECHECKS`. A dropped change stops `nothing-to-commit` before checks; a terminal fetch failure stops before snapshotting, with the existing ref-lock retries.
 
-Once per review round, after configured fast checks and any required green proof, the loop fetches the base and predicts conflict on the checked tree without changing the checkout. The `conflict-prediction` row names the base commit (`null` if unknown) and the result. It includes paths on conflict, or the failing step and reason if unmeasured. Clean and unmeasured predictions leave the round alone. A conflict uses the measured base and the shared conflict-turn policy. The loop repeats configured fast checks, repeats proof if tests were named, and takes a full review with the same budget. This includes finish and lock-file reviews even when no tests were named, but not proof-only rechecks, mechanical rounds without review, or post-push CI repairs.
+Once per review round, after configured fast checks and any required green proof, the loop fetches the base and predicts conflict on the checked tree without changing the checkout. On ref-lock errors it retries the prediction fetch up to twice, after one and two seconds. Unlike a terminal failure of the pre-check refresh, a terminal failure of the prediction fetch does not stop the round. The `conflict-prediction` row names the base commit (`null` if unknown) and the result. It includes paths on conflict, or the failing step and reason if unmeasured. Clean and unmeasured predictions leave the round alone. A conflict uses the measured base and the shared conflict-turn policy. The loop repeats configured fast checks, repeats proof if tests were named, and takes a full review with the same budget. This includes finish and lock-file reviews even when no tests were named, but not proof-only rechecks, mechanical rounds without review, or post-push CI repairs.
 
 Before publishing, each lane still commits and rebases. If Git still reports added-then-deleted (`AD`) paths after commit, `publish-unstage` removes only those entries from the index. The publishing rebase still refuses any other uncommitted changes. Initial finish, pre-check, prediction and publishing rebases share up to three builder conflict turns per run. After the first turn, the attempted base must differ from the previous turn's base. A conflict that gets no turn or remains unresolved stops `rebase-conflict`. Failed moves restore uncommitted work only when cleanup is proven. If Git drops the commit as already upstream, the lane stops.
 
@@ -186,8 +186,8 @@ check row or wait for CI.
 
 After opening and recording its PR, the loop reads required checks immediately
 and every 30 seconds, within `ciTimeoutMs` of awake time. A nonempty report of
-only `pass` or `skipping` on the pushed head ends the lane `done`, even if the
-PR has already merged. While the PR is open, a pending check keeps it waiting
+only `pass` or `skipping` on the pushed head ends the lane `done` if the PR
+is open or merged. While the PR is open, a pending check keeps it waiting
 and a settled `fail` on that head goes to CI failure handling. A settled
 `cancel` counts as `fail` if its linked Actions job reports a failed step. If
 no required check failed, the loop looks for a failed step in cancelled or
@@ -195,7 +195,8 @@ failed non-required jobs in those same linked runs. A confirmed failure is
 `ci-red`; the `check: ci` wait row records the job link, original bucket and
 failed step's name, and marks non-required jobs with `required: false`. A
 settled cancellation without a confirmed failed step stops as `ci-unmeasured`,
-as do a moved head or a closed or merged PR without a green report. The loop
+as do a moved head or a merged PR without a green report. A closed, unmerged
+PR stops as `ci-unmeasured` with `pr-not-open` even if the checks pass. The loop
 waits within the ten-minute grace if GitHub still reports the parent of the
 confirmed repair commit. With no required checks reported ten awake minutes
 after push or remote confirmation, a measured empty read stops as

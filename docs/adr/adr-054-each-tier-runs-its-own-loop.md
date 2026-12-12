@@ -270,17 +270,20 @@ stop at `finish-ready`; acceptance does not require a suite evidence row or
 wait for CI.
 
 After recording a loop-published PR, including on a planning resume, the loop
-reads required checks every 30 seconds under the awake CI budget. Pending
-checks keep it waiting and failed reads retry. A nonempty report of only
-`pass` or `skipping` is green. With none pending, any `fail` is `ci-red`;
-other buckets stop as `ci-unmeasured`. Ten awake minutes after push or remote
-confirmation, an empty report with no checks reported so far stops as
+reads required checks every 30 seconds under the awake CI budget. Failed
+reads retry. A nonempty report of only `pass` or `skipping` on the pushed head
+is green if the PR is open or merged. A closed, unmerged PR stops as
+`ci-unmeasured` with `pr-not-open` even if the checks pass. A merged PR
+without a green report stops for the same reason. While the PR is open,
+pending checks keep the loop waiting. With none pending, any `fail` is
+`ci-red`; other buckets stop as `ci-unmeasured`. Ten awake minutes after push
+or remote confirmation, an empty report with no checks reported so far stops as
 `ci-no-required-checks`, or `ci-unmeasured` if the PR reports a conflict.
 Without a decision by the deadline the stop is `ci-timeout`. Only `ci-red`
 is measured red. One terminal CI check records the result, PR head, reported
 checks, elapsed time and sleep credit. The notifier waits for the verdict.
 
-The PR stays open after a CI stop, and `crew finish` still refuses published
+A CI stop does not close the PR, and `crew finish` still refuses published
 lanes. Fix the branch by hand, then close out after merge or discard after
 closing the PR. The next amendment defines automatic repair before a stop.
 

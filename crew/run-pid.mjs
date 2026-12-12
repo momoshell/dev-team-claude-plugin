@@ -7,12 +7,13 @@ const RUN_PID_FILE = 'run.pid'
 // Allow whole-second lstart and loaded Node boot delay; pid reuse requires free + reuse within this window.
 const START_TOLERANCE_MS = 60_000
 export function parsePidRecord(text) {
-  const match = /^(\d+)(?: (\d+))?\n?$/.exec(text)
+  const match = /^(\d+)(?: (\d+)( rebase)?)?\n?$/.exec(text)
   const pid = Number(match?.[1])
   if (!match || !Number.isSafeInteger(pid) || pid <= 0 || (match[2] !== undefined && !Number.isSafeInteger(Number(match[2])))) return null
-  return match[2] === undefined ? { pid } : { pid, startedAt: Number(match[2]) }
+  return match[2] === undefined ? { pid } : { pid, startedAt: Number(match[2]), ...(match[3] ? { rebase: true } : {}) }
 }
-export const pidRecord = (pid, startedAt) => Number.isFinite(startedAt) ? `${pid} ${startedAt}\n` : `${pid}\n`
+// Only a rebase's launch claim carries the tag; run.pid and ownership claims remain plain PID records.
+export const pidRecord = (pid, startedAt, rebase = false) => Number.isFinite(startedAt) ? `${pid} ${startedAt}${rebase ? ' rebase' : ''}\n` : `${pid}\n`
 export const selfStartedAt = () => Math.round(performance.timeOrigin)
 
 export function probeAlive(pid, startedAt, ps = spawnSync) {

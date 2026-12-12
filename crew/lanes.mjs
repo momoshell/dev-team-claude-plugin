@@ -57,7 +57,7 @@ export function main(argv = process.argv.slice(2), deps = {}) {
     for (const run of runs) {
       const row = laneRow(run)
       const orders = row.merge_orders?.map((order) => ` | merge order: ${order.join(' -> ')}`).join('') ?? ''
-      d.stdout(`${[row.lane, row.unreadable_rows > 0 ? `${shown(row.status)} (journal has ${row.unreadable_rows} unreadable rows)` : shown(row.status), shown(row.latest_stage), shown(row.reason), shown(row.pr), row.archived ? 'archived' : 'not archived'].join(' | ')}${row.warning ? ` | Warning: ${row.warning}` : ''}${orders}\n`)
+      d.stdout(`${[row.lane, row.unreadable_rows > 0 ? `${shown(row.status)} (journal has ${row.unreadable_rows} unreadable rows)` : shown(row.status), shown(row.latest_stage), shown(row.reason), shown(row.pr), row.archived ? 'archived' : 'not archived'].join(' | ')}${row.warning ? ` | Warning: ${row.warning}` : ''}${orders}${run.overlap_chained ? ` | ${row.stop_summary}` : ''}\n`)
     }
   }
   return 0

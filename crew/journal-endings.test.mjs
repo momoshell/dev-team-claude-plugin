@@ -84,7 +84,7 @@ const endings = [
   ['operator PR on death', [...openBuild, operatorPr], dead, [], null, DONE, PUBLISHED, true, true, HAS_PR, true],
   ['operator PR on quiet ready', [...ready, operatorPr], null, [3, 6], null, DONE, PUBLISHED, true, USE_FINISH, HAS_PR, true],
   ['base-CI check without a run', [{ event: 'check', check: 'base-ci', state: 'green', baseCommit: head, base: 'main', repository: 'github.com/o/r' }], null, [0], null, ['unknown', 'task journal has no state rows'], NO_STOP, NO_PR, true, NOT_STOPPED, true],
-  ['checkpoint after stop', [...stopped.slice(0, 2), { ...stopped[2], checkpoint: head }, stopped[3], closeoutCapture], null, [3, 4], null, STOP, 'stop=seat-escalated', NO_PR, true, true, true],
+  ['checkpoint after stop', [...stopped.slice(0, 2), { ...stopped[2], checkpoint: head }, stopped[3], closeoutCapture], null, [3, 4], null, STOP, `stop=seat-escalated checkpoint=${head}`, NO_PR, true, true, true],
   ['notification after stop', notified(stopped, 'stopped', 'seat-escalated'), null, [3, 4], null, STOP, 'stop=seat-escalated', NO_PR, true, true, true],
   ['notification after publication', notified(published, 'pr', pr.url), null, [2, 4, 6], null, DONE, PUBLISHED, true, NOT_STOPPED, HAS_PR, true],
   ['notification after ready', notified(ready, 'finish-ready', 'finish-ready'), null, [3, 6, 8], null, READY, 'stop=finish-ready', NO_PR, USE_FINISH, true, true],

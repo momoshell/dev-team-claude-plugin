@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process'
 import assert from 'node:assert/strict'
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
-import { git, scratchDir, trackProcessGroupFile } from '../test/helpers.mjs'
+import { git, scratchDir, trackProcessGroupFile, treeDigest } from '../test/helpers.mjs'
 import { createHash } from 'node:crypto'
 import * as finishModule from './finish.mjs'
 import { FinishRefusal, decideFinish, finishLane, main } from './finish.mjs'
@@ -11,7 +11,9 @@ import { openPullRequest } from './checks.mjs'
 import { recordPr } from './record-pr.mjs'
 import { projectHash, SUITE_TIMEOUT_DEFAULT_MS } from './onboard.mjs'
 import { PROOF_TIMEOUT_DEFAULT_MS } from './proof.mjs'
-import { laneRows } from './lanes.mjs'
+import { laneRows, main as lanes } from './lanes.mjs'
+import { showLane } from './show.mjs'
+import { admitLane } from './active-lanes.mjs'
 import { readLaneOverlap } from './lane-overlap.mjs'
 import { probeAlive } from './run-pid.mjs'
 
@@ -203,6 +205,29 @@ test('a dead open tail remains recoverable after finish spawning fails', () => {
         recordPr({ lane: 'lane9', root: f.root, url: 'https://github.com/owner/repo/pull/1', alive })
         assert.equal(JSON.parse(readFileSync(join(f.taskDir, 'journal.jsonl'), 'utf8').trim().split('\n').at(-1)).event, 'pr')
       }
+    } finally { cleanup(f) }
+  }
+  for (const failingSpawn of [false, true]) {
+    const f = fixture({ rows: [{ event: 'stage-start', stage: 'build' }, builderRow] })
+    try {
+      const path = join(f.taskDir, 'run.pid'), logs = [], failure = new Error('original spawn failure')
+      writeFileSync(path, '123\n')
+      const attempt = run(f, {
+        alive: (pid) => pid !== 123,
+        log: (line) => logs.push(line),
+        writeFileSync: (file, ...args) => {
+          if (file === path) throw new Error('PID write failed')
+          writeFileSync(file, ...args)
+        },
+        spawnDetached: () => { if (failingSpawn) throw failure; return 4242 },
+      })
+      if (failingSpawn) assert.throws(attempt.go, (error) => error === failure)
+      else {
+        assert.equal(attempt.go().pid, 4242)
+        assert.match(readFileSync(join(f.taskDir, 'finish-3.claim'), 'utf8'), /^4242 \d+\n$/)
+      }
+      assert.equal(existsSync(path), false)
+      assert.equal(logs.filter((line) => line.includes('run pid not recorded') && line.includes('cannot prove this run dead')).length, 1)
     } finally { cleanup(f) }
   }
 })
@@ -402,7 +427,9 @@ test('a commit the loop undid before its recheck stopped does not block a finish
 })
 
 test('bare crew finish reports resumable pre-build plan stops without side effects (#2395)', async () => {
-  for (const kind of ['explicit', 'closed', 'missing', 'refused', 'planner-escalation', 'lead-escalation']) {
+  for (const kind of ['explicit', 'closed', 'missing', 'refused', 'planner-escalation', 'lead-escalation', 'checkpoint', 'checkpoint-failed']) {
+    const checkpoint = kind === 'checkpoint' ? { checkpoint: 'a'.repeat(40) }
+      : kind === 'checkpoint-failed' ? { checkpoint: null, checkpointReason: 'index unreadable' } : {}
     const parsed = kind.endsWith('escalation')
       ? { role: 'planner', id: PLANNER.id, status: 'escalate', summary: 'Need an answer', details: { question: 'Keep the baseline?' } } : null
     const reason = kind === 'lead-escalation' ? 'lead-escalated' : kind === 'planner-escalation' ? 'seat-escalated' : 'envelope-refused'
@@ -412,7 +439,8 @@ test('bare crew finish reports resumable pre-build plan stops without side effec
         : [{ event: 'envelope', role: 'planner', id: PLANNER.id, parsed, defects: parsed ? [] : ['invalid return'], error: null }]),
       ...(kind === 'lead-escalation' ? [{ event: 'stage-start', stage: 'lead' }, { event: 'stage-end', stage: 'lead' }] : []),
       { event: 'stage-end', stage: 'plan' },
-      { event: 'verdict', stage: kind === 'explicit' ? 'plan' : null, status: 'stopped', reason },
+      ...(kind === 'checkpoint' ? [{ event: 'pr', pr: PR }] : []),
+      { event: 'verdict', stage: kind === 'explicit' ? 'plan' : null, status: 'stopped', reason, ...checkpoint },
     ]
     const f = fixture({ rows, builder: false, planRecorded: false })
     try {
@@ -434,7 +462,9 @@ test('bare crew finish reports resumable pre-build plan stops without side effec
         })
       } finally { process.stderr.write = stderr }
       assert.equal(code, 0, kind)
-      assert.deepEqual(logs, [`crew finish: lane=lane9 stop=${reason}`], kind)
+      const suffix = kind === 'checkpoint' ? ` ${PR.url} checkpoint=${checkpoint.checkpoint}`
+        : kind === 'checkpoint-failed' ? ' checkpoint=failed (index unreadable)' : ''
+      assert.deepEqual(logs, [`crew finish: lane=lane9 stop=${reason}${suffix}`], kind)
       assert.deepEqual(errors, [], kind)
       assert.deepEqual(Object.fromEntries(readdirSync(f.taskDir).map((name) => [name, readFileSync(join(f.taskDir, name), 'utf8')])), before, kind)
       assert.deepEqual(readdirSync(f.cwd), ['change'], kind)
@@ -687,6 +717,74 @@ function ready(extra = [], { before = [], legacy = false, spec = {} } = {}) {
 }
 const reasonOf = async (promise) => { try { await promise } catch (e) { return e.reason } return null }
 
+function cappedReturn(f) {
+  const checkout = realpathSync(f.cwd), commonDir = join(checkout, '.git')
+  mkdirSync(commonDir)
+  const peer = join(f.root, 'dt-peer', 'peer', 'task')
+  mkdirSync(peer, { recursive: true })
+  const probes = [], spawned = []
+  const deps = {
+    alive: (pid) => pid !== 321, log: () => {},
+    readFileSync: (path, ...args) => path === join(checkout, '.crew', 'project.json') ? '{"maxActiveLanes":1}' : readFileSync(path, ...args),
+    spawnDetached: () => { spawned.push(4242); return 4242 },
+    spawnSync: (_file, args) => {
+      probes.push(args)
+      return { status: 0, stdout: args[2] === 'rev-parse' ? `${commonDir}\n` : `worktree ${checkout}\0\0` }
+    },
+  }
+  const decide = () => decideFinish({ lane: 'lane9', root: f.root, choice: 'return', file: join(f.base, 'missing'), deps })
+  return { deps, decide, commonDir, peer, probes, spawned }
+}
+
+test('return checks lane state before project capacity', async () => {
+  const running = { event: 'stage-start', stage: 'build' }
+  const done = { event: 'verdict', status: 'done' }
+  const stopped = { event: 'verdict', status: 'stopped', reason: 'round-bound' }
+  const published = { event: 'pr', pr: PR }
+  for (const [label, lane, reason, pid] of [
+    ['live', () => fixture({ rows: [running], planRecorded: false }), 'finish-running', 123],
+    ['returned', () => ready([{ event: 'finish-decision', choice: 'return' }]).f, 'finish-running', 123],
+    ['ready with new stage', () => ready([running]).f, 'finish-running', 123],
+    ['published done', () => fixture({ rows: [published, done], planRecorded: false }), 'finish-published'],
+    ['abandoned', () => fixture({ rows: [stopped, { event: 'finish-decision', choice: 'abandon' }] }), 'finish-decided'],
+    ['done with historical stop', () => fixture({ rows: [stopped, done] }), 'finish-not-ready'],
+    ['never stopped', () => fixture({ rows: [], planRecorded: false }), 'finish-not-ready'],
+    ['eligible ready', () => ready().f, 'max-active-lanes'],
+    ['eligible planning stop', () => fixture({ rows: [{ event: 'stage-start', stage: 'plan' }, stopped], planRecorded: false }), 'max-active-lanes'],
+    ['dead tail', () => fixture({ rows: [running], planRecorded: false }), 'max-active-lanes', 321],
+  ]) {
+    const f = lane()
+    try {
+      const { decide, commonDir, peer, probes, spawned } = cappedReturn(f)
+      writeFileSync(join(peer, 'journal.jsonl'), `${JSON.stringify({ event: 'start-locator', lane: 'peer', commonDir, pid: 123, startedAt: 1 })}\n`)
+      if (pid) writeFileSync(join(f.taskDir, 'run.pid'), `${pid}\n`)
+      const before = treeDigest(f.root)
+      await assert.rejects(decide(), { reason }, label)
+      assert.equal(probes.length, reason === 'max-active-lanes' ? 2 : 0, label)
+      assert.deepEqual(spawned, [], label)
+      assert.equal(treeDigest(f.root), before, label)
+    } finally { cleanup(f) }
+  }
+})
+
+test('finish distinguishes admission contention from a running lane', async () => {
+  const { f } = ready()
+  try {
+    const { decide, deps, commonDir, spawned } = cappedReturn(f)
+    const release = await admitLane({ crewRoot: f.root, commonDir, limit: 1 }, deps, (reason, message) => Object.assign(new Error(message), { reason }))
+    try {
+      const before = treeDigest(f.root)
+      let elapsed = 0
+      deps.admissionNow = () => elapsed
+      deps.admissionDelay = async (ms) => { elapsed += ms }
+      await assert.rejects(decide(), { reason: 'lane-admission-busy', message: 'another lane admission is in progress; retry after it finishes' })
+      assert.equal(elapsed, 30_000)
+      assert.deepEqual(spawned, [])
+      assert.equal(treeDigest(f.root), before)
+    } finally { release() }
+  } finally { cleanup(f) }
+})
+
 test('--accept refuses a gated lane whose worktree is not onboarded and publishes nothing; a pre-gate lane publishes and abandon is never gated (ADR-057)', async () => {
   for (const [spec, choice, reason] of [[{ onboarded: 'hash' }, 'accept', 'not-onboarded'], [{}, 'accept', null], [{ onboarded: 'hash' }, 'abandon', null]]) {
     const r = ready([], { spec })
@@ -843,6 +941,41 @@ test('--abandon ends a lane whose finish pass stopped after a --return, once per
 
 // MUTATION: omit the guidance or the spent rounds from the spec and the pass reads no guidance and grants three new reviews.
 test('--return spawns a finish run whose spec carries the guidance and the spent review rounds (FD7)', async () => {
+  for (const owner of ['123\n', '123 42\n', 'live', 'unknown', 'invalid', 'locked', 'child', 'pending', 'changed', 'revived']) {
+    const lane = ready()
+    try {
+      const at = lane.rowsOf().findIndex((row) => row.event === 'finish-ready')
+      const claim = join(lane.f.taskDir, `finish-decision-${at}.claim`)
+      const pid = owner === 'invalid' ? 'not a pid\n' : owner.endsWith('\n') ? owner : '123 42\n'
+      writeFileSync(claim, pid)
+      if (owner === 'locked') writeFileSync(join(lane.f.taskDir, `finish-decision-${at}.reclaim`), 'locked')
+      if (owner === 'child' || owner === 'pending') writeFileSync(join(lane.f.taskDir, `finish-${at}.claim`), owner === 'child' ? '4242 42\n' : 'launch pending\n')
+      let reads = 0, probes = 0
+      lane.deps.alive = (id) => id === 4242 || owner === 'live' || (owner === 'revived' && ++probes > 1) ? true : owner === 'unknown' ? null : false
+      lane.deps.readFileSync = (path, ...args) => {
+        if (owner === 'changed' && path === claim && existsSync(join(lane.f.taskDir, `finish-decision-${at}.reclaim`))) return '124 42\n'
+        if (path !== 0) return readFileSync(path, ...args)
+        reads++
+        assert.match(readFileSync(claim, 'utf8'), new RegExp(`^${process.pid} \\d+\\n$`))
+        return 'Fix the widget first'
+      }
+      if (owner.endsWith('\n')) {
+        let launched
+        await assert.doesNotReject(async () => { launched = await lane.decide('return', '-') }, owner)
+        assert.equal(launched.pid, 4242)
+        assert.equal(reads, 1)
+        assert.match(readFileSync(claim, 'utf8'), /^4242 \d+\n$/)
+        assert.equal(lane.rowsOf().at(-1).choice, 'return')
+        await assert.rejects(lane.decide('return', '-'), { reason: 'finish-running' })
+        assert.equal(lane.spawned.length, 1)
+      } else {
+        await assert.rejects(lane.decide('return', '-'), (error) => error.reason === 'finish-decided' && error.message.includes(claim), owner)
+        assert.equal(reads, 0, owner)
+        assert.equal(lane.spawned.length, 0, owner)
+        assert.equal(readFileSync(claim, 'utf8'), pid, owner)
+      }
+    } finally { cleanup(lane.f) }
+  }
   const r = ready()
   try {
     const file = join(r.f.base, 'return.md')
@@ -851,10 +984,16 @@ test('--return spawns a finish run whose spec carries the guidance and the spent
     writeFileSync(report, '{}')
     // MUTATION: retire the report after the launch, or not at all, and the new pass's report can be the one removed.
     const spawn = r.deps.spawnDetached
-    let reportAtSpawn = null
-    r.deps.spawnDetached = (...args) => { reportAtSpawn = existsSync(report); return spawn(...args) }
+    let reportAtSpawn = null, claimAtSpawn
+    const at = r.rowsOf().findIndex((row) => row.event === 'finish-ready')
+    r.deps.spawnDetached = (...args) => {
+      reportAtSpawn = existsSync(report)
+      claimAtSpawn = readFileSync(join(r.f.taskDir, `finish-${at}.claim`), 'utf8')
+      return spawn(...args)
+    }
     await r.decide('return', file)
     assert.equal(r.spawned.length, 1)
+    assert.equal(claimAtSpawn, 'launch pending\n')
     assert.equal(reportAtSpawn, false, 'the ready pass report was still there when the new pass started')
     assert.equal(existsSync(report), false, 'the ready pass report outlived the return')
     const spec = JSON.parse(readFileSync(join(r.f.taskDir, 'finish.json'), 'utf8'))
@@ -873,6 +1012,12 @@ test('--return spawns a finish run whose spec carries the guidance and the spent
     failed.deps.spawnDetached = () => { throw Object.assign(new Error('spawn failed'), { code: 'EAGAIN' }) }
     await assert.rejects(failed.decide('return', file))
     assert.equal(readFileSync(join(failed.f.taskDir, 'finish-report.json'), 'utf8'), '{"kept":1}')
+    const journalFailure = new Error('decision append failed')
+    failed.deps.spawnDetached = () => 4242
+    failed.deps.appendFileSync = () => { throw journalFailure }
+    failed.deps.alive = (pid) => pid === 4242
+    await assert.rejects(failed.decide('return', file), (error) => error === journalFailure)
+    await assert.rejects(failed.decide('abandon'), { reason: 'finish-decided' })
   } finally { cleanup(failed.f) }
 })
 
@@ -1092,7 +1237,7 @@ test('--return on a legacy ready row counts the finish reviews already in the jo
 test('FinishRefusal accepts only a reason in the frozen FINISH_REASONS list', () => {
   const reasons = finishModule.FINISH_REASONS
   assert.ok(Array.isArray(reasons))
-  assert.deepEqual(reasons, ['finish-unreadable', 'finish-worktree', 'finish-premise', 'finish-running', 'finish-published', 'finish-committed', 'finish-no-build', 'finish-not-ready', 'finish-decided', 'finish-head-moved', 'finish-publish', 'finish-rounds-spent', 'not-onboarded', 'onboarding-stale', 'finish-not-done', 'finish-rebase-evidence', 'finish-rebase-pr', 'max-active-lanes'])
+  assert.deepEqual(reasons, ['finish-unreadable', 'finish-worktree', 'finish-premise', 'finish-running', 'finish-published', 'finish-committed', 'finish-no-build', 'finish-not-ready', 'finish-decided', 'finish-head-moved', 'finish-publish', 'finish-rounds-spent', 'not-onboarded', 'onboarding-stale', 'finish-not-done', 'finish-rebase-evidence', 'finish-rebase-pr', 'max-active-lanes', 'lane-admission-busy'])
   assert.ok(Object.isFrozen(reasons))
   assert.equal(new Set(reasons).size, reasons.length)
   for (const reason of reasons) assert.equal(new FinishRefusal(reason, 'x').reason, reason)
@@ -1127,6 +1272,37 @@ test('a claim whose run is provably gone does not block a retry; a live, unknown
 
 // MUTATION: skip the HEAD equality check and a moved checkout is reset off its own build.
 test('a committed, unpublished build at HEAD on the lane branch is uncommitted and finished; a moved, pushed, unprobed or other-branch checkout is still finish-committed', async () => {
+  const f = fixture()
+  try {
+    const origin = join(f.base, 'origin.git'), other = join(f.base, 'other')
+    git(f.base, 'init', '-q', '--bare', origin)
+    git(f.cwd, 'init', '-q', '-b', 'lane9')
+    writeFileSync(join(f.cwd, 'change'), 'base')
+    git(f.cwd, 'add', '.'); git(f.cwd, 'commit', '-qm', 'base')
+    const parent = git(f.cwd, 'rev-parse', 'HEAD').trim()
+    writeFileSync(join(f.cwd, 'change'), 'build')
+    git(f.cwd, 'commit', '-qam', 'build')
+    const head = git(f.cwd, 'rev-parse', 'HEAD').trim()
+    git(f.base, 'clone', '-q', f.cwd, other)
+    git(f.cwd, 'remote', 'add', 'origin', origin)
+    git(other, 'remote', 'set-url', 'origin', origin)
+    const otherIndex = readFileSync(join(other, '.git', 'index'))
+    const journal = join(f.taskDir, 'journal.jsonl'), rows = rowsOf(journal)
+    rows.splice(-1, 0, { event: 'commit', head })
+    writeFileSync(journal, rows.map((row) => JSON.stringify(row)).join('\n') + '\n')
+    const overrides = { GIT_DIR: join(other, '.git'), GIT_INDEX_FILE: join(other, '.git', 'index'), GIT_WORK_TREE: other }
+    const previous = Object.fromEntries(Object.keys(overrides).map((key) => [key, process.env[key]]))
+    try { Object.assign(process.env, overrides); run(f).go() } finally {
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+    }
+    assert.equal(git(f.cwd, 'rev-parse', 'HEAD').trim(), parent)
+    assert.equal(git(other, 'rev-parse', 'HEAD').trim(), head)
+    assert.deepEqual(readFileSync(join(other, '.git', 'index')), otherIndex)
+    assert.deepEqual([rowsOf(journal).at(-1).event, rowsOf(journal).at(-1).head], ['finish-uncommit', head])
+  } finally { cleanup(f) }
   const head = 'a'.repeat(40)
   for (const mode of ['success', 'retry', 'moved', 'pushed', 'head-red', 'remote-red', 'reset-red', 'other-branch', 'detached']) {
     const f = fixture({ rows: [{ event: 'run-start' }, builderRow, { event: 'commit', head }, { event: 'verdict', stage: 'rebase', status: 'stopped', reason: 'rebase-conflict' }] })
@@ -1313,9 +1489,27 @@ test('an overlap under a directory can be chained at capacity and accepted on th
     { source: 'PR #42 files', reason: 'incomplete results: invalid or repeated entries' },
   ])
 
-  const stopAt = planRows.length
-  const stop = { event: 'verdict', status: 'stopped', reason: 'lane-overlap', observation: { pairs: matches } }
+  const stopAt = planRows.length, question = 'Choose Chain or Accept for these paths.'
+  const stop = { event: 'verdict', status: 'stopped', reason: 'lane-overlap', observation: { pairs: matches, question } }
   appendFileSync(journal(f), `${JSON.stringify(stop)}\n`)
+  writeFileSync(join(f.taskDir, '..', 'crew.json'), JSON.stringify({ members: { builder: { agent: 'pi' } } }))
+  const assertViews = async (chained, order) => {
+    const guidance = 'Chain recorded at 1970-01-01T00:00:00.042Z; after the holders merge, return with ordinary guidance.'
+    const report = [], listing = [], json = []
+    assert.equal(await main(['lane9'], { crewRoot: f.root, log: (line) => report.push(line) }), 0)
+    const shown = showLane({ lane: 'lane9', deps: { crewRoot: f.root } })
+    lanes([], { root: f.root, stdout: (line) => listing.push(line) })
+    lanes(['--json'], { root: f.root, stdout: (line) => json.push(line) })
+    const row = JSON.parse(json.join('')).find(({ lane }) => lane === 'lane9')
+    for (const view of [report.join('\n'), shown]) {
+      assert.equal(view.includes(guidance), chained)
+      assert.equal(view.includes(question), !chained)
+    }
+    assert.equal(listing.join('').includes(guidance), chained)
+    assert.deepEqual([row.stop_summary, row.stop_question, row.merge_orders], [chained ? guidance : null, chained ? null : question, order ? [order] : undefined])
+    assert.equal(Object.hasOwn(row, 'overlap_chained'), false)
+  }
+  await assertViews(false)
   const checkout = realpathSync(f.cwd), commonDir = join(checkout, '.git'), notesFile = join(f.base, 'notes')
   mkdirSync(commonDir)
   mkdirSync(join(checkout, '.crew'))
@@ -1357,6 +1551,12 @@ test('an overlap under a directory can be chained at capacity and accepted on th
   assert.equal(existsSync(join(f.taskDir, 'finish.json')), false)
 
   const chained = readFileSync(journal(f), 'utf8')
+  await assertViews(true)
+  appendFileSync(journal(f), `${JSON.stringify(accept)}\n`)
+  await assertViews(false, mergeOrder)
+  writeFileSync(journal(f), `${chained}\n${JSON.stringify(stop)}\n`)
+  await assertViews(false)
+  writeFileSync(journal(f), chained)
   for (const [notes, file] of [[ordinary], [order], [undefined, join(f.base, 'missing')], ['chain']]) {
     if (notes === 'chain') appendFileSync(journal(f), `${JSON.stringify({ ...stop, reason: 'lead-escalated' })}\n`)
     const before = readFileSync(journal(f), 'utf8'), files = readdirSync(f.taskDir)

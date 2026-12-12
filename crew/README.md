@@ -90,9 +90,9 @@ directories could not be checked. Unproven stops and unavailable checks do not
 block removal. If the worktree is already absent, its processes are not checked.
 
 If discard names a `launch.pending` marker, confirm no run is live before
-removing it by hand. With `maxActiveLanes` set, `crew start` and
-`crew finish --return` refuse and name any unreadable candidate journal. A
-missing journal does not block admission.
+removing it by hand. With `maxActiveLanes` set, `crew start`, `crew finish --return`
+and `crew finish --rebase` refuse and name any unreadable candidate journal.
+A missing journal does not block admission.
 
 `crew update` refuses unless the crew home is on branch `stable` with no tracked changes; `--force` only overrides the refusal when processes still run from the home.
 
@@ -106,7 +106,9 @@ A `run-died` stop recorded after a crash does not create a checkpoint. A failed 
 and records `checkpoint: null` and `checkpointReason` in the verdict.
 
 `crew show <lane>` reports the last recorded checkpoint, including a newer
-discard checkpoint, and flags a failed latest capture. In the repository that owns the lane, use
+discard checkpoint, and flags a failed latest capture. `crew finish <lane>`
+reports the SHA or failure reason on the current stop. In the repository that
+owns the lane, use
 `git show refs/crew/<lane>/checkpoint` to inspect the ref and
 `git diff <older-sha> <newer-sha>` to compare two SHAs from the journal. To restore
 files, run `git worktree add --detach <fresh-path> refs/crew/<lane>/checkpoint`
@@ -245,6 +247,13 @@ if available. The pass runs fast checks and the local suite in lane mode, or
 fast checks and the required PR checks in CI mode. `--rebase` does not resume a
 stopped lane.
 
+`crew start`, `crew finish --return` and `crew finish --rebase` honor the owning
+project's current `maxActiveLanes`. Return checks lane state before admission;
+return and rebase do not count the target lane against the cap. On
+`max-active-lanes`, retry when a slot frees. On `lane-admission-busy`, retry after
+the other admission finishes. The 30-second wait is for the admission lock, not
+a free slot. With no cap set, no admission lock is taken.
+
 For a crew-finished lane, admission uses the head recorded in the journal. A
 builder-resolved conflict gets fresh proof and full review; a clean rebase uses
 the publishing recheck scope. The loop updates the PR body with open review
@@ -252,10 +261,12 @@ points, quality items carried from earlier reviews and updated by this pass,
 and builder notes. It updates the body again when required CI checks pass.
 
 For a lane closed with `crew record-pr`, admission pins the live PR head only
-if it matches the local tip. If added-then-deleted paths appear after admission,
-the pass stops `dirty-worktree` and lists the paths without unstaging them. The
-loop skips proof and review and leaves the PR body alone. CI still gets the
-signature rerun and base comparison, but no builder repair turn.
+if it matches the local tip. If an accepted plan is invalid or inaccessible,
+`--rebase` warns and gives the conflict builder the brief only. If
+added-then-deleted paths appear after admission, the pass stops `dirty-worktree`
+and lists the paths without unstaging them. The loop skips proof and review and
+leaves the PR body alone. CI still gets the signature rerun and base comparison,
+but no builder repair turn.
 
 ### Lane suite settings
 
@@ -396,8 +407,10 @@ on the first line:
 
 - `chain`: record the choice and leave the lane stopped. Chain does not wait
   for admission or use a slot under `maxActiveLanes`. Crew creates no dependency.
-  After the named holders merge, run `crew finish <lane> --return <file>` again
-  with ordinary guidance. Crew does not resume the lane for you.
+  `crew finish <lane>`, `crew show <lane>` and `crew lanes` report Chain in place
+  of the question. After the named holders merge, run
+  `crew finish <lane> --return <file>` again with ordinary guidance. Crew does
+  not resume the lane for you.
 - `merge-order: lane:other pr:42 lane:this`: accept the overlap. Use exactly the
   IDs from the question, including this lane, ordered first to last. Put any
   guidance on later lines. This return needs a slot when `maxActiveLanes` is set.

@@ -125,6 +125,16 @@ export const FAST_CHECK_TIMEOUT_WARNING = 'fast-check timeout'
 export const fastCheckTimedOut = (row) => row.event === 'check' && row.check === 'fast-check'
   && row.result?.status === 'unmeasured' && row.result.reason === 'timeout'
 
+export const overlapDecision = (rows, stopAt) => rows.findLast((row, index) => index > stopAt && row.event === 'lane-overlap-decision' && row.stopAt === stopAt)
+
+export function chainGuidance(rows, stop) {
+  if (stop?.event !== VERDICT_EVENT || stop.status !== 'stopped' || stop.reason !== 'lane-overlap') return null
+  const decision = overlapDecision(rows, rows.lastIndexOf(stop))
+  if (decision?.choice !== 'chain') return null
+  const at = rowTime(decision.at)
+  return `Chain recorded${at ? ` at ${at}` : ''}; after the holders merge, return with ordinary guidance.`
+}
+
 export function stopDetails(observation) {
   const lead = isObject(observation?.lead)
   const envelope = lead ? observation.lead : observation?.envelope
@@ -506,12 +516,14 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
       role, agent: nonEmpty(member.agent) ? member.agent : null, model: nonEmpty(member.model) ? member.model : null,
       transport: nonEmpty(member.transport) ? member.transport : null,
     }))
+    const chain = includeStopText && status === 'stopped' && reason === 'lane-overlap' ? chainGuidance(rows, last) : null
     const mergeOrders = includeStopText ? rows.flatMap((row) => row.event === 'lane-overlap-decision' && row.choice === 'accept' && Array.isArray(row.mergeOrder) ? [row.mergeOrder] : []) : []
     return {
       source: 'lean', adw_id: leanIdentity(found.lane), goal: found.lane, repo_slug: `dt-${found.lane}`, task_slug: found.lane,
       latest_stage, open_stages, status, reason, running, phases, seats, pr, hand_finished, pr_actor,
       // The visualizer also serializes run summaries; only the CLI opts into these fields.
-      ...(includeStopText ? { stop_summary: stop?.summary ?? null, stop_question: stop?.question ?? null } : {}),
+      ...(includeStopText ? { stop_summary: chain ?? stop?.summary ?? null, stop_question: chain ? null : stop?.question ?? null } : {}),
+      ...(chain ? { overlap_chained: true } : {}),
       ...(rows.some(fastCheckTimedOut) ? { warning: FAST_CHECK_TIMEOUT_WARNING } : {}),
       ...(mergeOrders.length ? { merge_orders: mergeOrders } : {}),
       ...(ci ? { ci } : {}),

@@ -41,9 +41,9 @@ import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 import { FINISH_REVIEW_ROUNDS, checkRepublish, composeLanePrBody, openPullRequest, proofRetryTimeoutMs, runSuite, validTimeout, withoutIssueTokens } from './checks.mjs'
-import { HEX_OID, LANE, RUN_OPTIONS, describeError, isObject, parseJournalRows, sleepSync, within } from './lane-core.mjs'
+import { HEX_OID, LANE, RUN_OPTIONS, describeError, isObject, mergeReviewFindings, parseJournalRows, sleepSync, within } from './lane-core.mjs'
 import { chainGuidance, journalState, overlapDecision, stopDetails } from './lean-source.mjs'
-import { AGENT_ROLES, TIERS, mergeQuality, validateEnvelope, validQualityItem } from './protocols.mjs'
+import { AGENT_ROLES, TIERS, mergeQuality, validateEnvelope, validOutwardReport, validQualityItem } from './protocols.mjs'
 import { LAUNCH_PENDING, deadRun, parsePidRecord, pidRecord, probeAlive, provenQuiet, writeRunPid } from './run-pid.mjs'
 import { claimPidFile, claimStopFile, recordDeadRun } from './run-died.mjs'
 import { checkpointGitEnv } from './checkpoint.mjs'
@@ -900,20 +900,31 @@ function publishedBuild(rows, last, prRow, tier) {
   const commitAt = buildRows.findLastIndex((row) => row.event === 'commit')
   if (!explicit && (commitAt < 0 || (repaired && buildRows[commitAt].head !== head))) fail()
   const buildStage = (row) => ['build', 'suite-repair', 'ci-repair'].includes(row.stage)
+  // A measured no-op left the preceding build in force. Skip only its completed stage.
+  const skippedAt = explicit ? -1 : buildRows.slice(0, commitAt).findLastIndex((row) => row.event === 'stage-end' && row.stage === 'build' && typeof row.outcome?.skippedOpenFindings === 'string')
+  const skippedStart = skippedAt < 0 ? -1 : buildRows.slice(0, skippedAt).findLastIndex((row) => row.event === 'stage-start' && row.stage === 'build')
+  if (skippedAt >= 0) {
+    const id = buildRows[skippedAt].outcome.skippedOpenFindings
+    const attempt = buildRows.slice(skippedStart + 1, skippedAt).findLast((row) => row.event === 'envelope' && row.stage === 'build' && row.role === 'builder')
+    if (skippedStart < 0 || attempt?.id !== id || attempt.parsed?.id !== id || attempt.counted !== false || attempt.error
+      || !Array.isArray(attempt.defects) || attempt.defects.length || attempt.parsed.status !== 'insufficient'
+      || validateEnvelope('builder', attempt.parsed, { archived: true }).defects.length || attempt.parsed.details.gap) fail()
+  }
+  const kept = (index) => skippedStart < 0 || index < skippedStart || index > skippedAt
   // A marked conflict return is eligible once it reaches a checked publication,
   // unlike the conflict-only turn that did not replace the build evidence.
   const builder = (row) => (buildStage(row) || (row.stage === 'conflict' && row.conflictFollowUp === true))
     && row.event === 'envelope' && row.role === 'builder'
   const build = explicit ? rows.findLast((row) => builder(row) && row.id === buildId)
-    : buildRows.slice(0, commitAt).findLast(builder)
+    : buildRows.slice(0, commitAt).findLast((row, index) => kept(index) && builder(row))
   if (typeof build?.id !== 'string' || build.id !== build.parsed?.id || build.parsed.status !== 'done' || build.error || !Array.isArray(build.defects) || build.defects.length || validateEnvelope('builder', build.parsed, { archived: true }).defects.length) fail()
   const buildAt = buildRows.indexOf(build)
   const afterBuild = buildRows.slice(buildAt + 1)
-  if (!explicit && buildRows.slice(buildAt + 1, commitAt).some((row) => buildStage(row) && row.event === 'stage-start')) fail()
+  if (!explicit && buildRows.some((row, index) => index > buildAt && index < commitAt && kept(index) && buildStage(row) && row.event === 'stage-start')) fail()
   const carried = !repaired && before.findLast((row) => row.event === 'recheck-scope')?.reason === 'clean-disjoint'
   const roles = tier === 'judge' && !ready ? ['reviewer', 'tech-lead'] : ['reviewer']
-  const reviewed = explicit ? last.reviewed === true : !carried && roles.every((role) => afterBuild.findLast((row) => row.event === 'verdict'
-    && row.status === 'reviewed' && (row.role ?? 'reviewer') === role)?.verdict === 'pass')
+  const reviewed = explicit ? last.reviewed === true : !carried && roles.every((role) => afterBuild.findLast((row) =>
+    (row.event === 'review-reused' || row.event === 'verdict' && row.status === 'reviewed') && (row.role ?? 'reviewer') === role)?.verdict === 'pass')
   return { expectedHead: head, onto, reviewed, buildId: build.id, tests: build.parsed.details.tests ?? [], builderSummary: build.parsed.details.summary }
 }
 
@@ -924,16 +935,12 @@ function publishedBodySeed(rows, last, publication, recordedTier, closeout = fal
   const samePr = (row) => row.event === 'pr' && row.actor !== 'operator' && row.handFinished !== true && row.pr?.url === publication.pr.url && row.pr.number === publication.pr.number
   const original = history.findLastIndex((row) => samePr(row) && row.rebased !== true)
   const stageStart = (row, stage) => row.event === 'stage-start' && row.stage === stage
-  const open = new Map(), notes = [], reviewQuality = new Map()
-  const remember = (role, findings, closed = []) => {
-    for (const finding of findings) {
-      if (finding?.severity !== 'should-fix' || (closeout && typeof finding.id !== 'string')) continue
-      const key = `${role}:${finding.id}`
-      open.delete(key)
-      open.set(key, { role, finding })
-    }
-    for (const entry of closed) if (typeof entry?.id === 'string') open.delete(`${role}:${entry.id}`)
-  }
+  const open = new Map(), consider = closeout ? null : new Map(), notes = [], reviewQuality = new Map(), closedDocs = new Set()
+  const findingState = { open, consider, closedDocs, order: 0 }
+  let outward
+  const remember = (role, findings, closed) => mergeReviewFindings(findingState, role, {
+    findings: closeout ? findings.filter((finding) => typeof finding?.id === 'string') : findings, closed,
+  }, { outward })
   let previousEnd = -1
   for (let at = Math.max(0, original); at < history.length; at++) {
     const pr = history[at]
@@ -970,6 +977,7 @@ function publishedBodySeed(rows, last, publication, recordedTier, closeout = fal
       : -1
     const through = !readingBody ? end : lastPush >= 0 ? at + 1 + lastPush : readyAt >= 0 ? readyAt : at + 1 + laterEdit
     const logical = new Map(), returnedNotes = []
+    const skipped = history.slice(start, through + 1).findLast((row) => row.event === 'stage-end' && row.stage === 'build' && typeof row.outcome?.skippedOpenFindings === 'string')?.outcome.skippedOpenFindings
     for (let i = start; i <= through; i++) {
       const row = history[i]
       if (row.event === 'stage-end' && ['review', 'second-review'].includes(row.stage)) {
@@ -987,7 +995,16 @@ function publishedBodySeed(rows, last, publication, recordedTier, closeout = fal
         remember(role, findings, Array.isArray(accepted?.closed) ? accepted.closed : [])
         // Older journals could accept reversed reuse ranges. Do not seed invalid items.
         if (!closeout && Array.isArray(accepted?.quality)) mergeQuality(reviewQuality, role, accepted.quality.filter(validQualityItem))
-      } else if (!closeout && (pr.rebased === true || i < at) && row.event === 'envelope' && row.role === 'builder' && !row.error && Array.isArray(row.defects) && row.defects.length === 0
+      } else if (!closeout && row.event === 'envelope' && row.outwardReview === true) {
+        const report = row.report
+        if (row.role !== 'reviewer' || row.counted !== false || !validOutwardReport(report)
+          || (report.items !== null && (row.id !== row.parsed?.id || row.error || row.turnError || !Array.isArray(row.defects) || row.defects.length
+            || validateEnvelope('reviewer', row.parsed, { outwardReview: true }).defects.length || !isDeepStrictEqual(report.items, row.parsed.details.items)))) {
+          throw new FinishRefusal('finish-rebase-evidence', 'the journal has an invalid outward-review report')
+        }
+        outward = report
+        closedDocs.clear()
+      } else if (!closeout && row.id !== skipped && (pr.rebased === true || i < at) && row.event === 'envelope' && row.role === 'builder' && !row.error && Array.isArray(row.defects) && row.defects.length === 0
         && row.id === row.parsed?.id && validateEnvelope('builder', row.parsed, { archived: true }).defects.length === 0) {
         const turn = /\.builder\.(\d+)$/.exec(row.id)?.[1], text = row.parsed.details.notes
         if (turn && text?.trim()) returnedNotes.push({ text, file: `task/builder-${turn}.json` })
@@ -1001,7 +1018,11 @@ function publishedBodySeed(rows, last, publication, recordedTier, closeout = fal
   }
   const quality = {}
   for (const { role, item } of reviewQuality.values()) (quality[role] ??= []).push(item)
-  return open.size || notes.length || reviewQuality.size ? { findings: [...open.values()], notes, ...(reviewQuality.size ? { quality } : {}) } : undefined
+  const ordered = (findings) => [...(findings?.values() ?? [])].sort((a, b) => a.order - b.order).map(({ role, finding }) => ({ role, finding }))
+  return open.size || consider?.size || notes.length || reviewQuality.size || outward ? {
+    findings: [...ordered(open), ...ordered(consider)], notes, ...(reviewQuality.size ? { quality } : {}),
+    ...(outward ? { outward, closedDocs: [...closedDocs] } : {}),
+  } : undefined
 }
 
 export function publishedOpenFindings(rows, recordedTier) {

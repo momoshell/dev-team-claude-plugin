@@ -126,7 +126,7 @@ test('a lead accept on a spent bound with nothing to accept is a bounce to that 
 // A seat "returns" by writing its envelope into a virtual file the loop then reads back.
 function fakes(options = {}) {
   const calls = [], rows = [], requests = [], tiers = [], seen = {}, returns = new Map(), writes = new Map()
-  let reviewTurns = 0, secondTurns = 0, reviewReads = 0, baseOid = 'c'.repeat(40)
+  let reviewTurns = 0, secondTurns = 0, reviewReads = 0, outwardHeadPending = false, baseOid = 'c'.repeat(40)
   let checkoutHead = 'a'.repeat(40), commitParent
   const discardArgs = []
   const spec = {
@@ -180,6 +180,13 @@ function fakes(options = {}) {
     captureCheckpoint: () => fakeCheckpoint,
     now: () => 0,
     runSeat: async (request) => {
+      if (request.outwardReview) {
+        (seen.outward ??= []).push(structuredClone(request))
+        outwardHeadPending = true
+        const value = { role: request.role, id: request.id, status: 'done', summary: 'fixture', details: { items: [] } }
+        returns.set(request.returnPath, JSON.stringify(value))
+        return
+      }
       calls.push(`seat:${request.role}`); requests.push(structuredClone(request))
       if (requests.length > 24) throw new Error('fixture turn safety bound')
       if (options.seatThrows === request.role) throw new Error('seat crashed')
@@ -215,6 +222,7 @@ function fakes(options = {}) {
       : input.args.includes('--no-ext-diff') ? Promise.resolve({ ...green(), stdout: 'lib.mjs\0' })
       : input.args.includes('diff') ? measured('published-paths', options.publishedPaths ?? { ...green(), stdout: 'lib.mjs\0' })(input)
       : input.args.includes('rev-parse') && input.args.at(-1) === `refs/remotes/origin/${spec.base}` ? measured('check-base', options.checkBase ?? { ...green(), stdout: `${baseOid}\n` })(input)
+      : input.args.includes('rev-parse') && outwardHeadPending ? (outwardHeadPending = false, { ...green(), stdout: `${checkoutHead}\n` })
       : input.args.includes('rev-parse') && ['seat:builder', 'base-paths'].includes(calls.at(-1)) ? measured('build-head', { ...green(), stdout: `${checkoutHead}\n` })(input)
       : input.args.includes('rev-parse') ? measured('post-rebase-head', { ...green(), stdout: options.cleanHead ?? `${checkoutHead}\n` })(input)
       : input.args.includes('status') && spec.shape === 'finish' && !calls.includes('rebase') ? measured('base-paths', { ...green(), stdout: ' M lib.mjs\0' })(input)
@@ -222,7 +230,7 @@ function fakes(options = {}) {
       : input.args.includes('status') && calls.at(-1) === 'fetch' && calls.lastIndexOf('commit') > calls.lastIndexOf('rebase') ? measured('publish-paths', options.publishPaths ?? green())(input)
       : input.args.includes('status') && calls.includes('commit') && calls.lastIndexOf('rebase') > calls.lastIndexOf('uncommit') ? measured('post-rebase-clean', () => ({ ...green(), stdout: options.cleanStatus ?? '' }))(input)
       : input.args.includes('status')
-      ? (['suite', 'seat:reviewer', 'seat:tech-lead'].includes(calls.at(-1))
+      ? (['suite', 'seat:reviewer', 'seat:tech-lead', 'checked-tree'].includes(calls.at(-1))
         ? measured('paths', options.pathsResult ?? (() => ({ ...green(), stdout: options.paths ?? 'M  lib.mjs\0' })))
         : measured('review-paths', options.reviewResult ?? (() => ({ ...green(), stdout: [options.reviewPaths].flat()[Math.min(reviewReads++, [options.reviewPaths].flat().length - 1)] ?? ' M lib.mjs\0' }))))(input)
       : input.args.includes('rm') ? measured('base-unstage', green())(input)
@@ -1141,7 +1149,7 @@ function sequenced(sequence, options = {}) {
 }
 test('a judge reuses each roles pass on an unchanged recheck tree (#2412)', async () => {
   const A = 'a'.repeat(40), C = 'c'.repeat(40)
-  const f = sequenced([green(), redRun(), green()], { spec: { tier: 'judge' },
+  const f = sequenced([green(), green(), redRun(), green()], { spec: { tier: 'judge' },
     rebase: answers({ ...MOVED, head: A }, { ...MOVED, onto: O }, { ...MOVED, head: C }),
     commit: answers({ status: 'green', reason: null, head: A }, { status: 'green', reason: null, head: C }),
     edit: (v) => {
@@ -1152,10 +1160,10 @@ test('a judge reuses each roles pass on an unchanged recheck tree (#2412)', asyn
   assert.deepEqual(await f.go(), { status: 'done', reason: null, pr: PR })
   assert.equal(count(f, 'reviewer'), 1)
   assert.equal(count(f, 'tech-lead'), 1)
-  assert.equal(builderTurns(f).length, 2)
-  assert.equal(f.calls.filter((c) => c === 'proof').length, 3)
-  assert.equal(f.inputs.length, 3)
-  assert.deepEqual(f.rows.filter((r) => r.event === 'review-reused').map(({ role, tree, verdict }) => ({ role, tree, verdict })), ['reviewer', 'tech-lead'].map((role) => ({ role, tree: 'e'.repeat(40), verdict: 'pass' })))
+  assert.equal(builderTurns(f).length, 3)
+  assert.equal(f.calls.filter((c) => c === 'proof').length, 4)
+  assert.equal(f.inputs.length, 4)
+  assert.deepEqual(f.rows.filter((r) => r.event === 'review-reused').map(({ role, tree, verdict }) => ({ role, tree, verdict })), ['reviewer', 'tech-lead', 'reviewer', 'tech-lead'].map((role) => ({ role, tree: 'e'.repeat(40), verdict: 'pass' })))
   assert.equal(f.rows.filter((r) => r.event === 'verdict' && r.status === 'reviewed').length, 2)
   assert.match(f.seen.publish.body, /## Open points\n- reviewer note \(lib.mjs:1\)\n- tech-lead note \(lib.mjs:1\)/)
 })
@@ -2446,7 +2454,7 @@ test('a green finish run writes a fused report and a finish-ready row with the m
   const run = split.deps.run
   split.deps.run = (input) => input.args.includes('--numstat') ? { ...green(), stdout: splitStat } : run(input)
   assert.equal((await split.go()).status, 'done')
-  const envelopes = split.rows.filter((row) => row.event === 'envelope' && row.role === 'reviewer')
+  const envelopes = split.rows.filter((row) => row.event === 'envelope' && row.role === 'reviewer' && !row.outwardReview)
     .sort((a, b) => Number(a.id.split('.').at(-1)) - Number(b.id.split('.').at(-1)))
   const assignments = envelopes.map((row) => row.reviewAssignment)
   const parts = [{ id: 'part-1', paths: ['cli/b.mjs'] }, { id: 'part-2', paths: ['lib/a.mjs'] }]
@@ -2890,7 +2898,7 @@ if (process.argv[2] === 'build') {
           writeFileSync(join(upstream, 'base.txt'), 'advanced\n'); repoGit(upstream, 'add', '.'); repoGit(upstream, 'commit', '-qm', 'advance'); repoGit(upstream, 'push', '-q', 'origin', 'main')
         }
       }
-      if (['reviewer', 'tech-lead'].includes(request.role)) {
+      if (!request.outwardReview && ['reviewer', 'tech-lead'].includes(request.role)) {
         if (postproof) firstReview ??= contents()
         else if (!skip || !reviews.includes(request.role)) checkTree()
         reviews.push(request.role)
@@ -3929,7 +3937,7 @@ test('the PR body states proof and suite honestly when no test is named, the lan
       }
       const turns = f.rows.filter((r) => r.event === 'seat-turn' && r.role === 'builder' && r.stage === 'ci-repair')
       assert.equal(turns.length, repair ? 1 : 0)
-      assert.equal(f.requests.filter(({ role }) => role === 'builder').length, repair ? 2 : 1)
+      assert.equal(f.requests.filter(({ role }) => role === 'builder').length, mode === 'ci-repair' ? 3 : repair ? 2 : 1)
       if (repair || wrongHead) {
         assert.deepEqual(gitArgs.filter(([verb]) => verb === 'push'), repair ? [['push', 'origin', `${successor}:refs/heads/lane`]] : [])
         assert.ok(!gitArgs.some(([verb]) => verb === 'rebase' || verb === 'fetch'))

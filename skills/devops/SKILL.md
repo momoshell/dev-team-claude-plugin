@@ -26,9 +26,11 @@ description: >-
   request line does not name the source, `## Verification` for measured checks,
   and `## Open points` for unresolved should-fix findings when present.
   Follow `prose-plain` for PR prose.
-- Crew lanes generate their own body. They add `## Quality` after `## Open points`
-  when both are present, or on its own when there are no open points. The section
-  carries distinct items from all review rounds and is omitted if there are none.
+- Crew lanes generate their own body. Build and judge lanes add `## Outward review`
+  with the items found, an empty list, or why the review was not measured. Crew
+  adds `## Quality` after `## Open points` when both are present, or on its own
+  when there are no open points. `## Quality` carries distinct items from all
+  review rounds and is omitted if there are none.
 - Push the lane branch: `git push -u origin <lane>`.
 - Write the body to a file and open with an absolute path:
   `gh pr create --head <lane> --title <title> --body-file <absolute-path>`.

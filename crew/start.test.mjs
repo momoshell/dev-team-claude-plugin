@@ -1036,8 +1036,10 @@ function leanFixture({ tier = 'build', answers = {}, acp, deps = {}, loopDeps = 
     if (role === 'builder' && own === 'escalate') details.question = 'What next?'
     return { role, id, status: own ?? 'done', summary: 'fixture', details }
   }
-  const fakeAcp = acp ?? (async (input) => {
+  const fakeAcp = async (input) => {
     requests.push(input)
+    const outward = input.prompt.startsWith('# Outward review\n')
+    if (acp && !outward) return acp(input)
     const id = /^Envelope id: (.+)$/m.exec(input.prompt)[1]
     const path = /^Return path: (.+)$/m.exec(input.prompt)[1]
     // The real seat swallows a failed append and never tells its caller.
@@ -1045,16 +1047,16 @@ function leanFixture({ tier = 'build', answers = {}, acp, deps = {}, loopDeps = 
     mkdirSync(spec.taskDir, { recursive: true })
     // the planner's artifacts exist in the task dir, as the loop requires of its two paths
     if (input.definition.role === 'planner') for (const name of ['plan.md', 'gate.mjs']) writeFileSync(join(spec.taskDir, name), '')
-    const value = envelope(input.definition.role, id)
+    const value = outward ? { role: 'reviewer', id, status: 'done', summary: 'fixture', details: { items: [] } } : envelope(input.definition.role, id)
     if (repairPlan && input.definition.role === 'planner' && !input.prompt.startsWith('Your envelope was refused.')) value.details.files_in_scope = [123]
     if (repairBuilder && input.definition.role === 'builder' && !input.prompt.startsWith('Your envelope was refused.')) delete value.details[tier === 'mechanical' && spec.shape !== 'finish' ? 'subject' : 'summary']
     writeFileSync(path, JSON.stringify(value))
     return { stopReason: 'end_turn', usage: null, refusal: null }
-  })
+  }
   const options = {
     runEndCommandDeps: { crewRoot: join(dir, 'personal') },
     log: (line) => logs.push(line),
-    runAcpSeat: (input) => { if (!acp) return fakeAcp(input); requests.push(input); return fakeAcp(input) },
+    runAcpSeat: fakeAcp,
     loopDeps: {
       journal: async () => {},
       proveTests: async () => ({ status: 'green', reason: null, rows: [{ file: 'lib.test.mjs', title: 'works', proven: true }] }),
@@ -1398,7 +1400,7 @@ test('a moved-head recheck prompt scopes the reviewer and the tech-lead to what 
   f.options.loopDeps.run = async (input) => input.args.includes('write-tree') ? { ...GREEN, stdout: `${String(heads.length).repeat(40)}\n` }
     : input.args.includes('--no-ext-diff') ? { ...GREEN, stdout: 'src/a.mjs\0' } : run(input)
   await f.go()
-  const reviewers = f.requests.filter((r) => r.definition.role === 'reviewer').map((r) => r.prompt)
+  const reviewers = f.requests.filter((r) => r.definition.role === 'reviewer' && !r.prompt.startsWith('# Outward review\n')).map((r) => r.prompt)
   const leads = f.requests.filter((r) => r.definition.role === 'tech-lead').map((r) => r.prompt)
   assert.equal(reviewers.length, 2)
   assert.equal(leads.length, 2)

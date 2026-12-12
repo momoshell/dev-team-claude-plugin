@@ -22,6 +22,15 @@ function journalLines(rows = []) {
     else if (event === 'finish-ready') detail = parts(row.status, row.head) || 'finish details not recorded'
     else if (event === 'finish-decision') detail = parts(row.choice) || 'choice not recorded'
     else if (event === 'memory-empty') detail = parts(row.role, row.reason) || 'memory reason not recorded'
+    else if (event === 'lane-overlap-decision') detail = parts(row.choice, Array.isArray(row.mergeOrder) && row.mergeOrder.length ? `merge order: ${row.mergeOrder.join(' → ')}` : row.choice === 'accept' ? 'merge order not recorded' : null) || 'overlap decision not recorded'
+    else if (event === 'pre-check-base-move') detail = parts(row.from && `from ${row.from}`, row.onto && `onto ${row.onto}`, row.review && `review: ${row.review}`, typeof row.counted === 'boolean' ? (row.counted ? 'counted' : 'not counted') : null) || 'base move details not recorded'
+    else if (event === 'recheck-scope') detail = parts(row.scope && `scope: ${row.scope}`, row.review && `review: ${row.review}`, row.suite && `suite: ${row.suite}`, row.reason) || 'recheck scope not recorded'
+    else if (event === 'review-reused') detail = parts(row.role, row.tree && `tree: ${row.tree}`, row.verdict) || 'reused review details not recorded'
+    else if (event === 'lead-rulings') detail = Array.isArray(row.rulings) && !row.rulings.length ? 'rulings cleared' : parts(...(Array.isArray(row.rulings) ? row.rulings.map((ruling) => parts(ruling?.id, ruling?.summary)) : [])) || 'lead rulings not recorded'
+    else if (event === 'worktree-setup') detail = parts(row.command, row.status, row.reason) || 'worktree setup details not recorded'
+    else if (event === 'loop-result') detail = parts(row.status, row.reason) || 'loop result not recorded'
+    else if (event === 'run-end-command') detail = parts(row.ending, row.status, row.reason, Number.isFinite(row.code) ? `exit ${row.code}` : null, row.signal, typeof row.timedOut === 'boolean' ? (row.timedOut ? 'timed out' : 'did not time out') : null) || 'run-end command outcome not recorded'
+    else if (event === 'finish-uncommit') detail = parts(row.head && `head: ${row.head}`, row.onto && `onto ${row.onto}`, row.committed && `committed: ${row.committed}`) || 'uncommit details not recorded'
     else if (row.event === 'check' && row.check === 'base-ci') detail = `base-ci: ${parts(row.state ?? 'Outcome not recorded', row.reason)}`
     else if (row.event === 'check') detail = `${row.check ?? 'check'}: ${leanCheckStatus(row).label}`
     else if (row.event === 'stage-end') {
@@ -166,7 +175,16 @@ export function leanCheckStatus(check = {}) {
   if(result?.accepted===true){const state=leanStageStatus(result.result?.status);return {label:`Baseline accepted · ${state.label.toLowerCase()}`,tone:state.tone==='fail'?'attention':state.tone}}
   if(result?.accepted===false)return {label:'Baseline rejected',tone:'fail'}
   if (result?.status === 'green' && ['rerun', 'base-comparison'].includes(check.action)) return { label: 'Completed', tone: 'quiet' }
-  if(result?.status)return leanStageStatus(result.status)
-  if(Number.isFinite(result?.code))return {label:`Exit code ${result.code} recorded`,tone:result.code===0?'quiet':'fail'}
-  return {label:'Outcome not recorded',tone:'quiet'}
+  const state = result?.status ? leanStageStatus(result.status)
+    : Number.isFinite(result?.code) ? { label: `Exit code ${result.code} recorded`, tone: result.code === 0 ? 'quiet' : 'fail' }
+      : { label: 'Outcome not recorded', tone: 'quiet' }
+  const hasBudget = Number.isSafeInteger(check.timeoutMs) && check.timeoutMs > 0
+  const timedOut = result?.status === 'unmeasured'
+    && ((check.check === 'proof' && result.reason === 'proof-timeout') || (check.check === 'fast-check' && result.reason === 'timeout'))
+  if (timedOut) state.label += ` · timed out${check.check === 'proof' && hasBudget ? ` (${check.timeoutMs} ms budget)` : ''}`
+  if (check.check === 'proof' && Number.isSafeInteger(check.retryOfTimeoutMs) && check.retryOfTimeoutMs > 0) {
+    state.label += ` · retry after ${check.retryOfTimeoutMs} ms budget · ${hasBudget ? `new budget ${check.timeoutMs} ms` : 'new budget not recorded'}`
+  }
+  if (check.check === 'fast-check' && check.retry === true) state.label += ' · retry'
+  return state
 }

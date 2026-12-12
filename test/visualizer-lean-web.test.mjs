@@ -37,13 +37,34 @@ test("journal lines detail every loop event, show a verdict's observation and na
     { event: 'memory-empty', role: 'builder', reason: 'empty' }, { event: 'verdict', status: 'stopped', observation: { question: 'Ship it?' } },
     { at: 1, advisor_consult: {}, role: 'builder' }, { event: 'stage-start' }, { event: 'run-start' },
   ]
-  const lines = leanView({}, { rows }).lines
+  const decisions = [
+    ['lane-overlap-decision', { choice: 'accept', mergeOrder: ['lane:peer', 'pr:42', 'lane:current'] }, 'accept · merge order: lane:peer → pr:42 → lane:current', 'overlap decision not recorded'],
+    ['pre-check-base-move', { from: 'abc', onto: 'def', review: 'none', counted: false }, 'from abc · onto def · review: none · not counted', 'base move details not recorded'],
+    ['recheck-scope', { scope: 'unmeasured', review: 'full', reason: 'diff-unmeasured' }, 'scope: unmeasured · review: full · diff-unmeasured', 'recheck scope not recorded'],
+    ['review-reused', { role: 'reviewer', tree: 'abc', verdict: 'pass' }, 'reviewer · tree: abc · pass', 'reused review details not recorded'],
+    ['lead-rulings', { rulings: [{ id: 'lead-bounce', summary: 'Keep the test' }] }, 'lead-bounce · Keep the test', 'lead rulings not recorded'],
+    ['worktree-setup', { command: 'npm ci', status: 'red', reason: 'exit-nonzero' }, 'npm ci · red · exit-nonzero', 'worktree setup details not recorded'],
+    ['loop-result', { status: 'stopped', reason: 'round-bound' }, 'stopped · round-bound', 'loop result not recorded'],
+    ['run-end-command', { ending: 'stopped', status: 'unmeasured', reason: 'timeout', timedOut: true }, 'stopped · unmeasured · timeout · timed out', 'run-end command outcome not recorded'],
+    ['finish-uncommit', { head: 'abc', onto: 'def', committed: '123' }, 'head: abc · onto def · committed: 123', 'uncommit details not recorded'],
+  ]
+  const extra = [
+    [{ event: 'lane-overlap-decision', choice: 'chain' }, 'chain'],
+    [{ event: 'lane-overlap-decision', choice: 'accept' }, 'accept · merge order not recorded'],
+    [{ event: 'recheck-scope', scope: 'measured', review: 'scoped', suite: 'skipped', reason: 'lockfile-only' }, 'scope: measured · review: scoped · suite: skipped · lockfile-only'],
+    [{ event: 'lead-rulings', rulings: [] }, 'rulings cleared'],
+    [{ event: 'run-end-command', ending: 'pr', status: 'green', code: 0, timedOut: false }, 'pr · green · exit 0 · did not time out'],
+    [{ event: 'finish-uncommit', head: 'abc', onto: 'abc^' }, 'head: abc · onto abc^'],
+  ]
+  const cases = [...decisions.flatMap(([event, evidence, expected, missing]) => [[{ event, ...evidence }, expected], [{ event }, missing]]), ...extra]
+  const lines = leanView({}, { rows: [...rows, ...cases.map(([row]) => row)] }).lines
   assert.ok(lines.slice(0, 14).every((line) => line.detail))
   for (const detail of [/model/, /2s/, /3 tool calls/, /end_turn/, /done/, /42 tokens/]) assert.match(lines[2].detail, detail)
   assert.match(lines[3].detail, /not-reported/)
   assert.match(lines[0].detail, /missing gap/); assert.match(lines[1].detail, /seat failed/); assert.match(lines[12].detail, /Ship it\?/)
   assert.equal(lines[13].event, 'advisor_consult'); assert.match(lines[13].detail, /builder/)
   assert.equal(lines[14].detail, ''); assert.equal(lines[15].detail, '')
+  assert.deepEqual(lines.slice(rows.length).map(({ event, detail }) => [event, detail]), cases.map(([row, detail]) => [row.event, detail]))
 })
 
 test('lean view lists journal rows in recorded order without timestamps', () => {

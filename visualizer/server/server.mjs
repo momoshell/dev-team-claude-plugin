@@ -63,13 +63,11 @@ const CLI_FLAGS = Object.freeze({
 // the flag door since #443, on the door a human actually types into (h5 F6).
 export const ROUTE_PARAMS = Object.freeze({
   '/api/sessions': ['mode', 'status', 'since', 'until'],
-  '/api/events': ['adw_id', 'after', 'limit', 'type', 'role', 'phase_id'],
   '/api/journal': ['repo_slug', 'task_slug', 'adw_id'],
   '/api/seat-sessions': ['repo_slug', 'task_slug', 'adw_id', 'role'],
   '/api/plugin-write-mode': [],
   '/api/agent-library': [],
   '/api/agent-library/save': [],
-  '/api/harness-settings': [],
   '/api/skill-library': [],
   '/api/skill-library/save': [],
   '/api/skill-rules': [],
@@ -160,16 +158,6 @@ export function writeGuard(req) {
   const origin = req.headers.origin
   if (origin != null && origin !== '' && !sameOrigin(origin, req.headers.host)) return { status: 403, error: 'cross-origin request refused' }
   return null
-}
-
-function integer(value, fallback) {
-  if (value == null || value === '') return fallback
-  if (!/^\d+$/.test(value)) return null
-  const number = Number(value)
-  // Number('999…') is a non-integral double: sqlite refuses to bind it to LIMIT
-  // (raw driver text reached the client as a 500) and accepts it for `id > ?`,
-  // so the route handed back a cursor it would refuse next request (h5 F10).
-  return Number.isSafeInteger(number) ? number : null
 }
 
 // The 400 has always said ISO-8601 is the contract; Date.parse never enforced
@@ -339,7 +327,7 @@ function journalStream(crewRoot, archiveRoot, watchPath = watch) {
   const root = resolve(crewRoot)
   const roots = [root, resolve(archiveRoot ?? join(dirname(root), '.crew-journal-archive'))]
   const clients = new Set(), watchers = new Map(), pending = new Set()
-  let previous = new Map(), batch, scanLive = false, keepAlive
+  let previous = new Map(), batch, scanLive = false, keepAlive, catchUp
   function send(frame) {
     for (const res of clients) {
       if (res.writableNeedDrain) res.destroy()
@@ -388,15 +376,21 @@ function journalStream(crewRoot, archiveRoot, watchPath = watch) {
         const watcher = watchPath(path, { recursive }, (_, name) => {
           if (watchers.get(index) === watcher) notify(name)
         })
-        watcher.on('error', () => {
+        watcher.on('error', (error) => {
           if (watchers.get(index) !== watcher) return
           watchers.delete(index)
           watcher.close()
+          process.stderr.write(`visualizer: journal watch error at ${JSON.stringify(path)}: ${error?.code ?? error?.message}\n`)
+          if (clients.size) watchRoot(configuredRoot, index)
         })
         watchers.get(index)?.close()
         watchers.set(index, watcher)
         return true
-      } catch { return false } // The page still polls if a watch cannot be installed.
+      } catch (error) {
+        // The page still polls if neither watch can be installed.
+        process.stderr.write(`visualizer: cannot install ${recursive ? 'recursive ' : ''}journal watch at ${JSON.stringify(path)}: ${error?.code ?? error?.message}\n`)
+        return false
+      }
     }
     function promote() {
       let base
@@ -404,14 +398,13 @@ function journalStream(crewRoot, archiveRoot, watchPath = watch) {
         base = realpathSync(configuredRoot)
         if (!statSync(base).isDirectory()) return false
       } catch { return false }
-      install(base, true, (name) => {
+      return install(base, true, (name) => {
         if (name == null) { scanLive = true; changed(); return }
         const [outer, inner, task, file, extra] = name.split(sep)
         if (extra !== undefined || task !== 'task' || file !== 'journal.jsonl') return
         const lane = laneOf(outer, index === 1)
         if (LANE.test(lane) && laneName(inner, lane)) { pending.add(lane); changed() }
       })
-      return true
     }
     if (promote()) return
     // Watch for root creation (e.g. the first closeout) without walking the parent.
@@ -424,6 +417,7 @@ function journalStream(crewRoot, archiveRoot, watchPath = watch) {
   }
   function stop() {
     clearTimeout(batch); batch = undefined
+    clearTimeout(catchUp)
     clearInterval(keepAlive)
     for (const watcher of watchers.values()) watcher.close()
     watchers.clear(); previous.clear(); pending.clear(); scanLive = false
@@ -433,6 +427,8 @@ function journalStream(crewRoot, archiveRoot, watchPath = watch) {
       if (!clients.size) {
         roots.forEach(watchRoot)
         previous = liveSnapshot()
+        // The OS watch can miss a write just after subscription.
+        catchUp = setTimeout(() => { scanLive = true; changed() }, 1000)
         keepAlive = setInterval(() => send(': keep-alive\n\n'), 25_000)
       }
       clients.add(res)
@@ -508,32 +504,6 @@ export function startServer(options = {}) {
         const sources = { lean: { ...leanSource, runs: leanSource.readable ? runs.length : null } }
         return json(res, 200, { schema, runs, sources, degraded: !leanSource.readable })
       }
-      if (url.pathname === '/api/events') {
-        if (method !== 'GET') return json(res, 405, { schema, error: 'method not allowed' }, { allow: 'GET' })
-        const after = integer(url.searchParams.get('after'), 0), limit = integer(url.searchParams.get('limit'), 200)
-        const phase_id = url.searchParams.has('phase_id') ? integer(url.searchParams.get('phase_id'), null) : undefined
-        if (after === null || limit === null || limit < 1 || phase_id === null) return json(res, 400, { schema, error: 'after, limit and phase_id must be integers' })
-        const filters = {}
-        for (const key of ['type', 'role']) if (url.searchParams.get(key)) filters[key] = url.searchParams.get(key)
-        if (phase_id !== undefined) filters.phase_id = phase_id
-        const adwId = url.searchParams.get('adw_id') || ''
-        if (adwId.startsWith('lean:')) {
-          if (phase_id !== undefined) return json(res, 400, { schema, error: 'phase_id is not supported for lean lanes: lean journal rows carry no phase_id' })
-          // Lean lanes are journals on disk: answer from the journal.
-          const found = lean.resolveLane(adwId.slice('lean:'.length))
-          if (!found) return json(res, 200, { schema, events: [], cursor: after, degraded: false, absent: `no lean lane ${adwId.slice('lean:'.length)}` })
-          const read = lean.readJournalRows(found)
-          if (read.error) return json(res, 200, { schema, events: [], cursor: after, degraded: true, absent: read.error })
-          const matching = read.rows.filter((row) => (!filters.type || row.event === filters.type) && (!filters.role || row.role === filters.role)).map((row) => {
-            const timestamp = Number.isFinite(row.at) && !Number.isNaN(new Date(row.at).getTime()) ? new Date(row.at).toISOString() : null
-            return { ...row, cursor: row.index + 1, adw_id: adwId, type: row.event ?? null, timestamp, timestamp_reason: timestamp ? null : 'lean journal row carries no timestamp' }
-          })
-          const events = matching.filter((event) => event.cursor > after).slice(0, limit)
-          return json(res, 200, { schema, events, cursor: events.length ? events.at(-1).cursor : after, degraded: false, absent: null })
-        }
-        // The ledger event source is gone: a non-lean lane answers null-with-reason, never a measured zero.
-        return json(res, 200, { schema, events: [], cursor: after, degraded: true, absent: 'ledger event source removed: only lean lanes (adw_id lean:<id>) have events' })
-      }
       if (url.pathname === '/api/journal') {
         if (method !== 'GET') return json(res, 405, { schema, error: 'method not allowed' }, { allow: 'GET' })
         const journalRepo = url.searchParams.get('repo_slug'), journalTask = url.searchParams.get('task_slug')
@@ -577,20 +547,6 @@ export function startServer(options = {}) {
       if (url.pathname === '/api/agent-library') {
         if (method !== 'GET') return json(res,405,{schema,error:'method not allowed'},{allow:'GET'})
         return json(res,200,{schema,...agentLibrary.read()})
-      }
-      if (url.pathname === '/api/harness-settings') {
-        if(method!=='POST') return json(res,405,{schema,error:'method not allowed'},{allow:'POST'})
-        const refusal=writeGuard(req)
-        if(refusal) return json(res,refusal.status,{schema,error:refusal.error})
-        if(!writeMode.writable) return json(res,409,pluginWriteRefusal)
-        if(!pluginWriteTargetMode({target:config.codingAgentsPath ?? join(PROJECT_ROOT,'visualizer/coding-agents.json'),home:config.home ?? homedir()}).writable) return json(res,409,pluginWriteRefusal)
-        let input
-        try { input=await body(req) } catch(err) { return json(res,400,{schema,error:err.message}) }
-        if(!input || typeof input!=='object' || Array.isArray(input)) return json(res,400,{schema,error:'request body must be an object'})
-        const unknown=Object.keys(input).find(key=>!['name','default_transport','expected_revision'].includes(key))
-        if(unknown) return json(res,400,{schema,error:`unknown field ${unknown}`})
-        const {status,...result}=agentLibrary.saveHarness(input)
-        return json(res,status || 200,{schema,...result})
       }
       if (url.pathname === '/api/agent-library/save') {
         if (method !== 'POST') return json(res,405,{schema,error:'method not allowed'},{allow:'POST'})
@@ -660,7 +616,7 @@ export function startServer(options = {}) {
   return { server }
 }
 
-const SERVER_WRITES = ['project agent definition files when Save agent is explicitly requested', 'harness execution preferences when Save harness settings is explicitly requested', 'skill definitions and selection rules when explicitly saved']
+const SERVER_WRITES = ['project agent definition files when Save agent is explicitly requested', 'skill definitions and selection rules when explicitly saved']
 
 // For the dist fence above: a path that cannot be realpathed is compared as written.
 function realpathOr(path) {

@@ -13,7 +13,6 @@ export const proposeAgentEdit = (role, field, value, tier = null) => request('/a
 export const getAgentLibrary = () => request('/api/agent-library')
 export const saveAgentFile = (input) => request('/api/agent-library/save', { method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify(input) })
 
-export const saveHarnessSettings = input => request('/api/harness-settings', {method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(input)})
 
 export const getSkillLibrary = () => request('/api/skill-library')
 export const saveSkillFile = input => request('/api/skill-library/save', {method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(input)})

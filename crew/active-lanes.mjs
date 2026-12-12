@@ -4,7 +4,7 @@ import { createServer } from 'node:net'
 import { isAbsolute, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { checkpointGitEnv } from './checkpoint.mjs'
-import { LANE, within } from './lane-core.mjs'
+import { LANE, isObject, within } from './lane-core.mjs'
 import { baseCiCheck } from './lean-journal-order.mjs'
 import { createLeanSource, journalState } from './lean-source.mjs'
 import { deadRun, parsePidRecord, probeAlive } from './run-pid.mjs'
@@ -66,7 +66,8 @@ function countActive({ crewRoot, commonDir, exclude }, d) {
     const { last, status, running } = journalState(rows)
     const prelaunch = rows.every((row) => row.event === 'start-locator' || row.event === 'worktree-setup' || row.event === 'closeout-checkpoint' || baseCiCheck(row))
     const returning = status === 'returned' || (last?.event === 'finish-decision' && last.choice === 'return')
-    if (!prelaunch && !returning && !running && status !== 'stopped' && status !== 'ready-for-operator') continue
+    const published = status === 'done' && rows.some((row) => row.event === 'pr' && isObject(row.pr))
+    if (!prelaunch && !returning && !running && !published && status !== 'stopped' && status !== 'ready-for-operator') continue
     const locator = rows[0]?.event === 'start-locator' ? rows[0] : null
     if (!lane.spec) {
       if (locator?.lane !== lane.lane || locator.line_number !== 1 || locator.commonDir !== commonDir) continue
@@ -104,6 +105,13 @@ function countActive({ crewRoot, commonDir, exclude }, d) {
     } else if (returning || running) {
       const stage = rows.findLast((row) => row.event !== 'ci-progress' && typeof row.stage === 'string' && row.stage.trim())?.stage
       if ((returning || stage !== 'ci') && !deadRun({ rows, taskDir, readFileSync: read, alive })) count++
+    } else if (published) {
+      // Closeout can claim the same row; only a rebase launch reserves a slot here.
+      try {
+        const text = read(join(taskDir, `finish-${rows.lastIndexOf(last)}.claim`), 'utf8')
+        const record = parsePidRecord(text)
+        if (text === 'launch pending\n' || (record?.rebase && alive(record.pid, record.startedAt) !== false)) count++
+      } catch { /* no readable publication claim */ }
     } else {
       // If the parent could not append the decision, the new run can still own the stop claim.
       const boundary = rows.findLastIndex((row) => row.event === 'finish-ready' || (row.event === 'verdict' && row.status === 'stopped'))

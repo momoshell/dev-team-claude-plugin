@@ -3,9 +3,8 @@ import { join } from 'node:path'
 import { journalTime } from './lane-core.mjs'
 import { deadRun, parsePidRecord, pidRecord, selfStartedAt } from './run-pid.mjs'
 
-// Claim the stop's journal index, including a prospective stop that has not been written yet.
-export function claimStopFile(d, taskDir, at, running, unreadable) {
-  const claim = join(taskDir, `finish-${at}.claim`)
+export function claimPidFile(d, taskDir, stem, running, unreadable, canReclaim = () => true) {
+  const claim = join(taskDir, `${stem}.claim`)
   const self = pidRecord(process.pid, selfStartedAt())
   try { d.writeFileSync(claim, self, { flag: 'wx' }) } catch (error) {
     if (error?.code !== 'EEXIST') throw unreadable(error)
@@ -15,15 +14,20 @@ export function claimStopFile(d, taskDir, at, running, unreadable) {
       record = parsePidRecord(text)
       if (!record || text === self || d.alive(record.pid, record.startedAt) !== false) throw running(claim)
     } catch { throw running(claim) }
-    const lock = join(taskDir, `finish-${at}.reclaim`)
+    const lock = join(taskDir, `${stem}.reclaim`)
     try { d.writeFileSync(lock, self, { flag: 'wx' }) } catch { throw running(claim) }
     try {
-      if (d.readFileSync(claim, 'utf8') !== text || d.alive(record.pid, record.startedAt) !== false) throw running(claim)
+      if (d.readFileSync(claim, 'utf8') !== text || d.alive(record.pid, record.startedAt) !== false || !canReclaim()) throw running(claim)
       d.rmSync(claim)
       d.writeFileSync(claim, self, { flag: 'wx' })
     } catch { throw running(claim) } finally { d.rmSync(lock, { force: true }) }
   }
   return claim
+}
+
+// Claim the stop's journal index, including a prospective stop that has not been written yet.
+export function claimStopFile(d, taskDir, at, running, unreadable) {
+  return claimPidFile(d, taskDir, `finish-${at}`, running, unreadable)
 }
 
 export function recordDeadRun({ lane, taskDir, journal, text, rows }, d, { changed, unreadable }) {

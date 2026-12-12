@@ -14,7 +14,7 @@ import { fileURLToPath } from 'node:url'
 import { HEX_OID, LANE, isObject, journalTime, within } from './lane-core.mjs'
 import { checkpointRef } from './checkpoint.mjs'
 import { deriveMembers } from './protocols.mjs'
-import { createLeanSource, FAST_CHECK_TIMEOUT_WARNING, fastCheckTimedOut, journalState } from './lean-source.mjs'
+import { chainGuidance, createLeanSource, FAST_CHECK_TIMEOUT_WARNING, fastCheckTimedOut, journalState } from './lean-source.mjs'
 import { deadRun } from './run-pid.mjs'
 
 const ROLE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$/
@@ -235,7 +235,9 @@ export function showLane({ lane, role, json = false, deps = {} }) {
     let heading = died ? 'Stop reason: run-died\n\n' : ''
     if (!died && stop) {
       heading = `Stop reason: ${reason || 'unknown'}\n`
-      if (reason === 'seat-escalated' || reason === 'lead-escalated') {
+      const chain = chainGuidance(rows, current)
+      if (chain !== null) heading += `${chain}\n`
+      else if (reason === 'seat-escalated' || reason === 'lead-escalated') {
         const missing = 'not recorded'
         heading += `Seat: ${stop.seat ?? missing}\nDecision: ${stop.decision ?? missing}\nSummary: ${stop.summary ?? missing}\nQuestion:\n${stop.question ?? missing}\n`
       } else if (reason === 'lane-overlap' && stop.question !== null) {

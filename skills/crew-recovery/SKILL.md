@@ -16,8 +16,11 @@ Read first, decide second, remove last.
 - `crew lanes [--all] [--json]` lists lanes with status, latest stage, stop
   reason and PR, read from each lane journal (`crew/lanes.mjs`). `--json` also
   carries `stop_summary` and `stop_question` from the latest stop, null while the
-  lane runs, after it is done, or when the stop recorded neither. A run its
-  recorded pid proves dead lists as `stopped` with reason `run-died` (`deadRun`
+  lane runs, after it is done, or when the stop recorded neither. When Chain
+  was recorded for the current overlap stop, `crew lanes`, `crew show` and
+  bare `crew finish` show when it was recorded and tell you to return with
+  ordinary guidance after the holders merge, instead of repeating the question.
+  A run its recorded pid proves dead lists as `stopped` with reason `run-died` (`deadRun`
   in `crew/run-pid.mjs`). It never reports a process as alive. `crew lanes`
   signals no process; `crew closeout`, and `crew finish --return` or
   `--abandon` of a dead run, stop proven seat groups.
@@ -162,7 +165,8 @@ below, not a journal edit or an assumed automatic restart.
 
 ## Finish it
 
-`crew finish <lane>` reports the current stop, readiness or publication.
+`crew finish <lane>` reports the current stop, readiness or publication. If
+that stop records a checkpoint result, it includes the SHA or failure reason.
 If `finish`, `record-pr` or `closeout` finds a proven dead run with no ending
 row, it first records a `run-died` stop. `crew show` and `crew steps` label
 when it was found and the unattributed time since the last journal row.
@@ -176,7 +180,9 @@ crew-finished lane must match the journal's published head; a lane closed with
 that head. The conflict builder gets the original brief and any accepted plan.
 The loop runs fast checks and runs the suite locally or waits for required PR
 checks, according to the lane's gate. For a hand-finished lane it skips proof
-and review, leaves the PR body alone, and stops if CI fails.
+and review, leaves the PR body alone, and stops if CI fails. If that lane's
+accepted plan is invalid or inaccessible, `--rebase` warns that the conflict
+builder gets the brief only.
 
 `crew finish <lane> --return <file>` resumes a pre-build planning stop or starts
 a finish pass on a finishable post-build stop, including an escalation or a
@@ -261,10 +267,18 @@ When that run is ready, decide once:
   stopped lane, once per stop. If the lane has a recorded PR, fix the branch by
   hand or close the PR before discarding the lane.
 
-It refuses, writing nothing, for a cause in `FINISH_REASONS` in
-`crew/finish.mjs`; read the refusal, it names the cause. A committed, unpublished
-build at HEAD on the lane branch is uncommitted before launch when its remote
-branch is absent. A provably dead open run is a new stop.
+Both `--return` and `--rebase` use the owning project's `maxActiveLanes` if set,
+without counting the target lane. Return checks the lane state first. Recording
+Chain needs no admission. On `max-active-lanes`, retry when a slot frees; on
+`lane-admission-busy`, retry after the other admission finishes.
+
+Read the refusal; it names the cause (`FINISH_REASONS` in `crew/finish.mjs`).
+For a blocked decision claim, it names the file. Crew retries the claim only
+when it can prove the owner dead. If the launcher dies during spawn and leaves
+no child PID proof, the launch stays unproven and needs manual recovery.
+A committed, unpublished build at HEAD on the lane branch is uncommitted
+before launch when its remote branch is absent. A provably dead open run is a
+new stop.
 
 ## Close it out
 

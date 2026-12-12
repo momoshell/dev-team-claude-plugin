@@ -84,14 +84,18 @@ the fetch fails; it does not probe seats. The probe is implemented in
    gate and CI timeout for the lane, including resumes and finish passes.
    Optionally set `maxActiveLanes` to a positive safe integer in the project's
    main worktree (or the starting checkout if Git registers no main worktree).
-   `crew start` and `crew finish --return` read the current limit and refuse
-   with `max-active-lanes` without writing when all slots are taken. They count
-   live runs sharing the same Git common directory, excluding lanes in `ci`,
-   stopped, done, archived, or otherwise inactive. A start reserves a slot in
-   its journal before fetching and holds it while the starter is live, until
-   the run takes over. A returning lane does not count itself. A missing
-   journal does not count; another read error blocks admission and names the
-   affected lane. Both commands wait up to 30 seconds for the admission lock, not for a free slot. On Linux,
+   `crew start`, `crew finish --return` and `crew finish --rebase` read the
+   current limit and refuse with `max-active-lanes` without writing when all
+   slots are taken. Retry when a slot frees. They count live runs sharing the
+   same Git common directory, excluding archived lanes, CI waits and inactive
+   lanes. Start reserves a slot in its journal before fetching and holds it
+   while the starter is live, until the run takes over. Rebase reserves a slot
+   before the child journals activity. Return and rebase do not count the target
+   lane. Return checks lane state first; recording Chain needs no admission.
+   A missing journal does not count; another read error blocks admission and
+   names the affected lane. The commands wait up to 30 seconds for the admission
+   lock, not a free slot. On `lane-admission-busy`, retry after the other
+   admission finishes. On Linux,
    the lock uses an abstract socket and does not serialize processes in
    different network namespaces that share the repository and crew root.
    Omit the setting for no cap or admission lock.

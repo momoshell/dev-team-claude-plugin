@@ -1,11 +1,12 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { appendFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 import { projectHash } from './onboard.mjs'
+import { admitLane } from './active-lanes.mjs'
 import { git as repoGit, gitResult, scratchDir, treeDigest } from '../test/helpers.mjs'
 import { decideFinish, FinishRefusal, finishLane, main as finishMain } from './finish.mjs'
 import { recordPr } from './record-pr.mjs'
@@ -630,7 +631,7 @@ test('a builder insufficient on build and judge goes to the lead with its envelo
         writeFileSync(join(taskDir, 'journal.jsonl'), f.rows.map((row) => JSON.stringify(row)).join('\n') + '\n')
         const logs = []
         assert.equal(await finishMain(['lane'], { crewRoot: root, platform: 'linux', log: (line) => logs.push(line) }), 0)
-        assert.deepEqual(logs, ['crew finish: lane=lane stop=cleanup-unproven', `Summary: ${lead.summary}`, `Question:\n${question}`])
+        assert.deepEqual(logs, ['crew finish: lane=lane stop=cleanup-unproven checkpoint=failed (virtual worktree)', `Summary: ${lead.summary}`, `Question:\n${question}`])
       }
     } else {
       assert.equal(result.status, 'done')
@@ -1863,13 +1864,14 @@ test('a published rebase replaces only the journal-leased PR head', { timeout: 1
   for (const diagnosis of ['pending', 'flaky', 'repeated', 'same', 'different', 'unavailable', 'dirty']) {
     await committedReadyReturn(true, { republish: 'hand-ci', diagnosis })
   }
-  await committedReadyReturn(true, { republish: 'hand-lane' })
+  await committedReadyReturn(true, { republish: 'hand-lane', capped: true, mock: t.mock })
+  for (const unavailable of ['invalid', 'missing', 'outside']) await committedReadyReturn(true, { republish: 'hand-lane', unavailable })
   await committedReadyReturn(true, { republish: 'hand-ci', refusals: ['mismatch', 'dirty', 'mergeable', 'closed', 'merged', 'unknown'], mock: t.mock })
   // unknown: GitHub recomputes mergeability after admission; the detached run must not re-require CONFLICTING.
-  for (const republish of ['clean', 'matched', 'stale', 'unknown']) await committedReadyReturn(republish !== 'clean', { republish })
+  for (const republish of ['clean', 'matched', 'stale', 'unknown']) await committedReadyReturn(republish !== 'clean', { republish, capped: republish === 'matched', mock: t.mock })
 })
 
-async function committedReadyReturn(conflict, { stop = false, commitDuringBuild = false, republish, refusals, mock, diagnosis = 'pending' } = {}) {
+async function committedReadyReturn(conflict, { stop = false, commitDuringBuild = false, republish, refusals, mock, diagnosis = 'pending', capped, unavailable } = {}) {
   const hand = republish?.startsWith('hand-'), ci = republish === 'hand-ci'
   const dirtyPaths = diagnosis === 'dirty' ? Array.from({ length: DIRTY_PATHS_MAX + 3 }, (_, i) => `gone-${String(i).padStart(2, '0')}`) : []
   const flake = ['flaky', 'repeated'].includes(diagnosis), signature = 'test environment offline'
@@ -1922,7 +1924,12 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
     { event: 'commit', stage: 'commit', head },
     { event: 'finish-ready', status: 'ready-for-operator', head, subject: planner.details.subject, body: 'measured', reviewRounds: 1 },
   ]
-  if (!ci) {
+  if (unavailable === 'invalid') planner.details.plan_path = null
+  if (unavailable === 'outside') {
+    planner.details.plan_path = join(root, 'outside.md')
+    writeFileSync(planner.details.plan_path, 'Not in the task directory.\n')
+  }
+  if (!ci && unavailable !== 'missing') {
     writeFileSync(planPath, 'Return the committed build.\n')
     writeFileSync(join(taskDir, 'planner-1.json'), JSON.stringify(planner))
   }
@@ -2019,10 +2026,11 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
   writeFileSync(guidance, 'Add the return edit and keep the original build.')
   assert.equal(g('status', '--porcelain'), '')
   let spawned = 0
-  const launchDeps = { platform: 'linux', spawnDetached: () => { spawned++; return 4242 }, log: () => {} }
+  const logs = []
+  const launchDeps = { platform: 'linux', spawnDetached: () => { spawned++; return 4242 }, log: (line) => logs.push(line) }
   let launched
   if (republish) {
-    const go = () => finishMain(['lane', '--rebase'], { ...launchDeps, crewRoot: root, run: publishRun })
+    const go = (overrides) => finishMain(['lane', '--rebase'], { ...launchDeps, crewRoot: root, run: publishRun, ...overrides })
     if (refusals) {
       // The digest verifies that each refusal leaves the fixture safe for the next case.
       const dirty = join(cwd, 'dirty.txt')
@@ -2045,8 +2053,85 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
       }
       return
     }
+    let admit
+    if (capped) {
+      const commonDir = realpathSync(join(cwd, '.git')), projectFile = join(realpathSync(cwd), '.crew', 'project.json')
+      launchDeps.alive = (pid) => pid === 4242 || pid === 123
+      launchDeps.readFileSync = (path, ...args) => path === projectFile ? '{"maxActiveLanes":1}' : readFileSync(path, ...args)
+      if (!hand) writeFileSync(join(taskDir, '..', 'crew.json'), JSON.stringify({ members: { builder: { agent: 'pi' } } }))
+      const peer = join(root, 'dt-peer', 'peer', 'task', 'journal.jsonl')
+      mkdirSync(join(peer, '..'), { recursive: true })
+      writeFileSync(peer, `${JSON.stringify({ event: 'start-locator', lane: 'peer', commonDir, pid: 123, startedAt: 1 })}\n`)
+      const refuse = (reason, message) => Object.assign(new Error(message), { reason })
+      const releaseCheck = () => assert.fail('project lock was not released')
+      admit = (overrides) => admitLane({ crewRoot: root, commonDir, limit: 1 }, { ...launchDeps, realpathSync, spawnSync, admissionDelay: releaseCheck, ...overrides }, refuse)
+      const refusalOf = async (pattern, overrides) => {
+        const before = treeDigest(root)
+        let stderr = ''
+        const write = mock.method(process.stderr, 'write', (line) => { stderr += line; return true })
+        try { assert.equal(await go(overrides), 1, republish) } finally { write.mock.restore() }
+        assert.match(stderr, pattern)
+        assert.equal(spawned, 0)
+        return before
+      }
+      const blocked = await refusalOf(/max-active-lanes: 1 active lanes hold slots/)
+      assert.equal(treeDigest(root), blocked, 'a capacity refusal does not touch the lane or Git')
+      unlinkSync(peer)
+      if (!hand) {
+        // Closeout claims the last state row when the lane published without stopping.
+        const claim = join(taskDir, `finish-${history.length - 1}.claim`)
+        writeFileSync(claim, '123 1\n')
+        try { (await admit())() } finally { unlinkSync(claim) }
+        const savedPlan = readFileSync(planPath)
+        unlinkSync(planPath)
+        const unchanged = await refusalOf(/finish-premise: .*accepted plan is not an accessible file/)
+        assert.equal(treeDigest(root), unchanged)
+        writeFileSync(planPath, savedPlan)
+      }
+      const saved = readFileSync(journal, 'utf8')
+      const release = await admit()
+      let elapsed = 0, held = true
+      try {
+        const unchanged = await refusalOf(/lane-admission-busy: another lane admission/, {
+          admissionNow: () => elapsed, admissionDelay: async (ms) => { elapsed += ms },
+        })
+        assert.equal(elapsed, 30_000)
+        assert.equal(treeDigest(root), unchanged)
+        await refusalOf(/finish-running: lane lane changed while admitting its rebase/, {
+          admissionDelay: async () => {
+            appendFileSync(journal, '{"event":"ci-progress"}\n')
+            release(); held = false
+          },
+        })
+      } finally { if (held) release() }
+      assert.equal(readFileSync(journal, 'utf8'), `${saved}{"event":"ci-progress"}\n`)
+      assert.equal(existsSync(join(taskDir, 'finish.json')), false)
+      writeFileSync(journal, saved)
+      launchDeps.admissionDelay = releaseCheck
+    } else launchDeps.admissionNow = () => assert.fail('an unset cap must not attempt admission')
     assert.equal(await go(), 0, republish)
     launched = { specPath: join(taskDir, 'finish.json') }
+    if (capped) {
+      await assert.rejects(admit(), { reason: 'max-active-lanes' }, 'the child has not journaled activity yet')
+      const pidFile = join(taskDir, 'run.pid'), recorded = readFileSync(pidFile)
+      unlinkSync(pidFile)
+      try {
+        await assert.rejects(admit(), { reason: 'max-active-lanes' }, 'the rebase claim counts even without run.pid')
+      } finally { writeFileSync(pidFile, recorded) }
+      const release = await admit({ alive: () => false })
+      release()
+    }
+    const warnings = logs.filter((line) => line.includes('plan unavailable:'))
+    const { finish } = JSON.parse(readFileSync(launched.specPath, 'utf8'))
+    assert.equal(finish.planPath, ci || unavailable ? null : planPath)
+    if (unavailable) {
+      assert.equal(warnings.length, 1)
+      assert.match(warnings[0], unavailable === 'invalid' ? /invalid accepted planner return .*plan_path/ : /accepted plan is not an accessible file/)
+      assert.match(warnings[0], /conflict builder gets the brief only$/)
+      assert.equal(spawned, 1)
+      return
+    }
+    assert.deepEqual(warnings, [])
     if (republish === 'unknown') mergeable = 'UNKNOWN'
   } else launched = await decideFinish({ lane: 'lane', root, choice: 'return', file: guidance, deps: launchDeps })
   assert.equal(spawned, 1)

@@ -332,6 +332,19 @@ const LEGACY_DETAIL_KEYS = Object.freeze({
 })
 const SUBJECT_TYPES = Object.freeze(['chore', 'ci', 'crew', 'docs', 'feat', 'fix', 'merge', 'perf', 'refactor', 'revert', 'spike', 'test', 'wip', 'workflow'])
 const SUBJECT_PATTERN = new RegExp(String.raw`^(?:${SUBJECT_TYPES.join('|')})(?:\([A-Za-z0-9][A-Za-z0-9._/-]*\))?!?: \S(?:.*\S)?$`)
+export function validQualityItem(item) {
+  if (!plain(item) || !QUALITY_CLASSES.includes(item.class)
+    || ![item.id, item.location, item.summary, item.better].every((field) => nonempty(field) && field.trim())) return false
+  if (item.class !== 'reuse') return Object.keys(item).length === 5
+  if (Object.keys(item).length !== 6 || !nonempty(item.existing)) return false
+  const match = /^([^\r\n]+):([1-9]\d*)(?:-([1-9]\d*))?$/.exec(item.existing)
+  return Boolean(match?.[1].trim() && (match[3] === undefined || BigInt(match[2]) <= BigInt(match[3])))
+}
+
+export function mergeQuality(quality, role, items) {
+  for (const item of items) quality.set(JSON.stringify([item.class, item.location]), { role, item })
+}
+
 const DETAIL_RULES = {
   subject: [(v) => typeof v === 'string' && v.length <= 72 && !/[\x00-\x1f\x7f]/.test(v)
     && SUBJECT_PATTERN.test(v),
@@ -342,10 +355,8 @@ const DETAIL_RULES = {
   judge: [(v) => nonempty(v) && !/[\x00-\x1f\x7f]/.test(v), 'is a one-line reason the lane needs judge review'],
   summary: [nonempty, 'is a nonempty string'],
   verdict: [(v) => REVIEW_VERDICTS.includes(v), `is one of ${REVIEW_VERDICTS.join(', ')}`],
-  quality: [(v) => Array.isArray(v) && v.length <= 3 && v.every((item) => plain(item) && QUALITY_CLASSES.includes(item.class)
-    && [item.id, item.location, item.summary, item.better].every((field) => nonempty(field) && field.trim())
-    && (item.class === 'reuse' ? Object.keys(item).length === 6 && nonempty(item.existing) && item.existing.match(/^([^\r\n]+):[1-9]\d*(?:-[1-9]\d*)?$/)?.[1].trim() : Object.keys(item).length === 5)),
-  `is a list of at most three {id, class, location, summary, better} with nonblank strings, class one of ${QUALITY_CLASSES.join(', ')}, and existing as path:line or path:line-line for reuse only`],
+  quality: [(v) => Array.isArray(v) && v.length <= 3 && v.every(validQualityItem),
+  `is a list of at most three {id, class, location, summary, better} with nonblank strings, class one of ${QUALITY_CLASSES.join(', ')}, and existing as path:line or path:start-end with positive lines and start <= end for reuse only`],
   decision: [(v) => LEAD_DECISIONS.includes(v), `is one of ${LEAD_DECISIONS.join(', ')}`],
   tests: [(v) => Array.isArray(v) && v.every((t) => plain(t) && Object.keys(t).every((k) => ['file', 'title', 'support'].includes(k)) && nonempty(t.file) && nonempty(t.title) && (!Object.hasOwn(t, 'support') || (Array.isArray(t.support) && t.support.length > 0 && t.support.every(nonempty)))), 'is a list of {file, title, support?} with nonempty strings and optional nonempty support list'],
   notes: [nonempty, 'is a nonempty string'],

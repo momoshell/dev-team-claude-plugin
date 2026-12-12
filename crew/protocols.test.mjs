@@ -703,13 +703,13 @@ test('P2 reviewer details require requirements, failure modes and coverage, exce
   const items = [reuse, shape, { ...shape, id: 'Q3', location: 'lib.mjs:42' }]
   for (const role of ['reviewer', 'tech-lead']) {
     const value = envelope(role)
-    for (const quality of [[], items, [{ ...reuse, existing: 'lib.mjs:3-8' }]]) {
+    for (const quality of [[], items, [{ ...reuse, existing: 'lib.mjs:3-8' }, { ...reuse, existing: 'lib.mjs:3-3' }]]) {
       value.details.quality = quality
       assert.deepEqual(validateEnvelope(role, value).defects, [])
     }
     for (const bad of [null, [null], [...items, { ...reuse, id: 'Q4' }], [{ ...shape, class: 'style' }], [{ ...shape, severity: 'consider' }],
       [{ ...shape, existing: reuse.existing }], ...['id', 'location', 'summary', 'better'].map((key) => [{ ...shape, [key]: ' ' }]),
-      ...[undefined, 'guard.mjs', ':1', ' :1', 'guard.mjs:0', 'guard.mjs:-1', 'guard.mjs:1-0'].map((existing) => [{ ...reuse, existing }])]) {
+      ...[undefined, 'guard.mjs', ':1', ' :1', 'guard.mjs:0', 'guard.mjs:-1', 'guard.mjs:1-0', 'guard.mjs:20-5', 'guard.mjs:9007199254740993-9007199254740992'].map((existing) => [{ ...reuse, existing }])]) {
       value.details.quality = bad
       assert.ok(refusedFor(role, value, 'details.quality').length, JSON.stringify(bad))
     }

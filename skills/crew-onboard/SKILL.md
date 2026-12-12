@@ -208,10 +208,11 @@ the fetch fails; it does not probe seats. The probe is implemented in
    A nonzero exit skips the rest of the list, proof, review and suite on that tree, and returns the
    command and bounded output to the builder as one must-fix item, spending
    rounds like a red proof. The first timeout gets one immediate retry with the
-   same deadline. A second timeout or other unmeasured result skips the rest of
-   the list but continues to proof. The loop reuses an exhausted timeout on the
-   same measured input tree. Verification lists a timeout only if it was the
-   command's latest result. `crew lanes` and the `crew show` lane overview warn
+   same deadline. A second timeout or other unmeasured result continues to the
+   next command, except on republish where it stops the pass. The loop reuses an
+   exhausted timeout on the same measured input tree. Verification names each
+   command with its latest unmeasured reason, or says it did not run.
+   `crew lanes` and the `crew show` lane overview warn
    about any recorded fast-check timeout, even after a later pass. Fast checks
    do not replace the initial suite. A lock-file recheck can skip the second suite only if all
    commands pass without changing the Git worktree or `HEAD`. See

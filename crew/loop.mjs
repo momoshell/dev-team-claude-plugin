@@ -40,7 +40,7 @@ import { HEX_OID, describeError as describe, GIT_STATUS_ARGS, gitRepoState, pars
 import { readLaneOverlap } from './lane-overlap.mjs'
 import { OnboardRefusal, readRegular, requireOnboarded, SUITE_TIMEOUT_DEFAULT_MS, validEnvironmentSignatures, validProtectedPaths, validSuiteGate } from './onboard.mjs'
 import { prepareBaseProof, PROOF_TIMEOUT_DEFAULT_MS, proveTests, withBaseWorktree } from './proof.mjs'
-import { TIERS, AGENT_ROLES, FINDING_SEVERITIES, markdownSection, runOverrideDefects, validateEnvelope } from './protocols.mjs'
+import { TIERS, AGENT_ROLES, FINDING_SEVERITIES, markdownSection, mergeQuality, runOverrideDefects, validateEnvelope, validQualityItem } from './protocols.mjs'
 
 export const DEFAULT_ROUNDS = 2
 const MAX_ENVELOPE_REPAIRS = 1
@@ -420,7 +420,7 @@ export async function runLoop(spec, deps = {}) {
       && ['reviewer', 'tech-lead'].includes(entry.role) && entry.finding?.severity === 'should-fix'
       && validateEnvelope(entry.role, { role: entry.role, id: 'seed', status: 'done', summary: 'Open point', details: { verdict: 'pass', findings: [entry.finding] } }, { archived: true }).defects.length === 0)
     && (!Object.hasOwn(bodySeed, 'quality') || (plainObject(bodySeed.quality) && Object.entries(bodySeed.quality).every(([role, quality]) => ['reviewer', 'tech-lead'].includes(role)
-      && validateEnvelope(role, { role, id: 'seed', status: 'done', summary: 'Quality', details: { verdict: 'pass', findings: [], quality } }, { archived: true }).defects.length === 0)))
+      && Array.isArray(quality) && quality.every(validQualityItem))))
     && Array.isArray(bodySeed.notes) && bodySeed.notes.every((note) => plainObject(note) && typeof note.text === 'string' && note.text.trim()
       && typeof note.file === 'string' && /^task\/(?:builder-\d+\.json|journal\.jsonl)$/.test(note.file)))
   if (republish !== undefined && !(finishEntry && !planning && plainObject(republish) && object(republish.pr)
@@ -507,7 +507,14 @@ export async function runLoop(spec, deps = {}) {
     for (const entry of details.closed ?? []) open.delete(entry.id)
   }
   for (const { role, finding } of bodySeed?.findings ?? []) rememberFindings(role, { findings: [finding] })
-  const latestQuality = { reviewer: [], 'tech-lead': [], ...bodySeed?.quality }
+  const reviewQuality = new Map()
+  for (const [role, items] of Object.entries(bodySeed?.quality ?? {})) mergeQuality(reviewQuality, role, items)
+  const acceptReview = (role, details) => {
+    if (role === 'reviewer') priorFindings = details.findings
+    else secondFindings = details.findings
+    rememberFindings(role, details)
+    mergeQuality(reviewQuality, role, details.quality ?? [])
+  }
   const openReviewFindings = () => [...openFindings.reviewer.values(), ...(tier === 'judge' && !isFinish ? openFindings['tech-lead'].values() : [])]
     .sort((a, b) => a.order - b.order).map(({ finding }) => finding)
   // Before review, a previous must-fix is still open until the reviewing seat closes it.
@@ -1475,7 +1482,9 @@ export async function runLoop(spec, deps = {}) {
       return names.some((name) => name === '' || name.includes('\uFFFD')) ? null : new Set(names)
     }
     const readTree = () => stage('checked-tree', () => callCheck('checked-tree', d.run, { cwd, command: 'git', args: ['write-tree'] }, { command: true }))
-    const recordReviewed = ({ verdict, findings }, role) => emit('verdict', { status: 'reviewed', ...(role ? { role } : {}), verdict, findings })
+    const recordReviewed = ({ verdict, findings }, role = 'reviewer', uncounted = false) => emit('verdict', {
+      status: 'reviewed', ...(role === 'tech-lead' ? { role } : {}), verdict, findings, ...(uncounted ? { counted: false } : {}),
+    })
     const latestReviews = {}
     const reviewTurn = async (role, findings, options, wholeBase = buildBase) => {
       const previous = latestReviews[role]
@@ -1505,8 +1514,13 @@ export async function runLoop(spec, deps = {}) {
     }
     const laneBody = (planSections, head, ci) => {
       const open = openReviewFindings()
-      const quality = Object.entries(latestQuality).flatMap(([role, items]) => items.map((item) =>
-        `- ${role} (${item.class}): ${oneLine(item.location)}: ${oneLine(item.summary)} Better: ${oneLine(item.better)}`))
+      const quality = [...reviewQuality.values()].map(({ role, item }) =>
+        `- ${role} (${item.class}): ${oneLine(item.location)}: ${oneLine(item.summary)} Better: ${oneLine(item.better)}${item.class === 'reuse' ? ` Existing: ${oneLine(item.existing)}` : ''}`)
+      const fastGaps = (spec.fastChecks ?? []).flatMap((command) => {
+        const result = fastMeasurements.get(command)?.result
+        if (!result) return [`- Fast check: not run, ${oneLine(command)}`]
+        return result.status === 'unmeasured' ? [`- Fast check: unmeasured (${oneLine(result.reason)}), ${oneLine(command)}`] : []
+      })
       const issue = /^issue ([1-9]\d*)$/.exec(spec.source)
       const closing = issue && (spec.closes ?? []).includes(Number(issue[1]))
       const proved = [...provedTests.entries()].filter(([key]) => !republish || lastProved.has(key)).map(([, row]) => row)
@@ -1522,18 +1536,18 @@ export async function runLoop(spec, deps = {}) {
         ...(!issue && !ask ? ['', `Source: ${oneLine(spec.source)}`] : []),
         ...(isFinish ? ['', `The lane stopped with reason ${oneLine(fin.stop.reason)}. This report covers only this finish run.`, `${finishReviews.length} ${finishReviews.length === 1 ? 'review' : 'reviews'} in this finish run; final verdict: ${oneLine(finishReviews.at(-1)?.verdict) || 'unmeasured'}.`] : []),
         '', '## Verification',
-        ...[...fastMeasurements.keys()].filter(timedOut).map((command) => `- Fast check: unmeasured (timeout), ${oneLine(command)}`),
+        ...fastGaps,
         ...(republish ? [
           `- Re-published commit ${head} on base ${currentBase}.`,
           ...(recheckSkip?.reason === 'clean-disjoint' ? [`- Carried the review from ${recheckSkip.reviewed} on ${recheckSkip.oldBase}: the clean rebase shared no path with the base changes.`]
             : [`- ${reviewScope ? 'Scoped review' : 'Review'} on ${head}: pass (${tier === 'judge' ? 'reviewer and tech-lead' : 'reviewer'}).`]),
-          ...(spec.fastChecks ?? []).filter((command) => !timedOut(command)).map((command) => `- Fast check on the build for ${head}: green; ${oneLine(command)}.`),
+          ...(spec.fastChecks ?? []).map((command) => `- Fast check on the build for ${head}: green; ${oneLine(command)}.`),
           ...(ciGate ? [ci ? `- Required PR checks on ${head}: green.` : `- Required PR checks on ${head}: awaiting confirmation.`] : []),
         ] : recheckSkip?.reason === 'lockfile-only' ? [
           `${ciGate
             ? `- The clean rebase from ${recheckSkip.reviewed} on old base ${recheckSkip.oldBase} to ${recheckSkip.rebased} on new base ${recheckSkip.onto} shared only these lock files`
             : `- The suite ran on pre-rebase commit ${recheckSkip.reviewed} on old base ${recheckSkip.oldBase}. It was not repeated on rebased commit ${recheckSkip.rebased} on new base ${recheckSkip.onto} because the clean rebase shared only these lock files`}: ${recheckSkip.shared.map((path) => JSON.stringify(path)).join(', ')}.`,
-          ...spec.fastChecks.filter((command) => !timedOut(command)).map((command) => `- Fast check on rebased commit ${recheckSkip.rebased}: green; ${oneLine(command)}.`),
+          ...spec.fastChecks.map((command) => `- Fast check on rebased commit ${recheckSkip.rebased}: green; ${oneLine(command)}.`),
           `- Scoped review on rebased commit ${recheckSkip.rebased}: pass (${tier === 'judge' ? 'reviewer and tech-lead' : 'reviewer'}).`,
         ] : recheckSkip ? [`- ${ciGate ? 'Reviews' : 'The suite and reviews'} checked pre-rebase commit ${recheckSkip.reviewed} on old base ${recheckSkip.oldBase}. They were not repeated on rebased commit ${recheckSkip.rebased} on new base ${recheckSkip.onto} because the rebase was clean and shared no path.`] : []),
         ...(proved.length ? [...proved.map(({ file, title, base }) => `- ${oneLine(file)}: ${oneLine(title)} ${base?.reason === 'base-package-absent' ? 'had its package absent on the old source (base-package-absent)' : base?.reason === 'base-test-absent' ? 'had its test file absent on the old source (base-test-absent)' : 'was red on the old source'}, green on ${lastProved.has(`${file}\0${title}`) ? proofTarget : 'an earlier build turn; the last build turn did not name it.'}`), ...(!fixedPlan && tier === 'mechanical' ? ['Review: none, mechanical lane, not reviewed.'] : [])]
@@ -1624,7 +1638,7 @@ export async function runLoop(spec, deps = {}) {
             if (check.status === 'green') continue
             if (check.status === 'unmeasured') {
               if (republish) return stop(check.reason, check)
-              break
+              continue
             }
             const baseFailure = await checkBaseFailure(currentBase)
             if (baseFailure) return stop('base-red', baseFailure)
@@ -1785,9 +1799,7 @@ export async function runLoop(spec, deps = {}) {
           }
           let redFindings = [], reviewRed = false
           if (review) {
-            priorFindings = review.details.findings
-            rememberFindings('reviewer', review.details)
-            latestQuality.reviewer = review.details.quality
+            acceptReview('reviewer', review.details)
             if (freeReview || !reservePending) reviewedTree = checkedTree
             if (!freeReview && reservePending) {
               reservePending = false
@@ -1801,9 +1813,7 @@ export async function runLoop(spec, deps = {}) {
             if (review.details.verdict === 'changes-needed') { reviewRed = true; redFindings = [...priorFindings, ...omitted('reviewer', review.details)] }
           }
           if (secondReview) {
-            secondFindings = secondReview.details.findings
-            rememberFindings('tech-lead', secondReview.details)
-            latestQuality['tech-lead'] = secondReview.details.quality
+            acceptReview('tech-lead', secondReview.details)
             if (secondReview.details.verdict === 'changes-needed') reviewRed = true
           }
           if (suite?.status === 'red' || reviewRed) {
@@ -1833,11 +1843,9 @@ export async function runLoop(spec, deps = {}) {
         if (reviewed.reused) break
         const review = reviewed.envelope
         reviewedTree = checkedTree
-        priorFindings = review.details.findings
-        rememberFindings('reviewer', review.details)
-        latestQuality.reviewer = review.details.quality
+        acceptReview('reviewer', review.details)
         finishReviews.push({ verdict: review.details.verdict, findings: review.details.findings })
-        await emit('verdict', { status: 'reviewed', verdict: review.details.verdict, findings: review.details.findings, ...(uncountedReview ? { counted: false } : {}) })
+        await recordReviewed(review.details, 'reviewer', uncountedReview)
         if (review.details.verdict === 'changes-needed') {
           if (uncountedReview && rounds.reviewer >= (seats.reviewer.rounds ?? DEFAULT_ROUNDS)) return stop('round-bound', { role: 'reviewer', reason: 'round-bound', envelope: review, findings: review.details.findings })
           feedback = withGuidance([...review.details.findings, ...omitted('reviewer', review.details)])
@@ -2154,7 +2162,7 @@ export async function runLoop(spec, deps = {}) {
       }))
     }
     if (pushed.status !== 'green' || !object(published.pr)) return stop(pushed.reason ?? 'runner-threw', pushed)
-    if (republish && !handFinished) {
+    if (!handFinished && (republish || !firstPush && tier !== 'mechanical')) {
       const edited = await updateBody(pushed.head)
       if (edited.status !== 'green') return stop(edited.reason, edited)
     }

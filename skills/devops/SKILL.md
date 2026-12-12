@@ -28,7 +28,7 @@ description: >-
   Follow `prose-plain` for PR prose.
 - Crew lanes generate their own body. They add `## Quality` after `## Open points`
   when both are present, or on its own when there are no open points. The section
-  is omitted when the latest reviews report no quality items.
+  carries distinct items from all review rounds and is omitted if there are none.
 - Push the lane branch: `git push -u origin <lane>`.
 - Write the body to a file and open with an absolute path:
   `gh pr create --head <lane> --title <title> --body-file <absolute-path>`.

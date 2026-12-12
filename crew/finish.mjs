@@ -43,7 +43,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { FINISH_REVIEW_ROUNDS, checkRepublish, composeLanePrBody, openPullRequest, proofRetryTimeoutMs, runSuite, validTimeout, withoutIssueTokens } from './checks.mjs'
 import { HEX_OID, LANE, describeError, isObject, parseJournalRows, within } from './lane-core.mjs'
 import { journalState, stopDetails } from './lean-source.mjs'
-import { AGENT_ROLES, TIERS, validateEnvelope } from './protocols.mjs'
+import { AGENT_ROLES, TIERS, mergeQuality, validateEnvelope, validQualityItem } from './protocols.mjs'
 import { parsePidRecord, pidRecord, probeAlive, writeRunPid } from './run-pid.mjs'
 import { claimStopFile, recordDeadRun } from './run-died.mjs'
 import { holdIdleSleep } from './host-sleep.mjs'
@@ -856,7 +856,7 @@ function publishedBodySeed(rows, last, publication, recordedTier, closeout = fal
   const samePr = (row) => row.event === 'pr' && row.actor !== 'operator' && row.handFinished !== true && row.pr?.url === publication.pr.url && row.pr.number === publication.pr.number
   const original = history.findLastIndex((row) => samePr(row) && row.rebased !== true)
   const stageStart = (row, stage) => row.event === 'stage-start' && row.stage === stage
-  const open = new Map(), notes = [], quality = {}
+  const open = new Map(), notes = [], reviewQuality = new Map()
   const remember = (role, findings, closed = []) => {
     for (const finding of findings) {
       if (finding?.severity !== 'should-fix' || (closeout && typeof finding.id !== 'string')) continue
@@ -896,7 +896,7 @@ function publishedBodySeed(rows, last, publication, recordedTier, closeout = fal
     }
     const pending = readingBody && pr.awaitingCi ? history.slice(at + 1, settled < 0 ? history.length : end) : []
     const lastPush = pending.findLastIndex((row) => row.event === 'check' && row.check === 'push' && row.result?.status === 'green')
-    // The normal PR row records the body write. Only rebase writes the body again during CI.
+    // The PR row records the initial body. Closeout also counts reviews through a successful repair push.
     const laterEdit = lastPush < 0 && pr.rebased === true
       ? pending.findLastIndex((row) => row.event === 'check' && row.check === 'pr-body' && row.result?.status === 'green')
       : -1
@@ -916,7 +916,8 @@ function publishedBodySeed(rows, last, publication, recordedTier, closeout = fal
         // The verdict accepts the logical round. Split review parts do not have the published IDs.
         const accepted = review && review.verdict === row.verdict && isDeepStrictEqual(review.findings, findings) ? review : null
         remember(role, findings, Array.isArray(accepted?.closed) ? accepted.closed : [])
-        if (!closeout) quality[role] = accepted?.quality ?? []
+        // Older journals could accept reversed reuse ranges. Do not seed invalid items.
+        if (!closeout && Array.isArray(accepted?.quality)) mergeQuality(reviewQuality, role, accepted.quality.filter(validQualityItem))
       } else if (!closeout && row.event === 'envelope' && row.role === 'builder' && !row.error && Array.isArray(row.defects) && row.defects.length === 0
         && row.id === row.parsed?.id && validateEnvelope('builder', row.parsed, { archived: true }).defects.length === 0) {
         const turn = /\.builder\.(\d+)$/.exec(row.id)?.[1], text = row.parsed.details.notes
@@ -929,8 +930,9 @@ function publishedBodySeed(rows, last, publication, recordedTier, closeout = fal
     if (pr.rebased === true) notes.push(...returnedNotes)
     else if (priorNotes) notes.push(priorNotes)
   }
-  const hasQuality = Object.values(quality).some((items) => items.length > 0)
-  return open.size || notes.length || hasQuality ? { findings: [...open.values()], notes, ...(hasQuality ? { quality } : {}) } : undefined
+  const quality = {}
+  for (const { role, item } of reviewQuality.values()) (quality[role] ??= []).push(item)
+  return open.size || notes.length || reviewQuality.size ? { findings: [...open.values()], notes, ...(reviewQuality.size ? { quality } : {}) } : undefined
 }
 
 export function publishedOpenFindings(rows, recordedTier) {

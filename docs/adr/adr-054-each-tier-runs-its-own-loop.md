@@ -102,10 +102,11 @@ instructions for the builder, not commands the loop runs.
 Each attempt journals the command, status, reason and elapsed seconds as a
 `fast-check` check row. A green list continues to proof. The first nonzero exit
 skips remaining commands, proof, review and suite on that tree. It returns one
-must-fix item with bounded output and spends rounds like red proof. A timeout
-or unavailable measurement skips any remaining commands and continues to
-proof without a repair finding. Fast checks can return work early, not pass a
-lane; the suite stays the initial gate. ADR-055's 2026-11-22 amendment adds
+must-fix item with bounded output and spends rounds like red proof. The first
+timeout gets one retry. An exhausted timeout or other unmeasured result still
+lets the next command run, without a repair finding. On republish it stops the
+pass. Verification names unmeasured and unrun checks. Fast checks can return
+work early, not pass a lane; the suite stays the initial gate. ADR-055's 2026-11-22 amendment adds
 one publishing exception: a lock-file recheck runs fast checks after proof
 before it can skip repeating the suite.
 
@@ -314,8 +315,10 @@ A non-done return stops. The loop repeats fast checks, proof against the origina
 proof base, and the tier's reviews, reusing passes on the same tree. The CI
 repair and its review can run after ordinary round bounds are spent. After
 checks pass, the loop pushes a new commit on the published head, without a
-rebase, amend, force push or PR body edit, and waits again. Two CI repair turns
-are allowed per run; a third repairable red stops `ci-red`.
+rebase, amend or force push. For a reviewed repair it updates and confirms the
+same PR body with current open findings and cumulative quality before waiting
+again. A reviewless mechanical repair leaves the body alone. Two CI repair
+turns are allowed per run; a third repairable red stops `ci-red`.
 
 The journal separates waits, reruns and base comparisons in `ci` check rows.
 `crew steps` counts waits as CI checks and repeat `ci-repair` builders as

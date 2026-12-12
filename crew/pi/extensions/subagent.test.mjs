@@ -312,21 +312,32 @@ test('every pre-spawn refusal is bounded, payload-free, spawns nothing and journ
 })
 
 test('the child is spawned under a deadline that escalates to SIGKILL', async () => {
-  const run = await drive(mod, { spawnMode: 'hang' })
-  await new Promise((resolve) => setImmediate(resolve))
-  const deadline = run.timers.find((timer) => timer.ms === mod.CHILD_TIMEOUT_MS)
-  assert.ok(deadline)
-  assert.equal(run.settled.done, false)
-  run.fire(deadline)
-  assert.ok(run.child.kills.includes('SIGTERM'))
-  const escalation = run.timers.find((timer) => timer.ms === 1234 && !timer.cleared)
-  assert.ok(escalation)
-  run.fire(escalation)
-  assert.ok(run.child.kills.includes('SIGKILL'))
-  run.child.emit('close', null, 'SIGTERM')
-  const result = await run.promise
-  assert.match(`${textOf(result)} ${refusedOf(result)}`, /deadline|timeout|timed out/i)
-  assert.equal(Object.hasOwn(result, 'usage'), false)
+  for (const usage of [undefined, USAGE]) {
+    const run = await drive(mod, { spawnMode: 'hang' })
+    await new Promise((resolve) => setImmediate(resolve))
+    if (usage) for (const chunk of asChunks([messageEnd('observed', usage)])) run.child.stdout.emit('data', chunk)
+    const deadline = run.timers.find((timer) => timer.ms === mod.CHILD_TIMEOUT_MS)
+    assert.ok(deadline)
+    assert.equal(run.settled.done, false)
+    run.fire(deadline)
+    assert.ok(run.child.kills.includes('SIGTERM'))
+    const escalation = run.timers.find((timer) => timer.ms === 1234 && !timer.cleared)
+    assert.ok(escalation)
+    run.fire(escalation)
+    assert.ok(run.child.kills.includes('SIGKILL'))
+    run.child.emit('close', null, 'SIGKILL')
+    const result = await run.promise
+    assert.match(`${textOf(result)} ${refusedOf(result)}`, /deadline|timeout|timed out/i)
+    if (usage) assert.deepEqual(result.usage, usage)
+    else assert.equal(Object.hasOwn(result, 'usage'), false)
+    const [row] = run.readJournal().map(JSON.parse)
+    assert.equal(row.subagent_usage.outcome, 'refused')
+    assert.equal(row.usage_partial, true)
+    assert.equal(row.usage_reason, usage ? 'usage-incomplete' : 'usage-unavailable')
+    assert.deepEqual(row.usage, usage ? {
+      billed_input_tokens: 100, billed_output_tokens: 20, billed_cache_read_tokens: 5, billed_cache_write_tokens: 7,
+    } : null)
+  }
 })
 
 test('the child is spawned into a validated cwd from an absolutely resolved executable', async () => {
@@ -460,6 +471,7 @@ test('the last allowance spawns and the next does not', async () => {
   const row = JSON.parse(denied.journal[24])
   assert.equal(row.usage, null)
   assert.equal(row.subagent_usage.outcome, 'budget-refused')
+  assert.equal(row.usage_reason, 'not-spawned')
 })
 
 test('a file blocking the spawn reservation directory refuses rather than being replaced', async () => {
@@ -517,6 +529,7 @@ test('ctx supplies the child model, thinking level and cwd', async () => {
   assert.equal(args[args.indexOf('--model') + 1], 'openai-codex/gpt-5.6-luna')
   assert.equal(args[args.indexOf('--thinking') + 1], 'medium')
   assert.equal(run.calls[0].options.cwd, run.context.cwd)
+  for (const flag of ['--no-context-files', '--no-extensions', '--no-skills']) assert.ok(args.includes(flag), flag)
   const pinned = await driven(mod, {
     defBody: JSON.stringify({ name: 'scout', prompt: 'p', tools: ['read'], model: { provider: 'anthropic', id: 'custom' } }),
   })
@@ -562,6 +575,22 @@ test('the reducer folds what the rule claims', () => {
     const reducer = mod.createStreamReducer()
     reducer.push(row.frame)
     assert.deepEqual(reducer.usage(), want, `subagent.ts folded: ${row.name}`)
+  }
+  const zeros = { input: 0, output: 0, cacheWrite: 0, cacheRead: 0 }
+  const incomplete = { input: 1 }
+  for (const usages of [
+    [zeros], [{}], [undefined], [USAGE, incomplete], [incomplete, USAGE],
+    ...['1', -1, 0.5, Number.MAX_SAFE_INTEGER + 1, null].map((input) => [{ ...zeros, input }]),
+  ]) {
+    const reducer = mod.createStreamReducer()
+    for (const [index, usage] of usages.entries()) reducer.push(JSON.parse(messageEnd(`reply ${index}`, usage)))
+    assert.deepEqual(reducer.usage(), usages[0] === zeros ? {
+      billed_input_tokens: 0, billed_output_tokens: 0, billed_cache_write_tokens: 0, billed_cache_read_tokens: 0,
+    } : null)
+    assert.deepEqual(reducer.piUsage(), usages[0] === zeros ? {
+      ...zeros, totalTokens: 0, cost: { ...zeros, total: 0 },
+    } : null)
+    assert.equal(reducer.text(), `reply ${usages.length - 1}`)
   }
 })
 

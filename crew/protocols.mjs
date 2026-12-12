@@ -260,6 +260,11 @@ export function runOverrideDefects(role, entry) {
   return out
 }
 
+function extensionPairDefects({ agent, extensions }, prefix = '') {
+  return agent === 'pi' && Array.isArray(extensions) && extensions.includes('skeletonread')
+    ? [`${prefix}extensions cannot grant skeletonread to pi`] : []
+}
+
 // Returns { fields, body, defects }. An empty defects list is an agent definition code can seat.
 export function parseAgent(text) {
   const lines = String(text ?? '').split('\n')
@@ -280,7 +285,7 @@ export function parseAgent(text) {
     else fields[key] = parsed.value
   }
   for (const key of AGENT_REQUIRED) if (!Object.hasOwn(fields, key)) agentDefects.push(`missing field ${key}`)
-  agentDefects.push(...validateAgentFields(fields))
+  agentDefects.push(...validateAgentFields(fields), ...extensionPairDefects(fields))
   if (Object.hasOwn(fields, 'tiers')) {
     if (!plain(fields.tiers)) agentDefects.push(`tiers is an object keyed by ${TIERS.join(', ')}`)
     else for (const [tier, override] of Object.entries(fields.tiers)) {
@@ -290,7 +295,7 @@ export function parseAgent(text) {
       if (!plain(override)) { agentDefects.push(`${path} is null (unseated) or an object of overrides`); continue }
       for (const key of Object.keys(override)) if (!TIER_OVERRIDES.includes(key)) agentDefects.push(`${path}.${key} cannot be overridden; the overrides are ${TIER_OVERRIDES.join(', ')}`)
       const allowed = Object.fromEntries(Object.entries(override).filter(([key]) => TIER_OVERRIDES.includes(key)))
-      agentDefects.push(...validateAgentFields(allowed, `${path}.`))
+      agentDefects.push(...validateAgentFields(allowed, `${path}.`), ...extensionPairDefects({ ...fields, ...allowed }, `${path}.`))
     }
   }
   const body = lines.slice(end + 1).join('\n')

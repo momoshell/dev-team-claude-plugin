@@ -90,7 +90,6 @@ function piMcpTools(mcpServers) {
 export const PI_FIRST_PARTY_EXTENSION_TOOLS = Object.freeze({
   'crew/pi/extensions/advisor.ts': Object.freeze([]),
   'crew/pi/extensions/readgate.ts': Object.freeze([]),
-  'crew/pi/extensions/skeletonread.ts': Object.freeze(['retrieve']),
   'crew/pi/extensions/subagent.ts': Object.freeze(['agent']),
 })
 

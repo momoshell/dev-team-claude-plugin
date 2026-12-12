@@ -414,7 +414,7 @@ A frontmatter tier override replaces only the fields it names and keeps a raw ov
 | Readgate | `crew/pi/extensions/readgate.ts` | - | - |
 | FFF | `crew/adapters/adapter-pi.mjs` | - | - |
 | Advisor | `crew/pi/extensions/advisor.ts`, `crew/agents/builder.md` (advisor model) | [ADR-047](../docs/adr/adr-047-the-advisor-is-a-roster-seat.md) | - |
-| Skeletonread | `crew/pi/extensions/skeletonread.ts` | - | - |
+| Skeletonread (Muse) | `crew/pi/extensions/skeletonread.ts`, `crew/mcp/crew-extras.mjs` | - | - |
 | Subagent | `crew/pi/extensions/subagent.ts`; Claude native scout: `crew/adapters/claude-scout.json`, hook in `crew/adapters/adapter-claude.mjs` | - | - |
 | Per-test proof | `crew/proof.mjs` | [ADR-055](../docs/adr/adr-055-planner-defines-the-work.md) | - |
 | Seat skills | `hooks/skill-gate.mjs` (skill-map selector, not a registered hook) | ADR-050 ([decision](../docs/adr/adr-050-seat-skills-are-granted-not-pasted.md)) | [Seat skills](../docs/adr/adr-050-seat-skills-are-granted-not-pasted.md) |
@@ -433,9 +433,11 @@ A frontmatter tier override replaces only the fields it names and keeps a raw ov
 | `tech-lead` | judge loop's automatic second review | none |
 
 `requires` is validated and carried in the definition, but no check reads it since the required-skill proof was removed (#2323). Scope is context, not enforcement
-(ADR-045): a lane may write any file.
+(ADR-045): a lane may write any file. Pi and Claude seats refuse `skeletonread`; Muse offers it through the `skeleton` and `retrieve` tools. Pi scouts skip automatic loading of repository context files.
 
-A seat's `wait_s` must be a positive safe integer in seconds. When no override sets it, the seat definition supplies it, or it defaults to 2400 seconds. Start freezes the effective limit for each tier, including this fallback, for the lane and its finish passes. The timer in `crew/acp/seat.mjs` starts after ACP setup; setup has its own budget, `ACP_SETUP_TIMEOUT_MS` plus `ACP_FIFO_WAIT_MS` in `crew/acp-client.mjs`, as a fixed cost on top of `wait_s`. A Claude seat's prompt states its limit, because Claude seats get no warning near it; pi seats are warned near the limit instead.
+Readgate tracks delivered ranges through the last real line, not the blank after a trailing newline. For whole-file reads and shell file operands, missing paths are left to the tool to report. Readgate still records inspection errors such as permission failures.
+
+A seat's `wait_s` must be a positive safe integer in seconds. When no override sets it, the seat definition supplies it, or it defaults to 2400 seconds. Start freezes the effective limit for each tier, including this fallback, for the lane and its finish passes. The timer in `crew/acp/seat.mjs` starts after ACP setup; setup has its own budget, `ACP_SETUP_TIMEOUT_MS` plus `ACP_FIFO_WAIT_MS` in `crew/acp-client.mjs`, as a fixed cost on top of `wait_s`. A Claude seat's prompt states its limit; only eligible pi builder turns get a warning near the limit.
 
 ### Host sleep
 
@@ -449,7 +451,7 @@ Sleep does not repair a lost provider connection: that turn fails normally and g
 
 After an `acp-seat-deadline` cut, the one rerun receives the original prompt plus a note with the previous attempt's limit: it was cut without a return, partial changes remain in the worktree, a long-running command may have been killed, and the seat must return before the limit. Other turn errors keep the original prompt unchanged. A second cut stops `seat-unmeasured`.
 
-A pi builder turn the progress continuation can take (not held, not single-turn, and on a finish run or a non-mechanical tier) gets one warning at 85% of its wait limit (`WAIT_WARNING_FRACTION` in `crew/pi/extensions/acp-server.ts`), delivered as a pi steer while the turn is working. The builder then returns `insufficient` with no `details.gap` and `details.notes` saying what is built, verified and left, and the existing continuation picks it up. Other seats and turns get no warning (#2613).
+A pi builder turn the progress continuation can take (not held, not single-turn, and on a finish run or a non-mechanical tier) can get one warning at 85% of its wait limit (`WAIT_WARNING_FRACTION` in `crew/pi/extensions/acp-server.ts`). The callback steers a working turn and, when a task directory is set, tries to record `wait_warning` as `sent`, `skipped-idle` or `failed` in the lane journal. On receiving the warning the builder returns `insufficient` with no `details.gap` and `details.notes` saying what is built, verified and left. Other seats and turns get no warning (#2613).
 
 ## Test selection
 
@@ -571,10 +573,16 @@ ending, add a row with each reader's expected result in
   `cost`, when reported, is `{ amount, currency }`. The last snapshot replaces
   earlier ones; context size is not token spend. `usage` stays null with its
   existing unmeasured reason. Normal completion and turns with no running
-  measurement omit `usage_partial`; unknown is not zero. Snapshots do not carry
-  into another prompt or attempt. `crew show` reports final seat usage and
-  attributable scout usage separately, never `usage_partial`. Scout journal
-  rows can name the parent recording, and older rows count only when the
+  measurement omit `usage_partial`; unknown is not zero. Pi needs all four
+  token classes on every assistant message for a final total. A missing or
+  invalid class also stops running updates for that prompt, leaving the last
+  complete snapshot. Snapshots do not carry into another prompt or attempt.
+  `crew show` reports final seat usage and attributable scout usage separately.
+  Pi scout rows report `usage: null` with a reason when spend is unavailable or
+  incomplete, or the spawn budget was spent. Non-`ok` rows mark `usage_partial`
+  even when they retain an observed fold; `crew show` and the lane usage summary
+  count these scouts but not their tokens. Scout journal rows can name the
+  parent recording, and older rows count only when the
   recording can be identified. Unmeasured usage or incomplete attribution is
   marked in the readout. Scout totals also say `journal incomplete` if the
   journal is missing or any nonblank rows could not be read. Pi turns show
@@ -617,7 +625,7 @@ ending, add a row with each reader's expected result in
 - `show.mjs`, `lanes.mjs`, `steps.mjs`, `finish.mjs`, `record-pr.mjs`, `closeout.mjs`: the other verbs.
 - `reclaim.mjs` — token-fenced locks and the per-seat reservation markers the ACP client takes (`reserve`, `advance`, `clear`, `probeEvidence`).
 - `adapters/adapter-*.mjs` — per-agent launch shapes for `claude`, `pi` and `muse`.
-- `pi/extensions/` — the kept pi arms (readgate, skeletonread, subagent, advisor).
+- `pi/extensions/`: pi arms (readgate, subagent, advisor) and shared code for Muse skeletonread.
 - `memory.mjs` — lane memory.
 - `agents/*.md` — delivered seat definitions and instructions.
 - Tests sit beside the code as `*.test.mjs`.

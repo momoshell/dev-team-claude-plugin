@@ -761,15 +761,3 @@ export function createSkeletonTool(options = {}) {
     },
   }
 }
-
-function attachSkeletonRead(pi, options = {}) {
-  const skeleton = createSkeletonRead(options)
-  if (typeof pi?.registerTool !== 'function' || typeof pi?.on !== 'function') throw new Error('skeleton read extension needs pi.registerTool and pi.on')
-  pi.registerTool(skeleton.retrieve)
-  pi.on('tool_result', (event, ctx) => skeleton.onToolResult(event, ctx))
-  return skeleton
-}
-
-export default function skeletonReadExtension(pi) {
-  return attachSkeletonRead(pi)
-}

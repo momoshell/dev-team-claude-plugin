@@ -41,7 +41,8 @@ empty list grants no skills. No live-seat defaults are added.
 
 `--arms` is a comma list drawn from `readgate, skeletonread, subagent, fff`
 (`crew/protocols.mjs` `EXTENSIONS`); `--arms ""` is no arms. An unknown name is refused, recorded
-in `result.json`, before any worktree or seat exists.
+in `result.json`, before any worktree or seat exists. `skeletonread` is available only on Muse;
+pi and Claude refuse the grant at seat launch. Results below describe the backends at the time of each run.
 
 ## Reviewer replay
 

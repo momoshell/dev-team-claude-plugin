@@ -127,7 +127,7 @@ function turnMeasurements(sessions, rows, lane, role, agent, journalIncomplete) 
           && (role !== 'reviewer' || attempts.every((peer) => peer.id === attempt.id || stamp(peer.journal?.at) < at)))
       }
     }
-    if (matches.length === 1) matches[0].scouts.push(row.usage)
+    if (matches.length === 1) matches[0].scouts.push(row.usage_partial === true ? null : row.usage)
     else unattributed = true
   }
   return new Map(attempts.map(({ rel, turn, journal, agent, scouts }) => {

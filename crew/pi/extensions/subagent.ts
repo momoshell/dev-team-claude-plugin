@@ -317,7 +317,7 @@ export function childArgs({ def, task, promptFile, model, thinking }: any): stri
   if (thinking) args.push('--thinking', thinking)
   args.push('--tools', def.tools.join(','))
   args.push('--exclude-tools', SUBAGENT_DENY.join(','))
-  args.push('--no-extensions', '--no-skills')
+  args.push('--no-context-files', '--no-extensions', '--no-skills')
   args.push('--append-system-prompt', promptFile)
   args.push(`Task: ${task}`)
   return args
@@ -378,6 +378,13 @@ export function carriesOwnSpend(frame: any): boolean {
   return message.role === 'assistant'
 }
 
+const PI_TOKEN_CLASSES = Object.freeze(['input', 'output', 'cacheRead', 'cacheWrite'])
+
+export function completePiUsage(usage: any): boolean {
+  return usage !== null && typeof usage === 'object'
+    && PI_TOKEN_CLASSES.every((key) => Object.hasOwn(usage, key) && Number.isSafeInteger(usage[key]) && usage[key] >= 0)
+}
+
 // THE reducer. The child's transcript is never retained: each frame is folded
 // the moment it is decoded and then dropped, so the memory bound is one line
 // plus two small accumulators — not the stream.
@@ -388,7 +395,7 @@ export function carriesOwnSpend(frame: any): boolean {
 // whose message.role is 'toolResult': that is a nested tool's spend, not the
 // child's, so the role filter is load-bearing.
 export function createStreamReducer() {
-  let measured = false
+  let complete: boolean | undefined
   let text = ''
   const billed = { billed_input_tokens: 0, billed_output_tokens: 0, billed_cache_write_tokens: 0, billed_cache_read_tokens: 0 }
   const pi = {
@@ -407,16 +414,17 @@ export function createStreamReducer() {
         text = content.filter((part: any) => part && part.type === 'text').map((part: any) => String(part.text ?? '')).join('')
       }
       const usage = message.usage
-      if (!usage) return
-      measured = true
-      billed.billed_input_tokens += Number(usage.input) || 0
-      billed.billed_output_tokens += Number(usage.output) || 0
-      billed.billed_cache_write_tokens += Number(usage.cacheWrite) || 0
-      billed.billed_cache_read_tokens += Number(usage.cacheRead) || 0
-      pi.input += Number(usage.input) || 0
-      pi.output += Number(usage.output) || 0
-      pi.cacheRead += Number(usage.cacheRead) || 0
-      pi.cacheWrite += Number(usage.cacheWrite) || 0
+      if (complete === false) return
+      complete = completePiUsage(usage)
+      if (!complete) return
+      billed.billed_input_tokens += usage.input
+      billed.billed_output_tokens += usage.output
+      billed.billed_cache_write_tokens += usage.cacheWrite
+      billed.billed_cache_read_tokens += usage.cacheRead
+      pi.input += usage.input
+      pi.output += usage.output
+      pi.cacheRead += usage.cacheRead
+      pi.cacheWrite += usage.cacheWrite
       pi.totalTokens += Number(usage.totalTokens) || 0
       const cost = usage.cost || {}
       pi.cost.input += Number(cost.input) || 0
@@ -425,13 +433,13 @@ export function createStreamReducer() {
       pi.cost.cacheWrite += Number(cost.cacheWrite) || 0
       pi.cost.total += Number(cost.total) || 0
     },
-    // null when nothing was measured — never a fabricated zero.
-    usage: () => (measured ? billed : null),
+    usage: () => (complete ? billed : null),
+    usageReason: () => complete ? null : complete === false ? 'usage-incomplete' : 'usage-unavailable',
     // COMPLETE or null. pi's dist/core/usage-totals.js:15 is
     // `totals.cost += usage.cost.total`, an unconditional dereference, so a
     // partial object is a TypeError inside pi's own /session breakdown and a
     // missing scalar NaN-poisons the totals.
-    piUsage: () => (measured ? pi : null),
+    piUsage: () => (complete ? pi : null),
     text: () => text,
   }
 }
@@ -491,13 +499,15 @@ export function reserveSpawn({ taskDir, env, writeFile, budget = SUBAGENT_SPAWN_
 }
 
 // A bare presence key is how every other journal row discriminates itself.
-function usageRow({ at, role, parentRecording, agent, spawnId, model, usage, outcome }: any): any {
+function usageRow({ at, role, parentRecording, agent, spawnId, model, usage, usageReason, outcome }: any): any {
   return {
     at,
     subagent_usage: { spawn_id: spawnId, parent_role: role, agent, model: model ?? null, outcome,
       ...(parentRecording ? { parent_recording: parentRecording } : {}) },
     role,
     usage: usage ?? null,
+    usage_reason: outcome === SPAWN_BUDGET_OUTCOME ? 'not-spawned' : usageReason ?? (outcome === 'ok' ? null : 'usage-incomplete'),
+    ...(outcome !== 'ok' ? { usage_partial: true } : {}),
   }
 }
 
@@ -645,6 +655,7 @@ export function createAgentTool(deps: any = {}) {
       let dir: string | undefined
       let promptFile = ''
       let usage: any = null
+      let usageReason: string | null = 'usage-unavailable'
       let piUsage: any = null
       let outcome: string | null = null
       let refused: string | null = null
@@ -817,6 +828,7 @@ export function createAgentTool(deps: any = {}) {
           // Fold BEFORE classifying: the spend happened either way, and a child
           // that errored after its first message_end still cost what it cost.
           usage = outcomeOfRun.reducer.usage()
+          usageReason = outcomeOfRun.reducer.usageReason()
           piUsage = outcomeOfRun.reducer.piUsage()
           if (outcomeOfRun.childError) {
             // First among the refusal classes: on a spawn failure `code` is a
@@ -869,7 +881,7 @@ export function createAgentTool(deps: any = {}) {
         try {
           if (taskDir && outcome) {
             appendFile(journalPathOf(taskDir), `${JSON.stringify(usageRow({
-              at: now(), role, parentRecording: env.CREW_PARENT_RECORDING, agent: agentName, spawnId, model, usage, outcome,
+              at: now(), role, parentRecording: env.CREW_PARENT_RECORDING, agent: agentName, spawnId, model, usage, usageReason, outcome,
             }))}\n`)
           }
         } catch { /* nothing to do */ }

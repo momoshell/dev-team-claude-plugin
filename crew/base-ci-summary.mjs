@@ -1,4 +1,4 @@
-// Journal summaries only. Keep in sync with visualizer/web/src/lib/base-ci-summary.js.
+// Journal summaries shared by the CLI and visualizer.
 export function summarizeBaseCi(runs) {
   const bases = new Map(), stops = new Map()
   for (const run of runs) {

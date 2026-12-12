@@ -3,7 +3,7 @@ import { lstatSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { isAbsolute, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { validateEnvelope } from '../crew/protocols.mjs'
-import { CHECKOUT, SCOPE_BACKFILL, addWorktree, advisorRows, callSeat, errText, git, loadCorpus, loadEnvelope, parseCli, readCellFile, readJournal, rewriter, rowKinds, runReplay, seatDefinition, sleepMs, validateArms, validateCell, writeJournalStart } from './replay-common.mjs'
+import { CHECKOUT, addWorktree, advisorRows, callSeat, errText, git, loadCorpus, loadEnvelope, parseCli, readCellFile, readJournal, rewriter, rowKinds, runReplay, seatDefinition, sleepMs, stagePlannerFiles, validateArms, validateCell, writeJournalStart } from './replay-common.mjs'
 
 function prepare({ lane, outDir, onCleanup, deps }) {
   const { dir, manifest } = loadCorpus(lane, deps.corpusDir)
@@ -29,17 +29,8 @@ function prepare({ lane, outDir, onCleanup, deps }) {
   const reset = git(['-C', tree, 'reset', '--mixed', reviewBase])
   if (reset.status !== 0) throw new Error(`git reset failed: ${reset.stderr}`)
   writeJournalStart(task, deps.sleepMs ?? sleepMs)
-  for (const name of ['plan.md', 'gate.mjs', 'planner-1.json', 'lean.json']) writeFileSync(join(task, name), rewrite(readFileSync(join(dir, name), 'utf8')))
-  const file = join(task, 'planner-1.json')
-  const ret = JSON.parse(readFileSync(file, 'utf8'))
-  ret.details ??= {}
-  if (SCOPE_BACKFILL[lane]) {
-    ret.details.files_in_scope ??= SCOPE_BACKFILL[lane]
-    ret.details.validation_lane ??= `node --test ${SCOPE_BACKFILL[lane].filter((f) => f.endsWith('.test.mjs')).join(' ')}`
-  }
-  ret.details.gate_cmd ??= `node ${join(task, 'gate.mjs')}`
-  writeFileSync(file, JSON.stringify(ret, null, 2))
-  return { prompt, briefText: readFileSync(join(dir, 'brief.md'), 'utf8'), cwd: tree, taskDir: task, returnName, plan: ret.details, knownDefect: manifest.knownDefect ?? null }
+  const plan = stagePlannerFiles({ dir, task, rewrite, lane, gateCmd: `node ${join(task, 'gate.mjs')}` })
+  return { prompt, briefText: readFileSync(join(dir, 'brief.md'), 'utf8'), cwd: tree, taskDir: task, returnName, plan, knownDefect: manifest.knownDefect ?? null }
 }
 
 function seed(tree, rows, check) {

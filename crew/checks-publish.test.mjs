@@ -2,9 +2,10 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { git, scratchDir } from '../test/helpers.mjs'
 import { CHECK_REASONS, commitChanges, openPullRequest, rebaseBranch, runSuite } from './checks.mjs'
+import { withBaseWorktree } from './proof.mjs'
 
 const reasonOf = (result) => {
   assert.ok(result.reason === null || CHECK_REASONS.includes(result.reason), `reason ${result.reason} is outside the closed vocabulary`)
@@ -254,7 +255,7 @@ test('rebaseBranch with a generated declaration stops rebase-conflict on an unde
 
 // MUTATION: run the regenerate command in the checkout instead of the scratch worktree.
 test('rebaseBranch runs the regenerate command in a scratch worktree, so ignored files in the checkout survive a green or failed regenerate and are never committed', async () => {
-  for (const mode of ['green', 'failed', 'collision']) {
+  for (const mode of ['green', 'failed', 'collision', 'truncated-list']) {
     const cwd = laneRepo({ 'gen.txt': 'base\n', '.gitignore': '*.log\n' })
     writeFileSync(join(cwd, 'gen.txt'), 'lane\n')
     git(cwd, 'commit', '-qam', 'lane')
@@ -269,11 +270,41 @@ test('rebaseBranch runs the regenerate command in a scratch worktree, so ignored
       ? "const fs=require('fs'); fs.writeFileSync('.gitignore',''); fs.writeFileSync('out.log','theirs'); fs.writeFileSync('gen.txt','rebuilt\\n')"
       : `const fs=require('fs'); fs.writeFileSync('keep.log','theirs'); ${mode === 'failed' ? 'process.exit(1)' : "fs.writeFileSync('gen.txt','rebuilt\\n')"}`
     const paths = mode === 'collision' ? ['gen.txt', '.gitignore', 'out.log'] : ['gen.txt']
-    const result = await rebaseBranch({ cwd, base: 'main', generated: { paths, command: process.execPath, args: ['-e', source] } })
-    assert.equal(result.status, mode === 'green' ? 'green' : 'red', JSON.stringify(result))
+    const registrations = git(cwd, 'worktree', 'list', '--porcelain', '-z')
+    const truncated = `${registrations.split('\0', 1)[0]}\0`
+    const list = ['worktree', 'list', '--porcelain', '-z']
+    const run = through((spec) => mode === 'truncated-list' && spec.command === 'git' && spec.args.join(' ') === list.join(' ') ? FAKE_OK(truncated) : undefined)
+    const result = await rebaseBranch({ cwd, base: 'main', generated: { paths, command: process.execPath, args: ['-e', source] } }, { run })
+    assert.equal(result.status, mode === 'green' ? 'green' : mode === 'truncated-list' ? 'unmeasured' : 'red', JSON.stringify(result))
     if (mode === 'green') {
       assert.ok(!git(cwd, 'ls-tree', '-r', '--name-only', 'HEAD').split('\n').includes('keep.log'))
       assert.equal(readFileSync(join(cwd, 'gen.txt'), 'utf8'), 'rebuilt\n')
+    } else if (mode === 'truncated-list') {
+      assert.equal(result.reason, 'cleanup-unproven')
+      assert.deepEqual(snapshot(cwd), before)
+      assert.equal(git(cwd, 'worktree', 'list', '--porcelain', '-z'), registrations)
+
+      const controller = new AbortController(), calls = []
+      let root, worked = false
+      try {
+        const proof = await withBaseWorktree({ cwd, base: 'HEAD', signal: controller.signal, runCommand: (spec) => {
+          calls.push(spec)
+          if (spec.args.includes('add')) {
+            root = spec.args.at(-2)
+            mkdirSync(root)
+            controller.abort()
+            return FAKE_BAD
+          }
+          return FAKE_OK(truncated)
+        } }, () => { worked = true })
+        assert.equal(calls.length, 2)
+        assert.equal(calls[0].signal, controller.signal)
+        assert.deepEqual(calls[1].args, list)
+        assert.equal(calls[1].signal, undefined)
+        assert.equal(worked, false)
+        assert.deepEqual(proof, { status: 'unmeasured', reason: 'cleanup-unproven', kept: root })
+        assert.ok(existsSync(root))
+      } finally { if (root) rmSync(dirname(root), { recursive: true, force: true }) }
     } else {
       assert.equal(result.reason, mode === 'failed' ? 'rebase-conflict' : 'dirty-worktree')
       if (mode === 'failed') assert.equal(result.regenerate, 'regenerate-failed')

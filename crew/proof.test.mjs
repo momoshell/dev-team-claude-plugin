@@ -1,9 +1,10 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { git, scratchDir } from '../test/helpers.mjs'
-import { proveTests, testEvents, testState } from './proof.mjs'
+import { prepareBaseProof, proveTests, testEvents, testState } from './proof.mjs'
 import { runSuite } from './checks.mjs'
 
 test('proveTests preserves suspension credit across runner and cleanup results', async () => {
@@ -446,6 +447,29 @@ test('a test in a package the build adds is proven as base-package-absent when t
   const unsafe = await proveTests({ cwd, tests: [{ file: 'crates/new/tests/x.xml', title: 'works' }] })
   assert.deepEqual(unsafe.rows[0].base, { state: null, reason: 'base-build-unmeasured' })
   assert.equal(unsafe.rows[0].proven, false)
+
+  const cases = [[newPackageProof(), 'crates/new/tests/x.xml', 'base-package-absent'], [newTestFileProof(), 'crates/a/tests/m.xml', 'base-test-absent']]
+  const bin = scratchDir('proof-discovery-shim-'), prior = process.env.PATH
+  const gitPath = execFileSync('which', ['git'], { encoding: 'utf8' }).trim()
+  writeFileSync(join(bin, 'git'), `#!/bin/sh\nif [ "$1 $2 $3" = "--no-replace-objects rev-parse --verify" ] && [ "$5" = 'HEAD^{commit}' ]; then exit 1; fi\nexec "${gitPath}" "$@"\n`, { mode: 0o755 })
+  try {
+    process.env.PATH = `${bin}:${prior}`
+    for (const [cwd, file, reason] of cases) for (const lookupFails of [false, true]) {
+      let lookups = 0
+      const fallback = await proveTests({ cwd, base: 'HEAD', tests: [{ file, title: 'works' }] }, { runSuite: (spec) => {
+        if (spec.command === 'git' && spec.args.includes('--literal-pathspecs')) {
+          lookups++
+          assert.ok(spec.args.includes('HEAD'))
+          if (lookupFails) return { status: 'red', reason: 'exit-nonzero', stdout: '' }
+        }
+        return runSuite(spec)
+      } })
+      assert.equal(lookups, cwd === cases[1][0] ? 2 : 1)
+      assert.deepEqual(fallback.rows[0].base, { state: null, reason: lookupFails ? 'base-build-unmeasured' : reason })
+      assert.deepEqual(fallback.rows[0].build, { state: 'green', reason: null })
+      assert.equal(fallback.rows[0].proven, !lookupFails)
+    }
+  } finally { if (prior === undefined) delete process.env.PATH; else process.env.PATH = prior }
 })
 
 test('a new package manifest listed in support still reads base-package-absent', async () => {
@@ -527,26 +551,36 @@ test('setup runs in the old-source worktree before the runner and a failing setu
   const calls = []
   const result = await proveTests({ cwd, tests, timeoutMs: 10_000 }, { runSuite: (spec) => { calls.push(spec); return runSuite(spec) } })
   assert.deepEqual(calls.filter(({ args }) => args[0] === 'worktree-setup.mjs'), [
-    { cwd: calls[0].args[4], command: 'node', args: ['worktree-setup.mjs', '{cwd}'], timeoutMs: 600_000 },
+    { cwd: calls[0].args.at(-2), command: 'node', args: ['worktree-setup.mjs', '{cwd}'], timeoutMs: 600_000 },
   ])
   assert.deepEqual(result.rows.map((row) => row.base.state), ['green', 'green'])
   assert.deepEqual(result.rows.map((row) => row.build.state), ['green', 'green'])
   assert.equal(readFileSync(join(cwd, 'ready'), 'utf8'), 'build')
   assert.equal(existsSync(join(cwd, 'prepared')), false)
-  for (const worktreeSetup of [undefined, 'node -e process.exit(1)']) {
+  for (const reason of [undefined, 'exit-nonzero', 'timeout', 'spawn-error', 'output-limit', 'runner-threw']) {
     const failing = scratchDir('proof-setup-fail-')
     git(failing, 'init', '-q'); mkdirSync(join(failing, '.crew'))
+    const worktreeSetup = reason ? 'node -e process.exit(1)' : undefined
     const setup = worktreeSetup ? 'node -e 0' : 'node missing.mjs'
-    writeFileSync(join(failing, '.crew/project.json'), JSON.stringify({ worktreeSetup, proof: [{ match: '**/*.xml', setup, run: 'cp {file} {report}' }] }))
+    const injected = reason && reason !== 'exit-nonzero'
+    writeFileSync(join(failing, '.crew/project.json'), JSON.stringify({ worktreeSetup, proof: [{ match: '**/*.xml', setup, ...(injected ? { build: 'node -e 0' } : {}), run: 'cp {file} {report}' }] }))
     git(failing, 'add', '.'); git(failing, '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-qm', 'base')
     mkdirSync(join(failing, 'tests')); writeFileSync(join(failing, 'tests/report.xml'), readFileSync(join(cwd, 'tests/report.xml')))
-    const commands = []
-    const failed = await proveTests({ cwd: failing, tests }, { runSuite: (spec) => {
-      commands.push([spec.command, ...spec.args.slice(0, 2)].join(' '))
+    const commands = [], observed = []
+    const failed = await proveTests({ cwd: failing, tests }, { onWorktreeSetup: (result) => observed.push(result), runSuite: (spec) => {
+      commands.push([spec.command, ...spec.args.filter((arg) => arg !== '--no-replace-objects').slice(0, 2)].join(' '))
+      if (spec.timeoutMs === 600_000 && injected) {
+        if (reason === 'runner-threw') throw new Error('setup runner failed')
+        return { status: 'unmeasured', reason }
+      }
       return runSuite(spec)
     } })
     assert.equal(failed.status, 'unmeasured'); assert.equal(failed.reason, 'setup-failed')
-    if (worktreeSetup) assert.deepEqual(commands, ['git worktree add', worktreeSetup, 'git worktree remove'])
+    assert.equal(failed.setupReason, reason)
+    assert.deepEqual(observed, reason ? [{ command: worktreeSetup, status: injected ? 'unmeasured' : 'red', reason }] : [])
+    if (reason === 'exit-nonzero') assert.deepEqual(commands, ['git worktree add', worktreeSetup, 'git worktree remove'])
+    if (injected) assert.deepEqual(commands.filter((command) => !command.startsWith('git ')), [worktreeSetup])
+    assert.equal(commands.filter((command) => command === 'git worktree add').length, commands.filter((command) => command === 'git worktree remove').length)
     assert.equal(git(failing, 'worktree', 'list').trim().split('\n').length, 1)
   }
 })
@@ -571,10 +605,15 @@ test('a body failure on the old source and a pass on the build proves the test',
   writeFileSync(join(cwd, 'lib/add.mjs'), 'export const add = () => 0\n')
   writeFileSync(join(cwd, 'lib/add.test.mjs'), "import test from 'node:test'\nimport assert from 'node:assert/strict'\nimport { add } from './add.mjs'\ntest('add is a function', () => assert.equal(typeof add, 'function'))\n")
   git(cwd, 'add', '.'); git(cwd, '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-qm', 'base')
+  const base = git(cwd, 'rev-parse', 'HEAD').trim()
   writeFileSync(join(cwd, 'lib/add.mjs'), 'export const add = () => 1\n')
+  git(cwd, 'add', 'lib/add.mjs'); git(cwd, 'commit', '-qm', 'replacement')
+  git(cwd, 'replace', base, 'HEAD')
   writeFileSync(join(cwd, 'lib/add.test.mjs'), "import test from 'node:test'\nimport assert from 'node:assert/strict'\nimport { add } from './add.mjs'\ntest('add is a function', () => assert.equal(typeof add, 'function'))\ntest('add returns one', () => assert.equal(add(), 1))\n")
-  const result = await proveTests({ cwd, tests: ['add returns one', 'add is a function'].map((title) => ({ file: 'lib/add.test.mjs', title })) })
+  const result = await proveTests({ cwd, base, tests: ['add returns one', 'add is a function'].map((title) => ({ file: 'lib/add.test.mjs', title })) })
   assert.equal(result.status, 'red')
+  assert.equal(result.rows[0].base.state, 'red')
+  assert.equal(result.rows[0].build.state, 'green')
   assert.equal(result.rows[0].proven, true)
   assert.equal(result.rows[1].reason, 'proof-not-red-on-base')
 })
@@ -683,17 +722,47 @@ test('testState refuses missing, ambiguous, skipped, todo, hook and cancelled re
   for (const [events, reason] of [[[], 'missing'], [[{}, {}], 'ambiguous'], [[{ skip: true }], 'skipped'], [[{ todo: true }], 'todo'], [[{ failureType: 'hookFailed' }], 'hook-failed'], [[{ failureType: 'cancelledByParent' }], 'cancelled']]) assert.equal(testState(events).reason, reason)
 })
 
-test('unsupported runners and symlinked paths are refused without outside writes', async () => {
+test('unsupported runners and symlinked paths are refused without outside writes', { timeout: 10_000 }, async () => {
   const cwd = scratchDir('proof-path-'), outside = scratchDir('proof-outside-')
   git(cwd, 'init', '-q'); symlinkSync(outside, join(cwd, 'parent'))
+  mkdirSync(join(cwd, '.crew'))
+  writeFileSync(join(cwd, '.crew/project.json'), JSON.stringify({ worktreeSetup: 'node -e process.exit(1)', proof: [{ match: 'parent/**', build: 'node -e 0', run: 'cp {file} {report}' }] }))
   git(cwd, 'add', '.'); git(cwd, '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-qm', 'base')
   rmSync(join(cwd, 'parent')); mkdirSync(join(cwd, 'parent'))
   writeFileSync(join(cwd, 'parent/a.test.mjs'), 'test')
   writeFileSync(join(cwd, 'actual.mjs'), 'test'); symlinkSync('actual.mjs', join(cwd, 'link.mjs'))
   writeFileSync(join(outside, 'sentinel'), 'keep')
-  const result = await proveTests({ cwd, tests: [{ file: 'x.ts', title: 'x' }, { file: 'link.mjs', title: 'x' }, { file: 'parent/a.test.mjs', title: 'x' }] })
+  const calls = [], tests = ['x.ts', 'link.mjs', 'parent/a.test.mjs'].map((file) => ({ file, title: 'x' }))
+  const result = await proveTests({ cwd, tests }, { runSuite: (spec) => {
+    calls.push(spec.command)
+    return runSuite(spec)
+  } })
+  assert.deepEqual([result.status, result.reason], ['red', 'proof-unproven'])
+  assert.deepEqual(calls.filter((command) => command !== 'git'), [])
   assert.deepEqual(result.rows.map((r) => r.reason), ['unsupported-runner', 'unsafe-path', 'unsafe-path'])
   assert.equal(readFileSync(join(outside, 'sentinel'), 'utf8'), 'keep')
+  assert.deepEqual(readdirSync(outside), ['sentinel'])
+
+  const base = git(cwd, 'rev-parse', 'HEAD').trim(), started = Promise.withResolvers()
+  let cancelled = false
+  const preparedBase = prepareBaseProof({ cwd, base }, { runSuite: (spec) => {
+    if (spec.timeoutMs !== 600_000) return runSuite(spec)
+    const finished = Promise.withResolvers()
+    spec.signal.addEventListener('abort', () => {
+      cancelled = true
+      finished.resolve({ status: 'cancelled', reason: 'cancelled' })
+    }, { once: true })
+    started.resolve()
+    return finished.promise
+  } })
+  try {
+    await started.promise
+    const speculative = await proveTests({ cwd, base, tests }, { preparedBase })
+    assert.equal(cancelled, true)
+    assert.equal(speculative.reason, 'proof-unproven')
+    assert.deepEqual(speculative.rows, result.rows)
+    assert.equal(Object.hasOwn(speculative, 'build'), false)
+  } finally { await preparedBase.dispose() }
 })
 
 // MUTATION: delete the tmp dir even when the worktree is kept.

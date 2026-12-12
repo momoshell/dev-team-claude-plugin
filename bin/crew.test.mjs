@@ -92,6 +92,19 @@ test('onboard --check writes .crew/project.json only when the pass probe reads g
     const failed = crew(['onboard', '--check', draft, '--checkout', repo], { cwd: root, env })
     assert.equal(failed.status, 1, failed.stderr + failed.stdout)
     assert.equal(existsSync(join(repo, '.crew/project.json')), false)
+
+    entry.calibrate.text = entry.calibrate.text.replace("test('fails', () => {})", "test('fails', () => assert.fail())")
+    writeFileSync(draft, JSON.stringify({ suite: 'npm test', worktreeSetup: 'node -e process.exit(1)', proof: [{ ...entry, build: 'node -e 0' }] }))
+    fakeBin(root, 'git', `if [ "$1 $2" = "worktree remove" ]; then exit 1; fi\nexec "${gitPath}" "$@"`)
+    const kept = () => git(repo, 'worktree', 'list', '--porcelain').split('\n').filter((line) => line.startsWith(`worktree ${root}/crew-onboard-`)).map((line) => line.slice('worktree '.length))
+    try {
+      const refused = crew(['onboard', '--check', draft, '--checkout', repo], { cwd: root, env: { ...env, TMPDIR: root } })
+      assert.equal(refused.status, 1, refused.stderr + refused.stdout)
+      assert.match(refused.stdout, /probe\/\*\*: worktreeSetup: exit-nonzero/)
+      assert.equal(kept().length, 1)
+      assert.ok(refused.stdout.includes(`; kept ${kept()[0]}`), refused.stdout)
+      assert.equal(existsSync(join(repo, '.crew/project.json')), false)
+    } finally { for (const path of kept()) git(repo, 'worktree', 'remove', '--force', '--force', path) }
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 

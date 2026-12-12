@@ -51,7 +51,8 @@ function planningPolicyDefect(project) {
   return null
 }
 const validMaxActiveLanes = (n) => n === undefined || (Number.isSafeInteger(n) && n > 0)
-const validProject = (p) => p && typeof p === 'object' && !Array.isArray(p) && typeof p.suite === 'string' && p.suite.trim() && !/["'\\\0]/.test(p.suite) && Array.isArray(p.proof) && p.proof.every(validProofEntry) && (p.suiteLock === undefined || typeof p.suiteLock === 'boolean') && (p.suiteTimeoutMs === undefined || validTimeout(p.suiteTimeoutMs)) && (p.proofTimeoutMs === undefined || validTimeout(p.proofTimeoutMs)) && (p.builderChecks === undefined || validBuilderChecks(p.builderChecks)) && validWorktreeSetup(p)
+const PROJECT_KEYS = Object.freeze(['suite', 'proof', 'suiteLock', 'suiteTimeoutMs', 'proofTimeoutMs', 'builderChecks', 'worktreeSetup', 'suiteGate', 'ciTimeoutMs', 'maxActiveLanes', 'suiteSlots', 'reviewPartLines', 'fastChecks', 'fastChecksTimeoutMs', 'environmentSignatures', 'protectedPaths', 'laneOverlapStop', ...Object.keys(PLANNING_POLICIES)])
+const validProject = (p, record = false) => p && typeof p === 'object' && !Array.isArray(p) && Object.keys(p).every((key) => PROJECT_KEYS.includes(key) || (record && key === 'onboarded')) && typeof p.suite === 'string' && p.suite.trim() && !/["'\\\0]/.test(p.suite) && Array.isArray(p.proof) && p.proof.every(validProofEntry) && (p.suiteLock === undefined || typeof p.suiteLock === 'boolean') && (p.suiteTimeoutMs === undefined || validTimeout(p.suiteTimeoutMs)) && (p.proofTimeoutMs === undefined || validTimeout(p.proofTimeoutMs)) && (p.builderChecks === undefined || validBuilderChecks(p.builderChecks)) && validWorktreeSetup(p)
   && (p.suiteSlots === undefined || validSuiteSlots(p.suiteSlots)) && validMaxActiveLanes(p.maxActiveLanes)
   && (p.reviewPartLines === undefined || validReviewPartLines(p.reviewPartLines))
   && validSuiteGate(p.suiteGate) && (p.ciTimeoutMs === undefined || validTimeout(p.ciTimeoutMs))
@@ -87,7 +88,7 @@ export function requireOnboarded(checkout, read = readRegular) {
   const defect = planningPolicyDefect(p)
   if (defect) throw new OnboardRefusal('onboarding-stale', `${path}: ${defect}`)
   if (!Object.hasOwn(p, 'onboarded')) throw new OnboardRefusal('not-onboarded')
-  if (!validProject(p) || !p.onboarded || typeof p.onboarded !== 'object' || (p.onboarded.hash !== projectHash(p) && (Object.hasOwn(p, 'worktreeSetup') || p.proof.some((e) => Object.hasOwn(e, 'build')) || p.onboarded.hash !== nullListHash(p)))) throw new OnboardRefusal('onboarding-stale')
+  if (!validProject(p, true) || !p.onboarded || typeof p.onboarded !== 'object' || (p.onboarded.hash !== projectHash(p) && (Object.hasOwn(p, 'worktreeSetup') || p.proof.some((e) => Object.hasOwn(e, 'build')) || p.onboarded.hash !== nullListHash(p)))) throw new OnboardRefusal('onboarding-stale')
   return { suite: p.suite, proof: p.proof, hash: p.onboarded.hash, suiteTimeoutMs: p.suiteTimeoutMs ?? SUITE_TIMEOUT_DEFAULT_MS, proofTimeoutMs: p.proofTimeoutMs ?? PROOF_TIMEOUT_DEFAULT_MS, ...(p.suiteLock === undefined ? {} : { suiteLock: p.suiteLock }), ...(p.builderChecks === undefined ? {} : { builderChecks: p.builderChecks }), ...(p.worktreeSetup === undefined ? {} : { worktreeSetup: p.worktreeSetup }),
     ...(p.verificationBoundary === undefined ? {} : { verificationBoundary: p.verificationBoundary }),
     ...(p.baseGaps === undefined ? {} : { baseGaps: p.baseGaps }),
@@ -102,39 +103,61 @@ export function requireOnboarded(checkout, read = readRegular) {
 }
 
 export async function checkOnboarding({ checkout, draft, timeoutMs = 120_000 }) {
-  let rows = [], tmp, root, added = false, cleanupFailed = false
+  let rows = [], project
+  const trees = []
+  const refuse = (error) => {
+    if (!rows.length) rows.push({ match: 'draft', reason: error.message })
+    else for (const row of rows) if (!row.reason || row.reason === 'not-run') row.reason = error.message
+  }
+  const git = (args) => runSuite({ cwd: checkout, command: 'git', args: ['worktree', ...args], timeoutMs })
   try {
     const p = JSON.parse(readFileSync(draft, 'utf8'))
-    if (!validProject(p)) throw new Error('invalid suite or proof')
-    const defect = planningPolicyDefect(p)
+    if (!Array.isArray(p?.proof) || !p.proof.every((e) => e && typeof e === 'object' && !Array.isArray(e))) throw new Error('invalid suite or proof')
+    const probes = p.proof.map((e) => e.calibrate)
+    project = { ...p, proof: p.proof.map(({ calibrate, ...entry }) => entry) }
+    if (!validProject(project)) throw new Error('invalid suite or proof')
+    const defect = planningPolicyDefect(project)
     if (defect) throw new Error(`${draft}: ${defect}`)
-    rows = p.proof.map((e) => ({ match: e.match, reason: 'not-run' }))
-    for (const [i, e] of p.proof.entries()) {
-      const c = e.calibrate
-      if (!c || typeof c !== 'object' || typeof c.file !== 'string' || !literalRelative(c.file) || typeof c.text !== 'string' || !c.text || typeof c.pass !== 'string' || !c.pass.trim() || typeof c.fail !== 'string' || !c.fail.trim() || c.pass === c.fail || p.proof.findIndex((entry) => matchesGlob(c.file, entry.match)) !== i) throw new Error(`invalid calibration for ${e.match}`)
+    rows = project.proof.map((e) => ({ match: e.match, reason: 'not-run' }))
+    for (const [i, c] of probes.entries()) {
+      if (!c || typeof c !== 'object' || typeof c.file !== 'string' || !literalRelative(c.file) || typeof c.text !== 'string' || !c.text || typeof c.pass !== 'string' || !c.pass.trim() || typeof c.fail !== 'string' || !c.fail.trim() || c.pass === c.fail || project.proof.findIndex((entry) => matchesGlob(c.file, entry.match)) !== i) throw new Error(`invalid calibration for ${rows[i].match}`)
     }
-    tmp = mkdtempSync(join(tmpdir(), 'crew-onboard-'))
-    root = join(tmp, 'tree')
-    const add = await runSuite({ cwd: checkout, command: 'git', args: ['worktree', 'add', '--detach', '--quiet', root, 'HEAD'], timeoutMs })
-    if (add.status !== 'green') throw new Error(`worktree add: ${add.reason ?? add.status}`)
-    added = true
-    if (p.proof.some((e) => e.build)) {
-      if (p.worktreeSetup) {
-        const [command, ...args] = p.worktreeSetup.trim().split(/\s+/)
-        const setup = await runSuite({ cwd: root, command, args, timeoutMs: WORKTREE_SETUP_TIMEOUT_MS })
+    const proofTimeout = project.proofTimeoutMs ?? timeoutMs
+    const open = async () => {
+      const tmp = mkdtempSync(join(tmpdir(), 'crew-onboard-')), root = join(tmp, 'tree')
+      const tree = { tmp, root, async run(command, args, budget = proofTimeout) {
+        const result = await runSuite({ cwd: root, command, args, timeoutMs: budget })
+        if (result.cleanup === 'unproven') tree.keep = true
+        return result
+      } }
+      trees.push(tree)
+      const add = await git(['add', '--detach', '--quiet', root, 'HEAD'])
+      tree.keep = add.cleanup === 'unproven'
+      tree.added = add.status === 'green'
+      if (!tree.added) throw new Error(`worktree add: ${add.reason ?? add.status}`)
+      if (project.worktreeSetup) {
+        const [command, ...args] = project.worktreeSetup.trim().split(/\s+/)
+        const setup = await tree.run(command, args, WORKTREE_SETUP_TIMEOUT_MS)
         if (setup.status !== 'green') throw new Error(`worktreeSetup: ${setup.reason ?? setup.status}`)
       }
-      for (const [i, e] of p.proof.entries()) {
-        if (!e.build) continue
-        const [command, ...args] = e.build.trim().split(/\s+/)
-        const build = await runSuite({ cwd: root, command, args, timeoutMs: p.proofTimeoutMs ?? timeoutMs })
-        if (build.status !== 'green') rows[i].reason = `build: ${build.reason ?? build.status}`
-      }
-      if (rows.some((row) => row.reason !== 'not-run')) return { status: 'red', rows }
+      return tree
     }
-    for (const [i, e] of p.proof.entries()) {
+    const builds = new Map()
+    for (const [i, e] of project.proof.entries()) {
+      if (!e.build) continue
+      const tree = await open()
+      builds.set(i, tree)
+      const [command, ...args] = e.build.trim().split(/\s+/)
+      const build = await tree.run(command, args)
+      if (build.status !== 'green') rows[i].reason = `build: ${build.reason ?? build.status}`
+    }
+    if (rows.some((row) => row.reason !== 'not-run')) return { status: 'red', rows }
+    const shared = !rows.length || builds.size !== rows.length ? await open() : null
+    for (const [i, e] of project.proof.entries()) {
+      const tree = builds.get(i) ?? shared, { root, tmp, run } = tree
       try {
-        const c = e.calibrate
+        if (tree.keep) throw new Error('command cleanup unproven')
+        const c = probes[i]
         let path = root
         for (const part of c.file.split('/')) {
           path = join(path, part)
@@ -145,15 +168,15 @@ export async function checkOnboarding({ checkout, draft, timeoutMs = 120_000 }) 
         writeFileSync(path, c.text)
         if (e.setup) {
           const [command, ...args] = e.setup.trim().split(/\s+/)
-          const setup = await runSuite({ cwd: root, command, args, timeoutMs })
+          const setup = await run(command, args)
           if (setup.status !== 'green') throw new Error(`setup: ${setup.reason ?? setup.status}`)
         }
         for (const [side, title, expected] of [['pass', c.pass, 'green'], ['fail', c.fail, 'red']]) {
           const report = join(tmp, `report-${i}-${side}.xml`)
           const values = { file: c.file, title, report, stem: basename(c.file, extname(c.file)) }
           const [command, ...args] = entryCommand(e.run, values)
-          const run = await runSuite({ cwd: root, command, args, timeoutMs })
-          if (run.status === 'unmeasured') throw new Error(`${side}: ${run.reason}`)
+          const result = await run(command, args)
+          if (result.status === 'unmeasured') throw new Error(`${side}: ${result.reason}`)
           let events
           try { events = junitEvents(readFileSync(report, 'utf8')) } catch {}
           const state = testState(events?.filter((event) => title === event.name || (event.classname && (title === `${event.classname}.${event.name}` || title === `${event.classname}::${event.name}`))))
@@ -162,26 +185,23 @@ export async function checkOnboarding({ checkout, draft, timeoutMs = 120_000 }) 
         rows[i].reason = null
       } catch (error) { rows[i].reason = error.message }
     }
-    if (rows.some((row) => row.reason)) return { status: 'red', rows }
-    const proof = p.proof.map(({ calibrate, ...entry }) => entry)
-    // Cleanup must be proven before the project file is written.
-    if (added) {
-      const removed = await runSuite({ cwd: checkout, command: 'git', args: ['worktree', 'remove', '--force', '--force', root], timeoutMs })
-      if (removed.status !== 'green') { cleanupFailed = true; throw new Error(`cleanup: ${removed.reason ?? removed.status}; kept ${root}`) }
-      added = false
+  } catch (error) { refuse(error) } finally {
+    for (const { tmp, root, added, keep } of trees) {
+      let path = root
+      try {
+        if (keep) throw new Error('command cleanup unproven')
+        if (added || lstatSync(join(root, '.git'), { throwIfNoEntry: false })) {
+          const removed = await git(['remove', '--force', '--force', root])
+          if (removed.status !== 'green') throw new Error(removed.reason ?? removed.status)
+        }
+        path = tmp
+        rmSync(tmp, { recursive: true, force: true })
+      } catch (error) { rows.push({ match: 'cleanup', reason: `cleanup failed: ${error.message}; kept ${path}` }) }
     }
-    rmSync(tmp, { recursive: true, force: true }); tmp = null
-    const project = { suite: p.suite, proof, ...(p.suiteLock === undefined ? {} : { suiteLock: p.suiteLock }), ...(p.suiteTimeoutMs === undefined ? {} : { suiteTimeoutMs: p.suiteTimeoutMs }), ...(p.proofTimeoutMs === undefined ? {} : { proofTimeoutMs: p.proofTimeoutMs }), ...(p.builderChecks === undefined ? {} : { builderChecks: p.builderChecks }), ...(p.worktreeSetup === undefined ? {} : { worktreeSetup: p.worktreeSetup }),
-      ...(p.verificationBoundary === undefined ? {} : { verificationBoundary: p.verificationBoundary }),
-      ...(p.baseGaps === undefined ? {} : { baseGaps: p.baseGaps }),
-      ...(p.suiteGate === undefined ? {} : { suiteGate: p.suiteGate }), ...(p.ciTimeoutMs === undefined ? {} : { ciTimeoutMs: p.ciTimeoutMs }),
-      ...(p.maxActiveLanes === undefined ? {} : { maxActiveLanes: p.maxActiveLanes }),
-      ...(p.suiteSlots === undefined ? {} : { suiteSlots: p.suiteSlots }),
-      ...(p.reviewPartLines === undefined ? {} : { reviewPartLines: p.reviewPartLines }),
-      ...(p.fastChecks === undefined ? {} : { fastChecks: p.fastChecks }), ...(p.fastChecksTimeoutMs === undefined ? {} : { fastChecksTimeoutMs: p.fastChecksTimeoutMs }),
-      ...(p.environmentSignatures === undefined ? {} : { environmentSignatures: p.environmentSignatures }),
-      ...(p.protectedPaths === undefined ? {} : { protectedPaths: p.protectedPaths }),
-      ...(p.laneOverlapStop === undefined ? {} : { laneOverlapStop: p.laneOverlapStop }) }
+  }
+  if (rows.some((row) => row.reason)) return { status: 'red', rows }
+  // Cleanup must be proven before the project file is written.
+  try {
     const dir = join(checkout, '.crew'), target = join(dir, 'project.json')
     const dirStat = lstatSync(dir, { throwIfNoEntry: false })
     const fileStat = dirStat?.isDirectory() ? lstatSync(target, { throwIfNoEntry: false }) : null
@@ -197,13 +217,8 @@ export async function checkOnboarding({ checkout, draft, timeoutMs = 120_000 }) 
     }
     return { status: 'green', rows }
   } catch (error) {
-    return { status: 'red', rows: rows.length ? rows.map((row) => ({ ...row, reason: !row.reason || row.reason === 'not-run' ? error.message : row.reason })) : [{ match: 'draft', reason: error.message }] }
-  } finally {
-    if (added && !cleanupFailed) {
-      const removed = await runSuite({ cwd: checkout, command: 'git', args: ['worktree', 'remove', '--force', '--force', root], timeoutMs }).catch(() => null)
-      if (removed?.status !== 'green') { cleanupFailed = true; rows.push({ match: 'cleanup', reason: `cleanup failed; kept ${root}` }) }
-    }
-    if (tmp && !cleanupFailed) try { rmSync(tmp, { recursive: true, force: true }) } catch { rows.push({ match: 'cleanup', reason: 'cleanup failed' }) }
+    refuse(error)
+    return { status: 'red', rows }
   }
 }
 

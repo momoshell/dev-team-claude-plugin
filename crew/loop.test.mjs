@@ -14,7 +14,7 @@ import { main as lanes } from './lanes.mjs'
 import { showLane } from './show.mjs'
 import { resolveAgents } from './agents.mjs'
 import { composeLanePrBody, runSuite } from './checks.mjs'
-import { proveTests } from './proof.mjs'
+import { prepareBaseProof, proveTests } from './proof.mjs'
 
 const PR = { number: 73, url: 'https://example.test/pr/73', state: 'OPEN', headRefName: 'lane', baseRefName: 'main' }
 const finding = { id: 'R1', severity: 'must-fix', location: 'lib.mjs:1', summary: 'Fix the defect', trigger: 'bad input' }
@@ -207,7 +207,7 @@ function fakes(options = {}) {
       : input.args[0] === 'merge-tree' ? { ...green(), stdout: `${'e'.repeat(40)}\0` }
       : input.args.includes('reset') && input.args.includes('--soft') ? resetOrClean(spec.shape === 'finish' && !calls.includes('seat:builder') ? 'base-restore' : 'uncommit', green(), input)
       : input.args.includes('reset') || input.args.includes('clean') ? resetOrClean('discard', options.discard ?? green(), input)
-      : input.args[0] === 'worktree' ? measured(`worktree-${input.args[1]}`, green())(input)
+      : input.args[0] === 'worktree' || (input.args[0] === '--no-replace-objects' && input.args[1] === 'worktree') ? measured(`worktree-${input.args[input.args.indexOf('worktree') + 1]}`, green())(input)
       : input.args.includes('add') ? measured('suite-stage', options.stageResult ?? green())(input)
       : input.args.includes('write-tree') ? measured('checked-tree', options.checkedTree ?? { ...green(), stdout: `${'e'.repeat(40)}\n` })(input)
       : input.args.includes('--no-ext-diff') ? Promise.resolve({ ...green(), stdout: 'lib.mjs\0' })
@@ -237,6 +237,51 @@ function fakes(options = {}) {
   }
   return { spec, deps, calls, rows, requests, tiers, seen, writes, discardArgs, go: () => runLoop(spec, deps) }
 }
+test('proof checks retain base build outcomes across cold fallback', async () => {
+  const cwd = scratchDir('proof-build-records-'), timeoutMs = 5000
+  repoGit(cwd, 'init', '-q'); mkdirSync(join(cwd, '.crew'))
+  const run = 'node runner.mjs {report}'
+  writeFileSync(join(cwd, '.crew/project.json'), JSON.stringify({ proof: [
+    { match: 'other.test.mjs', build: 'prebuild other', run },
+    { match: 'lib.test.mjs', build: 'prebuild lib', run },
+  ] }))
+  writeFileSync(join(cwd, 'runner.mjs'), `import { readFileSync, writeFileSync } from 'node:fs'
+const result = readFileSync('side', 'utf8') === 'base' ? '<failure/>' : ''
+writeFileSync(process.argv[2], '<testsuite><testcase name="works">' + result + '</testcase></testsuite>')
+`)
+  writeFileSync(join(cwd, 'side'), 'base')
+  repoGit(cwd, 'add', '.'); repoGit(cwd, 'commit', '-qm', 'base')
+  const base = repoGit(cwd, 'rev-parse', 'HEAD').trim()
+  writeFileSync(join(cwd, 'side'), 'build')
+  for (const file of ['lib.test.mjs', 'other.test.mjs']) writeFileSync(join(cwd, file), '')
+  for (const [status, reason] of [['red', 'exit-nonzero'], ['green', null], ['unmeasured', 'timeout'], ['unmeasured', 'missing-prebuilt-index']]) {
+    let proof, builds = 0, budget
+    const f = fakes({ deps: { proveTests: async (input, deps) => {
+      const run = (spec) => {
+        if (spec.command !== 'prebuild') return runSuite(spec)
+        if (spec.args[0] === 'other') return green()
+        builds++; budget = spec.timeoutMs
+        return { ...green(), status, reason }
+      }
+      const tests = reason === 'missing-prebuilt-index' ? [{ file: 'other.test.mjs', title: 'works' }] : input.tests
+      const preparedBase = prepareBaseProof({ cwd, base, timeoutMs, tests }, { runSuite: run })
+      try { return proof = await proveTests({ ...input, cwd, base, timeoutMs }, { ...deps, preparedBase, runSuite: run }) }
+      finally { await preparedBase.dispose() }
+    } } })
+    assert.equal((await f.go()).status, 'done', reason)
+    assert.equal(proof.rows[0].base.state, 'red')
+    assert.equal(proof.rows[0].build.state, 'green')
+    assert.equal(proof.rows[0].proven, true)
+    const build = [{ entry: 1, status, reason }]
+    assert.deepEqual(proof.build, build)
+    const check = f.rows.find((r) => r.event === 'check' && r.check === 'proof')
+    assert.equal(check.result.status, 'green')
+    assert.deepEqual(check.result.build, build)
+    assert.equal(builds, reason === 'missing-prebuilt-index' ? 0 : 1)
+    if (builds) assert.equal(budget, timeoutMs)
+  }
+})
+
 test('every seat turn journals one seat-turn row whose unmeasured values are null with one closed reason (#2287)', async () => {
   for (const reject of [false, true]) {
     let state = 0
@@ -2821,9 +2866,9 @@ test('pre-check moves do not spend publishing rechecks (#2403)', async () => {
     if (baseRed) {
       assert.deepEqual(result, stopped('base-red'), tier)
       const { args } = f.seen['worktree-add']
-      const scratch = args[4]
+      const scratch = args.at(-2)
       assert.notEqual(scratch, f.spec.cwd)
-      assert.deepEqual(args, ['worktree', 'add', '--detach', '--quiet', scratch, O])
+      assert.deepEqual(args, ['--no-replace-objects', 'worktree', 'add', '--detach', '--quiet', scratch, O])
       assert.deepEqual(baseRuns, [{ cwd: scratch, command: 'catalogue', args: ['--check'], lane: f.spec.id, timeoutMs: 5000 }])
       assert.deepEqual(f.seen['worktree-remove'].args, ['worktree', 'remove', '--force', '--force', scratch])
       const last = f.rows.at(-1)

@@ -53,7 +53,11 @@ function withPrivateIndex({ lane, cwd, taskDir }, work, reuseFrom = null) {
         timeout: 10_000, killSignal: 'SIGKILL', maxBuffer: 64 * 1024 * 1024,
       })
       if (!result.error && missingStatus !== undefined && result.status === missingStatus) return null
-      if (result.error || result.status !== 0) throw new Error(`git ${args[0]} failed (${result.error?.code ?? result.signal ?? result.status})`)
+      if (result.error || result.status !== 0) {
+        const error = new Error(`git ${args[0]} failed (${result.error?.code ?? result.signal ?? result.status})`)
+        if (result.error?.code) error.code = result.error.code
+        throw error
+      }
       if (reuseFrom && result.stderr.length) throw new Error(`git ${args[0]}: ${result.stderr.toString().trim()}`)
       return result.stdout
     }

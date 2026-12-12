@@ -24,6 +24,7 @@ test('proveTests preserves suspension credit across runner and cleanup results',
       const calls = []
       const result = await proveTests({ cwd, tests: [{ file: 'value.test.mjs', title: 'value' }] }, { runSuite: async (spec) => {
         const run = await runSuite(spec)
+        if (spec.command === 'git' && ['rev-parse', 'ls-tree', 'cat-file'].includes(spec.args[1])) return { ...run, sleep_credited_s: 99 }
         calls.push(spec)
         const cleanup = spec.args[0] === 'worktree' && spec.args[1] === 'remove'
         const fail = kind === 'setup-failed' && spec.args[0] === 'status' || kind === 'timeout' && spec.command === process.execPath || kind === 'cleanup-failed' && cleanup
@@ -551,7 +552,7 @@ test('setup runs in the old-source worktree before the runner and a failing setu
   const calls = []
   const result = await proveTests({ cwd, tests, timeoutMs: 10_000 }, { runSuite: (spec) => { calls.push(spec); return runSuite(spec) } })
   assert.deepEqual(calls.filter(({ args }) => args[0] === 'worktree-setup.mjs'), [
-    { cwd: calls[0].args.at(-2), command: 'node', args: ['worktree-setup.mjs', '{cwd}'], timeoutMs: 600_000 },
+    { cwd: calls.find(({ args }) => args[1] === 'worktree' && args[2] === 'add').args.at(-2), command: 'node', args: ['worktree-setup.mjs', '{cwd}'], timeoutMs: 600_000 },
   ])
   assert.deepEqual(result.rows.map((row) => row.base.state), ['green', 'green'])
   assert.deepEqual(result.rows.map((row) => row.build.state), ['green', 'green'])
@@ -578,7 +579,7 @@ test('setup runs in the old-source worktree before the runner and a failing setu
     assert.equal(failed.status, 'unmeasured'); assert.equal(failed.reason, 'setup-failed')
     assert.equal(failed.setupReason, reason)
     assert.deepEqual(observed, reason ? [{ command: worktreeSetup, status: injected ? 'unmeasured' : 'red', reason }] : [])
-    if (reason === 'exit-nonzero') assert.deepEqual(commands, ['git worktree add', worktreeSetup, 'git worktree remove'])
+    if (reason === 'exit-nonzero') assert.deepEqual(commands, ['git rev-parse --verify', `git ls-tree ${git(failing, 'rev-parse', 'HEAD').trim()}`, 'git cat-file blob', 'git worktree add', worktreeSetup, 'git worktree remove'])
     if (injected) assert.deepEqual(commands.filter((command) => !command.startsWith('git ')), [worktreeSetup])
     assert.equal(commands.filter((command) => command === 'git worktree add').length, commands.filter((command) => command === 'git worktree remove').length)
     assert.equal(git(failing, 'worktree', 'list').trim().split('\n').length, 1)

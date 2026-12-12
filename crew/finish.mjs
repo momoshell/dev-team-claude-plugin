@@ -350,8 +350,9 @@ function reportLane({ lane, root, deps = {} }) {
   }
   const { reason } = last
   d.log(`crew finish: lane=${lane} stop=${reason}${url ? ` ${url}` : ''}`)
-  if (reason === 'seat-escalated' || reason === 'lead-escalated') {
-    const { summary, question } = stopDetails(last.observation)
+  const cause = reason === 'cleanup-unproven' ? last.observation?.stoppedFor : reason
+  if (cause === 'seat-escalated' || cause === 'lead-escalated') {
+    const { summary, question } = stopDetails(reason === cause ? last.observation : last.observation?.observation)
     if (summary !== null) d.log(`Summary: ${summary}`)
     if (question !== null) d.log(`Question:\n${question}`)
   } else if (reason === 'lane-overlap' && typeof last.observation?.question === 'string') {

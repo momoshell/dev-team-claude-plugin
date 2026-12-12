@@ -10,11 +10,12 @@
 // Initial finish, pre-check, prediction and publishing rebases share up to three builder conflict turns per run.
 // After the first turn, the attempted base must differ from the previous turn's base.
 // An unresolved conflict stops rebase-conflict, restoring uncommitted work only when cleanup is proven.
-// A builder escalation after a completed rebase keeps the rebased head and stops seat-escalated.
+// After a completed conflict rebase, route unfinished work and bounce questionless escalations without undoing it.
 // A mechanical finish uses its brief and publishes nothing.
 // Mechanical: rebase -> build -> refresh base -> proof -> suite -> PR. A fix turn repeats checks.
 // With suiteGate: ci, skip the local suite and wait for required checks after loop publication.
 // A red suite or proof with at least 30 seconds of run sleep credit gets one unchanged-tree re-run (ADR-054 §1).
+// A second red stops the lane, including on disjoint and lock-only publishing reproofs.
 // Otherwise a red suite can re-run once on a project-declared environment signature.
 // Finish repairs its first ordinary suite red and stops on a second red or an unmeasured suite.
 // Only the checked tree is committed for publishing; stops checkpoint on a separate ref.
@@ -49,6 +50,7 @@ const MAX_CONFLICT_TURNS = 3
 const MAX_PROGRESS_TURNS = 6
 const WORKTREE_SYMLINK = 'worktree-symlink'
 const FAST_CHECK = 'fast-check'
+const BASE_FAST_CHECK = 'base-fast-check'
 const REVIEW_DIFF_FLAGS = ['--no-ext-diff', '--no-textconv', '--no-renames', '--no-relative', '--ignore-submodules=none']
 const PROOF_UNMEASURED = '- proof: unmeasured'
 const LOCK_FILES = Object.freeze(['Cargo.lock', 'package-lock.json', 'npm-shrinkwrap.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lock', 'bun.lockb', 'go.sum', 'poetry.lock', 'uv.lock', 'Gemfile.lock', 'composer.lock'])
@@ -434,7 +436,7 @@ export async function runLoop(spec, deps = {}) {
   const fixedPlan = isFinish || Boolean(republish)
   const ciGate = spec.suiteGate === 'ci'
   const d = {
-    resolveAgents, mkdir, readFile, stat, lstat, realpath, writeFile, proveTests, runSuite, commitChanges, rebaseBranch, openPullRequest,
+    resolveAgents, mkdir, readFile, stat, lstat, realpath, writeFile, prepareBaseProof, proveTests, runSuite, commitChanges, rebaseBranch, openPullRequest,
     run: runSuite,
     now: Date.now,
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
@@ -442,7 +444,7 @@ export async function runLoop(spec, deps = {}) {
     journal: async (row) => appendFile(join(spec.taskDir, 'journal.jsonl'), `${JSON.stringify(row)}\n`),
     ...deps,
   }
-  const seams = ['runSeat', 'resolveAgents', 'mkdir', 'readFile', 'stat', 'lstat', 'realpath', 'writeFile', 'journal', 'proveTests', 'runSuite', 'commitChanges', 'rebaseBranch', 'openPullRequest', 'run', 'now', 'sleep', 'repoState']
+  const seams = ['runSeat', 'resolveAgents', 'mkdir', 'readFile', 'stat', 'lstat', 'realpath', 'writeFile', 'journal', 'prepareBaseProof', 'proveTests', 'runSuite', 'commitChanges', 'rebaseBranch', 'openPullRequest', 'run', 'now', 'sleep', 'repoState']
   if (!seams.every((name) => typeof d[name] === 'function')) return early('invalid-input')
   let resolved
   try { resolved = d.resolveAgents(spec.tier, undefined, spec.roster?.snapshot ?? spec.roster?.overrides) } catch { return early('seat-unmeasured') }
@@ -573,9 +575,9 @@ export async function runLoop(spec, deps = {}) {
   }
   let preparedBase
   const onWorktreeSetup = (setup) => emit('worktree-setup', setup)
-  const startBaseProof = (base, tests) => {
-    preparedBase = prepareBaseProof({ cwd, base, tests, lane: spec.id, timeoutMs: spec.proofTimeoutMs }, { onWorktreeSetup })
-  }
+  const startBaseProof = (base, tests) => withBudget(spec.proofTimeoutMs, 'proofTimeoutMs', PROOF_TIMEOUT_DEFAULT_MS, ({ timeoutMs }) => {
+    preparedBase = d.prepareBaseProof({ cwd, base, tests, lane: spec.id, timeoutMs }, { onWorktreeSetup, runSuite: d.run })
+  })
   const discardBaseProof = async () => {
     const previous = preparedBase
     preparedBase = undefined
@@ -591,9 +593,10 @@ export async function runLoop(spec, deps = {}) {
     }
     const cleanup = await discardBaseProof()
     const stopReason = cleanup?.reason ?? closed
-    await emit('verdict', { status: 'stopped', reason: stopReason, observation: cleanup ? { ...cleanup, stoppedFor: closed } : observation, stage, ...await checkpoint() })
+    await emit('verdict', { status: 'stopped', reason: stopReason, observation: cleanup ? { ...cleanup, stoppedFor: closed, observation } : observation, stage, ...await checkpoint() })
     return refusal(stopReason)
   }
+  const stopBaseRed = (failure) => stop('base-red', failure, BASE_FAST_CHECK)
   // ADR-055 §7: a raise replaces seats without widening existing round bounds.
   const raise = async (reason, detail, to = 'judge') => {
     if (TIERS.indexOf(tier) >= TIERS.indexOf(to)) return null
@@ -736,23 +739,25 @@ export async function runLoop(spec, deps = {}) {
   const fastCheckTree = async () => {
     try {
       const measured = await (deps.measureWorktreeTree ?? measureWorktreeTree)({ lane: spec.id, cwd, taskDir: spec.taskDir })
-      if (typeof measured === 'string' && HEX_OID.test(measured)) return measured
-    } catch { /* An unknown tree cannot authorize skipping the check. */ }
-    return null
+      if (typeof measured === 'string' && HEX_OID.test(measured)) return { tree: measured }
+    } catch (error) {
+      return { tree: null, treeReason: text(error?.code) ? error.code : 'snapshot-failed', treeError: describe(error).message }
+    }
+    return { tree: null, treeReason: 'invalid-tree' }
   }
   const fastCheck = async (configuredCommand) => {
-    const tree = await fastCheckTree()
+    const measurement = await fastCheckTree()
     const previous = fastMeasurements.get(configuredCommand)
-    const retry = tree !== null && previous?.tree === tree && timedOut(configuredCommand)
+    const retry = measurement.tree !== null && previous?.tree === measurement.tree && timedOut(configuredCommand)
     if (retry && previous.retry === true) return previous.result
     return stage(FAST_CHECK, async () => {
-      const attempt = async (tree, retry) => {
-        const row = retry ? { tree, retry } : { tree }
+      const attempt = async (measurement, retry) => {
+        const row = retry ? { ...measurement, retry } : measurement
         const result = await callCheck(FAST_CHECK, d.run, fastCheckInput(configuredCommand, cwd), { command: true, configuredCommand, row })
         fastMeasurements.set(configuredCommand, { ...row, result })
         return result
       }
-      const result = await attempt(tree, retry)
+      const result = await attempt(measurement, retry)
       return !retry && timedOut(configuredCommand) ? attempt(await fastCheckTree(), true) : result
     })
   }
@@ -760,7 +765,7 @@ export async function runLoop(spec, deps = {}) {
   const checkBaseFailure = async (onto) => {
     // After publication, CI repair keeps its own failure routing; finish cannot return a published lane.
     if (published || !spec.fastChecks?.length || typeof onto !== 'string' || !HEX_OID.test(onto)) return null
-    if (!baseChecks.has(onto)) {
+    if (!baseChecks.has(onto)) await stage(BASE_FAST_CHECK, async () => {
       const runCommand = async (input) => measureCheck(await d.run({ ...input, lane: spec.id }), { command: true, fast: true })
       const result = await withBaseWorktree({ cwd, base: onto, timeoutMs: spec.fastChecksTimeoutMs, runCommand }, async (root) => {
         for (const command of spec.fastChecks) {
@@ -770,8 +775,9 @@ export async function runLoop(spec, deps = {}) {
         return { status: 'green', reason: null }
       })
       baseChecks.set(onto, result)
-      await emit('check', { check: 'base-fast-check', onto, result })
-    }
+      await emit('check', { check: BASE_FAST_CHECK, onto, result })
+      return result
+    })
     const { status, command, outputTail } = baseChecks.get(onto)
     return status === 'red' ? { onto, command, outputTail } : null
   }
@@ -799,6 +805,15 @@ export async function runLoop(spec, deps = {}) {
     return measured.status === 'green' && HEX_OID.test(head) ? { head } : { halt: await stop(measured.reason ?? 'runner-threw', measured) }
   }
 
+  // ADR-055 §12 (#2279): share the free continuations and their cap across builder phases.
+  const continueBuilder = async (envelope, progressed, feedback) => {
+    if (envelope?.status !== 'insufficient' || envelope.details.gap || !progressed
+      || (!isFinish && tier === 'mechanical') || progressTurns >= MAX_PROGRESS_TURNS) return null
+    progressTurns += 1
+    await emit('builder-continue', { id: envelope.id, progressTurns })
+    return [{ id: 'builder-continue', summary: 'Your insufficient names no plan gap in details.gap and your turn changed the worktree: continue the same plan until its tasks are done, or return insufficient naming the gap in details.gap.' }, ...feedback]
+  }
+  const questionFeedback = { id: 'escalate-no-question', summary: 'Name the decision needed from the operator in details.question.' }
   // One role's turn: issue, await, read back, validate (an envelope attempt gets one repair turn that
   // costs no round). Returns { envelope } for a done envelope or { halt }.
   // Non-done returns route under ADR-055 §12; an exhausted bound goes to the lead, unless singleTurn or the lead's own bound stops it.
@@ -847,7 +862,7 @@ export async function runLoop(spec, deps = {}) {
           try { started = d.now() } catch {}
           let turnAfter = null
           try {
-            if (proofBase && !preparedBase) startBaseProof(proofBase)
+            if (proofBase && !preparedBase) await startBaseProof(proofBase)
             try { recording = await d.runSeat(asked, { emit }) } finally {
               try { ended = d.now() } catch {}
               turnAfter = role === 'builder' ? await fingerprint() : null
@@ -931,7 +946,7 @@ export async function runLoop(spec, deps = {}) {
             if (repeatsFailure(failure)) return { halt: await stop('no-progress', failure) }
           }
           if (questionless) {
-            feedback = [{ id: 'escalate-no-question', summary: 'Name the decision needed from the operator in details.question.' }, ...given]
+            feedback = [questionFeedback, ...given]
             continue
           }
           return { envelope: checked.envelope }
@@ -940,12 +955,9 @@ export async function runLoop(spec, deps = {}) {
         held = { reason: checked.envelope.status, envelope: checked.envelope }
       }
       if (hold) return { held }
-      // ADR-055 §12 (#2279): progress without a named gap continues without spending a round.
-      if (role === 'builder' && held.envelope?.status === 'insufficient' && !held.envelope.details.gap && progressed
-        && !singleTurn && (isFinish || tier !== 'mechanical') && progressTurns < MAX_PROGRESS_TURNS) {
-        progressTurns += 1
-        await emit('builder-continue', { id: held.envelope.id, progressTurns })
-        feedback = [{ id: 'builder-continue', summary: 'Your insufficient names no plan gap in details.gap and your turn changed the worktree: continue the same plan until its tasks are done, or return insufficient naming the gap in details.gap.' }, ...given]
+      const continuation = role === 'builder' && !singleTurn && await continueBuilder(held.envelope, progressed, given)
+      if (continuation) {
+        feedback = continuation
         free = true
         continue
       }
@@ -971,7 +983,7 @@ export async function runLoop(spec, deps = {}) {
         const failure = { role, status, details }
         if (repeatsFailure(failure)) return { halt: await stop('no-progress', failure) }
         if (status === 'escalate' && !text(details.question)) {
-          feedback = [{ id: 'escalate-no-question', summary: 'Name the decision needed from the operator in details.question.' }, ...given]
+          feedback = [questionFeedback, ...given]
           continue
         }
         // ADR-055 §12, amended 2026-11-03: only mechanical insufficiency restarts directly.
@@ -1056,7 +1068,7 @@ export async function runLoop(spec, deps = {}) {
     return { envelope }
   }
   // accept releases only a schema-valid envelope the seat itself returned, except a builder insufficient that needs routing.
-  const consultLead = async (role, held, feedback, progressed) => {
+  const consultLead = async (role, held, feedback, progressed, { requireRoute = false } = {}) => {
     if (!seats.lead) return { halt: await stop('lead-unavailable', { role, ...held }) }
     if (planning && !planningEntry) feedback = withGuidance(feedback)
     const mustFix = new Set(feedback.filter((item) => item.severity === 'must-fix').map((item) => `${importedTechFindings.has(item) || secondFindings.includes(item) ? 'tech-lead' : priorFindings.includes(item) ? 'reviewer' : 'loop'}\0${item.id}`))
@@ -1068,7 +1080,7 @@ export async function runLoop(spec, deps = {}) {
       if (asked.halt) return asked
       const { decision, target, question, instructions } = asked.envelope.details
       if (decision === 'escalate') return { halt: await stop('lead-escalated', { role, ...held, lead: asked.envelope, question: question ?? asked.envelope.summary }) }
-      if (decision === 'accept' && !isFinish && tier !== 'mechanical' && role === 'builder' && held.reason === 'insufficient') {
+      if (decision === 'accept' && held.reason === 'insufficient' && (requireRoute || (!isFinish && tier !== 'mechanical' && role === 'builder'))) {
         feedback = [{ id: 'accept-insufficient', summary: 'Route the builder insufficient to builder or planner, or escalate with a question.' }, ...feedback]
         continue
       }
@@ -1181,23 +1193,52 @@ export async function runLoop(spec, deps = {}) {
     const outcome = await rebaseOnBase(onto)
     if (outcome.reason === 'cleanup-unproven') return outcome
     if (outcome.status === 'green' && text(outcome.head)) {
-      const envelope = turn.held?.envelope
-      if (envelope?.status === 'escalate') return { halt: await stop('seat-escalated', { role: 'builder', reason: 'escalate', envelope, question: envelope.details.question }) }
-      if (envelope?.status === 'insufficient' && envelope.details.gap) {
-        if (!fixedPlan && tier === 'mechanical') {
-          const halt = await raise('builder-insufficient', { envelope }, 'build')
-          if (halt) return { halt }
-        }
-        // Only the held turn gets rebase-conflict, which tells the builder to rebase.
-        current[0] = { id: 'rebase-resolved', ...conflict, summary: `The rebase onto ${targetBase} is complete. Keep the conflict resolution in the current tree.` }
-        const decided = await consultLead('builder', turn.held, current, builderMark?.changed === true)
-        if (decided.halt) return decided
-        if (decided.decision === 'bounce') {
-          const bounced = await bounce('builder', decided, envelope, current)
-          return bounced.halt ? bounced : { ...outcome, ...bounced }
-        }
+      let given = [{ id: 'rebase-resolved', ...conflict, summary: `The rebase onto ${targetBase} is complete. Keep the conflict resolution in the current tree and leave it clean.` }, ...feedback]
+      // Validate follow-up work against the same base without taking another conflict slot or undoing the resolution.
+      const revalidate = async () => {
+        if (!HEX_OID.test(outcome.onto ?? '')) return { halt: await stop('runner-threw', outcome) }
+        const local = await readBuildHead()
+        if (local.halt) return local
+        const checked = await rebaseOnBase(outcome.onto, local.head)
+        return checked.status === 'green' ? checked : { halt: await stop(checked.reason, checked) }
       }
-      return outcome
+      let next = turn
+      while (next.held) {
+        const { held } = next, { envelope } = held
+        const progressed = builderMark?.changed === true && !builderMark.refunded
+        const continuation = await continueBuilder(envelope, progressed, given)
+        let retry = continuation
+        if (!retry && envelope?.status === 'escalate') {
+          const { question } = envelope.details
+          if (question?.trim()) return { halt: await stop('seat-escalated', { role: 'builder', reason: 'escalate', envelope, question }) }
+          const failure = { role: 'builder', status: envelope.status, details: envelope.details }
+          if (repeatsFailure(failure)) return { halt: await stop('no-progress', failure) }
+          retry = [questionFeedback, ...given]
+        }
+        if (!retry) {
+          const insufficient = envelope?.status === 'insufficient'
+          const gap = envelope?.details.gap
+          if (next === turn && !insufficient) return outcome
+          if (insufficient && !fixedPlan && tier === 'mechanical') {
+            const halt = await raise('builder-insufficient', { envelope }, 'build')
+            if (halt) return { halt }
+          }
+          if (!envelope && held.reason !== 'round-bound') return { halt: await stop(held.reason, { role: 'builder', ...held }) }
+          const decided = await consultLead('builder', held, given, progressed, { requireRoute: !gap })
+          if (decided.halt) return decided
+          if (decided.decision !== 'bounce') break
+          const bounced = await bounce('builder', decided, envelope ?? last.builder ?? null, given)
+          if (bounced.halt) return bounced
+          if (gap) {
+            const checked = next === turn ? outcome : await revalidate()
+            return { ...checked, ...bounced }
+          }
+          given = retry = bounced.feedback
+        }
+        next = await stage('conflict', () => seatTurn('builder', retry, { free: Boolean(continuation), hold: true }))
+        if (next.halt) return next
+      }
+      return next === turn ? outcome : revalidate()
     }
     await stage('conflict-undo', () => callCheck('conflict-undo', d.run, { cwd, command: 'git', args: ['rebase', '--abort'] }, { command: true }))
     for (const args of [['reset', '--hard', before], ['clean', '-f', '-d']]) {
@@ -1616,7 +1657,7 @@ export async function runLoop(spec, deps = {}) {
               if (moved.halt) return moved.halt
               const cleanup = await discardBaseProof()
               if (cleanup) return stop(cleanup.reason, cleanup)
-              if (namedTests.length && !moved.rebased.feedback) startBaseProof(moved.rebased.onto, namedTests)
+              if (namedTests.length && !moved.rebased.feedback) await startBaseProof(moved.rebased.onto, namedTests)
               await emit('pre-check-base-move', { from: currentBase, onto: moved.rebased.onto, review: !isFinish && tier === 'mechanical' ? 'none' : 'full', counted: isFinish || tier !== 'mechanical' })
               await recordBaseCi(moved.rebased.onto)
               buildBase = currentBase = moved.rebased.onto
@@ -1641,7 +1682,7 @@ export async function runLoop(spec, deps = {}) {
               continue
             }
             const baseFailure = await checkBaseFailure(currentBase)
-            if (baseFailure) return stop('base-red', baseFailure)
+            if (baseFailure) return stopBaseRed(baseFailure)
             const { tests: failingTests, files: failingFiles, testsOmitted, filesOmitted, tail: outputTail } = suiteFailures([check])
             const diagnostics = { command: configuredCommand, failingTests, failingFiles, ...(testsOmitted ? { failingTestsOmitted: testsOmitted } : {}), ...(filesOmitted ? { failingFilesOmitted: filesOmitted } : {}), ...(outputTail.length ? { outputTail } : {}) }
             const failure = { role: 'builder', failure: FAST_CHECK, ...diagnostics }
@@ -1662,7 +1703,7 @@ export async function runLoop(spec, deps = {}) {
         if (!namedTests.length && !isFinish && !testsRequired) proofLines = [tier === 'mechanical' ? '- proof: none, mechanical lane, not reviewed' : '- proof: none, no criterion is machine-checked']
         if (!lockOnly && namedTests.length) {
           const { result: proof, stopAfterRerun, baseFailure } = await proofRun(published ? rebased.onto : candidate ? currentBase : 'HEAD', currentBase)
-          if (baseFailure) return stop('base-red', baseFailure)
+          if (baseFailure) return stopBaseRed(baseFailure)
           if (stopAfterRerun) return stopAfterRerun()
           const rows = Array.isArray(proof.rows) ? proof.rows : []
           const proofOK = proof.status === 'green' && proof.reason === null
@@ -1729,7 +1770,7 @@ export async function runLoop(spec, deps = {}) {
             if (oid !== checkedTree) return stop('dirty-worktree', tree)
             const moved = await moveBuild(status, pendingReviewFeedback(), true, prediction.onto)
             if (moved.halt) return moved.halt
-            if (namedTests.length && !moved.rebased.feedback) startBaseProof(moved.rebased.onto, namedTests)
+            if (namedTests.length && !moved.rebased.feedback) await startBaseProof(moved.rebased.onto, namedTests)
             await recordBaseCi(moved.rebased.onto)
             buildBase = currentBase = moved.rebased.onto
             candidate = reviewedTree = reserveBase = recheckSkip = reviewScope = null
@@ -1933,7 +1974,7 @@ export async function runLoop(spec, deps = {}) {
     // UTF-8 decoding may have replaced path bytes, so these operands are not safe to remove.
     if (dropped.some((path) => path.includes('\uFFFD'))) return stop('paths-unmeasured', publishStatus)
     if (dropped.length) {
-      if (handFinished) return stop('dirty-worktree', publishStatus)
+      if (handFinished) return stop('dirty-worktree', { ...publishStatus, paths: dropped.slice(0, DIRTY_PATHS_MAX) })
       const unstaged = await stage('publish-unstage', () => callCheck('publish-unstage', d.run, { cwd, command: 'git', args: ['--literal-pathspecs', 'rm', '--cached', '--quiet', '--ignore-unmatch', '--', ...dropped] }, { command: true }))
       if (unstaged.status !== 'green') return stop(unstaged.reason, unstaged)
     }
@@ -1948,6 +1989,7 @@ export async function runLoop(spec, deps = {}) {
       if (rebased.feedback) return stop('rebase-conflict', rebased)
       if (rebased.head === expectedHead) return stop('push-unmeasured', { detail: 'rebase did not produce a replacement head' })
       if (rebased.head === rebased.onto) return stop('nothing-to-commit', { head: rebased.head, onto: rebased.onto, committed: expectedHead })
+      await recordBaseCi(rebased.onto)
       currentBase = rebased.onto
       break
     }
@@ -1970,7 +2012,7 @@ export async function runLoop(spec, deps = {}) {
       if (typeof rebased.onto !== 'string' || !HEX_OID.test(rebased.onto)) return stop('runner-threw', rebased)
       if (rebased.head === rebased.onto) return stop('nothing-to-commit', { head: rebased.head, onto: rebased.onto, committed: committed.head })
       // In a standard reproof the parent ref is resolved again at consumption; onto is the expected parent.
-      if (namedTests.length) startBaseProof(rebased.onto, namedTests)
+      if (namedTests.length) await startBaseProof(rebased.onto, namedTests)
       if (fixedPlan || tier !== 'mechanical') {
         if (!isFinish) {
           const scope = { reviewed: committed.head, onto: rebased.onto, rebased: rebased.head, ...(republish ? { oldBase: currentBase } : {}) }
@@ -1993,7 +2035,7 @@ export async function runLoop(spec, deps = {}) {
               const result = await fastCheck(command)
               if (result.status !== 'green') {
                 const baseFailure = result.status === 'red' && await checkBaseFailure(rebased.onto)
-                return baseFailure ? stop('base-red', baseFailure) : stop(result.reason, result)
+                return baseFailure ? stopBaseRed(baseFailure) : stop(result.reason, result)
               }
             }
             const dirty = await checkRebasedTree(rebased.head)
@@ -2011,7 +2053,8 @@ export async function runLoop(spec, deps = {}) {
           const comparable = recheckScope && conflictTurns === conflictsBeforeRebase && before.size === after.size && before.isSubsetOf(after)
           if (comparable && before.isDisjointFrom(baseChanges)) {
             const failed = await reproveCommit(rebased.head, rebased.onto)
-            if (failed?.baseFailure) return stop('base-red', failed.baseFailure)
+            if (failed?.baseFailure) return stopBaseRed(failed.baseFailure)
+            if (failed?.stopAfterRerun) return failed.stopAfterRerun()
             if (baseProofUnmeasured(failed?.result.reason) || ['proof-timeout', 'cleanup-unproven'].includes(failed?.result.reason)) return stop(failed.result.reason, journaled(failed.result))
             if (!failed) {
               recheckSkip = { ...scope, oldBase: currentBase, reason: 'clean-disjoint' }
@@ -2027,7 +2070,8 @@ export async function runLoop(spec, deps = {}) {
               let green = !await checkRebasedTree(rebased.head)
               if (green && namedTests.length) {
                 const failed = await reproveCommit(rebased.head, rebased.onto)
-                if (failed?.baseFailure) return stop('base-red', failed.baseFailure)
+                if (failed?.baseFailure) return stopBaseRed(failed.baseFailure)
+                if (failed?.stopAfterRerun) return failed.stopAfterRerun()
                 if (baseProofUnmeasured(failed?.result.reason) || ['proof-timeout', 'cleanup-unproven'].includes(failed?.result.reason)) return stop(failed.result.reason, journaled(failed.result))
                 green = !failed && !await checkRebasedTree(rebased.head)
               }
@@ -2037,7 +2081,7 @@ export async function runLoop(spec, deps = {}) {
                 const tree = await checkRebasedTree(rebased.head)
                 if (check.status === 'red') {
                   const baseFailure = await checkBaseFailure(rebased.onto)
-                  if (baseFailure) return stop('base-red', baseFailure)
+                  if (baseFailure) return stopBaseRed(baseFailure)
                 }
                 if (tree?.changed) {
                   recheckScope = null
@@ -2096,7 +2140,7 @@ export async function runLoop(spec, deps = {}) {
     } else if (!published && rebased.head !== committed.head) {
       if (!recheckSkip) {
         const failed = await reproveCommit(rebased.head, rebased.onto)
-        if (failed?.baseFailure) return stop('base-red', failed.baseFailure)
+        if (failed?.baseFailure) return stopBaseRed(failed.baseFailure)
         if (failed) return failed.stopAfterRerun ? failed.stopAfterRerun() : stop(failed.result.reason ?? 'runner-threw', journaled(failed.result))
         if (!ciGate) {
           const postCheck = await suiteRun()
@@ -2186,7 +2230,7 @@ export async function runLoop(spec, deps = {}) {
         const ci = await callCheck('ci', (input) => waitForRequiredChecks(input, { run: d.run, now: deps.now, sleep: d.sleep, onProgress }), {
           cwd, pr, head, parent, ciGraceMs, timeoutMs: spec.ciTimeoutMs, reruns,
         }, { row: { action: 'wait', ...(environmentSignature === undefined ? {} : { environmentSignature }) } })
-        if (handFinished || ci.reason !== 'ci-red') return ci
+        if (ci.reason !== 'ci-red') return ci
         const failed = ci.checks.filter(({ bucket }) => bucket === 'fail')
         const failures = []
         for (const check of failed) {
@@ -2245,6 +2289,7 @@ export async function runLoop(spec, deps = {}) {
           if (comparison.reason === 'ci-base-red') baseRed ??= { ...ci, ...comparison, name, link }
         }
         if (baseRed) return baseRed
+        if (handFinished) return ci
         if (!await actions.current(head)) return { ...ci, status: 'unmeasured', reason: 'ci-unmeasured', detail: 'PR head or target could not be reconfirmed' }
         return { repair: failures.map(({ name, link, tests, files, tail, available }) => ({
           name, link, failingTests: tests.slice(0, SUITE_LIST_MAX), failingFiles: files.slice(0, SUITE_LIST_MAX),

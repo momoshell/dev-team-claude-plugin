@@ -4,24 +4,26 @@ import { createServer } from 'node:net'
 import { isAbsolute, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { checkpointGitEnv } from './checkpoint.mjs'
-import { LANE, isObject, parseWorktrees, within } from './lane-core.mjs'
+import { LANE, RUN_OPTIONS, isObject, parseWorktrees, resolveCommonDir, within } from './lane-core.mjs'
 import { baseCiCheck } from './lean-journal-order.mjs'
 import { createLeanSource, journalState } from './lean-source.mjs'
-import { deadRun, parsePidRecord, probeAlive } from './run-pid.mjs'
+import { LAUNCH_PENDING, deadRun, parsePidRecord, probeAlive } from './run-pid.mjs'
 
+export { parseWorktrees, resolveCommonDir } from './lane-core.mjs'
 export const MAX_ACTIVE_LANES = 'max-active-lanes'
 
 function readGit(d, args) {
-  const result = d.spawnSync('git', args, { encoding: 'utf8', timeout: 60_000, maxBuffer: 16 * 1024 * 1024, env: checkpointGitEnv() })
+  const result = d.spawnSync('git', args, { ...RUN_OPTIONS, env: checkpointGitEnv() })
   return !result.error && result.status === 0 ? String(result.stdout ?? '') : ''
 }
 
 export function gitCommonDir(d, checkout) {
-  const path = readGit(d, ['-C', checkout, 'rev-parse', '--path-format=absolute', '--git-common-dir']).replace(/\n$/, '')
-  if (!isAbsolute(path)) throw new Error(`cannot measure the Git common directory in ${checkout}`)
-  try { return d.realpathSync(path) } catch (cause) {
-    throw new Error(`cannot resolve Git common directory ${path}: ${cause.code ?? cause.message}`, { cause })
-  }
+  const text = readGit(d, ['-C', checkout, 'rev-parse', '--path-format=absolute', '--git-common-dir'])
+  return resolveCommonDir(text, (path) => {
+    try { return d.realpathSync(path) } catch (cause) {
+      throw new Error(`cannot resolve Git common directory ${path}: ${cause.code ?? cause.message}`, { cause })
+    }
+  }, () => new Error(`cannot measure the Git common directory in ${checkout}`))
 }
 
 export function gitWorktrees(d, commonDir) {
@@ -108,7 +110,7 @@ function countActive({ crewRoot, commonDir, exclude }, d) {
       try {
         const text = read(join(taskDir, `finish-${rows.lastIndexOf(last)}.claim`), 'utf8')
         const record = parsePidRecord(text)
-        if (text === 'launch pending\n' || (record?.rebase && alive(record.pid, record.startedAt) !== false)) count++
+        if (text === LAUNCH_PENDING || (record?.rebase && alive(record.pid, record.startedAt) !== false)) count++
       } catch { /* no readable publication claim */ }
     } else {
       // If the parent could not append the decision, the new run can still own the stop claim.

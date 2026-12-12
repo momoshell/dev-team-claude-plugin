@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process'
 import { readdirSync, realpathSync } from 'node:fs'
 import { isAbsolute, sep } from 'node:path'
+import { isInside } from './lane-core.mjs'
 
 const linux = process.platform === 'linux'
 const mac = process.platform === 'darwin'
@@ -38,7 +39,7 @@ function macCwds() {
 export function reapWorktreeProcesses(worktree, { alive, sleep, now }) {
   const stopped = [], unproven = [], cwdOnly = [], matches = []
   const root = real(worktree)
-  const inside = (path) => path && (path === root || path.startsWith(`${root}${sep}`))
+  const inside = (path) => path && isInside(root, path, `${root}${sep}`)
   let cwdsChecked = false
   if (root && linux) {
     let entries = []

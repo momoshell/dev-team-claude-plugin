@@ -4,6 +4,12 @@ import { createHash } from 'node:crypto'
 import { lstatSync, readFileSync, readlinkSync, realpathSync } from 'node:fs'
 import { isAbsolute, join, sep } from 'node:path'
 
+export const RUN_OPTIONS = Object.freeze({ encoding: 'utf8', timeout: 60_000, maxBuffer: 16 * 1024 * 1024 })
+export const DEFAULT_WAIT_S = 2400
+export function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+}
+
 export const LANE = /^[a-z0-9][a-z0-9-]{0,62}$/
 export const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
 export function parseJournalRows(text, refuse) {
@@ -27,6 +33,10 @@ export function isoTime(value) {
 
 export const journalTime = (at) => typeof at === 'string' ? isoTime(at) : Number.isFinite(at) ? new Date(at).getTime() : NaN
 
+// Lexical only; callers can keep a literal descendant prefix instead of normalizing the separator.
+export const isInside = (root, path, prefix) => root != null
+  && (path === root || path.startsWith(prefix ?? (root.endsWith(sep) ? root : `${root}${sep}`)))
+
 export function within(root, path) {
   try {
     const base = realpathSync(root), real = realpathSync(path)
@@ -36,6 +46,13 @@ export function within(root, path) {
 
 export const githubRepo = (remote) => /^(?:https:\/\/(?:[^@/\s]+@)?github\.com\/|(?:ssh:\/\/)?git@github\.com[:/])([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/.exec(remote)?.slice(1, 3).join('/').toLowerCase() ?? null
 
+export function resolveCommonDir(text, realpath, onInvalid) {
+  const path = text.replace(/\n$/, '')
+  if (!isAbsolute(path)) throw onInvalid()
+  return realpath(path)
+}
+
+export const refMissing = (result) => result?.status === 2 && !result.error && result.stdout === ''
 export const HEX_OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
 export const validOid = (value) => typeof value === 'string' && HEX_OID.test(value)
 

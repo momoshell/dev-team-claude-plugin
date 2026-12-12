@@ -11,7 +11,7 @@ import { SIGNAL_REFUSAL, signalCommandResult } from '../acp-signal.mjs'
 import { armGrants, PI_AGENT_DIR_ENV, refuse } from './grants.mjs'
 import { resolveBinary, resolveNodeBinary } from './resolve-binary.mjs'
 import { AGENT_ROLES, validateEnvelope } from '../protocols.mjs'
-import { gitRepoState } from '../lane-core.mjs'
+import { DEFAULT_WAIT_S, gitRepoState, isInside } from '../lane-core.mjs'
 import { sampledBudget } from '../host-sleep.mjs'
 import * as claudeAdapter from '../adapters/adapter-claude.mjs'
 import * as piAdapter from '../adapters/adapter-pi.mjs'
@@ -142,8 +142,6 @@ function canonicalWritePath(target, base, real) {
   return current
 }
 
-const inside = (path, root) => root != null && (path === root || path.startsWith(root.endsWith(sep) ? root : `${root}${sep}`))
-
 const epochMs = (value) => {
   if (typeof value === 'number' && Number.isFinite(value)) return value
   if (typeof value !== 'string' || !value.trim()) return null
@@ -244,7 +242,7 @@ export async function runAcpSeat({ definition, cwd, taskDir, prompt, sessionFile
   if (!EFFORTS.includes(definition.effort)) throw new Error(`effort must be one of ${EFFORTS.join(', ')}, got ${JSON.stringify(definition.effort)}`)
   if (definition.role !== undefined && !AGENT_ROLES.includes(definition.role)) throw new Error(`unknown role ${JSON.stringify(definition.role)}`)
   const role = definition.role ?? ROLE
-  const waitS = definition.wait_s === undefined ? 2400 : definition.wait_s
+  const waitS = definition.wait_s === undefined ? DEFAULT_WAIT_S : definition.wait_s
   if (!Number.isSafeInteger(waitS) || waitS <= 0) throw new Error(`wait_s must be a positive safe integer, got ${JSON.stringify(definition.wait_s)}`)
   const writes = WRITES.includes(definition.writes) ? definition.writes : 'none'
   const skills = definition.skills ?? []
@@ -403,12 +401,12 @@ export async function runAcpSeat({ definition, cwd, taskDir, prompt, sessionFile
     if (named.length === 0 || !named.every((value) => value === named[0]) || !nonempty(named[0])) return false
     const target = canonicalWritePath(named[0], workRoot, real)
     if (target == null) return false
-    if (inside(target.toLowerCase(), leanRoot?.toLowerCase())) return false
+    if (isInside(leanRoot?.toLowerCase(), target.toLowerCase())) return false
     if (journal && target.toLowerCase() === journal.toLowerCase()) return false
     const name = basename(target).toLowerCase()
     if (taskRoot && dirname(target).toLowerCase() === taskRoot.toLowerCase() && /^[a-z][a-z0-9-]*-\d+\.json$/i.test(name) && !new RegExp('^' + role + '-\\d+\\.json$', 'i').test(name)) return false
-    if (writes === 'task-dir') return inside(target, taskRoot)
-    if (writes === 'repo') return inside(target, workRoot) || inside(target, taskRoot)
+    if (writes === 'task-dir') return isInside(taskRoot, target)
+    if (writes === 'repo') return isInside(workRoot, target) || isInside(taskRoot, target)
     return false
   }
   const decide = permissionHandler({ permit: seatPermission })

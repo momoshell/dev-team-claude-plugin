@@ -171,8 +171,9 @@ export function showLane({ lane, role, json = false, deps = {} }) {
     archived = crewDir !== null
   }
   const archiveRoot = d.archiveRoot ?? join(dirname(d.crewRoot), '.crew-journal-archive')
+  const source = createLeanSource({ crewRoot: d.crewRoot, archiveRoot })
   if (!crewDir) {
-    const found = createLeanSource({ crewRoot: d.crewRoot, archiveRoot }).resolveLane(lane)
+    const found = source.resolveLane(lane)
     crewDir = found?.dir ?? null
     archived = found?.archived ?? false
   }
@@ -192,16 +193,8 @@ export function showLane({ lane, role, json = false, deps = {} }) {
   }
   const taskDir = join(crewDir, 'task'), journalPath = join(taskDir, 'journal.jsonl')
   const journal = text(journalPath)
-  let journalIncomplete = journal === null
-  const rows = (journal ?? '').split('\n').flatMap((line, index) => {
-    if (!line.trim()) return []
-    try {
-      const row = JSON.parse(line)
-      if (isObject(row)) return [{ ...row, line_number: index + 1 }]
-    } catch { /* nonblank row could not be read */ }
-    journalIncomplete = true
-    return []
-  })
+  const { rows, skipped_malformed } = source.readJournalRows({ dir: crewDir }, journal ?? '')
+  const journalIncomplete = journal === null || skipped_malformed > 0
   const leanRoles = rows.some((row) => row.event === 'tier-raised')
     ? (attempt(join(crewDir, 'task', 'lean'), (path) => d.readdirSync(path, { withFileTypes: true })) ?? []).filter((entry) => entry.isDirectory()).map((entry) => entry.name)
     : []

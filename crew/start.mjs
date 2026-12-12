@@ -12,7 +12,7 @@ import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSyn
 import { homedir } from 'node:os'
 import { basename, dirname, join, posix, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { GIT_STATUS_ARGS, LANE } from './lane-core.mjs'
+import { GIT_STATUS_ARGS, LANE, RUN_OPTIONS } from './lane-core.mjs'
 import { runSuite } from './checks.mjs'
 import { failedBaseRun, readBaseCi } from './base-ci.mjs'
 import { ISSUE_SOURCE, parseBrief, TIERS } from './protocols.mjs'
@@ -62,7 +62,7 @@ function logStdout(line) {
 
 const defaultDeps = () => ({
   readFileSync, realpathSync, existsSync, mkdirSync, writeFileSync, appendFileSync, rmSync, rmdirSync, openSync, closeSync, resolveAgents, snapshotRoster, runSuite, holdIdleSleep,
-  spawnSync: (file, args, options) => spawnSync(file, args, { encoding: 'utf8', timeout: 60_000, maxBuffer: 16 * 1024 * 1024, ...options }),
+  spawnSync: (file, args, options) => spawnSync(file, args, { ...RUN_OPTIONS, ...options }),
   spawnDetached: (file, args, { cwd, log, env }) => {
     const out = openSync(log, 'a')
     try {
@@ -246,14 +246,21 @@ async function launchLane({ d, lane, briefPath, text, fields, paths, issues, che
   if (baseCi?.state === 'red' && !allowRedBase) {
     throw new StartRefusal(baseCi.runs.filter(failedBaseRun).map(({ link }) => `base-red: ${baseCommit} ${link}`).join('\n'))
   }
+  const readIssue = (number, jsonFields, what) => {
+    const result = d.spawnSync('gh', ['issue', 'view', number, '--json', jsonFields], { cwd: checkout })
+    const unreadable = `cannot read the ${what} of issue ${number}`
+    if (result.error || result.status !== 0) throw new StartRefusal(`${unreadable}: ${result.error?.message || String(result.stderr ?? '').trim() || `gh exited with status ${result.status}`}`)
+    try { return JSON.parse(result.stdout) } catch (cause) { throw new StartRefusal(`${unreadable}: invalid JSON`, { cause }) }
+  }
+  const readTitle = (issue, number) => {
+    const title = typeof issue?.title === 'string' ? issue.title.replace(/\s+/g, ' ').trim() : ''
+    if (!title) throw new StartRefusal(`issue ${number} has an empty title`)
+    return title
+  }
   let ask = null, title = null
   const source = ISSUE_SOURCE.exec(fields.source)?.[1]
   if (source) {
-    const result = d.spawnSync('gh', ['issue', 'view', source, '--json', 'body,title,blockedBy'], { cwd: checkout })
-    const unreadable = `cannot read the body, title and blockedBy of issue ${source}`
-    if (result.error || result.status !== 0) throw new StartRefusal(`${unreadable}: ${result.error?.message || String(result.stderr ?? '').trim() || `gh exited with status ${result.status}`}`)
-    let issue
-    try { issue = JSON.parse(result.stdout) } catch (cause) { throw new StartRefusal(`${unreadable}: invalid JSON`, { cause }) }
+    const issue = readIssue(source, 'body,title,blockedBy', 'body, title and blockedBy')
     const { nodes, totalCount } = issue?.blockedBy ?? {}
     const badBlockers = `cannot read blockedBy of issue ${source}: expected a complete list of blocking issues`
     if (!Array.isArray(nodes) || totalCount !== nodes.length) throw new StartRefusal(badBlockers)
@@ -266,20 +273,13 @@ async function launchLane({ d, lane, briefPath, text, fields, paths, issues, che
     if (open.length) throw new StartRefusal(`issue ${source} is blocked by open issues:\n- ${open.join('\n- ')}`)
     if (typeof issue.body !== 'string' || !/[\p{L}\p{N}]/u.test(issue.body)) throw new StartRefusal(`issue ${source} has an empty body: no letter or digit`)
     ask = issue.body
-    title = typeof issue.title === 'string' ? issue.title.replace(/\s+/g, ' ').trim() : ''
-    if (!title) throw new StartRefusal(`issue ${source} has an empty title`)
+    title = readTitle(issue, source)
   }
   const references = []
   for (const number of issues) {
     if (number === source) continue
-    const result = d.spawnSync('gh', ['issue', 'view', number, '--json', 'body', '--jq', '.body'], { cwd: checkout })
-    if (result.status !== 0) throw new StartRefusal(`cannot read the body of issue ${number}: ${result.error?.message || String(result.stderr ?? '').trim() || `gh exited with status ${result.status}`}`)
-    const body = String(result.stdout ?? '')
-    const titleResult = d.spawnSync('gh', ['issue', 'view', number, '--json', 'title', '--jq', '.title'], { cwd: checkout })
-    if (titleResult.status !== 0) throw new StartRefusal(`cannot read the title of issue ${number}: ${titleResult.error?.message || String(titleResult.stderr ?? '').trim() || `gh exited with status ${titleResult.status}`}`)
-    const issueTitle = String(titleResult.stdout ?? '').replace(/\s+/g, ' ').trim()
-    if (!issueTitle) throw new StartRefusal(`issue ${number} has an empty title`)
-    references.push({ number, title: issueTitle, body })
+    const issue = readIssue(number, 'body,title', 'body and title')
+    references.push({ number, title: readTitle(issue, number), body: String(issue?.body ?? '') })
   }
   const run = runBrief(text, fields.closes, ask, title, references)
   const env = checkpointGitEnv()

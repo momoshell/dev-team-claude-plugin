@@ -8,6 +8,7 @@ import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { runAcpSeat } from './acp/seat.mjs'
 import { addSleepCredit } from './host-sleep.mjs'
+import { DEFAULT_WAIT_S } from './lane-core.mjs'
 import { openMemory, renderSection } from './memory.mjs'
 import { acpProviderFailureKind, acpTextReset, providerRetryDecision, PROVIDER_RETRY_TOTAL_WAIT_MS } from './acp/provider.mjs'
 import { runLoop } from './loop.mjs'
@@ -232,13 +233,13 @@ export async function runLean(spec, deps = {}) {
     const previous = prompts.get(baseStem)
     let prompt = request.rerun && previous ? previous.prompt : request.repair ? repairPromptFor({ request, spec }) : promptFor({ request, spec, source, charters, body: definition.body, section: sectionText })
     // Claude seats get no warning near the deadline, so state it up front; a rerun's prompt already carries it.
-    if (definition.agent === 'claude' && !(request.rerun && previous)) prompt += `\n## Wait limit\nThis turn has a ${definition.wait_s ?? 2400}-second wait limit. Write your return before it; a turn with no return by then is cancelled.\n`
+    if (definition.agent === 'claude' && !(request.rerun && previous)) prompt += `\n## Wait limit\nThis turn has a ${definition.wait_s ?? DEFAULT_WAIT_S}-second wait limit. Write your return before it; a turn with no return by then is cancelled.\n`
     if (request.rerun?.reason === 'acp-seat-deadline') {
-      const waitS = previous?.wait_s ?? definition.wait_s ?? 2400
+      const waitS = previous?.wait_s ?? definition.wait_s ?? DEFAULT_WAIT_S
       prompt += `\n## Wait limit restart\nThe previous attempt was cut after ${waitS} seconds without a return. Its partial changes remain in the worktree. A long-running command may have been killed. You must return before the ${waitS}-second wait limit.\n`
     }
     if (request.rerun) prompts.delete(baseStem)
-    else prompts.set(baseStem, { prompt, wait_s: definition.wait_s ?? 2400 })
+    else prompts.set(baseStem, { prompt, wait_s: definition.wait_s ?? DEFAULT_WAIT_S })
     // Keep sibling directory creation out of a concurrent turn's record fingerprint.
     for (const seatRole of AGENT_ROLES) d.mkdirSync(join(spec.taskDir, 'lean', seatRole), { recursive: true })
     const stem = `${baseStem}${request.rerun ? '.rerun' : ''}`

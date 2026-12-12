@@ -1,11 +1,12 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { failedAction } from './checks.mjs'
+import { RUN_OPTIONS } from './lane-core.mjs'
 
 const exec = promisify(execFile)
 const runCommand = async (file, args, options) => ({
   status: 0,
-  ...await exec(file, args, { encoding: 'utf8', timeout: 60_000, maxBuffer: 16 * 1024 * 1024, killSignal: 'SIGKILL', ...options }),
+  ...await exec(file, args, { ...RUN_OPTIONS, killSignal: 'SIGKILL', ...options }),
 })
 
 export function failedBaseRun({ status, conclusion }) {

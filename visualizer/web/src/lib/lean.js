@@ -170,6 +170,8 @@ export function leanHttpUrl(value) {
 export const leanPullRequestUrl = (pr) => leanHttpUrl(pr?.url)
 export const leanLabel = (value) => value === 'ci' ? 'CI' : value === 'ci-repair' ? 'CI repair' : displayName(value)
 
+const budget = (value) => Number.isSafeInteger(value) && value > 0
+
 export function leanCheckStatus(check = {}) {
   const result=check.result
   if(result?.accepted===true){const state=leanStageStatus(result.result?.status);return {label:`Baseline accepted · ${state.label.toLowerCase()}`,tone:state.tone==='fail'?'attention':state.tone}}
@@ -178,11 +180,11 @@ export function leanCheckStatus(check = {}) {
   const state = result?.status ? leanStageStatus(result.status)
     : Number.isFinite(result?.code) ? { label: `Exit code ${result.code} recorded`, tone: result.code === 0 ? 'quiet' : 'fail' }
       : { label: 'Outcome not recorded', tone: 'quiet' }
-  const hasBudget = Number.isSafeInteger(check.timeoutMs) && check.timeoutMs > 0
+  const hasBudget = budget(check.timeoutMs)
   const timedOut = result?.status === 'unmeasured'
     && ((check.check === 'proof' && result.reason === 'proof-timeout') || (check.check === 'fast-check' && result.reason === 'timeout'))
   if (timedOut) state.label += ` · timed out${check.check === 'proof' && hasBudget ? ` (${check.timeoutMs} ms budget)` : ''}`
-  if (check.check === 'proof' && Number.isSafeInteger(check.retryOfTimeoutMs) && check.retryOfTimeoutMs > 0) {
+  if (check.check === 'proof' && budget(check.retryOfTimeoutMs)) {
     state.label += ` · retry after ${check.retryOfTimeoutMs} ms budget · ${hasBudget ? `new budget ${check.timeoutMs} ms` : 'new budget not recorded'}`
   }
   if (check.check === 'fast-check' && check.retry === true) state.label += ' · retry'

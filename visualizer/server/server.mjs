@@ -450,9 +450,59 @@ export function startServer(options = {}) {
   const env = config.env ?? process.env
   const lean = config.lean || createLeanSource({ crewRoot: config.crewRoot, archiveRoot: config.leanArchiveRoot })
   const journal = config.journal || createJournalSource({ crewRoot: config.crewRoot, lean })
-  const agentLibrary = createAgentLibrary({ codingAgentsPath:config.codingAgentsPath ?? join(PROJECT_ROOT,'visualizer/coding-agents.json'), checkout:config.checkout, home:config.home ?? homedir(), env, writable:writeMode.writable && pluginWriteTargetMode({target:join(config.checkout,'agents'),home:config.home ?? homedir()}).writable })
+  const agentTarget = join(config.checkout, 'agents')
+  const agentLibrary = createAgentLibrary({ codingAgentsPath:config.codingAgentsPath ?? join(PROJECT_ROOT,'visualizer/coding-agents.json'), checkout:config.checkout, home:config.home ?? homedir(), env, writable:writeMode.writable && pluginWriteTargetMode({target:agentTarget,home:config.home ?? homedir()}).writable })
   const skillRoot = config.skillRoot ?? config.pluginRoot ?? PROJECT_ROOT
-  const skillLibrary = createSkillLibrary({root:skillRoot,writable:writeMode.writable && pluginWriteTargetMode({target:join(skillRoot,'skills'),home:config.home ?? homedir()}).writable})
+  const skillTarget = join(skillRoot, 'skills')
+  const skillLibrary = createSkillLibrary({root:skillRoot,writable:writeMode.writable && pluginWriteTargetMode({target:skillTarget,home:config.home ?? homedir()}).writable})
+  const saveLimit = 1572864
+  const skillWrite = { target: skillTarget, limit: saveLimit, preserveBodyError: true }
+  const writeRoutes = {
+    '/api/skill-library/save': { ...skillWrite, fields: ['name', 'text', 'expected_revision'], run: skillLibrary.save },
+    '/api/skill-rules': { ...skillWrite, fields: ['map', 'expected_revision'], run: skillLibrary.saveRules },
+    '/api/agent-library/save': {
+      target: agentTarget, limit: saveLimit, targetRefusal: { schema, error: PLUGIN_WRITE_NOTICE },
+      fields: ['filename', 'text', 'expected_revision'], run: agentLibrary.save,
+    },
+    '/api/agents/propose': {
+      fields: ['role', 'tier', 'field', 'value'],
+      requiredError: (input) => Object.hasOwn(input, 'field') ? null : 'field is required: only a crew/agents frontmatter edit is proposed',
+      run(input) {
+        if (typeof input.role !== 'string' || typeof input.field !== 'string') return { status: 400, error: 'role and field are required strings' }
+        if (!Object.hasOwn(input, 'value')) return { status: 400, error: 'value is required: only an explicit null clears a tier override' }
+        const tier = input.tier ?? null, value = input.value ?? null
+        if (tier !== null && typeof tier !== 'string') return { status: 400, error: 'tier must be a string or null' }
+        if (value !== null && typeof value !== 'string') return { status: 400, error: 'value must be a string or null' }
+        let agentText = null, readError = null
+        const agentPath = join(config.checkout, 'crew/agents', `${input.role}.md`)
+        if (AGENT_ROLES.includes(input.role)) {
+          try { agentText = readFileSync(agentPath, 'utf8') } catch (err) { readError = `unable to read agent definition: ${err.code || err.message || 'unknown read error'}, at ${agentPath}` }
+        }
+        const edit = proposeAgentEdit({ agentText, agentPath, readError, role: input.role, tier, field: input.field, value })
+        const { afterText, ...editResponse } = edit
+        return { proposal: 'agent-edit', agent_path: `crew/agents/${input.role}.md`, applyable_with: 'git apply / patch -p1', ...editResponse }
+      },
+    },
+  }
+  async function dispatchWrite(req, res, { target, targetRefusal = pluginWriteRefusal, limit, preserveBodyError, requiredError, fields, run }) {
+    const refusal = writeGuard(req)
+    if (refusal) return json(res, refusal.status, { schema, error: refusal.error })
+    if (target) {
+      if (!writeMode.writable) return json(res, 409, pluginWriteRefusal)
+      if (!pluginWriteTargetMode({ target, home: config.home ?? homedir() }).writable) return json(res, 409, targetRefusal)
+    }
+    let input
+    try { input = await body(req, limit) } catch (err) {
+      return json(res, 400, { schema, error: preserveBodyError ? err.message : err.message || 'invalid json' })
+    }
+    if (!input || typeof input !== 'object' || Array.isArray(input)) return json(res, 400, { schema, error: 'request body must be an object' })
+    const missing = requiredError?.(input)
+    if (missing) return json(res, 400, { schema, error: missing })
+    const unknown = Object.keys(input).find((key) => !fields.includes(key))
+    if (unknown) return json(res, 400, { schema, error: `unknown field ${unknown}` })
+    const { status, ...result } = run(input)
+    return json(res, status || 200, { schema, ...result })
+  }
   const server = createServer(async (req, res) => {
     // #544: the request target and the Host header are both attacker-chosen, and
     // an unparseable one threw ABOVE this handler's try — an unhandled rejection
@@ -478,8 +528,13 @@ export function startServer(options = {}) {
       if (unknown) {
         return json(res, 400, { schema, error: unknown })
       }
+      if (Object.hasOwn(ROUTE_PARAMS, url.pathname)) {
+        const route = writeRoutes[url.pathname]
+        const allow = route ? 'POST' : 'GET'
+        if (method !== allow) return json(res, 405, { schema, error: 'method not allowed' }, { allow })
+        if (route) return await dispatchWrite(req, res, route)
+      }
       if (url.pathname === '/api/sessions') {
-        if (method !== 'GET') return json(res, 405, { schema, error: 'method not allowed' }, { allow: 'GET' })
         const filters = { mode: url.searchParams.get('mode') || '', status: url.searchParams.get('status') || '', since: '', until: '' }
         for (const label of ['since', 'until']) {
           // An empty string is ABSENT, not malformed: api.js:7 sends all four names on
@@ -505,14 +560,12 @@ export function startServer(options = {}) {
         return json(res, 200, { schema, runs, sources, degraded: !leanSource.readable })
       }
       if (url.pathname === '/api/journal') {
-        if (method !== 'GET') return json(res, 405, { schema, error: 'method not allowed' }, { allow: 'GET' })
         const journalRepo = url.searchParams.get('repo_slug'), journalTask = url.searchParams.get('task_slug')
         if (!journalRepo || !journalTask) return json(res, 400, { schema, error: 'repo_slug and task_slug are required' })
         const result = journal.readJournal({ repo_slug: journalRepo, task_slug: journalTask, adw_id: url.searchParams.get('adw_id') || '' })
         return json(res, 200, { schema, ...result })
       }
       if (url.pathname === '/api/seat-sessions') {
-        if (method !== 'GET') return json(res, 405, { schema, error: 'method not allowed' }, { allow: 'GET' })
         const repo_slug = url.searchParams.get('repo_slug'), task_slug = url.searchParams.get('task_slug')
         if (!repo_slug || !task_slug) return json(res, 400, { schema, error: 'repo_slug and task_slug are required' })
         const identity = lean.identify({ repo_slug, task_slug, adw_id: url.searchParams.get('adw_id') || '' })
@@ -522,77 +575,18 @@ export function startServer(options = {}) {
         return json(res, status, { schema, ...body, ...(status === 200 ? {} : { sessions: [] }) })
       }
       if (url.pathname === '/api/plugin-write-mode') {
-        if (method !== 'GET') return json(res, 405, { schema, error:'method not allowed' }, { allow:'GET' })
         return json(res, 200, { schema, ...writeMode, notice: writeMode.writable ? null : PLUGIN_WRITE_NOTICE })
       }
       if (url.pathname === '/api/skill-library') {
-        if(method!=='GET') return json(res,405,{schema,error:'method not allowed'},{allow:'GET'})
         return json(res,200,{schema,...skillLibrary.read()})
       }
-      if (url.pathname === '/api/skill-library/save' || url.pathname === '/api/skill-rules') {
-        if(method!=='POST') return json(res,405,{schema,error:'method not allowed'},{allow:'POST'})
-        const refusal=writeGuard(req)
-        if(refusal) return json(res,refusal.status,{schema,error:refusal.error})
-        if(!writeMode.writable || !pluginWriteTargetMode({target:join(skillRoot,'skills'),home:config.home ?? homedir()}).writable) return json(res,409,pluginWriteRefusal)
-        let input
-        try { input=await body(req,1572864) } catch(error) { return json(res,400,{schema,error:error.message}) }
-        if(!input || typeof input!=='object' || Array.isArray(input)) return json(res,400,{schema,error:'request body must be an object'})
-        const isRules=url.pathname==='/api/skill-rules'
-        const fields=isRules ? ['map','expected_revision'] : ['name','text','expected_revision']
-        const unknown=Object.keys(input).find(key=>!fields.includes(key))
-        if(unknown) return json(res,400,{schema,error:`unknown field ${unknown}`})
-        const {status,...result}=isRules ? skillLibrary.saveRules(input) : skillLibrary.save(input)
-        return json(res,status || 200,{schema,...result})
-      }
       if (url.pathname === '/api/agent-library') {
-        if (method !== 'GET') return json(res,405,{schema,error:'method not allowed'},{allow:'GET'})
         return json(res,200,{schema,...agentLibrary.read()})
       }
-      if (url.pathname === '/api/agent-library/save') {
-        if (method !== 'POST') return json(res,405,{schema,error:'method not allowed'},{allow:'POST'})
-        const refusal=writeGuard(req)
-        if(refusal) return json(res,refusal.status,{schema,error:refusal.error})
-        if(!writeMode.writable) return json(res,409,pluginWriteRefusal)
-        const targetMode=pluginWriteTargetMode({target:join(config.checkout,'agents'),home:config.home ?? homedir()})
-        if(!targetMode.writable) return json(res,409,{schema,error:PLUGIN_WRITE_NOTICE})
-        let input
-        try { input=await body(req, 1572864) } catch(err) { return json(res,400,{schema,error:err.message || 'invalid json'}) }
-        if(!input || typeof input!=='object' || Array.isArray(input)) return json(res,400,{schema,error:'request body must be an object'})
-        const unknown=Object.keys(input).find(key=>!['filename','text','expected_revision'].includes(key))
-        if(unknown) return json(res,400,{schema,error:`unknown field ${unknown}`})
-        const {status,...result}=agentLibrary.save(input)
-        return json(res,status || 200,{schema,...result})
-      }
-      if (url.pathname === '/api/agents/propose') {
-        if (method !== 'POST') return json(res, 405, { schema, error: 'method not allowed' }, { allow: 'POST' })
-        const refusal = writeGuard(req)
-        if (refusal) return json(res, refusal.status, { schema, error: refusal.error })
-        let input
-        try { input = await body(req) } catch (err) { return json(res, 400, { schema, error: err.message || 'invalid json' }) }
-        if (!input || typeof input !== 'object' || Array.isArray(input)) return json(res, 400, { schema, error: 'request body must be an object' })
-        if (!Object.hasOwn(input, 'field')) return json(res, 400, { schema, error: 'field is required: only a crew/agents frontmatter edit is proposed' })
-        const unknownEdit = Object.keys(input).find((key) => !['role', 'tier', 'field', 'value'].includes(key))
-        if (unknownEdit) return json(res, 400, { schema, error: `unknown field ${unknownEdit}` })
-        if (typeof input.role !== 'string' || typeof input.field !== 'string') return json(res, 400, { schema, error: 'role and field are required strings' })
-        if (!Object.hasOwn(input, 'value')) return json(res, 400, { schema, error: 'value is required: only an explicit null clears a tier override' })
-        const tier = input.tier ?? null, value = input.value ?? null
-        if (tier !== null && typeof tier !== 'string') return json(res, 400, { schema, error: 'tier must be a string or null' })
-        if (value !== null && typeof value !== 'string') return json(res, 400, { schema, error: 'value must be a string or null' })
-        let agentText = null, readError = null
-        const agentPath = join(config.checkout, 'crew/agents', `${input.role}.md`)
-        if (AGENT_ROLES.includes(input.role)) {
-          try { agentText = readFileSync(agentPath, 'utf8') } catch (err) { readError = `unable to read agent definition: ${err.code || err.message || 'unknown read error'}, at ${agentPath}` }
-        }
-        const edit = proposeAgentEdit({ agentText, agentPath, readError, role: input.role, tier, field: input.field, value })
-        const { afterText, ...editResponse } = edit
-        return json(res, 200, { schema, proposal: 'agent-edit', agent_path: `crew/agents/${input.role}.md`, applyable_with: 'git apply / patch -p1', ...editResponse })
-      }
       if (url.pathname === '/api/health') {
-        if (method !== 'GET') return json(res, 405, { schema, error: 'method not allowed' }, { allow: 'GET' })
         return json(res, 200, { schema, ...journal.health(), readonly: false, writes: SERVER_WRITES, loaded_commit, current_commit: pluginHead() })
       }
       if (url.pathname === '/api/stream') {
-        if (method !== 'GET') return json(res, 405, { schema, error: 'method not allowed' }, { allow: 'GET' })
         res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache, no-transform' })
         return req.method === 'HEAD' ? res.end() : stream.subscribe(res)
       }

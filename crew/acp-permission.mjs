@@ -6,9 +6,12 @@ export function readOnlyCommand(command, options) {
 }
 
 const SAFE_GIT_VERBS = new Set(['diff', 'log', 'show', 'status', 'blame', 'rev-parse', 'ls-files', 'grep'])
-const CLAUDE_GIT_VERBS = new Set(['cat-file', 'ls-tree', 'merge-base', 'rev-list', 'range-diff'])
-const FORBIDDEN_GIT_ARGS = ['--output', '--ext-diff', '-O', '--open-files-in-pager']
+const EXTENDED_GIT_VERBS = new Set(['cat-file', 'ls-tree', 'merge-base', 'rev-list', 'range-diff'])
+const FORBIDDEN_GIT_ARGS = ['--output', '--ext-diff', '--open-files-in-pager']
 const SCOPED_GIT_FORBIDDEN_ARGS = [...FORBIDDEN_GIT_ARGS, '--filters', '--textconv', '--submodule']
+const DIFF_INDICATORS = new Set(['--output-indicator-new', '--output-indicator-old', '--output-indicator-context'])
+const NOT_LISTED = 'not on the read-only list'
+const NONLITERAL = 'unquoted glob or word-leading tilde or hash; quote the argument'
 
 function gitDirectoryInside(dir, seatRoot) {
   if (!dir || typeof seatRoot !== 'string' || !isAbsolute(seatRoot)) return false
@@ -41,8 +44,7 @@ const FILTERS = new Map(Object.entries({
   shasum: { flags: /^(?:-[btU0]+|--(?:binary|text|UNIVERSAL|01|tag))$/, values: { '-a': /^(?:1|224|256|384|512|512224|512256)$/, '--algorithm': /^(?:1|224|256|384|512|512224|512256)$/ } },
 }))
 
-function filterReadOnly(argv, literal) {
-  if (!literal) return false
+function filterReadOnly(argv) {
   const [program, ...args] = argv
   if (program === 'echo') return !/^--?[a-z]/i.test(args.find((arg) => !/^-[neE]+$/.test(arg)) ?? '')
   if (program === 'printf') {
@@ -75,34 +77,48 @@ function filterReadOnly(argv, literal) {
   return operands.length >= (rule.min ?? 0) && operands.length <= (rule.max ?? Infinity)
 }
 
-function segmentReadOnly(argv, { claude, seatRoot }, literal) {
-  if (argv[0] === 'git') {
-    const scoped = claude && argv[1] === '-C'
-    if (scoped && (!literal || !gitDirectoryInside(argv[2], seatRoot))) return false
+// Null admits the segment; otherwise return the reason to show the seat.
+function segmentReadOnly(argv, seatRoot, literal) {
+  const [program] = argv
+  if (program === 'git') {
+    const scoped = argv[1] === '-C'
+    if (scoped && !literal) return NONLITERAL
+    if (scoped && !gitDirectoryInside(argv[2], seatRoot)) return 'git -C directory is outside the seat worktree, unverifiable, or in a nested repository'
     const verb = argv[scoped ? 3 : 1]
-    const newVerb = claude && CLAUDE_GIT_VERBS.has(verb)
-    if (!SAFE_GIT_VERBS.has(verb) && !newVerb) return false
-    if (newVerb && !literal) return false
-    const forbiddenArgs = scoped || newVerb ? SCOPED_GIT_FORBIDDEN_ARGS : FORBIDDEN_GIT_ARGS
-    return (scoped ? argv.slice(3) : argv).every((arg) => {
-      const name = arg.split('=', 1)[0]
-      return !forbiddenArgs.some((prefix) => arg.startsWith(prefix))
-        && !/^-[^-]*O/.test(arg)
-        && !forbiddenArgs.some((forbidden) => forbidden.startsWith('--') && name.startsWith('--') && name.length > 2 && forbidden.startsWith(name))
-    })
+    const extended = EXTENDED_GIT_VERBS.has(verb)
+    if (!SAFE_GIT_VERBS.has(verb) && !extended) return NOT_LISTED
+    if (extended && !literal) return NONLITERAL
+    const forbiddenArgs = scoped || extended ? SCOPED_GIT_FORBIDDEN_ARGS : FORBIDDEN_GIT_ARGS
+    // Stop at flags that consume the rest of the word. In git grep, -G is a switch.
+    const takesValue = verb === 'log' || verb === 'show' ? 'SGn' : verb === 'diff' ? 'SG' : ''
+    for (const arg of argv.slice(scoped ? 4 : 2)) {
+      if (arg.startsWith('--')) {
+        const name = arg.split('=', 1)[0]
+        if (verb === 'diff' && DIFF_INDICATORS.has(name)) continue
+        if (forbiddenArgs.some((flag) => arg.startsWith(flag) || (name.length > 2 && flag.startsWith(name)))) return NOT_LISTED
+      } else if (arg.startsWith('-')) {
+        for (const flag of arg.slice(1)) {
+          if (flag === '-' || takesValue.includes(flag)) break
+          if (flag === 'O') return NOT_LISTED
+        }
+      }
+    }
+    return null
   }
-  if (['grep', 'rg'].includes(argv[0]))
-    return !argv.some((arg) => arg.startsWith('--pre') || arg.startsWith('--hostname-bin'))
-  if (argv[0] === 'cd') return argv.length === 2
-  if (['cat', 'head', 'tail', 'wc', 'ls'].includes(argv[0])) return true
-  if (argv[0] === 'sed') return argv.length >= 3 && argv.length <= 4 && argv[1] === '-n' && /^\d+(,\d+)?p$/.test(argv[2]) && (argv.length === 3 || !argv[3].startsWith('-'))
-  return claude && filterReadOnly(argv, literal)
+  if (['grep', 'rg'].includes(program))
+    return argv.some((arg) => arg.startsWith('--pre') || arg.startsWith('--hostname-bin')) ? NOT_LISTED : null
+  if (program === 'cd') return argv.length === 2 ? null : NOT_LISTED
+  if (['cat', 'head', 'tail', 'wc', 'ls'].includes(program)) return null
+  if (program === 'sed' && argv.length >= 3 && argv.length <= 4 && argv[1] === '-n' && /^\d+(,\d+)?p$/.test(argv[2]) && (argv.length === 3 || !argv[3].startsWith('-'))) return null
+  if (!literal && (FILTERS.has(program) || program === 'echo' || program === 'printf')) return NONLITERAL
+  return filterReadOnly(argv) ? null : NOT_LISTED
 }
 
-// Segments joined by `&&`, `||`, `;` or `|` are checked in source order. A one-argument cd,
-// literal quoted backslashes and the exact stderr redirects 2>/dev/null and 2>&1 are allowed.
+// All adapters check segments joined by `&&`, `||`, `;` or `|` in source order. A one-argument cd,
+// literal single-quoted dollars and backticks, literal quoted backslashes and the exact stderr redirects
+// 2>/dev/null and 2>&1 are allowed.
 // Only git is refused alongside cd: it may load configuration or code from the new directory.
-export function readOnlyCommandResult(command, { gitRefusal, claude = false, seatRoot } = {}) {
+export function readOnlyCommandResult(command, { gitRefusal, seatRoot } = {}) {
   if (typeof command !== 'string' || command.length === 0) return { allowed: false, reason: 'Not read-only: no command given.' }
   const refuse = (segment, why) => ({ allowed: false, reason: `Not read-only: ${JSON.stringify(segment)} (${why}). Rerun only the read-only parts.` })
   let argv = []
@@ -111,7 +127,7 @@ export function readOnlyCommandResult(command, { gitRefusal, claude = false, sea
   let quote = null
   let segStart = 0
   let literal = true
-  const blank = claude ? /^[\t ]$/ : /^[\t\v\f ]$/
+  const blank = /^[\t ]$/
   let sawCd = false, gitSegment = null
   const finishToken = () => {
     if (started) argv.push(token)
@@ -140,13 +156,13 @@ export function readOnlyCommandResult(command, { gitRefusal, claude = false, sea
     if (done[0] === 'git') gitSegment = raw
     if (sawCd && gitSegment !== null) return refuse(raw, `git is not allowed in a command with cd: ${JSON.stringify(gitSegment)} reads the configuration of the directory it runs in`)
     if (done[0] === 'git' && typeof gitRefusal === 'string' && gitRefusal.length > 0) return refuse(raw, gitRefusal)
-    const allowed = segmentReadOnly(done, { claude, seatRoot }, literal)
+    const cause = segmentReadOnly(done, seatRoot, literal)
     literal = true
-    return allowed ? null : refuse(raw, 'not on the read-only list')
+    return cause === null ? null : refuse(raw, cause)
   }
   for (let index = 0; index < command.length; index++) {
     const char = command[index]
-    if (((char === '$' || char === '`') && (!claude || quote !== "'"))
+    if (((char === '$' || char === '`') && quote !== "'")
       || (char === '\\' && (!quote || (quote === '"' && (index + 1 === command.length || '"\\$`\n\r'.includes(command[index + 1]))))))
       return refuse(rawSegment(index, quote), 'shell expansion or escape')
     if (char === '\n' || char === '\r') return refuse(rawSegment(index, quote), 'newline')

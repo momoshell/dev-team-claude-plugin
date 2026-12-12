@@ -308,7 +308,6 @@ export async function runAcpSeat({ definition, cwd, taskDir, prompt, sessionFile
   } }) : null
   if (contextArms.length) laneContext({ arms: contextArms, role, laneTaskDir, workdir, definition, deps, requirePlan: isMuse && grants.skeletonread })
   const workRoot = canonicalRoot(workdir, real)
-  const shellPolicy = isClaude ? { claude: true, seatRoot: workdir } : undefined
   const taskRoot = laneTaskDir ? canonicalRoot(laneTaskDir, real) : null
   // Refuse edit, write and delete requests under <taskDir>/lean; repo Bash is not confined.
   // crew/lean.mjs protects records with the relayed in-memory copy and lean/ fingerprint.
@@ -400,7 +399,7 @@ export async function runAcpSeat({ definition, cwd, taskDir, prompt, sessionFile
     }
     if (toolCall?.kind === 'execute') {
       if (!nonempty(toolCall.rawInput?.command)) return false
-      if (writes !== 'repo') return readOnlyCommand(toolCall.rawInput.command, shellPolicy)
+      if (writes !== 'repo') return readOnlyCommand(toolCall.rawInput.command, { seatRoot: workdir })
       const result = signalCommandResult(toolCall.rawInput.command, { root: seatPid, processTable: deps.processTable, refuseNested: true })
       // ACP rejection has no reason field; Muse receives it in the next prompt.
       if (isMuse && !result.allowed) advisorNotes.push(result.reason)

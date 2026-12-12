@@ -34,7 +34,7 @@ test('a recorded chained read with a cd, a quoted backslash and a stderr redirec
   writeFileSync(join(nested, '.git'), 'gitdir: elsewhere')
   writeFileSync(join(bare, 'HEAD'), 'ref: refs/heads/main\n')
   const env = { ...on, CREW_READ_ONLY_ROOT: work }
-  const policy = { claude: true, seatRoot: work }
+  const policy = { seatRoot: work }
   const prefix = 'cat f; echo ---; '
   const suffix = '; ls'
   const admit = (segment) => {
@@ -79,7 +79,7 @@ test('a recorded chained read with a cd, a quoted backslash and a stderr redirec
   for (const dir of [`'${sibling}'`, '../work-sibling', 'link', 'link/..', 'missing', 'nested/child', 'bare', 'ch*', '$HOME', '~']) deny(`git -C ${dir} status`)
   deny('git -C child -C . status')
   deny('git -C child -c core.pager=other status')
-  deny('git -C child status', undefined, { claude: true })
+  deny('git -C child status', undefined, {})
   deny('git -C child status', undefined, { ...policy, seatRoot: join(base, 'missing') })
   deny('git -C child status', 'cd child; git -C child status; ls')
   const prefixed = 'git -C child status'

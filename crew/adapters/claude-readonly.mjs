@@ -39,7 +39,7 @@ export function readOnlyHookDecision(payload, env = process.env, deps = {}) {
     atRoot = isAbsolute(value.cwd) && isAbsolute(root) && realpathSync.native(value.cwd) === realpathSync.native(root)
   } catch { /* unverifiable paths are not the root */ }
   const gitRefusal = atRoot ? undefined : `git runs only in the seat's root directory${root ? ` ${root}` : ''}; cd there in a call of its own first`
-  const result = readOnlyCommandResult(input.command, { claude: true, seatRoot: root, gitRefusal })
+  const result = readOnlyCommandResult(input.command, { seatRoot: root, gitRefusal })
   return result.allowed ? undefined : deny(result.reason)
 }
 

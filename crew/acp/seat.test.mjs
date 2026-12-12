@@ -899,14 +899,21 @@ test('read-only seat launches carry a launch-authoritative flag, repo seats disa
     const requests = commands.map(shell)
     const scoped = [shell(`git -C '${tree.work}' status`), shell('git -C child ls-tree HEAD'), shell('git -C child add f'), shell('git -C .. status')]
     scoped[3].rawInput.seatRoot = tree.root
-    for (const name of ['pi-turn', 'claude-turn']) for (const writes of ['none', 'task-dir', 'repo']) {
-      const claudeReadOnly = name === 'claude-turn' && writes !== 'repo'
-      const { verdicts, run } = (await decide(tree, writes, claudeReadOnly ? [...requests, ...scoped] : requests, { name }))
-      const expected = writes === 'repo' ? ['allow', 'allow'] : ['allow', 'reject']
-      if (claudeReadOnly) expected.push('allow', 'allow', 'reject', 'reject')
-      assert.deepEqual(verdicts, expected, `${name}/${writes}`)
+    const reads = [
+      "grep -n 'foo$' f", 'grep -rn foo crew | sort | uniq -c', 'echo ---', String.raw`printf '%s\n' ok`,
+      'sort -u f', 'cut -d: -f1 f', 'cat f | tr a b', 'uniq -c f', 'diff -u f g', 'shasum -a 256 f',
+      'git cat-file -p HEAD', 'git ls-tree HEAD', 'git merge-base HEAD main', 'git rev-list --count HEAD', 'git range-diff A..B C..D',
+    ].map(shell)
+    const museSeat = { name: 'pi-turn', agent: 'muse', model: 'meta/muse-wonder-1.0', deps: { repoState: () => '' } }
+    for (const options of [{ name: 'pi-turn' }, { name: 'claude-turn' }, museSeat]) for (const writes of ['none', 'task-dir', 'repo']) {
+      const repo = writes === 'repo'
+      if (repo && options === museSeat) continue
+      const label = `${options.agent ?? options.name}/${writes}`
+      const { verdicts, run } = await decide(tree, writes, repo ? requests : [...requests, ...scoped, ...reads], options)
+      const expected = repo ? ['allow', 'allow'] : ['allow', 'reject', 'allow', 'allow', 'reject', 'reject', ...reads.map(() => 'allow')]
+      assert.deepEqual(verdicts, expected, label)
       const env = run.launches[0][2].env
-      assert.equal(env.CREW_READ_ONLY, writes === 'repo' ? '0' : '1', `${name}/${writes}`)
+      assert.equal(env.CREW_READ_ONLY, repo ? '0' : '1', label)
       assert.equal(env.CREW_READ_ONLY_NODE, process.execPath)
       assert.ok(env.CREW_READ_ONLY_HOOK.endsWith('crew/adapters/claude-readonly.mjs'))
     }

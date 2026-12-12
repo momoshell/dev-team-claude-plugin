@@ -61,8 +61,11 @@ do-not-flag list in their prompt.
 ## Review order
 
 Check in order: correct, safe, holds under load, tested, fast, lean. No case,
-no finding: name a concrete scenario and wrong outcome. Prefer one good test
-of a property, not coverage for its own sake. Follow the findings shape above.
+no finding: name a concrete scenario and wrong outcome. At every limit in the
+changed code, try the values just below and just above it, and check each
+result against the rule the code itself follows, not only against the brief's
+examples. Prefer one good test of a property, not coverage for its own sake.
+Follow the findings shape above.
 Adapted from ponytail-review by Dietrich Gebert (MIT).
 
 ## Rubric, ordered by measured yield

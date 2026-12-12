@@ -36,3 +36,6 @@ The limits are part of every interpretation:
   `contract-literal`, **4 must-fix of 7** (F9), too small to order by.
 - **A second reviewer buys the most where the gate is quietest — no exhibit:** the
   corpus gives historical gate and review counts (ADR-055 retired that gate) but has no panel comparison for this claim.
+- **Values next to every limit — no exhibit:** the corpus has no category for
+  boundary values, so the check in the review order is design guidance taken
+  from the upstream review skill.

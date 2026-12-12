@@ -2,7 +2,7 @@
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { lstatSync, readFileSync, readlinkSync, realpathSync } from 'node:fs'
-import { join, sep } from 'node:path'
+import { isAbsolute, join, sep } from 'node:path'
 
 export const LANE = /^[a-z0-9][a-z0-9-]{0,62}$/
 export const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -37,6 +37,22 @@ export function within(root, path) {
 export const githubRepo = (remote) => /^(?:https:\/\/(?:[^@/\s]+@)?github\.com\/|(?:ssh:\/\/)?git@github\.com[:/])([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/.exec(remote)?.slice(1, 3).join('/').toLowerCase() ?? null
 
 export const HEX_OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
+export const validOid = (value) => typeof value === 'string' && HEX_OID.test(value)
+
+export function parseWorktrees(text) {
+  if (typeof text !== 'string' || !text.endsWith('\0\0')) throw new Error('returned no complete registrations')
+  return text.slice(0, -2).split('\0\0').map((entry, index) => {
+    const [path, ...fields] = entry.split('\0')
+    if (!path.startsWith('worktree ') || !isAbsolute(path.slice(9))) throw new Error('returned an invalid registration')
+    return { path: path.slice(9), main: index === 0, head: fields.find((field) => field.startsWith('branch '))?.slice(7),
+      locked: fields.some((field) => /^locked(?: |$)/.test(field)), prunable: fields.some((field) => /^prunable(?: |$)/.test(field)) }
+  })
+}
+
+export function worktreeRegistered(text, path) {
+  try { return parseWorktrees(text).some((entry) => entry.path === path) } catch { return null }
+}
+
 export const describeError = (error) => ({ code: error?.code ?? null, message: String(error?.message ?? error) })
 export const GIT_STATUS_ARGS = Object.freeze(['status', '--porcelain=v1', '-z', '--untracked-files=all'])
 

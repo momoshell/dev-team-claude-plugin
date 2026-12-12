@@ -40,7 +40,7 @@ import {
 import { HEX_OID, describeError as describe, GIT_STATUS_ARGS, gitRepoState, parseJournalRows } from './lane-core.mjs'
 import { readLaneOverlap } from './lane-overlap.mjs'
 import { OnboardRefusal, readRegular, requireOnboarded, SUITE_TIMEOUT_DEFAULT_MS, validEnvironmentSignatures, validProtectedPaths, validSuiteGate } from './onboard.mjs'
-import { prepareBaseProof, PROOF_TIMEOUT_DEFAULT_MS, proveTests, withBaseWorktree } from './proof.mjs'
+import { prepareBaseProof, projectBlob, PROJECT_PATH, PROOF_TIMEOUT_DEFAULT_MS, proveTests, withBaseWorktree } from './proof.mjs'
 import { TIERS, AGENT_ROLES, FINDING_SEVERITIES, markdownSection, mergeQuality, runOverrideDefects, validateEnvelope, validQualityItem } from './protocols.mjs'
 
 export const DEFAULT_ROUNDS = 2
@@ -1324,17 +1324,16 @@ export async function runLoop(spec, deps = {}) {
       if (!(error instanceof OnboardRefusal)) throw error
       return fallback('onboarding-unreadable')
     }
-    const path = '.crew/project.json'
-    const git = (args) => callCheck('budget-tree', d.run, { cwd, command: 'git', args: [...args, '--', path] }, { command: true })
+    const git = (args) => callCheck('budget-tree', d.run, { cwd, command: 'git', args: [...args, '--', PROJECT_PATH] }, { command: true })
     const index = await git(['ls-files', '--stage'])
     if (index.status !== 'green' || typeof index.stdout !== 'string') return fallback('onboarding-tree-mismatch')
-    const oid = /^100(?:644|755) ([0-9a-f]{40}|[0-9a-f]{64}) 0\t\.crew\/project\.json\n$/.exec(index.stdout)?.[1]
+    const oid = projectBlob(index.stdout, 'index')
     const matches = oid && createHash(oid.length === 40 ? 'sha1' : 'sha256').update(`blob ${bytes.length}\0`).update(bytes).digest('hex') === oid
     if (!matches) {
       // Proof precedes staging. Only an unstaged path that the loop will add can stand in for the index.
       if (field !== 'proofTimeoutMs') return fallback('onboarding-tree-mismatch')
       const status = await git(GIT_STATUS_ARGS)
-      if (status.status !== 'green' || typeof status.stdout !== 'string' || !parseChangedPaths(status.stdout, true)?.includes(path)) return fallback('onboarding-tree-mismatch')
+      if (status.status !== 'green' || typeof status.stdout !== 'string' || !parseChangedPaths(status.stdout, true)?.includes(PROJECT_PATH)) return fallback('onboarding-tree-mismatch')
     }
     const timeoutMs = Math.max(lane, project[field])
     return { timeoutMs, row: { timeoutMs } }

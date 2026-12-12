@@ -49,6 +49,7 @@ import { claimPidFile, claimStopFile, recordDeadRun } from './run-died.mjs'
 import { checkpointGitEnv } from './checkpoint.mjs'
 import { holdIdleSleep } from './host-sleep.mjs'
 import { OnboardRefusal, readMaxActiveLanes, requireOnboarded } from './onboard.mjs'
+import { PROJECT_PATH, splitCommand } from './proof.mjs'
 import { admitLane, gitCommonDir, gitWorktrees, MAX_ACTIVE_LANES } from './active-lanes.mjs'
 import { reapLaneSeats } from './seat-reap.mjs'
 import { runEndCommand } from './run-end-command.mjs'
@@ -728,7 +729,7 @@ async function decideLoadedFinish(d, crewRoot, current, choice, file, { chainSto
     // The rebase records the actual base, even when the lane has multiple commits.
     const rebase = rows.slice(0, readyAt).findLast((row) => row.event === 'stage-end' && row.stage === 'rebase' && row.outcome?.status === 'green' && row.outcome.head === ready.head)?.outcome
     const base = typeof rebase?.onto === 'string' && HEX_OID.test(rebase.onto)
-      ? d.git(spec.cwd, ['show', `${rebase.onto}:.crew/project.json`]) : null
+      ? d.git(spec.cwd, ['show', `${rebase.onto}:${PROJECT_PATH}`]) : null
     let baseHash
     if (base?.status === 'green') {
       try { baseHash = requireOnboarded(spec.cwd, () => base.stdout).hash } catch (error) {
@@ -737,13 +738,13 @@ async function decideLoadedFinish(d, crewRoot, current, choice, file, { chainSto
     }
     if (base?.status === 'green' ? baseHash !== project.hash : project.hash !== spec.onboarded) throw new FinishRefusal('onboarding-stale', `lane ${lane}'s worktree .crew/project.json does not match a calibrated base onboarding; the lane's own diff may change it: run /onboard and start the lane again`)
     const fields = [
-      ['suite', JSON.stringify(project.suite.trim().split(/\s+/)), JSON.stringify([spec.suite?.command, ...(spec.suite?.args ?? [])])],
+      ['suite', JSON.stringify(splitCommand(project.suite)), JSON.stringify([spec.suite?.command, ...(spec.suite?.args ?? [])])],
       ['suiteTimeoutMs', project.suiteTimeoutMs, spec.suite?.timeoutMs],
       ['proofTimeoutMs', project.proofTimeoutMs, spec.proofTimeoutMs],
     ]
     // A timeout is a budget: a raise matches only when the commit the run measured carries the same onboarding and value as the worktree,
     // so an uncommitted edit cannot publish a commit whose own suite or timeout differs. A lowered timeout is stale.
-    const committed = d.git(spec.cwd, ['show', `${ready.head}:.crew/project.json`])
+    const committed = d.git(spec.cwd, ['show', `${ready.head}:${PROJECT_PATH}`])
     let measured = {}
     if (committed?.status === 'green') try { measured = requireOnboarded(spec.cwd, () => committed.stdout) } catch (error) { if (!(error instanceof OnboardRefusal)) throw error }
     // A new build or a soft reset for a recheck supersedes the previous checks, as does a new finish pass.

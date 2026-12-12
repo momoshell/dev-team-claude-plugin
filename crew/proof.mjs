@@ -278,13 +278,15 @@ const proofCommand = (output, lane, run) => async (spec) => {
 }
 
 // Discovery is separate from measured proof commands; never include config bytes in proof output.
-const proofGit = (cwd, timeoutMs, args, signal) => runSuite({ cwd, command: 'git', args: ['--no-replace-objects', ...args], timeoutMs, signal })
+const proofGit = (run, cwd, timeoutMs, args, signal) => run({ cwd, command: 'git', args: ['--no-replace-objects', ...args], timeoutMs, signal })
 const oid = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
-async function resolveProofBase(cwd, base, timeoutMs) {
+async function resolveProofBase(run, cwd, base, timeoutMs) {
   if (oid.test(base)) return base
-  const result = await proofGit(cwd, timeoutMs, ['rev-parse', '--verify', '--end-of-options', `${base}^{commit}`])
-  const sha = result.stdout?.trim()
-  return result.status === 'green' && oid.test(sha) ? sha : null
+  try {
+    const result = await proofGit(run, cwd, timeoutMs, ['rev-parse', '--verify', '--end-of-options', `${base}^{commit}`])
+    const sha = result.stdout?.trim()
+    return result.status === 'green' && oid.test(sha) ? sha : null
+  } catch { return null }
 }
 const matchedIndex = (file, entries) => entries.findIndex((e) => matchesGlob(file, e.match))
 const matchedBuilds = (tests, entries) => new Set(tests.map(({ file }) => matchedIndex(file, entries)).filter((i) => entries[i]?.build))
@@ -297,15 +299,16 @@ function pathReason(cwd, root, test, entry) {
 
 export function prepareBaseProof({ cwd, base, lane, timeoutMs = PROOF_TIMEOUT_DEFAULT_MS, tests }, deps = {}) {
   const controller = new AbortController(), { signal } = controller
-  const output = proofOutput(), runCommand = proofCommand(output, lane, deps.runSuite ?? runSuite)
+  const run = deps.runSuite ?? runSuite
+  const output = proofOutput(), runCommand = proofCommand(output, lane, run)
   const filtered = tests !== undefined
   let consuming, disposal, unproven
   const config = (async () => {
     if (!oid.test(base)) return null
-    const entry = await proofGit(cwd, timeoutMs, ['ls-tree', base, '--', PROJECT_PATH], signal)
+    const entry = await proofGit(run, cwd, timeoutMs, ['ls-tree', base, '--', PROJECT_PATH], signal)
     const blob = /^100(?:644|755) blob ([0-9a-f]+)\t\.crew\/project\.json\n$/.exec(entry.stdout)?.[1]
     if (entry.status !== 'green' || !blob || signal.aborted) return null
-    const read = await proofGit(cwd, timeoutMs, ['cat-file', 'blob', blob], signal)
+    const read = await proofGit(run, cwd, timeoutMs, ['cat-file', 'blob', blob], signal)
     return read.status === 'green' && !signal.aborted ? proofConfig(read.stdout) : null
   })().catch(() => null)
   const jobs = config.then((expectedConfig) => {
@@ -412,12 +415,13 @@ export function prepareBaseProof({ cwd, base, lane, timeoutMs = PROOF_TIMEOUT_DE
 
 export async function proveTests(input = {}, deps = {}) {
   const output = proofOutput()
-  const runCommand = proofCommand(output, input?.lane, deps.runSuite ?? runSuite)
+  const run = deps.runSuite ?? runSuite
+  const runCommand = proofCommand(output, input?.lane, run)
   let result, rows = [], build = []
   try {
     const { cwd, base = 'HEAD', tests, timeoutMs = PROOF_TIMEOUT_DEFAULT_MS } = input ?? {}
     if (typeof cwd !== 'string' || !cwd || typeof base !== 'string' || !/^[^-\s]\S*$/.test(base) || !Array.isArray(tests) || !tests.length || !tests.every((t) => t && typeof t.file === 'string' && t.file && typeof t.title === 'string' && t.title && (!Object.hasOwn(t, 'support') || (Array.isArray(t.support) && t.support.length > 0 && t.support.every((p) => typeof p === 'string' && p))))) return { ...unmeasured('invalid-input'), rows, ...output }
-    const commit = await resolveProofBase(cwd, base, timeoutMs), baseRef = commit ?? base
+    const commit = await resolveProofBase(run, cwd, base, timeoutMs), baseRef = commit ?? base
     const notRun = () => ({ state: null, reason: 'not-run' })
     rows = tests.map(({ file, title }) => ({ file, title, base: notRun(), build: notRun(), proven: false, reason: null }))
     const reject = (test, entry, checkout) => checkout.rejected?.get(JSON.stringify(testPaths(test))) ?? pathReason(cwd, checkout.root, test, entry)

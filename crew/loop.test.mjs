@@ -13,7 +13,7 @@ import { LOOP_REASONS, runLoop } from './loop.mjs'
 import { main as lanes } from './lanes.mjs'
 import { showLane } from './show.mjs'
 import { resolveAgents } from './agents.mjs'
-import { composeLanePrBody, runSuite } from './checks.mjs'
+import { composeLanePrBody, DIRTY_PATHS_MAX, runSuite } from './checks.mjs'
 import { prepareBaseProof, proveTests } from './proof.mjs'
 
 const PR = { number: 73, url: 'https://example.test/pr/73', state: 'OPEN', headRefName: 'lane', baseRefName: 'main' }
@@ -190,6 +190,7 @@ function fakes(options = {}) {
       if (!recorded) return undefined
       return { definition: recorded.definition, recorded: recorded.rows ? recorded.rows.map((r) => JSON.stringify(r)).join('\n') : null }
     },
+    prepareBaseProof: ({ base, tests }) => ({ base, filtered: tests !== undefined, dispose: () => null }),
     proveTests: measured('proof', options.proof ?? { status: 'green', reason: null, rows: [{ file: 'lib.test.mjs', title: 'works', proven: true }] }),
     runSuite: measured('suite', options.suite ?? green()),
     commitChanges: async (input) => {
@@ -256,8 +257,10 @@ writeFileSync(process.argv[2], '<testsuite><testcase name="works">' + result + '
   for (const file of ['lib.test.mjs', 'other.test.mjs']) writeFileSync(join(cwd, file), '')
   for (const [status, reason] of [['red', 'exit-nonzero'], ['green', null], ['unmeasured', 'timeout'], ['unmeasured', 'missing-prebuilt-index']]) {
     let proof, builds = 0, budget
+    const discovery = []
     const f = fakes({ deps: { proveTests: async (input, deps) => {
       const run = (spec) => {
+        if (spec.command === 'git' && ['rev-parse', 'ls-tree', 'cat-file'].includes(spec.args[1])) discovery.push(spec)
         if (spec.command !== 'prebuild') return runSuite(spec)
         if (spec.args[0] === 'other') return green()
         builds++; budget = spec.timeoutMs
@@ -265,7 +268,7 @@ writeFileSync(process.argv[2], '<testsuite><testcase name="works">' + result + '
       }
       const tests = reason === 'missing-prebuilt-index' ? [{ file: 'other.test.mjs', title: 'works' }] : input.tests
       const preparedBase = prepareBaseProof({ cwd, base, timeoutMs, tests }, { runSuite: run })
-      try { return proof = await proveTests({ ...input, cwd, base, timeoutMs }, { ...deps, preparedBase, runSuite: run }) }
+      try { return proof = await proveTests({ ...input, cwd, base: 'HEAD', timeoutMs }, { ...deps, preparedBase, runSuite: run }) }
       finally { await preparedBase.dispose() }
     } } })
     assert.equal((await f.go()).status, 'done', reason)
@@ -279,6 +282,11 @@ writeFileSync(process.argv[2], '<testsuite><testcase name="works">' + result + '
     assert.deepEqual(check.result.build, build)
     assert.equal(builds, reason === 'missing-prebuilt-index' ? 0 : 1)
     if (builds) assert.equal(budget, timeoutMs)
+    const blob = repoGit(cwd, 'rev-parse', 'HEAD:.crew/project.json').trim()
+    assert.deepEqual(discovery.map(({ args }) => args.slice(1)).sort(), [
+      ['cat-file', 'blob', blob], ['ls-tree', base, '--', '.crew/project.json'], ['rev-parse', '--verify', '--end-of-options', 'HEAD^{commit}'],
+    ])
+    assert.ok(discovery.filter(({ args }) => args[1] !== 'rev-parse').every(({ signal }) => signal instanceof AbortSignal))
   }
 })
 
@@ -587,23 +595,43 @@ test('a builder escalate or done lead decision without details.question retries 
 
 // MUTATION: restore direct replan for builder insufficiency on build lanes.
 test('a builder insufficient on build and judge goes to the lead with its envelope, and the lead routes it to the builder, the planner or the operator', async () => {
-  for (const tier of ['build', 'judge']) for (const route of ['builder', 'planner', 'escalate']) {
+  for (const tier of ['build', 'judge']) for (const route of ['builder', 'planner', 'escalate', 'cleanup']) {
     let builds = 0, plans = 0
-    const f = fakes({ spec: { tier }, lead: route === 'escalate' ? 'escalate' : 'bounce', target: route, edit: (v) => {
+    const cleanup = route === 'cleanup' ? { status: 'unmeasured', reason: 'cleanup-unproven', kept: '/scratch/base' } : null
+    const escalate = route === 'escalate' || cleanup !== null
+    const f = fakes({ spec: { tier }, ...(cleanup ? { deps: { prepareBaseProof: () => ({ dispose: () => cleanup }) } } : {}), lead: escalate ? 'escalate' : 'bounce', target: route, edit: (v) => {
       if (v.role === 'planner' && ++plans === 2 && tier === 'judge') Object.assign(v.details, { files_in_scope: ['crew/loop.mjs'], subject: 'fix(crew): revised plan', tests: [] })
       if (v.role === 'builder' && ++builds === 1) return { ...v, status: 'insufficient', summary: 'gap' }
       if (v.role === 'builder' && route === 'planner' && tier === 'judge') v.details.tests = []
       return v
     } })
     const result = await f.go()
-    const roles = route === 'escalate' ? ['planner', 'builder', 'lead'] : ['planner', 'builder', 'lead', ...(route === 'planner' ? ['planner'] : []), 'builder', 'reviewer', ...(tier === 'judge' ? ['tech-lead'] : [])]
+    const roles = escalate ? ['planner', 'builder', 'lead'] : ['planner', 'builder', 'lead', ...(route === 'planner' ? ['planner'] : []), 'builder', 'reviewer', ...(tier === 'judge' ? ['tech-lead'] : [])]
     assert.deepEqual(f.requests.map((r) => r.role), roles, `${tier} ${route}`)
     const held = f.requests.find((r) => r.role === 'lead').feedback[0]
     assert.equal(held.role, 'builder'); assert.equal(held.reason, 'insufficient')
     assert.equal(held.envelope.status, 'insufficient'); assert.equal(held.envelope.summary, 'gap')
-    if (route === 'escalate') {
-      assert.deepEqual(result, stopped('lead-escalated'))
-      assert.equal(f.rows.findLast((r) => r.event === 'verdict').observation.question, 'Which way should the lane go?')
+    if (escalate) {
+      const question = 'Which way should the lane go?'
+      const verdict = f.rows.findLast(({ event }) => event === 'verdict')
+      assert.deepEqual(result, stopped(cleanup ? 'cleanup-unproven' : 'lead-escalated'))
+      if (!cleanup) assert.equal(verdict.observation.question, question)
+      else {
+        const lead = f.rows.find(({ event, role }) => event === 'envelope' && role === 'lead').parsed
+        const observation = { ...cleanup, stoppedFor: 'lead-escalated', observation: { role: 'builder', reason: 'insufficient', envelope: held.envelope, lead, question } }
+        assert.deepEqual(verdict.observation, observation)
+        const resumed = fakes({ spec: finishSpec({ stop: { reason: verdict.reason, observation: verdict.observation } }) })
+        assert.equal((await resumed.go()).status, 'done')
+        assert.deepEqual(builderTurns(resumed)[0].feedback[0].observation, observation)
+
+        const root = scratchDir('finish-cleanup-'), taskDir = join(root, 'dt-lane', 'lane', 'task')
+        mkdirSync(taskDir, { recursive: true })
+        writeFileSync(join(taskDir, 'lean.json'), JSON.stringify({ ...f.spec, taskDir, cwd: root }))
+        writeFileSync(join(taskDir, 'journal.jsonl'), f.rows.map((row) => JSON.stringify(row)).join('\n') + '\n')
+        const logs = []
+        assert.equal(await finishMain(['lane'], { crewRoot: root, platform: 'linux', log: (line) => logs.push(line) }), 0)
+        assert.deepEqual(logs, ['crew finish: lane=lane stop=cleanup-unproven', `Summary: ${lead.summary}`, `Question:\n${question}`])
+      }
     } else {
       assert.equal(result.status, 'done')
       const planners = f.requests.filter((r) => r.role === 'planner')
@@ -1039,14 +1067,21 @@ test('a fast-check timeout retries once before proof and warns in lanes and show
   const root = scratchDir('loop-fast-check-'), laneDir = join(root, 'dt-lane', 'lane'), taskDir = join(laneDir, 'task')
   mkdirSync(taskDir, { recursive: true })
   writeFileSync(join(laneDir, 'crew.json'), JSON.stringify({ members: { planner: { agent: 'pi' } } }))
-  for (const mode of ['recovered', 'unchanged', 'changed']) {
-    const recovered = mode === 'recovered', changed = mode === 'changed', timeoutMs = 1
+  for (const mode of ['recovered', 'unchanged', 'changed', 'unknown']) {
+    const recovered = mode === 'recovered', changed = mode === 'changed', unknown = mode === 'unknown', timeoutMs = 1
     const f = fakes({ review: recovered ? 0 : 1, spec: { fastChecks: [configuredCommand, ...later.map(([command]) => command)], fastChecksTimeoutMs: timeoutMs } })
     const inputs = [], run = f.deps.run
     // In the recovery case the first attempt itself changes the tree.
-    f.deps.measureWorktreeTree = () => (recovered && inputs.length > 0) || (changed && builderTurns(f).length > 1) ? second : first
+    f.deps.measureWorktreeTree = () => {
+      if (unknown) {
+        if (!inputs.length) throw Object.assign(new Error('git add timed out'), { code: 'ETIMEDOUT' })
+        if (builderTurns(f).length === 1 || inputs.length === 2) return 'not an OID'
+        return second
+      }
+      return (recovered && inputs.length > 0) || (changed && builderTurns(f).length > 1) ? second : first
+    }
     f.deps.run = (input) => {
-      if (input.command === 'verify') return inputs.push(input) <= (recovered ? 1 : 2) ? timeoutRun() : green()
+      if (input.command === 'verify') return inputs.push(input) <= (recovered ? 1 : unknown ? 3 : 2) ? timeoutRun() : green()
       const next = later.find(([command]) => command === input.command)
       if (!next) return run(input)
       const [, reason] = next
@@ -1056,17 +1091,18 @@ test('a fast-check timeout retries once before proof and warns in lanes and show
     assert.equal((await f.go()).status, 'done', mode)
     assert.equal(builderTurns(f).length, recovered ? 1 : 2, mode)
     const attempts = f.rows.filter((row) => row.event === 'check' && row.check === 'fast-check')
-    assert.deepEqual(attempts.filter(({ command }) => command === configuredCommand).map(({ command, tree, result, retry }) => [command, tree, result.status, result.reason, retry]), [
-      [configuredCommand, first, 'unmeasured', 'timeout', undefined],
-      [configuredCommand, recovered ? second : first, recovered ? 'green' : 'unmeasured', recovered ? null : 'timeout', true],
-      ...(changed ? [[configuredCommand, second, 'green', null, undefined]] : []),
+    assert.deepEqual(attempts.filter(({ command }) => command === configuredCommand).map(({ command, tree, treeReason, result, retry }) => [command, tree, treeReason, result.status, result.reason, retry]), [
+      [configuredCommand, unknown ? null : first, unknown ? 'ETIMEDOUT' : undefined, 'unmeasured', 'timeout', undefined],
+      [configuredCommand, unknown ? null : recovered ? second : first, unknown ? 'invalid-tree' : undefined, recovered ? 'green' : 'unmeasured', recovered ? null : 'timeout', true],
+      ...(changed ? [[configuredCommand, second, undefined, 'green', null, undefined]] : []),
+      ...(unknown ? [[configuredCommand, null, 'invalid-tree', 'unmeasured', 'timeout', undefined], [configuredCommand, second, undefined, 'green', null, true]] : []),
     ], mode)
     const proof = f.rows.findIndex((row) => row.event === 'stage-start' && row.stage === 'proof')
     assert.ok(proof > 0, mode)
     assert.deepEqual(f.rows.slice(0, proof).filter((row) => attempts.includes(row)).map(({ command, result }) => [command, result.reason]), [
       [configuredCommand, 'timeout'], [configuredCommand, recovered ? null : 'timeout'], ...later,
     ], mode)
-    assert.deepEqual(inputs, Array(changed ? 3 : 2).fill({ cwd: f.spec.cwd, command: 'verify', args: ['quick'], lane: f.spec.id, timeoutMs }), mode)
+    assert.deepEqual(inputs, Array(unknown ? 4 : changed ? 3 : 2).fill({ cwd: f.spec.cwd, command: 'verify', args: ['quick'], lane: f.spec.id, timeoutMs }), mode)
     const verification = f.seen.publish.body.split('## Verification\n')[1].split('\n## ')[0]
     assert.deepEqual(verification.split('\n').filter((line) => line.startsWith('- Fast check:')), [
       ...(mode === 'unchanged' ? [`- Fast check: unmeasured (timeout), ${configuredCommand}`] : []),
@@ -1163,8 +1199,16 @@ test('a finish pass runs its proof and suite under the larger of the lane\'s and
     }
     const f = fakes({ proof: retry ? answers(timedOut, proven) : undefined,
       spec: { ...(onboarded === 'standard' ? {} : finishSpec()), cwd, ...(onboarded ? { onboarded: retry ? onboardedHash : 'a'.repeat(64) } : {}), proofTimeoutMs: 120_000, suite: { command: 'node', args: ['--test', 'lane.test.mjs'], timeoutMs: 600_000 } } })
-    const proofInputs = [], prove = f.deps.proveTests
-    f.deps.proveTests = (input) => { proofInputs.push(input); return prove(input) }
+    const proofInputs = [], starts = [], handles = [], prove = f.deps.proveTests
+    let disposed = 0
+    const base = onboarded === 'standard' ? 'a'.repeat(40) : MOVED.onto
+    const handle = { base, dispose: () => { disposed++ } }
+    f.deps.prepareBaseProof = (input, deps) => {
+      starts.push(input)
+      assert.equal(deps.runSuite, f.deps.run)
+      return handle
+    }
+    f.deps.proveTests = (input, deps) => { proofInputs.push(input); handles.push(deps.preparedBase); return prove(input) }
     const run = f.deps.run
     f.deps.run = (input) => input.args.at(-1) === path ? { ...green(), stdout: repoGit(cwd, ...input.args) } : run(input)
     const rebase = f.deps.rebaseBranch
@@ -1174,6 +1218,10 @@ test('a finish pass runs its proof and suite under the larger of the lane\'s and
     }
     const outcome = await f.go()
     assert.equal(outcome.status, 'done', `${name}: ${outcome.reason ?? 'no stop'}`)
+    assert.deepEqual(starts, [{ cwd, base, timeoutMs: expected[0], lane: f.spec.id, tests: undefined }], name)
+    assert.equal(handles[0], handle, name)
+    if (retry) assert.equal(handles[1], undefined, name)
+    assert.equal(disposed, 1, name)
     assert.deepEqual(proofInputs.map((input) => input.timeoutMs), retry ? [expected[0], retry] : [expected[0]], name)
     assert.equal(f.seen.suite.timeoutMs, expected[1], name)
     const checks = f.rows.filter((r) => r.event === 'check' && (r.check === 'proof' || r.check === 'suite'))
@@ -1812,14 +1860,21 @@ test('a committed finish-ready return after conflict resolution proves against t
 })
 
 test('a published rebase replaces only the journal-leased PR head', { timeout: 120_000 }, async (t) => {
-  for (const republish of ['hand-ci', 'hand-lane']) await committedReadyReturn(true, { republish })
+  for (const diagnosis of ['pending', 'flaky', 'repeated', 'same', 'different', 'unavailable', 'dirty']) {
+    await committedReadyReturn(true, { republish: 'hand-ci', diagnosis })
+  }
+  await committedReadyReturn(true, { republish: 'hand-lane' })
   await committedReadyReturn(true, { republish: 'hand-ci', refusals: ['mismatch', 'dirty', 'mergeable', 'closed', 'merged', 'unknown'], mock: t.mock })
   // unknown: GitHub recomputes mergeability after admission; the detached run must not re-require CONFLICTING.
   for (const republish of ['clean', 'matched', 'stale', 'unknown']) await committedReadyReturn(republish !== 'clean', { republish })
 })
 
-async function committedReadyReturn(conflict, { stop = false, commitDuringBuild = false, republish, refusals, mock } = {}) {
+async function committedReadyReturn(conflict, { stop = false, commitDuringBuild = false, republish, refusals, mock, diagnosis = 'pending' } = {}) {
   const hand = republish?.startsWith('hand-'), ci = republish === 'hand-ci'
+  const dirtyPaths = diagnosis === 'dirty' ? Array.from({ length: DIRTY_PATHS_MAX + 3 }, (_, i) => `gone-${String(i).padStart(2, '0')}`) : []
+  const flake = ['flaky', 'repeated'].includes(diagnosis), signature = 'test environment offline'
+  const ciStop = diagnosis === 'repeated' ? 'red-after-environment-rerun' : diagnosis === 'same' ? 'ci-base-red'
+    : ['different', 'unavailable'].includes(diagnosis) ? 'ci-red' : null
   const root = scratchDir('finish-return-'), cwd = join(root, 'checkout'), remote = join(root, 'origin.git')
   const taskDir = join(root, 'dt-lane', 'lane', 'task')
   mkdirSync(cwd); mkdirSync(taskDir, { recursive: true })
@@ -1857,7 +1912,7 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
   } }
   const spec = { ...fakes().spec, cwd, taskDir, suite: { command: process.execPath, args: ['--test', named.file] },
     ...(hand ? { fastChecks: ['node --check lib.mjs'], tier: 'judge' } : {}),
-    ...(ci ? { suiteGate: 'ci', ciTimeoutMs: 90_000 } : {}),
+    ...(ci ? { suiteGate: 'ci', ciTimeoutMs: 90_000, environmentSignatures: [signature] } : {}),
   }
   const history = [
     { event: 'run-start', run_id: 'lane' },
@@ -1877,7 +1932,7 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
   const ref = 'refs/heads/lane'
   const originalBody = hand ? 'Operator PR description.' : undefined
   const fast = [], commands = [], ciHeads = []
-  let body = originalBody, competing, pushArgs, clock = 0, refusal
+  let body = originalBody, competing, pushArgs, clock = 0, refusal, reruns = 0
   let mergeable = 'CONFLICTING'
   const publishRun = async (input) => {
     const { args, command } = input
@@ -1889,18 +1944,46 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
       if (ci && args[0] === 'api' && args[1] === 'graphql') {
         const oid = repoGit(remote, 'rev-parse', ref).trim()
         ciHeads.push(oid)
-        const node = { __typename: 'StatusContext', context: 'test', isRequired: true, state: ciHeads.length === 1 ? 'PENDING' : 'SUCCESS', targetUrl: 'https://example.test/runs/1', createdAt: '2026-11-28T00:00:00Z' }
+        const node = diagnosis === 'pending'
+          ? { __typename: 'StatusContext', context: 'test', isRequired: true, state: ciHeads.length === 1 ? 'PENDING' : 'SUCCESS', targetUrl: 'https://example.test/runs/1', createdAt: '2026-11-28T00:00:00Z' }
+          : { __typename: 'CheckRun', name: 'test', isRequired: true, status: 'COMPLETED', conclusion: diagnosis === 'flaky' && reruns ? 'SUCCESS' : 'FAILURE',
+            detailsUrl: `https://github.com/o/r/actions/runs/123/job/${456 + reruns}`, startedAt: `2026-11-28T00:0${reruns}:00Z`, completedAt: `2026-11-28T00:0${reruns}:01Z`,
+            checkSuite: { app: { slug: 'github-actions' }, workflowRun: { resourcePath: '/o/r/actions/runs/123', event: 'pull_request', workflow: { name: 'CI' } } },
+          }
         const statusCheckRollup = { contexts: { pageInfo: { hasNextPage: false }, nodes: [node] } }
         return json({ data: { repository: { pullRequest: { headRefOid: oid, baseRefName: pr.baseRefName, state, mergeable: 'MERGEABLE',
           commits: { nodes: [{ commit: { oid, statusCheckRollup } }] },
         } } } })
       }
+      if (ci && args[0] === 'run') {
+        if (args[1] === 'rerun') {
+          assert.deepEqual(args.slice(0, 4), ['run', 'rerun', '123', '--failed'])
+          reruns++
+          return green()
+        }
+        if (args[1] === 'list') {
+          assert.deepEqual(args.slice(2, 8), ['--workflow', '99', '--branch', 'main', '--event', 'push'])
+          return json(diagnosis === 'unavailable' ? [] : [{ databaseId: 124, attempt: 1, headBranch: 'main', event: 'push', status: 'completed', conclusion: 'failure' }])
+        }
+        if (args[2] === '123') {
+          if (args.includes('--log-failed')) return { ...green(), stdout: flake ? signature : 'not ok 1 - a test failed' }
+          return json({ attempt: 1 + reruns, status: 'completed', workflowDatabaseId: 99, jobs: [{ databaseId: 456 + reruns }] })
+        }
+        assert.deepEqual(args.slice(2, 6), ['124', '--log-failed', '--attempt', '1'])
+        return { ...green(), stdout: `not ok 1 - ${diagnosis === 'same' ? 'a test failed' : 'a different test failed'}` }
+      }
+      if (args.includes('headRefOid,baseRefName,state')) return json({ headRefOid: repoGit(remote, 'rev-parse', ref).trim(), baseRefName: pr.baseRefName, state })
       if (args[1] === 'edit') { assert.equal(args[2], String(pr.number)); body = args.at(-1); return green() }
       assert.equal(args[1], 'view')
       assert.equal(args[2], String(pr.number))
       return json(args.at(-1) === 'body' ? { body } : { ...pr, state, mergeable, headRefOid: refusal === 'mismatch' ? base : head, isCrossRepository: false })
     }
     if (args.includes('get-url')) return { ...green(), stdout: 'https://github.com/o/r.git\n' }
+    if (command === 'git' && args.join(' ') === 'fetch origin' && dirtyPaths.length) {
+      for (const path of dirtyPaths) writeFileSync(join(cwd, path), 'staged then deleted\n')
+      g('add', '--', ...dirtyPaths)
+      for (const path of dirtyPaths) unlinkSync(join(cwd, path))
+    }
     if (input.command === 'git' && args[0] === 'push') {
       pushArgs = args
       if (republish === 'stale') {
@@ -1986,7 +2069,13 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
   let builderHead = null
   const result = await runLoop(finish, {
     ...(republish ? { run: publishRun } : {}),
-    ...(ci ? { now: () => clock, sleep: (ms) => { clock += Math.min(ms, 1_000) } } : {}),
+    ...(ci ? { now: () => clock, sleep: (ms) => { clock += Math.min(ms, 1_000) }, baseCiCommand: (file, args) => {
+      if (file === 'git' && args.slice(-3).join(' ') === 'remote get-url origin') return { status: 0, stdout: 'https://github.com/o/r.git\n' }
+      if (file === 'gh' && args[args.indexOf('--commit') + 1] === onto) return { status: 0, stdout: JSON.stringify([{
+        headSha: onto, workflowName: 'CI', databaseId: 124, attempt: 1, status: 'completed', conclusion: 'success', url: 'https://github.com/o/r/actions/runs/124',
+      }]) }
+      return { status: 1 }
+    } } : {}),
     resolveAgents: seats.deps.resolveAgents,
     runSeat: async (request) => {
       if (request.role === 'builder') {
@@ -2010,6 +2099,15 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
   const rows = readFileSync(journal, 'utf8').trim().split('\n').map((row) => JSON.parse(row)).slice(history.length + (hand ? 1 : 0))
   if (republish) {
     const checked = g('rev-parse', 'HEAD').trim()
+    if (dirtyPaths.length) {
+      assert.deepEqual(result, stopped('dirty-worktree'))
+      assert.deepEqual(rows.at(-1).observation.paths, dirtyPaths.slice(0, DIRTY_PATHS_MAX))
+      assert.equal(g('status', '--porcelain'), dirtyPaths.map((path) => `AD ${path}\n`).join(''))
+      assert.ok(!commands.some(([, verb]) => verb === 'rm' || verb === 'push'))
+      assert.equal(repoGit(remote, 'rev-parse', ref).trim(), head)
+      assert.deepEqual(seats.requests, [])
+      return
+    }
     assert.deepEqual(pushArgs, ['push', '--porcelain', `--force-with-lease=${ref}:${head}`, 'origin', `${checked}:${ref}`], JSON.stringify(rows.at(-1)))
     assert.notEqual(checked, head)
     assert.equal(repoGit(remote, 'rev-parse', ref).trim(), republish === 'stale' ? competing : checked)
@@ -2018,7 +2116,7 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
       assert.equal(body, undefined)
       assert.ok(!rows.some((row) => row.event === 'pr' || (row.event === 'verdict' && row.status === 'done')))
     } else if (hand) {
-      assert.deepEqual(result, { status: 'done', reason: null, pr, head: checked })
+      assert.deepEqual(result, ciStop ? stopped(ciStop) : { status: 'done', reason: null, pr, head: checked }, `${diagnosis}: ${JSON.stringify(rows.at(-1))}`)
       assert.deepEqual(resolutions, [1])
       assert.equal(g('status', '--porcelain'), '')
       assert.equal(g('rev-parse', 'HEAD~2').trim(), onto)
@@ -2033,9 +2131,13 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
       assert.equal(rows.some(({ check }) => check === 'proof' || check === 'pr-body'), false)
       assert.equal(body, originalBody)
       assert.deepEqual(rows.filter(({ check }) => check === 'suite').map(({ result }) => result.status), ci ? [] : ['green'])
-      const ending = rows.filter((r) => r.event === 'pr' || (r.check === 'ci' && r.action === 'wait') || (r.event === 'verdict' && r.status === 'done'))
-      assert.deepEqual(ending.map(({ event, check }) => check ?? event), ci ? ['pr', 'ci', 'verdict'] : ['pr'])
-      const [publication, wait, verdict] = ending
+      const baseCi = rows.filter(({ check }) => check === 'base-ci')
+      assert.deepEqual(baseCi.map(({ baseCommit, state }) => [baseCommit, state]), ci ? [[onto, 'green']] : [])
+      const ending = rows.filter((r) => r.event === 'pr' || r.check === 'ci' || r.event === 'verdict')
+      const actions = flake ? ['wait', 'rerun', 'wait'] : diagnosis === 'pending' ? ['wait'] : ['wait', 'base-comparison']
+      assert.deepEqual(ending.map(({ event, action }) => action ?? event), ci ? ['pr', ...actions, 'verdict'] : ['pr'])
+      const [publication, firstWait] = ending
+      const wait = ending.findLast(({ action }) => action === 'wait'), verdict = ending.at(-1)
       assert.deepEqual(publication.pr, pr)
       assert.equal(publication.head, checked)
       assert.equal(publication.onto, onto)
@@ -2043,11 +2145,27 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
       assert.equal(Object.hasOwn(publication, 'buildId') || Object.hasOwn(publication, 'reviewed'), false)
       if (ci) {
         assert.equal(publication.awaitingCi, true)
-        assert.deepEqual(ciHeads, [checked, checked])
-        assert.equal(wait.seconds, 30)
-        assert.equal(wait.result.status, 'green')
+        assert.deepEqual(ciHeads, Array(flake || diagnosis === 'pending' ? 2 : 1).fill(checked))
+        assert.equal(wait.seconds, diagnosis === 'pending' ? 30 : 0)
+        assert.equal(wait.result.status, ciStop ? 'red' : 'green')
         assert.equal(wait.result.head, checked)
-        assert.equal(verdict.head, checked)
+        assert.equal(verdict.reason, ciStop)
+        if (ciStop) assert.equal(verdict.observation.head, checked)
+        else assert.equal(verdict.head, checked)
+        if (flake) {
+          const dispatch = ending.find(({ action }) => action === 'rerun')
+          assert.equal(reruns, 1)
+          assert.equal(firstWait.result.checks[0].job, '456')
+          assert.equal(wait.result.checks[0].job, '457')
+          assert.equal(dispatch.result.previousAttempt, 1)
+          assert.equal(wait.environmentSignature, signature)
+          if (ciStop) assert.equal(verdict.observation.environmentSignature, signature)
+        } else if (ciStop) {
+          assert.equal(reruns, 0)
+          const compared = ending.find(({ action }) => action === 'base-comparison').result
+          assert.equal(compared.comparison, { same: 'same', different: 'different', unavailable: 'unmeasured' }[diagnosis])
+          if (diagnosis === 'same') assert.equal(verdict.observation.baseLink, 'https://github.com/o/r/actions/runs/124')
+        }
       }
     } else {
       assert.equal(result.status, 'done')
@@ -2795,9 +2913,9 @@ if (process.argv[2] === 'build') {
 }
 
 test('pre-check moves do not spend publishing rechecks (#2403)', async () => {
-  for (const tier of ['build', 'judge', 'mechanical']) for (const mode of ['three', 'bound', 'skip-at-bound', 'proof-red', 'proof-unmeasured', 'base-red', 'timeout-disjoint', 'timeout-lockfile']) {
+  for (const tier of ['build', 'judge', 'mechanical']) for (const mode of ['three', 'bound', 'skip-at-bound', 'sleep-disjoint', 'sleep-lockfile', 'proof-unmeasured', 'base-red', 'timeout-disjoint', 'timeout-lockfile']) {
     const mechanical = tier === 'mechanical', baseRed = mode === 'base-red'
-    const timeout = mode.startsWith('timeout-'), lockfile = mode === 'timeout-lockfile', proofTimeoutMs = 5_000
+    const timeout = mode.startsWith('timeout-'), sleepRed = mode.startsWith('sleep-'), lockfile = mode.endsWith('-lockfile'), proofTimeoutMs = 5_000
     if (mechanical && !['three', 'bound'].includes(mode) || timeout && tier !== 'build') continue
     const A = 'a'.repeat(40), moves = mode === 'three' ? 3 : 4
     const f = fakes({ spec: { tier, ...(timeout ? { proofTimeoutMs } : {}),
@@ -2807,7 +2925,7 @@ test('pre-check moves do not spend publishing rechecks (#2403)', async () => {
       edit: (v) => { if (v.role === 'builder') v.details.subject = 'fix: lane'; return v },
     })
     const unmeasuredReproof = mode === 'proof-unmeasured'
-    if (mode === 'skip-at-bound' || mode === 'proof-red' || unmeasuredReproof || timeout) {
+    if (mode === 'skip-at-bound' || sleepRed || unmeasuredReproof || timeout) {
       const run = f.deps.run, prove = f.deps.proveTests
       let comparisons = 0
       f.deps.run = (input) => {
@@ -2815,13 +2933,13 @@ test('pre-check moves do not spend publishing rechecks (#2403)', async () => {
         if (input.args.includes('--no-ext-diff')) {
           const baseDiff = ++comparisons % 3 === 0
           if (lockfile) return { ...green(), stdout: baseDiff ? 'package-lock.json\0' : 'lib.mjs\0package-lock.json\0' }
-          if (baseDiff && (mode === 'proof-red' || unmeasuredReproof || timeout || comparisons === 12)) return { ...green(), stdout: 'base.txt\0' }
+          if (baseDiff && (sleepRed || unmeasuredReproof || timeout || comparisons === 12)) return { ...green(), stdout: 'base.txt\0' }
         }
         return run(input)
       }
-      if (mode === 'proof-red') f.deps.proveTests = async (input) => {
+      if (sleepRed) f.deps.proveTests = async (input) => {
         const result = await prove(input)
-        return input.base === 'HEAD' ? result : { status: 'red', reason: 'proof-unproven', rows: [], sleep_credited_s: 30 }
+        return input.base === 'HEAD' ? result : { status: 'red', reason: 'proof-unproven', rows: [], sleep_credited_s: 30, stdout: `reproof ${f.calls.filter((c) => c === 'proof').length}` }
       }
       // A clean-disjoint reproof whose old-source build names no lane test stops at once (#2706).
       if (unmeasuredReproof) f.deps.proveTests = async (input) => {
@@ -2836,9 +2954,11 @@ test('pre-check moves do not spend publishing rechecks (#2403)', async () => {
       }
     }
     const baseRuns = []
+    let beforeDetach
     if (baseRed) {
       const run = f.deps.run
       f.deps.run = (input) => {
+        if (input.args[1] === 'worktree' && input.args[2] === 'add') beforeDetach = f.rows.at(-1)
         if (input.command !== 'catalogue') return run(input)
         if (input.cwd === f.spec.cwd) return { ...redRun(), stderr: 'lane catalogue diagnostic' }
         baseRuns.push(input)
@@ -2858,6 +2978,16 @@ test('pre-check moves do not spend publishing rechecks (#2403)', async () => {
       assert.equal(verdict.observation.proofTimeoutMs, 2 * proofTimeoutMs, mode)
       continue
     }
+    if (sleepRed) {
+      assert.deepEqual(result, stopped('red-after-sleep-rerun'), `${tier}/${mode}`)
+      const proofs = f.rows.filter(({ check }) => check === 'proof')
+      assert.deepEqual(proofs.map(({ result }) => [result.status, result.stdout]), [['green', undefined], ['red', 'reproof 2'], ['red', 'reproof 3']])
+      const after = f.calls.slice(f.calls.lastIndexOf('proof', f.calls.lastIndexOf('proof') - 1) + 1)
+      assert.ok(!after.some((call) => ['uncommit', 'seat:reviewer', 'seat:tech-lead', 'publish'].includes(call)))
+      assert.deepEqual(f.rows.at(-1).observation, { stage: 'proof', result: proofs.at(-1).result })
+      assert.equal(f.rows.at(-1).reason, 'red-after-sleep-rerun')
+      continue
+    }
     if (unmeasuredReproof) {
       assert.deepEqual(result, stopped('base-build-unmeasured'), tier)
       assert.equal(f.calls.filter((c) => c === 'proof').length, 2, tier)
@@ -2872,16 +3002,19 @@ test('pre-check moves do not spend publishing rechecks (#2403)', async () => {
       assert.deepEqual(baseRuns, [{ cwd: scratch, command: 'catalogue', args: ['--check'], lane: f.spec.id, timeoutMs: 5000 }])
       assert.deepEqual(f.seen['worktree-remove'].args, ['worktree', 'remove', '--force', '--force', scratch])
       const last = f.rows.at(-1)
-      assert.deepEqual([last.event, last.status, last.reason, last.observation], ['verdict', 'stopped', 'base-red', { onto: O, command: 'catalogue --check', outputTail: ['base catalogue diagnostic'] }])
+      const stageRows = f.rows.filter((r) => r.stage === 'base-fast-check')
+      assert.deepEqual(stageRows.map((r) => r.check ?? r.event), ['stage-start', 'base-fast-check', 'stage-end', 'verdict'])
+      assert.equal(beforeDetach, stageRows[0])
+      assert.deepEqual([last.event, last.status, last.reason, last.stage, last.observation], ['verdict', 'stopped', 'base-red', 'base-fast-check', { onto: O, command: 'catalogue --check', outputTail: ['base catalogue diagnostic'] }])
       assert.deepEqual(f.requests.map((request) => request.role), ['planner', 'builder'])
       continue
     }
-    assert.equal(result.status, !mechanical && ['bound', 'proof-red'].includes(mode) ? 'stopped' : 'done', `${tier}/${mode}`)
+    assert.equal(result.status, !mechanical && mode === 'bound' ? 'stopped' : 'done', `${tier}/${mode}`)
     if (result.status === 'stopped') assert.equal(result.reason, 'recheck-bound')
     assert.ok(f.calls.indexOf('uncommit') < f.calls.indexOf('proof'))
     assert.equal(f.rows.filter((r) => r.event === 'pre-check-base-move').length, 1)
     assert.equal(f.calls.filter((c) => c === 'uncommit').length, mechanical ? 1 : 4)
-    assert.equal(f.calls.filter((c) => c === 'proof').length, mechanical ? 2 : mode === 'proof-red' ? 12 : mode === 'skip-at-bound' ? 5 : 4)
+    assert.equal(f.calls.filter((c) => c === 'proof').length, mechanical ? 2 : mode === 'skip-at-bound' ? 5 : 4)
     assert.equal(f.calls.filter((c) => c === 'suite').length, mechanical ? 2 : 4)
     assert.equal(f.rows.filter((r) => r.event === 'recheck-scope' && r.review === 'skipped').length, mode === 'skip-at-bound' ? 1 : 0)
   }
@@ -3119,6 +3252,53 @@ test('a failed conflict turn is undone and a second publishing conflict gets a t
     } else assert.deepEqual(f.discardArgs, [['reset', '--soft', O]])
     if (!['reset', 'clean'].includes(mode)) assert.deepEqual(f.rows.at(-1).observation.conflicts, conflict.conflicts)
     assert.equal(f.calls.includes('publish'), false)
+  }
+  for (const mode of ['progress', 'unchanged', 'unmeasured', 'questionless', 'blank-question', 'repeated-questionless']) {
+    let tree = 'before', returned
+    const progressed = mode === 'progress', blank = mode === 'blank-question', questionless = blank || mode.endsWith('questionless')
+    const repeated = mode === 'repeated-questionless'
+    const f = fakes({ ...(progressed ? { bounds: { builder: 1 } } : {}), deps: { repoState: () => mode === 'unmeasured' ? null : tree },
+      rebase: answers({ ...MOVED, head: A }, conflict, resolved, resolved, { ...resolved, head: C }),
+      commit: answers({ ...MOVED, head: A }, { ...MOVED, head: C }),
+      edit: (v, r) => {
+        if (r.feedback[0]?.id === 'rebase-conflict') {
+          if (progressed) tree = 'resolved'
+          return (returned = { ...v, status: questionless ? 'escalate' : 'insufficient', details: { ...v.details, ...(blank ? { question: '  ' } : {}) } })
+        }
+        if (r.feedback[0]?.id === 'escalate-no-question') {
+          return { ...v, status: 'escalate', details: { ...v.details, ...(!repeated ? { question } : {}) } }
+        }
+        return v
+      },
+    })
+    const result = await f.go()
+    const follow = builderTurns(f)[2]
+    const continuations = f.rows.filter(({ event }) => event === 'builder-continue')
+    assert.equal(continuations.length, progressed ? 1 : 0, mode)
+    assert.ok(!f.calls.includes('conflict-undo'), mode)
+    if (progressed) {
+      assert.deepEqual(follow.feedback.map(({ id }) => id), ['builder-continue', 'rebase-resolved'])
+      assert.equal(continuations[0].id, returned.id)
+      assert.equal(follow.partialReturnEligible, false)
+      assert.equal(f.requests.some(({ role }) => role === 'lead'), false)
+      const validations = f.rows.filter(({ check }) => check === 'rebase')
+      assert.deepEqual(validations.slice(2, 4).map(({ result }) => result.head), [resolved.head, resolved.head])
+      assert.ok(f.rows.indexOf(validations[3]) > f.rows.findIndex(({ id }) => id === follow.id))
+      assert.equal(result.status, 'done')
+      continue
+    }
+    assert.ok(!f.calls.includes('publish'), mode)
+    assert.deepEqual(f.discardArgs, [], mode)
+    if (questionless) {
+      assert.deepEqual(follow?.feedback.map(({ id }) => id), ['escalate-no-question', 'rebase-resolved'], mode)
+      assert.deepEqual(result, stopped(repeated ? 'no-progress' : 'seat-escalated'))
+      if (!repeated) assert.equal(f.rows.at(-1).observation.question, question)
+    } else {
+      const lead = f.requests.find(({ role }) => role === 'lead')
+      assert.deepEqual(lead?.feedback[0].held, returned, mode)
+      assert.deepEqual(lead.feedback[0].feedback.map(({ id }) => id), ['rebase-resolved'], mode)
+      assert.deepEqual(result, stopped('lead-escalated'), mode)
+    }
   }
   for (const mode of ['failed-head', 'empty-head']) {
     const f = fakes({ rebase: answers({ ...MOVED, head: A }, conflict), cleanHead: mode === 'empty-head' ? '' : undefined })
@@ -3428,12 +3608,12 @@ test('the PR body states proof and suite honestly when no test is named, the lan
     const ciGate = mode.startsWith('ci')
     const empty = ['ci-empty', 'ci-conflicting'].includes(mode)
     const conflict = mode === 'ci-conflicting', wrongHead = mode === 'ci-wrong-head'
-    const closed = mode.startsWith('ci-closed-'), closedRed = mode === 'ci-closed-red'
+    const prClosed = mode.startsWith('ci-closed-'), closedRed = mode === 'ci-closed-red'
     const cancelled = mode.startsWith('ci-cancel-')
     const mixedSteps = mode === 'ci-cancel-mixed-steps', siblingFailure = mode === 'ci-cancel-sibling-failure'
     const repair = mode === 'ci-repair' || mode === 'ci-cancel-failed-step' || mixedSteps || siblingFailure
     const scanJobs = cancelled && (!repair || siblingFailure)
-    const reason = conflict || wrongHead || closed || (cancelled && !repair) ? 'ci-unmeasured' : empty ? 'ci-no-required-checks' : null
+    const reason = conflict || wrongHead || prClosed || (cancelled && !repair) ? 'ci-unmeasured' : empty ? 'ci-no-required-checks' : null
     const noProof = mode === 'none' || ciGate
     const head = 'a'.repeat(40), successor = 'b'.repeat(40), repairTree = 'f'.repeat(40)
     const pr = { ...PR, url: `https://github.com/o/r/pull/${PR.number}` }
@@ -3538,7 +3718,7 @@ test('the PR body states proof and suite honestly when no test is named, the lan
           // The PR API can lag behind ls-remote, then report a merged PR once checks pass.
           const repaired = repair && remoteHead === successor
           const oid = wrongHead ? successor : repaired && successorReads++ === 0 ? head : remoteHead
-          const state = closed ? 'CLOSED' : repaired && oid === successor ? 'MERGED' : pr.state
+          const state = prClosed ? 'CLOSED' : repaired && oid === successor ? 'MERGED' : pr.state
           const checkState = mode === 'ci' && polls++ < 2 ? 'PENDING' : red ? 'FAILURE' : 'SUCCESS'
           const legacy = { __typename: 'StatusContext', context: check.name, isRequired: true, state: checkState, targetUrl: check.link, createdAt: startedAt }
           const node = cancelled && remoteHead === head ? {
@@ -3582,7 +3762,7 @@ test('the PR body states proof and suite honestly when no test is named, the lan
       const finalChecks = wrongHead ? null : empty ? [] : cancelled && !repair ? [infra, cancelledCheck] : closedRed ? [{ ...check, bucket: 'fail' }]
         : mode === 'ci' ? [check, { ...timedCheck, startedAt, completedAt }] : [check]
       assert.deepEqual(ci, { status: reason ? 'unmeasured' : 'green', reason, head: repair ? successor : head, checks: finalChecks,
-        ...(conflict ? { detail: 'pr-conflicting' } : wrongHead ? { detail: 'pr-head-or-target-changed', observedHead: successor } : closed ? { detail: 'pr-not-open' } : {}) })
+        ...(conflict ? { detail: 'pr-conflicting' } : wrongHead ? { detail: 'pr-head-or-target-changed', observedHead: successor } : prClosed ? { detail: 'pr-not-open' } : {}) })
       assert.ok(Number.isFinite(sleep_credited_s) && sleep_credited_s >= 0)
       assert.equal(evidence.at(-2).seconds, mode === 'ci' ? 60 : repair ? 30 : 0)
       if (mode === 'ci') {

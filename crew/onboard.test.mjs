@@ -4,7 +4,11 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { ONBOARD_REASONS, checkOnboarding, main, projectHash, requireOnboarded } from './onboard.mjs'
+import { proveTests } from './proof.mjs'
 import { git, scratchDir } from '../test/helpers.mjs'
+
+const probeRun = 'node --test --test-reporter=junit --test-reporter-destination={report} {file}'
+const probeText = "import { test } from 'node:test'\nimport assert from 'node:assert/strict'\ntest('passes', () => {})\ntest('fails', () => assert.fail())\n"
 
 test('projectHash changes when a proof entry gains a list command', () => {
   const entry = { match: '*.xml', run: 'node run.mjs' }
@@ -52,13 +56,16 @@ test('requireOnboarded distinguishes missing and stale project records', () => {
 
 test('checkOnboarding records a valid builderChecks list in project.json and refuses a string, an empty entry or a multi-line entry without writing', async () => {
   const checks = ['cargo clippy -- -D warnings', 'cargo test -p fence']
-  for (const [field, status] of [[{ builderChecks: checks, laneOverlapStop: true }, 'green'], [{}, 'green'], [{ builderChecks: 'cargo test' }, 'red'], [{ builderChecks: [''] }, 'red'], [{ builderChecks: ['  '] }, 'red'], [{ builderChecks: ['a\nb'] }, 'red']]) {
+  const unknown = [{ suiteSlot: 3 }, { laneOverlapstop: true }, { maxActiveLane: 2 }, { proof: [{ match: 'probe/**', run: probeRun, newTestfile: true }] }]
+  for (const [field, status] of [[{ builderChecks: checks, laneOverlapStop: true }, 'green'], [{}, 'green'], [{ builderChecks: 'cargo test' }, 'red'], [{ builderChecks: [''] }, 'red'], [{ builderChecks: ['  '] }, 'red'], [{ builderChecks: ['a\nb'] }, 'red'], ...unknown.map((field) => [field, 'red'])]) {
     const repo = scratchDir('onboard-builder-checks-')
     git(repo, 'init'); writeFileSync(join(repo, 'initial'), 'initial')
     git(repo, 'add', 'initial'); git(repo, 'commit', '-m', 'initial')
     const draft = join(repo, 'draft.json'), target = join(repo, '.crew', 'project.json')
-    writeFileSync(draft, JSON.stringify({ suite: 'npm test', proof: [], ...field }))
-    assert.equal((await checkOnboarding({ checkout: repo, draft })).status, status)
+    const config = { suite: 'npm test', proof: [], ...field }
+    const file = 'probe/calibrate.mjs'
+    writeFileSync(draft, JSON.stringify({ ...config, proof: config.proof.map((entry) => ({ ...entry, calibrate: { file, text: probeText, pass: 'passes', fail: 'fails' } })) }))
+    assert.equal((await checkOnboarding({ checkout: repo, draft })).status, status, JSON.stringify(field))
     assert.equal(existsSync(target), status === 'green')
     if (status === 'green') {
       const project = JSON.parse(readFileSync(target, 'utf8'))
@@ -66,6 +73,16 @@ test('checkOnboarding records a valid builderChecks list in project.json and ref
       assert.equal(requireOnboarded(repo).laneOverlapStop, field.laneOverlapStop)
       assert.equal(Object.hasOwn(project, 'builderChecks'), Object.hasOwn(field, 'builderChecks'))
       assert.deepEqual(project.builderChecks, field.builderChecks)
+    } else if (unknown.includes(field)) {
+      const record = JSON.stringify({ ...config, onboarded: { hash: projectHash(config) } })
+      assert.throws(() => requireOnboarded(repo, () => record), { reason: 'onboarding-stale' })
+      if (config.proof.length) {
+        mkdirSync(join(repo, '.crew')); writeFileSync(target, record)
+        git(repo, 'add', '.crew/project.json'); git(repo, 'commit', '-m', 'bad entry')
+        mkdirSync(join(repo, 'probe')); writeFileSync(join(repo, file), probeText)
+        const result = await proveTests({ cwd: repo, tests: [{ file, title: 'passes' }] })
+        assert.equal(result.reason, 'invalid-project-config')
+      }
     }
   }
 })
@@ -97,6 +114,19 @@ test('checkOnboarding records a configured proofTimeoutMs in project.json and re
       assert.throws(() => requireOnboarded(repo, () => JSON.stringify({ ...config, onboarded: { hash: projectHash(config) } })), { reason: 'onboarding-stale' })
     }
   }
+  const repo = scratchDir('onboard-probe-budget-'), draft = join(repo, 'draft.json')
+  const wait = 'await new Promise((resolve) => setTimeout(resolve, 100))\n'
+  git(repo, 'init'); writeFileSync(join(repo, 'setup.mjs'), wait)
+  git(repo, 'add', 'setup.mjs'); git(repo, 'commit', '-m', 'initial')
+  for (const side of ['setup', 'pass']) {
+    const entry = { match: 'probe/**', run: probeRun, ...(side === 'setup' ? { setup: 'node setup.mjs' } : {}),
+      calibrate: { file: 'probe/calibrate.mjs', text: side === 'pass' ? wait + probeText : probeText, pass: 'passes', fail: 'fails' } }
+    writeFileSync(draft, JSON.stringify({ suite: 'npm test', proofTimeoutMs: 1, proof: [entry] }))
+    const result = await checkOnboarding({ checkout: repo, draft })
+    assert.equal(result.status, 'red')
+    assert.equal(result.rows[0].reason, `${side}: timeout`)
+    assert.equal(existsSync(join(repo, '.crew/project.json')), false)
+  }
 })
 
 test('checkOnboarding records a configured suiteTimeoutMs in project.json and refuses an invalid one without writing it', async () => {
@@ -118,20 +148,47 @@ test('checkOnboarding records a configured suiteTimeoutMs in project.json and re
 })
 
 test('checkOnboarding records worktreeSetup, and a changed or added worktreeSetup reads onboarding-stale', async () => {
-  for (const value of ['node seed.mjs', undefined, ' ']) {
+  for (const value of ['node seed.mjs', undefined, ' ', 'node seed.mjs fail']) {
     const repo = scratchDir('onboard-worktree-setup-')
-    git(repo, 'init'); writeFileSync(join(repo, 'initial'), 'initial')
-    git(repo, 'add', 'initial'); git(repo, 'commit', '-m', 'initial')
+    git(repo, 'init'); writeFileSync(join(repo, 'seed.mjs'), 'if (process.argv[2] === "fail") process.exit(1)\n')
+    git(repo, 'add', 'seed.mjs'); git(repo, 'commit', '-m', 'initial')
     const draft = join(repo, 'draft.json'), target = join(repo, '.crew', 'project.json')
     writeFileSync(draft, JSON.stringify({ suite: 'npm test', proof: [], ...(value === undefined ? {} : { worktreeSetup: value }) }))
-    assert.equal((await checkOnboarding({ checkout: repo, draft })).status, value === ' ' ? 'red' : 'green')
-    if (value === ' ') { assert.equal(existsSync(target), false); continue }
+    const result = await checkOnboarding({ checkout: repo, draft })
+    const fails = value === ' ' || value === 'node seed.mjs fail'
+    assert.equal(result.status, fails ? 'red' : 'green')
+    if (fails) {
+      assert.equal(existsSync(target), false)
+      if (value.endsWith('fail')) assert.equal(result.rows[0].reason, 'worktreeSetup: exit-nonzero')
+      continue
+    }
     const record = JSON.parse(readFileSync(target, 'utf8'))
     assert.equal(record.worktreeSetup, value)
     assert.equal(requireOnboarded(repo).worktreeSetup, value)
     record.worktreeSetup = 'node other.mjs'
     writeFileSync(target, JSON.stringify(record))
     assert.throws(() => requireOnboarded(repo), (error) => error.reason === 'onboarding-stale')
+  }
+})
+
+test('calibration isolates each build and its probes', async () => {
+  const repo = scratchDir('onboard-isolated-'), target = join(repo, '.crew/project.json')
+  const draft = join(scratchDir('onboard-draft-'), 'draft.json')
+  git(repo, 'init')
+  writeFileSync(join(repo, 'build.mjs'), "import { writeFileSync } from 'node:fs'; writeFileSync(process.argv[2], '')\n")
+  git(repo, 'add', 'build.mjs'); git(repo, 'commit', '-m', 'initial')
+  const initialTrees = git(repo, 'worktree', 'list')
+  const proof = ['first', 'second'].map((name) => ({ match: `${name}/**`, build: `node build.mjs ${name}.artifact`, run: probeRun,
+    calibrate: { file: `${name}/probe.mjs`, pass: 'passes', fail: 'fails', text: "import { existsSync } from 'node:fs'\n" + probeText.replace('() => {}', "() => assert.ok(existsSync('first.artifact'))") } }))
+  for (const independent of [false, true]) {
+    if (independent) proof[1].calibrate.text = proof[1].calibrate.text.replace('first.artifact', 'second.artifact')
+    writeFileSync(draft, JSON.stringify({ suite: 'npm test', proof }))
+    const result = await checkOnboarding({ checkout: repo, draft })
+    assert.equal(result.status, independent ? 'green' : 'red')
+    assert.deepEqual(result.rows.map((row) => row.reason), [null, independent ? null : 'pass: expected green, got red'])
+    assert.equal(existsSync(target), independent)
+    assert.equal(git(repo, 'status', '--porcelain').trim(), independent ? '?? .crew/' : '')
+    assert.equal(git(repo, 'worktree', 'list'), initialTrees)
   }
 })
 

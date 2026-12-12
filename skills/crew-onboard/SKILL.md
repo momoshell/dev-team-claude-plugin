@@ -72,6 +72,8 @@ the fetch fails; it does not probe seats. The probe is implemented in
 2. Write a draft JSON file outside the checkout. Set `suite` to that command and
    `proof` to an array of runner entries. Node's built-in test runner is the
    default for JavaScript tests, so use `proof: []` if it covers all proof tests.
+   Unknown project keys are refused in drafts and records. `onboarded` is
+   written by the command, not supplied in the draft.
    Optionally set `suiteGate` to `lane` (the default) or `ci`. Use `ci` only
    when the required PR checks run the suite; the lane then skips the local
    suite and waits after opening the PR. `ciTimeoutMs` is validated in either
@@ -164,14 +166,18 @@ the fetch fails; it does not probe seats. The probe is implemented in
    `2**31-1` ms for each proof command, including `proof[].build`; if absent,
    it defaults to `PROOF_TIMEOUT_DEFAULT_MS` (`crew/proof.mjs`). Allow enough
    time for a cold compile even when it runs in the background. This budget
-   is not set per runner entry.
+   is not set per runner entry. During calibration it applies to each build,
+   entry setup and probe run separately. Git and `worktreeSetup` have separate
+   budgets.
    Optionally set `worktreeSetup` to a non-blank command, split on whitespace
    without a shell like proof `setup`. `crew start` runs it once in the new
    worktree before launch, with a 10-minute timeout. Failure or timeout is
    printed and journaled but does not stop the lane. Changed or untracked paths
    reported by git cause start to refuse; ignored paths are allowed. The proof
-   also runs it once in its base worktree before any entry; a red setup there
-   makes the proof unmeasured with `setup-failed`.
+   runs it before an old-source entry builds or runs. Once named paths are
+   known, proof skips setup in a tree with no runnable rows. A setup failure
+   that blocks a runnable row stops proof unmeasured as `setup-failed`, with
+   the command's reason in `setupReason`.
    Optionally set `builderChecks` to a list of non-empty, one-line commands,
    such as a lint or one package's tests. The builder runs them before returning
    and reports each result in `notes`; the loop does not run them or read results.
@@ -236,7 +242,11 @@ the fetch fails; it does not probe seats. The probe is implemented in
    It runs before the builder can supply test files. `run` must pick up new
    or changed tests, recompiling as needed rather than replaying an old binary.
    A base move discards the artifacts. There is no build-side prebuild.
-   Omit `build` to keep the cold proof path. For example:
+   If a selected prebuild fails or is missing, proof can run cold without it.
+   The proof check records the build outcome separately from the test rows,
+   even if the cold proof passes. Omit `build` to keep the cold path.
+   The only entry keys are `match`, `run`, `setup`, `build`, `list`, `manifest`,
+   `newTestFile` and the draft-only `calibrate`. For example:
 
    ```json
    {
@@ -254,12 +264,14 @@ the fetch fails; it does not probe seats. The probe is implemented in
    }
    ```
 
-4. Run `crew onboard --check <draft.json> --checkout <dir>`. It runs each probe
-   in a scratch worktree. If any entry declares `build`, onboarding runs
-   `worktreeSetup` if configured, then the build commands before writing any
-   probe files. It writes `.crew/project.json` only when the passing title
-   reads green and the failing title reads red by JUnit `<failure>`.
-   Correct any reported failure and retry. No probe is left in the checkout.
+4. Run `crew onboard --check <draft.json> --checkout <dir>`. Each entry with
+   `build` gets its own scratch worktree, with the build run before its probes.
+   Entries without `build` share a scratch worktree. Onboarding runs configured
+   `worktreeSetup` in each tree before builds or probes, even with `proof: []`.
+   It writes `.crew/project.json` only when each passing title reads green,
+   each failing title reads red by JUnit `<failure>`, and cleanup succeeds.
+   No probe is left in the checkout. If cleanup fails, onboarding names the
+   path it kept.
 5. Commit `.crew/project.json` on the base branch named by `origin/HEAD` and push
    it before starting a lane. `crew start` reads onboarding from the fetched
    `origin/<base>`, so a local commit is not enough. The checkout and base must

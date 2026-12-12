@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { probeAlive, selfStartedAt } from './run-pid.mjs'
 import { sampledBudget } from './host-sleep.mjs'
+import { readGitCommonDir } from './lane-core.mjs'
 
 const exec = promisify(execFile)
 const WAIT_MS = 2 * 60 * 60 * 1000
@@ -89,8 +90,8 @@ export async function acquireSuiteLock({ cwd, lane, signal, suiteSlots = 1 }) {
   try {
     // Sample between ownership polls; the queue loop handles expiry and cancellation.
     budget.watch(() => {})
-    const git = await exec('git', ['rev-parse', '--git-common-dir'], { cwd, encoding: 'utf8', timeout: 10_000 })
-    const root = join(realpathSync(resolve(cwd, git.stdout.trim())), 'crew-suite-lock')
+    const common = await readGitCommonDir(async (args) => (await exec('git', args, { cwd, encoding: 'utf8', timeout: 10_000 })).stdout, { absolute: false })
+    const root = join(realpathSync(resolve(cwd, common)), 'crew-suite-lock')
     // Slot 1 uses the legacy directory. Older runners ignore the numbered subdirectories.
     const dirs = holders.map((_, i) => i === 0 ? root : join(root, String(i + 1)))
     for (const dir of dirs) mkdirSync(dir, { recursive: true })

@@ -4,7 +4,7 @@ import { createServer } from 'node:net'
 import { isAbsolute, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { checkpointGitEnv } from './checkpoint.mjs'
-import { LANE, RUN_OPTIONS, isObject, parseWorktrees, resolveCommonDir, within } from './lane-core.mjs'
+import { LANE, RUN_OPTIONS, isObject, parseWorktrees, readGitCommonDir, within } from './lane-core.mjs'
 import { baseCiCheck } from './lean-journal-order.mjs'
 import { createLeanSource, journalState } from './lean-source.mjs'
 import { LAUNCH_PENDING, deadRun, parsePidRecord, probeAlive } from './run-pid.mjs'
@@ -18,12 +18,14 @@ function readGit(d, args) {
 }
 
 export function gitCommonDir(d, checkout) {
-  const text = readGit(d, ['-C', checkout, 'rev-parse', '--path-format=absolute', '--git-common-dir'])
-  return resolveCommonDir(text, (path) => {
-    try { return d.realpathSync(path) } catch (cause) {
-      throw new Error(`cannot resolve Git common directory ${path}: ${cause.code ?? cause.message}`, { cause })
-    }
-  }, () => new Error(`cannot measure the Git common directory in ${checkout}`))
+  return readGitCommonDir((args) => readGit(d, ['-C', checkout, ...args]), {
+    realpath: (path) => {
+      try { return d.realpathSync(path) } catch (cause) {
+        throw new Error(`cannot resolve Git common directory ${path}: ${cause.code ?? cause.message}`, { cause })
+      }
+    },
+    onInvalid: () => new Error(`cannot measure the Git common directory in ${checkout}`),
+  })
 }
 
 export function gitWorktrees(d, commonDir) {

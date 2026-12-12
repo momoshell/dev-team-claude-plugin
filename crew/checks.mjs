@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { GIT_STATUS_ARGS, HEX_OID, describeError, githubRepo, validOid, worktreeRegistered } from './lane-core.mjs'
+import { GIT_STATUS_ARGS, HEX_OID, describeError, githubRepo, parseStatus, validOid, worktreeRegistered } from './lane-core.mjs'
 import { sampledBudget } from './host-sleep.mjs'
 import { acquireSuiteLock } from './suite-lock.mjs'
 
@@ -296,23 +296,7 @@ async function refProblem(git, name) {
   return checked.status === 'green' ? null : unmeasured(checked.status === 'red' ? 'invalid-input' : checked.reason)
 }
 
-export function parseStatus(stdout) {
-  const parts = stdout.split('\0')
-  if (parts.at(-1) === '') parts.pop()
-  const entries = []
-  for (let at = 0; at < parts.length; at++) {
-    const record = parts[at]
-    if (record.length < 4 || record[2] !== ' ') return null
-    const [x, y] = record
-    let from = null
-    if ('RC'.includes(x) || 'RC'.includes(y)) {
-      from = parts[++at]
-      if (from === undefined || from === '') return null
-    }
-    entries.push({ x, y, path: record.slice(3), from })
-  }
-  return entries
-}
+export { parseStatus }
 
 const isUnmerged = ({ x, y }) => x === 'U' || y === 'U' || (x === 'A' && y === 'A') || (x === 'D' && y === 'D')
 
@@ -436,6 +420,15 @@ export async function commitChanges(spec = {}, deps = {}) {
   })
 }
 
+export async function retryRefLock(run, sleep) {
+  for (let attempt = 1; ; attempt++) {
+    const result = await run()
+    if (attempt === 3 || result.status !== 'red' || result.reason !== 'exit-nonzero'
+      || typeof result.stderr !== 'string' || !/cannot lock ref|unable to update local ref/.test(result.stderr)) return result
+    await sleep(attempt * 1000)
+  }
+}
+
 // Measure the checked tree without updating the lane branch, index or worktree.
 export async function predictConflict(spec = {}, deps = {}) {
   const { cwd, base, tree } = spec ?? {}
@@ -446,13 +439,8 @@ export async function predictConflict(spec = {}, deps = {}) {
   if (bad) return missed('check-ref-format', bad.reason)
   const ref = `refs/remotes/origin/${base}`
   // Fetch the named branch explicitly: a successful default fetch need not update this ref.
-  for (let attempt = 1; ; attempt++) {
-    const fetched = await git(['fetch', '--refmap=', 'origin', `+refs/heads/${base}:${ref}`])
-    if (fetched.status === 'green') break
-    if (attempt === 3 || fetched.status !== 'red' || fetched.reason !== 'exit-nonzero'
-      || !/cannot lock ref|unable to update local ref/.test(fetched.stderr)) return missed('fetch', fetched.reason)
-    await (deps?.sleep ?? sleep)(attempt * 1000)
-  }
+  const fetched = await retryRefLock(() => git(['fetch', '--refmap=', 'origin', `+refs/heads/${base}:${ref}`]), deps?.sleep ?? sleep)
+  if (fetched.status !== 'green') return missed('fetch', fetched.reason)
   const resolved = await git(['rev-parse', '--verify', `${ref}^{commit}`])
   if (resolved.status !== 'green') return missed('rev-parse', resolved.reason)
   const onto = resolved.stdout.trim()

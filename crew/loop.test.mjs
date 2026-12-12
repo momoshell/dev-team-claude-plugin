@@ -1877,10 +1877,12 @@ test('a published rebase replaces only the journal-leased PR head', { timeout: 1
   await committedReadyReturn(true, { republish: 'hand-ci', refusals: ['mismatch', 'dirty', 'mergeable', 'closed', 'merged', 'unknown'], mock: t.mock })
   // unknown: GitHub recomputes mergeability after admission; the detached run must not re-require CONFLICTING.
   for (const republish of ['clean', 'matched', 'stale', 'unknown']) await committedReadyReturn(republish !== 'clean', { republish, capped: republish === 'matched', mock: t.mock })
+  await committedReadyReturn(false, { republish: 'ci-repaired' })
 })
 
 async function committedReadyReturn(conflict, { stop = false, commitDuringBuild = false, republish, refusals, mock, diagnosis = 'pending', capped, unavailable, adopted } = {}) {
   const hand = republish?.startsWith('hand-'), ci = republish === 'hand-ci'
+  const mechanical = adopted === 'mechanical', repaired = republish === 'ci-repaired'
   const dirtyPaths = diagnosis === 'dirty' ? Array.from({ length: DIRTY_PATHS_MAX + 3 }, (_, i) => `gone-${String(i).padStart(2, '0')}`) : []
   const flake = ['flaky', 'repeated'].includes(diagnosis), signature = 'test environment offline'
   const ciStop = diagnosis === 'repeated' ? 'red-after-environment-rerun' : diagnosis === 'same' ? 'ci-base-red'
@@ -1906,6 +1908,11 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
     writeFileSync(join(cwd, 'build.txt'), 'operator follow-up\n')
     g('commit', '-qam', 'operator follow-up')
   }
+  const buildHead = g('rev-parse', 'HEAD').trim()
+  if (mechanical || repaired) {
+    writeFileSync(join(cwd, 'build.txt'), 'follow-up build\n')
+    g('commit', '-qam', 'follow-up build')
+  }
   const head = g('rev-parse', 'HEAD').trim()
   if (conflict || republish) {
     g('checkout', '-q', 'main')
@@ -1921,8 +1928,8 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
     subject: 'fix(crew): returned build', plan_path: planPath, tests: [named], files_in_scope: ['lib.mjs', 'build.txt', named.file, 'return.txt'],
   } }
   const spec = { ...fakes().spec, cwd, taskDir, suite: { command: process.execPath, args: ['--test', named.file] },
-    ...(hand ? { fastChecks: ['node --check lib.mjs'], tier: 'judge' } : {}),
-    ...(ci ? { suiteGate: 'ci', ciTimeoutMs: 90_000, environmentSignatures: [signature] } : {}),
+    ...(hand ? { fastChecks: ['node --check lib.mjs'], tier: 'judge' } : mechanical ? { tier: 'mechanical' } : {}),
+    ...(ci || repaired ? { suiteGate: 'ci', ciTimeoutMs: 90_000, environmentSignatures: [signature] } : {}),
   }
   const history = [
     { event: 'run-start', run_id: 'lane' },
@@ -1937,7 +1944,7 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
     planner.details.plan_path = join(root, 'outside.md')
     writeFileSync(planner.details.plan_path, 'Not in the task directory.\n')
   }
-  if (!ci && unavailable !== 'missing') {
+  if (!ci && !mechanical && unavailable !== 'missing') {
     writeFileSync(planPath, 'Return the committed build.\n')
     writeFileSync(join(taskDir, 'planner-1.json'), JSON.stringify(planner))
   }
@@ -2020,20 +2027,39 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
   } else if (republish) {
     history[2].stage = 'build'
     history[2].parsed.details.notes = oldNotes
+    if (repaired) history[2].parsed.details.summary = 'Build the published change'
+    if (mechanical) history[2].parsed.details.subject = planner.details.subject
     history.splice(3, 3,
-      { event: 'verdict', status: 'reviewed', verdict: 'pass', findings: [surviving, closed, resolved] },
-      { event: 'stage-end', stage: 'review', outcome: { envelope: { role: 'reviewer', id: 'lane.reviewer.4', status: 'done', summary: 'Reviewed',
-        details: { verdict: 'pass', findings: [], closed: [{ id: closed.id, evidence: 'Rechecked the change' }] } } } },
-      { event: 'verdict', status: 'reviewed', verdict: 'pass', findings: [] }, history[4],
-      { event: 'stage-end', stage: 'rebase', outcome: { status: 'green', head, onto: base } },
-      { event: 'stage-end', stage: 'publish', outcome: { status: 'green', pr } }, { event: 'pr', pr })
+      ...(mechanical ? [] : [
+        { event: 'verdict', status: 'reviewed', verdict: 'pass', findings: [surviving, closed, resolved] },
+        { event: 'stage-end', stage: 'review', outcome: { envelope: { role: 'reviewer', id: 'lane.reviewer.4', status: 'done', summary: 'Reviewed',
+          details: { verdict: 'pass', findings: [], closed: [{ id: closed.id, evidence: 'Rechecked the change' }] } } } },
+        { event: 'verdict', status: 'reviewed', verdict: 'pass', findings: [] },
+      ]), { ...history[4], head: buildHead },
+      { event: 'stage-end', stage: 'rebase', outcome: { status: 'green', head: repaired ? buildHead : head, onto: base } },
+      { event: 'stage-end', stage: 'publish', outcome: { status: 'green', pr } }, { event: 'pr', pr, ...(repaired ? { awaitingCi: true } : {}) })
   }
   const adoptedBuild = { id: 'lane.builder.5', role: 'builder', status: 'done', summary: 'Finished conflict work', details: { summary: 'Completed the rebased build', tests: [named] } }
   if (adopted) {
     const followUp = { event: 'envelope', stage: 'conflict', id: adoptedBuild.id, role: 'builder', parsed: adoptedBuild, defects: [], error: null, conflictFollowUp: true }
-    history.splice(history.findIndex((row) => row.event === 'commit'), 0, followUp)
+    if (mechanical) {
+      history.splice(1, 1) // No planner on a mechanical publication.
+      Object.assign(adoptedBuild.details, { subject: planner.details.subject, tests: [{ ...named, title: 'the adopted build works' }] })
+    }
+    history.splice(history.findIndex((row) => row.event === 'commit') + Number(mechanical), 0, followUp)
     if (adopted === 'explicit') history.push({ event: 'pr', pr, rebased: true, head, onto: base, buildId: adoptedBuild.id, reviewed: true })
   }
+  const repairTests = [{ ...named, title: 'the repaired build works' }]
+  const repairId = 'lane.builder.6'
+  if (repaired) history.push(
+    { event: 'check', check: 'ci', action: 'wait', result: { status: 'red', reason: 'ci-red', head: buildHead } },
+    { event: 'envelope', stage: 'ci-repair', role: 'builder', id: repairId, defects: [], error: null,
+      parsed: { id: repairId, role: 'builder', status: 'done', summary: 'Repaired', details: { summary: 'Repair the required check', tests: repairTests } } },
+    { event: 'commit', stage: 'commit', head },
+    { event: 'check', check: 'push', result: { status: 'green', head } },
+    { event: 'check', check: 'ci', action: 'wait', result: { status: 'green', head } },
+    { event: 'verdict', status: 'done', reason: null },
+  )
   writeFileSync(journal, history.map((row) => JSON.stringify(row)).join('\n') + '\n')
   if (hand) recordPr({ lane: 'lane', url: pr.url, root })
   const guidance = join(root, 'guidance.txt')
@@ -2141,6 +2167,14 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
       assert.equal(finish.republish.buildId, adoptedBuild.id)
       assert.equal(finish.republish.builderSummary, adoptedBuild.details.summary)
       assert.deepEqual(finish.republish.tests, adoptedBuild.details.tests)
+      return
+    }
+    if (repaired) {
+      assert.equal(spawned, 1)
+      assert.equal(finish.republish.expectedHead, head)
+      assert.equal(finish.republish.buildId, repairId)
+      assert.deepEqual(finish.republish.tests, repairTests)
+      assert.equal(finish.republish.builderSummary, 'Build the published change')
       return
     }
     assert.equal(finish.planPath, ci || unavailable ? null : planPath)
@@ -3468,7 +3502,7 @@ test('a failed conflict turn is undone and a second publishing conflict gets a t
     assert.deepEqual(f.discardArgs, [])
   }
 
-  for (const adopted of ['ordinary', 'explicit']) await committedReadyReturn(false, { republish: 'clean', adopted })
+  for (const adopted of ['ordinary', 'explicit', 'mechanical']) await committedReadyReturn(false, { republish: 'clean', adopted })
 
   const open = { ...finding, id: 'R2', severity: 'should-fix', summary: 'An open follow-up' }
   for (const mode of ['builder', 'planner', 'finish', 'planning']) {

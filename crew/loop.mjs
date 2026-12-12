@@ -36,9 +36,9 @@ import { resolveAgents } from './agents.mjs'
 import { readBaseCi } from './base-ci.mjs'
 import { captureCheckpoint, measureWorktreeTree } from './checkpoint.mjs'
 import {
-  CHECK_REASONS, DIRTY_PATHS_MAX, FINISH_REVIEW_ROUNDS, MAX_CI_REPAIRS, checkRepublish, ciActions, commitChanges, openPullRequest, parseStatus, predictConflict, proofRetryTimeoutMs, pushCiRepair, pushRepublish, rebaseBranch, runSuite, updateRepublishedBody, validFastChecks, validGenerated, validReviewPartLines, validSuiteSlots, validTimeout, waitForRequiredChecks,
+  CHECK_REASONS, DIRTY_PATHS_MAX, FINISH_REVIEW_ROUNDS, MAX_CI_REPAIRS, checkRepublish, ciActions, commitChanges, openPullRequest, parseStatus, predictConflict, proofRetryTimeoutMs, pushCiRepair, pushRepublish, rebaseBranch, retryRefLock, runSuite, updateRepublishedBody, validFastChecks, validGenerated, validReviewPartLines, validSuiteSlots, validTimeout, waitForRequiredChecks,
 } from './checks.mjs'
-import { HEX_OID, describeError as describe, GIT_STATUS_ARGS, gitRepoState, mergeReviewFindings, parseJournalRows } from './lane-core.mjs'
+import { HEX_OID, describeError as describe, GIT_STATUS_ARGS, gitRepoState, isObject as object, mergeReviewFindings, parseJournalRows, REPO_VIOLATIONS, REVIEW_DIFF_FLAGS } from './lane-core.mjs'
 import { readLaneOverlap } from './lane-overlap.mjs'
 import { OnboardRefusal, readRegular, requireOnboarded, SUITE_TIMEOUT_DEFAULT_MS, validEnvironmentSignatures, validProtectedPaths, validSuiteGate } from './onboard.mjs'
 import { prepareBaseProof, projectBlob, PROJECT_PATH, PROOF_TIMEOUT_DEFAULT_MS, proveTests, withBaseWorktree } from './proof.mjs'
@@ -52,7 +52,6 @@ const MAX_PROGRESS_TURNS = 6
 const WORKTREE_SYMLINK = 'worktree-symlink'
 const FAST_CHECK = 'fast-check'
 const BASE_FAST_CHECK = 'base-fast-check'
-const REVIEW_DIFF_FLAGS = ['--no-ext-diff', '--no-textconv', '--no-renames', '--no-relative', '--ignore-submodules=none']
 const PROOF_UNMEASURED = '- proof: unmeasured'
 const LOCK_FILES = Object.freeze(['Cargo.lock', 'package-lock.json', 'npm-shrinkwrap.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lock', 'bun.lockb', 'go.sum', 'poetry.lock', 'uv.lock', 'Gemfile.lock', 'composer.lock'])
 
@@ -151,7 +150,6 @@ const REQUIRED_ROLES = ['planner', 'builder', 'reviewer']
 const FINISH_ROLES = ['builder', 'reviewer']
 const text = (v) => typeof v === 'string' && v !== ''
 const strings = (v) => Array.isArray(v) && v.every(text)
-const object = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
 const plainObject = (v) => object(v) && (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null)
 const baseProofUnmeasured = (reason) => reason === 'base-build-unmeasured' || reason === 'base-report-malformed'
 
@@ -348,7 +346,7 @@ export function seatTurnRow({ role, id, recording, turnError, parsed, started, e
   const calls = recording?.toolCalls, stopReason = recording?.stopReason, usage = recording?.usage
   measure('tool_calls', calls, Number.isSafeInteger(calls) && calls >= 0, reason)
   measure('stop_reason', stopReason, typeof stopReason === 'string', reason)
-  measure('usage', usage, usage !== null && typeof usage === 'object' && (Object.getPrototypeOf(usage) === Object.prototype || Object.getPrototypeOf(usage) === null), turnError ? reason : recording?.usage_reason === 'usage-unavailable' ? 'usage-unavailable' : reason)
+  measure('usage', usage, plainObject(usage), turnError ? reason : recording?.usage_reason === 'usage-unavailable' ? 'usage-unavailable' : reason)
   if (row.usage === null && recording?.usage_partial) row.usage_partial = recording.usage_partial
   if (row.agent === 'pi') measure('cost', null, false, 'not-reported')
   const seconds = (ended - started) / 1000
@@ -756,15 +754,20 @@ export async function runLoop(spec, deps = {}) {
   }
 
   const readStatus = (name) => stage(name, () => callCheck(name, d.run, { cwd, command: 'git', args: [...GIT_STATUS_ARGS] }, { command: true }))
+  const readBuildHead = async (name = 'build-head') => {
+    const read = () => callCheck(name, d.run, { cwd, command: 'git', args: ['rev-parse', 'HEAD'] }, { command: true })
+    const measured = await (name === 'build-head' ? read() : stage(name, read))
+    const oid = typeof measured.stdout === 'string' ? measured.stdout.trim() : ''
+    return { oid, valid: measured.status === 'green' && HEX_OID.test(oid), measured }
+  }
   const checkRebasedTree = async (head) => {
     const status = await readStatus('post-rebase-clean')
     const paths = status.status === 'green' && typeof status.stdout === 'string' ? parseChangedPaths(status.stdout) : null
     if (paths === null) return { reason: 'paths-unmeasured', observation: status }
     if (paths.length > 0) return { reason: 'dirty-worktree', observation: { ...status, paths: paths.slice(0, DIRTY_PATHS_MAX) }, changed: true }
-    const measured = await stage('post-rebase-clean', () => callCheck('post-rebase-clean', d.run, { cwd, command: 'git', args: ['rev-parse', 'HEAD'] }, { command: true }))
+    const { oid, valid, measured } = await readBuildHead('post-rebase-clean')
     if (measured.status !== 'green') return { reason: measured.reason, observation: measured }
-    const oid = typeof measured.stdout === 'string' ? measured.stdout.trim() : ''
-    if (oid !== head) return { reason: 'dirty-worktree', observation: measured, changed: HEX_OID.test(oid), headMoved: true }
+    if (oid !== head) return { reason: 'dirty-worktree', observation: measured, changed: valid, headMoved: true }
     return null
   }
   const fastCheckInput = (configuredCommand, dir) => {
@@ -839,10 +842,9 @@ export async function runLoop(spec, deps = {}) {
     return { feedback: withGuidance([{ id, severity: 'must-fix', summary: `Remove symlinks from these changed worktree paths before checks: ${JSON.stringify(paths)}.`, paths }, ...remaining]) }
   }
 
-  const readBuildHead = async () => {
-    const measured = await callCheck('build-head', d.run, { cwd, command: 'git', args: ['rev-parse', 'HEAD'] }, { command: true })
-    const head = typeof measured.stdout === 'string' ? measured.stdout.trim() : ''
-    return measured.status === 'green' && HEX_OID.test(head) ? { head } : { halt: await stop(measured.reason ?? 'runner-threw', measured) }
+  const requireBuildHead = async () => {
+    const { oid, valid, measured } = await readBuildHead()
+    return valid ? { head: oid } : { halt: await stop(measured.reason ?? 'runner-threw', measured) }
   }
 
   // ADR-055 §12 (#2279): share the free continuations and their cap across builder phases.
@@ -854,6 +856,12 @@ export async function runLoop(spec, deps = {}) {
     return [{ id: 'builder-continue', summary: 'Your insufficient names no plan gap in details.gap and your turn changed the worktree: continue the same plan until its tasks are done, or return insufficient naming the gap in details.gap.' }, ...feedback]
   }
   const questionFeedback = { id: 'escalate-no-question', summary: 'Name the decision needed from the operator in details.question.' }
+  const hasQuestion = (question) => typeof question === 'string' && question.trim() !== ''
+  const questionlessEscalation = async (failure, given) => {
+    if (failure.status !== 'escalate' || hasQuestion(failure.details.question)) return null
+    if (repeatsFailure(failure)) return { halt: await stop('no-progress', failure) }
+    return { feedback: [questionFeedback, ...given] }
+  }
   // One role's turn: issue, await, read back, validate (an envelope attempt gets one repair turn that
   // costs no round). Returns { envelope } for a done envelope or { halt }.
   // Non-done returns route under ADR-055 §12; an exhausted bound goes to the lead, unless singleTurn or the lead's own bound stops it.
@@ -863,7 +871,7 @@ export async function runLoop(spec, deps = {}) {
     const checkHead = role === 'builder' && context.getStore() === 'build'
     // Finish path cleanup can ask the builder before the initial rebase.
     if (checkHead && buildBase === null) {
-      const { head, halt } = await readBuildHead()
+      const { head, halt } = await requireBuildHead()
       if (halt) return { halt }
       buildBase = head
     }
@@ -917,7 +925,7 @@ export async function runLoop(spec, deps = {}) {
             method = error?.method
             recording = error?.recording ?? null
             // ADR-055 amendment: a repo violation's return is neither read nor rerun.
-            repoViolation = ['acp-seat-wrote-repo', 'acp-seat-repo-unmeasured', 'acp-seat-wrote-record', 'acp-seat-record-unmeasured'].includes(error?.reason)
+            repoViolation = REPO_VIOLATIONS.includes(error?.reason)
             routed = typeof error?.providerKind === 'string' || repoViolation
             if (repoViolation) failure = { reason: 'seat-unmeasured', error: turnError }
           }
@@ -963,7 +971,7 @@ export async function runLoop(spec, deps = {}) {
         for (;;) {
           await observe(latest)
           if (checkHead) {
-            const { head, halt } = await readBuildHead()
+            const { head, halt } = await requireBuildHead()
             if (halt) return { halt }
             if (head !== buildBase) return { halt: await stop('head-moved', { base: buildBase, head }) }
           }
@@ -1025,7 +1033,7 @@ export async function runLoop(spec, deps = {}) {
       }
       // ADR-055 §12: a finish escalation with a question reaches the operator; mechanical repair returns still route to the lead or restart.
       if (singleTurn && (ciRepair || !(role === 'builder' && !isFinish && tier === 'mechanical' && held.envelope && ['insufficient', 'escalate'].includes(held.envelope.status)))) {
-        if (held.envelope?.status === 'escalate' && text(held.envelope.details?.question)) return { halt: await stop('seat-escalated', { role, reason: 'escalate', envelope: held.envelope, question: held.envelope.details.question }) }
+        if (held.envelope?.status === 'escalate' && hasQuestion(held.envelope.details?.question)) return { halt: await stop('seat-escalated', { role, reason: 'escalate', envelope: held.envelope, question: held.envelope.details.question }) }
         return { halt: await stop('round-bound', { role, ...held }) }
       }
       // The lead is never consulted about itself: a spent bound asks the operator about the held issue.
@@ -1043,11 +1051,13 @@ export async function runLoop(spec, deps = {}) {
       if (held.envelope) {
         const { status, details } = held.envelope
         const failure = { role, status, details }
-        if (repeatsFailure(failure)) return { halt: await stop('no-progress', failure) }
-        if (status === 'escalate' && !text(details.question)) {
-          feedback = [questionFeedback, ...given]
+        const retry = await questionlessEscalation(failure, given)
+        if (retry?.halt) return retry
+        if (retry) {
+          feedback = retry.feedback
           continue
         }
+        if (repeatsFailure(failure)) return { halt: await stop('no-progress', failure) }
         // ADR-055 §12, amended 2026-11-03: only mechanical insufficiency restarts directly.
         if (!fixedPlan && role === 'builder' && status === 'insufficient' && tier === 'mechanical') {
           const revised = await restart('build', 'builder-insufficient', { envelope: held.envelope })
@@ -1217,26 +1227,49 @@ export async function runLoop(spec, deps = {}) {
     return halt ? { halt } : {}
   }
 
-  const fetchOrigin = () => stage('fetch', async () => {
-    for (let attempt = 1; ; attempt++) {
-      const result = await callCheck('fetch', d.run, { cwd, command: 'git', args: ['fetch', 'origin'] }, { command: true })
-      if (attempt === 3 || result.status !== 'red' || result.reason !== 'exit-nonzero'
-        || typeof result.stderr !== 'string' || !/cannot lock ref|unable to update local ref/.test(result.stderr)) return result
-      await d.sleep(attempt * 1000)
-    }
-  })
+  const fetchOrigin = () => stage('fetch', () => retryRefLock(
+    () => callCheck('fetch', d.run, { cwd, command: 'git', args: ['fetch', 'origin'] }, { command: true }), (ms) => d.sleep(ms),
+  ))
   const rebaseOnBase = (onto, expectedHead) => stage('rebase', () => callCheck('rebase', d.rebaseBranch, {
     cwd, base: spec.base, ...(onto ? { onto } : {}), ...(expectedHead ? { expectedHead, branch: spec.branch } : {}), ...(spec.generated ? { generated: spec.generated } : {}),
   }))
+  const routeResolvedConflict = async (held, outcome, { initial, given, builderMark, revalidate }) => {
+    const { envelope } = held
+    const progressed = builderMark?.changed === true && !builderMark.refunded
+    const continuation = await continueBuilder(envelope, progressed, given)
+    if (continuation) return { retry: continuation, free: true, given }
+    if (envelope?.status === 'escalate') {
+      const { question } = envelope.details
+      const retry = await questionlessEscalation({ role: 'builder', status: envelope.status, details: envelope.details }, given)
+      if (retry?.halt) return retry
+      if (retry) return { retry: retry.feedback, given }
+      return { halt: await stop('seat-escalated', { role: 'builder', reason: 'escalate', envelope, question }) }
+    }
+    const insufficient = envelope?.status === 'insufficient'
+    const gap = envelope?.details.gap
+    if (initial && !insufficient) return { outcome }
+    if (insufficient && !fixedPlan && tier === 'mechanical') {
+      const halt = await raise('builder-insufficient', { envelope }, 'build')
+      if (halt) return { halt }
+    }
+    if (!envelope && held.reason !== 'round-bound') return { halt: await stop(held.reason, { role: 'builder', ...held }) }
+    const decided = await consultLead('builder', held, given, progressed, { requireRoute: !gap })
+    if (decided.halt) return decided
+    if (decided.decision !== 'bounce') return { outcome: initial ? outcome : await revalidate() }
+    const bounced = await bounce('builder', decided, envelope ?? last.builder ?? null, given)
+    if (bounced.halt) return bounced
+    if (gap) return { outcome: { ...(initial ? outcome : await revalidate()), ...bounced } }
+    return { retry: bounced.feedback, given: bounced.feedback }
+  }
+
   let conflictTurns = 0, lastConflictBase = null
   const resolveConflict = async (rebased, feedback, expectedHead) => {
     if (rebased.status !== 'red' || rebased.reason !== 'rebase-conflict' || conflictTurns >= MAX_CONFLICT_TURNS) return rebased
     const onto = typeof rebased.onto === 'string' && HEX_OID.test(rebased.onto) ? rebased.onto : null
     if (conflictTurns > 0 && (onto === null || lastConflictBase === null || onto === lastConflictBase)) return rebased
-    const head = await stage('conflict-head', () => callCheck('conflict-head', d.run, { cwd, command: 'git', args: ['rev-parse', 'HEAD'] }, { command: true }))
+    const { oid: before, valid, measured: head } = await readBuildHead('conflict-head')
     if (head.status !== 'green') return head
-    const before = typeof head.stdout === 'string' ? head.stdout.trim() : ''
-    if (!HEX_OID.test(before)) return { status: 'unmeasured', reason: 'runner-threw', head }
+    if (!valid) return { status: 'unmeasured', reason: 'runner-threw', head }
     if (expectedHead !== undefined && before !== expectedHead) return { status: 'unmeasured', reason: 'head-moved', head: before, expectedHead }
     const targetBase = onto ?? `origin/${spec.base}`
     const conflict = { checkout: cwd, base: spec.base, onto, conflicts: rebased.conflicts }
@@ -1259,47 +1292,20 @@ export async function runLoop(spec, deps = {}) {
       // Validate follow-up work against the same base without taking another conflict slot or undoing the resolution.
       const revalidate = async () => {
         if (!HEX_OID.test(outcome.onto ?? '')) return { halt: await stop('runner-threw', outcome) }
-        const local = await readBuildHead()
+        const local = await requireBuildHead()
         if (local.halt) return local
         const checked = await rebaseOnBase(outcome.onto, local.head)
         return checked.status === 'green' ? checked : { halt: await stop(checked.reason, checked) }
       }
       let next = turn
       while (next.held) {
-        const { held } = next, { envelope } = held
-        const progressed = builderMark?.changed === true && !builderMark.refunded
-        const continuation = await continueBuilder(envelope, progressed, given)
-        let retry = continuation
-        if (!retry && envelope?.status === 'escalate') {
-          const { question } = envelope.details
-          if (question?.trim()) return { halt: await stop('seat-escalated', { role: 'builder', reason: 'escalate', envelope, question }) }
-          const failure = { role: 'builder', status: envelope.status, details: envelope.details }
-          if (repeatsFailure(failure)) return { halt: await stop('no-progress', failure) }
-          retry = [questionFeedback, ...given]
-        }
-        if (!retry) {
-          const insufficient = envelope?.status === 'insufficient'
-          const gap = envelope?.details.gap
-          if (next === turn && !insufficient) return outcome
-          if (insufficient && !fixedPlan && tier === 'mechanical') {
-            const halt = await raise('builder-insufficient', { envelope }, 'build')
-            if (halt) return { halt }
-          }
-          if (!envelope && held.reason !== 'round-bound') return { halt: await stop(held.reason, { role: 'builder', ...held }) }
-          const decided = await consultLead('builder', held, given, progressed, { requireRoute: !gap })
-          if (decided.halt) return decided
-          if (decided.decision !== 'bounce') break
-          const bounced = await bounce('builder', decided, envelope ?? last.builder ?? null, given)
-          if (bounced.halt) return bounced
-          if (gap) {
-            const checked = next === turn ? outcome : await revalidate()
-            return { ...checked, ...bounced }
-          }
-          given = retry = bounced.feedback
-        }
-        const cleanHeadFeedback = retry.map((item) => item?.id === 'rebase-resolved'
+        const routed = await routeResolvedConflict(next.held, outcome, { initial: next === turn, given, builderMark, revalidate })
+        if (routed.halt) return routed
+        if (routed.outcome) return routed.outcome
+        given = routed.given
+        const cleanHeadFeedback = routed.retry.map((item) => item?.id === 'rebase-resolved'
           ? { ...item, summary: `${item.summary} Commit any follow-up work on the rebased HEAD before returning.` } : item)
-        next = await stage('conflict', () => seatTurn('builder', cleanHeadFeedback, { free: Boolean(continuation), hold: true, conflictFollowUp: true }))
+        next = await stage('conflict', () => seatTurn('builder', cleanHeadFeedback, { free: routed.free, hold: true, conflictFollowUp: true }))
         if (next.halt) return next
       }
       if (next === turn) return outcome
@@ -1606,13 +1612,18 @@ export async function runLoop(spec, deps = {}) {
       // The command runner decodes UTF-8; a replacement character may hide a different path.
       return names.some((name) => name === '' || name.includes('\uFFFD')) ? null : new Set(names)
     }
-    const readTree = () => stage('checked-tree', () => callCheck('checked-tree', d.run, { cwd, command: 'git', args: ['write-tree'] }, { command: true }))
+    const readTreeOid = async () => {
+      const tree = await stage('checked-tree', () => callCheck('checked-tree', d.run, { cwd, command: 'git', args: ['write-tree'] }, { command: true }))
+      const oid = tree.status === 'green' && typeof tree.stdout === 'string' ? tree.stdout.trim() : ''
+      return HEX_OID.test(oid) ? { oid, tree } : { halt: await stop('paths-unmeasured', tree) }
+    }
     const recordReviewed = ({ verdict, findings }, role = 'reviewer', uncounted = false) => emit('verdict', {
       status: 'reviewed', ...(role === 'tech-lead' ? { role } : {}), verdict, findings, ...(uncounted ? { counted: false } : {}),
     })
-    const latestReviews = {}
+    const latestReviews = new Map()
+    const dropReviews = () => latestReviews.clear()
     const reviewTurn = async (role, findings, options, wholeBase = buildBase) => {
-      const previous = latestReviews[role]
+      const previous = latestReviews.get(role)
       if (!recheckSkip && !(republish && conflictTurns) && previous?.tree === checkedTree && previous.result.envelope.details.verdict === 'pass') {
         await emit('review-reused', { role, tree: checkedTree, verdict: 'pass' })
         return { ...previous.result, reused: true }
@@ -1625,7 +1636,7 @@ export async function runLoop(spec, deps = {}) {
         if (parts.length) options = { ...options, reviewParts: { parts, base, tree: checkedTree, wholeBase } }
       }
       const result = await seatTurn(role, findings, options)
-      if (result.envelope) latestReviews[role] = { tree: checkedTree, result }
+      if (result.envelope) latestReviews.set(role, { tree: checkedTree, result })
       return result
     }
     const stageChecked = async () => {
@@ -1633,9 +1644,10 @@ export async function runLoop(spec, deps = {}) {
         const staged = await stage('suite-stage', () => callCheck('suite-stage', d.run, { cwd, command: 'git', args: ['--literal-pathspecs', 'add', '--', ...stagePaths] }, { command: true }))
         if (staged.status !== 'green') return stop(staged.reason, staged)
       }
-      const tree = await readTree()
-      checkedTree = tree.status === 'green' && typeof tree.stdout === 'string' ? tree.stdout.trim() : ''
-      return HEX_OID.test(checkedTree) ? null : stop('paths-unmeasured', tree)
+      const { oid, halt } = await readTreeOid()
+      if (halt) return halt
+      checkedTree = oid
+      return null
     }
     const laneBody = (planSections, head, ci) => {
       const open = [...openReviewFindings(), ...openDocs(), ...(tier === 'mechanical' ? [] : displayFindings(considerFindings).map(({ finding }) => finding))]
@@ -1754,7 +1766,7 @@ export async function runLoop(spec, deps = {}) {
               buildBase = currentBase = moved.rebased.onto
               reviewedTree = reserveBase = recheckScope = null
               // A moved base needs a full counted review even when the lane's tree id is unchanged, so no earlier pass is reused.
-              for (const role of Object.keys(latestReviews)) delete latestReviews[role]
+              dropReviews()
               uncountedReview = false
               if (moved.rebased.feedback) {
                 feedback = moved.rebased.feedback
@@ -1862,9 +1874,8 @@ export async function runLoop(spec, deps = {}) {
               if (dirty) return stop(dirty.reason, dirty.observation)
             }
             const status = await readStatus('conflict-paths')
-            const tree = await readTree()
-            const oid = tree.status === 'green' && typeof tree.stdout === 'string' ? tree.stdout.trim() : ''
-            if (!HEX_OID.test(oid)) return stop('paths-unmeasured', tree)
+            const { oid, tree, halt } = await readTreeOid()
+            if (halt) return halt
             if (oid !== checkedTree) return stop('dirty-worktree', tree)
             const moved = await moveBuild(status, pendingReviewFeedback(), true, prediction.onto)
             if (moved.halt) return moved.halt
@@ -1873,7 +1884,7 @@ export async function runLoop(spec, deps = {}) {
             candidate = reviewedTree = reserveBase = recheckSkip = reviewScope = null
             reviewMeasured = false
             suiteLine = fastHead = undefined
-            for (const role of Object.keys(latestReviews)) delete latestReviews[role]
+            dropReviews()
             for (const key of lastProved) provedTests.delete(key)
             lastProved.clear()
             if (moved.rebased.feedback) feedback = moved.rebased.feedback
@@ -2047,7 +2058,7 @@ export async function runLoop(spec, deps = {}) {
         outward = report
         return outcome
       })
-      const { head, halt } = await readBuildHead()
+      const { head, halt } = await requireBuildHead()
       if (halt) return halt
       if (head !== buildBase) return stop('head-moved', { base: buildBase, head })
     }
@@ -2066,9 +2077,8 @@ export async function runLoop(spec, deps = {}) {
         const paths = [...new Set(unexpected.flatMap((record) => record.slice(3).split('\0')))].slice(0, DIRTY_PATHS_MAX)
         return stop('dirty-worktree', { ...status, paths })
       }
-      const tree = await readTree()
-      const oid = tree.status === 'green' && typeof tree.stdout === 'string' ? tree.stdout.trim() : ''
-      if (!HEX_OID.test(oid)) return stop('paths-unmeasured', tree)
+      const { oid, tree, halt } = await readTreeOid()
+      if (halt) return halt
       if (oid !== checkedTree) return stop('dirty-worktree', tree)
     }
 
@@ -2127,7 +2137,7 @@ export async function runLoop(spec, deps = {}) {
     await recordBaseCi(rebased.onto)
     if (rebased.followUp) {
       adoptBuild(rebased.followUp)
-      for (const role of Object.keys(latestReviews)) delete latestReviews[role]
+      dropReviews()
       const missing = await requireBuildTests()
       if (missing?.halt) return missing.halt
       if (missing) rebased.feedback = feedback
@@ -2139,7 +2149,7 @@ export async function runLoop(spec, deps = {}) {
       if (halt) return halt
       currentBase = rebased.onto
       candidate = reviewedTree = recheckSkip = null
-      for (const role of Object.keys(latestReviews)) delete latestReviews[role]
+      dropReviews()
       feedback = rebased.feedback
       enterPhase('recheck')
       continue
@@ -2179,7 +2189,7 @@ export async function runLoop(spec, deps = {}) {
             const dirty = await checkRebasedTree(rebased.head)
             if (dirty) {
               if (dirty.reason !== 'dirty-worktree' || dirty.headMoved) return stop(dirty.reason, dirty.observation)
-              const local = await readBuildHead()
+              const local = await requireBuildHead()
               if (local.halt) return local.halt
               if (local.head !== rebased.head) return stop('head-moved', { head: local.head, expected: rebased.head })
               const checked = await checkBuildPaths('recheck-paths', feedback)
@@ -2225,7 +2235,7 @@ export async function runLoop(spec, deps = {}) {
                   recheckScope = null
                   reason = 'fast-check-write'
                   // Require fresh passes even if the staged tree matches an earlier review.
-                  for (const role of Object.keys(latestReviews)) delete latestReviews[role]
+                  dropReviews()
                 }
                 green = check.status === 'green' && !tree
               }
@@ -2249,7 +2259,7 @@ export async function runLoop(spec, deps = {}) {
         }
         currentBase = rebased.onto
         if (republish) {
-          for (const role of Object.keys(latestReviews)) delete latestReviews[role]
+          dropReviews()
           reviewMeasured = false
         }
         enterPhase('recheck')

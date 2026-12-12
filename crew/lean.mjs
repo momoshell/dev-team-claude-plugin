@@ -8,7 +8,7 @@ import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { runAcpSeat } from './acp/seat.mjs'
 import { addSleepCredit } from './host-sleep.mjs'
-import { DEFAULT_WAIT_S } from './lane-core.mjs'
+import { DEFAULT_WAIT_S, REPO_VIOLATIONS, REVIEW_DIFF_FLAGS } from './lane-core.mjs'
 import { openMemory, renderSection } from './memory.mjs'
 import { acpProviderFailureKind, acpTextReset, providerRetryDecision, PROVIDER_RETRY_TOTAL_WAIT_MS } from './acp/provider.mjs'
 import { runLoop } from './loop.mjs'
@@ -131,7 +131,7 @@ function repairPromptFor({ request, spec }) {
 
 function promptFor({ request, spec, source, charters, body, section }) {
   const { role, id, returnPath, brief, planPath, feedback, reviewAssignment, reviewBase, outwardReview } = request
-  const reviewDiff = 'git diff --no-ext-diff --no-textconv --no-renames --no-relative --ignore-submodules=none'
+  const reviewDiff = `git diff ${REVIEW_DIFF_FLAGS.join(' ')}`
   const ciGate = spec.suiteGate === 'ci'
   const plans = role === 'planner' || role === 'lead'
   const boundary = spec.verificationBoundary
@@ -340,7 +340,7 @@ export async function runLean(spec, deps = {}) {
       } finally { activeSessions.delete(sessionFile) }
     }
     } catch (error) {
-      if (['acp-seat-wrote-repo', 'acp-seat-repo-unmeasured', 'acp-seat-wrote-record', 'acp-seat-record-unmeasured'].includes(error?.reason) && request.returnPath) {
+      if (REPO_VIOLATIONS.includes(error?.reason) && request.returnPath) {
         try { d.rmSync(request.returnPath, { force: true }) } catch { /* preserve the turn error */ }
       }
       if (!error || typeof error !== 'object' || !Object.isExtensible(error)) {

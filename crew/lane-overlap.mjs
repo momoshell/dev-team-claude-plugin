@@ -3,7 +3,7 @@
 import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { isAbsolute, join, resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
-import { githubRepo, HEX_OID, isObject, LANE, parseJournalRows, resolveCommonDir, within } from './lane-core.mjs'
+import { githubRepo, HEX_OID, isObject, LANE, parseJournalRows, readGitCommonDir, REVIEW_DIFF_FLAGS, within } from './lane-core.mjs'
 import { journalState } from './lean-source.mjs'
 import { validateEnvelope } from './protocols.mjs'
 
@@ -92,10 +92,9 @@ export async function readLaneOverlap(spec, scope, { run }) {
   }
   let repo, common
   try { repo = await repository(spec.cwd) } catch (error) { warn('open PR list', error) }
-  const commonDir = async (cwd) => {
-    const text = await git(cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir'])
-    return resolveCommonDir(text, realpathSync, () => new Error('Git common directory is not absolute'))
-  }
+  const commonDir = (cwd) => readGitCommonDir((args) => git(cwd, args), {
+    realpath: realpathSync, onInvalid: () => new Error('Git common directory is not absolute'),
+  })
   const [owner, name] = repo?.split('/') ?? []
   const prs = new Map(), holders = new Map()
   const self = (pr) => pr.headRepo === repo && pr.branch === spec.branch
@@ -195,7 +194,9 @@ export async function readLaneOverlap(spec, scope, { run }) {
         return found
       }
       const base = await oid('refs/remotes/origin/', peer.base), branch = await oid('refs/heads/', peer.branch)
-      const diff = await git(peer.cwd, ['diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--no-relative', '--name-only', '-z', `${base}...${branch}`, '--'])
+      // Peer path discovery leaves submodule handling to Git's configuration.
+      const flags = REVIEW_DIFF_FLAGS.filter((flag) => flag !== '--ignore-submodules=none')
+      const diff = await git(peer.cwd, ['diff', ...flags, '--name-only', '-z', `${base}...${branch}`, '--'])
       if (diff && !diff.endsWith('\0')) warn(diffSource, 'truncated name-only output')
       add(holder, diff.split('\0').slice(0, -1), diffSource, pr)
     } catch (error) { warn(diffSource, error) }

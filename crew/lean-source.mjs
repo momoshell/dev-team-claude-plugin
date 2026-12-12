@@ -6,7 +6,7 @@ import { dirname, join, resolve } from 'node:path'
 import { baseCiCheck, stateless, supersededReturn } from './lean-journal-order.mjs'
 import { deadRun, probeAlive } from './run-pid.mjs'
 import { deriveMembers } from './protocols.mjs'
-import { isObject, within } from './lane-core.mjs'
+import { isObject, LANE, within } from './lane-core.mjs'
 import { CHECK_REASONS, CI_TIMEOUT_DEFAULT_MS, MAX_CI_REPAIRS, validTimeout } from './checks.mjs'
 
 const LEAN_SPEC_FILE = 'lean.json'
@@ -14,7 +14,6 @@ const VERDICT_EVENT = 'verdict'
 const LEAN_JOURNAL_FILE = 'journal.jsonl'
 const LEAN_SESSIONS_DIR = 'lean'
 
-const LANE = /^[a-z0-9][a-z0-9-]{0,62}$/
 const ROLE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$/
 const PREFIX = 'lean:'
 const nonEmpty = (value) => typeof value === 'string' && value.trim() !== ''

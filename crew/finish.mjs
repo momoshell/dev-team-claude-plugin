@@ -897,35 +897,50 @@ function publishedBuild(rows, last, prRow, tier) {
   if (![originalHead, head, onto].every((oid) => typeof oid === 'string' && HEX_OID.test(oid)) || head === onto) fail()
   const repaired = head !== originalHead
   const buildRows = repaired && !explicit ? tail : before
-  const commitAt = buildRows.findLastIndex((row) => row.event === 'commit')
-  if (!explicit && (commitAt < 0 || (repaired && buildRows[commitAt].head !== head))) fail()
+  const commitAt = buildRows === before ? originalCommitAt : tail.findLastIndex((row) => row.event === 'commit')
+  if (!explicit && repaired && tail[commitAt]?.head !== head) fail()
   const buildStage = (row) => ['build', 'suite-repair', 'ci-repair'].includes(row.stage)
-  // A measured no-op left the preceding build in force. Skip only its completed stage.
-  const skippedAt = explicit ? -1 : buildRows.slice(0, commitAt).findLastIndex((row) => row.event === 'stage-end' && row.stage === 'build' && typeof row.outcome?.skippedOpenFindings === 'string')
-  const skippedStart = skippedAt < 0 ? -1 : buildRows.slice(0, skippedAt).findLastIndex((row) => row.event === 'stage-start' && row.stage === 'build')
-  if (skippedAt >= 0) {
-    const id = buildRows[skippedAt].outcome.skippedOpenFindings
-    const attempt = buildRows.slice(skippedStart + 1, skippedAt).findLast((row) => row.event === 'envelope' && row.stage === 'build' && row.role === 'builder')
-    if (skippedStart < 0 || attempt?.id !== id || attempt.parsed?.id !== id || attempt.counted !== false || attempt.error
-      || !Array.isArray(attempt.defects) || attempt.defects.length || attempt.parsed.status !== 'insufficient'
-      || validateEnvelope('builder', attempt.parsed, { archived: true }).defects.length || attempt.parsed.details.gap) fail()
-  }
-  const kept = (index) => skippedStart < 0 || index < skippedStart || index > skippedAt
   // A marked conflict return is eligible once it reaches a checked publication,
   // unlike the conflict-only turn that did not replace the build evidence.
-  const builder = (row) => (buildStage(row) || (row.stage === 'conflict' && row.conflictFollowUp === true))
-    && row.event === 'envelope' && row.role === 'builder'
-  const build = explicit ? rows.findLast((row) => builder(row) && row.id === buildId)
-    : buildRows.slice(0, commitAt).findLast((row, index) => kept(index) && builder(row))
-  if (typeof build?.id !== 'string' || build.id !== build.parsed?.id || build.parsed.status !== 'done' || build.error || !Array.isArray(build.defects) || build.defects.length || validateEnvelope('builder', build.parsed, { archived: true }).defects.length) fail()
-  const buildAt = buildRows.indexOf(build)
-  const afterBuild = buildRows.slice(buildAt + 1)
-  if (!explicit && buildRows.some((row, index) => index > buildAt && index < commitAt && kept(index) && buildStage(row) && row.event === 'stage-start')) fail()
+  const conflictBuilder = (row) => row.stage === 'conflict' && row.conflictFollowUp === true && row.event === 'envelope' && row.role === 'builder'
+  const builder = (row) => conflictBuilder(row) || (buildStage(row) && row.event === 'envelope' && row.role === 'builder')
+  const checkedBuilder = (build) => {
+    if (typeof build?.id !== 'string' || build.id !== build.parsed?.id || build.parsed.status !== 'done' || build.error || !Array.isArray(build.defects) || build.defects.length || validateEnvelope('builder', build.parsed, { archived: true }).defects.length) fail()
+    return build
+  }
+  const builderBefore = (history, match = builder) => {
+    // A measured no-op left the preceding build in force. Skip only its completed stage.
+    const skippedAt = history.findLastIndex((row) => row.event === 'stage-end' && row.stage === 'build' && typeof row.outcome?.skippedOpenFindings === 'string')
+    if (skippedAt >= 0) {
+      const id = history[skippedAt].outcome.skippedOpenFindings
+      const skippedStart = history.slice(0, skippedAt).findLastIndex((row) => row.event === 'stage-start' && row.stage === 'build')
+      const attempt = history.slice(skippedStart + 1, skippedAt).findLast((row) => row.event === 'envelope' && row.stage === 'build' && row.role === 'builder')
+      if (skippedStart < 0 || attempt?.id !== id || attempt.parsed?.id !== id || attempt.counted !== false || attempt.error
+        || !Array.isArray(attempt.defects) || attempt.defects.length || attempt.parsed.status !== 'insufficient'
+        || validateEnvelope('builder', attempt.parsed, { archived: true }).defects.length || attempt.parsed.details.gap) fail()
+      history = history.filter((_, index) => index < skippedStart || index > skippedAt)
+    }
+    const at = history.findLastIndex(match)
+    if (at >= 0 && history.slice(at + 1).some((row) => buildStage(row) && row.event === 'stage-start')) fail()
+    return history[at]
+  }
+  let build, originalBuild
+  if (explicit) build = checkedBuilder(rows.findLast((row) => builder(row) && row.id === buildId))
+  else {
+    originalBuild = checkedBuilder(builderBefore(before.slice(0, originalCommitAt)))
+    // A mechanical lane can publish the adopted follow-up without another commit row.
+    if (tier === 'mechanical' && !ready) {
+      const followUp = builderBefore(before.slice(originalCommitAt + 1, rebaseAt), conflictBuilder)
+      if (followUp) originalBuild = checkedBuilder(followUp)
+    }
+    build = repaired ? checkedBuilder(builderBefore(tail.slice(0, commitAt))) : originalBuild
+  }
+  const afterBuild = buildRows.slice(buildRows.indexOf(build) + 1)
   const carried = !repaired && before.findLast((row) => row.event === 'recheck-scope')?.reason === 'clean-disjoint'
   const roles = tier === 'judge' && !ready ? ['reviewer', 'tech-lead'] : ['reviewer']
   const reviewed = explicit ? last.reviewed === true : !carried && roles.every((role) => afterBuild.findLast((row) =>
     (row.event === 'review-reused' || row.event === 'verdict' && row.status === 'reviewed') && (row.role ?? 'reviewer') === role)?.verdict === 'pass')
-  return { expectedHead: head, onto, reviewed, buildId: build.id, tests: build.parsed.details.tests ?? [], builderSummary: build.parsed.details.summary }
+  return { expectedHead: head, onto, reviewed, buildId: build.id, tests: build.parsed.details.tests ?? [], builderSummary: (originalBuild ?? build).parsed.details.summary }
 }
 
 // Replay each completed publication once. CI repairs belong to the publication they settled.

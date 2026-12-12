@@ -10,9 +10,66 @@ export function readProcessTable() {
 }
 
 const SIGNAL_WORD = /(^|[^\w-])(kill|pkill|killall)(?=$|[^\w-])/
-// Commands that run their arguments as a command; a signalling word there is refused, since its target is not parsed here.
+// Runners can execute their arguments; signal words are refused unless the arguments are known search data.
 const runners = new Set(['eval', 'trap', 'alias', 'find', 'watch', 'parallel', 'flock', 'doas', 'su', 'runuser', 'chroot', 'stdbuf', 'ionice', 'taskset', 'caffeinate', 'script', 'unshare', 'nsenter'])
 const wrappers = new Set(['xargs', 'sudo', 'env', 'command', 'builtin', 'exec', 'nohup', 'timeout', 'nice', 'time', 'setsid'])
+// Only consume options whose effect on the command position is known. In particular,
+// env -S and xargs replacement options can change which executable these words name.
+const wrapperOptions = new Map([
+  ['command', [/^-p$/]],
+  ['env', [/^(?:-i|--ignore-environment)$/, /^(?:-u|--unset)$/]],
+  ['nohup', []],
+  ['time', [/^-p$/]],
+  ['timeout', [/^(?:-v|--verbose|--foreground|--preserve-status)$/, /^(?:-[ks]|--kill-after|--signal)$/]],
+  ['xargs', [/^(?:-[0prtx]+|--no-run-if-empty|--null|--interactive|--verbose|--exit)$/, /^(?:-[aEdLnPs]|--arg-file|--delimiter|--eof|--max-lines|--max-args|--max-procs|--max-chars)$/]],
+])
+
+function findPatternsOnly(args, globs) {
+  return !globs.some(Boolean) && !args.some((arg) => /^-(?:exec|execdir|ok|okdir)$/.test(arg) || /[{}]/.test(arg))
+}
+
+function wrappedAllowed(args, globs, signalArg) {
+  let i = 0, appendsArgs = false
+  const opaque = (index) => globs[index] || /[$`{}]/.test(args[index])
+  while (i < args.length) {
+    if (globs[i]) return false
+    if (opaque(i)) return !signalArg
+    const name = basename(args[i++])
+    if (SIGNAL_WORD.test(name)) return false
+    if (!wrappers.has(name)) {
+      if (!signalArg || name === 'grep') return true
+      // Other executables (including shells) may execute later words. rg and find
+      // are only known searches when their arguments cannot turn on execution.
+      if (name === 'rg') return !appendsArgs && !globs.slice(i).some(Boolean) && !args.slice(i).some((arg) => /^(?:--pre|--host)|[{}]/.test(arg))
+      return name === 'find' && !appendsArgs && findPatternsOnly(args.slice(i), globs.slice(i))
+    }
+    const options = wrapperOptions.get(name)
+    if (!options) return !signalArg
+    const [flag, valueFlag] = options
+    appendsArgs ||= name === 'xargs'
+    for (; args[i]?.startsWith('-'); i++) {
+      const arg = args[i]
+      if (opaque(i)) return !signalArg
+      if (arg === '--') { i++; break }
+      if (name === 'command' && /^-[vV]$/.test(arg)) return !signalArg || !appendsArgs
+      if (flag?.test(arg)) continue
+      if (valueFlag?.test(arg)) {
+        if (args[++i] === undefined || opaque(i)) return !signalArg
+      } else {
+        const option = arg.startsWith('--') ? arg.split('=', 1)[0] : arg.slice(0, 2)
+        if (arg === option || !valueFlag?.test(option)) return !signalArg
+      }
+    }
+    if (name === 'env') while (/^[A-Za-z_][A-Za-z0-9_]*=/.test(args[i] ?? '')) {
+      if (opaque(i++)) return !signalArg
+    }
+    if (name === 'timeout') {
+      if (!/^(?:\d+(?:\.\d*)?|\.\d+)[smhd]?$/.test(args[i] ?? '') || opaque(i)) return !signalArg
+      i++
+    }
+  }
+  return !signalArg
+}
 
 export function signalCommandResult(command, { root, processTable = readProcessTable, refuseNested = false } = {}) {
   const allow = { allowed: true, reason: null }
@@ -67,10 +124,15 @@ export function signalCommandResult(command, { root, processTable = readProcessT
       globs.shift()
     }
     if (!words.length) return true
-    if (globs[0] || (hasSignal && /[$`]/.test(words[0]))) return false
+    if ((globs[0] && words[0] !== '[' && words[0] !== '[[') || (hasSignal && /[$`]/.test(words[0]))) return false
     const name = basename(words[0])
-    if (hasSignal && (wrappers.has(name) || runners.has(name)) && words.slice(1).some((word) => /[$`]/.test(word))) return false
-    if ((wrappers.has(name) || (refuseNested && runners.has(name))) && words.slice(1).some((word) => SIGNAL_WORD.test(word))) return false
+    if (wrappers.has(name) || runners.has(name)) {
+      const args = words.slice(1)
+      if (hasSignal && args.some((word) => /[$`]/.test(word))) return false
+      const signalArg = args.some((word) => SIGNAL_WORD.test(word))
+      if (wrappers.has(name)) return wrappedAllowed(words, globs, signalArg)
+      if (signalArg && refuseNested) return name === 'find' && findPatternsOnly(args, globs.slice(1))
+    }
     if (['sh', 'bash', 'zsh'].includes(name)) {
       const index = words.findIndex((word, i) => i > 0 && /^-[^-]*c/.test(word))
       if (index >= 0 && words[index + 1] !== undefined && !parse(words[index + 1])) return false
@@ -189,7 +251,7 @@ export function signalCommandResult(command, { root, processTable = readProcessT
         if (end < 0) break
         i = end - 1; continue
       }
-      if (!quote && /\s/.test(c)) { finish(); continue }
+      if (!quote && (c === ' ' || c === '\t')) { finish(); continue }
       if (!quote && /[*?[]/.test(c)) glob = true
       token += c; started = true
     }

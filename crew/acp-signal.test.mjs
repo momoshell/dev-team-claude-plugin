@@ -27,11 +27,20 @@ test('signalCommandResult classifies kill forms and leaves other commands alone'
     ['kill 950 2>/dev/null', true], ['kill 950 >/dev/null 2>&1', true], ['kill 96587 2>/dev/null', false],
     ['kill 950 # stop our child', true], ['kill 96587 # foreign', false, 'kill 96587'], ['echo ok # comment\nkill 96587', false, 'kill 96587'],
     ['kill 950 "#literal"', false], ['kill 950 \\#literal', false], ["echo 'kill #literal'", true],
+    ['[ -f x ] && echo ok', true], ['[[ -f x ]] && echo ok', true], ['if [ -f x ]; then echo y; fi', true],
+    ['cd x && [ -d y ]', true], ['test -f x', true], ['grep -rn kill crew', true],
+    ['timeout 60 grep -rn kill crew', true], ['time grep kill f', true], ['env X=1 rg kill', true],
+    ['xargs grep -l kill', true], ['nohup grep kill f', true], ['command -v kill', true], ['command -V kill', true],
+    ["find . -name '*kill*'", true], ['timeout -k 2 -- 60 env -u X Y=1 grep kill f', true],
+    ['xargs -n1 grep -l kill', true], ['timeout 5 kill 1', false], ['xargs kill', false],
+    ["sh -c 'kill 1'", false, 'kill 1'], ['command kill', false],
+    ['env X=1 timeout --signal=TERM 5 /bin/kill 950', false], ['find . -exec kill 1 {} +', false],
+    ['k[i]ll 1', false], ['timeout 5 /bin/k?ll 1', false],
   ]
   for (const wrapper of ['xargs', 'sudo', 'env', 'command', 'builtin', 'exec', 'nohup', 'timeout', 'nice', 'time', 'setsid']) cases.push([`${wrapper} kill 950`, false])
   for (const [command, allowed, segment = command] of cases) {
     const reason = allowed ? null : `Refused segment: ${JSON.stringify(segment)}. ${SIGNAL_REFUSAL}`
-    assert.deepEqual(signalCommandResult(command, { root: 901, processTable: () => table }), { allowed, reason }, command)
+    assert.deepEqual(signalCommandResult(command, { root: 901, processTable: () => table, refuseNested: true }), { allowed, reason }, command)
   }
   for (const command of ['echo hello', 'grep kill f', 'kill 0 %1 $!', 'kill -l', 'kill']) {
     assert.equal(signalCommandResult(command, { root: 0, processTable: () => { throw Error('must not run') } }).allowed, true, command)

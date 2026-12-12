@@ -642,14 +642,32 @@ test('end to end: acp-client drives the bridge and the real extension through ga
 })
 
 test('a read-only Pi seat blocks a refused command with a reason naming its first non-read-only segment, before any ACP request', async () => {
-  const h = await withSession({ env: { CREW_READ_ONLY: '1' } })
+  const base = scratchDir('acp-read-only-')
+  const work = join(base, 'work')
+  for (const dir of [join(work, 'child'), join(base, 'other'), join(work, 'nested', '.git'), join(work, 'bare')]) mkdirSync(dir, { recursive: true })
+  writeFileSync(join(work, 'bare', 'HEAD'), 'ref: refs/heads/main\n')
+  const h = await withSession({ env: { CREW_READ_ONLY: '1', CREW_READ_ONLY_ROOT: work } })
   try {
     const result = await h.emit('tool_call', bashCall('ro-1', 'git status && git reset --hard && rm -rf never'))
     assert.equal(result.block, true)
     assert.ok(result.reason.includes('git reset --hard'), result.reason)
     assert.ok(!result.reason.includes('rm -rf never'), result.reason)
+    const assertRefused = async (segment, cause) => {
+      const denied = await settle(h.emit('tool_call', bashCall(segment, `cat f; ${segment}; git push`)))
+      assert.match(denied?.reason ?? '', cause, segment)
+      assert.equal(denied.block, true)
+      assert.ok(denied.reason.includes(JSON.stringify(segment)), denied.reason)
+      assert.ok(!denied.reason.includes('git push'), denied.reason)
+    }
+    for (const dir of ['../other', 'missing', 'nested', 'bare']) {
+      await assertRefused(`git -C ${dir} diff`, /git -C directory is outside the seat worktree, unverifiable, or in a nested repository/)
+    }
+    for (const program of ['sort', 'git cat-file -p', 'git -C child diff']) for (const arg of ['*.txt', '~', '#tag']) {
+      await assertRefused(`${program} ${arg}`, /unquoted glob or word-leading tilde or hash/)
+    }
+    await h.flush()
     assert.equal(h.permissionRequests().length, 0)
-    const safe = h.emit('tool_call', bashCall('ro-2', 'git status && git diff'))
+    const safe = h.emit('tool_call', bashCall('ro-2', 'git status && git diff; cat *.txt | sort f; git -C child cat-file -p HEAD'))
     const req = await h.wait((f) => f.method === 'session/request_permission', 'permission request')
     h.answer(req, 'reject_once')
     assert.equal((await safe).reason, 'ACP permission rejected')

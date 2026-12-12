@@ -113,6 +113,7 @@ export default function acpServerExtension(pi: any) {
   const permissionTimeoutMs = permissionTimeoutFrom(process.env[PERMISSION_TIMEOUT_ENV])
   // Fixed at launch: only a read-only seat has its refused commands explained.
   const readOnlySeat = process.env.CREW_READ_ONLY === '1'
+  const seatRoot = process.env.CREW_READ_ONLY_ROOT
   const seatPid = Number(process.env.CREW_SEAT_PID)
   const waitS = Number(process.env.CREW_ACP_WAIT_S)
   const partialReturnEligible = process.env.CREW_ROLE === 'builder' && process.env.CREW_ACP_PARTIAL_RETURN_ELIGIBLE === '1'
@@ -303,7 +304,7 @@ export default function acpServerExtension(pi: any) {
     if (!client || client.destroyed) return { block: true, reason: 'ACP client unavailable' }
     if (!sessionId) return { block: true, reason: 'ACP session not established' }
     if (readOnlySeat && toolKindFor(event.toolName) === 'execute') {
-      const verdict = readOnlyCommandResult(event.input?.command)
+      const verdict = readOnlyCommandResult(event.input?.command, { seatRoot })
       if (!verdict.allowed) return { block: true, reason: verdict.reason }
     }
     if (!readOnlySeat && toolKindFor(event.toolName) === 'execute') {

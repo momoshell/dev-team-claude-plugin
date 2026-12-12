@@ -29,6 +29,8 @@ test('B1 read-only command allowlist accepts ten safe commands and pipelines', (
     'git rev-parse HEAD', 'git ls-files', 'git grep pattern', 'grep -n pattern file', 'rg pattern file',
     'cat file', 'head -n 2 file', 'tail file', 'wc -l file', 'ls -la', 'sed -n 1,4p file',
     "cat 'file name' | wc -l", 'git diff | head -n 5',
+    "git log -S'requireOnboarded' --oneline", 'git log -SrequireOnboarded', "git log -G'OnboardRefusal' -p",
+    'git log -n1 -SOK', 'git log -S requireOnboarded', 'git log -pSrequireOnboarded', 'git diff --output-indicator-new=+', 'echo hi',
   ]) assert.equal(readOnlyCommand(command), true, command)
 })
 
@@ -36,7 +38,7 @@ test('B2 read-only command allowlist rejects unsafe commands and malformed synta
   for (const command of [
     'git push', 'git diff --output=file', 'git diff --ext-diff', 'git diff -Ofoo', 'git diff --open-files-in-pager=x',
     'git grep -lOrm foo', 'git grep --open=rm foo', 'git grep --open-files=rm foo',
-    'rg --pre=cmd pattern', 'rg --hostname-bin=./scripts/x foo', 'sh -c true', 'echo hi', 'cat a > b',
+    'rg --pre=cmd pattern', 'rg --hostname-bin=./scripts/x foo', 'sh -c true', 'cat a > b',
     '| cat a', 'cat a |', 'cat a\\| wc',
     'cat $HOME', 'cat `pwd`', 'cat "unfinished', 'sed -e s/a/b/ file', 'git diff\\ > file',
     'cat a\ncat b', 'cat a\rcat b', 'cat (a)', 'cat {a}',
@@ -87,10 +89,10 @@ test('RC4 the refusal names the first non-read-only segment and not later ones',
 test('RD1 a backslash inside a quoted argument is allowed only where the shell keeps it literal', () => {
   for (const command of [
     String.raw`grep -n "a\|b" file`, String.raw`grep -n 'a\|b' file`,
-    String.raw`rg "foo\.bar" crew`, String.raw`git grep -n "x\|y"`,
+    String.raw`rg "foo\.bar" crew`, String.raw`git grep -n "x\|y"`, "cat '$HOME'",
   ]) assert.equal(readOnlyCommand(command), true, command)
   for (const command of [
-    'cat "$(rm x)"', 'cat "`rm x`"', "cat '$HOME'", String.raw`cat a\ b`,
+    'cat "$(rm x)"', 'cat "`rm x`"', String.raw`cat a\ b`,
     String.raw`cat "x\" "; rm -rf y; cat "z"`, String.raw`grep "a\\b" f`,
     String.raw`grep "a\$b" f`, String.raw`grep 'a\'; rm -rf y`,
     'cat "a\\\nb"', 'cat "a\\\rb"', 'cat "a\\',

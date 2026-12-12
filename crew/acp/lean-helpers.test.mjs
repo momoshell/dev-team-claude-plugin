@@ -81,7 +81,7 @@ test('armGrants arms fff from the register binary, not a hard-coded path', () =>
 })
 
 test('exportEntries scans exports with lines, spans and signatures', () => {
-  const rows = exportEntries("export { remoteThing as localThing } from './remote.mjs';\n", 'fixture.mjs')
+  const rows = exportEntries("export { remoteThing as localThing } from './remote.mjs';\nconst remoteThing = 1;\n", 'fixture.mjs')
   assert.equal(rows.length, 1)
   assert.equal(rows[0].name, 'localThing')
   assert.equal(rows[0].line, 1)
@@ -94,10 +94,15 @@ test('exportEntries scans exports with lines, spans and signatures', () => {
   assert.deepEqual(listed.map(({ name, line }) => ({ name, line })), [{ name: 'first', line: 3 }, { name: 'renamed', line: 3 }])
   assert.equal(listed[0].signatureSpan.end, 6)
 
-  const local = ['function alpha() { return "a" }', 'const beta = () => "b"', 'class Gamma { m() { return "g" } }', 'export { alpha, beta as betaAlias, Gamma as GammaAlias };'].join('\n') + '\n'
-  const named = exportEntries(local, 'fixture.mjs')
-  assert.deepEqual(named.map((row) => row.name), ['GammaAlias', 'alpha', 'betaAlias'])
-  assert.equal(named.find((row) => row.name === 'betaAlias').bodySpan.start, 2)
+  const local = ['function alpha() { return "a" }', 'const beta = () => "b"', 'class Gamma { m() { return "g" } }',
+    'type beta = ReturnType<typeof beta>;', 'type Delta = number;', 'const Delta = 1;',
+    'declare function overlap(x: string): string;', 'declare function overlap(x: number): number;', 'type overlap = string;',
+    'export { alpha, beta as betaAlias, Gamma as GammaAlias, Delta, overlap };'].join('\n') + '\n'
+  const named = exportEntries(local, 'fixture.ts')
+  assert.deepEqual(named.map((row) => row.name), ['Delta', 'GammaAlias', 'alpha', 'betaAlias', 'overlap'])
+  assert.equal(named.find((row) => row.name === 'overlap').bodySpan, null)
+  assert.deepEqual(named.find((row) => row.name === 'betaAlias').bodySpan, { start: 2, end: 2 })
+  assert.deepEqual(named.find((row) => row.name === 'Delta').bodySpan, { start: 6, end: 6 })
 
   const dflt = exportEntries('export default function defaultThing() { return 7 }\n', 'fixture.mjs')
   assert.deepEqual(dflt.map(({ name, line }) => ({ name, line })), [{ name: 'default', line: 1 }])
@@ -112,9 +117,12 @@ test('exportEntries scans exports with lines, spans and signatures', () => {
     'export declare function d(): void',
     'function notExported() {}',
     'export const a = 1,', '  b = 2',
+    'export type a = typeof a;',
+    'export type User = number;', 'export const User = 1;',
+    'export type Props<T = () => Box<number>>', '  = {', '  value: T', '};',
   ].join('\n')
   assert.deepEqual(exportEntries(typed, 'fixture.ts'), [
-    ['T', 'export type T = 1', 1, 1, 1],
+    ['T', 'export type T =', 1, 1, 1],
     ['E', 'export enum E {', 2, 4, 2],
     ['B', 'export abstract class B {', 5, 5, 5],
     ['h', 'export function* h(){', 6, 6, 6],
@@ -122,8 +130,10 @@ test('exportEntries scans exports with lines, spans and signatures', () => {
     ['d', 'export declare function d(): void', 8, 8, 8],
     ['a', 'export const a =', 10, 11, 10],
     ['b', 'export const b =', 10, 11, 11],
-  ].map(([name, signature, line, end, signatureLine]) => ({
-    name, signature, line, bodySpan: { start: line, end }, signatureSpan: { start: signatureLine, end: signatureLine },
+    ['User', 'export const User =', 14, 14, 14],
+    ['Props', 'export type Props<T = () => Box<number>>\n  =', 15, 18, 15, 16],
+  ].map(([name, signature, line, end, signatureLine, signatureEnd = signatureLine]) => ({
+    name, signature, line, bodySpan: { start: line, end }, signatureSpan: { start: signatureLine, end: signatureEnd },
   })))
 
   const unsupported = ['export var unsupportedVar = 1;', "export * from './everything.mjs';", 'export interface UnsupportedInterface { value: string }', 'export const supportedValue = 2;'].join('\n') + '\n'

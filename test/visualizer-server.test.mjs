@@ -585,14 +585,20 @@ test('a journal watcher error logs and restores the watch for connected clients'
   const { crewRoot, calls, subscribe, stderr } = await streamFixture(t)
   const { frames } = subscribe()
   const first = calls.find(call => call.path === crewRoot).watcher
+  const journal = join(crewRoot, journalName)
+  mkdirSync(join(journal, '..'), { recursive: true })
+  writeFileSync(journal, '{"event":"stage-end"}\n')
   first.emit('error', Object.assign(new Error('watch failed'), { code: 'EIO' }))
   assert.equal(first.closed, true)
   assert.match(stderr(), /journal watch error .*EIO/)
   const live = calls.filter(call => call.path === crewRoot && call.recursive)
   assert.equal(live.length, 2)
+  t.mock.timers.tick(250)
+  assert.deepEqual(frames.slice(1), [journalNotice], 'recovery rescans without a watch event')
+  appendFileSync(journal, '{"event":"verdict"}\n')
   live[1].watcher.notify(journalName)
   t.mock.timers.tick(250)
-  assert.deepEqual(frames.slice(1), [journalNotice])
+  assert.deepEqual(frames.slice(1), [journalNotice, journalNotice])
 })
 
 test('the stream catches a missed first append with one live-only diff', async t => {

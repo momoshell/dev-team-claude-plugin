@@ -145,7 +145,7 @@ function safePath(root, file, required) {
   return true
 }
 
-const PROOF_ENTRY_KEYS = Object.freeze(['match', 'run', 'setup', 'build', 'list', 'manifest', 'newTestFile'])
+export const PROOF_ENTRY_KEYS = Object.freeze(['match', 'run', 'setup', 'build', 'list', 'manifest', 'newTestFile'])
 export const validProofEntry = (e) => e && typeof e === 'object' && !Array.isArray(e) && Object.keys(e).every((key) => PROOF_ENTRY_KEYS.includes(key)) && typeof e.match === 'string' && e.match.trim() && typeof e.run === 'string' && e.run.trim() && (!Object.hasOwn(e, 'setup') || (typeof e.setup === 'string' && e.setup.trim())) && (!Object.hasOwn(e, 'build') || (typeof e.build === 'string' && e.build.trim() && !e.build.includes('\0'))) && (!Object.hasOwn(e, 'list') || (typeof e.list === 'string' && e.list.trim())) && (!Object.hasOwn(e, 'manifest') || (typeof e.manifest === 'string' && e.manifest.trim() && !/[\/\\\0]/.test(e.manifest) && e.manifest !== '.' && e.manifest !== '..')) && (!Object.hasOwn(e, 'newTestFile') || typeof e.newTestFile === 'boolean')
 export const entryCommand = (run, values) => run.trim().split(/\s+/).map((token) => token.replace(/\{(file|title|report|stem)\}/g, (_, key) => values[key]))
 

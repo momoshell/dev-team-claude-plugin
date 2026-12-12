@@ -6,7 +6,7 @@ import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { ACP_UPDATE_KINDS, acpClient } from '../acp-client.mjs'
-import { permissionHandler, readOnlyCommand } from '../acp-permission.mjs'
+import { permissionHandler, readOnlyCommandResult } from '../acp-permission.mjs'
 import { SIGNAL_REFUSAL, signalCommandResult } from '../acp-signal.mjs'
 import { armGrants, PI_AGENT_DIR_ENV, refuse } from './grants.mjs'
 import { resolveBinary, resolveNodeBinary } from './resolve-binary.mjs'
@@ -395,8 +395,9 @@ export async function runAcpSeat({ definition, cwd, taskDir, prompt, sessionFile
     }
     if (toolCall?.kind === 'execute') {
       if (!nonempty(toolCall.rawInput?.command)) return false
-      if (writes !== 'repo') return readOnlyCommand(toolCall.rawInput.command, { seatRoot: workdir })
-      const result = signalCommandResult(toolCall.rawInput.command, { root: seatPid, processTable: deps.processTable, refuseNested: true })
+      const result = writes !== 'repo'
+        ? readOnlyCommandResult(toolCall.rawInput.command, { seatRoot: workdir })
+        : signalCommandResult(toolCall.rawInput.command, { root: seatPid, processTable: deps.processTable, refuseNested: true })
       // ACP rejection has no reason field; Muse receives it in the next prompt.
       if (isMuse && !result.allowed) advisorNotes.push(result.reason)
       return result.allowed

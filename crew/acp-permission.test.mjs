@@ -31,7 +31,17 @@ test('B1 read-only command allowlist accepts ten safe commands and pipelines', (
     "cat 'file name' | wc -l", 'git diff | head -n 5',
     "git log -S'requireOnboarded' --oneline", 'git log -SrequireOnboarded', "git log -G'OnboardRefusal' -p",
     'git log -n1 -SOK', 'git log -S requireOnboarded', 'git log -pSrequireOnboarded', 'git diff --output-indicator-new=+', 'echo hi',
+    'git rev-list --filter=blob:none', 'git log --output-indicator-new=+', 'git log --output-indicator-old=-', 'git log --output-indicator-context=.',
   ]) assert.equal(readOnlyCommand(command), true, command)
+  for (const option of ['--o', '--ou', '--out', '--outp', '--outpu', '--output']) {
+    for (const arg of [option, `${option} x`, `${option}=x`]) {
+      for (const command of [`git log ${arg}`, `git log --output-indicator-new=+ ${arg}`]) assert.equal(readOnlyCommand(command), false, command)
+    }
+  }
+  for (const command of [
+    'git log --output-indicator-new', 'git log --output-indicator-old -', 'git log --output-indicator-context .',
+    'git rev-list --filter', 'git rev-list --filter blob:none', 'git rev-list --filter=blob:none --filters',
+  ]) assert.equal(readOnlyCommand(command), false, command)
 })
 
 test('B2 read-only command allowlist rejects unsafe commands and malformed syntax', () => {

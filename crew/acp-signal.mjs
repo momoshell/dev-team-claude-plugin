@@ -10,6 +10,14 @@ export function readProcessTable() {
 }
 
 const SIGNAL_WORD = /(^|[^\w-])(kill|pkill|killall)(?=$|[^\w-])/
+
+function hasSplitSignal(text) {
+  const split = text.replace(/-[0iv]*S|--s(?:p[a-z-]*)?(?:=|(?=\s|$))/g, ' ')
+  // env -S and GNU --split-string (including abbreviations) split on \_;
+  // the scan or parser may already have removed the backslash.
+  return split !== text && SIGNAL_WORD.test(split.replace(/\\?_/g, ' '))
+}
+
 // Runners can execute their arguments; signal words are refused unless the arguments are known search data.
 const runners = new Set(['eval', 'trap', 'alias', 'find', 'watch', 'parallel', 'flock', 'doas', 'su', 'runuser', 'chroot', 'stdbuf', 'ionice', 'taskset', 'caffeinate', 'script', 'unshare', 'nsenter'])
 const wrappers = new Set(['xargs', 'sudo', 'env', 'command', 'builtin', 'exec', 'nohup', 'timeout', 'nice', 'time', 'setsid'])
@@ -21,7 +29,7 @@ const wrapperOptions = new Map([
   ['nohup', []],
   ['time', [/^-p$/]],
   ['timeout', [/^(?:-v|--verbose|--foreground|--preserve-status)$/, /^(?:-[ks]|--kill-after|--signal)$/]],
-  ['xargs', [/^(?:-[0prtx]+|--no-run-if-empty|--null|--interactive|--verbose|--exit)$/, /^(?:-[aEdLnPs]|--arg-file|--delimiter|--eof|--max-lines|--max-args|--max-procs|--max-chars)$/]],
+  ['xargs', [/^(?:-[0prtx]+|--no-run-if-empty|--null|--interactive|--verbose|--exit)$/, /^(?:-[aEdLnPs]|--arg-file|--delimiter|--max-args|--max-procs|--max-chars)$/]],
 ])
 
 function findPatternsOnly(args, globs) {
@@ -53,6 +61,11 @@ function wrappedAllowed(args, globs, signalArg) {
       if (arg === '--') { i++; break }
       if (name === 'command' && /^-[vV]$/.test(arg)) return !signalArg || !appendsArgs
       if (flag?.test(arg)) continue
+      if (name === 'xargs' && /^(?:--eof|--max-lines)(?:=|$)/.test(arg)) {
+        // Bare optional flags take no value. Keep refusals for signal words and ambiguous globs.
+        if (!arg.includes('=') && (signalArg || globs.slice(i + 1).some(Boolean))) return false
+        continue
+      }
       if (valueFlag?.test(arg)) {
         if (args[++i] === undefined || opaque(i)) return !signalArg
       } else {
@@ -78,7 +91,8 @@ export function signalCommandResult(command, { root, processTable = readProcessT
   command = command.replace(/\\\n/g, '')
   // Quotes and backslashes can split a signalling word. Check the whole submitted text before
   // allowing an opaque expansion; a command-position glob still needs checking without that word.
-  const hasSignal = SIGNAL_WORD.test(command.replace(/['"\\]/g, ''))
+  const unquoted = command.replace(/['"\\]/g, '')
+  const hasSignal = SIGNAL_WORD.test(unquoted) || hasSplitSignal(unquoted)
   if (!hasSignal && !/[$`*?[]/.test(command)) return allow
   let rows, refusedSegment
   function owned(pid) {
@@ -129,7 +143,7 @@ export function signalCommandResult(command, { root, processTable = readProcessT
     if (wrappers.has(name) || runners.has(name)) {
       const args = words.slice(1)
       if (hasSignal && args.some((word) => /[$`]/.test(word))) return false
-      const signalArg = args.some((word) => SIGNAL_WORD.test(word))
+      const signalArg = args.some((word) => SIGNAL_WORD.test(word) || hasSplitSignal(word))
       if (wrappers.has(name)) return wrappedAllowed(words, globs, signalArg)
       if (signalArg && refuseNested) return name === 'find' && findPatternsOnly(args, globs.slice(1))
     }

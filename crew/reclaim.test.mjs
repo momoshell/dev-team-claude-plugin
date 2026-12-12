@@ -81,7 +81,17 @@ test('stale clear preserves successor', () => each(({ s, dir }) => { const a = s
 test('a stale advance throws and releases the marker lock', () => each(({ s }) => { const a = s.reserve('a', { phase: PHASES.RESERVED }); s.clear(a.handle); assert.throws(() => s.advance(a.handle, PHASES.RUNNING)); assert.equal(s.reserve('a', { phase: PHASES.RESERVED }).ok, true) }))
 test('advance changes phase', () => each(({ s, dir }) => { const a = s.reserve('a', { phase: PHASES.RESERVED }); s.advance(a.handle, PHASES.SPAWNING); assert.equal(JSON.parse(readFileSync(join(dir, '.a.active.json'), 'utf8')).phase, PHASES.SPAWNING) }))
 test('running marker owned by this supervisor is busy', () => each(({ s }) => { const a = s.reserve('a', { phase: PHASES.RUNNING }); assert.deepEqual(s.reserve('a', { phase: PHASES.RESERVED }), { ok: false, reason: 'busy' }) }))
-test('unknown evidence does not override a live owner', () => each(({ s }) => { const a = s.reserve('a', { phase: PHASES.SPAWNING, evidence: { kind: 'none' } }); assert.deepEqual(s.reserve('a', { phase: PHASES.RESERVED }), { ok: false, reason: 'busy' }) }))
+test('unknown evidence does not override a live owner', () => {
+  each(({ s }) => {
+    s.reserve('a', { phase: PHASES.SPAWNING, evidence: { kind: 'none' } })
+    assert.deepEqual(s.reserve('a', { phase: PHASES.RESERVED }), { ok: false, reason: 'busy' })
+  })
+  each((f) => {
+    planted(f, marker(f, { owner: { pid: 999999999, processStartedAt: 1 } }))
+    const s = reclaimStore({ dir: f.dir, actor: 'test', deps: { ...f.deps, alive: () => null } })
+    assert.deepEqual(s.reserve('a', { phase: PHASES.RESERVED }), { ok: false, reason: 'busy' })
+  })
+})
 test('unregistered evidence is unknown', () => each(({ s }) => assert.equal(s.probeEvidence({ kind: 'none' }), LIVENESS.UNKNOWN)))
 test('digest handle clears corrupt marker', () => each(({ dir, s }) => { const p = join(dir, '.a.active.json'); mkdirSync(dir, { recursive: true }); writeFileSync(p, '{broken'); const raw = readFileSync(p); const h = { key: 'a', digest: (awaitDigest(raw)) }; assert.equal(s.clear(h), true) }))
 function awaitDigest(raw) { return createHash('sha256').update(raw).digest('hex') }

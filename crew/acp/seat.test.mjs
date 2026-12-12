@@ -501,7 +501,7 @@ test('a muse permission naming only its toolCallId is decided on the earlier too
     ['muse', 'none', ['yes', 'deny', 'deny', 'deny', 'deny', 'deny']],
     ['muse', 'repo', ['yes', 'yes', 'yes', 'deny', 'yes', 'deny']],
     ['pi', 'none', ['deny', 'deny', 'deny', 'deny', 'deny', 'deny']],
-  ]) await use('pi-turn', { agent, model: agent === 'muse' ? 'meta/muse-spark-1.3' : 'openai/model', definition: { writes }, permissions }, (run) => {
+  ]) await use('pi-turn', { agent, model: agent === 'muse' ? 'meta/muse-spark-1.3' : 'openai/model', definition: { writes }, permissions, permissionsOnlyFirst: true }, (run) => {
     assert.equal(run.error, undefined)
     assert.deepEqual(run.replies.map((reply) => reply?.optionId), expected)
     const rows = run.rows.filter((row) => row.kind === 'permission')
@@ -940,7 +940,7 @@ test('read-only seat launches carry a launch-authoritative flag, repo seats disa
       'sort -u f', 'cut -d: -f1 f', 'cat f | tr a b', 'uniq -c f', 'diff -u f g', 'shasum -a 256 f',
       'git cat-file -p HEAD', 'git ls-tree HEAD', 'git merge-base HEAD main', 'git rev-list --count HEAD', 'git range-diff A..B C..D',
     ].map(shell)
-    const museSeat = { name: 'pi-turn', agent: 'muse', model: 'meta/muse-wonder-1.0', deps: { repoState: () => '' } }
+    const museSeat = { name: 'pi-turn', agent: 'muse', model: 'meta/muse-wonder-1.0', permissionsOnlyFirst: true, deps: { repoState: () => '' } }
     for (const options of [{ name: 'pi-turn' }, { name: 'claude-turn' }, museSeat]) for (const writes of ['none', 'task-dir', 'repo']) {
       const repo = writes === 'repo'
       if (repo && options === museSeat) continue
@@ -948,6 +948,10 @@ test('read-only seat launches carry a launch-authoritative flag, repo seats disa
       const { verdicts, run } = await decide(tree, writes, repo ? requests : [...requests, ...scoped, ...reads], options)
       const expected = repo ? ['allow', 'allow'] : ['allow', 'reject', 'allow', 'allow', 'reject', 'reject', ...reads.map(() => 'allow')]
       assert.deepEqual(verdicts, expected, label)
+      if (options === museSeat) {
+        const prompts = run.sent.filter((frame) => frame.method === 'session/prompt')
+        assert.match(prompts[1]?.params.prompt[0].text ?? '', /Not read-only: "git push" \(not on the read-only list\)/, label)
+      }
       const env = run.launches[0][2].env
       assert.equal(env.CREW_READ_ONLY, repo ? '0' : '1', label)
       assert.equal(env.CREW_READ_ONLY_NODE, process.execPath)

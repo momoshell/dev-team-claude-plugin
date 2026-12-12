@@ -94,7 +94,8 @@ function segmentReadOnly(argv, seatRoot, literal) {
     for (const arg of argv.slice(scoped ? 4 : 2)) {
       if (arg.startsWith('--')) {
         const name = arg.split('=', 1)[0]
-        if (verb === 'diff' && DIFF_INDICATORS.has(name)) continue
+        if (DIFF_INDICATORS.has(name) && (verb === 'diff' || (verb === 'log' && arg !== name))) continue
+        if (verb === 'rev-list' && arg.startsWith('--filter=')) continue
         if (forbiddenArgs.some((flag) => arg.startsWith(flag) || (name.length > 2 && flag.startsWith(name)))) return NOT_LISTED
       } else if (arg.startsWith('-')) {
         for (const flag of arg.slice(1)) {

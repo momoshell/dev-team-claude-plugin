@@ -21,7 +21,7 @@ import { GIT_STATUS_ARGS, HEX_OID, LANE, githubRepo as repoOf, isObject, parseJo
 import { reapLaneSeats } from './seat-reap.mjs'
 import { reapWorktreeProcesses } from './worktree-processes.mjs'
 import { parsePrUrl } from './record-pr.mjs'
-import { deadRun, parsePidRecord, probeAlive } from './run-pid.mjs'
+import { deadRun, openTail, parsePidRecord, probeAlive } from './run-pid.mjs'
 import { claimStopFile, recordDeadRun } from './run-died.mjs'
 
 class CloseoutRefusal extends Error {}
@@ -242,6 +242,8 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
     const viewText = must(run, 'gh pr view', 'gh', ['pr', 'view', pr.url, '--json', 'state,headRefOid'])
     try { view = JSON.parse(viewText) } catch { refuse('gh pr view returned unparseable output') }
     if (view?.state !== 'MERGED') refuse(`pull request #${pr.number} is not merged (${String(view?.state)})`)
+    if (statIfPresent(pending)) refuse(`lane ${lane} is not stopped: ${pending} remains`)
+    if (openTail(rows)) refuse(`lane ${lane} is not stopped: ${journal} has an open run and run.pid did not prove it dead`)
     const boundary = rows.findLastIndex((row) => row.event === 'finish-ready' || (row.event === 'verdict' && row.status === 'stopped'))
     claimQuiet(boundary < 0 ? rows.findLastIndex((row, index) => !stateless(rows, row, index) && !supersededReturn(rows, row, index)) : boundary)
   }
@@ -417,6 +419,7 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
     for (const { pid, cwd } of processes.cwdOnly) stdout(`process PID ${pid}: cwd only, left running: ${printable(cwd)}\n`)
     if (!processes.cwdsChecked) stdout('working directories not checked\n')
   }
+  const reaped = orphanSource ? { stopped: [], unproven: [] } : reapLaneSeats({ dir, alive, kill, spawnSync: run, sleep, now })
   if (force) {
     saveCheckpoint()
     const row = { event: 'closeout-checkpoint', lane, at: now(), checkpoint }
@@ -427,7 +430,6 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
   }
   if (removePath) git(repo, ['worktree', 'remove', ...(force ? ['--force'] : []), removePath], { timeout: 0 })
   if (branch === 'deleted') git(repo, ['branch', '-D', lane], {})
-  const reaped = orphanSource ? { stopped: [], unproven: [] } : reapLaneSeats({ dir, alive, kill, spawnSync: run, sleep, now })
   let checkpointOutcome = 'not checked'
   if (!orphanSource && commonDir) {
     const ref = checkpointRef(lane), at = [`--git-dir=${commonDir}`]

@@ -432,11 +432,18 @@ function checkImports(source, file) {
 test('matched literal imports are built-in or relative and the package has no runtime dependencies', () => {
   const packageJson = JSON.parse(readFileSync(join(REGISTER_ROOT, 'package.json'), 'utf8'))
   assert.equal(Object.hasOwn(packageJson, 'dependencies'), false)
-  for (const dir of ['crew', 'scripts']) {
+  for (const dir of ['crew', 'scripts', 'hooks', 'bin', 'visualizer/server']) {
     for (const entry of readdirSync(join(REGISTER_ROOT, dir), { recursive: true, withFileTypes: true })) {
       if (!entry.isFile() || !/\.(?:mjs|ts)$/.test(entry.name) || /\.test\.(?:mjs|ts)$/.test(entry.name)) continue
       const file = join(entry.parentPath, entry.name)
-      checkImports(readFileSync(file, 'utf8'), file)
+      let source = readFileSync(file, 'utf8')
+      if (file === join(REGISTER_ROOT, 'bin', 'crew.mjs')) {
+        // Scan the deployed steps loader as its literal first-party path; it uses CREW_HOME at runtime.
+        assert.match(source, /^const ENTRY = \{.*, steps: 'crew\/steps\.mjs' \}$/m, `${file}: steps entry`)
+        const loader = "  const entry = Object.hasOwn(ENTRY, verb) ? ENTRY[verb] : null\n  if (verb === 'steps') return (await import(pathToFileURL(join(home, entry)).href)).main(rest)"
+        source = source.replace(loader, loader.replace('pathToFileURL(join(home, entry)).href', "'../crew/steps.mjs'"))
+      }
+      checkImports(source, file)
     }
   }
 })

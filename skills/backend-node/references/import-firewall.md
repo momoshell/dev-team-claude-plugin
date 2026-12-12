@@ -3,17 +3,15 @@
 Treat an allowlist of first-party imports as a narrow firewall, not as a
 dependency graph.
 
-The subagent extension admits builtins and exactly two first-party paths.
-Exhibit: `crew/pi/extensions/subagent.test.mjs`.
+`crew/pi/extensions/subagent.test.mjs` checks static `from` clauses. It admits
+builtins and three first-party paths for the extension (listed in `zero-dep.md`).
 
-The admitted adapter is then read and its own imports are asserted to be
-`node:`-only, so the admission cannot become a transitive escape hatch.
-Exhibit: `crew/pi/extensions/subagent.test.mjs` (the adapter-imports assertion).
+The same test pins `crew/adapters/adapter-pi.mjs` to builtins and
+`crew/acp/resolve-binary.mjs`, then pins the resolver to builtins only. It does
+not separately pin the imports of `crew/pi/context-layout.mjs`.
 
-The adapter under test is `crew/adapters/adapter-pi.mjs`.
-
-The admission and the leaf assertion are separate checks. A new admitted leaf
-therefore needs two edits: the allowlist entry and its import-free assertion.
+Admission and the leaf check are separate. For a new leaf, add the allowlist
+entry and assert that the leaf imports only builtins.
 
 An unknown import is a refusal, not an invitation to broaden the list.
 

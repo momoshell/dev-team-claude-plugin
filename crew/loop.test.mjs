@@ -3428,12 +3428,12 @@ test('the PR body states proof and suite honestly when no test is named, the lan
     const ciGate = mode.startsWith('ci')
     const empty = ['ci-empty', 'ci-conflicting'].includes(mode)
     const conflict = mode === 'ci-conflicting', wrongHead = mode === 'ci-wrong-head'
-    const closed = mode.startsWith('ci-closed-'), closedRed = mode === 'ci-closed-red'
+    const prClosed = mode.startsWith('ci-closed-'), closedRed = mode === 'ci-closed-red'
     const cancelled = mode.startsWith('ci-cancel-')
     const mixedSteps = mode === 'ci-cancel-mixed-steps', siblingFailure = mode === 'ci-cancel-sibling-failure'
     const repair = mode === 'ci-repair' || mode === 'ci-cancel-failed-step' || mixedSteps || siblingFailure
     const scanJobs = cancelled && (!repair || siblingFailure)
-    const reason = conflict || wrongHead || closed || (cancelled && !repair) ? 'ci-unmeasured' : empty ? 'ci-no-required-checks' : null
+    const reason = conflict || wrongHead || prClosed || (cancelled && !repair) ? 'ci-unmeasured' : empty ? 'ci-no-required-checks' : null
     const noProof = mode === 'none' || ciGate
     const head = 'a'.repeat(40), successor = 'b'.repeat(40), repairTree = 'f'.repeat(40)
     const pr = { ...PR, url: `https://github.com/o/r/pull/${PR.number}` }
@@ -3538,7 +3538,7 @@ test('the PR body states proof and suite honestly when no test is named, the lan
           // The PR API can lag behind ls-remote, then report a merged PR once checks pass.
           const repaired = repair && remoteHead === successor
           const oid = wrongHead ? successor : repaired && successorReads++ === 0 ? head : remoteHead
-          const state = closed ? 'CLOSED' : repaired && oid === successor ? 'MERGED' : pr.state
+          const state = prClosed ? 'CLOSED' : repaired && oid === successor ? 'MERGED' : pr.state
           const checkState = mode === 'ci' && polls++ < 2 ? 'PENDING' : red ? 'FAILURE' : 'SUCCESS'
           const legacy = { __typename: 'StatusContext', context: check.name, isRequired: true, state: checkState, targetUrl: check.link, createdAt: startedAt }
           const node = cancelled && remoteHead === head ? {
@@ -3582,7 +3582,7 @@ test('the PR body states proof and suite honestly when no test is named, the lan
       const finalChecks = wrongHead ? null : empty ? [] : cancelled && !repair ? [infra, cancelledCheck] : closedRed ? [{ ...check, bucket: 'fail' }]
         : mode === 'ci' ? [check, { ...timedCheck, startedAt, completedAt }] : [check]
       assert.deepEqual(ci, { status: reason ? 'unmeasured' : 'green', reason, head: repair ? successor : head, checks: finalChecks,
-        ...(conflict ? { detail: 'pr-conflicting' } : wrongHead ? { detail: 'pr-head-or-target-changed', observedHead: successor } : closed ? { detail: 'pr-not-open' } : {}) })
+        ...(conflict ? { detail: 'pr-conflicting' } : wrongHead ? { detail: 'pr-head-or-target-changed', observedHead: successor } : prClosed ? { detail: 'pr-not-open' } : {}) })
       assert.ok(Number.isFinite(sleep_credited_s) && sleep_credited_s >= 0)
       assert.equal(evidence.at(-2).seconds, mode === 'ci' ? 60 : repair ? 30 : 0)
       if (mode === 'ci') {

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# pr-review-window.sh — gh-dash → new Ghostty window → worktrunk PR worktree → claude /dev-team:pr-review
+# pr-review-window.sh — gh-dash → new Ghostty window → worktrunk PR worktree → Claude with an inline PR prompt
 #
 # Stage 1 (the gh-dash keybinding calls this):
 #   pr-review-window.sh open <repo-path> <owner/repo> <pr-number>
@@ -10,7 +10,7 @@
 #   pr-review-window.sh run <repo-path> <owner/repo> <pr-number>
 #   Resolves the local checkout (gh-dash repoPaths value → cache → scan of the search
 #   roots → offer to clone), checks the PR out into its own worktree (wt switch pr:N),
-#   runs claude's /dev-team:pr-review on it, and removes the worktree when the session
+#   starts Claude with an inline PR prompt, and removes the worktree when the session
 #   ends or the window closes. Removal never uses --force: a worktree with uncommitted
 #   changes is kept and reported, not destroyed.
 #

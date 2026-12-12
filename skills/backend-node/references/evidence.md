@@ -7,17 +7,13 @@ covered by the nearest passing check.
 
 ## Rules with no exhibit
 
-### No repository-wide import scan
+### No repository-wide per-module allowlist
 
-The zero-dependency assertion is per module, not a whole-repository sweep.
-Exhibit for that limitation: `crew/pi/extensions/subagent.test.mjs`.
-
-No checkout-wide import scan was found in the cited enforcement shape.
-
-A new module therefore needs a test of its own; the existing assertion cannot
-prove an unseen module stayed on `node:` imports.
-
-This is an enforcement gap, not a claim that the module rule lacks evidence.
+`crew/acp-client.test.mjs` scans literal imports in non-test `.mjs` and `.ts`
+files under `crew/`, `scripts/`, `hooks/`, `bin/` and `visualizer/server/`.
+It allows relative imports and is not a full syntax check (see `zero-dep.md`).
+The stricter static `from` checks in `crew/pi/extensions/subagent.test.mjs`
+apply only to the modules that test reads.
 
 ### TypeScript constructs outside the grep
 
@@ -44,11 +40,11 @@ Unknown or interrupted loader results remain indeterminate until observed.
 ### Import-firewall interrupted reads
 
 No dedicated local test distinguishes an interrupted adapter source read from an
-empty import list while checking an admitted leaf.
+empty import list.
 
-The subagent test does pin the adapter's normal node-only state in
-`crew/pi/extensions/subagent.test.mjs`; the interrupted-read edge remains
-unbacked.
+`crew/pi/extensions/subagent.test.mjs` pins the adapter's only non-builtin
+import to `crew/acp/resolve-binary.mjs` and the resolver to builtins. It does not
+cover an interrupted read.
 
 Keep that edge marked unbacked in `import-firewall.md` until a mutation pins it.
 

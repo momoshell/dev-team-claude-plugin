@@ -51,8 +51,12 @@ cited from shipped code as the authority for invariants, so a citation that
 resolves to nothing is a real defect.
 
 **The runtime ships zero dependencies; the visualizer may take build-time ones.** `package.json` has no
-`dependencies` key at all and `crew/acp-client.test.mjs` refuses one. Nothing under `crew/` or `scripts/`
-may import a package. The test scans literal imports, not JavaScript syntax exhaustively; review still checks the boundary. `devDependencies` exist only for the visualizer, which vite bundles into `dist/`
+`dependencies` key at all and `crew/acp-client.test.mjs` refuses one. The test scans non-test `.mjs` and `.ts`
+files under `crew/`, `scripts/`, `hooks/`, `bin/` and `visualizer/server/`. It allows `node:` and relative
+specifiers and rejects nonliteral `import()` calls except the checked `bin/crew.mjs` steps loader. The scan
+is not a parser, so review still checks the boundary. `crew/pi/extensions/subagent.test.mjs` separately pins
+which first-party paths specific modules may import.
+`devDependencies` exist only for the visualizer, which vite bundles into `dist/`
 (see the 2026-09-15 entry in `docs/conventions.md`). A visualizer
 dependency is still a decision: name it there with the page that needs it. `jq` is
 not available either — use `node -p` for JSON in shell recipes.

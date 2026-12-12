@@ -1,7 +1,8 @@
 # Refuse flags a verb does not read
 
 Give every CLI verb an explicit flag vocabulary and refuse everything outside it.
-Exhibit: `crew/start.mjs` (its `main` parses `--checkout` and nothing else).
+Exhibit: `main` in `crew/start.mjs` accepts `--checkout <dir>` and the boolean
+`--allow-red-base` (no value).
 
 A misspelling or an extra argument must produce a usage refusal instead of a
 default. Exhibit: `main` in `crew/start.mjs` owns the vocabulary, usage and

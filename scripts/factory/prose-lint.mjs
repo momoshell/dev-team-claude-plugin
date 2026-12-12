@@ -129,4 +129,4 @@ function main(argv = process.argv.slice(2)) {
   return findings.length > 0 ? 1 : 0
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) process.exitCode = main()
+if (import.meta.main) process.exitCode = main()

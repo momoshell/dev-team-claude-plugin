@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { copyFileSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { spawnSync } from 'node:child_process'
@@ -64,6 +64,11 @@ test('PP7 stdin, file, missing-path and arity contracts', () => {
   assert.equal(viaFile.status, viaStdin.status)
   assert.equal(viaFile.stdout.replace(/[^:]+:/, '<source>:'), viaStdin.stdout.replace(/[^:]+:/, '<source>:'))
   assert.ok(viaFile.stdout.startsWith(p + ':1:'), 'file argument is named as the source')
+  const copy = join(dir, 'prose lint.mjs')
+  copyFileSync(SCRIPT, copy)
+  const viaSpacedScript = spawnSync(process.execPath, [copy, p], { encoding: 'utf8' })
+  assert.equal(viaSpacedScript.status, 1)
+  assert.equal(viaSpacedScript.stdout, viaFile.stdout)
   const missing = run([join(dir, 'does-not-exist.md')])
   assert.equal(missing.status, 2)
   assert.match(missing.stderr, /does-not-exist\.md/)

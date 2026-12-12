@@ -1701,7 +1701,7 @@ export async function runLoop(spec, deps = {}) {
         if (staged) return staged
         // Predict once per pending review, even when no proof ran.
         if (!published && !predictionRetry) {
-          const prediction = await predictConflict({ cwd, base: spec.base, tree: checkedTree }, { run: d.run })
+          const prediction = await predictConflict({ cwd, base: spec.base, tree: checkedTree }, { run: d.run, sleep: d.sleep })
           await emit('conflict-prediction', prediction)
           if (prediction.result === 'conflict') {
             if (candidate || lockOnly) {

@@ -194,10 +194,12 @@ Amended 2026-12-04, operator decisions (#2671, widened by #2682): after
 configured fast checks and any required green proof, fetch the base and predict
 conflict on the checked tree once per review round, even when no tests were
 named. This is separate from the first-round refresh, and does not move HEAD,
-the index or the worktree. Record `conflict-prediction` with the measured base
-commit and result, paths on conflict, or the failing step and reason if
-unmeasured. Failed fetches and unmeasurable comparisons leave the round alone,
-as does a clean prediction.
+the index or the worktree. A ref-lock error gets up to two fetch retries, after
+one and two seconds. Record `conflict-prediction` with the measured base commit
+and result, paths on conflict, or the failing step and reason if unmeasured.
+Unlike a terminal refresh failure, a terminal prediction fetch failure does
+not stop the round. Unmeasurable comparisons and clean predictions also leave
+the round alone.
 On conflict, protect the build and use the shared conflict-turn rules against
 the measured commit. Repeat configured fast checks and, if tests were named,
 proof before reviewing the resolved tree. This keeps the pending round's review

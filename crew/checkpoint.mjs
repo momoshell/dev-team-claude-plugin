@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { linkSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, isAbsolute, join, resolve, sep } from 'node:path'
-import { HEX_OID, LANE } from './lane-core.mjs'
+import { HEX_OID, LANE, resolveCommonDir } from './lane-core.mjs'
 
 const REPO_FILE = 'checkpoint-repo.json'
 
@@ -107,9 +107,8 @@ export function captureCheckpoint(input) {
     const ref = checkpointRef(input.lane)
     const { reuseFrom = null } = input
     return withPrivateIndex(input, ({ git, line, head, taskDir, temp, index, snapshot }) => {
-      const common = line(['rev-parse', '--path-format=absolute', '--git-common-dir'])
-      if (!isAbsolute(common)) throw new Error('checkpoint could not measure the Git common directory')
-      const commonDir = realpathSync(common)
+      const common = git(['rev-parse', '--path-format=absolute', '--git-common-dir']).toString('utf8')
+      const commonDir = resolveCommonDir(common, realpathSync, () => new Error('checkpoint could not measure the Git common directory'))
       if (reuseFrom && commonDir !== reuseFrom) throw new Error('checkpoint repository changed')
       const tree = snapshot()
       let prior

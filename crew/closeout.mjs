@@ -13,11 +13,12 @@ import { spawnSync } from 'node:child_process'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { parseWorktrees, resolveCommonDir } from './active-lanes.mjs'
 import { captureCheckpoint, checkpointGitEnv, checkpointRef, readCheckpointRepo } from './checkpoint.mjs'
 import { publishedOpenFindings } from './finish.mjs'
 import { createLeanSource, journalState } from './lean-source.mjs'
 import { baseCiCheck, stateless, supersededReturn } from './lean-journal-order.mjs'
-import { GIT_STATUS_ARGS, HEX_OID, LANE, githubRepo as repoOf, isObject, parseJournalRows, parseWorktrees, within } from './lane-core.mjs'
+import { GIT_STATUS_ARGS, HEX_OID, LANE, RUN_OPTIONS, githubRepo as repoOf, isObject, parseJournalRows, refMissing, sleepSync, within } from './lane-core.mjs'
 import { reapLaneSeats } from './seat-reap.mjs'
 import { reapWorktreeProcesses } from './worktree-processes.mjs'
 import { parsePrUrl } from './record-pr.mjs'
@@ -28,7 +29,7 @@ class CloseoutRefusal extends Error {}
 
 const refuse = (message) => { throw new CloseoutRefusal(message) }
 const isDir = (path) => { try { return statSync(path).isDirectory() } catch { return false } }
-const defaultRun = (cmd, args, options = {}) => spawnSync(cmd, args, { encoding: 'utf8', timeout: 60_000, maxBuffer: 16 * 1024 * 1024, ...options })
+const defaultRun = (cmd, args, options = {}) => spawnSync(cmd, args, { ...RUN_OPTIONS, ...options })
 
 function journalRows(text) {
   return parseJournalRows(text, (kind) => refuse(kind === 'malformed' ? 'task journal has a malformed row' : 'task journal has a non-object row'))
@@ -51,6 +52,19 @@ function must(run, what, cmd, args, options, inspect = false) {
   return String(result.stdout ?? '')
 }
 
+function deleteCheckpointRef({ run, env, commonDir, lane }) {
+  const ref = checkpointRef(lane), at = [`--git-dir=${commonDir}`]
+  const lookup = run('git', [...at, 'show-ref', '--exists', ref], { env })
+  if (refMissing(lookup)) return 'none'
+  if (lookup?.error || lookup?.status !== 0 || lookup.stderr) refuse(`could not check checkpoint ref ${ref}`)
+  const oid = must(run, 'git rev-parse --verify', 'git', [...at, 'rev-parse', '--verify', '--quiet', ref], { env }, true).trim()
+  if (!HEX_OID.test(oid)) refuse(`could not measure checkpoint ref ${ref}`)
+  must(run, 'git checkpoint deletion', 'git', [
+    '-c', 'core.hooksPath=/dev/null', ...at, 'update-ref', '--no-deref', '-d', ref, oid,
+  ], { cwd: commonDir, env })
+  return `deleted ${oid}`
+}
+
 function statIfPresent(path) {
   try { return lstatSync(path) } catch (error) {
     if (error.code !== 'ENOENT') refuse(`could not inspect ${path}: ${error.code ?? error.message}`)
@@ -70,7 +84,7 @@ function branchAt(run, prefix, ref, env) {
   refuse(`could not check branch ${ref.slice(11)} in ${prefix.at(-1)}`)
 }
 
-function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), archiveRoot, stdout, run = defaultRun, renameSync: rename = renameSync, mkdirSync: mkdir = mkdirSync, appendFileSync: append = appendFileSync, alive = probeAlive, kill = process.kill, sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms), now = Date.now } = {}) {
+function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), archiveRoot, stdout, run = defaultRun, renameSync: rename = renameSync, mkdirSync: mkdir = mkdirSync, appendFileSync: append = appendFileSync, alive = probeAlive, kill = process.kill, sleep = sleepSync, now = Date.now } = {}) {
   if (typeof lane !== 'string' || !LANE.test(lane)) refuse('lane must be a lean lane slug')
   const archive = archiveRoot ?? join(dirname(root), '.crew-journal-archive')
   const laneDir = join(root, `dt-${lane}`)
@@ -133,8 +147,7 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
     if (git(repo, commonArgs).replace(/\n$/, '') !== locator.commonDir
       || listWorktrees(repo).some(({ path, head }) => path === worktree || head === laneRef)) return false
     // Unlike rev-parse of a commit, this distinguishes a missing ref from a broken ref or lookup.
-    const ref = run('git', [...repo, 'show-ref', '--exists', laneRef], { env })
-    return ref?.status === 2 && !ref.error && ref.stdout === ''
+    return refMissing(run('git', [...repo, 'show-ref', '--exists', laneRef], { env }))
   }
   // Probe before taking a stop claim. Anything not proven an orphan follows ordinary discard.
   let orphanSource
@@ -267,9 +280,8 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
       registeredPath = realpathSync(worktree)
       const at = ['-C', registeredPath]
       if (git(at, ['rev-parse', '--show-toplevel']).replace(/\n$/, '') !== registeredPath) refuse('lane path is not the worktree root')
-      commonDir = git(at, commonArgs).replace(/\n$/, '')
-      if (!isAbsolute(commonDir)) refuse('git rev-parse did not name an absolute common directory')
-      commonDir = realpathSync(commonDir)
+      commonDir = resolveCommonDir(git(at, commonArgs), realpathSync,
+        () => new CloseoutRefusal('git rev-parse did not name an absolute common directory'))
       if (!discard) {
         const origin = repoOf(git(at, ['remote', 'get-url', 'origin']).trim())
         const prRepo = repoOf(pr.url.replace(/\/pull\/\d+$/, ''))
@@ -423,21 +435,7 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
   }
   if (removePath) git(repo, ['worktree', 'remove', ...(force ? ['--force'] : []), removePath], { timeout: 0 })
   if (branch === 'deleted') git(repo, ['branch', '-D', lane], {})
-  let checkpointOutcome = 'not checked'
-  if (!orphanSource && commonDir) {
-    const ref = checkpointRef(lane), at = [`--git-dir=${commonDir}`]
-    const lookup = run('git', [...at, 'show-ref', '--exists', ref], { env })
-    if (!lookup?.error && lookup?.status === 2 && lookup.stdout === '') checkpointOutcome = 'none'
-    else {
-      if (lookup?.error || lookup?.status !== 0 || lookup.stderr) refuse(`could not check checkpoint ref ${ref}`)
-      const oid = git(at, ['rev-parse', '--verify', '--quiet', ref]).trim()
-      if (!HEX_OID.test(oid)) refuse(`could not measure checkpoint ref ${ref}`)
-      must(run, 'git checkpoint deletion', 'git', [
-        '-c', 'core.hooksPath=/dev/null', ...at, 'update-ref', '--no-deref', '-d', ref, oid,
-      ], { cwd: commonDir, env })
-      checkpointOutcome = `deleted ${oid}`
-    }
-  }
+  const checkpointOutcome = !orphanSource && commonDir ? deleteCheckpointRef({ run, env, commonDir, lane }) : 'not checked'
   if (orphanSource) {
     if (!orphanRepo() || statIfPresent(worktree) || statIfPresent(receipt) || !starterStopped()) throw notStopped()
     checkOwners()

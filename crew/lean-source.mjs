@@ -269,17 +269,18 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
     return { lean: true, lane: found }
   }
 
-  function readJournalRows(found) {
+  function readJournalRows(found, text) {
     const out = { rows: [], skipped_malformed: 0, skipped_line_numbers: [], error: null }
-    const path = join(found.dir, 'task', LEAN_JOURNAL_FILE)
-    let text
-    try {
-      // A missing journal makes within() false too; statSync tells the two apart by throwing ENOENT.
-      if (!within(found.dir, path) && statSync(path)) { out.error = 'task journal resolves outside the lane'; return out }
-      text = readFileSync(path, 'utf8')
-    } catch (error) {
-      out.error = error?.code === 'ENOENT' ? 'task journal was not recorded' : `task journal unreadable: ${error?.code ?? error?.message}`
-      return out
+    if (text === undefined) {
+      const path = join(found.dir, 'task', LEAN_JOURNAL_FILE)
+      try {
+        // A missing journal makes within() false too; statSync tells the two apart by throwing ENOENT.
+        if (!within(found.dir, path) && statSync(path)) { out.error = 'task journal resolves outside the lane'; return out }
+        text = readFileSync(path, 'utf8')
+      } catch (error) {
+        out.error = error?.code === 'ENOENT' ? 'task journal was not recorded' : `task journal unreadable: ${error?.code ?? error?.message}`
+        return out
+      }
     }
     const lines = text.split('\n')
     for (let i = 0; i < lines.length; i += 1) {

@@ -14,6 +14,14 @@ export function parsePidRecord(text) {
 }
 // Only a rebase's launch claim carries the tag; run.pid and ownership claims remain plain PID records.
 export const pidRecord = (pid, startedAt, rebase = false) => Number.isFinite(startedAt) ? `${pid} ${startedAt}${rebase ? ' rebase' : ''}\n` : `${pid}\n`
+export const LAUNCH_PENDING = 'launch pending\n'
+
+export function provenQuiet(read, alive, path) {
+  let owner
+  try { owner = parsePidRecord(read(path, 'utf8')) } catch (error) { return error?.code === 'ENOENT' }
+  return owner !== null && alive(owner.pid, owner.startedAt) === false
+}
+
 export const selfStartedAt = () => Math.round(performance.timeOrigin)
 
 export function probeAlive(pid, startedAt, ps = spawnSync) {

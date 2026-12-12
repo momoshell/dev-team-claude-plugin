@@ -5,6 +5,7 @@ import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { journalPathOf } from '../pi/context-layout.mjs'
 import { resolveNodeBinary } from '../acp/resolve-binary.mjs'
+import { isInside } from '../lane-core.mjs'
 
 const require = createRequire(import.meta.url)
 let sharedFffSearchProgram
@@ -217,8 +218,7 @@ function assertInsideTaskDir(root, taskDir, deps) {
   for (;;) {
     const real = REAL(probe, deps)
     if (real !== null) {
-      const contained = real === realTask || real.startsWith(`${realTask}/`)
-      if (!contained) {
+      if (!isInside(realTask, real, `${realTask}/`)) {
         throw Object.assign(
           new Error(`adapter-claude refuses to materialise skills at ${JSON.stringify(root)}: ${JSON.stringify(probe)} resolves to ${JSON.stringify(real)}, outside the task dir ${JSON.stringify(realTask)} — refusing to write outside the seat [grant-unsupported]`),
           { reason: 'grant-unsupported' },

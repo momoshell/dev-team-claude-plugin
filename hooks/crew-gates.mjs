@@ -1,6 +1,7 @@
 // Best-effort shell inspection, not a shell parser; uncommon forms and symlinks may be missed.
 import { accessSync, constants, existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from 'node:fs'
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
+import { isInside } from '../crew/lane-core.mjs'
 
 function checkoutAt(cwd) {
   if (typeof cwd !== 'string' || !isAbsolute(cwd)) return null
@@ -64,7 +65,7 @@ function protectedRoot(value, cwd) {
   return [projects, join(process.env.HOME, '.crew/briefs/started')]
     .find(root => {
       const resolved = destination(root)
-      return resolved && protectedPaths.some(p => p === resolved || p.startsWith(resolved + '/'))
+      return resolved && protectedPaths.some(p => isInside(resolved, p, resolved + '/'))
     })
 }
 

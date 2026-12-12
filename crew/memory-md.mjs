@@ -2,6 +2,7 @@ import { readFileSync, statSync } from 'node:fs'
 import {
   isAbsolute, join, relative, resolve as resolvePath, sep,
 } from 'node:path'
+import { isInside } from './lane-core.mjs'
 
 const LINK_RE = /\[[^\]]*\]\(([^)\s]+)\)/g
 function byteLength(text) {
@@ -75,8 +76,7 @@ export function openMarkdownMemory({ dir, budgetBytes = Infinity } = {}) {
         const label = pathLabel(root, resolved)
         if (seen.has(resolved)) continue
         seen.add(resolved)
-        const rootPrefix = root.endsWith(sep) ? root : `${root}${sep}`
-        if (isAbsolute(target) || resolved === root || !resolved.startsWith(rootPrefix)) {
+        if (isAbsolute(target) || resolved === root || !isInside(root, resolved)) {
           droppedFiles.push(dropped(label, 0, 'outside-dir'))
           continue
         }

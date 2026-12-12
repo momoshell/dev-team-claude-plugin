@@ -236,10 +236,7 @@ function fakes({ brief = BRIEF, project = projectFile(), baseProject = project, 
       calls.push(['spawn', file, args, options?.cwd ?? null])
       if (file === 'gh') {
         if (args.at(-1) === 'body,title,blockedBy') return { status: 0, stdout: JSON.stringify({ body: issueBody, title: issueTitle, blockedBy }) }
-        const field = args.at(-1) === '.title' ? 'title' : 'body'
-        const value = issues[args[2]]?.[field] ?? (field === 'title' ? issueTitle : issueBody)
-        if (value !== null && typeof value === 'object') return value
-        return value === null ? { status: 1, stdout: '' } : { status: 0, stdout: value }
+        return { status: 0, stdout: JSON.stringify({ body: issueBody, title: issueTitle, ...issues[args[2]] }) }
       }
       if (file === 'git' && args.includes('symbolic-ref')) return originHead ? { status: 0, stdout: `${originHead}\n` } : { status: 1, stdout: '' }
       if (file === 'git' && args.includes('ls-tree')) {
@@ -612,9 +609,9 @@ test('crew start snapshots distinct referenced issues as quoted context for both
     if (source.startsWith('issue')) assert.ok(snapshot.includes('> Source ask\n> ## Context\n> ```\n> ## The ask\n> ```'))
     else assert.ok(snapshot.includes(crlf ? ask.trimEnd().replace(/\n/g, '\r\n') : ask.trimEnd()))
     const gh = f.calls.filter(([kind, file]) => kind === 'spawn' && file === 'gh')
-    assert.deepEqual(gh.map(([, , args, cwd]) => [args[2], args.at(-1), cwd]), [
-      ...(source.startsWith('issue') ? [['1961', 'body,title,blockedBy', '/repo/checkout']] : []),
-      ...['12', '34'].flatMap((number) => [[number, '.body', '/repo/checkout'], [number, '.title', '/repo/checkout']]),
+    assert.deepEqual(gh, [
+      ...(source.startsWith('issue') ? [['spawn', 'gh', ['issue', 'view', '1961', '--json', 'body,title,blockedBy'], '/repo/checkout']] : []),
+      ...['12', '34'].map((number) => ['spawn', 'gh', ['issue', 'view', number, '--json', 'body,title'], '/repo/checkout']),
     ])
     assert.ok(f.calls.indexOf(gh.at(-1)) < f.calls.indexOf(spawned(f.calls, 'worktree')))
   }

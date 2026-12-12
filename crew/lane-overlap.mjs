@@ -3,7 +3,7 @@
 import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { isAbsolute, join, resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
-import { githubRepo, HEX_OID, isObject, LANE, parseJournalRows, within } from './lane-core.mjs'
+import { githubRepo, HEX_OID, isObject, LANE, parseJournalRows, resolveCommonDir, within } from './lane-core.mjs'
 import { journalState } from './lean-source.mjs'
 import { validateEnvelope } from './protocols.mjs'
 
@@ -93,9 +93,8 @@ export async function readLaneOverlap(spec, scope, { run }) {
   let repo, common
   try { repo = await repository(spec.cwd) } catch (error) { warn('open PR list', error) }
   const commonDir = async (cwd) => {
-    const path = (await git(cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir'])).replace(/\n$/, '')
-    if (!isAbsolute(path)) throw new Error('Git common directory is not absolute')
-    return realpathSync(path)
+    const text = await git(cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir'])
+    return resolveCommonDir(text, realpathSync, () => new Error('Git common directory is not absolute'))
   }
   const [owner, name] = repo?.split('/') ?? []
   const prs = new Map(), holders = new Map()

@@ -1595,7 +1595,7 @@ test('the loop imports only its pinned modules and only the lean bridge imports 
   assert.deepEqual(checkpointImports, ['./lane-core.mjs', 'node:child_process', 'node:crypto', 'node:fs', 'node:path'])
   const baseCi = readFileSync(join(dir, 'base-ci.mjs'), 'utf8')
   const baseCiImports = [...baseCi.matchAll(/from ['"]([^'"]+)['"]/g)].map((m) => m[1]).sort()
-  assert.deepEqual(baseCiImports, ['./checks.mjs', 'node:child_process', 'node:util'])
+  assert.deepEqual(baseCiImports, ['./checks.mjs', './lane-core.mjs', 'node:child_process', 'node:util'])
   const laneCore = readFileSync(join(dir, 'lane-core.mjs'), 'utf8')
   const laneCoreImports = [...laneCore.matchAll(/from ['"]([^'"]+)['"]/g)].map((m) => m[1])
   assert.ok(laneCoreImports.length > 0 && laneCoreImports.every((name) => name.startsWith('node:')))

@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os'
 
 import { seatCommandPath, seatCommandRootPrivate, shq, splitFrames } from './acp/wire.mjs'
 import { piSeatSpawnEnv } from './adapters/adapter-pi.mjs'
+import { sleepSync } from './lane-core.mjs'
 import { reclaimStore, PHASES, EVIDENCE_KINDS, LIVENESS } from './reclaim.mjs'
 
 export const ACP_PROTOCOL_VERSION = 1
@@ -69,7 +70,7 @@ export function acpClient({ launch, dir, cwd, role = 'builder', sinks = {}, onPe
   const kill = deps.kill || ((p, signal) => process.kill(p, signal))
   const spawnSyncFn = deps.spawnSync || cpSpawnSync
   const now = deps.now || (() => Date.now())
-  const sleep = deps.sleep || ((ms) => { const sab = new SharedArrayBuffer(4); Atomics.wait(new Int32Array(sab), 0, 0, ms) })
+  const sleep = deps.sleep || sleepSync
   const pid = deps.pid ?? process.pid
   const journal = deps.log || (() => {})
   const seatCommandRoot = deps.seatCommandRoot ?? tmpdir()

@@ -2,6 +2,7 @@ import { existsSync as fsExistsSync, readFileSync as fsReadFileSync, writeFileSy
 import { join } from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import { readJsonAt, JSON_STATES } from './json-leaf.mjs'
+import { sleepSync } from './lane-core.mjs'
 import { probeAlive, selfStartedAt } from './run-pid.mjs'
 
 export const PHASES = { RESERVED: 'reserved', SPAWNING: 'spawning', RUNNING: 'running' }
@@ -13,10 +14,6 @@ const LOCK_INTERVAL_MS = 50
 const LOCK_BACKOFF_CAP_MS = 1000
 
 const digest = (value) => createHash('sha256').update(String(value)).digest('hex')
-const defaultSleep = (ms) => {
-  const sab = new SharedArrayBuffer(4)
-  Atomics.wait(new Int32Array(sab), 0, 0, ms)
-}
 
 function markerLockName(key) {
   return digest(JSON.stringify(['marker', key])).slice(0, 32)
@@ -36,7 +33,7 @@ function normalDeps(deps) {
     alive: deps.alive ?? probeAlive,
     now: deps.now || (() => Date.now()),
     uuid: deps.uuid || randomUUID,
-    sleep: deps.sleep || defaultSleep,
+    sleep: deps.sleep || sleepSync,
     pid: deps.pid ?? process.pid,
   }
 }

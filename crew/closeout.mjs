@@ -17,11 +17,11 @@ import { captureCheckpoint, checkpointGitEnv, checkpointRef, readCheckpointRepo 
 import { publishedOpenFindings } from './finish.mjs'
 import { createLeanSource, journalState } from './lean-source.mjs'
 import { baseCiCheck, stateless, supersededReturn } from './lean-journal-order.mjs'
-import { GIT_STATUS_ARGS, HEX_OID, LANE, githubRepo as repoOf, isObject, parseJournalRows, within } from './lane-core.mjs'
+import { GIT_STATUS_ARGS, HEX_OID, LANE, githubRepo as repoOf, isObject, parseJournalRows, parseWorktrees, within } from './lane-core.mjs'
 import { reapLaneSeats } from './seat-reap.mjs'
 import { reapWorktreeProcesses } from './worktree-processes.mjs'
 import { parsePrUrl } from './record-pr.mjs'
-import { deadRun, parsePidRecord, probeAlive } from './run-pid.mjs'
+import { deadRun, openTail, parsePidRecord, probeAlive } from './run-pid.mjs'
 import { claimStopFile, recordDeadRun } from './run-died.mjs'
 
 class CloseoutRefusal extends Error {}
@@ -68,16 +68,6 @@ function branchAt(run, prefix, ref, env) {
     if (result.status === 1 && !oid) return null
   }
   refuse(`could not check branch ${ref.slice(11)} in ${prefix.at(-1)}`)
-}
-
-function registrations(text) {
-  if (!text.endsWith('\0\0')) refuse('git worktree list returned no complete registrations')
-  return text.slice(0, -2).split('\0\0').map((entry, index) => {
-    const [path, ...fields] = entry.split('\0')
-    if (!path.startsWith('worktree ') || !isAbsolute(path.slice(9))) refuse('git worktree list returned an invalid registration')
-    return { path: path.slice(9), main: index === 0, head: fields.find((field) => field.startsWith('branch '))?.slice(7),
-      locked: fields.some((field) => /^locked(?: |$)/.test(field)), prunable: fields.some((field) => /^prunable(?: |$)/.test(field)) }
-  })
 }
 
 function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), archiveRoot, stdout, run = defaultRun, renameSync: rename = renameSync, mkdirSync: mkdir = mkdirSync, appendFileSync: append = appendFileSync, alive = probeAlive, kill = process.kill, sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms), now = Date.now } = {}) {
@@ -132,7 +122,10 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
   const git = (prefix, args, mutation) => must(run, `git ${args.slice(0, 2).join(' ')}`, 'git', [...prefix, ...args], { env, ...mutation }, !mutation)
   const laneRef = `refs/heads/${lane}`
   const commonArgs = ['rev-parse', '--path-format=absolute', '--git-common-dir']
-  const listWorktrees = (repo) => registrations(git(repo, ['worktree', 'list', '--porcelain', '-z']))
+  const listWorktrees = (repo) => {
+    const text = git(repo, ['worktree', 'list', '--porcelain', '-z'])
+    try { return parseWorktrees(text) } catch (error) { refuse(`git worktree list ${error.message}`) }
+  }
 
   const orphanRepo = () => {
     if (!canonical(locator.commonDir)) return false
@@ -242,6 +235,8 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
     const viewText = must(run, 'gh pr view', 'gh', ['pr', 'view', pr.url, '--json', 'state,headRefOid'])
     try { view = JSON.parse(viewText) } catch { refuse('gh pr view returned unparseable output') }
     if (view?.state !== 'MERGED') refuse(`pull request #${pr.number} is not merged (${String(view?.state)})`)
+    if (statIfPresent(pending)) refuse(`lane ${lane} is not stopped: ${pending} remains`)
+    if (openTail(rows)) refuse(`lane ${lane} is not stopped: ${journal} has an open run and run.pid did not prove it dead`)
     const boundary = rows.findLastIndex((row) => row.event === 'finish-ready' || (row.event === 'verdict' && row.status === 'stopped'))
     claimQuiet(boundary < 0 ? rows.findLastIndex((row, index) => !stateless(rows, row, index) && !supersededReturn(rows, row, index)) : boundary)
   }
@@ -417,6 +412,7 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
     for (const { pid, cwd } of processes.cwdOnly) stdout(`process PID ${pid}: cwd only, left running: ${printable(cwd)}\n`)
     if (!processes.cwdsChecked) stdout('working directories not checked\n')
   }
+  const reaped = orphanSource ? { stopped: [], unproven: [] } : reapLaneSeats({ dir, alive, kill, spawnSync: run, sleep, now })
   if (force) {
     saveCheckpoint()
     const row = { event: 'closeout-checkpoint', lane, at: now(), checkpoint }
@@ -427,7 +423,6 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
   }
   if (removePath) git(repo, ['worktree', 'remove', ...(force ? ['--force'] : []), removePath], { timeout: 0 })
   if (branch === 'deleted') git(repo, ['branch', '-D', lane], {})
-  const reaped = orphanSource ? { stopped: [], unproven: [] } : reapLaneSeats({ dir, alive, kill, spawnSync: run, sleep, now })
   let checkpointOutcome = 'not checked'
   if (!orphanSource && commonDir) {
     const ref = checkpointRef(lane), at = [`--git-dir=${commonDir}`]

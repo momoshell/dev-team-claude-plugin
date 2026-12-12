@@ -214,7 +214,7 @@ test('closeout refuses a failed origin probe even when another checkout matches'
 })
 
 test('closeout retried after a failed move archives the lane, treating the absent worktree and branch as done', () => {
-  for (const outcome of ['deleted', 'none', 'not checked']) {
+  for (const outcome of ['deleted', 'none', 'not checked', 'lookup failed']) {
     const w = world()
     try {
       const head = tipOf(w), ref = checkpointRef(LANE)
@@ -229,6 +229,18 @@ test('closeout retried after a failed move archives the lane, treating the absen
       } })
       assert.equal(first.status, 1)
       assert.equal(beforeArchive, 1)
+      if (outcome === 'lookup failed') {
+        const run = runner('MERGED', head, [])
+        const failed = close(w, { head, run: (cmd, args, options) =>
+          cmd === 'git' && args.includes('show-ref') && args.includes('--exists') && args.at(-1) === ref
+            ? { status: 1, stdout: '', stderr: '' }
+            : run(cmd, args, options) })
+        assert.equal(failed.status, 1, failed.err)
+        assert.match(failed.err, /could not check checkpoint ref/)
+        assert.ok(existsSync(w.laneDir))
+        assert.ok(!failed.out.includes('checkpoint ref none'))
+        continue
+      }
       if (outcome === 'deleted') git(w.checkout, 'update-ref', ref, checkpoint)
       const retry = close(w, { head })
       assert.equal(retry.status, 0, retry.err)
@@ -453,16 +465,30 @@ test('a lane whose returned finish pass died is abandoned with crew finish and t
 
 test('closeout and discard hold the stop claim and refuse live owners', () => {
   const ci = [{ ...PR_ROW, awaitingCi: true }, { event: 'stage-start', stage: 'ci' }]
+  const terminal = [PR_ROW]
   for (const [file, live, rows] of [
-    ['run.pid', true, ci], ['run.pid', null, ci], ['run.pid', undefined, ci],
+    ['run.pid', true, terminal], ['run.pid', null, terminal], ['run.pid', undefined, terminal],
+    ['run.pid', () => { throw Error('probe failed') }, terminal],
     ['finish-3.claim', true, [...STOPPED, PR_ROW]], ['finish-3.reclaim', true, [...STOPPED, PR_ROW]],
   ]) {
     const w = world({ rows })
     try {
       writeFileSync(join(w.leaf, 'task', file), live === undefined ? 'invalid' : '123 1000\n')
-      const r = close(w, { alive: () => live, now: () => assert.fail('must not reap'), renameSync: assert.fail })
+      const r = close(w, { alive: typeof live === 'function' ? live : () => live, now: () => assert.fail('must not reap'), renameSync: assert.fail })
       assert.equal(r.status, 1, r.err)
       assert.match(r.err, /not stopped/)
+      assert.ok(r.calls.every(([cmd]) => cmd === 'gh'))
+      assertUnchanged(w)
+    } finally { w.done() }
+  }
+  for (const [rows, pending, diagnostic] of [[ci, true, /launch\.pending/], [ci, false, /journal\.jsonl.*run\.pid/], [terminal, true, /launch\.pending/]]) {
+    const w = world({ rows })
+    try {
+      if (pending) writeFileSync(join(w.leaf, 'task', 'launch.pending'), '')
+      const r = close(w)
+      assert.equal(r.status, 1, r.err)
+      assert.match(r.err, /not stopped/)
+      assert.match(r.err, diagnostic)
       assert.ok(r.calls.every(([cmd]) => cmd === 'gh'))
       assertUnchanged(w)
     } finally { w.done() }
@@ -617,11 +643,20 @@ test('discard of a dead run stops a proven live seat process group recorded unde
   try {
     writeFileSync(join(w.leaf, 'task', 'run.pid'), '123\n')
     pgid = seat(w)
-    const r = close(w, { argv: [LANE, '--discard'], alive: () => false })
+    const tracked = join(w.worktree, 'tracked.txt')
+    writeFileSync(tracked, 'before shutdown\n')
+    const r = close(w, { argv: [LANE, '--discard'], alive: () => false, kill: (pid, signal) => {
+      if (pid === -pgid && signal === 'SIGTERM' && existsSync(w.worktree)) writeFileSync(tracked, 'during shutdown\n')
+      return process.kill(pid, signal)
+    } })
     assert.equal(r.status, 0, r.err)
     assert.throws(() => process.kill(-pgid, 0), { code: 'ESRCH' })
     assert.match(r.out, new RegExp(`stopped.*planner.*${pgid}`))
-    assert.ok(existsSync(join(w.archiveRoot, `dt-${LANE}`, LANE)))
+    const archived = join(w.archiveRoot, `dt-${LANE}`, LANE)
+    assert.ok(existsSync(archived))
+    const row = readFileSync(join(archived, 'task', 'journal.jsonl'), 'utf8').trimEnd().split('\n').map(JSON.parse).at(-1)
+    assert.equal(row.event, 'closeout-checkpoint')
+    assert.equal(git(w.checkout, 'show', `${row.checkpoint}:tracked.txt`), 'during shutdown\n')
   } finally { if (pgid) try { process.kill(-pgid, 'SIGKILL') } catch {} ; w.done() }
 })
 
@@ -750,7 +785,7 @@ test('discard refuses a lane whose recorded pid is still alive, with nothing cha
 })
 
 test('dirty discard prints a recoverable checkpoint before removing the worktree', () => {
-  for (const version of ['no ref', 'same', 'changed', 'late edit', 'late failure', 'journal failure', 'add timeout']) {
+  for (const version of ['no ref', 'same', 'changed', 'late edit', 'late failure', 'journal failure', 'add timeout', 'journal changed']) {
     const w = world({ rows: STOPPED })
     try {
       writeFileSync(join(w.worktree, 'tracked.txt'), 'on disk\n')
@@ -770,6 +805,7 @@ test('dirty discard prints a recoverable checkpoint before removing the worktree
       writeFileSync(join(w.worktree, 'dirty.txt'), content)
       const ref = checkpointRef(LANE), calls = [], run = runner('MERGED', head, calls)
       const journal = join(w.leaf, 'task', 'journal.jsonl')
+      const newer = w.journalText + jsonl([{ event: 'run-start', lane: LANE }])
       if (version === 'no ref') writeFileSync(journal, w.journalText.trimEnd())
       let output = '', printed, wrote = false
       if (version === 'add timeout') {
@@ -795,10 +831,11 @@ test('dirty discard prints a recoverable checkpoint before removing the worktree
           wrote = true
           if (version === 'late edit') writeFileSync(join(w.worktree, 'dirty.txt'), 'during reap\n')
           if (version === 'late failure') writeFileSync(join(sub, 'unsaved'), 'gitlink contents\n')
+          if (version === 'journal changed') writeFileSync(journal, newer)
         }
         return 1000
       }, ...(version === 'journal failure' ? { appendFileSync: () => { throw new Error('disk') } } : {}), run: (cmd, args, options) => {
-        if (cmd === 'git' && args.includes('remove') && args.includes('--force')) {
+        if (version !== 'journal changed' && cmd === 'git' && args.includes('remove') && args.includes('--force')) {
           const shas = [...output.matchAll(/^checkpoint ([a-f0-9]+):/gm)].map((match) => match[1])
           assert.equal(shas.length, version === 'late edit' ? 2 : 1)
           printed = shas.at(-1)
@@ -808,6 +845,13 @@ test('dirty discard prints a recoverable checkpoint before removing the worktree
         }
         return run(cmd, args, options)
       } })
+      if (version === 'journal changed') {
+        assert.equal(r.status, 1, r.err)
+        assert.match(r.err, /task journal changed/)
+        assert.ok(!calls.some((args) => args.includes('remove') && args.includes('--force')))
+        assertUnchanged(w, newer)
+        continue
+      }
       if (version.endsWith('failure')) {
         assert.equal(r.status, 1)
         assert.match(r.err, version === 'late failure' ? /cannot checkpoint dirty worktree: checkpoint cannot save files/ : /cannot record closeout checkpoint: disk/)

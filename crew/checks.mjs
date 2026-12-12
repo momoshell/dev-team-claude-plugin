@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { GIT_STATUS_ARGS, HEX_OID, describeError, githubRepo } from './lane-core.mjs'
+import { GIT_STATUS_ARGS, HEX_OID, describeError, githubRepo, validOid, worktreeRegistered } from './lane-core.mjs'
 import { sampledBudget } from './host-sleep.mjs'
 import { acquireSuiteLock } from './suite-lock.mjs'
 
@@ -440,7 +440,7 @@ export async function commitChanges(spec = {}, deps = {}) {
 export async function predictConflict(spec = {}, deps = {}) {
   const { cwd, base, tree } = spec ?? {}
   const missed = (step, reason, onto = null) => ({ onto, result: 'unmeasured', step, reason })
-  if (typeof cwd !== 'string' || !cwd || typeof tree !== 'string' || !HEX_OID.test(tree)) return missed('input', 'invalid-input')
+  if (typeof cwd !== 'string' || !cwd || !validOid(tree)) return missed('input', 'invalid-input')
   const git = (args) => runCommand({ cwd, command: 'git', args, timeoutMs: DEFAULT_TIMEOUT_MS }, deps ?? {})
   const bad = await refProblem(git, base)
   if (bad) return missed('check-ref-format', bad.reason)
@@ -615,7 +615,7 @@ export async function rebaseBranch(spec = {}, deps = {}) {
             try { rmSync(temp, { recursive: true, force: true }) } catch {}
             await git(['worktree', 'prune'])
             const worktrees = await git(['worktree', 'list', '--porcelain', '-z'])
-            if (existsSync(temp) || worktrees.status !== 'green' || worktrees.stdout.split('\0').includes(`worktree ${tree}`)) failure = unmeasured('cleanup-unproven', { cause: failure?.reason ?? null, detail: 'scratch worktree removal could not be proven' })
+            if (existsSync(temp) || worktrees.status !== 'green' || worktreeRegistered(worktrees.stdout, tree) !== false) failure = unmeasured('cleanup-unproven', { cause: failure?.reason ?? null, detail: 'scratch worktree removal could not be proven' })
           }
         }
         if (!failure) {
@@ -730,7 +730,7 @@ async function confirmBranchPush(git, { remote, branch, head, parent, pinned }) 
 
 // Repair only the published branch, with exactly one checked successor commit.
 export async function pushCiRepair({ cwd, branch, head, parent, tree }, deps = {}) {
-  if (![head, parent, tree].every((oid) => typeof oid === 'string' && HEX_OID.test(oid)) || head === parent) return unmeasured('invalid-input')
+  if (![head, parent, tree].every(validOid) || head === parent) return unmeasured('invalid-input')
   const git = (args) => runCommand({ cwd, command: 'git', args, timeoutMs: DEFAULT_TIMEOUT_MS }, deps)
   const bad = await refProblem(git, branch)
   if (bad) return bad
@@ -751,7 +751,6 @@ async function confirmPrBody(gh, target, body) {
   return readJson(viewed)?.body === body ? { status: 'green', reason: null } : unmeasured('pr-unmeasured')
 }
 
-const validOid = (value) => typeof value === 'string' && HEX_OID.test(value)
 const prTarget = (pr, repo) => [String(pr.number), '--repo', `github.com/${repo.join('/')}`]
 
 // Only hand admission may pin a head from the checkout. Detached runs and pushes must supply the lease.
@@ -994,7 +993,7 @@ export function ciActions({ cwd, pr }, deps) {
 
 export async function waitForRequiredChecks({ cwd, pr, head, parent, ciGraceMs, timeoutMs = CI_TIMEOUT_DEFAULT_MS, reruns = [] }, deps = {}) {
   const repo = ciRepo(pr)
-  if (typeof cwd !== 'string' || cwd === '' || !repo || typeof head !== 'string' || !HEX_OID.test(head)
+  if (typeof cwd !== 'string' || cwd === '' || !repo || !validOid(head)
     || !Number.isFinite(ciGraceMs) || ciGraceMs < 0 || ciGraceMs > CI_NO_CHECKS_MS || !validTimeout(timeoutMs)) return unmeasured('invalid-input')
   const budget = sampledBudget(timeoutMs, deps)
   let checks = null, reported = false, lastReadError = null

@@ -5,7 +5,7 @@ import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, extname, join, matchesGlob, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { CI_TIMEOUT_DEFAULT_MS, literalRelative, runSuite, validFastChecks, validReviewPartLines, validSuiteSlots, validTimeout } from './checks.mjs'
-import { entryCommand, junitEvents, PROOF_TIMEOUT_DEFAULT_MS, testState, validProofEntry, validWorktreeSetup, WORKTREE_SETUP_TIMEOUT_MS } from './proof.mjs'
+import { entryCommand, junitEvents, PROOF_ENTRY_KEYS, PROOF_TIMEOUT_DEFAULT_MS, testState, validProofEntry, validWorktreeSetup, WORKTREE_SETUP_TIMEOUT_MS } from './proof.mjs'
 
 export const SUITE_TIMEOUT_DEFAULT_MS = 1800000
 export { WORKTREE_SETUP_TIMEOUT_MS }
@@ -115,6 +115,12 @@ export async function checkOnboarding({ checkout, draft, timeoutMs = 120_000 }) 
     if (!Array.isArray(p?.proof) || !p.proof.every((e) => e && typeof e === 'object' && !Array.isArray(e))) throw new Error('invalid suite or proof')
     const probes = p.proof.map((e) => e.calibrate)
     project = { ...p, proof: p.proof.map(({ calibrate, ...entry }) => entry) }
+    const extra = Object.keys(project).find((key) => !PROJECT_KEYS.includes(key))
+    if (extra !== undefined) throw new Error(`unknown key ${JSON.stringify(extra).slice(1, -1)}`)
+    for (const [i, entry] of project.proof.entries()) {
+      const extra = Object.keys(entry).find((key) => !PROOF_ENTRY_KEYS.includes(key))
+      if (extra !== undefined) throw new Error(`unknown key proof[${i}].${JSON.stringify(extra).slice(1, -1)}`)
+    }
     if (!validProject(project)) throw new Error('invalid suite or proof')
     const defect = planningPolicyDefect(project)
     if (defect) throw new Error(`${draft}: ${defect}`)

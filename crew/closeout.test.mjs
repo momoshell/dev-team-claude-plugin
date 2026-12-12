@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { spawn, spawnSync } from 'node:child_process'
+import childProcess, { spawn, spawnSync } from 'node:child_process'
+import { syncBuiltinESMExports } from 'node:module'
 import { once } from 'node:events'
 import { setTimeout as delay } from 'node:timers/promises'
 import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
@@ -749,7 +750,7 @@ test('discard refuses a lane whose recorded pid is still alive, with nothing cha
 })
 
 test('dirty discard prints a recoverable checkpoint before removing the worktree', () => {
-  for (const version of ['no ref', 'same', 'changed', 'late edit', 'late failure', 'journal failure']) {
+  for (const version of ['no ref', 'same', 'changed', 'late edit', 'late failure', 'journal failure', 'add timeout']) {
     const w = world({ rows: STOPPED })
     try {
       writeFileSync(join(w.worktree, 'tracked.txt'), 'on disk\n')
@@ -771,6 +772,24 @@ test('dirty discard prints a recoverable checkpoint before removing the worktree
       const journal = join(w.leaf, 'task', 'journal.jsonl')
       if (version === 'no ref') writeFileSync(journal, w.journalText.trimEnd())
       let output = '', printed, wrote = false
+      if (version === 'add timeout') {
+        const original = childProcess.spawnSync
+        let result
+        try {
+          childProcess.spawnSync = (file, args, options) => file === 'git' && args.includes('add') && options?.env?.GIT_INDEX_FILE
+            ? { error: { code: 'ETIMEDOUT' } } : original(file, args, options)
+          syncBuiltinESMExports()
+          result = close(w, { argv: [LANE, '--discard'], run })
+        } finally {
+          childProcess.spawnSync = original
+          syncBuiltinESMExports()
+        }
+        assert.equal(result.status, 1)
+        assert.match(result.err, /cannot checkpoint dirty worktree: git add failed \(ETIMEDOUT\)/)
+        assert.equal(readFileSync(join(w.worktree, 'dirty.txt'), 'utf8'), content)
+        assertUnchanged(w)
+        continue
+      }
       const r = close(w, { argv: [LANE, '--discard'], stdout: (text) => { output += text }, now: () => {
         if (output.startsWith('checkpoint ') && !wrote) {
           wrote = true

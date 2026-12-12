@@ -381,7 +381,10 @@ function journalStream(crewRoot, archiveRoot, watchPath = watch) {
           watchers.delete(index)
           watcher.close()
           process.stderr.write(`visualizer: journal watch error at ${JSON.stringify(path)}: ${error?.code ?? error?.message}\n`)
-          if (clients.size) watchRoot(configuredRoot, index)
+          if (clients.size) {
+            watchRoot(configuredRoot, index)
+            if (index === 0) { scanLive = true; changed() }
+          }
         })
         watchers.get(index)?.close()
         watchers.set(index, watcher)

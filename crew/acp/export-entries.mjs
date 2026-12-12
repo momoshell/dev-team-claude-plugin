@@ -401,6 +401,21 @@ function signatureFor(source, masked, start, end, kind, lineOf) {
   if (declarationBlockKind(masked, start, kind)) {
     const open = declarationBodyOpen(masked, start, declarationBlockKind(masked, start, kind))
     if (open >= 0 && open < end) signatureEnd = open + 1
+  } else if (kind === 'type') {
+    let angles = 0
+    for (let i = start; i < end; i++) {
+      const char = masked[i]
+      if ('([{'.includes(char)) {
+        const close = matchingDelimiter(masked, i)
+        if (close < 0 || close >= end) break
+        i = close
+      } else if (char === '<') angles++
+      else if (char === '>' && masked[i - 1] !== '=' && angles) angles--
+      else if (char === '=' && masked[i + 1] !== '>' && angles === 0) {
+        signatureEnd = i + 1
+        break
+      }
+    }
   }
   return {
     signatureSpan: spanFor(source, start, signatureEnd, lineOf),
@@ -408,10 +423,10 @@ function signatureFor(source, masked, start, end, kind, lineOf) {
   }
 }
 
-function addLocalDeclaration(locals, name, start, span) {
+function addLocalDeclaration(locals, name, kind, span) {
   if (!name) return
   const list = locals.get(name) || []
-  list.push({ start, span })
+  list.push({ kind, span })
   locals.set(name, list)
 }
 
@@ -474,7 +489,7 @@ function localDeclarationMap(source, masked, lineOf, unsupported) {
     if (end === null) continue
     const span = spanFor(source, start, end, lineOf)
     const names = variable(kind) ? variableBindings(masked, start, end, kind).bindings.map(({ name }) => name) : [match[3]]
-    for (const name of names) addLocalDeclaration(locals, name, start, span)
+    for (const name of names) addLocalDeclaration(locals, name, kind, span)
   }
   return locals
 }
@@ -499,14 +514,16 @@ function splitExportMembers(source, masked, start, end) {
 }
 
 function exportedSymbolEntries(source) {
-  const entries = []
+  const entries = [], aliases = [], values = new Set()
   const lineOf = lineIndex(source)
   const masked = maskLexical(source)
   const unsupported = new Set(UNSUPPORTED_EXPORT_FORMS)
   const locals = localDeclarationMap(source, masked, lineOf, unsupported)
   const add = (name, start, end, kind, bodySpan = null) => {
     const signature = signatureFor(source, masked, start, end, kind, lineOf)
-    entries.push({ name, line: lineOf(start), ...signature, bodySpan })
+    const row = { name, line: lineOf(start), ...signature, bodySpan }
+    if (kind === 'type') aliases.push(row)
+    else entries.push(row)
   }
 
   for (const match of masked.matchAll(EXPORTED_DECLARATION)) {
@@ -524,9 +541,14 @@ function exportedSymbolEntries(source) {
         const text = source.slice(sigStart, binding.end).trim()
         const signature = binding.first ? text : `${source.slice(start, keywordEnd)} ${text}`
         entries.push({ name: binding.name, line: lineOf(start), signatureSpan, signature, bodySpan })
+        values.add(binding.name)
       }
-    } else add(match[3], start, end, kind, bodySpan)
+    } else {
+      add(match[3], start, end, kind, bodySpan)
+      if (kind !== 'type') values.add(match[3])
+    }
   }
+  for (const alias of aliases) if (!values.has(alias.name)) entries.push(alias)
 
   for (const match of masked.matchAll(EXPORTED_DEFAULT)) {
     const start = match.index
@@ -554,7 +576,9 @@ function exportedSymbolEntries(source) {
       let bodySpan = null
       if (!scanned.from) {
         const matches = locals.get(local) || []
-        if (matches.length === 1) bodySpan = matches[0].span
+        const localValues = matches.filter(({ kind }) => kind !== 'type')
+        const candidates = localValues.length ? localValues : matches
+        if (candidates.length === 1) bodySpan = candidates[0].span
       }
       entries.push({ name, line: lineOf(start), signatureSpan, signature, bodySpan })
     }

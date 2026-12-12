@@ -815,7 +815,7 @@ export async function runLoop(spec, deps = {}) {
   // One role's turn: issue, await, read back, validate (an envelope attempt gets one repair turn that
   // costs no round). Returns { envelope } for a done envelope or { halt }.
   // Non-done returns route under ADR-055 §12; an exhausted bound goes to the lead, unless singleTurn or the lead's own bound stops it.
-  const seatTurn = async (role, feedback = [], { singleTurn = false, ciRepair = false, free = false, hold = false, reserveReview = null, deltaReview = null, recheckReview = null, reviewParts = null, reviewAssignment = null, counted = true, proofBase } = {}) => {
+  const seatTurn = async (role, feedback = [], { singleTurn = false, ciRepair = false, free = false, hold = false, reserveReview = null, deltaReview = null, recheckReview = null, reviewParts = null, reviewAssignment = null, counted = true, proofBase, conflictFollowUp = false } = {}) => {
     if (role === 'reviewer' && !reviewAssignment) enterPhase('review')
     if (planningEntry && ['planner', 'lead'].includes(role)) feedback = [...feedback, guidanceItem, planningHistory]
     const checkHead = role === 'builder' && context.getStore() === 'build'
@@ -899,7 +899,9 @@ export async function runLoop(spec, deps = {}) {
           }
           return { failure, parsed, raw, parseError, checked, turnError, turnReason, routed, providerKind, method, turnBefore, turnAfter }
         }
-        const observe = (a) => emit('envelope', { role, id, returnPath, parsed: a.parsed, dropped: a.checked.dropped ?? [], defects: a.checked.defects, error: a.failure?.error ?? null, turnError: a.turnError, ...(uncounted ? { counted: false } : {}), ...(reviewAssignment ? { reviewAssignment } : {}) })
+        const observe = (a) => emit('envelope', { role, id, returnPath, parsed: a.parsed, dropped: a.checked.dropped ?? [], defects: a.checked.defects, error: a.failure?.error ?? null, turnError: a.turnError, ...(uncounted ? { counted: false } : {}), ...(reviewAssignment ? { reviewAssignment } : {}),
+          ...(conflictFollowUp && !a.failure && a.checked.defects.length === 0 && a.checked.envelope?.id === id && a.checked.envelope.status === 'done' ? { conflictFollowUp: true } : {}),
+        })
         let latest = await attempt(request), rerun = false, repairs = 0, asked = request
         const firstBefore = latest.turnBefore
         for (;;) {
@@ -930,7 +932,7 @@ export async function runLoop(spec, deps = {}) {
         if (role === 'builder') {
           builderMark = { changed: progressed, refunded: false }
           const notes = checked.envelope.details.notes
-          if (!republish || notes?.trim()) builderNotes = !text(notes) ? undefined
+          if (republish ? notes?.trim() : !published) builderNotes = !text(notes) ? undefined
             : republish && builderNotes ? { text: `${builderNotes.text}\n\n${notes}`, file: 'task/journal.jsonl' } : { text: notes, file: `task/${returnFile}` }
         }
         if (hold && checked.envelope.status !== 'done') return { held: { reason: checked.envelope.status, envelope: checked.envelope } }
@@ -1233,10 +1235,14 @@ export async function runLoop(spec, deps = {}) {
           }
           given = retry = bounced.feedback
         }
-        next = await stage('conflict', () => seatTurn('builder', retry, { free: Boolean(continuation), hold: true }))
+        const cleanHeadFeedback = retry.map((item) => item?.id === 'rebase-resolved'
+          ? { ...item, summary: `${item.summary} Commit any follow-up work on the rebased HEAD before returning.` } : item)
+        next = await stage('conflict', () => seatTurn('builder', cleanHeadFeedback, { free: Boolean(continuation), hold: true, conflictFollowUp: true }))
         if (next.halt) return next
       }
-      return next === turn ? outcome : revalidate()
+      if (next === turn) return outcome
+      const checked = await revalidate()
+      return checked.halt || !next.envelope ? checked : { ...checked, followUp: next.envelope }
     }
     await stage('conflict-undo', () => callCheck('conflict-undo', d.run, { cwd, command: 'git', args: ['rebase', '--abort'] }, { command: true }))
     for (const args of [['reset', '--hard', before], ['clean', '-f', '-d']]) {
@@ -1492,6 +1498,24 @@ export async function runLoop(spec, deps = {}) {
       : [reviewed ? suiteLine.replace('- Suite:', `- Suite on pre-rebase commit ${reviewed}:`) : suiteLine, ...earlierSuiteReruns]
     const checkMeasurements = () => [...proofLines, ...suiteMeasurements(), ...(!isFinish && tier === 'mechanical' && namedTests.length ? ['- Review: none, mechanical lane, not reviewed.'] : [])]
     let builderSummary = republish?.builderSummary ?? ''
+    const adoptBuild = ({ id, summary, details }) => {
+      if (!fixedPlan && tier === 'mechanical') subject = details.subject
+      buildId = id
+      // An ordinary CI repair changes the evidence, not the published prose.
+      if (!published || republish) builderSummary = oneLine(details.summary) || oneLine(summary)
+      // Every return names its own tests; an earlier turn's names never stand in for this build.
+      namedTests = Array.isArray(details.tests) ? details.tests : []
+      lastProved.clear()
+      proofLines = [PROOF_UNMEASURED]
+      builderReport = { tests: namedTests, notes: details.notes ?? null }
+    }
+    const requireBuildTests = async () => {
+      if (namedTests.length || isFinish || !testsRequired) return null
+      const failure = { role: 'builder', failure: 'proof-no-tests' }
+      if (repeatsFailure(failure)) return { halt: await stop('no-progress', failure) }
+      feedback = [{ id: 'proof-no-tests', severity: 'must-fix', summary: 'Name at least one test in details.tests ({file, title}); the loop proves each red on the old source and green on the build, or green with base-package-absent or base-test-absent.' }, ...feedback.filter((item) => item?.id !== 'proof-no-tests' && item?.id !== 'proof-unproven')]
+      return {}
+    }
     const finishReviews = []
     let firstCheck = !republish
     let repairing = false, recheck = false, rechecks = 0, uncountedReview = false, retryAfterPrediction = false
@@ -1625,23 +1649,14 @@ export async function runLoop(spec, deps = {}) {
           if (repairing || !feedback.some((item) => item?.id === WORKTREE_SYMLINK)) uncountedReview = isFinish && repairing
           repairing = false
           if (built.halt) return built.halt
-          if (!fixedPlan && tier === 'mechanical') subject = built.envelope.details.subject
-          buildId = built.envelope.id
-          builderSummary = oneLine(built.envelope.details.summary) || oneLine(built.envelope.summary)
-          // Every return names its own tests; an earlier turn's names never stand in for this build.
-          namedTests = Array.isArray(built.envelope.details.tests) ? built.envelope.details.tests : []
-          lastProved.clear()
-          builderReport = { tests: namedTests, notes: built.envelope.details.notes ?? null }
+          adoptBuild(built.envelope)
           const worktree = await checkBuildPaths('build-paths', feedback)
           if (worktree.halt) return worktree.halt
           feedback = worktree.feedback
           if (!worktree.status) continue
-          if (!namedTests.length && !isFinish && testsRequired) {
-            const failure = { role: 'builder', failure: 'proof-no-tests' }
-            if (repeatsFailure(failure)) return stop('no-progress', failure)
-            feedback = [{ id: 'proof-no-tests', severity: 'must-fix', summary: 'Name at least one test in details.tests ({file, title}); the loop proves each red on the old source and green on the build, or green with base-package-absent or base-test-absent.' }, ...feedback.filter((item) => item?.id !== 'proof-no-tests' && item?.id !== 'proof-unproven')]
-            continue
-          }
+          const missing = await requireBuildTests()
+          if (missing?.halt) return missing.halt
+          if (missing) continue
           if (firstCheck) {
             firstCheck = false
             const fetched = await fetchOrigin()
@@ -1655,7 +1670,6 @@ export async function runLoop(spec, deps = {}) {
               if (moved.halt) return moved.halt
               const cleanup = await discardBaseProof()
               if (cleanup) return stop(cleanup.reason, cleanup)
-              if (namedTests.length && !moved.rebased.feedback) await startBaseProof(moved.rebased.onto, namedTests)
               await emit('pre-check-base-move', { from: currentBase, onto: moved.rebased.onto, review: !isFinish && tier === 'mechanical' ? 'none' : 'full', counted: isFinish || tier !== 'mechanical' })
               await recordBaseCi(moved.rebased.onto)
               buildBase = currentBase = moved.rebased.onto
@@ -1667,6 +1681,13 @@ export async function runLoop(spec, deps = {}) {
                 feedback = moved.rebased.feedback
                 continue buildRound
               }
+              if (moved.rebased.followUp) {
+                adoptBuild(moved.rebased.followUp)
+                const missing = await requireBuildTests()
+                if (missing?.halt) return missing.halt
+                if (missing) continue buildRound
+              }
+              if (namedTests.length) await startBaseProof(moved.rebased.onto, namedTests)
             }
           }
         } else if (recheck && !predictionRetry) uncountedReview = isFinish
@@ -1768,7 +1789,6 @@ export async function runLoop(spec, deps = {}) {
             if (oid !== checkedTree) return stop('dirty-worktree', tree)
             const moved = await moveBuild(status, pendingReviewFeedback(), true, prediction.onto)
             if (moved.halt) return moved.halt
-            if (namedTests.length && !moved.rebased.feedback) await startBaseProof(moved.rebased.onto, namedTests)
             await recordBaseCi(moved.rebased.onto)
             buildBase = currentBase = moved.rebased.onto
             candidate = reviewedTree = reserveBase = recheckSkip = reviewScope = null
@@ -1779,6 +1799,13 @@ export async function runLoop(spec, deps = {}) {
             lastProved.clear()
             if (moved.rebased.feedback) feedback = moved.rebased.feedback
             else {
+              if (moved.rebased.followUp) {
+                adoptBuild(moved.rebased.followUp)
+                const missing = await requireBuildTests()
+                if (missing?.halt) return missing.halt
+                if (missing) continue buildRound
+              }
+              if (namedTests.length) await startBaseProof(moved.rebased.onto, namedTests)
               recheck = rebaseOnly
               retryAfterPrediction = true
             }
@@ -1992,6 +2019,13 @@ export async function runLoop(spec, deps = {}) {
       break
     }
     await recordBaseCi(rebased.onto)
+    if (rebased.followUp) {
+      adoptBuild(rebased.followUp)
+      for (const role of Object.keys(latestReviews)) delete latestReviews[role]
+      const missing = await requireBuildTests()
+      if (missing?.halt) return missing.halt
+      if (missing) rebased.feedback = feedback
+    }
     if (rebased.feedback) {
       if (!HEX_OID.test(rebased.onto) || !HEX_OID.test(rebased.head)) return stop('runner-threw', rebased)
       // Keep the resolution staged, then check the next build instead of publishing the rechecked head.
@@ -2006,7 +2040,7 @@ export async function runLoop(spec, deps = {}) {
     }
     if (originalPublication && rebased.head === committed.head) return stop('push-unmeasured', { detail: 'rebase did not produce a replacement head' })
 
-    if (rebased.head !== committed.head || republish && rebased.onto !== currentBase) {
+    if (rebased.followUp || rebased.head !== committed.head || republish && rebased.onto !== currentBase) {
       if (typeof rebased.onto !== 'string' || !HEX_OID.test(rebased.onto)) return stop('runner-threw', rebased)
       if (rebased.head === rebased.onto) return stop('nothing-to-commit', { head: rebased.head, onto: rebased.onto, committed: committed.head })
       // In a standard reproof the parent ref is resolved again at consumption; onto is the expected parent.

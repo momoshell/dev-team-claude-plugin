@@ -65,7 +65,8 @@ test('checkOnboarding records a valid builderChecks list in project.json and ref
     const config = { suite: 'npm test', proof: [], ...field }
     const file = 'probe/calibrate.mjs'
     writeFileSync(draft, JSON.stringify({ ...config, proof: config.proof.map((entry) => ({ ...entry, calibrate: { file, text: probeText, pass: 'passes', fail: 'fails' } })) }))
-    assert.equal((await checkOnboarding({ checkout: repo, draft })).status, status, JSON.stringify(field))
+    const { status: actual, rows } = await checkOnboarding({ checkout: repo, draft })
+    assert.equal(actual, status, JSON.stringify(field))
     assert.equal(existsSync(target), status === 'green')
     if (status === 'green') {
       const project = JSON.parse(readFileSync(target, 'utf8'))
@@ -74,6 +75,8 @@ test('checkOnboarding records a valid builderChecks list in project.json and ref
       assert.equal(Object.hasOwn(project, 'builderChecks'), Object.hasOwn(field, 'builderChecks'))
       assert.deepEqual(project.builderChecks, field.builderChecks)
     } else if (unknown.includes(field)) {
+      const key = config.proof.length ? 'proof[0].newTestfile' : Object.keys(field)[0]
+      assert.equal(rows[0].reason, `unknown key ${key}`)
       const record = JSON.stringify({ ...config, onboarded: { hash: projectHash(config) } })
       assert.throws(() => requireOnboarded(repo, () => record), { reason: 'onboarding-stale' })
       if (config.proof.length) {

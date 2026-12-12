@@ -39,6 +39,8 @@ export function checkpointGitEnv() {
   return env
 }
 
+class CheckpointGitError extends Error {}
+
 function withPrivateIndex({ lane, cwd, taskDir }, work, reuseFrom = null) {
   let temp
   try {
@@ -54,7 +56,7 @@ function withPrivateIndex({ lane, cwd, taskDir }, work, reuseFrom = null) {
       })
       if (!result.error && missingStatus !== undefined && result.status === missingStatus) return null
       if (result.error || result.status !== 0) {
-        const error = new Error(`git ${args[0]} failed (${result.error?.code ?? result.signal ?? result.status})`)
+        const error = new CheckpointGitError(`git ${args[0]} failed (${result.error?.code ?? result.signal ?? result.status})`)
         if (result.error?.code) error.code = result.error.code
         throw error
       }
@@ -130,6 +132,6 @@ export function captureCheckpoint(input) {
       return { checkpoint }
     }, reuseFrom)
   } catch (error) {
-    return { checkpoint: null, checkpointReason: error.code ?? error.message }
+    return { checkpoint: null, checkpointReason: error instanceof CheckpointGitError ? error.message : error.code ?? error.message }
   }
 }

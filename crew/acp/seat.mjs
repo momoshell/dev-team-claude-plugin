@@ -47,13 +47,11 @@ function resolveSkill(skill, cwd) {
   return file
 }
 
-// The pi arms that read the lane's own context: its run anchor and the planner's return. Each names the
-// planner details it cannot do without.
+// Arms that read the lane's own context. Each names the planner details it needs.
 const CONTEXT_ARMS = Object.freeze({
   advisor: ['files_in_scope'],
   skeletonread: ['files_in_scope', 'plan_path'],
 })
-const CONTEXT_EXTENSIONS = Object.freeze(['skeletonread'])
 
 const nonempty = (value) => typeof value === 'string' && value !== ''
 
@@ -61,6 +59,7 @@ const nonempty = (value) => typeof value === 'string' && value !== ''
 function seatGrants(definition, { role, isPi, skills, env, deps }) {
   const extensions = definition.extensions ?? []
   if (!Array.isArray(extensions) || !extensions.every(nonempty)) throw new Error('extensions must be a list of extension names')
+  if (isPi && extensions.includes('skeletonread')) throw refuse('grant-unsupported', `skeletonread grant is unsupported for pi seat ${role}`)
   const advisor = definition.advisor !== undefined && definition.advisor !== null
   if ((isPi || definition.agent === 'muse') && advisor && !ADVISED_ROLES.has(role)) throw refuse('grant-unsupported', `advisor grant is unsupported for seat ${role}`)
   const readgate = definition.agent === 'muse' && extensions.includes('readgate')
@@ -295,7 +294,7 @@ export async function runAcpSeat({ definition, cwd, taskDir, prompt, sessionFile
   // fff replaces native search; pi reads Glob and Grep as find and grep.
   if (grants.mcp_servers.some((server) => server.name === 'fff')) deny = [deny, 'Glob,Grep'].filter(Boolean).join(',')
   const contextArms = !(isPi || isMuse) ? [] : [
-    ...(definition.extensions ?? []).filter((name) => CONTEXT_EXTENSIONS.includes(name)),
+    ...(grants.skeletonread ? ['skeletonread'] : []),
     ...(grants.advisor ? ['advisor'] : []),
   ]
 

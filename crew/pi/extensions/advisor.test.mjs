@@ -499,15 +499,13 @@ test('every delta source is redacted before it is stored, sent or frozen', async
       const rows = journal.rows.filter((row) => row.advisor_consult).map((row) => row.advisor_consult)
       if (dirtyRows === null) dirtyRows = rows
       if (source.anchor) {
-        const stored = a.exportState().delta.find((entry) => entry.text.startsWith(`${source.anchor}: `))
+        const sent = JSON.parse(body).delta.find((entry) => entry.text.startsWith(`${source.anchor}: `))
         const anchored = `${source.anchor}: <redacted:${source.kind}>`
-        assert.ok(stored?.text.startsWith(anchored), `stored ${anchored}`)
-        assert.ok(!stored.text.includes(keyFragment))
-        assert.ok(body.includes(anchored), `sent ${anchored}`)
-        if (source.clean) assert.ok(stored.text.includes(source.clean))
-        assert.deepEqual(stored.redactions, { [source.kind]: 1 })
+        assert.ok(sent?.text.startsWith(anchored), `sent ${anchored}`)
+        assert.ok(!sent.text.includes(keyFragment))
+        if (source.clean) assert.ok(sent.text.includes(source.clean))
         assert.ok(rows.length)
-        for (const row of rows) assert.deepEqual(row.redacted, stored.redactions)
+        for (const row of rows) assert.deepEqual(row.redacted, { [source.kind]: 1 })
       }
     } finally {
       rmSync(f.root, { recursive: true, force: true })
@@ -555,15 +553,13 @@ test('every delta source is redacted before it is stored, sent or frozen', async
         changed = true
         s.a.onToolResult(result('g', 'bash', input, 'ok'), {})
         await s.a.settled()
-        const stored = s.a.exportState().delta
-        assert.equal(stored.length, anchors.length)
-        for (const [i, anchor] of anchors.entries()) {
-          assert.ok(stored[i].text.includes(`${anchor}<redacted:private-key>`), anchor)
-          assert.ok(!stored[i].text.includes(keyFragment))
-          assert.deepEqual(stored[i].redactions, { 'private-key': 1 })
-        }
       }
       assert.deepEqual(s.payloads.map((payload) => payload.trigger), [trigger])
+      if (trigger === 'diff-growth') {
+        const { delta } = s.payloads[0]
+        assert.equal(delta.length, anchors.length)
+        for (const [i, anchor] of anchors.entries()) assert.ok(delta[i].text.includes(`${anchor}<redacted:private-key>`), anchor)
+      }
       const sent = deltaOf(s.payloads[0])
       assert.ok(!sent.includes(keyFragment))
       for (const anchor of anchors) assert.ok(sent.includes(`${anchor}<redacted:private-key>`), anchor)
@@ -597,7 +593,7 @@ test('RV1-3 journals stale child consult usage before suppressing stale notes', 
   const f = fixture(); const journal = sink(); let finish
   const spawn = () => {
     const child = new EventEmitter(); child.stdout = new PassThrough(); child.stderr = new PassThrough()
-    child.stdin = { end() { finish = () => { child.stdout.write(JSON.stringify({ type: 'message_end', message: { role: 'assistant', content: JSON.stringify({ class: 'edge-path', severity: 'low', claim: 'stale finding', evidence: ['lib/widget.mjs:2'] }), usage: { input: 4, output: 2 } } }) + '\n'); child.emit('close', 0) } } }
+    child.stdin = { end() { finish = () => { child.stdout.write(JSON.stringify({ type: 'message_end', message: { role: 'assistant', content: JSON.stringify({ class: 'edge-path', severity: 'low', claim: 'stale finding', evidence: ['lib/widget.mjs:2'] }), usage: { input: 4, output: 2, cacheRead: 0, cacheWrite: 0 } } }) + '\n'); child.emit('close', 0) } } }
     child.kill = () => true; return child
   }
   const a = advisor.createAdvisor({ env: env({ CREW_TASK_DIR: f.taskDir, CREW_ADVISOR_MODEL: 'provider/model' }), deps: {
@@ -615,7 +611,7 @@ test('RV1-3 journals stale child consult usage before suppressing stale notes', 
   const consults = journal.rows.filter((row) => row.advisor_consult).map((row) => row.advisor_consult)
   assert.equal(consults.length, 1)
   assert.deepEqual(consults[0].usage, { billed_input_tokens: 4, billed_output_tokens: 2, billed_cache_write_tokens: 0, billed_cache_read_tokens: 0 })
-  assert.equal(a.notes().some((note) => note.claim === 'stale finding'), false)
+  assert.equal(journal.rows.some((row) => row.advisor_note?.claim === 'stale finding'), false)
   rmSync(f.root, { recursive: true, force: true })
 })
 
@@ -677,8 +673,7 @@ function childConsult({ childSpawn, extraDeps = {} }) {
 }
 
 // The whole false-clean class (Sol, #1547 hand-finish passes 4-5): spend is measured ONLY IF
-// every own-spend frame carries a complete usage. One test per variant; each names the guard
-// in ownSpendIncomplete whose removal turns it red.
+// every own-spend frame carries a complete usage.
 const SPEND_JUDGMENT = { class: 'edge-path', severity: 'medium', claim: 'child found a grounded edge path', evidence: ['outside.mjs:1'] }
 const ownFrame = (usage) => ({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: JSON.stringify(SPEND_JUDGMENT) }], ...(usage === undefined ? {} : { usage }) } })
 const COMPLETE_USAGE = { input: 5, output: 3, cacheRead: 0, cacheWrite: 0 }
@@ -1004,61 +999,6 @@ test('a lean lane gives the advisor its scope from the lane planner return writt
 })
 
 
-// Shared fixture for consult and advisor state tests.
-async function deferredDrive({ replyClaim = 'the deferred consult found the edge' } = {}) {
-  const root = scratchDir('advisor-defer-')
-  const taskDir = join(root, 'task'), tree = join(root, 'tree'), rows = [], sends = [], requests = []
-  mkdirSync(taskDir); mkdirSync(join(root, 'returns')); mkdirSync(join(tree, 'lib'), { recursive: true })
-  writeFileSync(join(tree, 'lib/widget.mjs'), 'const widget = null\n')
-  writeFileSync(join(taskDir, advisor.ADVISOR_MANIFEST_FILE), JSON.stringify({
-    schema_version: 1, run_started_at: 1, tripwires: [],
-    cell: { provider: 'local', id: 'advisor', agent: 'pi', effort: 'medium', model: 'local/advisor' },
-  }))
-  writeFileSync(join(taskDir, 'plan.md'), '# plan\n'); writeFileSync(join(taskDir, 'planner-1.json'), JSON.stringify({ role: 'planner', id: 'lane.planner.1', status: 'done', summary: 'fixture', details: { subject: 'fix(crew): advisor fixture', plan_path: 'plan.md', tests: [], files_in_scope: ['lib/'], validation_lane: 'npm test' } }))
-  let spawned = 0
-  const base = {
-    taskDir, cwd: tree, fileMtime: () => 2, readFile: p => readFileSync(p, 'utf8'), diffSize: () => null,
-    resolveBinary: () => ({ command: '/fake/pi', args: [] }),
-    appendFile: (_p, text) => rows.push(...String(text).trim().split('\n').map(JSON.parse)),
-    send: (message, options) => sends.push({ message, options }),
-    spawn: () => {
-      spawned += 1
-      const child = new EventEmitter()
-      child.stdout = new PassThrough(); child.stderr = new PassThrough(); child.kill = () => true
-      child.stdin = { end() { setImmediate(() => {
-        child.stdout.write(JSON.stringify({ type: 'message_end', message: { role: 'assistant', content: JSON.stringify({ class: 'edge-path', severity: 'medium', claim: replyClaim, evidence: ['lib/widget.mjs:1'] }), usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 } } }) + '\n')
-        child.emit('close', 0)
-      }) } }
-      return child
-    },
-  }
-  const envOf = { CREW_ADVISOR: '1', CREW_ROLE: 'builder', CREW_TASK_DIR: taskDir }
-  const drive = (seat) => {
-    seat.onToolResult({ toolCallId: 'read', toolName: 'read', input: { path: join(tree, 'lib/widget.mjs') }, content: [{ type: 'text', text: 'const widget = null' }] }, {})
-    const input = { path: join(tree, 'outside.mjs'), content: 'const outside = null\n' }
-    seat.onToolCall({ toolCallId: 'w', toolName: 'write', input }, {})
-    seat.onToolResult({ toolCallId: 'w', toolName: 'write', input, content: [{ type: 'text', text: 'ok' }] }, {})
-  }
-  return { root, rows, sends, requests, base, envOf, drive, spawned: () => spawned }
-}
-
-test('advisor state carries the delta, queued triggers and consult count between processes', async () => {
-  const h = await deferredDrive()
-  try {
-    const seat = advisor.createAdvisor({ env: h.envOf, deps: h.base })
-    seat.onToolResult({ toolCallId: 'read', toolName: 'read', input: { path: join(h.base.cwd, 'lib/widget.mjs') }, content: [{ type: 'text', text: 'const widget = null' }] }, {})
-    seat.onToolCall({ toolCallId: 'w', toolName: 'write', input: { path: join(h.base.cwd, 'outside.mjs'), content: 'x\n' } }, {})
-    const state = JSON.parse(JSON.stringify(seat.exportState()))
-    assert.ok(state.delta.length > 0)
-    assert.deepEqual(state.pending.map(([id]) => id), ['w'])
-    const fresh = advisor.createAdvisor({ env: h.envOf, deps: h.base })
-    fresh.importState(state)
-    assert.deepEqual(fresh.exportState(), state)
-    assert.throws(() => fresh.importState({ ...state, delta: [{ text: 1 }] }))
-    assert.throws(() => fresh.importState({ ...state, pending: [['w', [{ trigger: 'nope', call_ordinal: 1 }]]] }))
-  } finally { rmSync(h.root, { recursive: true, force: true }) }
-})
-
 // ---- diff-growth and pre-return triggers -------------------------------------------------------------------------
 function triggerSeat({ severity = 'high', claim = 'must-fix: the empty path is unhandled', evidence = ['lib/widget.mjs:1'], hang = false, extraDeps = {}, manifest = null } = {}) {
   const f = fixture(); const journal = sink(); const diff = { lines: 0, entries: [] }; let spawned = 0; const payloads = []; const prompts = []
@@ -1126,7 +1066,6 @@ test('only one maybe-return per turn is consulted on, so the sure return still g
     const maybes = Array.from({ length: advisor.TIER1_MAX_CONSULTS }, (_, i) => s.a.onToolCall(call(`m${i}`, 'bash', { command: "printf '(no)' > lib/builder-1.json" }), {}))
     await Promise.all(maybes)
     assert.equal(s.spawned(), 1, 'one maybe consult per turn, even when the calls run in parallel')
-    assert.equal(s.a.exportState().pre_return_maybe_spent, true)
     await s.a.onToolCall(call('r', 'write', { path: s.ret, content: '{}' }), {})
     assert.equal(s.spawned(), 2, 'the sure return is still consulted')
   } finally { rmSync(s.f.root, { recursive: true, force: true }) }
@@ -1138,7 +1077,6 @@ test('a maybe-return whose consult never ran gives the maybe slot back', async (
   try {
     await s.a.onToolCall(call('m0', 'bash', { command: "printf '(no)' > lib/builder-1.json" }), {})
     assert.equal(s.spawned(), 0, 'nothing grounded yet, so no consult ran')
-    assert.equal(s.a.exportState().pre_return_maybe_spent, false)
     s.ground()
     assert.equal((await s.a.onToolCall(call('m1', 'bash', { command: `pushd ${s.f.taskDir}; printf x > builder-1.json` }), {}))?.block, true)
     assert.equal(s.spawned(), 1)
@@ -1167,11 +1105,18 @@ test('a bash command names the return file by its absolute path, or by its bare 
 test('a pre-return consult stays inside TIER1_MAX_CONSULTS and lets the write through at the cap', async () => {
   const s = triggerSeat()
   try {
-    s.ground()
-    const state = s.a.exportState(); state.consults = advisor.TIER1_MAX_CONSULTS
-    s.a.importState(state)
+    s.diff.entries = ['lib/widget.mjs:1: grounded']
+    const input = { command: 'true' }
+    for (let i = 0; i < advisor.TIER1_MAX_CONSULTS; i++) {
+      const id = `growth-${i}`
+      await s.a.onToolCall(call(id, 'bash', input), {})
+      s.diff.lines += advisor.DIFF_GROWTH_LINES
+      s.a.onToolResult(result(id, 'bash', input, 'ok'), {})
+      await s.a.settled()
+    }
+    assert.equal(s.spawned(), advisor.TIER1_MAX_CONSULTS)
     assert.equal(await s.a.onToolCall(call('r1', 'write', { path: s.ret, content: '{}' }), {}), undefined)
-    assert.equal(s.spawned(), 0)
+    assert.equal(s.spawned(), advisor.TIER1_MAX_CONSULTS)
   } finally { rmSync(s.f.root, { recursive: true, force: true }) }
 })
 
@@ -1240,20 +1185,18 @@ test('an untracked file past the read cap is counted by streaming and grounded; 
   try {
     const input = { command: 'true' }
     const grown = advisor.gitDiffLines({ cwd: '/repo', deps: { ...base, countFileLines: () => counted.lines + advisor.DIFF_GROWTH_LINES } })
-    for (const [i, [measurement, baseline]] of [
-      [unknown, null], [counted, counted.lines], [unknown, counted.lines],
-      ...incomplete.map((value) => [value, counted.lines]),
-      [{ ...grown, truncated: true }, counted.lines], [grown, grown.lines],
-    ].entries()) {
+    for (const [i, measurement] of [unknown, counted, unknown, ...incomplete, { ...grown, truncated: true }, grown].entries()) {
       current = measurement
       const id = `b${i}`
       await s.a.onToolCall(call(id, 'bash', input), {})
-      assert.equal(s.a.exportState().diff_baseline_lines, i === 0 ? null : counted.lines)
       s.a.onToolResult(result(id, 'bash', input, 'ok'), {})
       await s.a.settled()
-      assert.equal(s.a.exportState().diff_baseline_lines, baseline)
       assert.equal(s.payloads.length, measurement === grown ? 1 : 0)
     }
+    await s.a.onToolCall(call('same-size', 'bash', input), {})
+    s.a.onToolResult(result('same-size', 'bash', input, 'ok'), {})
+    await s.a.settled()
+    assert.equal(s.payloads.length, 1, 'the consult advanced the baseline to the measured size')
     assert.equal(s.payloads[0].trigger, 'diff-growth')
     assert.match(deltaOf(s.payloads[0]), /^big\.txt:1: first$/m)
     assert.deepEqual(s.journal.rows.flatMap((row) => row.advisor_consult ? [row.advisor_consult.trigger] : []), ['diff-growth'])
@@ -1288,23 +1231,6 @@ for (const severity of ['medium']) test(`a ${severity} pre-return finding blocks
     assert.ok(s.journal.rows.some((row) => row.advisor_note?.trigger === 'diff-growth' && row.advisor_note.outcome === 'injected'))
     const verdict = await s.a.onToolCall(call('r1', 'write', { path: s.ret, content: '{}\n' }), {})
     assert.deepEqual(verdict, { block: true, reason: 'must-fix: the empty path is unhandled' })
-  } finally { rmSync(s.f.root, { recursive: true, force: true }) }
-})
-
-test('the diff baseline and the pre-return flag survive exportState and importState; malformed values are refused', () => {
-  const s = triggerSeat()
-  try {
-    s.diff.lines = 7; s.a.onToolResult({ toolCallId: 'g', toolName: 'read', input: {}, content: [] }, {})
-    const state = JSON.parse(JSON.stringify({ ...s.a.exportState(), pre_return_spent: true }))
-    assert.equal(state.diff_baseline_lines, 7)
-    const fresh = advisor.createAdvisor({ env: env({ CREW_TASK_DIR: s.f.taskDir }), deps: { cwd: s.f.tree, taskDir: s.f.taskDir, appendFile: () => {}, readFile: (path) => readFileSync(path, 'utf8'), fileMtime: () => 2 } })
-    fresh.importState(state)
-    assert.deepEqual([fresh.exportState().diff_baseline_lines, fresh.exportState().pre_return_spent], [7, true])
-    assert.throws(() => fresh.importState({ ...state, pre_return_spent: 'yes' }), /malformed/)
-    assert.throws(() => fresh.importState({ ...state, diff_baseline_lines: -1 }), /malformed/)
-    const { diff_baseline_lines, pre_return_spent, ...old } = state
-    fresh.importState(old)
-    assert.deepEqual([fresh.exportState().diff_baseline_lines, fresh.exportState().pre_return_spent], [null, false])
   } finally { rmSync(s.f.root, { recursive: true, force: true }) }
 })
 
@@ -1403,16 +1329,25 @@ test('PS1 PS2 a pre-return consult drops an injected advisor note from the worki
     { path: 'lib/copied.mjs', lines: [`lib/copied.mjs:3: ${phrase}`, grounded] },
     { path: 'lib/noteonly.mjs', lines: [phrase] },
   ]
-  const s = triggerSeat({ severity: 'medium', evidence: ['lib/copied.mjs:4'], extraDeps: { diffLines: () => ({ lines: 3, entries: files.map((file) => file.lines.join('\n')), files }) } })
+  let lines = 0
+  let fullDiff = false
+  const s = triggerSeat({ severity: 'medium', claim: phrase, evidence: ['lib/copied.mjs:4'], extraDeps: {
+    diffLines: () => fullDiff ? { lines: 3, entries: files.map((file) => file.lines.join('\n')), files } : { lines, entries: [grounded] },
+  } })
   try {
-    const state = s.a.exportState(); state.injected = [advisor.normalizeNote(phrase)]
-    s.a.importState(state)
+    const input = { command: 'true' }
+    await s.a.onToolCall(call('grow', 'bash', input), {})
+    lines = advisor.DIFF_GROWTH_LINES
+    s.a.onToolResult(result('grow', 'bash', input, 'ok'), {})
+    await s.a.settled()
+    assert.ok(s.journal.rows.some((row) => row.advisor_note?.trigger === 'diff-growth' && row.advisor_note.claim === phrase && row.advisor_note.outcome === 'injected'))
+    fullDiff = true
     await s.a.onToolCall(call('r1', 'write', { path: s.ret, content: '{}\n' }), {})
-    const payload = s.payloads[0]
+    const payload = s.payloads[1]
     assert.equal(payload.trigger, 'pre-return')
     assert.ok(!deltaOf(payload).includes(phrase), 'the injected note is not handed back')
     assert.ok(payload.delta.every((entry) => entry.text.trim()), 'a note-only entry is dropped, not sent empty')
-    assert.equal(payload.delta.length, 1)
+    assert.equal(consultRow(s).window_entries, 1, 'only the grounded file remains in the pre-return window')
     assert.ok(deltaOf(payload).includes(grounded), 'grounded non-note evidence keeps its anchor')
     const note = s.journal.rows.find((row) => row.advisor_note?.trigger === 'pre-return' && row.advisor_note.outcome === 'injected')
     assert.ok(note, 'a finding citing the kept line is accepted')

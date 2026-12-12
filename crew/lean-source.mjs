@@ -522,7 +522,7 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
       tier: nonEmpty(tier) ? tier : null, shape: nonEmpty(found.spec.shape) ? found.spec.shape : null,
       mode: null, started_at, ended_at, duration_ms, last_heartbeat_at: null,
       pending, metrics, usage_turns,
-      usage_subagents: sideUsage(rows.filter((row) => Object.hasOwn(row, 'subagent_usage')), (row) => isObject(row.subagent_usage) ? row.usage : null),
+      usage_subagents: sideUsage(rows.filter((row) => Object.hasOwn(row, 'subagent_usage')), (row) => isObject(row.subagent_usage) && row.usage_partial !== true ? row.usage : null),
       usage_advisor: sideUsage(rows.filter((row) => Object.hasOwn(row, 'advisor_usage')), (row) => row.advisor_usage?.usage),
       ship: { state: 'unmeasured', reason: pr ? 'pull request recorded; merge state is not recorded in the lane' : 'lean lanes record no ship state', stale: false },
     }

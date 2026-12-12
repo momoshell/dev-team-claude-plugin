@@ -59,7 +59,7 @@ async function harness({ env = {}, connect = true, sessionId = () => SESSION } =
   const { pi, handlers, prompts, steers } = stubPi()
   withEnv({
     CREW_ACP_SOCKET: socketPath, CREW_ACP_GATED_TOOLS: undefined, CREW_ACP_PERMISSION_TIMEOUT_MS: undefined,
-    CREW_ACP_WAIT_S: undefined, CREW_ACP_PARTIAL_RETURN_ELIGIBLE: undefined, ...env,
+    CREW_TASK_DIR: undefined, CREW_ACP_WAIT_S: undefined, CREW_ACP_PARTIAL_RETURN_ELIGIBLE: undefined, ...env,
   }, () => acpServer(pi))
   const emit = (name, fields = {}) => {
     let last
@@ -96,7 +96,7 @@ async function harness({ env = {}, connect = true, sessionId = () => SESSION } =
   const answer = (req, optionId) => send({ jsonrpc: '2.0', id: req.id, result: { outcome: { outcome: 'selected', optionId } } })
   const permissionRequests = () => frames.filter((f) => f.method === 'session/request_permission')
   const close = () => { try { client?.destroy() } catch {} emit('session_shutdown', { reason: 'quit' }) }
-  return { ctx, emit, frames, send, wait, request, flush, answer, permissionRequests, prompts, steers, open, close, socketPath, get client() { return client } }
+  return { pi, ctx, emit, frames, send, wait, request, flush, answer, permissionRequests, prompts, steers, open, close, socketPath, get client() { return client } }
 }
 
 async function withSession(options = {}) {
@@ -118,37 +118,58 @@ test('pi publishes cumulative usage after each assistant message before settleme
     h.emit('message_end', { message: first })
     await h.flush()
     assert.deepEqual(updates(), [{ inputTokens: 10, outputTokens: 5, cachedReadTokens: 2, cachedWriteTokens: 1, totalTokens: 18 }])
-    h.emit('message_end', { message: { role: 'toolResult', usage: { input: 999 } } })
-    h.emit('message_end', { message: { role: 'assistant' } })
     h.emit('agent_end', { messages: [first] })
-    h.emit('message_end', { message: { role: 'assistant', usage: { input: 3, output: 2, cacheRead: 0, cacheWrite: 4 } } })
+    const tool = { role: 'toolResult', usage: { input: 999 } }
+    const second = { role: 'assistant', usage: { input: 3, output: 2, cacheRead: 0, cacheWrite: 4 } }
+    h.emit('message_end', { message: tool })
+    h.emit('message_end', { message: second })
     await h.flush()
     assert.deepEqual(updates(), [
       { inputTokens: 10, outputTokens: 5, cachedReadTokens: 2, cachedWriteTokens: 1, totalTokens: 18 },
       { inputTokens: 13, outputTokens: 7, cachedReadTokens: 2, cachedWriteTokens: 5, totalTokens: 18 },
     ])
     assert.equal(h.frames.some((f) => f.id === 5), false)
+    const incomplete = { role: 'assistant', usage: { input: 99 } }
+    const later = { ...first }
+    const prefix = updates()
+    h.emit('message_end', { message: incomplete })
+    h.emit('message_end', { message: { role: 'assistant' } })
+    h.emit('message_end', { message: later })
+    h.emit('agent_end', { messages: [tool, second, incomplete, later] })
+    h.emit('agent_before_settle', { outcome: 'completed' })
+    h.emit('agent_settled')
+    const done = await h.wait((f) => f.id === 5, 'settled response')
+    assert.deepEqual(done.result, { stopReason: 'end_turn' })
+    assert.deepEqual(updates(), prefix)
   } finally { h.close() }
 })
 
 test('running pi accounting resets per prompt without changing final agent_end usage', async (t) => {
-  const env = { CREW_ACP_WAIT_S: '1', CREW_ROLE: 'builder' }
-  const h = await withSession({ env: { ...env, CREW_ACP_PARTIAL_RETURN_ELIGIBLE: '1' } })
+  const dir = scratchDir('acp-wait-journal-')
+  const journal = join(dir, 'journal.jsonl')
+  const warningRows = () => existsSync(journal) ? readFileSync(journal, 'utf8').trim().split('\n').map(JSON.parse) : []
+  const env = { CREW_ACP_WAIT_S: '1', CREW_ROLE: 'builder', CREW_TASK_DIR: dir }
+  const eligible = { ...env, CREW_ACP_PARTIAL_RETURN_ELIGIBLE: '1' }
+  const h = await withSession({ env: eligible })
   try {
     let ms = 0
     t.mock.method(process.hrtime, 'bigint', () => BigInt(ms) * 1_000_000n)
     t.mock.timers.enable({ apis: ['setTimeout'] })
     const tick = (delta) => { ms += delta; t.mock.timers.tick(delta) }
     h.emit('message_end', { message: { role: 'assistant', usage: { input: 999 } } })
-    for (const id of [5, 6]) {
+    const finalUsage = { inputTokens: 2, outputTokens: 0, cachedReadTokens: 0, cachedWriteTokens: 0 }
+    for (const id of [5, 6, 7, 8]) {
+      h.ctx.idle = id === 7
+      if (id === 8) h.pi.sendMessage = () => { throw new Error('steer failed in test') }
       h.send({ jsonrpc: '2.0', id, method: 'session/prompt', params: { sessionId: SESSION, prompt: [{ type: 'text', text: 'work' }] } })
       await h.flush()
       if (id === 5) tick(500)
-      else {
+      else if (id === 6) {
         tick(350)
         assert.equal(h.steers.length, 0, 'the settled first prompt does not steer the second')
         tick(499)
         assert.equal(h.steers.length, 0, 'no warning at 849ms into the second prompt')
+        assert.deepEqual(warningRows(), [])
         tick(1)
         assert.equal(h.steers.length, 1, 'the active prompt gets a warning at 850ms')
         const { message, options } = h.steers[0]
@@ -156,24 +177,39 @@ test('running pi accounting resets per prompt without changing final agent_end u
         assert.match(message.content, /Return now.*status: "insufficient".*summary and details\.summary.*omit details\.gap.*details\.notes.*what is built, what is verified, and what remains/)
         tick(150)
         assert.equal(h.steers.length, 1, 'the warning is sent only once')
-      }
-      const message = { role: 'assistant', usage: { input: 2 } }
+      } else tick(1000)
+      const message = { role: 'assistant', usage: { input: 2, output: 0, cacheRead: 0, cacheWrite: 0 } }
       h.emit('message_end', { message })
+      if (id === 5) h.emit('message_end', { message: { role: 'assistant' } })
       h.emit('agent_end', { messages: [message] })
       h.emit('agent_before_settle', { outcome: 'completed' })
       h.emit('agent_settled')
       const done = await h.wait((f) => f.id === id, 'settled response')
-      assert.deepEqual(done.result.usage, { inputTokens: 2 })
+      assert.deepEqual(done.result.usage, finalUsage)
     }
-    assert.deepEqual(h.frames.filter((f) => f.params?.update?.sessionUpdate === 'usage_update').map((f) => f.params.update.usage), [{ inputTokens: 2 }, { inputTokens: 2 }])
+    assert.deepEqual(h.frames.filter((f) => f.params?.update?.sessionUpdate === 'usage_update').map((f) => f.params.update.usage), Array(4).fill(finalUsage))
+    assert.equal(h.steers.length, 1)
+    const recorded = warningRows()
+    assert.deepEqual(recorded.map((row) => row.wait_warning), ['sent', 'skipped-idle', 'failed'])
+    assert.ok(recorded.every((row) => Number.isFinite(row.at) && !Object.hasOwn(row, 'event')))
 
-    const ineligible = await withSession({ env })
-    try {
-      ineligible.send({ jsonrpc: '2.0', id: 5, method: 'session/prompt', params: { sessionId: SESSION, prompt: [{ type: 'text', text: 'work' }] } })
-      await ineligible.flush()
-      tick(850)
-      assert.equal(ineligible.steers.length, 0, 'a builder without the eligibility flag gets no warning')
-    } finally { ineligible.close() }
+    const brokenDir = scratchDir('acp-wait-broken-')
+    mkdirSync(join(brokenDir, 'journal.jsonl'))
+    const cwdJournal = join(process.cwd(), 'journal.jsonl')
+    const cwdBefore = existsSync(cwdJournal) ? readFileSync(cwdJournal, 'utf8') : null
+    for (const [otherEnv, steers] of [
+      [env, 0], [{ ...eligible, CREW_TASK_DIR: undefined }, 1], [{ ...eligible, CREW_TASK_DIR: brokenDir }, 1],
+    ]) {
+      const other = await withSession({ env: otherEnv })
+      try {
+        other.send({ jsonrpc: '2.0', id: 5, method: 'session/prompt', params: { sessionId: SESSION, prompt: [{ type: 'text', text: 'work' }] } })
+        await other.flush()
+        tick(850)
+        assert.equal(other.steers.length, steers)
+      } finally { other.close() }
+    }
+    assert.deepEqual(warningRows(), recorded)
+    assert.equal(existsSync(cwdJournal) ? readFileSync(cwdJournal, 'utf8') : null, cwdBefore)
   } finally { h.close() }
 })
 

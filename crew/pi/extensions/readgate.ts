@@ -68,7 +68,7 @@ const defaultSnapshotFile = (path) => {
   const raw = readFileSync(path)
   return {
     fingerprint: createHash('sha256').update(raw).digest('hex'),
-    lineCount: raw.toString('utf8').split('\n').length,
+    lineCount: countTextLines(raw),
   }
 }
 const defaultAppend = (path, text) => appendFileSync(path, text)
@@ -85,6 +85,8 @@ function countTextLines(raw) {
 function defaultCountLines(path) {
   return countTextLines(defaultRead(path))
 }
+
+const missingPath = (error) => error?.code === 'ENOENT' || error?.code === 'ENOTDIR'
 
 export function parseMaxLines(value) {
   if (value === undefined) return DEFAULT_MAX_LINES
@@ -509,10 +511,6 @@ export function createReadGate(options = {}) {
     return undefined
   }
 
-  function recordTrackerFailure(error, event) {
-    return recordAndAllow(error, event)
-  }
-
   function normalizeRange(input, lineCount) {
     const start = Object.hasOwn(input, 'offset') ? validPositiveInteger(input.offset, 'offset') : 1
     const limit = Object.hasOwn(input, 'limit') ? validPositiveInteger(input.limit, 'limit') : undefined
@@ -541,10 +539,6 @@ export function createReadGate(options = {}) {
       readRanges.set(resolved, byFingerprint)
     }
     byFingerprint.set(fingerprint, mergeCoverage(byFingerprint.get(fingerprint) || [], delivery))
-  }
-
-  function recordReadDelivery(event, resolved, fingerprint, delivery) {
-    rememberDelivery(resolved, fingerprint, delivery)
   }
 
   function recordRefusal(path, requested, overlap) {
@@ -587,7 +581,7 @@ export function createReadGate(options = {}) {
   function onTurnStart(event) {
     const turnIndex = event?.turnIndex
     if (!Number.isSafeInteger(turnIndex) || turnIndex < 0) {
-      return recordTrackerFailure(new Error('turn_start returned an invalid turn index'), event)
+      return recordAndAllow(new Error('turn_start returned an invalid turn index'), event)
     }
     currentTurn = turnIndex + 1
     return undefined
@@ -615,12 +609,12 @@ export function createReadGate(options = {}) {
         if (pending && capped.wholeLines > 0) {
           try {
             const snapshot = validSnapshot(snapshotFile(pending.resolved))
-            recordReadDelivery(event, pending.resolved, snapshot.fingerprint, {
+            rememberDelivery(pending.resolved, snapshot.fingerprint, {
               start: pending.requested.start,
               end: Math.min(pending.requested.end, start + capped.wholeLines - 1),
               turn: pending.turn,
             })
-          } catch (error) { recordTrackerFailure(error, event) }
+          } catch (error) { recordAndAllow(error, event) }
         }
         return { content: [{ type: 'text', text: capped.text }] }
       }
@@ -637,9 +631,9 @@ export function createReadGate(options = {}) {
         end,
         turn: pending.turn,
       }
-      recordReadDelivery(event, resolved, snapshot.fingerprint, delivered)
+      rememberDelivery(resolved, snapshot.fingerprint, delivered)
       return undefined
-    } catch (error) { return recordTrackerFailure(error, event) }
+    } catch (error) { return recordAndAllow(error, event) }
   }
 
   function configuredMaxLines() {
@@ -647,9 +641,13 @@ export function createReadGate(options = {}) {
     return configured
   }
 
-  function inspectPath(path, cwd, maxLines) {
-    const resolved = resolveFile(cwd, path)
-    const lineCount = validLineCount(countLines(resolved))
+  function inspectPath(path, resolved, maxLines) {
+    let rawCount
+    try { rawCount = countLines(resolved) } catch (error) {
+      if (missingPath(error)) return undefined
+      throw error
+    }
+    const lineCount = validLineCount(rawCount)
     if (lineCount <= maxLines) return undefined
     return blockedRead(path, lineCount, maxLines)
   }
@@ -659,12 +657,17 @@ export function createReadGate(options = {}) {
     for (const path of shellOperands(words, program)) {
       if (path === '-') continue
       if (isHandedFile(path, cwd)) continue
-      if (program === 'cat') {
-        const catMaxBytes = parseMaxBytes(env[MAX_BYTES_ENV])
-        const fileBytes = readFileSync(resolveFile(cwd, path)).length
+      const catMaxBytes = program === 'cat' ? parseMaxBytes(env[MAX_BYTES_ENV]) : null
+      const resolved = resolveFile(cwd, path)
+      if (catMaxBytes !== null) {
+        let fileBytes
+        try { fileBytes = readFileSync(resolved).length } catch (error) {
+          if (missingPath(error)) continue
+          throw error
+        }
         if (fileBytes > catMaxBytes) return { block: true, reason: `Refusing cat of ${path}: ${fileBytes} bytes exceeds ${catMaxBytes}. Use a ranged read or grep -n.` }
       }
-      const result = inspectPath(path, cwd, maxLines)
+      const result = inspectPath(path, resolved, maxLines)
       if (result !== undefined) return result
     }
     return undefined
@@ -679,7 +682,7 @@ export function createReadGate(options = {}) {
         const cwd = ctx?.cwd || cwdDefault
         if (isHandedFile(input.path, cwd)) return undefined
         const maxLines = configuredMaxLines()
-        return inspectPath(input.path, cwd, maxLines)
+        return inspectPath(input.path, resolveFile(cwd, input.path), maxLines)
       }
       if (event?.toolName !== 'bash') return undefined
       const command = input.command
@@ -697,12 +700,8 @@ export function createReadGate(options = {}) {
       if (program !== 'cat' && program !== 'head' && program !== 'tail') return undefined
       const maxLines = configuredMaxLines()
       const cwd = ctx?.cwd || cwdDefault
-      if (program === 'cat') return inspectShellRead(words, cwd, maxLines)
-      if (program === 'head' && hasCountOption(words)) return undefined
-      if (program === 'tail' && hasCountOption(words)) return undefined
-      if (program === 'head') return inspectShellRead(words, cwd, maxLines)
-      if (program === 'tail') return inspectShellRead(words, cwd, maxLines)
-      return undefined
+      if (program !== 'cat' && hasCountOption(words)) return undefined
+      return inspectShellRead(words, cwd, maxLines)
     } catch (error) {
       return recordAndAllow(error, event)
     }

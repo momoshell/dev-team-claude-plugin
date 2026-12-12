@@ -248,14 +248,22 @@ test('threshold configuration and trailing newline counts are fail-open and obse
 
 test('missing files, injected failures, and throwing recorders always allow', () => {
   const f = fixture()
-  const missing = gateFor(f)
-  assert.equal(call(missing, 'read', { path: join(f.root, 'missing.txt') }, f.root), undefined)
-  const rows = readFileSync(join(f.taskDir, 'journal.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line))
-  assert.equal(rows.length, 1)
-  assert.match(rows[0].read_gate_failure.reason, /ENOENT|no such file/i)
+  const rows = []
+  const missing = gateFor(f, { deps: { recordFailure: (row) => rows.push(row) } })
+  for (const path of [join(f.root, 'missing.txt'), join(f.large, 'child.txt')]) {
+    assert.equal(call(missing, 'read', { path }, f.root), undefined)
+    for (const tool of ['cat', 'head', 'tail']) {
+      assert.equal(call(missing, 'bash', { command: `${tool} '${path}'` }, f.root), undefined)
+      assert.deepEqual(rows, [])
+      assert.equal(call(missing, 'bash', { command: `${tool} '${path}' '${f.large}'` }, f.root)?.block, true)
+    }
+  }
+  assert.deepEqual(rows, [])
 
   const cases = [
     ['count boom', { countLines: () => { throw new Error('count boom') } }, 'read', { path: f.large }],
+    ['denied', { countLines: () => { throw Object.assign(new Error('denied'), { code: 'EACCES' }) } }, 'read', { path: f.large }],
+    ['directory', { countLines: () => { throw Object.assign(new Error('directory'), { code: 'EISDIR' }) } }, 'bash', { command: `head '${f.large}'` }],
     ['detector boom', { hasUnquotedPipe: () => { throw new Error('detector boom') } }, 'bash', { command: `cat '${f.large}'` }],
     ['tokenizer boom', { tokenize: () => { throw new Error('tokenizer boom') } }, 'bash', { command: `cat '${f.large}'` }],
     ['classifier boom', { tokenize: () => ['head', f.large], blockedRead: () => { throw new Error('classifier boom') } }, 'bash', { command: `head '${f.large}'` }],
@@ -387,6 +395,17 @@ test('empty, past-EOF, and failed deliveries remain admissible', () => {
   assert.equal(call(gate, 'read', past, f.root, 'empty-past'), undefined)
   deliver(gate, 'empty-past')
   assert.equal(call(gate, 'read', past, f.root, 'empty-past-repeat'), undefined)
+
+  const two = join(f.root, 'two.txt')
+  writeFileSync(two, 'a\nb\n')
+  assert.equal(call(gate, 'read', { path: two, offset: 1, limit: 1 }, f.root, 'first-line'), undefined)
+  deliver(gate, 'first-line')
+  const full = { path: two, offset: 1 }
+  assert.match(call(gate, 'read', full, f.root, 'partial-overlap')?.reason, /1\/2/)
+  const fresh = gateFor(f)
+  assert.equal(call(fresh, 'read', full, f.root, 'two-lines'), undefined)
+  deliver(fresh, 'two-lines')
+  assert.equal(call(fresh, 'read', { path: two, offset: 3 }, f.root, 'eof-plus-one'), undefined)
 
   let emptySnapshots = 0
   const emptyGate = gateFor(f, { deps: { snapshotFile: () => {
@@ -900,18 +919,17 @@ test('errors and mixed content are not byte-capped', () => {
 test('the default read-gate recorder journals a numeric at', () => {
   const f = fixture(), entries = []
   const gate = mod.createReadGate({ cwd: f.root, env: {}, taskDir: f.taskDir, journalPath: join(f.taskDir, 'journal.jsonl'), appendFile: (_path, text) => entries.push(JSON.parse(text)) })
-  call(gate, 'bash', { command: "cat 'missing.txt'" }, f.root)
+  call(gate, 'bash', { command: "cat ." }, f.root)
   assert.equal(entries.length, 1)
   assert.ok(Number.isFinite(entries[0].at))
 })
 
-test('missing cat operand fails open and records failure', () => {
+test('missing cat operand leaves no inspection failure', () => {
   const f = fixture()
   const entries = []
   const gate = mod.createReadGate({ cwd: f.root, env: {}, taskDir: f.taskDir, recordFailure: (entry) => entries.push(entry) })
   assert.equal(call(gate, 'bash', { command: "cat 'missing.txt'" }, f.root), undefined)
-  assert.equal(entries.length, 1)
-  assert.equal(entries[0].read_gate_failure.tool, 'bash')
+  assert.deepEqual(entries, [])
 })
 
 test('offset greater than one advances by delivered lines and head or tail remain unchanged', () => {

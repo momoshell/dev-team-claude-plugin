@@ -28,11 +28,13 @@
 // loader, and the tests import it straight into node.
 
 import net from 'node:net'
-import { unlinkSync } from 'node:fs'
+import { appendFileSync, unlinkSync } from 'node:fs'
 import { readOnlyCommandResult } from '../../acp-permission.mjs'
 import { signalCommandResult } from '../../acp-signal.mjs'
 import { ACP_PROTOCOL_VERSION, ACP_STOP_REASONS, ACP_UPDATE_KINDS } from '../../acp-client.mjs'
 import { sampledBudget } from '../../host-sleep.mjs'
+import { journalPathOf } from '../context-layout.mjs'
+import { completePiUsage } from './subagent.ts'
 
 const WAIT_WARNING_FRACTION = 0.85
 const GATED_TOOLS_ENV = 'CREW_ACP_GATED_TOOLS'
@@ -71,7 +73,7 @@ export function stopReasonFor(outcome: any, lastStopReason: any = null): any {
 
 // pi's Usage (input/output/cacheRead/cacheWrite/totalTokens) summed over the
 // assistant messages every agent_end of this prompt carried, in the ACP usage
-// shape the client reads. No numeric field anywhere means null, never a zero.
+// shape the client reads. Every assistant message must report all four token classes.
 const USAGE_FIELDS = Object.freeze([
   ['inputTokens', 'input'], ['outputTokens', 'output'], ['cachedReadTokens', 'cacheRead'],
   ['cachedWriteTokens', 'cacheWrite'], ['totalTokens', 'totalTokens'],
@@ -80,12 +82,13 @@ export function usageFrom(messages: any[]): any {
   const total: any = {}
   let seen = false
   for (const message of messages) {
-    if (message?.role !== 'assistant' || !message.usage || typeof message.usage !== 'object') continue
+    if (message?.role !== 'assistant') continue
+    if (!completePiUsage(message.usage)) return null
+    seen = true
     for (const [acp, native] of USAGE_FIELDS) {
       const value = message.usage[native]
-      if (typeof value !== 'number' || !Number.isFinite(value)) continue
-      total[acp] = (total[acp] || 0) + value
-      seen = true
+      if (!Number.isFinite(value)) continue
+      total[acp] = (total[acp] ?? 0) + value
     }
   }
   return seen ? total : null
@@ -109,6 +112,7 @@ function permissionTimeoutFrom(value: any): number {
 export default function acpServerExtension(pi: any) {
   if (!process.env.CREW_ACP_SOCKET) return
   const socketPath = process.env.CREW_ACP_SOCKET
+  const taskDir = process.env.CREW_TASK_DIR
   const gated = gatedToolsFrom(process.env[GATED_TOOLS_ENV])
   const permissionTimeoutMs = permissionTimeoutFrom(process.env[PERMISSION_TIMEOUT_ENV])
   // Fixed at launch: only a read-only seat has its refused commands explained.
@@ -219,11 +223,18 @@ export default function acpServerExtension(pi: any) {
       if (!text.length) return fail(id, INVALID_PARAMS, 'session/prompt carried no text block')
       prompt = { id, messages: [], runningUsage: {}, outcome: null, lastStopReason: null, lastErrorMessage: undefined }
       if (warningMs) prompt.stopWaitWarning = sampledBudget(warningMs).watch(() => {
+        let wait_warning = 'failed'
         try {
-          if (client && !client.destroyed && !client.readableEnded && ctx?.isIdle() === false) {
-            pi.sendMessage({ customType: 'crew-wait-limit-warning', content: returnNow, display: true }, { deliverAs: 'steer' })
+          if (client && !client.destroyed && !client.readableEnded) {
+            if (ctx?.isIdle() === false) {
+              pi.sendMessage({ customType: 'crew-wait-limit-warning', content: returnNow, display: true }, { deliverAs: 'steer' })
+              wait_warning = 'sent'
+            } else wait_warning = 'skipped-idle'
           }
         } catch (err: any) { note(`wait limit warning failed: ${err?.message || err}`) }
+        try {
+          if (taskDir) appendFileSync(journalPathOf(taskDir), `${JSON.stringify({ at: Date.now(), wait_warning })}\n`)
+        } catch { /* journaling must not affect steering */ }
       })
       pi.sendUserMessage(text)
       return undefined
@@ -344,9 +355,10 @@ export default function acpServerExtension(pi: any) {
   })
   pi.on('message_end', (event: any, handlerCtx: any) => {
     remember(handlerCtx)
-    if (!prompt) return
-    const usage = usageFrom([event?.message])
-    if (!usage) return
+    if (!prompt?.runningUsage || event?.message?.role !== 'assistant') return
+    const usage = usageFrom([event.message])
+    // Keep the last valid snapshot on the client; a later frame cannot repair this prefix.
+    if (!usage) { prompt.runningUsage = null; return }
     for (const field of Object.keys(usage)) prompt.runningUsage[field] = (prompt.runningUsage[field] ?? 0) + usage[field]
     update('usage_update', { usage: prompt.runningUsage })
   })

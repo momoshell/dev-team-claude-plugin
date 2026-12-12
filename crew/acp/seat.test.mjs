@@ -408,7 +408,7 @@ test('a muse seat that writes task-dir launches with writes enabled and settles 
 test('a muse readgate seat allows a read whose gate inspection fails and journals the failure', async () => {
   const root = scratchDir('muse-readgate-failure-')
   try {
-    await use('pi-turn', { agent: 'muse', model: 'meta/muse-spark-1.3', cwd: root, taskDir: root, definition: { writes: 'repo', extensions: ['readgate'] }, deps: { exists: () => true }, permissions: [{ kind: 'read', rawInput: { path: 'missing' } }] }, (run) => {
+    await use('pi-turn', { agent: 'muse', model: 'meta/muse-spark-1.3', cwd: root, taskDir: root, definition: { writes: 'repo', extensions: ['readgate'] }, deps: { exists: () => true }, permissions: [{ kind: 'read', rawInput: { path: '.' } }] }, (run) => {
       assert.equal(run.replies[0]?.optionId, 'yes')
       assert.ok(readFileSync(join(root, 'journal.jsonl'), 'utf8').split('\n').filter(Boolean).map(JSON.parse).some((row) => row.read_gate_failure))
     })
@@ -418,7 +418,7 @@ test('a muse readgate seat allows a read whose gate inspection fails and journal
 test('a muse readgate seat journals its read-gate failure row with a numeric at', async () => {
   const root = scratchDir('muse-readgate-failure-')
   try {
-    await use('pi-turn', { agent: 'muse', model: 'meta/muse-spark-1.3', cwd: root, taskDir: root, definition: { writes: 'repo', extensions: ['readgate'] }, deps: { exists: () => true }, permissions: [{ kind: 'read', rawInput: { path: 'missing' } }] }, () => {
+    await use('pi-turn', { agent: 'muse', model: 'meta/muse-spark-1.3', cwd: root, taskDir: root, definition: { writes: 'repo', extensions: ['readgate'] }, deps: { exists: () => true }, permissions: [{ kind: 'read', rawInput: { path: '.' } }] }, () => {
       const row = readFileSync(join(root, 'journal.jsonl'), 'utf8').split('\n').filter(Boolean).map(JSON.parse).find((entry) => entry.read_gate_failure)
       assert.ok(Number.isFinite(row?.at))
     })
@@ -2291,11 +2291,10 @@ test('adapter-muse accepts fff with crew-extras and refuses foreign servers and 
 })
 
 const advisorArm = { agent: 'pi', model: 'openai/gpt-6.1-sol', effort: 'high' }
-const contextArms = { advisor: advisorArm, extensions: ['skeletonread'] }
-const refusedBeforeClient = async (arms, lane, options = {}) => {
-  const probe = armLaunch('pi', 'builder', arms, options)
+const refusedBeforeClient = async (arms, lane, { agent = 'pi', message, ...options } = {}) => {
+  const probe = armLaunch(agent, 'builder', arms, options)
   lane(probe.taskDir)
-  await assert.rejects(() => probe.run(), { reason: 'grant-unsupported' }, JSON.stringify(arms))
+  await assert.rejects(() => probe.run(), { reason: 'grant-unsupported', ...(message ? { message } : {}) }, JSON.stringify(arms))
   assert.equal(probe.created.length, 0, 'a refused seat constructs no client')
   assert.deepEqual(readdirSync(probe.runtimeRoot), [], 'a refused seat leaves no runtime')
   return probe
@@ -2342,7 +2341,7 @@ test('the shipped mechanical builder launches without a plan while the planned b
 
 // MUTATION: drop the criteria field from the manifest
 test('the advisor manifest carries the accepted plan criteria and named tests', async () => {
-  const probe = armLaunch('pi', 'builder', contextArms)
+  const probe = armLaunch('pi', 'builder', { advisor: advisorArm })
   leanLane(probe.taskDir, { details: { ...laneDetails, tests: [{ file: 'a.test.mjs', title: 'T1' }] } })
   writeFileSync(join(probe.taskDir, 'plan.md'), '## Criteria\n1. first\nignored\n2. second\n## Tasks\n1. outside\n')
   await probe.run()
@@ -2381,16 +2380,16 @@ test('an advisor-only seat whose accepted plan is unreadable boots with no crite
   assert.deepEqual(manifest.tests, [{ file: 'a.test.mjs', title: 'T1' }])
 })
 
-test('a lean pi builder declaring advisor and skeletonread launches with both on the lane layout', async () => {
-  const probe = armLaunch('pi', 'builder', contextArms)
+test('a lean pi builder launches the advisor on the lane layout but refuses skeletonread', async () => {
+  const probe = armLaunch('pi', 'builder', { advisor: advisorArm })
   const anchor = Date.now() - 60_000
   leanLane(probe.taskDir, { anchor })
   await probe.run()
   const [launch] = probe.created
   assert.equal(launch.env.CREW_TASK_DIR, probe.taskDir)
   assert.equal(launch.env.CREW_ADVISOR, '1')
-  for (const name of ['advisor', 'skeletonread']) assert.ok(piExtensions(launch).includes(join(ROOT, 'crew', 'pi', 'extensions', `${name}.ts`)), name)
-  assert.ok(piTools(launch).includes('retrieve'))
+  assert.ok(piExtensions(launch).includes(join(ROOT, 'crew', 'pi', 'extensions', 'advisor.ts')))
+  assert.ok(!piTools(launch).includes('retrieve'))
   const manifest = JSON.parse(readFileSync(join(probe.taskDir, 'advisor-manifest.json'), 'utf8'))
   assert.equal(manifest.schema_version, 1)
   assert.equal(manifest.run_started_at, anchor, 'the manifest is dated by the lane start, never the seat start')
@@ -2398,7 +2397,8 @@ test('a lean pi builder declaring advisor and skeletonread launches with both on
   assert.deepEqual(manifest.tests, [])
   assert.deepEqual(manifest.cell, { provider: 'openai', id: 'gpt-6.1-sol', agent: 'pi', effort: 'high', model: 'openai/gpt-6.1-sol' })
   assert.equal(existsSync(join(probe.taskDir, 'advisor-manifest.json.tmp')), false)
-  const replanned = armLaunch('pi', 'builder', contextArms)
+  await refusedBeforeClient({ extensions: ['skeletonread'] }, (taskDir) => leanLane(taskDir, { anchor }), { message: /skeletonread grant is unsupported for pi/ })
+  const replanned = armLaunch('pi', 'builder', { advisor: advisorArm })
   leanLane(replanned.taskDir, { anchor })
   const accepted = JSON.parse(readFileSync(join(replanned.taskDir, 'planner-3.json'), 'utf8'))
   writeFileSync(join(replanned.taskDir, 'planner-4.json'), JSON.stringify({ ...accepted, details: { ...accepted.details, subject: 'invalid' } }))
@@ -2409,34 +2409,30 @@ test('a lean pi builder declaring advisor and skeletonread launches with both on
   assert.deepEqual(advisorContext({ taskDir: replanned.taskDir, env }).files_in_scope, ['a.mjs'])
 })
 
-test('a lean pi seat with context arms refuses before a client when the lane has no run-start of its own, whatever its parent holds', async () => {
-  for (const arms of [{ advisor: advisorArm }, { extensions: ['skeletonread'] }]) {
+test('a lean seat with context arms refuses before a client when the lane has no run-start of its own, whatever its parent holds', async () => {
+  for (const [agent, arms] of [['pi', { advisor: advisorArm }], ['muse', { extensions: ['skeletonread'] }]]) {
     await refusedBeforeClient(arms, (taskDir) => {
       // The old layout's journal and returns beside the task dir are another lane's context.
       writeFileSync(join(dirname(taskDir), 'journal.jsonl'), `${JSON.stringify({ event: 'run-start', at: 1, run_id: 'foreign' })}\n`)
       mkdirSync(join(dirname(taskDir), 'returns', 'foreign'), { recursive: true })
       leanLane(taskDir, { anchor: null })
-    })
+    }, { agent, message: /lane journal .* is unreadable/ })
   }
-  await refusedBeforeClient({ extensions: ['skeletonread'] }, (taskDir) => { leanLane(taskDir); writeFileSync(join(taskDir, 'journal.jsonl'), 'not json\n{"event":"stage-start"}\n') })
+  await refusedBeforeClient({ extensions: ['skeletonread'] }, (taskDir) => { leanLane(taskDir); writeFileSync(join(taskDir, 'journal.jsonl'), 'not json\n{"event":"stage-start"}\n') }, { agent: 'muse', message: /no run-start/ })
 })
 
-test('a lean pi seat with context arms refuses when the lane planner return is missing, stale, newest-invalid or lacks what an arm reads', async () => {
+test('a lean Muse seat with skeletonread refuses when the lane planner return is missing, stale, newest-invalid or lacks what the arm reads', async () => {
   const arms = { extensions: ['skeletonread'] }
-  await refusedBeforeClient(arms, (taskDir) => leanLane(taskDir, { details: null }))
-  await refusedBeforeClient(arms, (taskDir) => leanLane(taskDir, { anchor: Date.now() - 60_000, mtime: Date.now() - 120_000 }))
-  await refusedBeforeClient({ extensions: ['skeletonread'] }, (taskDir) => leanLane(taskDir, { details: { ...laneDetails, files_in_scope: [] } }))
+  const museOptions = { agent: 'muse', message: /planner return/ }
+  await refusedBeforeClient(arms, (taskDir) => leanLane(taskDir, { details: null }), museOptions)
+  await refusedBeforeClient(arms, (taskDir) => leanLane(taskDir, { anchor: Date.now() - 60_000, mtime: Date.now() - 120_000 }), museOptions)
+  await refusedBeforeClient(arms, (taskDir) => leanLane(taskDir, { details: { ...laneDetails, files_in_scope: [] } }), museOptions)
   // A malformed or unreadable newer return cannot silently fall back to an older plan.
   await refusedBeforeClient(arms, (taskDir) => {
     leanLane(taskDir, { number: 2 })
     writeFileSync(join(taskDir, 'planner-9.json'), '{"role":"planner"')
-  })
-  await refusedBeforeClient(arms, (taskDir) => { leanLane(taskDir, { number: 2 }); leanLane(taskDir, { number: 9 }) }, { deps: { readFileSync: (path, ...args) => { if (String(path).endsWith('planner-9.json')) throw Object.assign(new Error('denied'), { code: 'EPERM' }); return readFileSync(path, ...args) } } })
-  // A planner seat has no planner return yet, but still needs the lane's anchor.
-  const planner = armLaunch('pi', 'planner', { extensions: ['skeletonread'] })
-  leanLane(planner.taskDir, { details: null })
-  await planner.run()
-  assert.equal(planner.created.length, 1)
+  }, museOptions)
+  await refusedBeforeClient(arms, (taskDir) => { leanLane(taskDir, { number: 2 }); leanLane(taskDir, { number: 9 }) }, { ...museOptions, deps: { readFileSync: (path, ...args) => { if (String(path).endsWith('planner-9.json')) throw Object.assign(new Error('denied'), { code: 'EPERM' }); return readFileSync(path, ...args) } } })
 })
 
 test('a lean pi seat granted the advisor refuses without a pi cell or a written manifest, and never boots silently', async () => {
@@ -2563,7 +2559,7 @@ test('a claude seat with no MCP grants is still strict about MCP config', async 
 
 test('a lean skeletonread seat refuses a planner return its reader rejects for sharing the run-start mtime', async () => {
   const anchor = Date.now() - 60_000
-  await refusedBeforeClient({ extensions: ['skeletonread'] }, (taskDir) => leanLane(taskDir, { anchor, mtime: anchor }))
+  await refusedBeforeClient({ extensions: ['skeletonread'] }, (taskDir) => leanLane(taskDir, { anchor, mtime: anchor }), { agent: 'muse', message: /skeletonread cannot read/ })
 })
 
 test('a failed receipt-time clock is non-load-bearing and cannot change the seat outcome', async () => {

@@ -77,21 +77,6 @@ const CHILD_KILL_GRACE_MS = 2_000
 export const JUDGMENT_CLASSES = Object.freeze(['edge-path', 'over-claim'])
 export const SEVERITIES = Object.freeze(['low', 'medium', 'high'])
 // A model id reaches a shell command line, so it is an allowlist, not a filter.
-// A consult's advisor_usage spend is measured ONLY IF every frame the shared reducer
-// counts as the child's own spend carries a complete usage: all four token classes
-// present, each a non-negative safe integer. The shared reducer folds a missing usage
-// or class to 0 (it serves other callers and keeps that contract), so this advisor-local
-// check runs over the raw frames. A frame that is not own spend never counts here: zero
-// own-spend frames keep the reducer's null and its usage-unavailable reason.
-const ADVISOR_TOKEN_CLASSES = Object.freeze(['input', 'output', 'cacheRead', 'cacheWrite'])
-function ownSpendIncomplete(frame: any): boolean {
-  if (!carriesOwnSpend(frame)) return false
-  const usage = frame.message.usage
-  if (!usage || typeof usage !== 'object') return true
-  if (!ADVISOR_TOKEN_CLASSES.every((key) => Object.prototype.hasOwnProperty.call(usage, key))) return true
-  return !ADVISOR_TOKEN_CLASSES.every((key) => !Object.prototype.hasOwnProperty.call(usage, key) || (Number.isSafeInteger(usage[key]) && usage[key] >= 0))
-}
-
 export const SAFE_MODEL = /^[A-Za-z0-9][A-Za-z0-9._:\/-]{0,127}$/
 export const JUDGMENT_ERROR_CODES = Object.freeze([
   'transport-failed', 'timeout', 'body-too-large',
@@ -661,17 +646,10 @@ export function createAdvisor({ env = process.env, deps = {} } = {}) {
     return true
   }
 
-  function nowMs() {
-    const value = atOf(now)
-    if (Number.isFinite(value)) return value
-    const parsed = Date.parse(String(value))
-    return Number.isFinite(parsed) ? parsed : Date.now()
-  }
-
   function queue(id, trigger, callOrdinal = calls) {
     if (!id || !TRIGGERS.includes(trigger)) return
     const list = pending.get(String(id)) || []
-    if (!list.some((entry) => entry.trigger === trigger)) list.push({ trigger, call_ordinal: callOrdinal, queued_at: nowMs() })
+    if (!list.some((entry) => entry.trigger === trigger)) list.push({ trigger, call_ordinal: callOrdinal })
     pending.set(String(id), list)
   }
 
@@ -740,9 +718,7 @@ export function createAdvisor({ env = process.env, deps = {} } = {}) {
 
   function growthCrossed(base, current) {
     if (!base || base.truncated || !current) return false
-    const threshold = growthThreshold(base)
-    if (current.truncated) return current.bytes >= threshold
-    return current.bytes >= threshold
+    return current.bytes >= growthThreshold(base)
   }
 
   function appendDelta(value) {
@@ -823,9 +799,6 @@ export function createAdvisor({ env = process.env, deps = {} } = {}) {
       if (target && current.scope_source !== 'absent' && !matcher(target) && !inTaskDir(inputPath(input))) {
         if (emitTier0({ kind: SCOPE_BREACH, target, targetKind: 'file' })) queue(id, 'tier0-note')
       }
-      if (calls % CADENCE_CALLS === 0) queue(id, 'cadence')
-    } else if (calls % CADENCE_CALLS === 0) {
-      queue(id, 'cadence')
     }
   }
 
@@ -991,7 +964,6 @@ export function createAdvisor({ env = process.env, deps = {} } = {}) {
       redacted,
       model: captured.cell.model, model_id: captured.cell.id, provider: captured.cell.provider, agent: captured.cell.agent, effort: captured.cell.effort,
     }
-    consultPayload.provider = cell.provider
     if (window) Object.assign(consultPayload, window, { criteria_count: context?.criteria?.length ?? 0, tests_count: context?.tests?.length ?? 0 })
     const request = (async () => {
       let codes = []
@@ -1001,10 +973,9 @@ export function createAdvisor({ env = process.env, deps = {} } = {}) {
       // The priced spend row (advisor_usage) is measured IFF all hold: the child closed with
       // exit code 0 and no signal; the consult did not fail, abort, time out or hit a cap; the
       // whole stdout parsed with no invalid or trailing partial frame; and every own-spend
-      // frame carries complete usage. Each condition has its own flag below, so each is
-      // proven by its own test. Anything else is usage-incomplete (zero own-spend frames keep
-      // usage-unavailable). The consult row keeps the partial fold (#1535) with usage_partial.
-      let usageIncomplete = false // an own-spend frame lacked complete usage
+      // frame carries complete usage (enforced by the reducer). Anything else is
+      // usage-incomplete, or usage-unavailable if there were no own-spend frames.
+      // The consult row keeps a complete fold on failed runs (#1535) with usage_partial.
       let ownSpendFrames = 0 // frames the shared reducer counts as the child's own spend
       let consultFailed = false // fail(): abort, cap, stream/stdin error; or spawn error
       let epochAborted = false
@@ -1028,7 +999,6 @@ export function createAdvisor({ env = process.env, deps = {} } = {}) {
             const reducer = createStreamReducer()
             const pushFrame = (frame: any) => {
               if (carriesOwnSpend(frame)) ownSpendFrames += 1
-              if (ownSpendIncomplete(frame)) usageIncomplete = true
               reducer.push(frame)
             }
             let stdout = '', settled = false, streamBytes = 0
@@ -1037,8 +1007,8 @@ export function createAdvisor({ env = process.env, deps = {} } = {}) {
             const outDecoder = new StringDecoder('utf8'), errDecoder = new StringDecoder('utf8')
             const childResult = await new Promise((resolveChild, rejectChild) => {
               let timeout, killTimer, hardTimer, failure = null
-              // Every failure carries whatever spend was already folded: a measured
-              // cost is never erased because a LATER frame went wrong.
+              // Preserve a complete fold on transport failure. An incomplete usage
+              // frame still invalidates the fold.
               const settle = (error, value) => {
                 if (settled) return; settled = true
                 cancelTimeout(timeout); cancelTimeout(killTimer); cancelTimeout(hardTimer)
@@ -1144,11 +1114,11 @@ export function createAdvisor({ env = process.env, deps = {} } = {}) {
       // total, and the usage writer would refuse it and lose the fact.
       const aggregateSafe = foldedUsage !== null && ['billed_input_tokens', 'billed_output_tokens', 'billed_cache_write_tokens', 'billed_cache_read_tokens']
         .every((key) => Number.isSafeInteger(foldedUsage[key]) && foldedUsage[key] >= 0)
-      const spendMeasured = foldedUsage !== null && ownSpendFrames > 0 && !usageIncomplete
-        && !consultFailed && !epochAborted && !parseFault && !uncleanExit && aggregateSafe
+      const spendMeasured = aggregateSafe && !consultFailed && !epochAborted && !parseFault && !uncleanExit
+      const usageReason = spendMeasured ? null : ownSpendFrames === 0 ? 'usage-unavailable' : 'usage-incomplete'
       {
         consultPayload.usage = foldedUsage
-        if (foldedUsage === null) consultPayload.usage_reason = 'usage-unavailable'
+        if (foldedUsage === null) consultPayload.usage_reason = usageReason
         // #1535 keeps the fold on failure paths; it is labelled, never priced.
         else if (!spendMeasured) consultPayload.usage_partial = true
       }
@@ -1166,8 +1136,9 @@ export function createAdvisor({ env = process.env, deps = {} } = {}) {
         const usagePayload = {
           consult_id: consultId, run_started_at: consultPayload.run_started_at, role,
           model: consultPayload.model, model_id: cell.id, provider: cell.provider, agent: cell.agent, effort: cell.effort, usage: spendMeasured ? foldedUsage : null,
-          usage_reason: spendMeasured ? null : ownSpendFrames === 0 ? 'usage-unavailable' : 'usage-incomplete',
-        }; usagePayload.provider = cell.provider; appendAdvisorRow('advisor_usage', usagePayload)
+          usage_reason: usageReason,
+        }
+        appendAdvisorRow('advisor_usage', usagePayload)
       }
       if (!liveGeneration(captured)) return { ran: true, accepted: false, judgment: null, codes }
       if (codes.length || !judgment) {
@@ -1234,53 +1205,8 @@ export function createAdvisor({ env = process.env, deps = {} } = {}) {
     return undefined
   }
 
-  // Snapshot the advisor state for inspection and restoration.
-  function exportState() {
-    return {
-      context_epoch: contextEpoch, context_row_epoch: contextRowEpoch, calls, consults, growth_baseline: growthBaseline,
-      diff_baseline_lines: diffBaselineLines, pre_return_spent: preReturnSpent, pre_return_maybe_spent: preReturnMaybeSpent !== false,
-      call_ordinals: [...callOrdinals], fired: [...fired], failure_counts: [...failureCounts],
-      injected: [...injected], dedupe: [...dedupe],
-      delta: delta.map((entry) => ({ text: entry.text, redactions: entry.redactions || {} })),
-      pending: [...pending].map(([id, triggers]) => [id, triggers.map((entry) => ({ trigger: entry.trigger, call_ordinal: entry.call_ordinal, queued_at: entry.queued_at }))]),
-    }
-  }
-
-  function importState(state) {
-    const pairs = (value) => { if (!Array.isArray(value) || !value.every((pair) => Array.isArray(pair) && pair.length === 2)) throw new Error('advisor state is malformed'); return value }
-    const strings = (value) => { if (!Array.isArray(value) || !value.every((item) => typeof item === 'string')) throw new Error('advisor state is malformed'); return value }
-    const key = (value) => { if (value !== null && typeof value !== 'string') throw new Error('advisor state is malformed'); return value }
-    if (!state || typeof state !== 'object' || !Number.isSafeInteger(state.calls) || state.calls < 0 || !Number.isSafeInteger(state.consults) || state.consults < 0) throw new Error('advisor state is malformed')
-    const growth = state.growth_baseline
-    if (growth !== null && !(growth && Number.isFinite(growth.bytes) && typeof growth.truncated === 'boolean')) throw new Error('advisor state is malformed')
-    const diffBase = state.diff_baseline_lines === undefined ? null : state.diff_baseline_lines
-    if (diffBase !== null && !(Number.isFinite(diffBase) && diffBase >= 0)) throw new Error('advisor state is malformed')
-    const spent = state.pre_return_spent === undefined ? false : state.pre_return_spent
-    const maybeSpent = state.pre_return_maybe_spent === undefined ? false : state.pre_return_maybe_spent
-    if (typeof spent !== 'boolean' || typeof maybeSpent !== 'boolean') throw new Error('advisor state is malformed')
-    const ordinals = pairs(state.call_ordinals), counts = pairs(state.failure_counts)
-    if (!ordinals.every(([id, ordinal]) => typeof id === 'string' && Number.isSafeInteger(ordinal)) || !counts.every(([id, count]) => typeof id === 'string' && Number.isSafeInteger(count))) throw new Error('advisor state is malformed')
-    // The judgment channel's delta and the triggers queued for the next result ride along when the host stores them.
-    const storedDelta = state.delta === undefined ? [] : state.delta
-    if (!Array.isArray(storedDelta) || !storedDelta.every((entry) => entry && typeof entry.text === 'string' && entry.redactions && typeof entry.redactions === 'object' && !Array.isArray(entry.redactions)
-      && Object.values(entry.redactions).every((count) => Number.isSafeInteger(count) && count >= 0))) throw new Error('advisor state is malformed')
-    const storedPending = state.pending === undefined ? [] : pairs(state.pending)
-    if (!storedPending.every(([id, triggers]) => typeof id === 'string' && Array.isArray(triggers)
-      && triggers.every((entry) => entry && TRIGGERS.includes(entry.trigger) && Number.isSafeInteger(entry.call_ordinal) && (entry.queued_at === undefined || Number.isFinite(entry.queued_at))))) throw new Error('advisor state is malformed')
-    contextEpoch = key(state.context_epoch); contextRowEpoch = key(state.context_row_epoch)
-    delta = storedDelta.map((entry) => ({ ...entryFromText(entry.text), redactions: { ...entry.redactions } })).filter((entry) => entry.text)
-    anchors = new Set(delta.flatMap((item) => item.anchors))
-    pending = new Map(storedPending.map(([id, triggers]) => [id, triggers.map((entry) => ({ trigger: entry.trigger, call_ordinal: entry.call_ordinal, queued_at: entry.queued_at ?? nowMs() }))]))
-    calls = state.calls; consults = state.consults; growthBaseline = growth
-    diffBaselineLines = diffBase; preReturnSpent = spent; preReturnMaybeSpent = maybeSpent ? {} : false
-    callOrdinals.clear(); for (const [id, ordinal] of ordinals) callOrdinals.set(id, ordinal)
-    failureCounts = new Map(counts)
-    fired = new Set(strings(state.fired)); injected = new Set(strings(state.injected)); dedupe = new Set(strings(state.dedupe))
-  }
-
   return {
-    onToolCall, onToolResult, exportState, importState,
-    notes: () => [...notes],
+    onToolCall, onToolResult,
     settled: async () => { await Promise.allSettled([...inFlight]) },
   }
 }

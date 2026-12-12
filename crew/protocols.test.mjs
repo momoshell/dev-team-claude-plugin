@@ -237,7 +237,9 @@ test('AR2-AR4 refuses retired agent fields and extensions, accepts retained exte
     if (expected instanceof RegExp) assert.match(defects[0], expected)
     else assert.deepEqual(defects, expected)
   }
-  assert.deepEqual(parseAgent(agent({ extensions: ['readgate', 'skeletonread', 'subagent', 'fff'] })).defects, [])
+  assert.deepEqual(parseAgent(agent({ extensions: ['readgate', 'subagent', 'fff'] })).defects, [])
+  assert.deepEqual(defectsOf({ extensions: ['skeletonread'] }, 'extensions'), ['extensions cannot grant skeletonread to pi'])
+  assert.deepEqual(parseAgent(agent({ agent: 'muse', extensions: ['readgate', 'skeletonread', 'subagent', 'fff'] })).defects, [])
 })
 
 // MUTATION: add fallback back to AGENT_FIELDS.
@@ -344,6 +346,11 @@ test('P5 advisor objects are closed and complete', () => {
 
 // MUTATION: validate only the base fields and a tier override can seat an unknown effort or agent.
 test('P5 tier overrides are validated by path', () => {
+  const skeleton = { extensions: ['skeletonread'] }
+  const refused = ['tiers.judge.extensions cannot grant skeletonread to pi']
+  assert.deepEqual(parseAgent(agent({ tiers: { judge: skeleton } })).defects, refused)
+  assert.deepEqual(parseAgent(agent({ agent: 'muse', ...skeleton, tiers: { judge: { agent: 'pi' } } })).defects, refused)
+  assert.deepEqual(parseAgent(agent({ agent: 'muse', ...skeleton, tiers: { judge: { agent: 'pi', extensions: ['readgate'] } } })).defects, [])
   assert.ok(defectsOf({ tiers: { ultra: { effort: 'high' } } }, 'tiers.ultra is not a tier').length)
   assert.ok(defectsOf({ tiers: { judge: { effort: 'nope' } } }, 'tiers.judge.effort').length)
   assert.ok(defectsOf({ tiers: { judge: { surprise: 'x' } } }, 'tiers.judge.surprise').length)

@@ -110,11 +110,30 @@ work early, not pass a lane; the suite stays the initial gate. ADR-055's 2026-11
 one publishing exception: a lock-file recheck runs fast checks after proof
 before it can skip repeating the suite.
 
+**Amendment (2026-12-04, #2659 decision 5; clarified 2026-12-12, #2723 and #2747):**
+The immediate retry uses the same time budget as the first attempt. Remeasure
+the tree before retrying or reusing a result. Reuse an exhausted timeout only
+for the same command on the same known tree. A changed or unknown tree gets a
+fresh attempt and, on timeout, one retry. Verification discloses a timeout only
+when it is the command's latest result.
+
+**Amendment (2026-12-12, #2602):** Before sending a measured fast-check failure
+for repair, run the configured checks on the detached rebase target, after any
+project `worktreeSetup` and without the lane's changes. Do this at most once
+per target SHA. A measured base failure stops `base-red`
+with `onto`, `command` and `outputTail`, without a seat turn. A green or
+unmeasured base leaves the ordinary routing unchanged.
+
+**Amendment (2026-12-12, #2722):** The [ADR-058 proof timeout retry](README.md)
+is separate from fast checks and from the sleep re-run. Only an all-timeout
+set of unproven rows gets one retry at a larger budget.
+
 ### 2. The loops
 
 Every loop rebases onto `main` before the build, runs the ADR-053 proof (each acceptance id red on base, green on the
 build, red under its kill-mutation), runs the suite (subject to §1's re-run exceptions), and puts a passing review's
-`should-fix` findings into the PR body.
+`should-fix` findings into the PR body. The 2026-12-12 amendment to ADR-055
+(#2740) adds `## Quality` for report-only items, separate from open points.
 
 ```
 mechanical:  brief -> rebase -> build -> prove -> suite -> PR
@@ -322,5 +341,19 @@ turns are allowed per run; a third repairable red stops `ci-red`.
 
 The journal separates waits, reruns and base comparisons in `ci` check rows.
 `crew steps` counts waits as CI checks and repeat `ci-repair` builders as
-`ci-red`. A terminal stop still leaves the PR open for manual recovery. Lane
-mode and finish publication are unchanged.
+`ci-red`. A terminal stop does not close the PR. Lane mode and finish
+publication are unchanged.
+
+**Amendment (2026-12-12, issues #2546 and #2750):** After a confirmed CI repair
+push, an open PR can still report the parent head. Allow up to ten awake minutes
+for it to catch up, without counting checks on the stale head. On the expected
+head, a matching green report can pass after merge, but not after an unmerged
+close. Otherwise a non-open PR stops `ci-unmeasured` with detail `pr-not-open`.
+
+## Amendment 2026-12-12: cap active lanes per checkout (#2725 and #2738)
+
+Optional `maxActiveLanes` in `.crew/project.json` is a positive safe integer.
+At capacity, `crew start` and a slot-taking `crew finish --return` refuse with
+`max-active-lanes`. The count is shared across the checkout's worktrees. Active
+runs use slots; a parked CI wait does not. Recording a `chain` decision for a
+stopped overlap does not take a slot; returning to work does.

@@ -159,6 +159,11 @@ is uncounted and runs even at a spent cap; a passed identical tree can reuse rev
 instead. A first-round base move still requires a full, counted review. The
 post-suite moved-head recheck review remains uncounted.
 
+**Clarification (2026-12-04, #2671):** [ADR-055 §6](adr-055-planner-defines-the-work.md#6-the-loops)
+also allows conflict prediction after fast checks and any required proof. If a
+predicted conflict moves the base, a needed finish suite-repair review still
+runs uncounted after the renewed checks.
+
 ## Amendment 3 (2026-11-15)
 
 The guidance file given to `--return` stays in force for the whole pass. Every builder turn and lead consult of that pass carries the `finish-return` item. It outranks the plan and lead rulings where they differ. Reviewer and conflict turns do not receive it. A new `--return` replaces the previous guidance. See issue #2384.
@@ -189,3 +194,19 @@ this way again. After a build, `--return` starts a post-build finish pass with
 its own review cap and check order; it stops at `finish-ready` for `--accept`.
 Post-build finish passes still cannot reopen planning. A post-build plan gap needs
 abandon, discard and restart from the brief.
+
+## Amendment 2026-12-12: republish a conflicting PR (`--rebase`, #2627 and #2720)
+
+`crew finish <lane> --rebase` starts a publishing pass for a quiet, done lane,
+not a return of stopped work. It requires a clean checkout on the lane branch
+and the matching open, conflicting PR. The replacement push uses a lease on
+the admitted PR head and confirms the new remote head.
+
+For a crew publication, admission uses the journal's published head and base
+evidence. A builder-resolved conflict gets fresh proof for named tests and a
+full review; a clean rebase uses the publishing recheck scope. The pass
+refreshes the PR body. For an operator publication recorded with `crew record-pr`,
+admission pins the live PR head only if it matches the local branch tip. This
+path skips proof and review and leaves the body unchanged. The pass runs fast
+checks and uses the local suite in lane mode or required PR checks in CI mode.
+A CI failure on the `record-pr` path stops for the operator, without CI repair.

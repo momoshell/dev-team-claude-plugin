@@ -1,6 +1,6 @@
 # ADR-055 — The planner defines the work, code checks red and green, the reviewer judges
 
-**Status:** builder (§3) and planner (§2) parts ratified 2026-11-03 by operator decision on `~/.crew/reviews/adr-055-readout-2026-11-03.md`; §1, §7, §8 and §12 ratified 2026-11-04 by operator decision D14 in `~/.crew/reviews/codebase-2026-11-04.md`; §6 pre-check base refresh (#2403), first-round-only refresh (#2433) and concurrent judge reviews (#2425) ratified 2026-11-16 by operator decision; 2026-11-17 amendment (#2437) supersedes §§2–3 test selection and §10's logic mandate and extends §5 review with the no-test default; 2026-11-18 amendment (#2459) records §6 pending build-suite cancellation; clarifications 2026-11-17 (#2438, tests named in issues) and 2026-11-16 (#2419, retired brief suite and escalation/review counting) record the current rules; §6 round budgets stay proposed until about 10 lanes run on b1514's round budgets; §12 amendment 2026-12-01 (#2614): unnamed interfaces or harness shapes and planner split proposals over verification infrastructure (#2615) require an operator decision · **Owner:** operator ·
+**Status:** builder (§3) and planner (§2) parts ratified 2026-11-03 by operator decision on `~/.crew/reviews/adr-055-readout-2026-11-03.md`; §1, §7, §8 and §12 ratified 2026-11-04 by operator decision D14 in `~/.crew/reviews/codebase-2026-11-04.md`; §6 pre-check base refresh (#2403), first-round-only refresh (#2433) and concurrent judge reviews (#2425) ratified 2026-11-16 by operator decision; 2026-11-17 amendment (#2437) supersedes §§2–3 test selection and §10's logic mandate and extends §5 review with the no-test default; 2026-11-18 amendment (#2459) records §6 pending build-suite cancellation; clarifications 2026-11-17 (#2438, tests named in issues) and 2026-11-16 (#2419, retired brief suite and escalation/review counting) record the current rules; §6 round budgets stay proposed until about 10 lanes run on b1514's round budgets; §12 amendment 2026-12-01 (#2614): unnamed interfaces or harness shapes and planner split proposals over verification infrastructure (#2615) require an operator decision; §5 amendment 2026-12-12 (#2740): report-only `quality` list · **Owner:** operator ·
 **Relates to:** ADR-052 (P1 brief, P3 acceptance gate, §6 the loop), ADR-053 (rejected here), ADR-054 (amended
 here), ADR-038 (superseded here), ADR-030 (superseded here), ADR-051 (finish shape), ADR-048 and ADR-049 (superseded
 here)
@@ -119,6 +119,7 @@ After PR-Agent and qodo-skills (ideas only):
   `end_line` and `uncertain` (what was not verified). Findings are ranked, at most five per round, the rest counted.
   The reviewer reports only what it can explain with a concrete scenario, and does not flag style, docstrings, type
   hints or "verify" requests.
+- **Quality:** a separate report-only list (see the 2026-12-12 amendment, #2740).
 - **Failure modes:** up to three, each with what breaks, where, the trigger, whether a test detects it, and whether
   this change covers it.
 - **Coverage:** the review states what it read; a partial review is incomplete, never a pass.
@@ -343,6 +344,7 @@ Everything else goes to the seat that can fix it:
 Code holds the rule:
 
 - Amended 2026-11-04, operator direction (b1526, b1528, b1533, b1539): a rebase conflict before publishing, or a finish base conflict, gets one builder conflict turn per run. A resolved head takes the moved-head recheck; an unresolved turn is undone and stops `rebase-conflict`, as does a conflict after the turn is spent.
+- The 2026-12-12 clarification to the conflict-turn amendment (#2601) distinguishes a kept rebase from its turn's outcome.
 - An `escalate` from any seat carries `details.question`, the decision it needs from the operator. An `escalate`
   without one is a bounce to the same seat.
 
@@ -532,6 +534,13 @@ conflict after the third turn, or an unresolved turn stops `rebase-conflict` wit
 the existing cleanup. The moved-head recheck and review and suite bounds are
 unchanged.
 
+**Clarification (2026-12-12, #2601):** Measure the rebase after every builder
+conflict turn. Keep a completed, clean rebase regardless of the turn status.
+On that head, an escalation stops `seat-escalated` with the builder's question;
+an `insufficient` return with a plan gap may go to the lead. Otherwise use the
+moved-head recheck. Undo an unfinished or dirty rebase before stopping, unless
+cleanup cannot be proven.
+
 ## Amendment 2026-11-21: proof-only recheck after a disjoint publishing rebase (#2532)
 
 The operator keeps the publishing rebase and narrows the earlier moved-head
@@ -582,6 +591,11 @@ full, not scoped, and no seat reuses an earlier pass; the `recheck-scope` row
 records `scope: "measured"`, `review: "full"` and `reason: "fast-check-write"`
 (#2540). Every other fallback keeps the scoped review.
 
+**Amendment (2026-12-12, #2602):** A red lock-file fast check can stop the lane
+before fallback. So can disjoint, lock-file or post-commit reproof if every
+unproven row has `no-report` on the build side. In either case the loop stops
+`base-red` when the rebase target fails its own fast checks (ADR-054 §1).
+
 If the checks pass, the reviewer (and the tech-lead on judge) performs a scoped
 review without starting the suite or reusing an earlier pass. A request for
 changes returns the lane to the uncommitted builder path on the new base, with
@@ -624,3 +638,14 @@ code in another repository must read the format, or a person must keep and edit
 the file. A reader in the same repository does not qualify on its own; update
 it in the same lane instead of adding a test solely for it. The existing-coverage
 condition and the bug-fix, data-loss and security-boundary exceptions still apply.
+
+## Amendment 2026-12-12: report-only quality list (#2740)
+
+Done reviewer and tech-lead returns must include `quality`, even if empty. Items are
+`reuse` (cite existing code) or `shape` (suggest a simpler structure). Each role
+can return up to three items per round, separate from the findings limit. These
+items do not affect the verdict or go into repair feedback.
+
+The PR body prints nonempty output under `## Quality`, after `## Open points`
+when present. It carries items from earlier reviews and keeps the latest item
+for each class and location (#2747).

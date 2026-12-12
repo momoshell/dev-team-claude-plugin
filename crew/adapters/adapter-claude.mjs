@@ -1,11 +1,13 @@
 import { readFileSync as fsReadFileSync, realpathSync, existsSync, cpSync, mkdirSync, statSync, writeFileSync, appendFileSync, rmSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
-import { isAbsolute, join, basename, dirname } from 'node:path'
+import { isAbsolute, join, dirname } from 'node:path'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { journalPathOf } from '../pi/context-layout.mjs'
 import { resolveNodeBinary } from '../acp/resolve-binary.mjs'
-import { isInside } from '../lane-core.mjs'
+import { refuse } from '../acp/refusal.mjs'
+import { copySeatSkill, preflightSeatSkills, skillDirName } from './seat-skills.mjs'
+import { hookDeny, invokedDirectly, isInside, readHookInput } from '../../hooks/hook-helpers.mjs'
 
 const require = createRequire(import.meta.url)
 let sharedFffSearchProgram
@@ -28,16 +30,6 @@ function fffEnvironment(grants, nodeBin) {
     CREW_FFF: hasFffGrant(grants) ? '1' : '0',
     CREW_FFF_NODE: hasFffGrant(grants) ? nodeBin : '',
     CREW_FFF_HOOK: hasFffGrant(grants) ? FFF_HOOK_PATH : '',
-  }
-}
-
-function hookDeny(reason) {
-  return {
-    hookSpecificOutput: {
-      hookEventName: 'PreToolUse',
-      permissionDecision: 'deny',
-      permissionDecisionReason: reason,
-    },
   }
 }
 
@@ -130,18 +122,9 @@ export function scoutHookDecision(payload, { env = process.env, writeFile = writ
   return reason ? hookDeny(reason) : undefined
 }
 
-function invokedDirectly() {
-  try {
-    if (!process.argv[1]) return false
-    return realpathSync(process.argv[1]) === realpathSync(FFF_HOOK_PATH)
-  } catch {
-    return process.argv[1] === FFF_HOOK_PATH
-  }
-}
-
 function runHook() {
   let raw
-  try { raw = fsReadFileSync(0, 'utf8') } catch { raw = undefined }
+  try { raw = readHookInput() } catch { raw = undefined }
   let payload = raw
   if (typeof raw === 'string') {
     try { payload = raw.trim() ? JSON.parse(raw) : undefined } catch { payload = undefined }
@@ -152,7 +135,7 @@ function runHook() {
   if (decision !== undefined) process.stdout.write(`${JSON.stringify(decision)}\n`)
 }
 
-if (invokedDirectly()) runHook()
+if (invokedDirectly(FFF_HOOK_PATH)) runHook()
 
 function allowedTools(tools, grants = NO_GRANTS) {
   return [...new Set([...String(tools || '').split(','), ...(grants?.tools || [])].filter(Boolean))].join(',')
@@ -173,10 +156,7 @@ function deniedTools(deny, grants = NO_GRANTS) {
 
 function assertSupportedGrants(grants = NO_GRANTS) {
   if ((grants?.extensions?.length ?? 0) > 0 || grants?.advisor === true) {
-    throw Object.assign(
-      new Error(`adapter-claude cannot express grants ${JSON.stringify({ extensions: grants.extensions, advisor: grants.advisor })} — refusing to boot a silently weaker seat [grant-unsupported]`),
-      { reason: 'grant-unsupported' },
-    )
+    throw refuse('grant-unsupported', `adapter-claude cannot express grants ${JSON.stringify({ extensions: grants.extensions, advisor: grants.advisor })} — refusing to boot a silently weaker seat`)
   }
 }
 
@@ -188,12 +168,6 @@ function skillsPluginDir({ taskDir, role } = {}) {
     throw new Error(`adapter-claude.skillsPluginDir: role must be non-blank, got ${JSON.stringify(role)}`)
   }
   return join(taskDir, 'claude-skills', role)
-}
-
-function skillDirName(source) {
-  const base = basename(String(source))
-  if (base === 'SKILL.md') return basename(dirname(String(source)))
-  return base.endsWith('.md') ? base.slice(0, -3) : base
 }
 
 function seatSkillFiles({ taskDir, role, grants } = {}) {
@@ -219,10 +193,7 @@ function assertInsideTaskDir(root, taskDir, deps) {
     const real = REAL(probe, deps)
     if (real !== null) {
       if (!isInside(realTask, real, `${realTask}/`)) {
-        throw Object.assign(
-          new Error(`adapter-claude refuses to materialise skills at ${JSON.stringify(root)}: ${JSON.stringify(probe)} resolves to ${JSON.stringify(real)}, outside the task dir ${JSON.stringify(realTask)} — refusing to write outside the seat [grant-unsupported]`),
-          { reason: 'grant-unsupported' },
-        )
+        throw refuse('grant-unsupported', `adapter-claude refuses to materialise skills at ${JSON.stringify(root)}: ${JSON.stringify(probe)} resolves to ${JSON.stringify(real)}, outside the task dir ${JSON.stringify(realTask)} — refusing to write outside the seat`)
       }
       return
     }
@@ -240,45 +211,20 @@ export function writeSeatSkills({ taskDir, role, grants } = {}, deps = {}) {
   const write = deps.writeFileSync ?? writeFileSync
   const rm = deps.rmSync ?? rmSync
   const stat = deps.statSync ?? statSync
-  const seen = new Map()
-  for (const source of skills) {
-    const name = skillDirName(source)
-    // A granted source must be a readable FILE. A directory named SKILL.md satisfies
-    // existsSync and produces a plugin the CLI does not load.
-    let sourceStat
-    try { sourceStat = stat(String(source)) } catch (error) {
-      throw Object.assign(
-        new Error(`adapter-claude cannot read granted skill ${JSON.stringify(String(source))} (${error?.message ?? error}) — refusing to boot a silently weaker seat [grant-unsupported]`),
-        { reason: 'grant-unsupported' },
-      )
-    }
-    if (!sourceStat.isFile()) {
-      throw Object.assign(
-        new Error(`adapter-claude granted skill ${JSON.stringify(String(source))} is not a file — refusing to boot a seat whose skill the CLI will not load [grant-unsupported]`),
-        { reason: 'grant-unsupported' },
-      )
-    }
-    // Case-insensitive, because APFS and NTFS are: two names differing only in case
-    // become ONE destination, and the second copy replaces the first without a word.
-    const key = name.toLowerCase()
-    if (seen.has(key)) {
-      throw Object.assign(
-        new Error(`adapter-claude cannot materialise duplicate skill name ${JSON.stringify(name)}: it collides with ${JSON.stringify(seen.get(key))}, which differs only in case on a case-insensitive filesystem — refusing to boot an ambiguous seat [grant-unsupported]`),
-        { reason: 'grant-unsupported' },
-      )
-    }
-    seen.set(key, name)
-  }
+  const entries = preflightSeatSkills([...skills], {
+    stat, sourcePath: String,
+    unreadable: (source, error) => refuse('grant-unsupported', `adapter-claude cannot read granted skill ${JSON.stringify(source)} (${error?.message ?? error}) — refusing to boot a silently weaker seat`),
+    invalid: (source) => refuse('grant-unsupported', `adapter-claude granted skill ${JSON.stringify(source)} is not a file — refusing to boot a seat whose skill the CLI will not load`),
+    duplicate: (name, prior) => refuse('grant-unsupported', `adapter-claude cannot materialise duplicate skill name ${JSON.stringify(name)}: it collides with ${JSON.stringify(prior)}, which differs only in case on a case-insensitive filesystem — refusing to boot an ambiguous seat`),
+  })
   const root = skillsPluginDir({ taskDir, role })
   assertInsideTaskDir(root, taskDir, deps)
   rm(root, { recursive: true, force: true })
   mkdir(root, { recursive: true })
-  for (const source of skills) {
-    const name = skillDirName(source)
-    const destDir = join(root, 'skills', name)
+  for (const entry of entries) {
+    const destDir = join(root, 'skills', entry.name)
     mkdir(destDir, { recursive: true })
-    if (basename(String(source)) === 'SKILL.md') cp(dirname(String(source)), destDir, { recursive: true })
-    else cp(String(source), join(destDir, 'SKILL.md'))
+    copySeatSkill(entry, destDir, cp)
   }
   mkdir(join(root, '.claude-plugin'), { recursive: true })
   write(join(root, '.claude-plugin', 'plugin.json'), JSON.stringify({
@@ -294,10 +240,7 @@ function assertSkillsMaterialised({ taskDir, role, grants } = {}) {
   if (skills.length === 0) return
   for (const skillFile of seatSkillFiles({ taskDir, role, grants })) {
     if (!existsSync(skillFile)) {
-      throw Object.assign(
-        new Error(`adapter-claude skills not materialised at ${JSON.stringify(skillFile)} — refusing to boot a silently weaker seat [grant-unsupported]`),
-        { reason: 'grant-unsupported' },
-      )
+      throw refuse('grant-unsupported', `adapter-claude skills not materialised at ${JSON.stringify(skillFile)} — refusing to boot a silently weaker seat`)
     }
   }
 }
@@ -306,7 +249,7 @@ function claudeAgents(grants) {
   if (!grants?.agents?.length) return undefined
   const native = JSON.parse(fsReadFileSync(SCOUT_DEFINITION, 'utf8'))
   return Object.fromEntries(grants.agents.map(({ name, def }) => {
-    if (name !== native.name) throw Object.assign(new Error(`adapter-claude has no native definition for ${JSON.stringify(name)} [grant-unsupported]`), { reason: 'grant-unsupported' })
+    if (name !== native.name) throw refuse('grant-unsupported', `adapter-claude has no native definition for ${JSON.stringify(name)}`)
     const { description, prompt } = JSON.parse(fsReadFileSync(def, 'utf8'))
     return [name, { description, prompt, tools: native.tools, disallowedTools: native.disallowedTools, model: native.model.split('/').at(-1) }]
   }))

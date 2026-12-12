@@ -44,27 +44,28 @@ test('skill-gate is a selector module with no hook entry point', () => {
   assert.equal(result.stderr, '')
 })
 
-test('RP1 strict delivery and slice references validate', () => {
-  // MUTATION: break SKILL_ENTRY_RE so dev-team:alpha#ref is refused even with its reference file present.
+test('RP1 strict map validation requires the whole skill file', () => {
   const dir = scratchDir('skill-gate-rp1-')
-  mkdirSync(join(dir, 'skills', 'alpha', 'references'), { recursive: true })
-  writeFileSync(join(dir, 'skills', 'alpha', 'references', 'ref.md'), '# ref\n')
-  const good = { version: 1, exempt: ['docs/**'], rules: [{ when: { roles: ['builder'] }, delivery: 'inline', skills: ['dev-team:alpha#ref'] }] }
-  assert.equal(validateMap(good, dir, { requireSkillFiles: true }), true)
-  assert.equal(validateMap({ version: 1, exempt: ['docs/**'], rules: [{ when: { roles: ['builder'] }, delivery: 'eager', skills: ['dev-team:alpha#ref'] }] }, dir, { requireSkillFiles: true }), false)
-  assert.equal(validateMap({ version: 1, exempt: ['docs/**'], rules: [{ when: { roles: ['builder'] }, delivery: 'inline', skills: ['dev-team:alpha#ref'], surprise: true }] }, dir, { requireSkillFiles: true }), false)
-  assert.equal(validateMap({ version: 1, exempt: ['docs/**'], rules: [{ when: { roles: ['builder'] }, delivery: 'inline', skills: ['dev-team:alpha#missing'] }] }, dir, { requireSkillFiles: true }), false)
-  assert.equal(validateMap({ version: 1, exempt: ['docs/**'], rules: [{ when: { roles: ['builder'] }, delivery: 'inline', skills: ['dev-team:alpha#missing'] }] }, dir, { requireSkillFiles: false }), true)
+  mkdirSync(join(dir, 'skills', 'alpha'), { recursive: true })
+  writeFileSync(join(dir, 'skills', 'alpha', 'SKILL.md'), '# alpha\n')
+  const rule = { when: { roles: ['builder'] }, skills: ['dev-team:alpha'] }
+  const map = { version: 1, exempt: ['docs/**'], rules: [rule] }
+  const withRule = (changes) => ({ ...map, rules: [{ ...rule, ...changes }] })
+  assert.equal(validateMap(map, dir, { requireSkillFiles: true }), true)
+  assert.equal(validateMap(withRule({ delivery: 'eager' }), dir, { requireSkillFiles: true }), false)
+  assert.equal(validateMap(withRule({ surprise: true }), dir, { requireSkillFiles: true }), false)
+  const missing = withRule({ skills: ['dev-team:missing'] })
+  assert.equal(validateMap(missing, dir, { requireSkillFiles: true }), false)
+  assert.equal(validateMap(missing, dir, { requireSkillFiles: false }), true)
 })
 test('RP3 M1 shipped role packs pin exactly', () => {
-  // MUTATION: flip the prose-plain rule's delivery from grant to inline.
   assert.deepEqual(JSON.parse(readFileSync(join(ROOT, MAP_PATH), 'utf8')), { version: 1, exempt: ['docs/audits/**'], rules: [
-    { when: { roles: ['reviewer', 'tech-lead'] }, delivery: 'inline', skills: ['dev-team:pr-review'] },
+    { when: { roles: ['reviewer', 'tech-lead'] }, skills: ['dev-team:pr-review'] },
     { when: { paths: ['**/*.mjs', '**/*.js', '**/*.ts', '**/*.tsx', '**/*.rs', '**/*.py', '**/*.svelte'], roles: ['builder', 'reviewer', 'tech-lead'] }, skills: ['dev-team:code-less'] },
     { when: { paths: ['crew/**/*.mjs', 'crew/**/*.ts', 'scripts/**/*.mjs', 'hooks/**/*.mjs'], roles: ['builder', 'reviewer', 'tech-lead'] }, skills: ['dev-team:backend-node'] },
     { when: { paths: ['visualizer/**/*.js', 'visualizer/**/*.mjs', 'visualizer/**/*.css'], roles: ['builder', 'reviewer', 'tech-lead'] }, skills: ['dev-team:frontend-svelte'] },
     { when: { paths: ['visualizer/**/*.css'], roles: ['builder', 'reviewer', 'tech-lead'] }, skills: ['dev-team:ui-design', 'dev-team:ux'] },
-    { when: { paths: ['docs/**/*.md', 'skills/**/*.md', 'crew/agents/**/*.md'], roles: ['builder', 'reviewer', 'tech-lead'] }, delivery: 'grant', skills: ['dev-team:prose-plain'] },
+    { when: { paths: ['docs/**/*.md', 'skills/**/*.md', 'crew/agents/**/*.md'], roles: ['builder', 'reviewer', 'tech-lead'] }, skills: ['dev-team:prose-plain'] },
     { when: { paths: ['**/*.test.*', '**/*.spec.*', '**/tests/**/*.rs', '**/*_test.*'], roles: ['builder'] }, skills: ['dev-team:test-economy'] },
     { when: { paths: ['**/*.test.*', '**/*.spec.*', '**/tests/**/*.rs', '**/*_test.*'], roles: ['reviewer', 'tech-lead'] }, skills: ['dev-team:test-strength'] },
     { when: { paths: ['**/*.svelte'], roles: ['builder', 'reviewer', 'tech-lead'] }, skills: ['dev-team:frontend-svelte', 'dev-team:ui-design', 'dev-team:ux'] },
@@ -101,9 +102,10 @@ test('SF1: builder and reviewer get no role-only skill but pr-review', () => {
 test('SF2: code-less follows source files in any layout', () => {
   const { map } = loadMap(ROOT)
   for (const role of ['builder', 'reviewer']) {
+    const path = 'skills/code-less/SKILL.md'
+    assert.ok(!resolveSeatSkills({ map, role, files: null }).skills.includes(path), role)
     for (const file of ['src/a.mjs', 'lib/a.js', 'app/a.ts', 'ui/a.tsx', 'src/main.rs', 'a.py', 'pkg/a.py', 'web/App.svelte']) {
-      const entries = resolveSeatSkills({ map, role, files: [file] }).entries
-      assert.ok(entries.some((entry) => entry.path === 'skills/code-less/SKILL.md' && entry.selected_by === 'map-path'), `${role} ${file}`)
+      assert.ok(resolveSeatSkills({ map, role, files: [file] }).skills.includes(path), `${role} ${file}`)
     }
     for (const file of ['docs/x.md', 'docs/audits/a.ts']) {
       assert.ok(!resolveSeatSkills({ map, role, files: [file] }).skills.includes('skills/code-less/SKILL.md'), `${role} ${file}`)
@@ -115,10 +117,12 @@ test('SF2: code-less follows source files in any layout', () => {
 test('LG3: generic file types select whole skills in any layout', () => {
   const { map } = loadMap(ROOT)
   for (const [role, skill] of [['builder', 'test-economy'], ['reviewer', 'test-strength']]) {
+    const path = `skills/${skill}/SKILL.md`
+    assert.ok(!resolveSeatSkills({ map, role, files: null }).skills.includes(path), role)
     for (const file of ['a.test.ts', 'pkg/a.test.js', 'nested/a.test.mjs', 'a.spec.js', 'pkg/a.spec.mjs', 'a.spec.ts', 'tests/a.rs', 'crates/x/tests/deep/a.rs', 'a_test.go', 'pkg/a_test.go', 'a_test.rs', 'pkg/a_test.rs']) {
-      const entries = resolveSeatSkills({ map, role, files: [file] }).entries
-      assert.ok(entries.some((entry) => entry.path === `skills/${skill}/SKILL.md` && entry.selected_by === 'map-path'), file)
-      assert.ok(!entries.some((entry) => entry.path === 'skills/qa-test-writing/SKILL.md'), file)
+      const skills = resolveSeatSkills({ map, role, files: [file] }).skills
+      assert.ok(skills.includes(path), file)
+      assert.ok(!skills.includes('skills/qa-test-writing/SKILL.md'), file)
     }
     for (const file of ['App.svelte', 'ui/components/App.svelte']) {
       const skills = resolveSeatSkills({ map, role, files: [file] }).skills
@@ -135,7 +139,7 @@ test('SK3 and SK4: no qa-test-writing or planner grants', () => {
   const { map } = loadMap(ROOT)
   for (const rule of map.rules) {
     assert.ok(!rule.when.roles?.includes('planner'))
-    assert.ok(!rule.skills.some((skill) => skill.replace(/^dev-team:/, '').split('#')[0] === 'qa-test-writing'))
+    assert.ok(!rule.skills.some((skill) => skill === 'dev-team:qa-test-writing'))
   }
 })
 test('M2 loadMap refuses a map with an unknown key', () => {

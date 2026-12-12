@@ -44,7 +44,7 @@
     try{const name=editor.name || draft.name.trim();await saveSkillFile({name,text,expected_revision:editor.revision});editor=null;pending=null;query='';notice=`Saved ${name}. Configure selection rules to choose when Crew uses it.`;await load();await tick();heading?.focus()}
     catch(cause){saveError=`${cause.message} Your changes are kept here. Download a copy before reloading.`;await tick();errorBox?.focus()}finally{saving=false}
   }
-  function selectionCount(name){return payload.map?.rules.filter(rule=>rule.skills.some(skill=>skill===`dev-team:${name}` || skill.startsWith(`dev-team:${name}#`))).length ?? null}
+  function selectionCount(name){return payload.map?.rules.filter(rule=>rule.skills.includes(`dev-team:${name}`)).length ?? null}
 </script>
 <svelte:window onbeforeunload={beforeUnload} />
 <section class="skills-workspace" aria-label="Skills library and configuration">

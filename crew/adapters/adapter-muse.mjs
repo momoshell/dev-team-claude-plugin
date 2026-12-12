@@ -1,19 +1,21 @@
 import { cpSync, lstatSync, mkdirSync, statSync, symlinkSync } from 'node:fs'
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
+import { isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { resolveNodeBinary } from '../acp/resolve-binary.mjs'
+import { refuse } from '../acp/refusal.mjs'
+import { copySeatSkill, preflightSeatSkills } from './seat-skills.mjs'
 
 const EXTRAS = fileURLToPath(new URL('../mcp/crew-extras.mjs', import.meta.url))
 const builtServers = new WeakSet()
 
 export function assertSupportedGrants(grants = {}) {
   if ((grants?.extensions?.length ?? 0) > 0) {
-    throw Object.assign(new Error('adapter-muse cannot express grant extensions — refusing to boot a silently weaker seat [grant-unsupported]'), { reason: 'grant-unsupported' })
+    throw refuse('grant-unsupported', 'adapter-muse cannot express grant extensions — refusing to boot a silently weaker seat')
   }
   const servers = grants?.mcp_servers || []
   for (const server of servers) {
     if ((server?.name !== 'fff' && !builtServers.has(server)) || servers.filter((entry) => entry?.name === server?.name).length !== 1 || (server.type != null && server.type !== 'stdio') || !server.command || server.url != null || typeof server.command.bin !== 'string' || !Array.isArray(server.command.args)) {
-      throw Object.assign(new Error('adapter-muse cannot express MCP server grant [grant-unsupported]'), { reason: 'grant-unsupported' })
+      throw refuse('grant-unsupported', 'adapter-muse cannot express MCP server grant')
     }
   }
 }
@@ -21,30 +23,21 @@ export function assertSupportedGrants(grants = {}) {
 export function writeSeatSkills({ taskDir, grants = {} } = {}) {
   const skills = grants.skills || []
   if (!skills.length) return
-  const seen = new Set()
-  const entries = skills.map((source) => {
-    const base = basename(String(source))
-    const name = base === 'SKILL.md' ? basename(dirname(String(source))) : base.endsWith('.md') ? base.slice(0, -3) : base
-    let file = false
-    try { file = statSync(source).isFile() } catch { /* refused below */ }
-    if (!file || !name || name === '.' || name === '..' || seen.has(name.toLowerCase())) {
-      throw Object.assign(new Error(`adapter-muse cannot materialise granted skill ${JSON.stringify(source)} [grant-unsupported]`), { reason: 'grant-unsupported' })
-    }
-    seen.add(name.toLowerCase())
-    return { source, base, name }
+  const entries = preflightSeatSkills(skills, {
+    stat: statSync, validName: (name) => name && name !== '.' && name !== '..',
+    invalid: (source) => refuse('grant-unsupported', `adapter-muse cannot materialise granted skill ${JSON.stringify(source)}`),
   })
   try {
     const root = join(taskDir, 'muse-skills')
     // The runtime is fresh; refusing an existing root also refuses a symlink escape.
     mkdirSync(root)
-    for (const { source, base, name } of entries) {
-      const dest = join(root, name)
+    for (const entry of entries) {
+      const dest = join(root, entry.name)
       mkdirSync(dest)
-      if (base === 'SKILL.md') cpSync(dirname(source), dest, { recursive: true })
-      else cpSync(source, join(dest, 'SKILL.md'))
+      copySeatSkill(entry, dest, cpSync)
     }
   } catch (error) {
-    throw Object.assign(new Error(`adapter-muse cannot materialise skills: ${error.message} [grant-unsupported]`), { reason: 'grant-unsupported' })
+    throw refuse('grant-unsupported', `adapter-muse cannot materialise skills: ${error.message}`)
   }
 }
 
@@ -52,7 +45,7 @@ export function acpLaunch(spec = {}) {
   const { bin, cwd, model, effort, writes, writableDirs, taskDir, piBinary, grants = {}, env = {} } = spec
   assertSupportedGrants(grants)
   if (typeof bin !== 'string' || !isAbsolute(bin)) throw new Error(`adapter-muse.acpLaunch: bin must be an ABSOLUTE path, got ${JSON.stringify(bin)}`)
-  if (typeof taskDir !== 'string' || !isAbsolute(taskDir)) throw Object.assign(new Error('adapter-muse requires an absolute taskDir [grant-unsupported]'), { reason: 'grant-unsupported' })
+  if (typeof taskDir !== 'string' || !isAbsolute(taskDir)) throw refuse('grant-unsupported', 'adapter-muse requires an absolute taskDir')
   const home = join(taskDir, 'muse-home')
   const config = join(home, 'config')
   const data = join(home, 'data')
@@ -71,7 +64,7 @@ export function acpLaunch(spec = {}) {
       if (present) symlinkSync(auth, join(config, 'muse', 'auth.json'))
     }
   } catch (error) {
-    throw Object.assign(new Error(`adapter-muse cannot prepare isolated home: ${error.message} [grant-unsupported]`), { reason: 'grant-unsupported' })
+    throw refuse('grant-unsupported', `adapter-muse cannot prepare isolated home: ${error.message}`)
   }
   const servers = [...(grants.mcp_servers || [])]
   const extras = [...(grants.skeletonread ? ['retrieve', 'skeleton'] : []), ...(grants.subagent ? ['agent'] : [])]

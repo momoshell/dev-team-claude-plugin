@@ -1,5 +1,6 @@
 import { lstatSync, realpathSync, statSync } from 'node:fs'
 import { dirname, isAbsolute, join, relative, sep } from 'node:path'
+import { scanShell } from '../hooks/shell-tokenizer.mjs'
 
 export function readOnlyCommand(command, options) {
   return readOnlyCommandResult(command, options).allowed
@@ -122,91 +123,20 @@ function segmentReadOnly(argv, seatRoot, literal) {
 export function readOnlyCommandResult(command, { gitRefusal, seatRoot } = {}) {
   if (typeof command !== 'string' || command.length === 0) return { allowed: false, reason: 'Not read-only: no command given.' }
   const refuse = (segment, why) => ({ allowed: false, reason: `Not read-only: ${JSON.stringify(segment)} (${why}). Rerun only the read-only parts.` })
-  let argv = []
-  let token = ''
-  let started = false
-  let quote = null
-  let segStart = 0
-  let literal = true
-  const blank = /^[\t ]$/
   let sawCd = false, gitSegment = null
-  const finishToken = () => {
-    if (started) argv.push(token)
-    token = ''
-    started = false
-  }
-  // The raw text of the segment that holds `from`, up to its next separator.
-  const rawSegment = (from, inQuote) => {
-    let q = inQuote
-    let end = command.length
-    for (let i = from; i < command.length; i++) {
-      const c = command[i]
-      if (q) { if (c === q) q = null; continue }
-      if (c === "'" || c === '"') { q = c; continue }
-      if (c === ';' || c === '|' || (c === '&' && command[i + 1] === '&')) { end = i; break }
-    }
-    return command.slice(segStart, end).trim()
-  }
-  const closeSegment = (end) => {
-    finishToken()
-    const raw = command.slice(segStart, end).trim()
-    if (argv.length === 0) return refuse(raw, 'empty command segment')
-    const done = argv
-    argv = []
-    sawCd ||= done[0] === 'cd'
-    if (done[0] === 'git') gitSegment = raw
-    if (sawCd && gitSegment !== null) return refuse(raw, `git is not allowed in a command with cd: ${JSON.stringify(gitSegment)} reads the configuration of the directory it runs in`)
-    if (done[0] === 'git' && typeof gitRefusal === 'string' && gitRefusal.length > 0) return refuse(raw, gitRefusal)
-    const cause = segmentReadOnly(done, seatRoot, literal)
-    literal = true
-    return cause === null ? null : refuse(raw, cause)
-  }
-  for (let index = 0; index < command.length; index++) {
-    const char = command[index]
-    if (((char === '$' || char === '`') && quote !== "'")
-      || (char === '\\' && (!quote || (quote === '"' && (index + 1 === command.length || '"\\$`\n\r'.includes(command[index + 1]))))))
-      return refuse(rawSegment(index, quote), 'shell expansion or escape')
-    if (char === '\n' || char === '\r') return refuse(rawSegment(index, quote), 'newline')
-    if (quote) {
-      if (char === quote) quote = null
-      else token += char
-      started = true
-      continue
-    }
-    if (char === "'" || char === '"') {
-      quote = char
-      started = true
-      continue
-    }
-    let width = 0
-    if (char === ';' || char === '|') width = char === '|' && command[index + 1] === '|' ? 2 : 1
-    else if (char === '&' && command[index + 1] === '&') width = 2
-    if (width) {
-      const failure = closeSegment(index)
-      if (failure) return failure
-      index += width - 1
-      segStart = index + 1
-      continue
-    }
-    if (!started && char === '2') {
-      const redirect = ['2>/dev/null', '2>&1'].find((value) => command.startsWith(value, index))
-      const next = redirect && command[index + redirect.length]
-      if (redirect && (next === undefined || blank.test(next) || ';|&'.includes(next))) {
-        index += redirect.length - 1
-        continue
-      }
-    }
-    if ('&><(){}'.includes(char)) return refuse(rawSegment(index, quote), 'background, redirection or grouping')
-    if (blank.test(char)) {
-      finishToken()
-      continue
-    }
-    if ('*?['.includes(char) || (!started && '~#'.includes(char))) literal = false
-    token += char
-    started = true
-  }
-  if (quote) return refuse(rawSegment(command.length, quote), 'unterminated quote')
-  return closeSegment(command.length) ?? { allowed: true, reason: null }
+  return scanShell(command, 'read-only', {
+    fail: (start, end, why) => refuse(command.slice(start, end).trim(), why),
+    segment(argv, { start, end, literal }) {
+      const raw = command.slice(start, end).trim()
+      if (argv.length === 0) return refuse(raw, 'empty command segment')
+      sawCd ||= argv[0] === 'cd'
+      if (argv[0] === 'git') gitSegment = raw
+      if (sawCd && gitSegment !== null) return refuse(raw, `git is not allowed in a command with cd: ${JSON.stringify(gitSegment)} reads the configuration of the directory it runs in`)
+      if (argv[0] === 'git' && typeof gitRefusal === 'string' && gitRefusal.length > 0) return refuse(raw, gitRefusal)
+      const cause = segmentReadOnly(argv, seatRoot, literal)
+      return cause === null ? null : refuse(raw, cause)
+    },
+  }) ?? { allowed: true, reason: null }
 }
 
 function settlePermission({ toolCall, options, permit }) {

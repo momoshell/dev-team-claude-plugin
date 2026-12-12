@@ -4,8 +4,10 @@ import { readFileSync } from 'node:fs'
 import { signalCommandResult, SIGNAL_REFUSAL } from './acp-signal.mjs'
 
 test('signalCommandResult classifies kill forms and leaves other commands alone', () => {
+  const tokenizer = '../hooks/shell-tokenizer.mjs'
   const imports = [...readFileSync(new URL('./acp-signal.mjs', import.meta.url), 'utf8').matchAll(/from\s+['"]([^'"]+)['"]/g)].map((match) => match[1])
-  assert.ok(imports.length > 0 && imports.every((name) => name.startsWith('node:')))
+  assert.deepEqual(imports, ['node:child_process', 'node:path', tokenizer])
+  assert.doesNotMatch(readFileSync(new URL(tokenizer, import.meta.url), 'utf8'), /^\s*import\b|\bimport\s*\(|\bfrom\s+['"]/m)
   const table = '901 1 901\n902 901 901\n950 902 950\n951 950 950\n96587 1 96587\n96625 96587 950\n'
   const cases = [
     ['kill 950 951', true], ['cd /tmp && kill 96587 96625', false, 'kill 96587 96625'], ['/bin/kill -9 950', true],

@@ -2,7 +2,7 @@ import { readFileSync, statSync } from 'node:fs'
 import {
   isAbsolute, join, relative, resolve as resolvePath, sep,
 } from 'node:path'
-import { isInside } from './lane-core.mjs'
+import { isInside } from '../hooks/hook-helpers.mjs'
 
 const LINK_RE = /\[[^\]]*\]\(([^)\s]+)\)/g
 function byteLength(text) {

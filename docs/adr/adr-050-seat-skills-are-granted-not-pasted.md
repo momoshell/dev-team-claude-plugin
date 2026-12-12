@@ -222,3 +222,21 @@ The builder and reviewer lose their map role packs. The map selects `code-less` 
 layout (`*.mjs`, `*.js`, `*.ts`, `*.tsx`, `*.rs`, `*.py`, `*.svelte`), and test files select `qa-test-writing`. The
 reviewer keeps `pr-review` from its role, because it reviews on every lane. Section 1a's builder and reviewer rows are
 superseded.
+
+## Amendment: The map only selects skills (2026-12-12)
+
+The operator decided in #2785 to remove `delivery` and `<skill>#<reference>` from
+`skills/skill-map.json` and its editor. This supersedes sections 1 and 2 on
+selection and delivery, including the inline role packs in section 1a.
+Dispatch and the visualizer reject maps that still use those forms. To migrate a
+local map, remove `delivery` keys and replace `dev-team:<name>#<reference>` with
+`dev-team:<name>` in `skills/skill-map.json`, then retry dispatch or reload the
+editor.
+
+The map selects whole skills by role and path. The runtime grants those skills
+through each adapter's native mechanism; the map does not control delivery or
+paste text into a prompt. Supporting files remain part of the skill, not
+separate selections. The selector returns only skill paths. The runtime does not
+write the `seat-skills` row or record the matching rule for each skill; the
+attribution promised in section 1 and used in section 4 is retired. ADR-059's
+crew gate hooks are unchanged.

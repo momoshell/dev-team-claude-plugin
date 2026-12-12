@@ -12,7 +12,6 @@ export function validateSkillFile(text) {
 }
 export const SKILL_ROLES = ['lead','planner','builder','reviewer','tech-lead']
 export const lines = text => [...new Set(text.split(/\r?\n/).map(line=>line.trim()).filter(Boolean))]
-export const deliveryLabel = value => value==='inline' ? 'Include in prompt' : 'Load on demand'
 export function ruleSummary(rule) {
   const roles=rule.when.roles?.join(', ') || 'All roles'
   return `${roles} · ${rule.when.paths ? 'Matching files' : 'Every task'}`

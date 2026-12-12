@@ -1,33 +1,28 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
+export const MAP_SCHEMA_REPAIR = 'Repair skills/skill-map.json in the checkout. Remove delivery keys and change dev-team:<name>#<reference> entries to dev-team:<name>.'
+
 const object = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
 const validGlob = (g) => typeof g === 'string' && g.length > 0 && !g.startsWith('/') && !g.endsWith('/') && !g.includes('\\') && !g.includes('?') && g.split('/').every((s) => s.length > 0 && s !== '.' && s !== '..' && (!s.includes('**') || s === '**'))
 const keySet = (o, keys) => object(o) && Object.keys(o).every((k) => keys.includes(k))
 
-// A strict load (requireSkillFiles) refuses a map naming a skill it cannot open. Seat delivery
-// passes false and reports each unopenable skill on its own row, so one missing file never
-// withholds every other skill.
-const SKILL_ENTRY_RE = /^dev-team:([a-z0-9][a-z0-9-]*)(?:#([a-z0-9][a-z0-9-]*))?$/
-function parseSkillEntry(s) {
-  const m = typeof s === 'string' ? s.match(SKILL_ENTRY_RE) : null
-  if (!m) return null
-  const skill = m[1]
-  const ref = m[2] || null
-  return { skill, ref, path: ref ? 'skills/' + skill + '/references/' + ref + '.md' : 'skills/' + skill + '/SKILL.md' }
+// Strict loads also require the selected SKILL.md files to be readable.
+function skillPath(entry) {
+  const name = typeof entry === 'string' && /^dev-team:([a-z0-9][a-z0-9-]*)$/.exec(entry)?.[1]
+  return name ? `skills/${name}/SKILL.md` : null
 }
 export function validateMap(map, root = process.cwd(), { requireSkillFiles = true } = {}) {
   if (!keySet(map, ['version', 'exempt', 'rules']) || map.version !== 1 || !Array.isArray(map.exempt) || !map.exempt.length || !map.exempt.every(validGlob) || !Array.isArray(map.rules) || !map.rules.length) return false
   return map.rules.every((rule) => {
-    if (!keySet(rule, ['when', 'skills', 'delivery']) || !keySet(rule.when, ['paths', 'roles']) || (!Object.hasOwn(rule.when, 'paths') && !Object.hasOwn(rule.when, 'roles')) || !Array.isArray(rule.skills) || !rule.skills.length) return false
-    if (Object.hasOwn(rule, 'delivery') && rule.delivery !== 'inline' && rule.delivery !== 'grant') return false
+    if (!keySet(rule, ['when', 'skills']) || !keySet(rule.when, ['paths', 'roles']) || (!Object.hasOwn(rule.when, 'paths') && !Object.hasOwn(rule.when, 'roles')) || !Array.isArray(rule.skills) || !rule.skills.length) return false
     if (Object.hasOwn(rule.when, 'paths') && (!Array.isArray(rule.when.paths) || !rule.when.paths.length || !rule.when.paths.every(validGlob))) return false
     if (Object.hasOwn(rule.when, 'roles') && (!Array.isArray(rule.when.roles) || !rule.when.roles.length || !rule.when.roles.every((r) => typeof r === 'string' && r.length))) return false
     return rule.skills.every((s) => {
-      const parsed = parseSkillEntry(s)
-      if (!parsed) return false
+      const path = skillPath(s)
+      if (!path) return false
       if (!requireSkillFiles) return true
-      try { return !!readFileSync(join(root, parsed.path)) } catch { return false }
+      try { return !!readFileSync(join(root, path)) } catch { return false }
     })
   })
 }
@@ -64,32 +59,13 @@ export function matchGlob(glob, path) {
   return match(0, 0)
 }
 
-function collectSeatEntries({ map, role, files }) {
+export function resolveSeatSkills({ map, role, files }) {
   const roleRules = map.rules.filter((rule) => !Object.hasOwn(rule.when, 'paths') && rule.when.roles?.includes(role))
   const pathRules = files === null ? [] : map.rules.filter((rule) => (!Object.hasOwn(rule.when, 'roles') || rule.when.roles.includes(role)) && rule.when.paths?.some((glob) => files.some((file) => !map.exempt.some((exempt) => matchGlob(exempt, file)) && matchGlob(glob, file))))
-  const byPath = new Map()
-  const order = []
-  for (const rule of [...roleRules, ...pathRules]) {
-    for (const s of rule.skills) {
-      const parsed = parseSkillEntry(s)
-      if (!parsed) continue
-      const prior = byPath.get(parsed.path)
-      if (!prior) {
-        const entry = { path: parsed.path, delivery: rule.delivery || 'grant', selected_by: Object.hasOwn(rule.when, 'paths') ? 'map-path' : 'map-role', globs: Object.hasOwn(rule.when, 'paths') ? [...rule.when.paths] : [] }
-        byPath.set(parsed.path, entry)
-        order.push(parsed.path)
-      } else {
-        if (rule.delivery === 'inline') prior.delivery = 'inline'
-        if (Object.hasOwn(rule.when, 'paths')) for (const g of rule.when.paths) if (!prior.globs.includes(g)) prior.globs.push(g)
-      }
-    }
+  const skills = new Set()
+  for (const rule of [...roleRules, ...pathRules]) for (const entry of rule.skills) {
+    const path = skillPath(entry)
+    if (path) skills.add(path)
   }
-  const entries = order.map((p) => byPath.get(p))
-  return { entries, skills: entries.map((e) => e.path) }
-}
-
-export function resolveSeatSkills({ map, role, files }) {
-  const built = collectSeatEntries({ map, role, files })
-  const paths_unmeasured = files === null ? 'no-fence-register' : null
-  return { skills: [...built.skills], entries: built.entries, paths_unmeasured }
+  return { skills: [...skills] }
 }

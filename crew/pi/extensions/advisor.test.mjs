@@ -267,7 +267,8 @@ test('E1 advisor module is node-only, erasable, and exposes no callable registra
   for (const leaf of ['./advisor-redaction.ts', './advisor-diff.ts']) {
     const leafSource = readFileSync(new URL(leaf, import.meta.url), 'utf8')
     const leafImports = [...leafSource.matchAll(/^import[\s\S]*?from\s+["']([^"']+)["']/gm)].map((match) => match[1])
-    assert.ok(leafImports.every((specifier) => specifier.startsWith('node:')), leaf)
+    assert.ok(leafImports.every((specifier) => specifier.startsWith('node:')
+      || (leaf === './advisor-diff.ts' && specifier === './advisor-redaction.ts')), leaf)
   }
   assert.doesNotMatch(readFileSync(new URL('../../protocols.mjs', import.meta.url), 'utf8'), /^import\s/m)
   assert.doesNotMatch(source, /registerTool/)
@@ -378,15 +379,36 @@ test('delta redaction names each kind it removes and leaves ordinary source alon
   const clean = advisor.redactDelta(ordinary)
   assert.equal(clean.text, ordinary)
   assert.deepEqual(clean.counts, {})
+
+  const stripe = `sk_live_${'Ab01'.repeat(6)}`
+  for (const [input, text, kind] of [
+    ['AKIAIOSFODNN7EXAMPLE', '<redacted:aws-access-key-id>', 'aws-access-key-id'],
+    ['ASIAIOSFODNN7EXAMPLE', '<redacted:aws-access-key-id>', 'aws-access-key-id'],
+    [stripe, '<redacted:stripe-key>', 'stripe-key'],
+    [stripe.replace('live', 'test'), '<redacted:stripe-key>', 'stripe-key'],
+    [`AIza${'A9z-_'.repeat(7)}`, '<redacted:google-api-key>', 'google-api-key'],
+    [`npm_${'Ab01'.repeat(9)}`, '<redacted:npm-token>', 'npm-token'],
+    ['postgres://admin:S3cretPassw0rd@db.invalid/app', 'postgres://<redacted:url-credentials>@db.invalid/app', 'url-credentials'],
+    ['REDIS_URL=redis://:S3cretPassw0rd@cache.invalid:6379/0', 'REDIS_URL=redis://<redacted:url-credentials>@cache.invalid:6379/0', 'url-credentials'],
+    ['password: "Hunter2!Hunter2!Hunter2!"', 'password: "<redacted:credential>"', 'credential'],
+    ['DB_PASSWORD=Hunter2Hunter2Hunter2', 'DB_PASSWORD=<redacted:credential>', 'credential'],
+    [`Authorization: Bearer ${stripe}`, 'Authorization: <redacted:authorization>', 'authorization'],
+    ['Authorization: <redacted:authorization>'],
+    ['api_key = "abcdefghijklmnop1234"'],
+    ['const endpoint = "https://db.invalid:4096/app"'],
+    ['const ordinary = "AZIAIOSFODNN7EXAMPLE"'],
+  ]) assert.deepEqual(advisor.redactDelta(input), { text: text ?? input, counts: kind ? { [kind]: 1 } : {} }, kind ?? input)
 })
 
 test('every delta source is redacted before it is stored, sent or frozen', async () => {
   const githubSecret = 'ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'
-  const pemSecret = [
-    '-----BEGIN RSA PRIVATE KEY-----',
-    'MIIBOgIBAAJBAK7A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0U1v2W3x4Y',
-    '-----END RSA PRIVATE KEY-----',
-  ].join('\n')
+  const keyFragment = 'MIIBOgIBAAJBAK7A1b2C3d4E5f6G7h8I9j0K1l2'
+  const bodyLines = Array.from({ length: 25 }, (_, i) => `${keyFragment}${i}`.padEnd(64, 'x'))
+  const sshBody = bodyLines.map((line) => line.padEnd(70, 'x'))
+  const mimeBody = bodyLines.map((line) => line.padEnd(76, 'x'))
+  bodyLines.push(`${keyFragment}==`)
+  const pem = ['-----BEGIN RSA PRIVATE KEY-----', ...bodyLines, '-----END RSA PRIVATE KEY-----']
+  const cleanLine = 'const clean = 1'
   const jwtSecret = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dBjftJeZ4CVPmB92K27uhbUJU1p1r_wW1gFWFOEjXk'
   const bearerSecret = 'bearer aB3dE5fG7hJ9kL1mN3pQ5rS7tU9v'
   const sources = [
@@ -399,15 +421,42 @@ test('every delta source is redacted before it is stored, sent or frozen', async
         a.onToolCall(call('edit-source', 'edit', input), {}); a.onToolResult(result('edit-source', 'edit', input, 'ok'), {})
       },
     },
-    {
-      secret: pemSecret, kind: 'private-key',
+    ...[pem, pem.slice(0, 18)].map((lines) => ({
+      secret: keyFragment, kind: 'private-key', anchor: 'outside-write.mjs:1',
       drive: (a, f) => {
-        const path = join(f.tree, 'outside-write.mjs'); const content = `${pemSecret}\n`
+        const path = join(f.tree, 'outside-write.mjs'); const content = lines.join('\n') + '\n'
         writeFileSync(path, content)
         const input = { path, content }
         a.onToolCall(call('write-source', 'write', input), {}); a.onToolResult(result('write-source', 'write', input, 'ok'), {})
       },
+    })),
+    {
+      secret: keyFragment, kind: 'private-key', anchor: 'outside-key.pem:17',
+      drive: (a, f) => {
+        const path = join(f.tree, 'outside-key.pem')
+        writeFileSync(path, `${githubSecret}\n${pem.join('\n')}\n`)
+        const input = { path, edits: [{ oldText: 'x', newText: bodyLines[14] }] }
+        a.onToolCall(call('edit-key', 'edit', input), {}); a.onToolResult(result('edit-key', 'edit', input, 'ok'), {})
+      },
     },
+    ...[
+      { offset: 17, lines: [...bodyLines.slice(15), cleanLine], clean: `lib/window.pem:28: ${cleanLine}` },
+      { offset: 18, fallback: true, lines: [...pem, cleanLine], clean: `lib/window.pem:29: ${cleanLine}` },
+      { offset: 1, limit: 12, lines: ['-----BEGIN OPENSSH PRIVATE KEY-----', ...sshBody.slice(0, 11)] },
+      { offset: 17, limit: 12, lines: [...sshBody.slice(-10), keyFragment, '-----END OPENSSH PRIVATE KEY-----'] },
+    ].map(({ offset, limit, fallback, lines, clean }) => ({
+      secret: keyFragment, kind: 'private-key', anchor: `lib/window.pem:${offset}`, clean,
+      drive: (a, f) => {
+        const path = join(f.tree, 'lib', 'window.pem')
+        const text = lines.join('\n')
+        if (fallback) writeFileSync(path, text)
+        const input = { path, offset, ...(limit && { limit }) }
+        a.onToolCall(call('read-key', 'read', input), {})
+        a.onToolResult(result('read-key', 'read', input, fallback ? '' : text), {})
+        const trigger = { path: join(f.tree, 'trigger-read.mjs'), content: 'const clean = 1\n' }
+        a.onToolCall(call('trigger-key', 'write', trigger), {}); a.onToolResult(result('trigger-key', 'write', trigger, 'ok'), {})
+      },
+    })),
     {
       secret: jwtSecret, kind: 'jwt',
       drive: (a, f) => {
@@ -447,13 +496,81 @@ test('every delta source is redacted before it is stored, sent or frozen', async
       await a.settled()
       const body = childInput
       assert.equal(!body.includes(source.secret) && body.includes(`<redacted:${source.kind}>`), true, `redacted ${source.kind} source ${index + 1}`)
-      if (dirtyRows === null) dirtyRows = journal.rows.filter((row) => row.advisor_consult).map((row) => row.advisor_consult)
+      const rows = journal.rows.filter((row) => row.advisor_consult).map((row) => row.advisor_consult)
+      if (dirtyRows === null) dirtyRows = rows
+      if (source.anchor) {
+        const stored = a.exportState().delta.find((entry) => entry.text.startsWith(`${source.anchor}: `))
+        const anchored = `${source.anchor}: <redacted:${source.kind}>`
+        assert.ok(stored?.text.startsWith(anchored), `stored ${anchored}`)
+        assert.ok(!stored.text.includes(keyFragment))
+        assert.ok(body.includes(anchored), `sent ${anchored}`)
+        if (source.clean) assert.ok(stored.text.includes(source.clean))
+        assert.deepEqual(stored.redactions, { [source.kind]: 1 })
+        assert.ok(rows.length)
+        for (const row of rows) assert.deepEqual(row.redacted, stored.redactions)
+      }
     } finally {
       rmSync(f.root, { recursive: true, force: true })
     }
   }
 
   assert.deepEqual(dirtyRows[0].redacted, { 'github-token': 1 })
+
+  const hunks = [
+    'diff --git a/lib/widget.mjs b/lib/widget.mjs', '--- a/lib/widget.mjs', '+++ b/lib/widget.mjs',
+    '@@ -20,0 +21,29 @@', '+const clean = 1', ...pem.map((line) => `+${line}`),
+    '@@ -100,0 +130,28 @@', ...pem.map((line) => `+${line}`),
+    'diff --git a/old.pem b/old.pem', '--- a/old.pem', '+++ b/old.pem',
+    '@@ -41,26 +40,0 @@', ...[...sshBody, `${keyFragment}==`].map((line) => `-${line}`), '',
+  ].join('\n')
+  const deps = {
+    execFileSync: (_bin, args) => Buffer.from(args.includes('diff') ? hunks : 'new.pem\0head.pem\0'),
+    fileSize: (path) => path.endsWith('head.pem') ? 1024 * 1024 + 1 : 2048,
+    readFileBytes: () => Buffer.from(pem.join('\n')),
+    readFileHead: () => Buffer.from([pem[0], ...mimeBody.slice(0, 17)].join('\n')),
+    countFileLines: () => advisor.DIFF_GROWTH_LINES,
+  }
+  const anchors = ['lib/widget.mjs:22: ', 'old.pem:41: (removed) ', 'new.pem:1: ', 'head.pem:1: ']
+  const measured = advisor.gitDiffLines({ cwd: '/repo', deps })
+  for (const [i, anchor] of anchors.entries()) {
+    assert.ok(measured.entries[i].includes(`${anchor}<redacted:private-key>`), anchor)
+    assert.equal(measured.entries[i].split('\n').length, 12)
+  }
+  assert.ok(!measured.text.includes(keyFragment))
+  const firstRow = 'lib/widget.mjs:21: const clean = 1'
+  const budget = advisor.preReturnDiff({ cwd: '/repo', deps, budgetBytes: Buffer.byteLength(firstRow) })
+  assert.deepEqual(budget.entries, [firstRow])
+  assert.deepEqual(budget.redactions, {})
+
+  for (const trigger of ['diff-growth', 'pre-return']) {
+    let changed = trigger === 'pre-return'
+    const s = triggerSeat({ evidence: ['lib/widget.mjs:21'], extraDeps: {
+      diffLines: (cwd) => changed ? advisor.gitDiffLines({ cwd, deps }) : { lines: 0, entries: [] },
+    } })
+    try {
+      if (changed) await s.a.onToolCall(call('r', 'write', { path: s.ret, content: '{}' }), {})
+      else {
+        const input = { command: 'true' }
+        await s.a.onToolCall(call('g', 'bash', input), {})
+        changed = true
+        s.a.onToolResult(result('g', 'bash', input, 'ok'), {})
+        await s.a.settled()
+        const stored = s.a.exportState().delta
+        assert.equal(stored.length, anchors.length)
+        for (const [i, anchor] of anchors.entries()) {
+          assert.ok(stored[i].text.includes(`${anchor}<redacted:private-key>`), anchor)
+          assert.ok(!stored[i].text.includes(keyFragment))
+          assert.deepEqual(stored[i].redactions, { 'private-key': 1 })
+        }
+      }
+      assert.deepEqual(s.payloads.map((payload) => payload.trigger), [trigger])
+      const sent = deltaOf(s.payloads[0])
+      assert.ok(!sent.includes(keyFragment))
+      for (const anchor of anchors) assert.ok(sent.includes(`${anchor}<redacted:private-key>`), anchor)
+      const consults = s.journal.rows.flatMap((row) => row.advisor_consult ? [row.advisor_consult] : [])
+      assert.deepEqual(consults.map((row) => row.redacted), [{ 'private-key': trigger === 'pre-return' ? 5 : 4 }])
+    } finally { rmSync(s.f.root, { recursive: true, force: true }) }
+  }
 
   const cleanFixture = fixture(); const cleanJournal = sink()
   const cleanAdvisor = advisor.createAdvisor({ env: env({ CREW_TASK_DIR: cleanFixture.taskDir }), deps: {
@@ -1073,18 +1190,74 @@ test('a deletion-only diff is grounded at its old path and lines, and a removed 
 })
 
 // MUTATION: count an untracked file past the read cap as zero lines and a lane that only adds it never consults.
-test('an untracked file past the read cap is counted by streaming and grounded; past the count cap its lines are unknown', () => {
+test('an untracked file past the read cap is counted by streaming and grounded; past the count cap its lines are unknown', async () => {
   const exec = (_bin, args) => Buffer.from(args.includes('diff') ? '' : 'big.txt\0')
   const base = { execFileSync: exec, fileSize: () => 1024 * 1024 + 1, readFileBytes: () => { throw new Error('must not read whole past the cap') }, readFileHead: () => Buffer.from('first\nsecond\n') }
   const counted = advisor.gitDiffLines({ cwd: '/repo', deps: { ...base, countFileLines: () => 26 } })
   assert.equal(counted.lines, 26)
   assert.equal(counted.truncated, false)
   assert.match(counted.text, /^big\.txt:1: first$/m)
-  const unknown = advisor.gitDiffLines({ cwd: '/repo', deps: { ...base, countFileLines: () => null } })
+  const capped = { ...base, countFileLines: () => null }
+  const unknown = advisor.gitDiffLines({ cwd: '/repo', deps: capped })
   assert.equal(unknown.truncated, true, 'an unknown count is the overflow shape, never zero')
-  assert.ok(unknown.lines >= advisor.DIFF_GROWTH_LINES)
+  assert.equal(unknown.lines, null)
+  assert.deepEqual(unknown.partial_files, ['big.txt'])
+  assert.deepEqual(unknown.entries, counted.entries)
+  const packHead = advisor.preReturnDiff({ cwd: '/repo', deps: capped })
+  assert.deepEqual(packHead.entries, counted.entries)
+  assert.deepEqual(packHead.omitted_files, ['big.txt', advisor.PRE_RETURN_INCOMPLETE])
   const binary = advisor.gitDiffLines({ cwd: '/repo', deps: { ...base, readFileHead: () => Buffer.from([1, 0, 2]), countFileLines: () => { throw new Error('binary is not counted') } } })
   assert.equal(binary.lines, 0)
+
+  const overflow = Object.assign(new Error('spawnSync git ENOBUFS'), { code: 'ENOBUFS' })
+  const diffOutputCap = { execFileSync: (_bin, args) => {
+    if (args.includes('--name-only')) return Buffer.from('lib/widget.mjs\0')
+    if (args.includes('--others')) return Buffer.from('new.txt\0')
+    throw overflow
+  } }
+  const listingCap = { execFileSync: (_bin, args) => {
+    if (args.includes('--others')) throw Object.assign(overflow, { stdout: Buffer.from('new.txt\0unfinished') })
+    return Buffer.from('diff --git a/lib/widget.mjs b/lib/widget.mjs\n--- a/lib/widget.mjs\n+++ b/lib/widget.mjs\n@@ -0,0 +1 @@\n+tracked\n')
+  } }
+  const incomplete = []
+  for (const [deps, entries, unread] of [
+    [diffOutputCap, [], ['lib/widget.mjs', 'new.txt']],
+    [listingCap, ['lib/widget.mjs:1: tracked'], ['new.txt']],
+  ]) {
+    const measured = advisor.gitDiffLines({ cwd: '/repo', deps })
+    incomplete.push(measured)
+    assert.equal(measured.lines, null)
+    assert.equal(measured.truncated, true)
+    assert.deepEqual(measured.entries, entries)
+    assert.deepEqual(measured.unread_files, unread)
+    const packed = advisor.preReturnDiff({ cwd: '/repo', deps })
+    assert.deepEqual(packed.entries, entries)
+    assert.deepEqual(packed.omitted_files, [...unread, advisor.PRE_RETURN_INCOMPLETE])
+  }
+
+  let current = unknown
+  const s = triggerSeat({ evidence: ['big.txt:1'], extraDeps: { diffLines: () => current } })
+  try {
+    const input = { command: 'true' }
+    const grown = advisor.gitDiffLines({ cwd: '/repo', deps: { ...base, countFileLines: () => counted.lines + advisor.DIFF_GROWTH_LINES } })
+    for (const [i, [measurement, baseline]] of [
+      [unknown, null], [counted, counted.lines], [unknown, counted.lines],
+      ...incomplete.map((value) => [value, counted.lines]),
+      [{ ...grown, truncated: true }, counted.lines], [grown, grown.lines],
+    ].entries()) {
+      current = measurement
+      const id = `b${i}`
+      await s.a.onToolCall(call(id, 'bash', input), {})
+      assert.equal(s.a.exportState().diff_baseline_lines, i === 0 ? null : counted.lines)
+      s.a.onToolResult(result(id, 'bash', input, 'ok'), {})
+      await s.a.settled()
+      assert.equal(s.a.exportState().diff_baseline_lines, baseline)
+      assert.equal(s.payloads.length, measurement === grown ? 1 : 0)
+    }
+    assert.equal(s.payloads[0].trigger, 'diff-growth')
+    assert.match(deltaOf(s.payloads[0]), /^big\.txt:1: first$/m)
+    assert.deepEqual(s.journal.rows.flatMap((row) => row.advisor_consult ? [row.advisor_consult.trigger] : []), ['diff-growth'])
+  } finally { rmSync(s.f.root, { recursive: true, force: true }) }
 })
 
 // MUTATION: make the real streaming counter return zero and a real untracked file past the read cap counts as no lines.

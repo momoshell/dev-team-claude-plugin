@@ -16,9 +16,11 @@ Every repository citation below was read at `46594dad`.
 
 - **Tier 0** is deterministic and has no model: `TIER0_KINDS` in `crew/pi/extensions/advisor.ts` lists `scope-breach`, `tripwire-touch`,
   `repeated-failure`, `growth-divergence`, fired from `processCall`/`processResult`.
-- **Tier 1** is a model judgment over a scrubbed delta of the seat's recent reads and edits. Each entry is scrubbed by
-  `redactDelta` in `crew/pi/extensions/advisor.ts` at the one call point every delta source passes through, `createAdvisor` in `crew/pi/extensions/advisor.ts`. A consult
-  runs on a tier-0 note or every `CADENCE_CALLS` in `crew/pi/extensions/advisor.ts` = 25 tool calls. The cap is `TIER1_MAX_CONSULTS` in `crew/pi/extensions/advisor.ts` = 20
+- **Tier 1** is a model judgment over a scrubbed delta. The advisor scrubs available tool content and diff lines before
+  selecting excerpts. It scrubs raw entries such as failure signatures before storing them, and scrubs the pre-return
+  diff before packing it by bytes. A consult runs on a tier-0 note, every 25 tool calls, before a return write, or
+  when the measured diff grows by at least 200 lines. An unknown line count neither changes the baseline nor triggers
+  a growth consult. The cap is `TIER1_MAX_CONSULTS` in `crew/pi/extensions/advisor.ts` = 20
   consults per epoch, and each one times out after `CONSULT_TIMEOUT_MS` in `crew/pi/extensions/advisor.ts` = 20 s. The
   system prompt comes from the role: `BUILDER_SYSTEM_PROMPT` in `crew/pi/extensions/advisor.ts` / `PLANNER_SYSTEM_PROMPT` in `crew/pi/extensions/advisor.ts`.
 

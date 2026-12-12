@@ -391,11 +391,12 @@ function anchorFromLine(line) {
   return match ? `${match[1]}:${match[2]}` : null
 }
 
-function excerptText({ path, content, line }) {
-  const lines = String(content ?? '').split('\n')
-  const start = Math.max(0, Number(line || 1) - 1)
-  const selected = lines.slice(start, start + EXCERPT_LINES)
-  return selected.map((item, index) => `${path}:${start + index + 1}: ${item}`).join('\n')
+function excerptText({ path, content, line, windowed = false }) {
+  const firstLine = Math.max(1, Math.trunc(Number(line) || 1))
+  const start = windowed ? 0 : firstLine - 1
+  const firstAnchor = windowed ? firstLine : 1
+  const grounded = String(content ?? '').split('\n').map((item, i) => `${path}:${firstAnchor + i}: ${item}`).join('\n')
+  return redactDelta(grounded, { grounded: true, start, end: start + EXCERPT_LINES })
 }
 
 export function stripAdvisorNotes(text, injected) {
@@ -684,24 +685,16 @@ export function createAdvisor({ env = process.env, deps = {} } = {}) {
   function measureDiffLines() {
     let value
     try { value = diffLines(cwd) } catch { value = null }
-    if (!value || typeof value !== 'object' || !Number.isFinite(value.lines) || value.lines < 0) return null
-    const entries = Array.isArray(value.entries) ? value.entries.map(String) : [String(value.text ?? '')]
-    return { lines: Number(value.lines), entries: entries.filter(Boolean).slice(0, DELTA_ENTRIES) }
+    if (!value || typeof value !== 'object' || value.truncated === true || !Number.isFinite(value.lines) || value.lines < 0) return null
+    return value
   }
 
-  // The whole working diff for the pre-return consult, scrubbed. Null when git cannot say: the consult then runs on
-  // the session delta alone, as a failed measurement never holds the return.
-  function packPreReturnDiff() {
-    let packed
-    try { packed = preReturnDiff({ cwd, deps: { ...deps, diffLines }, scrub: redactDelta }) } catch { packed = null }
-    if (!packed) return null
-    return { entries: packed.entries, redactions: packed.redactions, omitted_files: packed.omitted_files }
-  }
-
-  // The pre-return payload is chosen by the trigger: a diff git could not read still carries the acceptance items and
-  // a stated gap, and the consult runs on the session's grounding.
+  // If git cannot provide the working diff, the pre-return consult still uses
+  // the session delta and reports what it could not read.
   function preReturnWindow() {
-    return packPreReturnDiff() ?? { entries: [], redactions: {}, omitted_files: [PRE_RETURN_UNAVAILABLE] }
+    let packed
+    try { packed = preReturnDiff({ cwd, deps: { ...deps, diffLines } }) } catch { packed = null }
+    return packed ?? { entries: [], omitted_files: [PRE_RETURN_UNAVAILABLE] }
   }
 
   // Whether a call writes the seat's return file `<taskDir>/<role>-<n>.json`: 'sure', 'maybe', or null. A Write/Edit
@@ -752,15 +745,12 @@ export function createAdvisor({ env = process.env, deps = {} } = {}) {
     return current.bytes >= threshold
   }
 
-  function appendDelta(entryText) {
-    const text = String(entryText ?? '')
-    if (!text) return
-    if (isSelfEcho(text, injected)) return
-    // The scrub lands HERE, at the one point every delta source passes through,
-    // and not at the send: the stored entry, the frozen snapshot and anything
-    // that ever reads either are then all the redacted form, and a fifth source
-    // inherits the pass instead of having to remember it.
-    const { text: scrubbed, counts } = redactDelta(text)
+  function appendDelta(value) {
+    const text = typeof value === 'string' ? value : value?.text
+    if (!text || isSelfEcho(text, injected)) return
+    // File and diff windows arrive scrubbed. Scrub raw entries (such as failure
+    // signatures) here, so only scrubbed text is stored or sent.
+    const { text: scrubbed, counts } = value?.counts ? value : redactDelta(text, { grounded: true })
     const entry = entryFromText(scrubbed)
     if (!entry.text) return
     delta = [...delta, { ...entry, redactions: counts }].slice(-DELTA_ENTRIES)
@@ -807,8 +797,9 @@ export function createAdvisor({ env = process.env, deps = {} } = {}) {
     const path = inputPath(event?.input)
     const repoPath = deltaPath(path)
     if (!repoPath) return ''
-    const text = contentOf(event) || safeRead(readFile, resolve(cwd, path)) || ''
-    return excerptText({ path: repoPath, content: text, line: Number(event?.input?.offset ?? 1) || 1 })
+    const text = contentOf(event)
+    return excerptText({ path: repoPath, content: text || safeRead(readFile, resolve(cwd, path)),
+      line: event?.input?.offset, windowed: Boolean(text) })
   }
 
   function processCall(event) {
@@ -838,13 +829,15 @@ export function createAdvisor({ env = process.env, deps = {} } = {}) {
     }
   }
 
-  // Any tool: when the working diff has grown by DIFF_GROWTH_LINES since the last consult, ground the delta and queue one.
+  // Only measured growth advances the line baseline or queues a consult; an unknown count leaves it alone.
   function processDiffGrowth(id) {
     const measured = measureDiffLines()
     if (!measured) return
     if (diffBaselineLines === null) { diffBaselineLines = measured.lines; return }
     if (measured.lines - diffBaselineLines < DIFF_GROWTH_LINES) return
-    for (const entry of measured.entries) appendDelta(entry)
+    const entries = Array.isArray(measured.entries) ? measured.entries.map(String) : [String(measured.text ?? '')]
+    for (const entry of entries.map((text, i) => ({ text, counts: measured.entry_redactions?.[i] }))
+      .filter((entry) => entry.text).slice(0, DELTA_ENTRIES)) appendDelta(entry)
     diffBaselineLines = measured.lines
     queue(id, 'diff-growth', callOrdinals.get(id) ?? calls)
   }
@@ -949,7 +942,8 @@ export function createAdvisor({ env = process.env, deps = {} } = {}) {
     // Injected advisor notes are stripped here exactly as from the session snapshot, so a note the builder copied
     // into a file is not handed back; anchors come from the cleaned text and an emptied entry is dropped.
     const wholeDiff = preReturn
-      ? preReturn.entries.map((text) => entryFromText(stripAdvisorNotes(text, injected), null)).filter((entry) => entry.text)
+      ? preReturn.entries.map((text, i) => ({ ...entryFromText(stripAdvisorNotes(text, injected), null),
+        redactions: preReturn.entry_redactions[i] })).filter((entry) => entry.text)
       : []
     const wholeAnchors = new Set(wholeDiff.flatMap((entry) => entry.anchors))
     if (!anchors.size && !wholeAnchors.size) {
@@ -969,10 +963,10 @@ export function createAdvisor({ env = process.env, deps = {} } = {}) {
       return Object.freeze({ text: cleaned, anchors: Object.freeze(rebuilt.anchors) })
     }).filter((entry) => entry.text))
     const sessionTexts = new Set(snapshot.map((entry) => entry.text))
-    const effective = Object.freeze([...snapshot, ...wholeDiff.filter((entry) => !sessionTexts.has(entry.text))
-      .map((entry) => Object.freeze({ text: entry.text, anchors: Object.freeze(entry.anchors) }))])
+    const added = wholeDiff.filter((entry) => !sessionTexts.has(entry.text))
+    const effective = Object.freeze([...snapshot, ...added.map((entry) => Object.freeze({ text: entry.text, anchors: Object.freeze(entry.anchors) }))])
     const consultId = randomUUID()
-    const redacted = redactionTally([...delta, ...(preReturn ? [{ redactions: preReturn.redactions }] : [])])
+    const redacted = redactionTally([...delta, ...added])
     const window = preReturn ? {
       window_bytes: byteLength(wholeDiff.map((entry) => entry.text).join('\n')),
       window_entries: wholeDiff.length, omitted_files: preReturn.omitted_files,

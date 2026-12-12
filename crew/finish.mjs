@@ -485,8 +485,10 @@ function claimDecision(d, lane, taskDir, at) {
   return claim
 }
 
+const decisionLine = (notes) => notes.split(/\r?\n/, 1)[0].trim()
+
 // Overlap choices are scoped to one verdict. Repeating a Chain directive never releases it.
-function overlapResponse(lane, rows, stopAt, notes) {
+function overlapResponse(lane, rows, stopAt, notes, laneOverlapStop) {
   const stop = rows[stopAt]
   if (stop.reason !== 'lane-overlap') return null
   const { pairs, question } = stop.observation ?? {}
@@ -495,9 +497,9 @@ function overlapResponse(lane, rows, stopAt, notes) {
     || typeof pair.holder !== 'string' || !/^(?:lane:[a-z0-9][a-z0-9-]{0,62}|pr:[1-9]\d*)$/.test(pair.holder))) {
     throw new FinishRefusal('finish-unreadable', 'the overlap stop has invalid holder or path evidence')
   }
-  const previous = rows.slice(stopAt + 1).find((row) => row.event === 'lane-overlap-decision' && row.stopAt === stopAt)
+  const previous = rows.slice(stopAt + 1).findLast((row) => row.event === 'lane-overlap-decision' && row.stopAt === stopAt)
   const refuse = () => new FinishRefusal('finish-unreadable', typeof question === 'string' ? question : 'provide chain or a complete merge-order on the first line')
-  let line = notes.split(/\r?\n/, 1)[0].trim()
+  let line = decisionLine(notes)
   if (previous && line !== 'chain' && !line.startsWith('merge-order:')) {
     if (previous.choice !== 'accept') return null // An ordinary return releases Chain.
     if (!Array.isArray(previous.mergeOrder)) throw refuse()
@@ -512,10 +514,11 @@ function overlapResponse(lane, rows, stopAt, notes) {
     const ids = new Set([self, ...pairs.map(({ holder }) => holder)])
     if (mergeOrder.length !== ids.size || !mergeOrder.every((id) => ids.delete(id))) throw refuse()
   } else throw refuse()
-  if (previous && (previous.choice !== choice || !isDeepStrictEqual(previous.mergeOrder, mergeOrder))) {
+  const replacesChain = laneOverlapStop === true && previous?.choice === 'chain' && choice === 'accept'
+  if (previous && !replacesChain && (previous.choice !== choice || !isDeepStrictEqual(previous.mergeOrder, mergeOrder))) {
     throw new FinishRefusal('finish-decided', 'the overlap decision was already recorded; send ordinary guidance to continue')
   }
-  return { choice, guidance: notes, record: previous ? null : { choice, stopAt, pairs, ...(mergeOrder ? { mergeOrder } : {}) } }
+  return { choice, guidance: notes, record: !previous || replacesChain ? { choice, stopAt, pairs, ...(mergeOrder ? { mergeOrder } : {}) } : null }
 }
 
 // The operator's decision on a ready lane: accept (publish), return (one more pass) or abandon; a stopped lane can also be returned or abandoned.
@@ -526,8 +529,17 @@ export async function decideFinish({ lane, root, choice, file, deps = {} }) {
   if (!['accept', 'return', 'abandon'].includes(choice)) throw new FinishRefusal('finish-unreadable', `${JSON.stringify(choice)} is not a decision`)
   const current = loadLane(d, lane, crewRoot)
   const cwd = current.spec?.cwd
+  let chainStop, guidance, notesError
+  if (choice === 'return' && current.spec?.laneOverlapStop === true && typeof file === 'string') {
+    const { status, last } = journalState(current.rows)
+    if (status === 'stopped' && last.reason === 'lane-overlap') {
+      // Read once, including stdin. Let admission and the stop checks precede a read refusal.
+      try { guidance = readDecisionNotes(d, choice, file) } catch (error) { notesError = error }
+      if (guidance !== undefined && decisionLine(guidance) === 'chain') chainStop = last
+    }
+  }
   let release
-  if (choice === 'return' && typeof cwd === 'string' && isAbsolute(cwd)) {
+  if (choice === 'return' && !chainStop && typeof cwd === 'string' && isAbsolute(cwd)) {
     const locator = current.rows[0]?.event === 'start-locator' && current.rows[0].lane === lane ? current.rows[0] : null
     let commonDir
     try { commonDir = gitCommonDir(d, cwd) } catch {
@@ -553,11 +565,11 @@ export async function decideFinish({ lane, root, choice, file, deps = {} }) {
   }
   try {
     if (release && !isDeepStrictEqual(loadLane(d, lane, crewRoot), current)) throw new FinishRefusal('finish-running', `lane ${lane} changed while admitting its return`)
-    return await decideLoadedFinish(d, crewRoot, current, choice, file)
+    return await decideLoadedFinish(d, crewRoot, current, choice, file, { chainStop, guidance, notesError })
   } finally { release?.() }
 }
 
-async function decideLoadedFinish(d, crewRoot, current, choice, file) {
+async function decideLoadedFinish(d, crewRoot, current, choice, file, { chainStop, guidance, notesError }) {
   const loaded = recordLaneEnd(d, crewRoot, current)
   const { lane, taskDir, spec, rows, recordedTier } = loaded
   const { status, running } = journalState(rows)
@@ -568,11 +580,13 @@ async function decideLoadedFinish(d, crewRoot, current, choice, file) {
   if (published && (choice === 'abandon' || !active)) throw new FinishRefusal('finish-published', `lane ${lane} already has a recorded PR; close the PR before discarding the lane or fix the branch by hand`)
   if (active) throw new FinishRefusal('finish-running', `lane ${lane} is running`)
   const stopAt = rows.findLastIndex((row) => row.event === 'verdict' && row.status === 'stopped')
+  if (chainStop && (stopAt <= readyAt || rows[stopAt] !== chainStop)) throw new FinishRefusal('finish-running', `lane ${lane} changed while settling its overlap stop`)
   if (choice === 'return' && stopAt > readyAt) {
     if (rows.slice(stopAt + 1).some((row) => decidedAt(row, stopAt))) throw new FinishRefusal('finish-decided', `lane ${lane} already has a decision on this stop`)
     if (typeof file !== 'string') throw new FinishRefusal('finish-unreadable', '--return needs a guidance file or - for stdin')
-    const notes = readDecisionNotes(d, choice, file)
-    const overlap = overlapResponse(lane, rows, stopAt, notes)
+    if (notesError) throw notesError
+    const notes = guidance ?? readDecisionNotes(d, choice, file)
+    const overlap = overlapResponse(lane, rows, stopAt, notes, spec.laneOverlapStop)
     let recoveredStopAt, previous, hasPrevious = false
     try { previous = JSON.parse(d.readFileSync(join(taskDir, 'finish.json'), 'utf8'))?.finish; hasPrevious = true } catch (error) {
       if (error?.code !== 'ENOENT') throw new FinishRefusal('finish-unreadable', `cannot read the previous finish spec: ${error?.code ?? error?.message}`)

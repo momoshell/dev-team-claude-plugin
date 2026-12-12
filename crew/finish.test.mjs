@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import { spawnSync } from 'node:child_process'
 import assert from 'node:assert/strict'
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { git, scratchDir, trackProcessGroupFile } from '../test/helpers.mjs'
 import { createHash } from 'node:crypto'
@@ -12,6 +12,7 @@ import { recordPr } from './record-pr.mjs'
 import { projectHash, SUITE_TIMEOUT_DEFAULT_MS } from './onboard.mjs'
 import { PROOF_TIMEOUT_DEFAULT_MS } from './proof.mjs'
 import { laneRows } from './lanes.mjs'
+import { readLaneOverlap } from './lane-overlap.mjs'
 import { probeAlive } from './run-pid.mjs'
 
 const FINDING = { id: 'R1', severity: 'must-fix', location: 'lib.mjs:1', summary: 'Fix the defect' }
@@ -1255,6 +1256,152 @@ test('planning return resumes the lead only with an accepted current plan (#2392
       assert.deepEqual(fin.planning.plan, kind === 'accepted' ? current : null, kind)
       assert.equal(fin.subject, kind === 'accepted' ? current.details.subject : null, kind)
     } finally { cleanup(f) }
+  }
+})
+
+test('an overlap under a directory can be chained at capacity and accepted on the same stop', async (t) => {
+  const planRows = [
+    { event: 'stage-start', stage: 'plan' },
+    { event: 'envelope', role: 'planner', id: PLANNER.id, parsed: PLANNER, defects: [], error: null },
+    { event: 'stage-end', stage: 'plan' },
+  ]
+  const f = fixture({ rows: planRows })
+  t.after(() => cleanup(f))
+  const optIn = ({ taskDir }) => {
+    const path = join(taskDir, 'lean.json')
+    const spec = { ...JSON.parse(readFileSync(path, 'utf8')), laneOverlapStop: true }
+    writeFileSync(path, JSON.stringify(spec))
+    return spec
+  }
+  const spec = optIn(f)
+  const journal = ({ taskDir }) => join(taskDir, 'journal.jsonl')
+  const rowsOf = (lane) => readFileSync(journal(lane), 'utf8').trim().split('\n').map(JSON.parse)
+  const peerTask = join(f.root, 'dt-peer', 'peer', 'task')
+  mkdirSync(peerTask, { recursive: true })
+  const families = ['plan', 'diff', 'pr']
+  const scope = families.flatMap((p) => [`${p}/own`, `${p}/own/sub/`, `${p}/peer/a`, `${p}/peer/b/`, `${p}/equal/`, `${p}/sibling`])
+  const paths = (p) => [`${p}/own/sub/file`, `${p}/peer//`, `${p}/equal`, `${p}/siblings/file`, `${p}//invalid/`]
+  const peerPlan = { ...PLANNER, id: 'peer.planner.1', details: { ...PLANNER.details, files_in_scope: paths('plan') } }
+  writeFileSync(join(peerTask, 'lean.json'), JSON.stringify({ id: 'peer', cwd: f.cwd, base: 'main', branch: 'peer' }))
+  writeFileSync(join(peerTask, 'planner-1.json'), JSON.stringify(peerPlan))
+  writeFileSync(join(peerTask, 'journal.jsonl'), `${JSON.stringify({ ...planRows[1], id: peerPlan.id, parsed: peerPlan })}\n`)
+  const page = (nodes) => ({ nodes, pageInfo: { hasNextPage: false } })
+  const prPaths = paths('pr')
+  const { matches, unreadable } = await readLaneOverlap(spec, [...scope, '/', '../', 'plan//own/'], {
+    run: async ({ command, args }) => {
+      let stdout
+      if (command === 'gh') {
+        const repository = args.includes('number=42')
+          ? { pullRequest: { state: 'OPEN', changedFiles: prPaths.length, files: page(prPaths.map((path) => ({ path }))) } }
+          : { pullRequests: { totalCount: 1, ...page([{ number: 42, headRefName: 'pull', headRepository: { nameWithOwner: 'owner/repo' } }]) } }
+        stdout = JSON.stringify({ data: { repository } })
+      } else switch (args[1]) {
+        case 'remote': stdout = 'https://github.com/owner/repo.git\n'; break
+        case 'check-ref-format': stdout = ''; break
+        case 'rev-parse': stdout = `${(args.at(-1).startsWith('refs/heads/') ? 'b' : 'a').repeat(40)}\n`; break
+        case 'diff': stdout = [...paths('diff'), 'plan/equal/', ''].join('\0'); break
+        default: assert.fail(`unexpected inventory command: ${command} ${args.join(' ')}`)
+      }
+      return { status: 'green', stdout }
+    },
+  })
+  assert.deepEqual(matches, ['diff', 'plan', 'pr'].flatMap((p) => ['equal', 'own/sub/file', 'peer/a', 'peer/b'].map((suffix) => ({
+    path: `${p}/${suffix}`, ...(p === 'pr' ? { holder: 'pr:42', pr: 42 } : { holder: 'lane:peer' }),
+  }))))
+  assert.deepEqual(unreadable, [
+    { source: 'accepted plan scope', reason: 'contains a path that is not repo-relative or is not readable as UTF-8' },
+    ...['recorded plan', 'branch diff'].map((source) => ({ source: `lane:peer ${source}`, reason: 'contains an invalid repository path' })),
+    { source: 'PR #42 files', reason: 'incomplete results: invalid or repeated entries' },
+  ])
+
+  const stopAt = planRows.length
+  const stop = { event: 'verdict', status: 'stopped', reason: 'lane-overlap', observation: { pairs: matches } }
+  appendFileSync(journal(f), `${JSON.stringify(stop)}\n`)
+  const checkout = realpathSync(f.cwd), commonDir = join(checkout, '.git'), notesFile = join(f.base, 'notes')
+  mkdirSync(commonDir)
+  mkdirSync(join(checkout, '.crew'))
+  writeFileSync(join(checkout, '.crew', 'project.json'), JSON.stringify({ maxActiveLanes: 1 }))
+  writeFileSync(join(peerTask, 'journal.jsonl'), `${JSON.stringify({ event: 'start-locator', lane: 'peer', commonDir, pid: 123, startedAt: 1 })}\n`)
+  const logs = [], spawned = []
+  let admissions = 0
+  const deps = {
+    alive: () => true, platform: 'linux', now: () => 42, log: (line) => logs.push(line),
+    admissionNow: () => { admissions++; return performance.now() },
+    spawnDetached: (_file, args) => { spawned.push(args); return 4242 },
+    spawnSync: (_file, args) => args[2] === 'rev-parse'
+      ? { status: 0, stdout: `${commonDir}\n` }
+      : { status: 0, stdout: `worktree ${checkout}\0\0` },
+  }
+  const send = async (lane, notes, file = notesFile) => {
+    if (file === notesFile) writeFileSync(file, notes)
+    let reads = 0
+    const read = (path, ...args) => {
+      if (path !== 0) return readFileSync(path, ...args)
+      assert.equal(++reads, 1, 'stdin is read only once')
+      return notes
+    }
+    const result = await decideFinish({ lane: 'lane9', root: lane.root, choice: 'return', file, deps: { ...deps, readFileSync: read } })
+    if (file === '-') assert.equal(reads, 1)
+    return result
+  }
+  const record = { event: 'lane-overlap-decision', lane: 'lane9', at: 42, stopAt, pairs: matches }
+  const chain = { ...record, choice: 'chain' }
+  const mergeOrder = ['lane:peer', 'pr:42', 'lane:lane9']
+  const order = `merge-order: ${mergeOrder.join(' ')}`
+  const accept = { ...record, choice: 'accept', mergeOrder }
+  const ordinary = 'Continue with the accepted plan.'
+  assert.deepEqual(await send(f, '  chain \r\nLeave stopped.', '-'), { lane: 'lane9', choice: 'chain' })
+  assert.deepEqual(await send(f, 'chain'), { lane: 'lane9', choice: 'chain' })
+  assert.equal(admissions, 0)
+  assert.equal(logs.filter((line) => line.includes('stays stopped')).length, 2)
+  assert.deepEqual(rowsOf(f), [...planRows, stop, chain])
+  assert.equal(existsSync(join(f.taskDir, 'finish.json')), false)
+
+  const chained = readFileSync(journal(f), 'utf8')
+  for (const [notes, file] of [[ordinary], [order], [undefined, join(f.base, 'missing')], ['chain']]) {
+    if (notes === 'chain') appendFileSync(journal(f), `${JSON.stringify({ ...stop, reason: 'lead-escalated' })}\n`)
+    const before = readFileSync(journal(f), 'utf8'), files = readdirSync(f.taskDir)
+    await assert.rejects(send(f, notes, file), { reason: 'max-active-lanes' })
+    assert.equal(readFileSync(journal(f), 'utf8'), before)
+    assert.deepEqual(readdirSync(f.taskDir), files)
+  }
+  writeFileSync(journal(f), chained)
+  assert.equal(admissions, 4)
+  assert.deepEqual(spawned, [])
+  rmSync(peerTask, { recursive: true })
+
+  for (const ids of ['lane:! pr:42 lane:lane9', 'lane:peer lane:lane9', 'lane:peer lane:peer lane:lane9', 'lane:peer pr:99 lane:lane9']) {
+    await assert.rejects(send(f, `merge-order: ${ids}`), { reason: 'finish-unreadable' })
+    assert.deepEqual(rowsOf(f), [...planRows, stop, chain])
+  }
+  assert.deepEqual(spawned, [])
+  for (const [seed, notes, decisionRows, guidance] of [
+    [null, `${order}\nUse this order.`, [chain, accept], `${order}\nUse this order.`],
+    [[chain], ordinary, [chain], ordinary],
+    [[chain, accept], order, [chain, accept], order],
+    [[chain, accept], ordinary, [chain, accept], `${order}\n${ordinary}`],
+  ]) {
+    const lane = seed ? fixture({ rows: [...planRows, stop, ...seed] }) : f
+    if (seed) { t.after(() => cleanup(lane)); optIn(lane) }
+    if (seed?.includes(accept) && notes === order) {
+      const before = rowsOf(lane), launchCount = spawned.length
+      for (const conflict of ['chain', `merge-order: ${[...mergeOrder].reverse().join(' ')}`]) {
+        await assert.rejects(send(lane, conflict), { reason: 'finish-decided' })
+        assert.deepEqual(rowsOf(lane), before)
+        assert.equal(spawned.length, launchCount)
+      }
+    }
+    const launchCount = spawned.length
+    const result = await send(lane, notes, seed ? notesFile : '-')
+    const rows = rowsOf(lane), { finish } = JSON.parse(readFileSync(result.specPath, 'utf8'))
+    assert.equal(spawned.length, launchCount + 1)
+    assert.deepEqual(rows.slice(0, -1), [...planRows, stop, ...decisionRows])
+    assert.deepEqual([rows.at(-1).event, rows.at(-1).choice, rows.at(-1).launchedAt], ['finish-decision', 'return', rows.length - 1])
+    assert.deepEqual(finish.overlapAccepted, decisionRows.includes(accept) ? matches : undefined)
+    assert.equal(finish.guidance, guidance)
+    await assert.rejects(send(lane, notes), { reason: 'finish-running' })
+    assert.equal(spawned.length, launchCount + 1)
+    assert.deepEqual(rowsOf(lane), rows)
   }
 })
 

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { basename, dirname, extname, join, matchesGlob, relative, sep } from 'node:path'
 import { literalRelative, runSuite } from './checks.mjs'
 import { addSleepCredit } from './host-sleep.mjs'
+import { HEX_OID, validOid, worktreeRegistered } from './lane-core.mjs'
 
 export function testState(events) {
   const hits = events ?? []
@@ -18,6 +19,8 @@ export function testState(events) {
   return { state: null, reason: e.failureType === 'hookFailed' ? 'hook-failed' : e.failureType === 'cancelledByParent' ? 'cancelled' : 'not-body-failure' }
 }
 
+const xmlChar = (code) => code === 9 || code === 10 || code === 13 || (code >= 0x20 && code <= 0xd7ff) || (code >= 0xe000 && code <= 0xfffd) || (code >= 0x10000 && code <= 0x10ffff)
+
 // ADR-058: projects declare runners that emit JUnit testcase outcomes.
 export function junitEvents(xml) {
   if (typeof xml !== 'string') return null
@@ -27,12 +30,9 @@ export function junitEvents(xml) {
   const token = /<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<\?[\s\S]*?\?>|<\/[A-Za-z_:][\w:.-]*\s*>|<[A-Za-z_:][\w:.-]*(?:\s+[A-Za-z_:][\w:.-]*\s*=\s*(?:"[^"<]*"|'[^'<]*'))*\s*\/?>/gy
   const validEntities = (text) => !/&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[\da-fA-F]+);)/.test(text) && [...text.matchAll(/&#(x[\da-fA-F]+|\d+);/g)].every(([, n]) => {
     const code = n[0] === 'x' ? parseInt(n.slice(1), 16) : Number(n)
-    return code === 9 || code === 10 || code === 13 || (code >= 0x20 && code <= 0xd7ff) || (code >= 0xe000 && code <= 0xfffd) || (code >= 0x10000 && code <= 0x10ffff)
+    return xmlChar(code)
   })
-  for (const char of xml) {
-    const code = char.codePointAt(0)
-    if (!(code === 9 || code === 10 || code === 13 || (code >= 0x20 && code <= 0xd7ff) || (code >= 0xe000 && code <= 0xfffd) || (code >= 0x10000 && code <= 0x10ffff))) return null
-  }
+  for (const char of xml) if (!xmlChar(char.codePointAt(0))) return null
   const stack = [], tags = []
   let pos = 0, roots = 0
   while (pos < xml.length) {
@@ -107,6 +107,15 @@ export function junitEvents(xml) {
   })
 }
 
+export function readJUnitReport(report) {
+  let bytes, xml, events
+  try { bytes = readFileSync(report); xml = bytes.toString('utf8'); events = junitEvents(xml) } catch {}
+  return { bytes, xml, events }
+}
+
+const eventTitles = ({ name, classname }) => classname ? [name, `${classname}.${name}`, `${classname}::${name}`] : [name]
+export const titleHits = (events, title) => events?.filter((event) => eventTitles(event).includes(title))
+
 function nearestTitle(candidates, title) {
   let best, bestSuffix = -1, bestDistance = Infinity
   for (const candidate of candidates) {
@@ -147,7 +156,9 @@ function safePath(root, file, required) {
 
 export const PROOF_ENTRY_KEYS = Object.freeze(['match', 'run', 'setup', 'build', 'list', 'manifest', 'newTestFile'])
 export const validProofEntry = (e) => e && typeof e === 'object' && !Array.isArray(e) && Object.keys(e).every((key) => PROOF_ENTRY_KEYS.includes(key)) && typeof e.match === 'string' && e.match.trim() && typeof e.run === 'string' && e.run.trim() && (!Object.hasOwn(e, 'setup') || (typeof e.setup === 'string' && e.setup.trim())) && (!Object.hasOwn(e, 'build') || (typeof e.build === 'string' && e.build.trim() && !e.build.includes('\0'))) && (!Object.hasOwn(e, 'list') || (typeof e.list === 'string' && e.list.trim())) && (!Object.hasOwn(e, 'manifest') || (typeof e.manifest === 'string' && e.manifest.trim() && !/[\/\\\0]/.test(e.manifest) && e.manifest !== '.' && e.manifest !== '..')) && (!Object.hasOwn(e, 'newTestFile') || typeof e.newTestFile === 'boolean')
-export const entryCommand = (run, values) => run.trim().split(/\s+/).map((token) => token.replace(/\{(file|title|report|stem)\}/g, (_, key) => values[key]))
+export const splitCommand = (text) => text.trim().split(/\s+/)
+export const entryValues = (file, title, report) => ({ file, title, report, stem: basename(file, extname(file)) })
+export const entryCommand = (run, values) => splitCommand(run).map((token) => token.replace(/\{(file|title|report|stem)\}/g, (_, key) => values[key]))
 
 async function commitAbsent(cwd, base, path, timeoutMs, runCommand) {
   try {
@@ -171,36 +182,76 @@ async function packageAbsent(cwd, base, file, manifest, timeoutMs, runCommand) {
 
 export const PROOF_TIMEOUT_DEFAULT_MS = 120_000
 export const WORKTREE_SETUP_TIMEOUT_MS = 600_000
-export const validWorktreeSetup = (config) => !Object.hasOwn(config, 'worktreeSetup') || (typeof config.worktreeSetup === 'string' && config.worktreeSetup.trim() && !config.worktreeSetup.includes('\0'))
+export const validWorktreeSetup = (value) => typeof value === 'string' && value.trim() && !value.includes('\0')
 
 const unmeasured = (reason) => ({ status: 'unmeasured', reason })
 
-const PROJECT_PATH = '.crew/project.json'
+export const PROJECT_PATH = '.crew/project.json'
+export function projectBlob(text, format = 'tree') {
+  const suffix = `\t${PROJECT_PATH}${format === 'trimmed-tree' ? '' : '\n'}`
+  if (typeof text !== 'string' || !text.endsWith(suffix)) return undefined
+  const [, record] = /^100(?:644|755) (.+)$/.exec(text.slice(0, -suffix.length)) ?? []
+  if (format !== 'index') return /^blob ([0-9a-f]+)$/.exec(record)?.[1]
+  const oid = /^(\S+) 0$/.exec(record)?.[1]
+  return validOid(oid) ? oid : undefined
+}
+
 function proofConfig(bytes) {
   const config = JSON.parse(bytes)
   if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error('invalid config')
   const entries = Object.hasOwn(config, 'proof') ? config.proof : []
-  if (!Array.isArray(entries) || !entries.every(validProofEntry) || !validWorktreeSetup(config)) throw new Error('invalid proof config')
+  if (!Array.isArray(entries) || !entries.every(validProofEntry) || (Object.hasOwn(config, 'worktreeSetup') && !validWorktreeSetup(config.worktreeSetup))) throw new Error('invalid proof config')
   return { entries, worktreeSetup: config.worktreeSetup }
 }
 
-function baseWorktree({ cwd, base, timeoutMs, runCommand, onWorktreeSetup, signal, expectedConfig }) {
-  let tmp, root, added = false, adding = false, disposal, keep = false
-  const run = async (spec, runner = runCommand) => {
-    if (keep) return { ...unmeasured('cleanup-unproven'), stdout: '' }
-    if (signal?.aborted) return unmeasured('cancelled')
-    const result = await runner({ ...spec, ...(signal ? { signal } : {}) })
-    if (result?.cleanup === 'unproven') keep = true
-    return result
+export function scratchWorktree({ cwd, timeoutMs, runCommand, prefix, leaf, canonical, gitOptions = [], signal }) {
+  const tree = {
+    async run(spec, runner = runCommand) {
+      if (signal?.aborted) return unmeasured('cancelled')
+      const result = await runner({ ...spec, ...(signal ? { signal } : {}) })
+      if (result?.cleanup === 'unproven') tree.keep = true
+      return result
+    },
+    async add(rev) {
+      tree.tmp = mkdtempSync(join(tmpdir(), prefix))
+      tree.root = join(canonical ? realpathSync(tree.tmp) : tree.tmp, leaf)
+      const result = await tree.run({ cwd, command: 'git', args: [...gitOptions, 'worktree', 'add', '--detach', '--quiet', tree.root, rev], timeoutMs })
+      tree.added = result.status === 'green'
+      return result
+    },
+    async dispose(hasGit, probe) {
+      let path = tree.root
+      try {
+        if (tree.keep) throw new Error('command cleanup unproven')
+        let registered = tree.added || (path && hasGit(join(path, '.git')))
+        if (!registered && path && probe) {
+          registered = await probe(path)
+          if (registered !== true && registered !== false) throw new Error('worktree registration could not be measured')
+        }
+        // Two forces remove locked worktrees. Never delete under Git if removal failed.
+        if (registered) {
+          const removed = await runCommand({ cwd, command: 'git', args: ['worktree', 'remove', '--force', '--force', path], timeoutMs })
+          if (removed?.status !== 'green') throw new Error(removed?.reason ?? removed?.status)
+        }
+        path = tree.tmp
+        if (path) rmSync(path, { recursive: true, force: true })
+        return null
+      } catch (error) { return { error, kept: path } }
+    },
   }
+  return tree
+}
+
+function baseWorktree({ cwd, base, timeoutMs, runCommand, onWorktreeSetup, signal, expectedConfig }) {
+  // Use a checkout like the build's, so an environment difference (a missing .git, for one) cannot supply the red.
+  const tree = scratchWorktree({ cwd, timeoutMs, runCommand, prefix: 'crew-proof-', leaf: 'base', canonical: expectedConfig !== undefined, gitOptions: ['--no-replace-objects'], signal })
+  let disposal
+  const adding = !signal?.aborted
+  const run = async (spec, runner) => tree.keep ? { ...unmeasured('cleanup-unproven'), stdout: '' } : tree.run(spec, runner)
   const ready = (async () => {
-    tmp = mkdtempSync(join(tmpdir(), 'crew-proof-'))
-    // Use a checkout like the build's, so an environment difference (a missing .git, for one) cannot supply the red.
-    root = join(expectedConfig === undefined ? tmp : realpathSync(tmp), 'base')
-    adding = !signal?.aborted
-    const add = await run({ cwd, command: 'git', args: ['--no-replace-objects', 'worktree', 'add', '--detach', '--quiet', root, base], timeoutMs })
-    if (add.status !== 'green') return unmeasured(add.reason)
-    added = true
+    const add = await tree.add(base)
+    if (!tree.added) return unmeasured(add.reason)
+    const { root, tmp } = tree
     let entries = [], worktreeSetup
     try {
       if (!safePath(root, PROJECT_PATH, false)) throw new Error('unsafe config')
@@ -213,10 +264,10 @@ function baseWorktree({ cwd, base, timeoutMs, runCommand, onWorktreeSetup, signa
   })().catch(() => unmeasured('runner-threw'))
   const setup = async ({ worktreeSetup }) => {
     if (worktreeSetup !== undefined) {
-      const [command, ...args] = worktreeSetup.trim().split(/\s+/)
+      const [command, ...args] = splitCommand(worktreeSetup)
       let setup
       try {
-        setup = await run({ cwd: root, command, args, timeoutMs: WORKTREE_SETUP_TIMEOUT_MS })
+        setup = await run({ cwd: tree.root, command, args, timeoutMs: WORKTREE_SETUP_TIMEOUT_MS })
         if (!setup || !['green', 'red', 'unmeasured', ...(signal ? ['cancelled'] : [])].includes(setup.status) || (setup.status !== 'green' && (typeof setup.reason !== 'string' || !setup.reason))) throw new Error('malformed result')
       } catch { setup = unmeasured('runner-threw') }
       const reason = setup.status === 'green' ? null : setup.reason
@@ -224,26 +275,14 @@ function baseWorktree({ cwd, base, timeoutMs, runCommand, onWorktreeSetup, signa
       if (setup.status !== 'green') return { ...unmeasured('setup-failed'), setupReason: reason }
     }
   }
+  // An interrupted add can leave a registration even before writing the checkout's .git file.
+  const probe = signal && adding ? async (root) => {
+    const list = await runCommand({ cwd, command: 'git', args: ['worktree', 'list', '--porcelain', '-z'], timeoutMs })
+    return list?.status === 'green' ? worktreeRegistered(list.stdout, root) : null
+  } : undefined
   const dispose = () => disposal ??= ready.then(async () => {
-    // Two forces remove locked worktrees. Never delete under Git if removal failed, or under a possibly live command.
-    let registered = added || (root && existsSync(join(root, '.git')))
-    if (signal && adding && !registered && !keep) {
-      // An interrupted add can leave a registration even before writing the checkout's .git file.
-      try {
-        const list = await runCommand({ cwd, command: 'git', args: ['worktree', 'list', '--porcelain', '-z'], timeoutMs })
-        if (list?.status === 'green' && typeof list.stdout === 'string') registered = list.stdout.split('\0').includes(`worktree ${root}`)
-        else keep = true
-      } catch { keep = true }
-    }
-    if (!keep && registered) {
-      try {
-        const removed = await runCommand({ cwd, command: 'git', args: ['worktree', 'remove', '--force', '--force', root], timeoutMs })
-        keep = removed?.status !== 'green'
-      } catch { keep = true }
-    }
-    if (keep) return { ...unmeasured('cleanup-unproven'), kept: root }
-    if (tmp) try { rmSync(tmp, { recursive: true, force: true }) } catch { return { ...unmeasured('cleanup-unproven'), kept: tmp } }
-    return null
+    const failure = await tree.dispose(existsSync, probe)
+    return failure ? { ...unmeasured('cleanup-unproven'), kept: failure.kept } : null
   })
   return { ready, run, setup, dispose }
 }
@@ -279,21 +318,49 @@ const proofCommand = (output, lane, run) => async (spec) => {
 
 // Discovery is separate from measured proof commands; never include config bytes in proof output.
 const proofGit = (run, cwd, timeoutMs, args, signal) => run({ cwd, command: 'git', args: ['--no-replace-objects', ...args], timeoutMs, signal })
-const oid = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
 async function resolveProofBase(run, cwd, base, timeoutMs) {
-  if (oid.test(base)) return base
+  if (HEX_OID.test(base)) return base
   try {
     const result = await proofGit(run, cwd, timeoutMs, ['rev-parse', '--verify', '--end-of-options', `${base}^{commit}`])
     const sha = result.stdout?.trim()
-    return result.status === 'green' && oid.test(sha) ? sha : null
+    return result.status === 'green' && HEX_OID.test(sha) ? sha : null
   } catch { return null }
 }
 const matchedIndex = (file, entries) => entries.findIndex((e) => matchesGlob(file, e.match))
 const matchedBuilds = (tests, entries) => new Set(tests.map(({ file }) => matchedIndex(file, entries)).filter((i) => entries[i]?.build))
 const testPaths = ({ file, support }) => [file, ...(support ?? [])]
+const testKey = (test) => JSON.stringify(testPaths(test))
 function pathReason(cwd, root, test, entry) {
   if (!entry && !/\.[cm]?js$/.test(test.file)) return 'unsupported-runner'
   if (!testPaths(test).every((p) => literalRelative(p) && safePath(cwd, p, true) && safePath(root, p, false))) return 'unsafe-path'
+  return null
+}
+
+async function buildEntry({ job, entry, i, tests, options }) {
+  const { signal } = job.controller
+  const { cwd, timeoutMs, expectedConfig: { entries } } = options
+  const tree = job.tree = baseWorktree({ ...options, signal })
+  const checkout = await tree.ready
+  if (!checkout.root || signal.aborted) return null
+  const rejected = new Map()
+  const named = job.tests ?? tests?.filter(({ file }) => matchedIndex(file, entries) === i)
+  for (const test of named ?? []) {
+    const reason = pathReason(cwd, checkout.root, test, entry)
+    if (reason) rejected.set(testKey(test), reason)
+  }
+  if (named?.every((test) => rejected.has(testKey(test)))) return { ...checkout, unbuilt: true }
+  job.activeRoot = checkout.root
+  try {
+    job.setupFailure = await tree.setup(checkout)
+    if (!job.setupFailure && !signal.aborted) {
+      const [command, ...args] = splitCommand(entry.build)
+      let result
+      try { result = await tree.run({ cwd: checkout.root, command, args, timeoutMs }) } catch { result = unmeasured('runner-threw') }
+      const status = ['green', 'red'].includes(result?.status) ? result.status : 'unmeasured'
+      job.build = { entry: i, status, reason: status === 'green' ? null : result?.reason ?? 'runner-threw' }
+      if (status === 'green') return { ...checkout, run: tree.run, rejected }
+    }
+  } finally { job.activeRoot = undefined }
   return null
 }
 
@@ -304,9 +371,9 @@ export function prepareBaseProof({ cwd, base, lane, timeoutMs = PROOF_TIMEOUT_DE
   const filtered = tests !== undefined
   let consuming, disposal, unproven
   const config = (async () => {
-    if (!oid.test(base)) return null
+    if (!HEX_OID.test(base)) return null
     const entry = await proofGit(run, cwd, timeoutMs, ['ls-tree', base, '--', PROJECT_PATH], signal)
-    const blob = /^100(?:644|755) blob ([0-9a-f]+)\t\.crew\/project\.json\n$/.exec(entry.stdout)?.[1]
+    const blob = projectBlob(entry.stdout)
     if (entry.status !== 'green' || !blob || signal.aborted) return null
     const read = await proofGit(run, cwd, timeoutMs, ['cat-file', 'blob', blob], signal)
     return read.status === 'green' && !signal.aborted ? proofConfig(read.stdout) : null
@@ -323,33 +390,10 @@ export function prepareBaseProof({ cwd, base, lane, timeoutMs = PROOF_TIMEOUT_DE
       builds.set(i, job)
       // Compile serially, but never let one entry modify another's artifact checkout.
       job.ready = previous = previous.then(async () => {
-        const { signal } = job.controller
-        if (signal.aborted || unproven) return null
-        const tree = job.tree = baseWorktree({ cwd, base, timeoutMs, runCommand, onWorktreeSetup: deps.onWorktreeSetup, signal, expectedConfig })
-        const checkout = await tree.ready
-        if (checkout.root && !signal.aborted) {
-          const rejected = new Map()
-          const named = job.tests ?? tests?.filter(({ file }) => matchedIndex(file, entries) === i)
-          for (const test of named ?? []) {
-            const reason = pathReason(cwd, checkout.root, test, entry)
-            if (reason) rejected.set(JSON.stringify(testPaths(test)), reason)
-          }
-          if (named?.every((test) => rejected.has(JSON.stringify(testPaths(test))))) return { ...checkout, unbuilt: true }
-          job.activeRoot = checkout.root
-          try {
-            job.setupFailure = await tree.setup(checkout)
-            if (!job.setupFailure && !signal.aborted) {
-              const [command, ...args] = entry.build.trim().split(/\s+/)
-              let result
-              try { result = await tree.run({ cwd: checkout.root, command, args, timeoutMs }) } catch { result = unmeasured('runner-threw') }
-              const status = ['green', 'red'].includes(result?.status) ? result.status : 'unmeasured'
-              job.build = { entry: i, status, reason: status === 'green' ? null : result?.reason ?? 'runner-threw' }
-              if (status === 'green') return { ...checkout, run: tree.run, rejected }
-            }
-          } finally { job.activeRoot = undefined }
-        }
-        unproven ??= await tree.dispose()
-        return null
+        if (job.controller.signal.aborted || unproven) return null
+        const checkout = await buildEntry({ job, entry, i, tests, options: { cwd, base, timeoutMs, runCommand, onWorktreeSetup: deps.onWorktreeSetup, expectedConfig } })
+        if (!checkout) unproven ??= await job.tree.dispose()
+        return checkout
       }).catch(async () => {
         job.failure = unmeasured('runner-threw')
         unproven ??= await job.tree?.dispose()
@@ -424,7 +468,7 @@ export async function proveTests(input = {}, deps = {}) {
     const commit = await resolveProofBase(run, cwd, base, timeoutMs), baseRef = commit ?? base
     const notRun = () => ({ state: null, reason: 'not-run' })
     rows = tests.map(({ file, title }) => ({ file, title, base: notRun(), build: notRun(), proven: false, reason: null }))
-    const reject = (test, entry, checkout) => checkout.rejected?.get(JSON.stringify(testPaths(test))) ?? pathReason(cwd, checkout.root, test, entry)
+    const reject = (test, entry, checkout) => checkout.rejected?.get(testKey(test)) ?? pathReason(cwd, checkout.root, test, entry)
     const cold = (checkouts, expectedConfig, failures) => useBaseWorktree({ cwd, base: baseRef, timeoutMs, runCommand, onWorktreeSetup: deps.onWorktreeSetup, expectedConfig }, async (fallback, setup) => {
       const { entries } = fallback
       // A runnable build miss keeps the cold fallback; a rejected row does not discard another entry's build.
@@ -465,7 +509,7 @@ export async function proveTests(input = {}, deps = {}) {
         }
       }
       for (const [entry, { root, run }] of setups) {
-        const [command, ...args] = entry.setup.trim().split(/\s+/)
+        const [command, ...args] = splitCommand(entry.setup)
         const setup = await run({ cwd: root, command, args, timeoutMs }, runCommand)
         if (setup.status !== 'green') return unmeasured(setup.status === 'red' ? 'setup-failed' : setup.reason)
       }
@@ -476,23 +520,22 @@ export async function proveTests(input = {}, deps = {}) {
         if (!reports.has(checkout)) reports.set(checkout, mkdtempSync(join(tmp, 'reports-')))
         for (const [side, dir] of [['base', root], ['build', cwd]]) {
           const report = join(reports.get(checkout), `report-${i}-${side}.xml`)
-          const values = { file: row.file, title: row.title, report, stem: basename(row.file, extname(row.file)) }
+          const values = entryValues(row.file, row.title, report)
           const [command, ...args] = entryCommand(entry.run, values)
           const run = await runInTree({ cwd: dir, command, args, timeoutMs }, runCommand)
           if (run.status === 'unmeasured') { row[side] = { state: null, reason: run.reason }; row.reason = run.reason; break }
-          let bytes, xml, events
-          try { bytes = readFileSync(report); xml = bytes.toString('utf8'); events = junitEvents(xml) } catch {}
+          const { bytes, xml, events } = readJUnitReport(report)
           if (side === 'base' && run.status === 'green' && xml !== undefined && events === null) {
             row.base = { state: null, reason: 'base-report-malformed', reportBytes: bytes.length, reportHead: xml.match(/^.{0,500}/su)[0] }
             continue
           }
-          const hits = events?.filter((e) => row.title === e.name || (e.classname && (row.title === `${e.classname}.${e.name}` || row.title === `${e.classname}::${e.name}`)))
+          const hits = titleHits(events, row.title)
           let listing
           if ((xml === undefined || events?.length === 0) && entry.list) {
             const [command, ...args] = entryCommand(entry.list, values)
             listing = await runInTree({ cwd: dir, command, args, timeoutMs }, runCommand)
           }
-          const candidates = events?.length ? events.flatMap((e) => e.classname ? [e.name, `${e.classname}.${e.name}`, `${e.classname}::${e.name}`] : [e.name]) : (listing?.status === 'green' ? listing.stdout.split('\n').map((line) => line.trim()).filter(Boolean) : [])
+          const candidates = events?.length ? events.flatMap(eventTitles) : (listing?.status === 'green' ? listing.stdout.split('\n').map((line) => line.trim()).filter(Boolean) : [])
           row[side] = hits?.length ? testState(hits) : events || (xml === undefined && (run.status === 'green' || (run.status === 'red' && listing?.status === 'green'))) ? { state: null, reason: 'title-unmatched', nearest: nearestTitle(candidates, row.title) } : { state: null, reason: side === 'base' ? 'base-does-not-build' : 'no-report' }
           if (side === 'base' && xml === undefined && row.base.reason === 'base-does-not-build' && entry.manifest && await packageAbsent(cwd, baseRef, row.file, entry.manifest, timeoutMs, runCommand)) row.base.reason = 'base-package-absent'
           if (side === 'base' && xml === undefined && row.base.reason === 'base-does-not-build' && entry.newTestFile === true && await commitAbsent(cwd, baseRef, row.file, timeoutMs, runCommand)) row.base.reason = 'base-test-absent'

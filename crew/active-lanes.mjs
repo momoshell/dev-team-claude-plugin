@@ -4,7 +4,7 @@ import { createServer } from 'node:net'
 import { isAbsolute, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { checkpointGitEnv } from './checkpoint.mjs'
-import { LANE, isObject, within } from './lane-core.mjs'
+import { LANE, isObject, parseWorktrees, within } from './lane-core.mjs'
 import { baseCiCheck } from './lean-journal-order.mjs'
 import { createLeanSource, journalState } from './lean-source.mjs'
 import { deadRun, parsePidRecord, probeAlive } from './run-pid.mjs'
@@ -26,11 +26,9 @@ export function gitCommonDir(d, checkout) {
 
 export function gitWorktrees(d, commonDir) {
   const text = readGit(d, [`--git-dir=${commonDir}`, 'worktree', 'list', '--porcelain', '-z'])
-  const paths = text.slice(0, -2).split('\0\0').map((entry) => entry.split('\0', 1)[0])
-  if (!text.endsWith('\0\0') || paths.some((path) => !path.startsWith('worktree ') || !isAbsolute(path.slice(9)))) {
+  try { return parseWorktrees(text).map(({ path }) => path) } catch {
     throw new Error(`cannot read Git worktree registrations in ${commonDir}`)
   }
-  return paths.map((path) => path.slice(9))
 }
 
 function admissionCandidates(source, crewRoot) {

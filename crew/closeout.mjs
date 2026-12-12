@@ -17,7 +17,7 @@ import { captureCheckpoint, checkpointGitEnv, checkpointRef, readCheckpointRepo 
 import { publishedOpenFindings } from './finish.mjs'
 import { createLeanSource, journalState } from './lean-source.mjs'
 import { baseCiCheck, stateless, supersededReturn } from './lean-journal-order.mjs'
-import { GIT_STATUS_ARGS, HEX_OID, LANE, githubRepo as repoOf, isObject, parseJournalRows, within } from './lane-core.mjs'
+import { GIT_STATUS_ARGS, HEX_OID, LANE, githubRepo as repoOf, isObject, parseJournalRows, parseWorktrees, within } from './lane-core.mjs'
 import { reapLaneSeats } from './seat-reap.mjs'
 import { reapWorktreeProcesses } from './worktree-processes.mjs'
 import { parsePrUrl } from './record-pr.mjs'
@@ -68,16 +68,6 @@ function branchAt(run, prefix, ref, env) {
     if (result.status === 1 && !oid) return null
   }
   refuse(`could not check branch ${ref.slice(11)} in ${prefix.at(-1)}`)
-}
-
-function registrations(text) {
-  if (!text.endsWith('\0\0')) refuse('git worktree list returned no complete registrations')
-  return text.slice(0, -2).split('\0\0').map((entry, index) => {
-    const [path, ...fields] = entry.split('\0')
-    if (!path.startsWith('worktree ') || !isAbsolute(path.slice(9))) refuse('git worktree list returned an invalid registration')
-    return { path: path.slice(9), main: index === 0, head: fields.find((field) => field.startsWith('branch '))?.slice(7),
-      locked: fields.some((field) => /^locked(?: |$)/.test(field)), prunable: fields.some((field) => /^prunable(?: |$)/.test(field)) }
-  })
 }
 
 function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), archiveRoot, stdout, run = defaultRun, renameSync: rename = renameSync, mkdirSync: mkdir = mkdirSync, appendFileSync: append = appendFileSync, alive = probeAlive, kill = process.kill, sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms), now = Date.now } = {}) {
@@ -132,7 +122,10 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
   const git = (prefix, args, mutation) => must(run, `git ${args.slice(0, 2).join(' ')}`, 'git', [...prefix, ...args], { env, ...mutation }, !mutation)
   const laneRef = `refs/heads/${lane}`
   const commonArgs = ['rev-parse', '--path-format=absolute', '--git-common-dir']
-  const listWorktrees = (repo) => registrations(git(repo, ['worktree', 'list', '--porcelain', '-z']))
+  const listWorktrees = (repo) => {
+    const text = git(repo, ['worktree', 'list', '--porcelain', '-z'])
+    try { return parseWorktrees(text) } catch (error) { refuse(`git worktree list ${error.message}`) }
+  }
 
   const orphanRepo = () => {
     if (!canonical(locator.commonDir)) return false

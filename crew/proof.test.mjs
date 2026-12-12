@@ -843,7 +843,7 @@ test('proof imports only builtins and its pinned check runner and leaves', () =>
   const imports = (file) => [...readFileSync(new URL(file, import.meta.url), 'utf8').matchAll(/from ['"]([^'"]+)['"]/g)].map((m) => m[1])
   const proof = imports('./proof.mjs')
   assert.ok(proof.length > 0)
-  assert.deepEqual(proof.filter((name) => !name.startsWith('node:')), ['./checks.mjs', './host-sleep.mjs'])
+  assert.deepEqual(proof.filter((name) => !name.startsWith('node:')), ['./checks.mjs', './host-sleep.mjs', './lane-core.mjs'])
   const checks = imports('./checks.mjs')
   assert.ok(checks.length > 0)
   assert.deepEqual(checks.filter((name) => !name.startsWith('node:')), ['./lane-core.mjs', './host-sleep.mjs', './suite-lock.mjs'])

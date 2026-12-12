@@ -23,6 +23,7 @@ import { holdIdleSleep } from './host-sleep.mjs'
 import { askProvenance, readOperatorMessages } from './brief-provenance.mjs'
 import { OnboardRefusal, readMaxActiveLanes, requireOnboarded, SUITE_TIMEOUT_DEFAULT_MS, WORKTREE_SETUP_TIMEOUT_MS } from './onboard.mjs'
 import { admitLane, gitCommonDir, gitWorktrees, MAX_ACTIVE_LANES } from './active-lanes.mjs'
+import { projectBlob, PROJECT_PATH, splitCommand } from './proof.mjs'
 
 const HOME = dirname(dirname(fileURLToPath(import.meta.url)))
 const LEAN = join(HOME, 'crew', 'lean.mjs')
@@ -84,7 +85,7 @@ function git(d, checkout, args) {
 
 // A project command as a spec command: whitespace-split, no shell.
 function suiteSpec(suite, timeoutMs = SUITE_TIMEOUT_DEFAULT_MS) {
-  const [command, ...args] = suite.trim().split(/\s+/)
+  const [command, ...args] = splitCommand(suite)
   return { command, args, timeoutMs }
 }
 
@@ -208,9 +209,8 @@ async function launchLane({ d, lane, briefPath, text, fields, paths, issues, che
     })
   })
   if (missing.length) throw new StartRefusal(`brief ${briefPath} could not verify ## Context paths on origin/${base} (ADR-056 Amendment 1); they may be missing, symlinks, submodules, or the git check may have failed:\n- ${missing.join('\n- ')}`)
-  const entry = git(d, checkout, ['ls-tree', baseCommit, '--', '.crew/project.json'])
-  const config = /^100(?:644|755) blob [0-9a-f]+\t\.crew\/project\.json$/.test(entry ?? '')
-    ? git(d, checkout, ['show', `${baseCommit}:.crew/project.json`]) : null
+  const entry = git(d, checkout, ['ls-tree', baseCommit, '--', PROJECT_PATH])
+  const config = projectBlob(entry, 'trimmed-tree') ? git(d, checkout, ['show', `${baseCommit}:${PROJECT_PATH}`]) : null
   try {
     const baseProject = requireOnboarded(checkout, () => {
       if (config === null) throw Object.assign(new Error('missing'), { code: 'ENOENT' })

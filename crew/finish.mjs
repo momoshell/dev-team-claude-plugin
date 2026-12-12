@@ -521,14 +521,7 @@ function overlapResponse(lane, rows, stopAt, notes, laneOverlapStop) {
   return { choice, guidance: notes, record: !previous || replacesChain ? { choice, stopAt, pairs, ...(mergeOrder ? { mergeOrder } : {}) } : null }
 }
 
-// The operator's decision on a ready lane: accept (publish), return (one more pass) or abandon; a stopped lane can also be returned or abandoned.
-// The claim is kept once the decision is recorded and released on any failure, so a failed decision can be retried.
-export async function decideFinish({ lane, root, choice, file, deps = {} }) {
-  const d = { ...defaultDeps(), ...deps }
-  const crewRoot = root ?? d.crewRoot
-  if (!['accept', 'return', 'abandon'].includes(choice)) throw new FinishRefusal('finish-unreadable', `${JSON.stringify(choice)} is not a decision`)
-  const current = loadLane(d, lane, crewRoot)
-  const cwd = current.spec?.cwd
+function classifyChain(d, current, choice, file) {
   let chainStop, guidance, notesError
   if (choice === 'return' && current.spec?.laneOverlapStop === true && typeof file === 'string') {
     const { status, last } = journalState(current.rows)
@@ -538,8 +531,20 @@ export async function decideFinish({ lane, root, choice, file, deps = {} }) {
       if (guidance !== undefined && decisionLine(guidance) === 'chain') chainStop = last
     }
   }
+  return { chainStop, guidance, notesError }
+}
+
+// The operator's decision on a ready lane: accept (publish), return (one more pass) or abandon; a stopped lane can also be returned or abandoned.
+// The claim is kept once the decision is recorded and released on any failure, so a failed decision can be retried.
+export async function decideFinish({ lane, root, choice, file, deps = {} }) {
+  const d = { ...defaultDeps(), ...deps }
+  const crewRoot = root ?? d.crewRoot
+  if (!['accept', 'return', 'abandon'].includes(choice)) throw new FinishRefusal('finish-unreadable', `${JSON.stringify(choice)} is not a decision`)
+  const current = loadLane(d, lane, crewRoot)
+  const cwd = current.spec?.cwd
+  const classification = classifyChain(d, current, choice, file)
   let release
-  if (choice === 'return' && !chainStop && typeof cwd === 'string' && isAbsolute(cwd)) {
+  if (choice === 'return' && !classification.chainStop && typeof cwd === 'string' && isAbsolute(cwd)) {
     const locator = current.rows[0]?.event === 'start-locator' && current.rows[0].lane === lane ? current.rows[0] : null
     let commonDir
     try { commonDir = gitCommonDir(d, cwd) } catch {
@@ -565,7 +570,7 @@ export async function decideFinish({ lane, root, choice, file, deps = {} }) {
   }
   try {
     if (release && !isDeepStrictEqual(loadLane(d, lane, crewRoot), current)) throw new FinishRefusal('finish-running', `lane ${lane} changed while admitting its return`)
-    return await decideLoadedFinish(d, crewRoot, current, choice, file, { chainStop, guidance, notesError })
+    return await decideLoadedFinish(d, crewRoot, current, choice, file, classification)
   } finally { release?.() }
 }
 

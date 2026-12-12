@@ -683,8 +683,10 @@ test('readgate is zero-dependency, erasable, and exposes three lifecycle registr
   const source = readFileSync(new URL('./readgate.ts', import.meta.url), 'utf8')
   const imports = [...source.matchAll(/^import[\s\S]*?from\s+["']([^"']+)["']/gm)].map((match) => match[1])
   assert.ok(imports.length > 0)
-  // The lane layout's journal path is the one shared resolver; nothing else is imported.
-  assert.ok(imports.every((specifier) => specifier.startsWith('node:') || specifier === '../context-layout.mjs'), imports.join(', '))
+  assert.ok(imports.every((specifier) => specifier.startsWith('node:') || ['../context-layout.mjs', '../text-bounds.mjs'].includes(specifier)), imports.join(', '))
+  const bounds = readFileSync(new URL('../text-bounds.mjs', import.meta.url), 'utf8')
+  const boundsImports = [...bounds.matchAll(/^import[\s\S]*?from\s+["']([^"']+)["']/gm)].map((match) => match[1])
+  assert.ok(boundsImports.every((specifier) => specifier.startsWith('node:')), boundsImports.join(', '))
   assert.doesNotMatch(source, /^\s*(enum|namespace)\s/m)
   assert.deepEqual(Object.keys(mod).sort(), ['DEFAULT_MAX_LINES', 'MAX_LINES_ENV', 'DEFAULT_MAX_BYTES', 'MAX_BYTES_ENV', 'attachReadGate', 'createReadGate', 'default', 'fffSearchProgram', 'parseMaxLines'].sort())
 

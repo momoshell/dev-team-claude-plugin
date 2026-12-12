@@ -5,8 +5,9 @@
 
 import { appendFileSync, closeSync, openSync, readFileSync, readSync, readdirSync, statSync } from 'node:fs'
 import { StringDecoder } from 'node:string_decoder'
-import { join, relative, resolve } from 'node:path'
-import { journalPathOf, plannerReturnNumber } from '../context-layout.mjs'
+import { relative, resolve } from 'node:path'
+import { journalPathOf, matchesFencePath, newestAcceptedPlannerReturn, normalizeScopePath } from '../context-layout.mjs'
+import { byteLength, countUniversalLines, splitUniversalLines as sourceLines, utf8Prefix } from '../text-bounds.mjs'
 import { validateEnvelope } from '../../protocols.mjs'
 import { exportEntries } from '../../acp/export-entries.mjs'
 import { MAX_LINES_ENV, parseMaxLines } from './readgate.ts'
@@ -47,25 +48,11 @@ const defaultReadDir = (path) => readdirSync(path)
 const defaultStat = (path) => statSync(path)
 const defaultNow = () => Date.now()
 
-function bytes(value) {
-  return Buffer.byteLength(String(value ?? ''), 'utf8')
-}
-
-function boundedText(value, cap) {
-  const text = String(value ?? '')
-  if (bytes(text) <= cap) return text
-  return new StringDecoder('utf8').write(Buffer.from(text, 'utf8').subarray(0, cap))
-}
-
-function normalizePath(value) {
-  let clean = String(value ?? '').replaceAll('\\', '/').trim()
-  if (clean.startsWith('./')) clean = clean.replace(/^\.\/+/, '')
-  return clean
-}
+const normalizePath = (value) => normalizeScopePath(value, { trim: true })
 
 function safeRelativePath(value) {
   const clean = normalizePath(value)
-  if (!clean || clean.startsWith('/') || clean.includes('\0') || bytes(clean) > MAX_FENCE_PATH_BYTES) return null
+  if (!clean || clean.startsWith('/') || clean.includes('\0') || byteLength(clean) > MAX_FENCE_PATH_BYTES) return null
   const parts = clean.split('/')
   const last = parts.at(-1)
   if (parts.some((part, index) => !part && index !== parts.length - 1) || (last === '' && parts.length < 2)
@@ -95,9 +82,7 @@ export function inFence(files, target) {
   if (!cleanTarget) return false
   return (Array.isArray(files) ? files : []).some((entry) => {
     const parsed = fenceEntry(entry)
-    if (!parsed) return false
-    if (parsed.path.endsWith('/')) return cleanTarget.startsWith(parsed.path)
-    return cleanTarget === parsed.path
+    return parsed !== null && matchesFencePath(parsed.path, cleanTarget)
   })
 }
 
@@ -173,7 +158,7 @@ function runStartFromJournalBytes(raw) {
   return lastRunStart(journal.length, (position, length) => journal.subarray(position, position + length))
 }
 
-function journalSize(path, deps) {
+function fileSize(path, deps) {
   try {
     const stat = (deps.stat || deps.statSync || defaultStat)(path)
     const size = Number(stat?.size)
@@ -181,8 +166,8 @@ function journalSize(path, deps) {
   } catch { return null }
 }
 
-function journalWindow(path, position, length, deps) {
-  if (!Number.isSafeInteger(position) || !Number.isSafeInteger(length) || position < 0 || length < 0 || length > JOURNAL_CAP_BYTES) return null
+function readWindow(path, position, length, deps, cap) {
+  if (!Number.isSafeInteger(position) || !Number.isSafeInteger(length) || position < 0 || length < 0 || length > cap) return null
   const open = deps.openSync || openSync
   const read = deps.readSync || readSync
   const close = deps.closeSync || closeSync
@@ -208,48 +193,21 @@ function journalRunStart(path, deps, read) {
     try { raw = read(path, 'utf8') } catch { return null }
     return runStartFromJournalBytes(raw)
   }
-  const size = journalSize(path, deps)
+  const size = fileSize(path, deps)
   if (size === null) return null
-  return lastRunStart(size, (position, length) => journalWindow(path, position, length, deps))
+  return lastRunStart(size, (position, length) => readWindow(path, position, length, deps, JOURNAL_CAP_BYTES))
 }
 
 function readBounded(path, read, cap) {
   let raw
   try { raw = read(path, 'utf8') } catch { return null }
   const text = Buffer.isBuffer(raw) ? raw.toString('utf8') : String(raw ?? '')
-  return bytes(text) <= cap ? text : null
-}
-
-function sourceSize(path, deps) {
-  try {
-    const stat = (deps.stat || deps.statSync || defaultStat)(path)
-    const size = Number(stat?.size)
-    return Number.isSafeInteger(size) && size >= 0 ? size : null
-  } catch { return null }
-}
-
-function sourceWindow(path, position, length, deps) {
-  if (!Number.isSafeInteger(position) || !Number.isSafeInteger(length) || position < 0 || length < 0 || length > SOURCE_WINDOW_BYTES) return null
-  const open = deps.openSync || openSync
-  const read = deps.readSync || readSync
-  const close = deps.closeSync || closeSync
-  let descriptor = null
-  try {
-    descriptor = open(path, 'r')
-    const window = Buffer.allocUnsafe(length)
-    const count = Number(read(descriptor, window, 0, length, position))
-    if (!Number.isInteger(count) || count < 0 || count > length) return null
-    return window.subarray(0, count)
-  } catch { return null } finally {
-    if (Number.isInteger(descriptor)) {
-      try { close(descriptor) } catch {}
-    }
-  }
+  return byteLength(text) <= cap ? text : null
 }
 
 function readSmallSource(path, deps, read) {
   if (!deps.readFile && !deps.readFileSync) {
-    const size = sourceSize(path, deps)
+    const size = fileSize(path, deps)
     if (size === null || size > READ_CAP_BYTES) return null
   }
   return readBounded(path, read, READ_CAP_BYTES)
@@ -263,13 +221,13 @@ function readSourceText(path, deps, read) {
     try { raw = read(path, 'utf8') } catch { return null }
     return Buffer.isBuffer(raw) ? raw.toString('utf8') : String(raw ?? '')
   }
-  const size = sourceSize(path, deps)
+  const size = fileSize(path, deps)
   if (size === null) return null
   if (size <= READ_CAP_BYTES) return readBounded(path, read, READ_CAP_BYTES)
   const chunks = []
   for (let position = 0; position < size; position += SOURCE_WINDOW_BYTES) {
     const length = Math.min(SOURCE_WINDOW_BYTES, size - position)
-    const window = sourceWindow(path, position, length, deps)
+    const window = readWindow(path, position, length, deps, SOURCE_WINDOW_BYTES)
     if (!Buffer.isBuffer(window) || window.length !== length) return null
     chunks.push(window)
   }
@@ -279,42 +237,19 @@ function readSourceText(path, deps, read) {
 function sourceLineCount(path, deps, read) {
   if (deps.readFile || deps.readFileSync) {
     const source = readSourceText(path, deps, read)
-    return source === null ? null : countTextLines(source)
+    return source === null ? null : countUniversalLines(source)
   }
-  const size = sourceSize(path, deps)
+  const size = fileSize(path, deps)
   if (size === null) return null
-  if (size === 0) return 0
-  let separators = 0
-  let pendingCR = false
-  let endedWithSeparator = false
-  let sawByte = false
+  const state = {}
+  let count = 0
   for (let position = 0; position < size; position += SOURCE_WINDOW_BYTES) {
     const length = Math.min(SOURCE_WINDOW_BYTES, size - position)
-    const window = sourceWindow(path, position, length, deps)
+    const window = readWindow(path, position, length, deps, SOURCE_WINDOW_BYTES)
     if (!Buffer.isBuffer(window) || window.length !== length) return null
-    for (const byte of window) {
-      sawByte = true
-      if (pendingCR) {
-        separators += 1
-        pendingCR = false
-        endedWithSeparator = true
-        if (byte === 0x0a) continue
-      }
-      if (byte === 0x0d) {
-        pendingCR = true
-        continue
-      }
-      if (byte === 0x0a) {
-        separators += 1
-        endedWithSeparator = true
-        continue
-      }
-      endedWithSeparator = false
-    }
+    count = countUniversalLines(window, state)
   }
-  if (pendingCR) separators += 1
-  if (pendingCR) endedWithSeparator = true
-  return sawByte ? separators + (endedWithSeparator ? 0 : 1) : 0
+  return count
 }
 
 function sourceRange(path, start, end, deps, read) {
@@ -326,7 +261,7 @@ function sourceRange(path, start, end, deps, read) {
     if (end > lines.length) return null
     return lines.slice(start - 1, end).join('\n')
   }
-  const size = sourceSize(path, deps)
+  const size = fileSize(path, deps)
   if (size === null || size === 0) return null
   let line = 1
   let completed = 0
@@ -343,7 +278,7 @@ function sourceRange(path, start, end, deps, read) {
   }
   for (let position = 0; position < size; position += SOURCE_WINDOW_BYTES) {
     const length = Math.min(SOURCE_WINDOW_BYTES, size - position)
-    const window = sourceWindow(path, position, length, deps)
+    const window = readWindow(path, position, length, deps, SOURCE_WINDOW_BYTES)
     if (!Buffer.isBuffer(window) || window.length !== length) return null
     for (const byte of window) {
       sawByte = true
@@ -395,18 +330,6 @@ function targetRelative(cwd, input) {
   return safeRelativePath(rel)
 }
 
-function sourceLines(text) {
-  const raw = String(text ?? '').replaceAll('\r\n', '\n').replaceAll('\r', '\n')
-  if (raw.length === 0) return []
-  const lines = raw.split('\n')
-  if (lines.at(-1) === '') lines.pop()
-  return lines
-}
-
-function countTextLines(text) {
-  return sourceLines(text).length
-}
-
 function parseCitations(plan, filesInScope, sourceFor) {
   const ranges = []
   const seen = new Set()
@@ -421,7 +344,7 @@ function parseCitations(plan, filesInScope, sourceFor) {
     try { source = sourceFor(file) } catch { continue }
     if (typeof source !== 'string' && (!source || !Number.isSafeInteger(source.lineCount))) continue
     const lineCount = typeof source === 'string'
-      ? countTextLines(source)
+      ? countUniversalLines(source)
       : (source && Number.isSafeInteger(source.lineCount) ? source.lineCount : null)
     if (lineCount === null || start < 1 || end > lineCount) continue
     const key = `${file}:${start}-${end}`
@@ -463,31 +386,13 @@ export function loadAcceptedContext(value = {}, extraDeps = {}) {
   const journalPath = journalPathOf(taskDir)
   const runStart = journalRunStart(journalPath, deps, read)
   if (runStart === null) return null
-  const returnsDir = taskDir
-  let names
-  try { names = (deps.readDir || deps.readdirSync || defaultReadDir)(returnsDir) } catch { return null }
-  if (!Array.isArray(names) || names.length > MAX_RETURN_ENTRIES) return null
-  const candidates = []
-  for (const name of names) {
-    const number = plannerReturnNumber(name)
-    if (number === null) continue
-    const path = join(returnsDir, String(name))
-    const mtime = candidateMtime(path, deps)
-    if (mtime === null) return null
-    candidates.push({ number, path, mtime })
-  }
-  const currentCandidates = candidates.filter((candidate) => candidate.mtime > runStart).sort((left, right) => right.number - left.number)
-  let candidate, raw
-  for (const entry of currentCandidates) {
-    const plannerText = readBounded(entry.path, read, PLAN_CAP_BYTES)
-    if (plannerText === null) return null
-    try { raw = JSON.parse(plannerText) } catch { return null }
-    if (raw?.status !== 'done' || validateEnvelope('planner', raw, { archived: true }).defects.length) continue
-    candidate = entry
-    break
-  }
+  const candidate = newestAcceptedPlannerReturn({
+    taskDir, since: runStart, exclusive: true, readDir: deps.readDir || deps.readdirSync || defaultReadDir,
+    fileMtime: (path) => candidateMtime(path, deps), readFile: read,
+    maxEntries: MAX_RETURN_ENTRIES, maxBytes: PLAN_CAP_BYTES, validateEnvelope,
+  })
   if (!candidate) return null
-  const context = plannerContext(raw, taskDir)
+  const context = plannerContext(candidate.envelope, taskDir)
   if (!context) return null
   const planText = readBounded(context.plan_path, read, PLAN_CAP_BYTES)
   if (planText === null) return null
@@ -571,7 +476,7 @@ function boundedReason(error) {
   let reason
   try { reason = error?.message ? String(error.message) : String(error) } catch { reason = 'unknown skeleton-read failure' }
   if (!reason) reason = 'unknown skeleton-read failure'
-  return boundedText(reason, MAX_REASON_BYTES)
+  return utf8Prefix(reason, MAX_REASON_BYTES)
 }
 
 function normalizeRequestRange(value, lineCount) {
@@ -719,7 +624,7 @@ export function createSkeletonRead(options = {}) {
       let source = readSmallSource(sourcePath, deps, read)
       if (source === null) source = readSourceText(sourcePath, deps, read)
       if (source === null) throw new Error(`cannot read ${target}`)
-      const lineCount = countTextLines(source)
+      const lineCount = countUniversalLines(source)
       const maxLines = configuredMaxLines(env)
       if (lineCount <= maxLines) return undefined
       const text = renderSkeleton({

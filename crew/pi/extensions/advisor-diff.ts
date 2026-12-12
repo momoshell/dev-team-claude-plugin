@@ -1,7 +1,8 @@
 import { execFileSync } from 'node:child_process'
 import { closeSync, openSync, readFileSync, readSync, statSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { redactDelta } from './advisor-redaction.ts'
+import { byteLength, countLFLines, splitLFLines } from '../text-bounds.mjs'
+import { parseGroundLine, redactDelta, redactedWindow, scrubDelta } from './advisor-redaction.ts'
 
 // Past this size only the head of an untracked text file is kept.
 const UNTRACKED_READ_CAP_BYTES = 1024 * 1024
@@ -19,16 +20,16 @@ function countFileLines(path, cap) {
   const fd = openSync(path, 'r')
   try {
     const buffer = Buffer.alloc(1024 * 1024)
-    let total = 0, count = 0, last = 10
+    const state = {}
+    let total = 0, count = 0
     for (;;) {
       const got = readSync(fd, buffer, 0, buffer.length, null)
       if (!got) break
       total += got
       if (total > cap) return null
-      for (let i = 0; i < got; i += 1) if (buffer[i] === 10) count += 1
-      last = buffer[got - 1]
+      count = countLFLines(buffer.subarray(0, got), state)
     }
-    return total === 0 ? 0 : count + (last === 10 ? 0 : 1)
+    return count
   } finally { closeSync(fd) }
 }
 export const EXCERPT_LINES = 12
@@ -38,10 +39,6 @@ export const PRE_RETURN_DIFF_BUDGET_BYTES = 48 * 1024
 export const PRE_RETURN_INCOMPLETE = '(working diff over the git output limit: list may be incomplete)'
 const GIT_TIMEOUT_MS = 5000
 const DIFF_MAX_BUFFER_BYTES = 16 * 1024 * 1024
-
-function byteLength(value) {
-  return Buffer.byteLength(String(value ?? ''), 'utf8')
-}
 
 function gitOverflow(err) {
   const code = String(err?.code || '')
@@ -167,7 +164,7 @@ export function gitDiffLines({ cwd, deps = {} } = {}) {
       const text = bytes.toString('utf8')
       if (!text) continue
       if (large) partialFiles.push(name)
-      const rows = text.endsWith('\n') ? text.slice(0, -1).split('\n') : text.split('\n')
+      const rows = splitLFLines(text)
       const counted = large ? countLines(absolute, UNTRACKED_COUNT_CAP_BYTES) : rows.length
       if (counted === null) unknown = true
       else lines += counted
@@ -190,6 +187,18 @@ export function gitDiffLines({ cwd, deps = {} } = {}) {
     ...(unreadFiles.length ? { unread_files: unreadFiles } : {}), truncated: unknown }
 }
 
+function takeWithinBudget(lines, budgetBytes, bytes, hasPreviousLine) {
+  let taken = 0
+  // Spend the budget on scrubbed lines, which can be longer than the original.
+  for (const line of lines) {
+    const cost = byteLength(line) + (hasPreviousLine || taken ? 1 : 0)
+    if (bytes + cost > budgetBytes) break
+    bytes += cost
+    taken++
+  }
+  return { taken, bytes }
+}
+
 // The pre-return consult's view of the working diff: every grounded line in order, packed into `budgetBytes`
 // (UTF-8 bytes of the entries joined by newlines). A file with any line left out is named once in `omitted_files`,
 // a partly shown file included, so the consult is told what it did not see. Null when git cannot say.
@@ -202,7 +211,7 @@ export function preReturnDiff({ cwd, deps = {}, budgetBytes = PRE_RETURN_DIFF_BU
     const entries = Array.isArray(diff.entries) ? diff.entries.map(String) : [String(diff.text ?? '')]
     files = entries.filter(Boolean).map((entry) => {
       const lines = entry.split('\n')
-      return { path: /^(.+?):\d+: /.exec(lines[0])?.[1] ?? '', lines }
+      return { path: parseGroundLine(lines[0], { allowEmptyPath: false })?.path ?? '', lines }
     })
   }
   const entries = []
@@ -219,20 +228,16 @@ export function preReturnDiff({ cwd, deps = {}, budgetBytes = PRE_RETURN_DIFF_BU
   if (diff.truncated === true) omittedFiles.push(PRE_RETURN_INCOMPLETE)
   for (const file of files) {
     if (!file.lines.length) continue
-    let taken = 0
-    const scrubbed = redactDelta(file.lines.join('\n'), { grounded: true, end: (lines) => {
-      // Spend the budget on scrubbed lines, which can be longer than the original.
-      for (const line of lines) {
-        const cost = byteLength(line) + (count ? 1 : 0)
-        if (bytes + cost > budgetBytes) break
-        bytes += cost; count++; taken++
-      }
-      return taken
-    } })
+    const scrubbed = scrubDelta(file.lines.join('\n'), { grounded: true })
+    const packed = takeWithinBudget(scrubbed.lines, budgetBytes, bytes, count > 0)
+    const { taken } = packed
     if (taken) {
-      entries.push(scrubbed.text)
-      entryRedactions.push(scrubbed.counts)
-      for (const [kind, n] of Object.entries(scrubbed.counts)) redactions[kind] = (redactions[kind] || 0) + n
+      const { text, counts } = redactedWindow(scrubbed, { end: taken })
+      bytes = packed.bytes
+      count += taken
+      entries.push(text)
+      entryRedactions.push(counts)
+      for (const [kind, n] of Object.entries(counts)) redactions[kind] = (redactions[kind] || 0) + n
     }
     if (taken < file.lines.length && !omittedFiles.includes(file.path)) omittedFiles.push(file.path)
   }

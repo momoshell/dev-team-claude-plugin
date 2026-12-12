@@ -7,6 +7,7 @@ import { createHash } from 'node:crypto'
 import { appendFileSync, readFileSync, realpathSync, statSync, readdirSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, resolve as resolvePath } from 'node:path'
 import { journalPathOf } from '../context-layout.mjs'
+import { byteLength, countLFLines, utf8Prefix } from '../text-bounds.mjs'
 
 export const DEFAULT_MAX_LINES = 350
 export const MAX_LINES_ENV = 'CREW_READGATE_MAX_LINES'
@@ -63,27 +64,18 @@ export function fffSearchProgram(command) {
   return undefined
 }
 
-const defaultRead = (path) => readFileSync(path, 'utf8')
 const defaultSnapshotFile = (path) => {
   const raw = readFileSync(path)
   return {
     fingerprint: createHash('sha256').update(raw).digest('hex'),
-    lineCount: countTextLines(raw),
+    lineCount: countLFLines(raw),
   }
 }
 const defaultAppend = (path, text) => appendFileSync(path, text)
 const defaultNow = () => Date.now()
 
-function countTextLines(raw) {
-  const text = Buffer.isBuffer(raw) ? raw.toString('utf8') : String(raw ?? '')
-  if (text.length === 0) return 0
-  let lines = 1
-  for (const character of text) if (character === '\n') lines += 1
-  return text.endsWith('\n') ? lines - 1 : lines
-}
-
 function defaultCountLines(path) {
-  return countTextLines(defaultRead(path))
+  return countLFLines(readFileSync(path))
 }
 
 const missingPath = (error) => error?.code === 'ENOENT' || error?.code === 'ENOTDIR'
@@ -111,15 +103,8 @@ function parseMaxBytes(value) {
   return parsed
 }
 
-function utf8Prefix(text, maxBytes) {
-  const bytes = Buffer.from(text)
-  let end = Math.min(bytes.length, maxBytes)
-  while (end > 0 && end < bytes.length && (bytes[end] & 0xc0) === 0x80) end -= 1
-  return bytes.subarray(0, end).toString('utf8')
-}
-
 function capReadText(text, maxBytes, start, path) {
-  const totalBytes = Buffer.byteLength(text, 'utf8')
+  const totalBytes = byteLength(text)
   if (totalBytes <= maxBytes) return undefined
   let wholeLines = 0
   let prefixEnd = 0
@@ -127,12 +112,12 @@ function capReadText(text, maxBytes, start, path) {
   let usedBytes = 0
   for (let index = 0; index < text.length; index += 1) {
     if (text[index] !== '\n') continue
-    const size = Buffer.byteLength(text.slice(lineStart, index + 1), 'utf8')
+    const size = byteLength(text.slice(lineStart, index + 1))
     if (usedBytes + size > maxBytes) break
     usedBytes += size; prefixEnd = index + 1; wholeLines += 1; lineStart = index + 1
   }
   if (lineStart < text.length) {
-    const size = Buffer.byteLength(text.slice(lineStart), 'utf8')
+    const size = byteLength(text.slice(lineStart))
     if (usedBytes + size <= maxBytes) { prefixEnd = text.length; wholeLines += 1 }
   }
   const prefix = wholeLines > 0 ? text.slice(0, prefixEnd) : utf8Prefix(text, maxBytes)

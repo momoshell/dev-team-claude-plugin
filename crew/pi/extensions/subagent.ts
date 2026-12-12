@@ -9,8 +9,8 @@
 // `namespace`, never parameter properties.
 //
 // Why zero-dep: pi is not a dependency of this checkout, so pi's types are
-// declared locally instead of imported, and nothing outside `node:` is reachable.
-// The repo's own suite must be able to import this file.
+// declared locally instead of imported. This file and its first-party helpers
+// must load without installing pi or any other package.
 //
 // Re-authored from the bundled subagent example in
 // @earendil-works/pi-coding-agent 0.84.2 (examples/extensions/subagent).
@@ -48,9 +48,7 @@
 // register-sourced allowlist, the depth guard, the complete-or-absent usage
 // record and the journal row are this repo's own.
 
-import { spawn as nodeSpawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { StringDecoder } from 'node:string_decoder'
 import { appendFileSync, existsSync as nodeExists, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -59,6 +57,11 @@ import { dirname, join } from 'node:path'
 import { modelString } from '../../adapters/adapter-pi.mjs'
 import { resolveNodeBinary } from '../../acp/resolve-binary.mjs'
 import { journalPathOf, spawnCountPathOf } from '../context-layout.mjs'
+import { runPiChild, STREAM_CAP_BYTES } from '../pi-child.mjs'
+import { byteLength, utf8Prefix } from '../text-bounds.mjs'
+
+export { STREAM_CAP_BYTES }
+export { carriesOwnSpend, completePiUsage, createStreamReducer } from '../pi-child.mjs'
 
 const AGENT_TOOL_NAME = 'agent'
 export const AGENTS_ENV = 'CREW_PI_AGENTS'
@@ -129,16 +132,6 @@ function agentParams(allowlist: any[] = []): any {
 export const OUTPUT_CAP_BYTES = 50 * 1024
 export const OUTPUT_CAP_LINES = 2000
 
-// A separate, larger defensive bound on the CHILD'S EVENT STREAM. pi's JSON mode
-// replays every message across message_end/turn_end/agent_end, so a scout that
-// reads thirty files emits hundreds of KB around a 2KB payload. Collapsing the
-// two bounds would reject that scout.
-// ONE bound, in bytes. A line counter would be a second metric with no
-// independent safety property: a stream of arbitrarily many tiny lines is
-// already bounded by the byte total, and an untested second constant is worse
-// than no constant at all.
-export const STREAM_CAP_BYTES = 4 * 1024 * 1024
-
 // A model-supplied agent name is an IDENTIFIER, not a payload. Clamped once at
 // the top of execute so every downstream use — details.agent and the journal
 // row — is bounded by construction rather than by remembering to bound it.
@@ -150,6 +143,13 @@ export const AGENT_NAME_CAP_BYTES = 128
 // escalation and no distinguishing signal, so a child that ignores SIGTERM
 // leaves execute pending forever (evidence/spawn-timeout.out).
 export const CHILD_TIMEOUT_MS = 10 * 60 * 1000
+const SCOUT_POLICY = {
+  shell: false,
+  unrefTimers: true,
+  stringifyChunks: true,
+  trimFrameWhitespace: true,
+  stderrPrefixChars: 4096,
+}
 
 // The per-seat-turn budget bounds cost even when children fail immediately.
 // The concurrency cap separately bounds how many Pi children run at once.
@@ -349,117 +349,17 @@ export function resolvePiBinary(deps: any = {}): any {
   return { error: 'the pi executable could not be resolved to an absolute path' }
 }
 
-// THE shared rule: which pi frame carries a SEAT'S OWN spend. It lives here and,
-// character for character, in crew/acp/seat.mjs, and the two are
-// pinned equal over one fixture table by the cross-file test in
-// crew/pi/extensions/subagent.test.mjs. Make either side disagree and that test
-// goes red: a comment in a third place is not a coupling.
-//
-// pi's agent loop emits a message_end for a NESTED TOOL RESULT too:
-// createToolResultMessage sets role 'toolResult' and carries
-// usage: finalized.result.usage, and emitToolResultMessage emits message_start
-// and message_end for it (@earendil-works/pi-agent-core dist/agent-loop.js:536,
-// :543, :549). The crew's own subagent tool returns a non-null usage on exactly
-// that path. Folding it adds a nested tool's spend on top of the assistant turn
-// that already accounts for it: a systematic OVER-count of what a seat cost.
-//
-// A message_end with NO role at all is REFUSED, deliberately. Both of pi's own
-// emitters set one, so a role-less frame is not a shape pi produces. An absent
-// role is an unrecognised frame, and an unrecognised frame must never inflate a
-// billed total that prices into cost_usd. Refusing is also what subagent.ts's
-// strict test already did, so the two reducers are IDENTICAL rather than merely
-// compatible -- there is no property of either transport that wants them to
-// differ here, and identical is the only agreement a table can pin.
-export function carriesOwnSpend(frame: any): boolean {
-  if (!frame || frame.type !== 'message_end') return false
-  const message = frame.message
-  if (!message || typeof message !== 'object') return false
-  return message.role === 'assistant'
-}
-
-const PI_TOKEN_CLASSES = Object.freeze(['input', 'output', 'cacheRead', 'cacheWrite'])
-
-export function completePiUsage(usage: any): boolean {
-  return usage !== null && typeof usage === 'object'
-    && PI_TOKEN_CLASSES.every((key) => Object.hasOwn(usage, key) && Number.isSafeInteger(usage[key]) && usage[key] >= 0)
-}
-
-// THE reducer. The child's transcript is never retained: each frame is folded
-// the moment it is decoded and then dropped, so the memory bound is one line
-// plus two small accumulators — not the stream.
-//
-// message_end carries the spend; turn_end and agent_end REPLAY it, and
-// message_update is cumulative — folding any of them double-counts
-// (crew/acp/seat.mjs). agent-loop.js:551 also emits a message_end
-// whose message.role is 'toolResult': that is a nested tool's spend, not the
-// child's, so the role filter is load-bearing.
-export function createStreamReducer() {
-  let complete: boolean | undefined
-  let text = ''
-  const billed = { billed_input_tokens: 0, billed_output_tokens: 0, billed_cache_write_tokens: 0, billed_cache_read_tokens: 0 }
-  const pi = {
-    input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-  }
-  return {
-    push(frame: any) {
-      if (!carriesOwnSpend(frame)) return
-      const message = frame.message
-      // The LAST assistant message_end wins, concatenating EVERY text part:
-      // first-only silently drops a reply split across parts.
-      const content = message.content
-      if (typeof content === 'string') text = content
-      else if (Array.isArray(content)) {
-        text = content.filter((part: any) => part && part.type === 'text').map((part: any) => String(part.text ?? '')).join('')
-      }
-      const usage = message.usage
-      if (complete === false) return
-      complete = completePiUsage(usage)
-      if (!complete) return
-      billed.billed_input_tokens += usage.input
-      billed.billed_output_tokens += usage.output
-      billed.billed_cache_write_tokens += usage.cacheWrite
-      billed.billed_cache_read_tokens += usage.cacheRead
-      pi.input += usage.input
-      pi.output += usage.output
-      pi.cacheRead += usage.cacheRead
-      pi.cacheWrite += usage.cacheWrite
-      pi.totalTokens += Number(usage.totalTokens) || 0
-      const cost = usage.cost || {}
-      pi.cost.input += Number(cost.input) || 0
-      pi.cost.output += Number(cost.output) || 0
-      pi.cost.cacheRead += Number(cost.cacheRead) || 0
-      pi.cost.cacheWrite += Number(cost.cacheWrite) || 0
-      pi.cost.total += Number(cost.total) || 0
-    },
-    usage: () => (complete ? billed : null),
-    usageReason: () => complete ? null : complete === false ? 'usage-incomplete' : 'usage-unavailable',
-    // COMPLETE or null. pi's dist/core/usage-totals.js:15 is
-    // `totals.cost += usage.cost.total`, an unconditional dereference, so a
-    // partial object is a TypeError inside pi's own /session breakdown and a
-    // missing scalar NaN-poisons the totals.
-    piUsage: () => (complete ? pi : null),
-    text: () => text,
-  }
-}
-
-// The journal sits inside the task dir.
 // The LAST line of defence on model-visible refusal text, applied in the single
 // result constructor so it covers every refusal class that exists now and every
 // one added later. The schema class is payload-free by construction (above), but
 // a bound that depends on remembering to keep each individual message short is
-// not a bound — this is. Truncation is by BYTES through a StringDecoder, so a cut
-// never tears a code point into U+FFFD: the decoder holds the partial sequence
-// back and, with no end() call, it is dropped.
+// not a bound — this is. The byte limit does not split a UTF-8 character.
 export function boundRefusalText(text: string): string {
   const mark = ' …[truncated]'
   let out = String(text ?? '')
   const lines = out.split('\n')
   if (lines.length > OUTPUT_CAP_LINES) out = `${lines.slice(0, OUTPUT_CAP_LINES).join('\n')}${mark}`
-  if (Buffer.byteLength(out) > OUTPUT_CAP_BYTES) {
-    const room = OUTPUT_CAP_BYTES - Buffer.byteLength(mark)
-    out = `${new StringDecoder('utf8').write(Buffer.from(out, 'utf8').subarray(0, room))}${mark}`
-  }
+  if (byteLength(out) > OUTPUT_CAP_BYTES) out = `${utf8Prefix(out, OUTPUT_CAP_BYTES - byteLength(mark))}${mark}`
   return out
 }
 
@@ -468,9 +368,7 @@ export function boundRefusalText(text: string): string {
 // bounded by construction: b33 shipped a 52,287-byte details.agent because the
 // bound lived at the exits instead (evidence/repro-early-refusal-before.out).
 function boundAgentName(name: string): string {
-  const out = String(name ?? '')
-  if (Buffer.byteLength(out) <= AGENT_NAME_CAP_BYTES) return out
-  return new StringDecoder('utf8').write(Buffer.from(out, 'utf8').subarray(0, AGENT_NAME_CAP_BYTES))
+  return utf8Prefix(name, AGENT_NAME_CAP_BYTES)
 }
 
 // Exclusive creation reserves a slot across processes. Reserve before launch,
@@ -520,7 +418,6 @@ function renderFindings(findings: any): string {
 
 export function createAgentTool(deps: any = {}) {
   const env = deps.env || process.env
-  const spawn = deps.spawn || nodeSpawn
   const readFile = deps.readFile || readFileSync
   const writeFile = deps.writeFile || writeFileSync
   const appendFile = deps.appendFile || appendFileSync
@@ -687,165 +584,34 @@ export function createAgentTool(deps: any = {}) {
 
         const args = [...binary.args, ...childArgs({ def, task: String(params?.task || ''), promptFile, model, thinking })]
 
-        const outcomeOfRun = await new Promise<any>((resolve) => {
-          // Only the reducer, the residual of the CURRENT line and a bounded
-          // stderr tail are retained. The transcript itself is never held. It is
-          // built BEFORE the spawn so that EVERY resolve below returns the same
-          // shape: the classifier folds usage unconditionally, and a resolve that
-          // omitted the reducer made that fold throw a TypeError which then
-          // replaced the real cause in the refusal text.
-          const reducer = createStreamReducer()
-          let child: any
-          try {
-            child = spawn(binary.command, args, {
-              cwd: ctx?.cwd,
-              shell: false,
-              stdio: ['ignore', 'pipe', 'pipe'],
-              env: childEnv,
-            })
-          } catch (err: any) {
-            resolve({
-              code: null, reducer, oversize: false, stderrText: '', aborted: false, timedOut: false,
-              childError: `the child could not be spawned (${err.message})`,
-            })
-            return
-          }
-
-          // Node hands us BYTES, and a data event can end in the MIDDLE of a
-          // multibyte UTF-8 sequence. A per-chunk String(chunk) decodes each half
-          // on its own and substitutes U+FFFD for the torn character — silently,
-          // because the corrupted line still parses as JSON. StringDecoder holds
-          // the partial sequence back until the next chunk completes it, and
-          // end() flushes whatever is left. Still zero-dep: node:string_decoder.
-          const outDecoder = new StringDecoder('utf8')
-          const errDecoder = new StringDecoder('utf8')
-          const asBuffer = (chunk: any) => (Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8'))
-          let residual = ''
-          let streamBytes = 0
-          let oversize = false
-          let stderrText = ''
-
-          const consume = (raw: string) => {
-            if (oversize) return
-            const trimmed = raw.trim()
-            if (!trimmed) return
-            let frame
-            try { frame = JSON.parse(trimmed) } catch { return /* unknown frames are ignored */ }
-            reducer.push(frame)
-          }
-
-          // Node streams do not preserve line boundaries: a per-chunk split('\n')
-          // drops a torn line. Only the accumulator and the latest text are
-          // retained, so the memory bound is one line, not the transcript.
-          child.stdout.on('data', (chunk: any) => {
-            const bytes = asBuffer(chunk)
-            // The cap counts RAW BYTES, never decoded characters: it bounds what
-            // the child wrote, and a half-decoded chunk measures the wrong thing.
-            streamBytes += bytes.length
-            if (streamBytes > STREAM_CAP_BYTES) oversize = true
-            if (oversize) return
-            residual += outDecoder.write(bytes)
-            let index = residual.indexOf('\n')
-            while (index >= 0) {
-              consume(residual.slice(0, index))
-              residual = residual.slice(index + 1)
-              index = residual.indexOf('\n')
-            }
-          })
-          child.stderr.on('data', (chunk: any) => {
-            if (stderrText.length < 4096) stderrText += errDecoder.write(asBuffer(chunk)).slice(0, 4096)
-          })
-
-          let closed = false
-          let killTimer: any = null
-          let deadline: any = null
-
-          const killChild = () => {
-            try { child.kill('SIGTERM') } catch { /* already gone */ }
-            if (closed) return
-            // SIGKILL is scheduled only while the child is still running, and is
-            // cancelled the moment it closes — a timer that outlives the child
-            // would fire into a reused pid.
-            killTimer = setTimer(() => {
-              killTimer = null
-              if (closed) return
-              try { child.kill('SIGKILL') } catch { /* already gone */ }
-            }, killGraceMs)
-            killTimer?.unref?.()
-          }
-
-          const detach = () => {
-            closed = true
-            if (killTimer !== null) { clearTimer(killTimer); killTimer = null }
-            if (deadline !== null) { clearTimer(deadline); deadline = null }
-            if (signal) signal.removeEventListener?.('abort', killChild)
-          }
-
-          // The deadline. It reuses the kill escalation on purpose — SIGTERM,
-          // then SIGKILL after killGraceMs, cancelled at close — so a child that
-          // ignores the first signal cannot hold the seat open forever, which is
-          // what node's own spawn `timeout` option would allow.
-          let timedOut = false
-          deadline = setTimer(() => {
-            deadline = null
-            timedOut = true
-            killChild()
-          }, CHILD_TIMEOUT_MS)
-          deadline?.unref?.()
-
-          if (signal) {
-            // Adding a listener to an ALREADY-aborted signal never replays the
-            // event, so that child would run to completion unsupervised. The
-            // pre-aborted case takes the same path, immediately.
-            if (signal.aborted) killChild()
-            else signal.addEventListener?.('abort', killChild, { once: true })
-          }
-
-          // A ChildProcess `error` is NOT a terminal event: it can arrive after
-          // output has already been received, and node emits it BEFORE `close`
-          // on every spawn-failure class (ENOENT, EACCES, EISDIR — measured on
-          // node 24.15.0 and 26.5.1, evidence/spawn-error-ordering.out). So the
-          // error is STORED, never resolved on: resolving here would settle the
-          // promise before the child closed, discard the reducer with usage
-          // already measured in it, and run cleanup and the journal row ahead of
-          // the child and its stdio. `close` is the single settle point.
-          let childError: string | null = null
-          child.on('error', (err: any) => {
-            childError = childError ?? `the child failed (${err?.message || err})`
-          })
-          child.on('close', (code: number) => {
-            detach()
-            // Flush any byte held back mid-sequence before the last line is read.
-            if (!oversize) residual += outDecoder.end()
-            stderrText += errDecoder.end()
-            if (residual.trim()) consume(residual)
-            resolve({ code, reducer, oversize, stderrText, childError, timedOut, aborted: Boolean(signal?.aborted) })
-          })
+        const child = await runPiChild({
+          binary: binary.command, args, cwd, env: childEnv, signal,
+          policy: SCOUT_POLICY, timeoutMs: CHILD_TIMEOUT_MS, graceMs: killGraceMs,
+          spawn: deps.spawn || undefined, setTimer, clearTimer,
         })
 
         {
           // Fold BEFORE classifying: the spend happened either way, and a child
           // that errored after its first message_end still cost what it cost.
-          usage = outcomeOfRun.reducer.usage()
-          usageReason = outcomeOfRun.reducer.usageReason()
-          piUsage = outcomeOfRun.reducer.piUsage()
-          if (outcomeOfRun.childError) {
-            // First among the refusal classes: on a spawn failure `code` is a
-            // negative errno, so the exit-code branch would report "exited -2"
-            // instead of the actual reason.
-            refused = `refused: ${outcomeOfRun.childError}`
-          } else if (outcomeOfRun.oversize) {
+          usage = child.usage
+          usageReason = child.usageReason
+          piUsage = child.piUsage
+          const { flags, error, stderr } = child
+          if (flags.spawnFailed) {
+            refused = `refused: the child could not be spawned (${error.message})`
+          } else if (error) {
+            // Report the cause, not a negative errno from an asynchronous spawn failure.
+            refused = `refused: the child failed (${error?.message || error})`
+          } else if (flags.oversize) {
             refused = `refused: the child's event stream exceeded the ${STREAM_CAP_BYTES}-byte stream cap`
-          } else if (outcomeOfRun.aborted) {
+          } else if (flags.aborted) {
             refused = 'refused: the call was aborted'
-          } else if (outcomeOfRun.timedOut) {
-            // Before the exit-code branch: a terminated child closes with a null
-            // code, which that branch would report as "exited null".
+          } else if (flags.timedOut) {
             refused = `refused: the child did not finish inside the ${CHILD_TIMEOUT_MS}ms deadline and was terminated`
-          } else if (outcomeOfRun.code !== 0) {
-            refused = `refused: the child exited ${outcomeOfRun.code}${outcomeOfRun.stderrText ? ` (${outcomeOfRun.stderrText.slice(0, 400)})` : ''}`
+          } else if (flags.exit.code !== 0) {
+            refused = `refused: the child exited ${flags.exit.code}${stderr ? ` (${stderr.slice(0, 400)})` : ''}`
           } else {
-            const extracted = extractFindings(outcomeOfRun.reducer.text())
+            const extracted = extractFindings(child.text)
             if (extracted.error) {
               refused = `refused: ${extracted.error}`
             } else {
@@ -858,8 +624,9 @@ export function createAgentTool(deps: any = {}) {
                 refused = `refused: the child's findings violated the contract (${errors.length} of ${FINDINGS_ERROR_CODES.length} checks: ${errors.join(', ')})`
               } else {
                 const rendered = renderFindings(extracted.value)
-                if (Buffer.byteLength(rendered) > OUTPUT_CAP_BYTES) {
-                  refused = `refused: the findings payload is ${Buffer.byteLength(rendered)} bytes, over the ${OUTPUT_CAP_BYTES}-byte result cap`
+                const renderedBytes = byteLength(rendered)
+                if (renderedBytes > OUTPUT_CAP_BYTES) {
+                  refused = `refused: the findings payload is ${renderedBytes} bytes, over the ${OUTPUT_CAP_BYTES}-byte result cap`
                 } else if (rendered.split('\n').length > OUTPUT_CAP_LINES) {
                   refused = `refused: the findings payload is ${rendered.split('\n').length} lines, over the ${OUTPUT_CAP_LINES}-line result cap`
                 } else {

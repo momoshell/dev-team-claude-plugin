@@ -107,10 +107,14 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
     } catch (error) { refuse(`task journal unreadable: ${error?.code ?? error?.message}`) }
   }
   let rows = text === null ? [] : journalRows(text)
-  const d = { writeFileSync, readFileSync, rmSync, appendFileSync: append, now, alive }
+  const readRegular = (path, encoding) => {
+    if (!lstatSync(path).isFile()) throw new Error(`${path} is not a regular file`)
+    return readFileSync(path, encoding)
+  }
+  const d = { writeFileSync, readFileSync: readRegular, rmSync, appendFileSync: append, now, alive }
   const notStopped = () => new CloseoutRefusal(`lane ${lane} is not stopped`)
   const locator = rows[0]?.event === 'start-locator' ? rows[0] : null
-  const preLaunch = rows.length > 0 && rows.slice(locator ? 1 : 0).every((row) => row.event === 'worktree-setup' || baseCiCheck(row))
+  const preLaunch = rows.length > 0 && rows.slice(locator ? 1 : 0).every((row) => row.event === 'worktree-setup' || row.event === 'closeout-checkpoint' || baseCiCheck(row))
   if (journalOnly && !preLaunch) refuse(`lane ${lane} has no spec and no pre-launch history`)
   if (journalOnly && !locator) {
     const quoted = `'${laneDir.replaceAll("'", "'\\''")}'`
@@ -120,8 +124,9 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
   const spec = found?.archived ? null : found?.spec
   const worktree = partial ? locator.worktree : spec.cwd
   const receipt = join(taskDir, 'closeout-start.json')
+  const pending = join(taskDir, 'launch.pending')
   const starterStopped = () => Number.isSafeInteger(locator.pid) && locator.pid > 0 && Number.isSafeInteger(locator.startedAt)
-    && alive(locator.pid, locator.startedAt) === false && !statIfPresent(join(taskDir, 'launch.pending'))
+    && alive(locator.pid, locator.startedAt) === false && !statIfPresent(pending)
   const env = checkpointGitEnv()
   if (!discard) env.GIT_NO_REPLACE_OBJECTS = '1'
   const git = (prefix, args, mutation) => must(run, `git ${args.slice(0, 2).join(' ')}`, 'git', [...prefix, ...args], { env, ...mutation }, !mutation)
@@ -162,17 +167,21 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
     if (orphanSource && claims.includes('finish-0.claim') && claims.includes('finish-0.reclaim')) throw notStopped()
     for (const name of ['run.pid', ...claims]) {
       let text
-      try {
-        const path = join(taskDir, name)
-        if (!lstatSync(path).isFile()) throw notStopped()
-        text = readFileSync(path, 'utf8')
-      } catch (error) {
+      try { text = readRegular(join(taskDir, name), 'utf8') } catch (error) {
         if (name === 'run.pid' && error?.code === 'ENOENT') continue
         throw notStopped()
       }
       const record = parsePidRecord(text)
-      if (!record || alive(record.pid, record.startedAt) !== false) throw notStopped()
+      try { if (record && alive(record.pid, record.startedAt) === false) continue } catch { /* not proven dead */ }
+      throw notStopped()
     }
+  }
+  const claimQuiet = (stopAt) => {
+    try {
+      if (!orphanSource) claim = claimStopFile(d, taskDir, stopAt, notStopped, notStopped)
+      if (text === null ? statIfPresent(journal) : readRegular(journal, 'utf8') !== text) throw notStopped()
+    } catch { throw notStopped() }
+    checkOwners()
   }
   try {
   if (discard) {
@@ -193,29 +202,29 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
       const viewText = must(run, 'gh pr view', 'gh', ['pr', 'view', pr.url, '--json', 'state'])
       let view
       try { view = JSON.parse(viewText) } catch { refuse('gh pr view returned unparseable output') }
-      if (view?.state !== 'CLOSED') refuse(`lane recorded a pull request; use crew closeout ${lane}`)
+      const state = view?.state
+      if (state !== 'CLOSED') {
+        const advice = state === 'OPEN' ? `; close it, then use crew closeout ${lane} --discard, or merge it, then use crew closeout ${lane}`
+          : state === 'MERGED' ? `; use crew closeout ${lane}` : ''
+        refuse(`lane recorded a pull request (${String(state)})${advice}`)
+      }
     }
     const tail = rows.findLast((row, index) => !stateless(rows, row, index) && !(publishedAfterReturn && index === finishAt))
     const stopRows = tail?.event === 'pr' ? rows.slice(0, rows.lastIndexOf(tail)) : rows
     const last = stopRows.findLast((row, index) => !stateless(rows, row, index))
     // A legacy operator PR can follow an open dead run. Only use its prefix for discard eligibility.
-    const died = deadRun({ rows: stopRows, taskDir, alive })
+    const died = deadRun({ rows: stopRows, taskDir, alive, readFileSync: readRegular })
     const publishedDone = prAt >= 0 && tail?.event === 'verdict' && tail.status === 'done'
     const stopped = last?.event === 'verdict' && last.status === 'stopped'
     if (!partial && (tail ? !(stopped || ((abandoned || accepted) && tail === lastFinish) || publishedDone || died) : locator)) refuse(`lane ${lane} is not stopped`)
     recoverDirty ||= stopped || abandoned || !!died
     const stopAt = partial || !tail ? 0 : died ? stopRows.length : rows.lastIndexOf(last)
-    if (!orphanSource) {
-      try { claim = claimStopFile(d, taskDir, stopAt, notStopped, notStopped) } catch { throw notStopped() }
+    claimQuiet(stopAt)
+    if (died && !deadRun({ rows: stopRows, taskDir, alive, readFileSync: readRegular })) refuse(`lane ${lane} is not stopped`)
+    if (partial && !starterStopped()) {
+      const advice = statIfPresent(pending) ? `; confirm no run is live before removing ${pending} by hand` : ''
+      refuse(`lane ${lane} may still be starting${advice}`)
     }
-    if (text === null) {
-      try { lstatSync(journal); refuse(`lane ${lane} is not stopped`) } catch (error) { if (error?.code !== 'ENOENT') refuse(`lane ${lane} is not stopped`) }
-    } else {
-      try { if (readFileSync(journal, 'utf8') !== text) refuse(`lane ${lane} is not stopped`) } catch { refuse(`lane ${lane} is not stopped`) }
-    }
-    checkOwners()
-    if (died && !deadRun({ rows: stopRows, taskDir, alive })) refuse(`lane ${lane} is not stopped`)
-    if (partial && !starterStopped()) refuse(`lane ${lane} may still be starting`)
   } else pr = lastPr(rows, lane)
 
   if (typeof worktree !== 'string' || !isAbsolute(worktree)) refuse('lane names no absolute worktree')
@@ -233,6 +242,8 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
     const viewText = must(run, 'gh pr view', 'gh', ['pr', 'view', pr.url, '--json', 'state,headRefOid'])
     try { view = JSON.parse(viewText) } catch { refuse('gh pr view returned unparseable output') }
     if (view?.state !== 'MERGED') refuse(`pull request #${pr.number} is not merged (${String(view?.state)})`)
+    const boundary = rows.findLastIndex((row) => row.event === 'finish-ready' || (row.event === 'verdict' && row.status === 'stopped'))
+    claimQuiet(boundary < 0 ? rows.findLastIndex((row, index) => !stateless(rows, row, index) && !supersededReturn(rows, row, index)) : boundary)
   }
 
   let tip, commonDir, branch = 'unchecked', repo, removePath, force = false
@@ -386,11 +397,14 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
     if (error instanceof CloseoutRefusal) throw error
     refuse(`could not prepare archive ${archive}: ${error.code ?? error.message}`)
   }
-  if (force) {
-    const { checkpoint, checkpointReason } = captureCheckpoint({ lane, cwd: worktree, taskDir: realpathSync(taskDir), reuseFrom: commonDir })
-    if (!checkpoint) refuse(`cannot checkpoint dirty worktree: ${checkpointReason}`)
-    stdout(`checkpoint ${checkpoint}: recover with git branch <name> ${checkpoint} before Git collects it\n`)
+  let checkpoint
+  const saveCheckpoint = () => {
+    const { checkpoint: saved, checkpointReason } = captureCheckpoint({ lane, cwd: worktree, taskDir: realpathSync(taskDir), reuseFrom: commonDir })
+    if (!saved) refuse(`cannot checkpoint dirty worktree: ${checkpointReason}`)
+    if (saved !== checkpoint) stdout(`checkpoint ${saved}: recover with git branch <name> ${saved} before Git collects it\n`)
+    checkpoint = saved
   }
+  if (force) saveCheckpoint()
   if (recordApproval) {
     try { writeFileSync(receipt, recordApproval, { flag: 'wx', mode: 0o600 }) }
     catch (error) { refuse(`cannot record partial closeout receipt: ${error.code ?? error.message}`) }
@@ -403,12 +417,32 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
     for (const { pid, cwd } of processes.cwdOnly) stdout(`process PID ${pid}: cwd only, left running: ${printable(cwd)}\n`)
     if (!processes.cwdsChecked) stdout('working directories not checked\n')
   }
+  if (force) {
+    saveCheckpoint()
+    const row = { event: 'closeout-checkpoint', lane, at: now(), checkpoint }
+    try {
+      if (readRegular(journal, 'utf8') !== text) throw new Error('task journal changed')
+      append(journal, `${text.endsWith('\n') ? '' : '\n'}${JSON.stringify(row)}\n`, { flag: constants.O_WRONLY | constants.O_APPEND, flush: true })
+    } catch (error) { refuse(`cannot record closeout checkpoint: ${error.code ?? error.message}`) }
+  }
   if (removePath) git(repo, ['worktree', 'remove', ...(force ? ['--force'] : []), removePath], { timeout: 0 })
   if (branch === 'deleted') git(repo, ['branch', '-D', lane], {})
   const reaped = orphanSource ? { stopped: [], unproven: [] } : reapLaneSeats({ dir, alive, kill, spawnSync: run, sleep, now })
-  if (!orphanSource && commonDir) must(run, 'git checkpoint deletion', 'git', [
-    '-c', 'core.hooksPath=/dev/null', `--git-dir=${commonDir}`, 'update-ref', '--no-deref', '-d', checkpointRef(lane),
-  ], { cwd: commonDir, env: checkpointGitEnv() })
+  let checkpointOutcome = 'not checked'
+  if (!orphanSource && commonDir) {
+    const ref = checkpointRef(lane), at = [`--git-dir=${commonDir}`]
+    const lookup = run('git', [...at, 'show-ref', '--exists', ref], { env })
+    if (!lookup?.error && lookup?.status === 2 && lookup.stdout === '') checkpointOutcome = 'none'
+    else {
+      if (lookup?.error || lookup?.status !== 0 || lookup.stderr) refuse(`could not check checkpoint ref ${ref}`)
+      const oid = git(at, ['rev-parse', '--verify', '--quiet', ref]).trim()
+      if (!HEX_OID.test(oid)) refuse(`could not measure checkpoint ref ${ref}`)
+      must(run, 'git checkpoint deletion', 'git', [
+        '-c', 'core.hooksPath=/dev/null', ...at, 'update-ref', '--no-deref', '-d', ref, oid,
+      ], { cwd: commonDir, env })
+      checkpointOutcome = `deleted ${oid}`
+    }
+  }
   if (orphanSource) {
     if (!orphanRepo() || statIfPresent(worktree) || statIfPresent(receipt) || !starterStopped()) throw notStopped()
     checkOwners()
@@ -423,7 +457,7 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
     rename(laneDir, archivedDir)
     moved = true
   } catch (error) { refuse(`could not move ${laneDir} to ${archivedDir}: ${error?.code ?? error?.message}`) }
-  return { lane, pr, worktree, archivedDir, absent, tip, branch, ...reaped, findings }
+  return { lane, pr, worktree, archivedDir, absent, tip, branch, checkpointOutcome, ...reaped, findings }
   } finally {
     if (claim) {
       rmSync(claim, { force: true })
@@ -445,7 +479,7 @@ export function main(argv = process.argv.slice(2), deps = {}) {
       : done.branch === 'deleted' ? `worktree ${done.worktree} already absent; deleted branch ${lane} (was ${done.tip})`
       : done.branch === 'absent' ? `worktree ${done.worktree} and branch ${lane} already absent`
       : `worktree ${done.worktree} already absent; branch ${lane} not checked`
-    d.stdout(`${extra.length ? 'discarded' : 'closed out'} ${lane}: ${removal}, archived to ${done.archivedDir}\n`)
+    d.stdout(`${extra.length ? 'discarded' : 'closed out'} ${lane}: ${removal}, archived to ${done.archivedDir}; checkpoint ref ${done.checkpointOutcome}\n`)
     for (const record of done.stopped) d.stdout(`stopped seat ${record.role} pgid ${record.pgid}\n`)
     for (const record of done.unproven) d.stdout(`seat ${record.role}${record.pgid == null ? '' : ` pgid ${record.pgid}`}: not proven stopped\n`)
     const pointText = (text) => text.replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, ' ').trim()

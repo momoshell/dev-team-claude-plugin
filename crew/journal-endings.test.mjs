@@ -16,6 +16,7 @@ const lane = 'endings', at = Date.UTC(2026, 10, 28), dead = 4242, live = 4243
 const foundAt = at + 60_000, now = () => foundAt, foundIso = new Date(foundAt).toISOString()
 const pr = { number: 73, url: 'https://github.com/o/r/pull/73' }
 const head = 'b'.repeat(40)
+const closeoutCapture = { event: 'closeout-checkpoint', checkpoint: 'c'.repeat(40) }
 const start = (stage) => ({ event: 'stage-start', stage })
 const end = (stage, outcome = { status: 'green' }) => ({ event: 'stage-end', stage, outcome })
 const stop = (stage, reason) => ({ event: 'verdict', stage, status: 'stopped', reason })
@@ -83,6 +84,7 @@ const endings = [
   ['operator PR on death', [...openBuild, operatorPr], dead, [], null, DONE, PUBLISHED, true, true, HAS_PR, true],
   ['operator PR on quiet ready', [...ready, operatorPr], null, [3, 6], null, DONE, PUBLISHED, true, USE_FINISH, HAS_PR, true],
   ['base-CI check without a run', [{ event: 'check', check: 'base-ci', state: 'green', baseCommit: head, base: 'main', repository: 'github.com/o/r' }], null, [0], null, ['unknown', 'task journal has no state rows'], NO_STOP, NO_PR, true, NOT_STOPPED, true],
+  ['checkpoint after stop', [...stopped.slice(0, 2), { ...stopped[2], checkpoint: head }, stopped[3], closeoutCapture], null, [3, 4], null, STOP, 'stop=seat-escalated', NO_PR, true, true, true],
   ['notification after stop', notified(stopped, 'stopped', 'seat-escalated'), null, [3, 4], null, STOP, 'stop=seat-escalated', NO_PR, true, true, true],
   ['notification after publication', notified(published, 'pr', pr.url), null, [2, 4, 6], null, DONE, PUBLISHED, true, NOT_STOPPED, HAS_PR, true],
   ['notification after ready', notified(ready, 'finish-ready', 'finish-ready'), null, [3, 6, 8], null, READY, 'stop=finish-ready', NO_PR, USE_FINISH, true, true],
@@ -164,6 +166,11 @@ test('lane endings through journal readers', async (t) => {
     } }
     const ending = died ? `${f.text.endsWith('\n') ? '' : '\n'}${JSON.stringify(stopRow)}\n` : ''
 
+    if (history.at(-1) === closeoutCapture) {
+      const shown = showLane({ lane, deps: { crewRoot: f.root } })
+      assert.ok(shown.includes(`last recorded: ${closeoutCapture.checkpoint}`), shown)
+      assert.doesNotMatch(shown, new RegExp(head))
+    }
     // Assert finish in the parent body so proof sees the failure, not just a failed subtest.
     const logs = [], write = process.stderr.write
     const deps = { crewRoot: f.root, alive, now, log: (text) => logs.push(text), spawnDetached: unexpected, run: unexpected, kill: unexpected }

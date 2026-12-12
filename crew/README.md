@@ -13,8 +13,8 @@ crew steps [--since <ISO date>] [--json]             # report lane steps, stops 
 crew show <lane> [<role>] [--json]                   # a lane's current stop, checkpoint and recorded seat sessions
 crew finish <lane>                                   # report a stopped or ready lane; record a proven dead run
 crew finish <lane> --accept [--notes <file>] | --return <file|-> | --abandon | --rebase
-crew record-pr <lane> --pr <url>                     # record a hand-opened PR for a stopped or quiet ready-for-operator lane
-crew closeout <lane>                                 # remove a merged lane's worktree and branch, archive its directory
+crew record-pr <lane> --pr <url>                     # record a hand-opened PR for a quiet stopped or ready-for-operator lane
+crew closeout <lane>                                 # remove a quiet merged lane's worktree and branch, archive its directory
 crew closeout <lane> --discard                       # archive a stopped lane with no PR or a CLOSED PR
 crew viz                                             # serve the visualizer from the crew home
 crew where                                           # the crew home, its branch and its commit
@@ -72,21 +72,27 @@ The command writes nothing and starts no child processes.
 `crew closeout <lane> --discard` archives a stopped lane with no PR or a PR
 GitHub reports CLOSED, clearing it from the default visualizer list. It also
 archives a lane ended with `crew finish <lane> --abandon` or accepted before its
-PR closed. A lane without a journal can be discarded if its run is not live. It
-refuses OPEN or MERGED PRs (use plain closeout after merge or discard after close),
-other finish records, runs not proven stopped, dirty worktrees, and tips on neither
-a remote-tracking ref nor the base. An absent worktree is skipped on retry; its
-branch is not checked. It
-removes the worktree without force before deleting the local branch and
-checkpoint ref and archiving the journal; the remote branch and visualizer are unchanged. Closeout
-and discard stop proven seat groups and report unproven ones (`reapLaneSeats` in
+PR closed. A quiet lane without a journal can also be discarded. Both forms
+refuse live or uncertain ownership. Discard refuses OPEN or MERGED PRs (merge
+then close out, or close then discard), other finish records, and branch tips on
+neither a remote-tracking ref nor the base. Plain closeout refuses dirt; discard
+forces removal only after saving and journaling the final checkpoint. An absent
+worktree is skipped on an ordinary discard retry; its branch is not checked.
+The summary reports the checkpoint ref as deleted with its SHA, none, or not
+checked. The remote branch and visualizer are unchanged. Closeout and discard
+stop proven seat groups and report unproven ones (`reapLaneSeats` in
 `crew/seat-reap.mjs`). Before removing a present worktree, both commands also
 send SIGTERM to individual processes whose executable resolves inside it, then
 SIGKILL to those still running after five seconds. They report the PID,
 executable, and whether the process was proven stopped. They report but do not
 signal processes whose only link is their working directory, and say when working
 directories could not be checked. Unproven stops and unavailable checks do not
-block removal. If the worktree is already absent, both process checks are skipped.
+block removal. If the worktree is already absent, its processes are not checked.
+
+If discard names a `launch.pending` marker, confirm no run is live before
+removing it by hand. With `maxActiveLanes` set, `crew start` and
+`crew finish --return` refuse and name any unreadable candidate journal. A
+missing journal does not block admission.
 
 `crew update` refuses unless the crew home is on branch `stable` with no tracked changes; `--force` only overrides the refusal when processes still run from the home.
 
@@ -99,14 +105,16 @@ publish anything. `crew finish <lane> --return <file>` still uses the worktree.
 A `run-died` stop recorded after a crash does not create a checkpoint. A failed capture leaves the stop unchanged
 and records `checkpoint: null` and `checkpointReason` in the verdict.
 
-`crew show <lane>` reports the last recorded checkpoint and flags a failed latest
-capture. In the repository that owns the lane, use
+`crew show <lane>` reports the last recorded checkpoint, including a newer
+discard checkpoint, and flags a failed latest capture. In the repository that owns the lane, use
 `git show refs/crew/<lane>/checkpoint` to inspect the ref and
 `git diff <older-sha> <newer-sha>` to compare two SHAs from the journal. To restore
 files, run `git worktree add --detach <fresh-path> refs/crew/<lane>/checkpoint`
 (or use the wanted SHA). Inspect that checkout and copy the files you want back
 into the lane worktree before returning. Save wanted work before either form of
-`crew closeout` deletes the checkpoint ref. An archived listing is historical.
+`crew closeout` deletes the checkpoint ref. The archive records the final SHA
+but does not keep its commit alive. Create a branch at that SHA before Git
+collects it.
 
 ## The model
 
@@ -566,7 +574,9 @@ ending, add a row with each reader's expected result in
   attributable scout usage separately, never `usage_partial`. Scout journal
   rows can name the parent recording, and older rows count only when the
   recording can be identified. Unmeasured usage or incomplete attribution is
-  marked in the readout. Pi turns show `cost unmeasured`, including older turns
+  marked in the readout. Scout totals also say `journal incomplete` if the
+  journal is missing or any nonblank rows could not be read. Pi turns show
+  `cost unmeasured`, including older turns
   without a cost field. `crew show --json` leaves the recorded bytes untouched.
   Suite and proof `check` rows record elapsed `seconds` around the runner, excluding
   output-file writes. Unknown timing is `seconds: null` with

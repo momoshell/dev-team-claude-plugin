@@ -21,6 +21,7 @@ export const JOURNAL_EVENTS = Object.freeze({
   'review-reused': true,
   roster: true,
   'run-end-command': false,
+  'closeout-checkpoint': false,
   'run-start': true,
   'seat-turn': true,
   'stage-end': false,

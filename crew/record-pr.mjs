@@ -66,7 +66,7 @@ export function recordPr({ lane, url, root = join(homedir(), '.crew'), append = 
   } else if (last?.event !== 'verdict' || last.status !== 'stopped') throw changed()
   let claim
   try {
-    if (last?.reason === 'run-died' || rows.slice(at + 1).some((row) => row.event === 'finish-uncommit')) {
+    if (last.event === 'verdict') {
       // A finish can be spawning from this stop before its new run.pid or first run row exists.
       claim = claimStopFile(d, taskDir, at, changed, unreadable)
       if (readFileSync(journal, 'utf8') !== text || !quietReady(found.dir, taskDir, alive)) throw changed()

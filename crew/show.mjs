@@ -92,7 +92,7 @@ const measuredToken = (value) => Number.isFinite(value) && value >= 0
 const tokenText = (counts) => TOKEN_LABELS.map((label, i) => `${label} ${measuredToken(counts[i]) ? counts[i] : 'unmeasured'}`).join(', ')
 const stamp = (at) => typeof at === 'string' ? Date.parse(at) : at
 
-function turnMeasurements(sessions, rows, lane, role, agent) {
+function turnMeasurements(sessions, rows, lane, role, agent, journalIncomplete) {
   const laneRows = rows.filter((row) => row.lane === undefined || row.lane === lane)
   const turns = laneRows.filter((row) => row.event === 'seat-turn' && row.role === role)
   const attempts = sessions.map((session) => {
@@ -138,7 +138,7 @@ function turnMeasurements(sessions, rows, lane, role, agent) {
     const scoutCounts = SCOUT_TOKENS.map((key) => measured.reduce((sum, usage) => sum + usage[key], 0))
     const coverage = scouts.length ? `${measured.length} of ${scouts.length} scouts measured` : 'no attributable scout usage recorded'
     return [rel, `Seat tokens: ${counts.some(measuredToken) ? tokenText(counts) : 'unmeasured'}${agent === 'pi' || turn?.cost_reason === 'not-reported' ? '; cost unmeasured' : ''}`
-      + `\nScout tokens: ${measured.length ? tokenText(scoutCounts) : 'unmeasured'} (${coverage}${unattributed ? '; attribution incomplete' : ''})`]
+      + `\nScout tokens: ${measured.length ? tokenText(scoutCounts) : 'unmeasured'} (${coverage}${unattributed ? '; attribution incomplete' : ''}${journalIncomplete ? '; journal incomplete' : ''})`]
   }))
 }
 
@@ -191,9 +191,16 @@ export function showLane({ lane, role, json = false, deps = {} }) {
     if (!isObject(member)) throw new ShowRefusal(`lane ${lane}: member ${name} in ${crewPath} is not an object`)
   }
   const taskDir = join(crewDir, 'task'), journalPath = join(taskDir, 'journal.jsonl')
-  const journal = text(journalPath) ?? ''
-  const rows = journal.split('\n').flatMap((line, index) => {
-    try { const row = JSON.parse(line); return isObject(row) ? [{ ...row, line_number: index + 1 }] : [] } catch { return [] }
+  const journal = text(journalPath)
+  let journalIncomplete = journal === null
+  const rows = (journal ?? '').split('\n').flatMap((line, index) => {
+    if (!line.trim()) return []
+    try {
+      const row = JSON.parse(line)
+      if (isObject(row)) return [{ ...row, line_number: index + 1 }]
+    } catch { /* nonblank row could not be read */ }
+    journalIncomplete = true
+    return []
   })
   const leanRoles = rows.some((row) => row.event === 'tier-raised')
     ? (attempt(join(crewDir, 'task', 'lean'), (path) => d.readdirSync(path, { withFileTypes: true })) ?? []).filter((entry) => entry.isDirectory()).map((entry) => entry.name)
@@ -241,11 +248,13 @@ export function showLane({ lane, role, json = false, deps = {} }) {
       heading += '\n'
     }
     if (rows.some(fastCheckTimedOut)) heading += `Warning: ${FAST_CHECK_TIMEOUT_WARNING}\n\n`
-    const stops = rows.filter((row) => row.event === 'verdict' && row.status === 'stopped' && Object.hasOwn(row, 'checkpoint'))
-    const last = stops.findLast((row) => typeof row.checkpoint === 'string' && HEX_OID.test(row.checkpoint))
-    const checkpoint = stops.length === 0 ? '' : `${archived ? 'historical checkpoint' : 'checkpoint'} ${checkpointRef(lane)}`
+    const hasSha = (row) => typeof row.checkpoint === 'string' && HEX_OID.test(row.checkpoint)
+    const captures = rows.filter((row) => (row.event === 'verdict' && row.status === 'stopped' && Object.hasOwn(row, 'checkpoint'))
+      || (row.event === 'closeout-checkpoint' && hasSha(row)))
+    const last = captures.findLast(hasSha)
+    const checkpoint = captures.length === 0 ? '' : `${archived ? 'historical checkpoint' : 'checkpoint'} ${checkpointRef(lane)}`
       + `${last ? ` (last recorded: ${last.checkpoint})` : ' (no SHA recorded)'}`
-      + `${stops.at(-1).checkpoint === null ? '; latest capture failed' : ''}\n`
+      + `${captures.at(-1).checkpoint === null ? '; latest capture failed' : ''}\n`
     return heading + checkpoint + seats.map(([name]) => {
       const { agent, model, transport } = seatOf(name)
       const { files, reason } = sessionsOf(name, transport)
@@ -256,7 +265,7 @@ export function showLane({ lane, role, json = false, deps = {} }) {
         try { if (within(crewDir, path)) events = sessionEvents({ ...file, raw: text(path) ?? '' }) } catch {}
         return { ...file, events }
       })
-      const measurements = turnMeasurements(sessions, rows, lane, name, agent)
+      const measurements = turnMeasurements(sessions, rows, lane, name, agent, journalIncomplete)
       return `${name}  ${agent}  ${model}  ${transport}\n${files.length ? files.map(({ rel }) => {
         const usage = measurements.get(rel)
         return `  ${rel}\n${usage ? usage.replace(/^/gm, '    ') + '\n' : ''}`
@@ -275,7 +284,7 @@ export function showLane({ lane, role, json = false, deps = {} }) {
   if (streams.every((session) => session.raw.trim() === '')) throw new ShowRefusal(`lane ${lane} role ${role} recorded no events: ${streams.map((session) => session.rel).join(', ')} is empty`)
   if (json) return streams.map((session) => session.raw).join('')
   const sessions = streams.map((session) => ({ ...session, events: sessionEvents(session) }))
-  const measurements = turnMeasurements(sessions, rows, lane, role, agent)
+  const measurements = turnMeasurements(sessions, rows, lane, role, agent, journalIncomplete)
   return sessions.map(({ rel, events }) => {
     const usage = measurements.get(rel)
     return `=== ${rel} ===\n${usage ? `${usage}\n\n` : ''}${(events.length ? renderAcp(events) : ['no recorded events']).join('\n\n')}\n`

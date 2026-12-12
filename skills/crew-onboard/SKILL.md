@@ -87,8 +87,9 @@ the fetch fails; it does not probe seats. The probe is implemented in
    live runs sharing the same Git common directory, excluding lanes in `ci`,
    stopped, done, archived, or otherwise inactive. A start reserves a slot in
    its journal before fetching and holds it while the starter is live, until
-   the run takes over. A returning lane does not count itself. Both commands
-   wait up to 30 seconds for the admission lock, not for a free slot. On Linux,
+   the run takes over. A returning lane does not count itself. A missing
+   journal does not count; another read error blocks admission and names the
+   affected lane. Both commands wait up to 30 seconds for the admission lock, not for a free slot. On Linux,
    the lock uses an abstract socket and does not serialize processes in
    different network namespaces that share the repository and crew root.
    Omit the setting for no cap or admission lock.

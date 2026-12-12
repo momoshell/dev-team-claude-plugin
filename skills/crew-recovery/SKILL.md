@@ -58,15 +58,16 @@ contains the latest work.
 
 In the repository that owns the lane, use `git show refs/crew/<lane>/checkpoint`
 to inspect the latest ref and `git diff <older-sha> <newer-sha>` to compare SHAs
-from two stopped verdicts. To recover files without overwriting the lane, run
+from the journal. To recover files without overwriting the lane, run
 `git worktree add --detach <fresh-path> refs/crew/<lane>/checkpoint` (or use the
 wanted SHA). Inspect the detached checkout and copy the files you want into the
 lane worktree. A return uses the worktree, not the checkpoint. Closeout deletes
-the ref. Before forcing removal of a dirty worktree, discard prints the full
-SHA of a checkpoint of its on-disk tracked and nonignored untracked files. It
-reuses the current ref if the contents match. Run `git branch <name> <commit>`
-in the owning repository before Git collects the commit. The archive does not
-keep it alive. The checkpoint does not save ignored files, index-only changes
+the ref. Before forcing removal of a dirty worktree, discard saves its tracked
+and nonignored untracked files again after reaping worktree processes. It reuses
+the checkpoint if the contents match, prints any new SHA and records the final
+SHA before removal. `crew show <lane>` displays that SHA after archival. Run
+`git branch <name> <commit>` in the owning repository before Git collects the
+commit. The archive does not keep it alive. The checkpoint does not save ignored files, index-only changes
 or files inside submodules.
 
 ## Read check results
@@ -276,17 +277,21 @@ unchanged. It refuses an OPEN or MERGED PR (use plain closeout after merge or
 discard after close), other finish records, a run not proven stopped, or a tip
 on neither a remote-tracking ref nor the base. For an unpublished finish-ready
 lane, run `crew finish <lane> --abandon` before discarding. Discard can force
-removal of a dirty stopped lane only after saving and printing its checkpoint.
-Plain closeout refuses dirt and never forces removal. Inspect the lane first:
+removal of a dirty stopped lane only after saving and recording its final
+checkpoint. Plain closeout refuses dirt and never forces removal. Both forms
+refuse live or uncertain ownership. Inspect the lane first:
 discard removes its worktree. On retry of an ordinary discard, if the worktree
-is already absent, closeout skips removal and does not check the branch.
+is already absent, closeout skips removal and does not check the branch. The
+summary reports the checkpoint ref as deleted with its SHA, none, or not checked.
 
 If `crew start` left a worktree, branch and journal but no spec, use
 `crew closeout <lane> --discard` from any directory after start has ended.
 Closeout checks the journal's locator against Git's worktree registration.
 For older starts without a locator, closeout refuses and prints the manual
 cleanup commands. Identify the owning checkout and worktree before running
-those commands, and save any changes before forcing removal.
+those commands, and save any changes before forcing removal. If closeout names
+a blocking `launch.pending` marker, confirm no run is live before removing it
+by hand and retrying discard.
 
 Closeout and discard stop proven seat groups and report unproven ones
 (`reapLaneSeats` in `crew/seat-reap.mjs`). Before removing a present worktree,
@@ -295,8 +300,8 @@ inside it, then SIGKILL to those still running after five seconds. They print
 each PID and executable and whether the process was proven stopped. A process
 whose only link is its working directory is reported and left running. If working
 directories cannot be checked, closeout says so. Neither unavailable checks nor
-unproven stops block removal. Both process checks are skipped if the worktree is
-already absent.
+unproven stops block removal. If the worktree is already absent, its processes
+are not checked.
 
 - Finished by hand: in the lane worktree, commit every change the build made
   (`git status --short` shows nothing left), fetch, and rebase onto the base the
@@ -305,8 +310,8 @@ already absent.
   and push only if both pass.
   Then open the PR and run `crew record-pr <lane> --pr <url>`, which records
   the operator's PR so the lane lists as `done` with the PR URL.
-  `record-pr` accepts a stopped or quiet `ready-for-operator` lane with no
-  recorded PR. It does not check that the PR holds the build (`crew/record-pr.mjs`).
+  `record-pr` accepts a quiet stopped or `ready-for-operator` lane with no
+  recorded PR. It refuses a stopped lane while a return holds its stop claim. It does not check that the PR holds the build (`crew/record-pr.mjs`).
 - After the PR merges: `crew closeout <lane>` removes the worktree (never
   forced), deletes the lane branch and moves the lane directory to
   `~/.crew-journal-archive/` (`crew/closeout.mjs`). It refuses unless the

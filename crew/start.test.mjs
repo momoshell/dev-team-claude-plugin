@@ -95,10 +95,22 @@ test('an existing lane directory or worktree refusal names crew closeout and --d
 })
 
 test('a failed detached launch is a StartRefusal that names the left worktree', async () => {
-  for (const result of [null, 0, -1, 1.5, new Error('spawn')]) {
-    const { deps } = fakes()
+  for (const [result, failCleanup] of [[null], [0], [-1], [1.5], [new Error('spawn')], [new Error('spawn'), true]]) {
+    const { deps, calls } = fakes()
     deps.spawnDetached = () => { if (result instanceof Error) throw result; return result }
-    await assert.rejects(startLane({ briefPath: '/d/b1.md', checkout: '/repo/checkout', deps }), (e) => e instanceof StartRefusal && e.message.includes('/repo/dt-b1') && e.message.includes('branch b1'))
+    if (failCleanup) deps.rmSync = (path) => {
+      assert.match(path, /\/task\/launch\.pending$/)
+      throw new Error('denied')
+    }
+    await assert.rejects(startLane({ briefPath: '/d/b1.md', checkout: '/repo/checkout', deps }), (e) => {
+      assert.ok(e instanceof StartRefusal && e.message.includes('/repo/dt-b1') && e.message.includes('branch b1'))
+      if (failCleanup) {
+        assert.match(e.message, /confirm no run is live.*clean up by hand.*launch\.pending/)
+        assert.doesNotMatch(e.message, /--discard/)
+      } else assert.match(e.message, /crew closeout b1 --discard/)
+      return true
+    })
+    if (failCleanup) assert.ok(calls.some(([kind, line]) => kind === 'log' && /cannot clear launch intent .*launch\.pending: denied/.test(line)))
   }
 })
 
@@ -171,10 +183,12 @@ test('idle assertion failures never refuse a crew start', async () => {
 test('a started lane records its run pid, and a failed pid write only logs', async () => {
   for (const fail of [false, true]) {
     const { deps, calls } = fakes({ write: (kind, path) => { if (fail && path.endsWith('/run.pid')) throw new Error('disk') } })
+    deps.rmSync = (path) => calls.push(['rm', path])
     const result = await startLane({ briefPath: '/d/b1.md', checkout: '/repo/checkout', deps })
     assert.equal(result.pid, 4242)
     assert.match(written(calls, '/task/run.pid')?.[2], /^4242 \d+\n$/)
-    assert.equal(calls.some(([kind, line]) => kind === 'log' && line.includes('run pid not recorded')), fail)
+    assert.equal(calls.some(([kind, line]) => kind === 'log' && /run pid not recorded.*launch\.pending/.test(line)), fail)
+    assert.equal(calls.some(([kind, path]) => kind === 'rm' && path.endsWith('/launch.pending')), !fail)
   }
 })
 
@@ -843,6 +857,27 @@ test('capped admission waits for the lock and counts a live prelaunch start', as
     assert.equal(atCap, 'max-active-lanes')
     assert.equal(waited, false)
     assert.equal(readFileSync(journal, 'utf8'), before)
+
+    const peer = join(options.crewRoot, 'dt-peer', 'peer'), peerTask = join(peer, 'task'), peerJournal = join(peerTask, 'journal.jsonl')
+    mkdirSync(peerTask, { recursive: true })
+    writeFileSync(join(peerTask, 'lean.json'), JSON.stringify({ id: 'peer' }))
+    writeFileSync(join(peer, 'crew.json'), JSON.stringify({ members: { builder: {} } }))
+    for (const kind of ['outside', 'directory', 'missing']) {
+      if (kind === 'outside') fs.symlinkSync(journal, peerJournal)
+      if (kind === 'directory') mkdirSync(peerJournal)
+      try {
+        below = await admitLane(options, deps, refuse).catch((error) => error)
+        if (kind === 'missing') assert.equal(typeof below, 'function')
+        else {
+          assert.equal(below?.reason, 'unreadable', kind)
+          assert.match(below.message, /lane peer: task journal (resolves outside|unreadable)/)
+        }
+      } finally {
+        if (typeof below === 'function') below()
+        below = undefined
+        fs.rmSync(peerJournal, { recursive: true, force: true })
+      }
+    }
   } finally {
     below?.()
     if (typeof atCap === 'function') atCap()

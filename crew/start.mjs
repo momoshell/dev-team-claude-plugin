@@ -286,8 +286,9 @@ async function launchLane({ d, lane, briefPath, text, fields, paths, issues, che
   const added = d.spawnSync('git', ['-C', checkout, 'worktree', 'add', '-b', lane, worktree, baseCommit], { env })
   if (added.error || added.status !== 0) throw new StartRefusal(`git worktree add -b ${lane} ${worktree} ${base} failed in ${checkout}`)
   const left = `the worktree ${worktree} and branch ${lane} are left for inspection`
+  const handCleanup = `inspect ${crewDir} and clean up by hand`
   try { recordLocator() } catch (cause) {
-    throw new StartRefusal(`cannot record recovery journal ${journal}: ${cause.code ?? cause.message}; ${left}; inspect ${crewDir} and clean up by hand`, { cause })
+    throw new StartRefusal(`cannot record recovery journal ${journal}: ${cause.code ?? cause.message}; ${left}; ${handCleanup}`, { cause })
   }
   const recover = `${left}; use crew closeout ${lane} --discard`
 
@@ -376,21 +377,26 @@ async function launchLane({ d, lane, briefPath, text, fields, paths, issues, che
   // A detached child can outlive the starter before either its PID or its first row is recorded.
   const pending = join(taskDir, 'launch.pending')
   try { d.writeFileSync(pending, '', { flag: 'wx' }) } catch (cause) {
-    throw new StartRefusal(`cannot record launch intent for ${lane}: ${cause.code ?? cause.message}; ${recover}`, { cause })
+    throw new StartRefusal(`cannot record launch intent ${pending}: ${cause.code ?? cause.message}; ${recover}`, { cause })
   }
-  const clearPending = () => { try { d.rmSync(pending, { force: true }) } catch (error) { logLine(`crew start: cannot clear launch intent: ${error.message}`) } }
+  const clearPending = () => {
+    try { d.rmSync(pending, { force: true }); return true } catch (error) {
+      logLine(`crew start: cannot clear launch intent ${pending}: ${error.message}`)
+      return false
+    }
+  }
   let pid, startedAt
   try {
     pid = d.spawnDetached(process.execPath, [LEAN, specPath], { cwd: worktree, log, env: process.env })
     startedAt = d.now()
     if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error('no valid pid')
   } catch (cause) {
-    clearPending()
-    throw new StartRefusal(`cannot launch lane ${lane}; ${recover}`, { cause })
+    const cleanup = clearPending() ? recover : `${left}; confirm no run is live, then ${handCleanup} (${pending} remains)`
+    throw new StartRefusal(`cannot launch lane ${lane}; ${cleanup}`, { cause })
   }
   try { d.holdIdleSleep(pid, d) } catch { /* best-effort idle assertion */ }
   if (writeRunPid(taskDir, pid, d, startedAt)) clearPending()
-  else logLine('crew start: run pid not recorded; finish, record-pr and closeout cannot prove this run dead')
+  else logLine(`crew start: run pid not recorded; finish, record-pr and closeout cannot prove this run dead; left ${pending}`)
   logLine(`crew start: lane=${lane} loop=lean tier=${tier} shape=${fields.shape} closes=${fields.closes ?? 'none'} pid=${pid}`)
   logLine(`  worktree ${worktree}`)
   logLine(`  brief    ${brief}`)

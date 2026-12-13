@@ -164,7 +164,7 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
     changed: notStopped,
     unreadable: (error) => new CloseoutRefusal(`could not record run-died in the task journal: ${error?.code ?? error?.message}`),
   }))
-  let pr, claim, moved = false, recoverDirty = partial
+  let claim, moved = false
   let archivedDir = join(archive, `dt-${lane}`)
   for (let n = 2; statIfPresent(archivedDir); n++) archivedDir = join(archive, `dt-${lane}.archive-${n}`)
   const checkOwners = () => {
@@ -191,48 +191,101 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
     checkOwners()
   }
   try {
-  if (discard) {
-    const finishAt = rows.findLastIndex((row) => row.event === 'finish-ready' || row.event === 'finish-decision')
-    const lastFinish = rows[finishAt]
-    const prAt = rows.findLastIndex((row) => row.event === 'pr')
-    const abandoned = lastFinish?.event === 'finish-decision' && lastFinish.choice === 'abandon'
-    const accepted = lastFinish?.event === 'finish-decision' && lastFinish.choice === 'accept'
-    const publishedAfterReturn = lastFinish?.event === 'finish-decision' && lastFinish.choice === 'return'
-      && (prAt > finishAt || (prAt >= lastFinish.launchedAt && supersededReturn(rows, lastFinish, finishAt)))
-    if (lastFinish && !abandoned && !(accepted && prAt >= 0) && !publishedAfterReturn) {
-      const last = rows.findLast((row, index) => !stateless(rows, row, index) && !supersededReturn(rows, row, index))
-      const abandon = prAt < 0 && last?.event === 'finish-ready' ? ' --abandon' : ''
-      refuse(`lane has a finish record; use crew finish ${lane}${abandon}`)
-    }
-    if (prAt >= 0) {
-      pr = lastPr(rows, lane)
-      const viewText = must(run, 'gh pr view', 'gh', ['pr', 'view', pr.url, '--json', 'state'])
-      let view
-      try { view = JSON.parse(viewText) } catch { refuse('gh pr view returned unparseable output') }
-      const state = view?.state
-      if (state !== 'CLOSED') {
-        const advice = state === 'OPEN' ? `; close it, then use crew closeout ${lane} --discard, or merge it, then use crew closeout ${lane}`
-          : state === 'MERGED' ? `; use crew closeout ${lane}` : ''
-        refuse(`lane recorded a pull request (${String(state)})${advice}`)
+    let pr, recoverDirty, view
+    if (discard) {
+      const history = discardHistory(rows, lane)
+      if (history.prAt >= 0) {
+        pr = lastPr(rows, lane)
+        const viewText = must(run, 'gh pr view', 'gh', ['pr', 'view', pr.url, '--json', 'state'])
+        let closedView
+        try { closedView = JSON.parse(viewText) } catch { refuse('gh pr view returned unparseable output') }
+        const state = closedView?.state
+        if (state !== 'CLOSED') {
+          const advice = state === 'OPEN' ? `; close it, then use crew closeout ${lane} --discard, or merge it, then use crew closeout ${lane}`
+            : state === 'MERGED' ? `; use crew closeout ${lane}` : ''
+          refuse(`lane recorded a pull request (${String(state)})${advice}`)
+        }
       }
-    }
-    const tail = rows.findLast((row, index) => !stateless(rows, row, index) && !(publishedAfterReturn && index === finishAt))
-    const stopRows = tail?.event === 'pr' ? rows.slice(0, rows.lastIndexOf(tail)) : rows
-    const last = stopRows.findLast((row, index) => !stateless(rows, row, index))
-    // A legacy operator PR can follow an open dead run. Only use its prefix for discard eligibility.
-    const died = deadRun({ rows: stopRows, taskDir, alive, readFileSync: readRegular })
-    const publishedDone = prAt >= 0 && tail?.event === 'verdict' && tail.status === 'done'
-    const stopped = last?.event === 'verdict' && last.status === 'stopped'
-    if (!partial && (tail ? !(stopped || ((abandoned || accepted) && tail === lastFinish) || publishedDone || died) : locator)) refuse(`lane ${lane} is not stopped`)
-    recoverDirty ||= stopped || abandoned || !!died
-    const stopAt = partial || !tail ? 0 : died ? stopRows.length : rows.lastIndexOf(last)
-    claimQuiet(stopAt)
-    if (died && !deadRun({ rows: stopRows, taskDir, alive, readFileSync: readRegular })) refuse(`lane ${lane} is not stopped`)
-    if (partial && !starterStopped()) {
-      refuse(`lane ${lane} may still be starting${statIfPresent(pending) ? pendingAdvice : ''}`)
-    }
-  } else pr = lastPr(rows, lane)
+      // A legacy operator PR can follow an open dead run. Only use its prefix for discard eligibility.
+      const probe = { rows: history.stopRows, taskDir, alive, readFileSync: readRegular }
+      const died = deadRun(probe)
+      const ending = classifyEnding(rows, { lane, partial, locator, history, died })
+      recoverDirty = ending.recoverDirty
+      claimQuiet(ending.stopAt)
+      if (died && !deadRun(probe)) refuse(`lane ${lane} is not stopped`)
+      if (partial && !starterStopped()) {
+        refuse(`lane ${lane} may still be starting${statIfPresent(pending) ? pendingAdvice : ''}`)
+      }
+    } else pr = lastPr(rows, lane)
 
+    const { absent, base } = inspectWorktree({ lane, worktree, laneDir, partial, locator, spec, dir, leaf, taskDir })
+    if (!discard) {
+      const viewText = must(run, 'gh pr view', 'gh', ['pr', 'view', pr.url, '--json', 'state,headRefOid'])
+      try { view = JSON.parse(viewText) } catch { refuse('gh pr view returned unparseable output') }
+      if (view?.state !== 'MERGED') refuse(`pull request #${pr.number} is not merged (${String(view?.state)})`)
+      if (statIfPresent(pending)) refuse(`lane ${lane} is not stopped: ${pending} remains${pendingAdvice}`)
+      const ending = classifyEnding(rows, { lane, journal })
+      recoverDirty = ending.recoverDirty
+      claimQuiet(ending.stopAt)
+    }
+
+    const verified = verifyWorktree({ lane, laneRef, worktree, taskDir, base, pr, view, discard, partial, absent, orphanSource, recoverDirty, locator, receipt, run, env, git, readCommonDir, listWorktrees, stdout })
+    const findings = discard ? [] : publishedOpenFindings(rows, spec.tier)
+    try {
+      mkdir(archive, { recursive: true })
+      if (within(laneDir, archive) || (!absent && within(worktree, archive)) || statSync(archive).dev !== lstatSync(laneDir).dev) refuse('archive must be outside the lane and on the same filesystem')
+      for (const parent of [archive, dirname(laneDir)]) accessSync(parent, constants.W_OK | constants.X_OK)
+    } catch (error) {
+      if (error instanceof CloseoutRefusal) throw error
+      refuse(`could not prepare archive ${archive}: ${error.code ?? error.message}`)
+    }
+    const { checkpointOutcome, reaped } = reapAndRemove({ lane, dir, worktree, taskDir, receipt, journal, text, absent, orphanSource, ...verified, readRegular, append, alive, kill, run, sleep, now, stdout, git, env })
+    archiveLane({ laneDir, archivedDir, orphanSource, orphanRepo, worktree, receipt, starterStopped, checkOwners, journal, journalBytes, notStopped, rename })
+    moved = true
+    return { lane, pr, worktree, archivedDir, absent, tip: verified.tip, branch: verified.branch, checkpointOutcome, ...reaped, findings }
+  } finally {
+    if (claim) {
+      rmSync(claim, { force: true })
+      if (moved) rmSync(join(archivedDir, basename(dir), 'task', basename(claim)), { force: true })
+    }
+  }
+}
+
+function discardHistory(rows, lane) {
+  const finishAt = rows.findLastIndex((row) => row.event === 'finish-ready' || row.event === 'finish-decision')
+  const lastFinish = rows[finishAt]
+  const prAt = rows.findLastIndex((row) => row.event === 'pr')
+  const abandoned = lastFinish?.event === 'finish-decision' && lastFinish.choice === 'abandon'
+  const accepted = lastFinish?.event === 'finish-decision' && lastFinish.choice === 'accept'
+  const publishedAfterReturn = lastFinish?.event === 'finish-decision' && lastFinish.choice === 'return'
+    && (prAt > finishAt || (prAt >= lastFinish.launchedAt && supersededReturn(rows, lastFinish, finishAt)))
+  if (lastFinish && !abandoned && !(accepted && prAt >= 0) && !publishedAfterReturn) {
+    const last = rows.findLast((row, index) => !stateless(rows, row, index) && !supersededReturn(rows, row, index))
+    const abandon = prAt < 0 && last?.event === 'finish-ready' ? ' --abandon' : ''
+    refuse(`lane has a finish record; use crew finish ${lane}${abandon}`)
+  }
+  const tail = rows.findLast((row, index) => !stateless(rows, row, index) && !(publishedAfterReturn && index === finishAt))
+  const stopRows = tail?.event === 'pr' ? rows.slice(0, rows.lastIndexOf(tail)) : rows
+  return { prAt, tail, stopRows, lastFinish, abandoned, accepted }
+}
+
+function classifyEnding(rows, { lane, journal, partial, locator, history, died }) {
+  if (!history) {
+    if (openTail(rows)) refuse(`lane ${lane} is not stopped: ${journal} has an open run and run.pid did not prove it dead`)
+    const boundary = rows.findLastIndex((row) => row.event === 'finish-ready' || (row.event === 'verdict' && row.status === 'stopped'))
+    const stopAt = boundary < 0 ? rows.findLastIndex((row, index) => !stateless(rows, row, index) && !supersededReturn(rows, row, index)) : boundary
+    return { stopAt, recoverDirty: false }
+  }
+  const { prAt, tail, stopRows, lastFinish, abandoned, accepted } = history
+  const last = stopRows.findLast((row, index) => !stateless(rows, row, index))
+  const publishedDone = prAt >= 0 && tail?.event === 'verdict' && tail.status === 'done'
+  const stopped = last?.event === 'verdict' && last.status === 'stopped'
+  if (!partial && (tail ? !(stopped || ((abandoned || accepted) && tail === lastFinish) || publishedDone || died) : locator)) refuse(`lane ${lane} is not stopped`)
+  const stopAt = partial || !tail ? 0 : died ? stopRows.length : rows.lastIndexOf(last)
+  return { stopAt, recoverDirty: partial || stopped || abandoned || !!died }
+}
+
+function inspectWorktree({ lane, worktree, laneDir, partial, locator, spec, dir, leaf, taskDir }) {
   if (typeof worktree !== 'string' || !isAbsolute(worktree)) refuse('lane names no absolute worktree')
   if (basename(worktree) !== `dt-${lane}`) refuse(`worktree ${worktree} is not dt-${lane}`)
   const worktreeStat = statIfPresent(worktree)
@@ -242,18 +295,10 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
   if (partial && (locator.lane !== lane || !canonical(locator.commonDir) || typeof base !== 'string' || !base
     || dir !== leaf || ![laneDir, leaf, taskDir].every((path) => statIfPresent(path)?.isDirectory())
     || (spec && (spec.cwd !== worktree || spec.branch !== lane || spec.base !== base)))) refuse('invalid start locator')
+  return { absent, base }
+}
 
-  let view
-  if (!discard) {
-    const viewText = must(run, 'gh pr view', 'gh', ['pr', 'view', pr.url, '--json', 'state,headRefOid'])
-    try { view = JSON.parse(viewText) } catch { refuse('gh pr view returned unparseable output') }
-    if (view?.state !== 'MERGED') refuse(`pull request #${pr.number} is not merged (${String(view?.state)})`)
-    if (statIfPresent(pending)) refuse(`lane ${lane} is not stopped: ${pending} remains${pendingAdvice}`)
-    if (openTail(rows)) refuse(`lane ${lane} is not stopped: ${journal} has an open run and run.pid did not prove it dead`)
-    const boundary = rows.findLastIndex((row) => row.event === 'finish-ready' || (row.event === 'verdict' && row.status === 'stopped'))
-    claimQuiet(boundary < 0 ? rows.findLastIndex((row, index) => !stateless(rows, row, index) && !supersededReturn(rows, row, index)) : boundary)
-  }
-
+function verifyWorktree({ lane, laneRef, worktree, taskDir, base, pr, view, discard, partial, absent, orphanSource, recoverDirty, locator, receipt, run, env, git, readCommonDir, listWorktrees, stdout }) {
   let tip, commonDir, branch = 'unchecked', repo, removePath, force = false
   const mismatch = () => `branch ${lane} is at ${tip}, not the merged head ${typeof view.headRefOid === 'string' ? view.headRefOid : '(invalid OID)'}`
   let approval, recordApproval
@@ -328,33 +373,7 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
         return status
       }
       if (!discard && tip !== view.headRefOid) {
-        const merged = view.headRefOid, context = mismatch()
-        const noHooks = [...at, '-c', 'core.hooksPath=/dev/null']
-        try {
-          worktreeStatus()
-          if (typeof merged !== 'string' || merged.length !== tip.length || !HEX_OID.test(merged)) refuse('invalid merged head')
-          const haveCommit = () => {
-            const found = run('git', [...at, 'rev-parse', '--verify', '--quiet', `${merged}^{commit}`], { env })
-            return !found?.error && found?.status === 0 && !found.stderr && found.stdout?.trim() === merged
-          }
-          if (!haveCommit()) {
-            git(noHooks, ['fetch', '--no-tags', '--no-recurse-submodules', '--no-write-fetch-head', '--refmap=', 'origin', merged], {})
-            if (!haveCommit()) refuse('origin did not supply the merged commit')
-            worktreeStatus()
-          }
-          const ancestor = run('git', [...at, 'merge-base', '--is-ancestor', tip, merged], { env })
-          if (ancestor?.status === 1 && !ancestor.error && !ancestor.stderr) refuse('not a fast-forward; preserve the local tip on another branch before reconciling it by hand')
-          if (ancestor?.status !== 0 || ancestor.error || ancestor.stderr) refuse('could not verify ancestry')
-          const laneHead = () => git(at, ['symbolic-ref', '-q', 'HEAD']).trim() === laneRef && git(at, ['rev-parse', '--verify', 'HEAD']).trim()
-          if (laneHead() !== tip) refuse('worktree head changed during closeout')
-          git([...noHooks, '-c', 'submodule.recurse=false'], ['merge', '--ff-only', '--no-autostash', '--no-overwrite-ignore', merged], {})
-          tip = laneHead()
-          if (tip !== merged) refuse('fast-forward did not reach the merged head')
-          worktreeStatus()
-        } catch (error) {
-          if (!(error instanceof CloseoutRefusal)) throw error
-          refuse(`${context}; ${error.message}; fetch and inspect the head of PR #${pr.number} before retrying crew closeout ${lane}`)
-        }
+        tip = fastForwardMerged({ at, tip, merged: view.headRefOid, lane, laneRef, pr, context: mismatch(), worktreeStatus, git, run, env })
       } else force = !!worktreeStatus()
       branch = 'deleted'
       if (partial) {
@@ -396,15 +415,40 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
       branch = 'deleted'
     } else branch = 'absent'
   }
-  const findings = discard ? [] : publishedOpenFindings(rows, spec.tier)
+  return { tip, commonDir, branch, repo, removePath, force, recordApproval }
+}
+
+function fastForwardMerged({ at, tip, merged, lane, laneRef, pr, context, worktreeStatus, git, run, env }) {
+  const noHooks = [...at, '-c', 'core.hooksPath=/dev/null']
   try {
-    mkdir(archive, { recursive: true })
-    if (within(laneDir, archive) || (!absent && within(worktree, archive)) || statSync(archive).dev !== lstatSync(laneDir).dev) refuse('archive must be outside the lane and on the same filesystem')
-    for (const parent of [archive, dirname(laneDir)]) accessSync(parent, constants.W_OK | constants.X_OK)
+    worktreeStatus()
+    if (typeof merged !== 'string' || merged.length !== tip.length || !HEX_OID.test(merged)) refuse('invalid merged head')
+    const haveCommit = () => {
+      const found = run('git', [...at, 'rev-parse', '--verify', '--quiet', `${merged}^{commit}`], { env })
+      return !found?.error && found?.status === 0 && !found.stderr && found.stdout?.trim() === merged
+    }
+    if (!haveCommit()) {
+      git(noHooks, ['fetch', '--no-tags', '--no-recurse-submodules', '--no-write-fetch-head', '--refmap=', 'origin', merged], {})
+      if (!haveCommit()) refuse('origin did not supply the merged commit')
+      worktreeStatus()
+    }
+    const ancestor = run('git', [...at, 'merge-base', '--is-ancestor', tip, merged], { env })
+    if (ancestor?.status === 1 && !ancestor.error && !ancestor.stderr) refuse('not a fast-forward; preserve the local tip on another branch before reconciling it by hand')
+    if (ancestor?.status !== 0 || ancestor.error || ancestor.stderr) refuse('could not verify ancestry')
+    const laneHead = () => git(at, ['symbolic-ref', '-q', 'HEAD']).trim() === laneRef && git(at, ['rev-parse', '--verify', 'HEAD']).trim()
+    if (laneHead() !== tip) refuse('worktree head changed during closeout')
+    git([...noHooks, '-c', 'submodule.recurse=false'], ['merge', '--ff-only', '--no-autostash', '--no-overwrite-ignore', merged], {})
+    const head = laneHead()
+    if (head !== merged) refuse('fast-forward did not reach the merged head')
+    worktreeStatus()
+    return head
   } catch (error) {
-    if (error instanceof CloseoutRefusal) throw error
-    refuse(`could not prepare archive ${archive}: ${error.code ?? error.message}`)
+    if (!(error instanceof CloseoutRefusal)) throw error
+    refuse(`${context}; ${error.message}; fetch and inspect the head of PR #${pr.number} before retrying crew closeout ${lane}`)
   }
+}
+
+function reapAndRemove({ lane, dir, worktree, taskDir, receipt, journal, text, absent, orphanSource, commonDir, recordApproval, removePath, repo, branch, force, readRegular, append, alive, kill, run, sleep, now, stdout, git, env }) {
   let checkpoint
   const saveCheckpoint = () => {
     const { checkpoint: saved, checkpointReason } = captureCheckpoint({ lane, cwd: worktree, taskDir: realpathSync(taskDir), reuseFrom: commonDir })
@@ -437,6 +481,10 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
   if (removePath) git(repo, ['worktree', 'remove', ...(force ? ['--force'] : []), removePath], { timeout: 0 })
   if (branch === 'deleted') git(repo, ['branch', '-D', lane], {})
   const checkpointOutcome = !orphanSource && commonDir ? deleteCheckpointRef({ run, env, commonDir, lane }) : 'not checked'
+  return { checkpointOutcome, reaped }
+}
+
+function archiveLane({ laneDir, archivedDir, orphanSource, orphanRepo, worktree, receipt, starterStopped, checkOwners, journal, journalBytes, notStopped, rename }) {
   if (orphanSource) {
     if (!orphanRepo() || statIfPresent(worktree) || statIfPresent(receipt) || !starterStopped()) throw notStopped()
     checkOwners()
@@ -449,15 +497,7 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
   }
   try {
     rename(laneDir, archivedDir)
-    moved = true
   } catch (error) { refuse(`could not move ${laneDir} to ${archivedDir}: ${error?.code ?? error?.message}`) }
-  return { lane, pr, worktree, archivedDir, absent, tip, branch, checkpointOutcome, ...reaped, findings }
-  } finally {
-    if (claim) {
-      rmSync(claim, { force: true })
-      if (moved) rmSync(join(archivedDir, basename(dir), 'task', basename(claim)), { force: true })
-    }
-  }
 }
 
 export function main(argv = process.argv.slice(2), deps = {}) {

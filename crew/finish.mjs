@@ -689,82 +689,172 @@ export async function decideFinish({ lane, root, choice, file, deps = {} }) {
   } finally { release?.() }
 }
 
+function returnStoppedLane(d, crewRoot, loaded, stopAt, file, { guidance, notesError }) {
+  const { lane, taskDir, spec, rows } = loaded
+  const choice = 'return'
+  if (typeof file !== 'string') throw new FinishRefusal('finish-unreadable', '--return needs a guidance file or - for stdin')
+  if (notesError) throw notesError
+  const notes = guidance ?? readDecisionNotes(d, choice, file)
+  const overlap = overlapResponse(lane, rows, stopAt, notes, spec.laneOverlapStop)
+  let recoveredStopAt, previous, hasPrevious = false
+  try { previous = JSON.parse(d.readFileSync(join(taskDir, 'finish.json'), 'utf8'))?.finish; hasPrevious = true } catch (error) {
+    if (error?.code !== 'ENOENT') throw new FinishRefusal('finish-unreadable', `cannot read the previous finish spec: ${error?.code ?? error?.message}`)
+  }
+  if (hasPrevious) {
+    if (!isObject(previous) || (Object.hasOwn(previous, 'recoveredStopAt') && (!Number.isSafeInteger(previous.recoveredStopAt) || previous.recoveredStopAt < 0 || previous.recoveredStopAt > stopAt))) throw new FinishRefusal('finish-unreadable', `lane ${lane} has invalid recovery metadata`)
+    if (!previous.planning) recoveredStopAt = previous.recoveredStopAt
+  }
+  const finishRows = rows.slice(finishReviewStart(rows, stopAt, recoveredStopAt), stopAt)
+  let priorReviewRounds = reviewCount(finishRows)
+  for (let i = 0; i < finishRows.length; i++) {
+    const ready = finishRows[i]
+    if (ready.event === 'finish-ready' && Number.isSafeInteger(ready.reviewRounds) && ready.reviewRounds >= 0) {
+      priorReviewRounds = Math.max(priorReviewRounds, ready.reviewRounds + reviewCount(finishRows.slice(i + 1)))
+    }
+  }
+  if (overlap?.choice !== 'chain' && priorReviewRounds >= FINISH_REVIEW_ROUNDS) throw new FinishRefusal('finish-rounds-spent', `lane ${lane} has spent its finish review rounds`)
+  const claim = claimDecision(d, lane, taskDir, stopAt)
+  let launched = false
+  try {
+    let expected = loaded
+    if (overlap) {
+      requireUnchanged(d, lane, crewRoot, loaded, 'claiming its decision')
+      requireWorktree(d, spec)
+      if (overlap.record) {
+        const row = { event: 'lane-overlap-decision', lane, at: d.now(), ...overlap.record }
+        const suffix = `${loaded.text.endsWith('\n') ? '' : '\n'}${JSON.stringify(row)}\n`
+        d.appendFileSync(loaded.journal, suffix)
+        expected = { ...loaded, text: loaded.text + suffix, rows: [...rows, row] }
+      }
+      if (overlap.choice === 'chain') {
+        d.log(`crew finish: lane=${lane} stays stopped. After the named holders merge, run crew finish ${lane} --return <file> with ordinary guidance.`)
+        return { lane, choice: 'chain' }
+      }
+    }
+    const started = finishLane({ lane, root: crewRoot, deps: d, guidance: overlap?.guidance ?? notes, priorReviewRounds, recoveredStopAt, expected, decisionClaim: claim })
+    launched = true
+    d.appendFileSync(join(taskDir, 'journal.jsonl'), `${JSON.stringify(decisionRow(d, expected, choice, notes))}\n`)
+    return { ...started, choice }
+  } finally {
+    // Chain and failed launches leave the ordinary return claim free. After spawning, keep it even if recording fails.
+    if (!launched) releaseClaim(d, claim)
+  }
+}
+
+function abandonStoppedLane(d, crewRoot, loaded, stopAt) {
+  const { lane, taskDir, rows } = loaded
+  if (rows.slice(stopAt + 1).some((row) => row.event === 'stage-start' || row.event === 'finish-ready')) throw new FinishRefusal('finish-running', `lane ${lane} has run again since it stopped`)
+  const claim = claimDecision(d, lane, taskDir, stopAt)
+  let stopClaim
+  try {
+    requireUnchanged(d, lane, crewRoot, loaded, 'claiming its decision')
+    if (rows[stopAt].reason === 'run-died') {
+      stopClaim = claimStop(d, lane, taskDir, stopAt)
+      requireUnchanged(d, lane, crewRoot, loaded, 'claiming its stop')
+      requireDeadRecovery(d, lane, taskDir, rows[stopAt])
+      reapDeadRunSeats(d, taskDir)
+    }
+    d.appendFileSync(join(taskDir, 'journal.jsonl'), `${JSON.stringify(decisionRow(d, loaded, 'abandon'))}\n`)
+  } catch (error) {
+    releaseClaim(d, claim)
+    throw error
+  } finally {
+    if (stopClaim) d.rmSync(stopClaim, { force: true })
+  }
+  d.log(`crew finish: lane=${lane} abandoned`)
+  return { lane, choice: 'abandon' }
+}
+
+function verifyAcceptOnboarding(d, { lane, spec, rows }, readyAt) {
+  const ready = rows[readyAt]
+  requireWorktree(d, spec)
+  let project
+  try { project = requireOnboarded(spec.cwd) } catch (error) {
+    if (error instanceof OnboardRefusal) throw new FinishRefusal(error.reason, error.message)
+    throw error
+  }
+  // The rebase records the actual base, even when the lane has multiple commits.
+  const rebase = rows.slice(0, readyAt).findLast((row) => row.event === 'stage-end' && row.stage === 'rebase' && row.outcome?.status === 'green' && row.outcome.head === ready.head)?.outcome
+  const base = typeof rebase?.onto === 'string' && HEX_OID.test(rebase.onto)
+    ? d.git(spec.cwd, ['show', `${rebase.onto}:${PROJECT_PATH}`]) : null
+  let baseHash
+  if (base?.status === 'green') {
+    try { baseHash = requireOnboarded(spec.cwd, () => base.stdout).hash } catch (error) {
+      if (!(error instanceof OnboardRefusal)) throw error
+    }
+  }
+  if (base?.status === 'green' ? baseHash !== project.hash : project.hash !== spec.onboarded) throw new FinishRefusal('onboarding-stale', `lane ${lane}'s worktree .crew/project.json does not match a calibrated base onboarding; the lane's own diff may change it: run /onboard and start the lane again`)
+  const fields = [
+    ['suite', JSON.stringify(splitCommand(project.suite)), JSON.stringify([spec.suite?.command, ...(spec.suite?.args ?? [])])],
+    ['suiteTimeoutMs', project.suiteTimeoutMs, spec.suite?.timeoutMs],
+    ['proofTimeoutMs', project.proofTimeoutMs, spec.proofTimeoutMs],
+  ]
+  // A timeout is a budget: a raise matches only when the commit the run measured carries the same onboarding and value as the worktree,
+  // so an uncommitted edit cannot publish a commit whose own suite or timeout differs. A lowered timeout is stale.
+  const committed = d.git(spec.cwd, ['show', `${ready.head}:${PROJECT_PATH}`])
+  let measured = {}
+  if (committed?.status === 'green') try { measured = requireOnboarded(spec.cwd, () => committed.stdout) } catch (error) { if (!(error instanceof OnboardRefusal)) throw error }
+  // A new build or a soft reset for a recheck supersedes the previous checks, as does a new finish pass.
+  const beforeReady = rows.slice(0, readyAt)
+  const roundStart = beforeReady.findLastIndex((row) => row.event === 'finish-ready' || (row.event === 'verdict' && row.status === 'stopped')
+    || (row.event === 'stage-start' && ['base-paths', 'build', 'suite-repair', 'uncommit'].includes(row.stage)))
+  const round = beforeReady.slice(roundStart + 1)
+  const checks = (spec.suiteGate === 'ci' ? ['proof'] : ['suite', 'proof']).map((name) => [name, round.findLast((row) => row.event === 'check' && row.check === name)])
+  // New ready rows declare whether proof ran so missing budget rows do not look like a legacy pass.
+  if (Object.hasOwn(ready, 'proofChecked') || checks.some(([, row]) => row && Object.hasOwn(row, 'timeoutMs'))) {
+    for (const [name, row] of checks) {
+      if (name === 'proof' && !row && !ready.proofChecked && !round.some((r) => r.event === 'stage-start' && r.stage === 'proof')) continue
+      const field = `${name}TimeoutMs`
+      let timeoutMs = row?.timeoutMs
+      const original = row?.retryOfTimeoutMs
+      if (name === 'proof' && validTimeout(original) && timeoutMs === proofRetryTimeoutMs(original)) {
+        // An automatic retry follows its timeout without another check in between.
+        const prior = round.slice(0, round.indexOf(row)).findLast((r) => r.event === 'check')
+        const timedOut = prior?.result, tests = row.result?.rows
+        if (row.lane === lane && prior?.lane === lane && prior.check === 'proof' && prior.timeoutMs === original
+          && timedOut?.status === 'unmeasured' && timedOut.reason === 'proof-timeout' && timedOut.proofTimeoutMs === original
+          && Array.isArray(tests) && tests.length && Array.isArray(timedOut.rows) && timedOut.rows.length === tests.length
+          && tests.every((test, i) => test?.proven === true && test.file === timedOut.rows[i]?.file && test.title === timedOut.rows[i]?.title)) timeoutMs = original
+      }
+      if (row?.result?.status !== 'green' || !validTimeout(timeoutMs) || !(measured[field] >= timeoutMs)) throw new FinishRefusal('onboarding-stale', `lane ${lane}'s measured commit does not verify the ${field} budget used by the finish checks: run /onboard and start the lane again`)
+    }
+  }
+  const raised = (field, current, started) => field.endsWith('TimeoutMs') && typeof started === 'number' && current >= started && measured.hash === project.hash && measured[field] === current
+    && measured.suiteTimeoutMs >= spec.suite?.timeoutMs && measured.proofTimeoutMs >= spec.proofTimeoutMs
+  for (const [field, current, started] of fields) if (current !== started && !raised(field, current, started)) throw new FinishRefusal('onboarding-stale', `lane ${lane} started under onboarding ${spec.onboarded}; the worktree's .crew/project.json ${project.hash} differs from the lane's ${field}: run /onboard and start the lane again`)
+  return project
+}
+
+function launchReadyReturn(d, crewRoot, { lane, taskDir, spec, rows, recordedTier }, { readyAt, stopped, priorReviewRounds, recoveredStopAt, reviewStart, notes, claim }) {
+  // Use the first pass's spec with new guidance and the review rounds already spent.
+  const plan = planFor(d, lane, taskDir, recordedTier, rows)
+  const finish = {
+    ...finishFor(d, taskDir, rows, stopped, readyAt, plan, spec.tier === 'judge', reviewStart, spec.laneOverlapStop),
+    ...(recoveredStopAt === undefined ? {} : { recoveredStopAt }),
+    guidance: notes,
+    priorReviewRounds,
+  }
+  // The ready pass's report no longer describes the lane, so it is retired before the new pass can write its own,
+  // and put back if the launch fails. The decision is recorded once the run is launched: a failed launch leaves the
+  // lane ready, so the pass can be retried.
+  const reportPath = join(taskDir, 'finish-report.json')
+  const report = d.existsSync(reportPath) ? d.readFileSync(reportPath, 'utf8') : null
+  d.rmSync(reportPath, { force: true })
+  try {
+    return launch(d, { crewRoot, taskDir, spec, finish, claim: claimStop(d, lane, taskDir, readyAt), decisionClaim: claim })
+  } catch (error) {
+    if (report !== null) try { d.writeFileSync(reportPath, report) } catch { /* the launch error is the one reported */ }
+    throw error
+  }
+}
+
 async function decideLoadedFinish(d, crewRoot, current, choice, file, { chainStop, guidance, notesError }) {
   const loaded = recordLaneEnd(d, crewRoot, current)
-  const { lane, taskDir, spec, rows, recordedTier } = loaded
+  const { lane, taskDir, spec, rows } = loaded
   const { readyAt, stopAt } = decisionState(loaded, choice)
   if (chainStop && (stopAt <= readyAt || rows[stopAt] !== chainStop)) throw new FinishRefusal('finish-running', `lane ${lane} changed while settling its overlap stop`)
-  if (choice === 'return' && stopAt > readyAt) {
-    if (typeof file !== 'string') throw new FinishRefusal('finish-unreadable', '--return needs a guidance file or - for stdin')
-    if (notesError) throw notesError
-    const notes = guidance ?? readDecisionNotes(d, choice, file)
-    const overlap = overlapResponse(lane, rows, stopAt, notes, spec.laneOverlapStop)
-    let recoveredStopAt, previous, hasPrevious = false
-    try { previous = JSON.parse(d.readFileSync(join(taskDir, 'finish.json'), 'utf8'))?.finish; hasPrevious = true } catch (error) {
-      if (error?.code !== 'ENOENT') throw new FinishRefusal('finish-unreadable', `cannot read the previous finish spec: ${error?.code ?? error?.message}`)
-    }
-    if (hasPrevious) {
-      if (!isObject(previous) || (Object.hasOwn(previous, 'recoveredStopAt') && (!Number.isSafeInteger(previous.recoveredStopAt) || previous.recoveredStopAt < 0 || previous.recoveredStopAt > stopAt))) throw new FinishRefusal('finish-unreadable', `lane ${lane} has invalid recovery metadata`)
-      if (!previous.planning) recoveredStopAt = previous.recoveredStopAt
-    }
-    const finishRows = rows.slice(finishReviewStart(rows, stopAt, recoveredStopAt), stopAt)
-    let priorReviewRounds = reviewCount(finishRows)
-    for (let i = 0; i < finishRows.length; i++) {
-      const ready = finishRows[i]
-      if (ready.event === 'finish-ready' && Number.isSafeInteger(ready.reviewRounds) && ready.reviewRounds >= 0) {
-        priorReviewRounds = Math.max(priorReviewRounds, ready.reviewRounds + reviewCount(finishRows.slice(i + 1)))
-      }
-    }
-    if (overlap?.choice !== 'chain' && priorReviewRounds >= FINISH_REVIEW_ROUNDS) throw new FinishRefusal('finish-rounds-spent', `lane ${lane} has spent its finish review rounds`)
-    const claim = claimDecision(d, lane, taskDir, stopAt)
-    let launched = false
-    try {
-      let expected = loaded
-      if (overlap) {
-        requireUnchanged(d, lane, crewRoot, loaded, 'claiming its decision')
-        requireWorktree(d, spec)
-        if (overlap.record) {
-          const row = { event: 'lane-overlap-decision', lane, at: d.now(), ...overlap.record }
-          const suffix = `${loaded.text.endsWith('\n') ? '' : '\n'}${JSON.stringify(row)}\n`
-          d.appendFileSync(loaded.journal, suffix)
-          expected = { ...loaded, text: loaded.text + suffix, rows: [...rows, row] }
-        }
-        if (overlap.choice === 'chain') {
-          d.log(`crew finish: lane=${lane} stays stopped. After the named holders merge, run crew finish ${lane} --return <file> with ordinary guidance.`)
-          return { lane, choice: 'chain' }
-        }
-      }
-      const started = finishLane({ lane, root: crewRoot, deps: d, guidance: overlap?.guidance ?? notes, priorReviewRounds, recoveredStopAt, expected, decisionClaim: claim })
-      launched = true
-      d.appendFileSync(join(taskDir, 'journal.jsonl'), `${JSON.stringify(decisionRow(d, expected, choice, notes))}\n`)
-      return { ...started, choice }
-    } finally {
-      // Chain and failed launches leave the ordinary return claim free. After spawning, keep it even if recording fails.
-      if (!launched) releaseClaim(d, claim)
-    }
-  }
-  if (choice === 'abandon' && stopAt >= 0 && stopAt > readyAt) {
-    if (rows.slice(stopAt + 1).some((row) => row.event === 'stage-start' || row.event === 'finish-ready')) throw new FinishRefusal('finish-running', `lane ${lane} has run again since it stopped`)
-    const claim = claimDecision(d, lane, taskDir, stopAt)
-    let stopClaim
-    try {
-      requireUnchanged(d, lane, crewRoot, loaded, 'claiming its decision')
-      if (rows[stopAt].reason === 'run-died') {
-        stopClaim = claimStop(d, lane, taskDir, stopAt)
-        requireUnchanged(d, lane, crewRoot, loaded, 'claiming its stop')
-        requireDeadRecovery(d, lane, taskDir, rows[stopAt])
-        reapDeadRunSeats(d, taskDir)
-      }
-      d.appendFileSync(join(taskDir, 'journal.jsonl'), `${JSON.stringify(decisionRow(d, loaded, choice))}\n`)
-    } catch (error) {
-      releaseClaim(d, claim)
-      throw error
-    } finally {
-      if (stopClaim) d.rmSync(stopClaim, { force: true })
-    }
-    d.log(`crew finish: lane=${lane} abandoned`)
-    return { lane, choice }
-  }
+  if (choice === 'return' && stopAt > readyAt) return returnStoppedLane(d, crewRoot, loaded, stopAt, file, { guidance, notesError })
+  if (choice === 'abandon' && stopAt >= 0 && stopAt > readyAt) return abandonStoppedLane(d, crewRoot, loaded, stopAt)
   const ready = rows[readyAt]
   if (choice === 'return' && typeof file !== 'string') throw new FinishRefusal('finish-unreadable', '--return needs a guidance file or - for stdin')
   let stopped, priorReviewRounds, recoveredStopAt, reviewStart
@@ -785,63 +875,7 @@ async function decideLoadedFinish(d, crewRoot, current, choice, file, { chainSto
     if (priorReviewRounds >= FINISH_REVIEW_ROUNDS) throw new FinishRefusal('finish-rounds-spent', `lane ${lane} has spent its finish review rounds`)
   }
 
-  let project
-  if (choice === 'accept' && Object.hasOwn(spec, 'onboarded')) {
-    requireWorktree(d, spec)
-    try { project = requireOnboarded(spec.cwd) } catch (error) {
-      if (error instanceof OnboardRefusal) throw new FinishRefusal(error.reason, error.message)
-      throw error
-    }
-    // The rebase records the actual base, even when the lane has multiple commits.
-    const rebase = rows.slice(0, readyAt).findLast((row) => row.event === 'stage-end' && row.stage === 'rebase' && row.outcome?.status === 'green' && row.outcome.head === ready.head)?.outcome
-    const base = typeof rebase?.onto === 'string' && HEX_OID.test(rebase.onto)
-      ? d.git(spec.cwd, ['show', `${rebase.onto}:${PROJECT_PATH}`]) : null
-    let baseHash
-    if (base?.status === 'green') {
-      try { baseHash = requireOnboarded(spec.cwd, () => base.stdout).hash } catch (error) {
-        if (!(error instanceof OnboardRefusal)) throw error
-      }
-    }
-    if (base?.status === 'green' ? baseHash !== project.hash : project.hash !== spec.onboarded) throw new FinishRefusal('onboarding-stale', `lane ${lane}'s worktree .crew/project.json does not match a calibrated base onboarding; the lane's own diff may change it: run /onboard and start the lane again`)
-    const fields = [
-      ['suite', JSON.stringify(splitCommand(project.suite)), JSON.stringify([spec.suite?.command, ...(spec.suite?.args ?? [])])],
-      ['suiteTimeoutMs', project.suiteTimeoutMs, spec.suite?.timeoutMs],
-      ['proofTimeoutMs', project.proofTimeoutMs, spec.proofTimeoutMs],
-    ]
-    // A timeout is a budget: a raise matches only when the commit the run measured carries the same onboarding and value as the worktree,
-    // so an uncommitted edit cannot publish a commit whose own suite or timeout differs. A lowered timeout is stale.
-    const committed = d.git(spec.cwd, ['show', `${ready.head}:${PROJECT_PATH}`])
-    let measured = {}
-    if (committed?.status === 'green') try { measured = requireOnboarded(spec.cwd, () => committed.stdout) } catch (error) { if (!(error instanceof OnboardRefusal)) throw error }
-    // A new build or a soft reset for a recheck supersedes the previous checks, as does a new finish pass.
-    const beforeReady = rows.slice(0, readyAt)
-    const roundStart = beforeReady.findLastIndex((row) => row.event === 'finish-ready' || (row.event === 'verdict' && row.status === 'stopped')
-      || (row.event === 'stage-start' && ['base-paths', 'build', 'suite-repair', 'uncommit'].includes(row.stage)))
-    const round = beforeReady.slice(roundStart + 1)
-    const checks = (spec.suiteGate === 'ci' ? ['proof'] : ['suite', 'proof']).map((name) => [name, round.findLast((row) => row.event === 'check' && row.check === name)])
-    // New ready rows declare whether proof ran so missing budget rows do not look like a legacy pass.
-    if (Object.hasOwn(ready, 'proofChecked') || checks.some(([, row]) => row && Object.hasOwn(row, 'timeoutMs'))) {
-      for (const [name, row] of checks) {
-        if (name === 'proof' && !row && !ready.proofChecked && !round.some((r) => r.event === 'stage-start' && r.stage === 'proof')) continue
-        const field = `${name}TimeoutMs`
-        let timeoutMs = row?.timeoutMs
-        const original = row?.retryOfTimeoutMs
-        if (name === 'proof' && validTimeout(original) && timeoutMs === proofRetryTimeoutMs(original)) {
-          // An automatic retry follows its timeout without another check in between.
-          const prior = round.slice(0, round.indexOf(row)).findLast((r) => r.event === 'check')
-          const timedOut = prior?.result, tests = row.result?.rows
-          if (row.lane === lane && prior?.lane === lane && prior.check === 'proof' && prior.timeoutMs === original
-            && timedOut?.status === 'unmeasured' && timedOut.reason === 'proof-timeout' && timedOut.proofTimeoutMs === original
-            && Array.isArray(tests) && tests.length && Array.isArray(timedOut.rows) && timedOut.rows.length === tests.length
-            && tests.every((test, i) => test?.proven === true && test.file === timedOut.rows[i]?.file && test.title === timedOut.rows[i]?.title)) timeoutMs = original
-        }
-        if (row?.result?.status !== 'green' || !validTimeout(timeoutMs) || !(measured[field] >= timeoutMs)) throw new FinishRefusal('onboarding-stale', `lane ${lane}'s measured commit does not verify the ${field} budget used by the finish checks: run /onboard and start the lane again`)
-      }
-    }
-    const raised = (field, current, started) => field.endsWith('TimeoutMs') && typeof started === 'number' && current >= started && measured.hash === project.hash && measured[field] === current
-      && measured.suiteTimeoutMs >= spec.suite?.timeoutMs && measured.proofTimeoutMs >= spec.proofTimeoutMs
-    for (const [field, current, started] of fields) if (current !== started && !raised(field, current, started)) throw new FinishRefusal('onboarding-stale', `lane ${lane} started under onboarding ${spec.onboarded}; the worktree's .crew/project.json ${project.hash} differs from the lane's ${field}: run /onboard and start the lane again`)
-  }
+  const project = choice === 'accept' && Object.hasOwn(spec, 'onboarded') ? verifyAcceptOnboarding(d, loaded, readyAt) : undefined
   const claim = claimDecision(d, lane, taskDir, readyAt)
   let launched = false
   try {
@@ -877,27 +911,7 @@ async function decideLoadedFinish(d, crewRoot, current, choice, file, { chainSto
       return { lane, choice, pr: published.pr }
     }
 
-    // return: the same finish spec the first pass had, plus the guidance, with the review rounds already spent.
-    const plan = planFor(d, lane, taskDir, recordedTier, rows)
-    const finish = {
-      ...finishFor(d, taskDir, rows, stopped, readyAt, plan, spec.tier === 'judge', reviewStart, spec.laneOverlapStop),
-      ...(recoveredStopAt === undefined ? {} : { recoveredStopAt }),
-      guidance: notes,
-      priorReviewRounds,
-    }
-    // The ready pass's report no longer describes the lane, so it is retired before the new pass can write its own,
-    // and put back if the launch fails. The decision is recorded once the run is launched: a failed launch leaves the
-    // lane ready, so the pass can be retried.
-    const reportPath = join(taskDir, 'finish-report.json')
-    const report = d.existsSync(reportPath) ? d.readFileSync(reportPath, 'utf8') : null
-    d.rmSync(reportPath, { force: true })
-    let started
-    try {
-      started = launch(d, { crewRoot, taskDir, spec, finish, claim: claimStop(d, lane, taskDir, readyAt), decisionClaim: claim })
-    } catch (error) {
-      if (report !== null) try { d.writeFileSync(reportPath, report) } catch { /* the launch error is the one reported */ }
-      throw error
-    }
+    const started = launchReadyReturn(d, crewRoot, loaded, { readyAt, stopped, priorReviewRounds, recoveredStopAt, reviewStart, notes, claim })
     launched = true
     decision()
     return { ...started, choice }

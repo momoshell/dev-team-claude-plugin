@@ -43,7 +43,7 @@ import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 import { FINISH_REVIEW_ROUNDS, checkRepublish, composeLanePrBody, openPullRequest, proofRetryTimeoutMs, runSuite, validTimeout, withoutIssueTokens } from './checks.mjs'
-import { HEX_OID, LANE, RUN_OPTIONS, describeError, isObject, mergeReviewFindings, oneLine, parseJournalRows, sleepSync, within } from './lane-core.mjs'
+import { HEX_OID, LANE, RUN_OPTIONS, describeError, isObject, mergeReviewFindings, oneLine, parseJournalRows, sleepSync, validOid, within } from './lane-core.mjs'
 import { chainGuidance, journalState, overlapDecision, stopDetails } from './lean-source.mjs'
 import { AGENT_ROLES, TIERS, mergeQuality, validateEnvelope, validOutwardReport, validQualityItem } from './protocols.mjs'
 import { LAUNCH_PENDING, deadRun, parsePidRecord, pidRecord, probeAlive, provenQuiet, writeRunPid } from './run-pid.mjs'
@@ -196,22 +196,60 @@ function finishReviewStart(rows, before, recoveredStopAt = before) {
 // The blocking feedback imported by a fixed-plan finish, not a history of open points.
 function finishFindings(rows, before, judge, reviewStart) {
   const latest = new Map()
+  let imported = false
   for (let index = 0; index < before; index++) {
     const row = rows[index]
+    if (index >= reviewStart && (index === reviewStart || row.event === 'finish-ready' || row.event === 'verdict' && row.status === 'stopped')) imported = true
     if (row.event !== 'verdict' || row.status !== 'reviewed') continue
-    // A finish reviewer carries both seats' imported findings, so its return replaces both.
-    if (!judge || index >= reviewStart) latest.clear()
-    latest.set(row.role ?? 'reviewer', row)
+    const role = row.role ?? 'reviewer'
+    // The first reviewer in each finish pass replaces both seats' imported findings.
+    if (imported && role === 'reviewer') {
+      latest.clear()
+      imported = false
+    } else if (index < reviewStart && !judge) latest.clear()
+    latest.set(role, row)
   }
   const open = [...latest.values()].filter((row) => row.verdict === 'changes-needed' && Array.isArray(row.findings) && row.findings.length)
   const findings = open.flatMap((row) => row.findings.map((finding) => open.length > 1 && row.role === 'tech-lead' ? { ...finding, role: 'tech-lead' } : finding))
-  return { findings, ...((judge ? open.length === 1 && open[0].role === 'tech-lead' : latest.has('tech-lead')) ? { findingsRole: 'tech-lead' } : {}) }
+  return { findings, ...(open.length === 1 && open[0].role === 'tech-lead' ? { findingsRole: 'tech-lead' } : {}) }
+}
+
+function finishTechLeadPass(rows) {
+  // Bind a verdict to its second-review turn, not a tree checked by a later stage.
+  let checkedTree, secondReviewTree, details, pass
+  for (const row of rows) {
+    if (row.event === 'stage-start' && row.stage === 'second-review') {
+      secondReviewTree = checkedTree
+      checkedTree = details = undefined
+    } else if (row.event === 'stage-start' && ['checked-tree', 'base-paths', 'build', 'suite-repair', 'ci-repair', 'rebase', 'uncommit', 'conflict'].includes(row.stage)
+      || row.event === 'run-start' || row.event === 'finish-ready' || row.event === 'verdict' && row.status === 'stopped') {
+      checkedTree = secondReviewTree = details = undefined
+    } else if (row.event === 'check' && row.check === 'checked-tree') {
+      const { status, stdout, stdoutBytes } = row.result ?? {}
+      secondReviewTree = details = undefined
+      checkedTree = status === 'green' && typeof stdout === 'string' && (stdoutBytes === undefined || stdoutBytes === Buffer.byteLength(stdout)) ? stdout.trim() : undefined
+    } else if (row.event === 'stage-end' && row.stage === 'second-review' && row.outcome?.envelope?.status === 'done') {
+      details = row.outcome.envelope.details
+    } else if (row.role === 'tech-lead' && (row.event === 'review-reused' || row.event === 'verdict' && row.status === 'reviewed')) {
+      const reused = row.event === 'review-reused'
+      const tree = reused ? row.tree : secondReviewTree
+      if (row.verdict === 'pass' && validOid(tree)) {
+        const findings = Array.isArray(row.findings) ? row.findings : reused && pass?.tree === tree ? pass.findings : []
+        const closed = !reused && details?.verdict === row.verdict && isDeepStrictEqual(details.findings, findings) && Array.isArray(details.closed) ? details.closed : []
+        pass = { tree, findings: findings.filter((f) => f?.severity === 'consider' || f?.severity === 'should-fix' && !closed.some((entry) => entry?.id === f.id)) }
+      } else pass = undefined
+      checkedTree = secondReviewTree = details = undefined
+    }
+  }
+  return pass
 }
 
 // The finish spec for a stop: the stop, the findings still open at that point of the journal, and the turn offset.
 function finishFor(d, taskDir, rows, stopped, before, plan, judge, reviewStart, laneOverlapStop) {
   const { subject, plan_path: planPath } = plan
-  const rulings = rows.slice(0, before).findLast((row) => row.event === 'lead-rulings')?.rulings
+  const prefix = rows.slice(0, before)
+  const rulings = prefix.findLast((row) => row.event === 'lead-rulings')?.rulings
+  const techLeadPass = stopped.reason === 'published-rebase' ? undefined : finishTechLeadPass(prefix)
   // The choice for this stop is later than its verdict, unlike the imported findings.
   const overlapAccepted = laneOverlapStop === true ? rows.flatMap((row, index) => (index < before || row.stopAt === before)
     && row.event === 'lane-overlap-decision' && row.choice === 'accept' && Array.isArray(row.pairs) ? row.pairs : []) : []
@@ -219,6 +257,8 @@ function finishFor(d, taskDir, rows, stopped, before, plan, judge, reviewStart, 
     planPath, subject, filesInScope: plan.files_in_scope ?? null, testsRequired: planPath !== null && (!Array.isArray(plan.tests) || plan.tests.length > 0), ...(plan.planSummary ? { planSummary: plan.planSummary } : {}),
     stop: { reason: stopped.reason, observation: stopped.observation ?? null },
     ...finishFindings(rows, before, judge, reviewStart),
+    ...(techLeadPass ? { techLeadPassTree: techLeadPass.tree } : {}),
+    ...(techLeadPass?.findings.length ? { techLeadPassFindings: techLeadPass.findings } : {}),
     ...(Array.isArray(rulings) && rulings.length ? { rulings } : {}),
     ...(overlapAccepted.length ? { overlapAccepted } : {}),
     turnOffset: issuedTurns(d, taskDir, rows).turnOffset,
@@ -508,7 +548,7 @@ function decisionRow(d, { lane, taskDir, spec, rows }, choice, notes = null, pro
 }
 
 const reviewCount = (rows) => Math.max(
-  rows.filter((row) => row.counted !== false && row.event === 'verdict' && row.status === 'reviewed').length,
+  rows.filter((row) => row.counted !== false && row.event === 'verdict' && row.status === 'reviewed' && row.role !== 'tech-lead').length,
   new Set(rows.flatMap((row, index) => row.counted !== false && row.event === 'envelope' && row.role === 'reviewer'
     ? [typeof row.reviewAssignment?.roundId === 'string' ? row.reviewAssignment.roundId : typeof row.id === 'string' ? row.id : index] : [])).size,
 )
@@ -1000,7 +1040,7 @@ function publishedBodySeed(rows, last, publication, recordedTier, closeout = fal
     start = Math.max(start, previousEnd + 1)
     previousEnd = end
     if (readyAt >= 0) {
-      // Only the accepted finish pass starts with this blocking feedback, under its single reviewer.
+      // The finish reviewer owns the blocking feedback imported into the accepted pass.
       const resumedAt = rows.findLast((row) => row.event === 'finish-decision' && row.choice === 'return'
         && Number.isSafeInteger(row.launchedAt) && row.launchedAt >= start && row.launchedAt < readyAt)?.launchedAt
       const basePaths = before.findIndex((row, index) => index >= start && stageStart(row, 'base-paths'))
@@ -1037,6 +1077,8 @@ function publishedBodySeed(rows, last, publication, recordedTier, closeout = fal
         remember(role, findings, Array.isArray(accepted?.closed) ? accepted.closed : [])
         // Older journals could accept reversed reuse ranges. Do not seed invalid items.
         if (!closeout && Array.isArray(accepted?.quality)) mergeQuality(reviewQuality, role, accepted.quality.filter(validQualityItem))
+      } else if (readyAt >= 0 && i < readyAt && row.event === 'review-reused' && row.role === 'tech-lead' && row.verdict === 'pass' && Array.isArray(row.findings)) {
+        remember('tech-lead', row.findings, [])
       } else if (!closeout && row.event === 'envelope' && row.outwardReview === true) {
         const report = row.report
         if (row.role !== 'reviewer' || row.counted !== false || !validOutwardReport(report)

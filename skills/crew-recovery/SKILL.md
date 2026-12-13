@@ -372,7 +372,7 @@ For older starts without a locator, closeout refuses and prints the manual
 cleanup commands. Identify the owning checkout and worktree before running
 those commands, and save any changes before forcing removal. If closeout names
 a blocking `launch.pending` marker, confirm no run is live before removing it
-by hand and retrying discard.
+by hand and retrying the closeout.
 
 Closeout and discard stop proven seat groups and report unproven ones
 (`reapLaneSeats` in `crew/seat-reap.mjs`). Before removing a present worktree,

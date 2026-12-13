@@ -484,11 +484,16 @@ test('closeout and discard hold the stop claim and refuse live owners', () => {
   for (const [rows, pending, diagnostic] of [[ci, true, /launch\.pending/], [ci, false, /journal\.jsonl.*run\.pid/], [terminal, true, /launch\.pending/]]) {
     const w = world({ rows })
     try {
-      if (pending) writeFileSync(join(w.leaf, 'task', 'launch.pending'), '')
+      const marker = join(w.leaf, 'task', 'launch.pending')
+      if (pending) writeFileSync(marker, '')
       const r = close(w)
       assert.equal(r.status, 1, r.err)
       assert.match(r.err, /not stopped/)
       assert.match(r.err, diagnostic)
+      if (pending) {
+        assert.ok(r.err.includes(`${marker} remains; confirm no run is live before removing ${marker} by hand`), r.err)
+        assert.equal(readFileSync(marker, 'utf8'), '')
+      }
       assert.ok(r.calls.every(([cmd]) => cmd === 'gh'))
       assertUnchanged(w)
     } finally { w.done() }

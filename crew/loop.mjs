@@ -365,7 +365,7 @@ export function commitBody({ source, isFinish, tier, stop, finishReviews, measur
       const findings = Array.isArray(r.findings) && r.findings.length > 0
         ? r.findings.map((f) => `${oneLine(f?.id)} (${oneLine(f?.severity)}) at ${oneLine(f?.location)}: ${oneLine(f?.summary)}`).join('; ')
         : 'none'
-      return `- Review ${at + 1}: ${oneLine(r.verdict)}; findings: ${findings}`
+      return `- Review ${at + 1}${r.role === 'tech-lead' ? ' (tech-lead)' : ''}: ${oneLine(r.verdict)}; findings: ${findings}`
     })),
     '',
   ]
@@ -431,10 +431,15 @@ export async function runLoop(spec, deps = {}) {
   if (planning != null && !(plainObject(planning) && ['planner', 'lead'].includes(planning.entry)
     && plainObject(planning.planner) && typeof fin.guidance === 'string'
     && (planning.entry !== 'lead' || (validateEnvelope('planner', planning.plan, { archived: true }).defects.length === 0 && planning.plan?.status === 'done')))) return early('invalid-input')
+  const validOpenFinding = (role, finding) => ['should-fix', 'consider'].includes(finding?.severity)
+    && validateEnvelope(role, { role, id: 'seed', status: 'done', summary: 'Open point', details: { verdict: 'pass', findings: [finding] } }, { archived: true }).defects.length === 0
   // A hand publication needs no builder subject; a planning resume has not chosen one yet.
   if (finishEntry && !(fin && typeof fin === 'object' && (planning || handFinished || text(fin.subject)) && (fin.planPath === null || text(fin.planPath))
     && Array.isArray(fin.findings) && text(fin.stop?.reason)
     && (fin.findingsRole === undefined || fin.findingsRole === 'tech-lead')
+    && (fin.techLeadPassTree === undefined || (typeof fin.techLeadPassTree === 'string' && HEX_OID.test(fin.techLeadPassTree)))
+    && (fin.techLeadPassFindings === undefined || (fin.techLeadPassTree !== undefined && Array.isArray(fin.techLeadPassFindings)
+      && fin.techLeadPassFindings.every((finding) => validOpenFinding('tech-lead', finding))))
     && Number.isSafeInteger(fin.turnOffset) && fin.turnOffset >= 0
     && (fin.filesInScope == null || strings(fin.filesInScope))
     && (fin.overlapAccepted === undefined || (Array.isArray(fin.overlapAccepted) && fin.overlapAccepted.every((pair) => text(pair?.holder) && text(pair?.path))))
@@ -444,8 +449,7 @@ export async function runLoop(spec, deps = {}) {
     && (fin.priorReviewRounds === undefined || (Number.isSafeInteger(fin.priorReviewRounds) && fin.priorReviewRounds >= 0)))) return early('invalid-input')
   const validBodySeed = bodySeed === undefined || (plainObject(bodySeed)
     && Array.isArray(bodySeed.findings) && bodySeed.findings.every((entry) => plainObject(entry)
-      && ['reviewer', 'tech-lead'].includes(entry.role) && ['should-fix', 'consider'].includes(entry.finding?.severity)
-      && validateEnvelope(entry.role, { role: entry.role, id: 'seed', status: 'done', summary: 'Open point', details: { verdict: 'pass', findings: [entry.finding] } }, { archived: true }).defects.length === 0)
+      && ['reviewer', 'tech-lead'].includes(entry.role) && validOpenFinding(entry.role, entry.finding))
     && (!Object.hasOwn(bodySeed, 'outward') || validOutwardReport(bodySeed.outward))
     && (!Object.hasOwn(bodySeed, 'closedDocs') || (Array.isArray(bodySeed.closedDocs) && new Set(bodySeed.closedDocs).size === bodySeed.closedDocs.length
       && bodySeed.closedDocs.every((id) => bodySeed.outward?.docsIds.includes(id))))
@@ -551,7 +555,7 @@ export async function runLoop(spec, deps = {}) {
     mergeReviewFindings(findingState, role, details, { outward })
     mergeQuality(reviewQuality, role, details.quality ?? [])
   }
-  const displayFindings = (findings) => [...findings.values()].filter(({ role }) => role === 'reviewer' || tier === 'judge' && !isFinish)
+  const displayFindings = (findings) => [...findings.values()].filter(({ role }) => role === 'reviewer' || tier === 'judge' || isFinish)
     .sort((a, b) => a.order - b.order)
   const openReviewFindings = () => displayFindings(openFindings).map(({ finding }) => finding)
   // Before review, a previous must-fix is still open until the reviewing seat closes it.
@@ -641,8 +645,9 @@ export async function runLoop(spec, deps = {}) {
     let next
     try { next = d.resolveAgents(to, undefined, spec.roster?.snapshot ?? spec.roster?.overrides)?.seats } catch (error) { return stop('seat-unmeasured', { reason, error: describe(error) }) }
     if (!requiredRoles(to).every((role) => next?.[role] && typeof next[role] === 'object') || !Object.values(next ?? {}).every((cell) => cell == null || (typeof cell === 'object' && bounded(cell)))) return stop('seat-unmeasured', { reason })
+    const techLeadRounds = isFinish ? seats.reviewer.rounds : republish ? FINISH_REVIEW_ROUNDS : undefined
     for (const [role, cell] of Object.entries(next)) {
-      const rounds = seats[role]?.rounds ?? (republish && role === 'tech-lead' ? FINISH_REVIEW_ROUNDS : undefined)
+      const rounds = seats[role]?.rounds ?? (role === 'tech-lead' ? techLeadRounds : undefined)
       if (cell && rounds !== undefined) next[role] = { ...cell, rounds }
     }
     for (const role of Object.keys(seats)) delete seats[role]
@@ -1507,7 +1512,7 @@ export async function runLoop(spec, deps = {}) {
     }
     if (fixedPlan) {
       // --return shares its past review count; a published rebase starts with a fresh budget.
-      for (const role of handFinished ? [] : ['reviewer', ...(republish && tier === 'judge' ? ['tech-lead'] : [])]) {
+      for (const role of handFinished ? [] : ['reviewer', ...(seats['tech-lead'] && (isFinish || tier === 'judge') ? ['tech-lead'] : [])]) {
         seats[role] = { ...seats[role], rounds: FINISH_REVIEW_ROUNDS - (isFinish ? fin.priorReviewRounds ?? 0 : 0) }
       }
       const scopePaths = protectedPaths(filesInScope)
@@ -1624,11 +1629,18 @@ export async function runLoop(spec, deps = {}) {
       status: 'reviewed', ...(role === 'tech-lead' ? { role } : {}), verdict, findings, ...(uncounted ? { counted: false } : {}),
     })
     const latestReviews = new Map()
+    // An imported pass has journal evidence, not an in-memory seat result.
+    if (isFinish && fin.techLeadPassTree) latestReviews.set('tech-lead', { tree: fin.techLeadPassTree, importedFindings: fin.techLeadPassFindings })
     const dropReviews = () => latestReviews.clear()
     const reviewTurn = async (role, findings, options, wholeBase = buildBase) => {
       const previous = latestReviews.get(role)
-      if (!recheckSkip && !(republish && conflictTurns) && previous?.tree === checkedTree && previous.result.envelope.details.verdict === 'pass') {
-        await emit('review-reused', { role, tree: checkedTree, verdict: 'pass' })
+      if (!recheckSkip && !(republish && conflictTurns) && previous?.tree === checkedTree && (!previous.result || previous.result.envelope.details.verdict === 'pass')) {
+        const imported = previous.importedFindings
+        if (imported?.length) {
+          mergeReviewFindings(findingState, role, { findings: imported }, { seed: true })
+          delete previous.importedFindings
+        }
+        await emit('review-reused', { role, tree: checkedTree, verdict: 'pass', ...(imported?.length ? { findings: imported } : {}) })
         return { ...previous.result, reused: true }
       }
       if (role === 'reviewer' && spec.reviewPartLines !== undefined) {
@@ -2005,20 +2017,26 @@ export async function runLoop(spec, deps = {}) {
         const openFixReview = openFix === 'review'
         openFix = null
         const freeReview = uncountedReview || openFixReview
-        const reviewed = await stage('review', () => reviewTurn('reviewer', reviewFeedback('reviewer', priorFindings), {
-          singleTurn: true, free: freeReview, ...(openFixReview && reviewedTree ? { deltaReview: { baseTree: reviewedTree } } : {}),
-        }))
-        if (reviewed.halt) return reviewed.halt
-        if (reviewed.reused) break
-        const review = reviewed.envelope
-        reviewedTree = checkedTree
-        acceptReview('reviewer', review.details)
-        finishReviews.push({ verdict: review.details.verdict, findings: review.details.findings })
-        await recordReviewed(review.details, 'reviewer', freeReview)
-        if (review.details.verdict === 'changes-needed') {
-          if (freeReview && rounds.reviewer >= (seats.reviewer.rounds ?? DEFAULT_ROUNDS)) return stop('round-bound', { role: 'reviewer', reason: 'round-bound', envelope: review, findings: review.details.findings })
-          feedback = withGuidance([...review.details.findings, ...omitted('reviewer', review.details)])
-          continue
+        // The second seat has the same bound, but only the reviewer spends a finish round.
+        for (const role of ['reviewer', 'tech-lead']) {
+          if (!seats[role]) continue
+          const second = role === 'tech-lead'
+          const reviewed = await stage(second ? 'second-review' : 'review', () => reviewTurn(role, reviewFeedback(role, second ? secondFindings : priorFindings), {
+            singleTurn: true, free: freeReview, counted: !second,
+            ...(!second && openFixReview && reviewedTree ? { deltaReview: { baseTree: reviewedTree } } : {}),
+          }))
+          if (reviewed.halt) return reviewed.halt
+          if (reviewed.reused) continue
+          const review = reviewed.envelope
+          if (!second) reviewedTree = checkedTree
+          acceptReview(role, review.details)
+          finishReviews.push({ ...(second ? { role } : {}), verdict: review.details.verdict, findings: review.details.findings })
+          await recordReviewed(review.details, role, freeReview || second)
+          if (review.details.verdict === 'changes-needed') {
+            if (freeReview && (rounds.reviewer >= seats.reviewer.rounds || rounds[role] >= seats[role].rounds)) return stop('round-bound', { role, reason: 'round-bound', envelope: review, findings: review.details.findings })
+            feedback = withGuidance([...review.details.findings, ...omitted(role, review.details)])
+            continue buildRound
+          }
         }
         break
       }

@@ -36,7 +36,7 @@ import { resolveAgents } from './agents.mjs'
 import { readBaseCi } from './base-ci.mjs'
 import { captureCheckpoint, measureWorktreeTree } from './checkpoint.mjs'
 import {
-  CHECK_REASONS, DIRTY_PATHS_MAX, FINISH_REVIEW_ROUNDS, MAX_CI_REPAIRS, checkRepublish, ciActions, commitChanges, openPullRequest, parseStatus, predictConflict, proofRetryTimeoutMs, pushCiRepair, pushRepublish, rebaseBranch, retryRefLock, runSuite, updateRepublishedBody, validFastChecks, validGenerated, validReviewPartLines, validSuiteSlots, validTimeout, waitForRequiredChecks,
+  CHECK_REASONS, DIRTY_PATHS_MAX, FINISH_REVIEW_ROUNDS, checkRepublish, ciActions, commitChanges, diagnoseCi, openPullRequest, parseStatus, predictConflict, proofRetryTimeoutMs, pushCiRepair, pushRepublish, rebaseBranch, retryRefLock, runSuite, updateRepublishedBody, validFastChecks, validGenerated, validReviewPartLines, validSuiteSlots, validTimeout, waitForRequiredChecks,
 } from './checks.mjs'
 import { HEX_OID, describeError as describe, GIT_STATUS_ARGS, gitRepoState, isObject as object, mergeReviewFindings, oneLine, parseJournalRows, REPO_VIOLATIONS, REVIEW_DIFF_FLAGS } from './lane-core.mjs'
 import { readLaneOverlap } from './lane-overlap.mjs'
@@ -374,6 +374,217 @@ export function commitBody({ source, isFinish, tier, stop, finishReviews, measur
     ...(!isFinish && tier !== 'mechanical' && [...priorFindings, ...(tier === 'judge' ? secondFindings : [])].some((f) => f.severity === 'should-fix')
       ? ['', '## Should-fix', ...[...priorFindings.map((f) => [f, 'reviewer']), ...(tier === 'judge' ? secondFindings.map((f) => [f, 'tech-lead']) : [])].filter(([f]) => f.severity === 'should-fix').map(([f, role]) => `- ${oneLine(f.id)} (${role}) at ${oneLine(f.location)}: ${oneLine(f.summary)}`)] : []),
   ].join('\n')
+}
+
+function renderLaneBody({ spec, tier, open, outward, closedDocs, reviewQuality, fastMeasurements, provedTests, lastProved, republish, recheckSkip, reviewScope, currentBase, planSummary, subject, builderSummary, isFinish, stop, finishReviews, ciGate, fixedPlan, testsRequired, suiteLines, planSections, head, ci }) {
+  let docIndex = 0
+  const outwardLines = tier === 'mechanical' ? [] : ['', '## Outward review', ...(!outward
+    ? ['Not measured: no outward review was recorded.'] : outward.items === null
+    ? [`Not measured: ${outward.reason}.`]
+    : outward.items.length === 0 ? ['No items.'] : outward.items.map((item) => {
+      const resolved = item.kind === 'docs' && closedDocs.has(outward.docsIds[docIndex++])
+      return `- ${oneLine(item.id)} (${item.kind}${resolved ? ', resolved' : ''}): ${oneLine(item.location)} <> ${oneLine(item.other)}: ${oneLine(item.summary)} Fix: ${oneLine(item.fix)}`
+    }))]
+  const quality = [...reviewQuality.values()].map(({ role, item }) =>
+    `- ${role} (${item.class}): ${oneLine(item.location)}: ${oneLine(item.summary)} Better: ${oneLine(item.better)}${item.class === 'reuse' ? ` Existing: ${oneLine(item.existing)}` : ''}`)
+  const fastGaps = (spec.fastChecks ?? []).flatMap((command) => {
+    const result = fastMeasurements.get(command)?.result
+    if (!result) return [`- Fast check: not run, ${oneLine(command)}`]
+    return result.status === 'unmeasured' ? [`- Fast check: unmeasured (${oneLine(result.reason)}), ${oneLine(command)}`] : []
+  })
+  const issue = /^issue ([1-9]\d*)$/.exec(spec.source)
+  const closing = issue && (spec.closes ?? []).includes(Number(issue[1]))
+  const proved = [...provedTests.entries()].filter(([key]) => !republish || lastProved.has(key)).map(([, row]) => row)
+  const proofTarget = republish ? `commit ${head} against base ${currentBase}.` : recheckSkip ? `rebased commit ${recheckSkip.rebased} (proof repeated against the new base).` : 'the build.'
+  const title = issue && /^\s*(?:>\s*)?issue title:\s*(.+)$/im.exec(spec.brief)?.[1]
+  const ask = !issue ? briefAsk(spec.brief) : ''
+  let purpose = oneLine(planSummary).replace(/^(?:the plan|plan)(?:\s+|$)/i, '')
+  if (!purpose || /plan\.md|^(?:written|drafted)\b/i.test(purpose)) purpose = oneLine(subject).replace(/^[a-z]+(?:\([^)]*\))?!?:\s*/i, '')
+  return [
+    '## Summary', `Purpose: ${purpose ? purpose[0].toUpperCase() + purpose.slice(1) : 'unmeasured.'}`,
+    ...(issue ? [`${closing ? 'Closes issue' : 'Issue'} ${issue[1]}${title ? `: ${oneLine(title)}` : ''}`] : ask ? [`Operator request: ${ask}`] : []),
+    `How: ${oneLine(builderSummary) || oneLine(subject)}`,
+    ...(!issue && !ask ? ['', `Source: ${oneLine(spec.source)}`] : []),
+    ...(isFinish ? ['', `The lane stopped with reason ${oneLine(stop.reason)}. This report covers only this finish run.`, `${finishReviews.length} ${finishReviews.length === 1 ? 'review' : 'reviews'} in this finish run; final verdict: ${oneLine(finishReviews.at(-1)?.verdict) || 'unmeasured'}.`] : []),
+    '', '## Verification',
+    ...fastGaps,
+    ...(republish ? [
+      `- Re-published commit ${head} on base ${currentBase}.`,
+      ...(recheckSkip?.reason === 'clean-disjoint' ? [`- Carried the review from ${recheckSkip.reviewed} on ${recheckSkip.oldBase}: the clean rebase shared no path with the base changes.`]
+        : [`- ${reviewScope ? 'Scoped review' : 'Review'} on ${head}: pass (${tier === 'judge' ? 'reviewer and tech-lead' : 'reviewer'}).`]),
+      ...(spec.fastChecks ?? []).map((command) => `- Fast check on the build for ${head}: green; ${oneLine(command)}.`),
+      ...(ciGate ? [ci ? `- Required PR checks on ${head}: green.` : `- Required PR checks on ${head}: awaiting confirmation.`] : []),
+    ] : recheckSkip?.reason === 'lockfile-only' ? [
+      `${ciGate
+        ? `- The clean rebase from ${recheckSkip.reviewed} on old base ${recheckSkip.oldBase} to ${recheckSkip.rebased} on new base ${recheckSkip.onto} shared only these lock files`
+        : `- The suite ran on pre-rebase commit ${recheckSkip.reviewed} on old base ${recheckSkip.oldBase}. It was not repeated on rebased commit ${recheckSkip.rebased} on new base ${recheckSkip.onto} because the clean rebase shared only these lock files`}: ${recheckSkip.shared.map((path) => JSON.stringify(path)).join(', ')}.`,
+      ...spec.fastChecks.map((command) => `- Fast check on rebased commit ${recheckSkip.rebased}: green; ${oneLine(command)}.`),
+      `- Scoped review on rebased commit ${recheckSkip.rebased}: pass (${tier === 'judge' ? 'reviewer and tech-lead' : 'reviewer'}).`,
+    ] : recheckSkip ? [`- ${ciGate ? 'Reviews' : 'The suite and reviews'} checked pre-rebase commit ${recheckSkip.reviewed} on old base ${recheckSkip.oldBase}. They were not repeated on rebased commit ${recheckSkip.rebased} on new base ${recheckSkip.onto} because the rebase was clean and shared no path.`] : []),
+    ...(proved.length ? [...proved.map(({ file, title, base }) => `- ${oneLine(file)}: ${oneLine(title)} ${base?.reason === 'base-package-absent' ? 'had its package absent on the old source (base-package-absent)' : base?.reason === 'base-test-absent' ? 'had its test file absent on the old source (base-test-absent)' : 'was red on the old source'}, green on ${lastProved.has(`${file}\0${title}`) ? proofTarget : 'an earlier build turn; the last build turn did not name it.'}`), ...(!fixedPlan && tier === 'mechanical' ? ['Review: none, mechanical lane, not reviewed.'] : [])]
+      : !fixedPlan && tier === 'mechanical' ? ['Proof: mechanical lane, not reviewed.']
+        : republish ? ['Proof: no test was named for this build.'] : !isFinish && !testsRequired ? ['Proof: no criterion is machine-checked.'] : ['Proof: unmeasured.']),
+    ...suiteLines,
+    ...outwardLines,
+    ...(open.length ? ['', '## Open points', ...open.map((f) => `- ${f.outwardId ? 'outward docs' : f.severity}: ${oneLine(f.summary)} (${oneLine(f.location)})`)] : []),
+    ...(quality.length ? ['', '## Quality', ...quality] : []),
+    ...planSections.flatMap((section) => ['', section]),
+  ].join('\n')
+}
+
+async function measureRecheckScope({ committed, rebased, republish, currentBase, reviewMeasured, conflictTurns, conflictsBeforeRebase, rechecks, fastChecks, cwd, run, callCheck }) {
+  const diffPaths = async (from, to) => {
+    const diff = await callCheck('recheck-scope-diff', run, { cwd, command: 'git', args: ['diff', ...REVIEW_DIFF_FLAGS, '--name-only', '-z', from, to, '--'] }, { command: true })
+    const out = diff.stdout
+    if (diff.status !== 'green' || typeof out !== 'string' || (out !== '' && !out.endsWith('\0'))) return null
+    const names = out === '' ? [] : out.slice(0, -1).split('\0')
+    // The command runner decodes UTF-8; a replacement character may hide a different path.
+    return names.some((name) => name === '' || name.includes('\uFFFD')) ? null : new Set(names)
+  }
+  const scope = { reviewed: committed.head, onto: rebased.onto, rebased: rebased.head, ...(republish ? { oldBase: currentBase } : {}) }
+  const oldBase = republish ? scope.oldBase : `${scope.reviewed}^`
+  const paths = []
+  if (Object.values(scope).every((oid) => HEX_OID.test(oid))) for (const [from, to] of [[oldBase, scope.reviewed], [scope.onto, scope.rebased], [oldBase, scope.onto]]) {
+    const measured = await diffPaths(from, to)
+    if (!measured) break
+    paths.push(measured)
+  }
+  const [before, after, baseChanges] = paths
+  const candidatePaths = republish ? after ?? await diffPaths(rebased.onto, rebased.head) : null
+  const comparableReview = !republish || (reviewMeasured && conflictTurns === 0 && baseChanges
+    && (await callCheck('recheck-ancestry', run, { cwd, command: 'git', args: ['merge-base', '--is-ancestor', oldBase, scope.onto] }, { command: true })).status === 'green')
+  const regenerated = republish && rebased.regenerated
+  const scoped = Boolean(baseChanges && comparableReview && !regenerated)
+  const reason = baseChanges ? (!comparableReview ? 'no-comparable-review' : regenerated ? 'generated-conflict' : null) : 'scope-unmeasured'
+  const comparable = scoped && conflictTurns === conflictsBeforeRebase && before.size === after.size && before.isSubsetOf(after)
+  const disjoint = comparable && before.isDisjointFrom(baseChanges)
+  let lockOnlyShared = null
+  if (comparable && !disjoint && rechecks < MAX_RECHECKS && fastChecks?.length) {
+    const shared = [...before.intersection(baseChanges)]
+    if (shared.length && shared.every((path) => LOCK_FILES.includes(path.split('/').at(-1)))) lockOnlyShared = shared
+  }
+  return { recheckScope: { scope, measured: Boolean(baseChanges), scoped, disjoint, after }, candidatePaths, reason, lockOnlyShared }
+}
+
+// Run the seat, then read the issued path back, parse it and validate it in full.
+async function runSeatAttempt(asked, { role, id, returnPath, tier, outwardReview, reviewAssignment, earlierFindings, earlierIds, outward, fixingOpenFindings, fixedPlan, d, fingerprint, prepareProof, emit, planArtifact }) {
+  let failure = null
+  let parsed = null, parseError = null
+  let recording = null, turnError = null, turnReason = null, routed = false, repoViolation = false, providerKind = null, method = null
+  // P4 measures each attempt separately; ADR-055 §12 (#2279) keeps its own progress comparison.
+  const turnBefore = role === 'builder' ? await fingerprint() : null
+  let started, ended
+  try { started = d.now() } catch {}
+  let turnAfter = null
+  try {
+    const preparing = prepareProof()
+    if (preparing) await preparing
+    try { recording = await d.runSeat(asked, { emit }) } finally {
+      try { ended = d.now() } catch {}
+      turnAfter = role === 'builder' ? await fingerprint() : null
+    }
+  } catch (error) {
+    turnError = describe(error)
+    turnReason = error?.reason
+    providerKind = error?.providerKind
+    method = error?.method
+    recording = error?.recording ?? null
+    // ADR-055 amendment: a repo violation's return is neither read nor rerun.
+    repoViolation = REPO_VIOLATIONS.includes(error?.reason)
+    routed = typeof error?.providerKind === 'string' || repoViolation
+    if (repoViolation) failure = { reason: 'seat-unmeasured', error: turnError }
+  }
+  let raw = null
+  if (!failure) try { raw = await d.readFile(returnPath, 'utf8') } catch (error) { failure = { reason: 'seat-unmeasured', error: describe(error) } }
+  if (!failure && (typeof raw !== 'string' || raw.trim() === '')) failure = { reason: 'seat-unmeasured', error: { code: null, message: 'the seat returned an empty file' } }
+  if (!failure) {
+    try { parsed = JSON.parse(raw) } catch (error) { parseError = error.message; failure = { reason: 'envelope-refused', error: describe(error) } }
+  }
+  const checked = failure ? { envelope: null, defects: [] } : validateEnvelope(role, parsed, { outwardReview, prior: earlierFindings.filter((finding) => finding?.severity === 'must-fix').map((finding) => finding.id) })
+  if (reviewAssignment && checked.envelope?.status === 'done' && checked.defects.length === 0) {
+    for (const { id } of checked.envelope.details.closed ?? []) {
+      if (!earlierIds.has(id)) checked.defects.push(`closed finding ${id} is not in this assignment's feedback`)
+    }
+  }
+  if (role === 'reviewer' && !outwardReview && checked.envelope?.status === 'done' && checked.defects.length === 0) {
+    for (const { id } of checked.envelope.details.findings) {
+      if (outward?.docsIds.includes(id)) checked.defects.push(`finding ${id} is reserved for outward docs; close it with evidence or omit it`)
+    }
+  }
+  if (typeof checked.envelope?.id === 'string' && checked.envelope.id !== '' && checked.envelope.id !== id) checked.defects.push(`id must be the issued id ${id}`)
+  try {
+    await emit('seat-turn', { ...seatTurnRow({ role, id: asked.id, recording, turnError, parsed, started, ended, turnBefore, turnAfter }), ...(fixingOpenFindings ? { openFindingsFix: true } : {}) })
+  } catch { /* journal measurements must not affect the turn */ }
+  if (!fixedPlan && tier === 'mechanical' && role === 'builder' && checked.envelope?.status === 'done' && checked.envelope.details && !Object.hasOwn(checked.envelope.details, 'subject')) checked.defects.push('details.subject is required on a mechanical lane for the commit and PR')
+  if (role === 'planner' && checked.envelope?.status === 'done' && checked.defects.length === 0 && Object.hasOwn(checked.envelope.details, 'plan_path')) {
+    const { defect } = await planArtifact(checked.envelope.details.plan_path)
+    if (defect) checked.defects.push(defect)
+  }
+  return { failure, parsed, raw, parseError, checked, turnError, turnReason, routed, repoViolation, providerKind, method, turnBefore, turnAfter }
+}
+
+const questionFeedback = { id: 'escalate-no-question', summary: 'Name the decision needed from the operator in details.question.' }
+const hasQuestion = (question) => typeof question === 'string' && question.trim() !== ''
+
+async function routeHeld({ role, held, given, progressed, hold, singleTurn, ciRepair, isFinish, fixedPlan, tier, last, readReviewRound, stop, continueBuilder, repeatsFailure, questionlessEscalation, consultLead, bounce }) {
+  const { envelope } = held
+  if (hold && envelope?.status !== 'done') return { held }
+  if (envelope) {
+    const { status, details } = envelope
+    // Decision seats may stop with their summary as the operator question.
+    if (['planner', 'reviewer', 'tech-lead'].includes(role)) return { halt: await stop('seat-escalated', { role, reason: status, envelope, question: details.question ?? envelope.summary }) }
+    // ADR-055 §12: done lead escalations still retry when questionless.
+    if (role === 'lead') {
+      const questionless = status === 'done' && details.decision === 'escalate' && !text(details.question)
+      if (status !== 'done' || questionless) {
+        const failure = { role, status, details }
+        if (repeatsFailure(failure)) return { halt: await stop('no-progress', failure) }
+      }
+      return questionless ? { feedback: [questionFeedback, ...given] } : { envelope }
+    }
+  }
+  const continuation = role === 'builder' && !singleTurn && await continueBuilder(envelope, progressed, given)
+  if (continuation) return { feedback: continuation, free: true }
+  // ADR-055 §12: a finish escalation with a question reaches the operator; mechanical repair returns still route to the lead or restart.
+  if (singleTurn && (ciRepair || !(role === 'builder' && !isFinish && tier === 'mechanical' && envelope && ['insufficient', 'escalate'].includes(envelope.status)))) {
+    if (envelope?.status === 'escalate' && hasQuestion(envelope.details?.question)) return { halt: await stop('seat-escalated', { role, reason: 'escalate', envelope, question: envelope.details.question }) }
+    return { halt: await stop('round-bound', { role, ...held }) }
+  }
+  // The lead is never consulted about itself: a spent bound asks the operator about the held issue.
+  if (role === 'lead') {
+    // The question names the blocker in front of the lead now: the held return, else the open feedback; an
+    // earlier return and an earlier lead decision are labelled as earlier, never as this blocker's.
+    const { role, reason, envelope, held: current = null, feedback: open = [] } = given[0]
+    const findings = (Array.isArray(open) ? open : []).filter((item) => item?.id !== 'finish-return').map((item) => item?.summary).filter(text)
+    const blocker = current?.summary || findings.join('; ') || (envelope?.summary ? `last return: ${envelope.summary}` : 'no envelope')
+    const lead = last.lead ?? null
+    const earlier = lead?.details?.decision ? ` Earlier lead decision: ${[lead.details.decision, lead.details.target, lead.summary].filter(Boolean).join(' ')}.` : ''
+    const question = oneLine(`How should ${role} resolve ${reason}: ${blocker}?${earlier}`)
+    return { halt: await stop('lead-escalated', { role, reason, envelope, feedback: open, lead, bound: 'lead', question }) }
+  }
+  if (envelope) {
+    const { status, details } = envelope
+    const failure = { role, status, details }
+    const retry = await questionlessEscalation(failure, given)
+    if (retry) return retry
+    if (repeatsFailure(failure)) return { halt: await stop('no-progress', failure) }
+    // ADR-055 §12, amended 2026-11-03: only mechanical insufficiency restarts directly.
+    if (!fixedPlan && role === 'builder' && status === 'insufficient' && tier === 'mechanical') return { restart: true }
+  }
+  const round = readReviewRound()
+  if (round?.ready?.[role]) {
+    // A spent seat waits for the sibling's initial turn before asking for more work.
+    round.ready[role].resolve()
+    await Promise.all(Object.values(round.ready).map((ready) => ready.promise))
+    if (round.halt) return { halt: refusal(round.halt.reason) }
+  }
+  const decided = await consultLead(role, held, given, progressed, { requireRoute: given[0]?.id === 'open-findings-incomplete' })
+  if (decided.halt) return decided
+  if (decided.decision === 'accept') return { envelope }
+  const mechanical = !fixedPlan && role === 'builder' && decided.target === 'planner' && tier === 'mechanical'
+  const bounced = await bounce(role, decided, envelope ?? last[role] ?? null, given, mechanical)
+  if (bounced.halt) return bounced
+  return { feedback: bounced.feedback, resetGiven: mechanical }
 }
 
 export async function runLoop(spec, deps = {}) {
@@ -858,8 +1069,6 @@ export async function runLoop(spec, deps = {}) {
     await emit('builder-continue', { id: envelope.id, progressTurns })
     return [{ id: 'builder-continue', summary: 'Your insufficient names no plan gap in details.gap and your turn changed the worktree: continue the same plan until its tasks are done, or return insufficient naming the gap in details.gap.' }, ...feedback]
   }
-  const questionFeedback = { id: 'escalate-no-question', summary: 'Name the decision needed from the operator in details.question.' }
-  const hasQuestion = (question) => typeof question === 'string' && question.trim() !== ''
   const questionlessEscalation = async (failure, given) => {
     if (failure.status !== 'escalate' || hasQuestion(failure.details.question)) return null
     if (repeatsFailure(failure)) return { halt: await stop('no-progress', failure) }
@@ -904,61 +1113,10 @@ export async function runLoop(spec, deps = {}) {
         }
         const earlierFindings = !outwardReview && ['reviewer', 'tech-lead'].includes(role) ? feedback.filter((item) => item.severity) : []
         const earlierIds = new Set(earlierFindings.map((finding) => finding.id))
-        // One attempt: run the seat, then read the issued path back, parse it and validate it in full.
-        const attempt = async (asked) => {
-          let failure = null
-          let parsed = null, parseError = null
-          let recording = null, turnError = null, turnReason = null, routed = false, repoViolation = false, providerKind = null, method = null
-          // P4 measures each attempt separately; ADR-055 §12 (#2279) keeps its own progress comparison.
-          const turnBefore = role === 'builder' ? await fingerprint() : null
-          let started, ended
-          try { started = d.now() } catch {}
-          let turnAfter = null
-          try {
-            if (proofBase && !preparedBase) await startBaseProof(proofBase)
-            try { recording = await d.runSeat(asked, { emit }) } finally {
-              try { ended = d.now() } catch {}
-              turnAfter = role === 'builder' ? await fingerprint() : null
-            }
-          } catch (error) {
-            turnError = describe(error)
-            turnReason = error?.reason
-            providerKind = error?.providerKind
-            method = error?.method
-            recording = error?.recording ?? null
-            // ADR-055 amendment: a repo violation's return is neither read nor rerun.
-            repoViolation = REPO_VIOLATIONS.includes(error?.reason)
-            routed = typeof error?.providerKind === 'string' || repoViolation
-            if (repoViolation) failure = { reason: 'seat-unmeasured', error: turnError }
-          }
-          let raw = null
-          if (!failure) try { raw = await d.readFile(returnPath, 'utf8') } catch (error) { failure = { reason: 'seat-unmeasured', error: describe(error) } }
-          if (!failure && (typeof raw !== 'string' || raw.trim() === '')) failure = { reason: 'seat-unmeasured', error: { code: null, message: 'the seat returned an empty file' } }
-          if (!failure) {
-            try { parsed = JSON.parse(raw) } catch (error) { parseError = error.message; failure = { reason: 'envelope-refused', error: describe(error) } }
-          }
-          const checked = failure ? { envelope: null, defects: [] } : validateEnvelope(role, parsed, { outwardReview, prior: earlierFindings.filter((finding) => finding?.severity === 'must-fix').map((finding) => finding.id) })
-          if (reviewAssignment && checked.envelope?.status === 'done' && checked.defects.length === 0) {
-            for (const { id } of checked.envelope.details.closed ?? []) {
-              if (!earlierIds.has(id)) checked.defects.push(`closed finding ${id} is not in this assignment's feedback`)
-            }
-          }
-          if (role === 'reviewer' && !outwardReview && checked.envelope?.status === 'done' && checked.defects.length === 0) {
-            for (const { id } of checked.envelope.details.findings) {
-              if (outward?.docsIds.includes(id)) checked.defects.push(`finding ${id} is reserved for outward docs; close it with evidence or omit it`)
-            }
-          }
-          if (typeof checked.envelope?.id === 'string' && checked.envelope.id !== '' && checked.envelope.id !== id) checked.defects.push(`id must be the issued id ${id}`)
-          try {
-            await emit('seat-turn', { ...seatTurnRow({ role, id: asked.id, recording, turnError, parsed, started, ended, turnBefore, turnAfter }), ...(fixingOpenFindings ? { openFindingsFix: true } : {}) })
-          } catch { /* journal measurements must not affect the turn */ }
-          if (!fixedPlan && tier === 'mechanical' && role === 'builder' && checked.envelope?.status === 'done' && checked.envelope.details && !Object.hasOwn(checked.envelope.details, 'subject')) checked.defects.push('details.subject is required on a mechanical lane for the commit and PR')
-          if (role === 'planner' && checked.envelope?.status === 'done' && checked.defects.length === 0 && Object.hasOwn(checked.envelope.details, 'plan_path')) {
-            const { defect } = await planArtifact(checked.envelope.details.plan_path)
-            if (defect) checked.defects.push(defect)
-          }
-          return { failure, parsed, raw, parseError, checked, turnError, turnReason, routed, repoViolation, providerKind, method, turnBefore, turnAfter }
-        }
+        const attempt = (asked) => runSeatAttempt(asked, {
+          role, id, returnPath, tier, outwardReview, reviewAssignment, earlierFindings, earlierIds, outward, fixingOpenFindings, fixedPlan,
+          d, fingerprint, emit, planArtifact, prepareProof: () => proofBase && !preparedBase && startBaseProof(proofBase),
+        })
         const observe = (a, extra) => emit('envelope', { role, id, returnPath, parsed: a.parsed, dropped: a.checked.dropped ?? [], defects: a.checked.defects, error: a.failure?.error ?? null, turnError: a.turnError, ...(uncounted ? { counted: false } : {}), ...(reviewAssignment ? { reviewAssignment } : {}),
           ...extra,
           ...(conflictFollowUp && !a.failure && a.checked.defects.length === 0 && a.checked.envelope?.id === id && a.checked.envelope.status === 'done' ? { conflictFollowUp: true } : {}),
@@ -1009,84 +1167,30 @@ export async function runLoop(spec, deps = {}) {
           if (appendNotes ? (!fixingOpenFindings || checked.envelope.status === 'done') && notes?.trim() : !published) builderNotes = !text(notes) ? undefined
             : appendNotes && builderNotes?.text.trim() ? { text: `${builderNotes.text}\n\n${notes}`, file: 'task/journal.jsonl' } : { text: notes, file: `task/${returnFile}` }
         }
-        if (hold && checked.envelope.status !== 'done') return { held: { reason: checked.envelope.status, envelope: checked.envelope } }
-        // Decision seats may stop with their summary as the operator question.
-        if (['planner', 'reviewer', 'tech-lead'].includes(role) && checked.envelope.status !== 'done') return { halt: await stop('seat-escalated', { role, reason: checked.envelope.status, envelope: checked.envelope, question: checked.envelope.details.question ?? checked.envelope.summary }) }
-        // ADR-055 §12: done lead escalations still retry when questionless.
-        if (role === 'lead') {
-          const questionless = checked.envelope.status === 'done' && checked.envelope.details.decision === 'escalate' && !text(checked.envelope.details.question)
-          if (checked.envelope.status !== 'done' || questionless) {
-            const failure = { role, status: checked.envelope.status, details: checked.envelope.details }
-            if (repeatsFailure(failure)) return { halt: await stop('no-progress', failure) }
-          }
-          if (questionless) {
-            feedback = [questionFeedback, ...given]
-            continue
-          }
-          return { envelope: checked.envelope }
-        }
-        if (checked.envelope.status === 'done') return { envelope: checked.envelope, ...(fixingOpenFindings ? { openFindingsFix: true } : {}) }
+        if (role !== 'lead' && checked.envelope.status === 'done') return { envelope: checked.envelope, ...(fixingOpenFindings ? { openFindingsFix: true } : {}) }
         held = { reason: checked.envelope.status, envelope: checked.envelope }
       }
-      if (hold) return { held }
-      const continuation = role === 'builder' && !singleTurn && await continueBuilder(held.envelope, progressed, given)
-      if (continuation) {
-        feedback = continuation
+      const routed = await routeHeld({
+        role, held, given, progressed, hold, singleTurn, ciRepair, isFinish, fixedPlan, tier, last,
+        readReviewRound: () => reviewRound, stop, continueBuilder, repeatsFailure, questionlessEscalation, consultLead, bounce,
+      })
+      if (routed.halt || routed.held || Object.hasOwn(routed, 'envelope')) return routed
+      if (routed.free) {
+        feedback = routed.feedback
         free = true
         continue
       }
       fixingOpenFindings = false
-      // ADR-055 §12: a finish escalation with a question reaches the operator; mechanical repair returns still route to the lead or restart.
-      if (singleTurn && (ciRepair || !(role === 'builder' && !isFinish && tier === 'mechanical' && held.envelope && ['insufficient', 'escalate'].includes(held.envelope.status)))) {
-        if (held.envelope?.status === 'escalate' && hasQuestion(held.envelope.details?.question)) return { halt: await stop('seat-escalated', { role, reason: 'escalate', envelope: held.envelope, question: held.envelope.details.question }) }
-        return { halt: await stop('round-bound', { role, ...held }) }
+      if (routed.restart) {
+        const revised = await restart('build', 'builder-insufficient', { envelope: held.envelope })
+        if (revised.halt) return revised
+        singleTurn = false; given = []
+        feedback = []
+        seats[role] = { ...seats[role], rounds: Math.max(seats[role].rounds ?? DEFAULT_ROUNDS, rounds[role] + 1) }
+        continue
       }
-      // The lead is never consulted about itself: a spent bound asks the operator about the held issue.
-      if (role === 'lead') {
-        // The question names the blocker in front of the lead now: the held return, else the open feedback; an
-        // earlier return and an earlier lead decision are labelled as earlier, never as this blocker's.
-        const { role, reason, envelope, held: current = null, feedback: open = [] } = given[0]
-        const findings = (Array.isArray(open) ? open : []).filter((item) => item?.id !== 'finish-return').map((item) => item?.summary).filter(text)
-        const blocker = current?.summary || findings.join('; ') || (envelope?.summary ? `last return: ${envelope.summary}` : 'no envelope')
-        const lead = last.lead ?? null
-        const earlier = lead?.details?.decision ? ` Earlier lead decision: ${[lead.details.decision, lead.details.target, lead.summary].filter(Boolean).join(' ')}.` : ''
-        const question = oneLine(`How should ${role} resolve ${reason}: ${blocker}?${earlier}`)
-        return { halt: await stop('lead-escalated', { role, reason, envelope, feedback: open, lead, bound: 'lead', question }) }
-      }
-      if (held.envelope) {
-        const { status, details } = held.envelope
-        const failure = { role, status, details }
-        const retry = await questionlessEscalation(failure, given)
-        if (retry?.halt) return retry
-        if (retry) {
-          feedback = retry.feedback
-          continue
-        }
-        if (repeatsFailure(failure)) return { halt: await stop('no-progress', failure) }
-        // ADR-055 §12, amended 2026-11-03: only mechanical insufficiency restarts directly.
-        if (!fixedPlan && role === 'builder' && status === 'insufficient' && tier === 'mechanical') {
-          const revised = await restart('build', 'builder-insufficient', { envelope: held.envelope })
-          if (revised.halt) return revised
-          singleTurn = false; given = []
-          feedback = []
-          seats[role] = { ...seats[role], rounds: Math.max(seats[role].rounds ?? DEFAULT_ROUNDS, rounds[role] + 1) }
-          continue
-        }
-      }
-      if (reviewRound?.ready?.[role]) {
-        // A spent seat waits for the sibling's initial turn before asking for more work.
-        reviewRound.ready[role].resolve()
-        await Promise.all(Object.values(reviewRound.ready).map((ready) => ready.promise))
-        if (reviewRound.halt) return { halt: refusal(reviewRound.halt.reason) }
-      }
-      const decided = await consultLead(role, held, given, progressed, { requireRoute: given[0]?.id === 'open-findings-incomplete' })
-      if (decided.halt) return decided
-      if (decided.decision === 'accept') return { envelope: held.envelope }
-      const mechanical = !fixedPlan && role === 'builder' && decided.target === 'planner' && tier === 'mechanical'
-      const bounced = await bounce(role, decided, held.envelope ?? last[role] ?? null, given, mechanical)
-      if (bounced.halt) return bounced
-      if (mechanical) { singleTurn = false; given = [] }
-      feedback = bounced.feedback
+      if (routed.resetGiven) { singleTurn = false; given = [] }
+      feedback = routed.feedback
     }
   }
   // Admission and lead consultation belong to the logical turn, not to its assignments.
@@ -1612,14 +1716,6 @@ export async function runLoop(spec, deps = {}) {
       candidate = null
       return uncommit(currentBase)
     }
-    const diffPaths = async (from, to) => {
-      const diff = await callCheck('recheck-scope-diff', d.run, { cwd, command: 'git', args: ['diff', ...REVIEW_DIFF_FLAGS, '--name-only', '-z', from, to, '--'] }, { command: true })
-      const out = diff.stdout
-      if (diff.status !== 'green' || typeof out !== 'string' || (out !== '' && !out.endsWith('\0'))) return null
-      const names = out === '' ? [] : out.slice(0, -1).split('\0')
-      // The command runner decodes UTF-8; a replacement character may hide a different path.
-      return names.some((name) => name === '' || name.includes('\uFFFD')) ? null : new Set(names)
-    }
     const readTreeOid = async () => {
       const tree = await stage('checked-tree', () => callCheck('checked-tree', d.run, { cwd, command: 'git', args: ['write-tree'] }, { command: true }))
       const oid = tree.status === 'green' && typeof tree.stdout === 'string' ? tree.stdout.trim() : ''
@@ -1664,62 +1760,12 @@ export async function runLoop(spec, deps = {}) {
       checkedTree = oid
       return null
     }
-    const laneBody = (planSections, head, ci) => {
-      const open = [...openReviewFindings(), ...openDocs(), ...(tier === 'mechanical' ? [] : displayFindings(considerFindings).map(({ finding }) => finding))]
-      let docIndex = 0
-      const outwardLines = tier === 'mechanical' ? [] : ['', '## Outward review', ...(!outward
-        ? ['Not measured: no outward review was recorded.'] : outward.items === null
-        ? [`Not measured: ${outward.reason}.`]
-        : outward.items.length === 0 ? ['No items.'] : outward.items.map((item) => {
-          const resolved = item.kind === 'docs' && closedDocs.has(outward.docsIds[docIndex++])
-          return `- ${oneLine(item.id)} (${item.kind}${resolved ? ', resolved' : ''}): ${oneLine(item.location)} <> ${oneLine(item.other)}: ${oneLine(item.summary)} Fix: ${oneLine(item.fix)}`
-        }))]
-      const quality = [...reviewQuality.values()].map(({ role, item }) =>
-        `- ${role} (${item.class}): ${oneLine(item.location)}: ${oneLine(item.summary)} Better: ${oneLine(item.better)}${item.class === 'reuse' ? ` Existing: ${oneLine(item.existing)}` : ''}`)
-      const fastGaps = (spec.fastChecks ?? []).flatMap((command) => {
-        const result = fastMeasurements.get(command)?.result
-        if (!result) return [`- Fast check: not run, ${oneLine(command)}`]
-        return result.status === 'unmeasured' ? [`- Fast check: unmeasured (${oneLine(result.reason)}), ${oneLine(command)}`] : []
-      })
-      const issue = /^issue ([1-9]\d*)$/.exec(spec.source)
-      const closing = issue && (spec.closes ?? []).includes(Number(issue[1]))
-      const proved = [...provedTests.entries()].filter(([key]) => !republish || lastProved.has(key)).map(([, row]) => row)
-      const proofTarget = republish ? `commit ${head} against base ${currentBase}.` : recheckSkip ? `rebased commit ${recheckSkip.rebased} (proof repeated against the new base).` : 'the build.'
-      const title = issue && /^\s*(?:>\s*)?issue title:\s*(.+)$/im.exec(spec.brief)?.[1]
-      const ask = !issue ? briefAsk(spec.brief) : ''
-      let purpose = oneLine(planSummary).replace(/^(?:the plan|plan)(?:\s+|$)/i, '')
-      if (!purpose || /plan\.md|^(?:written|drafted)\b/i.test(purpose)) purpose = oneLine(subject).replace(/^[a-z]+(?:\([^)]*\))?!?:\s*/i, '')
-      return [
-        '## Summary', `Purpose: ${purpose ? purpose[0].toUpperCase() + purpose.slice(1) : 'unmeasured.'}`,
-        ...(issue ? [`${closing ? 'Closes issue' : 'Issue'} ${issue[1]}${title ? `: ${oneLine(title)}` : ''}`] : ask ? [`Operator request: ${ask}`] : []),
-        `How: ${oneLine(builderSummary) || oneLine(subject)}`,
-        ...(!issue && !ask ? ['', `Source: ${oneLine(spec.source)}`] : []),
-        ...(isFinish ? ['', `The lane stopped with reason ${oneLine(fin.stop.reason)}. This report covers only this finish run.`, `${finishReviews.length} ${finishReviews.length === 1 ? 'review' : 'reviews'} in this finish run; final verdict: ${oneLine(finishReviews.at(-1)?.verdict) || 'unmeasured'}.`] : []),
-        '', '## Verification',
-        ...fastGaps,
-        ...(republish ? [
-          `- Re-published commit ${head} on base ${currentBase}.`,
-          ...(recheckSkip?.reason === 'clean-disjoint' ? [`- Carried the review from ${recheckSkip.reviewed} on ${recheckSkip.oldBase}: the clean rebase shared no path with the base changes.`]
-            : [`- ${reviewScope ? 'Scoped review' : 'Review'} on ${head}: pass (${tier === 'judge' ? 'reviewer and tech-lead' : 'reviewer'}).`]),
-          ...(spec.fastChecks ?? []).map((command) => `- Fast check on the build for ${head}: green; ${oneLine(command)}.`),
-          ...(ciGate ? [ci ? `- Required PR checks on ${head}: green.` : `- Required PR checks on ${head}: awaiting confirmation.`] : []),
-        ] : recheckSkip?.reason === 'lockfile-only' ? [
-          `${ciGate
-            ? `- The clean rebase from ${recheckSkip.reviewed} on old base ${recheckSkip.oldBase} to ${recheckSkip.rebased} on new base ${recheckSkip.onto} shared only these lock files`
-            : `- The suite ran on pre-rebase commit ${recheckSkip.reviewed} on old base ${recheckSkip.oldBase}. It was not repeated on rebased commit ${recheckSkip.rebased} on new base ${recheckSkip.onto} because the clean rebase shared only these lock files`}: ${recheckSkip.shared.map((path) => JSON.stringify(path)).join(', ')}.`,
-          ...spec.fastChecks.map((command) => `- Fast check on rebased commit ${recheckSkip.rebased}: green; ${oneLine(command)}.`),
-          `- Scoped review on rebased commit ${recheckSkip.rebased}: pass (${tier === 'judge' ? 'reviewer and tech-lead' : 'reviewer'}).`,
-        ] : recheckSkip ? [`- ${ciGate ? 'Reviews' : 'The suite and reviews'} checked pre-rebase commit ${recheckSkip.reviewed} on old base ${recheckSkip.oldBase}. They were not repeated on rebased commit ${recheckSkip.rebased} on new base ${recheckSkip.onto} because the rebase was clean and shared no path.`] : []),
-        ...(proved.length ? [...proved.map(({ file, title, base }) => `- ${oneLine(file)}: ${oneLine(title)} ${base?.reason === 'base-package-absent' ? 'had its package absent on the old source (base-package-absent)' : base?.reason === 'base-test-absent' ? 'had its test file absent on the old source (base-test-absent)' : 'was red on the old source'}, green on ${lastProved.has(`${file}\0${title}`) ? proofTarget : 'an earlier build turn; the last build turn did not name it.'}`), ...(!fixedPlan && tier === 'mechanical' ? ['Review: none, mechanical lane, not reviewed.'] : [])]
-          : !fixedPlan && tier === 'mechanical' ? ['Proof: mechanical lane, not reviewed.']
-            : republish ? ['Proof: no test was named for this build.'] : !isFinish && !testsRequired ? ['Proof: no criterion is machine-checked.'] : ['Proof: unmeasured.']),
-        ...suiteMeasurements(republish ? null : recheckSkip?.reviewed),
-        ...outwardLines,
-        ...(open.length ? ['', '## Open points', ...open.map((f) => `- ${f.outwardId ? 'outward docs' : f.severity}: ${oneLine(f.summary)} (${oneLine(f.location)})`)] : []),
-        ...(quality.length ? ['', '## Quality', ...quality] : []),
-        ...planSections.flatMap((section) => ['', section]),
-      ].join('\n')
-    }
+    const renderBody = (planSections, head, ci) => renderLaneBody({
+      spec, tier, outward, closedDocs, reviewQuality, fastMeasurements, provedTests, lastProved, republish, recheckSkip, reviewScope,
+      currentBase, planSummary, subject, builderSummary, isFinish, stop: fin?.stop, finishReviews, ciGate, fixedPlan, testsRequired,
+      open: [...openReviewFindings(), ...openDocs(), ...(tier === 'mechanical' ? [] : displayFindings(considerFindings).map(({ finding }) => finding))],
+      suiteLines: suiteMeasurements(republish ? null : recheckSkip?.reviewed), planSections, head, ci,
+    })
     for (;;) {
     for (;;) {
     // A published pass already has a commit and first enters at the publishing fetch below.
@@ -2187,21 +2233,15 @@ export async function runLoop(spec, deps = {}) {
       if (namedTests.length) await startBaseProof(rebased.onto, namedTests)
       if (fixedPlan || tier !== 'mechanical') {
         if (!isFinish) {
-          const scope = { reviewed: committed.head, onto: rebased.onto, rebased: rebased.head, ...(republish ? { oldBase: currentBase } : {}) }
-          const oldBase = republish ? scope.oldBase : `${scope.reviewed}^`
-          const paths = []
-          if (Object.values(scope).every((oid) => HEX_OID.test(oid))) for (const [from, to] of [[oldBase, scope.reviewed], [scope.onto, scope.rebased], [oldBase, scope.onto]]) {
-            const measured = await diffPaths(from, to)
-            if (!measured) break
-            paths.push(measured)
-          }
-          const [before, after, baseChanges] = paths
-          candidatePaths = republish ? after ?? await diffPaths(rebased.onto, rebased.head) : null
-          const comparableReview = !republish || (reviewMeasured && conflictTurns === 0 && baseChanges
-            && (await callCheck('recheck-ancestry', d.run, { cwd, command: 'git', args: ['merge-base', '--is-ancestor', oldBase, scope.onto] }, { command: true })).status === 'green')
-          const regenerated = republish && rebased.regenerated
-          recheckScope = baseChanges && comparableReview && !regenerated ? scope : null
-          let reason = baseChanges ? (!comparableReview ? 'no-comparable-review' : regenerated ? 'generated-conflict' : null) : 'scope-unmeasured'
+          const measurement = await measureRecheckScope({
+            committed, rebased, republish, currentBase, reviewMeasured, conflictTurns, conflictsBeforeRebase, rechecks,
+            fastChecks: spec.fastChecks, cwd, run: d.run, callCheck,
+          })
+          const { scope, measured, scoped, disjoint, after } = measurement.recheckScope
+          const { lockOnlyShared } = measurement
+          let { reason } = measurement
+          candidatePaths = measurement.candidatePaths
+          recheckScope = scoped ? scope : null
           if (republish) {
             for (const command of spec.fastChecks ?? []) {
               const result = await fastCheck(command)
@@ -2222,8 +2262,7 @@ export async function runLoop(spec, deps = {}) {
               reason = 'fast-check-write'
             } else fastHead = rebased.head
           }
-          const comparable = recheckScope && conflictTurns === conflictsBeforeRebase && before.size === after.size && before.isSubsetOf(after)
-          if (comparable && before.isDisjointFrom(baseChanges)) {
+          if (recheckScope && disjoint) {
             const failed = await reproveCommit(rebased.head, rebased.onto)
             if (failed?.baseFailure) return stopBaseRed(failed.baseFailure)
             if (failed?.stopAfterRerun) return failed.stopAfterRerun()
@@ -2236,42 +2275,39 @@ export async function runLoop(spec, deps = {}) {
               break
             }
           }
-          if (comparable && rechecks < MAX_RECHECKS && spec.fastChecks?.length) {
-            const shared = [...before.intersection(baseChanges)]
-            if (shared.length && shared.every((path) => LOCK_FILES.includes(path.split('/').at(-1)))) {
-              let green = !await checkRebasedTree(rebased.head)
-              if (green && namedTests.length) {
-                const failed = await reproveCommit(rebased.head, rebased.onto)
-                if (failed?.baseFailure) return stopBaseRed(failed.baseFailure)
-                if (failed?.stopAfterRerun) return failed.stopAfterRerun()
-                if (baseProofUnmeasured(failed?.result.reason) || ['proof-timeout', 'cleanup-unproven'].includes(failed?.result.reason)) return stop(failed.result.reason, journaled(failed.result))
-                green = !failed && !await checkRebasedTree(rebased.head)
+          if (recheckScope && lockOnlyShared) {
+            let green = !await checkRebasedTree(rebased.head)
+            if (green && namedTests.length) {
+              const failed = await reproveCommit(rebased.head, rebased.onto)
+              if (failed?.baseFailure) return stopBaseRed(failed.baseFailure)
+              if (failed?.stopAfterRerun) return failed.stopAfterRerun()
+              if (baseProofUnmeasured(failed?.result.reason) || ['proof-timeout', 'cleanup-unproven'].includes(failed?.result.reason)) return stop(failed.result.reason, journaled(failed.result))
+              green = !failed && !await checkRebasedTree(rebased.head)
+            }
+            for (const command of republish ? [] : spec.fastChecks) {
+              if (!green) break
+              const check = await fastCheck(command)
+              const tree = await checkRebasedTree(rebased.head)
+              if (check.status === 'red') {
+                const baseFailure = await checkBaseFailure(rebased.onto)
+                if (baseFailure) return stopBaseRed(baseFailure)
               }
-              for (const command of republish ? [] : spec.fastChecks) {
-                if (!green) break
-                const check = await fastCheck(command)
-                const tree = await checkRebasedTree(rebased.head)
-                if (check.status === 'red') {
-                  const baseFailure = await checkBaseFailure(rebased.onto)
-                  if (baseFailure) return stopBaseRed(baseFailure)
-                }
-                if (tree?.changed) {
-                  recheckScope = null
-                  reason = 'fast-check-write'
-                  // Require fresh passes even if the staged tree matches an earlier review.
-                  dropReviews()
-                }
-                green = check.status === 'green' && !tree
+              if (tree?.changed) {
+                recheckScope = null
+                reason = 'fast-check-write'
+                // Require fresh passes even if the staged tree matches an earlier review.
+                dropReviews()
               }
-              if (green) {
-                recheckSkip = { ...scope, oldBase: currentBase, reason: 'lockfile-only', shared }
-                changedPaths = [...after]
-                stagePaths = []
-              }
+              green = check.status === 'green' && !tree
+            }
+            if (green) {
+              recheckSkip = { ...scope, oldBase: currentBase, reason: 'lockfile-only', shared: lockOnlyShared }
+              changedPaths = [...after]
+              stagePaths = []
             }
           }
           if (recheckSkip) await emit('recheck-scope', { scope: 'measured', review: 'scoped', ...(!republish || ciGate ? { suite: 'skipped' } : {}), ...recheckSkip })
-          else await emit('recheck-scope', { scope: baseChanges ? 'measured' : 'unmeasured', review: recheckScope ? 'scoped' : 'full', reason, ...scope })
+          else await emit('recheck-scope', { scope: measured ? 'measured' : 'unmeasured', review: recheckScope ? 'scoped' : 'full', reason, ...scope })
         }
         if (rechecks >= MAX_RECHECKS) return stop('recheck-bound', { rechecks, head: rebased.head, onto: rebased.onto, committed: committed.head })
         if (republish && candidatePaths) {
@@ -2342,7 +2378,7 @@ export async function runLoop(spec, deps = {}) {
     if (isFinish) {
       // The fused report the deciding session reads instead of the journal; a run that cannot write it is not ready.
       const reviewRounds = (fin.priorReviewRounds ?? 0) + rounds.reviewer
-      const body = laneBody(planSections)
+      const body = renderBody(planSections)
       const report = { schema: 'finish-report/1', lane: spec.id, stop: { reason: fin.stop.reason, observation: fin.stop.observation ?? null }, subject, body, head: rebased.head, reviewRounds, reviews: finishReviews, measurements: checkMeasurements() }
       await d.writeFile(join(spec.taskDir, 'finish-report.json'), `${JSON.stringify(report, null, 2)}\n`)
       await emit('finish-ready', { status: 'ready-for-operator', head: rebased.head, subject, body, reviewRounds, ...(Object.hasOwn(spec, 'onboarded') ? { proofChecked: namedTests.length > 0 } : {}), ...(builderNotes ? { builderNotes } : {}) })
@@ -2351,7 +2387,7 @@ export async function runLoop(spec, deps = {}) {
 
     const branch = spec.branch
     const updateBody = (head, ci) => stage('publish', () => callCheck('pr-body', (input) => updateRepublishedBody(input, { run: d.run }), {
-      cwd, pr: published.pr, body: laneBody(planSections, head, ci), closes: spec.closes ?? [], builderNotes,
+      cwd, pr: published.pr, body: renderBody(planSections, head, ci), closes: spec.closes ?? [], builderNotes,
     }))
     const publicationEvidence = () => republish ? { head: pushed.head, onto: currentBase,
       ...(handFinished ? { handFinished: true } : { buildId, reviewed: reviewMeasured === true }),
@@ -2373,7 +2409,7 @@ export async function runLoop(spec, deps = {}) {
       }))
     } else {
       pushed = published = await stage('publish', () => callCheck('publish', d.openPullRequest, {
-        cwd, branch, base: spec.base, title: subject, body: laneBody(planSections), closes: spec.closes ?? [], ...(builderNotes ? { builderNotes } : {}),
+        cwd, branch, base: spec.base, title: subject, body: renderBody(planSections), closes: spec.closes ?? [], ...(builderNotes ? { builderNotes } : {}),
         ...(ciGate ? { suiteGate: 'ci', head: rebased.head } : {}),
       }))
     }
@@ -2388,88 +2424,13 @@ export async function runLoop(spec, deps = {}) {
     const { pr } = published
     const { head, parent, ciGraceMs } = pushed
     const actions = ciActions({ cwd, pr }, { run: d.run })
-    const diagnose = async () => {
-      const reruns = []
-      let environmentSignature
-      for (;;) {
-        let previous
-        const onProgress = async ({ head, checks }) => {
-          const snapshot = JSON.stringify(checks.map(({ name, workflow, bucket, run, job, startedAt, completedAt }) => JSON.stringify([name, workflow, bucket, run, job, startedAt, completedAt])).sort())
-          if (snapshot === previous) return
-          previous = snapshot
-          await emit('ci-progress', { head, checks })
-        }
-        const ci = await callCheck('ci', (input) => waitForRequiredChecks(input, { run: d.run, now: deps.now, sleep: d.sleep, onProgress }), {
-          cwd, pr, head, parent, ciGraceMs, timeoutMs: spec.ciTimeoutMs, reruns,
-        }, { row: { action: 'wait', ...(environmentSignature === undefined ? {} : { environmentSignature }) } })
-        if (ci.reason !== 'ci-red') return ci
-        const failed = ci.checks.filter(({ bucket }) => bucket === 'fail')
-        const failures = []
-        for (const check of failed) {
-          const promoted = check.originalBucket === 'cancel'
-          const log = check.run ? await actions.log(check.run, [promoted ? '--log' : '--log-failed', '--job', check.job], promoted ? check.failedStep : undefined) : null
-          failures.push({ ...check, available: log !== null, signature: signatureIn(log), ...suiteFailures([{ stdout: log }], Infinity) })
-        }
-        const repeated = failures.find(({ signature }) => signature !== undefined)?.signature
-        if (repeated !== undefined) {
-          if (reruns.length) return { ...ci, reason: 'red-after-environment-rerun', environmentSignature: repeated }
-          environmentSignature = repeated
-          const runs = new Map(failures.flatMap(({ run, signature }) => signature === undefined ? [] : [[run, signature]]))
-          for (const [run, signature] of runs) {
-            const jobs = failed.filter((check) => check.run === run)
-            const dispatch = await callCheck('ci', async () => {
-              const latest = await actions.run(run)
-              if (latest?.status !== 'completed' || !Number.isSafeInteger(latest.attempt) || latest.attempt <= 0
-                || !Array.isArray(latest.jobs) || !jobs.every(({ job }) => latest.jobs.some(({ databaseId }) => String(databaseId) === job))) {
-                return { status: 'unmeasured', reason: 'ci-unmeasured', detail: 'failed jobs are not confirmed on the latest run attempt' }
-              }
-              if (!await actions.current(head)) return { status: 'unmeasured', reason: 'ci-unmeasured', detail: 'PR head or target could not be reconfirmed' }
-              const result = await actions.rerun(run)
-              if (result.status !== 'green') return { status: 'unmeasured', reason: 'ci-unmeasured', detail: result.reason }
-              reruns.push({ run, attempt: latest.attempt, failed: jobs })
-              return { status: 'green', reason: null, previousAttempt: latest.attempt }
-            }, null, { row: { action: 'rerun', head, run, environmentSignature: signature } })
-            if (dispatch.status !== 'green') return { ...ci, ...dispatch }
-          }
-          continue
-        }
-        if (ciRepairs >= MAX_CI_REPAIRS) return ci
-        let baseRed = null
-        for (const { name, link, run, tests, available } of failures) {
-          const comparison = await callCheck('ci', async () => {
-            const unknown = { status: 'unmeasured', reason: 'ci-unmeasured', comparison: 'unmeasured' }
-            const workflow = run ? (await actions.run(run))?.workflowDatabaseId : null
-            const base = await actions.base(workflow, spec.base)
-            if (!base) return unknown
-            const links = { baseLink: base.link }
-            let matches = false
-            if (base.failed) {
-              if (!available) return { ...unknown, ...links }
-              if (tests.length) {
-                const log = await base.log()
-                if (log === null) return { ...unknown, ...links }
-                const baseNames = new Set(suiteFailures([{ stdout: log }], Infinity).tests)
-                matches = tests.every((test) => baseNames.has(test))
-              } else {
-                const jobs = await base.failedJobs()
-                if (jobs === null) return { ...unknown, ...links }
-                matches = jobs.includes(name)
-              }
-            }
-            return matches ? { status: 'unmeasured', reason: 'ci-base-red', comparison: 'same', ...links } : { status: 'green', reason: null, comparison: 'different', ...links }
-          }, null, { row: { action: 'base-comparison', head, name, link } })
-          if (comparison.reason === 'ci-base-red') baseRed ??= { ...ci, ...comparison, name, link }
-        }
-        if (baseRed) return baseRed
-        if (handFinished) return ci
-        if (!await actions.current(head)) return { ...ci, status: 'unmeasured', reason: 'ci-unmeasured', detail: 'PR head or target could not be reconfirmed' }
-        return { repair: failures.map(({ name, link, tests, files, tail, available }) => ({
-          name, link, failingTests: tests.slice(0, SUITE_LIST_MAX), failingFiles: files.slice(0, SUITE_LIST_MAX),
-          ...(available ? { outputTail: tail } : { diagnostic: 'Failed log unavailable.' }),
-        })) }
-      }
-    }
-    const ci = await stage('ci', diagnose)
+    const ci = await stage('ci', () => diagnoseCi({
+      actions, callCheck, signatureIn, suiteFailures, listMax: SUITE_LIST_MAX, head, base: spec.base, ciRepairs, handFinished,
+      onProgress: (progress) => emit('ci-progress', progress),
+      wait: ({ reruns, onProgress, environmentSignature }) => callCheck('ci', (input) => waitForRequiredChecks(input, { run: d.run, now: deps.now, sleep: d.sleep, onProgress }), {
+        cwd, pr, head, parent, ciGraceMs, timeoutMs: spec.ciTimeoutMs, reruns,
+      }, { row: { action: 'wait', ...(environmentSignature === undefined ? {} : { environmentSignature }) } }),
+    }))
     if (!ci.repair) {
       if (ci.status !== 'green') return stop(ci.reason, ci)
       if (republish && !handFinished) {

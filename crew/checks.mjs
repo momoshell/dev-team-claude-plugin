@@ -983,6 +983,86 @@ export function ciActions({ cwd, pr }, deps) {
   }
 }
 
+export async function diagnoseCi({ actions, wait, callCheck, onProgress, signatureIn, suiteFailures, listMax, head, base, ciRepairs, handFinished }) {
+  const reruns = []
+  let environmentSignature
+  for (;;) {
+    let previous
+    const progress = async ({ head, checks }) => {
+      const snapshot = JSON.stringify(checks.map(({ name, workflow, bucket, run, job, startedAt, completedAt }) => JSON.stringify([name, workflow, bucket, run, job, startedAt, completedAt])).sort())
+      if (snapshot === previous) return
+      previous = snapshot
+      await onProgress({ head, checks })
+    }
+    const ci = await wait({ reruns, onProgress: progress, environmentSignature })
+    if (ci.reason !== 'ci-red') return ci
+    const failed = ci.checks.filter(({ bucket }) => bucket === 'fail')
+    const failures = []
+    for (const check of failed) {
+      const promoted = check.originalBucket === 'cancel'
+      const log = check.run ? await actions.log(check.run, [promoted ? '--log' : '--log-failed', '--job', check.job], promoted ? check.failedStep : undefined) : null
+      failures.push({ ...check, available: log !== null, signature: signatureIn(log), ...suiteFailures([{ stdout: log }], Infinity) })
+    }
+    const repeated = failures.find(({ signature }) => signature !== undefined)?.signature
+    if (repeated !== undefined) {
+      if (reruns.length) return { ...ci, reason: 'red-after-environment-rerun', environmentSignature: repeated }
+      environmentSignature = repeated
+      const runs = new Map(failures.flatMap(({ run, signature }) => signature === undefined ? [] : [[run, signature]]))
+      for (const [run, signature] of runs) {
+        const jobs = failed.filter((check) => check.run === run)
+        const dispatch = await callCheck('ci', async () => {
+          const latest = await actions.run(run)
+          if (latest?.status !== 'completed' || !Number.isSafeInteger(latest.attempt) || latest.attempt <= 0
+            || !Array.isArray(latest.jobs) || !jobs.every(({ job }) => latest.jobs.some(({ databaseId }) => String(databaseId) === job))) {
+            return { status: 'unmeasured', reason: 'ci-unmeasured', detail: 'failed jobs are not confirmed on the latest run attempt' }
+          }
+          if (!await actions.current(head)) return { status: 'unmeasured', reason: 'ci-unmeasured', detail: 'PR head or target could not be reconfirmed' }
+          const result = await actions.rerun(run)
+          if (result.status !== 'green') return { status: 'unmeasured', reason: 'ci-unmeasured', detail: result.reason }
+          reruns.push({ run, attempt: latest.attempt, failed: jobs })
+          return { status: 'green', reason: null, previousAttempt: latest.attempt }
+        }, null, { row: { action: 'rerun', head, run, environmentSignature: signature } })
+        if (dispatch.status !== 'green') return { ...ci, ...dispatch }
+      }
+      continue
+    }
+    if (ciRepairs >= MAX_CI_REPAIRS) return ci
+    let baseRed = null
+    for (const { name, link, run, tests, available } of failures) {
+      const comparison = await callCheck('ci', async () => {
+        const unknown = { status: 'unmeasured', reason: 'ci-unmeasured', comparison: 'unmeasured' }
+        const workflow = run ? (await actions.run(run))?.workflowDatabaseId : null
+        const baseRun = await actions.base(workflow, base)
+        if (!baseRun) return unknown
+        const links = { baseLink: baseRun.link }
+        let matches = false
+        if (baseRun.failed) {
+          if (!available) return { ...unknown, ...links }
+          if (tests.length) {
+            const log = await baseRun.log()
+            if (log === null) return { ...unknown, ...links }
+            const baseNames = new Set(suiteFailures([{ stdout: log }], Infinity).tests)
+            matches = tests.every((test) => baseNames.has(test))
+          } else {
+            const jobs = await baseRun.failedJobs()
+            if (jobs === null) return { ...unknown, ...links }
+            matches = jobs.includes(name)
+          }
+        }
+        return matches ? { status: 'unmeasured', reason: 'ci-base-red', comparison: 'same', ...links } : { status: 'green', reason: null, comparison: 'different', ...links }
+      }, null, { row: { action: 'base-comparison', head, name, link } })
+      if (comparison.reason === 'ci-base-red') baseRed ??= { ...ci, ...comparison, name, link }
+    }
+    if (baseRed) return baseRed
+    if (handFinished) return ci
+    if (!await actions.current(head)) return { ...ci, status: 'unmeasured', reason: 'ci-unmeasured', detail: 'PR head or target could not be reconfirmed' }
+    return { repair: failures.map(({ name, link, tests, files, tail, available }) => ({
+      name, link, failingTests: tests.slice(0, listMax), failingFiles: files.slice(0, listMax),
+      ...(available ? { outputTail: tail } : { diagnostic: 'Failed log unavailable.' }),
+    })) }
+  }
+}
+
 export async function waitForRequiredChecks({ cwd, pr, head, parent, ciGraceMs, timeoutMs = CI_TIMEOUT_DEFAULT_MS, reruns = [] }, deps = {}) {
   const repo = ciRepo(pr)
   if (typeof cwd !== 'string' || cwd === '' || !repo || !validOid(head)

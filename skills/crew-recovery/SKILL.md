@@ -31,8 +31,13 @@ Read first, decide second, remove last.
   If it cannot display facts from an observation, it points to the line in the
   journal. Like `crew lanes`, it shows `run-died` for a live lane whose run is
   proven dead, even without a stopped verdict. `crew show <lane> <role>` prints
-  that seat's session as text; `--json` prints the recorded JSONL untouched
-  (`crew/show.mjs`). Read-only.
+  that seat's recordings as text. In the listing and before each rendered
+  recording, `Seat tokens` and `Scout tokens` report usage separately. Scout
+  counts cover attributable, measured spend only. The lines mark unmeasured
+  tokens, incomplete attribution or an incomplete journal as applicable, and
+  show `cost unmeasured` for pi. Older recordings with no usage evidence may
+  omit these lines. `--json` prints the recorded JSONL untouched (`crew/show.mjs`).
+  Read-only.
 - The lane journal is `~/.crew/dt-<lane>/<lane>/task/journal.jsonl`: one JSON row per
   event. The last rows say why the lane stopped. Never edit it by hand.
 - For a red or unmeasured suite or proof, find its `check` row (`check: 'suite'`
@@ -67,7 +72,7 @@ wanted SHA). Inspect the detached checkout and copy the files you want into the
 lane worktree. A return uses the worktree, not the checkpoint. Closeout deletes
 the ref. Before forcing removal of a dirty worktree, discard saves its tracked
 and nonignored untracked files again after reaping worktree processes. It reuses
-the checkpoint if the contents match, prints any new SHA and records the final
+the checkpoint if the contents match, prints the saved SHA and records the final
 SHA before removal. `crew show <lane>` displays that SHA after archival. Run
 `git branch <name> <commit>` in the owning repository before Git collects the
 commit. The archive does not keep it alive. The checkpoint does not save ignored files, index-only changes
@@ -84,13 +89,13 @@ stops grouped by base run link.
 
 A `base-red` stop from a running lane means its fast-check or proof failed and
 the same `fastChecks` also failed on the bare rebase target, so no seat turn was
-spent. Wait for the base to be fixed, then run `crew finish <lane> --return <file>`.
+spent. Wait for the base to be fixed, then use the finish procedure below if
+the lane can resume.
 
 A `recheck-bound` stop means repeated base moves during publishing exhausted
-the recheck allowance. The lane's work is usually fine. Wait until sibling
-merges settle, then run `crew finish <lane> --return <file>` with a note in the
-file saying only the rebase is needed. The note guides the builder; the finish
-pass still runs its checks.
+the recheck allowance. For a finishable unpublished lane, wait until sibling
+merges settle, then run `crew finish <lane> --return <file>` with a note saying
+only the rebase is needed. The finish pass still runs its checks.
 
 A `ci` stage follows the recorded PR on a loop-published `suiteGate: ci` lane.
 While it waits or repairs, `crew lanes` shows the lane running with the PR URL.
@@ -106,8 +111,14 @@ checking each repair before pushing a new commit. A third repairable red stops
 Inspect the PR for the head, the last check state, missing checks or a merge
 conflict. After a terminal CI stop, `crew finish <lane>` reports the stop reason
 and PR URL. The PR stays open. `--return` and `--abandon` refuse with
-`finish-published`, and `--rebase` requires a done lane. Fix the branch by hand;
-close out after merge or use `--discard` after the PR is closed.
+`finish-published`, and `--rebase` requires a done lane. Fix the open PR by
+hand, including after a published `raise-needs-plan` stop. Do not start a second
+lane. Inspect `git status` and compare local HEAD with the live PR head: the
+repair may be uncommitted or committed but not pushed. Push wanted repairs while
+the PR is open, or save them elsewhere and reconcile the branch and clean
+worktree to the PR head before closeout. After merge, closeout can fast-forward
+a clean branch that is behind; it refuses a dirty, ahead or divergent branch.
+Use `--discard` if the PR closes without merging.
 
 A `proof-timeout` stop means every unproven named test timed out on the old
 source or the build after one automatic retry. The retry doubles the first
@@ -163,6 +174,48 @@ provider connection lost during sleep. Limits and defaults are unchanged;
 a genuine awake timeout or failed connection still needs the finish procedure
 below, not a journal edit or an assumed automatic restart.
 
+### Other stops
+
+Use the last stopped verdict's stage, reason and observation, then the matching
+session or check row. `LOOP_REASONS` in `crew/loop.mjs` and `CHECK_REASONS` in
+`crew/checks.mjs` are the reason lists. Not every check reason stops a lane:
+a `cancelled` suite can be part of an ordinary review fix. See the sections
+above for base, CI, timeout and report failures, and below for overlap and
+protected paths.
+
+- `unsupported-shape`, `invalid-input`, `invalid-project-config`,
+  `unsupported-platform`: read the lane spec and check observation. Correct the
+  brief, project setup or host before retrying. A bad start spec needs a restart.
+- `authentication_failed`, `envelope-refused`, `lead-unavailable`, `lead-refused`:
+  read the seat roster, sessions and journal `seat-turn` and `envelope` rows.
+  Fix provider access, an invalid return or a missing lead as indicated. Do not
+  edit recorded returns or the journal to make the stop look valid.
+- `round-bound`, `no-progress`, `seat-escalated`, `lead-escalated`: read the held
+  return, findings or question in the stop observation. Address the repeated
+  blocker or answer the question in return guidance if the lane can resume.
+- `paths-unmeasured`, `head-moved`, `dirty-worktree`, `nothing-to-commit`,
+  `commit-failed`, `rebase-conflict`, `rebase-failed`: compare Git status, HEAD
+  and the diff with the recorded paths and commits. Keep wanted work before
+  fixing checkout state. Check whether the base already contains the change
+  before trying to finish a `nothing-to-commit` stop.
+- `exit-nonzero`, `signal`, `spawn-error`, `timeout`, `output-limit`,
+  `runner-threw`, `setup-failed`, `suite-lock-timeout`, `suite-lock-unavailable`,
+  `proof-unproven`, `cleanup-unproven`: read the check result and available
+  output, including lock holders or a kept worktree. Fix the failing command,
+  test or environment. Verify cleanup before retrying; do not clear a lock
+  merely because it is old. For `red-after-sleep-rerun` or
+  `red-after-environment-rerun`, inspect both attempts.
+- `invalid-remote-data`, `push-unmeasured`, `pr-unmeasured`: read the publish
+  check, then verify the remote branch and live PR before retrying. A failed
+  measurement does not prove nothing was pushed or opened. If a PR is already
+  recorded, follow the hand recovery above.
+
+Use `--return` after fixing the cause only for an eligible planning stop or a
+finishable unpublished build whose plan still fits. A baseline-only stop or
+post-build stop that needs a new plan must restart from the brief after safe
+cleanup; abandon before discard when a finish record requires it. Read any
+refusal before changing the checkout.
+
 ## Finish it
 
 `crew finish <lane>` reports the current stop, readiness or publication. If
@@ -205,26 +258,36 @@ keeps the plan and recorded roster; it cannot return work to the planner.
 If a post-build stop's lead names a plan gap or asks to reopen planning, run
 `crew closeout <lane> --discard` and start again from the brief. If a returned
 finish pass stopped, run `crew finish <lane> --abandon` before discarding.
-On an escalation, answer the operator question in the file. State the answer for
-the whole class of defects it covers, not just the reported instance. The pass
-re-enters the lane in its own worktree and rebases onto the current base,
-then runs builder triage, refreshes the base, proves the builder's named
+On an escalation, answer the operator question in the file for the whole class
+of defects it covers. A `lane-overlap` stop takes a structured answer instead:
+see `lane-overlap` in the [crew README's model](../../crew/README.md#the-model).
+Put `chain` on the first line to leave the lane stopped without using a slot.
+After the holders merge, send a new return with ordinary guidance. To accept
+the overlap, put `merge-order:` followed by every ID from the question,
+including this lane, exactly once on the first line. This needs a slot; put
+any further guidance on later lines.
+
+A post-build finish pass re-enters the lane in its own worktree and rebases onto
+the current base, then runs builder triage, refreshes the base, proves the named
 tests, reviews, runs the suite in `lane` mode, commits and rebases. A `ci` finish
 pass skips the suite and stops at `finish-ready`. Each new finish pass gets one
-pre-check refresh, on its first check round. Later proof retries, review fixes and suite
-repairs neither fetch nor move the base before checks. If the base moves on that first
-round, the loop temporarily snapshots the measured lane paths, rebases through the
-ignored/generated-file rules and soft-resets onto the fresh base, leaving the build
-uncommitted. Proof measures old source there. That move requires a full, counted review,
+pre-check refresh, on its first check round. Later proof retries, review fixes and
+suite repairs start checks on the held base. After fast checks and any green
+proof, a conflict prediction can still move the base before review. If the base
+moves on the first pre-check refresh, the loop snapshots the measured lane
+paths, rebases through the ignored/generated-file rules and soft-resets onto
+the fresh base, leaving the build uncommitted. Proof measures old source there. That move requires a full, counted review,
 with earlier findings retained; the journal records the move and full scope.
-It spends no publishing recheck and grants no rounds. Initial finish, pre-check and
-publishing rebases share up to three builder conflict turns per run. After the first
-turn, the attempted base must differ from the previous turn's base. A conflict that
-gets no turn or remains unresolved stops `rebase-conflict`. A builder that completes the
-rebase and then escalates keeps the rebased head and stops `seat-escalated`. Failed moves restore
-uncommitted work only when cleanup is proven. A mechanical lane is finished on its brief; one
-whose diff reaches a protected path stops `raise-needs-plan`, and you restart it
-from its brief as a build lane.
+It spends no publishing recheck and grants no rounds. Initial finish, pre-check,
+prediction and publishing rebases share up to three builder conflict turns per run.
+After the first turn, the attempted base must differ from the previous turn's base.
+A conflict that gets no turn or remains unresolved stops `rebase-conflict`. A
+builder that completes the rebase and escalates with a question keeps the rebased
+head and stops `seat-escalated`. Failed moves restore uncommitted work only when
+cleanup is proven. An unpublished planless mechanical finish that reaches a
+protected path stops `raise-needs-plan`; abandon and discard it, then restart from
+the brief as a build lane. If a PR is already recorded, use the hand recovery
+above instead.
 Only the checked tree is committed. On a finish pass, a moved publishing head
 still repeats proof, review and (in `lane` mode) the suite on the new base and publishes nothing
 (`crew/finish.mjs`). A planning resume follows the normal tier loop instead:
@@ -269,8 +332,10 @@ When that run is ready, decide once:
 
 Both `--return` and `--rebase` use the owning project's `maxActiveLanes` if set,
 without counting the target lane. Return checks the lane state first. Recording
-Chain needs no admission. On `max-active-lanes`, retry when a slot frees; on
-`lane-admission-busy`, retry after the other admission finishes.
+Chain needs no admission. A return refused with `max-active-lanes` writes
+nothing: no dead-run record or decision claim. Retry when a lane reaches `ci`,
+stops or finishes and a slot frees. On `lane-admission-busy`, retry after the other
+admission finishes.
 
 Read the refusal; it names the cause (`FINISH_REASONS` in `crew/finish.mjs`).
 For a blocked decision claim, it names the file. Crew retries the claim only
@@ -285,18 +350,20 @@ new stop.
 For a stopped lane with no PR or a PR GitHub reports CLOSED, use
 `crew closeout <lane> --discard`. It also archives a lane ended with
 `crew finish <lane> --abandon` or accepted before its PR closed. A lane without
-a journal can be discarded if its run is not live. It removes the worktree and
-local branch and archives the lane; it leaves the remote branch and visualizer
-unchanged. It refuses an OPEN or MERGED PR (use plain closeout after merge or
-discard after close), other finish records, a run not proven stopped, or a tip
-on neither a remote-tracking ref nor the base. For an unpublished finish-ready
-lane, run `crew finish <lane> --abandon` before discarding. Discard can force
-removal of a dirty stopped lane only after saving and recording its final
-checkpoint. Plain closeout refuses dirt and never forces removal. Both forms
-refuse live or uncertain ownership. Inspect the lane first:
-discard removes its worktree. On retry of an ordinary discard, if the worktree
-is already absent, closeout skips removal and does not check the branch. The
-summary reports the checkpoint ref as deleted with its SHA, none, or not checked.
+a journal can be discarded if its run is not live. Discard removes the worktree,
+local branch and checkpoint ref where available, and archives the lane. It leaves
+the remote branch and visualizer unchanged. It refuses an OPEN or MERGED PR (use
+plain closeout after merge or discard after close), other finish records, a run
+not proven stopped, or a tip on neither a remote-tracking ref nor the base. For an
+unpublished finish-ready lane, run `crew finish <lane> --abandon` before discarding.
+Only a partial start or a stopped, abandoned or proven-dead lane qualifies for
+dirty discard, which saves, prints and records the final checkpoint before
+forcing removal. Acceptance or a published done verdict alone does not qualify.
+Plain closeout refuses dirt and never forces removal. Both forms refuse live or
+uncertain ownership and populated submodules. Inspect the worktree before
+discarding. On an ordinary discard retry with no worktree left, closeout skips
+removal and does not check the branch. The summary reports the checkpoint ref
+as deleted with its SHA, none, or not checked.
 
 If `crew start` left a worktree, branch and journal but no spec, use
 `crew closeout <lane> --discard` from any directory after start has ended.
@@ -327,8 +394,8 @@ are not checked.
   `record-pr` accepts a quiet stopped or `ready-for-operator` lane with no
   recorded PR. It refuses a stopped lane while a return holds its stop claim. It does not check that the PR holds the build (`crew/record-pr.mjs`).
 - After the PR merges: `crew closeout <lane>` removes the worktree (never
-  forced), deletes the lane branch and moves the lane directory to
-  `~/.crew-journal-archive/` (`crew/closeout.mjs`). It refuses unless the
+  forced), deletes the lane branch and checkpoint ref where available, and moves
+  the lane directory to `~/.crew-journal-archive/` (`crew/closeout.mjs`). It refuses unless the
   recorded PR is merged. With the worktree present, it checks its origin and
   fast-forwards a clean lane to the exact merged PR head if the tip is behind.
   If it cannot fast-forward safely, it leaves the lane in place. With the worktree absent, it

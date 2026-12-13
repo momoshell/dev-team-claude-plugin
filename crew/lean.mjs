@@ -137,6 +137,33 @@ function promptFor({ request, spec, source, charters, body, section }) {
   const boundary = spec.verificationBoundary
   const baseGaps = spec.baseGaps
   const republish = spec.finish?.republish
+
+  function reviewSections(request, reviewAssignment) {
+    return {
+      early: [
+        ...(!outwardReview && (role === 'reviewer' && (spec.shape !== 'finish' || spec.finish?.planning || republish) || role === 'tech-lead' && republish) && !request.deltaReview && !request.reserveReview && !request.recheckReview ? ['', '## Full review', reviewAssignment ? 'No earlier reviewed tree is given: any defect in your assignment may be a must-fix. Still carry or close each earlier must-fix in Feedback.' : 'No earlier reviewed tree is given: review the whole diff. The round-2 must-fix limit does not apply; any defect in the diff may be a must-fix. Still carry or close each earlier must-fix.'] : []),
+        ...(request.recheckReview ? ['', '## Recheck review', `Compare git diff ${request.recheckReview.oldBase ?? `${request.recheckReview.reviewed}^`} ${request.recheckReview.reviewed} with git diff ${request.recheckReview.onto} ${request.recheckReview.rebased} to inspect lane code the rebase or the conflict turn altered. Use git diff ${request.recheckReview.oldBase ?? `${request.recheckReview.reviewed}^`} ${request.recheckReview.onto} to inspect the base's new commits. A must-fix is an earlier finding still unresolved, a defect in lane code the rebase or the conflict turn altered, or a defect where the base's new commits meet the lane's change. A new problem elsewhere in the already-reviewed diff is a should-fix. Report quality only in lane code altered by the rebase or conflict turn, or where the base changes meet the lane diff.`] : []),
+        ...(request.deltaReview ? ['', '## Delta review', `A must-fix must be an earlier finding still unresolved or a defect in code changed since tree ${request.deltaReview.baseTree}. Use git diff ${request.deltaReview.baseTree} to inspect the delta. Raise a new problem elsewhere as a should-fix. Report quality only in code changed since that tree.`] : []),
+      ],
+      reserve: request.reserveReview ? ['', '## Reserve re-review', `Review only the fix since tree ${request.reserveReview.baseTree} against the prior findings below, including regressions introduced by that fix. Use git diff ${request.reserveReview.baseTree} to inspect the fix. Do not raise unrelated defects in the earlier diff. Report quality only in the fix since that tree. This is the final review: pass or stop.`] : [],
+      assignment: reviewAssignment ? [
+        `## Review assignment: ${reviewAssignment.id}`,
+        `Whole diff for context: ${reviewDiff} ${reviewAssignment.wholeBase} ${reviewAssignment.tree} --`,
+        `Assignment range: ${reviewDiff} ${reviewAssignment.base} ${reviewAssignment.tree} --`,
+        ...(reviewAssignment.parts ? [
+          `Parts: ${JSON.stringify(reviewAssignment.parts)}`,
+          'Review only behaviour that crosses parts: callers and callees, or producers and consumers of types, schemas and wire shapes. Do not report defects local to a part.',
+        ] : [
+          `Assigned paths: ${JSON.stringify(reviewAssignment.paths)}`,
+          'Read each assigned path in full (read deleted paths on the base) and report on those paths only. Other paths and the whole diff are context.',
+        ]),
+        'Scope requirements, failure modes, test-diff checks and coverage to this assignment. Report quality only on assigned paths, or across parts on the seam. Report the paths you inspected, not coverage of the whole diff. The review limits above still apply.',
+        'The prior findings in Feedback belong only to this assignment. Apply the carry and closure rules above under the original IDs, even if paths moved or are outside this range. List at most five findings for this assignment.',
+        '',
+      ] : [],
+    }
+  }
+
   const republishStages = 'This pass rebases and updates the existing PR. ' + (republish?.handFinished === true
     ? 'The loop runs fast checks without proof or review and leaves the PR body alone. '
     : 'The loop runs proof, review and fast checks. ') + (ciGate
@@ -145,6 +172,7 @@ function promptFor({ request, spec, source, charters, body, section }) {
   const ciStages = spec.shape === 'finish' && !spec.finish?.planning
     ? 'The loop proves the named tests but does not run the suite (`suiteGate: ci`). CI runs it after the operator publishes the PR. Do not run these stages yourself.'
     : 'The loop proves the named tests, commits, rebases and opens the PR without running the suite (`suiteGate: ci`). CI runs the suite after the PR opens. The loop waits for the required checks and may ask the builder to repair a CI failure. Leave repairs uncommitted: the loop checks them and pushes a new commit without rebasing or editing the PR. Do not run these stages yourself.'
+  const review = reviewSections(request, reviewAssignment)
   const lines = [
     body,
     '',
@@ -161,32 +189,16 @@ function promptFor({ request, spec, source, charters, body, section }) {
     ...(plans ? ['', '## Project base gaps', `Policy: ${baseGaps?.policy ?? 'build'}`, ...(baseGaps?.note === undefined ? [] : [`Project note: ${JSON.stringify(baseGaps.note)}`])] : []),
     ...(role === 'builder' && Array.isArray(spec.builderChecks) && spec.builderChecks.length ? ['', '## Project checks', "Before returning, run each line below in the checkout, as written. They are this project's own fast checks and an exception to the rule against running whole packages. Report each line's command and result in `notes`. The loop does not run them or read their result; " + (ciGate ? "the PR's required CI checks stay the gate." : 'the suite stays the gate.'), ...spec.builderChecks.map((check) => `- ${check}`)] : []),
     ...(reviewBase ? ['', `Review the lane range with ${reviewDiff} ${reviewBase} -- (plain git diff omits committed changes).`] : []),
-    ...(!outwardReview && (role === 'reviewer' && (spec.shape !== 'finish' || spec.finish?.planning || republish) || role === 'tech-lead' && republish) && !request.deltaReview && !request.reserveReview && !request.recheckReview ? ['', '## Full review', reviewAssignment ? 'No earlier reviewed tree is given: any defect in your assignment may be a must-fix. Still carry or close each earlier must-fix in Feedback.' : 'No earlier reviewed tree is given: review the whole diff. The round-2 must-fix limit does not apply; any defect in the diff may be a must-fix. Still carry or close each earlier must-fix.'] : []),
-    ...(request.recheckReview ? ['', '## Recheck review', `Compare git diff ${request.recheckReview.oldBase ?? `${request.recheckReview.reviewed}^`} ${request.recheckReview.reviewed} with git diff ${request.recheckReview.onto} ${request.recheckReview.rebased} to inspect lane code the rebase or the conflict turn altered. Use git diff ${request.recheckReview.oldBase ?? `${request.recheckReview.reviewed}^`} ${request.recheckReview.onto} to inspect the base's new commits. A must-fix is an earlier finding still unresolved, a defect in lane code the rebase or the conflict turn altered, or a defect where the base's new commits meet the lane's change. A new problem elsewhere in the already-reviewed diff is a should-fix. Report quality only in lane code altered by the rebase or conflict turn, or where the base changes meet the lane diff.`] : []),
-    ...(request.deltaReview ? ['', '## Delta review', `A must-fix must be an earlier finding still unresolved or a defect in code changed since tree ${request.deltaReview.baseTree}. Use git diff ${request.deltaReview.baseTree} to inspect the delta. Raise a new problem elsewhere as a should-fix. Report quality only in code changed since that tree.`] : []),
+    ...review.early,
     ...(['reviewer', 'tech-lead'].includes(role) ? [
       ...(outwardReview ? [] : ['', '## Builder report', `Tests: ${JSON.stringify(request.builderReport?.tests ?? [])}`, `Notes: ${JSON.stringify(request.builderReport?.notes ?? null)}`]),
       '', '## Changed paths', ...request.changedPaths.map((path) => `- ${JSON.stringify(path)}`),
       ...(outwardReview ? [] : ['', '## Do-not-flag list', 'Apply this list before writing findings.', '', loadGuidelines(spec.cwd).text.trimEnd()]),
     ] : []),
     ...(section ? ['', section] : []),
-    ...(request.reserveReview ? ['', '## Reserve re-review', `Review only the fix since tree ${request.reserveReview.baseTree} against the prior findings below, including regressions introduced by that fix. Use git diff ${request.reserveReview.baseTree} to inspect the fix. Do not raise unrelated defects in the earlier diff. Report quality only in the fix since that tree. This is the final review: pass or stop.`] : []),
+    ...review.reserve,
     '',
-    ...(reviewAssignment ? [
-      `## Review assignment: ${reviewAssignment.id}`,
-      `Whole diff for context: ${reviewDiff} ${reviewAssignment.wholeBase} ${reviewAssignment.tree} --`,
-      `Assignment range: ${reviewDiff} ${reviewAssignment.base} ${reviewAssignment.tree} --`,
-      ...(reviewAssignment.parts ? [
-        `Parts: ${JSON.stringify(reviewAssignment.parts)}`,
-        'Review only behaviour that crosses parts: callers and callees, or producers and consumers of types, schemas and wire shapes. Do not report defects local to a part.',
-      ] : [
-        `Assigned paths: ${JSON.stringify(reviewAssignment.paths)}`,
-        'Read each assigned path in full (read deleted paths on the base) and report on those paths only. Other paths and the whole diff are context.',
-      ]),
-      'Scope requirements, failure modes, test-diff checks and coverage to this assignment. Report quality only on assigned paths, or across parts on the seam. Report the paths you inspected, not coverage of the whole diff. The review limits above still apply.',
-      'The prior findings in Feedback belong only to this assignment. Apply the carry and closure rules above under the original IDs, even if paths moved or are outside this range. List at most five findings for this assignment.',
-      '',
-    ] : []),
+    ...review.assignment,
     '## Feedback',
     JSON.stringify(feedback ?? []),
     '',
@@ -203,6 +215,17 @@ function promptFor({ request, spec, source, charters, body, section }) {
     '',
   ]
   return lines.join('\n')
+}
+
+const recordViolation = (reason) => Object.assign(new Error(reason), { reason })
+
+function checkRecordIntegrity({ fingerprint, before, sessionFiles, intact }) {
+  if (fingerprint) {
+    const after = fingerprint()
+    if (typeof after !== 'string') throw recordViolation('acp-seat-record-unmeasured')
+    if (after !== before) throw recordViolation('acp-seat-wrote-record')
+  }
+  if ((fingerprint || sessionFiles.size > 1) && !intact) throw recordViolation('acp-seat-wrote-record')
 }
 
 export async function runLean(spec, deps = {}) {
@@ -252,29 +275,48 @@ export async function runLean(spec, deps = {}) {
     const stem = `${baseStem}${request.rerun ? '.rerun' : ''}`
     // A provider failure is retried in a fresh ACP session inside the shared bounds. The issued id,
     // prompt and definition stay the same; each attempt records to its own session file.
+    const context = { request, role, definition, cost, credit, prompt, stem, saveRecording: (snapshot) => { recording = snapshot } }
     let attempts = 0, waitedMs = 0
     for (;;) {
-      const sessionFile = join(spec.taskDir, 'lean', role, attempts === 0 ? `${stem}.jsonl` : `${stem}.retry-${attempts}.jsonl`)
-      // 'wx': a turn id is issued once, so an existing recording is never appended to or reused.
-      const header = `${JSON.stringify({ type: 'prompt', text: prompt })}\n`
-      d.writeFileSync(sessionFile, header, { flag: 'wx' })
-      // runAcpSeat swallows a failed append; the first one is kept and fails the turn afterwards.
-      // The relayed copy serves the muse integrity check and the tool-call count.
-      let recordError = null
-      const relayed = []
-      const guardedAppend = (...args) => {
-        try { const out = d.appendFileSync(...args); if (args[0] === sessionFile) relayed.push(String(args[1])); return out } catch (error) { recordError ??= error; throw error }
+      const attempt = await attemptTurn(context, { attempts, waitedMs })
+      if (!attempt.retry) return attempt.recording
+      waitedMs = attempt.waitedMs
+      attempts += 1
+      recording = { definition, ...cost, ...credit }
+    }
+    } catch (error) {
+      if (REPO_VIOLATIONS.includes(error?.reason) && request.returnPath) {
+        try { d.rmSync(request.returnPath, { force: true }) } catch { /* preserve the turn error */ }
       }
-      // Retain each overlap until this attempt ends, even if its sibling finishes first.
-      const sessionFiles = new Set([sessionFile, ...activeSessions.keys()])
-      for (const ignored of activeSessions.values()) ignored.add(sessionFile)
-      activeSessions.set(sessionFile, sessionFiles)
-      try {
+      if (!error || typeof error !== 'object' || !Object.isExtensible(error)) {
+        error = Object.assign(new Error(String(error?.message ?? error)), { code: error?.code ?? null, providerKind: error?.providerKind })
+      }
+      error.recording = recording
+      throw error
+    }
+  }
+
+  async function attemptTurn({ request, role, definition, cost, credit, prompt, stem, saveRecording }, { attempts, waitedMs }) {
+    const sessionFile = join(spec.taskDir, 'lean', role, attempts === 0 ? `${stem}.jsonl` : `${stem}.retry-${attempts}.jsonl`)
+    // 'wx': a turn id is issued once, so an existing recording is never appended to or reused.
+    const header = `${JSON.stringify({ type: 'prompt', text: prompt })}\n`
+    d.writeFileSync(sessionFile, header, { flag: 'wx' })
+    // runAcpSeat swallows a failed append; the first one is kept and fails the turn afterwards.
+    // The relayed copy serves the muse integrity check and the tool-call count.
+    let recordError = null
+    const relayed = []
+    const guardedAppend = (...args) => {
+      try { const out = d.appendFileSync(...args); if (args[0] === sessionFile) relayed.push(String(args[1])); return out } catch (error) { recordError ??= error; throw error }
+    }
+    // Retain each overlap until this attempt ends, even if its sibling finishes first.
+    const sessionFiles = new Set([sessionFile, ...activeSessions.keys()])
+    for (const ignored of activeSessions.values()) ignored.add(sessionFile)
+    activeSessions.set(sessionFile, sessionFiles)
+    try {
       const checkRecords = definition.agent === 'muse' && definition.writes !== 'none'
-      const fingerprint = () => { try { return d.recordState(join(spec.taskDir, 'lean'), sessionFiles) } catch { return null } }
-      const violation = (reason) => Object.assign(new Error(reason), { reason })
-      const before = checkRecords ? fingerprint() : null
-      if (checkRecords && typeof before !== 'string') throw violation('acp-seat-record-unmeasured')
+      const fingerprint = checkRecords ? () => { try { return d.recordState(join(spec.taskDir, 'lean'), sessionFiles) } catch { return null } } : null
+      const before = fingerprint?.()
+      if (fingerprint && typeof before !== 'string') throw recordViolation('acp-seat-record-unmeasured')
       let turn, turnError, failed = false
       try {
         turn = await d.runAcpSeat({
@@ -306,13 +348,10 @@ export async function runLean(spec, deps = {}) {
           if (update?.sessionUpdate === 'tool_call' && typeof update.toolCallId === 'string') toolIds.add(update.toolCallId)
         } catch { /* skip malformed session lines */ }
       }
-      recording = { definition, stopReason: turn?.stopReason ?? null, usage: turn?.usage ?? null, ...(!turn?.usage && (turnError?.usage_partial ?? turn?.usage_partial) ? { usage_partial: turnError?.usage_partial ?? turn.usage_partial } : {}), ...(typeof turn?.usage_reason === 'string' ? { usage_reason: turn.usage_reason } : {}), toolCalls: recordError ? null : toolIds.size, ...cost, ...credit }
-      if (checkRecords) {
-        const after = fingerprint()
-        if (typeof after !== 'string') throw violation('acp-seat-record-unmeasured')
-        if (after !== before) throw violation('acp-seat-wrote-record')
-      }
-      if ((checkRecords || sessionFiles.size > 1) && !intact) throw violation('acp-seat-wrote-record')
+      const recording = { definition, stopReason: turn?.stopReason ?? null, usage: turn?.usage ?? null, ...(!turn?.usage && (turnError?.usage_partial ?? turn?.usage_partial) ? { usage_partial: turnError?.usage_partial ?? turn.usage_partial } : {}), ...(typeof turn?.usage_reason === 'string' ? { usage_reason: turn.usage_reason } : {}), toolCalls: recordError ? null : toolIds.size, ...cost, ...credit }
+      // The loop needs this snapshot even if integrity checking or refusal handling throws.
+      saveRecording(recording)
+      checkRecordIntegrity({ fingerprint, before, sessionFiles, intact })
       if (failed) throw turnError
       if (turn?.refusal || !turn?.stopReason) {
         const provider = turn?.refusal?.errorMessage
@@ -332,23 +371,10 @@ export async function runLean(spec, deps = {}) {
         if (waitedMs > PROVIDER_RETRY_TOTAL_WAIT_MS) throw failure
         // The refused attempt's envelope was never earned: the replacement must write its own or leave none.
         if (request.returnPath) d.rmSync(request.returnPath, { force: true })
-        attempts += 1
-        recording = { definition, ...cost, ...credit }
-        continue
+        return { recording, retry: true, waitedMs }
       }
-      return recording
-      } finally { activeSessions.delete(sessionFile) }
-    }
-    } catch (error) {
-      if (REPO_VIOLATIONS.includes(error?.reason) && request.returnPath) {
-        try { d.rmSync(request.returnPath, { force: true }) } catch { /* preserve the turn error */ }
-      }
-      if (!error || typeof error !== 'object' || !Object.isExtensible(error)) {
-        error = Object.assign(new Error(String(error?.message ?? error)), { code: error?.code ?? null, providerKind: error?.providerKind })
-      }
-      error.recording = recording
-      throw error
-    }
+      return { recording, retry: false, waitedMs }
+    } finally { activeSessions.delete(sessionFile) }
   }
 
   let result

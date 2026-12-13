@@ -143,6 +143,51 @@ function canonicalWritePath(target, base, real) {
   return current
 }
 
+// The target and roots have already been canonicalized by the caller.
+function writeDecision({ writes, role, roots }, target) {
+  const { workRoot, taskRoot, leanRoot, journal } = roots
+  if (target == null) return false
+  if (isInside(leanRoot?.toLowerCase(), target.toLowerCase())) return false
+  if (journal && target.toLowerCase() === journal.toLowerCase()) return false
+  const name = basename(target).toLowerCase()
+  if (taskRoot && dirname(target).toLowerCase() === taskRoot.toLowerCase() && /^[a-z][a-z0-9-]*-\d+\.json$/i.test(name) && !new RegExp('^' + role + '-\\d+\\.json$', 'i').test(name)) return false
+  if (writes === 'task-dir') return isInside(taskRoot, target)
+  if (writes === 'repo') return isInside(workRoot, target) || isInside(taskRoot, target)
+  return false
+}
+
+function museToolHooks({ nudge, advisor, cwd }) {
+  const toolCalls = new Map()
+  const seenNudge = new Set()
+  const advised = new Map()
+  const seenAdvice = new Set()
+  const completed = new Set()
+  function onUpdate(update) {
+    if (!['tool_call', 'tool_call_update'].includes(update?.sessionUpdate) || !nonempty(update.toolCallId)) return
+    const fields = Object.fromEntries(['kind', 'rawInput', 'title'].filter((key) => update[key] !== undefined).map((key) => [key, update[key]]))
+    const call = { ...toolCalls.get(update.toolCallId), ...fields }
+    toolCalls.set(update.toolCallId, call)
+    const inputReady = call.rawInput && (['completed', 'failed'].includes(update.status) || (call.kind === 'execute' ? nonempty(call.rawInput.command) : ['read', 'edit', 'write'].includes(call.kind) ? nonempty(call.rawInput.path ?? call.rawInput.file_path) : true))
+    if (nudge && inputReady && !seenNudge.has(update.toolCallId)) {
+      seenNudge.add(update.toolCallId)
+      const toolName = ({ execute: 'bash', read: 'read', edit: 'edit', write: 'write' })[call.kind] || ({ 'mcp__crew-extras__agent': 'agent', 'mcp__fff__grep': 'grep', 'mcp__fff__multi_grep': 'grep', 'mcp__fff__find_files': 'find' })[call.title] || call.title
+      nudge.onToolCall({ toolName, input: { ...call.rawInput, path: call.rawInput.path ?? call.rawInput.file_path } })
+    }
+    if (advisor && inputReady && !seenAdvice.has(update.toolCallId)) {
+      seenAdvice.add(update.toolCallId)
+      const toolName = ({ execute: 'bash', read: 'read', edit: 'edit', write: 'write' })[call.kind] || call.title
+      advised.set(update.toolCallId, Promise.resolve(advisor.onToolCall({ toolName, input: { ...call.rawInput, path: call.rawInput.path ?? call.rawInput.file_path }, toolCallId: update.toolCallId }, { cwd })).catch(() => undefined))
+    }
+    if (advisor && seenAdvice.has(update.toolCallId) && ['completed', 'failed'].includes(update.status) && !completed.has(update.toolCallId)) {
+      completed.add(update.toolCallId)
+      const toolName = ({ execute: 'bash', read: 'read', edit: 'edit', write: 'write' })[call.kind] || call.title
+      const content = typeof update.rawOutput === 'string' ? [{ type: 'text', text: update.rawOutput }] : (update.content || []).map((item) => item.content || item)
+      advisor.onToolResult({ toolName, input: { ...call.rawInput, path: call.rawInput.path ?? call.rawInput.file_path }, toolCallId: update.toolCallId, isError: update.status === 'failed', content }, { cwd })
+    }
+  }
+  return { onUpdate, toolCalls, advised }
+}
+
 const epochMs = (value) => {
   if (typeof value === 'number' && Number.isFinite(value)) return value
   if (typeof value !== 'string' || !value.trim()) return null
@@ -310,16 +355,11 @@ export async function runAcpSeat({ definition, cwd, taskDir, prompt, sessionFile
       append(recordTo, `${JSON.stringify(row)}\n`, 'utf8')
     } catch { /* session recording never changes the turn */ }
   }
-  // Wall-clock receipt time is recording evidence; the runner's `now` is monotonic.
-  const toolCalls = new Map()
   const advisorNotes = []
   const nudge = isMuse && grants.subagent && grants.agents.length ? createScoutNudge({ env: { ...env, CREW_ROLE: role, CREW_TASK_DIR: laneTaskDir }, send: (message) => advisorNotes.push(message.content) }) : null
-  const seenNudge = new Set()
   const resolveConsultPi = () => { try { return { command: resolveBinary('pi', binaries.pi, 'pi', env) } } catch { return { error: 'pi binary unresolved' } } }
   const advisor = isMuse && grants.advisor ? createAdvisor({ env: { ...env, CREW_ROLE: role, CREW_TASK_DIR: laneTaskDir }, deps: { ...deps.advisorDeps, cwd: workdir, resolveBinary: resolveConsultPi, send: (message) => advisorNotes.push(message.content) } }) : null
-  const advised = new Map()
-  const seenAdvice = new Set()
-  const completed = new Set()
+  const museHooks = isMuse ? museToolHooks({ nudge, advisor, cwd: workdir }) : null
   let promptActive = false, usagePartial = null
   const recordUpdate = (payload) => {
     try {
@@ -332,28 +372,8 @@ export async function runAcpSeat({ definition, cwd, taskDir, prompt, sessionFile
           usagePartial = { kind: 'context', used: update.used, ...(Number.isFinite(cost?.amount) && typeof cost.currency === 'string' ? { cost: { amount: cost.amount, currency: cost.currency } } : {}) }
         }
       }
-      if (isMuse && ['tool_call', 'tool_call_update'].includes(update?.sessionUpdate) && nonempty(update.toolCallId)) {
-        const fields = Object.fromEntries(['kind', 'rawInput', 'title'].filter((key) => update[key] !== undefined).map((key) => [key, update[key]]))
-        const call = { ...toolCalls.get(update.toolCallId), ...fields }
-        toolCalls.set(update.toolCallId, call)
-        const inputReady = call.rawInput && (['completed', 'failed'].includes(update.status) || (call.kind === 'execute' ? nonempty(call.rawInput.command) : ['read', 'edit', 'write'].includes(call.kind) ? nonempty(call.rawInput.path ?? call.rawInput.file_path) : true))
-        if (nudge && inputReady && !seenNudge.has(update.toolCallId)) {
-          seenNudge.add(update.toolCallId)
-          const toolName = ({ execute: 'bash', read: 'read', edit: 'edit', write: 'write' })[call.kind] || ({ 'mcp__crew-extras__agent': 'agent', 'mcp__fff__grep': 'grep', 'mcp__fff__multi_grep': 'grep', 'mcp__fff__find_files': 'find' })[call.title] || call.title
-          nudge.onToolCall({ toolName, input: { ...call.rawInput, path: call.rawInput.path ?? call.rawInput.file_path } })
-        }
-        if (advisor && inputReady && !seenAdvice.has(update.toolCallId)) {
-          seenAdvice.add(update.toolCallId)
-          const toolName = ({ execute: 'bash', read: 'read', edit: 'edit', write: 'write' })[call.kind] || call.title
-          advised.set(update.toolCallId, Promise.resolve(advisor.onToolCall({ toolName, input: { ...call.rawInput, path: call.rawInput.path ?? call.rawInput.file_path }, toolCallId: update.toolCallId }, { cwd: workdir })).catch(() => undefined))
-        }
-        if (advisor && seenAdvice.has(update.toolCallId) && ['completed', 'failed'].includes(update.status) && !completed.has(update.toolCallId)) {
-          completed.add(update.toolCallId)
-          const toolName = ({ execute: 'bash', read: 'read', edit: 'edit', write: 'write' })[call.kind] || call.title
-          const content = typeof update.rawOutput === 'string' ? [{ type: 'text', text: update.rawOutput }] : (update.content || []).map((item) => item.content || item)
-          advisor.onToolResult({ toolName, input: { ...call.rawInput, path: call.rawInput.path ?? call.rawInput.file_path }, toolCallId: update.toolCallId, isError: update.status === 'failed', content }, { cwd: workdir })
-        }
-      }
+      museHooks?.onUpdate(update)
+      // Wall-clock receipt time is recording evidence; the runner's `now` is monotonic.
       record({ sessionId: payload.sessionId, update, at: (deps.recordNow ?? Date.now)() })
     } catch { /* recording cannot change the turn */ }
   }
@@ -401,21 +421,14 @@ export async function runAcpSeat({ definition, cwd, taskDir, prompt, sessionFile
     const named = [toolCall.rawInput?.path, toolCall.rawInput?.file_path].filter((value) => value !== undefined)
     if (named.length === 0 || !named.every((value) => value === named[0]) || !nonempty(named[0])) return false
     const target = canonicalWritePath(named[0], workRoot, real)
-    if (target == null) return false
-    if (isInside(leanRoot?.toLowerCase(), target.toLowerCase())) return false
-    if (journal && target.toLowerCase() === journal.toLowerCase()) return false
-    const name = basename(target).toLowerCase()
-    if (taskRoot && dirname(target).toLowerCase() === taskRoot.toLowerCase() && /^[a-z][a-z0-9-]*-\d+\.json$/i.test(name) && !new RegExp('^' + role + '-\\d+\\.json$', 'i').test(name)) return false
-    if (writes === 'task-dir') return isInside(taskRoot, target)
-    if (writes === 'repo') return isInside(workRoot, target) || isInside(taskRoot, target)
-    return false
+    return writeDecision({ writes, role, roots: { workRoot, taskRoot, leanRoot, journal } }, target)
   }
   const decide = permissionHandler({ permit: seatPermission })
   function onPermission({ sessionId, toolCall, options }) {
     let optionId = null
     try {
-      if (isMuse && toolCalls.has(toolCall?.toolCallId)) {
-        toolCall = { ...toolCalls.get(toolCall.toolCallId), ...Object.fromEntries(Object.entries(toolCall).filter(([, value]) => value !== undefined)) }
+      if (museHooks?.toolCalls.has(toolCall?.toolCallId)) {
+        toolCall = { ...museHooks.toolCalls.get(toolCall.toolCallId), ...Object.fromEntries(Object.entries(toolCall).filter(([, value]) => value !== undefined)) }
       }
     } catch { /* leave the request unchanged */ }
     try { optionId = decide({ toolCall, options }) } catch { /* an undecidable request is cancelled */ }
@@ -535,7 +548,7 @@ export async function runAcpSeat({ definition, cwd, taskDir, prompt, sessionFile
         let stopTimer
         const settled = await Promise.race([
           (async () => {
-            const verdicts = await Promise.all(advised.values())
+            const verdicts = await Promise.all(museHooks.advised.values())
             await advisor.settled()
             return verdicts
           })().catch(() => []),
@@ -544,7 +557,7 @@ export async function runAcpSeat({ definition, cwd, taskDir, prompt, sessionFile
         stopTimer()
         if (settled === null || budget.remaining() <= 0) advisorNotes.length = 0
         else {
-          advised.clear()
+          museHooks.advised.clear()
           const blocks = settled.filter((verdict) => verdict?.block && nonempty(verdict.reason))
           for (const verdict of blocks) advisorNotes.push(verdict.reason)
           if (isMuse && blocks.length) blockedReturns = new Map([...returnHashes()].filter(([path, hash]) => hash !== null && (!priorReturns.has(path) || (priorReturns.get(path) !== null && priorReturns.get(path) !== hash))))
@@ -558,36 +571,40 @@ export async function runAcpSeat({ definition, cwd, taskDir, prompt, sessionFile
       if (!turn.usage && (turn.refusal != null || !['end_turn', 'max_tokens', 'max_turn_requests'].includes(turn.stopReason)) && usagePartial) turn = { ...turn, usage_partial: usagePartial }
       return isMuse ? { ...turn, usage: null, usage_reason: 'usage-unavailable' } : turn
     }
-    while (budget.remaining() > 0) {
-      // Nothing can repair a lost runtime, and the stream it held would stay silent until the deadline.
-      try { (deps.statSync ?? statSync)(runtime) } catch (error) {
-        if (error.code !== 'ENOENT') throw error
-        throw Object.assign(new Error(`${role} runtime ${runtime} disappeared mid-turn (acp-seat-runtime-missing)`), { reason: 'acp-seat-runtime-missing' })
-      }
-      const turn = client.pollPrompt(promptId)
-      if (turn) {
-        const finished = await finishTurn(turn)
-        if (finished) return credit(finished)
-        continue
-      }
-      if (budget.remaining() <= 0) break
-      // A seat that died with no answer would otherwise hold the turn until its deadline.
-      if (client.hasExitMarker?.()) {
-        // The answer may have settled between the empty poll and the marker.
-        const exitedTurn = client.pollPrompt(promptId)
-        if (exitedTurn) {
-          const finished = await finishTurn(exitedTurn)
+    return await pollTurn({ client, budget, finishTurn })
+
+    async function pollTurn({ client, budget, finishTurn }) {
+      while (budget.remaining() > 0) {
+        // Nothing can repair a lost runtime, and the stream it held would stay silent until the deadline.
+        try { (deps.statSync ?? statSync)(runtime) } catch (error) {
+          if (error.code !== 'ENOENT') throw error
+          throw Object.assign(new Error(`${role} runtime ${runtime} disappeared mid-turn (acp-seat-runtime-missing)`), { reason: 'acp-seat-runtime-missing' })
+        }
+        const turn = client.pollPrompt(promptId)
+        if (turn) {
+          const finished = await finishTurn(turn)
           if (finished) return credit(finished)
           continue
         }
-        throw Object.assign(new Error(`${role} exited before answering (acp-seat-closed)`), { reason: 'acp-seat-closed' })
+        if (budget.remaining() <= 0) break
+        // A seat that died with no answer would otherwise hold the turn until its deadline.
+        if (client.hasExitMarker?.()) {
+          // The answer may have settled between the empty poll and the marker.
+          const exitedTurn = client.pollPrompt(promptId)
+          if (exitedTurn) {
+            const finished = await finishTurn(exitedTurn)
+            if (finished) return credit(finished)
+            continue
+          }
+          throw Object.assign(new Error(`${role} exited before answering (acp-seat-closed)`), { reason: 'acp-seat-closed' })
+        }
+        await wait(budget.next())
       }
-      await wait(budget.next())
+      // The cancel is a courtesy: its answer is never awaited, and a failed write cannot replace the deadline.
+      // A turn that settled too late is no longer pending, so the session-wide cancel stands in for the prompt's.
+      try { client.cancelPrompt(promptId) || client.cancel() } catch { /* the deadline stands */ }
+      throw Object.assign(new Error(`${role} produced no answer within ${waitS}s (acp-seat-deadline)`), { reason: 'acp-seat-deadline' })
     }
-    // The cancel is a courtesy: its answer is never awaited, and a failed write cannot replace the deadline.
-    // A turn that settled too late is no longer pending, so the session-wide cancel stands in for the prompt's.
-    try { client.cancelPrompt(promptId) || client.cancel() } catch { /* the deadline stands */ }
-    throw Object.assign(new Error(`${role} produced no answer within ${waitS}s (acp-seat-deadline)`), { reason: 'acp-seat-deadline' })
   } catch (error) {
     if (usagePartial) {
       if (!error || typeof error !== 'object' || !Object.isExtensible(error)) error = Object.assign(new Error(String(error?.message ?? error)), error)

@@ -415,6 +415,58 @@ function renderFindings(findings: any): string {
   return JSON.stringify(findings, null, 2)
 }
 
+function refusalFor(params: any, env: any) {
+  const agentArg = params?.agent
+  const agentName = typeof agentArg === 'string' ? boundAgentName(agentArg) : ''
+  // pi's PI_CODING_AGENT marker is not a guard. --no-extensions keeps the
+  // child from loading this extension again; DEPTH_ENV also refuses fan-out.
+  const depth = env[DEPTH_ENV]
+  if (depth !== undefined && depth !== null && String(depth) !== '' && Number(depth) >= 1) {
+    // The raw environment value is deliberately absent from the refusal.
+    return { agentName, refusal: `refused: spawn depth is already 1 — a subagent may not fan out again (${DEPTH_ENV} is set)` }
+  }
+  const allowlist = parseAgentAllowlist(env[AGENTS_ENV])
+  if (!allowlist.length) {
+    return { agentName, refusal: `refused: no spawnable agents are granted to this seat; the allowlist comes from the crew capability register (crew/acp/grants.mjs), transported as ${AGENTS_ENV}` }
+  }
+  // Register-derived and clamped per name. Never echo either supplied argument.
+  const allowedNames = allowlist.map((one) => boundAgentName(String(one.name))).join(', ')
+  if (!agentName) {
+    return { agentName, refusal: `refused: the "agent" argument must be a non-empty string naming a granted agent; allowed: ${allowedNames}` }
+  }
+  if (typeof params?.task !== 'string' || !params.task.trim()) {
+    return { agentName, refusal: 'refused: the "task" argument must be a non-empty string' }
+  }
+  const grant = allowlist.find((one) => one.name === agentName)
+  if (!grant) return { agentName, refusal: `refused: that agent is not granted to this seat; allowed: ${allowedNames}` }
+  return { agentName, grant }
+}
+
+function classifyRun({ flags, error, stderr, text }: Awaited<ReturnType<typeof runPiChild>>) {
+  if (flags.spawnFailed) return { refused: `refused: the child could not be spawned (${error.message})` }
+  // Report the cause, not a negative errno from an asynchronous spawn failure.
+  if (error) return { refused: `refused: the child failed (${error?.message || error})` }
+  if (flags.oversize) return { refused: `refused: the child's event stream exceeded the ${STREAM_CAP_BYTES}-byte stream cap` }
+  if (flags.aborted) return { refused: 'refused: the call was aborted' }
+  if (flags.timedOut) return { refused: `refused: the child did not finish inside the ${CHILD_TIMEOUT_MS}ms deadline and was terminated` }
+  if (flags.exit.code !== 0) return { refused: `refused: the child exited ${flags.exit.code}${stderr ? ` (${stderr.slice(0, 400)})` : ''}` }
+
+  const extracted = extractFindings(text)
+  if (extracted.error) return { refused: `refused: ${extracted.error}` }
+  const errors = [...new Set(validateFindings(extracted.value))]
+  if (errors.length) {
+    // Deduped closed codes only: the validator's view and the payload are both
+    // child-controlled and unbounded.
+    return { refused: `refused: the child's findings violated the contract (${errors.length} of ${FINDINGS_ERROR_CODES.length} checks: ${errors.join(', ')})` }
+  }
+  const rendered = renderFindings(extracted.value)
+  const renderedBytes = byteLength(rendered)
+  if (renderedBytes > OUTPUT_CAP_BYTES) return { refused: `refused: the findings payload is ${renderedBytes} bytes, over the ${OUTPUT_CAP_BYTES}-byte result cap` }
+  const renderedLines = rendered.split('\n').length
+  if (renderedLines > OUTPUT_CAP_LINES) return { refused: `refused: the findings payload is ${renderedLines} lines, over the ${OUTPUT_CAP_LINES}-line result cap` }
+  return { findings: extracted.value }
+}
+
 export function createAgentTool(deps: any = {}) {
   const env = deps.env || process.env
   const readFile = deps.readFile || readFileSync
@@ -440,6 +492,26 @@ export function createAgentTool(deps: any = {}) {
     if (next) next()
     else running -= 1
   }
+  function acquirePermit(signal: any): boolean | Promise<boolean> {
+    if (signal?.aborted) return false
+    if (running < MAX_CONCURRENT_SCOUTS) {
+      running += 1
+      return true
+    }
+    return new Promise<boolean>((resolve) => {
+      const abort = () => {
+        waiting.delete(admit)
+        resolve(false)
+      }
+      const admit = () => {
+        waiting.delete(admit)
+        signal?.removeEventListener?.('abort', abort)
+        resolve(true)
+      }
+      waiting.add(admit)
+      signal?.addEventListener?.('abort', abort, { once: true })
+    })
+  }
 
   return {
     name: AGENT_TOOL_NAME,
@@ -451,8 +523,7 @@ export function createAgentTool(deps: any = {}) {
       const role = String(env.CREW_ROLE || 'unknown')
       const taskDir = String(env.CREW_TASK_DIR || '')
       const spawnId = randomId()
-      const agentArg = params?.agent
-      const agentName = typeof agentArg === 'string' ? boundAgentName(agentArg) : ''
+      const { agentName, refusal, grant } = refusalFor(params, env)
 
       // THE result constructor. ONE of them, for success and for every refusal
       // class alike, which is what makes the bound a bound: b33 had two, and the
@@ -478,39 +549,7 @@ export function createAgentTool(deps: any = {}) {
       // no journal row. Same constructor, same bound.
       const refuseEarly = (reason: string) => finish({ refused: reason })
 
-      // Depth is OURS to enforce. pi sets PI_CODING_AGENT=true on every child
-      // (dist/cli.js:12, dist/rpc-entry.js:6) and reads it NOWHERE in dist — it
-      // is a marker for outside observers, not a guard — so nothing downstream
-      // stops a second fan-out. --no-extensions is the structural half (the
-      // child cannot load this file again) and DEPTH_ENV is the belt.
-      const depth = env[DEPTH_ENV]
-      if (depth !== undefined && depth !== null && String(depth) !== '' && Number(depth) >= 1) {
-        // The raw value is deliberately absent: it is environment-derived and
-        // arbitrarily long, and naming the rule IS the whole diagnosis.
-        return refuseEarly(`refused: spawn depth is already 1 — a subagent may not fan out again (${DEPTH_ENV} is set)`)
-      }
-      const allowlist = parseAgentAllowlist(env[AGENTS_ENV])
-      if (!allowlist.length) {
-        return refuseEarly(`refused: no spawnable agents are granted to this seat; the allowlist comes from the crew capability register (crew/acp/grants.mjs), transported as ${AGENTS_ENV}`)
-      }
-      // Register-derived, and clamped per name: the only non-literal string any
-      // pre-spawn refusal carries.
-      const allowedNames = allowlist.map((one) => boundAgentName(String(one.name))).join(', ')
-      // The constraints the parameters schema deliberately does not impose (see
-      // AGENT_PARAMS). Neither value is ever echoed: both are model-supplied.
-      if (!agentName) {
-        return refuseEarly(`refused: the "agent" argument must be a non-empty string naming a granted agent; allowed: ${allowedNames}`)
-      }
-      if (typeof params?.task !== 'string' || !params.task.trim()) {
-        return refuseEarly('refused: the "task" argument must be a non-empty string')
-      }
-      const grant = allowlist.find((one) => one.name === agentName)
-      if (!grant) {
-        // The REQUESTED name is deliberately absent. Naming what IS allowed is
-        // the requirement; echoing what was asked is exactly how a model-supplied
-        // 52KB name reached the parent's context in b33.
-        return refuseEarly(`refused: that agent is not granted to this seat; allowed: ${allowedNames}`)
-      }
+      if (refusal) return refuseEarly(refusal)
       const loaded = loadAgentDefinition(grant, {
         readFile, modelString: deps.modelString,
       })
@@ -527,24 +566,8 @@ export function createAgentTool(deps: any = {}) {
       const binary = resolvePiBinary({ ...deps, env, taskDir })
       if (binary.error) return refuseEarly(`refused: ${binary.error}`)
 
-      if (signal?.aborted) return refuseEarly('refused: the call was aborted')
-      if (running < MAX_CONCURRENT_SCOUTS) running += 1
-      else {
-        const acquired = await new Promise<boolean>((resolve) => {
-          const abort = () => {
-            waiting.delete(admit)
-            resolve(false)
-          }
-          const admit = () => {
-            waiting.delete(admit)
-            signal?.removeEventListener?.('abort', abort)
-            resolve(true)
-          }
-          waiting.add(admit)
-          signal?.addEventListener?.('abort', abort, { once: true })
-        })
-        if (!acquired) return refuseEarly('refused: the call was aborted')
-      }
+      const permit = acquirePermit(signal)
+      if (!(typeof permit === 'boolean' ? permit : await permit)) return refuseEarly('refused: the call was aborted')
 
       let model: string | undefined
       let dir: string | undefined
@@ -589,53 +612,15 @@ export function createAgentTool(deps: any = {}) {
           spawn: deps.spawn || undefined, setTimer, clearTimer,
         })
 
-        {
-          // Fold BEFORE classifying: the spend happened either way, and a child
-          // that errored after its first message_end still cost what it cost.
-          usage = child.usage
-          usageReason = child.usageReason
-          piUsage = child.piUsage
-          const { flags, error, stderr } = child
-          if (flags.spawnFailed) {
-            refused = `refused: the child could not be spawned (${error.message})`
-          } else if (error) {
-            // Report the cause, not a negative errno from an asynchronous spawn failure.
-            refused = `refused: the child failed (${error?.message || error})`
-          } else if (flags.oversize) {
-            refused = `refused: the child's event stream exceeded the ${STREAM_CAP_BYTES}-byte stream cap`
-          } else if (flags.aborted) {
-            refused = 'refused: the call was aborted'
-          } else if (flags.timedOut) {
-            refused = `refused: the child did not finish inside the ${CHILD_TIMEOUT_MS}ms deadline and was terminated`
-          } else if (flags.exit.code !== 0) {
-            refused = `refused: the child exited ${flags.exit.code}${stderr ? ` (${stderr.slice(0, 400)})` : ''}`
-          } else {
-            const extracted = extractFindings(child.text)
-            if (extracted.error) {
-              refused = `refused: ${extracted.error}`
-            } else {
-              const errors = [...new Set(validateFindings(extracted.value))]
-              if (errors.length) {
-                // Deduped closed codes only. Never the validator's view of the
-                // payload, and never the payload: both are child-controlled and
-                // unbounded, and joining them let a schema-invalid child exceed
-                // the result cap and echo itself into the parent's context.
-                refused = `refused: the child's findings violated the contract (${errors.length} of ${FINDINGS_ERROR_CODES.length} checks: ${errors.join(', ')})`
-              } else {
-                const rendered = renderFindings(extracted.value)
-                const renderedBytes = byteLength(rendered)
-                if (renderedBytes > OUTPUT_CAP_BYTES) {
-                  refused = `refused: the findings payload is ${renderedBytes} bytes, over the ${OUTPUT_CAP_BYTES}-byte result cap`
-                } else if (rendered.split('\n').length > OUTPUT_CAP_LINES) {
-                  refused = `refused: the findings payload is ${rendered.split('\n').length} lines, over the ${OUTPUT_CAP_LINES}-line result cap`
-                } else {
-                  findings = extracted.value
-                  outcome = 'ok'
-                }
-              }
-            }
-          }
-        }
+        // Fold BEFORE classifying: the spend happened either way, and a child
+        // that errored after its first message_end still cost what it cost.
+        usage = child.usage
+        usageReason = child.usageReason
+        piUsage = child.piUsage
+        const classified = classifyRun(child)
+        refused = classified.refused ?? null
+        findings = classified.findings ?? null
+        if (findings) outcome = 'ok'
       } catch (err: any) {
         refused = `refused: the spawn failed (${err?.message || err})`
       } finally {

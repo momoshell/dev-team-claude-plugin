@@ -7,6 +7,7 @@ import {
 import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 
+import { proveGroupDead } from './acp/group-proof.mjs'
 import { seatCommandPath, seatCommandRootPrivate, shq, splitFrames } from './acp/wire.mjs'
 import { piSeatSpawnEnv } from './adapters/adapter-pi.mjs'
 import { sleepSync } from './lane-core.mjs'
@@ -28,8 +29,6 @@ const ACP_SETUP_TIMEOUT_MS = 180000
 const ACP_FIFO_WAIT_MS = 10000
 export const ACP_WRITE_DEADLINE_MS = 30000
 export const ACP_POLL_MS = 25
-const ACP_PS_TIMEOUT_MS = 1000
-const ACP_KILL_PROOF_MS = 5000
 const METHOD_NOT_FOUND = -32601
 
 function acpRefuse(reason, message) {
@@ -335,72 +334,7 @@ export function acpClient({ launch, dir, cwd, role = 'builder', sinks = {}, onPe
     }
   }
 
-  function groupAllZombie(pgid) {
-    // A Z state means the kernel holds the exit status for an unreaped parent.
-    let result = null
-    try {
-      result = spawnSyncFn('ps', ['-A', '-o', 'pgid=,stat='], { encoding: 'utf8', timeout: ACP_PS_TIMEOUT_MS })
-    } catch { return false }
-    if (!result || result.status !== 0) return false
-    const stats = []
-    for (const line of String(result.stdout || '').split('\n')) {
-      const parts = line.trim().split(/\s+/)
-      if (parts.length < 2 || Number(parts[0]) !== pgid) continue
-      stats.push(parts.slice(1).join(''))
-    }
-    return stats.length > 0 && stats.every((stat) => stat.startsWith('Z'))
-  }
-
-  // Only ESRCH settles anything here: without its marker a live or unreadable group stays unproven.
-  function ownedGroupGone() {
-    const pgid = Number(child?.pid)
-    if (!Number.isSafeInteger(pgid) || pgid <= 1) return false
-    try { kill(-pgid, 0); return false } catch (err) { return err?.code === 'ESRCH' }
-  }
-
-  // One look at the seat's process group. The exit marker only says the leader left, so it never decides this.
-  function probeGroup() {
-    let liveness = store.probeEvidence({ kind: EVIDENCE_KINDS.PGID, file: paths.pgid })
-    // A marker that is gone proves nothing; the detached child's pid is the group this client owns.
-    if (liveness === LIVENESS.UNKNOWN && !exists(paths.pgid) && ownedGroupGone()) liveness = LIVENESS.DEAD
-    return { liveness, reason: liveness === LIVENESS.DEAD && exists(paths.exit) ? 'exit-marker' : 'probe' }
-  }
-  function probeOnce(pgid) {
-    const probe = probeGroup()
-    if (probe.liveness === LIVENESS.DEAD) return probe
-    if (groupAllZombie(pgid)) return { liveness: LIVENESS.DEAD, reason: 'zombie-group' }
-    return probe
-  }
-
-  function probeBounded(windowMs, pgid) {
-    const deadline = now() + windowMs
-    const maxPolls = Math.ceil(windowMs / ACP_POLL_MS) + 1
-    let last = { liveness: LIVENESS.UNKNOWN, reason: 'probe' }
-    for (let poll = 0; poll < maxPolls && now() < deadline; poll += 1) {
-      last = probeOnce(pgid)
-      if (last.liveness === LIVENESS.DEAD) return last
-      sleep(ACP_POLL_MS)
-    }
-    return last
-  }
-
   function hasExitMarker() { return exists(paths.exit) }
-
-  function proveDead() {
-    const pgid = Number(child?.pid)
-    if (!Number.isSafeInteger(pgid) || pgid <= 1) return { liveness: LIVENESS.UNKNOWN, reason: 'invalid-pgid' }
-    const gone = probeOnce(pgid)
-    if (gone.liveness === LIVENESS.DEAD) return gone
-    try { kill(-pgid, 'SIGTERM') } catch {}
-    const deadline = now() + 5000
-    while (now() < deadline) {
-      const proof = probeOnce(pgid)
-      if (proof.liveness === LIVENESS.DEAD) return proof
-      sleep(ACP_POLL_MS)
-    }
-    try { kill(-pgid, 'SIGKILL') } catch (err) { if (err?.code === 'ESRCH') return { liveness: LIVENESS.DEAD, reason: 'signal-esrch' } }
-    return probeBounded(ACP_KILL_PROOF_MS, pgid)
-  }
 
   function removeRuntimeDirs(proven) {
     if (!proven) return
@@ -412,7 +346,11 @@ export function acpClient({ launch, dir, cwd, role = 'builder', sinks = {}, onPe
     if (closed) return closeResult
     closed = true
     try { if (fd != null) closeFd(fd) } catch {}
-    const proof = proveDead()
+    const proof = proveGroupDead({
+      pid: child?.pid, probeMarker: () => store.probeEvidence({ kind: EVIDENCE_KINDS.PGID, file: paths.pgid }),
+      hasGroupMarker: () => exists(paths.pgid), hasExitMarker, kill, spawnSync: spawnSyncFn, now, sleep,
+      pollMs: ACP_POLL_MS, liveness: LIVENESS,
+    })
     if (proof.liveness === LIVENESS.DEAD && handle) { try { store.clear(handle) } catch {} }
     try { if (proof.liveness === LIVENESS.DEAD && exists(paths.fifo)) unlink(paths.fifo) } catch {}
     removeRuntimeDirs(proof.liveness === LIVENESS.DEAD && handle != null)

@@ -451,6 +451,19 @@ function noteTextForTier0(kind, target, signature, role, growth) {
 const REPLY_EXCERPT_CAP_BYTES = 512
 export const REPLY_REASONS = Object.freeze(['timeout', 'transport-failed', 'body-too-large', 'body-not-json', 'content-missing', 'reply-unrecorded'])
 
+function classifySpend({ consultFailed, epochAborted, parseFault, uncleanExit }, foldedUsage, ownSpendFrames) {
+  // Own-spend frames must all be complete (the reducer checks this), and the
+  // aggregate must still be safe: a rounded total is not measured spend.
+  const aggregateSafe = foldedUsage !== null && ['billed_input_tokens', 'billed_output_tokens', 'billed_cache_write_tokens', 'billed_cache_read_tokens']
+    .every((key) => Number.isSafeInteger(foldedUsage[key]) && foldedUsage[key] >= 0)
+  const measured = aggregateSafe && !consultFailed && !epochAborted && !parseFault && !uncleanExit
+  return {
+    usage: measured ? foldedUsage : null,
+    reason: measured ? null : ownSpendFrames === 0 ? 'usage-unavailable' : 'usage-incomplete',
+    partial: foldedUsage !== null && !measured,
+  }
+}
+
 export function createAdvisor({ env = process.env, deps = {} } = {}) {
   const role = roleOf(env)
   const digest = deps.digest || ((text) => createHash('sha256').update(text).digest('hex'))
@@ -513,6 +526,29 @@ export function createAdvisor({ env = process.env, deps = {} } = {}) {
     return appendLine({
       appendFile, journalPath,
       row: rowWithRole({ at: atOf(now), payloadKey, payload, role }),
+    })
+  }
+
+  function recordConsult({ consultPayload, cell, foldedUsage, spend, transportFailure, codes, replyText, childExit, childStderr }) {
+    const { consult_id: consultId, run_started_at: runStartedAt } = consultPayload
+    // #1535 keeps the fold on failure paths; it is labelled, never priced.
+    consultPayload.usage = foldedUsage
+    if (foldedUsage === null) consultPayload.usage_reason = spend.reason
+    else if (spend.partial) consultPayload.usage_partial = true
+
+    const reason = codes[0]
+    const kind = ['timeout', 'body-too-large', 'body-not-json'].includes(reason) ? reason : 'transport-error'
+    const stderrBytes = childStderr === null ? null : Buffer.from(redactDelta(childStderr).text)
+    let tailStart = stderrBytes === null ? 0 : Math.max(0, stderrBytes.length - STDERR_TAIL_BYTES)
+    while (stderrBytes && tailStart < stderrBytes.length && (stderrBytes[tailStart] & 0xc0) === 0x80) tailStart++
+    const failurePayload = { consult_id: consultId, run_started_at: runStartedAt, role, provider: cell.provider, model_id: cell.id, agent: cell.agent, effort: cell.effort, model: cell.model, kind, detail: `pi child consult failed: ${reason}`, exit_code: childExit?.code ?? null, signal: childExit?.signal ?? null, stderr_tail: stderrBytes === null ? null : stderrBytes.subarray(tailStart).toString('utf8') }
+    if (transportFailure) appendAdvisorRow('advisor_cell_failure', failurePayload)
+    Object.assign(consultPayload, replyRecord(replyText, codes))
+    appendAdvisorRow('advisor_consult', consultPayload)
+    appendAdvisorRow('advisor_usage', {
+      consult_id: consultId, run_started_at: runStartedAt, role,
+      model: consultPayload.model, model_id: cell.id, provider: cell.provider, agent: cell.agent, effort: cell.effort, usage: spend.usage,
+      usage_reason: spend.reason,
     })
   }
 
@@ -937,12 +973,6 @@ export function createAdvisor({ env = process.env, deps = {} } = {}) {
       let judgment = null
       let replyText = null
       let foldedUsage = null
-      // The priced spend row (advisor_usage) is measured IFF all hold: the child closed with
-      // exit code 0 and no signal; the consult did not fail, abort, time out or hit a cap; the
-      // whole stdout parsed with no invalid or trailing partial frame; and every own-spend
-      // frame carries complete usage (enforced by the reducer). Anything else is
-      // usage-incomplete, or usage-unavailable if there were no own-spend frames.
-      // The consult row keeps a complete fold on failed runs (#1535) with usage_partial.
       let ownSpendFrames = 0
       let consultFailed = false
       let epochAborted = false
@@ -1002,36 +1032,9 @@ export function createAdvisor({ env = process.env, deps = {} } = {}) {
         controllers.delete(captured.controller)
       }
       const uncleanExit = childExit !== null && (childExit.code !== 0 || childExit.signal !== null)
-      // Safe frames can still sum past MAX_SAFE_INTEGER: a rounded aggregate is no measured
-      // total, and the usage writer would refuse it and lose the fact.
-      const aggregateSafe = foldedUsage !== null && ['billed_input_tokens', 'billed_output_tokens', 'billed_cache_write_tokens', 'billed_cache_read_tokens']
-        .every((key) => Number.isSafeInteger(foldedUsage[key]) && foldedUsage[key] >= 0)
-      const spendMeasured = aggregateSafe && !consultFailed && !epochAborted && !parseFault && !uncleanExit
-      const usageReason = spendMeasured ? null : ownSpendFrames === 0 ? 'usage-unavailable' : 'usage-incomplete'
-      {
-        consultPayload.usage = foldedUsage
-        if (foldedUsage === null) consultPayload.usage_reason = usageReason
-        // #1535 keeps the fold on failure paths; it is labelled, never priced.
-        else if (!spendMeasured) consultPayload.usage_partial = true
-      }
+      const spend = classifySpend({ consultFailed, epochAborted, parseFault, uncleanExit }, foldedUsage, ownSpendFrames)
       const transportFailure = timedOut || consultFailed || parseFault || uncleanExit
-      const reason = codes[0]
-      const kind = ['timeout', 'body-too-large', 'body-not-json'].includes(reason) ? reason : 'transport-error'
-      const stderrBytes = childStderr === null ? null : Buffer.from(redactDelta(childStderr).text)
-      let tailStart = stderrBytes === null ? 0 : Math.max(0, stderrBytes.length - STDERR_TAIL_BYTES)
-      while (stderrBytes && tailStart < stderrBytes.length && (stderrBytes[tailStart] & 0xc0) === 0x80) tailStart++
-      const failurePayload = { consult_id: consultId, run_started_at: consultPayload.run_started_at, role, provider: cell.provider, model_id: cell.id, agent: cell.agent, effort: cell.effort, model: cell.model, kind, detail: `pi child consult failed: ${reason}`, exit_code: childExit?.code ?? null, signal: childExit?.signal ?? null, stderr_tail: stderrBytes === null ? null : stderrBytes.subarray(tailStart).toString('utf8') }
-      if (transportFailure) appendAdvisorRow('advisor_cell_failure', failurePayload)
-      Object.assign(consultPayload, replyRecord(replyText, codes))
-      appendAdvisorRow('advisor_consult', consultPayload)
-      {
-        const usagePayload = {
-          consult_id: consultId, run_started_at: consultPayload.run_started_at, role,
-          model: consultPayload.model, model_id: cell.id, provider: cell.provider, agent: cell.agent, effort: cell.effort, usage: spendMeasured ? foldedUsage : null,
-          usage_reason: usageReason,
-        }
-        appendAdvisorRow('advisor_usage', usagePayload)
-      }
+      recordConsult({ consultPayload, cell, foldedUsage, spend, transportFailure, codes, replyText, childExit, childStderr })
       if (!liveGeneration(captured)) return { ran: true, accepted: false, judgment: null, codes }
       if (codes.length || !judgment) {
         const payload = {

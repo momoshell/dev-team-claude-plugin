@@ -13,6 +13,7 @@ export function sleepSync(ms) {
 export const LANE = /^[a-z0-9][a-z0-9-]{0,62}$/
 export const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
 export const oneLine = (value) => String(value ?? '').replace(/\s*[\r\n]+\s*/g, ' ').trim()
+export const buildHow = ({ summary, details }, prior) => [prior, oneLine(details.summary) || oneLine(summary)].filter(Boolean).join(' — ')
 export function parseJournalRows(text, refuse) {
   const rows = []
   for (const line of text.split('\n')) {
@@ -24,6 +25,8 @@ export function parseJournalRows(text, refuse) {
   }
   return rows
 }
+
+export const finishFindingRole = (finding, fallback = 'reviewer') => finding?.role === 'tech-lead' ? 'tech-lead' : fallback
 
 // Seed entries accumulate; only an accepted review replaces that role's considers.
 export function mergeReviewFindings(state, role, { findings, closed = [] }, { seed = false, outward } = {}) {

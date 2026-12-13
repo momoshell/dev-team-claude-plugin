@@ -462,6 +462,156 @@ export async function predictConflict(spec = {}, deps = {}) {
   return conflict ? { onto, result: 'conflict', conflicts } : { onto, result: 'clean' }
 }
 
+async function resolveGeneratedStops(git, onto, outcome, limit, declared, conflicts) {
+  for (let stops = 0; outcome.status === 'red' && stops < limit; stops++) {
+    const listed = await git(['diff', '--name-only', '--diff-filter=U', '-z'])
+    if (listed.status !== 'green') return { failure: unmeasured('rebase-failed', { detail: 'the conflict list could not be read' }) }
+    const paths = listed.stdout.split('\0').filter(Boolean)
+    if (!paths.length) break
+    for (const path of paths) conflicts.add(path)
+    if (!paths.every(declared)) return { failure: red('rebase-conflict', { onto, conflicts: paths, regenerate: 'undeclared-path' }) }
+    for (const path of paths) {
+      const stages = await git(['--literal-pathspecs', 'ls-files', '--unmerged', '-z', '--', path])
+      if (stages.status !== 'green') return { failure: notGreen(stages, 'rebase-failed') }
+      const hasOurs = stages.stdout.split('\0').some((entry) => /^[0-7]+ [0-9a-f]+ 2\t/.test(entry))
+      if (hasOurs) {
+        const ours = await git(['--literal-pathspecs', 'checkout', '--ours', '--', path])
+        if (ours.status !== 'green') return { failure: notGreen(ours, 'rebase-failed') }
+      }
+      const staged = hasOurs ? await git(['--literal-pathspecs', 'add', '--', path]) : await git(['--literal-pathspecs', 'rm', '-f', '--ignore-unmatch', '--', path])
+      if (staged.status !== 'green') return { failure: notGreen(staged, 'rebase-failed') }
+    }
+    outcome = await git([...NO_HOOKS, '-c', 'core.editor=true', 'rebase', '--continue'])
+    if (outcome.status === 'red') {
+      const left = await git(['diff', '--name-only', '--diff-filter=U', '-z'])
+      const empty = await git(['diff', '--cached', '--quiet'])
+      if (left.status === 'green' && left.stdout === '' && empty.status === 'green') outcome = await git([...NO_HOOKS, 'rebase', '--skip'])
+    }
+  }
+  return { outcome }
+}
+
+async function withScratchWorktree(git, head, work) {
+  let temp = null, tree = null, result
+  try {
+    temp = realpathSync(mkdtempSync(join(tmpdir(), 'crew-regenerate-')))
+    tree = join(temp, 'tree')
+    const added = await git([...NO_HOOKS, 'worktree', 'add', '--detach', tree, head])
+    result = added.status === 'green' ? await work(tree) : { failure: notGreen(added, 'rebase-failed') }
+  } catch (error) {
+    result = { failure: unmeasured('rebase-failed', { error: describeError(error) }) }
+  } finally {
+    if (temp) {
+      if (tree) await git(['worktree', 'remove', '--force', tree])
+      try { rmSync(temp, { recursive: true, force: true }) } catch {}
+      await git(['worktree', 'prune'])
+      const worktrees = await git(['worktree', 'list', '--porcelain', '-z'])
+      if (existsSync(temp) || worktrees.status !== 'green' || worktreeRegistered(worktrees.stdout, tree) !== false) {
+        result = { failure: unmeasured('cleanup-unproven', { cause: result?.failure?.reason ?? null, detail: 'scratch worktree removal could not be proven' }) }
+      }
+    }
+  }
+  return result
+}
+
+async function regenerateInScratch(tree, { rebasedHead, before, onto, generated, declared, conflicts, timeoutMs, deps }) {
+  const scratchGit = (args) => runCommand({ cwd: tree, command: 'git', args, timeoutMs }, deps)
+  const conflict = (regenerate) => red('rebase-conflict', { onto, conflicts: [...conflicts], regenerate })
+  const pathsUnreadable = () => unmeasured('rebase-failed', { detail: 'regenerated paths could not be listed' })
+  const pathsOf = (entries) => entries?.flatMap((entry) => entry.from === null ? [entry.path] : [entry.path, entry.from])
+  const regenerated = await runCommand({ cwd: tree, command: generated.command, args: generated.args, timeoutMs: generated.timeoutMs ?? DEFAULT_TIMEOUT_MS }, deps)
+  if (regenerated.status !== 'green') return { failure: regenerated.status === 'red'
+    ? { ...conflict('regenerate-failed'), cause: regenerated.reason }
+    : { ...regenerated, conflicts: [...conflicts] } }
+  const afterCommand = await readCheckout(scratchGit, tree)
+  const entries = !afterCommand.problem && afterCommand.head === rebasedHead && afterCommand.branch === 'HEAD' && afterCommand.busy.length === 0 ? parseStatus(afterCommand.status) : null
+  const regeneratedPaths = pathsOf(entries)
+  if (!regeneratedPaths) return { failure: pathsUnreadable() }
+  if (!regeneratedPaths.every(declared)) return { failure: conflict('undeclared-path') }
+  // A command may have force-staged ignored output; leave it in the disposable tree.
+  for (const entry of entries.filter((item) => 'ARC'.includes(item.x))) {
+    const ignored = await scratchGit(['check-ignore', '--no-index', '-q', '--', entry.path])
+    if (ignored.status === 'green') {
+      const unstaged = await scratchGit(['--literal-pathspecs', 'reset', '-q', 'HEAD', '--', entry.path])
+      if (unstaged.status !== 'green') return { failure: notGreen(unstaged, 'rebase-failed') }
+    } else if (ignored.status !== 'red' || ignored.code !== 1) return { failure: notGreen(ignored, 'rebase-failed') }
+  }
+  const status = await scratchGit([...GIT_STATUS_ARGS])
+  const changed = pathsOf(status.status === 'green' ? parseStatus(status.stdout) : null)
+  if (!changed) return { failure: pathsUnreadable() }
+  for (const path of new Set([...conflicts, ...changed])) {
+    try {
+      if (lstatSync(join(tree, path)).isFile() && /^(?:<<<<<<<|>>>>>>>)/m.test(readFileSync(join(tree, path), 'utf8'))) {
+        return { failure: conflict('conflict-markers') }
+      }
+    } catch (error) { if (error?.code !== 'ENOENT') return { failure: unmeasured('rebase-failed', { detail: `cannot read ${path}` }) } }
+  }
+  if (changed.length) {
+    const staged = await scratchGit(['add', '-A', '--', '.'])
+    const commit = staged.status === 'green'
+      ? await scratchGit([...NO_HOOKS, 'commit', ...(rebasedHead === onto ? ['-C', before.head] : ['--amend', '--no-edit'])]) : staged
+    if (commit.status !== 'green') return { failure: notGreen(commit, 'rebase-failed') }
+  }
+  const head = await scratchGit(['rev-parse', 'HEAD'])
+  if (head.status !== 'green' || !HEX_OID.test(head.stdout.trim())) return { failure: unmeasured('rebase-failed', { detail: 'regenerated head could not be read' }) }
+  return { newHead: head.stdout.trim() }
+}
+
+async function adoptRegeneratedHead(git, cwd, before, onto, rebasedHead, newHead) {
+  const added = await git(['diff-tree', '-r', '--name-only', '-z', '--diff-filter=A', rebasedHead, newHead])
+  if (added.status !== 'green') return { failure: notGreen(added, 'rebase-failed') }
+  const paths = []
+  for (const path of added.stdout.split('\0').filter(Boolean)) {
+    const parts = path.split('/')
+    for (let i = 1; i <= parts.length; i++) {
+      try {
+        const stat = lstatSync(join(cwd, ...parts.slice(0, i)))
+        if (i === parts.length || !stat.isDirectory()) { paths.push(path); break }
+      } catch (error) {
+        if (error?.code !== 'ENOENT') return { failure: unmeasured('rebase-failed', { detail: `cannot inspect ${path}` }) }
+        break
+      }
+    }
+  }
+  if (paths.length) return { failure: red('dirty-worktree', { paths: paths.slice(0, DIRTY_PATHS_MAX) }) }
+  const reset = await git(['reset', '-q', '--keep', newHead])
+  if (reset.status !== 'green') return { failure: notGreen(reset, 'rebase-failed') }
+  const after = await readCheckout(git, cwd)
+  const onBase = await git(['merge-base', '--is-ancestor', onto, 'HEAD'])
+  if (!after.problem && after.head === newHead && after.busy.length === 0 && after.status === '' && after.branch === before.branch && onBase.status === 'green') return { newHead }
+  return { failure: unmeasured('rebase-failed', { detail: 'the regenerated checkout could not be proven clean and on its base' }) }
+}
+
+async function regenerateConflicts(git, outcome, limit, conflicts, { cwd, before, onto, generated, timeoutMs, deps }) {
+  const declared = (path) => generated.paths.some((entry) => entry.endsWith('/') ? path.startsWith(entry) : path === entry)
+  const resolved = await resolveGeneratedStops(git, onto, outcome, limit, declared, conflicts)
+  if (resolved.failure) return resolved
+  if (!conflicts.size) return { newHead: null } // No conflict to regenerate; let the original rebase outcome fall through.
+  if (resolved.outcome.status !== 'green') return { failure: notGreen(resolved.outcome, 'rebase-failed') }
+  const rebased = await readCheckout(git, cwd)
+  if (rebased.problem) return { failure: notGreen(rebased.problem, 'rebase-failed') }
+  const { failure, newHead } = await withScratchWorktree(git, rebased.head, (tree) =>
+    regenerateInScratch(tree, { rebasedHead: rebased.head, before, onto, generated, declared, conflicts, timeoutMs, deps }))
+  return failure ? { failure } : adoptRegeneratedHead(git, cwd, before, onto, rebased.head, newHead)
+}
+
+async function revertToBefore(git, cwd, before, mode) {
+  const mid = await readCheckout(git, cwd)
+  if (mid.problem || mid.busy.some((name) => name.startsWith('rebase-'))) await git(['rebase', '--abort'])
+  if (mode === 'generated') {
+    // The command never ran in this checkout, so reset and clean leave its ignored files alone.
+    await git(['reset', '-q', '--hard', before.head])
+    await git(['clean', '-f', '-d'])
+  }
+  let final = await readCheckout(git, cwd)
+  // A runner can report failure after git finished the rebase: the branch moved with no rebase left to abort.
+  if (mode === 'ordinary' && !final.problem && final.busy.length === 0 && final.status === '' && final.branch === before.branch && final.head !== before.head) {
+    await git(['reset', '-q', '--keep', before.head])
+    final = await readCheckout(git, cwd)
+  }
+  return !final.problem && final.busy.length === 0 && sameCheckout(before, final)
+}
+
 // Rebases the lane onto `base` (or a pinned `onto`); a stopped rebase is aborted and the checkout proven restored.
 export async function rebaseBranch(spec = {}, deps = {}) {
   return guarded(async () => {
@@ -503,152 +653,16 @@ export async function rebaseBranch(spec = {}, deps = {}) {
     if (colliding.length > 0) return red('dirty-worktree', { detail: 'ignored files the base tracks would be overwritten', paths: colliding.slice(0, DIRTY_PATHS_MAX) })
     const count = generated ? await git(['rev-list', '--count', `${onto}..${before.head}`]) : null
     if (count && (count.status !== 'green' || !/^\d+$/.test(count.stdout.trim()))) return unmeasured('rebase-failed', { detail: 'lane commits could not be counted' })
-    let outcome = await git([...NO_HOOKS, '-c', 'rebase.autoStash=false', 'rebase', onto])
+    const outcome = await git([...NO_HOOKS, '-c', 'rebase.autoStash=false', 'rebase', onto])
     if (generated && outcome.status === 'red') {
-      const declared = (path) => generated.paths.some((entry) => entry.endsWith('/') ? path.startsWith(entry) : path === entry)
       const conflicts = new Set()
-      let failure = null
-      for (let stops = 0; outcome.status === 'red' && stops < Number(count.stdout.trim()); stops++) {
-        const listed = await git(['diff', '--name-only', '--diff-filter=U', '-z'])
-        if (listed.status !== 'green') { failure = unmeasured('rebase-failed', { detail: 'the conflict list could not be read' }); break }
-        const paths = listed.stdout.split('\0').filter(Boolean)
-        if (!paths.length) break
-        for (const path of paths) conflicts.add(path)
-        if (!paths.every(declared)) { failure = red('rebase-conflict', { onto, conflicts: paths, regenerate: 'undeclared-path' }); break }
-        for (const path of paths) {
-          const stages = await git(['--literal-pathspecs', 'ls-files', '--unmerged', '-z', '--', path])
-          if (stages.status !== 'green') { failure = notGreen(stages, 'rebase-failed'); break }
-          const hasOurs = stages.stdout.split('\0').some((entry) => /^[0-7]+ [0-9a-f]+ 2\t/.test(entry))
-          if (hasOurs) {
-            const ours = await git(['--literal-pathspecs', 'checkout', '--ours', '--', path])
-            if (ours.status !== 'green') { failure = notGreen(ours, 'rebase-failed'); break }
-          }
-          const staged = hasOurs ? await git(['--literal-pathspecs', 'add', '--', path]) : await git(['--literal-pathspecs', 'rm', '-f', '--ignore-unmatch', '--', path])
-          if (staged.status !== 'green') { failure = notGreen(staged, 'rebase-failed'); break }
-        }
-        if (failure) break
-        outcome = await git([...NO_HOOKS, '-c', 'core.editor=true', 'rebase', '--continue'])
-        if (outcome.status === 'red') {
-          const left = await git(['diff', '--name-only', '--diff-filter=U', '-z'])
-          const empty = await git(['diff', '--cached', '--quiet'])
-          if (left.status === 'green' && left.stdout === '' && empty.status === 'green') outcome = await git([...NO_HOOKS, 'rebase', '--skip'])
-        }
+      const { failure, newHead } = await regenerateConflicts(git, outcome, Number(count.stdout.trim()), conflicts, { cwd, before, onto, generated, timeoutMs, deps })
+      if (failure) {
+        const restored = await revertToBefore(git, cwd, before, 'generated')
+        return restored && failure.reason !== 'cleanup-unproven' ? failure
+          : unmeasured('cleanup-unproven', { cause: failure.reason, detail: 'the checkout is not proven back at its pre-rebase state' })
       }
-      if (!failure && outcome.status === 'green' && conflicts.size) {
-        const rebased = await readCheckout(git, cwd)
-        let temp = null, tree = null, newHead = null
-        try {
-          if (rebased.problem) failure = notGreen(rebased.problem, 'rebase-failed')
-          else {
-            temp = realpathSync(mkdtempSync(join(tmpdir(), 'crew-regenerate-')))
-            tree = join(temp, 'tree')
-            const scratchGit = (args) => runCommand({ cwd: tree, command: 'git', args, timeoutMs }, deps)
-            const added = await git([...NO_HOOKS, 'worktree', 'add', '--detach', tree, rebased.head])
-            if (added.status !== 'green') failure = notGreen(added, 'rebase-failed')
-            else {
-              const regenerated = await runCommand({ cwd: tree, command: generated.command, args: generated.args, timeoutMs: generated.timeoutMs ?? DEFAULT_TIMEOUT_MS }, deps)
-              if (regenerated.status !== 'green') failure = regenerated.status === 'red'
-                ? red('rebase-conflict', { onto, conflicts: [...conflicts], regenerate: 'regenerate-failed', cause: regenerated.reason })
-                : { ...regenerated, conflicts: [...conflicts] }
-              else {
-                const afterCommand = await readCheckout(scratchGit, tree)
-                let entries = !afterCommand.problem && afterCommand.head === rebased.head && afterCommand.branch === 'HEAD' && afterCommand.busy.length === 0 ? parseStatus(afterCommand.status) : null
-                let changed = entries?.flatMap((entry) => entry.from === null ? [entry.path] : [entry.path, entry.from])
-                if (!changed) failure = unmeasured('rebase-failed', { detail: 'regenerated paths could not be listed' })
-                else if (!changed.every(declared)) failure = red('rebase-conflict', { onto, conflicts: [...conflicts], regenerate: 'undeclared-path' })
-                else {
-                  // A command may have force-staged ignored output; leave it in the disposable tree.
-                  for (const entry of entries.filter((item) => 'ARC'.includes(item.x))) {
-                    const ignored = await scratchGit(['check-ignore', '--no-index', '-q', '--', entry.path])
-                    if (ignored.status === 'green') {
-                      const unstaged = await scratchGit(['--literal-pathspecs', 'reset', '-q', 'HEAD', '--', entry.path])
-                      if (unstaged.status !== 'green') { failure = notGreen(unstaged, 'rebase-failed'); break }
-                    } else if (ignored.status !== 'red' || ignored.code !== 1) { failure = notGreen(ignored, 'rebase-failed'); break }
-                  }
-                  if (!failure) {
-                    const status = await scratchGit([...GIT_STATUS_ARGS])
-                    entries = status.status === 'green' ? parseStatus(status.stdout) : null
-                    changed = entries?.flatMap((entry) => entry.from === null ? [entry.path] : [entry.path, entry.from])
-                    if (!changed) failure = unmeasured('rebase-failed', { detail: 'regenerated paths could not be listed' })
-                  }
-                  if (!failure) {
-                    for (const path of new Set([...conflicts, ...changed])) {
-                      try {
-                        if (lstatSync(join(tree, path)).isFile() && /^(?:<<<<<<<|>>>>>>>)/m.test(readFileSync(join(tree, path), 'utf8'))) {
-                          failure = red('rebase-conflict', { onto, conflicts: [...conflicts], regenerate: 'conflict-markers' }); break
-                        }
-                      } catch (error) { if (error?.code !== 'ENOENT') { failure = unmeasured('rebase-failed', { detail: `cannot read ${path}` }); break } }
-                    }
-                    if (!failure && changed.length) {
-                      const staged = await scratchGit(['add', '-A', '--', '.'])
-                      const commit = staged.status === 'green'
-                        ? await scratchGit([...NO_HOOKS, 'commit', ...(rebased.head === onto ? ['-C', before.head] : ['--amend', '--no-edit'])]) : staged
-                      if (commit.status !== 'green') failure = notGreen(commit, 'rebase-failed')
-                    }
-                    if (!failure) {
-                      const head = await scratchGit(['rev-parse', 'HEAD'])
-                      if (head.status !== 'green' || !HEX_OID.test(head.stdout.trim())) failure = unmeasured('rebase-failed', { detail: 'regenerated head could not be read' })
-                      else newHead = head.stdout.trim()
-                    }
-                  }
-                }
-              }
-            }
-          }
-        } catch (error) {
-          failure = unmeasured('rebase-failed', { error: describeError(error) })
-        } finally {
-          if (temp) {
-            if (tree) await git(['worktree', 'remove', '--force', tree])
-            try { rmSync(temp, { recursive: true, force: true }) } catch {}
-            await git(['worktree', 'prune'])
-            const worktrees = await git(['worktree', 'list', '--porcelain', '-z'])
-            if (existsSync(temp) || worktrees.status !== 'green' || worktreeRegistered(worktrees.stdout, tree) !== false) failure = unmeasured('cleanup-unproven', { cause: failure?.reason ?? null, detail: 'scratch worktree removal could not be proven' })
-          }
-        }
-        if (!failure) {
-          const added = await git(['diff-tree', '-r', '--name-only', '-z', '--diff-filter=A', rebased.head, newHead])
-          if (added.status !== 'green') failure = notGreen(added, 'rebase-failed')
-          else {
-            const paths = []
-            for (const path of added.stdout.split('\0').filter(Boolean)) {
-              const parts = path.split('/')
-              for (let i = 1; i <= parts.length; i++) {
-                try {
-                  const stat = lstatSync(join(cwd, ...parts.slice(0, i)))
-                  if (i === parts.length || !stat.isDirectory()) { paths.push(path); break }
-                } catch (error) {
-                  if (error?.code !== 'ENOENT') failure = unmeasured('rebase-failed', { detail: `cannot inspect ${path}` })
-                  break
-                }
-              }
-              if (failure) break
-            }
-            if (!failure && paths.length) failure = red('dirty-worktree', { paths: paths.slice(0, DIRTY_PATHS_MAX) })
-          }
-          if (!failure) {
-            const reset = await git(['reset', '-q', '--keep', newHead])
-            if (reset.status !== 'green') failure = notGreen(reset, 'rebase-failed')
-          }
-        }
-        if (!failure) {
-          const after = await readCheckout(git, cwd)
-          const onBase = await git(['merge-base', '--is-ancestor', onto, 'HEAD'])
-          if (!after.problem && after.head === newHead && after.busy.length === 0 && after.status === '' && after.branch === before.branch && onBase.status === 'green') return { status: 'green', reason: null, head: after.head, onto, regenerated: { paths: [...conflicts] } }
-          failure = unmeasured('rebase-failed', { detail: 'the regenerated checkout could not be proven clean and on its base' })
-        }
-      }
-      if (failure || conflicts.size) {
-        const result = failure ?? notGreen(outcome, 'rebase-failed')
-        const mid = await readCheckout(git, cwd)
-        if (mid.problem || mid.busy.some((name) => name.startsWith('rebase-'))) await git(['rebase', '--abort'])
-        // The command never ran in this checkout, so reset and clean leave its ignored files alone.
-        await git(['reset', '-q', '--hard', before.head])
-        await git(['clean', '-f', '-d'])
-        const final = await readCheckout(git, cwd)
-        return final.problem || final.busy.length || !sameCheckout(before, final) || result.reason === 'cleanup-unproven'
-          ? unmeasured('cleanup-unproven', { cause: result.reason, detail: 'the checkout is not proven back at its pre-rebase state' }) : result
-      }
+      if (newHead) return { status: 'green', reason: null, head: newHead, onto, regenerated: { paths: [...conflicts] } }
     }
     if (outcome.status === 'green') {
       const after = await readCheckout(git, cwd)
@@ -657,17 +671,7 @@ export async function rebaseBranch(spec = {}, deps = {}) {
       return unmeasured('rebase-failed', { detail: 'the rebase exited 0 but the checkout could not be proven clean and on its base' })
     }
     const listed = outcome.status === 'red' ? await git(['diff', '--name-only', '--diff-filter=U', '-z']) : null
-    const mid = await readCheckout(git, cwd)
-    if (mid.problem || mid.busy.some((name) => name.startsWith('rebase-'))) {
-      await git(['rebase', '--abort'])
-    }
-    let final = await readCheckout(git, cwd)
-    // A runner can report failure after git finished the rebase: the branch moved with no rebase left to abort.
-    if (!final.problem && final.busy.length === 0 && final.status === '' && final.branch === before.branch && final.head !== before.head) {
-      await git(['reset', '-q', '--keep', before.head])
-      final = await readCheckout(git, cwd)
-    }
-    if (final.problem || final.busy.length > 0 || !sameCheckout(before, final)) {
+    if (!await revertToBefore(git, cwd, before, 'ordinary')) {
       return unmeasured('cleanup-unproven', { cause: outcome.reason, detail: 'the checkout is not proven back at its pre-rebase state' })
     }
     if (outcome.status !== 'red') return outcome

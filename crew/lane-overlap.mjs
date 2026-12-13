@@ -61,10 +61,8 @@ function recordedScope(task, lane, rows) {
   return []
 }
 
-export async function readLaneOverlap(spec, scope, { run }) {
-  const matches = new Map(), unreadable = []
-  const warn = (source, error) => unreadable.push({ source, reason: String(error?.message ?? error) })
-  const scoped = new Set(scope.map(relativePath))
+function pathMatcher(scope, warn) {
+  const matches = new Map(), scoped = new Set(scope.map(relativePath))
   if (scoped.delete(null)) warn('accepted plan scope', 'contains a path that is not repo-relative or is not readable as UTF-8')
   const add = (holder, paths, source, pr) => {
     let invalid = false
@@ -77,6 +75,10 @@ export async function readLaneOverlap(spec, scope, { run }) {
     }
     if (invalid) warn(source, 'contains an invalid repository path')
   }
+  return { matches, add }
+}
+
+function overlapReaders(cwd, run, warn) {
   const command = async (cwd, name, args) => {
     const result = await run({ cwd, command: name, args, timeoutMs: 30_000 })
     if (result?.status !== 'green' || typeof result.stdout !== 'string') {
@@ -90,21 +92,13 @@ export async function readLaneOverlap(spec, scope, { run }) {
     if (!repo || !repoName.test(repo)) throw new Error('origin does not identify a github.com repository')
     return repo
   }
-  let repo, common
-  try { repo = await repository(spec.cwd) } catch (error) { warn('open PR list', error) }
-  const commonDir = (cwd) => readGitCommonDir((args) => git(cwd, args), {
-    realpath: realpathSync, onInvalid: () => new Error('Git common directory is not absolute'),
-  })
-  const [owner, name] = repo?.split('/') ?? []
-  const prs = new Map(), holders = new Map()
-  const self = (pr) => pr.headRepo === repo && pr.branch === spec.branch
-  const prUrl = (number) => `https://github.com/${repo}/pull/${number}`
-  const pages = async (source, query, fields, connection, record) => {
+  const pages = async (repo, source, query, fields, connection, record) => {
+    const [owner, name] = repo.split('/')
     const cursors = new Set(), seen = new Set()
     let cursor, count, defect
     try {
       do {
-        const text = await command(spec.cwd, 'gh', ['api', 'graphql', '--hostname', 'github.com', '-f', `query=${query}`,
+        const text = await command(cwd, 'gh', ['api', 'graphql', '--hostname', 'github.com', '-f', `query=${query}`,
           '-f', `owner=${owner}`, '-f', `name=${name}`, ...fields, ...(cursor ? ['-f', `cursor=${cursor}`] : [])])
         const reply = JSON.parse(text)
         if (reply?.errors?.length) throw new Error(reply.errors[0]?.message ?? 'GraphQL returned errors')
@@ -126,14 +120,30 @@ export async function readLaneOverlap(spec, scope, { run }) {
       return true
     } catch (error) { warn(source, error); return false }
   }
-  const complete = repo && await pages('open PR list', PRS, [], (repo) => repo?.pullRequests, (node, seen) => {
+  return { git, repository, pages }
+}
+
+async function collectOpenPrs(cwd, { repository, pages }, warn) {
+  let repo
+  try { repo = await repository(cwd) } catch (error) { warn('open PR list', error) }
+  const prs = new Map()
+  const complete = repo && await pages(repo, 'open PR list', PRS, [], (repo) => repo?.pullRequests, (node, seen) => {
     const { number, headRefName: branch, headRepository } = node ?? {}
     const headRepo = headRepository?.nameWithOwner
     if (!prNumber(number) || typeof branch !== 'string' || !branch || (headRepository !== null && (typeof headRepo !== 'string' || !repoName.test(headRepo)))) return null
     if (!seen.has(number)) prs.set(number, { number, branch, headRepo: headRepo?.toLowerCase() })
     return number
   })
+  return { repo, prs, complete }
+}
 
+async function collectPeerHolders(spec, { repo, prs, complete }, { git, repository }, add, warn) {
+  const holders = new Map()
+  let common
+  const commonDir = (cwd) => readGitCommonDir((args) => git(cwd, args), {
+    realpath: realpathSync, onInvalid: () => new Error('Git common directory is not absolute'),
+  })
+  const prUrl = (number) => `https://github.com/${repo}/pull/${number}`
   const root = resolve(spec.taskDir, '../../..')
   let entries = []
   try { entries = readdirSync(root).sort() } catch (error) { warn('live lane enumeration', error) }
@@ -202,10 +212,14 @@ export async function readLaneOverlap(spec, scope, { run }) {
     } catch (error) { warn(diffSource, error) }
   }
 
+  return holders
+}
+
+async function collectPrFiles(branch, { repo, prs }, holders, pages, add) {
   for (const pr of prs.values()) {
-    if (self(pr)) continue
+    if (pr.headRepo === repo && pr.branch === branch) continue
     const holder = holders.get(pr.number) ?? `pr:${pr.number}`, source = `PR #${pr.number} files`
-    await pages(source, FILES, ['-F', `number=${pr.number}`], (repo) => {
+    await pages(repo, source, FILES, ['-F', `number=${pr.number}`], (repo) => {
       const pull = repo?.pullRequest
       return pull?.state === 'OPEN' && isObject(pull.files) ? { ...pull.files, totalCount: pull.changedFiles } : null
     }, (node) => {
@@ -214,5 +228,15 @@ export async function readLaneOverlap(spec, scope, { run }) {
       return path
     })
   }
+}
+
+export async function readLaneOverlap(spec, scope, { run }) {
+  const unreadable = []
+  const warn = (source, error) => unreadable.push({ source, reason: String(error?.message ?? error) })
+  const { matches, add } = pathMatcher(scope, warn)
+  const readers = overlapReaders(spec.cwd, run, warn)
+  const open = await collectOpenPrs(spec.cwd, readers, warn)
+  const holders = await collectPeerHolders(spec, open, readers, add, warn)
+  await collectPrFiles(spec.branch, open, holders, readers.pages, add)
   return { matches: [...matches.values()].sort((a, b) => a.holder.localeCompare(b.holder) || a.path.localeCompare(b.path)), unreadable }
 }

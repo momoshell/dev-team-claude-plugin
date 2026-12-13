@@ -457,6 +457,156 @@ export function prepareBaseProof({ cwd, base, lane, timeoutMs = PROOF_TIMEOUT_DE
   }
 }
 
+const rejectRow = (cwd, test, entry, checkout) => checkout.rejected?.get(testKey(test)) ?? pathReason(cwd, checkout.root, test, entry)
+
+function copyRowFiles(entries, checkouts, fallback, { cwd, rows, tests }) {
+  const runners = new Map(), setups = new Map(), copiedPaths = new Map()
+  for (const [i, row] of rows.entries()) {
+    const index = matchedIndex(row.file, entries), entry = entries[index]
+    const checkout = checkouts?.get(index) ?? fallback
+    row.reason ??= rejectRow(cwd, tests[i], entry, checkout)
+    if (row.reason) continue
+    if (entry) runners.set(row, { entry, checkout })
+    if (entry?.setup) setups.set(entry, checkout)
+    if (!copiedPaths.has(checkout)) copiedPaths.set(checkout, new Set())
+    for (const p of testPaths(tests[i])) {
+      const dest = join(checkout.root, p)
+      mkdirSync(dirname(dest), { recursive: true })
+      copyFileSync(join(cwd, p), dest)
+      copiedPaths.get(checkout).add(p)
+    }
+  }
+  return { runners, setups, copiedPaths }
+}
+
+function classifyBaseFailure(test, run, copied) {
+  const output = [run.stdout, run.stderr]
+  const names = (path) => output.some((stream) => typeof stream === 'string' && stream.includes(path))
+  if (testPaths(test).some(names)) return 'base-test-uncompilable'
+  return [...copied].some(names) ? 'base-does-not-build' : 'base-build-unmeasured'
+}
+
+async function runnerSide(row, side, { entry, checkout, report, test, copied }, { cwd, baseRef, timeoutMs, runCommand }) {
+  const { root, run: runInTree } = checkout, dir = side === 'base' ? root : cwd
+  const values = entryValues(row.file, row.title, report)
+  const [command, ...args] = entryCommand(entry.run, values)
+  const run = await runInTree({ cwd: dir, command, args, timeoutMs }, runCommand)
+  if (run.status === 'unmeasured') { row[side] = { state: null, reason: run.reason }; row.reason = run.reason; return false }
+  const { bytes, xml, events } = readJUnitReport(report)
+  if (side === 'base' && run.status === 'green' && xml !== undefined && events === null) {
+    row.base = { state: null, reason: 'base-report-malformed', reportBytes: bytes.length, reportHead: xml.match(/^.{0,500}/su)[0] }
+    return true
+  }
+  const hits = titleHits(events, row.title)
+  let listing
+  if ((xml === undefined || events?.length === 0) && entry.list) {
+    const [command, ...args] = entryCommand(entry.list, values)
+    listing = await runInTree({ cwd: dir, command, args, timeoutMs }, runCommand)
+  }
+  const candidates = events?.length ? events.flatMap(eventTitles) : (listing?.status === 'green' ? listing.stdout.split('\n').map((line) => line.trim()).filter(Boolean) : [])
+  row[side] = hits?.length ? testState(hits)
+    : events || (xml === undefined && (run.status === 'green' || (run.status === 'red' && listing?.status === 'green')))
+      ? { state: null, reason: 'title-unmatched', nearest: nearestTitle(candidates, row.title) }
+      : { state: null, reason: side === 'base' ? 'base-does-not-build' : 'no-report' }
+  if (side === 'base' && row.base.reason === 'base-does-not-build') {
+    if (xml === undefined && entry.manifest && await packageAbsent(cwd, baseRef, row.file, entry.manifest, timeoutMs, runCommand)) row.base.reason = 'base-package-absent'
+    else if (xml === undefined && entry.newTestFile === true && await commitAbsent(cwd, baseRef, row.file, timeoutMs, runCommand)) row.base.reason = 'base-test-absent'
+    else row.base.reason = classifyBaseFailure(test, run, copied)
+  }
+  return true
+}
+
+async function nodeTestRows(rows, fallback, { cwd, timeoutMs, runCommand }) {
+  for (const [file, fileRows] of Map.groupBy(rows, (row) => row.file)) {
+    const { root, run: runBase } = fallback
+    const hits = (events, dir, row) => events.filter((e) => {
+      if (e?.name !== row.title || typeof e.file !== 'string') return false
+      try { return relative(realpathSync(dir), realpathSync(e.file)).split(sep).join('/') === row.file } catch { return false }
+    })
+    const runs = {}
+    for (const [side, dir] of [['base', root], ['build', cwd]]) {
+      const commandRunner = side === 'base' ? (spec) => runBase(spec, runCommand) : runCommand
+      const run = await testEvents({ cwd: dir, files: [file], timeoutMs }, { runSuite: commandRunner })
+      if (run.status === 'unmeasured') {
+        for (const row of fileRows) { row[side] = { state: null, reason: run.reason }; row.reason = run.reason }
+        break
+      }
+      runs[side] = run.events
+      for (const row of fileRows) row[side] = testState(hits(run.events, dir, row))
+    }
+    if (!runs.build) continue
+    for (const row of fileRows) {
+      const a = hits(runs.base, root, row), b = hits(runs.build, cwd, row)
+      const identity = a.length === 1 && b.length === 1 && Number.isInteger(a[0].line) && Number.isInteger(a[0].column) && a[0].line === b[0].line && a[0].column === b[0].column
+      row.proven = row.base.state === 'red' && row.build.state === 'green' && identity
+      row.reason = row.proven ? null : row.base.state !== 'red' ? 'proof-not-red-on-base' : 'proof-not-green'
+    }
+  }
+}
+
+async function measure(entries, checkouts, fallback, ctx) {
+  const { rows, tests, timeoutMs, runCommand } = ctx
+  const { runners, setups, copiedPaths } = copyRowFiles(entries, checkouts, fallback, ctx)
+  for (const [entry, { root, run }] of setups) {
+    const [command, ...args] = splitCommand(entry.setup)
+    const setup = await run({ cwd: root, command, args, timeoutMs }, runCommand)
+    if (setup.status !== 'green') return unmeasured(setup.status === 'red' ? 'setup-failed' : setup.reason)
+  }
+  const reports = new Map()
+  for (const [i, row] of rows.entries()) {
+    if (!runners.has(row) || row.reason) continue
+    const { entry, checkout } = runners.get(row)
+    if (!reports.has(checkout)) reports.set(checkout, mkdtempSync(join(checkout.tmp, 'reports-')))
+    for (const side of ['base', 'build']) {
+      const report = join(reports.get(checkout), `report-${i}-${side}.xml`)
+      const canContinue = await runnerSide(row, side, { entry, checkout, report, test: tests[i], copied: copiedPaths.get(checkout) }, ctx)
+      if (!canContinue) break
+    }
+    if (row.reason) continue
+    const baseProven = row.base.state === 'red' || row.base.reason === 'base-package-absent' || row.base.reason === 'base-test-absent'
+    row.proven = baseProven && row.build.state === 'green'
+    row.reason = row.proven ? null : !baseProven ? 'proof-not-red-on-base' : 'proof-not-green'
+  }
+  await nodeTestRows(rows.filter((r) => !r.reason && !runners.has(r)), fallback, ctx)
+  return rows.every((r) => r.proven) ? { status: 'green', reason: null } : { status: 'red', reason: 'proof-unproven' }
+}
+
+async function usePreparedBase(commit, lane, deps, ctx, cold, recordBuild) {
+  const { cwd, tests, rows, timeoutMs, output } = ctx
+  const use = async (warm) => {
+    const config = await warm.config, entries = config?.entries ?? []
+    const selected = matchedBuilds(tests, entries)
+    if (!selected.size) {
+      const cleanup = await warm.dispose()
+      captureProofOutput(output, warm.output)
+      return cleanup
+    }
+    let failures
+    const consumed = await warm.consume(selected, tests, (checkouts, failed) => {
+      failures = failed
+      // Names can change after filtered preparation. Never run a newly runnable row on an unbuilt tree.
+      for (const test of tests) {
+        const index = matchedIndex(test.file, entries), checkout = checkouts.get(index)
+        if (checkout?.unbuilt && !rejectRow(cwd, test, entries[index], checkout)) checkouts.delete(index)
+      }
+      if (!checkouts.size) return null
+      if (rows.every(({ file }) => checkouts.has(matchedIndex(file, entries)))) return measure(entries, checkouts, undefined, ctx)
+      return cold(checkouts, config, failures)
+    })
+    captureProofOutput(output, warm.output)
+    if (!consumed) return undefined
+    recordBuild(consumed.build)
+    return consumed.result ?? await cold(null, undefined, failures)
+  }
+  const prepared = deps.preparedBase
+  const matching = prepared && prepared.cwd === cwd && prepared.base === commit
+  const result = prepared ? (matching ? await use(prepared) : await prepared.dispose()) : undefined
+  if (commit && (matching ? result === undefined : !result)) {
+    return use(prepareBaseProof({ cwd, base: commit, lane, timeoutMs, tests }, deps))
+  }
+  return result
+}
+
 export async function proveTests(input = {}, deps = {}) {
   const output = proofOutput()
   const run = deps.runSuite ?? runSuite
@@ -468,18 +618,18 @@ export async function proveTests(input = {}, deps = {}) {
     const commit = await resolveProofBase(run, cwd, base, timeoutMs), baseRef = commit ?? base
     const notRun = () => ({ state: null, reason: 'not-run' })
     rows = tests.map(({ file, title }) => ({ file, title, base: notRun(), build: notRun(), proven: false, reason: null }))
-    const reject = (test, entry, checkout) => checkout.rejected?.get(testKey(test)) ?? pathReason(cwd, checkout.root, test, entry)
+    const ctx = { cwd, rows, tests, baseRef, timeoutMs, runCommand, output }
     const cold = (checkouts, expectedConfig, failures) => useBaseWorktree({ cwd, base: baseRef, timeoutMs, runCommand, onWorktreeSetup: deps.onWorktreeSetup, expectedConfig }, async (fallback, setup) => {
       const { entries } = fallback
       // A runnable build miss keeps the cold fallback; a rejected row does not discard another entry's build.
       if (checkouts?.size && tests.some((test) => {
         const index = matchedIndex(test.file, entries)
-        return entries[index]?.build && !checkouts.has(index) && !reject(test, entries[index], fallback)
+        return entries[index]?.build && !checkouts.has(index) && !rejectRow(cwd, test, entries[index], fallback)
       })) checkouts = null
       let needsSetup = false, failedSetup
       for (const [i, row] of rows.entries()) {
         const index = matchedIndex(row.file, entries), checkout = checkouts?.get(index) ?? fallback
-        row.reason = reject(tests[i], entries[index], checkout)
+        row.reason = rejectRow(cwd, tests[i], entries[index], checkout)
         if (!row.reason && checkout === fallback) {
           needsSetup = true
           failedSetup ??= failures?.get(index)
@@ -489,129 +639,9 @@ export async function proveTests(input = {}, deps = {}) {
         const failed = failedSetup ?? await setup()
         if (failed) return failed
       }
-      return measure(entries, checkouts, fallback)
+      return measure(entries, checkouts, fallback, ctx)
     })
-    const measure = async (entries, checkouts, fallback) => {
-      const runners = new Map(), setups = new Map(), copiedPaths = new Map()
-      for (const [i, row] of rows.entries()) {
-        const index = matchedIndex(row.file, entries), entry = entries[index]
-        const checkout = checkouts?.get(index) ?? fallback
-        row.reason ??= reject(tests[i], entry, checkout)
-        if (row.reason) continue
-        if (entry) runners.set(row, { entry, checkout })
-        if (entry?.setup) setups.set(entry, checkout)
-        if (!copiedPaths.has(checkout)) copiedPaths.set(checkout, new Set())
-        for (const p of testPaths(tests[i])) {
-          const dest = join(checkout.root, p)
-          mkdirSync(dirname(dest), { recursive: true })
-          copyFileSync(join(cwd, p), dest)
-          copiedPaths.get(checkout).add(p)
-        }
-      }
-      for (const [entry, { root, run }] of setups) {
-        const [command, ...args] = splitCommand(entry.setup)
-        const setup = await run({ cwd: root, command, args, timeoutMs }, runCommand)
-        if (setup.status !== 'green') return unmeasured(setup.status === 'red' ? 'setup-failed' : setup.reason)
-      }
-      const reports = new Map()
-      for (const [i, row] of rows.entries()) {
-        if (!runners.has(row) || row.reason) continue
-        const { entry, checkout } = runners.get(row), { root, tmp, run: runInTree } = checkout
-        if (!reports.has(checkout)) reports.set(checkout, mkdtempSync(join(tmp, 'reports-')))
-        for (const [side, dir] of [['base', root], ['build', cwd]]) {
-          const report = join(reports.get(checkout), `report-${i}-${side}.xml`)
-          const values = entryValues(row.file, row.title, report)
-          const [command, ...args] = entryCommand(entry.run, values)
-          const run = await runInTree({ cwd: dir, command, args, timeoutMs }, runCommand)
-          if (run.status === 'unmeasured') { row[side] = { state: null, reason: run.reason }; row.reason = run.reason; break }
-          const { bytes, xml, events } = readJUnitReport(report)
-          if (side === 'base' && run.status === 'green' && xml !== undefined && events === null) {
-            row.base = { state: null, reason: 'base-report-malformed', reportBytes: bytes.length, reportHead: xml.match(/^.{0,500}/su)[0] }
-            continue
-          }
-          const hits = titleHits(events, row.title)
-          let listing
-          if ((xml === undefined || events?.length === 0) && entry.list) {
-            const [command, ...args] = entryCommand(entry.list, values)
-            listing = await runInTree({ cwd: dir, command, args, timeoutMs }, runCommand)
-          }
-          const candidates = events?.length ? events.flatMap(eventTitles) : (listing?.status === 'green' ? listing.stdout.split('\n').map((line) => line.trim()).filter(Boolean) : [])
-          row[side] = hits?.length ? testState(hits) : events || (xml === undefined && (run.status === 'green' || (run.status === 'red' && listing?.status === 'green'))) ? { state: null, reason: 'title-unmatched', nearest: nearestTitle(candidates, row.title) } : { state: null, reason: side === 'base' ? 'base-does-not-build' : 'no-report' }
-          if (side === 'base' && xml === undefined && row.base.reason === 'base-does-not-build' && entry.manifest && await packageAbsent(cwd, baseRef, row.file, entry.manifest, timeoutMs, runCommand)) row.base.reason = 'base-package-absent'
-          if (side === 'base' && xml === undefined && row.base.reason === 'base-does-not-build' && entry.newTestFile === true && await commitAbsent(cwd, baseRef, row.file, timeoutMs, runCommand)) row.base.reason = 'base-test-absent'
-          if (side === 'base' && row.base.reason === 'base-does-not-build') {
-            const output = [run.stdout, run.stderr]
-            const names = (path) => output.some((stream) => typeof stream === 'string' && stream.includes(path))
-            if (testPaths(tests[i]).some(names)) row.base.reason = 'base-test-uncompilable'
-            else if (![...copiedPaths.get(checkout)].some(names)) row.base.reason = 'base-build-unmeasured'
-          }
-        }
-        if (row.reason) continue
-        const baseProven = row.base.state === 'red' || row.base.reason === 'base-package-absent' || row.base.reason === 'base-test-absent'
-        row.proven = baseProven && row.build.state === 'green'
-        row.reason = row.proven ? null : !baseProven ? 'proof-not-red-on-base' : 'proof-not-green'
-      }
-      const files = [...new Set(rows.filter((r) => !r.reason && !runners.has(r)).map((r) => r.file))]
-      for (const file of files) {
-        const { root, run: runBase } = fallback
-        const fileRows = rows.filter((r) => !r.reason && !runners.has(r) && r.file === file)
-        const hits = (events, dir, row) => events.filter((e) => {
-          if (e?.name !== row.title || typeof e.file !== 'string') return false
-          try { return relative(realpathSync(dir), realpathSync(e.file)).split(sep).join('/') === row.file } catch { return false }
-        })
-        const runs = {}
-        for (const [side, dir] of [['base', root], ['build', cwd]]) {
-          const commandRunner = side === 'base' ? (spec) => runBase(spec, runCommand) : runCommand
-          const run = await testEvents({ cwd: dir, files: [file], timeoutMs }, { runSuite: commandRunner })
-          if (run.status === 'unmeasured') {
-            for (const row of fileRows) { row[side] = { state: null, reason: run.reason }; row.reason = run.reason }
-            break
-          }
-          runs[side] = run.events
-          for (const row of fileRows) row[side] = testState(hits(run.events, dir, row))
-        }
-        if (!runs.build) continue
-        for (const row of fileRows) {
-          const a = hits(runs.base, root, row), b = hits(runs.build, cwd, row)
-          const identity = a.length === 1 && b.length === 1 && Number.isInteger(a[0].line) && Number.isInteger(a[0].column) && a[0].line === b[0].line && a[0].column === b[0].column
-          row.proven = row.base.state === 'red' && row.build.state === 'green' && identity
-          row.reason = row.proven ? null : row.base.state !== 'red' ? 'proof-not-red-on-base' : 'proof-not-green'
-        }
-      }
-      return rows.every((r) => r.proven) ? { status: 'green', reason: null } : { status: 'red', reason: 'proof-unproven' }
-    }
-    const prepared = deps.preparedBase
-    const use = async (warm) => {
-      if (!warm) return null
-      const config = await warm.config, entries = config?.entries ?? []
-      const selected = matchedBuilds(tests, entries)
-      if (!selected.size) {
-        const cleanup = await warm.dispose()
-        captureProofOutput(output, warm.output)
-        return cleanup
-      }
-      let failures
-      const consumed = await warm.consume(selected, tests, (checkouts, failed) => {
-        failures = failed
-        // Names can change after filtered preparation. Never run a newly runnable row on an unbuilt tree.
-        for (const test of tests) {
-          const index = matchedIndex(test.file, entries), checkout = checkouts.get(index)
-          if (checkout?.unbuilt && !reject(test, entries[index], checkout)) checkouts.delete(index)
-        }
-        if (!checkouts.size) return null
-        if (rows.every(({ file }) => checkouts.has(matchedIndex(file, entries)))) return measure(entries, checkouts)
-        return cold(checkouts, config, failures)
-      })
-      captureProofOutput(output, warm.output)
-      if (!consumed) return undefined
-      build = consumed.build
-      return consumed.result ?? await cold(null, undefined, failures)
-    }
-    const matching = prepared && prepared.cwd === cwd && prepared.base === commit
-    if (prepared) result = matching ? await use(prepared) : await prepared.dispose()
-    if (commit && (matching ? result === undefined : !result)) {
-      result = await use(prepareBaseProof({ cwd, base: commit, lane: input.lane, timeoutMs, tests }, deps))
-    }
+    result = await usePreparedBase(commit, input.lane, deps, ctx, cold, (entries) => { build = entries })
     result ??= await cold()
   } catch { result = unmeasured('runner-threw') }
   const { stdout, stderr, ...credit } = output

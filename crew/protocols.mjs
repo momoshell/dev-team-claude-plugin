@@ -92,12 +92,10 @@ function sections(body) {
   return { parts, repeated, askQuotes }
 }
 
-// Returns { fields, body, ask, paths, issues, defects }. An empty defects list is a brief code can start.
-export function parseBrief(text) {
-  const lines = String(text ?? '').replace(/\r\n/g, '\n').split('\n')
-  if (lines[0]?.trim() !== '---') return { fields: null, body: null, ask: [], paths: [], issues: [], defects: ['the brief does not open with a --- frontmatter block'] }
+function briefFrontmatter(lines) {
+  if (lines[0]?.trim() !== '---') return { fields: null, end: -1, defects: ['the brief does not open with a --- frontmatter block'] }
   const end = lines.findIndex((line, index) => index > 0 && line.trim() === '---')
-  if (end < 0) return { fields: null, body: null, ask: [], paths: [], issues: [], defects: ['the frontmatter block is never closed with ---'] }
+  if (end < 0) return { fields: null, end, defects: ['the frontmatter block is never closed with ---'] }
   const fields = {}
   const defects = []
   for (const line of lines.slice(1, end)) {
@@ -112,7 +110,6 @@ export function parseBrief(text) {
     fields[pair[1]] = value(pair[2])
   }
   for (const key of BRIEF_FIELDS) if (!['out_of_scope', 'mechanical', 'generated', 'regenerate'].includes(key) && !Object.hasOwn(fields, key)) defects.push(`missing field ${key}`)
-  const body = lines.slice(end + 1).join('\n')
   if (typeof fields.source !== 'string' || !fields.source) defects.push('source names the issue or operator command the lane starts from')
   if (fields.closes !== null && !(Number.isSafeInteger(fields.closes) && fields.closes > 0)) defects.push('closes is null or one issue number')
   if (Object.hasOwn(fields, 'mechanical')) {
@@ -131,14 +128,19 @@ export function parseBrief(text) {
   for (const key of ['regenerate']) {
     if (typeof fields[key] === 'string' && /["'\\]/.test(fields[key])) defects.push(`${key} is split on whitespace and run without a shell: quotes and backslashes are refused`)
   }
+  return { fields, defects, end }
+}
+
+function briefBody(body, fields) {
+  const defects = [], lines = body.split('\n')
   const { parts, repeated, askQuotes } = sections(body)
   if (repeated.length) defects.push(`the body repeats ${[...new Set(repeated)].join(', ')}; the driver reads only the first`)
-  for (const line of body.split('\n')) {
+  for (const line of lines) {
     if (/^ {0,3}#{1,2}\s+/.test(line)) break
     if (line.trim()) defects.push(`the body holds only ## The ask and ## Context: ${line}`)
   }
   for (const heading of parts.keys()) {
-    if (!['## The ask', '## Context'].includes(heading)) defects.push(`the body holds only ## The ask and ## Context: ${body.split('\n').find((line) => line.trim() === heading)}`)
+    if (!['## The ask', '## Context'].includes(heading)) defects.push(`the body holds only ## The ask and ## Context: ${lines.find((line) => line.trim() === heading)}`)
   }
   const issue = typeof fields.source === 'string' && ISSUE_SOURCE.test(fields.source)
   if (typeof fields.source === 'string' && fields.source.startsWith('issue') && !issue) defects.push("source is issue N, or the operator's request")
@@ -166,18 +168,28 @@ export function parseBrief(text) {
   }
   if (!hasItem) defects.push('the body has no ## Context with at least one pointer')
   // Quoted ask lines are the source's words and bind nothing; only `closes` reaches the bound-issue slot.
-  const stray = body.split('\n').flatMap((line, index) => askQuotes.has(index) ? [] : (line.match(/#\d+/g) ?? []))
+  const stray = lines.flatMap((line, index) => askQuotes.has(index) ? [] : (line.match(/#\d+/g) ?? []))
   if (stray.length) defects.push(`the body names ${stray.join(', ')}; write "issue N" or "PR N", because closes is the only issue binding`)
   const blocks = []
   let previous = -2
   for (const i of askQuotes) {
-    const text = lines[end + 1 + i].replace(/^ {0,3}>[ \t]?/, '')
+    const text = lines[i].replace(/^ {0,3}>[ \t]?/, '')
     if (i === previous + 1) blocks.at(-1).text += `\n${text}`
-    else blocks.push({ line: end + 2 + i, text })
+    else blocks.push({ line: i + 1, text })
     previous = i
   }
-  const quotedAsk = blocks.filter(({ text }) => /[\p{L}\p{N}]/u.test(text))
-  return { fields, body, ask: quotedAsk, paths: [...paths], issues: [...issues], defects }
+  return { ask: blocks.filter(({ text }) => /[\p{L}\p{N}]/u.test(text)), paths: [...paths], issues: [...issues], defects }
+}
+
+// Returns { fields, body, ask, paths, issues, defects }. An empty defects list is a brief code can start.
+export function parseBrief(text) {
+  const lines = String(text ?? '').replace(/\r\n/g, '\n').split('\n')
+  const { fields, defects, end } = briefFrontmatter(lines)
+  if (!fields) return { fields, body: null, ask: [], paths: [], issues: [], defects }
+  const body = lines.slice(end + 1).join('\n')
+  const parsed = briefBody(body, fields)
+  for (const quote of parsed.ask) quote.line += end + 1
+  return { fields, body, ...parsed, defects: [...defects, ...parsed.defects] }
 }
 
 const nonempty = (v) => typeof v === 'string' && v !== ''
@@ -314,7 +326,10 @@ const FINDING_ID = /^[A-Za-z0-9_-]{1,64}$/
 const OUTWARD_KINDS = Object.freeze(['entry-point', 'reader', 'silent', 'order', 'docs'])
 const OUTWARD_FIELDS = Object.freeze(['id', 'kind', 'location', 'other', 'summary', 'fix'])
 const OUTWARD_REASONS = Object.freeze(['turn-failed', 'turn-refused', 'turn-timeout', 'authentication-failed', 'integrity-check-failed', 'return-unreadable', 'return-empty', 'return-invalid-json', 'return-wrong-id', 'return-not-done', 'report-refused'])
-const citation = (value) => Boolean(/^([^\x00-\x1f\x7f]+):[1-9]\d*$/.exec(value)?.[1].trim())
+const citation = (value) => {
+  const match = /^([^\x00-\x1f\x7f]+):([1-9]\d*)(?:-([1-9]\d*))?$/.exec(value)
+  return Boolean(match?.[1].trim() && (match[3] === undefined || BigInt(match[2]) <= BigInt(match[3])))
+}
 const validOutwardItems = (items) => Array.isArray(items) && items.every((item) => plain(item)
   && Object.keys(item).length === OUTWARD_FIELDS.length && OUTWARD_FIELDS.every((key) => nonempty(item[key]) && item[key].trim())
   && OUTWARD_KINDS.includes(item.kind) && citation(item.location) && citation(item.other))
@@ -423,7 +438,7 @@ export function validateEnvelope(role, envelope, { archived = false, prior = [],
     if (nonempty(envelope.summary) && !envelope.summary.trim()) defects.push('outward review summary is nonblank')
     if (envelope.status !== 'done') defects.push('outward review status must be done')
     if (!plain(envelope.details) || Object.keys(envelope.details).length !== 1 || !validOutwardItems(envelope.details.items)) {
-      defects.push(`details must contain only items: a list of {${OUTWARD_FIELDS.join(', ')}} with nonblank strings, kind one of ${OUTWARD_KINDS.join(', ')}, and location and other as path:line with positive lines`)
+      defects.push(`details must contain only items: a list of {${OUTWARD_FIELDS.join(', ')}} with nonblank strings, kind one of ${OUTWARD_KINDS.join(', ')}, and location and other as path:line or path:start-end with positive lines and start <= end`)
     }
     return { envelope, defects }
   }

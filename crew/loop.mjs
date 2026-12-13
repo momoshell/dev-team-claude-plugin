@@ -38,7 +38,7 @@ import { captureCheckpoint, measureWorktreeTree } from './checkpoint.mjs'
 import {
   CHECK_REASONS, DIRTY_PATHS_MAX, FINISH_REVIEW_ROUNDS, MAX_CI_REPAIRS, checkRepublish, ciActions, commitChanges, openPullRequest, parseStatus, predictConflict, proofRetryTimeoutMs, pushCiRepair, pushRepublish, rebaseBranch, retryRefLock, runSuite, updateRepublishedBody, validFastChecks, validGenerated, validReviewPartLines, validSuiteSlots, validTimeout, waitForRequiredChecks,
 } from './checks.mjs'
-import { HEX_OID, describeError as describe, GIT_STATUS_ARGS, gitRepoState, isObject as object, mergeReviewFindings, parseJournalRows, REPO_VIOLATIONS, REVIEW_DIFF_FLAGS } from './lane-core.mjs'
+import { HEX_OID, describeError as describe, GIT_STATUS_ARGS, gitRepoState, isObject as object, mergeReviewFindings, oneLine, parseJournalRows, REPO_VIOLATIONS, REVIEW_DIFF_FLAGS } from './lane-core.mjs'
 import { readLaneOverlap } from './lane-overlap.mjs'
 import { OnboardRefusal, readRegular, requireOnboarded, SUITE_TIMEOUT_DEFAULT_MS, validEnvironmentSignatures, validProtectedPaths, validSuiteGate } from './onboard.mjs'
 import { prepareBaseProof, projectBlob, PROJECT_PATH, PROOF_TIMEOUT_DEFAULT_MS, proveTests, withBaseWorktree } from './proof.mjs'
@@ -313,8 +313,6 @@ function parseChangedPaths(stdout, unstaged = false) {
 function worktreeRecords(stdout) {
   return parseStatus(stdout).filter(({ y }) => y !== ' ').map(({ x, y, path, from }) => `${x}${y} ${path}${from === null ? '' : `\0${from}`}`)
 }
-
-const oneLine = (v) => String(v ?? '').replace(/\s*[\r\n]+\s*/g, ' ').trim()
 
 function briefAsk(brief) {
   const lines = brief.split(/\r?\n/)
@@ -876,6 +874,7 @@ export async function runLoop(spec, deps = {}) {
       buildBase = head
     }
     let given = openFindingsFix ? feedback.filter((item) => !item.severity) : feedback
+    let fixingOpenFindings = openFindingsFix
     for (;;) {
       if (reviewRound?.halt) return { halt: refusal(reviewRound.halt.reason) }
       let held, progressed = false
@@ -885,8 +884,6 @@ export async function runLoop(spec, deps = {}) {
       } else {
         if (role === 'builder') builderMark = null
         if (!free) rounds[role] += 1
-        const fixingOpenFindings = openFindingsFix
-        openFindingsFix = false
         const uncounted = !counted || outwardReview || fixingOpenFindings || !reviewAssignment && isFinish && role === 'reviewer' && free
         if (reviewParts) return splitReview(feedback, { reserveReview, deltaReview, recheckReview }, reviewParts, !uncounted)
         turn += 1
@@ -993,17 +990,19 @@ export async function runLoop(spec, deps = {}) {
         if (failure) return hold ? { held: { ...failure, envelope: null, ...(reviewAssignment ? { id } : {}) } } : { halt: await stop(role === 'lead' && failure.reason !== 'authentication_failed' ? 'lead-refused' : failure.reason, { role, id, ...failure }) }
         const measured = firstBefore !== null && latest.turnAfter !== null
         progressed = role === 'builder' && measured && firstBefore !== latest.turnAfter
-        if (fixingOpenFindings && checked.envelope.status !== 'done') {
-          // Only a measured no-op with no plan gap can keep the previous checked build.
+        if (openFindingsFix && checked.envelope.status !== 'done') {
+          // Only a measured no-op on the first attempt can keep the previous checked build.
           if (checked.envelope.status === 'insufficient' && !checked.envelope.details.gap && measured && !progressed) return { skippedOpenFindings: id }
           given = [{ id: 'open-findings-incomplete', summary: 'Resolve the blocker from the unfinished builder return; do not take a second pass over the open findings.', envelope: checked.envelope }, ...given]
         }
+        openFindingsFix = false
         if (!reviewAssignment) last[role] = checked.envelope
         if (role === 'builder') {
           builderMark = { changed: progressed, refunded: false }
           const notes = checked.envelope.details.notes
-          if (republish ? notes?.trim() : !published) builderNotes = !text(notes) ? undefined
-            : republish && builderNotes ? { text: `${builderNotes.text}\n\n${notes}`, file: 'task/journal.jsonl' } : { text: notes, file: `task/${returnFile}` }
+          const appendNotes = republish || fixingOpenFindings
+          if (appendNotes ? (!fixingOpenFindings || checked.envelope.status === 'done') && notes?.trim() : !published) builderNotes = !text(notes) ? undefined
+            : appendNotes && builderNotes?.text.trim() ? { text: `${builderNotes.text}\n\n${notes}`, file: 'task/journal.jsonl' } : { text: notes, file: `task/${returnFile}` }
         }
         if (hold && checked.envelope.status !== 'done') return { held: { reason: checked.envelope.status, envelope: checked.envelope } }
         // Decision seats may stop with their summary as the operator question.
@@ -1021,7 +1020,7 @@ export async function runLoop(spec, deps = {}) {
           }
           return { envelope: checked.envelope }
         }
-        if (checked.envelope.status === 'done') return { envelope: checked.envelope }
+        if (checked.envelope.status === 'done') return { envelope: checked.envelope, ...(fixingOpenFindings ? { openFindingsFix: true } : {}) }
         held = { reason: checked.envelope.status, envelope: checked.envelope }
       }
       if (hold) return { held }
@@ -1031,6 +1030,7 @@ export async function runLoop(spec, deps = {}) {
         free = true
         continue
       }
+      fixingOpenFindings = false
       // ADR-055 §12: a finish escalation with a question reaches the operator; mechanical repair returns still route to the lead or restart.
       if (singleTurn && (ciRepair || !(role === 'builder' && !isFinish && tier === 'mechanical' && held.envelope && ['insufficient', 'escalate'].includes(held.envelope.status)))) {
         if (held.envelope?.status === 'escalate' && hasQuestion(held.envelope.details?.question)) return { halt: await stop('seat-escalated', { role, reason: 'escalate', envelope: held.envelope, question: held.envelope.details.question }) }
@@ -1565,11 +1565,14 @@ export async function runLoop(spec, deps = {}) {
       : [reviewed ? suiteLine.replace('- Suite:', `- Suite on pre-rebase commit ${reviewed}:`) : suiteLine, ...earlierSuiteReruns]
     const checkMeasurements = () => [...proofLines, ...suiteMeasurements(), ...(!isFinish && tier === 'mechanical' && namedTests.length ? ['- Review: none, mechanical lane, not reviewed.'] : [])]
     let builderSummary = republish?.builderSummary ?? ''
-    const adoptBuild = ({ id, summary, details }) => {
+    const adoptBuild = ({ id, summary, details }, openFindingsFix = false) => {
       if (!fixedPlan && tier === 'mechanical') subject = details.subject
       buildId = id
       // An ordinary CI repair changes the evidence, not the published prose.
-      if (!published || republish) builderSummary = oneLine(details.summary) || oneLine(summary)
+      if (!published || republish) {
+        const how = oneLine(details.summary) || oneLine(summary)
+        builderSummary = openFindingsFix ? [builderSummary, how].filter(Boolean).join(' — ') : how
+      }
       // Every return names its own tests; an earlier turn's names never stand in for this build.
       namedTests = Array.isArray(details.tests) ? details.tests : []
       lastProved.clear()
@@ -1700,7 +1703,7 @@ export async function runLoop(spec, deps = {}) {
             : republish ? ['Proof: no test was named for this build.'] : !isFinish && !testsRequired ? ['Proof: no criterion is machine-checked.'] : ['Proof: unmeasured.']),
         ...suiteMeasurements(republish ? null : recheckSkip?.reviewed),
         ...outwardLines,
-        ...(open.length ? ['', '## Open points', ...open.map((f) => `- ${oneLine(f.summary)} (${oneLine(f.location)})`)] : []),
+        ...(open.length ? ['', '## Open points', ...open.map((f) => `- ${f.outwardId ? 'outward docs' : f.severity}: ${oneLine(f.summary)} (${oneLine(f.location)})`)] : []),
         ...(quality.length ? ['', '## Quality', ...quality] : []),
         ...planSections.flatMap((section) => ['', section]),
       ].join('\n')
@@ -1717,7 +1720,10 @@ export async function runLoop(spec, deps = {}) {
         proofLines = [PROOF_UNMEASURED]
         if (!recheck && !predictionRetry) {
           const openFindingsFix = openFix === 'builder'
-          if (!ciRepairPending && !openFindingsFix && reserveSpent && rounds.reviewer >= (seats.reviewer.rounds ?? DEFAULT_ROUNDS)) return stop('round-bound', { role: 'reviewer', reason: 'round-bound', findings: priorFindings, feedback })
+          if (!ciRepairPending && !openFindingsFix && reserveSpent && rounds.reviewer >= (seats.reviewer.rounds ?? DEFAULT_ROUNDS)) {
+            const fixFailed = openFix === 'review' && feedback.some(({ id }) => id === FAST_CHECK || id === 'proof-unproven')
+            return stop('round-bound', { ...(fixFailed ? { role: 'builder', cause: 'open-findings-fix' } : { role: 'reviewer' }), reason: 'round-bound', findings: priorFindings, feedback })
+          }
           // Initial proof uses HEAD (the builder's starting commit), except on published CI repairs.
           const proofBase = published ? rebased.onto : buildBase
           if (preparedBase && (preparedBase.base !== proofBase || preparedBase.filtered)) {
@@ -1740,7 +1746,7 @@ export async function runLoop(spec, deps = {}) {
           if (repairing || !feedback.some((item) => item?.id === WORKTREE_SYMLINK)) uncountedReview = isFinish && repairing
           repairing = false
           if (built.halt) return built.halt
-          if (!built.skippedOpenFindings) adoptBuild(built.envelope)
+          if (!built.skippedOpenFindings) adoptBuild(built.envelope, built.openFindingsFix)
           const worktree = await checkBuildPaths('build-paths', feedback)
           if (worktree.halt) return worktree.halt
           feedback = worktree.feedback

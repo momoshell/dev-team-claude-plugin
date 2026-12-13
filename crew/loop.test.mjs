@@ -183,7 +183,7 @@ function fakes(options = {}) {
       if (request.outwardReview) {
         (seen.outward ??= []).push(structuredClone(request))
         outwardHeadPending = true
-        const value = { role: request.role, id: request.id, status: 'done', summary: 'fixture', details: { items: [] } }
+        const value = { role: request.role, id: request.id, status: 'done', summary: 'fixture', details: { items: options.outwardItems ?? [] } }
         returns.set(request.returnPath, JSON.stringify(value))
         return
       }
@@ -1019,19 +1019,44 @@ test('a reserve re-review that still asks for changes or returns insufficient st
   }
 })
 
-test('a reserve re-review that passes with a red suite stops round-bound with no further builder turn', async () => {
+test('a passing reserve re-review attributes a blocked retry to the failing step', async () => {
   const red = { ...redRun(), stdout: 'not ok 1 - failing test' }
-  const f = sequenced([green(), green(), red], { review: 2, bounds: { builder: 10, reviewer: 2 } })
-  assert.deepEqual(await f.go(), stopped('round-bound'))
-  assert.equal(count(f, 'reviewer'), 3)
-  assert.equal(count(f, 'builder'), 3)
-  assert.equal(count(f, 'lead'), 0)
-  assert.equal(f.calls.filter((call) => call === 'proof').length, 3)
-  assert.equal(f.calls.includes('commit'), false)
-  assert.equal(f.calls.includes('publish'), false)
-  const observation = f.rows.findLast((row) => row.status === 'stopped').observation
-  assert.deepEqual(observation.findings, [])
-  assert.deepEqual(observation.feedback[0].failingTests, ['failing test'])
+  const point = { ...finding, id: 'open-point', severity: 'should-fix' }
+  const proofRow = { file: 'lib.test.mjs', title: 'works', base: { state: 'green' }, build: { state: 'green' }, reason: 'proof-not-red-on-base' }
+  for (const mode of ['suite-repair', 'fast-check', 'proof-unproven']) {
+    const suite = mode === 'suite-repair', fast = mode === 'fast-check'
+    let reviews = 0
+    const f = sequenced([green(), green(), suite ? red : green()], {
+      review: 2, bounds: { builder: 10, reviewer: 2 },
+      ...(fast ? { spec: { fastChecks: ['verify quick'] } } : {}),
+      edit: (v) => {
+        if (v.role === 'reviewer' && ++reviews === 3 && !suite) v.details.findings = [point]
+      },
+      proof: () => mode === 'proof-unproven' && count(f, 'builder') === 4
+        ? { status: 'red', reason: mode, rows: [{ ...proofRow, proven: false }] }
+        : { status: 'green', reason: null, rows: [{ file: proofRow.file, title: proofRow.title, proven: true }] },
+    })
+    if (fast) {
+      const run = f.deps.run
+      f.deps.run = (input) => input.command !== 'verify' ? run(input)
+        : input.cwd === f.spec.cwd && count(f, 'builder') === 4 ? red : green()
+    }
+    assert.deepEqual(await f.go(), stopped('round-bound'), mode)
+    assert.equal(count(f, 'reviewer'), 3, mode)
+    assert.equal(count(f, 'builder'), suite ? 3 : 4, mode)
+    assert.equal(count(f, 'lead'), 0, mode)
+    assert.equal(f.calls.filter((call) => call === 'proof').length, mode === 'proof-unproven' ? 4 : 3, mode)
+    assert.equal(f.calls.includes('commit'), false, mode)
+    assert.equal(f.calls.includes('publish'), false, mode)
+    const observation = f.rows.findLast((row) => row.status === 'stopped').observation
+    assert.deepEqual(observation.findings, suite ? [] : [point], mode)
+    assert.equal(observation.feedback[0].id, mode)
+    if (mode === 'proof-unproven') assert.deepEqual(observation.feedback[0].tests, [proofRow])
+    else assert.deepEqual(observation.feedback[0].failingTests, ['failing test'])
+    if (fast) assert.equal(f.rows.find(({ check }) => check === 'base-fast-check')?.result.status, 'green')
+    assert.equal(observation.role, suite ? 'reviewer' : 'builder', mode)
+    assert.equal(observation.cause, suite ? undefined : 'open-findings-fix', mode)
+  }
 })
 
 // MUTATION: let accept pass with no valid envelope and a bound or lead decision stands in for a measurement.
@@ -1165,7 +1190,7 @@ test('a judge reuses each roles pass on an unchanged recheck tree (#2412)', asyn
   assert.equal(f.inputs.length, 4)
   assert.deepEqual(f.rows.filter((r) => r.event === 'review-reused').map(({ role, tree, verdict }) => ({ role, tree, verdict })), ['reviewer', 'tech-lead', 'reviewer', 'tech-lead'].map((role) => ({ role, tree: 'e'.repeat(40), verdict: 'pass' })))
   assert.equal(f.rows.filter((r) => r.event === 'verdict' && r.status === 'reviewed').length, 2)
-  assert.match(f.seen.publish.body, /## Open points\n- reviewer note \(lib.mjs:1\)\n- tech-lead note \(lib.mjs:1\)/)
+  assert.match(f.seen.publish.body, /## Open points\n- should-fix: reviewer note \(lib.mjs:1\)\n- should-fix: tech-lead note \(lib.mjs:1\)/)
 })
 
 const EFFECTS = ['paths', 'commit', 'fetch', 'publish-paths', 'rebase', 'publish']
@@ -2311,7 +2336,7 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
       assert.equal(result.pr.url, pr.url)
       assert.equal(rows.at(-1).head, checked)
       assert.ok(body.includes(checked))
-      const points = (conflict ? [surviving, added] : [surviving, resolved]).map(({ summary, location }) => `- ${summary} (${location})`).join('\n')
+      const points = (conflict ? [surviving, added] : [surviving, resolved]).map(({ summary, location }) => `- should-fix: ${summary} (${location})`).join('\n')
       assert.equal(body.split('## Open points\n')[1]?.trimEnd().split('\n\n')[0], points)
       assert.equal(body.split('## Builder notes\n\n').length, 2)
       assert.ok(body.includes(`## Builder notes\n\n${oldNotes}${republish === 'matched' ? `\n\n${newNotes}` : ''}\n\nCloses: #12`))
@@ -3812,20 +3837,37 @@ test('the PR body states proof and suite honestly when no test is named, the lan
     const reuse = { id: 'Q1', class: 'reuse', location: 'lib.mjs:12', summary: 'Repeats the guard', better: 'Call checkInput', existing: 'guard.mjs:3-8' }
     const updated = { ...reuse, id: 'Q4', summary: 'Repeats the new guard', existing: 'guard.mjs:20' }
     const shape = { id: 'Q2', class: 'shape', location: reuse.location, summary: 'Mixes input and output', better: 'Extract readInput' }
+    const doc = { id: 'D1', kind: 'docs', location: 'lib.mjs:2-3', other: 'README.md:4-6', summary: 'Update the example', fix: 'Describe the new result' }
+    const consider = { ...finding, id: 'idea', severity: 'consider', summary: 'Consider an example' }
+    const originalNotes = 'Notes from the published build.', fixNotes = 'Notes from the touch-up.'
+    const originalHow = 'Build the published change', fixHow = 'Touch up the open points'
     let remoteHead = head, localHead = head, dirty = false, staged = false, clock = 0, successorReads = 0, polls = 0, editedBody
+    let repoState = 'original'
     const options = { spec: ciGate ? { suiteGate: 'ci', ciTimeoutMs: mode === 'ci' ? 90_000 : repair ? 60_000 : 1_000 } : finish ? finishSpec() : mechanical ? { tier: 'mechanical' } : {}, edit: (v, request) => {
       if (v.role === 'planner' && noProof) v.details.tests = []
       if (v.role === 'builder') {
         if (mechanical) v.details.subject = 'fix: mechanical'
         if (noProof || ['mechanical', 'unmeasured', 'repair'].includes(mode)) v.details.tests = []
-        if (repair) {
+        if (repair || mode === 'none') {
           dirty = request.feedback.some(({ id }) => id === 'ci-repair')
-          v.details.summary = dirty ? 'Repair the required check' : 'Build the published change'
-          if (!dirty) v.details.notes = 'Notes from the published build.'
-          else if (cancelled) v.details.notes = 'Notes from the repair.'
-          else v.details.tests = [{ file: 'lib.test.mjs', title: 'works' }]
+          const continuing = request.feedback[0]?.id === 'builder-continue'
+          const touchUp = continuing || request.feedback.some(({ id }) => id === closed.id || id === 'outward-doc-1')
+          v.details.summary = dirty ? 'Repair the required check' : touchUp ? fixHow : originalHow
+          if (mode === 'none' && touchUp) {
+            // The partial edit is undone by the time the fix is checked for review reuse.
+            repoState = continuing ? 'original' : 'partial edit'
+            if (!continuing) {
+              v.status = 'insufficient'
+              v.details.notes = 'Unfinished touch-up notes.'
+            }
+          }
+          if (!dirty && !touchUp) v.details.notes = originalNotes
+          else if (!dirty && mode === 'ci-repair') v.details.notes = fixNotes
+          else if (dirty && cancelled) v.details.notes = 'Notes from the repair.'
+          else if (dirty) v.details.tests = [{ file: 'lib.test.mjs', title: 'works' }]
         }
       }
+      if (mode === 'none' && v.role === 'reviewer') v.details.findings = [consider]
       if (mode === 'ci-repair' && v.role === 'reviewer') {
         v.details.findings = dirty ? [added] : [closed, surviving]
         v.details.closed = v.details.closed.filter(({ id }) => id === closed.id)
@@ -3835,6 +3877,7 @@ test('the PR body states proof and suite honestly when no test is named, the lan
       }
       return v
     } }
+    if (mode === 'none') Object.assign(options, { outwardItems: [doc], deps: { repoState: () => repoState } })
     // For an empty read, publication has already used the ten-minute grace.
     if (ciGate) options.publish = { status: 'green', reason: null, pr, head, ciGraceMs: empty ? 0 : 600_000 }
     if (repair || cancelled || mode === 'ci') options.deps = { now: () => clock, sleep: (ms) => { clock += Math.min(ms, 1_000) } }
@@ -3943,6 +3986,18 @@ test('the PR body states proof and suite honestly when no test is named, the lan
     assert.match(body, noProof ? /Proof: no criterion is machine-checked/ : mode === 'mechanical-named' ? /Review: none, mechanical lane, not reviewed/ : mechanical ? /Proof: mechanical lane, not reviewed/ : /Proof: unmeasured/)
     if (mode === 'mechanical-named') assert.match(body, /lib\.test\.mjs: works was red on the old source, green on the build/)
     else assert.doesNotMatch(body, /red on the old source|green on the build/)
+    if (mode === 'none') {
+      assert.ok(body.includes(`- ${doc.id} (docs): ${doc.location} <> ${doc.other}: ${doc.summary} Fix: ${doc.fix}`))
+      assert.ok(body.split('\n').includes(`How: ${originalHow} — ${fixHow}`))
+      assert.deepEqual(f.seen.publish.builderNotes, { text: originalNotes, file: 'task/builder-2.json' })
+      assert.equal(body.split('## Open points\n')[1]?.split('\n\n')[0], `- outward docs: ${doc.summary} (${doc.other})\n- consider: ${consider.summary} (${consider.location})`)
+      const builders = f.requests.filter(({ role }) => role === 'builder')
+      assert.equal(builders.length, 3)
+      assert.equal(builders[2].feedback[0].id, 'builder-continue')
+      const continued = f.rows.find(({ event, id }) => event === 'envelope' && id === builders[2].id)
+      assert.equal(continued.counted, false)
+      assert.equal(count(f, 'reviewer'), 1)
+    }
     if (ciGate) {
       for (const text of [body, f.seen.commit.body]) {
         assert.match(text, /Suite: not run in the lane \(`suiteGate: ci`\).*required checks gate the change/)
@@ -3983,16 +4038,21 @@ test('the PR body states proof and suite honestly when no test is named, the lan
         assert.deepEqual(publicationChecks.map(({ check }) => check), repair ? ['ci', 'push', 'pr-body', 'ci'] : ['ci'])
         if (repair) {
           assert.equal(publicationChecks[2].result.status, 'green')
-          assert.match(editedBody, /^How: Build the published change$/m)
-          assert.match(editedBody, /^## Builder notes\n\nNotes from the published build\.$/m)
+          const combined = mode === 'ci-repair'
+          const how = combined ? `${originalHow} — ${fixHow}` : originalHow
+          const notes = combined ? `${originalNotes}\n\n${fixNotes}` : originalNotes
+          assert.ok(body.split('\n').includes(`How: ${how}`))
+          assert.ok(editedBody.split('\n').includes(`How: ${how}`))
+          assert.deepEqual(f.seen.publish.builderNotes, { text: notes, file: combined ? 'task/journal.jsonl' : 'task/builder-2.json' })
+          assert.equal(editedBody.split('## Builder notes\n\n')[1]?.split('\n\nCloses:')[0], notes)
           assert.doesNotMatch(editedBody, /Notes from the repair/)
         }
         assert.deepEqual(f.calls.slice(f.calls.indexOf('publish') + 1).filter((call) => ['rebase', 'fetch', 'publish'].includes(call)), [])
       }
       if (mode === 'ci-repair') {
         const section = (text, heading) => text.split(`## ${heading}\n`)[1]?.split('\n\n')[0].split('\n').sort()
-        assert.deepEqual(section(body, 'Open points'), [closed, surviving].map(({ summary, location }) => `- ${summary} (${location})`).sort())
-        assert.deepEqual(section(editedBody, 'Open points'), [surviving, added].map(({ summary, location }) => `- ${summary} (${location})`).sort())
+        assert.deepEqual(section(body, 'Open points'), [closed, surviving].map(({ summary, location }) => `- should-fix: ${summary} (${location})`).sort())
+        assert.deepEqual(section(editedBody, 'Open points'), [surviving, added].map(({ summary, location }) => `- should-fix: ${summary} (${location})`).sort())
         assert.match(editedBody, /works was red on the old source, green on the build\./)
         const shapeLines = (locations) => locations.map((location) => `- reviewer (shape): lib.mjs:${location}: Mixes input and output Better: Extract readInput`)
         assert.deepEqual(section(body, 'Quality'), ['- reviewer (reuse): lib.mjs:12: Repeats the guard Better: Call checkInput Existing: guard.mjs:3-8', ...shapeLines([12, 30])].sort())

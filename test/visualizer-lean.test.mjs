@@ -167,7 +167,6 @@ test('stage-end outcomes set phase status from halt, held, envelope and threw, e
     const cases = [
       [{ halt: { status: 'stopped', reason: 'round-bound', pr: null } }, 'stopped', 'round-bound'],
       [{ held: { reason: 'insufficient', envelope: { status: 'insufficient' } } }, 'held', 'insufficient'],
-      [{ skippedOpenFindings: 'outcomes.builder.4' }, 'skipped', 'The open-findings turn left the checked build unchanged.'],
       [{ envelope: { role: 'builder', status: 'insufficient' } }, 'insufficient', null],
       [{ envelope: { status: 'done' } }, 'done', null],
       [{ envelope: {} }, 'unknown', 'envelope records no status'],

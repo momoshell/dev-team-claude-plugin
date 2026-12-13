@@ -82,7 +82,7 @@ For complexity findings, open the `summary` with one of the five tags in `refere
 | 6 | rendering joined by array position | F9 | 71% must-fix (10 of 14) |
 | 7 | vacuous tests / surviving mutations | F13 | 24% must-fix (11 of 46) |
 | 8 | plan conformance and out-of-plan edits | F12 | 0 must-fix in 5 out-of-plan |
-| 8b | complexity: a new single-caller or one-line helper; a function mixing I/O, logic and logging; a parameter used only for a log line; a parameter name disagreeing with its type; nesting growth; non-null assertions; comments narrating review history | none | unmeasured; no exhibit or yield claimed; should-fix; must-fix only when it hides a correctness defect |
+| 8b | complexity: a new single-caller or one-line helper; a function mixing I/O, logic and logging; a parameter used only for a log line; nesting growth | none | unmeasured; no exhibit or yield claimed; should-fix; must-fix only when it hides a correctness defect |
 | 9 | stale comments, docs, charters | F12 | 0 must-fix in 23 |
 | 10 | carried-forward findings | F12 | 0 must-fix in 10 |
 

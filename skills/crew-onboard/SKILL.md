@@ -208,8 +208,9 @@ the fetch fails; it does not probe seats. The probe is implemented in
    them for the lane and its finish passes. The loop runs the commands in order
    in the lane worktree after a builder turn, the path and symlink check, and
    any first-round base refresh, before per-test proof. This includes lanes
-   that require no proof tests. Of the publishing rechecks, only lock-file
-   rechecks run fast checks, after proof. A lock-file recheck runs fast checks on
+   that require no proof tests. A conflict-prediction move reruns fast checks
+   and any required proof, including during a publishing recheck. Otherwise,
+   only lock-file publishing rechecks run fast checks, after proof, on
    the clean, committed rebased head, so a command that scopes itself to the
    change must run everything on a clean tree. Unchanged-tree proof re-runs do not
    repeat fast checks. Commands split on whitespace without a shell and do not take
@@ -243,15 +244,25 @@ the fetch fails; it does not probe seats. The probe is implemented in
    is absent from the old-source commit (`base-test-absent`). Neither exception
    has a red side: a vacuous test can pass. Commands are whitespace-split
    without a shell. Optional `setup` runs after tests are copied to the base.
-   Optional `build` warms the runner's artifacts in a detached copy of the
-   base, after `worktreeSetup` and alongside the builder. Like `setup`, it
-   takes literal arguments with no title, file, or report substitutions.
-   It runs before the builder can supply test files. `run` must pick up new
-   or changed tests, recompiling as needed rather than replaying an old binary.
-   A base move discards the artifacts. There is no build-side prebuild.
-   If a selected prebuild fails or is missing, proof can run cold without it.
-   The proof check records the build outcome separately from the test rows,
-   even if the cold proof passes. Omit `build` to keep the cold path.
+   Optional `build` prepares runner artifacts alongside the builder, in entry
+   order with one detached old-source checkout per build entry. Like `setup`,
+   it takes literal arguments with no title, file or report substitutions. It
+   runs after `worktreeSetup` and before named tests are copied. `run` must pick
+   up new or changed tests, recompiling as needed rather than replaying an old
+   binary. Proof waits for build results only for entries selected by the
+   named tests and skips or cancels the rest. Unconsumed builds started before
+   test selection can survive builder retries on the same base; a base move or
+   consumption discards them. There is no
+   build-side prebuild.
+
+   Rows without a warm build share a cold checkout. If a runnable row's build
+   fails or is missing, all runnable rows fall back to that checkout. Each
+   checkout runs `worktreeSetup` unless it is already known to have no runnable
+   rows. Setup or cleanup failures are not bypassed. Builds use the effective
+   `proofTimeoutMs`; a qualifying timeout retry prepares again at twice the
+   first budget, capped at `2**31-1` ms. The proof check records the build
+   outcome separately from the test rows, even if the cold proof passes.
+   Omit `build` to keep the cold path.
    The only entry keys are `match`, `run`, `setup`, `build`, `list`, `manifest`,
    `newTestFile` and the draft-only `calibrate`. For example:
 
@@ -279,18 +290,29 @@ the fetch fails; it does not probe seats. The probe is implemented in
    each failing title reads red by JUnit `<failure>`, and cleanup succeeds.
    No probe is left in the checkout. If cleanup fails, onboarding names the
    path it kept.
-5. Commit `.crew/project.json` on the base branch named by `origin/HEAD` and push
-   it before starting a lane. `crew start` reads onboarding from the fetched
-   `origin/<base>`, so a local commit is not enough. The checkout and base must
-   have matching onboarding; proof reads runner entries from the lane's
-   old-source worktree. Re-run
-   onboarding after changing the suite, proof entries or `worktreeSetup`. Changing only
-   `suiteGate`, `ciTimeoutMs`, `suiteLock`, `suiteSlots`, `maxActiveLanes`, `suiteTimeoutMs`, `proofTimeoutMs`, `builderChecks`,
-   `verificationBoundary`, `baseGaps`, `fastChecks`, `fastChecksTimeoutMs`, `environmentSignatures`, `protectedPaths`,
-   `laneOverlapStop` or `reviewPartLines` in `.crew/project.json` does not require re-onboarding.
-   Write a brief with
-   `skills/lane-brief/SKILL.md`, then run `crew start <brief>` in the checkout.
-   The start checks the base.
+5. Commit the calibrated `.crew/project.json` on the base branch named by
+   `origin/HEAD` and push it before starting a lane. `crew start` reads the
+   checkout's working file and requires its onboarding hash to match the fetched
+   `origin/<base>`. Re-run onboarding and push after changing the suite, proof
+   entries (including `build`) or `worktreeSetup`. Proof takes runner entries
+   and setup from the old-source commit, not the start checkout.
+
+   Start snapshots the suite command and these settings from the working file:
+   `suiteGate`, `ciTimeoutMs`, `suiteLock`, `suiteSlots`, `suiteTimeoutMs`,
+   `proofTimeoutMs`, `builderChecks`, `verificationBoundary`, `baseGaps`,
+   `fastChecks`, `fastChecksTimeoutMs`, `environmentSignatures`, `protectedPaths`,
+   `laneOverlapStop` and `reviewPartLines`. The snapshot includes any personal
+   overrides to `suiteGate` and `suiteLock`. Unpushed edits to these settings can
+   affect a new lane without changing its base commit. In contrast,
+   `maxActiveLanes` is read from the owning checkout at admission, not frozen
+   in the lane. None of these settings requires re-onboarding.
+
+   Finish starts from the recorded settings but can use higher suite or proof
+   timeouts from the lane worktree when the edit will be in the Git tree under
+   check. `--accept` checks that worktree's onboarding against the base and
+   verifies the suite and timeouts against the recorded settings and measured
+   commit. Write a brief with `skills/lane-brief/SKILL.md`, then run
+   `crew start <brief>` in the checkout.
 
 `crew` on `PATH` is a launcher you set up; installing the plugin does not add
 one. Without it, run `node <dev-team clone>/bin/crew.mjs` with the same verbs.

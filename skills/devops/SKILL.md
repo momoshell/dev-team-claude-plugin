@@ -12,11 +12,17 @@ description: >-
 
 - `crew start` creates the lane worktree `dt-<lane>` beside the checkout, on a
   new branch named for the lane (`crew/start.mjs`).
-- `git worktree list` shows every worktree; a lane worktree with no lane in
-  `crew lanes --all` is an orphan to look at, not to delete blindly.
-- A merged lane's worktree is removed by `crew closeout <lane>`. By hand use
-  `git worktree remove <path>`, never `--force`: git refuses a dirty worktree,
-  and that refusal protects uncommitted work.
+- `git worktree list` shows worktrees that `crew lanes --all` may not list.
+  If start left a lane directory and journal but no spec, use
+  `crew closeout <lane> --discard` after the starter exits. It verifies the
+  start locator against Git's registration. If there is no locator, closeout
+  refuses and prints manual cleanup commands. Identify the owning checkout
+  and worktree before using them.
+- For a merged lane use `crew closeout <lane>`. By hand, use
+  `git worktree remove <path>` first; add `--force` only after saving any
+  changes. An eligible dirty discard saves and prints a checkpoint before
+  forcing removal; see [crew recovery](../crew-recovery/SKILL.md#recover-files-from-a-stop)
+  for what it saves and how to keep it.
 
 ## Pull requests
 

@@ -326,7 +326,10 @@ const FINDING_ID = /^[A-Za-z0-9_-]{1,64}$/
 const OUTWARD_KINDS = Object.freeze(['entry-point', 'reader', 'silent', 'order', 'docs'])
 const OUTWARD_FIELDS = Object.freeze(['id', 'kind', 'location', 'other', 'summary', 'fix'])
 const OUTWARD_REASONS = Object.freeze(['turn-failed', 'turn-refused', 'turn-timeout', 'authentication-failed', 'integrity-check-failed', 'return-unreadable', 'return-empty', 'return-invalid-json', 'return-wrong-id', 'return-not-done', 'report-refused'])
-const citation = (value) => Boolean(/^([^\x00-\x1f\x7f]+):[1-9]\d*$/.exec(value)?.[1].trim())
+const citation = (value) => {
+  const match = /^([^\x00-\x1f\x7f]+):([1-9]\d*)(?:-([1-9]\d*))?$/.exec(value)
+  return Boolean(match?.[1].trim() && (match[3] === undefined || BigInt(match[2]) <= BigInt(match[3])))
+}
 const validOutwardItems = (items) => Array.isArray(items) && items.every((item) => plain(item)
   && Object.keys(item).length === OUTWARD_FIELDS.length && OUTWARD_FIELDS.every((key) => nonempty(item[key]) && item[key].trim())
   && OUTWARD_KINDS.includes(item.kind) && citation(item.location) && citation(item.other))
@@ -435,7 +438,7 @@ export function validateEnvelope(role, envelope, { archived = false, prior = [],
     if (nonempty(envelope.summary) && !envelope.summary.trim()) defects.push('outward review summary is nonblank')
     if (envelope.status !== 'done') defects.push('outward review status must be done')
     if (!plain(envelope.details) || Object.keys(envelope.details).length !== 1 || !validOutwardItems(envelope.details.items)) {
-      defects.push(`details must contain only items: a list of {${OUTWARD_FIELDS.join(', ')}} with nonblank strings, kind one of ${OUTWARD_KINDS.join(', ')}, and location and other as path:line with positive lines`)
+      defects.push(`details must contain only items: a list of {${OUTWARD_FIELDS.join(', ')}} with nonblank strings, kind one of ${OUTWARD_KINDS.join(', ')}, and location and other as path:line or path:start-end with positive lines and start <= end`)
     }
     return { envelope, defects }
   }

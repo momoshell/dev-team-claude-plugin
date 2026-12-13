@@ -43,7 +43,7 @@ import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 import { FINISH_REVIEW_ROUNDS, checkRepublish, composeLanePrBody, openPullRequest, proofRetryTimeoutMs, runSuite, validTimeout, withoutIssueTokens } from './checks.mjs'
-import { HEX_OID, LANE, RUN_OPTIONS, describeError, isObject, mergeReviewFindings, parseJournalRows, sleepSync, within } from './lane-core.mjs'
+import { HEX_OID, LANE, RUN_OPTIONS, describeError, isObject, mergeReviewFindings, oneLine, parseJournalRows, sleepSync, within } from './lane-core.mjs'
 import { chainGuidance, journalState, overlapDecision, stopDetails } from './lean-source.mjs'
 import { AGENT_ROLES, TIERS, mergeQuality, validateEnvelope, validOutwardReport, validQualityItem } from './protocols.mjs'
 import { LAUNCH_PENDING, deadRun, parsePidRecord, pidRecord, probeAlive, provenQuiet, writeRunPid } from './run-pid.mjs'
@@ -867,6 +867,31 @@ async function decideLoadedFinish(d, crewRoot, current, choice, file, { chainSto
   }
 }
 
+const stageStart = (row, stage) => row.event === 'stage-start' && row.stage === stage
+const publicationStart = (row) => row.event === 'run-start' || row.event === 'finish-ready' || (row.event === 'verdict' && row.status === 'stopped')
+  || stageStart(row, 'discard') || stageStart(row, 'republish-checkout')
+const buildStage = (row) => ['build', 'suite-repair', 'ci-repair'].includes(row.stage)
+// A marked conflict return is eligible once it reaches a checked publication,
+// unlike the conflict-only turn that did not replace the build evidence.
+const conflictBuilder = (row) => row.stage === 'conflict' && row.conflictFollowUp === true && row.event === 'envelope' && row.role === 'builder'
+const builder = (row) => conflictBuilder(row) || (buildStage(row) && row.event === 'envelope' && row.role === 'builder')
+const validBuilderReturn = (row) => typeof row?.id === 'string' && row.id === row.parsed?.id && !row.error
+  && Array.isArray(row.defects) && row.defects.length === 0 && validateEnvelope('builder', row.parsed, { archived: true }).defects.length === 0
+const openFindingsBuilder = (row) => row.stage === 'build' && row.counted === false
+
+function precedingBuild(rows, fix) {
+  const before = rows.slice(0, rows.lastIndexOf(fix))
+  const start = before.findLastIndex((row) => publicationStart(row) || row.event === 'pr') + 1
+  const stage = before.findLastIndex((row) => stageStart(row, 'build'))
+  // Envelope repairs share a stage with the fix, not with the preceding build.
+  if (stage > start) return before.slice(start, stage).findLast((row) => builder(row) && row.parsed?.status === 'done' && validBuilderReturn(row))
+}
+
+function returnedNote(row) {
+  const turn = /\.builder\.(\d+)$/.exec(row.id)?.[1], text = row.parsed.details.notes
+  if (turn && text?.trim()) return { text, file: `task/builder-${turn}.json` }
+}
+
 // Read lease and build evidence from this publication, not the current remote or an unrelated commit row.
 function publishedBuild(rows, last, prRow, tier) {
   const prAt = rows.lastIndexOf(prRow), before = rows.slice(0, prAt), tail = rows.slice(prAt + 1, rows.lastIndexOf(last) + 1)
@@ -901,13 +926,8 @@ function publishedBuild(rows, last, prRow, tier) {
   const buildRows = repaired && !explicit ? tail : before
   const commitAt = buildRows === before ? originalCommitAt : tail.findLastIndex((row) => row.event === 'commit')
   if (!explicit && repaired && tail[commitAt]?.head !== head) fail()
-  const buildStage = (row) => ['build', 'suite-repair', 'ci-repair'].includes(row.stage)
-  // A marked conflict return is eligible once it reaches a checked publication,
-  // unlike the conflict-only turn that did not replace the build evidence.
-  const conflictBuilder = (row) => row.stage === 'conflict' && row.conflictFollowUp === true && row.event === 'envelope' && row.role === 'builder'
-  const builder = (row) => conflictBuilder(row) || (buildStage(row) && row.event === 'envelope' && row.role === 'builder')
   const checkedBuilder = (build) => {
-    if (typeof build?.id !== 'string' || build.id !== build.parsed?.id || build.parsed.status !== 'done' || build.error || !Array.isArray(build.defects) || build.defects.length || validateEnvelope('builder', build.parsed, { archived: true }).defects.length) fail()
+    if (build?.parsed?.status !== 'done' || !validBuilderReturn(build)) fail()
     return build
   }
   const builderBefore = (history, match = builder) => {
@@ -917,9 +937,8 @@ function publishedBuild(rows, last, prRow, tier) {
       const id = history[skippedAt].outcome.skippedOpenFindings
       const skippedStart = history.slice(0, skippedAt).findLastIndex((row) => row.event === 'stage-start' && row.stage === 'build')
       const attempt = history.slice(skippedStart + 1, skippedAt).findLast((row) => row.event === 'envelope' && row.stage === 'build' && row.role === 'builder')
-      if (skippedStart < 0 || attempt?.id !== id || attempt.parsed?.id !== id || attempt.counted !== false || attempt.error
-        || !Array.isArray(attempt.defects) || attempt.defects.length || attempt.parsed.status !== 'insufficient'
-        || validateEnvelope('builder', attempt.parsed, { archived: true }).defects.length || attempt.parsed.details.gap) fail()
+      if (skippedStart < 0 || attempt?.id !== id || attempt.counted !== false || !validBuilderReturn(attempt)
+        || attempt.parsed.status !== 'insufficient' || attempt.parsed.details.gap) fail()
       history = history.filter((_, index) => index < skippedStart || index > skippedAt)
     }
     const at = history.findLastIndex(match)
@@ -942,7 +961,14 @@ function publishedBuild(rows, last, prRow, tier) {
   const roles = tier === 'judge' && !ready ? ['reviewer', 'tech-lead'] : ['reviewer']
   const reviewed = explicit ? last.reviewed === true : !carried && roles.every((role) => afterBuild.findLast((row) =>
     (row.event === 'review-reused' || row.event === 'verdict' && row.status === 'reviewed') && (row.role ?? 'reviewer') === role)?.verdict === 'pass')
-  return { expectedHead: head, onto, reviewed, buildId: build.id, tests: build.parsed.details.tests ?? [], builderSummary: (originalBuild ?? build).parsed.details.summary }
+  const proseBuild = originalBuild ?? build
+  let builderSummary = proseBuild.parsed.details.summary
+  if (openFindingsBuilder(proseBuild)) {
+    const prior = precedingBuild(rows, proseBuild)
+    builderSummary = [prior, proseBuild].filter(Boolean).map(({ parsed }) => oneLine(parsed.details.summary) || oneLine(parsed.summary))
+      .filter(Boolean).join(' — ') || builderSummary
+  }
+  return { expectedHead: head, onto, reviewed, buildId: build.id, tests: build.parsed.details.tests ?? [], builderSummary }
 }
 
 // Replay each completed publication once. CI repairs belong to the publication they settled.
@@ -951,7 +977,6 @@ function publishedBodySeed(rows, last, publication, recordedTier, closeout = fal
   const history = rows.slice(0, rows.lastIndexOf(last) + 1)
   const samePr = (row) => row.event === 'pr' && row.actor !== 'operator' && row.handFinished !== true && row.pr?.url === publication.pr.url && row.pr.number === publication.pr.number
   const original = history.findLastIndex((row) => samePr(row) && row.rebased !== true)
-  const stageStart = (row, stage) => row.event === 'stage-start' && row.stage === stage
   const open = new Map(), consider = closeout ? null : new Map(), notes = [], reviewQuality = new Map(), closedDocs = new Set()
   const findingState = { open, consider, closedDocs, order: 0 }
   let outward
@@ -971,8 +996,7 @@ function publishedBodySeed(rows, last, publication, recordedTier, closeout = fal
     const before = history.slice(0, at)
     const readyAt = pr.rebased !== true && pr.stage === 'publish' && rows.slice(at + 1).some((row) => row.event === 'finish-decision' && row.choice === 'accept')
       ? before.findLastIndex((row) => row.event === 'finish-ready') : -1
-    let start = 1 + before.slice(0, readyAt < 0 ? at : readyAt).findLastIndex((row) => row.event === 'run-start' || row.event === 'finish-ready'
-      || (row.event === 'verdict' && row.status === 'stopped') || stageStart(row, 'discard') || stageStart(row, 'republish-checkout'))
+    let start = 1 + before.slice(0, readyAt < 0 ? at : readyAt).findLastIndex(publicationStart)
     start = Math.max(start, previousEnd + 1)
     previousEnd = end
     if (readyAt >= 0) {
@@ -993,7 +1017,8 @@ function publishedBodySeed(rows, last, publication, recordedTier, closeout = fal
       ? pending.findLastIndex((row) => row.event === 'check' && row.check === 'pr-body' && row.result?.status === 'green')
       : -1
     const through = !readingBody ? end : lastPush >= 0 ? at + 1 + lastPush : readyAt >= 0 ? readyAt : at + 1 + laterEdit
-    const logical = new Map(), returnedNotes = []
+    const logical = new Map()
+    let returnedNotes = [], priorNote, appendedOpenFindings = false
     const skipped = history.slice(start, through + 1).findLast((row) => row.event === 'stage-end' && row.stage === 'build' && typeof row.outcome?.skippedOpenFindings === 'string')?.outcome.skippedOpenFindings
     for (let i = start; i <= through; i++) {
       const row = history[i]
@@ -1021,17 +1046,27 @@ function publishedBodySeed(rows, last, publication, recordedTier, closeout = fal
         }
         outward = report
         closedDocs.clear()
-      } else if (!closeout && row.id !== skipped && (pr.rebased === true || i < at) && row.event === 'envelope' && row.role === 'builder' && !row.error && Array.isArray(row.defects) && row.defects.length === 0
-        && row.id === row.parsed?.id && validateEnvelope('builder', row.parsed, { archived: true }).defects.length === 0) {
-        const turn = /\.builder\.(\d+)$/.exec(row.id)?.[1], text = row.parsed.details.notes
-        if (turn && text?.trim()) returnedNotes.push({ text, file: `task/builder-${turn}.json` })
+      } else if (!closeout && row.id !== skipped && (pr.rebased === true || i < at) && row.event === 'envelope' && row.role === 'builder' && validBuilderReturn(row)) {
+        const note = returnedNote(row)
+        if (pr.rebased === true) {
+          if (note) returnedNotes.push(note)
+        } else if (openFindingsBuilder(row)) {
+          if (row.parsed.status === 'done') {
+            returnedNotes = [priorNote, note].filter(Boolean)
+            appendedOpenFindings = true
+          }
+        } else {
+          // A conflict return can replace notes without replacing the checked build.
+          priorNote = note
+          if (note || appendedOpenFindings) returnedNotes = note ? [note] : []
+          appendedOpenFindings = false
+        }
       }
     }
     if (closeout) continue
     const readyNotes = history[readyAt]?.builderNotes
-    const priorNotes = typeof readyNotes?.text === 'string' && readyNotes.text.trim() ? readyNotes : returnedNotes.at(-1)
-    if (pr.rebased === true) notes.push(...returnedNotes)
-    else if (priorNotes) notes.push(priorNotes)
+    if (typeof readyNotes?.text === 'string' && readyNotes.text.trim()) notes.push(readyNotes)
+    else notes.push(...returnedNotes)
   }
   const quality = {}
   for (const { role, item } of reviewQuality.values()) (quality[role] ??= []).push(item)

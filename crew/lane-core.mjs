@@ -12,6 +12,7 @@ export function sleepSync(ms) {
 
 export const LANE = /^[a-z0-9][a-z0-9-]{0,62}$/
 export const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
+export const oneLine = (value) => String(value ?? '').replace(/\s*[\r\n]+\s*/g, ' ').trim()
 export function parseJournalRows(text, refuse) {
   const rows = []
   for (const line of text.split('\n')) {

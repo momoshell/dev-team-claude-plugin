@@ -442,22 +442,56 @@ function journalStream(crewRoot, archiveRoot, watchPath = watch) {
   }
 }
 
-export function startServer(options = {}) {
-  const config = { ...defaults(), ...options }
-  config.checkout = resolve(config.checkout || process.cwd())
-  const loaded_commit = pluginHead()
-  const stream = journalStream(config.crewRoot, config.leanArchiveRoot, config.watch)
-  const writeMode = pluginWriteMode({ pluginRoot:config.pluginRoot ?? PROJECT_ROOT, home:config.home ?? homedir() })
-  const PLUGIN_WRITE_NOTICE = 'This plugin runs from an installed, version-pinned copy whose edits the next plugin update would overwrite.'
+const PLUGIN_WRITE_NOTICE = 'This plugin runs from an installed, version-pinned copy whose edits the next plugin update would overwrite.'
+
+function proposeAgentResponse(checkout, input) {
+  if (typeof input.role !== 'string' || typeof input.field !== 'string') return { status: 400, error: 'role and field are required strings' }
+  if (!Object.hasOwn(input, 'value')) return { status: 400, error: 'value is required: only an explicit null clears a tier override' }
+  const tier = input.tier ?? null, value = input.value ?? null
+  if (tier !== null && typeof tier !== 'string') return { status: 400, error: 'tier must be a string or null' }
+  if (value !== null && typeof value !== 'string') return { status: 400, error: 'value must be a string or null' }
+  let agentText = null, readError = null
+  const agentPath = join(checkout, 'crew/agents', `${input.role}.md`)
+  if (AGENT_ROLES.includes(input.role)) {
+    try { agentText = readFileSync(agentPath, 'utf8') } catch (err) { readError = `unable to read agent definition: ${err.code || err.message || 'unknown read error'}, at ${agentPath}` }
+  }
+  const edit = proposeAgentEdit({ agentText, agentPath, readError, role: input.role, tier, field: input.field, value })
+  const { afterText, ...editResponse } = edit
+  return { proposal: 'agent-edit', agent_path: `crew/agents/${input.role}.md`, applyable_with: 'git apply / patch -p1', ...editResponse }
+}
+
+function sessionFilters(params) {
+  const filters = { mode: params.get('mode') || '', status: params.get('status') || '', since: '', until: '' }
+  for (const label of ['since', 'until']) {
+    // An empty string is ABSENT, not malformed: api.js:7 sends all four names on
+    // every load and App.svelte:26 initialises them to ''.
+    const raw = params.get(label)
+    if (raw == null || raw === '') continue
+    const bound = windowBound(label, raw)
+    if (bound.error) return { error: bound.error }
+    filters[label] = bound.value
+  }
+  if (filters.since && filters.until && Date.parse(filters.until) <= Date.parse(filters.since)) return { error: 'until must be later than since' }
+  return { filters }
+}
+
+function sessionsResponse(lean, filters) {
+  // Lean lanes are journals on disk; a lane only the ledger knew is not listed. A lean read that throws is
+  // unreadable, not "no lean lanes": its run count is null with the reason, never a zero.
+  let runs = []
+  let leanSource = { readable: true, absent: null }
+  try {
+    runs = lean.listRuns(filters).slice().sort((a, b) => {
+      if (a.started_at == null || b.started_at == null) return Number(a.started_at == null) - Number(b.started_at == null)
+      return Date.parse(b.started_at) - Date.parse(a.started_at)
+    })
+  } catch (err) { leanSource = { readable: false, absent: err?.message || String(err) } }
+  const sources = { lean: { ...leanSource, runs: leanSource.readable ? runs.length : null } }
+  return { schema, runs, sources, degraded: !leanSource.readable }
+}
+
+function requestHandler(config, { lean, journal, stream, writeMode, loaded_commit, agentTarget, agentLibrary, skillTarget, skillLibrary }) {
   const pluginWriteRefusal = { schema, error:PLUGIN_WRITE_NOTICE, reason:writeMode.reason, basis:writeMode.basis, plugin_root:writeMode.plugin_root }
-  const env = config.env ?? process.env
-  const lean = config.lean || createLeanSource({ crewRoot: config.crewRoot, archiveRoot: config.leanArchiveRoot })
-  const journal = config.journal || createJournalSource({ crewRoot: config.crewRoot, lean })
-  const agentTarget = join(config.checkout, 'agents')
-  const agentLibrary = createAgentLibrary({ codingAgentsPath:config.codingAgentsPath ?? join(PROJECT_ROOT,'visualizer/coding-agents.json'), checkout:config.checkout, home:config.home ?? homedir(), env, writable:writeMode.writable && pluginWriteTargetMode({target:agentTarget,home:config.home ?? homedir()}).writable })
-  const skillRoot = config.skillRoot ?? config.pluginRoot ?? PROJECT_ROOT
-  const skillTarget = join(skillRoot, 'skills')
-  const skillLibrary = createSkillLibrary({root:skillRoot,writable:writeMode.writable && pluginWriteTargetMode({target:skillTarget,home:config.home ?? homedir()}).writable})
   const saveLimit = 1572864
   const skillWrite = { target: skillTarget, limit: saveLimit, preserveBodyError: true }
   const writeRoutes = {
@@ -470,21 +504,7 @@ export function startServer(options = {}) {
     '/api/agents/propose': {
       fields: ['role', 'tier', 'field', 'value'],
       requiredError: (input) => Object.hasOwn(input, 'field') ? null : 'field is required: only a crew/agents frontmatter edit is proposed',
-      run(input) {
-        if (typeof input.role !== 'string' || typeof input.field !== 'string') return { status: 400, error: 'role and field are required strings' }
-        if (!Object.hasOwn(input, 'value')) return { status: 400, error: 'value is required: only an explicit null clears a tier override' }
-        const tier = input.tier ?? null, value = input.value ?? null
-        if (tier !== null && typeof tier !== 'string') return { status: 400, error: 'tier must be a string or null' }
-        if (value !== null && typeof value !== 'string') return { status: 400, error: 'value must be a string or null' }
-        let agentText = null, readError = null
-        const agentPath = join(config.checkout, 'crew/agents', `${input.role}.md`)
-        if (AGENT_ROLES.includes(input.role)) {
-          try { agentText = readFileSync(agentPath, 'utf8') } catch (err) { readError = `unable to read agent definition: ${err.code || err.message || 'unknown read error'}, at ${agentPath}` }
-        }
-        const edit = proposeAgentEdit({ agentText, agentPath, readError, role: input.role, tier, field: input.field, value })
-        const { afterText, ...editResponse } = edit
-        return { proposal: 'agent-edit', agent_path: `crew/agents/${input.role}.md`, applyable_with: 'git apply / patch -p1', ...editResponse }
-      },
+      run: (input) => proposeAgentResponse(config.checkout, input),
     },
   }
   async function dispatchWrite(req, res, { target, targetRefusal = pluginWriteRefusal, limit, preserveBodyError, requiredError, fields, run }) {
@@ -506,7 +526,37 @@ export function startServer(options = {}) {
     const { status, ...result } = run(input)
     return json(res, status || 200, { schema, ...result })
   }
-  const server = createServer(async (req, res) => {
+  const readRoutes = {
+    '/api/sessions'(_req, res, params) {
+      const { filters, error } = sessionFilters(params)
+      if (error) return json(res, 400, { schema, error })
+      return json(res, 200, sessionsResponse(lean, filters))
+    },
+    '/api/journal'(_req, res, params) {
+      const journalRepo = params.get('repo_slug'), journalTask = params.get('task_slug')
+      if (!journalRepo || !journalTask) return json(res, 400, { schema, error: 'repo_slug and task_slug are required' })
+      const result = journal.readJournal({ repo_slug: journalRepo, task_slug: journalTask, adw_id: params.get('adw_id') || '' })
+      return json(res, 200, { schema, ...result })
+    },
+    '/api/seat-sessions'(_req, res, params) {
+      const repo_slug = params.get('repo_slug'), task_slug = params.get('task_slug')
+      if (!repo_slug || !task_slug) return json(res, 400, { schema, error: 'repo_slug and task_slug are required' })
+      const identity = lean.identify({ repo_slug, task_slug, adw_id: params.get('adw_id') || '' })
+      if (!identity.lean) return json(res, 404, { schema, error: 'not a lean lane', sessions: [] })
+      if (identity.error) return json(res, 404, { schema, error: identity.error, sessions: [] })
+      const { status, ...body } = lean.readSeatSessions(identity.lane, params.get('role'))
+      return json(res, status, { schema, ...body, ...(status === 200 ? {} : { sessions: [] }) })
+    },
+    '/api/plugin-write-mode': (_req, res) => json(res, 200, { schema, ...writeMode, notice: writeMode.writable ? null : PLUGIN_WRITE_NOTICE }),
+    '/api/skill-library': (_req, res) => json(res, 200, { schema, ...skillLibrary.read() }),
+    '/api/agent-library': (_req, res) => json(res, 200, { schema, ...agentLibrary.read() }),
+    '/api/health': (_req, res) => json(res, 200, { schema, ...journal.health(), readonly: false, writes: SERVER_WRITES, loaded_commit, current_commit: pluginHead() }),
+    '/api/stream'(req, res) {
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache, no-transform' })
+      return req.method === 'HEAD' ? res.end() : stream.subscribe(res)
+    },
+  }
+  return async (req, res) => {
     // #544: the request target and the Host header are both attacker-chosen, and
     // an unparseable one threw ABOVE this handler's try — an unhandled rejection
     // that exits the process and drops every in-flight keep-alive client.
@@ -536,68 +586,30 @@ export function startServer(options = {}) {
         const allow = route ? 'POST' : 'GET'
         if (method !== allow) return json(res, 405, { schema, error: 'method not allowed' }, { allow })
         if (route) return await dispatchWrite(req, res, route)
-      }
-      if (url.pathname === '/api/sessions') {
-        const filters = { mode: url.searchParams.get('mode') || '', status: url.searchParams.get('status') || '', since: '', until: '' }
-        for (const label of ['since', 'until']) {
-          // An empty string is ABSENT, not malformed: api.js:7 sends all four names on
-          // every load and App.svelte:26 initialises them to ''.
-          const raw = url.searchParams.get(label)
-          if (raw == null || raw === '') continue
-          const bound = windowBound(label, raw)
-          if (bound.error) return json(res, 400, { schema, error: bound.error })
-          filters[label] = bound.value
-        }
-        if (filters.since && filters.until && Date.parse(filters.until) <= Date.parse(filters.since)) return json(res, 400, { schema, error: 'until must be later than since' })
-        // Lean lanes are journals on disk; a lane only the ledger knew is not listed. A lean read that throws is
-        // unreadable, not "no lean lanes": its run count is null with the reason, never a zero.
-        let runs = []
-        let leanSource = { readable: true, absent: null }
-        try {
-          runs = lean.listRuns(filters).slice().sort((a, b) => {
-            if (a.started_at == null || b.started_at == null) return Number(a.started_at == null) - Number(b.started_at == null)
-            return Date.parse(b.started_at) - Date.parse(a.started_at)
-          })
-        } catch (err) { leanSource = { readable: false, absent: err?.message || String(err) } }
-        const sources = { lean: { ...leanSource, runs: leanSource.readable ? runs.length : null } }
-        return json(res, 200, { schema, runs, sources, degraded: !leanSource.readable })
-      }
-      if (url.pathname === '/api/journal') {
-        const journalRepo = url.searchParams.get('repo_slug'), journalTask = url.searchParams.get('task_slug')
-        if (!journalRepo || !journalTask) return json(res, 400, { schema, error: 'repo_slug and task_slug are required' })
-        const result = journal.readJournal({ repo_slug: journalRepo, task_slug: journalTask, adw_id: url.searchParams.get('adw_id') || '' })
-        return json(res, 200, { schema, ...result })
-      }
-      if (url.pathname === '/api/seat-sessions') {
-        const repo_slug = url.searchParams.get('repo_slug'), task_slug = url.searchParams.get('task_slug')
-        if (!repo_slug || !task_slug) return json(res, 400, { schema, error: 'repo_slug and task_slug are required' })
-        const identity = lean.identify({ repo_slug, task_slug, adw_id: url.searchParams.get('adw_id') || '' })
-        if (!identity.lean) return json(res, 404, { schema, error: 'not a lean lane', sessions: [] })
-        if (identity.error) return json(res, 404, { schema, error: identity.error, sessions: [] })
-        const { status, ...body } = lean.readSeatSessions(identity.lane, url.searchParams.get('role'))
-        return json(res, status, { schema, ...body, ...(status === 200 ? {} : { sessions: [] }) })
-      }
-      if (url.pathname === '/api/plugin-write-mode') {
-        return json(res, 200, { schema, ...writeMode, notice: writeMode.writable ? null : PLUGIN_WRITE_NOTICE })
-      }
-      if (url.pathname === '/api/skill-library') {
-        return json(res,200,{schema,...skillLibrary.read()})
-      }
-      if (url.pathname === '/api/agent-library') {
-        return json(res,200,{schema,...agentLibrary.read()})
-      }
-      if (url.pathname === '/api/health') {
-        return json(res, 200, { schema, ...journal.health(), readonly: false, writes: SERVER_WRITES, loaded_commit, current_commit: pluginHead() })
-      }
-      if (url.pathname === '/api/stream') {
-        res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache, no-transform' })
-        return req.method === 'HEAD' ? res.end() : stream.subscribe(res)
+        return readRoutes[url.pathname](req, res, url.searchParams)
       }
       if (url.pathname.startsWith('/api/')) return method === 'GET' ? json(res, 404, { schema, error: 'not found' }) : json(res, 405, { schema, error: 'not found' }, { allow: 'GET' })
       if (method !== 'GET' && method !== 'HEAD') return res.writeHead(405, { allow: 'GET, HEAD' }).end()
       return staticResponse(req, res)
     } catch (err) { return json(res, 500, { schema, error: err.message || 'internal error' }) }
-  })
+  }
+}
+
+export function startServer(options = {}) {
+  const config = { ...defaults(), ...options }
+  config.checkout = resolve(config.checkout || process.cwd())
+  const loaded_commit = pluginHead()
+  const stream = journalStream(config.crewRoot, config.leanArchiveRoot, config.watch)
+  const writeMode = pluginWriteMode({ pluginRoot:config.pluginRoot ?? PROJECT_ROOT, home:config.home ?? homedir() })
+  const env = config.env ?? process.env
+  const lean = config.lean || createLeanSource({ crewRoot: config.crewRoot, archiveRoot: config.leanArchiveRoot })
+  const journal = config.journal || createJournalSource({ crewRoot: config.crewRoot, lean })
+  const agentTarget = join(config.checkout, 'agents')
+  const agentLibrary = createAgentLibrary({ codingAgentsPath:config.codingAgentsPath ?? join(PROJECT_ROOT,'visualizer/coding-agents.json'), checkout:config.checkout, home:config.home ?? homedir(), env, writable:writeMode.writable && pluginWriteTargetMode({target:agentTarget,home:config.home ?? homedir()}).writable })
+  const skillRoot = config.skillRoot ?? config.pluginRoot ?? PROJECT_ROOT
+  const skillTarget = join(skillRoot, 'skills')
+  const skillLibrary = createSkillLibrary({root:skillRoot,writable:writeMode.writable && pluginWriteTargetMode({target:skillTarget,home:config.home ?? homedir()}).writable})
+  const server = createServer(requestHandler(config, { lean, journal, stream, writeMode, loaded_commit, agentTarget, agentLibrary, skillTarget, skillLibrary }))
   // server.close() alone lets one in-flight request hold the process open with no
   // timeout (h5 F11). This closes THIS server's own sockets and signals no other process.
   const close = () => { stream.close(); server.close(); server.closeIdleConnections(); server.closeAllConnections() }

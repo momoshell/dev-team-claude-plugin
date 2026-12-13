@@ -356,28 +356,12 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
     return { status: 'unknown', reason: outcome == null ? 'stage-end records no outcome' : 'stage-end outcome records no status' }
   }
 
-  function summarize(found) {
-    const { rows, skipped_malformed, error } = readJournalRows(found)
-    const leanRoles = rows.some((row) => row.event === 'tier-raised') ? leanRolesOf(found.dir) : []
-    const { members, tier } = deriveMembers({ members: found.members, rows, leanRoles, tier: found.spec.tier })
-    const phases = [], openPhases = []
-    const baseCheck = rows.findLast(baseCiCheck)
-    const base_ci = baseCheck ? { state: nonEmpty(baseCheck.state) ? baseCheck.state : null,
-      reason: nonEmpty(baseCheck.reason) ? baseCheck.reason : null, sha: nonEmpty(baseCheck.baseCommit) ? baseCheck.baseCommit : null,
-      recorded_at: rowTime(baseCheck.at), override: baseCheck.override === true } : null
-    let ci, ciSettled = false
-    let latest_stage = null, started_at = null, lastAt = null, runDied = false
+  function foldPhases(rows) {
+    const phases = [], openPhases = [], ciPhases = new Map()
+    let latest_stage = null
     for (const row of rows) {
       if (row.event === 'start-locator' || baseCiCheck(row)) continue
       const at = rowTime(row.at)
-      if (row.event === 'run-start') { started_at = at; lastAt = null; ciSettled = false; runDied = false }
-      else if (row.event === VERDICT_EVENT && row.status === 'stopped' && row.reason === 'run-died') { runDied = true; lastAt = null }
-      else {
-        // Finish passes do not emit run-start. An operator decision or PR alone does not resume the run.
-        if (runDied && (row.event === 'stage-start' || row.event === 'finish-ready'
-          || (row.event === VERDICT_EVENT && ['done', 'stopped'].includes(row.status)))) runDied = false
-        if (!runDied && at !== null && row.event !== 'ci-progress') lastAt = at
-      }
       const stage = nonEmpty(row.stage) ? row.stage : null
       if (stage && row.event !== 'ci-progress') latest_stage = stage
       if (row.event === 'stage-start' && stage) {
@@ -407,14 +391,29 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
       } else if (row.event === VERDICT_EVENT && stage && !phases.some((entry) => entry.name === stage)) {
         phases.push({ id: phases.length + 1, name: stage, status: nonEmpty(row.status) ? row.status : 'unknown', checks: [], started_at: null, ended_at: null })
       }
+      // CI replay must update the phase visible at this row, not the last like-named phase in the run.
+      if (stage === 'ci' || stage === 'ci-repair') ciPhases.set(row, phases.findLast((entry) => entry.name === stage))
+    }
+    for (const phase of phases) {
+      if (!nonEmpty(phase.role)) phase.role = Object.hasOwn(SEAT_STAGES, phase.name) ? SEAT_STAGES[phase.name] : null
+      phase.kind = phase.role ? 'seat' : 'check'
+    }
+    const open_stages = openPhases.map((phase) => phase.name)
+    return { phases, ciPhases, open_stages, latest_stage: open_stages.at(-1) ?? latest_stage }
+  }
 
+  function summarizeCi(rows, ciPhases, ciTimeoutMs, { status, reason, running, last }) {
+    let ci, ciSettled = false
+    for (const row of rows) {
+      if (row.event === 'start-locator' || baseCiCheck(row)) continue
+      if (row.event === 'run-start') ciSettled = false
       if (row.event === VERDICT_EVENT && ['done', 'stopped'].includes(row.status)) ciSettled = true
-      if (stage !== 'ci' && stage !== 'ci-repair') continue
+      if (!ciPhases.has(row)) continue
       if (row.event === 'stage-start') ciSettled = false
       if (ciSettled) continue
       ci ??= { state: null, checks: null, head: null, repair_round: 0, max_repairs: MAX_CI_REPAIRS, updated_at: null,
-        timeout_ms: validTimeout(found.spec.ciTimeoutMs) ? found.spec.ciTimeoutMs : CI_TIMEOUT_DEFAULT_MS }
-      const phase = phases.findLast((entry) => entry.name === stage)
+        timeout_ms: validTimeout(ciTimeoutMs) ? ciTimeoutMs : CI_TIMEOUT_DEFAULT_MS }
+      const at = rowTime(row.at), stage = row.stage, phase = ciPhases.get(row)
       if (row.event === 'stage-start') {
         if (stage === 'ci-repair') {
           Object.assign(ci, { state: 'repair', repair_round: ci.repair_round + 1, updated_at: at })
@@ -437,26 +436,6 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
         }
       }
     }
-    for (const phase of phases) {
-      if (!nonEmpty(phase.role)) phase.role = Object.hasOwn(SEAT_STAGES, phase.name) ? SEAT_STAGES[phase.name] : null
-      phase.kind = phase.role ? 'seat' : 'check'
-    }
-    const open_stages = openPhases.map((phase) => phase.name)
-    latest_stage = open_stages.at(-1) ?? latest_stage
-    let { last, status, reason, running, stop } = journalState(rows)
-    if (error || !last) {
-      reason = error ?? (rows.length ? 'task journal has no state rows' : skipped_malformed ? 'task journal has no readable rows' : 'task journal is empty')
-    }
-    const diedReason = 'run-died: discovery does not establish when the run ended'
-    let inferredEndReason = null
-    if (found.archived && running) {
-      status = 'stopped'; reason = 'archived-without-terminal-row'; running = false
-      inferredEndReason = 'the lane was archived without a terminal row'
-    }
-    if (!found.archived && !error && deadRun({ rows, taskDir: join(found.dir, 'task'), alive: memoAlive, readFileSync: (path, encoding) => {
-      if (!within(found.dir, path)) throw new Error('run pid resolves outside the lane')
-      return readFileSync(path, encoding)
-    } })) { status = 'stopped'; reason = 'run-died'; running = false; stop = null; inferredEndReason = diedReason }
     if (ci && status === 'stopped') {
       if ((reason?.startsWith('ci-') && CHECK_REASONS.includes(reason)) || reason === 'red-after-environment-rerun') {
         const observation = last?.observation
@@ -466,10 +445,33 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
         if (Array.isArray(observation?.checks)) ci.checks = observation.checks.filter(isObject)
       }
     }
-    const base_red_links = new Set()
-    if (status === 'stopped' && reason === 'ci-base-red' && last?.event === VERDICT_EVENT) {
+    if (!running && (ci?.state === 'waiting' || ci?.state === 'repair')) ci.state = null
+    return ci
+  }
+
+  const diedReason = 'run-died: discovery does not establish when the run ended'
+  function runState(found, { rows, skipped_malformed, error }) {
+    let { last, status, reason, running, stop } = journalState(rows)
+    if (error || !last) {
+      reason = error ?? (rows.length ? 'task journal has no state rows' : skipped_malformed ? 'task journal has no readable rows' : 'task journal is empty')
+    }
+    let inferredEndReason = null
+    if (found.archived && running) {
+      status = 'stopped'; reason = 'archived-without-terminal-row'; running = false
+      inferredEndReason = 'the lane was archived without a terminal row'
+    }
+    if (!found.archived && !error && deadRun({ rows, taskDir: join(found.dir, 'task'), alive: memoAlive, readFileSync: (path, encoding) => {
+      if (!within(found.dir, path)) throw new Error('run pid resolves outside the lane')
+      return readFileSync(path, encoding)
+    } })) { status = 'stopped'; reason = 'run-died'; running = false; stop = null; inferredEndReason = diedReason }
+    return { last, status, reason, running, stop, inferredEndReason }
+  }
+
+  function baseRedLinks(rows, last) {
+    const links = new Set()
+    if (last?.event === VERDICT_EVENT) {
       const add = (link) => {
-        if (typeof link === 'string' && /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/actions\/runs\/[1-9]\d*$/.test(link)) base_red_links.add(link)
+        if (typeof link === 'string' && /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/actions\/runs\/[1-9]\d*$/.test(link)) links.add(link)
       }
       const { head, baseLink } = last.observation ?? {}
       add(baseLink)
@@ -482,17 +484,10 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
           && row.result?.reason === 'ci-base-red' && row.result.comparison === 'same') add(row.result.baseLink)
       }
     }
-    if (!running && (ci?.state === 'waiting' || ci?.state === 'repair')) ci.state = null
-    // Only CI publications stay visible after a later row takes over the lane state.
-    const published = rows.findLast((row) => row.event === 'pr' && isObject(row.pr)
-      && (row.awaitingCi === true || (row === last && status === 'done')))
-    const pr = published?.pr ?? null
-    const hand_finished = published?.actor === 'operator' || published?.handFinished === true
-    const pr_actor = !published ? null : published.actor === 'operator' ? 'operator' : 'loop'
-    const unmeasuredEnd = inferredEndReason ?? (runDied ? diedReason : null)
-    let ended_at = null, duration_ms = null
-    if (!running && !unmeasuredEnd && lastAt !== null) ended_at = lastAt
-    if (started_at !== null && ended_at !== null) duration_ms = Date.parse(ended_at) - Date.parse(started_at)
+    return [...links]
+  }
+
+  function usageMetrics(rows) {
     const turns = rows.filter((row) => row.event === 'seat-turn')
     const fields = { inputTokens: 'billed_input_tokens', outputTokens: 'billed_output_tokens', cachedReadTokens: 'billed_cache_read_tokens', cachedWriteTokens: 'billed_cache_write_tokens' }
     const validUsage = (row) => Object.keys(fields).every((field) => Number.isFinite(row.usage?.[field]) && row.usage[field] >= 0)
@@ -500,9 +495,29 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
     const missing = turns.find((row) => !validUsage(row))
     const metrics = Object.fromEntries(Object.entries(fields).map(([source, target]) => [target, turns.length && !missing ? turns.reduce((sum, row) => sum + row.usage[source], 0) : null]))
     const usage_turns = turns.length ? { measured, total: turns.length } : null
-    const pending = { ...pendingReasons }
-    if (!turns.length) pending.tokens = 'no seat-turn rows recorded'
-    else if (missing) pending.tokens = nonEmpty(missing.unmeasured?.usage) ? missing.unmeasured.usage : 'usage-malformed'
+    const tokens = !turns.length ? 'no seat-turn rows recorded' : missing ? (nonEmpty(missing.unmeasured?.usage) ? missing.unmeasured.usage : 'usage-malformed') : null
+    return { metrics, usage_turns, tokens }
+  }
+
+  function timing(rows, { last, reason, running, inferredEndReason }, error, tokens) {
+    let started_at = null, lastAt = null, runDied = false
+    for (const row of rows) {
+      if (row.event === 'start-locator' || baseCiCheck(row)) continue
+      const at = rowTime(row.at)
+      if (row.event === 'run-start') { started_at = at; lastAt = null; runDied = false }
+      else if (row.event === VERDICT_EVENT && row.status === 'stopped' && row.reason === 'run-died') { runDied = true; lastAt = null }
+      else {
+        // Finish passes do not emit run-start. An operator decision or PR alone does not resume the run.
+        if (runDied && (row.event === 'stage-start' || row.event === 'finish-ready'
+          || (row.event === VERDICT_EVENT && ['done', 'stopped'].includes(row.status)))) runDied = false
+        if (!runDied && at !== null && row.event !== 'ci-progress') lastAt = at
+      }
+    }
+    const unmeasuredEnd = inferredEndReason ?? (runDied ? diedReason : null)
+    let ended_at = null, duration_ms = null
+    if (!running && !unmeasuredEnd && lastAt !== null) ended_at = lastAt
+    if (started_at !== null && ended_at !== null) duration_ms = Date.parse(ended_at) - Date.parse(started_at)
+    const pending = { ...pendingReasons, ...(tokens === null ? {} : { tokens }) }
     const startIndex = rows.findLastIndex((row) => row.event === 'run-start')
     const endReason = error || !last ? reason : unmeasuredEnd ? unmeasuredEnd
       : running ? 'the lane is still open: no terminal row recorded'
@@ -513,6 +528,31 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
     if (duration_ms !== null) delete pending.duration_ms
     else pending.duration_ms = !unmeasuredEnd && started_at === null ? 'the lane journal records no valid run-start time' : endReason
     if (started_at === null) pending.started_at = 'the lane journal records no valid run-start time'
+    return { started_at, ended_at, duration_ms, pending }
+  }
+
+  function summarize(found) {
+    const journal = readJournalRows(found)
+    const { rows, skipped_malformed, error } = journal
+    const leanRoles = rows.some((row) => row.event === 'tier-raised') ? leanRolesOf(found.dir) : []
+    const { members, tier } = deriveMembers({ members: found.members, rows, leanRoles, tier: found.spec.tier })
+    const { phases, ciPhases, open_stages, latest_stage } = foldPhases(rows)
+    const state = runState(found, journal)
+    const { last, status, reason, running, stop } = state
+    const ci = summarizeCi(rows, ciPhases, found.spec.ciTimeoutMs, state)
+    const baseCheck = rows.findLast(baseCiCheck)
+    const base_ci = baseCheck ? { state: nonEmpty(baseCheck.state) ? baseCheck.state : null,
+      reason: nonEmpty(baseCheck.reason) ? baseCheck.reason : null, sha: nonEmpty(baseCheck.baseCommit) ? baseCheck.baseCommit : null,
+      recorded_at: rowTime(baseCheck.at), override: baseCheck.override === true } : null
+    const base_red_links = status === 'stopped' && reason === 'ci-base-red' ? baseRedLinks(rows, last) : []
+    // Only CI publications stay visible after a later row takes over the lane state.
+    const published = rows.findLast((row) => row.event === 'pr' && isObject(row.pr)
+      && (row.awaitingCi === true || (row === last && status === 'done')))
+    const pr = published?.pr ?? null
+    const hand_finished = published?.actor === 'operator' || published?.handFinished === true
+    const pr_actor = !published ? null : published.actor === 'operator' ? 'operator' : 'loop'
+    const { metrics, usage_turns, tokens } = usageMetrics(rows)
+    const { started_at, ended_at, duration_ms, pending } = timing(rows, state, error, tokens)
     const seats = Object.entries(members).map(([role, member]) => ({
       role, agent: nonEmpty(member.agent) ? member.agent : null, model: nonEmpty(member.model) ? member.model : null,
       transport: nonEmpty(member.transport) ? member.transport : null,
@@ -530,7 +570,7 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
       ...(ci ? { ci } : {}),
       base_ci, base_ci_repository: nonEmpty(baseCheck?.repository) ? baseCheck.repository : null,
       base_ci_branch: nonEmpty(baseCheck?.base) ? baseCheck.base : null,
-      base_red_links: [...base_red_links],
+      base_red_links,
       archived: found.archived, journal_rows: rows.length, journal_skipped_malformed: skipped_malformed, journal_error: error ?? null,
       tier: nonEmpty(tier) ? tier : null, shape: nonEmpty(found.spec.shape) ? found.spec.shape : null,
       mode: null, started_at, ended_at, duration_ms, last_heartbeat_at: null,

@@ -2,52 +2,62 @@
 // unrecorded values remain absent with their reason.
 import { leanStatus } from './fleet.js'
 
+const parts = (...values) => values.filter((value) => value != null && value !== '').map((value) => typeof value === 'string' ? value : JSON.stringify(value)).join(' · ')
+const progressDetail = (row) => parts(row.id, row.progressTurns != null ? `${row.progressTurns} progress turns` : null) || 'progress not recorded'
+
+function stageEndDetail({ outcome }) {
+  if (typeof outcome?.status === 'string' && outcome.status.trim()) return outcome.status
+  if (typeof outcome?.code === 'number') return `exit ${outcome.code}`
+  if (outcome?.halt) return parts(outcome.halt.status || 'stopped', outcome.halt.reason)
+  if (outcome?.held) return parts('held', outcome.held.reason)
+  if (outcome?.envelope) return typeof outcome.envelope.status === 'string' && outcome.envelope.status.trim() ? parts(outcome.envelope.role, outcome.envelope.status) : 'envelope records no status'
+  if (outcome?.threw) return parts('threw', outcome.threw.message)
+  return outcome == null ? 'outcome not recorded' : 'outcome records no status'
+}
+
+function prDetail(row) {
+  let detail = row.pr?.url ?? (row.pr?.number != null ? `#${row.pr.number}` : 'pull request not recorded')
+  if (row.actor === 'operator') detail += ' · recorded by operator · hand-finished'
+  return detail
+}
+
+const namedDetails = new Map([
+  ['scout_nudge', (row) => parts(row.role, row.scout_nudge?.reads != null ? `${row.scout_nudge.reads} reads` : null, row.scout_nudge?.directories != null ? `${row.scout_nudge.directories} directories` : null)],
+  ['subagent_usage', (row) => parts(row.role, row.subagent_usage?.agent, row.subagent_usage?.outcome)],
+])
+const eventDetails = new Map([
+  ['envelope', (row) => parts(row.role, row.parsed?.status, ...(Array.isArray(row.defects) ? row.defects : []), row.error?.message ?? row.error) || 'envelope details not recorded'],
+  ['seat-turn', (row) => parts(row.role, row.model, row.seconds != null ? `${row.seconds}s` : null, row.tool_calls != null ? `${row.tool_calls} tool calls` : null, row.stop_reason, row.status, row.usage?.totalTokens != null ? `${row.usage.totalTokens} tokens` : row.unmeasured?.usage ?? 'usage not recorded')],
+  ['builder-continue', progressDetail],
+  ['lead-bound-refund', progressDetail],
+  ['tier-raised', (row) => parts(row.from, row.to, row.reason) || 'tier change not recorded'],
+  ['roster', (row) => parts(row.tier, ...Object.keys(row.seats ?? {})) || 'roster not recorded'],
+  ['commit', (row) => parts(row.head) || 'head not recorded'],
+  ['finish-ready', (row) => parts(row.status, row.head) || 'finish details not recorded'],
+  ['finish-decision', (row) => parts(row.choice) || 'choice not recorded'],
+  ['memory-empty', (row) => parts(row.role, row.reason) || 'memory reason not recorded'],
+  ['lane-overlap-decision', (row) => parts(row.choice, Array.isArray(row.mergeOrder) && row.mergeOrder.length ? `merge order: ${row.mergeOrder.join(' → ')}` : row.choice === 'accept' ? 'merge order not recorded' : null) || 'overlap decision not recorded'],
+  ['pre-check-base-move', (row) => parts(row.from && `from ${row.from}`, row.onto && `onto ${row.onto}`, row.review && `review: ${row.review}`, typeof row.counted === 'boolean' ? (row.counted ? 'counted' : 'not counted') : null) || 'base move details not recorded'],
+  ['recheck-scope', (row) => parts(row.scope && `scope: ${row.scope}`, row.review && `review: ${row.review}`, row.suite && `suite: ${row.suite}`, row.reason) || 'recheck scope not recorded'],
+  ['review-reused', (row) => parts(row.role, row.tree && `tree: ${row.tree}`, row.verdict) || 'reused review details not recorded'],
+  ['lead-rulings', (row) => Array.isArray(row.rulings) && !row.rulings.length ? 'rulings cleared' : parts(...(Array.isArray(row.rulings) ? row.rulings.map((ruling) => parts(ruling?.id, ruling?.summary)) : [])) || 'lead rulings not recorded'],
+  ['worktree-setup', (row) => parts(row.command, row.status, row.reason) || 'worktree setup details not recorded'],
+  ['loop-result', (row) => parts(row.status, row.reason) || 'loop result not recorded'],
+  ['run-end-command', (row) => parts(row.ending, row.status, row.reason, Number.isFinite(row.code) ? `exit ${row.code}` : null, row.signal, typeof row.timedOut === 'boolean' ? (row.timedOut ? 'timed out' : 'did not time out') : null) || 'run-end command outcome not recorded'],
+  ['finish-uncommit', (row) => parts(row.head && `head: ${row.head}`, row.onto && `onto ${row.onto}`, row.committed && `committed: ${row.committed}`) || 'uncommit details not recorded'],
+  ['check', (row) => row.check === 'base-ci' ? `base-ci: ${parts(row.state ?? 'Outcome not recorded', row.reason)}` : `${row.check ?? 'check'}: ${leanCheckStatus(row).label}`],
+  ['stage-end', stageEndDetail],
+  ['verdict', (row) => parts(row.status, row.verdict, row.reason, row.observation) || 'verdict fields not recorded'],
+  ['pr', prDetail],
+])
+
 // Journal rows → recorded-order lines. No time is read or invented.
 function journalLines(rows = []) {
   return (Array.isArray(rows) ? rows : []).map((row) => {
     const stage = row.stage ?? '—'
-    const named = !row.event ? Object.keys(row).find((key) => key.startsWith('advisor_') || key === 'scout_nudge' || key === 'subagent_usage') : null
+    const named = !row.event ? Object.keys(row).find((key) => key.startsWith('advisor_') || namedDetails.has(key)) : null
     const event = row.event ?? named ?? 'unknown'
-    const parts = (...values) => values.filter((value) => value != null && value !== '').map((value) => typeof value === 'string' ? value : JSON.stringify(value)).join(' · ')
-    let detail = ''
-    if (named === 'scout_nudge') detail = parts(row.role, row.scout_nudge?.reads != null ? `${row.scout_nudge.reads} reads` : null, row.scout_nudge?.directories != null ? `${row.scout_nudge.directories} directories` : null)
-    else if (named === 'subagent_usage') detail = parts(row.role, row.subagent_usage?.agent, row.subagent_usage?.outcome)
-    else if (named) detail = row.role ?? ''
-    else if (event === 'envelope') detail = parts(row.role, row.parsed?.status, ...(Array.isArray(row.defects) ? row.defects : []), row.error?.message ?? row.error) || 'envelope details not recorded'
-    else if (event === 'seat-turn') detail = parts(row.role, row.model, row.seconds != null ? `${row.seconds}s` : null, row.tool_calls != null ? `${row.tool_calls} tool calls` : null, row.stop_reason, row.status, row.usage?.totalTokens != null ? `${row.usage.totalTokens} tokens` : row.unmeasured?.usage ?? 'usage not recorded')
-    else if (event === 'builder-continue' || event === 'lead-bound-refund') detail = parts(row.id, row.progressTurns != null ? `${row.progressTurns} progress turns` : null) || 'progress not recorded'
-    else if (event === 'tier-raised') detail = parts(row.from, row.to, row.reason) || 'tier change not recorded'
-    else if (event === 'roster') detail = parts(row.tier, ...Object.keys(row.seats ?? {})) || 'roster not recorded'
-    else if (event === 'commit') detail = parts(row.head) || 'head not recorded'
-    else if (event === 'finish-ready') detail = parts(row.status, row.head) || 'finish details not recorded'
-    else if (event === 'finish-decision') detail = parts(row.choice) || 'choice not recorded'
-    else if (event === 'memory-empty') detail = parts(row.role, row.reason) || 'memory reason not recorded'
-    else if (event === 'lane-overlap-decision') detail = parts(row.choice, Array.isArray(row.mergeOrder) && row.mergeOrder.length ? `merge order: ${row.mergeOrder.join(' → ')}` : row.choice === 'accept' ? 'merge order not recorded' : null) || 'overlap decision not recorded'
-    else if (event === 'pre-check-base-move') detail = parts(row.from && `from ${row.from}`, row.onto && `onto ${row.onto}`, row.review && `review: ${row.review}`, typeof row.counted === 'boolean' ? (row.counted ? 'counted' : 'not counted') : null) || 'base move details not recorded'
-    else if (event === 'recheck-scope') detail = parts(row.scope && `scope: ${row.scope}`, row.review && `review: ${row.review}`, row.suite && `suite: ${row.suite}`, row.reason) || 'recheck scope not recorded'
-    else if (event === 'review-reused') detail = parts(row.role, row.tree && `tree: ${row.tree}`, row.verdict) || 'reused review details not recorded'
-    else if (event === 'lead-rulings') detail = Array.isArray(row.rulings) && !row.rulings.length ? 'rulings cleared' : parts(...(Array.isArray(row.rulings) ? row.rulings.map((ruling) => parts(ruling?.id, ruling?.summary)) : [])) || 'lead rulings not recorded'
-    else if (event === 'worktree-setup') detail = parts(row.command, row.status, row.reason) || 'worktree setup details not recorded'
-    else if (event === 'loop-result') detail = parts(row.status, row.reason) || 'loop result not recorded'
-    else if (event === 'run-end-command') detail = parts(row.ending, row.status, row.reason, Number.isFinite(row.code) ? `exit ${row.code}` : null, row.signal, typeof row.timedOut === 'boolean' ? (row.timedOut ? 'timed out' : 'did not time out') : null) || 'run-end command outcome not recorded'
-    else if (event === 'finish-uncommit') detail = parts(row.head && `head: ${row.head}`, row.onto && `onto ${row.onto}`, row.committed && `committed: ${row.committed}`) || 'uncommit details not recorded'
-    else if (row.event === 'check' && row.check === 'base-ci') detail = `base-ci: ${parts(row.state ?? 'Outcome not recorded', row.reason)}`
-    else if (row.event === 'check') detail = `${row.check ?? 'check'}: ${leanCheckStatus(row).label}`
-    else if (row.event === 'stage-end') {
-      const outcome = row.outcome
-      if (typeof outcome?.status === 'string' && outcome.status.trim()) detail = outcome.status
-      else if (typeof outcome?.code === 'number') detail = `exit ${outcome.code}`
-      else if (outcome?.halt) detail = parts(outcome.halt.status || 'stopped', outcome.halt.reason)
-      else if (outcome?.held) detail = parts('held', outcome.held.reason)
-      else if (outcome?.envelope) detail = typeof outcome.envelope.status === 'string' && outcome.envelope.status.trim() ? parts(outcome.envelope.role, outcome.envelope.status) : 'envelope records no status'
-      else if (outcome?.threw) detail = parts('threw', outcome.threw.message)
-      else detail = outcome == null ? 'outcome not recorded' : 'outcome records no status'
-    }
-    else if (row.event === 'verdict') detail = parts(row.status, row.verdict, row.reason, row.observation) || 'verdict fields not recorded'
-    else if (row.event === 'pr') {
-      detail = row.pr?.url ?? (row.pr?.number != null ? `#${row.pr.number}` : 'pull request not recorded')
-      if (row.actor === 'operator') detail += ' · recorded by operator · hand-finished'
-    }
+    const detail = named ? namedDetails.get(named)?.(row) ?? row.role ?? '' : eventDetails.get(event)?.(row) ?? ''
     return { index: row.index, event, stage, detail }
   })
 }

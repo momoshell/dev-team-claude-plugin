@@ -22,7 +22,9 @@
 // Refusals write no decision: `finish-worktree` (the worktree is gone), `finish-premise` (the lane never reached
 // a build), `finish-running` (a run is active or has claimed the lane), `lane-admission-busy`
 // (the project admission lock is held), `finish-published` and `finish-committed` (the build is committed and cannot be proven to be the unpublished HEAD), `finish-no-build`
-// (no schema-valid builder envelope in the journal). A claim whose run is provably gone is
+// (no schema-valid builder envelope in the journal). A non-Chain return at the project's `maxActiveLanes` cap
+// refuses `max-active-lanes` after checking lane state, before recording a dead run or claiming the decision.
+// A claim whose run is provably gone is
 // taken over; a provably dead open tail is stopped as `run-died`. A committed, unpushed build at HEAD, as committed or as the journal-recorded one-commit rebase,
 // is uncommitted and recorded as `finish-uncommit` before launch; a rebased build is reset onto its rebase base.
 // The PR's measured subject, body and notes have issue tokens rewritten as in openPullRequest; issue numbers ride

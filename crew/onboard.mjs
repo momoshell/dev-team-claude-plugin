@@ -111,6 +111,73 @@ export function requireOnboarded(checkout, read = readRegular) {
   return { suite: p.suite, proof: p.proof, hash: p.onboarded.hash, ...pick(p) }
 }
 
+function readDraft(draft) {
+  const p = JSON.parse(readFileSync(draft, 'utf8'))
+  if (!Array.isArray(p?.proof) || !p.proof.every((e) => e && typeof e === 'object' && !Array.isArray(e))) throw new Error('invalid suite or proof')
+  const probes = p.proof.map((e) => e.calibrate)
+  const project = { ...p, proof: p.proof.map(({ calibrate, ...entry }) => entry) }
+  const extra = Object.keys(project).find((key) => !projectKey(key))
+  if (extra !== undefined) throw new Error(`unknown key ${JSON.stringify(extra).slice(1, -1)}`)
+  for (const [i, entry] of project.proof.entries()) {
+    const extra = Object.keys(entry).find((key) => !PROOF_ENTRY_KEYS.includes(key))
+    if (extra !== undefined) throw new Error(`unknown key proof[${i}].${JSON.stringify(extra).slice(1, -1)}`)
+  }
+  if (!validProject(project)) throw new Error('invalid suite or proof')
+  const defect = planningPolicyDefect(project)
+  if (defect) throw new Error(`${draft}: ${defect}`)
+  return { project, probes }
+}
+
+async function calibrateEntry(entry, i, { tree, probe, run }) {
+  const { root, tmp } = tree
+  if (tree.keep) throw new Error('command cleanup unproven')
+  let path = root
+  for (const part of probe.file.split('/')) {
+    path = join(path, part)
+    const st = lstatSync(path, { throwIfNoEntry: false })
+    if (st?.isSymbolicLink() || (st && path !== join(root, probe.file) && !st.isDirectory())) throw new Error('unsafe probe path')
+  }
+  mkdirSync(dirname(path), { recursive: true })
+  writeFileSync(path, probe.text)
+  if (entry.setup) {
+    const [command, ...args] = splitCommand(entry.setup)
+    const setup = await run(tree, command, args)
+    if (setup.status !== 'green') throw new Error(`setup: ${setup.reason ?? setup.status}`)
+  }
+  for (const [side, title, expected] of [['pass', probe.pass, 'green'], ['fail', probe.fail, 'red']]) {
+    const report = join(tmp, `report-${i}-${side}.xml`)
+    const [command, ...args] = entryCommand(entry.run, entryValues(probe.file, title, report))
+    const result = await run(tree, command, args)
+    if (result.status === 'unmeasured') throw new Error(`${side}: ${result.reason}`)
+    const { events } = readJUnitReport(report)
+    const state = testState(titleHits(events, title))
+    if (state.state !== expected) throw new Error(`${side}: expected ${expected}, got ${state.state ?? state.reason}`)
+  }
+}
+
+async function removeScratch(trees, rows) {
+  for (const tree of trees) {
+    const failure = await tree.dispose((path) => lstatSync(path, { throwIfNoEntry: false }))
+    if (failure) rows.push({ match: 'cleanup', reason: `cleanup failed: ${failure.error.message}; kept ${failure.kept}` })
+  }
+}
+
+function writeProjectFile(checkout, project) {
+  const target = join(checkout, PROJECT_PATH), dir = dirname(target)
+  const dirStat = lstatSync(dir, { throwIfNoEntry: false })
+  const fileStat = dirStat?.isDirectory() ? lstatSync(target, { throwIfNoEntry: false }) : null
+  if ((dirStat && !dirStat.isDirectory()) || (fileStat && !fileStat.isFile())) throw new Error('unsafe project path')
+  mkdirSync(dir, { recursive: true })
+  const staged = join(dir, `.onboard-${randomUUID()}`)
+  try {
+    writeFileSync(staged, `${JSON.stringify({ ...project, onboarded: { hash: projectHash(project) } }, null, 2)}\n`, { flag: 'wx' })
+    renameSync(staged, target)
+  } catch (error) {
+    rmSync(staged, { force: true })
+    throw error
+  }
+}
+
 export async function checkOnboarding({ checkout, draft, timeoutMs = 120_000 }) {
   let rows = [], project
   const trees = []
@@ -119,19 +186,8 @@ export async function checkOnboarding({ checkout, draft, timeoutMs = 120_000 }) 
     else for (const row of rows) if (!row.reason || row.reason === 'not-run') row.reason = error.message
   }
   try {
-    const p = JSON.parse(readFileSync(draft, 'utf8'))
-    if (!Array.isArray(p?.proof) || !p.proof.every((e) => e && typeof e === 'object' && !Array.isArray(e))) throw new Error('invalid suite or proof')
-    const probes = p.proof.map((e) => e.calibrate)
-    project = { ...p, proof: p.proof.map(({ calibrate, ...entry }) => entry) }
-    const extra = Object.keys(project).find((key) => !projectKey(key))
-    if (extra !== undefined) throw new Error(`unknown key ${JSON.stringify(extra).slice(1, -1)}`)
-    for (const [i, entry] of project.proof.entries()) {
-      const extra = Object.keys(entry).find((key) => !PROOF_ENTRY_KEYS.includes(key))
-      if (extra !== undefined) throw new Error(`unknown key proof[${i}].${JSON.stringify(extra).slice(1, -1)}`)
-    }
-    if (!validProject(project)) throw new Error('invalid suite or proof')
-    const defect = planningPolicyDefect(project)
-    if (defect) throw new Error(`${draft}: ${defect}`)
+    const { project: validated, probes } = readDraft(draft)
+    project = validated
     rows = project.proof.map((e) => ({ match: e.match, reason: 'not-run' }))
     for (const [i, c] of probes.entries()) {
       if (!c || typeof c !== 'object' || typeof c.file !== 'string' || !literalRelative(c.file) || typeof c.text !== 'string' || !c.text || typeof c.pass !== 'string' || !c.pass.trim() || typeof c.fail !== 'string' || !c.fail.trim() || c.pass === c.fail || project.proof.findIndex((entry) => matchesGlob(c.file, entry.match)) !== i) throw new Error(`invalid calibration for ${rows[i].match}`)
@@ -161,58 +217,19 @@ export async function checkOnboarding({ checkout, draft, timeoutMs = 120_000 }) 
     }
     if (rows.some((row) => row.reason !== 'not-run')) return { status: 'red', rows }
     const shared = !rows.length || builds.size !== rows.length ? await open() : null
-    for (const [i, e] of project.proof.entries()) {
-      const tree = builds.get(i) ?? shared, { root, tmp } = tree
+    for (const [i, entry] of project.proof.entries()) {
       try {
-        if (tree.keep) throw new Error('command cleanup unproven')
-        const c = probes[i]
-        let path = root
-        for (const part of c.file.split('/')) {
-          path = join(path, part)
-          const st = lstatSync(path, { throwIfNoEntry: false })
-          if (st?.isSymbolicLink() || (st && path !== join(root, c.file) && !st.isDirectory())) throw new Error('unsafe probe path')
-        }
-        mkdirSync(dirname(path), { recursive: true })
-        writeFileSync(path, c.text)
-        if (e.setup) {
-          const [command, ...args] = splitCommand(e.setup)
-          const setup = await run(tree, command, args)
-          if (setup.status !== 'green') throw new Error(`setup: ${setup.reason ?? setup.status}`)
-        }
-        for (const [side, title, expected] of [['pass', c.pass, 'green'], ['fail', c.fail, 'red']]) {
-          const report = join(tmp, `report-${i}-${side}.xml`)
-          const [command, ...args] = entryCommand(e.run, entryValues(c.file, title, report))
-          const result = await run(tree, command, args)
-          if (result.status === 'unmeasured') throw new Error(`${side}: ${result.reason}`)
-          const { events } = readJUnitReport(report)
-          const state = testState(titleHits(events, title))
-          if (state.state !== expected) throw new Error(`${side}: expected ${expected}, got ${state.state ?? state.reason}`)
-        }
+        await calibrateEntry(entry, i, { tree: builds.get(i) ?? shared, probe: probes[i], run })
         rows[i].reason = null
       } catch (error) { rows[i].reason = error.message }
     }
   } catch (error) { refuse(error) } finally {
-    for (const tree of trees) {
-      const failure = await tree.dispose((path) => lstatSync(path, { throwIfNoEntry: false }))
-      if (failure) rows.push({ match: 'cleanup', reason: `cleanup failed: ${failure.error.message}; kept ${failure.kept}` })
-    }
+    await removeScratch(trees, rows)
   }
   if (rows.some((row) => row.reason)) return { status: 'red', rows }
   // Cleanup must be proven before the project file is written.
   try {
-    const target = join(checkout, PROJECT_PATH), dir = dirname(target)
-    const dirStat = lstatSync(dir, { throwIfNoEntry: false })
-    const fileStat = dirStat?.isDirectory() ? lstatSync(target, { throwIfNoEntry: false }) : null
-    if ((dirStat && !dirStat.isDirectory()) || (fileStat && !fileStat.isFile())) throw new Error('unsafe project path')
-    mkdirSync(dir, { recursive: true })
-    const staged = join(dir, `.onboard-${randomUUID()}`)
-    try {
-      writeFileSync(staged, `${JSON.stringify({ ...project, onboarded: { hash: projectHash(project) } }, null, 2)}\n`, { flag: 'wx' })
-      renameSync(staged, target)
-    } catch (error) {
-      rmSync(staged, { force: true })
-      throw error
-    }
+    writeProjectFile(checkout, project)
     return { status: 'green', rows }
   } catch (error) {
     refuse(error)

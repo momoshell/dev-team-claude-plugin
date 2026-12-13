@@ -193,7 +193,7 @@ export async function startLane({ briefPath, checkout, allowRedBase = false, dep
   }
 }
 
-async function launchLane({ d, lane, briefPath, text, fields, paths, issues, checkout, worktree, crewDir, project, roster, resolved, tier, allowRedBase, logLine, base, taskDir, journal, recordLocator }) {
+function readLaneBase({ d, checkout, base, paths, briefPath, project }) {
   const fetch = d.spawnSync('git', ['-C', checkout, 'fetch', '--refmap=', 'origin', `+refs/heads/${base}:refs/remotes/origin/${base}`], { env: checkpointGitEnv() })
   if (fetch.status !== 0) throw new StartRefusal(`cannot fetch ${base} from origin: ${fetch.error?.message || String(fetch.stderr ?? '').trim() || (fetch.signal ? 'git interrupted' : `git exited with status ${fetch.status}`)}${fetch.signal ? ` (signal ${fetch.signal})` : ''}; the lane was not started and the local branch was not used`)
   const baseCommit = git(d, checkout, ['rev-parse', '--verify', `refs/remotes/origin/${base}^{commit}`])
@@ -221,6 +221,10 @@ async function launchLane({ d, lane, briefPath, text, fields, paths, issues, che
     if (error instanceof OnboardRefusal) throw new StartRefusal(`lane base origin/${base}: ${error.message}; commit the approved .crew/project.json to ${base} and push it so the commit reaches origin/${base} before starting`, { cause: error })
     throw error
   }
+  return baseCommit
+}
+
+function readLaneSettings(d, project) {
   const settingsPath = join(d.crewRoot, 'settings.json')
   let rawSettings
   try { rawSettings = d.readFileSync(settingsPath, 'utf8') } catch (cause) {
@@ -242,10 +246,10 @@ async function launchLane({ d, lane, briefPath, text, fields, paths, issues, che
       suiteGate = 'lane'
     }
   }
-  const baseCi = suiteGate === 'ci' ? await readBaseCi(checkout, base, baseCommit, d.spawnSync.bind(d)) : null
-  if (baseCi?.state === 'red' && !allowRedBase) {
-    throw new StartRefusal(baseCi.runs.filter(failedBaseRun).map(({ link }) => `base-red: ${baseCommit} ${link}`).join('\n'))
-  }
+  return { suiteLock, suiteGate }
+}
+
+function readIssueContext(d, checkout, fields, issues) {
   const readIssue = (number, jsonFields, what) => {
     const result = d.spawnSync('gh', ['issue', 'view', number, '--json', jsonFields], { cwd: checkout })
     const unreadable = `cannot read the ${what} of issue ${number}`
@@ -281,6 +285,17 @@ async function launchLane({ d, lane, briefPath, text, fields, paths, issues, che
     const issue = readIssue(number, 'body,title', 'body and title')
     references.push({ number, title: readTitle(issue, number), body: String(issue?.body ?? '') })
   }
+  return { ask, title, references }
+}
+
+async function launchLane({ d, lane, briefPath, text, fields, paths, issues, checkout, worktree, crewDir, project, roster, resolved, tier, allowRedBase, logLine, base, taskDir, journal, recordLocator }) {
+  const baseCommit = readLaneBase({ d, checkout, base, paths, briefPath, project })
+  const settings = readLaneSettings(d, project)
+  const baseCi = settings.suiteGate === 'ci' ? await readBaseCi(checkout, base, baseCommit, d.spawnSync.bind(d)) : null
+  if (baseCi?.state === 'red' && !allowRedBase) {
+    throw new StartRefusal(baseCi.runs.filter(failedBaseRun).map(({ link }) => `base-red: ${baseCommit} ${link}`).join('\n'))
+  }
+  const { ask, title, references } = readIssueContext(d, checkout, fields, issues)
   const run = runBrief(text, fields.closes, ask, title, references)
   const env = checkpointGitEnv()
   const added = d.spawnSync('git', ['-C', checkout, 'worktree', 'add', '-b', lane, worktree, baseCommit], { env })
@@ -335,25 +350,7 @@ async function launchLane({ d, lane, briefPath, text, fields, paths, issues, che
   const members = Object.fromEntries(Object.entries(resolved.seats)
     .filter(([, cell]) => cell)
     .map(([role, cell]) => [role, { agent: cell.agent, model: `${cell.provider}/${cell.id}`, transport: 'lean-acp' }]))
-  const spec = {
-    id: lane, cwd: worktree, taskDir, tier, shape: fields.shape, brief: run,
-    source: fields.source, branch: lane, base, closes: fields.closes === null ? [] : [fields.closes],
-    suite: suiteSpec(project.suite, project.suiteTimeoutMs), proofTimeoutMs: project.proofTimeoutMs, onboarded: project.hash,
-    suiteGate, ciTimeoutMs: project.ciTimeoutMs,
-    ...(suiteLock === undefined ? {} : { suiteLock }),
-    ...(project.suiteSlots === undefined ? {} : { suiteSlots: project.suiteSlots }),
-    ...(project.reviewPartLines === undefined ? {} : { reviewPartLines: project.reviewPartLines }),
-    ...(project.builderChecks === undefined ? {} : { builderChecks: project.builderChecks }),
-    ...(project.verificationBoundary === undefined ? {} : { verificationBoundary: project.verificationBoundary }),
-    ...(project.baseGaps === undefined ? {} : { baseGaps: project.baseGaps }),
-    ...(project.fastChecks === undefined ? {} : { fastChecks: project.fastChecks }),
-    ...(project.fastChecksTimeoutMs === undefined ? {} : { fastChecksTimeoutMs: project.fastChecksTimeoutMs }),
-    ...(project.environmentSignatures === undefined ? {} : { environmentSignatures: project.environmentSignatures }),
-    ...(project.protectedPaths === undefined ? {} : { protectedPaths: project.protectedPaths }),
-    ...(project.laneOverlapStop === undefined ? {} : { laneOverlapStop: project.laneOverlapStop }),
-    ...(fields.generated === undefined ? {} : { generated: { paths: fields.generated, ...suiteSpec(fields.regenerate) } }),
-    roster,
-  }
+  const spec = buildSpec({ lane, worktree, taskDir, tier, fields, run, base, project, roster, ...settings })
   try {
     d.writeFileSync(join(crewDir, 'crew.json'), `${JSON.stringify({ members }, null, 2)}\n`)
     try { d.writeFileSync(specPath, `${JSON.stringify(spec, null, 2)}\n`, { flag: 'wx' }) }
@@ -404,6 +401,28 @@ async function launchLane({ d, lane, briefPath, text, fields, paths, issues, che
   logLine(`  spec     ${specPath}`)
   logLine(`  sessions node ${join(HOME, 'bin', 'crew.mjs')} show ${lane} [<role>]`)
   return { lane, fields, worktree, brief, log, pid, specPath }
+}
+
+function buildSpec({ lane, worktree, taskDir, tier, fields, run, base, project, roster, suiteGate, suiteLock }) {
+  return {
+    id: lane, cwd: worktree, taskDir, tier, shape: fields.shape, brief: run,
+    source: fields.source, branch: lane, base, closes: fields.closes === null ? [] : [fields.closes],
+    suite: suiteSpec(project.suite, project.suiteTimeoutMs), proofTimeoutMs: project.proofTimeoutMs, onboarded: project.hash,
+    suiteGate, ciTimeoutMs: project.ciTimeoutMs,
+    ...(suiteLock === undefined ? {} : { suiteLock }),
+    ...(project.suiteSlots === undefined ? {} : { suiteSlots: project.suiteSlots }),
+    ...(project.reviewPartLines === undefined ? {} : { reviewPartLines: project.reviewPartLines }),
+    ...(project.builderChecks === undefined ? {} : { builderChecks: project.builderChecks }),
+    ...(project.verificationBoundary === undefined ? {} : { verificationBoundary: project.verificationBoundary }),
+    ...(project.baseGaps === undefined ? {} : { baseGaps: project.baseGaps }),
+    ...(project.fastChecks === undefined ? {} : { fastChecks: project.fastChecks }),
+    ...(project.fastChecksTimeoutMs === undefined ? {} : { fastChecksTimeoutMs: project.fastChecksTimeoutMs }),
+    ...(project.environmentSignatures === undefined ? {} : { environmentSignatures: project.environmentSignatures }),
+    ...(project.protectedPaths === undefined ? {} : { protectedPaths: project.protectedPaths }),
+    ...(project.laneOverlapStop === undefined ? {} : { laneOverlapStop: project.laneOverlapStop }),
+    ...(fields.generated === undefined ? {} : { generated: { paths: fields.generated, ...suiteSpec(fields.regenerate) } }),
+    roster,
+  }
 }
 
 export async function main(argv = process.argv.slice(2), deps = {}) {

@@ -33,9 +33,9 @@ crew lanes                              # list lanes from their journals
 crew steps                              # count lane steps and repeat builder triggers
 crew show <lane> [<role>]               # read a seat's recorded session
 crew finish <lane>                      # report a stopped or ready lane; record a proven dead run
-crew finish <lane> --accept | --return <file|-> | --abandon
-crew record-pr <lane> --pr <url>        # record a PR you finished by hand
-crew closeout <lane>                    # remove a merged lane's worktree and branch
+crew finish <lane> --accept [--notes <file>] | --return <file|-> | --abandon | --rebase
+crew record-pr <lane> --pr <url>         # record a hand-opened PR for a quiet stopped or ready-for-operator lane
+crew closeout <lane>                    # remove a quiet merged lane's worktree, branch and checkpoint ref
 crew viz                                # serve the visualizer
 crew where | crew update                # the crew home; fast-forward it
 ```
@@ -61,7 +61,7 @@ outside the plugin directory.
 There are two ways to use it:
 
 - **Skills only.** Nothing else to set up. The knowledge skills (`pr-review`,
-  `qa-test-writing`, `test-economy`, `test-strength`, `backend-node`, `frontend-svelte`, `ui-design`, `devops`, `ux`, `code-less`, `prose-plain`)
+  `qa-test-writing`, `test-economy`, `test-strength`, `backend-node`, `frontend-svelte`, `ui-design`, `ux`, `code-less`, `prose-plain`)
   work in any repo. Most repos stop here. The plugin registers the crew gate hooks (ADR-059); they do nothing outside a git checkout or in a crew seat.
 - **The crew runtime.** Lanes need one clone of this repo, node 26 or newer
   (`engines` in `package.json`). Lanes keep their state under `~/.crew`.
@@ -91,9 +91,9 @@ before its first lane.
   [charter](crew/agents/charters/outward.md).
 - **`skills/`, `commands/`** — the operating knowledge as Claude Code surfaces.
   The knowledge skills (`pr-review`, `qa-test-writing`, `test-economy`, `test-strength`, `backend-node`,
-  `frontend-svelte`, `ui-design`, `devops`, `ux`, `code-less`, `prose-plain`)
+  `frontend-svelte`, `ui-design`, `ux`, `code-less`, `prose-plain`)
   work in any repo the moment the plugin is installed; the runtime skills
-  (`lane-brief`, `crew-recovery`) drive the crew CLI and need
+  (`lane-brief`, `crew-recovery`, `devops`) drive the crew CLI and need
   this source tree. Use [`phase-plan`](skills/phase-plan/SKILL.md) to cut a phase,
   milestone or epic into lanes before `lane-brief` starts an individual lane.
   The operator invokes the runtime skill

@@ -129,6 +129,7 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
   const worktree = partial ? locator.worktree : spec.cwd
   const receipt = join(taskDir, 'closeout-start.json')
   const pending = join(taskDir, 'launch.pending')
+  const pendingAdvice = `; confirm no run is live before removing ${pending} by hand`
   const starterStopped = () => Number.isSafeInteger(locator.pid) && locator.pid > 0 && Number.isSafeInteger(locator.startedAt)
     && alive(locator.pid, locator.startedAt) === false && !statIfPresent(pending)
   const env = checkpointGitEnv()
@@ -228,8 +229,7 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
     claimQuiet(stopAt)
     if (died && !deadRun({ rows: stopRows, taskDir, alive, readFileSync: readRegular })) refuse(`lane ${lane} is not stopped`)
     if (partial && !starterStopped()) {
-      const advice = statIfPresent(pending) ? `; confirm no run is live before removing ${pending} by hand` : ''
-      refuse(`lane ${lane} may still be starting${advice}`)
+      refuse(`lane ${lane} may still be starting${statIfPresent(pending) ? pendingAdvice : ''}`)
     }
   } else pr = lastPr(rows, lane)
 
@@ -248,7 +248,7 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
     const viewText = must(run, 'gh pr view', 'gh', ['pr', 'view', pr.url, '--json', 'state,headRefOid'])
     try { view = JSON.parse(viewText) } catch { refuse('gh pr view returned unparseable output') }
     if (view?.state !== 'MERGED') refuse(`pull request #${pr.number} is not merged (${String(view?.state)})`)
-    if (statIfPresent(pending)) refuse(`lane ${lane} is not stopped: ${pending} remains`)
+    if (statIfPresent(pending)) refuse(`lane ${lane} is not stopped: ${pending} remains${pendingAdvice}`)
     if (openTail(rows)) refuse(`lane ${lane} is not stopped: ${journal} has an open run and run.pid did not prove it dead`)
     const boundary = rows.findLastIndex((row) => row.event === 'finish-ready' || (row.event === 'verdict' && row.status === 'stopped'))
     claimQuiet(boundary < 0 ? rows.findLastIndex((row, index) => !stateless(rows, row, index) && !supersededReturn(rows, row, index)) : boundary)

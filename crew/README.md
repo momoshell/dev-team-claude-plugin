@@ -14,7 +14,7 @@ crew show <lane> [<role>] [--json]                   # a lane's current stop, ch
 crew finish <lane>                                   # report a stopped or ready lane; record a proven dead run
 crew finish <lane> --accept [--notes <file>] | --return <file|-> | --abandon | --rebase
 crew record-pr <lane> --pr <url>                     # record a hand-opened PR for a quiet stopped or ready-for-operator lane
-crew closeout <lane>                                 # remove a quiet merged lane's worktree and branch, archive its directory
+crew closeout <lane>                                 # remove a quiet merged lane's worktree, branch and checkpoint ref, archive its directory
 crew closeout <lane> --discard                       # archive a stopped lane with no PR or a CLOSED PR
 crew viz                                             # serve the visualizer from the crew home
 crew where                                           # the crew home, its branch and its commit
@@ -113,10 +113,15 @@ owns the lane, use
 `git diff <older-sha> <newer-sha>` to compare two SHAs from the journal. To restore
 files, run `git worktree add --detach <fresh-path> refs/crew/<lane>/checkpoint`
 (or use the wanted SHA). Inspect that checkout and copy the files you want back
-into the lane worktree before returning. Save wanted work before either form of
-`crew closeout` deletes the checkpoint ref. The archive records the final SHA
-but does not keep its commit alive. Create a branch at that SHA before Git
-collects it.
+into the lane worktree before returning. Save wanted work before closing out.
+Before forcing removal, discard saves the dirty worktree, checks its contents
+again after reaping worktree and seat processes, and records the final SHA in
+the journal before removal. Discard prints the saved SHA, which may be the same
+as the stop checkpoint, and prints it again if it changes. Checkpoints omit
+ignored files, index-only changes and files inside submodules. Either form of
+closeout can delete the checkpoint ref. The archive records the SHA but does
+not keep its commit alive. Run `git branch <name> <sha>` in the owning repository
+before Git collects it.
 
 ## The model
 
@@ -186,12 +191,9 @@ not live CI, and count lanes stopped on each matching base run. `crew lanes
 --json` includes the lane's `base_ci` snapshot or `null` if none was recorded.
 The start refusal is separate from the post-PR `ci-base-red` stop.
 
-Before a PR, in either suite gate, a red fast-check or a proof whose every
-unproven test has no build-side report runs `fastChecks` once on a detached
-worktree at the rebase target. The `base-fast-check` stage covers setup, the
-checks and cleanup. If a command fails there, the lane stops `base-red` in that
-stage with the base commit, command and output tail, and no seat turn.
-Fix the base, then run `crew finish <lane> --return <file>`.
+In either suite gate, a measured red from the [base fast checks](#lane-suite-settings)
+stops the lane as `base-red` without another seat turn. Fix the base before
+returning a finishable unpublished lane.
 
 `ci` lanes never run the local suite, including on a publishing rebase or in a
 finish pass. They keep fast checks, proof and the applicable reviews. Commit
@@ -274,6 +276,17 @@ but no builder repair turn.
 
 ### Lane suite settings
 
+Set `maxActiveLanes` in the owning checkout's `.crew/project.json` to a positive
+safe integer to cap active lanes sharing a Git common directory. Crew counts
+live or unproven starters, reserved launches and active runs, including returns
+and rebase claims. Ordinary `ci` waits and ended lanes without an active claim
+do not count. At the cap, admission refuses with `max-active-lanes`.
+
+With a cap set, `crew start` holds the project admission lock from counting
+slots until it reserves one with a `start-locator` journal row. It releases the
+lock before launching the lane. The lock serializes admission, not execution:
+`lane-admission-busy` means the lock wait expired, not that all slots are taken.
+
 Set `suiteLock` to `true` in `.crew/project.json` to queue project suites across lane processes and worktrees. For every lane started on this machine, set `{"suiteLock": true}` in `~/.crew/settings.json`. Either key being `true` enables the lock; a missing or `false` personal key leaves the project value in charge. The preference applies across repositories, but the lock lives in the Git common directory, so repositories with separate common directories do not queue each other.
 
 Set `suiteSlots` only in `.crew/project.json`, to an integer from 1 to 8 (default 1). With the lock on, a suite takes any free slot up to its lane's count or waits without a guaranteed order. Without the lock, the count is still validated but has no effect. Slot 1 keeps the original directory and epoch records; older runners use only that slot. With different counts, the largest count among the locked lanes bounds concurrency.
@@ -296,15 +309,24 @@ Optional `baseGaps` in `.crew/project.json` is an object with a required `policy
 
 Optional `fastChecks` in `.crew/project.json` lists nonblank, NUL-free commands for the loop to run. An absent or empty list does nothing. `crew onboard` validates and keeps the settings; `crew start` snapshots them for the lane and its finish passes. Editing them does not change the onboarding hash or affect lanes already started.
 
-After a builder turn passes the worktree path and symlink check, and after the first-round base refresh, the loop runs the commands in order before proof, even on lanes that require no proof tests. It splits each command on whitespace without a shell and runs it in the lane worktree without the suite lock. The default deadline is 120 seconds per attempt. Set `fastChecksTimeoutMs` to a safe integer from 1 to `2**31-1` to override it in milliseconds. Publishing-only checks skip fast checks except on lock-file rechecks, which run them after proof. A lock-file recheck runs fast checks on the clean, committed rebased head, so a command that scopes itself to the change must run everything on a clean tree. Unchanged-tree proof re-runs do not repeat fast checks.
+After a builder turn passes the worktree path and symlink check, and after any first-round base refresh, the loop runs the commands in order before proof, even when no tests are named. A conflict-prediction move reruns fast checks and any required proof without another build turn, including during a publishing recheck (see the issue 2671 amendment in [ADR-055 §6](../docs/adr/adr-055-planner-defines-the-work.md#6-the-loops)). The loop splits each command on whitespace without a shell and runs it in the lane worktree without the suite lock. The default deadline is 120 seconds per attempt. Set `fastChecksTimeoutMs` to a safe integer from 1 to `2**31-1` to override it in milliseconds. Publishing-only checks otherwise skip fast checks except on lock-file rechecks, which run them after proof. A lock-file recheck runs fast checks on the clean, committed rebased head, so a command that scopes itself to the change must run everything on a clean tree. Unchanged-tree proof re-runs do not repeat fast checks.
 
-Each attempt writes a `check` journal row with `check: 'fast-check'`, the configured `command`, input `tree` (`null` with a `treeReason` if unmeasured), `result.status`, `result.reason` and elapsed `seconds`. After a builder turn, if all commands are green, the loop continues to proof. The first nonzero exit returns to the builder with one must-fix item naming the command and carrying bounded output, under the same round rules as a red proof. No remaining command, proof, review or suite runs on that tree. The first timeout gets one immediate retry with the same deadline. The retry row records `retry: true`. A second timeout or other unmeasured result continues to the next command without a must-fix item. On republish, an unmeasured result stops the pass. The loop reuses an exhausted timeout for the same command and measured input tree without writing another check row. A changed or unknown tree requires a new attempt. Verification in the PR body or finish report lists each unmeasured fast check with its latest reason and names any configured command that did not run. A later green result clears the warning in Verification. `crew lanes` and the `crew show` lane overview warn if any fast-check attempt timed out, even after a later pass. Fast checks do not replace the lane suite or required CI checks. See [ADR-054 §1](../docs/adr/adr-054-each-tier-runs-its-own-loop.md#1-the-rule) for the measurements behind the stage.
+Each attempt writes a `check` journal row with `check: 'fast-check'`, the configured `command`, input `tree` (`null` with a `treeReason` if unmeasured), `result.status`, `result.reason` and elapsed `seconds`. After a builder turn, if all commands are green, the loop continues to proof. The first nonzero exit returns to the builder with one must-fix item naming the command and carrying bounded output, under the same round rules as a red proof, unless the base checks below stop the lane. No remaining command, proof, review or suite runs on that tree. The first timeout gets one immediate retry with the same deadline. The retry row records `retry: true`. A second timeout or other unmeasured result continues to the next command without a must-fix item. On republish, an unmeasured result stops the pass. The loop reuses an exhausted timeout for the same command and measured input tree without writing another check row. A changed or unknown tree requires a new attempt. Verification in the PR body or finish report lists each unmeasured fast check with its latest reason and names any configured command that did not run. A later green result clears the warning in Verification. `crew lanes` and the `crew show` lane overview warn if any fast-check attempt timed out, even after a later pass. Fast checks do not replace the lane suite or required CI checks. See [ADR-054 §1](../docs/adr/adr-054-each-tier-runs-its-own-loop.md#1-the-rule) for the measurements behind the stage.
+
+Before publication, a red fast check or a qualifying proof failure triggers
+configured fast checks in a detached checkout of the base. A proof with no
+build-side report for any unproven test is one such failure. The `base-fast-check`
+stage covers setup, checks and cleanup and runs at most once per `onto` commit
+per run. Its `check` row has `onto` and an inline `result` with `status` and
+`reason`, plus `command` and `outputTail` if a command fails or `kept` if checkout
+cleanup cannot be proven. There is no separate output file. Only red stops the
+lane as `base-red`; green or unmeasured leaves routing unchanged.
 
 `DEFAULT_ROUNDS` in `crew/loop.mjs` bounds seat rounds. When the reviewer's last round returns `changes-needed` or a red suite, `reservePending` and `reserveSpent` grant a reserve re-review after repair; once spent, the loop stops at `round-bound` before another builder turn. `MAX_ENVELOPE_REPAIRS` in `crew/loop.mjs` permits one envelope repair turn.
 
-A brief may choose `mechanical: true` for a change with no behaviour to judge. With no named test, its PR states `proof: none, mechanical lane, not reviewed`; the operator reviews the diff before merging. Protected paths restart it as judge, and builder insufficiency restarts it as build.
+A brief may choose `mechanical: true` for a change with no behaviour to judge. With no named test, its PR states `proof: none, mechanical lane, not reviewed`; the operator reviews the diff before merging. In the ordinary unpublished loop, protected paths restart it as judge and builder insufficiency restarts it as build.
 
-Optional `worktreeSetup` in `.crew/project.json` is a non-blank command split on whitespace without a shell, like a proof entry's `setup`. `crew start` runs it once in the new worktree before launching the lane, with a 10-minute timeout. Failure or timeout is printed and recorded in the journal as red or unmeasured but does not stop the lane. If git reports changed or untracked paths after setup, start names them and refuses to launch; ignored paths are allowed. Proof uses the same budget for setup in old-source worktrees before a build or runner. Once named rows are known, a tree with no runnable rows skips setup. Any setup failure that blocks a runnable row stops proof unmeasured with `setup-failed`; `setupReason` retains the command's reason. Changing or adding the command requires onboarding again.
+Optional `worktreeSetup` in `.crew/project.json` is a non-blank command split on whitespace without a shell, like a proof entry's `setup`. `crew start` runs it once in the new worktree before launching the lane, with a 10-minute timeout. Failure or timeout is printed and recorded in the journal as red or unmeasured but does not stop the lane. If git reports changed or untracked paths after setup, start names them and refuses to launch; ignored paths are allowed. Proof uses the same budget in each old-source checkout, before its prebuild or, in the cold checkout, before running tests. Once named rows are known, a tree with no runnable rows skips setup. Any setup failure that blocks a runnable row stops proof unmeasured with `setup-failed`; `setupReason` retains the command's reason. Changing or adding the command requires onboarding again.
 
 Optional personal `~/.crew/settings.json` key `runEndCommand` names a non-blank,
 NUL-free command. Project settings and lane specs cannot select it. The runtime
@@ -355,17 +377,24 @@ records when the death was found, not when it happened. `crew show` and
 A claim whose run is provably gone is taken over. A committed
 build with no remote branch is uncommitted and finished if HEAD is the commit or
 its journal-recorded one-commit rebase. The latter is reset onto the rebase base;
-the journal records `finish-uncommit`. `--return` refuses with `finish-rounds-spent`
-once the review rounds in `FINISH_REVIEW_ROUNDS` in `crew/checks.mjs` are spent. When not eligible for reuse, the review after the one suite-repair turn is free; the repair does not fetch or move the base before checks. A first-round pre-check move still requires a full, counted review, so a spent cap stops it. A post-suite moved-head recheck review remains free and runs even when the cap is spent. On `--accept`, issue tokens in the measured
+the journal records `finish-uncommit`. A return that needs a slot and hits
+`max-active-lanes` refuses without writing, before recording a dead run or
+claiming the decision. Retry when a lane reaches `ci`, stops or finishes and a
+slot frees. `--return` also refuses with `finish-rounds-spent` once the review rounds in
+`FINISH_REVIEW_ROUNDS` in `crew/checks.mjs` are spent. If review cannot be reused
+after the one suite-repair turn, it is free. The repair starts checks on the held
+base; a conflict prediction can still move it before review without charging a
+round. A first-round pre-check move still requires a full, counted review, so a
+spent cap stops it. A post-suite moved-head recheck review remains free and runs even when the cap is spent. On `--accept`, issue tokens in the measured
 text and notes are rewritten; issue numbers appear only on trailer lines.
 
 If a builder turn in the `build` stage leaves HEAD at a different commit, the lane stops `head-moved` before proof. The verdict records the held checkout commit (`base`) and the observed HEAD (`head`). Conflict turns are exempt.
 
-If every unproven named test timed out on the old source or the build, the loop retries proof once at twice the first budget, capped at 2^31−1 ms. The journal records both attempts. If the retry also times out, the lane stops `proof-timeout` without another builder or lead turn. The verdict observation shows each timed-out test, which side timed out, and the retry's `proofTimeoutMs`. The usual recovery is to raise `proofTimeoutMs` in `.crew/project.json` and run `crew finish <lane> --return <file>`. During build proof, if any unproven test has another reason, the proof stays red and builder feedback includes the timeout rows too.
+If every unproven named test timed out on the old source or the build, the loop retries proof once at twice the first budget, capped at 2^31−1 ms. The journal records both attempts. If the retry also times out, the lane stops `proof-timeout` without another builder or lead turn. The verdict observation shows each timed-out test, which side timed out, and the retry's `proofTimeoutMs`. On an unpublished lane, raise `proofTimeoutMs` in the lane worktree's `.crew/project.json` and run `crew finish <lane> --return <file>`. The edit must be staged or be a path the loop will stage. During build proof, if any unproven test has another reason, the proof stays red and builder feedback includes the timeout rows too.
 
 The proof check records selected old-source prebuild outcomes in `result.build` as `{entry, status, reason}`, with a zero-based `proof[]` index. A failed build or `missing-prebuilt-index` can fall back to a cold run. The record remains even if the cold run proves the tests. It is separate from `rows[].build`, which describes the test on the build side. When prebuild disposal fails during a stop, `cleanup-unproven` remains the verdict reason. Its observation keeps cleanup evidence, `stoppedFor` and the original nested `observation`. `crew finish` still prints the original escalation summary and question.
 
-For a configured `proof[]` runner, after the package and test-file absence checks, `proveTests` (`crew/proof.mjs`) classifies a base build failure by the paths named in that run's stdout or stderr. A mention of the row's own test file or support path gives `base-test-uncompilable`. If only another row's copied path is named, the reason stays `base-does-not-build`. If no copied path is named, the reason is `base-build-unmeasured`. Paths match as literal repo-relative strings, including within absolute paths. None of these reasons proves a test. Target selection remains the project runner's responsibility.
+For a configured `proof[]` runner, after the package and test-file absence checks, `proveTests` (`crew/proof.mjs`) classifies a base build failure by the paths named in that run's stdout or stderr. A mention of the row's own test file or support path gives `base-test-uncompilable`. If only another row's path copied into the same base checkout is named, the reason stays `base-does-not-build`. If no copied path is named, the reason is `base-build-unmeasured`. Paths match as literal repo-relative strings, including within absolute paths. None of these reasons proves a test. Target selection remains the project runner's responsibility.
 
 If a configured base runner exits 0 and writes a JUnit report that proof cannot parse, the row gets `base-report-malformed`, not a base build failure. This comes before the package, test-file and named-path checks above. Those checks explain a base run that failed; this runner reported success. A written report rules out both absence exceptions regardless of exit code. The row records `reportBytes` (the file size in bytes) and `reportHead` (the first 500 characters). The temporary report is deleted after proof.
 
@@ -381,7 +410,7 @@ Every loop is bounded, every envelope is
 validated against a closed protocol (P2) and refused if it does not parse, and
 the loop adds no other gate: no host-load gate, no dispatch-time baseline, no measurement that holds work. Journal writes do not throw into the caller. A failed session-file write fails the turn (`crew/lean.mjs`, `guardedAppend`). The operator decided on 2026-11-12 to keep it: a turn with no recording cannot be inspected with `crew show`.
 
-ADR-055 §12 routes a builder escalation or a done lead escalation without `details.question` back to the same seat. As an operator-selected exception, planner, reviewer and tech-lead `insufficient` or `escalate` returns stop `seat-escalated` with a valid `details.question`, falling back to `summary`. No usable planner artifact or completed review is required. A non-done lead `decision: escalate` stops `lead-escalated` with the same fallback; valid bounce/accept decisions keep their routing. On build and judge and in finish runs, a builder's `insufficient` goes to the lead with its envelope unless it names no `details.gap` after a turn that changed the worktree, in which case it continues without a round up to the lane's progress cap. Finish suite-repair turns and all non-finish mechanical builder turns do not continue this way: a non-done finish suite-repair return stops, and non-finish mechanical insufficiency restarts as build. The lead routes other builder insufficient returns to the builder or planner where available, or escalates a §12 case. A choice the lead supplies in a bounce must already be made by the base or the issue; a new interface or harness shape is a §12 escalation. The lead's last consult in a phase is marked last; a phase reset or refunded bounce can reopen consults, and a spent lead bound stops for the operator with a question drawn from the held envelope and lead decision. A builder bounce after a changed builder turn refunds the lead round up to the shared cap of 6 continuations and refunds. For a builder held at its round bound, the last completed turn can refund once, unless the held feedback carries a must-fix id from the same seat in the previous consult. A planner bounce or an unchanged or unmeasured turn spends the bound; finish runs follow the same rule. Repeated failures with the same evidence stop as `no-progress` without a seat decision. On build and judge lanes the planner's P2 `details.tests` decides whether P3 proof is required; an empty list means no criterion is machine-checked. A mechanical builder may name no test.
+ADR-055 §12 routes a builder escalation or a done lead escalation without `details.question` back to the same seat. As an operator-selected exception, planner, reviewer and tech-lead `insufficient` or `escalate` returns stop `seat-escalated` with a valid `details.question`, falling back to `summary`. No usable planner artifact or completed review is required. A non-done lead `decision: escalate` stops `lead-escalated` with the same fallback; valid bounce/accept decisions keep their routing. On build and judge and in finish runs, a builder's `insufficient` goes to the lead with its envelope unless it names no `details.gap` after a turn that changed the worktree, in which case it continues without a round up to the lane's progress cap. Finish suite-repair turns, CI repair turns in any tier, and all non-finish mechanical builder turns do not continue this way. A non-done finish suite-repair or CI repair return stops with `round-bound`, or with `seat-escalated` for an escalation with a question. Outside CI repair, non-finish mechanical insufficiency restarts as build. The lead routes other builder insufficient returns to the builder or planner where available, or escalates a §12 case. A choice the lead supplies in a bounce must already be made by the base or the issue; a new interface or harness shape is a §12 escalation. The lead's last consult in a phase is marked last; a phase reset or refunded bounce can reopen consults, and a spent lead bound stops for the operator with a question drawn from the held envelope and lead decision. A builder bounce after a changed builder turn refunds the lead round up to the shared cap of 6 continuations and refunds. For a builder held at its round bound, the last completed turn can refund once, unless the held feedback carries a must-fix id from the same seat in the previous consult. A planner bounce or an unchanged or unmeasured turn spends the bound; finish runs follow the same rule. Repeated failures with the same evidence stop as `no-progress` without a seat decision. On build and judge lanes the planner's P2 `details.tests` decides whether P3 proof is required; an empty list means no criterion is machine-checked. A mechanical builder may name no test.
 
 Seat definitions are `crew/agents/<role>.md`; their frontmatter supplies the
 default model, agent (`claude`, `pi` or `muse`), effort, skills, `requires`
@@ -532,6 +561,19 @@ That follow-up has not run.
 - **Suite** — the project-defined command runs with a timeout and a process-group kill. Commit measurements and PR or finish verification name the command; green does not imply full coverage.
 - **Commit, rebase, PR** — only on green; with `suiteGate: ci` the PR opens before its required checks, and the loop waits for them. The PR is opened, never merged.
 
+Optional `proof[].build` prebuilds runner artifacts before proof copies any
+named tests. Crew prepares detached old-source checkouts in entry order, one
+per build entry, speculatively alongside the builder. Proof waits for build
+results only for the named tests' first matching runners and skips or cancels
+the rest. Unconsumed speculative builds can survive builder retries on the same
+base. Crew disposes of them on consumption or a base move. Each runnable checkout gets
+`worktreeSetup`, including the shared cold checkout for rows without a warm
+build. If a runnable row's prebuild fails or is missing, runnable
+rows fall back together to the cold checkout; setup and cleanup failures are
+not bypassed. Builds use the effective `proofTimeoutMs`. Only the qualifying
+timeout retry re-prepares at the doubled, capped budget. There is no build-side
+prebuild.
+
 ### Suite Git state
 
 On lane or finish suite invocations, the lane change is uncommitted
@@ -655,6 +697,22 @@ ending, add a row with each reader's expected result in
 - `memory.mjs` — lane memory.
 - `agents/*.md`: seat definitions and default instructions.
 - `crew/agents/charters/outward.md`: the report-only outward review instructions.
+- `active-lanes.mjs`: count active lanes and serialize project admission.
+- `base-ci-summary.mjs`: summarize recorded base CI and base-red CI stops.
+- `base-ci.mjs`: read GitHub push runs for a base commit.
+- `brief-provenance.mjs`: match brief asks to typed or queued operator messages.
+- `checkpoint.mjs`: capture worktree contents in local checkpoint commits.
+- `host-sleep.mjs`: credit host sleep in deadlines and block idle sleep on macOS.
+- `json-leaf.mjs`: distinguish absent, unreadable and readable JSON files.
+- `lane-overlap.mjs`: measure overlap with peer lanes and open PRs.
+- `memory-md.mjs`: read Markdown memory and its linked files within a byte budget.
+- `onboard.mjs`: validate project settings and calibrate proof runners.
+- `proof-reporter.mjs`: emit Node test events for proof.
+- `run-died.mjs`: record proven dead runs and claim their stops.
+- `run-end-command.mjs`: run the personal end-of-run notifier.
+- `seat-probe.mjs`: probe the configured seat roster during onboarding.
+- `suite-lock.mjs`: acquire and release project suite slots.
+- `worktree-processes.mjs`: find and stop processes executing from a worktree.
 - Tests sit beside the code as `*.test.mjs`.
 
 ## Posture

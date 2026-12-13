@@ -15,6 +15,7 @@
 //                                accepts an accepted lane after its PR closes; refuses OPEN or MERGED PRs
 //                                both forms refuse live or uncertain ownership and report the checkpoint ref outcome
 //                                discard saves and records a final checkpoint before forcing dirty removal
+//                                discards a half-started lane with a journal and start locator but no spec
 //                                a quiet lane without a journal can be discarded; unpushed tips are refused
 //                                an absent worktree is skipped on retry; use crew finish for other finish records
 //   crew lanes [--all] [--json]  list lean lanes from their journals (crew/lanes.mjs)

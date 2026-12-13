@@ -180,9 +180,10 @@ test('a pre-spawn pi resolution failure writes exactly one transport-error cell-
   assert.equal(failures[0].kind, 'transport-error')
   rmSync(r.f.root, { recursive: true, force: true })
 })
-// Kills: `&& !epochAborted` dropped from spendMeasured. A consult aborted by a manifest epoch
-// change after a usage frame arrived is not the cell's failure, and its partial fold is never
-// priced: the usage row carries null with a reason, and no cell-failure row is written.
+// Kills: `&& !epochAborted` dropped from `measured` in `classifySpend`.
+// A consult aborted by a manifest epoch change after a usage frame arrived is not the cell's
+// failure, and its partial fold is never priced: the usage row carries null with a reason,
+// and no cell-failure row is written.
 test('an epoch-aborted consult writes no cell failure and never prices its partial usage', async () => {
   const callbacks = []; const f = fixture(); const journal = sink()
   const manifestPath = join(f.taskDir, advisor.ADVISOR_MANIFEST_FILE)

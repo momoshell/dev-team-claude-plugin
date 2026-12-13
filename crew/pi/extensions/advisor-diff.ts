@@ -46,69 +46,45 @@ function gitOverflow(err) {
   return code === 'ENOBUFS' || /maxbuffer|stdout maxBuffer|buffer length/i.test(`${code} ${message}`)
 }
 
+const asText = (value) => Buffer.isBuffer(value) ? value.toString('utf8') : String(value ?? '')
+const nulNames = (text) => text.split('\0').filter(Boolean)
+
+function boundedGit(cwd, exec, decode = (value) => value) {
+  return (args) => {
+    try {
+      const output = decode(exec('git', args, {
+        cwd, timeout: GIT_TIMEOUT_MS, maxBuffer: DIFF_MAX_BUFFER_BYTES, encoding: null,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }))
+      return { output, overflow: false }
+    } catch (err) {
+      return gitOverflow(err) ? { get output() { return err.stdout }, overflow: true } : null
+    }
+  }
+}
+
+const listUntracked = (run) => run(['ls-files', '--others', '--exclude-standard', '-z'])
+const saturatedSize = () => ({ bytes: DIFF_MAX_BUFFER_BYTES, truncated: true })
+
 export function gitDiffSize({ cwd, deps = {} } = {}) {
   if (typeof cwd !== 'string' || !cwd) return null
-  const exec = deps.execFileSync || execFileSync
+  const run = boundedGit(cwd, deps.execFileSync || execFileSync)
   const statSize = deps.fileSize || ((path) => statSync(path).size)
-  const run = (args) => exec('git', args, {
-    cwd, timeout: GIT_TIMEOUT_MS, maxBuffer: DIFF_MAX_BUFFER_BYTES, encoding: null,
-    stdio: ['ignore', 'pipe', 'ignore'],
-  })
-  let diff
-  try { diff = run(['--no-pager', 'diff', 'HEAD']) } catch (err) {
-    return gitOverflow(err) ? { bytes: DIFF_MAX_BUFFER_BYTES, truncated: true } : null
-  }
-  let untracked
-  try { untracked = run(['ls-files', '--others', '--exclude-standard', '-z']) } catch (err) {
-    return gitOverflow(err) ? { bytes: DIFF_MAX_BUFFER_BYTES, truncated: true } : null
-  }
-  const diffBytes = Buffer.isBuffer(diff) ? diff.length : byteLength(diff)
-  const names = (Buffer.isBuffer(untracked) ? untracked.toString('utf8') : String(untracked ?? '')).split('\0').filter(Boolean)
-  let bytes = diffBytes
+  const diff = run(['--no-pager', 'diff', 'HEAD'])
+  if (!diff) return null
+  if (diff.overflow) return saturatedSize()
+  const untracked = listUntracked(run)
+  if (!untracked) return null
+  if (untracked.overflow) return saturatedSize()
+  let bytes = Buffer.isBuffer(diff.output) ? diff.output.length : byteLength(diff.output)
+  const names = nulNames(asText(untracked.output))
   try {
     for (const name of names) bytes += Number(statSize(resolve(String(cwd || ''), name))) || 0
   } catch { return null }
   return { bytes, truncated: false }
 }
 
-// The lane checkout's working diff against HEAD, untracked files included, as a line count (added plus removed)
-// and as scrubbed, grounded `path:line: text` entries (one per changed file), with aligned redaction counts.
-// An incomplete measurement has null lines; a git failure other than overflow returns null.
-export function gitDiffLines({ cwd, deps = {} } = {}) {
-  if (typeof cwd !== 'string' || !cwd) return null
-  const exec = deps.execFileSync || execFileSync
-  const read = deps.readFileBytes || ((path) => readFileSync(path))
-  const statSize = deps.fileSize || ((path) => statSync(path).size)
-  const head = deps.readFileHead || readFileHead
-  const countLines = deps.countFileLines || countFileLines
-  const run = (args) => exec('git', args, {
-    cwd, timeout: GIT_TIMEOUT_MS, maxBuffer: DIFF_MAX_BUFFER_BYTES, encoding: null,
-    stdio: ['ignore', 'pipe', 'ignore'],
-  })
-  const asText = (value) => Buffer.isBuffer(value) ? value.toString('utf8') : String(value ?? '')
-  let diff, untracked
-  let unknown = false
-  let unreadFiles = []
-  // Past the output cap the hunks are not read at all; the changed names (a far smaller listing) still say which
-  // files the consult could not see. A listing that fails too is an empty list, never a guess.
-  const overflowShape = () => {
-    const names = []
-    for (const args of [['-c', 'core.quotepath=off', '--no-pager', 'diff', '--name-only', '-z', 'HEAD'], ['ls-files', '--others', '--exclude-standard', '-z']]) {
-      try { for (const name of asText(run(args)).split('\0').filter(Boolean)) if (!names.includes(name)) names.push(name) } catch { /* unnamed */ }
-    }
-    return { lines: null, text: '', entries: [], entry_redactions: [], files: [], truncated: true, unread_files: names }
-  }
-  try { diff = asText(run(['-c', 'core.quotepath=off', '--no-pager', 'diff', '--no-color', '--no-ext-diff', '-U0', 'HEAD'])) } catch (err) {
-    return gitOverflow(err) ? overflowShape() : null
-  }
-  try { untracked = asText(run(['ls-files', '--others', '--exclude-standard', '-z'])) } catch (err) {
-    if (!gitOverflow(err)) return null
-    // The tracked hunks are already available. From the incomplete listing,
-    // keep only names terminated by NUL and do not read or count those files.
-    unreadFiles = asText(err.stdout).split('\0').slice(0, -1).filter(Boolean)
-    untracked = ''
-    unknown = true
-  }
+function parseUnifiedDiff(text) {
   let lines = 0
   const files = new Map()
   let current = null
@@ -120,7 +96,7 @@ export function gitDiffLines({ cwd, deps = {} } = {}) {
     if (!files.has(name)) files.set(name, [])
     files.get(name).push(text)
   }
-  for (const row of diff.split('\n')) {
+  for (const row of text.split('\n')) {
     // '--- ' and '+++ ' are file headers only before a file's first hunk; inside a hunk they are content.
     if (row.startsWith('diff --git ')) { current = null; removed = null; header = true; continue }
     if (header && row.startsWith('+++ ')) {
@@ -150,10 +126,14 @@ export function gitDiffLines({ cwd, deps = {} } = {}) {
   }
   // Keep all available grounded lines for pre-return. The growth window scrubs
   // each file before taking its first EXCERPT_LINES.
-  const allFiles = [...files].filter(([, kept]) => kept.length).map(([path, kept]) => ({ path, lines: kept }))
-  const partialFiles = []
+  return { lines, files: [...files].filter(([, kept]) => kept.length).map(([path, kept]) => ({ path, lines: kept })) }
+}
+
+function readUntracked(names, { cwd, statSize, head, read, countLines }) {
+  let lines = 0, unknown = false
+  const files = [], partialFiles = []
   try {
-    for (const name of untracked.split('\0').filter(Boolean)) {
+    for (const name of names) {
       const absolute = resolve(String(cwd), name)
       const size = Number(statSize(absolute)) || 0
       // Past the read cap only the head is kept; the line count is streamed up to the count cap, then unknown.
@@ -169,9 +149,46 @@ export function gitDiffLines({ cwd, deps = {} } = {}) {
       if (counted === null) unknown = true
       else lines += counted
       const grounded = rows.map((item, index) => `${name}:${index + 1}: ${item}`)
-      allFiles.push({ path: name, lines: grounded })
+      files.push({ path: name, lines: grounded })
     }
   } catch { return null }
+  return { lines, files, partialFiles, unknown }
+}
+
+// The lane checkout's working diff against HEAD, untracked files included, as a line count (added plus removed)
+// and as scrubbed, grounded `path:line: text` entries (one per changed file), with aligned redaction counts.
+// An incomplete measurement has null lines; a git failure other than overflow returns null.
+export function gitDiffLines({ cwd, deps = {} } = {}) {
+  if (typeof cwd !== 'string' || !cwd) return null
+  const run = boundedGit(cwd, deps.execFileSync || execFileSync, asText)
+  const read = deps.readFileBytes || ((path) => readFileSync(path))
+  const statSize = deps.fileSize || ((path) => statSync(path).size)
+  const head = deps.readFileHead || readFileHead
+  const countLines = deps.countFileLines || countFileLines
+
+  const diff = run(['-c', 'core.quotepath=off', '--no-pager', 'diff', '--no-color', '--no-ext-diff', '-U0', 'HEAD'])
+  if (!diff) return null
+  if (diff.overflow) {
+    // Past the output cap the hunks are not read at all. Failed name listings contribute nothing.
+    const names = new Set()
+    for (const list of [() => run(['-c', 'core.quotepath=off', '--no-pager', 'diff', '--name-only', '-z', 'HEAD']), () => listUntracked(run)]) {
+      try {
+        const result = list()
+        if (result && !result.overflow) for (const name of nulNames(result.output)) names.add(name)
+      } catch { /* unnamed */ }
+    }
+    return { lines: null, text: '', entries: [], entry_redactions: [], files: [], truncated: true, unread_files: [...names] }
+  }
+  const listing = listUntracked(run)
+  if (!listing) return null
+  // The tracked hunks are already available. From an incomplete listing,
+  // keep only names terminated by NUL and do not read or count those files.
+  const unreadFiles = listing.overflow ? asText(listing.output).split('\0').slice(0, -1).filter(Boolean) : []
+  const tracked = parseUnifiedDiff(diff.output)
+  const untracked = readUntracked(listing.overflow ? [] : nulNames(listing.output), { cwd, statSize, head, read, countLines })
+  if (!untracked) return null
+  const unknown = listing.overflow || untracked.unknown
+  const allFiles = [...tracked.files, ...untracked.files]
   // Baseline checks only read the count; pre-return packs the full files.
   let window
   const excerpts = () => {
@@ -181,9 +198,9 @@ export function gitDiffLines({ cwd, deps = {} } = {}) {
     }
     return window
   }
-  return { lines: unknown ? null : lines, get text() { return excerpts().entries.join('\n') },
+  return { lines: unknown ? null : tracked.lines + untracked.lines, get text() { return excerpts().entries.join('\n') },
     get entries() { return excerpts().entries }, get entry_redactions() { return excerpts().redactions },
-    files: allFiles, partial_files: partialFiles,
+    files: allFiles, partial_files: untracked.partialFiles,
     ...(unreadFiles.length ? { unread_files: unreadFiles } : {}), truncated: unknown }
 }
 

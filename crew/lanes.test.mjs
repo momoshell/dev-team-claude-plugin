@@ -57,6 +57,8 @@ test('steps counts a red fast check as a builder repeat but not an unmeasured on
       fetch, builder, finishReturn(rows.length), builder, stopped)
     // Fixed-plan finish passes retain triage, with or without a return row.
     rows.push(finishReturn(rows.length), basePaths, fetch, builder, stopped, basePaths, fetch, builder)
+    const openFix = { ...builder, openFindingsFix: true }
+    rows.push(openFix, { event: 'stage-start', stage: 'replan' }, { event: 'seat-turn', stage: 'replan', role: 'planner', at }, openFix)
     const sibling = '2026-11-19T00:00:00.000Z', plain = '2026-11-18T00:00:00.000Z', numbered = '2026-11-17T00:00:00.000Z'
     w.lane('fast-checks', [{ ...stopped, at: sibling }])
     renameSync(join(w.root, 'dt-fast-checks', 'fast-checks'), join(w.root, 'dt-fast-checks', 'fast-checks.archive-2'))
@@ -78,7 +80,7 @@ test('steps counts a red fast check as a builder repeat but not an unmeasured on
     const kind = groups.kinds.find(({ stage }) => stage === null)
     assert.deepEqual([groups.lanes_listed, groups.lanes_with_stops, kind.lanes, kind.stops, totals.excluded], [8, 4, 4, 4, 4])
     const triggers = ['fast-check-red', 'unclassified', 'builder-continue', 'lead-bound-refund', 'lead-bounce', 'unclassified',
-      'finish-return', 'unclassified', 'finish-triage', 'finish-triage']
+      'finish-return', 'unclassified', 'finish-triage', 'finish-triage', 'open-findings', 'replan']
     const builderTurns = triggers.length + 1
     assert.deepEqual(lanes.find((lane) => lane.lane === 'fast-checks').repeat_builders, triggers.map((trigger, i) => ({ turn: i + 2, trigger })))
     assert.equal(totals.repeat_builders.builder_turns, builderTurns)

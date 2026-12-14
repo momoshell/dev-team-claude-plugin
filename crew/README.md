@@ -45,7 +45,9 @@ trigger: `suite-red`, `fast-check-red` (a measured red fast check),
 `ci-red`, `builder-continue`, `lead-bound-refund`, `lead-bounce`, `finish-return`,
 `open-findings` or `unclassified` when the journal does not establish one.
 A recorded `builder-continue`, `lead-bound-refund` or `lead-bounce` takes
-precedence over the `open-findings` mark.
+precedence over the `open-findings` mark. If the lead sends the open-findings
+fix back to the planner, the next builder turn counts as `replan`, not
+`open-findings`.
 Totals show minimal lanes out of lanes with a PR, repeats by trigger out of
 all builder turns, red suites out of suite runs, red CI checks out of all CI
 checks, and the number of excluded lanes.
@@ -155,7 +157,7 @@ Only the first check round of each start run or finish pass refreshes the base b
 
 Once per review round, after configured fast checks and any required green proof, the loop fetches the base and predicts conflict on the checked tree without changing the checkout. On ref-lock errors it retries the prediction fetch up to twice, after one and two seconds. Unlike a terminal failure of the pre-check refresh, a terminal failure of the prediction fetch does not stop the round. The `conflict-prediction` row names the base commit (`null` if unknown) and the result. It includes paths on conflict, or the failing step and reason if unmeasured. Clean and unmeasured predictions leave the round alone. A conflict uses the measured base and the shared conflict-turn policy. The loop repeats configured fast checks, repeats proof if tests were named, and takes a full review with the same budget. This includes finish and lock-file reviews even when no tests were named, but not proof-only rechecks, mechanical rounds without review, or post-push CI repairs.
 
-After ordinary reviews pass and local checks clear, build and judge lanes run one fresh, read-only, unsplit [outward review](agents/charters/outward.md) on the reviewer seat. Its done return contains only `details.items`, not a verdict. It checks sibling entry points, readers and copies, failures and unknowns, check order, and documentation. `## Outward review` lists every item, says the list was empty, or names why the turn was not measured. The journal records the report or failure; neither can block publication on its own.
+After ordinary reviews pass and local checks clear, build and judge lanes run one fresh, read-only, unsplit [outward review](agents/charters/outward.md) on the reviewer seat. Its done return contains only `details.items`, not a verdict. It checks sibling entry points, readers and copies, failures and unknowns, check order, and documentation. `## Outward review` lists valid items, says the list was empty, or names why the turn was not measured. A mixed report keeps the valid items and records how many were dropped and why, both in the PR body and in the journal. A nonempty list with no valid item is refused. The report cannot block publication on its own.
 
 Any still-open `should-fix` from either seat and any outward `docs` item go together to the builder once. The fix gets the usual checks, including proof of named tests and the suite in `lane` mode. The builder turn and its fix review do not spend ordinary rounds. The turn gets the usual provider retry and envelope repair. If the builder returns `insufficient` without a plan gap and the measured worktree is unchanged, the previous build still stands. A builder continuation after a gapless `insufficient` that changed the worktree carries the batch again. Other blockers follow ordinary routing without resending it. The loop reuses a pass on an unchanged tree. Accepted closures need reviewer evidence. `## Open points` shows unresolved items and each seat's latest `consider` findings. Non-doc outward items are report-only. No second open-findings turn runs. This also applies before `finish-ready`, with the finish pass's reviewer and any seated tech-lead, and after a planning resume. Mechanical lanes skip both steps. Publishing rechecks, CI repairs and `crew finish --rebase` do not rerun them.
 
@@ -698,9 +700,11 @@ ending, add a row with each reader's expected result in
 - `show.mjs`, `lanes.mjs`, `steps.mjs`, `finish.mjs`, `record-pr.mjs`, `closeout.mjs`: the other verbs.
 - `reclaim.mjs` — token-fenced locks and the per-seat reservation markers the ACP client takes (`reserve`, `advance`, `clear`, `probeEvidence`).
 - `adapters/adapter-*.mjs` — per-agent launch shapes for `claude`, `pi` and `muse`.
+- `crew/adapters/seat-skills.mjs`, `crew/adapters/claude-readonly.mjs`: skill grants and Claude read-only seat settings.
+- `crew/mcp/crew-extras.mjs`: Muse MCP server for skeletonread and subagent tools.
 - Pi helpers: `crew/pi/acp-bridge.mjs`, `crew/pi/context-layout.mjs`,
   `crew/pi/pi-child.mjs`, `crew/pi/text-bounds.mjs`.
-- `pi/extensions/`: pi arms (readgate, subagent, advisor) and shared code for Muse skeletonread.
+- `pi/extensions/`: pi arms (readgate, subagent, advisor), the ACP server (`pi/extensions/acp-server.ts`), advisor helpers (`pi/extensions/advisor-diff.ts`, `pi/extensions/advisor-redaction.ts`), and shared code for Muse skeletonread.
 - `memory.mjs` — lane memory.
 - `agents/*.md`: seat definitions and default instructions.
 - `crew/agents/charters/outward.md`: the report-only outward review instructions.
@@ -742,8 +746,8 @@ a script file the seat writes and then runs, and aliases or functions defined
 in an earlier call can still signal any process. It guards against a seat
 stopping another lane's process by mistake; it does not contain a seat that
 means to. Like `node -e` and scripts, deliberately hidden kill spellings are
-outside the gate's scope. In an `env -S` split string, this means `\_` or quotes
-inside the command word (`k\_ill` or `k'i'll`), so reviewers should not flag them.
+outside the gate's scope, including quotes inside the command word (`k'i'll`)
+in an `env -S` split string.
 
 ## Environment
 

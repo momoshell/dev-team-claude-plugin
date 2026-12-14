@@ -658,7 +658,9 @@ for each class and location (#2747).
 After ordinary reviews pass and local checks clear, build and judge lanes run
 one fresh, unsplit, read-only turn on the reviewer seat. Its return lists
 outward items, not a verdict. The journal and `## Outward review` in the PR
-record the items, an empty list, or why the turn was not measured. Failure to
+record the items, an empty list, or why the turn was not measured. For a mixed
+report, both list the valid items and say how many were dropped and why. A
+nonempty list with no valid items is refused as `report-refused`. Failure to
 measure the report does not block the lane.
 
 Give the builder one turn for all open `should-fix` findings and outward `docs`

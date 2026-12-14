@@ -153,7 +153,7 @@ const strings = (v) => Array.isArray(v) && v.every(text)
 const plainObject = (v) => object(v) && (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null)
 const baseProofUnmeasured = (reason) => reason === 'base-build-unmeasured' || reason === 'base-report-malformed'
 
-function outwardOutcome({ checked, turnError, turnReason, repoViolation, providerKind, raw, parseError }, id, priorFindings, { open, consider }) {
+function outwardOutcome({ checked, turnError, turnReason, repoViolation, providerKind, raw, parseError }, priorFindings, { open, consider }) {
   let reason = null
   if (repoViolation) reason = 'integrity-check-failed'
   else if (providerKind === 'authentication_failed') reason = 'authentication-failed'
@@ -163,8 +163,6 @@ function outwardOutcome({ checked, turnError, turnReason, repoViolation, provide
   else if (raw === null) reason = 'return-unreadable'
   else if (!text(raw) || !raw.trim()) reason = 'return-empty'
   else if (parseError) reason = 'return-invalid-json'
-  else if (checked.envelope && checked.envelope.id !== id) reason = 'return-wrong-id'
-  else if (checked.envelope && checked.envelope.status !== 'done') reason = 'return-not-done'
   else if (checked.defects.length) reason = 'report-refused'
   if (reason) return { status: 'unmeasured', reason, report: { items: null, reason, docsIds: [] } }
 
@@ -179,7 +177,7 @@ function outwardOutcome({ checked, turnError, turnReason, repoViolation, provide
     do { id = `outward-doc-${++next}` } while (taken.has(id))
     return id
   })
-  return { status: 'done', reason, report: { items, reason, docsIds } }
+  return { status: 'done', reason, report: { items, reason, docsIds, ...(checked.outwardDrops ? { dropped: checked.outwardDrops } : {}) } }
 }
 
 const JOURNAL_OUTPUT_TAIL = 4096
@@ -385,6 +383,10 @@ function renderLaneBody({ spec, tier, open, outward, closedDocs, reviewQuality, 
       const resolved = item.kind === 'docs' && closedDocs.has(outward.docsIds[docIndex++])
       return `- ${oneLine(item.id)} (${item.kind}${resolved ? ', resolved' : ''}): ${oneLine(item.location)} <> ${oneLine(item.other)}: ${oneLine(item.summary)} Fix: ${oneLine(item.fix)}`
     }))]
+  if (tier !== 'mechanical' && outward?.dropped) {
+    const { count, reasons } = outward.dropped
+    outwardLines.push(`${count} ${count === 1 ? 'item' : 'items'} dropped: ${[...new Set(reasons)].join('; ')}.`)
+  }
   const quality = [...reviewQuality.values()].map(({ role, item }) =>
     `- ${role} (${item.class}): ${oneLine(item.location)}: ${oneLine(item.summary)} Better: ${oneLine(item.better)}${item.class === 'reuse' ? ` Existing: ${oneLine(item.existing)}` : ''}`)
   const fastGaps = (spec.fastChecks ?? []).flatMap((command) => {
@@ -1086,7 +1088,7 @@ export async function runLoop(spec, deps = {}) {
         })
         let latest = await attempt(request), rerun = false, repairs = 0, asked = request
         if (outwardReview) {
-          const outcome = outwardOutcome(latest, id, priorFindings, findingState)
+          const outcome = outwardOutcome(latest, priorFindings, findingState)
           await observe(latest, { outwardReview: true, report: outcome.report })
           return outcome
         }
@@ -1147,6 +1149,9 @@ export async function runLoop(spec, deps = {}) {
       if (route === 'builder-continue') {
         const continuation = await continueBuilder(envelope, progressed, [...given, ...openBatch])
         if (continuation) {
+          if (openFindingsFix && given[0]?.id === 'open-findings-incomplete') {
+            continuation[1] = { ...given[0], summary: 'Finish the listed open findings you have not fixed yet.' }
+          }
           feedback = continuation
           free = true
           continue
@@ -1724,19 +1729,23 @@ export async function runLoop(spec, deps = {}) {
       status: 'reviewed', ...(role === 'tech-lead' ? { role } : {}), verdict, findings, ...(uncounted ? { counted: false } : {}),
     })
     const latestReviews = new Map()
+    let techLeadCarry = isFinish ? fin.techLeadPassFindings : undefined
     // An imported pass has journal evidence, not an in-memory seat result.
-    if (isFinish && fin.techLeadPassTree) latestReviews.set('tech-lead', { tree: fin.techLeadPassTree, importedFindings: fin.techLeadPassFindings })
+    if (isFinish && fin.techLeadPassTree) latestReviews.set('tech-lead', { tree: fin.techLeadPassTree })
     const dropReviews = () => latestReviews.clear()
     const reviewTurn = async (role, findings, options, wholeBase = buildBase) => {
       const previous = latestReviews.get(role)
+      const imported = role === 'tech-lead' ? techLeadCarry : undefined
+      if (imported) techLeadCarry = undefined
       if (!recheckSkip && !(republish && conflictTurns) && previous?.tree === checkedTree && (!previous.result || previous.result.envelope.details.verdict === 'pass')) {
-        const imported = previous.importedFindings
-        if (imported?.length) {
-          mergeReviewFindings(findingState, role, { findings: imported }, { seed: true })
-          delete previous.importedFindings
-        }
+        if (imported?.length) mergeReviewFindings(findingState, role, { findings: imported }, { seed: true })
         await emit('review-reused', { role, tree: checkedTree, verdict: 'pass', ...(imported?.length ? { findings: imported } : {}) })
         return { ...previous.result, reused: true }
+      }
+      if (imported?.length) {
+        // Should-fixes survive a moved tree; the old pass and its considers do not.
+        mergeReviewFindings(findingState, role, { findings: imported.filter(({ severity }) => severity === 'should-fix') }, { seed: true })
+        findings = reviewFeedback(role, findings)
       }
       if (role === 'reviewer' && spec.reviewPartLines !== undefined) {
         const base = (isFinish ? reviewedTree : options.reserveReview?.baseTree ?? options.deltaReview?.baseTree) ?? wholeBase

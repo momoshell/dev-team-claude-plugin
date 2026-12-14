@@ -184,7 +184,7 @@ function fakes(options = {}) {
         (seen.outward ??= []).push(structuredClone(request))
         outwardHeadPending = true
         const value = { role: request.role, id: request.id, status: 'done', summary: 'fixture', details: { items: options.outwardItems ?? [] } }
-        returns.set(request.returnPath, JSON.stringify(value))
+        returns.set(request.returnPath, JSON.stringify(options.outwardReturn?.(value) ?? value))
         return
       }
       calls.push(`seat:${request.role}`); requests.push(structuredClone(request))
@@ -1796,7 +1796,7 @@ test('a finish consult distinguishes imported tech-lead findings from reviewer f
     ['unseated', null, 0], ['failed', null, 1], ['changes-needed', null, 2],
   ]) {
     const consult = secondTurns === undefined
-    const matching = role === 'matching', blocking = role === 'blocking'
+    const matching = role === 'matching', blocking = role === 'blocking', stale = role === 'stale'
     const reviewerHistory = matching || blocking
     const pass = { verdict: 'pass', findings: [passFix, consider] }
     const root = scratchDir(), task = join(root, 'dt-lane', 'lane', 'task')
@@ -1850,7 +1850,7 @@ test('a finish consult distinguishes imported tech-lead findings from reviewer f
         if (v.role === 'reviewer' && v.details.verdict === 'changes-needed') {
           v.details.findings = [{ ...finding, id: 'T1' }]
           v.details.closed = role === 'mixed' ? [{ id: 'R2', evidence: 'fixed' }] : []
-        } else if ((reviewerHistory && v.role === 'reviewer') || (blocking && v.role === 'tech-lead')) {
+        } else if ((reviewerHistory && v.role === 'reviewer') || ((blocking || stale) && v.role === 'tech-lead')) {
           v.details.closed = v.details.closed.filter(({ id }) => id !== shouldFix.id)
         }
         return v
@@ -1888,16 +1888,19 @@ test('a finish consult distinguishes imported tech-lead findings from reviewer f
     const secondRows = f.rows.slice(0, ready).filter((r) => r.role === 'tech-lead')
     assert.equal(secondRows.filter((r) => r.event === 'verdict' && r.status === 'reviewed' && r.verdict === 'pass').length, secondTurns > 0 ? 1 : 0, role)
     if (matching) assert.ok(secondRows.some((r) => r.event === 'review-reused' && r.tree === checkedTree))
-    if (reviewerHistory) {
-      const expected = matching ? [reviewerFix, shouldFix, passFix] : [shouldFix, reviewerFix]
+    if (reviewerHistory || stale) {
+      const expected = matching ? [reviewerFix, shouldFix, passFix] : stale ? [shouldFix] : [shouldFix, reviewerFix]
       if (blocking) assert.deepEqual(builderTurns(f)[0].feedback.filter(({ severity }) => severity), [techMust, shouldFix])
+      if (stale) {
+        assert.deepEqual(f.requests.find((r) => r.role === 'tech-lead').feedback, [shouldFix, passFix])
+        assert.ok(secondRows.filter((r) => r.event === 'review-reused').every((r) => r.tree === checkedTree), 'only reuse the fresh pass')
+      }
       assert.deepEqual(builderTurns(f).slice(1).map((turn) => turn.feedback), [expected.map((point) => ({ ...point, role: point === reviewerFix ? 'reviewer' : 'tech-lead' }))], role)
       const open = f.rows[ready].body.split('## Open points\n')[1]?.split('\n\n')[0]
       assert.equal(open, [...expected, ...(matching ? [consider] : [])].map((point) => `- ${point.severity}: ${point.summary} (${point.location})`).join('\n'), role)
       assert.deepEqual(publishedOpenFindings([...rows, ...f.rows, { event: 'pr', stage: 'publish', pr: PR },
         { event: 'finish-decision', choice: 'accept' }], tier), expected, role)
     }
-    if (role === 'stale') assert.doesNotMatch(f.rows[ready].body, /Tech-lead (fix|pass fix|note)|Closed tech-lead fix/)
     if (role === 'changes-needed') assert.deepEqual(builderTurns(f)[1].feedback, [{ ...finding, id: 'T1' }])
   }
 })
@@ -1996,7 +1999,8 @@ test('a published rebase replaces only the journal-leased PR head', { timeout: 1
   for (const unavailable of ['invalid', 'missing', 'outside']) await committedReadyReturn(true, { republish: 'hand-lane', unavailable })
   await committedReadyReturn(true, { republish: 'hand-ci', refusals: ['mismatch', 'dirty', 'mergeable', 'closed', 'merged', 'unknown'], mock: t.mock })
   // unknown: GitHub recomputes mergeability after admission; the detached run must not re-require CONFLICTING.
-  for (const republish of ['clean', 'matched', 'stale', 'unknown']) await committedReadyReturn(republish !== 'clean', { republish, capped: republish === 'matched', mock: t.mock })
+  for (const republish of ['clean', 'legacy', 'legacy-scanned', 'modern']) await committedReadyReturn(false, { republish })
+  for (const republish of ['matched', 'stale', 'unknown']) await committedReadyReturn(true, { republish, capped: republish === 'matched', mock: t.mock })
   await committedReadyReturn(false, { republish: 'ci-repaired' })
   for (const republish of ['questionless', 'lead-bounce']) await committedReadyReturn(false, { republish })
 })
@@ -2005,6 +2009,7 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
   const hand = republish?.startsWith('hand-'), ci = republish === 'hand-ci'
   const mechanical = adopted === 'mechanical', repaired = republish === 'ci-repaired'
   const fixRetry = ['questionless', 'lead-bounce'].includes(republish)
+  const finishHistory = ['legacy', 'legacy-scanned', 'modern'].includes(republish), modern = republish === 'modern'
   const dirtyPaths = diagnosis === 'dirty' ? Array.from({ length: DIRTY_PATHS_MAX + 3 }, (_, i) => `gone-${String(i).padStart(2, '0')}`) : []
   const flake = ['flaky', 'repeated'].includes(diagnosis), signature = 'test environment offline'
   const ciStop = diagnosis === 'repeated' ? 'red-after-environment-rerun' : diagnosis === 'same' ? 'ci-base-red'
@@ -2050,7 +2055,7 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
     subject: 'fix(crew): returned build', plan_path: planPath, tests: [named], files_in_scope: ['lib.mjs', 'build.txt', named.file, 'return.txt'],
   } }
   const spec = { ...fakes().spec, cwd, taskDir, suite: { command: process.execPath, args: ['--test', named.file] },
-    ...(hand ? { fastChecks: ['node --check lib.mjs'], tier: 'judge' } : mechanical ? { tier: 'mechanical' } : {}),
+    ...(hand ? { fastChecks: ['node --check lib.mjs'], tier: 'judge' } : mechanical ? { tier: 'mechanical' } : modern ? { tier: 'judge' } : {}),
     ...(ci || repaired ? { suiteGate: 'ci', ciTimeoutMs: 90_000, environmentSignatures: [signature] } : {}),
   }
   const history = [
@@ -2143,6 +2148,12 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
   const resolved = { ...surviving, id: 'resolved', summary: 'Resolved last open point during republish' }
   const added = { ...surviving, id: 'added', summary: 'New open point from republish' }
   const oldNotes = 'Historical builder notes', newNotes = 'Notes from resolving the conflict'
+  const techPoint = { ...closed, summary: 'Imported tech-lead point' }
+  const techOnly = { ...techPoint, id: 'tech-only', summary: 'Tech-lead point with no reviewer counterpart' }
+  const finishPoints = [
+    ...(modern ? [techPoint, techOnly].map((finding) => ({ role: 'tech-lead', finding })) : []),
+    ...[surviving, resolved].map((finding) => ({ role: 'reviewer', finding })),
+  ]
   if (hand) {
     writeFileSync(join(taskDir, '..', 'crew.json'), JSON.stringify({ members: { builder: { agent: 'pi' } } }))
     history.splice(ci ? 1 : 2, history.length, { event: 'verdict', status: 'stopped', ...STOP })
@@ -2160,6 +2171,80 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
       ]), { ...history[4], head: buildHead },
       { event: 'stage-end', stage: 'rebase', outcome: { status: 'green', head: repaired ? buildHead : head, onto: base } },
       { event: 'stage-end', stage: 'publish', outcome: { status: 'green', pr } }, { event: 'pr', pr, ...(repaired ? { awaitingCi: true } : {}) })
+    if (finishHistory) {
+      const finishBuild = { ...history[2], id: 'lane.builder.5', parsed: { ...history[2].parsed, id: 'lane.builder.5' } }
+      const reviewerBlocker = { ...finding, id: 'R2' }
+      const closure = ({ id }) => ({ id, evidence: 'Rechecked the change' })
+      const review = { verdict: 'pass', findings: [surviving, resolved], closed: (modern ? [reviewerBlocker, closed, techOnly] : [finding, techPoint]).map(closure) }
+      const techReview = { verdict: 'pass', findings: [], closed: [closure(finding)] }
+      const scan = { role: 'reviewer', id: 'lane.reviewer.8', status: 'done', summary: 'Scanned', details: { items: [] } }
+      history.splice(3, 3,
+        ...(modern ? [{ event: 'verdict', status: 'reviewed', verdict: 'changes-needed', findings: [reviewerBlocker, closed] }] : []),
+        { event: 'verdict', status: 'reviewed', role: 'tech-lead', verdict: 'changes-needed', findings: modern ? [finding, techPoint, techOnly] : [finding, techPoint] },
+        { event: 'verdict', status: 'stopped', stage: 'second-review', ...STOP },
+        { event: 'stage-start', stage: 'base-paths' }, { event: 'stage-start', stage: 'build' }, finishBuild,
+        { event: 'stage-start', stage: 'review' },
+        { event: 'stage-end', stage: 'review', outcome: { envelope: { role: 'reviewer', id: 'lane.reviewer.6', status: 'done', summary: 'Reviewed', details: review } } },
+        { event: 'verdict', status: 'reviewed', verdict: 'pass', findings: review.findings },
+        ...(modern ? [
+          { event: 'stage-start', stage: 'second-review' },
+          { event: 'stage-end', stage: 'second-review', outcome: { envelope: { role: 'tech-lead', id: 'lane.tech-lead.7', status: 'done', summary: 'Reviewed', details: techReview } } },
+          { event: 'verdict', status: 'reviewed', role: 'tech-lead', verdict: 'pass', findings: [] },
+        ] : []),
+        ...(republish !== 'legacy' ? [
+          { event: 'stage-start', stage: 'outward-review' },
+          { event: 'envelope', stage: 'outward-review', outwardReview: true, counted: false, role: 'reviewer', id: scan.id, parsed: scan,
+            defects: [], error: null, report: { items: [], reason: null, docsIds: [] } },
+          { event: 'stage-end', stage: 'outward-review', outcome: { status: 'done', reason: null } },
+        ] : []))
+      const readyBody = ['## Summary', 'Purpose: Check the published change.', 'How: Built the change.', '', '## Verification', 'Proof: green.',
+        ...(republish === 'legacy' ? [] : ['', '## Outward review', 'No items.']), '', '## Open points',
+        ...finishPoints.map(({ finding }) => `- should-fix: ${finding.summary} (${finding.location})`)].join('\n')
+      history.splice(-2, 2,
+        { event: 'finish-ready', status: 'ready-for-operator', head, subject: planner.details.subject, body: readyBody, reviewRounds: 1 },
+        { event: 'pr', stage: 'publish', pr }, { event: 'finish-decision', choice: 'accept' })
+      assert.deepEqual(publishedOpenFindings(history, spec.tier), finishPoints.map(({ finding }) => finding), republish)
+    }
+  }
+  const outwardSection = (text) => text.split('## Outward review\n')[1]?.split('\n\n')[0]
+  const docs = republish === 'clean' ? [1, 2, 3].map((n) => ({ id: `D${n}`, kind: 'docs', location: `lib.mjs:${n}`, other: `README.md:${n}`, summary: `Update example ${n}`, fix: `Describe result ${n}` })) : []
+  let outwardReport, liveOutward
+  if (docs.length) {
+    const bad = { ...docs[0], id: 'bad', other: 'git ls-files crew: …' }
+    const f = fakes({ outwardItems: [docs[0], bad, ...docs.slice(1)] })
+    assert.deepEqual(await f.go(), { status: 'done', reason: null, pr: PR })
+    assert.equal(f.seen.outward.length, 1)
+    const rows = f.rows.filter((row) => row.event === 'envelope' && row.outwardReview)
+    assert.equal(rows.length, 1)
+    const [outward] = rows
+    assert.equal(outward.counted, false)
+    assert.deepEqual(outward.parsed.details.items, [docs[0], bad, ...docs.slice(1)])
+    const docsIds = docs.map((_, i) => `outward-doc-${i + 1}`)
+    outwardReport = { items: docs, reason: null, docsIds, dropped: { count: 1, reasons: ['other is not path:line'] } }
+    assert.deepEqual(outward.report, outwardReport)
+    assert.deepEqual(builderTurns(f).slice(1).map(({ feedback }) => feedback.map(({ id, outwardId, location }) => [id, outwardId, location])),
+      [docs.map(({ id, other }, i) => [docsIds[i], id, other])])
+    liveOutward = outwardSection(f.seen.publish.body)
+    assert.equal(liveOutward, [...docs.map((doc) => `- ${doc.id} (docs): ${doc.location} <> ${doc.other}: ${doc.summary} Fix: ${doc.fix}`),
+      '1 item dropped: other is not path:line.'].join('\n'))
+    history.splice(history.findIndex((row) => row.event === 'commit'), 0, outward)
+
+    for (const [label, outwardItems, outwardReturn] of [
+      ['empty', []], ['all-invalid', [bad]], ['role', docs, (v) => ({ ...v, role: 'builder' })],
+      ['id', docs, (v) => ({ ...v, id: 'not-issued' })], ['status', docs, (v) => ({ ...v, status: 'insufficient' })],
+      ['summary', docs, (v) => ({ ...v, summary: ' ' })], ['extra field', docs, (v) => ({ ...v, extra: true })],
+      ['extra detail', docs, (v) => ({ ...v, details: { ...v.details, verdict: 'pass' } })],
+      ['non-list', {}, undefined],
+    ]) {
+      const run = fakes({ outwardItems, outwardReturn })
+      assert.equal((await run.go()).status, 'done', label)
+      assert.equal(run.seen.outward.length, 1, label)
+      assert.equal(builderTurns(run).length, 1, label)
+      const empty = label === 'empty'
+      assert.deepEqual(run.rows.find((row) => row.event === 'envelope' && row.outwardReview).report,
+        { items: empty ? [] : null, reason: empty ? null : 'report-refused', docsIds: [] }, label)
+      assert.equal(outwardSection(run.seen.publish.body), empty ? 'No items.' : 'Not measured: report-refused.', label)
+    }
   }
   const initialHow = 'Build the published change', fixHow = 'Touch up the open point'
   const fixNotes = republish === 'lead-bounce' ? 'Notes from the open-findings fix' : undefined
@@ -2181,6 +2266,12 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
     } })
     assert.equal((await f.go()).status, 'done', republish)
     assert.equal(count(f, 'lead'), republish === 'lead-bounce' ? 1 : 0)
+    if (republish === 'lead-bounce') {
+      assert.deepEqual(builderTurns(f).at(-1).feedback.map(({ id, summary }) => [id, summary]), [
+        ['open-findings-incomplete', 'Resolve the blocker from the unfinished builder return; do not take a second pass over the open findings.'],
+        ['lead-bounce', 'fixture'],
+      ])
+    }
     const buildRows = f.rows.filter((row) => row.stage === 'build')
     fixTurns = buildRows.filter((row) => row.event === 'seat-turn').slice(1)
     fixReturns = buildRows.filter((row) => row.event === 'envelope').slice(1)
@@ -2313,6 +2404,8 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
     }
     const warnings = logs.filter((line) => line.includes('plan unavailable:'))
     const { finish } = JSON.parse(readFileSync(launched.specPath, 'utf8'))
+    if (finishHistory) assert.deepEqual(finish.republish.bodySeed.findings, finishPoints, republish)
+    if (docs.length) assert.deepEqual(finish.republish.bodySeed.outward, outwardReport)
     if (adopted) {
       assert.equal(finish.republish.buildId, adoptedBuild.id)
       assert.equal(finish.republish.builderSummary, adoptedBuild.details.summary)
@@ -2475,8 +2568,12 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
       assert.equal(result.pr.url, pr.url)
       assert.equal(rows.at(-1).head, checked)
       assert.ok(body.includes(checked))
-      const points = (conflict ? [surviving, added] : [surviving, resolved]).map(({ summary, location }) => `- should-fix: ${summary} (${location})`).join('\n')
-      assert.equal(body.split('## Open points\n')[1]?.trimEnd().split('\n\n')[0], points)
+      const expectedPoints = finishHistory ? finishPoints.map(({ finding }) => finding) : conflict ? [surviving, added] : [surviving, resolved]
+      const points = expectedPoints.map(({ summary, location }) => `- should-fix: ${summary} (${location})`)
+      points.push(...docs.map(({ summary, other }) => `- outward docs: ${summary} (${other})`))
+      assert.equal(body.split('## Open points\n')[1]?.trimEnd().split('\n\n')[0], points.join('\n'))
+      if (docs.length) assert.equal(outwardSection(body), liveOutward)
+      assert.equal(seats.seen.outward, undefined, 'republish does not scan again')
       assert.equal(body.split('## Builder notes\n\n').length, 2)
       assert.ok(body.includes(`## Builder notes\n\n${oldNotes}${republish === 'matched' ? `\n\n${newNotes}` : ''}\n\nCloses: #12`))
       assert.deepEqual(seats.requests.map(({ role }) => role), conflict ? ['builder', 'reviewer'] : [])
@@ -4133,6 +4230,11 @@ test('the PR body states proof and suite honestly when no test is named, the lan
       const builders = f.requests.filter(({ role }) => role === 'builder')
       assert.equal(builders.length, 3)
       assert.equal(builders[2].feedback[0].id, 'builder-continue')
+      const unfinished = f.rows.find(({ event, id }) => event === 'envelope' && id === builders[1].id)
+      assert.deepEqual(builders[2].feedback.slice(1), [
+        { id: 'open-findings-incomplete', summary: 'Finish the listed open findings you have not fixed yet.', envelope: unfinished.parsed },
+        ...builders[1].feedback,
+      ])
       const continued = f.rows.find(({ event, id }) => event === 'envelope' && id === builders[2].id)
       assert.equal(continued.counted, false)
       assert.equal(count(f, 'reviewer'), 1)

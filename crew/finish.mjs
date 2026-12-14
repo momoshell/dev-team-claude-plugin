@@ -43,9 +43,9 @@ import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 import { FINISH_REVIEW_ROUNDS, checkRepublish, composeLanePrBody, openPullRequest, proofRetryTimeoutMs, runSuite, validTimeout, withoutIssueTokens } from './checks.mjs'
-import { HEX_OID, LANE, RUN_OPTIONS, buildHow, describeError, finishFindingRole, isObject, mergeReviewFindings, parseJournalRows, sleepSync, validOid, within } from './lane-core.mjs'
+import { HEX_OID, LANE, RUN_OPTIONS, buildHow, describeError, finishFindingRole, isObject, mergeReviewFindings, oneLine, parseJournalRows, sleepSync, validOid, within } from './lane-core.mjs'
 import { chainGuidance, journalState, overlapDecision, stopDetails } from './lean-source.mjs'
-import { AGENT_ROLES, TIERS, mergeQuality, validateEnvelope, validOutwardReport, validQualityItem } from './protocols.mjs'
+import { AGENT_ROLES, TIERS, markdownSection, mergeQuality, validateEnvelope, validOutwardReport, validQualityItem } from './protocols.mjs'
 import { LAUNCH_PENDING, deadRun, parsePidRecord, pidRecord, probeAlive, provenQuiet, writeRunPid } from './run-pid.mjs'
 import { claimPidFile, claimStopFile, recordDeadRun } from './run-died.mjs'
 import { checkpointGitEnv } from './checkpoint.mjs'
@@ -1111,19 +1111,27 @@ function publishedBodySeed(rows, last, publication, recordedTier, closeout = fal
     let start = 1 + before.slice(0, readyAt < 0 ? at : readyAt).findLastIndex(publicationStart)
     start = Math.max(start, previousEnd + 1)
     previousEnd = end
+    const techImports = new Map()
+    let techLeadCarry
     if (readyAt >= 0) {
       // Seed blocking findings under the original seat before replaying the finish reviews.
       const resumedAt = rows.findLast((row) => row.event === 'finish-decision' && row.choice === 'return'
         && Number.isSafeInteger(row.launchedAt) && row.launchedAt >= start && row.launchedAt < readyAt)?.launchedAt
       const basePaths = before.findIndex((row, index) => index >= start && stageStart(row, 'base-paths'))
       start = resumedAt ?? (basePaths >= 0 ? basePaths : start)
-      const judge = recordedTier === 'judge' || before.slice(0, start).some((row) => row.event === 'tier-raised' && row.to === 'judge')
+      const prefix = before.slice(0, start)
+      const judge = recordedTier === 'judge' || prefix.some((row) => row.event === 'tier-raised' && row.to === 'judge')
       const initial = finishFindings(rows, start, judge, finishReviewStart(rows, start))
       const imported = closeout ? initial.findings.filter(isObject) : initial.findings
       for (const [role, findings] of Map.groupBy(imported, (finding) => finishFindingRole(finding, initial.findingsRole))) {
-        remember(role, findings.map(({ role: _, ...finding }) => finding), [])
+        const seed = findings.map(({ role: _, ...finding }) => finding)
+        remember(role, seed, [])
+        if (role === 'tech-lead') for (const finding of seed) {
+          if (finding.severity === 'should-fix') techImports.set(finding, false)
+        }
       }
-      const carried = finishReviewerShouldFixes(rows.slice(0, start), initial)
+      techLeadCarry = finishTechLeadPass(prefix)?.findings.filter(({ severity }) => severity === 'should-fix')
+      const carried = finishReviewerShouldFixes(prefix, initial)
       mergeReviewFindings(findingState, 'reviewer', { findings: carried }, { seed: true })
     }
     const pending = readingBody && pr.awaitingCi ? history.slice(at + 1, settled < 0 ? history.length : end) : []
@@ -1139,20 +1147,47 @@ function publishedBodySeed(rows, last, publication, recordedTier, closeout = fal
       const verdict = journalReview(row, logical)
       if (verdict) {
         const { role, findings, review } = verdict
-        remember(role, findings, reviewClosures(review))
+        if (i < readyAt && role === 'tech-lead' && techLeadCarry) {
+          remember(role, techLeadCarry, [])
+          techLeadCarry = undefined
+        }
+        const closed = reviewClosures(review)
+        remember(role, findings, closed)
+        if (i < readyAt && role === 'reviewer' && techImports.size) for (const closure of closed) {
+          if (typeof closure?.id !== 'string' || typeof closure.evidence !== 'string' || !closure.evidence.trim()) continue
+          const finding = open.get(`tech-lead:${closure.id}`)?.finding
+          if (techImports.has(finding)) techImports.set(finding, true)
+        }
         // Older journals could accept reversed reuse ranges. Do not seed invalid items.
         if (!closeout && Array.isArray(review?.quality)) mergeQuality(reviewQuality, role, review.quality.filter(validQualityItem))
-      } else if (readyAt >= 0 && i < readyAt && row.event === 'review-reused' && row.role === 'tech-lead' && row.verdict === 'pass' && Array.isArray(row.findings)) {
-        remember('tech-lead', row.findings, [])
+      } else if (i < readyAt && row.event === 'review-reused' && row.role === 'tech-lead' && row.verdict === 'pass') {
+        techLeadCarry = undefined
+        if (Array.isArray(row.findings)) remember('tech-lead', row.findings, [])
       } else if (!closeout && row.event === 'envelope' && row.outwardReview === true) {
         const report = row.report
+        const checked = report?.items != null ? validateEnvelope('reviewer', row.parsed, { outwardReview: true }) : null
         if (row.role !== 'reviewer' || row.counted !== false || !validOutwardReport(report)
-          || (report.items !== null && (row.id !== row.parsed?.id || row.error || row.turnError || !Array.isArray(row.defects) || row.defects.length
-            || validateEnvelope('reviewer', row.parsed, { outwardReview: true }).defects.length || !isDeepStrictEqual(report.items, row.parsed.details.items)))) {
+          || (checked && (row.id !== row.parsed?.id || row.error || row.turnError || !Array.isArray(row.defects) || row.defects.length
+            || checked.defects.length || !isDeepStrictEqual(report.items, checked.envelope.details.items) || !isDeepStrictEqual(report.dropped, checked.outwardDrops)))) {
           throw new FinishRefusal('finish-rebase-evidence', 'the journal has an invalid outward-review report')
         }
         outward = report
         closedDocs.clear()
+      }
+      if (i === readyAt && techImports.size && typeof row.body === 'string' && row.body.startsWith('## Summary\nPurpose: ') && markdownSection(row.body, '## Verification')) {
+        // Before #2810 the reviewer could close imported tech-lead points. Trust
+        // that closure only if the measured body confirms it, not a scan marker.
+        const section = markdownSection(row.body, '## Open points')
+        const points = section.trimEnd().split('\n').slice(1)
+        const candidates = new Set([...open].filter(([, { finding }]) => techImports.get(finding)).map(([key]) => key))
+        if (candidates.size && (!section || points.length && points.every((line) => /^- (?:should-fix|consider|outward docs): /.test(line)))) {
+          const rendered = [...open].filter(([key]) => !candidates.has(key)).map(([, { finding }]) =>
+            `- should-fix: ${oneLine(finding.summary)} (${oneLine(finding.location)})`).sort()
+          // Each removed entry subtracts one line; matching counts rules out the unfiltered replay.
+          if (isDeepStrictEqual(rendered, points.filter((line) => line.startsWith('- should-fix: ')).sort())) {
+            for (const key of candidates) open.delete(key)
+          }
+        }
       }
     }
     if (closeout) continue

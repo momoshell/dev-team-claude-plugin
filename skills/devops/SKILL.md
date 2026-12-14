@@ -58,7 +58,7 @@ description: >-
   `stable` with no local changes, and refuses while processes run from the home
   unless `--force`; with `--force`, restart those processes afterwards.
   For this release, before `crew update`, add any former defaults your project
-  relies on to `protectedPaths` in `.crew/project.json`, such as
+  relies on to `protectedPaths` in the external project record, such as
   `.github/workflows/`, `hooks/` or `docs/adr/`. Crew no longer supplies defaults.
   Before updating, finish any lane that started without those entries or restart
   it after adding them so it snapshots the new list.

@@ -50,9 +50,8 @@ import { LAUNCH_PENDING, deadRun, parsePidRecord, pidRecord, probeAlive, provenQ
 import { claimPidFile, claimStopFile, recordDeadRun } from './run-died.mjs'
 import { checkpointGitEnv } from './checkpoint.mjs'
 import { holdIdleSleep } from './host-sleep.mjs'
-import { OnboardRefusal, readMaxActiveLanes, requireOnboarded } from './onboard.mjs'
-import { PROJECT_PATH, splitCommand } from './proof.mjs'
-import { admitLane, gitCommonDir, gitWorktrees, MAX_ACTIVE_LANES } from './active-lanes.mjs'
+import { OnboardRefusal, requireLaneProject } from './onboard.mjs'
+import { admitLane, gitCommonDir, MAX_ACTIVE_LANES } from './active-lanes.mjs'
 import { reapLaneSeats } from './seat-reap.mjs'
 import { runEndCommand } from './run-end-command.mjs'
 
@@ -495,8 +494,9 @@ function requireDeadRecovery(d, lane, taskDir, stopped) {
 export function finishLane({ lane, root, deps = {}, guidance, priorReviewRounds = 0, recoveredStopAt, expected, decisionClaim }) {
   const d = { ...defaultDeps(), ...deps }
   const crewRoot = root ?? d.crewRoot
-  const loaded = expected ? requireUnchanged(d, lane, crewRoot, expected, 'claiming its decision')
-    : recordLaneEnd(d, crewRoot, loadLane(d, lane, crewRoot))
+  const current = expected ? requireUnchanged(d, lane, crewRoot, expected, 'claiming its decision') : loadLane(d, lane, crewRoot)
+  finishProject(current.spec)
+  const loaded = expected ? current : recordLaneEnd(d, crewRoot, current)
   const { taskDir, spec, rows, recordedTier } = loaded
   requireWorktree(d, spec)
   const { stopped, stopAt, planning } = stoppedLane(d, lane, taskDir, rows, guidance !== undefined)
@@ -590,7 +590,7 @@ function decisionRow(d, { lane, taskDir, spec, rows }, choice, notes = null, pro
     ...(choice === 'return' ? { launchedAt: rows.length } : {}),
     notesSha256: notes === null ? null : createHash('sha256').update(notes).digest('hex'),
     ...(choice === 'return' ? retainReturnNotes(d, taskDir, notes) : {}),
-    ...(choice === 'accept' && Object.hasOwn(spec, 'onboarded') ? { onboarding: { start: spec.onboarded, finish: project.hash } } : {}),
+    ...(choice === 'accept' && Object.hasOwn(spec, 'onboarded') ? { onboarding: { start: spec.onboarded, finish: project.onboarded.hash } } : {}),
   }
 }
 
@@ -662,8 +662,17 @@ function classifyChain(d, current, choice, file) {
   return { chainStop, guidance, notesError }
 }
 
-async function admitFinish(d, crewRoot, loaded, what, read) {
+function finishProject(spec) {
+  try { return requireLaneProject(spec) } catch (error) {
+    if (error instanceof OnboardRefusal) throw new FinishRefusal(error.reason, error.message.replace(`${error.reason}: `, ''))
+    throw error
+  }
+}
+
+async function admitFinish(d, crewRoot, loaded, what) {
   const { lane, rows, spec } = loaded
+  const limit = spec.project?.maxActiveLanes
+  if (limit === undefined) return
   const cwd = spec?.cwd
   if (typeof cwd !== 'string' || !isAbsolute(cwd)) return
   const locator = rows[0]?.event === 'start-locator' && rows[0].lane === lane ? rows[0] : null
@@ -675,17 +684,6 @@ async function admitFinish(d, crewRoot, loaded, what, read) {
     }
   }
   if (!commonDir) return
-  let limit
-  try {
-    let owner = gitWorktrees(d, commonDir)[0]
-    if (owner === commonDir && typeof locator?.projectCheckout === 'string' && isAbsolute(locator.projectCheckout)) {
-      try { if (gitCommonDir(d, locator.projectCheckout) === commonDir) owner = locator.projectCheckout } catch { /* the saved checkout may have moved */ }
-    }
-    limit = readMaxActiveLanes(owner, read)
-  } catch (error) {
-    throw new FinishRefusal(error instanceof OnboardRefusal ? error.reason : 'finish-unreadable', error.message)
-  }
-  if (limit === undefined) return
   const release = await admitLane({ crewRoot, commonDir, limit, exclude: lane }, d,
     (reason, message) => new FinishRefusal(reason === MAX_ACTIVE_LANES ? reason : reason === 'busy' ? 'lane-admission-busy' : 'finish-unreadable', message))
   try {
@@ -724,15 +722,16 @@ export async function decideFinish({ lane, root, choice, file, deps = {} }) {
   const crewRoot = root ?? d.crewRoot
   if (!['accept', 'return', 'abandon'].includes(choice)) throw new FinishRefusal('finish-unreadable', `${JSON.stringify(choice)} is not a decision`)
   const current = loadLane(d, lane, crewRoot)
+  const project = choice === 'abandon' ? undefined : finishProject(current.spec)
   const classification = classifyChain(d, current, choice, file)
   let release
   if (choice === 'return' && !classification.chainStop) {
     requireLaneLocation(crewRoot, current)
     decisionState(current, choice, d)
-    release = await admitFinish(d, crewRoot, current, 'admitting its return', deps.readFileSync)
+    release = await admitFinish(d, crewRoot, current, 'admitting its return')
   }
   try {
-    return await decideLoadedFinish(d, crewRoot, current, choice, file, classification)
+    return await decideLoadedFinish(d, crewRoot, current, choice, file, classification, project)
   } finally { release?.() }
 }
 
@@ -812,64 +811,32 @@ function abandonStoppedLane(d, crewRoot, loaded, stopAt) {
   return { lane, choice: 'abandon' }
 }
 
-function verifyAcceptOnboarding(d, { lane, spec, rows }, readyAt) {
+function verifyAcceptChecks({ lane, spec, rows }, readyAt) {
   const ready = rows[readyAt]
-  requireWorktree(d, spec)
-  let project
-  try { project = requireOnboarded(spec.cwd) } catch (error) {
-    if (error instanceof OnboardRefusal) throw new FinishRefusal(error.reason, error.message)
-    throw error
-  }
-  // The rebase records the actual base, even when the lane has multiple commits.
-  const rebase = rows.slice(0, readyAt).findLast((row) => row.event === 'stage-end' && row.stage === 'rebase' && row.outcome?.status === 'green' && row.outcome.head === ready.head)?.outcome
-  const base = typeof rebase?.onto === 'string' && HEX_OID.test(rebase.onto)
-    ? d.git(spec.cwd, ['show', `${rebase.onto}:${PROJECT_PATH}`]) : null
-  let baseHash
-  if (base?.status === 'green') {
-    try { baseHash = requireOnboarded(spec.cwd, () => base.stdout).hash } catch (error) {
-      if (!(error instanceof OnboardRefusal)) throw error
-    }
-  }
-  if (base?.status === 'green' ? baseHash !== project.hash : project.hash !== spec.onboarded) throw new FinishRefusal('onboarding-stale', `lane ${lane}'s worktree .crew/project.json does not match a calibrated base onboarding; the lane's own diff may change it: run /onboard and start the lane again`)
-  const fields = [
-    ['suite', JSON.stringify(splitCommand(project.suite)), JSON.stringify([spec.suite?.command, ...(spec.suite?.args ?? [])])],
-    ['suiteTimeoutMs', project.suiteTimeoutMs, spec.suite?.timeoutMs],
-    ['proofTimeoutMs', project.proofTimeoutMs, spec.proofTimeoutMs],
-  ]
-  // A timeout is a budget: a raise matches only when the commit the run measured carries the same onboarding and value as the worktree,
-  // so an uncommitted edit cannot publish a commit whose own suite or timeout differs. A lowered timeout is stale.
-  const committed = d.git(spec.cwd, ['show', `${ready.head}:${PROJECT_PATH}`])
-  let measured = {}
-  if (committed?.status === 'green') try { measured = requireOnboarded(spec.cwd, () => committed.stdout) } catch (error) { if (!(error instanceof OnboardRefusal)) throw error }
   // A new build or a soft reset for a recheck supersedes the previous checks, as does a new finish pass.
   const beforeReady = rows.slice(0, readyAt)
   const roundStart = beforeReady.findLastIndex((row) => row.event === 'finish-ready' || (row.event === 'verdict' && row.status === 'stopped')
     || (row.event === 'stage-start' && ['base-paths', 'build', 'suite-repair', 'uncommit'].includes(row.stage)))
   const round = beforeReady.slice(roundStart + 1)
   const checks = (spec.suiteGate === 'ci' ? ['proof'] : ['suite', 'proof']).map((name) => [name, round.findLast((row) => row.event === 'check' && row.check === name)])
-  // New ready rows declare whether proof ran so missing budget rows do not look like a legacy pass.
-  if (Object.hasOwn(ready, 'proofChecked') || checks.some(([, row]) => row && Object.hasOwn(row, 'timeoutMs'))) {
-    for (const [name, row] of checks) {
-      if (name === 'proof' && !row && !ready.proofChecked && !round.some((r) => r.event === 'stage-start' && r.stage === 'proof')) continue
-      const field = `${name}TimeoutMs`
-      let timeoutMs = row?.timeoutMs
-      const original = row?.retryOfTimeoutMs
-      if (name === 'proof' && validTimeout(original) && timeoutMs === proofRetryTimeoutMs(original)) {
-        // An automatic retry follows its timeout without another check in between.
-        const prior = round.slice(0, round.indexOf(row)).findLast((r) => r.event === 'check')
-        const timedOut = prior?.result, tests = row.result?.rows
-        if (row.lane === lane && prior?.lane === lane && prior.check === 'proof' && prior.timeoutMs === original
-          && timedOut?.status === 'unmeasured' && timedOut.reason === 'proof-timeout' && timedOut.proofTimeoutMs === original
-          && Array.isArray(tests) && tests.length && Array.isArray(timedOut.rows) && timedOut.rows.length === tests.length
-          && tests.every((test, i) => test?.proven === true && test.file === timedOut.rows[i]?.file && test.title === timedOut.rows[i]?.title)) timeoutMs = original
-      }
-      if (row?.result?.status !== 'green' || !validTimeout(timeoutMs) || !(measured[field] >= timeoutMs)) throw new FinishRefusal('onboarding-stale', `lane ${lane}'s measured commit does not verify the ${field} budget used by the finish checks: run /onboard and start the lane again`)
+  for (const [name, row] of checks) {
+    if (name === 'proof' && !row && ready.proofChecked === false && !round.some((r) => r.event === 'stage-start' && r.stage === 'proof')) continue
+    const budget = name === 'proof' ? spec.proofTimeoutMs : spec.suite.timeoutMs
+    let timeoutMs = row?.timeoutMs
+    const original = row?.retryOfTimeoutMs
+    if (name === 'proof' && Object.hasOwn(row ?? {}, 'retryOfTimeoutMs')) {
+      // An automatic retry follows its timeout without another check in between.
+      const prior = round.slice(0, round.indexOf(row)).findLast((r) => r.event === 'check')
+      const timedOut = prior?.result, tests = row.result?.rows
+      const paired = validTimeout(original) && timeoutMs === proofRetryTimeoutMs(original)
+        && row.lane === lane && prior?.lane === lane && prior.check === 'proof' && prior.timeoutMs === original
+        && timedOut?.status === 'unmeasured' && timedOut.reason === 'proof-timeout' && timedOut.proofTimeoutMs === original
+        && Array.isArray(tests) && tests.length && Array.isArray(timedOut.rows) && timedOut.rows.length === tests.length
+        && tests.every((test, i) => test?.proven === true && test.file === timedOut.rows[i]?.file && test.title === timedOut.rows[i]?.title)
+      timeoutMs = paired ? original : null
     }
+    if (row?.lane !== lane || row.result?.status !== 'green' || timeoutMs !== budget) throw new FinishRefusal('onboarding-stale', `lane ${lane}'s finish checks do not verify the saved ${name}TimeoutMs budget; run another finish pass`)
   }
-  const raised = (field, current, started) => field.endsWith('TimeoutMs') && typeof started === 'number' && current >= started && measured.hash === project.hash && measured[field] === current
-    && measured.suiteTimeoutMs >= spec.suite?.timeoutMs && measured.proofTimeoutMs >= spec.proofTimeoutMs
-  for (const [field, current, started] of fields) if (current !== started && !raised(field, current, started)) throw new FinishRefusal('onboarding-stale', `lane ${lane} started under onboarding ${spec.onboarded}; the worktree's .crew/project.json ${project.hash} differs from the lane's ${field}: run /onboard and start the lane again`)
-  return project
 }
 
 function launchReadyReturn(d, crewRoot, { lane, taskDir, spec, rows, recordedTier }, { readyAt, stopped, priorReviewRounds, recoveredStopAt, reviewStart, notes, claim }) {
@@ -895,7 +862,7 @@ function launchReadyReturn(d, crewRoot, { lane, taskDir, spec, rows, recordedTie
   }
 }
 
-async function decideLoadedFinish(d, crewRoot, current, choice, file, { chainStop, guidance, notesError }) {
+async function decideLoadedFinish(d, crewRoot, current, choice, file, { chainStop, guidance, notesError }, project) {
   const loaded = recordLaneEnd(d, crewRoot, current)
   const { lane, taskDir, spec, rows } = loaded
   const { readyAt, stopAt } = decisionState(loaded, choice)
@@ -922,7 +889,7 @@ async function decideLoadedFinish(d, crewRoot, current, choice, file, { chainSto
     if (priorReviewRounds >= FINISH_REVIEW_ROUNDS) throw new FinishRefusal('finish-rounds-spent', `lane ${lane} has spent its finish review rounds`)
   }
 
-  const project = choice === 'accept' && Object.hasOwn(spec, 'onboarded') ? verifyAcceptOnboarding(d, loaded, readyAt) : undefined
+  if (choice === 'accept' && project) verifyAcceptChecks(loaded, readyAt)
   const claim = claimDecision(d, lane, taskDir, readyAt)
   let launched = false
   try {
@@ -1227,6 +1194,7 @@ async function republishLane(lane, deps) {
   const d = { ...defaultDeps(), ...deps }, crewRoot = d.crewRoot
   const initial = loadLane(d, lane, crewRoot)
   if (initial.spec.id !== lane || initial.spec.taskDir !== initial.taskDir) throw new FinishRefusal('finish-unreadable', `lane ${lane}'s spec does not match its journal location`)
+  finishProject(initial.spec)
   const loaded = recordLaneEnd(d, crewRoot, initial)
   const { taskDir, rows, spec, recordedTier } = loaded
   const { last, status, running } = journalState(rows)
@@ -1279,7 +1247,7 @@ async function republishLane(lane, deps) {
     const bodySeed = publishedBodySeed(rows, last, publication, recordedTier)
     finish.republish = { pr: checked.pr, ...evidence, ...(bodySeed ? { bodySeed } : {}) }
   }
-  const release = await admitFinish(d, crewRoot, loaded, 'admitting its rebase', deps.readFileSync)
+  const release = await admitFinish(d, crewRoot, loaded, 'admitting its rebase')
   try {
     const claim = claimStop(d, lane, taskDir, rows.lastIndexOf(last))
     try {

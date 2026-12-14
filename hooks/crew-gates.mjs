@@ -96,7 +96,7 @@ function staleCrew(words, cwd, home) {
   const [root, verb] = found
   try {
     const source = readFileSync(join(root, 'crew', `${verb}.mjs`), 'utf8')
-    if (!source.includes('requireOnboarded') || (verb === 'start' && !source.includes('askProvenance'))) return root
+    if (verb === 'start' ? !source.includes('resolveProjectDir') || !source.includes('askProvenance') : !source.includes('requireLaneProject')) return root
   } catch {}
   return null
 }
@@ -141,11 +141,11 @@ async function main() {
   const checkout = checkoutAt(input.cwd)
   if (!checkout) return
   if (process.argv[2] === 'session-start') {
-    const { requireOnboarded, OnboardRefusal } = await import('../crew/onboard.mjs')
-    try { requireOnboarded(checkout) } catch (error) {
+    const { requireOnboarded, resolveProjectDir, OnboardRefusal } = await import('../crew/onboard.mjs')
+    try { requireOnboarded(resolveProjectDir(checkout)) } catch (error) {
       if (!(error instanceof OnboardRefusal)) throw error
       const state = error.reason === 'onboarding-stale' ? 'onboarded but stale' : 'not onboarded'
-      console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: `crew: this checkout is ${state} (${error.reason}); run /onboard before dispatching a lane.` } }))
+      console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: `crew: this checkout is ${state} (${error.message}).` } }))
     }
   } else if (process.argv[2] === 'pre-tool-use') {
     let reason

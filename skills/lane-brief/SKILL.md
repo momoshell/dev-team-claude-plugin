@@ -7,7 +7,8 @@ description: Use when starting a crew lane from a GitHub issue or an operator re
 
 A lane starts from a GitHub issue or an operator request. Write one short brief; the planner explores the code.
 The brief validator is `parseBrief` in `crew/protocols.mjs`. Read it for the field and Context rules.
-Before choosing `mechanical`, check `protectedPaths` in the project's `.crew/project.json`.
+Before choosing `mechanical`, check `protectedPaths` in the external project
+record at `~/.crew/projects/github.com/<owner>/<repo>/project.json`.
 It is the only list of protected paths. If it is unset or empty, no path is protected.
 For generated files, read the regenerate handling in `crew/checks.mjs`
 (`rebase-conflict` and its `regenerate` detail).
@@ -27,7 +28,7 @@ For generated files, read the regenerate handling in `crew/checks.mjs`
    unset means in each environment the code runs in. The planner and the reviewer otherwise each pick a
    reading, and the lane escalates.
    For a new charter or loop rule that makes a seat stop and ask the operator, follow the 2026-12-04
-   entry in `docs/conventions.md`. Before dispatch, name the `.crew/project.json` setting in the issue
+   entry in `docs/conventions.md`. Before dispatch, name the project record setting in the issue
    body and state that leaving it unset does not trigger the new stop.
    For each parameter the issue or a recorded decision sets for a scenario, fixture or workload, cite
    the base input that carries it (a request field, config key or route). When the issue or a decision
@@ -37,7 +38,7 @@ For generated files, read the regenerate handling in `crew/checks.mjs`
    If the inputs cannot produce the expected result, correct the issue before dispatch. If a check was
    not performed, mark that premise unmeasured in the issue rather than omitting it.
    When the issue or a decision specifies where a proof test goes, check that a `proof[].match` entry in
-   the base project's `.crew/project.json` covers the path or, if no entry matches, that the default Node
+   the external record's `proof` covers the path or, if no entry matches, that the default Node
    runner takes the file (`.js`, `.mjs` or `.cjs`). Check that the test file is not a source file the lane
    edits and does not define the helper or fixture the lane fixes. If any check fails, correct the issue
    before dispatch.

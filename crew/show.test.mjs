@@ -196,6 +196,7 @@ test('WL7 lean ACP turns list and render per role in numeric order, chunks joine
   // Files that are not this role's turns are ignored.
   put(join(dir, 'task/lean/reviewer/lean1.builder.3.jsonl'), 'ignored')
   put(join(dir, 'task/lean/reviewer/notes.txt'), 'ignored')
+  put(join(dir, 'task/lean.json'), JSON.stringify({ id: 'lean1', onboarded: 'old-hash' }))
   const before = fingerprint(crewRoot)
   const firstUsage = [
     'Seat tokens: input 10, output 2, cache read 0, cache write 3; cost unmeasured',

@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, rmdirSync } from 'node:fs'
+import { mkdtempSync, rmSync, rmdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { loadRoster, resolveAgents } from './agents.mjs'
@@ -8,8 +8,8 @@ import { acpProviderFailureKind } from './acp/provider.mjs'
 
 export const SEAT_UNMEASURED_REASONS = Object.freeze(['timeout', 'binary-missing', 'spawn-failed', 'agent-exited', 'rate-limited', 'provider-error', 'turn-incomplete', 'probe-failed'])
 
-export async function probeRoster({ checkout, crewRoot, binaries, clientFactory, env }) {
-  const { overrides } = loadRoster({ personal: join(crewRoot, 'agents.json'), project: join(checkout, '.crew', 'agents.json'), readFileSync })
+export async function probeRoster({ checkout, crewRoot, projectDir, readProject, binaries, clientFactory, env }) {
+  const { overrides } = loadRoster({ personal: join(crewRoot, 'agents.json'), project: join(projectDir, 'agents.json'), readProject })
   const cells = new Map()
   for (const tier of TIERS) {
     const { seats, advisor } = resolveAgents(tier, undefined, overrides)

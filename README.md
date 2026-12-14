@@ -27,7 +27,7 @@ superseded by [crew/README.md](crew/README.md).
 and where each piece lives.
 
 ```bash
-crew onboard (--check <draft.json> | --seats) [--checkout <dir>] # calibrate the checkout or probe its seats
+crew onboard [--check <draft.json> | --seats] [--checkout <dir>] # migrate, calibrate or probe seats
 crew start /abs/path/brief.md          # worktree + journal + a detached lane
 crew lanes                              # list lanes from their journals
 crew steps                              # count lane steps and repeat builder triggers

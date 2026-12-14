@@ -59,8 +59,8 @@ an already-modified line. Two classes are never subject to the bar:
 - **vacuity and required proof** — a check that stays green with the behaviour
   removed, or a named test that lacks the required proof. `CLAUDE.md` says a test
   normally proves a change when red on the old source from a failure in its own
-  body and green on the build. The first matching proof entry in the old source's
-  `.crew/project.json` can configure two green-only exceptions: `manifest` allows
+  body and green on the build. The first matching entry under `project.proof`
+  in `task/lean.json` can configure two green-only exceptions. `manifest` allows
   a new package's own test to prove as `base-package-absent` when that manifest is
   absent from the old-source commit; `newTestFile: true` allows an absent test
   file to prove as `base-test-absent`. Both require a no-report old-source result

@@ -33,7 +33,7 @@ test('start freezes effective wait_s for later lean turns and finish passes', as
     assert.equal(savedDefaults.reviewer.wait_s, 2400)
     const overrides = {
       '/home/.crew/agents.json': JSON.stringify({ builder: { wait_s: 11, tiers: { judge: { wait_s: 19 } } }, lead: { wait_s: 23 } }),
-      '/repo/checkout/.crew/agents.json': JSON.stringify({ lead: { wait_s: 29 } }),
+      [`${PROJECT_DIR}/agents.json`]: JSON.stringify({ lead: { wait_s: 29 } }),
     }
     const lane = fakes({ overrides, resolve: (tier, _, overlay) => resolveAgents(tier, dir, overlay) })
     lane.deps.snapshotRoster = (overlay) => snapshotRoster(overlay, dir)
@@ -69,7 +69,7 @@ test('start freezes effective wait_s for later lean turns and finish passes', as
 })
 
 test('crew start refuses a bad override file before any worktree, naming the file and the key', async () => {
-  const path = '/repo/checkout/.crew/agents.json'
+  const path = `${PROJECT_DIR}/agents.json`
   for (const [raw, key] of [
     ['{', 'root'], ['[]', 'root'], [JSON.stringify({ ghost: {} }), 'ghost'],
     [JSON.stringify({ planner: { writes: 'repo' } }), 'planner.writes'],
@@ -209,20 +209,21 @@ out_of_scope: the visualizer
 // resolution is injected too; the default resolves the committed definitions.
 const projectFile = (suite = 'npm test', proof = [], suiteTimeoutMs, proofTimeoutMs) => ({ suite, proof, ...(suiteTimeoutMs === undefined ? {} : { suiteTimeoutMs }), ...(proofTimeoutMs === undefined ? {} : { proofTimeoutMs }), onboarded: { hash: createHash('sha256').update(JSON.stringify([suite, proof.map((e) => [e.match, e.setup ?? null, e.run])])).digest('hex') } })
 
+const PROJECT_DIR = '/home/.crew/projects/github.com/o/r'
 const EMPTY_BLOCKED_BY = { nodes: [], totalCount: 0 }
 const SOURCE_ISSUE = { body: 'issue body', title: 'issue title', blockedBy: EMPTY_BLOCKED_BY }
 
-function fakes({ brief = BRIEF, project = projectFile(), baseProject = project, overrides = {}, exists = () => false, worktreeStatus = 0, originHead = 'origin/main', inGit = true, issueBody = 'Refuse roster edits that cannot boot.\n', issueTitle = 'Refuse roster edits', blockedBy = EMPTY_BLOCKED_BY, issues = {}, resolve = (tier) => resolveAgents(tier), write = () => {} } = {}) {
+function fakes({ brief = BRIEF, project = projectFile(), origin = 'git@github.com:O/R.git', overrides = {}, exists = () => false, worktreeStatus = 0, originHead = 'origin/main', inGit = true, issueBody = 'Refuse roster edits that cannot boot.\n', issueTitle = 'Refuse roster edits', blockedBy = EMPTY_BLOCKED_BY, issues = {}, resolve = (tier) => resolveAgents(tier), write = () => {} } = {}) {
   const calls = []
   const deps = {
     platform: 'linux',
     readFileSync: (path) => {
-      if (path.endsWith('/.crew/agents.json')) {
+      if (path.endsWith('/agents.json')) {
         if (Object.hasOwn(overrides, path)) { if (overrides[path] instanceof Error) throw overrides[path]; return overrides[path] }
         throw Object.assign(new Error('missing'), { code: 'ENOENT' })
       }
       if (path === '/home/.crew/settings.json') throw Object.assign(new Error('missing'), { code: 'ENOENT' })
-      if (!path.endsWith('/.crew/project.json')) return brief
+      if (path !== `${PROJECT_DIR}/project.json`) return brief
       if (project === null) throw Object.assign(new Error('missing'), { code: 'ENOENT' })
       return typeof project === 'string' ? project : JSON.stringify(project)
     },
@@ -238,14 +239,13 @@ function fakes({ brief = BRIEF, project = projectFile(), baseProject = project, 
         if (args.at(-1) === 'body,title,blockedBy') return { status: 0, stdout: JSON.stringify({ body: issueBody, title: issueTitle, blockedBy }) }
         return { status: 0, stdout: JSON.stringify({ body: issueBody, title: issueTitle, ...issues[args[2]] }) }
       }
+      if (file === 'git' && args[2] === 'remote') return origin ? { status: 0, stdout: origin } : { status: 1, stdout: '' }
       if (file === 'git' && args.includes('symbolic-ref')) return originHead ? { status: 0, stdout: `${originHead}\n` } : { status: 1, stdout: '' }
       if (file === 'git' && args.includes('ls-tree')) {
         const path = args.at(-1)
-        if (path === '.crew/project.json') return { status: 0, stdout: `100644 blob ${'a'.repeat(40)}\t.crew/project.json\n` }
         return { status: 0, stdout: `${path.includes('.') ? '100644 blob' : '040000 tree'} ${'a'.repeat(40)}\t${path}\0` }
       }
       if (file === 'git' && args.includes('worktree')) return { status: worktreeStatus, stdout: '' }
-      if (file === 'git' && args.includes('show')) return { status: 0, stdout: JSON.stringify(baseProject) }
       if (file === 'git' && args.includes('--git-common-dir')) return { status: 0, stdout: '/repo/checkout/.git\n' }
       if (file === 'git' && args.includes('rev-parse')) return inGit ? { status: 0, stdout: args.includes('--verify') ? `${'a'.repeat(40)}\n` : '/repo/checkout\n' } : { status: 128, stdout: '' }
       return { status: 0, stdout: '', stderr: '' }
@@ -393,10 +393,10 @@ const invalid = process.argv[1] === 'invalid'
 process.argv[1] = process.execPath
 const { main } = await import(${JSON.stringify(new URL('./start.mjs', import.meta.url).href)})
 const deps = {
-  readFileSync: (path) => (path.endsWith('/agents.json') || path === '/virtual/crew/settings.json') ? (() => { throw Object.assign(new Error('missing'), { code: 'ENOENT' }) })() : path.endsWith('/.crew/project.json') ? ${JSON.stringify(JSON.stringify({suite:'npm test',proof:[],onboarded:{hash:createHash('sha256').update(JSON.stringify(['npm test',[]])).digest('hex')}}))} : invalid ? ${JSON.stringify(BRIEF)}.replace('shape: standard', 'tier: build\\nshape: standard') : ${JSON.stringify(BRIEF)},
+  readFileSync: (path) => (path.endsWith('/agents.json') || path === '/virtual/crew/settings.json') ? (() => { throw Object.assign(new Error('missing'), { code: 'ENOENT' }) })() : path.endsWith('/project.json') ? ${JSON.stringify(JSON.stringify(projectFile()))} : invalid ? ${JSON.stringify(BRIEF)}.replace('shape: standard', 'tier: build\\nshape: standard') : ${JSON.stringify(BRIEF)},
   resolveAgents: () => ({ seats: {} }), existsSync: () => false,
   mkdirSync: () => {}, writeFileSync: () => {}, appendFileSync: () => {}, realpathSync: (path) => path,
-  spawnSync: (file, args) => ({ status: 0, stdout: file === 'gh' ? ${JSON.stringify(JSON.stringify(SOURCE_ISSUE))} : args.includes('ls-tree') ? (args.at(-1) === '.crew/project.json' ? '100644 blob ' + 'a'.repeat(40) + '\\t.crew/project.json' : (args.at(-1).includes('.') ? '100644 blob ' : '040000 tree ') + 'a'.repeat(40) + '\\t' + args.at(-1) + '\\0') : args.includes('show') ? ${JSON.stringify(JSON.stringify({suite:'npm test',proof:[],onboarded:{hash:createHash('sha256').update(JSON.stringify(['npm test',[]])).digest('hex')}}))} : args.includes('--git-common-dir') ? args[1] + '/.git' : args.includes('--verify') ? 'a'.repeat(40) : 'origin/main' }),
+  spawnSync: (file, args) => ({ status: 0, stdout: file === 'gh' ? ${JSON.stringify(JSON.stringify(SOURCE_ISSUE))} : args[2] === 'remote' ? 'git@github.com:o/r.git' : args.includes('ls-tree') ? (args.at(-1).includes('.') ? '100644 blob ' : '040000 tree ') + 'a'.repeat(40) + '\\t' + args.at(-1) + '\\0' : args.includes('--git-common-dir') ? args[1] + '/.git' : args.includes('--verify') ? 'a'.repeat(40) : 'origin/main' }),
   platform: 'linux', spawnDetached: () => { writeSync(3, 'started\\n'); return 4242 }, crewRoot: '/virtual/crew',
 }
 const argv = invalid ? ['/d/b1.md'] :
@@ -645,8 +645,7 @@ test('start snapshots project planning policies and refuses invalid settings bef
   const checks = ['cargo clippy -- -D warnings', 'cargo test -p fence']
   const note = 'Run the live steps in the phase gate drill.'
   const gapNote = 'Build needed mechanisms in the lane.'
-  const project = projectFile()
-  const baseProject = { ...project, baseGaps: { policy: 'build', note: 'Base note.' } }
+  const project = projectFile('node {projectDir}/suite.mjs')
   for (const field of [
     { builderChecks: checks }, {},
     { verificationBoundary: { policy: 'ask' } },
@@ -658,82 +657,58 @@ test('start snapshots project planning policies and refuses invalid settings bef
     { baseGaps: { policy: 'build' } },
     { baseGaps: { policy: 'build', note: gapNote }, verificationBoundary: { policy: 'drill', note } },
   ]) {
-    const { deps, calls } = fakes({ project: { ...project, ...field }, baseProject })
+    const { deps, calls } = fakes({ project: { ...project, ...field } })
     await startLane({ briefPath: '/d/b1.md', checkout: '/repo/checkout', deps })
     const spec = JSON.parse(written(calls, '/task/lean.json')[2])
     assert.equal(spec.onboarded, project.onboarded.hash)
+    assert.deepEqual(spec.project, { ...project, ...field })
+    assert.equal(spec.projectDir, PROJECT_DIR)
+    assert.deepEqual(spec.suite.args, [`${PROJECT_DIR}/suite.mjs`])
     for (const key of ['builderChecks', 'verificationBoundary', 'baseGaps']) {
       assert.equal(Object.hasOwn(spec, key), Object.hasOwn(field, key), key)
       assert.deepEqual(spec[key], field[key])
     }
   }
   for (const [key, policy, wrongPolicy] of [['verificationBoundary', 'drill', 'split'], ['baseGaps', 'build', 'drill']]) {
-    for (const [value, suffix, input = 'project'] of [
+    for (const [value, suffix] of [
       [policy, ''], [null, ''], [[], ''],
       [{}, '.policy'], [{ policy: 1 }, '.policy'], [{ policy: wrongPolicy }, '.policy'], [{ policy: 'other' }, '.policy'],
       [{ policy, note: 1 }, '.note'], [{ policy, note: 'a\nb' }, '.note'], [{ policy, note: 'a\u2028b' }, '.note'],
-      [{ policy, extra: true }, '.extra'], [{ policy: wrongPolicy }, '.policy', 'baseProject'],
+      [{ policy, extra: true }, '.extra'],
     ]) {
-      const { deps, calls } = fakes({ project, baseProject: project, [input]: { ...project, [key]: value } })
+      const { deps, calls } = fakes({ project: { ...project, [key]: value } })
       await assert.rejects(startLane({ briefPath: '/d/b1.md', checkout: '/repo/checkout', deps }), (error) =>
-        error instanceof StartRefusal && error.message.includes('.crew/project.json') && error.message.includes(`${key}${suffix}`), JSON.stringify(value))
+        error instanceof StartRefusal && error.message.includes(`${PROJECT_DIR}/project.json`) && error.message.includes(`${key}${suffix}`), JSON.stringify(value))
       assert.equal(spawned(calls, 'worktree'), undefined)
       assert.equal(written(calls, '/task/lean.json'), undefined)
     }
   }
 })
 
-test('start refuses when the selected lane base lacks the approved onboarding', async () => {
-  for (const [baseProject, reason] of [[null, 'not-onboarded'], ['{', 'onboarding-stale'], [projectFile('cargo test'), 'onboarding-stale'], [projectFile(), null]]) {
-    const root = scratchDir('start-base-onboarding-')
-    const repo = join(root, 'checkout')
-    mkdirSync(repo)
-    git(repo, 'init', '-b', 'main')
-    git(repo, 'config', 'user.email', 'test@example.test')
-    git(repo, 'config', 'user.name', 'Test')
-    writeFileSync(join(repo, 'initial'), 'initial')
-    mkdirSync(join(repo, 'crew'))
-    writeFileSync(join(repo, 'crew', 'agents.mjs'), '')
-    if (baseProject !== null) {
-      mkdirSync(join(repo, '.crew'))
-      writeFileSync(join(repo, '.crew', 'project.json'), typeof baseProject === 'string' ? baseProject : JSON.stringify(baseProject))
-    }
-    git(repo, 'add', '.')
-    git(repo, 'commit', '-m', 'base')
-    const baseCommit = git(repo, 'rev-parse', 'HEAD').trim()
-    git(root, 'init', '--bare', '-b', 'main', join(root, 'origin.git'))
-    git(repo, 'remote', 'add', 'origin', join(root, 'origin.git'))
-    git(repo, 'push', 'origin', 'main')
-    git(repo, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main')
-    git(repo, 'checkout', '-b', 'feature')
-    mkdirSync(join(repo, '.crew'), { recursive: true })
-    writeFileSync(join(repo, '.crew', 'project.json'), JSON.stringify(projectFile()))
-    writeFileSync(join(repo, 'feature-only'), 'feature')
-    git(repo, 'add', '.crew/project.json', 'feature-only')
-    git(repo, 'commit', '-m', 'onboard feature')
-    const briefPath = join(root, 'b1.md')
-    writeFileSync(briefPath, BRIEF)
-    const calls = []
-    const deps = {
-      crewRoot: join(root, 'crew'), resolveAgents: () => ({ seats: {} }),
-      spawnSync: (file, args, options) => {
-        calls.push([file, args])
-        return file === 'git' ? spawnSync(file, args, { ...options, encoding: 'utf8' }) : { status: 0, stdout: JSON.stringify(SOURCE_ISSUE) }
-      },
-      platform: 'linux', spawnDetached: () => { calls.push(['launch']); return 1 }, log: () => {},
-    }
-    if (reason) {
-      await assert.rejects(startLane({ briefPath, checkout: repo, deps }), (error) => error instanceof StartRefusal && error.message.includes(reason) && error.message.includes('/onboard') && error.message.includes('main'))
-      assert.equal(calls.some(([file, args]) => file === 'launch' || args.includes('worktree')), false)
-      assert.equal(existsSync(join(root, 'crew')), false)
-      assert.equal(existsSync(join(root, 'dt-b1')), false)
-    } else {
-      const lane = await startLane({ briefPath, checkout: repo, deps })
-      assert.equal(git(repo, 'rev-parse', 'b1').trim(), baseCommit)
-      assert.equal(existsSync(join(lane.worktree, 'feature-only')), false)
-      assert.equal(JSON.parse(readFileSync(lane.specPath, 'utf8')).base, 'main')
-    }
-  }
+test('start uses the fetched base without repository crew files and later starts see external edits', async () => {
+  const f = originBaseFixture((seed) => writeFileSync(join(seed, 'origin-only'), 'fetched'))
+  git(f.checkout, 'checkout', '-b', 'feature')
+  writeFileSync(join(f.checkout, 'feature-only'), 'feature')
+  git(f.checkout, 'add', 'feature-only'); git(f.checkout, 'commit', '-qm', 'local feature')
+  const personal = join(f.root, 'personal-agents.json')
+  writeFileSync(personal, JSON.stringify({ builder: { wait_s: 17 } }))
+  fs.symlinkSync(personal, join(f.deps.crewRoot, 'agents.json'))
+  f.deps.resolveAgents = resolveAgents
+  const lane = await startLane({ briefPath: f.briefPath, checkout: f.checkout, deps: f.deps })
+  assert.equal(git(f.checkout, 'rev-parse', 'b1').trim(), f.b)
+  assert.equal(existsSync(join(lane.worktree, 'feature-only')), false)
+  assert.equal(existsSync(join(lane.worktree, '.crew')), false)
+  assert.equal(readFileSync(join(lane.worktree, 'origin-only'), 'utf8'), 'fetched')
+  const before = JSON.parse(readFileSync(lane.specPath, 'utf8'))
+  assert.equal(before.base, 'main')
+  assert.equal(before.roster.snapshot.builder.wait_s, 17)
+  const edited = projectFile('npm run new-suite')
+  writeFileSync(join(f.projectDir, 'project.json'), JSON.stringify(edited))
+  const briefPath = join(f.root, 'b2.md')
+  cpSync(f.briefPath, briefPath)
+  const next = await startLane({ briefPath, checkout: f.checkout, deps: f.deps })
+  assert.deepEqual(JSON.parse(readFileSync(next.specPath, 'utf8')).project, edited)
+  assert.deepEqual(JSON.parse(readFileSync(lane.specPath, 'utf8')), before)
 })
 
 function originBaseFixture(change) {
@@ -744,8 +719,10 @@ function originBaseFixture(change) {
   git(seed, 'init', '-b', 'main')
   git(seed, 'config', 'user.email', 'test@example.test')
   git(seed, 'config', 'user.name', 'Test')
-  mkdirSync(join(seed, '.crew'))
-  writeFileSync(join(seed, '.crew', 'project.json'), JSON.stringify(projectFile()))
+  writeFileSync(join(seed, 'initial'), 'initial')
+  const projectDir = join(root, 'crew/projects/github.com/o/r')
+  mkdirSync(projectDir, { recursive: true })
+  writeFileSync(join(projectDir, 'project.json'), JSON.stringify(projectFile()))
   git(seed, 'add', '.')
   git(seed, 'commit', '-m', 'base')
   git(seed, 'remote', 'add', 'origin', origin)
@@ -764,35 +741,33 @@ function originBaseFixture(change) {
     crewRoot: join(root, 'crew'), transcriptRoot: '/virtual/no-transcripts', resolveAgents: () => ({ seats: {} }),
     spawnSync: (file, args, options) => {
       calls.push([file, args])
+      if (file === 'git' && args[2] === 'remote') return { status: 0, stdout: 'https://github.com/O/R.git' }
       return file === 'git' ? spawnSync(file, args, { ...options, encoding: 'utf8' }) : { status: 0, stdout: JSON.stringify(SOURCE_ISSUE) }
     },
     platform: 'linux', spawnDetached: () => { calls.push(['launch']); return 1 }, log: () => {},
   }
-  return { root, checkout, briefPath, deps, calls, a, b }
+  return { root, checkout, briefPath, deps, calls, a, b, projectDir }
 }
 
 function worktreeSetupFixture(dirty) {
   const f = originBaseFixture((seed) => {
     const root = join(seed, '..')
-    const script = join(root, 'setup.mjs')
+    const projectDir = join(root, 'crew/projects/github.com/o/r')
+    const script = join(projectDir, 'setup.mjs')
     writeFileSync(script, `import { appendFileSync, writeFileSync } from 'node:fs'\nappendFileSync(${JSON.stringify(join(root, 'setup.log'))}, process.cwd() + '\\n')\n${dirty ? "writeFileSync('initial', 'changed'); writeFileSync('seeded.txt', 'seeded')" : "writeFileSync('seeded.bin', 'seeded')"}\n`)
     writeFileSync(join(seed, 'initial'), 'initial')
     writeFileSync(join(seed, '.gitignore'), 'seeded.bin\n')
     writeFileSync(join(seed, 'origin-only'), '')
-    const project = { suite: 'npm test', proof: [], worktreeSetup: `${process.execPath} ${script}` }
-    writeFileSync(join(seed, '.crew', 'project.json'), JSON.stringify({ ...project, onboarded: { hash: projectHash(project) } }))
+    const project = { suite: 'npm test', proof: [], worktreeSetup: `${process.execPath} {projectDir}/setup.mjs` }
+    writeFileSync(join(projectDir, 'project.json'), JSON.stringify({ ...project, onboarded: { hash: projectHash(project) } }))
   })
-  writeFileSync(join(f.checkout, '.crew', 'project.json'), readFileSync(join(f.root, 'seed', '.crew', 'project.json')))
   return f
 }
 
 test('capped admission waits for the lock and counts a live prelaunch start', async () => {
-  const f = originBaseFixture((seed) => {
-    writeFileSync(join(seed, 'origin-only'), '')
-    const project = { suite: 'npm test', proof: [], maxActiveLanes: 2, worktreeSetup: 'node setup.mjs' }
-    writeFileSync(join(seed, '.crew', 'project.json'), JSON.stringify({ ...project, onboarded: { hash: projectHash(project) } }))
-  })
-  cpSync(join(f.root, 'seed', '.crew', 'project.json'), join(f.checkout, '.crew', 'project.json'))
+  const f = originBaseFixture((seed) => writeFileSync(join(seed, 'origin-only'), ''))
+  const project = { suite: 'npm test', proof: [], maxActiveLanes: 2, worktreeSetup: 'node setup.mjs' }
+  writeFileSync(join(f.projectDir, 'project.json'), JSON.stringify({ ...project, onboarded: { hash: projectHash(project) } }))
   const options = { crewRoot: f.deps.crewRoot, commonDir: fs.realpathSync(join(f.checkout, '.git')), limit: 2 }
   const refuse = (reason, message) => Object.assign(new Error(message), { reason })
   const holder = await admitLane(options, f.deps, refuse)
@@ -821,7 +796,7 @@ test('capped admission waits for the lock and counts a live prelaunch start', as
     }, refuse).catch((error) => error.reason)
     assert.equal(timedOut, 'busy')
     assert.equal(elapsed, 30_000)
-    assert.equal(existsSync(options.crewRoot), false)
+    assert.equal(existsSync(join(options.crewRoot, 'dt-b1')), false)
   } finally {
     if (typeof timedOut === 'function') timedOut()
     blocker()
@@ -886,7 +861,7 @@ test('capped admission waits for the lock and counts a live prelaunch start', as
 test('crew start refuses a worktreeSetup that leaves changed or untracked paths, names them and starts no run', async () => {
   for (const [status, reason] of [['green', null], ['red', 'exit-nonzero'], ['unmeasured', 'timeout']]) {
     const f = worktreeSetupFixture(true)
-    if (status === 'red') appendFileSyncReal(join(f.root, 'setup.mjs'), '\nprocess.exitCode = 1\n')
+    if (status === 'red') appendFileSyncReal(join(f.projectDir, 'setup.mjs'), '\nprocess.exitCode = 1\n')
     if (status === 'unmeasured') f.deps.runSuite = async ({ cwd }) => {
       writeFileSync(join(cwd, 'initial'), 'changed')
       writeFileSync(join(cwd, 'seeded.txt'), 'seeded')
@@ -909,7 +884,6 @@ test('crew start refuses a worktreeSetup that leaves changed or untracked paths,
 
 test('crew start refuses when the origin fetch fails and does not fall back to the local branch', async () => {
   const f = originBaseFixture((seed) => writeFileSync(join(seed, 'origin-only'), 'origin'))
-  writeFileSync(f.briefPath, BRIEF.replace('`crew/agents.mjs`', '`.crew/project.json`'))
   git(f.checkout, 'remote', 'set-url', 'origin', join(f.root, 'gone.git'))
   await assert.rejects(startLane({ briefPath: f.briefPath, checkout: f.checkout, deps: f.deps }), (error) => error instanceof StartRefusal && error.message.includes('fetch') && error.message.includes('gone.git'))
   assert.equal(existsSync(join(f.root, 'dt-b1')), false)
@@ -949,21 +923,22 @@ test('main refuses --check as usage and starts nothing', async () => {
 })
 
 test('a plain start is the only validation: defective, missing-context and stale-onboarding briefs refuse before any effect and check:true starts a valid lane', async () => {
-  for (const kind of ['defect', 'missing-context', 'checkout-onboarding', 'base-onboarding']) {
+  for (const kind of ['defect', 'missing-context', 'missing-record', 'stale-record', 'missing-origin', 'non-github-origin']) {
     const run = fakes({
       brief: kind === 'defect' ? BRIEF.replace('shape: standard', 'tier: build\nshape: standard') : BRIEF,
-      project: kind === 'checkout-onboarding' ? null : projectFile(),
+      project: kind === 'missing-record' ? null : kind === 'stale-record' ? { ...projectFile(), suite: 'cargo test' } : projectFile(),
+      ...(kind === 'missing-origin' ? { origin: null } : kind === 'non-github-origin' ? { origin: 'https://secret@elsewhere.invalid/o/r' } : {}),
     })
     const spawn = run.deps.spawnSync
     run.deps.spawnSync = (file, args, options) => {
       const result = spawn(file, args, options)
       if (kind === 'missing-context' && args.includes(`${'a'.repeat(40)}:crew/agents.mjs`)) return { status: 1 }
-      if (kind === 'base-onboarding' && args.includes('show')) return { status: 0, stdout: JSON.stringify(projectFile('cargo test')) }
       return result
     }
-    const expected = kind === 'defect' ? /tier is not a brief field/ : kind === 'missing-context' ? /main[\s\S]*crew\/agents\.mjs/ : /\/onboard/
-    await assert.rejects(startLane({ briefPath: '/d/b1.md', checkout: '/repo/checkout', deps: run.deps }), (error) => error instanceof StartRefusal && expected.test(error.message))
-    if (kind === 'defect' || kind === 'checkout-onboarding') assert.deepEqual(effects(run.calls), [])
+    const expected = { defect: /tier is not a brief field/, 'missing-context': /main[\s\S]*crew\/agents\.mjs/, 'missing-record': /not-onboarded:.*crew onboard/, 'stale-record': /onboarding-stale/, 'missing-origin': /not-onboarded:.*origin.*missing/, 'non-github-origin': /not-onboarded: origin is not a supported GitHub/ }[kind]
+    await assert.rejects(startLane({ briefPath: '/d/b1.md', checkout: '/repo/checkout', deps: run.deps }), (error) => error instanceof StartRefusal && expected.test(error.message) && !error.message.includes('secret'))
+    if (kind === 'defect') assert.deepEqual(effects(run.calls), [])
+    else if (kind !== 'missing-context') assert.deepEqual(effects(run.calls).map(([, , args]) => args.slice(2)), [['remote', 'get-url', 'origin']])
     assert.equal(run.calls.some(([type, file, args]) => ['mkdir', 'write', 'detached'].includes(type) || (type === 'spawn' && (file === 'gh' || args.includes('worktree')))), false)
   }
   const valid = fakes()

@@ -1,17 +1,20 @@
 // Calibrate project proof runners in a disposable worktree (ADR-057).
 import { createHash, randomUUID } from 'node:crypto'
-import { lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { constants, copyFileSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join, matchesGlob, resolve } from 'node:path'
+import { dirname, isAbsolute, join, matchesGlob, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { CI_TIMEOUT_DEFAULT_MS, literalRelative, runSuite, validFastChecks, validReviewPartLines, validSuiteSlots, validTimeout } from './checks.mjs'
-import { entryCommand, entryValues, PROJECT_PATH, PROOF_ENTRY_KEYS, PROOF_TIMEOUT_DEFAULT_MS, readJUnitReport, scratchWorktree, splitCommand, testState, titleHits, validProofEntry, validWorktreeSetup, WORKTREE_SETUP_TIMEOUT_MS } from './proof.mjs'
+import { githubRepo, RUN_OPTIONS } from './lane-core.mjs'
+import { checkpointGitEnv } from './checkpoint.mjs'
+import { entryCommand, entryValues, missingProjectSnapshot, PROOF_ENTRY_KEYS, PROOF_TIMEOUT_DEFAULT_MS, readJUnitReport, scratchWorktree, splitCommand, testState, titleHits, validProofEntry, validWorktreeSetup, WORKTREE_SETUP_TIMEOUT_MS } from './proof.mjs'
 
 export const SUITE_TIMEOUT_DEFAULT_MS = 1800000
 export { WORKTREE_SETUP_TIMEOUT_MS }
 export const ONBOARD_REASONS = Object.freeze(['not-onboarded', 'onboarding-stale'])
 export class OnboardRefusal extends Error {
-  constructor(reason, message = 'run /onboard to calibrate this checkout') {
+  constructor(reason, message = 'run crew onboard (or /onboard to calibrate) for this checkout') {
     super(`${reason}: ${message}`)
     if (!ONBOARD_REASONS.includes(reason)) throw new TypeError(`unknown onboarding refusal: ${reason}`)
     this.reason = reason
@@ -75,40 +78,77 @@ const validProject = (p, record = false) => p && typeof p === 'object' && !Array
   && typeof p.suite === 'string' && p.suite.trim() && !/["'\\\0]/.test(p.suite) && Array.isArray(p.proof) && p.proof.every(validProofEntry)
   && Object.entries(OPTIONAL_KEYS).every(([key, { valid }]) => !valid || p[key] === undefined || valid(p[key]))
 
-const pick = (p) => Object.fromEntries(Object.entries(OPTIONAL_KEYS).flatMap(([key, { fallback }]) => {
+export const projectSettings = (p) => Object.fromEntries(Object.entries(OPTIONAL_KEYS).flatMap(([key, { fallback }]) => {
   const value = p[key] ?? fallback
   return value === undefined ? [] : [[key, value]]
 }))
 
-// Only a regular file is read: a project.json that is a symlink to a FIFO would block the caller.
-export const readRegular = (path, encoding) => { if (!statSync(path).isFile()) throw new Error('not a regular file'); return readFileSync(path, encoding) }
-
-// Admission policy is editable without calibrating proof runners.
-export function readMaxActiveLanes(checkout, read = readRegular) {
-  const path = join(checkout, PROJECT_PATH)
-  let project
-  try { project = JSON.parse(read(path, 'utf8')) } catch (error) {
-    if (error?.code === 'ENOENT') return undefined
-    throw new OnboardRefusal('onboarding-stale', `cannot read ${path}: ${error?.code ?? error?.message}`)
-  }
-  if (!project || typeof project !== 'object' || Array.isArray(project) || !validMaxActiveLanes(project.maxActiveLanes)) {
-    throw new OnboardRefusal('onboarding-stale', `${path}: expected a project object with an optional positive safe integer maxActiveLanes`)
-  }
-  return project.maxActiveLanes
+function requireDirectory(path, location = '') {
+  const entry = lstatSync(path, { throwIfNoEntry: false })
+  if (entry && !entry.isDirectory()) throw new Error(`${path} must be a real directory${location} with no symbolic links`)
 }
 
-export function requireOnboarded(checkout, read = readRegular) {
-  const path = join(checkout, PROJECT_PATH)
-  let p
-  try { p = JSON.parse(read(path, 'utf8')) } catch (error) {
-    throw new OnboardRefusal(error?.code === 'ENOENT' ? 'not-onboarded' : 'onboarding-stale')
+function regularFile(path) {
+  const entry = lstatSync(path, { throwIfNoEntry: false })
+  if (entry && !entry.isFile()) throw new OnboardRefusal('onboarding-stale', `${path} must be a regular file with no symbolic links`)
+  return Boolean(entry)
+}
+
+export const readRegular = (path, encoding) => { regularFile(path); return readFileSync(path, encoding) }
+
+function requireProjectDirectory(dir, root) {
+  if (typeof dir !== 'string' || !isAbsolute(dir) || /\s/.test(dir)) throw new Error('expected an absolute project record directory without whitespace')
+  const path = relative(root, dir)
+  if (!path || isAbsolute(path) || path === '..' || path.startsWith(`..${sep}`)) throw new Error(`project record directory is outside ${root}`)
+  for (const part of path.split(sep)) {
+    root = join(root, part)
+    requireDirectory(root, ' under the crew root')
   }
+}
+
+export function resolveProjectDir(checkout, crewRoot = join(homedir(), '.crew'), git = spawnSync) {
+  const origin = git('git', ['-C', checkout, 'remote', 'get-url', 'origin'], { ...RUN_OPTIONS, env: checkpointGitEnv() })
+  if (origin.status !== 0 || !String(origin.stdout ?? '').trim()) throw new OnboardRefusal('not-onboarded', 'cannot read origin (missing or unreadable); set a GitHub origin and run crew onboard')
+  const parts = githubRepo(String(origin.stdout).trim())?.split('/')
+  if (!parts || !parts.every((part) => /^[a-z0-9_.-]+$/.test(part) && part !== '.' && part !== '..')) throw new OnboardRefusal('not-onboarded', 'origin is not a supported GitHub repository URL; set a GitHub origin and run crew onboard')
+  const dir = resolve(crewRoot, 'projects', 'github.com', ...parts)
+  if (/\s/.test(dir)) throw new OnboardRefusal('not-onboarded', `project record directory contains whitespace: ${dir}`)
+  try { requireProjectDirectory(dir, resolve(crewRoot)) } catch (error) { throw new OnboardRefusal('onboarding-stale', error.message) }
+  return dir
+}
+
+export function requireOnboarded(projectDir, read = readRegular) {
+  const path = join(projectDir, 'project.json')
+  let project
+  try { project = JSON.parse(read(path, 'utf8')) } catch (error) {
+    if (error instanceof OnboardRefusal) throw error
+    throw new OnboardRefusal(error?.code === 'ENOENT' ? 'not-onboarded' : 'onboarding-stale', `${path}: ${error?.code ?? 'cannot read project record'}; run crew onboard (or /onboard to calibrate)`)
+  }
+  return validateRecord(project, path)
+}
+
+function validateRecord(p, path) {
   if (!p || typeof p !== 'object' || Array.isArray(p)) throw new OnboardRefusal('onboarding-stale')
   const defect = planningPolicyDefect(p)
   if (defect) throw new OnboardRefusal('onboarding-stale', `${path}: ${defect}`)
   if (!Object.hasOwn(p, 'onboarded')) throw new OnboardRefusal('not-onboarded')
   if (!validProject(p, true) || !p.onboarded || typeof p.onboarded !== 'object' || (p.onboarded.hash !== projectHash(p) && (Object.hasOwn(p, 'worktreeSetup') || p.proof.some((e) => Object.hasOwn(e, 'build')) || p.onboarded.hash !== nullListHash(p)))) throw new OnboardRefusal('onboarding-stale')
-  return { suite: p.suite, proof: p.proof, hash: p.onboarded.hash, ...pick(p) }
+  return p
+}
+
+export function requireLaneProject(spec) {
+  if (!Object.hasOwn(spec, 'onboarded')) return
+  const missing = missingProjectSnapshot(spec)
+  if (missing) throw new OnboardRefusal(missing.reason, missing.detail)
+  const project = validateRecord(spec.project, 'lane project snapshot')
+  const settings = projectSettings(project)
+  const mismatch = project.onboarded.hash !== spec.onboarded ? 'hash'
+    : typeof spec.projectDir !== 'string' || !isAbsolute(spec.projectDir) || /\s/.test(spec.projectDir) ? 'projectDir'
+    : !Array.isArray(spec.suite?.args ?? []) || JSON.stringify(splitCommand(project.suite, spec.projectDir)) !== JSON.stringify([spec.suite?.command, ...(spec.suite?.args ?? [])]) ? 'suite'
+    : settings.suiteTimeoutMs !== spec.suite?.timeoutMs ? 'suiteTimeoutMs'
+    : settings.proofTimeoutMs !== spec.proofTimeoutMs ? 'proofTimeoutMs' : null
+  if (mismatch) throw new OnboardRefusal('onboarding-stale', `lane project snapshot does not match its saved ${mismatch}; restart the lane from its brief`)
+  return project
 }
 
 function readDraft(draft) {
@@ -128,7 +168,7 @@ function readDraft(draft) {
   return { project, probes }
 }
 
-async function calibrateEntry(entry, i, { tree, probe, run }) {
+async function calibrateEntry(entry, i, { tree, probe, run, projectDir }) {
   const { root, tmp } = tree
   if (tree.keep) throw new Error('command cleanup unproven')
   let path = root
@@ -140,13 +180,13 @@ async function calibrateEntry(entry, i, { tree, probe, run }) {
   mkdirSync(dirname(path), { recursive: true })
   writeFileSync(path, probe.text)
   if (entry.setup) {
-    const [command, ...args] = splitCommand(entry.setup)
+    const [command, ...args] = splitCommand(entry.setup, projectDir)
     const setup = await run(tree, command, args)
     if (setup.status !== 'green') throw new Error(`setup: ${setup.reason ?? setup.status}`)
   }
   for (const [side, title, expected] of [['pass', probe.pass, 'green'], ['fail', probe.fail, 'red']]) {
     const report = join(tmp, `report-${i}-${side}.xml`)
-    const [command, ...args] = entryCommand(entry.run, entryValues(probe.file, title, report))
+    const [command, ...args] = entryCommand(entry.run, { ...entryValues(probe.file, title, report), projectDir })
     const result = await run(tree, command, args)
     if (result.status === 'unmeasured') throw new Error(`${side}: ${result.reason}`)
     const { events } = readJUnitReport(report)
@@ -162,11 +202,10 @@ async function removeScratch(trees, rows) {
   }
 }
 
-function writeProjectFile(checkout, project) {
-  const target = join(checkout, PROJECT_PATH), dir = dirname(target)
-  const dirStat = lstatSync(dir, { throwIfNoEntry: false })
-  const fileStat = dirStat?.isDirectory() ? lstatSync(target, { throwIfNoEntry: false }) : null
-  if ((dirStat && !dirStat.isDirectory()) || (fileStat && !fileStat.isFile())) throw new Error('unsafe project path')
+function writeProjectFile(dir, crewRoot, project) {
+  const target = join(dir, 'project.json')
+  requireProjectDirectory(dir, crewRoot)
+  regularFile(target)
   mkdirSync(dir, { recursive: true })
   const staged = join(dir, `.onboard-${randomUUID()}`)
   try {
@@ -178,7 +217,7 @@ function writeProjectFile(checkout, project) {
   }
 }
 
-export async function checkOnboarding({ checkout, draft, timeoutMs = 120_000 }) {
+export async function checkOnboarding({ checkout, draft, projectDir, crewRoot = typeof projectDir === 'string' ? dirname(projectDir) : null, timeoutMs = 120_000 }) {
   let rows = [], project
   const trees = []
   const refuse = (error) => {
@@ -186,6 +225,8 @@ export async function checkOnboarding({ checkout, draft, timeoutMs = 120_000 }) 
     else for (const row of rows) if (!row.reason || row.reason === 'not-run') row.reason = error.message
   }
   try {
+    requireProjectDirectory(projectDir, crewRoot)
+    regularFile(join(projectDir, 'project.json'))
     const { project: validated, probes } = readDraft(draft)
     project = validated
     rows = project.proof.map((e) => ({ match: e.match, reason: 'not-run' }))
@@ -200,7 +241,7 @@ export async function checkOnboarding({ checkout, draft, timeoutMs = 120_000 }) 
       const add = await tree.add('HEAD')
       if (!tree.added) throw new Error(`worktree add: ${add.reason ?? add.status}`)
       if (project.worktreeSetup) {
-        const [command, ...args] = splitCommand(project.worktreeSetup)
+        const [command, ...args] = splitCommand(project.worktreeSetup, projectDir)
         const setup = await run(tree, command, args, WORKTREE_SETUP_TIMEOUT_MS)
         if (setup.status !== 'green') throw new Error(`worktreeSetup: ${setup.reason ?? setup.status}`)
       }
@@ -211,7 +252,7 @@ export async function checkOnboarding({ checkout, draft, timeoutMs = 120_000 }) 
       if (!e.build) continue
       const tree = await open()
       builds.set(i, tree)
-      const [command, ...args] = splitCommand(e.build)
+      const [command, ...args] = splitCommand(e.build, projectDir)
       const build = await run(tree, command, args)
       if (build.status !== 'green') rows[i].reason = `build: ${build.reason ?? build.status}`
     }
@@ -219,7 +260,7 @@ export async function checkOnboarding({ checkout, draft, timeoutMs = 120_000 }) 
     const shared = !rows.length || builds.size !== rows.length ? await open() : null
     for (const [i, entry] of project.proof.entries()) {
       try {
-        await calibrateEntry(entry, i, { tree: builds.get(i) ?? shared, probe: probes[i], run })
+        await calibrateEntry(entry, i, { tree: builds.get(i) ?? shared, probe: probes[i], run, projectDir })
         rows[i].reason = null
       } catch (error) { rows[i].reason = error.message }
     }
@@ -229,12 +270,34 @@ export async function checkOnboarding({ checkout, draft, timeoutMs = 120_000 }) 
   if (rows.some((row) => row.reason)) return { status: 'red', rows }
   // Cleanup must be proven before the project file is written.
   try {
-    writeProjectFile(checkout, project)
+    writeProjectFile(projectDir, crewRoot, project)
     return { status: 'green', rows }
   } catch (error) {
     refuse(error)
     return { status: 'red', rows }
   }
+}
+
+function migrateProject(checkout, projectDir, write) {
+  const target = join(projectDir, 'project.json')
+  if (!regularFile(target)) {
+    const legacy = join(checkout, '.crew')
+    requireDirectory(legacy)
+    // Copy the record last so a failed agents copy can be retried.
+    for (const name of ['agents.json', 'project.json']) {
+      const source = join(legacy, name), destination = join(projectDir, name)
+      if (regularFile(destination) || !regularFile(source)) continue
+      mkdirSync(projectDir, { recursive: true })
+      copyFileSync(source, destination, constants.COPYFILE_EXCL)
+      write(`crew onboard: copied ${source} to ${destination}; the repository copy can be deleted\n`)
+    }
+  }
+  if (!regularFile(target)) {
+    write('crew onboard: no project record; run crew onboard --check <draft.json>\n')
+    return 1
+  }
+  write(`crew onboard: project record at ${target}\n`)
+  return 0
 }
 
 export async function main(argv = process.argv.slice(2), deps = {}) {
@@ -245,28 +308,33 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
     if (!['--check', '--checkout'].includes(flag) || !argv[i + 1] || argv[i + 1].startsWith('-') || (flag === '--check' ? draft : checkout)) { bad = true; break }
     if (flag === '--check') draft = resolve(argv[++i]); else checkout = resolve(argv[++i])
   }
-  if (bad || Boolean(draft) === seats) { process.stderr.write('usage: crew onboard (--check <draft.json> | --seats) [--checkout <dir>]\n'); return 2 }
+  if (bad || (draft && seats)) { process.stderr.write('usage: crew onboard [--check <draft.json> | --seats] [--checkout <dir>]\n'); return 2 }
   if (!checkout) {
     const git = await runSuite({ cwd: process.cwd(), command: 'git', args: ['rev-parse', '--show-toplevel'] })
     if (git.status !== 'green') { process.stderr.write('crew onboard: not inside a git checkout; pass --checkout <dir>\n'); return 1 }
     checkout = git.stdout.trim()
   }
   const write = deps.write ?? ((text) => process.stdout.write(text))
-  let cells
+  const crewRoot = resolve(deps.crewRoot ?? join(homedir(), '.crew'))
+  let projectDir, cells
+  try {
+    projectDir = resolveProjectDir(checkout, crewRoot, deps.spawnSync)
+    if (!draft && !seats) return migrateProject(checkout, projectDir, write)
+  } catch (error) { write(`crew onboard: ${error.message}\n`); return 1 }
   try {
     const { probeRoster } = await import('./seat-probe.mjs')
-    cells = await probeRoster({ checkout, crewRoot: deps.crewRoot ?? join(homedir(), '.crew'), binaries: deps.binaries, clientFactory: deps.clientFactory, env: deps.env })
+    cells = await probeRoster({ checkout, crewRoot, projectDir, readProject: readRegular, binaries: deps.binaries, clientFactory: deps.clientFactory, env: deps.env })
   } catch (error) { write(`crew onboard: roster: ${error.message}\n`); return 1 }
   for (const cell of cells) {
     const uses = cell.uses.map(({ role, tier }) => `${role}@${tier}`).join(', ')
     write(`crew onboard: seat ${cell.agent} ${cell.model} ${cell.effort} (${uses}): ${cell.status}${cell.status === 'unavailable' ? `: ${cell.text}` : cell.status === 'unmeasured' ? `: ${cell.reason}` : ''}\n`)
   }
   if (cells.some((cell) => cell.status === 'unavailable')) {
-    write(`crew onboard: unavailable seats above; override in ~/.crew/agents.json or ${join(checkout, '.crew', 'agents.json')}\n`)
+    write(`crew onboard: unavailable seats above; override in ${join(crewRoot, 'agents.json')} or ${join(projectDir, 'agents.json')}\n`)
     return 1
   }
   if (seats) return 0
-  const result = await checkOnboarding({ checkout, draft })
+  const result = await checkOnboarding({ checkout, draft, projectDir, crewRoot })
   for (const row of result.rows) write(`crew onboard: ${row.match}: ${row.reason ?? 'proven'}\n`)
   if (!result.rows.length) write(`crew onboard: ${result.status === 'green' ? 'no proof entries; project recorded' : 'failed'}\n`)
   return result.status === 'green' ? 0 : 1

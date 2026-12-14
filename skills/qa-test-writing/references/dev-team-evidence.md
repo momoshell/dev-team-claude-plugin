@@ -24,8 +24,8 @@ against a key that is never serialised, #603's tripwire matched only a column-0
 `function`, and #581's guard could only pass by finding hits. Until ADR-055,
 the retired kill-mutation proof caught that shape.
 The loop normally proves each named test red on the old source from a failure
-in its own body and green on the build. The first matching proof entry in the
-old source's `.crew/project.json` can configure two green-only exceptions:
+in its own body and green on the build. The first matching entry under
+`project.proof` in `task/lean.json` can configure two green-only exceptions.
 `manifest` lets a new package's own test prove as `base-package-absent` when
 that manifest is absent from the old-source commit; `newTestFile: true` lets an
 absent test file prove as `base-test-absent`. Both require a no-report old-source
@@ -335,7 +335,7 @@ code that already exists.
 
 ### Protected paths
 
-A change matching `protectedPaths` in `.crew/project.json` belongs at the judge tier.
+A change matching the lane's saved `protectedPaths` belongs at the judge tier.
 Decide that when you plan, not after the build.
 
 

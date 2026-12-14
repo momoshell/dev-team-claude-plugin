@@ -249,12 +249,13 @@ function fakes(options = {}) {
 }
 test('proof checks retain base build outcomes across cold fallback', async () => {
   const cwd = scratchDir('proof-build-records-'), timeoutMs = 5000
-  repoGit(cwd, 'init', '-q'); mkdirSync(join(cwd, '.crew'))
+  const projectDir = scratchDir('proof-build-scripts-'), prebuild = join(projectDir, 'prebuild')
+  repoGit(cwd, 'init', '-q')
   const run = 'node runner.mjs {report}'
-  writeFileSync(join(cwd, '.crew/project.json'), JSON.stringify({ proof: [
-    { match: 'other.test.mjs', build: 'prebuild other', run },
-    { match: 'lib.test.mjs', build: 'prebuild lib', run },
-  ] }))
+  const project = { proof: [
+    { match: 'other.test.mjs', build: '{projectDir}/prebuild other', run },
+    { match: 'lib.test.mjs', build: '{projectDir}/prebuild lib', run },
+  ] }
   writeFileSync(join(cwd, 'runner.mjs'), `import { readFileSync, writeFileSync } from 'node:fs'
 const result = readFileSync('side', 'utf8') === 'base' ? '<failure/>' : ''
 writeFileSync(process.argv[2], '<testsuite><testcase name="works">' + result + '</testcase></testsuite>')
@@ -266,18 +267,19 @@ writeFileSync(process.argv[2], '<testsuite><testcase name="works">' + result + '
   for (const file of ['lib.test.mjs', 'other.test.mjs']) writeFileSync(join(cwd, file), '')
   for (const [status, reason] of [['red', 'exit-nonzero'], ['green', null], ['unmeasured', 'timeout'], ['unmeasured', 'missing-prebuilt-index']]) {
     let proof, builds = 0, budget
-    const discovery = []
+    const discovery = [], buildSignals = []
     const f = fakes({ deps: { proveTests: async (input, deps) => {
       const run = (spec) => {
         if (spec.command === 'git' && ['rev-parse', 'ls-tree', 'cat-file'].includes(spec.args[1])) discovery.push(spec)
-        if (spec.command !== 'prebuild') return runSuite(spec)
+        if (spec.command !== prebuild) return runSuite(spec)
+        buildSignals.push(spec.signal)
         if (spec.args[0] === 'other') return green()
         builds++; budget = spec.timeoutMs
         return { ...green(), status, reason }
       }
       const tests = reason === 'missing-prebuilt-index' ? [{ file: 'other.test.mjs', title: 'works' }] : input.tests
-      const preparedBase = prepareBaseProof({ cwd, base, timeoutMs, tests }, { runSuite: run })
-      try { return proof = await proveTests({ ...input, cwd, base: 'HEAD', timeoutMs }, { ...deps, preparedBase, runSuite: run }) }
+      const preparedBase = prepareBaseProof({ cwd, base, project, projectDir, timeoutMs, tests }, { runSuite: run })
+      try { return proof = await proveTests({ ...input, cwd, base: 'HEAD', project, projectDir, timeoutMs }, { ...deps, preparedBase, runSuite: run }) }
       finally { await preparedBase.dispose() }
     } } })
     assert.equal((await f.go()).status, 'done', reason)
@@ -291,11 +293,8 @@ writeFileSync(process.argv[2], '<testsuite><testcase name="works">' + result + '
     assert.deepEqual(check.result.build, build)
     assert.equal(builds, reason === 'missing-prebuilt-index' ? 0 : 1)
     if (builds) assert.equal(budget, timeoutMs)
-    const blob = repoGit(cwd, 'rev-parse', 'HEAD:.crew/project.json').trim()
-    assert.deepEqual(discovery.map(({ args }) => args.slice(1)).sort(), [
-      ['cat-file', 'blob', blob], ['ls-tree', base, '--', '.crew/project.json'], ['rev-parse', '--verify', '--end-of-options', 'HEAD^{commit}'],
-    ])
-    assert.ok(discovery.filter(({ args }) => args[1] !== 'rev-parse').every(({ signal }) => signal instanceof AbortSignal))
+    assert.deepEqual(discovery.map(({ args }) => args.slice(1)), [['rev-parse', '--verify', '--end-of-options', 'HEAD^{commit}']])
+    assert.ok(buildSignals.every((signal) => signal instanceof AbortSignal))
   }
 })
 
@@ -1028,7 +1027,7 @@ test('a passing reserve re-review attributes a blocked retry to the failing step
     let reviews = 0, builds = 0
     const f = sequenced([green(), green(), suite ? red : green()], {
       review: 2, bounds: { builder: 10, reviewer: 2 },
-      ...(fast ? { spec: { fastChecks: ['verify quick'] } } : {}),
+      ...(fast ? { spec: { fastChecks: ['{projectDir}/verify quick'], projectDir: '/external/project' } } : {}),
       edit: (v) => {
         if (v.role === 'reviewer' && ++reviews === 3 && !suite) v.details.findings = [point]
         if (v.role === 'builder' && ++builds === 4 && mode === 'proof-no-tests') v.details.tests = []
@@ -1039,7 +1038,7 @@ test('a passing reserve re-review attributes a blocked retry to the failing step
     })
     if (fast) {
       const run = f.deps.run
-      f.deps.run = (input) => input.command !== 'verify' ? run(input)
+      f.deps.run = (input) => input.command !== '/external/project/verify' ? run(input)
         : input.cwd === f.spec.cwd && count(f, 'builder') === 4 ? red : green()
     }
     if (mode === 'worktree-symlink') {
@@ -1203,43 +1202,21 @@ test('a judge reuses each roles pass on an unchanged recheck tree (#2412)', asyn
 const EFFECTS = ['paths', 'commit', 'fetch', 'publish-paths', 'rebase', 'publish']
 const PUBLISH_EFFECTS = EFFECTS.filter((effect) => effect !== 'fetch')
 
-// MUTATION: pass the lane's own timeouts to the checks, or read the onboarding once at loop entry, and a raise that arrives
-// with the pass's rebase never reaches the proof or suite (#2514).
-test('a finish pass runs its proof and suite under the larger of the lane\'s and the rebased tree\'s onboarding timeouts and journals each; a lowered onboarding keeps the lane\'s and a legacy lane is untouched (#2514)', async () => {
-  const write = (cwd, project) => {
-    const body = { suite: 'node --test lane.test.mjs', proof: [], ...project }
-    mkdirSync(join(cwd, '.crew'), { recursive: true })
-    writeFileSync(join(cwd, '.crew', 'project.json'), JSON.stringify({ ...body, onboarded: { hash: projectHash(body) } }))
-  }
-  const path = '.crew/project.json'
-  const onboardedHash = projectHash({ suite: 'node --test lane.test.mjs', proof: [] })
-  const raised = { proofTimeoutMs: 900_000, suiteTimeoutMs: 1_800_000 }
+test('a finish pass journals saved budgets and retries proof once without reading current policy', async () => {
   const timedOut = { status: 'red', reason: 'proof-unproven', rows: [{ file: 'lib.test.mjs', title: 'works', proven: false, reason: 'timeout',
     base: { state: null, reason: 'timeout' }, build: { state: null, reason: 'not-run' } }] }
   const proven = { status: 'green', reason: null, rows: [{ file: 'lib.test.mjs', title: 'works', proven: true }] }
-  for (const [name, project, onboarded, expected, fallback, retry] of [
-    ['retry at twice the original budget', { proofTimeoutMs: 120_000, suiteTimeoutMs: 600_000 }, true, [120_000, 600_000], undefined, 240_000],
-    ['retry a rebased budget at the cap', { proofTimeoutMs: 1_500_000_000, suiteTimeoutMs: 600_000 }, true, [1_500_000_000, 600_000], undefined, 2_147_483_647],
-    ['raised by the rebase', { ...raised, builderChecks: ['echo —'] }, true, [900_000, 1_800_000]],
-    ['hidden by skip-worktree', raised, true, [120_000, 600_000], 'onboarding-tree-mismatch'],
-    ['lowered', { proofTimeoutMs: 1_000, suiteTimeoutMs: 1_000 }, true, [120_000, 600_000]],
-    ['unreadable', null, true, [120_000, 600_000], 'onboarding-unreadable'],
-    ['legacy lane', raised, false, [120_000, 600_000]],
-    ['standard lane', raised, 'standard', [120_000, 600_000]],
+  for (const [name, onboarded, proofTimeoutMs, retry] of [
+    ['retry at twice the original budget', true, 120_000, 240_000],
+    ['retry at the cap', true, 1_500_000_000, 2_147_483_647],
+    ['legacy lane', false, 120_000], ['standard lane', 'standard', 120_000], ['hash-only lane', 'hash-only', 120_000],
   ]) {
-    const cwd = scratchDir('finish-timeouts-')
-    repoGit(cwd, 'init', '-q')
-    const hidden = name === 'hidden by skip-worktree'
-    if (hidden) {
-      write(cwd, { proofTimeoutMs: 120_000, suiteTimeoutMs: 600_000 })
-      repoGit(cwd, 'add', '-f', '--', path)
-      repoGit(cwd, 'commit', '-qm', 'lane budgets')
-      repoGit(cwd, 'update-index', '--skip-worktree', '--', path)
-      write(cwd, project)
-      assert.equal(repoGit(cwd, 'status', '--porcelain=v1', '--', path), '')
-    }
+    const cwd = scratchDir('finish-timeouts-'), projectDir = scratchDir('finish-project-'), suiteTimeoutMs = 600_000
+    const record = { suite: 'node {projectDir}/suite.mjs', proof: [], proofTimeoutMs, suiteTimeoutMs }
+    const hash = projectHash(record), project = { ...record, onboarded: { hash } }
+    const policy = onboarded && onboarded !== 'hash-only' ? { project, projectDir, onboarded: hash } : onboarded ? { onboarded: hash } : {}
     const f = fakes({ proof: retry ? answers(timedOut, proven) : undefined,
-      spec: { ...(onboarded === 'standard' ? {} : finishSpec()), cwd, ...(onboarded ? { onboarded: retry ? onboardedHash : 'a'.repeat(64) } : {}), proofTimeoutMs: 120_000, suite: { command: 'node', args: ['--test', 'lane.test.mjs'], timeoutMs: 600_000 } } })
+      spec: { ...(onboarded === 'standard' ? {} : finishSpec()), cwd, ...policy, proofTimeoutMs, suite: { command: 'node', args: [join(projectDir, 'suite.mjs')], timeoutMs: suiteTimeoutMs } } })
     const proofInputs = [], starts = [], handles = [], prove = f.deps.proveTests
     let disposed = 0
     const base = onboarded === 'standard' ? 'a'.repeat(40) : MOVED.onto
@@ -1251,49 +1228,61 @@ test('a finish pass runs its proof and suite under the larger of the lane\'s and
     }
     f.deps.proveTests = (input, deps) => { proofInputs.push(input); handles.push(deps.preparedBase); return prove(input) }
     const run = f.deps.run
-    f.deps.run = (input) => input.args.at(-1) === path ? { ...green(), stdout: repoGit(cwd, ...input.args) } : run(input)
+    f.deps.run = (input) => {
+      assert.ok(input.args.every((arg) => !arg.includes('.crew/project.json')), name)
+      return run(input)
+    }
     const rebase = f.deps.rebaseBranch
     f.deps.rebaseBranch = (input) => {
-      if (project && !hidden) { write(cwd, project); repoGit(cwd, 'add', '-f', '--', path) }
+      writeFileSync(join(projectDir, 'project.json'), JSON.stringify({ ...project, proofTimeoutMs: 900_000, suiteTimeoutMs: 1_800_000 }))
       return rebase(input)
     }
     const outcome = await f.go()
+    if (onboarded === 'hash-only') {
+      assert.equal(outcome.reason, 'not-onboarded')
+      assert.match(outcome.error.message, /restart the lane from its brief/)
+      assert.deepEqual(f.rows.at(-1).observation, outcome.error)
+      assert.deepEqual([starts, proofInputs, f.requests], [[], [], []])
+      continue
+    }
     assert.equal(outcome.status, 'done', `${name}: ${outcome.reason ?? 'no stop'}`)
-    assert.deepEqual(starts, [{ cwd, base, timeoutMs: expected[0], lane: f.spec.id, tests: undefined }], name)
+    assert.deepEqual(starts, [{ cwd, base, timeoutMs: proofTimeoutMs, lane: f.spec.id, tests: undefined, ...policy }], name)
+    assert.deepEqual(proofInputs.map(({ project, projectDir, onboarded }) => onboarded ? { project, projectDir, onboarded } : {}), proofInputs.map(() => policy), name)
     assert.equal(handles[0], handle, name)
     if (retry) assert.equal(handles[1], undefined, name)
     assert.equal(disposed, 1, name)
-    assert.deepEqual(proofInputs.map((input) => input.timeoutMs), retry ? [expected[0], retry] : [expected[0]], name)
-    assert.equal(f.seen.suite.timeoutMs, expected[1], name)
+    assert.deepEqual(proofInputs.map((input) => input.timeoutMs), retry ? [proofTimeoutMs, retry] : [proofTimeoutMs], name)
+    assert.equal(f.seen.suite.timeoutMs, suiteTimeoutMs, name)
+    assert.deepEqual(f.seen.suite.args, [join(projectDir, 'suite.mjs')], name)
     const checks = f.rows.filter((r) => r.event === 'check' && (r.check === 'proof' || r.check === 'suite'))
-    assert.deepEqual(checks.map((r) => [r.check, r.timeoutMs, r.timeoutFallback]),
-      !onboarded || onboarded === 'standard' ? [['proof', undefined, undefined], ['suite', undefined, undefined]]
-        : [['proof', expected[0], fallback], ...(retry ? [['proof', retry, fallback]] : []), ['suite', expected[1], fallback]], name)
+    assert.deepEqual(checks.map((r) => [r.check, r.timeoutMs]),
+      !onboarded || onboarded === 'standard' ? [['proof', undefined], ['suite', undefined]]
+        : [['proof', proofTimeoutMs], ...(retry ? [['proof', retry]] : []), ['suite', suiteTimeoutMs]], name)
     if (!retry) continue
     assert.deepEqual(proofInputs[1], { ...proofInputs[0], timeoutMs: retry }, name)
     assert.deepEqual(checks.slice(0, 2).map(({ result, retryOfTimeoutMs }) => [result.status, result.reason, result.proofTimeoutMs, retryOfTimeoutMs]),
-      [['unmeasured', 'proof-timeout', expected[0], undefined], ['green', null, undefined, expected[0]]], name)
+      [['unmeasured', 'proof-timeout', proofTimeoutMs, undefined], ['green', null, undefined, proofTimeoutMs]], name)
 
     const ready = f.rows.findLast((row) => row.event === 'finish-ready')
     assert.equal(ready?.proofChecked, true, name)
-    const { onto } = f.rows.findLast((row) => row.event === 'stage-end' && row.stage === 'rebase').outcome
-    const calibrated = readFileSync(join(cwd, path), 'utf8')
     const root = scratchDir(), taskDir = join(root, 'dt-lane', 'lane', 'task')
     mkdirSync(taskDir, { recursive: true })
     writeFileSync(join(taskDir, 'lean.json'), JSON.stringify({ ...f.spec, taskDir }))
     const first = f.rows.indexOf(checks[0]), second = f.rows.indexOf(checks[1])
-    for (const mode of [...(retry === 240_000 ? ['unpaired', 'prior round', 'suite row', 'unrelated test', 'uncommitted original budget'] : []), 'paired']) {
+    for (const mode of [...(retry === 240_000 ? ['unpaired', 'prior round', 'suite row', 'unrelated test', 'different original budget'] : []), 'paired']) {
       const journal = structuredClone(f.rows)
       if (mode === 'unpaired') journal.splice(first, 1)
       if (mode === 'prior round') journal.splice(second - 1, 0, { event: 'stage-start', stage: 'suite-repair' })
       if (mode === 'suite row') journal[first].check = 'suite'
       if (mode === 'unrelated test') journal[first].result.rows[0].title = 'another test'
       writeFileSync(join(taskDir, 'journal.jsonl'), journal.map((row) => JSON.stringify(row)).join('\n') + '\n')
-      const measured = mode === 'uncommitted original budget' ? JSON.stringify({ ...JSON.parse(calibrated), proofTimeoutMs: expected[0] - 1 }) : calibrated
+      if (mode === 'different original budget') {
+        const changed = { ...project, proofTimeoutMs: proofTimeoutMs - 1 }
+        writeFileSync(join(taskDir, 'lean.json'), JSON.stringify({ ...f.spec, taskDir, project: changed, proofTimeoutMs: changed.proofTimeoutMs }))
+      } else writeFileSync(join(taskDir, 'lean.json'), JSON.stringify({ ...f.spec, taskDir }))
       let published = 0
       const decision = decideFinish({ lane: 'lane', root, choice: 'accept', deps: {
-        git: (_cwd, args) => args[0] !== 'show' ? redRun() : args[1] === `${ready.head}:${path}` ? { ...green(), stdout: measured }
-          : args[1] === `${onto}:${path}` ? { ...green(), stdout: calibrated } : redRun(),
+        git: () => assert.fail('accept must not read project policy from Git'),
         run: async () => ({ ...green(), stdout: `${ready.head}\n` }),
         openPullRequest: async () => { published++; return { status: 'green', reason: null, pr: PR } },
         log: () => {},
@@ -2012,7 +2001,7 @@ test('a published rebase replaces only the journal-leased PR head', { timeout: 1
   }
   await committedReadyReturn(true, { republish: 'hand-lane', capped: true, mock: t.mock })
   for (const unavailable of ['invalid', 'missing', 'outside']) await committedReadyReturn(true, { republish: 'hand-lane', unavailable })
-  await committedReadyReturn(true, { republish: 'hand-ci', refusals: ['mismatch', 'dirty', 'mergeable', 'closed', 'merged', 'unknown'], mock: t.mock })
+  await committedReadyReturn(true, { republish: 'hand-ci', refusals: ['mismatch', 'dirty', 'mergeable', 'closed', 'merged', 'unknown', 'hash-only'], mock: t.mock })
   // unknown: GitHub recomputes mergeability after admission; the detached run must not re-require CONFLICTING.
   for (const republish of ['clean', 'legacy', 'legacy-scanned', 'modern']) await committedReadyReturn(false, { republish })
   for (const republish of ['matched', 'stale', 'unknown']) await committedReadyReturn(true, { republish, capped: republish === 'matched', mock: t.mock })
@@ -2089,6 +2078,12 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
   if (!ci && !mechanical && unavailable !== 'missing') {
     writeFileSync(planPath, 'Return the committed build.\n')
     writeFileSync(join(taskDir, 'planner-1.json'), JSON.stringify(planner))
+  }
+  if (capped) {
+    const project = { suite: `${process.execPath} --test ${named.file}`, proof: [], maxActiveLanes: 1 }
+    const onboarded = projectHash(project)
+    Object.assign(spec, { project: { ...project, onboarded: { hash: onboarded } }, projectDir: join(root, 'projects/github.com/o/r'), onboarded, proofTimeoutMs: 120_000 })
+    spec.suite.timeoutMs = 1_800_000
   }
   writeFileSync(join(taskDir, 'lean.json'), JSON.stringify(spec))
   const journal = join(taskDir, 'journal.jsonl')
@@ -2360,13 +2355,15 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
         commands.length = 0
         mergeable = ['mergeable', 'unknown'].includes(refusal) ? refusal.toUpperCase() : 'CONFLICTING'
         if (refusal === 'dirty') writeFileSync(dirty, 'do not touch\n')
+        if (refusal === 'hash-only') writeFileSync(join(taskDir, 'lean.json'), JSON.stringify({ ...spec, onboarded: 'old-hash' }))
         const before = treeDigest(root)
         let stderr = ''
         const write = mock.method(process.stderr, 'write', (line) => { stderr += line; return true })
         try { assert.equal(await go(), 1, refusal) } finally { write.mock.restore() }
-        assert.match(stderr, refusal === 'dirty' ? /finish-head-moved: checkout is not clean/ : refusal === 'mismatch'
+        assert.match(stderr, refusal === 'hash-only' ? /not-onboarded: .*restart the lane from its brief/ : refusal === 'dirty' ? /finish-head-moved: checkout is not clean/ : refusal === 'mismatch'
           ? /finish-rebase-pr: .*head does not match/ : /finish-rebase-pr: PR is not open and conflicting/)
         assert.equal(spawned, 0)
+        if (refusal === 'hash-only') assert.deepEqual(commands, [])
         assert.ok(commands.every(([command, first, second]) => command === 'git'
           ? ['check-ref-format', 'rev-parse', 'status', 'ls-files'].includes(first) || first === 'remote' && second === 'get-url'
           : command === 'gh' && first === 'pr' && second === 'view'), JSON.stringify(commands))
@@ -2377,9 +2374,8 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
     }
     let admit
     if (capped) {
-      const commonDir = realpathSync(join(cwd, '.git')), projectFile = join(realpathSync(cwd), '.crew', 'project.json')
+      const commonDir = realpathSync(join(cwd, '.git'))
       launchDeps.alive = (pid) => pid === 4242 || pid === 123
-      launchDeps.readFileSync = (path, ...args) => path === projectFile ? '{"maxActiveLanes":1}' : readFileSync(path, ...args)
       if (!hand) writeFileSync(join(taskDir, '..', 'crew.json'), JSON.stringify({ members: { builder: { agent: 'pi' } } }))
       const peer = join(root, 'dt-peer', 'peer', 'task', 'journal.jsonl')
       mkdirSync(join(peer, '..'), { recursive: true })
@@ -3114,14 +3110,13 @@ async function uncommittedLaneAtBase(shape, move, suiteGate = 'lane') {
   writeFileSync(join(cwd, 'lib.mjs'), 'old\n'); writeFileSync(join(cwd, 'deleted.txt'), 'delete me\n')
   const started = join(taskDir, 'compile-started'), release = join(taskDir, 'compile-release'), tracePath = join(taskDir, 'proof.jsonl')
   const otherStarted = join(taskDir, 'other-started'), otherRelease = join(taskDir, 'other-release')
-  let overlapped = false, otherOverlapped = false
+  let overlapped = false, otherOverlapped = false, project
   if (skip) {
-    mkdirSync(join(cwd, '.crew'))
     const run = 'node proof-fixture.mjs run {file} {report}'
-    writeFileSync(join(cwd, '.crew/project.json'), JSON.stringify({ proof: [
+    project = { proof: [
       { match: 'lib.test.mjs', build: 'node proof-fixture.mjs build', run },
       { match: 'other.test.mjs', build: 'node proof-fixture.mjs other', run },
-    ] }))
+    ] }
     writeFileSync(join(cwd, 'lib.test.mjs'), 'lane\n')
     writeFileSync(join(cwd, 'proof-fixture.mjs'), `import { appendFileSync, existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
@@ -3185,7 +3180,7 @@ if (process.argv[2] === 'build') {
     assert.match(g('diff', '--name-status', 'HEAD'), /D\s+deleted.txt/)
     assert.doesNotMatch(g('ls-files'), /scratch.txt/)
   }
-  const result = await runLoop({ ...seats.spec, cwd, taskDir, suiteGate, ...(finish ? { finish: { ...seats.spec.finish, planPath: join(taskDir, 'plan.md') } } : {}) }, {
+  const result = await runLoop({ ...seats.spec, cwd, taskDir, suiteGate, ...(project ? { project } : {}), ...(finish ? { finish: { ...seats.spec.finish, planPath: join(taskDir, 'plan.md') } } : {}) }, {
     resolveAgents: seats.deps.resolveAgents,
     journal: seats.deps.journal,
     ...(suiteGate === 'ci' ? {

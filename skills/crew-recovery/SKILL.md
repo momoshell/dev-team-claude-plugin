@@ -126,14 +126,10 @@ budget, capped at 2^31−1 ms. No builder or lead turn follows. The verdict
 observation names the tests, the side that timed out and the retry's
 `proofTimeoutMs`.
 
-If no PR is recorded, raise `proofTimeoutMs` in the lane worktree's
-`.crew/project.json`, then run `crew finish <lane> --return <file>`. After
-rebasing, the finish pass uses the larger of the recorded and local limits
-only if the edit is staged or the loop will stage it. If the finish pass
-cannot verify the change, it uses the recorded limit. The raise ships in
-the lane's PR: `--accept` refuses with `onboarding-stale` if the measured
-commit does not cover the initial proof budget. A verified automatic retry
-does not require a further increase in the commit.
+If the environment is fixed and the saved budget is enough, return the lane.
+To raise the budget, set `proofTimeoutMs` in the external project record and
+restart from the brief. A finish pass keeps the original budget, and `--accept`
+checks the finish evidence against it, allowing the verified automatic retry.
 
 If the lane already has a recorded PR, `--return` refuses with
 `finish-published`. Fix the PR branch by hand while the PR is open. Run
@@ -148,16 +144,22 @@ malformed reports. No builder or lead turn follows either stop.
 
 For malformed rows, read `observation.rows[].base.reportHead` (the first 500
 characters) and `reportBytes` in the stop. The temporary report is gone. If
-needed, run the runner's command on the base by hand, then fix the runner or
-report path in `.crew/project.json`. For build failures, read the proof's
+needed, find the command in `task/lean.json` under `project.proof` and run
+it on the base by hand. For build failures, read the proof's
 `outputFile` in the journal. Check for stale or missing build artifacts, a
 toolchain fault, or a runner that builds more than the named test's target.
 Fix the environment or the runner.
 
-On an unpublished lane, then run `crew finish <lane> --return <file>`. Once
-the lane's PR is recorded, `--return` refuses with `finish-published`: fix
-the PR by hand while it is open, and close the lane out once it is merged or
-closed.
+On an unpublished lane, use `crew finish <lane> --return <file>` after fixing
+an environment problem that does not require a record change. To change the
+runner or report path, recalibrate the external record and restart. If the PR
+is already recorded, fix the open PR by hand, then close the lane out when it
+merges or closes.
+
+Update crew only between lanes. A spec with an onboarding hash but no project
+snapshot cannot run proof or use `--accept`, `--return` or `--rebase`. Restart
+the lane from its brief. `crew show`, `crew lanes`, `--abandon` and `crew closeout`
+still work.
 
 A `seat-unmeasured` stop means the seat failed to produce a usable turn after
 its existing single rerun. Inspect both sessions and their `seat-turn` rows
@@ -186,6 +188,9 @@ protected paths.
 - `unsupported-shape`, `invalid-input`, `invalid-project-config`,
   `unsupported-platform`: read the lane spec and check observation. Correct the
   brief, project setup or host before retrying. A bad start spec needs a restart.
+- `not-onboarded`, `onboarding-stale`: the lane's project snapshot is missing,
+  invalid or inconsistent with its spec. Restart the lane from its brief.
+  `crew show`, `crew lanes`, `--abandon` and `crew closeout` still work.
 - `authentication_failed`, `envelope-refused`, `lead-unavailable`, `lead-refused`:
   read the seat roster, sessions and journal `seat-turn` and `envelope` rows.
   Fix provider access, an invalid return or a missing lead as indicated. Do not
@@ -333,9 +338,9 @@ When that run is ready, decide once:
   stopped lane, once per stop. If the lane has a recorded PR, fix the branch by
   hand or close the PR before discarding the lane.
 
-Both `--return` and `--rebase` use the owning project's `maxActiveLanes` if set,
-without counting the target lane. Return checks the lane state first. Recording
-Chain needs no admission. A return refused with `max-active-lanes` writes
+Both `--return` and `--rebase` use `maxActiveLanes` from the lane's start snapshot,
+if set, without counting the target lane. Return checks the lane state first.
+Recording Chain needs no admission. A return refused with `max-active-lanes` writes
 nothing: no dead-run record or decision claim. Retry when a lane reaches `ci`,
 stops or finishes and a slot frees. On `lane-admission-busy`, retry after the other
 admission finishes.

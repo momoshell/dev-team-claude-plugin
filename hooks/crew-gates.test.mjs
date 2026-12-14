@@ -1,9 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { chmodSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, readFileSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
-import { ROOT, scratchDir } from '../test/helpers.mjs'
+import { git, ROOT, scratchDir } from '../test/helpers.mjs'
 import { projectHash } from '../crew/onboard.mjs'
 
 function fixture() {
@@ -30,18 +30,30 @@ function denied(output) {
 
 test('SessionStart notes an unonboarded checkout and stays silent for seats, onboarded checkouts and non-git folders', () => {
   assert.ok(JSON.parse(readFileSync(join(ROOT, 'hooks/hooks.json'), 'utf8')).hooks.SessionStart?.[0]?.hooks[0]?.command)
-  const { checkout, outside, env } = fixture()
+  const { home, checkout, outside, env } = fixture()
+  git(checkout, 'init', '-q'); git(checkout, 'remote', 'add', 'origin', 'https://github.com/O/R.git')
   let output = run('SessionStart', { cwd: checkout }, env)
-  assert.match(output, /not-onboarded/); assert.match(output, /\/onboard/)
+  assert.match(output, /not-onboarded/); assert.match(output, /crew onboard/)
   assert.equal(run('SessionStart', { cwd: checkout }, { ...env, CREW_ROLE: 'builder' }), '')
-  mkdirSync(join(checkout, '.crew'))
+  const projectDir = join(home, '.crew/projects/github.com/o/r')
+  mkdirSync(projectDir, { recursive: true })
   const project = { suite: 'npm test', proof: [] }
-  writeFileSync(join(checkout, '.crew/project.json'), JSON.stringify({ ...project, onboarded: { hash: 'wrong' } }))
+  writeFileSync(join(projectDir, 'project.json'), JSON.stringify({ ...project, onboarded: { hash: 'wrong' } }))
   output = run('SessionStart', { cwd: checkout }, env)
-  assert.match(output, /onboarding-stale/); assert.match(output, /\/onboard/)
-  writeFileSync(join(checkout, '.crew/project.json'), JSON.stringify({ ...project, onboarded: { hash: projectHash(project) } }))
+  assert.match(output, /onboarding-stale/); assert.match(output, /crew onboard/)
+  writeFileSync(join(projectDir, 'project.json'), JSON.stringify({ ...project, onboarded: { hash: projectHash(project) } }))
   assert.equal(run('SessionStart', { cwd: checkout }, env), '')
   assert.equal(run('SessionStart', { cwd: outside }, env), '')
+  for (const path of [join(projectDir, 'project.json'), join(home, '.crew/projects')]) {
+    renameSync(path, `${path}.real`)
+    symlinkSync(`${path}.real`, path)
+    output = run('SessionStart', { cwd: checkout }, env)
+    assert.ok(output.includes(path))
+    assert.match(output, /onboarding-stale.*no symbolic links/)
+    assert.doesNotMatch(output, /run crew onboard/)
+    unlinkSync(path)
+    renameSync(`${path}.real`, path)
+  }
 })
 
 test('PreToolUse denies crew start and finish that resolve to a crew without the onboarding and provenance checks', () => {
@@ -50,7 +62,7 @@ test('PreToolUse denies crew start and finish that resolve to a crew without the
   const stale = join(home, '.claude/plugins/cache/dev-team/0.1.0')
   mkdirSync(join(stale, 'bin'), { recursive: true }); mkdirSync(join(stale, 'crew'))
   writeFileSync(join(stale, 'bin/crew.mjs'), '')
-  for (const verb of ['start', 'finish']) writeFileSync(join(stale, `crew/${verb}.mjs`), '// old')
+  for (const verb of ['start', 'finish']) writeFileSync(join(stale, `crew/${verb}.mjs`), '// requireOnboarded askProvenance: old repository gates')
   const path = join(home, 'path'); mkdirSync(path); symlinkSync(join(stale, 'bin/crew.mjs'), join(path, 'crew'))
   // PATH lookup requires an executable launcher.
   const shellEnv = { ...env, PATH: `${path}:${env.PATH}` }

@@ -60,10 +60,13 @@ const scan = (documents, sources) => {
           (file === 'skills/qa-test-writing/references/node-test.md' && ['math.mjs', 'math.test.mjs'].includes(path)) ||
           (file === 'skills/qa-test-writing/references/vitest.md' && ['math.ts', 'math.test.ts'].includes(path)) ||
           (file === 'docs/conventions.md' && path === 'spec-lint.mjs')) continue
-      // These are Git refs, runtime artifacts, example-project paths or import specifiers, not repo paths.
+      // The lane spec and onboarding output live outside the tree; migration inputs may not exist here.
+      if (!citation[2] && (path === 'task/lean.json' ||
+          (['.crew/project.json', '.crew/agents.json'].includes(path) && ['crew/README.md', 'skills/crew-onboard/SKILL.md'].includes(file)) ||
+          (path === 'project.json' && file === 'skills/crew-onboard/SKILL.md'))) continue
+      // These are Git refs, example-project paths or import specifiers, not repo paths.
       if ((path === 'origin/HEAD' && file === 'skills/crew-onboard/SKILL.md') ||
           (path === 'origin/main' && ['skills/devops/SKILL.md', 'commands/review.md'].includes(file)) ||
-          (path === 'task/lean.json' && file === 'skills/crew-recovery/SKILL.md') ||
           (path === 'src/' && ['skills/test-economy/SKILL.md', 'crew/agents/planner.md'].includes(file)) ||
           (path === 'src/lib.rs' && file === 'skills/qa-test-writing/references/cargo-test.md') ||
           (path === 'node_modules/' && file === 'skills/qa-test-writing/references/dev-team-evidence.md') ||

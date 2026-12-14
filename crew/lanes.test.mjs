@@ -292,6 +292,7 @@ test('a finish return preserves a concurrent stop in either order without revivi
       ['done', [leadStop, { event: 'pr', pr: { url: PR } }], 'done', null],
     ]) {
       w.lane(name, rows)
+      put(join(w.root, `dt-${name}`, name, 'task', 'lean.json'), JSON.stringify({ id: name, onboarded: 'old-hash' }))
       const row = JSON.parse(w.run(['--json']).out).find((r) => r.lane === name)
       assert.equal(row.status, status, name)
       assert.equal(row.reason, reason, name)

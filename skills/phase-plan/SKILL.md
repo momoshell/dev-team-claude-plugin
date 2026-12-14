@@ -16,9 +16,9 @@ description: Use when planning a phase, milestone or epic into lanes.
 4. **Split only at a real boundary.** Split along sub-behaviours a user can see,
    where a decision gates part of the work, or where a blocker from another
    feature lands partway through the work. Read `verificationBoundary` in the
-   checkout's `.crew/project.json`. If verifying part of a feature needs
-   infrastructure its gate check does not use (such as a multi-service stack,
-   real failover, a second environment or real spend), use that setting:
+   external project record at `~/.crew/projects/github.com/<owner>/<repo>/project.json`.
+   Use that setting when verification needs infrastructure outside the gate,
+   such as a multi-service stack, real failover, a second environment or spend:
    - Unset or `policy: "ask"`: file that part as a separate end-to-end feature
      with its own gate line.
    - `policy: "drill"`: plan offline proof and assign the unproved live steps
@@ -31,7 +31,7 @@ description: Use when planning a phase, milestone or epic into lanes.
    and fault scenarios, check whether to split along that boundary.
 
    Keep the production change the source design asks for in the lane. Read
-   `baseGaps` separately in the checkout's `.crew/project.json`. Unset means
+   `baseGaps` separately in the same external record. Unset means
    `policy: "build"`: put missing production mechanisms the gate needs in the
    lane, including missing time-bound paths, and record the decisions in the
    plan. Name how each new time-bound path lets the gate exercise the bound.

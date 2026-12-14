@@ -21,9 +21,9 @@ import { selfStartedAt, writeRunPid } from './run-pid.mjs'
 import { checkpointGitEnv } from './checkpoint.mjs'
 import { holdIdleSleep } from './host-sleep.mjs'
 import { askProvenance, readOperatorMessages } from './brief-provenance.mjs'
-import { OnboardRefusal, readMaxActiveLanes, requireOnboarded, SUITE_TIMEOUT_DEFAULT_MS, WORKTREE_SETUP_TIMEOUT_MS } from './onboard.mjs'
-import { admitLane, gitCommonDir, gitWorktrees, MAX_ACTIVE_LANES } from './active-lanes.mjs'
-import { projectBlob, PROJECT_PATH, splitCommand } from './proof.mjs'
+import { OnboardRefusal, projectSettings, readRegular, requireOnboarded, resolveProjectDir, SUITE_TIMEOUT_DEFAULT_MS, WORKTREE_SETUP_TIMEOUT_MS } from './onboard.mjs'
+import { admitLane, gitCommonDir, MAX_ACTIVE_LANES } from './active-lanes.mjs'
+import { splitCommand } from './proof.mjs'
 
 const HOME = dirname(dirname(fileURLToPath(import.meta.url)))
 const LEAN = join(HOME, 'crew', 'lean.mjs')
@@ -84,8 +84,8 @@ function git(d, checkout, args) {
 }
 
 // A project command as a spec command: whitespace-split, no shell.
-function suiteSpec(suite, timeoutMs = SUITE_TIMEOUT_DEFAULT_MS) {
-  const [command, ...args] = splitCommand(suite)
+function suiteSpec(suite, timeoutMs = SUITE_TIMEOUT_DEFAULT_MS, projectDir) {
+  const [command, ...args] = splitCommand(suite, projectDir)
   return { command, args, timeoutMs }
 }
 
@@ -110,14 +110,18 @@ export async function startLane({ briefPath, checkout, allowRedBase = false, dep
   try { resolved = d.resolveAgents(tier) } catch (cause) { throw new StartRefusal(`cannot resolve the agent definitions: ${cause.message}`, { cause }) }
   checkout ??= git(d, process.cwd(), ['rev-parse', '--show-toplevel'])
   if (!checkout) throw Object.assign(new StartRefusal('not inside a git checkout; pass --checkout <dir>'), { exitCode: 2 })
-  let project
-  try { project = requireOnboarded(checkout, d.readFileSync) } catch (error) {
+  let project, projectDir
+  const readPolicy = deps.readFileSync ?? readRegular
+  try {
+    projectDir = resolveProjectDir(checkout, d.crewRoot, d.spawnSync)
+    project = requireOnboarded(projectDir, readPolicy)
+  } catch (error) {
     if (error instanceof OnboardRefusal) throw new StartRefusal(error.message, { cause: error })
     throw error
   }
   let roster
   try {
-    roster = loadRoster({ personal: join(d.crewRoot, 'agents.json'), project: join(checkout, '.crew', 'agents.json'), readFileSync: d.readFileSync })
+    roster = loadRoster({ personal: join(d.crewRoot, 'agents.json'), project: join(projectDir, 'agents.json'), readPersonal: d.readFileSync, readProject: readPolicy })
     if (roster.files.length) for (const t of TIERS) {
       let result
       try { result = d.resolveAgents(t, undefined, roster.overrides) } catch (cause) {
@@ -139,19 +143,13 @@ export async function startLane({ briefPath, checkout, allowRedBase = false, dep
   const crewDir = join(d.crewRoot, `dt-${lane}`, lane)
   if (d.existsSync(crewDir)) throw new StartRefusal(`crew lane directory ${crewDir} already exists; pick another lane name or use crew closeout ${lane} or crew closeout ${lane} --discard`)
   if (d.existsSync(worktree)) throw new StartRefusal(`worktree ${worktree} already exists; pick another lane name or use crew closeout ${lane} or crew closeout ${lane} --discard`)
-  let commonDir, projectCheckout, limit
-  try {
-    commonDir = gitCommonDir(d, checkout)
-    const owner = commonDir === join(checkout, '.git') ? checkout : gitWorktrees(d, commonDir)[0]
-    // A bare or separate Git directory has no primary checkout in the registrations.
-    if (owner === commonDir) projectCheckout = checkout
-    limit = owner === checkout || projectCheckout ? project.maxActiveLanes : readMaxActiveLanes(owner, deps.readFileSync)
-  } catch (cause) { throw new StartRefusal(cause.message, { cause }) }
+  let commonDir
+  try { commonDir = gitCommonDir(d, checkout) } catch (cause) { throw new StartRefusal(cause.message, { cause }) }
   const taskDir = join(crewDir, 'task'), journal = join(taskDir, 'journal.jsonl')
-  const writeLocator = (base, target = journal) => d.appendFileSync(target, `${JSON.stringify({ event: 'start-locator', lane, at: d.now(), worktree, commonDir, base, pid: process.pid, startedAt: selfStartedAt(), ...(projectCheckout ? { projectCheckout } : {}) })}\n`, { flag: 'wx' })
+  const writeLocator = (base, target = journal) => d.appendFileSync(target, `${JSON.stringify({ event: 'start-locator', lane, at: d.now(), worktree, commonDir, base, pid: process.pid, startedAt: selfStartedAt() })}\n`, { flag: 'wx' })
   const cleanups = []
   try {
-    const release = await admitLane({ crewRoot: d.crewRoot, commonDir, limit }, d, (reason, message) => {
+    const release = await admitLane({ crewRoot: d.crewRoot, commonDir, limit: project.maxActiveLanes }, d, (reason, message) => {
       const name = reason === MAX_ACTIVE_LANES ? reason : `lane-admission-${reason}`
       return Object.assign(new StartRefusal(`${name}: ${message}`), { reason: name })
     })
@@ -181,7 +179,7 @@ export async function startLane({ briefPath, checkout, allowRedBase = false, dep
         }
       }
     } finally { release?.() }
-    return await launchLane({ d, lane, briefPath, text, fields, paths, issues, checkout, worktree, crewDir, project, roster, resolved, tier, allowRedBase, logLine, base, taskDir, journal,
+    return await launchLane({ d, lane, briefPath, text, fields, paths, issues, checkout, worktree, crewDir, project, projectDir, roster, resolved, tier, allowRedBase, logLine, base, taskDir, journal,
       recordLocator: release ? () => { cleanups.length = 0 } : () => {
         d.mkdirSync(taskDir, { recursive: true })
         writeLocator(base)
@@ -193,7 +191,7 @@ export async function startLane({ briefPath, checkout, allowRedBase = false, dep
   }
 }
 
-function readLaneBase({ d, checkout, base, paths, briefPath, project }) {
+function readLaneBase({ d, checkout, base, paths, briefPath }) {
   const fetch = d.spawnSync('git', ['-C', checkout, 'fetch', '--refmap=', 'origin', `+refs/heads/${base}:refs/remotes/origin/${base}`], { env: checkpointGitEnv() })
   if (fetch.status !== 0) throw new StartRefusal(`cannot fetch ${base} from origin: ${fetch.error?.message || String(fetch.stderr ?? '').trim() || (fetch.signal ? 'git interrupted' : `git exited with status ${fetch.status}`)}${fetch.signal ? ` (signal ${fetch.signal})` : ''}; the lane was not started and the local branch was not used`)
   const baseCommit = git(d, checkout, ['rev-parse', '--verify', `refs/remotes/origin/${base}^{commit}`])
@@ -209,18 +207,6 @@ function readLaneBase({ d, checkout, base, paths, briefPath, project }) {
     })
   })
   if (missing.length) throw new StartRefusal(`brief ${briefPath} could not verify ## Context paths on origin/${base} (ADR-056 Amendment 1); they may be missing, symlinks, submodules, or the git check may have failed:\n- ${missing.join('\n- ')}`)
-  const entry = git(d, checkout, ['ls-tree', baseCommit, '--', PROJECT_PATH])
-  const config = projectBlob(entry, 'trimmed-tree') ? git(d, checkout, ['show', `${baseCommit}:${PROJECT_PATH}`]) : null
-  try {
-    const baseProject = requireOnboarded(checkout, () => {
-      if (config === null) throw Object.assign(new Error('missing'), { code: 'ENOENT' })
-      return config
-    })
-    if (baseProject.hash !== project.hash) throw new OnboardRefusal('onboarding-stale')
-  } catch (error) {
-    if (error instanceof OnboardRefusal) throw new StartRefusal(`lane base origin/${base}: ${error.message}; commit the approved .crew/project.json to ${base} and push it so the commit reaches origin/${base} before starting`, { cause: error })
-    throw error
-  }
   return baseCommit
 }
 
@@ -288,9 +274,10 @@ function readIssueContext(d, checkout, fields, issues) {
   return { ask, title, references }
 }
 
-async function launchLane({ d, lane, briefPath, text, fields, paths, issues, checkout, worktree, crewDir, project, roster, resolved, tier, allowRedBase, logLine, base, taskDir, journal, recordLocator }) {
-  const baseCommit = readLaneBase({ d, checkout, base, paths, briefPath, project })
-  const settings = readLaneSettings(d, project)
+async function launchLane({ d, lane, briefPath, text, fields, paths, issues, checkout, worktree, crewDir, project, projectDir, roster, resolved, tier, allowRedBase, logLine, base, taskDir, journal, recordLocator }) {
+  const baseCommit = readLaneBase({ d, checkout, base, paths, briefPath })
+  const effective = projectSettings(project)
+  const settings = readLaneSettings(d, effective)
   const baseCi = settings.suiteGate === 'ci' ? await readBaseCi(checkout, base, baseCommit, d.spawnSync.bind(d)) : null
   if (baseCi?.state === 'red' && !allowRedBase) {
     throw new StartRefusal(baseCi.runs.filter(failedBaseRun).map(({ link }) => `base-red: ${baseCommit} ${link}`).join('\n'))
@@ -310,7 +297,7 @@ async function launchLane({ d, lane, briefPath, text, fields, paths, issues, che
   let setup
   if (project.worktreeSetup !== undefined) {
     try {
-      setup = await d.runSuite({ cwd: worktree, lane, ...suiteSpec(project.worktreeSetup, WORKTREE_SETUP_TIMEOUT_MS) })
+      setup = await d.runSuite({ cwd: worktree, lane, ...suiteSpec(project.worktreeSetup, WORKTREE_SETUP_TIMEOUT_MS, projectDir) })
       if (!setup || !['green', 'red', 'unmeasured'].includes(setup.status) || (setup.status !== 'green' && (typeof setup.reason !== 'string' || !setup.reason))) throw new Error('malformed result')
     } catch { setup = { status: 'unmeasured', reason: 'runner-threw' } }
     const reason = setup.status === 'green' ? null : setup.reason
@@ -350,7 +337,7 @@ async function launchLane({ d, lane, briefPath, text, fields, paths, issues, che
   const members = Object.fromEntries(Object.entries(resolved.seats)
     .filter(([, cell]) => cell)
     .map(([role, cell]) => [role, { agent: cell.agent, model: `${cell.provider}/${cell.id}`, transport: 'lean-acp' }]))
-  const spec = buildSpec({ lane, worktree, taskDir, tier, fields, run, base, project, roster, ...settings })
+  const spec = buildSpec({ lane, worktree, taskDir, tier, fields, run, base, project, projectDir, effective, roster, ...settings })
   try {
     d.writeFileSync(join(crewDir, 'crew.json'), `${JSON.stringify({ members }, null, 2)}\n`)
     try { d.writeFileSync(specPath, `${JSON.stringify(spec, null, 2)}\n`, { flag: 'wx' }) }
@@ -403,23 +390,13 @@ async function launchLane({ d, lane, briefPath, text, fields, paths, issues, che
   return { lane, fields, worktree, brief, log, pid, specPath }
 }
 
-function buildSpec({ lane, worktree, taskDir, tier, fields, run, base, project, roster, suiteGate, suiteLock }) {
+function buildSpec({ lane, worktree, taskDir, tier, fields, run, base, project, projectDir, effective, roster, suiteGate, suiteLock }) {
+  const { suiteTimeoutMs, worktreeSetup, maxActiveLanes, suiteGate: projectGate, suiteLock: projectLock, ...settings } = effective
   return {
     id: lane, cwd: worktree, taskDir, tier, shape: fields.shape, brief: run,
     source: fields.source, branch: lane, base, closes: fields.closes === null ? [] : [fields.closes],
-    suite: suiteSpec(project.suite, project.suiteTimeoutMs), proofTimeoutMs: project.proofTimeoutMs, onboarded: project.hash,
-    suiteGate, ciTimeoutMs: project.ciTimeoutMs,
-    ...(suiteLock === undefined ? {} : { suiteLock }),
-    ...(project.suiteSlots === undefined ? {} : { suiteSlots: project.suiteSlots }),
-    ...(project.reviewPartLines === undefined ? {} : { reviewPartLines: project.reviewPartLines }),
-    ...(project.builderChecks === undefined ? {} : { builderChecks: project.builderChecks }),
-    ...(project.verificationBoundary === undefined ? {} : { verificationBoundary: project.verificationBoundary }),
-    ...(project.baseGaps === undefined ? {} : { baseGaps: project.baseGaps }),
-    ...(project.fastChecks === undefined ? {} : { fastChecks: project.fastChecks }),
-    ...(project.fastChecksTimeoutMs === undefined ? {} : { fastChecksTimeoutMs: project.fastChecksTimeoutMs }),
-    ...(project.environmentSignatures === undefined ? {} : { environmentSignatures: project.environmentSignatures }),
-    ...(project.protectedPaths === undefined ? {} : { protectedPaths: project.protectedPaths }),
-    ...(project.laneOverlapStop === undefined ? {} : { laneOverlapStop: project.laneOverlapStop }),
+    project, projectDir, onboarded: project.onboarded.hash,
+    suite: suiteSpec(project.suite, suiteTimeoutMs, projectDir), ...settings, suiteGate, suiteLock,
     ...(fields.generated === undefined ? {} : { generated: { paths: fields.generated, ...suiteSpec(fields.regenerate) } }),
     roster,
   }

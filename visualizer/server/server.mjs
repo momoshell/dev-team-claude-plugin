@@ -586,7 +586,7 @@ function requestHandler(config, { lean, journal, stream, writeMode, loaded_commi
         const allow = route ? 'POST' : 'GET'
         if (method !== allow) return json(res, 405, { schema, error: 'method not allowed' }, { allow })
         if (route) return await dispatchWrite(req, res, route)
-        return readRoutes[url.pathname](req, res, url.searchParams)
+        if (Object.hasOwn(readRoutes, url.pathname)) return readRoutes[url.pathname](req, res, url.searchParams)
       }
       if (url.pathname.startsWith('/api/')) return method === 'GET' ? json(res, 404, { schema, error: 'not found' }) : json(res, 405, { schema, error: 'not found' }, { allow: 'GET' })
       if (method !== 'GET' && method !== 'HEAD') return res.writeHead(405, { allow: 'GET, HEAD' }).end()

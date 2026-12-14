@@ -17,7 +17,8 @@ description: >-
   `crew closeout <lane> --discard` after the starter exits. It verifies the
   start locator against Git's registration. If there is no locator, closeout
   refuses and prints manual cleanup commands. Identify the owning checkout
-  and worktree before using them.
+  and worktree before using them. Inspect any other unlisted lane worktree
+  before removing it.
 - For a merged lane use `crew closeout <lane>`. By hand, use
   `git worktree remove <path>` first; add `--force` only after saving any
   changes. An eligible dirty discard saves and prints a checkpoint before

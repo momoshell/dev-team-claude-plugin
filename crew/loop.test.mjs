@@ -1023,14 +1023,15 @@ test('a passing reserve re-review attributes a blocked retry to the failing step
   const red = { ...redRun(), stdout: 'not ok 1 - failing test' }
   const point = { ...finding, id: 'open-point', severity: 'should-fix' }
   const proofRow = { file: 'lib.test.mjs', title: 'works', base: { state: 'green' }, build: { state: 'green' }, reason: 'proof-not-red-on-base' }
-  for (const mode of ['suite-repair', 'fast-check', 'proof-unproven']) {
+  for (const mode of ['suite-repair', 'fast-check', 'proof-unproven', 'proof-no-tests', 'worktree-symlink']) {
     const suite = mode === 'suite-repair', fast = mode === 'fast-check'
-    let reviews = 0
+    let reviews = 0, builds = 0
     const f = sequenced([green(), green(), suite ? red : green()], {
       review: 2, bounds: { builder: 10, reviewer: 2 },
       ...(fast ? { spec: { fastChecks: ['verify quick'] } } : {}),
       edit: (v) => {
         if (v.role === 'reviewer' && ++reviews === 3 && !suite) v.details.findings = [point]
+        if (v.role === 'builder' && ++builds === 4 && mode === 'proof-no-tests') v.details.tests = []
       },
       proof: () => mode === 'proof-unproven' && count(f, 'builder') === 4
         ? { status: 'red', reason: mode, rows: [{ ...proofRow, proven: false }] }
@@ -1040,6 +1041,11 @@ test('a passing reserve re-review attributes a blocked retry to the failing step
       const run = f.deps.run
       f.deps.run = (input) => input.command !== 'verify' ? run(input)
         : input.cwd === f.spec.cwd && count(f, 'builder') === 4 ? red : green()
+    }
+    if (mode === 'worktree-symlink') {
+      const run = f.deps.run
+      f.deps.run = (input) => input.args.includes('status') && builds === 4 ? { ...green(), stdout: '?? link\0' } : run(input)
+      f.deps.lstat = async (path) => ({ isSymbolicLink: () => path === join(f.spec.cwd, 'link') })
     }
     assert.deepEqual(await f.go(), stopped('round-bound'), mode)
     assert.equal(count(f, 'reviewer'), 3, mode)
@@ -1052,7 +1058,8 @@ test('a passing reserve re-review attributes a blocked retry to the failing step
     assert.deepEqual(observation.findings, suite ? [] : [point], mode)
     assert.equal(observation.feedback[0].id, mode)
     if (mode === 'proof-unproven') assert.deepEqual(observation.feedback[0].tests, [proofRow])
-    else assert.deepEqual(observation.feedback[0].failingTests, ['failing test'])
+    if (suite || fast) assert.deepEqual(observation.feedback[0].failingTests, ['failing test'])
+    if (mode === 'worktree-symlink') assert.deepEqual(observation.feedback[0].paths, ['link'])
     if (fast) assert.equal(f.rows.find(({ check }) => check === 'base-fast-check')?.result.status, 'green')
     assert.equal(observation.role, suite ? 'reviewer' : 'builder', mode)
     assert.equal(observation.cause, suite ? undefined : 'open-findings-fix', mode)
@@ -1779,13 +1786,19 @@ test('a finish consult distinguishes imported tech-lead findings from reviewer f
   const shouldFix = { id: 'T1', severity: 'should-fix', location: 'lib.mjs:1', summary: 'Tech-lead fix' }
   const consider = { ...shouldFix, id: 'T2', severity: 'consider', summary: 'Tech-lead note' }
   const closed = { ...shouldFix, id: 'T3', summary: 'Closed tech-lead fix' }
-  const pass = { verdict: 'pass', findings: [shouldFix, consider, closed] }
+  const reviewerFix = { ...shouldFix, summary: 'Reviewer fix' }
+  const reviewerClosed = { ...closed, summary: 'Closed reviewer fix' }
+  const passFix = { ...shouldFix, id: 'T4', summary: 'Tech-lead pass fix' }
+  const techMust = { ...finding, summary: 'Tech-lead blocker' }
   for (const [role, priorTree, secondTurns] of [
     ['reviewer'], ['tech-lead'], ['mixed'],
-    ['missing', null, 1], ['stale', 'd'.repeat(40), 1], ['matching', checkedTree, 0],
+    ['missing', null, 1], ['stale', 'd'.repeat(40), 1], ['matching', checkedTree, 0], ['blocking', null, 1],
     ['unseated', null, 0], ['failed', null, 1], ['changes-needed', null, 2],
   ]) {
     const consult = secondTurns === undefined
+    const matching = role === 'matching', blocking = role === 'blocking'
+    const reviewerHistory = matching || blocking
+    const pass = { verdict: 'pass', findings: [passFix, consider] }
     const root = scratchDir(), task = join(root, 'dt-lane', 'lane', 'task')
     mkdirSync(task, { recursive: true })
     const planner = { role: 'planner', id: 'lane.planner.1', status: 'done', summary: 'planned', details: { subject: 'fix(crew): planned lane', plan_path: '/virtual/task/plan.md', tests: [{ file: 'lib.test.mjs', title: 'works' }], files_in_scope: ['lib.mjs'] } }
@@ -1798,19 +1811,34 @@ test('a finish consult distinguishes imported tech-lead findings from reviewer f
         { event: 'verdict', status: 'reviewed', role: role === 'mixed' ? 'tech-lead' : role, verdict: 'changes-needed', findings: [{ ...finding, id: 'T1' }] },
         { event: 'verdict', status: 'stopped', stage: 'build', reason: 'round-bound' },
       ] : [
+        ...(reviewerHistory ? [{ event: 'verdict', status: 'reviewed', verdict: 'changes-needed', findings: [finding, reviewerFix, reviewerClosed] }] : []),
+        ...(priorTree != null ? [
+          { event: 'stage-start', stage: 'checked-tree' },
+          { event: 'check', check: 'checked-tree', result: { ...green(), stdout: `${'f'.repeat(40)}\n` } },
+          { event: 'stage-start', stage: 'second-review' },
+          { event: 'verdict', status: 'reviewed', role: 'tech-lead', verdict: 'changes-needed', findings: [techMust, shouldFix, closed] },
+        ] : []),
         { event: 'stage-start', stage: 'checked-tree' },
         { event: 'check', check: 'checked-tree', stage: 'checked-tree', result: { ...green(), stdout: `${priorTree ?? checkedTree}\n` } },
-        { event: 'stage-start', stage: 'second-review' },
+        ...(reviewerHistory ? [{ event: 'stage-end', stage: 'review', outcome: { envelope: { status: 'done', details: {
+          verdict: 'pass', findings: [], closed: [finding, reviewerClosed].map(({ id }) => ({ id, evidence: 'fixed' })),
+        } } } }] : []),
         { event: 'verdict', status: 'reviewed', verdict: 'pass', findings: [] },
+        { event: 'stage-start', stage: 'second-review' },
         ...(priorTree === null ? [] : [
-          { event: 'stage-end', stage: 'second-review', outcome: { envelope: { status: 'done', details: { ...pass, closed: [{ id: closed.id, evidence: 'fixed' }] } } } },
+          { event: 'stage-end', stage: 'second-review', outcome: { envelope: { status: 'done', details: {
+            ...pass, closed: [techMust, closed].map(({ id }) => ({ id, evidence: 'fixed' })),
+          } } } },
           { event: 'verdict', status: 'reviewed', role: 'tech-lead', ...pass },
         ]),
-        ...(role === 'matching' ? [{ event: 'review-reused', role: 'tech-lead', verdict: 'pass', tree: checkedTree }] : []),
-        { event: 'verdict', status: 'stopped', stage: 'second-review', reason: 'seat-unmeasured', observation: { role: 'tech-lead' } },
+        ...(matching ? [{ event: 'review-reused', role: 'tech-lead', verdict: 'pass', tree: checkedTree }] : []),
+        ...(blocking ? [
+          { event: 'verdict', status: 'reviewed', role: 'tech-lead', verdict: 'changes-needed', findings: [techMust, shouldFix] },
+          { event: 'verdict', status: 'stopped', stage: 'build', reason: 'round-bound' },
+        ] : [{ event: 'verdict', status: 'stopped', stage: 'second-review', reason: 'seat-unmeasured', observation: { role: 'tech-lead' } }]),
       ]),
     ]
-    writeFileSync(join(task, 'lean.json'), JSON.stringify({ ...fakes().spec, cwd: root, taskDir: task, tier: consult ? 'judge' : 'build' }))
+    writeFileSync(join(task, 'lean.json'), JSON.stringify({ ...fakes().spec, cwd: root, taskDir: task, tier: consult || blocking ? 'judge' : 'build' }))
     writeFileSync(join(task, 'planner-1.json'), JSON.stringify(planner))
     writeFileSync(join(task, 'journal.jsonl'), `${rows.map((row) => JSON.stringify(row)).join('\n')}\n`)
     finishLane({ lane: 'lane', root, deps: { platform: 'linux', log: () => {}, spawnDetached: () => 4242 } })
@@ -1822,6 +1850,8 @@ test('a finish consult distinguishes imported tech-lead findings from reviewer f
         if (v.role === 'reviewer' && v.details.verdict === 'changes-needed') {
           v.details.findings = [{ ...finding, id: 'T1' }]
           v.details.closed = role === 'mixed' ? [{ id: 'R2', evidence: 'fixed' }] : []
+        } else if ((reviewerHistory && v.role === 'reviewer') || (blocking && v.role === 'tech-lead')) {
+          v.details.closed = v.details.closed.filter(({ id }) => id !== shouldFix.id)
         }
         return v
       },
@@ -1857,14 +1887,17 @@ test('a finish consult distinguishes imported tech-lead findings from reviewer f
     assert.equal(f.rows[ready].reviewRounds, 1, role)
     const secondRows = f.rows.slice(0, ready).filter((r) => r.role === 'tech-lead')
     assert.equal(secondRows.filter((r) => r.event === 'verdict' && r.status === 'reviewed' && r.verdict === 'pass').length, secondTurns > 0 ? 1 : 0, role)
-    if (role === 'matching') {
-      assert.ok(secondRows.some((r) => r.event === 'review-reused' && r.tree === checkedTree))
-      assert.deepEqual(builderTurns(f).slice(1).map((turn) => turn.feedback), [[{ ...shouldFix, role: 'tech-lead' }]])
-      assert.match(f.rows[ready].body, /## Open points\n- should-fix: Tech-lead fix \(lib.mjs:1\)\n- consider: Tech-lead note \(lib.mjs:1\)/)
+    if (matching) assert.ok(secondRows.some((r) => r.event === 'review-reused' && r.tree === checkedTree))
+    if (reviewerHistory) {
+      const expected = matching ? [reviewerFix, shouldFix, passFix] : [shouldFix, reviewerFix]
+      if (blocking) assert.deepEqual(builderTurns(f)[0].feedback.filter(({ severity }) => severity), [techMust, shouldFix])
+      assert.deepEqual(builderTurns(f).slice(1).map((turn) => turn.feedback), [expected.map((point) => ({ ...point, role: point === reviewerFix ? 'reviewer' : 'tech-lead' }))], role)
+      const open = f.rows[ready].body.split('## Open points\n')[1]?.split('\n\n')[0]
+      assert.equal(open, [...expected, ...(matching ? [consider] : [])].map((point) => `- ${point.severity}: ${point.summary} (${point.location})`).join('\n'), role)
       assert.deepEqual(publishedOpenFindings([...rows, ...f.rows, { event: 'pr', stage: 'publish', pr: PR },
-        { event: 'finish-decision', choice: 'accept' }], tier), [shouldFix])
+        { event: 'finish-decision', choice: 'accept' }], tier), expected, role)
     }
-    if (role === 'stale') assert.doesNotMatch(f.rows[ready].body, /Tech-lead fix|Tech-lead note|Closed tech-lead fix/)
+    if (role === 'stale') assert.doesNotMatch(f.rows[ready].body, /Tech-lead (fix|pass fix|note)|Closed tech-lead fix/)
     if (role === 'changes-needed') assert.deepEqual(builderTurns(f)[1].feedback, [{ ...finding, id: 'T1' }])
   }
 })
@@ -1965,11 +1998,13 @@ test('a published rebase replaces only the journal-leased PR head', { timeout: 1
   // unknown: GitHub recomputes mergeability after admission; the detached run must not re-require CONFLICTING.
   for (const republish of ['clean', 'matched', 'stale', 'unknown']) await committedReadyReturn(republish !== 'clean', { republish, capped: republish === 'matched', mock: t.mock })
   await committedReadyReturn(false, { republish: 'ci-repaired' })
+  for (const republish of ['questionless', 'lead-bounce']) await committedReadyReturn(false, { republish })
 })
 
 async function committedReadyReturn(conflict, { stop = false, commitDuringBuild = false, republish, refusals, mock, diagnosis = 'pending', capped, unavailable, adopted } = {}) {
   const hand = republish?.startsWith('hand-'), ci = republish === 'hand-ci'
   const mechanical = adopted === 'mechanical', repaired = republish === 'ci-repaired'
+  const fixRetry = ['questionless', 'lead-bounce'].includes(republish)
   const dirtyPaths = diagnosis === 'dirty' ? Array.from({ length: DIRTY_PATHS_MAX + 3 }, (_, i) => `gone-${String(i).padStart(2, '0')}`) : []
   const flake = ['flaky', 'repeated'].includes(diagnosis), signature = 'test environment offline'
   const ciStop = diagnosis === 'repeated' ? 'red-after-environment-rerun' : diagnosis === 'same' ? 'ci-base-red'
@@ -2126,6 +2161,34 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
       { event: 'stage-end', stage: 'rebase', outcome: { status: 'green', head: repaired ? buildHead : head, onto: base } },
       { event: 'stage-end', stage: 'publish', outcome: { status: 'green', pr } }, { event: 'pr', pr, ...(repaired ? { awaitingCi: true } : {}) })
   }
+  const initialHow = 'Build the published change', fixHow = 'Touch up the open point'
+  const fixNotes = republish === 'lead-bounce' ? 'Notes from the open-findings fix' : undefined
+  let fixedBuild, liveBody, fixTurns, fixReturns, fixOutcome
+  if (fixRetry) {
+    let builds = 0, reviewed = false
+    const f = fakes({ lead: 'bounce', proof: ({ tests }) => ({ status: 'green', reason: null, rows: tests.map((test) => ({ ...test, proven: true })) }), edit: (v) => {
+      if (v.role === 'reviewer' && !reviewed) {
+        reviewed = true
+        v.details.findings = [surviving]
+      }
+      if (v.role !== 'builder') return
+      if (++builds === 1) Object.assign(v.details, { summary: initialHow, notes: oldNotes })
+      else if (builds === 2) {
+        v.status = 'escalate'
+        v.details.notes = 'Intermediate notes should not appear'
+        if (republish === 'lead-bounce') v.details.question = 'Which fix should I make?'
+      } else Object.assign(v.details, { summary: fixHow, tests: [named], ...(fixNotes ? { notes: fixNotes } : {}) })
+    } })
+    assert.equal((await f.go()).status, 'done', republish)
+    assert.equal(count(f, 'lead'), republish === 'lead-bounce' ? 1 : 0)
+    const buildRows = f.rows.filter((row) => row.stage === 'build')
+    fixTurns = buildRows.filter((row) => row.event === 'seat-turn').slice(1)
+    fixReturns = buildRows.filter((row) => row.event === 'envelope').slice(1)
+    fixOutcome = buildRows.findLast((row) => row.event === 'stage-end').outcome
+    fixedBuild = fixReturns.at(-1).parsed
+    liveBody = composeLanePrBody({ ...f.seen.publish, refs: [] })
+    history.splice(2, 1, ...buildRows)
+  }
   const adoptedBuild = { id: 'lane.builder.5', role: 'builder', status: 'done', summary: 'Finished conflict work', details: { summary: 'Completed the rebased build', tests: [named] } }
   if (adopted) {
     const followUp = { event: 'envelope', stage: 'conflict', id: adoptedBuild.id, role: 'builder', parsed: adoptedBuild, defects: [], error: null, conflictFollowUp: true }
@@ -2254,6 +2317,20 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
       assert.equal(finish.republish.buildId, adoptedBuild.id)
       assert.equal(finish.republish.builderSummary, adoptedBuild.details.summary)
       assert.deepEqual(finish.republish.tests, adoptedBuild.details.tests)
+      return
+    }
+    if (fixRetry) {
+      const how = `${initialHow} — ${fixHow}`
+      const expectedNotes = [oldNotes, fixNotes].filter(Boolean)
+      assert.ok(liveBody.split('\n').includes(`How: ${how}`), republish)
+      assert.equal(liveBody.split('## Builder notes\n\n')[1]?.split('\n\nCloses:')[0], expectedNotes.join('\n\n'), republish)
+      assert.deepEqual(fixTurns.map(({ openFindingsFix }) => openFindingsFix), [true, true], republish)
+      assert.deepEqual(fixReturns.map(({ counted }) => counted), [false, false], republish)
+      assert.equal(fixOutcome.openFindingsFix, true, republish)
+      assert.equal(finish.republish.builderSummary, how, republish)
+      assert.deepEqual(finish.republish.bodySeed.notes.map(({ text }) => text), expectedNotes, republish)
+      assert.equal(finish.republish.buildId, fixedBuild.id, republish)
+      assert.deepEqual(finish.republish.tests, [named], republish)
       return
     }
     if (repaired) {

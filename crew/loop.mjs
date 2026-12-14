@@ -38,7 +38,7 @@ import { captureCheckpoint, measureWorktreeTree } from './checkpoint.mjs'
 import {
   CHECK_REASONS, DIRTY_PATHS_MAX, FINISH_REVIEW_ROUNDS, checkRepublish, ciActions, commitChanges, diagnoseCi, openPullRequest, parseStatus, predictConflict, proofRetryTimeoutMs, pushCiRepair, pushRepublish, rebaseBranch, retryRefLock, runSuite, updateRepublishedBody, validFastChecks, validGenerated, validReviewPartLines, validSuiteSlots, validTimeout, waitForRequiredChecks,
 } from './checks.mjs'
-import { HEX_OID, describeError as describe, GIT_STATUS_ARGS, gitRepoState, isObject as object, mergeReviewFindings, oneLine, parseJournalRows, REPO_VIOLATIONS, REVIEW_DIFF_FLAGS } from './lane-core.mjs'
+import { HEX_OID, buildHow, describeError as describe, finishFindingRole, GIT_STATUS_ARGS, gitRepoState, isObject as object, mergeReviewFindings, oneLine, parseJournalRows, REPO_VIOLATIONS, REVIEW_DIFF_FLAGS, validOid } from './lane-core.mjs'
 import { readLaneOverlap } from './lane-overlap.mjs'
 import { OnboardRefusal, readRegular, requireOnboarded, SUITE_TIMEOUT_DEFAULT_MS, validEnvironmentSignatures, validProtectedPaths, validSuiteGate } from './onboard.mjs'
 import { prepareBaseProof, projectBlob, PROJECT_PATH, PROOF_TIMEOUT_DEFAULT_MS, proveTests, withBaseWorktree } from './proof.mjs'
@@ -467,7 +467,7 @@ async function measureRecheckScope({ committed, rebased, republish, currentBase,
 }
 
 // Run the seat, then read the issued path back, parse it and validate it in full.
-async function runSeatAttempt(asked, { role, id, returnPath, tier, outwardReview, reviewAssignment, earlierFindings, earlierIds, outward, fixingOpenFindings, fixedPlan, d, fingerprint, prepareProof, emit, planArtifact }) {
+async function runSeatAttempt(asked, { role, id, returnPath, tier, outwardReview, reviewAssignment, earlierFindings, earlierIds, outward, openFindingsFix, fixedPlan, d, fingerprint, prepareProof, emit, planArtifact }) {
   let failure = null
   let parsed = null, parseError = null
   let recording = null, turnError = null, turnReason = null, routed = false, repoViolation = false, providerKind = null, method = null
@@ -513,7 +513,7 @@ async function runSeatAttempt(asked, { role, id, returnPath, tier, outwardReview
   }
   if (typeof checked.envelope?.id === 'string' && checked.envelope.id !== '' && checked.envelope.id !== id) checked.defects.push(`id must be the issued id ${id}`)
   try {
-    await emit('seat-turn', { ...seatTurnRow({ role, id: asked.id, recording, turnError, parsed, started, ended, turnBefore, turnAfter }), ...(fixingOpenFindings ? { openFindingsFix: true } : {}) })
+    await emit('seat-turn', { ...seatTurnRow({ role, id: asked.id, recording, turnError, parsed, started, ended, turnBefore, turnAfter }), ...(openFindingsFix ? { openFindingsFix: true } : {}) })
   } catch { /* journal measurements must not affect the turn */ }
   if (!fixedPlan && tier === 'mechanical' && role === 'builder' && checked.envelope?.status === 'done' && checked.envelope.details && !Object.hasOwn(checked.envelope.details, 'subject')) checked.defects.push('details.subject is required on a mechanical lane for the commit and PR')
   if (role === 'planner' && checked.envelope?.status === 'done' && checked.defects.length === 0 && Object.hasOwn(checked.envelope.details, 'plan_path')) {
@@ -526,65 +526,23 @@ async function runSeatAttempt(asked, { role, id, returnPath, tier, outwardReview
 const questionFeedback = { id: 'escalate-no-question', summary: 'Name the decision needed from the operator in details.question.' }
 const hasQuestion = (question) => typeof question === 'string' && question.trim() !== ''
 
-async function routeHeld({ role, held, given, progressed, hold, singleTurn, ciRepair, isFinish, fixedPlan, tier, last, readReviewRound, stop, continueBuilder, repeatsFailure, questionlessEscalation, consultLead, bounce }) {
+function classifyHeld({ role, held, hold, singleTurn, ciRepair, isFinish, fixedPlan, tier }) {
   const { envelope } = held
-  if (hold && envelope?.status !== 'done') return { held }
-  if (envelope) {
-    const { status, details } = envelope
-    // Decision seats may stop with their summary as the operator question.
-    if (['planner', 'reviewer', 'tech-lead'].includes(role)) return { halt: await stop('seat-escalated', { role, reason: status, envelope, question: details.question ?? envelope.summary }) }
-    // ADR-055 §12: done lead escalations still retry when questionless.
-    if (role === 'lead') {
-      const questionless = status === 'done' && details.decision === 'escalate' && !text(details.question)
-      if (status !== 'done' || questionless) {
-        const failure = { role, status, details }
-        if (repeatsFailure(failure)) return { halt: await stop('no-progress', failure) }
-      }
-      return questionless ? { feedback: [questionFeedback, ...given] } : { envelope }
-    }
+  const { status, details } = envelope ?? {}
+  if (hold && status !== 'done') return 'hold'
+  if (envelope && ['planner', 'reviewer', 'tech-lead'].includes(role)) return 'decision-seat'
+  if (envelope && role === 'lead') return status === 'done' && details.decision === 'escalate' && !text(details.question) ? 'lead-retry' : 'lead-return'
+  const mechanical = role === 'builder' && !isFinish && tier === 'mechanical'
+  if (role === 'builder' && !singleTurn && !mechanical && status === 'insufficient' && !details.gap) return 'builder-continue'
+  // ADR-055 §12: mechanical repair returns still route to the lead or restart.
+  if (singleTurn && (ciRepair || !(mechanical && ['insufficient', 'escalate'].includes(status)))) {
+    return status === 'escalate' && hasQuestion(details.question) ? 'decision-seat' : 'round-bound'
   }
-  const continuation = role === 'builder' && !singleTurn && await continueBuilder(envelope, progressed, given)
-  if (continuation) return { feedback: continuation, free: true }
-  // ADR-055 §12: a finish escalation with a question reaches the operator; mechanical repair returns still route to the lead or restart.
-  if (singleTurn && (ciRepair || !(role === 'builder' && !isFinish && tier === 'mechanical' && envelope && ['insufficient', 'escalate'].includes(envelope.status)))) {
-    if (envelope?.status === 'escalate' && hasQuestion(envelope.details?.question)) return { halt: await stop('seat-escalated', { role, reason: 'escalate', envelope, question: envelope.details.question }) }
-    return { halt: await stop('round-bound', { role, ...held }) }
-  }
-  // The lead is never consulted about itself: a spent bound asks the operator about the held issue.
-  if (role === 'lead') {
-    // The question names the blocker in front of the lead now: the held return, else the open feedback; an
-    // earlier return and an earlier lead decision are labelled as earlier, never as this blocker's.
-    const { role, reason, envelope, held: current = null, feedback: open = [] } = given[0]
-    const findings = (Array.isArray(open) ? open : []).filter((item) => item?.id !== 'finish-return').map((item) => item?.summary).filter(text)
-    const blocker = current?.summary || findings.join('; ') || (envelope?.summary ? `last return: ${envelope.summary}` : 'no envelope')
-    const lead = last.lead ?? null
-    const earlier = lead?.details?.decision ? ` Earlier lead decision: ${[lead.details.decision, lead.details.target, lead.summary].filter(Boolean).join(' ')}.` : ''
-    const question = oneLine(`How should ${role} resolve ${reason}: ${blocker}?${earlier}`)
-    return { halt: await stop('lead-escalated', { role, reason, envelope, feedback: open, lead, bound: 'lead', question }) }
-  }
-  if (envelope) {
-    const { status, details } = envelope
-    const failure = { role, status, details }
-    const retry = await questionlessEscalation(failure, given)
-    if (retry) return retry
-    if (repeatsFailure(failure)) return { halt: await stop('no-progress', failure) }
-    // ADR-055 §12, amended 2026-11-03: only mechanical insufficiency restarts directly.
-    if (!fixedPlan && role === 'builder' && status === 'insufficient' && tier === 'mechanical') return { restart: true }
-  }
-  const round = readReviewRound()
-  if (round?.ready?.[role]) {
-    // A spent seat waits for the sibling's initial turn before asking for more work.
-    round.ready[role].resolve()
-    await Promise.all(Object.values(round.ready).map((ready) => ready.promise))
-    if (round.halt) return { halt: refusal(round.halt.reason) }
-  }
-  const decided = await consultLead(role, held, given, progressed, { requireRoute: given[0]?.id === 'open-findings-incomplete' })
-  if (decided.halt) return decided
-  if (decided.decision === 'accept') return { envelope }
-  const mechanical = !fixedPlan && role === 'builder' && decided.target === 'planner' && tier === 'mechanical'
-  const bounced = await bounce(role, decided, envelope ?? last[role] ?? null, given, mechanical)
-  if (bounced.halt) return bounced
-  return { feedback: bounced.feedback, resetGiven: mechanical }
+  if (role === 'lead') return 'lead-bound'
+  if (status === 'escalate' && !hasQuestion(details.question)) return 'builder-retry'
+  // ADR-055 §12, amended 2026-11-03: only mechanical insufficiency restarts directly.
+  if (!fixedPlan && role === 'builder' && status === 'insufficient' && tier === 'mechanical') return 'restart'
+  return 'consult'
 }
 
 export async function runLoop(spec, deps = {}) {
@@ -648,7 +606,9 @@ export async function runLoop(spec, deps = {}) {
   if (finishEntry && !(fin && typeof fin === 'object' && (planning || handFinished || text(fin.subject)) && (fin.planPath === null || text(fin.planPath))
     && Array.isArray(fin.findings) && text(fin.stop?.reason)
     && (fin.findingsRole === undefined || fin.findingsRole === 'tech-lead')
-    && (fin.techLeadPassTree === undefined || (typeof fin.techLeadPassTree === 'string' && HEX_OID.test(fin.techLeadPassTree)))
+    && (fin.reviewerShouldFixes === undefined || (Array.isArray(fin.reviewerShouldFixes)
+      && fin.reviewerShouldFixes.every((finding) => finding?.severity === 'should-fix' && validOpenFinding('reviewer', finding))))
+    && (fin.techLeadPassTree === undefined || validOid(fin.techLeadPassTree))
     && (fin.techLeadPassFindings === undefined || (fin.techLeadPassTree !== undefined && Array.isArray(fin.techLeadPassFindings)
       && fin.techLeadPassFindings.every((finding) => validOpenFinding('tech-lead', finding))))
     && Number.isSafeInteger(fin.turnOffset) && fin.turnOffset >= 0
@@ -736,9 +696,10 @@ export async function runLoop(spec, deps = {}) {
   const provedTests = new Map()
   const lastProved = new Set()
   let priorFindings = isFinish ? fin.findings : []
-  const importedTechFindings = new Set(isFinish ? fin.findings.filter((f) => fin.findingsRole === 'tech-lead' || f.role === 'tech-lead') : [])
+  const importedTechFindings = new Set(priorFindings.filter((f) => finishFindingRole(f, fin?.findingsRole) === 'tech-lead'))
   // Finish specs retain the IDs issued by the original split review.
-  const splitAssignments = new Map(priorFindings.filter((f) => !importedTechFindings.has(f)).map(({ id }) => [id, splitFindingAssignment(id)]))
+  const reviewerShouldFixes = isFinish ? fin.reviewerShouldFixes ?? [] : []
+  const splitAssignments = new Map([...priorFindings.filter((f) => !importedTechFindings.has(f)), ...reviewerShouldFixes].map(({ id }) => [id, splitFindingAssignment(id)]))
   let reservePending = false, reserveSpent = false, reserveBase = null
   let secondFindings = []
   let reviewedTree = null, recheckScope = null
@@ -756,7 +717,8 @@ export async function runLoop(spec, deps = {}) {
     return docs
   }
   const omitted = (role, details) => Number.isSafeInteger(details.findings_omitted) && details.findings_omitted > 0 ? [{ id: 'findings-omitted', role, count: details.findings_omitted, summary: `The ${role} listed ${details.findings.length} findings and omitted ${details.findings_omitted} more; fix the listed ones and check the same code for the omitted ones.` }] : []
-  mergeReviewFindings(findingState, 'reviewer', { findings: priorFindings }, { seed: true })
+  for (const finding of priorFindings) mergeReviewFindings(findingState, importedTechFindings.has(finding) ? 'tech-lead' : 'reviewer', { findings: [finding] }, { seed: true })
+  mergeReviewFindings(findingState, 'reviewer', { findings: reviewerShouldFixes }, { seed: true })
   for (const { role, finding } of bodySeed?.findings ?? []) mergeReviewFindings(findingState, role, { findings: [finding] }, { seed: true })
   const reviewQuality = new Map()
   for (const [role, items] of Object.entries(bodySeed?.quality ?? {})) mergeQuality(reviewQuality, role, items)
@@ -1088,7 +1050,8 @@ export async function runLoop(spec, deps = {}) {
       buildBase = head
     }
     let given = openFindingsFix ? feedback.filter((item) => !item.severity) : feedback
-    let fixingOpenFindings = openFindingsFix
+    const openBatch = openFindingsFix ? feedback.filter((item) => item.severity) : []
+    let firstOpenFindingsAttempt = openFindingsFix
     for (;;) {
       if (reviewRound?.halt) return { halt: refusal(reviewRound.halt.reason) }
       let held, progressed = false
@@ -1098,7 +1061,7 @@ export async function runLoop(spec, deps = {}) {
       } else {
         if (role === 'builder') builderMark = null
         if (!free) rounds[role] += 1
-        const uncounted = !counted || outwardReview || fixingOpenFindings || !reviewAssignment && isFinish && role === 'reviewer' && free
+        const uncounted = !counted || outwardReview || openFindingsFix || !reviewAssignment && isFinish && role === 'reviewer' && free
         if (reviewParts) return splitReview(feedback, { reserveReview, deltaReview, recheckReview }, reviewParts, !uncounted)
         turn += 1
         free = false
@@ -1109,12 +1072,12 @@ export async function runLoop(spec, deps = {}) {
         const request = {
           partialReturnEligible: role === 'builder' && !hold && !singleTurn && (isFinish || tier !== 'mechanical'),
           ...(outwardReview ? { outwardReview } : {}),
-          role, tier, seat: seats[role], id, returnPath, brief: spec.brief, planPath, feedback: role === 'builder' ? [...groupSplitFeedback(feedback.filter((item) => item.severity !== 'consider'), (item) => (priorFindings.includes(item) || item.role === 'reviewer') && splitAssignments.get(item.id)), ...rulings] : feedback, ...(role === 'builder' ? { testsRequired } : {}), ...(['builder', 'reviewer', 'tech-lead'].includes(role) ? { filesInScope: filesInScope === null ? null : [...filesInScope] } : {}), ...(['reviewer', 'tech-lead'].includes(role) ? { changedPaths, builderReport, ...(republish ? { reviewBase: currentBase } : {}) } : {}), ...(reserveReview ? { reserveReview } : {}), ...(deltaReview ? { deltaReview } : {}), ...(recheckReview ? { recheckReview } : {}), ...(reviewAssignment ? { reviewAssignment } : {}),
+          role, tier, seat: seats[role], id, returnPath, brief: spec.brief, planPath, feedback: role === 'builder' ? [...groupSplitFeedback(feedback.filter((item) => item.severity !== 'consider'), (item) => (item.role === 'reviewer' || priorFindings.includes(item) && !importedTechFindings.has(item)) && splitAssignments.get(item.id)), ...rulings] : feedback, ...(role === 'builder' ? { testsRequired } : {}), ...(['builder', 'reviewer', 'tech-lead'].includes(role) ? { filesInScope: filesInScope === null ? null : [...filesInScope] } : {}), ...(['reviewer', 'tech-lead'].includes(role) ? { changedPaths, builderReport, ...(republish ? { reviewBase: currentBase } : {}) } : {}), ...(reserveReview ? { reserveReview } : {}), ...(deltaReview ? { deltaReview } : {}), ...(recheckReview ? { recheckReview } : {}), ...(reviewAssignment ? { reviewAssignment } : {}),
         }
         const earlierFindings = !outwardReview && ['reviewer', 'tech-lead'].includes(role) ? feedback.filter((item) => item.severity) : []
         const earlierIds = new Set(earlierFindings.map((finding) => finding.id))
         const attempt = (asked) => runSeatAttempt(asked, {
-          role, id, returnPath, tier, outwardReview, reviewAssignment, earlierFindings, earlierIds, outward, fixingOpenFindings, fixedPlan,
+          role, id, returnPath, tier, outwardReview, reviewAssignment, earlierFindings, earlierIds, outward, openFindingsFix, fixedPlan,
           d, fingerprint, emit, planArtifact, prepareProof: () => proofBase && !preparedBase && startBaseProof(proofBase),
         })
         const observe = (a, extra) => emit('envelope', { role, id, returnPath, parsed: a.parsed, dropped: a.checked.dropped ?? [], defects: a.checked.defects, error: a.failure?.error ?? null, turnError: a.turnError, ...(uncounted ? { counted: false } : {}), ...(reviewAssignment ? { reviewAssignment } : {}),
@@ -1153,44 +1116,83 @@ export async function runLoop(spec, deps = {}) {
         if (failure) return hold ? { held: { ...failure, envelope: null, ...(reviewAssignment ? { id } : {}) } } : { halt: await stop(role === 'lead' && failure.reason !== 'authentication_failed' ? 'lead-refused' : failure.reason, { role, id, ...failure }) }
         const measured = firstBefore !== null && latest.turnAfter !== null
         progressed = role === 'builder' && measured && firstBefore !== latest.turnAfter
-        if (openFindingsFix && checked.envelope.status !== 'done') {
+        if (firstOpenFindingsAttempt && checked.envelope.status !== 'done') {
           // Only a measured no-op on the first attempt can keep the previous checked build.
           if (checked.envelope.status === 'insufficient' && !checked.envelope.details.gap && measured && !progressed) return { skippedOpenFindings: id }
           given = [{ id: 'open-findings-incomplete', summary: 'Resolve the blocker from the unfinished builder return; do not take a second pass over the open findings.', envelope: checked.envelope }, ...given]
         }
-        openFindingsFix = false
+        firstOpenFindingsAttempt = false
         if (!reviewAssignment) last[role] = checked.envelope
         if (role === 'builder') {
           builderMark = { changed: progressed, refunded: false }
           const notes = checked.envelope.details.notes
-          const appendNotes = republish || fixingOpenFindings
-          if (appendNotes ? (!fixingOpenFindings || checked.envelope.status === 'done') && notes?.trim() : !published) builderNotes = !text(notes) ? undefined
+          const appendNotes = republish || openFindingsFix
+          if (appendNotes ? (!openFindingsFix || checked.envelope.status === 'done') && notes?.trim() : !published) builderNotes = !text(notes) ? undefined
             : appendNotes && builderNotes?.text.trim() ? { text: `${builderNotes.text}\n\n${notes}`, file: 'task/journal.jsonl' } : { text: notes, file: `task/${returnFile}` }
         }
-        if (role !== 'lead' && checked.envelope.status === 'done') return { envelope: checked.envelope, ...(fixingOpenFindings ? { openFindingsFix: true } : {}) }
+        if (role !== 'lead' && checked.envelope.status === 'done') return { envelope: checked.envelope, ...(openFindingsFix ? { openFindingsFix: true } : {}) }
         held = { reason: checked.envelope.status, envelope: checked.envelope }
       }
-      const routed = await routeHeld({
-        role, held, given, progressed, hold, singleTurn, ciRepair, isFinish, fixedPlan, tier, last,
-        readReviewRound: () => reviewRound, stop, continueBuilder, repeatsFailure, questionlessEscalation, consultLead, bounce,
-      })
-      if (routed.halt || routed.held || Object.hasOwn(routed, 'envelope')) return routed
-      if (routed.free) {
-        feedback = routed.feedback
-        free = true
+      const route = classifyHeld({ role, held, hold, singleTurn, ciRepair, isFinish, fixedPlan, tier })
+      const { envelope } = held
+      const failure = { role, status: envelope?.status, details: envelope?.details }
+      if (route === 'hold') return { held }
+      if (route === 'decision-seat') return { halt: await stop('seat-escalated', { role, reason: envelope.status, envelope, question: envelope.details.question ?? envelope.summary }) }
+      if (route === 'lead-return' || route === 'lead-retry') {
+        if ((envelope.status !== 'done' || route === 'lead-retry') && repeatsFailure(failure)) return { halt: await stop('no-progress', failure) }
+        if (route === 'lead-return') return { envelope }
+        feedback = [questionFeedback, ...given]
         continue
       }
-      fixingOpenFindings = false
-      if (routed.restart) {
-        const revised = await restart('build', 'builder-insufficient', { envelope: held.envelope })
+      if (route === 'builder-continue') {
+        const continuation = await continueBuilder(envelope, progressed, [...given, ...openBatch])
+        if (continuation) {
+          feedback = continuation
+          free = true
+          continue
+        }
+      }
+      if (route === 'round-bound') return { halt: await stop('round-bound', { role, ...held }) }
+      // A spent lead bound names the current blocker, not an earlier return or decision.
+      if (route === 'lead-bound') {
+        const { role, reason, envelope, held: current = null, feedback: open = [] } = given[0]
+        const findings = (Array.isArray(open) ? open : []).filter((item) => item?.id !== 'finish-return').map((item) => item?.summary).filter(text)
+        const blocker = current?.summary || findings.join('; ') || (envelope?.summary ? `last return: ${envelope.summary}` : 'no envelope')
+        const lead = last.lead ?? null
+        const earlier = lead?.details?.decision ? ` Earlier lead decision: ${[lead.details.decision, lead.details.target, lead.summary].filter(Boolean).join(' ')}.` : ''
+        const question = oneLine(`How should ${role} resolve ${reason}: ${blocker}?${earlier}`)
+        return { halt: await stop('lead-escalated', { role, reason, envelope, feedback: open, lead, bound: 'lead', question }) }
+      }
+      if (route === 'builder-retry') {
+        const retry = await questionlessEscalation(failure, given)
+        if (retry.halt) return retry
+        feedback = retry.feedback
+        continue
+      }
+      if (envelope && repeatsFailure(failure)) return { halt: await stop('no-progress', failure) }
+      if (route === 'restart') {
+        const revised = await restart('build', 'builder-insufficient', { envelope })
         if (revised.halt) return revised
         singleTurn = false; given = []
         feedback = []
         seats[role] = { ...seats[role], rounds: Math.max(seats[role].rounds ?? DEFAULT_ROUNDS, rounds[role] + 1) }
         continue
       }
-      if (routed.resetGiven) { singleTurn = false; given = [] }
-      feedback = routed.feedback
+      const round = reviewRound
+      if (round?.ready?.[role]) {
+        // A spent seat waits for the sibling's initial turn before asking for more work.
+        round.ready[role].resolve()
+        await Promise.all(Object.values(round.ready).map((ready) => ready.promise))
+        if (round.halt) return { halt: refusal(round.halt.reason) }
+      }
+      const decided = await consultLead(role, held, given, progressed, { requireRoute: given[0]?.id === 'open-findings-incomplete' })
+      if (decided.halt) return decided
+      if (decided.decision === 'accept') return { envelope }
+      const mechanical = !fixedPlan && role === 'builder' && decided.target === 'planner' && tier === 'mechanical'
+      const bounced = await bounce(role, decided, envelope ?? last[role] ?? null, given, mechanical)
+      if (bounced.halt) return bounced
+      if (mechanical) { singleTurn = false; given = [] }
+      feedback = bounced.feedback
     }
   }
   // Admission and lead consultation belong to the logical turn, not to its assignments.
@@ -1678,10 +1680,7 @@ export async function runLoop(spec, deps = {}) {
       if (!fixedPlan && tier === 'mechanical') subject = details.subject
       buildId = id
       // An ordinary CI repair changes the evidence, not the published prose.
-      if (!published || republish) {
-        const how = oneLine(details.summary) || oneLine(summary)
-        builderSummary = openFindingsFix ? [builderSummary, how].filter(Boolean).join(' — ') : how
-      }
+      if (!published || republish) builderSummary = buildHow({ summary, details }, openFindingsFix ? builderSummary : undefined)
       // Every return names its own tests; an earlier turn's names never stand in for this build.
       namedTests = Array.isArray(details.tests) ? details.tests : []
       lastProved.clear()
@@ -1779,7 +1778,7 @@ export async function runLoop(spec, deps = {}) {
         if (!recheck && !predictionRetry) {
           const openFindingsFix = openFix === 'builder'
           if (!ciRepairPending && !openFindingsFix && reserveSpent && rounds.reviewer >= (seats.reviewer.rounds ?? DEFAULT_ROUNDS)) {
-            const fixFailed = openFix === 'review' && feedback.some(({ id }) => id === FAST_CHECK || id === 'proof-unproven')
+            const fixFailed = openFix === 'review' && feedback.some(({ id }) => [FAST_CHECK, 'proof-unproven', 'proof-no-tests', WORKTREE_SYMLINK].includes(id))
             return stop('round-bound', { ...(fixFailed ? { role: 'builder', cause: 'open-findings-fix' } : { role: 'reviewer' }), reason: 'round-bound', findings: priorFindings, feedback })
           }
           // Initial proof uses HEAD (the builder's starting commit), except on published CI repairs.

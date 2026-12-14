@@ -666,8 +666,10 @@ items together. The fix gets ordinary verification, including named proof,
 review of changes and the suite in `lane` mode. Neither that builder turn nor
 its fix review spends an ordinary round. Use ordinary provider retry and
 envelope repair. A measured unchanged worktree and a gapless `insufficient`
-return leave the previous build in force. Route blockers without resending the
-batch. Only the owning reviewer can close an item with evidence.
+return leave the previous build in force. If a gapless `insufficient` changed the
+worktree and qualifies for a builder continuation, resend the batch in that
+request. Route other blockers without resending it. Only the owning reviewer
+can close an item with evidence.
 `## Open points` shows unresolved items and each seat's latest `consider`
 findings; other outward items stay only in the report. Do not grant a second
 open-findings turn.

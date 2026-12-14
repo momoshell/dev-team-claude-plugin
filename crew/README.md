@@ -44,6 +44,8 @@ trigger: `suite-red`, `fast-check-red` (a measured red fast check),
 `proof-unproven`, `rebase-conflict`, `review-changes`, `finish-triage`, `replan`,
 `ci-red`, `builder-continue`, `lead-bound-refund`, `lead-bounce`, `finish-return`,
 `open-findings` or `unclassified` when the journal does not establish one.
+A recorded `builder-continue`, `lead-bound-refund` or `lead-bounce` takes
+precedence over the `open-findings` mark.
 Totals show minimal lanes out of lanes with a PR, repeats by trigger out of
 all builder turns, red suites out of suite runs, red CI checks out of all CI
 checks, and the number of excluded lanes.
@@ -155,7 +157,7 @@ Once per review round, after configured fast checks and any required green proof
 
 After ordinary reviews pass and local checks clear, build and judge lanes run one fresh, read-only, unsplit [outward review](agents/charters/outward.md) on the reviewer seat. Its done return contains only `details.items`, not a verdict. It checks sibling entry points, readers and copies, failures and unknowns, check order, and documentation. `## Outward review` lists every item, says the list was empty, or names why the turn was not measured. The journal records the report or failure; neither can block publication on its own.
 
-Any still-open `should-fix` from either seat and any outward `docs` item go together to the builder once. The fix gets the usual checks, including proof of named tests and the suite in `lane` mode. The builder turn and its fix review do not spend ordinary rounds. The turn gets the usual provider retry and envelope repair. If the builder returns `insufficient` without a plan gap and the measured worktree is unchanged, the previous build still stands. Blocking failures follow ordinary routing without resending the batch. The loop reuses a pass on an unchanged tree. Accepted closures need reviewer evidence. `## Open points` shows unresolved items and each seat's latest `consider` findings. Non-doc outward items are report-only. No second open-findings turn runs. This also applies before `finish-ready`, with the finish pass's reviewer and any seated tech-lead, and after a planning resume. Mechanical lanes skip both steps. Publishing rechecks, CI repairs and `crew finish --rebase` do not rerun them.
+Any still-open `should-fix` from either seat and any outward `docs` item go together to the builder once. The fix gets the usual checks, including proof of named tests and the suite in `lane` mode. The builder turn and its fix review do not spend ordinary rounds. The turn gets the usual provider retry and envelope repair. If the builder returns `insufficient` without a plan gap and the measured worktree is unchanged, the previous build still stands. A builder continuation after a gapless `insufficient` that changed the worktree carries the batch again. Other blockers follow ordinary routing without resending it. The loop reuses a pass on an unchanged tree. Accepted closures need reviewer evidence. `## Open points` shows unresolved items and each seat's latest `consider` findings. Non-doc outward items are report-only. No second open-findings turn runs. This also applies before `finish-ready`, with the finish pass's reviewer and any seated tech-lead, and after a planning resume. Mechanical lanes skip both steps. Publishing rechecks, CI repairs and `crew finish --rebase` do not rerun them.
 
 Before publishing, each lane still commits and rebases. If Git still reports added-then-deleted (`AD`) paths after commit, `publish-unstage` removes only those entries from the index. The publishing rebase still refuses any other uncommitted changes. Initial finish, pre-check, prediction and publishing rebases share up to three builder conflict turns per run. After the first turn, the attempted base must differ from the previous turn's base. A conflict that gets no turn or remains unresolved stops `rebase-conflict`. After a successful conflict rebase, a gapless `insufficient` continues on measured progress under the lane's shared cap, or goes to the lead with its envelope. The follow-up keeps the resolution and spends no conflict slot. An escalation without a question goes back to the builder under the normal bounds. An escalation with a question stops `seat-escalated` without undoing the rebase. Failed moves restore uncommitted work only when cleanup is proven. If Git drops the commit as already upstream, the lane stops.
 
@@ -711,6 +713,7 @@ ending, add a row with each reader's expected result in
 - `run-died.mjs`: record proven dead runs and claim their stops.
 - `run-end-command.mjs`: run the personal end-of-run notifier.
 - `seat-probe.mjs`: probe the configured seat roster during onboarding.
+- `seat-reap.mjs`: clean up a lane's recorded seat processes.
 - `suite-lock.mjs`: acquire and release project suite slots.
 - `worktree-processes.mjs`: find and stop processes executing from a worktree.
 - Tests sit beside the code as `*.test.mjs`.

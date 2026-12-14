@@ -326,13 +326,14 @@ const FINDING_ID = /^[A-Za-z0-9_-]{1,64}$/
 const OUTWARD_KINDS = Object.freeze(['entry-point', 'reader', 'silent', 'order', 'docs'])
 const OUTWARD_FIELDS = Object.freeze(['id', 'kind', 'location', 'other', 'summary', 'fix'])
 const OUTWARD_REASONS = Object.freeze(['turn-failed', 'turn-refused', 'turn-timeout', 'authentication-failed', 'integrity-check-failed', 'return-unreadable', 'return-empty', 'return-invalid-json', 'return-wrong-id', 'return-not-done', 'report-refused'])
-const citation = (value) => {
-  const match = /^([^\x00-\x1f\x7f]+):([1-9]\d*)(?:-([1-9]\d*))?$/.exec(value)
-  return Boolean(match?.[1].trim() && (match[3] === undefined || BigInt(match[2]) <= BigInt(match[3])))
+const citation = (value, outward = false) => {
+  const match = /^([^\r\n]+):([1-9]\d*)(?:-([1-9]\d*))?$/.exec(value)
+  return Boolean(match?.[1].trim() && (!outward || !/[\x00-\x1f\x7f]/.test(match[1]))
+    && (match[3] === undefined || BigInt(match[2]) <= BigInt(match[3])))
 }
 const validOutwardItems = (items) => Array.isArray(items) && items.every((item) => plain(item)
   && Object.keys(item).length === OUTWARD_FIELDS.length && OUTWARD_FIELDS.every((key) => nonempty(item[key]) && item[key].trim())
-  && OUTWARD_KINDS.includes(item.kind) && citation(item.location) && citation(item.other))
+  && OUTWARD_KINDS.includes(item.kind) && citation(item.location, true) && citation(item.other, true))
 
 // The journal records closure IDs separately from the report's original IDs.
 export function validOutwardReport(report) {
@@ -371,9 +372,7 @@ export function validQualityItem(item) {
   if (!plain(item) || !QUALITY_CLASSES.includes(item.class)
     || ![item.id, item.location, item.summary, item.better].every((field) => nonempty(field) && field.trim())) return false
   if (item.class !== 'reuse') return Object.keys(item).length === 5
-  if (Object.keys(item).length !== 6 || !nonempty(item.existing)) return false
-  const match = /^([^\r\n]+):([1-9]\d*)(?:-([1-9]\d*))?$/.exec(item.existing)
-  return Boolean(match?.[1].trim() && (match[3] === undefined || BigInt(match[2]) <= BigInt(match[3])))
+  return Object.keys(item).length === 6 && nonempty(item.existing) && citation(item.existing)
 }
 
 export function mergeQuality(quality, role, items) {

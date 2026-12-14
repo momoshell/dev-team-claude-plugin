@@ -604,14 +604,14 @@ export async function runLoop(spec, deps = {}) {
     && (planning.entry !== 'lead' || (validateEnvelope('planner', planning.plan, { archived: true }).defects.length === 0 && planning.plan?.status === 'done')))) return early('invalid-input')
   const validOpenFinding = (role, finding) => ['should-fix', 'consider'].includes(finding?.severity)
     && validateEnvelope(role, { role, id: 'seed', status: 'done', summary: 'Open point', details: { verdict: 'pass', findings: [finding] } }, { archived: true }).defects.length === 0
+  const validShouldFixes = (role, value) => value === undefined || (Array.isArray(value)
+    && value.every((finding) => finding?.severity === 'should-fix' && validOpenFinding(role, finding)))
   // A hand publication needs no builder subject; a planning resume has not chosen one yet.
   if (finishEntry && !(fin && typeof fin === 'object' && (planning || handFinished || text(fin.subject)) && (fin.planPath === null || text(fin.planPath))
     && Array.isArray(fin.findings) && text(fin.stop?.reason)
     && (fin.findingsRole === undefined || fin.findingsRole === 'tech-lead')
-    && (fin.reviewerShouldFixes === undefined || (Array.isArray(fin.reviewerShouldFixes)
-      && fin.reviewerShouldFixes.every((finding) => finding?.severity === 'should-fix' && validOpenFinding('reviewer', finding))))
-    && (fin.techLeadShouldFixes === undefined || (Array.isArray(fin.techLeadShouldFixes)
-      && fin.techLeadShouldFixes.every((finding) => finding?.severity === 'should-fix' && validOpenFinding('tech-lead', finding))))
+    && validShouldFixes('reviewer', fin.reviewerShouldFixes)
+    && validShouldFixes('tech-lead', fin.techLeadShouldFixes)
     && (fin.techLeadPassTree === undefined || validOid(fin.techLeadPassTree))
     && (fin.techLeadPassFindings === undefined || (fin.techLeadPassTree !== undefined && Array.isArray(fin.techLeadPassFindings)
       && fin.techLeadPassFindings.every((finding) => validOpenFinding('tech-lead', finding))))
@@ -723,7 +723,9 @@ export async function runLoop(spec, deps = {}) {
   const omitted = (role, details) => Number.isSafeInteger(details.findings_omitted) && details.findings_omitted > 0 ? [{ id: 'findings-omitted', role, count: details.findings_omitted, summary: `The ${role} listed ${details.findings.length} findings and omitted ${details.findings_omitted} more; fix the listed ones and check the same code for the omitted ones.` }] : []
   for (const finding of priorFindings) mergeReviewFindings(findingState, importedTechFindings.has(finding) ? 'tech-lead' : 'reviewer', { findings: [finding] }, { seed: true })
   mergeReviewFindings(findingState, 'reviewer', { findings: reviewerShouldFixes }, { seed: true })
-  if (isFinish && fin.techLeadShouldFixes) mergeReviewFindings(findingState, 'tech-lead', { findings: fin.techLeadShouldFixes }, { seed: true })
+  if (isFinish) mergeReviewFindings(findingState, 'tech-lead', {
+    findings: [...(fin.techLeadShouldFixes ?? []), ...(fin.techLeadPassFindings?.filter(({ severity }) => severity === 'should-fix') ?? [])],
+  }, { seed: true })
   for (const { role, finding } of bodySeed?.findings ?? []) mergeReviewFindings(findingState, role, { findings: [finding] }, { seed: true })
   const reviewQuality = new Map()
   for (const [role, items] of Object.entries(bodySeed?.quality ?? {})) mergeQuality(reviewQuality, role, items)
@@ -733,9 +735,9 @@ export async function runLoop(spec, deps = {}) {
     mergeReviewFindings(findingState, role, details, { outward })
     mergeQuality(reviewQuality, role, details.quality ?? [])
   }
-  const displayFindings = (findings) => [...findings.values()].filter(({ role }) => role === 'reviewer' || tier === 'judge' || isFinish)
+  const displayFindings = (findings, includeTechLead = false) => [...findings.values()].filter(({ role }) => role === 'reviewer' || tier === 'judge' || isFinish || includeTechLead)
     .sort((a, b) => a.order - b.order)
-  const openReviewFindings = () => displayFindings(openFindings).map(({ finding }) => finding)
+  const openReviewFindings = (includeTechLead) => displayFindings(openFindings, includeTechLead).map(({ finding }) => finding)
   // Before review, a previous must-fix is still open until the reviewing seat closes it.
   const pendingReviewFeedback = () => withGuidance([
     ...[...priorFindings, ...secondFindings].filter((finding) => finding.severity === 'must-fix'),
@@ -1732,23 +1734,18 @@ export async function runLoop(spec, deps = {}) {
       status: 'reviewed', ...(role === 'tech-lead' ? { role } : {}), verdict, findings, ...(uncounted ? { counted: false } : {}),
     })
     const latestReviews = new Map()
-    let techLeadCarry = isFinish ? fin.techLeadPassFindings : undefined
+    let importedTechLeadPass = isFinish ? fin.techLeadPassFindings : undefined
     // An imported pass has journal evidence, not an in-memory seat result.
     if (isFinish && fin.techLeadPassTree) latestReviews.set('tech-lead', { tree: fin.techLeadPassTree })
     const dropReviews = () => latestReviews.clear()
     const reviewTurn = async (role, findings, options, wholeBase = buildBase) => {
       const previous = latestReviews.get(role)
-      const imported = role === 'tech-lead' ? techLeadCarry : undefined
-      if (imported) techLeadCarry = undefined
+      const imported = role === 'tech-lead' ? importedTechLeadPass : undefined
+      if (imported) importedTechLeadPass = undefined
       if (!recheckSkip && !(republish && conflictTurns) && previous?.tree === checkedTree && (!previous.result || previous.result.envelope.details.verdict === 'pass')) {
         if (imported?.length) mergeReviewFindings(findingState, role, { findings: imported }, { seed: true })
         await emit('review-reused', { role, tree: checkedTree, verdict: 'pass', ...(imported?.length ? { findings: imported } : {}) })
         return { ...previous.result, reused: true }
-      }
-      if (imported?.length) {
-        // Should-fixes survive a moved tree; the old pass and its considers do not.
-        mergeReviewFindings(findingState, role, { findings: imported.filter(({ severity }) => severity === 'should-fix') }, { seed: true })
-        findings = reviewFeedback(role, findings)
       }
       if (role === 'reviewer' && spec.reviewPartLines !== undefined) {
         const base = (isFinish ? reviewedTree : options.reserveReview?.baseTree ?? options.deltaReview?.baseTree) ?? wholeBase
@@ -1774,7 +1771,7 @@ export async function runLoop(spec, deps = {}) {
     const renderBody = (planSections, head, ci) => renderLaneBody({
       spec, tier, outward, closedDocs, reviewQuality, fastMeasurements, provedTests, lastProved, republish, recheckSkip, reviewScope,
       currentBase, planSummary, subject, builderSummary, isFinish, stop: fin?.stop, finishReviews, ciGate, fixedPlan, testsRequired,
-      open: [...openReviewFindings(), ...openDocs(), ...(tier === 'mechanical' ? [] : displayFindings(considerFindings).map(({ finding }) => finding))],
+      open: [...openReviewFindings(Boolean(bodySeed)), ...openDocs(), ...(tier === 'mechanical' ? [] : displayFindings(considerFindings).map(({ finding }) => finding))],
       suiteLines: suiteMeasurements(republish ? null : recheckSkip?.reviewed), planSections, head, ci,
     })
     for (;;) {

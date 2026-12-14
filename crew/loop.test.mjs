@@ -1795,9 +1795,10 @@ test('a finish consult distinguishes imported tech-lead findings from reviewer f
   for (const [role, priorTree, secondTurns] of [
     ['reviewer'], ['tech-lead'], ['mixed'],
     ['missing', null, 1], ['stale', 'd'.repeat(40), 1], ['matching', checkedTree, 0], ['blocking', null, 1], ['blocking-carry', null, 1],
-    ['unseated', null, 0], ['failed', null, 1], ['changes-needed', null, 2],
+    ['unseated', null, 0], ['unseated', 'd'.repeat(40), 0], ['failed', null, 1], ['changes-needed', null, 2],
   ]) {
     const consult = secondTurns === undefined
+    const unseatedPass = role === 'unseated' && priorTree != null
     const matching = role === 'matching', blocking = role === 'blocking', stale = role === 'stale', blockingCarry = role === 'blocking-carry'
     const reviewerHistory = matching || blocking
     const pass = { verdict: 'pass', findings: [passFix, consider] }
@@ -1897,8 +1898,9 @@ test('a finish consult distinguishes imported tech-lead findings from reviewer f
     const secondRows = f.rows.slice(0, ready).filter((r) => r.role === 'tech-lead')
     assert.equal(secondRows.filter((r) => r.event === 'verdict' && r.status === 'reviewed' && r.verdict === 'pass').length, secondTurns > 0 ? 1 : 0, role)
     if (matching) assert.ok(secondRows.some((r) => r.event === 'review-reused' && r.tree === checkedTree))
-    if (reviewerHistory || stale || blockingCarry) {
-      const expected = matching ? [reviewerFix, shouldFix, passFix] : stale || blockingCarry ? [shouldFix] : [shouldFix, reviewerFix]
+    if (unseatedPass) assert.ok(secondRows.every((r) => r.event !== 'review-reused'), role)
+    if (reviewerHistory || stale || blockingCarry || unseatedPass) {
+      const expected = unseatedPass ? [shouldFix, passFix] : matching ? [reviewerFix, shouldFix, passFix] : stale || blockingCarry ? [shouldFix] : [shouldFix, reviewerFix]
       if (blocking) assert.deepEqual(builderTurns(f)[0].feedback.filter(({ severity }) => severity), [techMust, shouldFix])
       if (blockingCarry) {
         assert.deepEqual(builderTurns(f)[0].feedback.filter(({ severity }) => severity), [newTechMust])

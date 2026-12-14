@@ -35,7 +35,7 @@ In either mode, escalate if any scenario row otherwise needs a decision outside 
 
 `insufficient` means a named gap in the plan: say what is wrong or missing, and where. Size or effort is never a reason to return `insufficient`.
 
-`files_in_scope` must list every file the build touches, including files to delete. It fences skeleton retrieval, not edits; scope is context, not an edit fence (ADR-045).
+`files_in_scope` must list every file the build touches, including files to delete. It fences Muse skeleton retrieval, not edits; scope is context, not an edit fence (ADR-045).
 
 When the brief requires a mechanical edit to a source file that `out_of_scope` names or whose directory it names, list the file in the plan and `files_in_scope` and name the change that requires it. Mechanical source edits are limited to:
 
@@ -109,6 +109,6 @@ Give `tests` as the test of each property in the plan's order, each `{file, titl
 
 Give `files_in_scope` (the repo-relative files the build touches, tests included).
 
-If the builder has the advisor arm, give the repository-appropriate check command in `validation_lane`. `skeletonread` reads `files_in_scope` and `plan_path`; `advisor` reads `files_in_scope` and uses `validation_lane` to spot failing validation runs. A builder granted either arm is refused without `files_in_scope`; `skeletonread` also requires `plan_path`.
+If the builder has the advisor arm, give the repository-appropriate check command in `validation_lane`. Only Muse can run `skeletonread`; Pi and Claude refuse that grant. ACP startup requires `files_in_scope` for a builder granted `skeletonread` or `advisor`, and `plan_path` for `skeletonread`. These requirements apply to initial and resumed plans. The advisor uses `validation_lane` to spot failing validation runs. It reports out-of-scope edits without blocking them and skips scope notes when no scope is available.
 
 Optionally give `judge`, a one-line reason the change needs judge review. Code raises protected paths itself.

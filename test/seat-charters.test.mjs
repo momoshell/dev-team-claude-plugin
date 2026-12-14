@@ -66,7 +66,7 @@ test('CH1: the builder charter keeps the rules the loop depends on', () => {
 test('CH2: the planner charter keeps the rules the loop depends on', () => {
   const charter = body('crew/agents/planner.md')
   boilerplate(charter)
-  for (const text of [insufficient, 'It fences skeleton retrieval, not edits', 'skeletonread', 'advisor', 'failing validation runs', '## Criteria', '## Properties', '## Not machine-checked', '## Tasks', 'only changes wording in a charter, skill or doc']) has(charter, text)
+  for (const text of [insufficient, 'It fences Muse skeleton retrieval, not edits', 'Only Muse can run `skeletonread`', 'ACP startup requires `files_in_scope` for a builder granted `skeletonread` or `advisor`, and `plan_path` for `skeletonread`', 'failing validation runs', '## Criteria', '## Properties', '## Not machine-checked', '## Tasks', 'only changes wording in a charter, skill or doc']) has(charter, text)
   has(charter, 'without a line-range suffix')
   const tail = charter.split('Details keys:')[1]
   const anchors = ['The `subject` is the conventional-commit subject', '`plan_path` is a bare file path', 'Give `tests` as the test of each property', 'Give `files_in_scope` (the repo-relative files', 'If the builder has the advisor arm, give the repository-appropriate check command in `validation_lane`.', 'Optionally give `judge`']

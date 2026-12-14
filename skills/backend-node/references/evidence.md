@@ -88,9 +88,10 @@ Keep those edge rules in `erasable-ts.md` marked unbacked until measured.
 No local mutation test separately measures an interrupted child or a malformed
 usage parse after work has started.
 
-`createStreamReducer`, the `execute` result construction and `usageRow` in
-`crew/pi/extensions/subagent.ts` own the complete-or-absent and journal-null
-contract; no test pins that whole contract. In `crew/pi/extensions/subagent.test.mjs`,
+`createStreamReducer` in `crew/pi/pi-child.mjs` owns the internal usage record.
+The `execute` result construction and `usageRow` in `crew/pi/extensions/subagent.ts`
+own the public result and journal row. No test pins the whole complete-or-absent
+and journal-null contract. In `crew/pi/extensions/subagent.test.mjs`,
 `the reducer folds what the rule claims` builds a fresh reducer for each fixture
 frame and checks `usage()`: `null` for the fixtures the rule excludes, all four
 billed-token fields for the measured assistant fixture. In the same file,

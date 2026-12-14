@@ -288,9 +288,12 @@ cleanup is proven. An unpublished planless mechanical finish that reaches a
 protected path stops `raise-needs-plan`; abandon and discard it, then restart from
 the brief as a build lane. If a PR is already recorded, use the hand recovery
 above instead.
-Only the checked tree is committed. On a finish pass, a moved publishing head
-still repeats proof, review and (in `lane` mode) the suite on the new base and publishes nothing
-(`crew/finish.mjs`). A planning resume follows the normal tier loop instead:
+Only the checked tree is committed. On a post-build finish pass, a moved publishing
+head still repeats proof, review and (in `lane` mode) the suite on the new base
+and publishes nothing. `crew/loop.mjs` bounds these rechecks with `MAX_RECHECKS`
+and stops at `recheck-bound` when the limit is reached. For republishing, it
+calls `checkRepublish` in `crew/checks.mjs` to verify the checkout and live PR.
+A planning resume follows the normal tier loop instead:
 build and judge can repeat only proof after a clean, measured disjoint rebase.
 A lock-file-only overlap can skip the suite after proof and green fast checks,
 but still needs scoped review. Mechanical lanes still re-prove the rebased

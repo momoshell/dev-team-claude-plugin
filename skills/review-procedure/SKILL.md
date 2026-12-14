@@ -6,9 +6,10 @@ description: Use when running a /review session on a pull request or the local b
 # Review procedure
 
 The procedure for a `/review` session. Lane reviewers and tech-leads follow
-their seat charters instead, and the runtime puts the do-not-flag list in their
-prompts. The judgment guidance is data in `references/do-not-flag.md`; this
-skill loads it and never restates it.
+their seat charters instead. The runtime puts the do-not-flag list in ordinary
+reviewer and tech-lead prompts, not in the outward review prompt. The judgment
+guidance is data in `references/do-not-flag.md`; this skill loads it and never
+restates it.
 
 1. Read the change named by the `/review` argument, then every changed file in
    full.

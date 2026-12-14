@@ -290,7 +290,7 @@ export function acpLaunch(spec = {}) {
     bin,
     args: [],
     env: { ...env, CLAUDE_CODE_EXECUTABLE: claudeBin, CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1', CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1', ...fffEnvironment(grants, nodeBin), CREW_SCOUT: agents ? '1' : '0', ...(agents ? { CREW_SCOUT_NODE: nodeBin, CREW_SCOUT_HOOK: FFF_HOOK_PATH } : {}) },
-    mode: 'acceptEdits',
+    mode: 'default',
     sessionParams: {
       cwd,
       mcpServers: [],

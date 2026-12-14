@@ -191,12 +191,12 @@ field yet, as the subagent usage below, say so; do not treat that as the rule.
 
 ### Live usage contract
 
-In `crew/pi/extensions/subagent.ts`, `createStreamReducer` exposes complete
-usage or null when unmeasured. Internal details may contain `usage: null`;
-the public result omits the `usage` key when unmeasured. The pre-spawn budget
-refusal writes a journal row with `usage: null` via `usageRow`. It is not a
-measured zero. The contract owners are `createStreamReducer`, the `execute`
-result construction and `usageRow` in `crew/pi/extensions/subagent.ts`; no test
+`createStreamReducer` in `crew/pi/pi-child.mjs` exposes complete usage or null
+when unmeasured. Internal details may contain `usage: null`; the public result
+omits the `usage` key when unmeasured. The pre-spawn budget refusal writes a
+journal row with `usage: null` via `usageRow`. It is not a measured zero. The
+contract owners are the reducer in `crew/pi/pi-child.mjs` and the `execute`
+result construction and `usageRow` in `crew/pi/extensions/subagent.ts`. No test
 pins the whole complete-or-absent/journal contract.
 In `crew/pi/extensions/subagent.test.mjs`,
 `the reducer folds what the rule claims` builds a fresh reducer for each fixture

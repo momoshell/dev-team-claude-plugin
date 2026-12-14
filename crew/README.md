@@ -692,9 +692,14 @@ ending, add a row with each reader's expected result in
 - `checks.mjs` — suite, commit, rebase, PR.
 - `agents.mjs`, `protocols.mjs` — agent definitions, tiers, and the closed protocols.
 - `acp/`, `acp-client.mjs`, `acp-permission.mjs`, `acp-signal.mjs` — the ACP seat transport, grants and permission handling.
+- ACP modules: `crew/acp/export-entries.mjs`, `crew/acp/grants.mjs`,
+  `crew/acp/group-proof.mjs`, `crew/acp/provider.mjs`, `crew/acp/refusal.mjs`,
+  `crew/acp/resolve-binary.mjs`, `crew/acp/seat.mjs`, `crew/acp/wire.mjs`.
 - `show.mjs`, `lanes.mjs`, `steps.mjs`, `finish.mjs`, `record-pr.mjs`, `closeout.mjs`: the other verbs.
 - `reclaim.mjs` — token-fenced locks and the per-seat reservation markers the ACP client takes (`reserve`, `advance`, `clear`, `probeEvidence`).
 - `adapters/adapter-*.mjs` — per-agent launch shapes for `claude`, `pi` and `muse`.
+- Pi helpers: `crew/pi/acp-bridge.mjs`, `crew/pi/context-layout.mjs`,
+  `crew/pi/pi-child.mjs`, `crew/pi/text-bounds.mjs`.
 - `pi/extensions/`: pi arms (readgate, subagent, advisor) and shared code for Muse skeletonread.
 - `memory.mjs` — lane memory.
 - `agents/*.md`: seat definitions and default instructions.
@@ -736,9 +741,9 @@ reads shell command text only: `node -e`, `python -c` and other interpreters,
 a script file the seat writes and then runs, and aliases or functions defined
 in an earlier call can still signal any process. It guards against a seat
 stopping another lane's process by mistake; it does not contain a seat that
-means to. Like `node -e` and scripts, deliberately hidden kill spellings (such
-as quotes or `\_` separators inside an `env -S` split string) are outside the
-gate's scope, so reviewers should not flag them.
+means to. Like `node -e` and scripts, deliberately hidden kill spellings are
+outside the gate's scope. In an `env -S` split string, this means `\_` or quotes
+inside the command word (`k\_ill` or `k'i'll`), so reviewers should not flag them.
 
 ## Environment
 

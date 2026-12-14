@@ -1,9 +1,9 @@
 # Reviewer guidelines — do not flag
 
 Judgment data for reviews. The `review-procedure` skill loads it in a `/review`
-session, and `crew/lean.mjs` puts it in every lane reviewer and tech-lead
-prompt. A repository can replace this list with its own copy at
-`crew/guidelines/review-do-not-flag.md`.
+session. `crew/lean.mjs` puts it in ordinary reviewer and tech-lead prompts,
+not in the outward review prompt. A repository can replace this list with its
+own copy at `crew/guidelines/review-do-not-flag.md`.
 
 ## Do not flag
 

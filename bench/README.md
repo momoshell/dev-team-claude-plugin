@@ -18,8 +18,8 @@ yours, outside the repo. What past runs decided is under "Results so far" below.
   `~/.crew-journal-archive/dt-<lane>-*/<id>/task` archives. If a first planner prompt is
   unavailable, `plannerPromptMissing` in the manifest gives the reason; planner replay refuses
   before creating a worktree, while builder replay remains available. An absent prompt also refuses.
-- `replay-builder.mjs`, `replay-planner.mjs`, `replay-common.mjs`, `blind-review.mjs`.
-- `replay.test.mjs`, `blind-review.test.mjs` — `node --test bench/*.test.mjs`; no models or network.
+- `replay-builder.mjs`, `replay-planner.mjs`, `replay-reviewer.mjs`, `replay-common.mjs`, `blind-review.mjs`.
+- `replay.test.mjs`, `replay-reviewer.test.mjs`, `blind-review.test.mjs`: `node --test bench/*.test.mjs`; no models or network.
 
 ## Cell and arms
 

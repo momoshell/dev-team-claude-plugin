@@ -183,6 +183,7 @@ async function packageAbsent(cwd, base, file, manifest, timeoutMs, runCommand) {
 export const PROOF_TIMEOUT_DEFAULT_MS = 120_000
 export const WORKTREE_SETUP_TIMEOUT_MS = 600_000
 export const validWorktreeSetup = (value) => typeof value === 'string' && value.trim() && !value.includes('\0')
+export const validProjectDir = (dir) => typeof dir === 'string' && isAbsolute(dir) && !/\s/.test(dir)
 
 const unmeasured = (reason) => ({ status: 'unmeasured', reason })
 
@@ -196,7 +197,7 @@ function proofConfig(input) {
   if (project === undefined) return { entries: [] }
   if (!Array.isArray(project?.proof) || !project.proof.every(validProofEntry)
     || (Object.hasOwn(project, 'worktreeSetup') && !validWorktreeSetup(project.worktreeSetup))
-    || (projectDir !== undefined && (typeof projectDir !== 'string' || !isAbsolute(projectDir) || /\s/.test(projectDir)))
+    || (projectDir !== undefined && !validProjectDir(projectDir))
     || (Object.hasOwn(input, 'onboarded') && projectDir === undefined)) return unmeasured('invalid-project-config')
   return { entries: project.proof, worktreeSetup: project.worktreeSetup, projectDir }
 }

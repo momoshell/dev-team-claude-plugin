@@ -287,15 +287,17 @@ and each component below the crew root must be real directories, not symbolic
 links. The project record and project roster must be regular files, not links.
 The personal roster may still be a link. Run `crew onboard` to copy legacy
 `.crew/project.json` and `.crew/agents.json` without overwriting any external
-files. Once copied, the repository files can be deleted. For a fresh
-record or changed commands, use `crew onboard --check <draft.json>`; see the
+files. Once copied, the repository files can be deleted. After any copy,
+bare `crew onboard` validates the record; if it is not onboarded or is stale,
+the command exits 1 and points to `crew onboard --check <draft.json>`. Use
+that command for a fresh record or changed commands; see the
 [onboarding guide](../skills/crew-onboard/SKILL.md). No crew files are needed in
 the repository.
 
 Start validates the external record and saves it, its directory, the effective
 settings and the roster in `task/lean.json`. Planning resumes, proof, rechecks
 and finish use that snapshot. Recalibration affects only fresh starts. Update
-crew only between lanes. A lane that saved an onboarding hash without a
+crew only between lanes. A lane that saved an onboarding hash without a valid
 snapshot must restart from its brief to run proof or use finish `--accept`,
 `--return` or `--rebase`. Inspection, `--abandon` and `closeout` still work.
 

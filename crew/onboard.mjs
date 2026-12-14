@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url'
 import { CI_TIMEOUT_DEFAULT_MS, literalRelative, runSuite, validFastChecks, validReviewPartLines, validSuiteSlots, validTimeout } from './checks.mjs'
 import { githubRepo, RUN_OPTIONS } from './lane-core.mjs'
 import { checkpointGitEnv } from './checkpoint.mjs'
-import { entryCommand, entryValues, missingProjectSnapshot, PROOF_ENTRY_KEYS, PROOF_TIMEOUT_DEFAULT_MS, readJUnitReport, scratchWorktree, splitCommand, testState, titleHits, validProofEntry, validWorktreeSetup, WORKTREE_SETUP_TIMEOUT_MS } from './proof.mjs'
+import { entryCommand, entryValues, missingProjectSnapshot, PROOF_ENTRY_KEYS, PROOF_TIMEOUT_DEFAULT_MS, readJUnitReport, scratchWorktree, splitCommand, testState, titleHits, validProjectDir, validProofEntry, validWorktreeSetup, WORKTREE_SETUP_TIMEOUT_MS } from './proof.mjs'
 
 export const SUITE_TIMEOUT_DEFAULT_MS = 1800000
 export { WORKTREE_SETUP_TIMEOUT_MS }
@@ -97,7 +97,7 @@ function regularFile(path) {
 export const readRegular = (path, encoding) => { regularFile(path); return readFileSync(path, encoding) }
 
 function requireProjectDirectory(dir, root) {
-  if (typeof dir !== 'string' || !isAbsolute(dir) || /\s/.test(dir)) throw new Error('expected an absolute project record directory without whitespace')
+  if (!validProjectDir(dir)) throw new Error('expected an absolute project record directory without whitespace')
   const path = relative(root, dir)
   if (!path || isAbsolute(path) || path === '..' || path.startsWith(`..${sep}`)) throw new Error(`project record directory is outside ${root}`)
   for (const part of path.split(sep)) {
@@ -112,7 +112,7 @@ export function resolveProjectDir(checkout, crewRoot = join(homedir(), '.crew'),
   const parts = githubRepo(String(origin.stdout).trim())?.split('/')
   if (!parts || !parts.every((part) => /^[a-z0-9_.-]+$/.test(part) && part !== '.' && part !== '..')) throw new OnboardRefusal('not-onboarded', 'origin is not a supported GitHub repository URL; set a GitHub origin and run crew onboard')
   const dir = resolve(crewRoot, 'projects', 'github.com', ...parts)
-  if (/\s/.test(dir)) throw new OnboardRefusal('not-onboarded', `project record directory contains whitespace: ${dir}`)
+  if (!validProjectDir(dir)) throw new OnboardRefusal('not-onboarded', `project record directory contains whitespace: ${dir}`)
   try { requireProjectDirectory(dir, resolve(crewRoot)) } catch (error) { throw new OnboardRefusal('onboarding-stale', error.message) }
   return dir
 }
@@ -140,10 +140,14 @@ export function requireLaneProject(spec) {
   if (!Object.hasOwn(spec, 'onboarded')) return
   const missing = missingProjectSnapshot(spec)
   if (missing) throw new OnboardRefusal(missing.reason, missing.detail)
-  const project = validateRecord(spec.project, 'lane project snapshot')
+  let project
+  try { project = validateRecord(spec.project, 'lane project snapshot') } catch (error) {
+    if (!(error instanceof OnboardRefusal)) throw error
+    throw new OnboardRefusal(error.reason, 'lane project snapshot is invalid; restart the lane from its brief')
+  }
   const settings = projectSettings(project)
   const mismatch = project.onboarded.hash !== spec.onboarded ? 'hash'
-    : typeof spec.projectDir !== 'string' || !isAbsolute(spec.projectDir) || /\s/.test(spec.projectDir) ? 'projectDir'
+    : !validProjectDir(spec.projectDir) ? 'projectDir'
     : !Array.isArray(spec.suite?.args ?? []) || JSON.stringify(splitCommand(project.suite, spec.projectDir)) !== JSON.stringify([spec.suite?.command, ...(spec.suite?.args ?? [])]) ? 'suite'
     : settings.suiteTimeoutMs !== spec.suite?.timeoutMs ? 'suiteTimeoutMs'
     : settings.proofTimeoutMs !== spec.proofTimeoutMs ? 'proofTimeoutMs' : null
@@ -294,6 +298,11 @@ function migrateProject(checkout, projectDir, write) {
   }
   if (!regularFile(target)) {
     write('crew onboard: no project record; run crew onboard --check <draft.json>\n')
+    return 1
+  }
+  try { requireOnboarded(projectDir) } catch (error) {
+    if (!(error instanceof OnboardRefusal)) throw error
+    write(`crew onboard: ${error.reason}; run crew onboard --check <draft.json>\n`)
     return 1
   }
   write(`crew onboard: project record at ${target}\n`)

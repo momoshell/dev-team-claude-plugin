@@ -70,7 +70,10 @@ roster must be regular files, not links. The personal roster may be a link.
 If the checkout already has `.crew/project.json` or `.crew/agents.json`, run
 `crew onboard --checkout <dir>` to migrate first. It names the copies it made.
 You can then delete the repository copies; crew never uses them as a fallback.
-If there is no project record, calibrate one.
+After any copy, bare `crew onboard` validates the record; if it is not
+onboarded or is stale, the command exits 1 and points to
+`crew onboard --check <draft.json>`. If the record is missing or the command
+reports it as invalid, calibrate one.
 
 1. Pick the checkout's full suite command, such as `npm test`, and time it on a
    clean tree. If that measured cost is slow enough to matter and CI runs the

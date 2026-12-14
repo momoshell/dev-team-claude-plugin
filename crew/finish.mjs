@@ -280,16 +280,21 @@ function finishTechLeadPass(rows) {
   if (passTree) return { tree: passTree, findings: [...orderedFindings(state.open), ...orderedFindings(state.consider)].map(({ finding }) => finding) }
 }
 
+function finishCarries(prefix, blocking) {
+  const reviewerShouldFixes = finishShouldFixes(prefix, 'reviewer', blocking)
+  const techLeadPass = finishTechLeadPass(prefix)
+  const techLeadShouldFixes = techLeadPass ? [] : finishShouldFixes(prefix, 'tech-lead', blocking)
+  return { reviewerShouldFixes, techLeadPass, techLeadShouldFixes }
+}
+
 // The finish spec for a stop: the stop, the findings still open at that point of the journal, and the turn offset.
 function finishFor(d, taskDir, rows, stopped, before, plan, judge, reviewStart, laneOverlapStop) {
   const { subject, plan_path: planPath } = plan
   const prefix = rows.slice(0, before)
   const rulings = prefix.findLast((row) => row.event === 'lead-rulings')?.rulings
   const blocking = finishFindings(rows, before, judge, reviewStart)
-  const published = stopped.reason === 'published-rebase'
-  const reviewerShouldFixes = published ? [] : finishShouldFixes(prefix, 'reviewer', blocking)
-  const techLeadPass = published ? undefined : finishTechLeadPass(prefix)
-  const techLeadShouldFixes = published || techLeadPass ? [] : finishShouldFixes(prefix, 'tech-lead', blocking)
+  const { reviewerShouldFixes, techLeadPass, techLeadShouldFixes } = stopped.reason === 'published-rebase'
+    ? { reviewerShouldFixes: [], techLeadShouldFixes: [] } : finishCarries(prefix, blocking)
   // The choice for this stop is later than its verdict, unlike the imported findings.
   const overlapAccepted = laneOverlapStop === true ? rows.flatMap((row, index) => (index < before || row.stopAt === before)
     && row.event === 'lane-overlap-decision' && row.choice === 'accept' && Array.isArray(row.pairs) ? row.pairs : []) : []
@@ -1127,7 +1132,7 @@ function publishedBodySeed(rows, last, publication, recordedTier, closeout = fal
     start = Math.max(start, previousEnd + 1)
     previousEnd = end
     const techImports = new Map()
-    let carrySeeds, techLeadCarry
+    let carrySeeds
     if (readyAt >= 0) {
       // Seed blocking findings under the original seat before replaying the finish reviews.
       const resumedAt = rows.findLast((row) => row.event === 'finish-decision' && row.choice === 'return'
@@ -1145,13 +1150,11 @@ function publishedBodySeed(rows, last, publication, recordedTier, closeout = fal
           if (finding.severity === 'should-fix') techImports.set(finding, false)
         }
       }
-      const reviewerCarried = finishShouldFixes(prefix, 'reviewer', initial)
-      const techLeadPass = finishTechLeadPass(prefix)
-      const techLeadCarried = techLeadPass ? [] : finishShouldFixes(prefix, 'tech-lead', initial)
-      carrySeeds = new Set([...reviewerCarried, ...techLeadCarried])
-      mergeReviewFindings(findingState, 'reviewer', { findings: reviewerCarried }, { seed: true })
+      const { reviewerShouldFixes, techLeadPass, techLeadShouldFixes } = finishCarries(prefix, initial)
+      const techLeadCarried = [...techLeadShouldFixes, ...(techLeadPass?.findings.filter(({ severity }) => severity === 'should-fix') ?? [])]
+      carrySeeds = new Set([...reviewerShouldFixes, ...techLeadCarried])
+      mergeReviewFindings(findingState, 'reviewer', { findings: reviewerShouldFixes }, { seed: true })
       mergeReviewFindings(findingState, 'tech-lead', { findings: techLeadCarried }, { seed: true })
-      techLeadCarry = techLeadPass?.findings.filter(({ severity }) => severity === 'should-fix')
     }
     const pending = readingBody && pr.awaitingCi ? history.slice(at + 1, settled < 0 ? history.length : end) : []
     const lastPush = pending.findLastIndex((row) => row.event === 'check' && row.check === 'push' && row.result?.status === 'green')
@@ -1166,10 +1169,6 @@ function publishedBodySeed(rows, last, publication, recordedTier, closeout = fal
       const verdict = journalReview(row, logical)
       if (verdict) {
         const { role, findings, review } = verdict
-        if (i < readyAt && role === 'tech-lead' && techLeadCarry) {
-          remember(role, techLeadCarry, [])
-          techLeadCarry = undefined
-        }
         const closed = reviewClosures(review)
         remember(role, findings, closed)
         if (i < readyAt && role === 'reviewer' && techImports.size) for (const closure of closed) {
@@ -1180,7 +1179,6 @@ function publishedBodySeed(rows, last, publication, recordedTier, closeout = fal
         // Older journals could accept reversed reuse ranges. Do not seed invalid items.
         if (!closeout && Array.isArray(review?.quality)) mergeQuality(reviewQuality, role, review.quality.filter(validQualityItem))
       } else if (i < readyAt && row.event === 'review-reused' && row.role === 'tech-lead' && row.verdict === 'pass') {
-        techLeadCarry = undefined
         if (Array.isArray(row.findings)) remember('tech-lead', row.findings, [])
       } else if (!closeout && row.event === 'envelope' && row.outwardReview === true) {
         const report = row.report

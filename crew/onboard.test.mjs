@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { ONBOARD_REASONS, checkOnboarding, main, projectHash, projectSettings, requireOnboarded } from './onboard.mjs'
+import { ONBOARD_REASONS, OnboardRefusal, checkOnboarding, main, projectHash, projectSettings, requireLaneProject, requireOnboarded } from './onboard.mjs'
 import { proveTests } from './proof.mjs'
 import { git, scratchDir } from '../test/helpers.mjs'
 
@@ -216,6 +216,43 @@ function seatFixture(overrides = {}, behavior = () => ({})) {
   const deps = { crewRoot, binaries: Object.fromEntries(['claudeAcp', 'claude', 'pi', 'muse'].map((key) => [key, process.execPath])), clientFactory, write: (text) => output.push(text) }
   return { repo, draft, target, launches, output, deps }
 }
+
+test('bare onboard directs invalid records to calibration and invalid lane snapshots to restart', async () => {
+  const f = seatFixture(), argv = ['--checkout', f.repo]
+  const project = { suite: 'npm test', proof: [] }, hash = projectHash(project)
+  const valid = { ...project, onboarded: { hash } }, stale = { ...project, onboarded: { hash: 'wrong' } }
+  const legacyDir = join(f.repo, '.crew'), legacy = join(legacyDir, 'project.json')
+  mkdirSync(legacyDir)
+  for (const [path, text, reason] of [
+    [legacy, JSON.stringify(project), 'not-onboarded'],
+    [f.target, JSON.stringify(stale), 'onboarding-stale'],
+    [f.target, '{', 'onboarding-stale'],
+  ]) {
+    writeFileSync(path, text)
+    const status = await main(argv, f.deps)
+    if (path === legacy) assert.equal(readFileSync(f.target, 'utf8'), text)
+    assert.equal(status, 1)
+    const output = f.output.splice(0)
+    assert.ok(output.includes(`crew onboard: ${reason}; run crew onboard --check <draft.json>\n`))
+    assert.doesNotMatch(output.join(''), /project record at/)
+  }
+  writeFileSync(f.target, JSON.stringify(valid))
+  assert.equal(await main(argv, f.deps), 0)
+  assert.deepEqual(f.output, [`crew onboard: project record at ${f.target}\n`])
+
+  for (const [value, reason] of [
+    [42, 'onboarding-stale'],
+    [{ ...valid, verificationBoundary: { policy: 'bad' } }, 'onboarding-stale'],
+    [project, 'not-onboarded'],
+    [stale, 'onboarding-stale'],
+  ]) {
+    assert.throws(() => requireLaneProject({ onboarded: hash, project: value }), {
+      constructor: OnboardRefusal,
+      reason,
+      message: `${reason}: lane project snapshot is invalid; restart the lane from its brief`,
+    })
+  }
+})
 
 test('crew onboard refuses and writes no record when the planner seat cell is unavailable', async () => {
   for (const [agent, model, failure, text] of [

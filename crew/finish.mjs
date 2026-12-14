@@ -43,7 +43,7 @@ import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 import { FINISH_REVIEW_ROUNDS, checkRepublish, composeLanePrBody, openPullRequest, proofRetryTimeoutMs, runSuite, validTimeout, withoutIssueTokens } from './checks.mjs'
-import { HEX_OID, LANE, RUN_OPTIONS, buildHow, describeError, finishFindingRole, isObject, mergeReviewFindings, oneLine, parseJournalRows, sleepSync, validOid, within } from './lane-core.mjs'
+import { HEX_OID, LANE, RUN_OPTIONS, buildHow, describeError, finishFindingRole, isObject, mergeReviewFindings, openPointLine, parseJournalRows, sleepSync, validOid, within } from './lane-core.mjs'
 import { chainGuidance, journalState, overlapDecision, stopDetails } from './lean-source.mjs'
 import { AGENT_ROLES, TIERS, markdownSection, mergeQuality, validateEnvelope, validOutwardReport, validQualityItem } from './protocols.mjs'
 import { LAUNCH_PENDING, deadRun, parsePidRecord, pidRecord, probeAlive, provenQuiet, writeRunPid } from './run-pid.mjs'
@@ -237,15 +237,15 @@ function journalReview(row, pending) {
   }
 }
 
-function finishReviewerShouldFixes(rows, { findings, findingsRole }) {
+function finishShouldFixes(rows, role, { findings, findingsRole }) {
   const state = { open: new Map(), order: 0 }, pending = new Map()
   for (const row of rows) {
     const verdict = journalReview(row, pending)
-    if (verdict?.role === 'reviewer') mergeReviewFindings(state, 'reviewer', {
+    if (verdict?.role === role) mergeReviewFindings(state, role, {
       findings: verdict.findings.filter((finding) => typeof finding?.id === 'string'), closed: reviewClosures(verdict.review),
     })
   }
-  const seeded = new Set(findings.filter((finding) => finding?.severity === 'should-fix' && finishFindingRole(finding, findingsRole) === 'reviewer').map(({ id }) => id))
+  const seeded = new Set(findings.filter((finding) => finding?.severity === 'should-fix' && finishFindingRole(finding, findingsRole) === role).map(({ id }) => id))
   return orderedFindings(state.open).map(({ finding }) => finding).filter(({ id }) => !seeded.has(id))
 }
 
@@ -287,8 +287,9 @@ function finishFor(d, taskDir, rows, stopped, before, plan, judge, reviewStart, 
   const rulings = prefix.findLast((row) => row.event === 'lead-rulings')?.rulings
   const blocking = finishFindings(rows, before, judge, reviewStart)
   const published = stopped.reason === 'published-rebase'
-  const reviewerShouldFixes = published ? [] : finishReviewerShouldFixes(prefix, blocking)
+  const reviewerShouldFixes = published ? [] : finishShouldFixes(prefix, 'reviewer', blocking)
   const techLeadPass = published ? undefined : finishTechLeadPass(prefix)
+  const techLeadShouldFixes = published || techLeadPass ? [] : finishShouldFixes(prefix, 'tech-lead', blocking)
   // The choice for this stop is later than its verdict, unlike the imported findings.
   const overlapAccepted = laneOverlapStop === true ? rows.flatMap((row, index) => (index < before || row.stopAt === before)
     && row.event === 'lane-overlap-decision' && row.choice === 'accept' && Array.isArray(row.pairs) ? row.pairs : []) : []
@@ -297,6 +298,7 @@ function finishFor(d, taskDir, rows, stopped, before, plan, judge, reviewStart, 
     stop: { reason: stopped.reason, observation: stopped.observation ?? null },
     ...blocking,
     ...(reviewerShouldFixes.length ? { reviewerShouldFixes } : {}),
+    ...(techLeadShouldFixes.length ? { techLeadShouldFixes } : {}),
     ...(techLeadPass ? { techLeadPassTree: techLeadPass.tree } : {}),
     ...(techLeadPass?.findings.length ? { techLeadPassFindings: techLeadPass.findings } : {}),
     ...(Array.isArray(rulings) && rulings.length ? { rulings } : {}),
@@ -1083,6 +1085,19 @@ function publishedBuild(rows, last, prRow, tier) {
   return { expectedHead: head, onto, reviewed, buildId: build.id, tests: build.parsed.details.tests ?? [], builderSummary }
 }
 
+function legacyClosureKeys(openEntries, techImports, body) {
+  // Before #2810 the reviewer could close imported tech-lead points. Trust
+  // that closure only if the measured body confirms it, not a scan marker.
+  if (typeof body !== 'string' || !body.startsWith('## Summary\nPurpose: ') || !markdownSection(body, '## Verification')) return []
+  const section = markdownSection(body, '## Open points')
+  const points = section.trimEnd().split('\n').slice(1)
+  const candidates = new Set(openEntries.filter(([, { finding }]) => techImports.get(finding)).map(([key]) => key))
+  if (!candidates.size || (section && (!points.length || !points.every((line) => /^- (?:should-fix|consider|outward docs): /.test(line))))) return []
+  const rendered = openEntries.filter(([key]) => !candidates.has(key)).map(([, { finding }]) => openPointLine(finding)).sort()
+  // Each removed entry subtracts one line; matching counts rules out the unfiltered replay.
+  return isDeepStrictEqual(rendered, points.filter((line) => line.startsWith('- should-fix: ')).sort()) ? candidates : []
+}
+
 // Replay each completed publication once. CI repairs belong to the publication they settled.
 // Without a done CI verdict, closeout reads through the last successful repair push, or the body write.
 function publishedBodySeed(rows, last, publication, recordedTier, closeout = false) {
@@ -1112,7 +1127,7 @@ function publishedBodySeed(rows, last, publication, recordedTier, closeout = fal
     start = Math.max(start, previousEnd + 1)
     previousEnd = end
     const techImports = new Map()
-    let techLeadCarry
+    let carrySeeds, techLeadCarry
     if (readyAt >= 0) {
       // Seed blocking findings under the original seat before replaying the finish reviews.
       const resumedAt = rows.findLast((row) => row.event === 'finish-decision' && row.choice === 'return'
@@ -1130,9 +1145,13 @@ function publishedBodySeed(rows, last, publication, recordedTier, closeout = fal
           if (finding.severity === 'should-fix') techImports.set(finding, false)
         }
       }
-      techLeadCarry = finishTechLeadPass(prefix)?.findings.filter(({ severity }) => severity === 'should-fix')
-      const carried = finishReviewerShouldFixes(prefix, initial)
-      mergeReviewFindings(findingState, 'reviewer', { findings: carried }, { seed: true })
+      const reviewerCarried = finishShouldFixes(prefix, 'reviewer', initial)
+      const techLeadPass = finishTechLeadPass(prefix)
+      const techLeadCarried = techLeadPass ? [] : finishShouldFixes(prefix, 'tech-lead', initial)
+      carrySeeds = new Set([...reviewerCarried, ...techLeadCarried])
+      mergeReviewFindings(findingState, 'reviewer', { findings: reviewerCarried }, { seed: true })
+      mergeReviewFindings(findingState, 'tech-lead', { findings: techLeadCarried }, { seed: true })
+      techLeadCarry = techLeadPass?.findings.filter(({ severity }) => severity === 'should-fix')
     }
     const pending = readingBody && pr.awaitingCi ? history.slice(at + 1, settled < 0 ? history.length : end) : []
     const lastPush = pending.findLastIndex((row) => row.event === 'check' && row.check === 'push' && row.result?.status === 'green')
@@ -1174,20 +1193,10 @@ function publishedBodySeed(rows, last, publication, recordedTier, closeout = fal
         outward = report
         closedDocs.clear()
       }
-      if (i === readyAt && techImports.size && typeof row.body === 'string' && row.body.startsWith('## Summary\nPurpose: ') && markdownSection(row.body, '## Verification')) {
-        // Before #2810 the reviewer could close imported tech-lead points. Trust
-        // that closure only if the measured body confirms it, not a scan marker.
-        const section = markdownSection(row.body, '## Open points')
-        const points = section.trimEnd().split('\n').slice(1)
-        const candidates = new Set([...open].filter(([, { finding }]) => techImports.get(finding)).map(([key]) => key))
-        if (candidates.size && (!section || points.length && points.every((line) => /^- (?:should-fix|consider|outward docs): /.test(line)))) {
-          const rendered = [...open].filter(([key]) => !candidates.has(key)).map(([, { finding }]) =>
-            `- should-fix: ${oneLine(finding.summary)} (${oneLine(finding.location)})`).sort()
-          // Each removed entry subtracts one line; matching counts rules out the unfiltered replay.
-          if (isDeepStrictEqual(rendered, points.filter((line) => line.startsWith('- should-fix: ')).sort())) {
-            for (const key of candidates) open.delete(key)
-          }
-        }
+      if (i === readyAt && techImports.size) {
+        // Legacy bodies omitted these carry seeds, but could list a re-reported finding.
+        const entries = [...open].filter(([, { finding }]) => !carrySeeds.has(finding))
+        for (const key of legacyClosureKeys(entries, techImports, row.body)) open.delete(key)
       }
     }
     if (closeout) continue

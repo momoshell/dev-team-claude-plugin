@@ -13,6 +13,7 @@ export function sleepSync(ms) {
 export const LANE = /^[a-z0-9][a-z0-9-]{0,62}$/
 export const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
 export const oneLine = (value) => String(value ?? '').replace(/\s*[\r\n]+\s*/g, ' ').trim()
+export const openPointLine = (f) => `- ${f.outwardId ? 'outward docs' : f.severity}: ${oneLine(f.summary)} (${oneLine(f.location)})`
 export const buildHow = ({ summary, details }, prior) => [prior, oneLine(details.summary) || oneLine(summary)].filter(Boolean).join(' — ')
 export function parseJournalRows(text, refuse) {
   const rows = []

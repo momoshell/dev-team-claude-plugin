@@ -38,7 +38,7 @@ import { captureCheckpoint, measureWorktreeTree } from './checkpoint.mjs'
 import {
   CHECK_REASONS, DIRTY_PATHS_MAX, FINISH_REVIEW_ROUNDS, checkRepublish, ciActions, commitChanges, diagnoseCi, openPullRequest, parseStatus, predictConflict, proofRetryTimeoutMs, pushCiRepair, pushRepublish, rebaseBranch, retryRefLock, runSuite, updateRepublishedBody, validFastChecks, validGenerated, validReviewPartLines, validSuiteSlots, validTimeout, waitForRequiredChecks,
 } from './checks.mjs'
-import { HEX_OID, buildHow, describeError as describe, finishFindingRole, GIT_STATUS_ARGS, gitRepoState, isObject as object, mergeReviewFindings, oneLine, parseJournalRows, REPO_VIOLATIONS, REVIEW_DIFF_FLAGS, validOid } from './lane-core.mjs'
+import { HEX_OID, buildHow, describeError as describe, finishFindingRole, GIT_STATUS_ARGS, gitRepoState, isObject as object, mergeReviewFindings, oneLine, openPointLine, parseJournalRows, REPO_VIOLATIONS, REVIEW_DIFF_FLAGS, validOid } from './lane-core.mjs'
 import { readLaneOverlap } from './lane-overlap.mjs'
 import { OnboardRefusal, readRegular, requireOnboarded, SUITE_TIMEOUT_DEFAULT_MS, validEnvironmentSignatures, validProtectedPaths, validSuiteGate } from './onboard.mjs'
 import { prepareBaseProof, projectBlob, PROJECT_PATH, PROOF_TIMEOUT_DEFAULT_MS, proveTests, withBaseWorktree } from './proof.mjs'
@@ -428,7 +428,7 @@ function renderLaneBody({ spec, tier, open, outward, closedDocs, reviewQuality, 
         : republish ? ['Proof: no test was named for this build.'] : !isFinish && !testsRequired ? ['Proof: no criterion is machine-checked.'] : ['Proof: unmeasured.']),
     ...suiteLines,
     ...outwardLines,
-    ...(open.length ? ['', '## Open points', ...open.map((f) => `- ${f.outwardId ? 'outward docs' : f.severity}: ${oneLine(f.summary)} (${oneLine(f.location)})`)] : []),
+    ...(open.length ? ['', '## Open points', ...open.map(openPointLine)] : []),
     ...(quality.length ? ['', '## Quality', ...quality] : []),
     ...planSections.flatMap((section) => ['', section]),
   ].join('\n')
@@ -610,6 +610,8 @@ export async function runLoop(spec, deps = {}) {
     && (fin.findingsRole === undefined || fin.findingsRole === 'tech-lead')
     && (fin.reviewerShouldFixes === undefined || (Array.isArray(fin.reviewerShouldFixes)
       && fin.reviewerShouldFixes.every((finding) => finding?.severity === 'should-fix' && validOpenFinding('reviewer', finding))))
+    && (fin.techLeadShouldFixes === undefined || (Array.isArray(fin.techLeadShouldFixes)
+      && fin.techLeadShouldFixes.every((finding) => finding?.severity === 'should-fix' && validOpenFinding('tech-lead', finding))))
     && (fin.techLeadPassTree === undefined || validOid(fin.techLeadPassTree))
     && (fin.techLeadPassFindings === undefined || (fin.techLeadPassTree !== undefined && Array.isArray(fin.techLeadPassFindings)
       && fin.techLeadPassFindings.every((finding) => validOpenFinding('tech-lead', finding))))
@@ -721,6 +723,7 @@ export async function runLoop(spec, deps = {}) {
   const omitted = (role, details) => Number.isSafeInteger(details.findings_omitted) && details.findings_omitted > 0 ? [{ id: 'findings-omitted', role, count: details.findings_omitted, summary: `The ${role} listed ${details.findings.length} findings and omitted ${details.findings_omitted} more; fix the listed ones and check the same code for the omitted ones.` }] : []
   for (const finding of priorFindings) mergeReviewFindings(findingState, importedTechFindings.has(finding) ? 'tech-lead' : 'reviewer', { findings: [finding] }, { seed: true })
   mergeReviewFindings(findingState, 'reviewer', { findings: reviewerShouldFixes }, { seed: true })
+  if (isFinish && fin.techLeadShouldFixes) mergeReviewFindings(findingState, 'tech-lead', { findings: fin.techLeadShouldFixes }, { seed: true })
   for (const { role, finding } of bodySeed?.findings ?? []) mergeReviewFindings(findingState, role, { findings: [finding] }, { seed: true })
   const reviewQuality = new Map()
   for (const [role, items] of Object.entries(bodySeed?.quality ?? {})) mergeQuality(reviewQuality, role, items)

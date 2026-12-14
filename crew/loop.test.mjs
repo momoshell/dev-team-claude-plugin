@@ -1790,13 +1790,15 @@ test('a finish consult distinguishes imported tech-lead findings from reviewer f
   const reviewerClosed = { ...closed, summary: 'Closed reviewer fix' }
   const passFix = { ...shouldFix, id: 'T4', summary: 'Tech-lead pass fix' }
   const techMust = { ...finding, summary: 'Tech-lead blocker' }
+  const newTechMust = { ...techMust, id: 'T5', summary: 'New tech-lead blocker' }
+  const secondBlock = { verdict: 'changes-needed', findings: [newTechMust] }
   for (const [role, priorTree, secondTurns] of [
     ['reviewer'], ['tech-lead'], ['mixed'],
-    ['missing', null, 1], ['stale', 'd'.repeat(40), 1], ['matching', checkedTree, 0], ['blocking', null, 1],
+    ['missing', null, 1], ['stale', 'd'.repeat(40), 1], ['matching', checkedTree, 0], ['blocking', null, 1], ['blocking-carry', null, 1],
     ['unseated', null, 0], ['failed', null, 1], ['changes-needed', null, 2],
   ]) {
     const consult = secondTurns === undefined
-    const matching = role === 'matching', blocking = role === 'blocking', stale = role === 'stale'
+    const matching = role === 'matching', blocking = role === 'blocking', stale = role === 'stale', blockingCarry = role === 'blocking-carry'
     const reviewerHistory = matching || blocking
     const pass = { verdict: 'pass', findings: [passFix, consider] }
     const root = scratchDir(), task = join(root, 'dt-lane', 'lane', 'task')
@@ -1832,13 +1834,20 @@ test('a finish consult distinguishes imported tech-lead findings from reviewer f
           { event: 'verdict', status: 'reviewed', role: 'tech-lead', ...pass },
         ]),
         ...(matching ? [{ event: 'review-reused', role: 'tech-lead', verdict: 'pass', tree: checkedTree }] : []),
-        ...(blocking ? [
-          { event: 'verdict', status: 'reviewed', role: 'tech-lead', verdict: 'changes-needed', findings: [techMust, shouldFix] },
+        ...(blocking || blockingCarry ? [
+          { event: 'verdict', status: 'reviewed', role: 'tech-lead', verdict: 'changes-needed', findings: blocking ? [techMust, shouldFix] : [techMust, shouldFix, closed] },
+          ...(blockingCarry ? [
+            { event: 'stage-start', stage: 'second-review' },
+            { event: 'stage-end', stage: 'second-review', outcome: { envelope: { status: 'done', details: {
+              ...secondBlock, closed: [techMust, closed].map(({ id }) => ({ id, evidence: 'fixed' })),
+            } } } },
+            { event: 'verdict', status: 'reviewed', role: 'tech-lead', ...secondBlock },
+          ] : []),
           { event: 'verdict', status: 'stopped', stage: 'build', reason: 'round-bound' },
         ] : [{ event: 'verdict', status: 'stopped', stage: 'second-review', reason: 'seat-unmeasured', observation: { role: 'tech-lead' } }]),
       ]),
     ]
-    writeFileSync(join(task, 'lean.json'), JSON.stringify({ ...fakes().spec, cwd: root, taskDir: task, tier: consult || blocking ? 'judge' : 'build' }))
+    writeFileSync(join(task, 'lean.json'), JSON.stringify({ ...fakes().spec, cwd: root, taskDir: task, tier: consult || blocking || blockingCarry ? 'judge' : 'build' }))
     writeFileSync(join(task, 'planner-1.json'), JSON.stringify(planner))
     writeFileSync(join(task, 'journal.jsonl'), `${rows.map((row) => JSON.stringify(row)).join('\n')}\n`)
     finishLane({ lane: 'lane', root, deps: { platform: 'linux', log: () => {}, spawnDetached: () => 4242 } })
@@ -1850,7 +1859,7 @@ test('a finish consult distinguishes imported tech-lead findings from reviewer f
         if (v.role === 'reviewer' && v.details.verdict === 'changes-needed') {
           v.details.findings = [{ ...finding, id: 'T1' }]
           v.details.closed = role === 'mixed' ? [{ id: 'R2', evidence: 'fixed' }] : []
-        } else if ((reviewerHistory && v.role === 'reviewer') || ((blocking || stale) && v.role === 'tech-lead')) {
+        } else if ((reviewerHistory && v.role === 'reviewer') || ((blocking || stale || blockingCarry) && v.role === 'tech-lead')) {
           v.details.closed = v.details.closed.filter(({ id }) => id !== shouldFix.id)
         }
         return v
@@ -1888,9 +1897,13 @@ test('a finish consult distinguishes imported tech-lead findings from reviewer f
     const secondRows = f.rows.slice(0, ready).filter((r) => r.role === 'tech-lead')
     assert.equal(secondRows.filter((r) => r.event === 'verdict' && r.status === 'reviewed' && r.verdict === 'pass').length, secondTurns > 0 ? 1 : 0, role)
     if (matching) assert.ok(secondRows.some((r) => r.event === 'review-reused' && r.tree === checkedTree))
-    if (reviewerHistory || stale) {
-      const expected = matching ? [reviewerFix, shouldFix, passFix] : stale ? [shouldFix] : [shouldFix, reviewerFix]
+    if (reviewerHistory || stale || blockingCarry) {
+      const expected = matching ? [reviewerFix, shouldFix, passFix] : stale || blockingCarry ? [shouldFix] : [shouldFix, reviewerFix]
       if (blocking) assert.deepEqual(builderTurns(f)[0].feedback.filter(({ severity }) => severity), [techMust, shouldFix])
+      if (blockingCarry) {
+        assert.deepEqual(builderTurns(f)[0].feedback.filter(({ severity }) => severity), [newTechMust])
+        assert.deepEqual(f.requests.find((r) => r.role === 'tech-lead').feedback, [shouldFix])
+      }
       if (stale) {
         assert.deepEqual(f.requests.find((r) => r.role === 'tech-lead').feedback, [shouldFix, passFix])
         assert.ok(secondRows.filter((r) => r.event === 'review-reused').every((r) => r.tree === checkedTree), 'only reuse the fresh pass')
@@ -2009,7 +2022,7 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
   const hand = republish?.startsWith('hand-'), ci = republish === 'hand-ci'
   const mechanical = adopted === 'mechanical', repaired = republish === 'ci-repaired'
   const fixRetry = ['questionless', 'lead-bounce'].includes(republish)
-  const finishHistory = ['legacy', 'legacy-scanned', 'modern'].includes(republish), modern = republish === 'modern'
+  const finishHistory = ['legacy', 'legacy-scanned', 'modern'].includes(republish), modern = republish === 'modern', legacyScanned = republish === 'legacy-scanned'
   const dirtyPaths = diagnosis === 'dirty' ? Array.from({ length: DIRTY_PATHS_MAX + 3 }, (_, i) => `gone-${String(i).padStart(2, '0')}`) : []
   const flake = ['flaky', 'repeated'].includes(diagnosis), signature = 'test environment offline'
   const ciStop = diagnosis === 'repeated' ? 'red-after-environment-rerun' : diagnosis === 'same' ? 'ci-base-red'
@@ -2055,7 +2068,7 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
     subject: 'fix(crew): returned build', plan_path: planPath, tests: [named], files_in_scope: ['lib.mjs', 'build.txt', named.file, 'return.txt'],
   } }
   const spec = { ...fakes().spec, cwd, taskDir, suite: { command: process.execPath, args: ['--test', named.file] },
-    ...(hand ? { fastChecks: ['node --check lib.mjs'], tier: 'judge' } : mechanical ? { tier: 'mechanical' } : modern ? { tier: 'judge' } : {}),
+    ...(hand ? { fastChecks: ['node --check lib.mjs'], tier: 'judge' } : mechanical ? { tier: 'mechanical' } : modern || legacyScanned ? { tier: 'judge' } : {}),
     ...(ci || repaired ? { suiteGate: 'ci', ciTimeoutMs: 90_000, environmentSignatures: [signature] } : {}),
   }
   const history = [
@@ -2150,10 +2163,12 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
   const oldNotes = 'Historical builder notes', newNotes = 'Notes from resolving the conflict'
   const techPoint = { ...closed, summary: 'Imported tech-lead point' }
   const techOnly = { ...techPoint, id: 'tech-only', summary: 'Tech-lead point with no reviewer counterpart' }
-  const finishPoints = [
+  const reviewerCarry = { ...surviving, id: 'reviewer-carry', summary: 'Reviewer point not listed by the legacy finish' }
+  const readyPoints = [
     ...(modern ? [techPoint, techOnly].map((finding) => ({ role: 'tech-lead', finding })) : []),
     ...[surviving, resolved].map((finding) => ({ role: 'reviewer', finding })),
   ]
+  const finishPoints = legacyScanned ? [{ role: 'reviewer', finding: reviewerCarry }, { role: 'tech-lead', finding: techOnly }, ...readyPoints] : readyPoints
   if (hand) {
     writeFileSync(join(taskDir, '..', 'crew.json'), JSON.stringify({ members: { builder: { agent: 'pi' } } }))
     history.splice(ci ? 1 : 2, history.length, { event: 'verdict', status: 'stopped', ...STOP })
@@ -2179,6 +2194,10 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
       const techReview = { verdict: 'pass', findings: [], closed: [closure(finding)] }
       const scan = { role: 'reviewer', id: 'lane.reviewer.8', status: 'done', summary: 'Scanned', details: { items: [] } }
       history.splice(3, 3,
+        ...(legacyScanned ? [
+          { event: 'verdict', status: 'reviewed', verdict: 'pass', findings: [reviewerCarry] },
+          { event: 'verdict', status: 'reviewed', role: 'tech-lead', verdict: 'changes-needed', findings: [{ ...finding, id: 'T2' }, techOnly] },
+        ] : []),
         ...(modern ? [{ event: 'verdict', status: 'reviewed', verdict: 'changes-needed', findings: [reviewerBlocker, closed] }] : []),
         { event: 'verdict', status: 'reviewed', role: 'tech-lead', verdict: 'changes-needed', findings: modern ? [finding, techPoint, techOnly] : [finding, techPoint] },
         { event: 'verdict', status: 'stopped', stage: 'second-review', ...STOP },
@@ -2199,11 +2218,16 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
         ] : []))
       const readyBody = ['## Summary', 'Purpose: Check the published change.', 'How: Built the change.', '', '## Verification', 'Proof: green.',
         ...(republish === 'legacy' ? [] : ['', '## Outward review', 'No items.']), '', '## Open points',
-        ...finishPoints.map(({ finding }) => `- should-fix: ${finding.summary} (${finding.location})`)].join('\n')
+        ...readyPoints.map(({ finding }) => `- should-fix: ${finding.summary} (${finding.location})`)].join('\n')
       history.splice(-2, 2,
         { event: 'finish-ready', status: 'ready-for-operator', head, subject: planner.details.subject, body: readyBody, reviewRounds: 1 },
         { event: 'pr', stage: 'publish', pr }, { event: 'finish-decision', choice: 'accept' })
       assert.deepEqual(publishedOpenFindings(history, spec.tier), finishPoints.map(({ finding }) => finding), republish)
+      if (legacyScanned) {
+        const readyWithTech = history.map((row) => row.event === 'finish-ready'
+          ? { ...row, body: `${readyBody}\n- should-fix: ${techPoint.summary} (${techPoint.location})` } : row)
+        assert.deepEqual(publishedOpenFindings(readyWithTech, spec.tier), [techPoint, ...finishPoints.map(({ finding }) => finding)])
+      }
     }
   }
   const outwardSection = (text) => text.split('## Outward review\n')[1]?.split('\n\n')[0]

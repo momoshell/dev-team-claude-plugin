@@ -6,7 +6,7 @@ and records it ([ADR-052](../docs/adr/adr-052-agents-do-the-work.md)).
 plan, superseded by this README.
 
 ```
-crew onboard (--check <draft.json> | --seats) [--checkout <dir>] # calibrate the checkout or probe its seats
+crew onboard [--check <draft.json> | --seats] [--checkout <dir>] # migrate, calibrate or probe seats
 crew start <brief.md> [--checkout <dir>] [--allow-red-base] # worktree + journal + a detached lane
 crew lanes [--all] [--json]                          # list lanes from their journals
 crew steps [--since <ISO date>] [--json]             # report lane steps, stops and conflict paths
@@ -151,7 +151,7 @@ On non-finish build lanes in `lane` mode, once all reviews return a valid `chang
 
 A fix turn carries the red results back to the builder, then repeats configured fast checks, proof, the suite in `lane` mode, and any needed reviews. In build, judge and finish runs, each review role reuses its own latest verdict and findings if it passed the same tree id earlier in that run. A finish pass also reuses the tech-lead's latest journaled pass and its open findings on the same checked tree from before the stop, unless the stop was `published-rebase` or the pre-check refresh moves the base. Reuse journals `review-reused` with the role, tree and `pass` verdict, without seating the role or spending a review round or reserve review. A changed tree, a base move before review, or a latest verdict of `changes-needed` still requires review. When the tree changes, the earlier tech-lead should-fixes stay open until the tech-lead closes them, even if no fresh tech-lead review runs. If a fresh review runs, the tech-lead receives those points. Under [ADR-054 §1](../docs/adr/adr-054-each-tier-runs-its-own-loop.md), a red suite or proof with at least 30 seconds of run sleep credit (`sleep_credited_s`) gets one unchanged-tree re-run. Smaller credits still extend the time budget and are journaled, but do not trigger a sleep re-run. Both attempts are journaled. If the sleep re-run is also red, the lane stops with `red-after-sleep-rerun`.
 
-Optional `environmentSignatures` in `.crew/project.json` lists non-blank strings such as `PoolTimedOut`. If a suite ends red with `exit-nonzero` and a literal signature occurs in stdout or stderr, the loop re-runs the suite once on the unchanged tree before spending a builder turn. Host sleep takes precedence and the two rules never stack. Another matching `exit-nonzero` red stops with `red-after-environment-rerun`; other second results follow their ordinary paths. The second check row names the triggering `environmentSignature`, and a green re-run is reported in the PR. This applies in `lane` mode in every tier and finish, including publishing rechecks, not to proof. An absent or empty list changes nothing. `crew onboard` validates and keeps the list without hashing it. `crew start` snapshots it for the lane and its finish passes; edits do not affect lanes already started.
+Optional `environmentSignatures` in the project record lists non-blank strings such as `PoolTimedOut`. If a suite ends red with `exit-nonzero` and a literal signature occurs in stdout or stderr, the loop re-runs the suite once on the unchanged tree before spending a builder turn. Host sleep takes precedence and the two rules never stack. Another matching `exit-nonzero` red stops with `red-after-environment-rerun`; other second results follow their ordinary paths. The second check row names the triggering `environmentSignature`, and a green re-run is reported in the PR. This applies in `lane` mode in every tier and finish, including publishing rechecks, not to proof. An absent or empty list changes nothing. `crew onboard` validates and keeps the list without hashing it. `crew start` snapshots it for the lane and its finish passes; edits do not affect lanes already started.
 
 Only the first check round of each start run or finish pass refreshes the base before proof. An unchanged base adds only fetch and base measurement, and still consumes that run's refresh. Later proof retries, review fixes and suite repairs start checks on the held base, including repairs after a publishing recheck. A new finish pass gets its own first-round refresh. If the base moved, the loop temporarily commits the measured lane paths, rebases through the existing ignored/generated-file rules, then soft-resets onto the new base, leaving the build uncommitted. Proof's old source is that fresh base. The next review stays full and counted; earlier findings remain, but delta/reserve/recheck scopes do not. The `pre-check-base-move` journal row records old/new base and review intent. This move grants no rounds and spends none of `MAX_RECHECKS`. A dropped change stops `nothing-to-commit` before checks; a terminal fetch failure stops before snapshotting, with the existing ref-lock retries.
 
@@ -171,7 +171,7 @@ The loop stops `recheck-bound` if it needs another counted publishing recheck af
 
 ### Choose the suite gate
 
-Set `suiteGate` in `.crew/project.json` to `lane` (the default) or `ci`. Choose
+Set `suiteGate` in the project record to `lane` (the default) or `ci`. Choose
 `ci` only when required PR checks run the suite. Personal `~/.crew/settings.json`
 can force `lane` for all new lanes with `{"suiteGate": "lane"}`; any other
 personal `suiteGate` value makes `crew start` refuse before creating a worktree.
@@ -257,9 +257,9 @@ if available. The pass runs fast checks and the local suite in lane mode, or
 fast checks and the required PR checks in CI mode. `--rebase` does not resume a
 stopped lane.
 
-`crew start`, `crew finish --return` and `crew finish --rebase` honor the owning
-project's current `maxActiveLanes`. Return checks lane state before admission;
-return and rebase do not count the target lane against the cap. On
+`crew start` uses the project record's current `maxActiveLanes`. Return and
+rebase use the cap saved at the lane's start and do not count that lane against
+it. Return checks lane state before admission. On
 `max-active-lanes`, retry when a slot frees. On `lane-admission-busy`, retry after
 the other admission finishes. The 30-second wait is for the admission lock, not
 a free slot. With no cap set, no admission lock is taken.
@@ -278,10 +278,30 @@ and lists the paths without unstaging them. The loop skips proof and review and
 leaves the PR body alone. CI still gets the signature rerun and base comparison,
 but no builder repair turn.
 
-### Lane suite settings
+### Project record and lane settings
 
-Set `maxActiveLanes` in the owning checkout's `.crew/project.json` to a positive
-safe integer to cap active lanes sharing a Git common directory. Crew counts
+Crew stores project settings in `~/.crew/projects/github.com/<owner>/<repo>/project.json`.
+The directory comes from the checkout's GitHub `origin`, with owner and repo
+lowercased. Missing or non-GitHub origins are refused. The record directory
+and each component below the crew root must be real directories, not symbolic
+links. The project record and project roster must be regular files, not links.
+The personal roster may still be a link. Run `crew onboard` to copy legacy
+`.crew/project.json` and `.crew/agents.json` without overwriting any external
+files. Once copied, the repository files can be deleted. For a fresh
+record or changed commands, use `crew onboard --check <draft.json>`; see the
+[onboarding guide](../skills/crew-onboard/SKILL.md). No crew files are needed in
+the repository.
+
+Start validates the external record and saves it, its directory, the effective
+settings and the roster in `task/lean.json`. Planning resumes, proof, rechecks
+and finish use that snapshot. Recalibration affects only fresh starts. Update
+crew only between lanes. A lane that saved an onboarding hash without a
+snapshot must restart from its brief to run proof or use finish `--accept`,
+`--return` or `--rebase`. Inspection, `--abandon` and `closeout` still work.
+
+Set `maxActiveLanes` in the project record to a positive safe integer to cap
+active lanes sharing a Git common directory. Return and rebase use the cap
+saved at start. Crew counts
 live or unproven starters, reserved launches and active runs, including returns
 and rebase claims. Ordinary `ci` waits and ended lanes without an active claim
 do not count. At the cap, admission refuses with `max-active-lanes`.
@@ -291,11 +311,11 @@ slots until it reserves one with a `start-locator` journal row. It releases the
 lock before launching the lane. The lock serializes admission, not execution:
 `lane-admission-busy` means the lock wait expired, not that all slots are taken.
 
-Set `suiteLock` to `true` in `.crew/project.json` to queue project suites across lane processes and worktrees. For every lane started on this machine, set `{"suiteLock": true}` in `~/.crew/settings.json`. Either key being `true` enables the lock; a missing or `false` personal key leaves the project value in charge. The preference applies across repositories, but the lock lives in the Git common directory, so repositories with separate common directories do not queue each other.
+Set `suiteLock` to `true` in the project record to queue project suites across lane processes and worktrees. For every lane started on this machine, set `{"suiteLock": true}` in `~/.crew/settings.json`. Either key being `true` enables the lock; a missing or `false` personal key leaves the project value in charge. The preference applies across repositories, but the lock lives in the Git common directory, so repositories with separate common directories do not queue each other.
 
-Set `suiteSlots` only in `.crew/project.json`, to an integer from 1 to 8 (default 1). With the lock on, a suite takes any free slot up to its lane's count or waits without a guaranteed order. Without the lock, the count is still validated but has no effect. Slot 1 keeps the original directory and epoch records; older runners use only that slot. With different counts, the largest count among the locked lanes bounds concurrency.
+Set `suiteSlots` only in the project record, to an integer from 1 to 8 (default 1). With the lock on, a suite takes any free slot up to its lane's count or waits without a guaranteed order. Without the lock, the count is still validated but has no effect. Slot 1 keeps the original directory and epoch records; older runners use only that slot. With different counts, the largest count among the locked lanes bounds concurrency.
 
-Set `reviewPartLines` in `.crew/project.json` to a positive safe integer to split large reviews. Unset, or at or below the limit, the reviewer takes one turn. The limit counts added plus deleted lines in the checked diff, or the review delta in later rounds. Paths in directories named `test`, `tests` or `__tests__`, and files named like `*.test.*`, `*.spec.*`, `test_*.py` or `*_test.*`, count zero but are still assigned. Binary and mode-only changes also count zero. Renames are counted as a deletion and an addition.
+Set `reviewPartLines` in the project record to a positive safe integer to split large reviews. Unset, or at or below the limit, the reviewer takes one turn. The limit counts added plus deleted lines in the checked diff, or the review delta in later rounds. Paths in directories named `test`, `tests` or `__tests__`, and files named like `*.test.*`, `*.spec.*`, `test_*.py` or `*_test.*`, count zero but are still assigned. Binary and mode-only changes also count zero. Renames are counted as a deletion and an addition.
 
 Above the limit, the loop packs changed paths by directory up to the limit and gives an oversized file its own part. Each part gets a concurrent reviewer turn with the whole diff as context. Two or more parts get one extra turn to check their seams. The five-finding limit is per turn; any must-fix blocks the round. All of those turns spend one review round together. The loop takes the first three quality items in assignment order for the logical reviewer. The judge's tech-lead review is not split.
 
@@ -303,15 +323,19 @@ Above the limit, the loop packs changed paths by directory up to the limit and g
 
 Acquisition waits at most two hours of awake time, separately from `suiteTimeoutMs`, which starts after acquisition. The suite's journal `check.result.suite_lock_wait_s` records total measured elapsed acquisition seconds, including suspension. `suite_lock_sleep_credited_s` records acquisition sleep credit separately from the suite subprocess's `sleep_credited_s`. Measured zero may be absent. If sampling is unavailable, acquisition credit is `null` with `suite_lock_sleep_credit_reason: 'clock-unavailable'`, and ordinary elapsed-time enforcement remains in effect. An acquired lock records `suite_lock_slot` (1-based). A bounded wait stops unmeasured with `suite-lock-timeout` and `suite_lock_holders`, the last observed holder or unknown state for each eligible slot. `suite_lock_holder` still reports slot 1 for lock failures, including `suite-lock-unavailable` on I/O or resolution failures. Holder details include lane, host, PID/start identity, process group and live/dead/unknown state when available. Only proven-dead ownership is reclaimed, never an old timestamp. An unreadable or uncertain owner stays unknown and is not reclaimed; a surviving suite process group also prevents reclamation after its launcher dies. To clear an unknown or wrongly live-judged holder, first ensure no suite in any worktree is running or waiting, then remove `<git-common-dir>/crew-suite-lock/` to clear all slots (resolve the common directory with `git rev-parse --git-common-dir`).
 
-Suite, proof (base/build, setup and listing), `fastChecks` and `worktreeSetup` commands receive `CREW_LANE`, the lane name, overriding an inherited value only in the child environment. Project scripts can use it to name separate databases, ports or containers. This is independent of suite queueing and affected-package selection; onboarding has no lane name to supply.
+Suite, proof (base/build, setup and listing), `fastChecks` and `worktreeSetup` commands receive `CREW_LANE`, the lane name, overriding an inherited value only in the child environment. Project scripts can use it to name separate databases, ports or containers. This is independent of suite queueing and affected-package selection; onboarding has no lane name to supply. These commands can use `{projectDir}`
+for an absolute script path, for example `node {projectDir}/suite.mjs`. Crew
+substitutes the path without a shell or a change to the working directory. The
+project directory cannot contain whitespace. Keep scripts used by running lanes
+intact; the snapshot saves the commands, not the scripts' contents.
 
-Optional `builderChecks` in `.crew/project.json` is a list of non-empty, one-line commands. Its lines appear verbatim in a `## Project checks` section of build, suite-repair, CI repair and finish builder prompts. Builders run them and report each result in `notes`. The loop never runs them or reads their results; no journal row or PR line reports them, and they do not replace the configured gate. Editing the list does not require re-onboarding.
+Optional `builderChecks` in the project record is a list of non-empty, one-line commands. Its lines appear verbatim in a `## Project checks` section of build, suite-repair, CI repair and finish builder prompts. Builders run them and report each result in `notes`. The loop never runs them or reads their results; no journal row or PR line reports them, and they do not replace the configured gate. Editing the list does not require re-onboarding.
 
-Optional `verificationBoundary` in `.crew/project.json` accepts only a `policy` of `"ask"` or `"drill"` and an optional one-line string `note`. Unset or `"ask"` keeps the planner's question when the gate cannot verify a live step. With `"drill"`, the planner and lead do not raise that question or propose a separate task. The planner plans offline proof and lists the remaining live steps under `## Drill steps` for the phase gate drill. The PR copies that section with the usual issue-token rewrite. `crew start` validates the object before creating the worktree and snapshots it for the lane, including planning resumes. Edits do not affect running lanes or require re-onboarding. `skills/phase-plan/SKILL.md` reads the same setting from the checkout.
+Optional `verificationBoundary` in the project record accepts only a `policy` of `"ask"` or `"drill"` and an optional one-line string `note`. Unset or `"ask"` keeps the planner's question when the gate cannot verify a live step. With `"drill"`, the planner and lead do not raise that question or propose a separate task. The planner plans offline proof and lists the remaining live steps under `## Drill steps` for the phase gate drill. The PR copies that section with the usual issue-token rewrite. `crew start` validates the object before creating the worktree and snapshots it for the lane, including planning resumes. Edits do not affect running lanes or require re-onboarding. For phase planning before a lane starts, use the external record.
 
-Optional `baseGaps` in `.crew/project.json` is an object with a required `policy` of `"build"` or `"prerequisite"` and an optional one-line string `note`. No other keys are allowed. Unset means `"build"`. With `"build"`, the planner and lead keep missing mechanisms the gate needs, including time-bound paths, in the lane and record the decisions in the plan. They list separate features under `## Follow-ups` for the operator to file without blocking the lane. The PR copies that section with the usual issue-token rewrite. Set `"prerequisite"` to opt in to the prerequisite question. With either policy, `verificationBoundary: {policy: "drill"}` limits base gaps to mechanisms the offline proof needs; live-only mechanisms belong under `## Drill steps`. Changes to decided semantics or caller-visible behaviour, and needs only the operator can meet, still require escalation. Onboarding and `crew start` validate the object. Start snapshots the checkout's setting for planning, resumes and finish passes; edits do not require re-onboarding or affect running lanes. `skills/phase-plan/SKILL.md` reads the setting from the checkout, independently of `verificationBoundary`.
+Optional `baseGaps` in the project record is an object with a required `policy` of `"build"` or `"prerequisite"` and an optional one-line string `note`. No other keys are allowed. Unset means `"build"`. With `"build"`, the planner and lead keep missing mechanisms the gate needs, including time-bound paths, in the lane and record the decisions in the plan. They list separate features under `## Follow-ups` for the operator to file without blocking the lane. The PR copies that section with the usual issue-token rewrite. Set `"prerequisite"` to opt in to the prerequisite question. With either policy, `verificationBoundary: {policy: "drill"}` limits base gaps to mechanisms the offline proof needs; live-only mechanisms belong under `## Drill steps`. Changes to decided semantics or caller-visible behaviour, and needs only the operator can meet, still require escalation. Onboarding and `crew start` validate the object. Start snapshots the setting for planning, resumes and finish passes; edits do not require re-onboarding or affect running lanes.
 
-Optional `fastChecks` in `.crew/project.json` lists nonblank, NUL-free commands for the loop to run. An absent or empty list does nothing. `crew onboard` validates and keeps the settings; `crew start` snapshots them for the lane and its finish passes. Editing them does not change the onboarding hash or affect lanes already started.
+Optional `fastChecks` in the project record lists nonblank, NUL-free commands for the loop to run. An absent or empty list does nothing. `crew onboard` validates and keeps the settings; `crew start` snapshots them for the lane and its finish passes. Editing them does not change the onboarding hash or affect lanes already started.
 
 After a builder turn passes the worktree path and symlink check, and after any first-round base refresh, the loop runs the commands in order before proof, even when no tests are named. A conflict-prediction move reruns fast checks and any required proof without another build turn, including during a publishing recheck (see the issue 2671 amendment in [ADR-055 §6](../docs/adr/adr-055-planner-defines-the-work.md#6-the-loops)). The loop splits each command on whitespace without a shell and runs it in the lane worktree without the suite lock. The default deadline is 120 seconds per attempt. Set `fastChecksTimeoutMs` to a safe integer from 1 to `2**31-1` to override it in milliseconds. Publishing-only checks otherwise skip fast checks except on lock-file rechecks, which run them after proof. A lock-file recheck runs fast checks on the clean, committed rebased head, so a command that scopes itself to the change must run everything on a clean tree. Unchanged-tree proof re-runs do not repeat fast checks.
 
@@ -330,7 +354,7 @@ lane as `base-red`; green or unmeasured leaves routing unchanged.
 
 A brief may choose `mechanical: true` for a change with no behaviour to judge. With no named test, its PR states `proof: none, mechanical lane, not reviewed`; the operator reviews the diff before merging. In the ordinary unpublished loop, protected paths restart it as judge and builder insufficiency restarts it as build.
 
-Optional `worktreeSetup` in `.crew/project.json` is a non-blank command split on whitespace without a shell, like a proof entry's `setup`. `crew start` runs it once in the new worktree before launching the lane, with a 10-minute timeout. Failure or timeout is printed and recorded in the journal as red or unmeasured but does not stop the lane. If git reports changed or untracked paths after setup, start names them and refuses to launch; ignored paths are allowed. Proof uses the same budget in each old-source checkout, before its prebuild or, in the cold checkout, before running tests. Once named rows are known, a tree with no runnable rows skips setup. Any setup failure that blocks a runnable row stops proof unmeasured with `setup-failed`; `setupReason` retains the command's reason. Changing or adding the command requires onboarding again.
+Optional `worktreeSetup` in the project record is a non-blank command split on whitespace without a shell, like a proof entry's `setup`. `crew start` runs it once in the new worktree before launching the lane, with a 10-minute timeout. Failure or timeout is printed and recorded in the journal as red or unmeasured but does not stop the lane. If git reports changed or untracked paths after setup, start names them and refuses to launch; ignored paths are allowed. Proof uses the same budget in each old-source checkout, before its prebuild or, in the cold checkout, before running tests. Once named rows are known, a tree with no runnable rows skips setup. Any setup failure that blocks a runnable row stops proof unmeasured with `setup-failed`; `setupReason` retains the command's reason. Changing or adding the command requires onboarding again.
 
 Optional personal `~/.crew/settings.json` key `runEndCommand` names a non-blank,
 NUL-free command. Project settings and lane specs cannot select it. The runtime
@@ -394,7 +418,7 @@ text and notes are rewritten; issue numbers appear only on trailer lines.
 
 If a builder turn in the `build` stage leaves HEAD at a different commit, the lane stops `head-moved` before proof. The verdict records the held checkout commit (`base`) and the observed HEAD (`head`). Conflict turns are exempt.
 
-If every unproven named test timed out on the old source or the build, the loop retries proof once at twice the first budget, capped at 2^31−1 ms. The journal records both attempts. If the retry also times out, the lane stops `proof-timeout` without another builder or lead turn. The verdict observation shows each timed-out test, which side timed out, and the retry's `proofTimeoutMs`. On an unpublished lane, raise `proofTimeoutMs` in the lane worktree's `.crew/project.json` and run `crew finish <lane> --return <file>`. The edit must be staged or be a path the loop will stage. During build proof, if any unproven test has another reason, the proof stays red and builder feedback includes the timeout rows too.
+If every unproven named test timed out on the old source or the build, the loop retries proof once at twice the first budget, capped at 2^31−1 ms. The journal records both attempts. If the retry also times out, the lane stops `proof-timeout` without another builder or lead turn. The verdict observation shows each timed-out test, which side timed out, and the retry's `proofTimeoutMs`. To raise `proofTimeoutMs`, edit the external record and restart the lane from its brief. During build proof, if any unproven test has another reason, the proof stays red and builder feedback includes the timeout rows too.
 
 The proof check records selected old-source prebuild outcomes in `result.build` as `{entry, status, reason}`, with a zero-based `proof[]` index. A failed build or `missing-prebuilt-index` can fall back to a cold run. The record remains even if the cold run proves the tests. It is separate from `rows[].build`, which describes the test on the build side. When prebuild disposal fails during a stop, `cleanup-unproven` remains the verdict reason. Its observation keeps cleanup evidence, `stoppedFor` and the original nested `observation`. `crew finish` still prints the original escalation summary and question.
 
@@ -404,11 +428,9 @@ If a configured base runner exits 0 and writes a JUnit report that proof cannot 
 
 If every unproven row has no base state, has either of these two reasons and is green on the build, the proof is unmeasured. A proof with at least 30 seconds of sleep credit runs once more first, as a red one does. If the lane's fast checks fail on the base, it stops `base-red` instead. Otherwise it stops with no builder turn: `base-report-malformed` if all unproven rows carry that reason, `base-build-unmeasured` otherwise, including when the reasons are mixed. If any unproven row fails the stop conditions, normal proof handling continues.
 
-For malformed rows, read `observation.rows[].base.reportHead` and `reportBytes` in the stop. If needed, run the runner's command on the base by hand, then fix the runner or report path in `.crew/project.json`. For build failures, read stdout and stderr in the proof's check artifact and fix the environment or runner. On an unpublished lane, resume with `crew finish <lane> --return <file>`. After publication, fix the PR by hand instead.
+For malformed rows, read `observation.rows[].base.reportHead` and `reportBytes` in the stop. If needed, use `task/lean.json` → `project.proof` to run the same command on the base by hand. For build failures, read stdout and stderr in the proof's check artifact. After fixing the environment, resume an unpublished lane with `crew finish <lane> --return <file>`. If the command itself must change, recalibrate and restart. After publication, fix the PR by hand instead.
 
-An onboarded finish pass uses the larger of the lane's timeout and the timeout in the Git tree under check, including raises brought in by rebase. A speculative prebuild selects its proof timeout by the same rule at launch. If worktree onboarding is unreadable or differs from what Git will include, the check keeps the lane budget and records the effective timeout and fallback reason.
-
-`--accept` reads worktree onboarding only from a regular file. For a gated lane, its hash must match the calibrated rebase base recorded in the journal, or the start hash if the base file cannot be read. A hash or calibration mismatch refuses `onboarding-stale`; a suite mismatch or a lowered timeout also refuses and names the field. A raise matches when the measured commit carries the same value as the worktree. The measured commit must also cover the budgets recorded for the checks that qualified it, even if the worktree timeouts match the lane's. If proof passed on a verified automatic retry, the commit only needs to cover the first attempt's proof budget. The decision row records the start and finish onboarding hashes, even when equal.
+An onboarded finish pass uses the saved suite and proof budgets and journals each effective timeout. `--accept` validates the saved record against the lane's hash, suite and budgets. It requires green evidence from the current round at those budgets (or a verified automatic proof retry), and HEAD must still be the measured commit. The decision row records the start and finish onboarding hashes.
 
 Every loop is bounded, every envelope is
 validated against a closed protocol (P2) and refused if it does not parse, and
@@ -423,9 +445,9 @@ and extensions, and the body is the charter. Tiers are
 or unseats it. `crew/agents.mjs` resolves a tier and `crew/protocols.mjs` holds
 the brief, envelope and agent-definition validators. ADR-055 §7 raises lanes to judge for the planner's reason or a match against the project's protected paths; it never lowers them.
 
-`protectedPaths` in `.crew/project.json` is the only source of protected paths. An absent or empty list protects nothing. Use literal repo-relative entries, not globs. For example, `["migrations/", "config/billing.toml"]` protects the entire migrations directory and only the billing file under config. `crew onboard` validates and keeps the list without hashing it. `crew start` snapshots it for the lane, including planning resumes and finish passes. Later edits affect only new lanes and do not require re-onboarding.
+`protectedPaths` in the project record is the only source of protected paths. An absent or empty list protects nothing. Use literal repo-relative entries, not globs. For example, `["migrations/", "config/billing.toml"]` protects the entire migrations directory and only the billing file under config. `crew onboard` validates and keeps the list without hashing it. `crew start` snapshots it for the lane, including planning resumes and finish passes. Later edits affect only new lanes and do not require re-onboarding.
 
-Set `laneOverlapStop: true` in `.crew/project.json` to check a planner's accepted
+Set `laneOverlapStop: true` in the project record to check a planner's accepted
 file list before the next build. Crew compares it with other open lanes'
 branch diffs against their bases, their recorded planner scopes, and the files
 of open PRs in the same GitHub repository. Trailing slashes are ignored. A path
@@ -457,7 +479,7 @@ on the first line:
   orders are advisory. The resumed lane follows its usual checks and publishing
   rules. New holder/path pairs on a revised plan can stop the lane again.
 
-Local roster files layer project `<checkout>/.crew/agents.json` over personal `~/.crew/agents.json` over the committed defaults. They may change only `agent`, `model`, `effort`, `advisor`, `wait_s` and `tiers`; the charter and other fields stay with the plugin. Start validates the layers and records the effective run fields for every tier, even without override files. Later plugin or override changes do not reseat that lane, including finish passes. Like `effort`, `wait_s` can be set on a role or tier; tier values win over role values. A named tier entry replaces that tier's lower-layer run fields rather than deep-merging them, while retaining the definition's non-run fields. The journal records file hashes and effective cells. See [ADR-060](../docs/adr/adr-060-local-roster-overrides.md).
+Local roster files layer project `~/.crew/projects/github.com/<owner>/<repo>/agents.json` over personal `~/.crew/agents.json` over the committed defaults. They may change only `agent`, `model`, `effort`, `advisor`, `wait_s` and `tiers`; the charter and other fields stay with the plugin. Start validates the layers and records the effective run fields for every tier, even without override files. Later plugin or override changes do not reseat that lane, including finish passes. Like `effort`, `wait_s` can be set on a role or tier; tier values win over role values. A named tier entry replaces that tier's lower-layer run fields rather than deep-merging them, while retaining the definition's non-run fields. The journal records file hashes and effective cells. See [ADR-060](../docs/adr/adr-060-local-roster-overrides.md).
 
 A frontmatter tier override replaces only the fields it names and keeps a raw override model id exactly as written, with no namespace translation. A provider failure does not reseat the seat on another cell: the retry ladder in `crew/acp/provider.mjs` backs off and retries, and once the retry bound is exhausted the lane stops with the provider failure named.
 

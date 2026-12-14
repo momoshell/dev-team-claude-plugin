@@ -225,18 +225,21 @@ out_of_scope: everything else
   let resolutions = 0
   const forbidden = (name) => () => { effects.push(name); throw new Error(`unexpected effect: ${name}`) }
   const deps = {
-    transcriptRoot: '/virtual/no-transcripts',
+    transcriptRoot: '/virtual/no-transcripts', crewRoot: '/virtual/crew',
     readFileSync: (file) => {
       if (file === briefPath) return brief
       if (file.endsWith('/agents.json')) throw Object.assign(new Error('missing'), { code: 'ENOENT' })
-      assert.equal(file, '/virtual/checkout/.crew/project.json')
+      assert.equal(file, '/virtual/crew/projects/github.com/o/r/project.json')
       return JSON.stringify({ suite: 'npm test', proof: [], onboarded: { hash: createHash('sha256').update(JSON.stringify(['npm test', []])).digest('hex') } })
     },
     resolveAgents: () => { resolutions++; return { seats: {}, advisor: null } },
     realpathSync: (path) => path,
     existsSync: () => true, mkdirSync: forbidden('mkdirSync'),
     writeFileSync: forbidden('writeFileSync'), openSync: forbidden('openSync'),
-    closeSync: forbidden('closeSync'), spawnSync: forbidden('spawnSync'),
+    closeSync: forbidden('closeSync'), spawnSync: (file, args) => {
+      assert.deepEqual([file, ...args], ['git', '-C', '/virtual/checkout', 'remote', 'get-url', 'origin'])
+      return { status: 0, stdout: 'git@github.com:o/r.git' }
+    },
     spawnDetached: forbidden('spawnDetached'), log: () => {},
   }
   let result, error

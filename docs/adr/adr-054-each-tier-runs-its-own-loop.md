@@ -64,7 +64,7 @@ Two `power-api` router tests then failed after 69 seconds with
 Lane `power-2086` recorded the same failure after 61 seconds.
 
 Build, judge, mechanical and finish runs can opt in with `environmentSignatures`
-in `.crew/project.json`. Onboarding validates and keeps the list of non-blank
+in the external project record. Onboarding validates and keeps the list of non-blank
 strings without hashing it. Start snapshots it for the lane and its finish
 passes. An absent or empty list changes nothing.
 
@@ -88,7 +88,7 @@ failure 14 minutes later and repeated proof, review and suite. Run the cheap
 checks earlier so a failure need not wait for the suite.
 
 Build, judge, mechanical and finish runs can opt in with `fastChecks` in
-`.crew/project.json`. The loop runs the commands in order after a builder turn,
+the external project record. The loop runs the commands in order after a builder turn,
 the worktree path and symlink check, and any first-round base refresh. This
 precedes proof, including lanes that require no proof tests. Unchanged-tree proof
 re-runs do not repeat fast checks. An absent or empty
@@ -228,7 +228,7 @@ If ratified, this supersedes ADR-052 §6 for the `standard` shape.
 
 ## Amendment 2026-11-18: checkout suite coordination (#2457)
 
-Optional boolean `suiteLock: true` in `.crew/project.json` queues the checkout's
+Optional boolean `suiteLock: true` in the external project record queues the checkout's
 project suites across lane processes and worktrees, with ownership in the
 shared Git common directory. Separate checkouts remain independent. Absent or
 false leaves suites unlocked; invalid values are refused. Start captures the
@@ -260,7 +260,7 @@ prevented it.
 ## Amendment 2026-11-21: project suite slots (#2534)
 
 This extends the [checkout suite coordination amendment](#amendment-2026-11-18-checkout-suite-coordination-2457).
-Optional `suiteSlots` in `.crew/project.json` is an integer from 1 to 8 and
+Optional `suiteSlots` in the external project record is an integer from 1 to 8 and
 defaults to 1. Onboarding validates and retains it without hashing it. It has
 no effect when the lock is off and is not a personal settings key. Start
 snapshots the count for the lane, its planning resumes and its finish passes,
@@ -287,7 +287,7 @@ PR in 80 lanes (74 reached a PR), local suite runs took 50.1 hours and suite
 lock waits took 39.6 hours, including publishing rechecks. On a project that
 runs the same suite on every PR, the lane need not run it again.
 
-`.crew/project.json` can set `suiteGate` to `lane` (the default) or `ci`.
+The external project record can set `suiteGate` to `lane` (the default) or `ci`.
 Personal `~/.crew/settings.json` can set only `suiteGate: "lane"`, overriding
 any project setting. Start refuses other personal values before creating a
 worktree. `ciTimeoutMs` is project-only, an integer from 1 to `2**31-1` ms
@@ -366,7 +366,8 @@ close. Otherwise a non-open PR stops `ci-unmeasured` with detail `pr-not-open`.
 
 ## Amendment 2026-12-12: cap active lanes per checkout (#2725 and #2738)
 
-Optional `maxActiveLanes` in `.crew/project.json` is a positive safe integer.
+Optional `maxActiveLanes` in the external project record is a positive safe
+integer. Start saves it for later finish decisions (ADR-057, issue #2821).
 At capacity, `crew start` and a slot-taking `crew finish --return` refuse with
 `max-active-lanes`. The count is shared across the checkout's worktrees. Active
 runs use slots; a parked CI wait does not. Recording a `chain` decision for a

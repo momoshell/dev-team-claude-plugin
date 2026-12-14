@@ -77,7 +77,7 @@ route and concrete target path:
 - **Charter or lane brief:** Name the protected `crew/agents/<seat>.md` file
   for the sentence or `skills/lane-brief/SKILL.md` for the rule. Route it
   through an issue and a lane in the dev-team repository.
-- **Project check:** Name the project's `.crew/project.json`, the
+- **Project check:** Name the external project record, the
   `fastChecks` or `builderChecks` key, and the proposed line. Route it to that
   project's own session.
 

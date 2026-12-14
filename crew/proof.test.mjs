@@ -6,23 +6,24 @@ import { dirname, join } from 'node:path'
 import { git, scratchDir } from '../test/helpers.mjs'
 import { prepareBaseProof, proveTests, testEvents, testState } from './proof.mjs'
 import { runSuite } from './checks.mjs'
+import { projectHash } from './onboard.mjs'
 
 test('proveTests preserves suspension credit across runner and cleanup results', async () => {
   for (const kind of ['node', 'configured', 'absence', 'setup-failed', 'timeout', 'cleanup-failed', 'unknown']) {
     const cwd = scratchDir('proof-sleep-')
     let kept
     try {
-      git(cwd, 'init', '-q'); mkdirSync(join(cwd, '.crew'))
+      git(cwd, 'init', '-q')
       const entry = { match: '*.test.mjs', setup: 'git status --porcelain', run: 'node --test --test-reporter=junit --test-reporter-destination={report} {file}' }
       if (kind === 'absence') Object.assign(entry, { run: 'node -e process.exit(1)', list: 'node -e process.exit(1)', manifest: 'package.json' })
-      writeFileSync(join(cwd, '.crew/project.json'), JSON.stringify({ proof: ['configured', 'absence', 'setup-failed'].includes(kind) ? [entry] : [] }))
+      const project = { proof: ['configured', 'absence', 'setup-failed'].includes(kind) ? [entry] : [] }
       writeFileSync(join(cwd, 'value.mjs'), 'export const value = 0\n')
       git(cwd, 'add', '.'); git(cwd, '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-qm', 'base')
       writeFileSync(join(cwd, 'package.json'), '{}')
       writeFileSync(join(cwd, 'value.mjs'), 'export const value = 1\n')
       writeFileSync(join(cwd, 'value.test.mjs'), "import test from 'node:test'; import assert from 'node:assert/strict'; import { value } from './value.mjs'; test('value', () => assert.equal(value, 1))\n")
       const calls = []
-      const result = await proveTests({ cwd, tests: [{ file: 'value.test.mjs', title: 'value' }] }, { runSuite: async (spec) => {
+      const result = await proveTests({ cwd, project, tests: [{ file: 'value.test.mjs', title: 'value' }] }, { runSuite: async (spec) => {
         const run = await runSuite(spec)
         if (spec.command === 'git' && ['rev-parse', 'ls-tree', 'cat-file'].includes(spec.args[1])) return { ...run, sleep_credited_s: 99 }
         calls.push(spec)
@@ -67,10 +68,11 @@ test('a proof whose runner returns no stream reports it as uncaptured, not empty
 test('failed proofs retain captured output from Node runners, configured runners and setup (#2410)', async () => {
   for (const mode of ['node', 'configured', 'runner-failure', 'setup-failure']) {
     const cwd = scratchDir('proof-output-')
-    git(cwd, 'init', '-q'); mkdirSync(join(cwd, '.crew'))
+    const projectDir = scratchDir('proof-scripts-')
+    git(cwd, 'init', '-q')
     writeFileSync(join(cwd, 'side'), 'base')
-    writeFileSync(join(cwd, 'setup.mjs'), "console.log('setup stdout ' + process.argv[2]); console.error('setup stderr ' + process.argv[2]); if (process.argv[2] === 'bad') process.exit(1)\n")
-    writeFileSync(join(cwd, 'runner.mjs'), `import { readFileSync, writeFileSync } from 'node:fs'
+    writeFileSync(join(projectDir, 'setup.mjs'), "console.log('setup stdout ' + process.argv[2]); console.error('setup stderr ' + process.argv[2]); if (process.argv[2] === 'bad') process.exit(1)\n")
+    writeFileSync(join(projectDir, 'runner.mjs'), `import { readFileSync, writeFileSync } from 'node:fs'
 const side = readFileSync('side', 'utf8')
 console.log('runner stdout ' + side); console.error('runner stderr ' + side)
 if (${mode === 'runner-failure'} && side === 'build') process.exit(1)
@@ -78,15 +80,14 @@ writeFileSync(process.argv[2], '<testsuite><testcase name="works"/></testsuite>'
 `)
     writeFileSync(join(cwd, 'list.mjs'), "console.log('list stdout'); console.error('list stderr'); process.exit(1)\n")
     const entries = mode === 'setup-failure'
-      ? [{ match: 'a.xml', setup: 'node setup.mjs good', run: 'node runner.mjs {report}' }, { match: 'b.xml', setup: 'node setup.mjs bad', run: 'node runner.mjs {report}' }]
-      : mode === 'node' ? [] : [{ match: '*.xml', setup: 'node setup.mjs good', run: 'node runner.mjs {report}', list: 'node list.mjs' }]
-    writeFileSync(join(cwd, '.crew/project.json'), JSON.stringify({ proof: entries }))
+      ? [{ match: 'a.xml', setup: 'node {projectDir}/setup.mjs good', run: 'node {projectDir}/runner.mjs {report}' }, { match: 'b.xml', setup: 'node {projectDir}/setup.mjs bad', run: 'node {projectDir}/runner.mjs {report}' }]
+      : mode === 'node' ? [] : [{ match: '*.xml', setup: 'node {projectDir}/setup.mjs good', run: 'node {projectDir}/runner.mjs {report}', list: 'node list.mjs' }]
     git(cwd, 'add', '.'); git(cwd, '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-qm', 'base')
     writeFileSync(join(cwd, 'side'), 'build')
     const files = mode === 'node' ? ['output.test.mjs'] : mode === 'setup-failure' ? ['a.xml', 'b.xml'] : ['a.xml']
     for (const file of files) writeFileSync(join(cwd, file), mode === 'node'
       ? "import test from 'node:test'\nimport { readFileSync } from 'node:fs'\ntest('works', () => {})\ntest('node ' + readFileSync('side', 'utf8'), () => {})\n" : '')
-    const result = await proveTests({ cwd, base: 'HEAD', tests: files.map((file) => ({ file, title: 'works' })) })
+    const result = await proveTests({ cwd, base: 'HEAD', project: { proof: entries }, projectDir, tests: files.map((file) => ({ file, title: 'works' })) })
     assert.equal(typeof result.stdout, 'string', mode)
     assert.equal(typeof result.stderr, 'string', mode)
     assert.equal(result.status, mode === 'setup-failure' ? 'unmeasured' : 'red')
@@ -112,15 +113,14 @@ writeFileSync(process.argv[2], '<testsuite><testcase name="works"/></testsuite>'
 
 test('a configured runner proves a TypeScript test from its JUnit report', async () => {
   const cwd = scratchDir('proof-junit-')
-  git(cwd, 'init', '-q'); mkdirSync(join(cwd, '.crew')); mkdirSync(join(cwd, 'lib'))
-  writeFileSync(join(cwd, '.crew/project.json'), JSON.stringify({ proof: [{ match: '**/*.test.ts', run: 'node --test --test-reporter=junit --test-reporter-destination={report} {file}' }] }))
+  git(cwd, 'init', '-q'); mkdirSync(join(cwd, 'lib'))
+  const project = { proof: [{ match: '**/*.test.ts', run: 'node --test --test-reporter=junit --test-reporter-destination={report} {file}' }] }
   writeFileSync(join(cwd, 'lib/add.ts'), 'export const add = () => 0\n')
   git(cwd, 'add', '.'); git(cwd, '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-qm', 'base')
   writeFileSync(join(cwd, 'lib/add.ts'), 'export const add = () => 1\n')
   writeFileSync(join(cwd, 'lib/add.test.ts'), "import test from 'node:test'\nimport assert from 'node:assert/strict'\nimport { add } from './add.ts'\ntest('add is a function', () => assert.equal(typeof add, 'function'))\ntest('add returns one', () => assert.equal(add(), 1))\n")
   writeFileSync(join(cwd, 'lib/hook.test.ts'), "import test, { beforeEach } from 'node:test'\nimport assert from 'node:assert/strict'\nimport { add } from './add.ts'\nbeforeEach(() => assert.equal(add(), 1))\ntest('empty', () => {})\n")
-  writeFileSync(join(cwd, '.crew/project.json'), '{"proof":[]}')
-  const result = await proveTests({ cwd, tests: [
+  const result = await proveTests({ cwd, project, tests: [
     ...['add returns one', 'add is a function'].map((title) => ({ file: 'lib/add.test.ts', title })),
     { file: 'lib/hook.test.ts', title: 'empty' },
   ] })
@@ -135,13 +135,13 @@ test('a configured runner proves a TypeScript test from its JUnit report', async
 test('a timed-out runner row is unmeasured on its own and the remaining rows are still proven', { timeout: 20_000 }, async () => {
   for (const side of ['base', 'build']) {
     const cwd = scratchDir('proof-runner-timeout-')
-    git(cwd, 'init', '-q'); mkdirSync(join(cwd, '.crew'))
-    writeFileSync(join(cwd, '.crew/project.json'), JSON.stringify({ proof: [{ match: '*.xml', run: 'node runner.mjs {title} {report}' }] }))
+    git(cwd, 'init', '-q')
+    const project = { proof: [{ match: '*.xml', run: 'node runner.mjs {title} {report}' }] }
     writeFileSync(join(cwd, 'runner.mjs'), `import { readFileSync, writeFileSync } from 'node:fs'\nconst v = readFileSync('v', 'utf8')\nif (process.argv[2] === 'hang' && v === '${side}') setInterval(() => {}, 1000)\nelse writeFileSync(process.argv[3], '<testsuite><testcase name="' + process.argv[2] + '">' + (v === 'base' ? '<failure/>' : '') + '</testcase></testsuite>')\n`)
     writeFileSync(join(cwd, 'v'), 'base')
     git(cwd, 'add', '.'); git(cwd, '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-qm', 'base')
     writeFileSync(join(cwd, 'v'), 'build'); writeFileSync(join(cwd, 'test.xml'), '<testsuite/>')
-    const result = await proveTests({ cwd, tests: ['hang', 'works'].map((title) => ({ file: 'test.xml', title })), timeoutMs: 3000 })
+    const result = await proveTests({ cwd, project, tests: ['hang', 'works'].map((title) => ({ file: 'test.xml', title })), timeoutMs: 3000 })
     assert.equal(result.status, 'red'); assert.equal(result.reason, 'proof-unproven')
     assert.deepEqual(result.rows[0][side], { state: null, reason: 'timeout' })
     assert.equal(result.rows[0].reason, 'timeout'); assert.equal(result.rows[0].proven, false)
@@ -153,20 +153,20 @@ test('a timed-out runner row is unmeasured on its own and the remaining rows are
 
 test('JUnit failure, pass, error, skip, absence and duplicates map to the node proof states', async () => {
   const cwd = scratchDir('proof-xml-')
-  git(cwd, 'init', '-q'); mkdirSync(join(cwd, '.crew')); mkdirSync(join(cwd, 'tests'))
-  writeFileSync(join(cwd, '.crew/project.json'), JSON.stringify({ proof: [{ match: '**/*.xml', run: 'cp {file} {report}' }] }))
-  git(cwd, 'add', '.'); git(cwd, '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-qm', 'base')
+  git(cwd, 'init', '-q'); mkdirSync(join(cwd, 'tests'))
+  const project = { proof: [{ match: '**/*.xml', run: 'cp {file} {report}' }] }
+  git(cwd, '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '--allow-empty', '-qm', 'base')
   writeFileSync(join(cwd, 'tests/report.xml'), `<testsuites><testsuite name="pytest"><testcase classname="tests.test_add" name="test_fails"><failure message="bad">a &lt; b</failure></testcase><testcase classname="tests.test_add" name="test_passes"/><testcase classname="tests.test_add" name="test_errors"><error/></testcase><testcase classname="tests.test_add" name="test_skipped"><skipped type="pytest.skip"/></testcase><testcase name="test_twice"/><testcase name="test_twice"/><testcase name="a &lt; b"/><testcase classname="suite&#46;one" name="a &amp; &quot;b&quot; &apos;&#x63;&#100;&apos;"/><!-- <testcase name="hidden"/> --><![CDATA[<testcase name="hidden"/>]]></testsuite></testsuites>`)
   const cases = [['tests.test_add.test_fails', 'red', null], ['test_passes', 'green', null], ['test_errors', null, 'not-body-failure'], ['test_skipped', null, 'skipped'], ['test_absent', null, 'title-unmatched', ['test_passes']], ['test_twice', null, 'ambiguous'], ['a < b', 'green', null], ['suite.one::a & "b" \'cd\'', 'green', null], ['hidden', null, 'title-unmatched', ['a < b']]]
-  const result = await proveTests({ cwd, tests: cases.map(([title]) => ({ file: 'tests/report.xml', title })) })
+  const result = await proveTests({ cwd, project, tests: cases.map(([title]) => ({ file: 'tests/report.xml', title })) })
   assert.deepEqual(result.rows.map((row) => row.base), cases.map(([, state, reason, nearest]) => nearest ? { state, reason, nearest } : { state, reason }))
 })
 
 test('a report with no matching title is title-unmatched with its nearest name on both sides', async () => {
   const cwd = scratchDir('proof-unmatched-')
-  git(cwd, 'init', '-q'); mkdirSync(join(cwd, '.crew')); mkdirSync(join(cwd, 'tests'))
-  writeFileSync(join(cwd, '.crew/project.json'), JSON.stringify({ proof: [{ match: '**/*.xml', run: 'cp {file} {report}' }] }))
-  git(cwd, 'add', '.'); git(cwd, '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-qm', 'base')
+  git(cwd, 'init', '-q'); mkdirSync(join(cwd, 'tests'))
+  const project = { proof: [{ match: '**/*.xml', run: 'cp {file} {report}' }] }
+  git(cwd, '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '--allow-empty', '-qm', 'base')
   const cases = [
     ['<testcase name="unrelated"/><testcase name="registry::wiring_tests::works"/>', 'wiring_tests::works', 'registry::wiring_tests::works'],
     ['<testcase name="xabc"/><testcase name="yabc"/><testcase name="abcde"/>', 'zabc', 'xabc'],
@@ -176,19 +176,19 @@ test('a report with no matching title is title-unmatched with its nearest name o
   ]
   for (const [testcases, title, nearest] of cases) {
     writeFileSync(join(cwd, 'tests/report.xml'), `<testsuite>${testcases}</testsuite>`)
-    const result = await proveTests({ cwd, tests: [{ file: 'tests/report.xml', title }] })
+    const result = await proveTests({ cwd, project, tests: [{ file: 'tests/report.xml', title }] })
     for (const side of ['base', 'build']) assert.deepEqual(result.rows[0][side], { state: null, reason: 'title-unmatched', nearest: [nearest] })
   }
 })
 
 test('a file-level failure with no matching row is title-unmatched on both sides', async () => {
   const cwd = scratchDir('proof-load-failure-')
-  git(cwd, 'init', '-q'); mkdirSync(join(cwd, '.crew')); mkdirSync(join(cwd, 'tests'))
-  writeFileSync(join(cwd, '.crew/project.json'), JSON.stringify({ proof: [{ match: '**/*.xml', run: 'cp {file} {report}' }] }))
-  git(cwd, 'add', '.'); git(cwd, '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-qm', 'base')
+  git(cwd, 'init', '-q'); mkdirSync(join(cwd, 'tests'))
+  const project = { proof: [{ match: '**/*.xml', run: 'cp {file} {report}' }] }
+  git(cwd, '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '--allow-empty', '-qm', 'base')
   for (const xml of ['<testsuite name="load"><error message="load failed"/></testsuite>', '<testsuite><failure>load failed</failure></testsuite>']) {
     writeFileSync(join(cwd, 'tests/report.xml'), xml)
-    const result = await proveTests({ cwd, tests: [{ file: 'tests/report.xml', title: 'works' }] })
+    const result = await proveTests({ cwd, project, tests: [{ file: 'tests/report.xml', title: 'works' }] })
     for (const side of ['base', 'build']) assert.deepEqual(result.rows[0][side], { state: null, reason: 'title-unmatched', nearest: [] })
   }
 })
@@ -200,14 +200,14 @@ test('quoted testcase attributes cannot create a false proof', async () => {
   ]
   for (const [testcases, expected] of cases) {
     const cwd = scratchDir('proof-quoted-')
-    git(cwd, 'init', '-q'); mkdirSync(join(cwd, '.crew'))
-    writeFileSync(join(cwd, '.crew/project.json'), JSON.stringify({ proof: [{ match: '*.xml', run: 'node report.mjs {report}' }] }))
+    git(cwd, 'init', '-q')
+    const project = { proof: [{ match: '*.xml', run: 'node report.mjs {report}' }] }
     const runner = (outcome) => `import { writeFileSync } from 'node:fs'; writeFileSync(process.argv[2], ${JSON.stringify(`<testsuite>${testcases(outcome)}</testsuite>`)})\n`
     writeFileSync(join(cwd, 'report.mjs'), runner('<failure/>'))
     git(cwd, 'add', '.'); git(cwd, '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-qm', 'base')
     writeFileSync(join(cwd, 'report.mjs'), runner(''))
     writeFileSync(join(cwd, 'test.xml'), '<testsuite/>')
-    const result = await proveTests({ cwd, tests: [{ file: 'test.xml', title: 'works' }] })
+    const result = await proveTests({ cwd, project, tests: [{ file: 'test.xml', title: 'works' }] })
     assert.deepEqual(result.rows[0].base, expected)
     assert.deepEqual(result.rows[0].build, expected); assert.equal(result.rows[0].proven, false)
   }
@@ -216,12 +216,12 @@ test('quoted testcase attributes cannot create a false proof', async () => {
 test('a runner that selects no test and writes no report is title-unmatched on both sides', async () => {
   for (const [list, script, nearest] of [[undefined, '', []], ['node list.mjs', "console.log('app::works')\n", ['app::works']], ['node list.mjs', 'process.exit(1)\n', []]]) {
     const cwd = scratchDir('proof-zero-selected-')
-    git(cwd, 'init', '-q'); mkdirSync(join(cwd, '.crew'))
-    writeFileSync(join(cwd, '.crew/project.json'), JSON.stringify({ proof: [{ match: '*.xml', run: 'node run.mjs', list }] }))
+    git(cwd, 'init', '-q')
+    const project = { proof: [{ match: '*.xml', run: 'node run.mjs', ...(list === undefined ? {} : { list }) }] }
     writeFileSync(join(cwd, 'run.mjs'), 'process.exit(0)\n'); writeFileSync(join(cwd, 'list.mjs'), script)
     git(cwd, 'add', '.'); git(cwd, '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-qm', 'base')
     writeFileSync(join(cwd, 'test.xml'), '')
-    const result = await proveTests({ cwd, tests: [{ file: 'test.xml', title: 'works' }] })
+    const result = await proveTests({ cwd, project, tests: [{ file: 'test.xml', title: 'works' }] })
     for (const side of ['base', 'build']) assert.deepEqual(result.rows[0][side], { state: null, reason: 'title-unmatched', nearest })
   }
 })
@@ -249,15 +249,15 @@ test('a report with zero test cases is title-unmatched on both sides with neares
   ]
   for (const [xml, exit, list, script, nearest, base, { say, entry, buildOnly, buildPasses } = {}] of cases) {
     const cwd = scratchDir('proof-zero-cases-')
-    git(cwd, 'init', '-q'); mkdirSync(join(cwd, '.crew'))
-    writeFileSync(join(cwd, '.crew/project.json'), JSON.stringify({ proof: [{ match: '*.xml', run: 'node run.mjs {report}', list, ...entry }] }))
+    git(cwd, 'init', '-q')
+    const project = { proof: [{ match: '*.xml', run: 'node run.mjs {report}', ...(list === undefined ? {} : { list }), ...entry }] }
     writeFileSync(join(cwd, 'run.mjs'), `import { writeFileSync } from 'node:fs'\n${xml === null ? '' : `writeFileSync(process.argv[2], ${JSON.stringify(xml)})`}\n${say ? `console.log(${JSON.stringify(say)})` : ''}\nprocess.exit(${exit})\n`)
     writeFileSync(join(cwd, 'list.mjs'), script)
     git(cwd, 'add', '.'); git(cwd, '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-qm', 'base')
     writeFileSync(join(cwd, 'test.xml'), '')
     if (buildOnly) writeFileSync(join(cwd, buildOnly), '{}')
     if (buildPasses) writeFileSync(join(cwd, 'run.mjs'), `import { writeFileSync } from 'node:fs'; writeFileSync(process.argv[2], '<testsuite><testcase name="works"/></testsuite>')\n`)
-    const result = await proveTests({ cwd, tests: [{ file: 'test.xml', title: 'works' }] })
+    const result = await proveTests({ cwd, project, tests: [{ file: 'test.xml', title: 'works' }] })
     if (buildPasses) {
       const { base, build, proven, reason } = result.rows[0]
       assert.deepEqual({ base, build, proven, reason }, {
@@ -277,10 +277,11 @@ test('a report with zero test cases is title-unmatched on both sides with neares
 
 test('a no-report run is title-unmatched with a successful list and unmeasured on base with a failing list', async () => {
   const cwd = scratchDir('proof-list-')
-  git(cwd, 'init', '-q'); mkdirSync(join(cwd, '.crew'))
-  writeFileSync(join(cwd, '.crew/project.json'), JSON.stringify({ proof: [{ match: '*.xml', run: 'node run.mjs', list: 'node list.mjs {file} {title} {report} {stem}' }] }))
+  const projectDir = scratchDir('proof-list-script-')
+  git(cwd, 'init', '-q')
+  const project = { proof: [{ match: '*.xml', run: 'node run.mjs', list: 'node {projectDir}/list.mjs {file} {title} {report} {stem}' }] }
   writeFileSync(join(cwd, 'run.mjs'), 'process.exit(1)\n')
-  writeFileSync(join(cwd, 'list.mjs'), `import { readFileSync } from 'node:fs'
+  writeFileSync(join(projectDir, 'list.mjs'), `import { readFileSync } from 'node:fs'
 const [file, title, report, stem] = process.argv.slice(2)
 if (file !== 'test.xml' || title !== 'wiring::works' || !report.endsWith('.xml') || stem !== 'test') process.exit(1)
 console.log(' unrelated \\n  app::' + readFileSync('side', 'utf8').trim() + '::wiring::works  \\n')
@@ -289,29 +290,26 @@ console.log(' unrelated \\n  app::' + readFileSync('side', 'utf8').trim() + '::w
   git(cwd, 'add', '.'); git(cwd, '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-qm', 'base')
   writeFileSync(join(cwd, 'side'), 'build'); writeFileSync(join(cwd, 'test.xml'), '')
   const tests = [{ file: 'test.xml', title: 'wiring::works' }]
-  const listed = await proveTests({ cwd, tests })
+  const listed = await proveTests({ cwd, project, projectDir, tests })
   for (const side of ['base', 'build']) assert.deepEqual(listed.rows[0][side], { state: null, reason: 'title-unmatched', nearest: [`app::${side}::wiring::works`] })
-  writeFileSync(join(cwd, 'list.mjs'), 'process.exit(1)\n')
-  git(cwd, 'add', 'list.mjs'); git(cwd, '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-qm', 'failing list')
-  const failed = await proveTests({ cwd, tests })
+  writeFileSync(join(projectDir, 'list.mjs'), 'process.exit(1)\n')
+  const failed = await proveTests({ cwd, project, projectDir, tests })
   for (const [side, reason] of [['base', 'base-build-unmeasured'], ['build', 'no-report']]) assert.deepEqual(failed.rows[0][side], { state: null, reason })
 })
 
 test('a blank list in a proof entry is unmeasured invalid-project-config', async () => {
   for (const list of ['', '  ', null, 1]) {
     const cwd = scratchDir('proof-invalid-list-')
-    git(cwd, 'init', '-q'); mkdirSync(join(cwd, '.crew'))
-    writeFileSync(join(cwd, '.crew/project.json'), JSON.stringify({ proof: [{ match: '*.xml', run: 'node run.mjs', list }] }))
-    git(cwd, 'add', '.'); git(cwd, '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-qm', 'base')
-    const result = await proveTests({ cwd, tests: [{ file: 'test.xml', title: 'works' }] })
+    const project = { proof: [{ match: '*.xml', run: 'node run.mjs', list }] }
+    const result = await proveTests({ cwd, project, tests: [{ file: 'test.xml', title: 'works' }] })
     assert.equal(result.status, 'unmeasured'); assert.equal(result.reason, 'invalid-project-config')
   }
 })
 
 test('a failed base run that names a copied test path is base-test-uncompilable for that test and base-does-not-build for its sibling', async () => {
   const cwd = scratchDir('proof-named-path-')
-  git(cwd, 'init', '-q'); mkdirSync(join(cwd, '.crew')); mkdirSync(join(cwd, 'tests'))
-  writeFileSync(join(cwd, '.crew/project.json'), JSON.stringify({ proof: [{ match: '**/*.xml', run: 'node build.mjs {file} {report}' }] }))
+  git(cwd, 'init', '-q'); mkdirSync(join(cwd, 'tests'))
+  const project = { proof: [{ match: '**/*.xml', run: 'node build.mjs {file} {report}' }] }
   // The old source fails to compile the new test file and names it by absolute path, as rustc does inside the base worktree.
   writeFileSync(join(cwd, 'build.mjs'), "import { join } from 'node:path'; console.error('error: cannot find function in ' + join(process.cwd(), 'tests/new.xml')); process.exit(1)\n")
   git(cwd, 'add', '.'); git(cwd, '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-qm', 'base')
@@ -319,64 +317,64 @@ test('a failed base run that names a copied test path is base-test-uncompilable 
   for (const name of ['new', 'old', 'third']) writeFileSync(join(cwd, `tests/${name}.xml`), '<testsuite><testcase name="works"/></testsuite>')
   writeFileSync(join(cwd, 'tests/helper.txt'), 'support\n')
   // The base output names only the third row's support path, and only on stdout: that row is uncompilable, its siblings are not unmeasured.
-  const named = await proveTests({ cwd, tests: [{ file: 'tests/new.xml', title: 'works' }, { file: 'tests/old.xml', title: 'works' }, { file: 'tests/third.xml', title: 'works', support: ['tests/helper.txt'] }] }, {
+  const named = await proveTests({ cwd, project, tests: [{ file: 'tests/new.xml', title: 'works' }, { file: 'tests/old.xml', title: 'works' }, { file: 'tests/third.xml', title: 'works', support: ['tests/helper.txt'] }] }, {
     runSuite: async (spec) => {
       const run = await runSuite(spec)
       return spec.cwd === cwd || run.status !== 'red' ? run : { ...run, stdout: 'note: required by tests/helper.txt\n', stderr: '' }
     },
   })
   assert.deepEqual(named.rows.map((row) => row.base), [{ state: null, reason: 'base-does-not-build' }, { state: null, reason: 'base-does-not-build' }, { state: null, reason: 'base-test-uncompilable' }])
-  const result = await proveTests({ cwd, tests: [{ file: 'tests/new.xml', title: 'works' }, { file: 'tests/old.xml', title: 'works' }] })
+  const result = await proveTests({ cwd, project, tests: [{ file: 'tests/new.xml', title: 'works' }, { file: 'tests/old.xml', title: 'works' }] })
   assert.deepEqual(result.rows.map((row) => row.base), [{ state: null, reason: 'base-test-uncompilable' }, { state: null, reason: 'base-does-not-build' }])
   for (const row of result.rows) { assert.equal(row.build.state, 'green'); assert.equal(row.proven, false); assert.equal(row.reason, 'proof-not-red-on-base') }
 })
 
 test('a failed base run without a report or named path is base-build-unmeasured, not red', async () => {
   const cwd = scratchDir('proof-no-report-')
-  git(cwd, 'init', '-q'); mkdirSync(join(cwd, '.crew')); mkdirSync(join(cwd, 'tests'))
-  writeFileSync(join(cwd, '.crew/project.json'), JSON.stringify({ proof: [{ match: '**/*.xml', run: 'node build.mjs {file} {report}' }] }))
+  git(cwd, 'init', '-q'); mkdirSync(join(cwd, 'tests'))
+  const project = { proof: [{ match: '**/*.xml', run: 'node build.mjs {file} {report}' }] }
   writeFileSync(join(cwd, 'build.mjs'), 'process.exit(1)\n')
   git(cwd, 'add', '.'); git(cwd, '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-qm', 'base')
   writeFileSync(join(cwd, 'build.mjs'), "import { copyFileSync } from 'node:fs'; copyFileSync(process.argv[2], process.argv[3])\n")
   writeFileSync(join(cwd, 'tests/report.xml'), '<testsuite><testcase name="works"/></testsuite>')
-  const result = await proveTests({ cwd, tests: [{ file: 'tests/report.xml', title: 'works' }] })
+  const result = await proveTests({ cwd, project, tests: [{ file: 'tests/report.xml', title: 'works' }] })
   assert.deepEqual(result.rows[0].base, { state: null, reason: 'base-build-unmeasured' })
   assert.equal(result.rows[0].build.state, 'green'); assert.equal(result.rows[0].reason, 'proof-not-red-on-base')
   for (const xml of ['<testsuite><testcase name="works"/>', 'not XML']) {
     writeFileSync(join(cwd, 'tests/report.xml'), xml)
-    const invalid = await proveTests({ cwd, tests: [{ file: 'tests/report.xml', title: 'works' }] })
+    const invalid = await proveTests({ cwd, project, tests: [{ file: 'tests/report.xml', title: 'works' }] })
     assert.deepEqual(invalid.rows[0].build, { state: null, reason: 'no-report' })
   }
   writeFileSync(join(cwd, 'build.mjs'), `import { writeFileSync } from 'node:fs'; writeFileSync(process.argv[3], '<testsuite><testcase name="works"><failure/></testcase></testsuite>')\n`)
   git(cwd, 'add', 'build.mjs'); git(cwd, '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-qm', 'red report')
   writeFileSync(join(cwd, 'build.mjs'), "import { copyFileSync } from 'node:fs'; copyFileSync(process.argv[2], process.argv[3])\n")
   writeFileSync(join(cwd, 'tests/report.xml'), '<testsuite><testcase name="works"/>')
-  const truncated = await proveTests({ cwd, tests: [{ file: 'tests/report.xml', title: 'works' }] })
+  const truncated = await proveTests({ cwd, project, tests: [{ file: 'tests/report.xml', title: 'works' }] })
   assert.equal(truncated.rows[0].base.state, 'red'); assert.deepEqual(truncated.rows[0].build, { state: null, reason: 'no-report' }); assert.equal(truncated.rows[0].proven, false)
 })
 
 function newTestFileProof({ optIn = true, present = false } = {}) {
   const cwd = scratchDir('proof-test-file-')
-  git(cwd, 'init', '-q'); mkdirSync(join(cwd, '.crew')); mkdirSync(join(cwd, 'crates/a/tests'), { recursive: true })
-  writeFileSync(join(cwd, '.crew/project.json'), JSON.stringify({ proof: [{ match: '**/*.xml', run: 'node build.mjs {file} {report}', manifest: 'pkg.json', ...(optIn ? { newTestFile: true } : {}) }] }))
+  git(cwd, 'init', '-q'); mkdirSync(join(cwd, 'crates/a/tests'), { recursive: true })
+  const project = { proof: [{ match: '**/*.xml', run: 'node build.mjs {file} {report}', manifest: 'pkg.json', ...(optIn ? { newTestFile: true } : {}) }] }
   writeFileSync(join(cwd, 'crates/a/pkg.json'), '{}')
   writeFileSync(join(cwd, 'build.mjs'), 'process.exit(1)\n')
   if (present) writeFileSync(join(cwd, 'crates/a/tests/m.xml'), '<testsuite/>')
   git(cwd, 'add', '.'); git(cwd, '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-qm', 'base')
   writeFileSync(join(cwd, 'crates/a/tests/m.xml'), '<testsuite><testcase name="works"/></testsuite>')
   writeFileSync(join(cwd, 'build.mjs'), "import { copyFileSync } from 'node:fs'; copyFileSync(process.argv[2], process.argv[3])\n")
-  return cwd
+  return { cwd, project }
 }
 
 test('a new test file in an existing package is proven as base-test-absent when its entry opts in with newTestFile', async () => {
-  const result = await proveTests({ cwd: newTestFileProof(), tests: [{ file: 'crates/a/tests/m.xml', title: 'works' }] })
+  const result = await proveTests({ ...newTestFileProof(), tests: [{ file: 'crates/a/tests/m.xml', title: 'works' }] })
   assert.deepEqual(result.rows[0].base, { state: null, reason: 'base-test-absent' })
   assert.deepEqual(result.rows[0].build, { state: 'green', reason: null })
   assert.equal(result.rows[0].proven, true); assert.equal(result.rows[0].reason, null); assert.equal(result.status, 'green')
 })
 
 test('a base-test-absent row whose build side is red or has no report stays unproven', async () => {
-  const cwd = newTestFileProof()
+  const { cwd, project } = newTestFileProof()
   for (const [xml, script, state, reason] of [
     ['<testsuite><testcase name="works"><failure/></testcase></testsuite>', null, 'red', null],
     [null, 'process.exit(1)\n', null, 'no-report'],
@@ -384,7 +382,7 @@ test('a base-test-absent row whose build side is red or has no report stays unpr
   ]) {
     if (xml !== null) writeFileSync(join(cwd, 'crates/a/tests/m.xml'), xml)
     if (script !== null) writeFileSync(join(cwd, 'build.mjs'), script)
-    const result = await proveTests({ cwd, tests: [{ file: 'crates/a/tests/m.xml', title: 'works' }] })
+    const result = await proveTests({ cwd, project, tests: [{ file: 'crates/a/tests/m.xml', title: 'works' }] })
     assert.equal(result.rows[0].base.reason, 'base-test-absent')
     assert.equal(result.rows[0].build.state, state); assert.equal(result.rows[0].build.reason, reason)
     assert.equal(result.rows[0].proven, false); assert.equal(result.rows[0].reason, 'proof-not-green')
@@ -394,23 +392,21 @@ test('a base-test-absent row whose build side is red or has no report stays unpr
 test('a proof entry whose newTestFile is not a boolean is invalid-project-config', async () => {
   for (const newTestFile of ['yes', 1, null, {}]) {
     const cwd = scratchDir('proof-invalid-test-file-')
-    git(cwd, 'init', '-q'); mkdirSync(join(cwd, '.crew'))
-    writeFileSync(join(cwd, '.crew/project.json'), JSON.stringify({ proof: [{ match: '*.xml', run: 'node build.mjs', newTestFile }] }))
-    git(cwd, 'add', '.'); git(cwd, '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-qm', 'base')
-    const result = await proveTests({ cwd, tests: [{ file: 'test.xml', title: 'works' }] })
+    const project = { proof: [{ match: '*.xml', run: 'node build.mjs', newTestFile }] }
+    const result = await proveTests({ cwd, project, tests: [{ file: 'test.xml', title: 'works' }] })
     assert.equal(result.status, 'unmeasured'); assert.equal(result.reason, 'invalid-project-config')
   }
 })
 
 test('newTestFile does not prove an existing test file on a failed base run without diagnostics', async () => {
-  const result = await proveTests({ cwd: newTestFileProof({ present: true }), tests: [{ file: 'crates/a/tests/m.xml', title: 'works' }] })
+  const result = await proveTests({ ...newTestFileProof({ present: true }), tests: [{ file: 'crates/a/tests/m.xml', title: 'works' }] })
   assert.equal(result.rows[0].base.reason, 'base-build-unmeasured'); assert.equal(result.rows[0].proven, false)
 })
 
 test('a differently cased test file does not prove an existing file absent', async () => {
-  const cwd = newTestFileProof({ present: true })
+  const { cwd, project } = newTestFileProof({ present: true })
   const file = 'crates/a/tests/M.xml'
-  const result = await proveTests({ cwd, tests: [{ file, title: 'works' }] })
+  const result = await proveTests({ cwd, project, tests: [{ file, title: 'works' }] })
   if (existsSync(join(cwd, file))) {
     assert.equal(result.rows[0].base.reason, 'base-build-unmeasured')
     assert.equal(result.rows[0].build.state, 'green')
@@ -419,14 +415,14 @@ test('a differently cased test file does not prove an existing file absent', asy
 })
 
 test('a new test file without newTestFile stays unproven on a failed base run without diagnostics', async () => {
-  const result = await proveTests({ cwd: newTestFileProof({ optIn: false }), tests: [{ file: 'crates/a/tests/m.xml', title: 'works' }] })
+  const result = await proveTests({ ...newTestFileProof({ optIn: false }), tests: [{ file: 'crates/a/tests/m.xml', title: 'works' }] })
   assert.equal(result.rows[0].base.reason, 'base-build-unmeasured'); assert.equal(result.rows[0].proven, false)
 })
 
 function newPackageProof({ manifest = true, present = false } = {}) {
   const cwd = scratchDir('proof-package-')
-  git(cwd, 'init', '-q'); mkdirSync(join(cwd, '.crew'))
-  writeFileSync(join(cwd, '.crew/project.json'), JSON.stringify({ proof: [{ match: '**/*.xml', run: 'node build.mjs {file} {report}', ...(manifest ? { manifest: 'pkg.json' } : {}) }] }))
+  git(cwd, 'init', '-q')
+  const project = { proof: [{ match: '**/*.xml', run: 'node build.mjs {file} {report}', ...(manifest ? { manifest: 'pkg.json' } : {}) }] }
   writeFileSync(join(cwd, 'build.mjs'), 'process.exit(1)\n')
   if (present) { mkdirSync(join(cwd, 'crates/new'), { recursive: true }); writeFileSync(join(cwd, 'crates/new/pkg.json'), '{}') }
   git(cwd, 'add', '.'); git(cwd, '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-qm', 'base')
@@ -434,18 +430,18 @@ function newPackageProof({ manifest = true, present = false } = {}) {
   writeFileSync(join(cwd, 'crates/new/pkg.json'), '{}')
   writeFileSync(join(cwd, 'crates/new/tests/x.xml'), '<testsuite><testcase name="works"/></testsuite>')
   writeFileSync(join(cwd, 'build.mjs'), "import { copyFileSync } from 'node:fs'; copyFileSync(process.argv[2], process.argv[3])\n")
-  return cwd
+  return { cwd, project }
 }
 
 test('a test in a package the build adds is proven as base-package-absent when the old-source commit lacks its manifest', async () => {
-  const cwd = newPackageProof()
-  const result = await proveTests({ cwd, tests: [{ file: 'crates/new/tests/x.xml', title: 'works' }] })
+  const { cwd, project } = newPackageProof()
+  const result = await proveTests({ cwd, project, tests: [{ file: 'crates/new/tests/x.xml', title: 'works' }] })
   assert.deepEqual(result.rows[0].base, { state: null, reason: 'base-package-absent' })
   assert.equal(result.rows[0].proven, true); assert.equal(result.status, 'green')
   rmSync(join(cwd, 'crates/new/pkg.json'))
   writeFileSync(join(cwd, 'pkg.json'), '{}')
   symlinkSync('../../pkg.json', join(cwd, 'crates/new/pkg.json'))
-  const unsafe = await proveTests({ cwd, tests: [{ file: 'crates/new/tests/x.xml', title: 'works' }] })
+  const unsafe = await proveTests({ cwd, project, tests: [{ file: 'crates/new/tests/x.xml', title: 'works' }] })
   assert.deepEqual(unsafe.rows[0].base, { state: null, reason: 'base-build-unmeasured' })
   assert.equal(unsafe.rows[0].proven, false)
 
@@ -455,9 +451,9 @@ test('a test in a package the build adds is proven as base-package-absent when t
   writeFileSync(join(bin, 'git'), `#!/bin/sh\nif [ "$1 $2 $3" = "--no-replace-objects rev-parse --verify" ] && [ "$5" = 'HEAD^{commit}' ]; then exit 1; fi\nexec "${gitPath}" "$@"\n`, { mode: 0o755 })
   try {
     process.env.PATH = `${bin}:${prior}`
-    for (const [cwd, file, reason] of cases) for (const lookupFails of [false, true]) {
+    for (const [{ cwd, project }, file, reason] of cases) for (const lookupFails of [false, true]) {
       let lookups = 0
-      const fallback = await proveTests({ cwd, base: 'HEAD', tests: [{ file, title: 'works' }] }, { runSuite: (spec) => {
+      const fallback = await proveTests({ cwd, base: 'HEAD', project, tests: [{ file, title: 'works' }] }, { runSuite: (spec) => {
         if (spec.command === 'git' && spec.args.includes('--literal-pathspecs')) {
           lookups++
           assert.ok(spec.args.includes('HEAD'))
@@ -465,7 +461,7 @@ test('a test in a package the build adds is proven as base-package-absent when t
         }
         return runSuite(spec)
       } })
-      assert.equal(lookups, cwd === cases[1][0] ? 2 : 1)
+      assert.equal(lookups, cwd === cases[1][0].cwd ? 2 : 1)
       assert.deepEqual(fallback.rows[0].base, { state: null, reason: lookupFails ? 'base-build-unmeasured' : reason })
       assert.deepEqual(fallback.rows[0].build, { state: 'green', reason: null })
       assert.equal(fallback.rows[0].proven, !lookupFails)
@@ -474,8 +470,7 @@ test('a test in a package the build adds is proven as base-package-absent when t
 })
 
 test('a new package manifest listed in support still reads base-package-absent', async () => {
-  const cwd = newPackageProof()
-  const result = await proveTests({ cwd, tests: [{ file: 'crates/new/tests/x.xml', title: 'works', support: ['crates/new/pkg.json'] }] })
+  const result = await proveTests({ ...newPackageProof(), tests: [{ file: 'crates/new/tests/x.xml', title: 'works', support: ['crates/new/pkg.json'] }] })
   assert.deepEqual(result.rows[0].base, { state: null, reason: 'base-package-absent' })
   assert.equal(result.rows[0].proven, true); assert.equal(result.status, 'green')
 })
@@ -483,56 +478,51 @@ test('a new package manifest listed in support still reads base-package-absent',
 test('a proof entry whose manifest is not a bare file name is invalid-project-config', async () => {
   for (const manifest of ['../pkg.json', '', '  ', '.', '..', 'x/y', 'x\\\\y', 'x\0y', null, 1, {}]) {
     const cwd = scratchDir('proof-invalid-manifest-')
-    git(cwd, 'init', '-q'); mkdirSync(join(cwd, '.crew'))
-    writeFileSync(join(cwd, '.crew/project.json'), JSON.stringify({ proof: [{ match: '*.xml', run: 'node build.mjs', manifest }] }))
-    git(cwd, 'add', '.'); git(cwd, '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-qm', 'base')
-    const result = await proveTests({ cwd, tests: [{ file: 'test.xml', title: 'works' }] })
+    const project = { proof: [{ match: '*.xml', run: 'node build.mjs', manifest }] }
+    const result = await proveTests({ cwd, project, tests: [{ file: 'test.xml', title: 'works' }] })
     assert.equal(result.status, 'unmeasured'); assert.equal(result.reason, 'invalid-project-config')
   }
 })
 
 test('a differently cased manifest does not prove a broken package absent', async () => {
-  const absent = await proveTests({ cwd: newPackageProof(), tests: [{ file: 'crates/new/tests/x.xml', title: 'works' }] })
+  const absent = await proveTests({ ...newPackageProof(), tests: [{ file: 'crates/new/tests/x.xml', title: 'works' }] })
   assert.equal(absent.rows[0].base.reason, 'base-package-absent')
-  const cwd = newPackageProof({ present: true })
-  writeFileSync(join(cwd, '.crew/project.json'), JSON.stringify({ proof: [{ match: '**/*.xml', run: 'node build.mjs {file} {report}', manifest: 'PKG.json' }] }))
-  git(cwd, 'add', '.crew/project.json'); git(cwd, '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-qm', 'case mismatch')
-  const result = await proveTests({ cwd, tests: [{ file: 'crates/new/tests/x.xml', title: 'works' }] })
+  const { cwd, project } = newPackageProof({ present: true })
+  project.proof[0].manifest = 'PKG.json'
+  const result = await proveTests({ cwd, project, tests: [{ file: 'crates/new/tests/x.xml', title: 'works' }] })
   assert.deepEqual(result.rows[0].base, { state: null, reason: 'base-build-unmeasured' })
   assert.equal(result.rows[0].reason, 'proof-not-red-on-base'); assert.equal(result.rows[0].proven, false)
 })
 
 test('a missing build manifest does not prove a package absent', async () => {
-  const cwd = newPackageProof()
+  const { cwd, project } = newPackageProof()
   const tests = [{ file: 'crates/new/tests/x.xml', title: 'works' }]
-  const absent = await proveTests({ cwd, tests })
+  const absent = await proveTests({ cwd, project, tests })
   assert.equal(absent.rows[0].base.reason, 'base-package-absent')
   rmSync(join(cwd, 'crates/new/pkg.json'))
-  const result = await proveTests({ cwd, tests })
+  const result = await proveTests({ cwd, project, tests })
   assert.deepEqual(result.rows[0].base, { state: null, reason: 'base-build-unmeasured' })
   assert.equal(result.rows[0].reason, 'proof-not-red-on-base'); assert.equal(result.rows[0].proven, false)
 })
 
 test('a package present on the old source stays unproven on a failed base run without diagnostics', async () => {
-  const cwd = newPackageProof({ present: true })
-  const result = await proveTests({ cwd, tests: [{ file: 'crates/new/tests/x.xml', title: 'works' }] })
+  const result = await proveTests({ ...newPackageProof({ present: true }), tests: [{ file: 'crates/new/tests/x.xml', title: 'works' }] })
   assert.deepEqual(result.rows[0].base, { state: null, reason: 'base-build-unmeasured' })
   assert.equal(result.rows[0].reason, 'proof-not-red-on-base'); assert.equal(result.rows[0].proven, false)
 })
 
 test('an absent package without a manifest key stays unproven on a failed base run without diagnostics', async () => {
-  const cwd = newPackageProof({ manifest: false })
-  const result = await proveTests({ cwd, tests: [{ file: 'crates/new/tests/x.xml', title: 'works' }] })
+  const result = await proveTests({ ...newPackageProof({ manifest: false }), tests: [{ file: 'crates/new/tests/x.xml', title: 'works' }] })
   assert.deepEqual(result.rows[0].base, { state: null, reason: 'base-build-unmeasured' })
   assert.equal(result.rows[0].reason, 'proof-not-red-on-base'); assert.equal(result.rows[0].proven, false)
 })
 
 test('an absent package whose build side is red or has no report stays unproven', async () => {
-  const cwd = newPackageProof()
+  const { cwd, project } = newPackageProof()
   for (const [xml, script] of [['<testsuite><testcase name="works"><failure/></testcase></testsuite>', null], [null, 'process.exit(1)\n'], ['<testsuite><testcase name="other"/></testsuite>', "import { copyFileSync } from 'node:fs'; copyFileSync(process.argv[2], process.argv[3])\n"]]) {
     if (xml !== null) writeFileSync(join(cwd, 'crates/new/tests/x.xml'), xml)
     if (script !== null) writeFileSync(join(cwd, 'build.mjs'), script)
-    const result = await proveTests({ cwd, tests: [{ file: 'crates/new/tests/x.xml', title: 'works' }] })
+    const result = await proveTests({ cwd, project, tests: [{ file: 'crates/new/tests/x.xml', title: 'works' }] })
     assert.equal(result.rows[0].base.reason, 'base-package-absent')
     assert.equal(result.rows[0].proven, false); assert.equal(result.rows[0].reason, 'proof-not-green')
   }
@@ -540,9 +530,10 @@ test('an absent package whose build side is red or has no report stays unproven'
 
 test('setup runs in the old-source worktree before the runner and a failing setup is unmeasured', async () => {
   const cwd = scratchDir('proof-setup-')
-  git(cwd, 'init', '-q'); mkdirSync(join(cwd, '.crew')); mkdirSync(join(cwd, 'tests'))
-  writeFileSync(join(cwd, '.crew/project.json'), JSON.stringify({ worktreeSetup: '  node\tworktree-setup.mjs  {cwd}  ', proof: [{ match: '**/*.xml', setup: 'node setup.mjs', run: 'node run.mjs {file} {report}' }] }))
-  writeFileSync(join(cwd, 'worktree-setup.mjs'), "import { appendFileSync, existsSync } from 'node:fs'; if (existsSync('tests/report.xml')) process.exit(1); appendFileSync('prepared', process.argv[2])\n")
+  const projectDir = scratchDir('proof-setup-script-')
+  git(cwd, 'init', '-q'); mkdirSync(join(cwd, 'tests'))
+  const project = { worktreeSetup: '  node\t{projectDir}/worktree-setup.mjs  {cwd}  ', proof: [{ match: '**/*.xml', setup: 'node setup.mjs', run: 'node run.mjs {file} {report}' }] }
+  writeFileSync(join(projectDir, 'worktree-setup.mjs'), "import { appendFileSync, existsSync } from 'node:fs'; if (existsSync('tests/report.xml')) process.exit(1); appendFileSync('prepared', process.argv[2])\n")
   writeFileSync(join(cwd, 'setup.mjs'), "import { appendFileSync, readFileSync } from 'node:fs'; if (readFileSync('prepared', 'utf8') !== '{cwd}') process.exit(1); appendFileSync('ready', 'yes')\n")
   writeFileSync(join(cwd, 'run.mjs'), "import { readFileSync, copyFileSync } from 'node:fs'; if (!['yes', 'build'].includes(readFileSync('ready', 'utf8'))) process.exit(1); copyFileSync(process.argv[2], process.argv[3])\n")
   git(cwd, 'add', '.'); git(cwd, '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-qm', 'base')
@@ -550,9 +541,10 @@ test('setup runs in the old-source worktree before the runner and a failing setu
   writeFileSync(join(cwd, 'tests/report.xml'), '<testsuite><testcase name="works"/><testcase name="also works"/></testsuite>')
   const tests = ['works', 'also works'].map((title) => ({ file: 'tests/report.xml', title }))
   const calls = []
-  const result = await proveTests({ cwd, tests, timeoutMs: 10_000 }, { runSuite: (spec) => { calls.push(spec); return runSuite(spec) } })
-  assert.deepEqual(calls.filter(({ args }) => args[0] === 'worktree-setup.mjs'), [
-    { cwd: calls.find(({ args }) => args[1] === 'worktree' && args[2] === 'add').args.at(-2), command: 'node', args: ['worktree-setup.mjs', '{cwd}'], timeoutMs: 600_000 },
+  const result = await proveTests({ cwd, project, projectDir, tests, timeoutMs: 10_000 }, { runSuite: (spec) => { calls.push(spec); return runSuite(spec) } })
+  const script = join(projectDir, 'worktree-setup.mjs')
+  assert.deepEqual(calls.filter(({ args }) => args[0] === script), [
+    { cwd: calls.find(({ args }) => args[1] === 'worktree' && args[2] === 'add').args.at(-2), command: 'node', args: [script, '{cwd}'], timeoutMs: 600_000 },
   ])
   assert.deepEqual(result.rows.map((row) => row.base.state), ['green', 'green'])
   assert.deepEqual(result.rows.map((row) => row.build.state), ['green', 'green'])
@@ -560,15 +552,15 @@ test('setup runs in the old-source worktree before the runner and a failing setu
   assert.equal(existsSync(join(cwd, 'prepared')), false)
   for (const reason of [undefined, 'exit-nonzero', 'timeout', 'spawn-error', 'output-limit', 'runner-threw']) {
     const failing = scratchDir('proof-setup-fail-')
-    git(failing, 'init', '-q'); mkdirSync(join(failing, '.crew'))
+    git(failing, 'init', '-q')
     const worktreeSetup = reason ? 'node -e process.exit(1)' : undefined
     const setup = worktreeSetup ? 'node -e 0' : 'node missing.mjs'
     const injected = reason && reason !== 'exit-nonzero'
-    writeFileSync(join(failing, '.crew/project.json'), JSON.stringify({ worktreeSetup, proof: [{ match: '**/*.xml', setup, ...(injected ? { build: 'node -e 0' } : {}), run: 'cp {file} {report}' }] }))
-    git(failing, 'add', '.'); git(failing, '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-qm', 'base')
+    const project = { ...(worktreeSetup ? { worktreeSetup } : {}), proof: [{ match: '**/*.xml', setup, ...(injected ? { build: 'node -e 0' } : {}), run: 'cp {file} {report}' }] }
+    git(failing, '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '--allow-empty', '-qm', 'base')
     mkdirSync(join(failing, 'tests')); writeFileSync(join(failing, 'tests/report.xml'), readFileSync(join(cwd, 'tests/report.xml')))
     const commands = [], observed = []
-    const failed = await proveTests({ cwd: failing, tests }, { onWorktreeSetup: (result) => observed.push(result), runSuite: (spec) => {
+    const failed = await proveTests({ cwd: failing, project, tests }, { onWorktreeSetup: (result) => observed.push(result), runSuite: (spec) => {
       commands.push([spec.command, ...spec.args.filter((arg) => arg !== '--no-replace-objects').slice(0, 2)].join(' '))
       if (spec.timeoutMs === 600_000 && injected) {
         if (reason === 'runner-threw') throw new Error('setup runner failed')
@@ -579,7 +571,7 @@ test('setup runs in the old-source worktree before the runner and a failing setu
     assert.equal(failed.status, 'unmeasured'); assert.equal(failed.reason, 'setup-failed')
     assert.equal(failed.setupReason, reason)
     assert.deepEqual(observed, reason ? [{ command: worktreeSetup, status: injected ? 'unmeasured' : 'red', reason }] : [])
-    if (reason === 'exit-nonzero') assert.deepEqual(commands, ['git rev-parse --verify', `git ls-tree ${git(failing, 'rev-parse', 'HEAD').trim()}`, 'git cat-file blob', 'git worktree add', worktreeSetup, 'git worktree remove'])
+    if (reason === 'exit-nonzero') assert.deepEqual(commands, ['git rev-parse --verify', 'git worktree add', worktreeSetup, 'git worktree remove'])
     if (injected) assert.deepEqual(commands.filter((command) => !command.startsWith('git ')), [worktreeSetup])
     assert.equal(commands.filter((command) => command === 'git worktree add').length, commands.filter((command) => command === 'git worktree remove').length)
     assert.equal(git(failing, 'worktree', 'list').trim().split('\n').length, 1)
@@ -587,13 +579,9 @@ test('setup runs in the old-source worktree before the runner and a failing setu
 })
 
 test('an invalid project config is unmeasured invalid-project-config', async () => {
-  for (const config of ['{"proof":[{"match":"**/*.xml"}]}', '{', '{"proof":null}', '{"proof":[{"match":" ","run":"echo"}]}', '{"proof":[{"match":"*","run":"echo","setup":" "}]}', 'symlink']) {
+  for (const project of [{ proof: [{ match: '**/*.xml' }] }, '{', { proof: null }, { proof: [{ match: ' ', run: 'echo' }] }, { proof: [{ match: '*', run: 'echo', setup: ' ' }] }]) {
     const cwd = scratchDir('proof-config-')
-    git(cwd, 'init', '-q'); mkdirSync(join(cwd, '.crew'))
-    if (config === 'symlink') { writeFileSync(join(cwd, 'target.json'), '{}'); symlinkSync('../target.json', join(cwd, '.crew/project.json')) }
-    else writeFileSync(join(cwd, '.crew/project.json'), config)
-    git(cwd, 'add', '.'); git(cwd, '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-qm', 'base')
-    const result = await proveTests({ cwd, tests: [{ file: 'x.xml', title: 'x' }] })
+    const result = await proveTests({ cwd, project, tests: [{ file: 'x.xml', title: 'x' }] })
     assert.equal(result.status, 'unmeasured'); assert.equal(result.reason, 'invalid-project-config')
   }
 })
@@ -602,7 +590,8 @@ test('an invalid project config is unmeasured invalid-project-config', async () 
 test('a body failure on the old source and a pass on the build proves the test', async () => {
   const cwd = scratchDir('proof-')
   git(cwd, 'init', '-q')
-  mkdirSync(join(cwd, 'lib'))
+  mkdirSync(join(cwd, '.crew')); mkdirSync(join(cwd, 'lib'))
+  writeFileSync(join(cwd, '.crew/project.json'), JSON.stringify({ proof: [], worktreeSetup: 'node -e process.exit(1)' }))
   writeFileSync(join(cwd, 'lib/add.mjs'), 'export const add = () => 0\n')
   writeFileSync(join(cwd, 'lib/add.test.mjs'), "import test from 'node:test'\nimport assert from 'node:assert/strict'\nimport { add } from './add.mjs'\ntest('add is a function', () => assert.equal(typeof add, 'function'))\n")
   git(cwd, 'add', '.'); git(cwd, '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-qm', 'base')
@@ -611,7 +600,8 @@ test('a body failure on the old source and a pass on the build proves the test',
   git(cwd, 'add', 'lib/add.mjs'); git(cwd, 'commit', '-qm', 'replacement')
   git(cwd, 'replace', base, 'HEAD')
   writeFileSync(join(cwd, 'lib/add.test.mjs'), "import test from 'node:test'\nimport assert from 'node:assert/strict'\nimport { add } from './add.mjs'\ntest('add is a function', () => assert.equal(typeof add, 'function'))\ntest('add returns one', () => assert.equal(add(), 1))\n")
-  const result = await proveTests({ cwd, base, tests: ['add returns one', 'add is a function'].map((title) => ({ file: 'lib/add.test.mjs', title })) })
+  const policy = { suite: 'node --test', proof: [] }, hash = projectHash(policy)
+  const result = await proveTests({ cwd, base, onboarded: hash, project: { ...policy, onboarded: { hash } }, projectDir: cwd, tests: ['add returns one', 'add is a function'].map((title) => ({ file: 'lib/add.test.mjs', title })) })
   assert.equal(result.status, 'red')
   assert.equal(result.rows[0].base.state, 'red')
   assert.equal(result.rows[0].build.state, 'green')
@@ -623,11 +613,8 @@ test("a named test's support files are copied to the old source, so a missing fi
   for (const runner of ['node', 'junit']) {
     const cwd = scratchDir('proof-support-')
     git(cwd, 'init', '-q')
-    if (runner === 'junit') {
-      mkdirSync(join(cwd, '.crew'))
-      writeFileSync(join(cwd, '.crew/project.json'), JSON.stringify({ proof: [{ match: '*.test.mjs', setup: 'node setup.mjs', run: 'node --test --test-reporter=junit --test-reporter-destination={report} {file}' }] }))
-      writeFileSync(join(cwd, 'setup.mjs'), "import { readFileSync } from 'node:fs'; readFileSync('fixtures/golden.json')\n")
-    }
+    const proof = runner === 'junit' ? [{ match: '*.test.mjs', setup: 'node setup.mjs', run: 'node --test --test-reporter=junit --test-reporter-destination={report} {file}' }] : []
+    if (proof.length) writeFileSync(join(cwd, 'setup.mjs'), "import { readFileSync } from 'node:fs'; readFileSync('fixtures/golden.json')\n")
     writeFileSync(join(cwd, 'add.mjs'), 'export const add = (a, b) => a + b\nexport const mul = () => 0\n')
     git(cwd, 'add', '.'); git(cwd, '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-qm', 'base')
     writeFileSync(join(cwd, 'add.mjs'), 'export const add = (a, b) => a + b\nexport const mul = (a, b) => a * b\n')
@@ -641,7 +628,7 @@ test('add matches the golden', () => assert.equal(add(2, 3), JSON.parse(readFile
 test('mul matches the golden', () => assert.equal(mul(2, 3), JSON.parse(readFileSync(new URL('./fixtures/golden.json', import.meta.url))).product))
 `)
     const tests = ['add matches the golden', 'mul matches the golden'].map((title) => ({ file: 'add.test.mjs', title, support: ['fixtures/golden.json'] }))
-    const result = await proveTests({ cwd, tests })
+    const result = await proveTests({ cwd, project: { proof }, tests })
     assert.equal(result.rows[0].base.state, 'green')
     assert.equal(result.rows[0].reason, 'proof-not-red-on-base')
     assert.equal(result.rows[1].proven, true)
@@ -651,8 +638,8 @@ test('mul matches the golden', () => assert.equal(mul(2, 3), JSON.parse(readFile
 
 test('unsafe or missing support paths are refused per row and a malformed support list is invalid input', async () => {
   const cwd = scratchDir('proof-support-path-'), outside = scratchDir('proof-support-outside-')
-  git(cwd, 'init', '-q'); mkdirSync(join(cwd, '.crew'))
-  writeFileSync(join(cwd, '.crew/project.json'), JSON.stringify({ proof: [{ match: '*.xml', setup: 'node setup.mjs', run: 'cp {file} {report}' }] }))
+  git(cwd, 'init', '-q')
+  const project = { proof: [{ match: '*.xml', setup: 'node setup.mjs', run: 'cp {file} {report}' }] }
   writeFileSync(join(cwd, 'setup.mjs'), "import { existsSync } from 'node:fs'; if (existsSync('test.mjs') || existsSync('actual.json')) process.exit(1)\n")
   writeFileSync(join(cwd, 'old'), 'base'); symlinkSync(outside, join(cwd, 'base-link'))
   git(cwd, 'add', '.'); git(cwd, '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-qm', 'base')
@@ -663,7 +650,7 @@ test('unsafe or missing support paths are refused per row and a malformed suppor
   writeFileSync(join(cwd, 'check.xml'), '<testsuite><testcase name="check"/></testsuite>')
   writeFileSync(join(outside, 'sentinel'), 'keep')
   for (const support of [['../outside.json'], ['missing.json'], ['link.json'], ['base-link/file.json'], ['base-link'], ['actual.json', 'missing.json']]) {
-    const result = await proveTests({ cwd, tests: [{ file: 'test.mjs', title: 'x', support }, { file: 'check.xml', title: 'check' }] })
+    const result = await proveTests({ cwd, project, tests: [{ file: 'test.mjs', title: 'x', support }, { file: 'check.xml', title: 'check' }] })
     assert.equal(result.rows[0].reason, 'unsafe-path', String(support))
     assert.equal(result.rows[1].reason, 'proof-not-red-on-base')
     assert.equal(readFileSync(join(outside, 'sentinel'), 'utf8'), 'keep')
@@ -726,15 +713,14 @@ test('testState refuses missing, ambiguous, skipped, todo, hook and cancelled re
 test('unsupported runners and symlinked paths are refused without outside writes', { timeout: 10_000 }, async () => {
   const cwd = scratchDir('proof-path-'), outside = scratchDir('proof-outside-')
   git(cwd, 'init', '-q'); symlinkSync(outside, join(cwd, 'parent'))
-  mkdirSync(join(cwd, '.crew'))
-  writeFileSync(join(cwd, '.crew/project.json'), JSON.stringify({ worktreeSetup: 'node -e process.exit(1)', proof: [{ match: 'parent/**', build: 'node -e 0', run: 'cp {file} {report}' }] }))
+  const project = { worktreeSetup: 'node -e process.exit(1)', proof: [{ match: 'parent/**', build: 'node -e 0', run: 'cp {file} {report}' }] }
   git(cwd, 'add', '.'); git(cwd, '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-qm', 'base')
   rmSync(join(cwd, 'parent')); mkdirSync(join(cwd, 'parent'))
   writeFileSync(join(cwd, 'parent/a.test.mjs'), 'test')
   writeFileSync(join(cwd, 'actual.mjs'), 'test'); symlinkSync('actual.mjs', join(cwd, 'link.mjs'))
   writeFileSync(join(outside, 'sentinel'), 'keep')
   const calls = [], tests = ['x.ts', 'link.mjs', 'parent/a.test.mjs'].map((file) => ({ file, title: 'x' }))
-  const result = await proveTests({ cwd, tests }, { runSuite: (spec) => {
+  const result = await proveTests({ cwd, project, tests }, { runSuite: (spec) => {
     calls.push(spec.command)
     return runSuite(spec)
   } })
@@ -746,7 +732,7 @@ test('unsupported runners and symlinked paths are refused without outside writes
 
   const base = git(cwd, 'rev-parse', 'HEAD').trim(), started = Promise.withResolvers()
   let cancelled = false
-  const preparedBase = prepareBaseProof({ cwd, base }, { runSuite: (spec) => {
+  const preparedBase = prepareBaseProof({ cwd, base, project }, { runSuite: (spec) => {
     if (spec.timeoutMs !== 600_000) return runSuite(spec)
     const finished = Promise.withResolvers()
     spec.signal.addEventListener('abort', () => {
@@ -758,7 +744,7 @@ test('unsupported runners and symlinked paths are refused without outside writes
   } })
   try {
     await started.promise
-    const speculative = await proveTests({ cwd, base, tests }, { preparedBase })
+    const speculative = await proveTests({ cwd, base, project, tests }, { preparedBase })
     assert.equal(cancelled, true)
     assert.equal(speculative.reason, 'proof-unproven')
     assert.deepEqual(speculative.rows, result.rows)

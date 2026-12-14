@@ -47,7 +47,7 @@ test('AR1 refuses the retired stepped shape', () => {
 })
 
 test('a brief suite field is refused and points at onboarding (ADR-057)', () => {
-  for (const suite of ['cargo test', '', '[cargo, test]']) assert.deepEqual(parseBrief(brief({ suite })).defects, ['suite is not a brief field: the suite lives in .crew/project.json; run /onboard (ADR-057)'])
+  for (const suite of ['cargo test', '', '[cargo, test]']) assert.deepEqual(parseBrief(brief({ suite })).defects, ['suite is not a brief field: the suite lives in the external project record; run crew onboard (ADR-057)'])
 })
 
 // MUTATION: require out_of_scope like the other fields and an absent field is refused.

@@ -9,9 +9,12 @@ committed model needs a local choice that survives plugin updates.
 
 ## Decision
 
-1. Project `<checkout>/.crew/agents.json` takes precedence over personal
-   `~/.crew/agents.json`, which takes precedence over plugin frontmatter. Either
-   file may be absent. A project may commit its file or leave it untracked.
+1. Project `~/.crew/projects/github.com/<owner>/<repo>/agents.json` takes
+   precedence over personal `~/.crew/agents.json`, which takes precedence over
+   plugin frontmatter. Either file may be absent. The project path is keyed by
+   GitHub `origin`. Under the [2026-12-14 amendment to ADR-057](README.md#entries),
+   `crew onboard` migrates a legacy checkout's `.crew/agents.json` once. Crew
+   does not otherwise read roster overrides from the repository.
 2. Files contain a partial object keyed by role. Only `agent`, `model`, `effort`,
    `advisor` and `tiers` may be changed. The charter body, `writes`, `skills`,
    `extensions`, `memory` and all other fields stay with the plugin.

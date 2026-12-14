@@ -25,7 +25,7 @@ If you only want the skills, stop here.
 ## Choosing seat models
 
 Put a partial role map in `~/.crew/agents.json` for personal defaults or
-`<checkout>/.crew/agents.json` for a project. For example:
+`~/.crew/projects/github.com/<owner>/<repo>/agents.json` for a project. For example:
 
 ```json
 { "planner": { "model": "anthropic/my-model" } }
@@ -62,6 +62,16 @@ the fetch fails; it does not probe seats. The probe is implemented in
 
 ## Onboarding a checkout for lean lanes
 
+Crew uses the normalized GitHub `origin` to locate the project directory at
+`~/.crew/projects/github.com/<owner>/<repo>/`. A missing or non-GitHub origin
+is refused. Each directory below the crew root down to the record directory
+must be a real directory, not a symbolic link. The project record and project
+roster must be regular files, not links. The personal roster may be a link.
+If the checkout already has `.crew/project.json` or `.crew/agents.json`, run
+`crew onboard --checkout <dir>` to migrate first. It names the copies it made.
+You can then delete the repository copies; crew never uses them as a fallback.
+If there is no project record, calibrate one.
+
 1. Pick the checkout's full suite command, such as `npm test`, and time it on a
    clean tree. If that measured cost is slow enough to matter and CI runs the
    full suite on every PR, propose a project-owned affected-only lane suite
@@ -69,6 +79,11 @@ the fetch fails; it does not probe seats. The probe is implemented in
    CI, keep the lane suite full. Get operator approval before onboarding the
    chosen command. Commands are split on whitespace without a shell; quotes,
    backslashes, pipes and shell operators cannot be used as shell syntax.
+   Suite, proof (`setup`, `build`, `run`, `list`), `fastChecks` and
+   `worktreeSetup` can use an absolute script path or `{projectDir}`, such as
+   `node {projectDir}/suite.mjs`. Crew expands the token when starting the
+   command, without changing its working directory. The project directory
+   cannot contain whitespace.
 2. Write a draft JSON file outside the checkout. Set `suite` to that command and
    `proof` to an array of runner entries. Node's built-in test runner is the
    default for JavaScript tests, so use `proof: []` if it covers all proof tests.
@@ -82,11 +97,11 @@ the fetch fails; it does not probe seats. The probe is implemented in
    force `suiteGate: "lane"` for all new lanes on the machine; any other
    personal `suiteGate` value refuses start. Start snapshots the effective
    gate and CI timeout for the lane, including resumes and finish passes.
-   Optionally set `maxActiveLanes` to a positive safe integer in the project's
-   main worktree (or the starting checkout if Git registers no main worktree).
-   `crew start`, `crew finish --return` and `crew finish --rebase` read the
-   current limit and refuse with `max-active-lanes` without writing when all
-   slots are taken. Retry when a slot frees. They count live runs sharing the
+   Optionally set `maxActiveLanes` to a positive safe integer in the external
+   project record. `crew start` reads the current value; `crew finish --return`
+   and `crew finish --rebase` use the cap saved at the lane's start. All three
+   refuse with `max-active-lanes` without writing when all slots are taken.
+   Retry when a slot frees. They count live runs sharing the
    same Git common directory, excluding archived lanes, CI waits and inactive
    lanes. Start reserves a slot in its journal before fetching and holds it
    while the starter is live, until the run takes over. Rebase reserves a slot
@@ -246,7 +261,7 @@ the fetch fails; it does not probe seats. The probe is implemented in
    without a shell. Optional `setup` runs after tests are copied to the base.
    Optional `build` prepares runner artifacts alongside the builder, in entry
    order with one detached old-source checkout per build entry. Like `setup`,
-   it takes literal arguments with no title, file or report substitutions. It
+   it takes literal arguments except for `{projectDir}`, with no title, file or report substitutions. It
    runs after `worktreeSetup` and before named tests are copied. `run` must pick
    up new or changed tests, recompiling as needed rather than replaying an old
    binary. Proof waits for build results only for entries selected by the
@@ -286,33 +301,25 @@ the fetch fails; it does not probe seats. The probe is implemented in
    `build` gets its own scratch worktree, with the build run before its probes.
    Entries without `build` share a scratch worktree. Onboarding runs configured
    `worktreeSetup` in each tree before builds or probes, even with `proof: []`.
-   It writes `.crew/project.json` only when each passing title reads green,
+   It writes `project.json` in the project directory only when each passing title reads green,
    each failing title reads red by JUnit `<failure>`, and cleanup succeeds.
    No probe is left in the checkout. If cleanup fails, onboarding names the
    path it kept.
-5. Commit the calibrated `.crew/project.json` on the base branch named by
-   `origin/HEAD` and push it before starting a lane. `crew start` reads the
-   checkout's working file and requires its onboarding hash to match the fetched
-   `origin/<base>`. Re-run onboarding and push after changing the suite, proof
-   entries (including `build`) or `worktreeSetup`. Proof takes runner entries
-   and setup from the old-source commit, not the start checkout.
+5. Write a brief with `skills/lane-brief/SKILL.md`, then run
+   `crew start <brief>` in the checkout. No crew file needs to be committed.
+   Start checks the hash against the external record, then saves the record,
+   its directory, effective settings (including personal `suiteGate` and
+   `suiteLock`), and the roster in `task/lean.json`. Proof measures old source
+   using the saved `project.proof`, not configuration from that revision.
+   Planning resumes, finish passes and publishing rechecks keep the snapshot,
+   including `maxActiveLanes` and check budgets. `--accept` verifies the saved
+   hash, suite and budgets, the finish evidence and the measured HEAD.
 
-   Start snapshots the suite command and these settings from the working file:
-   `suiteGate`, `ciTimeoutMs`, `suiteLock`, `suiteSlots`, `suiteTimeoutMs`,
-   `proofTimeoutMs`, `builderChecks`, `verificationBoundary`, `baseGaps`,
-   `fastChecks`, `fastChecksTimeoutMs`, `environmentSignatures`, `protectedPaths`,
-   `laneOverlapStop` and `reviewPartLines`. The snapshot includes any personal
-   overrides to `suiteGate` and `suiteLock`. Unpushed edits to these settings can
-   affect a new lane without changing its base commit. In contrast,
-   `maxActiveLanes` is read from the owning checkout at admission, not frozen
-   in the lane. None of these settings requires re-onboarding.
-
-   Finish starts from the recorded settings but can use higher suite or proof
-   timeouts from the lane worktree when the edit will be in the Git tree under
-   check. `--accept` checks that worktree's onboarding against the base and
-   verifies the suite and timeouts against the recorded settings and measured
-   commit. Write a brief with `skills/lane-brief/SKILL.md`, then run
-   `crew start <brief>` in the checkout.
+   Re-run `--check` after changing `suite`, `proof` or `worktreeSetup`. Other
+   settings do not need recalibration. Changes affect new lanes only; keep
+   scripts used by active lanes intact. Update crew only between lanes. If a
+   lane saved only a hash, restart it from its brief. Inspection, abandon and
+   closeout still work on such a lane.
 
 `crew` on `PATH` is a launcher you set up; installing the plugin does not add
 one. Without it, run `node <dev-team clone>/bin/crew.mjs` with the same verbs.

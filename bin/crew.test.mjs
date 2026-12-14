@@ -64,7 +64,7 @@ function gitHome(root) {
   return { seed, origin, home }
 }
 
-test('onboard --check writes .crew/project.json only when the pass probe reads green and the fail probe red by failure', () => {
+test('onboard --check writes the external project.json only when the pass probe reads green and the fail probe red by failure', () => {
   const root = scratch('onboard')
   try {
     const repo = join(root, 'repo')
@@ -73,7 +73,8 @@ test('onboard --check writes .crew/project.json only when the pass probe reads g
     writeFileSync(join(repo, 'README'), 'base\n')
     git(repo, 'add', '.')
     git(repo, 'commit', '-qm', 'base')
-    const draft = join(root, 'draft.json')
+    git(repo, 'remote', 'add', 'origin', 'https://github.com/O/R.git')
+    const draft = join(root, 'draft.json'), target = join(root, '.crew/projects/github.com/o/r/project.json')
     const entry = { match: 'probe/**', run: 'node --test --test-reporter=junit --test-reporter-destination={report} {file}', calibrate: { file: 'probe/calibrate.mjs', text: "import { test } from 'node:test'\nimport assert from 'node:assert/strict'\ntest('passes', () => {})\ntest('fails', () => assert.fail())\n", pass: 'passes', fail: 'fails' } }
     writeFileSync(draft, JSON.stringify({ suite: 'npm test', proof: [entry] }))
     const gitPath = spawnSync('which', ['git'], { encoding: 'utf8' }).stdout.trim()
@@ -82,16 +83,16 @@ test('onboard --check writes .crew/project.json only when the pass probe reads g
     const env = { CREW_HOME: '', HOME: root, PATH: dir }
     const out = crew(['onboard', '--check', draft, '--checkout', repo], { cwd: root, env })
     assert.equal(out.status, 0, out.stderr + out.stdout)
-    const project = JSON.parse(readFileSync(join(repo, '.crew/project.json'), 'utf8'))
+    const project = JSON.parse(readFileSync(target, 'utf8'))
     assert.deepEqual(project.proof, [{ match: entry.match, run: entry.run }])
     assert.equal(project.onboarded.hash, createHash('sha256').update(JSON.stringify(['npm test', [[entry.match, null, entry.run]]])).digest('hex'))
-    assert.equal(git(repo, 'status', '--porcelain'), '?? .crew/')
-    rmSync(join(repo, '.crew'), { recursive: true })
+    assert.equal(git(repo, 'status', '--porcelain'), '')
+    rmSync(target)
     entry.calibrate.text = entry.calibrate.text.replace('assert.fail()', '{}')
     writeFileSync(draft, JSON.stringify({ suite: 'npm test', proof: [entry] }))
     const failed = crew(['onboard', '--check', draft, '--checkout', repo], { cwd: root, env })
     assert.equal(failed.status, 1, failed.stderr + failed.stdout)
-    assert.equal(existsSync(join(repo, '.crew/project.json')), false)
+    assert.equal(existsSync(target), false)
 
     entry.calibrate.text = entry.calibrate.text.replace("test('fails', () => {})", "test('fails', () => assert.fail())")
     writeFileSync(draft, JSON.stringify({ suite: 'npm test', worktreeSetup: 'node -e process.exit(1)', proof: [{ ...entry, build: 'node -e 0' }] }))
@@ -103,7 +104,7 @@ test('onboard --check writes .crew/project.json only when the pass probe reads g
       assert.match(refused.stdout, /probe\/\*\*: worktreeSetup: exit-nonzero/)
       assert.equal(kept().length, 1)
       assert.ok(refused.stdout.includes(`; kept ${kept()[0]}`), refused.stdout)
-      assert.equal(existsSync(join(repo, '.crew/project.json')), false)
+      assert.equal(existsSync(target), false)
     } finally { for (const path of kept()) git(repo, 'worktree', 'remove', '--force', '--force', path) }
   } finally { rmSync(root, { recursive: true, force: true }) }
 })

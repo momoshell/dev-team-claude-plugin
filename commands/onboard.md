@@ -1,5 +1,5 @@
 ---
-description: Onboard a checkout for lean lanes and calibrate .crew/project.json.
+description: Onboard a checkout for lean lanes using an external project record.
 argument-hint: <path-to-checkout-or-blank-for-here>
 ---
 
@@ -9,4 +9,4 @@ Load the `crew-onboard` skill (`skills/crew-onboard/SKILL.md`) and follow it for
 the target above. That skill owns the procedure; this command only names it and
 passes the target through.
 
-If no target is given, onboard the current working directory.
+If no target is given, onboard the current working directory. Use bare `crew onboard` to migrate an existing repository record; use `crew onboard --check <draft.json>` to calibrate one.

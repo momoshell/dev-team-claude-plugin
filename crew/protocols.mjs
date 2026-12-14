@@ -105,7 +105,7 @@ function briefFrontmatter(lines) {
     // ADR-055 §1: the planner, not the brief, writes criteria.
     if (pair[1] === 'acceptance') { defects.push('acceptance is not a brief field: the planner writes the criteria (ADR-055 §1)'); continue }
     if (pair[1] === 'tier') { defects.push('tier is not a brief field: use mechanical: true for a mechanical lane (ADR-055 §1)'); continue }
-    if (pair[1] === 'suite') { defects.push('suite is not a brief field: the suite lives in .crew/project.json; run /onboard (ADR-057)'); continue }
+    if (pair[1] === 'suite') { defects.push('suite is not a brief field: the suite lives in the external project record; run crew onboard (ADR-057)'); continue }
     if (!BRIEF_FIELDS.includes(pair[1])) { defects.push(`unknown field ${pair[1]}; the fields are ${BRIEF_FIELDS.join(', ')}`); continue }
     fields[pair[1]] = value(pair[2])
   }

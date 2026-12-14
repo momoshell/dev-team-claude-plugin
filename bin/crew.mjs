@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // crew — run the deployed crew from any folder.
 //
-//   crew onboard --check <draft.json>  calibrate project proof runners (ADR-057)
+//   crew onboard [--check <draft.json> | --seats] [--checkout <dir>]
 //   crew start <brief.md>        run crew/start.mjs: start a lane from a P1 brief (ADR-052)
 //   crew show <lane> [<role>] [--json]  read a lane's recorded sessions (crew/show.mjs)
 //   crew record-pr <lane> --pr <url>  record a hand-opened PR for a quiet stopped or ready-for-operator lane (crew/record-pr.mjs)

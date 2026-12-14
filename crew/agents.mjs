@@ -34,11 +34,11 @@ export function withRunOverride(fields, override) {
   return { ...fields, ...override, tiers }
 }
 
-export function loadRoster({ personal, project, readFileSync }) {
+export function loadRoster({ personal, project, readPersonal = readFileSync, readProject }) {
   const overrides = {}, files = []
   for (const [layer, path] of Object.entries({ personal, project })) {
     let raw
-    try { raw = readFileSync(path, 'utf8') } catch (error) {
+    try { raw = (layer === 'personal' ? readPersonal : readProject)(path, 'utf8') } catch (error) {
       if (error?.code === 'ENOENT') continue
       throw new Error(`${path}: cannot read: ${error?.message}`, { cause: error })
     }

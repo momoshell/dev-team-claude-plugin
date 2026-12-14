@@ -33,7 +33,7 @@ Suite, proof (base/build, setup and listing) and `worktreeSetup` commands receiv
 A project script can use it to name per-lane services. Onboarding supplies no
 lane name.
 
-Alternatively, optional boolean `suiteLock: true` in `.crew/project.json`
+Alternatively, optional boolean `suiteLock: true` in the external project record
 queues project suites across the checkout's lane processes and worktrees using
 the shared Git common directory. Separate checkouts stay independent. Absent
 or false disables the project opt-in; invalid values are refused. The project-only
@@ -99,7 +99,8 @@ Run everything for a clean tree, or when any shared input changes:
 - Lockfiles and root or workspace manifests.
 - Toolchain, runner and CI configuration.
 - Migrations and shared fixtures.
-- The suite script itself and `.crew/project.json`.
+- A suite script in the repository. For scripts outside it, run the full suite
+  by hand when changing the selection logic.
 - Any unknown path or path that cannot be mapped to a crate or package.
 
 For a changed package-local manifest, select owners and transitive dependents
@@ -176,7 +177,7 @@ guessing. Present the script, scope rules, CI confirmation and timings for
 operator approval. Configure `suite` as a whitespace-split executable and
 arguments, such as `sh tools/crew-suite.sh`; put shell logic inside the script,
 not the command field. Follow the remaining steps in `skills/crew-onboard/SKILL.md`
-to calibrate and commit onboarding.
+to calibrate the external project record.
 
 Re-run onboarding after changing the configured `suite` command, proof entries
 or `worktreeSetup`. Editing only the contents of a script named by the unchanged

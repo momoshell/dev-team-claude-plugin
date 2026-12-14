@@ -53,7 +53,7 @@ Amended by ADR-056: "or approved proposal" is withdrawn from the operator ask.
 
 Clarification (2026-11-16, #2419): `suite` in the original field list above is
 retired. `parseBrief` in `crew/protocols.mjs` refuses it; suite configuration
-belongs in `.crew/project.json`, not brief frontmatter (ADR-057).
+belongs in the external project record, not brief frontmatter (ADR-057).
 
 Amended 2026-11-03, operator decision: Context items are bare pointers; `out_of_scope` is optional, and absent means none.
 
@@ -224,7 +224,7 @@ Operator decision D3 (2026-11-04) added `crew/checks.mjs`, `crew/finish.mjs` and
 The 2026-11-21 operator amendment (#2530) let `.crew/project.json` add
 `protectedPaths` to that list.
 
-Amended 2026-12-12 (#2763), operator decision: `protectedPaths` in `.crew/project.json`
+Amended 2026-12-12 (#2763), operator decision: `protectedPaths` in the project record
 is the only source of protected paths. An absent or empty list protects nothing.
 An entry is a literal repo-relative path: a trailing `/` protects a directory tree,
 otherwise it matches one exact file. No globs. The list is not part of the onboarding

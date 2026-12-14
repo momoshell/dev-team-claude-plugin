@@ -180,6 +180,8 @@ test('closeout with the worktree directory gone refuses when no checkout of the 
 test('closeout skips an origin-less sibling and checks and deletes the branch', () => {
   const w = world()
   try {
+    const path = join(w.leaf, 'task', 'lean.json')
+    writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, 'utf8')), onboarded: 'old-hash' }))
     const other = join(w.home, 'repos', 'local-only')
     mkdirSync(other)
     git(other, 'init', '-q', '-b', 'main')

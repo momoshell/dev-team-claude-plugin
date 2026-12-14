@@ -40,8 +40,8 @@ import {
 } from './checks.mjs'
 import { HEX_OID, buildHow, describeError as describe, finishFindingRole, GIT_STATUS_ARGS, gitRepoState, isObject as object, mergeReviewFindings, oneLine, openPointLine, parseJournalRows, REPO_VIOLATIONS, REVIEW_DIFF_FLAGS, techLeadSeedFindings, validOid } from './lane-core.mjs'
 import { readLaneOverlap } from './lane-overlap.mjs'
-import { OnboardRefusal, readRegular, requireOnboarded, SUITE_TIMEOUT_DEFAULT_MS, validEnvironmentSignatures, validProtectedPaths, validSuiteGate } from './onboard.mjs'
-import { prepareBaseProof, projectBlob, PROJECT_PATH, PROOF_TIMEOUT_DEFAULT_MS, proveTests, withBaseWorktree } from './proof.mjs'
+import { ONBOARD_REASONS, OnboardRefusal, requireLaneProject, validEnvironmentSignatures, validProtectedPaths, validSuiteGate } from './onboard.mjs'
+import { prepareBaseProof, PROOF_TIMEOUT_DEFAULT_MS, proveTests, splitCommand, withBaseWorktree } from './proof.mjs'
 import { TIERS, AGENT_ROLES, FINDING_SEVERITIES, markdownSection, mergeQuality, runOverrideDefects, validateEnvelope, validOutwardReport, validQualityItem } from './protocols.mjs'
 
 export const DEFAULT_ROUNDS = 2
@@ -142,7 +142,7 @@ function groupSplitFeedback(feedback, assignmentOf) {
 }
 
 export const LOOP_REASONS = Object.freeze([
-  ...CHECK_REASONS, 'unsupported-shape', 'envelope-refused', 'seat-unmeasured', 'authentication_failed', 'lead-escalated', 'lead-unavailable',
+  ...CHECK_REASONS, ...ONBOARD_REASONS, 'unsupported-shape', 'envelope-refused', 'seat-unmeasured', 'authentication_failed', 'lead-escalated', 'lead-unavailable',
   'lead-refused', 'seat-escalated', 'round-bound', 'paths-unmeasured', 'head-moved', 'no-progress', 'raise-needs-plan', 'recheck-bound', 'red-after-sleep-rerun', 'red-after-environment-rerun', 'lane-overlap',
 ])
 
@@ -558,14 +558,14 @@ export async function runLoop(spec, deps = {}) {
     } catch { /* a capture seam must not change the stop */ }
     return { checkpoint: null, checkpointReason: 'checkpoint capture unmeasured' }
   }
-  const early = async (reason) => {
-    const result = refusal(reason)
+  const early = async (reason, message) => {
+    const result = { ...refusal(reason), ...(message === undefined ? {} : { error: { message } }) }
     const journal = { journal: async (row) => appendFile(join(spec.taskDir, 'journal.jsonl'), `${JSON.stringify(row)}\n`), ...deps }.journal
     if (!text(spec.id) || !text(spec.taskDir) || typeof journal !== 'function') return result
     let at
     try { at = (deps.now ?? Date.now)() } catch {}
     try {
-      await journal({ event: 'verdict', lane: spec.id, stage: null, status: 'stopped', reason, ...await checkpoint(), ...(Number.isFinite(at) ? { at } : {}) })
+      await journal({ event: 'verdict', lane: spec.id, stage: null, status: 'stopped', reason, ...(message === undefined ? {} : { observation: { message } }), ...await checkpoint(), ...(Number.isFinite(at) ? { at } : {}) })
     } catch (error) {
       let detail
       try { detail = describe(error) } catch { detail = { code: null, message: 'unprintable error' } }
@@ -591,7 +591,12 @@ export async function runLoop(spec, deps = {}) {
     && (!Object.hasOwn(spec, 'generated') || validGenerated(spec.generated))
     && (spec.closes === undefined || Array.isArray(spec.closes))
     && (!Object.hasOwn(spec, 'roster') || rosterSound(spec.roster))
+  try { requireLaneProject(spec) } catch (error) {
+    if (!(error instanceof OnboardRefusal)) throw error
+    return early(error.reason, error.message)
+  }
   if (!sound) return early('invalid-input')
+  const proofPolicy = spec.project === undefined ? {} : { project: spec.project, projectDir: spec.projectDir, ...(Object.hasOwn(spec, 'onboarded') ? { onboarded: spec.onboarded } : {}) }
   // ADR-055 §7: the project's exact files and directory trees that require judge review.
   const protectedEntries = spec.protectedPaths ?? []
   const protectedPaths = (paths) => (paths ?? []).map((path) => path.replace(/^(\.\/)+/, '')).filter((path) => protectedEntries.some((entry) => entry.endsWith('/') ? path === entry.slice(0, -1) || path.startsWith(entry) : path === entry))
@@ -795,9 +800,9 @@ export async function runLoop(spec, deps = {}) {
   }
   let preparedBase
   const onWorktreeSetup = (setup) => emit('worktree-setup', setup)
-  const startBaseProof = (base, tests) => withBudget(spec.proofTimeoutMs, 'proofTimeoutMs', PROOF_TIMEOUT_DEFAULT_MS, ({ timeoutMs }) => {
-    preparedBase = d.prepareBaseProof({ cwd, base, tests, lane: spec.id, timeoutMs }, { onWorktreeSetup, runSuite: d.run })
-  })
+  const startBaseProof = (base, tests) => {
+    preparedBase = d.prepareBaseProof({ cwd, base, tests, lane: spec.id, timeoutMs: spec.proofTimeoutMs, ...proofPolicy }, { onWorktreeSetup, runSuite: d.run })
+  }
   const discardBaseProof = async () => {
     const previous = preparedBase
     preparedBase = undefined
@@ -954,7 +959,7 @@ export async function runLoop(spec, deps = {}) {
     return null
   }
   const fastCheckInput = (configuredCommand, dir) => {
-    const [command, ...args] = configuredCommand.trim().split(/\s+/)
+    const [command, ...args] = splitCommand(configuredCommand, spec.projectDir)
     return { cwd: dir, command, args, lane: spec.id, timeoutMs: spec.fastChecksTimeoutMs }
   }
   const fastMeasurements = new Map()
@@ -993,7 +998,7 @@ export async function runLoop(spec, deps = {}) {
     if (published || !spec.fastChecks?.length || typeof onto !== 'string' || !HEX_OID.test(onto)) return null
     if (!baseChecks.has(onto)) await stage(BASE_FAST_CHECK, async () => {
       const runCommand = async (input) => measureCheck(await d.run({ ...input, lane: spec.id }), { command: true, fast: true })
-      const result = await withBaseWorktree({ cwd, base: onto, timeoutMs: spec.fastChecksTimeoutMs, runCommand }, async (root) => {
+      const result = await withBaseWorktree({ cwd, base: onto, timeoutMs: spec.fastChecksTimeoutMs, runCommand, ...proofPolicy }, async (root) => {
         for (const command of spec.fastChecks) {
           const check = await runCommand(fastCheckInput(command, root))
           if (check.status !== 'green') return { status: check.status, reason: check.reason, command, outputTail: suiteFailures([check]).tail }
@@ -1502,38 +1507,11 @@ export async function runLoop(spec, deps = {}) {
     }
     return { result }
   }
-  // Read at each attempt so the budget follows rebases, but not edits hidden from Git's index.
-  const budget = async (started, field, floor) => {
-    const lane = started ?? floor
-    const fallback = (reason) => ({ timeoutMs: lane, row: { timeoutMs: lane, timeoutFallback: reason } })
-    let bytes, project
-    try {
-      project = requireOnboarded(cwd, (path) => (bytes = readRegular(path)).toString('utf8'))
-    } catch (error) {
-      if (!(error instanceof OnboardRefusal)) throw error
-      return fallback('onboarding-unreadable')
-    }
-    const git = (args) => callCheck('budget-tree', d.run, { cwd, command: 'git', args: [...args, '--', PROJECT_PATH] }, { command: true })
-    const index = await git(['ls-files', '--stage'])
-    if (index.status !== 'green' || typeof index.stdout !== 'string') return fallback('onboarding-tree-mismatch')
-    const oid = projectBlob(index.stdout, 'index')
-    const matches = oid && createHash(oid.length === 40 ? 'sha1' : 'sha256').update(`blob ${bytes.length}\0`).update(bytes).digest('hex') === oid
-    if (!matches) {
-      // Proof precedes staging. Only an unstaged path that the loop will add can stand in for the index.
-      if (field !== 'proofTimeoutMs') return fallback('onboarding-tree-mismatch')
-      const status = await git(GIT_STATUS_ARGS)
-      if (status.status !== 'green' || typeof status.stdout !== 'string' || !parseChangedPaths(status.stdout, true)?.includes(PROJECT_PATH)) return fallback('onboarding-tree-mismatch')
-    }
-    const timeoutMs = Math.max(lane, project[field])
-    return { timeoutMs, row: { timeoutMs } }
-  }
-  // Only onboarded finish checks wait on Git. Standard build starts the suite before dispatching review.
-  const withBudget = (started, field, floor, run) => finishEntry && Object.hasOwn(spec, 'onboarded')
-    ? budget(started, field, floor).then(run) : run({ timeoutMs: started, row: {} })
+  const budgetRow = (timeoutMs) => finishEntry && Object.hasOwn(spec, 'onboarded') ? { timeoutMs } : {}
   const suiteCommand = oneLine([spec.suite.command, ...(spec.suite.args ?? [])].join(' '))
-  const suiteRun = (signal) => withCheckRerun('suite', (retryRow) => withBudget(spec.suite.timeoutMs, 'suiteTimeoutMs', SUITE_TIMEOUT_DEFAULT_MS, ({ timeoutMs, row }) =>
-    callCheck('suite', d.runSuite, { cwd, command: spec.suite.command, args: spec.suite.args, timeoutMs, suiteLock: spec.suiteLock, lane: spec.id,
-      ...(spec.suiteSlots === undefined ? {} : { suiteSlots: spec.suiteSlots }), ...(signal ? { signal } : {}) }, { command: true, cancellable: !!signal, row: { ...row, ...retryRow } })))
+  const suiteRun = (signal) => withCheckRerun('suite', (retryRow) =>
+    callCheck('suite', d.runSuite, { cwd, command: spec.suite.command, args: spec.suite.args, timeoutMs: spec.suite.timeoutMs, suiteLock: spec.suiteLock, lane: spec.id,
+      ...(spec.suiteSlots === undefined ? {} : { suiteSlots: spec.suiteSlots }), ...(signal ? { signal } : {}) }, { command: true, cancellable: !!signal, row: { ...budgetRow(spec.suite.timeoutMs), ...retryRow } }))
   const proofRun = async (base, onto) => {
     const attempt = ({ timeoutMs, row }) => callCheck('proof', async (input) => {
       let result
@@ -1552,16 +1530,12 @@ export async function runLoop(spec, deps = {}) {
       if (!unproven.every((test) => test?.reason === 'timeout'
         && [test.base, test.build].some((side) => side?.reason === 'timeout' && side.state === null))) return result
       return { ...result, status: 'unmeasured', reason: 'proof-timeout', proofTimeoutMs: timeoutMs ?? PROOF_TIMEOUT_DEFAULT_MS }
-    }, { cwd, base, tests: namedTests, timeoutMs, lane: spec.id }, { row })
-    let attemptRow
-    let check = await withCheckRerun('proof', () => withBudget(spec.proofTimeoutMs, 'proofTimeoutMs', PROOF_TIMEOUT_DEFAULT_MS, (selected) => {
-      attemptRow = selected.row
-      return attempt(selected)
-    }))
+    }, { cwd, base, tests: namedTests, timeoutMs, lane: spec.id, ...proofPolicy }, { row })
+    let check = await withCheckRerun('proof', () => attempt({ timeoutMs: spec.proofTimeoutMs, row: budgetRow(spec.proofTimeoutMs) }))
     if (check.result.status === 'unmeasured' && check.result.reason === 'proof-timeout') {
       const retryOfTimeoutMs = check.result.proofTimeoutMs
       const timeoutMs = proofRetryTimeoutMs(retryOfTimeoutMs)
-      check = { result: await stage('proof', () => attempt({ timeoutMs, row: { ...attemptRow, retryOfTimeoutMs, timeoutMs } })) }
+      check = { result: await stage('proof', () => attempt({ timeoutMs, row: { retryOfTimeoutMs, timeoutMs } })) }
     }
     const { result } = check
     if (result.status === 'red' && result.reason === 'proof-unproven' && Array.isArray(result.rows)) {

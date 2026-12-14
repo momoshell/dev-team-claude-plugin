@@ -29,6 +29,8 @@ export function parseJournalRows(text, refuse) {
 
 export const finishFindingRole = (finding, fallback = 'reviewer') => finding?.role === 'tech-lead' ? 'tech-lead' : fallback
 
+export const techLeadSeedFindings = (shouldFixes = [], passFindings = []) => [...shouldFixes, ...passFindings.filter(({ severity }) => severity === 'should-fix')]
+
 // Seed entries accumulate; only an accepted review replaces that role's considers.
 export function mergeReviewFindings(state, role, { findings, closed = [] }, { seed = false, outward } = {}) {
   const { open, consider, closedDocs } = state

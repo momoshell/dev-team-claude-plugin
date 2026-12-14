@@ -93,7 +93,8 @@ function summarize(rows, spec) {
       if (role === 'reviewer' && stage === 'outward-review') outward++
       if (role !== 'builder') continue
       // The stage chosen by the loop settles overlapping review and suite results.
-      const trigger = routing ?? (row.openFindingsFix === true ? 'open-findings' : repair && repair === stage ? REPAIR[repair] : stage === 'build' ? [...buildReasons.values()].at(-1) : null)
+      const trigger = routing ?? (row.openFindingsFix === true ? (stage === 'build' && buildReasons.get('replan') || 'open-findings')
+        : repair && repair === stage ? REPAIR[repair] : stage === 'build' ? [...buildReasons.values()].at(-1) : null)
       if (turn > 1) repeat_builders.push({ turn, trigger: trigger ?? (returned ? 'finish-return' : 'unclassified') })
       repair = routing = null
       returned = false

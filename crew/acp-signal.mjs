@@ -1,6 +1,6 @@
 // Like `node -e` and scripts, deliberately hidden kill spellings are outside the
-// gate's scope. In an `env -S` split string, this means `\_` or quotes inside
-// the command word (`k\_ill` or `k'i'll`), so reviewers should not flag them.
+// gate's scope, including quotes inside the command word (`k'i'll`) in an
+// `env -S` split string.
 import { spawnSync } from 'node:child_process'
 import { basename } from 'node:path'
 import { ASSIGNMENT, scanShell } from '../hooks/shell-tokenizer.mjs'

@@ -331,16 +331,30 @@ const citation = (value, outward = false) => {
   return Boolean(match?.[1].trim() && (!outward || !/[\x00-\x1f\x7f]/.test(match[1]))
     && (match[3] === undefined || BigInt(match[2]) <= BigInt(match[3])))
 }
-const validOutwardItems = (items) => Array.isArray(items) && items.every((item) => plain(item)
-  && Object.keys(item).length === OUTWARD_FIELDS.length && OUTWARD_FIELDS.every((key) => nonempty(item[key]) && item[key].trim())
-  && OUTWARD_KINDS.includes(item.kind) && citation(item.location, true) && citation(item.other, true))
+const OUTWARD_ITEM_DEFECTS = Object.freeze({
+  fields: 'item must have exactly six nonblank string fields',
+  kind: 'kind is not supported',
+  location: 'location is not path:line',
+  other: 'other is not path:line',
+})
+function outwardItemDefect(item) {
+  if (!plain(item) || Object.keys(item).length !== OUTWARD_FIELDS.length || !OUTWARD_FIELDS.every((key) => nonempty(item[key]) && item[key].trim())) return OUTWARD_ITEM_DEFECTS.fields
+  if (!OUTWARD_KINDS.includes(item.kind)) return OUTWARD_ITEM_DEFECTS.kind
+  if (!citation(item.location, true)) return OUTWARD_ITEM_DEFECTS.location
+  if (!citation(item.other, true)) return OUTWARD_ITEM_DEFECTS.other
+}
 
 // The journal records closure IDs separately from the report's original IDs.
 export function validOutwardReport(report) {
-  if (!plain(report) || Object.keys(report).length !== 3 || !Array.isArray(report.docsIds)) return false
-  const { items, reason, docsIds } = report
-  if (items === null) return OUTWARD_REASONS.includes(reason) && docsIds.length === 0
-  return reason === null && validOutwardItems(items) && docsIds.length === items.filter(({ kind }) => kind === 'docs').length
+  if (!plain(report) || !Array.isArray(report.docsIds)) return false
+  const partial = Object.hasOwn(report, 'dropped')
+  if (Object.keys(report).length !== (partial ? 4 : 3)) return false
+  const { items, reason, docsIds, dropped } = report
+  if (items === null) return !partial && OUTWARD_REASONS.includes(reason) && docsIds.length === 0
+  if (partial && (!plain(dropped) || Object.keys(dropped).length !== 2 || !Number.isSafeInteger(dropped.count) || dropped.count <= 0
+    || !Array.isArray(dropped.reasons) || dropped.reasons.length !== dropped.count || !dropped.reasons.every((why) => Object.values(OUTWARD_ITEM_DEFECTS).includes(why)) || !items?.length)) return false
+  return reason === null && Array.isArray(items) && items.every((item) => !outwardItemDefect(item))
+    && docsIds.length === items.filter(({ kind }) => kind === 'docs').length
     && new Set(docsIds).size === docsIds.length && docsIds.every((id) => typeof id === 'string' && /^outward-doc-[1-9]\d*$/.test(id) && FINDING_ID.test(id))
 }
 const QUALITY_CLASSES = Object.freeze(['reuse', 'shape'])
@@ -418,7 +432,7 @@ const FINDING_RULES = {
   end_line: [(v) => Number.isSafeInteger(v) && v > 0, 'is a positive safe integer'],
 }
 
-// Returns { envelope, defects, dropped? }. An empty defects list is an envelope the loop can act on;
+// Returns { envelope, defects, dropped?, outwardDrops? }. An empty defects list is an envelope the loop can act on;
 // a refused object root is still returned, a non-object root is null.
 export function validateEnvelope(role, envelope, { archived = false, prior = [], outwardReview = false } = {}) {
   if (!plain(envelope)) return { envelope: null, defects: ['envelope is a JSON object'] }
@@ -436,10 +450,17 @@ export function validateEnvelope(role, envelope, { archived = false, prior = [],
     if (role !== 'reviewer') defects.push('outward review requires the reviewer role')
     if (nonempty(envelope.summary) && !envelope.summary.trim()) defects.push('outward review summary is nonblank')
     if (envelope.status !== 'done') defects.push('outward review status must be done')
-    if (!plain(envelope.details) || Object.keys(envelope.details).length !== 1 || !validOutwardItems(envelope.details.items)) {
-      defects.push(`details must contain only items: a list of {${OUTWARD_FIELDS.join(', ')}} with nonblank strings, kind one of ${OUTWARD_KINDS.join(', ')}, and location and other as path:line or path:start-end with positive lines and start <= end`)
+    if (!plain(envelope.details) || Object.keys(envelope.details).length !== 1 || !Array.isArray(envelope.details.items)) defects.push('details must contain only items as a list')
+    if (defects.length) return { envelope, defects }
+    const items = [], reasons = []
+    for (const item of envelope.details.items) {
+      const defect = outwardItemDefect(item)
+      if (defect) reasons.push(defect)
+      else items.push(item)
     }
-    return { envelope, defects }
+    if (!reasons.length) return { envelope, defects }
+    if (!items.length) return { envelope, defects: ['details.items has no valid items'] }
+    return { envelope: { ...envelope, details: { items } }, defects, outwardDrops: { count: reasons.length, reasons } }
   }
   const required = AGENT_ROLES.includes(role) ? DETAIL_KEYS[role] : null
   const tolerant = ['planner', 'reviewer', 'tech-lead', 'lead'].includes(role) && ['insufficient', 'escalate'].includes(envelope.status)

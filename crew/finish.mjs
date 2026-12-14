@@ -43,7 +43,7 @@ import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 import { FINISH_REVIEW_ROUNDS, checkRepublish, composeLanePrBody, openPullRequest, proofRetryTimeoutMs, runSuite, validTimeout, withoutIssueTokens } from './checks.mjs'
-import { HEX_OID, LANE, RUN_OPTIONS, buildHow, describeError, finishFindingRole, isObject, mergeReviewFindings, openPointLine, parseJournalRows, sleepSync, validOid, within } from './lane-core.mjs'
+import { HEX_OID, LANE, RUN_OPTIONS, buildHow, describeError, finishFindingRole, isObject, mergeReviewFindings, openPointLine, parseJournalRows, sleepSync, techLeadSeedFindings, validOid, within } from './lane-core.mjs'
 import { chainGuidance, journalState, overlapDecision, stopDetails } from './lean-source.mjs'
 import { AGENT_ROLES, TIERS, markdownSection, mergeQuality, validateEnvelope, validOutwardReport, validQualityItem } from './protocols.mjs'
 import { LAUNCH_PENDING, deadRun, parsePidRecord, pidRecord, probeAlive, provenQuiet, writeRunPid } from './run-pid.mjs'
@@ -1112,8 +1112,9 @@ function publishedBodySeed(rows, last, publication, recordedTier, closeout = fal
   const open = new Map(), consider = closeout ? null : new Map(), notes = [], reviewQuality = new Map(), closedDocs = new Set()
   const findingState = { open, consider, closedDocs, order: 0 }
   let outward
+  const replayFindings = (findings) => closeout ? findings.filter((finding) => typeof finding?.id === 'string') : findings
   const remember = (role, findings, closed) => mergeReviewFindings(findingState, role, {
-    findings: closeout ? findings.filter((finding) => typeof finding?.id === 'string') : findings, closed,
+    findings: replayFindings(findings), closed,
   }, { outward })
   let previousEnd = -1
   for (let at = Math.max(0, original); at < history.length; at++) {
@@ -1151,7 +1152,7 @@ function publishedBodySeed(rows, last, publication, recordedTier, closeout = fal
         }
       }
       const { reviewerShouldFixes, techLeadPass, techLeadShouldFixes } = finishCarries(prefix, initial)
-      const techLeadCarried = [...techLeadShouldFixes, ...(techLeadPass?.findings.filter(({ severity }) => severity === 'should-fix') ?? [])]
+      const techLeadCarried = replayFindings(techLeadSeedFindings(techLeadShouldFixes, techLeadPass?.findings))
       carrySeeds = new Set([...reviewerShouldFixes, ...techLeadCarried])
       mergeReviewFindings(findingState, 'reviewer', { findings: reviewerShouldFixes }, { seed: true })
       mergeReviewFindings(findingState, 'tech-lead', { findings: techLeadCarried }, { seed: true })

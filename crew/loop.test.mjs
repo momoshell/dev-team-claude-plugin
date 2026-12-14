@@ -2023,7 +2023,7 @@ test('a published rebase replaces only the journal-leased PR head', { timeout: 1
 async function committedReadyReturn(conflict, { stop = false, commitDuringBuild = false, republish, refusals, mock, diagnosis = 'pending', capped, unavailable, adopted } = {}) {
   const hand = republish?.startsWith('hand-'), ci = republish === 'hand-ci'
   const mechanical = adopted === 'mechanical', repaired = republish === 'ci-repaired'
-  const fixRetry = ['questionless', 'lead-bounce'].includes(republish)
+  const fixRetry = ['questionless', 'lead-bounce'].includes(republish), matched = republish === 'matched'
   const finishHistory = ['legacy', 'legacy-scanned', 'modern'].includes(republish), modern = republish === 'modern', legacyScanned = republish === 'legacy-scanned'
   const dirtyPaths = diagnosis === 'dirty' ? Array.from({ length: DIRTY_PATHS_MAX + 3 }, (_, i) => `gone-${String(i).padStart(2, '0')}`) : []
   const flake = ['flaky', 'repeated'].includes(diagnosis), signature = 'test environment offline'
@@ -2165,6 +2165,8 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
   const oldNotes = 'Historical builder notes', newNotes = 'Notes from resolving the conflict'
   const techPoint = { ...closed, summary: 'Imported tech-lead point' }
   const techOnly = { ...techPoint, id: 'tech-only', summary: 'Tech-lead point with no reviewer counterpart' }
+  const techFix = { ...surviving, id: 'T3', summary: 'Open fix from a tech-lead pass' }
+  const techConsider = { ...techFix, id: 'T4', severity: 'consider', summary: 'Consider from a tech-lead pass' }
   const reviewerCarry = { ...surviving, id: 'reviewer-carry', summary: 'Reviewer point not listed by the legacy finish' }
   const readyPoints = [
     ...(modern ? [techPoint, techOnly].map((finding) => ({ role: 'tech-lead', finding })) : []),
@@ -2185,7 +2187,12 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
         { event: 'stage-end', stage: 'review', outcome: { envelope: { role: 'reviewer', id: 'lane.reviewer.4', status: 'done', summary: 'Reviewed',
           details: { verdict: 'pass', findings: [], closed: [{ id: closed.id, evidence: 'Rechecked the change' }] } } } },
         { event: 'verdict', status: 'reviewed', verdict: 'pass', findings: [] },
-      ]), { ...history[4], head: buildHead },
+      ]),
+      ...(matched ? [
+        { event: 'check', check: 'checked-tree', result: { ...green(), stdout: g('rev-parse', `${buildHead}^{tree}`) } },
+        { event: 'stage-start', stage: 'second-review' },
+        { event: 'verdict', status: 'reviewed', role: 'tech-lead', verdict: 'pass', findings: [techFix, techConsider] },
+      ] : []), { ...history[4], head: buildHead },
       { event: 'stage-end', stage: 'rebase', outcome: { status: 'green', head: repaired ? buildHead : head, onto: base } },
       { event: 'stage-end', stage: 'publish', outcome: { status: 'green', pr } }, { event: 'pr', pr, ...(repaired ? { awaitingCi: true } : {}) })
     if (finishHistory) {
@@ -2225,6 +2232,14 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
         { event: 'finish-ready', status: 'ready-for-operator', head, subject: planner.details.subject, body: readyBody, reviewRounds: 1 },
         { event: 'pr', stage: 'publish', pr }, { event: 'finish-decision', choice: 'accept' })
       assert.deepEqual(publishedOpenFindings(history, spec.tier), finishPoints.map(({ finding }) => finding), republish)
+      if (republish === 'legacy') {
+        const closeoutHistory = [...history]
+        closeoutHistory.splice(history.findIndex((row) => row.status === 'stopped'), 0, {
+          event: 'review-reused', role: 'tech-lead', verdict: 'pass', tree: g('rev-parse', `${head}^{tree}`).trim(),
+          findings: [techFix, { ...techFix, id: 23, summary: 'Invalid numeric-ID pass fix' }],
+        })
+        assert.deepEqual(publishedOpenFindings(closeoutHistory, spec.tier), [techFix, ...finishPoints.map(({ finding }) => finding)])
+      }
       if (legacyScanned) {
         const readyWithTech = history.map((row) => row.event === 'finish-ready'
           ? { ...row, body: `${readyBody}\n- should-fix: ${techPoint.summary} (${techPoint.location})` } : row)
@@ -2476,7 +2491,7 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
   const seats = fakes({ edit: (value) => {
     if (value.role === 'builder') {
       value.details.tests = [named]
-      if (republish === 'matched') value.details.notes = newNotes
+      if (matched) value.details.notes = newNotes
       if (stop) {
         value.status = 'escalate'
         value.details.question = 'Which return edit should be kept?'
@@ -2594,15 +2609,17 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
       assert.equal(result.pr.url, pr.url)
       assert.equal(rows.at(-1).head, checked)
       assert.ok(body.includes(checked))
-      const expectedPoints = finishHistory ? finishPoints.map(({ finding }) => finding) : conflict ? [surviving, added] : [surviving, resolved]
+      const expectedPoints = finishHistory ? finishPoints.map(({ finding }) => finding) : matched ? [surviving, techFix, added] : conflict ? [surviving, added] : [surviving, resolved]
       const points = expectedPoints.map(({ summary, location }) => `- should-fix: ${summary} (${location})`)
       points.push(...docs.map(({ summary, other }) => `- outward docs: ${summary} (${other})`))
+      if (matched) points.push(`- consider: ${techConsider.summary} (${techConsider.location})`)
       assert.equal(body.split('## Open points\n')[1]?.trimEnd().split('\n\n')[0], points.join('\n'))
       if (docs.length) assert.equal(outwardSection(body), liveOutward)
       assert.equal(seats.seen.outward, undefined, 'republish does not scan again')
       assert.equal(body.split('## Builder notes\n\n').length, 2)
-      assert.ok(body.includes(`## Builder notes\n\n${oldNotes}${republish === 'matched' ? `\n\n${newNotes}` : ''}\n\nCloses: #12`))
+      assert.ok(body.includes(`## Builder notes\n\n${oldNotes}${matched ? `\n\n${newNotes}` : ''}\n\nCloses: #12`))
       assert.deepEqual(seats.requests.map(({ role }) => role), conflict ? ['builder', 'reviewer'] : [])
+      if (matched) assert.deepEqual(seats.requests[0].feedback.map(({ id }) => id), ['rebase-conflict', surviving.id, resolved.id, techFix.id])
     }
     return
   }

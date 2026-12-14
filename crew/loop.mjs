@@ -38,7 +38,7 @@ import { captureCheckpoint, measureWorktreeTree } from './checkpoint.mjs'
 import {
   CHECK_REASONS, DIRTY_PATHS_MAX, FINISH_REVIEW_ROUNDS, checkRepublish, ciActions, commitChanges, diagnoseCi, openPullRequest, parseStatus, predictConflict, proofRetryTimeoutMs, pushCiRepair, pushRepublish, rebaseBranch, retryRefLock, runSuite, updateRepublishedBody, validFastChecks, validGenerated, validReviewPartLines, validSuiteSlots, validTimeout, waitForRequiredChecks,
 } from './checks.mjs'
-import { HEX_OID, buildHow, describeError as describe, finishFindingRole, GIT_STATUS_ARGS, gitRepoState, isObject as object, mergeReviewFindings, oneLine, openPointLine, parseJournalRows, REPO_VIOLATIONS, REVIEW_DIFF_FLAGS, validOid } from './lane-core.mjs'
+import { HEX_OID, buildHow, describeError as describe, finishFindingRole, GIT_STATUS_ARGS, gitRepoState, isObject as object, mergeReviewFindings, oneLine, openPointLine, parseJournalRows, REPO_VIOLATIONS, REVIEW_DIFF_FLAGS, techLeadSeedFindings, validOid } from './lane-core.mjs'
 import { readLaneOverlap } from './lane-overlap.mjs'
 import { OnboardRefusal, readRegular, requireOnboarded, SUITE_TIMEOUT_DEFAULT_MS, validEnvironmentSignatures, validProtectedPaths, validSuiteGate } from './onboard.mjs'
 import { prepareBaseProof, projectBlob, PROJECT_PATH, PROOF_TIMEOUT_DEFAULT_MS, proveTests, withBaseWorktree } from './proof.mjs'
@@ -724,7 +724,7 @@ export async function runLoop(spec, deps = {}) {
   for (const finding of priorFindings) mergeReviewFindings(findingState, importedTechFindings.has(finding) ? 'tech-lead' : 'reviewer', { findings: [finding] }, { seed: true })
   mergeReviewFindings(findingState, 'reviewer', { findings: reviewerShouldFixes }, { seed: true })
   if (isFinish) mergeReviewFindings(findingState, 'tech-lead', {
-    findings: [...(fin.techLeadShouldFixes ?? []), ...(fin.techLeadPassFindings?.filter(({ severity }) => severity === 'should-fix') ?? [])],
+    findings: techLeadSeedFindings(fin.techLeadShouldFixes, fin.techLeadPassFindings),
   }, { seed: true })
   for (const { role, finding } of bodySeed?.findings ?? []) mergeReviewFindings(findingState, role, { findings: [finding] }, { seed: true })
   const reviewQuality = new Map()
@@ -735,9 +735,9 @@ export async function runLoop(spec, deps = {}) {
     mergeReviewFindings(findingState, role, details, { outward })
     mergeQuality(reviewQuality, role, details.quality ?? [])
   }
-  const displayFindings = (findings, includeTechLead = false) => [...findings.values()].filter(({ role }) => role === 'reviewer' || tier === 'judge' || isFinish || includeTechLead)
+  const displayFindings = (findings) => [...findings.values()].filter(({ role }) => role === 'reviewer' || tier === 'judge' || isFinish || Boolean(bodySeed))
     .sort((a, b) => a.order - b.order)
-  const openReviewFindings = (includeTechLead) => displayFindings(openFindings, includeTechLead).map(({ finding }) => finding)
+  const openReviewFindings = () => displayFindings(openFindings).map(({ finding }) => finding)
   // Before review, a previous must-fix is still open until the reviewing seat closes it.
   const pendingReviewFeedback = () => withGuidance([
     ...[...priorFindings, ...secondFindings].filter((finding) => finding.severity === 'must-fix'),
@@ -1771,7 +1771,7 @@ export async function runLoop(spec, deps = {}) {
     const renderBody = (planSections, head, ci) => renderLaneBody({
       spec, tier, outward, closedDocs, reviewQuality, fastMeasurements, provedTests, lastProved, republish, recheckSkip, reviewScope,
       currentBase, planSummary, subject, builderSummary, isFinish, stop: fin?.stop, finishReviews, ciGate, fixedPlan, testsRequired,
-      open: [...openReviewFindings(Boolean(bodySeed)), ...openDocs(), ...(tier === 'mechanical' ? [] : displayFindings(considerFindings).map(({ finding }) => finding))],
+      open: [...openReviewFindings(), ...openDocs(), ...(tier === 'mechanical' ? [] : displayFindings(considerFindings).map(({ finding }) => finding))],
       suiteLines: suiteMeasurements(republish ? null : recheckSkip?.reviewed), planSections, head, ci,
     })
     for (;;) {

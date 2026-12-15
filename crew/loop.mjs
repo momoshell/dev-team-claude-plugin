@@ -1,7 +1,7 @@
 // Build: plan -> rebase -> build -> refresh base -> proof -> (suite || review) -> outward review -> PR.
 // Judge: plan -> rebase -> build -> refresh base -> proof -> suite -> (review || second review) -> outward review -> PR.
 // Finish: rebase -> builder triage -> refresh base -> proof -> review -> suite -> [outward review] -> commit -> rebase.
-// After outward review, check non-doc items; one open-findings turn repeats the build checks.
+// After outward review and checks, up to three open-findings turns repeat the build checks.
 // All tiers run configured fast checks after the builder and first-round base refresh, before proof.
 // Only the first check round refreshes the base before proof.
 // A pre-check move snapshots, rebases and uncommits the build for a full, counted review.
@@ -38,12 +38,12 @@ import { captureCheckpoint, measureWorktreeTree } from './checkpoint.mjs'
 import {
   CHECK_REASONS, DIRTY_PATHS_MAX, FINISH_REVIEW_ROUNDS, checkRepublish, ciActions, commitChanges, diagnoseCi, openPullRequest, parseStatus, predictConflict, proofRetryTimeoutMs, pushCiRepair, pushRepublish, rebaseBranch, retryRefLock, runSuite, updateRepublishedBody, validFastChecks, validGenerated, validReviewPartLines, validSuiteSlots, validTimeout, waitForRequiredChecks,
 } from './checks.mjs'
-import { HEX_OID, buildHow, describeError as describe, finishFindingRole, GIT_STATUS_ARGS, gitRepoState, isObject as object, mergeReviewFindings, oneLine, openPointLine, orderedFindings, outwardPoints, outwardReportNote, parseJournalRows, REPO_VIOLATIONS, REVIEW_DIFF_FLAGS, techLeadSeedFindings, validOid } from './lane-core.mjs'
+import { HEX_OID, buildHow, describeError as describe, finishFindingRole, GIT_STATUS_ARGS, gitRepoState, isObject as object, MAX_OPEN_FINDINGS_TURNS, mergeReviewFindings, oneLine, openFindingsLine, openPointLine, orderedFindings, outwardPoints, outwardReportNote, parseJournalRows, REPO_VIOLATIONS, REVIEW_DIFF_FLAGS, techLeadSeedFindings, trackOpenFindings, validOid, validOpenFindings } from './lane-core.mjs'
 import { readLaneOverlap } from './lane-overlap.mjs'
 import { ONBOARD_REASONS, OnboardRefusal, requireLaneProject, validEnvironmentSignatures, validProtectedPaths, validSuiteGate } from './onboard.mjs'
 import { prepareBaseProof, PROOF_TIMEOUT_DEFAULT_MS, proveTests, splitCommand, withBaseWorktree } from './proof.mjs'
 import { foldOutwardChecks, outwardCheckTree } from './outward-check.mjs'
-import { TIERS, AGENT_ROLES, FINDING_SEVERITIES, MAX_OUTWARD_CHECKS, markdownSection, mergeQuality, runOverrideDefects, validateEnvelope, validOutwardReport, validQualityItem } from './protocols.mjs'
+import { TIERS, AGENT_ROLES, FINDING_ID, FINDING_SEVERITIES, MAX_OUTWARD_CHECKS, markdownSection, mergeQuality, runOverrideDefects, validateEnvelope, validOutwardReport, validQualityItem } from './protocols.mjs'
 
 export const DEFAULT_ROUNDS = 2
 const MAX_ENVELOPE_REPAIRS = 1
@@ -383,7 +383,7 @@ export function commitBody({ source, isFinish, tier, stop, finishReviews, measur
   ].join('\n')
 }
 
-function renderLaneBody({ spec, tier, open, outward, outwardEntries, reviewQuality, fastMeasurements, provedTests, lastProved, republish, recheckSkip, reviewScope, currentBase, planSummary, subject, builderSummary, isFinish, stop, finishReviews, ciGate, fixedPlan, testsRequired, suiteLines, planSections, head, ci }) {
+function renderLaneBody({ spec, tier, open, openFixes, outward, outwardEntries, carriedOutward, reviewQuality, fastMeasurements, provedTests, lastProved, republish, recheckSkip, reviewScope, currentBase, planSummary, subject, builderSummary, isFinish, stop, finishReviews, ciGate, fixedPlan, testsRequired, suiteLines, planSections, head, ci }) {
   const outwardNote = outwardReportNote(outward)
   const outwardLines = tier === 'mechanical' ? [] : ['', '## Outward review', ...(!outward
     ? ['Not measured: no outward review was recorded.'] : outward.items === null
@@ -413,7 +413,7 @@ function renderLaneBody({ spec, tier, open, outward, outwardEntries, reviewQuali
     ...(issue ? [`${closing ? 'Closes issue' : 'Issue'} ${issue[1]}${title ? `: ${oneLine(title)}` : ''}`] : ask ? [`Operator request: ${ask}`] : []),
     `How: ${oneLine(builderSummary) || oneLine(subject)}`,
     ...(!issue && !ask ? ['', `Source: ${oneLine(spec.source)}`] : []),
-    ...(isFinish ? ['', `The lane stopped with reason ${oneLine(stop.reason)}. This report covers only this finish run.`, `${finishReviews.length} ${finishReviews.length === 1 ? 'review' : 'reviews'} in this finish run; final verdict: ${oneLine(finishReviews.at(-1)?.verdict) || 'unmeasured'}.`] : []),
+    ...(isFinish ? ['', `The lane stopped with reason ${oneLine(stop.reason)}.${carriedOutward ? ' The outward review was carried forward from an earlier run.' : ' This report covers only this finish run.'}`, `${finishReviews.length} ${finishReviews.length === 1 ? 'review' : 'reviews'} in this finish run; final verdict: ${oneLine(finishReviews.at(-1)?.verdict) || 'unmeasured'}.`] : []),
     '', '## Verification',
     ...fastGaps,
     ...(republish ? [
@@ -434,6 +434,7 @@ function renderLaneBody({ spec, tier, open, outward, outwardEntries, reviewQuali
         : republish ? ['Proof: no test was named for this build.'] : !isFinish && !testsRequired ? ['Proof: no criterion is machine-checked.'] : ['Proof: unmeasured.']),
     ...suiteLines,
     ...outwardLines,
+    ...(openFixes ? ['', openFindingsLine(openFixes)] : []),
     ...(open.length ? ['', '## Open points', ...open.map(openPointLine)] : []),
     ...(quality.length ? ['', '## Quality', ...quality] : []),
     ...planSections.flatMap((section) => ['', section]),
@@ -621,6 +622,13 @@ export async function runLoop(spec, deps = {}) {
     && validateEnvelope(role, { role, id: 'seed', status: 'done', summary: 'Open point', details: { verdict: 'pass', findings: [finding] } }, { archived: true }).defects.length === 0
   const validShouldFixes = (role, value) => value === undefined || (Array.isArray(value)
     && value.every((finding) => finding?.severity === 'should-fix' && validOpenFinding(role, finding)))
+  const validFindingKeys = (value) => value === undefined || (strings(value) && value.every((key) => {
+    const [role, id, extra] = key.split(':')
+    return ['reviewer', 'tech-lead'].includes(role) && id !== undefined && FINDING_ID.test(id) && extra === undefined
+  }))
+  const validClosedDocs = (ids, report) => Array.isArray(ids) && new Set(ids).size === ids.length && ids.every((id) => report?.docsIds.includes(id))
+  const validOutwardSeed = (seed) => seed === undefined || (plainObject(seed) && text(seed.id) && validOutwardReport(seed.report)
+    && typeof seed.batchPending === 'boolean' && validClosedDocs(seed.closedDocs, seed.report))
   // A hand publication needs no builder subject; a planning resume has not chosen one yet.
   if (finishEntry && !(fin && typeof fin === 'object' && (planning || handFinished || text(fin.subject)) && (fin.planPath === null || text(fin.planPath))
     && Array.isArray(fin.findings) && text(fin.stop?.reason)
@@ -632,6 +640,9 @@ export async function runLoop(spec, deps = {}) {
       && fin.techLeadPassFindings.every((finding) => validOpenFinding('tech-lead', finding))))
     && Number.isSafeInteger(fin.turnOffset) && fin.turnOffset >= 0
     && (fin.checksSpent === undefined || (Number.isSafeInteger(fin.checksSpent) && fin.checksSpent >= 0 && fin.checksSpent <= MAX_OUTWARD_CHECKS))
+    && (fin.openFixes === undefined || validOpenFindings(fin.openFixes))
+    && validFindingKeys(fin.pendingOpenFindings)
+    && validOutwardSeed(fin.outwardSeed)
     && (fin.filesInScope == null || strings(fin.filesInScope))
     && (fin.overlapAccepted === undefined || (Array.isArray(fin.overlapAccepted) && fin.overlapAccepted.every((pair) => text(pair?.holder) && text(pair?.path))))
     && (fin.testsRequired === undefined || typeof fin.testsRequired === 'boolean')
@@ -641,9 +652,9 @@ export async function runLoop(spec, deps = {}) {
   const validBodySeed = bodySeed === undefined || (plainObject(bodySeed)
     && Array.isArray(bodySeed.findings) && bodySeed.findings.every((entry) => plainObject(entry)
       && ['reviewer', 'tech-lead'].includes(entry.role) && validOpenFinding(entry.role, entry.finding))
+    && (!Object.hasOwn(bodySeed, 'openFixes') || validOpenFindings(bodySeed.openFixes))
     && (!Object.hasOwn(bodySeed, 'outward') || validOutwardReport(bodySeed.outward))
-    && (!Object.hasOwn(bodySeed, 'closedDocs') || (Array.isArray(bodySeed.closedDocs) && new Set(bodySeed.closedDocs).size === bodySeed.closedDocs.length
-      && bodySeed.closedDocs.every((id) => bodySeed.outward?.docsIds.includes(id))))
+    && (!Object.hasOwn(bodySeed, 'closedDocs') || validClosedDocs(bodySeed.closedDocs, bodySeed.outward))
     && !bodySeed.findings.some(({ role, finding }) => role === 'reviewer' && bodySeed.outward?.docsIds.includes(finding.id))
     && (!Object.hasOwn(bodySeed, 'quality') || (plainObject(bodySeed.quality) && Object.entries(bodySeed.quality).every(([role, quality]) => ['reviewer', 'tech-lead'].includes(role)
       && Array.isArray(quality) && quality.every(validQualityItem))))
@@ -724,13 +735,15 @@ export async function runLoop(spec, deps = {}) {
   let reservePending = false, reserveSpent = false, reserveBase = null
   let secondFindings = []
   let reviewedTree = null, recheckScope = null
-  let outward = bodySeed?.outward, outwardId, scratch
+  const outwardSeed = !republish && finishEntry ? fin.outwardSeed : undefined
+  let outward = bodySeed?.outward ?? outwardSeed?.report, outwardId = outwardSeed?.id, scratch
+  let openFixes = republish ? bodySeed?.openFixes : fin?.openFixes && { ...fin.openFixes }
   const disposeScratch = async () => {
     const previous = scratch
     scratch = undefined
     return previous?.dispose()
   }
-  const closedDocs = new Set(bodySeed?.closedDocs)
+  const closedDocs = new Set(bodySeed?.closedDocs ?? outwardSeed?.closedDocs)
   const findingState = { open: new Map(), consider: new Map(), closedDocs, order: 0 }
   const { open: openFindings, consider: considerFindings } = findingState
   const openDocs = (points = outwardPoints(outward, closedDocs)) => points.filter(({ id, resolved }) => id !== null && !resolved)
@@ -744,7 +757,9 @@ export async function runLoop(spec, deps = {}) {
   for (const { role, finding } of bodySeed?.findings ?? []) mergeReviewFindings(findingState, role, { findings: [finding] }, { seed: true })
   const reviewQuality = new Map()
   for (const [role, items] of Object.entries(bodySeed?.quality ?? {})) mergeQuality(reviewQuality, role, items)
-  const acceptReview = (role, details) => {
+  const pendingOpenFindings = new Set(fin?.pendingOpenFindings)
+  const acceptReview = (role, details, trackNovelty) => {
+    trackOpenFindings(pendingOpenFindings, openFindings, role, role === 'reviewer' ? priorFindings : secondFindings, details, trackNovelty)
     if (role === 'reviewer') priorFindings = details.findings
     else secondFindings = details.findings
     mergeReviewFindings(findingState, role, details, { outward })
@@ -852,8 +867,8 @@ export async function runLoop(spec, deps = {}) {
     await emit('tier-raised', { from, to: tier, reason, ...detail, seats: rosterCells(seats) })
     return null
   }
-  const stage = (name, work) => context.run(name, async () => {
-    await emit('stage-start', {})
+  const stage = (name, work, fields = {}) => context.run(name, async () => {
+    await emit('stage-start', fields)
     let outcome = null
     try { outcome = await work(); return outcome } catch (error) { outcome = { threw: describe(error) }; throw error } finally {
       if (plainObject(outcome)) {
@@ -1152,7 +1167,7 @@ export async function runLoop(spec, deps = {}) {
           if (appendNotes ? (!openFindingsFix || checked.envelope.status === 'done') && notes?.trim() : !published) builderNotes = !text(notes) ? undefined
             : appendNotes && builderNotes?.text.trim() ? { text: `${builderNotes.text}\n\n${notes}`, file: 'task/journal.jsonl' } : { text: notes, file: `task/${returnFile}` }
         }
-        if (role !== 'lead' && checked.envelope.status === 'done') return { envelope: checked.envelope, ...(openFindingsFix ? { openFindingsFix: true } : {}) }
+        if (role !== 'lead' && checked.envelope.status === 'done') return { envelope: checked.envelope }
         held = { reason: checked.envelope.status, envelope: checked.envelope }
       }
       const route = classifyHeld({ role, held, hold, singleTurn, ciRepair, isFinish, fixedPlan, tier })
@@ -1690,12 +1705,14 @@ export async function runLoop(spec, deps = {}) {
     }
     const finishReviews = []
     let firstCheck = !republish
-    let openFix = null, rerunOutward = false
+    let openFix = null, initialBatchPending = outwardSeed?.batchPending ?? false
     let repairing = false, recheck = false, rechecks = 0, uncountedReview = false, retryAfterPrediction = false
     let enteringRepublish = Boolean(republish), candidate = null, candidatePaths, reviewMeasured = republish?.reviewed, reviewScope, fastHead
     let committed = republish ? { head: republish.expectedHead } : null
     let rebased, reviewStatus, checkedTree, recheckSkip
     let pushed, ciRepairs = 0, ciRepairPending = false, ciReviewPending = false
+    // Publishing rechecks may uncommit, but they never clear the first commit's evidence.
+    const eligibleToFix = () => tier !== 'mechanical' && !committed && !republish
     const uncommit = async (base) => {
       const reset = await stage('uncommit', () => callCheck('uncommit', d.run, { cwd, command: 'git', args: ['reset', '--soft', base] }, { command: true }))
       if (reset.status !== 'green') return stop(reset.reason, reset)
@@ -1717,6 +1734,7 @@ export async function runLoop(spec, deps = {}) {
     }
     const outwardItems = () => outward?.items?.filter(({ kind }) => kind !== 'docs') ?? []
     const admitted = (check) => check?.verdict === 'reproduced' && check.repro.writer !== null
+    const outwardScratch = () => scratch ??= outwardCheckTree({ cwd, taskDir: spec.taskDir, timeoutMs: spec.proofTimeoutMs, runCommand: (input) => d.run({ ...input, lane: spec.id }), onWorktreeSetup, ...proofPolicy })
     const checkOutward = async (rerun) => {
       let integrity, before
       const guarded = async () => {
@@ -1738,8 +1756,7 @@ export async function runLoop(spec, deps = {}) {
             continue
           }
           if (!await guarded()) break
-          scratch ??= outwardCheckTree({ cwd, taskDir: spec.taskDir, timeoutMs: spec.proofTimeoutMs, runCommand: (input) => d.run({ ...input, lane: spec.id }), onWorktreeSetup, ...proofPolicy })
-          const why = await scratch.prepare(checkedTree, buildBase, rerun)
+          const why = await outwardScratch().prepare(checkedTree, buildBase, rerun)
           if (!await guarded()) break
           if (rerun) {
             const check = outward.checks[at]
@@ -1824,7 +1841,7 @@ export async function runLoop(spec, deps = {}) {
     const renderBody = (planSections, head, ci) => {
       const outwardEntries = outwardPoints(outward, closedDocs)
       return renderLaneBody({
-        spec, tier, outward, outwardEntries, reviewQuality, fastMeasurements, provedTests, lastProved, republish, recheckSkip, reviewScope,
+        spec, tier, openFixes, outward, outwardEntries, carriedOutward: Boolean(outwardSeed), reviewQuality, fastMeasurements, provedTests, lastProved, republish, recheckSkip, reviewScope,
         currentBase, planSummary, subject, builderSummary, isFinish, stop: fin?.stop, finishReviews, ciGate, fixedPlan, testsRequired,
         open: [...openReviewFindings(), ...openDocs(outwardEntries), ...(tier === 'mechanical' ? [] : displayFindings(considerFindings).map(({ finding }) => finding))],
         suiteLines: suiteMeasurements(republish ? null : recheckSkip?.reviewed), planSections, head, ci,
@@ -1852,23 +1869,27 @@ export async function runLoop(spec, deps = {}) {
             const cleanup = await discardBaseProof()
             if (cleanup) return stop(cleanup.reason, cleanup)
           }
-          const built = await stage(ciRepairPending ? 'ci-repair' : repairing ? 'suite-repair' : 'build', () => {
+          const built = await stage(ciRepairPending ? 'ci-repair' : repairing ? 'suite-repair' : 'build', async () => {
             const given = feedback
             if (openFindingsFix) {
               openFix = 'review'
               feedback = withGuidance([])
             }
-            return seatTurn('builder', given, {
+            const result = await seatTurn('builder', given, {
               proofBase, openFindingsFix,
               singleTurn: ciRepairPending || repairing && (isFinish || tier === 'mechanical'), free: openFindingsFix || ciRepairPending, ciRepair: ciRepairPending,
             })
-          })
+            if (!openFindingsFix || result.halt) return result
+            initialBatchPending = false
+            pendingOpenFindings.clear()
+            return result.skippedOpenFindings ? result : { ...result, openFindingsFix: true }
+          }, openFindingsFix ? { openFindingsTurn: ++openFixes.turns } : undefined)
           ciRepairPending = false
           // A symlink retry must not spend a finish suite repair's uncounted review.
           if (repairing || !feedback.some((item) => item?.id === WORKTREE_SYMLINK)) uncountedReview = isFinish && repairing
           repairing = false
           if (built.halt) return built.halt
-          if (!built.skippedOpenFindings) adoptBuild(built.envelope, built.openFindingsFix)
+          if (!built.skippedOpenFindings) adoptBuild(built.envelope, openFindingsFix && built.envelope.status === 'done')
           const worktree = await checkBuildPaths('build-paths', feedback)
           if (worktree.halt) return worktree.halt
           feedback = worktree.feedback
@@ -2031,6 +2052,7 @@ export async function runLoop(spec, deps = {}) {
           }
         }
 
+        const trackNovelty = eligibleToFix() && (outward !== undefined || openFixes?.turns > 0)
         if (!isFinish) {
           const ciReview = ciReviewPending
           ciReviewPending = false
@@ -2085,7 +2107,7 @@ export async function runLoop(spec, deps = {}) {
           }
           let redFindings = [], reviewRed = false
           if (review) {
-            acceptReview('reviewer', review.details)
+            acceptReview('reviewer', review.details, trackNovelty)
             if (freeReview || !reservePending) reviewedTree = checkedTree
             if (!freeReview && reservePending) {
               reservePending = false
@@ -2099,7 +2121,7 @@ export async function runLoop(spec, deps = {}) {
             if (review.details.verdict === 'changes-needed') { reviewRed = true; redFindings = [...priorFindings, ...omitted('reviewer', review.details)] }
           }
           if (secondReview) {
-            acceptReview('tech-lead', secondReview.details)
+            acceptReview('tech-lead', secondReview.details, trackNovelty)
             if (secondReview.details.verdict === 'changes-needed') reviewRed = true
           }
           if (suite?.status === 'red' || reviewRed) {
@@ -2132,14 +2154,14 @@ export async function runLoop(spec, deps = {}) {
           if (!seats[role]) continue
           const second = role === 'tech-lead'
           const reviewed = await stage(second ? 'second-review' : 'review', () => reviewTurn(role, reviewFeedback(role, second ? secondFindings : priorFindings), {
-            singleTurn: true, free: freeReview, counted: !second,
+            singleTurn: true, free: freeReview, counted: !second && !openFixReview,
             ...(!second && openFixReview && reviewedTree ? { deltaReview: { baseTree: reviewedTree } } : {}),
           }))
           if (reviewed.halt) return reviewed.halt
           if (reviewed.reused) continue
           const review = reviewed.envelope
           if (!second) reviewedTree = checkedTree
-          acceptReview(role, review.details)
+          acceptReview(role, review.details, trackNovelty)
           finishReviews.push({ ...(second ? { role } : {}), verdict: review.details.verdict, findings: review.details.findings })
           await recordReviewed(review.details, role, freeReview || second)
           if (review.details.verdict === 'changes-needed') {
@@ -2185,29 +2207,54 @@ export async function runLoop(spec, deps = {}) {
       break
     }
     if (candidate || recheckSkip) break
-    const scan = tier !== 'mechanical' && !published && !republish && outward === undefined
-    if (scan) {
-      await stage('outward-review', async () => {
-        const { report, id, ...outcome } = await seatTurn('reviewer', [], { outwardReview: true, free: true })
-        outward = report
-        outwardId = id
-        return outcome
-      })
-      const hasItems = outwardItems().length > 0
-      if (!hasItems || checksSpent >= MAX_OUTWARD_CHECKS) {
+    let batch = []
+    if (eligibleToFix()) {
+      const scan = outward === undefined
+      if (scan) {
+        await stage('outward-review', async () => {
+          const { report, id, ...outcome } = await seatTurn('reviewer', [], { outwardReview: true, free: true })
+          outward = report
+          outwardId = id
+          return outcome
+        })
+        initialBatchPending = true
+      }
+      // An interrupted run can leave a report without a completed check stage.
+      const checkItems = !outward.checks && outwardItems().length > 0
+      if ((scan || checkItems) && (!checkItems || checksSpent >= MAX_OUTWARD_CHECKS)) {
         const { head, halt } = await requireBuildHead()
         if (halt) return halt
         if (head !== buildBase) return stop('head-moved', { base: buildBase, head })
       }
-      if (hasItems) {
+      if (checkItems) {
         const halt = await checkOutward(false)
         if (halt) return halt
       }
-    }
-    if (rerunOutward) {
-      rerunOutward = false
-      const halt = await checkOutward(true)
-      if (halt) return halt
+      openFixes ??= { turns: 0, boundEnded: false }
+      const repeat = [...pendingOpenFindings].some((key) => openFindings.has(key))
+      if (initialBatchPending || repeat) {
+        batch = displayFindings(openFindings).map(({ role, finding }) => ({ ...finding, role }))
+        if (initialBatchPending) {
+          batch.push(...openDocs())
+          const taken = new Set(batch.map(({ id }) => id))
+          for (const { item, check } of outwardPoints(outward, closedDocs)) {
+            if (!admitted(check)) continue
+            let id = `outward-repro-${check.turnId.split('.').at(-1)}`
+            while (taken.has(id)) id += '_'
+            taken.add(id)
+            batch.push({ ...item, id, outwardId: item.id, severity: 'should-fix', repro: outwardScratch().feedback(check.repro) })
+          }
+        }
+      }
+      if (batch.length && openFixes.turns === MAX_OPEN_FINDINGS_TURNS) {
+        openFixes.boundEnded = true
+        batch = []
+      }
+      // Keep the scratch checkout until the last fix clears checks.
+      if (!batch.length && openFixes.turns && outward?.checks?.some((check) => admitted(check) && !check.repro.rerun)) {
+        const halt = await checkOutward(true)
+        if (halt) return halt
+      }
     }
     // The commit names what git reports changed now, never a list the caller wrote before the build.
     const status = await readStatus('paths')
@@ -2229,30 +2276,17 @@ export async function runLoop(spec, deps = {}) {
       if (oid !== checkedTree) return stop('dirty-worktree', tree)
     }
 
-    if (scan) {
-      const batch = displayFindings(openFindings).map(({ role, finding }) => ({ ...finding, role }))
-      batch.push(...openDocs())
-      const taken = new Set(batch.map(({ id }) => id))
-      for (const { item, check } of outwardPoints(outward, closedDocs)) {
-        if (!admitted(check)) continue
-        let id = `outward-repro-${check.turnId.split('.').at(-1)}`
-        while (taken.has(id)) id += '_'
-        taken.add(id)
-        batch.push({ ...item, id, outwardId: item.id, severity: 'should-fix', repro: scratch.feedback(check.repro) })
-        rerunOutward = true
-      }
-      if (batch.length) {
-        feedback = withGuidance(batch)
-        openFix = 'builder'
-        continue
-      }
+    if (batch.length) {
+      feedback = withGuidance(batch)
+      openFix = 'builder'
+      continue
     }
     const body = commitBody({ source: spec.source, isFinish, tier, stop: isFinish ? fin.stop : null, finishReviews, measurements: checkMeasurements(), priorFindings, secondFindings })
     committed = await stage('commit', () => callCheck('commit', d.commitChanges, {
       cwd, files, subject, body, closes: spec.closes ?? [],
     }))
     if (committed.status !== 'green' || !text(committed.head)) return stop(committed.reason ?? 'runner-threw', committed)
-    await emit('commit', { head: committed.head })
+    await emit('commit', { head: committed.head, ...(openFixes ? { openFixes } : {}) })
     if (published) break
     if (republish) {
       const tree = await callCheck('checked-commit', d.run, { cwd, command: 'git', args: ['--no-replace-objects', 'show', '-s', '--format=%T', committed.head] }, { command: true })

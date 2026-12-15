@@ -653,7 +653,7 @@ The PR body prints nonempty output under `## Quality`, after `## Open points`
 when present. It carries items from earlier reviews and keeps the latest item
 for each class and location (#2747).
 
-## Amendment 2026-12-12: outward review and one open-findings turn (#2779)
+## Amendment 2026-12-12: outward review and open-findings turns (#2779)
 
 After ordinary reviews pass and local checks clear, build and judge lanes run
 one fresh, unsplit, read-only turn on the reviewer seat. Its return lists
@@ -678,20 +678,38 @@ checks and reruns; stop without restoring the lane on a change or unknown.
 Comparison does not measure ignored lane files, shared Git refs, restored edits
 or paths outside the lane.
 
-Give the builder one turn for all open `should-fix` findings, outward `docs`
-and confirmed repros with a named production writer. Give the builder the
-artifact path and run command. The fix gets ordinary verification, including
-named proof, review of changes and the suite in `lane` mode. Neither that builder turn nor
-its fix review spends an ordinary round. Use ordinary provider retry and
-envelope repair. A measured unchanged worktree and a gapless `insufficient`
-return leave the previous build in force. If a gapless `insufficient` changed the
-worktree and qualifies for a builder continuation, resend the batch in that
-request. Route other blockers without resending it. The owning reviewer closes
-review findings and docs with evidence. Code reruns admitted repros from the
-saved bytes after the ordinary fix checks and resolves only measured passes.
-Publish with any remaining repros open in `## Outward review`. `## Open points`
-shows unresolved review findings, docs and each seat's latest `consider`
-findings. Do not run a second scan, check stage or open-findings turn.
+The initial builder batch contains all open `should-fix` findings, outward
+`docs` and confirmed repros with a named production writer. Give the builder
+each admitted repro's artifact path and run command. Each fix gets ordinary
+verification, including named proof, review of changes and the suite in `lane`
+mode. Neither the builder turn nor its fix review spends an ordinary round. Use
+ordinary provider retry and envelope repair. A measured unchanged worktree and a
+gapless `insufficient` return leave the previous build in force. If a gapless
+`insufficient` changed the worktree and qualifies for a builder continuation,
+resend the batch in that request. Route other blockers without resending it.
+The owning reviewer closes review findings and docs with evidence.
+
+As amended in #2833, after deciding whether to send the initial batch, a
+review can trigger another turn by leaving open a `should-fix` whose normalized
+ID was absent from that seat's open `must-fix` and `should-fix` feedback at
+review start. This includes reviews after ordinary repairs and on a returned
+finish pass. Closure frees an ID, and `consider` never reserves one. Carried
+IDs and reused passes do not trigger a turn. The next batch includes all open
+review `should-fix` findings from both seats, but no docs or repros. Must-fix
+repairs take precedence. Allow at most two repeats, three turns total per lane.
+Record the number of turns and whether the cap prevented another turn in the
+journal and beside `## Open points` in the PR body.
+
+Charge a turn when it starts. An accepted builder return or a measured no-op
+completes the batch. If the turn stops first, finish can resend the work still
+pending, including docs and repros if it was the initial batch. A publishing
+recheck cannot start another turn in the live run. If the lane stops, finish
+can act on new should-fixes from that recheck within the same cap.
+
+Do not run another outward review or check stage. Code reruns admitted repros
+from the saved bytes after the last fix clears checks and resolves only measured
+passes. Publish remaining repros in `## Outward review`. `## Open points` shows
+unresolved review findings, docs and each seat's latest `consider` findings.
 
 No setting enables this. It applies to planning resumes and before
 `finish-ready`, without changing the finish reviewer or replenishing the check

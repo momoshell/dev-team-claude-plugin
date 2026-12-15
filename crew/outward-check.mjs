@@ -13,6 +13,16 @@ const gitArgs = ['--no-replace-objects', '-c', 'core.hooksPath=/dev/null']
 const copy = { mode: constants.COPYFILE_FICLONE, verbatimSymlinks: true }
 const failed = (run) => run?.status !== 'green'
 
+// A new finish pass checks a new tree. Keep the original repro evidence, not its rerun.
+export function withoutOutwardReruns(report) {
+  if (!report?.checks?.some(({ repro }) => repro?.rerun)) return report
+  return { ...report, checks: report.checks.map((check) => {
+    if (!check.repro?.rerun) return check
+    const { rerun: _, ...repro } = check.repro
+    return { ...check, repro }
+  }) }
+}
+
 export function foldOutwardChecks(report, id, update, rerun = false) {
   const { outwardId, checks } = update ?? {}
   if (typeof id !== 'string' || id !== outwardId || !report?.items || Boolean(report.checks) !== rerun) return null
@@ -247,8 +257,8 @@ export function outwardCheckTree({ cwd, taskDir, timeoutMs = PROOF_TIMEOUT_DEFAU
       const entry = entries[matchedIndex(repro.file, entries)]
       // The fix turn may use the prepared checkout only while it is safe to reuse. A runner command
       // can also be used in another disposable checkout, never in the lane or a retired checkout.
-      const banned = [laneRoot, ...(keep() || unavailable ? [root] : [])].map((dir) => `${quote(dir)}|${quote(dir)}/*`).join('|')
-      const artifact = join(taskRoot, repro.artifact), file = `./${repro.file}`
+      const banned = [laneRoot ?? realpathSync(cwd), ...(root && (keep() || unavailable) ? [root] : [])].map((dir) => `${quote(dir)}|${quote(dir)}/*`).join('|')
+      const artifact = join(taskRoot ?? realpathSync(taskDir), repro.artifact), file = `./${repro.file}`
       const place = `test ! -e ${quote(file)} && test ! -L ${quote(file)} && mkdir -p ${quote(dirname(file))} && cp ${quote(artifact)} ${quote(file)}`
       const runnerCommand = (argv) => argv.map((arg) => arg.split(reportArg).map(quote).join('"$CREW_REPRO_REPORT"')).join(' ')
       // A configured runner gets a fresh report path outside the temporary test's directory.
@@ -258,7 +268,7 @@ export function outwardCheckTree({ cwd, taskDir, timeoutMs = PROOF_TIMEOUT_DEFAU
         + (entry ? 'crew_report_dir=$(mktemp -d) && CREW_REPRO_REPORT="$crew_report_dir/repro.xml" && ' : '')
         + [entry?.build && runnerCommand(splitCommand(entry.build, projectDir)), place,
           entry?.setup && runnerCommand(splitCommand(entry.setup, projectDir)), runnerCommand(args)].filter(Boolean).join(' && ')
-      return { artifact, file: repro.file, title: repro.title, input: repro.input, writer: repro.writer, checkout: keep() || unavailable ? null : root, command: `( ${command} )` }
+      return { artifact, file: repro.file, title: repro.title, input: repro.input, writer: repro.writer, checkout: keep() || unavailable ? null : root ?? null, command: `( ${command} )` }
     },
     async dispose() { return tree?.dispose() },
   }

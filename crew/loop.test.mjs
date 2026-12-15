@@ -1071,6 +1071,35 @@ test('a lead accept releases only a valid non-done envelope and never an exhaust
   assert.equal((await escalated.go()).status, 'done')
   assert.equal(count(escalated, 'lead'), 1)
   assert.deepEqual(escalated.requests.find((r) => r.role === 'lead').feedback.map((x) => [x.role, x.reason, x.envelope.status]), [['builder', 'escalate', 'escalate']])
+
+  const point = { ...finding, severity: 'should-fix' }
+  const openFix = fakes({ lead: 'accept', edit: (v, request) => {
+    if (v.role === 'planner' || v.role === 'builder') v.details.tests = []
+    if (v.role === 'reviewer') v.details.findings = [point]
+    if (v.role === 'builder' && request.feedback.some(({ id }) => id === point.id)) {
+      v.status = 'escalate'
+      v.details.question = 'Can this point stay open?'
+    }
+  } })
+  assert.equal((await openFix.go()).status, 'done')
+  assert.equal(count(openFix, 'builder'), 2)
+  assert.equal(count(openFix, 'lead'), 1)
+  assert.ok(openFix.seen.publish.body.includes(`- should-fix: ${point.summary} (${point.location})`))
+
+  // Stop before commit so only the build outcome can prove the batch complete.
+  const end = openFix.rows.findLastIndex((row) => row.event === 'stage-end' && row.stage === 'build')
+  const root = scratchDir(), taskDir = join(root, 'dt-lane', 'lane', 'task')
+  mkdirSync(taskDir, { recursive: true })
+  writeFileSync(join(taskDir, 'lean.json'), JSON.stringify({ ...openFix.spec, cwd: root, taskDir }))
+  const plan = openFix.rows.find((row) => row.event === 'envelope' && row.role === 'planner').parsed
+  writeFileSync(join(taskDir, 'planner-1.json'), JSON.stringify(plan))
+  const journal = [...openFix.rows.slice(0, end + 1), { event: 'verdict', status: 'stopped', reason: 'runner-threw' }]
+  writeFileSync(join(taskDir, 'journal.jsonl'), `${journal.map((row) => JSON.stringify(row)).join('\n')}\n`)
+  finishLane({ lane: 'lane', root, deps: { platform: 'linux', log: () => {}, spawnDetached: () => 4242 } })
+  const { finish } = JSON.parse(readFileSync(join(taskDir, 'finish.json'), 'utf8'))
+  assert.equal(finish.outwardSeed.batchPending, false)
+  assert.deepEqual(finish.openFixes, { turns: 1, boundEnded: false })
+
   const exhausted = fakes({ lead: 'accept', review: 10, bounds: { builder: 1, reviewer: 10 } })
   assert.deepEqual(await exhausted.go(), stopped('lead-escalated'))
   assert.equal(count(exhausted, 'lead'), 2)

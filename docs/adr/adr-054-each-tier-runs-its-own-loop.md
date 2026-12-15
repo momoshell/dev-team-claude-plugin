@@ -161,15 +161,16 @@ repairable red check after applying §1's re-run rules -> one builder fix turn w
 
 After ordinary review and applicable local checks pass, build and judge lanes
 run one outward review, then check up to five non-doc items in fresh, uncounted
-reviewer sessions (#2829). The builder gets one turn for open `should-fix`
+reviewer sessions (#2829). The initial builder batch contains open `should-fix`
 findings, outward `docs` and confirmed repros with a named production writer.
-After ordinary fix checks, rerun the admitted repros. A repro stays in task
-artifacts, not in the commit. The PR lists the outward results, including repros
-still open, under `## Outward review`. Ordinary unresolved findings and docs go
-under `## Open points`. Finish passes do the same before `finish-ready`.
-Mechanical lanes are unchanged. Publishing rechecks and CI repairs retain the
-report without repeating the scan, checks or fix turn. See ADR-055 for the
-round and reporting rules.
+New `should-fix` findings can trigger up to two more batches of open review
+`should-fix` findings (#2833). Rerun the admitted repros after the last fix
+turn clears checks. A repro stays in task artifacts, not in the commit. The PR
+lists outward results under `## Outward review`, including repros still open.
+Ordinary unresolved findings and docs go under `## Open points`. Finish passes
+follow the same rules before `finish-ready`. Mechanical lanes are unchanged.
+Publishing rechecks and CI repairs retain the report without running the scan,
+checks or fix turns again. See ADR-055 for the round and reporting rules.
 
 #### Amendment 2026-11-18: cancel a discarded build suite (#2459)
 

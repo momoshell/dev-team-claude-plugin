@@ -15,6 +15,22 @@ export const isObject = (value) => value !== null && typeof value === 'object' &
 export const oneLine = (value) => String(value ?? '').replace(/\s*[\r\n]+\s*/g, ' ').trim()
 export const terminalLine = (value) => String(value ?? '').replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, ' ').trim()
 export const openPointLine = (f) => `- ${f.outwardId ? 'outward docs' : f.severity}: ${oneLine(f.summary)} (${oneLine(f.location)})`
+export const MAX_OPEN_FINDINGS_TURNS = 3
+export const validOpenFindings = (value) => isObject(value) && Number.isSafeInteger(value.turns)
+  && value.turns >= 0 && value.turns <= MAX_OPEN_FINDINGS_TURNS && typeof value.boundEnded === 'boolean'
+  && (!value.boundEnded || value.turns === MAX_OPEN_FINDINGS_TURNS)
+export const openFindingsLine = ({ turns, boundEnded }) => `Open-findings turns: ${turns}.${boundEnded ? ' The three-turn cap ended fixing.' : ''}`
+export const reviewFindingKey = (role, id) => `${role}:${id}`
+
+// Compare logical IDs with the open review findings in that seat's feedback.
+export function trackOpenFindings(pending, open, role, prior, { findings, closed = [] }, trackNovelty) {
+  if (trackNovelty) for (const { id, severity } of findings) {
+    const key = reviewFindingKey(role, id)
+    if (severity === 'should-fix' && !open.has(key) && !prior.some((f) => f.id === id && f.severity === 'must-fix')) pending.add(key)
+  }
+  for (const { id } of closed) pending.delete(reviewFindingKey(role, id))
+}
+
 export const buildHow = ({ summary, details }, prior) => [prior, oneLine(details.summary) || oneLine(summary)].filter(Boolean).join(' — ')
 export function parseJournalRows(text, refuse) {
   const rows = []
@@ -38,10 +54,10 @@ export function mergeReviewFindings(state, role, { findings, closed = [] }, { se
   if (!seed && consider) for (const [key, entry] of consider) if (entry.role === role) consider.delete(key)
   for (const finding of findings) {
     const target = finding?.severity === 'should-fix' ? open : finding?.severity === 'consider' ? consider : null
-    if (target) target.set(`${role}:${finding.id}`, { role, finding, order: state.order++ })
+    if (target) target.set(reviewFindingKey(role, finding.id), { role, finding, order: state.order++ })
   }
   for (const entry of closed) if (typeof entry?.id === 'string') {
-    open.delete(`${role}:${entry.id}`)
+    open.delete(reviewFindingKey(role, entry.id))
     if (role === 'reviewer' && outward?.docsIds.includes(entry.id) && typeof entry.evidence === 'string' && entry.evidence.trim()) closedDocs.add(entry.id)
   }
 }

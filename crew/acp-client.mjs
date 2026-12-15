@@ -52,7 +52,7 @@ function teardownOutcome(liveness) {
   return 'unproven'
 }
 
-export function acpClient({ launch, dir, cwd, role = 'builder', sinks = {}, onPermission = null, deps = {} }) {
+export function acpClient({ launch, dir, cwd, role = 'builder', sinks = {}, onPermission = null, onActivity = null, deps = {} }) {
   const spawn = deps.spawn || cpSpawn
   const open = deps.openSync || fsOpenSync
   const writeFd = deps.writeSync || fsWriteSync
@@ -197,8 +197,9 @@ export function acpClient({ launch, dir, cwd, role = 'builder', sinks = {}, onPe
     const fallback = options.find((o) => o?.kind === 'reject_once') || null
     const optionId = chosen ?? fallback?.optionId ?? null
     log({ at: now(), acp_permission: { role, policy: chosen == null ? 'no-lead' : 'injected', optionId, tool: frame.params?.toolCall?.kind ?? null } })
-    if (optionId == null) return send({ jsonrpc: '2.0', id: frame.id, result: { outcome: { outcome: 'cancelled' } } }, setupLimit)
-    return send({ jsonrpc: '2.0', id: frame.id, result: { outcome: { outcome: 'selected', optionId } } }, setupLimit)
+    const outcome = optionId == null ? { outcome: 'cancelled' } : { outcome: 'selected', optionId }
+    send({ jsonrpc: '2.0', id: frame.id, result: { outcome } }, setupLimit)
+    onActivity?.({ at: now(), permission: { optionId, kind: optionId == null ? null : options.find((o) => o?.optionId === optionId)?.kind ?? null } })
   }
 
   function deliver(item, setupLimit = null) {
@@ -214,6 +215,7 @@ export function acpClient({ launch, dir, cwd, role = 'builder', sinks = {}, onPe
       return undefined
     }
     const routed = fanOut(frame.params?.update)
+    if (routed.kind !== 'usage_update') onActivity?.({ at: now(), update: routed.kind })
     if (routed.sink === 'unknown') log({ at: now(), acp_unknown_update: { role, sessionUpdate: routed.kind ?? null } })
     const sink = sinks[routed.sink]
     if (typeof sink === 'function') sink({ sessionId: frame.params?.sessionId ?? null, kind: routed.kind, update: routed.update, at: now() })

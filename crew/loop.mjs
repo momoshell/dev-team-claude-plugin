@@ -159,7 +159,7 @@ function outwardFailure({ checked, turnError, turnReason, repoViolation, provide
   if (repoViolation) reason = 'integrity-check-failed'
   else if (providerKind === 'authentication_failed') reason = 'authentication-failed'
   else if (turnReason === 'acp-seat-refused') reason = 'turn-refused'
-  else if (turnReason === 'acp-seat-deadline') reason = 'turn-timeout'
+  else if (turnReason === 'acp-seat-deadline' || turnReason === 'acp-permission-stall') reason = 'turn-timeout'
   else if (turnError) reason = 'turn-failed'
   else if (raw === null) reason = 'return-unreadable'
   else if (!text(raw) || !raw.trim()) reason = 'return-empty'

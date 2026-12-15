@@ -43,7 +43,7 @@ import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 import { FINISH_REVIEW_ROUNDS, checkRepublish, composeLanePrBody, openPullRequest, proofRetryTimeoutMs, runSuite, validTimeout, withoutIssueTokens } from './checks.mjs'
-import { HEX_OID, LANE, RUN_OPTIONS, buildHow, describeError, finishFindingRole, isObject, mergeReviewFindings, openPointLine, parseJournalRows, sleepSync, techLeadSeedFindings, validOid, within } from './lane-core.mjs'
+import { HEX_OID, LANE, RUN_OPTIONS, buildHow, describeError, finishFindingRole, isObject, lastReviewedPoints, mergeReviewFindings, openPointLine, orderedFindings, outwardPoints, parseJournalRows, sleepSync, techLeadSeedFindings, validOid, within } from './lane-core.mjs'
 import { chainGuidance, journalState, overlapDecision, stopDetails } from './lean-source.mjs'
 import { AGENT_ROLES, FINDING_ID, MAX_OUTWARD_CHECKS, TIERS, markdownSection, mergeQuality, validateEnvelope, validOutwardReport, validQualityItem } from './protocols.mjs'
 import { LAUNCH_PENDING, deadRun, parsePidRecord, pidRecord, probeAlive, provenQuiet, writeRunPid } from './run-pid.mjs'
@@ -187,7 +187,6 @@ const buildEvidence = (row) => row.role === 'builder' || (row.event === 'stage-s
 const stageStart = (row, stage) => row.event === 'stage-start' && row.stage === stage
 const publicationStart = (row) => row.event === 'run-start' || row.event === 'finish-ready' || (row.event === 'verdict' && row.status === 'stopped')
   || stageStart(row, 'discard') || stageStart(row, 'republish-checkout')
-const orderedFindings = (findings) => [...(findings?.values() ?? [])].sort((a, b) => a.order - b.order)
 
 // Planning stops do not start the finish review budget or combine the two judge seats' findings.
 function finishReviewStart(rows, before, recoveredStopAt = before) {
@@ -998,6 +997,8 @@ function publicationNotes(rows, { rebased, skipped }) {
   return notes
 }
 
+const matchingPublish = (outcome, pr) => outcome?.status === 'green' && outcome.pr?.url === pr.url && outcome.pr.number === pr.number
+
 // Read lease and build evidence from this publication, not the current remote or an unrelated commit row.
 function publishedBuild(rows, last, prRow, tier) {
   const prAt = rows.lastIndexOf(prRow), before = rows.slice(0, prAt), tail = rows.slice(prAt + 1, rows.lastIndexOf(last) + 1)
@@ -1011,7 +1012,7 @@ function publishedBuild(rows, last, prRow, tier) {
   const originalCommitAt = before.findLastIndex((row) => row.event === 'commit')
   const explicit = prRow.rebased === true
   if (!explicit && (originalCommitAt < 0 || rebaseAt <= originalCommitAt || rebase?.status !== 'green')) fail()
-  if (!explicit && !ready && (publishAt <= rebaseAt || published?.status !== 'green' || published.pr?.url !== prRow.pr.url || published.pr.number !== prRow.pr.number)) fail()
+  if (!explicit && !ready && (publishAt <= rebaseAt || !matchingPublish(published, prRow.pr))) fail()
   if (ready && (rebase?.status !== 'green' || rebase.head !== ready.head || before.slice(before.lastIndexOf(ready) + 1).some((row) => row.event === 'stage-start'))) fail()
   const originalHead = explicit ? prRow.head : ready?.head ?? published?.head ?? rebase?.head
   if (!explicit && !ready && published?.head !== undefined && published.head !== rebase?.head) fail()
@@ -1091,13 +1092,13 @@ function legacyClosureKeys(openEntries, techImports, body) {
 
 // Replay each completed publication once. CI repairs belong to the publication they settled.
 // Without a done CI verdict, closeout reads through the last successful repair push, or the body write.
-function publishedBodySeed(rows, last, publication, recordedTier, closeout = false) {
+function publishedBodySeed(rows, last, publication, recordedTier, readingArchive = false) {
   const history = rows.slice(0, rows.lastIndexOf(last) + 1)
   const samePr = (row) => row.event === 'pr' && row.actor !== 'operator' && row.handFinished !== true && row.pr?.url === publication.pr.url && row.pr.number === publication.pr.number
   const original = history.findLastIndex((row) => samePr(row) && row.rebased !== true)
-  const open = new Map(), consider = closeout ? null : new Map(), notes = [], reviewQuality = new Map(), closedDocs = new Set()
+  const open = new Map(), consider = new Map(), notes = [], reviewQuality = new Map(), closedDocs = new Set()
   const findingState = { open, consider, closedDocs, order: 0 }
-  let outward, outwardId
+  let outward, outwardId, head
   const remember = (role, findings, closed) => mergeReviewFindings(findingState, role, {
     findings: findings.filter(hasFindingId), closed,
   }, { outward })
@@ -1109,7 +1110,7 @@ function publishedBodySeed(rows, last, publication, recordedTier, closeout = fal
       || stageStart(row, 'republish-checkout') || (row.event === 'verdict' && ['stopped', 'done'].includes(row.status))) : -1
     const end = pr.awaitingCi ? at + 1 + settled : at
     const ciDone = settled >= 0 && history[end].status === 'done'
-    const readingBody = closeout && pr === publication && !ciDone
+    const readingBody = readingArchive && pr === publication && !ciDone
     if (!readingBody && pr.awaitingCi && !ciDone) continue
     const before = history.slice(0, at)
     const readyAt = pr.rebased !== true && pr.stage === 'publish' && rows.slice(at + 1).some((row) => row.event === 'finish-decision' && row.choice === 'accept')
@@ -1128,8 +1129,7 @@ function publishedBodySeed(rows, last, publication, recordedTier, closeout = fal
       const prefix = before.slice(0, start)
       const judge = recordedTier === 'judge' || prefix.some((row) => row.event === 'tier-raised' && row.to === 'judge')
       const initial = finishFindings(rows, start, judge, finishReviewStart(rows, start))
-      const imported = closeout ? initial.findings.filter(isObject) : initial.findings
-      for (const [role, findings] of Map.groupBy(imported, (finding) => finishFindingRole(finding, initial.findingsRole))) {
+      for (const [role, findings] of Map.groupBy(initial.findings, (finding) => finishFindingRole(finding, initial.findingsRole))) {
         const seed = findings.map(({ role: _, ...finding }) => finding)
         remember(role, seed, [])
         if (role === 'tech-lead') for (const finding of seed) {
@@ -1142,13 +1142,25 @@ function publishedBodySeed(rows, last, publication, recordedTier, closeout = fal
       mergeReviewFindings(findingState, 'reviewer', { findings: reviewerShouldFixes }, { seed: true })
       mergeReviewFindings(findingState, 'tech-lead', { findings: techLeadCarried }, { seed: true })
     }
-    const pending = readingBody && pr.awaitingCi ? history.slice(at + 1, settled < 0 ? history.length : end) : []
+    const pending = pr.awaitingCi ? history.slice(at + 1, settled < 0 ? history.length : end) : []
     const lastPush = pending.findLastIndex((row) => row.event === 'check' && row.check === 'push' && row.result?.status === 'green')
     // The PR row records the initial body. Closeout also counts reviews through a successful repair push.
     const laterEdit = lastPush < 0 && pr.rebased === true
       ? pending.findLastIndex((row) => row.event === 'check' && row.check === 'pr-body' && row.result?.status === 'green')
       : -1
     const through = !readingBody ? end : lastPush >= 0 ? at + 1 + lastPush : readyAt >= 0 ? readyAt : at + 1 + laterEdit
+    if (readingArchive && pr === publication) {
+      const stages = history.slice(start, at)
+      const publishAt = stages.findLastIndex((row) => row.event === 'stage-end' && row.stage === 'publish')
+      const publish = stages[publishAt]?.outcome
+      const rebase = stages.slice(0, Math.max(publishAt, 0)).findLast((row) => row.event === 'stage-end' && row.stage === 'rebase')?.outcome
+      const rebaseHead = rebase?.status === 'green' ? rebase.head : undefined
+      const initial = pr.rebased === true ? pr.head : readyAt >= 0 ? history[readyAt].head
+        : matchingPublish(publish, pr.pr) && (rebaseHead === undefined || publish.head === undefined || publish.head === rebaseHead)
+          ? publish.head ?? rebaseHead : undefined
+      const candidate = lastPush >= 0 ? pending[lastPush].result.head : initial
+      if (validOid(candidate)) head = candidate
+    }
     const logical = new Map()
     for (let i = start; i <= through; i++) {
       const row = history[i]
@@ -1163,10 +1175,12 @@ function publishedBodySeed(rows, last, publication, recordedTier, closeout = fal
           if (techImports.has(finding)) techImports.set(finding, true)
         }
         // Older journals could accept reversed reuse ranges. Do not seed invalid items.
-        if (!closeout && Array.isArray(review?.quality)) mergeQuality(reviewQuality, role, review.quality.filter(validQualityItem))
+        if (!readingArchive && Array.isArray(review?.quality)) mergeQuality(reviewQuality, role, review.quality.filter(validQualityItem))
+      } else if (row.event === 'verdict' && row.status === 'reviewed' && row.findings != null && !Array.isArray(row.findings)) {
+        throw new FinishRefusal('finish-rebase-evidence', 'the journal has an invalid review verdict')
       } else if (i < readyAt && row.event === 'review-reused' && row.role === 'tech-lead' && row.verdict === 'pass') {
         if (Array.isArray(row.findings)) remember('tech-lead', row.findings, [])
-      } else if (!closeout && row.event === 'envelope' && row.outwardReview === true) {
+      } else if (row.event === 'envelope' && row.outwardReview === true) {
         const report = row.report
         const checked = report?.items != null ? validateEnvelope('reviewer', row.parsed, { outwardReview: true }) : null
         if (row.role !== 'reviewer' || row.counted !== false || !validOutwardReport(report)
@@ -1177,7 +1191,7 @@ function publishedBodySeed(rows, last, publication, recordedTier, closeout = fal
         outward = report
         outwardId = row.id
         closedDocs.clear()
-      } else if (!closeout && row.event === 'stage-end' && ['outward-check', 'outward-rerun'].includes(row.stage) && Object.hasOwn(row.outcome ?? {}, 'checks')) {
+      } else if (row.event === 'stage-end' && ['outward-check', 'outward-rerun'].includes(row.stage) && Object.hasOwn(row.outcome ?? {}, 'checks')) {
         const report = foldOutwardChecks(outward, outwardId, row.outcome, row.stage === 'outward-rerun')
         if (!report) throw new FinishRefusal('finish-rebase-evidence', 'the journal has invalid outward-check results')
         outward = report
@@ -1188,7 +1202,7 @@ function publishedBodySeed(rows, last, publication, recordedTier, closeout = fal
         for (const key of legacyClosureKeys(entries, techImports, row.body)) open.delete(key)
       }
     }
-    if (closeout) continue
+    if (readingArchive) continue
     const readyNotes = history[readyAt]?.builderNotes
     if (typeof readyNotes?.text === 'string' && readyNotes.text.trim()) notes.push(readyNotes)
     else {
@@ -1199,18 +1213,38 @@ function publishedBodySeed(rows, last, publication, recordedTier, closeout = fal
   }
   const quality = {}
   for (const { role, item } of reviewQuality.values()) (quality[role] ??= []).push(item)
-  return open.size || consider?.size || notes.length || reviewQuality.size || outward ? {
+  const bodySeed = open.size || consider.size || notes.length || reviewQuality.size || outward ? {
     findings: [...orderedFindings(open), ...orderedFindings(consider)].map(({ role, finding }) => ({ role, finding })),
     notes, ...(reviewQuality.size ? { quality } : {}),
     ...(outward ? { outward, closedDocs: [...closedDocs] } : {}),
   } : undefined
+  return { bodySeed, head }
+}
+
+export function publishedOpenPoints(rows, recordedTier) {
+  const at = rows.findLastIndex((row) => row.event === 'pr'), publication = rows[at]
+  if (typeof publication?.pr?.url !== 'string') return null
+  if (publication.actor === 'operator' || publication.handFinished === true) return {
+    ...lastReviewedPoints(rows, at), handFinished: true,
+    head: validOid(publication.head) ? publication.head : undefined,
+    outward: [],
+  }
+  const { bodySeed, head } = publishedBodySeed(rows, rows.at(-1), publication, recordedTier, true)
+  const findings = bodySeed?.findings ?? []
+  if (findings.some(({ finding }) => typeof finding.location !== 'string' || typeof finding.summary !== 'string')) {
+    throw new FinishRefusal('finish-rebase-evidence', 'the journal has an invalid open finding')
+  }
+  const report = bodySeed?.outward
+  return {
+    head, findings,
+    outward: outwardPoints(report, new Set(bodySeed?.closedDocs)).filter(({ resolved }) => !resolved),
+    outwardReport: report && { reason: report.reason, dropped: report.dropped },
+  }
 }
 
 export function publishedOpenFindings(rows, recordedTier) {
-  const publication = rows.findLast((row) => row.event === 'pr')
-  if (publication?.actor === 'operator' || publication?.handFinished === true || typeof publication?.pr?.url !== 'string') return []
-  const body = publishedBodySeed(rows, rows.at(-1), publication, recordedTier, true)
-  return body?.findings.map(({ finding }) => finding).filter(({ location, summary }) => typeof location === 'string' && typeof summary === 'string') ?? []
+  const points = publishedOpenPoints(rows, recordedTier)
+  return points && !points.handFinished ? points.findings.map(({ finding }) => finding).filter(({ severity }) => severity === 'should-fix') : []
 }
 
 async function republishLane(lane, deps) {
@@ -1267,7 +1301,7 @@ async function republishLane(lane, deps) {
     finish.testsRequired = false
     finish.republish = { pr: checked.pr, handFinished: true, expectedHead: checked.expectedHead }
   } else {
-    const bodySeed = publishedBodySeed(rows, last, publication, recordedTier)
+    const { bodySeed } = publishedBodySeed(rows, last, publication, recordedTier)
     finish.republish = { pr: checked.pr, ...evidence, ...(bodySeed ? { bodySeed } : {}) }
   }
   const release = await admitFinish(d, crewRoot, loaded, 'admitting its rebase')

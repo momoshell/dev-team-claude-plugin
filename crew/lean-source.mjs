@@ -1,18 +1,34 @@
 // Read-only view of lean lanes (ADR-052): ~/.crew/dt-<lane>/<lane>/{crew.json,task/...}.
 // Lanes are found live, then as the newest sibling <lane>.archive-*, then under the separate
 // archive root ordered by the first journal row's time. Nothing here writes, spawns, or trusts a path the lane's own files name.
-import { closeSync, openSync, readFileSync, readdirSync, readSync, realpathSync, statSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { closeSync, lstatSync, openSync, readFileSync, readdirSync, readSync, realpathSync, statSync } from 'node:fs'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { baseCiCheck, stateless, supersededReturn } from './lean-journal-order.mjs'
 import { deadRun, probeAlive } from './run-pid.mjs'
 import { deriveMembers } from './protocols.mjs'
-import { isObject, LANE, within } from './lane-core.mjs'
+import { isObject, LANE, validOid, within } from './lane-core.mjs'
 import { CHECK_REASONS, CI_TIMEOUT_DEFAULT_MS, MAX_CI_REPAIRS, validTimeout } from './checks.mjs'
 
 const LEAN_SPEC_FILE = 'lean.json'
 const VERDICT_EVENT = 'verdict'
 const LEAN_JOURNAL_FILE = 'journal.jsonl'
 const LEAN_SESSIONS_DIR = 'lean'
+export const CLOSEOUT_MODE_FILE = 'closeout-mode.json'
+
+// A receipt is only read inside its own copy. Its destination is compared, never followed.
+export function readCloseoutMode({ lane, dir }) {
+  const file = join(dir, 'task', CLOSEOUT_MODE_FILE)
+  let stat
+  try { stat = lstatSync(file) } catch (error) { if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return null; throw error }
+  if (!stat.isFile() || !within(dir, file)) throw new Error('invalid closeout receipt file')
+  const row = JSON.parse(readFileSync(file, 'utf8'))
+  if (!isObject(row) || row.lane !== lane || typeof row.destination !== 'string' || !isAbsolute(row.destination)
+    || !['merged', 'discarded'].includes(row.mode) || (row.mode === 'merged' && typeof row.pr !== 'string')
+    || (row.pr !== undefined && typeof row.pr !== 'string')
+    || (row.headRefOid !== undefined && !(row.mode === 'merged' && validOid(row.headRefOid)))
+    || Object.keys(row).length !== 3 + Number(row.pr !== undefined) + Number(row.headRefOid !== undefined)) throw new Error('invalid closeout receipt')
+  return row
+}
 
 const ROLE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$/
 const PREFIX = 'lean:'
@@ -172,7 +188,7 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
   }
 
   // Live lanes and their sibling archives come first, followed by the newest closeout archive.
-  function candidates(lane, archiveNames) {
+  function candidates(lane, archiveNames, orderByJournal = true) {
     const out = []
     for (const base of [root, archive]) {
       const prefix = `dt-${lane}.archive-`
@@ -182,7 +198,7 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
           const laneDir = join(base, name, lane), path = join(laneDir, 'task', LEAN_JOURNAL_FILE)
           let at = null
           try {
-            if (within(base, laneDir) && within(laneDir, path)) {
+            if (orderByJournal && within(base, laneDir) && within(laneDir, path)) {
               const entry = cacheEntry(path, laneDir)
               if (entry && Object.hasOwn(entry, 'at')) at = entry.at
               else {
@@ -253,6 +269,30 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
       if (seen.has(path)) continue
       seen.add(path)
       yield found
+    }
+  }
+
+  // Archives may predate the spec or have been moved before start wrote it.
+  function* archivedCopies() {
+    const { names, archiveNames } = allLaneNames(), seen = new Set()
+    for (const lane of names) {
+      try { seen.add(realpathSync(join(root, `dt-${lane}`, lane))) } catch { /* no live copy */ }
+    }
+    for (const lane of names) for (const copy of candidates(lane, archiveNames, false)) {
+      if (!copy.archived || !isDir(copy.dir) || !within(copy.base, copy.dir)) continue
+      let path
+      try { path = realpathSync(copy.dir) } catch { continue }
+      if (seen.has(path)) continue
+      seen.add(path)
+      let tier
+      const file = join(path, 'task', LEAN_SPEC_FILE)
+      try {
+        if (within(path, file) && statSync(file).isFile()) {
+          const spec = readJson(file, path)
+          if (spec?.id === lane) tier = spec.tier
+        }
+      } catch { /* The spec is optional. */ }
+      yield { lane, dir: copy.dir, path, tier }
     }
   }
 
@@ -611,5 +651,5 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
     }).filter((run) => !filters.mode && (!filters.status || filters.status === run.status) && inWindow(run))
   }
 
-  return { lanes, allRuns, listRuns, identify, readJournalRows, readSeatSessions, resolveLane }
+  return { lanes, allRuns, archivedCopies, listRuns, identify, readJournalRows, readSeatSessions, resolveLane }
 }

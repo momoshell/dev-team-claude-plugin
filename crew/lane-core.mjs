@@ -13,6 +13,7 @@ export function sleepSync(ms) {
 export const LANE = /^[a-z0-9][a-z0-9-]{0,62}$/
 export const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
 export const oneLine = (value) => String(value ?? '').replace(/\s*[\r\n]+\s*/g, ' ').trim()
+export const terminalLine = (value) => String(value ?? '').replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, ' ').trim()
 export const openPointLine = (f) => `- ${f.outwardId ? 'outward docs' : f.severity}: ${oneLine(f.summary)} (${oneLine(f.location)})`
 export const buildHow = ({ summary, details }, prior) => [prior, oneLine(details.summary) || oneLine(summary)].filter(Boolean).join(' — ')
 export function parseJournalRows(text, refuse) {
@@ -43,6 +44,70 @@ export function mergeReviewFindings(state, role, { findings, closed = [] }, { se
     open.delete(`${role}:${entry.id}`)
     if (role === 'reviewer' && outward?.docsIds.includes(entry.id) && typeof entry.evidence === 'string' && entry.evidence.trim()) closedDocs.add(entry.id)
   }
+}
+
+export const orderedFindings = (findings, include = () => true) => [...findings.values()].filter(include).sort((a, b) => a.order - b.order)
+
+// The report has parallel lists for doc closure IDs and non-doc checks.
+export function outwardPoints(report, closedDocs) {
+  let doc = 0, nonDoc = 0
+  return (report?.items ?? []).map((item) => {
+    const id = item.kind === 'docs' ? report.docsIds[doc++] : null
+    const check = id === null ? report.checks?.[nonDoc++] : null
+    const resolved = id === null ? check?.repro?.rerun?.state === 'green' : Boolean(closedDocs?.has(id))
+    const state = !check ? (resolved ? 'resolved' : null) : check.verdict === 'refuted' ? 'refuted (not run)'
+      : check.verdict === 'unverified' ? `unverified: ${check.reason}`
+        : `reproduced, ${check.repro.writer === null ? 'no writer named' : resolved ? 'resolved' : 'not fixed'}`
+    return { item, id, check, resolved, state }
+  })
+}
+
+export function outwardReportNote({ reason, dropped } = {}) {
+  if (reason) return `Not measured: ${reason}.`
+  if (dropped) {
+    const { count, reasons } = dropped
+    return `${count} ${count === 1 ? 'item' : 'items'} dropped: ${[...new Set(reasons)].join('; ')}.`
+  }
+}
+
+export function lastReviewedPoints(rows, before = rows.length) {
+  const reviewed = (row) => row.event === 'verdict' && row.status === 'reviewed'
+  const at = rows.slice(0, before).findLastIndex(reviewed)
+  const latest = new Map()
+  for (let i = at; i >= 0; i--) {
+    const row = rows[i]
+    if (row.event === 'stage-start' && row.stage === 'build') break
+    const role = row.role ?? 'reviewer'
+    if (reviewed(row) && !latest.has(role)) latest.set(role, row)
+  }
+  const reviews = [], findings = []
+  let malformed = false
+  for (const [role, row] of [...latest].reverse()) {
+    const verdict = ['pass', 'changes-needed'].includes(row.verdict) ? row.verdict : null
+    const validRole = role === 'reviewer' || role === 'tech-lead'
+    const raw = Array.isArray(row.findings) ? row.findings : []
+    const valid = validRole ? raw.filter((f) => ['must-fix', 'should-fix', 'consider'].includes(f?.severity)
+      && typeof f.location === 'string' && typeof f.summary === 'string') : []
+    reviews.push({ role: validRole ? role : 'unknown role', verdict })
+    findings.push(...valid.map((finding) => ({ role, finding })))
+    malformed ||= !verdict || !Array.isArray(row.findings) || !validRole || raw.length !== valid.length
+  }
+  return { reviews, findings, malformed }
+}
+
+export const reviewLabel = ({ reviews }) => !reviews.length ? 'never reviewed'
+  : `last review: ${reviews.map(({ role, verdict }) => `${reviews.length > 1 ? `${role} ` : ''}${verdict ?? 'verdict unavailable'}`).join(', ')}`
+export const handReviewLabel = (points) => `hand-finished (${reviewLabel(points)}; findings may have been fixed by hand)`
+
+export function findingLine({ role, finding }, history) {
+  const { severity, location, summary } = finding
+  return `${severity}: ${terminalLine(location)} — ${terminalLine(summary)}${history ? ` | ${role} | ${history(location)}` : ''}`
+}
+
+export function outwardLine({ item, check, state }, history) {
+  const { kind, location, other, summary } = item
+  const status = state ? ` (${state}${check?.verdict === 'refuted' ? `: ${terminalLine(check.citation)}` : ''})` : ''
+  return `outward ${kind}${status}: ${terminalLine(location)} <> ${terminalLine(other)} — ${terminalLine(summary)}${history ? ` | reviewer | ${history(kind === 'docs' ? other : location)}` : ''}`
 }
 
 export function isoTime(value) {
@@ -80,6 +145,32 @@ export function readGitCommonDir(read, { absolute = true, realpath, onInvalid } 
 export const refMissing = (result) => result?.status === 2 && !result.error && result.stdout === ''
 export const HEX_OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
 export const validOid = (value) => typeof value === 'string' && HEX_OID.test(value)
+
+export function fileHistory(run, { cwd, repo = [], env } = {}) {
+  const git = (args) => {
+    try {
+      const out = run('git', [...repo, '--no-replace-objects', ...args], { cwd, env: { ...env, GIT_NO_LAZY_FETCH: '1', GIT_OPTIONAL_LOCKS: '0', GIT_LITERAL_PATHSPECS: '0', GIT_ICASE_PATHSPECS: '0' } })
+      if (out?.status === 0 && !out.error && !out.stderr && typeof out.stdout === 'string') return out.stdout.trim()
+    } catch { /* history unavailable */ }
+  }
+  let defaultHead, measured = false
+  const heads = new Map()
+  return (head, location) => {
+    const file = location.replace(/:\d+(?::\d+|-\d+)?$/, '').replace(/^(\.\/)+/, '')
+    if ((!cwd && !repo.length) || !validOid(head) || /[\\\p{Cc}\uFFFD]/u.test(file)
+      || file.split('/').some((part) => !part || part === '.' || part === '..' || part.toLowerCase() === '.git')) return 'unknown'
+    if (!measured) {
+      measured = true
+      const ref = git(['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD'])
+      if (ref?.startsWith('refs/remotes/origin/')) defaultHead = git(['rev-parse', '--verify', `${ref}^{commit}`])
+    }
+    if (!validOid(defaultHead)) return 'unknown'
+    if (!heads.has(head)) heads.set(head, git(['rev-parse', '--verify', `${head}^{commit}`]) === head)
+    if (!heads.get(head) || git(['cat-file', '-e', `${head}:${file}`]) === undefined) return 'unknown'
+    const hit = git(['log', '--no-show-signature', '-1', '--format=%H', `${head}..${defaultHead}`, '--', `:(top,literal)${file}`])
+    return hit === '' ? 'unchanged' : validOid(hit) ? 'changed since' : 'unknown'
+  }
+}
 
 export function parseWorktrees(text) {
   if (typeof text !== 'string' || !text.endsWith('\0\0')) throw new Error('returned no complete registrations')

@@ -3,7 +3,8 @@ name: crew-recovery
 description: >-
   Load when a lean crew lane has stopped and you must read it, finish it, or
   close it out: crew show, crew lanes, the lane journal, crew finish with
-  --accept, --return or --abandon, crew record-pr and crew closeout.
+  --accept, --return or --abandon, crew record-pr and crew closeout. Also use
+  this skill to read open points from merged lanes with crew leftovers.
 ---
 
 # Crew recovery
@@ -24,6 +25,18 @@ Read first, decide second, remove last.
   in `crew/run-pid.mjs`). It never reports a process as alive. `crew lanes`
   signals no process; `crew closeout`, and `crew finish --return` or
   `--abandon` of a dead run, stop proven seat groups.
+- `crew leftovers [--since YYYY-MM-DD]` lists open points from archived merged
+  lanes for the current checkout's GitHub `origin`. It uses the PR row's time:
+  the last 14 days by default, or from the given UTC date onward. For archives
+  without a closeout receipt, or with a PR recorded by hand after a discard
+  without a PR, it checks the PR with `gh pr view`. The final line names lookup
+  and replay failures, not counted as empty. It reports unmeasured outward
+  reviews and dropped outward items for each lane rather than counting those
+  lanes as empty. Copies with neither a lane journal nor a receipt count as
+  `no lane journal`, outside the window totals. The file
+  history indicator uses the local default-branch ref for `origin`. A squash
+  or rebase merge can count the PR's own commits as `changed since`. The
+  indicator does not say whether an item still applies.
 - `crew show <lane>` prints the current stop reason, the last recorded checkpoint,
   and each seat with its recorded sessions. For an escalation it prints the seat,
   decision, summary and full question. For other stops it shows recorded facts
@@ -403,8 +416,12 @@ are not checked.
   lane recorded as `origin/<base>` (`base` in `task/lean.json`; a local `<base>` does not move on fetch). Then, on
   that rebased tree, run the builder's named tests against old source and build, run the suite,
   and push only if both pass.
-  Then open the PR and run `crew record-pr <lane> --pr <url>`, which records
-  the operator's PR so the lane lists as `done` with the PR URL.
+  Then open the PR and run `crew record-pr <lane> --pr <url>`. It prints the
+  last review's verdict and its must-fix, should-fix and consider findings, or
+  says the lane was never reviewed. It shows only verdicts and findings recorded
+  after the build that preceded the last review. It does not show reused passes
+  or their findings. It records the PR regardless of the review, so the lane
+  lists as `done` with the PR URL.
   `record-pr` accepts a quiet stopped or `ready-for-operator` lane with no
   recorded PR. It refuses a stopped lane while a return holds its stop claim. It does not check that the PR holds the build (`crew/record-pr.mjs`).
 - After the PR merges: `crew closeout <lane>` removes the worktree (never
@@ -417,8 +434,14 @@ are not checked.
   its tip must match the PR head before deletion; if the branch is gone, it
   archives the lane. If no checkout of the PR repository is found, it refuses.
   A previously archived lane name moves to `dt-<lane>.archive-<n>`, using the smallest free
-  `n` from 2 and keeping the earlier archive. Report any open should-fix findings
-  that closeout prints to the operator. Check each against main, and file only
-  those that still apply and that the operator asks you to file.
+  `n` from 2 and keeping the earlier archive. Plain closeout prints open
+  should-fixes, unresolved outward items with any recorded check states, any
+  unmeasured outward review or dropped items, and a count of open considers.
+  For a hand-finished lane it prints only verdicts and findings recorded after
+  the build that preceded the last review before publication. It does not show
+  reused passes or their findings, and warns that the reported findings may
+  have been fixed by hand. `--discard` prints no open points.
+  Report the remaining items to the operator. Check each against main, and file
+  only those that still apply and that the operator asks you to file.
 
 Before discarding a closed PR, check whether the worktree is the only copy of the build.

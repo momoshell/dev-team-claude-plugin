@@ -19,7 +19,8 @@ description: >-
   refuses and prints manual cleanup commands. Identify the owning checkout
   and worktree before using them. Inspect any other unlisted lane worktree
   before removing it.
-- For a merged lane use `crew closeout <lane>`. By hand, use
+- For a merged lane use `crew closeout <lane>`. Read open points from archived
+  merged lanes in the current checkout with `crew leftovers`. By hand, use
   `git worktree remove <path>` first; add `--force` only after saving any
   changes. An eligible dirty discard saves and prints a checkpoint before
   forcing removal; see [crew recovery](../crew-recovery/SKILL.md#recover-files-from-a-stop)

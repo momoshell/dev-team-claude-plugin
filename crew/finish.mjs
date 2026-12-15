@@ -270,7 +270,8 @@ function finishTechLeadPass(rows) {
       const tree = reused ? row.tree : secondReviewTree
       if (reused && passTree !== tree) { state.open.clear(); state.consider.clear() }
       if (!reused || Array.isArray(row.findings)) mergeReviewFindings(state, 'tech-lead', {
-        findings: Array.isArray(row.findings) ? row.findings : [], closed: reused ? [] : reviewClosures(acceptedReview(details, row)),
+        findings: Array.isArray(row.findings) ? row.findings.filter((finding) => typeof finding?.id === 'string') : [],
+        closed: reused ? [] : reviewClosures(acceptedReview(details, row)),
       })
       passTree = row.verdict === 'pass' && validOid(tree) ? tree : undefined
       checkedTree = secondReviewTree = details = undefined
@@ -1079,9 +1080,8 @@ function publishedBodySeed(rows, last, publication, recordedTier, closeout = fal
   const open = new Map(), consider = closeout ? null : new Map(), notes = [], reviewQuality = new Map(), closedDocs = new Set()
   const findingState = { open, consider, closedDocs, order: 0 }
   let outward
-  const replayFindings = (findings) => closeout ? findings.filter((finding) => typeof finding?.id === 'string') : findings
   const remember = (role, findings, closed) => mergeReviewFindings(findingState, role, {
-    findings: replayFindings(findings), closed,
+    findings: closeout ? findings.filter((finding) => typeof finding?.id === 'string') : findings, closed,
   }, { outward })
   let previousEnd = -1
   for (let at = Math.max(0, original); at < history.length; at++) {
@@ -1119,7 +1119,7 @@ function publishedBodySeed(rows, last, publication, recordedTier, closeout = fal
         }
       }
       const { reviewerShouldFixes, techLeadPass, techLeadShouldFixes } = finishCarries(prefix, initial)
-      const techLeadCarried = replayFindings(techLeadSeedFindings(techLeadShouldFixes, techLeadPass?.findings))
+      const techLeadCarried = techLeadSeedFindings(techLeadShouldFixes, techLeadPass?.findings)
       carrySeeds = new Set([...reviewerShouldFixes, ...techLeadCarried])
       mergeReviewFindings(findingState, 'reviewer', { findings: reviewerShouldFixes }, { seed: true })
       mergeReviewFindings(findingState, 'tech-lead', { findings: techLeadCarried }, { seed: true })

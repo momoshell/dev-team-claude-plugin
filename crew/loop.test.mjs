@@ -1791,6 +1791,7 @@ test('a finish consult distinguishes imported tech-lead findings from reviewer f
     const matching = role === 'matching', blocking = role === 'blocking', stale = role === 'stale', blockingCarry = role === 'blocking-carry'
     const reviewerHistory = matching || blocking
     const pass = { verdict: 'pass', findings: [passFix, consider] }
+    if (matching) pass.findings.push({ ...passFix, id: 23 }, { severity: 'consider', location: consider.location, summary: 'Pass consider without an ID' })
     const root = scratchDir(), task = join(root, 'dt-lane', 'lane', 'task')
     mkdirSync(task, { recursive: true })
     const planner = { role: 'planner', id: 'lane.planner.1', status: 'done', summary: 'planned', details: { subject: 'fix(crew): planned lane', plan_path: '/virtual/task/plan.md', tests: [{ file: 'lib.test.mjs', title: 'works' }], files_in_scope: ['lib.mjs'] } }
@@ -1842,6 +1843,7 @@ test('a finish consult distinguishes imported tech-lead findings from reviewer f
     writeFileSync(join(task, 'journal.jsonl'), `${rows.map((row) => JSON.stringify(row)).join('\n')}\n`)
     finishLane({ lane: 'lane', root, deps: { platform: 'linux', log: () => {}, spawnDetached: () => 4242 } })
     const { shape, tier, finish } = JSON.parse(readFileSync(join(task, 'finish.json'), 'utf8'))
+    if (matching) assert.deepEqual(finish.techLeadPassFindings, [shouldFix, passFix, consider])
     let state = 0, builds = 0
     const f = fakes({ spec: { shape, tier, finish }, review: consult ? 1 : 0, lead: 'bounce', secondReview: role === 'changes-needed' ? 1 : 0,
       seatThrows: role === 'failed' ? 'tech-lead' : undefined, deps: { repoState: () => String(state++) }, edit: (v) => {
@@ -2615,7 +2617,7 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
       assert.equal(body.split('## Builder notes\n\n').length, 2)
       assert.ok(body.includes(`## Builder notes\n\n${oldNotes}${matched ? `\n\n${newNotes}` : ''}\n\nCloses: #12`))
       assert.deepEqual(seats.requests.map(({ role }) => role), conflict ? ['builder', 'reviewer'] : [])
-      if (matched) assert.deepEqual(seats.requests[0].feedback.map(({ id }) => id), ['rebase-conflict', surviving.id, resolved.id, techFix.id])
+      if (matched) assert.deepEqual(seats.requests[0].feedback.map(({ id }) => id), ['rebase-conflict', surviving.id, resolved.id])
     }
     return
   }

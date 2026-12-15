@@ -25,6 +25,7 @@ npm test              # node --test over **/*.test.mjs, the default lane suite
 npm run viz:build     # release-time check: operator runs it on main before tagging
 npm run viz:serve     # local visualizer, reads .env.local
 crew lanes            # lane state, from the lane journals
+crew leftovers        # open points from archived merged lanes in this checkout
 ```
 
 `npm test` is the project suite in `lane` mode. `npm run viz:build` and the prose-drift

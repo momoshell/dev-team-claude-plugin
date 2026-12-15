@@ -8,17 +8,17 @@
 // It refuses tips on neither a remote-tracking ref nor the base. With an absent worktree,
 // ordinary discard skips branch checks and uses the saved repository locator for the checkpoint.
 // Checks precede removal; a failed checkpoint deletion or archive move leaves the lane directory for a retry.
-import { accessSync, appendFileSync, constants, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { accessSync, appendFileSync, constants, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseWorktrees } from './active-lanes.mjs'
 import { captureCheckpoint, checkpointGitEnv, checkpointRef, readCheckpointRepo } from './checkpoint.mjs'
-import { publishedOpenFindings } from './finish.mjs'
-import { createLeanSource, journalState } from './lean-source.mjs'
+import { publishedOpenPoints } from './finish.mjs'
+import { CLOSEOUT_MODE_FILE, createLeanSource, journalState, readCloseoutMode } from './lean-source.mjs'
 import { baseCiCheck, stateless, supersededReturn } from './lean-journal-order.mjs'
-import { GIT_STATUS_ARGS, HEX_OID, LANE, RUN_OPTIONS, githubRepo as repoOf, isObject, parseJournalRows, readGitCommonDir, refMissing, sleepSync, within } from './lane-core.mjs'
+import { GIT_STATUS_ARGS, HEX_OID, LANE, RUN_OPTIONS, fileHistory, findingLine, githubRepo as repoOf, handReviewLabel, isObject, outwardLine, outwardReportNote, parseJournalRows, readGitCommonDir, refMissing, sleepSync, terminalLine, validOid, within } from './lane-core.mjs'
 import { reapLaneSeats } from './seat-reap.mjs'
 import { reapWorktreeProcesses } from './worktree-processes.mjs'
 import { parsePrUrl } from './record-pr.mjs'
@@ -232,7 +232,14 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
     const verified = verifyWorktree({ lane, laneRef, worktree, taskDir, base, pr, view, discard, partial, absent, orphanSource, recoverDirty, locator, receipt, run, env, git, readCommonDir, listWorktrees })
     if (verified.diagnostic) stdout(verified.diagnostic)
     if (verified.needsFastForward) verified.tip = fastForwardMerged({ ...verified.needsFastForward, git, run, env })
-    const findings = discard ? [] : publishedOpenFindings(rows, spec.tier)
+    let points, history, replayError
+    if (!discard) {
+      try { points = publishedOpenPoints(rows, spec.tier) } catch (error) { replayError = error.message }
+      if (points?.handFinished) {
+        const measure = fileHistory(run, { repo: verified.historyRepo ?? verified.repo, env })
+        history = (location) => measure(points.head ?? view.headRefOid, location)
+      }
+    }
     try {
       mkdir(archive, { recursive: true })
       if (within(laneDir, archive) || (!absent && within(worktree, archive)) || statSync(archive).dev !== lstatSync(laneDir).dev) refuse('archive must be outside the lane and on the same filesystem')
@@ -241,10 +248,12 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
       if (error instanceof CloseoutRefusal) throw error
       refuse(`could not prepare archive ${archive}: ${error.code ?? error.message}`)
     }
+    // A proven prelaunch orphan has no publication and is moved without changing its inventory.
+    if (!orphanSource) stageCloseoutMode({ lane, laneDir, dir, taskDir, archivedDir, discard, pr, head: view?.headRefOid })
     const { checkpointOutcome, reaped } = reapAndRemove({ lane, dir, worktree, taskDir, receipt, journal, text, absent, orphanSource, ...verified, readRegular, append, alive, kill, run, sleep, now, stdout, git, env })
     archiveLane({ laneDir, archivedDir, orphanSource, orphanRepo, worktree, receipt, starterStopped, checkOwners, journal, journalBytes, notStopped, rename })
     moved = true
-    return { lane, pr, worktree, archivedDir, absent, tip: verified.tip, branch: verified.branch, checkpointOutcome, ...reaped, findings }
+    return { lane, pr, worktree, archivedDir, absent, tip: verified.tip, branch: verified.branch, checkpointOutcome, ...reaped, points, history, replayError }
   } finally {
     if (claim) {
       rmSync(claim, { force: true })
@@ -416,7 +425,7 @@ function findBranchHolder({ lane, laneRef, worktree, pr, merged, run, env, listW
     holder = checkout
     tip = oid
   }
-  if (!holder) return { branch: 'absent' }
+  if (!holder) return { branch: 'absent', historyRepo: ['-C', matches[0]] }
   if (tip !== merged) refuse(`${mergedMismatch(lane, tip, merged)}; worktree ${worktree} is absent; preserve the local tip, restore the worktree and reconcile it with PR #${pr.number} before retrying crew closeout ${lane}`)
   const repo = ['-C', holder]
   const entries = listWorktrees(repo)
@@ -491,6 +500,25 @@ function reapAndRemove({ lane, dir, worktree, taskDir, receipt, journal, text, a
   return { checkpointOutcome, reaped }
 }
 
+function stageCloseoutMode({ lane, laneDir, dir, taskDir, archivedDir, discard, pr, head }) {
+  let temp
+  try {
+    if (![laneDir, dir, taskDir].every((path) => lstatSync(path).isDirectory())) throw new Error('receipt needs a regular lane task directory')
+    const old = readCloseoutMode({ lane, dir })
+    if (old?.pr !== undefined && old.pr !== pr?.url) throw new Error(`${join(taskDir, CLOSEOUT_MODE_FILE)} names a different PR`)
+    const destination = join(realpathSync(dirname(archivedDir)), basename(archivedDir), basename(dir))
+    const row = { lane, destination, mode: discard ? 'discarded' : 'merged', ...(pr && { pr: pr.url }),
+      ...(!discard && validOid(head) && { headRefOid: head }) }
+    const file = join(taskDir, CLOSEOUT_MODE_FILE)
+    temp = mkdtempSync(join(taskDir, '.closeout-mode-'))
+    const staged = join(temp, CLOSEOUT_MODE_FILE)
+    writeFileSync(staged, `${JSON.stringify(row)}\n`, { flag: 'wx', mode: 0o600, flush: true })
+    if (old) renameSync(staged, file)
+    else linkSync(staged, file)
+  } catch (error) { refuse(`could not record closeout mode: ${error.code ?? error.message}`) }
+  finally { if (temp) rmSync(temp, { recursive: true, force: true }) }
+}
+
 function archiveLane({ laneDir, archivedDir, orphanSource, orphanRepo, worktree, receipt, starterStopped, checkOwners, journal, journalBytes, notStopped, rename }) {
   if (orphanSource) {
     if (!orphanRepo() || statIfPresent(worktree) || statIfPresent(receipt) || !starterStopped()) throw notStopped()
@@ -503,6 +531,7 @@ function archiveLane({ laneDir, archivedDir, orphanSource, orphanRepo, worktree,
     } catch { throw notStopped() }
   }
   try {
+    if (statIfPresent(archivedDir)) throw new Error('archive destination already exists')
     rename(laneDir, archivedDir)
   } catch (error) { refuse(`could not move ${laneDir} to ${archivedDir}: ${error?.code ?? error?.message}`) }
 }
@@ -523,8 +552,19 @@ export function main(argv = process.argv.slice(2), deps = {}) {
     d.stdout(`${extra.length ? 'discarded' : 'closed out'} ${lane}: ${removal}, archived to ${done.archivedDir}; checkpoint ref ${done.checkpointOutcome}\n`)
     for (const record of done.stopped) d.stdout(`stopped seat ${record.role} pgid ${record.pgid}\n`)
     for (const record of done.unproven) d.stdout(`seat ${record.role}${record.pgid == null ? '' : ` pgid ${record.pgid}`}: not proven stopped\n`)
-    const pointText = (text) => text.replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, ' ').trim()
-    for (const { location, summary } of done.findings) d.stdout(`should-fix: ${pointText(location)} — ${pointText(summary)}\n`)
+    if (!extra.length) {
+      const { points, history, replayError } = done
+      if (!points) d.stdout(`Open points unavailable${replayError ? `: ${terminalLine(replayError)}` : ''}\n`)
+      else {
+        if (points.handFinished) d.stdout(`${handReviewLabel(points)}\n`)
+        for (const point of points.findings) if (points.handFinished || point.finding.severity === 'should-fix') d.stdout(`${findingLine(point, history)}\n`)
+        for (const point of points.outward) d.stdout(`${outwardLine(point)}\n`)
+        const outwardNote = outwardReportNote(points.outwardReport)
+        if (outwardNote) d.stdout(`Outward review: ${outwardNote}\n`)
+        if (points.malformed) d.stdout('Open consider count unavailable: some last review data could not be read\n')
+        else d.stdout(`Open considers: ${points.findings.filter(({ finding }) => finding.severity === 'consider').length}\n`)
+      }
+    }
     return 0
   } catch (error) {
     if (!(error instanceof CloseoutRefusal)) throw error

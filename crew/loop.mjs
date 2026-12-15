@@ -38,7 +38,7 @@ import { captureCheckpoint, measureWorktreeTree } from './checkpoint.mjs'
 import {
   CHECK_REASONS, DIRTY_PATHS_MAX, FINISH_REVIEW_ROUNDS, checkRepublish, ciActions, commitChanges, diagnoseCi, openPullRequest, parseStatus, predictConflict, proofRetryTimeoutMs, pushCiRepair, pushRepublish, rebaseBranch, retryRefLock, runSuite, updateRepublishedBody, validFastChecks, validGenerated, validReviewPartLines, validSuiteSlots, validTimeout, waitForRequiredChecks,
 } from './checks.mjs'
-import { HEX_OID, buildHow, describeError as describe, finishFindingRole, GIT_STATUS_ARGS, gitRepoState, isObject as object, mergeReviewFindings, oneLine, openPointLine, parseJournalRows, REPO_VIOLATIONS, REVIEW_DIFF_FLAGS, techLeadSeedFindings, validOid } from './lane-core.mjs'
+import { HEX_OID, buildHow, describeError as describe, finishFindingRole, GIT_STATUS_ARGS, gitRepoState, isObject as object, mergeReviewFindings, oneLine, openPointLine, orderedFindings, outwardPoints, outwardReportNote, parseJournalRows, REPO_VIOLATIONS, REVIEW_DIFF_FLAGS, techLeadSeedFindings, validOid } from './lane-core.mjs'
 import { readLaneOverlap } from './lane-overlap.mjs'
 import { ONBOARD_REASONS, OnboardRefusal, requireLaneProject, validEnvironmentSignatures, validProtectedPaths, validSuiteGate } from './onboard.mjs'
 import { prepareBaseProof, PROOF_TIMEOUT_DEFAULT_MS, proveTests, splitCommand, withBaseWorktree } from './proof.mjs'
@@ -383,24 +383,16 @@ export function commitBody({ source, isFinish, tier, stop, finishReviews, measur
   ].join('\n')
 }
 
-function renderLaneBody({ spec, tier, open, outward, closedDocs, reviewQuality, fastMeasurements, provedTests, lastProved, republish, recheckSkip, reviewScope, currentBase, planSummary, subject, builderSummary, isFinish, stop, finishReviews, ciGate, fixedPlan, testsRequired, suiteLines, planSections, head, ci }) {
-  let docIndex = 0, checkIndex = 0
+function renderLaneBody({ spec, tier, open, outward, outwardEntries, reviewQuality, fastMeasurements, provedTests, lastProved, republish, recheckSkip, reviewScope, currentBase, planSummary, subject, builderSummary, isFinish, stop, finishReviews, ciGate, fixedPlan, testsRequired, suiteLines, planSections, head, ci }) {
+  const outwardNote = outwardReportNote(outward)
   const outwardLines = tier === 'mechanical' ? [] : ['', '## Outward review', ...(!outward
     ? ['Not measured: no outward review was recorded.'] : outward.items === null
-    ? [`Not measured: ${outward.reason}.`]
-    : outward.items.length === 0 ? ['No items.'] : outward.items.map((item) => {
-      const docs = item.kind === 'docs', resolved = docs && closedDocs.has(outward.docsIds[docIndex++])
-      const check = docs ? null : outward.checks?.[checkIndex++]
-      const state = resolved ? ', resolved' : !check ? '' : check.verdict === 'refuted' ? ', refuted (not run)'
-        : check.verdict === 'unverified' ? `, unverified: ${check.reason}`
-          : `, reproduced, ${check.repro.writer === null ? 'no writer named' : check.repro.rerun?.state === 'green' ? 'resolved' : 'not fixed'}`
+    ? [outwardNote]
+    : outwardEntries.length === 0 ? ['No items.'] : outwardEntries.map(({ item, check, state }) => {
       const cited = check?.verdict === 'refuted' ? `${oneLine(check.citation)}: ` : ''
-      return `- ${oneLine(item.id)} (${item.kind}${state}): ${cited}${oneLine(item.location)} <> ${oneLine(item.other)}: ${oneLine(item.summary)} Fix: ${oneLine(item.fix)}`
+      return `- ${oneLine(item.id)} (${item.kind}${state ? `, ${state}` : ''}): ${cited}${oneLine(item.location)} <> ${oneLine(item.other)}: ${oneLine(item.summary)} Fix: ${oneLine(item.fix)}`
     }))]
-  if (tier !== 'mechanical' && outward?.dropped) {
-    const { count, reasons } = outward.dropped
-    outwardLines.push(`${count} ${count === 1 ? 'item' : 'items'} dropped: ${[...new Set(reasons)].join('; ')}.`)
-  }
+  if (tier !== 'mechanical' && outward?.dropped) outwardLines.push(outwardNote)
   const quality = [...reviewQuality.values()].map(({ role, item }) =>
     `- ${role} (${item.class}): ${oneLine(item.location)}: ${oneLine(item.summary)} Better: ${oneLine(item.better)}${item.class === 'reuse' ? ` Existing: ${oneLine(item.existing)}` : ''}`)
   const fastGaps = (spec.fastChecks ?? []).flatMap((command) => {
@@ -741,15 +733,8 @@ export async function runLoop(spec, deps = {}) {
   const closedDocs = new Set(bodySeed?.closedDocs)
   const findingState = { open: new Map(), consider: new Map(), closedDocs, order: 0 }
   const { open: openFindings, consider: considerFindings } = findingState
-  const openDocs = () => {
-    let index = 0
-    const docs = []
-    for (const item of outward?.items ?? []) if (item.kind === 'docs') {
-      const id = outward.docsIds[index++]
-      if (!closedDocs.has(id)) docs.push({ ...item, id, outwardId: item.id, location: item.other, changed: item.location, severity: 'should-fix' })
-    }
-    return docs
-  }
+  const openDocs = (points = outwardPoints(outward, closedDocs)) => points.filter(({ id, resolved }) => id !== null && !resolved)
+    .map(({ id, item }) => ({ ...item, id, outwardId: item.id, location: item.other, changed: item.location, severity: 'should-fix' }))
   const omitted = (role, details) => Number.isSafeInteger(details.findings_omitted) && details.findings_omitted > 0 ? [{ id: 'findings-omitted', role, count: details.findings_omitted, summary: `The ${role} listed ${details.findings.length} findings and omitted ${details.findings_omitted} more; fix the listed ones and check the same code for the omitted ones.` }] : []
   for (const finding of priorFindings) mergeReviewFindings(findingState, importedTechFindings.has(finding) ? 'tech-lead' : 'reviewer', { findings: [finding] }, { seed: true })
   mergeReviewFindings(findingState, 'reviewer', { findings: reviewerShouldFixes }, { seed: true })
@@ -765,8 +750,7 @@ export async function runLoop(spec, deps = {}) {
     mergeReviewFindings(findingState, role, details, { outward })
     mergeQuality(reviewQuality, role, details.quality ?? [])
   }
-  const displayFindings = (findings) => [...findings.values()].filter(({ role }) => role === 'reviewer' || tier === 'judge' || isFinish || Boolean(bodySeed))
-    .sort((a, b) => a.order - b.order)
+  const displayFindings = (findings) => orderedFindings(findings, ({ role }) => role === 'reviewer' || tier === 'judge' || isFinish || Boolean(bodySeed))
   const openReviewFindings = (owner) => displayFindings(openFindings).filter(({ role }) => owner === undefined || role === owner).map(({ finding }) => finding)
   const conflictReviewFindings = () => openReviewFindings(republish && tier !== 'judge' ? 'reviewer' : undefined)
   // Before review, a previous must-fix is still open until the reviewing seat closes it.
@@ -1837,12 +1821,15 @@ export async function runLoop(spec, deps = {}) {
       checkedTree = oid
       return null
     }
-    const renderBody = (planSections, head, ci) => renderLaneBody({
-      spec, tier, outward, closedDocs, reviewQuality, fastMeasurements, provedTests, lastProved, republish, recheckSkip, reviewScope,
-      currentBase, planSummary, subject, builderSummary, isFinish, stop: fin?.stop, finishReviews, ciGate, fixedPlan, testsRequired,
-      open: [...openReviewFindings(), ...openDocs(), ...(tier === 'mechanical' ? [] : displayFindings(considerFindings).map(({ finding }) => finding))],
-      suiteLines: suiteMeasurements(republish ? null : recheckSkip?.reviewed), planSections, head, ci,
-    })
+    const renderBody = (planSections, head, ci) => {
+      const outwardEntries = outwardPoints(outward, closedDocs)
+      return renderLaneBody({
+        spec, tier, outward, outwardEntries, reviewQuality, fastMeasurements, provedTests, lastProved, republish, recheckSkip, reviewScope,
+        currentBase, planSummary, subject, builderSummary, isFinish, stop: fin?.stop, finishReviews, ciGate, fixedPlan, testsRequired,
+        open: [...openReviewFindings(), ...openDocs(outwardEntries), ...(tier === 'mechanical' ? [] : displayFindings(considerFindings).map(({ finding }) => finding))],
+        suiteLines: suiteMeasurements(republish ? null : recheckSkip?.reviewed), planSections, head, ci,
+      })
+    }
     for (;;) {
     for (;;) {
     // A published pass already has a commit and first enters at the publishing fetch below.
@@ -2246,8 +2233,7 @@ export async function runLoop(spec, deps = {}) {
       const batch = displayFindings(openFindings).map(({ role, finding }) => ({ ...finding, role }))
       batch.push(...openDocs())
       const taken = new Set(batch.map(({ id }) => id))
-      for (const [at, item] of outwardItems().entries()) {
-        const check = outward.checks?.[at]
+      for (const { item, check } of outwardPoints(outward, closedDocs)) {
         if (!admitted(check)) continue
         let id = `outward-repro-${check.turnId.split('.').at(-1)}`
         while (taken.has(id)) id += '_'

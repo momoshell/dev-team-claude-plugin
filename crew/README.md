@@ -9,6 +9,7 @@ plan, superseded by this README.
 crew onboard [--check <draft.json> | --seats] [--checkout <dir>] # migrate, calibrate or probe seats
 crew start <brief.md> [--checkout <dir>] [--allow-red-base] # worktree + journal + a detached lane
 crew lanes [--all] [--json]                          # list lanes from their journals
+crew leftovers [--since YYYY-MM-DD]                 # list open points from archived merged lanes
 crew steps [--since <ISO date>] [--json]             # report lane steps, stops and conflict paths
 crew show <lane> [<role>] [--json]                   # a lane's current stop, checkpoint and recorded seat sessions
 crew finish <lane>                                   # report a stopped or ready lane; record a proven dead run
@@ -24,6 +25,29 @@ crew update [--force]                                # fast-forward the crew hom
 `crew` is `bin/crew.mjs`. The crew home is the checkout it lives in (symlinks
 resolved), or `CREW_HOME` when set. State lives under `~/.crew/dt-<lane>/<lane>/`:
 the brief, the task directory, the lane journal and every seat's session file.
+
+`crew leftovers` reads archived lanes for the current checkout's GitHub `origin`,
+newest published PR first. It uses the last PR row's time, not the merge time:
+the last 14 days by default, or from `--since YYYY-MM-DD` at midnight UTC.
+It shows open should-fixes, considers and unresolved outward items with any
+recorded check states. For hand-finished lanes it shows verdicts and findings
+recorded after the build that preceded the last review before publication.
+It does not show reused passes or their findings. The reported findings,
+including must-fixes, may have been fixed by hand.
+
+Closeout records whether the copy was merged or discarded. For older copies
+without a receipt, `leftovers` uses `gh pr view` to admit only merged PRs. It
+also checks PRs recorded by hand after a discard without a PR. The final line
+names lookup failures and unreadable journals separately from lanes with no
+items. An unmeasured outward review or dropped outward items are reported for
+that lane and not counted as empty. Copies with neither a lane journal nor a
+receipt are counted as `no lane journal`, outside the window totals.
+
+`changed since` means the local default-branch ref for `origin` has commits
+touching the cited file in the range after the published head. A squash or
+rebase merge can count the PR's own commits as `changed since`. `unknown` means
+Git could not measure that range or file. None of these labels says whether the
+item still applies. The command does not fetch, run checks or act on items.
 
 `crew steps` counts each live and archived run separately, including older `.archive-N` copies.
 It includes runs whose first journal row is at or after `--since` (for example,
@@ -730,7 +754,7 @@ ending, add a row with each reader's expected result in
 - ACP modules: `crew/acp/export-entries.mjs`, `crew/acp/grants.mjs`,
   `crew/acp/group-proof.mjs`, `crew/acp/provider.mjs`, `crew/acp/refusal.mjs`,
   `crew/acp/resolve-binary.mjs`, `crew/acp/seat.mjs`, `crew/acp/wire.mjs`.
-- `show.mjs`, `lanes.mjs`, `steps.mjs`, `finish.mjs`, `record-pr.mjs`, `closeout.mjs`: the other verbs.
+- `show.mjs`, `lanes.mjs`, `leftovers.mjs`, `steps.mjs`, `finish.mjs`, `record-pr.mjs`, `closeout.mjs`: the other verbs.
 - `reclaim.mjs` — token-fenced locks and the per-seat reservation markers the ACP client takes (`reserve`, `advance`, `clear`, `probeEvidence`).
 - `adapters/adapter-*.mjs` — per-agent launch shapes for `claude`, `pi` and `muse`.
 - `crew/adapters/seat-skills.mjs`, `crew/adapters/claude-readonly.mjs`: skill grants and Claude read-only seat settings.

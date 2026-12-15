@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createLeanSource } from './lean-source.mjs'
 import { stateless, supersededReturn } from './lean-journal-order.mjs'
-import { LANE, parseJournalRows, within } from './lane-core.mjs'
+import { LANE, findingLine, lastReviewedPoints, parseJournalRows, reviewLabel, within } from './lane-core.mjs'
 import { parsePidRecord, probeAlive } from './run-pid.mjs'
 import { claimStopFile, recordDeadRun } from './run-died.mjs'
 
@@ -43,7 +43,7 @@ function quietReady(dir, taskDir, alive) {
   } catch { return false }
 }
 
-export function recordPr({ lane, url, root = join(homedir(), '.crew'), append = appendFileSync, now = Date.now, alive = probeAlive } = {}) {
+export function recordPr({ lane, url, root = join(homedir(), '.crew'), append = appendFileSync, now = Date.now, alive = probeAlive, reportReview } = {}) {
   if (typeof lane !== 'string' || !LANE.test(lane)) refuse('lane must be a lean lane slug')
   const pr = parsePrUrl(url)
   const found = createLeanSource({ crewRoot: root }).resolveLane(lane)
@@ -71,6 +71,7 @@ export function recordPr({ lane, url, root = join(homedir(), '.crew'), append = 
       claim = claimStopFile(d, taskDir, at, changed, unreadable)
       if (readFileSync(journal, 'utf8') !== text || !quietReady(found.dir, taskDir, alive)) throw changed()
     }
+    reportReview?.(lastReviewedPoints(rows))
     const row = { event: 'pr', lane, stage: 'operator', actor: 'operator', at: now(), pr }
     append(realpathSync(journal), `${text.endsWith('\n') ? '' : '\n'}${JSON.stringify(row)}\n`)
   } catch (error) {
@@ -90,7 +91,11 @@ export function main(argv = process.argv.slice(2), deps = {}) {
     return 2
   }
   try {
-    const done = recordPr({ lane, url, root: d.root, append: d.append, now: d.now, alive: d.alive })
+    const done = recordPr({ lane, url, root: d.root, append: d.append, now: d.now, alive: d.alive, reportReview: (review) => {
+      d.stdout(`${lane}: ${reviewLabel(review)}\n`)
+      for (const point of review.findings) d.stdout(`${point.role} ${findingLine(point)}\n`)
+      if (review.malformed) d.stderr('crew record-pr: some last review data could not be read\n')
+    } })
     d.stdout(`recorded operator-written pr #${done.pr.number} for ${lane}${done.archived ? ' (archived lane)' : ''}\n`)
     return 0
   } catch (error) {

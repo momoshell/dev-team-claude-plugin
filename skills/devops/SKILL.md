@@ -38,9 +38,11 @@ description: >-
   with the items found, an empty list, or why the review was not measured. Up to
   five non-doc items get separate checks. Only confirmed repros with a production
   writer join open should-fixes and docs for the builder. The PR shows the check
-  results and whether the rerun resolved an admitted repro. Crew adds `## Quality` after `## Open points` when both are present, or on its own
-  when there are no open points. `## Quality` carries distinct items from all
-  review rounds and is omitted if there are none.
+  results and whether the rerun resolved an admitted repro. Build and judge PR
+  bodies also state how many open-findings turns ran (up to three) and whether
+  the cap ended fixing. Crew adds `## Quality` after `## Open points` when both
+  are present, or on its own when there are no open points. `## Quality` carries
+  distinct items from all review rounds and is omitted if there are none.
 - Push the lane branch: `git push -u origin <lane>`.
 - Write the body to a file and open with an absolute path:
   `gh pr create --head <lane> --title <title> --body-file <absolute-path>`.

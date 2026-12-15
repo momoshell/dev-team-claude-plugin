@@ -43,7 +43,7 @@ import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 import { FINISH_REVIEW_ROUNDS, checkRepublish, composeLanePrBody, openPullRequest, proofRetryTimeoutMs, runSuite, validTimeout, withoutIssueTokens } from './checks.mjs'
-import { HEX_OID, LANE, RUN_OPTIONS, buildHow, describeError, finishFindingRole, isObject, lastReviewedPoints, mergeReviewFindings, openPointLine, orderedFindings, outwardPoints, parseJournalRows, sleepSync, techLeadSeedFindings, validOid, within } from './lane-core.mjs'
+import { HEX_OID, LANE, RUN_OPTIONS, buildHow, describeError, finishFindingRole, isObject, lastReviewedPoints, MAX_OPEN_FINDINGS_TURNS, mergeReviewFindings, openPointLine, orderedFindings, outwardPoints, parseJournalRows, sleepSync, techLeadSeedFindings, trackOpenFindings, validOid, validOpenFindings, within } from './lane-core.mjs'
 import { chainGuidance, journalState, overlapDecision, stopDetails } from './lean-source.mjs'
 import { AGENT_ROLES, FINDING_ID, MAX_OUTWARD_CHECKS, TIERS, markdownSection, mergeQuality, validateEnvelope, validOutwardReport, validQualityItem } from './protocols.mjs'
 import { LAUNCH_PENDING, deadRun, parsePidRecord, pidRecord, probeAlive, provenQuiet, writeRunPid } from './run-pid.mjs'
@@ -54,7 +54,7 @@ import { OnboardRefusal, requireLaneProject } from './onboard.mjs'
 import { admitLane, gitCommonDir, MAX_ACTIVE_LANES } from './active-lanes.mjs'
 import { reapLaneSeats } from './seat-reap.mjs'
 import { runEndCommand } from './run-end-command.mjs'
-import { foldOutwardChecks } from './outward-check.mjs'
+import { foldOutwardChecks, withoutOutwardReruns } from './outward-check.mjs'
 
 const HOME = dirname(dirname(fileURLToPath(import.meta.url)))
 const LEAN = join(HOME, 'crew', 'lean.mjs')
@@ -185,6 +185,7 @@ function planFor(d, lane, taskDir, recordedTier, rows) {
 
 const buildEvidence = (row) => row.role === 'builder' || (row.event === 'stage-start' && ['build', 'conflict', 'review', 'suite', 'commit'].includes(row.stage))
 const stageStart = (row, stage) => row.event === 'stage-start' && row.stage === stage
+const skippedFix = (row) => row.event === 'stage-end' && row.stage === 'build' && typeof row.outcome?.skippedOpenFindings === 'string' ? row.outcome.skippedOpenFindings : undefined
 const publicationStart = (row) => row.event === 'run-start' || row.event === 'finish-ready' || (row.event === 'verdict' && row.status === 'stopped')
   || stageStart(row, 'discard') || stageStart(row, 'republish-checkout')
 
@@ -237,6 +238,79 @@ function journalReview(row, pending) {
 }
 
 const hasFindingId = (finding) => typeof finding?.id === 'string' && FINDING_ID.test(finding.id)
+
+function outwardReviewRecord(row, refusalReason) {
+  const { report, id } = row
+  const checked = report?.items != null ? validateEnvelope('reviewer', row.parsed, { outwardReview: true }) : null
+  if (row.role !== 'reviewer' || row.counted !== false || !validOutwardReport(report)
+    || (checked && (id !== row.parsed?.id || row.error || row.turnError || !Array.isArray(row.defects) || row.defects.length
+      || checked.defects.length || !isDeepStrictEqual(report.items, checked.envelope.details.items) || !isDeepStrictEqual(report.dropped, checked.outwardDrops)))) {
+    throw new FinishRefusal(refusalReason, 'the journal has an invalid outward-review report')
+  }
+  return { id, report }
+}
+
+function finishOpenHistory(rows, refusalReason, reviewStart = finishReviewStart(rows, rows.length)) {
+  const logical = new Map(), prior = new Map(), pending = new Set(), closedDocs = new Set()
+  const findingState = { open: new Map(), closedDocs, order: 0 }
+  let turns = 0, boundEnded = false, marked = false, outward, batchPending = false, measured = false, imported = false
+  for (const [index, row] of rows.entries()) {
+    if (index >= reviewStart && (index === reviewStart || row.event === 'finish-ready' || row.event === 'verdict' && row.status === 'stopped')) imported = true
+    if (outward && stageStart(row, 'base-paths')) outward.report = withoutOutwardReruns(outward.report)
+    if (stageStart(row, 'build')) marked = false
+    const ordinal = stageStart(row, 'build') ? row.openFindingsTurn : undefined
+    const completed = row.event === 'stage-end' && row.stage === 'build' && (row.outcome?.openFindingsFix === true || skippedFix(row))
+    const legacy = completed || row.event === 'seat-turn' && row.stage === 'build' && row.openFindingsFix === true
+    if (!marked && (legacy || Number.isSafeInteger(ordinal) && ordinal > 0 && ordinal <= MAX_OPEN_FINDINGS_TURNS)) {
+      turns = legacy ? Math.min(MAX_OPEN_FINDINGS_TURNS, turns + 1) : Math.max(turns, ordinal)
+      marked = true
+    }
+    if (completed) {
+      batchPending = false
+      pending.clear()
+    }
+    if (row.event === 'commit') {
+      if (validOpenFindings(row.openFixes)) {
+        measured = true
+        turns = Math.max(turns, row.openFixes.turns)
+        boundEnded ||= row.openFixes.boundEnded
+      }
+      // An uncapped commit proves there was no initial batch left to send.
+      if (!boundEnded) batchPending = false
+    }
+    if (row.event === 'envelope' && row.outwardReview === true) {
+      outward = outwardReviewRecord(row, refusalReason)
+      batchPending = true
+      closedDocs.clear()
+    } else if (outward && row.event === 'stage-end' && ['outward-check', 'outward-rerun'].includes(row.stage) && Object.hasOwn(row.outcome ?? {}, 'checks')) {
+      const report = foldOutwardChecks(outward.report, outward.id, row.outcome, row.stage === 'outward-rerun')
+      if (!report) throw new FinishRefusal(refusalReason, 'the journal has invalid outward-check results')
+      outward.report = report
+    }
+    const verdict = journalReview(row, logical)
+    if (verdict) {
+      const { role, findings, review } = verdict
+      const details = { findings: findings.filter(hasFindingId), closed: reviewClosures(review).filter(hasFindingId) }
+      let feedback = prior.get(role) ?? []
+      // The first finish reviewer gets both seats' blocking findings; the second seat gets neither.
+      if (imported && role === 'reviewer') {
+        feedback = [...prior.values()].flat()
+        prior.clear()
+        imported = false
+      }
+      prior.set(role, row.verdict === 'changes-needed' ? details.findings.filter(({ severity }) => severity === 'must-fix') : [])
+      trackOpenFindings(pending, findingState.open, role, feedback, details, outward !== undefined || turns > 0)
+      mergeReviewFindings(findingState, role, details, { outward: outward?.report })
+    } else if (row.event === 'review-reused' && row.role === 'tech-lead' && row.verdict === 'pass' && Array.isArray(row.findings)) {
+      mergeReviewFindings(findingState, 'tech-lead', { findings: row.findings.filter(hasFindingId) }, { seed: true })
+    }
+  }
+  return {
+    ...(turns || measured ? { openFixes: { turns, boundEnded } } : {}),
+    ...(pending.size ? { pendingOpenFindings: [...pending] } : {}),
+    ...(outward ? { outwardSeed: { ...outward, report: withoutOutwardReruns(outward.report), closedDocs: [...closedDocs], batchPending } } : {}),
+  }
+}
 
 function finishShouldFixes(rows, role, { findings, findingsRole }) {
   const state = { open: new Map(), order: 0 }, pending = new Map()
@@ -305,6 +379,7 @@ function finishFor(d, taskDir, rows, stopped, before, plan, judge, reviewStart, 
     planPath, subject, filesInScope: plan.files_in_scope ?? null, testsRequired: planPath !== null && (!Array.isArray(plan.tests) || plan.tests.length > 0), ...(plan.planSummary ? { planSummary: plan.planSummary } : {}),
     stop: { reason: stopped.reason, observation: stopped.observation ?? null },
     ...blocking,
+    ...(stopped.reason === 'published-rebase' ? {} : finishOpenHistory(prefix, 'finish-unreadable', reviewStart)),
     ...(reviewerShouldFixes.length ? { reviewerShouldFixes } : {}),
     ...(techLeadShouldFixes.length ? { techLeadShouldFixes } : {}),
     ...(techLeadPass ? { techLeadPassTree: techLeadPass.tree } : {}),
@@ -975,23 +1050,17 @@ function returnedNote(row) {
   if (turn && text?.trim()) return { text, file: `task/builder-${turn}.json` }
 }
 
-function publicationNotes(rows, { rebased, skipped }) {
-  let notes = [], priorNote, appendedOpenFindings = false
+function publicationNotes(rows, { rebased }) {
+  const skipped = new Set(rows.map(skippedFix).filter(Boolean))
+  let notes = []
   for (const row of rows) {
-    if (row.id === skipped || row.event !== 'envelope' || row.role !== 'builder' || !validBuilderReturn(row)) continue
+    if (skipped.has(row.id) || row.event !== 'envelope' || row.role !== 'builder' || !validBuilderReturn(row)) continue
     const note = returnedNote(row)
-    if (rebased) {
-      if (note) notes.push(note)
-    } else if (openFindingsBuilder(row)) {
-      if (row.parsed.status === 'done') {
-        notes = [priorNote, note].filter(Boolean)
-        appendedOpenFindings = true
-      }
+    if (rebased || openFindingsBuilder(row)) {
+      if (note && (rebased || row.parsed.status === 'done')) notes.push(note)
     } else {
       // A conflict return can replace notes without replacing the checked build.
-      priorNote = note
-      if (note || appendedOpenFindings) notes = note ? [note] : []
-      appendedOpenFindings = false
+      notes = note ? [note] : []
     }
   }
   return notes
@@ -1039,8 +1108,7 @@ function publishedBuild(rows, last, prRow, tier) {
   }
   const builderBefore = (history, match = builder) => {
     // A measured no-op left the preceding build in force. Skip only its completed stage.
-    const skippedAt = history.findLastIndex((row) => row.event === 'stage-end' && row.stage === 'build' && typeof row.outcome?.skippedOpenFindings === 'string')
-    if (skippedAt >= 0) {
+    for (let skippedAt; (skippedAt = history.findLastIndex(skippedFix)) >= 0;) {
       const id = history[skippedAt].outcome.skippedOpenFindings
       const skippedStart = history.slice(0, skippedAt).findLastIndex((row) => row.event === 'stage-start' && row.stage === 'build')
       const attempt = history.slice(skippedStart + 1, skippedAt).findLast((row) => row.event === 'envelope' && row.stage === 'build' && row.role === 'builder')
@@ -1068,12 +1136,13 @@ function publishedBuild(rows, last, prRow, tier) {
   const roles = tier === 'judge' && !ready ? ['reviewer', 'tech-lead'] : ['reviewer']
   const reviewed = explicit ? last.reviewed === true : !carried && roles.every((role) => afterBuild.findLast((row) =>
     (row.event === 'review-reused' || row.event === 'verdict' && row.status === 'reviewed') && (row.role ?? 'reviewer') === role)?.verdict === 'pass')
-  const proseBuild = originalBuild ?? build
-  let builderSummary = proseBuild.parsed.details.summary
-  if (openFindingsBuilder(proseBuild)) {
-    const prior = precedingBuild(rows, proseBuild)
-    builderSummary = buildHow(proseBuild.parsed, prior && buildHow(prior.parsed)) || builderSummary
+  const prose = [originalBuild ?? build]
+  for (let prior = prose[0]; openFindingsBuilder(prior);) {
+    prior = precedingBuild(rows, prior)
+    if (!prior) break
+    prose.unshift(prior)
   }
+  const builderSummary = prose.reduce((prior, row) => buildHow(row.parsed, prior), '')
   return { expectedHead: head, onto, reviewed, buildId: build.id, tests: build.parsed.details.tests ?? [], builderSummary }
 }
 
@@ -1098,7 +1167,7 @@ function publishedBodySeed(rows, last, publication, recordedTier, readingArchive
   const original = history.findLastIndex((row) => samePr(row) && row.rebased !== true)
   const open = new Map(), consider = new Map(), notes = [], reviewQuality = new Map(), closedDocs = new Set()
   const findingState = { open, consider, closedDocs, order: 0 }
-  let outward, outwardId, head
+  let outward, outwardId, head, openFixes
   const remember = (role, findings, closed) => mergeReviewFindings(findingState, role, {
     findings: findings.filter(hasFindingId), closed,
   }, { outward })
@@ -1127,6 +1196,14 @@ function publishedBodySeed(rows, last, publication, recordedTier, readingArchive
       const basePaths = before.findIndex((row, index) => index >= start && stageStart(row, 'base-paths'))
       start = resumedAt ?? (basePaths >= 0 ? basePaths : start)
       const prefix = before.slice(0, start)
+      if (before.slice(start, readyAt).some((row) => row.event === 'commit' && validOpenFindings(row.openFixes))) {
+        const { outwardSeed } = finishOpenHistory(prefix, 'finish-rebase-evidence')
+        if (outwardSeed) {
+          outward = outwardSeed.report
+          outwardId = outwardSeed.id
+          for (const id of outwardSeed.closedDocs) closedDocs.add(id)
+        }
+      }
       const judge = recordedTier === 'judge' || prefix.some((row) => row.event === 'tier-raised' && row.to === 'judge')
       const initial = finishFindings(rows, start, judge, finishReviewStart(rows, start))
       for (const [role, findings] of Map.groupBy(initial.findings, (finding) => finishFindingRole(finding, initial.findingsRole))) {
@@ -1164,6 +1241,7 @@ function publishedBodySeed(rows, last, publication, recordedTier, readingArchive
     const logical = new Map()
     for (let i = start; i <= through; i++) {
       const row = history[i]
+      if (row.event === 'commit' && validOpenFindings(row.openFixes)) openFixes = row.openFixes
       const verdict = journalReview(row, logical)
       if (verdict) {
         const { role, findings, review } = verdict
@@ -1181,15 +1259,9 @@ function publishedBodySeed(rows, last, publication, recordedTier, readingArchive
       } else if (i < readyAt && row.event === 'review-reused' && row.role === 'tech-lead' && row.verdict === 'pass') {
         if (Array.isArray(row.findings)) remember('tech-lead', row.findings, [])
       } else if (row.event === 'envelope' && row.outwardReview === true) {
-        const report = row.report
-        const checked = report?.items != null ? validateEnvelope('reviewer', row.parsed, { outwardReview: true }) : null
-        if (row.role !== 'reviewer' || row.counted !== false || !validOutwardReport(report)
-          || (checked && (row.id !== row.parsed?.id || row.error || row.turnError || !Array.isArray(row.defects) || row.defects.length
-            || checked.defects.length || !isDeepStrictEqual(report.items, checked.envelope.details.items) || !isDeepStrictEqual(report.dropped, checked.outwardDrops)))) {
-          throw new FinishRefusal('finish-rebase-evidence', 'the journal has an invalid outward-review report')
-        }
+        const { id, report } = outwardReviewRecord(row, 'finish-rebase-evidence')
         outward = report
-        outwardId = row.id
+        outwardId = id
         closedDocs.clear()
       } else if (row.event === 'stage-end' && ['outward-check', 'outward-rerun'].includes(row.stage) && Object.hasOwn(row.outcome ?? {}, 'checks')) {
         const report = foldOutwardChecks(outward, outwardId, row.outcome, row.stage === 'outward-rerun')
@@ -1207,15 +1279,15 @@ function publishedBodySeed(rows, last, publication, recordedTier, readingArchive
     if (typeof readyNotes?.text === 'string' && readyNotes.text.trim()) notes.push(readyNotes)
     else {
       const rebased = pr.rebased === true
-      const skipped = history.slice(start, through + 1).findLast((row) => row.event === 'stage-end' && row.stage === 'build' && typeof row.outcome?.skippedOpenFindings === 'string')?.outcome.skippedOpenFindings
-      notes.push(...publicationNotes(history.slice(start, rebased ? through + 1 : Math.min(at, through + 1)), { rebased, skipped }))
+      notes.push(...publicationNotes(history.slice(start, rebased ? through + 1 : Math.min(at, through + 1)), { rebased }))
     }
   }
   const quality = {}
   for (const { role, item } of reviewQuality.values()) (quality[role] ??= []).push(item)
-  const bodySeed = open.size || consider.size || notes.length || reviewQuality.size || outward ? {
+  const bodySeed = open.size || consider.size || notes.length || reviewQuality.size || outward || openFixes ? {
     findings: [...orderedFindings(open), ...orderedFindings(consider)].map(({ role, finding }) => ({ role, finding })),
     notes, ...(reviewQuality.size ? { quality } : {}),
+    ...(openFixes ? { openFixes } : {}),
     ...(outward ? { outward, closedDocs: [...closedDocs] } : {}),
   } : undefined
   return { bodySeed, head }
@@ -1234,9 +1306,10 @@ export function publishedOpenPoints(rows, recordedTier) {
   if (findings.some(({ finding }) => typeof finding.location !== 'string' || typeof finding.summary !== 'string')) {
     throw new FinishRefusal('finish-rebase-evidence', 'the journal has an invalid open finding')
   }
-  const report = bodySeed?.outward
+  const { outward: report, openFixes } = bodySeed ?? {}
   return {
     head, findings,
+    ...(openFixes ? { openFixes } : {}),
     outward: outwardPoints(report, new Set(bodySeed?.closedDocs)).filter(({ resolved }) => !resolved),
     outwardReport: report && { reason: report.reason, dropped: report.dropped },
   }

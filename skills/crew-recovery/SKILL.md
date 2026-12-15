@@ -349,8 +349,11 @@ When that run is ready, decide once:
 - `crew finish <lane> --return <file|->` runs one more finish pass with guidance
   from a file or stdin (`-`). Reviews count against the three review rounds,
   except needed suite-repair and post-suite moved-head recheck reviews; those
-  are uncounted and run even when the cap is spent. The reviewer reuses its latest
-  pass on an identical tree in the same finish run instead of reviewing again.
+  are uncounted and run even when the cap is spent. Open-findings fix reviews
+  are also uncounted. A return can resend an interrupted batch or act on new
+  should-fixes within the lane's three-turn open-findings cap. The reviewer
+  reuses its latest pass on an identical tree in the same finish run instead of
+  reviewing again.
   A first-round pre-check base move requires a full, counted review, so a spent
   cap stops it.
 - `crew finish <lane> --abandon` ends the lane unpublished. It also decides a
@@ -437,6 +440,8 @@ are not checked.
   `n` from 2 and keeping the earlier archive. Plain closeout prints open
   should-fixes, unresolved outward items with any recorded check states, any
   unmeasured outward review or dropped items, and a count of open considers.
+  If recorded, it also prints the open-findings turn count and whether the cap
+  ended fixing.
   For a hand-finished lane it prints only verdicts and findings recorded after
   the build that preceded the last review before publication. It does not show
   reused passes or their findings, and warns that the reported findings may

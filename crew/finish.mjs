@@ -45,7 +45,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { FINISH_REVIEW_ROUNDS, checkRepublish, composeLanePrBody, openPullRequest, proofRetryTimeoutMs, runSuite, validTimeout, withoutIssueTokens } from './checks.mjs'
 import { HEX_OID, LANE, RUN_OPTIONS, buildHow, describeError, finishFindingRole, isObject, mergeReviewFindings, openPointLine, parseJournalRows, sleepSync, techLeadSeedFindings, validOid, within } from './lane-core.mjs'
 import { chainGuidance, journalState, overlapDecision, stopDetails } from './lean-source.mjs'
-import { AGENT_ROLES, TIERS, markdownSection, mergeQuality, validateEnvelope, validOutwardReport, validQualityItem } from './protocols.mjs'
+import { AGENT_ROLES, FINDING_ID, TIERS, markdownSection, mergeQuality, validateEnvelope, validOutwardReport, validQualityItem } from './protocols.mjs'
 import { LAUNCH_PENDING, deadRun, parsePidRecord, pidRecord, probeAlive, provenQuiet, writeRunPid } from './run-pid.mjs'
 import { claimPidFile, claimStopFile, recordDeadRun } from './run-died.mjs'
 import { checkpointGitEnv } from './checkpoint.mjs'
@@ -236,12 +236,14 @@ function journalReview(row, pending) {
   }
 }
 
+const hasFindingId = (finding) => typeof finding?.id === 'string' && FINDING_ID.test(finding.id)
+
 function finishShouldFixes(rows, role, { findings, findingsRole }) {
   const state = { open: new Map(), order: 0 }, pending = new Map()
   for (const row of rows) {
     const verdict = journalReview(row, pending)
     if (verdict?.role === role) mergeReviewFindings(state, role, {
-      findings: verdict.findings.filter((finding) => typeof finding?.id === 'string'), closed: reviewClosures(verdict.review),
+      findings: verdict.findings.filter(hasFindingId), closed: reviewClosures(verdict.review),
     })
   }
   const seeded = new Set(findings.filter((finding) => finding?.severity === 'should-fix' && finishFindingRole(finding, findingsRole) === role).map(({ id }) => id))
@@ -270,7 +272,7 @@ function finishTechLeadPass(rows) {
       const tree = reused ? row.tree : secondReviewTree
       if (reused && passTree !== tree) { state.open.clear(); state.consider.clear() }
       if (!reused || Array.isArray(row.findings)) mergeReviewFindings(state, 'tech-lead', {
-        findings: Array.isArray(row.findings) ? row.findings.filter((finding) => typeof finding?.id === 'string') : [],
+        findings: Array.isArray(row.findings) ? row.findings.filter(hasFindingId) : [],
         closed: reused ? [] : reviewClosures(acceptedReview(details, row)),
       })
       passTree = row.verdict === 'pass' && validOid(tree) ? tree : undefined
@@ -1081,7 +1083,7 @@ function publishedBodySeed(rows, last, publication, recordedTier, closeout = fal
   const findingState = { open, consider, closedDocs, order: 0 }
   let outward
   const remember = (role, findings, closed) => mergeReviewFindings(findingState, role, {
-    findings: closeout ? findings.filter((finding) => typeof finding?.id === 'string') : findings, closed,
+    findings: findings.filter(hasFindingId), closed,
   }, { outward })
   let previousEnd = -1
   for (let at = Math.max(0, original); at < history.length; at++) {

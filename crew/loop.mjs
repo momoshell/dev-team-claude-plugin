@@ -743,7 +743,7 @@ export async function runLoop(spec, deps = {}) {
   const displayFindings = (findings) => [...findings.values()].filter(({ role }) => role === 'reviewer' || tier === 'judge' || isFinish || Boolean(bodySeed))
     .sort((a, b) => a.order - b.order)
   const openReviewFindings = (owner) => displayFindings(openFindings).filter(({ role }) => owner === undefined || role === owner).map(({ finding }) => finding)
-  const conflictReviewFindings = () => openReviewFindings(republish && tier === 'build' ? 'reviewer' : undefined)
+  const conflictReviewFindings = () => openReviewFindings(republish && tier !== 'judge' ? 'reviewer' : undefined)
   // Before review, a previous must-fix is still open until the reviewing seat closes it.
   const pendingReviewFeedback = () => withGuidance([
     ...[...priorFindings, ...secondFindings].filter((finding) => finding.severity === 'must-fix'),

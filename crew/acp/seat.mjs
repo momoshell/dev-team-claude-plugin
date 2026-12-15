@@ -24,6 +24,7 @@ import { createReadGate } from '../pi/extensions/readgate.ts'
 import { createScoutNudge } from '../pi/extensions/subagent.ts'
 
 const ROLE = 'seat'
+const EDIT_PERMISSION_STALL_MS = 120_000
 const WRITES = Object.freeze(['none', 'task-dir', 'repo'])
 const DEFAULT_TOOLS = Object.freeze({
   repo: 'Read,Edit,Write,Glob,Grep,Bash',
@@ -399,6 +400,7 @@ async function runSeat({ definition, cwd, taskDir, prompt, sessionFile, turnId, 
   }
 
   let seatPid = null
+  let permissionTool = null
   // The effective definition's writes are the only authority; anything the rules do not name is refused.
   function seatPermission(toolCall) {
     if (readgate && (toolCall?.kind === 'execute' || toolCall?.kind === 'read')) {
@@ -443,6 +445,8 @@ async function runSeat({ definition, cwd, taskDir, prompt, sessionFile, turnId, 
         toolCall = { ...museHooks.toolCalls.get(toolCall.toolCallId), ...Object.fromEntries(Object.entries(toolCall).filter(([, value]) => value !== undefined)) }
       }
     } catch { /* leave the request unchanged */ }
+    // The client's synchronous reply callback uses the same resolved kind as the decision.
+    permissionTool = toolCall?.kind
     try { optionId = decide({ toolCall, options }) } catch { /* an undecidable request is cancelled */ }
     recordPermission({ sessionId, toolCall, options, optionId })
     return optionId
@@ -456,7 +460,7 @@ async function runSeat({ definition, cwd, taskDir, prompt, sessionFile, turnId, 
   let client = null
   let started = false
   let closed = null
-  let budget
+  let budget, permissionWatch = null
   const credit = (value) => {
     budget?.stop()
     const fields = budget?.fields() ?? {}
@@ -510,14 +514,19 @@ async function runSeat({ definition, cwd, taskDir, prompt, sessionFile, turnId, 
       launch = museAdapter.acpLaunch({ ...spec, bin: muse, model, writes, piBinary })
     }
     const sinkKinds = [...ACP_UPDATE_KINDS, 'unknown']
+    const clientDeps = {
+      seatCommandRoot: runtime,
+      ...(laneTaskDir ? { log: (row) => append(journalPathOf(laneTaskDir), `${JSON.stringify(row)}\n`) } : {}),
+      ...deps.clientDeps,
+    }
     client = (deps.clientFactory ?? acpClient)({
       launch, dir: join(runtime, 'acp'), cwd: workdir, role, onPermission,
-      sinks: Object.fromEntries(sinkKinds.map((kind) => [kind, recordUpdate])),
-      deps: {
-        seatCommandRoot: runtime,
-        ...(laneTaskDir ? { log: (row) => append(journalPathOf(laneTaskDir), `${JSON.stringify(row)}\n`) } : {}),
-        ...deps.clientDeps,
+      onActivity({ at, permission }) {
+        permissionWatch = promptActive && permission?.kind === 'allow_once' && permissionTool === 'edit'
+          ? { at, remaining: budget.remaining() } : null
       },
+      sinks: Object.fromEntries(sinkKinds.map((kind) => [kind, recordUpdate])),
+      deps: clientDeps,
     })
     seatPid = client.start()?.pid ?? null
     started = true
@@ -550,6 +559,7 @@ async function runSeat({ definition, cwd, taskDir, prompt, sessionFile, turnId, 
     usagePartial = null
     let promptId = client.beginPrompt([{ type: 'text', text: prompt + guidance + extraGuidance }])
     const finishTurn = async (turn) => {
+      permissionWatch = null
       if (blockedReturns) {
         for (const [path, hash] of returnHashes()) if (hash !== null && blockedReturns.get(path) === hash) try { rmSync(path, { force: true }) } catch { /* the block was still delivered */ }
         blockedReturns = null
@@ -586,6 +596,7 @@ async function runSeat({ definition, cwd, taskDir, prompt, sessionFile, turnId, 
     return await pollTurn({ client, budget, finishTurn })
 
     async function pollTurn({ client, budget, finishTurn }) {
+      let stall = null
       while (budget.remaining() > 0) {
         // Nothing can repair a lost runtime, and the stream it held would stay silent until the deadline.
         try { (deps.statSync ?? statSync)(runtime) } catch (error) {
@@ -598,7 +609,8 @@ async function runSeat({ definition, cwd, taskDir, prompt, sessionFile, turnId, 
           if (finished) return credit(finished)
           continue
         }
-        if (budget.remaining() <= 0) break
+        const remaining = budget.remaining()
+        if (remaining <= 0) break
         // A seat that died with no answer would otherwise hold the turn until its deadline.
         if (client.hasExitMarker?.()) {
           // The answer may have settled between the empty poll and the marker.
@@ -610,11 +622,17 @@ async function runSeat({ definition, cwd, taskDir, prompt, sessionFile, turnId, 
           }
           throw Object.assign(new Error(`${role} exited before answering (acp-seat-closed)`), { reason: 'acp-seat-closed' })
         }
+        if (permissionWatch && permissionWatch.remaining - remaining >= EDIT_PERMISSION_STALL_MS) {
+          stall = { role, tool: 'edit', permission_at: permissionWatch.at, silence_s: (permissionWatch.remaining - remaining) / 1000 }
+          try { clientDeps.log?.({ at: (deps.recordNow ?? Date.now)(), acp_permission_stall: stall }) } catch { /* diagnostics never change the cut */ }
+          break
+        }
         await wait(budget.next())
       }
-      // The cancel is a courtesy: its answer is never awaited, and a failed write cannot replace the deadline.
+      // The cancel is a courtesy: its answer is never awaited, and a failed write cannot replace the cut.
       // A turn that settled too late is no longer pending, so the session-wide cancel stands in for the prompt's.
-      try { client.cancelPrompt(promptId) || client.cancel() } catch { /* the deadline stands */ }
+      try { client.cancelPrompt(promptId) || client.cancel() } catch { /* the cut stands */ }
+      if (stall) throw Object.assign(new Error(`${role} produced no non-usage update for ${stall.silence_s}s after an edit permission grant (acp-permission-stall)`), { reason: 'acp-permission-stall' })
       throw Object.assign(new Error(`${role} produced no answer within ${waitS}s (acp-seat-deadline)`), { reason: 'acp-seat-deadline' })
     }
   } catch (error) {

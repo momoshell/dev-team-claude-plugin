@@ -42,12 +42,19 @@ limit or 2400 seconds. Start validates the files and freezes effective run field
 for every tier, including fallback wait limits, for the lane and its finish passes.
 Later override or plugin-default edits affect only new lanes.
 
-After an `acp-seat-deadline` cut, the one rerun gets the original prompt plus a note:
-the previous attempt was cut after its effective limit without a return, partial
+An `acp-seat-deadline` cut uses the full wait limit. An `acp-permission-stall` cut
+can happen earlier: 120 seconds on the sleep-credited clock after a granted `edit`
+with no non-usage update. Usage alone does not count as progress. There is no early
+cut for `execute`, and crew does not salvage a stalled Write.
+
+For ordinary seat turns without a valid return, either cut gets one rerun with
+the original prompt and a note explaining the cut and the wait limit. Partial
 changes remain in the worktree, a long-running command may have been killed, and
-the seat must return before the limit. Other turn errors keep the prompt unchanged;
-a second cut stops `seat-unmeasured`. A pi builder turn that can continue gets one
-warning at 85% of the limit to return its partial work instead.
+the seat must return before the limit. Other turn errors keep the prompt unchanged.
+A second cut stops `seat-unmeasured`, or `lead-refused` for a lead turn. Outward
+reviews and checks classify either cut as `turn-timeout` without rerunning the
+seat. A pi builder turn that can continue gets one warning at 85% of the limit
+to return its partial work instead.
 See [ADR-060](../../docs/adr/adr-060-local-roster-overrides.md).
 
 ## Checking seat availability

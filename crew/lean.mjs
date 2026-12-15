@@ -274,9 +274,13 @@ export async function runLean(spec, deps = {}) {
     let prompt = request.rerun && previous ? previous.prompt : request.repair ? repairPromptFor({ request, spec }) : promptFor({ request, spec, source, charters, body: definition.body, section: sectionText })
     // Claude seats get no warning near the deadline, so state it up front; a rerun's prompt already carries it.
     if (definition.agent === 'claude' && !(request.rerun && previous)) prompt += `\n## Wait limit\nThis turn has a ${definition.wait_s ?? DEFAULT_WAIT_S}-second wait limit. Write your return before it; a turn with no return by then is cancelled.\n`
-    if (request.rerun?.reason === 'acp-seat-deadline') {
+    const restartReason = request.rerun?.reason
+    if (restartReason === 'acp-seat-deadline' || restartReason === 'acp-permission-stall') {
       const waitS = previous?.wait_s ?? definition.wait_s ?? DEFAULT_WAIT_S
-      prompt += `\n## Wait limit restart\nThe previous attempt was cut after ${waitS} seconds without a return. Its partial changes remain in the worktree. A long-running command may have been killed. You must return before the ${waitS}-second wait limit.\n`
+      const cut = restartReason === 'acp-permission-stall'
+        ? 'The previous attempt stalled after an edit permission grant and was cut without a return.'
+        : `The previous attempt was cut after ${waitS} seconds without a return.`
+      prompt += `\n## Wait limit restart\n${cut} Its partial changes remain in the worktree. A long-running command may have been killed. You must return before the ${waitS}-second wait limit.\n`
     }
     if (request.rerun) prompts.delete(baseStem)
     else if (!outwardCheck) prompts.set(baseStem, { prompt, wait_s: definition.wait_s ?? DEFAULT_WAIT_S })

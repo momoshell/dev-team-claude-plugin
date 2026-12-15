@@ -34,8 +34,10 @@ description: >-
   and `## Open points` for unresolved should-fix findings when present.
   Follow `prose-plain` for PR prose.
 - Crew lanes generate their own body. Build and judge lanes add `## Outward review`
-  with the items found, an empty list, or why the review was not measured. Crew
-  adds `## Quality` after `## Open points` when both are present, or on its own
+  with the items found, an empty list, or why the review was not measured. Up to
+  five non-doc items get separate checks. Only confirmed repros with a production
+  writer join open should-fixes and docs for the builder. The PR shows the check
+  results and whether the rerun resolved an admitted repro. Crew adds `## Quality` after `## Open points` when both are present, or on its own
   when there are no open points. `## Quality` carries distinct items from all
   review rounds and is omitted if there are none.
 - Push the lane branch: `git push -u origin <lane>`.

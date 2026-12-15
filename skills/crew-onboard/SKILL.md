@@ -192,7 +192,8 @@ reports it as invalid, calibrate one.
    time for a cold compile even when it runs in the background. This budget
    is not set per runner entry. During calibration it applies to each build,
    entry setup and probe run separately. Git and `worktreeSetup` have separate
-   budgets.
+   budgets during calibration. For the outward check, `proofTimeoutMs` applies
+   to each Git command, runner build, runner setup and test run.
    Optionally set `worktreeSetup` to a non-blank command, split on whitespace
    without a shell like proof `setup`. `crew start` runs it once in the new
    worktree before launch, with a 10-minute timeout. Failure or timeout is
@@ -201,7 +202,10 @@ reports it as invalid, calibrate one.
    runs it before an old-source entry builds or runs. Once named paths are
    known, proof skips setup in a tree with no runnable rows. A setup failure
    that blocks a runnable row stops proof unmeasured as `setup-failed`, with
-   the command's reason in `setupReason`.
+   the command's reason in `setupReason`. The outward check runs `worktreeSetup`
+   once with the same 10-minute timeout in its disposable checkout of the
+   staged tree; a setup failure with proven cleanup marks items
+   `unverified: setup-failed` without stopping the lane.
    Optionally set `builderChecks` to a list of non-empty, one-line commands,
    such as a lint or one package's tests. The builder runs them before returning
    and reports each result in `notes`; the loop does not run them or read results.

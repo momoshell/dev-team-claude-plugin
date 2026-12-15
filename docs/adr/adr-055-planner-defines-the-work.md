@@ -663,20 +663,37 @@ report, both list the valid items and say how many were dropped and why. A
 nonempty list with no valid items is refused as `report-refused`. Failure to
 measure the report does not block the lane.
 
-Give the builder one turn for all open `should-fix` findings and outward `docs`
-items together. The fix gets ordinary verification, including named proof,
-review of changes and the suite in `lane` mode. Neither that builder turn nor
+As amended in #2829, check up to five non-doc items per lane, in report order.
+Each gets a fresh, uncounted reviewer session with the item and a disposable
+checkout of the checked tree. Charge the allowance when the session header is
+created, even if the turn fails. Code requires one new test file and a measured
+named failure with the project's proof runner. Retain the repro bytes and hash
+under task, never in the commit. An unverified check does not block the lane.
+
+Direct file writes are limited to scratch and permitted task paths. Shell and
+test processes are not filesystem-sandboxed. Prepare the scratch worktree once
+with the project's setup. Unproven seat or runner cleanup retires it without
+removal or reuse. Compare lane HEAD, index and Git worktree fingerprint around
+checks and reruns; stop without restoring the lane on a change or unknown.
+Comparison does not measure ignored lane files, shared Git refs, restored edits
+or paths outside the lane.
+
+Give the builder one turn for all open `should-fix` findings, outward `docs`
+and confirmed repros with a named production writer. Give the builder the
+artifact path and run command. The fix gets ordinary verification, including
+named proof, review of changes and the suite in `lane` mode. Neither that builder turn nor
 its fix review spends an ordinary round. Use ordinary provider retry and
 envelope repair. A measured unchanged worktree and a gapless `insufficient`
 return leave the previous build in force. If a gapless `insufficient` changed the
 worktree and qualifies for a builder continuation, resend the batch in that
-request. Route other blockers without resending it. Only the owning reviewer
-can close an item with evidence.
-`## Open points` shows unresolved items and each seat's latest `consider`
-findings; other outward items stay only in the report. Do not grant a second
-open-findings turn.
+request. Route other blockers without resending it. The owning reviewer closes
+review findings and docs with evidence. Code reruns admitted repros from the
+saved bytes after the ordinary fix checks and resolves only measured passes.
+Publish with any remaining repros open in `## Outward review`. `## Open points`
+shows unresolved review findings, docs and each seat's latest `consider`
+findings. Do not run a second scan, check stage or open-findings turn.
 
 No setting enables this. It applies to planning resumes and before
-`finish-ready`, without changing the finish reviewer or shared cap. It does
-not apply to mechanical lanes and does not repeat on publishing rechecks,
+`finish-ready`, without changing the finish reviewer or replenishing the check
+allowance. It does not apply to mechanical lanes and does not repeat on publishing rechecks,
 CI repairs or `crew finish --rebase`.

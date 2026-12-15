@@ -12,6 +12,7 @@ import { admitLane } from './active-lanes.mjs'
 import { holdIdleSleep } from './host-sleep.mjs'
 import { main as leanMain, runLean } from './lean.mjs'
 import { runAcpSeat } from './acp/seat.mjs'
+import { runSuite } from './checks.mjs'
 import { readOnlyCommand } from './acp-permission.mjs'
 import { parseAgent, TIERS, validateEnvelope } from './protocols.mjs'
 import { resolveAgents, snapshotRoster } from './agents.mjs'
@@ -1058,6 +1059,163 @@ function leanFixture({ tier = 'build', answers = {}, acp, deps = {}, loopDeps = 
   const sessionOf = (role, n) => join(spec.taskDir, 'lean', role, `lane.${role}.${n}.jsonl`)
   return { spec, requests, logs, go: () => runLean(spec, options), sessionOf, options }
 }
+test('outward check grants repo writes only in the disposable checked tree', async () => {
+  for (const mode of ['proven', 'refuted', 'unproven', 'lane-edit', 'lane-edit-unproven']) {
+    const journal = [], checkers = [], runs = [], commits = [], batches = [], items = ['first', 'second'].map((id) => ({
+      id, kind: 'reader', location: 'src/a.mjs:1', other: 'src/a.mjs:2', summary: `outward item ${id}`, fix: 'read fixed data',
+    }))
+    let head, committed = false, prBody
+    const f = leanFixture({ loopDeps: {
+      journal: async (row) => journal.push(row),
+      rebaseBranch: async () => ({ ...GREEN, head: committed ? 'a'.repeat(40) : head, onto: head }),
+      commitChanges: async ({ files }) => { commits.push(files); committed = true; return { ...GREEN, head: 'a'.repeat(40) } },
+      openPullRequest: async ({ body }) => { prBody = body; return { ...GREEN, pr: { number: 7, url: 'https://example.test/7' } } },
+    } })
+    const { cwd, taskDir } = f.spec
+    const source = join(cwd, 'src/a.mjs')
+    const scripted = f.options.loopDeps.run
+    f.options.loopDeps.run = async (input) => {
+      if (input.cwd === cwd && !(input.args.includes('write-tree') || input.args.includes('commit-tree') || input.args.includes('worktree'))) return scripted(input)
+      if (input.command === process.execPath) {
+        runs.push(input)
+        return runSuite(input)
+      }
+      const { status, stdout, stderr, signal } = spawnSync(input.command, input.args, { cwd: input.cwd, encoding: 'utf8' })
+      return { ...GREEN, status: status === 0 ? 'green' : 'red', reason: status === 0 ? null : 'nonzero-exit', code: status, stdout, stderr, signal, cleanup: 'proven' }
+    }
+    const answered = f.options.runAcpSeat
+    f.options.runAcpSeat = async (input) => {
+      const { prompt, definition } = input
+      const id = /^Envelope id: (.+)$/m.exec(prompt)[1], path = /^Return path: (.+)$/m.exec(prompt)[1]
+      if (prompt.startsWith('# Disprove\n')) {
+        const n = checkers.length + 1, file = `repro-${n}.test.mjs`, target = join(input.cwd, file)
+        const title = `reads the checked value ${n}`
+        const refuted = mode === 'refuted' && n === 1
+        const observed = { input }
+        checkers.push(observed)
+        return runAcpSeat({ ...input, binaries: { pi: process.execPath, muse: process.execPath, claude: process.execPath, claudeAcp: process.execPath }, deps: { ...input.deps,
+          clientFactory: ({ onPermission }) => ({
+            start() {}, initialize() {}, newSession() {}, setMode() {}, beginPrompt: () => 1,
+            pollPrompt: () => {
+              const permit = (name) => onPermission({ toolCall: { kind: 'write', rawInput: { path: name } }, options: [{ kind: 'allow_once', optionId: 'yes' }, { kind: 'reject_once', optionId: 'no' }] })
+              observed.permissions = [permit(target), permit(source), permit(path), permit(join(taskDir, 'lean', 'spoof'))]
+              observed.value = readFileSync(join(input.cwd, 'src/a.mjs'), 'utf8')
+              observed.previousAbsent = !existsSync(join(input.cwd, 'repro-1.test.mjs'))
+              writeFileSync(target, `import { test } from 'node:test'\nimport assert from 'node:assert/strict'\nimport { readFileSync } from 'node:fs'\ntest(${JSON.stringify(title)}, () => assert.equal(readFileSync(new URL('./src/a.mjs', import.meta.url), 'utf8'), '${refuted ? 'staged' : 'fixed'}'))\n`)
+              if (mode === 'proven' && n === 1) {
+                mkdirSync(join(input.cwd, 'build-cache'))
+                writeFileSync(join(input.cwd, 'build-cache', 'output'), 'ignored build output')
+              }
+              const details = refuted ? { verdict: 'refuted', citation: 'src/a.mjs:1', evidence: 'the staged value was read' }
+                : { verdict: 'reproduced', file, title, input: 'staged contents', writer: n === 1 ? 'src/a.mjs:1' : null, evidence: 'expected fixed, got staged' }
+              writeFileSync(path, JSON.stringify({ role: 'reviewer', id, status: 'done', summary: details.verdict, details }))
+              if (mode === 'lane-edit' || mode === 'lane-edit-unproven') writeFileSync(source, 'unauthorized edit')
+              return { stopReason: 'end_turn' }
+            },
+            close: () => ({ outcome: mode === 'unproven' || mode === 'lane-edit-unproven' ? 'unproven' : 'proven' }),
+          }),
+        } })
+      }
+      const turn = await answered(input)
+      if (prompt.startsWith('# Outward review\n')) writeFileSync(path, JSON.stringify({ role: 'reviewer', id, status: 'done', summary: 'outward report', details: { items } }))
+      if (definition.role === 'builder' && prompt.includes('outward item first')) {
+        batches.push(prompt)
+        // A builder can leave a manual repro in scratch. The loop must rerun the archived bytes.
+        writeFileSync(join(checkers[0].input.cwd, 'repro-1.test.mjs'), '// stale scratch copy\n')
+        writeFileSync(source, 'fixed')
+        git(cwd, 'add', '--', 'src/a.mjs')
+      }
+      return turn
+    }
+    try {
+      git(cwd, 'init')
+      mkdirSync(join(cwd, 'src'))
+      writeFileSync(source, 'base')
+      writeFileSync(join(cwd, '.gitignore'), '/build-cache/\n')
+      git(cwd, 'add', '.')
+      git(cwd, 'commit', '-m', 'base')
+      head = git(cwd, 'rev-parse', 'HEAD').trim()
+      writeFileSync(source, 'staged')
+      git(cwd, 'add', '--', 'src/a.mjs')
+      const index = git(cwd, 'write-tree')
+      const result = await f.go()
+      assert.equal(checkers.length, mode === 'proven' || mode === 'refuted' ? 2 : 1, mode)
+      assert.ok(runs.every((run) => run.lane === f.spec.id), mode)
+      const scratch = checkers[0].input.cwd
+      assert.notEqual(scratch, cwd)
+      assert.equal(git(cwd, 'rev-parse', 'HEAD').trim(), head)
+      assert.equal(existsSync(join(cwd, 'repro-1.test.mjs')), false)
+      assert.equal(existsSync(join(cwd, 'repro-2.test.mjs')), false)
+      assert.ok(f.requests.filter(({ definition }) => definition.role === 'reviewer').length >= 2)
+      assert.ok(f.requests.filter(({ definition }) => definition.role === 'reviewer').every(({ definition, cwd: dir }) => definition.writes === 'task-dir' && dir === cwd))
+      for (const [at, { input, permissions, value, previousAbsent }] of checkers.entries()) {
+        assert.equal(input.cwd, scratch)
+        assert.equal(input.definition.writes, 'repo')
+        assert.deepEqual(permissions, ['yes', 'no', 'yes', 'no'])
+        assert.equal(value, 'staged')
+        assert.equal(previousAbsent, true)
+        assert.equal(input.briefText, undefined)
+        assert.match(input.prompt, new RegExp(items[at].summary))
+        assert.doesNotMatch(input.prompt, new RegExp(`${items[1 - at].summary}|## (Brief|Feedback|Builder report)|Plan path:`))
+        const [header] = readFileSync(input.sessionFile, 'utf8').split('\n')
+        assert.equal(JSON.parse(header).outwardCheck, true)
+      }
+      assert.equal(new Set(checkers.map(({ input }) => input.sessionFile)).size, checkers.length)
+      if (mode === 'proven') {
+        assert.equal(result.status, 'done')
+        assert.deepEqual(commits, [['src/a.mjs']])
+        assert.equal(batches.length, 1, JSON.stringify(journal.filter(({ stage }) => stage === 'outward-check')))
+        assert.doesNotMatch(batches[0], /outward item second/)
+        assert.equal(runs.length, 3)
+        assert.ok(runs.every((run) => run.cwd === scratch))
+        assert.match(prBody, /first \(reader, reproduced, resolved\)/)
+        assert.match(prBody, /second \(reader, reproduced, no writer named\)/)
+        assert.equal(existsSync(scratch), false)
+        assert.equal(git(cwd, 'show', ':src/a.mjs'), 'fixed')
+        const { outcome } = journal.find((row) => row.stage === 'outward-check' && row.event === 'stage-end')
+        assert.equal(outcome.status, 'done')
+        const { repro } = outcome.checks[0]
+        assert.equal(createHash('sha256').update(readFileSync(join(taskDir, repro.artifact))).digest('hex'), repro.sha256)
+      } else if (mode === 'refuted') {
+        assert.equal(result.status, 'done')
+        const { verdict, citation, evidence } = journal.find((row) => row.stage === 'outward-check' && row.event === 'stage-end').outcome.checks[0]
+        assert.deepEqual({ verdict, citation, evidence }, { verdict: 'refuted', citation: 'src/a.mjs:1', evidence: 'the staged value was read' })
+        assert.match(prBody, /first \(reader, refuted \(not run\)\).*src\/a\.mjs:1/)
+        assert.equal(batches.length, 0)
+        assert.equal(runs.length, 1)
+        assert.ok(runs[0].args.includes('repro-2.test.mjs'))
+      } else {
+        assert.equal(git(cwd, 'write-tree'), index)
+        assert.equal(batches.length, 0)
+        assert.equal(runs.length, 0)
+        if (mode === 'unproven') {
+          assert.equal(result.status, 'done')
+          assert.deepEqual(commits, [['src/a.mjs']])
+          assert.equal(existsSync(join(scratch, 'repro-1.test.mjs')), true)
+          assert.deepEqual(journal.find((row) => row.stage === 'outward-check' && row.event === 'stage-end').outcome.checks.map(({ reason }) => reason), ['cleanup-unproven', 'cleanup-unproven'])
+        } else {
+          assert.equal(result.reason, 'dirty-worktree')
+          assert.deepEqual(commits, [])
+          assert.equal(readFileSync(source, 'utf8'), 'unauthorized edit')
+          assert.equal(journal.some((row) => row.stage === 'outward-check' && row.outcome?.checks), false)
+          if (mode === 'lane-edit-unproven') {
+            assert.equal(existsSync(join(scratch, 'repro-1.test.mjs')), true)
+            assert.deepEqual(journal.filter((row) => row.event === 'check' && row.check === 'outward-cleanup').map((row) => row.result.kept), [scratch])
+          }
+        }
+      }
+    } finally {
+      const scratch = checkers[0]?.input.cwd
+      if (scratch && scratch !== cwd) {
+        if (existsSync(scratch)) git(cwd, 'worktree', 'remove', '--force', '--force', scratch)
+        rmSync(join(scratch, '..'), { recursive: true, force: true })
+      }
+      rmSync(join(cwd, '..'), { recursive: true, force: true })
+    }
+    if (mode === 'lane-edit-unproven') assert.equal(existsSync(checkers[0].input.cwd), false)
+  }
+})
+
 // MUTATION: leave the section out of the suite-repair prompt.
 test('with builderChecks set, the build and suite-repair builder prompts hold every entry verbatim and planner and reviewer prompts hold none', async () => {
   let suites = 0

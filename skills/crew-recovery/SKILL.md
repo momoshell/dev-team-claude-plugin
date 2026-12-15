@@ -181,7 +181,10 @@ below, not a journal edit or an assumed automatic restart.
 Use the last stopped verdict's stage, reason and observation, then the matching
 session or check row. `LOOP_REASONS` in `crew/loop.mjs` and `CHECK_REASONS` in
 `crew/checks.mjs` are the reason lists. Not every check reason stops a lane:
-a `cancelled` suite can be part of an ordinary review fix. See the sections
+a `cancelled` suite can be part of an ordinary review fix. An outward check
+can record `setup-failed` or `cleanup-unproven` on an item without stopping the
+lane. If an `outward-cleanup` check row records `result.kept`, remove the
+worktree at that path only after confirming its processes have exited. See
 above for base, CI, timeout and report failures, and below for overlap and
 protected paths.
 

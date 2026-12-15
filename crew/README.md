@@ -36,8 +36,10 @@ hand decisions by choice. A minimal lane has one builder turn, no hand decision
 and no extra seat turns. It has one suite run in `lane` mode, or no suite runs
 and exactly one green CI check in `ci` mode. Build and judge lanes allow at most
 one planner turn and one outward review in addition to the required ordinary
-reviewer turn. Judge also requires one tech-lead turn. Mechanical lanes have no
-planner or reviewer turn. The per-lane flag does not require a PR.
+reviewer turn. Outward check sessions count as extra reviewer turns here, even
+though they spend no review round. Judge also requires one tech-lead turn.
+Mechanical lanes have no planner or reviewer turn. The per-lane flag does not
+require a PR.
 
 After the first builder turn, the report lists each repeat and its journaled
 trigger: `suite-red`, `fast-check-red` (a measured red fast check),
@@ -134,8 +136,8 @@ before Git collects it.
 body has the quoted operator ask and bare Context pointers, or bare Context pointers alone for an issue; `crew start` quotes the issue body as the ask). `crew/loop.mjs` runs it. Default (`suiteGate: lane`) paths:
 
 ```
-build:      plan -> rebase -> build -> refresh base -> [fast checks] -> per-test proof -> (project suite || review) -> outward review -> PR
-judge:      plan -> rebase -> build -> refresh base -> [fast checks] -> per-test proof -> project suite -> (review || second review) -> outward review -> PR
+build:      plan -> rebase -> build -> refresh base -> [fast checks] -> per-test proof -> (project suite || review) -> outward review -> outward check -> PR
+judge:      plan -> rebase -> build -> refresh base -> [fast checks] -> per-test proof -> project suite -> (review || second review) -> outward review -> outward check -> PR
 mechanical: rebase -> build -> refresh base -> [fast checks] -> per-test proof -> project suite -> PR
 ```
 
@@ -159,7 +161,11 @@ Once per review round, after configured fast checks and any required green proof
 
 After ordinary reviews pass and local checks clear, build and judge lanes run one fresh, read-only, unsplit [outward review](agents/charters/outward.md) on the reviewer seat. Its done return contains only `details.items`, not a verdict. It checks sibling entry points, readers and copies, failures and unknowns, check order, and documentation. `## Outward review` lists valid items, says the list was empty, or names why the turn was not measured. A mixed report keeps the valid items and records how many were dropped and why, both in the PR body and in the journal. A nonempty list with no valid item is refused. The report cannot block publication on its own.
 
-Any still-open `should-fix` from either seat and any outward `docs` item go together to the builder once. The fix gets the usual checks, including proof of named tests and the suite in `lane` mode. The builder turn and its fix review do not spend ordinary rounds. The turn gets the usual provider retry and envelope repair. If the builder returns `insufficient` without a plan gap and the measured worktree is unchanged, the previous build still stands. A builder continuation after a gapless `insufficient` that changed the worktree carries the batch again. Other blockers follow ordinary routing without resending it. The loop reuses a pass on an unchanged tree. Accepted closures need reviewer evidence. `## Open points` shows unresolved items and each seat's latest `consider` findings. Non-doc outward items are report-only. No second open-findings turn runs. This also applies before `finish-ready`, with the finish pass's reviewer and any seated tech-lead, and after a planning resume. Mechanical lanes skip both steps. Publishing rechecks, CI repairs and `crew finish --rebase` do not rerun them.
+The loop checks up to five non-doc items per lane, in report order. Each check uses a fresh reviewer session with the item alone and spends no round. The checker can refute an item with a citation, try to reproduce it with one new test, or leave it unverified. Code confirms a reproduction by measuring the named failure with the project's proof runner or Node fallback. The journal records the verdict and run results. The task directory retains the repro bytes with their hash, not a committed test. A failed check or an item beyond the cap is unverified.
+
+Checkers share one disposable worktree of the staged tree, with project worktree setup run once. Direct writes target that checkout and permitted task paths; shell and test processes are not filesystem-sandboxed. If process cleanup is unproven the loop retires the scratch checkout without reuse or removal. The loop compares lane HEAD, index and the Git worktree fingerprint around checks and reruns. It stops on an unmeasured or changed lane without restoring it. This comparison does not measure ignored lane files, shared Git refs, restored edits or paths outside the lane.
+
+Any still-open `should-fix` from either seat, any outward `docs` item and confirmed repros with a named production writer go together to the builder once. The builder gets each admitted repro's artifact path and run command. The fix gets the usual checks, including proof of named tests and the suite in `lane` mode. The builder turn and its fix review do not spend ordinary rounds. The turn gets the usual provider retry and envelope repair. If the builder returns `insufficient` without a plan gap and the measured worktree is unchanged, the previous build still stands. A builder continuation after a gapless `insufficient` that changed the worktree carries the batch again. Other blockers follow ordinary routing without resending it. The loop reuses a pass on an unchanged tree. Reviewer findings and docs still need reviewer closure evidence. Code reruns admitted repros after the fix checks and resolves only measured passes. Other repros stay open in `## Outward review`; `## Open points` shows unresolved review findings, docs and the latest `consider` findings. There is no second scan or batch. This also applies before `finish-ready` and after a planning resume, using only the unused checker allowance. Mechanical lanes skip it. Publishing rechecks, CI repairs and `crew finish --rebase` retain the report without running new checks.
 
 Before publishing, each lane still commits and rebases. If Git still reports added-then-deleted (`AD`) paths after commit, `publish-unstage` removes only those entries from the index. The publishing rebase still refuses any other uncommitted changes. Initial finish, pre-check, prediction and publishing rebases share up to three builder conflict turns per run. After the first turn, the attempted base must differ from the previous turn's base. A conflict that gets no turn or remains unresolved stops `rebase-conflict`. After a successful conflict rebase, a gapless `insufficient` continues on measured progress under the lane's shared cap, or goes to the lead with its envelope. The follow-up keeps the resolution and spends no conflict slot. An escalation without a question goes back to the builder under the normal bounds. An escalation with a question stops `seat-escalated` without undoing the rebase. Failed moves restore uncommitted work only when cleanup is proven. If Git drops the commit as already upstream, the lane stops.
 
@@ -237,7 +243,7 @@ For a repairable red, the builder gets check names and links, failing tests and
 files when extracted, and bounded logs. The loop repeats fast checks, proof and
 the tier's reviews (reusing passes on the same tree), then pushes a new commit
 without rebasing. After pushing a reviewed repair, the loop updates and confirms
-`## Open points`, `## Quality` and the existing `## Outward review` report in the same PR body before waiting again.
+`## Open points`, `## Quality` and the existing `## Outward review` report, including check results, in the same PR body before waiting again.
 A reviewless mechanical repair leaves the body alone. The builder's CI repair
 turn is free, as is any fresh review on an ordinary CI repair. A fresh review
 on republish counts against that pass's three-round review budget.
@@ -359,7 +365,7 @@ lane as `base-red`; green or unmeasured leaves routing unchanged.
 
 A brief may choose `mechanical: true` for a change with no behaviour to judge. With no named test, its PR states `proof: none, mechanical lane, not reviewed`; the operator reviews the diff before merging. In the ordinary unpublished loop, protected paths restart it as judge and builder insufficiency restarts it as build.
 
-Optional `worktreeSetup` in the project record is a non-blank command split on whitespace without a shell, like a proof entry's `setup`. `crew start` runs it once in the new worktree before launching the lane, with a 10-minute timeout. Failure or timeout is printed and recorded in the journal as red or unmeasured but does not stop the lane. If git reports changed or untracked paths after setup, start names them and refuses to launch; ignored paths are allowed. Proof uses the same budget in each old-source checkout, before its prebuild or, in the cold checkout, before running tests. Once named rows are known, a tree with no runnable rows skips setup. Any setup failure that blocks a runnable row stops proof unmeasured with `setup-failed`; `setupReason` retains the command's reason. Changing or adding the command requires onboarding again.
+Optional `worktreeSetup` in the project record is a non-blank command split on whitespace without a shell, like a proof entry's `setup`. `crew start` runs it once in the new worktree before launching the lane, with a 10-minute timeout. Failure or timeout is printed and recorded in the journal as red or unmeasured but does not stop the lane. If git reports changed or untracked paths after setup, start names them and refuses to launch; ignored paths are allowed. Proof uses the same budget in each old-source checkout, before its prebuild or, in the cold checkout, before running tests. Once named rows are known, a tree with no runnable rows skips setup. Any setup failure that blocks a runnable row stops proof unmeasured with `setup-failed`; `setupReason` retains the command's reason. The outward check also runs `worktreeSetup` once with the same budget in its disposable checkout of the staged tree; a setup failure with proven cleanup marks items `unverified: setup-failed` without stopping the lane. Changing or adding the command requires onboarding again.
 
 Optional personal `~/.crew/settings.json` key `runEndCommand` names a non-blank,
 NUL-free command. Project settings and lane specs cannot select it. The runtime
@@ -511,8 +517,8 @@ the seat refuses to start with `grant-unsupported`.
 | Seat | Job | Repo writes |
 |---|---|---|
 | `planner` | explores the code and writes the plan: criteria, properties with tests, and tasks | none (task dir only) |
-| `builder` | edits the repo and names tests to prove | the only seat that writes the repo |
-| `reviewer` | ordinary verdict and findings, or the separate outward report | none |
+| `builder` | edits the repo and names tests to prove | lane checkout |
+| `reviewer` | ordinary verdict and findings, outward report or one outward check | disposable checkout for an outward check only |
 | `lead` | answers an escalation with one closed decision | none |
 | `tech-lead` | judge loop's automatic second review | none |
 
@@ -734,7 +740,8 @@ ending, add a row with each reader's expected result in
 - `pi/extensions/`: pi arms (readgate, subagent, advisor), the ACP server (`pi/extensions/acp-server.ts`), advisor helpers (`pi/extensions/advisor-diff.ts`, `pi/extensions/advisor-redaction.ts`), and shared code for Muse skeletonread.
 - `memory.mjs` — lane memory.
 - `agents/*.md`: seat definitions and default instructions.
-- `crew/agents/charters/outward.md`: the report-only outward review instructions.
+- `crew/agents/charters/outward.md`: outward review instructions.
+- `crew/agents/charters/disprove.md`: one-item outward check instructions.
 - `active-lanes.mjs`: count active lanes and serialize project admission.
 - `base-ci-summary.mjs`: summarize recorded base CI and base-red CI stops.
 - `base-ci.mjs`: read GitHub push runs for a base commit.

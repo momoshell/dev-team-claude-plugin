@@ -1,6 +1,7 @@
 // Pure presentation for lean lanes (ADR-052). Stage boundaries and checks carry timestamps;
 // unrecorded values remain absent with their reason.
 import { leanStatus } from './fleet.js'
+import { formatLeanDuration, layoutTimeline } from './timeline.js'
 
 const parts = (...values) => values.filter((value) => value != null && value !== '').map((value) => typeof value === 'string' ? value : JSON.stringify(value)).join(' · ')
 const progressDetail = (row) => parts(row.id, row.progressTurns != null ? `${row.progressTurns} progress turns` : null) || 'progress not recorded'
@@ -97,6 +98,121 @@ export function leanStageStatus(value) {
   if (value==='skipped') return {label:'Skipped',tone:'quiet'}
   return {label:value ? displayName(value) : 'Outcome not recorded',tone:'quiet'}
 }
+const bookkeeping = new Set(['build-paths', 'review-paths', 'suite-stage', 'checked-tree', 'check-base', 'paths', 'base-paths', 'base-commit', 'uncommit', 'publish-paths'])
+
+export function leanStageSummary(run, journal) {
+  const phases = Array.isArray(run.phases) ? run.phases : []
+  const { rows, stage_evidence: evidence } = journal ?? {}
+  // Do not splice decisions or detail from a different snapshot into the phase order.
+  const matched = Array.isArray(rows) && rows.length === run.journal_rows && journal.skipped_malformed === run.journal_skipped_malformed
+    && Array.isArray(evidence) && evidence.length === phases.length && evidence.every(({ id, index, status, started_at, ended_at }, i) => {
+      const phase = phases[i], row = rows[index]
+      return id === phase.id && row && row.index === index && row.stage === phase.name && (i === 0 || index > evidence[i - 1].index)
+        && status === phase.status && started_at === phase.started_at && ended_at === phase.ended_at
+    })
+  const durations = new Map(layoutTimeline(run).blocks.map((block) => [block.phase_id, block.duration_ms]))
+  const byRow = new Map()
+  // Only crew start's base-ci row names the branch creation commit, before the loop starts.
+  const initialBase = matched ? rows.find((row) => row.event === 'run-start' || row.event === 'stage-start'
+    || (row.event === 'check' && row.check === 'base-ci'))?.baseCommit : null
+  let seenRebase = false, previousOnto = null
+  const items = phases.map((phase, index) => {
+    const detail = matched ? evidence[index] : null
+    const ms = durations.get(phase.id) ?? null
+    const outcome = leanStageStatus(phase.status)
+    const recordedChecks = detail ? (detail.check_indices ?? []).map((i) => rows[i]) : phase.checks ?? []
+    const checks = recordedChecks.map(leanCheckStatus)
+    const failed = checks.find((check) => check.tone === 'fail')
+    let rebase = null
+    if (phase.name === 'rebase') {
+      const result = recordedChecks.findLast((check) => check.check === 'rebase')?.result
+      const onto = detail && typeof result?.onto === 'string' && result.onto.trim() ? result.onto : null
+      if (result?.status === 'green' && onto && outcome.tone !== 'fail' && !failed && !detail.stop) {
+        // Head is recorded after the rebase, so prefer the creation commit when known.
+        // With no creation commit, the issue's rule compares the first onto with head.
+        const before = seenRebase ? previousOnto : initialBase || result.head
+        rebase = onto === before ? 'already on base' : `rebased onto ${onto.slice(0, 8)}`
+      }
+      seenRebase = true
+      previousOnto = onto
+    }
+    let state = outcome
+    if (phase.status === 'unknown' || phase.status === 'running') {
+      state = detail?.stop ? leanStageStatus('stopped') : checks.findLast((check) => check.tone !== 'quiet') ?? outcome
+    }
+    const reason = detail?.stop ?? phase.reason
+    const item = { index, name: phase.name, status: phase.status, state: { ...state, label: parts(state.label, reason === state.label ? null : reason, rebase) },
+      ms, duration: formatLeanDuration(ms) ?? 'not recorded', rerun: detail?.rerun, cut: detail?.cut }
+    if (detail) byRow.set(detail.index, { item, fold: bookkeeping.has(phase.name) && outcome.tone === 'ok' && !failed
+      && !checks.some((check) => check.tone === 'attention') && !reason && ms !== null && ms < 1000 })
+    return item
+  })
+  if (!matched) {
+    const passes = items.length ? [{ index: -1, label: 'Pass boundaries unavailable', groups: [{ number: 0, label: 'Recorded stages', items }] }] : []
+    return { matched, passes }
+  }
+
+  // A detached return can append stage or stop rows before its parent's decision.
+  const decisions = new Map()
+  for (const row of rows) {
+    if (row.event !== 'finish-decision') continue
+    const { choice, launchedAt, index } = row
+    const start = choice === 'return' && Number.isSafeInteger(launchedAt) && launchedAt >= 0 && launchedAt <= index ? launchedAt : index
+    if (!decisions.has(start)) decisions.set(start, [])
+    decisions.get(start).push(row)
+  }
+  const passes = []
+  const startPass = (index, label) => {
+    const pass = { index, label, groups: [{ number: 0, label: 'Before build', items: [] }], end: null }
+    passes.push(pass)
+    return pass
+  }
+  let pass = startPass(-1, 'Initial pass'), checks = null, awaitingCi = null
+  for (const row of rows) {
+    for (const decision of decisions.get(row.index) ?? []) {
+      pass = startPass(decision.index, parts(`Finish pass ${passes.length}`, decision.choice))
+      checks = awaitingCi = null
+    }
+    // crew finish --rebase starts with checkout rather than a finish-decision row.
+    if (row.event === 'stage-start' && row.stage === 'republish-checkout') {
+      pass = startPass(row.index, `Finish pass ${passes.length} · rebase`)
+      checks = awaitingCi = null
+    }
+    if (row.event === 'verdict' && row.status === 'stopped') {
+      pass.end = { label: parts('Stopped', row.reason), tone: 'attention' }
+      awaitingCi = null
+    } else if (row.event === 'finish-ready') {
+      pass.end = { label: 'finish-ready', tone: 'attention' }
+      awaitingCi = null
+    } else if (row.event === 'pr' && row.pr && typeof row.pr === 'object' && !Array.isArray(row.pr)) {
+      const pr = { label: row.pr.number != null ? `PR #${row.pr.number}` : 'PR recorded', tone: 'ok' }
+      if (row.awaitingCi === true) awaitingCi = pr
+      else { pass.end = pr; awaitingCi = null }
+    } else if (row.event === 'verdict' && row.status === 'done' && awaitingCi) {
+      pass.end = awaitingCi
+      awaitingCi = null
+    }
+    const entry = byRow.get(row.index)
+    if (!entry) continue
+    const { item, fold } = entry
+    if (item.name === 'build') {
+      pass.groups.push({ number: pass.groups.length, items: [] })
+      checks = null
+    }
+    const group = pass.groups.at(-1)
+    if (fold && group.number) {
+      if (!checks) {
+        checks = { index: item.index, checks: [], ms: 0 }
+        group.items.push(checks)
+      }
+      checks.checks.push(item)
+      checks.ms += item.ms
+      checks.duration = formatLeanDuration(checks.ms)
+    } else group.items.push(item)
+  }
+  return { matched, passes: passes.filter((pass) => pass.index !== -1 || pass.end || items.length || passes.length > 1) }
+}
+
 const ciStops = Object.freeze({
   'ci-red': 'Required CI checks failed',
   'ci-base-red': 'CI stopped: main fails the same check',

@@ -16,6 +16,7 @@ export function createJournalSource({ crewRoot = join(homedir(), '.crew'), lean 
     const read = lean.readJournalRows(identity.lane)
     const result = { ...empty, dir: identity.lane.dir, verified: true, rows: read.rows, skipped_malformed: read.skipped_malformed, skipped_line_numbers: read.skipped_line_numbers }
     if (read.error) { result.degraded = true; result.error = read.error }
+    else result.stage_evidence = lean.readStageEvidence(identity.lane, read.rows)
     return result
   }
   return { readJournal, health: () => ({ crew_root: root }) }

@@ -278,7 +278,19 @@ function laneContext({ arms, role, laneTaskDir, workdir, definition, deps, requi
   if (role !== 'planner' && advisorContext({ taskDir: laneTaskDir, env: { CREW_TASK_DIR: laneTaskDir } }).scope_source === 'absent') refusal(`the advisor cannot read the lane's planner return`)
 }
 
-export async function runAcpSeat({ definition, cwd, taskDir, prompt, sessionFile, turnId, partialReturnEligible, binaries = {}, deps = {} }) {
+export async function runAcpSeat(input) {
+  if (!input.outwardCheck) return runSeat(input)
+  let teardown = 'not-started'
+  const mark = (value) => Object.assign(value, { teardown })
+  try { return mark({ ...await runSeat(input, (outcome) => { teardown = outcome }) }) } catch (error) {
+    if (!error || typeof error !== 'object' || !Object.isExtensible(error)) {
+      error = Object.assign(new Error(String(error?.message ?? error), { cause: error }), error)
+    }
+    throw mark(error)
+  }
+}
+
+async function runSeat({ definition, cwd, taskDir, prompt, sessionFile, turnId, partialReturnEligible, binaries = {}, deps = {} }, onTeardown) {
   if (!definition || typeof definition !== 'object') throw new Error('definition must be an object')
   if (!['claude', 'pi', 'muse'].includes(definition.agent)) throw new Error(`unsupported agent: ${definition.agent}`)
   if (!nonempty(cwd)) throw new Error('cwd must be a nonempty string')
@@ -616,6 +628,7 @@ export async function runAcpSeat({ definition, cwd, taskDir, prompt, sessionFile
     budget?.stop()
     const fields = budget?.fields() ?? {}
     try { closed = client?.close() ?? null } catch { /* teardown never overwrites the turn */ }
+    onTeardown?.(started || client?.spawned ? closed?.outcome === 'proven' ? 'proven' : 'unproven' : 'not-started')
     // An unproven teardown keeps the runtime: it holds the evidence the next owner reclaims by.
     if ((!started && !client?.spawned) || closed?.outcome === 'proven') { try { rmSync(runtime, { recursive: true, force: true }) } catch { /* best effort */ } }
     if (confineRepo && (started || client?.spawned)) {

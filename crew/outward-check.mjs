@@ -1,0 +1,265 @@
+import { createHash } from 'node:crypto'
+import { chmodSync, constants, cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
+import { validOutwardReport } from './protocols.mjs'
+import { validOid, within } from './lane-core.mjs'
+import { baseWorktree, entryTestCommand, matchedIndex, nodeTestCommand, nodeTitleHits, proofConfig, PROOF_TIMEOUT_DEFAULT_MS, readJUnitReport, safePath, splitCommand, testEvents, testState, titleHits } from './proof.mjs'
+
+const hash = (bytes) => createHash('sha256').update(bytes).digest('hex')
+const missed = (reason) => ({ state: null, reason })
+const quote = (s) => "'" + s.replaceAll("'", "'\\''") + "'"
+const gitArgs = ['--no-replace-objects', '-c', 'core.hooksPath=/dev/null']
+const copy = { mode: constants.COPYFILE_FICLONE, verbatimSymlinks: true }
+const failed = (run) => run?.status !== 'green'
+
+export function foldOutwardChecks(report, id, update, rerun = false) {
+  const { outwardId, checks } = update ?? {}
+  if (typeof id !== 'string' || id !== outwardId || !report?.items || Boolean(report.checks) !== rerun) return null
+  const next = { ...report, checks }
+  if (!validOutwardReport(next)) return null
+  if (!rerun) return checks.some(({ repro }) => repro?.rerun) ? null : next
+  return checks.every((check, i) => {
+    const before = report.checks[i]
+    if (!check.repro?.rerun) return isDeepStrictEqual(check, before)
+    if (before.repro?.rerun) return false
+    const { rerun: _, ...repro } = check.repro
+    return isDeepStrictEqual({ ...check, repro }, before)
+  }) ? next : null
+}
+
+// Include ignored inputs as well as tracked files. Never traverse a symlink.
+function filesIn(root) {
+  const files = new Map()
+  const walk = (dir, prefix) => {
+    for (const name of readdirSync(dir)) {
+      if (!prefix && name === '.git') continue
+      const path = join(dir, name), file = prefix + name, stat = lstatSync(path)
+      const mode = stat.mode & 0o777
+      if (stat.isDirectory()) {
+        files.set(file, `dir:${mode}`)
+        walk(path, `${file}/`)
+      } else files.set(file, stat.isFile() ? `file:${mode}:${hash(readFileSync(path))}`
+        : stat.isSymbolicLink() ? `link:${readlinkSync(path)}` : `special:${stat.mode}`)
+    }
+  }
+  walk(root, '')
+  return files
+}
+
+export function outwardCheckTree({ cwd, taskDir, timeoutMs = PROOF_TIMEOUT_DEFAULT_MS, runCommand, onWorktreeSetup, ...policy }) {
+  const config = proofConfig(policy), { entries, projectDir } = config
+  let tree, root, tmp, taskRoot, laneRoot, gitFile, baseline, snapshot, checked, parent, unavailable
+  const git = (dir, args, run = runCommand) => run({ cwd: dir, command: 'git', args: [...gitArgs, ...args], timeoutMs })
+  const oid = async (dir, args, run) => {
+    const result = await git(dir, args, run)
+    if (result?.cleanup === 'unproven') {
+      tree?.retire()
+      unavailable = 'cleanup-unproven'
+    }
+    const value = result?.stdout?.trim()
+    if (keep() || unavailable || failed(result) || !validOid(value)) throw new Error('scratch Git state unmeasured')
+    return value
+  }
+  const guardedRoot = () => {
+    try {
+      return realpathSync(root) === root && safePath(root, '.git', true) && hash(readFileSync(join(root, '.git'))) === gitFile
+    } catch { return false }
+  }
+  const gitState = async () => {
+    if (!guardedRoot()) throw new Error('scratch checkout changed')
+    const head = await oid(root, ['rev-parse', 'HEAD'], tree.run)
+    const index = await oid(root, ['write-tree'], tree.run)
+    return { head, index }
+  }
+  const state = async () => ({ ...await gitState(), files: filesIn(root) })
+  const ignoredPaths = async () => {
+    const result = await git(root, ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory'], tree.run)
+    const output = result?.stdout
+    return !failed(result) && typeof output === 'string' && (output === '' || output.endsWith('\0')) ? output.split('\0').filter(Boolean) : null
+  }
+  const sameGit = (a, b) => a.head === b.head && a.index === b.index
+  const differences = (current) => ({
+    added: [...current.files.keys()].filter((path) => !baseline.files.has(path)),
+    changed: [...baseline.files.keys()].filter((path) => baseline.files.get(path) !== current.files.get(path)),
+  })
+  const keep = () => tree?.keep === true
+
+  async function prepare(checkedTree, buildBase, rerun) {
+    // The builder may have tried the repro in scratch. Never rerun on those files.
+    const same = checked === checkedTree && parent === buildBase
+    if (checked && (rerun || !same)) await restore()
+    if (keep()) return 'cleanup-unproven'
+    if (unavailable) return unavailable
+    if (same) return null
+    try {
+      if (config.status) return unavailable = 'setup-failed'
+      const commit = await oid(cwd, ['-c', 'user.name=crew', '-c', 'user.email=crew@localhost', 'commit-tree', checkedTree, '-p', buildBase, '--no-gpg-sign', '-m', 'crew outward check'])
+      if (!tree) {
+        laneRoot = realpathSync(cwd)
+        taskRoot = realpathSync(taskDir)
+        if (taskRoot === laneRoot || within(laneRoot, taskRoot)) return unavailable = 'unsafe-path'
+        tree = baseWorktree({ cwd, base: commit, timeoutMs, runCommand, onWorktreeSetup, config, canonical: true, probeAdd: true })
+        const ready = await tree.ready
+        root = ready.root
+        if (!root || keep()) return unavailable = keep() ? 'cleanup-unproven' : 'setup-failed'
+        if (realpathSync(root) !== root || !safePath(root, '.git', true) || root === laneRoot || within(laneRoot, root) || within(root, laneRoot) || within(root, taskRoot)) return unavailable = 'unsafe-path'
+        tmp = realpathSync(ready.tmp)
+        gitFile = hash(readFileSync(join(root, '.git')))
+        const setup = await tree.setup()
+        if (setup || keep()) return unavailable = keep() ? 'cleanup-unproven' : 'setup-failed'
+      } else if (!guardedRoot() || failed(await git(root, ['checkout', '--quiet', '--detach', commit], tree.run)) || keep()) {
+        return unavailable = keep() ? 'cleanup-unproven' : 'setup-failed'
+      }
+      baseline = await state()
+      if (baseline.head !== commit || baseline.index !== checkedTree || keep()) return unavailable = keep() ? 'cleanup-unproven' : 'setup-failed'
+      baseline.ignored = await ignoredPaths()
+      if (keep()) return unavailable = 'cleanup-unproven'
+      // Save setup products once per checked snapshot so a rejected turn cannot damage the next turn's inputs.
+      snapshot ??= join(tmp, 'inputs')
+      rmSync(snapshot, { recursive: true, force: true })
+      cpSync(root, snapshot, { ...copy, recursive: true, filter: (src) => src !== join(root, '.git') })
+      checked = checkedTree
+      parent = buildBase
+      return null
+    } catch { return unavailable ??= keep() ? 'cleanup-unproven' : 'setup-failed' }
+  }
+
+  async function restore() {
+    if (keep() || unavailable) return
+    try {
+      const current = await state()
+      if (keep()) return
+      const { added, changed } = differences(current)
+      for (const file of added.reverse()) rmSync(join(root, file), { recursive: true, force: true })
+      for (const file of changed) {
+        const dest = join(root, file), saved = baseline.files.get(file)
+        const mode = saved.startsWith('dir:') ? Number(saved.slice(4)) : null
+        if (mode !== null && current.files.get(file)?.startsWith('dir:')) { chmodSync(dest, mode); continue }
+        rmSync(dest, { recursive: true, force: true })
+        if (mode !== null) mkdirSync(dest, { mode })
+        else cpSync(join(snapshot, file), dest, copy)
+      }
+      // --no-deref never resets a branch, even if the checker attached HEAD.
+      if (current.head !== baseline.head && failed(await git(root, ['update-ref', '--no-deref', 'HEAD', baseline.head], tree.run))) throw new Error('scratch HEAD restore failed')
+      if (current.index !== baseline.index && failed(await git(root, ['read-tree', baseline.index], tree.run))) throw new Error('scratch index restore failed')
+      const restored = await state(), diff = differences(restored)
+      if (!sameGit(restored, baseline) || diff.added.length || diff.changed.length) throw new Error('scratch restore did not match')
+    } catch { unavailable = keep() ? 'cleanup-unproven' : 'unsafe-path' }
+  }
+
+  function artifactBytes(repro) {
+    const path = join(taskRoot, repro.artifact)
+    if (realpathSync(taskDir) !== taskRoot || !safePath(taskRoot, repro.artifact, true) || lstatSync(path).nlink !== 1) throw new Error('unsafe artifact')
+    const bytes = readFileSync(path)
+    if (hash(bytes) !== repro.sha256) throw new Error('artifact changed')
+    return bytes
+  }
+
+  async function execute(repro) {
+    const entry = entries[matchedIndex(repro.file, entries)]
+    if (!entry && !/\.[cm]?js$/.test(repro.file)) return missed('unsupported-runner')
+    let bytes
+    try { bytes = artifactBytes(repro) } catch { return missed('artifact-failed') }
+    const dest = join(root, repro.file)
+    const safeTarget = () => guardedRoot() && safePath(root, repro.file, false) && !lstatSync(dest, { throwIfNoEntry: false })
+    const run = async (command, ...args) => tree.run({ cwd: root, command, args, timeoutMs })
+    try {
+      if (!safeTarget()) return missed('unsafe-path')
+      if (entry?.build && failed(await run(...splitCommand(entry.build, projectDir)))) return missed(keep() ? 'cleanup-unproven' : 'setup-failed')
+      if (!safeTarget()) return missed('unsafe-path')
+      mkdirSync(dirname(dest), { recursive: true })
+      writeFileSync(dest, bytes, { flag: 'wx' })
+      if (entry?.setup && failed(await run(...splitCommand(entry.setup, projectDir)))) return missed(keep() ? 'cleanup-unproven' : 'setup-failed')
+      if (keep()) return missed('cleanup-unproven')
+      if (!guardedRoot() || !safePath(root, repro.file, true) || lstatSync(dest).nlink !== 1 || hash(readFileSync(dest)) !== repro.sha256) return missed('artifact-failed')
+      let result, hits
+      if (entry) {
+        const reports = mkdtempSync(join(tmp, 'reports-')), report = join(reports, 'repro.xml')
+        result = await run(...entryTestCommand(entry, repro, report, projectDir))
+        if (keep()) return missed('cleanup-unproven')
+        const events = realpathSync(reports) === reports && safePath(reports, 'repro.xml', true) ? readJUnitReport(report).events : null
+        if (!events && ['green', 'red'].includes(result?.status)) return missed('no-report')
+        hits = titleHits(events, repro.title)
+      } else {
+        result = await testEvents({ cwd: root, files: [repro.file], timeoutMs }, { runSuite: tree.run })
+        if (keep()) return missed('cleanup-unproven')
+        hits = nodeTitleHits(result.events, root, repro)
+      }
+      if (!['green', 'red'].includes(result?.status)) return missed('runner-failed')
+      const { state } = testState(hits)
+      return state ? { state, reason: null } : missed('named-test-unmeasured')
+    } catch { return missed(keep() ? 'cleanup-unproven' : 'runner-failed') }
+  }
+
+  return {
+    prepare, keep, restore, retire: () => tree.retire(),
+    get cwd() { return root },
+    runner: () => JSON.stringify({ proof: entries, projectDir, instructions: 'Run from the checkout root. Choose a new test file for the first matching proof entry. Run build before adding the file, then setup and run, if configured. Split each command on whitespace before substituting {file}, {title}, {stem}, {report} (a fresh JUnit file outside the checkout), and {projectDir}. For an unmatched .js, .cjs or .mjs file use node --test -- <file>. Other than the new test file, only Git-ignored build output may change.' }),
+    async confirm(details, turnId) {
+      let check = details, repro
+      if (details.verdict === 'reproduced') try {
+        const current = await state(), { added, changed } = differences(current)
+        current.ignored = await ignoredPaths()
+        if (!baseline.ignored || !current.ignored || keep()) throw new Error('scratch ignored paths unmeasured')
+        // A directory summary only describes the paths present when Git listed it.
+        const ignoredIn = (path, { files, ignored }) => files.has(path) && ignored.some((entry) =>
+          entry.endsWith('/') ? path === entry.slice(0, -1) || path.startsWith(entry) : path === entry)
+        const unignored = (path) => !ignoredIn(path, baseline) && !ignoredIn(path, current)
+        const file = details.file
+        if (!sameGit(current, baseline) || !added.includes(file) || changed.some(unignored)
+          || added.some((path) => path !== file && !current.files.get(path).startsWith('dir:') && unignored(path))) {
+          check = { verdict: 'unverified', reason: 'extra-changes', evidence: details.evidence }
+        } else {
+          if (!safePath(root, file, true) || lstatSync(join(root, file)).nlink !== 1) check = { verdict: 'unverified', reason: 'unsafe-path', evidence: details.evidence }
+          else {
+            const { verdict, evidence, ...test } = details
+            const artifact = `outward-repro-${turnId.split('.').at(-1)}.bin`, bytes = readFileSync(join(root, file))
+            const sha256 = hash(bytes)
+            try {
+              if (taskRoot !== realpathSync(taskDir) || !safePath(taskRoot, artifact, false)) throw new Error('unsafe task artifact')
+              writeFileSync(join(taskRoot, artifact), bytes, { flag: 'wx' })
+              repro = { ...test, artifact, sha256 }
+            } catch { check = { verdict: 'unverified', reason: 'artifact-failed', evidence } }
+            if (repro) {
+              await restore()
+              const initial = unavailable ? missed(unavailable) : keep() ? missed('cleanup-unproven') : await execute(repro)
+              check = { verdict: initial.state === 'red' ? 'reproduced' : 'unverified', evidence, repro: { ...repro, initial },
+                ...(initial.state === 'red' ? {} : { reason: initial.state === 'green' ? 'test-passed' : initial.reason }) }
+            }
+          }
+        }
+      } catch { check = { verdict: 'unverified', reason: keep() ? 'cleanup-unproven' : 'unsafe-path', ...(details.evidence ? { evidence: details.evidence } : {}) } }
+      await restore()
+      // A runner with live descendants cannot confirm a red, even if it wrote a report first.
+      if (keep() && check.reason !== 'cleanup-unproven') {
+        return { verdict: 'unverified', reason: 'cleanup-unproven', ...(check.evidence ? { evidence: check.evidence } : {}),
+          ...(check.repro ? { repro: { ...check.repro, initial: missed('cleanup-unproven') } } : {}) }
+      }
+      return check
+    },
+    async rerun(repro) {
+      const result = keep() || unavailable ? missed(keep() ? 'cleanup-unproven' : unavailable) : await execute(repro)
+      await restore()
+      return keep() ? missed('cleanup-unproven') : result
+    },
+    feedback(repro) {
+      const entry = entries[matchedIndex(repro.file, entries)]
+      // The fix turn may use the prepared checkout only while it is safe to reuse. A runner command
+      // can also be used in another disposable checkout, never in the lane or a retired checkout.
+      const banned = [laneRoot, ...(keep() || unavailable ? [root] : [])].map((dir) => `${quote(dir)}|${quote(dir)}/*`).join('|')
+      const artifact = join(taskRoot, repro.artifact), file = `./${repro.file}`
+      const place = `test ! -e ${quote(file)} && test ! -L ${quote(file)} && mkdir -p ${quote(dirname(file))} && cp ${quote(artifact)} ${quote(file)}`
+      const runnerCommand = (argv) => argv.map((arg) => arg.split(reportArg).map(quote).join('"$CREW_REPRO_REPORT"')).join(' ')
+      // A configured runner gets a fresh report path outside the temporary test's directory.
+      const reportArg = '${CREW_REPRO_REPORT}'
+      const args = entry ? entryTestCommand(entry, repro, reportArg, projectDir) : nodeTestCommand([repro.file])
+      const command = `case "$(pwd -P)" in ${banned}) exit 1;; esac; `
+        + (entry ? 'crew_report_dir=$(mktemp -d) && CREW_REPRO_REPORT="$crew_report_dir/repro.xml" && ' : '')
+        + [entry?.build && runnerCommand(splitCommand(entry.build, projectDir)), place,
+          entry?.setup && runnerCommand(splitCommand(entry.setup, projectDir)), runnerCommand(args)].filter(Boolean).join(' && ')
+      return { artifact, file: repro.file, title: repro.title, input: repro.input, writer: repro.writer, checkout: keep() || unavailable ? null : root, command: `( ${command} )` }
+    },
+    async dispose() { return tree?.dispose() },
+  }
+}

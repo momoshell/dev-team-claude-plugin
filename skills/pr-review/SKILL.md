@@ -12,8 +12,10 @@ This skill is **measured, not asserted**: every ordering rule cites its exhibit
 from the b152 register, and rules without an exhibit are listed as such in
 `references/evidence.md`. This skill is the knowledge layer; the
 `review-procedure` skill is the `/review` procedure. Ordinary lane reviewer
-and tech-lead prompts include the do-not-flag list; the outward review prompt
-does not.
+and tech-lead prompts include the do-not-flag list. The outward review and
+one-item check prompts do not. The loop checks up to five non-doc items in a
+disposable checkout. Only confirmed repros with a named production writer join
+open should-fixes and docs for the builder.
 
 ## Routing
 
@@ -56,7 +58,7 @@ does not.
 
 - The do-not-flag guidelines are repo data. Ordinary reviewer and tech-lead
   prompts carry them under `## Do-not-flag list`; the `/review` procedure loads
-  them separately. The outward review prompt omits the list. If the loader
+  them separately. Outward review and check prompts omit the list. If the loader
   reports that no guidelines were found, state that the list is **empty**. That
   is a blind spot, not a clear or a claim that the repository is defective.
 

@@ -325,6 +325,7 @@ export const FINDING_DISPOSITIONS = Object.freeze(['auto-fix', 'ask-user', 'no-o
 export const FINDING_ID = /^[A-Za-z0-9_-]{1,64}$/
 const OUTWARD_KINDS = Object.freeze(['entry-point', 'reader', 'silent', 'order', 'docs'])
 const OUTWARD_FIELDS = Object.freeze(['id', 'kind', 'location', 'other', 'summary', 'fix'])
+export const MAX_OUTWARD_CHECKS = 5
 const OUTWARD_REASONS = Object.freeze(['turn-failed', 'turn-refused', 'turn-timeout', 'authentication-failed', 'integrity-check-failed', 'return-unreadable', 'return-empty', 'return-invalid-json', 'return-wrong-id', 'return-not-done', 'report-refused'])
 const citation = (value, outward = false) => {
   const match = /^([^\r\n]+):([1-9]\d*)(?:-([1-9]\d*))?$/.exec(value)
@@ -344,17 +345,66 @@ function outwardItemDefect(item) {
   if (!citation(item.other, true)) return OUTWARD_ITEM_DEFECTS.other
 }
 
-// The journal records closure IDs separately from the report's original IDs.
+// A literal repo-relative path: no absolute, backslash, NUL, empty, dot, dotdot or .git segment.
+export function literalRelative(file) {
+  if (file === '' || file.startsWith('/') || /[\\\0]/.test(file)) return false
+  return file.split('/').every((part) => part !== '' && part !== '.' && part !== '..' && part.toLowerCase() !== '.git')
+}
+
+const nonblank = (v) => nonempty(v) && Boolean(v.trim())
+const exact = (value, keys) => plain(value) && Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key))
+const pathLine = (v) => nonblank(v) && /:[1-9]\d*$/.test(v) && citation(v, true)
+const reproFields = ['file', 'title', 'input', 'writer']
+const validRepro = (v) => [v.file, v.title, v.input].every(nonblank) && literalRelative(v.file) && !/[\x00-\x1f\x7f\uFFFD]/.test(v.file) && !v.title.includes('\0')
+  && (v.writer === null || pathLine(v.writer))
+const checkFields = (verdict) => verdict === 'refuted' ? ['verdict', 'evidence', 'citation'] : ['verdict', 'evidence']
+function validCheckerReturn(v) {
+  if (!plain(v) || !nonblank(v.evidence)) return false
+  if (v.verdict === 'reproduced') return exact(v, [...checkFields(v.verdict), ...reproFields]) && validRepro(v)
+  return exact(v, checkFields(v.verdict)) && (v.verdict === 'refuted' ? pathLine(v.citation) : v.verdict === 'unverified')
+}
+
+const OUTWARD_RUN_REASONS = Object.freeze(['cleanup-unproven', 'unsupported-runner', 'unsafe-path', 'setup-failed', 'runner-failed', 'no-report', 'named-test-unmeasured', 'artifact-failed'])
+const OUTWARD_CHECK_REASONS = Object.freeze([...OUTWARD_REASONS, ...OUTWARD_RUN_REASONS, 'over-limit', 'not-reached', 'extra-changes', 'test-passed'])
+const validRun = (v) => exact(v, ['state', 'reason']) && (v.state === null ? OUTWARD_RUN_REASONS.includes(v.reason) : ['red', 'green'].includes(v.state) && v.reason === null)
+function validOutwardCheck(check) {
+  if (!plain(check)) return false
+  const { verdict, turnId, evidence, repro, reason } = check
+  const issued = Object.hasOwn(check, 'turnId')
+  if (issued && (!nonblank(turnId) || !/\.reviewer\.[1-9]\d*$/.test(turnId))) return false
+  const keys = ['verdict', ...(issued ? ['turnId'] : [])]
+  if (verdict === 'refuted') return issued && exact(check, [...keys, 'citation', 'evidence']) && pathLine(check.citation) && nonblank(evidence)
+  const reproduced = verdict === 'reproduced', ran = Object.hasOwn(check, 'repro'), cited = Object.hasOwn(check, 'evidence')
+  if (!exact(check, [...keys, ...(reproduced ? [] : ['reason']), ...(cited ? ['evidence'] : []), ...(ran ? ['repro'] : [])])) return false
+  if (cited && (!issued || !nonblank(evidence))) return false
+  if (ran) {
+    const reran = plain(repro) && Object.hasOwn(repro, 'rerun')
+    if (!issued || !cited || !exact(repro, [...reproFields, 'artifact', 'sha256', 'initial', ...(reran ? ['rerun'] : [])]) || !validRepro(repro)
+      || repro.artifact !== `outward-repro-${turnId.split('.').at(-1)}.bin` || typeof repro.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(repro.sha256) || !validRun(repro.initial)
+      || (reran && !(reproduced && repro.writer !== null && validRun(repro.rerun)))) return false
+  }
+  if (reproduced) return ran && repro.initial.state === 'red'
+  return verdict === 'unverified' && OUTWARD_CHECK_REASONS.includes(reason)
+    && (ran ? repro.initial.state !== 'red' && reason === (repro.initial.state === 'green' ? 'test-passed' : repro.initial.reason)
+      : !['test-passed', 'no-report', 'named-test-unmeasured'].includes(reason))
+    && (reason !== 'over-limit' || !issued)
+}
+
+// The journal records closure IDs and check results separately from the report's original items.
 export function validOutwardReport(report) {
   if (!plain(report) || !Array.isArray(report.docsIds)) return false
   const partial = Object.hasOwn(report, 'dropped')
-  if (Object.keys(report).length !== (partial ? 4 : 3)) return false
-  const { items, reason, docsIds, dropped } = report
-  if (items === null) return !partial && OUTWARD_REASONS.includes(reason) && docsIds.length === 0
+  const checked = Object.hasOwn(report, 'checks')
+  if (Object.keys(report).length !== 3 + Number(partial) + Number(checked)) return false
+  const { items, reason, docsIds, dropped, checks } = report
+  if (items === null) return !partial && !checked && OUTWARD_REASONS.includes(reason) && docsIds.length === 0
   if (partial && (!plain(dropped) || Object.keys(dropped).length !== 2 || !Number.isSafeInteger(dropped.count) || dropped.count <= 0
     || !Array.isArray(dropped.reasons) || dropped.reasons.length !== dropped.count || !dropped.reasons.every((why) => Object.values(OUTWARD_ITEM_DEFECTS).includes(why)) || !items?.length)) return false
   return reason === null && Array.isArray(items) && items.every((item) => !outwardItemDefect(item))
     && docsIds.length === items.filter(({ kind }) => kind === 'docs').length
+    && (!checked || (Array.isArray(checks) && checks.length === items.length - docsIds.length && checks.every(validOutwardCheck)
+      && new Set(checks.flatMap(({ turnId }) => turnId ? [turnId] : [])).size === checks.filter(({ turnId }) => turnId).length
+      && checks.filter(({ turnId }) => turnId).length <= MAX_OUTWARD_CHECKS))
     && new Set(docsIds).size === docsIds.length && docsIds.every((id) => typeof id === 'string' && /^outward-doc-[1-9]\d*$/.test(id) && FINDING_ID.test(id))
 }
 const QUALITY_CLASSES = Object.freeze(['reuse', 'shape'])
@@ -434,7 +484,7 @@ const FINDING_RULES = {
 
 // Returns { envelope, defects, dropped?, outwardDrops? }. An empty defects list is an envelope the loop can act on;
 // a refused object root is still returned, a non-object root is null.
-export function validateEnvelope(role, envelope, { archived = false, prior = [], outwardReview = false } = {}) {
+export function validateEnvelope(role, envelope, { archived = false, prior = [], outwardReview = false, outwardCheck = false } = {}) {
   if (!plain(envelope)) return { envelope: null, defects: ['envelope is a JSON object'] }
   const defects = []
   for (const key of Object.keys(envelope)) {
@@ -446,6 +496,10 @@ export function validateEnvelope(role, envelope, { archived = false, prior = [],
   if (!nonempty(envelope.id)) defects.push('id is a nonempty string')
   if (!ENVELOPE_STATUSES.includes(envelope.status)) defects.push(`status is one of ${ENVELOPE_STATUSES.join(', ')}`)
   if (!nonempty(envelope.summary)) defects.push('summary is a nonempty string')
+  if (outwardCheck) {
+    if (role !== 'reviewer' || envelope.status !== 'done' || !nonblank(envelope.summary) || !validCheckerReturn(envelope.details)) defects.push('outward check requires one done reviewer verdict with evidence and its variant fields')
+    return { envelope, defects }
+  }
   if (outwardReview) {
     if (role !== 'reviewer') defects.push('outward review requires the reviewer role')
     if (nonempty(envelope.summary) && !envelope.summary.trim()) defects.push('outward review summary is nonblank')

@@ -45,7 +45,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { FINISH_REVIEW_ROUNDS, checkRepublish, composeLanePrBody, openPullRequest, proofRetryTimeoutMs, runSuite, validTimeout, withoutIssueTokens } from './checks.mjs'
 import { HEX_OID, LANE, RUN_OPTIONS, buildHow, describeError, finishFindingRole, isObject, mergeReviewFindings, openPointLine, parseJournalRows, sleepSync, techLeadSeedFindings, validOid, within } from './lane-core.mjs'
 import { chainGuidance, journalState, overlapDecision, stopDetails } from './lean-source.mjs'
-import { AGENT_ROLES, FINDING_ID, TIERS, markdownSection, mergeQuality, validateEnvelope, validOutwardReport, validQualityItem } from './protocols.mjs'
+import { AGENT_ROLES, FINDING_ID, MAX_OUTWARD_CHECKS, TIERS, markdownSection, mergeQuality, validateEnvelope, validOutwardReport, validQualityItem } from './protocols.mjs'
 import { LAUNCH_PENDING, deadRun, parsePidRecord, pidRecord, probeAlive, provenQuiet, writeRunPid } from './run-pid.mjs'
 import { claimPidFile, claimStopFile, recordDeadRun } from './run-died.mjs'
 import { checkpointGitEnv } from './checkpoint.mjs'
@@ -54,6 +54,7 @@ import { OnboardRefusal, requireLaneProject } from './onboard.mjs'
 import { admitLane, gitCommonDir, MAX_ACTIVE_LANES } from './active-lanes.mjs'
 import { reapLaneSeats } from './seat-reap.mjs'
 import { runEndCommand } from './run-end-command.mjs'
+import { foldOutwardChecks } from './outward-check.mjs'
 
 const HOME = dirname(dirname(fileURLToPath(import.meta.url)))
 const LEAN = join(HOME, 'crew', 'lean.mjs')
@@ -292,6 +293,7 @@ function finishCarries(prefix, blocking) {
 // The finish spec for a stop: the stop, the findings still open at that point of the journal, and the turn offset.
 function finishFor(d, taskDir, rows, stopped, before, plan, judge, reviewStart, laneOverlapStop) {
   const { subject, plan_path: planPath } = plan
+  const { turnOffset, checksSpent } = issuedTurns(d, taskDir, rows)
   const prefix = rows.slice(0, before)
   const rulings = prefix.findLast((row) => row.event === 'lead-rulings')?.rulings
   const blocking = finishFindings(rows, before, judge, reviewStart)
@@ -310,7 +312,7 @@ function finishFor(d, taskDir, rows, stopped, before, plan, judge, reviewStart, 
     ...(techLeadPass?.findings.length ? { techLeadPassFindings: techLeadPass.findings } : {}),
     ...(Array.isArray(rulings) && rulings.length ? { rulings } : {}),
     ...(overlapAccepted.length ? { overlapAccepted } : {}),
-    turnOffset: issuedTurns(d, taskDir, rows).turnOffset,
+    turnOffset, checksSpent,
   }
 }
 
@@ -382,13 +384,27 @@ function issuedTurns(d, taskDir, rows) {
     turnOffset = Math.max(turnOffset, n)
     if (match[1] === 'planner') plannerTurn = Math.max(plannerTurn, n)
   }
-  for (const row of rows) issued(row.id ?? row.parsed?.id)
+  const checks = new Set()
+  for (const row of rows) {
+    issued(row.id ?? row.parsed?.id)
+    const marked = row.outwardCheck === true ? [row.id] : row.event === 'stage-end' && ['outward-check', 'outward-rerun'].includes(row.stage) && Array.isArray(row.outcome?.checks)
+      ? row.outcome.checks.map((check) => check?.turnId) : []
+    for (const id of marked) if (typeof id === 'string' && /\.reviewer\.[1-9]\d*$/.test(id)) { checks.add(id); issued(id) }
+  }
   for (const name of d.readdirSync(taskDir)) issued(name)
   for (const role of AGENT_ROLES) {
     const dir = join(taskDir, 'lean', role)
-    if (d.existsSync(dir)) for (const name of d.readdirSync(dir)) issued(name)
+    if (d.existsSync(dir)) for (const name of d.readdirSync(dir)) {
+      issued(name)
+      if (role !== 'reviewer' || !/\.reviewer\.[1-9]\d*\.jsonl$/.test(name)) continue
+      try {
+        const header = JSON.parse(d.readFileSync(join(dir, name), 'utf8').split('\n', 1)[0])
+        if (header?.type === 'prompt' && typeof header.text === 'string' && header.outwardCheck !== true) continue
+      } catch { /* A damaged header might have issued a checker. Charge it. */ }
+      checks.add(name.slice(0, -'.jsonl'.length))
+    }
   }
-  return { turnOffset, plannerTurn }
+  return { turnOffset, plannerTurn, checksSpent: Math.min(MAX_OUTWARD_CHECKS, checks.size) }
 }
 
 // Only a planning attempt with no build evidence can reopen planning.
@@ -1081,7 +1097,7 @@ function publishedBodySeed(rows, last, publication, recordedTier, closeout = fal
   const original = history.findLastIndex((row) => samePr(row) && row.rebased !== true)
   const open = new Map(), consider = closeout ? null : new Map(), notes = [], reviewQuality = new Map(), closedDocs = new Set()
   const findingState = { open, consider, closedDocs, order: 0 }
-  let outward
+  let outward, outwardId
   const remember = (role, findings, closed) => mergeReviewFindings(findingState, role, {
     findings: findings.filter(hasFindingId), closed,
   }, { outward })
@@ -1159,7 +1175,12 @@ function publishedBodySeed(rows, last, publication, recordedTier, closeout = fal
           throw new FinishRefusal('finish-rebase-evidence', 'the journal has an invalid outward-review report')
         }
         outward = report
+        outwardId = row.id
         closedDocs.clear()
+      } else if (!closeout && row.event === 'stage-end' && ['outward-check', 'outward-rerun'].includes(row.stage) && Object.hasOwn(row.outcome ?? {}, 'checks')) {
+        const report = foldOutwardChecks(outward, outwardId, row.outcome, row.stage === 'outward-rerun')
+        if (!report) throw new FinishRefusal('finish-rebase-evidence', 'the journal has invalid outward-check results')
+        outward = report
       }
       if (i === readyAt && techImports.size) {
         // Legacy bodies omitted these carry seeds, but could list a re-reported finding.

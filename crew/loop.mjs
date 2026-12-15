@@ -1,7 +1,7 @@
 // Build: plan -> rebase -> build -> refresh base -> proof -> (suite || review) -> outward review -> PR.
 // Judge: plan -> rebase -> build -> refresh base -> proof -> suite -> (review || second review) -> outward review -> PR.
 // Finish: rebase -> builder triage -> refresh base -> proof -> review -> suite -> [outward review] -> commit -> rebase.
-// After outward review, one builder turn for open should-fixes and docs repeats the build checks.
+// After outward review, check non-doc items; one open-findings turn repeats the build checks.
 // All tiers run configured fast checks after the builder and first-round base refresh, before proof.
 // Only the first check round refreshes the base before proof.
 // A pre-check move snapshots, rebases and uncommits the build for a full, counted review.
@@ -42,7 +42,8 @@ import { HEX_OID, buildHow, describeError as describe, finishFindingRole, GIT_ST
 import { readLaneOverlap } from './lane-overlap.mjs'
 import { ONBOARD_REASONS, OnboardRefusal, requireLaneProject, validEnvironmentSignatures, validProtectedPaths, validSuiteGate } from './onboard.mjs'
 import { prepareBaseProof, PROOF_TIMEOUT_DEFAULT_MS, proveTests, splitCommand, withBaseWorktree } from './proof.mjs'
-import { TIERS, AGENT_ROLES, FINDING_SEVERITIES, markdownSection, mergeQuality, runOverrideDefects, validateEnvelope, validOutwardReport, validQualityItem } from './protocols.mjs'
+import { foldOutwardChecks, outwardCheckTree } from './outward-check.mjs'
+import { TIERS, AGENT_ROLES, FINDING_SEVERITIES, MAX_OUTWARD_CHECKS, markdownSection, mergeQuality, runOverrideDefects, validateEnvelope, validOutwardReport, validQualityItem } from './protocols.mjs'
 
 export const DEFAULT_ROUNDS = 2
 const MAX_ENVELOPE_REPAIRS = 1
@@ -153,7 +154,7 @@ const strings = (v) => Array.isArray(v) && v.every(text)
 const plainObject = (v) => object(v) && (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null)
 const baseProofUnmeasured = (reason) => reason === 'base-build-unmeasured' || reason === 'base-report-malformed'
 
-function outwardOutcome({ checked, turnError, turnReason, repoViolation, providerKind, raw, parseError }, priorFindings, { open, consider }) {
+function outwardFailure({ checked, turnError, turnReason, repoViolation, providerKind, raw, parseError }, id) {
   let reason = null
   if (repoViolation) reason = 'integrity-check-failed'
   else if (providerKind === 'authentication_failed') reason = 'authentication-failed'
@@ -163,7 +164,15 @@ function outwardOutcome({ checked, turnError, turnReason, repoViolation, provide
   else if (raw === null) reason = 'return-unreadable'
   else if (!text(raw) || !raw.trim()) reason = 'return-empty'
   else if (parseError) reason = 'return-invalid-json'
-  else if (checked.defects.length) reason = 'report-refused'
+  else if (id && checked.envelope?.id !== id && typeof checked.envelope?.id === 'string') reason = 'return-wrong-id'
+  else if (id && checked.envelope?.status !== 'done' && typeof checked.envelope?.status === 'string') reason = 'return-not-done'
+  else if (checked.defects.length || !checked.envelope) reason = 'report-refused'
+  return reason
+}
+
+function outwardOutcome(attempt, priorFindings, { open, consider }) {
+  const { checked } = attempt
+  const reason = outwardFailure(attempt)
   if (reason) return { status: 'unmeasured', reason, report: { items: null, reason, docsIds: [] } }
 
   const items = checked.envelope.details.items
@@ -375,13 +384,18 @@ export function commitBody({ source, isFinish, tier, stop, finishReviews, measur
 }
 
 function renderLaneBody({ spec, tier, open, outward, closedDocs, reviewQuality, fastMeasurements, provedTests, lastProved, republish, recheckSkip, reviewScope, currentBase, planSummary, subject, builderSummary, isFinish, stop, finishReviews, ciGate, fixedPlan, testsRequired, suiteLines, planSections, head, ci }) {
-  let docIndex = 0
+  let docIndex = 0, checkIndex = 0
   const outwardLines = tier === 'mechanical' ? [] : ['', '## Outward review', ...(!outward
     ? ['Not measured: no outward review was recorded.'] : outward.items === null
     ? [`Not measured: ${outward.reason}.`]
     : outward.items.length === 0 ? ['No items.'] : outward.items.map((item) => {
-      const resolved = item.kind === 'docs' && closedDocs.has(outward.docsIds[docIndex++])
-      return `- ${oneLine(item.id)} (${item.kind}${resolved ? ', resolved' : ''}): ${oneLine(item.location)} <> ${oneLine(item.other)}: ${oneLine(item.summary)} Fix: ${oneLine(item.fix)}`
+      const docs = item.kind === 'docs', resolved = docs && closedDocs.has(outward.docsIds[docIndex++])
+      const check = docs ? null : outward.checks?.[checkIndex++]
+      const state = resolved ? ', resolved' : !check ? '' : check.verdict === 'refuted' ? ', refuted (not run)'
+        : check.verdict === 'unverified' ? `, unverified: ${check.reason}`
+          : `, reproduced, ${check.repro.writer === null ? 'no writer named' : check.repro.rerun?.state === 'green' ? 'resolved' : 'not fixed'}`
+      const cited = check?.verdict === 'refuted' ? `${oneLine(check.citation)}: ` : ''
+      return `- ${oneLine(item.id)} (${item.kind}${state}): ${cited}${oneLine(item.location)} <> ${oneLine(item.other)}: ${oneLine(item.summary)} Fix: ${oneLine(item.fix)}`
     }))]
   if (tier !== 'mechanical' && outward?.dropped) {
     const { count, reasons } = outward.dropped
@@ -469,7 +483,7 @@ async function measureRecheckScope({ committed, rebased, republish, currentBase,
 }
 
 // Run the seat, then read the issued path back, parse it and validate it in full.
-async function runSeatAttempt(asked, { role, id, returnPath, tier, outwardReview, reviewAssignment, earlierFindings, earlierIds, outward, openFindingsFix, fixedPlan, d, fingerprint, prepareProof, emit, planArtifact }) {
+async function runSeatAttempt(asked, { role, id, returnPath, tier, outwardReview, outwardCheck, afterTurn, reviewAssignment, earlierFindings = [], earlierIds, outward, openFindingsFix, fixedPlan, d, fingerprint, prepareProof, emit, planArtifact }) {
   let failure = null
   let parsed = null, parseError = null
   let recording = null, turnError = null, turnReason = null, routed = false, repoViolation = false, providerKind = null, method = null
@@ -479,7 +493,7 @@ async function runSeatAttempt(asked, { role, id, returnPath, tier, outwardReview
   try { started = d.now() } catch {}
   let turnAfter = null
   try {
-    const preparing = prepareProof()
+    const preparing = prepareProof?.()
     if (preparing) await preparing
     try { recording = await d.runSeat(asked, { emit }) } finally {
       try { ended = d.now() } catch {}
@@ -497,32 +511,36 @@ async function runSeatAttempt(asked, { role, id, returnPath, tier, outwardReview
     if (repoViolation) failure = { reason: 'seat-unmeasured', error: turnError }
   }
   let raw = null
-  if (!failure) try { raw = await d.readFile(returnPath, 'utf8') } catch (error) { failure = { reason: 'seat-unmeasured', error: describe(error) } }
+  if (outwardCheck && (!await afterTurn() || turnError || recording?.teardown !== 'proven' || recording?.outwardCheckIssued !== true)) failure ??= { reason: 'seat-unmeasured' }
+  if (!failure) try {
+    if (outwardCheck && (!(await d.lstat(returnPath)).isFile() || await d.realpath(returnPath) !== join(await d.realpath(dirname(returnPath)), `${role}-${id.split('.').at(-1)}.json`))) throw new Error('unsafe checker return path')
+    raw = await d.readFile(returnPath, 'utf8')
+  } catch (error) { failure = { reason: 'seat-unmeasured', error: describe(error) } }
   if (!failure && (typeof raw !== 'string' || raw.trim() === '')) failure = { reason: 'seat-unmeasured', error: { code: null, message: 'the seat returned an empty file' } }
   if (!failure) {
     try { parsed = JSON.parse(raw) } catch (error) { parseError = error.message; failure = { reason: 'envelope-refused', error: describe(error) } }
   }
-  const checked = failure ? { envelope: null, defects: [] } : validateEnvelope(role, parsed, { outwardReview, prior: earlierFindings.filter((finding) => finding?.severity === 'must-fix').map((finding) => finding.id) })
+  const checked = failure ? { envelope: null, defects: [] } : validateEnvelope(role, parsed, { outwardReview, outwardCheck, prior: earlierFindings.filter((finding) => finding?.severity === 'must-fix').map((finding) => finding.id) })
   if (reviewAssignment && checked.envelope?.status === 'done' && checked.defects.length === 0) {
     for (const { id } of checked.envelope.details.closed ?? []) {
       if (!earlierIds.has(id)) checked.defects.push(`closed finding ${id} is not in this assignment's feedback`)
     }
   }
-  if (role === 'reviewer' && !outwardReview && checked.envelope?.status === 'done' && checked.defects.length === 0) {
+  if (role === 'reviewer' && !outwardReview && !outwardCheck && checked.envelope?.status === 'done' && checked.defects.length === 0) {
     for (const { id } of checked.envelope.details.findings) {
       if (outward?.docsIds.includes(id)) checked.defects.push(`finding ${id} is reserved for outward docs; close it with evidence or omit it`)
     }
   }
   if (typeof checked.envelope?.id === 'string' && checked.envelope.id !== '' && checked.envelope.id !== id) checked.defects.push(`id must be the issued id ${id}`)
   try {
-    await emit('seat-turn', { ...seatTurnRow({ role, id: asked.id, recording, turnError, parsed, started, ended, turnBefore, turnAfter }), ...(openFindingsFix ? { openFindingsFix: true } : {}) })
+    await emit('seat-turn', { ...seatTurnRow({ role, id: asked.id, recording, turnError, parsed, started, ended, turnBefore, turnAfter }), ...(openFindingsFix ? { openFindingsFix: true } : {}), ...(outwardCheck ? { counted: false, ...(recording?.outwardCheckIssued ? { outwardCheck: true } : {}), teardown: recording?.teardown ?? null } : {}) })
   } catch { /* journal measurements must not affect the turn */ }
   if (!fixedPlan && tier === 'mechanical' && role === 'builder' && checked.envelope?.status === 'done' && checked.envelope.details && !Object.hasOwn(checked.envelope.details, 'subject')) checked.defects.push('details.subject is required on a mechanical lane for the commit and PR')
   if (role === 'planner' && checked.envelope?.status === 'done' && checked.defects.length === 0 && Object.hasOwn(checked.envelope.details, 'plan_path')) {
     const { defect } = await planArtifact(checked.envelope.details.plan_path)
     if (defect) checked.defects.push(defect)
   }
-  return { failure, parsed, raw, parseError, checked, turnError, turnReason, routed, repoViolation, providerKind, method, turnBefore, turnAfter }
+  return { failure, parsed, raw, parseError, checked, turnError, turnReason, routed, repoViolation, providerKind, method, turnBefore, turnAfter, ...(outwardCheck ? { recording } : {}) }
 }
 
 const questionFeedback = { id: 'escalate-no-question', summary: 'Name the decision needed from the operator in details.question.' }
@@ -621,6 +639,7 @@ export async function runLoop(spec, deps = {}) {
     && (fin.techLeadPassFindings === undefined || (fin.techLeadPassTree !== undefined && Array.isArray(fin.techLeadPassFindings)
       && fin.techLeadPassFindings.every((finding) => validOpenFinding('tech-lead', finding))))
     && Number.isSafeInteger(fin.turnOffset) && fin.turnOffset >= 0
+    && (fin.checksSpent === undefined || (Number.isSafeInteger(fin.checksSpent) && fin.checksSpent >= 0 && fin.checksSpent <= MAX_OUTWARD_CHECKS))
     && (fin.filesInScope == null || strings(fin.filesInScope))
     && (fin.overlapAccepted === undefined || (Array.isArray(fin.overlapAccepted) && fin.overlapAccepted.every((pair) => text(pair?.holder) && text(pair?.path))))
     && (fin.testsRequired === undefined || typeof fin.testsRequired === 'boolean')
@@ -680,6 +699,7 @@ export async function runLoop(spec, deps = {}) {
   const last = {}
   const context = new AsyncLocalStorage()
   let turn = finishEntry ? fin.turnOffset : 0
+  let checksSpent = finishEntry ? fin.checksSpent ?? 0 : 0
   let planningEntry = Boolean(planning)
   let progressTurns = 0
   let builderMark = null, consultMustFix = null
@@ -712,7 +732,12 @@ export async function runLoop(spec, deps = {}) {
   let reservePending = false, reserveSpent = false, reserveBase = null
   let secondFindings = []
   let reviewedTree = null, recheckScope = null
-  let outward = bodySeed?.outward
+  let outward = bodySeed?.outward, outwardId, scratch
+  const disposeScratch = async () => {
+    const previous = scratch
+    scratch = undefined
+    return previous?.dispose()
+  }
   const closedDocs = new Set(bodySeed?.closedDocs)
   const findingState = { open: new Map(), consider: new Map(), closedDocs, order: 0 }
   const { open: openFindings, consider: considerFindings } = findingState
@@ -1101,7 +1126,7 @@ export async function runLoop(spec, deps = {}) {
         if (outwardReview) {
           const outcome = outwardOutcome(latest, priorFindings, findingState)
           await observe(latest, { outwardReview: true, report: outcome.report })
-          return outcome
+          return { ...outcome, id }
         }
         const firstBefore = latest.turnBefore
         for (;;) {
@@ -1681,7 +1706,7 @@ export async function runLoop(spec, deps = {}) {
     }
     const finishReviews = []
     let firstCheck = !republish
-    let openFix = null
+    let openFix = null, rerunOutward = false
     let repairing = false, recheck = false, rechecks = 0, uncountedReview = false, retryAfterPrediction = false
     let enteringRepublish = Boolean(republish), candidate = null, candidatePaths, reviewMeasured = republish?.reviewed, reviewScope, fastHead
     let committed = republish ? { head: republish.expectedHead } : null
@@ -1700,10 +1725,79 @@ export async function runLoop(spec, deps = {}) {
       candidate = null
       return uncommit(currentBase)
     }
+    const writeTree = (name) => callCheck(name, d.run, { cwd, command: 'git', args: ['write-tree'] }, { command: true })
     const readTreeOid = async () => {
-      const tree = await stage('checked-tree', () => callCheck('checked-tree', d.run, { cwd, command: 'git', args: ['write-tree'] }, { command: true }))
+      const tree = await stage('checked-tree', () => writeTree('checked-tree'))
       const oid = tree.status === 'green' && typeof tree.stdout === 'string' ? tree.stdout.trim() : ''
       return HEX_OID.test(oid) ? { oid, tree } : { halt: await stop('paths-unmeasured', tree) }
+    }
+    const outwardItems = () => outward?.items?.filter(({ kind }) => kind !== 'docs') ?? []
+    const admitted = (check) => check?.verdict === 'reproduced' && check.repro.writer !== null
+    const checkOutward = async (rerun) => {
+      let integrity, before
+      const guarded = async () => {
+        if (integrity) return false
+        const head = await readBuildHead(), tree = await writeTree('outward-checked-tree'), state = await fingerprint()
+        const index = tree.status === 'green' && typeof tree.stdout === 'string' ? tree.stdout.trim() : null
+        if (!head.valid || !validOid(index) || state === null) integrity = { reason: 'paths-unmeasured', head: head.measured, tree }
+        else if (head.oid !== buildBase) integrity = { reason: 'head-moved', base: buildBase, head: head.oid }
+        else if (index !== checkedTree || (before !== undefined && state !== before)) integrity = { reason: 'dirty-worktree', tree, fingerprintChanged: before !== undefined && state !== before }
+        before ??= state
+        return !integrity
+      }
+      const checks = []
+      const outcome = await stage(rerun ? 'outward-rerun' : 'outward-check', async () => {
+        for (const [at, item] of outwardItems().entries()) {
+          if (rerun && !admitted(outward.checks[at])) { checks.push(outward.checks[at]); continue }
+          if (!rerun && (scratch?.keep() || checksSpent >= MAX_OUTWARD_CHECKS)) {
+            checks.push({ verdict: 'unverified', reason: scratch?.keep() ? 'cleanup-unproven' : 'over-limit' })
+            continue
+          }
+          if (!await guarded()) break
+          scratch ??= outwardCheckTree({ cwd, taskDir: spec.taskDir, timeoutMs: spec.proofTimeoutMs, runCommand: (input) => d.run({ ...input, lane: spec.id }), onWorktreeSetup, ...proofPolicy })
+          const why = await scratch.prepare(checkedTree, buildBase, rerun)
+          if (!await guarded()) break
+          if (rerun) {
+            const check = outward.checks[at]
+            const result = why ? { state: null, reason: why } : await scratch.rerun(check.repro)
+            if (!await guarded()) break
+            checks.push({ ...check, repro: { ...check.repro, rerun: result } })
+            continue
+          }
+          if (why) { checks.push({ verdict: 'unverified', reason: why }); continue }
+          const id = `${spec.id}.reviewer.${++turn}`, returnPath = join(spec.taskDir, `reviewer-${turn}.json`), role = 'reviewer'
+          const latest = await runSeatAttempt({ role, id, tier, seat: seats.reviewer, returnPath, outwardCheck: { item, cwd: scratch.cwd, runner: scratch.runner() } }, {
+            role, id, returnPath, tier, outwardCheck: true, afterTurn: guarded, d, emit,
+          })
+          const issued = latest.recording?.outwardCheckIssued === true
+          if (issued) checksSpent++
+          await emit('envelope', { role, id, returnPath, parsed: latest.parsed, defects: latest.checked.defects, error: latest.failure?.error ?? null,
+            turnError: latest.turnError, counted: false, ...(issued ? { outwardCheck: true } : {}) })
+          if (latest.recording?.teardown !== 'proven' && !(latest.turnError && latest.recording?.teardown === 'not-started')) scratch.retire()
+          if (integrity) break
+          const reason = issued ? outwardFailure(latest, id) : 'turn-failed'
+          let check
+          if (scratch.keep()) check = { verdict: 'unverified', reason: 'cleanup-unproven' }
+          else if (reason) {
+            await scratch.restore()
+            check = { verdict: 'unverified', reason: scratch.keep() ? 'cleanup-unproven' : reason }
+          } else {
+            const details = latest.checked.envelope.details
+            check = await scratch.confirm(details.verdict === 'unverified' ? { ...details, reason: 'not-reached' } : details, id)
+          }
+          if (!await guarded()) break
+          checks.push({ ...check, ...(issued ? { turnId: id } : {}) })
+        }
+        if (scratch && !integrity && (rerun || !checks.some(admitted))) {
+          const disposed = await disposeScratch()
+          if (disposed) await emit('check', { check: 'outward-cleanup', result: disposed })
+          await guarded()
+        }
+        return integrity ? { status: 'unmeasured', reason: integrity.reason } : { status: 'done', reason: null, outwardId, checks }
+      })
+      if (integrity) return stop(integrity.reason, integrity)
+      outward = foldOutwardChecks(outward, outwardId, outcome, rerun) ?? outward
+      return null
     }
     const recordReviewed = ({ verdict, findings }, role = 'reviewer', uncounted = false) => emit('verdict', {
       status: 'reviewed', ...(role === 'tech-lead' ? { role } : {}), verdict, findings, ...(uncounted ? { counted: false } : {}),
@@ -2107,13 +2201,26 @@ export async function runLoop(spec, deps = {}) {
     const scan = tier !== 'mechanical' && !published && !republish && outward === undefined
     if (scan) {
       await stage('outward-review', async () => {
-        const { report, ...outcome } = await seatTurn('reviewer', [], { outwardReview: true, free: true })
+        const { report, id, ...outcome } = await seatTurn('reviewer', [], { outwardReview: true, free: true })
         outward = report
+        outwardId = id
         return outcome
       })
-      const { head, halt } = await requireBuildHead()
+      const hasItems = outwardItems().length > 0
+      if (!hasItems || checksSpent >= MAX_OUTWARD_CHECKS) {
+        const { head, halt } = await requireBuildHead()
+        if (halt) return halt
+        if (head !== buildBase) return stop('head-moved', { base: buildBase, head })
+      }
+      if (hasItems) {
+        const halt = await checkOutward(false)
+        if (halt) return halt
+      }
+    }
+    if (rerunOutward) {
+      rerunOutward = false
+      const halt = await checkOutward(true)
       if (halt) return halt
-      if (head !== buildBase) return stop('head-moved', { base: buildBase, head })
     }
     // The commit names what git reports changed now, never a list the caller wrote before the build.
     const status = await readStatus('paths')
@@ -2138,6 +2245,16 @@ export async function runLoop(spec, deps = {}) {
     if (scan) {
       const batch = displayFindings(openFindings).map(({ role, finding }) => ({ ...finding, role }))
       batch.push(...openDocs())
+      const taken = new Set(batch.map(({ id }) => id))
+      for (const [at, item] of outwardItems().entries()) {
+        const check = outward.checks?.[at]
+        if (!admitted(check)) continue
+        let id = `outward-repro-${check.turnId.split('.').at(-1)}`
+        while (taken.has(id)) id += '_'
+        taken.add(id)
+        batch.push({ ...item, id, outwardId: item.id, severity: 'should-fix', repro: scratch.feedback(check.repro) })
+        rerunOutward = true
+      }
       if (batch.length) {
         feedback = withGuidance(batch)
         openFix = 'builder'
@@ -2436,6 +2553,9 @@ export async function runLoop(spec, deps = {}) {
     }
   } catch (error) {
     return stop('runner-threw', { threw: describe(error) })
+  } finally {
+    const disposed = await disposeScratch()
+    if (disposed) await emit('check', { check: 'outward-cleanup', result: disposed })
   }
   })()
   return unwritten ? { ...result, journal: { unwritten, error: journalError } } : result

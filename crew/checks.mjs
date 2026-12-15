@@ -7,6 +7,7 @@ import { join, resolve } from 'node:path'
 import { GIT_STATUS_ARGS, HEX_OID, describeError, githubRepo, parseStatus, validOid, worktreeRegistered } from './lane-core.mjs'
 import { sampledBudget } from './host-sleep.mjs'
 import { acquireSuiteLock } from './suite-lock.mjs'
+import { literalRelative } from './protocols.mjs'
 
 export const FINISH_REVIEW_ROUNDS = 3
 export const DIRTY_PATHS_MAX = 40
@@ -206,11 +207,7 @@ export async function runSuite({ cwd, command, args = [], timeoutMs = DEFAULT_TI
   return { ...result, ...wait }
 }
 
-// A literal repo-relative path: no absolute, backslash, NUL, empty, dot, dotdot or .git segment.
-export function literalRelative(file) {
-  if (file === '' || file.startsWith('/') || /[\\\0]/.test(file)) return false
-  return file.split('/').every((part) => part !== '' && part !== '.' && part !== '..' && part.toLowerCase() !== '.git')
-}
+export { literalRelative }
 
 export const validGenerated = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
   && Array.isArray(v.paths) && v.paths.length > 0 && v.paths.every((path) => typeof path === 'string' && literalRelative(path.endsWith('/') ? path.slice(0, -1) : path) && !/[*?\[\]]/.test(path))

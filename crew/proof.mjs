@@ -135,14 +135,16 @@ function nearestTitle(candidates, title) {
   return best === undefined ? [] : [best]
 }
 
+export const nodeTestCommand = (files) => [process.execPath, '--test', `--test-reporter=${new URL('./proof-reporter.mjs', import.meta.url).href}`, '--test-reporter-destination=stdout', ...files.map((file) => file.startsWith('-') ? `./${file}` : file)]
 export async function testEvents({ cwd, files, timeoutMs }, deps = {}) {
-  const run = await (deps.runSuite ?? runSuite)({ cwd, command: process.execPath, args: ['--test', `--test-reporter=${new URL('./proof-reporter.mjs', import.meta.url).href}`, '--test-reporter-destination=stdout', ...files], timeoutMs })
+  const [command, ...args] = nodeTestCommand(files)
+  const run = await (deps.runSuite ?? runSuite)({ cwd, command, args, timeoutMs })
   const events = run.stdout.split('\n').flatMap((line) => { try { return [JSON.parse(line)] } catch { return [] } })
   return { status: run.status, reason: run.reason, events, stdout: run.stdout, stderr: run.stderr, ...addSleepCredit({}, run) }
 }
 
 // Refuse symlinked parents as well as the final path, including in the checkout.
-function safePath(root, file, required) {
+export function safePath(root, file, required) {
   let path = root
   const parts = file.split('/')
   for (let i = 0; i < parts.length; i++) {
@@ -190,7 +192,7 @@ const unmeasured = (reason) => ({ status: 'unmeasured', reason })
 export const missingProjectSnapshot = (spec) => Object.hasOwn(spec, 'onboarded') && spec.project == null
   ? { ...unmeasured('not-onboarded'), detail: 'no saved project snapshot; restart the lane from its brief' } : null
 
-function proofConfig(input) {
+export function proofConfig(input) {
   const missing = missingProjectSnapshot(input)
   if (missing) return missing
   const { project, projectDir } = input
@@ -240,7 +242,7 @@ export function scratchWorktree({ cwd, timeoutMs, runCommand, prefix, leaf, cano
   return tree
 }
 
-function baseWorktree({ cwd, base, timeoutMs, runCommand, onWorktreeSetup, signal, config, canonical }) {
+export function baseWorktree({ cwd, base, timeoutMs, runCommand, onWorktreeSetup, signal, config, canonical, probeAdd = false }) {
   // Use a checkout like the build's, so an environment difference (a missing .git, for one) cannot supply the red.
   const tree = scratchWorktree({ cwd, timeoutMs, runCommand, prefix: 'crew-proof-', leaf: 'base', canonical, gitOptions: ['--no-replace-objects'], signal })
   let disposal
@@ -266,7 +268,7 @@ function baseWorktree({ cwd, base, timeoutMs, runCommand, onWorktreeSetup, signa
     }
   }
   // An interrupted add can leave a registration even before writing the checkout's .git file.
-  const probe = signal && adding ? async (root) => {
+  const probe = (signal || probeAdd) && adding ? async (root) => {
     const list = await runCommand({ cwd, command: 'git', args: ['worktree', 'list', '--porcelain', '-z'], timeoutMs })
     return list?.status === 'green' ? worktreeRegistered(list.stdout, root) : null
   } : undefined
@@ -274,7 +276,7 @@ function baseWorktree({ cwd, base, timeoutMs, runCommand, onWorktreeSetup, signa
     const failure = await tree.dispose(existsSync, probe)
     return failure ? { ...unmeasured('cleanup-unproven'), kept: failure.kept } : null
   })
-  return { ready, run, setup, dispose }
+  return { ready, run, setup, dispose, get keep() { return tree.keep }, retire() { tree.keep = true } }
 }
 
 async function useBaseWorktree(options, work) {
@@ -316,7 +318,7 @@ async function resolveProofBase(run, cwd, base, timeoutMs) {
     return result.status === 'green' && HEX_OID.test(sha) ? sha : null
   } catch { return null }
 }
-const matchedIndex = (file, entries) => entries.findIndex((e) => matchesGlob(file, e.match))
+export const matchedIndex = (file, entries) => entries.findIndex((e) => matchesGlob(file, e.match))
 const matchedBuilds = (tests, entries) => new Set(tests.map(({ file }) => matchedIndex(file, entries)).filter((i) => entries[i]?.build))
 const testPaths = ({ file, support }) => [file, ...(support ?? [])]
 const testKey = (test) => JSON.stringify(testPaths(test))
@@ -470,10 +472,16 @@ function classifyBaseFailure(test, run, copied) {
   return [...copied].some(names) ? 'base-does-not-build' : 'base-build-unmeasured'
 }
 
+export const entryTestCommand = (entry, { file, title }, report, projectDir) => entryCommand(entry.run, { ...entryValues(file, title, report), projectDir })
+export const nodeTitleHits = (events, dir, { file, title }) => events.filter((e) => {
+  if (e?.name !== title || typeof e.file !== 'string') return false
+  try { return relative(realpathSync(dir), realpathSync(e.file)).split(sep).join('/') === file } catch { return false }
+})
+
 async function runnerSide(row, side, { entry, checkout, report, test, copied }, { cwd, baseRef, timeoutMs, runCommand, projectDir }) {
   const { root, run: runInTree } = checkout, dir = side === 'base' ? root : cwd
   const values = { ...entryValues(row.file, row.title, report), projectDir }
-  const [command, ...args] = entryCommand(entry.run, values)
+  const [command, ...args] = entryTestCommand(entry, row, report, projectDir)
   const run = await runInTree({ cwd: dir, command, args, timeoutMs }, runCommand)
   if (run.status === 'unmeasured') { row[side] = { state: null, reason: run.reason }; row.reason = run.reason; return false }
   const { bytes, xml, events } = readJUnitReport(report)
@@ -503,10 +511,6 @@ async function runnerSide(row, side, { entry, checkout, report, test, copied }, 
 async function nodeTestRows(rows, fallback, { cwd, timeoutMs, runCommand }) {
   for (const [file, fileRows] of Map.groupBy(rows, (row) => row.file)) {
     const { root, run: runBase } = fallback
-    const hits = (events, dir, row) => events.filter((e) => {
-      if (e?.name !== row.title || typeof e.file !== 'string') return false
-      try { return relative(realpathSync(dir), realpathSync(e.file)).split(sep).join('/') === row.file } catch { return false }
-    })
     const runs = {}
     for (const [side, dir] of [['base', root], ['build', cwd]]) {
       const commandRunner = side === 'base' ? (spec) => runBase(spec, runCommand) : runCommand
@@ -516,11 +520,11 @@ async function nodeTestRows(rows, fallback, { cwd, timeoutMs, runCommand }) {
         break
       }
       runs[side] = run.events
-      for (const row of fileRows) row[side] = testState(hits(run.events, dir, row))
+      for (const row of fileRows) row[side] = testState(nodeTitleHits(run.events, dir, row))
     }
     if (!runs.build) continue
     for (const row of fileRows) {
-      const a = hits(runs.base, root, row), b = hits(runs.build, cwd, row)
+      const a = nodeTitleHits(runs.base, root, row), b = nodeTitleHits(runs.build, cwd, row)
       const identity = a.length === 1 && b.length === 1 && Number.isInteger(a[0].line) && Number.isInteger(a[0].column) && a[0].line === b[0].line && a[0].column === b[0].column
       row.proven = row.base.state === 'red' && row.build.state === 'green' && identity
       row.reason = row.proven ? null : row.base.state !== 'red' ? 'proof-not-red-on-base' : 'proof-not-green'

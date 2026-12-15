@@ -33,6 +33,8 @@ export function readCloseoutMode({ lane, dir }) {
 const ROLE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$/
 const PREFIX = 'lean:'
 const nonEmpty = (value) => typeof value === 'string' && value.trim() !== ''
+const seatCut = /(?:^|[^\w-])acp-(?:seat-deadline|permission-stall)(?![\w-])/
+const phaseRows = (rows) => rows.filter((row) => row.event !== 'start-locator' && !baseCiCheck(row))
 // Seat stages follow the stage(...seatTurn(...)) calls in crew/loop.mjs.
 const SEAT_STAGES = { plan: 'planner', replan: 'planner', build: 'builder', 'suite-repair': 'builder', 'ci-repair': 'builder', conflict: 'builder', review: 'reviewer', 'outward-review': 'reviewer', 'outward-check': 'reviewer', lead: 'lead', 'second-review': 'tech-lead' }
 const BILLED_FIELDS = ['billed_input_tokens', 'billed_output_tokens', 'billed_cache_write_tokens', 'billed_cache_read_tokens']
@@ -332,6 +334,16 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
     return out
   }
 
+  function seatSessionFiles(roleDir, role) {
+    const turn = new RegExp(`^([A-Za-z0-9._-]+\\.${role}\\.([0-9]+))((?:\\.[A-Za-z0-9-]+)*)\\.jsonl$`)
+    return dirs(roleDir).flatMap((name) => {
+      const match = name.match(turn)
+      if (!match) return []
+      const [, id, number, suffix] = match
+      return [{ name, id, number: Number(number), suffixes: suffix.split('.') }]
+    })
+  }
+
   // Seat recordings of one role, numeric turn order, confined to the resolved lane.
   function readSeatSessions(found, role) {
     if (typeof role !== 'string' || !ROLE.test(role)) return { status: 400, error: `${JSON.stringify(role)} is not a member of lane ${found.lane}` }
@@ -341,13 +353,9 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
       if (!Object.hasOwn(members, role)) return { status: 400, error: `${JSON.stringify(role)} is not a member of lane ${found.lane}` }
     }
     const roleDir = join(found.dir, 'task', LEAN_SESSIONS_DIR, role)
-    const turn = new RegExp(`^[A-Za-z0-9._-]+\\.${role}\\.([0-9]+)((?:\\.[A-Za-z0-9-]+)*)\\.jsonl$`)
-    const files = dirs(roleDir).flatMap((name) => {
-      const match = name.match(turn)
-      if (!match) return []
-      const suffixes = match[2].split('.')
-      return [[Number(match[1]), (suffixes.includes('repair') ? 2 : 0) + (suffixes.includes('rerun') ? 1 : 0), Number(suffixes.find((s) => /^retry-[1-9]\d*$/.test(s))?.slice(6) ?? 0), name]]
-    }).sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2] || (a[3] < b[3] ? -1 : a[3] > b[3] ? 1 : 0))
+    const files = seatSessionFiles(roleDir, role).map(({ name, number, suffixes }) =>
+      [number, (suffixes.includes('repair') ? 2 : 0) + (suffixes.includes('rerun') ? 1 : 0), Number(suffixes.find((s) => /^retry-[1-9]\d*$/.test(s))?.slice(6) ?? 0), name],
+    ).sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2] || (a[3] < b[3] ? -1 : a[3] > b[3] ? 1 : 0))
     const sessions = [], errors = []
     for (const [, , , name] of files) {
       const path = join(roleDir, name)
@@ -396,8 +404,12 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
     return { status: 'unknown', reason: outcome == null ? 'stage-end records no outcome' : 'stage-end outcome records no status' }
   }
 
-  function foldPhases(rows, ciSnapshots) {
+  function foldPhases(rows, ciSnapshots, detail) {
     const phases = [], openPhases = []
+    const addPhase = (row, phase) => {
+      phases.push(phase)
+      detail?.byId.set(phase.id, { index: row.index })
+    }
     let latest_stage = null
     for (const row of rows) {
       const at = rowTime(row.at)
@@ -405,12 +417,13 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
       if (stage && row.event !== 'ci-progress') latest_stage = stage
       if (row.event === 'stage-start' && stage) {
         const phase = { id: phases.length + 1, name: stage, status: 'running', checks: [], started_at: at, ended_at: null }
-        phases.push(phase); openPhases.push(phase)
+        addPhase(row, phase); openPhases.push(phase)
       } else if (row.event === 'stage-end' && stage) {
         const index = openPhases.findLastIndex((entry) => entry.name === stage)
         const phase = index < 0 ? phases.findLast((entry) => entry.name === stage && entry.status === 'running') : openPhases.splice(index, 1)[0]
         const outcome = stageOutcome(row.outcome)
-        if (phase) { Object.assign(phase, outcome); phase.ended_at = at } else phases.push({ id: phases.length + 1, name: stage, ...outcome, checks: [], started_at: null, ended_at: at })
+        if (phase) { Object.assign(phase, outcome); phase.ended_at = at }
+        else addPhase(row, { id: phases.length + 1, name: stage, ...outcome, checks: [], started_at: null, ended_at: at })
       } else if (row.event === 'envelope' && stage && nonEmpty(row.role)) {
         const phase = phases.findLast((entry) => entry.name === stage)
         if (phase) phase.role = row.role
@@ -426,18 +439,53 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
           ...(row.check === 'proof' && validTimeout(row.retryOfTimeoutMs) ? { retryOfTimeoutMs: row.retryOfTimeoutMs } : {}),
           ...(row.check === 'fast-check' && row.retry === true ? { retry: true } : {}) }
         if (phase) phase.checks.push(check)
-        else phases.push({ id: phases.length + 1, name: stage, status: 'running', checks: [check], started_at: null, ended_at: null })
+        else addPhase(row, { id: phases.length + 1, name: stage, status: 'running', checks: [check], started_at: null, ended_at: null })
       } else if (row.event === VERDICT_EVENT && stage && !phases.some((entry) => entry.name === stage)) {
-        phases.push({ id: phases.length + 1, name: stage, status: nonEmpty(row.status) ? row.status : 'unknown', checks: [], started_at: null, ended_at: null })
+        addPhase(row, { id: phases.length + 1, name: stage, status: nonEmpty(row.status) ? row.status : 'unknown', checks: [], started_at: null, ended_at: null })
+      }
+      const stopped = row.event === VERDICT_EVENT && row.status === 'stopped'
+      const seat = row.event === 'seat-turn' || row.event === 'envelope'
+      if (detail && stage && (stopped || seat || row.event === 'check')) {
+        // An inner occurrence may already have ended while the outer one is still writing.
+        const phase = openPhases.findLast((entry) => entry.name === stage) ?? phases.findLast((entry) => entry.name === stage)
+        const evidence = detail.byId.get(phase?.id)
+        if (evidence && row.event === 'check') (evidence.check_indices ??= []).push(row.index)
+        else if (evidence && stopped) evidence.stop = nonEmpty(row.reason) ? row.reason : 'stopped'
+        else if (evidence && seat) {
+          const values = row.event === 'seat-turn' ? [row.stop_reason] : [row.turnError?.code, row.turnError?.message]
+          if (values.some((value) => typeof value === 'string' && seatCut.test(value))) evidence.cut = true
+          if (detail.rerun(row)) evidence.rerun = true
+        }
       }
       // Attach snapshots at their journal position, before fields from later rows.
-      if (ciSnapshots.has(row)) {
+      if (ciSnapshots?.has(row)) {
         const phase = phases.findLast((entry) => entry.name === stage)
         if (phase) phase.ci_checks = ciSnapshots.get(row)
       }
     }
     const open_stages = openPhases.map((phase) => phase.name)
     return { phases, open_stages, latest_stage: open_stages.at(-1) ?? latest_stage }
+  }
+
+  function readStageEvidence(found, rows) {
+    const idsByRole = new Map(), byId = new Map()
+    const rerun = ({ role, id }) => {
+      if (typeof role !== 'string' || !ROLE.test(role) || !nonEmpty(id)) return false
+      if (!idsByRole.has(role)) {
+        const roleDir = join(found.dir, 'task', LEAN_SESSIONS_DIR, role)
+        const ids = new Set()
+        if (within(found.dir, roleDir)) for (const file of seatSessionFiles(roleDir, role)) {
+          if (!file.suffixes.includes('rerun')) continue
+          const path = join(roleDir, file.name)
+          try { if (within(found.dir, path) && statSync(path).isFile()) ids.add(file.id) } catch { /* recording no longer present */ }
+        }
+        idsByRole.set(role, ids)
+      }
+      return idsByRole.get(role).has(id)
+    }
+    const { phases } = foldPhases(phaseRows(rows), null, { byId, rerun })
+    // The detail and run summary are read separately; include the phase boundaries and status for matching.
+    return phases.map(({ id, started_at, ended_at, status }) => ({ id, started_at, ended_at, status, ...byId.get(id) }))
   }
 
   function summarizeCi(rows, ciTimeoutMs, { status, reason, running, last }) {
@@ -580,7 +628,7 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
     const { rows, skipped_malformed, error } = journal
     const leanRoles = rows.some((row) => row.event === 'tier-raised') ? leanRolesOf(found.dir) : []
     const { members, tier } = deriveMembers({ members: found.members, rows, leanRoles, tier: found.spec.tier })
-    const folded = rows.filter((row) => row.event !== 'start-locator' && !baseCiCheck(row))
+    const folded = phaseRows(rows)
     const state = runState(found, journal)
     const { last, status, reason, running, stop } = state
     const { ci, ciSnapshots } = summarizeCi(folded, found.spec.ciTimeoutMs, state)
@@ -651,5 +699,5 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
     }).filter((run) => !filters.mode && (!filters.status || filters.status === run.status) && inWindow(run))
   }
 
-  return { lanes, allRuns, archivedCopies, listRuns, identify, readJournalRows, readSeatSessions, resolveLane }
+  return { lanes, allRuns, archivedCopies, listRuns, identify, readJournalRows, readStageEvidence, readSeatSessions, resolveLane }
 }

@@ -742,11 +742,12 @@ export async function runLoop(spec, deps = {}) {
   }
   const displayFindings = (findings) => [...findings.values()].filter(({ role }) => role === 'reviewer' || tier === 'judge' || isFinish || Boolean(bodySeed))
     .sort((a, b) => a.order - b.order)
-  const openReviewFindings = () => displayFindings(openFindings).map(({ finding }) => finding)
+  const openReviewFindings = (owner) => displayFindings(openFindings).filter(({ role }) => owner === undefined || role === owner).map(({ finding }) => finding)
+  const conflictReviewFindings = () => openReviewFindings(republish && tier === 'build' ? 'reviewer' : undefined)
   // Before review, a previous must-fix is still open until the reviewing seat closes it.
   const pendingReviewFeedback = () => withGuidance([
     ...[...priorFindings, ...secondFindings].filter((finding) => finding.severity === 'must-fix'),
-    ...openReviewFindings(),
+    ...conflictReviewFindings(),
   ])
   const reviewFeedback = (role, findings) => {
     if (tier === 'mechanical') return findings
@@ -2174,7 +2175,7 @@ export async function runLoop(spec, deps = {}) {
 
     const conflictsBeforeRebase = conflictTurns
     const expectedHead = handFinished ? republish.expectedHead : undefined
-    rebased = await resolveConflict(await rebaseOnBase(undefined, expectedHead), withGuidance(openReviewFindings()), expectedHead)
+    rebased = await resolveConflict(await rebaseOnBase(undefined, expectedHead), withGuidance(conflictReviewFindings()), expectedHead)
     if (rebased.halt) return rebased.halt
     if (rebased.status !== 'green' || !text(rebased.head)) return stop(rebased.reason ?? 'runner-threw', rebased)
     if (handFinished) {

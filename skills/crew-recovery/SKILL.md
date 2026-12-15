@@ -236,6 +236,9 @@ and GitHub reports it as conflicting. The lane checkout must be clean. A
 crew-finished lane must match the journal's published head; a lane closed with
 `crew record-pr` must match the live PR head. The loop pushes with a lease on
 that head. The conflict builder gets the original brief and any accepted plan.
+For a crew-finished lane, the builder also gets open reviewer should-fixes;
+on build tier, open tech-lead should-fixes stay under `## Open points` and are
+not sent to the builder.
 The loop runs fast checks and runs the suite locally or waits for required PR
 checks, according to the lane's gate. For a hand-finished lane it skips proof
 and review, leaves the PR body alone, and stops if CI fails. If that lane's

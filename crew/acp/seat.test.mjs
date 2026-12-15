@@ -105,7 +105,7 @@ async function replaySeat(name, options = {}) {
     }
     if (index < 0) throw new Error(`unexpected client method ${frame.method}`)
     const recordedId = source[index].frame.id
-    const responses = []
+    let responses = []
     for (let i = index + 1; i < source.length; i++) {
       const row = source[i]
       if (row.dir === 'client->agent' && Object.hasOwn(row.frame ?? {}, 'id') && row.frame?.method) break
@@ -113,6 +113,9 @@ async function replaySeat(name, options = {}) {
       const copy = structuredClone(row.frame)
       if (!copy.method && copy.id === recordedId) copy.id = frame.id
       responses.push(copy)
+    }
+    if (frame.method === 'session/prompt' && options.pendingPromptUpdates) {
+      responses = options.pendingPromptUpdates.map((update) => ({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'fixture', update } }))
     }
     if (options.unknown && frame.method === 'session/prompt') {
       const original = responses.find((row) => row.method === 'session/update')
@@ -166,7 +169,7 @@ async function replaySeat(name, options = {}) {
         return true
       },
       spawnSync: () => ({ status: 1, stdout: '' }),
-      now: () => { clock += 1000; return clock },
+      now: options.clientNow ?? (() => { clock += 1000; return clock }),
       sleep: () => {},
       seatCommandRoot: join(root, 'seat-runtime'),
     },
@@ -927,6 +930,49 @@ async function decide(tree, writes, requests, { name = 'pi-turn', ...options } =
     return { verdicts: run.replies.map(verdict), rows: run.rows.filter((row) => row.kind === 'permission'), run: { sent: run.sent, rows: run.rows, expected: run.expected, plugins: run.plugins, launches: run.launches } }
   } finally { run.cleanup() }
 }
+
+test('a granted edit with only usage updates stalls after 120 credited seconds', async () => {
+  await withPermissionTree(async ({ work, task, outside }) => {
+    const returnPath = join(task, 'reviewer-6.json'), journal = join(task, 'journal.jsonl')
+    const progress = { sessionUpdate: 'future_recorded_update' }
+    const grant = { ...edit(returnPath, 'file_path'), _update: progress }
+    const usage = { sessionUpdate: 'usage_update', used: 500, size: 1000 }
+    const sleepMs = 3_600_000, grantDelayMs = 1000, epoch = 1700000000123
+    for (const [name, tail, next, replies, silenceS] of [
+      ['usage only', [usage], [], ['allow'], 120],
+      ['same-tick progress', [usage, progress], [], ['allow'], 125],
+      ['execute', [usage], [shell('git status')], ['allow', 'allow'], 125],
+      ['rejected edit', [usage], [edit(join(outside, 'fresh'))], ['allow', 'reject'], 125],
+      ['cancelled edit', [usage], [{ ...edit(returnPath), _options: [] }], ['allow', 'cancelled'], 125],
+    ]) {
+      const stalls = silenceS === 120
+      let elapsed = 0
+      const wallNow = () => epoch + elapsed
+      await use('claude-turn', {
+        cwd: work, taskDir: task, definition: { role: 'reviewer', writes: 'task-dir', wait_s: 125 },
+        permissions: [grant, ...next], pendingPromptUpdates: tail, clientNow: wallNow,
+        onPrompt: () => { elapsed += grantDelayMs },
+        deps: {
+          recordNow: wallNow, now: () => elapsed,
+          wait: (ms) => { elapsed += ms + (elapsed === 2000 ? sleepMs : 0) },
+        },
+      }, (run) => {
+        assert.deepEqual(run.replies.map(verdict), replies, name)
+        assert.equal(run.error?.reason, stalls ? 'acp-permission-stall' : 'acp-seat-deadline', name)
+        assert.equal(run.sent.filter((frame) => frame.method === 'session/cancel').length, 1, name)
+        assert.equal(elapsed - sleepMs, silenceS * 1000 + (stalls ? grantDelayMs : 0), name)
+        assert.equal(run.error.sleep_credited_s, sleepMs / 1000, name)
+        assert.deepEqual(run.error.usage_partial, { kind: 'context', used: 500 }, name)
+        assert.ok(!existsSync(returnPath), name)
+        const rows = readFileSync(journal, 'utf8').trim().split('\n').map(JSON.parse)
+        const cuts = rows.filter((row) => row.acp_permission_stall)
+        assert.deepEqual(cuts, stalls ? [{ at: wallNow(), acp_permission_stall: { role: 'reviewer', tool: 'edit', permission_at: epoch + grantDelayMs, silence_s: silenceS } }] : [], name)
+        assert.ok(cuts.every((row) => stateless(rows, row, rows.indexOf(row))), name)
+      })
+      rmSync(journal)
+    }
+  })
+})
 
 test('read-only seat launches carry a launch-authoritative flag, repo seats disable it, and chains are decided per segment', async () => {
   await withPermissionTree(async (tree) => {

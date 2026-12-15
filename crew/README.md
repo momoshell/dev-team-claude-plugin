@@ -254,8 +254,8 @@ run `crew finish <lane> --rebase`. The checkout must be clean on the lane
 branch. The push uses a lease on the admitted PR head, so it cannot replace a
 newer remote commit. The conflict builder gets the lane's brief and its plan
 if available. For a crew-finished lane, the builder also gets open reviewer
-should-fixes; on build tier, open tech-lead should-fixes stay under
-`## Open points` and are not sent to the builder.
+should-fixes; on build or mechanical tier, open tech-lead should-fixes stay
+under `## Open points` and are not sent to the builder.
 The pass runs fast checks and the local suite in lane mode, or
 fast checks and the required PR checks in CI mode. `--rebase` does not resume a
 stopped lane.

@@ -2178,17 +2178,22 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
     history[2].parsed.details.notes = oldNotes
     if (repaired) history[2].parsed.details.summary = 'Build the published change'
     if (mechanical) history[2].parsed.details.subject = planner.details.subject
+    const closureFindings = matched ? [{ ...surviving, id: '' }] : []
     history.splice(3, 3,
       ...(mechanical ? [] : [
-        { event: 'verdict', status: 'reviewed', verdict: 'pass', findings: [surviving, closed, resolved] },
+        { event: 'verdict', status: 'reviewed', verdict: 'pass', findings: [
+          surviving, ...(matched ? [undefined, 23].map((id) => ({ ...surviving, id })) : []), closed, resolved,
+        ] },
         { event: 'stage-end', stage: 'review', outcome: { envelope: { role: 'reviewer', id: 'lane.reviewer.4', status: 'done', summary: 'Reviewed',
-          details: { verdict: 'pass', findings: [], closed: [{ id: closed.id, evidence: 'Rechecked the change' }] } } } },
-        { event: 'verdict', status: 'reviewed', verdict: 'pass', findings: [] },
+          details: { verdict: 'pass', findings: closureFindings, closed: [{ id: closed.id, evidence: 'Rechecked the change' }] } } } },
+        { event: 'verdict', status: 'reviewed', verdict: 'pass', findings: closureFindings },
       ]),
       ...(matched ? [
         { event: 'check', check: 'checked-tree', result: { ...green(), stdout: g('rev-parse', `${buildHead}^{tree}`) } },
         { event: 'stage-start', stage: 'second-review' },
-        { event: 'verdict', status: 'reviewed', role: 'tech-lead', verdict: 'pass', findings: [techFix, techConsider] },
+        { event: 'verdict', status: 'reviewed', role: 'tech-lead', verdict: 'pass', findings: [
+          techFix, ...['T 1', 'T.1', 'x'.repeat(65)].map((id) => ({ ...techFix, id })), techConsider,
+        ] },
       ] : []), { ...history[4], head: buildHead },
       { event: 'stage-end', stage: 'rebase', outcome: { status: 'green', head: repaired ? buildHead : head, onto: base } },
       { event: 'stage-end', stage: 'publish', outcome: { status: 'green', pr } }, { event: 'pr', pr, ...(repaired ? { awaitingCi: true } : {}) })
@@ -2486,6 +2491,19 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
   } else launched = await decideFinish({ lane: 'lane', root, choice: 'return', file: guidance, deps: launchDeps })
   assert.equal(spawned, 1)
   const finish = JSON.parse(readFileSync(launched.specPath, 'utf8'))
+  if (matched) {
+    assert.deepEqual(finish.finish.republish.bodySeed.findings, [...readyPoints, ...[techFix, techConsider].map((finding) => ({ role: 'tech-lead', finding }))])
+    assert.deepEqual(publishedOpenFindings(history, spec.tier), [surviving, resolved, techFix])
+    for (const tier of ['mechanical', 'judge']) {
+      const f = fakes({ spec: { ...finish, tier }, deps: { run: publishRun }, rebase: answers(
+        { status: 'red', reason: 'rebase-conflict', onto, conflicts: ['lib.mjs'] },
+        { status: 'unmeasured', reason: 'cleanup-unproven' },
+      ) })
+      assert.deepEqual(await f.go(), stopped('cleanup-unproven'), tier)
+      assert.deepEqual(f.requests.map(({ role }) => role), ['builder'], tier)
+      assert.deepEqual(f.requests[0].feedback.map(({ id }) => id), ['rebase-conflict', surviving.id, resolved.id, ...(tier === 'judge' ? [techFix.id] : [])], tier)
+    }
+  }
   const seats = fakes({ edit: (value) => {
     if (value.role === 'builder') {
       value.details.tests = [named]

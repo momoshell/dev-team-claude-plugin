@@ -264,7 +264,10 @@ Failed reads retry; an undecided wait stops at `ci-timeout`.
 
 The loop reads failed Actions logs and strips terminal controls. A literal
 `environmentSignatures` match reruns those runs' failed jobs once per head with
-a fresh timeout. Another match stops `red-after-environment-rerun`. Before a
+a fresh timeout. The completed attempt's job list can settle stale failed or
+cancelled required checks and supply the recorded job ID and link, but only
+the required rollup can turn green.
+Another match stops `red-after-environment-rerun`. Before a
 repair, the loop compares the failure with the newest completed push run of the
 same workflow on the base that was not cancelled; a failed run with cancelled
 runs above it counts as missing evidence. A failed base run with all of the same test names
@@ -426,8 +429,9 @@ The lane name is the brief's file name. `crew start` runs the `standard` shape
 only; `finish` (ADR-051) is the second entry path. `crew finish <lane> --return <file>`
 resumes a planning stop before any build, or starts a finish pass on a finishable
 post-build stop, provably dead run or ready lane. Pass a notes filename or `-`
-to read stdin through EOF, not inline text. The guidance stands for the whole
-run and a new return replaces it.
+to read stdin through EOF, not inline text. Empty stdin is refused as
+`finish-unreadable`; an empty file is accepted. The guidance stands for the
+whole run and a new return replaces it.
 A pre-build planning stop resumes in the same lane, branch and worktree, preserving
 seeded files and previous returns and sessions. An accepted current planner done
 return with an unresolved lead decision resumes at the lead; otherwise the planner

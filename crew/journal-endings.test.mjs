@@ -129,7 +129,7 @@ function checkCloseout(f, discard, expected, ending) {
         const replies = {
           'remote get-url origin': 'https://github.com/o/r.git\n',
           [`rev-parse --verify --quiet refs/heads/${lane}^{commit}`]: `${head}\n`,
-          'worktree list --porcelain -z': `worktree ${join(f.home, 'checkout')}\0HEAD ${head}\0branch refs/heads/main\0\0`,
+          'worktree list --porcelain': `worktree ${join(f.home, 'checkout')}\nHEAD ${head}\nbranch refs/heads/main\n\n`,
           [`branch -D ${lane}`]: '',
         }
         assert.ok(Object.hasOwn(replies, command), `unexpected git command: ${command}`)

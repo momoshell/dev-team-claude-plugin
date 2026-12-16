@@ -680,9 +680,12 @@ const NOTES_HEADING = '## Operator notes'
 function readDecisionNotes(d, choice, file) {
   const stdin = choice === 'return' && file === '-'
   const source = stdin ? 'stdin' : `the ${choice === 'return' ? 'guidance' : 'notes'} file ${file}`
-  try { return d.readFileSync(stdin ? 0 : file, 'utf8') } catch (error) {
+  let notes
+  try { notes = d.readFileSync(stdin ? 0 : file, 'utf8') } catch (error) {
     throw new FinishRefusal('finish-unreadable', `cannot read ${source}: ${error?.code ?? error?.message}`)
   }
+  if (stdin && notes === '') throw new FinishRefusal('finish-unreadable', 'stdin is empty')
+  return notes
 }
 
 function retainReturnNotes(d, taskDir, notes) {

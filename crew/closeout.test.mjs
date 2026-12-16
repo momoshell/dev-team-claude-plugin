@@ -234,8 +234,8 @@ test('closeout retried after a failed move archives the lane, treating the absen
       if (outcome === 'lookup failed') {
         const run = runner('MERGED', head, [])
         const failed = close(w, { head, run: (cmd, args, options) =>
-          cmd === 'git' && args.includes('show-ref') && args.includes('--exists') && args.at(-1) === ref
-            ? { status: 1, stdout: '', stderr: '' }
+          cmd === 'git' && args.slice(1).join(' ') === `rev-parse --verify --quiet ${ref}`
+            ? { status: 1, stdout: '', stderr: 'warning: ignoring broken ref' }
             : run(cmd, args, options) })
         assert.equal(failed.status, 1, failed.err)
         assert.match(failed.err, /could not check checkpoint ref/)
@@ -246,10 +246,10 @@ test('closeout retried after a failed move archives the lane, treating the absen
       if (outcome === 'deleted') git(w.checkout, 'update-ref', ref, checkpoint)
       const retry = close(w, { head })
       assert.equal(retry.status, 0, retry.err)
-      assert.match(retry.out, /worktree \S+ and branch demo already absent/)
+      assert.ok(retry.out.includes(`worktree ${w.worktree} and branch ${LANE} already absent`), retry.out)
       assert.ok(retry.out.includes(`checkpoint ref ${outcome === 'deleted' ? `deleted ${checkpoint}` : outcome}\n`), retry.out)
       assert.equal(retry.calls.some((args) => args.includes('update-ref') && args.at(-1) === checkpoint), outcome === 'deleted')
-      assert.equal(retry.calls.some((args) => args.includes('--exists') && args.at(-1) === ref), outcome !== 'not checked')
+      assert.equal(retry.calls.some((args) => args.slice(2).join(' ') === `rev-parse --verify --quiet ${ref}`), outcome !== 'not checked')
       assert.equal(gitResult(w.checkout, 'rev-parse', '--verify', '--quiet', ref).status, 1)
       assert.ok(existsSync(join(w.archiveRoot, `dt-${LANE}`)))
     } finally { w.done() }
@@ -306,7 +306,7 @@ test('discard archives a prelaunch orphan only after proving the starter, regist
       { event: 'worktree-setup', lane: LANE, stage: null, status: 'green', reason: null, command: 'true', at: 2 },
       { event: 'check', check: 'base-ci', lane: LANE, at: 3, base: 'main', baseCommit: 'a'.repeat(40), repository: 'github.com/o/r', state: 'unmeasured', reason: 'no-runs', runs: [] },
     ]],
-    ['live', true], ['unknown', null], ['pending', false], ['registered', false], ['branch', false], ['post-add', false], ['retry', false],
+    ['live', true], ['unknown', null], ['pending', false], ['registered', false], ['invalid registration', false], ['branch', false], ['post-add', false], ['retry', false],
   ]) {
     const w = world()
     try {
@@ -318,7 +318,7 @@ test('discard archives a prelaunch orphan only after proving the starter, regist
       if (state === 'retry') writeFileSync(join(task, 'closeout-start.json'), JSON.stringify({ worktree: w.worktree, commonDir, tip }))
       const pending = join(task, 'launch.pending')
       if (state === 'pending') writeFileSync(pending, '')
-      if (state === 'registered') {
+      if (state === 'registered' || state === 'invalid registration') {
         git(w.worktree, 'checkout', '--detach')
         rmSync(w.worktree, { recursive: true })
       } else if (state !== 'post-add') git(w.checkout, 'worktree', 'remove', w.worktree)
@@ -329,7 +329,10 @@ test('discard archives a prelaunch orphan only after proving the starter, regist
       if (orphan) git(w.checkout, 'update-ref', ref, tip)
 
       const archived = join(w.archiveRoot, `dt-${LANE}`)
+      const run = runner('MERGED', null, [])
       const r = close(w, { argv: [LANE, '--discard'], head: null, alive: (p, at) => p === pid && at === startedAt ? live : null,
+        ...(state === 'invalid registration' && { run: (cmd, args, options) => cmd === 'git' && args.slice(1).join(' ') === 'worktree list --porcelain'
+          ? { status: 0, stdout: `worktree ${w.worktree}\nHEAD invalid\ndetached\n\n`, stderr: '' } : run(cmd, args, options) }),
         renameSync: (from, to) => {
           if (orphan) assert.deepEqual(readdirSync(from, { recursive: true }).sort(), inventory, 'no claim or receipt at move')
           renameSync(from, to)
@@ -337,10 +340,11 @@ test('discard archives a prelaunch orphan only after proving the starter, regist
       })
       assert.equal(r.status, orphan || control ? 0 : 1, `${state}: ${r.err}`)
       if (state === 'pending') assert.ok(r.err.includes(`confirm no run is live before removing ${pending}`), r.err)
+      if (state === 'invalid registration') assert.ok(r.err.includes(`returned an invalid registration for ${JSON.stringify(w.worktree)}`), r.err)
       if (orphan) {
         assert.match(r.out, /worktree .* and branch demo already absent, archived to /)
         assert.deepEqual(readdirSync(archived, { recursive: true }).sort(), inventory)
-        assert.ok(r.calls.every(([cmd, , verb, sub]) => cmd === 'git' && (verb === 'rev-parse' || verb === 'show-ref' || (verb === 'worktree' && sub === 'list'))))
+        assert.ok(r.calls.every(([cmd, , verb, sub]) => cmd === 'git' && (verb === 'rev-parse' || (verb === 'worktree' && sub === 'list'))))
         assert.equal(git(w.checkout, 'rev-parse', ref).trim(), tip)
       }
       if (orphan || control) {
@@ -793,7 +797,7 @@ test('discard refuses a lane whose recorded pid is still alive, with nothing cha
 
 test('dirty discard prints a recoverable checkpoint before removing the worktree', () => {
   for (const version of ['no ref', 'same', 'changed', 'late edit', 'late failure', 'journal failure', 'add timeout', 'journal changed']) {
-    const w = world({ rows: STOPPED })
+    const w = world({ rows: STOPPED }), original = childProcess.spawnSync
     try {
       writeFileSync(join(w.worktree, 'tracked.txt'), 'on disk\n')
       writeFileSync(join(w.worktree, 'dirty.txt'), 'first\n')
@@ -815,24 +819,16 @@ test('dirty discard prints a recoverable checkpoint before removing the worktree
       const newer = w.journalText + jsonl([{ event: 'run-start', lane: LANE }])
       if (version === 'no ref') writeFileSync(journal, w.journalText.trimEnd())
       let output = '', printed, wrote = false
-      if (version === 'add timeout') {
-        const original = childProcess.spawnSync
-        let result
-        try {
-          childProcess.spawnSync = (file, args, options) => file === 'git' && args.includes('add') && options?.env?.GIT_INDEX_FILE
-            ? { error: { code: 'ETIMEDOUT' } } : original(file, args, options)
-          syncBuiltinESMExports()
-          result = close(w, { argv: [LANE, '--discard'], run })
-        } finally {
-          childProcess.spawnSync = original
-          syncBuiltinESMExports()
+      childProcess.spawnSync = (file, args, options) => {
+        if (file === 'git') {
+          if (args.includes('show-ref') && args.includes('--exists') || args.slice(-4).join(' ') === 'worktree list --porcelain -z') {
+            return { status: 129, stdout: '', stderr: 'unknown option' }
+          }
+          if (version === 'add timeout' && args.includes('add') && options?.env?.GIT_INDEX_FILE) return { error: { code: 'ETIMEDOUT' } }
         }
-        assert.equal(result.status, 1)
-        assert.match(result.err, /cannot checkpoint dirty worktree: git add failed \(ETIMEDOUT\)/)
-        assert.equal(readFileSync(join(w.worktree, 'dirty.txt'), 'utf8'), content)
-        assertUnchanged(w)
-        continue
+        return original(file, args, options)
       }
+      syncBuiltinESMExports()
       const r = close(w, { argv: [LANE, '--discard'], stdout: (text) => { output += text }, now: () => {
         if (output.startsWith('checkpoint ') && !wrote) {
           wrote = true
@@ -852,6 +848,13 @@ test('dirty discard prints a recoverable checkpoint before removing the worktree
         }
         return run(cmd, args, options)
       } })
+      if (version === 'add timeout') {
+        assert.equal(r.status, 1)
+        assert.match(r.err, /cannot checkpoint dirty worktree: git add failed \(ETIMEDOUT\)/)
+        assert.equal(readFileSync(join(w.worktree, 'dirty.txt'), 'utf8'), content)
+        assertUnchanged(w)
+        continue
+      }
       if (version === 'journal changed') {
         assert.equal(r.status, 1, r.err)
         assert.match(r.err, /task journal changed/)
@@ -879,7 +882,11 @@ test('dirty discard prints a recoverable checkpoint before removing the worktree
       assert.equal(readFileSync(join(w.archiveRoot, `dt-${LANE}`, LANE, 'task', 'journal.jsonl'), 'utf8'), w.journalText + jsonl([{ event: 'closeout-checkpoint', lane: LANE, at: 1000, checkpoint: printed }]))
       assert.ok(showLane({ lane: LANE, deps: { crewRoot: w.root, archiveRoot: w.archiveRoot } }).includes(`historical checkpoint ${ref} (last recorded: ${printed})`))
       assert.ok(!calls.some(([cmd]) => cmd === 'gh'))
-    } finally { w.done() }
+    } finally {
+      childProcess.spawnSync = original
+      syncBuiltinESMExports()
+      w.done()
+    }
   }
   for (const malformed of [false, true]) {
     const w = world({ rows: STOPPED })

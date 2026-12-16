@@ -133,15 +133,15 @@ set of unproven rows gets one retry at a larger budget.
 
 ### 2. The loops
 
-Every loop rebases onto `main` before the build, runs the ADR-053 proof (each acceptance id red on base, green on the
-build, red under its kill-mutation), runs the suite (subject to §1's re-run exceptions), and puts a passing review's
+Every loop rebases onto `main` before the build, runs the proof (each named test red on the old source and green on
+the build, with ADR-058's green-only exceptions; ADR-055 replaced ADR-053's acceptance-id proof and its kill-mutation), runs the suite (subject to §1's re-run exceptions), and puts a passing review's
 `should-fix` findings into the PR body. The 2026-12-12 amendment to ADR-055
 (#2740) adds `## Quality` for report-only items, separate from open points.
 
 ```
 mechanical:  brief -> rebase -> build -> prove -> suite -> PR
 build:       brief -> plan -> rebase -> build -> prove -> (suite || review) -> PR
-judge:       brief -> plan -> rebase -> build -> prove -> suite -> review -> second review -> PR
+judge:       brief -> plan -> rebase -> build -> prove -> suite -> (review || second review) -> PR   (lane suite mode)
 
 repairable red check after applying §1's re-run rules -> one builder fix turn with every red result -> back to prove (bounded by rounds)
 ```
@@ -153,8 +153,11 @@ repairable red check after applying §1's re-run rules -> one builder fix turn w
 - **Build** runs the suite and the review side by side and hands the builder both results in one turn. A plan gap
   (a builder `insufficient` that names one) goes back to the planner once. A seat's own `escalate` goes to the operator
   without a lead round.
-- **Judge** keeps the stages sequential so each sees a green predecessor, adds ADR-038's mutation on the changed
-  behaviour, and adds a second review by the tech-lead seat, a different model family from the reviewer. Escalations go
+- **Judge** runs the suite first in ordinary `lane` rounds, so the reviews see a green suite, then the review and a
+  second review by the tech-lead seat side by side. The default roster puts the tech-lead on a different model family
+  from the reviewer; a roster override can change that. A lock-file-only
+  publishing recheck skips the suite ([ADR-055 amendment](adr-055-planner-defines-the-work.md#amendment-2026-11-22-skip-the-suite-after-a-lock-file-only-publishing-rebase-2538)). With `suiteGate: ci` the reviews
+  run after proof with no local suite (see the [CI gate amendment](#amendment-2026-11-23-let-required-pr-checks-gate-a-lane-2545)). Escalations go
   to the lead, then the tech-lead.
 
 #### Amendment 2026-12-12: outward review before publication (#2779)

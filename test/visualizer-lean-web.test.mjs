@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { leanView, leanStageStatus, leanStageSummary } from '../visualizer/web/src/lib/lean.js'
+import { leanView, leanStageStatus, leanStageSummary, leanStageCountLabel, leanJournalEventLabel, leanWaterfallMode } from '../visualizer/web/src/lib/lean.js'
 import { sessionsFeedState } from '../visualizer/web/src/lib/activity.js'
 import { leanStatus } from '../visualizer/web/src/lib/fleet.js'
 
@@ -83,12 +83,10 @@ test('Stages explains unavailable and retained passes until the journal matches'
   assert.match(detail, /\{#if !phases\.length && !stageSummary\.passes\.length && !run\.journal_error\}<p class="empty">No stages were recorded\.<\/p>\{\/if\}\s*\{#each stageSummary\.passes as pass \(pass\.index\)\}/)
   assert.match(detail, /getJournal\(run\.repo_slug,run\.goal,identity,\{signal:AbortSignal\.timeout\(15000\)\}\)/)
   assert.match(detail, /if \(identity === run\.adw_id && !run\.journal_error\) settledMismatch = !stageSummary\.matched/)
-  assert.match(detail, /journalPulse\.subscribe\(\(\)=>\{if\(!journalLoading\)void loadJournal\(\)/)
-  assert.match(detail, /\(journalError \|\| journal\?\.error \|\| run\.journal_error\) \? 'not measured'/)
+  assert.match(detail, /journalPulse\.subscribe\(\(\)=>\{if\(journalLoading\)queuedPulse=true;else void loadJournal\(\)/)
+  assert.match(detail, /if \(queuedPulse\) \{ queuedPulse = false; void loadJournal\(\) \}/)
   assert.match(detail, /\{:else if run\.journal_error\}<p class="read-status">\{leanRunJournalNotice\(run\)\}<\/p>\{:else\}<p class="empty">No stages were recorded\. Refresh the journal/)
-  assert.match(detail, /run\.journal_error\?'not measured':`\$\{phases\.length\} recorded \$\{phases\.length===1\?'stage':'stages'\}`/)
   const waterfall = readFileSync(new URL('../visualizer/web/src/lib/LeanWaterfall.svelte', import.meta.url), 'utf8')
-  assert.match(waterfall, /run\.journal_error \? 'Not measured' : untimed/)
   assert.match(waterfall, /\{:else if run\.journal_error\}\s*<p>\{leanRunJournalNotice\(run\)\}<\/p>\s*\{:else\}\s*<p>No stages recorded yet\.<\/p>/)
   const taskList = readFileSync(new URL('../visualizer/web/src/lib/TaskList.svelte', import.meta.url), 'utf8')
   assert.match(taskList, /<td class="execution">\{#if run\.journal_error\}<strong>Not measured<\/strong><small[^>]*>\{run\.journal_error\}<\/small>\{:else\}/)
@@ -195,4 +193,26 @@ test('VJ3 sessionsFeedState is the lean source alone: readable is available, any
   assert.equal(Object.hasOwn(empty.sources, 'ledger'), false)
   // A response that says nothing about the lean source is unreadable, never assumed readable.
   assert.equal(sessionsFeedState({}).degraded, true); assert.equal(sessionsFeedState({}).sources.lean.runs, null)
+})
+
+test('an unreadable or pending journal is never counted as zero', () => {
+  const unreadable = { phases: [], journal_error: 'task journal unreadable: EACCES' }
+  const empty = { phases: [] }
+  const one = { phases: [{ name: 'build' }] }
+  assert.equal(leanStageCountLabel(unreadable), 'not measured')
+  assert.equal(leanStageCountLabel(unreadable, { long: true }), 'not measured')
+  assert.equal(leanStageCountLabel(empty), '0 recorded')
+  assert.equal(leanStageCountLabel(one, { long: true }), '1 recorded stage')
+  assert.equal(leanWaterfallMode(unreadable, false), 'Not measured')
+  assert.equal(leanWaterfallMode(empty, false), 'Measured intervals')
+  assert.equal(leanWaterfallMode(empty, true), 'Untimed · recorded order')
+  // The detail read decides its count: a stale task-list error does not mark a good empty read unmeasured.
+  assert.equal(leanJournalEventLabel({ lines: 0, loading: false, error: '' }), '0 events')
+  assert.equal(leanJournalEventLabel({ lines: 0, loading: true, error: '' }), 'reading')
+  assert.equal(leanJournalEventLabel({ lines: 0, loading: false, error: 'request failed (503)' }), 'not measured')
+  assert.equal(leanJournalEventLabel({ lines: 3, loading: true, error: 'x' }), '3 events')
+  const detail = readFileSync(new URL('../visualizer/web/src/lib/LeanRunDetail.svelte', import.meta.url), 'utf8')
+  assert.equal(detail.match(/leanStageCountLabel\(run/g)?.length, 2)
+  assert.match(detail, /leanJournalEventLabel\(\{lines:view\.lines\.length,loading:journalLoading,error:journalError \|\| journal\?\.error\}\)/)
+  assert.match(readFileSync(new URL('../visualizer/web/src/lib/LeanWaterfall.svelte', import.meta.url), 'utf8'), /\{leanWaterfallMode\(run, untimed\)\}/)
 })

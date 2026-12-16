@@ -336,3 +336,22 @@ export function leanCheckStatus(check = {}) {
   if (check.check === 'fast-check' && check.retry === true) state.label += ' · retry'
   return state
 }
+
+// Counts for an unreadable journal are unknown, never zero.
+export function leanStageCountLabel(run, { long = false } = {}) {
+  if (run?.journal_error) return 'not measured'
+  const count = Array.isArray(run?.phases) ? run.phases.length : 0
+  return long ? `${count} recorded ${count === 1 ? 'stage' : 'stages'}` : `${count} recorded`
+}
+
+// The detail journal read decides its own count: a pending read is not zero, a failed one is not measured.
+export function leanJournalEventLabel({ lines = 0, loading = false, error = '' } = {}) {
+  if (lines) return `${lines} events`
+  if (loading) return 'reading'
+  return error ? 'not measured' : '0 events'
+}
+
+export function leanWaterfallMode(run, untimed) {
+  if (run?.journal_error) return 'Not measured'
+  return untimed ? 'Untimed · recorded order' : 'Measured intervals'
+}

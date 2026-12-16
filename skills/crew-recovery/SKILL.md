@@ -446,10 +446,13 @@ are not checked.
   archives the lane. If no checkout of the PR repository is found, it refuses.
   A previously archived lane name moves to `dt-<lane>.archive-<n>`, using the smallest free
   `n` from 2 and keeping the earlier archive. Plain closeout prints open
-  should-fixes, unresolved outward items with any recorded check states, any
-  unmeasured outward review or dropped items, and a count of open considers.
-  If recorded, it also prints the open-findings turn count and whether the cap
-  ended fixing.
+  should-fixes, unresolved outward items with any recorded check states,
+  outward reviews recorded as unmeasured or with dropped items, and a count of
+  open considers. If no outward review was recorded, closeout prints no outward
+  review note. `crew leftovers` reports that case as not measured for
+  crew-published build and judge lanes.
+  If recorded, closeout also prints the open-findings turn count and whether
+  the cap ended fixing.
   For a hand-finished lane it prints only verdicts and findings recorded after
   the build that preceded the last review before publication. It does not show
   reused passes or their findings, and warns that the reported findings may

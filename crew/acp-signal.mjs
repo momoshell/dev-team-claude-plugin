@@ -1,6 +1,7 @@
-// The gate refuses unquoted brace or wildcard syntax in a command word. Like `node -e`
-// and scripts, other deliberately hidden kill spellings are outside its scope, including quotes inside the command word (`k'i'll`)
-// in an `env -S` split string.
+// The gate refuses unquoted wildcard syntax, or a brace that bash would expand, in a
+// command word; a plain `{word}` stays literal. Like `node -e` and scripts, other
+// deliberately hidden kill spellings are outside its scope, including quotes inside
+// the command word (`k'i'll`) in an `env -S` split string.
 import { spawnSync } from 'node:child_process'
 import { basename } from 'node:path'
 import { ASSIGNMENT, scanShell } from '../hooks/shell-tokenizer.mjs'

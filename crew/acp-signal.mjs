@@ -1,5 +1,5 @@
-// The gate refuses unquoted wildcard syntax, or a brace that bash would expand, in a
-// command word; a plain `{word}` stays literal. Like `node -e` and scripts, other
+// The gate refuses unquoted wildcard syntax, or any brace other than a plain `{word}`,
+// in a command word; this is stricter than Bash. Like `node -e` and scripts, other
 // deliberately hidden kill spellings are outside its scope, including quotes inside
 // the command word (`k'i'll`) in an `env -S` split string.
 import { spawnSync } from 'node:child_process'

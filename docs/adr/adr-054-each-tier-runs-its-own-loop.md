@@ -153,8 +153,9 @@ repairable red check after applying §1's re-run rules -> one builder fix turn w
 - **Build** runs the suite and the review side by side and hands the builder both results in one turn. A plan gap
   (a builder `insufficient` that names one) goes back to the planner once. A seat's own `escalate` goes to the operator
   without a lead round.
-- **Judge** runs the suite first in `lane` mode, so the reviews see a green suite, then the review and a second review
-  by the tech-lead seat, a different model family from the reviewer, side by side. With `suiteGate: ci` the reviews
+- **Judge** runs the suite first in ordinary `lane` rounds, so the reviews see a green suite, then the review and a
+  second review by the tech-lead seat, a different model family from the reviewer, side by side. A lock-file-only
+  publishing recheck skips the suite ([ADR-055 amendment](adr-055-planner-defines-the-work.md#amendment-2026-11-22-skip-the-suite-after-a-lock-file-only-publishing-rebase-2538)). With `suiteGate: ci` the reviews
   run after proof with no local suite (see the [CI gate amendment](#amendment-2026-11-23-let-required-pr-checks-gate-a-lane-2545)). Escalations go
   to the lead, then the tech-lead.
 

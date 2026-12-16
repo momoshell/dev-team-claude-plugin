@@ -776,14 +776,13 @@ export async function runLoop(spec, deps = {}) {
     ...[...priorFindings, ...secondFindings].filter((finding) => finding.severity === 'must-fix'),
     ...conflictReviewFindings(),
   ])
-  // Context only: IDs the finish tech-lead's seat already uses, so it numbers new findings past them.
-  const usedIds = () => [...new Set([...importedTechFindings].map(({ id }) => id).concat(openReviewFindings('tech-lead').map(({ id }) => id)))]
+  // Context only, on the finish tech-lead's first turn: the imported blockers, so it numbers new findings past them.
+  let importedBlockersShown = false
   const reviewFeedback = (role, findings, reproContext) => {
-    if (tier === 'mechanical') return findings
-    const active = findings.filter((finding) => finding.severity === 'must-fix')
-    const blocking = new Set(active.map(({ id }) => id))
-    for (const { role: owner, finding } of openFindings.values()) if (owner === role && !blocking.has(finding.id)) active.push(finding)
-    if (role === 'reviewer') active.push(...openDocs())
+    const active = tier === 'mechanical' ? [...findings] : findings.filter((finding) => finding.severity === 'must-fix')
+    const shown = new Set(active.map(({ id }) => id))
+    for (const { role: owner, finding } of openFindings.values()) if (owner === role && !shown.has(finding.id)) active.push(finding)
+    if (role === 'reviewer' && tier !== 'mechanical') active.push(...openDocs())
     return [...active, ...reproContext]
   }
   let builderReport = republish && !handFinished ? { tests: namedTests, notes: null } : null
@@ -1121,11 +1120,15 @@ export async function runLoop(spec, deps = {}) {
         const request = {
           partialReturnEligible: role === 'builder' && !hold && !singleTurn && (isFinish || tier !== 'mechanical'),
           ...(outwardReview ? { outwardReview } : {}),
-          ...(isFinish && role === 'tech-lead' && usedIds().length ? { usedIds: usedIds() } : {}),
+          ...(isFinish && role === 'tech-lead' && !importedBlockersShown && importedTechFindings.size ? { importedBlockers: [...importedTechFindings] } : {}),
           role, tier, seat: seats[role], id, returnPath, brief: spec.brief, planPath, feedback: role === 'builder' ? [...groupSplitFeedback(feedback.filter((item) => item.severity !== 'consider'), (item) => (item.role === 'reviewer' || priorFindings.includes(item) && !importedTechFindings.has(item)) && splitAssignments.get(item.id)), ...rulings] : feedback, ...(role === 'builder' ? { testsRequired } : {}), ...(['builder', 'reviewer', 'tech-lead'].includes(role) ? { filesInScope: filesInScope === null ? null : [...filesInScope] } : {}), ...(['reviewer', 'tech-lead'].includes(role) ? { changedPaths, builderReport, ...(republish ? { reviewBase: currentBase } : {}) } : {}), ...(reserveReview ? { reserveReview } : {}), ...(deltaReview ? { deltaReview } : {}), ...(recheckReview ? { recheckReview } : {}), ...(reviewAssignment ? { reviewAssignment } : {}),
         }
+        if (request.importedBlockers) importedBlockersShown = true
         const earlierFindings = !outwardReview && ['reviewer', 'tech-lead'].includes(role) ? feedback.filter((item) => item.severity) : []
         const earlierIds = new Set(earlierFindings.map((finding) => finding.id))
+        // A blocker in the prompt can hide the finish reviewer's open should-fix with the same ID; closing the blocker leaves that point open.
+        const hiddenShouldFixIds = isFinish && role === 'reviewer' ? new Set(openReviewFindings(role)
+          .filter(({ id }) => earlierFindings.some((f) => f.severity === 'must-fix' && f.id === id)).map(({ id }) => id)) : undefined
         const attempt = (asked) => runSeatAttempt(asked, {
           role, id, returnPath, tier, outwardReview, reviewAssignment, earlierFindings, earlierIds, outward, openFindingsFix, fixedPlan,
           d, fingerprint, emit, planArtifact, prepareProof: () => proofBase && !preparedBase && startBaseProof(proofBase),
@@ -1180,7 +1183,15 @@ export async function runLoop(spec, deps = {}) {
           if (appendNotes ? (!openFindingsFix || checked.envelope.status === 'done') && notes?.trim() : !published) builderNotes = !text(notes) ? undefined
             : appendNotes && builderNotes?.text.trim() ? { text: `${builderNotes.text}\n\n${notes}`, file: 'task/journal.jsonl' } : { text: notes, file: `task/${returnFile}` }
         }
-        if (role !== 'lead' && checked.envelope.status === 'done') return { envelope: checked.envelope }
+        if (role !== 'lead' && checked.envelope.status === 'done') {
+          const { envelope } = checked
+          const { closed } = envelope.details
+          // The return records the blocker's closure. The logical review used by replay must not close the hidden point.
+          if (closed?.some(({ id }) => hiddenShouldFixIds?.has(id))) return { envelope: { ...envelope, details: {
+            ...envelope.details, closed: closed.filter(({ id }) => !hiddenShouldFixIds.has(id)),
+          } } }
+          return { envelope }
+        }
         held = { reason: checked.envelope.status, envelope: checked.envelope }
       }
       const route = classifyHeld({ role, held, hold, singleTurn, ciRepair, isFinish, fixedPlan, tier })

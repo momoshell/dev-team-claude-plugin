@@ -129,7 +129,7 @@ function repairPromptFor({ request, spec }) {
   ].join('\n')
 }
 
-function promptFor({ request, spec, source, charters, body, section }) {
+export function promptFor({ request, spec, source, charters, body, section }) {
   const { role, id, returnPath, brief, planPath, feedback, reviewAssignment, reviewBase, outwardReview, outwardCheck } = request
   if (outwardCheck) return [body, '## Item', JSON.stringify(outwardCheck.item), '',
     `Checkout: ${outwardCheck.cwd}`, outwardCheck.runner, '', '## Return',
@@ -206,7 +206,7 @@ function promptFor({ request, spec, source, charters, body, section }) {
     ...review.assignment,
     '## Feedback',
     JSON.stringify(feedback ?? []),
-    ...(request.usedIds?.length ? ['', `IDs in use: ${request.usedIds.join(', ')}. Use a new ID for a new finding.`] : []),
+    ...(request.importedBlockers?.length ? ['', '## Imported blockers', 'Context only, not Feedback: blockers an earlier pass recorded, which this finish fixes. Their IDs are in use; give a new finding a new ID.', JSON.stringify(request.importedBlockers)] : []),
     '',
     '## Return',
     'This ACP turn has no submit_envelope tool. When the work is done, write your envelope as JSON',

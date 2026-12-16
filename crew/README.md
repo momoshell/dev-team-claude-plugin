@@ -33,7 +33,9 @@ It shows open should-fixes, considers and unresolved outward items with any
 recorded check states. For hand-finished lanes it shows verdicts and findings
 recorded after the build that preceded the last review before publication.
 It does not show reused passes or their findings. The reported findings,
-including must-fixes, may have been fixed by hand.
+including must-fixes, may have been fixed by hand. A lane whose commit row
+records open-findings turns also gets an `Open-findings turns: N.` line, even
+when N is 0; that line alone does not count the lane as listed.
 
 Closeout records whether the copy was merged or discarded. For older copies
 without a receipt, `leftovers` uses `gh pr view` to admit only merged PRs. It

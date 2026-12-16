@@ -57,7 +57,7 @@ const runnerOptions = new Map([
   ['su', [suFlags, new RegExp(`^(?:${suValue})$`)]],
   ['runuser', [suFlags, new RegExp(`^(?:${suValue}|-u|--user)$`)]],
   ['taskset', [/^(?:-c|--cpu-list)$/]],
-  ['unshare', [/^(?:-[cfr]|--(?:fork|keep-caps|map-current-user|map-root-user|map-auto))$/, /^(?:-[RSGw]|--(?:map-group|map-groups|map-user|map-users|propagation|root|setgid|setuid|wd))$/, /^(?:-[CimnptUu]|--(?:cgroup|ipc|kill-child|mount|mount-proc|net|pid|time|user|uts))$/]],
+  ['unshare', [/^(?:-[cfrCimnptUu]|--(?:fork|keep-caps|map-current-user|map-root-user|map-auto))$/, /^(?:-[RSGw]|--(?:map-group|map-groups|map-user|map-users|propagation|root|setgid|setuid|wd))$/, /^--(?:cgroup|ipc|kill-child|mount|mount-proc|net|pid|time|user|uts)$/]],
   ['watch', [/^(?:-[bcegptx]|--(?:beep|color|errexit|chgexit|precise|no-title|exec))$/, /^(?:-n|--interval)$/, /^(?:-d|--differences)$/]],
 ])
 
@@ -73,7 +73,8 @@ function commandGlob(word, glob) {
 function skipWrapperOptions(args, globs, i, name, signalArg, appendsArgs, seen) {
   const [flag, valueFlag, optional] = wrapperOptions.get(name) ?? runnerOptions.get(name)
   const shellOption = ['flock', 'script', 'su', 'runuser'].includes(name)
-  const opaque = (index) => globs[index] || (!seen && /[$`]/.test(args[index]))
+  // A quoted expansion in an option value stays one word, so the walk continues to the command.
+  const opaque = (index) => globs[index]
   for (; args[i]?.startsWith('-') && args[i] !== '-'; i++) {
     const arg = args[i]
     if (opaque(i) && !(shellOption && /^(?:-c.|--(?:command|session-command)=)/.test(arg))) return !signalArg
@@ -184,8 +185,9 @@ export function signalCommandResult(command, { root, processTable = readProcessT
       i = next
       if (name === 'env' && words[i] === '-') i++
       if (name === 'env' || name === 'sudo' || name === 'time') {
-        while (ASSIGNMENT.test(words[i] ?? '')) if (opaque(i++)) return !signalArg
+        while (ASSIGNMENT.test(words[i] ?? '')) if (globs[i] || /[{}]/.test(words[i++])) return !signalArg
       }
+      if (name === 'time') while (words[i] === '!') i++
       if (name === 'timeout') {
         if (!/^(?:\d+(?:\.\d*)?|\.\d+)[smhd]?$/.test(words[i] ?? '') || opaque(i)) return !signalArg
         i++
@@ -204,7 +206,10 @@ export function signalCommandResult(command, { root, processTable = readProcessT
           for (i = start; i < args.length && args[i] !== ';'; i++) {
             if (plus && args[i] === '{}' && args[i + 1] === '+') { i++; break }
           }
-          if (i < args.length && !argv(start, i)) return false
+          // find fills a literal {} itself, as parallel fills its fields; other brace syntax stays flagged.
+          const action = args.slice(start, i).map((arg) => arg.replaceAll('{}', '_'))
+          const marks = globs.slice(start, i).map((glob, k) => args[start + k] === '{}' ? false : glob)
+          if (i < args.length && !commandAllowed(action, marks, false, true)) return false
         } else if (args[i] === '-fprintf') i += 2
         else if (findOperand.test(args[i])) i++
       }

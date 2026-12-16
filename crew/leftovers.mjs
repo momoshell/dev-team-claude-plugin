@@ -1,4 +1,4 @@
-// crew leftovers [--since YYYY-MM-DD]: read open points from this repository's archived lanes.
+// crew leftovers [--since YYYY-MM-DD]: read open points from this repository's archived merged lanes (default: the last 14 days).
 import { spawnSync } from 'node:child_process'
 import { lstatSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'

@@ -33,17 +33,21 @@ It shows open should-fixes, considers and unresolved outward items with any
 recorded check states. For hand-finished lanes it shows verdicts and findings
 recorded after the build that preceded the last review before publication.
 It does not show reused passes or their findings. The reported findings,
-including must-fixes, may have been fixed by hand.
+including must-fixes, may have been fixed by hand. A lane whose commit row
+records open-findings turns also gets an `Open-findings turns: N.` line, even
+when N is 0; that line alone does not count the lane as listed.
 
 Closeout records whether the copy was merged or discarded. For older copies
 without a receipt, `leftovers` uses `gh pr view` to admit only merged PRs. It
 also checks PRs recorded by hand after a discard without a PR. The final line
 names lookup failures and unreadable journals separately from lanes with no
-items. An unmeasured outward review or dropped outward items are reported for
-that lane and not counted as empty. A crew-published lane with no outward
-report and no tier in its spec or journal gets `Outward review: tier unknown`
-and is not counted as empty. Copies with neither a lane journal nor a receipt
-are counted as `no lane journal`, outside the window totals.
+items. An unmeasured outward review, dropped outward items, or no recorded
+outward review on a lane that should have one (above the mechanical tier and
+not hand-finished) are reported for that lane and not counted as empty. A
+crew-published lane with no outward report and no tier in its spec or journal
+gets `Outward review: tier unknown` and is not counted as empty. Copies with
+neither a lane journal nor a receipt are counted as `no lane journal`, outside
+the window totals.
 
 `changed since` means the local default-branch ref for `origin` has commits
 touching the cited file in the range after the published head. A squash or
@@ -235,7 +239,7 @@ not live CI, and count lanes stopped on each matching base run. `crew lanes
 --json` includes the lane's `base_ci` snapshot or `null` if none was recorded.
 The start refusal is separate from the post-PR `ci-base-red` stop.
 
-In either suite gate, a measured red from the [base fast checks](#lane-suite-settings)
+In either suite gate, a measured red from the [base fast checks](#project-record-and-lane-settings)
 stops the lane as `base-red` without another seat turn. Fix the base before
 returning a finishable unpublished lane.
 
@@ -358,6 +362,9 @@ With a cap set, `crew start` holds the project admission lock from counting
 slots until it reserves one with a `start-locator` journal row. It releases the
 lock before launching the lane. The lock serializes admission, not execution:
 `lane-admission-busy` means the lock wait expired, not that all slots are taken.
+On Linux the lock is an abstract socket, which is scoped to one network
+namespace: processes in different namespaces that share the repository and
+crew root are not serialized, so each can take the last slot.
 
 Set `suiteLock` to `true` in the project record to queue project suites across lane processes and worktrees. For every lane started on this machine, set `{"suiteLock": true}` in `~/.crew/settings.json`. Either key being `true` enables the lock; a missing or `false` personal key leaves the project value in charge. The preference applies across repositories, but the lock lives in the Git common directory, so repositories with separate common directories do not queue each other.
 
@@ -577,7 +584,7 @@ Credited seconds appear as `sleep_credited_s` on `seat-turn` rows and in suite, 
 
 Sleep does not repair a lost provider connection: that turn fails normally and gets the existing single rerun. A genuine `seat-unmeasured` stop still needs inspection and recovery, not a larger limit.
 
-An `acp-seat-deadline` cut means the turn used its full wait limit. An `acp-permission-stall` cut can happen earlier: a granted `edit` is followed by 120 seconds on the sleep-credited clock without a non-usage update. Usage updates alone don't count as progress. There is no early cut for `execute`, and crew does not salvage a stalled Write. The early cut writes an `acp_permission_stall` row with no `event` to the lane journal, with `role`, `tool`, `permission_at` (wall-clock milliseconds) and `silence_s` (credited seconds).
+An `acp-seat-deadline` cut means the turn used its full wait limit. An `acp-permission-stall` cut can happen earlier: a granted `edit` is followed by 120 seconds on the sleep-credited clock without a non-usage update. Usage updates alone don't count as progress. There is no early cut for `execute`, and crew does not salvage a stalled Write. The early cut writes a row with no `event` to the lane journal: `at` and an `acp_permission_stall` object holding `role`, `tool`, `permission_at` (wall-clock milliseconds) and `silence_s` (credited seconds).
 
 For ordinary seat turns without a valid return, either cut gets one rerun with the original prompt plus a note explaining the cut and the wait limit. Partial changes remain in the worktree, a long-running command may have been killed, and the seat must return before the limit. Other turn errors keep the original prompt unchanged. A second cut stops `seat-unmeasured`, or `lead-refused` for a lead turn. Outward reviews and checks classify either cut as `turn-timeout` without rerunning the seat.
 
@@ -768,6 +775,7 @@ ending, add a row with each reader's expected result in
 - `lean-journal-order.mjs`: journal row ordering and superseded returns.
 - `run-pid.mjs`: run PID records and liveness probes.
 - `lane-core.mjs`: shared lane validation and repository state helpers.
+- `outward-check.mjs`: disposable checkout and one-test runner for outward checks.
 - `loop.mjs` — the loop: bounded rounds, lead consults, the `finish` shape, journal rows.
 - `proof.mjs` — per-test proof.
 - `checks.mjs` — suite, commit, rebase, PR.
@@ -825,11 +833,13 @@ reads shell command text only: `node -e`, `python -c` and other interpreters,
 a script file the seat writes and then runs, and aliases or functions defined
 in an earlier call can still signal any process. It guards against a seat
 stopping another lane's process by mistake; it does not contain a seat that
-means to. The gate refuses unquoted brace or wildcard syntax in a segment's
-own command word. It also checks the wrapped command word when it can find it
+means to. The gate refuses unquoted wildcard syntax, or any brace other than a
+plain `{word}`, in a segment's own command word. The check is stricter than
+Bash, so some braces Bash leaves literal are refused too. It also checks the wrapped command word when it can find it
 by parsing options for `command`, `env`, `nohup`, `time`, `timeout` or `xargs`.
 It does not check the wrapped word for this syntax after `sudo`, `builtin`,
-`exec`, `nice` or `setsid`, or in commands passed to `eval`. Brace and wildcard
+`exec`, `nice` or `setsid`, or in commands passed to `eval` or to other
+runners such as `doas` and `find -exec`. Brace and wildcard
 arguments to ordinary commands are allowed: `e{ch,}o ready` is refused, but
 `echo {a,b}` and `echo *.txt` are allowed. Like `node -e` and scripts, other
 deliberately hidden kill spellings are outside the gate's scope, including

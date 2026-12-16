@@ -293,7 +293,7 @@ If a post-build stop's lead names a plan gap or asks to reopen planning, run
 finish pass stopped, run `crew finish <lane> --abandon` before discarding.
 On an escalation, answer the operator question in the file for the whole class
 of defects it covers. A `lane-overlap` stop takes a structured answer instead:
-see [lane and suite settings](../../crew/README.md#lane-suite-settings).
+see [project record and lane settings](../../crew/README.md#project-record-and-lane-settings).
 Put `chain` on the first line to leave the lane stopped without using a slot.
 After the holders merge, send a new return with ordinary guidance. To accept
 the overlap, put `merge-order:` followed by every ID from the question,

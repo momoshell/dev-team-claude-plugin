@@ -1216,7 +1216,7 @@ test('outward check grants repo writes only in the disposable checked tree', asy
             assert.equal(diagnostic.result[`${stream}Bytes`], Buffer.byteLength(streams[stream]))
           }
           assert.deepEqual(JSON.parse(readFileSync(join(taskDir, diagnostic.outputFile), 'utf8')), streams)
-        } else assert.match(prBody, /first \(reader, reproduced, resolved\)/)
+        } else assert.match(prBody, /first \(reader, resolved\)/)
         const reproFeedback = (prompt) => JSON.parse(prompt.split('\n## Feedback\n')[1].split('\n')[0]).filter((item) => item.repro)
         const builderRepros = timedOut || retry ? reproFeedback(batches[0]) : []
         if (timedOut || retry) {

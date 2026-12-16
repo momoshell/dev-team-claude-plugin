@@ -267,6 +267,19 @@ function composeLaneMessage({ subject, body, closes, refs }) {
   return joinBlocks([withoutIssueTokens(subject), withoutIssueTokens(body), issueLines(closes, refs).join('\n')])
 }
 
+function cutNotesPrefix(characters, limit) {
+  const prefix = characters.slice(0, limit).join('')
+  let fence
+  for (const line of prefix.matchAll(/(?:^|(?<=[\r\n])) {0,3}(`{3,}|~{3,})([^\r\n]*)/g)) {
+    const [, mark, rest] = line
+    if (fence) {
+      if (mark[0] === fence[1][0] && mark.length >= fence[1].length && /^[ \t]*$/.test(rest)) fence = undefined
+    } else if (mark[0] === '~' || !rest.includes('`')) fence = line
+  }
+  // A generated closer could leave a list item and open a new top-level fence.
+  return fence ? prefix.slice(0, fence.index) : prefix
+}
+
 export function composeLanePrBody({ body, closes, refs, builderNotes }) {
   const prose = withoutIssueTokens(body)
   const trailers = issueLines(closes, refs).join('\n')
@@ -277,10 +290,11 @@ export function composeLanePrBody({ body, closes, refs, builderNotes }) {
   // Count code points after rewriting. Reserve the separator between the heading and notes.
   const room = 65_536 - [...joinBlocks([prose, heading, trailers])].length - 2
   const characters = [...notes]
-  if (characters.length <= room) return joinBlocks([prose, joinBlocks([heading, notes]), trailers])
+  const limit = 1_500
+  if (characters.length <= Math.min(limit, room)) return joinBlocks([prose, joinBlocks([heading, notes]), trailers])
 
   const cut = withoutIssueTokens(`Builder notes were cut. Full notes: \`${builderNotes.file}\`.`)
-  const prefix = characters.slice(0, Math.max(0, room - [...cut].length - 2)).join('')
+  const prefix = cutNotesPrefix(characters, Math.max(0, Math.min(limit, room - [...cut].length - 2)))
   return joinBlocks([prose, joinBlocks([heading, prefix, cut]), trailers])
 }
 

@@ -1061,14 +1061,14 @@ function leanFixture({ tier = 'build', answers = {}, acp, deps = {}, loopDeps = 
   return { spec, requests, logs, go: () => runLean(spec, options), sessionOf, options }
 }
 test('outward check grants repo writes only in the disposable checked tree', async () => {
-  for (const mode of ['proven', 'refuted', 'unproven', 'lane-edit', 'lane-edit-unproven', 'rerun-timeout']) {
-    const timedOut = mode === 'rerun-timeout', fixed = mode === 'proven' || timedOut
+  for (const mode of ['setup-staged', 'judge-retry', 'proven', 'refuted', 'unproven', 'lane-edit', 'lane-edit-unproven', 'rerun-timeout']) {
+    const timedOut = mode === 'rerun-timeout', retry = mode === 'judge-retry', fixed = mode === 'proven' || timedOut || retry
     const streams = timedOut && { stdout: `initial stdout\n${'é'.repeat(5000)}\nlast stdout`, stderr: `initial stderr\n${'e'.repeat(5000)}\nlast stderr` }
     const journal = [], checkers = [], runs = [], commits = [], batches = [], items = ['first', 'second'].map((id) => ({
       id, kind: 'reader', location: 'src/a.mjs:1', other: 'src/a.mjs:2', summary: `outward item ${id}`, fix: 'read fixed data',
     }))
-    let head, committed = false, prBody
-    const f = leanFixture({ tier: timedOut ? 'judge' : 'build', loopDeps: {
+    let head, committed = false, prBody, rejected = false, repaired = false
+    const f = leanFixture({ tier: timedOut || retry ? 'judge' : 'build', loopDeps: {
       journal: async (row) => journal.push(row),
       rebaseBranch: async () => ({ ...GREEN, head: committed ? 'a'.repeat(40) : head, onto: head }),
       commitChanges: async ({ files }) => { commits.push(files); committed = true; return { ...GREEN, head: 'a'.repeat(40) } },
@@ -1076,6 +1076,8 @@ test('outward check grants repo writes only in the disposable checked tree', asy
     } })
     const { cwd, taskDir } = f.spec
     const source = join(cwd, 'src/a.mjs')
+    const staging = 'git update-index --chmod=+x -- src/a.mjs'
+    if (mode === 'setup-staged') f.spec.project = { suite: 'npm test', proof: [], worktreeSetup: staging }
     const scripted = f.options.loopDeps.run
     f.options.loopDeps.run = async (input) => {
       if (input.cwd === cwd && !(input.args.includes('write-tree') || input.args.includes('commit-tree') || input.args.includes('worktree'))) return scripted(input)
@@ -1129,6 +1131,19 @@ test('outward check grants repo writes only in the disposable checked tree', asy
         writeFileSync(source, 'fixed')
         git(cwd, 'add', '--', 'src/a.mjs')
       }
+      if (retry && batches.length && !rejected && definition.role === 'reviewer') {
+        rejected = true
+        const review = JSON.parse(readFileSync(path, 'utf8'))
+        review.details.verdict = 'changes-needed'
+        review.details.findings = [{ id: 'F1', severity: 'must-fix', location: 'src/a.mjs:1', summary: 'Set the executable bit.', trigger: 'Invoking the file directly fails.' }]
+        delete review.details.closed
+        writeFileSync(path, JSON.stringify(review))
+      }
+      if (retry && rejected && !repaired && definition.role === 'builder') {
+        repaired = true
+        fs.chmodSync(source, 0o755)
+        git(cwd, 'add', '--', 'src/a.mjs')
+      }
       return turn
     }
     try {
@@ -1143,6 +1158,16 @@ test('outward check grants repo writes only in the disposable checked tree', asy
       git(cwd, 'add', '--', 'src/a.mjs')
       const index = git(cwd, 'write-tree')
       const result = await f.go()
+      if (mode === 'setup-staged') {
+        assert.equal(result.status, 'done')
+        const setup = journal.find((row) => row.event === 'worktree-setup' && row.command === staging)
+        assert.equal(setup?.status, 'green')
+        assert.equal(checkers.length, 0)
+        const { checks } = journal.find((row) => row.stage === 'outward-check' && row.event === 'stage-end').outcome
+        assert.deepEqual(checks, items.map(() => ({ verdict: 'unverified', reason: 'setup-failed', detail: 'scratch index differs from checked tree' })))
+        for (const { id } of items) assert.ok(prBody.includes(`${id} (reader, unverified: setup-failed: scratch index differs from checked tree)`))
+        continue
+      }
       assert.equal(checkers.length, fixed || mode === 'refuted' ? 2 : 1, mode)
       assert.ok(runs.every((run) => run.lane === f.spec.id), mode)
       const scratch = checkers[0].input.cwd
@@ -1165,6 +1190,8 @@ test('outward check grants repo writes only in the disposable checked tree', asy
         assert.equal(JSON.parse(header).outwardCheck, true)
       }
       assert.equal(new Set(checkers.map(({ input }) => input.sessionFile)).size, checkers.length)
+      const rerunAt = journal.findIndex((row) => row.stage === 'outward-rerun' && row.event === 'stage-end')
+      let reproId
       if (fixed) {
         assert.equal(result.status, 'done')
         assert.deepEqual(commits, [['src/a.mjs']])
@@ -1174,7 +1201,7 @@ test('outward check grants repo writes only in the disposable checked tree', asy
         assert.ok(runs.every((run) => run.cwd === scratch))
         if (timedOut) {
           assert.match(prBody, /first \(reader, reproduced, rerun not measured: runner-failed\)/)
-          const rerun = journal.find((row) => row.stage === 'outward-rerun' && row.event === 'stage-end').outcome.checks[0].repro.rerun
+          const { rerun } = journal[rerunAt].outcome.checks[0].repro
           assert.deepEqual(rerun, { state: null, reason: 'runner-failed' })
           const checks = journal.filter((row) => row.event === 'check' && ['outward-command', 'outward-test'].includes(row.check))
           assert.equal(checks.length, 1)
@@ -1189,36 +1216,22 @@ test('outward check grants repo writes only in the disposable checked tree', asy
             assert.equal(diagnostic.result[`${stream}Bytes`], Buffer.byteLength(streams[stream]))
           }
           assert.deepEqual(JSON.parse(readFileSync(join(taskDir, diagnostic.outputFile), 'utf8')), streams)
-
-          const reproFeedback = (prompt) => JSON.parse(prompt.split('\n## Feedback\n')[1].split('\n')[0]).filter((item) => item.repro)
+        } else assert.match(prBody, /first \(reader, reproduced, resolved\)/)
+        const reproFeedback = (prompt) => JSON.parse(prompt.split('\n## Feedback\n')[1].split('\n')[0]).filter((item) => item.repro)
+        const builderRepros = timedOut || retry ? reproFeedback(batches[0]) : []
+        if (timedOut || retry) {
           const at = f.requests.findIndex(({ prompt }) => prompt === batches[0])
-          const builderRepros = reproFeedback(batches[0])
           assert.equal(builderRepros.length, 1)
           const [{ severity: _, repro: { checkout, command, ...repro }, ...item }] = builderRepros
+          reproId = item.id
           assert.equal(item.outwardId, 'first')
           assert.equal(checkout, scratch)
           assert.ok(command.includes(repro.artifact))
           for (const { prompt } of f.requests.slice(0, at)) assert.deepEqual(reproFeedback(prompt), [])
-          const reviews = f.requests.slice(at + 1)
-          assert.deepEqual(reviews.map(({ definition }) => definition.role).sort(), ['reviewer', 'tech-lead'])
-          for (const { prompt } of reviews) assert.deepEqual(reproFeedback(prompt), [{ ...item, repro, contextOnly: true }])
-
-          const beforeRerun = journal.slice(0, journal.findIndex((row) => row.event === 'stage-start' && row.stage === 'outward-rerun'))
-          const planner = journal.find((row) => row.event === 'envelope' && row.role === 'planner').parsed
-          for (const missing of ['reviewer', 'tech-lead', null]) {
-            const root = join(taskDir, `resume-${missing}`), task = join(root, 'dt-lane', 'lane', 'task')
-            const reviewStage = missing === 'reviewer' ? 'review' : 'second-review'
-            const rows = beforeRerun.filter((row) => !(missing && row.status === 'reviewed' && row.counted === false && (row.role ?? 'reviewer') === missing))
-            rows.push({ event: 'verdict', status: 'stopped', stage: missing ? reviewStage : 'outward-rerun', reason: missing ? 'seat-unmeasured' : 'runner-threw' })
-            mkdirSync(task, { recursive: true })
-            writeFileSync(join(task, 'lean.json'), JSON.stringify({ ...f.spec, taskDir: task }))
-            writeFileSync(join(task, 'planner-1.json'), JSON.stringify(planner))
-            writeFileSync(join(task, 'journal.jsonl'), rows.map((row) => JSON.stringify(row)).join('\n') + '\n')
-            finishLane({ lane: 'lane', root, guidance: 'Resume the stopped lane.', deps: { platform: 'linux', log: () => {}, spawnDetached: () => 4242 } })
-            const { finish } = JSON.parse(readFileSync(join(task, 'finish.json'), 'utf8'))
-            assert.deepEqual(finish.outwardSeed.reproIds, missing ? [item.id] : undefined, missing ?? 'both verdicts accepted')
-          }
-        } else assert.match(prBody, /first \(reader, reproduced, resolved\)/)
+          const reviews = f.requests.slice(at + 1).filter(({ definition }) => !retry || definition.role !== 'builder')
+          assert.deepEqual(reviews.map(({ definition }) => definition.role).sort(), retry ? ['reviewer', 'reviewer', 'tech-lead', 'tech-lead'] : ['reviewer', 'tech-lead'])
+          for (const { prompt } of reviews) assert.deepEqual(reproFeedback(prompt), [{ ...item, repro, contextOnly: true }], mode)
+        }
         assert.match(prBody, /second \(reader, reproduced, no writer named\)/)
         assert.equal(existsSync(scratch), false)
         assert.equal(git(cwd, 'show', ':src/a.mjs'), 'fixed')
@@ -1252,6 +1265,36 @@ test('outward check grants repo writes only in the disposable checked tree', asy
             assert.equal(existsSync(join(scratch, 'repro-1.test.mjs')), true)
             assert.deepEqual(journal.filter((row) => row.event === 'check' && row.check === 'outward-cleanup').map((row) => row.result.kept), [scratch])
           }
+        }
+      }
+      if (timedOut || retry || mode === 'refuted') {
+        const afterCommit = mode === 'refuted'
+        const commitAt = journal.findIndex((row) => row.event === 'commit')
+        const interruptedAt = journal.findLastIndex((row) => row.event === 'stage-start' && row.stage === (retry ? 'build' : 'outward-rerun'))
+        const planner = journal.find((row) => row.event === 'envelope' && row.role === 'planner').parsed
+        for (const missing of timedOut ? ['reviewer', 'tech-lead', null, 'outward-check'] : ['outward-check']) {
+          const root = join(taskDir, `resume-${missing}`), task = join(root, 'dt-lane', 'lane', 'task')
+          const lostCheck = missing === 'outward-check'
+          const missingSeat = lostCheck ? null : missing
+          const reviewStage = missingSeat === 'reviewer' ? 'review' : 'second-review'
+          const through = afterCommit ? commitAt + 1 : lostCheck && !retry ? rerunAt + 1 : interruptedAt
+          const rows = journal.slice(0, through).filter((row) => lostCheck
+            ? !(row.event === 'stage-end' && row.stage === 'outward-check')
+            : !(missingSeat && row.status === 'reviewed' && row.counted === false && (row.role ?? 'reviewer') === missingSeat))
+          rows.push({ event: 'verdict', status: 'stopped', ...(afterCommit ? { stage: 'rebase', reason: 'rebase-conflict' }
+            : retry ? { stage: 'review', reason: 'round-bound' }
+              : { stage: missingSeat ? reviewStage : 'outward-rerun', reason: missingSeat ? 'seat-unmeasured' : 'runner-threw' }) })
+          mkdirSync(task, { recursive: true })
+          writeFileSync(join(task, 'lean.json'), JSON.stringify({ ...f.spec, taskDir: task }))
+          writeFileSync(join(task, 'planner-1.json'), JSON.stringify(planner))
+          writeFileSync(join(task, 'journal.jsonl'), rows.map((row) => JSON.stringify(row)).join('\n') + '\n')
+          const deps = { platform: 'linux', log: () => {}, spawnDetached: () => 4242 }
+          if (afterCommit) deps.git = (_, [verb]) => ({ ...GREEN, stdout: verb === 'rev-parse' ? journal[commitAt].head : verb === 'symbolic-ref' ? f.spec.branch : '' })
+          finishLane({ lane: 'lane', root, guidance: 'Resume the stopped lane.', deps })
+          const { finish } = JSON.parse(readFileSync(join(task, 'finish.json'), 'utf8'))
+          assert.deepEqual(finish.outwardSeed.reproIds, missingSeat ? [reproId] : undefined, missing ?? 'both verdicts accepted')
+          if (lostCheck) assert.deepEqual(finish.outwardSeed.report, { items, reason: null, docsIds: [], checksUnreadable: true }, mode)
+          if (afterCommit) assert.equal(finish.outwardSeed.batchPending, false)
         }
       }
     } finally {

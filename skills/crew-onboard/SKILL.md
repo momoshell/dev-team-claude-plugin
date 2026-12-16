@@ -211,8 +211,10 @@ reports it as invalid, calibrate one.
    that blocks a runnable row stops proof unmeasured as `setup-failed`, with
    the command's reason in `setupReason`. The outward check runs `worktreeSetup`
    once with the same 10-minute timeout in its disposable checkout of the
-   staged tree; a setup failure with proven cleanup marks items
-   `unverified: setup-failed` without stopping the lane.
+   staged tree. A setup failure with proven cleanup marks items
+   `unverified: setup-failed: <detail>` without stopping the lane. Staging a
+   change or moving HEAD in the disposable checkout also counts as a setup
+   failure, even if the command exits successfully.
    Optionally set `builderChecks` to a list of non-empty, one-line commands,
    such as a lint or one package's tests. The builder runs them before returning
    and reports each result in `notes`; the loop does not run them or read results.

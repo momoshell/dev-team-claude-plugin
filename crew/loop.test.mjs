@@ -4557,13 +4557,14 @@ test('a finish tech-lead prompt shows imported blockers as context, also one wit
   assert.ok(!render({}).includes('## Imported blockers'))
 })
 
-test('a re-reported ID replaces the earlier entry of that seat at any severity (#2853)', () => {
+test('a should-fix or consider re-report replaces the earlier entry of that seat; a must-fix keeps it (#2853)', () => {
   const state = { open: new Map(), consider: new Map(), order: 0 }
   const should = { id: 'T1', severity: 'should-fix', summary: 'Open' }
   mergeReviewFindings(state, 'tech-lead', { findings: [should, { ...should, id: 'S1' }] }, { seed: true })
-  mergeReviewFindings(state, 'tech-lead', { findings: [{ ...should, severity: 'must-fix' }, { ...should, id: 'S1', severity: 'consider' }] })
-  assert.deepEqual([...state.open.keys()], [])
+  // A must-fix may carry another seat's blocker under the same ID: it never removes the open point, and a malformed ID never throws.
+  mergeReviewFindings(state, 'tech-lead', { findings: [{ ...should, severity: 'must-fix' }, { ...should, id: { toString: null }, severity: 'must-fix' }, { ...should, id: 'S1', severity: 'consider' }] })
+  assert.deepEqual([...state.open.keys()], ['tech-lead:T1'])
   assert.deepEqual([...state.consider.keys()], ['tech-lead:S1'])
   mergeReviewFindings(state, 'tech-lead', { findings: [{ ...should, id: 'S1' }] }, { seed: true })
-  assert.deepEqual([[...state.open.keys()], [...state.consider.keys()]], [['tech-lead:S1'], []])
+  assert.deepEqual([[...state.open.keys()], [...state.consider.keys()]], [['tech-lead:T1', 'tech-lead:S1'], []])
 })

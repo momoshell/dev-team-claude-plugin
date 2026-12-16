@@ -57,12 +57,14 @@ export function mergeReviewFindings(state, role, { findings, closed = [] }, { se
     if (role === 'reviewer' && outward?.docsIds.includes(entry.id) && typeof entry.evidence === 'string' && entry.evidence.trim()) closedDocs.add(entry.id)
   }
   for (const finding of findings) {
-    const key = reviewFindingKey(role, finding?.id)
     const target = finding?.severity === 'should-fix' ? open : finding?.severity === 'consider' ? consider : null
-    // A re-report replaces the seat's earlier entry for that ID, whatever its new severity.
+    // A should-fix or consider re-report replaces the seat's earlier entry for that ID. A must-fix may carry
+    // another seat's blocker under the same ID, so it never removes an open point; closure does.
+    if (!target) continue
+    const key = reviewFindingKey(role, finding.id)
     open.delete(key)
     consider?.delete(key)
-    if (target) target.set(key, { role, finding, order: state.order++ })
+    target.set(key, { role, finding, order: state.order++ })
   }
 }
 

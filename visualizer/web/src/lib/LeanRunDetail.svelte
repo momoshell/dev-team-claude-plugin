@@ -46,7 +46,7 @@
     catch(error){if(token===journalGeneration && identity===run.adw_id)journalError=error.message || 'Journal request failed.'}
     finally {
       if (token === journalGeneration) {
-        if (identity === run.adw_id && !run.journal_error) settledMismatch = !stageSummary.matched
+        if (identity === run.adw_id && !run.journal_error && !queuedPulse) settledMismatch = !stageSummary.matched
         journalLoading = false
         // A pulse that arrived during this read runs now, after the read settled or timed out.
         if (queuedPulse) { queuedPulse = false; void loadJournal() }

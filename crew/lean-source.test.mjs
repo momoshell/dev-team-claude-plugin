@@ -84,5 +84,11 @@ test('a warm listing rereads an archived journal whose last read failed', () => 
     // A permission fix changes neither size nor mtime, so a cached failure would stay forever.
     locked = false
     assert.equal(source.listRuns().find((run) => run.goal === 'locked').journal_error, null)
+    // A failed read clears the good summary, so restoring the old fingerprint still rereads and reports the failure.
+    locked = true
+    mkdirSync(join(dir, 'task', 'lean', 'builder'), { recursive: true })
+    assert.ok(source.listRuns().find((run) => run.goal === 'locked').journal_error)
+    rmSync(join(dir, 'task', 'lean'), { recursive: true, force: true })
+    assert.ok(source.listRuns().find((run) => run.goal === 'locked').journal_error)
   } finally { fs.readFileSync = original; syncBuiltinESMExports(); rmSync(root, { recursive: true, force: true }) }
 })

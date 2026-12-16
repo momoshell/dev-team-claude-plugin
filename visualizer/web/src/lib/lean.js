@@ -350,8 +350,3 @@ export function leanJournalEventLabel({ lines = 0, loading = false, error = '' }
   if (loading) return 'reading'
   return error ? 'not measured' : '0 events'
 }
-
-export function leanWaterfallMode(run, untimed) {
-  if (run?.journal_error) return 'Not measured'
-  return untimed ? 'Untimed · recorded order' : 'Measured intervals'
-}

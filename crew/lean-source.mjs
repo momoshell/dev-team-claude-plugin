@@ -694,8 +694,8 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
       const fingerprint = entry ? JSON.stringify([found.members, found.spec, dirs(join(found.dir, 'task', LEAN_SESSIONS_DIR))]) : null
       if (entry?.summary && entry.fingerprint === fingerprint) return entry.summary
       const summary = summarize(found)
-      // A read failure is not cached: a permission fix leaves size and mtime unchanged.
-      if (entry && !summary.journal_error) { entry.summary = summary; entry.fingerprint = fingerprint }
+      // A read failure is not cached and clears the last good summary: a permission fix leaves size and mtime unchanged.
+      if (entry) { const failed = Boolean(summary.journal_error); entry.summary = failed ? null : summary; entry.fingerprint = failed ? null : fingerprint }
       return summary
     }).filter((run) => !filters.mode && (!filters.status || filters.status === run.status) && inWindow(run))
   }

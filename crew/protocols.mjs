@@ -366,7 +366,10 @@ function validCheckerReturn(v) {
 
 const OUTWARD_RUN_REASONS = Object.freeze(['cleanup-unproven', 'unsupported-runner', 'unsafe-path', 'setup-failed', 'runner-failed', 'no-report', 'named-test-unmeasured', 'artifact-failed'])
 const OUTWARD_CHECK_REASONS = Object.freeze([...OUTWARD_REASONS, ...OUTWARD_RUN_REASONS, 'over-limit', 'not-reached', 'extra-changes', 'test-passed'])
-const validRun = (v) => exact(v, ['state', 'reason']) && (v.state === null ? OUTWARD_RUN_REASONS.includes(v.reason) : ['red', 'green'].includes(v.state) && v.reason === null)
+const validSetupDetail = ({ reason, detail }) => reason === 'setup-failed' && nonblank(detail) && detail.length <= 160 && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(detail)
+const validRun = (v) => plain(v) && exact(v, ['state', 'reason', ...(Object.hasOwn(v, 'detail') ? ['detail'] : [])])
+  && (!Object.hasOwn(v, 'detail') || validSetupDetail(v))
+  && (v.state === null ? OUTWARD_RUN_REASONS.includes(v.reason) : ['red', 'green'].includes(v.state) && v.reason === null)
 function validOutwardCheck(check) {
   if (!plain(check)) return false
   const { verdict, turnId, evidence, repro, reason } = check
@@ -375,7 +378,9 @@ function validOutwardCheck(check) {
   const keys = ['verdict', ...(issued ? ['turnId'] : [])]
   if (verdict === 'refuted') return issued && exact(check, [...keys, 'citation', 'evidence']) && pathLine(check.citation) && nonblank(evidence)
   const reproduced = verdict === 'reproduced', ran = Object.hasOwn(check, 'repro'), cited = Object.hasOwn(check, 'evidence')
-  if (!exact(check, [...keys, ...(reproduced ? [] : ['reason']), ...(cited ? ['evidence'] : []), ...(ran ? ['repro'] : [])])) return false
+  const detailed = Object.hasOwn(check, 'detail')
+  if (!exact(check, [...keys, ...(reproduced ? [] : ['reason']), ...(cited ? ['evidence'] : []), ...(ran ? ['repro'] : []), ...(detailed ? ['detail'] : [])])
+    || (detailed && (reproduced || !validSetupDetail(check)))) return false
   if (cited && (!issued || !nonblank(evidence))) return false
   if (ran) {
     const reran = plain(repro) && Object.hasOwn(repro, 'rerun')
@@ -385,7 +390,7 @@ function validOutwardCheck(check) {
   }
   if (reproduced) return ran && repro.initial.state === 'red'
   return verdict === 'unverified' && OUTWARD_CHECK_REASONS.includes(reason)
-    && (ran ? repro.initial.state !== 'red' && reason === (repro.initial.state === 'green' ? 'test-passed' : repro.initial.reason)
+    && (ran ? repro.initial.state !== 'red' && reason === (repro.initial.state === 'green' ? 'test-passed' : repro.initial.reason) && check.detail === repro.initial.detail
       : !['test-passed', 'no-report', 'named-test-unmeasured'].includes(reason))
     && (reason !== 'over-limit' || !issued)
 }
@@ -394,10 +399,11 @@ function validOutwardCheck(check) {
 export function validOutwardReport(report) {
   if (!plain(report) || !Array.isArray(report.docsIds)) return false
   const partial = Object.hasOwn(report, 'dropped')
-  const checked = Object.hasOwn(report, 'checks')
-  if (Object.keys(report).length !== 3 + Number(partial) + Number(checked)) return false
+  const checked = Object.hasOwn(report, 'checks'), unreadable = Object.hasOwn(report, 'checksUnreadable')
+  if (Object.keys(report).length !== 3 + Number(partial) + Number(checked) + Number(unreadable)) return false
+  if (unreadable && (checked || report.checksUnreadable !== true)) return false
   const { items, reason, docsIds, dropped, checks } = report
-  if (items === null) return !partial && !checked && OUTWARD_REASONS.includes(reason) && docsIds.length === 0
+  if (items === null) return !partial && !checked && !unreadable && OUTWARD_REASONS.includes(reason) && docsIds.length === 0
   if (partial && (!plain(dropped) || Object.keys(dropped).length !== 2 || !Number.isSafeInteger(dropped.count) || dropped.count <= 0
     || !Array.isArray(dropped.reasons) || dropped.reasons.length !== dropped.count || !dropped.reasons.every((why) => Object.values(OUTWARD_ITEM_DEFECTS).includes(why)) || !items?.length)) return false
   return reason === null && Array.isArray(items) && items.every((item) => !outwardItemDefect(item))

@@ -65,10 +65,13 @@ export function outwardCheckTree({ cwd, taskDir, timeoutMs = PROOF_TIMEOUT_DEFAU
     const result = await git(dir, args, run)
     if (result?.cleanup === 'unproven') {
       tree?.retire()
-      unavailable = 'cleanup-unproven'
+      unavailable = { reason: 'cleanup-unproven' }
     }
-    const value = result?.stdout?.trim()
-    if (keep() || unavailable || failed(result) || !validOid(value)) throw new Error('scratch Git state unmeasured')
+    const value = typeof result?.stdout === 'string' ? result.stdout.trim() : null
+    if (keep() || unavailable || failed(result) || !validOid(value)) {
+      const reason = failed(result) ? result?.reason : 'invalid-object-id'
+      throw Object.assign(new Error('scratch Git state unmeasured'), { reason, code: result?.code })
+    }
     return value
   }
   const guardedRoot = () => {
@@ -94,45 +97,64 @@ export function outwardCheckTree({ cwd, taskDir, timeoutMs = PROOF_TIMEOUT_DEFAU
     changed: [...baseline.files.keys()].filter((path) => baseline.files.get(path) !== current.files.get(path)),
   })
   const keep = () => tree?.keep === true
+  const setupFailure = (phase, result) => {
+    if (keep()) return { reason: 'cleanup-unproven' }
+    const { code, reason } = result ?? {}
+    const cause = [reason, code].find((value) => typeof value === 'string' && /^[A-Za-z][A-Za-z0-9_-]{1,39}$/.test(value))
+      ?? (Number.isSafeInteger(code) && code > 0 ? `exit ${code}` : null)
+    return { reason: 'setup-failed', detail: cause ? `${phase}: ${cause}` : phase }
+  }
 
   async function prepare(checkedTree, buildBase, rerun) {
     // The builder may have tried the repro in scratch. Never rerun on those files.
     const same = checked === checkedTree && parent === buildBase
     if (checked && (rerun || !same)) await restore()
-    if (keep()) return 'cleanup-unproven'
+    if (keep()) return { reason: 'cleanup-unproven' }
     if (unavailable) return unavailable
     if (same) return null
+    let phase = 'git commit-tree'
     try {
-      if (config.status) return unavailable = 'setup-failed'
+      if (config.status) return unavailable = setupFailure('proof config', config)
       const commit = await oid(cwd, ['-c', 'user.name=crew', '-c', 'user.email=crew@localhost', 'commit-tree', checkedTree, '-p', buildBase, '--no-gpg-sign', '-m', 'crew outward check'])
       if (!tree) {
+        phase = 'read lane and task roots'
         laneRoot = realpathSync(cwd)
         taskRoot = realpathSync(taskDir)
-        if (taskRoot === laneRoot || within(laneRoot, taskRoot)) return unavailable = 'unsafe-path'
+        if (taskRoot === laneRoot || within(laneRoot, taskRoot)) return unavailable = { reason: 'unsafe-path' }
+        phase = 'git worktree add'
         tree = baseWorktree({ cwd, base: commit, timeoutMs, runCommand, disposeCommand, onWorktreeSetup, config, canonical: true, probeAdd: true })
         const ready = await tree.ready
         root = ready.root
-        if (!root || keep()) return unavailable = keep() ? 'cleanup-unproven' : 'setup-failed'
-        if (realpathSync(root) !== root || !safePath(root, '.git', true) || root === laneRoot || within(laneRoot, root) || within(root, laneRoot) || within(root, taskRoot)) return unavailable = 'unsafe-path'
+        if (!root || keep()) return unavailable = setupFailure(phase, ready)
+        phase = 'read scratch checkout guard'
+        if (realpathSync(root) !== root || !safePath(root, '.git', true) || root === laneRoot || within(laneRoot, root) || within(root, laneRoot) || within(root, taskRoot)) return unavailable = { reason: 'unsafe-path' }
         tmp = realpathSync(ready.tmp)
         gitFile = hash(readFileSync(join(root, '.git')))
+        phase = 'worktree setup'
         const setup = await tree.setup()
-        if (setup || keep()) return unavailable = keep() ? 'cleanup-unproven' : 'setup-failed'
-      } else if (!guardedRoot() || failed(await git(root, ['checkout', '--quiet', '--detach', commit], tree.run)) || keep()) {
-        return unavailable = keep() ? 'cleanup-unproven' : 'setup-failed'
+        if (setup || keep()) return unavailable = setupFailure(phase, { reason: setup?.setupReason })
+      } else {
+        if (!guardedRoot()) return unavailable = setupFailure('scratch checkout guard changed')
+        phase = 'git checkout'
+        const checkout = await git(root, ['checkout', '--quiet', '--detach', commit], tree.run)
+        if (failed(checkout) || keep()) return unavailable = setupFailure(phase, checkout)
       }
+      phase = 'read scratch state'
       baseline = await state()
-      if (baseline.head !== commit || baseline.index !== checkedTree || keep()) return unavailable = keep() ? 'cleanup-unproven' : 'setup-failed'
+      if (keep() || baseline.head !== commit) return unavailable = setupFailure('scratch HEAD differs from prepared commit')
+      if (baseline.index !== checkedTree) return unavailable = setupFailure('scratch index differs from checked tree')
+      phase = 'read scratch ignored paths'
       baseline.ignored = await ignoredPaths()
-      if (keep()) return unavailable = 'cleanup-unproven'
+      if (keep()) return unavailable = { reason: 'cleanup-unproven' }
       // Save setup products once per checked snapshot so a rejected turn cannot damage the next turn's inputs.
+      phase = 'snapshot scratch inputs'
       snapshot ??= join(tmp, 'inputs')
       rmSync(snapshot, { recursive: true, force: true })
       cpSync(root, snapshot, { ...copy, recursive: true, filter: (src) => src !== join(root, '.git') })
       checked = checkedTree
       parent = buildBase
       return null
-    } catch { return unavailable ??= keep() ? 'cleanup-unproven' : 'setup-failed' }
+    } catch (error) { return unavailable ??= setupFailure(phase, error) }
   }
 
   async function restore() {
@@ -155,7 +177,7 @@ export function outwardCheckTree({ cwd, taskDir, timeoutMs = PROOF_TIMEOUT_DEFAU
       if (current.index !== baseline.index && failed(await git(root, ['read-tree', baseline.index], tree.run))) throw new Error('scratch index restore failed')
       const restored = await state(), diff = differences(restored)
       if (!sameGit(restored, baseline) || diff.added.length || diff.changed.length) throw new Error('scratch restore did not match')
-    } catch { unavailable = keep() ? 'cleanup-unproven' : 'unsafe-path' }
+    } catch { unavailable = { reason: keep() ? 'cleanup-unproven' : 'unsafe-path' } }
   }
 
   function artifactBytes(repro) {
@@ -173,7 +195,13 @@ export function outwardCheckTree({ cwd, taskDir, timeoutMs = PROOF_TIMEOUT_DEFAU
     try { bytes = artifactBytes(repro) } catch { return missed('artifact-failed') }
     const dest = join(root, repro.file)
     const safeTarget = () => guardedRoot() && safePath(root, repro.file, false) && !lstatSync(dest, { throwIfNoEntry: false })
-    const run = (command, ...args) => tree.run({ cwd: root, command, args, timeoutMs })
+    const runSetup = async (phase, line) => {
+      try {
+        const [command, ...args] = splitCommand(line, projectDir)
+        const result = await tree.run({ cwd: root, command, args, timeoutMs })
+        if (failed(result) || keep()) return { state: null, ...setupFailure(phase, result) }
+      } catch (error) { return { state: null, ...setupFailure(phase, error) } }
+    }
     let testInput, testRun, testReason
     const runRepro = async (input) => {
       testInput = input
@@ -184,11 +212,13 @@ export function outwardCheckTree({ cwd, taskDir, timeoutMs = PROOF_TIMEOUT_DEFAU
     }
     const measure = async () => {
       if (!safeTarget()) return missed('unsafe-path')
-      if (entry?.build && failed(await run(...splitCommand(entry.build, projectDir)))) return missed(keep() ? 'cleanup-unproven' : 'setup-failed')
+      const buildFailure = entry?.build && await runSetup('repro build', entry.build)
+      if (buildFailure) return buildFailure
       if (!safeTarget()) return missed('unsafe-path')
       mkdirSync(dirname(dest), { recursive: true })
       writeFileSync(dest, bytes, { flag: 'wx' })
-      if (entry?.setup && failed(await run(...splitCommand(entry.setup, projectDir)))) return missed(keep() ? 'cleanup-unproven' : 'setup-failed')
+      const failedSetup = entry?.setup && await runSetup('repro setup', entry.setup)
+      if (failedSetup) return failedSetup
       if (keep()) return missed('cleanup-unproven')
       if (!guardedRoot() || !safePath(root, repro.file, true) || lstatSync(dest).nlink !== 1 || hash(readFileSync(dest)) !== repro.sha256) return missed('artifact-failed')
       let result, hits
@@ -246,9 +276,10 @@ export function outwardCheckTree({ cwd, taskDir, timeoutMs = PROOF_TIMEOUT_DEFAU
             } catch { check = { verdict: 'unverified', reason: 'artifact-failed', evidence } }
             if (repro) {
               await restore()
-              const initial = unavailable ? missed(unavailable) : keep() ? missed('cleanup-unproven') : await execute(repro)
+              const initial = keep() ? missed('cleanup-unproven') : unavailable ? { state: null, ...unavailable } : await execute(repro)
               check = { verdict: initial.state === 'red' ? 'reproduced' : 'unverified', evidence, repro: { ...repro, initial },
-                ...(initial.state === 'red' ? {} : { reason: initial.state === 'green' ? 'test-passed' : initial.reason }) }
+                ...(initial.state === 'red' ? {} : { reason: initial.state === 'green' ? 'test-passed' : initial.reason }),
+                ...(initial.detail ? { detail: initial.detail } : {}) }
             }
           }
         }
@@ -262,7 +293,7 @@ export function outwardCheckTree({ cwd, taskDir, timeoutMs = PROOF_TIMEOUT_DEFAU
       return check
     },
     async rerun(repro) {
-      const result = keep() || unavailable ? missed(keep() ? 'cleanup-unproven' : unavailable) : await execute(repro)
+      const result = keep() ? missed('cleanup-unproven') : unavailable ? { state: null, ...unavailable } : await execute(repro)
       await restore()
       return keep() ? missed('cleanup-unproven') : result
     },

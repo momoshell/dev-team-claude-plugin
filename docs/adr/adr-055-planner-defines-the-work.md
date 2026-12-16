@@ -684,15 +684,16 @@ or paths outside the lane.
 The initial builder batch contains all open `should-fix` findings, outward
 `docs` and confirmed repros with a named production writer. Give the builder
 each admitted repro's artifact path and run command. The reviewer and any
-tech-lead get those repros as `contextOnly: true` feedback for the fix, without
-the checkout or command; they do not carry or close them as findings. Each fix
-gets ordinary verification, including named proof, review of changes and the
-suite in `lane` mode. Neither the builder turn nor its fix review spends an
-ordinary round. Use ordinary provider retry and envelope repair. A measured
-unchanged worktree and a gapless `insufficient` return leave the previous build
-in force. If a gapless `insufficient` changed the worktree and qualifies for a
-builder continuation, resend the batch in that request. Route other blockers
-without resending it.
+tech-lead get those repros as `contextOnly: true` feedback in each fresh review
+until all participating seats pass, including across finish passes. The
+feedback omits the checkout and command. The seats do not carry or close repros
+as findings. Each fix gets ordinary verification, including named proof,
+review of changes and the suite in `lane` mode. Neither the builder turn nor
+its fix review spends an ordinary round. Use ordinary provider retry and
+envelope repair. A measured unchanged worktree and a gapless `insufficient`
+return leave the previous build in force. If a gapless `insufficient` changed
+the worktree and qualifies for a builder continuation, resend the batch in
+that request. Route other blockers without resending it.
 The owning reviewer closes review findings and docs with evidence.
 
 As amended in #2833, after deciding whether to send the initial batch, a
@@ -716,6 +717,9 @@ Do not run another outward review or check stage. Code reruns admitted repros
 from the saved bytes after the last fix clears checks and resolves only measured
 passes. Publish remaining repros in `## Outward review`. `## Open points` shows
 unresolved review findings, docs and each seat's latest `consider` findings.
+If finish or rebase cannot replay the recorded checks, keep the report, note
+that the checks were unreadable, and leave non-doc items unchecked without
+checking or rerunning them.
 
 No setting enables this. It applies to planning resumes and before
 `finish-ready`, without changing the finish reviewer or replenishing the check

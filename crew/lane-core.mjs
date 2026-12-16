@@ -70,10 +70,12 @@ export function outwardPoints(report, closedDocs) {
   return (report?.items ?? []).map((item) => {
     const id = item.kind === 'docs' ? report.docsIds[doc++] : null
     const check = id === null ? report.checks?.[nonDoc++] : null
-    const resolved = id === null ? check?.repro?.rerun?.state === 'green' : Boolean(closedDocs?.has(id))
+    const rerun = check?.repro?.rerun
+    const resolved = id === null ? rerun?.state === 'green' : Boolean(closedDocs?.has(id))
     const state = !check ? (resolved ? 'resolved' : null) : check.verdict === 'refuted' ? 'refuted (not run)'
       : check.verdict === 'unverified' ? `unverified: ${check.reason}`
-        : `reproduced, ${check.repro.writer === null ? 'no writer named' : resolved ? 'resolved' : 'not fixed'}`
+        : `reproduced, ${check.repro.writer === null ? 'no writer named' : resolved ? 'resolved'
+          : rerun?.state === null ? `rerun not measured: ${rerun.reason}` : 'not fixed'}`
     return { item, id, check, resolved, state }
   })
 }
@@ -162,7 +164,7 @@ export function readGitCommonDir(read, { absolute = true, realpath, onInvalid } 
   return typeof output === 'string' ? decode(output) : output.then(decode)
 }
 
-export const refMissing = (result) => result?.status === 2 && !result.error && result.stdout === ''
+export const refMissing = (result) => result?.status === 1 && !result.error && result.stdout?.length === 0 && !result.stderr?.length
 export const HEX_OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
 export const validOid = (value) => typeof value === 'string' && HEX_OID.test(value)
 
@@ -192,12 +194,25 @@ export function fileHistory(run, { cwd, repo = [], env } = {}) {
   }
 }
 
-export function parseWorktrees(text) {
-  if (typeof text !== 'string' || !text.endsWith('\0\0')) throw new Error('returned no complete registrations')
-  return text.slice(0, -2).split('\0\0').map((entry, index) => {
-    const [path, ...fields] = entry.split('\0')
-    if (!path.startsWith('worktree ') || !isAbsolute(path.slice(9))) throw new Error('returned an invalid registration')
-    return { path: path.slice(9), main: index === 0, head: fields.find((field) => field.startsWith('branch '))?.slice(7),
+export function parseWorktrees(text, separator = '\0') {
+  const end = separator.repeat(2), paths = new Set()
+  if (typeof text !== 'string' || !text.endsWith(end)) throw new Error('returned no complete registrations')
+  return text.slice(0, -end.length).split(end).map((entry, index) => {
+    const [label, ...fields] = entry.split(separator), path = label.slice(9)
+    const invalidPath = !label.startsWith('worktree ') || !isAbsolute(path)
+    if (separator === '\n') {
+      // Older Git can print unquoted paths or reasons. Refuse unexpected lines rather than ignore them.
+      const [head, branch, ...flags] = fields
+      const bare = index === 0 && head === 'bare' && fields.length === 1
+      const complete = head?.startsWith('HEAD ') && validOid(head.slice(5))
+        && (branch === 'detached' || /^branch refs\/[^\x00-\x20\x7f]+$/.test(branch ?? ''))
+        && /^(?:locked(?: [^\n\0]*)?(?:\n|$))?(?:prunable(?: [^\n\0]*)?)?$/.test(flags.join('\n'))
+      if (invalidPath || (!bare && !complete) || /[\p{Cc}\uFFFD]/u.test(path) || paths.has(path)) {
+        throw new Error(`returned an invalid registration for ${JSON.stringify(path)}`)
+      }
+      paths.add(path)
+    } else if (invalidPath) throw new Error('returned an invalid registration')
+    return { path, main: index === 0, head: fields.find((field) => field.startsWith('branch '))?.slice(7),
       locked: fields.some((field) => /^locked(?: |$)/.test(field)), prunable: fields.some((field) => /^prunable(?: |$)/.test(field)) }
   })
 }

@@ -8,6 +8,7 @@ import { checkpointGitEnv } from './checkpoint.mjs'
 import { publishedOpenPoints } from './finish.mjs'
 import { fileHistory, findingLine, githubRepo, handReviewLabel, isoTime, journalTime, openFindingsLine, outwardLine, outwardReportNote, RUN_OPTIONS, terminalLine, within } from './lane-core.mjs'
 import { createLeanSource, readCloseoutMode } from './lean-source.mjs'
+import { TIERS } from './protocols.mjs'
 import { parsePrUrl } from './record-pr.mjs'
 
 const defaultRun = (cmd, args, options) => spawnSync(cmd, args, { ...RUN_OPTIONS, ...options })
@@ -58,7 +59,8 @@ export function main(argv = process.argv.slice(2), {
         if (!within(copy.dir, journal)) throw new Error('task journal resolves outside the lane')
         const { rows, error, skipped_malformed: skipped } = source.readJournalRows(copy)
         if (error) throw new Error(error)
-        const row = rows.findLast(({ event }) => event === 'pr')
+        const publication = rows.findLastIndex(({ event }) => event === 'pr')
+        const row = rows[publication]
         if (!receiptError && receipt?.mode === 'discarded') {
           if (receipt.pr === undefined && row?.actor === 'operator') receipt = null
           else if (row || !skipped) continue
@@ -85,20 +87,25 @@ export function main(argv = process.argv.slice(2), {
         }
         const points = publishedOpenPoints(rows, copy.tier)
         if (!points || points.malformed) throw new Error('open points could not be replayed')
-        candidates.push({ lane: copy.lane, at, pr, points, head: points.head ?? (points.handFinished ? mergedHead : undefined) })
+        const history = rows.slice(0, publication)
+        const tier = TIERS.includes(copy.tier) ? copy.tier
+          : history.findLast((row) => row.event === 'roster' && TIERS.includes(row.tier))?.tier
+        const outwardExpected = !points.handFinished && (TIERS.indexOf(tier) > 0
+          || history.some((row) => row.event === 'tier-raised' && TIERS.indexOf(row.to) > 0))
+        candidates.push({ lane: copy.lane, at, pr, points, outwardExpected, head: points.head ?? (points.handFinished ? mergedHead : undefined) })
       } catch (error) {
         (known ? blind : unassigned).push(`${label} (${terminalLine(error.message)})`)
       }
     }
     const measure = fileHistory(run, { cwd, env })
     let listed = 0, incomplete = 0
-    for (const { lane, pr, points, head } of candidates.sort((a, b) => b.at - a.at)) {
+    for (const { lane, pr, points, outwardExpected, head } of candidates.sort((a, b) => b.at - a.at)) {
       const prefix = `${lane} | ${pr.url} | `
       const history = (location) => measure(head, location)
       if (points.handFinished) stdout(`${prefix}${handReviewLabel(points)}\n`)
       for (const point of points.findings) stdout(`${prefix}${findingLine(point, history)}\n`)
       for (const point of points.outward) stdout(`${prefix}${outwardLine(point, history)}\n`)
-      const outwardNote = outwardReportNote(points.outwardReport)
+      const outwardNote = outwardReportNote(points.outwardReport ?? (outwardExpected ? { reason: 'no outward review was recorded' } : undefined))
       if (outwardNote) stdout(`${prefix}Outward review: ${outwardNote}\n`)
       if (points.openFixes) stdout(`${prefix}${openFindingsLine(points.openFixes)}\n`)
       if (points.findings.length || points.outward.length) listed++

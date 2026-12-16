@@ -1,11 +1,66 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { leanView, leanStageStatus } from '../visualizer/web/src/lib/lean.js'
+import { readFileSync } from 'node:fs'
+import { leanView, leanStageStatus, leanStageSummary } from '../visualizer/web/src/lib/lean.js'
 import { sessionsFeedState } from '../visualizer/web/src/lib/activity.js'
 import { leanStatus } from '../visualizer/web/src/lib/fleet.js'
 
 test('leanStageStatus gives every phase status the server sends a tone and a label', () => {
   for (const [status, label, tone] of [['escalate', 'Escalated', 'attention'], ['held', 'Held', 'attention'], ['insufficient', 'Insufficient', 'attention'], ['unmeasured', 'Unmeasured', 'quiet'], ['unknown', 'Outcome unknown', 'quiet'], ['running', 'No stage-end record', 'quiet'], ['done', 'Stage ended', 'ok'], ['failed', 'failed', 'fail'], ['stopped', 'stopped', 'attention']]) assert.deepEqual(leanStageStatus(status), { label, tone })
+})
+
+test('Stages explains unavailable and retained passes until the journal matches', () => {
+  const build = { id: 'build-0', name: 'build', status: 'running', started_at: 1 }
+  const checkout = { id: 'checkout-1', name: 'republish-checkout', status: 'running', started_at: 2 }
+  const run = { adw_id: 'lean:first', phases: [build], journal_rows: 1, journal_skipped_malformed: 0 }
+  const current = { ...run, phases: [build, checkout], journal_rows: 2 }
+  const journal = { rows: [{ event: 'stage-start', stage: 'build', index: 0 }], skipped_malformed: 0, stage_evidence: [{ ...build, index: 0 }] }
+  const fresh = { ...journal, rows: [...journal.rows, { event: 'stage-start', stage: checkout.name, index: 1 }],
+    stage_evidence: [...journal.stage_evidence, { ...checkout, index: 1 }] }
+  const degraded = { degraded: true, error: 'journal unreadable: EACCES', rows: [] }
+  const older = /last matching journal read/
+  const pending = leanStageSummary(run, null, { journalLoading: true })
+  assert.match(pending.notice, /Waiting for the journal/)
+  assert.equal(pending.matched, false)
+  assert.deepEqual(pending.passes.map(({ label }) => label), ['Ungrouped stages'])
+  const good = leanStageSummary(run, journal)
+  assert.equal(good.matched, true)
+  assert.equal(good.notice, null)
+  assert.deepEqual(good.passes.map(({ label }) => label), ['Initial pass'])
+  const lastMatched = { id: run.adw_id, passes: good.passes }
+  for (const [snapshot, read, error, reason] of [
+    [current, journal, '', /run and journal snapshots differ/],
+    [run, journal, 'request failed (503)', /request failed \(503\)/],
+    [current, degraded, '', /journal unreadable: EACCES/],
+  ]) {
+    const retained = leanStageSummary(snapshot, read, { lastMatched, journalError: error })
+    assert.equal(retained.matched, false)
+    assert.equal(retained.passes, good.passes)
+    assert.match(retained.notice, older)
+    assert.match(retained.notice, reason)
+    const fallback = leanStageSummary(snapshot, read, { journalError: error })
+    assert.equal(fallback.matched, false)
+    assert.deepEqual(fallback.passes.map(({ label }) => label), ['Ungrouped stages'])
+    assert.match(fallback.notice, /Pass boundaries unavailable/)
+    assert.match(fallback.notice, reason)
+    assert.doesNotMatch(fallback.notice, older)
+  }
+  const emptyCache = leanStageSummary(run, { rows: [] }, { lastMatched: { ...lastMatched, passes: [] } })
+  assert.deepEqual(emptyCache.passes.map(({ label }) => label), ['Ungrouped stages'])
+  assert.match(emptyCache.notice, /no stage evidence/)
+  assert.doesNotMatch(emptyCache.notice, older)
+  const recovered = leanStageSummary(current, fresh, { lastMatched })
+  assert.equal(recovered.matched, true)
+  assert.equal(recovered.notice, null)
+  assert.deepEqual(recovered.passes.map(({ label }) => label), ['Initial pass', 'Finish pass 1 · rebase'])
+  const switched = leanStageSummary({ ...run, adw_id: 'lean:second', phases: [] }, null, { lastMatched, journalLoading: true })
+  assert.deepEqual(switched.passes, [])
+  assert.match(switched.notice, /Waiting for the journal/)
+  assert.doesNotMatch(switched.notice, older)
+
+  const detail = readFileSync(new URL('../visualizer/web/src/lib/LeanRunDetail.svelte', import.meta.url), 'utf8')
+  assert.match(detail, /<h3[^>]*>Stages<\/h3>[^\n]*\n\s*<div role="status">\{#if stageSummary\.notice\}<p[^>]*>\{stageSummary\.notice\}<\/p>/)
+  assert.match(detail, /\{#each stageSummary\.passes as pass \(pass\.index\)\}/)
 })
 
 test('a stage-end line states its envelope, halt, held or threw outcome', () => {

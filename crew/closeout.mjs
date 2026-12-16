@@ -54,10 +54,10 @@ function must(run, what, cmd, args, options, inspect = false) {
 
 function deleteCheckpointRef({ run, env, commonDir, lane }) {
   const ref = checkpointRef(lane), at = [`--git-dir=${commonDir}`]
-  const lookup = run('git', [...at, 'show-ref', '--exists', ref], { env })
+  const lookup = run('git', [...at, 'rev-parse', '--verify', '--quiet', ref], { env })
   if (refMissing(lookup)) return 'none'
-  if (lookup?.error || lookup?.status !== 0 || lookup.stderr) refuse(`could not check checkpoint ref ${ref}`)
-  const oid = must(run, 'git rev-parse --verify', 'git', [...at, 'rev-parse', '--verify', '--quiet', ref], { env }, true).trim()
+  if (lookup?.error || lookup?.status !== 0 || lookup.stderr?.length) refuse(`could not check checkpoint ref ${ref}`)
+  const oid = String(lookup.stdout ?? '').trim()
   if (!HEX_OID.test(oid)) refuse(`could not measure checkpoint ref ${ref}`)
   must(run, 'git checkpoint deletion', 'git', [
     '-c', 'core.hooksPath=/dev/null', ...at, 'update-ref', '--no-deref', '-d', ref, oid,
@@ -138,8 +138,8 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
   const laneRef = `refs/heads/${lane}`
   const readCommonDir = (prefix, options) => readGitCommonDir((args) => git(prefix, args), options)
   const listWorktrees = (repo) => {
-    const text = git(repo, ['worktree', 'list', '--porcelain', '-z'])
-    try { return parseWorktrees(text) } catch (error) { refuse(`git worktree list ${error.message}`) }
+    const text = git(repo, ['worktree', 'list', '--porcelain'])
+    try { return parseWorktrees(text, '\n') } catch (error) { refuse(`git worktree list ${error.message}`) }
   }
 
   const orphanRepo = () => {
@@ -147,8 +147,7 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
     const repo = [`--git-dir=${locator.commonDir}`]
     if (readCommonDir(repo) !== locator.commonDir
       || listWorktrees(repo).some(({ path, head }) => path === worktree || head === laneRef)) return false
-    // Unlike rev-parse of a commit, this distinguishes a missing ref from a broken ref or lookup.
-    return refMissing(run('git', [...repo, 'show-ref', '--exists', laneRef], { env }))
+    return refMissing(run('git', [...repo, 'rev-parse', '--verify', '--quiet', laneRef], { env }))
   }
   // Probe before taking a stop claim. Anything not proven an orphan follows ordinary discard.
   let orphanSource

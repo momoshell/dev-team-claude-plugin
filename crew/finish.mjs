@@ -254,9 +254,10 @@ function outwardReviewRecord(row, refusalReason) {
 }
 
 function finishOpenHistory(rows, refusalReason, reviewStart = finishReviewStart(rows, rows.length)) {
-  const logical = new Map(), prior = new Map(), pending = new Set(), closedDocs = new Set()
+  const logical = new Map(), prior = new Map(), pending = new Set(), closedDocs = new Set(), reproReviews = new Map()
   const findingState = { open: new Map(), closedDocs, order: 0 }
-  let turns = 0, boundEnded = false, marked = false, outward, batchPending = false, measured = false, imported = false
+  const reproReviewsComplete = () => reproReviews.size > 0 && [...reproReviews.values()].every(Boolean)
+  let turns = 0, boundEnded = false, marked = false, outward, batchPending = false, reproIds, measured = false, imported = false
   for (const [index, row] of rows.entries()) {
     if (index >= reviewStart && (index === reviewStart || row.event === 'finish-ready' || row.event === 'verdict' && row.status === 'stopped')) imported = true
     if (outward && stageStart(row, 'base-paths')) outward.report = withoutOutwardReruns(outward.report)
@@ -269,10 +270,14 @@ function finishOpenHistory(rows, refusalReason, reviewStart = finishReviewStart(
       marked = true
     }
     if (completed) {
+      // Keep the IDs the builder received, including any suffixes added to avoid collisions.
+      reproIds = batchPending ? row.outcome.reproIds : undefined
+      reproReviews.clear()
       batchPending = false
       pending.clear()
     }
     if (row.event === 'commit') {
+      reproIds = undefined
       if (validOpenFindings(row.openFixes)) {
         measured = true
         turns = Math.max(turns, row.openFixes.turns)
@@ -284,6 +289,7 @@ function finishOpenHistory(rows, refusalReason, reviewStart = finishReviewStart(
     if (row.event === 'envelope' && row.outwardReview === true) {
       outward = outwardReviewRecord(row, refusalReason)
       batchPending = true
+      reproIds = undefined
       closedDocs.clear()
     } else if (outward && row.event === 'stage-end' && ['outward-check', 'outward-rerun'].includes(row.stage) && Object.hasOwn(row.outcome ?? {}, 'checks')) {
       const report = foldOutwardChecks(outward.report, outward.id, row.outcome, row.stage === 'outward-rerun')
@@ -291,6 +297,16 @@ function finishOpenHistory(rows, refusalReason, reviewStart = finishReviewStart(
       outward.report = report
     }
     const verdict = journalReview(row, logical)
+    if (reproIds !== undefined) {
+      // Check at a round boundary: a reused pass can be journaled while the other seat is still starting.
+      if (publicationStart(row) || stageStart(row, 'checked-tree')) {
+        if (reproReviewsComplete()) reproIds = undefined
+        reproReviews.clear()
+      }
+      if (stageStart(row, 'review')) reproReviews.set('reviewer', false)
+      if (stageStart(row, 'second-review')) reproReviews.set('tech-lead', false)
+      if (verdict?.review || row.event === 'review-reused') reproReviews.set(verdict?.role ?? row.role, true)
+    }
     if (verdict) {
       const { role, findings, review } = verdict
       const details = { findings: findings.filter(hasFindingId), closed: reviewClosures(review).filter(hasFindingId) }
@@ -313,7 +329,8 @@ function finishOpenHistory(rows, refusalReason, reviewStart = finishReviewStart(
   return {
     ...(turns || measured ? { openFixes: { turns, boundEnded } } : {}),
     ...(pending.size ? { pendingOpenFindings: [...pending] } : {}),
-    ...(outward ? { outwardSeed: { ...outward, report: withoutOutwardReruns(outward.report), closedDocs: [...closedDocs], batchPending } } : {}),
+    ...(outward ? { outwardSeed: { ...outward, report: withoutOutwardReruns(outward.report), closedDocs: [...closedDocs], batchPending,
+      ...(reproIds !== undefined && !reproReviewsComplete() ? { reproIds } : {}) } } : {}),
   }
 }
 
@@ -663,9 +680,12 @@ const NOTES_HEADING = '## Operator notes'
 function readDecisionNotes(d, choice, file) {
   const stdin = choice === 'return' && file === '-'
   const source = stdin ? 'stdin' : `the ${choice === 'return' ? 'guidance' : 'notes'} file ${file}`
-  try { return d.readFileSync(stdin ? 0 : file, 'utf8') } catch (error) {
+  let notes
+  try { notes = d.readFileSync(stdin ? 0 : file, 'utf8') } catch (error) {
     throw new FinishRefusal('finish-unreadable', `cannot read ${source}: ${error?.code ?? error?.message}`)
   }
+  if (stdin && notes === '') throw new FinishRefusal('finish-unreadable', 'stdin is empty')
+  return notes
 }
 
 function retainReturnNotes(d, taskDir, notes) {

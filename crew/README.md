@@ -191,7 +191,7 @@ The loop checks up to five non-doc items per lane, in report order. Each check u
 
 Checkers share one disposable worktree of the staged tree, with project worktree setup run once. Direct writes target that checkout and permitted task paths; shell and test processes are not filesystem-sandboxed. If process cleanup is unproven the loop retires the scratch checkout without reuse or removal. The loop compares lane HEAD, index and the Git worktree fingerprint around checks and reruns. It stops on an unmeasured or changed lane without restoring it. This comparison does not measure ignored lane files, shared Git refs, restored edits or paths outside the lane.
 
-The initial builder batch contains all open `should-fix` findings from both seats, outward `docs` and confirmed repros with a named production writer. The builder gets each admitted repro's artifact path and run command. Each fix gets the usual checks, including named proof and the suite in `lane` mode. Neither the builder turn nor its fix review spends an ordinary round. The turn gets the usual provider retry and envelope repair. If the builder returns `insufficient` without a plan gap and the measured worktree is unchanged, the previous build still stands. A builder continuation after a gapless `insufficient` that changed the worktree carries the batch again. Other blockers follow ordinary routing without resending it.
+The initial builder batch contains all open `should-fix` findings from both seats, outward `docs` and confirmed repros with a named production writer. The builder gets each admitted repro's artifact path and run command. The reviewer and any tech-lead get those repros as `contextOnly: true` feedback for the fix, without the checkout or command; they do not carry or close them as findings. Each fix gets the usual checks, including named proof and the suite in `lane` mode. Neither the builder turn nor its fix review spends an ordinary round. The turn gets the usual provider retry and envelope repair. If the builder returns `insufficient` without a plan gap and the measured worktree is unchanged, the previous build still stands. A builder continuation after a gapless `insufficient` that changed the worktree carries the batch again. Other blockers follow ordinary routing without resending it.
 
 After deciding whether to send the initial batch, a review can trigger another batch by leaving open a `should-fix` whose normalized ID was absent from that seat's open `must-fix` and `should-fix` feedback at review start. This includes reviews after ordinary repairs and on a returned finish pass. A closed ID can be used for a new finding, and `consider` never reserves an ID. Carried IDs and reused passes do not trigger a turn. The new batch includes all open review `should-fix` findings, but no docs or repros. Must-fix repairs take precedence. The loop allows at most two repeats, three turns total. The journal and PR body record the count and whether the cap prevented another turn.
 
@@ -264,7 +264,10 @@ Failed reads retry; an undecided wait stops at `ci-timeout`.
 
 The loop reads failed Actions logs and strips terminal controls. A literal
 `environmentSignatures` match reruns those runs' failed jobs once per head with
-a fresh timeout. Another match stops `red-after-environment-rerun`. Before a
+a fresh timeout. The completed attempt's job list can settle stale failed or
+cancelled required checks and supply the recorded job ID and link, but only
+the required rollup can turn green.
+Another match stops `red-after-environment-rerun`. Before a
 repair, the loop compares the failure with the newest completed push run of the
 same workflow on the base that was not cancelled; a failed run with cancelled
 runs above it counts as missing evidence. A failed base run with all of the same test names
@@ -426,8 +429,9 @@ The lane name is the brief's file name. `crew start` runs the `standard` shape
 only; `finish` (ADR-051) is the second entry path. `crew finish <lane> --return <file>`
 resumes a planning stop before any build, or starts a finish pass on a finishable
 post-build stop, provably dead run or ready lane. Pass a notes filename or `-`
-to read stdin through EOF, not inline text. The guidance stands for the whole
-run and a new return replaces it.
+to read stdin through EOF, not inline text. Empty stdin is refused as
+`finish-unreadable`; an empty file is accepted. The guidance stands for the
+whole run and a new return replaces it.
 A pre-build planning stop resumes in the same lane, branch and worktree, preserving
 seeded files and previous returns and sessions. An accepted current planner done
 return with an unresolved lead decision resumes at the lead; otherwise the planner
@@ -736,10 +740,16 @@ ending, add a row with each reader's expected result in
   with `outputError.code: 'output-uncaptured'`. Decode both strings to read the full capture,
   including lines before the journal's unchanged 4096-character tails and byte
   counts. Capture is still bounded by the runner's existing 64 MiB output limit
-  per subprocess. Green checks create no output artifact. A failed write does
+  per subprocess. Green suites and proofs create no output artifact. A failed write does
   not stop the lane: `outputFile: null` and `outputError: {code, message}` mean
   unavailable output, not empty streams. Closeout archives these files with the
   task directory; resolve `outputFile` beside the archived `journal.jsonl` too.
+  `outward-command` rows record failed Git, build or setup commands;
+  `outward-test` rows record repro runs that did not measure the named test,
+  including red runs without a usable report or named result. Both record
+  `command`, `args`, and captured output the same way, but no `seconds`.
+  `outward-test` records `measurementReason` and, when available, the named
+  test's `testReason`. A measured red repro writes no diagnostic row.
 
   Each `finish-decision` row with `choice: 'return'` names its own guidance copy
   in `notesFile`. Resolve the name beside `journal.jsonl`, in the live or archived

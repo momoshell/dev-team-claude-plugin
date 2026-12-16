@@ -338,8 +338,11 @@ terminal controls, and use the suite-repair bounds for feedback. An unreadable
 log does not erase the check's name or link.
 
 On a literal `environmentSignatures` match, rerun the matching runs' failed
-jobs once per head. Give the new attempts a fresh awake timeout. A green wait
-records the signature; another signature red stops `red-after-environment-rerun`.
+jobs once per head. Give the new attempts a fresh awake timeout. The completed
+attempt's job list can settle stale failed or cancelled required checks and
+supply the recorded job ID and link, but only the required rollup can turn
+green. A green wait records the signature; another signature red stops
+`red-after-environment-rerun`.
 Before seating a builder, compare each failed check with the newest completed
 push run of its workflow on the base that was not cancelled; a failed run with
 cancelled runs above it counts as missing evidence. If that run failed, stop unmeasured as

@@ -1060,6 +1060,30 @@ export async function diagnoseCi({ actions, wait, callCheck, onProgress, signatu
   }
 }
 
+// Without jobs, null means the rollup needs attempt evidence.
+function rerunReplacements(rows, { run, failed }, jobs) {
+  const matched = failed.map((old) => ({ old, row: old.required === false ? null
+    : rows.find((row) => row.name === old.name && row.workflow === old.workflow && row.run === run) }))
+  const unresolved = matched.filter(({ old, row }) => !row || row.job === old.job)
+  const stale = rows.filter((row) => row.run === run && (row.bucket === 'cancel' || row.bucket === 'fail')
+    && !matched.some(({ old, row: match }) => match === row && row.job !== old.job))
+  const replacements = []
+  if (!unresolved.length && !stale.length) return replacements
+  if (!jobs?.length || !jobs.every((job) => actionJobId(job) && job.status === 'completed' && singleLine(job.name) && singleLine(job.conclusion))) return null
+  if (!unresolved.every(({ old, row }) => old.required === false
+    ? jobs.some((job) => actionJobId(job) !== old.job && job.name === old.name)
+    : row?.bucket === 'cancel' || row?.bucket === 'fail')) return null
+  for (const row of stale) {
+    if (jobs.some((job) => actionJobId(job) === row.job)) continue
+    const candidates = jobs.filter((job) => job.name === row.name)
+    // Only the required rollup can go green.
+    if (candidates.some(({ conclusion }) => ['success', 'skipped', 'neutral'].includes(conclusion))) return null
+    const replacement = candidates.find(({ conclusion }) => failedAction(conclusion)) ?? candidates[0]
+    if (replacement) replacements.push([row, replacement])
+  }
+  return replacements
+}
+
 export async function waitForRequiredChecks({ cwd, pr, head, parent, ciGraceMs, timeoutMs = CI_TIMEOUT_DEFAULT_MS, reruns = [] }, deps = {}) {
   const repo = ciRepo(pr)
   if (typeof cwd !== 'string' || cwd === '' || !repo || !validOid(head)
@@ -1078,7 +1102,7 @@ export async function waitForRequiredChecks({ cwd, pr, head, parent, ciGraceMs, 
   const readRun = async (run, fields, flags = []) => readJson(await gh(['run', 'view', run, ...flags, '--json', fields, '-R', `github.com/${repoName}`]))
   const readRunJobs = async (run, flags) => {
     const jobs = (await readRun(run, 'jobs', flags))?.jobs
-    return Array.isArray(jobs) ? jobs : []
+    return Array.isArray(jobs) ? jobs : null
   }
   const awake = () => timeoutMs - budget.remaining()
   const readChecks = async () => {
@@ -1124,23 +1148,10 @@ export async function waitForRequiredChecks({ cwd, pr, head, parent, ciGraceMs, 
     budget.watch(() => {})
     while (budget.remaining() > 0) {
       const pollStarted = awake()
-      // Wait for a newer completed attempt before reading checks. Even after completion, the old jobs
-      // can remain visible until the required rollup catches up.
-      let attemptsReady = true
-      const attemptJobs = new Map()
-      for (const { run, attempt, failed } of reruns) {
+      const attempts = new Map(), attemptJobs = new Map()
+      for (const { run, attempt } of reruns) {
         const seen = await readRun(run, 'attempt,status')
-        if (seen?.status !== 'completed' || !Number.isSafeInteger(seen.attempt) || seen.attempt <= attempt) {
-          attemptsReady = false
-        } else if (failed.some(({ required }) => required === false)) {
-          // Non-required jobs have no row in the required rollup to prove replacement.
-          const jobs = await readRunJobs(run, ['--attempt', String(seen.attempt)])
-          attemptJobs.set(run, jobs)
-          if (!failed.every((old) => old.required !== false || jobs.some((job) => {
-            const id = actionJobId(job)
-            return id && id !== old.job && job.name === old.name
-          }))) attemptsReady = false
-        }
+        if (seen?.status === 'completed' && Number.isSafeInteger(seen.attempt) && seen.attempt > attempt) attempts.set(run, seen.attempt)
       }
       const { rows, requiredJobs, changed, observedHead, mergeable, open, closed, catchingUp, error } = await readChecks()
       if (changed) { checks = null; return result('unmeasured', 'ci-unmeasured', { detail: 'pr-head-or-target-changed', observedHead }) }
@@ -1149,26 +1160,39 @@ export async function waitForRequiredChecks({ cwd, pr, head, parent, ciGraceMs, 
         reported ||= rows.length > 0
         await deps.onProgress?.({ head, checks })
       } else lastReadError = error
-      const refreshed = attemptsReady
-        && reruns.every(({ failed }) => failed.every((old) => old.required === false || rows?.some((row) => row.name === old.name
-          && row.workflow === old.workflow && row.run === old.run && row.job !== old.job)))
-        // After a sibling-job rerun, wait out stale cancellations and failures. Green jobs need not have rerun.
-        && !rows?.some(({ bucket, run, job }) => (bucket === 'cancel' || bucket === 'fail')
-          && attemptJobs.get(run)?.every((candidate) => actionJobId(candidate) !== job))
+      let refreshed = attempts.size === reruns.length
+      const replacements = new Map()
+      if (refreshed && rows) for (const rerun of reruns) {
+        if (rerunReplacements(rows, rerun)) continue
+        const { run } = rerun, attempt = attempts.get(run)
+        const jobs = await readRunJobs(run, ['--attempt', String(attempt)])
+        if (jobs === null) lastReadError = `could not read jobs for run ${run}, attempt ${attempt}`
+        const settled = rerunReplacements(rows, rerun, jobs)
+        if (!settled) { refreshed = false; break }
+        attemptJobs.set(run, jobs)
+        for (const [row, replacement] of settled) replacements.set(row, replacement)
+      }
       if (!closed && refreshed && rows?.length && rows.every(({ bucket }) => bucket === 'pass' || bucket === 'skipping')) return result('green', null)
       if (open === false) return result('unmeasured', 'ci-unmeasured', { detail: 'pr-not-open' })
       if (refreshed && rows?.length && !rows.some(({ bucket }) => bucket === 'pending')) {
-        checks = rows.slice()
-        for (const [index, check] of rows.entries()) {
+        checks = rows.map((row) => {
+          const replacement = replacements.get(row)
+          if (!replacement) return row
+          const { run, name, workflow } = row, job = actionJobId(replacement)
+          requiredJobs.add(job)
+          return { run, name, workflow, job, bucket: failedAction(replacement.conclusion) ? 'fail' : 'cancel',
+            link: `https://github.com/${repoName}/actions/runs/${run}/job/${job}`, ...checkTimes(replacement) }
+        })
+        for (const [index, check] of checks.entries()) {
           if (check.bucket !== 'cancel' || !check.job) continue
           const steps = readJson(await gh(['api', `repos/${repoName}/actions/jobs/${check.job}`, '--hostname', 'github.com']))?.steps
           const failed = failedStep(steps)
           if (failed) checks[index] = { ...check, bucket: 'fail', originalBucket: 'cancel', failedStep: failed }
         }
         if (checks.some(({ bucket }) => bucket === 'fail')) return result('red', 'ci-red')
-        const cancelledRuns = new Map(rows.filter(({ bucket, run }) => bucket === 'cancel' && run).map(({ run, workflow }) => [run, workflow]))
+        const cancelledRuns = new Map(checks.filter(({ bucket, run }) => bucket === 'cancel' && run).map(({ run, workflow }) => [run, workflow]))
         for (const [run, workflow] of cancelledRuns) {
-          for (const candidate of attemptJobs.get(run) ?? await readRunJobs(run)) {
+          for (const candidate of attemptJobs.get(run) ?? await readRunJobs(run) ?? []) {
             const job = actionJobId(candidate)
             if (!job || requiredJobs.has(job) || !singleLine(candidate.name) || !['cancelled', 'failure'].includes(candidate.conclusion)) continue
             const failed = failedStep(candidate.steps)

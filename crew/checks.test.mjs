@@ -5,7 +5,7 @@ import { execFileSync, spawn } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { scratchDir } from '../test/helpers.mjs'
-import { CHECK_REASONS, ciActions, runSuite } from './checks.mjs'
+import { CHECK_REASONS, MAX_CI_REPAIRS, ciActions, diagnoseCi, runSuite, waitForRequiredChecks } from './checks.mjs'
 import { sampledBudget } from './host-sleep.mjs'
 
 const GATE_TIMEOUT_MS = 10_000
@@ -275,4 +275,84 @@ test('ciActions.base skips cancelled base runs and reads a stale failure as unkn
   assert.equal(await base([row(3, 'cancelled'), row(2, 'failure')]), null)
   // The newest run itself failing is still a red base.
   assert.equal((await base([row(2, 'failure'), row(1, 'success')])).failed, true)
+})
+
+test('completed reruns settle required rows missing from the new attempt by ID', async () => {
+  const cwd = '/unused', head = 'a'.repeat(40), runPath = '/o/r/actions/runs/123', signature = 'runner lost its connection'
+  const pr = { number: 7, url: 'https://github.com/o/r/pull/7', baseRefName: 'main' }
+  const job = (databaseId, name, conclusion, stepConclusion = conclusion) => ({ databaseId, name, conclusion, status: 'completed', steps: [{ name: 'Run tests', conclusion: stepConclusion }] })
+  for (const [label, cancelled, jobs, reason, logged, replaced = false] of [
+    ['omitted cancellation', true, [job(790, 'packages', 'success')], 'ci-unmeasured', ['789']],
+    ['new failure reason', false, [job(457, 'test', 'failure')], 'ci-red', ['456', '457'], true],
+    ['renumbered cancellation', true, [job(457, 'test', 'cancelled'), job(790, 'packages', 'failure')], 'red-after-environment-rerun', ['789', '790'], true],
+    ['stale required failure', false, [job(457, 'test', 'failure')], 'red-after-environment-rerun', ['456', '457'], true],
+    ['cancelled replacement with a failed step', true, [job(457, 'test', 'cancelled', 'failure'), job(790, 'packages', 'success')], 'red-after-environment-rerun', ['789', '457'], true],
+    ['empty attempt jobs', false, [], 'ci-timeout', ['456']],
+    ['successful replacement for required failure', false, [job(457, 'test', 'success')], null, ['456']],
+    ['successful replacement for required cancellation', true, [job(457, 'test', 'success'), job(790, 'packages', 'success')], null, ['789']],
+    ['skipped replacement for required failure', false, [job(457, 'test', 'skipped')], null, ['456']],
+    ['neutral replacement for required failure', false, [job(457, 'test', 'neutral')], null, ['456']],
+  ]) {
+    let reruns = 0, polls = 0, attemptReads = 0, clock = 0
+    const logReads = []
+    const firstJobs = cancelled ? [job(456, 'test', 'cancelled'), job(789, 'packages', 'failure')] : [job(456, 'test', 'failure')]
+    const replacement = reason === null ? jobs[0] : null
+    const current = { headRefOid: head, baseRefName: pr.baseRefName, state: 'OPEN' }
+    const green = (stdout) => ({ status: 'green', code: 0, reason: null, stdout, stderr: '' })
+    const json = (record) => green(JSON.stringify(record))
+    const run = ({ args }) => {
+      if (args[1] === 'graphql') {
+        const check = ++polls >= 3 && replacement ? replacement : firstJobs[0]
+        const node = { __typename: 'CheckRun', name: check.name, isRequired: true, status: 'COMPLETED', conclusion: check.conclusion.toUpperCase(),
+          detailsUrl: `https://github.com${runPath}/job/${check.databaseId}`,
+          checkSuite: { app: { slug: 'github-actions' }, workflowRun: { resourcePath: runPath, event: 'pull_request', workflow: { name: 'CI' } } },
+        }
+        const statusCheckRollup = { contexts: { nodes: [node], pageInfo: { hasNextPage: false } } }
+        return json({ data: { repository: { pullRequest: { ...current, commits: { nodes: [{ commit: { oid: head, statusCheckRollup } }] } } } } })
+      }
+      if (args[1] === 'repos/o/r/actions/jobs/456') return json(firstJobs[0])
+      if (args[1] === 'repos/o/r/actions/jobs/457') return json(jobs[0])
+      if (args[0] === 'pr' && args[1] === 'view') return json(current)
+      if (args[1] === 'rerun') { reruns++; return green('') }
+      if (args[1] === 'view' && args[2] === '123') {
+        if (args.includes('--log') || args.includes('--log-failed')) {
+          const job = args[args.indexOf('--job') + 1]
+          logReads.push(job)
+          return green(job === '457' && label === 'new failure reason' ? 'not ok - test assertion failed' : signature)
+        }
+        if (args.includes('--attempt')) {
+          assert.deepEqual(args.slice(3, 7), ['--attempt', '2', '--json', 'jobs'])
+          attemptReads++
+          return json({ jobs })
+        }
+        return json({ attempt: 1 + reruns, status: 'completed', jobs: firstJobs })
+      }
+      throw new Error(`unexpected gh command: ${args}`)
+    }
+    const ci = await diagnoseCi({
+      actions: ciActions({ cwd, pr }, { run }),
+      wait: ({ reruns, onProgress }) => waitForRequiredChecks({ cwd, pr, head, ciGraceMs: 0, timeoutMs: replacement ? 60_000 : 1000, reruns }, {
+        run, onProgress, now: () => clock, sleep: (ms) => { clock += Math.min(ms, 1000) },
+      }),
+      callCheck: (_check, measure) => measure(), onProgress: () => {}, head, ciRepairs: MAX_CI_REPAIRS,
+      signatureIn: (log) => log?.includes(signature) ? signature : undefined, suiteFailures: () => ({}),
+    })
+    assert.equal(ci.reason, reason, label)
+    assert.deepEqual(logReads, logged, label)
+    if (replacement) {
+      assert.equal(ci.status, 'green', label)
+      assert.equal(ci.checks[0].job, '457', label)
+      assert.deepEqual([reruns, polls, attemptReads, clock], [1, 3, cancelled ? 2 : 1, 30_000], label)
+    } else {
+      assert.deepEqual([reruns, polls, attemptReads, clock], [1, 2, 1, reason === 'ci-timeout' ? 1000 : 0], label)
+      if (replaced) {
+        assert.equal(ci.checks[0].job, '457', label)
+        assert.equal(ci.checks[0].link, `https://github.com${runPath}/job/457`, label)
+      }
+      if (label === 'cancelled replacement with a failed step') {
+        assert.deepEqual(ci.checks.map(({ job, required, bucket, originalBucket, failedStep }) => [job, required, bucket, originalBucket, failedStep]),
+          [['457', undefined, 'fail', 'cancel', 'Run tests']], label)
+      }
+    }
+  }
 })

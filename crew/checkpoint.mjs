@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { linkSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, isAbsolute, join, resolve, sep } from 'node:path'
-import { HEX_OID, LANE, readGitCommonDir } from './lane-core.mjs'
+import { HEX_OID, LANE, readGitCommonDir, refMissing } from './lane-core.mjs'
 
 const REPO_FILE = 'checkpoint-repo.json'
 
@@ -48,13 +48,13 @@ function withPrivateIndex({ lane, cwd, taskDir }, work, reuseFrom = null) {
     cwd = realpathSync(cwd)
     if (basename(cwd) !== `dt-${lane}`) throw new Error('checkpoint needs the lane worktree')
     const env = checkpointGitEnv()
-    const git = (args, index = null, input, missingStatus) => {
+    const git = (args, index = null, input, allowMissing = false) => {
       const result = spawnSync('git', ['--no-replace-objects', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false',
         '-c', 'core.splitIndex=false', '-c', 'user.name=crew', '-c', 'user.email=crew@localhost', ...args], {
         cwd, env: index === null ? env : { ...env, GIT_INDEX_FILE: index }, input,
         timeout: 10_000, killSignal: 'SIGKILL', maxBuffer: 64 * 1024 * 1024,
       })
-      if (!result.error && missingStatus !== undefined && result.status === missingStatus) return null
+      if (allowMissing && refMissing(result)) return null
       if (result.error || result.status !== 0) {
         const error = new CheckpointGitError(`git ${args[0]} failed (${result.error?.code ?? result.signal ?? result.status})`)
         if (result.error?.code) error.code = result.error.code
@@ -112,10 +112,8 @@ export function captureCheckpoint(input) {
       })
       if (reuseFrom && commonDir !== reuseFrom) throw new Error('checkpoint repository changed')
       const tree = snapshot()
-      let prior
-      // --exists reports missing as 2 and other lookup failures as 1.
-      if (reuseFrom && git(['show-ref', '--exists', ref], null, undefined, 2) !== null) {
-        prior = line(['rev-parse', '--verify', ref])
+      let prior = reuseFrom ? git(['rev-parse', '--verify', '--quiet', ref], null, undefined, true)?.toString('utf8').replace(/\n$/, '') : undefined
+      if (prior !== undefined) {
         if (!HEX_OID.test(prior) || line(['cat-file', '-t', prior]) !== 'commit') throw new Error('checkpoint ref does not name a commit')
         if (line(['rev-parse', '--verify', `${prior}^{tree}`]) !== tree) prior = undefined
       }

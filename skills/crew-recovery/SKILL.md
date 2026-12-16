@@ -270,6 +270,7 @@ builder gets the brief only.
 `crew finish <lane> --return <file>` resumes a pre-build planning stop or starts
 a finish pass on a finishable post-build stop, including an escalation or a
 provably dead run. Pass a notes filename or `-` to read stdin through EOF, not inline text.
+Empty stdin is refused as `finish-unreadable`; an empty file is accepted.
 Before any build, a planning stop resumes in the same lane, worktree and branch,
 keeping seeded files and prior returns and sessions. If the current planner done
 return was accepted and only the lead is unresolved, the lead sees the answer

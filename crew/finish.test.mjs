@@ -963,6 +963,20 @@ test('--return spawns a finish run whose spec carries the guidance and the spent
     for (const [key, value] of Object.entries(saved)) assert.deepEqual(spec[key], value)
     assert.equal(r.rowsOf().at(-1).choice, 'return')
   } finally { cleanup(r.f) }
+  const empty = ready()
+  try {
+    const before = empty.rowsOf()
+    empty.deps.readFileSync = (path, ...args) => path === 0 ? '' : readFileSync(path, ...args)
+    await assert.rejects(empty.decide('return', '-'), { reason: 'finish-unreadable' })
+    assert.deepEqual(empty.rowsOf(), before)
+    assert.equal(empty.spawned.length, 0)
+    const file = join(empty.f.base, 'return.md')
+    writeFileSync(file, '')
+    await empty.decide('return', file)
+    assert.equal(empty.spawned.length, 1)
+    const { finish } = JSON.parse(readFileSync(join(empty.f.taskDir, 'finish.json'), 'utf8'))
+    assert.deepEqual([finish.guidance, finish.priorReviewRounds], ['', 2])
+  } finally { cleanup(empty.f) }
   const bare = ready()
   try { assert.equal(await reasonOf(bare.decide('return')), 'finish-unreadable') } finally { cleanup(bare.f) }
   // MUTATION: drop the restore and a failed launch leaves a ready lane with no report.

@@ -2,7 +2,8 @@
 //
 // A finish pass re-enters the lane in its own worktree: rebase onto the current base ->
 // builder triage -> refresh base -> proof -> review -> suite -> [outward review] -> commit -> rebase.
-// On a judge lane the post-build pass starts the reviewer and tech-lead side by side, before the suite.
+// On a judge lane the post-build pass starts fresh reviewer and tech-lead turns side by side, before the suite
+// if one runs; a matching saved tech-lead pass is reused instead of started.
 // Only the first check round refreshes the base before proof; a move requires a full, counted review.
 // After fast checks and any proof, predict conflicts before review. A conflict repeats checks without spending a publishing recheck.
 // A needed review after finish suite repair is uncounted.

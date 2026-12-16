@@ -31,9 +31,9 @@ Read first, decide second, remove last.
   without a closeout receipt, or with a PR recorded by hand after a discard
   without a PR, it checks the PR with `gh pr view`. The final line names lookup
   and replay failures, not counted as empty. It reports unmeasured outward
-  reviews and dropped outward items for each lane rather than counting those
-  lanes as empty. Copies with neither a lane journal nor a receipt count as
-  `no lane journal`, outside the window totals. The file
+  reviews, dropped outward items and unreadable outward checks rather than
+  counting those lanes as empty. Copies with neither a lane journal nor a
+  receipt count as `no lane journal`, outside the window totals. The file
   history indicator uses the local default-branch ref for `origin`. A squash
   or rebase merge can count the PR's own commits as `changed since`. The
   indicator does not say whether an item still applies.
@@ -54,9 +54,11 @@ Read first, decide second, remove last.
 - The lane journal is `~/.crew/dt-<lane>/<lane>/task/journal.jsonl`: one JSON row per
   event. The last rows say why the lane stopped. Never edit it by hand.
 - For a red or unmeasured suite or proof, find the `suite` or `proof` check row.
-  For an outward failure to measure, look for `outward-command` (failed Git or
-  setup command) or `outward-test` (unmeasured repro run). Those rows include the
-  actual `command` and `args`. Resolve `outputFile` against the directory containing
+  For `setup-failed`, read `detail` beside the reason in the `outward-check` or
+  `outward-rerun` stage-end outcome first. Older rows may omit it. Look for
+  `outward-command` only when a Git, build or setup command failed, or
+  `outward-test` when a repro run was unmeasured. Those rows include the actual
+  `command` and `args`. Resolve `outputFile` against the directory containing
   `journal.jsonl`, then JSON-decode the file's `stdout` and `stderr` strings.
   They include captured lines before the journal's 4096-character tails; capture
   remains bounded by the runner's 64 MiB output limit per subprocess. Green suites
@@ -201,7 +203,8 @@ session or check row. `LOOP_REASONS` in `crew/loop.mjs` and `CHECK_REASONS` in
 `crew/checks.mjs` are the reason lists. Not every check reason stops a lane:
 a `cancelled` suite can be part of an ordinary review fix. An outward check
 can record `setup-failed` or `cleanup-unproven` on an item without stopping the
-lane. Check the `outward-command` or `outward-test` rows above for saved output.
+lane. For `setup-failed`, read the stage-end outcome's `detail` first, as
+above. A failed command or unmeasured test can also have saved output.
 If an `outward-cleanup` check row records `result.kept`, remove the
 worktree at that path only after confirming its processes have exited. See
 above for base, CI, timeout and report failures, and below for overlap and
@@ -448,10 +451,10 @@ are not checked.
   A previously archived lane name moves to `dt-<lane>.archive-<n>`, using the smallest free
   `n` from 2 and keeping the earlier archive. Plain closeout prints open
   should-fixes, unresolved outward items with any recorded check states,
-  outward reviews recorded as unmeasured or with dropped items, and a count of
-  open considers. If no outward review was recorded, closeout prints no outward
-  review note. `crew leftovers` reports that case as not measured for
-  crew-published build and judge lanes.
+  outward reviews recorded as unmeasured or with dropped items, unreadable
+  outward checks, and a count of open considers. If no outward review was
+  recorded, closeout prints no outward review note. `crew leftovers` reports
+  that case as not measured for crew-published build and judge lanes.
   If recorded, closeout also prints the open-findings turn count and whether
   the cap ended fixing.
   For a hand-finished lane it prints only verdicts and findings recorded after

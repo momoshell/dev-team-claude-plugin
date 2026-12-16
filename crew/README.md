@@ -41,10 +41,11 @@ Closeout records whether the copy was merged or discarded. For older copies
 without a receipt, `leftovers` uses `gh pr view` to admit only merged PRs. It
 also checks PRs recorded by hand after a discard without a PR. The final line
 names lookup failures and unreadable journals separately from lanes with no
-items. An unmeasured outward review, dropped outward items, or no recorded
-outward review on a lane that should have one (above the mechanical tier and
-not hand-finished) are reported for that lane and not counted as empty. Copies
-with neither a lane journal nor a receipt are counted as `no lane journal`, outside the window totals.
+items. An unmeasured outward review, dropped outward items, unreadable outward
+checks, or no recorded outward review on a lane that should have one (above the
+mechanical tier and not hand-finished) are reported for that lane and not
+counted as empty. Copies with neither a lane journal nor a receipt are counted
+as `no lane journal`, outside the window totals.
 
 `changed since` means the local default-branch ref for `origin` has commits
 touching the cited file in the range after the published head. A squash or
@@ -194,13 +195,13 @@ The loop checks up to five non-doc items per lane, in report order. Each check u
 
 Checkers share one disposable worktree of the staged tree, with project worktree setup run once. Direct writes target that checkout and permitted task paths; shell and test processes are not filesystem-sandboxed. If process cleanup is unproven the loop retires the scratch checkout without reuse or removal. The loop compares lane HEAD, index and the Git worktree fingerprint around checks and reruns. It stops on an unmeasured or changed lane without restoring it. This comparison does not measure ignored lane files, shared Git refs, restored edits or paths outside the lane.
 
-The initial builder batch contains all open `should-fix` findings from both seats, outward `docs` and confirmed repros with a named production writer. The builder gets each admitted repro's artifact path and run command. The reviewer and any tech-lead get those repros as `contextOnly: true` feedback for the fix, without the checkout or command; they do not carry or close them as findings. Each fix gets the usual checks, including named proof and the suite in `lane` mode. Neither the builder turn nor its fix review spends an ordinary round. The turn gets the usual provider retry and envelope repair. If the builder returns `insufficient` without a plan gap and the measured worktree is unchanged, the previous build still stands. A builder continuation after a gapless `insufficient` that changed the worktree carries the batch again. Other blockers follow ordinary routing without resending it.
+The initial builder batch contains all open `should-fix` findings from both seats, outward `docs` and confirmed repros with a named production writer. The builder gets each admitted repro's artifact path and run command. The reviewer and any tech-lead get those repros as `contextOnly: true` feedback in each fresh review until all participating seats pass, including across finish passes. The feedback omits the checkout and command. The seats do not carry or close repros as findings. Each fix gets the usual checks, including named proof and the suite in `lane` mode. Neither the builder turn nor its fix review spends an ordinary round. The turn gets the usual provider retry and envelope repair. If the builder returns `insufficient` without a plan gap and the measured worktree is unchanged, the previous build still stands. A builder continuation after a gapless `insufficient` that changed the worktree carries the batch again. Other blockers follow ordinary routing without resending it.
 
 After deciding whether to send the initial batch, a review can trigger another batch by leaving open a `should-fix` whose normalized ID was absent from that seat's open `must-fix` and `should-fix` feedback at review start. This includes reviews after ordinary repairs and on a returned finish pass. A closed ID can be used for a new finding, and `consider` never reserves an ID. Carried IDs and reused passes do not trigger a turn. The new batch includes all open review `should-fix` findings, but no docs or repros. Must-fix repairs take precedence. The loop allows at most two repeats, three turns total. The journal and PR body record the count and whether the cap prevented another turn.
 
 A turn counts when it starts. An accepted builder return or a measured no-op completes the batch. If the turn stops first, finish can resend the work still pending, including docs and repros for an interrupted initial batch. Publishing rechecks do not start another turn in the live run, but if the lane stops, finish can act on new should-fixes from those reviews within the same cap.
 
-Reviewer findings and docs still need reviewer closure evidence. Code reruns admitted repros from the saved bytes after the last fix clears checks and resolves only measured passes. Other repros stay open in `## Outward review`; `## Open points` shows unresolved review findings, docs and the latest `consider` findings. There is no second outward review or check stage. This also applies before `finish-ready` and after a planning resume, without refilling the checker or fix allowance. Mechanical lanes skip it. Publishing rechecks, CI repairs and `crew finish --rebase` retain the report without running new checks.
+Reviewer findings and docs still need reviewer closure evidence. Code reruns admitted repros from the saved bytes after the last fix clears checks and resolves only measured passes. Other repros stay open in `## Outward review`; `## Open points` shows unresolved review findings, docs and the latest `consider` findings. There is no second outward review or check stage. This also applies before `finish-ready` and after a planning resume, without refilling the checker or fix allowance. Mechanical lanes skip it. Publishing rechecks, CI repairs and `crew finish --rebase` retain the report without running new checks. If finish or rebase cannot replay the recorded checks, it keeps the report, notes that the checks were unreadable, and leaves non-doc items unchecked without checking or rerunning them.
 
 Before publishing, each lane still commits and rebases. If Git still reports added-then-deleted (`AD`) paths after commit, `publish-unstage` removes only those entries from the index. The publishing rebase still refuses any other uncommitted changes. Initial finish, pre-check, prediction and publishing rebases share up to three builder conflict turns per run. After the first turn, the attempted base must differ from the previous turn's base. A conflict that gets no turn or remains unresolved stops `rebase-conflict`. After a successful conflict rebase, a gapless `insufficient` continues on measured progress under the lane's shared cap, or goes to the lead with its envelope. The follow-up keeps the resolution and spends no conflict slot. An escalation without a question goes back to the builder under the normal bounds. An escalation with a question stops `seat-escalated` without undoing the rebase. Failed moves restore uncommitted work only when cleanup is proven. If Git drops the commit as already upstream, the lane stops.
 
@@ -750,6 +751,9 @@ ending, add a row with each reader's expected result in
   not stop the lane: `outputFile: null` and `outputError: {code, message}` mean
   unavailable output, not empty streams. Closeout archives these files with the
   task directory; resolve `outputFile` beside the archived `journal.jsonl` too.
+  In `outward-check` and `outward-rerun` stage-end outcomes, `setup-failed`
+  has a short `detail` naming the failed step and any safe cause code. Older
+  rows omit `detail`.
   `outward-command` rows record failed Git, build or setup commands;
   `outward-test` rows record repro runs that did not measure the named test,
   including red runs without a usable report or named result. Both record

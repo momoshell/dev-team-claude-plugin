@@ -11,7 +11,7 @@ yours, outside the repo. What past runs decided is under "Results so far" below.
   `plan.md`, `gate.mjs`, `planner-1.json`, `lean.json`, `brief.md`, `planner-prompt.txt`,
   `builder-prompt.txt` (the first recorded prompts, verbatim) and `manifest.json`
   (`base` commit, and the `originalTask` / `originalTree` paths the prompts cite; the replays
-  rewrite those to the run's own dirs). The replays only read it. The eight new code lanes
+  rewrite those to the run's own dirs). The replays only read it. The nine new code lanes
   (b1440–b1454 as listed above). The feature lanes b1388, b1391, b1401 and b1403 are also
   frozen from their archives. The b1457 docs/manifests,
   b1458 visualizer skills, and b1459 skills exhibits lanes are frozen from their

@@ -39,9 +39,10 @@ Closeout records whether the copy was merged or discarded. For older copies
 without a receipt, `leftovers` uses `gh pr view` to admit only merged PRs. It
 also checks PRs recorded by hand after a discard without a PR. The final line
 names lookup failures and unreadable journals separately from lanes with no
-items. An unmeasured outward review or dropped outward items are reported for
-that lane and not counted as empty. Copies with neither a lane journal nor a
-receipt are counted as `no lane journal`, outside the window totals.
+items. An unmeasured outward review, dropped outward items, or no recorded
+outward review on a lane that should have one (above the mechanical tier and
+not hand-finished) are reported for that lane and not counted as empty. Copies
+with neither a lane journal nor a receipt are counted as `no lane journal`, outside the window totals.
 
 `changed since` means the local default-branch ref for `origin` has commits
 touching the cited file in the range after the published head. A squash or
@@ -233,7 +234,7 @@ not live CI, and count lanes stopped on each matching base run. `crew lanes
 --json` includes the lane's `base_ci` snapshot or `null` if none was recorded.
 The start refusal is separate from the post-PR `ci-base-red` stop.
 
-In either suite gate, a measured red from the [base fast checks](#lane-suite-settings)
+In either suite gate, a measured red from the [base fast checks](#project-record-and-lane-settings)
 stops the lane as `base-red` without another seat turn. Fix the base before
 returning a finishable unpublished lane.
 
@@ -575,7 +576,7 @@ Credited seconds appear as `sleep_credited_s` on `seat-turn` rows and in suite, 
 
 Sleep does not repair a lost provider connection: that turn fails normally and gets the existing single rerun. A genuine `seat-unmeasured` stop still needs inspection and recovery, not a larger limit.
 
-An `acp-seat-deadline` cut means the turn used its full wait limit. An `acp-permission-stall` cut can happen earlier: a granted `edit` is followed by 120 seconds on the sleep-credited clock without a non-usage update. Usage updates alone don't count as progress. There is no early cut for `execute`, and crew does not salvage a stalled Write. The early cut writes an `acp_permission_stall` row with no `event` to the lane journal, with `role`, `tool`, `permission_at` (wall-clock milliseconds) and `silence_s` (credited seconds).
+An `acp-seat-deadline` cut means the turn used its full wait limit. An `acp-permission-stall` cut can happen earlier: a granted `edit` is followed by 120 seconds on the sleep-credited clock without a non-usage update. Usage updates alone don't count as progress. There is no early cut for `execute`, and crew does not salvage a stalled Write. The early cut writes a row with no `event` to the lane journal: `at` and an `acp_permission_stall` object holding `role`, `tool`, `permission_at` (wall-clock milliseconds) and `silence_s` (credited seconds).
 
 For ordinary seat turns without a valid return, either cut gets one rerun with the original prompt plus a note explaining the cut and the wait limit. Partial changes remain in the worktree, a long-running command may have been killed, and the seat must return before the limit. Other turn errors keep the original prompt unchanged. A second cut stops `seat-unmeasured`, or `lead-refused` for a lead turn. Outward reviews and checks classify either cut as `turn-timeout` without rerunning the seat.
 
@@ -766,6 +767,7 @@ ending, add a row with each reader's expected result in
 - `lean-journal-order.mjs`: journal row ordering and superseded returns.
 - `run-pid.mjs`: run PID records and liveness probes.
 - `lane-core.mjs`: shared lane validation and repository state helpers.
+- `outward-check.mjs`: disposable checkout and one-test runner for outward checks.
 - `loop.mjs` — the loop: bounded rounds, lead consults, the `finish` shape, journal rows.
 - `proof.mjs` — per-test proof.
 - `checks.mjs` — suite, commit, rebase, PR.

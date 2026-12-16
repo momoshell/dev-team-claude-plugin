@@ -60,11 +60,12 @@ for the period is unmeasured. Hand-finish fork token totals before b1214 were no
 
 ### 2. Seats
 
-- **Builder: the roster's builder seat** (on today's roster, `meta/muse-spark-1.3-contributor` on pi). It owns
+- **Builder: the roster's builder seat** (model in `crew/agents/builder.md`). It owns
   every code change in the run, including test reshapes and anchor edits it cannot leave to `--repair-all`.
-- **Reviewer: the roster's reviewer seat** (`openai/gpt-6.1-sol` on pi). It reviews the whole lane diff
+- **Reviewer: the roster's reviewer seat** (model in `crew/agents/reviewer.md`). It reviews the whole lane diff
   against `origin/main`, not only the finish delta, because the lane never reached `review:pass`.
-- **No planner, lead or tech-lead.** A finish that needs a plan is a re-dispatch (section 4).
+- **No planner or lead.** A post-build finish on a judge lane also seats the tech-lead (see the clarification
+  and amendment below). A finish that needs a plan is a re-dispatch (section 4).
 
 **Clarification (2026-12-12, #2798):** A post-build finish pass runs the
 tech-lead after the reviewer when the lane seats one, unless it reuses the

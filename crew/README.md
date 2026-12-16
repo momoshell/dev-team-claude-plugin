@@ -837,16 +837,51 @@ a script file the seat writes and then runs, and aliases or functions defined
 in an earlier call can still signal any process. It guards against a seat
 stopping another lane's process by mistake; it does not contain a seat that
 means to. The gate refuses unquoted wildcard syntax, or any brace other than a
-plain `{word}`, in a segment's own command word. The check is stricter than
-Bash, so some braces Bash leaves literal are refused too. It also checks the wrapped command word when it can find it
-by parsing options for `command`, `env`, `nohup`, `time`, `timeout` or `xargs`.
-It does not check the wrapped word for this syntax after `sudo`, `builtin`,
-`exec`, `nice` or `setsid`, or in commands passed to `eval` or to other
-runners such as `doas` and `find -exec`. Brace and wildcard
-arguments to ordinary commands are allowed: `e{ch,}o ready` is refused, but
-`echo {a,b}` and `echo *.txt` are allowed. Like `node -e` and scripts, other
-deliberately hidden kill spellings are outside the gate's scope, including
-quotes inside the command word (`k'i'll`) in an `env -S` split string.
+plain `{word}`, in a segment's own command word and in commands it can locate
+after `builtin`, `command`, `env`, `exec`, `nice`, `nohup`, `setsid`, `sudo`,
+`time`, `timeout` and `xargs`. The check is stricter than Bash, so some braces
+Bash leaves literal are refused too.
+Brace and wildcard arguments to ordinary commands are allowed: `e{ch,}o ready`
+is refused, but `echo {a,b}` and `echo *.txt` are allowed.
+The gate refuses unescaped `$$(` inside double quotes or in an unquoted heredoc
+body even without a signalling word, because shells disagree on where the
+string ends; single quotes or a quoted heredoc delimiter avoid this refusal.
+
+The gate also checks commands in these runner forms:
+
+- `sh -c`, `bash -c` and `zsh -c` strings are checked as shell text, directly
+  or after a listed wrapper or runner whose command the gate can locate.
+  Other shells' `-c` strings, such as `dash -c` and `ksh -c`, are not checked.
+  Shell text that contains `$`, a backtick or wildcard characters is refused
+  when the gate cannot scan it, for example process substitution `<(...)`, a
+  `<<<` here-string or a wildcard `case` pattern.
+- `eval` and default `watch` join arguments as shell text. `watch -x`,
+  `doas`, `stdbuf`, `ionice`, `caffeinate`, `unshare` and `nsenter` pass
+  argument vectors. `chroot` and `taskset` have a root or CPU mask/list before
+  the command. `find` checks `-exec`, `-execdir`, `-ok` and `-okdir` actions,
+  not the search patterns. find passes each name in a `{}` word as one
+  argument, so `-exec {} \;` is allowed. Inside `sh -c` text, `{}` is shell
+  source: in a command word it is refused as brace syntax. Pass the name as an
+  argument instead, as in `sh -c '"$1" --help' sh {}`.
+- `su` and `runuser` handle explicit shell command strings; `runuser -u`
+  passes an argument vector. `flock` accepts either form with a lock operand,
+  and `script` checks `-c` shell text before or after the log file, or a
+  BSD-style command after the log file.
+- `trap` action strings, `alias` definitions and option-free GNU `parallel`
+  templates with `:::` or `::::` are checked as shell text.
+
+These checks stop at unrecognized options or expansions that make the command
+position unclear; literal signal checks still apply. `env -S` splits a new
+argument vector and `xargs` replacement options can build one from input, so
+neither is checked for brace or wildcard commands. `sudo` and `doas` shell
+modes and implicit `su` and `runuser` shell arguments depend on the selected
+shell. Other `script` dialects can change which argument names the log file.
+`parallel` can read commands from input when the template is omitted, as in
+`parallel ::: ...`, or when there is no explicit input separator. The gate
+checks literal brace and wildcard syntax beside recognized replacement fields
+but does not infer command words from the values those fields supply. Like
+other deliberately hidden kill spellings, quotes inside the command word
+(`k'i'll`) in an `env -S` split string are outside its scope.
 
 ## Environment
 

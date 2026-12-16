@@ -359,6 +359,9 @@ With a cap set, `crew start` holds the project admission lock from counting
 slots until it reserves one with a `start-locator` journal row. It releases the
 lock before launching the lane. The lock serializes admission, not execution:
 `lane-admission-busy` means the lock wait expired, not that all slots are taken.
+On Linux the lock is an abstract socket, which is scoped to one network
+namespace: processes in different namespaces that share the repository and
+crew root are not serialized, so each can take the last slot.
 
 Set `suiteLock` to `true` in the project record to queue project suites across lane processes and worktrees. For every lane started on this machine, set `{"suiteLock": true}` in `~/.crew/settings.json`. Either key being `true` enables the lock; a missing or `false` personal key leaves the project value in charge. The preference applies across repositories, but the lock lives in the Git common directory, so repositories with separate common directories do not queue each other.
 

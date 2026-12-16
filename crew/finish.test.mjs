@@ -531,13 +531,18 @@ test('--return on an escalated lane with no schema-valid builder envelope is ref
 test('a returned finish pass that escalates carries its spent reviews into the next --return', async () => {
   const review = [{ event: 'envelope', role: 'reviewer' }, { event: 'verdict', status: 'reviewed' }]
   const stop = { event: 'verdict', stage: 'review', status: 'stopped', reason: 'seat-escalated' }
-  for (const [history, recovered] of [
+  const techVerdict = { ...review[1], role: 'tech-lead', counted: false }
+  const imported = { ...FINDING, id: 'T1' }, fresh = { ...FINDING, id: 'T2' }
+  for (const [history, recovered, blockers] of [
     [[{ event: 'finish-ready', reviewRounds: 1 }, { event: 'finish-decision', choice: 'return' }, ...review], false],
     [[...review, stop, { event: 'finish-decision', choice: 'return' }, ...review], false],
     [[{ event: 'envelope', role: 'reviewer' }, stop, { event: 'finish-decision', choice: 'return' }, ...review], false],
     [[...review, ...review], true],
+    [[review[0], { ...techVerdict, verdict: 'changes-needed', findings: [fresh] }, stop, { event: 'finish-decision', choice: 'return' },
+      review[0], { ...techVerdict, verdict: 'pass', findings: [] }], false, [imported, fresh]],
   ]) {
-    const original = [{ event: 'run-start' }, builderRow, ...review, ...review, ...review]
+    const original = [{ event: 'run-start' }, builderRow, ...review, ...review, ...review,
+      ...(blockers ? [{ event: 'tier-raised', to: 'judge' }, { ...techVerdict, verdict: 'changes-needed', findings: [imported] }] : [])]
     const f = fixture({ rows: [...original, ...(recovered ? [] : [stop]), { event: 'finish-decision', choice: 'return' }, ...history, stop] })
     try {
       if (recovered) writeFileSync(join(f.taskDir, 'finish.json'), JSON.stringify({ finish: { stop: { reason: 'run-died' }, recoveredStopAt: original.length + 1 } }))
@@ -547,6 +552,10 @@ test('a returned finish pass that escalates carries its spent reviews into the n
       assert.equal(await reasonOf(decideFinish({ lane: 'lane9', root: f.root, choice: 'return', file, deps: { platform: 'linux', log: () => {}, spawnDetached: () => { spawned.push(true); return 4242 } } })), null)
       const finish = JSON.parse(readFileSync(join(f.taskDir, 'finish.json'), 'utf8')).finish
       assert.equal(finish.priorReviewRounds, 2)
+      if (blockers) {
+        assert.deepEqual(finish.findings, blockers)
+        assert.equal(finish.findingsRole, 'tech-lead')
+      }
       if (recovered) assert.equal(finish.recoveredStopAt, original.length + 1)
       assert.equal(spawned.length, 1)
     } finally { cleanup(f) }

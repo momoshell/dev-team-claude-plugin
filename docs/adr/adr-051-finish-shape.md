@@ -71,6 +71,15 @@ tech-lead after the reviewer when the lane seats one, unless it reuses the
 tech-lead's journaled pass on the same checked tree. The tech-lead does not
 spend a finish review round.
 
+**Amendment (2026-12-16, #2839):** This supersedes #2798's review ordering.
+When a post-build `crew finish --return` seats both reviewers, it starts them
+side by side on the same checked tree, before the finish suite in `lane` mode.
+Each seat independently reuses its own pass on that tree. The next builder gets
+both seats' available findings and omission notices together. A halt drains and
+journals the sibling before stopping. Both must pass before the suite or
+finish-ready. Only the reviewer spends a finish round; open-findings fix reviews
+stay free.
+
 ### 3. The operator session decides
 
 The run ends at `decision` with a finish report in the crew dir: the original escalation; the builder's

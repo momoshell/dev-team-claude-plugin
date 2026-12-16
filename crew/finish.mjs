@@ -211,11 +211,14 @@ function finishFindings(rows, before, judge, reviewStart) {
       latest.clear()
       imported = false
     } else if (index < reviewStart && !judge) latest.clear()
-    latest.set(role, row)
+    const findings = row.verdict === 'changes-needed' && Array.isArray(row.findings) ? row.findings : []
+    // A tech-lead verdict without its paired reviewer did not address the imported blockers.
+    const carried = imported && role === 'tech-lead' ? (latest.get(role) ?? []).filter((f) => f?.severity === 'must-fix') : []
+    latest.set(role, [...carried, ...findings.filter((finding) => !carried.some((f) => isDeepStrictEqual(f, finding)))])
   }
-  const open = [...latest.values()].filter((row) => row.verdict === 'changes-needed' && Array.isArray(row.findings) && row.findings.length)
-  const findings = open.flatMap((row) => row.findings.map((finding) => open.length > 1 && row.role === 'tech-lead' ? { ...finding, role: 'tech-lead' } : finding))
-  return { findings, ...(open.length === 1 && open[0].role === 'tech-lead' ? { findingsRole: 'tech-lead' } : {}) }
+  const open = [...latest].filter(([, findings]) => findings.length)
+  const findings = open.flatMap(([role, findings]) => findings.map((finding) => open.length > 1 && role === 'tech-lead' ? { ...finding, role } : finding))
+  return { findings, ...(open.length === 1 && open[0][0] === 'tech-lead' ? { findingsRole: 'tech-lead' } : {}) }
 }
 
 // Only a matched, completed logical review proves a closure. Split parts have different IDs.
@@ -298,7 +301,9 @@ function finishOpenHistory(rows, refusalReason, reviewStart = finishReviewStart(
         prior.clear()
         imported = false
       }
-      prior.set(role, row.verdict === 'changes-needed' ? details.findings.filter(({ severity }) => severity === 'must-fix') : [])
+      const carried = imported && role === 'tech-lead' ? feedback : []
+      if (carried.length) feedback = []
+      prior.set(role, [...carried, ...(row.verdict === 'changes-needed' ? details.findings.filter(({ severity }) => severity === 'must-fix') : [])])
       trackOpenFindings(pending, findingState.open, role, feedback, details, outward !== undefined || turns > 0)
       mergeReviewFindings(findingState, role, details, { outward: outward?.report })
     } else if (row.event === 'review-reused' && row.role === 'tech-lead' && row.verdict === 'pass' && Array.isArray(row.findings)) {

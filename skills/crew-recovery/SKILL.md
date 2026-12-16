@@ -339,23 +339,25 @@ failure. Otherwise address the environment failure before resuming with
 `crew finish <lane> --return <file>`.
 
 In `lane` mode, the first repairable suite red gives the finish builder its one repair turn.
-The repair repeats proof and the suite, and repeats review unless the reviewer
-already passed the same tree in this finish run. An unmeasured suite stops without
-repair. After repair the suite must pass, either on its first attempt or on a
-permitted re-run.
+The repair repeats proof and the suite, and repeats review for each seated role
+without a reusable pass on the same tree. A judge finish pass runs the reviewer
+and tech-lead side by side and needs both passes before the suite or finish-ready.
+An unmeasured suite stops without repair. After repair the suite must pass,
+either on its first attempt or on a permitted re-run.
 When that run is ready, decide once:
 
 - `crew finish <lane> --accept [--notes <file>]` publishes the PR the run
   measured. In `ci` mode, acceptance needs no suite row and does not wait for
   required checks. Merging stays yours.
 - `crew finish <lane> --return <file|->` runs one more finish pass with guidance
-  from a file or stdin (`-`). Reviews count against the three review rounds,
-  except needed suite-repair and post-suite moved-head recheck reviews; those
+  from a file or stdin (`-`). Only the reviewer spends a finish round, up to
+  three rounds. Needed suite-repair and post-suite moved-head recheck reviews
   are uncounted and run even when the cap is spent. Open-findings fix reviews
   are also uncounted. A return can resend an interrupted batch or act on new
-  should-fixes within the lane's three-turn open-findings cap. The reviewer
-  reuses its latest pass on an identical tree in the same finish run instead of
-  reviewing again.
+  should-fixes within the lane's three-turn open-findings cap. On an identical
+  checked tree, the reviewer can reuse its latest pass only within the same
+  finish run. The tech-lead can also reuse its latest journaled pass from an
+  earlier run.
   A first-round pre-check base move requires a full, counted review, so a spent
   cap stops it.
 - `crew finish <lane> --abandon` ends the lane unpublished. It also decides a

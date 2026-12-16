@@ -3136,6 +3136,40 @@ test('a reviewer findings_omitted count reaches the builder fix turn (S6-12)', a
     assert.equal(item?.count, count, mode)
     assert.match(item.summary, new RegExp(`omitted ${count}`))
   }
+
+  const f = fakes({ spec: { ...finishSpec(), tier: 'judge' }, review: 1, secondReview: 1, edit: (v) => {
+    if (v.details.verdict === 'changes-needed') v.details.findings_omitted = v.role === 'reviewer' ? 4 : 2
+    return v
+  } })
+  const gate = Promise.withResolvers(), seat = f.deps.runSeat
+  f.deps.runSeat = async (request) => {
+    const result = await seat(request)
+    if (request.role === 'reviewer' && !request.outwardReview && count(f, 'reviewer') === 1) await gate.promise
+    return result
+  }
+  const pending = f.go()
+  try {
+    await new Promise(setImmediate)
+    assert.equal(count(f, 'reviewer'), 1)
+    assert.equal(count(f, 'tech-lead'), 1, 'the tech-lead starts while the reviewer is pending')
+    assert.equal(count(f, 'builder'), 1)
+    assert.equal(f.calls.includes('suite'), false)
+  } finally {
+    gate.resolve()
+    await pending
+  }
+  assert.equal((await pending).status, 'done')
+  assert.deepEqual(builderTurns(f)[1].feedback.map(({ id, role, count }) => [id, role, count]), [
+    ['R1', undefined, undefined], ['findings-omitted', 'reviewer', 4],
+    ['T1', undefined, undefined], ['findings-omitted', 'tech-lead', 2],
+  ])
+  const suite = f.rows.findIndex((row) => row.event === 'stage-start' && row.stage === 'suite')
+  assert.ok(suite >= 0)
+  assert.deepEqual(f.rows.slice(0, suite).filter((row) => row.status === 'reviewed').map(({ role, verdict }) => [role ?? 'reviewer', verdict]), [
+    ['reviewer', 'changes-needed'], ['tech-lead', 'changes-needed'], ['reviewer', 'pass'], ['tech-lead', 'pass'],
+  ])
+  assert.equal(f.rows.at(-1).event, 'finish-ready')
+  assert.equal(f.rows.at(-1).reviewRounds, 2)
 })
 
 for (const shape of ['build', 'finish']) for (const move of ['none', 'precheck', 'postproof-conflict', 'publishing']) {

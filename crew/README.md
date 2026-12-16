@@ -845,8 +845,9 @@ The gate also checks commands in these runner forms:
   argument vectors. `chroot` and `taskset` have a root or CPU mask/list before
   the command. `find` checks `-exec`, `-execdir`, `-ok` and `-okdir` actions,
   not the search patterns. find passes each name in a `{}` word as one
-  argument, so `-exec {} \;` is allowed. A `{}` inside `sh -c` text is
-  refused; pass the name as an argument, as in `sh -c '"$1" --help' sh {}`.
+  argument, so `-exec {} \;` is allowed. Inside `sh -c` text, `{}` is shell
+  source: in a command word it is refused as brace syntax. Pass the name as an
+  argument instead, as in `sh -c '"$1" --help' sh {}`.
 - `su` and `runuser` handle explicit shell command strings; `runuser -u`
   passes an argument vector. `flock` accepts either form with a lock operand,
   and `script` checks `-c` shell text before or after the log file, or a

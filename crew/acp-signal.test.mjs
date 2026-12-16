@@ -126,7 +126,8 @@ test('signalCommandResult classifies kill forms and leaves other commands alone'
     ["timeout 5 bash -c 'k?ll 96587'", false, 'k?ll 96587'],
     ['env "$k" -0 1', true], ["env \"$dir\"/sh -c 'e?ho ready'", true],
     ["find tests -name '*_test' -exec {} \\;", true], ["find . -exec sh -c '{} --help' \\;", false, '{} --help'],
-    ["find . -exec sh -c '\"$1\" --help' sh {} \\;", true],
+    ["find . -exec sh -c '\"$1\" --help' sh {} \\;", true], ["find . -exec sh -c 'printf \"[%s]\\n\" {}' \\;", true],
+    ["find demo -exec env 'LABEL=tag-{}' bash -c 'e{ch,}o \"$LABEL\"' \\;", false, 'e{ch,}o "$LABEL"'],
     ['find . -exec k?l{} \\;', false], ['unshare -mpR /rootfs k?ll 96587', false],
     ['unshare -m k?ll 96587', false],
   ]

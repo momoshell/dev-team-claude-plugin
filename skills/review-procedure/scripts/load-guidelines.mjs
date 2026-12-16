@@ -19,11 +19,11 @@ const BUNDLED = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'referenc
 export const EMPTY_STATEMENT = `no reviewer guidelines were loaded: neither ${REL} in the repository under review nor the skill's references/do-not-flag.md was found. Treat the do-not-flag list as empty and state that blind spot in the review; it is never a clear.\n`
 
 // The repo under review: the nearest ancestor of the working directory holding
-// both a package.json and an override list.
+// the override list and either a .git entry or package.json.
 function walkUp(from) {
   let dir = resolve(from)
   for (;;) {
-    if (existsSync(join(dir, 'package.json')) && existsSync(join(dir, REL))) return join(dir, REL)
+    if (existsSync(join(dir, REL)) && (existsSync(join(dir, '.git')) || existsSync(join(dir, 'package.json')))) return join(dir, REL)
     const up = dirname(dir)
     if (up === dir) return null
     dir = up

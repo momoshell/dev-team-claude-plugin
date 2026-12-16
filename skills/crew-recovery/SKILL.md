@@ -31,9 +31,11 @@ Read first, decide second, remove last.
   without a closeout receipt, or with a PR recorded by hand after a discard
   without a PR, it checks the PR with `gh pr view`. The final line names lookup
   and replay failures, not counted as empty. It reports unmeasured outward
-  reviews and dropped outward items for each lane rather than counting those
-  lanes as empty. Copies with neither a lane journal nor a receipt count as
-  `no lane journal`, outside the window totals. The file
+  reviews and dropped outward items rather than counting those lanes as empty.
+  A crew-published lane with no outward report and no tier in its spec or
+  journal gets `Outward review: tier unknown` and is not counted as empty.
+  Copies with neither a lane journal nor a receipt count as `no lane journal`,
+  outside the window totals. The file
   history indicator uses the local default-branch ref for `origin`. A squash
   or rebase merge can count the PR's own commits as `changed since`. The
   indicator does not say whether an item still applies.
@@ -451,7 +453,8 @@ are not checked.
   outward reviews recorded as unmeasured or with dropped items, and a count of
   open considers. If no outward review was recorded, closeout prints no outward
   review note. `crew leftovers` reports that case as not measured for
-  crew-published build and judge lanes.
+  crew-published build and judge lanes, or as `tier unknown` when neither
+  the spec nor the journal gives a tier.
   If recorded, closeout also prints the open-findings turn count and whether
   the cap ended fixing.
   For a hand-finished lane it prints only verdicts and findings recorded after

@@ -71,6 +71,24 @@ test('finish skips scalar journal rows and refuses malformed rows (#2324)', () =
       else assert.doesNotThrow(run(f).go)
     } finally { cleanup(f) }
   }
+  const dropped = { ...FINDING, severity: 'should-fix', id: '../bad' }
+  const imported = { ...FINDING, id: '../bad' }
+  const pass = { event: 'verdict', status: 'reviewed', verdict: 'pass', findings: [dropped] }
+  const changes = { ...pass, verdict: 'changes-needed', findings: [imported] }
+  for (const [reviews, findings, warnings] of [
+    [[pass], [], ['crew finish: 1 finding with a malformed ID ignored']],
+    [[changes], [imported], []],
+    [[pass, changes], [imported], ['crew finish: 1 finding with a malformed ID ignored']],
+  ]) {
+    const f = fixture({ rows: [builderRow, ...reviews, { event: 'verdict', status: 'stopped', ...STOP }] })
+    try {
+      const logs = [], attempt = run(f, { log: (line) => logs.push(line) })
+      const { specPath } = attempt.go()
+      assert.equal(attempt.spawned.length, 1)
+      assert.deepEqual(JSON.parse(readFileSync(specPath, 'utf8')).finish.findings, findings)
+      assert.deepEqual(logs.filter((line) => line.includes('malformed ID')), warnings)
+    } finally { cleanup(f) }
+  }
 })
 
 test('bare crew finish reports a published lane as published and an abandoned lane as abandoned (S3-7)', async () => {

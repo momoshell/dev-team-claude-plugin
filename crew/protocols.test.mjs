@@ -5,6 +5,7 @@ import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseBrief, parseAgent, validateEnvelope, AGENT_ROLES, BRIEF_FIELDS, TIERS, SHAPES, ENVELOPE_FIELDS, ENVELOPE_STATUSES, REVIEW_VERDICTS, LEAD_DECISIONS, FINDING_SEVERITIES, FINDING_DISPOSITIONS } from './protocols.mjs'
 import * as protocols from './protocols.mjs'
+import { mergeReviewFindings } from './lane-core.mjs'
 
 const BODY = '## Context\n\n- `crew/agents.mjs`\n'
 const brief = (overrides = {}, body = BODY) => {
@@ -702,6 +703,25 @@ test('P2 tech-lead details take the reviewer shape and its rules', () => {
   ]
   for (const [value, needle] of cases) assert.ok(validateEnvelope(role, value).defects.some((d) => d.includes(needle)), needle)
   assert.ok(validateEnvelope(role, envelope(role), { prior: ['T1'] }).defects.some((d) => d.includes('prior finding T1')))
+
+  const carried = finding({ id: 'T1', severity: 'should-fix' })
+  const fresh = { ...carried, summary: 'A different defect' }
+  const value = review([fresh], 'pass', role)
+  const options = { openShouldFixes: [carried] }
+  const state = { open: new Map(), order: 0 }
+  mergeReviewFindings(state, role, { findings: [carried] }, { seed: true })
+  const { defects } = validateEnvelope(role, value, options)
+  mergeReviewFindings(state, role, value.details)
+  assert.deepEqual({ defects, open: state.open.get('tech-lead:T1')?.finding }, {
+    defects: ['finding id T1 is already open; repeat it unchanged or omit it if still open, close it with evidence to reuse the id, or use a new id for a different finding'], open: carried,
+  })
+  for (const findings of [[], [{ ...carried }]]) {
+    assert.deepEqual(validateEnvelope(role, review(findings, 'pass', role), options).defects, [])
+  }
+  value.details.closed = [{ id: 'T1', evidence: 'fixed' }]
+  assert.deepEqual(validateEnvelope(role, value, options).defects, [])
+  mergeReviewFindings(state, role, value.details)
+  assert.deepEqual(state.open.get('tech-lead:T1')?.finding, fresh)
 })
 
 test('P2 reviewer details require requirements, failure modes and coverage, except on an archived return', () => {

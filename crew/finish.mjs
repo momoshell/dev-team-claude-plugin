@@ -43,9 +43,9 @@ import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 import { FINISH_REVIEW_ROUNDS, checkRepublish, composeLanePrBody, openPullRequest, proofRetryTimeoutMs, runSuite, validTimeout, withoutIssueTokens } from './checks.mjs'
-import { HEX_OID, LANE, RUN_OPTIONS, buildHow, describeError, finishFindingRole, isObject, lastReviewedPoints, MAX_OPEN_FINDINGS_TURNS, mergeReviewFindings, openPointLine, orderedFindings, outwardPoints, parseJournalRows, sleepSync, techLeadSeedFindings, trackOpenFindings, validOid, validOpenFindings, within } from './lane-core.mjs'
+import { HEX_OID, LANE, RUN_OPTIONS, buildHow, describeError, findingCollisionLine, finishFindingRole, isObject, lastReviewedPoints, MAX_OPEN_FINDINGS_TURNS, mergeReviewFindings, openPointLine, orderedFindings, outwardPoints, parseJournalRows, reviewFindingKey, sleepSync, techLeadSeedFindings, trackOpenFindings, validOid, validOpenFindings, within } from './lane-core.mjs'
 import { chainGuidance, journalState, overlapDecision, stopDetails } from './lean-source.mjs'
-import { AGENT_ROLES, FINDING_ID, MAX_OUTWARD_CHECKS, TIERS, markdownSection, mergeQuality, validateEnvelope, validOutwardReport, validQualityItem } from './protocols.mjs'
+import { AGENT_ROLES, FINDING_ID, MAX_OUTWARD_CHECKS, TIERS, markdownSection, mergeQuality, sameReviewFinding, validateEnvelope, validOutwardReport, validQualityItem } from './protocols.mjs'
 import { LAUNCH_PENDING, deadRun, parsePidRecord, pidRecord, probeAlive, provenQuiet, writeRunPid } from './run-pid.mjs'
 import { claimPidFile, claimStopFile, recordDeadRun } from './run-died.mjs'
 import { checkpointGitEnv } from './checkpoint.mjs'
@@ -198,7 +198,7 @@ function finishReviewStart(rows, before, recoveredStopAt = before) {
 }
 
 // The blocking feedback imported by a fixed-plan finish, not a history of open points.
-function finishFindings(rows, before, judge, reviewStart) {
+function finishFindings(rows, before, judge, reviewStart, drops) {
   const latest = new Map()
   let imported = false
   for (let index = 0; index < before; index++) {
@@ -217,6 +217,10 @@ function finishFindings(rows, before, judge, reviewStart) {
     latest.set(role, [...carried, ...findings.filter((finding) => !carried.some((f) => isDeepStrictEqual(f, finding)))])
   }
   const open = [...latest].filter(([, findings]) => findings.length)
+  // finishOpenHistory counts malformed IDs in both seats' verdicts, including imports.
+  if (drops) for (const [role, findings] of open) {
+    if (role === 'reviewer' || role === 'tech-lead') drops.retained += findings.filter((finding) => !hasFindingId(finding)).length
+  }
   const findings = open.flatMap(([role, findings]) => findings.map((finding) => open.length > 1 && role === 'tech-lead' ? { ...finding, role } : finding))
   return { findings, ...(open.length === 1 && open[0][0] === 'tech-lead' ? { findingsRole: 'tech-lead' } : {}) }
 }
@@ -242,6 +246,21 @@ function journalReview(row, pending) {
 
 const hasFindingId = (finding) => typeof finding?.id === 'string' && FINDING_ID.test(finding.id)
 
+function findingDrops() {
+  const collisions = new Set()
+  return { bySource: new Map(), retained: 0, collisions, onCollision: (finding, retained) => {
+    // Repeated passes read the same finding object from the source verdict.
+    if (!sameReviewFinding(finding, retained)) collisions.add(finding)
+  } }
+}
+
+function filterFindingIds(findings, drops) {
+  const valid = findings.filter(hasFindingId)
+  // Replay passes share the source array, even when malformed entries have the same value.
+  if (valid.length < findings.length) drops?.bySource.set(findings, findings.length - valid.length)
+  return valid
+}
+
 function outwardReviewRecord(row, refusalReason) {
   const { report, id } = row
   const checked = report?.items != null ? validateEnvelope('reviewer', row.parsed, { outwardReview: true }) : null
@@ -253,9 +272,9 @@ function outwardReviewRecord(row, refusalReason) {
   return { id, report }
 }
 
-function finishOpenHistory(rows, refusalReason, reviewStart = finishReviewStart(rows, rows.length)) {
+function finishOpenHistory(rows, refusalReason, reviewStart = finishReviewStart(rows, rows.length), drops) {
   const logical = new Map(), prior = new Map(), pending = new Set(), closedDocs = new Set(), reproReviews = new Map()
-  const findingState = { open: new Map(), closedDocs, order: 0 }
+  const findingState = { open: new Map(), closedDocs, order: 0, onCollision: drops?.onCollision }
   const reproReviewsComplete = () => reproReviews.size > 0 && [...reproReviews.values()].every(Boolean)
   let turns = 0, boundEnded = false, marked = false, outward, batchPending = false, reproIds, measured = false, imported = false
   for (const [index, row] of rows.entries()) {
@@ -309,7 +328,7 @@ function finishOpenHistory(rows, refusalReason, reviewStart = finishReviewStart(
     }
     if (verdict) {
       const { role, findings, review } = verdict
-      const details = { findings: findings.filter(hasFindingId), closed: reviewClosures(review).filter(hasFindingId) }
+      const details = { findings: filterFindingIds(findings, drops), closed: reviewClosures(review).filter(hasFindingId) }
       let feedback = prior.get(role) ?? []
       // The first finish reviewer gets both seats' blocking findings; the second seat gets neither.
       if (imported && role === 'reviewer') {
@@ -323,7 +342,7 @@ function finishOpenHistory(rows, refusalReason, reviewStart = finishReviewStart(
       trackOpenFindings(pending, findingState.open, role, feedback, details, outward !== undefined || turns > 0)
       mergeReviewFindings(findingState, role, details, { outward: outward?.report })
     } else if (row.event === 'review-reused' && row.role === 'tech-lead' && row.verdict === 'pass' && Array.isArray(row.findings)) {
-      mergeReviewFindings(findingState, 'tech-lead', { findings: row.findings.filter(hasFindingId) }, { seed: true })
+      mergeReviewFindings(findingState, 'tech-lead', { findings: filterFindingIds(row.findings, drops) }, { seed: true })
     }
   }
   return {
@@ -334,22 +353,21 @@ function finishOpenHistory(rows, refusalReason, reviewStart = finishReviewStart(
   }
 }
 
-function finishShouldFixes(rows, role, { findings, findingsRole }) {
-  const state = { open: new Map(), order: 0 }, pending = new Map()
+function finishShouldFixes(rows, role, drops) {
+  const state = { open: new Map(), order: 0, onCollision: drops?.onCollision }, pending = new Map()
   for (const row of rows) {
     const verdict = journalReview(row, pending)
     if (verdict?.role === role) mergeReviewFindings(state, role, {
-      findings: verdict.findings.filter(hasFindingId), closed: reviewClosures(verdict.review),
+      findings: filterFindingIds(verdict.findings, drops), closed: reviewClosures(verdict.review),
     })
   }
-  const seeded = new Set(findings.filter((finding) => finding?.severity === 'should-fix' && finishFindingRole(finding, findingsRole) === role).map(({ id }) => id))
-  return orderedFindings(state.open).map(({ finding }) => finding).filter(({ id }) => !seeded.has(id))
+  return orderedFindings(state.open).map(({ finding }) => finding)
 }
 
-function finishTechLeadPass(rows) {
+function finishTechLeadPass(rows, drops) {
   // Bind a verdict to its second-review turn, not a tree checked by a later stage.
   let checkedTree, secondReviewTree, details, passTree
-  const state = { open: new Map(), consider: new Map(), order: 0 }
+  const state = { open: new Map(), consider: new Map(), order: 0, onCollision: drops?.onCollision }
   for (const row of rows) {
     if (stageStart(row, 'second-review')) {
       secondReviewTree = checkedTree
@@ -368,7 +386,7 @@ function finishTechLeadPass(rows) {
       const tree = reused ? row.tree : secondReviewTree
       if (reused && passTree !== tree) { state.open.clear(); state.consider.clear() }
       if (!reused || Array.isArray(row.findings)) mergeReviewFindings(state, 'tech-lead', {
-        findings: Array.isArray(row.findings) ? row.findings.filter(hasFindingId) : [],
+        findings: Array.isArray(row.findings) ? filterFindingIds(row.findings, drops) : [],
         closed: reused ? [] : reviewClosures(acceptedReview(details, row)),
       })
       passTree = row.verdict === 'pass' && validOid(tree) ? tree : undefined
@@ -378,22 +396,32 @@ function finishTechLeadPass(rows) {
   if (passTree) return { tree: passTree, findings: [...orderedFindings(state.open), ...orderedFindings(state.consider)].map(({ finding }) => finding) }
 }
 
-function finishCarries(prefix, blocking) {
-  const reviewerShouldFixes = finishShouldFixes(prefix, 'reviewer', blocking)
-  const techLeadPass = finishTechLeadPass(prefix)
-  const techLeadShouldFixes = techLeadPass ? [] : finishShouldFixes(prefix, 'tech-lead', blocking)
+function finishCarries(prefix, blocking, drops) {
+  const extra = (role, finding) => {
+    const at = blocking.findings.findIndex((f) => f?.severity === 'should-fix' && f.id === finding.id && finishFindingRole(f, blocking.findingsRole) === role)
+    if (at < 0) return true
+    // The latest verdict may have reused an ID that replay still holds open.
+    const imported = blocking.findings[at]
+    if (!sameReviewFinding(imported, finding)) blocking.findings[at] = imported.role === 'tech-lead' ? { ...finding, role } : finding
+    return false
+  }
+  const reviewerShouldFixes = finishShouldFixes(prefix, 'reviewer', drops).filter((f) => extra('reviewer', f))
+  const techLeadPass = finishTechLeadPass(prefix, drops)
+  const techLeadShouldFixes = techLeadPass ? [] : finishShouldFixes(prefix, 'tech-lead', drops).filter((f) => extra('tech-lead', f))
+  for (const finding of techLeadPass?.findings ?? []) if (finding.severity === 'should-fix') extra('tech-lead', finding)
   return { reviewerShouldFixes, techLeadPass, techLeadShouldFixes }
 }
 
 // The finish spec for a stop: the stop, the findings still open at that point of the journal, and the turn offset.
-function finishFor(d, taskDir, rows, stopped, before, plan, judge, reviewStart, laneOverlapStop) {
+function finishFor(d, taskDir, rows, stopped, before, plan, judge, reviewStart, laneOverlapStop, drops) {
   const { subject, plan_path: planPath } = plan
   const { turnOffset, checksSpent } = issuedTurns(d, taskDir, rows)
   const prefix = rows.slice(0, before)
   const rulings = prefix.findLast((row) => row.event === 'lead-rulings')?.rulings
-  const blocking = finishFindings(rows, before, judge, reviewStart)
-  const { reviewerShouldFixes, techLeadPass, techLeadShouldFixes } = stopped.reason === 'published-rebase'
-    ? { reviewerShouldFixes: [], techLeadShouldFixes: [] } : finishCarries(prefix, blocking)
+  const publishedRebase = stopped.reason === 'published-rebase'
+  const blocking = finishFindings(rows, before, judge, reviewStart, publishedRebase ? undefined : drops)
+  const { reviewerShouldFixes, techLeadPass, techLeadShouldFixes } = publishedRebase
+    ? { reviewerShouldFixes: [], techLeadShouldFixes: [] } : finishCarries(prefix, blocking, drops)
   // The choice for this stop is later than its verdict, unlike the imported findings.
   const overlapAccepted = laneOverlapStop === true ? rows.flatMap((row, index) => (index < before || row.stopAt === before)
     && row.event === 'lane-overlap-decision' && row.choice === 'accept' && Array.isArray(row.pairs) ? row.pairs : []) : []
@@ -401,7 +429,7 @@ function finishFor(d, taskDir, rows, stopped, before, plan, judge, reviewStart, 
     planPath, subject, filesInScope: plan.files_in_scope ?? null, testsRequired: planPath !== null && (!Array.isArray(plan.tests) || plan.tests.length > 0), ...(plan.planSummary ? { planSummary: plan.planSummary } : {}),
     stop: { reason: stopped.reason, observation: stopped.observation ?? null },
     ...blocking,
-    ...(stopped.reason === 'published-rebase' ? {} : finishOpenHistory(prefix, 'finish-unreadable', reviewStart)),
+    ...(publishedRebase ? {} : finishOpenHistory(prefix, 'finish-unreadable', reviewStart, drops)),
     ...(reviewerShouldFixes.length ? { reviewerShouldFixes } : {}),
     ...(techLeadShouldFixes.length ? { techLeadShouldFixes } : {}),
     ...(techLeadPass ? { techLeadPassTree: techLeadPass.tree } : {}),
@@ -417,7 +445,7 @@ function releaseClaim(d, claim) {
 }
 
 // Writes finish.json and spawns the detached run; a launch that fails releases the claim, so the lane can be retried.
-function launch(d, { crewRoot, taskDir, spec, finish, claim, decisionClaim, recovery }) {
+function launch(d, { crewRoot, taskDir, spec, finish, claim, decisionClaim, recovery, drops }) {
   const specPath = join(taskDir, 'finish.json')
   const started = join(crewRoot, 'briefs', 'started')
   const log = join(started, `${spec.id}.run.log`)
@@ -453,6 +481,9 @@ function launch(d, { crewRoot, taskDir, spec, finish, claim, decisionClaim, reco
     d.log(`  worktree ${spec.cwd}`)
     d.log(`  log      ${log}`)
     d.log(`  spec     ${specPath}`)
+    const ignored = [...drops.bySource.values()].reduce((total, count) => total + count, 0) - drops.retained
+    if (ignored > 0) d.log(`crew finish: ${ignored} ${ignored === 1 ? 'finding with a malformed ID' : 'findings with malformed IDs'} ignored`)
+    if (drops.collisions.size) d.log(`crew finish: ${findingCollisionLine(drops.collisions.size)}`)
   } catch { /* logging cannot undo a live launch */ }
   return { lane: spec.id, worktree: spec.cwd, specPath, pid }
 }
@@ -646,7 +677,8 @@ export function finishLane({ lane, root, deps = {}, guidance, priorReviewRounds 
 
   const plan = planning ? planning.planning.plan : null
   const reviewStart = finishReviewStart(rows, stopAt, recoveredStopAt)
-  const finish = finishFor(d, taskDir, rows, stopped, stopAt, planning ? (plan ? { ...plan.details, planSummary: plan.summary } : { subject: null, plan_path: null }) : planFor(d, lane, taskDir, recordedTier, rows), spec.tier === 'judge', reviewStart, spec.laneOverlapStop)
+  const drops = findingDrops()
+  const finish = finishFor(d, taskDir, rows, stopped, stopAt, planning ? (plan ? { ...plan.details, planSummary: plan.summary } : { subject: null, plan_path: null }) : planFor(d, lane, taskDir, recordedTier, rows), spec.tier === 'judge', reviewStart, spec.laneOverlapStop, drops)
   if (planning) Object.assign(finish, planning)
   if (guidance !== undefined) Object.assign(finish, { guidance, priorReviewRounds })
   if (!planning && (died || recoveredStopAt !== undefined)) finish.recoveredStopAt = Math.min(recoveredStopAt ?? stopAt, stopAt)
@@ -672,7 +704,7 @@ export function finishLane({ lane, root, deps = {}, guidance, priorReviewRounds 
     releaseClaim(d, claim)
     throw error
   }
-  return launch(d, { crewRoot, taskDir, spec, finish, claim, decisionClaim, recovery })
+  return launch(d, { crewRoot, taskDir, spec, finish, claim, decisionClaim, recovery, drops })
 }
 
 const NOTES_HEADING = '## Operator notes'
@@ -960,8 +992,9 @@ function verifyAcceptChecks({ lane, spec, rows }, readyAt) {
 function launchReadyReturn(d, crewRoot, { lane, taskDir, spec, rows, recordedTier }, { readyAt, stopped, priorReviewRounds, recoveredStopAt, reviewStart, notes, claim }) {
   // Use the first pass's spec with new guidance and the review rounds already spent.
   const plan = planFor(d, lane, taskDir, recordedTier, rows)
+  const drops = findingDrops()
   const finish = {
-    ...finishFor(d, taskDir, rows, stopped, readyAt, plan, spec.tier === 'judge', reviewStart, spec.laneOverlapStop),
+    ...finishFor(d, taskDir, rows, stopped, readyAt, plan, spec.tier === 'judge', reviewStart, spec.laneOverlapStop, drops),
     ...(recoveredStopAt === undefined ? {} : { recoveredStopAt }),
     guidance: notes,
     priorReviewRounds,
@@ -973,7 +1006,7 @@ function launchReadyReturn(d, crewRoot, { lane, taskDir, spec, rows, recordedTie
   const report = d.existsSync(reportPath) ? d.readFileSync(reportPath, 'utf8') : null
   d.rmSync(reportPath, { force: true })
   try {
-    return launch(d, { crewRoot, taskDir, spec, finish, claim: claimStop(d, lane, taskDir, readyAt), decisionClaim: claim })
+    return launch(d, { crewRoot, taskDir, spec, finish, claim: claimStop(d, lane, taskDir, readyAt), decisionClaim: claim, drops })
   } catch (error) {
     if (report !== null) try { d.writeFileSync(reportPath, report) } catch { /* the launch error is the one reported */ }
     throw error
@@ -1186,16 +1219,13 @@ function legacyClosureKeys(openEntries, techImports, body) {
 
 // Replay each completed publication once. CI repairs belong to the publication they settled.
 // Without a done CI verdict, closeout reads through the last successful repair push, or the body write.
-function publishedBodySeed(rows, last, publication, recordedTier, readingArchive = false) {
+function publishedBodySeed(rows, last, publication, recordedTier, { readingArchive = false, drops = findingDrops() } = {}) {
   const history = rows.slice(0, rows.lastIndexOf(last) + 1)
   const samePr = (row) => row.event === 'pr' && row.actor !== 'operator' && row.handFinished !== true && row.pr?.url === publication.pr.url && row.pr.number === publication.pr.number
   const original = history.findLastIndex((row) => samePr(row) && row.rebased !== true)
   const open = new Map(), consider = new Map(), notes = [], reviewQuality = new Map(), closedDocs = new Set()
-  const findingState = { open, consider, closedDocs, order: 0 }
+  const findingState = { open, consider, closedDocs, order: 0, onCollision: drops.onCollision }
   let outward, outwardId, head, openFixes
-  const remember = (role, findings, closed) => mergeReviewFindings(findingState, role, {
-    findings: findings.filter(hasFindingId), closed,
-  }, { outward })
   let previousEnd = -1
   for (let at = Math.max(0, original); at < history.length; at++) {
     const pr = history[at]
@@ -1213,7 +1243,15 @@ function publishedBodySeed(rows, last, publication, recordedTier, readingArchive
     start = Math.max(start, previousEnd + 1)
     previousEnd = end
     const techImports = new Map()
-    let carrySeeds
+    let carrySeeds, legacyOpen
+    const remember = (role, findings, closed) => {
+      mergeReviewFindings(findingState, role, { findings, closed }, { outward })
+      if (legacyOpen) {
+        // Legacy bodies rendered the last report for a key, not the retained carry.
+        for (const finding of findings) if (finding.severity === 'should-fix') legacyOpen.set(reviewFindingKey(role, finding.id), { finding })
+        for (const entry of closed) if (typeof entry?.id === 'string') legacyOpen.delete(reviewFindingKey(role, entry.id))
+      }
+    }
     if (readyAt >= 0) {
       // Seed blocking findings under the original seat before replaying the finish reviews.
       const resumedAt = rows.findLast((row) => row.event === 'finish-decision' && row.choice === 'return'
@@ -1222,7 +1260,7 @@ function publishedBodySeed(rows, last, publication, recordedTier, readingArchive
       start = resumedAt ?? (basePaths >= 0 ? basePaths : start)
       const prefix = before.slice(0, start)
       if (before.slice(start, readyAt).some((row) => row.event === 'commit' && validOpenFindings(row.openFixes))) {
-        const { outwardSeed } = finishOpenHistory(prefix, 'finish-rebase-evidence')
+        const { outwardSeed } = finishOpenHistory(prefix, 'finish-rebase-evidence', undefined, drops)
         if (outwardSeed) {
           outward = outwardSeed.report
           outwardId = outwardSeed.id
@@ -1231,18 +1269,23 @@ function publishedBodySeed(rows, last, publication, recordedTier, readingArchive
       }
       const judge = recordedTier === 'judge' || prefix.some((row) => row.event === 'tier-raised' && row.to === 'judge')
       const initial = finishFindings(rows, start, judge, finishReviewStart(rows, start))
-      for (const [role, findings] of Map.groupBy(initial.findings, (finding) => finishFindingRole(finding, initial.findingsRole))) {
-        const seed = findings.map(({ role: _, ...finding }) => finding)
+      const imports = new Set(initial.findings)
+      const { reviewerShouldFixes, techLeadPass, techLeadShouldFixes } = finishCarries(prefix, initial, drops)
+      // finishCarries counts drops against the source rows, not these copied seeds.
+      for (const [role, findings] of Map.groupBy(initial.findings.filter(hasFindingId), (finding) => finishFindingRole(finding, initial.findingsRole))) {
+        const seed = findings.map((source) => {
+          const { role: _, ...finding } = source
+          // A closure of a different imported point is not evidence for the retained one.
+          if (role === 'tech-lead' && finding.severity === 'should-fix' && imports.has(source)) techImports.set(finding, false)
+          return finding
+        })
         remember(role, seed, [])
-        if (role === 'tech-lead') for (const finding of seed) {
-          if (finding.severity === 'should-fix') techImports.set(finding, false)
-        }
       }
-      const { reviewerShouldFixes, techLeadPass, techLeadShouldFixes } = finishCarries(prefix, initial)
       const techLeadCarried = techLeadSeedFindings(techLeadShouldFixes, techLeadPass?.findings)
       carrySeeds = new Set([...reviewerShouldFixes, ...techLeadCarried])
       mergeReviewFindings(findingState, 'reviewer', { findings: reviewerShouldFixes }, { seed: true })
       mergeReviewFindings(findingState, 'tech-lead', { findings: techLeadCarried }, { seed: true })
+      if (techImports.size) legacyOpen = new Map(open)
     }
     const pending = pr.awaitingCi ? history.slice(at + 1, settled < 0 ? history.length : end) : []
     const lastPush = pending.findLastIndex((row) => row.event === 'check' && row.check === 'push' && row.result?.status === 'green')
@@ -1271,10 +1314,10 @@ function publishedBodySeed(rows, last, publication, recordedTier, readingArchive
       if (verdict) {
         const { role, findings, review } = verdict
         const closed = reviewClosures(review)
-        remember(role, findings, closed)
-        if (i < readyAt && role === 'reviewer' && techImports.size) for (const closure of closed) {
+        remember(role, filterFindingIds(findings, drops), closed)
+        if (i < readyAt && role === 'reviewer' && legacyOpen) for (const closure of closed) {
           if (typeof closure?.id !== 'string' || typeof closure.evidence !== 'string' || !closure.evidence.trim()) continue
-          const finding = open.get(`tech-lead:${closure.id}`)?.finding
+          const finding = legacyOpen.get(reviewFindingKey('tech-lead', closure.id))?.finding
           if (techImports.has(finding)) techImports.set(finding, true)
         }
         // Older journals could accept reversed reuse ranges. Do not seed invalid items.
@@ -1282,7 +1325,7 @@ function publishedBodySeed(rows, last, publication, recordedTier, readingArchive
       } else if (row.event === 'verdict' && row.status === 'reviewed' && row.findings != null && !Array.isArray(row.findings)) {
         throw new FinishRefusal('finish-rebase-evidence', 'the journal has an invalid review verdict')
       } else if (i < readyAt && row.event === 'review-reused' && row.role === 'tech-lead' && row.verdict === 'pass') {
-        if (Array.isArray(row.findings)) remember('tech-lead', row.findings, [])
+        if (Array.isArray(row.findings)) remember('tech-lead', filterFindingIds(row.findings, drops), [])
       } else if (row.event === 'envelope' && row.outwardReview === true) {
         const { id, report } = outwardReviewRecord(row, 'finish-rebase-evidence')
         outward = report
@@ -1293,10 +1336,14 @@ function publishedBodySeed(rows, last, publication, recordedTier, readingArchive
         if (!report) throw new FinishRefusal('finish-rebase-evidence', 'the journal has invalid outward-check results')
         outward = report
       }
-      if (i === readyAt && techImports.size) {
+      if (i === readyAt && legacyOpen) {
         // Legacy bodies omitted these carry seeds, but could list a re-reported finding.
-        const entries = [...open].filter(([, { finding }]) => !carrySeeds.has(finding))
-        for (const key of legacyClosureKeys(entries, techImports, row.body)) open.delete(key)
+        const entries = [...legacyOpen].filter(([, { finding }]) => !carrySeeds.has(finding))
+        for (const key of legacyClosureKeys(entries, techImports, row.body)) {
+          const retained = open.get(key)?.finding
+          if (retained && sameReviewFinding(retained, legacyOpen.get(key).finding)) open.delete(key)
+        }
+        legacyOpen = undefined
       }
     }
     if (readingArchive) continue
@@ -1315,7 +1362,7 @@ function publishedBodySeed(rows, last, publication, recordedTier, readingArchive
     ...(openFixes ? { openFixes } : {}),
     ...(outward ? { outward, closedDocs: [...closedDocs] } : {}),
   } : undefined
-  return { bodySeed, head }
+  return { bodySeed, head, collisions: drops.collisions.size }
 }
 
 export function publishedOpenPoints(rows, recordedTier) {
@@ -1326,14 +1373,14 @@ export function publishedOpenPoints(rows, recordedTier) {
     head: validOid(publication.head) ? publication.head : undefined,
     outward: [],
   }
-  const { bodySeed, head } = publishedBodySeed(rows, rows.at(-1), publication, recordedTier, true)
+  const { bodySeed, head, collisions } = publishedBodySeed(rows, rows.at(-1), publication, recordedTier, { readingArchive: true })
   const findings = bodySeed?.findings ?? []
   if (findings.some(({ finding }) => typeof finding.location !== 'string' || typeof finding.summary !== 'string')) {
     throw new FinishRefusal('finish-rebase-evidence', 'the journal has an invalid open finding')
   }
   const { outward: report, openFixes } = bodySeed ?? {}
   return {
-    head, findings,
+    head, findings, collisions,
     ...(openFixes ? { openFixes } : {}),
     outward: outwardPoints(report, new Set(bodySeed?.closedDocs)).filter(({ resolved }) => !resolved),
     outwardReport: report && { reason: report.reason, dropped: report.dropped },
@@ -1395,11 +1442,12 @@ async function republishLane(lane, deps) {
   const checked = await checkRepublish({ cwd: spec.cwd, branch: spec.branch, base: spec.base, pr: publication.pr, ...evidence }, { run: d.run })
   if (checked.status !== 'green') throw new FinishRefusal(checked.reason === 'dirty-worktree' ? 'finish-head-moved'
     : checked.reason === 'invalid-remote-data' ? 'finish-rebase-evidence' : 'finish-rebase-pr', checked.detail ?? checked.reason)
+  const drops = findingDrops()
   if (handFinished) {
     finish.testsRequired = false
     finish.republish = { pr: checked.pr, handFinished: true, expectedHead: checked.expectedHead }
   } else {
-    const { bodySeed } = publishedBodySeed(rows, last, publication, recordedTier)
+    const { bodySeed } = publishedBodySeed(rows, last, publication, recordedTier, { drops })
     finish.republish = { pr: checked.pr, ...evidence, ...(bodySeed ? { bodySeed } : {}) }
   }
   const release = await admitFinish(d, crewRoot, loaded, 'admitting its rebase')
@@ -1409,7 +1457,7 @@ async function republishLane(lane, deps) {
       requireUnchanged(d, lane, crewRoot, loaded, 'claiming its publication')
       requireQuiet()
       if (planUnavailable) d.log(`crew finish: plan unavailable: ${planUnavailable}; the conflict builder gets the brief only`)
-      return launch(d, { crewRoot, taskDir, spec, finish, claim })
+      return launch(d, { crewRoot, taskDir, spec, finish, claim, drops })
     } catch (error) {
       releaseClaim(d, claim)
       throw error

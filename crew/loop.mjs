@@ -476,7 +476,7 @@ async function measureRecheckScope({ committed, rebased, republish, currentBase,
 }
 
 // Run the seat, then read the issued path back, parse it and validate it in full.
-async function runSeatAttempt(asked, { role, id, returnPath, tier, outwardReview, outwardCheck, afterTurn, reviewAssignment, earlierFindings = [], earlierIds, outward, openFindingsFix, fixedPlan, d, fingerprint, prepareProof, emit, planArtifact }) {
+async function runSeatAttempt(asked, { role, id, returnPath, tier, outwardReview, outwardCheck, afterTurn, reviewAssignment, earlierFindings = [], earlierIds, openShouldFixes, hiddenShouldFixIds, outward, openFindingsFix, fixedPlan, d, fingerprint, prepareProof, emit, planArtifact }) {
   let failure = null
   let parsed = null, parseError = null
   let recording = null, turnError = null, turnReason = null, routed = false, repoViolation = false, providerKind = null, method = null
@@ -513,7 +513,11 @@ async function runSeatAttempt(asked, { role, id, returnPath, tier, outwardReview
   if (!failure) {
     try { parsed = JSON.parse(raw) } catch (error) { parseError = error.message; failure = { reason: 'envelope-refused', error: describe(error) } }
   }
-  const checked = failure ? { envelope: null, defects: [] } : validateEnvelope(role, parsed, { outwardReview, outwardCheck, prior: earlierFindings.filter((finding) => finding?.severity === 'must-fix').map((finding) => finding.id) })
+  const checked = failure ? { envelope: null, defects: [] } : validateEnvelope(role, parsed, {
+    outwardReview, outwardCheck,
+    prior: earlierFindings.filter((finding) => finding?.severity === 'must-fix').map((finding) => finding.id),
+    openShouldFixes, hiddenShouldFixIds,
+  })
   if (reviewAssignment && checked.envelope?.status === 'done' && checked.defects.length === 0) {
     for (const { id } of checked.envelope.details.closed ?? []) {
       if (!earlierIds.has(id)) checked.defects.push(`closed finding ${id} is not in this assignment's feedback`)
@@ -777,11 +781,10 @@ export async function runLoop(spec, deps = {}) {
     ...conflictReviewFindings(),
   ])
   const reviewFeedback = (role, findings, reproContext) => {
-    if (tier === 'mechanical') return findings
-    const active = findings.filter((finding) => finding.severity === 'must-fix')
-    const blocking = new Set(active.map(({ id }) => id))
+    const active = findings.filter((finding) => finding.severity === 'must-fix' || (tier === 'mechanical' && finding.severity === 'consider'))
+    const blocking = new Set(active.filter(({ severity }) => severity === 'must-fix').map(({ id }) => id))
     for (const { role: owner, finding } of openFindings.values()) if (owner === role && !blocking.has(finding.id)) active.push(finding)
-    if (role === 'reviewer') active.push(...openDocs())
+    if (role === 'reviewer' && tier !== 'mechanical') active.push(...openDocs())
     return [...active, ...reproContext]
   }
   let builderReport = republish && !handFinished ? { tests: namedTests, notes: null } : null
@@ -1123,8 +1126,12 @@ export async function runLoop(spec, deps = {}) {
         }
         const earlierFindings = !outwardReview && ['reviewer', 'tech-lead'].includes(role) ? feedback.filter((item) => item.severity) : []
         const earlierIds = new Set(earlierFindings.map((finding) => finding.id))
+        // A blocker in the prompt can hide a should-fix with the same ID.
+        const openShouldFixes = earlierIds.size ? openReviewFindings(role).filter(({ id }) => earlierIds.has(id)) : []
+        const hiddenShouldFixIds = isFinish && role === 'reviewer' ? new Set(openShouldFixes
+          .filter(({ id }) => earlierFindings.some((f) => f.severity === 'must-fix' && f.id === id)).map(({ id }) => id)) : undefined
         const attempt = (asked) => runSeatAttempt(asked, {
-          role, id, returnPath, tier, outwardReview, reviewAssignment, earlierFindings, earlierIds, outward, openFindingsFix, fixedPlan,
+          role, id, returnPath, tier, outwardReview, reviewAssignment, earlierFindings, earlierIds, openShouldFixes, hiddenShouldFixIds, outward, openFindingsFix, fixedPlan,
           d, fingerprint, emit, planArtifact, prepareProof: () => proofBase && !preparedBase && startBaseProof(proofBase),
         })
         const observe = (a, extra) => emit('envelope', { role, id, returnPath, parsed: a.parsed, dropped: a.checked.dropped ?? [], defects: a.checked.defects, error: a.failure?.error ?? null, turnError: a.turnError, ...(uncounted ? { counted: false } : {}), ...(reviewAssignment ? { reviewAssignment } : {}),
@@ -1177,7 +1184,15 @@ export async function runLoop(spec, deps = {}) {
           if (appendNotes ? (!openFindingsFix || checked.envelope.status === 'done') && notes?.trim() : !published) builderNotes = !text(notes) ? undefined
             : appendNotes && builderNotes?.text.trim() ? { text: `${builderNotes.text}\n\n${notes}`, file: 'task/journal.jsonl' } : { text: notes, file: `task/${returnFile}` }
         }
-        if (role !== 'lead' && checked.envelope.status === 'done') return { envelope: checked.envelope }
+        if (role !== 'lead' && checked.envelope.status === 'done') {
+          const { envelope } = checked
+          const { closed } = envelope.details
+          // The return records the blocker's closure. The logical review used by replay must not close the hidden point.
+          if (closed?.some(({ id }) => hiddenShouldFixIds?.has(id))) return { envelope: { ...envelope, details: {
+            ...envelope.details, closed: closed.filter(({ id }) => !hiddenShouldFixIds.has(id)),
+          } } }
+          return { envelope }
+        }
         held = { reason: checked.envelope.status, envelope: checked.envelope }
       }
       const route = classifyHeld({ role, held, hold, singleTurn, ciRepair, isFinish, fixedPlan, tier })

@@ -482,9 +482,11 @@ const FINDING_RULES = {
   end_line: [(v) => Number.isSafeInteger(v) && v > 0, 'is a positive safe integer'],
 }
 
+export const sameReviewFinding = (a, b) => Object.keys(FINDING_RULES).every((key) => a[key] === b[key])
+
 // Returns { envelope, defects, dropped?, outwardDrops? }. An empty defects list is an envelope the loop can act on;
 // a refused object root is still returned, a non-object root is null.
-export function validateEnvelope(role, envelope, { archived = false, prior = [], outwardReview = false, outwardCheck = false } = {}) {
+export function validateEnvelope(role, envelope, { archived = false, prior = [], openShouldFixes = [], hiddenShouldFixIds, outwardReview = false, outwardCheck = false } = {}) {
   if (!plain(envelope)) return { envelope: null, defects: ['envelope is a JSON object'] }
   const defects = []
   for (const key of Object.keys(envelope)) {
@@ -572,6 +574,19 @@ export function validateEnvelope(role, envelope, { archived = false, prior = [],
         if (details.verdict === 'pass' && Object.hasOwn(details, 'coverage') && details.coverage?.complete !== true) defects.push('details.verdict is pass but coverage is incomplete')
         if (!archived && (envelope.status === 'done' || Object.hasOwn(details, 'findings')) && Array.isArray(prior)) for (const id of prior) {
           if (typeof id === 'string' && FINDING_ID.test(id) && !(Array.isArray(details.findings) && details.findings.some((f) => f?.id === id)) && !(Array.isArray(details.closed) && details.closed.some((c) => c?.id === id))) defects.push(`details must carry or close prior finding ${id}`)
+        }
+        if (!archived && envelope.status === 'done' && Array.isArray(details.findings) && Array.isArray(openShouldFixes)) {
+          const closed = DETAIL_RULES.closed[0](details.closed) ? details.closed : []
+          for (const finding of details.findings) {
+            if (!FINDING_RULES.id[0](finding?.id)) continue
+            // A finish can import another seat's blocker under the same ID.
+            if (finding.severity === 'must-fix' && Array.isArray(prior) && prior.includes(finding.id)) continue
+            const open = openShouldFixes.find((f) => f?.id === finding.id && f.severity === 'should-fix')
+            if (open && !sameReviewFinding(finding, open)) {
+              if (hiddenShouldFixIds?.has(open.id)) defects.push(`finding id ${open.id} is already open; closing the blocker does not free the id, so use a new id for a different finding`)
+              else if (!closed.some(({ id }) => id === open.id)) defects.push(`finding id ${open.id} is already open; repeat it unchanged or omit it if still open, close it with evidence to reuse the id, or use a new id for a different finding`)
+            }
+          }
         }
       }
       if (!tolerant && role === 'lead' && details.decision === 'bounce' && !Object.hasOwn(details, 'target')) defects.push('details.target is required for a bounce: builder or planner')

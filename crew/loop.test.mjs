@@ -1809,17 +1809,20 @@ test('a finish consult distinguishes imported tech-lead findings from reviewer f
   const reviewerClosed = { ...closed, summary: 'Closed reviewer fix' }
   const passFix = { ...shouldFix, id: 'T4', summary: 'Tech-lead pass fix' }
   const techMust = { ...finding, summary: 'Tech-lead blocker' }
+  const hiddenFix = { ...reviewerFix, id: techMust.id, summary: 'Hidden reviewer fix' }
   const newTechMust = { ...techMust, id: 'T5', summary: 'New tech-lead blocker' }
   const secondBlock = { verdict: 'changes-needed', findings: [newTechMust] }
   for (const [role, priorTree, secondTurns] of [
     ['reviewer'], ['tech-lead'], ['mixed'],
     ['missing', null, 1], ['stale', 'd'.repeat(40), 1], ['matching', checkedTree, 0], ['blocking', null, 1], ['blocking-carry', null, 1],
-    ['unseated', null, 0], ['unseated', 'd'.repeat(40), 0], ['failed', null, 1], ['changes-needed', null, 2],
+    ['blocking-collision', null, 1], ['unseated', null, 0], ['unseated', 'd'.repeat(40), 0], ['failed', null, 1], ['changes-needed', null, 2],
   ]) {
     const consult = secondTurns === undefined
     const unseatedPass = role === 'unseated' && priorTree != null
-    const matching = role === 'matching', blocking = role === 'blocking', stale = role === 'stale', blockingCarry = role === 'blocking-carry'
+    const collision = role === 'blocking-collision'
+    const matching = role === 'matching', blocking = role === 'blocking' || collision, stale = role === 'stale', blockingCarry = role === 'blocking-carry'
     const reviewerHistory = matching || blocking
+    const reviewerPass = { verdict: 'pass', findings: collision ? [hiddenFix] : [] }
     const pass = { verdict: 'pass', findings: [passFix, consider] }
     if (matching) pass.findings.push({ ...passFix, id: 23 }, { severity: 'consider', location: consider.location, summary: 'Pass consider without an ID' })
     const root = scratchDir(), task = join(root, 'dt-lane', 'lane', 'task')
@@ -1844,9 +1847,9 @@ test('a finish consult distinguishes imported tech-lead findings from reviewer f
         { event: 'stage-start', stage: 'checked-tree' },
         { event: 'check', check: 'checked-tree', stage: 'checked-tree', result: { ...green(), stdout: `${priorTree ?? checkedTree}\n` } },
         ...(reviewerHistory ? [{ event: 'stage-end', stage: 'review', outcome: { envelope: { status: 'done', details: {
-          verdict: 'pass', findings: [], closed: [finding, reviewerClosed].map(({ id }) => ({ id, evidence: 'fixed' })),
+          ...reviewerPass, closed: [finding, reviewerClosed].map(({ id }) => ({ id, evidence: 'fixed' })),
         } } } }] : []),
-        { event: 'verdict', status: 'reviewed', verdict: 'pass', findings: [] },
+        { event: 'verdict', status: 'reviewed', ...reviewerPass },
         { event: 'stage-start', stage: 'second-review' },
         ...(priorTree === null ? [] : [
           { event: 'stage-end', stage: 'second-review', outcome: { envelope: { status: 'done', details: {
@@ -1876,7 +1879,7 @@ test('a finish consult distinguishes imported tech-lead findings from reviewer f
     if (matching) assert.deepEqual(finish.techLeadPassFindings, [shouldFix, passFix, consider])
     let state = 0, builds = 0
     const f = fakes({ spec: { shape, tier, finish }, review: consult ? 1 : 0, lead: 'bounce', secondReview: role === 'changes-needed' ? 1 : 0,
-      seatThrows: role === 'failed' ? 'tech-lead' : undefined, deps: { repoState: () => String(state++) }, edit: (v) => {
+      seatThrows: role === 'failed' ? 'tech-lead' : undefined, deps: { repoState: () => String(state++) }, edit: (v, request) => {
         if (consult && v.role === 'builder' && ++builds === 1) return { ...v, status: 'insufficient', details: { ...v.details, gap: 'gap' } }
         if (v.role === 'reviewer' && v.details.verdict === 'changes-needed') {
           v.details.findings = [{ ...finding, id: 'T1' }]
@@ -1884,6 +1887,7 @@ test('a finish consult distinguishes imported tech-lead findings from reviewer f
         } else if ((reviewerHistory && v.role === 'reviewer') || ((blocking || stale || blockingCarry) && v.role === 'tech-lead')) {
           v.details.closed = v.details.closed.filter(({ id }) => id !== shouldFix.id)
         }
+        if (collision && v.role === 'reviewer' && !request.repair) v.details.findings = [{ ...hiddenFix, summary: 'Downgraded tech-lead blocker' }]
         return v
       },
     })
@@ -1902,7 +1906,12 @@ test('a finish consult distinguishes imported tech-lead findings from reviewer f
       assert.equal(f.rows.filter((r) => r.event === 'lead-bound-refund').length, role === 'reviewer' ? 1 : 2, role)
       continue
     }
-    assert.equal(f.requests.filter((r) => r.role === 'reviewer').length, 1, role)
+    const reviews = f.requests.filter((r) => r.role === 'reviewer')
+    assert.equal(reviews.length, collision ? 2 : 1, role)
+    if (collision) {
+      assert.deepEqual(reviews[0].feedback.filter(({ id }) => id === techMust.id), [techMust])
+      assert.match(reviews[1].repair.defects.join('\n'), /closing the blocker does not free the id/)
+    }
     assert.equal(new Set(f.requests.filter((r) => r.role === 'tech-lead').map((r) => r.id)).size, secondTurns, role)
     const ready = f.rows.findIndex((r) => r.event === 'finish-ready')
     if (role === 'failed') {
@@ -1921,7 +1930,7 @@ test('a finish consult distinguishes imported tech-lead findings from reviewer f
     if (matching) assert.ok(secondRows.some((r) => r.event === 'review-reused' && r.tree === checkedTree))
     if (unseatedPass) assert.ok(secondRows.every((r) => r.event !== 'review-reused'), role)
     if (reviewerHistory || stale || blockingCarry || unseatedPass) {
-      const expected = unseatedPass ? [shouldFix, passFix] : matching ? [reviewerFix, shouldFix, passFix] : stale || blockingCarry ? [shouldFix] : [shouldFix, reviewerFix]
+      const expected = unseatedPass ? [shouldFix, passFix] : matching ? [reviewerFix, shouldFix, passFix] : stale || blockingCarry ? [shouldFix] : [shouldFix, reviewerFix, ...(collision ? [hiddenFix] : [])]
       if (blocking) assert.deepEqual(builderTurns(f)[0].feedback.filter(({ severity }) => severity), [techMust, shouldFix])
       if (blockingCarry) {
         assert.deepEqual(builderTurns(f)[0].feedback.filter(({ severity }) => severity), [newTechMust])
@@ -1931,7 +1940,7 @@ test('a finish consult distinguishes imported tech-lead findings from reviewer f
         assert.deepEqual(f.requests.find((r) => r.role === 'tech-lead').feedback, [shouldFix, passFix])
         assert.ok(secondRows.filter((r) => r.event === 'review-reused').every((r) => r.tree === checkedTree), 'only reuse the fresh pass')
       }
-      assert.deepEqual(builderTurns(f).slice(1).map((turn) => turn.feedback), [expected.map((point) => ({ ...point, role: point === reviewerFix ? 'reviewer' : 'tech-lead' }))], role)
+      assert.deepEqual(builderTurns(f).slice(1).map((turn) => turn.feedback), [expected.map((point) => ({ ...point, role: point === reviewerFix || point === hiddenFix ? 'reviewer' : 'tech-lead' }))], role)
       const open = f.rows[ready].body.split('## Open points\n')[1]?.split('\n\n')[0]
       assert.equal(open, [...expected, ...(matching ? [consider] : [])].map((point) => `- ${point.severity}: ${point.summary} (${point.location})`).join('\n'), role)
       assert.deepEqual(publishedOpenFindings([...rows, ...f.rows, { event: 'pr', stage: 'publish', pr: PR },

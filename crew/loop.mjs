@@ -838,8 +838,13 @@ export async function runLoop(spec, deps = {}) {
     const closed = LOOP_REASONS.includes(reason) ? reason : 'runner-threw'
     // During review, let the coordinator drain the other work before taking the checkpoint.
     if (reviewRound) {
-      reviewRound.halt ??= { reason: closed, observation, stage }
-      return refusal(reviewRound.halt.reason)
+      const halt = { reason: closed, observation, stage }
+      // A spent finish reviewer still checks for a reusable pass before stopping at its bound.
+      if (reviewRound.reviewerAtBound && closed === 'round-bound' && stage === 'second-review' && observation?.envelope === null) {
+        reviewRound.secondBound = halt
+        return refusal(closed)
+      }
+      return refusal((reviewRound.halt ??= halt).reason)
     }
     const cleanup = await discardBaseProof()
     const stopReason = cleanup?.reason ?? closed
@@ -2150,25 +2155,44 @@ export async function runLoop(spec, deps = {}) {
         openFix = null
         const freeReview = uncountedReview || openFixReview
         // The second seat has the same bound, but only the reviewer spends a finish round.
-        for (const role of ['reviewer', 'tech-lead']) {
-          if (!seats[role]) continue
+        const roles = seats['tech-lead'] ? ['reviewer', 'tech-lead'] : ['reviewer']
+        const round = reviewRound = { halt: null, reviewerAtBound: !freeReview && rounds.reviewer >= seats.reviewer.rounds }
+        const results = await Promise.allSettled(roles.map((role) => {
           const second = role === 'tech-lead'
-          const reviewed = await stage(second ? 'second-review' : 'review', () => reviewTurn(role, reviewFeedback(role, second ? secondFindings : priorFindings), {
+          return stage(second ? 'second-review' : 'review', () => reviewTurn(role, reviewFeedback(role, second ? secondFindings : priorFindings), {
             singleTurn: true, free: freeReview, counted: !second && !openFixReview,
             ...(!second && openFixReview && reviewedTree ? { deltaReview: { baseTree: reviewedTree } } : {}),
           }))
-          if (reviewed.halt) return reviewed.halt
-          if (reviewed.reused) continue
-          const review = reviewed.envelope
+        })).finally(() => { reviewRound = null })
+        const nextFeedback = [], redReviews = []
+        // Journal fresh returns in seat order before replaying a halt.
+        for (const [index, role] of roles.entries()) {
+          const second = role === 'tech-lead'
+          const { envelope: review, reused } = results[index].value ?? {}
+          if (!review) {
+            if (reused) nextFeedback.push(...(fin.techLeadPassFindings ?? []))
+            continue
+          }
+          const { verdict, findings } = review.details
+          nextFeedback.push(...findings, ...omitted(role, review.details))
+          if (reused) continue
           if (!second) reviewedTree = checkedTree
           acceptReview(role, review.details, trackNovelty)
-          finishReviews.push({ ...(second ? { role } : {}), verdict: review.details.verdict, findings: review.details.findings })
+          finishReviews.push({ ...(second ? { role } : {}), verdict, findings })
           await recordReviewed(review.details, role, freeReview || second)
-          if (review.details.verdict === 'changes-needed') {
-            if (freeReview && (rounds.reviewer >= seats.reviewer.rounds || rounds[role] >= seats[role].rounds)) return stop('round-bound', { role, reason: 'round-bound', envelope: review, findings: review.details.findings })
-            feedback = withGuidance([...review.details.findings, ...omitted(role, review.details)])
-            continue buildRound
+          if (verdict === 'changes-needed') redReviews.push(review)
+        }
+        const halt = round.halt ?? round.secondBound
+        if (halt) return stop(halt.reason, halt.observation, halt.stage)
+        const failed = results.find(({ status }) => status === 'rejected')
+        if (failed) throw failed.reason
+        if (redReviews.length) {
+          if (freeReview) for (const review of redReviews) {
+            const { role, details: { findings } } = review
+            if (rounds.reviewer >= seats.reviewer.rounds || rounds[role] >= seats[role].rounds) return stop('round-bound', { role, reason: 'round-bound', envelope: review, findings })
           }
+          feedback = withGuidance(nextFeedback)
+          continue buildRound
         }
         break
       }

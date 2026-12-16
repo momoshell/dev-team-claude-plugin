@@ -158,6 +158,9 @@ allows its sibling to finish and journals its return before the loop returns sto
 lead routing and free moved-head rechecks remain. Build, mechanical and finish scheduling does not change;
 those runs have no tech-lead turn. This decision does not ratify the proposed round budgets.
 
+The 2026-12-16 amendment (#2839) to [ADR-051 §2](adr-051-finish-shape.md#2-seats)
+supersedes the finish exception for post-build finish passes.
+
 Amended 2026-11-16, operator decision (#2403): **every suite run** refreshes the base after the accepted
 builder or suite-repair turn and before proof, review or suite, in build, judge, mechanical and finish runs.
 An unchanged base adds only fetch and base measurement. A moved base temporarily commits the measured lane

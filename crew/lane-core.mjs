@@ -111,8 +111,12 @@ export function lastReviewedPoints(rows, before = rows.length) {
   return { reviews, findings, malformed }
 }
 
-export const reviewLabel = ({ reviews }) => !reviews.length ? 'never reviewed'
-  : `last review: ${reviews.map(({ role, verdict }) => `${reviews.length > 1 ? `${role} ` : ''}${verdict ?? 'verdict unavailable'}`).join(', ')}`
+export function reviewLabel({ reviews }) {
+  if (!reviews.length) return 'never reviewed'
+  const lone = reviews.length === 1
+  const label = reviews.map(({ role, verdict }) => `${lone && role === 'reviewer' ? '' : `${role} `}${verdict ?? 'verdict unavailable'}`).join(', ')
+  return `last review: ${label}${lone && reviews[0].role !== 'reviewer' ? '; no reviewer verdict' : ''}`
+}
 export const handReviewLabel = (points) => `hand-finished (${reviewLabel(points)}; findings may have been fixed by hand)`
 
 export function findingLine({ role, finding }, history) {

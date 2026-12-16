@@ -90,22 +90,25 @@ export function main(argv = process.argv.slice(2), {
         const history = rows.slice(0, publication)
         const tier = TIERS.includes(copy.tier) ? copy.tier
           : history.findLast((row) => row.event === 'roster' && TIERS.includes(row.tier))?.tier
-        const outwardExpected = !points.handFinished && (TIERS.indexOf(tier) > 0
-          || history.some((row) => row.event === 'tier-raised' && TIERS.indexOf(row.to) > 0))
-        candidates.push({ lane: copy.lane, at, pr, points, outwardExpected, head: points.head ?? (points.handFinished ? mergedHead : undefined) })
+        let outwardNote = outwardReportNote(points.outwardReport)
+        if (!points.outwardReport && !points.handFinished) {
+          const outwardExpected = TIERS.indexOf(tier) > 0 || history.some((row) => row.event === 'tier-raised' && TIERS.indexOf(row.to) > 0)
+          if (outwardExpected) outwardNote = outwardReportNote({ reason: 'no outward review was recorded' })
+          else if (tier === undefined) outwardNote = 'tier unknown'
+        }
+        candidates.push({ lane: copy.lane, at, pr, points, outwardNote, head: points.head ?? (points.handFinished ? mergedHead : undefined) })
       } catch (error) {
         (known ? blind : unassigned).push(`${label} (${terminalLine(error.message)})`)
       }
     }
     const measure = fileHistory(run, { cwd, env })
     let listed = 0, incomplete = 0
-    for (const { lane, pr, points, outwardExpected, head } of candidates.sort((a, b) => b.at - a.at)) {
+    for (const { lane, pr, points, outwardNote, head } of candidates.sort((a, b) => b.at - a.at)) {
       const prefix = `${lane} | ${pr.url} | `
       const history = (location) => measure(head, location)
       if (points.handFinished) stdout(`${prefix}${handReviewLabel(points)}\n`)
       for (const point of points.findings) stdout(`${prefix}${findingLine(point, history)}\n`)
       for (const point of points.outward) stdout(`${prefix}${outwardLine(point, history)}\n`)
-      const outwardNote = outwardReportNote(points.outwardReport ?? (outwardExpected ? { reason: 'no outward review was recorded' } : undefined))
       if (outwardNote) stdout(`${prefix}Outward review: ${outwardNote}\n`)
       if (points.openFixes) stdout(`${prefix}${openFindingsLine(points.openFixes)}\n`)
       if (points.findings.length || points.outward.length) listed++

@@ -33,13 +33,15 @@ test('a copied skill folder still prints its bundled guidelines', () => {
 })
 
 test("a repository's own guidelines copy takes precedence over the bundled list", () => {
-  const repo = scratchDir('review-procedure-repo-')
-  mkdirSync(join(repo, 'crew/guidelines'), { recursive: true })
-  writeFileSync(join(repo, 'package.json'), '{}')
-  writeFileSync(join(repo, 'crew/guidelines/review-do-not-flag.md'), 'repo list\n')
-  const result = runLoader(LOADER, repo)
-  assert.equal(result.status, 0, result.stderr)
-  assert.equal(result.stdout, 'repo list\n')
+  for (const [marker, contents] of [['package.json', '{}'], ['.git', 'gitdir: ../worktrees/repo\n']]) {
+    const repo = scratchDir('review-procedure-repo-')
+    mkdirSync(join(repo, 'crew/guidelines'), { recursive: true })
+    writeFileSync(join(repo, marker), contents)
+    writeFileSync(join(repo, 'crew/guidelines/review-do-not-flag.md'), 'repo list\n')
+    const result = runLoader(LOADER, repo)
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(result.stdout, 'repo list\n', marker)
+  }
 })
 
 test('with no override and no bundled list the loader states an empty list', () => {

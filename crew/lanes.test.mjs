@@ -52,6 +52,7 @@ test('leftovers reports missing non-mechanical outward reviews without counting 
       parsed: scan, defects: [], error: null, report: { items: [], reason: null, docsIds: [] } }]],
     ['roster', undefined, [{ event: 'roster', tier: 'build' }]],
     ['raised', 'mechanical', [raise]],
+    ['unknown', undefined, []],
   ]
   try {
     const prefixes = new Map()
@@ -62,20 +63,24 @@ test('leftovers reports missing non-mechanical outward reviews without counting 
       prefixes.set(lane, `${lane} | ${url} | `)
     }
     let out = '', err = ''
-    const status = leftovers([], {
+    const deps = {
       root: w.root, archiveRoot: w.archiveRoot, now: () => Date.parse('2026-11-23'),
       run: (cmd, args) => cmd === 'git' && args[0] === 'remote' ? { status: 0, stdout: 'https://github.com/o/r.git' }
         : cmd === 'gh' && args[0] === 'pr' && args[1] === 'view' ? { status: 0, stdout: JSON.stringify({ state: 'MERGED', headRefOid: head }) }
         : { status: 1 },
       stdout: (text) => { out += text }, stderr: (text) => { err += text },
-    })
-    assert.equal(status, 0, err)
+    }
+    assert.equal(leftovers([], deps), 0, err)
     const output = lines(out)
     const note = 'Outward review: Not measured: no outward review was recorded.'
-    assert.deepEqual(output.filter((line) => line.includes('Outward review:')).sort(),
-      ['missing', 'listed', 'roster', 'raised'].map((lane) => prefixes.get(lane) + note).sort())
+    const expected = ['missing', 'listed', 'roster', 'raised'].map((lane) => prefixes.get(lane) + note)
+    expected.push(`${prefixes.get('unknown')}Outward review: tier unknown`)
+    assert.deepEqual(output.filter((line) => line.includes('Outward review:')).sort(), expected.sort())
     assert.ok(output.includes(`${prefixes.get('listed')}should-fix: crew/example.mjs:1 — Keep the follow-up. | reviewer | unknown`))
-    assert.equal(output.at(-1), 'Lanes in window: 7 | listed with items: 1 | with none: 3 | incomplete outward review with no items listed: 3 | unreplayable in window: 0 | unreadable, repo or date unknown: 0 | no lane journal: 0')
+    assert.equal(output.at(-1), 'Lanes in window: 8 | listed with items: 1 | with none: 3 | incomplete outward review with no items listed: 4 | unreplayable in window: 0 | unreadable, repo or date unknown: 0 | no lane journal: 0')
+    out = ''; err = ''
+    assert.equal(leftovers(['--since', '2026-11-19'], deps), 0, err)
+    assert.deepEqual(lines(out), output)
   } finally { w.done() }
 })
 

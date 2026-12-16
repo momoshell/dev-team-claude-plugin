@@ -44,8 +44,10 @@ names lookup failures and unreadable journals separately from lanes with no
 items. An unmeasured outward review, dropped outward items, unreadable outward
 checks, or no recorded outward review on a lane that should have one (above the
 mechanical tier and not hand-finished) are reported for that lane and not
-counted as empty. Copies with neither a lane journal nor a receipt are counted
-as `no lane journal`, outside the window totals.
+counted as empty. A crew-published lane with no outward report and no tier in
+its spec or journal gets `Outward review: tier unknown` and is not counted as
+empty. Copies with neither a lane journal nor a receipt are counted as `no lane
+journal`, outside the window totals.
 
 `changed since` means the local default-branch ref for `origin` has commits
 touching the cited file in the range after the published head. A squash or
@@ -197,7 +199,7 @@ Checkers share one disposable worktree of the staged tree, with project worktree
 
 The initial builder batch contains all open `should-fix` findings from both seats, outward `docs` and confirmed repros with a named production writer. The builder gets each admitted repro's artifact path and run command. The reviewer and any tech-lead get those repros as `contextOnly: true` feedback in each fresh review until all participating seats pass, including across finish passes. The feedback omits the checkout and command. The seats do not carry or close repros as findings. Each fix gets the usual checks, including named proof and the suite in `lane` mode. Neither the builder turn nor its fix review spends an ordinary round. The turn gets the usual provider retry and envelope repair. If the builder returns `insufficient` without a plan gap and the measured worktree is unchanged, the previous build still stands. A builder continuation after a gapless `insufficient` that changed the worktree carries the batch again. Other blockers follow ordinary routing without resending it.
 
-After deciding whether to send the initial batch, a review can trigger another batch by leaving open a `should-fix` whose normalized ID was absent from that seat's open `must-fix` and `should-fix` feedback at review start. This includes reviews after ordinary repairs and on a returned finish pass. A closed ID can be used for a new finding, and `consider` never reserves an ID. Carried IDs and reused passes do not trigger a turn. The new batch includes all open review `should-fix` findings, but no docs or repros. Must-fix repairs take precedence. The loop allows at most two repeats, three turns total. The journal and PR body record the count and whether the cap prevented another turn.
+After deciding whether to send the initial batch, a review can trigger another batch by leaving open a `should-fix` whose normalized ID was absent from that seat's open `must-fix` and `should-fix` feedback at review start. This includes reviews after ordinary repairs and on a returned finish pass. The seat is shown its open findings, and a finish tech-lead's first prompt also shows the imported blockers as context, not feedback. Reporting an open ID again as a `should-fix` or `consider` updates that finding; a `must-fix` under that ID leaves the open point until a closure. A different defect takes a new ID. When a blocker hides the finish reviewer's open should-fix with the same ID, closing the blocker leaves that should-fix open. A closed ID can be used for a new finding, and `consider` never reserves an ID. Carried IDs and reused passes do not trigger a turn. The new batch includes all open review `should-fix` findings, but no docs or repros. Must-fix repairs take precedence. The loop allows at most two repeats, three turns total. The journal and PR body record the count and whether the cap prevented another turn.
 
 A turn counts when it starts. An accepted builder return or a measured no-op completes the batch. If the turn stops first, finish can resend the work still pending, including docs and repros for an interrupted initial batch. Publishing rechecks do not start another turn in the live run, but if the lane stops, finish can act on new should-fixes from those reviews within the same cap.
 

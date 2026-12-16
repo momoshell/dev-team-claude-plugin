@@ -51,7 +51,12 @@ test('HF1 appends exactly one operator pr row after the original bytes, live and
   try {
     const live = w.lane('a')
     const sib = w.lane('b', { leaf: 'b.archive-2026-10-01' })
-    const arch = w.lane('c', { base: join(w.home, '.crew-journal-archive') })
+    const arch = w.lane('c', { base: join(w.home, '.crew-journal-archive'), rows: [
+      STOP[0],
+      { event: 'review-reused', role: 'reviewer', tree: 'a'.repeat(40), verdict: 'pass' },
+      { event: 'verdict', status: 'reviewed', role: 'tech-lead', verdict: 'pass', findings: [] },
+      ...STOP.slice(1),
+    ] })
     const bare = w.lane('d', { text: jsonl(STOP).trimEnd() })
     const ready = w.lane('ready', { rows: [
       ...STOP,
@@ -78,7 +83,9 @@ test('HF1 appends exactly one operator pr row after the original bytes, live and
           assert.equal(readFileSync(file, 'utf8'), before)
         }
       }
-      assert.equal(run(w, name, URL1, { alive: () => false }).status, 0, name)
+      const output = []
+      assert.equal(run(w, name, URL1, { alive: () => false, stdout: (text) => output.push(text) }).status, 0, name)
+      if (file === arch) assert.ok(output.includes('c: last review: tech-lead pass; no fresh reviewer verdict\n'))
       const after = readFileSync(file, 'utf8')
       assert.ok(after.startsWith(before))
       const added = after.slice(before.length).split('\n').filter((line) => line.trim())

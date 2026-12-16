@@ -3,7 +3,7 @@ import { chmodSync, constants, cpSync, lstatSync, mkdirSync, mkdtempSync, readFi
 import { dirname, join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { validOutwardReport } from './protocols.mjs'
-import { validOid, within } from './lane-core.mjs'
+import { describeError, validOid, within } from './lane-core.mjs'
 import { baseWorktree, entryTestCommand, matchedIndex, nodeTestCommand, nodeTitleHits, proofConfig, PROOF_TIMEOUT_DEFAULT_MS, readJUnitReport, safePath, splitCommand, testEvents, testState, titleHits } from './proof.mjs'
 
 const hash = (bytes) => createHash('sha256').update(bytes).digest('hex')
@@ -57,7 +57,7 @@ function filesIn(root) {
   return files
 }
 
-export function outwardCheckTree({ cwd, taskDir, timeoutMs = PROOF_TIMEOUT_DEFAULT_MS, runCommand, onWorktreeSetup, ...policy }) {
+export function outwardCheckTree({ cwd, taskDir, timeoutMs = PROOF_TIMEOUT_DEFAULT_MS, runCommand, runTest = runCommand, onUnmeasuredTest, disposeCommand, onWorktreeSetup, ...policy }) {
   const config = proofConfig(policy), { entries, projectDir } = config
   let tree, root, tmp, taskRoot, laneRoot, gitFile, baseline, snapshot, checked, parent, unavailable
   const git = (dir, args, run = runCommand) => run({ cwd: dir, command: 'git', args: [...gitArgs, ...args], timeoutMs })
@@ -109,7 +109,7 @@ export function outwardCheckTree({ cwd, taskDir, timeoutMs = PROOF_TIMEOUT_DEFAU
         laneRoot = realpathSync(cwd)
         taskRoot = realpathSync(taskDir)
         if (taskRoot === laneRoot || within(laneRoot, taskRoot)) return unavailable = 'unsafe-path'
-        tree = baseWorktree({ cwd, base: commit, timeoutMs, runCommand, onWorktreeSetup, config, canonical: true, probeAdd: true })
+        tree = baseWorktree({ cwd, base: commit, timeoutMs, runCommand, disposeCommand, onWorktreeSetup, config, canonical: true, probeAdd: true })
         const ready = await tree.ready
         root = ready.root
         if (!root || keep()) return unavailable = keep() ? 'cleanup-unproven' : 'setup-failed'
@@ -173,8 +173,16 @@ export function outwardCheckTree({ cwd, taskDir, timeoutMs = PROOF_TIMEOUT_DEFAU
     try { bytes = artifactBytes(repro) } catch { return missed('artifact-failed') }
     const dest = join(root, repro.file)
     const safeTarget = () => guardedRoot() && safePath(root, repro.file, false) && !lstatSync(dest, { throwIfNoEntry: false })
-    const run = async (command, ...args) => tree.run({ cwd: root, command, args, timeoutMs })
-    try {
+    const run = (command, ...args) => tree.run({ cwd: root, command, args, timeoutMs })
+    let testInput, testRun, testReason
+    const runRepro = async (input) => {
+      testInput = input
+      try { return testRun = await tree.run(input, runTest) } catch (error) {
+        testRun = { status: 'unmeasured', reason: 'runner-threw', error: describeError(error) }
+        throw error
+      }
+    }
+    const measure = async () => {
       if (!safeTarget()) return missed('unsafe-path')
       if (entry?.build && failed(await run(...splitCommand(entry.build, projectDir)))) return missed(keep() ? 'cleanup-unproven' : 'setup-failed')
       if (!safeTarget()) return missed('unsafe-path')
@@ -186,20 +194,25 @@ export function outwardCheckTree({ cwd, taskDir, timeoutMs = PROOF_TIMEOUT_DEFAU
       let result, hits
       if (entry) {
         const reports = mkdtempSync(join(tmp, 'reports-')), report = join(reports, 'repro.xml')
-        result = await run(...entryTestCommand(entry, repro, report, projectDir))
+        const [command, ...args] = entryTestCommand(entry, repro, report, projectDir)
+        result = await runRepro({ cwd: root, command, args, timeoutMs })
         if (keep()) return missed('cleanup-unproven')
         const events = realpathSync(reports) === reports && safePath(reports, 'repro.xml', true) ? readJUnitReport(report).events : null
         if (!events && ['green', 'red'].includes(result?.status)) return missed('no-report')
         hits = titleHits(events, repro.title)
       } else {
-        result = await testEvents({ cwd: root, files: [repro.file], timeoutMs }, { runSuite: tree.run })
+        result = await testEvents({ cwd: root, files: [repro.file], timeoutMs }, { runSuite: runRepro })
         if (keep()) return missed('cleanup-unproven')
         hits = nodeTitleHits(result.events, root, repro)
       }
       if (!['green', 'red'].includes(result?.status)) return missed('runner-failed')
-      const { state } = testState(hits)
-      return state ? { state, reason: null } : missed('named-test-unmeasured')
-    } catch { return missed(keep() ? 'cleanup-unproven' : 'runner-failed') }
+      const namedTest = testState(hits)
+      testReason = namedTest.reason
+      return namedTest.state ? namedTest : missed('named-test-unmeasured')
+    }
+    const measurement = await measure().catch(() => missed(keep() ? 'cleanup-unproven' : 'runner-failed'))
+    if (testInput && measurement.state === null) await onUnmeasuredTest?.(testInput, testRun, measurement.reason, testReason)
+    return measurement
   }
 
   return {

@@ -11,6 +11,7 @@ import { projectHash } from './onboard.mjs'
 import { admitLane } from './active-lanes.mjs'
 import { holdIdleSleep } from './host-sleep.mjs'
 import { main as leanMain, runLean } from './lean.mjs'
+import { finishLane } from './finish.mjs'
 import { runAcpSeat } from './acp/seat.mjs'
 import { runSuite } from './checks.mjs'
 import { readOnlyCommand } from './acp-permission.mjs'
@@ -1060,12 +1061,14 @@ function leanFixture({ tier = 'build', answers = {}, acp, deps = {}, loopDeps = 
   return { spec, requests, logs, go: () => runLean(spec, options), sessionOf, options }
 }
 test('outward check grants repo writes only in the disposable checked tree', async () => {
-  for (const mode of ['proven', 'refuted', 'unproven', 'lane-edit', 'lane-edit-unproven']) {
+  for (const mode of ['proven', 'refuted', 'unproven', 'lane-edit', 'lane-edit-unproven', 'rerun-timeout']) {
+    const timedOut = mode === 'rerun-timeout', fixed = mode === 'proven' || timedOut
+    const streams = timedOut && { stdout: `initial stdout\n${'é'.repeat(5000)}\nlast stdout`, stderr: `initial stderr\n${'e'.repeat(5000)}\nlast stderr` }
     const journal = [], checkers = [], runs = [], commits = [], batches = [], items = ['first', 'second'].map((id) => ({
       id, kind: 'reader', location: 'src/a.mjs:1', other: 'src/a.mjs:2', summary: `outward item ${id}`, fix: 'read fixed data',
     }))
     let head, committed = false, prBody
-    const f = leanFixture({ loopDeps: {
+    const f = leanFixture({ tier: timedOut ? 'judge' : 'build', loopDeps: {
       journal: async (row) => journal.push(row),
       rebaseBranch: async () => ({ ...GREEN, head: committed ? 'a'.repeat(40) : head, onto: head }),
       commitChanges: async ({ files }) => { commits.push(files); committed = true; return { ...GREEN, head: 'a'.repeat(40) } },
@@ -1078,6 +1081,7 @@ test('outward check grants repo writes only in the disposable checked tree', asy
       if (input.cwd === cwd && !(input.args.includes('write-tree') || input.args.includes('commit-tree') || input.args.includes('worktree'))) return scripted(input)
       if (input.command === process.execPath) {
         runs.push(input)
+        if (timedOut && runs.length === 3) return { ...GREEN, ...streams, status: 'unmeasured', reason: 'timeout', code: null, signal: 'SIGKILL', timedOut: true, cleanup: 'proven' }
         return runSuite(input)
       }
       const { status, stdout, stderr, signal } = spawnSync(input.command, input.args, { cwd: input.cwd, encoding: 'utf8' })
@@ -1139,7 +1143,7 @@ test('outward check grants repo writes only in the disposable checked tree', asy
       git(cwd, 'add', '--', 'src/a.mjs')
       const index = git(cwd, 'write-tree')
       const result = await f.go()
-      assert.equal(checkers.length, mode === 'proven' || mode === 'refuted' ? 2 : 1, mode)
+      assert.equal(checkers.length, fixed || mode === 'refuted' ? 2 : 1, mode)
       assert.ok(runs.every((run) => run.lane === f.spec.id), mode)
       const scratch = checkers[0].input.cwd
       assert.notEqual(scratch, cwd)
@@ -1161,14 +1165,60 @@ test('outward check grants repo writes only in the disposable checked tree', asy
         assert.equal(JSON.parse(header).outwardCheck, true)
       }
       assert.equal(new Set(checkers.map(({ input }) => input.sessionFile)).size, checkers.length)
-      if (mode === 'proven') {
+      if (fixed) {
         assert.equal(result.status, 'done')
         assert.deepEqual(commits, [['src/a.mjs']])
         assert.equal(batches.length, 1, JSON.stringify(journal.filter(({ stage }) => stage === 'outward-check')))
         assert.doesNotMatch(batches[0], /outward item second/)
         assert.equal(runs.length, 3)
         assert.ok(runs.every((run) => run.cwd === scratch))
-        assert.match(prBody, /first \(reader, reproduced, resolved\)/)
+        if (timedOut) {
+          assert.match(prBody, /first \(reader, reproduced, rerun not measured: runner-failed\)/)
+          const rerun = journal.find((row) => row.stage === 'outward-rerun' && row.event === 'stage-end').outcome.checks[0].repro.rerun
+          assert.deepEqual(rerun, { state: null, reason: 'runner-failed' })
+          const checks = journal.filter((row) => row.event === 'check' && ['outward-command', 'outward-test'].includes(row.check))
+          assert.equal(checks.length, 1)
+          const [diagnostic] = checks
+          assert.equal(diagnostic.stage, 'outward-rerun')
+          assert.equal(diagnostic.check, 'outward-test')
+          assert.equal(diagnostic.command, runs[2].command)
+          assert.deepEqual(diagnostic.args, runs[2].args)
+          assert.equal(diagnostic.result.reason, 'timeout')
+          for (const stream of ['stdout', 'stderr']) {
+            assert.equal(diagnostic.result[stream], streams[stream].slice(-4096))
+            assert.equal(diagnostic.result[`${stream}Bytes`], Buffer.byteLength(streams[stream]))
+          }
+          assert.deepEqual(JSON.parse(readFileSync(join(taskDir, diagnostic.outputFile), 'utf8')), streams)
+
+          const reproFeedback = (prompt) => JSON.parse(prompt.split('\n## Feedback\n')[1].split('\n')[0]).filter((item) => item.repro)
+          const at = f.requests.findIndex(({ prompt }) => prompt === batches[0])
+          const builderRepros = reproFeedback(batches[0])
+          assert.equal(builderRepros.length, 1)
+          const [{ severity: _, repro: { checkout, command, ...repro }, ...item }] = builderRepros
+          assert.equal(item.outwardId, 'first')
+          assert.equal(checkout, scratch)
+          assert.ok(command.includes(repro.artifact))
+          for (const { prompt } of f.requests.slice(0, at)) assert.deepEqual(reproFeedback(prompt), [])
+          const reviews = f.requests.slice(at + 1)
+          assert.deepEqual(reviews.map(({ definition }) => definition.role).sort(), ['reviewer', 'tech-lead'])
+          for (const { prompt } of reviews) assert.deepEqual(reproFeedback(prompt), [{ ...item, repro, contextOnly: true }])
+
+          const beforeRerun = journal.slice(0, journal.findIndex((row) => row.event === 'stage-start' && row.stage === 'outward-rerun'))
+          const planner = journal.find((row) => row.event === 'envelope' && row.role === 'planner').parsed
+          for (const missing of ['reviewer', 'tech-lead', null]) {
+            const root = join(taskDir, `resume-${missing}`), task = join(root, 'dt-lane', 'lane', 'task')
+            const reviewStage = missing === 'reviewer' ? 'review' : 'second-review'
+            const rows = beforeRerun.filter((row) => !(missing && row.status === 'reviewed' && row.counted === false && (row.role ?? 'reviewer') === missing))
+            rows.push({ event: 'verdict', status: 'stopped', stage: missing ? reviewStage : 'outward-rerun', reason: missing ? 'seat-unmeasured' : 'runner-threw' })
+            mkdirSync(task, { recursive: true })
+            writeFileSync(join(task, 'lean.json'), JSON.stringify({ ...f.spec, taskDir: task }))
+            writeFileSync(join(task, 'planner-1.json'), JSON.stringify(planner))
+            writeFileSync(join(task, 'journal.jsonl'), rows.map((row) => JSON.stringify(row)).join('\n') + '\n')
+            finishLane({ lane: 'lane', root, guidance: 'Resume the stopped lane.', deps: { platform: 'linux', log: () => {}, spawnDetached: () => 4242 } })
+            const { finish } = JSON.parse(readFileSync(join(task, 'finish.json'), 'utf8'))
+            assert.deepEqual(finish.outwardSeed.reproIds, missing ? [item.id] : undefined, missing ?? 'both verdicts accepted')
+          }
+        } else assert.match(prBody, /first \(reader, reproduced, resolved\)/)
         assert.match(prBody, /second \(reader, reproduced, no writer named\)/)
         assert.equal(existsSync(scratch), false)
         assert.equal(git(cwd, 'show', ':src/a.mjs'), 'fixed')

@@ -66,3 +66,29 @@ test('a lane listing reads each journal once and a warm listing rereads no uncha
   } finally { fs.readFileSync = original; syncBuiltinESMExports(); rmSync(root, { recursive: true, force: true }) }
 })
 
+
+test('a warm listing rereads an archived journal whose last read failed', () => {
+  const root = scratchDir('lean-unreadable-'), crewRoot = join(root, 'crew'), archiveRoot = join(root, 'archive')
+  const original = fs.readFileSync
+  try {
+    const dir = lane(archiveRoot, 'locked', [{ event: 'run-start', at: 1 }])
+    const path = join(dir, 'task', 'journal.jsonl')
+    let locked = true
+    fs.readFileSync = function (file, ...args) {
+      if (locked && file === path) throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' })
+      return original.call(this, file, ...args)
+    }
+    syncBuiltinESMExports()
+    const source = createLeanSource({ crewRoot, archiveRoot })
+    assert.ok(source.listRuns().find((run) => run.goal === 'locked').journal_error)
+    // A permission fix changes neither size nor mtime, so a cached failure would stay forever.
+    locked = false
+    assert.equal(source.listRuns().find((run) => run.goal === 'locked').journal_error, null)
+    // A failed read clears the good summary, so restoring the old fingerprint still rereads and reports the failure.
+    locked = true
+    mkdirSync(join(dir, 'task', 'lean', 'builder'), { recursive: true })
+    assert.ok(source.listRuns().find((run) => run.goal === 'locked').journal_error)
+    rmSync(join(dir, 'task', 'lean'), { recursive: true, force: true })
+    assert.ok(source.listRuns().find((run) => run.goal === 'locked').journal_error)
+  } finally { fs.readFileSync = original; syncBuiltinESMExports(); rmSync(root, { recursive: true, force: true }) }
+})

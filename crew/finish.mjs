@@ -1,7 +1,9 @@
 // crew finish <lane> reports a stopped lane; --return <file|-> resumes planning or starts a finish pass (ADR-051).
 //
 // A finish pass re-enters the lane in its own worktree: rebase onto the current base ->
-// builder triage -> refresh base -> proof -> review -> suite -> commit -> rebase.
+// builder triage -> refresh base -> proof -> review -> suite -> [outward review] -> commit -> rebase.
+// On a judge lane the post-build pass runs the reviewer and tech-lead side by side when both need fresh turns,
+// before the suite if one runs; a saved tech-lead pass is reused only when the tree and base still match.
 // Only the first check round refreshes the base before proof; a move requires a full, counted review.
 // After fast checks and any proof, predict conflicts before review. A conflict repeats checks without spending a publishing recheck.
 // A needed review after finish suite repair is uncounted.

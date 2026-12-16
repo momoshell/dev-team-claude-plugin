@@ -28,12 +28,22 @@ test('Stages explains unavailable and retained passes until the journal matches'
   assert.equal(good.notice, null)
   assert.deepEqual(good.passes.map(({ label }) => label), ['Initial pass'])
   const lastMatched = { id: run.adw_id, passes: good.passes }
+  const refreshing = leanStageSummary(current, journal, { lastMatched, journalLoading: true })
+  assert.equal(refreshing.matched, false)
+  assert.equal(refreshing.passes, good.passes)
+  assert.equal(refreshing.notice, null)
+  const failedRun = { ...run, phases: [], journal_error: 'task journal unreadable: EACCES' }
+  const failed = leanStageSummary(failedRun, journal, { lastMatched, journalLoading: true })
+  assert.equal(failed.matched, false)
+  assert.equal(failed.passes, good.passes)
+  assert.match(failed.notice, older)
+  assert.match(failed.notice, /task journal unreadable: EACCES/)
   for (const [snapshot, read, error, reason] of [
     [current, journal, '', /run and journal snapshots differ/],
     [run, journal, 'request failed (503)', /request failed \(503\)/],
     [current, degraded, '', /journal unreadable: EACCES/],
   ]) {
-    const retained = leanStageSummary(snapshot, read, { lastMatched, journalError: error })
+    const retained = leanStageSummary(snapshot, read, { lastMatched, journalError: error, journalLoading: false })
     assert.equal(retained.matched, false)
     assert.equal(retained.passes, good.passes)
     assert.match(retained.notice, older)
@@ -60,7 +70,7 @@ test('Stages explains unavailable and retained passes until the journal matches'
 
   const detail = readFileSync(new URL('../visualizer/web/src/lib/LeanRunDetail.svelte', import.meta.url), 'utf8')
   assert.match(detail, /<h3[^>]*>Stages<\/h3>[^\n]*\n\s*<div role="status">\{#if stageSummary\.notice\}<p[^>]*>\{stageSummary\.notice\}<\/p>/)
-  assert.match(detail, /\{#each stageSummary\.passes as pass \(pass\.index\)\}/)
+  assert.match(detail, /\{#if !phases\.length && !stageSummary\.passes\.length\}<p class="empty">No stages were recorded\.<\/p>\{\/if\}\s*\{#each stageSummary\.passes as pass \(pass\.index\)\}/)
 })
 
 test('a stage-end line states its envelope, halt, held or threw outcome', () => {

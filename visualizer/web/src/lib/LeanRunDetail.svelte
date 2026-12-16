@@ -17,10 +17,13 @@
   let phases=$derived(Array.isArray(run.phases)?run.phases:[]),prUrl=$derived(leanPullRequestUrl(view.pr)),tokens=$derived(tokenCell(run))
   // The run list refreshes before the journal. Keep matched groups mounted between reads.
   let matchedSummary = $state.raw(null)
+  // A mismatch from a finished read stays visible while the next read is pending.
+  let settledMismatch = $state(false)
   let stageSummary = $derived(leanStageSummary(run, journal, {
     lastMatched: matchedSummary,
     journalError: loadedTaskIdentity === run.adw_id ? journalError : '',
     journalLoading: loadedTaskIdentity !== run.adw_id || journalLoading,
+    settledMismatch: loadedTaskIdentity === run.adw_id && settledMismatch,
   }))
   $effect(() => {
     const source = journalRead, id = run.adw_id, snapshot = run
@@ -28,6 +31,7 @@
     untrack(() => {
       if (source && (matchedSummary?.source !== source || matchedSummary?.snapshot !== snapshot) && stageSummary.matched) {
         matchedSummary = { id, source, snapshot, passes: stageSummary.passes }
+        settledMismatch = false
       }
     })
   })
@@ -40,7 +44,12 @@
     const token=++journalGeneration,identity=run.adw_id;journalLoading=true
     try{const result=await getJournal(run.repo_slug,run.goal,identity);if(token!==journalGeneration || identity!==run.adw_id)return;journalRead={id:identity,result};journalError=result?.error || ''}
     catch(error){if(token===journalGeneration && identity===run.adw_id)journalError=error.message || 'Journal request failed.'}
-    finally{if(token===journalGeneration)journalLoading=false}
+    finally {
+      if (token === journalGeneration) {
+        if (identity === run.adw_id) settledMismatch = !stageSummary.matched
+        journalLoading = false
+      }
+    }
   }
   async function loadSessions(name,{reset=false}={}){
     const token=++sessionGeneration,identity=run.adw_id
@@ -50,7 +59,7 @@
     catch(error){if(token===sessionGeneration && identity===run.adw_id && name===activeRole)sessions={...sessions,error:error.message || 'Session request failed.'}}
     finally{if(token===sessionGeneration)sessionLoading=false}
   }
-  $effect(()=>{const identity=run.adw_id;untrack(()=>{if(identity===loadedTaskIdentity)return;loadedTaskIdentity=identity;role='';journalRead=null;matchedSummary=null;journalError='';void loadJournal();void tick().then(()=>heading?.focus())})})
+  $effect(()=>{const identity=run.adw_id;untrack(()=>{if(identity===loadedTaskIdentity)return;loadedTaskIdentity=identity;role='';journalRead=null;matchedSummary=null;settledMismatch=false;journalError='';void loadJournal();void tick().then(()=>heading?.focus())})})
   $effect(()=>{const selected=activeRole,identity=`${run.adw_id}:${selected}`;if(identity===loadedSeatIdentity)return;loadedSeatIdentity=identity;untrack(()=>{void loadSessions(selected,{reset:true})})})
   onMount(()=>journalPulse.subscribe(()=>{void loadJournal();void loadSessions(activeRole)}))
   onDestroy(()=>{journalGeneration++;sessionGeneration++})
@@ -90,9 +99,9 @@
   {#if view.pr && !prUrl}<p class="delivery-note">Pull request #{view.pr.number || 'not recorded'} was recorded, but no usable link is available.</p>{/if}
   <section class="card" aria-labelledby="lean-seats-heading"><header class="section-header"><div><p class="eyebrow"><Bot size={15} aria-hidden="true" />Recorded activity</p><h2 id="lean-seats-heading">Execution</h2><p>Inspect lane stages, then select a seat and recording for messages and tool calls.</p></div><button disabled={sessionLoading || !activeRole} onclick={()=>loadSessions(activeRole)}><RefreshCw size={15} aria-hidden="true" />Refresh sessions</button></header>
     <div class="stage-summary" aria-labelledby="stage-summary-heading">
-      <div class="stage-summary-header"><h3 id="stage-summary-heading">Stages</h3><span class="count">{phases.length} recorded</span></div>
+      <div class="stage-summary-header"><h3 id="stage-summary-heading">Stages</h3><span class="count">{run.journal_error ? 'not measured' : `${phases.length} recorded`}</span></div>
       <div role="status">{#if stageSummary.notice}<p class="read-status stage-notice">{stageSummary.notice}</p>{/if}</div>
-      {#if !phases.length}<p class="empty">No stages were recorded.</p>{/if}
+      {#if !phases.length && !stageSummary.passes.length}<p class="empty">No stages were recorded.</p>{/if}
       {#each stageSummary.passes as pass (pass.index)}
         <section class="stage-pass" aria-labelledby={`stage-pass-${pass.index}`}>
           <h4 id={`stage-pass-${pass.index}`}>{pass.label}</h4>

@@ -70,6 +70,8 @@ export function mergeReviewFindings(state, role, { findings, closed = [] }, { se
 
 export const orderedFindings = (findings, include = () => true) => [...findings.values()].filter(include).sort((a, b) => a.order - b.order)
 
+const outwardReason = ({ reason, detail }) => detail ? `${reason}: ${detail}` : reason
+
 // The report has parallel lists for doc closure IDs and non-doc checks.
 export function outwardPoints(report, closedDocs) {
   let doc = 0, nonDoc = 0
@@ -79,19 +81,22 @@ export function outwardPoints(report, closedDocs) {
     const rerun = check?.repro?.rerun
     const resolved = id === null ? rerun?.state === 'green' : Boolean(closedDocs?.has(id))
     const state = !check ? (resolved ? 'resolved' : null) : check.verdict === 'refuted' ? 'refuted (not run)'
-      : check.verdict === 'unverified' ? `unverified: ${check.reason}`
+      : check.verdict === 'unverified' ? `unverified: ${outwardReason(check)}`
         : `reproduced, ${check.repro.writer === null ? 'no writer named' : resolved ? 'resolved'
-          : rerun?.state === null ? `rerun not measured: ${rerun.reason}` : 'not fixed'}`
+          : rerun?.state === null ? `rerun not measured: ${outwardReason(rerun)}` : 'not fixed'}`
     return { item, id, check, resolved, state }
   })
 }
 
-export function outwardReportNote({ reason, dropped } = {}) {
+export function outwardReportNote({ reason, dropped, checksUnreadable } = {}) {
   if (reason) return `Not measured: ${reason}.`
+  const notes = []
   if (dropped) {
     const { count, reasons } = dropped
-    return `${count} ${count === 1 ? 'item' : 'items'} dropped: ${[...new Set(reasons)].join('; ')}.`
+    notes.push(`${count} ${count === 1 ? 'item' : 'items'} dropped: ${[...new Set(reasons)].join('; ')}.`)
   }
+  if (checksUnreadable) notes.push('Outward checks were unreadable; non-doc items are unchecked.')
+  return notes.join(' ') || undefined
 }
 
 export function lastReviewedPoints(rows, before = rows.length) {

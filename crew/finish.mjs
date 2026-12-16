@@ -268,6 +268,20 @@ function outwardReviewRecord(row, refusalReason) {
   return { id, report }
 }
 
+function replayOutwardChecks(report, id, row) {
+  if (!report?.items || report.checksUnreadable || row.event !== 'stage-end' || !['outward-check', 'outward-rerun'].includes(row.stage)
+    || !Object.hasOwn(row.outcome ?? {}, 'checks')) return report
+  const updated = foldOutwardChecks(report, id, row.outcome, row.stage === 'outward-rerun')
+  if (updated) return updated
+  const { checks: _, ...retained } = report
+  return { ...retained, checksUnreadable: true }
+}
+
+function markMissingOutwardChecks(report) {
+  return !report?.checks && !report?.checksUnreadable && report?.items?.some(({ kind }) => kind !== 'docs')
+    ? { ...report, checksUnreadable: true } : report
+}
+
 function finishOpenHistory(rows, refusalReason, reviewStart = finishReviewStart(rows, rows.length), drops) {
   const logical = new Map(), prior = new Map(), pending = new Set(), closedDocs = new Set(), reproReviews = new Map()
   const findingState = { open: new Map(), closedDocs, order: 0 }
@@ -285,8 +299,10 @@ function finishOpenHistory(rows, refusalReason, reviewStart = finishReviewStart(
       marked = true
     }
     if (completed) {
+      // The initial batch runs after checking non-doc items, even if no repro was admitted.
+      if (batchPending) outward.report = markMissingOutwardChecks(outward.report)
       // Keep the IDs the builder received, including any suffixes added to avoid collisions.
-      reproIds = batchPending ? row.outcome.reproIds : undefined
+      reproIds = batchPending && outward.report.checks ? row.outcome.reproIds : undefined
       reproReviews.clear()
       batchPending = false
       pending.clear()
@@ -298,18 +314,20 @@ function finishOpenHistory(rows, refusalReason, reviewStart = finishReviewStart(
         turns = Math.max(turns, row.openFixes.turns)
         boundEnded ||= row.openFixes.boundEnded
       }
-      // An uncapped commit proves there was no initial batch left to send.
-      if (!boundEnded) batchPending = false
+      // An uncapped commit follows the initial checks, even if no batch was sent.
+      if (!boundEnded) {
+        if (outward) outward.report = markMissingOutwardChecks(outward.report)
+        batchPending = false
+      }
     }
     if (row.event === 'envelope' && row.outwardReview === true) {
       outward = outwardReviewRecord(row, refusalReason)
       batchPending = true
       reproIds = undefined
       closedDocs.clear()
-    } else if (outward && row.event === 'stage-end' && ['outward-check', 'outward-rerun'].includes(row.stage) && Object.hasOwn(row.outcome ?? {}, 'checks')) {
-      const report = foldOutwardChecks(outward.report, outward.id, row.outcome, row.stage === 'outward-rerun')
-      if (!report) throw new FinishRefusal(refusalReason, 'the journal has invalid outward-check results')
-      outward.report = report
+    } else if (outward) {
+      outward.report = replayOutwardChecks(outward.report, outward.id, row)
+      if (outward.report.checksUnreadable) reproIds = undefined
     }
     const verdict = journalReview(row, logical)
     if (reproIds !== undefined) {
@@ -320,7 +338,7 @@ function finishOpenHistory(rows, refusalReason, reviewStart = finishReviewStart(
       }
       if (stageStart(row, 'review')) reproReviews.set('reviewer', false)
       if (stageStart(row, 'second-review')) reproReviews.set('tech-lead', false)
-      if (verdict?.review || row.event === 'review-reused') reproReviews.set(verdict?.role ?? row.role, true)
+      if (verdict?.review || row.event === 'review-reused') reproReviews.set(verdict?.role ?? row.role, row.verdict === 'pass')
     }
     if (verdict) {
       const { role, findings, review } = verdict
@@ -1283,6 +1301,7 @@ function publishedBodySeed(rows, last, publication, recordedTier, { readingArchi
       if (validOid(candidate)) head = candidate
     }
     const logical = new Map()
+    let outwardCheckStarted = false
     for (let i = start; i <= through; i++) {
       const row = history[i]
       if (row.event === 'commit' && validOpenFindings(row.openFixes)) openFixes = row.openFixes
@@ -1306,18 +1325,17 @@ function publishedBodySeed(rows, last, publication, recordedTier, { readingArchi
         const { id, report } = outwardReviewRecord(row, 'finish-rebase-evidence')
         outward = report
         outwardId = id
+        outwardCheckStarted = false
         closedDocs.clear()
-      } else if (row.event === 'stage-end' && ['outward-check', 'outward-rerun'].includes(row.stage) && Object.hasOwn(row.outcome ?? {}, 'checks')) {
-        const report = foldOutwardChecks(outward, outwardId, row.outcome, row.stage === 'outward-rerun')
-        if (!report) throw new FinishRefusal('finish-rebase-evidence', 'the journal has invalid outward-check results')
-        outward = report
-      }
+      } else if (stageStart(row, 'outward-check')) outwardCheckStarted = true
+      else outward = replayOutwardChecks(outward, outwardId, row)
       if (i === readyAt && techImports.size) {
         // Legacy bodies omitted these carry seeds, but could list a re-reported finding.
         const entries = [...open].filter(([, { finding }]) => !carrySeeds.has(finding))
         for (const key of legacyClosureKeys(entries, techImports, row.body)) open.delete(key)
       }
     }
+    if (outwardCheckStarted) outward = markMissingOutwardChecks(outward)
     if (readingArchive) continue
     const readyNotes = history[readyAt]?.builderNotes
     if (typeof readyNotes?.text === 'string' && readyNotes.text.trim()) notes.push(readyNotes)
@@ -1355,7 +1373,7 @@ export function publishedOpenPoints(rows, recordedTier) {
     head, findings,
     ...(openFixes ? { openFixes } : {}),
     outward: outwardPoints(report, new Set(bodySeed?.closedDocs)).filter(({ resolved }) => !resolved),
-    outwardReport: report && { reason: report.reason, dropped: report.dropped },
+    outwardReport: report && { reason: report.reason, dropped: report.dropped, ...(report.checksUnreadable ? { checksUnreadable: true } : {}) },
   }
 }
 

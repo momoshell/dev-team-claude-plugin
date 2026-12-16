@@ -387,12 +387,12 @@ function renderLaneBody({ spec, tier, open, openFixes, outward, outwardEntries, 
   const outwardNote = outwardReportNote(outward)
   const outwardLines = tier === 'mechanical' ? [] : ['', '## Outward review', ...(!outward
     ? ['Not measured: no outward review was recorded.'] : outward.items === null
-    ? [outwardNote]
+    ? []
     : outwardEntries.length === 0 ? ['No items.'] : outwardEntries.map(({ item, check, state }) => {
       const cited = check?.verdict === 'refuted' ? `${oneLine(check.citation)}: ` : ''
       return `- ${oneLine(item.id)} (${item.kind}${state ? `, ${state}` : ''}): ${cited}${oneLine(item.location)} <> ${oneLine(item.other)}: ${oneLine(item.summary)} Fix: ${oneLine(item.fix)}`
     }))]
-  if (tier !== 'mechanical' && outward?.dropped) outwardLines.push(outwardNote)
+  if (tier !== 'mechanical' && outwardNote) outwardLines.push(outwardNote)
   const quality = [...reviewQuality.values()].map(({ role, item }) =>
     `- ${role} (${item.class}): ${oneLine(item.location)}: ${oneLine(item.summary)} Better: ${oneLine(item.better)}${item.class === 'reuse' ? ` Existing: ${oneLine(item.existing)}` : ''}`)
   const fastGaps = (spec.fastChecks ?? []).flatMap((command) => {
@@ -1808,12 +1808,12 @@ export async function runLoop(spec, deps = {}) {
           if (!await guarded()) break
           if (rerun) {
             const check = outward.checks[at]
-            const result = why ? { state: null, reason: why } : await scratch.rerun(check.repro)
+            const result = why ? { state: null, ...why } : await scratch.rerun(check.repro)
             if (!await guarded()) break
             checks.push({ ...check, repro: { ...check.repro, rerun: result } })
             continue
           }
-          if (why) { checks.push({ verdict: 'unverified', reason: why }); continue }
+          if (why) { checks.push({ verdict: 'unverified', ...why }); continue }
           const id = `${spec.id}.reviewer.${++turn}`, returnPath = join(spec.taskDir, `reviewer-${turn}.json`), role = 'reviewer'
           const latest = await runSeatAttempt({ role, id, tier, seat: seats.reviewer, returnPath, outwardCheck: { item, cwd: scratch.cwd, runner: scratch.runner() } }, {
             role, id, returnPath, tier, outwardCheck: true, afterTurn: guarded, d, emit,
@@ -2111,16 +2111,14 @@ export async function runLoop(spec, deps = {}) {
           const freeReview = !republish && (rebaseOnly || ciReview || openFixReview)
           const fullRepublishReview = republish && conflictTurns > 0
           const runReviews = async () => {
-            const fixContext = reproContext
             openFix = null
-            reproContext = []
-            const runReview = () => stage('review', () => reviewTurn('reviewer', reviewFeedback('reviewer', priorFindings, fixContext), { free: freeReview, counted: !openFixReview, recheckReview, singleTurn: Boolean(republish) || !freeReview && reservePending, ...(!freeReview && reservePending && reserveBase ? { reserveReview: { baseTree: reserveBase } } : !fullRepublishReview && !rebaseOnly && reviewedTree ? { deltaReview: { baseTree: reviewedTree } } : {}) }, rebaseOnly || republish ? currentBase : buildBase))
+            const runReview = () => stage('review', () => reviewTurn('reviewer', reviewFeedback('reviewer', priorFindings, reproContext), { free: freeReview, counted: !openFixReview, recheckReview, singleTurn: Boolean(republish) || !freeReview && reservePending, ...(!freeReview && reservePending && reserveBase ? { reserveReview: { baseTree: reserveBase } } : !fullRepublishReview && !rebaseOnly && reviewedTree ? { deltaReview: { baseTree: reviewedTree } } : {}) }, rebaseOnly || republish ? currentBase : buildBase))
             const ready = tier === 'judge' ? { reviewer: Promise.withResolvers(), 'tech-lead': Promise.withResolvers() } : null
             const round = reviewRound = { ready, halt: null }
             try {
               const results = await Promise.allSettled([
                 runReview().finally(() => ready?.reviewer.resolve()),
-                ...(ready ? [stage('second-review', () => reviewTurn('tech-lead', reviewFeedback('tech-lead', secondFindings, fixContext), { free: freeReview, counted: !openFixReview, recheckReview, singleTurn: Boolean(republish) })).finally(() => ready['tech-lead'].resolve())] : []),
+                ...(ready ? [stage('second-review', () => reviewTurn('tech-lead', reviewFeedback('tech-lead', secondFindings, reproContext), { free: freeReview, counted: !openFixReview, recheckReview, singleTurn: Boolean(republish) })).finally(() => ready['tech-lead'].resolve())] : []),
               ])
               return { reviews: results.map(({ value }) => value), halt: round.halt, failed: results.find(({ status }) => status === 'rejected') }
             } finally { reviewRound = null }
@@ -2150,6 +2148,7 @@ export async function runLoop(spec, deps = {}) {
           if (reviewHalt) return stop(reviewHalt.reason, reviewHalt.observation, reviewHalt.stage)
           failed ??= reviewCheck?.failed
           if (failed) throw failed.reason
+          if (reviewCheck && reviews.every((result) => result?.reused || result?.envelope?.details.verdict === 'pass')) reproContext = []
           const { result: suite, stopAfterRerun } = suiteCheck ?? {}
           if (stopAfterRerun) return stopAfterRerun()
           if (suiteCheck) {
@@ -2200,16 +2199,14 @@ export async function runLoop(spec, deps = {}) {
 
         // ADR-051 Amendment 2: repair and moved-head reviews run even at the cap.
         const openFixReview = openFix === 'review'
-        const fixContext = reproContext
         openFix = null
-        reproContext = []
         const freeReview = uncountedReview || openFixReview
         // The second seat has the same bound, but only the reviewer spends a finish round.
         const roles = seats['tech-lead'] ? ['reviewer', 'tech-lead'] : ['reviewer']
         const round = reviewRound = { halt: null, reviewerAtBound: !freeReview && rounds.reviewer >= seats.reviewer.rounds }
         const results = await Promise.allSettled(roles.map((role) => {
           const second = role === 'tech-lead'
-          return stage(second ? 'second-review' : 'review', () => reviewTurn(role, reviewFeedback(role, second ? secondFindings : priorFindings, fixContext), {
+          return stage(second ? 'second-review' : 'review', () => reviewTurn(role, reviewFeedback(role, second ? secondFindings : priorFindings, reproContext), {
             singleTurn: true, free: freeReview, counted: !second && !openFixReview,
             ...(!second && openFixReview && reviewedTree ? { deltaReview: { baseTree: reviewedTree } } : {}),
           }))
@@ -2244,6 +2241,7 @@ export async function runLoop(spec, deps = {}) {
           feedback = withGuidance(nextFeedback)
           continue buildRound
         }
+        reproContext = []
         break
       }
 
@@ -2294,7 +2292,7 @@ export async function runLoop(spec, deps = {}) {
         initialBatchPending = true
       }
       // An interrupted run can leave a report without a completed check stage.
-      const checkItems = !outward.checks && outwardItems().length > 0
+      const checkItems = !outward.checks && !outward.checksUnreadable && outwardItems().length > 0
       if ((scan || checkItems) && (!checkItems || checksSpent >= MAX_OUTWARD_CHECKS)) {
         const { head, halt } = await requireBuildHead()
         if (halt) return halt

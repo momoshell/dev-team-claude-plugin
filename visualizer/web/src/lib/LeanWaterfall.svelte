@@ -1,6 +1,6 @@
 <script>
   import { layoutTimeline, layoutStageOrder, formatLeanDuration } from './timeline.js'
-  import { leanLabel, leanStageStatus, leanCheckStatus } from './lean.js'
+  import { leanLabel, leanRunJournalNotice, leanStageStatus, leanCheckStatus } from './lean.js'
   let { run } = $props()
   let timeline = $derived(layoutTimeline(run))
   let ordered = $derived(layoutStageOrder(run))
@@ -43,6 +43,8 @@
       {/each}
     </ol>
     <p class="scale-note">Elapsed from the first recorded stage start. Short bars have a minimum display width; labels show measured duration.</p>
+  {:else if run.journal_error}
+    <p>{leanRunJournalNotice(run)}</p>
   {:else}
     <p>No stages recorded yet.</p>
   {/if}

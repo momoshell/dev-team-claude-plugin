@@ -2,7 +2,7 @@
   import { onMount, onDestroy, tick, untrack } from 'svelte'
   import { ArrowLeft, ArrowUpRight, Check, CircleAlert, Clock, Info, Pause, ChevronDown, Bot, ListOrdered, FileText, RefreshCw } from 'lucide-svelte'
   import { getJournal, getSeatSessions } from './api.js'
-  import { leanView, leanOutcome, leanCiPresentation, leanStageStatus, leanStageSummary, leanCheckStatus, leanHttpUrl, leanPullRequestUrl, leanLabel } from './lean.js'
+  import { leanView, leanRunJournalNotice, leanOutcome, leanCiPresentation, leanStageStatus, leanStageSummary, leanCheckStatus, leanHttpUrl, leanPullRequestUrl, leanLabel } from './lean.js'
   import { journalPulse } from './live.js'
   import { tokenCell } from './fleet.js'
   import { assuranceMeta } from './workflow-semantics.js'
@@ -42,11 +42,11 @@
   let OutcomeIcon=$derived(icons[outcome.icon])
   async function loadJournal(){
     const token=++journalGeneration,identity=run.adw_id;journalLoading=true
-    try{const result=await getJournal(run.repo_slug,run.goal,identity);if(token!==journalGeneration || identity!==run.adw_id)return;journalRead={id:identity,result};journalError=result?.error || ''}
+    try{const result=await getJournal(run.repo_slug,run.goal,identity,{signal:AbortSignal.timeout(15000)});if(token!==journalGeneration || identity!==run.adw_id)return;journalRead={id:identity,result};journalError=result?.error || ''}
     catch(error){if(token===journalGeneration && identity===run.adw_id)journalError=error.message || 'Journal request failed.'}
     finally {
       if (token === journalGeneration) {
-        if (identity === run.adw_id) settledMismatch = !stageSummary.matched
+        if (identity === run.adw_id) settledMismatch = !stageSummary.matched && !run.journal_error
         journalLoading = false
       }
     }
@@ -101,7 +101,7 @@
     <div class="stage-summary" aria-labelledby="stage-summary-heading">
       <div class="stage-summary-header"><h3 id="stage-summary-heading">Stages</h3><span class="count">{run.journal_error ? 'not measured' : `${phases.length} recorded`}</span></div>
       <div role="status">{#if stageSummary.notice}<p class="read-status stage-notice">{stageSummary.notice}</p>{/if}</div>
-      {#if !phases.length && !stageSummary.passes.length}<p class="empty">No stages were recorded.</p>{/if}
+      {#if !phases.length && !stageSummary.passes.length && !run.journal_error}<p class="empty">No stages were recorded.</p>{/if}
       {#each stageSummary.passes as pass (pass.index)}
         <section class="stage-pass" aria-labelledby={`stage-pass-${pass.index}`}>
           <h4 id={`stage-pass-${pass.index}`}>{pass.label}</h4>
@@ -132,8 +132,8 @@
       {/each}
       <details class="stage-details"><summary><ListOrdered size={15} aria-hidden="true" /><span>Stage timing and checks</span><ChevronDown size={15} class="chevron" aria-hidden="true" /></summary><div class="stage-evidence">
   <LeanWaterfall {run} />
-  <section class="card sequence" aria-labelledby="lean-sequence-heading"><header class="section-header"><div><p class="eyebrow"><ListOrdered size={15} aria-hidden="true" />Execution sequence</p><h2 id="lean-sequence-heading">What happened</h2><p>Stages in recorded order. Complete boundaries are measured in the waterfall above.</p></div><span class="count">{phases.length} recorded {phases.length===1?'stage':'stages'}</span></header>
-    {#if phases.length}<ol class="stages">{#each phases as phase,index (phase.id ?? index)}{@const state=leanStageStatus(phase.status)}<li><span class="step-number">{String(index+1).padStart(2,'0')}</span><div class="stage-copy"><div class="stage-heading"><h3>{leanLabel(phase.name)}</h3><span class={`status-badge ${state.tone}`}>{state.label}</span></div>{#if phase.reason}<p class="stage-reason">{phase.reason}</p>{/if}{@render requiredChecks(phase.ci_checks)}{#if phase.checks?.length}<ul class="checks">{#each phase.checks as check}{@const result=leanCheckStatus(check)}<li><span>{leanLabel(check.action ?? check.check)}</span><span class={`check-result ${result.tone}`}>{result.label}</span>{#if check.result?.reason}<p>{check.result.reason}</p>{/if}{#if check.result?.rows?.length}<ul>{#each check.result.rows as row}<li>{row.title || 'Title not recorded'} · {row.file || 'File not recorded'} · {row.proven ? 'proven' : row.reason || 'reason not recorded'}</li>{/each}</ul>{/if}{#if check.result}<details class="check-evidence"><summary>Inspect check evidence<ChevronDown size={14} class="chevron" aria-hidden="true" /></summary><pre>{JSON.stringify(check.result,null,2)}</pre></details>{/if}</li>{/each}</ul>{/if}</div></li>{/each}</ol>{:else}<p class="empty">No stages were recorded. Refresh the journal or inspect agent sessions below.</p>{/if}
+  <section class="card sequence" aria-labelledby="lean-sequence-heading"><header class="section-header"><div><p class="eyebrow"><ListOrdered size={15} aria-hidden="true" />Execution sequence</p><h2 id="lean-sequence-heading">What happened</h2><p>Stages in recorded order. Complete boundaries are measured in the waterfall above.</p></div><span class="count">{run.journal_error?'not measured':`${phases.length} recorded ${phases.length===1?'stage':'stages'}`}</span></header>
+    {#if phases.length}<ol class="stages">{#each phases as phase,index (phase.id ?? index)}{@const state=leanStageStatus(phase.status)}<li><span class="step-number">{String(index+1).padStart(2,'0')}</span><div class="stage-copy"><div class="stage-heading"><h3>{leanLabel(phase.name)}</h3><span class={`status-badge ${state.tone}`}>{state.label}</span></div>{#if phase.reason}<p class="stage-reason">{phase.reason}</p>{/if}{@render requiredChecks(phase.ci_checks)}{#if phase.checks?.length}<ul class="checks">{#each phase.checks as check}{@const result=leanCheckStatus(check)}<li><span>{leanLabel(check.action ?? check.check)}</span><span class={`check-result ${result.tone}`}>{result.label}</span>{#if check.result?.reason}<p>{check.result.reason}</p>{/if}{#if check.result?.rows?.length}<ul>{#each check.result.rows as row}<li>{row.title || 'Title not recorded'} · {row.file || 'File not recorded'} · {row.proven ? 'proven' : row.reason || 'reason not recorded'}</li>{/each}</ul>{/if}{#if check.result}<details class="check-evidence"><summary>Inspect check evidence<ChevronDown size={14} class="chevron" aria-hidden="true" /></summary><pre>{JSON.stringify(check.result,null,2)}</pre></details>{/if}</li>{/each}</ul>{/if}</div></li>{/each}</ol>{:else if run.journal_error}<p class="read-status">{leanRunJournalNotice(run)}</p>{:else}<p class="empty">No stages were recorded. Refresh the journal or inspect agent sessions below.</p>{/if}
   </section>
       </div></details>
     </div>

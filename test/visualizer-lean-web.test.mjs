@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { leanView, leanStageStatus, leanStageSummary } from '../visualizer/web/src/lib/lean.js'
+import { leanView, leanStageStatus, leanStageSummary, leanRunJournalNotice } from '../visualizer/web/src/lib/lean.js'
 import { sessionsFeedState } from '../visualizer/web/src/lib/activity.js'
 import { leanStatus } from '../visualizer/web/src/lib/fleet.js'
 
@@ -38,6 +38,14 @@ test('Stages explains unavailable and retained passes until the journal matches'
   assert.equal(failed.passes, good.passes)
   assert.match(failed.notice, older)
   assert.match(failed.notice, /task journal unreadable: EACCES/)
+  // The run-level cause names the task list read and the recovery; the journal read's own failure keeps its wording.
+  assert.match(failed.notice, /The task list could not read the journal: task journal unreadable: EACCES\. Use Refresh now\./)
+  assert.doesNotMatch(failed.notice, /Could not read the journal/)
+  const bothFailed = leanStageSummary(failedRun, null, { lastMatched, journalError: 'request failed (503)', journalLoading: false })
+  assert.match(bothFailed.notice, /Could not read the journal: request failed \(503\)/)
+  assert.doesNotMatch(bothFailed.notice, /task list/)
+  assert.match(leanRunJournalNotice(failedRun), /task list could not read the journal: task journal unreadable: EACCES/)
+  assert.equal(leanRunJournalNotice(run), '')
   for (const [snapshot, read, error, reason] of [
     [current, journal, '', /run and journal snapshots differ/],
     [run, journal, 'request failed (503)', /request failed \(503\)/],
@@ -70,7 +78,15 @@ test('Stages explains unavailable and retained passes until the journal matches'
 
   const detail = readFileSync(new URL('../visualizer/web/src/lib/LeanRunDetail.svelte', import.meta.url), 'utf8')
   assert.match(detail, /<h3[^>]*>Stages<\/h3>[^\n]*\n\s*<div role="status">\{#if stageSummary\.notice\}<p[^>]*>\{stageSummary\.notice\}<\/p>/)
-  assert.match(detail, /\{#if !phases\.length && !stageSummary\.passes\.length\}<p class="empty">No stages were recorded\.<\/p>\{\/if\}\s*\{#each stageSummary\.passes as pass \(pass\.index\)\}/)
+  assert.match(detail, /\{#if !phases\.length && !stageSummary\.passes\.length && !run\.journal_error\}<p class="empty">No stages were recorded\.<\/p>\{\/if\}\s*\{#each stageSummary\.passes as pass \(pass\.index\)\}/)
+  assert.match(detail, /getJournal\(run\.repo_slug,run\.goal,identity,\{signal:AbortSignal\.timeout\(15000\)\}\)/)
+  assert.match(detail, /settledMismatch = !stageSummary\.matched && !run\.journal_error/)
+  assert.match(detail, /\{:else if run\.journal_error\}<p class="read-status">\{leanRunJournalNotice\(run\)\}<\/p>\{:else\}<p class="empty">No stages were recorded\. Refresh the journal/)
+  assert.match(detail, /run\.journal_error\?'not measured':`\$\{phases\.length\} recorded \$\{phases\.length===1\?'stage':'stages'\}`/)
+  const waterfall = readFileSync(new URL('../visualizer/web/src/lib/LeanWaterfall.svelte', import.meta.url), 'utf8')
+  assert.match(waterfall, /\{:else if run\.journal_error\}\s*<p>\{leanRunJournalNotice\(run\)\}<\/p>\s*\{:else\}\s*<p>No stages recorded yet\.<\/p>/)
+  const taskList = readFileSync(new URL('../visualizer/web/src/lib/TaskList.svelte', import.meta.url), 'utf8')
+  assert.match(taskList, /<td class="execution">\{#if run\.journal_error\}<strong>Not measured<\/strong><small[^>]*>Journal unreadable: \{run\.journal_error\}<\/small>\{:else\}/)
 })
 
 test('a stage-end line states its envelope, halt, held or threw outcome', () => {

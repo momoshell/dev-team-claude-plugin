@@ -100,10 +100,15 @@ export function leanStageStatus(value) {
 }
 const bookkeeping = new Set(['build-paths', 'review-paths', 'suite-stage', 'checked-tree', 'check-base', 'paths', 'base-paths', 'base-commit', 'uncommit', 'publish-paths'])
 
+// The sessions read could not open the lane journal, so the run carries no phases. That is unknown, not empty.
+export const leanRunJournalNotice = (run) => run?.journal_error ? `The task list could not read the journal: ${run.journal_error}. Use Refresh now.` : ''
+
 export function leanStageSummary(run, journal, { lastMatched, journalError, journalLoading, settledMismatch } = {}) {
   const phases = Array.isArray(run.phases) ? run.phases : []
   const { rows, stage_evidence: evidence } = journal ?? {}
-  const readError = journalError || journal?.error || run.journal_error || (journal?.degraded ? 'incomplete journal response' : '')
+  // The journal read's own failure wins: its Refresh journal button can clear it. run.journal_error comes from the task list read.
+  const fetchError = journalError || journal?.error || (journal?.degraded ? 'incomplete journal response' : '')
+  const readError = fetchError || run.journal_error
   // Do not splice decisions or detail from a failed read or a different snapshot into the phase order.
   const matched = !readError && Array.isArray(rows) && rows.length === run.journal_rows && journal.skipped_malformed === run.journal_skipped_malformed
     && Array.isArray(evidence) && evidence.length === phases.length && evidence.every(({ id, index, status, started_at, ended_at }, i) => {
@@ -116,7 +121,8 @@ export function leanStageSummary(run, journal, { lastMatched, journalError, jour
     const cache = lastMatched?.id === run.adw_id ? lastMatched : null
     const retained = cache?.passes.length ? cache.passes : null
     if (readError || !journalLoading || settledMismatch || !cache) {
-      const reason = readError ? `Could not read the journal: ${readError}`
+      const reason = fetchError ? `Could not read the journal: ${fetchError}`
+        : run.journal_error ? leanRunJournalNotice(run)
         : !journal && journalLoading && !settledMismatch ? 'Waiting for the journal.'
         : !Array.isArray(evidence) ? 'The journal has no stage evidence.'
         : 'The run and journal snapshots differ.'

@@ -70,6 +70,7 @@ test('signalCommandResult classifies kill forms and leaves other commands alone'
     ['if [[ $x =~ ^(ab){2}$ ]]; then echo ok; fi', true], ['echo "$d" {} x{}', true],
     ['k{i$(:),}ll 96587', false], ['k{i,$(echo l)}ll 96587', false], ['k{i,$((1))}ll 96587', false],
     ['k{$(echo i,),}ll 96587', false], ['k{i,`echo l`}ll 96587', false], ['k{i,${x}}ll 96587', false],
+    ['k{},i}ll 96587', false], ['{},kill} 96587', false], ['k{i}{,}ll 96587', false], ['{a..c} 96587', false],
     ["k{i,''}ll 96587", false], ['k{i..i}ll 96587', false], ['k{"i",}ll 96587', false],
     ['echo "$d" &>/dev/null; k{i,}ll 96587', false, 'k{i,}ll 96587'], ['echo "$d" &>/dev/null k?ll 96587', false, '>/dev/null k?ll 96587'],
     ["sh -c ': &>/dev/null kill 96587'", false, '>/dev/null kill 96587'], ['[[ -n <(kill 96587) ]]', false, '[[ -n <'],

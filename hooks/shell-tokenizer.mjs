@@ -16,25 +16,18 @@ function readOnlyEnd(text, index, quote) {
   return index
 }
 
-// Bash brace-expands `{` only with an unquoted top-level comma or `..` before its
-// unquoted `}` in the same word; `{2}` and `{}` stay literal. Erring towards true is safe.
+// Treat a brace as literal only in the simplest shape: a `{word}` of letters, digits or
+// `_`, with no other brace, quote, backslash, backtick, `(` or non-final `$` in the rest of the word.
+// Everything else counts as a possible expansion (bash expands `k{},i}ll` to `kill`).
 function braceExpands(text, index) {
-  let depth = 1, expands = false
-  for (let j = index + 1; j < text.length; j++) {
+  const literal = /^\{\w+\}/.exec(text.slice(index, index + 256))
+  if (!literal) return true
+  for (let j = index + literal[0].length; j < text.length; j++) {
     const c = text[j]
-    if (c === '\\') { j++; continue }
-    if (c === "'" || c === '"') {
-      let end = j + 1
-      while (end < text.length && text[end] !== c) end += c === '"' && text[end] === '\\' ? 2 : 1
-      if (end >= text.length) return true
-      j = end; continue
-    }
-    // Substitutions run inside a brace word and may supply its comma; treat them as expanding.
-    if (c === '$' || c === '`' || c === '(' || ((c === '<' || c === '>') && text[j + 1] === '(')) return true
-    if (' \t\n;|&<>()'.includes(c)) return false
-    if (c === '{') depth++
-    else if (c === '}' && --depth === 0) return expands
-    else if (depth === 1 && (c === ',' || (c === '.' && text[j + 1] === '.'))) expands = true
+    if (' \t\n;|&<>)'.includes(c)) return false
+    // A `$` that ends the word is literal (a regex anchor in `[[ $x =~ ^(ab){2}$ ]]`).
+    if (c === '$' && (j + 1 === text.length || ' \t\n;|&<>)'.includes(text[j + 1]))) continue
+    if ('{}\'"\\$`('.includes(c)) return true
   }
   return false
 }

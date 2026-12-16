@@ -627,8 +627,11 @@ export async function runLoop(spec, deps = {}) {
     return ['reviewer', 'tech-lead'].includes(role) && id !== undefined && FINDING_ID.test(id) && extra === undefined
   }))
   const validClosedDocs = (ids, report) => Array.isArray(ids) && new Set(ids).size === ids.length && ids.every((id) => report?.docsIds.includes(id))
+  const admitted = (check) => check?.verdict === 'reproduced' && check.repro.writer !== null
   const validOutwardSeed = (seed) => seed === undefined || (plainObject(seed) && text(seed.id) && validOutwardReport(seed.report)
-    && typeof seed.batchPending === 'boolean' && validClosedDocs(seed.closedDocs, seed.report))
+    && typeof seed.batchPending === 'boolean' && validClosedDocs(seed.closedDocs, seed.report)
+    && (seed.reproIds === undefined || (!seed.batchPending && strings(seed.reproIds) && new Set(seed.reproIds).size === seed.reproIds.length
+      && seed.reproIds.length === seed.report.checks?.filter(admitted).length && seed.reproIds.every((id) => /^outward-repro-[1-9]\d*_*$/.test(id)))))
   // A hand publication needs no builder subject; a planning resume has not chosen one yet.
   if (finishEntry && !(fin && typeof fin === 'object' && (planning || handFinished || text(fin.subject)) && (fin.planPath === null || text(fin.planPath))
     && Array.isArray(fin.findings) && text(fin.stop?.reason)
@@ -773,12 +776,13 @@ export async function runLoop(spec, deps = {}) {
     ...[...priorFindings, ...secondFindings].filter((finding) => finding.severity === 'must-fix'),
     ...conflictReviewFindings(),
   ])
-  const reviewFeedback = (role, findings) => {
+  const reviewFeedback = (role, findings, reproContext) => {
     if (tier === 'mechanical') return findings
     const active = findings.filter((finding) => finding.severity === 'must-fix')
     const blocking = new Set(active.map(({ id }) => id))
     for (const { role: owner, finding } of openFindings.values()) if (owner === role && !blocking.has(finding.id)) active.push(finding)
-    return role === 'reviewer' ? [...active, ...openDocs()] : active
+    if (role === 'reviewer') active.push(...openDocs())
+    return [...active, ...reproContext]
   }
   let builderReport = republish && !handFinished ? { tests: namedTests, notes: null } : null
   let builderNotes = bodySeed?.notes.length > 1 ? { text: bodySeed.notes.map((note) => note.text).join('\n\n'), file: 'task/journal.jsonl' } : bodySeed?.notes[0]
@@ -929,8 +933,28 @@ export async function runLoop(spec, deps = {}) {
       && (!fast || result.status !== 'red' || (result.reason === 'exit-nonzero' && Number.isInteger(result.code) && result.code !== 0 && result.timedOut === false))
     return sound ? result : { status: 'unmeasured', reason: 'runner-threw' }
   }
-  // Runs one check seam; a throw or a result that contradicts its own status is unmeasured, never trusted.
   let outputNumber = 0
+  const retainCheckOutput = async (name, result) => {
+    try {
+      // A runner that threw or returned no streams captured nothing: an empty file would claim two empty streams.
+      const streams = { stdout: typeof result?.stdout === 'string' ? result.stdout : null, stderr: typeof result?.stderr === 'string' ? result.stderr : null }
+      if (streams.stdout === null && streams.stderr === null) throw Object.assign(new Error('the runner returned no output streams'), { code: 'output-uncaptured' })
+      const output = JSON.stringify(streams)
+      for (;;) {
+        const file = `check-${name}-${++outputNumber}.json`
+        try { await d.writeFile(join(spec.taskDir, file), output, { flag: 'wx' }) } catch (error) {
+          if (error?.code === 'EEXIST') continue
+          throw error
+        }
+        return { outputFile: file }
+      }
+    } catch (error) {
+      let outputError
+      try { outputError = describe(error) } catch { outputError = { code: null, message: 'unprintable error' } }
+      return { outputFile: null, outputError }
+    }
+  }
+  // Runs one check seam; a throw or a result that contradicts its own status is unmeasured, never trusted.
   const callCheck = async (name, fn, input, { command = false, cancellable = false, configuredCommand, row = {} } = {}) => {
     const retained = name === 'suite' || name === 'proof'
     const fast = name === FAST_CHECK
@@ -945,27 +969,8 @@ export async function runLoop(spec, deps = {}) {
       const elapsed = Number.isFinite(started) && Number.isFinite(ended) ? ended - started : NaN
       metadata.seconds = Number.isFinite(elapsed) && elapsed >= 0 ? elapsed / 1000 : null
       if (metadata.seconds === null) metadata.secondsReason = 'clock-unmeasured'
-      if (retained && result?.status !== 'green') {
-        try {
-          // A runner that threw or returned no streams captured nothing: an empty file would claim two empty streams.
-          const streams = { stdout: typeof result?.stdout === 'string' ? result.stdout : null, stderr: typeof result?.stderr === 'string' ? result.stderr : null }
-          if (streams.stdout === null && streams.stderr === null) throw Object.assign(new Error('the runner returned no output streams'), { code: 'output-uncaptured' })
-          const output = JSON.stringify(streams)
-          for (;;) {
-            const file = `check-${name}-${++outputNumber}.json`
-            try { await d.writeFile(join(spec.taskDir, file), output, { flag: 'wx' }) } catch (error) {
-              if (error?.code === 'EEXIST') continue
-              throw error
-            }
-            metadata.outputFile = file
-            break
-          }
-        } catch (error) {
-          metadata.outputFile = null
-          try { metadata.outputError = describe(error) } catch { metadata.outputError = { code: null, message: 'unprintable error' } }
-        }
-      }
     }
+    if (retained && result?.status !== 'green') Object.assign(metadata, await retainCheckOutput(name, result))
     const measured = measureCheck(result, { command, fast, cancellable: cancellable && name === 'suite' })
     await emit('check', { check: name, result: journaled(fast ? measured : result), ...metadata, ...row })
     return measured
@@ -1230,7 +1235,7 @@ export async function runLoop(spec, deps = {}) {
         await Promise.all(Object.values(round.ready).map((ready) => ready.promise))
         if (round.halt) return { halt: refusal(round.halt.reason) }
       }
-      const decided = await consultLead(role, held, given, progressed, { requireRoute: given[0]?.id === 'open-findings-incomplete' })
+      const decided = await consultLead(role, held, given.filter((item) => !item.contextOnly), progressed, { requireRoute: given[0]?.id === 'open-findings-incomplete' })
       if (decided.halt) return decided
       if (decided.decision === 'accept') return { envelope }
       const mechanical = !fixedPlan && role === 'builder' && decided.target === 'planner' && tier === 'mechanical'
@@ -1710,7 +1715,7 @@ export async function runLoop(spec, deps = {}) {
     }
     const finishReviews = []
     let firstCheck = !republish
-    let openFix = null, initialBatchPending = outwardSeed?.batchPending ?? false
+    let openFix = null, reproContext = [], initialBatchPending = outwardSeed?.batchPending ?? false
     let repairing = false, recheck = false, rechecks = 0, uncountedReview = false, retryAfterPrediction = false
     let enteringRepublish = Boolean(republish), candidate = null, candidatePaths, reviewMeasured = republish?.reviewed, reviewScope, fastHead
     let committed = republish ? { head: republish.expectedHead } : null
@@ -1738,8 +1743,32 @@ export async function runLoop(spec, deps = {}) {
       return HEX_OID.test(oid) ? { oid, tree } : { halt: await stop('paths-unmeasured', tree) }
     }
     const outwardItems = () => outward?.items?.filter(({ kind }) => kind !== 'docs') ?? []
-    const admitted = (check) => check?.verdict === 'reproduced' && check.repro.writer !== null
-    const outwardScratch = () => scratch ??= outwardCheckTree({ cwd, taskDir: spec.taskDir, timeoutMs: spec.proofTimeoutMs, runCommand: (input) => d.run({ ...input, lane: spec.id }), onWorktreeSetup, ...proofPolicy })
+    const outwardRepros = () => outwardPoints(outward, closedDocs).filter(({ check }) => admitted(check))
+    if (outwardSeed?.reproIds) reproContext = outwardRepros().map(({ item, check }, at) => {
+      const { artifact, file, title, input, writer } = check.repro
+      return { ...item, id: outwardSeed.reproIds[at], outwardId: item.id, contextOnly: true,
+        repro: { artifact: resolve(spec.taskDir, artifact), file, title, input, writer } }
+    })
+    const runScratch = (input) => d.run({ ...input, lane: spec.id })
+    const recordOutwardCheck = async (check, { command, args }, result, details) => emit('check', {
+      check, command, args, result: journaled(result), ...details, ...await retainCheckOutput(check, result),
+    })
+    const runOutward = async (input) => {
+      let result
+      try { result = await runScratch(input); return result } catch (error) {
+        result = { status: 'unmeasured', reason: 'runner-threw', error: describe(error) }
+        throw error
+      } finally {
+        if (result?.status !== 'green') await recordOutwardCheck('outward-command', input, result)
+      }
+    }
+    const outwardScratch = () => scratch ??= outwardCheckTree({
+      cwd, taskDir: spec.taskDir, timeoutMs: spec.proofTimeoutMs, runCommand: runOutward,
+      runTest: runScratch, disposeCommand: runScratch, onWorktreeSetup, ...proofPolicy,
+      onUnmeasuredTest: (input, result, measurementReason, testReason) => recordOutwardCheck('outward-test', input, result, {
+        measurementReason, ...(testReason ? { testReason } : {}),
+      }),
+    })
     const checkOutward = async (rerun) => {
       let integrity, before
       const guarded = async () => {
@@ -1878,6 +1907,8 @@ export async function runLoop(spec, deps = {}) {
             const given = feedback
             if (openFindingsFix) {
               openFix = 'review'
+              reproContext = given.filter((item) => item.repro).map(({ severity: _, repro: { checkout: _checkout, command: _command, ...repro }, ...item }) =>
+                ({ ...item, repro, contextOnly: true }))
               feedback = withGuidance([])
             }
             const result = await seatTurn('builder', given, {
@@ -1887,7 +1918,8 @@ export async function runLoop(spec, deps = {}) {
             if (!openFindingsFix || result.halt) return result
             initialBatchPending = false
             pendingOpenFindings.clear()
-            return result.skippedOpenFindings ? result : { ...result, openFindingsFix: true }
+            return { ...result, ...(!result.skippedOpenFindings ? { openFindingsFix: true } : {}),
+              ...(reproContext.length ? { reproIds: reproContext.map(({ id }) => id) } : {}) }
           }, openFindingsFix ? { openFindingsTurn: ++openFixes.turns } : undefined)
           ciRepairPending = false
           // A symlink retry must not spend a finish suite repair's uncounted review.
@@ -2064,15 +2096,17 @@ export async function runLoop(spec, deps = {}) {
           const openFixReview = openFix === 'review'
           const freeReview = !republish && (rebaseOnly || ciReview || openFixReview)
           const fullRepublishReview = republish && conflictTurns > 0
-          const runReview = () => stage('review', () => reviewTurn('reviewer', reviewFeedback('reviewer', priorFindings), { free: freeReview, counted: !openFixReview, recheckReview, singleTurn: Boolean(republish) || !freeReview && reservePending, ...(!freeReview && reservePending && reserveBase ? { reserveReview: { baseTree: reserveBase } } : !fullRepublishReview && !rebaseOnly && reviewedTree ? { deltaReview: { baseTree: reviewedTree } } : {}) }, rebaseOnly || republish ? currentBase : buildBase))
           const runReviews = async () => {
+            const fixContext = reproContext
             openFix = null
+            reproContext = []
+            const runReview = () => stage('review', () => reviewTurn('reviewer', reviewFeedback('reviewer', priorFindings, fixContext), { free: freeReview, counted: !openFixReview, recheckReview, singleTurn: Boolean(republish) || !freeReview && reservePending, ...(!freeReview && reservePending && reserveBase ? { reserveReview: { baseTree: reserveBase } } : !fullRepublishReview && !rebaseOnly && reviewedTree ? { deltaReview: { baseTree: reviewedTree } } : {}) }, rebaseOnly || republish ? currentBase : buildBase))
             const ready = tier === 'judge' ? { reviewer: Promise.withResolvers(), 'tech-lead': Promise.withResolvers() } : null
             const round = reviewRound = { ready, halt: null }
             try {
               const results = await Promise.allSettled([
                 runReview().finally(() => ready?.reviewer.resolve()),
-                ...(ready ? [stage('second-review', () => reviewTurn('tech-lead', reviewFeedback('tech-lead', secondFindings), { free: freeReview, counted: !openFixReview, recheckReview, singleTurn: Boolean(republish) })).finally(() => ready['tech-lead'].resolve())] : []),
+                ...(ready ? [stage('second-review', () => reviewTurn('tech-lead', reviewFeedback('tech-lead', secondFindings, fixContext), { free: freeReview, counted: !openFixReview, recheckReview, singleTurn: Boolean(republish) })).finally(() => ready['tech-lead'].resolve())] : []),
               ])
               return { reviews: results.map(({ value }) => value), halt: round.halt, failed: results.find(({ status }) => status === 'rejected') }
             } finally { reviewRound = null }
@@ -2152,14 +2186,16 @@ export async function runLoop(spec, deps = {}) {
 
         // ADR-051 Amendment 2: repair and moved-head reviews run even at the cap.
         const openFixReview = openFix === 'review'
+        const fixContext = reproContext
         openFix = null
+        reproContext = []
         const freeReview = uncountedReview || openFixReview
         // The second seat has the same bound, but only the reviewer spends a finish round.
         const roles = seats['tech-lead'] ? ['reviewer', 'tech-lead'] : ['reviewer']
         const round = reviewRound = { halt: null, reviewerAtBound: !freeReview && rounds.reviewer >= seats.reviewer.rounds }
         const results = await Promise.allSettled(roles.map((role) => {
           const second = role === 'tech-lead'
-          return stage(second ? 'second-review' : 'review', () => reviewTurn(role, reviewFeedback(role, second ? secondFindings : priorFindings), {
+          return stage(second ? 'second-review' : 'review', () => reviewTurn(role, reviewFeedback(role, second ? secondFindings : priorFindings, fixContext), {
             singleTurn: true, free: freeReview, counted: !second && !openFixReview,
             ...(!second && openFixReview && reviewedTree ? { deltaReview: { baseTree: reviewedTree } } : {}),
           }))
@@ -2261,8 +2297,7 @@ export async function runLoop(spec, deps = {}) {
         if (initialBatchPending) {
           batch.push(...openDocs())
           const taken = new Set(batch.map(({ id }) => id))
-          for (const { item, check } of outwardPoints(outward, closedDocs)) {
-            if (!admitted(check)) continue
+          for (const { item, check } of outwardRepros()) {
             let id = `outward-repro-${check.turnId.split('.').at(-1)}`
             while (taken.has(id)) id += '_'
             taken.add(id)

@@ -683,13 +683,16 @@ or paths outside the lane.
 
 The initial builder batch contains all open `should-fix` findings, outward
 `docs` and confirmed repros with a named production writer. Give the builder
-each admitted repro's artifact path and run command. Each fix gets ordinary
-verification, including named proof, review of changes and the suite in `lane`
-mode. Neither the builder turn nor its fix review spends an ordinary round. Use
-ordinary provider retry and envelope repair. A measured unchanged worktree and a
-gapless `insufficient` return leave the previous build in force. If a gapless
-`insufficient` changed the worktree and qualifies for a builder continuation,
-resend the batch in that request. Route other blockers without resending it.
+each admitted repro's artifact path and run command. The reviewer and any
+tech-lead get those repros as `contextOnly: true` feedback for the fix, without
+the checkout or command; they do not carry or close them as findings. Each fix
+gets ordinary verification, including named proof, review of changes and the
+suite in `lane` mode. Neither the builder turn nor its fix review spends an
+ordinary round. Use ordinary provider retry and envelope repair. A measured
+unchanged worktree and a gapless `insufficient` return leave the previous build
+in force. If a gapless `insufficient` changed the worktree and qualifies for a
+builder continuation, resend the batch in that request. Route other blockers
+without resending it.
 The owning reviewer closes review findings and docs with evidence.
 
 As amended in #2833, after deciding whether to send the initial batch, a

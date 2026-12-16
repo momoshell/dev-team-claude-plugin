@@ -53,19 +53,22 @@ Read first, decide second, remove last.
   Read-only.
 - The lane journal is `~/.crew/dt-<lane>/<lane>/task/journal.jsonl`: one JSON row per
   event. The last rows say why the lane stopped. Never edit it by hand.
-- For a red or unmeasured suite or proof, find its `check` row (`check: 'suite'`
-  or `check: 'proof'`). Resolve `outputFile` against the directory containing
+- For a red or unmeasured suite or proof, find the `suite` or `proof` check row.
+  For an outward failure to measure, look for `outward-command` (failed Git or
+  setup command) or `outward-test` (unmeasured repro run). Those rows include the
+  actual `command` and `args`. Resolve `outputFile` against the directory containing
   `journal.jsonl`, then JSON-decode the file's `stdout` and `stderr` strings.
   They include captured lines before the journal's 4096-character tails; capture
-  remains bounded by the runner's 64 MiB output limit per subprocess. Green checks
-  write no output artifact, including a green proof with an expected red base run.
+  remains bounded by the runner's 64 MiB output limit per subprocess. Green suites
+  and proofs write no output artifact, even when the proof's base run was red.
   A stream the runner did not return is `null` in the file. `outputFile: null`
   with `outputError: {code, message}` means no file exists, not that the streams
   were empty: code `output-uncaptured` means the runner returned no streams (it
   threw, for one), any other code means the write failed. The lane continues with
   the same check result.
-  The row's `seconds` measures the runner, not the output write. Null seconds with
-  `secondsReason: 'clock-unmeasured'` means unknown timing, not a zero-length run.
+  For suite and proof, `seconds` measures the runner, not the output write.
+  Null seconds with `secondsReason: 'clock-unmeasured'` means unknown timing,
+  not a zero-length run. Outward rows do not record `seconds`.
   After closeout, use the archived journal and resolve the filename beside it in
   the archived task directory; closeout keeps the output files with the journal.
 
@@ -198,7 +201,8 @@ session or check row. `LOOP_REASONS` in `crew/loop.mjs` and `CHECK_REASONS` in
 `crew/checks.mjs` are the reason lists. Not every check reason stops a lane:
 a `cancelled` suite can be part of an ordinary review fix. An outward check
 can record `setup-failed` or `cleanup-unproven` on an item without stopping the
-lane. If an `outward-cleanup` check row records `result.kept`, remove the
+lane. Check the `outward-command` or `outward-test` rows above for saved output.
+If an `outward-cleanup` check row records `result.kept`, remove the
 worktree at that path only after confirming its processes have exited. See
 above for base, CI, timeout and report failures, and below for overlap and
 protected paths.
@@ -442,10 +446,13 @@ are not checked.
   archives the lane. If no checkout of the PR repository is found, it refuses.
   A previously archived lane name moves to `dt-<lane>.archive-<n>`, using the smallest free
   `n` from 2 and keeping the earlier archive. Plain closeout prints open
-  should-fixes, unresolved outward items with any recorded check states, any
-  unmeasured outward review or dropped items, and a count of open considers.
-  If recorded, it also prints the open-findings turn count and whether the cap
-  ended fixing.
+  should-fixes, unresolved outward items with any recorded check states,
+  outward reviews recorded as unmeasured or with dropped items, and a count of
+  open considers. If no outward review was recorded, closeout prints no outward
+  review note. `crew leftovers` reports that case as not measured for
+  crew-published build and judge lanes.
+  If recorded, closeout also prints the open-findings turn count and whether
+  the cap ended fixing.
   For a hand-finished lane it prints only verdicts and findings recorded after
   the build that preceded the last review before publication. It does not show
   reused passes or their findings, and warns that the reported findings may

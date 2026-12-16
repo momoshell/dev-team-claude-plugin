@@ -219,7 +219,7 @@ export function scratchWorktree({ cwd, timeoutMs, runCommand, prefix, leaf, cano
       tree.added = result.status === 'green'
       return result
     },
-    async dispose(hasGit, probe) {
+    async dispose(hasGit, probe, disposeCommand = runCommand) {
       let path = tree.root
       try {
         if (tree.keep) throw new Error('command cleanup unproven')
@@ -230,7 +230,7 @@ export function scratchWorktree({ cwd, timeoutMs, runCommand, prefix, leaf, cano
         }
         // Two forces remove locked worktrees. Never delete under Git if removal failed.
         if (registered) {
-          const removed = await runCommand({ cwd, command: 'git', args: ['worktree', 'remove', '--force', '--force', path], timeoutMs })
+          const removed = await disposeCommand({ cwd, command: 'git', args: ['worktree', 'remove', '--force', '--force', path], timeoutMs })
           if (removed?.status !== 'green') throw new Error(removed?.reason ?? removed?.status)
         }
         path = tree.tmp
@@ -242,7 +242,7 @@ export function scratchWorktree({ cwd, timeoutMs, runCommand, prefix, leaf, cano
   return tree
 }
 
-export function baseWorktree({ cwd, base, timeoutMs, runCommand, onWorktreeSetup, signal, config, canonical, probeAdd = false }) {
+export function baseWorktree({ cwd, base, timeoutMs, runCommand, disposeCommand = runCommand, onWorktreeSetup, signal, config, canonical, probeAdd = false }) {
   // Use a checkout like the build's, so an environment difference (a missing .git, for one) cannot supply the red.
   const tree = scratchWorktree({ cwd, timeoutMs, runCommand, prefix: 'crew-proof-', leaf: 'base', canonical, gitOptions: ['--no-replace-objects'], signal })
   let disposal
@@ -269,11 +269,11 @@ export function baseWorktree({ cwd, base, timeoutMs, runCommand, onWorktreeSetup
   }
   // An interrupted add can leave a registration even before writing the checkout's .git file.
   const probe = (signal || probeAdd) && adding ? async (root) => {
-    const list = await runCommand({ cwd, command: 'git', args: ['worktree', 'list', '--porcelain', '-z'], timeoutMs })
+    const list = await disposeCommand({ cwd, command: 'git', args: ['worktree', 'list', '--porcelain', '-z'], timeoutMs })
     return list?.status === 'green' ? worktreeRegistered(list.stdout, root) : null
   } : undefined
   const dispose = () => disposal ??= ready.then(async () => {
-    const failure = await tree.dispose(existsSync, probe)
+    const failure = await tree.dispose(existsSync, probe, disposeCommand)
     return failure ? { ...unmeasured('cleanup-unproven'), kept: failure.kept } : null
   })
   return { ready, run, setup, dispose, get keep() { return tree.keep }, retire() { tree.keep = true } }

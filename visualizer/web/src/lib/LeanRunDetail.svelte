@@ -2,7 +2,7 @@
   import { onMount, onDestroy, tick, untrack } from 'svelte'
   import { ArrowLeft, ArrowUpRight, Check, CircleAlert, Clock, Info, Pause, ChevronDown, Bot, ListOrdered, FileText, RefreshCw } from 'lucide-svelte'
   import { getJournal, getSeatSessions } from './api.js'
-  import { leanView, leanOutcome, leanCiPresentation, leanStageStatus, leanStageSummary, leanCheckStatus, leanHttpUrl, leanPullRequestUrl, leanLabel } from './lean.js'
+  import { leanStageCountLabel, leanJournalEventLabel, leanView, leanRunJournalNotice, leanOutcome, leanCiPresentation, leanStageStatus, leanStageSummary, leanCheckStatus, leanHttpUrl, leanPullRequestUrl, leanLabel } from './lean.js'
   import { journalPulse } from './live.js'
   import { tokenCell } from './fleet.js'
   import { assuranceMeta } from './workflow-semantics.js'
@@ -11,16 +11,19 @@
   let { run, onback = () => {} } = $props()
   let journalRead=$state.raw(null),journalError=$state(''),journalLoading=$state(false),role=$state(''),sessionLoading=$state(false)
   let journal=$derived(journalRead && journalRead.id === run.adw_id ? journalRead.result : null)
-  let loadedTaskIdentity=$state(null),loadedSeatIdentity=null
+  let loadedTaskIdentity=$state(null),loadedSeatIdentity=null,queuedPulse=false
   let sessions=$state({sessions:[],absent:null,error:''}),heading=$state(),journalGeneration=0,sessionGeneration=0
   let view=$derived(leanView(run,journal)),outcome=$derived(leanOutcome(run)),activeRole=$derived(view.seats.some(seat=>seat.role===role)?role:view.seats.find(seat=>seat.role===run.phases?.find(phase=>phase.role)?.role)?.role || view.seats[0]?.role || '')
   let phases=$derived(Array.isArray(run.phases)?run.phases:[]),prUrl=$derived(leanPullRequestUrl(view.pr)),tokens=$derived(tokenCell(run))
   // The run list refreshes before the journal. Keep matched groups mounted between reads.
   let matchedSummary = $state.raw(null)
+  // A mismatch from a finished read stays visible while the next read is pending.
+  let settledMismatch = $state(false)
   let stageSummary = $derived(leanStageSummary(run, journal, {
     lastMatched: matchedSummary,
     journalError: loadedTaskIdentity === run.adw_id ? journalError : '',
     journalLoading: loadedTaskIdentity !== run.adw_id || journalLoading,
+    settledMismatch: loadedTaskIdentity === run.adw_id && settledMismatch,
   }))
   $effect(() => {
     const source = journalRead, id = run.adw_id, snapshot = run
@@ -28,6 +31,7 @@
     untrack(() => {
       if (source && (matchedSummary?.source !== source || matchedSummary?.snapshot !== snapshot) && stageSummary.matched) {
         matchedSummary = { id, source, snapshot, passes: stageSummary.passes }
+        settledMismatch = false
       }
     })
   })
@@ -38,9 +42,16 @@
   let OutcomeIcon=$derived(icons[outcome.icon])
   async function loadJournal(){
     const token=++journalGeneration,identity=run.adw_id;journalLoading=true
-    try{const result=await getJournal(run.repo_slug,run.goal,identity);if(token!==journalGeneration || identity!==run.adw_id)return;journalRead={id:identity,result};journalError=result?.error || ''}
+    try{const result=await getJournal(run.repo_slug,run.goal,identity,{signal:AbortSignal.timeout(15000)});if(token!==journalGeneration || identity!==run.adw_id)return;journalRead={id:identity,result};journalError=result?.error || ''}
     catch(error){if(token===journalGeneration && identity===run.adw_id)journalError=error.message || 'Journal request failed.'}
-    finally{if(token===journalGeneration)journalLoading=false}
+    finally {
+      if (token === journalGeneration) {
+        if (identity === run.adw_id && !run.journal_error && !queuedPulse) settledMismatch = !stageSummary.matched
+        journalLoading = false
+        // A pulse that arrived during this read runs now, after the read settled or timed out.
+        if (queuedPulse) { queuedPulse = false; void loadJournal() }
+      }
+    }
   }
   async function loadSessions(name,{reset=false}={}){
     const token=++sessionGeneration,identity=run.adw_id
@@ -50,9 +61,10 @@
     catch(error){if(token===sessionGeneration && identity===run.adw_id && name===activeRole)sessions={...sessions,error:error.message || 'Session request failed.'}}
     finally{if(token===sessionGeneration)sessionLoading=false}
   }
-  $effect(()=>{const identity=run.adw_id;untrack(()=>{if(identity===loadedTaskIdentity)return;loadedTaskIdentity=identity;role='';journalRead=null;matchedSummary=null;journalError='';void loadJournal();void tick().then(()=>heading?.focus())})})
+  $effect(()=>{const identity=run.adw_id;untrack(()=>{if(identity===loadedTaskIdentity)return;loadedTaskIdentity=identity;role='';journalRead=null;queuedPulse=false;matchedSummary=null;settledMismatch=false;journalError='';void loadJournal();void tick().then(()=>heading?.focus())})})
   $effect(()=>{const selected=activeRole,identity=`${run.adw_id}:${selected}`;if(identity===loadedSeatIdentity)return;loadedSeatIdentity=identity;untrack(()=>{void loadSessions(selected,{reset:true})})})
-  onMount(()=>journalPulse.subscribe(()=>{void loadJournal();void loadSessions(activeRole)}))
+  // A pulse never supersedes a pending read, so a hung read still reaches its timeout and error; it is queued instead.
+  onMount(()=>journalPulse.subscribe(()=>{if(journalLoading)queuedPulse=true;else void loadJournal();void loadSessions(activeRole)}))
   onDestroy(()=>{journalGeneration++;sessionGeneration++})
   const started=value=>{const date=new Date(value);return value && Number.isFinite(date.getTime())?date.toLocaleString():null}
 </script>
@@ -90,9 +102,9 @@
   {#if view.pr && !prUrl}<p class="delivery-note">Pull request #{view.pr.number || 'not recorded'} was recorded, but no usable link is available.</p>{/if}
   <section class="card" aria-labelledby="lean-seats-heading"><header class="section-header"><div><p class="eyebrow"><Bot size={15} aria-hidden="true" />Recorded activity</p><h2 id="lean-seats-heading">Execution</h2><p>Inspect lane stages, then select a seat and recording for messages and tool calls.</p></div><button disabled={sessionLoading || !activeRole} onclick={()=>loadSessions(activeRole)}><RefreshCw size={15} aria-hidden="true" />Refresh sessions</button></header>
     <div class="stage-summary" aria-labelledby="stage-summary-heading">
-      <div class="stage-summary-header"><h3 id="stage-summary-heading">Stages</h3><span class="count">{phases.length} recorded</span></div>
+      <div class="stage-summary-header"><h3 id="stage-summary-heading">Stages</h3><span class="count">{leanStageCountLabel(run)}</span></div>
       <div role="status">{#if stageSummary.notice}<p class="read-status stage-notice">{stageSummary.notice}</p>{/if}</div>
-      {#if !phases.length}<p class="empty">No stages were recorded.</p>{/if}
+      {#if !phases.length && !stageSummary.passes.length && !run.journal_error}<p class="empty">No stages were recorded.</p>{/if}
       {#each stageSummary.passes as pass (pass.index)}
         <section class="stage-pass" aria-labelledby={`stage-pass-${pass.index}`}>
           <h4 id={`stage-pass-${pass.index}`}>{pass.label}</h4>
@@ -123,8 +135,8 @@
       {/each}
       <details class="stage-details"><summary><ListOrdered size={15} aria-hidden="true" /><span>Stage timing and checks</span><ChevronDown size={15} class="chevron" aria-hidden="true" /></summary><div class="stage-evidence">
   <LeanWaterfall {run} />
-  <section class="card sequence" aria-labelledby="lean-sequence-heading"><header class="section-header"><div><p class="eyebrow"><ListOrdered size={15} aria-hidden="true" />Execution sequence</p><h2 id="lean-sequence-heading">What happened</h2><p>Stages in recorded order. Complete boundaries are measured in the waterfall above.</p></div><span class="count">{phases.length} recorded {phases.length===1?'stage':'stages'}</span></header>
-    {#if phases.length}<ol class="stages">{#each phases as phase,index (phase.id ?? index)}{@const state=leanStageStatus(phase.status)}<li><span class="step-number">{String(index+1).padStart(2,'0')}</span><div class="stage-copy"><div class="stage-heading"><h3>{leanLabel(phase.name)}</h3><span class={`status-badge ${state.tone}`}>{state.label}</span></div>{#if phase.reason}<p class="stage-reason">{phase.reason}</p>{/if}{@render requiredChecks(phase.ci_checks)}{#if phase.checks?.length}<ul class="checks">{#each phase.checks as check}{@const result=leanCheckStatus(check)}<li><span>{leanLabel(check.action ?? check.check)}</span><span class={`check-result ${result.tone}`}>{result.label}</span>{#if check.result?.reason}<p>{check.result.reason}</p>{/if}{#if check.result?.rows?.length}<ul>{#each check.result.rows as row}<li>{row.title || 'Title not recorded'} · {row.file || 'File not recorded'} · {row.proven ? 'proven' : row.reason || 'reason not recorded'}</li>{/each}</ul>{/if}{#if check.result}<details class="check-evidence"><summary>Inspect check evidence<ChevronDown size={14} class="chevron" aria-hidden="true" /></summary><pre>{JSON.stringify(check.result,null,2)}</pre></details>{/if}</li>{/each}</ul>{/if}</div></li>{/each}</ol>{:else}<p class="empty">No stages were recorded. Refresh the journal or inspect agent sessions below.</p>{/if}
+  <section class="card sequence" aria-labelledby="lean-sequence-heading"><header class="section-header"><div><p class="eyebrow"><ListOrdered size={15} aria-hidden="true" />Execution sequence</p><h2 id="lean-sequence-heading">What happened</h2><p>Stages in recorded order. Complete boundaries are measured in the waterfall above.</p></div><span class="count">{leanStageCountLabel(run,{long:true})}</span></header>
+    {#if phases.length}<ol class="stages">{#each phases as phase,index (phase.id ?? index)}{@const state=leanStageStatus(phase.status)}<li><span class="step-number">{String(index+1).padStart(2,'0')}</span><div class="stage-copy"><div class="stage-heading"><h3>{leanLabel(phase.name)}</h3><span class={`status-badge ${state.tone}`}>{state.label}</span></div>{#if phase.reason}<p class="stage-reason">{phase.reason}</p>{/if}{@render requiredChecks(phase.ci_checks)}{#if phase.checks?.length}<ul class="checks">{#each phase.checks as check}{@const result=leanCheckStatus(check)}<li><span>{leanLabel(check.action ?? check.check)}</span><span class={`check-result ${result.tone}`}>{result.label}</span>{#if check.result?.reason}<p>{check.result.reason}</p>{/if}{#if check.result?.rows?.length}<ul>{#each check.result.rows as row}<li>{row.title || 'Title not recorded'} · {row.file || 'File not recorded'} · {row.proven ? 'proven' : row.reason || 'reason not recorded'}</li>{/each}</ul>{/if}{#if check.result}<details class="check-evidence"><summary>Inspect check evidence<ChevronDown size={14} class="chevron" aria-hidden="true" /></summary><pre>{JSON.stringify(check.result,null,2)}</pre></details>{/if}</li>{/each}</ul>{/if}</div></li>{/each}</ol>{:else if run.journal_error}<p class="read-status">{leanRunJournalNotice(run)}</p>{:else}<p class="empty">No stages were recorded. Refresh the journal or inspect agent sessions below.</p>{/if}
   </section>
       </div></details>
     </div>
@@ -140,7 +152,7 @@
   <section class="card evidence" aria-labelledby="lean-journal-heading"><header class="section-header"><div><p class="eyebrow">Source evidence</p><h2 id="lean-journal-heading">Task journal</h2><p>Recorded events explain the sequence above. Event order does not measure elapsed time.</p></div><button disabled={journalLoading} onclick={loadJournal}><RefreshCw size={15} aria-hidden="true" />Refresh journal</button></header>
     {#if journalError}<div class="read-error" role="alert"><strong>Could not refresh the journal.</strong><p>{journalError} Use Refresh journal to try again.</p></div>{/if}{#if journalLoading}<p class="read-status" role="status">Reading journal…</p>{/if}
     {#if skipped}<p class="data-warning">{skipped} malformed {skipped===1?'row was':'rows were'} omitted. The journal evidence is incomplete.</p>{/if}
-    <details class="journal-disclosure"><summary><FileText size={16} aria-hidden="true" /><span>Recorded journal</span><span class="count">{view.lines.length} events</span><ChevronDown size={16} class="chevron" aria-hidden="true" /></summary>{#if view.lines.length}<ol class="journal-lines">{#each view.lines as line (line.index)}<li><span class="event-number">{line.index+1}</span><div><strong>{leanLabel(line.event)}</strong>{#if line.stage!=='—'}<span class="event-stage">{leanLabel(line.stage)}</span>{/if}{#if line.detail}<p>{line.detail}</p>{/if}</div></li>{/each}</ol>{:else}<p class="empty">{journalLoading?'Reading journal…':'No readable events. Use Refresh journal to check the source again.'}</p>{/if}</details>
+    <details class="journal-disclosure"><summary><FileText size={16} aria-hidden="true" /><span>Recorded journal</span><span class="count">{leanJournalEventLabel({lines:view.lines.length,loading:journalLoading,error:journalError || journal?.error})}</span><ChevronDown size={16} class="chevron" aria-hidden="true" /></summary>{#if view.lines.length}<ol class="journal-lines">{#each view.lines as line (line.index)}<li><span class="event-number">{line.index+1}</span><div><strong>{leanLabel(line.event)}</strong>{#if line.stage!=='—'}<span class="event-stage">{leanLabel(line.stage)}</span>{/if}{#if line.detail}<p>{line.detail}</p>{/if}</div></li>{/each}</ol>{:else}<p class="empty">{journalLoading?'Reading journal…':'No readable events. Use Refresh journal to check the source again.'}</p>{/if}</details>
   </section>
   <details class="coverage"><summary><Info size={16} aria-hidden="true" /><span>Measurement limits</span><ChevronDown size={16} class="chevron" aria-hidden="true" /></summary><p>A task can remain open in this journal after its agents have stopped. Recorded boundaries measure complete stage intervals, but missing boundaries remain unmeasured. These records do not establish liveness, cost, or a merged pull request. The seat total sums seat-turn rows only. Subagent and advisor usage are separate lines and are not added to the seat total. It is unmeasured whether a seat's own figure already includes its subagents' spend.</p><dl><div><dt>Seat total</dt><dd>{tokens.dashed ? tokens.text : `${tokens.text} tokens`}{#if tokens.turns} · {tokens.turns}{/if}</dd></div>{#if tokens.subagents}<div><dt>Subagents</dt><dd>{tokens.subagents}</dd></div>{/if}{#if tokens.advisor}<div><dt>Advisor</dt><dd>{tokens.advisor}</dd></div>{/if}</dl>{#if view.pending.length}<dl>{#each view.pending as item (item.field)}<div><dt>{leanLabel(item.field)}</dt><dd>{item.reason}</dd></div>{/each}</dl>{/if}</details>
 </main>

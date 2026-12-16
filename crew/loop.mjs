@@ -732,7 +732,6 @@ export async function runLoop(spec, deps = {}) {
   const lastProved = new Set()
   let priorFindings = isFinish ? fin.findings : []
   const importedTechFindings = new Set(priorFindings.filter((f) => finishFindingRole(f, fin?.findingsRole) === 'tech-lead'))
-  let importedTechBlockers = [...importedTechFindings].filter((f) => f.severity === 'must-fix')
   // Finish specs retain the IDs issued by the original split review.
   const reviewerShouldFixes = isFinish ? fin.reviewerShouldFixes ?? [] : []
   const splitAssignments = new Map([...priorFindings.filter((f) => !importedTechFindings.has(f)), ...reviewerShouldFixes].map(({ id }) => [id, splitFindingAssignment(id)]))
@@ -765,7 +764,7 @@ export async function runLoop(spec, deps = {}) {
   const acceptReview = (role, details, trackNovelty) => {
     trackOpenFindings(pendingOpenFindings, openFindings, role, role === 'reviewer' ? priorFindings : secondFindings, details, trackNovelty)
     if (role === 'reviewer') priorFindings = details.findings
-    else { secondFindings = details.findings; importedTechBlockers = [] }
+    else secondFindings = details.findings
     mergeReviewFindings(findingState, role, details, { outward })
     mergeQuality(reviewQuality, role, details.quality ?? [])
   }
@@ -777,10 +776,11 @@ export async function runLoop(spec, deps = {}) {
     ...[...priorFindings, ...secondFindings].filter((finding) => finding.severity === 'must-fix'),
     ...conflictReviewFindings(),
   ])
+  // Context only: IDs the finish tech-lead's seat already uses, so it numbers new findings past them.
+  const usedIds = () => [...new Set([...importedTechFindings].map(({ id }) => id).concat(openReviewFindings('tech-lead').map(({ id }) => id)))]
   const reviewFeedback = (role, findings, reproContext) => {
     if (tier === 'mechanical') return findings
-    // A finish tech-lead is not given its imported blockers by the first review; show them until it has reviewed.
-    const active = [...(role === 'tech-lead' ? importedTechBlockers : []), ...findings].filter((finding) => finding.severity === 'must-fix')
+    const active = findings.filter((finding) => finding.severity === 'must-fix')
     const blocking = new Set(active.map(({ id }) => id))
     for (const { role: owner, finding } of openFindings.values()) if (owner === role && !blocking.has(finding.id)) active.push(finding)
     if (role === 'reviewer') active.push(...openDocs())
@@ -1121,6 +1121,7 @@ export async function runLoop(spec, deps = {}) {
         const request = {
           partialReturnEligible: role === 'builder' && !hold && !singleTurn && (isFinish || tier !== 'mechanical'),
           ...(outwardReview ? { outwardReview } : {}),
+          ...(isFinish && role === 'tech-lead' && usedIds().length ? { usedIds: usedIds() } : {}),
           role, tier, seat: seats[role], id, returnPath, brief: spec.brief, planPath, feedback: role === 'builder' ? [...groupSplitFeedback(feedback.filter((item) => item.severity !== 'consider'), (item) => (item.role === 'reviewer' || priorFindings.includes(item) && !importedTechFindings.has(item)) && splitAssignments.get(item.id)), ...rulings] : feedback, ...(role === 'builder' ? { testsRequired } : {}), ...(['builder', 'reviewer', 'tech-lead'].includes(role) ? { filesInScope: filesInScope === null ? null : [...filesInScope] } : {}), ...(['reviewer', 'tech-lead'].includes(role) ? { changedPaths, builderReport, ...(republish ? { reviewBase: currentBase } : {}) } : {}), ...(reserveReview ? { reserveReview } : {}), ...(deltaReview ? { deltaReview } : {}), ...(recheckReview ? { recheckReview } : {}), ...(reviewAssignment ? { reviewAssignment } : {}),
         }
         const earlierFindings = !outwardReview && ['reviewer', 'tech-lead'].includes(role) ? feedback.filter((item) => item.severity) : []

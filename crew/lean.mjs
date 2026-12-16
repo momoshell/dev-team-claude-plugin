@@ -206,6 +206,7 @@ function promptFor({ request, spec, source, charters, body, section }) {
     ...review.assignment,
     '## Feedback',
     JSON.stringify(feedback ?? []),
+    ...(request.usedIds?.length ? ['', `IDs in use: ${request.usedIds.join(', ')}. Use a new ID for a new finding.`] : []),
     '',
     '## Return',
     'This ACP turn has no submit_envelope tool. When the work is done, write your envelope as JSON',

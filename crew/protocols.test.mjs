@@ -707,7 +707,7 @@ test('P2 tech-lead details take the reviewer shape and its rules', () => {
   // An open ID reported again is an update: a raised severity is accepted, and a changed should-fix replaces the open one.
   const carried = finding({ id: 'T1', severity: 'should-fix' })
   const raised = finding({ id: 'T1', severity: 'must-fix', trigger: 'bad input' })
-  const state = { open: new Map(), order: 0 }
+  const state = { open: new Map(), consider: new Map(), order: 0 }
   mergeReviewFindings(state, role, { findings: [carried] }, { seed: true })
   const value = review([raised], 'changes-needed', role)
   assert.deepEqual(validateEnvelope(role, value).defects, [])
@@ -715,6 +715,14 @@ test('P2 tech-lead details take the reviewer shape and its rules', () => {
   mergeReviewFindings(state, role, { findings: [carried] }, { seed: true })
   mergeReviewFindings(state, role, { findings: [updated] })
   assert.deepEqual(state.open.get('tech-lead:T1')?.finding, updated)
+  // The same return closing an ID and reporting a new finding under it keeps the new finding.
+  const reused = { ...carried, summary: 'Reused ID' }
+  mergeReviewFindings(state, role, { findings: [reused], closed: [{ id: 'T1', evidence: 'fixed' }] })
+  assert.deepEqual(state.open.get('tech-lead:T1')?.finding, reused)
+  // An update across severity buckets removes the open should-fix.
+  const note = { ...carried, severity: 'consider' }
+  mergeReviewFindings(state, role, { findings: [note] })
+  assert.equal(state.open.has('tech-lead:T1'), false)
 })
 
 test('P2 reviewer details require requirements, failure modes and coverage, except on an archived return', () => {

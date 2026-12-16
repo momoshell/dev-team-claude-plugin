@@ -1925,8 +1925,8 @@ test('a finish consult distinguishes imported tech-lead findings from reviewer f
       if (blocking) assert.deepEqual(builderTurns(f)[0].feedback.filter(({ severity }) => severity), [techMust, shouldFix])
       if (blockingCarry) {
         assert.deepEqual(builderTurns(f)[0].feedback.filter(({ severity }) => severity), [newTechMust])
-        // The finish tech-lead is shown its imported blocker with its carried should-fix.
-        assert.deepEqual(f.requests.find((r) => r.role === 'tech-lead').feedback, [newTechMust, shouldFix])
+        assert.deepEqual(f.requests.find((r) => r.role === 'tech-lead').feedback, [shouldFix])
+        assert.deepEqual(f.requests.find((r) => r.role === 'tech-lead').usedIds, [newTechMust.id, shouldFix.id])
       }
       if (stale) {
         assert.deepEqual(f.requests.find((r) => r.role === 'tech-lead').feedback, [shouldFix, passFix])
@@ -4514,4 +4514,23 @@ test('a proof whose every unproven test is base-build-unmeasured and green on th
       assert.equal(f.rows.findLast((r) => r.event === 'verdict').observation.command, 'catalogue --check')
     }
   }
+})
+
+test('a reviewer re-reporting a shown open should-fix ID with a raised severity is accepted without repair (#2853)', async () => {
+  const should = { ...finding, id: 'S1', severity: 'should-fix', summary: 'Open fix' }
+  const raised = { ...should, severity: 'must-fix', summary: 'Raised fix' }
+  let turns = 0
+  const f = fakes({ review: 2, bounds: { builder: 6, reviewer: 6 }, edit: (v, request) => {
+    if (v.role !== 'reviewer' || request.repair) return v
+    turns += 1
+    if (turns === 1) v.details.findings = [finding, should]
+    if (turns === 2) { v.details.findings = [raised]; v.details.closed = [{ id: finding.id, evidence: 'fixed' }] }
+    return v
+  } })
+  assert.equal((await f.go()).status, 'done')
+  const reviews = f.requests.filter((r) => r.role === 'reviewer')
+  assert.ok(reviews.every((r) => !r.repair), 'no envelope repair turn')
+  assert.ok(reviews[1].feedback.some((item) => item.id === 'S1' && item.severity === 'should-fix'), 'the open should-fix is shown')
+  assert.ok(reviews[2].feedback.some((item) => item.id === 'S1' && item.severity === 'must-fix' && item.summary === 'Raised fix'), 'the report is updated')
+  assert.ok(!reviews[2].feedback.some((item) => item.id === 'S1' && item.severity === 'should-fix'), 'the old should-fix is gone')
 })

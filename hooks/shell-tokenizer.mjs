@@ -16,6 +16,27 @@ function readOnlyEnd(text, index, quote) {
   return index
 }
 
+// Bash brace-expands `{` only with an unquoted top-level comma or `..` before its
+// unquoted `}` in the same word; `{2}` and `{}` stay literal. Erring towards true is safe.
+function braceExpands(text, index) {
+  let depth = 1, expands = false
+  for (let j = index + 1; j < text.length; j++) {
+    const c = text[j]
+    if (c === '\\') { j++; continue }
+    if (c === "'" || c === '"') {
+      let end = j + 1
+      while (end < text.length && text[end] !== c) end += c === '"' && text[end] === '\\' ? 2 : 1
+      if (end >= text.length) return true
+      j = end; continue
+    }
+    if (' \t\n;|&<>()'.includes(c)) return false
+    if (c === '{') depth++
+    else if (c === '}' && --depth === 0) return expands
+    else if (depth === 1 && (c === ',' || (c === '.' && text[j + 1] === '.'))) expands = true
+  }
+  return false
+}
+
 function readBraceHeredoc(text, index) {
   let end = index + 2
   const tabs = text[end] === '-'
@@ -59,11 +80,16 @@ export function scanShell(text, mode, { segment, fail, nested, braceOnly = false
   const operatorRedirect = /\d*>>?|\d*</y
   let words = [], globs = [], token = '', started = false, quote = null
   let start = 0, literal = true, glob = false, piped = false, redirect = false, commentStart
+  let pendingAmp = false, ampRedirect = false
   const heredocs = []
   const add = (value) => { token += value; started = true }
   const finish = () => {
     if (started) {
-      if (!redirect) { words.push(token); if (signal) globs.push(glob) }
+      if (!redirect) {
+        // After `&>`, dash runs the next word as a command but never brace-expands it,
+        // and bash reads it as an argument, so a brace there cannot build a command word.
+        words.push(token); if (signal) globs.push(ampRedirect && !words[1] && glob === 'brace' ? false : glob)
+      }
       redirect = false
     }
     token = ''; started = false; glob = false
@@ -74,6 +100,7 @@ export function scanShell(text, mode, { segment, fail, nested, braceOnly = false
     redirect = false
     const result = segment(words, { start, end, literal, globs, piped })
     words = []; globs = []; literal = true; piped = pipe
+    ampRedirect = pendingAmp; pendingAmp = false
     return result
   }
   const readOnlyError = (i, reason) => fail(start, readOnlyEnd(text, i, quote), reason)
@@ -116,6 +143,7 @@ export function scanShell(text, mode, { segment, fail, nested, braceOnly = false
     }
     if (quote) { add(c); continue }
     if (braceOnly && c === '&' && next === '>') { finish(); continue }
+    if (signal && !quote && c === '&' && next === '>') pendingAmp = true
 
     // Braces in a word are not group delimiters (for example, crew/{*.mjs,loop.mjs}).
     const group = signal && (c === '(' || c === ')' || (!started && (c === '{' || c === '}') && /[\s;|&<>()]/.test(next ?? ' ')))
@@ -174,7 +202,7 @@ export function scanShell(text, mode, { segment, fail, nested, braceOnly = false
         i = end - 1; continue
       }
       if ('*?['.includes(c)) glob = 'wildcard'
-      else if (c === '{' && text[i - 1] !== '$') glob ||= 'brace'
+      else if (c === '{' && text[i - 1] !== '$' && braceExpands(text, i)) glob ||= 'brace'
     }
     if (operator) {
       if (c === '<' || c === '>') finish()

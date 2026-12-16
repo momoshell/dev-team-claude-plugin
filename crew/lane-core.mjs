@@ -70,10 +70,12 @@ export function outwardPoints(report, closedDocs) {
   return (report?.items ?? []).map((item) => {
     const id = item.kind === 'docs' ? report.docsIds[doc++] : null
     const check = id === null ? report.checks?.[nonDoc++] : null
-    const resolved = id === null ? check?.repro?.rerun?.state === 'green' : Boolean(closedDocs?.has(id))
+    const rerun = check?.repro?.rerun
+    const resolved = id === null ? rerun?.state === 'green' : Boolean(closedDocs?.has(id))
     const state = !check ? (resolved ? 'resolved' : null) : check.verdict === 'refuted' ? 'refuted (not run)'
       : check.verdict === 'unverified' ? `unverified: ${check.reason}`
-        : `reproduced, ${check.repro.writer === null ? 'no writer named' : resolved ? 'resolved' : 'not fixed'}`
+        : `reproduced, ${check.repro.writer === null ? 'no writer named' : resolved ? 'resolved'
+          : rerun?.state === null ? `rerun not measured: ${rerun.reason}` : 'not fixed'}`
     return { item, id, check, resolved, state }
   })
 }

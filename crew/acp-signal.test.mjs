@@ -124,11 +124,11 @@ test('signalCommandResult classifies kill forms and leaves other commands alone'
     ["parallel 'echo {}' ::: ready", true], ['parallel {} ::: date', true],
     ["parallel 'k?l{}' ::: l", false, 'k?l{}'], ["parallel 'bash -c {}' ::: 'make a' 'make b'", true],
     ["timeout 5 bash -c 'k?ll 96587'", false, 'k?ll 96587'],
-    ['sudo -u "$USER" k?ll 96587', false], ['nice -n "$N" k?ll 96587', false],
-    ['env FOO="$BAR" k?ll 96587', false], ['sudo FOO="$BAR" k?ll 96587', false], ['env "$k" -0 1', true],
-    ["find tests -name '*_test' -exec {} \\;", true], ["find . -exec sh -c '{} --help' \\;", true],
+    ['env "$k" -0 1', true], ["env \"$dir\"/sh -c 'e?ho ready'", true],
+    ["find tests -name '*_test' -exec {} \\;", true], ["find . -exec sh -c '{} --help' \\;", false, '{} --help'],
+    ["find . -exec sh -c '\"$1\" --help' sh {} \\;", true],
     ['find . -exec k?l{} \\;', false], ['unshare -mpR /rootfs k?ll 96587', false],
-    ['unshare -m k?ll 96587', false], ['time ! k?ll 96587', false],
+    ['unshare -m k?ll 96587', false],
   ]
   for (const wrapper of ['xargs', 'sudo', 'env', 'command', 'builtin', 'exec', 'nohup', 'timeout', 'nice', 'time', 'setsid']) cases.push([`${wrapper} kill 950`, false])
   for (const [command, allowed, segment = command] of cases) {

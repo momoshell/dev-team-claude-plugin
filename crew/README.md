@@ -844,8 +844,9 @@ The gate also checks commands in these runner forms:
   `doas`, `stdbuf`, `ionice`, `caffeinate`, `unshare` and `nsenter` pass
   argument vectors. `chroot` and `taskset` have a root or CPU mask/list before
   the command. `find` checks `-exec`, `-execdir`, `-ok` and `-okdir` actions,
-  not the search patterns. find fills a literal `{}` itself, so
-  `-exec {} \;` is allowed; other brace or wildcard syntax in an action is checked.
+  not the search patterns. find passes each name in a `{}` word as one
+  argument, so `-exec {} \;` is allowed. A `{}` inside `sh -c` text is
+  refused; pass the name as an argument, as in `sh -c '"$1" --help' sh {}`.
 - `su` and `runuser` handle explicit shell command strings; `runuser -u`
   passes an argument vector. `flock` accepts either form with a lock operand,
   and `script` checks `-c` shell text before or after the log file, or a
@@ -854,9 +855,7 @@ The gate also checks commands in these runner forms:
   templates with `:::` or `::::` are checked as shell text.
 
 These checks stop at unrecognized options or expansions that make the command
-position unclear; literal signal checks still apply. A quoted expansion in an
-option or assignment value, as in `sudo -u "$USER"` or `env FOO="$BAR"`, stays
-one word, so the check continues past it. `env -S` splits a new
+position unclear; literal signal checks still apply. `env -S` splits a new
 argument vector and `xargs` replacement options can build one from input, so
 neither is checked for brace or wildcard commands. `sudo` and `doas` shell
 modes and implicit `su` and `runuser` shell arguments depend on the selected

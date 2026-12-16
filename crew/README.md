@@ -191,7 +191,7 @@ Only the first check round of each start run or finish pass refreshes the base b
 
 Once per review round, after configured fast checks and any required green proof, the loop fetches the base and predicts conflict on the checked tree without changing the checkout. On ref-lock errors it retries the prediction fetch up to twice, after one and two seconds. Unlike a terminal failure of the pre-check refresh, a terminal failure of the prediction fetch does not stop the round. The `conflict-prediction` row names the base commit (`null` if unknown) and the result. It includes paths on conflict, or the failing step and reason if unmeasured. Clean and unmeasured predictions leave the round alone. A conflict uses the measured base and the shared conflict-turn policy. The loop repeats configured fast checks, repeats proof if tests were named, and takes a full review with the same budget. This includes finish and lock-file reviews even when no tests were named, but not proof-only rechecks, mechanical rounds without review, or post-push CI repairs.
 
-After ordinary reviews pass and local checks clear, build and judge lanes run one fresh, read-only, unsplit [outward review](agents/charters/outward.md) on the reviewer seat. Its done return contains only `details.items`, not a verdict. It checks sibling entry points, readers and copies, failures and unknowns, check order, and documentation. `## Outward review` lists valid items, says the list was empty, or names why the turn was not measured. A mixed report keeps the valid items and records how many were dropped and why, both in the PR body and in the journal. A nonempty list with no valid item is refused. The report cannot block publication on its own.
+After ordinary reviews pass and local checks clear, build and judge lanes run one fresh, read-only, unsplit [outward review](agents/charters/outward.md) on the reviewer seat. Its done return contains only `details.items`, not a verdict. It checks sibling entry points, readers and copies, failures and unknowns, check order, and documentation. `## Outward review` lists valid items, says the list was empty, or names why the turn was not measured. Resolved items keep both locations and show only the first sentence, without `Fix:`. All other items keep the full summary and fix. A mixed report keeps the valid items and records how many were dropped and why, both in the PR body and in the journal. A nonempty list with no valid item is refused. The report cannot block publication on its own.
 
 The loop checks up to five non-doc items per lane, in report order. Each check uses a fresh reviewer session with the item alone and spends no round. The checker can refute an item with a citation, try to reproduce it with one new test, or leave it unverified. Code confirms a reproduction by measuring the named failure with the project's proof runner or Node fallback. The journal records the verdict and run results. The task directory retains the repro bytes with their hash, not a committed test. A failed check or an item beyond the cap is unverified.
 
@@ -204,6 +204,14 @@ After deciding whether to send the initial batch, a review can trigger another b
 A turn counts when it starts. An accepted builder return or a measured no-op completes the batch. If the turn stops first, finish can resend the work still pending, including docs and repros for an interrupted initial batch. Publishing rechecks do not start another turn in the live run, but if the lane stops, finish can act on new should-fixes from those reviews within the same cap.
 
 Reviewer findings and docs still need reviewer closure evidence. Code reruns admitted repros from the saved bytes after the last fix clears checks and resolves only measured passes. Other repros stay open in `## Outward review`; `## Open points` shows unresolved review findings, docs and the latest `consider` findings. There is no second outward review or check stage. This also applies before `finish-ready` and after a planning resume, without refilling the checker or fix allowance. Mechanical lanes skip it. Publishing rechecks, CI repairs and `crew finish --rebase` retain the report without running new checks. If finish or rebase cannot replay the recorded checks, it keeps the report, notes that the checks were unreadable, and leaves non-doc items unchecked without checking or rerunning them.
+
+`## Open points` groups points with the same location after trimming and
+folding line breaks, in first-seen order. The first point keeps its full line
+unless its location matches an outward item's location. In that case it names
+the outward item and shows only its own first sentence. Each additional point
+keeps its ID, severity and first sentence on an indented line. A first sentence
+ends at the first period followed by a space, or uses the whole summary if
+there is none. It is capped at 200 Unicode code points, including `…` if cut.
 
 Before publishing, each lane still commits and rebases. If Git still reports added-then-deleted (`AD`) paths after commit, `publish-unstage` removes only those entries from the index. The publishing rebase still refuses any other uncommitted changes. Initial finish, pre-check, prediction and publishing rebases share up to three builder conflict turns per run. After the first turn, the attempted base must differ from the previous turn's base. A conflict that gets no turn or remains unresolved stops `rebase-conflict`. After a successful conflict rebase, a gapless `insufficient` continues on measured progress under the lane's shared cap, or goes to the lead with its envelope. The follow-up keeps the resolution and spends no conflict slot. An escalation without a question goes back to the builder under the normal bounds. An escalation with a question stops `seat-escalated` without undoing the rebase. Failed moves restore uncommitted work only when cleanup is proven. If Git drops the commit as already upstream, the lane stops.
 
@@ -285,6 +293,7 @@ files when extracted, and bounded logs. The loop repeats fast checks, proof and
 the tier's reviews (reusing passes on the same tree), then pushes a new commit
 without rebasing. After pushing a reviewed repair, the loop updates and confirms
 `## Open points`, `## Quality` and the existing `## Outward review` report, including check results, in the same PR body before waiting again.
+The same display rules apply as on initial publication.
 A reviewless mechanical repair leaves the body alone. The builder's CI repair
 turn is free, as is any fresh review on an ordinary CI repair. A fresh review
 on republish counts against that pass's three-round review budget.
@@ -319,6 +328,10 @@ builder-resolved conflict gets fresh proof and full review; a clean rebase uses
 the publishing recheck scope. The loop updates the PR body with open review
 points, quality items carried from earlier reviews and updated by this pass,
 and builder notes. It updates the body again when required CI checks pass.
+On initial publication and updates, `How:` shows up to 300 Unicode code
+points of joined builder summaries, ending with `…` if cut. `## Builder notes`
+shows up to 1,500 code points, or less if the PR body is near GitHub's
+65,536-code-point limit. A cut notice names the task file with the full notes.
 
 For a lane closed with `crew record-pr`, admission pins the live PR head only
 if it matches the local tip. If an accepted plan is invalid or inaccessible,

@@ -36,7 +36,7 @@ import { resolveAgents } from './agents.mjs'
 import { readBaseCi } from './base-ci.mjs'
 import { captureCheckpoint, measureWorktreeTree } from './checkpoint.mjs'
 import {
-  CHECK_REASONS, DIRTY_PATHS_MAX, FINISH_REVIEW_ROUNDS, checkRepublish, ciActions, commitChanges, diagnoseCi, openPullRequest, parseStatus, predictConflict, proofRetryTimeoutMs, pushCiRepair, pushRepublish, rebaseBranch, retryRefLock, runSuite, updateRepublishedBody, validFastChecks, validGenerated, validReviewPartLines, validSuiteSlots, validTimeout, waitForRequiredChecks,
+  CHECK_REASONS, DIRTY_PATHS_MAX, FINISH_REVIEW_ROUNDS, checkRepublish, ciActions, commitChanges, diagnoseCi, openPullRequest, parseStatus, predictConflict, proofRetryTimeoutMs, pushCiRepair, pushRepublish, rebaseBranch, retryRefLock, runSuite, updateRepublishedBody, validFastChecks, validGenerated, validReviewPartLines, validSuiteSlots, validTimeout, waitForRequiredChecks, withoutIssueTokens,
 } from './checks.mjs'
 import { HEX_OID, buildHow, describeError as describe, finishFindingRole, GIT_STATUS_ARGS, gitRepoState, isObject as object, MAX_OPEN_FINDINGS_TURNS, mergeReviewFindings, oneLine, openFindingsLine, openPointLine, orderedFindings, outwardPoints, outwardReportNote, parseJournalRows, REPO_VIOLATIONS, REVIEW_DIFF_FLAGS, techLeadSeedFindings, trackOpenFindings, validOid, validOpenFindings } from './lane-core.mjs'
 import { readLaneOverlap } from './lane-overlap.mjs'
@@ -383,16 +383,42 @@ export function commitBody({ source, isFinish, tier, stop, finishReviews, measur
   ].join('\n')
 }
 
+function clipBodyText(text, limit) {
+  // Count what will be published, after issue tokens expand.
+  const points = [...withoutIssueTokens(text)]
+  return points.length > limit ? `${points.slice(0, limit - 1).join('')}…` : text
+}
+
+function firstSentence(summary) {
+  const line = oneLine(summary)
+  const end = line.indexOf('. ')
+  return clipBodyText(end === -1 ? line : line.slice(0, end + 1), 200)
+}
+
+function compactOpenPointLine({ id, outwardId, severity, summary }, link) {
+  const label = outwardId ? 'outward docs' : severity
+  const name = oneLine(outwardId || id)
+  const prefix = link ? `- ${label} ${name} (${link})` : `  also raised as ${name} (${label})`
+  return `${prefix}: ${firstSentence(summary)}`
+}
+
 function renderLaneBody({ spec, tier, open, openFixes, outward, outwardEntries, carriedOutward, reviewQuality, fastMeasurements, provedTests, lastProved, republish, recheckSkip, reviewScope, currentBase, planSummary, subject, builderSummary, isFinish, stop, finishReviews, ciGate, fixedPlan, testsRequired, suiteLines, planSections, head, ci }) {
   const outwardNote = outwardReportNote(outward)
   const outwardLines = tier === 'mechanical' ? [] : ['', '## Outward review', ...(!outward
     ? ['Not measured: no outward review was recorded.'] : outward.items === null
     ? []
-    : outwardEntries.length === 0 ? ['No items.'] : outwardEntries.map(({ item, check, state }) => {
+    : outwardEntries.length === 0 ? ['No items.'] : outwardEntries.map(({ item, check, resolved, state }) => {
+      const locations = `${oneLine(item.location)} <> ${oneLine(item.other)}`
+      if (resolved) return `- ${oneLine(item.id)} (${item.kind}, resolved): ${locations}: ${firstSentence(item.summary)}`
       const cited = check?.verdict === 'refuted' ? `${oneLine(check.citation)}: ` : ''
-      return `- ${oneLine(item.id)} (${item.kind}${state ? `, ${state}` : ''}): ${cited}${oneLine(item.location)} <> ${oneLine(item.other)}: ${oneLine(item.summary)} Fix: ${oneLine(item.fix)}`
+      return `- ${oneLine(item.id)} (${item.kind}${state ? `, ${state}` : ''}): ${cited}${locations}: ${oneLine(item.summary)} Fix: ${oneLine(item.fix)}`
     }))]
   if (tier !== 'mechanical' && outwardNote) outwardLines.push(outwardNote)
+  const openLines = [...Map.groupBy(open, (point) => oneLine(point.location))].flatMap(([location, [first, ...rest]]) => {
+    const match = tier !== 'mechanical' && outwardEntries.find(({ item }) => oneLine(item.location) === location)
+    const head = match ? compactOpenPointLine(first, `also outward ${oneLine(match.item.id)}, ${location}`) : openPointLine(first)
+    return [head, ...rest.map((point) => compactOpenPointLine(point))]
+  })
   const quality = [...reviewQuality.values()].map(({ role, item }) =>
     `- ${role} (${item.class}): ${oneLine(item.location)}: ${oneLine(item.summary)} Better: ${oneLine(item.better)}${item.class === 'reuse' ? ` Existing: ${oneLine(item.existing)}` : ''}`)
   const fastGaps = (spec.fastChecks ?? []).flatMap((command) => {
@@ -411,7 +437,7 @@ function renderLaneBody({ spec, tier, open, openFixes, outward, outwardEntries, 
   return [
     '## Summary', `Purpose: ${purpose ? purpose[0].toUpperCase() + purpose.slice(1) : 'unmeasured.'}`,
     ...(issue ? [`${closing ? 'Closes issue' : 'Issue'} ${issue[1]}${title ? `: ${oneLine(title)}` : ''}`] : ask ? [`Operator request: ${ask}`] : []),
-    `How: ${oneLine(builderSummary) || oneLine(subject)}`,
+    `How: ${clipBodyText(oneLine(builderSummary) || oneLine(subject), 300)}`,
     ...(!issue && !ask ? ['', `Source: ${oneLine(spec.source)}`] : []),
     ...(isFinish ? ['', `The lane stopped with reason ${oneLine(stop.reason)}.${carriedOutward ? ' The outward review was carried forward from an earlier run.' : ' This report covers only this finish run.'}`, `${finishReviews.length} ${finishReviews.length === 1 ? 'review' : 'reviews'} in this finish run; final verdict: ${oneLine(finishReviews.at(-1)?.verdict) || 'unmeasured'}.`] : []),
     '', '## Verification',
@@ -435,7 +461,7 @@ function renderLaneBody({ spec, tier, open, openFixes, outward, outwardEntries, 
     ...suiteLines,
     ...outwardLines,
     ...(openFixes ? ['', openFindingsLine(openFixes)] : []),
-    ...(open.length ? ['', '## Open points', ...open.map(openPointLine)] : []),
+    ...(openLines.length ? ['', '## Open points', ...openLines] : []),
     ...(quality.length ? ['', '## Quality', ...quality] : []),
     ...planSections.flatMap((section) => ['', section]),
   ].join('\n')

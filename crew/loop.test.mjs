@@ -1227,7 +1227,7 @@ test('a judge reuses each roles pass on an unchanged recheck tree (#2412)', asyn
   assert.equal(f.inputs.length, 4)
   assert.deepEqual(f.rows.filter((r) => r.event === 'review-reused').map(({ role, tree, verdict }) => ({ role, tree, verdict })), ['reviewer', 'tech-lead', 'reviewer', 'tech-lead'].map((role) => ({ role, tree: 'e'.repeat(40), verdict: 'pass' })))
   assert.equal(f.rows.filter((r) => r.event === 'verdict' && r.status === 'reviewed').length, 2)
-  assert.match(f.seen.publish.body, /## Open points\n- should-fix: reviewer note \(lib.mjs:1\)\n- should-fix: tech-lead note \(lib.mjs:1\)/)
+  assert.match(f.seen.publish.body, /## Open points\n- should-fix: reviewer note \(lib.mjs:1\)\n  also raised as T1 \(should-fix\): tech-lead note/)
 })
 
 const EFFECTS = ['paths', 'commit', 'fetch', 'publish-paths', 'rebase', 'publish']
@@ -1944,7 +1944,9 @@ test('a finish consult distinguishes imported tech-lead findings from reviewer f
       }
       assert.deepEqual(builderTurns(f).slice(1).map((turn) => turn.feedback), [expected.map((point) => ({ ...point, role: point === reviewerFix || point === hiddenFix ? 'reviewer' : 'tech-lead' }))], role)
       const open = f.rows[ready].body.split('## Open points\n')[1]?.split('\n\n')[0]
-      assert.equal(open, [...expected, ...(matching ? [consider] : [])].map((point) => `- ${point.severity}: ${point.summary} (${point.location})`).join('\n'), role)
+      const [first, ...repeats] = [...expected, ...(matching ? [consider] : [])]
+      assert.equal(open, [`- ${first.severity}: ${first.summary} (${first.location})`,
+        ...repeats.map(({ id, severity, summary }) => `  also raised as ${id} (${severity}): ${summary}`)].join('\n'), role)
       assert.deepEqual(publishedOpenFindings([...rows, ...f.rows, { event: 'pr', stage: 'publish', pr: PR },
         { event: 'finish-decision', choice: 'accept' }], tier), expected, role)
     }
@@ -2667,9 +2669,11 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
       assert.equal(rows.at(-1).head, checked)
       assert.ok(body.includes(checked))
       const expectedPoints = finishHistory ? finishPoints.map(({ finding }) => finding) : matched ? [surviving, techFix, added] : conflict ? [surviving, added] : [surviving, resolved]
-      const points = expectedPoints.map(({ summary, location }) => `- should-fix: ${summary} (${location})`)
+      const [first, ...repeats] = expectedPoints
+      const points = [docs.length ? `- should-fix ${first.id} (also outward D1, ${first.location}): ${first.summary}` : `- should-fix: ${first.summary} (${first.location})`,
+        ...repeats.map(({ id, summary }) => `  also raised as ${id} (should-fix): ${summary}`)]
+      if (matched) points.push(`  also raised as ${techConsider.id} (consider): ${techConsider.summary}`)
       points.push(...docs.map(({ summary, other }) => `- outward docs: ${summary} (${other})`))
-      if (matched) points.push(`- consider: ${techConsider.summary} (${techConsider.location})`)
       assert.equal(body.split('## Open points\n')[1]?.trimEnd().split('\n\n')[0], points.join('\n'))
       if (docs.length) assert.equal(outwardSection(body), liveOutward)
       assert.equal(seats.seen.outward, undefined, 'republish does not scan again')
@@ -3091,9 +3095,8 @@ test('a test proven as base-test-absent says so in the commit and PR body, never
 
 test('Verification marks a test the last build turn did not name as proved on an earlier turn (#2320)', async () => {
   const fitting = '  Fixes #42\nSecond line  \n'
-  const oversized = `Fixes #42\n${'x'.repeat(65_000)}${'😀'.repeat(536)}\nEnd of notes.`
+  const oversized = `Fixes #42\n${'😀'.repeat(2_000)}\nEnd of notes.`
   const trailers = 'Closes: #12\nRefs: #13'
-  let baseline
   for (const notes of [undefined, fitting, oversized]) {
     let builds = 0
     const f = fakes({ review: 1, proof: (input) => ({ status: 'green', reason: null, rows: input.tests.map((t) => ({ ...t, proven: true })) }), edit: (v) => {
@@ -3106,18 +3109,18 @@ test('Verification marks a test the last build turn did not name as proved on an
     } })
     assert.equal((await f.go()).status, 'done')
     const publish = { ...f.seen.publish, refs: [13] }
+    if (notes === oversized) publish.body += `\n${'x'.repeat(64_000)}`
     assert.ok(publish.body.split('\n').includes('- lib.test.mjs: first was red on the old source, green on an earlier build turn; the last build turn did not name it.'))
     assert.ok(publish.body.split('\n').includes('- lib.test.mjs: second was red on the old source, green on the build.'))
     assert.doesNotMatch(publish.body, /first was red on the old source, green on the build\./)
     const composed = composeLanePrBody(publish)
     if (notes === undefined) {
-      baseline = composed
-      assert.equal(baseline, `${publish.body}\n\n${trailers}`)
+      assert.equal(composed, `${publish.body}\n\n${trailers}`)
       // Null and empty notes are invalid in a seat envelope but also mean no section to the composer.
-      for (const text of [null, '']) assert.equal(composeLanePrBody({ ...publish, builderNotes: { text } }), baseline)
+      for (const text of [null, '']) assert.equal(composeLanePrBody({ ...publish, builderNotes: { text } }), composed)
       continue
     }
-    const heading = `${baseline.slice(0, -trailers.length)}## Builder notes\n\n`
+    const heading = `${publish.body}\n\n## Builder notes\n\n`
     const last = f.requests.filter((r) => r.role === 'builder').at(-1)
     assert.equal(JSON.parse(await f.deps.readFile(last.returnPath)).details.notes, notes)
     if (notes === fitting) {
@@ -4452,6 +4455,48 @@ test('the PR body states proof and suite honestly when no test is named, the lan
         }
       }
     } else assert.match(body, /- Suite: green; exit 0; node --test lane\.test\.mjs\./)
+  }
+
+  const doc = { id: 'D1', kind: 'docs', location: 'lib.mjs:2', other: 'README.md:3', summary: 'Update the example. Explain the result.', fix: 'Show the new result' }
+  const first = { ...finding, severity: 'consider', location: ` ${doc.location}\n`, summary: 'Handle the case. Explain why.' }
+  const distinct = { ...first, id: 'R2', location: doc.other, summary: 'Keep the full line. It is a different location.' }
+  const repeat = { ...first, id: 'T1', location: doc.location, summary: `#42 ${'😀'.repeat(200)}` }
+  const initialNotes = 'Fixes #42', fixNotes = '😀'.repeat(1_500)
+  let fixingDocs = false
+  const f = fakes({ spec: { tier: 'judge' }, outwardItems: [doc],
+    checkedTree: () => ({ ...green(), stdout: (fixingDocs ? 'f' : 'e').repeat(40) }), edit: (v, request) => {
+      if (v.role === 'planner' || v.role === 'builder') v.details.tests = []
+      if (v.role === 'builder') {
+        fixingDocs = request.feedback.some(({ id }) => id === 'outward-doc-1')
+        Object.assign(v.details, { summary: fixingDocs ? '😀'.repeat(299) : 'Build #42', notes: fixingDocs ? fixNotes : initialNotes })
+      }
+      if (v.role === 'reviewer') v.details.findings = [first, distinct]
+      if (v.role === 'tech-lead') v.details.findings = [repeat]
+      return v
+    } })
+  assert.equal((await f.go()).status, 'done')
+  const publish = f.seen.publish
+  assert.equal(publish.body.split('## Open points\n')[1]?.split('\n\n')[0], [
+    '- consider R1 (also outward D1, lib.mjs:2): Handle the case.',
+    `  also raised as T1 (consider): issue 42 ${'😀'.repeat(190)}…`,
+    '- consider: Keep the full line. It is a different location. (README.md:3)',
+  ].join('\n'))
+  assert.equal(publish.body.split('## Outward review\n')[1]?.split('\n\n')[0], '- D1 (docs, resolved): lib.mjs:2 <> README.md:3: Update the example.')
+  assert.ok(publish.body.split('\n').includes(`How: Build issue 42 — ${'😀'.repeat(282)}…`))
+  assert.deepEqual(publish.builderNotes, { text: `${initialNotes}\n\n${fixNotes}`, file: 'task/journal.jsonl' })
+  const cutNotice = 'Builder notes were cut. Full notes: `task/journal.jsonl`.\n\nCloses: #12'
+  const composed = composeLanePrBody({ ...publish, refs: [] })
+  assert.equal(composed.split('## Builder notes\n\n')[1],
+    `Fixes issue 42\n\n${'😀'.repeat(1_484)}\n\n${cutNotice}`)
+  for (const text of [
+    `- Checks:\n\n  \`\`\`sh\n  ${fixNotes}\n  \`\`\``,
+    `- \`\`\`sh\n  echo ok\n  \`\`\`\n\n${fixNotes}`,
+    `Checks:\n\n\`\`\`sh\n${fixNotes}\n\`\`\``,
+  ]) {
+    const body = composeLanePrBody({ ...publish, refs: [], builderNotes: { ...publish.builderNotes, text } })
+    const notes = body.split('## Builder notes\n\n')[1]
+    assert.doesNotMatch(notes, /^```/m)
+    assert.ok(notes.endsWith(`\n\n${cutNotice}`))
   }
 })
 

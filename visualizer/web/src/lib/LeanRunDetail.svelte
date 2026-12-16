@@ -46,7 +46,7 @@
     catch(error){if(token===journalGeneration && identity===run.adw_id)journalError=error.message || 'Journal request failed.'}
     finally {
       if (token === journalGeneration) {
-        if (identity === run.adw_id) settledMismatch = !stageSummary.matched && !run.journal_error
+        if (identity === run.adw_id && !run.journal_error) settledMismatch = !stageSummary.matched
         journalLoading = false
       }
     }
@@ -61,7 +61,8 @@
   }
   $effect(()=>{const identity=run.adw_id;untrack(()=>{if(identity===loadedTaskIdentity)return;loadedTaskIdentity=identity;role='';journalRead=null;matchedSummary=null;settledMismatch=false;journalError='';void loadJournal();void tick().then(()=>heading?.focus())})})
   $effect(()=>{const selected=activeRole,identity=`${run.adw_id}:${selected}`;if(identity===loadedSeatIdentity)return;loadedSeatIdentity=identity;untrack(()=>{void loadSessions(selected,{reset:true})})})
-  onMount(()=>journalPulse.subscribe(()=>{void loadJournal();void loadSessions(activeRole)}))
+  // A pulse never supersedes a pending read, so a hung read still reaches its timeout and error.
+  onMount(()=>journalPulse.subscribe(()=>{if(!journalLoading)void loadJournal();void loadSessions(activeRole)}))
   onDestroy(()=>{journalGeneration++;sessionGeneration++})
   const started=value=>{const date=new Date(value);return value && Number.isFinite(date.getTime())?date.toLocaleString():null}
 </script>
@@ -149,7 +150,7 @@
   <section class="card evidence" aria-labelledby="lean-journal-heading"><header class="section-header"><div><p class="eyebrow">Source evidence</p><h2 id="lean-journal-heading">Task journal</h2><p>Recorded events explain the sequence above. Event order does not measure elapsed time.</p></div><button disabled={journalLoading} onclick={loadJournal}><RefreshCw size={15} aria-hidden="true" />Refresh journal</button></header>
     {#if journalError}<div class="read-error" role="alert"><strong>Could not refresh the journal.</strong><p>{journalError} Use Refresh journal to try again.</p></div>{/if}{#if journalLoading}<p class="read-status" role="status">Reading journal…</p>{/if}
     {#if skipped}<p class="data-warning">{skipped} malformed {skipped===1?'row was':'rows were'} omitted. The journal evidence is incomplete.</p>{/if}
-    <details class="journal-disclosure"><summary><FileText size={16} aria-hidden="true" /><span>Recorded journal</span><span class="count">{view.lines.length} events</span><ChevronDown size={16} class="chevron" aria-hidden="true" /></summary>{#if view.lines.length}<ol class="journal-lines">{#each view.lines as line (line.index)}<li><span class="event-number">{line.index+1}</span><div><strong>{leanLabel(line.event)}</strong>{#if line.stage!=='—'}<span class="event-stage">{leanLabel(line.stage)}</span>{/if}{#if line.detail}<p>{line.detail}</p>{/if}</div></li>{/each}</ol>{:else}<p class="empty">{journalLoading?'Reading journal…':'No readable events. Use Refresh journal to check the source again.'}</p>{/if}</details>
+    <details class="journal-disclosure"><summary><FileText size={16} aria-hidden="true" /><span>Recorded journal</span><span class="count">{!view.lines.length && (journalError || journal?.error || run.journal_error) ? 'not measured' : `${view.lines.length} events`}</span><ChevronDown size={16} class="chevron" aria-hidden="true" /></summary>{#if view.lines.length}<ol class="journal-lines">{#each view.lines as line (line.index)}<li><span class="event-number">{line.index+1}</span><div><strong>{leanLabel(line.event)}</strong>{#if line.stage!=='—'}<span class="event-stage">{leanLabel(line.stage)}</span>{/if}{#if line.detail}<p>{line.detail}</p>{/if}</div></li>{/each}</ol>{:else}<p class="empty">{journalLoading?'Reading journal…':'No readable events. Use Refresh journal to check the source again.'}</p>{/if}</details>
   </section>
   <details class="coverage"><summary><Info size={16} aria-hidden="true" /><span>Measurement limits</span><ChevronDown size={16} class="chevron" aria-hidden="true" /></summary><p>A task can remain open in this journal after its agents have stopped. Recorded boundaries measure complete stage intervals, but missing boundaries remain unmeasured. These records do not establish liveness, cost, or a merged pull request. The seat total sums seat-turn rows only. Subagent and advisor usage are separate lines and are not added to the seat total. It is unmeasured whether a seat's own figure already includes its subagents' spend.</p><dl><div><dt>Seat total</dt><dd>{tokens.dashed ? tokens.text : `${tokens.text} tokens`}{#if tokens.turns} · {tokens.turns}{/if}</dd></div>{#if tokens.subagents}<div><dt>Subagents</dt><dd>{tokens.subagents}</dd></div>{/if}{#if tokens.advisor}<div><dt>Advisor</dt><dd>{tokens.advisor}</dd></div>{/if}</dl>{#if view.pending.length}<dl>{#each view.pending as item (item.field)}<div><dt>{leanLabel(item.field)}</dt><dd>{item.reason}</dd></div>{/each}</dl>{/if}</details>
 </main>

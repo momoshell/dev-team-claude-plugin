@@ -11,7 +11,7 @@
 <section class="waterfall" aria-labelledby="waterfall-heading">
   <header>
     <div><h2 id="waterfall-heading">Execution waterfall</h2><p>{untimed ? 'Stage order only. This journal has no complete stage timestamps; positions and widths do not measure elapsed time.' : 'Recorded stage intervals and open starts share a time scale; missing boundaries are listed below.'}</p></div>
-    <span class="mode">{untimed ? 'Untimed · recorded order' : 'Measured intervals'}</span>
+    <span class="mode">{run.journal_error ? 'Not measured' : untimed ? 'Untimed · recorded order' : 'Measured intervals'}</span>
   </header>
   {#if untimed}
     <div class="axis ordinal-axis" aria-hidden="true"><span>First stage</span><span>Recorded order →</span><span>Last stage</span></div>

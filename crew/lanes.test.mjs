@@ -5,6 +5,7 @@ import fs, { mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFil
 import { syncBuiltinESMExports } from 'node:module'
 import { dirname, join, sep } from 'node:path'
 import { laneRows, main } from './lanes.mjs'
+import { main as leftovers } from './leftovers.mjs'
 import { main as steps } from './steps.mjs'
 import { scratchDir, trackProcessGroupFile } from '../test/helpers.mjs'
 
@@ -34,6 +35,49 @@ function world() {
   return { root, archiveRoot, run, lane: (name, rows, base = root) => lane(base, name, rows), done: () => rmSync(home, { recursive: true, force: true }) }
 }
 const lines = (text) => text.trim().split('\n')
+
+test('leftovers reports missing non-mechanical outward reviews without counting them as empty', () => {
+  const w = world(), at = '2026-11-20T00:00:00.000Z', head = 'a'.repeat(40)
+  const scan = { role: 'reviewer', id: 'measured.reviewer.1', status: 'done', summary: 'Scanned', details: { items: [] } }
+  const review = { event: 'verdict', status: 'reviewed', verdict: 'pass', findings: [
+    { id: 'follow-up', severity: 'should-fix', location: 'crew/example.mjs:1', summary: 'Keep the follow-up.' },
+  ] }
+  const raise = { event: 'tier-raised', from: 'mechanical', to: 'build' }
+  const cases = [
+    ['missing', 'build', []],
+    ['listed', 'judge', [review]],
+    ['mechanical', 'mechanical', [], undefined, [raise]],
+    ['operator', 'build', [], 'operator'],
+    ['measured', 'build', [{ event: 'envelope', outwardReview: true, counted: false, role: 'reviewer', id: scan.id,
+      parsed: scan, defects: [], error: null, report: { items: [], reason: null, docsIds: [] } }]],
+    ['roster', undefined, [{ event: 'roster', tier: 'build' }]],
+    ['raised', 'mechanical', [raise]],
+  ]
+  try {
+    const prefixes = new Map()
+    for (const [i, [lane, tier, before, actor, after = []]] of cases.entries()) {
+      const number = i + 1, url = `https://github.com/o/r/pull/${number}`
+      w.lane(lane, [...before, { event: 'pr', stage: 'publish', at, actor, pr: { number, url } }, ...after], w.archiveRoot)
+      put(join(w.archiveRoot, `dt-${lane}`, lane, 'task', 'lean.json'), JSON.stringify({ id: lane, tier }))
+      prefixes.set(lane, `${lane} | ${url} | `)
+    }
+    let out = '', err = ''
+    const status = leftovers([], {
+      root: w.root, archiveRoot: w.archiveRoot, now: () => Date.parse('2026-11-23'),
+      run: (cmd, args) => cmd === 'git' && args[0] === 'remote' ? { status: 0, stdout: 'https://github.com/o/r.git' }
+        : cmd === 'gh' && args[0] === 'pr' && args[1] === 'view' ? { status: 0, stdout: JSON.stringify({ state: 'MERGED', headRefOid: head }) }
+        : { status: 1 },
+      stdout: (text) => { out += text }, stderr: (text) => { err += text },
+    })
+    assert.equal(status, 0, err)
+    const output = lines(out)
+    const note = 'Outward review: Not measured: no outward review was recorded.'
+    assert.deepEqual(output.filter((line) => line.includes('Outward review:')).sort(),
+      ['missing', 'listed', 'roster', 'raised'].map((lane) => prefixes.get(lane) + note).sort())
+    assert.ok(output.includes(`${prefixes.get('listed')}should-fix: crew/example.mjs:1 — Keep the follow-up. | reviewer | unknown`))
+    assert.equal(output.at(-1), 'Lanes in window: 7 | listed with items: 1 | with none: 3 | incomplete outward review with no items listed: 3 | unreplayable in window: 0 | unreadable, repo or date unknown: 0 | no lane journal: 0')
+  } finally { w.done() }
+})
 
 test('steps counts a red fast check as a builder repeat but not an unmeasured one', () => {
   const w = world(), at = '2026-11-20T00:00:00.000Z'

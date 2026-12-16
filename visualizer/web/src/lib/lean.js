@@ -100,16 +100,28 @@ export function leanStageStatus(value) {
 }
 const bookkeeping = new Set(['build-paths', 'review-paths', 'suite-stage', 'checked-tree', 'check-base', 'paths', 'base-paths', 'base-commit', 'uncommit', 'publish-paths'])
 
-export function leanStageSummary(run, journal) {
+export function leanStageSummary(run, journal, { lastMatched, journalError, journalLoading } = {}) {
   const phases = Array.isArray(run.phases) ? run.phases : []
   const { rows, stage_evidence: evidence } = journal ?? {}
-  // Do not splice decisions or detail from a different snapshot into the phase order.
-  const matched = Array.isArray(rows) && rows.length === run.journal_rows && journal.skipped_malformed === run.journal_skipped_malformed
+  const readError = journalError || journal?.error || (journal?.degraded ? 'incomplete journal response' : '')
+  // Do not splice decisions or detail from a failed read or a different snapshot into the phase order.
+  const matched = !readError && Array.isArray(rows) && rows.length === run.journal_rows && journal.skipped_malformed === run.journal_skipped_malformed
     && Array.isArray(evidence) && evidence.length === phases.length && evidence.every(({ id, index, status, started_at, ended_at }, i) => {
       const phase = phases[i], row = rows[index]
       return id === phase.id && row && row.index === index && row.stage === phase.name && (i === 0 || index > evidence[i - 1].index)
         && status === phase.status && started_at === phase.started_at && ended_at === phase.ended_at
     })
+  let notice = null
+  if (!matched) {
+    const reason = readError ? `Could not read the journal: ${readError}`
+      : !journal && journalLoading ? 'Waiting for the journal.'
+      : !Array.isArray(evidence) ? 'The journal has no stage evidence.'
+      : 'The run and journal snapshots differ.'
+    if (lastMatched && lastMatched.id === run.adw_id && lastMatched.passes.length) {
+      return { matched, passes: lastMatched.passes, notice: `Showing passes from the last matching journal read. ${reason}` }
+    }
+    notice = `Pass boundaries unavailable. ${reason}`
+  }
   const durations = new Map(layoutTimeline(run).blocks.map((block) => [block.phase_id, block.duration_ms]))
   const byRow = new Map()
   // Only crew start's base-ci row names the branch creation commit, before the loop starts.
@@ -148,8 +160,8 @@ export function leanStageSummary(run, journal) {
     return item
   })
   if (!matched) {
-    const passes = items.length ? [{ index: -1, label: 'Pass boundaries unavailable', groups: [{ number: 0, label: 'Recorded stages', items }] }] : []
-    return { matched, passes }
+    const passes = items.length ? [{ index: -1, label: 'Ungrouped stages', groups: [{ number: 0, label: 'Recorded stages', items }] }] : []
+    return { matched, passes, notice }
   }
 
   // A detached return can append stage or stop rows before its parent's decision.
@@ -210,7 +222,7 @@ export function leanStageSummary(run, journal) {
       checks.duration = formatLeanDuration(checks.ms)
     } else group.items.push(item)
   }
-  return { matched, passes: passes.filter((pass) => pass.index !== -1 || pass.end || items.length || passes.length > 1) }
+  return { matched, passes: passes.filter((pass) => pass.index !== -1 || pass.end || items.length || passes.length > 1), notice }
 }
 
 const ciStops = Object.freeze({

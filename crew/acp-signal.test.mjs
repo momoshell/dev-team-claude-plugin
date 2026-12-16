@@ -129,7 +129,8 @@ test('signalCommandResult classifies kill forms and leaves other commands alone'
     ["find . -exec sh -c '\"$1\" --help' sh {} \\;", true], ["find . -exec sh -c 'printf \"[%s]\\n\" {}' \\;", true],
     ["find demo -exec env 'LABEL=tag-{}' bash -c 'e{ch,}o \"$LABEL\"' \\;", false, 'e{ch,}o "$LABEL"'],
     ['find . -exec k?l{} \\;', false], ['unshare -mpR /rootfs k?ll 96587', false],
-    ['unshare -m k?ll 96587', false],
+    ['unshare -m k?ll 96587', false], ['env LABEL=a* k?ll 96587', false], ['sudo LABEL={a,b} k?ll 96587', false],
+    ['env LABEL=$ARGS e{ch,}o ready', true],
   ]
   for (const wrapper of ['xargs', 'sudo', 'env', 'command', 'builtin', 'exec', 'nohup', 'timeout', 'nice', 'time', 'setsid']) cases.push([`${wrapper} kill 950`, false])
   for (const [command, allowed, segment = command] of cases) {

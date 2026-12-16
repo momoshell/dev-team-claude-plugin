@@ -184,8 +184,9 @@ export function signalCommandResult(command, { root, processTable = readProcessT
       i = next
       if (name === 'env' && words[i] === '-') i++
       if (name === 'env' || name === 'sudo' || name === 'time') {
-        // A quoted brace in an assignment value never expands, so only a glob mark or an expansion stops the walk.
-        while (ASSIGNMENT.test(words[i] ?? '')) if (globs[i] || /[$`]/.test(words[i++])) return !signalArg
+        // Every glob or brace match of NAME=value keeps the NAME= prefix, so it stays an assignment and the walk
+        // goes on to the command word; only an expansion, which can split into new words, stops it.
+        while (ASSIGNMENT.test(words[i] ?? '')) if (/[$`]/.test(words[i++])) return !signalArg
       }
       if (name === 'timeout') {
         if (!/^(?:\d+(?:\.\d*)?|\.\d+)[smhd]?$/.test(words[i] ?? '') || opaque(i)) return !signalArg

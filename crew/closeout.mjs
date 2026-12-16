@@ -18,7 +18,7 @@ import { captureCheckpoint, checkpointGitEnv, checkpointRef, readCheckpointRepo 
 import { publishedOpenPoints } from './finish.mjs'
 import { CLOSEOUT_MODE_FILE, createLeanSource, journalState, readCloseoutMode } from './lean-source.mjs'
 import { baseCiCheck, stateless, supersededReturn } from './lean-journal-order.mjs'
-import { GIT_STATUS_ARGS, HEX_OID, LANE, RUN_OPTIONS, fileHistory, findingCollisionLine, findingLine, githubRepo as repoOf, handReviewLabel, isObject, openFindingsLine, outwardLine, outwardReportNote, parseJournalRows, readGitCommonDir, refMissing, sleepSync, terminalLine, validOid, within } from './lane-core.mjs'
+import { GIT_STATUS_ARGS, HEX_OID, LANE, RUN_OPTIONS, fileHistory, findingLine, githubRepo as repoOf, handReviewLabel, isObject, openFindingsLine, outwardLine, outwardReportNote, parseJournalRows, readGitCommonDir, refMissing, sleepSync, terminalLine, validOid, within } from './lane-core.mjs'
 import { reapLaneSeats } from './seat-reap.mjs'
 import { reapWorktreeProcesses } from './worktree-processes.mjs'
 import { parsePrUrl } from './record-pr.mjs'
@@ -560,7 +560,6 @@ export function main(argv = process.argv.slice(2), deps = {}) {
         for (const point of points.outward) d.stdout(`${outwardLine(point)}\n`)
         const outwardNote = outwardReportNote(points.outwardReport)
         if (outwardNote) d.stdout(`Outward review: ${outwardNote}\n`)
-        if (points.collisions) d.stdout(`${findingCollisionLine(points.collisions)}\n`)
         if (points.openFixes) d.stdout(`${openFindingsLine(points.openFixes)}\n`)
         if (points.malformed) d.stdout('Open consider count unavailable: some last review data could not be read\n')
         else d.stdout(`Open considers: ${points.findings.filter(({ finding }) => finding.severity === 'consider').length}\n`)

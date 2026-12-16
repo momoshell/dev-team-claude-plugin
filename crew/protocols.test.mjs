@@ -704,24 +704,17 @@ test('P2 tech-lead details take the reviewer shape and its rules', () => {
   for (const [value, needle] of cases) assert.ok(validateEnvelope(role, value).defects.some((d) => d.includes(needle)), needle)
   assert.ok(validateEnvelope(role, envelope(role), { prior: ['T1'] }).defects.some((d) => d.includes('prior finding T1')))
 
+  // An open ID reported again is an update: a raised severity is accepted, and a changed should-fix replaces the open one.
   const carried = finding({ id: 'T1', severity: 'should-fix' })
-  const fresh = { ...carried, summary: 'A different defect' }
-  const value = review([fresh], 'pass', role)
-  const options = { openShouldFixes: [carried] }
+  const raised = finding({ id: 'T1', severity: 'must-fix', trigger: 'bad input' })
   const state = { open: new Map(), order: 0 }
   mergeReviewFindings(state, role, { findings: [carried] }, { seed: true })
-  const { defects } = validateEnvelope(role, value, options)
-  mergeReviewFindings(state, role, value.details)
-  assert.deepEqual({ defects, open: state.open.get('tech-lead:T1')?.finding }, {
-    defects: ['finding id T1 is already open; repeat it unchanged or omit it if still open, close it with evidence to reuse the id, or use a new id for a different finding'], open: carried,
-  })
-  for (const findings of [[], [{ ...carried }]]) {
-    assert.deepEqual(validateEnvelope(role, review(findings, 'pass', role), options).defects, [])
-  }
-  value.details.closed = [{ id: 'T1', evidence: 'fixed' }]
-  assert.deepEqual(validateEnvelope(role, value, options).defects, [])
-  mergeReviewFindings(state, role, value.details)
-  assert.deepEqual(state.open.get('tech-lead:T1')?.finding, fresh)
+  const value = review([raised], 'changes-needed', role)
+  assert.deepEqual(validateEnvelope(role, value).defects, [])
+  const updated = { ...carried, summary: 'Moved' }
+  mergeReviewFindings(state, role, { findings: [carried] }, { seed: true })
+  mergeReviewFindings(state, role, { findings: [updated] })
+  assert.deepEqual(state.open.get('tech-lead:T1')?.finding, updated)
 })
 
 test('P2 reviewer details require requirements, failure modes and coverage, except on an archived return', () => {

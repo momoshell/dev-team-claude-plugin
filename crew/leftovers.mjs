@@ -6,7 +6,7 @@ import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { checkpointGitEnv } from './checkpoint.mjs'
 import { publishedOpenPoints } from './finish.mjs'
-import { fileHistory, findingCollisionLine, findingLine, githubRepo, handReviewLabel, isoTime, journalTime, openFindingsLine, outwardLine, outwardReportNote, RUN_OPTIONS, terminalLine, within } from './lane-core.mjs'
+import { fileHistory, findingLine, githubRepo, handReviewLabel, isoTime, journalTime, openFindingsLine, outwardLine, outwardReportNote, RUN_OPTIONS, terminalLine, within } from './lane-core.mjs'
 import { createLeanSource, readCloseoutMode } from './lean-source.mjs'
 import { TIERS } from './protocols.mjs'
 import { parsePrUrl } from './record-pr.mjs'
@@ -110,7 +110,6 @@ export function main(argv = process.argv.slice(2), {
       for (const point of points.findings) stdout(`${prefix}${findingLine(point, history)}\n`)
       for (const point of points.outward) stdout(`${prefix}${outwardLine(point, history)}\n`)
       if (outwardNote) stdout(`${prefix}Outward review: ${outwardNote}\n`)
-      if (points.collisions) stdout(`${prefix}${findingCollisionLine(points.collisions)}\n`)
       if (points.openFixes) stdout(`${prefix}${openFindingsLine(points.openFixes)}\n`)
       if (points.findings.length || points.outward.length) listed++
       else if (outwardNote) incomplete++

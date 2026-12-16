@@ -21,7 +21,6 @@ export const validOpenFindings = (value) => isObject(value) && Number.isSafeInte
   && (!value.boundEnded || value.turns === MAX_OPEN_FINDINGS_TURNS)
 export const openFindingsLine = ({ turns, boundEnded }) => `Open-findings turns: ${turns}.${boundEnded ? ' The three-turn cap ended fixing.' : ''}`
 export const reviewFindingKey = (role, id) => `${role}:${id}`
-export const findingCollisionLine = (count) => `${count} ${count === 1 ? 'finding ignored: ID' : 'findings ignored: IDs'} already open`
 
 // Compare logical IDs with the open review findings in that seat's feedback.
 export function trackOpenFindings(pending, open, role, prior, { findings, closed = [] }, trackNovelty) {
@@ -53,17 +52,13 @@ export const techLeadSeedFindings = (shouldFixes = [], passFindings = []) => [..
 export function mergeReviewFindings(state, role, { findings, closed = [] }, { seed = false, outward } = {}) {
   const { open, consider, closedDocs } = state
   if (!seed && consider) for (const [key, entry] of consider) if (entry.role === role) consider.delete(key)
+  for (const finding of findings) {
+    const target = finding?.severity === 'should-fix' ? open : finding?.severity === 'consider' ? consider : null
+    if (target) target.set(reviewFindingKey(role, finding.id), { role, finding, order: state.order++ })
+  }
   for (const entry of closed) if (typeof entry?.id === 'string') {
     open.delete(reviewFindingKey(role, entry.id))
     if (role === 'reviewer' && outward?.docsIds.includes(entry.id) && typeof entry.evidence === 'string' && entry.evidence.trim()) closedDocs.add(entry.id)
-  }
-  for (const finding of findings) {
-    const target = finding?.severity === 'should-fix' ? open : finding?.severity === 'consider' ? consider : null
-    if (!target) continue
-    const key = reviewFindingKey(role, finding.id)
-    const retained = target === open ? open.get(key) : undefined
-    if (retained) state.onCollision?.(finding, retained.finding)
-    else target.set(key, { role, finding, order: state.order++ })
   }
 }
 

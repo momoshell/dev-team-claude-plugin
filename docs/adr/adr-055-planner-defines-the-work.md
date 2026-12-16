@@ -699,10 +699,9 @@ As amended in #2833, after deciding whether to send the initial batch, a
 review can trigger another turn by leaving open a `should-fix` whose normalized
 ID was absent from that seat's open `must-fix` and `should-fix` feedback at
 review start. This includes reviews after ordinary repairs and on a returned
-finish pass. An open `should-fix` reserves its ID for that seat. A done return
-may repeat it unchanged or omit it, but cannot use that ID for a different
-finding unless it closes the original with evidence in the same return.
-Closure frees an ID, and `consider` never reserves one. Carried IDs and reused
+finish pass. The seat is shown its open findings, including a finish pass's carried
+and imported ones. Reporting an open ID again updates that finding; a
+different defect takes a new ID. Closure frees an ID, and `consider` never reserves one. Carried IDs and reused
 passes do not trigger a turn. The next batch includes all open
 review `should-fix` findings from both seats, but no docs or repros. Must-fix
 repairs take precedence. Allow at most two repeats, three turns total per lane.

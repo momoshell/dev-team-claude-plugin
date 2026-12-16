@@ -67,15 +67,84 @@ function readHeredocBody(text, end, { delimiter, tabs }, capture) {
   return { found: false, body, end }
 }
 
+function opensParameter(text, index) {
+  // Bash also has command substitutions starting with `${ ` or `${|`.
+  return text[index] === '$' && text[index + 1] === '{' && !/[\s|]/.test(text[index + 2] ?? '')
+}
+
+function readSubstitutionEnd(text, index, backtick, arithmetic) {
+  // Legacy backticks delimit the raw body, before its quotes and comments are read.
+  if (backtick) {
+    for (; index < text.length; index++) {
+      if (text[index] === '\\') index++
+      else if (text[index] === '`') break
+    }
+    return index
+  }
+  let quote = null, word = false, heredocs = arithmetic ? null : [], parameterDepth = 0
+  const parens = []
+  for (; index < text.length; index++) {
+    let c = text[index]
+    const next = text[index + 1]
+    if (c === '\\' && quote !== "'") { if (text[++index] !== '\n') word = true; continue }
+    if (quote !== "'" && c === '$' && next === '$') {
+      // Refuse double-quoted `$$(` because shells disagree on which quote closes.
+      if (quote === '"' && text[index + 2] === '(') return -1
+      index++; word = true; continue
+    }
+    if (quote !== "'" && c === '`') { index = readSubstitutionEnd(text, index + 1, true); word = true; continue }
+    if ((c === '$' && quote !== "'" || !quote && (c === '<' || c === '>')) && next === '(') {
+      parens.push({ quote, word: true, heredocs, parameterDepth })
+      heredocs = c === '$' && text[index + 2] === '(' ? null : []
+      quote = null; word = false; parameterDepth = 0; index++; continue
+    }
+    if (quote) { if (c === quote) quote = null; continue }
+    if (opensParameter(text, index)) { parameterDepth++; index++; word = true; continue }
+    if (c === '}' && parameterDepth) parameterDepth--
+    if (c === '#' && !word && !parameterDepth) {
+      index = text.indexOf('\n', index)
+      if (index < 0) return text.length
+      c = '\n'
+    }
+    if (c === '\n' && heredocs?.length) {
+      for (const doc of heredocs.splice(0)) {
+        const { found, end } = readHeredocBody(text, index, doc, false)
+        if (found) index = end
+      }
+    }
+    if (heredocs && c === '<' && next === '<') {
+      if (text[index + 2] === '<') { index += 2; word = false; continue }
+      const doc = readBraceHeredoc(text, index)
+      if (doc) { heredocs.push(doc); index = doc.end - 1; word = true; continue }
+    }
+    if (c === "'" || c === '"') { quote = c; word = true; continue }
+    if (c === ')') {
+      if (!parens.length) break
+      const opener = parens.pop()
+      quote = opener.quote; word = opener.word; heredocs = opener.heredocs; parameterDepth = opener.parameterDepth
+    } else {
+      if (c === '(') {
+        parens.push({ quote, word: false, heredocs, parameterDepth })
+        parameterDepth = 0
+        // In ((...)), << is a shift, not a redirection.
+        if (next === '(') heredocs = null
+      }
+      word = !' \t\n;|&<>()'.includes(c)
+    }
+  }
+  return index
+}
+
 // These modes describe the gates' existing lexical policies, not a full shell grammar.
 // A segment visitor returns null to continue, or its first refusal to stop the scan.
 export function scanShell(text, mode, { segment, fail, nested, braceOnly = false }) {
   const readOnly = mode === 'read-only', signal = mode === 'signal', operator = mode === 'operator'
   braceOnly &&= signal
   const operatorRedirect = /\d*>>?|\d*</y
+  const arrayPrefix = /[!#]?[A-Za-z_]\w*\[(?:\*(?=\]))?/y
   let words = [], globs = [], token = '', started = false, quote = null
   let start = 0, literal = true, glob = false, piped = false, redirect = false, commentStart
-  let pendingAmp = false, ampRedirect = false
+  let pendingAmp = false, ampRedirect = false, parameterDepth = 0
   const heredocs = []
   const add = (value) => { token += value; started = true }
   const finish = () => {
@@ -120,23 +189,27 @@ export function scanShell(text, mode, { segment, fail, nested, braceOnly = false
       quote = quote ? null : c
       add(operator ? c : ''); continue
     }
+    if (signal && quote !== "'" && c === '$' && next === '$') {
+      if (quote === '"' && text[i + 2] === '(') return fail(start, text.length)
+      add('$$'); i++; continue
+    }
     const processSub = braceOnly && !quote && next === '(' && (c === '<' || c === '>')
     if (processSub || (signal && quote !== "'" && (c === '`' || (c === '$' && next === '(')))) {
       const backtick = c === '`', bodyStart = i + (backtick ? 1 : 2)
-      let j = bodyStart, depth = 1, q = null
-      for (; j < text.length; j++) {
-        const ch = text[j]
-        if (ch === '\\' && q !== "'") { j++; continue }
-        if (q) { if (ch === q) q = null; continue }
-        if (ch === "'" || ch === '"') { q = ch; continue }
-        if (backtick ? ch === '`' : ch === ')') { if (--depth === 0) break }
-        else if (!backtick && ch === '(') depth++
-      }
-      if (j >= text.length && !braceOnly) return fail(start, text.length)
+      const j = readSubstitutionEnd(text, bodyStart, backtick, c === '$' && text[bodyStart] === '(')
+      if (j < 0 || (j >= text.length && !braceOnly)) return fail(start, text.length)
       if (!nested(text.slice(bodyStart, j))) return false
       add(text.slice(i, j + 1)); i = j; continue
     }
     if (quote) { add(c); continue }
+    if (signal && opensParameter(text, i)) {
+      parameterDepth++
+      // The opening subscript bracket and the special [*] index are not globs.
+      arrayPrefix.lastIndex = i + 2
+      const prefix = arrayPrefix.exec(text)?.[0] ?? ''
+      add('${' + prefix); i += 1 + prefix.length; continue
+    }
+    if (c === '}' && parameterDepth) parameterDepth--
     if (braceOnly && c === '&' && next === '>') { finish(); continue }
     if (signal && !quote && c === '&' && next === '>') pendingAmp = true
 
@@ -190,7 +263,7 @@ export function scanShell(text, mode, { segment, fail, nested, braceOnly = false
         if (next === c || next === '&' || next === '|') i++
         continue
       }
-      if (c === '#' && !started) {
+      if (c === '#' && !started && !parameterDepth) {
         commentStart = i
         const end = text.indexOf('\n', i)
         if (end < 0) break

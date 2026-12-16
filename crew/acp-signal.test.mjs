@@ -66,6 +66,15 @@ test('signalCommandResult classifies kill forms and leaves other commands alone'
     ['cat <<\\EOF\n{"a":1}\nEOF', true],
     ['((x = 1 << 2))\necho {a,b}', true],
     ['mkdir -p &>/dev/null {a,b}', true],
+    ['mkdir -p "$d" &>/dev/null {a,b}', true], ['[[ $x =~ ^(ab){2}$ ]]', true], ['[[ a =~ a|b{2} ]]', true],
+    ['if [[ $x =~ ^(ab){2}$ ]]; then echo ok; fi', true], ['echo "$d" {} x{}', true],
+    ['k{i$(:),}ll 96587', false], ['k{i,$(echo l)}ll 96587', false], ['k{i,$((1))}ll 96587', false],
+    ['k{$(echo i,),}ll 96587', false], ['k{i,`echo l`}ll 96587', false], ['k{i,${x}}ll 96587', false],
+    ['k{},i}ll 96587', false], ['{},kill} 96587', false], ['k{i}{,}ll 96587', false], ['{a..c} 96587', false],
+    ["k{i,''}ll 96587", false], ['k{i..i}ll 96587', false], ['k{"i",}ll 96587', false],
+    ['echo "$d" &>/dev/null; k{i,}ll 96587', false, 'k{i,}ll 96587'], ['echo "$d" &>/dev/null k?ll 96587', false, '>/dev/null k?ll 96587'],
+    ["sh -c ': &>/dev/null kill 96587'", false, '>/dev/null kill 96587'], ['[[ -n <(kill 96587) ]]', false, '[[ -n <'],
+    ['[[ ( x )]]; ( k{i,}ll 96587 )', false, 'k{i,}ll 96587'],
     ['cat <<EOF\n{"body":"{\\"query\\":\\"query(\\$id:ID!){node}\\"}"}\nEOF', true],
   ]
   for (const wrapper of ['xargs', 'sudo', 'env', 'command', 'builtin', 'exec', 'nohup', 'timeout', 'nice', 'time', 'setsid']) cases.push([`${wrapper} kill 950`, false])

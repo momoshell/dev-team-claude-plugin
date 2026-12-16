@@ -1,6 +1,6 @@
-// Like `node -e` and scripts, deliberately hidden kill spellings are outside the
-// gate's scope, including quotes inside the command word (`k'i'll`) in an
-// `env -S` split string.
+// Like `node -e` and scripts, other deliberately hidden kill spellings are
+// outside the gate's scope, including quotes inside the command word (`k'i'll`)
+// in an `env -S` split string.
 import { spawnSync } from 'node:child_process'
 import { basename } from 'node:path'
 import { ASSIGNMENT, scanShell } from '../hooks/shell-tokenizer.mjs'
@@ -53,7 +53,7 @@ function skipWrapperOptions(args, globs, i, name, opaque, appendsArgs, signalArg
     if (flag?.test(arg)) continue
     if (name === 'xargs' && /^(?:--eof|--max-lines)(?:=|$)/.test(arg)) {
       // Bare optional flags take no value. Keep refusals for signal words and ambiguous globs.
-      if (!arg.includes('=') && (signalArg || globs.slice(i + 1).some(Boolean))) return false
+      if (!arg.includes('=') && (signalArg || globs.slice(i + 1).includes('wildcard'))) return false
       continue
     }
     if (valueFlag?.test(arg)) {
@@ -105,7 +105,9 @@ export function signalCommandResult(command, { root, processTable = readProcessT
   // allowing an opaque expansion; a command-position glob still needs checking without that word.
   const unquoted = command.replace(/['"\\]/g, '')
   const hasSignal = SIGNAL_WORD.test(unquoted) || hasSplitSignal(unquoted)
-  if (!hasSignal && !/[$`*?[]/.test(command)) return allow
+  // A brace alone used to take the fast allow path; don't add lexical refusals there.
+  const braceOnly = !hasSignal && !/[$`*?[]/.test(command)
+  if (braceOnly && !command.includes('{')) return allow
   let rows, refusedSegment
   function owned(pid) {
     const seen = new Set()
@@ -188,6 +190,7 @@ export function signalCommandResult(command, { root, processTable = readProcessT
       return false
     }
     return scanShell(text, 'signal', {
+      braceOnly,
       fail,
       nested: parse,
       segment: (words, { globs, piped, start, end }) => segment(words, globs, piped) ? null : fail(start, end),

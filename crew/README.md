@@ -813,9 +813,15 @@ reads shell command text only: `node -e`, `python -c` and other interpreters,
 a script file the seat writes and then runs, and aliases or functions defined
 in an earlier call can still signal any process. It guards against a seat
 stopping another lane's process by mistake; it does not contain a seat that
-means to. Like `node -e` and scripts, deliberately hidden kill spellings are
-outside the gate's scope, including quotes inside the command word (`k'i'll`)
-in an `env -S` split string.
+means to. The gate refuses unquoted brace or wildcard syntax in a segment's
+own command word. It also checks the wrapped command word when it can find it
+by parsing options for `command`, `env`, `nohup`, `time`, `timeout` or `xargs`.
+It does not check the wrapped word for this syntax after `sudo`, `builtin`,
+`exec`, `nice` or `setsid`, or in commands passed to `eval`. Brace and wildcard
+arguments to ordinary commands are allowed: `e{ch,}o ready` is refused, but
+`echo {a,b}` and `echo *.txt` are allowed. Like `node -e` and scripts, other
+deliberately hidden kill spellings are outside the gate's scope, including
+quotes inside the command word (`k'i'll`) in an `env -S` split string.
 
 ## Environment
 

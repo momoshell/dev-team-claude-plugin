@@ -16,10 +16,46 @@ function readOnlyEnd(text, index, quote) {
   return index
 }
 
+function readBraceHeredoc(text, index) {
+  let end = index + 2
+  const tabs = text[end] === '-'
+  if (tabs) end++
+  while (text[end] === ' ' || text[end] === '\t') end++
+  if (text[end] === '#') return null
+  const start = end
+  let delimiter = '', quote = null
+  for (; end < text.length; end++) {
+    const c = text[end], next = text[end + 1]
+    if (!quote && ' \t\n;|&<>()'.includes(c)) break
+    if (c === '\\' && (!quote || (quote === '"' && next !== undefined && '"\\$`\n'.includes(next)))) {
+      if (next === undefined) return null
+      if (next !== '\n') delimiter += next
+      end++
+    } else if (c === quote) quote = null
+    else if (!quote && (c === '"' || c === "'")) quote = c
+    else delimiter += c
+  }
+  return quote || end === start ? null : { delimiter, tabs, expand: false, end }
+}
+
+function readHeredocBody(text, end, { delimiter, tabs }, capture) {
+  let body = ''
+  while (end + 1 < text.length) {
+    const start = end + 1, newline = text.indexOf('\n', start)
+    end = newline < 0 ? text.length : newline
+    let line = text.slice(start, end)
+    if (tabs) line = line.replace(/^\t+/, '')
+    if (line === delimiter) return { found: true, body, end }
+    if (capture) body += line + '\n'
+  }
+  return { found: false, body, end }
+}
+
 // These modes describe the gates' existing lexical policies, not a full shell grammar.
 // A segment visitor returns null to continue, or its first refusal to stop the scan.
-export function scanShell(text, mode, { segment, fail, nested }) {
+export function scanShell(text, mode, { segment, fail, nested, braceOnly = false }) {
   const readOnly = mode === 'read-only', signal = mode === 'signal', operator = mode === 'operator'
+  braceOnly &&= signal
   const operatorRedirect = /\d*>>?|\d*</y
   let words = [], globs = [], token = '', started = false, quote = null
   let start = 0, literal = true, glob = false, piped = false, redirect = false, commentStart
@@ -34,7 +70,8 @@ export function scanShell(text, mode, { segment, fail, nested }) {
   }
   const close = (end, pipe = false) => {
     finish()
-    if (redirect) return fail(start, end)
+    if (redirect && !braceOnly) return fail(start, end)
+    redirect = false
     const result = segment(words, { start, end, literal, globs, piped })
     words = []; globs = []; literal = true; piped = pipe
     return result
@@ -49,7 +86,10 @@ export function scanShell(text, mode, { segment, fail, nested }) {
       if (c === '\n' || c === '\r') return readOnlyError(i, 'newline')
     }
     if (signal && c === '\\' && quote !== "'") {
-      if (++i >= text.length) return fail(start, text.length)
+      if (++i >= text.length) {
+        if (braceOnly) break
+        return fail(start, text.length)
+      }
       add(text[i]); continue
     }
     if (c === quote || (!quote && (c === '"' || c === "'"))) {
@@ -58,7 +98,8 @@ export function scanShell(text, mode, { segment, fail, nested }) {
       quote = quote ? null : c
       add(operator ? c : ''); continue
     }
-    if (signal && quote !== "'" && (c === '`' || (c === '$' && next === '('))) {
+    const processSub = braceOnly && !quote && next === '(' && (c === '<' || c === '>')
+    if (processSub || (signal && quote !== "'" && (c === '`' || (c === '$' && next === '(')))) {
       const backtick = c === '`', bodyStart = i + (backtick ? 1 : 2)
       let j = bodyStart, depth = 1, q = null
       for (; j < text.length; j++) {
@@ -69,11 +110,12 @@ export function scanShell(text, mode, { segment, fail, nested }) {
         if (backtick ? ch === '`' : ch === ')') { if (--depth === 0) break }
         else if (!backtick && ch === '(') depth++
       }
-      if (j >= text.length) return fail(start, text.length)
+      if (j >= text.length && !braceOnly) return fail(start, text.length)
       if (!nested(text.slice(bodyStart, j))) return false
       add(text.slice(i, j + 1)); i = j; continue
     }
     if (quote) { add(c); continue }
+    if (braceOnly && c === '&' && next === '>') { finish(); continue }
 
     // Braces in a word are not group delimiters (for example, crew/{*.mjs,loop.mjs}).
     const group = signal && (c === '(' || c === ')' || (!started && (c === '{' || c === '}') && /[\s;|&<>()]/.test(next ?? ' ')))
@@ -84,17 +126,14 @@ export function scanShell(text, mode, { segment, fail, nested }) {
       commentStart = undefined
       i += width - 1
       if (signal && c === '\n') for (const doc of heredocs.splice(0)) {
-        let found = false, body = ''
-        while (i + 1 < text.length) {
-          const end = text.indexOf('\n', i + 1), last = end < 0 ? text.length : end
-          let line = text.slice(i + 1, last)
-          if (doc.tabs) line = line.replace(/^\t+/, '')
-          i = last
-          if (line === doc.delimiter) { found = true; break }
-          body += line + '\n'
+        const { found, body, end } = readHeredocBody(text, i, doc, !braceOnly && doc.expand)
+        if (!found) {
+          if (!braceOnly) return fail(doc.start, doc.end)
+          // A suspected heredoc may be a shift. Keep scanning from the body start.
+          continue
         }
-        if (!found) return fail(doc.start, doc.end)
-        if (doc.expand && !nested(`echo "${body.replaceAll('"', '\\"')}"`, body)) return false
+        i = end
+        if (!braceOnly && doc.expand && !nested(`echo "${body.replace(/\\[\s\S]|"/g, (m) => m === '"' ? '\\"' : m)}"`, body)) return false
       }
       start = i + 1
       continue
@@ -110,14 +149,20 @@ export function scanShell(text, mode, { segment, fail, nested }) {
     }
     if (signal) {
       if (c === '<' && next === '<' && text[i + 2] !== '<') {
-        const match = text.slice(i).match(/^<<(-?)[ \t]*(?:'([^'\n]+)'|"([^"\n]+)"|([^\s;|&<>]+))/)
-        if (!match) return fail(start, i + 2)
-        heredocs.push({ delimiter: match[2] ?? match[3] ?? match[4], tabs: !!match[1], expand: match[4] !== undefined, start, end: i + match[0].length })
-        i += match[0].length - 1; continue
+        const match = braceOnly ? null : text.slice(i).match(/^<<(-?)[ \t]*(?:'([^'\n]+)'|"([^"\n]+)"|([^\s;|&<>]+))/)
+        const doc = braceOnly ? readBraceHeredoc(text, i) : match && {
+          delimiter: match[2] ?? match[3] ?? match[4], tabs: !!match[1], expand: match[4] !== undefined, end: i + match[0].length,
+        }
+        if (!doc) {
+          if (!braceOnly) return fail(start, i + 2)
+          i++; continue
+        }
+        heredocs.push({ ...doc, start })
+        i = doc.end - 1; continue
       }
       if (c === '<' || c === '>') {
         if (started && /^\d+$/.test(token)) { token = ''; started = false } else finish()
-        if (redirect) return fail(start, i + 1)
+        if (redirect && !braceOnly) return fail(start, i + 1)
         redirect = true
         if (next === c || next === '&' || next === '|') i++
         continue
@@ -128,7 +173,8 @@ export function scanShell(text, mode, { segment, fail, nested }) {
         if (end < 0) break
         i = end - 1; continue
       }
-      if ('*?['.includes(c)) glob = true
+      if ('*?['.includes(c)) glob = 'wildcard'
+      else if (c === '{' && text[i - 1] !== '$') glob ||= 'brace'
     }
     if (operator) {
       if (c === '<' || c === '>') finish()
@@ -142,7 +188,9 @@ export function scanShell(text, mode, { segment, fail, nested }) {
     if (c === ' ' || c === '\t') { finish(); continue }
     add(c)
   }
-  if (quote) return fail(start, text.length, 'unterminated quote')
-  if (heredocs.length) return fail(heredocs[0].start, heredocs[0].end)
+  if (!braceOnly) {
+    if (quote) return fail(start, text.length, 'unterminated quote')
+    if (heredocs.length) return fail(heredocs[0].start, heredocs[0].end)
+  }
   return close(commentStart ?? text.length)
 }

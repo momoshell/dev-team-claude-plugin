@@ -29,6 +29,8 @@ function braceExpands(text, index) {
       if (end >= text.length) return true
       j = end; continue
     }
+    // Substitutions run inside a brace word and may supply its comma; treat them as expanding.
+    if (c === '$' || c === '`' || c === '(' || ((c === '<' || c === '>') && text[j + 1] === '(')) return true
     if (' \t\n;|&<>()'.includes(c)) return false
     if (c === '{') depth++
     else if (c === '}' && --depth === 0) return expands

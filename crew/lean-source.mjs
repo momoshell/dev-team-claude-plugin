@@ -596,7 +596,7 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
         // Finish passes do not emit run-start. An operator decision or PR alone does not resume the run.
         if (runDied && (row.event === 'stage-start' || row.event === 'finish-ready'
           || (row.event === VERDICT_EVENT && ['done', 'stopped'].includes(row.status)))) runDied = false
-        if (!runDied && at !== null && row.event !== 'ci-progress') lastAt = at
+        if (!runDied && at !== null && row.event !== 'ci-progress' && row.event !== 'base-proof-discard') lastAt = at
       }
     }
     return { started_at, lastAt, unmeasuredEnd: inferredEndReason ?? (runDied ? diedReason : null) }

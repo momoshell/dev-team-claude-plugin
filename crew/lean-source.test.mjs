@@ -67,9 +67,17 @@ test('a lane listing reads each journal once and a warm listing rereads no uncha
 })
 
 
-test('a journal whose only row is a base-proof cleanup marker reads unknown, not running', () => {
-  const state = journalState([{ event: 'base-proof-discard', lane: 'l', stage: null, stoppedFor: 'seat-escalated', at: 1 }])
+test('a journal whose only row is a base-proof cleanup marker reads unknown, not running, with no end time', () => {
+  const marker = { event: 'base-proof-discard', lane: 'marker', stage: null, stoppedFor: 'seat-escalated', at: '2026-12-17T08:00:00.000Z' }
+  const state = journalState([marker])
   assert.deepEqual([state.status, state.running], ['unknown', false])
+  const root = scratchDir('lean-marker-'), crewRoot = join(root, 'crew'), archiveRoot = join(root, 'archive')
+  try {
+    lane(crewRoot, 'marker', [marker])
+    const run = createLeanSource({ crewRoot, archiveRoot, alive: () => false }).listRuns().find((r) => r.task_slug === 'marker')
+    assert.ok(run, 'the lane is listed')
+    assert.deepEqual([run.status, run.running, run.ended_at], ['unknown', false, null])
+  } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
 test('a warm listing rereads an archived journal whose last read failed', () => {

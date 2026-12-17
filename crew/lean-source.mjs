@@ -664,9 +664,12 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
     const state = runState(found, journal)
     const { last, status, reason, running, stop } = state
     const { ci, ciSnapshots } = summarizeCi(folded, found.spec.ciTimeoutMs, state)
-    // An interrupted pass may leave open starts behind when another pass begins.
+    // An interrupted pass may leave open starts behind when another pass begins. The death verdict
+    // recorded for the current run (crew/run-died.mjs) ends no pass: the stages it left open stay open.
+    const lastStop = rows.findLast((row) => row.event === VERDICT_EVENT && row.status === 'stopped')
+    const death = lastStop?.reason === 'run-died' ? lastStop : null
     const boundary = visualizerDetail ? rows.findLast((row, index) => row.event === 'run-start' || row.event === 'finish-ready'
-      || (row.event === VERDICT_EVENT && row.status === 'stopped')
+      || (row.event === VERDICT_EVENT && row.status === 'stopped' && row !== death)
       || (row.event === 'stage-start' && row.stage === 'republish-checkout')
       || (row.event === 'finish-decision' && !supersededReturn(rows, row, index))) : null
     const { phases, open_stages, open_phase_ids, latest_stage } = foldPhases(folded, ciSnapshots, null, visualizerDetail ? boundary?.index ?? 0 : undefined)

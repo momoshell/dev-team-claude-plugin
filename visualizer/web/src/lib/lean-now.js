@@ -58,7 +58,9 @@ function stopIndex(run, phases, passStart, rows) {
   // A CI stop's verdict names no stage; the CI wait it ended is the recorded evidence.
   if (run.status === 'stopped' && ciStopped(run)) return phases.findLastIndex((phase, i) => inPass(i) && phase.name === 'ci')
   if (run.status === 'stopped' && Array.isArray(rows)) {
-    const stage = text(rows.findLast((row) => row.event === 'verdict' && row.status === 'stopped')?.stage)
+    // A check stop after its rerun names its stage only in the observation (crew/loop.mjs stopAfterRerun).
+    const stop = rows.findLast((row) => row.event === 'verdict' && row.status === 'stopped')
+    const stage = text(stop?.stage) || text(stop?.observation?.stage)
     if (!stage) return -1
     const index = phases.findLastIndex((phase, i) => inPass(i) && phase.name === stage)
     return index >= 0 && stage === 'lead' ? enclosing(index) : index
@@ -329,8 +331,9 @@ export function leanLaneNow(run, runs, summary, nowMs) {
   const testingOutward = open.some(({ name }) => name === 'outward-check')
   const decision = state === 'Stopped' || state === 'Ready for operator'
   // crew finish refuses a lane with a recorded PR (finish-published); its fix is by hand on the open PR.
+  // Any pr row blocks finish; only a well-formed one gives a link.
   const recordedPr = summary.rows?.findLast((row) => row.event === 'pr' && row.pr && typeof row.pr === 'object' && !Array.isArray(row.pr))?.pr ?? null
-  const published = run.pr != null || recordedPr != null
+  const published = run.pr != null || summary.rows?.some((row) => row.event === 'pr') === true
   const ciStop = ciStopped(run)
   const manualCi = (decision || archived) && (ciStop || published)
   const chained = decision && run.overlap_chained === true

@@ -220,6 +220,30 @@ test('an archived lane with no terminal row reads stopped, never running, in lis
   } finally { rmSync(sandbox, { recursive: true, force: true }) }
 })
 
+test('a run that died keeps the stage it died in open, whether the death is inferred or journaled', async () => {
+  const { leanLaneNow } = await import('../visualizer/web/src/lib/lean-now.js')
+  const sandbox = scratchDir('lean-viz-')
+  try {
+    const crewRoot = join(sandbox, '.crew'), at = 1_700_000_000_000
+    const row = (minute, extra) => ({ at: at + minute * 60_000, ...extra })
+    const rows = [row(0, { event: 'run-start' }),
+      // An earlier pass stopped with a review start left open behind it.
+      row(1, { event: 'stage-start', stage: 'review' }), row(2, { event: 'verdict', stage: 'review', status: 'stopped', reason: 'seat-unmeasured' }),
+      row(3, { event: 'stage-start', stage: 'build' }), row(4, { event: 'stage-end', stage: 'build', outcome: { envelope: { status: 'done' } } }),
+      row(5, { event: 'stage-start', stage: 'outward-review' }), row(6, { event: 'stage-end', stage: 'outward-review', outcome: { envelope: { status: 'done' } } }),
+      row(7, { event: 'stage-start', stage: 'outward-check' })]
+    const death = row(9, { event: 'verdict', stage: null, status: 'stopped', reason: 'run-died', observation: { pid: 42 } })
+    for (const [name, journal] of [['inferred', rows], ['journaled', [...rows, death]]]) put(join(lane(crewRoot, name, journal), 'task', 'run.pid'), '42\n')
+    const runs = createLeanSource({ crewRoot, alive: () => false, visualizerDetail: true }).listRuns()
+    for (const name of ['inferred', 'journaled']) {
+      const run = runs.find((r) => r.task_slug === name)
+      assert.deepEqual([run.status, run.reason], ['stopped', 'run-died'], name)
+      assert.deepEqual(run.phases.filter(({ id }) => run.open_phase_ids.includes(id)).map(({ name }) => name), ['outward-check'], name)
+      assert.equal(leanLaneNow(run, [], { matched: true, items: [], passes: [], rows: [] }, at + 600_000).path.stopped, 'Final review', name)
+    }
+  } finally { rmSync(sandbox, { recursive: true, force: true }) }
+})
+
 test('VS2 listed check statuses match full journal rows', async () => {
   await withServer(async ({ crewRoot, get }) => {
     const cases = [

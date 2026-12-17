@@ -269,7 +269,7 @@ test('the progress line marks the stage the lane stopped in, and a nested lead t
   assert.equal(ciNow.command, null)
   // A local suite can stop with a CI-named reason; without that CI state it is not a CI stop.
   const localRed = leanLaneNow({ ...stopped, goal: 'a', reason: 'red-after-environment-rerun', phases: [plan, done, phase(11, 'suite', 'red', 7, 9)] }, [],
-    { matched: true, items: [], passes: [], rows: [{ index: 0, event: 'verdict', status: 'stopped', stage: 'suite', reason: 'red-after-environment-rerun' }] }, Date.parse(at(40)))
+    { matched: true, items: [], passes: [], rows: [{ index: 0, event: 'verdict', status: 'stopped', stage: null, reason: 'red-after-environment-rerun', observation: { stage: 'suite' } }] }, Date.parse(at(40)))
   assert.deepEqual([localRed.command, localRed.path.stopped], ['crew finish a', 'Checks'])
   // Once a PR is recorded, crew finish refuses (finish-published): no command is offered.
   const published = leanLaneNow({ ...stopped, reason: 'dirty-worktree', phases: ciPhases }, [], { matched: true, items: [], passes: [],
@@ -277,6 +277,10 @@ test('the progress line marks the stage the lane stopped in, and a nested lead t
   assert.equal(published.command, null)
   assert.match(published.next, /by hand/)
   assert.deepEqual(published.pr, { number: 7 })
+  // Any pr row makes crew finish refuse, even one whose payload gives no link.
+  const marker = leanLaneNow({ ...stopped, goal: 'a', reason: 'dirty-worktree', phases: ciPhases }, [], { matched: true, items: [], passes: [],
+    rows: [{ index: 0, event: 'pr', pr: [] }, { index: 1, event: 'verdict', status: 'stopped', stage: 'build', reason: 'dirty-worktree' }] }, Date.parse(at(40)))
+  assert.deepEqual([marker.command, marker.pr], [null, null])
   // A PR recorded by hand on a CI-gated lane is recorded, not ready to merge.
   const recorded = leanLaneNow({ ...ciRed, status: 'done', reason: null, pr_actor: 'operator', ci: null }, [], { matched: true, items: [], passes: [], rows: [] }, Date.parse(at(40)))
   assert.equal(recorded.headline, 'Finished: pull request recorded')
@@ -287,10 +291,21 @@ test('interim final review reports count as reported, not tested, until the batc
   const check = { id: 5, name: 'outward-check', status: 'running', started_at: '2026-12-17T09:00:00Z', recorded_end: false }
   const run = { adw_id: 'lean:o', goal: 'o', status: 'running', running: true, tier: 'build', max_outward_checks: 5, phases: [check], open_stages: ['outward-check'] }
   const interim = (id) => ({ event: 'envelope', stage: 'outward-check', outwardCheck: true, id, parsed: { details: { verdict: 'reproduced' } } })
-  const rows = [{ event: 'envelope', outwardReview: true, id: 'r1', report: { items: [{ summary: 'A retry uploads twice.' }, { summary: 'Cancel leaves a part.' }] } }, interim('c1'), interim('c2')]
+  const items = [{ summary: 'A retry uploads twice.' }, { summary: 'Cancel leaves a part.' }, { summary: 'A resume skips a part.' }]
+  const rows = [{ event: 'envelope', outwardReview: true, id: 'r1', report: { items } }, interim('c1'), interim('c2')]
     .map((row, index) => ({ index, ...row }))
-  const { outward } = leanLaneNow(run, [], { matched: true, items: [], passes: [], rows }, Date.parse('2026-12-17T09:10:00Z'))
+  const at = Date.parse('2026-12-17T09:10:00Z')
+  const outwardOf = (journal) => leanLaneNow(run, [], { matched: true, items: [], passes: [], rows: journal }, at).outward
+  const partial = outwardOf(rows.slice(0, 2))
+  assert.deepEqual([partial.tested, partial.reported], [null, 1])
+  assert.deepEqual(partial.meter, ['Reported', 'Next', 'Pending'])
+  const outward = outwardOf(rows)
   assert.deepEqual([outward.tested, outward.reported, outward.confirmed], [null, 2, 0])
-  assert.deepEqual(outward.meter, ['Reported', 'Reported'])
+  assert.deepEqual(outward.meter, ['Reported', 'Reported', 'Next'])
   assert.deepEqual(outward.attempts.map(({ label }) => label), ['Reported, awaiting verification', 'Reported, awaiting verification'])
+  // When the batch ends, its stage-end checks are the tested results and the reports are no longer counted.
+  const checks = [{ turnId: 'c1', verdict: 'reproduced' }, { turnId: 'c2', verdict: 'refuted' }, { turnId: 'c3', verdict: 'reproduced' }]
+  const ended = outwardOf([...rows, { index: rows.length, event: 'stage-end', stage: 'outward-check', outcome: { outwardId: 'r1', checks } }])
+  assert.deepEqual([ended.tested, ended.reported, ended.confirmed, ended.attempts.length], [3, 0, 2, 0])
+  assert.deepEqual(ended.meter, ['Tested', 'Tested', 'Tested'])
 })

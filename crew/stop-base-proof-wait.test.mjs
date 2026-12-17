@@ -96,6 +96,7 @@ test('a slow cleanup marker append does not delay cancelling a running prebuild'
   let cancelled = false, pid
   try {
     await Promise.race([markerWritten, going])
+    assert.ok(rows.some((r) => r.event === 'base-proof-discard'), `the stop wrote no cleanup marker: ${rows.map((r) => r.event)}`)
     assert.ok(existsSync(pidFile), `setup: the prebuild did not start: ${rows.map((r) => r.event)}`)
     pid = Number(readFileSync(pidFile, 'utf8'))
     for (let i = 0; i < 100 && !cancelled; i++) { cancelled = !alive(pid); if (!cancelled) await delay(50) }

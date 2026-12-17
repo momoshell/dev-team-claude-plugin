@@ -281,10 +281,11 @@ reports it as invalid, calibrate one.
    runs after `worktreeSetup` and before named tests are copied. `run` must pick
    up new or changed tests, recompiling as needed rather than replaying an old
    binary. Proof waits for build results only for entries selected by the
-   named tests and skips or cancels the rest. Unconsumed builds started before
+   named tests. Crew skips or cancels setup and builds for unselected entries,
+   but does not cancel a worktree add in progress. Proof and lane stops wait for
+   that add to finish or reach `proofTimeoutMs`. Unconsumed builds started before
    test selection can survive builder retries on the same base; a base move or
-   consumption discards them. There is no
-   build-side prebuild.
+   consumption discards them. There is no build-side prebuild.
 
    Rows without a warm build share a cold checkout. If a runnable row's build
    fails or is missing, all runnable rows fall back to that checkout. Each

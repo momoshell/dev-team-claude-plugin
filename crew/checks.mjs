@@ -267,17 +267,12 @@ function composeLaneMessage({ subject, body, closes, refs }) {
   return joinBlocks([withoutIssueTokens(subject), withoutIssueTokens(body), issueLines(closes, refs).join('\n')])
 }
 
-function cutNotesPrefix(characters, limit) {
+function cutNotesPrefix(notes, characters, limit) {
   const prefix = characters.slice(0, limit).join('')
-  let fence
-  for (const line of prefix.matchAll(/(?:^|(?<=[\r\n])) {0,3}(`{3,}|~{3,})([^\r\n]*)/g)) {
-    const [, mark, rest] = line
-    if (fence) {
-      if (mark[0] === fence[1][0] && mark.length >= fence[1].length && /^[ \t]*$/.test(rest)) fence = undefined
-    } else if (mark[0] === '~' || !rest.includes('`')) fence = line
-  }
-  // A generated closer could leave a list item and open a new top-level fence.
-  return fence ? prefix.slice(0, fence.index) : prefix
+  // Search the full notes even if the budget cuts through a marker.
+  const marker = notes.search(/```|~~~/)
+  if (marker === -1) return prefix
+  return prefix.slice(0, 1 + Math.max(notes.lastIndexOf('\r', marker), notes.lastIndexOf('\n', marker)))
 }
 
 export function composeLanePrBody({ body, closes, refs, builderNotes }) {
@@ -294,7 +289,7 @@ export function composeLanePrBody({ body, closes, refs, builderNotes }) {
   if (characters.length <= Math.min(limit, room)) return joinBlocks([prose, joinBlocks([heading, notes]), trailers])
 
   const cut = withoutIssueTokens(`Builder notes were cut. Full notes: \`${builderNotes.file}\`.`)
-  const prefix = cutNotesPrefix(characters, Math.max(0, Math.min(limit, room - [...cut].length - 2)))
+  const prefix = cutNotesPrefix(notes, characters, Math.max(0, Math.min(limit, room - [...cut].length - 2)))
   return joinBlocks([prose, joinBlocks([heading, prefix, cut]), trailers])
 }
 

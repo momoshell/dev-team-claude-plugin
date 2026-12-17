@@ -268,23 +268,48 @@ writeFileSync(process.argv[2], '<testsuite><testcase name="works">' + result + '
   writeFileSync(join(cwd, 'side'), 'build')
   for (const file of ['lib.test.mjs', 'other.test.mjs']) writeFileSync(join(cwd, file), '')
   for (const [status, reason] of [['red', 'exit-nonzero'], ['green', null], ['unmeasured', 'timeout'], ['unmeasured', 'missing-prebuilt-index']]) {
-    let proof, builds = 0, budget
-    const discovery = [], buildSignals = []
+    const missing = reason === 'missing-prebuilt-index'
+    const adding = Promise.withResolvers(), consumed = Promise.withResolvers()
+    let proof, builds = 0, budget, otherRoot
+    const discovery = [], buildSignals = [], commandFailures = []
     const f = fakes({ deps: { proveTests: async (input, deps) => {
-      const run = (spec) => {
+      const run = async (spec) => {
         if (spec.command === 'git' && ['rev-parse', 'ls-tree', 'cat-file'].includes(spec.args[1])) discovery.push(spec)
-        if (spec.command !== prebuild) return runSuite(spec)
+        if (spec.command !== prebuild) {
+          let result
+          if (missing && !otherRoot && spec.command === 'git' && spec.args[1] === 'worktree' && spec.args[2] === 'add') {
+            otherRoot = spec.args.at(-2)
+            adding.resolve()
+            await consumed.promise
+            result = await runSuite({ ...spec, signal: undefined })
+            if (spec.signal?.aborted && result.status === 'green') {
+              // Model a killed add: Git recorded the checkout, but its .git link was not written.
+              writeFileSync(join(otherRoot, '.git'), '')
+              result = { ...result, status: 'cancelled', reason: 'cancelled' }
+            }
+          } else result = await runSuite(spec)
+          if (result.status !== 'green') commandFailures.push({ command: spec.command, args: spec.args, result })
+          return result
+        }
         buildSignals.push(spec.signal)
-        if (spec.args[0] === 'other') return green()
         builds++; budget = spec.timeoutMs
         return { ...green(), status, reason }
       }
-      const tests = reason === 'missing-prebuilt-index' ? [{ file: 'other.test.mjs', title: 'works' }] : input.tests
+      const tests = missing ? [{ file: 'other.test.mjs', title: 'works' }] : input.tests
       const preparedBase = prepareBaseProof({ cwd, base, project, projectDir, timeoutMs, tests }, { runSuite: run })
+      if (missing) {
+        const consume = preparedBase.consume
+        preparedBase.consume = (selected, named, work) => consume(selected, named, (...args) => {
+          consumed.resolve()
+          return work(...args)
+        })
+        await adding.promise
+      }
       try { return proof = await proveTests({ ...input, cwd, base: 'HEAD', project, projectDir, timeoutMs }, { ...deps, preparedBase, runSuite: run }) }
       finally { await preparedBase.dispose() }
     } } })
-    assert.equal((await f.go()).status, 'done', reason)
+    const outcome = await f.go()
+    if (outcome.status !== 'done') assert.fail(JSON.stringify({ reason, outcome, verdict: f.rows.findLast((row) => row.event === 'verdict'), proof, commandFailures }, null, 2))
     assert.equal(proof.rows[0].base.state, 'red')
     assert.equal(proof.rows[0].build.state, 'green')
     assert.equal(proof.rows[0].proven, true)
@@ -293,7 +318,11 @@ writeFileSync(process.argv[2], '<testsuite><testcase name="works">' + result + '
     const check = f.rows.find((r) => r.event === 'check' && r.check === 'proof')
     assert.equal(check.result.status, 'green')
     assert.deepEqual(check.result.build, build)
-    assert.equal(builds, reason === 'missing-prebuilt-index' ? 0 : 1)
+    assert.equal(builds, missing ? 0 : 1)
+    if (missing) {
+      assert.equal(existsSync(otherRoot), false)
+      assert.equal(repoGit(cwd, 'worktree', 'list', '--porcelain').match(/^worktree /gm)?.length, 1)
+    }
     if (builds) assert.equal(budget, timeoutMs)
     assert.deepEqual(discovery.map(({ args }) => args.slice(1)), [['rev-parse', '--verify', '--end-of-options', 'HEAD^{commit}']])
     assert.ok(buildSignals.every((signal) => signal instanceof AbortSignal))
@@ -1227,7 +1256,7 @@ test('a judge reuses each roles pass on an unchanged recheck tree (#2412)', asyn
   assert.equal(f.inputs.length, 4)
   assert.deepEqual(f.rows.filter((r) => r.event === 'review-reused').map(({ role, tree, verdict }) => ({ role, tree, verdict })), ['reviewer', 'tech-lead', 'reviewer', 'tech-lead'].map((role) => ({ role, tree: 'e'.repeat(40), verdict: 'pass' })))
   assert.equal(f.rows.filter((r) => r.event === 'verdict' && r.status === 'reviewed').length, 2)
-  assert.match(f.seen.publish.body, /## Open points\n- should-fix: reviewer note \(lib.mjs:1\)\n  also raised as T1 \(should-fix\): tech-lead note/)
+  assert.match(f.seen.publish.body, /## Open points\n- should-fix R1: reviewer note \(lib.mjs:1\)\n  also raised as T1 \(should-fix\): tech-lead note/)
 })
 
 const EFFECTS = ['paths', 'commit', 'fetch', 'publish-paths', 'rebase', 'publish']
@@ -1945,7 +1974,7 @@ test('a finish consult distinguishes imported tech-lead findings from reviewer f
       assert.deepEqual(builderTurns(f).slice(1).map((turn) => turn.feedback), [expected.map((point) => ({ ...point, role: point === reviewerFix || point === hiddenFix ? 'reviewer' : 'tech-lead' }))], role)
       const open = f.rows[ready].body.split('## Open points\n')[1]?.split('\n\n')[0]
       const [first, ...repeats] = [...expected, ...(matching ? [consider] : [])]
-      assert.equal(open, [`- ${first.severity}: ${first.summary} (${first.location})`,
+      assert.equal(open, [`- ${first.severity}${repeats.length ? ` ${first.id}` : ''}: ${first.summary} (${first.location})`,
         ...repeats.map(({ id, severity, summary }) => `  also raised as ${id} (${severity}): ${summary}`)].join('\n'), role)
       assert.deepEqual(publishedOpenFindings([...rows, ...f.rows, { event: 'pr', stage: 'publish', pr: PR },
         { event: 'finish-decision', choice: 'accept' }], tier), expected, role)
@@ -2670,7 +2699,8 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
       assert.ok(body.includes(checked))
       const expectedPoints = finishHistory ? finishPoints.map(({ finding }) => finding) : matched ? [surviving, techFix, added] : conflict ? [surviving, added] : [surviving, resolved]
       const [first, ...repeats] = expectedPoints
-      const points = [docs.length ? `- should-fix ${first.id} (also outward D1, ${first.location}): ${first.summary}` : `- should-fix: ${first.summary} (${first.location})`,
+      const points = [docs.length ? `- should-fix ${first.id} (also outward D1, ${first.location}): ${first.summary}`
+        : `- should-fix${repeats.length ? ` ${first.id}` : ''}: ${first.summary} (${first.location})`,
         ...repeats.map(({ id, summary }) => `  also raised as ${id} (should-fix): ${summary}`)]
       if (matched) points.push(`  also raised as ${techConsider.id} (consider): ${techConsider.summary}`)
       points.push(...docs.map(({ summary, other }) => `- outward docs: ${summary} (${other})`))
@@ -4488,15 +4518,15 @@ test('the PR body states proof and suite honestly when no test is named, the lan
   const composed = composeLanePrBody({ ...publish, refs: [] })
   assert.equal(composed.split('## Builder notes\n\n')[1],
     `Fixes issue 42\n\n${'😀'.repeat(1_484)}\n\n${cutNotice}`)
-  for (const text of [
-    `- Checks:\n\n  \`\`\`sh\n  ${fixNotes}\n  \`\`\``,
-    `- \`\`\`sh\n  echo ok\n  \`\`\`\n\n${fixNotes}`,
-    `Checks:\n\n\`\`\`sh\n${fixNotes}\n\`\`\``,
+  for (const [text, prefix] of [
+    [`- Checks:\n\n  \`\`\`sh\n  ${fixNotes}\n  \`\`\``, '- Checks:\n\n'],
+    [`- \`\`\`sh\n  echo ok\n  \`\`\`\n\n\`\`\`\n${fixNotes}`, ''],
+    [`Checks:\n\n\`\`\`sh\n${fixNotes}\n\`\`\``, 'Checks:\n\n'],
+    [`Checks:\r\nText ~~~\r\n~~~\r\n${fixNotes}`, 'Checks:\r\n'],
+    [`Checks:\r${'😀'.repeat(1_491)}~~~\r${fixNotes}`, 'Checks:\r'],
   ]) {
     const body = composeLanePrBody({ ...publish, refs: [], builderNotes: { ...publish.builderNotes, text } })
-    const notes = body.split('## Builder notes\n\n')[1]
-    assert.doesNotMatch(notes, /^```/m)
-    assert.ok(notes.endsWith(`\n\n${cutNotice}`))
+    assert.equal(body.split('## Builder notes\n\n')[1], [prefix, cutNotice].filter(Boolean).join('\n\n'))
   }
 })
 

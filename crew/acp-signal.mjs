@@ -344,12 +344,26 @@ export function signalCommandResult(command, { root, processTable = readProcessT
       }
       return shell()
     }
+    const lockOrLog = name === 'flock' || name === 'script'
+    // A split can shift the lock or log file, so check any later candidate for shell text.
+    if (lockOrLog && facts[i]?.splits) {
+      for (let j = i + 1; j < args.length; j++) {
+        const option = /^(?:-[^-]*?c(.+)?|--command(?:=(.*))?)$/s.exec(args[j])
+        if (!option) continue
+        const text = option[1] ?? option[2] ?? args[j + 1]
+        if (text !== undefined && !parse(text, hops)) return false
+      }
+    }
     // util-linux script can take options after the log file; BSD script takes argv there.
     if ((name === 'script' && !seen.has('--')) || (name === 'flock' && /^(?:-c|--command(?:=|$))/.test(args[i + 1] ?? ''))) {
       const next = skipWrapperOptions(args, globs, facts, i + 1, name, false, false, seen)
       if (next === false || (next === true && !seen.has('-c'))) return next
     }
-    if (name === 'flock' || name === 'script') return seen.has('-c') ? shell() : Boolean(globs[i]) || argv(i + 1)
+    if (lockOrLog && seen.has('-c')) return shell()
+    if (lockOrLog || name === 'chroot' || name === 'taskset') {
+      if (facts[i]?.splits && !splitAllowed(args, globs, facts, i, false, false)) return false
+      return Boolean(globs[i]) || argv(i + 1)
+    }
     if (name === 'watch') return seen.has('-x') || seen.has('--exec') ? argv(i) : parse(args.slice(i).join(' '), hops)
     if (name === 'trap') return args.length < i + 2 || args[i] === '-' || !args[i] || parse(args[i], hops)
     if (name === 'alias') return args.slice(i).every((arg) => arg.indexOf('=') <= 0 || parse(arg.slice(arg.indexOf('=') + 1), hops))
@@ -359,7 +373,6 @@ export function signalCommandResult(command, { root, processTable = readProcessT
       const template = args.slice(i, end).join(' ')
       return parse(template.replace(/\{\d*(?:\/\/|\/\.?|\.|#|%)?\}/g, '_'), hops, template)
     }
-    if (name === 'chroot' || name === 'taskset') return Boolean(globs[i]) || argv(i + 1)
     return argv(i)
   }
   function commandAllowed(words, globs, facts, hops, piped, argv = false) {

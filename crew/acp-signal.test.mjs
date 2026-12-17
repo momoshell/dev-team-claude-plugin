@@ -175,6 +175,19 @@ test('signalCommandResult classifies kill forms and leaves other commands alone'
     ['echo "!" ready', true], ['env LABEL="$HOME" echo ready', true],
   ]
   for (const wrapper of ['xargs', 'sudo', 'env', 'command', 'builtin', 'exec', 'nohup', 'timeout', 'nice', 'time', 'setsid']) cases.push([`${wrapper} kill 950`, false])
+  for (const runner of ['flock $OPTS /tmp/lock', 'script $OPTS /dev/null', 'chroot $OPTS /rootfs', 'taskset $OPTS 0x1']) {
+    cases.push([`${runner} k?ll not-a-pid`, false])
+  }
+  cases.push(['true && flock $OPTS /tmp/lock k?ll not-a-pid', false, 'flock $OPTS /tmp/lock k?ll not-a-pid'])
+  for (const [name, operand] of [['flock', '/tmp/lock'], ['script', '/dev/null']]) {
+    cases.push([`${name} $OPTS ${operand} -c 'echo ready'`, true],
+      [`${name} $OPTS ${operand} --command='echo ready'`, true],
+      [`${name} $OPTS ${operand} -c 'k?ll not-a-pid'`, false, 'k?ll not-a-pid'],
+      [`${name} $OPTS ${operand} --command='k?ll not-a-pid'`, false, 'k?ll not-a-pid'],
+      [`${name} "$FILE" -c 'echo ready'`, true], [`${name} $OPTS ${operand} echo ready`, true])
+  }
+  cases.push(["flock $LOCK sh -c 'npm test'", true], ['flock $LOCK git -c user.name=x commit', true],
+    ['flock $LOCK grep -c x file', true])
   for (const [command, allowed, segment = command] of cases) {
     const reason = allowed ? null : `Refused segment: ${JSON.stringify(segment)}. ${SIGNAL_REFUSAL}`
     assert.deepEqual(signalCommandResult(command, { root: 901, processTable: () => table, refuseNested: true }), { allowed, reason }, command)

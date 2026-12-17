@@ -204,7 +204,7 @@ export function proofConfig(input) {
   return { entries: project.proof, worktreeSetup: project.worktreeSetup, projectDir }
 }
 
-export function scratchWorktree({ cwd, timeoutMs, runCommand, prefix, leaf, canonical, gitOptions = [], signal }) {
+export function scratchWorktree({ cwd, timeoutMs, runCommand, prefix, leaf, canonical, gitOptions = [], signal, probeAdd }) {
   const run = async (spec, runner = runCommand) => {
     const result = await runner(spec)
     if (result?.cleanup === 'unproven') tree.keep = true
@@ -224,14 +224,18 @@ export function scratchWorktree({ cwd, timeoutMs, runCommand, prefix, leaf, cano
       tree.added = result.status === 'green'
       return result
     },
-    async dispose(hasGit, probe, disposeCommand = runCommand) {
+    async dispose(disposeCommand = runCommand) {
       let path = tree.root
       try {
         if (tree.keep) throw new Error('command cleanup unproven')
         let registered = tree.added
         if (!registered && path) {
-          registered = probe ? await probe(path) : !!hasGit(join(path, '.git'))
-          if (registered !== true && registered !== false) throw new Error('worktree registration could not be measured')
+          // A failed add can leave an incomplete .git file or a registration without one.
+          if (signal || probeAdd) {
+            const list = await disposeCommand({ cwd, command: 'git', args: ['worktree', 'list', '--porcelain', '-z'], timeoutMs })
+            registered = list?.status === 'green' ? worktreeRegistered(list.stdout, path) : null
+            if (registered === null) throw new Error('worktree registration could not be measured')
+          } else registered = existsSync(join(path, '.git'))
         }
         // Two forces remove locked worktrees. Never delete under Git if removal failed.
         if (registered) {
@@ -249,7 +253,7 @@ export function scratchWorktree({ cwd, timeoutMs, runCommand, prefix, leaf, cano
 
 export function baseWorktree({ cwd, base, timeoutMs, runCommand, disposeCommand = runCommand, onWorktreeSetup, signal, config, canonical, probeAdd = false }) {
   // Use a checkout like the build's, so an environment difference (a missing .git, for one) cannot supply the red.
-  const tree = scratchWorktree({ cwd, timeoutMs, runCommand, prefix: 'crew-proof-', leaf: 'base', canonical, gitOptions: ['--no-replace-objects'], signal })
+  const tree = scratchWorktree({ cwd, timeoutMs, runCommand, prefix: 'crew-proof-', leaf: 'base', canonical, gitOptions: ['--no-replace-objects'], signal, probeAdd })
   let disposal
   const run = async (spec, runner) => tree.keep ? { ...unmeasured('cleanup-unproven'), stdout: '' } : tree.run(spec, runner)
   const ready = (async () => {
@@ -272,24 +276,21 @@ export function baseWorktree({ cwd, base, timeoutMs, runCommand, disposeCommand 
       if (setup.status !== 'green') return { ...unmeasured('setup-failed'), setupReason: reason }
     }
   }
-  // A failed add can leave an incomplete .git file or a registration without one.
-  const probe = signal || probeAdd ? async (root) => {
-    const list = await disposeCommand({ cwd, command: 'git', args: ['worktree', 'list', '--porcelain', '-z'], timeoutMs })
-    return list?.status === 'green' ? worktreeRegistered(list.stdout, root) : null
-  } : undefined
   const dispose = () => disposal ??= ready.then(async () => {
-    const failure = await tree.dispose(existsSync, probe, disposeCommand)
-    return failure ? { ...unmeasured('cleanup-unproven'), kept: failure.kept } : null
+    const failure = await tree.dispose(disposeCommand)
+    return failure ? { ...unmeasured('cleanup-unproven'), kept: failure.kept, detail: failure.error?.message } : null
   })
   return { ready, run, setup, dispose, get keep() { return tree.keep }, retire() { tree.keep = true } }
 }
 
 async function useBaseWorktree(options, work) {
-  const tree = baseWorktree(options)
+  const tree = baseWorktree({ ...options, canonical: true, probeAdd: true })
   const ready = await tree.ready
   let result = ready
   if (ready.root) try { result = await work({ ...ready, run: tree.run }, tree.setup) } catch { result = unmeasured('runner-threw') }
-  return await tree.dispose() ?? result
+  const cleanup = await tree.dispose()
+  if (cleanup && !ready.root) return { ...cleanup, cause: ready.reason }
+  return cleanup ?? result
 }
 
 export function withBaseWorktree(options, work) {
@@ -368,6 +369,12 @@ export function prepareBaseProof(input, deps = {}) {
   const output = proofOutput(), runCommand = proofCommand(output, lane, run)
   const filtered = tests !== undefined
   let consuming, disposal, unproven, cancelled = false
+  const pending = new Set()
+  const disposeJob = async (job) => {
+    const cleanup = await job.tree?.dispose()
+    pending.delete(job)
+    unproven ??= cleanup
+  }
   const jobs = Promise.resolve().then(() => {
     const builds = new Map()
     if (config.status || !HEX_OID.test(base)) return builds
@@ -381,12 +388,13 @@ export function prepareBaseProof(input, deps = {}) {
       // Compile serially, but never let one entry modify another's artifact checkout.
       job.ready = previous = previous.then(async () => {
         if (cancelled || job.controller.signal.aborted || unproven) return null
+        pending.add(job)
         const checkout = await buildEntry({ job, entry, i, tests, options: { cwd, base, timeoutMs, runCommand, onWorktreeSetup: deps.onWorktreeSetup, config } })
-        if (!checkout) unproven ??= await job.tree.dispose()
+        if (!checkout) await disposeJob(job)
         return checkout
       }).catch(async () => {
         job.failure = unmeasured('runner-threw')
-        unproven ??= await job.tree?.dispose()
+        await disposeJob(job)
         return null
       })
     }
@@ -395,13 +403,13 @@ export function prepareBaseProof(input, deps = {}) {
   const clean = async (builds) => {
     for (const job of builds.values()) {
       await job.ready
-      const cleanup = await job.tree?.dispose()
-      unproven ??= cleanup
+      await disposeJob(job)
     }
     return unproven ?? null
   }
   return {
     cwd, base, config, filtered, output,
+    get hasPendingWork() { return pending.size > 0 },
     ...(config.status ? { reason: config.reason, detail: config.detail } : {}),
     consume(selected, namedTests, work) {
       if (disposal || consuming) return undefined
@@ -614,7 +622,7 @@ export async function proveTests(input = {}, deps = {}) {
     const notRun = () => ({ state: null, reason: 'not-run' })
     rows = tests.map(({ file, title }) => ({ file, title, base: notRun(), build: notRun(), proven: false, reason: null }))
     const ctx = { cwd, rows, tests, baseRef, timeoutMs, runCommand, output, projectDir: config.projectDir }
-    const cold = (checkouts, failures) => useBaseWorktree({ cwd, base: baseRef, timeoutMs, runCommand, onWorktreeSetup: deps.onWorktreeSetup, config, canonical: !!checkouts }, async (fallback, setup) => {
+    const cold = (checkouts, failures) => useBaseWorktree({ cwd, base: baseRef, timeoutMs, runCommand, onWorktreeSetup: deps.onWorktreeSetup, config }, async (fallback, setup) => {
       const { entries } = fallback
       // A runnable build miss keeps the cold fallback; a rejected row does not discard another entry's build.
       if (checkouts?.size && tests.some((test) => {

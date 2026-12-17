@@ -201,8 +201,8 @@ async function calibrateEntry(entry, i, { tree, probe, run, projectDir }) {
 
 async function removeScratch(trees, rows) {
   for (const tree of trees) {
-    const failure = await tree.dispose((path) => lstatSync(path, { throwIfNoEntry: false }))
-    if (failure) rows.push({ match: 'cleanup', reason: `cleanup failed: ${failure.error.message}; kept ${failure.kept}` })
+    const failure = await tree.dispose()
+    if (failure) rows.push({ match: 'cleanup', reason: `cleanup-unproven: ${failure.error.message}; kept ${failure.kept}` })
   }
 }
 
@@ -240,7 +240,7 @@ export async function checkOnboarding({ checkout, draft, projectDir, crewRoot = 
     const proofTimeout = project.proofTimeoutMs ?? timeoutMs
     const run = (tree, command, args, timeoutMs = proofTimeout) => tree.run({ cwd: tree.root, command, args, timeoutMs })
     const open = async () => {
-      const tree = scratchWorktree({ cwd: checkout, timeoutMs, runCommand: runSuite, prefix: 'crew-onboard-', leaf: 'tree' })
+      const tree = scratchWorktree({ cwd: checkout, timeoutMs, runCommand: runSuite, prefix: 'crew-onboard-', leaf: 'tree', canonical: true, probeAdd: true })
       trees.push(tree)
       const add = await tree.add('HEAD')
       if (!tree.added) throw new Error(`worktree add: ${add.reason ?? add.status}`)

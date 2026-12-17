@@ -671,7 +671,8 @@ per build entry, speculatively alongside the builder. Proof waits for build
 results only for the named tests' first matching runners. Crew skips or cancels
 setup and builds for unselected entries, but does not cancel a worktree add in
 progress. Proof and lane stops wait for that add to finish or reach
-`proofTimeoutMs`. Unconsumed speculative builds can survive builder retries on
+`proofTimeoutMs`. Before that wait the journal gets a stateless
+`base-proof-discard` row; on a stop it names the stop reason in `stoppedFor`. Unconsumed speculative builds can survive builder retries on
 the same base. Crew disposes of them on consumption or a base move. Each runnable
 checkout gets `worktreeSetup`, including the shared cold checkout for rows
 without a warm build. If a runnable row's prebuild fails or is missing, runnable

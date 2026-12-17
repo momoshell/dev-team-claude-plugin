@@ -861,10 +861,13 @@ export async function runLoop(spec, deps = {}) {
   const startBaseProof = (base, tests) => {
     preparedBase = d.prepareBaseProof({ cwd, base, tests, lane: spec.id, timeoutMs: spec.proofTimeoutMs, ...proofPolicy }, { onWorktreeSetup, runSuite: d.run })
   }
-  const discardBaseProof = async () => {
+  // A started worktree add is not cancelled, so cleanup can wait up to proofTimeoutMs. Journal the wait first.
+  const discardBaseProof = async (stoppedFor = null) => {
     const previous = preparedBase
     preparedBase = undefined
-    return previous?.dispose()
+    if (!previous) return undefined
+    await emit('base-proof-discard', stoppedFor ? { stoppedFor } : {})
+    return previous.dispose()
   }
   let reviewRound = null
   const stop = async (reason, observation, stage = context.getStore() ?? null) => {
@@ -879,7 +882,7 @@ export async function runLoop(spec, deps = {}) {
       }
       return refusal((reviewRound.halt ??= halt).reason)
     }
-    const cleanup = await discardBaseProof()
+    const cleanup = await discardBaseProof(closed)
     const stopReason = cleanup?.reason ?? closed
     await emit('verdict', { status: 'stopped', reason: stopReason, observation: cleanup ? { ...cleanup, stoppedFor: closed, observation } : observation, stage, ...await checkpoint() })
     return refusal(stopReason)

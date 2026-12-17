@@ -4,7 +4,7 @@
 // the command word (`k'i'll`) in an `env -S` split string.
 import { spawnSync } from 'node:child_process'
 import { basename, matchesGlob } from 'node:path'
-import { ASSIGNMENT, scanShell } from '../hooks/shell-tokenizer.mjs'
+import { ASSIGNMENT, commandPrefix, scanShell } from '../hooks/shell-tokenizer.mjs'
 
 export const SIGNAL_REFUSAL = 'refused: this command may signal a process your own commands did not start, or the gate could not check who started it. Stop only processes your own commands started, by a pid you can read.'
 
@@ -30,6 +30,9 @@ const findAction = /^-(?:exec|execdir|ok|okdir)$/
 const findOperand = /^-(?:[aBcm]min|[aBcm]time|D|context|f|flags|fls|fprint0?|fstype|gid|group|i?(?:lname|name|path|regex|wholename)|inum|links|maxdepth|mindepth|newer(?:[aBcm][aBcmt])?|[aBcm]newer|perm|printf|samefile|size|type|uid|user|used|xtype)$/
 const suFlags = /^(?:-[flmpP]|--fast|--login|--preserve-environment|--pty)$/
 const suValue = '-[cgsGw]|--command|--session-command|--group|--shell|--supp-group|--whitelist-environment'
+const shellRunners = new Set(['flock', 'script', 'su', 'runuser'])
+const shellNames = new Set(['sh', 'bash', 'zsh'])
+const shellTextNames = new Set([...shellNames, ...shellRunners, 'watch', 'eval', 'trap', 'alias', 'parallel'])
 // Only consume options whose effect on the command position is known. In particular,
 // env -S and xargs replacement options can change which executable these words name.
 const wrapperOptions = new Map([
@@ -63,6 +66,8 @@ const runnerOptions = new Map([
   ['unshare', [/^(?:-[cfrCimnptUu]|--(?:fork|keep-caps|map-current-user|map-root-user|map-auto))$/, /^(?:-[RSGw]|--(?:map-group|map-groups|map-user|map-users|propagation|root|setgid|setuid|wd))$/, /^--(?:cgroup|ipc|kill-child|mount|mount-proc|net|pid|time|user|uts)$/]],
   ['watch', [/^(?:-[bcegptx]|--(?:beep|color|errexit|chgexit|precise|no-title|exec))$/, /^(?:-n|--interval)$/, /^(?:-d|--differences)$/]],
 ])
+
+const watchCommandNames = new Set([...SIGNAL_NAMES, ...shellTextNames, ...wrapperOptions.keys(), ...runnerOptions.keys(), 'find'])
 
 function findPatternsOnly(args, globs) {
   return !globs.some(Boolean) && !args.some((arg) => findAction.test(arg) || /[{}]/.test(arg))
@@ -115,7 +120,7 @@ function signalGlob(pattern) {
   })
 }
 
-function patternCanSignal(word, { protectedChars, patternChars, expansions }) {
+function patternCanMatch(word, { protectedChars, patternChars, expansions }, names = SIGNAL_NAMES) {
   if (word.length > 512) return true
   const ranges = [[0, word.length]], pending = []
   while (ranges.length) {
@@ -151,7 +156,7 @@ function patternCanSignal(word, { protectedChars, patternChars, expansions }) {
       for (const part of parts) pending.push(pattern.slice(0, start) + part + pattern.slice(end + 1))
     } else if (!pattern.endsWith('/')) {
       const glob = signalGlob(pattern)
-      if (SIGNAL_NAMES.some((name) => matchesGlob(name, glob))) return true
+      for (const name of names) if (matchesGlob(name, glob)) return true
     }
   }
   return false
@@ -161,16 +166,41 @@ function hasSignalArg(word) {
   return SIGNAL_WORD.test(word) || hasSplitSignal(word)
 }
 
-function splitAllowed(args, globs, facts, i, signalArg, checked) {
-  return checked || (!signalArg && !args.some((word, j) => j > i && globs[j] && patternCanSignal(word, facts[j])))
+function splitPatternsOnly(args, globs, facts, i, signalArg) {
+  return !signalArg && !args.some((word, j) => j > i && globs[j] && patternCanMatch(word, facts[j]))
 }
 
-// Return the next argument index, or a terminal verdict for an opaque option or lookup.
-function skipWrapperOptions(args, globs, facts, i, name, signalArg, appendsArgs, seen) {
+function payloadMaySignal(text) {
+  // Can't rule out words supplied by an expansion, decoded from escapes or made by extglob.
+  if (text.length > 512 || /[\\`]|\$['"{(\w?!@*#$-]|[?*+@!]\(/.test(text)) return true
+  // Inspect the raw text even past an unfinished quote or a lexical refusal. Quotes
+  // can delimit embedded text or join parts of one word, so consider both readings.
+  let budget = 64
+  for (const raw of text.split(/[\s;|&<>()]+/)) {
+    const parts = raw.split(/['"]/).filter(Boolean)
+    for (let start = 0; start < parts.length; start++) {
+      let word = ''
+      for (let end = start; end < parts.length; end++) {
+        word += parts[end]
+        if (SIGNAL_WORD.test(word)) return true
+        // Shell text can also follow '=' or a short command option in the same word.
+        const attached = /^-[^-]*?c(.+)$/.exec(word)?.[1]
+        for (const candidate of [word, ...word.split('=').slice(1), attached]) {
+          if (!candidate) continue
+          if (--budget < 0 || /\[[^\]]*$|\{[^}]*$/.test(candidate)) return true
+          const patternChars = new Set([...candidate.matchAll(/[*?[{]/g)].map(({ index }) => index))
+          if (patternChars.size && patternCanMatch(candidate, { patternChars })) return true
+        }
+      }
+    }
+  }
+  return false
+}
+
+// Return the next argument index, or a terminal verdict for a split, opaque option or lookup.
+function skipWrapperOptions(args, globs, facts, i, name, signalArg, appendsArgs, { seen, onSplit, onShell, end = args.length } = {}) {
   const [flag, valueFlag, optional] = wrapperOptions.get(name) ?? runnerOptions.get(name)
-  const shellOption = ['flock', 'script', 'su', 'runuser'].includes(name)
-  let split = false
-  for (; args[i]?.startsWith('-') && args[i] !== '-'; i++) {
+  for (; i < end && args[i]?.startsWith('-') && args[i] !== '-'; i++) {
     const arg = args[i]
     if (arg === '--') { seen?.set(arg, undefined); return i + 1 }
     if (name === 'command' && /^-[vV]$/.test(arg)) return !signalArg || !appendsArgs
@@ -179,7 +209,8 @@ function skipWrapperOptions(args, globs, facts, i, name, signalArg, appendsArgs,
       // Bare optional flags take no value. Keep refusals for signal words and ambiguous globs.
       if (!arg.includes('=') && (signalArg || globs.slice(i + 1).includes('wildcard'))) return false
       if (facts[i].splits) {
-        if (!(split = splitAllowed(args, globs, facts, i, signalArg, split))) return false
+        const verdict = onSplit?.(i)
+        if (verdict !== undefined) return verdict
       } else if (globs[i]) return !signalArg
       continue
     }
@@ -189,16 +220,24 @@ function skipWrapperOptions(args, globs, facts, i, name, signalArg, appendsArgs,
       const attached = long ? equals >= 0 : j + 1 < arg.length
       const optionalValue = optional?.test(option)
       if (valueFlag?.test(option) || optionalValue) {
-        const payload = shellOption && /^(?:-c|--command|--session-command)$/.test(option)
+        const payload = shellRunners.has(name) && /^(?:-c|--command|--session-command)$/.test(option)
         const value = attached ? arg.slice(long ? equals + 1 : j + 1) : optionalValue ? undefined : args[++i]
         if (!attached && !optionalValue && value === undefined) return !signalArg
-        if (facts[i]?.splits) {
-          if (!(split = splitAllowed(args, globs, facts, i, signalArg, split))) return false
-        } else if (!payload && globs[i]) return !signalArg
+        if (!facts[i]?.splits && !payload && globs[i] && !onShell) return !signalArg
         seen?.set(payload ? '-c' : option, value)
+        const shiftsPayload = payload && !(long && attached) && facts[i]?.splits
+        if (payload && onShell && !onShell(value, option, shiftsPayload ? i : undefined)) return false
+        if (facts[i]?.splits) {
+          const verdict = onSplit?.(i, shiftsPayload)
+          if (verdict !== undefined) return verdict
+        }
         break
       }
-      if (long || !flag?.test(option)) return facts[i].expands ? splitAllowed(args, globs, facts, i, signalArg, split) : !signalArg
+      if (long || !flag?.test(option)) {
+        if (onShell) return true // The split walk already checked later patterns.
+        if (facts[i].splits && onSplit) return onSplit(i) ?? true
+        return facts[i].expands ? splitPatternsOnly(args, globs, facts, i, signalArg) : !signalArg
+      }
       seen?.set(option, undefined)
     }
   }
@@ -218,7 +257,8 @@ export function signalCommandResult(command, { root, processTable = readProcessT
   const braceOnly = !hasSignal && !/[$`*?[]/.test(command)
   // Each dispatch needs at least a two-character command name, even in reparsed text.
   if (braceOnly && command.length < 2 * MAX_HOPS && !command.includes('{')) return allow
-  let rows, refusedSegment
+  let rows, refusedSegment, parseCalls = 0
+  const parsed = new Map()
   function owned(pid) {
     const seen = new Set()
     while (pid !== root) {
@@ -256,23 +296,74 @@ export function signalCommandResult(command, { root, processTable = readProcessT
       return rows.has(n) && owned(n)
     })
   }
-  function segment(words, globs, facts, piped, hops) {
-    let i = 0
-    while (i < words.length && (ASSIGNMENT.test(facts[i].raw) || ['if', 'then', 'elif', 'else', 'while', 'until', 'do', '!'].includes(facts[i].raw))) i++
-    return i ? commandAllowed(words.slice(i), globs.slice(i), facts.slice(i), hops, piped)
-      : commandAllowed(words, globs, facts, hops, piped)
+  function shellTextAllowed(text, hops, ambiguous, extraWatch = false) {
+    const saved = refusedSegment
+    if (parse(text, hops, undefined, false, extraWatch)) return true
+    if (!ambiguous || payloadMaySignal(text)) return false
+    refusedSegment = saved
+    return true
   }
-  function wrappedAllowed(words, globs, facts, signalArg, hops) {
-    let i = 0, appendsArgs = false, split = false
+  function shiftedPayloadAllowed(args, facts, i, hops) {
+    for (let j = i + 1; j < args.length; j++) {
+      if (!facts[j].splits && !args[j].startsWith('-')) return shellTextAllowed(args[j], hops, true)
+    }
+    return true
+  }
+  function shiftedShellAllowed(args, globs, facts, i, runner, hops, plain = false) {
+    for (let j = i + 1; j < args.length; j++) {
+      const word = args[j]
+      if (!word.startsWith('-')) {
+        plain ||= Boolean(word) && !globs[j] && !facts[j].expands
+        continue
+      }
+      // Each flag could be an option even if a previous word could take it as a value.
+      if (runner === 'flock' || runner === 'script') {
+        const option = /^(?:-[^-]*?c(.+)?|--command(?:=(.*))?)$/s.exec(word)
+        if (!option) continue
+        const text = option[1] ?? option[2] ?? args[j + 1]
+        if (text !== undefined && !shellTextAllowed(text, hops, plain)) return false
+        const valueIndex = option[1] === undefined ? j + 1 : j
+        if (option[2] === undefined && facts[valueIndex]?.splits && !shiftedPayloadAllowed(args, facts, valueIndex, hops)) return false
+      } else if (skipWrapperOptions(args, globs, facts, j, runner, false, false, {
+        end: j + 1,
+        onShell: (text, option, valueIndex) => shellTextAllowed(text, hops, plain && option !== '--session-command')
+          && (valueIndex === undefined || shiftedPayloadAllowed(args, facts, valueIndex, hops)),
+      }) === false) return false
+    }
+    return true
+  }
+  function splitAllowed(args, globs, facts, i, signalArg, hops, runner, shellOnly = false) {
+    if (!shellOnly && !splitPatternsOnly(args, globs, facts, i, signalArg)) return false
+    if (runner && !shiftedShellAllowed(args, globs, facts, i, runner, hops)) return false
+    if (shellOnly) return true
+    for (let j = i + 1; j < args.length; j++) {
+      const word = args[j], name = basename(word)
+      if (commandGlob(word, globs[j])) {
+        if (!patternCanMatch(word, facts[j], shellTextNames)) continue
+        for (const candidate of shellTextNames) {
+          if (patternCanMatch(word, facts[j], [candidate]) && !commandAllowed(
+            [candidate, ...args.slice(j + 1)], [false, ...globs.slice(j + 1)], facts.slice(j), hops, false, true, true,
+          )) return false
+        }
+      } else if (shellTextNames.has(name) && !commandAllowed(
+        args.slice(j), globs.slice(j), facts.slice(j), hops, false, true, true,
+      )) return false
+    }
+    return true
+  }
+  function wrappedAllowed(words, globs, facts, signalArg, hops, splitChecked, nonCommand) {
+    let i = 0, appendsArgs = false
+    const onSplit = (j) => splitChecked || splitAllowed(words, globs, facts, j, signalArg, hops)
     while (i < words.length) {
-      // After a split, the suffix check already covered possible signal words.
-      // Still follow a recognizable runner to check any shell text it consumes.
-      if (commandGlob(words[i], globs[i])) return split
-      if (globs[i] || /[$`{}]/.test(words[i])) return !signalArg
+      if (commandGlob(words[i], globs[i])) return false
+      const expandsCommand = !nonCommand && facts[i].splits
+      if (expandsCommand && !onSplit(i)) return false
+      if (!expandsCommand && (globs[i] || /[$`{}]/.test(words[i]))) return !signalArg
+      splitChecked ||= expandsCommand
       const name = basename(words[i++])
       if (SIGNAL_WORD.test(name)) return false
       if (!wrapperOptions.has(name)) {
-        if (!signalArg) return commandAllowed(words.slice(i - 1), globs.slice(i - 1), facts.slice(i - 1), hops, false, true)
+        if (!signalArg) return commandAllowed(words.slice(i - 1), globs.slice(i - 1), facts.slice(i - 1), hops, false, true, splitChecked, nonCommand)
         if (name === 'grep') return true
         // rg and find are only known searches when their arguments cannot turn on execution.
         if (name === 'rg') return !appendsArgs && !globs.slice(i).some(Boolean) && !words.slice(i).some((arg) => /^(?:--pre|--host)|[{}]/.test(arg))
@@ -282,33 +373,30 @@ export function signalCommandResult(command, { root, processTable = readProcessT
       // These wrappers used to be opaque, including for literal signal arguments.
       if (signalArg && ['builtin', 'exec', 'nice', 'setsid', 'sudo'].includes(name)) return false
       appendsArgs ||= name === 'xargs'
-      const next = skipWrapperOptions(words, globs, facts, i, name, signalArg, appendsArgs)
+      const next = skipWrapperOptions(words, globs, facts, i, name, signalArg, appendsArgs, { onSplit })
       if (typeof next === 'boolean') return next
-      split ||= facts.slice(i, next).some((word) => word.splits)
       i = next
       if (name === 'env' && words[i] === '-') i++
       if (name === 'env' || name === 'sudo' || name === 'time') {
         // Glob and brace matches keep the NAME= prefix, so the word stays an assignment.
-        // A splitting expansion triggers a check for signal words and later signal patterns.
-        // If that check passes, the walk continues.
+        // A splitting expansion can shift where the wrapped command starts.
         while (i < words.length) {
           if (name === 'time' && facts[i].raw === '!') { i++; continue }
           if (!ASSIGNMENT.test(name === 'time' ? facts[i].raw : words[i])) break
-          if (facts[i].splits && !(split = splitAllowed(words, globs, facts, i, signalArg, split))) return false
+          if (facts[i].splits) return onSplit(i)
           i++
         }
       }
       if (name === 'timeout') {
-        if (facts[i]?.splits) {
-          if (!(split = splitAllowed(words, globs, facts, i, signalArg, split))) return false
-        } else if (globs[i] || (!facts[i]?.expands && !/^(?:\d+(?:\.\d*)?|\.\d+)[smhd]?$/.test(words[i] ?? ''))) return !signalArg
+        if (facts[i]?.splits) return onSplit(i)
+        if (globs[i] || (!facts[i]?.expands && !/^(?:\d+(?:\.\d*)?|\.\d+)[smhd]?$/.test(words[i] ?? ''))) return !signalArg
         i++
       }
     }
     return !signalArg
   }
-  function runnerAllowed(name, args, globs, facts, hops) {
-    const argv = (start, end) => commandAllowed(args.slice(start, end), globs.slice(start, end), facts.slice(start, end), hops, false, true)
+  function runnerAllowed(name, args, globs, facts, hops, shellOnly) {
+    const argv = (start) => shellOnly || commandAllowed(args.slice(start), globs.slice(start), facts.slice(start), hops, false, true)
     if (name === 'eval') return parse(args.slice(args[0] === '--' ? 1 : 0).join(' '), hops)
     if (name === 'find') {
       for (let i = 0; i < args.length; i++) {
@@ -333,38 +421,65 @@ export function signalCommandResult(command, { root, processTable = readProcessT
     }
     const seen = new Map()
     const userShell = name === 'su' || name === 'runuser'
-    const i = skipWrapperOptions(args, globs, facts, userShell && args[0] === '-' ? 1 : 0, name, false, false, seen)
-    if (typeof i === 'boolean') return i
-    const shell = () => !seen.has('-c') || parse(seen.get('-c'), hops)
-    if (userShell) {
-      if (name === 'runuser' && (seen.has('-u') || seen.has('--user'))) return argv(i)
-      if (!seen.has('-c')) {
-        const next = skipWrapperOptions(args, globs, facts, i + 1, name, false, false, seen)
-        if (typeof next === 'boolean') return next
+    const userArgv = () => name === 'runuser' && (seen.has('-u') || seen.has('--user'))
+    const shell = () => !shellRunners.has(name) || !seen.has('-c') || parse(seen.get('-c'), hops)
+    let watchSplit = -1
+    const onSplit = (j, shiftsPayload) => {
+      if (watchSplit >= 0) return undefined
+      const runner = shellRunners.has(name) && !userArgv() && !(name === 'script' && seen.has('--')) ? name : undefined
+      if (!(userArgv() || shell()) || !splitAllowed(args, globs, facts, j, false, hops, runner, shellOnly)) return false
+      if (!userArgv() && shiftsPayload && !shiftedPayloadAllowed(args, facts, j, hops)) return false
+      // A known watch option still leaves text to check in its default mode.
+      if (name === 'watch') { watchSplit = j; return undefined }
+      return true
+    }
+    const options = { seen, onSplit }
+    const i = skipWrapperOptions(args, globs, facts, userShell && args[0] === '-' ? 1 : 0, name, false, false, options)
+    if (name === 'watch') {
+      if (i === false || (typeof i === 'number' && facts[i]?.splits && onSplit(i) === false)) return false
+      if (seen.has('-x') || seen.has('--exec')) return watchSplit >= 0 || i === true || argv(i)
+      if (i !== true && !parse(args.slice(i).join(' '), hops)) return false
+      if (watchSplit >= 0) for (let j = watchSplit + 1; j < args.length; j++) {
+        // A trailing quoted wildcard is data after two fixed operands: at most
+        // one of those operands can be consumed as an option value.
+        if (j === args.length - 1 && j > watchSplit + 2 && !globs[j] && /^[*?]+$/.test(args[j])
+          && [j - 2, j - 1].every((k) => args[k] && !args[k].startsWith('-') && !globs[k] && !facts[k].expands)) continue
+        if (j !== i && !shellTextAllowed(args.slice(j).join(' '), hops, true, true)) return false
       }
+      return true
+    }
+    if (typeof i === 'boolean') return i
+    if (userShell) {
+      if (userArgv()) return argv(i)
+      if (facts[i]?.splits) return onSplit(i)
+      const afterKnownShell = (j, shiftsPayload) => shell()
+        && (!shiftsPayload || shiftedPayloadAllowed(args, facts, j, hops))
+        && shiftedShellAllowed(args, globs, facts, j, name, hops)
+      const knownShell = seen.has('-c')
+      let splitVerdict
+      // If the command is already known, check splits without replacing its text.
+      const next = skipWrapperOptions(args, globs, facts, i + 1, name, false, false, knownShell ? {
+        onSplit: (j, shiftsPayload) => (splitVerdict = afterKnownShell(j, shiftsPayload)),
+      } : options)
+      if (typeof next === 'boolean') return splitVerdict ?? (knownShell ? shell() : next)
+      if (!userArgv() && facts[next]?.splits) return seen.has('-c') ? afterKnownShell(next) : onSplit(next)
       return shell()
     }
     const lockOrLog = name === 'flock' || name === 'script'
-    // A split can shift the lock or log file, so check any later candidate for shell text.
-    if (lockOrLog && facts[i]?.splits) {
-      for (let j = i + 1; j < args.length; j++) {
-        const option = /^(?:-[^-]*?c(.+)?|--command(?:=(.*))?)$/s.exec(args[j])
-        if (!option) continue
-        const text = option[1] ?? option[2] ?? args[j + 1]
-        if (text !== undefined && !parse(text, hops)) return false
-      }
-    }
+    if ((lockOrLog || name === 'chroot' || name === 'taskset') && facts[i]?.splits) return onSplit(i)
+    let start = i + 1
     // util-linux script can take options after the log file; BSD script takes argv there.
-    if ((name === 'script' && !seen.has('--')) || (name === 'flock' && /^(?:-c|--command(?:=|$))/.test(args[i + 1] ?? ''))) {
-      const next = skipWrapperOptions(args, globs, facts, i + 1, name, false, false, seen)
+    if ((name === 'script' && !seen.has('--')) || (name === 'flock' && /^(?:-c|--command(?:=|$))/.test(args[start] ?? ''))) {
+      const next = skipWrapperOptions(args, globs, facts, start, name, false, false, options)
       if (next === false || (next === true && !seen.has('-c'))) return next
+      if (typeof next === 'number') start = next
     }
+    if (lockOrLog && !globs[i] && facts[start]?.splits && !(name === 'script' && seen.has('--'))
+      && !shiftedShellAllowed(args, globs, facts, start, name, hops, true)) return false
     if (lockOrLog && seen.has('-c')) return shell()
     if (lockOrLog || name === 'chroot' || name === 'taskset') {
-      if (facts[i]?.splits && !splitAllowed(args, globs, facts, i, false, false)) return false
-      return Boolean(globs[i]) || argv(i + 1)
+      return Boolean(globs[i]) || (argv(i + 1) && (start === i + 1 || !facts[start]?.splits || argv(start)))
     }
-    if (name === 'watch') return seen.has('-x') || seen.has('--exec') ? argv(i) : parse(args.slice(i).join(' '), hops)
     if (name === 'trap') return args.length < i + 2 || args[i] === '-' || !args[i] || parse(args[i], hops)
     if (name === 'alias') return args.slice(i).every((arg) => arg.indexOf('=') <= 0 || parse(arg.slice(arg.indexOf('=') + 1), hops))
     if (name === 'parallel') {
@@ -375,22 +490,30 @@ export function signalCommandResult(command, { root, processTable = readProcessT
     }
     return argv(i)
   }
-  function commandAllowed(words, globs, facts, hops, piped, argv = false) {
+  function commandAllowed(words, globs, facts, hops, piped, argv = false, shellOnly = false, nonCommand = false) {
     if (!words.length) return true
     if (commandGlob(words[0], globs[0]) || (hasSignal && /[$`]/.test(words[0]))) return false
+    const split = !nonCommand && facts[0].splits
+    if (split && !shellOnly && !splitAllowed(words, globs, facts, 0, false, hops)) return false
     const name = basename(words[0])
     if (wrapperOptions.has(name) || runnerOptions.has(name) || name === 'eval' || name === 'find') {
       const args = words.slice(1)
       // A splitting expansion can carry a signal word from elsewhere in the text.
       if (hops <= 0 || (hasSignal && args.some((word) => /[$`]/.test(word)))) return false
       const signalArg = args.some(hasSignalArg)
-      if (wrapperOptions.has(name)) return wrappedAllowed(words, globs, facts, signalArg, hops)
+      if (wrapperOptions.has(name)) return wrappedAllowed(words, globs, facts, signalArg, hops, shellOnly || split, nonCommand)
       if (signalArg && refuseNested) return name === 'find' && findPatternsOnly(args, globs.slice(1))
-      return runnerAllowed(name, args, globs.slice(1), facts.slice(1), hops - 1)
+      return runnerAllowed(name, args, globs.slice(1), facts.slice(1), hops - 1, shellOnly)
     }
-    if (['sh', 'bash', 'zsh'].includes(name)) {
+    if (shellNames.has(name)) {
       const index = words.findIndex((word, i) => i > 0 && /^-[^-]*c/.test(word))
-      if (index >= 0 && words[index + 1] !== undefined && (hops <= 0 || !parse(words[index + 1], hops - 1))) return false
+      if (index >= 0) {
+        const attached = facts[index].splits && /^-[^-]*?c(.+)$/s.exec(words[index])?.[1]
+        const valueIndex = attached ? index : index + 1
+        const text = attached || words[valueIndex]
+        if (text !== undefined && (hops <= 0 || !parse(text, hops - 1)
+          || (facts[valueIndex].splits && !shiftedPayloadAllowed(words, facts, valueIndex, hops - 1)))) return false
+      }
     }
     // Runner argv retains its legacy literal policy; only shell segments check targets.
     if (argv) return true
@@ -417,14 +540,37 @@ export function signalCommandResult(command, { root, processTable = readProcessT
     refusedSegment ??= raw.trim()
     return false
   }
-  function parse(text, hops, original) {
+  function parse(text, hops, original, arithmetic = false, extraWatch = false) {
+    // Possible starts can rejoin the same shell text (for example nested eval or watch).
+    // Only reuse strict passes made with no more hops available, in the same lexical context.
+    const call = ++parseCalls, key = (arithmetic ? 'a' : 's') + text
+    if (parsed.get(key) <= hops) return true
+    let strict = true
     const fail = (start, end) => refuse(original ?? text.slice(start, end))
-    return scanShell(text, 'signal', {
+    const allowed = scanShell(text, 'signal', {
       braceOnly,
+      arithmetic,
       fail,
-      nested: (body, source) => hops > 0 ? parse(body, hops - 1, source) : refuse(source ?? body),
-      segment: (words, { globs, facts, piped, start, end }) => segment(words, globs, facts, piped, hops) ? null : fail(start, end),
+      nested: (body, source, inArithmetic) => hops > 0 ? parse(body, hops - 1, source, inArithmetic) : refuse(source ?? body),
+      segment: (words, { globs, facts, piped, start, end, nonCommand }) => {
+        let i = 0
+        while (i < words.length && commandPrefix(facts[i].raw)) i++
+        if (extraWatch && start === 0 && commandGlob(words[i], globs[i])
+          && !patternCanMatch(words[i], facts[i], watchCommandNames)) {
+          // An unrelated leading glob in an extra start can be data. Still check
+          // any following shell segments, and don't cache this as a strict pass.
+          strict = false
+          return null
+        }
+        const ok = i ? commandAllowed(words.slice(i), globs.slice(i), facts.slice(i), hops, piped, false, false, nonCommand)
+          : commandAllowed(words, globs, facts, hops, piped, false, false, nonCommand)
+        return ok ? null : fail(start, end)
+      },
     }) === null
+    // Don't retain every flat watch suffix, but keep recursive passes for this
+    // verdict: evicting them mid-walk can make nested starts repeat exponentially.
+    if (allowed && strict && (!extraWatch || call !== parseCalls)) parsed.set(key, hops)
+    return allowed
   }
   return parse(command, MAX_HOPS) ? allow : { allowed: false, reason: `Refused segment: ${JSON.stringify(refusedSegment)}. ${SIGNAL_REFUSAL}` }
 }

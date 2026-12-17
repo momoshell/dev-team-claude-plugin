@@ -884,6 +884,8 @@ The gate also checks commands in these runner forms:
 - `sh -c`, `bash -c` and `zsh -c` strings are checked as shell text, directly
   or after a listed wrapper or runner whose command the gate can locate.
   Other shells' `-c` strings, such as `dash -c` and `ksh -c`, are not checked.
+  Nor is `-c` text after a command word that is entirely an expansion, as in
+  `$SHELL -c`, unless `flock`, `script`, `su` or `runuser` could own the option.
   Shell text that contains `$`, a backtick or wildcard characters is refused
   when the gate cannot scan it, for example process substitution `<(...)`, a
   `<<<` here-string or a wildcard `case` pattern.
@@ -902,17 +904,29 @@ The gate also checks commands in these runner forms:
 - `trap` action strings, `alias` definitions and option-free GNU `parallel`
   templates with `:::` or `::::` are checked as shell text.
 
-The gate continues past quoted expansions in recognized option and assignment
-values, `timeout` durations and the operands before commands in `flock`,
-`script`, `chroot` and `taskset`. If an expansion can split into words, the gate
-refuses later patterns that can spell `kill`, `pkill` or `killall`. It checks
-runner shell text when it can locate it. After a splitting lock or log operand,
-it also checks the attached or following text of later words that look like
-`-c` or `--command` options.
-An option word that contains an expansion and stops the walk also triggers
-the check of later words. A bare expansion in the command position still stops
-the walk. Literal signal checks still apply when a value can split or an
-unrecognized option stops the walk.
+If an unquoted expansion can split into several words or none, the gate treats
+any later word as a possible command start. This applies to option values,
+wrapper assignments, `timeout` durations, the operands before commands in
+`flock`, `script`, `chroot`, `taskset`, `su` and `runuser`, and expansions in
+the command position itself. It does not apply to a splitting `trap` action
+operand. The gate refuses later patterns that can spell `kill`, `pkill` or
+`killall` and checks the shell text of possible commands.
+If a shifted `-c` or `--command` could belong to `flock`, `script`, `su` or
+`runuser` or to another command, including a command word that can split,
+the gate keeps a failed parse only if it cannot rule out a signal command
+anywhere in the text. It uses the same check on possible replacement text
+when a `-c` value can split away. Default `watch` keeps
+the strict check at its known start and checks joined text at later starts,
+where an unrelated leading glob can be data. Other unambiguous shell text
+keeps the strict check.
+A quoted expansion counts as one word, so the walk continues past it in the
+option values, assignments, durations and runner operands above. When an
+expansion supplies a single command word, quoting it avoids the split check,
+as in `"$RUN" tests/*`.
+An unrecognized literal option still stops the walk. An unrecognized option
+with an unquoted expansion triggers the full split check, including later
+shell text. With a quoted expansion, it triggers only the later pattern
+check. Literal signal checks still apply.
 The gate counts `"$@"` and `"${name[@]}"` as one word, though the shell can
 expand them to several.
 The gate refuses a chain deeper than 64 wrapper, runner or nested shell steps. `env -S`

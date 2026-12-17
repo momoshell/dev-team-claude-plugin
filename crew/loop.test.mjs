@@ -271,32 +271,35 @@ writeFileSync(process.argv[2], '<testsuite><testcase name="works">' + result + '
     const missing = reason === 'missing-prebuilt-index'
     const adding = Promise.withResolvers(), consumed = Promise.withResolvers()
     let proof, builds = 0, budget, otherRoot
-    const discovery = [], buildSignals = [], commandFailures = []
-    const f = fakes({ deps: { proveTests: async (input, deps) => {
-      const run = async (spec) => {
-        if (spec.command === 'git' && ['rev-parse', 'ls-tree', 'cat-file'].includes(spec.args[1])) discovery.push(spec)
-        if (spec.command !== prebuild) {
-          let result
-          if (missing && !otherRoot && spec.command === 'git' && spec.args[1] === 'worktree' && spec.args[2] === 'add') {
-            otherRoot = spec.args.at(-2)
-            adding.resolve()
-            await consumed.promise
-            result = await runSuite({ ...spec, signal: undefined })
-            if (spec.signal?.aborted && result.status === 'green') {
-              // Model a killed add: Git recorded the checkout, but its .git link was not written.
-              writeFileSync(join(otherRoot, '.git'), '')
-              result = { ...result, status: 'cancelled', reason: 'cancelled' }
-            }
-          } else result = await runSuite(spec)
-          if (result.status !== 'green') commandFailures.push({ command: spec.command, args: spec.args, result })
-          return result
-        }
-        buildSignals.push(spec.signal)
-        builds++; budget = spec.timeoutMs
-        return { ...green(), status, reason }
+    const discovery = [], buildSignals = [], commandFailures = [], roots = []
+    const run = async (spec) => {
+      if (spec.command === 'git' && ['rev-parse', 'ls-tree', 'cat-file'].includes(spec.args[1])) discovery.push(spec)
+      if (spec.command !== prebuild) {
+        const add = spec.command === 'git' && spec.args[1] === 'worktree' && spec.args[2] === 'add'
+        if (add) roots.push(spec.args.at(-2))
+        let result
+        if (missing && !otherRoot && add) {
+          otherRoot = spec.args.at(-2)
+          adding.resolve()
+          await consumed.promise
+          result = await runSuite({ ...spec, signal: undefined })
+          if (spec.signal?.aborted && result.status === 'green') {
+            // Model a killed add: Git recorded the checkout, but its .git link was not written.
+            writeFileSync(join(otherRoot, '.git'), '')
+            result = { ...result, status: 'cancelled', reason: 'cancelled' }
+          }
+        } else result = await runSuite(spec)
+        if (result.status !== 'green') commandFailures.push({ command: spec.command, args: spec.args, result })
+        return result
       }
+      buildSignals.push(spec.signal)
+      builds++; budget = spec.timeoutMs
+      return { ...green(), status, reason }
+    }
+    const f = fakes({ deps: { proveTests: async (input, deps) => {
       const tests = missing ? [{ file: 'other.test.mjs', title: 'works' }] : input.tests
-      const preparedBase = prepareBaseProof({ cwd, base, project, projectDir, timeoutMs, tests }, { runSuite: run })
+      const preparedBase = status === 'green' ? deps.preparedBase
+        : prepareBaseProof({ cwd, base, project, projectDir, timeoutMs, tests }, { runSuite: run })
       if (missing) {
         const consume = preparedBase.consume
         preparedBase.consume = (selected, named, work) => consume(selected, named, (...args) => {
@@ -306,8 +309,9 @@ writeFileSync(process.argv[2], '<testsuite><testcase name="works">' + result + '
         await adding.promise
       }
       try { return proof = await proveTests({ ...input, cwd, base: 'HEAD', project, projectDir, timeoutMs }, { ...deps, preparedBase, runSuite: run }) }
-      finally { await preparedBase.dispose() }
+      finally { if (status !== 'green') await preparedBase.dispose() }
     } } })
+    if (status === 'green') f.deps.prepareBaseProof = () => prepareBaseProof({ cwd, base, project, projectDir, timeoutMs, tests: [{ file: 'lib.test.mjs', title: 'works' }] }, { runSuite: run })
     const outcome = await f.go()
     if (outcome.status !== 'done') assert.fail(JSON.stringify({ reason, outcome, verdict: f.rows.findLast((row) => row.event === 'verdict'), proof, commandFailures }, null, 2))
     assert.equal(proof.rows[0].base.state, 'red')
@@ -319,6 +323,11 @@ writeFileSync(process.argv[2], '<testsuite><testcase name="works">' + result + '
     assert.equal(check.result.status, 'green')
     assert.deepEqual(check.result.build, build)
     assert.equal(builds, missing ? 0 : 1)
+    if (status === 'green') {
+      assert.equal(roots.length, 1, 'only the prepared checkout should be added')
+      assert.equal(existsSync(roots[0]), false)
+      assert.deepEqual(f.rows.filter((r) => r.event === 'base-proof-discard'), [])
+    }
     if (missing) {
       assert.equal(existsSync(otherRoot), false)
       assert.equal(repoGit(cwd, 'worktree', 'list', '--porcelain').match(/^worktree /gm)?.length, 1)

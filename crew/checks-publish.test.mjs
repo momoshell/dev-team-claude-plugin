@@ -303,7 +303,10 @@ test('rebaseBranch runs the regenerate command in a scratch worktree, so ignored
         assert.deepEqual(calls[1].args, list)
         assert.equal(calls[1].signal, undefined)
         assert.equal(worked, false)
-        assert.deepEqual(proof, { status: 'unmeasured', reason: 'cleanup-unproven', kept: root })
+        assert.deepEqual(proof, {
+          status: 'unmeasured', reason: 'cleanup-unproven', kept: root,
+          detail: 'worktree registration could not be measured', cause: 'exit-nonzero',
+        })
         assert.ok(existsSync(root))
       } finally { if (root) rmSync(dirname(root), { recursive: true, force: true }) }
     } else {

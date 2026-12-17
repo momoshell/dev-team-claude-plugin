@@ -1,12 +1,12 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { git, scratchDir } from '../test/helpers.mjs'
-import { prepareBaseProof, proveTests, testEvents, testState } from './proof.mjs'
+import { prepareBaseProof, proveTests, testEvents, testState, withBaseWorktree } from './proof.mjs'
 import { runSuite } from './checks.mjs'
-import { projectHash } from './onboard.mjs'
+import { checkOnboarding, projectHash } from './onboard.mjs'
 
 test('proveTests preserves suspension credit across runner and cleanup results', async () => {
   for (const kind of ['node', 'configured', 'absence', 'setup-failed', 'timeout', 'cleanup-failed', 'unknown']) {
@@ -52,17 +52,18 @@ test('proveTests preserves suspension credit across runner and cleanup results',
 })
 
 test('a proof whose runner returns no stream reports it as uncaptured, not empty (#2410)', async () => {
-  const cwd = scratchDir('proof-uncaptured-')
-  {
-    const tests = [{ file: 'a.test.mjs', title: 'a' }]
+  const cwd = scratchDir('proof-uncaptured-'), prior = process.env.TMPDIR
+  const tests = [{ file: 'a.test.mjs', title: 'a' }]
+  try {
+    process.env.TMPDIR = cwd
     const thrown = await proveTests({ cwd, tests }, { runSuite: async () => { throw new Error('boom') } })
-    assert.equal(thrown.reason, 'runner-threw')
+    assert.equal(thrown.reason, 'cleanup-unproven')
     assert.equal(thrown.stdout, null)
     assert.equal(thrown.stderr, null)
-    const partial = await proveTests({ cwd, tests }, { runSuite: async () => ({ status: 'unmeasured', reason: 'timeout', stderr: 'late' }) })
+    const partial = await proveTests({ cwd, tests }, { runSuite: async ({ args }) => ({ status: 'unmeasured', reason: 'timeout', ...(args.includes('add') ? { stderr: 'late' } : {}) }) })
     assert.equal(partial.stdout, null)
     assert.equal(partial.stderr, 'late')
-  }
+  } finally { if (prior === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = prior }
 })
 
 test('failed proofs retain captured output from Node runners, configured runners and setup (#2410)', async () => {
@@ -811,18 +812,102 @@ test('a timed-out test file is unmeasured on its own rows and rows in other file
   }
 })
 
-// MUTATION: only remove tmp when the worktree was added.
+// MUTATION: decide whether to remove the failed add by looking at .git instead of Git's registrations.
 test('a failed git worktree add is unmeasured, runs no test and leaves no temp dir', async () => {
-  const cwd = scratchDir('proof-add-'), tmp = scratchDir('proof-tmp-'), prior = process.env.TMPDIR
+  const cwd = scratchDir('proof-add-'), scratch = scratchDir('proof-tmp-'), prior = process.env.TMPDIR
+  const tmp = join(scratch, 'tmp'), alias = join(scratch, 'alias'), path = process.env.PATH
+  mkdirSync(tmp); symlinkSync(tmp, alias)
   git(cwd, 'init', '-q'); writeFileSync(join(cwd, 'old'), 'base')
   git(cwd, 'add', '.'); git(cwd, '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-qm', 'base')
+  const base = git(cwd, 'rev-parse', 'HEAD').trim(), tests = [{ file: 'x.test.mjs', title: 'x' }]
+  const list = ['worktree', 'list', '--porcelain', '-z'], before = git(cwd, ...list), timeoutMs = 5_000
   try {
-    process.env.TMPDIR = tmp
-    const result = await proveTests({ cwd, base: 'no-such-ref', tests: [{ file: 'x.test.mjs', title: 'x' }] })
+    process.env.TMPDIR = alias
+    const result = await proveTests({ cwd, base: 'no-such-ref', tests })
     assert.equal(result.status, 'unmeasured'); assert.equal(result.reason, 'exit-nonzero')
     for (const row of result.rows) assert.equal(row.base.reason, 'not-run')
     assert.deepEqual(readdirSync(tmp), [])
-  } finally { if (prior === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = prior }
+
+    for (const cold of [true, false]) for (const mode of ['registered', 'partial', 'truncated', 'remove-failed']) {
+      const calls = [], failedAdd = { status: 'unmeasured', reason: 'timeout', stdout: '', stderr: 'add timed out' }
+      let root, link, add, worked = false
+      const runCommand = async (spec) => {
+        calls.push(spec)
+        if (spec.args[2] === 'add') {
+          root = spec.args.at(-2)
+          if (mode === 'partial') {
+            mkdirSync(root); writeFileSync(join(root, '.git'), '')
+          } else {
+            add = await runSuite(spec)
+            if (add.status !== 'green') return add
+            link = readFileSync(join(root, '.git'))
+            rmSync(join(root, '.git'))
+          }
+          return failedAdd
+        }
+        if (spec.args[1] === 'list' && mode === 'truncated') return { status: 'green', stdout: before.slice(0, -1) }
+        if (spec.args[1] === 'remove') {
+          if (mode === 'remove-failed') return { status: 'red', reason: 'exit-nonzero' }
+          // Git on this host requires a .git link even with two forces.
+          if (link) writeFileSync(join(root, '.git'), link)
+        }
+        return runSuite(spec)
+      }
+      try {
+        const options = { cwd, base, timeoutMs }
+        const result = cold ? await proveTests({ ...options, tests }, { runSuite: runCommand })
+          : await withBaseWorktree({ ...options, runCommand }, () => { worked = true })
+        assert.equal(add?.status, mode === 'partial' ? undefined : 'green', mode)
+        const remove = ['worktree', 'remove', '--force', '--force', root]
+        assert.deepEqual(calls.slice(1).map(({ command, args, cwd, timeoutMs, signal }) => [command, args, cwd, timeoutMs, signal]),
+          [list, ...(['registered', 'remove-failed'].includes(mode) ? [remove] : [])].map((args) => ['git', args, cwd, timeoutMs, undefined]), mode)
+        assert.equal(dirname(dirname(root)), realpathSync(tmp), mode)
+        assert.equal(worked, false)
+        if (cold) assert.deepEqual([result.rows[0].base.reason, result.rows[0].build.reason], ['not-run', 'not-run'])
+        const kept = mode === 'truncated' || mode === 'remove-failed'
+        assert.deepEqual([result.status, result.reason, result.kept], ['unmeasured', kept ? 'cleanup-unproven' : 'timeout', kept ? root : undefined], mode)
+        if (kept) {
+          assert.equal(result.cause, 'timeout', mode)
+          assert.equal(result.detail, mode === 'truncated' ? 'worktree registration could not be measured' : 'exit-nonzero', mode)
+          assert.ok(existsSync(root), mode)
+          assert.ok(git(cwd, ...list).includes(`worktree ${root}\0`), mode)
+        } else {
+          assert.deepEqual(readdirSync(tmp), [], mode)
+          assert.equal(git(cwd, ...list), before, mode)
+        }
+      } finally {
+        if (root) rmSync(dirname(root), { recursive: true, force: true })
+        git(cwd, 'worktree', 'prune', '--expire', 'now')
+      }
+    }
+
+    const draft = join(scratch, 'draft.json'), projectDir = join(scratch, 'project'), bin = join(scratch, 'bin')
+    const gitPath = execFileSync('which', ['git'], { encoding: 'utf8' }).trim()
+    mkdirSync(bin); writeFileSync(draft, JSON.stringify({ suite: 'npm test', proof: [] }))
+    writeFileSync(join(bin, 'git'), `#!/bin/sh
+case "$1 $2" in
+  'worktree add') "${gitPath}" "$@" || exit $?; rm "$5/.git"; exit 1 ;;
+  'worktree remove') exit 1 ;;
+esac
+exec "${gitPath}" "$@"
+`, { mode: 0o755 })
+    process.env.PATH = `${bin}:${path}`
+    const onboard = await checkOnboarding({ checkout: cwd, draft, projectDir, timeoutMs })
+    assert.equal(onboard.status, 'red')
+    const [checkout] = readdirSync(tmp)
+    assert.ok(checkout, 'onboarding must retain the checkout when removal fails')
+    const root = join(realpathSync(tmp), checkout, 'tree')
+    assert.deepEqual(onboard.rows, [{ match: 'draft', reason: 'worktree add: exit-nonzero' },
+      { match: 'cleanup', reason: `cleanup-unproven: exit-nonzero; kept ${root}` }])
+    assert.ok(existsSync(root)); assert.ok(!existsSync(join(root, '.git')))
+    assert.ok(git(cwd, ...list).includes(`worktree ${root}\0`))
+    assert.equal(existsSync(join(projectDir, 'project.json')), false)
+  } finally {
+    if (prior === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = prior
+    if (path === undefined) delete process.env.PATH; else process.env.PATH = path
+    rmSync(tmp, { recursive: true, force: true })
+    git(cwd, 'worktree', 'prune', '--expire', 'now')
+  }
 })
 
 test('proof imports only builtins and its pinned check runner and leaves', () => {

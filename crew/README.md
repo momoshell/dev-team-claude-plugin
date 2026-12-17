@@ -671,15 +671,18 @@ per build entry, speculatively alongside the builder. Proof waits for build
 results only for the named tests' first matching runners. Crew skips or cancels
 setup and builds for unselected entries, but does not cancel a worktree add in
 progress. Proof and lane stops wait for that add to finish or reach
-`proofTimeoutMs`. When the loop discards the prepared checkouts (on a stop,
-replan, restart, base move or after proof), it first starts a stateless
-`base-proof-discard` row; on a stop the row names the reason in `stoppedFor`.
-Proof's own wait for a selected checkout writes no such row. Unconsumed speculative builds can survive builder retries on
-the same base. Crew disposes of them on consumption or a base move. Each runnable
-checkout gets `worktreeSetup`, including the shared cold checkout for rows
-without a warm build. If a runnable row's prebuild fails or is missing, runnable
-rows fall back together to the cold checkout; setup and cleanup failures are
-not bypassed. Builds use the effective `proofTimeoutMs`. Only the qualifying
+`proofTimeoutMs`. If a prepared checkout still needs disposal or an add or
+prebuild is still running, the loop starts a stateless `base-proof-discard` row
+before waiting for discard. On a stop the row names the reason in `stoppedFor`.
+Proof's own wait for a selected checkout writes no such row, and neither does
+discard after proof has removed the checkouts. A checkout kept after failed
+cleanup is reported as `cleanup-unproven` without a new discard row.
+Unconsumed speculative builds can survive builder retries on the same base.
+Crew disposes of them on consumption or a base move. Each runnable checkout
+gets `worktreeSetup`, including the shared cold checkout for rows without a warm
+build. If a runnable row's prebuild fails or is missing, runnable rows fall back
+together to the cold checkout; setup and cleanup failures are not bypassed. Builds
+use the effective `proofTimeoutMs`. Only the qualifying
 timeout retry re-prepares at the doubled, capped budget. There is no build-side
 prebuild.
 
@@ -900,12 +903,16 @@ The gate also checks commands in these runner forms:
   templates with `:::` or `::::` are checked as shell text.
 
 The gate continues past quoted expansions in recognized option and assignment
-values and `timeout` durations. If an expansion can split into words, the gate
-still checks shell text passed to recognized runners and refuses later patterns
-that can spell `kill`, `pkill` or `killall`. An option word that contains an
-expansion and stops the walk also triggers the check of later words. A bare
-expansion in the command position still stops the walk. Literal signal checks
-still apply when a value can split or an unrecognized option stops the walk.
+values, `timeout` durations and the operands before commands in `flock`,
+`script`, `chroot` and `taskset`. If an expansion can split into words, the gate
+refuses later patterns that can spell `kill`, `pkill` or `killall`. It checks
+runner shell text when it can locate it. After a splitting lock or log operand,
+it also checks the attached or following text of later words that look like
+`-c` or `--command` options.
+An option word that contains an expansion and stops the walk also triggers
+the check of later words. A bare expansion in the command position still stops
+the walk. Literal signal checks still apply when a value can split or an
+unrecognized option stops the walk.
 The gate counts `"$@"` and `"${name[@]}"` as one word, though the shell can
 expand them to several.
 The gate refuses a chain deeper than 64 wrapper, runner or nested shell steps. `env -S`

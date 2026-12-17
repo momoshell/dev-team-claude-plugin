@@ -866,7 +866,7 @@ export async function runLoop(spec, deps = {}) {
     const previous = preparedBase
     preparedBase = undefined
     if (!previous) return undefined
-    if (!(previous.config?.entries ?? []).some((entry) => entry.build)) return previous.dispose()
+    if (!previous.hasPendingWork) return previous.dispose()
     // Start the row first, but do not let a slow append delay cancelling setup and builds.
     const [, cleanup] = await Promise.all([emit('base-proof-discard', stoppedFor ? { stoppedFor } : {}), previous.dispose()])
     return cleanup

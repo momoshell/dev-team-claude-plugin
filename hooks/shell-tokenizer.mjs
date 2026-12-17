@@ -1,4 +1,5 @@
 export const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/
+export const commandPrefix = (word) => ASSIGNMENT.test(word) || /^(?:if|then|elif|else|while|until|do|!)$/.test(word)
 
 function separatorWidth(c, next, mode) {
   if (c === '|' || c === '&') return next === c ? 2 : c === '|' || mode === 'signal' ? 1 : 0
@@ -198,7 +199,7 @@ function readAnsiEscape(text, i) {
 
 // These modes describe the gates' existing lexical policies, not a full shell grammar.
 // A segment visitor returns null to continue, or its first refusal to stop the scan.
-export function scanShell(text, mode, { segment, fail, nested, braceOnly = false }) {
+export function scanShell(text, mode, { segment, fail, nested, braceOnly = false, arithmetic = false }) {
   const readOnly = mode === 'read-only', signal = mode === 'signal', operator = mode === 'operator'
   braceOnly &&= signal
   const operatorRedirect = /\d*>>?|\d*</y
@@ -208,6 +209,7 @@ export function scanShell(text, mode, { segment, fail, nested, braceOnly = false
   let start = 0, literal = true, glob = false, piped = false, redirect = false, commentStart
   let i = 0, tokenStart = 0, protectedChars, patternChars, expansions, expands = false, splits = false
   let pendingAmp = false, ampRedirect = false, parameterDepth = 0, ansiNul = false
+  let dataEnd = -1, condition = false
   const heredocs = [], parameters = [], unquotedParameters = []
   // The suffix matcher works on cooked offsets, and only inspects unquoted operands.
   const markExpansion = (end, operand = false) => {
@@ -235,8 +237,13 @@ export function scanShell(text, mode, { segment, fail, nested, braceOnly = false
         // and bash reads it as an argument, so a brace there cannot build a command word.
         words.push(token)
         if (signal) {
+          const raw = rawWord()
+          if (condition && raw === ']]') {
+            condition = false
+            dataEnd = tokenStart // The segment containing ]] is still condition data.
+          } else if (!condition && !arithmetic && start > dataEnd && raw === '[[' && facts.every((fact) => commandPrefix(fact.raw))) condition = true
           globs.push(ampRedirect && !words[1] && glob === 'brace' ? false : glob)
-          facts.push({ raw: rawWord(), protectedChars, patternChars, expansions, expands, splits })
+          facts.push({ raw, protectedChars, patternChars, expansions, expands, splits })
         }
       }
       redirect = false
@@ -247,7 +254,8 @@ export function scanShell(text, mode, { segment, fail, nested, braceOnly = false
     finish()
     if (redirect && !braceOnly) return fail(start, end)
     redirect = false
-    const result = segment(words, { start, end, literal, globs, piped, ...(signal && { facts }) })
+    const nonCommand = arithmetic || start <= dataEnd || condition
+    const result = segment(words, { start, end, literal, globs, piped, ...(signal && { facts, nonCommand }) })
     words = []; globs = []; facts = []; literal = true; piped = pipe
     ampRedirect = pendingAmp; pendingAmp = false
     return result
@@ -309,9 +317,12 @@ export function scanShell(text, mode, { segment, fail, nested, braceOnly = false
     const processSub = braceOnly && !quote && !parameters.length && next === '(' && (c === '<' || c === '>')
     if (processSub || (signal && quote !== "'" && (c === '`' || (c === '$' && next === '(')))) {
       const backtick = c === '`', bodyStart = i + (backtick ? 1 : 2)
-      const j = readSubstitutionEnd(text, bodyStart, backtick, c === '$' && text[bodyStart] === '(')
+      const possibleArithmetic = c === '$' && text[bodyStart] === '('
+      const j = readSubstitutionEnd(text, bodyStart, backtick, possibleArithmetic)
       if (j < 0 || (j >= text.length && !braceOnly)) return fail(start, text.length)
-      if (!nested(text.slice(bodyStart, j))) return false
+      const inArithmetic = possibleArithmetic && text[j] === ')' && text[j - 1] === ')'
+        && readSubstitutionEnd(text, bodyStart + 1, false, true) === j - 1
+      if (!nested(text.slice(bodyStart, j), undefined, inArithmetic)) return false
       if (crossesApostrophe(parameter, i, j)) return fail(start, text.length)
       if (!processSub) markExpansion(token.length + j + 1 - i)
       add(text.slice(i, j + 1), true); i = j; continue
@@ -352,8 +363,19 @@ export function scanShell(text, mode, { segment, fail, nested, braceOnly = false
     const group = signal && (c === '(' || c === ')' || (!started && (c === '{' || c === '}') && /[\s;|&<>()]/.test(next ?? ' ')))
     const width = group ? 1 : separatorWidth(c, next, mode)
     if (width) {
+      // Keep visiting these segments for legacy checks, but do not treat their data
+      // words as commands shifted by splitting. Substitutions get their own scan.
+      const array = signal && c === '(' && started && /^[A-Za-z_]\w*\+?=$/.test(rawWord())
+      const doubleParen = signal && c === '(' && next === '('
       const result = close(commentStart ?? i, signal && c === '|' && width === 1)
       if (result !== null) return result
+      if (signal) {
+        if (c === ';' || (c === '&' && width === 1)) condition = false
+        if (!arithmetic && !condition && i > dataEnd && (array || doubleParen)) {
+          const end = readSubstitutionEnd(text, i + (array ? 1 : 2), false, doubleParen && !array)
+          if (text[end] === ')' && (array || text[end + 1] === ')')) dataEnd = end + (array ? 0 : 1)
+        }
+      }
       commentStart = undefined
       i += width - 1
       if (signal && c === '\n') for (const doc of heredocs.splice(0)) {

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import fs, { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
 import { dirname, join } from 'node:path'
-import { createLeanSource } from './lean-source.mjs'
+import { createLeanSource, journalState } from './lean-source.mjs'
 import { scratchDir } from '../test/helpers.mjs'
 
 const jsonl = (rows) => rows.map((row) => JSON.stringify(row)).join('\n') + '\n'
@@ -66,6 +66,11 @@ test('a lane listing reads each journal once and a warm listing rereads no uncha
   } finally { fs.readFileSync = original; syncBuiltinESMExports(); rmSync(root, { recursive: true, force: true }) }
 })
 
+
+test('a journal whose only row is a base-proof cleanup marker reads unknown, not running', () => {
+  const state = journalState([{ event: 'base-proof-discard', lane: 'l', stage: null, stoppedFor: 'seat-escalated', at: 1 }])
+  assert.deepEqual([state.status, state.running], ['unknown', false])
+})
 
 test('a warm listing rereads an archived journal whose last read failed', () => {
   const root = scratchDir('lean-unreadable-'), crewRoot = join(root, 'crew'), archiveRoot = join(root, 'archive')

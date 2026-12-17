@@ -866,8 +866,9 @@ export async function runLoop(spec, deps = {}) {
     const previous = preparedBase
     preparedBase = undefined
     if (!previous) return undefined
-    await emit('base-proof-discard', stoppedFor ? { stoppedFor } : {})
-    return previous.dispose()
+    // Start the row first, but do not let a slow append delay cancelling setup and builds.
+    const [, cleanup] = await Promise.all([emit('base-proof-discard', stoppedFor ? { stoppedFor } : {}), previous.dispose()])
+    return cleanup
   }
   let reviewRound = null
   const stop = async (reason, observation, stage = context.getStore() ?? null) => {

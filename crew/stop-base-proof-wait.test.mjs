@@ -52,6 +52,8 @@ test('a stop during a slow base-proof worktree add journals the wait and its rea
   assert.ok(rows.some((r) => r.event === 'verdict'))
   // The add is not cancelled, so the stop waits for it; the journal must say so before the wait.
   assert.ok(addRunning, 'setup: the add finished before the check')
+  assert.ok(existsSync(finished), 'the stop killed the add instead of letting it finish')
+  assert.ok(!seen.some((r) => r.event === 'verdict'), 'the stop did not wait for the add')
   const waiting = seen.filter((row) => row.event === 'base-proof-discard')
   assert.deepEqual(waiting.map(({ stoppedFor }) => stoppedFor), ['authentication_failed'], `rows 2.5 s after the builder failed: ${seen.map((r) => r.event)}`)
   assert.ok(rows.findIndex((r) => r.event === 'base-proof-discard') < rows.findIndex((r) => r.event === 'verdict'))

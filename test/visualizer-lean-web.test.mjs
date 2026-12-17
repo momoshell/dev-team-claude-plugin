@@ -255,4 +255,22 @@ test('the progress line marks the stage the lane stopped in, and a nested lead t
   const running = { adw_id: 'lean:b', status: 'running', running: true, tier: 'build', phases: [plan, build, openLead], open_stages: ['build', 'lead'] }
   assert.equal(leanTabState(running), 'Build')
   assert.deepEqual(now(running, []).steps.filter(({ current }) => current).map(({ name }) => name), ['Build'])
+  // A run that died inside the final review stopped there, with no stop row.
+  const outward = phase(8, 'outward-check', 'running', 14)
+  const died = { ...stopped, reason: 'run-died', phases: [plan, done, review, phase(7, 'outward-review', 'done', 12, 14), outward] }
+  assert.equal(now(died, []).stopped, 'Final review')
+  // A CI stop's verdict names no stage; the CI wait is where it stopped.
+  const ciPhases = [plan, done, review, phase(9, 'publish', 'done', 13, 14), phase(10, 'ci', 'red', 14, 30)]
+  const ciRed = { ...stopped, reason: 'ci-red', suite_gate: 'ci', pr: { number: 7 }, phases: ciPhases }
+  const ciNow = leanLaneNow(ciRed, [], { matched: true, items: [], passes: [], rows: [{ index: 0, event: 'verdict', status: 'stopped', reason: 'ci-red' }] }, Date.parse(at(40)))
+  assert.equal(ciNow.path.stopped, 'CI')
+  assert.equal(ciNow.command, null)
+  // Once a PR is recorded, crew finish refuses (finish-published): no command is offered.
+  const published = leanLaneNow({ ...stopped, reason: 'dirty-worktree', phases: ciPhases }, [], { matched: true, items: [], passes: [],
+    rows: [{ index: 0, event: 'pr', pr: { number: 7 }, awaitingCi: true }, { index: 1, event: 'verdict', status: 'stopped', stage: 'ci-repair', reason: 'dirty-worktree' }] }, Date.parse(at(40)))
+  assert.equal(published.command, null)
+  assert.match(published.next, /by hand/)
+  // A PR recorded by hand on a CI-gated lane is recorded, not ready to merge.
+  const recorded = leanLaneNow({ ...ciRed, status: 'done', reason: null, pr_actor: 'operator', ci: null }, [], { matched: true, items: [], passes: [], rows: [] }, Date.parse(at(40)))
+  assert.equal(recorded.headline, 'Finished: pull request recorded')
 })

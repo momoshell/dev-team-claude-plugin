@@ -47,14 +47,18 @@ function laneState(run, open) {
 function stopIndex(run, phases, passStart, rows) {
   const inPass = (index) => index >= passStart
   const enclosing = (index) => phases.findLastIndex((phase, i) => i < index && inPass(i) && phase.name !== 'lead' && leanPhaseOpen(phase))
+  const lastOpen = () => phases.findLastIndex((phase, i) => inPass(i) && phase.name !== 'lead' && leanPhaseOpen(phase))
+  // A dead run writes no stop row: it stopped in the stage it left open.
+  if (run.reason === 'run-died' || run.process_alive === false) return lastOpen()
+  // A CI stop's verdict names no stage; the CI wait it ended is the recorded evidence.
+  if (run.status === 'stopped' && Object.hasOwn(ciStops, run.reason)) return phases.findLastIndex((phase, i) => inPass(i) && phase.name === 'ci')
   if (run.status === 'stopped' && Array.isArray(rows)) {
     const stage = text(rows.findLast((row) => row.event === 'verdict' && row.status === 'stopped')?.stage)
     if (!stage) return -1
     const index = phases.findLastIndex((phase, i) => inPass(i) && phase.name === stage)
     return index >= 0 && stage === 'lead' ? enclosing(index) : index
   }
-  if (run.status === 'stopped') return -1
-  return phases.findLastIndex((phase, i) => inPass(i) && phase.name !== 'lead' && leanPhaseOpen(phase))
+  return -1
 }
 
 export const leanTabState = (run) => laneState(run, leanOpenPhases(run))
@@ -145,6 +149,8 @@ const verdicts = {
 }
 const verdictState = (value) => Object.hasOwn(verdicts, value) ? verdicts[value] : verdicts.unverified
 const notTested = { label: 'Not tested', mark: '–', tone: 'quiet' }
+const awaitingVerification = { label: 'Reported, awaiting verification', mark: '…', tone: 'quiet' }
+const unusableReport = { label: 'Report not usable', mark: '?', tone: 'quiet' }
 const list = (value) => Array.isArray(value) ? value : []
 
 function outwardEvidence(rows, limit, before = rows.length) {
@@ -174,17 +180,19 @@ function outwardEvidence(rows, limit, before = rows.length) {
     : { item, check: checks?.[nonDoc], slot: nonDoc++ })
   const total = Math.min(nonDoc, available)
   const attempts = [...interim.values()].slice(0, total)
-  const tested = checks ? Math.min(total, new Set(checks.map((check) => check?.turnId).filter(text)).size) : attempts.length
+  // Interim reports precede scratch verification; only the stage-end checks are results.
+  const tested = checks ? Math.min(total, new Set(checks.map((check) => check?.turnId).filter(text)).size) : 0
   const results = points.flatMap(({ item, slot, check }) => {
     if (slot == null) return []
     if (check?.reason === 'over-limit' || (!checks && slot >= total)) return [{ summary: item.summary, ...notTested, slot }]
     if (!check) return []
     return [{ summary: item.summary, ...verdictState(check.verdict), detail: check.reason, slot }]
   })
-  return { points, checks, total, tested, results, attempts: checks ? [] : attempts.map((row) =>
-    verdictState(row.error || row.turnError || row.defects?.length ? null : row.parsed?.details?.verdict)),
+  const reported = checks ? 0 : attempts.length
+  return { points, checks, total, tested, reported, results, attempts: checks ? [] : attempts.map((row) =>
+    row.error || row.turnError || row.defects?.length ? unusableReport : awaitingVerification),
     confirmed: results.filter(({ label }) => label === 'Confirmed').length,
-    meter: Array.from({ length: total }, (_, i) => i < tested ? 'Tested' : i === tested ? 'Next' : 'Pending') }
+    meter: Array.from({ length: total }, (_, i) => i < Math.max(tested, reported) ? 'Tested' : i === Math.max(tested, reported) ? 'Next' : 'Pending') }
 }
 
 function journalNotes(rows, limit, before = rows.length) {
@@ -315,7 +323,10 @@ export function leanLaneNow(run, runs, summary, nowMs) {
   const ciRepair = open.some(({ name }) => name === 'ci-repair'), ciWait = open.some(({ name }) => name === 'ci')
   const testingOutward = open.some(({ name }) => name === 'outward-check')
   const decision = state === 'Stopped' || state === 'Ready for operator'
-  const manualCi = (decision || archived) && Object.hasOwn(ciStops, run.reason)
+  // crew finish refuses a lane with a recorded PR (finish-published); its fix is by hand on the open PR.
+  const published = run.pr != null || (summary.rows?.some((row) => row.event === 'pr' && row.pr && typeof row.pr === 'object') ?? false)
+  const ciStop = Object.hasOwn(ciStops, run.reason)
+  const manualCi = (decision || archived) && (ciStop || published)
   const chained = decision && run.overlap_chained === true
   const finished = state === 'Finished'
   const work = open.map((phase) => {
@@ -327,14 +338,16 @@ export function leanLaneNow(run, runs, summary, nowMs) {
   })
   const activities = work.map(({ activity }) => activity).filter(Number.isFinite)
   const activity = activities.length ? Math.min(...activities) : null
+  const hasCi = path.steps.some(({ name }) => name === 'CI')
+  // Ready to merge only when CI passed, or a loop-published lane with no CI gate passed its suite.
+  const ready = run.pr && (run.ci?.state === 'green' || (!hasCi && run.pr_actor === 'loop'))
   const quiet = active && activity != null && activity > 600000 && activities.length === work.filter(({ model }) => model != null).length
   const headline = archived ? laneStopped(run) ? 'Archived: the lane was stopped' : run.status === 'done' ? 'Archived: the lane finished' : 'Archived: the lane is closed'
     : chained ? 'Stopped: waiting for the overlapping lanes to merge'
-      : decision ? 'Stopped: the lane needs your decision' : finished && run.pr ? 'Finished: the pull request is ready to merge'
+      : decision ? 'Stopped: the lane needs your decision' : finished && ready ? 'Finished: the pull request is ready to merge' : finished && run.pr ? 'Finished: pull request recorded'
     : finished ? 'Finished: no pull request recorded' : ciWait ? 'Waiting for CI on the pull request' : ciRepair ? 'Repairing CI failures'
       : testingOutward ? stageWork('outward-check')[1]
         : work.at(0)?.heading ?? (active ? 'Between recorded steps' : state)
-  const hasCi = path.steps.some(({ name }) => name === 'CI')
   const next = archived || chained ? null : decision ? manualCi ? STOP_NEXT : 'Use crew finish to choose how to continue.'
     : finished ? run.pr ? 'Merge status is not recorded here.' : 'Inspect the recorded stages and outputs.'
       : ciRepair ? 'Rerun the checks on the updated pull request.' : ciWait ? 'Review the pull request when the required checks finish.'
@@ -354,7 +367,7 @@ export function leanLaneNow(run, runs, summary, nowMs) {
   const pr = run.pr ?? (archived ? rows?.findLast((row) => row.event === 'pr' && row.pr && typeof row.pr === 'object' && !Array.isArray(row.pr))?.pr : null)
   return { path, work, headline, next, quiet, active, archived, decision, finished, chained, ciRepair, ciWait, state, pr,
     command: decision && !manualCi ? `crew finish ${run.task_slug ?? run.goal}` : null,
-    reason: decision || archived ? manualCi ? ciStops[run.reason] : run.reason : null,
+    reason: decision || archived ? ciStop ? ciStops[run.reason] : run.reason : null,
     wait: decision ? timeLabel(age(run.decision_at, nowMs)) : null,
     activity, total: timeLabel(active ? age(run.started_at, nowMs) : run.duration_ms),
     ci: leanCiLabel(run.ci) ?? 'CI result not recorded', notes: notes?.notes,

@@ -249,7 +249,11 @@ test('VS2 listed check statuses match full journal rows', async () => {
       { event: 'stage-end', stage: 'fast-check', outcome: { status: 'green' } },
       { event: 'verdict', status: 'done' },
     ])
+    lane(crewRoot, 'asked', [{ event: 'stage-start', stage: 'build' }, { event: 'verdict', stage: 'build', status: 'stopped', reason: 'lead-escalated',
+      observation: { role: 'builder', question: 'Which rule wins?', lead: { role: 'lead', summary: 'Two rules in the task contradict each other.', details: { decision: 'escalate' } } } }])
     const runs = (await get('/api/sessions')).body.runs
+    const asked = runs.find((r) => r.goal === 'asked')
+    assert.deepEqual([asked.status, asked.stop_summary, asked.stop_question], ['stopped', 'Two rules in the task contradict each other.', 'Which rule wins?'])
     const ordinary = runs.find((r) => r.goal === 'statuses'), recovered = runs.find((r) => r.goal === 'recovered')
     const checks = ordinary.phases[0].checks
     assert.equal(checks[0].check, null)

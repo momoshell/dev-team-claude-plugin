@@ -176,7 +176,7 @@
       {#if lane.outward}
         {@const report = lane.outward}
         <div class="meter" aria-hidden="true">{#each report.meter as slot, index (index)}<span class:tested={slot === 'Tested'} class:next-slot={slot === 'Next'}></span>{/each}</div>
-        <p><strong>{report.tested} of {report.total} tested</strong>{report.tested < report.total ? ', testing the next' : ''}{report.confirmed ? ` · ${report.confirmed} confirmed` : ''}.</p>
+        <p><strong>{report.tested} of {report.total} tested</strong>{report.reported ? ` · ${report.reported} reported, awaiting verification` : ''}{report.tested < report.total ? ', testing the next' : ''}{report.confirmed ? ` · ${report.confirmed} confirmed` : ''}.</p>
         {#if report.attempts.length}<ul class="results" aria-label="Interim reviewer reports">{#each report.attempts as result, i (i)}<li>Reviewer report {i + 1} · <strong class={`badge ${result.tone}`}>{result.mark} {result.label}</strong> · Final result not yet recorded</li>{/each}</ul>{/if}
         {@render outwardResults(report)}
       {:else if lane.testingOutward}

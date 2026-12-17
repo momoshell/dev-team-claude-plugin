@@ -234,7 +234,11 @@ test('a run that died keeps the stage it died in open, whether the death is infe
       row(7, { event: 'stage-start', stage: 'outward-check' })]
     const death = row(9, { event: 'verdict', stage: null, status: 'stopped', reason: 'run-died', observation: { pid: 42 } })
     for (const [name, journal] of [['inferred', rows], ['journaled', [...rows, death]]]) put(join(lane(crewRoot, name, journal), 'task', 'run.pid'), '42\n')
+    // A finish run can write its first stage before the return decision row: the death ends that pass again.
+    lane(crewRoot, 'returned', [...rows, death, row(10, { event: 'stage-start', stage: 'base-paths' }), row(11, { event: 'finish-decision', choice: 'return', launchedAt: 9, notesSha256: null })])
     const runs = createLeanSource({ crewRoot, alive: () => false, visualizerDetail: true }).listRuns()
+    const returned = runs.find((r) => r.task_slug === 'returned')
+    assert.deepEqual(returned.phases.filter(({ id }) => returned.open_phase_ids.includes(id)).map(({ name }) => name), ['base-paths'])
     for (const name of ['inferred', 'journaled']) {
       const run = runs.find((r) => r.task_slug === name)
       assert.deepEqual([run.status, run.reason], ['stopped', 'run-died'], name)

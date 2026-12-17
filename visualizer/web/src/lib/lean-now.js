@@ -323,6 +323,7 @@ function history(run, summary, nowMs) {
 }
 
 const STOP_NEXT = 'Fix the pull request by hand, then run crew closeout after merge.'
+const UNNAMED_PR_NEXT = 'The journal records a pull request without its number or link. Check whether the lane was published; crew finish refuses it either way.'
 export function leanLaneNow(run, runs, summary, nowMs) {
   const open = leanOpenPhases(run), state = laneState(run, open)
   const path = progress(run, open, state, summary)
@@ -357,7 +358,7 @@ export function leanLaneNow(run, runs, summary, nowMs) {
     : finished ? 'Finished: no pull request recorded' : ciWait ? 'Waiting for CI on the pull request' : ciRepair ? 'Repairing CI failures'
       : testingOutward ? stageWork('outward-check')[1]
         : work.at(0)?.heading ?? (active ? 'Between recorded steps' : state)
-  const next = archived || chained ? null : decision ? manualCi ? STOP_NEXT : 'Use crew finish to choose how to continue.'
+  const next = archived || chained ? null : decision ? manualCi ? (run.pr ?? recordedPr) == null ? UNNAMED_PR_NEXT : STOP_NEXT : 'Use crew finish to choose how to continue.'
     : finished ? run.pr ? 'Merge status is not recorded here.' : 'Inspect the recorded stages and outputs.'
       : ciRepair ? 'Rerun the checks on the updated pull request.' : ciWait ? 'Review the pull request when the required checks finish.'
         : testingOutward ? `Finish testing → fix confirmed problems if needed → pull request${hasCi ? ' → CI' : ''}`

@@ -664,10 +664,10 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
     const state = runState(found, journal)
     const { last, status, reason, running, stop } = state
     const { ci, ciSnapshots } = summarizeCi(folded, found.spec.ciTimeoutMs, state)
-    // An interrupted pass may leave open starts behind when another pass begins. The death verdict
-    // recorded for the current run (crew/run-died.mjs) ends no pass: the stages it left open stay open.
-    const lastStop = rows.findLast((row) => row.event === VERDICT_EVENT && row.status === 'stopped')
-    const death = lastStop?.reason === 'run-died' ? lastStop : null
+    // An interrupted pass may leave open starts behind when another pass begins. While the lane's
+    // current state is the death verdict recorded for its run (crew/run-died.mjs), that verdict ends
+    // no pass: the stages the run left open stay open. Once a later run starts, it is a boundary again.
+    const death = last?.event === VERDICT_EVENT && last.status === 'stopped' && last.reason === 'run-died' ? last : null
     const boundary = visualizerDetail ? rows.findLast((row, index) => row.event === 'run-start' || row.event === 'finish-ready'
       || (row.event === VERDICT_EVENT && row.status === 'stopped' && row !== death)
       || (row.event === 'stage-start' && row.stage === 'republish-checkout')

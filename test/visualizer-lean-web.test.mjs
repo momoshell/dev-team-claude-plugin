@@ -281,6 +281,7 @@ test('the progress line marks the stage the lane stopped in, and a nested lead t
   const marker = leanLaneNow({ ...stopped, goal: 'a', reason: 'dirty-worktree', phases: ciPhases }, [], { matched: true, items: [], passes: [],
     rows: [{ index: 0, event: 'pr', pr: [] }, { index: 1, event: 'verdict', status: 'stopped', stage: 'build', reason: 'dirty-worktree' }] }, Date.parse(at(40)))
   assert.deepEqual([marker.command, marker.pr], [null, null])
+  assert.match(marker.next, /Check whether the lane was published/)
   // A PR recorded by hand on a CI-gated lane is recorded, not ready to merge.
   const recorded = leanLaneNow({ ...ciRed, status: 'done', reason: null, pr_actor: 'operator', ci: null }, [], { matched: true, items: [], passes: [], rows: [] }, Date.parse(at(40)))
   assert.equal(recorded.headline, 'Finished: pull request recorded')

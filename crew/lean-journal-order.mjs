@@ -1,5 +1,6 @@
 // Whether a named event carries lane state by default.
 export const JOURNAL_EVENTS = Object.freeze({
+  'base-proof-discard': false, // A wait marker: cleanup of the speculative base checkouts is starting.
   'builder-continue': true,
   check: true,
   'ci-progress': false,

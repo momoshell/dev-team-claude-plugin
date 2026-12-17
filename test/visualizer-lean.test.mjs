@@ -56,7 +56,7 @@ test('the latest stage names the open review, not the ended suite, in the summar
     assert.deepEqual(nested.open_stages, ['build', 'lead']); assert.equal(leanView(nested).stage, 'build · lead')
     const task = readFileSync(new URL('../visualizer/web/src/lib/TaskList.svelte', import.meta.url), 'utf8')
     const detail = readFileSync(new URL('../visualizer/web/src/lib/LeanRunDetail.svelte', import.meta.url), 'utf8')
-    assert.match(task, /leanLatestStage\(run\)/); assert.doesNotMatch(task, /phases\.at\(-1\)/); assert.match(detail, /leanLabel\(view\.stage\)/)
+    assert.match(task, /leanLatestStage\(run\)/); assert.doesNotMatch(task, /phases\.at\(-1\)/); assert.match(detail, /\{#each lane\.work as line \(line\.id\)\}/)
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
@@ -265,7 +265,8 @@ test('VS2 listed check statuses match full journal rows', async () => {
     assert.deepEqual(raw.map(leanCheckStatus), outcomes)
     assert.deepEqual(listed.map(leanCheckStatus), outcomes)
     assert.deepEqual([recovered.status, recovered.warning, ordinary.warning], ['done', 'fast-check timeout', undefined])
-    for (const field of ['stop_summary', 'stop_question', 'merge_orders']) assert.equal(Object.hasOwn(recovered, field), false)
+    assert.deepEqual([recovered.stop_summary, recovered.stop_question], [null, null])
+    assert.equal(Object.hasOwn(recovered, 'merge_orders'), false)
     const task = readFileSync(new URL('../visualizer/web/src/lib/TaskList.svelte', import.meta.url), 'utf8')
     assert.match(task, /\{#if run\.warning\}<small>\{run\.warning\}<\/small>\{\/if\}/)
   })

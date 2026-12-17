@@ -1,8 +1,9 @@
 <script>
-  import { layoutTimeline, layoutStageOrder, formatLeanDuration } from './timeline.js'
-  import { leanLabel, leanRunJournalNotice, leanStageStatus, leanCheckStatus } from './lean.js'
-  let { run } = $props()
+  import { layoutTimeline, layoutStageOrder, formatLeanDuration, formatLaneDuration } from './timeline.js'
+  import { leanLabel, leanRunJournalNotice, leanCheckStatus } from './lean.js'
+  let { run, items } = $props()
   let timeline = $derived(layoutTimeline(run))
+  let byId = $derived(new Map(items.map((item) => [item.phase.id, item])))
   let ordered = $derived(layoutStageOrder(run))
   let untimed = $derived(!timeline.blocks.length && ordered.length > 0)
   const ticks = [0, .25, .5, .75, 1]
@@ -17,27 +18,27 @@
     <div class="axis ordinal-axis" aria-hidden="true"><span>First stage</span><span>Recorded order →</span><span>Last stage</span></div>
     <ol class="rows ordinal-rows">
       {#each ordered as entry (entry.id ?? entry.ordinal)}
-        {@const state = leanStageStatus(entry.status)}
-        <li class={`stage-row ${state.tone}`} data-role={entry.role || 'control'}>
+        {@const item = byId.get(entry.id)}
+        <li class={`stage-row ${item.state.tone}`} data-role={entry.role || 'control'}>
           <details>
             <summary>
-              <span class="label"><span class="stage-name"><span class="ordinal">{String(entry.ordinal).padStart(2, '0')}</span><strong>{leanLabel(entry.name)}</strong></span><span class="meta">{entry.role || (entry.kind === 'check' ? 'Code check · no seat' : 'Seat role not recorded')} · {state.label}{#if entry.reason} · {entry.reason}{/if}<span class="inspect"> · Inspect</span></span></span>
+              <span class="label"><span class="stage-name"><span class="ordinal">{String(entry.ordinal).padStart(2, '0')}</span><strong>{leanLabel(entry.name)}</strong></span><span class="meta">{entry.role || (entry.kind === 'check' ? 'Code check · no seat' : 'Seat role not recorded')} · {item.state.label}<span class="inspect"> · Inspect</span></span></span>
               <span class="track ordinal-track" aria-hidden="true"><span class="bar" style={`left:${entry.x * 100}%;width:${entry.width * 100}%`}></span></span>
             </summary>
-            <div class="evidence"><p>{entry.role ? `Recorded seat: ${entry.role}.` : entry.kind === 'check' ? 'Code check — no seat runs this stage.' : 'No seat role recorded for this stage.'} Timing not recorded.</p>{#if entry.checks?.length}<ul>{#each entry.checks as check}<li><strong>{leanLabel(check.check)}</strong> · {leanCheckStatus(check).label}<pre>{JSON.stringify(check.result, null, 2)}</pre></li>{/each}</ul>{:else}<p>No check evidence recorded for this stage.</p>{/if}</div>
+            <div class="evidence"><p>{entry.role ? `Recorded seat: ${entry.role}.` : entry.kind === 'check' ? 'Code check — no seat runs this stage.' : 'No seat role recorded for this stage.'} Timing not recorded.</p>{#if entry.checks?.length}<ul>{#each entry.checks as check, index (index)}<li><strong>{leanLabel(check.check)}</strong> · {leanCheckStatus(check).label}<pre>{JSON.stringify(check.result, null, 2)}</pre></li>{/each}</ul>{:else}<p>No check evidence recorded for this stage.</p>{/if}</div>
           </details>
         </li>
       {/each}
     </ol>
   {:else if timeline.blocks.length}
     <div class="axis" aria-label={`Elapsed scale spans ${formatLeanDuration(timeline.span_ms)}`}>
-      {#each ticks as tick}<span style={`left:${tick * 100}%`}>{formatLeanDuration(Math.round(timeline.span_ms * tick / 1000) * 1000)}</span>{/each}
+      {#each ticks as tick (tick)}<span style={`left:${tick * 100}%`}>{formatLaneDuration(timeline.span_ms * tick)}</span>{/each}
     </div>
     <ol class="rows">
       {#each timeline.blocks as block (block.phase_id)}
-        {@const state = leanStageStatus(block.status)}
-        <li class={`stage-row ${state.tone}`} data-role={block.role || 'control'}>
-          <div class="label"><strong>{block.name || 'Stage not recorded'}</strong><span>{block.role || (block.kind === 'check' ? 'Code check · no seat' : 'Seat role not recorded')}</span><span>{state.label}{#if block.reason} · {block.reason}{/if}</span>{#if block.open}<span>Open — no stage-end record</span>{:else}{#if block.seat_ms != null}<span>{block.role} turns {formatLeanDuration(block.seat_ms)}</span>{:else if block.seat_reason}<span>{block.role} turn time not measured · {block.seat_reason}</span>{/if}<span>Stage span {formatLeanDuration(block.duration_ms)}</span>{/if}</div>
+        {@const item = byId.get(block.phase_id)}
+        <li class={`stage-row ${item.state.tone}`} data-role={block.role || 'control'}>
+          <div class="label"><strong>{block.name || 'Stage not recorded'}</strong><span>{block.role || (block.kind === 'check' ? 'Code check · no seat' : 'Seat role not recorded')}</span><span>{item.state.label}</span>{#if block.open}<span>No stage-end record{item.running && item.ms != null ? ` · ${item.duration} so far` : ''}</span>{:else}{#if block.seat_ms != null}<span>{block.role} turns {formatLeanDuration(block.seat_ms)}</span>{:else if block.seat_reason}<span>{block.role} turn time not measured · {block.seat_reason}</span>{/if}<span>Stage span {formatLeanDuration(block.duration_ms)}</span>{/if}</div>
           <div class="track" aria-hidden="true">{#if block.open}<span class="bar open" style={`left:${block.x * 100}%`}></span>{:else}<span class="bar" style={`left:${block.x * 100}%;width:${block.width * 100}%`}></span>{/if}</div>
         </li>
       {/each}
@@ -53,7 +54,7 @@
       <summary>Timing evidence · {timeline.unrecorded.length} unmeasured {timeline.unrecorded.length === 1 ? 'stage' : 'stages'}</summary>
       <ul class="absent">
         {#each timeline.unrecorded as entry (entry.id)}
-          <li><strong>{entry.name || 'Stage not recorded'}</strong> · {entry.role || (entry.kind === 'check' ? 'Code check · no seat' : 'Seat role not recorded')} · Not recorded — {entry.reason}</li>
+          <li><strong>{entry.name || 'Stage not recorded'}</strong> · {entry.role || (entry.kind === 'check' ? 'Code check · no seat' : 'Seat role not recorded')} · {byId.get(entry.id).state.label} · Not recorded — {entry.reason}</li>
         {/each}
       </ul>
     </details>

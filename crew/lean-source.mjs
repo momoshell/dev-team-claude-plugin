@@ -5,7 +5,7 @@ import { closeSync, lstatSync, openSync, readFileSync, readdirSync, readSync, re
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { baseCiCheck, stateless, supersededReturn } from './lean-journal-order.mjs'
 import { deadRun, probeAlive } from './run-pid.mjs'
-import { deriveMembers } from './protocols.mjs'
+import { deriveMembers, MAX_OUTWARD_CHECKS } from './protocols.mjs'
 import { isObject, LANE, validOid, within } from './lane-core.mjs'
 import { CHECK_REASONS, CI_TIMEOUT_DEFAULT_MS, MAX_CI_REPAIRS, validTimeout } from './checks.mjs'
 
@@ -164,7 +164,7 @@ export function stopDetails(observation) {
   }
 }
 
-export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, now = Date.now, includeStopText = false } = {}) {
+export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, now = Date.now, includeStopText = false, visualizerDetail = false } = {}) {
   if (!nonEmpty(crewRoot)) throw new TypeError('crewRoot must be a non-empty path')
   const root = resolve(crewRoot)
   const archive = resolve(archiveRoot ?? join(dirname(root), '.crew-journal-archive'))
@@ -344,6 +344,22 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
     })
   }
 
+  function seatActivity(found, role) {
+    if (!ROLE.test(role)) return null
+    const roleDir = join(found.dir, 'task', LEAN_SESSIONS_DIR, role)
+    if (!within(found.dir, roleDir)) return null
+    let newest = -Infinity
+    for (const { name } of seatSessionFiles(roleDir, role)) {
+      const path = join(roleDir, name)
+      if (!within(found.dir, path)) continue
+      try {
+        const stat = statSync(path)
+        if (stat.isFile()) newest = Math.max(newest, stat.mtimeMs)
+      } catch { return null }
+    }
+    return rowTime(newest)
+  }
+
   // Seat recordings of one role, numeric turn order, confined to the resolved lane.
   function readSeatSessions(found, role) {
     if (typeof role !== 'string' || !ROLE.test(role)) return { status: 400, error: `${JSON.stringify(role)} is not a member of lane ${found.lane}` }
@@ -395,6 +411,7 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
     if (outcome?.halt) return { status: nonEmpty(outcome.halt.status) ? outcome.halt.status : 'stopped', reason: outcome.halt.reason ?? null }
     if (outcome?.held) return { status: 'held', reason: outcome.held.reason ?? null }
     if (nonEmpty(outcome?.skippedOpenFindings)) return { status: 'skipped', reason: 'The open-findings turn left the checked build unchanged.' }
+    if (visualizerDetail && outcome?.reused === true) return { status: 'pass', reason: 'Reused a recorded review pass.' }
     if (outcome?.envelope) {
       const { status, details } = outcome.envelope
       if (!nonEmpty(status)) return { status: 'unknown', reason: 'envelope records no status' }
@@ -404,11 +421,16 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
     return { status: 'unknown', reason: outcome == null ? 'stage-end records no outcome' : 'stage-end outcome records no status' }
   }
 
-  function foldPhases(rows, ciSnapshots, detail) {
-    const phases = [], openPhases = []
+  function foldPhases(rows, ciSnapshots, detail, activeSince) {
+    const phases = [], openPhases = [], startedHere = new Set()
     const addPhase = (row, phase) => {
       phases.push(phase)
       detail?.byId.set(phase.id, { index: row.index })
+      if (activeSince !== undefined) {
+        phase.recorded_start = row.event === 'stage-start'
+        phase.recorded_end = row.event === 'stage-end'
+        if (phase.recorded_start && row.index >= activeSince) startedHere.add(phase.id)
+      }
     }
     let latest_stage = null
     for (const row of rows) {
@@ -422,8 +444,12 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
         const index = openPhases.findLastIndex((entry) => entry.name === stage)
         const phase = index < 0 ? phases.findLast((entry) => entry.name === stage && entry.status === 'running') : openPhases.splice(index, 1)[0]
         const outcome = stageOutcome(row.outcome)
-        if (phase) { Object.assign(phase, outcome); phase.ended_at = at }
-        else addPhase(row, { id: phases.length + 1, name: stage, ...outcome, checks: [], started_at: null, ended_at: at })
+        if (phase) {
+          Object.assign(phase, outcome); phase.ended_at = at
+          if (activeSince !== undefined) phase.recorded_end = true
+          const evidence = detail?.byId.get(phase.id)
+          if (evidence) evidence.end_index = row.index
+        } else addPhase(row, { id: phases.length + 1, name: stage, ...outcome, checks: [], started_at: null, ended_at: at })
       } else if (row.event === 'envelope' && stage && nonEmpty(row.role)) {
         const phase = phases.findLast((entry) => entry.name === stage)
         if (phase) phase.role = row.role
@@ -455,6 +481,7 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
           const values = row.event === 'seat-turn' ? [row.stop_reason] : [row.turnError?.code, row.turnError?.message]
           if (values.some((value) => typeof value === 'string' && seatCut.test(value))) evidence.cut = true
           if (detail.rerun(row)) evidence.rerun = true
+          if (row.event === 'envelope') (evidence.envelope_indices ??= []).push(row.index)
         }
       }
       // Attach snapshots at their journal position, before fields from later rows.
@@ -464,7 +491,8 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
       }
     }
     const open_stages = openPhases.map((phase) => phase.name)
-    return { phases, open_stages, latest_stage: open_stages.at(-1) ?? latest_stage }
+    const open_phase_ids = openPhases.filter((phase) => startedHere.has(phase.id)).map((phase) => phase.id)
+    return { phases, open_stages, open_phase_ids, latest_stage: open_stages.at(-1) ?? latest_stage }
   }
 
   function readStageEvidence(found, rows) {
@@ -542,16 +570,20 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
     if (error || !last) {
       reason = error ?? (rows.length ? 'task journal has no state rows' : skipped_malformed ? 'task journal has no readable rows' : 'task journal is empty')
     }
-    let inferredEndReason = null
+    let inferredEndReason = null, process_alive = null
     if (found.archived && running) {
       status = 'stopped'; reason = 'archived-without-terminal-row'; running = false
       inferredEndReason = 'the lane was archived without a terminal row'
     }
-    if (!found.archived && !error && deadRun({ rows, taskDir: join(found.dir, 'task'), alive: memoAlive, readFileSync: (path, encoding) => {
+    if (!found.archived && !error && deadRun({ rows, taskDir: join(found.dir, 'task'), alive: (pid, startedAt) => {
+      const result = memoAlive(pid, startedAt)
+      process_alive = typeof result === 'boolean' ? result : null
+      return result
+    }, readFileSync: (path, encoding) => {
       if (!within(found.dir, path)) throw new Error('run pid resolves outside the lane')
       return readFileSync(path, encoding)
     } })) { status = 'stopped'; reason = 'run-died'; running = false; stop = null; inferredEndReason = diedReason }
-    return { last, status, reason, running, stop, inferredEndReason }
+    return { last, status, reason, running, stop, inferredEndReason, process_alive }
   }
 
   function baseRedLinks(rows, last) {
@@ -632,7 +664,12 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
     const state = runState(found, journal)
     const { last, status, reason, running, stop } = state
     const { ci, ciSnapshots } = summarizeCi(folded, found.spec.ciTimeoutMs, state)
-    const { phases, open_stages, latest_stage } = foldPhases(folded, ciSnapshots)
+    // An interrupted pass may leave open starts behind when another pass begins.
+    const boundary = visualizerDetail ? rows.findLast((row, index) => row.event === 'run-start' || row.event === 'finish-ready'
+      || (row.event === VERDICT_EVENT && row.status === 'stopped')
+      || (row.event === 'stage-start' && row.stage === 'republish-checkout')
+      || (row.event === 'finish-decision' && !supersededReturn(rows, row, index))) : null
+    const { phases, open_stages, open_phase_ids, latest_stage } = foldPhases(folded, ciSnapshots, null, visualizerDetail ? boundary?.index ?? 0 : undefined)
     for (const phase of phases) {
       if (!nonEmpty(phase.role)) phase.role = Object.hasOwn(SEAT_STAGES, phase.name) ? SEAT_STAGES[phase.name] : null
       phase.kind = phase.role ? 'seat' : 'check'
@@ -657,12 +694,19 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
       transport: nonEmpty(member.transport) ? member.transport : null,
     }))
     const chain = includeStopText && status === 'stopped' && reason === 'lane-overlap' ? chainGuidance(rows, last) : null
-    const mergeOrders = includeStopText ? rows.flatMap((row) => row.event === 'lane-overlap-decision' && row.choice === 'accept' && Array.isArray(row.mergeOrder) ? [row.mergeOrder] : []) : []
+    const mergeOrders = includeStopText && !visualizerDetail ? rows.flatMap((row) => row.event === 'lane-overlap-decision' && row.choice === 'accept' && Array.isArray(row.mergeOrder) ? [row.mergeOrder] : []) : []
+    const activity = new Map()
+    if (visualizerDetail && running) for (const { id, role } of phases) {
+      if (role && open_phase_ids.includes(id) && !activity.has(role)) activity.set(role, Object.hasOwn(members, role) ? seatActivity(found, role) : null)
+    }
+    const decision = status === 'ready-for-operator' ? rows.findLast((row) => row.event === 'finish-ready')
+      : status === 'stopped' && !state.inferredEndReason ? last : null
     return {
       source: 'lean', adw_id: leanIdentity(found.lane), goal: found.lane, repo_slug: `dt-${found.lane}`, task_slug: found.lane,
       latest_stage, open_stages, status, reason, running, phases, seats, pr, hand_finished, pr_actor,
-      // The visualizer also serializes run summaries; only the CLI opts into these fields.
       ...(includeStopText ? { stop_summary: chain ?? stop?.summary ?? null, stop_question: chain ? null : stop?.question ?? null } : {}),
+      ...(visualizerDetail ? { suite_gate: found.spec.suiteGate ?? null, activity_by_role: Object.fromEntries(activity), open_phase_ids,
+        process_alive: state.process_alive, decision_at: rowTime(decision?.at), max_outward_checks: MAX_OUTWARD_CHECKS } : {}),
       ...(chain ? { overlap_chained: true } : {}),
       ...(rows.some(fastCheckTimedOut) ? { warning: FAST_CHECK_TIMEOUT_WARNING } : {}),
       ...(mergeOrders.length ? { merge_orders: mergeOrders } : {}),

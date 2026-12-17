@@ -18,8 +18,9 @@ skill loads it and never restates it.
    full.
 2. Load the guidelines: run `node <this skill's directory>/scripts/load-guidelines.mjs`
    with the absolute path of the directory this file is in. The loader finds
-   its data from its own location, so the working directory does not matter,
-   and it exits 0 in every reachable case. It prints one of two outcomes:
+   the bundled list from its own location. It finds a repository copy by walking
+   up from the working directory, so run it from inside the repository under
+   review. It exits 0 in every reachable case. It prints one of two outcomes:
    - **Guidelines loaded** — the bytes on stdout are the list. A copy at
      `crew/guidelines/review-do-not-flag.md` in the repository under review
      takes precedence over this skill's `references/do-not-flag.md`.

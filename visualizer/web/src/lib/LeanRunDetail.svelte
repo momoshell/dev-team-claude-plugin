@@ -104,7 +104,7 @@
 {/snippet}
 
 {#snippet stageEvidence(item)}
-  {#if item.outward}<p>{item.outward.tested} of {item.outward.total} tested.</p>{@render outwardResults(item.outward)}{/if}
+  {#if item.outward}<p>{item.outward.tested == null ? 'Tested count not recorded.' : `${item.outward.tested} of ${item.outward.total} tested.`}</p>{@render outwardResults(item.outward)}{/if}
   {#if item.phase.ci_checks}{@render requiredChecks(item.phase.ci_checks)}{/if}
   {#if item.recordedChecks.length}
     <ul class="checks" aria-label="Recorded checks">
@@ -175,8 +175,8 @@
       {:else}<p class="muted">No open step recorded.</p>{/if}
       {#if lane.outward}
         {@const report = lane.outward}
-        <div class="meter" aria-hidden="true">{#each report.meter as slot, index (index)}<span class:tested={slot === 'Tested'} class:next-slot={slot === 'Next'}></span>{/each}</div>
-        <p><strong>{report.tested} of {report.total} tested</strong>{report.reported ? ` · ${report.reported} reported, awaiting verification` : ''}{report.tested < report.total ? ', testing the next' : ''}{report.confirmed ? ` · ${report.confirmed} confirmed` : ''}.</p>
+        <div class="meter" aria-hidden="true">{#each report.meter as slot, index (index)}<span class:tested={slot === 'Tested'} class:reported={slot === 'Reported'} class:next-slot={slot === 'Next'}></span>{/each}</div>
+        <p>{#if report.tested == null}<strong>{report.reported} of {report.total} reported</strong>, tested count recorded when the batch ends{report.reported < report.total ? ', testing the next' : ''}{:else}<strong>{report.tested} of {report.total} tested</strong>{report.tested < report.total ? ', testing the next' : ''}{/if}{report.confirmed ? ` · ${report.confirmed} confirmed` : ''}.</p>
         {#if report.attempts.length}<ul class="results" aria-label="Interim reviewer reports">{#each report.attempts as result, i (i)}<li>Reviewer report {i + 1} · <strong class={`badge ${result.tone}`}>{result.mark} {result.label}</strong> · Final result not yet recorded</li>{/each}</ul>{/if}
         {@render outwardResults(report)}
       {:else if lane.testingOutward}
@@ -284,7 +284,7 @@
   .badge{font-weight:650;color:var(--tone,var(--muted))}.ok{--tone:var(--status-ok)}.attention{--tone:var(--status-escalated)}.fail{--tone:var(--status-fail)}.busy{--tone:var(--status-running)}.quiet{--tone:var(--muted)}
   .work li,.results li{padding:.45rem 0;border-top:1px solid var(--line)}.work-heading>span,.round-time,.step>span:last-child{font-variant-numeric:tabular-nums}.work-heading>span{color:var(--muted)}.activity{color:var(--muted)}.activity strong{color:var(--tone)}
   .now .next{border-top:1px solid var(--line);margin-top:.65rem;padding-top:.6rem}.next strong{color:var(--muted)}.question{font-size:1.05rem;font-weight:650}.verbatim{white-space:pre-wrap}.command{display:flex;align-items:center;gap:.65rem;flex-wrap:wrap;margin-top:.65rem}.command code{background:var(--panel-raised);padding:.25rem .45rem;border-radius:var(--radius-sm)}
-  .meter{display:flex;gap:.3rem;margin:.65rem 0 .35rem}.meter span{flex:1;height:.45rem;border-radius:var(--radius-sm);background:var(--panel-raised)}.meter .tested{background:var(--accent)}.meter .next-slot{border:1px dashed var(--muted)}.results{margin-top:.45rem}
+  .meter{display:flex;gap:.3rem;margin:.65rem 0 .35rem}.meter span{flex:1;height:.45rem;border-radius:var(--radius-sm);background:var(--panel-raised)}.meter .tested{background:var(--accent)}.meter .reported{background:var(--accent-soft);border:1px solid var(--accent)}.meter .next-slot{border:1px dashed var(--muted)}.results{margin-top:.45rem}
   .history{margin-top:.45rem}.history-rows>li+li{border-top:1px solid var(--line)}.decision{padding:.65rem 1rem;background:var(--accent-surface);font-size:.85rem}.decision strong{color:var(--accent)}.decision span{color:var(--muted)}
   summary{display:flex;align-items:center;gap:.6rem;padding:.65rem 0;min-height:2.5rem;list-style:none;cursor:pointer;font-size:.85rem;font-weight:650}summary::-webkit-details-marker{display:none}summary>span:first-of-type{flex:1;min-width:0}summary :global(svg){flex-shrink:0;color:var(--accent)}details[open]>summary :global(.chevron){transform:rotate(180deg)}
   .round-summary{display:grid;grid-template-columns:minmax(5rem,8rem) minmax(0,1fr) auto auto;gap:.5rem 1rem;padding:.75rem 1rem;align-items:start}.round-title small{display:block;font-weight:400;color:var(--muted)}.round-result{min-width:0}.context{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;color:var(--muted);font-weight:400}.round-time{white-space:nowrap;color:var(--muted)}

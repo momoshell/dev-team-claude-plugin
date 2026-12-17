@@ -257,20 +257,40 @@ test('the progress line marks the stage the lane stopped in, and a nested lead t
   assert.deepEqual(now(running, []).steps.filter(({ current }) => current).map(({ name }) => name), ['Build'])
   // A run that died inside the final review stopped there, with no stop row.
   const outward = phase(8, 'outward-check', 'running', 14)
-  const died = { ...stopped, reason: 'run-died', phases: [plan, done, review, phase(7, 'outward-review', 'done', 12, 14), outward] }
+  const died = { ...stopped, reason: 'run-died', open_phase_ids: [8], phases: [plan, done, review, phase(7, 'outward-review', 'done', 12, 14), outward] }
   assert.equal(now(died, []).stopped, 'Final review')
+  // A start left open by an older pass is not where a later pass died.
+  assert.equal(now({ ...died, open_phase_ids: [] }, []).stopped, null)
   // A CI stop's verdict names no stage; the CI wait is where it stopped.
   const ciPhases = [plan, done, review, phase(9, 'publish', 'done', 13, 14), phase(10, 'ci', 'red', 14, 30)]
-  const ciRed = { ...stopped, reason: 'ci-red', suite_gate: 'ci', pr: { number: 7 }, phases: ciPhases }
+  const ciRed = { ...stopped, reason: 'ci-red', suite_gate: 'ci', ci: { state: 'ci-red' }, pr: { number: 7 }, phases: ciPhases }
   const ciNow = leanLaneNow(ciRed, [], { matched: true, items: [], passes: [], rows: [{ index: 0, event: 'verdict', status: 'stopped', reason: 'ci-red' }] }, Date.parse(at(40)))
   assert.equal(ciNow.path.stopped, 'CI')
   assert.equal(ciNow.command, null)
+  // A local suite can stop with a CI-named reason; without that CI state it is not a CI stop.
+  const localRed = leanLaneNow({ ...stopped, goal: 'a', reason: 'red-after-environment-rerun', phases: [plan, done, phase(11, 'suite', 'red', 7, 9)] }, [],
+    { matched: true, items: [], passes: [], rows: [{ index: 0, event: 'verdict', status: 'stopped', stage: 'suite', reason: 'red-after-environment-rerun' }] }, Date.parse(at(40)))
+  assert.deepEqual([localRed.command, localRed.path.stopped], ['crew finish a', 'Checks'])
   // Once a PR is recorded, crew finish refuses (finish-published): no command is offered.
   const published = leanLaneNow({ ...stopped, reason: 'dirty-worktree', phases: ciPhases }, [], { matched: true, items: [], passes: [],
     rows: [{ index: 0, event: 'pr', pr: { number: 7 }, awaitingCi: true }, { index: 1, event: 'verdict', status: 'stopped', stage: 'ci-repair', reason: 'dirty-worktree' }] }, Date.parse(at(40)))
   assert.equal(published.command, null)
   assert.match(published.next, /by hand/)
+  assert.deepEqual(published.pr, { number: 7 })
   // A PR recorded by hand on a CI-gated lane is recorded, not ready to merge.
   const recorded = leanLaneNow({ ...ciRed, status: 'done', reason: null, pr_actor: 'operator', ci: null }, [], { matched: true, items: [], passes: [], rows: [] }, Date.parse(at(40)))
   assert.equal(recorded.headline, 'Finished: pull request recorded')
+})
+
+test('interim final review reports count as reported, not tested, until the batch ends', async () => {
+  const { leanLaneNow } = await import('../visualizer/web/src/lib/lean-now.js')
+  const check = { id: 5, name: 'outward-check', status: 'running', started_at: '2026-12-17T09:00:00Z', recorded_end: false }
+  const run = { adw_id: 'lean:o', goal: 'o', status: 'running', running: true, tier: 'build', max_outward_checks: 5, phases: [check], open_stages: ['outward-check'] }
+  const interim = (id) => ({ event: 'envelope', stage: 'outward-check', outwardCheck: true, id, parsed: { details: { verdict: 'reproduced' } } })
+  const rows = [{ event: 'envelope', outwardReview: true, id: 'r1', report: { items: [{ summary: 'A retry uploads twice.' }, { summary: 'Cancel leaves a part.' }] } }, interim('c1'), interim('c2')]
+    .map((row, index) => ({ index, ...row }))
+  const { outward } = leanLaneNow(run, [], { matched: true, items: [], passes: [], rows }, Date.parse('2026-12-17T09:10:00Z'))
+  assert.deepEqual([outward.tested, outward.reported, outward.confirmed], [null, 2, 0])
+  assert.deepEqual(outward.meter, ['Reported', 'Reported'])
+  assert.deepEqual(outward.attempts.map(({ label }) => label), ['Reported, awaiting verification', 'Reported, awaiting verification'])
 })

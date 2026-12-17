@@ -72,6 +72,26 @@ function opensParameter(text, index) {
   return text[index] === '$' && text[index + 1] === '{' && !/[\s|]/.test(text[index + 2] ?? '')
 }
 
+// Some shells pair apostrophes when finding the expansion's end, even though
+// the default word can still execute substitutions between those apostrophes.
+function parameterQuote(text, index, frame) {
+  const c = text[index]
+  if (c === "'" && frame.apostropheEnd <= index) {
+    frame.apostropheEnd = frame.apostropheEnd === index ? -1 : text.indexOf("'", index + 1)
+    if (frame.apostropheEnd > index && text[index - 1] === '$') {
+      // ANSI-C quoting can skip a closing apostrophe that other shells see.
+      let end = frame.apostropheEnd
+      while (text[end - 1] === '\\') end--
+      if ((frame.apostropheEnd - end) % 2) return false
+    }
+  }
+  return frame.apostropheEnd <= index || (c !== '}' && c !== '"')
+}
+
+function crossesApostrophe(frame, start, end) {
+  return frame?.apostropheEnd > start && frame.apostropheEnd <= end
+}
+
 function readSubstitutionEnd(text, index, backtick, arithmetic) {
   // Legacy backticks delimit the raw body, before its quotes and comments are read.
   if (backtick) {
@@ -82,23 +102,43 @@ function readSubstitutionEnd(text, index, backtick, arithmetic) {
     return index
   }
   let quote = null, word = false, heredocs = arithmetic ? null : [], parameterDepth = 0
+  let parameters = []
   const parens = []
   for (; index < text.length; index++) {
     let c = text[index]
     const next = text[index + 1]
     if (c === '\\' && quote !== "'") { if (text[++index] !== '\n') word = true; continue }
+    if (quote === "$'") { if (c === "'") quote = null; continue }
+    const parameter = !quote && parameters.at(-1)
+    if (parameter && !parameterQuote(text, index, parameter)) return -1
+    if (!quote && !parameter && c === '$' && next === "'") { quote = "$'"; index++; word = true; continue }
     if (quote !== "'" && c === '$' && next === '$') {
       // Refuse double-quoted `$$(` because shells disagree on which quote closes.
-      if (quote === '"' && text[index + 2] === '(') return -1
+      if ((quote === '"' || parameter) && text[index + 2] === '(') return -1
       index++; word = true; continue
     }
-    if (quote !== "'" && c === '`') { index = readSubstitutionEnd(text, index + 1, true); word = true; continue }
-    if ((c === '$' && quote !== "'" || !quote && (c === '<' || c === '>')) && next === '(') {
-      parens.push({ quote, word: true, heredocs, parameterDepth })
+    if (quote !== "'" && c === '`') {
+      const end = readSubstitutionEnd(text, index + 1, true)
+      if (crossesApostrophe(parameter, index, end)) return -1
+      index = end; word = true; continue
+    }
+    if ((c === '$' && quote !== "'" || !quote && !parameters.length && (c === '<' || c === '>')) && next === '(') {
+      parens.push({ quote, word: true, heredocs, parameterDepth, parameters, openerIndex: index })
       heredocs = c === '$' && text[index + 2] === '(' ? null : []
-      quote = null; word = false; parameterDepth = 0; index++; continue
+      quote = null; word = false; parameterDepth = 0; parameters = []; index++; continue
+    }
+    if (quote !== "'" && (quote === '"' || parameters.length) && opensParameter(text, index)) {
+      parameters.push({ quote, start: index, apostropheEnd: -1 }); quote = null; index++; continue
     }
     if (quote) { if (c === quote) quote = null; continue }
+    if (c === '"' || (c === "'" && !parameter)) { quote = c; word = true; continue }
+    if (parameter) {
+      if (c === '}') {
+        quote = parameters.pop().quote
+        if (crossesApostrophe(parameters.at(-1), parameter.start, index)) return -1
+      }
+      continue
+    }
     if (opensParameter(text, index)) { parameterDepth++; index++; word = true; continue }
     if (c === '}' && parameterDepth) parameterDepth--
     if (c === '#' && !word && !parameterDepth) {
@@ -117,14 +157,15 @@ function readSubstitutionEnd(text, index, backtick, arithmetic) {
       const doc = readBraceHeredoc(text, index)
       if (doc) { heredocs.push(doc); index = doc.end - 1; word = true; continue }
     }
-    if (c === "'" || c === '"') { quote = c; word = true; continue }
     if (c === ')') {
       if (!parens.length) break
       const opener = parens.pop()
-      quote = opener.quote; word = opener.word; heredocs = opener.heredocs; parameterDepth = opener.parameterDepth
+      quote = opener.quote; word = opener.word; heredocs = opener.heredocs
+      parameterDepth = opener.parameterDepth; parameters = opener.parameters
+      if (!quote && crossesApostrophe(parameters.at(-1), opener.openerIndex, index)) return -1
     } else {
       if (c === '(') {
-        parens.push({ quote, word: false, heredocs, parameterDepth })
+        parens.push({ quote, word: false, heredocs, parameterDepth, parameters })
         parameterDepth = 0
         // In ((...)), << is a shift, not a redirection.
         if (next === '(') heredocs = null
@@ -135,6 +176,26 @@ function readSubstitutionEnd(text, index, backtick, arithmetic) {
   return index
 }
 
+const ansiEscapes = { a: '\x07', b: '\b', e: '\x1b', E: '\x1b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v', '\\': '\\', "'": "'", '"': '"', '?': '?' }
+const ansiNumber = /(?:[0-7]{1,3}|x[\da-fA-F]{1,2}|u[\da-fA-F]{1,4}|U[\da-fA-F]{1,8})/y
+
+function readAnsiEscape(text, i) {
+  const c = text[i + 1], control = text[i + 2]
+  if (c in ansiEscapes) return [ansiEscapes[c], i + 1]
+  if (c === 'c' && control !== undefined && !"'\\".includes(control) && control.charCodeAt(0) < 128) {
+    return [String.fromCharCode(control === '?' ? 127 : control.toUpperCase().charCodeAt(0) & 31), i + 2]
+  }
+  ansiNumber.lastIndex = i + 1
+  const number = ansiNumber.exec(text)?.[0]
+  if (number) {
+    const octal = /^[0-7]/.test(number)
+    const value = octal ? parseInt(number, 8) & 255 : parseInt(number.slice(1), 16)
+    if (value <= 0x10ffff) return [String.fromCodePoint(value), i + number.length]
+  }
+  const end = i + (number?.length ?? 1)
+  return [text.slice(i, end + 1), end]
+}
+
 // These modes describe the gates' existing lexical policies, not a full shell grammar.
 // A segment visitor returns null to continue, or its first refusal to stop the scan.
 export function scanShell(text, mode, { segment, fail, nested, braceOnly = false }) {
@@ -142,33 +203,57 @@ export function scanShell(text, mode, { segment, fail, nested, braceOnly = false
   braceOnly &&= signal
   const operatorRedirect = /\d*>>?|\d*</y
   const arrayPrefix = /[!#]?[A-Za-z_]\w*\[(?:\*(?=\]))?/y
-  let words = [], globs = [], token = '', started = false, quote = null
+  const simpleExpansion = /\$(?:[A-Za-z_]\w*|[\d?!@*#$-])/y
+  let words = [], globs = [], facts = [], token = '', started = false, quote = null
   let start = 0, literal = true, glob = false, piped = false, redirect = false, commentStart
-  let pendingAmp = false, ampRedirect = false, parameterDepth = 0
-  const heredocs = []
-  const add = (value) => { token += value; started = true }
+  let i = 0, tokenStart = 0, protectedChars, patternChars, expansions, expands = false, splits = false
+  let pendingAmp = false, ampRedirect = false, parameterDepth = 0, ansiNul = false
+  const heredocs = [], parameters = [], unquotedParameters = []
+  // The suffix matcher works on cooked offsets, and only inspects unquoted operands.
+  const markExpansion = (end, operand = false) => {
+    const span = { end, operand }
+    expansions ??= new Map()
+    expansions.set(token.length, span)
+    return span
+  }
+  const add = (value, protectedText = false) => {
+    if (!started) tokenStart = i
+    if (signal && protectedText) for (let j = 0; j < value.length; j++) {
+      if ('\\*?[]{}!,^:.-'.includes(value[j])) (protectedChars ??= new Set()).add(token.length + j)
+    }
+    token += value; started = true
+  }
+  const resetWord = () => {
+    token = ''; started = false; glob = false; protectedChars = patternChars = expansions = undefined; expands = splits = false
+    unquotedParameters.length = 0
+  }
+  const rawWord = () => text.slice(tokenStart, i).replace(/\\\n/g, '')
   const finish = () => {
     if (started) {
       if (!redirect) {
         // After `&>`, dash runs the next word as a command but never brace-expands it,
         // and bash reads it as an argument, so a brace there cannot build a command word.
-        words.push(token); if (signal) globs.push(ampRedirect && !words[1] && glob === 'brace' ? false : glob)
+        words.push(token)
+        if (signal) {
+          globs.push(ampRedirect && !words[1] && glob === 'brace' ? false : glob)
+          facts.push({ raw: rawWord(), protectedChars, patternChars, expansions, expands, splits })
+        }
       }
       redirect = false
     }
-    token = ''; started = false; glob = false
+    resetWord()
   }
   const close = (end, pipe = false) => {
     finish()
     if (redirect && !braceOnly) return fail(start, end)
     redirect = false
-    const result = segment(words, { start, end, literal, globs, piped })
-    words = []; globs = []; literal = true; piped = pipe
+    const result = segment(words, { start, end, literal, globs, piped, ...(signal && { facts }) })
+    words = []; globs = []; facts = []; literal = true; piped = pipe
     ampRedirect = pendingAmp; pendingAmp = false
     return result
   }
   const readOnlyError = (i, reason) => fail(start, readOnlyEnd(text, i, quote), reason)
-  for (let i = 0; i < text.length; i++) {
+  for (; i < text.length; i++) {
     const c = text[i], next = text[i + 1]
     if (readOnly) {
       if (((c === '$' || c === '`') && quote !== "'")
@@ -177,39 +262,89 @@ export function scanShell(text, mode, { segment, fail, nested, braceOnly = false
       if (c === '\n' || c === '\r') return readOnlyError(i, 'newline')
     }
     if (signal && c === '\\' && quote !== "'") {
-      if (++i >= text.length) {
+      if (next === undefined) {
         if (braceOnly) break
         return fail(start, text.length)
       }
-      add(text[i]); continue
+      if (quote === "$'") {
+        const [value, end] = readAnsiEscape(text, i)
+        ansiNul ||= value === '\0'
+        if (!ansiNul) add(value, true)
+        i = end
+      } else {
+        if (next !== '\n') add(next, true)
+        i++
+      }
+      continue
     }
-    if (c === quote || (!quote && (c === '"' || c === "'"))) {
+    if (quote === "$'") {
+      if (c === "'") { quote = null; ansiNul = false }
+      else if (!ansiNul) add(c, true)
+      continue
+    }
+    // Joining here could expose an expansion opener that the lookahead would miss.
+    if (signal && quote !== "'" && c === '$' && next === '\\' && text[i + 2] === '\n') return fail(start, text.length)
+    const parameter = !quote && parameters.at(-1)
+    if (parameter && !parameterQuote(text, i, parameter)) return fail(start, text.length)
+    if (signal && !quote && !parameter && c === '$' && next === "'") {
+      quote = "$'"; add('', true); i++; continue
+    }
+    if (c === quote || (!quote && (c === '"' || (c === "'" && !parameter)))) {
       // The best-effort operator matcher skips unmatched quote characters.
       if (operator && !quote && text.indexOf(c, i + 1) < 0) { finish(); continue }
       quote = quote ? null : c
-      add(operator ? c : ''); continue
+      add(operator ? c : '', true); continue
+    }
+    if (signal && quote !== "'" && (c === '`' || c === '$' && /[\w{(?!@*#$-]/.test(next ?? ''))) {
+      expands = true
+      if (!quote && !parameter) splits = true
+      simpleExpansion.lastIndex = i
+      const simple = simpleExpansion.exec(text)?.[0]
+      if (simple) markExpansion(token.length + simple.length)
     }
     if (signal && quote !== "'" && c === '$' && next === '$') {
-      if (quote === '"' && text[i + 2] === '(') return fail(start, text.length)
+      if ((quote === '"' || parameter) && text[i + 2] === '(') return fail(start, text.length)
       add('$$'); i++; continue
     }
-    const processSub = braceOnly && !quote && next === '(' && (c === '<' || c === '>')
+    const processSub = braceOnly && !quote && !parameters.length && next === '(' && (c === '<' || c === '>')
     if (processSub || (signal && quote !== "'" && (c === '`' || (c === '$' && next === '(')))) {
       const backtick = c === '`', bodyStart = i + (backtick ? 1 : 2)
       const j = readSubstitutionEnd(text, bodyStart, backtick, c === '$' && text[bodyStart] === '(')
       if (j < 0 || (j >= text.length && !braceOnly)) return fail(start, text.length)
       if (!nested(text.slice(bodyStart, j))) return false
-      add(text.slice(i, j + 1)); i = j; continue
+      if (crossesApostrophe(parameter, i, j)) return fail(start, text.length)
+      if (!processSub) markExpansion(token.length + j + 1 - i)
+      add(text.slice(i, j + 1), true); i = j; continue
     }
-    if (quote) { add(c); continue }
+    // Quotes inside a double-quoted parameter expansion belong to that expansion.
+    if (signal && quote !== "'" && (quote === '"' || parameters.length) && opensParameter(text, i)) {
+      parameters.push({ quote, start: i, apostropheEnd: -1, span: markExpansion() }); quote = null; add('${', true); i++; continue
+    }
+    if (quote || parameter) {
+      if (parameter && c === '}') {
+        quote = parameters.pop().quote
+        parameter.span.end = token.length + 1
+        if (crossesApostrophe(parameters.at(-1), parameter.start, i)) return fail(start, text.length)
+      }
+      add(c, true); continue
+    }
     if (signal && opensParameter(text, i)) {
       parameterDepth++
+      unquotedParameters.push({ span: markExpansion(undefined, true), braces: 0 })
       // The opening subscript bracket and the special [*] index are not globs.
       arrayPrefix.lastIndex = i + 2
       const prefix = arrayPrefix.exec(text)?.[0] ?? ''
-      add('${' + prefix); i += 1 + prefix.length; continue
+      add('${' + prefix, true); i += 1 + prefix.length; continue
     }
     if (c === '}' && parameterDepth) parameterDepth--
+    const unquotedParameter = unquotedParameters.at(-1)
+    if (unquotedParameter) {
+      if (c === '{') unquotedParameter.braces++
+      else if (c === '}') {
+        if (unquotedParameter.braces) unquotedParameter.braces--
+        else unquotedParameters.pop().span.end = token.length + 1
+      }
+    }
     if (braceOnly && c === '&' && next === '>') { finish(); continue }
     if (signal && !quote && c === '&' && next === '>') pendingAmp = true
 
@@ -257,7 +392,8 @@ export function scanShell(text, mode, { segment, fail, nested, braceOnly = false
         i = doc.end - 1; continue
       }
       if (c === '<' || c === '>') {
-        if (started && /^\d+$/.test(token)) { token = ''; started = false } else finish()
+        if (started && /^\d+$/.test(rawWord())) resetWord()
+        else finish()
         if (redirect && !braceOnly) return fail(start, i + 1)
         redirect = true
         if (next === c || next === '&' || next === '|') i++
@@ -269,8 +405,13 @@ export function scanShell(text, mode, { segment, fail, nested, braceOnly = false
         if (end < 0) break
         i = end - 1; continue
       }
-      if ('*?['.includes(c)) glob = 'wildcard'
-      else if (c === '{' && text[i - 1] !== '$' && braceExpands(text, i)) glob ||= 'brace'
+      const pattern = '*?['.includes(c) ? 'wildcard'
+        : c === '{' && text[i - 1] !== '$' && braceExpands(text, i) ? 'brace' : false
+      if (pattern) {
+        if (glob !== 'wildcard') glob = pattern
+        patternChars ??= new Set()
+        patternChars.add(token.length)
+      }
     }
     if (operator) {
       if (c === '<' || c === '>') finish()
@@ -285,7 +426,7 @@ export function scanShell(text, mode, { segment, fail, nested, braceOnly = false
     add(c)
   }
   if (!braceOnly) {
-    if (quote) return fail(start, text.length, 'unterminated quote')
+    if (quote || parameters.length) return fail(start, text.length, 'unterminated quote')
     if (heredocs.length) return fail(heredocs[0].start, heredocs[0].end)
   }
   return close(commentStart ?? text.length)

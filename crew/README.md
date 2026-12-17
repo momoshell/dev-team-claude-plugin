@@ -868,6 +868,10 @@ is refused, but `echo {a,b}` and `echo *.txt` are allowed.
 The gate refuses unescaped `$$(` inside double quotes or in an unquoted heredoc
 body even without a signalling word, because shells disagree on where the
 string ends; single quotes or a quoted heredoc delimiter avoid this refusal.
+It also refuses a pair of apostrophes spanning the end of `${...}` in double
+quotes or in an unquoted heredoc body, because shells disagree on where the
+string ends. Escaping the apostrophe inside `${...}` or quoting the heredoc
+delimiter avoids this refusal.
 
 The gate also checks commands in these runner forms:
 
@@ -892,10 +896,18 @@ The gate also checks commands in these runner forms:
 - `trap` action strings, `alias` definitions and option-free GNU `parallel`
   templates with `:::` or `::::` are checked as shell text.
 
-These checks stop at unrecognized options or expansions that make the command
-position unclear; literal signal checks still apply. `env -S` splits a new
-argument vector and `xargs` replacement options can build one from input, so
-neither is checked for brace or wildcard commands. `sudo` and `doas` shell
+The gate continues past quoted expansions in recognized option and assignment
+values and `timeout` durations. If an expansion can split into words, the gate
+still checks shell text passed to recognized runners and refuses later patterns
+that can spell `kill`, `pkill` or `killall`. An option word that contains an
+expansion and stops the walk also triggers the check of later words. A bare
+expansion in the command position still stops the walk. Literal signal checks
+still apply when a value can split or an unrecognized option stops the walk.
+The gate counts `"$@"` and `"${name[@]}"` as one word, though the shell can
+expand them to several.
+The gate refuses a chain deeper than 64 wrapper, runner or nested shell steps. `env -S`
+splits a new argument vector and `xargs` replacement options can build one from
+input, so neither is checked for brace or wildcard commands. `sudo` and `doas` shell
 modes and implicit `su` and `runuser` shell arguments depend on the selected
 shell. Other `script` dialects can change which argument names the log file.
 `parallel` can read commands from input when the template is omitted, as in

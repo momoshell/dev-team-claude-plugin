@@ -90,8 +90,9 @@ before its first lane.
   verbs `show`, `finish`, `record-pr`, `closeout`, `lanes`, `leftovers` and `steps`. Seat definitions
   live in `crew/agents/*.md`. Outward review uses the reviewer seat with its own
   [charter](crew/agents/charters/outward.md). Fresh sessions check up to five
-  non-doc items in a disposable checkout. The builder gets confirmed repros
-  with a named production writer alongside open should-fixes and docs.
+  non-doc items in a disposable checkout. Alongside open should-fixes and docs,
+  the builder gets only confirmed repros whose `writer` cites where production
+  code writes the input or takes it in from the environment.
 - **`skills/`, `commands/`** — the operating knowledge as Claude Code surfaces.
   The knowledge skills (`pr-review`, `qa-test-writing`, `test-economy`, `test-strength`, `backend-node`,
   `frontend-svelte`, `ui-design`, `ux`, `code-less`, `prose-plain`)

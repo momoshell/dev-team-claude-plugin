@@ -184,7 +184,7 @@ export function leanStageSummary(run, journal, { lastMatched, journalError, jour
   })
   if (!matched) {
     const passes = items.length ? [{ index: -1, label: 'Ungrouped stages', groups: [{ number: 0, label: 'Recorded stages', items }] }] : []
-    return { matched, items, passes: retained ?? passes, notice }
+    return { matched, items, passes: retained ?? passes, notice, readError: Boolean(readError) }
   }
 
   // A detached return can append stage or stop rows before its parent's decision.

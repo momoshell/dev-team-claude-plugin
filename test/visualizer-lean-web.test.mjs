@@ -287,6 +287,14 @@ test('the progress line marks the stage the lane stopped in, and a nested lead t
   }
   const unread = leanLaneNow({ ...stopped, goal: 'a', reason: 'dirty-worktree', phases: ciPhases }, [], { matched: false, items: [], passes: [] }, Date.parse(at(40)))
   assert.match(unread.next, /journal is not read yet/)
+  const failedRead = leanLaneNow({ ...stopped, goal: 'a', reason: 'dirty-worktree', phases: ciPhases }, [], { matched: false, items: [], passes: [], readError: true }, Date.parse(at(40)))
+  assert.deepEqual([failedRead.command, /not verified.*Refresh journal/.test(failedRead.next)], [null, true])
+  // crew finish refuses a journal with a malformed row (finish-unreadable).
+  const malformed = leanLaneNow({ ...stopped, goal: 'a', reason: 'dirty-worktree', journal_skipped_malformed: 1, phases: ciPhases }, [], { matched: true, items: [], passes: [], rows: [] }, Date.parse(at(40)))
+  assert.deepEqual([malformed.command, /malformed row/.test(malformed.next)], [null, true])
+  // A CI stop with no pr row keeps the CI recovery guidance; it never claims a marker the journal lacks.
+  const ciNoMarker = leanLaneNow({ ...ciRed, pr: null }, [], { matched: true, items: [], passes: [], rows: [{ index: 0, event: 'verdict', status: 'stopped', reason: 'ci-red' }] }, Date.parse(at(40)))
+  assert.deepEqual([ciNoMarker.command, /by hand/.test(ciNoMarker.next), /without its number/.test(ciNoMarker.next)], [null, true, false])
   // A PR recorded by hand on a CI-gated lane is recorded, not ready to merge.
   const recorded = leanLaneNow({ ...ciRed, status: 'done', reason: null, pr_actor: 'operator', ci: null }, [], { matched: true, items: [], passes: [], rows: [] }, Date.parse(at(40)))
   assert.equal(recorded.headline, 'Finished: pull request recorded')

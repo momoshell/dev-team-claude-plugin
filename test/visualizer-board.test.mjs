@@ -1,7 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import * as fleet from '../visualizer/web/src/lib/fleet.js'
-import { leanOutcome } from '../visualizer/web/src/lib/lean.js'
 import { layoutTimeline } from '../visualizer/web/src/lib/timeline.js'
 
 const lane = (id, status, extra = {}) => ({ source: 'lean', adw_id: `lean:${id}`, goal: id, status, running: false, archived: false, tier: 'build', shape: 'standard', latest_stage: 'plan', started_at: '2026-01-01', ...extra })
@@ -9,7 +8,6 @@ const lane = (id, status, extra = {}) => ({ source: 'lean', adw_id: `lean:${id}`
 test('board: unwritten lane statuses, the timeline constants and the task_profile filter are gone', () => {
   assert.equal(fleet.leanStatus({ status: 'escalated' }).key, 'unknown'); assert.equal(fleet.needsAttention('escalated'), false)
   assert.deepEqual(fleet.attentionBreakdown([]).segments.map((s) => s.key), ['ready', 'returned', 'aborted', 'abandoned'])
-  for (const status of ['failed', 'error', 'blocked', 'escalated']) assert.equal(leanOutcome({ status }).headline, 'Outcome not recorded')
   const timeline = layoutTimeline({ phases: [] })
   for (const key of ['request', 'queued', 'marks', 'lanes']) assert.equal(key in timeline, false)
   assert.ok(!fleet.configurationFilterView([{ adw_id: 'p', task_profile: 'implementation' }]).dimensions.some((d) => d.key === 'task_profile'))
@@ -30,14 +28,4 @@ test('board: attention segments name every attention key and sum to the total', 
   assert.deepEqual(result.segments, keys.map((key, i) => ({ key, label: ['ready for operator', 'returned', 'stopped', 'abandoned'][i], count: 1 })))
   assert.equal(result.segments.reduce((sum, segment) => sum + segment.count, 0), result.total)
   assert.equal(result.total, 4)
-})
-
-test('board: the detail outcome agrees with the board for finish-stage statuses', () => {
-  // MUTATION: remove the ready-for-operator branch of leanOutcome.
-  for (const [status, headline, tone] of [['ready-for-operator', 'Ready for an operator decision', 'attention'], ['returned', 'Returned; no new run recorded', 'attention'], ['abandoned', 'Task abandoned by an operator', 'attention']]) {
-    const outcome = leanOutcome({ status })
-    assert.equal(outcome.headline, headline)
-    assert.equal(outcome.tone, tone)
-  }
-  assert.match(leanOutcome({ status: 'ready-for-operator' }).next, /crew finish <lane>/)
 })

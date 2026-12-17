@@ -324,6 +324,7 @@ function history(run, summary, nowMs) {
 
 const STOP_NEXT = 'Fix the pull request by hand, then run crew closeout after merge.'
 const UNNAMED_PR_NEXT = 'The journal records a pull request without its number or link. Check whether the lane was published; crew finish refuses it either way.'
+const JOURNAL_PENDING_NEXT = 'The lane journal is not read yet. crew finish is offered once it shows no recorded pull request.'
 export function leanLaneNow(run, runs, summary, nowMs) {
   const open = leanOpenPhases(run), state = laneState(run, open)
   const path = progress(run, open, state, summary)
@@ -335,6 +336,8 @@ export function leanLaneNow(run, runs, summary, nowMs) {
   // Any pr row blocks finish; only a well-formed one gives a link.
   const recordedPr = summary.rows?.findLast((row) => row.event === 'pr' && row.pr && typeof row.pr === 'object' && !Array.isArray(row.pr))?.pr ?? null
   const published = run.pr != null || summary.rows?.some((row) => row.event === 'pr') === true
+  // run.pr does not carry every recorded PR (issue 2874): until the journal is read, finish is not offered.
+  const journalRead = Array.isArray(summary.rows)
   const ciStop = ciStopped(run)
   const manualCi = (decision || archived) && (ciStop || published)
   const chained = decision && run.overlap_chained === true
@@ -358,7 +361,7 @@ export function leanLaneNow(run, runs, summary, nowMs) {
     : finished ? 'Finished: no pull request recorded' : ciWait ? 'Waiting for CI on the pull request' : ciRepair ? 'Repairing CI failures'
       : testingOutward ? stageWork('outward-check')[1]
         : work.at(0)?.heading ?? (active ? 'Between recorded steps' : state)
-  const next = archived || chained ? null : decision ? manualCi ? (run.pr ?? recordedPr) == null ? UNNAMED_PR_NEXT : STOP_NEXT : 'Use crew finish to choose how to continue.'
+  const next = archived || chained ? null : decision ? manualCi ? (run.pr ?? recordedPr) == null ? UNNAMED_PR_NEXT : STOP_NEXT : journalRead ? 'Use crew finish to choose how to continue.' : JOURNAL_PENDING_NEXT
     : finished ? run.pr ? 'Merge status is not recorded here.' : 'Inspect the recorded stages and outputs.'
       : ciRepair ? 'Rerun the checks on the updated pull request.' : ciWait ? 'Review the pull request when the required checks finish.'
         : testingOutward ? `Finish testing → fix confirmed problems if needed → pull request${hasCi ? ' → CI' : ''}`
@@ -376,7 +379,7 @@ export function leanLaneNow(run, runs, summary, nowMs) {
   const notes = (finished || archived) && rows ? journalNotes(rows, limit) : null
   const pr = run.pr ?? recordedPr
   return { path, work, headline, next, quiet, active, archived, decision, finished, chained, ciRepair, ciWait, state, pr,
-    command: decision && !manualCi ? `crew finish ${run.task_slug ?? run.goal}` : null,
+    command: decision && !manualCi && journalRead ? `crew finish ${run.task_slug ?? run.goal}` : null,
     reason: decision || archived ? ciStop ? ciStops[run.reason] : run.reason : null,
     wait: decision ? timeLabel(age(run.decision_at, nowMs)) : null,
     activity, total: timeLabel(active ? age(run.started_at, nowMs) : run.duration_ms),

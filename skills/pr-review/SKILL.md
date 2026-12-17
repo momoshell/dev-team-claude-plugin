@@ -14,8 +14,9 @@ from the b152 register, and rules without an exhibit are listed as such in
 `review-procedure` skill is the `/review` procedure. Ordinary lane reviewer
 and tech-lead prompts include the do-not-flag list. The outward review and
 one-item check prompts do not. The loop checks up to five non-doc items in a
-disposable checkout. Only confirmed repros with a named production writer join
-open should-fixes and docs for the builder.
+disposable checkout. Only confirmed repros whose `writer` cites where
+production code writes the input or takes it in from the environment join open
+should-fixes and docs for the builder.
 
 ## Routing
 

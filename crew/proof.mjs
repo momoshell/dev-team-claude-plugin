@@ -205,17 +205,22 @@ export function proofConfig(input) {
 }
 
 export function scratchWorktree({ cwd, timeoutMs, runCommand, prefix, leaf, canonical, gitOptions = [], signal }) {
+  const run = async (spec, runner = runCommand) => {
+    const result = await runner(spec)
+    if (result?.cleanup === 'unproven') tree.keep = true
+    return result
+  }
   const tree = {
-    async run(spec, runner = runCommand) {
+    async run(spec, runner) {
       if (signal?.aborted) return unmeasured('cancelled')
-      const result = await runner({ ...spec, ...(signal ? { signal } : {}) })
-      if (result?.cleanup === 'unproven') tree.keep = true
-      return result
+      return run({ ...spec, ...(signal ? { signal } : {}) }, runner)
     },
     async add(rev) {
+      if (signal?.aborted) return unmeasured('cancelled')
       tree.tmp = mkdtempSync(join(tmpdir(), prefix))
       tree.root = join(canonical ? realpathSync(tree.tmp) : tree.tmp, leaf)
-      const result = await tree.run({ cwd, command: 'git', args: [...gitOptions, 'worktree', 'add', '--detach', '--quiet', tree.root, rev], timeoutMs })
+      // Let an in-flight add finish within its deadline. Killing it on abort can leave a registration Git cannot remove.
+      const result = await run({ cwd, command: 'git', args: [...gitOptions, 'worktree', 'add', '--detach', '--quiet', tree.root, rev], timeoutMs })
       tree.added = result.status === 'green'
       return result
     },
@@ -223,9 +228,9 @@ export function scratchWorktree({ cwd, timeoutMs, runCommand, prefix, leaf, cano
       let path = tree.root
       try {
         if (tree.keep) throw new Error('command cleanup unproven')
-        let registered = tree.added || (path && hasGit(join(path, '.git')))
-        if (!registered && path && probe) {
-          registered = await probe(path)
+        let registered = tree.added
+        if (!registered && path) {
+          registered = probe ? await probe(path) : !!hasGit(join(path, '.git'))
           if (registered !== true && registered !== false) throw new Error('worktree registration could not be measured')
         }
         // Two forces remove locked worktrees. Never delete under Git if removal failed.
@@ -246,11 +251,11 @@ export function baseWorktree({ cwd, base, timeoutMs, runCommand, disposeCommand 
   // Use a checkout like the build's, so an environment difference (a missing .git, for one) cannot supply the red.
   const tree = scratchWorktree({ cwd, timeoutMs, runCommand, prefix: 'crew-proof-', leaf: 'base', canonical, gitOptions: ['--no-replace-objects'], signal })
   let disposal
-  const adding = !signal?.aborted
   const run = async (spec, runner) => tree.keep ? { ...unmeasured('cleanup-unproven'), stdout: '' } : tree.run(spec, runner)
   const ready = (async () => {
     const add = await tree.add(base)
     if (!tree.added) return unmeasured(add.reason)
+    if (signal?.aborted) return unmeasured('cancelled')
     return { root: tree.root, tmp: tree.tmp, entries: config.entries }
   })().catch(() => unmeasured('runner-threw'))
   const setup = async () => {
@@ -267,8 +272,8 @@ export function baseWorktree({ cwd, base, timeoutMs, runCommand, disposeCommand 
       if (setup.status !== 'green') return { ...unmeasured('setup-failed'), setupReason: reason }
     }
   }
-  // An interrupted add can leave a registration even before writing the checkout's .git file.
-  const probe = (signal || probeAdd) && adding ? async (root) => {
+  // A failed add can leave an incomplete .git file or a registration without one.
+  const probe = signal || probeAdd ? async (root) => {
     const list = await disposeCommand({ cwd, command: 'git', args: ['worktree', 'list', '--porcelain', '-z'], timeoutMs })
     return list?.status === 'green' ? worktreeRegistered(list.stdout, root) : null
   } : undefined

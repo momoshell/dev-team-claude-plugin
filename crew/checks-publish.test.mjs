@@ -292,13 +292,14 @@ test('rebaseBranch runs the regenerate command in a scratch worktree, so ignored
           if (spec.args.includes('add')) {
             root = spec.args.at(-2)
             mkdirSync(root)
+            writeFileSync(join(root, '.git'), '')
             controller.abort()
             return FAKE_BAD
           }
           return FAKE_OK(truncated)
         } }, () => { worked = true })
         assert.equal(calls.length, 2)
-        assert.equal(calls[0].signal, controller.signal)
+        assert.equal(calls[0].signal, undefined)
         assert.deepEqual(calls[1].args, list)
         assert.equal(calls[1].signal, undefined)
         assert.equal(worked, false)

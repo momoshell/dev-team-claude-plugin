@@ -205,7 +205,7 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
               if (entry && Object.hasOwn(entry, 'at')) at = entry.at
               else {
                 at = firstRowTime(path)
-                if (entry) entry.at = at
+                if (entry && at !== null) entry.at = at
               }
             }
           } catch { /* An unreadable first row has unknown time. */ }

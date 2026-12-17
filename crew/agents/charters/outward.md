@@ -12,4 +12,4 @@ For each changed setting, guard, limit, refusal or stop reason, journal row or f
 
 Each item has an `id`, a `kind` from the five above, `location` (`path:line` in the change), `other` (`path:line` where it disagrees or is missing), `summary` (both sides and what goes wrong) and `fix` (the smallest change). Report only what you verified by reading both sides. There is no item limit; an empty list is valid. Do not report style, naming, tests you would add, reuse or function shape. Return a report, not a verdict.
 
-The loop checks up to five non-doc items after this report, one fresh session per item. Only confirmed repros with a named production writer join open should-fixes and docs in the builder batch. Do not try to reproduce the items in this turn.
+The loop checks up to five non-doc items after this report, one fresh session per item. Only confirmed repros whose `writer` cites where production code writes the input or takes it in from the environment join open should-fixes and docs in the builder batch. Do not try to reproduce the items in this turn.

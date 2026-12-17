@@ -682,7 +682,8 @@ Comparison does not measure ignored lane files, shared Git refs, restored edits
 or paths outside the lane.
 
 The initial builder batch contains all open `should-fix` findings, outward
-`docs` and confirmed repros with a named production writer. Give the builder
+`docs` and confirmed repros with a `writer` citation: where production code
+writes the input or takes it in from the environment (#2867). Give the builder
 each admitted repro's artifact path and run command. The reviewer and any
 tech-lead get those repros as `contextOnly: true` feedback in each fresh review
 until all participating seats pass, including across finish passes. The

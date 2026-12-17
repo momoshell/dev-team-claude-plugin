@@ -165,7 +165,9 @@ repairable red check after applying §1's re-run rules -> one builder fix turn w
 After ordinary review and applicable local checks pass, build and judge lanes
 run one outward review, then check up to five non-doc items in fresh, uncounted
 reviewer sessions (#2829). The initial builder batch contains open `should-fix`
-findings, outward `docs` and confirmed repros with a named production writer.
+findings, outward `docs` and confirmed repros with a `writer` citation. The
+citation points to where production code writes the input or takes it in from
+the environment (#2867).
 New `should-fix` findings can trigger up to two more batches of open review
 `should-fix` findings (#2833). Rerun the admitted repros after the last fix
 turn clears checks. A repro stays in task artifacts, not in the commit. The PR

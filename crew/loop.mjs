@@ -416,7 +416,9 @@ function renderLaneBody({ spec, tier, open, openFixes, outward, outwardEntries, 
   if (tier !== 'mechanical' && outwardNote) outwardLines.push(outwardNote)
   const openLines = [...Map.groupBy(open, (point) => oneLine(point.location))].flatMap(([location, [first, ...rest]]) => {
     const match = tier !== 'mechanical' && outwardEntries.find(({ item }) => oneLine(item.location) === location)
-    const head = match ? compactOpenPointLine(first, `also outward ${oneLine(match.item.id)}, ${location}`) : openPointLine(first)
+    const head = match ? compactOpenPointLine(first, `also outward ${oneLine(match.item.id)}, ${location}`)
+      : rest.length ? `- ${first.outwardId ? 'outward docs' : first.severity} ${oneLine(first.outwardId || first.id)}: ${oneLine(first.summary)} (${location})`
+      : openPointLine(first)
     return [head, ...rest.map((point) => compactOpenPointLine(point))]
   })
   const quality = [...reviewQuality.values()].map(({ role, item }) =>

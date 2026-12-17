@@ -206,12 +206,16 @@ A turn counts when it starts. An accepted builder return or a measured no-op com
 Reviewer findings and docs still need reviewer closure evidence. Code reruns admitted repros from the saved bytes after the last fix clears checks and resolves only measured passes. Other repros stay open in `## Outward review`; `## Open points` shows unresolved review findings, docs and the latest `consider` findings. There is no second outward review or check stage. This also applies before `finish-ready` and after a planning resume, without refilling the checker or fix allowance. Mechanical lanes skip it. Publishing rechecks, CI repairs and `crew finish --rebase` retain the report without running new checks. If finish or rebase cannot replay the recorded checks, it keeps the report, notes that the checks were unreadable, and leaves non-doc items unchecked without checking or rerunning them.
 
 `## Open points` groups points with the same location after trimming and
-folding line breaks, in first-seen order. The first point keeps its full line
-unless its location matches an outward item's location. In that case it names
-the outward item and shows only its own first sentence. Each additional point
-keeps its ID, severity and first sentence on an indented line. A first sentence
-ends at the first period followed by a space, or uses the whole summary if
-there is none. It is capped at 200 Unicode code points, including `…` if cut.
+folding line breaks, in first-seen order. A single point uses
+`- <severity>: <summary> (<location>)`. When a location has several points, the
+first line uses `- <severity> <ID>: <summary> (<location>)`. Docs points use
+`outward docs` as the label and, when shown, the public outward item ID.
+If the location matches an outward item's location, the first line shows both
+IDs and only the point's first sentence. Each additional point keeps its ID,
+severity and first sentence on an indented line.
+A first sentence ends at the first period followed by a space, or uses the whole
+summary if there is none. It is capped at 200 Unicode code points, including
+`…` if cut.
 
 Before publishing, each lane still commits and rebases. If Git still reports added-then-deleted (`AD`) paths after commit, `publish-unstage` removes only those entries from the index. The publishing rebase still refuses any other uncommitted changes. Initial finish, pre-check, prediction and publishing rebases share up to three builder conflict turns per run. After the first turn, the attempted base must differ from the previous turn's base. A conflict that gets no turn or remains unresolved stops `rebase-conflict`. After a successful conflict rebase, a gapless `insufficient` continues on measured progress under the lane's shared cap, or goes to the lead with its envelope. The follow-up keeps the resolution and spends no conflict slot. An escalation without a question goes back to the builder under the normal bounds. An escalation with a question stops `seat-escalated` without undoing the rebase. Failed moves restore uncommitted work only when cleanup is proven. If Git drops the commit as already upstream, the lane stops.
 
@@ -330,8 +334,11 @@ points, quality items carried from earlier reviews and updated by this pass,
 and builder notes. It updates the body again when required CI checks pass.
 On initial publication and updates, `How:` shows up to 300 Unicode code
 points of joined builder summaries, ending with `…` if cut. `## Builder notes`
-shows up to 1,500 code points, or less if the PR body is near GitHub's
-65,536-code-point limit. A cut notice names the task file with the full notes.
+shows notes in full if they fit within 1,500 code points and GitHub's
+65,536-code-point body limit. When notes need to be cut, the preview also ends
+before the first line containing ```` ``` ```` or `~~~`. If that is the first
+line, only the cut notice appears. The notice names the task file with the full
+notes.
 
 For a lane closed with `crew record-pr`, admission pins the live PR head only
 if it matches the local tip. If an accepted plan is invalid or inaccessible,
@@ -661,11 +668,13 @@ That follow-up has not run.
 Optional `proof[].build` prebuilds runner artifacts before proof copies any
 named tests. Crew prepares detached old-source checkouts in entry order, one
 per build entry, speculatively alongside the builder. Proof waits for build
-results only for the named tests' first matching runners and skips or cancels
-the rest. Unconsumed speculative builds can survive builder retries on the same
-base. Crew disposes of them on consumption or a base move. Each runnable checkout gets
-`worktreeSetup`, including the shared cold checkout for rows without a warm
-build. If a runnable row's prebuild fails or is missing, runnable
+results only for the named tests' first matching runners. Crew skips or cancels
+setup and builds for unselected entries, but does not cancel a worktree add in
+progress. Proof and lane stops wait for that add to finish or reach
+`proofTimeoutMs`. Unconsumed speculative builds can survive builder retries on
+the same base. Crew disposes of them on consumption or a base move. Each runnable
+checkout gets `worktreeSetup`, including the shared cold checkout for rows
+without a warm build. If a runnable row's prebuild fails or is missing, runnable
 rows fall back together to the cold checkout; setup and cleanup failures are
 not bypassed. Builds use the effective `proofTimeoutMs`. Only the qualifying
 timeout retry re-prepares at the doubled, capped budget. There is no build-side

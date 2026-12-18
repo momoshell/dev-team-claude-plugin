@@ -10,11 +10,9 @@ export function layoutStageOrder(run = {}) {
   }))
 }
 
-function time(value) {
-  if (value == null) return null
-  if (typeof value === 'number') return Number.isFinite(value) ? value : null
-  const parsed = Date.parse(value)
-  return Number.isFinite(parsed) ? parsed : null
+export function leanTime(value) {
+  const ms = typeof value === 'string' ? Date.parse(value) : value
+  return Number.isFinite(ms) && Math.abs(ms) <= 8.64e15 ? ms : null
 }
 
 export function formatLeanDuration(ms) {
@@ -23,11 +21,19 @@ export function formatLeanDuration(ms) {
   return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${(ms % 60000) / 1000}s`
 }
 
+export function formatLaneDuration(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return null
+  const seconds = Math.round(ms / 1000)
+  if (seconds < 60) return `${seconds}s`
+  const minutes = Math.round(ms / 60000)
+  return minutes < 60 ? `${minutes} min` : `${Math.floor(minutes / 60)} h ${minutes % 60} min`
+}
+
 export function layoutTimeline(run = {}) {
   const phases = Array.isArray(run.phases) ? run.phases : []
   const intervals = [], unrecorded = []
   for (const phase of phases) {
-    const start = time(phase.started_at), end = time(phase.ended_at)
+    const start = leanTime(phase.started_at), end = leanTime(phase.ended_at)
     if (phase.status === 'running' && phase.ended_at == null && start != null) {
       intervals.push({ phase, start, end: null })
       continue

@@ -10,23 +10,29 @@ test('leanStageStatus gives every phase status the server sends a tone and a lab
 })
 
 test('Stages explains unavailable and retained passes until the journal matches', () => {
-  const build = { id: 'build-0', name: 'build', status: 'running', started_at: 1 }
-  const checkout = { id: 'checkout-1', name: 'republish-checkout', status: 'running', started_at: 2 }
-  const run = { adw_id: 'lean:first', phases: [build], journal_rows: 1, journal_skipped_malformed: 0 }
-  const current = { ...run, phases: [build, checkout], journal_rows: 2 }
-  const journal = { rows: [{ event: 'stage-start', stage: 'build', index: 0 }], skipped_malformed: 0, stage_evidence: [{ ...build, index: 0 }] }
-  const fresh = { ...journal, rows: [...journal.rows, { event: 'stage-start', stage: checkout.name, index: 1 }],
-    stage_evidence: [...journal.stage_evidence, { ...checkout, index: 1 }] }
+  const outward = { id: 'outward-0', name: 'outward-check', status: 'running', started_at: '2026-12-17T09:00:00Z' }
+  const checkout = { id: 'checkout-1', name: 'republish-checkout', status: 'running', started_at: '2026-12-17T09:17:00Z' }
+  const run = { adw_id: 'lean:first', running: true, phases: [outward], open_stages: [outward.name], journal_rows: 2, journal_skipped_malformed: 0 }
+  const current = { ...run, phases: [outward, checkout], journal_rows: 3 }
+  const journal = { rows: [{ event: 'stage-start', stage: outward.name, index: 0 },
+    { event: 'check', stage: outward.name, index: 1, check: 'build-head', result: { status: 'green' } }],
+    skipped_malformed: 0, stage_evidence: [{ ...outward, index: 0, check_indices: [1] }] }
+  const fresh = { ...journal, rows: [...journal.rows, { event: 'stage-start', stage: checkout.name, index: 2 }],
+    stage_evidence: [...journal.stage_evidence, { ...checkout, index: 2 }] }
   const degraded = { degraded: true, error: 'journal unreadable: EACCES', rows: [] }
   const older = /last matching journal read/
   const pending = leanStageSummary(run, null, { journalLoading: true })
   assert.match(pending.notice, /Waiting for the journal/)
   assert.equal(pending.matched, false)
   assert.deepEqual(pending.passes.map(({ label }) => label), ['Ungrouped stages'])
-  const good = leanStageSummary(run, journal)
+  const good = leanStageSummary(run, journal, { nowMs: Date.parse(checkout.started_at) })
   assert.equal(good.matched, true)
   assert.equal(good.notice, null)
   assert.deepEqual(good.passes.map(({ label }) => label), ['Initial pass'])
+  const [item] = good.passes[0].groups[0].items
+  assert.deepEqual(item.state, { label: 'Running', tone: 'busy' })
+  assert.equal(item.ms, 17 * 60 * 1000)
+  assert.equal(item.duration, '17 min')
   const lastMatched = { id: run.adw_id, passes: good.passes }
   const refreshing = leanStageSummary(current, journal, { lastMatched, journalLoading: true })
   assert.equal(refreshing.matched, false)
@@ -79,13 +85,12 @@ test('Stages explains unavailable and retained passes until the journal matches'
   assert.doesNotMatch(switched.notice, older)
 
   const detail = readFileSync(new URL('../visualizer/web/src/lib/LeanRunDetail.svelte', import.meta.url), 'utf8')
-  assert.match(detail, /<h3[^>]*>Stages<\/h3>[^\n]*\n\s*<div role="status">\{#if stageSummary\.notice\}<p[^>]*>\{stageSummary\.notice\}<\/p>/)
-  assert.match(detail, /\{#if !phases\.length && !stageSummary\.passes\.length && !run\.journal_error\}<p class="empty">No stages were recorded\.<\/p>\{\/if\}\s*\{#each stageSummary\.passes as pass \(pass\.index\)\}/)
+  assert.match(detail, /<h2[^>]*>What happened<\/h2>[^\n]*\n\s*\{#if stageSummary\.notice\}<p[^>]*>\{stageSummary\.notice\}<\/p>/)
+  assert.match(detail, /\{#if !lane\.history\.length && !run\.journal_error\}<p class="empty">No stages were recorded\. Refresh the journal/)
   assert.match(detail, /getJournal\(run\.repo_slug,run\.goal,identity,\{signal:AbortSignal\.timeout\(15000\)\}\)/)
   assert.match(detail, /if \(identity === run\.adw_id && !run\.journal_error && !queuedPulse\) settledMismatch = !stageSummary\.matched/)
   assert.match(detail, /journalPulse\.subscribe\(\(\)=>\{if\(journalLoading\)queuedPulse=true;else void loadJournal\(\)/)
   assert.match(detail, /if \(queuedPulse\) \{ queuedPulse = false; void loadJournal\(\) \}/)
-  assert.match(detail, /\{:else if run\.journal_error\}<p class="read-status">\{leanRunJournalNotice\(run\)\}<\/p>\{:else\}<p class="empty">No stages were recorded\. Refresh the journal/)
   const waterfall = readFileSync(new URL('../visualizer/web/src/lib/LeanWaterfall.svelte', import.meta.url), 'utf8')
   assert.match(waterfall, /\{:else if run\.journal_error\}\s*<p>\{leanRunJournalNotice\(run\)\}<\/p>\s*\{:else\}\s*<p>No stages recorded yet\.<\/p>/)
   const taskList = readFileSync(new URL('../visualizer/web/src/lib/TaskList.svelte', import.meta.url), 'utf8')
@@ -172,14 +177,12 @@ test('an operator-written pr row reads as done, hand-finished; a loop-written on
   assert.ok(op.detail.includes(pr.url) && /operator/.test(op.detail))
 })
 
-test('lean presentation distinguishes accepted failing baselines, open stages and terminal task results', async () => {
-  const {leanOutcome,leanStageStatus,leanCheckStatus,leanPullRequestUrl}=await import('../visualizer/web/src/lib/lean.js')
+test('lean presentation distinguishes accepted failing baselines, stage outcomes and pull request links', async () => {
+  const {leanStageStatus,leanCheckStatus,leanPullRequestUrl}=await import('../visualizer/web/src/lib/lean.js')
   const baseline=leanCheckStatus({result:{accepted:true,result:{status:'red'}}})
   assert.equal(baseline.tone,'attention');assert.match(baseline.label,/accepted.*failed/)
   assert.equal(leanStageStatus('green').tone,'ok');assert.equal(leanStageStatus('red').tone,'fail')
   assert.equal(leanStageStatus('running').label,'No stage-end record');assert.equal(leanStageStatus(undefined).label,'Outcome not recorded')
-  assert.match(leanOutcome({status:'running'}).next,/does not establish/);assert.match(leanOutcome({status:'done',pr:{number:1}}).next,/Merge status is not recorded/)
-  assert.match(leanOutcome({status:'stopped'}).next,/before deciding/)
   assert.equal(leanPullRequestUrl({url:'javascript:alert(1)'}),null);assert.equal(leanPullRequestUrl({url:'https://user:secret@github.com/o/r/pull/1'}),null);assert.equal(leanPullRequestUrl({url:'https://github.com/o/r/pull/1'}),'https://github.com/o/r/pull/1')
   assert.equal(leanCheckStatus({result:{code:0}}).label,'Exit code 0 recorded');assert.equal(leanCheckStatus({result:{accepted:false}}).tone,'fail')
 })
@@ -209,7 +212,7 @@ test('an unreadable or pending journal is never counted as zero', () => {
   assert.equal(leanJournalEventLabel({ lines: 0, loading: false, error: 'request failed (503)' }), 'not measured')
   assert.equal(leanJournalEventLabel({ lines: 3, loading: true, error: 'x' }), '3 events')
   const detail = readFileSync(new URL('../visualizer/web/src/lib/LeanRunDetail.svelte', import.meta.url), 'utf8')
-  assert.equal(detail.match(/leanStageCountLabel\(run/g)?.length, 2)
+  assert.equal(detail.match(/leanStageCountLabel\(run/g)?.length, 1)
   assert.match(detail, /leanJournalEventLabel\(\{lines:view\.lines\.length,loading:journalLoading,error:journalError \|\| journal\?\.error\}\)/)
   assert.match(readFileSync(new URL('../visualizer/web/src/lib/LeanWaterfall.svelte', import.meta.url), 'utf8'), /\{run\.journal_error \? 'Not measured' : untimed \? 'Untimed · recorded order' : 'Measured intervals'\}/)
 })
@@ -223,4 +226,100 @@ test('the journal read hands its timeout signal to fetch', async () => {
     await getJournal('owner/repo', 'goal', 'lean:one', { signal })
     assert.equal(seen[0], signal)
   } finally { globalThis.fetch = original }
+})
+
+test('the progress line marks the stage the lane stopped in, and a nested lead takes its enclosing step', async () => {
+  const { leanLaneNow, leanTabState } = await import('../visualizer/web/src/lib/lean-now.js')
+  const at = (minute) => `2026-12-17T09:${String(minute).padStart(2, '0')}:00Z`
+  const phase = (id, name, status, start, end) => ({ id, name, status, started_at: at(start), ended_at: end == null ? null : at(end), recorded_end: end != null })
+  const plan = phase(1, 'plan', 'done', 0, 5)
+  const now = (run, rows) => leanLaneNow(run, [], { matched: Array.isArray(rows), items: [], passes: [], rows }, Date.parse(at(40))).path
+  // A builder stop through the lead: the lead opens inside the build, and the stop row names build.
+  const build = phase(2, 'build', 'running', 5), lead = phase(3, 'lead', 'escalate', 20, 25)
+  const stopped = { adw_id: 'lean:a', status: 'stopped', running: false, tier: 'build', phases: [plan, build, lead] }
+  const escalated = now(stopped, [{ index: 0, event: 'verdict', status: 'stopped', stage: 'build', reason: 'lead-escalated' }])
+  assert.deepEqual([escalated.stopped, escalated.name], ['Build', 'Build'])
+  assert.equal(escalated.steps.find(({ name }) => name === 'Review').stopped, false)
+  // A stop row that names the lead also belongs to the build the lead was consulted from.
+  assert.equal(now(stopped, [{ index: 0, event: 'verdict', status: 'stopped', stage: 'lead' }]).stopped, 'Build')
+  // A check left unfinished after an unmeasured fast check is never the stopped step.
+  const fast = phase(4, 'fast-check', 'unmeasured', 6, 7), done = phase(5, 'build', 'done', 5, 6), review = phase(6, 'review', 'done', 8, 12)
+  const later = { ...stopped, phases: [plan, done, fast, review, phase(7, 'commit', 'running', 13)] }
+  assert.equal(now(later, [{ index: 0, event: 'verdict', status: 'stopped', stage: 'commit' }]).stopped, 'Pull request')
+  assert.equal(now(later, [{ index: 0, event: 'verdict', status: 'stopped', stage: 'rebase' }]).stopped, null)
+  assert.equal(now(later, null).stopped, null)
+  // While running, a lead open inside a build reads as Build, not Review.
+  const openLead = phase(3, 'lead', 'running', 20)
+  const running = { adw_id: 'lean:b', status: 'running', running: true, tier: 'build', phases: [plan, build, openLead], open_stages: ['build', 'lead'] }
+  assert.equal(leanTabState(running), 'Build')
+  assert.deepEqual(now(running, []).steps.filter(({ current }) => current).map(({ name }) => name), ['Build'])
+  // A run that died inside the final review stopped there, with no stop row.
+  const outward = phase(8, 'outward-check', 'running', 14)
+  const died = { ...stopped, reason: 'run-died', open_phase_ids: [8], phases: [plan, done, review, phase(7, 'outward-review', 'done', 12, 14), outward] }
+  assert.equal(now(died, []).stopped, 'Final review')
+  // A start left open by an older pass is not where a later pass died.
+  assert.equal(now({ ...died, open_phase_ids: [] }, []).stopped, null)
+  // A CI stop's verdict names no stage; the CI wait is where it stopped.
+  const ciPhases = [plan, done, review, phase(9, 'publish', 'done', 13, 14), phase(10, 'ci', 'red', 14, 30)]
+  const ciRed = { ...stopped, reason: 'ci-red', suite_gate: 'ci', ci: { state: 'ci-red' }, pr: { number: 7 }, phases: ciPhases }
+  const ciNow = leanLaneNow(ciRed, [], { matched: true, items: [], passes: [], rows: [{ index: 0, event: 'verdict', status: 'stopped', reason: 'ci-red' }] }, Date.parse(at(40)))
+  assert.equal(ciNow.path.stopped, 'CI')
+  assert.equal(ciNow.command, null)
+  // A local suite can stop with a CI-named reason; without that CI state it is not a CI stop.
+  const localRed = leanLaneNow({ ...stopped, goal: 'a', reason: 'red-after-environment-rerun', phases: [plan, done, phase(11, 'suite', 'red', 7, 9)] }, [],
+    { matched: true, items: [], passes: [], rows: [{ index: 0, event: 'verdict', status: 'stopped', stage: null, reason: 'red-after-environment-rerun', observation: { stage: 'suite' } }] }, Date.parse(at(40)))
+  assert.deepEqual([localRed.command, localRed.path.stopped], ['crew finish a', 'Checks'])
+  // Once a PR is recorded, crew finish refuses (finish-published): no command is offered.
+  const published = leanLaneNow({ ...stopped, reason: 'dirty-worktree', phases: ciPhases }, [], { matched: true, items: [], passes: [],
+    rows: [{ index: 0, event: 'pr', pr: { number: 7 }, awaitingCi: true }, { index: 1, event: 'verdict', status: 'stopped', stage: 'ci-repair', reason: 'dirty-worktree' }] }, Date.parse(at(40)))
+  assert.equal(published.command, null)
+  assert.match(published.next, /by hand/)
+  assert.deepEqual(published.pr, { number: 7 })
+  // Any pr row makes crew finish refuse, even one whose payload gives no link.
+  const marker = leanLaneNow({ ...stopped, goal: 'a', reason: 'dirty-worktree', phases: ciPhases }, [], { matched: true, items: [], passes: [],
+    rows: [{ index: 0, event: 'pr', pr: [] }, { index: 1, event: 'verdict', status: 'stopped', stage: 'build', reason: 'dirty-worktree' }] }, Date.parse(at(40)))
+  assert.deepEqual([marker.command, marker.pr], [null, null])
+  assert.match(marker.next, /Check whether the lane was published/)
+  // Before the journal is read, a stop cannot be told apart from a published one: finish waits for the journal.
+  for (const pr of [null, { number: 7 }]) {
+    const unread = leanLaneNow({ ...stopped, goal: 'a', reason: 'dirty-worktree', pr, phases: ciPhases }, [], { matched: false, items: [], passes: [] }, Date.parse(at(40)))
+    assert.equal(unread.command, null)
+  }
+  const unread = leanLaneNow({ ...stopped, goal: 'a', reason: 'dirty-worktree', phases: ciPhases }, [], { matched: false, items: [], passes: [] }, Date.parse(at(40)))
+  assert.match(unread.next, /journal is not read yet/)
+  const failedRead = leanLaneNow({ ...stopped, goal: 'a', reason: 'dirty-worktree', phases: ciPhases }, [], { matched: false, items: [], passes: [], readError: true }, Date.parse(at(40)))
+  assert.deepEqual([failedRead.command, /not verified.*Refresh journal/.test(failedRead.next)], [null, true])
+  // crew finish refuses a journal with a malformed row (finish-unreadable).
+  const malformed = leanLaneNow({ ...stopped, goal: 'a', reason: 'dirty-worktree', journal_skipped_malformed: 1, phases: ciPhases }, [], { matched: true, items: [], passes: [], rows: [] }, Date.parse(at(40)))
+  assert.deepEqual([malformed.command, /malformed row/.test(malformed.next)], [null, true])
+  // A CI stop with no pr row keeps the CI recovery guidance; it never claims a marker the journal lacks.
+  const ciNoMarker = leanLaneNow({ ...ciRed, pr: null }, [], { matched: true, items: [], passes: [], rows: [{ index: 0, event: 'verdict', status: 'stopped', reason: 'ci-red' }] }, Date.parse(at(40)))
+  assert.deepEqual([ciNoMarker.command, /by hand/.test(ciNoMarker.next), /without its number/.test(ciNoMarker.next)], [null, true, false])
+  // A PR recorded by hand on a CI-gated lane is recorded, not ready to merge.
+  const recorded = leanLaneNow({ ...ciRed, status: 'done', reason: null, pr_actor: 'operator', ci: null }, [], { matched: true, items: [], passes: [], rows: [] }, Date.parse(at(40)))
+  assert.equal(recorded.headline, 'Finished: pull request recorded')
+})
+
+test('interim final review reports count as reported, not tested, until the batch ends', async () => {
+  const { leanLaneNow } = await import('../visualizer/web/src/lib/lean-now.js')
+  const check = { id: 5, name: 'outward-check', status: 'running', started_at: '2026-12-17T09:00:00Z', recorded_end: false }
+  const run = { adw_id: 'lean:o', goal: 'o', status: 'running', running: true, tier: 'build', max_outward_checks: 5, phases: [check], open_stages: ['outward-check'] }
+  const interim = (id) => ({ event: 'envelope', stage: 'outward-check', outwardCheck: true, id, parsed: { details: { verdict: 'reproduced' } } })
+  const items = [{ summary: 'A retry uploads twice.' }, { summary: 'Cancel leaves a part.' }, { summary: 'A resume skips a part.' }]
+  const rows = [{ event: 'envelope', outwardReview: true, id: 'r1', report: { items } }, interim('c1'), interim('c2')]
+    .map((row, index) => ({ index, ...row }))
+  const at = Date.parse('2026-12-17T09:10:00Z')
+  const outwardOf = (journal) => leanLaneNow(run, [], { matched: true, items: [], passes: [], rows: journal }, at).outward
+  const partial = outwardOf(rows.slice(0, 2))
+  assert.deepEqual([partial.tested, partial.reported], [null, 1])
+  assert.deepEqual(partial.meter, ['Reported', 'Next', 'Pending'])
+  const outward = outwardOf(rows)
+  assert.deepEqual([outward.tested, outward.reported, outward.confirmed], [null, 2, 0])
+  assert.deepEqual(outward.meter, ['Reported', 'Reported', 'Next'])
+  assert.deepEqual(outward.attempts.map(({ label }) => label), ['Reported, awaiting verification', 'Reported, awaiting verification'])
+  // When the batch ends, its stage-end checks are the tested results and the reports are no longer counted.
+  const checks = [{ turnId: 'c1', verdict: 'reproduced' }, { turnId: 'c2', verdict: 'refuted' }, { turnId: 'c3', verdict: 'reproduced' }]
+  const ended = outwardOf([...rows, { index: rows.length, event: 'stage-end', stage: 'outward-check', outcome: { outwardId: 'r1', checks } }])
+  assert.deepEqual([ended.tested, ended.reported, ended.confirmed, ended.attempts.length], [3, 0, 2, 0])
+  assert.deepEqual(ended.meter, ['Tested', 'Tested', 'Tested'])
 })

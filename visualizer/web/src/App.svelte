@@ -6,6 +6,7 @@
   import { sessionsFeedState } from './lib/activity.js'
   import { attentionBreakdown, leanStatus, taskBoard } from './lib/fleet.js'
   import { leanHttpUrl } from './lib/lean.js'
+  import { leanTabState } from './lib/lean-now.js'
   import { createRefreshLoop, journalPulse } from './lib/live.js'
   import { formatHash, parseHash, subscribeHash } from './lib/route.js'
   import TaskList from './lib/TaskList.svelte'
@@ -38,7 +39,7 @@
   let attentionRows = $derived(taskBoard(runs, { state: 'attention' }).rows.map((run) => ({ run, status: leanStatus(run) })))
   let attentionSummary = $derived(attentionBreakdown(attentionRows))
   let baseCi = $derived(summarizeBaseCi(runs.filter((run) => run.archived !== true)))
-  let pageTitle = $derived(selectedRun ? `${selectedRun.goal || 'Task'} · Factory` : route.view === 'agents' ? 'Agents · Factory' : route.view === 'skills' ? 'Skills · Factory' : 'Tasks · Factory')
+  let pageTitle = $derived(selectedRun?.source === 'lean' ? `${leanTabState(selectedRun)} · ${selectedRun.goal || 'Task'}` : route.view === 'agents' ? 'Agents · Factory' : route.view === 'skills' ? 'Skills · Factory' : 'Tasks · Factory')
 
   $effect(() => subscribeHash((next) => route = next))
   $effect(() => {
@@ -117,7 +118,7 @@
 <svelte:head><title>{pageTitle}</title><meta name="description" content="Factory task execution, lean lanes, agents and skills." /></svelte:head>
 
 <a class="skip-link" href="#main-content" onclick={(event) => { event.preventDefault(); document.getElementById('main-content')?.focus() }}>Skip to content</a>
-<aside class="sidebar" aria-label="Factory navigation">
+<aside class="sidebar" class:lane-nav={selectedRun?.source === 'lean'} aria-label="Factory navigation">
   <a class="brand" href="#/" aria-label="Factory tasks"><span class="brand-mark" aria-hidden="true"><Workflow size={23} /></span><strong>Factory</strong></a>
   <nav aria-label="Primary navigation">
     <span class="nav-label">Workspace</span>
@@ -141,7 +142,7 @@
 
 {#if route.view === 'run'}
   {#if selectedRun?.source === 'lean'}
-    <LeanRunDetail run={selectedRun} onback={backToTasks} />
+    <LeanRunDetail run={selectedRun} {runs} nowMs={lastRead} onback={backToTasks} />
   {:else if !lastRead && !error}
     <main class="page"><section class="empty-state" role="status"><h1>Loading task…</h1><p>Reading the lane journals.</p></section></main>
   {:else if error || feedDegraded}
@@ -200,4 +201,11 @@ nav { display:flex; flex-direction:column; gap:.25rem; }.nav-label { font-size:.
 @media (hover:hover) { nav button:hover,.refresh:hover { background:var(--panel-raised); color:var(--text); } }
 @media (max-width:760px) { .sidebar { position:relative; width:100%; padding:1rem; gap:1rem; border-right:0; border-bottom:1px solid var(--line); overflow:visible; }nav { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:.3rem; }.nav-label { display:none; }nav button { padding:.55rem .3rem; justify-content:center; font-size:.75rem; gap:.35rem; }.sidebar-footer { grid-template-columns:1fr auto; align-items:center; margin:0; padding:0; }.sidebar-footer small { display:none; }.theme { grid-column:1/-1; justify-content:start; }.workspace { margin:0; }.page { padding:1.5rem 1rem 3rem; }.updated { display:none; } }
 @media (max-width:420px) { nav { grid-template-columns:repeat(2,minmax(0,1fr)); }nav button { justify-content:start; padding:.5rem; }.page-heading { flex-wrap:wrap; } }
+@media (width < 680px) {
+  .lane-nav { gap:.5rem; padding:.5rem 1rem; }
+  .lane-nav nav { grid-template-columns:repeat(3,minmax(0,1fr)); }
+  .lane-nav nav button { justify-content:center; padding:.35rem .15rem; }
+  .lane-nav .sidebar-footer { gap:.35rem .5rem; }
+  .lane-nav .theme { grid-column:auto; justify-content:end; }
+}
 </style>

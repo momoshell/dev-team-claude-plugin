@@ -1,7 +1,7 @@
 // Pure presentation for lean lanes (ADR-052). Stage boundaries and checks carry timestamps;
 // unrecorded values remain absent with their reason.
 import { leanStatus } from './fleet.js'
-import { formatLeanDuration, layoutTimeline } from './timeline.js'
+import { formatLaneDuration, formatLeanDuration, leanTime } from './timeline.js'
 
 const parts = (...values) => values.filter((value) => value != null && value !== '').map((value) => typeof value === 'string' ? value : JSON.stringify(value)).join(' · ')
 const progressDetail = (row) => parts(row.id, row.progressTurns != null ? `${row.progressTurns} progress turns` : null) || 'progress not recorded'
@@ -98,12 +98,26 @@ export function leanStageStatus(value) {
   if (value==='skipped') return {label:'Skipped',tone:'quiet'}
   return {label:value ? displayName(value) : 'Outcome not recorded',tone:'quiet'}
 }
-const bookkeeping = new Set(['build-paths', 'review-paths', 'suite-stage', 'checked-tree', 'check-base', 'paths', 'base-paths', 'base-commit', 'uncommit', 'publish-paths'])
+const bookkeeping = new Set(['build-paths', 'review-paths', 'suite-stage', 'checked-tree', 'check-base', 'paths', 'base-paths', 'base-commit', 'uncommit', 'publish-paths', 'base-unstage', 'publish-unstage', 'fetch'])
 
 // The sessions read could not open the lane journal, so the run carries no phases. That is unknown, not empty.
 export const leanRunJournalNotice = (run) => run?.journal_error ? `The task list could not read the journal: ${run.journal_error}. Use Refresh now.` : ''
 
-export function leanStageSummary(run, journal, { lastMatched, journalError, journalLoading, settledMismatch } = {}) {
+export const leanRunActive = (run) => run.running && run.process_alive !== false && !run.archived
+export const leanPhaseOpen = (phase) => phase.recorded_end === false || (phase.recorded_end == null && phase.status === 'running')
+export const leanOpenPhases = (run) => leanRunActive(run) ? (run.phases ?? []).filter((phase) => leanPhaseOpen(phase)
+  && (run.open_phase_ids ? run.open_phase_ids.includes(phase.id) : run.open_stages?.includes(phase.name))) : []
+
+export function leanPhaseTiming(run, phase, nowMs, stop) {
+  const open = leanPhaseOpen(phase)
+  const running = open && !stop && leanRunActive(run) && (run.open_phase_ids ? run.open_phase_ids.includes(phase.id) : phase.status === 'running')
+  const start = leanTime(phase.started_at), end = open ? (running ? leanTime(nowMs) : null) : leanTime(phase.ended_at)
+  const ms = start != null && end != null && end >= start ? end - start : null
+  const state = !open ? leanStageStatus(phase.status) : running ? { label: 'Running', tone: 'busy' } : { label: 'Stopped', tone: 'attention' }
+  return { start, end: ms == null ? null : end, ms, running, open, state, duration: formatLaneDuration(ms) ?? 'not recorded', exact: formatLeanDuration(ms) ?? 'not recorded' }
+}
+
+export function leanStageSummary(run, journal, { lastMatched, journalError, journalLoading, settledMismatch, nowMs } = {}) {
   const phases = Array.isArray(run.phases) ? run.phases : []
   const { rows, stage_evidence: evidence } = journal ?? {}
   // The journal read's own failure wins: its Refresh journal button can clear it. run.journal_error comes from the task list read.
@@ -117,9 +131,10 @@ export function leanStageSummary(run, journal, { lastMatched, journalError, jour
         && status === phase.status && started_at === phase.started_at && ended_at === phase.ended_at
     })
   let notice = null
+  let retained
   if (!matched) {
     const cache = lastMatched?.id === run.adw_id ? lastMatched : null
-    const retained = cache?.passes.length ? cache.passes : null
+    retained = cache?.passes.length ? cache.passes : null
     if (readError || !journalLoading || settledMismatch || !cache) {
       const reason = fetchError ? `Could not read the journal: ${fetchError}`
         : run.journal_error ? leanRunJournalNotice(run)
@@ -128,9 +143,7 @@ export function leanStageSummary(run, journal, { lastMatched, journalError, jour
         : 'The run and journal snapshots differ.'
       notice = retained ? `Showing passes from the last matching journal read. ${reason}` : `Pass boundaries unavailable. ${reason}`
     }
-    if (retained) return { matched, passes: retained, notice }
   }
-  const durations = new Map(layoutTimeline(run).blocks.map((block) => [block.phase_id, block.duration_ms]))
   const byRow = new Map()
   // Only crew start's base-ci row names the branch creation commit, before the loop starts.
   const initialBase = matched ? rows.find((row) => row.event === 'run-start' || row.event === 'stage-start'
@@ -138,16 +151,15 @@ export function leanStageSummary(run, journal, { lastMatched, journalError, jour
   let seenRebase = false, previousOnto = null
   const items = phases.map((phase, index) => {
     const detail = matched ? evidence[index] : null
-    const ms = durations.get(phase.id) ?? null
-    const outcome = leanStageStatus(phase.status)
-    const recordedChecks = detail ? (detail.check_indices ?? []).map((i) => rows[i]) : phase.checks ?? []
+    const timing = leanPhaseTiming(run, phase, nowMs, detail?.stop)
+    const recordedChecks = detail ? (detail.check_indices ?? []).map((i) => rows[i]).filter(Boolean) : phase.checks ?? []
     const checks = recordedChecks.map(leanCheckStatus)
-    const failed = checks.find((check) => check.tone === 'fail')
+    const failed = checks.some((check) => check.tone === 'fail')
     let rebase = null
     if (phase.name === 'rebase') {
       const result = recordedChecks.findLast((check) => check.check === 'rebase')?.result
       const onto = detail && typeof result?.onto === 'string' && result.onto.trim() ? result.onto : null
-      if (result?.status === 'green' && onto && outcome.tone !== 'fail' && !failed && !detail.stop) {
+      if (result?.status === 'green' && onto && !timing.open && timing.state.tone !== 'fail' && !failed && !detail.stop) {
         // Head is recorded after the rebase, so prefer the creation commit when known.
         // With no creation commit, the issue's rule compares the first onto with head.
         const before = seenRebase ? previousOnto : initialBase || result.head
@@ -156,20 +168,23 @@ export function leanStageSummary(run, journal, { lastMatched, journalError, jour
       seenRebase = true
       previousOnto = onto
     }
-    let state = outcome
-    if (phase.status === 'unknown' || phase.status === 'running') {
-      state = detail?.stop ? leanStageStatus('stopped') : checks.findLast((check) => check.tone !== 'quiet') ?? outcome
-    }
     const reason = detail?.stop ?? phase.reason
-    const item = { index, name: phase.name, status: phase.status, state: { ...state, label: parts(state.label, reason === state.label ? null : reason, rebase) },
-      ms, duration: formatLeanDuration(ms) ?? 'not recorded', rerun: detail?.rerun, cut: detail?.cut }
-    if (detail) byRow.set(detail.index, { item, fold: bookkeeping.has(phase.name) && outcome.tone === 'ok' && !failed
-      && !checks.some((check) => check.tone === 'attention') && !reason && ms !== null && ms < 1000 })
+    const endRow = detail ? rows[detail.end_index ?? detail.index] : null
+    const outcome = endRow?.event === 'stage-end' ? endRow.outcome : null
+    const envelopes = (detail?.envelope_indices ?? []).map((i) => rows[i]?.parsed).filter(Boolean)
+    const summaries = [...new Set([...envelopes, outcome?.envelope, outcome?.held?.envelope, outcome?.halt?.observation?.envelope]
+      .map((envelope) => envelope?.summary).filter((text) => typeof text === 'string' && text.trim()))]
+    const item = { ...timing, index, name: phase.name, status: phase.status, phase, summaries, outcome, recordedChecks,
+      state: { ...timing.state, label: parts(timing.state.label, reason === timing.state.label ? null : reason, rebase) },
+      rerun: detail?.rerun, cut: detail?.cut, endIndex: detail?.end_index,
+      hidden: bookkeeping.has(phase.name) && timing.state.tone === 'ok' && timing.ms != null && !failed && !reason
+        && !checks.some((check) => check.tone === 'attention' || check.tone === 'quiet') }
+    if (detail) byRow.set(detail.index, item)
     return item
   })
   if (!matched) {
     const passes = items.length ? [{ index: -1, label: 'Ungrouped stages', groups: [{ number: 0, label: 'Recorded stages', items }] }] : []
-    return { matched, passes, notice }
+    return { matched, items, passes: retained ?? passes, notice, readError: Boolean(readError) }
   }
 
   // A detached return can append stage or stop rows before its parent's decision.
@@ -182,58 +197,52 @@ export function leanStageSummary(run, journal, { lastMatched, journalError, jour
     decisions.get(start).push(row)
   }
   const passes = []
-  const startPass = (index, label) => {
-    const pass = { index, label, groups: [{ number: 0, label: 'Before build', items: [] }], end: null }
+  const startPass = (index, label, decision) => {
+    const pass = { index, label, decision, groups: [{ number: 0, label: 'Before build', items: [] }], end: null }
     passes.push(pass)
     return pass
   }
-  let pass = startPass(-1, 'Initial pass'), checks = null, awaitingCi = null
+  let pass = startPass(-1, 'Initial pass'), awaitingCi = null
+  const finishGroup = (result) => { pass.groups.at(-1).end = pass.end = result }
   for (const row of rows) {
     for (const decision of decisions.get(row.index) ?? []) {
-      pass = startPass(decision.index, parts(`Finish pass ${passes.length}`, decision.choice))
-      checks = awaitingCi = null
+      pass = startPass(decision.index, parts(`Finish pass ${passes.length}`, decision.choice), decision)
+      awaitingCi = null
     }
     // crew finish --rebase starts with checkout rather than a finish-decision row.
     if (row.event === 'stage-start' && row.stage === 'republish-checkout') {
       pass = startPass(row.index, `Finish pass ${passes.length} · rebase`)
-      checks = awaitingCi = null
+      awaitingCi = null
     }
     if (row.event === 'verdict' && row.status === 'stopped') {
-      pass.end = { label: parts('Stopped', row.reason), tone: 'attention' }
+      finishGroup({ label: parts('Stopped', row.reason), tone: 'attention', at: row.at,
+        summary: row.observation?.lead?.summary ?? row.observation?.envelope?.summary ?? row.observation?.question })
       awaitingCi = null
     } else if (row.event === 'finish-ready') {
-      pass.end = { label: 'finish-ready', tone: 'attention' }
+      finishGroup({ label: 'Ready for an operator', tone: 'attention', at: row.at })
       awaitingCi = null
     } else if (row.event === 'pr' && row.pr && typeof row.pr === 'object' && !Array.isArray(row.pr)) {
-      const pr = { label: row.pr.number != null ? `PR #${row.pr.number}` : 'PR recorded', tone: 'ok' }
+      const pr = { label: row.pr.number != null ? `PR #${row.pr.number}` : 'PR recorded', tone: 'ok', at: row.at }
       if (row.awaitingCi === true) awaitingCi = pr
-      else { pass.end = pr; awaitingCi = null }
-    } else if (row.event === 'verdict' && row.status === 'done' && awaitingCi) {
-      pass.end = awaitingCi
+      else {
+        if (!(row.actor === 'operator' && pass.groups.at(-1).end?.tone === 'attention')) finishGroup(pr)
+        awaitingCi = null
+      }
+    } else if (row.event === 'verdict' && row.status === 'done') {
+      finishGroup(awaitingCi ? { ...awaitingCi, at: row.at } : { label: 'Done', tone: 'ok', at: row.at })
       awaitingCi = null
     }
-    const entry = byRow.get(row.index)
-    if (!entry) continue
-    const { item, fold } = entry
-    if (item.name === 'build') {
-      pass.groups.push({ number: pass.groups.length, items: [] })
-      checks = null
-    }
-    const group = pass.groups.at(-1)
-    if (fold && group.number) {
-      if (!checks) {
-        checks = { index: item.index, checks: [], ms: 0 }
-        group.items.push(checks)
-      }
-      checks.checks.push(item)
-      checks.ms += item.ms
-      checks.duration = formatLeanDuration(checks.ms)
-    } else group.items.push(item)
+    const item = byRow.get(row.index)
+    if (!item) continue
+    if (leanBuildStage(item.name) && row.event === 'stage-start') pass.groups.push({ number: pass.groups.length, items: [] })
+    pass.groups.at(-1).items.push(item)
   }
-  return { matched, passes: passes.filter((pass) => pass.index !== -1 || pass.end || items.length || passes.length > 1), notice }
+  return { matched, items, rows, passes: passes.filter((pass) => pass.index !== -1 || pass.end || items.length || passes.length > 1), notice }
 }
 
-const ciStops = Object.freeze({
+export const leanBuildStage = (name) => ['build', 'suite-repair', 'ci-repair'].includes(name)
+
+export const ciStops = Object.freeze({
   'ci-red': 'Required CI checks failed',
   'ci-base-red': 'CI stopped: main fails the same check',
   'ci-timeout': 'CI timed out',
@@ -248,12 +257,6 @@ export function leanCiLabel(ci) {
   if (ci?.state === 'green') return 'CI green'
   if (ci?.state === 'red') return 'CI checks failed'
   return Object.hasOwn(ciStops, ci?.state) ? ciStops[ci.state] : null
-}
-
-export function leanCiCounts(checks) {
-  if (!checks?.length) return null
-  const count = (bucket) => checks.filter((check) => check.bucket === bucket).length
-  return `${count('pass')} passed · ${count('pending')} pending · ${count('fail')} failed`
 }
 
 export function leanCiPresentation(run) {
@@ -290,26 +293,6 @@ export function leanCiPresentation(run) {
   return label ? { label, tone: ci.state === 'green' ? 'ok' : ci.state === 'red' ? 'fail' : 'quiet' } : null
 }
 
-export function leanOutcome(run = {}) {
-  const ci = run.ci, headline = leanCiLabel(ci)
-  if (run.status === 'stopped' && ci && ci.state === run.reason && Object.hasOwn(ciStops, ci.state)) {
-    const budget = ci.state === 'ci-timeout' && ci.timeout_ms != null ? `The wait budget was ${ci.timeout_ms / 1000} seconds of awake time. ` : ''
-    return { headline, next: `${budget}The PR stays open and crew finish refuses it. Fix the branch by hand, then run crew closeout after merge.`, tone: 'attention', icon: 'pause' }
-  }
-  if (run.running && headline) {
-    const next = ci.state !== 'waiting' ? null : leanCiCounts(ci.checks)
-      ?? (ci.checks?.length === 0 ? 'No required checks reported yet.' : 'Required checks not yet measured.')
-    return { headline, next, tone: ci.state === 'red' ? 'fail' : 'quiet', icon: 'info' }
-  }
-  if (run.status === 'done' && ci?.state === 'green') return { headline, next: 'Review the recorded pull request. Merge status is not recorded here.', tone: 'ok', icon: 'check' }
-  if (run.status==='ready-for-operator') return {headline:'Ready for an operator decision',next:'Use crew finish <lane> to accept, return or abandon.',tone:'attention',icon:'alert'}
-  if (run.status==='returned') return {headline:'Returned; no new run recorded',next:'Inspect the recorded decision before continuing.',tone:'attention',icon:'alert'}
-  if (run.status==='abandoned') return {headline:'Task abandoned by an operator',next:'Inspect the recorded decision; the lane stays in Needs attention until it is archived.',tone:'attention',icon:'alert'}
-  if (run.status==='done') return {headline:run.hand_finished?'Task finished by an operator':'Task finished',next:run.pr?'Review the recorded pull request and its checks. Merge status is not recorded here.':'Inspect the recorded stages and outputs before accepting the result.',tone:'ok',icon:'check'}
-  if (run.status==='stopped') return {headline:'Task stopped',next:'Inspect the recorded reason and latest checks before deciding how to continue.',tone:'attention',icon:'pause'}
-  if (run.status==='running' || run.status==='reviewed') return {headline:run.status==='reviewed'?'Review recorded; task still open':'No terminal outcome recorded',next:'Inspect the last recorded stage. This journal does not establish whether agents are still active.',tone:'quiet',icon:'info'}
-  return {headline:'Outcome not recorded',next:'Refresh the journal or inspect the recorded sessions for more evidence.',tone:'quiet',icon:'info'}
-}
 export function leanHttpUrl(value) {
   try {const url=new URL(value);return ['https:','http:'].includes(url.protocol) && !url.username && !url.password ? url.href : null}catch{return null}
 }

@@ -56,7 +56,7 @@ test('the latest stage names the open review, not the ended suite, in the summar
     assert.deepEqual(nested.open_stages, ['build', 'lead']); assert.equal(leanView(nested).stage, 'build · lead')
     const task = readFileSync(new URL('../visualizer/web/src/lib/TaskList.svelte', import.meta.url), 'utf8')
     const detail = readFileSync(new URL('../visualizer/web/src/lib/LeanRunDetail.svelte', import.meta.url), 'utf8')
-    assert.match(task, /leanLatestStage\(run\)/); assert.doesNotMatch(task, /phases\.at\(-1\)/); assert.match(detail, /leanLabel\(view\.stage\)/)
+    assert.match(task, /leanLatestStage\(run\)/); assert.doesNotMatch(task, /phases\.at\(-1\)/); assert.match(detail, /\{#each lane\.work as line \(line\.id\)\}/)
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
@@ -220,6 +220,34 @@ test('an archived lane with no terminal row reads stopped, never running, in lis
   } finally { rmSync(sandbox, { recursive: true, force: true }) }
 })
 
+test('a run that died keeps the stage it died in open, whether the death is inferred or journaled', async () => {
+  const { leanLaneNow } = await import('../visualizer/web/src/lib/lean-now.js')
+  const sandbox = scratchDir('lean-viz-')
+  try {
+    const crewRoot = join(sandbox, '.crew'), at = 1_700_000_000_000
+    const row = (minute, extra) => ({ at: at + minute * 60_000, ...extra })
+    const rows = [row(0, { event: 'run-start' }),
+      // An earlier pass stopped with a review start left open behind it.
+      row(1, { event: 'stage-start', stage: 'review' }), row(2, { event: 'verdict', stage: 'review', status: 'stopped', reason: 'seat-unmeasured' }),
+      row(3, { event: 'stage-start', stage: 'build' }), row(4, { event: 'stage-end', stage: 'build', outcome: { envelope: { status: 'done' } } }),
+      row(5, { event: 'stage-start', stage: 'outward-review' }), row(6, { event: 'stage-end', stage: 'outward-review', outcome: { envelope: { status: 'done' } } }),
+      row(7, { event: 'stage-start', stage: 'outward-check' })]
+    const death = row(9, { event: 'verdict', stage: null, status: 'stopped', reason: 'run-died', observation: { pid: 42 } })
+    for (const [name, journal] of [['inferred', rows], ['journaled', [...rows, death]]]) put(join(lane(crewRoot, name, journal), 'task', 'run.pid'), '42\n')
+    // A finish run can write its first stage before the return decision row: the death ends that pass again.
+    lane(crewRoot, 'returned', [...rows, death, row(10, { event: 'stage-start', stage: 'base-paths' }), row(11, { event: 'finish-decision', choice: 'return', launchedAt: 9, notesSha256: null })])
+    const runs = createLeanSource({ crewRoot, alive: () => false, visualizerDetail: true }).listRuns()
+    const returned = runs.find((r) => r.task_slug === 'returned')
+    assert.deepEqual(returned.phases.filter(({ id }) => returned.open_phase_ids.includes(id)).map(({ name }) => name), ['base-paths'])
+    for (const name of ['inferred', 'journaled']) {
+      const run = runs.find((r) => r.task_slug === name)
+      assert.deepEqual([run.status, run.reason], ['stopped', 'run-died'], name)
+      assert.deepEqual(run.phases.filter(({ id }) => run.open_phase_ids.includes(id)).map(({ name }) => name), ['outward-check'], name)
+      assert.equal(leanLaneNow(run, [], { matched: true, items: [], passes: [], rows: [] }, at + 600_000).path.stopped, 'Final review', name)
+    }
+  } finally { rmSync(sandbox, { recursive: true, force: true }) }
+})
+
 test('VS2 listed check statuses match full journal rows', async () => {
   await withServer(async ({ crewRoot, get }) => {
     const cases = [
@@ -249,7 +277,11 @@ test('VS2 listed check statuses match full journal rows', async () => {
       { event: 'stage-end', stage: 'fast-check', outcome: { status: 'green' } },
       { event: 'verdict', status: 'done' },
     ])
+    lane(crewRoot, 'asked', [{ event: 'stage-start', stage: 'build' }, { event: 'verdict', stage: 'build', status: 'stopped', reason: 'lead-escalated',
+      observation: { role: 'builder', question: 'Which rule wins?', lead: { role: 'lead', summary: 'Two rules in the task contradict each other.', details: { decision: 'escalate' } } } }])
     const runs = (await get('/api/sessions')).body.runs
+    const asked = runs.find((r) => r.goal === 'asked')
+    assert.deepEqual([asked.status, asked.stop_summary, asked.stop_question], ['stopped', 'Two rules in the task contradict each other.', 'Which rule wins?'])
     const ordinary = runs.find((r) => r.goal === 'statuses'), recovered = runs.find((r) => r.goal === 'recovered')
     const checks = ordinary.phases[0].checks
     assert.equal(checks[0].check, null)
@@ -265,7 +297,8 @@ test('VS2 listed check statuses match full journal rows', async () => {
     assert.deepEqual(raw.map(leanCheckStatus), outcomes)
     assert.deepEqual(listed.map(leanCheckStatus), outcomes)
     assert.deepEqual([recovered.status, recovered.warning, ordinary.warning], ['done', 'fast-check timeout', undefined])
-    for (const field of ['stop_summary', 'stop_question', 'merge_orders']) assert.equal(Object.hasOwn(recovered, field), false)
+    assert.deepEqual([recovered.stop_summary, recovered.stop_question], [null, null])
+    assert.equal(Object.hasOwn(recovered, 'merge_orders'), false)
     const task = readFileSync(new URL('../visualizer/web/src/lib/TaskList.svelte', import.meta.url), 'utf8')
     assert.match(task, /\{#if run\.warning\}<small>\{run\.warning\}<\/small>\{\/if\}/)
   })

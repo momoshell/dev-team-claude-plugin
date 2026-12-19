@@ -437,15 +437,17 @@ A brief may choose `mechanical: true` for a change with no behaviour to judge. W
 Optional `worktreeSetup` in the project record is a non-blank command split on whitespace without a shell, like a proof entry's `setup`. `crew start` runs it once in the new worktree before launching the lane, with a 10-minute timeout. Failure or timeout is printed and recorded in the journal as red or unmeasured but does not stop the lane. If git reports changed or untracked paths after setup, start names them and refuses to launch; ignored paths are allowed. Proof uses the same budget in each old-source checkout, before its prebuild or, in the cold checkout, before running tests. Once named rows are known, a tree with no runnable rows skips setup. Any setup failure that blocks a runnable row stops proof unmeasured with `setup-failed`; `setupReason` retains the command's reason. The outward check also runs `worktreeSetup` once with the same budget in its disposable checkout of the staged tree; a setup failure with proven cleanup marks items `unverified: setup-failed` without stopping the lane. Changing or adding the command requires onboarding again.
 
 Optional `outwardWarmup` uses the same command syntax and `{projectDir}` as
-`worktreeSetup`. Use it to compile the changed packages. It runs once per
-disposable outward checkout, after setup, with `CREW_LANE` and the
-`proofTimeoutMs` deadline. The first checkout starts during the outward review;
-a fresh checkout for a finish rerun warms up before the rerun. In either case,
-`git diff HEAD^ HEAD` shows the checked changes. A successful warm-up that only
-changes ignored outputs makes them part of the checker restore point. If the
-command fails or changes other files, the check can continue from the setup
-state once crew has verified cleanup and restore. Crew skips the warm-up in
-Git reftable checkouts. Without the setting, scratch setup waits for a check.
+`worktreeSetup`. Use it to compile the changed packages. It runs after setup in
+a fresh outward checkout, with `CREW_LANE` and the `proofTimeoutMs` deadline.
+The first checkout starts during the outward review; a fresh finish checkout
+warms up before the rerun. A reused checkout warms up again after it moves to a
+changed tree if at least two repros will rerun. It skips this second warm-up
+for a single repro or an unchanged tree. `git diff HEAD^ HEAD` shows the
+checked changes. A successful warm-up that only changes ignored outputs makes
+them part of the checker restore point. If the command fails or changes other
+files, the check can continue from the pre-warm state once crew has verified
+cleanup and restore. Crew skips the warm-up in Git reftable checkouts.
+Without the setting, scratch setup waits for a check.
 Changing it does not require onboarding again.
 
 Optional personal `~/.crew/settings.json` key `runEndCommand` names a non-blank,
@@ -811,10 +813,13 @@ ending, add a row with each reader's expected result in
   `command`, `args`, and captured output the same way, but no `seconds`.
   `outward-test` records `measurementReason` and, when available, the named
   test's `testReason`. A measured red repro writes no diagnostic row.
-  The `outward-warmup` check row has `stage: null`, the configured `command`,
+  `outward-warmup` check rows have `stage: null`, the configured `command`,
   `status`, `reason` and `seconds` (`null` with `secondsReason: 'clock-unmeasured'`
   when unknown). `kept` and `discardReason` say whether crew accepted the output.
-  Non-green rows record the result and retain captured output the same way.
+  A run can record a second row for the fixed tree, after the `outward-rerun`
+  `stage-start` and before its `stage-end` (if present). That row's `kept` and
+  `discardReason` apply to the reruns. Non-green rows record the result and retain
+  captured output the same way.
   An `outward-scratch-discard` row records why the loop is waiting for pending
   scratch preparation to finish before removing it.
 

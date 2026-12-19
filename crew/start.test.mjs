@@ -1066,15 +1066,19 @@ function initFilesRepo(cwd) {
 }
 
 test('outward check grants repo writes only in the disposable checked tree', async () => {
-  for (const mode of ['warm-rollback', 'warm-keep', 'warm-discard', 'warm-setup-stop', 'setup-staged', 'judge-retry', 'proven', 'refuted', 'unproven', 'lane-edit', 'lane-edit-unproven', 'rerun-timeout']) {
-    const warm = mode.startsWith('warm-'), discard = mode === 'warm-discard', setupStop = mode === 'warm-setup-stop', keepWarm = mode === 'warm-keep'
+  for (const mode of ['rewarm-keep', 'rewarm-single', 'rewarm-same', 'rewarm-rejected', 'rewarm-red', 'rewarm-spawn', 'rewarm-unsafe', 'rewarm-unproven', 'rewarm-timeout',
+    'warm-rollback', 'warm-keep', 'warm-discard', 'warm-setup-stop', 'setup-staged', 'judge-retry', 'proven', 'refuted', 'unproven', 'lane-edit', 'lane-edit-unproven', 'rerun-timeout']) {
+    const recheck = mode.startsWith('rewarm-'), sameTree = mode === 'rewarm-same', multiple = recheck && mode !== 'rewarm-single'
+    const rewarms = multiple && !sameTree, refreshCache = mode === 'rewarm-keep'
+    const initialCache = refreshCache || (recheck && !rewarms)
+    const warm = recheck || mode.startsWith('warm-'), discard = mode === 'warm-discard', setupStop = mode === 'warm-setup-stop', keepWarm = mode === 'warm-keep'
     const refute = mode === 'refuted' || mode === 'warm-rollback' || keepWarm
-    const timedOut = mode === 'rerun-timeout', retry = mode === 'judge-retry', fixed = mode === 'proven' || timedOut || retry
+    const timedOut = mode === 'rerun-timeout', retry = mode === 'judge-retry', fixed = recheck || mode === 'proven' || timedOut || retry
     const streams = timedOut && { stdout: `initial stdout\n${'é'.repeat(5000)}\nlast stdout`, stderr: `initial stderr\n${'e'.repeat(5000)}\nlast stderr` }
     const journal = [], checkers = [], runs = [], commits = [], batches = [], items = ['first', 'second'].map((id) => ({
       id, kind: 'reader', location: 'src/a.mjs:1', other: 'src/a.mjs:2', summary: `outward item ${id}`, fix: 'read fixed data',
     }))
-    let head, committed = false, prBody, rejected = false, repaired = false
+    let head, scratchHead, committed = false, prBody, rejected = false, repaired = false
     const f = leanFixture({ tier: timedOut || retry ? 'judge' : 'build', loopDeps: {
       journal: async (row) => journal.push(row),
       rebaseBranch: async () => ({ ...GREEN, head: committed ? 'a'.repeat(40) : head, onto: head }),
@@ -1083,7 +1087,15 @@ test('outward check grants repo writes only in the disposable checked tree', asy
     } })
     const { cwd, taskDir } = f.spec
     const source = join(cwd, 'src/a.mjs'), warmScript = join(taskDir, 'warmup.mjs'), marker = join(taskDir, 'warmup.json')
-    let warmAtScan, warmInput, warmRun
+    const warmInputs = [], rerunStarts = []
+    let warmAtScan, warmRun, removedOutput
+    const output = (dir) => join(dir, 'build-cache/output')
+    const cached = (dir) => existsSync(output(dir)) ? readFileSync(output(dir), 'utf8') : null
+    const scratchState = (dir) => ({
+      head: git(dir, 'rev-parse', 'HEAD').trim(), index: git(dir, 'write-tree').trim(),
+      detached: git(dir, 'rev-parse', '--abbrev-ref', 'HEAD').trim() === 'HEAD',
+      untracked: existsSync(join(dir, 'untracked')), ignored: existsSync(output(dir)),
+    })
     if (warm) {
       f.spec.projectDir = taskDir
       f.spec.proofTimeoutMs = 10_000
@@ -1097,14 +1109,31 @@ test('outward check grants repo writes only in the disposable checked tree', asy
       if (input.cwd === cwd && !(input.args.includes('write-tree') || input.args.includes('commit-tree') || input.args.includes('worktree'))) return scripted(input)
       if (input.command === process.execPath) {
         if (warm && input.args[0] === warmScript) {
-          warmInput = input
-          return warmRun = runSuite(input)
+          warmInputs.push(input)
+          const second = warmInputs.length === 2
+          if (second && mode === 'rewarm-spawn') return runSuite({ ...input, command: join(taskDir, 'missing-warmup') })
+          const deps = second && mode === 'rewarm-unproven' ? { probeKill: () => { throw new Error('could not probe group') } }
+            : second && mode === 'rewarm-timeout' ? {
+              now: () => JSON.parse(readFileSync(marker, 'utf8')).value === 'fixed' ? input.timeoutMs : 0,
+              sampleNow: () => 0,
+            } : undefined
+          warmRun = runSuite(input, deps)
+          const result = await warmRun
+          if (second && mode === 'rewarm-unsafe') writeFileSync(join(input.cwd, '..', 'before-warmup', 'src/a.mjs'), 'corrupt checkpoint')
+          return result
         }
         runs.push(input)
+        if (recheck && runs.length > items.length) {
+          rerunStarts.push({ ...scratchState(input.cwd), cache: cached(input.cwd), value: readFileSync(join(input.cwd, 'src/a.mjs'), 'utf8'),
+            warmRows: journal.filter(({ check }) => check === 'outward-warmup').length })
+          if (refreshCache) writeFileSync(output(input.cwd), 'repro edit')
+        }
         if (timedOut && runs.length === 3) return { ...GREEN, ...streams, status: 'unmeasured', reason: 'timeout', code: null, signal: 'SIGKILL', timedOut: true, cleanup: 'proven' }
         return runSuite(input)
       }
+      if (refreshCache && input.args.includes('worktree') && input.args.includes('remove')) removedOutput = cached(input.args.at(-1))
       const { status, stdout, stderr, signal } = spawnSync(input.command, input.args, { cwd: input.cwd, encoding: 'utf8' })
+      if (status === 0 && input.args.at(-1) === 'crew outward check') scratchHead = stdout.trim()
       return { ...GREEN, status: status === 0 ? 'green' : 'red', reason: status === 0 ? null : 'nonzero-exit', code: status, stdout, stderr, signal, cleanup: 'proven' }
     }
     const answered = f.options.runAcpSeat
@@ -1125,11 +1154,7 @@ test('outward check grants repo writes only in the disposable checked tree', asy
               observed.permissions = [permit(target), permit(source), permit(path), permit(join(taskDir, 'lean', 'spoof'))]
               observed.value = readFileSync(join(input.cwd, 'src/a.mjs'), 'utf8')
               observed.previousAbsent = !existsSync(join(input.cwd, 'repro-1.test.mjs'))
-              if (warm) observed.restored = {
-                head: git(input.cwd, 'rev-parse', 'HEAD').trim(), index: git(input.cwd, 'write-tree').trim(),
-                detached: git(input.cwd, 'rev-parse', '--abbrev-ref', 'HEAD').trim() === 'HEAD',
-                untracked: existsSync(join(input.cwd, 'untracked')), ignored: existsSync(join(input.cwd, 'build-cache', 'output')),
-              }
+              if (warm) observed.restored = scratchState(input.cwd)
               writeFileSync(target, `import { test } from 'node:test'\nimport assert from 'node:assert/strict'\nimport { readFileSync } from 'node:fs'\ntest(${JSON.stringify(title)}, () => assert.equal(readFileSync(new URL('./src/a.mjs', import.meta.url), 'utf8'), '${refuted ? 'staged' : 'fixed'}'))\n`)
               if (keepWarm) {
                 const object = join(input.cwd, 'build-cache/objects/a.o'), bytecode = join(input.cwd, 'build-cache/pkg/a.pyc')
@@ -1142,7 +1167,7 @@ test('outward check grants repo writes only in the disposable checked tree', asy
                 writeFileSync(join(input.cwd, 'build-cache', 'output'), 'ignored build output')
               }
               const details = refuted ? { verdict: 'refuted', citation: 'src/a.mjs:1', evidence: 'the staged value was read' }
-                : { verdict: 'reproduced', file, title, input: 'staged contents', writer: n === 1 ? 'src/a.mjs:1' : null, evidence: 'expected fixed, got staged' }
+                : { verdict: 'reproduced', file, title, input: 'staged contents', writer: n === 1 || multiple ? 'src/a.mjs:1' : null, evidence: 'expected fixed, got staged' }
               writeFileSync(path, JSON.stringify({ role: 'reviewer', id, status: 'done', summary: details.verdict, details }))
               if (mode === 'lane-edit' || mode === 'lane-edit-unproven') writeFileSync(source, 'unauthorized edit')
               return { stopReason: 'end_turn' }
@@ -1169,8 +1194,15 @@ test('outward check grants repo writes only in the disposable checked tree', asy
         batches.push(prompt)
         // A builder can leave a manual repro in scratch. The loop must rerun the archived bytes.
         writeFileSync(join(checkers[0].input.cwd, 'repro-1.test.mjs'), '// stale scratch copy\n')
-        writeFileSync(source, 'fixed')
-        git(cwd, 'add', '--', 'src/a.mjs')
+        if (!sameTree) {
+          writeFileSync(source, 'fixed')
+          git(cwd, 'add', '--', 'src/a.mjs')
+        }
+        if (mode === 'rewarm-rejected' || mode === 'rewarm-red') {
+          const saved = join(checkers[0].input.cwd, '..', 'before-warmup')
+          mkdirSync(saved, { recursive: true })
+          writeFileSync(join(saved, 'stale'), 'leftover from the first warm-up')
+        }
       }
       if (retry && batches.length && !rejected && definition.role === 'reviewer') {
         rejected = true
@@ -1190,32 +1222,39 @@ test('outward check grants repo writes only in the disposable checked tree', asy
     try {
       if (warm) {
         mkdirSync(taskDir, { recursive: true })
-        const pgidFile = discard || setupStop ? trackProcessGroupFile(join(taskDir, 'warmup.pgid')) : null
+        const pgidFile = discard || setupStop || mode === 'rewarm-timeout' ? trackProcessGroupFile(join(taskDir, 'warmup.pgid')) : null
         writeFileSync(warmScript, `
         import { execFileSync } from 'node:child_process'
-        import { mkdirSync, renameSync, writeFileSync } from 'node:fs'
+        import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
         const git = (...args) => execFileSync('git', args, { encoding: 'utf8' }).trim()
-        const observed = { pid: process.pid, cwd: process.cwd(), lane: process.env.CREW_LANE,
+        const mode = process.argv[2], value = readFileSync('src/a.mjs', 'utf8')
+        const observed = { pid: process.pid, cwd: process.cwd(), lane: process.env.CREW_LANE, value,
           head: git('rev-parse', 'HEAD'), parent: git('rev-parse', 'HEAD^'), index: git('write-tree') }
-        if (process.argv[2] === 'warm-rollback') {
+        if (value === 'fixed') observed.diff = git('diff', 'HEAD^', 'HEAD')
+        if (mode === 'warm-rollback' || (value === 'fixed' && ['rewarm-rejected', 'rewarm-red', 'rewarm-unsafe', 'rewarm-timeout'].includes(mode))) {
           git('update-ref', '--no-deref', 'HEAD', observed.parent)
           writeFileSync('src/a.mjs', 'polluted')
           git('add', '--', 'src/a.mjs')
           writeFileSync('untracked', 'polluted')
           mkdirSync('build-cache')
           writeFileSync('build-cache/output', 'built from polluted tree')
-        } else if (process.argv[2] === 'warm-keep') {
+        } else if (${initialCache}) {
+          mkdirSync('build-cache', { recursive: true })
+          writeFileSync('build-cache/output', value)
+        } else if (mode === 'warm-keep') {
           git('update-index', '--assume-unchanged', '--', 'src/a.mjs')
           mkdirSync('build-cache/objects', { recursive: true })
           mkdirSync('build-cache/pkg')
           writeFileSync('build-cache/objects/a.o', 'warm object')
           writeFileSync('build-cache/pkg/a.pyc', 'warm bytecode')
-        } else {
+        }
+        if (mode === 'warm-discard' || mode === 'warm-setup-stop' || (mode === 'rewarm-timeout' && value === 'fixed')) {
           writeFileSync(${JSON.stringify(pgidFile)}, String(process.pid))
           setTimeout(() => process.exit(1), 30_000)
         }
         writeFileSync(${JSON.stringify(marker + '.tmp')}, JSON.stringify(observed))
         renameSync(${JSON.stringify(marker + '.tmp')}, ${JSON.stringify(marker)})
+        if (mode === 'rewarm-red' && value === 'fixed') process.exitCode = 1
         `)
       }
       if (warm) initFilesRepo(cwd)
@@ -1247,20 +1286,22 @@ test('outward check grants repo writes only in the disposable checked tree', asy
           assert.equal(existsSync(warmAtScan.cwd), false)
           continue
         }
-        assert.equal(warmInput.timeoutMs, f.spec.proofTimeoutMs)
-        assert.equal(readFileSync(source, 'utf8'), 'staged')
-        assert.equal(git(cwd, 'write-tree'), index)
+        assert.equal(warmInputs.length, rewarms ? 2 : 1, `${mode}: warm-up invocations`)
+        assert.ok(warmInputs.every(({ timeoutMs }) => timeoutMs === f.spec.proofTimeoutMs), mode)
+        assert.equal(readFileSync(source, 'utf8'), recheck && !sameTree ? 'fixed' : 'staged')
+        if (!recheck || sameTree) assert.equal(git(cwd, 'write-tree'), index)
         assert.equal(result.status, 'done')
         const [row, ...other] = journal.filter(({ event, check }) => event === 'check' && check === 'outward-warmup')
-        assert.equal(other.length, 0)
+        assert.equal(other.length, rewarms ? 1 : 0, mode)
         assert.equal(row.stage, null)
         assert.equal(row.command, f.spec.project.outwardWarmup)
         assert.equal(row.status, discard ? 'cancelled' : 'green')
         assert.equal(row.reason, discard ? 'cancelled' : null)
-        assert.deepEqual([row.kept, row.discardReason], [keepWarm, keepWarm ? null : discard ? 'cancelled' : 'scratch-changed'])
+        const keeps = keepWarm || recheck
+        assert.deepEqual([row.kept, row.discardReason], [keeps, keeps ? null : discard ? 'cancelled' : 'scratch-changed'])
         assert.ok(Number.isFinite(row.seconds))
         assert.throws(() => process.kill(-warmAtScan.pid, 0), { code: 'ESRCH' })
-        assert.equal(existsSync(warmAtScan.cwd), false)
+        assert.equal(existsSync(warmAtScan.cwd), mode === 'rewarm-unproven')
         if (discard) {
           assert.equal(checkers.length, 0)
           assert.equal(journal.some(({ stage }) => stage === 'outward-check'), false)
@@ -1268,7 +1309,7 @@ test('outward check grants repo writes only in the disposable checked tree', asy
         }
         for (const { input, restored, warmFiles, indexFlags } of checkers) {
           assert.equal(input.cwd, warmAtScan.cwd)
-          assert.deepEqual(restored, { head: warmAtScan.head, index: index.trim(), detached: true, untracked: false, ignored: false })
+          assert.deepEqual(restored, { head: warmAtScan.head, index: index.trim(), detached: true, untracked: false, ignored: initialCache })
           if (keepWarm) {
             assert.equal(indexFlags, 'H src/a.mjs')
             assert.deepEqual(warmFiles, ['warm object', 'warm bytecode'])
@@ -1309,7 +1350,46 @@ test('outward check grants repo writes only in the disposable checked tree', asy
       assert.equal(new Set(checkers.map(({ input }) => input.sessionFile)).size, checkers.length)
       const rerunAt = journal.findIndex((row) => row.stage === 'outward-rerun' && row.event === 'stage-end')
       let reproId
-      if (fixed) {
+      if (recheck) {
+        const unavailable = mode === 'rewarm-unsafe' ? 'unsafe-path' : mode === 'rewarm-unproven' ? 'cleanup-unproven' : null
+        assert.deepEqual(commits, [['src/a.mjs']])
+        assert.equal(batches.length, 1)
+        assert.equal(batches[0].includes('outward item second'), multiple)
+        assert.ok(runs.every((run) => run.cwd === scratch))
+        const { checks } = journal[rerunAt].outcome
+        const rerun = { state: unavailable ? null : sameTree ? 'red' : 'green', reason: unavailable }
+        assert.deepEqual(checks.map(({ repro }) => repro.rerun), [rerun, multiple ? rerun : undefined], mode)
+        const tree = git(cwd, 'write-tree').trim()
+        if (rewarms) {
+          const [, second] = journal.filter(({ check }) => check === 'outward-warmup')
+          const reason = { 'rewarm-red': 'exit-nonzero', 'rewarm-spawn': 'spawn-error', 'rewarm-timeout': 'timeout', 'rewarm-unproven': 'cleanup-unproven' }[mode] ?? null
+          const discardReason = unavailable ?? reason ?? (refreshCache ? null : 'scratch-changed')
+          assert.equal(second.stage, null)
+          assert.equal(second.command, f.spec.project.outwardWarmup)
+          assert.equal(second.status, reason === 'exit-nonzero' ? 'red' : reason ? 'unmeasured' : 'green')
+          assert.deepEqual([second.reason, second.kept, second.discardReason], [reason, refreshCache, discardReason], mode)
+          assert.ok(Number.isFinite(second.seconds))
+          assert.equal(warmInputs[1].cwd, scratch)
+          if (mode !== 'rewarm-spawn') {
+            const fixedWarm = JSON.parse(readFileSync(marker, 'utf8'))
+            assert.equal(fixedWarm.cwd, scratch)
+            assert.equal(fixedWarm.parent, head)
+            assert.equal(fixedWarm.index, tree)
+            assert.equal(fixedWarm.lane, f.spec.id)
+            assert.equal(fixedWarm.diff, git(cwd, 'diff', '--cached', head).trim())
+            assert.equal(fixedWarm.head, scratchHead)
+            assert.throws(() => process.kill(-fixedWarm.pid, 0), { code: 'ESRCH' })
+          }
+        }
+        const cache = refreshCache ? 'fixed' : initialCache ? 'staged' : null
+        assert.equal(rerunStarts.length, unavailable ? 0 : multiple ? 2 : 1)
+        for (const start of rerunStarts) {
+          assert.deepEqual(start, { head: scratchHead, index: tree,
+            detached: true, untracked: false, ignored: cache !== null, cache, value: sameTree ? 'staged' : 'fixed', warmRows: rewarms ? 2 : 1 }, mode)
+        }
+        if (refreshCache) assert.equal(removedOutput, 'fixed', 'the last repro also restored the fixed cache')
+        if (mode === 'rewarm-unproven') assert.deepEqual(journal.filter(({ check }) => check === 'outward-cleanup').map(({ result }) => result.kept), [scratch])
+      } else if (fixed) {
         assert.equal(result.status, 'done')
         assert.deepEqual(commits, [['src/a.mjs']])
         assert.equal(batches.length, 1, JSON.stringify(journal.filter(({ stage }) => stage === 'outward-check')))
@@ -1419,8 +1499,9 @@ test('outward check grants repo writes only in the disposable checked tree', asy
         try { process.kill(-warmAtScan.pid, 'SIGKILL') } catch (error) { if (error.code !== 'ESRCH') throw error }
       }
       const settled = await warmRun
-      const scratch = checkers[0]?.input.cwd ?? warmInput?.cwd
-      if (scratch && /\/crew-proof-[^/]+\/base$/.test(scratch) && settled?.cleanup !== 'unproven') {
+      const scratch = checkers[0]?.input.cwd ?? warmInputs[0]?.cwd
+      if (mode === 'rewarm-unproven' && settled?.pgid) assert.throws(() => process.kill(-settled.pgid, 0), { code: 'ESRCH' })
+      if (scratch && /\/crew-proof-[^/]+\/base$/.test(scratch) && (settled?.cleanup !== 'unproven' || mode === 'rewarm-unproven')) {
         if (existsSync(scratch)) git(cwd, 'worktree', 'remove', '--force', '--force', scratch)
         rmSync(join(scratch, '..'), { recursive: true, force: true })
       }
@@ -1428,11 +1509,14 @@ test('outward check grants repo writes only in the disposable checked tree', asy
     }
     if (mode === 'lane-edit-unproven') assert.equal(existsSync(checkers[0].input.cwd), false)
   }
+  await outwardWarmSignal('rewarm')
 })
 
 const warmSignalTitle = 'SIGTERM joins outward warm-up cleanup before the lean process exits'
-for (const mode of ['', 'finish rerun', 'ready scratch']) test(mode ? `${warmSignalTitle} (${mode})` : warmSignalTitle, async () => {
-  const finish = mode === 'finish rerun', ready = mode === 'ready scratch'
+for (const mode of ['', 'finish rerun', 'ready scratch']) test(mode ? `${warmSignalTitle} (${mode})` : warmSignalTitle, () => outwardWarmSignal(mode))
+
+async function outwardWarmSignal(mode) {
+  const finish = mode === 'finish rerun', ready = mode === 'ready scratch', rewarm = mode === 'rewarm'
   const dir = scratchDir('lean-warm-signal-'), cwd = join(dir, 'checkout'), taskDir = join(dir, 'task')
   mkdirSync(cwd)
   mkdirSync(taskDir)
@@ -1451,25 +1535,25 @@ for (const mode of ['', 'finish rerun', 'ready scratch']) test(mode ? `${warmSig
   const leanPgid = trackProcessGroupFile(join(taskDir, 'lean.pgid'))
   writeFileSync(warmup, `
     import { readFileSync, renameSync, writeFileSync } from 'node:fs'
+    const value = readFileSync('a.txt', 'utf8')
+    if (${rewarm} && value !== 'fixed') process.exit(0)
     ${ready ? '' : 'setTimeout(() => process.exit(1), 30_000)'}
     writeFileSync(${JSON.stringify(warmPgid)}, String(process.pid))
-    writeFileSync(${JSON.stringify(marker + '.tmp')}, JSON.stringify({
-      pid: process.pid, cwd: process.cwd(), value: readFileSync('a.txt', 'utf8'),
-    }))
+    writeFileSync(${JSON.stringify(marker + '.tmp')}, JSON.stringify({ pid: process.pid, cwd: process.cwd(), value }))
     renameSync(${JSON.stringify(marker + '.tmp')}, ${JSON.stringify(marker)})
   `)
   const spec = { id: 'lane', cwd, taskDir, tier: 'build', shape: 'standard', brief: 'Build the lane.',
     source: 'fixture', branch: 'lane', base: 'main', suite: { command: 'node', args: [] }, projectDir: taskDir,
     project: { suite: 'node', proof: [], outwardWarmup: `${process.execPath} {projectDir}/warmup.mjs` } }
+  const bytes = `import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+test('reads the fixed value', () => assert.equal(readFileSync(new URL('./a.txt', import.meta.url), 'utf8'), 'fixed'))\n`
   if (finish) {
     writeFileSync(join(cwd, 'a.txt'), 'changed')
     git(cwd, 'add', 'a.txt')
     const planPath = join(taskDir, 'plan.md'), artifact = 'outward-repro-5.bin'
     writeFileSync(planPath, 'Plan')
-    const bytes = `import { test } from 'node:test'
-import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
-test('reads the fixed value', () => assert.equal(readFileSync(new URL('./a.txt', import.meta.url), 'utf8'), 'fixed'))\n`
     writeFileSync(join(taskDir, artifact), bytes)
     spec.shape = 'finish'
     spec.finish = {
@@ -1492,15 +1576,29 @@ test('reads the fixed value', () => assert.equal(readFileSync(new URL('./a.txt',
     import { runLoop } from ${JSON.stringify(new URL('./loop.mjs', import.meta.url).href)}
     import { runSuite } from ${JSON.stringify(new URL('./checks.mjs', import.meta.url).href)}
     const spec = ${JSON.stringify(spec)}, head = ${JSON.stringify(head)}, green = ${JSON.stringify(GREEN)}
-    const readyPath = ${JSON.stringify(ready ? readyPath : null)}, marker = ${JSON.stringify(marker)}
+    const readyPath = ${JSON.stringify(ready ? readyPath : null)}, marker = ${JSON.stringify(marker)}, rewarm = ${rewarm}
+    const items = rewarm ? ['first', 'second'].map((id) => ({ id, kind: 'reader', location: 'a.txt:1', other: 'a.txt:1', summary: 'Wrong value', fix: 'Write the fixed value' })) : []
     const result = await runLoop(spec, {
       resolveAgents: () => ({ seats: { planner: {}, builder: {}, reviewer: {} } }),
-      run: (input) => input.command === 'git' && input.args[0] === 'fetch' ? green : runSuite(input),
+      run(input) {
+        if (input.command === 'git' && input.args[0] === 'fetch') return green
+        if (rewarm && input.args.some((arg) => arg.endsWith('.test.mjs')) && readFileSync(join(input.cwd, 'a.txt'), 'utf8') === 'fixed') {
+          writeFileSync(${JSON.stringify(readyPath)}, 'rerun started')
+        }
+        return runSuite(input)
+      },
       rebaseBranch: async () => ({ ...green, head, onto: head }),
       runSuite: async () => green,
       prepareBaseProof: () => ({ base: head, dispose: () => null }),
-      runSeat: async ({ role, id, returnPath, outwardReview, feedback }) => {
-        if (outwardReview) {
+      runSeat: async ({ role, id, returnPath, outwardReview, outwardCheck, feedback }) => {
+        if (outwardCheck) {
+          const file = outwardCheck.item.id + '.test.mjs'
+          writeFileSync(join(outwardCheck.cwd, file), ${JSON.stringify(bytes)})
+          const details = { verdict: 'reproduced', file, title: 'reads the fixed value', input: 'changed value', writer: 'a.txt:1', evidence: 'Expected fixed, got changed' }
+          writeFileSync(returnPath, JSON.stringify({ role, id, status: 'done', summary: 'fixture', details }))
+          return { outwardCheckIssued: true, teardown: 'proven' }
+        }
+        if (outwardReview && !rewarm) {
           if (readyPath) {
             const until = Date.now() + 10_000
             while (Date.now() < until) {
@@ -1519,12 +1617,12 @@ test('reads the fixed value', () => assert.equal(readFileSync(new URL('./a.txt',
         const plan = join(spec.taskDir, 'plan.md')
         if (role === 'planner') writeFileSync(plan, 'Plan')
         if (role === 'builder') {
-          if (spec.shape !== 'finish') writeFileSync(join(spec.cwd, 'a.txt'), 'changed')
+          if (spec.shape !== 'finish') writeFileSync(join(spec.cwd, 'a.txt'), rewarm && feedback.some(({ repro }) => repro) ? 'fixed' : 'changed')
           else if (feedback.some(({ repro }) => repro?.artifact === realpathSync(join(spec.taskDir, 'outward-repro-5.bin')))) {
             writeFileSync(join(spec.cwd, 'a.txt'), 'fixed')
           }
         }
-        const details = outwardReview ? { items: [] }
+        const details = outwardReview ? { items }
           : role === 'planner' ? { subject: 'fix(crew): fixture', plan_path: plan, files_in_scope: ['a.txt'], tests: [] }
           : role === 'builder' ? { summary: 'built', tests: [] }
           : { verdict: 'pass', findings: [], quality: [], requirements: [{ requirement: 'build', status: 'met', evidence: 'read' }], failure_modes: [], coverage: { read: ['a.txt'], complete: true } }
@@ -1555,7 +1653,15 @@ test('reads the fixed value', () => assert.equal(readFileSync(new URL('./a.txt',
     assert.equal(child.kill('SIGTERM'), true)
     exitTimer = setTimeout(() => exitDeadline.abort(), 10_000)
     assert.deepEqual(await exited, [null, 'SIGTERM'])
-    if (finish) assert.equal(warm.value, 'fixed', 'repro feedback reached the builder before warm-up')
+    if (finish || rewarm) assert.equal(warm.value, 'fixed', 'repro feedback reached the builder before warm-up')
+    if (rewarm) {
+      const rows = journal()
+      assert.deepEqual(rows.filter(({ check }) => check === 'outward-warmup').map(({ status, reason }) => [status, reason]),
+        [['green', null], ['cancelled', 'cancelled']])
+      assert.equal(rows.findLast(({ check }) => check === 'outward-warmup').result.cleanup, 'proven')
+      assert.ok(!rows.some(({ event, stage }) => event === 'commit' || (event === 'stage-end' && stage === 'outward-rerun')))
+      assert.equal(existsSync(readyPath), false, 'no repro ran on the fixed tree')
+    }
     assert.throws(() => process.kill(-warm.pid, 0), { code: 'ESRCH' })
     assert.equal(existsSync(warm.cwd), false)
     assert.ok(!git(cwd, 'worktree', 'list', '--porcelain').includes(warm.cwd))
@@ -1571,7 +1677,7 @@ test('reads the fixed value', () => assert.equal(readFileSync(new URL('./a.txt',
     await exited.catch(() => {})
     clearTimeout(exitTimer)
   }
-})
+}
 
 // MUTATION: leave the section out of the suite-repair prompt.
 test('with builderChecks set, the build and suite-repair builder prompts hold every entry verbatim and planner and reviewer prompts hold none', async () => {

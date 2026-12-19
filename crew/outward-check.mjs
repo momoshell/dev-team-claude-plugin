@@ -233,6 +233,7 @@ export function outwardCheckTree({ cwd, taskDir, timeoutMs = PROOF_TIMEOUT_DEFAU
     let savedIdentity
     try {
       if (!tracked || !before.ignored) throw new Error('scratch path lists unmeasured')
+      await rm(saved, { recursive: true, force: true })
       Object.assign(before, await inventory())
       if (signal?.aborted) return
       await saveInputs(saved)
@@ -314,7 +315,7 @@ export function outwardCheckTree({ cwd, taskDir, timeoutMs = PROOF_TIMEOUT_DEFAU
     } catch { /* Disposal also removes the checkpoint. */ }
   }
 
-  async function prepare(checkedTree, buildBase, rerun) {
+  async function prepare(checkedTree, buildBase, rerun, rewarm) {
     // The builder may have tried the repro in scratch. Never rerun on those files.
     const same = checked === checkedTree && parent === buildBase
     if (checked && (rerun || !same)) await restore()
@@ -327,7 +328,8 @@ export function outwardCheckTree({ cwd, taskDir, timeoutMs = PROOF_TIMEOUT_DEFAU
       const commit = await oid(cwd, ['-c', 'user.name=crew', '-c', 'user.email=crew@localhost', 'commit-tree', checkedTree, '-p', buildBase, '--no-gpg-sign', '-m', 'crew outward check'],
         signal ? (input) => runCommand({ ...input, signal }) : runCommand)
       if (signal?.aborted) return { reason: 'cancelled' }
-      if (!tree) {
+      const fresh = !tree
+      if (fresh) {
         phase = 'read lane and task roots'
         laneRoot = realpathSync(cwd)
         taskRoot = realpathSync(taskDir)
@@ -345,19 +347,19 @@ export function outwardCheckTree({ cwd, taskDir, timeoutMs = PROOF_TIMEOUT_DEFAU
         phase = 'worktree setup'
         const setup = await tree.setup()
         if (setup || keep()) return unavailable = setupFailure(phase, { reason: setup?.setupReason })
-        if (outwardWarmup && !signal?.aborted) {
-          try {
-            const failure = await warm(commit, checkedTree)
-            if (failure) return unavailable = failure
-          } catch {
-            if (!signal?.aborted && !keep()) return unavailable = { reason: 'unsafe-path' }
-          }
-        }
       } else {
         if (!guardedRoot()) return unavailable = setupFailure('scratch checkout guard changed')
         phase = 'git checkout'
         const checkout = await git(root, ['checkout', '--quiet', '--detach', commit], tree.run)
         if (failed(checkout) || keep()) return unavailable = setupFailure(phase, checkout)
+      }
+      if (outwardWarmup && !signal?.aborted && (fresh || (rerun && rewarm && checked !== checkedTree))) {
+        try {
+          const failure = await warm(commit, checkedTree)
+          if (failure) return unavailable = failure
+        } catch {
+          if (!signal?.aborted && !keep()) return unavailable = { reason: 'unsafe-path' }
+        }
       }
       if (keep()) return unavailable = { reason: 'cleanup-unproven' }
       if (signal?.aborted) return { reason: 'cancelled' }

@@ -219,11 +219,15 @@ reports it as invalid, calibrate one.
    Optionally set `outwardWarmup` to compile the changed packages during the
    outward review. It uses the same command syntax and `{projectDir}` as
    `worktreeSetup`, gets `CREW_LANE`, and has the `proofTimeoutMs` deadline.
-   It runs once per disposable outward checkout, after setup and before the
-   saved restore point. `git diff HEAD^ HEAD` shows the lane's checked changes.
-   Only ignored outputs from a successful, clean warm-up are kept. The lane
-   can check without them. Without `outwardWarmup`, scratch setup still waits
-   for a check. Changing the command does not require recalibration.
+   It runs after setup in a fresh outward checkout, including for a finish
+   rerun. If a reused checkout moves to a changed tree and at least two repros
+   will rerun, it warms up once more before saving the new restore point. A
+   single repro or an unchanged tree skips the second warm-up.
+   `git diff HEAD^ HEAD` shows the checked changes. Only ignored outputs from
+   a successful, clean warm-up are kept. On failure, crew can check from the
+   pre-warm state if it verifies cleanup and restore. Without `outwardWarmup`,
+   scratch setup still waits for a check. Changing the command does not require
+   recalibration.
    Optionally set `builderChecks` to a list of non-empty, one-line commands,
    such as a lint or one package's tests. The builder runs them before returning
    and reports each result in `notes`; the loop does not run them or read results.

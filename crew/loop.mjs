@@ -1844,7 +1844,7 @@ export async function runLoop(spec, deps = {}) {
         }),
       })
     }
-    const startScratchPreparation = (rerun) => {
+    const startScratchPreparation = (rerun, rewarm) => {
       const signals = ['SIGINT', 'SIGTERM', 'SIGHUP']
       const terminate = (signal) => {
         if (scratchTerminating) return // The first signal already owns the shared disposal.
@@ -1856,18 +1856,18 @@ export async function runLoop(spec, deps = {}) {
       const preparation = { tree: checkedTree, base: buildBase, pending: true, unwatch }
       scratchPreparation = preparation
       for (const signal of signals) process.on(signal, terminate)
-      preparation.ready = (async () => outwardScratch().prepare(checkedTree, buildBase, rerun))()
+      preparation.ready = (async () => outwardScratch().prepare(checkedTree, buildBase, rerun, rewarm))()
         .catch(() => ({ reason: 'setup-failed', detail: 'scratch preparation threw' }))
         .finally(() => { preparation.pending = false })
       return preparation
     }
-    const prepareOutward = async (rerun) => {
+    const prepareOutward = async (rerun, rewarm) => {
       if (!warmOutward) return outwardScratch().prepare(checkedTree, buildBase, rerun)
       if (scratchPreparation && (rerun || scratchPreparation.tree !== checkedTree || scratchPreparation.base !== buildBase)) {
         await disposeScratch()
         await parkScratchTermination()
       }
-      const preparation = scratchPreparation ?? startScratchPreparation(rerun)
+      const preparation = scratchPreparation ?? startScratchPreparation(rerun, rewarm)
       const why = await preparation.ready
       await parkScratchTermination()
       scratchPreparation = undefined
@@ -1889,6 +1889,7 @@ export async function runLoop(spec, deps = {}) {
         return !integrity
       }
       const checks = []
+      const rewarm = rerun && warmOutward && outward.checks.filter(admitted).length >= 2
       const outcome = await stage(rerun ? 'outward-rerun' : 'outward-check', async () => {
         for (const [at, item] of outwardItems().entries()) {
           if (rerun && !admitted(outward.checks[at])) { checks.push(outward.checks[at]); continue }
@@ -1897,7 +1898,7 @@ export async function runLoop(spec, deps = {}) {
             continue
           }
           if (!await guarded()) break
-          const why = await prepareOutward(rerun)
+          const why = await prepareOutward(rerun, rewarm)
           if (!await guarded()) break
           if (rerun) {
             const check = outward.checks[at]

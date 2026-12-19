@@ -77,7 +77,10 @@ Read first, decide second, remove last.
   unknown timing, not a zero-length run. `outward-command` and `outward-test`
   do not record `seconds`. A red or unmeasured warm-up does not stop the check
   if crew can prove cleanup and restore. Check `kept` and `discardReason` to
-  see whether crew accepted the output.
+  see whether crew accepted the output. A run can have a second `outward-warmup`
+  row for the fixed tree, after the `outward-rerun` `stage-start` and before its
+  `stage-end` (if present). Use that row's `kept` and `discardReason` for the
+  reruns.
   After closeout, use the archived journal and resolve the filename beside it in
   the archived task directory; closeout keeps the output files with the journal.
 

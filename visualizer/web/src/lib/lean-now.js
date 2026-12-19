@@ -339,7 +339,7 @@ export function leanLaneNow(run, runs, summary, nowMs) {
   const recordedPr = summary.rows?.findLast((row) => row.event === 'pr' && row.pr && typeof row.pr === 'object' && !Array.isArray(row.pr))?.pr ?? null
   const prMarker = summary.rows?.some((row) => row.event === 'pr') === true
   const published = run.pr != null || prMarker
-  // run.pr does not carry every recorded PR (issue 2874): until the journal is read, finish is not offered.
+  // A PR marker can block finish even without a usable PR, so wait until the journal is read.
   // crew finish also refuses a journal with a malformed row.
   const journalRead = Array.isArray(summary.rows), malformed = run.journal_skipped_malformed > 0
   const finishNext = malformed ? JOURNAL_MALFORMED_NEXT : !journalRead ? summary.readError ? JOURNAL_FAILED_NEXT : JOURNAL_PENDING_NEXT

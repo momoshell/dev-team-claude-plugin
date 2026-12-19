@@ -5,7 +5,8 @@ import { dirname, join } from 'node:path'
 import { startServer } from '../visualizer/server/server.mjs'
 import { createLeanSource } from '../crew/lean-source.mjs'
 import { taskBoard, leanStatus, tokenCell, durationCell } from '../visualizer/web/src/lib/fleet.js'
-import { leanCheckStatus, leanCiPresentation, leanStageStatus, leanView } from '../visualizer/web/src/lib/lean.js'
+import { leanCheckStatus, leanCiPresentation, leanPullRequestUrl, leanStageStatus, leanView } from '../visualizer/web/src/lib/lean.js'
+import { leanLaneNow } from '../visualizer/web/src/lib/lean-now.js'
 import { scratchDir } from './helpers.mjs'
 
 const jsonl = (rows) => rows.map((row) => JSON.stringify(row)).join('\n') + '\n'
@@ -221,7 +222,6 @@ test('an archived lane with no terminal row reads stopped, never running, in lis
 })
 
 test('a run that died keeps the stage it died in open, whether the death is inferred or journaled', async () => {
-  const { leanLaneNow } = await import('../visualizer/web/src/lib/lean-now.js')
   const sandbox = scratchDir('lean-viz-')
   try {
     const crewRoot = join(sandbox, '.crew'), at = 1_700_000_000_000
@@ -485,6 +485,16 @@ test('LV-HF a lane whose last row is an operator pr row is done and hand-finishe
     const dir = lane(crewRoot, 'hf-live', stop)
     lane(archiveRoot, 'hf-arch', [...stop, { event: 'pr', actor: 'operator', pr }])
     lane(crewRoot, 'hf-loop', [...stop, { event: 'pr', actor: 'operator', pr }, { event: 'pr', stage: 'start', pr }])
+    const at = 1_700_000_000_000, start = { event: 'run-start', at }
+    const laterStop = { event: 'verdict', stage: 'build', status: 'stopped', reason: 'dirty-worktree', at: at + 10 }
+    const operatorPr = { number: 6, url: 'https://github.com/o/r/pull/6' }
+    const invalid = { event: 'pr', pr: [] }
+    const stoppedWithPr = [
+      ['loop-then-stop', [{ event: 'pr', pr }], pr, 'loop'],
+      ['operator-then-stop', [{ event: 'pr', pr, awaitingCi: true }, { event: 'pr', actor: 'operator', pr: operatorPr }, invalid], operatorPr, 'operator'],
+    ]
+    for (const [name, rows] of stoppedWithPr) lane(crewRoot, name, [start, ...rows, laterStop])
+    lane(crewRoot, 'invalid-then-stop', [start, invalid, laterStop])
     const byGoal = async () => Object.fromEntries((await get('/api/sessions')).body.runs.map((run) => [run.goal, run]))
     assert.equal((await byGoal())['hf-live'].status, 'stopped')
     assert.equal((await byGoal())['hf-live'].hand_finished, false)
@@ -501,6 +511,23 @@ test('LV-HF a lane whose last row is an operator pr row is done and hand-finishe
     assert.equal(runs['hf-loop'].status, 'done')
     assert.equal(runs['hf-loop'].hand_finished, false)
     assert.equal(runs['hf-loop'].pr_actor, 'loop')
+
+    for (const [name, , expectedPr, actor] of stoppedWithPr) {
+      const run = runs[name]
+      assert.deepEqual(run.pr, expectedPr, name)
+      assert.deepEqual([run.hand_finished, run.pr_actor], [actor === 'operator', actor], name)
+      assert.deepEqual([run.ship.state, run.ship.reason], ['unmeasured', 'pull request recorded; merge state is not recorded in the lane'], name)
+      assert.deepEqual([run.status, run.reason, run.running], ['stopped', laterStop.reason, false], name)
+      assert.deepEqual([run.started_at, run.ended_at, run.duration_ms], [new Date(at).toISOString(), new Date(laterStop.at).toISOString(), 10], name)
+      const status = leanStatus(run)
+      assert.deepEqual([status.word, status.why], ['stopped', laterStop.reason], name)
+      const now = leanLaneNow(run, [], { matched: false, items: [], passes: [] }, laterStop.at)
+      assert.deepEqual([now.state, now.reason, now.finished, now.pr], ['Stopped', laterStop.reason, false, expectedPr], name)
+      assert.equal(leanPullRequestUrl(now.pr), expectedPr.url, name)
+    }
+    const invalidOnly = runs['invalid-then-stop']
+    assert.deepEqual([invalidOnly.pr, invalidOnly.hand_finished, invalidOnly.pr_actor], [null, false, null])
+    assert.deepEqual([invalidOnly.ship.state, invalidOnly.ship.reason], ['unmeasured', 'lean lanes record no ship state'])
   })
 })
 
@@ -524,8 +551,8 @@ test('LS1 a lane\'s last finish-ready or finish-decision row decides ready-for-o
       ['ready', [stop, ready], 'ready-for-operator', false, null],
       // MUTATION: read abandon as running.
       ['abandoned', [stop, ready, decision('abandoned', 'abandon')], 'abandoned', false, null],
-      // MUTATION: keep the stale PR on abandon.
-      ['stale', [{ event: 'pr', pr }, stop, ready, decision('stale', 'abandon')], 'abandoned', false, null],
+      // MUTATION: drop the recorded PR on abandon.
+      ['stale', [{ event: 'pr', pr }, stop, ready, decision('stale', 'abandon')], 'abandoned', false, pr],
       // MUTATION: read return as running.
       ['returned', [ready, decision('returned', 'return'), { event: 'run-start' }], 'returned', false, null],
       // MUTATION: drop the later stage-start check.

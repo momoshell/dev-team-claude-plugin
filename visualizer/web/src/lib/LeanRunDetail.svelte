@@ -158,7 +158,7 @@
     {/if}
     {#if lane.finished || lane.archived}
       <p>{lane.total === 'not recorded' ? 'Total time not recorded' : `${lane.total} total`} · {lane.ci}</p>
-      {#if run.hand_finished}<p>Hand-finished by the operator.</p>{/if}
+      {#if run.status === 'done' && run.hand_finished}<p>Hand-finished by the operator.</p>{/if}
       {#if lane.notes?.length}<details class="open-notes" open><summary>Open notes · {lane.notes.length}<ChevronDown size={15} class="chevron" aria-hidden="true" /></summary>
         <ul>{#each lane.notes as note, index (index)}<li><strong>{note.label}:</strong> <span class="verbatim">{note.summary}</span></li>{/each}</ul>
       </details>{:else}<p class="muted">{lane.notesMeasured ? 'No open notes recorded.' : 'Open notes not recorded or unavailable.'}</p>{/if}

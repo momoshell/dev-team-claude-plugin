@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { chmodSync, constants, cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, closeSync, constants, cpSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { validOutwardReport } from './protocols.mjs'
@@ -38,27 +38,55 @@ export function foldOutwardChecks(report, id, update, rerun = false) {
   }) ? next : null
 }
 
+const sameIdentity = (a, b) => b.isFile() && a.dev === b.dev && a.ino === b.ino && a.size === b.size
+  && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs
+
+function fileDigest(path, file, stat, digests) {
+  const cached = digests.get(file)
+  if (cached && sameIdentity(cached, stat)) return cached.digest
+  digests.delete(file)
+  const fd = openSync(path, 'r')
+  try {
+    let stable = false
+    try { stable = sameIdentity(stat, fstatSync(fd, { bigint: true })) } catch { /* Use only this pass. */ }
+    const digest = hash(readFileSync(fd))
+    if (stable) try {
+      if (sameIdentity(stat, fstatSync(fd, { bigint: true })) && sameIdentity(stat, lstatSync(path, { bigint: true }))) {
+        const { dev, ino, size, mtimeNs, ctimeNs } = stat
+        digests.set(file, { dev, ino, size, mtimeNs, ctimeNs, digest })
+      }
+    } catch { /* Use only this pass. */ }
+    return digest
+  } finally { closeSync(fd) }
+}
+
 // Include ignored inputs as well as tracked files. Never traverse a symlink.
-function filesIn(root) {
+function filesIn(root, digests) {
   const files = new Map()
   const walk = (dir, prefix) => {
     for (const name of readdirSync(dir)) {
       if (!prefix && name === '.git') continue
-      const path = join(dir, name), file = prefix + name, stat = lstatSync(path)
-      const mode = stat.mode & 0o777
+      const path = join(dir, name), file = prefix + name, stat = lstatSync(path, { bigint: true })
+      const mode = stat.mode & 0o777n
+      if (stat.isFile()) {
+        files.set(file, `file:${mode}:${fileDigest(path, file, stat, digests)}`)
+        continue
+      }
+      digests.delete(file)
       if (stat.isDirectory()) {
         files.set(file, `dir:${mode}`)
         walk(path, `${file}/`)
-      } else files.set(file, stat.isFile() ? `file:${mode}:${hash(readFileSync(path))}`
-        : stat.isSymbolicLink() ? `link:${readlinkSync(path)}` : `special:${stat.mode}`)
+      } else files.set(file, stat.isSymbolicLink() ? `link:${readlinkSync(path)}` : `special:${stat.mode}`)
     }
   }
   walk(root, '')
+  for (const file of digests.keys()) if (!files.has(file)) digests.delete(file)
   return files
 }
 
 export function outwardCheckTree({ cwd, taskDir, timeoutMs = PROOF_TIMEOUT_DEFAULT_MS, runCommand, runTest = runCommand, onUnmeasuredTest, disposeCommand, onWorktreeSetup, ...policy }) {
   const config = proofConfig(policy), { entries, projectDir } = config
+  const digests = new Map()
   let tree, root, tmp, taskRoot, laneRoot, gitFile, baseline, snapshot, checked, parent, unavailable
   const git = (dir, args, run = runCommand) => run({ cwd: dir, command: 'git', args: [...gitArgs, ...args], timeoutMs })
   const oid = async (dir, args, run) => {
@@ -85,7 +113,7 @@ export function outwardCheckTree({ cwd, taskDir, timeoutMs = PROOF_TIMEOUT_DEFAU
     const index = await oid(root, ['write-tree'], tree.run)
     return { head, index }
   }
-  const state = async () => ({ ...await gitState(), files: filesIn(root) })
+  const state = async () => ({ ...await gitState(), files: filesIn(root, digests) })
   const ignoredPaths = async () => {
     const result = await git(root, ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory'], tree.run)
     const output = result?.stdout
@@ -314,6 +342,6 @@ export function outwardCheckTree({ cwd, taskDir, timeoutMs = PROOF_TIMEOUT_DEFAU
           entry?.setup && runnerCommand(splitCommand(entry.setup, projectDir)), runnerCommand(args)].filter(Boolean).join(' && ')
       return { artifact, file: repro.file, title: repro.title, input: repro.input, writer: repro.writer, checkout: keep() || unavailable ? null : root ?? null, command: `( ${command} )` }
     },
-    async dispose() { return tree?.dispose() },
+    async dispose() { digests.clear(); return tree?.dispose() },
   }
 }

@@ -1,14 +1,14 @@
-// crew record-pr <lane> --pr <url> — record the PR an operator opened by hand.
+// crew record-pr <lane> --pr <url> — record a hand-opened PR or repair a missing PR row.
 //
 // Record a proven dead run before appending the operator-marked `pr` row.
-// The lane must be stopped or quiet and ready-for-operator, with no recorded PR.
+// A done lane must have publish evidence. Quiet stopped and ready lanes can also record a PR.
 import { appendFileSync, lstatSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createLeanSource } from './lean-source.mjs'
 import { stateless, supersededReturn } from './lean-journal-order.mjs'
-import { LANE, findingLine, lastReviewedPoints, parseJournalRows, reviewLabel, within } from './lane-core.mjs'
+import { LANE, findingLine, isObject, lastReviewedPoints, parseJournalRows, reviewLabel, within } from './lane-core.mjs'
 import { parsePidRecord, probeAlive } from './run-pid.mjs'
 import { claimStopFile, recordDeadRun } from './run-died.mjs'
 
@@ -23,6 +23,20 @@ export function parsePrUrl(url) {
   const number = match ? Number(match[1]) : NaN
   if (!Number.isSafeInteger(number)) refuse('--pr must be https://github.com/<owner>/<repo>/pull/<number>')
   return { number, url }
+}
+
+export function unrecordedPublication(rows) {
+  if (rows.some((row) => row.event === 'pr')) return
+  return rows.findLast((row) => row.event === 'stage-end' && row.stage === 'publish'
+    && row.outcome?.status === 'green' && isObject(row.outcome.pr))
+}
+
+export function publicationRepairMessage(lane, pr) {
+  let parsed
+  try { parsed = parsePrUrl(pr.url) } catch { /* No safe URL to print. */ }
+  const number = parsed?.number ?? pr.number
+  const identity = Number.isSafeInteger(number) && number > 0 ? ` #${number}` : ''
+  return `lane ${lane} published a pull request${identity} but did not record it; run crew record-pr ${lane} --pr ${parsed?.url ?? '<url>'}`
 }
 
 function parseRows(text) {
@@ -63,6 +77,12 @@ export function recordPr({ lane, url, root = join(homedir(), '.crew'), append = 
   if (last?.event === 'finish-decision' && last.choice === 'abandon') refuse(`lane ${lane} was abandoned with crew finish --abandon and ended unpublished; record-pr does not record a pull request for it`)
   if (last?.event === 'finish-ready') {
     if (!quietReady(found.dir, taskDir, alive)) refuse(`lane ${lane} is ready-for-operator but not proven quiet; wait for its run to exit`)
+  } else if (last?.event === 'verdict' && last.status === 'done') {
+    const published = unrecordedPublication(rows)?.outcome.pr
+    if (!published) throw changed()
+    let expected
+    try { expected = parsePrUrl(published.url).url } catch { /* Publish evidence can lack a safe URL. */ }
+    if (expected && expected !== url) refuse(`lane ${lane} published ${expected}; use --pr ${expected}`)
   } else if (last?.event !== 'verdict' || last.status !== 'stopped') throw changed()
   let claim
   try {

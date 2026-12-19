@@ -21,7 +21,7 @@ import { baseCiCheck, stateless, supersededReturn } from './lean-journal-order.m
 import { GIT_STATUS_ARGS, HEX_OID, LANE, RUN_OPTIONS, fileHistory, findingLine, githubRepo as repoOf, handReviewLabel, isObject, openFindingsLine, outwardLine, outwardReportNote, parseJournalRows, readGitCommonDir, refMissing, sleepSync, terminalLine, validOid, within } from './lane-core.mjs'
 import { reapLaneSeats } from './seat-reap.mjs'
 import { reapWorktreeProcesses } from './worktree-processes.mjs'
-import { parsePrUrl } from './record-pr.mjs'
+import { parsePrUrl, publicationRepairMessage, unrecordedPublication } from './record-pr.mjs'
 import { deadRun, openTail, parsePidRecord, probeAlive } from './run-pid.mjs'
 import { claimStopFile, recordDeadRun } from './run-died.mjs'
 
@@ -111,6 +111,8 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
     } catch (error) { refuse(`task journal unreadable: ${error?.code ?? error?.message}`) }
   }
   let rows = text === null ? [] : journalRows(text)
+  const unrecorded = unrecordedPublication(rows)
+  if (unrecorded) refuse(publicationRepairMessage(lane, unrecorded.outcome.pr))
   const readRegular = (path, encoding) => {
     if (!lstatSync(path).isFile()) throw new Error(`${path} is not a regular file`)
     return readFileSync(path, encoding)
@@ -290,9 +292,14 @@ function classifyDiscardEnding(rows, { lane, partial, locator, history, died }) 
   const { prAt, tail, stopRows, lastFinish, abandoned, accepted } = history
   const last = stopRows.findLast((row, index) => !stateless(rows, row, index))
   const publishedDone = prAt >= 0 && tail?.event === 'verdict' && tail.status === 'done'
+  // A repair appends the operator PR after the done verdict. Claim the verdict in that prefix.
+  const repairedAt = tail?.event === 'pr' && tail.actor === 'operator' && tail.stage === 'operator' && unrecordedPublication(stopRows)
+    ? stopRows.findLastIndex((row, index) => !stateless(stopRows, row, index) && !supersededReturn(stopRows, row, index)) : -1
+  const repairedVerdict = stopRows[repairedAt]
+  const repairedDone = repairedVerdict?.event === 'verdict' && repairedVerdict.status === 'done'
   const stopped = last?.event === 'verdict' && last.status === 'stopped'
-  if (!partial && (tail ? !(stopped || ((abandoned || accepted) && tail === lastFinish) || publishedDone || died) : locator)) refuse(`lane ${lane} is not stopped`)
-  const stopAt = partial || !tail ? 0 : died ? stopRows.length : rows.lastIndexOf(last)
+  if (!partial && (tail ? !(stopped || ((abandoned || accepted) && tail === lastFinish) || publishedDone || repairedDone || died) : locator)) refuse(`lane ${lane} is not stopped`)
+  const stopAt = partial || !tail ? 0 : died ? stopRows.length : repairedDone ? repairedAt : rows.lastIndexOf(last)
   return { stopAt, recoverDirty: partial || stopped || abandoned || !!died }
 }
 

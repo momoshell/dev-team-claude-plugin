@@ -14,7 +14,7 @@ crew steps [--since <ISO date>] [--json]             # report lane steps, stops 
 crew show <lane> [<role>] [--json]                   # a lane's current stop, checkpoint and recorded seat sessions
 crew finish <lane>                                   # report a stopped or ready lane; record a proven dead run
 crew finish <lane> --accept [--notes <file>] | --return <file|-> | --abandon | --rebase
-crew record-pr <lane> --pr <url>                     # record a hand-opened PR for a quiet stopped or ready-for-operator lane
+crew record-pr <lane> --pr <url>                     # record a hand-opened PR or repair a missing PR row
 crew closeout <lane>                                 # remove a quiet merged lane's worktree, branch and checkpoint ref, archive its directory
 crew closeout <lane> --discard                       # archive a stopped lane with no PR or a CLOSED PR
 crew viz                                             # serve the visualizer from the crew home
@@ -108,12 +108,17 @@ The command writes nothing and starts no child processes.
 `crew closeout <lane> --discard` archives a stopped lane with no PR or a PR
 GitHub reports CLOSED, clearing it from the default visualizer list. It also
 archives a lane ended with `crew finish <lane> --abandon` or accepted before its
-PR closed. A quiet lane without a journal can also be discarded. Both forms
-refuse live or uncertain ownership. Discard refuses OPEN or MERGED PRs (merge
-then close out, or close then discard), other finish records, and branch tips on
-neither a remote-tracking ref nor the base. Plain closeout refuses dirt; discard
-forces removal only after saving and journaling the final checkpoint. An absent
-worktree is skipped on an ordinary discard retry; its branch is not checked.
+PR closed. A quiet lane without a journal can also be discarded. If the
+journal shows a green publish stage with a PR but no PR row, `crew finish`
+(report, `--return` and `--abandon`) and both forms of closeout refuse. Once
+the lane is quiet, run `crew record-pr <lane> --pr <url>` with the URL in the
+refusal, then close out after merge or discard after close. This repair also
+works for a `done` lane. Both forms refuse live or uncertain ownership.
+Discard refuses OPEN or MERGED PRs (merge then close out, or close then
+discard), other finish records, and branch tips on neither a remote-tracking
+ref nor the base. Plain closeout refuses dirt; discard forces removal only
+after saving and journaling the final checkpoint. An absent worktree is
+skipped on an ordinary discard retry; its branch is not checked.
 The summary reports the checkpoint ref as deleted with its SHA, none, or not
 checked. The remote branch and visualizer are unchanged. Closeout and discard
 stop proven seat groups and report unproven ones (`reapLaneSeats` in
@@ -475,9 +480,12 @@ restart from the brief when the build needs a new plan (ADR-051).
 A `--return` pass whose branch equals its base after the initial rebase still runs the build; a later pre-check move that drops the change, or the commit stage, can stop `nothing-to-commit`.
 In a `lane` mode finish pass, the first repairable suite red after applying ADR-054 §1's re-run rules gives the builder its one repair turn. The repair repeats proof and the suite, and repeats review for each seated role without a reusable pass on the same checked tree. The finish report lists only reviews actually performed. After repair, the suite must pass, either on its first attempt or on a permitted re-run. An unmeasured suite stops without repair.
 `crew finish`, `crew record-pr` and `crew closeout` record a `run-died` stop
-before continuing if the run is proven dead and has no ending row. The stop
-records when the death was found, not when it happened. `crew show` and
-`crew steps` label the interval since the last journal row as unattributed.
+before continuing if the run is proven dead and has no ending row. If a green
+publish stage shows a PR but the PR row is missing, closeout and
+`finish --return` refuse without recording the stop; `crew record-pr` records
+it during repair. The stop records when the death was found, not when it
+happened. `crew show` and `crew steps` label the interval since the last
+journal row as unattributed.
 A claim whose run is provably gone is taken over. A committed
 build with no remote branch is uncommitted and finished if HEAD is the commit or
 its journal-recorded one-commit rebase. The latter is reset onto the rebase base;

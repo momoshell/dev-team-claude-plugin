@@ -35,11 +35,16 @@ crew steps                              # count lane steps and repeat builder tr
 crew show <lane> [<role>]               # read a seat's recorded session
 crew finish <lane>                      # report a stopped or ready lane; record a proven dead run
 crew finish <lane> --accept [--notes <file>] | --return <file|-> | --abandon | --rebase
-crew record-pr <lane> --pr <url>         # record a hand-opened PR for a quiet stopped or ready-for-operator lane
+crew record-pr <lane> --pr <url>         # record a hand-opened PR or repair a missing PR row
 crew closeout <lane>                    # remove a quiet merged lane's worktree, branch and checkpoint ref
 crew viz                                # serve the visualizer
 crew where | crew update                # the crew home; fast-forward it
 ```
+
+If the journal shows a successful publish but has no PR row, `crew finish`
+(report, `--return` and `--abandon`) and `crew closeout` refuse cleanup. Use
+`crew record-pr` once the lane is quiet. After repair, use `crew closeout` for a
+merged PR or `crew closeout --discard` for a closed PR.
 
 From a clone without the launcher, run the same verbs as `node bin/crew.mjs <verb>`.
 

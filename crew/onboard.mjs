@@ -45,6 +45,7 @@ const OPTIONAL_KEYS = {
   suiteLock: { valid: boolean },
   builderChecks: { valid: validBuilderChecks },
   worktreeSetup: { valid: validWorktreeSetup },
+  outwardWarmup: { valid: validWorktreeSetup },
   verificationBoundary: { policies: Object.freeze(['ask', 'drill']) },
   baseGaps: { policies: Object.freeze(['build', 'prerequisite']) },
   suiteGate: { valid: validSuiteGate, fallback: 'lane' },

@@ -28,10 +28,10 @@ workspace-wide checks. They do not replace the suite gate.
 ## Shared test services
 
 Affected-package selection does not isolate databases, ports or containers.
-Suite, proof (base/build, setup and listing) and `worktreeSetup` commands receive
-`CREW_LANE`, the lane name, overriding an inherited value only in the child.
-A project script can use it to name per-lane services. Onboarding supplies no
-lane name.
+Suite, proof (base/build, setup and listing), `worktreeSetup` and `outwardWarmup`
+commands receive `CREW_LANE`, the lane name, overriding an inherited value only
+in the child. A project script can use it to name per-lane services. Onboarding
+supplies no lane name.
 
 Alternatively, optional boolean `suiteLock: true` in the external project record
 queues project suites across the checkout's lane processes and worktrees using

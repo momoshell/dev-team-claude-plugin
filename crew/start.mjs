@@ -391,7 +391,7 @@ async function launchLane({ d, lane, briefPath, text, fields, paths, issues, che
 }
 
 function buildSpec({ lane, worktree, taskDir, tier, fields, run, base, project, projectDir, effective, roster, suiteGate, suiteLock }) {
-  const { suiteTimeoutMs, worktreeSetup, maxActiveLanes, suiteGate: projectGate, suiteLock: projectLock, ...settings } = effective
+  const { suiteTimeoutMs, worktreeSetup, outwardWarmup, maxActiveLanes, suiteGate: projectGate, suiteLock: projectLock, ...settings } = effective
   return {
     id: lane, cwd: worktree, taskDir, tier, shape: fields.shape, brief: run,
     source: fields.source, branch: lane, base, closes: fields.closes === null ? [] : [fields.closes],

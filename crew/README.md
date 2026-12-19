@@ -403,7 +403,7 @@ Above the limit, the loop packs changed paths by directory up to the limit and g
 
 Acquisition waits at most two hours of awake time, separately from `suiteTimeoutMs`, which starts after acquisition. The suite's journal `check.result.suite_lock_wait_s` records total measured elapsed acquisition seconds, including suspension. `suite_lock_sleep_credited_s` records acquisition sleep credit separately from the suite subprocess's `sleep_credited_s`. Measured zero may be absent. If sampling is unavailable, acquisition credit is `null` with `suite_lock_sleep_credit_reason: 'clock-unavailable'`, and ordinary elapsed-time enforcement remains in effect. An acquired lock records `suite_lock_slot` (1-based). A bounded wait stops unmeasured with `suite-lock-timeout` and `suite_lock_holders`, the last observed holder or unknown state for each eligible slot. `suite_lock_holder` still reports slot 1 for lock failures, including `suite-lock-unavailable` on I/O or resolution failures. Holder details include lane, host, PID/start identity, process group and live/dead/unknown state when available. Only proven-dead ownership is reclaimed, never an old timestamp. An unreadable or uncertain owner stays unknown and is not reclaimed; a surviving suite process group also prevents reclamation after its launcher dies. To clear an unknown or wrongly live-judged holder, first ensure no suite in any worktree is running or waiting, then remove `<git-common-dir>/crew-suite-lock/` to clear all slots (resolve the common directory with `git rev-parse --git-common-dir`).
 
-Suite, proof (base/build, setup and listing), `fastChecks` and `worktreeSetup` commands receive `CREW_LANE`, the lane name, overriding an inherited value only in the child environment. Project scripts can use it to name separate databases, ports or containers. This is independent of suite queueing and affected-package selection; onboarding has no lane name to supply. These commands can use `{projectDir}`
+Suite, proof (base/build, setup and listing), `fastChecks`, `worktreeSetup` and `outwardWarmup` commands receive `CREW_LANE`, the lane name, overriding an inherited value only in the child environment. Project scripts can use it to name separate databases, ports or containers. This is independent of suite queueing and affected-package selection; onboarding has no lane name to supply. These commands can use `{projectDir}`
 for an absolute script path, for example `node {projectDir}/suite.mjs`. Crew
 substitutes the path without a shell or a change to the working directory. The
 project directory cannot contain whitespace. Keep scripts used by running lanes
@@ -435,6 +435,18 @@ lane as `base-red`; green or unmeasured leaves routing unchanged.
 A brief may choose `mechanical: true` for a change with no behaviour to judge. With no named test, its PR states `proof: none, mechanical lane, not reviewed`; the operator reviews the diff before merging. In the ordinary unpublished loop, protected paths restart it as judge and builder insufficiency restarts it as build.
 
 Optional `worktreeSetup` in the project record is a non-blank command split on whitespace without a shell, like a proof entry's `setup`. `crew start` runs it once in the new worktree before launching the lane, with a 10-minute timeout. Failure or timeout is printed and recorded in the journal as red or unmeasured but does not stop the lane. If git reports changed or untracked paths after setup, start names them and refuses to launch; ignored paths are allowed. Proof uses the same budget in each old-source checkout, before its prebuild or, in the cold checkout, before running tests. Once named rows are known, a tree with no runnable rows skips setup. Any setup failure that blocks a runnable row stops proof unmeasured with `setup-failed`; `setupReason` retains the command's reason. The outward check also runs `worktreeSetup` once with the same budget in its disposable checkout of the staged tree; a setup failure with proven cleanup marks items `unverified: setup-failed` without stopping the lane. Changing or adding the command requires onboarding again.
+
+Optional `outwardWarmup` uses the same command syntax and `{projectDir}` as
+`worktreeSetup`. Use it to compile the changed packages. It runs once per
+disposable outward checkout, after setup, with `CREW_LANE` and the
+`proofTimeoutMs` deadline. The first checkout starts during the outward review;
+a fresh checkout for a finish rerun warms up before the rerun. In either case,
+`git diff HEAD^ HEAD` shows the checked changes. A successful warm-up that only
+changes ignored outputs makes them part of the checker restore point. If the
+command fails or changes other files, the check can continue from the setup
+state once crew has verified cleanup and restore. Crew skips the warm-up in
+Git reftable checkouts. Without the setting, scratch setup waits for a check.
+Changing it does not require onboarding again.
 
 Optional personal `~/.crew/settings.json` key `runEndCommand` names a non-blank,
 NUL-free command. Project settings and lane specs cannot select it. The runtime
@@ -792,12 +804,19 @@ ending, add a row with each reader's expected result in
   In `outward-check` and `outward-rerun` stage-end outcomes, `setup-failed`
   has a short `detail` naming the failed step and any safe cause code. Older
   rows omit `detail`.
-  `outward-command` rows record failed Git, build or setup commands;
+  `outward-command` rows record failed Git, build or setup commands, including
+  commands cancelled when scratch preparation is discarded.
   `outward-test` rows record repro runs that did not measure the named test,
   including red runs without a usable report or named result. Both record
   `command`, `args`, and captured output the same way, but no `seconds`.
   `outward-test` records `measurementReason` and, when available, the named
   test's `testReason`. A measured red repro writes no diagnostic row.
+  The `outward-warmup` check row has `stage: null`, the configured `command`,
+  `status`, `reason` and `seconds` (`null` with `secondsReason: 'clock-unmeasured'`
+  when unknown). `kept` and `discardReason` say whether crew accepted the output.
+  Non-green rows record the result and retain captured output the same way.
+  An `outward-scratch-discard` row records why the loop is waiting for pending
+  scratch preparation to finish before removing it.
 
   Each `finish-decision` row with `choice: 'return'` names its own guidance copy
   in `notesFile`. Resolve the name beside `journal.jsonl`, in the live or archived

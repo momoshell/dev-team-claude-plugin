@@ -50,6 +50,7 @@ import { chainGuidance, journalState, overlapDecision, stopDetails } from './lea
 import { AGENT_ROLES, FINDING_ID, MAX_OUTWARD_CHECKS, TIERS, markdownSection, mergeQuality, validateEnvelope, validOutwardReport, validQualityItem } from './protocols.mjs'
 import { LAUNCH_PENDING, deadRun, parsePidRecord, pidRecord, probeAlive, provenQuiet, writeRunPid } from './run-pid.mjs'
 import { claimPidFile, claimStopFile, recordDeadRun } from './run-died.mjs'
+import { publicationRepairMessage, unrecordedPublication } from './record-pr.mjs'
 import { checkpointGitEnv } from './checkpoint.mjs'
 import { holdIdleSleep } from './host-sleep.mjs'
 import { OnboardRefusal, requireLaneProject } from './onboard.mjs'
@@ -590,9 +591,10 @@ const decidedAt = (row, at) => row.event === 'finish-decision' && (row.launchedA
 function reportLane({ lane, root, deps = {} }) {
   const d = { ...defaultDeps(), ...deps }
   const crewRoot = root ?? d.crewRoot
-  const { spec, rows } = recordLaneEnd(d, crewRoot, loadLane(d, lane, crewRoot))
+  const loaded = recordLaneEnd(d, crewRoot, loadLane(d, lane, crewRoot))
+  const { spec, rows } = loaded
+  const { last, status } = checkFinishActivity(loaded)
   requireWorktree(d, spec)
-  const { last, status } = journalState(rows)
   const pr = rows.findLast((row) => row.event === 'pr'), url = pr?.pr?.url
   if (pr && (status === 'done' || (last === pr && isObject(pr.pr) && pr.awaitingCi !== true))) {
     d.log(`crew finish: lane=${lane} published ${url ?? ''}`)
@@ -649,6 +651,7 @@ export function finishLane({ lane, root, deps = {}, guidance, priorReviewRounds 
   finishProject(current.spec)
   const loaded = expected ? current : recordLaneEnd(d, crewRoot, current)
   const { taskDir, spec, rows, recordedTier } = loaded
+  checkFinishActivity(loaded)
   requireWorktree(d, spec)
   const { stopped, stopAt, planning } = stoppedLane(d, lane, taskDir, rows, guidance !== undefined)
   if (stopped.reason === 'lane-overlap' && (!expected || guidance === undefined)) throw new FinishRefusal('finish-premise', 'use --return to answer the overlap stop')
@@ -850,12 +853,23 @@ async function admitFinish(d, crewRoot, loaded, what) {
   }
 }
 
-function decisionState({ lane, taskDir, rows }, choice, probe) {
-  const { status, running } = journalState(rows)
+function checkFinishActivity({ lane, taskDir, rows }, choice, probe) {
+  const { last, status, running } = journalState(rows)
   const readyAt = rows.findLastIndex((row) => row.event === 'finish-ready')
   // A stage in the new run can precede the parent's return decision, leaving journalState ready.
   const active = running || status === 'returned' || (status === 'ready-for-operator' && rows.slice(readyAt + 1).some((row) => row.event === 'run-start' || row.event === 'stage-start'))
   const recovering = active && probe && deadRun({ rows, taskDir, readFileSync: probe.readFileSync, alive: probe.alive })
+  const unrecorded = choice !== 'accept' && unrecordedPublication(rows)?.outcome.pr
+  if (unrecorded) {
+    if (active && !recovering) throw new FinishRefusal('finish-running', `lane ${lane} is running`)
+    throw new FinishRefusal('finish-published', publicationRepairMessage(lane, unrecorded))
+  }
+  return { last, status, readyAt, active, recovering }
+}
+
+function decisionState(loaded, choice, probe) {
+  const { lane, rows } = loaded
+  const { status, readyAt, active, recovering } = checkFinishActivity(loaded, choice, probe)
   const published = rows.some((row) => row.event === 'pr')
   if (published && (choice === 'abandon' || !active || recovering)) throw new FinishRefusal('finish-published', `lane ${lane} already has a recorded PR; close the PR before discarding the lane or fix the branch by hand`)
   if (recovering) return { readyAt, stopAt: rows.length }
@@ -1226,7 +1240,8 @@ function legacyClosureKeys(openEntries, techImports, body) {
 // Without a done CI verdict, closeout reads through the last successful repair push, or the body write.
 function publishedBodySeed(rows, last, publication, recordedTier, { readingArchive = false, drops = findingDrops() } = {}) {
   const history = rows.slice(0, rows.lastIndexOf(last) + 1)
-  const samePr = (row) => row.event === 'pr' && row.actor !== 'operator' && row.handFinished !== true && row.pr?.url === publication.pr.url && row.pr.number === publication.pr.number
+  const samePr = publication.event === 'stage-end' ? (row) => row === publication
+    : (row) => row.event === 'pr' && row.actor !== 'operator' && row.handFinished !== true && row.pr?.url === publication.pr.url && row.pr.number === publication.pr.number
   const original = history.findLastIndex((row) => samePr(row) && row.rebased !== true)
   const open = new Map(), consider = new Map(), notes = [], reviewQuality = new Map(), closedDocs = new Set()
   const findingState = { open, consider, closedDocs, order: 0 }
@@ -1235,14 +1250,18 @@ function publishedBodySeed(rows, last, publication, recordedTier, { readingArchi
   for (let at = Math.max(0, original); at < history.length; at++) {
     const pr = history[at]
     if (!samePr(pr)) continue
-    const settled = pr.awaitingCi ? history.slice(at + 1).findIndex((row) => row.event === 'pr' || row.event === 'run-start'
-      || stageStart(row, 'republish-checkout') || (row.event === 'verdict' && ['stopped', 'done'].includes(row.status))) : -1
-    const end = pr.awaitingCi ? at + 1 + settled : at
-    const ciDone = settled >= 0 && history[end].status === 'done'
+    const repaired = pr.event === 'stage-end'
+    const after = pr.awaitingCi || repaired ? history.slice(at + 1) : []
+    const settled = after.findIndex((row) => row.event === 'pr' || row.event === 'run-start'
+      || stageStart(row, 'republish-checkout') || (row.event === 'verdict' && ['stopped', 'done'].includes(row.status)))
+    const beforeSettle = settled < 0 ? after : after.slice(0, settled)
+    const awaitingCi = repaired ? beforeSettle.find((row) => row.event === 'stage-start')?.stage === 'ci' : pr.awaitingCi
+    const end = awaitingCi ? at + 1 + settled : at
+    const ciDone = awaitingCi && settled >= 0 && history[end].status === 'done'
     const readingBody = readingArchive && pr === publication && !ciDone
-    if (!readingBody && pr.awaitingCi && !ciDone) continue
+    if (!readingBody && awaitingCi && !ciDone) continue
     const before = history.slice(0, at)
-    const readyAt = pr.rebased !== true && pr.stage === 'publish' && rows.slice(at + 1).some((row) => row.event === 'finish-decision' && row.choice === 'accept')
+    const readyAt = !repaired && pr.rebased !== true && pr.stage === 'publish' && rows.slice(at + 1).some((row) => row.event === 'finish-decision' && row.choice === 'accept')
       ? before.findLastIndex((row) => row.event === 'finish-ready') : -1
     let start = 1 + before.slice(0, readyAt < 0 ? at : readyAt).findLastIndex(publicationStart)
     start = Math.max(start, previousEnd + 1)
@@ -1281,7 +1300,7 @@ function publishedBodySeed(rows, last, publication, recordedTier, { readingArchi
       mergeReviewFindings(findingState, 'reviewer', { findings: reviewerShouldFixes }, { seed: true })
       mergeReviewFindings(findingState, 'tech-lead', { findings: techLeadCarried }, { seed: true })
     }
-    const pending = pr.awaitingCi ? history.slice(at + 1, settled < 0 ? history.length : end) : []
+    const pending = awaitingCi ? beforeSettle : []
     const lastPush = pending.findLastIndex((row) => row.event === 'check' && row.check === 'push' && row.result?.status === 'green')
     // The PR row records the initial body. Closeout also counts reviews through a successful repair push.
     const laterEdit = lastPush < 0 && pr.rebased === true
@@ -1290,12 +1309,12 @@ function publishedBodySeed(rows, last, publication, recordedTier, { readingArchi
     const through = !readingBody ? end : lastPush >= 0 ? at + 1 + lastPush : readyAt >= 0 ? readyAt : at + 1 + laterEdit
     if (readingArchive && pr === publication) {
       const stages = history.slice(start, at)
-      const publishAt = stages.findLastIndex((row) => row.event === 'stage-end' && row.stage === 'publish')
-      const publish = stages[publishAt]?.outcome
+      const publishAt = repaired ? stages.length : stages.findLastIndex((row) => row.event === 'stage-end' && row.stage === 'publish')
+      const publish = repaired ? pr.outcome : stages[publishAt]?.outcome
       const rebase = stages.slice(0, Math.max(publishAt, 0)).findLast((row) => row.event === 'stage-end' && row.stage === 'rebase')?.outcome
       const rebaseHead = rebase?.status === 'green' ? rebase.head : undefined
       const initial = pr.rebased === true ? pr.head : readyAt >= 0 ? history[readyAt].head
-        : matchingPublish(publish, pr.pr) && (rebaseHead === undefined || publish.head === undefined || publish.head === rebaseHead)
+        : (repaired || matchingPublish(publish, pr.pr)) && (rebaseHead === undefined || publish.head === undefined || publish.head === rebaseHead)
           ? publish.head ?? rebaseHead : undefined
       const candidate = lastPush >= 0 ? pending[lastPush].result.head : initial
       if (validOid(candidate)) head = candidate
@@ -1358,12 +1377,15 @@ function publishedBodySeed(rows, last, publication, recordedTier, { readingArchi
 export function publishedOpenPoints(rows, recordedTier) {
   const at = rows.findLastIndex((row) => row.event === 'pr'), publication = rows[at]
   if (typeof publication?.pr?.url !== 'string') return null
-  if (publication.actor === 'operator' || publication.handFinished === true) return {
+  const publish = publication.actor === 'operator' && publication.stage === 'operator' ? unrecordedPublication(rows.slice(0, at)) : undefined
+  const repaired = matchingPublish(publish?.outcome, publication.pr) ? publish : undefined
+  if (publication.handFinished === true || (publication.actor === 'operator' && !repaired)) return {
     ...lastReviewedPoints(rows, at), handFinished: true,
     head: validOid(publication.head) ? publication.head : undefined,
     outward: [],
   }
-  const { bodySeed, head } = publishedBodySeed(rows, rows.at(-1), publication, recordedTier, { readingArchive: true })
+  // Replay from the publish stage, not from the operator row written after CI.
+  const { bodySeed, head } = publishedBodySeed(rows, rows.at(-1), repaired ?? publication, recordedTier, { readingArchive: true })
   const findings = bodySeed?.findings ?? []
   if (findings.some(({ finding }) => typeof finding.location !== 'string' || typeof finding.summary !== 'string')) {
     throw new FinishRefusal('finish-rebase-evidence', 'the journal has an invalid open finding')

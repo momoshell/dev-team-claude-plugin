@@ -112,13 +112,15 @@ function fixture(parent, rows, pid, { absent = false } = {}) {
   return { home, root, archiveRoot, taskDir, journal, text, alive }
 }
 
-function checkCloseout(f, discard, expected, ending) {
-  let output = '', error = ''
+function checkCloseout(f, discard, expected, ending, { lookup } = {}) {
+  let output = '', error = '', lookedUp = false
   const status = closeout(discard ? [lane, '--discard'] : [lane], {
     ...f, now, stdout: (text) => { output += text }, stderr: (text) => { error += text }, kill: unexpected,
     run(cmd, args) {
+      if (lookup === false) unexpected()
       let stdout
       if (cmd === 'gh') {
+        lookedUp = true
         assert.deepEqual(args, ['pr', 'view', pr.url, '--json', discard ? 'state' : 'state,headRefOid'])
         stdout = JSON.stringify(discard ? { state: 'CLOSED' } : { state: 'MERGED', headRefOid: head })
       } else {
@@ -138,6 +140,7 @@ function checkCloseout(f, discard, expected, ending) {
       return { status: 0, stdout }
     },
   })
+  if (lookup !== undefined) assert.equal(lookedUp, lookup)
   const archived = join(f.archiveRoot, `dt-${lane}`, lane, 'task', 'journal.jsonl')
   if (expected === true) {
     assert.equal(status, 0, error)
@@ -150,9 +153,74 @@ function checkCloseout(f, discard, expected, ending) {
     assert.equal(existsSync(archived), false)
     assert.equal(readFileSync(f.journal, 'utf8'), f.text + ending)
   }
+  return output
 }
 
 test('lane endings through journal readers', async (t) => {
+  const missingPr = scratchDir('journal-missing-pr-')
+  t.after(() => rmSync(missingPr, { recursive: true, force: true }))
+  const commit = { event: 'commit', stage: 'commit', head, openFixes: { turns: 1, boundEnded: false } }
+  const [unrecordedStop, unrecordedDone, unrecordedOpen] = [ciStop, ciDone, awaiting].map((rows) => rows.flatMap((row) => {
+    if (row.event === 'pr') return []
+    if (row.stage === 'publish') return row.event === 'stage-start' ? [commit, row] : [end('publish', { status: 'green', pr })]
+    return [row]
+  }))
+  const repair = `crew record-pr ${lane} --pr ${pr.url}`
+  const guidance = join(missingPr, 'guidance')
+  writeFileSync(guidance, 'fix it')
+  for (const [rows, pid] of [[unrecordedStop, null], [unrecordedDone, null], [unrecordedOpen, dead], [unrecordedOpen, live]]) {
+    for (const args of [['--abandon'], [], ['--return', guidance]]) {
+      const f = fixture(missingPr, rows, pid)
+      const logs = [], write = process.stderr.write
+      let error = '', status
+      process.stderr.write = (text) => { error += text; return true }
+      try {
+        status = await finish([lane, ...args], { crewRoot: f.root, alive, now, log: (text) => logs.push(text), spawnDetached: unexpected,
+          run: unexpected, git: unexpected, spawnSync: unexpected, kill: unexpected })
+      } finally { process.stderr.write = write }
+      assert.equal(status, 1, `finish ${args.join(' ')}: ${error || logs.join('\n')}`)
+      if (pid === live) assert.match(error, /finish-running:/)
+      else {
+        assert.match(error, /finish-published: .*#73/)
+        assert.ok(error.includes(repair), error)
+      }
+      assert.deepEqual(logs, [])
+      const text = readFileSync(f.journal, 'utf8')
+      assert.ok(text.startsWith(f.text))
+      if (pid === dead && text !== f.text) {
+        const { event, status, reason } = JSON.parse(text.slice(f.text.length))
+        assert.deepEqual([event, status, reason], ['verdict', 'stopped', 'run-died'])
+      } else assert.equal(text, f.text)
+      assert.equal(existsSync(join(f.taskDir, 'finish.json')), false)
+    }
+    if (pid !== live) for (const discard of [false, true]) {
+      checkCloseout(fixture(missingPr, rows, pid, { absent: true }), discard,
+        /#73.*crew record-pr endings --pr https:\/\/github\.com\/o\/r\/pull\/73/, '', { lookup: false })
+    }
+  }
+
+  for (const liveness of [true, null, false]) {
+    const rows = liveness === false ? ciDone.filter((row) => row.event !== 'pr') : unrecordedDone
+    const f = fixture(missingPr, rows, live)
+    assert.throws(() => recordPr({ lane, url: pr.url, root: f.root, alive: () => liveness, now }), NOT_STOPPED)
+    assert.equal(readFileSync(f.journal, 'utf8'), f.text)
+  }
+  const repaired = `${JSON.stringify({ event: 'pr', lane, stage: 'operator', actor: 'operator', at: foundAt, pr })}\n`
+  for (const rows of [unrecordedDone, unrecordedStop]) for (const discard of [false, true]) {
+    const f = fixture(missingPr, rows, null, { absent: true })
+    if (rows === unrecordedDone && discard) {
+      assert.throws(() => recordPr({ lane, url: 'https://github.com/o/r/pull/37', root: f.root, alive, now }), /use --pr https:\/\/github\.com\/o\/r\/pull\/73/)
+      assert.equal(readFileSync(f.journal, 'utf8'), f.text)
+    }
+    assert.deepEqual(recordPr({ lane, url: pr.url, root: f.root, alive, now }).pr, pr)
+    assert.equal(readFileSync(f.journal, 'utf8'), f.text + repaired)
+    const output = checkCloseout(f, discard, true, repaired, { lookup: true })
+    if (!discard) {
+      assert.match(output, /^Open-findings turns: 1\.$/m)
+      assert.doesNotMatch(output, /^hand-finished/m)
+    }
+  }
+
   for (const [name, history, pid, ignored, died, state, report, close, discard, record, included] of endings) {
     const parent = scratchDir('journal-endings-')
     t.after(() => rmSync(parent, { recursive: true, force: true }))

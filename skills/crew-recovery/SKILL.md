@@ -152,9 +152,10 @@ restart from the brief. A finish pass keeps the original budget, and `--accept`
 checks the finish evidence against it, allowing the verified automatic retry.
 
 If the lane already has a recorded PR, `--return` refuses with
-`finish-published`. Fix the PR branch by hand while the PR is open. Run
-`crew closeout <lane>` after merge, or `crew closeout <lane> --discard` if
-the PR was closed without merging.
+`finish-published`. It also refuses when a green publish stage shows a PR but
+the PR row is missing; repair the row before closeout. Fix the PR branch by
+hand while the PR is open. Run `crew closeout <lane>` after merge, or
+`crew closeout <lane> --discard` if the PR was closed without merging.
 
 A `base-report-malformed` stop means every unproven test was green on the
 build and its base runner exited 0 but wrote a JUnit report that proof could
@@ -253,8 +254,11 @@ refusal before changing the checkout.
 `crew finish <lane>` reports the current stop, readiness or publication. If
 that stop records a checkpoint result, it includes the SHA or failure reason.
 If `finish`, `record-pr` or `closeout` finds a proven dead run with no ending
-row, it first records a `run-died` stop. `crew show` and `crew steps` label
-when it was found and the unattributed time since the last journal row.
+row, it first records a `run-died` stop. If a green publish stage shows a PR but
+the PR row is missing, closeout and `finish --return` refuse without recording
+the stop; `crew record-pr` records it during repair. `crew show` and
+`crew steps` label when the stop was found and the unattributed time since the
+last journal row.
 For an escalation, `crew finish <lane>` also prints the recorded summary and
 full question.
 
@@ -371,8 +375,9 @@ When that run is ready, decide once:
   A first-round pre-check base move requires a full, counted review, so a spent
   cap stops it.
 - `crew finish <lane> --abandon` ends the lane unpublished. It also decides a
-  stopped lane, once per stop. If the lane has a recorded PR, fix the branch by
-  hand or close the PR before discarding the lane.
+  stopped lane, once per stop. It refuses if the lane has a PR, even if only
+  the publish stage recorded it. Fix the branch by hand or close the PR before
+  discarding the lane.
 
 Both `--return` and `--rebase` use `maxActiveLanes` from the lane's start snapshot,
 if set, without counting the target lane. Return checks the lane state first.
@@ -398,8 +403,12 @@ a journal can be discarded if its run is not live. Discard removes the worktree,
 local branch and checkpoint ref where available, and archives the lane. It leaves
 the remote branch and visualizer unchanged. It refuses an OPEN or MERGED PR (use
 plain closeout after merge or discard after close), other finish records, a run
-not proven stopped, or a tip on neither a remote-tracking ref nor the base. For an
-unpublished finish-ready lane, run `crew finish <lane> --abandon` before discarding.
+not proven stopped, or a tip on neither a remote-tracking ref nor the base. If the
+journal shows a green publish stage with a PR but no PR row, `crew finish`
+(report, `--return` and `--abandon`) and both forms of closeout refuse. Once
+the lane is quiet, run `crew record-pr <lane> --pr <url>` with the URL in the
+refusal, then close out after merge or discard after close. For an unpublished
+finish-ready lane, run `crew finish <lane> --abandon` before discarding.
 Only a partial start or a stopped, abandoned or proven-dead lane qualifies for
 dirty discard, which saves, prints and records the final checkpoint before
 forcing removal. Acceptance or a published done verdict alone does not qualify.
@@ -440,7 +449,10 @@ are not checked.
   or their findings. It records the PR regardless of the review, so the lane
   lists as `done` with the PR URL.
   `record-pr` accepts a quiet stopped or `ready-for-operator` lane with no
-  recorded PR. It refuses a stopped lane while a return holds its stop claim. It does not check that the PR holds the build (`crew/record-pr.mjs`).
+  recorded PR. It also repairs a missing PR row for a quiet `done` lane when a
+  green publish stage shows the PR. It refuses a stopped lane while a return
+  holds its stop claim. It does not check that the PR holds the build
+  (`crew/record-pr.mjs`).
 - After the PR merges: `crew closeout <lane>` removes the worktree (never
   forced), deletes the lane branch and checkpoint ref where available, and moves
   the lane directory to `~/.crew-journal-archive/` (`crew/closeout.mjs`). It refuses unless the

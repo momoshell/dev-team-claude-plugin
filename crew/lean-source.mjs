@@ -682,9 +682,8 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
       reason: nonEmpty(baseCheck.reason) ? baseCheck.reason : null, sha: nonEmpty(baseCheck.baseCommit) ? baseCheck.baseCommit : null,
       recorded_at: rowTime(baseCheck.at), override: baseCheck.override === true } : null
     const base_red_links = status === 'stopped' && reason === 'ci-base-red' ? baseRedLinks(rows, last) : []
-    // Only CI publications stay visible after a later row takes over the lane state.
-    const published = rows.findLast((row) => row.event === 'pr' && isObject(row.pr)
-      && (row.awaitingCi === true || (row === last && status === 'done')))
+    // Keep the latest object-valued PR record visible regardless of the lane's current state.
+    const published = rows.findLast((row) => row.event === 'pr' && isObject(row.pr))
     const pr = published?.pr ?? null
     const hand_finished = published?.actor === 'operator' || published?.handFinished === true
     const pr_actor = !published ? null : published.actor === 'operator' ? 'operator' : 'loop'

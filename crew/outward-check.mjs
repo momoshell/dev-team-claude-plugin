@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto'
-import { chmodSync, closeSync, constants, cpSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { closeSync, constants, cpSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFile, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { chmod, cp, mkdir, readdir, rm } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { isDeepStrictEqual } from 'node:util'
+import { setImmediate as yieldToLoop } from 'node:timers/promises'
+import { isDeepStrictEqual, promisify } from 'node:util'
 import { validOutwardReport } from './protocols.mjs'
 import { describeError, validOid, within } from './lane-core.mjs'
 import { baseWorktree, entryTestCommand, matchedIndex, nodeTestCommand, nodeTitleHits, proofConfig, PROOF_TIMEOUT_DEFAULT_MS, readJUnitReport, safePath, splitCommand, testEvents, testState, titleHits } from './proof.mjs'
@@ -12,6 +14,7 @@ const quote = (s) => "'" + s.replaceAll("'", "'\\''") + "'"
 const gitArgs = ['--no-replace-objects', '-c', 'core.hooksPath=/dev/null']
 const copy = { mode: constants.COPYFILE_FICLONE, verbatimSymlinks: true }
 const failed = (run) => run?.status !== 'green'
+const readBytes = promisify(readFile)
 
 // A new finish pass checks a new tree. Keep the original repro evidence, not its rerun.
 export function withoutOutwardReruns(report) {
@@ -41,7 +44,7 @@ export function foldOutwardChecks(report, id, update, rerun = false) {
 const sameIdentity = (a, b) => b.isFile() && a.dev === b.dev && a.ino === b.ino && a.size === b.size
   && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs
 
-function fileDigest(path, file, stat, digests) {
+async function fileDigest(path, file, stat, digests, background) {
   const cached = digests.get(file)
   if (cached && sameIdentity(cached, stat)) return cached.digest
   digests.delete(file)
@@ -49,7 +52,7 @@ function fileDigest(path, file, stat, digests) {
   try {
     let stable = false
     try { stable = sameIdentity(stat, fstatSync(fd, { bigint: true })) } catch { /* Use only this pass. */ }
-    const digest = hash(readFileSync(fd))
+    const digest = hash(background && stat.size > 1_048_576n ? await readBytes(fd) : readFileSync(fd))
     if (stable) try {
       if (sameIdentity(stat, fstatSync(fd, { bigint: true })) && sameIdentity(stat, lstatSync(path, { bigint: true }))) {
         const { dev, ino, size, mtimeNs, ctimeNs } = stat
@@ -61,33 +64,40 @@ function fileDigest(path, file, stat, digests) {
 }
 
 // Include ignored inputs as well as tracked files. Never traverse a symlink.
-function filesIn(root, digests) {
-  const files = new Map()
-  const walk = (dir, prefix) => {
-    for (const name of readdirSync(dir)) {
+async function filesIn(root, digests, mtimes, signal) {
+  const files = new Map(), background = Boolean(signal)
+  let yieldAt = performance.now() + 25
+  const walk = async (dir, prefix) => {
+    for (const name of background ? await readdir(dir) : readdirSync(dir)) {
+      if (background && performance.now() >= yieldAt) {
+        await yieldToLoop()
+        signal.throwIfAborted()
+        yieldAt = performance.now() + 25
+      }
       if (!prefix && name === '.git') continue
       const path = join(dir, name), file = prefix + name, stat = lstatSync(path, { bigint: true })
       const mode = stat.mode & 0o777n
       if (stat.isFile()) {
-        files.set(file, `file:${mode}:${fileDigest(path, file, stat, digests)}`)
+        mtimes?.set(file, stat.mtimeNs)
+        files.set(file, `file:${mode}:${await fileDigest(path, file, stat, digests, background)}`)
         continue
       }
       digests.delete(file)
       if (stat.isDirectory()) {
         files.set(file, `dir:${mode}`)
-        walk(path, `${file}/`)
+        await walk(path, `${file}/`)
       } else files.set(file, stat.isSymbolicLink() ? `link:${readlinkSync(path)}` : `special:${stat.mode}`)
     }
   }
-  walk(root, '')
+  await walk(root, '')
   for (const file of digests.keys()) if (!files.has(file)) digests.delete(file)
   return files
 }
 
-export function outwardCheckTree({ cwd, taskDir, timeoutMs = PROOF_TIMEOUT_DEFAULT_MS, runCommand, runTest = runCommand, onUnmeasuredTest, disposeCommand, onWorktreeSetup, ...policy }) {
-  const config = proofConfig(policy), { entries, projectDir } = config
-  const digests = new Map()
-  let tree, root, tmp, taskRoot, laneRoot, gitFile, baseline, snapshot, checked, parent, unavailable
+export function outwardCheckTree({ cwd, taskDir, timeoutMs = PROOF_TIMEOUT_DEFAULT_MS, runCommand, runTest = runCommand, runWarmup = runCommand, onUnmeasuredTest, disposeCommand, onWorktreeSetup, onOutwardWarmup, signal, now = Date.now, ...policy }) {
+  const config = proofConfig(policy), { entries, projectDir, outwardWarmup } = config
+  const digests = new Map(), copyInputs = outwardWarmup ? { ...copy, preserveTimestamps: true } : copy
+  let tree, root, tmp, taskRoot, laneRoot, gitFile, warmRoot, baseline, snapshot, checked, parent, unavailable
   const git = (dir, args, run = runCommand) => run({ cwd: dir, command: 'git', args: [...gitArgs, ...args], timeoutMs })
   const oid = async (dir, args, run) => {
     const result = await git(dir, args, run)
@@ -102,9 +112,16 @@ export function outwardCheckTree({ cwd, taskDir, timeoutMs = PROOF_TIMEOUT_DEFAU
     }
     return value
   }
+  const sameDirectory = (path, original) => {
+    try {
+      const current = lstatSync(path)
+      return current.isDirectory() && current.dev === original.dev && current.ino === original.ino && realpathSync(path) === path
+    } catch { return false }
+  }
   const guardedRoot = () => {
     try {
-      return realpathSync(root) === root && safePath(root, '.git', true) && hash(readFileSync(join(root, '.git'))) === gitFile
+      return (warmRoot ? sameDirectory(root, warmRoot) : realpathSync(root) === root)
+        && safePath(root, '.git', true) && hash(readFileSync(join(root, '.git'))) === gitFile
     } catch { return false }
   }
   const gitState = async () => {
@@ -113,16 +130,31 @@ export function outwardCheckTree({ cwd, taskDir, timeoutMs = PROOF_TIMEOUT_DEFAU
     const index = await oid(root, ['write-tree'], tree.run)
     return { head, index }
   }
-  const state = async () => ({ ...await gitState(), files: filesIn(root, digests) })
-  const ignoredPaths = async () => {
-    const result = await git(root, ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory'], tree.run)
+  const inventory = async () => {
+    const mtimes = outwardWarmup ? new Map() : undefined
+    return { files: await filesIn(root, digests, mtimes, signal), mtimes }
+  }
+  const state = async () => ({ ...await gitState(), ...await inventory() })
+  const listedPaths = async (...args) => {
+    const result = await git(root, ['ls-files', '-z', ...args], tree.run)
     const output = result?.stdout
     return !failed(result) && typeof output === 'string' && (output === '' || output.endsWith('\0')) ? output.split('\0').filter(Boolean) : null
   }
+  const ignoredPaths = async () => {
+    const paths = await listedPaths('--others', '--ignored', '--exclude-standard', '--directory')
+    return paths && new Set(paths)
+  }
+  const ignoredIn = (path, { files, ignored }) => {
+    if (!files.has(path)) return false
+    if (ignored.has(path)) return true
+    for (let dir = path; dir !== '.'; dir = dirname(dir)) if (ignored.has(`${dir}/`)) return true
+    return false
+  }
   const sameGit = (a, b) => a.head === b.head && a.index === b.index
-  const differences = (current) => ({
-    added: [...current.files.keys()].filter((path) => !baseline.files.has(path)),
-    changed: [...baseline.files.keys()].filter((path) => baseline.files.get(path) !== current.files.get(path)),
+  const differences = (current, saved = baseline, compareTimes = false) => ({
+    added: [...current.files.keys()].filter((path) => !saved.files.has(path)),
+    changed: [...saved.files.keys()].filter((path) => saved.files.get(path) !== current.files.get(path)
+      || (compareTimes && saved.mtimes?.get(path) !== current.mtimes?.get(path))),
   })
   const keep = () => tree?.keep === true
   const setupFailure = (phase, result) => {
@@ -131,6 +163,155 @@ export function outwardCheckTree({ cwd, taskDir, timeoutMs = PROOF_TIMEOUT_DEFAU
     const cause = [reason, code].find((value) => typeof value === 'string' && /^[A-Za-z][A-Za-z0-9_-]{1,39}$/.test(value))
       ?? (Number.isSafeInteger(code) && code > 0 ? `exit ${code}` : null)
     return { reason: 'setup-failed', detail: cause ? `${phase}: ${cause}` : phase }
+  }
+
+  async function saveInputs(dest) {
+    const options = { ...copyInputs, recursive: true }
+    if (!outwardWarmup) return cpSync(root, dest, { ...options, filter: (src) => src !== join(root, '.git') })
+    // Create the snapshot root with the source mode; copy the payload off the event loop.
+    cpSync(root, dest, { ...options, filter: (src) => src === root })
+    await cp(root, dest, { ...options, filter: (src) => !signal?.aborted && src !== join(root, '.git') })
+  }
+  async function restoreInputs(current, saved, from) {
+    const { added, changed } = differences(current, saved, Boolean(outwardWarmup))
+    for (const file of added.reverse()) await rm(join(root, file), { recursive: true, force: true })
+    for (const file of changed) {
+      const dest = join(root, file), input = saved.files.get(file)
+      const mode = input.startsWith('dir:') ? Number(input.slice(4)) : null
+      if (mode !== null && current.files.get(file)?.startsWith('dir:')) { await chmod(dest, mode); continue }
+      await rm(dest, { recursive: true, force: true })
+      if (mode !== null) await mkdir(dest, { mode })
+      else await cp(join(from, file), dest, copyInputs)
+    }
+    return changed
+  }
+
+  async function warm(commit, checkedTree) {
+    const before = await gitState()
+    if (before.head !== commit) return setupFailure('scratch HEAD differs from prepared commit')
+    if (before.index !== checkedTree) return setupFailure('scratch index differs from checked tree')
+    let run, seconds = null, kept = false, discardReason = 'unsafe-path'
+    const report = async () => {
+      if (!run) return
+      const evidence = { command: outwardWarmup, status: run.status ?? 'unmeasured', reason: run.reason ?? null, seconds,
+        ...(seconds === null ? { secondsReason: 'clock-unmeasured' } : {}),
+        kept: kept && !signal?.aborted,
+        discardReason: keep() ? 'cleanup-unproven' : signal?.aborted ? 'cancelled' : discardReason }
+      try { await onOutwardWarmup?.(evidence, run) } catch { /* Instrumentation must not affect the check. */ }
+    }
+    const location = await git(root, ['rev-parse', '--absolute-git-dir', '--show-ref-format', '--symbolic-full-name', 'HEAD'], tree.run)
+    if (signal?.aborted || keep()) return
+    if (failed(location)) throw new Error('scratch Git directory unmeasured')
+    const lines = location.stdout.trimEnd().split('\n')
+    const headRef = lines.pop(), backend = lines.pop()
+    if (headRef !== 'HEAD') throw new Error('scratch HEAD is not detached')
+    // Reftable stores HEAD outside the files we can checkpoint. Keep the checked scratch cold.
+    if (backend === 'reftable') {
+      discardReason = 'ref-backend-unsupported'
+      run = { status: 'unmeasured', reason: discardReason }
+      return report()
+    }
+    // Restoring local HEAD cannot update a branch. Restoring the index clears flags invisible to write-tree.
+    const gitDir = realpathSync(lines.join('\n')), gitIdentity = lstatSync(gitDir)
+    const guarded = () => guardedRoot() && sameDirectory(gitDir, gitIdentity)
+    const localFiles = ['HEAD', 'index', 'HEAD.lock', 'index.lock']
+    const metadata = () => {
+      if (!guarded()) throw new Error('scratch checkout changed')
+      return localFiles.map((file) => {
+        const path = join(gitDir, file), info = lstatSync(path, { throwIfNoEntry: false })
+        if (!info) return null
+        if (!info.isFile() || info.nlink !== 1) throw new Error('unsafe scratch Git file')
+        return readFileSync(path)
+      })
+    }
+    const local = metadata()
+    if (local[0]?.toString() !== `${commit}\n` || !local[1]) throw new Error('scratch Git files unmeasured')
+    const tracked = await listedPaths('--cached')
+    before.ignored = await ignoredPaths()
+    if (signal?.aborted || keep()) return
+    const saved = join(tmp, 'before-warmup')
+    let savedIdentity
+    try {
+      if (!tracked || !before.ignored) throw new Error('scratch path lists unmeasured')
+      Object.assign(before, await inventory())
+      if (signal?.aborted) return
+      await saveInputs(saved)
+      if (signal?.aborted) return
+      savedIdentity = lstatSync(saved)
+    } catch (error) {
+      if (signal?.aborted) return
+      // A failed copy can leave a partial checkpoint. Free that space before snapshotting.
+      try { await rm(saved, { recursive: true, force: true }) } catch { /* Disposal will retry. */ }
+      discardReason = 'checkpoint-failed'
+      run = { status: 'unmeasured', reason: discardReason, error: describeError(error) }
+      return report()
+    }
+    if (!guarded()) throw new Error('scratch checkout changed')
+    const [command, ...args] = splitCommand(outwardWarmup, projectDir)
+    let started, ended
+    try { started = now() } catch { /* Timing is diagnostic. */ }
+    try {
+      run = await tree.run({ cwd: root, command, args, timeoutMs }, runWarmup) ?? { status: 'unmeasured', reason: 'runner-threw' }
+    } catch (error) {
+      tree.retire()
+      run = { status: 'unmeasured', reason: 'runner-threw', error: describeError(error) }
+    }
+    try { ended = now() } catch { /* Timing is diagnostic. */ }
+    const elapsed = Number.isFinite(started) && Number.isFinite(ended) ? ended - started : NaN
+    seconds = Number.isFinite(elapsed) && elapsed >= 0 ? elapsed / 1000 : null
+    try {
+      if (signal?.aborted || keep()) return
+      let after = metadata(), accepted = false
+      const current = await inventory()
+      if (signal?.aborted) return
+      const sameHeadAndLocks = () => local.every((bytes, i) => i === 1 || isDeepStrictEqual(after[i], bytes))
+      if (!failed(run) && sameHeadAndLocks()) {
+        current.ignored = await ignoredPaths()
+        const { added, changed } = differences(current, before, true), protectedPaths = new Set(tracked)
+        for (const path of tracked) for (let dir = dirname(path); dir !== '.'; dir = dirname(dir)) protectedPaths.add(dir)
+        const allowed = (path, state) => !state.files.has(path) || (!protectedPaths.has(path)
+          && !state.files.get(path).startsWith('special:') && ignoredIn(path, state))
+        // Git can ignore the output without ignoring its new parent directories.
+        accepted = current.ignored !== null && added.every((path) => !protectedPaths.has(path)
+          && (current.files.get(path).startsWith('dir:') || allowed(path, current)))
+          && changed.every((path) => allowed(path, before) && allowed(path, current))
+        if (accepted && !isDeepStrictEqual(after[1], local[1])) {
+          // A stat refresh can rewrite the index without changing what is staged.
+          accepted = false
+          if (after[1]) try { accepted = await oid(root, ['write-tree'], tree.run) === before.index } catch { /* Restore the saved index below. */ }
+          if (signal?.aborted || keep()) return
+          after = metadata()
+          accepted &&= sameHeadAndLocks()
+        }
+      }
+      if (signal?.aborted || keep()) return
+      if (!guarded() || !sameDirectory(saved, savedIdentity)) throw new Error('scratch rollback inputs changed')
+      if (!accepted) {
+        if (!isDeepStrictEqual(await filesIn(saved, new Map(), undefined, signal), before.files)) throw new Error('scratch rollback inputs changed')
+        if (signal?.aborted) return
+        await restoreInputs(current, before, saved)
+      }
+      for (const [i, file] of localFiles.entries()) {
+        if (isDeepStrictEqual(after[i], local[i])) continue
+        const path = join(gitDir, file)
+        rmSync(path, { force: true })
+        if (local[i]) writeFileSync(path, local[i], { flag: 'wx' })
+      }
+      if (!accepted) {
+        const restored = await state()
+        if (!sameGit(restored, before) || !isDeepStrictEqual(restored.files, before.files)) throw new Error('scratch rollback did not match')
+      }
+      if ((!accepted || !isDeepStrictEqual(after, local)) && !isDeepStrictEqual(metadata(), local)) throw new Error('scratch metadata restore did not match')
+      kept = accepted
+      discardReason = kept ? null : failed(run) ? run.reason ?? 'runner-failed' : current.ignored === null ? 'ignored-paths-unmeasured' : 'scratch-changed'
+    } finally { await report() }
+    try {
+      for (const name of await readdir(saved)) {
+        if (signal?.aborted) return
+        await rm(join(saved, name), { recursive: true, force: true })
+      }
+      rmSync(saved, { recursive: true })
+    } catch { /* Disposal also removes the checkpoint. */ }
   }
 
   async function prepare(checkedTree, buildBase, rerun) {
@@ -143,14 +324,16 @@ export function outwardCheckTree({ cwd, taskDir, timeoutMs = PROOF_TIMEOUT_DEFAU
     let phase = 'git commit-tree'
     try {
       if (config.status) return unavailable = setupFailure('proof config', config)
-      const commit = await oid(cwd, ['-c', 'user.name=crew', '-c', 'user.email=crew@localhost', 'commit-tree', checkedTree, '-p', buildBase, '--no-gpg-sign', '-m', 'crew outward check'])
+      const commit = await oid(cwd, ['-c', 'user.name=crew', '-c', 'user.email=crew@localhost', 'commit-tree', checkedTree, '-p', buildBase, '--no-gpg-sign', '-m', 'crew outward check'],
+        signal ? (input) => runCommand({ ...input, signal }) : runCommand)
+      if (signal?.aborted) return { reason: 'cancelled' }
       if (!tree) {
         phase = 'read lane and task roots'
         laneRoot = realpathSync(cwd)
         taskRoot = realpathSync(taskDir)
         if (taskRoot === laneRoot || within(laneRoot, taskRoot)) return unavailable = { reason: 'unsafe-path' }
         phase = 'git worktree add'
-        tree = baseWorktree({ cwd, base: commit, timeoutMs, runCommand, disposeCommand, onWorktreeSetup, config, canonical: true, probeAdd: true })
+        tree = baseWorktree({ cwd, base: commit, timeoutMs, runCommand, disposeCommand, onWorktreeSetup, signal, config, canonical: true, probeAdd: true })
         const ready = await tree.ready
         root = ready.root
         if (!root || keep()) return unavailable = setupFailure(phase, ready)
@@ -158,15 +341,26 @@ export function outwardCheckTree({ cwd, taskDir, timeoutMs = PROOF_TIMEOUT_DEFAU
         if (realpathSync(root) !== root || !safePath(root, '.git', true) || root === laneRoot || within(laneRoot, root) || within(root, laneRoot) || within(root, taskRoot)) return unavailable = { reason: 'unsafe-path' }
         tmp = realpathSync(ready.tmp)
         gitFile = hash(readFileSync(join(root, '.git')))
+        if (outwardWarmup) warmRoot = lstatSync(root)
         phase = 'worktree setup'
         const setup = await tree.setup()
         if (setup || keep()) return unavailable = setupFailure(phase, { reason: setup?.setupReason })
+        if (outwardWarmup && !signal?.aborted) {
+          try {
+            const failure = await warm(commit, checkedTree)
+            if (failure) return unavailable = failure
+          } catch {
+            if (!signal?.aborted && !keep()) return unavailable = { reason: 'unsafe-path' }
+          }
+        }
       } else {
         if (!guardedRoot()) return unavailable = setupFailure('scratch checkout guard changed')
         phase = 'git checkout'
         const checkout = await git(root, ['checkout', '--quiet', '--detach', commit], tree.run)
         if (failed(checkout) || keep()) return unavailable = setupFailure(phase, checkout)
       }
+      if (keep()) return unavailable = { reason: 'cleanup-unproven' }
+      if (signal?.aborted) return { reason: 'cancelled' }
       phase = 'read scratch state'
       baseline = await state()
       if (keep() || baseline.head !== commit) return unavailable = setupFailure('scratch HEAD differs from prepared commit')
@@ -177,8 +371,10 @@ export function outwardCheckTree({ cwd, taskDir, timeoutMs = PROOF_TIMEOUT_DEFAU
       // Save setup products once per checked snapshot so a rejected turn cannot damage the next turn's inputs.
       phase = 'snapshot scratch inputs'
       snapshot ??= join(tmp, 'inputs')
-      rmSync(snapshot, { recursive: true, force: true })
-      cpSync(root, snapshot, { ...copy, recursive: true, filter: (src) => src !== join(root, '.git') })
+      await rm(snapshot, { recursive: true, force: true })
+      if (signal?.aborted) return { reason: 'cancelled' }
+      await saveInputs(snapshot)
+      if (signal?.aborted) return { reason: 'cancelled' }
       checked = checkedTree
       parent = buildBase
       return null
@@ -190,21 +386,14 @@ export function outwardCheckTree({ cwd, taskDir, timeoutMs = PROOF_TIMEOUT_DEFAU
     try {
       const current = await state()
       if (keep()) return
-      const { added, changed } = differences(current)
-      for (const file of added.reverse()) rmSync(join(root, file), { recursive: true, force: true })
-      for (const file of changed) {
-        const dest = join(root, file), saved = baseline.files.get(file)
-        const mode = saved.startsWith('dir:') ? Number(saved.slice(4)) : null
-        if (mode !== null && current.files.get(file)?.startsWith('dir:')) { chmodSync(dest, mode); continue }
-        rmSync(dest, { recursive: true, force: true })
-        if (mode !== null) mkdirSync(dest, { mode })
-        else cpSync(join(snapshot, file), dest, copy)
-      }
+      const changed = await restoreInputs(current, baseline, snapshot)
       // --no-deref never resets a branch, even if the checker attached HEAD.
       if (current.head !== baseline.head && failed(await git(root, ['update-ref', '--no-deref', 'HEAD', baseline.head], tree.run))) throw new Error('scratch HEAD restore failed')
       if (current.index !== baseline.index && failed(await git(root, ['read-tree', baseline.index], tree.run))) throw new Error('scratch index restore failed')
       const restored = await state(), diff = differences(restored)
       if (!sameGit(restored, baseline) || diff.added.length || diff.changed.length) throw new Error('scratch restore did not match')
+      // Copying may round mtimes. Keep the verified value so the next restore doesn't copy again.
+      if (restored.mtimes) for (const path of changed) if (restored.mtimes.has(path)) baseline.mtimes.set(path, restored.mtimes.get(path))
     } catch { unavailable = { reason: keep() ? 'cleanup-unproven' : 'unsafe-path' } }
   }
 
@@ -284,8 +473,6 @@ export function outwardCheckTree({ cwd, taskDir, timeoutMs = PROOF_TIMEOUT_DEFAU
         current.ignored = await ignoredPaths()
         if (!baseline.ignored || !current.ignored || keep()) throw new Error('scratch ignored paths unmeasured')
         // A directory summary only describes the paths present when Git listed it.
-        const ignoredIn = (path, { files, ignored }) => files.has(path) && ignored.some((entry) =>
-          entry.endsWith('/') ? path === entry.slice(0, -1) || path.startsWith(entry) : path === entry)
         const unignored = (path) => !ignoredIn(path, baseline) && !ignoredIn(path, current)
         const file = details.file
         if (!sameGit(current, baseline) || !added.includes(file) || changed.some(unignored)
@@ -342,6 +529,10 @@ export function outwardCheckTree({ cwd, taskDir, timeoutMs = PROOF_TIMEOUT_DEFAU
           entry?.setup && runnerCommand(splitCommand(entry.setup, projectDir)), runnerCommand(args)].filter(Boolean).join(' && ')
       return { artifact, file: repro.file, title: repro.title, input: repro.input, writer: repro.writer, checkout: keep() || unavailable ? null : root ?? null, command: `( ${command} )` }
     },
-    async dispose() { digests.clear(); return tree?.dispose() },
+    async dispose() {
+      digests.clear()
+      if (warmRoot && !sameDirectory(root, warmRoot)) tree.retire()
+      return tree?.dispose()
+    },
   }
 }

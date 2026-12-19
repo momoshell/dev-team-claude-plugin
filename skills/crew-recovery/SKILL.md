@@ -58,9 +58,11 @@ Read first, decide second, remove last.
 - For a red or unmeasured suite or proof, find the `suite` or `proof` check row.
   For `setup-failed`, read `detail` beside the reason in the `outward-check` or
   `outward-rerun` stage-end outcome first. Older rows may omit it. Look for
-  `outward-command` only when a Git, build or setup command failed, or
-  `outward-test` when a repro run was unmeasured. Those rows include the actual
-  `command` and `args`. Resolve `outputFile` against the directory containing
+  `outward-command` when a Git, build or setup command failed or was cancelled
+  during scratch preparation, or `outward-test` when a repro run was unmeasured.
+  Those rows include the actual `command` and `args`. `outward-warmup` records
+  the configured command and retains output for non-green runs. Resolve
+  `outputFile` against the directory containing
   `journal.jsonl`, then JSON-decode the file's `stdout` and `stderr` strings.
   They include captured lines before the journal's 4096-character tails; capture
   remains bounded by the runner's 64 MiB output limit per subprocess. Green suites
@@ -70,9 +72,12 @@ Read first, decide second, remove last.
   were empty: code `output-uncaptured` means the runner returned no streams (it
   threw, for one), any other code means the write failed. The lane continues with
   the same check result.
-  For suite and proof, `seconds` measures the runner, not the output write.
-  Null seconds with `secondsReason: 'clock-unmeasured'` means unknown timing,
-  not a zero-length run. Outward rows do not record `seconds`.
+  For suite, proof and `outward-warmup`, `seconds` measures the runner, not the
+  output write. Null seconds with `secondsReason: 'clock-unmeasured'` means
+  unknown timing, not a zero-length run. `outward-command` and `outward-test`
+  do not record `seconds`. A red or unmeasured warm-up does not stop the check
+  if crew can prove cleanup and restore. Check `kept` and `discardReason` to
+  see whether crew accepted the output.
   After closeout, use the archived journal and resolve the filename beside it in
   the archived task directory; closeout keeps the output files with the journal.
 

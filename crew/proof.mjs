@@ -198,10 +198,10 @@ export function proofConfig(input) {
   const { project, projectDir } = input
   if (project === undefined) return { entries: [] }
   if (!Array.isArray(project?.proof) || !project.proof.every(validProofEntry)
-    || (Object.hasOwn(project, 'worktreeSetup') && !validWorktreeSetup(project.worktreeSetup))
+    || ['worktreeSetup', 'outwardWarmup'].some((key) => Object.hasOwn(project, key) && !validWorktreeSetup(project[key]))
     || (projectDir !== undefined && !validProjectDir(projectDir))
     || (Object.hasOwn(input, 'onboarded') && projectDir === undefined)) return unmeasured('invalid-project-config')
-  return { entries: project.proof, worktreeSetup: project.worktreeSetup, projectDir }
+  return { entries: project.proof, worktreeSetup: project.worktreeSetup, outwardWarmup: project.outwardWarmup, projectDir }
 }
 
 export function scratchWorktree({ cwd, timeoutMs, runCommand, prefix, leaf, canonical, gitOptions = [], signal, probeAdd }) {

@@ -255,11 +255,11 @@ its launcher dies. Proof, worktree setup, onboarding and builder checks remain
 unlocked; lane concurrency does not change. Each suite attempt uses the same lock
 setting. Sleep credited while waiting for the lock does not trigger §1's host-sleep re-run.
 
-Suite, proof (base/build, setup and listing) and `worktreeSetup` commands receive
-`CREW_LANE`, the lane name, overriding any inherited value only in the child
-environment. Scripts can name per-lane databases, ports or containers instead
-of queueing. Onboarding has no lane name. Neither queueing nor service naming
-selects affected packages; the project script owns that choice.
+Suite, proof (base/build, setup and listing), `worktreeSetup` and `outwardWarmup`
+commands receive `CREW_LANE`, the lane name, overriding any inherited value only
+in the child environment. Scripts can name per-lane databases, ports or
+containers instead of queueing. Onboarding has no lane name. Neither queueing
+nor service naming selects affected packages; the project script owns that choice.
 
 Two measured the-power suites ended 26 seconds apart with Postgres connection
 errors on 2026-11-17. Overlap was measured, but it was not proven to be the

@@ -157,9 +157,9 @@ reports it as invalid, calibrate one.
    Start snapshots the effective lock and project count for planning resumes,
    finish passes and publishing-rebase rechecks. Edits do not affect running
    lanes or require re-onboarding.
-   Suite, proof (both sides, setup and listing), `fastChecks` and `worktreeSetup` commands
-   receive `CREW_LANE`, the lane name, overriding an inherited value only in
-   the child environment. A script can name per-lane services instead of
+   Suite, proof (both sides, setup and listing), `fastChecks`, `worktreeSetup` and
+   `outwardWarmup` commands receive `CREW_LANE`, the lane name, overriding an
+   inherited value only in the child environment. A script can name per-lane services instead of
    queueing. This is separate from affected-package selection. Onboarding
    has no lane name to supply.
    Optionally set `environmentSignatures` to a list of non-blank strings such as
@@ -200,7 +200,8 @@ reports it as invalid, calibrate one.
    is not set per runner entry. During calibration it applies to each build,
    entry setup and probe run separately. Git and `worktreeSetup` have separate
    budgets during calibration. For the outward check, `proofTimeoutMs` applies
-   to each Git command, runner build, runner setup and test run.
+   to each Git command, runner build, runner setup, `outwardWarmup` command and
+   test run.
    Optionally set `worktreeSetup` to a non-blank command, split on whitespace
    without a shell like proof `setup`. `crew start` runs it once in the new
    worktree before launch, with a 10-minute timeout. Failure or timeout is
@@ -215,6 +216,14 @@ reports it as invalid, calibrate one.
    `unverified: setup-failed: <detail>` without stopping the lane. Staging a
    change or moving HEAD in the disposable checkout also counts as a setup
    failure, even if the command exits successfully.
+   Optionally set `outwardWarmup` to compile the changed packages during the
+   outward review. It uses the same command syntax and `{projectDir}` as
+   `worktreeSetup`, gets `CREW_LANE`, and has the `proofTimeoutMs` deadline.
+   It runs once per disposable outward checkout, after setup and before the
+   saved restore point. `git diff HEAD^ HEAD` shows the lane's checked changes.
+   Only ignored outputs from a successful, clean warm-up are kept. The lane
+   can check without them. Without `outwardWarmup`, scratch setup still waits
+   for a check. Changing the command does not require recalibration.
    Optionally set `builderChecks` to a list of non-empty, one-line commands,
    such as a lint or one package's tests. The builder runs them before returning
    and reports each result in `notes`; the loop does not run them or read results.

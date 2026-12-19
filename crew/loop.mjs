@@ -767,12 +767,28 @@ export async function runLoop(spec, deps = {}) {
   let secondFindings = []
   let reviewedTree = null, recheckScope = null
   const outwardSeed = !republish && finishEntry ? fin.outwardSeed : undefined
-  let outward = bodySeed?.outward ?? outwardSeed?.report, outwardId = outwardSeed?.id, scratch
+  let outward = bodySeed?.outward ?? outwardSeed?.report, outwardId = outwardSeed?.id
+  const warmOutward = proofPolicy.project?.outwardWarmup !== undefined
+  let scratch, scratchPreparation, scratchAbort, scratchDisposal, scratchTerminating
   let openFixes = republish ? bodySeed?.openFixes : fin?.openFixes && { ...fin.openFixes }
-  const disposeScratch = async () => {
-    const previous = scratch
-    scratch = undefined
-    return previous?.dispose()
+  // A signal owns the ending. Do not let a cancelled preparation advance the lane.
+  const parkScratchTermination = () => scratchTerminating ? new Promise(() => {}) : undefined
+  const disposeScratch = (stoppedFor = null) => {
+    if (scratchDisposal) return scratchDisposal
+    const previous = scratch, preparing = scratchPreparation
+    scratch = scratchPreparation = undefined
+    return scratchDisposal = (async () => {
+      // Worktree add is not cancellable once started. Show the wait before joining.
+      const waiting = preparing?.pending && emit('outward-scratch-discard', { stage: null, ...(stoppedFor ? { stoppedFor } : {}) })
+      scratchAbort?.abort()
+      scratchAbort = undefined
+      await Promise.all([waiting, preparing?.ready])
+      const disposed = await previous?.dispose()
+      if (disposed) await emit('check', { check: 'outward-cleanup', result: disposed })
+    })().finally(() => {
+      preparing?.unwatch()
+      scratchDisposal = undefined
+    })
   }
   const closedDocs = new Set(bodySeed?.closedDocs ?? outwardSeed?.closedDocs)
   const findingState = { open: new Map(), consider: new Map(), closedDocs, order: 0 }
@@ -884,6 +900,9 @@ export async function runLoop(spec, deps = {}) {
       }
       return refusal((reviewRound.halt ??= halt).reason)
     }
+    // Cancelled setup can still write a state row. Drain it before the stopped verdict.
+    if (scratchPreparation || scratchDisposal) await disposeScratch(closed)
+    await parkScratchTermination()
     const cleanup = await discardBaseProof(closed)
     const stopReason = cleanup?.reason ?? closed
     await emit('verdict', { status: 'stopped', reason: stopReason, observation: cleanup ? { ...cleanup, stoppedFor: closed, observation } : observation, stage, ...await checkpoint() })
@@ -1172,6 +1191,7 @@ export async function runLoop(spec, deps = {}) {
         })
         let latest = await attempt(request), rerun = false, repairs = 0, asked = request
         if (outwardReview) {
+          await parkScratchTermination()
           const outcome = outwardOutcome(latest, priorFindings, findingState)
           await observe(latest, { outwardReview: true, report: outcome.report })
           return { ...outcome, id }
@@ -1809,18 +1829,58 @@ export async function runLoop(spec, deps = {}) {
         if (result?.status !== 'green') await recordOutwardCheck('outward-command', input, result)
       }
     }
-    const outwardScratch = () => scratch ??= outwardCheckTree({
-      cwd, taskDir: spec.taskDir, timeoutMs: spec.proofTimeoutMs, runCommand: runOutward,
-      runTest: runScratch, disposeCommand: runScratch, onWorktreeSetup, ...proofPolicy,
-      onUnmeasuredTest: (input, result, measurementReason, testReason) => recordOutwardCheck('outward-test', input, result, {
-        measurementReason, ...(testReason ? { testReason } : {}),
-      }),
-    })
+    const outwardScratch = () => {
+      if (scratch) return scratch
+      if (warmOutward) scratchAbort = new AbortController()
+      return scratch = outwardCheckTree({
+        cwd, taskDir: spec.taskDir, timeoutMs: spec.proofTimeoutMs, runCommand: runOutward,
+        runTest: runScratch, runWarmup: runScratch, disposeCommand: runScratch, onWorktreeSetup,
+        signal: scratchAbort?.signal, now: d.now, ...proofPolicy,
+        onOutwardWarmup: async (evidence, result) => emit('check', { check: 'outward-warmup', stage: null, ...evidence,
+          ...(result.status !== 'green' ? { result: journaled(result), ...await retainCheckOutput('outward-warmup', result) } : {}),
+        }),
+        onUnmeasuredTest: (input, result, measurementReason, testReason) => recordOutwardCheck('outward-test', input, result, {
+          measurementReason, ...(testReason ? { testReason } : {}),
+        }),
+      })
+    }
+    const startScratchPreparation = (rerun) => {
+      const signals = ['SIGINT', 'SIGTERM', 'SIGHUP']
+      const terminate = (signal) => {
+        if (scratchTerminating) return // The first signal already owns the shared disposal.
+        scratchTerminating = true
+        const reraise = () => process.kill(process.pid, signal)
+        void disposeScratch().then(reraise, reraise)
+      }
+      const unwatch = () => { for (const signal of signals) process.off(signal, terminate) }
+      const preparation = { tree: checkedTree, base: buildBase, pending: true, unwatch }
+      scratchPreparation = preparation
+      for (const signal of signals) process.on(signal, terminate)
+      preparation.ready = (async () => outwardScratch().prepare(checkedTree, buildBase, rerun))()
+        .catch(() => ({ reason: 'setup-failed', detail: 'scratch preparation threw' }))
+        .finally(() => { preparation.pending = false })
+      return preparation
+    }
+    const prepareOutward = async (rerun) => {
+      if (!warmOutward) return outwardScratch().prepare(checkedTree, buildBase, rerun)
+      if (scratchPreparation && (rerun || scratchPreparation.tree !== checkedTree || scratchPreparation.base !== buildBase)) {
+        await disposeScratch()
+        await parkScratchTermination()
+      }
+      const preparation = scratchPreparation ?? startScratchPreparation(rerun)
+      const why = await preparation.ready
+      await parkScratchTermination()
+      scratchPreparation = undefined
+      preparation.unwatch()
+      return why
+    }
     const checkOutward = async (rerun) => {
       let integrity, before
       const guarded = async () => {
         if (integrity) return false
+        await parkScratchTermination()
         const head = await readBuildHead(), tree = await writeTree('outward-checked-tree'), state = await fingerprint()
+        await parkScratchTermination()
         const index = tree.status === 'green' && typeof tree.stdout === 'string' ? tree.stdout.trim() : null
         if (!head.valid || !validOid(index) || state === null) integrity = { reason: 'paths-unmeasured', head: head.measured, tree }
         else if (head.oid !== buildBase) integrity = { reason: 'head-moved', base: buildBase, head: head.oid }
@@ -1832,12 +1892,12 @@ export async function runLoop(spec, deps = {}) {
       const outcome = await stage(rerun ? 'outward-rerun' : 'outward-check', async () => {
         for (const [at, item] of outwardItems().entries()) {
           if (rerun && !admitted(outward.checks[at])) { checks.push(outward.checks[at]); continue }
-          if (!rerun && (scratch?.keep() || checksSpent >= MAX_OUTWARD_CHECKS)) {
+          if (!rerun && ((!scratchPreparation && scratch?.keep()) || checksSpent >= MAX_OUTWARD_CHECKS)) {
             checks.push({ verdict: 'unverified', reason: scratch?.keep() ? 'cleanup-unproven' : 'over-limit' })
             continue
           }
           if (!await guarded()) break
-          const why = await outwardScratch().prepare(checkedTree, buildBase, rerun)
+          const why = await prepareOutward(rerun)
           if (!await guarded()) break
           if (rerun) {
             const check = outward.checks[at]
@@ -1871,8 +1931,7 @@ export async function runLoop(spec, deps = {}) {
           checks.push({ ...check, ...(issued ? { turnId: id } : {}) })
         }
         if (scratch && !integrity && (rerun || !checks.some(admitted))) {
-          const disposed = await disposeScratch()
-          if (disposed) await emit('check', { check: 'outward-cleanup', result: disposed })
+          await disposeScratch()
           await guarded()
         }
         return integrity ? { status: 'unmeasured', reason: integrity.reason } : { status: 'done', reason: null, outwardId, checks }
@@ -2317,16 +2376,21 @@ export async function runLoop(spec, deps = {}) {
       const scan = outward === undefined
       if (scan) {
         await stage('outward-review', async () => {
+          if (warmOutward) startScratchPreparation(false)
           const { report, id, ...outcome } = await seatTurn('reviewer', [], { outwardReview: true, free: true })
+          await parkScratchTermination()
           outward = report
           outwardId = id
           return outcome
         })
+        await parkScratchTermination()
         initialBatchPending = true
       }
       // An interrupted run can leave a report without a completed check stage.
       const checkItems = !outward.checks && !outward.checksUnreadable && outwardItems().length > 0
       if ((scan || checkItems) && (!checkItems || checksSpent >= MAX_OUTWARD_CHECKS)) {
+        if (scratchPreparation) await disposeScratch(checkItems ? 'over-limit' : outward.reason ?? 'no-eligible-items')
+        await parkScratchTermination()
         const { head, halt } = await requireBuildHead()
         if (halt) return halt
         if (head !== buildBase) return stop('head-moved', { base: buildBase, head })
@@ -2678,8 +2742,8 @@ export async function runLoop(spec, deps = {}) {
   } catch (error) {
     return stop('runner-threw', { threw: describe(error) })
   } finally {
-    const disposed = await disposeScratch()
-    if (disposed) await emit('check', { check: 'outward-cleanup', result: disposed })
+    await disposeScratch()
+    await parkScratchTermination()
   }
   })()
   return unwritten ? { ...result, journal: { unwritten, error: journalError } } : result

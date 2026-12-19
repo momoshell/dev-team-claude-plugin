@@ -16,6 +16,7 @@ export const JOURNAL_EVENTS = Object.freeze({
   'lead-rulings': true,
   'loop-result': true,
   'memory-empty': true,
+  'outward-scratch-discard': false, // A wait marker for pending scratch preparation.
   'pre-check-base-move': true,
   pr: true,
   'recheck-scope': true,
@@ -37,6 +38,7 @@ export const baseCiCheck = (row) => row?.event === 'check' && row.check === 'bas
 
 export function stateless(rows, row, index) {
   if (typeof row?.event !== 'string' || (Object.hasOwn(JOURNAL_EVENTS, row.event) && JOURNAL_EVENTS[row.event] === false) || baseCiCheck(row)) return true
+  if (row.event === 'check' && row.check === 'outward-warmup') return true
   if (row.event === 'check' && Array.isArray(rows) && Number.isSafeInteger(index)) {
     for (let i = Math.min(index, rows.length) - 1; i >= 0; i--) {
       if (rows[i]?.event === 'stage-start') break

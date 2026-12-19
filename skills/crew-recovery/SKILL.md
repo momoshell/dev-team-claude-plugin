@@ -138,7 +138,8 @@ repair may be uncommitted or committed but not pushed. Push wanted repairs while
 the PR is open, or save them elsewhere and reconcile the branch and clean
 worktree to the PR head before closeout. After merge, closeout can fast-forward
 a clean branch that is behind; it refuses a dirty, ahead or divergent branch.
-Use `--discard` if the PR closes without merging.
+Use `--discard` if the PR closes without merging. If you delegate the fix,
+follow [Delegate a hand finish or fix](#delegate-a-hand-finish-or-fix).
 
 A `proof-timeout` stop means every unproven named test timed out on the old
 source or the build after one automatic retry. The retry doubles the first
@@ -154,7 +155,9 @@ checks the finish evidence against it, allowing the verified automatic retry.
 If the lane already has a recorded PR, `--return` refuses with
 `finish-published`. It also refuses when a green publish stage shows a PR but
 the PR row is missing; repair the row before closeout. Fix the PR branch by
-hand while the PR is open. Run `crew closeout <lane>` after merge, or
+hand while the PR is open. If you delegate the fix, follow
+[Delegate a hand finish or fix](#delegate-a-hand-finish-or-fix).
+Run `crew closeout <lane>` after merge, or
 `crew closeout <lane> --discard` if the PR was closed without merging.
 
 A `base-report-malformed` stop means every unproven test was green on the
@@ -175,7 +178,8 @@ On an unpublished lane, use `crew finish <lane> --return <file>` after fixing
 an environment problem that does not require a record change. To change the
 runner or report path, recalibrate the external record and restart. If the PR
 is already recorded, fix the open PR by hand, then close the lane out when it
-merges or closes.
+merges or closes. If you delegate the fix, follow
+[Delegate a hand finish or fix](#delegate-a-hand-finish-or-fix).
 
 Update crew only between lanes. A spec with an onboarding hash but no project
 snapshot cannot run proof or use `--accept`, `--return` or `--rebase`. Restart
@@ -377,7 +381,8 @@ When that run is ready, decide once:
 - `crew finish <lane> --abandon` ends the lane unpublished. It also decides a
   stopped lane, once per stop. It refuses if the lane has a PR, even if only
   the publish stage recorded it. Fix the branch by hand or close the PR before
-  discarding the lane.
+  discarding the lane. If you delegate the fix, follow
+  [Delegate a hand finish or fix](#delegate-a-hand-finish-or-fix).
 
 Both `--return` and `--rebase` use `maxActiveLanes` from the lane's start snapshot,
 if set, without counting the target lane. Return checks the lane state first.
@@ -439,9 +444,11 @@ are not checked.
 
 - Finished by hand: in the lane worktree, commit every change the build made
   (`git status --short` shows nothing left), fetch, and rebase onto the base the
-  lane recorded as `origin/<base>` (`base` in `task/lean.json`; a local `<base>` does not move on fetch). Then, on
-  that rebased tree, run the builder's named tests against old source and build, run the suite,
-  and push only if both pass.
+  lane recorded as `origin/<base>` (`base` in `task/lean.json`; a local `<base>` does not move on fetch).
+  Commit any edits made after the rebase before running the builder's named tests
+  against old source and build on the rebased tree, then run the suite and push
+  only if both pass. If you delegate the finish, follow
+  [Delegate a hand finish or fix](#delegate-a-hand-finish-or-fix).
   Then open the PR and run `crew record-pr <lane> --pr <url>`. It prints the
   last review's verdict and its must-fix, should-fix and consider findings, or
   says the lane was never reviewed. It shows only verdicts and findings recorded
@@ -480,3 +487,24 @@ are not checked.
   only those that still apply and that the operator asks you to file.
 
 Before discarding a closed PR, check whether the worktree is the only copy of the build.
+
+## Delegate a hand finish or fix
+
+Give each subagent one lane or one PR. Brief it to commit the build or wanted
+repairs before rebasing early. After the rebase, commit any new edits before
+running proof or the suite. A clean rebased HEAD needs no empty commit.
+
+For an open PR fix, compare local HEAD with the live PR head first and save
+that PR head SHA for the push. Bring in any commits from that head that are
+missing locally before rebasing onto the fetched PR base. Push the rebased
+branch with `--force-with-lease=refs/heads/<lane>:<compared-pr-head>`, using the
+saved SHA. If the lease fails, stop and reconcile with the new PR head before
+pushing again.
+
+If the operator's Claude settings include a subagent tool budget hook, tell
+the subagent to follow its notice and wrap up when warned rather than start
+the next step. If it reports that the tool budget stopped it, treat the report
+as partial. Before continuing, the next subagent runs `git status` in the lane
+worktree and checks whether a rebase is in progress there. For an open PR,
+also compare local HEAD with the live PR head, since `git status` may not show
+unpushed commits. Use those checks, not the report alone, to decide where to resume.

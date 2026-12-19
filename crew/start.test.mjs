@@ -1437,6 +1437,9 @@ for (const mode of ['', 'finish rerun', 'ready scratch']) test(mode ? `${warmSig
   mkdirSync(cwd)
   mkdirSync(taskDir)
   initFilesRepo(cwd)
+  // The lean child commits with its own Git calls, so the repo needs an identity.
+  git(cwd, 'config', 'user.email', 'test@example.test')
+  git(cwd, 'config', 'user.name', 'Test')
   writeFileSync(join(cwd, 'a.txt'), 'base')
   git(cwd, 'add', '.')
   git(cwd, 'commit', '-m', 'base')

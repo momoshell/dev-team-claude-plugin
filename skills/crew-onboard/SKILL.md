@@ -210,19 +210,20 @@ reports it as invalid, calibrate one.
    runs it before an old-source entry builds or runs. Once named paths are
    known, proof skips setup in a tree with no runnable rows. A setup failure
    that blocks a runnable row stops proof unmeasured as `setup-failed`, with
-   the command's reason in `setupReason`. The outward check runs `worktreeSetup`
-   once with the same 10-minute timeout in its disposable checkout of the
-   staged tree. A setup failure with proven cleanup marks items
+   the command's reason in `setupReason`. Outward checks and reruns run up to
+   two items at once in separate disposable checkouts of the staged tree. Each
+   fresh checkout runs `worktreeSetup` once with the same 10-minute timeout.
+   If the second checkout cannot be prepared, the first runs the items in order.
+   If no checkout is usable, a setup failure with proven cleanup marks items
    `unverified: setup-failed: <detail>` without stopping the lane. Staging a
    change or moving HEAD in the disposable checkout also counts as a setup
    failure, even if the command exits successfully.
    Optionally set `outwardWarmup` to compile the changed packages during the
    outward review. It uses the same command syntax and `{projectDir}` as
    `worktreeSetup`, gets `CREW_LANE`, and has the `proofTimeoutMs` deadline.
-   It runs after setup in a fresh outward checkout, including for a finish
-   rerun. If a reused checkout moves to a changed tree and at least two repros
-   will rerun, it warms up once more before saving the new restore point. A
-   single repro or an unchanged tree skips the second warm-up.
+   It runs after setup in a fresh outward checkout, including a second
+   checkout or one created for a finish rerun. Warm-up commands run one at a
+   time per lane. A reused checkout does not warm up again, even on a changed tree.
    `git diff HEAD^ HEAD` shows the checked changes. Only ignored outputs from
    a successful, clean warm-up are kept. On failure, crew can check from the
    pre-warm state if it verifies cleanup and restore. Without `outwardWarmup`,

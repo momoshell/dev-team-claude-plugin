@@ -15,6 +15,8 @@ const gitArgs = ['--no-replace-objects', '-c', 'core.hooksPath=/dev/null']
 const copy = { mode: constants.COPYFILE_FICLONE, verbatimSymlinks: true }
 const failed = (run) => run?.status !== 'green'
 const readBytes = promisify(readFile)
+// Keep bans by task even after a retired slot is dropped from the pool.
+const keptRoots = new Map()
 
 // A new finish pass checks a new tree. Keep the original repro evidence, not its rerun.
 export function withoutOutwardReruns(report) {
@@ -97,7 +99,7 @@ async function filesIn(root, digests, mtimes, signal) {
 export function outwardCheckTree({ cwd, taskDir, timeoutMs = PROOF_TIMEOUT_DEFAULT_MS, runCommand, runTest = runCommand, runWarmup = runCommand, onUnmeasuredTest, disposeCommand, onWorktreeSetup, onOutwardWarmup, signal, now = Date.now, ...policy }) {
   const config = proofConfig(policy), { entries, projectDir, outwardWarmup } = config
   const digests = new Map(), copyInputs = outwardWarmup ? { ...copy, preserveTimestamps: true } : copy
-  let tree, root, tmp, taskRoot, laneRoot, gitFile, warmRoot, baseline, snapshot, checked, parent, unavailable
+  let tree, root, tmp, taskRoot, laneRoot, gitFile, warmRoot, baseline, snapshot, checked, parent, unavailable, disposed
   const git = (dir, args, run = runCommand) => run({ cwd: dir, command: 'git', args: [...gitArgs, ...args], timeoutMs })
   const oid = async (dir, args, run) => {
     const result = await git(dir, args, run)
@@ -315,13 +317,12 @@ export function outwardCheckTree({ cwd, taskDir, timeoutMs = PROOF_TIMEOUT_DEFAU
     } catch { /* Disposal also removes the checkpoint. */ }
   }
 
-  async function prepare(checkedTree, buildBase, rerun, rewarm) {
+  async function prepare(checkedTree, buildBase) {
     // The builder may have tried the repro in scratch. Never rerun on those files.
-    const same = checked === checkedTree && parent === buildBase
-    if (checked && (rerun || !same)) await restore()
+    if (checked) await restore()
     if (keep()) return { reason: 'cleanup-unproven' }
     if (unavailable) return unavailable
-    if (same) return null
+    if (checked === checkedTree && parent === buildBase) return null
     let phase = 'git commit-tree'
     try {
       if (config.status) return unavailable = setupFailure('proof config', config)
@@ -353,7 +354,7 @@ export function outwardCheckTree({ cwd, taskDir, timeoutMs = PROOF_TIMEOUT_DEFAU
         const checkout = await git(root, ['checkout', '--quiet', '--detach', commit], tree.run)
         if (failed(checkout) || keep()) return unavailable = setupFailure(phase, checkout)
       }
-      if (outwardWarmup && !signal?.aborted && (fresh || (rerun && rewarm && checked !== checkedTree))) {
+      if (outwardWarmup && fresh && !signal?.aborted) {
         try {
           const failure = await warm(commit, checkedTree)
           if (failure) return unavailable = failure
@@ -465,7 +466,12 @@ export function outwardCheckTree({ cwd, taskDir, timeoutMs = PROOF_TIMEOUT_DEFAU
   }
 
   return {
-    prepare, keep, restore, retire: () => tree.retire(),
+    prepare, keep, restore,
+    retire() {
+      tree.retire()
+      if (root) keptRoots.getOrInsertComputed(taskRoot, () => new Set()).add(root)
+    },
+    get problem() { return keep() ? { reason: 'cleanup-unproven' } : unavailable },
     get cwd() { return root },
     runner: () => JSON.stringify({ proof: entries, projectDir, instructions: 'Run from the checkout root. Choose a new test file for the first matching proof entry. Run build before adding the file, then setup and run, if configured. Split each command on whitespace before substituting {file}, {title}, {stem}, {report} (a fresh JUnit file outside the checkout), and {projectDir}. For an unmatched .js, .cjs or .mjs file use node --test -- <file>. Other than the new test file, only Git-ignored build output may change.' }),
     async confirm(details, turnId) {
@@ -518,8 +524,11 @@ export function outwardCheckTree({ cwd, taskDir, timeoutMs = PROOF_TIMEOUT_DEFAU
       const entry = entries[matchedIndex(repro.file, entries)]
       // The fix turn may use the prepared checkout only while it is safe to reuse. A runner command
       // can also be used in another disposable checkout, never in the lane or a retired checkout.
-      const banned = [laneRoot ?? realpathSync(cwd), ...(root && (keep() || unavailable) ? [root] : [])].map((dir) => `${quote(dir)}|${quote(dir)}/*`).join('|')
-      const artifact = join(taskRoot ?? realpathSync(taskDir), repro.artifact), file = `./${repro.file}`
+      const checkout = disposed || keep() || unavailable ? null : root ?? null
+      const task = taskRoot ?? realpathSync(taskDir)
+      const banned = [...new Set([laneRoot ?? realpathSync(cwd), ...(keptRoots.get(task) ?? []), ...(root && !checkout ? [root] : [])])]
+        .map((dir) => `${quote(dir)}|${quote(dir)}/*`).join('|')
+      const artifact = join(task, repro.artifact), file = `./${repro.file}`
       const place = `test ! -e ${quote(file)} && test ! -L ${quote(file)} && mkdir -p ${quote(dirname(file))} && cp ${quote(artifact)} ${quote(file)}`
       const runnerCommand = (argv) => argv.map((arg) => arg.split(reportArg).map(quote).join('"$CREW_REPRO_REPORT"')).join(' ')
       // A configured runner gets a fresh report path outside the temporary test's directory.
@@ -529,12 +538,15 @@ export function outwardCheckTree({ cwd, taskDir, timeoutMs = PROOF_TIMEOUT_DEFAU
         + (entry ? 'crew_report_dir=$(mktemp -d) && CREW_REPRO_REPORT="$crew_report_dir/repro.xml" && ' : '')
         + [entry?.build && runnerCommand(splitCommand(entry.build, projectDir)), place,
           entry?.setup && runnerCommand(splitCommand(entry.setup, projectDir)), runnerCommand(args)].filter(Boolean).join(' && ')
-      return { artifact, file: repro.file, title: repro.title, input: repro.input, writer: repro.writer, checkout: keep() || unavailable ? null : root ?? null, command: `( ${command} )` }
+      return { artifact, file: repro.file, title: repro.title, input: repro.input, writer: repro.writer, checkout, command: `( ${command} )` }
     },
     async dispose() {
+      disposed = true
       digests.clear()
       if (warmRoot && !sameDirectory(root, warmRoot)) tree.retire()
-      return tree?.dispose()
+      const result = await tree?.dispose()
+      if (result?.kept) keptRoots.getOrInsertComputed(taskRoot, () => new Set()).add(result.kept)
+      return result
     },
   }
 }

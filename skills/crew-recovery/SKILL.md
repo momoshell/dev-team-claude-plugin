@@ -57,9 +57,11 @@ Read first, decide second, remove last.
   event. The last rows say why the lane stopped. Never edit it by hand.
 - For a red or unmeasured suite or proof, find the `suite` or `proof` check row.
   For `setup-failed`, read `detail` beside the reason in the `outward-check` or
-  `outward-rerun` stage-end outcome first. Older rows may omit it. Look for
-  `outward-command` when a Git, build or setup command failed or was cancelled
-  during scratch preparation, or `outward-test` when a repro run was unmeasured.
+  `outward-rerun` stage-end outcome first. Older rows may omit it.
+  `outward-peer-unavailable` records a second-checkout setup failure and serial
+  fallback. Look for `outward-command` when a Git, build or setup command failed
+  or was cancelled during scratch preparation, or `outward-test` when a repro
+  run was unmeasured.
   Those rows include the actual `command` and `args`. `outward-warmup` records
   the configured command and retains output for non-green runs. Resolve
   `outputFile` against the directory containing
@@ -77,10 +79,11 @@ Read first, decide second, remove last.
   unknown timing, not a zero-length run. `outward-command` and `outward-test`
   do not record `seconds`. A red or unmeasured warm-up does not stop the check
   if crew can prove cleanup and restore. Check `kept` and `discardReason` to
-  see whether crew accepted the output. A run can have a second `outward-warmup`
-  row for the fixed tree, after the `outward-rerun` `stage-start` and before its
-  `stage-end` (if present). Use that row's `kept` and `discardReason` for the
-  reruns.
+  see whether crew accepted the output. Up to two outward checks or reruns
+  can run at once in separate checkouts. Warm-up is opt-in and runs only on a
+  fresh checkout. An extra `outward-warmup` row can be for a fresh second
+  checkout or a fresh checkout in a finish rerun, not for a reused checkout
+  moving to the fixed tree.
   After closeout, use the archived journal and resolve the filename beside it in
   the archived task directory; closeout keeps the output files with the journal.
 

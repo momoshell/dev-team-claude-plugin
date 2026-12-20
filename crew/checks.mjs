@@ -61,12 +61,12 @@ function groupState(probe, pgid) {
 }
 
 // TERM, a short grace, KILL, then a bounded wait for the group to be gone AND the pipes closed.
-async function reapGroup(child, probe, isClosed) {
+async function reapGroup(child, probe, isClosed, reapSleep) {
   const reaped = () => groupState(probe, child.pid) === 'dead' && isClosed()
   const until = async (ms) => {
     for (let waited = 0; waited < ms; waited += POLL_MS) {
       if (reaped()) return true
-      await sleep(POLL_MS)
+      await reapSleep(POLL_MS)
     }
     return reaped()
   }
@@ -153,7 +153,7 @@ export async function runSuite({ cwd, command, args = [], timeoutMs = DEFAULT_TI
       cancelling ||= cancellation
       if (!cancellation) budget.stop()
       if (!force && groupState(probe, pgid) === 'dead') return settle('proven')
-      const proven = await reapGroup(child, probe, () => closed)
+      const proven = await reapGroup(child, probe, () => closed, deps.reapSleep ?? sleep)
       if (proven || !cancellation) return settle(proven ? 'proven' : 'unproven')
       // Keep the cancellation mark: signals were sent, but the original deadline and close path still apply.
       stopping = false

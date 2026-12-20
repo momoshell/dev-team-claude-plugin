@@ -679,17 +679,20 @@ report, both list the valid items and say how many were dropped and why. A
 nonempty list with no valid items is refused as `report-refused`. Failure to
 measure the report does not block the lane.
 
-As amended in #2829, check up to five non-doc items per lane, in report order.
+As amended in #2829, check up to five non-doc items per lane.
 Each gets a fresh, uncounted reviewer session with the item and a disposable
 checkout of the checked tree. Charge the allowance when the session header is
 created, even if the turn fails. Code requires one new test file and a measured
 named failure with the project's proof runner. Retain the repro bytes and hash
 under task, never in the commit. An unverified check does not block the lane.
 
+As amended in #2893, checks and reruns run up to two at a time, each in its own
+checkout prepared with the project's setup. Results stay in report order.
+Unproven seat or runner cleanup retires only that checkout without removal or
+reuse. The other checkout can continue.
+
 Direct file writes are limited to scratch and permitted task paths. Shell and
-test processes are not filesystem-sandboxed. Prepare the scratch worktree once
-with the project's setup. Unproven seat or runner cleanup retires it without
-removal or reuse. Compare lane HEAD, index and Git worktree fingerprint around
+test processes are not filesystem-sandboxed. Compare lane HEAD, index and Git worktree fingerprint around
 checks and reruns; stop without restoring the lane on a change or unknown.
 Comparison does not measure ignored lane files, shared Git refs, restored edits
 or paths outside the lane.

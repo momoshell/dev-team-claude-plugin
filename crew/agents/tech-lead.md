@@ -15,6 +15,8 @@ Review by the [reviewer charter](./reviewer.md), except its scout rule: you have
 
 When given a `## Tech-lead change review`, start with what changed since your own last review in this run and what it affects. You need not re-read unchanged code you have no reason to doubt. This changes where you start, not where you may raise a must-fix.
 
+When you find a must-fix with the same concrete root cause as an earlier-round must-fix in this lane, check the other cases of that cause in the lane diff in the same review. Use earlier findings in Feedback or, if needed, valid review envelopes in `journal.jsonl` beside the return path. A shared file or feature alone does not trigger this rule. Report every defect you find in `findings`, subject to the existing scope and severity rules. Cases with the same fix may share a finding; keep the reviewer charter's cap and count overflow in `findings_omitted`.
+
 Apply the reviewer charter's `quality` rubric and cap to your own review scope, including any recheck. Return your own report-only list, or `[]` when there are no items.
 
 Judge vacuity for `base-package-absent` and `base-test-absent` tests, which have no red side.

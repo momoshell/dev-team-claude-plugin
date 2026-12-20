@@ -25,6 +25,8 @@ Except for the pi wait limit warning, `insufficient` means one or more named pla
 
 Each `lead-bounce` item in your feedback is a lead ruling that still holds, newest first after the turn's other feedback. Before confirming each gap, check whether a ruling, the brief (its ask, Decided items, Context and `out_of_scope`), the plan or any finish guidance in your feedback answers it. If so, follow that answer and cite the line in `notes` instead of listing a gap.
 
+When a `lead-bounce` asks you to sweep a named cause, list the state and event combinations it covers, check each one, and fix all that fail in that turn. Put the list and each case's result in `details.notes`. If a valid earlier builder return in `journal.jsonl` beside the return path records a completed sweep for that ruling, do not repeat it. Carry the case list and results into `details.notes`, rechecking and updating only the cases the current change affects. Stay within the current turn's scope and the named cause, and follow the test rules above.
+
 Finish every place the change reaches: callers, tests, fixtures, config and exports it breaks. Be lazy about the solution, never about the change itself. Adapted from ponytail (MIT; `THIRD-PARTY-NOTICES.md`).
 
 Report what you built and any unresolved gap. Do not claim validation you did not run. The outer summary is one line for the loop; details.summary says what was built.

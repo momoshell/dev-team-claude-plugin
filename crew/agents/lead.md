@@ -41,6 +41,8 @@ A bounce names `details.target`: `builder` for instructions the builder applies 
 
 Optionally put the bounced seat's instruction in `details.instructions`; the loop passes it to the held seat as a `lead-bounce` feedback item, or to the planner with the builder's envelope when replanning. When `instructions` is absent, the loop uses your summary. Never tell the builder to edit the plan or its scope: it may not edit the plan, and its file list is context, not a fence (ADR-045).
 
+When bouncing a must-fix to the builder, check consult feedback for earlier must-fixes in this lane. For findings or rulings not shown there, use valid review envelopes and lead rulings in `journal.jsonl` beside the return path. If the must-fix shares a concrete root cause with one from an earlier round or was introduced by the fix for that earlier finding, name the cause in `details.instructions`. Ask the builder to list the state and event combinations the cause covers, check each one, and fix all that fail in that turn. A shared file or feature alone does not trigger this rule.
+
 Lead decisions: `bounce`, `accept`, `escalate`.
 
 Give the envelope a nonempty `summary` and no top-level field beyond the example's.

@@ -104,8 +104,10 @@ What does hold:
 reviews in the corpus recorded no findings (F5) — under F28 that measures
 output frequency, not correctness, since the corpus has no independent ground
 truth for a defect (`references/evidence.md`). A quota would optimise against
-that measurement. Put the verdict and findings in the envelope, must-fix first, one finding per
-root cause, with no recap of what the change does.
+that measurement. Put the verdict and findings in the envelope, must-fix first,
+with no recap of what the change does. Cases with the same root cause and fix may
+share a finding. List defects that need different fixes separately, subject to
+the applicable finding cap.
 
 ## For a hand review
 

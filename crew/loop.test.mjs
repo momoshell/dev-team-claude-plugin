@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { appendFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
@@ -1679,12 +1679,13 @@ test('the loop imports only its pinned modules and only the lean bridge imports 
   const dir = fileURLToPath(new URL('.', import.meta.url))
   const source = readFileSync(join(dir, 'loop.mjs'), 'utf8')
   const specifiers = [...source.matchAll(/^(?:import|} from|export [^\n]* from)[^'\n]*'([^']+)'/gm)].map((m) => m[1]).sort()
-  assert.deepEqual(specifiers, ['./agents.mjs', './base-ci.mjs', './checkpoint.mjs', './checks.mjs', './lane-core.mjs', './lane-overlap.mjs', './onboard.mjs', './outward-check.mjs', './proof.mjs', './protocols.mjs', 'node:async_hooks', 'node:crypto', 'node:fs/promises', 'node:path', 'node:util'])
+  assert.deepEqual(specifiers, ['./agents.mjs', './base-ci.mjs', './checkpoint.mjs', './checks.mjs', './lane-core.mjs', './lane-overlap.mjs', './onboard.mjs', './outward-check.mjs', './proof.mjs', './protocols.mjs', './review-continuity.mjs', 'node:async_hooks', 'node:crypto', 'node:fs/promises', 'node:path', 'node:util'])
   for (const [file, expected] of [
     ['lane-overlap.mjs', ['./lane-core.mjs', './lean-source.mjs', './protocols.mjs', 'node:fs', 'node:path', 'node:util']],
     ['lean-source.mjs', ['./checks.mjs', './lane-core.mjs', './lean-journal-order.mjs', './protocols.mjs', './run-pid.mjs', 'node:fs', 'node:path']],
     ['lean-journal-order.mjs', []],
     ['outward-check.mjs', ['./lane-core.mjs', './proof.mjs', './protocols.mjs', 'node:crypto', 'node:fs', 'node:fs/promises', 'node:path', 'node:timers/promises', 'node:util']],
+    ['review-continuity.mjs', ['./lane-core.mjs']],
     ['run-pid.mjs', ['./lean-journal-order.mjs', 'node:child_process', 'node:fs', 'node:path']],
   ]) {
     const imports = [...readFileSync(join(dir, file), 'utf8').matchAll(/from ['"]([^'"]+)['"]/g)].map((m) => m[1]).sort()
@@ -2095,6 +2096,7 @@ test('a published rebase replaces only the journal-leased PR head', { timeout: 1
 async function committedReadyReturn(conflict, { stop = false, commitDuringBuild = false, republish, refusals, mock, diagnosis = 'pending', capped, unavailable, adopted } = {}) {
   const hand = republish?.startsWith('hand-'), ci = republish === 'hand-ci'
   const mechanical = adopted === 'mechanical', repaired = republish === 'ci-repaired'
+  const continuity = republish === 'continuity', cleanRecheck = republish === 'clean-recheck'
   const fixRetry = ['questionless', 'lead-bounce'].includes(republish), matched = republish === 'matched'
   const finishHistory = ['legacy', 'legacy-scanned', 'modern'].includes(republish), modern = republish === 'modern', legacyScanned = republish === 'legacy-scanned'
   const dirtyPaths = diagnosis === 'dirty' ? Array.from({ length: DIRTY_PATHS_MAX + 3 }, (_, i) => `gone-${String(i).padStart(2, '0')}`) : []
@@ -2109,12 +2111,13 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
   g('config', 'user.name', 'Crew Test'); g('config', 'user.email', 'crew@example.invalid')
   repoGit(root, 'init', '--bare', '-q', remote)
   g('remote', 'add', 'origin', remote)
-  writeFileSync(join(cwd, 'lib.mjs'), "export const value = 'old'\n")
+  const shared = cleanRecheck ? '\n// Leave context between the lane and upstream edits.\n\nexport const other = 0\n' : ''
+  writeFileSync(join(cwd, 'lib.mjs'), "export const value = 'old'\n" + shared)
   g('add', '.'); g('commit', '-qm', 'base')
   const base = g('rev-parse', 'HEAD').trim()
   g('checkout', '-qb', 'lane')
   const named = { file: 'new.test.mjs', title: 'the returned build works' }
-  writeFileSync(join(cwd, 'lib.mjs'), "export const value = 'new'\n")
+  writeFileSync(join(cwd, 'lib.mjs'), "export const value = 'new'\n" + shared)
   writeFileSync(join(cwd, 'build.txt'), 'original build\n')
   writeFileSync(join(cwd, named.file), `import { test } from 'node:test'\nimport assert from 'node:assert/strict'\nimport { value } from './lib.mjs'\ntest('${named.title}', () => assert.equal(value, 'new'))\n`)
   g('add', '.'); g('commit', '-qm', 'committed build')
@@ -2131,6 +2134,7 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
   if (conflict || republish) {
     g('checkout', '-q', 'main')
     if (conflict) writeFileSync(join(cwd, 'lib.mjs'), "export const value = 'upstream'\n")
+    else if (cleanRecheck) writeFileSync(join(cwd, 'lib.mjs'), "export const value = 'old'\n" + shared.replace('other = 0', 'other = 1'))
     else writeFileSync(join(cwd, 'upstream.txt'), 'disjoint base change\n')
     g('add', '.'); g('commit', '-qm', 'advance base')
     g('checkout', '-q', 'lane')
@@ -2142,6 +2146,7 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
     subject: 'fix(crew): returned build', plan_path: planPath, tests: [named], files_in_scope: ['lib.mjs', 'build.txt', named.file, 'return.txt'],
   } }
   const spec = { ...fakes().spec, cwd, taskDir, suite: { command: process.execPath, args: ['--test', named.file] },
+    ...(continuity ? { reviewPartLines: 3 } : {}),
     ...(hand ? { fastChecks: ['node --check lib.mjs'], tier: 'judge' } : mechanical ? { tier: 'mechanical' } : modern || legacyScanned ? { tier: 'judge' } : {}),
     ...(ci || repaired ? { suiteGate: 'ci', ciTimeoutMs: 90_000, environmentSignatures: [signature] } : {}),
   }
@@ -2278,6 +2283,7 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
       ] : []), { ...history[4], head: buildHead },
       { event: 'stage-end', stage: 'rebase', outcome: { status: 'green', head: repaired ? buildHead : head, onto: base } },
       { event: 'stage-end', stage: 'publish', outcome: { status: 'green', pr } }, { event: 'pr', pr, ...(repaired ? { awaitingCi: true } : {}) })
+    if (continuity || cleanRecheck) history.findLast((row) => row.status === 'reviewed').reviewerSnapshot = { base, tree: g('rev-parse', `${head}^{tree}`).trim() }
     if (finishHistory) {
       const finishBuild = { ...history[2], id: 'lane.builder.5', parsed: { ...history[2].parsed, id: 'lane.builder.5' } }
       const reviewerBlocker = { ...finding, id: 'R2' }
@@ -2585,7 +2591,7 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
       assert.deepEqual(f.requests[0].feedback.map(({ id }) => id), ['rebase-conflict', surviving.id, resolved.id, ...(tier === 'judge' ? [techFix.id] : [])], tier)
     }
   }
-  const seats = fakes({ edit: (value) => {
+  const seats = fakes({ review: continuity ? 1 : 0, edit: (value) => {
     if (value.role === 'builder') {
       value.details.tests = [named]
       if (matched) value.details.notes = newNotes
@@ -2593,10 +2599,10 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
         value.status = 'escalate'
         value.details.question = 'Which return edit should be kept?'
       }
-    } else if (republish && value.role === 'reviewer') {
-      value.details.findings = [added]
-      value.details.closed = value.details.closed.filter(({ id }) => id === resolved.id)
-    }
+    } else if (republish && value.role === 'reviewer' && !cleanRecheck) {
+      value.details.findings.push(added)
+      value.details.closed = value.details.closed.filter(({ id }) => id === resolved.id || continuity && id === finding.id)
+    } else if (cleanRecheck && value.role === 'reviewer') value.details.closed = []
     return value
   } })
   const triageHeads = [], resolutions = []
@@ -2718,8 +2724,37 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
       assert.equal(seats.seen.outward, undefined, 'republish does not scan again')
       assert.equal(body.split('## Builder notes\n\n').length, 2)
       assert.ok(body.includes(`## Builder notes\n\n${oldNotes}${matched ? `\n\n${newNotes}` : ''}\n\nCloses: #12`))
-      assert.deepEqual(seats.requests.map(({ role }) => role), conflict ? ['builder', 'reviewer'] : [])
+      assert.deepEqual(seats.requests.map(({ role }) => role), continuity ? ['builder', 'reviewer', 'builder', 'reviewer']
+        : conflict ? ['builder', 'reviewer'] : cleanRecheck ? ['reviewer'] : [])
       if (matched) assert.deepEqual(seats.requests[0].feedback.map(({ id }) => id), ['rebase-conflict', surviving.id, resolved.id])
+      if (continuity) {
+        const [, review, , followUp] = seats.requests
+        const verdicts = rows.filter(({ status }) => status === 'reviewed')
+        assert.deepEqual(finish.finish.reviewerSnapshot, { base, tree: g('rev-parse', `${head}^{tree}`).trim() })
+        assert.equal(review.reviewContinuity.scope, 'continuity')
+        assert.equal(rows.find(({ event }) => event === 'recheck-scope').review, 'fresh')
+        assert.deepEqual(review.reviewContinuity.paths.map(({ path, added, deleted }) => [path, added, deleted]), [['lib.mjs', 1, 2]])
+        assert.deepEqual(verdicts.map(({ verdict, reviewerSnapshot }) => [verdict, reviewerSnapshot]), [
+          ['changes-needed', { base: onto, tree: rows.find(({ check }) => check === 'checked-tree').result.stdout.trim() }],
+          ['pass', { base: onto, tree: g('rev-parse', 'HEAD^{tree}').trim() }],
+        ])
+        assert.ok(g('diff', '--numstat', onto, checked).trim().split('\n').reduce((total, line) => {
+          const [added, deleted, path] = line.split('\t')
+          return total + (path === named.file ? 0 : Number(added) + Number(deleted))
+        }, 0) > finish.reviewPartLines)
+        assert.equal(followUp.reviewAssignment, undefined)
+        assert.equal(followUp.reviewContinuity.scope, 'continuity')
+        assert.deepEqual(followUp.reviewContinuity.previous, verdicts[0].reviewerSnapshot)
+        assert.deepEqual(followUp.reviewContinuity.paths, [{ path: 'return.txt', added: 1, deleted: 0 }])
+        assert.equal(followUp.deltaReview, undefined)
+        assert.equal(followUp.recheckReview, undefined)
+        assert.deepEqual(rows.find(({ event, id }) => event === 'envelope' && id === followUp.id).reviewContinuity, { scope: 'continuity' })
+      }
+      if (cleanRecheck) {
+        const [review] = seats.requests
+        assert.deepEqual(review.recheckReview, { reviewed: head, onto, rebased: checked, oldBase: base })
+        assert.equal(review.reviewContinuity, undefined)
+      }
     }
     return
   }
@@ -2885,10 +2920,37 @@ test('a green finish run writes a fused report and a finish-ready row with the m
   assert.equal(BODY.includes('## Finish'), false)
   assert.equal(Object.hasOwn(ready, 'mutations'), false)
 
+  const root = scratchDir(), task = join(root, 'dt-lane', 'lane', 'task'), file = join(root, 'return.md'), cwd = join(root, 'checkout')
+  mkdirSync(cwd)
+  const git = (...args) => repoGit(cwd, ...args).trim()
+  git('init', '-qb', 'main'); git('config', 'core.filemode', 'true')
+  const a = 'lib/a.mjs', b = 'cli/b.mjs', binary = 'cli/bytes.bin', modeOnly = 'lib/tool.sh', deleted = 'lib/deleted.test.mjs'
+  mkdirSync(join(cwd, 'lib')); mkdirSync(join(cwd, 'cli'))
+  const write = (path, content) => writeFileSync(join(cwd, path), content)
+  const commit = (subject) => { git('add', '.'); git('commit', '-qm', subject); return git('rev-parse', 'HEAD') }
+  write(a, 'header\nold\nspacer\nlast\n'); write(b, 'old\n'); write(binary, '\0old'); write(modeOnly, '#!/bin/sh\n'); write(deleted, 'obsolete\n')
+  const base = commit('base')
+  git('switch', '-qc', 'old-lane')
+  write(a, 'header\nkept\nspacer\nlast\n'); write(b, 'the\nlarge\nlane\npatch\n'); unlinkSync(join(cwd, deleted))
+  const oldHead = commit('reviewed'), oldTree = git('rev-parse', 'HEAD^{tree}')
+  git('switch', '-q', 'main')
+  write(a, 'upstream\nheader\nold\nspacer\nlast\n'); write('upstream.txt', 'base only\n'); unlinkSync(join(cwd, deleted))
+  const onto = commit('new base')
+  git('switch', '-qc', 'new-lane')
+  write(a, 'upstream\nheader\nkept\nspacer\nresolved\n'); write(b, 'the\nlarge\nlane\npatch\nextra\n')
+  write(binary, '\0new'); chmodSync(join(cwd, modeOnly), 0o755)
+  const head = commit('resolved lane'), tree = git('rev-parse', 'HEAD^{tree}')
+  const snapshot = { base, tree: oldTree }
+  const outcome = (base, head) => ({ status: 'green', reason: null, onto: base, head })
+  const gitReply = ({ args }) => {
+    const { status, stdout, stderr } = gitResult(cwd, ...args)
+    return { ...(status === 0 ? green() : redRun()), stdout, stderr }
+  }
+  const compare = ({ args }) => ['cat-file', 'log'].includes(args[0]) || args.includes('--numstat') || args.includes('--patch')
   const splitOptions = { spec: { ...finishSpec(), reviewPartLines: 4 }, unseated: ['planner'],
     reviewPaths: ' M lib/a.mjs\0 M cli/b.mjs\0', paths: 'M  lib/a.mjs\0M  cli/b.mjs\0' }
   const splitStat = '2\t1\tlib/a.mjs\0' + '3\t1\tcli/b.mjs\0'
-  const split = fakes(splitOptions)
+  const split = fakes({ ...splitOptions, rebase: outcome(base, oldHead), checkedTree: { ...green(), stdout: oldTree }, commit: outcome(base, oldHead), suite: answers(redRun(), green()) })
   const run = split.deps.run
   split.deps.run = (input) => input.args.includes('--numstat') ? { ...green(), stdout: splitStat } : run(input)
   assert.equal((await split.go()).status, 'done')
@@ -2905,6 +2967,11 @@ test('a green finish run writes a fused report and a finish-ready row with the m
   assert.deepEqual(split.rows.filter((row) => row.status === 'reviewed').map(({ verdict, findings }) => ({ verdict, findings })), splitReport.reviews)
   assert.equal(splitReport.reviewRounds, 1)
   assert.equal(split.rows.at(-1).reviewRounds, 1)
+  assert.deepEqual(split.rows.find((row) => row.status === 'reviewed').reviewerSnapshot, snapshot)
+  const notFresh = split.rows.filter((row) => row.event === 'review-reused' || row.event === 'envelope' && row.outwardReview)
+  assert.deepEqual(notFresh.map(({ event, reviewerSnapshot }) => [event, reviewerSnapshot]), [['review-reused', undefined], ['envelope', undefined]])
+  assert.deepEqual(f.rows.filter((row) => row.status === 'reviewed').map(({ verdict, reviewerSnapshot }) => [verdict, reviewerSnapshot]),
+    ['changes-needed', 'pass'].map((verdict) => [verdict, { base: 'c'.repeat(40), tree: 'e'.repeat(40) }]))
 
   const byPart = {
     'part-1': [
@@ -2945,19 +3012,164 @@ test('a green finish run writes a fused report and a finish-ready row with the m
   const nextReview = grouped.requests.filter(({ reviewAssignment }) => reviewAssignment && reviewAssignment.roundId !== firstRound)
   assert.deepEqual(nextReview.flatMap(({ feedback }) => feedback.map(({ id }) => id)).sort(), raw.map(({ id }) => id).sort())
 
-  const root = scratchDir(), task = join(root, 'dt-lane', 'lane', 'task'), file = join(root, 'return.md')
   const planner = { role: 'planner', id: 'lane.planner.1', status: 'done', summary: 'planned', details: { subject: ready.subject, plan_path: '/virtual/task/plan.md' } }
   mkdirSync(task, { recursive: true })
-  writeFileSync(join(task, 'lean.json'), JSON.stringify({ ...fakes().spec, cwd: root, taskDir: task, reviewPartLines: 4 }))
+  writeFileSync(join(task, 'lean.json'), JSON.stringify({ ...fakes().spec, cwd, taskDir: task, reviewPartLines: 4 }))
   writeFileSync(join(task, 'planner-1.json'), JSON.stringify(planner))
-  writeFileSync(join(task, 'journal.jsonl'), [{ event: 'envelope', role: 'planner', id: planner.id, parsed: planner, defects: [], error: null },
-    { event: 'verdict', status: 'stopped', ...STOP }, ...split.rows].map((row) => `${JSON.stringify(row)}\n`).join(''))
+  writeFileSync(join(task, 'plan.md'), 'Keep the review scope.\n')
+  const journal = join(task, 'journal.jsonl')
+  const history = [{ event: 'envelope', role: 'planner', id: planner.id, parsed: planner, defects: [], error: null },
+    { event: 'verdict', status: 'stopped', ...STOP }, ...split.rows]
+  writeFileSync(journal, history.map((row) => `${JSON.stringify(row)}\n`).join(''))
   writeFileSync(file, 'Keep the cap')
   const returned = await decideFinish({ lane: 'lane', root, choice: 'return', file,
     deps: { platform: 'linux', log: () => {}, spawnDetached: () => 4242 } })
   const resumed = JSON.parse(readFileSync(returned.specPath, 'utf8'))
   assert.equal(resumed.finish.priorReviewRounds, splitReport.reviewRounds)
   assert.equal(resumed.reviewPartLines, 4)
+  assert.deepEqual(resumed.finish.reviewerSnapshot, snapshot)
+
+  const render = (f, request) => promptFor({ request, spec: { ...f.spec, cwd }, source: 'reviewer.md', charters: [], body: '', section: '' })
+  const requestRows = (f) => f.rows.filter((row) => row.event === 'envelope' && row.role === 'reviewer' && !row.outwardReview)
+  for (const [route, limit] of [['return'], ['precheck', 3], ['prediction', 2], ['return', 4]]) {
+    const initial = outcome(base, oldHead), moved = outcome(onto, head)
+    const next = fakes({ ...splitOptions, spec: { ...resumed, reviewPartLines: limit },
+      rebase: route === 'return' ? moved : answers(initial, moved),
+      checkedTree: route === 'prediction' ? answers({ ...green(), stdout: oldTree }, { ...green(), stdout: oldTree }, { ...green(), stdout: tree }) : { ...green(), stdout: tree },
+      commit: moved, ...(route === 'precheck' ? { checkBase: { ...green(), stdout: onto } } : {}),
+      reviewPaths: 'M  lib/a.mjs\0M  cli/b.mjs\0',
+    })
+    const run = next.deps.run
+    next.deps.run = (input) => compare(input) ? gitReply(input)
+      : route === 'prediction' && input.args.at(-1) === 'refs/remotes/origin/main^{commit}' ? { ...green(), stdout: onto }
+      : route === 'prediction' && input.args[0] === 'merge-tree' ? { ...redRun(), stdout: `${oldTree}\0${a}\0` }
+      : run(input)
+    const result = await next.go()
+    assert.equal(result.status, 'done', `${route}: ${result.reason}`)
+    const turns = next.requests.filter(({ role }) => role === 'reviewer')
+    assert.deepEqual(turns.map(({ reviewAssignment }) => reviewAssignment?.id), limit === 2 ? ['part-1', 'part-2', 'seam'] : [undefined], route)
+    if (limit === 2) assert.deepEqual(turns.slice(0, 2).map(({ reviewAssignment }) => reviewAssignment.paths), [[b, binary], [a, deleted, modeOnly]])
+    for (const request of turns) {
+      const scope = request.reviewContinuity
+      assert.deepEqual([scope.scope, scope.previous, scope.current, scope.baseCommits], ['continuity', snapshot, { base: onto, tree }, [onto]])
+      assert.deepEqual(scope.paths.map(({ path, added, deleted }) => [path, added, deleted]), [[b, 1, 0], [a, 1, 1], [deleted, 0, 1], [binary, 0, 0], [modeOnly, 0, 0]])
+      const prompt = render(next, request)
+      assert.equal(prompt.match(/Hunk ranges are/g)?.length, 1)
+      if (request.reviewAssignment?.paths?.includes(deleted)) {
+        assert.ok(prompt.includes(`current base ${onto}, the earlier checked tree ${oldTree}, or the earlier base ${base}, in that order`))
+      }
+      assert.match(prompt, /A must-fix may be anywhere in the lane diff/)
+      assert.match(prompt, new RegExp(`Whole diff for context: git diff .* ${onto} ${tree} --`))
+      assert.ok(prompt.includes(`git log ${base}..${onto} --`))
+      assert.match(prompt, /where the new base commits meet the lane change/)
+      assert.doesNotMatch(prompt, new RegExp(`Assignment range:.*${oldTree} ${tree}`))
+    }
+    assert.deepEqual(requestRows(next).map((row) => row.reviewContinuity), turns.map(() => ({ scope: 'continuity' })))
+    const move = next.rows.find((row) => route === 'precheck' ? row.event === 'pre-check-base-move' : row.event === 'conflict-prediction' && row.result === 'conflict')
+    if (route !== 'return') {
+      assert.ok(move, route)
+      assert.ok(next.rows.indexOf(move) < next.rows.findLastIndex((row) => row.check === 'proof'))
+    }
+    assert.deepEqual(next.rows.find((row) => row.status === 'reviewed').reviewerSnapshot, { base: onto, tree })
+  }
+
+  const moved = outcome(onto, head)
+  const nextOptions = { ...splitOptions, spec: { ...resumed, reviewPartLines: 2 }, rebase: moved, commit: moved, checkedTree: { ...green(), stdout: tree } }
+  for (const incomplete of ['part-1', 'seam', 'refusal']) {
+    let builds = 0
+    const partial = fakes({ ...nextOptions, edit: (value, request) => {
+      if (value.role === 'builder' && ++builds === 2) return { ...value, status: 'escalate', details: { ...value.details, question: 'Keep this change?' } }
+      if (request.reviewAssignment?.id === (incomplete === 'refusal' ? 'seam' : incomplete)) {
+        if (incomplete === 'refusal') return 'not JSON'
+        Object.assign(value.details, { verdict: 'changes-needed', findings: [finding], coverage: { read: [a], complete: false } })
+      }
+      return value
+    } })
+    const run = partial.deps.run
+    partial.deps.run = (input) => compare(input) ? gitReply(input) : run(input)
+    assert.equal((await partial.go()).status, 'stopped', incomplete)
+    assert.deepEqual(requestRows(partial).map((row) => row.reviewContinuity), Array(3).fill({ scope: 'continuity' }))
+    const verdicts = partial.rows.filter((row) => row.status === 'reviewed')
+    assert.deepEqual(verdicts.map(({ verdict, reviewerSnapshot }) => [verdict, reviewerSnapshot]), incomplete === 'refusal' ? [] : [['changes-needed', undefined]])
+    if (incomplete !== 'seam') continue
+    // Replay a real stopped return after the incomplete seam. Its checked tree is not the baseline.
+    writeFileSync(journal, [...history, ...partial.rows].map((row) => `${JSON.stringify(row)}\n`).join(''))
+    const stoppedReturn = await decideFinish({ lane: 'lane', root, choice: 'return', file,
+      deps: { platform: 'linux', log: () => {}, spawnDetached: () => 4243 } })
+    const spec = JSON.parse(readFileSync(stoppedReturn.specPath, 'utf8'))
+    assert.deepEqual(spec.finish.reviewerSnapshot, snapshot)
+    const retry = fakes({ ...nextOptions, spec })
+    const retryRun = retry.deps.run
+    retry.deps.run = (input) => compare(input) ? gitReply(input) : retryRun(input)
+    assert.equal((await retry.go()).status, 'done')
+    assert.deepEqual(retry.requests.find(({ role }) => role === 'reviewer').reviewContinuity.previous, snapshot)
+  }
+
+  for (const mode of ['malformed snapshot', 'unreadable', 'timeout', 'failed', 'truncated', 'unsized']) {
+    const spec = mode === 'malformed snapshot' ? { ...nextOptions.spec, finish: { ...resumed.finish, reviewerSnapshot: { base, tree: 'bad' } } } : nextOptions.spec
+    const fallback = fakes({ ...nextOptions, spec: { ...spec, reviewPartLines: 4 } }), run = fallback.deps.run
+    fallback.deps.run = (input) => {
+      if (input.args[0] === 'cat-file' && input.args.at(-1) === oldTree) {
+        if (mode === 'unreadable') return { ...redRun(128), stderr: 'fatal: git cat-file: could not get object info\n' }
+        if (mode === 'timeout') return { ...green(), status: 'unmeasured', reason: 'timeout', code: null, timedOut: true, stderr: 'git is stuck' }
+      }
+      if (input.args.includes('--raw')) return mode === 'failed' ? redRun() : { ...green(), stdout: '1\t1\tlib/a.mjs' }
+      if (mode === 'unsized' && input.args.includes('--numstat')) return redRun()
+      return compare(input) ? gitReply(input) : run(input)
+    }
+    assert.equal((await fallback.go()).status, 'done', mode)
+    const reviews = fallback.requests.filter(({ role }) => role === 'reviewer')
+    const reason = mode === 'malformed snapshot' ? 'no-snapshot' : mode === 'unreadable' ? 'object-unreadable' : 'comparison-unmeasured'
+    assert.deepEqual(reviews.map(({ reviewAssignment }) => reviewAssignment?.id), mode === 'unsized' ? [undefined] : ['part-1', 'part-2', 'seam'])
+    assert.deepEqual(requestRows(fallback).map((row) => row.reviewContinuity), reviews.map(() => ({ scope: 'full', reason })))
+    if (mode === 'timeout') {
+      const timeout = fallback.rows.find(({ check }) => check === 'review-continuity-git')
+      assert.deepEqual(timeout?.args, ['cat-file', '-t', oldTree])
+      assert.equal(timeout.result.reason, 'timeout')
+      assert.equal(timeout.result.stderr, 'git is stuck')
+    }
+    for (const request of reviews) {
+      const prompt = render(fallback, request)
+      assert.match(prompt, /## Full review/)
+      assert.match(prompt, /A must-fix may be anywhere in the lane diff/)
+      assert.match(prompt, new RegExp(`Whole diff for context: git diff .* ${onto} ${tree} --`))
+    }
+  }
+  assert.deepEqual(requestRows(split).map((row) => row.reviewContinuity), Array(3).fill({ scope: 'full', reason: 'no-snapshot' }))
+
+  for (const followUp of [false, true]) {
+    const conflict = { status: 'red', reason: 'rebase-conflict', onto, conflicts: [a] }
+    let state = 'before'
+    const rebased = fakes({ spec: { tier: 'judge' }, bounds: { reviewer: 1 }, deps: { repoState: () => state },
+      rebase: answers(outcome(base, base), conflict, moved, moved),
+      commit: answers(outcome(base, oldHead), moved),
+      checkedTree: () => ({ ...green(), stdout: followUp && state === 'resolved' ? tree : oldTree }),
+      edit: (value, request) => {
+        if (followUp && request.feedback[0]?.id === 'rebase-conflict') { state = 'resolved'; return { ...value, status: 'insufficient' } }
+        return value
+      },
+    })
+    const run = rebased.deps.run
+    rebased.deps.run = (input) => compare(input) ? gitReply(input) : run(input)
+    assert.equal((await rebased.go()).status, 'done')
+    const reviews = rebased.requests.filter(({ role }) => role === 'reviewer')
+    assert.equal(reviews.length, 2)
+    assert.deepEqual(reviews[1].reviewContinuity.previous, snapshot)
+    assert.deepEqual(reviews[1].reviewContinuity.current, { base: onto, tree: followUp ? tree : oldTree })
+    assert.equal(reviews[1].recheckReview, undefined)
+    assert.equal(rebased.rows.filter((r) => r.event === 'review-reused' && r.role === 'reviewer').length, 0)
+    assert.equal(rebased.rows.filter((r) => r.event === 'review-reused' && r.role === 'tech-lead').length, followUp ? 0 : 1)
+    assert.ok(rebased.calls.lastIndexOf('proof') < rebased.calls.lastIndexOf('seat:reviewer'))
+    assert.equal(rebased.rows.filter((row) => row.conflictFollowUp).length, followUp ? 1 : 0)
+    if (followUp) assert.deepEqual(reviews[1].reviewContinuity.paths.find(({ path }) => path === a).after.at(-1), [4, 1, 4, 1])
+    else {
+      const row = rebased.rows.find(({ event }) => event === 'recheck-scope')
+      assert.equal(row.review, 'fresh')
+      assert.equal(row.techLeadReview, 'scoped')
+    }
+  }
+  await committedReadyReturn(true, { republish: 'continuity' })
+  await committedReadyReturn(false, { republish: 'clean-recheck' })
 
   const g = fakes({ spec: finishSpec({ guidance: 'Fix it first', priorReviewRounds: 2 }), unseated: ['planner'], review: 2, bounds: { builder: 3 } })
   assert.deepEqual(await g.go(), stopped('round-bound'))
@@ -2974,6 +3186,7 @@ test('a green finish run writes a fused report and a finish-ready row with the m
       checkedTree: answers({ ...green(), stdout: firstTree }, { ...green(), stdout: repairedTree }) })
     const numstat = [], run = repair.deps.run
     repair.deps.run = (input) => {
+      if (input.args[0] === 'cat-file') return { ...green(), stdout: input.args.at(-1) === wholeBase ? 'commit\n' : 'tree\n' }
       if (!input.args.includes('--numstat')) return run(input)
       numstat.push(input.args.slice(-3, -1))
       return { ...green(), stdout: numstat.length === 1 ? smallStat : stat }
@@ -2984,7 +3197,10 @@ test('a green finish run writes a fused report and a finish-ready row with the m
     assert.deepEqual(rereviews.map((request) => request.reviewAssignment), expected.length ? expected.map((assignment) => ({
       ...assignment, base: firstTree, tree: repairedTree, wholeBase, roundId: rereviews[0]?.id,
     })) : [undefined])
-    for (const request of rereviews) assert.equal(Object.hasOwn(request, 'deltaReview'), false)
+    for (const request of rereviews) {
+      assert.equal(Object.hasOwn(request, 'deltaReview'), false)
+      assert.match(render(repair, request), new RegExp(`Lane change: git diff .* ${firstTree} ${repairedTree} --`))
+    }
   }
 })
 
@@ -3827,7 +4043,9 @@ test('a failed conflict turn is undone and a second publishing conflict gets a t
       assert.deepEqual(f.discardArgs, [['reset', '--soft', O], ['reset', '--soft', onto]])
       const recheck = f.calls.slice(f.calls.lastIndexOf('uncommit') + 1, f.calls.indexOf('publish'))
       for (const call of ['proof', 'seat:reviewer', 'suite']) assert.ok(recheck.includes(call), call)
-      assert.equal(f.rows.find((r) => r.event === 'recheck-scope')?.review, 'scoped')
+      const row = f.rows.find((r) => r.event === 'recheck-scope')
+      assert.equal(row?.review, 'fresh')
+      assert.equal(row.techLeadReview, undefined)
       continue
     }
     assert.deepEqual(result, stopped(['reset', 'clean'].includes(mode) ? 'exit-nonzero' : 'rebase-conflict'), mode)

@@ -4,7 +4,7 @@
 // builder triage -> refresh base -> proof -> review -> suite -> [outward review] -> commit -> rebase.
 // On a judge lane the post-build pass runs the reviewer and tech-lead side by side when both need fresh turns,
 // before the suite if one runs; a saved tech-lead pass is reused only when the tree and base still match.
-// Only the first check round refreshes the base before proof; a move requires a full, counted review.
+// Only the first check round refreshes the base before proof; a move requires a fresh, counted review.
 // After fast checks and any proof, predict conflicts before review. A conflict repeats checks without spending a publishing recheck.
 // A needed review after finish suite repair is uncounted.
 // Initial, pre-check, prediction and publishing rebases share up to three builder conflict turns per pass.
@@ -47,6 +47,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { FINISH_REVIEW_ROUNDS, checkRepublish, composeLanePrBody, openPullRequest, proofRetryTimeoutMs, runSuite, validTimeout, withoutIssueTokens } from './checks.mjs'
 import { HEX_OID, LANE, RUN_OPTIONS, buildHow, describeError, finishFindingRole, isObject, lastReviewedPoints, MAX_OPEN_FINDINGS_TURNS, mergeReviewFindings, openPointLine, orderedFindings, outwardPoints, parseJournalRows, sleepSync, techLeadSeedFindings, trackOpenFindings, validOid, validOpenFindings, within } from './lane-core.mjs'
 import { chainGuidance, journalState, overlapDecision, stopDetails } from './lean-source.mjs'
+import { validReviewerSnapshot } from './review-continuity.mjs'
 import { AGENT_ROLES, FINDING_ID, MAX_OUTWARD_CHECKS, TIERS, markdownSection, mergeQuality, validateEnvelope, validOutwardReport, validQualityItem } from './protocols.mjs'
 import { LAUNCH_PENDING, deadRun, parsePidRecord, pidRecord, probeAlive, provenQuiet, writeRunPid } from './run-pid.mjs'
 import { claimPidFile, claimStopFile, recordDeadRun } from './run-died.mjs'
@@ -420,11 +421,14 @@ function finishCarries(prefix, blocking, drops) {
 }
 
 // The finish spec for a stop: the stop, the findings still open at that point of the journal, and the turn offset.
-function finishFor(d, taskDir, rows, stopped, before, plan, judge, reviewStart, laneOverlapStop, drops) {
+function finishFor(d, taskDir, rows, stopped, before, plan, judge, reviewStart, laneOverlapStop, drops, { carryReviewer = true } = {}) {
   const { subject, plan_path: planPath } = plan
   const { turnOffset, checksSpent } = issuedTurns(d, taskDir, rows)
   const prefix = rows.slice(0, before)
   const rulings = prefix.findLast((row) => row.event === 'lead-rulings')?.rulings
+  const snapshot = carryReviewer && prefix.findLast((row) => row.event === 'verdict' && row.status === 'reviewed'
+    && (row.role === undefined || row.role === 'reviewer') && ['pass', 'changes-needed'].includes(row.verdict)
+    && Object.hasOwn(row, 'reviewerSnapshot'))?.reviewerSnapshot
   const publishedRebase = stopped.reason === 'published-rebase'
   const blocking = finishFindings(rows, before, judge, reviewStart, publishedRebase ? undefined : drops)
   const { reviewerShouldFixes, techLeadPass, techLeadShouldFixes } = publishedRebase
@@ -436,6 +440,7 @@ function finishFor(d, taskDir, rows, stopped, before, plan, judge, reviewStart, 
     planPath, subject, filesInScope: plan.files_in_scope ?? null, testsRequired: planPath !== null && (!Array.isArray(plan.tests) || plan.tests.length > 0), ...(plan.planSummary ? { planSummary: plan.planSummary } : {}),
     stop: { reason: stopped.reason, observation: stopped.observation ?? null },
     ...blocking,
+    ...(validReviewerSnapshot(snapshot) ? { reviewerSnapshot: { base: snapshot.base, tree: snapshot.tree } } : {}),
     ...(publishedRebase ? {} : finishOpenHistory(prefix, 'finish-unreadable', reviewStart, drops)),
     ...(reviewerShouldFixes.length ? { reviewerShouldFixes } : {}),
     ...(techLeadShouldFixes.length ? { techLeadShouldFixes } : {}),
@@ -686,7 +691,7 @@ export function finishLane({ lane, root, deps = {}, guidance, priorReviewRounds 
   const plan = planning ? planning.planning.plan : null
   const reviewStart = finishReviewStart(rows, stopAt, recoveredStopAt)
   const drops = findingDrops()
-  const finish = finishFor(d, taskDir, rows, stopped, stopAt, planning ? (plan ? { ...plan.details, planSummary: plan.summary } : { subject: null, plan_path: null }) : planFor(d, lane, taskDir, recordedTier, rows), spec.tier === 'judge', reviewStart, spec.laneOverlapStop, drops)
+  const finish = finishFor(d, taskDir, rows, stopped, stopAt, planning ? (plan ? { ...plan.details, planSummary: plan.summary } : { subject: null, plan_path: null }) : planFor(d, lane, taskDir, recordedTier, rows), spec.tier === 'judge', reviewStart, spec.laneOverlapStop, drops, { carryReviewer: !planning })
   if (planning) Object.assign(finish, planning)
   if (guidance !== undefined) Object.assign(finish, { guidance, priorReviewRounds })
   if (!planning && (died || recoveredStopAt !== undefined)) finish.recoveredStopAt = Math.min(recoveredStopAt ?? stopAt, stopAt)
@@ -1448,7 +1453,7 @@ async function republishLane(lane, deps) {
     }
   }
   const finish = {
-    ...finishFor(d, taskDir, rows, { reason: 'published-rebase' }, rows.length, plan, false, rows.length, spec.laneOverlapStop),
+    ...finishFor(d, taskDir, rows, { reason: 'published-rebase' }, rows.length, plan, false, rows.length, spec.laneOverlapStop, undefined, { carryReviewer: !handFinished }),
     findings: [],
   }
   const checked = await checkRepublish({ cwd: spec.cwd, branch: spec.branch, base: spec.base, pr: publication.pr, ...evidence }, { run: d.run })

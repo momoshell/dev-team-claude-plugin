@@ -168,9 +168,9 @@ paths, rebases through the existing ignored/generated-file policy, then soft-res
 build remains uncommitted and proof measures old source at that base. If Git drops the change as upstream,
 the lane stops `nothing-to-commit`. Fetch failures retain the ref-lock retry policy and stop on terminal failure.
 
-After a pre-check move, the next review is full and counted against normal review rounds, including a reserve
-review or finish suite-repair review. Earlier findings remain; delta, reserve and publishing-recheck scopes do
-not. The journal records old/new base and full-review intent. This grants no rounds and spends none of
+After a pre-check move, the next review is fresh and counted against normal review rounds, including a reserve
+review or finish suite-repair review. Earlier findings remain; delta, reserve and publishing-recheck limits do
+not. The journal records old/new base and review intent. This grants no rounds and spends none of
 `MAX_RECHECKS`. Initial finish, pre-check and publishing conflicts share the run's one builder conflict turn;
 a spent or unresolved turn stops `rebase-conflict`. Failed moves restore uncommitted work only when cleanup
 is proven. The post-suite publishing rebase and its three-recheck bound stay unchanged, covering base movement
@@ -187,7 +187,7 @@ not themselves check rounds. The rule covers build, judge, mechanical and finish
 a new finish pass starts a new invocation with its own first-round refresh.
 
 The first-round move still leaves the build uncommitted; its next review stays
-full and counted. Later checks start from the held base, not necessarily the
+counted. Later checks start from the held base, not necessarily the
 latest remote tip. Conflict turns share the bound in the #2498 amendment.
 Publishing still commits and rebases after checks pass; a moved head gets the
 existing suite and uncounted recheck review within `MAX_RECHECKS`. Mechanical
@@ -378,9 +378,9 @@ Code holds the rule:
   sentence. Post-suite moved-head finish recheck reviews are uncounted and run
   even at a spent cap; `counted: false` rows are excluded by `reviewCount` in
   `crew/finish.mjs`. This differs from a pre-check base move, which requires a
-  full, counted review and can stop `round-bound` at a spent cap (§6's
+  fresh, counted review and can stop `round-bound` at a spent cap (§6's
   2026-11-16 amendment, #2403).
-- Amended 2026-11-13, operator decision (#2359): build and judge recheck reviews cover unresolved earlier findings, lane code altered by the rebase or conflict turn, and where the base's new commits meet the lane's change. For reviewed commit R, new base O and rebased head H, compare `git diff R^ R` with `git diff O H` to see lane changes; `git diff R^ O` shows base changes. The loop checks that all three comparisons work; if the scope cannot be measured, the review is full and the journal records that fallback.
+- Amended 2026-11-13, operator decision (#2359): clean build and judge publishing recheck reviews cover unresolved earlier findings, lane code altered by the rebase, and where the base's new commits meet the lane's change. After a builder-resolved publishing conflict, the judge tech-lead keeps this recheck scope, including lane code altered by the conflict turn; the reviewer uses continuity or takes the full fallback. For reviewed commit R, new base O and rebased head H, compare `git diff R^ R` with `git diff O H` to see lane changes; `git diff R^ O` shows base changes. The loop checks that all three comparisons work; if the scope cannot be measured, the review is full and the journal records that fallback.
 - Amended 2026-11-04, operator decision D4: a publishing rebase may trigger at most three moved-head rechecks;
   a fourth move stops as `recheck-bound` before uncommitting or publishing.
 - The lead's last consult is marked last. A spent lead bound stops for the operator as `lead-escalated`, with a
@@ -546,6 +546,19 @@ On that head, an escalation stops `seat-escalated` with the builder's question;
 an `insufficient` return with a plan gap may go to the lead. Otherwise use the
 moved-head recheck. Undo an unfinished or dirty rebase before stopping, unless
 cleanup cannot be proven.
+
+**Amendment (2026-12-20, #2889):** After a pre-check move, conflict-prediction
+move or builder-resolved conflict, start the next reviewer turn with changes
+since its last accepted, complete review. Compare the lane's patches against
+their own bases and show new base commits separately. Check where they meet.
+Size and split on the lane change, keep the whole diff for context, and allow
+must-fixes anywhere in it. Fall back to a full review if the snapshot is
+missing, unreadable or the comparison cannot be measured. The reviewer envelope
+row records scope and any fallback reason. A resolved publishing conflict on
+a moved base cannot reuse the reviewer's earlier pass, even on the same checked
+tree. Round counts, tech-lead behavior and clean publishing rechecks stay as
+before. [ADR-051](adr-051-finish-shape.md) applies the same reviewer scope to
+post-build returns.
 
 ## Amendment 2026-11-21: proof-only recheck after a disjoint publishing rebase (#2532)
 

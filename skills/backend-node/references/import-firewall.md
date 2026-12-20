@@ -7,10 +7,11 @@ dependency graph.
 builtins and the first-party paths listed in `zero-dep.md`.
 
 The same test pins `crew/adapters/adapter-pi.mjs` to builtins,
-`crew/acp/resolve-binary.mjs` and `crew/acp/refusal.mjs`. It pins the resolver,
-`crew/pi/pi-child.mjs` and `crew/pi/text-bounds.mjs` to builtins only and checks
-that the refusal module has no imports. It does not separately pin the imports
-of `crew/pi/context-layout.mjs`.
+`crew/acp/resolve-binary.mjs` and `crew/acp/refusal.mjs`. It pins
+`crew/pi/compaction-record.mjs` to builtins, `crew/pi/context-layout.mjs` and
+`crew/pi/pi-child.mjs`. It pins the resolver, the recorder's two leaves and
+`crew/pi/text-bounds.mjs` to builtins only and checks that the refusal module
+has no imports.
 
 Admission and the leaf check are separate. For a new leaf, add the allowlist
 entry and assert that the leaf imports only builtins.

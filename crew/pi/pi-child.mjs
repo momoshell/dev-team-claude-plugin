@@ -5,6 +5,31 @@ import { StringDecoder } from 'node:string_decoder'
 // stdout separately from the final folded reply or findings.
 export const STREAM_CAP_BYTES = 4 * 1024 * 1024
 
+export function observeCompactions(stdout, record) {
+  const decoder = new StringDecoder('utf8')
+  let residual = '', bytes = 0
+  // Pi uses LF framing. Ignore oversized lines until their next LF without
+  // affecting the reply parser or diagnostic pipe.
+  stdout.on('data', (chunk) => {
+    try {
+      const lines = decoder.write(typeof chunk === 'string' ? Buffer.from(chunk) : chunk).split('\n')
+      const tail = lines.pop()
+      for (const line of lines) {
+        if (bytes + Buffer.byteLength(line) <= STREAM_CAP_BYTES) {
+          const raw = residual + line
+          if (raw.includes('"compaction_')) {
+            try { record(JSON.parse(raw)) } catch { /* telemetry only */ }
+          }
+        }
+        bytes = 0
+        residual = ''
+      }
+      bytes += Buffer.byteLength(tail)
+      residual = bytes <= STREAM_CAP_BYTES ? residual + tail : ''
+    } catch { /* telemetry only */ }
+  })
+}
+
 // message_end carries the spend; turn_end and agent_end replay it and
 // message_update is cumulative. A nested tool result carries the tool's spend,
 // not the child's. Role-less frames are not emitted by Pi and count for neither.
@@ -70,7 +95,7 @@ export function createStreamReducer() {
 
 // The caller supplies its failure, deadline and output policies.
 export function runPiChild({
-  binary, args, cwd, env, stdin, timeoutMs, graceMs, signal, policy,
+  binary, args, cwd, env, stdin, timeoutMs, graceMs, signal, policy, recordCompaction,
   spawn = nodeSpawn, setTimer = setTimeout, clearTimer = clearTimeout,
 }) {
   const { replyCapBytes, stderrTailBytes, stderrPrefixChars, shell } = policy
@@ -153,6 +178,8 @@ export function runPiChild({
         else fail(fault)
       }
     }
+    // Observe stdout even after the reply parser stops consuming it.
+    if (recordCompaction && child.stdout) observeCompactions(child.stdout, recordCompaction)
     child.stdout?.on('data', (chunk) => {
       if (settled || failure || flags.oversize) return
       const bytes = asBuffer(chunk)

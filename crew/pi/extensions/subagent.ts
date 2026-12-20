@@ -55,6 +55,7 @@ import { dirname, join } from 'node:path'
 // The granting seat is a pi seat, so adapter-pi is its adapter.
 import { modelString } from '../../adapters/adapter-pi.mjs'
 import { resolveNodeBinary } from '../../acp/resolve-binary.mjs'
+import { createCompactionRecorder } from '../compaction-record.mjs'
 import { journalPathOf, spawnCountPathOf } from '../context-layout.mjs'
 import { runPiChild, STREAM_CAP_BYTES } from '../pi-child.mjs'
 import { byteLength, utf8Prefix } from '../text-bounds.mjs'
@@ -609,6 +610,7 @@ export function createAgentTool(deps: any = {}) {
         const child = await runPiChild({
           binary: binary.command, args, cwd, env: childEnv, signal,
           policy: SCOUT_POLICY, timeoutMs: CHILD_TIMEOUT_MS, graceMs: killGraceMs,
+          recordCompaction: createCompactionRecorder(env, { agent: agentName, spawn_id: spawnId }),
           spawn: deps.spawn || undefined, setTimer, clearTimer,
         })
 

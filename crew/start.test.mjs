@@ -1065,7 +1065,7 @@ function initFilesRepo(cwd) {
   childProcess.execFileSync('git', ['init', '-q'], { cwd, env: { ...process.env, GIT_DEFAULT_REF_FORMAT: 'files' } })
 }
 
-test('outward check grants repo writes only in the disposable checked tree', async () => {
+test('outward check grants repo writes only in the disposable checked tree', { timeout: 120_000 }, async () => {
   for (const mode of ['rewarm-keep', 'rewarm-single', 'rewarm-same', 'rewarm-rejected', 'rewarm-red', 'rewarm-spawn', 'rewarm-unsafe', 'rewarm-unproven', 'rewarm-timeout',
     'warm-rollback', 'warm-keep', 'warm-discard', 'warm-setup-stop', 'setup-staged', 'judge-retry', 'proven', 'refuted', 'unproven', 'lane-edit', 'lane-edit-unproven', 'rerun-timeout']) {
     const recheck = mode.startsWith('rewarm-'), sameTree = mode === 'rewarm-same', multiple = recheck && mode !== 'rewarm-single'

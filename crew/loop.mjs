@@ -1139,7 +1139,7 @@ export async function runLoop(spec, deps = {}) {
   // One role's turn: issue, await, read back, validate (an envelope attempt gets one repair turn that
   // costs no round). Returns { envelope } for a done envelope or { halt }.
   // Non-done returns route under ADR-055 §12; an exhausted bound goes to the lead, unless singleTurn or the lead's own bound stops it.
-  const seatTurn = async (role, feedback = [], { singleTurn = false, ciRepair = false, free = false, hold = false, reserveReview = null, deltaReview = null, recheckReview = null, reviewParts = null, reviewAssignment = null, counted = true, proofBase, conflictFollowUp = false, outwardReview = false, openFindingsFix = false } = {}) => {
+  const seatTurn = async (role, feedback = [], { singleTurn = false, ciRepair = false, free = false, hold = false, reserveReview = null, deltaReview = null, techLeadChangeReview = null, recheckReview = null, reviewParts = null, reviewAssignment = null, counted = true, proofBase, conflictFollowUp = false, outwardReview = false, openFindingsFix = false } = {}) => {
     if (role === 'reviewer' && !reviewAssignment && !outwardReview) enterPhase('review')
     if (planningEntry && ['planner', 'lead'].includes(role)) feedback = [...feedback, guidanceItem, planningHistory]
     const checkHead = role === 'builder' && context.getStore() === 'build'
@@ -1172,6 +1172,7 @@ export async function runLoop(spec, deps = {}) {
         const request = {
           partialReturnEligible: role === 'builder' && !hold && !singleTurn && (isFinish || tier !== 'mechanical'),
           ...(outwardReview ? { outwardReview } : {}),
+          ...(techLeadChangeReview ? { techLeadChangeReview } : {}),
           ...(isFinish && role === 'tech-lead' && !importedBlockersShown && importedTechFindings.size ? { importedBlockers: [...importedTechFindings] } : {}),
           role, tier, seat: seats[role], id, returnPath, brief: spec.brief, planPath, feedback: role === 'builder' ? [...groupSplitFeedback(feedback.filter((item) => item.severity !== 'consider'), (item) => (item.role === 'reviewer' || priorFindings.includes(item) && !importedTechFindings.has(item)) && splitAssignments.get(item.id)), ...rulings] : feedback, ...(role === 'builder' ? { testsRequired } : {}), ...(['builder', 'reviewer', 'tech-lead'].includes(role) ? { filesInScope: filesInScope === null ? null : [...filesInScope] } : {}), ...(['reviewer', 'tech-lead'].includes(role) ? { changedPaths, builderReport, ...(republish ? { reviewBase: currentBase } : {}) } : {}), ...(reserveReview ? { reserveReview } : {}), ...(deltaReview ? { deltaReview } : {}), ...(recheckReview ? { recheckReview } : {}), ...(reviewAssignment ? { reviewAssignment } : {}),
         }
@@ -1965,8 +1966,11 @@ export async function runLoop(spec, deps = {}) {
         if (!parts) return { halt: await stop('paths-unmeasured', journaled(stat)) }
         if (parts.length) options = { ...options, reviewParts: { parts, base, tree: checkedTree, wholeBase } }
       }
+      if (role === 'tech-lead' && !options.publishingRecheck && previous?.result && previous.base === currentBase && previous.conflictTurns === conflictTurns) {
+        options = { ...options, techLeadChangeReview: { baseTree: previous.tree } }
+      }
       const result = await seatTurn(role, findings, options)
-      if (result.envelope) latestReviews.set(role, { tree: checkedTree, result })
+      if (result.envelope) latestReviews.set(role, { tree: checkedTree, result, base: currentBase, conflictTurns })
       return result
     }
     const stageChecked = async () => {
@@ -2095,7 +2099,8 @@ export async function runLoop(spec, deps = {}) {
             continue buildRound
           }
         }
-        const rebaseOnly = recheck && !isFinish
+        const publishingRecheck = recheck
+        const rebaseOnly = publishingRecheck && !isFinish
         const recheckReview = rebaseOnly ? recheckScope : null
         recheckScope = null
         recheck = false
@@ -2211,7 +2216,7 @@ export async function runLoop(spec, deps = {}) {
             try {
               const results = await Promise.allSettled([
                 runReview().finally(() => ready?.reviewer.resolve()),
-                ...(ready ? [stage('second-review', () => reviewTurn('tech-lead', reviewFeedback('tech-lead', secondFindings, reproContext), { free: freeReview, counted: !openFixReview, recheckReview, singleTurn: Boolean(republish) })).finally(() => ready['tech-lead'].resolve())] : []),
+                ...(ready ? [stage('second-review', () => reviewTurn('tech-lead', reviewFeedback('tech-lead', secondFindings, reproContext), { free: freeReview, counted: !openFixReview, recheckReview, publishingRecheck, singleTurn: Boolean(republish) })).finally(() => ready['tech-lead'].resolve())] : []),
               ])
               return { reviews: results.map(({ value }) => value), halt: round.halt, failed: results.find(({ status }) => status === 'rejected') }
             } finally { reviewRound = null }
@@ -2300,7 +2305,7 @@ export async function runLoop(spec, deps = {}) {
         const results = await Promise.allSettled(roles.map((role) => {
           const second = role === 'tech-lead'
           return stage(second ? 'second-review' : 'review', () => reviewTurn(role, reviewFeedback(role, second ? secondFindings : priorFindings, reproContext), {
-            singleTurn: true, free: freeReview, counted: !second && !openFixReview,
+            singleTurn: true, free: freeReview, counted: !second && !openFixReview, publishingRecheck,
             ...(!second && openFixReview && reviewedTree ? { deltaReview: { baseTree: reviewedTree } } : {}),
           }))
         })).finally(() => { reviewRound = null })
@@ -2558,6 +2563,9 @@ export async function runLoop(spec, deps = {}) {
             if (baseProofUnmeasured(failed?.result.reason) || ['proof-timeout', 'cleanup-unproven'].includes(failed?.result.reason)) return stop(failed.result.reason, journaled(failed.result))
             if (!failed) {
               recheckSkip = { ...scope, oldBase: currentBase, reason: 'clean-disjoint' }
+              // The base moved even if currentBase stays put; keep the pass, not the prompt baseline.
+              const techLeadReview = latestReviews.get('tech-lead')
+              if (techLeadReview) techLeadReview.base = null
               if (ciGate) reviewedTree = null
               if (republish) { currentBase = rebased.onto; reviewMeasured = false }
               await emit('recheck-scope', { scope: 'measured', review: 'skipped', ...recheckSkip })

@@ -160,7 +160,7 @@ The review after the run's one suite-repair turn and a moved-head recheck review
 **Clarification (2026-11-16, #2419):** The suite-repair claim above applies only
 when the pre-check fetch finds the base unchanged. A needed review after repair
 is then uncounted and runs even at a spent cap; a passed identical tree can reuse
-review instead. A pre-check base move requires a full, counted review and can
+review instead. A pre-check base move requires a fresh, counted review and can
 stop `round-bound` before review at a spent cap (ADR-055 §6, #2403). The post-suite
 moved-head recheck review remains uncounted, including at a spent cap. Uncounted
 reviews are marked `counted: false` and excluded from `reviewCount` and
@@ -171,13 +171,26 @@ reviews are marked `counted: false` and excluded from `reviewCount` and
 refresh to the first check round of each run or finish pass. Later suite repairs
 do not fetch or move the base before checks, so a needed finish suite-repair review
 is uncounted and runs even at a spent cap; a passed identical tree can reuse review
-instead. A first-round base move still requires a full, counted review. The
+instead. A first-round base move still requires a fresh, counted review. The
 post-suite moved-head recheck review remains uncounted.
 
 **Clarification (2026-12-04, #2671):** [ADR-055 §6](adr-055-planner-defines-the-work.md#6-the-loops)
 also allows conflict prediction after fast checks and any required proof. If a
 predicted conflict moves the base, a needed finish suite-repair review still
 runs uncounted after the renewed checks.
+
+**Amendment (2026-12-20, #2889):** A post-build return starts reviewer work from
+its last accepted, complete ordinary verdict. The snapshot records the checked
+tree and its lane base; on a split, all parts and the seam must be complete.
+After a pre-check move, prediction move or resolved conflict, compare lane
+changes separately from new base commits and check where they meet. Use the
+lane change to size and assign parts; the whole diff remains context and a
+must-fix may be anywhere in it. An absent snapshot, unreadable object or
+unmeasured comparison takes a full review. The journal records the scope and
+any fallback reason. A builder-resolved publishing conflict on a moved base
+requires a fresh reviewer turn, even on the same tree. This changes neither
+round counts nor clean publishing rechecks, and it does not apply to the
+tech-lead or import history into a planning resume.
 
 ## Amendment 3 (2026-11-15)
 
@@ -219,7 +232,8 @@ the admitted PR head and confirms the new remote head.
 
 For a crew publication, admission uses the journal's published head and base
 evidence. A builder-resolved conflict gets fresh proof for named tests and a
-full review; a clean rebase uses the publishing recheck scope. The pass
+review that starts from the last reviewed tree if measurable. A clean rebase
+uses the publishing recheck scope. The pass
 refreshes the PR body. For an operator publication recorded with `crew record-pr`,
 admission pins the live PR head only if it matches the local branch tip. This
 path skips proof and review and leaves the body unchanged. The pass runs fast

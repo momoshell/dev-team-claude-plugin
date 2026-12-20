@@ -4,7 +4,7 @@
 // After outward review and checks, up to three open-findings turns repeat the build checks.
 // All tiers run configured fast checks after the builder and first-round base refresh, before proof.
 // Only the first check round refreshes the base before proof.
-// A pre-check move snapshots, rebases and uncommits the build for a full, counted review.
+// A pre-check move snapshots, rebases and uncommits the build for a fresh, counted review.
 // After fast checks and any proof, predict conflicts before pending reviews without moving the checkout.
 // Post-push CI repairs skip prediction.
 // A predicted conflict uses the same snapshot policy and repeats checks without spending a review or recheck.
@@ -43,6 +43,7 @@ import { readLaneOverlap } from './lane-overlap.mjs'
 import { ONBOARD_REASONS, OnboardRefusal, requireLaneProject, validEnvironmentSignatures, validProtectedPaths, validSuiteGate } from './onboard.mjs'
 import { prepareBaseProof, PROOF_TIMEOUT_DEFAULT_MS, proveTests, splitCommand, withBaseWorktree } from './proof.mjs'
 import { foldOutwardChecks, outwardCheckTree } from './outward-check.mjs'
+import { measureReviewContinuity, reviewNumstat, validReviewerSnapshot } from './review-continuity.mjs'
 import { TIERS, AGENT_ROLES, FINDING_ID, FINDING_SEVERITIES, MAX_OUTWARD_CHECKS, markdownSection, mergeQuality, runOverrideDefects, validateEnvelope, validOutwardReport, validQualityItem } from './protocols.mjs'
 
 export const DEFAULT_ROUNDS = 2
@@ -56,21 +57,13 @@ const BASE_FAST_CHECK = 'base-fast-check'
 const PROOF_UNMEASURED = '- proof: unmeasured'
 const LOCK_FILES = Object.freeze(['Cargo.lock', 'package-lock.json', 'npm-shrinkwrap.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lock', 'bun.lockb', 'go.sum', 'poetry.lock', 'uv.lock', 'Gemfile.lock', 'composer.lock'])
 
-function partitionReview(out, limit) {
-  if (typeof out !== 'string' || (out !== '' && !out.endsWith('\0'))) return null
-  const dirs = new Map(), seen = new Set()
+function partitionReview(stats, limit) {
+  const dirs = new Map()
   let total = 0
-  for (const entry of out.split('\0').slice(0, -1)) {
-    const match = /^(\d+|-)\t(\d+|-)\t([\s\S]+)$/.exec(entry)
-    if (!match) return null
-    const [, added, deleted, path] = match
-    if ((added === '-') !== (deleted === '-') || seen.has(path) || path.includes('\uFFFD')) return null
-    seen.add(path)
+  for (const { path, added, deleted } of stats) {
     const dir = dirname(path)
     const test = /(?:^|\/)(?:test|tests|__tests__)\//.test(path) || /(?:\.(?:test|spec)\.|^test_.*\.py$|_test\.)/.test(path.split('/').at(-1))
-    const lines = added === '-' ? 0 : Number(added) + Number(deleted)
-    if (!Number.isSafeInteger(lines)) return null
-    const weight = test ? 0 : lines
+    const weight = test ? 0 : added + deleted
     total += weight
     if (!Number.isSafeInteger(total)) return null
     if (!dirs.has(dir)) dirs.set(dir, new Map())
@@ -765,7 +758,8 @@ export async function runLoop(spec, deps = {}) {
   const splitAssignments = new Map([...priorFindings.filter((f) => !importedTechFindings.has(f)), ...reviewerShouldFixes].map(({ id }) => [id, splitFindingAssignment(id)]))
   let reservePending = false, reserveSpent = false, reserveBase = null
   let secondFindings = []
-  let reviewedTree = null, recheckScope = null
+  let reviewedTree = null, recheckScope = null, reviewAfterMove = false
+  let reviewerSnapshot = fixedPlan && !handFinished && validReviewerSnapshot(fin.reviewerSnapshot) ? fin.reviewerSnapshot : undefined
   const outwardSeed = !republish && finishEntry ? fin.outwardSeed : undefined
   let outward = bodySeed?.outward ?? outwardSeed?.report, outwardId = outwardSeed?.id
   const warmOutward = proofPolicy.project?.outwardWarmup !== undefined
@@ -1139,7 +1133,7 @@ export async function runLoop(spec, deps = {}) {
   // One role's turn: issue, await, read back, validate (an envelope attempt gets one repair turn that
   // costs no round). Returns { envelope } for a done envelope or { halt }.
   // Non-done returns route under ADR-055 §12; an exhausted bound goes to the lead, unless singleTurn or the lead's own bound stops it.
-  const seatTurn = async (role, feedback = [], { singleTurn = false, ciRepair = false, free = false, hold = false, reserveReview = null, deltaReview = null, techLeadChangeReview = null, recheckReview = null, reviewParts = null, reviewAssignment = null, counted = true, proofBase, conflictFollowUp = false, outwardReview = false, openFindingsFix = false } = {}) => {
+  const seatTurn = async (role, feedback = [], { singleTurn = false, ciRepair = false, free = false, hold = false, reserveReview = null, deltaReview = null, techLeadChangeReview = null, recheckReview = null, reviewContinuity = null, reviewParts = null, reviewAssignment = null, counted = true, proofBase, conflictFollowUp = false, outwardReview = false, openFindingsFix = false } = {}) => {
     if (role === 'reviewer' && !reviewAssignment && !outwardReview) enterPhase('review')
     if (planningEntry && ['planner', 'lead'].includes(role)) feedback = [...feedback, guidanceItem, planningHistory]
     const checkHead = role === 'builder' && context.getStore() === 'build'
@@ -1162,7 +1156,7 @@ export async function runLoop(spec, deps = {}) {
         if (role === 'builder') builderMark = null
         if (!free) rounds[role] += 1
         const uncounted = !counted || outwardReview || openFindingsFix || !reviewAssignment && isFinish && role === 'reviewer' && free
-        if (reviewParts) return splitReview(feedback, { reserveReview, deltaReview, recheckReview }, reviewParts, !uncounted)
+        if (reviewParts) return splitReview(feedback, { reserveReview, deltaReview, recheckReview, reviewContinuity }, reviewParts, !uncounted)
         turn += 1
         free = false
         if (role === 'lead') feedback = feedback.map((item) => Object.hasOwn(item, 'last') ? { ...item, last: rounds.lead >= (seats.lead.rounds ?? DEFAULT_ROUNDS) } : item)
@@ -1173,6 +1167,7 @@ export async function runLoop(spec, deps = {}) {
           partialReturnEligible: role === 'builder' && !hold && !singleTurn && (isFinish || tier !== 'mechanical'),
           ...(outwardReview ? { outwardReview } : {}),
           ...(techLeadChangeReview ? { techLeadChangeReview } : {}),
+          ...(reviewContinuity ? { reviewContinuity } : {}),
           ...(isFinish && role === 'tech-lead' && !importedBlockersShown && importedTechFindings.size ? { importedBlockers: [...importedTechFindings] } : {}),
           role, tier, seat: seats[role], id, returnPath, brief: spec.brief, planPath, feedback: role === 'builder' ? [...groupSplitFeedback(feedback.filter((item) => item.severity !== 'consider'), (item) => (item.role === 'reviewer' || priorFindings.includes(item) && !importedTechFindings.has(item)) && splitAssignments.get(item.id)), ...rulings] : feedback, ...(role === 'builder' ? { testsRequired } : {}), ...(['builder', 'reviewer', 'tech-lead'].includes(role) ? { filesInScope: filesInScope === null ? null : [...filesInScope] } : {}), ...(['reviewer', 'tech-lead'].includes(role) ? { changedPaths, builderReport, ...(republish ? { reviewBase: currentBase } : {}) } : {}), ...(reserveReview ? { reserveReview } : {}), ...(deltaReview ? { deltaReview } : {}), ...(recheckReview ? { recheckReview } : {}), ...(reviewAssignment ? { reviewAssignment } : {}),
         }
@@ -1187,6 +1182,7 @@ export async function runLoop(spec, deps = {}) {
           d, fingerprint, emit, planArtifact, prepareProof: () => proofBase && !preparedBase && startBaseProof(proofBase),
         })
         const observe = (a, extra) => emit('envelope', { role, id, returnPath, parsed: a.parsed, dropped: a.checked.dropped ?? [], defects: a.checked.defects, error: a.failure?.error ?? null, turnError: a.turnError, ...(uncounted ? { counted: false } : {}), ...(reviewAssignment ? { reviewAssignment } : {}),
+          ...(reviewContinuity ? { reviewContinuity: { scope: reviewContinuity.scope, ...(reviewContinuity.reason ? { reason: reviewContinuity.reason } : {}) } } : {}),
           ...extra,
           ...(conflictFollowUp && !a.failure && a.checked.defects.length === 0 && a.checked.envelope?.id === id && a.checked.envelope.status === 'done' ? { conflictFollowUp: true } : {}),
         })
@@ -1942,8 +1938,9 @@ export async function runLoop(spec, deps = {}) {
       outward = foldOutwardChecks(outward, outwardId, outcome, rerun) ?? outward
       return null
     }
-    const recordReviewed = ({ verdict, findings }, role = 'reviewer', uncounted = false) => emit('verdict', {
+    const recordReviewed = ({ envelope: { role, details: { verdict, findings } }, snapshot }, uncounted) => emit('verdict', {
       status: 'reviewed', ...(role === 'tech-lead' ? { role } : {}), verdict, findings, ...(uncounted ? { counted: false } : {}),
+      ...(snapshot ? { reviewerSnapshot: snapshot } : {}),
     })
     const latestReviews = new Map()
     let importedTechLeadPass = isFinish ? fin.techLeadPassFindings : undefined
@@ -1959,18 +1956,42 @@ export async function runLoop(spec, deps = {}) {
         await emit('review-reused', { role, tree: checkedTree, verdict: 'pass', ...(imported?.length ? { findings: imported } : {}) })
         return { ...previous.result, reused: true }
       }
-      if (role === 'reviewer' && spec.reviewPartLines !== undefined) {
-        const base = (isFinish ? reviewedTree : options.reserveReview?.baseTree ?? options.deltaReview?.baseTree) ?? wholeBase
-        const stat = await callCheck('review-numstat', d.run, { cwd, command: 'git', args: ['diff', ...REVIEW_DIFF_FLAGS, '--numstat', '-z', base, checkedTree, '--'] }, { command: true })
-        const parts = stat.status === 'green' ? partitionReview(stat.stdout, spec.reviewPartLines) : null
-        if (!parts) return { halt: await stop('paths-unmeasured', journaled(stat)) }
-        if (parts.length) options = { ...options, reviewParts: { parts, base, tree: checkedTree, wholeBase } }
+      const snapshot = role === 'reviewer' ? { base: published ? rebased.onto : wholeBase, tree: checkedTree } : null
+      if (snapshot) {
+        if (reviewAfterMove || fixedPlan && !options.publishingRecheck) {
+          reviewAfterMove = false
+          const git = async (args) => {
+            let result
+            try { result = measureCheck(await d.run({ cwd, command: 'git', args }), { command: true }) }
+            catch (error) { result = { status: 'unmeasured', reason: 'runner-threw', error: describe(error) } }
+            if (result.status !== 'green') await emit('check', { check: 'review-continuity-git', command: 'git', args, result: journaled(result) })
+            return result
+          }
+          const reviewContinuity = await measureReviewContinuity(git, reviewerSnapshot, snapshot)
+          options = { ...options, reviewContinuity, reserveReview: null, deltaReview: null, recheckReview: null }
+        }
+        if (spec.reviewPartLines !== undefined) {
+          const continuity = options.reviewContinuity
+          const base = continuity ? snapshot.base : (isFinish ? reviewedTree : options.reserveReview?.baseTree ?? options.deltaReview?.baseTree) ?? wholeBase
+          const stat = continuity?.scope === 'continuity' ? null
+            : await callCheck('review-numstat', d.run, { cwd, command: 'git', args: ['diff', ...REVIEW_DIFF_FLAGS, '--numstat', '-z', base, checkedTree, '--'] }, { command: true })
+          const paths = continuity?.paths ?? (stat?.status === 'green' ? reviewNumstat(stat.stdout)?.values() : null)
+          const parts = paths ? partitionReview(paths, spec.reviewPartLines) : null
+          if (!parts && !continuity) return { halt: await stop('paths-unmeasured', journaled(stat)) }
+          if (parts?.length) options = { ...options, reviewParts: { parts,
+            base: continuity?.previous?.base === snapshot.base ? continuity.previous.tree : base,
+            tree: checkedTree, wholeBase: continuity ? snapshot.base : wholeBase } }
+        }
       }
       if (role === 'tech-lead' && !options.publishingRecheck && previous?.result && previous.base === currentBase && previous.conflictTurns === conflictTurns) {
         options = { ...options, techLeadChangeReview: { baseTree: previous.tree } }
       }
       const result = await seatTurn(role, findings, options)
       if (result.envelope) latestReviews.set(role, { tree: checkedTree, result, base: currentBase, conflictTurns })
+      if (snapshot && result.envelope?.status === 'done' && result.envelope.details.coverage.complete === true) {
+        reviewerSnapshot = snapshot
+        return { ...result, snapshot }
+      }
       return result
     }
     const stageChecked = async () => {
@@ -2058,11 +2079,12 @@ export async function runLoop(spec, deps = {}) {
               if (moved.halt) return moved.halt
               const cleanup = await discardBaseProof()
               if (cleanup) return stop(cleanup.reason, cleanup)
-              await emit('pre-check-base-move', { from: currentBase, onto: moved.rebased.onto, review: !isFinish && tier === 'mechanical' ? 'none' : 'full', counted: isFinish || tier !== 'mechanical' })
+              reviewAfterMove = isFinish || tier !== 'mechanical'
+              await emit('pre-check-base-move', { from: currentBase, onto: moved.rebased.onto, review: reviewAfterMove ? 'fresh' : 'none', counted: reviewAfterMove })
               await recordBaseCi(moved.rebased.onto)
               buildBase = currentBase = moved.rebased.onto
               reviewedTree = reserveBase = recheckScope = null
-              // A moved base needs a full counted review even when the lane's tree id is unchanged, so no earlier pass is reused.
+              // A moved base needs a fresh counted review even when the lane's tree id is unchanged.
               dropReviews()
               uncountedReview = false
               if (moved.rebased.feedback) {
@@ -2179,6 +2201,7 @@ export async function runLoop(spec, deps = {}) {
             if (moved.halt) return moved.halt
             await recordBaseCi(moved.rebased.onto)
             buildBase = currentBase = moved.rebased.onto
+            reviewAfterMove = true
             candidate = reviewedTree = reserveBase = recheckSkip = reviewScope = null
             reviewMeasured = false
             suiteLine = fastHead = undefined
@@ -2210,7 +2233,7 @@ export async function runLoop(spec, deps = {}) {
           const fullRepublishReview = republish && conflictTurns > 0
           const runReviews = async () => {
             openFix = null
-            const runReview = () => stage('review', () => reviewTurn('reviewer', reviewFeedback('reviewer', priorFindings, reproContext), { free: freeReview, counted: !openFixReview, recheckReview, singleTurn: Boolean(republish) || !freeReview && reservePending, ...(!freeReview && reservePending && reserveBase ? { reserveReview: { baseTree: reserveBase } } : !fullRepublishReview && !rebaseOnly && reviewedTree ? { deltaReview: { baseTree: reviewedTree } } : {}) }, rebaseOnly || republish ? currentBase : buildBase))
+            const runReview = () => stage('review', () => reviewTurn('reviewer', reviewFeedback('reviewer', priorFindings, reproContext), { free: freeReview, counted: !openFixReview, recheckReview, publishingRecheck, singleTurn: Boolean(republish) || !freeReview && reservePending, ...(!freeReview && reservePending && reserveBase ? { reserveReview: { baseTree: reserveBase } } : !fullRepublishReview && !rebaseOnly && reviewedTree ? { deltaReview: { baseTree: reviewedTree } } : {}) }, rebaseOnly || republish ? currentBase : buildBase))
             const ready = tier === 'judge' ? { reviewer: Promise.withResolvers(), 'tech-lead': Promise.withResolvers() } : null
             const round = reviewRound = { ready, halt: null }
             try {
@@ -2241,8 +2264,8 @@ export async function runLoop(spec, deps = {}) {
           const [reviewed, second] = reviews
           const review = reviewed?.reused ? null : reviewed?.envelope
           const secondReview = second?.reused ? null : second?.envelope
-          if (review) await recordReviewed(review.details, 'reviewer', openFixReview)
-          if (secondReview) await recordReviewed(secondReview.details, 'tech-lead', openFixReview)
+          if (review) await recordReviewed(reviewed, openFixReview)
+          if (secondReview) await recordReviewed(second, openFixReview)
           if (reviewHalt) return stop(reviewHalt.reason, reviewHalt.observation, reviewHalt.stage)
           failed ??= reviewCheck?.failed
           if (failed) throw failed.reason
@@ -2324,7 +2347,7 @@ export async function runLoop(spec, deps = {}) {
           if (!second) reviewedTree = checkedTree
           acceptReview(role, review.details, trackNovelty)
           finishReviews.push({ ...(second ? { role } : {}), verdict, findings })
-          await recordReviewed(review.details, role, freeReview || second)
+          await recordReviewed(results[index].value, freeReview || second)
           if (verdict === 'changes-needed') redReviews.push(review)
         }
         const halt = round.halt ?? round.secondBound
@@ -2485,6 +2508,7 @@ export async function runLoop(spec, deps = {}) {
     }
 
     const conflictsBeforeRebase = conflictTurns
+    const baseBeforeRebase = published ? rebased.onto : currentBase
     const expectedHead = handFinished ? republish.expectedHead : undefined
     rebased = await resolveConflict(await rebaseOnBase(undefined, expectedHead), withGuidance(conflictReviewFindings()), expectedHead)
     if (rebased.halt) return rebased.halt
@@ -2499,6 +2523,10 @@ export async function runLoop(spec, deps = {}) {
       break
     }
     await recordBaseCi(rebased.onto)
+    const resolvedConflict = conflictTurns > conflictsBeforeRebase
+    const movedConflict = (fixedPlan || tier !== 'mechanical') && resolvedConflict && rebased.onto !== baseBeforeRebase
+    if (resolvedConflict) reviewAfterMove = true
+    if (movedConflict) latestReviews.delete('reviewer')
     if (rebased.followUp) {
       adoptBuild(rebased.followUp)
       dropReviews()
@@ -2520,7 +2548,7 @@ export async function runLoop(spec, deps = {}) {
     }
     if (originalPublication && rebased.head === committed.head) return stop('push-unmeasured', { detail: 'rebase did not produce a replacement head' })
 
-    if (rebased.followUp || rebased.head !== committed.head || republish && rebased.onto !== currentBase) {
+    if (movedConflict || rebased.followUp || rebased.head !== committed.head || republish && rebased.onto !== currentBase) {
       if (typeof rebased.onto !== 'string' || !HEX_OID.test(rebased.onto)) return stop('runner-threw', rebased)
       if (rebased.head === rebased.onto) return stop('nothing-to-commit', { head: rebased.head, onto: rebased.onto, committed: committed.head })
       // In a standard reproof the parent ref is resolved again at consumption; onto is the expected parent.
@@ -2604,7 +2632,11 @@ export async function runLoop(spec, deps = {}) {
             }
           }
           if (recheckSkip) await emit('recheck-scope', { scope: 'measured', review: 'scoped', ...(!republish || ciGate ? { suite: 'skipped' } : {}), ...recheckSkip })
-          else await emit('recheck-scope', { scope: measured ? 'measured' : 'unmeasured', review: recheckScope ? 'scoped' : 'full', reason, ...scope })
+          else {
+            const review = recheckScope ? 'scoped' : 'full'
+            await emit('recheck-scope', { scope: measured ? 'measured' : 'unmeasured', review: resolvedConflict ? 'fresh' : review,
+              ...(resolvedConflict && tier === 'judge' ? { techLeadReview: review } : {}), reason, ...scope })
+          }
         }
         if (rechecks >= MAX_RECHECKS) return stop('recheck-bound', { rechecks, head: rebased.head, onto: rebased.onto, committed: committed.head })
         if (republish && candidatePaths) {

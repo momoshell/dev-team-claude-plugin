@@ -328,8 +328,10 @@ suite repairs start checks on the held base. After fast checks and any green
 proof, a conflict prediction can still move the base before review. If the base
 moves on the first pre-check refresh, the loop snapshots the measured lane
 paths, rebases through the ignored/generated-file rules and soft-resets onto
-the fresh base, leaving the build uncommitted. Proof measures old source there. That move requires a full, counted review,
-with earlier findings retained; the journal records the move and full scope.
+the fresh base, leaving the build uncommitted. Proof measures old source there.
+That move requires a fresh, counted review and keeps earlier findings. The
+move row records the review intent. The reviewer envelope row records
+continuity or full scope and any fallback reason.
 It spends no publishing recheck and grants no rounds. Initial finish, pre-check,
 prediction and publishing rebases share up to three builder conflict turns per run.
 After the first turn, the attempted base must differ from the previous turn's base.
@@ -382,10 +384,11 @@ When that run is ready, decide once:
   are also uncounted. A return can resend an interrupted batch or act on new
   should-fixes within the lane's three-turn open-findings cap. On an identical
   checked tree, the reviewer can reuse its latest pass only within the same
-  finish run. The tech-lead can also reuse its latest journaled pass from an
-  earlier run.
-  A first-round pre-check base move requires a full, counted review, so a spent
-  cap stops it.
+  finish run. A builder-resolved publishing conflict that moved the base
+  requires a fresh reviewer turn even on an identical tree. The tech-lead can
+  also reuse its latest journaled pass from an earlier run.
+  A first-round pre-check base move requires a fresh, counted review, so a
+  spent cap stops it.
 - `crew finish <lane> --abandon` ends the lane unpublished. It also decides a
   stopped lane, once per stop. It refuses if the lane has a PR, even if only
   the publish stage recorded it. Fix the branch by hand or close the PR before

@@ -47,7 +47,7 @@ test('outward scratch reuses only stable file digests', async (t) => {
     assert.equal(await scratch.dispose(), null)
   })
 
-  assert.equal(await scratch.prepare(tree, base, false), null)
+  assert.equal(await scratch.prepare(tree, base), null)
   assert.equal(reads, 1, 'the seed is read during preparation')
   await scratch.restore()
   assert.equal(reads, 1, 'unchanged ignored files are not read again')
@@ -63,5 +63,5 @@ test('outward scratch reuses only stable file digests', async (t) => {
   race = true
   await scratch.restore()
   assert.equal(reads, beforeRace + 2, 'restore verification rereads the file that changed during hashing')
-  assert.deepEqual(await scratch.prepare(tree, base, false), { reason: 'unsafe-path' })
+  assert.deepEqual(await scratch.prepare(tree, base), { reason: 'unsafe-path' })
 })

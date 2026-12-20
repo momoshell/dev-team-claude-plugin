@@ -30,7 +30,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash } from 'node:crypto'
 import { appendFile, lstat, mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises'
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { resolveAgents } from './agents.mjs'
 import { readBaseCi } from './base-ci.mjs'
@@ -497,19 +497,24 @@ async function measureRecheckScope({ committed, rebased, republish, currentBase,
 }
 
 // Run the seat, then read the issued path back, parse it and validate it in full.
-async function runSeatAttempt(asked, { role, id, returnPath, tier, outwardReview, outwardCheck, afterTurn, reviewAssignment, earlierFindings = [], earlierIds, outward, openFindingsFix, fixedPlan, d, fingerprint, prepareProof, emit, planArtifact }) {
+async function runSeatAttempt(asked, { role, id, returnPath, tier, outwardReview, outwardCheck, afterTurn, reviewAssignment, earlierFindings = [], earlierIds, outward, openFindingsFix, fixedPlan, d, fingerprint, prepareProof, parkScratchTermination, terminating, emit, planArtifact }) {
   let failure = null
   let parsed = null, parseError = null
   let recording = null, turnError = null, turnReason = null, routed = false, repoViolation = false, providerKind = null, method = null
+  if (parkScratchTermination) await parkScratchTermination()
   // P4 measures each attempt separately; ADR-055 §12 (#2279) keeps its own progress comparison.
   const turnBefore = role === 'builder' ? await fingerprint() : null
   let started, ended
   try { started = d.now() } catch {}
   let turnAfter = null
   try {
+    if (role === 'builder' && parkScratchTermination) await parkScratchTermination()
     const preparing = prepareProof?.()
-    if (preparing) await preparing
-    try { recording = await d.runSeat(asked, { emit }) } finally {
+    if (preparing) {
+      await preparing
+      await parkScratchTermination?.()
+    }
+    try { recording = await d.runSeat(asked, { emit, terminating }) } finally {
       try { ended = d.now() } catch {}
       turnAfter = role === 'builder' ? await fingerprint() : null
     }
@@ -547,14 +552,14 @@ async function runSeatAttempt(asked, { role, id, returnPath, tier, outwardReview
   }
   if (typeof checked.envelope?.id === 'string' && checked.envelope.id !== '' && checked.envelope.id !== id) checked.defects.push(`id must be the issued id ${id}`)
   try {
-    await emit('seat-turn', { ...seatTurnRow({ role, id: asked.id, recording, turnError, parsed, started, ended, turnBefore, turnAfter }), ...(openFindingsFix ? { openFindingsFix: true } : {}), ...(outwardCheck ? { counted: false, ...(recording?.outwardCheckIssued ? { outwardCheck: true } : {}), teardown: recording?.teardown ?? null } : {}) })
+    await emit('seat-turn', { ...seatTurnRow({ role, id: asked.id, recording, turnError, parsed, started, ended, turnBefore, turnAfter }), ...(openFindingsFix ? { openFindingsFix: true } : {}), ...(outwardCheck ? { counted: false, ...(recording?.outwardCheckIssued ? { outwardCheck: true } : {}) } : {}), ...(outwardCheck || asked.signal ? { teardown: recording?.teardown ?? null } : {}) })
   } catch { /* journal measurements must not affect the turn */ }
   if (!fixedPlan && tier === 'mechanical' && role === 'builder' && checked.envelope?.status === 'done' && checked.envelope.details && !Object.hasOwn(checked.envelope.details, 'subject')) checked.defects.push('details.subject is required on a mechanical lane for the commit and PR')
   if (role === 'planner' && checked.envelope?.status === 'done' && checked.defects.length === 0 && Object.hasOwn(checked.envelope.details, 'plan_path')) {
     const { defect } = await planArtifact(checked.envelope.details.plan_path)
     if (defect) checked.defects.push(defect)
   }
-  return { failure, parsed, raw, parseError, checked, turnError, turnReason, routed, repoViolation, providerKind, method, turnBefore, turnAfter, ...(outwardCheck ? { recording } : {}) }
+  return { failure, parsed, raw, parseError, checked, turnError, turnReason, routed, repoViolation, providerKind, method, turnBefore, turnAfter, ...(outwardCheck || asked.signal ? { recording } : {}) }
 }
 
 const questionFeedback = { id: 'escalate-no-question', summary: 'Name the decision needed from the operator in details.question.' }
@@ -763,27 +768,40 @@ export async function runLoop(spec, deps = {}) {
   const outwardSeed = !republish && finishEntry ? fin.outwardSeed : undefined
   let outward = bodySeed?.outward ?? outwardSeed?.report, outwardId = outwardSeed?.id
   const warmOutward = proofPolicy.project?.outwardWarmup !== undefined
-  let scratch, scratchPreparation, scratchAbort, scratchDisposal, scratchTerminating
+  let warmupCleanupUnproven = false
+  const scratchSlots = new Set(), reproOwners = new Map()
+  const reproOwner = (turnId) => reproOwners.get(turnId) ?? outwardCheckTree({ cwd, taskDir: spec.taskDir, ...proofPolicy })
+  const scratchSignals = ['SIGINT', 'SIGTERM', 'SIGHUP']
+  let scratchWork, scratchBorrow, scratchDisposal, scratchTerminating
   let openFixes = republish ? bodySeed?.openFixes : fin?.openFixes && { ...fin.openFixes }
-  // A signal owns the ending. Do not let a cancelled preparation advance the lane.
+  // Only the lane parks on a signal. Work the disposer joins must always settle.
   const parkScratchTermination = () => scratchTerminating ? new Promise(() => {}) : undefined
-  const disposeScratch = (stoppedFor = null) => {
-    if (scratchDisposal) return scratchDisposal
-    const previous = scratch, preparing = scratchPreparation
-    scratch = scratchPreparation = undefined
-    return scratchDisposal = (async () => {
-      // Worktree add is not cancellable once started. Show the wait before joining.
-      const waiting = preparing?.pending && emit('outward-scratch-discard', { stage: null, ...(stoppedFor ? { stoppedFor } : {}) })
-      scratchAbort?.abort()
-      scratchAbort = undefined
-      await Promise.all([waiting, preparing?.ready])
-      const disposed = await previous?.dispose()
-      if (disposed) await emit('check', { check: 'outward-cleanup', result: disposed })
-    })().finally(() => {
-      preparing?.unwatch()
-      scratchDisposal = undefined
-    })
+  const terminateScratch = (signal) => {
+    if (scratchTerminating) return
+    scratchTerminating = true
+    const reraise = () => process.kill(process.pid, signal)
+    void disposeScratch().then(reraise, reraise)
   }
+  const dropScratch = (slot) => slot.disposal ??= (async () => {
+    slot.abort.abort()
+    await slot.preparation?.ready
+    const disposed = await slot.scratch.dispose()
+    if (disposed) await emit('check', { check: 'outward-cleanup', result: disposed })
+  })().finally(() => {
+    scratchSlots.delete(slot)
+    if (!scratchSlots.size) for (const signal of scratchSignals) process.off(signal, terminateScratch)
+  })
+  const disposeScratch = (stoppedFor = null) => scratchDisposal ??= (async () => {
+    // Worktree add is not cancellable once started. Show the wait before joining.
+    const waiting = [...scratchSlots].some(({ preparation }) => preparation?.pending)
+      && emit('outward-scratch-discard', { stage: null, ...(stoppedFor ? { stoppedFor } : {}) })
+    for (const slot of scratchSlots) slot.abort.abort()
+    scratchBorrow?.abort()
+    await Promise.allSettled([waiting, scratchWork])
+    const disposed = await Promise.allSettled([...scratchSlots].map(dropScratch))
+    const failed = disposed.find(({ status }) => status === 'rejected')
+    if (failed) throw failed.reason
+  })().finally(() => { scratchDisposal = undefined })
   const closedDocs = new Set(bodySeed?.closedDocs ?? outwardSeed?.closedDocs)
   const findingState = { open: new Map(), consider: new Map(), closedDocs, order: 0 }
   const { open: openFindings, consider: considerFindings } = findingState
@@ -895,7 +913,7 @@ export async function runLoop(spec, deps = {}) {
       return refusal((reviewRound.halt ??= halt).reason)
     }
     // Cancelled setup can still write a state row. Drain it before the stopped verdict.
-    if (scratchPreparation || scratchDisposal) await disposeScratch(closed)
+    if (scratchSlots.size || scratchDisposal) await disposeScratch(closed)
     await parkScratchTermination()
     const cleanup = await discardBaseProof(closed)
     const stopReason = cleanup?.reason ?? closed
@@ -924,9 +942,12 @@ export async function runLoop(spec, deps = {}) {
     return null
   }
   const stage = (name, work, fields = {}) => context.run(name, async () => {
+    await parkScratchTermination()
     await emit('stage-start', fields)
+    await parkScratchTermination()
     let outcome = null
     try { outcome = await work(); return outcome } catch (error) { outcome = { threw: describe(error) }; throw error } finally {
+      await parkScratchTermination()
       if (plainObject(outcome)) {
         const { stdout, stderr, ...rest } = outcome
         await emit('stage-end', { outcome: rest })
@@ -1177,10 +1198,42 @@ export async function runLoop(spec, deps = {}) {
         // A blocker in the prompt can hide the finish reviewer's open should-fix with the same ID; closing the blocker leaves that point open.
         const hiddenShouldFixIds = isFinish && role === 'reviewer' ? new Set(openReviewFindings(role)
           .filter(({ id }) => earlierFindings.some((f) => f.severity === 'must-fix' && f.id === id)).map(({ id }) => id)) : undefined
-        const attempt = (asked) => runSeatAttempt(asked, {
+        const runAttempt = (asked) => runSeatAttempt(asked, {
           role, id, returnPath, tier, outwardReview, reviewAssignment, earlierFindings, earlierIds, outward, openFindingsFix, fixedPlan,
           d, fingerprint, emit, planArtifact, prepareProof: () => proofBase && !preparedBase && startBaseProof(proofBase),
+          parkScratchTermination: asked.signal ? undefined : parkScratchTermination,
+          terminating: () => scratchTerminating,
         })
+        const attempt = async (asked) => {
+          if (!openFindingsFix) return runAttempt(asked)
+          await parkScratchTermination()
+          const borrowed = new Set()
+          const feedback = asked.feedback.map((item) => {
+            if (!item.repro?.command) return item
+            // Rebuild every command: a preceding attempt may have retired another repro's checkout.
+            const artifact = basename(item.repro.artifact)
+            const check = outward?.checks?.find((entry) => entry?.repro?.artifact === artifact && admitted(entry))
+            if (!check) return { ...item, repro: { ...item.repro, checkout: null, command: null } }
+            const owner = reproOwner(check.turnId), repro = owner.feedback(check.repro)
+            if (repro.checkout) borrowed.add(owner)
+            return { ...item, repro }
+          })
+          if (!borrowed.size) return runAttempt({ ...asked, feedback })
+          scratchBorrow = new AbortController()
+          scratchWork = (async () => {
+            let result
+            try { return result = await runAttempt({ ...asked, feedback, signal: scratchBorrow.signal }) }
+            finally {
+              if (!['proven', 'not-started'].includes(result?.recording?.teardown)) {
+                for (const scratch of borrowed) scratch.retire()
+              }
+            }
+          })()
+          try { return await scratchWork } finally {
+            scratchWork = scratchBorrow = undefined
+            await parkScratchTermination()
+          }
+        }
         const observe = (a, extra) => emit('envelope', { role, id, returnPath, parsed: a.parsed, dropped: a.checked.dropped ?? [], defects: a.checked.defects, error: a.failure?.error ?? null, turnError: a.turnError, ...(uncounted ? { counted: false } : {}), ...(reviewAssignment ? { reviewAssignment } : {}),
           ...(reviewContinuity ? { reviewContinuity: { scope: reviewContinuity.scope, ...(reviewContinuity.reason ? { reason: reviewContinuity.reason } : {}) } } : {}),
           ...extra,
@@ -1203,7 +1256,7 @@ export async function runLoop(spec, deps = {}) {
           }
           if (reviewRound?.halt && !reviewAssignment) break
           const acceptable = !latest.failure && latest.checked.defects.length === 0 && latest.checked.envelope?.id === id
-          if (latest.turnError && !acceptable && !latest.routed && !rerun) {
+          if (latest.turnError && !acceptable && !latest.routed && !rerun && latest.recording?.teardown !== 'unproven') {
             rerun = true
             asked = { ...asked, rerun: { error: latest.turnError, reason: latest.turnReason } }
           } else if (!latest.turnError && repairs < MAX_ENVELOPE_REPAIRS && ((!latest.failure && latest.checked.defects.length > 0) || (latest.parseError && latest.raw.trimStart().startsWith('{')))) {
@@ -1826,95 +1879,100 @@ export async function runLoop(spec, deps = {}) {
         if (result?.status !== 'green') await recordOutwardCheck('outward-command', input, result)
       }
     }
-    const outwardScratch = () => {
-      if (scratch) return scratch
-      if (warmOutward) scratchAbort = new AbortController()
-      return scratch = outwardCheckTree({
+    const addScratch = () => {
+      const abort = new AbortController()
+      const scratch = outwardCheckTree({
         cwd, taskDir: spec.taskDir, timeoutMs: spec.proofTimeoutMs, runCommand: runOutward,
         runTest: runScratch, runWarmup: runScratch, disposeCommand: runScratch, onWorktreeSetup,
-        signal: scratchAbort?.signal, now: d.now, ...proofPolicy,
-        onOutwardWarmup: async (evidence, result) => emit('check', { check: 'outward-warmup', stage: null, ...evidence,
-          ...(result.status !== 'green' ? { result: journaled(result), ...await retainCheckOutput('outward-warmup', result) } : {}),
-        }),
+        signal: abort.signal, now: d.now, ...proofPolicy,
+        onOutwardWarmup: async (evidence, result) => {
+          // A retired warm-up's process group may outlive its slot and this stage.
+          if (evidence.discardReason === 'cleanup-unproven') warmupCleanupUnproven = true
+          await emit('check', { check: 'outward-warmup', stage: null, ...evidence,
+            ...(result.status !== 'green' ? { result: journaled(result), ...await retainCheckOutput('outward-warmup', result) } : {}),
+          })
+        },
         onUnmeasuredTest: (input, result, measurementReason, testReason) => recordOutwardCheck('outward-test', input, result, {
           measurementReason, ...(testReason ? { testReason } : {}),
         }),
       })
+      const slot = { scratch, abort }
+      if (!scratchSlots.size) for (const signal of scratchSignals) process.on(signal, terminateScratch)
+      scratchSlots.add(slot)
+      return slot
     }
-    const startScratchPreparation = (rerun, rewarm) => {
-      const signals = ['SIGINT', 'SIGTERM', 'SIGHUP']
-      const terminate = (signal) => {
-        if (scratchTerminating) return // The first signal already owns the shared disposal.
-        scratchTerminating = true
-        const reraise = () => process.kill(process.pid, signal)
-        void disposeScratch().then(reraise, reraise)
-      }
-      const unwatch = () => { for (const signal of signals) process.off(signal, terminate) }
-      const preparation = { tree: checkedTree, base: buildBase, pending: true, unwatch }
-      scratchPreparation = preparation
-      for (const signal of signals) process.on(signal, terminate)
-      preparation.ready = (async () => outwardScratch().prepare(checkedTree, buildBase, rerun, rewarm))()
+    const startScratchPreparation = (slot) => {
+      const preparation = { tree: checkedTree, base: buildBase, pending: true }
+      slot.preparation = preparation
+      preparation.ready = slot.scratch.prepare(checkedTree, buildBase)
         .catch(() => ({ reason: 'setup-failed', detail: 'scratch preparation threw' }))
         .finally(() => { preparation.pending = false })
       return preparation
     }
-    const prepareOutward = async (rerun, rewarm) => {
-      if (!warmOutward) return outwardScratch().prepare(checkedTree, buildBase, rerun)
-      if (scratchPreparation && (rerun || scratchPreparation.tree !== checkedTree || scratchPreparation.base !== buildBase)) {
-        await disposeScratch()
-        await parkScratchTermination()
-      }
-      const preparation = scratchPreparation ?? startScratchPreparation(rerun, rewarm)
-      const why = await preparation.ready
-      await parkScratchTermination()
-      scratchPreparation = undefined
-      preparation.unwatch()
-      return why
-    }
     const checkOutward = async (rerun) => {
-      let integrity, before
-      const guarded = async () => {
-        if (integrity) return false
-        await parkScratchTermination()
+      let integrity, before, failed, peerSlot
+      const halted = () => Boolean(integrity || scratchTerminating || failed)
+      const cancelPeerPreparation = () => {
+        if (peerSlot?.preparation?.pending) peerSlot.abort.abort()
+      }
+      let guarding = Promise.resolve()
+      // write-tree uses the lane index, not a worker's scratch index.
+      const guarded = () => guarding = guarding.then(async () => {
+        if (halted()) return false
         const head = await readBuildHead(), tree = await writeTree('outward-checked-tree'), state = await fingerprint()
-        await parkScratchTermination()
+        if (halted()) return false
         const index = tree.status === 'green' && typeof tree.stdout === 'string' ? tree.stdout.trim() : null
         if (!head.valid || !validOid(index) || state === null) integrity = { reason: 'paths-unmeasured', head: head.measured, tree }
         else if (head.oid !== buildBase) integrity = { reason: 'head-moved', base: buildBase, head: head.oid }
         else if (index !== checkedTree || (before !== undefined && state !== before)) integrity = { reason: 'dirty-worktree', tree, fingerprintChanged: before !== undefined && state !== before }
         before ??= state
+        if (integrity) cancelPeerPreparation()
         return !integrity
-      }
-      const checks = []
-      const rewarm = rerun && warmOutward && outward.checks.filter(admitted).length >= 2
-      const outcome = await stage(rerun ? 'outward-rerun' : 'outward-check', async () => {
-        for (const [at, item] of outwardItems().entries()) {
-          if (rerun && !admitted(outward.checks[at])) { checks.push(outward.checks[at]); continue }
-          if (!rerun && ((!scratchPreparation && scratch?.keep()) || checksSpent >= MAX_OUTWARD_CHECKS)) {
-            checks.push({ verdict: 'unverified', reason: scratch?.keep() ? 'cleanup-unproven' : 'over-limit' })
+      })
+      const items = outwardItems(), checks = new Array(items.length)
+      const queue = items.flatMap((item, at) => {
+        if (!rerun || admitted(outward.checks[at])) return [{ item, at }]
+        checks[at] = outward.checks[at]
+        return []
+      })
+      const limit = Math.min(warmupCleanupUnproven ? 1 : 2, queue.length, rerun ? queue.length : MAX_OUTWARD_CHECKS - checksSpent)
+      const pendingStarts = new Set()
+      let next = 0, unavailable
+      const worker = async ({ scratch, abort }) => {
+        while (next < queue.length && !scratch.problem && !halted()) {
+          if (!rerun && checksSpent >= MAX_OUTWARD_CHECKS) break
+          if (!await guarded() || halted() || next >= queue.length) break
+          if (!rerun && checksSpent + pendingStarts.size >= MAX_OUTWARD_CHECKS) {
+            if (!pendingStarts.size) break
+            await Promise.race(pendingStarts)
             continue
           }
-          if (!await guarded()) break
-          const why = await prepareOutward(rerun, rewarm)
-          if (!await guarded()) break
+          const { item, at } = queue[next++]
+          if (next === queue.length) cancelPeerPreparation()
           if (rerun) {
-            const check = outward.checks[at]
-            const result = why ? { state: null, ...why } : await scratch.rerun(check.repro)
+            const check = outward.checks[at], result = await scratch.rerun(check.repro)
             if (!await guarded()) break
-            checks.push({ ...check, repro: { ...check.repro, rerun: result } })
+            checks[at] = { ...check, repro: { ...check.repro, rerun: result } }
             continue
           }
-          if (why) { checks.push({ verdict: 'unverified', ...why }); continue }
+          const reservation = Promise.withResolvers()
+          pendingStarts.add(reservation.promise)
           const id = `${spec.id}.reviewer.${++turn}`, returnPath = join(spec.taskDir, `reviewer-${turn}.json`), role = 'reviewer'
-          const latest = await runSeatAttempt({ role, id, tier, seat: seats.reviewer, returnPath, outwardCheck: { item, cwd: scratch.cwd, runner: scratch.runner() } }, {
-            role, id, returnPath, tier, outwardCheck: true, afterTurn: guarded, d, emit,
-          })
+          let latest
+          try {
+            latest = await runSeatAttempt({ role, id, tier, seat: seats.reviewer, returnPath,
+              outwardCheck: { item, cwd: scratch.cwd, runner: scratch.runner(), signal: abort.signal },
+            }, { role, id, returnPath, tier, outwardCheck: true, afterTurn: guarded, d, emit })
+            if (latest.recording?.outwardCheckIssued === true && ++checksSpent === MAX_OUTWARD_CHECKS) cancelPeerPreparation()
+          } finally {
+            pendingStarts.delete(reservation.promise)
+            reservation.resolve()
+          }
           const issued = latest.recording?.outwardCheckIssued === true
-          if (issued) checksSpent++
+          if (latest.recording?.teardown !== 'proven' && !(latest.turnError && latest.recording?.teardown === 'not-started')) scratch.retire()
           await emit('envelope', { role, id, returnPath, parsed: latest.parsed, defects: latest.checked.defects, error: latest.failure?.error ?? null,
             turnError: latest.turnError, counted: false, ...(issued ? { outwardCheck: true } : {}) })
-          if (latest.recording?.teardown !== 'proven' && !(latest.turnError && latest.recording?.teardown === 'not-started')) scratch.retire()
-          if (integrity) break
+          if (halted()) break
           const reason = issued ? outwardFailure(latest, id) : 'turn-failed'
           let check
           if (scratch.keep()) check = { verdict: 'unverified', reason: 'cleanup-unproven' }
@@ -1926,11 +1984,78 @@ export async function runLoop(spec, deps = {}) {
             check = await scratch.confirm(details.verdict === 'unverified' ? { ...details, reason: 'not-reached' } : details, id)
           }
           if (!await guarded()) break
-          checks.push({ ...check, ...(issued ? { turnId: id } : {}) })
+          checks[at] = { ...check, ...(issued ? { turnId: id } : {}) }
+          if (admitted(check)) reproOwners.set(id, scratch)
         }
-        if (scratch && !integrity && (rerun || !checks.some(admitted))) {
+      }
+      const outcome = await stage(rerun ? 'outward-rerun' : 'outward-check', async () => {
+        scratchWork = (async () => {
+          if (!limit || halted()) return
+          let slots = scratchSlots.size ? [...scratchSlots] : [addScratch()]
+          if (!await guarded()) return
+          // Do not keep an idle peer for a singleton. Prefer the repro's own checkout.
+          if (limit === 1 && slots.length > 1) {
+            const owner = rerun && reproOwners.get(outward.checks[queue[0].at].turnId)
+            const chosen = slots.find(({ scratch }) => scratch === owner && !scratch.problem)
+              ?? slots.find(({ scratch }) => !scratch.problem) ?? slots[0]
+            for (const slot of slots) if (slot !== chosen) await dropScratch(slot)
+            slots = [chosen]
+          }
+          const prepare = async (slot) => {
+            const early = slot?.preparation
+            if (early && (early.tree !== checkedTree || early.base !== buildBase)) {
+              await dropScratch(slot)
+              slot = undefined
+            }
+            if (halted()) return
+            slot ??= addScratch()
+            const why = await (slot.preparation ?? startScratchPreparation(slot)).ready
+            slot.preparation = undefined
+            if (!why) return slot
+            unavailable ??= why
+            if (slot === peerSlot && !slot.abort.signal.aborted) await emit('check', { check: 'outward-peer-unavailable', result: { status: 'unmeasured', ...why } })
+            await dropScratch(slot)
+          }
+          const work = async (slot) => {
+            if (slot && !halted()) await worker(slot)
+            if (slot?.scratch.problem) {
+              if (unavailable?.reason !== 'cleanup-unproven') unavailable = slot.scratch.problem
+              await dropScratch(slot)
+            }
+          }
+          const primary = await prepare(slots[0])
+          // Warm-ups stay serial, but the primary need not wait for the peer to prepare.
+          const workers = await Promise.allSettled([work(primary), (async () => {
+            if (limit < 2 || warmupCleanupUnproven || halted() || (!primary && !slots[1])) return
+            peerSlot = slots[1] ?? addScratch()
+            const peer = await prepare(peerSlot)
+            if (peer && (next === queue.length || halted())) await dropScratch(peer)
+            else await work(peer)
+          })()].map((running) => running.catch((error) => {
+            failed = true
+            cancelPeerPreparation()
+            throw error
+          })))
+          const rejected = workers.find(({ status }) => status === 'rejected')
+          if (rejected && !integrity) throw rejected.reason
+        })()
+        try { await scratchWork } catch (error) {
           await disposeScratch()
-          await guarded()
+          throw error
+        } finally {
+          scratchWork = undefined
+          await parkScratchTermination()
+        }
+        if (!halted()) for (const { at } of queue.slice(next)) {
+          const cleanupBlocked = !scratchSlots.size && unavailable?.reason === 'cleanup-unproven'
+          const why = !rerun && checksSpent >= MAX_OUTWARD_CHECKS && !cleanupBlocked ? { reason: 'over-limit' } : unavailable
+          checks[at] = rerun ? { ...outward.checks[at], repro: { ...outward.checks[at].repro, rerun: { state: null, ...why } } }
+            : { verdict: 'unverified', ...why }
+        }
+        if (integrity || (limit && (rerun || !checks.some(admitted)))) {
+          await disposeScratch()
+          await parkScratchTermination()
+          if (!integrity) await guarded()
         }
         return integrity ? { status: 'unmeasured', reason: integrity.reason } : { status: 'done', reason: null, outwardId, checks }
       })
@@ -2405,7 +2530,7 @@ export async function runLoop(spec, deps = {}) {
       const scan = outward === undefined
       if (scan) {
         await stage('outward-review', async () => {
-          if (warmOutward) startScratchPreparation(false)
+          if (warmOutward) startScratchPreparation(addScratch())
           const { report, id, ...outcome } = await seatTurn('reviewer', [], { outwardReview: true, free: true })
           await parkScratchTermination()
           outward = report
@@ -2418,7 +2543,7 @@ export async function runLoop(spec, deps = {}) {
       // An interrupted run can leave a report without a completed check stage.
       const checkItems = !outward.checks && !outward.checksUnreadable && outwardItems().length > 0
       if ((scan || checkItems) && (!checkItems || checksSpent >= MAX_OUTWARD_CHECKS)) {
-        if (scratchPreparation) await disposeScratch(checkItems ? 'over-limit' : outward.reason ?? 'no-eligible-items')
+        if (scratchSlots.size) await disposeScratch(checkItems ? 'over-limit' : outward.reason ?? 'no-eligible-items')
         await parkScratchTermination()
         const { head, halt } = await requireBuildHead()
         if (halt) return halt
@@ -2439,7 +2564,7 @@ export async function runLoop(spec, deps = {}) {
             let id = `outward-repro-${check.turnId.split('.').at(-1)}`
             while (taken.has(id)) id += '_'
             taken.add(id)
-            batch.push({ ...item, id, outwardId: item.id, severity: 'should-fix', repro: outwardScratch().feedback(check.repro) })
+            batch.push({ ...item, id, outwardId: item.id, severity: 'should-fix', repro: reproOwner(check.turnId).feedback(check.repro) })
           }
         }
       }

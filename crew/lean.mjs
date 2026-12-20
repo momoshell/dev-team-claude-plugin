@@ -5,6 +5,7 @@
 import { appendFileSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { dirname, join, relative, resolve } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { runAcpSeat } from './acp/seat.mjs'
 import { addSleepCredit } from './host-sleep.mjs'
@@ -260,7 +261,7 @@ export async function runLean(spec, deps = {}) {
   const d = {
     runAcpSeat, readFileSync, mkdirSync, writeFileSync, appendFileSync, rmSync, recordState,
     now: Date.now,
-    sleep: (ms) => new Promise((done) => setTimeout(done, ms)),
+    sleep,
     log: (line) => process.stdout.write(`${line}\n`),
     loopDeps: {},
     ...deps,
@@ -268,9 +269,9 @@ export async function runLean(spec, deps = {}) {
 
   const prompts = new Map()
   const activeSessions = new Map()
-  const runSeat = async (request, { emit }) => {
+  const runSeat = async (request, { emit, terminating }) => {
     const { role, id, outwardCheck } = request
-    let recording = outwardCheck ? { teardown: 'not-started' } : undefined
+    let recording = outwardCheck || request.signal ? { teardown: 'not-started' } : undefined
     const credit = {}
     try {
     const { definition, source, charters, memory } = definitionFor(request, request.tier ?? spec.tier, d, spec.roster?.snapshot ?? spec.roster?.overrides)
@@ -312,14 +313,15 @@ export async function runLean(spec, deps = {}) {
     const stem = `${baseStem}${request.rerun ? '.rerun' : ''}`
     // A provider failure is retried in a fresh ACP session inside the shared bounds. The issued id,
     // prompt and definition stay the same; each attempt records to its own session file.
-    const context = { request, role, definition, cost, credit, prompt, stem, saveRecording: (snapshot) => { recording = snapshot } }
+    const context = { request, role, definition, cost, credit, prompt, stem, terminating, saveRecording: (snapshot) => { recording = snapshot } }
     let attempts = 0, waitedMs = 0
     for (;;) {
       const attempt = await attemptTurn(context, { attempts, waitedMs })
       if (!attempt.retry) return attempt.recording
+      if (terminating?.()) throw attempt.failure
       waitedMs = attempt.waitedMs
       attempts += 1
-      recording = { definition, ...cost, ...credit }
+      recording = { definition, ...cost, ...credit, ...(request.signal ? { teardown: 'not-started' } : {}) }
     }
     } catch (error) {
       if (REPO_VIOLATIONS.includes(error?.reason) && request.returnPath) {
@@ -333,10 +335,12 @@ export async function runLean(spec, deps = {}) {
     }
   }
 
-  async function attemptTurn({ request, role, definition, cost, credit, prompt, stem, saveRecording }, { attempts, waitedMs }) {
+  async function attemptTurn({ request, role, definition, cost, credit, prompt, stem, terminating, saveRecording }, { attempts, waitedMs }) {
     const sessionFile = join(spec.taskDir, 'lean', role, attempts === 0 ? `${stem}.jsonl` : `${stem}.retry-${attempts}.jsonl`)
     // 'wx': a turn id is issued once, so an existing recording is never appended to or reused.
     const outwardCheck = request.outwardCheck
+    const signal = outwardCheck?.signal ?? request.signal
+    signal?.throwIfAborted()
     const header = `${JSON.stringify({ type: 'prompt', text: prompt, ...(outwardCheck ? { outwardCheck: true } : {}) })}\n`
     d.writeFileSync(sessionFile, header, { flag: 'wx' })
     if (outwardCheck) saveRecording({ definition, ...cost, outwardCheckIssued: true, teardown: 'not-started' })
@@ -361,6 +365,7 @@ export async function runLean(spec, deps = {}) {
         turn = await d.runAcpSeat({
           definition, taskDir: spec.taskDir, prompt, sessionFile,
           ...(outwardCheck ? { cwd: outwardCheck.cwd, outwardCheck: true } : { cwd: spec.cwd, briefText: spec.brief }),
+          ...(signal ? { signal } : {}),
           turnId: request.id, partialReturnEligible: request.partialReturnEligible,
           deps: { appendFileSync: guardedAppend },
         })
@@ -388,7 +393,8 @@ export async function runLean(spec, deps = {}) {
           if (update?.sessionUpdate === 'tool_call' && typeof update.toolCallId === 'string') toolIds.add(update.toolCallId)
         } catch { /* skip malformed session lines */ }
       }
-      const recording = { definition, ...(outwardCheck ? { outwardCheckIssued: true, teardown: (turn ?? turnError)?.teardown } : {}), stopReason: turn?.stopReason ?? null, usage: turn?.usage ?? null, ...(!turn?.usage && (turnError?.usage_partial ?? turn?.usage_partial) ? { usage_partial: turnError?.usage_partial ?? turn.usage_partial } : {}), ...(typeof turn?.usage_reason === 'string' ? { usage_reason: turn.usage_reason } : {}), toolCalls: recordError ? null : toolIds.size, ...cost, ...credit }
+      const teardown = (turn ?? turnError)?.teardown
+      const recording = { definition, ...(outwardCheck ? { outwardCheckIssued: true, teardown } : request.signal ? { teardown: ['proven', 'not-started'].includes(teardown) ? teardown : 'unproven' } : {}), stopReason: turn?.stopReason ?? null, usage: turn?.usage ?? null, ...(!turn?.usage && (turnError?.usage_partial ?? turn?.usage_partial) ? { usage_partial: turnError?.usage_partial ?? turn.usage_partial } : {}), ...(typeof turn?.usage_reason === 'string' ? { usage_reason: turn.usage_reason } : {}), toolCalls: recordError ? null : toolIds.size, ...cost, ...credit }
       // The loop needs this snapshot even if integrity checking or refusal handling throws.
       saveRecording(recording)
       checkRecordIntegrity({ fingerprint, before, sessionFiles, intact })
@@ -401,17 +407,19 @@ export async function runLean(spec, deps = {}) {
         const kind = acpProviderFailureKind(turn?.refusal?.errorKind, turn?.refusal?.errorMessage)
         if (kind !== null) failure.providerKind = kind
         if (request.outwardReview || outwardCheck) throw Object.assign(failure, { reason: 'acp-seat-refused' })
+        if (request.signal && recording.teardown === 'unproven') throw failure
         const at = d.now()
         const reset = kind === 'rate_limit' ? acpTextReset(turn.refusal.message, at) : null
         const decision = providerRetryDecision({ kind, reset, attempts, waitedMs, at })
         if (!decision.retry) throw failure
-        await d.sleep(decision.wait_ms)
+        if (signal) await d.sleep(decision.wait_ms, undefined, { signal })
+        else await d.sleep(decision.wait_ms)
         // The wait actually taken counts, never less than the one intended; an oversleep that crosses the bound buys no replacement.
         waitedMs += Math.max(decision.wait_ms, d.now() - at)
-        if (waitedMs > PROVIDER_RETRY_TOTAL_WAIT_MS) throw failure
+        if (waitedMs > PROVIDER_RETRY_TOTAL_WAIT_MS || terminating?.()) throw failure
         // The refused attempt's envelope was never earned: the replacement must write its own or leave none.
         if (request.returnPath) d.rmSync(request.returnPath, { force: true })
-        return { recording, retry: true, waitedMs }
+        return { recording, retry: true, waitedMs, failure }
       }
       if (outwardCheck && turn.stopReason !== 'end_turn') throw new Error(`outward check ended with ${turn.stopReason}`)
       return { recording, retry: false, waitedMs }

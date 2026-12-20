@@ -280,7 +280,7 @@ function laneContext({ arms, role, laneTaskDir, workdir, definition, deps, requi
 }
 
 export async function runAcpSeat(input) {
-  if (!input.outwardCheck) return runSeat(input)
+  if (!input.outwardCheck && !input.signal) return runSeat(input)
   let teardown = 'not-started'
   const mark = (value) => Object.assign(value, { teardown })
   try { return mark({ ...await runSeat(input, (outcome) => { teardown = outcome }) }) } catch (error) {
@@ -291,7 +291,8 @@ export async function runAcpSeat(input) {
   }
 }
 
-async function runSeat({ definition, cwd, taskDir, prompt, sessionFile, turnId, partialReturnEligible, binaries = {}, deps = {} }, onTeardown) {
+async function runSeat({ definition, cwd, taskDir, prompt, sessionFile, turnId, partialReturnEligible, signal, binaries = {}, deps = {} }, onTeardown) {
+  signal?.throwIfAborted()
   if (!definition || typeof definition !== 'object') throw new Error('definition must be an object')
   if (!['claude', 'pi', 'muse'].includes(definition.agent)) throw new Error(`unsupported agent: ${definition.agent}`)
   if (!nonempty(cwd)) throw new Error('cwd must be a nonempty string')
@@ -554,6 +555,7 @@ async function runSeat({ definition, cwd, taskDir, prompt, sessionFile, turnId, 
       return hashes
     }
     const priorReturns = returnHashes()
+    signal?.throwIfAborted()
     let blockedReturns = null
     promptActive = true
     usagePartial = null
@@ -597,7 +599,7 @@ async function runSeat({ definition, cwd, taskDir, prompt, sessionFile, turnId, 
 
     async function pollTurn({ client, budget, finishTurn }) {
       let stall = null
-      while (budget.remaining() > 0) {
+      while (!signal?.aborted && budget.remaining() > 0) {
         // Nothing can repair a lost runtime, and the stream it held would stay silent until the deadline.
         try { (deps.statSync ?? statSync)(runtime) } catch (error) {
           if (error.code !== 'ENOENT') throw error
@@ -632,6 +634,7 @@ async function runSeat({ definition, cwd, taskDir, prompt, sessionFile, turnId, 
       // The cancel is a courtesy: its answer is never awaited, and a failed write cannot replace the cut.
       // A turn that settled too late is no longer pending, so the session-wide cancel stands in for the prompt's.
       try { client.cancelPrompt(promptId) || client.cancel() } catch { /* the cut stands */ }
+      signal?.throwIfAborted()
       if (stall) throw Object.assign(new Error(`${role} produced no non-usage update for ${stall.silence_s}s after an edit permission grant (acp-permission-stall)`), { reason: 'acp-permission-stall' })
       throw Object.assign(new Error(`${role} produced no answer within ${waitS}s (acp-seat-deadline)`), { reason: 'acp-seat-deadline' })
     }

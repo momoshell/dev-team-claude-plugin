@@ -166,8 +166,10 @@ test('the module is zero-dep, erasable, and carries the vendored MIT notice', ()
   const importsOf = (text) => [...text.matchAll(/^(?:import[\s\S]*?|export\s+\{[^}]*\}\s*)from\s+["']([^"']+)["']/gm)].map((match) => match[1])
   const imports = importsOf(source)
   assert.ok(imports.length > 0)
-  assert.ok(imports.every((specifier) => specifier.startsWith('node:') || ['../../adapters/adapter-pi.mjs', '../context-layout.mjs', '../pi-child.mjs', '../text-bounds.mjs', '../../acp/resolve-binary.mjs'].includes(specifier)), imports.join(', '))
-  for (const leaf of ['../pi-child.mjs', '../text-bounds.mjs']) {
+  assert.ok(imports.every((specifier) => specifier.startsWith('node:') || ['../../adapters/adapter-pi.mjs', '../compaction-record.mjs', '../context-layout.mjs', '../pi-child.mjs', '../text-bounds.mjs', '../../acp/resolve-binary.mjs'].includes(specifier)), imports.join(', '))
+  const compactionSource = readFileSync(new URL('../compaction-record.mjs', import.meta.url), 'utf8')
+  assert.deepEqual(importsOf(compactionSource).filter((specifier) => !specifier.startsWith('node:')), ['./context-layout.mjs', './pi-child.mjs'])
+  for (const leaf of ['../context-layout.mjs', '../pi-child.mjs', '../text-bounds.mjs']) {
     const leafSource = readFileSync(new URL(leaf, import.meta.url), 'utf8')
     assert.deepEqual(importsOf(leafSource).filter((specifier) => !specifier.startsWith('node:')), [], leaf)
   }

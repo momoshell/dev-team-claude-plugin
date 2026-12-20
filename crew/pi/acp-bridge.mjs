@@ -21,6 +21,8 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { constants as osConstants } from 'node:os'
 import net from 'node:net'
+import { createCompactionRecorder } from './compaction-record.mjs'
+import { observeCompactions } from './pi-child.mjs'
 
 const PI_BIN_ENV = 'CREW_PI_BIN'
 const STARTUP_ENV = 'CREW_ACP_BRIDGE_STARTUP_MS'
@@ -92,6 +94,8 @@ async function main() {
     child.stdin.on('error', () => {})
     child.stdout.pipe(process.stderr, { end: false })
     child.stderr.pipe(process.stderr, { end: false })
+    const recordCompaction = createCompactionRecorder(process.env)
+    if (recordCompaction) observeCompactions(child.stdout, recordCompaction)
 
     // The GROUP, not the child: pi may have forked and exited already, and
     // whatever it left in its group is torn down all the same.

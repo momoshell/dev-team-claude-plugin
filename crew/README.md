@@ -619,6 +619,37 @@ Readgate tracks delivered ranges through the last real line, not the blank after
 
 A seat's `wait_s` must be a positive safe integer in seconds. When no override sets it, the seat definition supplies it, or it defaults to 2400 seconds. Start freezes the effective limit for each tier, including this fallback, for the lane and its finish passes. The timer in `crew/acp/seat.mjs` starts after ACP setup; setup has its own budget, `ACP_SETUP_TIMEOUT_MS` plus `ACP_FIFO_WAIT_MS` in `crew/acp-client.mjs`, as a fixed cost on top of `wait_s`. A Claude seat's prompt states its limit; only eligible pi builder turns get a warning near the limit.
 
+### Pi compaction
+
+Crew does not set or enforce Pi's context limit. To set a threshold for one
+model, merge this into your Pi settings (normally `~/.pi/agent/settings.json`):
+
+```json
+{
+  "compaction": {
+    "modelOverrides": {
+      "openai-codex/gpt-6.2-sol": { "reserveTokens": 300000 }
+    }
+  }
+}
+```
+
+With Sol's 500,000-token window, Pi automatically compacts above about 200,000
+context tokens (500,000 minus 300,000). The override applies to every Pi session
+using that model and those settings, not just builders. It also applies to
+other seats and scouts using those settings, including when Crew copies the
+settings into a Pi MCP seat's agent directory.
+
+In the lane's `journal.jsonl`, count distinct `pi_compaction.attempt_id` values
+by `turn_id` (and `spawn_id` for a scout). Recording is best effort and
+failures are not reported. A turn with no rows may still have had compactions.
+This includes turns from before recording was added. Start and end rows share
+an ID. If only a start was recorded, its `outcome` is `null`: the end was not
+observed. A `null` `tokens_before` or `summary_usage` is unmeasured; the
+accompanying `_reason` field says why. Seat and scout spend totals exclude
+compaction summary tokens. Add measured `summary_usage` from end rows
+separately.
+
 ### Host sleep
 
 On macOS, `crew start` and `crew finish` launch `caffeinate -i -w <run-pid>` after the detached run starts. This blocks idle sleep only, for that run's lifetime. It does not keep the display on or prevent lid-close sleep. Other platforms, or a missing `caffeinate`, start normally without an assertion.
@@ -855,8 +886,8 @@ ending, add a row with each reader's expected result in
 - `adapters/adapter-*.mjs` — per-agent launch shapes for `claude`, `pi` and `muse`.
 - `crew/adapters/seat-skills.mjs`, `crew/adapters/claude-readonly.mjs`: skill grants and Claude read-only seat settings.
 - `crew/mcp/crew-extras.mjs`: Muse MCP server for skeletonread and subagent tools.
-- Pi helpers: `crew/pi/acp-bridge.mjs`, `crew/pi/context-layout.mjs`,
-  `crew/pi/pi-child.mjs`, `crew/pi/text-bounds.mjs`.
+- Pi helpers: `crew/pi/acp-bridge.mjs`, `crew/pi/compaction-record.mjs`,
+  `crew/pi/context-layout.mjs`, `crew/pi/pi-child.mjs`, `crew/pi/text-bounds.mjs`.
 - `pi/extensions/`: pi arms (readgate, subagent, advisor), the ACP server (`pi/extensions/acp-server.ts`), advisor helpers (`pi/extensions/advisor-diff.ts`, `pi/extensions/advisor-redaction.ts`), and shared code for Muse skeletonread.
 - `memory.mjs` — lane memory.
 - `agents/*.md`: seat definitions and default instructions.

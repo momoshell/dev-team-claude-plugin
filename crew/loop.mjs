@@ -1367,14 +1367,14 @@ export async function runLoop(spec, deps = {}) {
     const role = 'reviewer'
     const round = turn + 1
     const roundId = `${spec.id}.${role}.${round}`
-    const assignments = parts.length === 1 ? parts : [...parts, { id: 'seam', parts }]
+    const assignments = [...parts, { id: 'seam', parts }]
     const owners = new Map(parts.flatMap(({ id, paths }) => paths.map((path) => [path, id])))
     const owned = new Map(assignments.map(({ id }) => [id, []]))
     const guidance = []
     for (const item of feedback) {
       if (!item.severity) { guidance.push(item); continue }
       const path = item.location ?? ''
-      const owner = parts.length > 1 && splitFindingAssignment(item.id) === 'seam' ? 'seam'
+      const owner = splitFindingAssignment(item.id) === 'seam' ? 'seam'
         : owners.get(path) ?? owners.get(path.replace(/:\d+(?::\d+|-\d+)?$/, '')) ?? parts[0].id
       owned.get(owner).push(item)
     }
@@ -2103,7 +2103,7 @@ export async function runLoop(spec, deps = {}) {
           const paths = continuity?.paths ?? (stat?.status === 'green' ? reviewNumstat(stat.stdout)?.values() : null)
           const parts = paths ? partitionReview(paths, spec.reviewPartLines) : null
           if (!parts && !continuity) return { halt: await stop('paths-unmeasured', journaled(stat)) }
-          if (parts?.length) options = { ...options, reviewParts: { parts,
+          if (parts?.length > 1) options = { ...options, reviewParts: { parts,
             base: continuity?.previous?.base === snapshot.base ? continuity.previous.tree : base,
             tree: checkedTree, wholeBase: continuity ? snapshot.base : wholeBase } }
         }

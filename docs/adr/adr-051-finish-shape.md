@@ -184,13 +184,17 @@ its last accepted, complete ordinary verdict. The snapshot records the checked
 tree and its lane base; on a split, all parts and the seam must be complete.
 After a pre-check move, prediction move or resolved conflict, compare lane
 changes separately from new base commits and check where they meet. Use the
-lane change to size and assign parts; the whole diff remains context and a
-must-fix may be anywhere in it. An absent snapshot, unreadable object or
-unmeasured comparison takes a full review. The journal records the scope and
-any fallback reason. A builder-resolved publishing conflict on a moved base
-requires a fresh reviewer turn, even on the same tree. This changes neither
-round counts nor clean publishing rechecks, and it does not apply to the
-tech-lead or import history into a planning resume.
+lane change to size and assign parts. A must-fix may be anywhere in the lane
+diff. The seam and unsplit turns keep the whole diff for context. Parts read
+only assigned paths and check other code only for a caller, callee or contract
+of assigned code. For earlier findings in Feedback, reviewers may also read
+their locations and the code needed to carry or close them (#2897). An absent
+snapshot, unreadable object or unmeasured comparison takes a full review.
+The journal records the scope and any fallback reason. A builder-resolved
+publishing conflict on a moved base requires a fresh reviewer turn, even on
+the same tree. This changes neither round counts nor clean publishing
+rechecks, and it does not apply to the tech-lead or import history into a
+planning resume.
 
 ## Amendment 3 (2026-11-15)
 

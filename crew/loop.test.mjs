@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 import { projectHash } from './onboard.mjs'
 import { admitLane } from './active-lanes.mjs'
+import { readOnlyCommandResult } from './acp-permission.mjs'
 import { git as repoGit, gitResult, scratchDir, treeDigest } from '../test/helpers.mjs'
 import { decideFinish, FinishRefusal, finishLane, main as finishMain, publishedOpenFindings } from './finish.mjs'
 import { recordPr } from './record-pr.mjs'
@@ -3030,6 +3031,16 @@ test('a green finish run writes a fused report and a finish-ready row with the m
   assert.deepEqual(resumed.finish.reviewerSnapshot, snapshot)
 
   const render = (f, request) => promptFor({ request, spec: { ...f.spec, cwd }, source: 'reviewer.md', charters: [], body: '', section: '' })
+  const pathspecs = (paths) => paths.map((path) => `':(top,glob)\\${path}'`).join(' ')
+  const assertPartDiffs = (prompt, paths, ranges) => {
+    assert.doesNotMatch(prompt, /Whole diff for context:|Review the full lane diff|review the whole diff|Other paths and the whole diff are context/)
+    assert.equal(prompt.match(/\bgit (?:diff|log) /g)?.length, ranges.length)
+    for (const range of ranges) {
+      const commandEnd = ` ${range} -- ${paths}`
+      const at = prompt.indexOf(commandEnd)
+      assert.ok(at >= 0 && /^(?:\n|[).]| \(| to | with )/.test(prompt.slice(at + commandEnd.length)), `Expected ${range} limited to ${paths}`)
+    }
+  }
   const requestRows = (f) => f.rows.filter((row) => row.event === 'envelope' && row.role === 'reviewer' && !row.outwardReview)
   for (const [route, limit] of [['return'], ['precheck', 3], ['prediction', 2], ['return', 4]]) {
     const initial = outcome(base, oldHead), moved = outcome(onto, head)
@@ -3053,16 +3064,34 @@ test('a green finish run writes a fused report and a finish-ready row with the m
       const scope = request.reviewContinuity
       assert.deepEqual([scope.scope, scope.previous, scope.current, scope.baseCommits], ['continuity', snapshot, { base: onto, tree }, [onto]])
       assert.deepEqual(scope.paths.map(({ path, added, deleted }) => [path, added, deleted]), [[b, 1, 0], [a, 1, 1], [deleted, 0, 1], [binary, 0, 0], [modeOnly, 0, 0]])
+      const assignment = request.reviewAssignment, paths = assignment?.paths
       const prompt = render(next, request)
       assert.equal(prompt.match(/Hunk ranges are/g)?.length, 1)
-      if (request.reviewAssignment?.paths?.includes(deleted)) {
+      if (paths?.includes(deleted)) {
         assert.ok(prompt.includes(`current base ${onto}, the earlier checked tree ${oldTree}, or the earlier base ${base}, in that order`))
       }
       assert.match(prompt, /A must-fix may be anywhere in the lane diff/)
-      assert.match(prompt, new RegExp(`Whole diff for context: git diff .* ${onto} ${tree} --`))
+      if (paths) assertPartDiffs(prompt, pathspecs(paths), [`${base} ${oldTree}`, `${onto} ${tree}`, `${base}..${onto}`, `${base} ${onto}`])
+      else assert.match(prompt, new RegExp(`Whole diff for context: git diff .* ${onto} ${tree} --`))
       assert.ok(prompt.includes(`git log ${base}..${onto} --`))
       assert.match(prompt, /where the new base commits meet the lane change/)
       assert.doesNotMatch(prompt, new RegExp(`Assignment range:.*${oldTree} ${tree}`))
+
+      if (route !== 'prediction' && route !== 'precheck') continue
+      const first = { ...request, reviewContinuity: undefined }
+      const standard = { spec: { ...next.spec, shape: 'standard' } }
+      const firstPrompt = render(standard, first)
+      if (paths) assertPartDiffs(firstPrompt, pathspecs(paths), [`${assignment.base} ${assignment.tree}`])
+      else if (assignment) assert.match(firstPrompt, new RegExp(`Whole diff for context: git diff .* ${onto} ${tree} --\\n`))
+      else assert.match(firstPrompt, /No earlier reviewed tree is given: review the whole diff\./)
+
+      if (assignment?.id !== 'part-1') continue
+      for (const [mode, ranges] of [
+        [{ deltaReview: { baseTree: oldTree } }, [oldTree]],
+        [{ reserveReview: { baseTree: oldTree } }, [oldTree]],
+        [{ recheckReview: { reviewed: oldHead, onto, rebased: head } }, [`${oldHead}^ ${oldHead}`, `${onto} ${head}`, `${oldHead}^ ${onto}`]],
+        [{ reviewBase: base }, [base]],
+      ]) assertPartDiffs(render(standard, { ...first, ...mode }), pathspecs(paths), [...ranges, `${assignment.base} ${assignment.tree}`])
     }
     assert.deepEqual(requestRows(next).map((row) => row.reviewContinuity), turns.map(() => ({ scope: 'continuity' })))
     const move = next.rows.find((row) => route === 'precheck' ? row.event === 'pre-check-base-move' : row.event === 'conflict-prediction' && row.result === 'conflict')
@@ -3132,7 +3161,9 @@ test('a green finish run writes a fused report and a finish-ready row with the m
       const prompt = render(fallback, request)
       assert.match(prompt, /## Full review/)
       assert.match(prompt, /A must-fix may be anywhere in the lane diff/)
-      assert.match(prompt, new RegExp(`Whole diff for context: git diff .* ${onto} ${tree} --`))
+      const assignment = request.reviewAssignment
+      if (assignment?.paths) assertPartDiffs(prompt, pathspecs(assignment.paths), [`${assignment.base} ${assignment.tree}`])
+      else assert.match(prompt, new RegExp(`Whole diff for context: git diff .* ${onto} ${tree} --`))
     }
   }
   assert.deepEqual(requestRows(split).map((row) => row.reviewContinuity), Array(3).fill({ scope: 'full', reason: 'no-snapshot' }))
@@ -3181,7 +3212,7 @@ test('a green finish run writes a fused report and a finish-ready row with the m
 
   const smallStat = '1\t1\tlib/a.mjs\0'
   const wholeBase = 'c'.repeat(40), firstTree = 'e'.repeat(40), repairedTree = 'f'.repeat(40)
-  for (const [stat, expected] of [[smallStat, []], [splitStat, splitAssignments]]) {
+  for (const [stat, expected] of [[smallStat, []], ['5\t0\tlib/a.mjs\0', []], [splitStat, splitAssignments]]) {
     const repair = fakes({ ...splitOptions, review: 1,
       checkedTree: answers({ ...green(), stdout: firstTree }, { ...green(), stdout: repairedTree }) })
     const numstat = [], run = repair.deps.run
@@ -3199,9 +3230,45 @@ test('a green finish run writes a fused report and a finish-ready row with the m
     })) : [undefined])
     for (const request of rereviews) {
       assert.equal(Object.hasOwn(request, 'deltaReview'), false)
-      assert.match(render(repair, request), new RegExp(`Lane change: git diff .* ${firstTree} ${repairedTree} --`))
+      const prompt = render(repair, request), paths = request.reviewAssignment?.paths
+      assert.match(prompt, new RegExp(`Lane change: git diff .* ${firstTree} ${repairedTree} --`))
+      if (paths) assertPartDiffs(prompt, pathspecs(paths), [`${firstTree} ${repairedTree}`])
+      else assert.match(prompt, new RegExp(`Whole diff for context: git diff .* ${wholeBase} ${repairedTree} --`))
     }
   }
+
+  const parent = "cli/it's [x]*.mjs", child = `${parent}/new.mjs`, sibling = `${parent}/other.mjs`
+  write(parent, 'file\n')
+  const before = commit('file entry')
+  unlinkSync(join(cwd, parent))
+  mkdirSync(join(cwd, parent))
+  write(child, 'assigned child\n'); write(sibling, 'unassigned child\n'); write("cli/it's xyz.mjs", 'glob neighbor\n')
+  const after = commit('directory entries')
+  git('rm', '-qr', '--', parent)
+  mkdirSync(join(cwd, parent))
+  const [linkBefore, linkAfter] = [before, after].map((oid) => {
+    git('update-index', '--add', '--cacheinfo', `160000,${oid},${parent}`)
+    return commit('submodule pointer')
+  })
+  const part = split.requests.find(({ reviewAssignment }) => reviewAssignment?.id === 'part-1')
+  const renderRange = (base, tree, paths) => render(split, { ...part, reviewContinuity: undefined,
+    reviewAssignment: { ...part.reviewAssignment, base, tree, paths } })
+  for (const [base, tree, assignments = [[parent], [child], [parent, child]]] of [
+    [before, after], [after, before], [linkBefore, linkAfter, [[parent]]], [linkAfter, after], [after, linkAfter],
+  ]) {
+    for (const paths of assignments) {
+      const command = /^Assignment range: (git diff .+)$/m.exec(renderRange(base, tree, paths))?.[1]
+      const permission = readOnlyCommandResult(command, { seatRoot: cwd })
+      assert.equal(permission.allowed, true, permission.reason)
+      const names = execFileSync('/bin/sh', ['-c', command.replace('git diff ', 'git diff --name-only -z ')], { cwd, encoding: 'utf8' })
+      assert.deepEqual(names.split('\0').filter(Boolean).sort(), paths)
+    }
+  }
+  const oddPaths = [parent, 'cli/line\nbreak.mjs', 'cli/carriage\rreturn.mjs']
+  const oddPrompt = renderRange(before, after, oddPaths)
+  assert.doesNotMatch(oddPrompt, /\bgit (?:diff|log) /)
+  assert.ok(oddPrompt.includes(`Assignment range: assigned file entries at ${before} and ${after}`))
+  assert.ok(oddPrompt.includes(`Assigned paths: ${JSON.stringify(oddPaths)}`))
 })
 
 // MUTATION: drop the seat-escalated branch and the question stops round-bound.

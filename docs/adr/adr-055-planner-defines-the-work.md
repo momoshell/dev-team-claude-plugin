@@ -551,13 +551,17 @@ cleanup cannot be proven.
 move or builder-resolved conflict, start the next reviewer turn with changes
 since its last accepted, complete review. Compare the lane's patches against
 their own bases and show new base commits separately. Check where they meet.
-Size and split on the lane change, keep the whole diff for context, and allow
-must-fixes anywhere in it. Fall back to a full review if the snapshot is
-missing, unreadable or the comparison cannot be measured. The reviewer envelope
-row records scope and any fallback reason. A resolved publishing conflict on
-a moved base cannot reuse the reviewer's earlier pass, even on the same checked
-tree. Round counts, tech-lead behavior and clean publishing rechecks stay as
-before. [ADR-051](adr-051-finish-shape.md) applies the same reviewer scope to
+Size and split on the lane change, and allow must-fixes anywhere in the lane
+diff. The seam and unsplit turns keep the whole diff for context. Parts read
+only assigned paths and check other code only for a caller, callee or contract
+of assigned code. For earlier findings in Feedback, reviewers may also read
+their locations and the code needed to carry or close them (#2897). Fall back
+to a full review if the snapshot is missing, unreadable or the comparison
+cannot be measured. The reviewer envelope row records scope and any fallback
+reason. A resolved publishing conflict on a moved base cannot reuse the
+reviewer's earlier pass, even on the same checked tree. Round counts, tech-lead
+behavior and clean publishing rechecks stay as before.
+[ADR-051](adr-051-finish-shape.md) applies the same reviewer scope to
 post-build returns.
 
 ## Amendment 2026-11-21: proof-only recheck after a disjoint publishing rebase (#2532)

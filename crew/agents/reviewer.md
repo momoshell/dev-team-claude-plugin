@@ -16,6 +16,8 @@ This charter is for ordinary verdicts. After a pass and local checks on a build 
 
 Read the granted `code-less` skill before reviewing, and apply its ladder and preservation rule. Read every skill granted for the lane before reviewing.
 
+Search with your `Grep` tool (`grep` on pi). If a search needs Bash, run `git grep -n --untracked <pattern>` from the worktree root, with no `cd` in the same call. Never run `grep -r` over the root: it reads ignored build output, which can take many minutes.
+
 When given a `## Review assignment`, apply the full-read, requirement, failure-mode, test-diff and coverage rules only to that assignment. On a part, read each assigned file in full, using the prompt's lookup refs for deleted files. For that part, read other code only to check a caller, callee or contract of assigned code. For earlier findings in Feedback, you may also read their locations and the code needed to carry or close them. On the seam assignment, use the whole diff for context, read what you need to check cross-part behaviour and do not report local defects unless the prompt allows must-fixes anywhere in the lane diff. The five-finding cap is per assignment. Carry or close only earlier findings given to you, under their original IDs.
 
 Scout rule: when answering a question means reading many files or an area the brief's Context does not name, ask a `scout` that question instead of reading it all yourself, then read only what its findings cite. This does not replace the full read of assigned paths.

@@ -1,7 +1,46 @@
+import { processIdentities } from './process-identities.mjs'
+
 const ACP_PS_TIMEOUT_MS = 1000
 const ACP_KILL_PROOF_MS = 5000
 
-export function proveGroupDead({ pid, probeMarker, hasGroupMarker, hasExitMarker, kill, spawnSync, now, sleep, pollMs, liveness: LIVENESS }) {
+// What the group kill may miss: members of the seat group, which can leave it at any moment before the kill, and
+// processes outside it whose parents lead back into it, which the kill would reparent out of reach.
+// `anchored` is shown both scans and vouches that the group numbered after the wrapper pid is still the seat's.
+// Call before the group SIGKILL. The returned function signals the survivors after it and reports what it did.
+export function descendantSweep({ pgid, anchored, spawnSync, kill, io }) {
+  const identities = processIdentities({ spawnSync, timeout: ACP_PS_TIMEOUT_MS, ...io })
+  const rows = identities.snapshot()
+  // Rows are read one at a time, so a pid reused mid-scan can splice in a stranger. A second look must agree.
+  const again = rows && identities.snapshot()
+  const unswept = !again ? 'unreadable-table' : anchored(rows, again) ? null : 'unproven-leader'
+  const held = (row) => again.get(row.pid)?.identity === row.identity
+  const recorded = unswept ? [] : [...rows.values()].filter((row) => {
+    if (row.pid === pgid) return false
+    // Membership of the wrapper's group is proof enough, so a reparented member needs no parent chain.
+    if (row.pgid === pgid) return held(row)
+    const seen = new Set()
+    for (let at = row; !seen.has(at.pid);) {
+      const parent = rows.get(at.ppid)
+      if (!parent || parent.started > at.started || !held(at) || again.get(at.pid).ppid !== at.ppid) return false
+      if (parent.pgid === pgid) return held(parent)
+      seen.add(at.pid)
+      at = parent
+    }
+    return false
+  })
+  return () => {
+    if (unswept) return { unswept }
+    let signalled = 0
+    // Each pid is signalled only while it still reads as the recorded process.
+    for (const { pid, identity } of recorded) {
+      if (identities.readIdentity(pid) !== identity) continue
+      try { kill(pid, 'SIGKILL'); signalled += 1 } catch {}
+    }
+    return { recorded: recorded.length, signalled, skipped: recorded.length - signalled }
+  }
+}
+
+export function proveGroupDead({ pid, probeMarker, hasGroupMarker, hasExitMarker, kill, spawnSync, now, sleep, pollMs, liveness: LIVENESS, reap = null }) {
   const pgid = Number(pid)
   if (!Number.isSafeInteger(pgid) || pgid <= 1) return { liveness: LIVENESS.UNKNOWN, reason: 'invalid-pgid' }
 
@@ -61,6 +100,13 @@ export function proveGroupDead({ pid, probeMarker, hasGroupMarker, hasExitMarker
     if (proof.liveness === LIVENESS.DEAD) return proof
     sleep(pollMs)
   }
-  try { kill(-pgid, 'SIGKILL') } catch (err) { if (err?.code === 'ESRCH') return { liveness: LIVENESS.DEAD, reason: 'signal-esrch' } }
-  return probeBounded(ACP_KILL_PROOF_MS)
+  // The caller passes `reap` only while the wrapper is unreaped, so its pid still names this group and no other.
+  // The wrapper may have exited, but a process found under its pid must still be it.
+  const anchored = (rows) => { const leader = rows.get(pgid); return !leader || (leader.ppid === reap.parent && leader.pgid === pgid) }
+  const sweep = reap && descendantSweep({ pgid, anchored, spawnSync, kill, io: reap.io })
+  let proof = null
+  try { kill(-pgid, 'SIGKILL') } catch (err) { if (err?.code === 'ESRCH') proof = { liveness: LIVENESS.DEAD, reason: 'signal-esrch' } }
+  proof ??= probeBounded(ACP_KILL_PROOF_MS)
+  // The group's result is already settled, so the sweep only adds its report.
+  return sweep ? { ...proof, descendants: sweep() } : proof
 }

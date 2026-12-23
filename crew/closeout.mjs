@@ -19,7 +19,7 @@ import { publishedOpenPoints } from './finish.mjs'
 import { CLOSEOUT_MODE_FILE, createLeanSource, journalState, readCloseoutMode } from './lean-source.mjs'
 import { baseCiCheck, stateless, supersededReturn } from './lean-journal-order.mjs'
 import { GIT_STATUS_ARGS, HEX_OID, LANE, RUN_OPTIONS, fileHistory, findingLine, githubRepo as repoOf, handReviewLabel, isObject, openFindingsLine, outwardLine, outwardReportNote, parseJournalRows, readGitCommonDir, refMissing, sleepSync, terminalLine, validOid, within } from './lane-core.mjs'
-import { reapLaneSeats } from './seat-reap.mjs'
+import { reapLaneSeats, stoppedSeatLine } from './seat-reap.mjs'
 import { reapWorktreeProcesses } from './worktree-processes.mjs'
 import { parsePrUrl, publicationRepairMessage, unrecordedPublication } from './record-pr.mjs'
 import { deadRun, openTail, parsePidRecord, probeAlive } from './run-pid.mjs'
@@ -84,7 +84,7 @@ function branchAt(run, prefix, ref, env) {
   refuse(`could not check branch ${ref.slice(11)} in ${prefix.at(-1)}`)
 }
 
-function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), archiveRoot, stdout, run = defaultRun, renameSync: rename = renameSync, mkdirSync: mkdir = mkdirSync, appendFileSync: append = appendFileSync, alive = probeAlive, kill = process.kill, sleep = sleepSync, now = Date.now } = {}) {
+function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), archiveRoot, stdout, run = defaultRun, renameSync: rename = renameSync, mkdirSync: mkdir = mkdirSync, appendFileSync: append = appendFileSync, alive = probeAlive, kill = process.kill, sleep = sleepSync, now = Date.now, processIdentityIO } = {}) {
   if (typeof lane !== 'string' || !LANE.test(lane)) refuse('lane must be a lean lane slug')
   const archive = archiveRoot ?? join(dirname(root), '.crew-journal-archive')
   const laneDir = join(root, `dt-${lane}`)
@@ -251,7 +251,7 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
     }
     // A proven prelaunch orphan has no publication and is moved without changing its inventory.
     if (!orphanSource) stageCloseoutMode({ lane, laneDir, dir, taskDir, archivedDir, discard, pr, head: view?.headRefOid })
-    const { checkpointOutcome, reaped } = reapAndRemove({ lane, dir, worktree, taskDir, receipt, journal, text, absent, orphanSource, ...verified, readRegular, append, alive, kill, run, sleep, now, stdout, git, env })
+    const { checkpointOutcome, reaped } = reapAndRemove({ lane, dir, worktree, taskDir, receipt, journal, text, absent, orphanSource, ...verified, readRegular, append, alive, kill, run, sleep, now, processIdentityIO, stdout, git, env })
     archiveLane({ laneDir, archivedDir, orphanSource, orphanRepo, worktree, receipt, starterStopped, checkOwners, journal, journalBytes, notStopped, rename })
     moved = true
     return { lane, pr, worktree, archivedDir, absent, tip: verified.tip, branch: verified.branch, checkpointOutcome, ...reaped, points, history, replayError }
@@ -470,7 +470,7 @@ function fastForwardMerged({ at, tip, merged, lane, laneRef, pr, context, worktr
   }
 }
 
-function reapAndRemove({ lane, dir, worktree, taskDir, receipt, journal, text, absent, orphanSource, commonDir, recordApproval, removePath, repo, branch, force, readRegular, append, alive, kill, run, sleep, now, stdout, git, env }) {
+function reapAndRemove({ lane, dir, worktree, taskDir, receipt, journal, text, absent, orphanSource, commonDir, recordApproval, removePath, repo, branch, force, readRegular, append, alive, kill, run, sleep, now, processIdentityIO, stdout, git, env }) {
   let checkpoint
   const saveCheckpoint = () => {
     const { checkpoint: saved, checkpointReason } = captureCheckpoint({ lane, cwd: worktree, taskDir: realpathSync(taskDir), reuseFrom: commonDir })
@@ -491,7 +491,7 @@ function reapAndRemove({ lane, dir, worktree, taskDir, receipt, journal, text, a
     for (const { pid, cwd } of processes.cwdOnly) stdout(`process PID ${pid}: cwd only, left running: ${printable(cwd)}\n`)
     if (!processes.cwdsChecked) stdout('working directories not checked\n')
   }
-  const reaped = orphanSource ? { stopped: [], unproven: [] } : reapLaneSeats({ dir, alive, kill, spawnSync: run, sleep, now })
+  const reaped = orphanSource ? { stopped: [], unproven: [] } : reapLaneSeats({ dir, alive, kill, spawnSync: run, sleep, now, processIdentityIO })
   if (force) {
     saveCheckpoint()
     const row = { event: 'closeout-checkpoint', lane, at: now(), checkpoint }
@@ -550,13 +550,13 @@ export function main(argv = process.argv.slice(2), deps = {}) {
     return 2
   }
   try {
-    const done = closeoutLane({ lane, discard: extra.length === 1, root: d.root, archiveRoot: d.archiveRoot, stdout: d.stdout, run: d.run, renameSync: d.renameSync, mkdirSync: d.mkdirSync, appendFileSync: d.appendFileSync, alive: d.alive, kill: d.kill, sleep: d.sleep, now: d.now })
+    const done = closeoutLane({ lane, discard: extra.length === 1, root: d.root, archiveRoot: d.archiveRoot, stdout: d.stdout, run: d.run, renameSync: d.renameSync, mkdirSync: d.mkdirSync, appendFileSync: d.appendFileSync, alive: d.alive, kill: d.kill, sleep: d.sleep, now: d.now, processIdentityIO: d.processIdentityIO })
     const removal = !done.absent ? `removed ${done.worktree}, deleted branch ${lane} (was ${done.tip})`
       : done.branch === 'deleted' ? `worktree ${done.worktree} already absent; deleted branch ${lane} (was ${done.tip})`
       : done.branch === 'absent' ? `worktree ${done.worktree} and branch ${lane} already absent`
       : `worktree ${done.worktree} already absent; branch ${lane} not checked`
     d.stdout(`${extra.length ? 'discarded' : 'closed out'} ${lane}: ${removal}, archived to ${done.archivedDir}; checkpoint ref ${done.checkpointOutcome}\n`)
-    for (const record of done.stopped) d.stdout(`stopped seat ${record.role} pgid ${record.pgid}\n`)
+    for (const record of done.stopped) d.stdout(`${stoppedSeatLine(record)}\n`)
     for (const record of done.unproven) d.stdout(`seat ${record.role}${record.pgid == null ? '' : ` pgid ${record.pgid}`}: not proven stopped\n`)
     if (!extra.length) {
       const { points, history, replayError } = done

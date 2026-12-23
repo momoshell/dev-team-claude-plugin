@@ -1,10 +1,14 @@
 import { lstatSync, readdirSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
+import { descendantSweep } from './acp/group-proof.mjs'
 import { isObject, within } from './lane-core.mjs'
+
+export const stoppedSeatLine = ({ role, pgid, unswept }) => `stopped seat ${role} pgid ${pgid}`
+  + (unswept ? `; shell commands outside the seat's group were not checked and may still be running (${unswept})` : '')
 
 // A historical marker binds the record, but only the current leader's command and
 // start time can distinguish it from a group which later reused the same pgid.
-export function reapLaneSeats({ dir, alive, kill, spawnSync, sleep, now }) {
+export function reapLaneSeats({ dir, alive, kill, spawnSync, sleep, now, processIdentityIO, reaperPid = process.pid }) {
   const stopped = [], unproven = [], records = [], groups = new Map()
   const unreadable = (path) => unproven.push({ role: path, pgid: null })
   const list = (path) => {
@@ -66,6 +70,15 @@ export function reapLaneSeats({ dir, alive, kill, spawnSync, sleep, now }) {
       return Number.isFinite(start) && start >= Math.min(marker.startedAt, marker.owner.startedAt) - 2000 && start <= marker.at + 2000 && (command.includes(record.file) || command.includes(marker.dir))
     })
   }
+  // This process was running when it verified a leader before TERM, so a group member older than it was there then
+  // too and the number still names that group, even once the leader has exited.
+  const witnessed = (pgid) => (rows, again) => {
+    const self = rows.get(reaperPid)
+    const older = (row) => row.pgid === pgid && row.started < self?.started
+    // Whatever holds the leader's pid must be such a member itself.
+    if ([rows.get(pgid), again.get(pgid)].some((leader) => leader && !older(leader))) return false
+    return [...rows.values()].some((row) => older(row) && again.get(row.pid)?.identity === row.identity && again.get(row.pid).pgid === pgid)
+  }
   const seen = new Set()
   for (const record of records) {
     const { role, pgid } = record
@@ -80,7 +93,12 @@ export function reapLaneSeats({ dir, alive, kill, spawnSync, sleep, now }) {
     state = probe(record)
     if (state === 'dead') continue
     if (state !== 'alive') { unproven.push({ role, pgid }); continue }
+    let sweep = null
     for (const signal of ['SIGTERM', 'SIGKILL']) {
+      // A Claude seat runs shell commands in their own groups, so record them before the group kill orphans them.
+      if (signal === 'SIGKILL' && record.marker.reapDescendants === true) {
+        sweep = descendantSweep({ pgid, anchored: witnessed(pgid), spawnSync, kill, io: processIdentityIO })
+      }
       try { kill(-pgid, signal) } catch (error) { if (error?.code === 'ESRCH') { state = 'dead'; break } }
       const deadline = now() + 5000
       for (let poll = 0; poll <= 200 && now() < deadline; poll++) {
@@ -90,7 +108,9 @@ export function reapLaneSeats({ dir, alive, kill, spawnSync, sleep, now }) {
       }
       if (state !== 'alive') break
     }
-    ;(state === 'dead' ? stopped : unproven).push({ role, pgid })
+    const unswept = sweep?.().unswept
+    if (state === 'dead') stopped.push({ role, pgid, ...(unswept ? { unswept } : {}) })
+    else unproven.push({ role, pgid })
   }
   return { stopped, unproven }
 }

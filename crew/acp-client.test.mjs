@@ -10,6 +10,7 @@ import * as journalOrder from './lean-journal-order.mjs'
 import {
   ACP_UPDATE_KINDS, acpClient, acpSeatPaths,
 } from './acp-client.mjs'
+import { reapLaneSeats } from './seat-reap.mjs'
 
 // MUTATION: re-add reprove.
 test('acpClient exposes no prompt, resumeSession or reprove', () => {
@@ -541,37 +542,76 @@ test('import boundary rejects comment-separated package and nonliteral imports',
 })
 
 // A seat whose leader already exited (marker written) while `group` says what the rest of its process group is doing.
-function exitedLeader({ group = 'live', dies = null, afterSignal = 'gone' }) {
+// `table` rows are `[pid, ppid, pgid, started, inode]` behind either identity reader; `rescan` is what a second scan
+// finds, `later` what a re-read after the kill finds, `child` what Node knows of the wrapper's exit, and `leaderLeaves`
+// that a reap no longer finds the leader once the table has been read.
+function exitedLeader({ group = 'live', dies = null, afterSignal = 'gone', reap = true, platform = 'linux', table = [], later = {}, rescan = {}, child = {}, nspid = '900', unreadable = false, killThrows = false, leaderLeaves = false }) {
   const root = scratchDir('acp-liveness-')
-  const acpRoot = join(root, 'acp')
   const runtimeRoot = join(root, 'seat-runtime')
+  const acpRoot = join(runtimeRoot, 'acp-seat-test', 'acp')
   const paths = acpSeatPaths(acpRoot, 'builder', runtimeRoot)
+  const journal = []
   const signals = []
+  const events = []
+  const timeouts = []
   let clock = 0
   let state = group
-  const api = acpClient({
-    launch: { bin: '/bin/false', args: [], env: {} }, dir: acpRoot, cwd: root,
-    deps: {
-      pid: 900, spawn: () => { writeFileSync(paths.pgid, '901'); writeFileSync(paths.exit, '0'); return { pid: 901, unref() {} } },
+  let killed = false
+  let scans = 0
+  const scan = () => { scans += 1; events.push('snapshot') }
+  const lost = () => unreadable === 'rescan' ? scans > 1 : unreadable === true
+  const row = (pid) => {
+    if (unreadable === 'every row') return
+    if (killed && Object.hasOwn(later, pid)) return later[pid]
+    const seen = scans > 1 && Object.hasOwn(rescan, pid) ? rescan[pid] : table.find(([id]) => id === pid)
+    // The group SIGKILL ends whatever is still in the group.
+    return killed && seen?.[2] === 901 ? undefined : seen
+  }
+  const reread = (pid) => { if (killed) events.push(`read ${pid}`); return row(pid) }
+  const procfs = {
+    readdirSync: () => { scan(); if (lost()) throw new Error('EACCES'); return ['self', ...table.map(([pid]) => String(pid))] },
+    openSync: (path) => { const pid = Number(path.split('/')[2]); if (!reread(pid)) throw new Error('ENOENT'); return pid },
+    fstatSync: (pid) => ({ ino: row(pid)[4] ?? pid }),
+    readFileSync: (pid) => { if (pid === '/proc/self/status') return `Name:\tnode\nNSpid:\t${nspid}\n`; const [, ppid, pgid, started] = row(pid); return `${pid} (a) b) S ${ppid} ${pgid} ${'0 '.repeat(16)}${started} 0\n` },
+    closeSync: () => {},
+  }
+  const darwinHelper = (args, { timeout }) => {
+    const only = args.slice(2).map(Number)
+    timeouts.push(timeout)
+    if (!only.length) scan()
+    if (lost()) return { status: null, error: Object.assign(new Error('timed out'), { code: 'ETIMEDOUT' }) }
+    const found = only.length ? only.map(reread) : table.map(([pid]) => row(pid))
+    return { status: 0, stdout: found.filter(Boolean).map((fields) => `${fields.slice(0, 4).join(' ')}\n`).join('') }
+  }
+  const [day, month, date, year, time] = new Date(0).toString().split(' ')
+  const leaderLine = () => leaderLeaves && scans > 0 ? '' : `901 901 ${day} ${month} ${date} ${time} ${year} sh -c pgid=${paths.pgid}\n`
+  const deps = {
+      processIdentityIO: { platform, fs: procfs },
+      pid: 900, spawn: () => { writeFileSync(paths.pgid, '901'); writeFileSync(paths.exit, '0'); return { pid: 901, unref() {}, ...child } },
       openSync: () => 7, writeSync: () => {}, closeSync: () => {}, seatCommandRoot: runtimeRoot,
       kill: (target, signal) => {
+        if (signal !== 0) events.push(`${signal} ${target}`)
         if (target !== -901) return true
         if (signal !== 0) {
           signals.push([signal, clock])
+          killed ||= signal === 'SIGKILL'
           if (signal === dies) state = afterSignal
+          if (killThrows && signal === 'SIGKILL') { state = 'gone'; throw Object.assign(new Error('no such process'), { code: 'ESRCH' }) }
           return true
         }
         if (state === 'gone') throw Object.assign(new Error('no such process'), { code: 'ESRCH' })
         if (state === 'eperm' || state === 'eio') throw Object.assign(new Error(state), { code: state.toUpperCase() })
         return true
       },
-      spawnSync: () => ({ status: 0, stdout: state === 'gone' ? '' : state === 'zombie' ? '901 Zs\n901 Z\n' : '901 Zs\n901 S\n' }),
-      now: () => clock++, sleep: (ms) => { clock += ms }, log: () => {},
-    },
-  })
+      spawnSync: (command, args, options) => command !== 'ps' ? darwinHelper(args, options)
+        : args.includes('-ww') ? { status: 0, stdout: leaderLine() }
+          : { status: 0, stdout: state === 'gone' ? '' : state === 'zombie' ? '901 Zs\n901 Z\n' : '901 Zs\n901 S\n' },
+      now: () => clock++, sleep: (ms) => { clock += ms }, log: (entry) => journal.push(entry),
+  }
+  const api = acpClient({ launch: { bin: '/bin/false', args: [], env: {} }, dir: acpRoot, cwd: root, reapDescendants: reap, deps })
   api.start()
   writeFileSync(paths.fifo, '')
-  return { api, paths, signals, root, get clock() { return clock }, end() { state = 'gone' }, cleanup() { rmSync(root, { recursive: true, force: true }) } }
+  return { api, deps, journal, paths, signals, events, timeouts, root, get clock() { return clock }, end() { state = 'gone' }, cleanup() { rmSync(root, { recursive: true, force: true }) } }
 }
 
 test('RW2 a teardown signals what remains of the seat group after the leader exits, TERM then KILL', () => {
@@ -589,9 +629,83 @@ test('RW2 a teardown signals what remains of the seat group after the leader exi
       assert.deepEqual(run.api.close(), { outcome: 'proven', reason }, label)
       const elapsed = run.clock - started
       if (!expected.includes('SIGKILL')) assert.ok(elapsed < 500, `${label}: close took ${elapsed} client ms`)
+      if (!expected.includes('SIGKILL')) assert.ok(!run.events.includes('snapshot'), `${label}: no ancestry read without force`)
       assert.deepEqual(run.signals.map(([signal]) => signal), expected, label)
       if (expected.includes('SIGKILL')) assert.ok(run.signals[1][1] - run.signals[0][1] >= 5000, 'KILL must follow the TERM grace')
     } finally { run.cleanup() }
+  }
+
+  // The forced kill also reaches the seat's verified descendants outside its group, and group members that leave it.
+  const tree = [[901, 900, 901, 10], [902, 901, 901, 20], [903, 902, 903, 30], [904, 903, 904, 40], [800, 1, 800, 15]]
+  // 903 while it is still in the seat group.
+  const joined = tree.map((fields) => fields[0] === 903 ? [903, 902, 901, 30] : fields)
+  const all = ['read 902', 'read 903', 'SIGKILL 903', 'read 904', 'SIGKILL 904']
+  const proven = { outcome: 'proven', reason: 'exit-marker' }
+  for (const platform of ['linux', 'darwin']) {
+    // A reused pid: the same start tick under a new procfs inode on Linux, a new unique id on macOS.
+    const reused = ([pid, ppid, pgid, started]) => [pid, ppid, pgid, platform === 'linux' ? started : started + 1, 77]
+    // An exited wrapper stays a zombie row on Linux and is absent on macOS; claude is then a child of pid 1.
+    const orphaned = [...(platform === 'linux' ? [tree[0]] : []), [902, 1, 901, 20], ...tree.slice(2)]
+    // `scans` counts whole-table reads before the group kill.
+    for (const [label, options, scans, extra, result = proven, unswept] of [
+      ['nested off-group descendants', {}, 2, all],
+      ['wrapper exited and claude reparented', { table: orphaned }, 2, all],
+      ['a group member leaves between the scans', { table: joined, rescan: { 903: tree[2] } }, 2, all],
+      ['a group member leaves after both scans', { later: { 902: [902, 901, 902, 20] } }, 2, ['read 902', 'SIGKILL 902', ...all.slice(1)]],
+      ['a reparented group member leaves', { table: joined, rescan: { 903: [903, 1, 901, 30] }, later: { 903: [903, 1, 903, 30] } }, 2, all],
+      ['a group member gone by the second scan', { rescan: { 902: null } }, 2, []],
+      ['reused and vanished pids', { later: { 902: reused([902, 901, 902, 20]), 903: reused(tree[2]), 904: null } }, 2, ['read 902', 'read 903', 'read 904']],
+      ['a stranger reparented mid-scan', { table: [...tree, [950, 902, 950, 20]], rescan: { 950: [950, 1, 950, 20] } }, 2, all],
+      ['a parent pid reused mid-scan', { rescan: { 902: reused(tree[1]) } }, 2, []],
+      ['missing, contradictory and cyclic ancestry', { table: [tree[0], tree[2], tree[3], [905, 901, 905, 5], [906, 907, 906, 50], [907, 906, 907, 50]] }, 2, []],
+      ['wrapper pid held by another parent', { table: [[901, 1, 901, 10], ...tree.slice(1)] }, 2, [], proven, 'unproven-leader'],
+      ['wrapper already reaped, exited', { child: { exitCode: 0 } }, 0, []],
+      ['wrapper already reaped, signalled', { child: { signalCode: 'SIGHUP' } }, 0, []],
+      ['procfs of an outer PID namespace', { nspid: '5000\t900' }, ...(platform === 'linux' ? [0, [], proven, 'unreadable-table'] : [2, all])],
+      ['unreadable table', { unreadable: true }, 1, [], proven, 'unreadable-table'],
+      ['unreadable second scan', { unreadable: 'rescan' }, 2, [], proven, 'unreadable-table'],
+      ['a scan with no readable row', { unreadable: 'every row' }, 1, [], proven, 'unreadable-table'],
+      ['group gone at SIGKILL', { killThrows: true }, 2, all, { outcome: 'proven', reason: 'signal-esrch' }],
+      ['group outlives the proof', { dies: null }, 2, all, { outcome: 'failed', reason: 'probe' }],
+      ['not opted in', { reap: false }, 0, []],
+    ]) {
+      const run = exitedLeader({ dies: 'SIGKILL', platform, table: tree, ...options })
+      try {
+        assert.deepEqual(run.api.close(), result, `${platform}: ${label}`)
+        assert.deepEqual(run.events, ['SIGTERM -901', ...Array(scans).fill('snapshot'), 'SIGKILL -901', ...extra], `${platform}: ${label}`)
+        assert.ok(run.timeouts.every((timeout) => timeout === 1000), `${platform}: ${label}: each helper call is bounded`)
+        const reads = extra.filter((event) => event.startsWith('read ')).length, signalled = extra.length - reads
+        const report = options.reap === false || options.child ? undefined : unswept ? { unswept } : { recorded: reads, signalled, skipped: reads - signalled }
+        assert.deepEqual(run.journal.find((entry) => entry.acp_teardown).acp_teardown.descendants, report, `${platform}: ${label}: journaled sweep`)
+      } finally { run.cleanup() }
+    }
+
+    // A reap of the dead run sweeps the same way. Its own row, 700, dates the group: a member older than the reaper
+    // was there when the reaper verified the wrapper, so the wrapper may have exited since.
+    const self = [700, 1, 700, 25]
+    const dead = [self, [901, 1, 901, 10], ...tree.slice(1)]
+    const gone = [self, [902, 1, 901, 20], ...tree.slice(2)]
+    const younger = [self, [902, 1, 901, 27], ...tree.slice(2)]
+    for (const [label, options, scans, extra, unswept] of [
+      ['reaped after a dead run', {}, 2, all],
+      ['reaped, wrapper gone before the scans', { table: gone, leaderLeaves: true }, 2, all],
+      ['reaped, wrapper gone between the scans', { rescan: { 901: null, 902: [902, 1, 901, 20] } }, 2, all],
+      ['reaped, only younger members left', { table: younger }, 2, [], 'unproven-leader'],
+      ['reaped, wrapper pid held outside the group', { table: [[901, 1, 800, 28], ...gone] }, 2, [], 'unproven-leader'],
+      ['reaped, wrapper pid leads a younger group', { table: [[901, 1, 901, 28], ...gone] }, 2, [], 'unproven-leader'],
+      ['reaped, older member leaves between the scans', { table: gone, rescan: { 902: [902, 1, 902, 20] } }, 2, [], 'unproven-leader'],
+      ['reaped, older member replaced between the scans', { table: gone, rescan: { 902: reused([902, 1, 901, 20]) } }, 2, [], 'unproven-leader'],
+      ['reaped, own row unreadable', { table: dead.slice(1) }, 2, [], 'unproven-leader'],
+      ['reaped, unreadable table', { unreadable: true }, 1, [], 'unreadable-table'],
+      ['reaped, not opted in', { reap: false }, 0, []],
+    ]) {
+      const run = exitedLeader({ dies: 'SIGKILL', platform, table: dead, ...options })
+      try {
+        const reaped = reapLaneSeats({ dir: run.root, alive: () => false, reaperPid: 700, ...run.deps })
+        assert.deepEqual(reaped, { stopped: [{ role: 'builder', pgid: 901, ...(unswept ? { unswept } : {}) }], unproven: [] }, `${platform}: ${label}`)
+        assert.deepEqual(run.events, ['SIGTERM -901', ...Array(scans).fill('snapshot'), 'SIGKILL -901', ...extra], `${platform}: ${label}`)
+      } finally { run.cleanup() }
+    }
   }
 })
 

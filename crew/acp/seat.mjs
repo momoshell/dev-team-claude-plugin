@@ -567,7 +567,7 @@ async function runSeat({ definition, cwd, taskDir, briefPath, planPath, prompt, 
       ...deps.clientDeps,
     }
     client = (deps.clientFactory ?? acpClient)({
-      launch, dir: join(runtime, 'acp'), cwd: workdir, role, onPermission,
+      launch, dir: join(runtime, 'acp'), cwd: workdir, role, onPermission, reapDescendants: isClaude,
       onActivity({ at, permission }) {
         permissionWatch = promptActive && permission?.kind === 'allow_once' && permissionTool === 'edit'
           ? { at, remaining: budget.remaining() } : null

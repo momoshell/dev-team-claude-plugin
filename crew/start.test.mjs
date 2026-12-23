@@ -1764,7 +1764,7 @@ test('reads the fixed value', () => assert.equal(readFileSync(new URL('./a.txt',
   const exitDeadline = new AbortController()
   const exited = once(child, 'exit', { signal: exitDeadline.signal })
   void exited.catch(() => {})
-  let exitTimer
+  let exitTimer, passed = false
   try {
     if (child.pid) writeFileSync(leanPgid, String(child.pid))
     const signalAt = ready || borrowing ? readyPath : marker, until = Date.now() + 10_000
@@ -1794,15 +1794,25 @@ test('reads the fixed value', () => assert.equal(readFileSync(new URL('./a.txt',
     }
     assert.ok(!journal().some(({ event, status }) => event === 'verdict' && status === 'stopped'))
     if (ready) assert.equal(existsSync(snapshot), false, 'snapshot removed after SIGTERM')
+    passed = true
   } finally {
+    const unkilled = []
     for (const pgid of [child.pid, existsSync(warmPgid) && Number(readFileSync(warmPgid, 'utf8'))]) {
-      if (Number.isSafeInteger(pgid) && pgid > 1) {
-        try { process.kill(-pgid, 'SIGKILL') } catch (error) { if (error.code !== 'ESRCH') throw error }
+      if (!Number.isSafeInteger(pgid) || pgid <= 1) continue
+      // macOS answers EPERM for a group whose members are all still exiting; it reads ESRCH once they are reaped.
+      for (const until = Date.now() + 5000; ;) {
+        try { process.kill(-pgid, 'SIGKILL'); break } catch (error) {
+          if (error.code === 'ESRCH') break
+          if (error.code !== 'EPERM' || Date.now() >= until) { unkilled.push(`${error.code} for process group ${pgid}`); break }
+        }
+        await new Promise((wake) => setTimeout(wake, 20))
       }
     }
     exitTimer ??= setTimeout(() => exitDeadline.abort(), 1000)
     await exited.catch(() => {})
     clearTimeout(exitTimer)
+    // A failed body keeps its own error.
+    if (passed) assert.deepEqual(unkilled, [], 'cleanup could not kill a process group')
   }
 }
 

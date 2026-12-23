@@ -168,6 +168,23 @@ test('--abandon of a dead run stops its proven seat process groups and logs unpr
     assert.ok(Number.isFinite(last.at))
     assert.deepEqual({ ...last, at: 0 }, { event: 'finish-decision', lane: 'lane9', choice: 'abandon', at: 0, notesSha256: null })
   } finally { if (pgid) try { process.kill(-pgid, 'SIGKILL') } catch {} ; cleanup(f) }
+
+  const unswept = fixture({ rows: [{ event: 'stage-start', stage: 'build' }, builderRow, { event: 'verdict', status: 'reviewed' }] })
+  try {
+    writeFileSync(join(unswept.taskDir, 'run.pid'), '123\n')
+    const file = join(unswept.taskDir, '..', 'seat-runtime', 'acp-seat-test', 'acp', 'planner', 'pgid')
+    mkdirSync(join(file, '..'), { recursive: true })
+    writeFileSync(file, '999999')
+    const startedAt = Date.now()
+    writeFileSync(join(file, '..', '..', '.planner.active.json'), JSON.stringify({ phase: 'running', dir: join(file, '..'), startedAt, owner: { pid: 123, startedAt }, at: startedAt, pid: 999999, evidence: { kind: 'pgid', file }, reapDescendants: true }))
+    const date = new Date(startedAt).toString().split(' '), logs = []
+    let killed = false
+    await decideFinish({ lane: 'lane9', root: unswept.root, choice: 'abandon', deps: { alive: (pid) => pid !== 123, log: (line) => logs.push(line), sleep: () => {}, processIdentityIO: { platform: 'none' }, kill: (pid, signal) => {
+      killed ||= signal === 'SIGKILL'
+      if (signal === 0 && killed) throw Object.assign(new Error('gone'), { code: 'ESRCH' })
+    }, spawnSync: () => ({ status: 0, stdout: `999999 999999 ${date[0]} ${date[1]} ${date[2]} ${date[4]} ${date[3]} sh -c pgid=${file}\n` }) } })
+    assert.ok(logs.includes("stopped seat planner pgid 999999; shell commands outside the seat's group were not checked and may still be running (unreadable-table)"))
+  } finally { cleanup(unswept) }
 })
 
 // MUTATION: replace the dead-run re-check under the claim with false and the abandon is recorded for a run that is alive again.

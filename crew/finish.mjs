@@ -56,7 +56,7 @@ import { checkpointGitEnv } from './checkpoint.mjs'
 import { holdIdleSleep } from './host-sleep.mjs'
 import { OnboardRefusal, requireLaneProject } from './onboard.mjs'
 import { admitLane, gitCommonDir, MAX_ACTIVE_LANES } from './active-lanes.mjs'
-import { reapLaneSeats } from './seat-reap.mjs'
+import { reapLaneSeats, stoppedSeatLine } from './seat-reap.mjs'
 import { runEndCommand } from './run-end-command.mjs'
 import { foldOutwardChecks, withoutOutwardReruns } from './outward-check.mjs'
 
@@ -634,8 +634,8 @@ function reportLane({ lane, root, deps = {} }) {
 }
 
 function reapDeadRunSeats(d, taskDir) {
-  const reaped = reapLaneSeats({ dir: dirname(taskDir), alive: d.alive, kill: d.kill, spawnSync: d.spawnSync, sleep: d.sleep, now: d.now })
-  for (const record of reaped.stopped) d.log(`stopped seat ${record.role} pgid ${record.pgid}`)
+  const reaped = reapLaneSeats({ dir: dirname(taskDir), alive: d.alive, kill: d.kill, spawnSync: d.spawnSync, sleep: d.sleep, now: d.now, processIdentityIO: d.processIdentityIO })
+  for (const record of reaped.stopped) d.log(stoppedSeatLine(record))
   for (const record of reaped.unproven) d.log(`seat ${record.role}${record.pgid == null ? '' : ` pgid ${record.pgid}`}: not proven stopped`)
 }
 

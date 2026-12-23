@@ -135,7 +135,9 @@ skipped on an ordinary discard retry; its branch is not checked.
 The summary reports the checkpoint ref as deleted with its SHA, none, or not
 checked. The remote branch and visualizer are unchanged. Closeout and discard
 stop proven seat groups and report unproven ones (`reapLaneSeats` in
-`crew/seat-reap.mjs`). Before removing a present worktree, both commands also
+`crew/seat-reap.mjs`). If a Claude seat's group needs SIGKILL, they also stop
+the shell commands it started in other groups, or say those were not checked
+and may still be running. Before removing a present worktree, both commands also
 send SIGTERM to individual processes whose executable resolves inside it, then
 SIGKILL to those still running after five seconds. They report the PID,
 executable, and whether the process was proven stopped. They report but do not

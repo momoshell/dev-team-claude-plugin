@@ -692,7 +692,12 @@ export function createReadGate(options = {}) {
     }
   }
 
-  return { onToolCall, onToolResult, onTurnStart }
+  function onCompaction() {
+    readRanges.clear()
+    pendingReads.clear()
+  }
+
+  return { onToolCall, onToolResult, onTurnStart, onCompaction }
 }
 
 export function attachReadGate(pi, options = {}) {
@@ -701,6 +706,39 @@ export function attachReadGate(pi, options = {}) {
   pi.on('turn_start', (event) => gate.onTurnStart(event))
   pi.on('tool_call', (event, ctx) => gate.onToolCall(event, ctx))
   pi.on('tool_result', (event, ctx) => gate.onToolResult(event, ctx))
+  let agentEnded = false
+  pi.on('agent_start', () => { agentEnded = false })
+  pi.on('agent_end', () => { agentEnded = true })
+  pi.on('session_compact', (event) => {
+    gate.onCompaction()
+    let env
+    const paths = {}
+    const record = (outcome) => {
+      try {
+        if (env?.CREW_TASK_DIR) appendFileSync(journalPathOf(env.CREW_TASK_DIR), `${JSON.stringify({
+          at: Date.now(), compaction_reminder: outcome, turn_id: env.CREW_SCOUT_TURN_ID || null,
+          brief: !!paths.Brief, plan: !!paths.Plan,
+        })}\n`)
+      } catch { /* journaling must not affect steering */ }
+    }
+    try {
+      env = options?.env || options?.deps?.env || process.env
+      if (env.CREW_ROLE !== 'builder' || !env.CREW_ACP_SOCKET) return
+      // Steering after the agent loop ends would make Pi continue solely for the reminder.
+      if (agentEnded && event?.willRetry !== true) return record('skipped-final')
+      for (const [label, path] of [['Brief', env.CREW_PI_BUILDER_BRIEF_PATH], ['Plan', env.CREW_PI_BUILDER_PLAN_PATH]]) {
+        try {
+          if (path && isAbsolute(path) && statSync(path).isFile()) paths[label] = path
+        } catch { /* one unavailable path does not hide the other */ }
+      }
+      const target = paths.Brief && paths.Plan ? 'brief and plan' : paths.Brief ? 'brief' : paths.Plan ? 'plan' : 'task instructions'
+      const lines = [`Pi compacted the session. Re-read the ${target} if needed.`,
+        ...Object.entries(paths).map(([label, path]) => `${label}: ${JSON.stringify(path)}`)]
+      if (paths.Brief) lines.push('In the brief, ## Referenced issues is context, not part of the ask.')
+      const sent = pi.sendMessage({ customType: 'crew-compaction-reminder', content: lines.join('\n'), display: true }, { deliverAs: 'steer' })
+      void Promise.resolve(sent).then(() => record('sent'), () => record('failed'))
+    } catch { record('failed') }
+  })
   return gate
 }
 

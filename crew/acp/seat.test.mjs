@@ -12,6 +12,7 @@ import { basename, delimiter, dirname, join, relative, resolve } from 'node:path
 import { ROOT, git, scratchDir } from '../../test/helpers.mjs'
 import { runAcpSeat } from './seat.mjs'
 import { ACP_UPDATE_KINDS, acpClient } from '../acp-client.mjs'
+import { readOnlyCommandResult } from '../acp-permission.mjs'
 import { stateless } from '../lean-journal-order.mjs'
 import { parseAgent } from '../protocols.mjs'
 import * as claude from '../adapters/adapter-claude.mjs'
@@ -1334,8 +1335,23 @@ function assertClaudeApproval(run, available, writes, label) {
 
 test('a Claude seat asks for every edit whatever its role or tools', async () => {
   const explicit = ['Read', 'Glob', 'Grep', 'Write', 'Edit', 'Bash', 'NotebookEdit', 'Write(task/*.md)', 'Edit(task/*.md)', 'NotebookEdit(task/*.ipynb)', 'Bash(git status:*)']
+  const assertBashNote = (run, expected, label) => {
+    const text = run.sent.find((frame) => frame.method === 'session/prompt').params.prompt[0].text
+    const returnGuidance = 'After you write the return file, you do not need to read it back; crew checks it.'
+    assert.equal(text.includes('Read-only Bash policy examples'), expected, label)
+    assert.equal(text.includes(returnGuidance), expected, label)
+    if (!expected) return
+    const examples = /\nAllowed:\n((?:- .+\n)+)Refused:\n((?:- .+\n)+)/.exec(text)
+    assert.ok(examples, label)
+    for (const [lines, allowed] of [[examples[1], true], [examples[2], false]]) {
+      for (const line of lines.trimEnd().split('\n')) {
+        const command = line.slice(2)
+        assert.equal(readOnlyCommandResult(command, { seatRoot: run.root }).allowed, allowed, command)
+      }
+    }
+  }
   for (const role of ['reviewer', 'lead', 'tech-lead', 'builder']) {
-    for (const tools of [undefined, explicit]) {
+    for (const tools of [undefined, explicit, ['Read', 'Bash(git status:*)']]) {
       for (const writes of ['task-dir', 'none', undefined, 'bogus', 'repo']) {
         const definition = { role, writes, ...(tools ? { tools } : {}) }
         await use('claude-turn', { definition }, (run) => {
@@ -1343,9 +1359,16 @@ test('a Claude seat asks for every edit whatever its role or tools', async () =>
           assert.equal(run.error, undefined, label)
           const available = tools ?? TOOL_DEFAULTS[['task-dir', 'repo'].includes(writes) ? writes : 'none']
           assertClaudeApproval(run, available, writes, label)
+          assertBashNote(run, writes !== 'repo' && available.some((tool) => /^Bash(?:\(|$)/.test(tool)), label)
         })
       }
     }
+  }
+  for (const [agent, model] of [['pi', 'openai/gpt-6.1-sol'], ['muse', 'meta/muse-spark-1.3']]) {
+    await use('pi-turn', { agent, model, definition: { writes: 'none' } }, (run) => {
+      assert.equal(run.error, undefined, agent)
+      assertBashNote(run, false, agent)
+    })
   }
 })
 

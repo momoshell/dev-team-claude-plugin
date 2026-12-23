@@ -631,6 +631,11 @@ Readgate tracks delivered ranges through the last real line, not the blank after
 
 A seat's `wait_s` must be a positive safe integer in seconds. When no override sets it, the seat definition supplies it, or it defaults to 2400 seconds. Start freezes the effective limit for each tier, including this fallback, for the lane and its finish passes. The timer in `crew/acp/seat.mjs` starts after ACP setup; setup has its own budget, `ACP_SETUP_TIMEOUT_MS` plus `ACP_FIFO_WAIT_MS` in `crew/acp-client.mjs`, as a fixed cost on top of `wait_s`. A Claude seat's prompt states its limit. Eligible Pi and Claude builder turns can also get a warning near the limit.
 
+Claude Code 2.1.295 or later is required for these hooks to block calls on
+failure: the read-only/signal Bash hook (on both read-only and repo seats) and
+the scout Agent/Task hook. When enabled, each blocks its matched calls if it
+cannot run. The FFF and readgate hooks keep their existing failure behavior.
+
 ### Claude readgate and compaction
 
 Claude seats with `readgate` use the same whole-read, direct Bash read and

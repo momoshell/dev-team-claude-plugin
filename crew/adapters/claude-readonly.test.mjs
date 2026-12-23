@@ -5,7 +5,7 @@ import { basename, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { spawnSync } from 'node:child_process'
 import { scratchDir } from '../../test/helpers.mjs'
-import { readOnlyCommand } from '../acp-permission.mjs'
+import { readOnlyCommand, readOnlyCommandResult } from '../acp-permission.mjs'
 import { readOnlyHookDecision } from './claude-readonly.mjs'
 import { CLAUDE_SEAT_SETTINGS } from './adapter-claude.mjs'
 
@@ -47,6 +47,8 @@ test('a recorded chained read with a cd, a quoted backslash and a stderr redirec
     assert.equal(checked?.permissionDecision, 'deny', command)
     assert.ok(checked.permissionDecisionReason.includes(JSON.stringify(segment)), checked.permissionDecisionReason)
     assert.equal(readOnlyCommand(command, seat), false, command)
+    const result = readOnlyCommandResult(command, seat)
+    assert.ok(result.reason.includes(JSON.stringify(segment)), result.reason)
   }
   for (const [read, ...writes] of [
     ['echo ---', 'echo --- > out'],
@@ -89,7 +91,34 @@ test('a recorded chained read with a cd, a quoted backslash and a stderr redirec
     assert.ok(checked.permissionDecisionReason.includes(JSON.stringify(prefixed)))
     assert.match(checked.permissionDecisionReason, /git runs only in the seat's root directory/)
   }
-  for (const command of ['python3 script', 'node script', 'awk program f', 'jq . f']) deny(command)
+  for (const command of [
+    'jq . f', "jq -cr '.env' env", `jq -n '["env", "$ENV"]'`, `jq '."$ENV"' '$ENV'`,
+    "jq '{env, other: {env: .name}}' f", `jq '[.ENV, "ENV", {ENV: .name}]' f`,
+    "jq '{env, name}' f", "jq '{name, env}' f", "jq '{name, env, id}' f", "jq '{a: .b, env}' f",
+    `jq '{"a": [1, 2], env}' f`, "jq '{a: {name, env}, env}' f", "jq 'if .x then {name, env} else . end' f",
+    "jq '{a: if .x then {name, env} else . end}' f", "jq '{a: {b: if .x then 1 else 2 end}, env}' f",
+    `jq '{a: .if, b: $def, c: "if def", env}' --arg def value f`,
+    "jq --arg value env --argjson n 1 '$value, $n'", "jq '.' --arg value '$ENV' -- --from-file",
+    String.raw`jq -n '"\(.env) \("$ENV")"'`, String.raw`jq -n '"\\(env)"'`,
+    "cd child && cat f | jq --compact-output '.name' 2>/dev/null",
+  ]) admit(command)
+  for (const command of [
+    'jq env', "jq '$ENV'", "jq '$ ENV'", "jq -r '.[] | env' f", "jq --arg value env -- '$ENV'",
+    "jq '{a: $ENV}' f", "jq '{a: $ ENV}' f",
+    "jq '{a: env, b}' f", "jq '{a: .b | env}' f", "jq '{a: [1, env, 2]}' f", "jq '{a: (1, env, 2)}' f",
+    "jq '{(env): 1}' f", "jq '{name, a: env}' f",
+    "jq '{a: if .x then 1, env, 2 else 3 end}' f", "jq '{a: if .x then 1, env else 2 end}' f",
+    "jq '{a: if .x then {b} , env, 2 else 3 end}' f", "jq '{a: if .x then 1 else 2 end, env}' f",
+    "jq '{a: if .x then def f: 1, env, 2; f else 3 end}' f", "jq '{a: def f: 1, env, 2; f}' f",
+    String.raw`jq -n '"value: \(env)"'`, String.raw`jq -n '"outer \("inner \($ENV)")"'`,
+    String.raw`jq -n '"value: \($ ENV)"'`,
+    'jq -f filter.jq f', 'jq --from-file filter.jq f', 'jq . -nf filter.jq f', 'jq . --from-file=filter.jq',
+    'jq -L modules . f', 'jq -Lmodules . f', 'jq --library-path modules . f',
+    `jq 'import "helper" as h; h::read'`, `jq 'include "helper"; .'`,
+    'jq --unknown . f', 'jq --arg=value . f', 'jq --arg x .', 'jq -n --',
+    'jq "$filter" f', 'jq . *.json', 'jq . f > out', 'HOME=/tmp/x jq . f',
+    'python3 script', 'node script', 'awk program f',
+  ]) deny(command)
 })
 
 test('a refused command is denied with the first offending segment', () => {
@@ -152,6 +181,13 @@ test('a repo seat hook denies pkill and a foreign pid with the ownership reason 
 
 test('the settings hook runs the script through the launch env', () => {
   const settings = JSON.parse(readFileSync(CLAUDE_SEAT_SETTINGS, 'utf8'))
+  const failureHooks = Object.entries(settings.hooks).flatMap(([event, entries]) =>
+    entries.flatMap(({ matcher, hooks }) => hooks.filter((hook) => hook.type === 'command' && Object.hasOwn(hook, 'onFailure'))
+      .map(({ command, onFailure }) => [event, matcher, /\$(CREW_[A-Z_]+_HOOK)"$/.exec(command)?.[1], onFailure])))
+  assert.deepEqual(failureHooks, [
+    ['PreToolUse', 'Bash', 'CREW_READ_ONLY_HOOK', 'block'],
+    ['PreToolUse', 'Agent|Task', 'CREW_SCOUT_HOOK', 'block'],
+  ])
   const hook = settings.hooks.PreToolUse.filter((e) => e.matcher === 'Bash').flatMap((e) => e.hooks).find((h) => h.command.includes('CREW_READ_ONLY_HOOK'))
   const run = (flag, command) => spawnSync('/bin/sh', ['-c', hook.command], {
     input: JSON.stringify(payload(command)), encoding: 'utf8',

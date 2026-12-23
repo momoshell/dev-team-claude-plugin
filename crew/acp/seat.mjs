@@ -6,7 +6,7 @@ import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { ACP_UPDATE_KINDS, acpClient } from '../acp-client.mjs'
-import { permissionHandler, readOnlyCommandResult } from '../acp-permission.mjs'
+import { permissionHandler, READ_ONLY_BASH_NOTE, readOnlyCommandResult } from '../acp-permission.mjs'
 import { SIGNAL_REFUSAL, signalCommandResult } from '../acp-signal.mjs'
 import { armGrants, PI_AGENT_DIR_ENV, refuse } from './grants.mjs'
 import { resolveBinary, resolveNodeBinary } from './resolve-binary.mjs'
@@ -518,7 +518,7 @@ async function runSeat({ definition, cwd, taskDir, briefPath, planPath, prompt, 
         CREW_READ_ONLY: writes === 'repo' ? '0' : '1', CREW_READ_ONLY_ROOT: workdir, CREW_READ_ONLY_NODE: nodeBin, CREW_READ_ONLY_HOOK: READ_ONLY_HOOK,
       },
     }
-    let launch
+    let launch, bashGuidance = ''
     if (isClaude) {
       claudeAdapter.writeSeatSkills({ taskDir: runtime, role, grants }, deps.skillDeps ?? {})
       if (grants.readgate) {
@@ -538,10 +538,12 @@ async function runSeat({ definition, cwd, taskDir, briefPath, planPath, prompt, 
       options.settingSources = []
       // Ask before file changes even for repo seats; their Bash calls still use the hook.
       launch.mode = 'default'
+      const toolName = (tool) => tool.split('(')[0].trim()
       options.allowedTools = options.allowedTools.filter((tool) => {
-        const name = tool.split('(')[0].trim()
+        const name = toolName(tool)
         return !UNASKED_WRITES.includes(name) && (name !== 'Bash' || writes === 'repo')
       })
+      if (writes !== 'repo' && options.tools.some((tool) => toolName(tool) === 'Bash')) bashGuidance = `\n\n${READ_ONLY_BASH_NOTE}`
     } else if (isPi) {
       if (piAgentConfig) writePiAgentDir({ agentDir: piAdapter.piSeatAgentDir({ taskDir: runtime, role }), grants, config: piAgentConfig, role })
       launch = piAdapter.acpLaunch({
@@ -603,7 +605,7 @@ async function runSeat({ definition, cwd, taskDir, briefPath, planPath, prompt, 
     let blockedReturns = null
     promptActive = true
     usagePartial = null
-    let promptId = client.beginPrompt([{ type: 'text', text: prompt + guidance + extraGuidance }])
+    let promptId = client.beginPrompt([{ type: 'text', text: prompt + guidance + extraGuidance + bashGuidance }])
     const finishTurn = async (turn) => {
       permissionWatch = null
       if (blockedReturns) {

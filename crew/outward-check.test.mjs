@@ -1,8 +1,9 @@
+import { execFileSync } from 'node:child_process'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { git, scratchDir } from '../test/helpers.mjs'
 import { runSuite } from './checks.mjs'
 import { outwardCheckTree } from './outward-check.mjs'
@@ -38,7 +39,7 @@ test('outward scratch reuses only stable file digests', async (t) => {
   })
   const scratch = create(), other = create()
 
-  const read = fs.readFileSync, copy = fs.promises.cp, copies = []
+  const read = fs.readFileSync, copy = fs.cpSync, copies = []
   const spy = t.mock.method(fs, 'readFileSync', (input, ...args) => {
     const bytes = read(input, ...args)
     if (String(bytes).startsWith('hidden-')) hiddenReads++
@@ -54,9 +55,9 @@ test('outward scratch reuses only stable file digests', async (t) => {
     }
     return bytes
   })
-  const copySpy = t.mock.method(fs.promises, 'cp', (from, to, options) => {
+  const copySpy = t.mock.method(fs, 'cpSync', (from, to, options) => {
+    copy(from, to, options)
     copies.push({ from, to, bare: !['seed', ...hidden].some((file) => fs.existsSync(join(to, file))) })
-    return copy(from, to, options)
   })
   syncBuiltinESMExports()
   t.after(async () => {
@@ -70,7 +71,7 @@ test('outward scratch reuses only stable file digests', async (t) => {
   assert.equal(await scratch.prepare(tree, base), null)
   assert.equal(reads, 1, 'the seed is read during preparation')
   assert.equal(hiddenReads, 0, 'ignored files are compared without being read')
-  assert.ok(copies.some(({ from, bare }) => from === scratch.cwd && bare), 'the snapshot payload is copied off the event loop')
+  assert.ok(copies.length && copies.every(({ bare }) => bare), 'only the snapshot root is copied on the event loop')
   await scratch.restore()
   assert.equal(reads, 1, 'unchanged files are not read again')
 
@@ -142,4 +143,72 @@ test('outward scratch reuses only stable file digests', async (t) => {
   await other.restore()
   assert.deepEqual(await other.prepare(tree, base), { reason: 'unsafe-path' }, 'a changed saved input is never installed as verified')
   assert.equal(fs.existsSync(join(other.cwd, 'cache/a')), false)
+})
+
+test('a macOS snapshot is cloned without Node, and an unusable clone never becomes the snapshot', { skip: process.platform !== 'darwin' && 'macOS cp only' }, async (t) => {
+  const cwd = scratchDir('clone-repo-'), taskDir = scratchDir('clone-task-')
+  git(cwd, 'init', '-q')
+  fs.writeFileSync(join(cwd, '.gitignore'), '/cache/\n')
+  git(cwd, 'add', '.'); git(cwd, 'commit', '-qm', 'base')
+  const base = git(cwd, 'rev-parse', 'HEAD').trim(), tree = git(cwd, 'rev-parse', 'HEAD^{tree}').trim()
+  const copy = fs.promises.cp
+  let nodeCopies
+  const spy = t.mock.method(fs.promises, 'cp', (...args) => { nodeCopies++; return copy(...args) })
+  syncBuiltinESMExports()
+  t.after(() => { spy.mock.restore(); syncBuiltinESMExports() })
+  for (const name of ['clone', 'immutable', 'failed', 'locked-failed', 'fifo', 'unproven']) await t.test(name, async (t) => {
+    nodeCopies = 0
+    const locked = ['immutable', 'locked-failed'].includes(name), broken = name.endsWith('failed')
+    let file, dest
+    const scratch = outwardCheckTree({ cwd, taskDir, project: { proof: [], worktreeSetup: 'seed', ...(name === 'unproven' ? { outwardWarmup: 'warm' } : {}) },
+      async runCommand(input) {
+        if (input.command === 'seed') {
+          file = join(input.cwd, 'cache/a')
+          fs.mkdirSync(join(input.cwd, 'cache'))
+          fs.writeFileSync(file, 'base')
+          if (locked) execFileSync('chflags', ['uchg', file])
+          if (name === 'fifo') execFileSync('mkfifo', [join(input.cwd, 'cache/pipe')])
+          return { status: 'green' }
+        }
+        const result = await runSuite(input)
+        if (input.command !== '/bin/cp') return result
+        dest = input.args.at(-1)
+        assert.match(input.args[0], /c/, 'cp is asked to clone')
+        if (broken) {
+          fs.writeFileSync(join(dest, 'junk'), 'junk')
+          return { ...result, status: 'red', reason: 'exit-nonzero', code: 1 }
+        }
+        return name === 'unproven' ? { ...result, cleanup: 'unproven' } : result
+      },
+    })
+    t.after(async () => {
+      if (locked && fs.existsSync(file)) execFileSync('chflags', ['nouchg', file])
+      const disposed = await scratch.dispose()
+      if (name !== 'unproven') return assert.equal(disposed, null)
+      fs.rmSync(dirname(dest), { recursive: true, force: true })
+      git(cwd, 'worktree', 'prune')
+      assert.equal(disposed?.reason, 'cleanup-unproven')
+    })
+    const prepared = await scratch.prepare(tree, base)
+    if (name === 'fifo') assert.equal(prepared?.reason, 'setup-failed', 'a pipe that restore cannot recreate is refused')
+    else if (name === 'unproven') {
+      assert.deepEqual(prepared, { reason: 'cleanup-unproven' })
+      assert.equal(fs.existsSync(dest), true, 'a copy that may still be running keeps its destination')
+    } else {
+      assert.equal(prepared, null)
+      assert.equal(nodeCopies, broken ? 1 : 0)
+      assert.equal(fs.existsSync(join(dest, 'junk')), false, 'a failed clone is discarded')
+      if (locked) execFileSync('chflags', ['nouchg', file])
+      fs.writeFileSync(file, 'edit')
+      await scratch.restore()
+      assert.equal(fs.readFileSync(file, 'utf8'), 'base')
+    }
+  })
+  await t.test('empty', async (t) => {
+    const commands = [], empty = git(cwd, 'mktree').trim()
+    const scratch = outwardCheckTree({ cwd, taskDir, project: { proof: [] }, runCommand: (input) => { commands.push(input.command); return runSuite(input) } })
+    t.after(async () => assert.equal(await scratch.dispose(), null))
+    assert.equal(await scratch.prepare(empty, base), null)
+    assert.equal(commands.includes('/bin/cp'), false)
+  })
 })

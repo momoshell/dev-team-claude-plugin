@@ -893,7 +893,7 @@ ending, add a row with each reader's expected result in
   In `outward-check` and `outward-rerun` stage-end outcomes, `setup-failed`
   has a short `detail` naming the failed step and any safe cause code. Older
   rows omit `detail`.
-  `outward-command` rows record failed Git, build or setup commands, including
+  `outward-command` rows record failed Git, build, setup or snapshot copy commands, including
   commands cancelled when scratch preparation is discarded.
   `outward-test` rows record repro runs that did not measure the named test,
   including red runs without a usable report or named result. Both record

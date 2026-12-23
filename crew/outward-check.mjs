@@ -182,13 +182,18 @@ export function outwardCheckTree({ cwd, taskDir, timeoutMs = PROOF_TIMEOUT_DEFAU
   }
 
   // Node copies one file at a time. On a large build cache, macOS cp clones the same files many times faster.
-  // -p keeps the modes that the caller's comparison needs. False leaves the copy to Node.
-  async function cloneInputs(dest) {
-    if (process.platform !== 'darwin') return false
+  // False leaves the copy to Node, which also refuses the special files that a restore could not recreate.
+  async function cloneInputs(dest, live) {
+    if (process.platform !== 'darwin' || [...live.files.values()].some((entry) => entry.startsWith('special:'))) return false
     const inputs = (await readdir(root)).filter((name) => name !== '.git').map((name) => join(root, name))
-    const result = await tree.run({ cwd: root, command: '/bin/cp', args: ['-cRp', ...inputs, dest], timeoutMs })
-    if (keep()) throw new Error('scratch copy cleanup unproven')
-    return !failed(result)
+    if (!inputs.length) return true
+    // -p keeps the modes that the caller's comparison needs. A copied immutable flag would block disposal.
+    for (const [command, ...args] of [['/bin/cp', '-cRp', ...inputs, dest], ['/usr/bin/chflags', '-R', '0', dest]]) {
+      const result = await tree.run({ cwd: root, command, args, timeoutMs })
+      if (keep()) throw new Error('scratch copy cleanup unproven')
+      if (failed(result)) return false
+    }
+    return true
   }
 
   // The returned inventory seals the copy: ignored files by the copy's own identity, the rest by content.
@@ -197,7 +202,7 @@ export function outwardCheckTree({ cwd, taskDir, timeoutMs = PROOF_TIMEOUT_DEFAU
     // Create the snapshot root with the source mode; copy the payload off the event loop.
     const createRoot = () => cpSync(root, dest, { ...options, filter: (src) => src === root })
     createRoot()
-    if (!await cloneInputs(dest) && !signal?.aborted) {
+    if (!await cloneInputs(dest, live) && !signal?.aborted) {
       await rm(dest, { recursive: true, force: true })
       createRoot()
       await cp(root, dest, { ...options, filter: (src) => !signal?.aborted && src !== join(root, '.git') })
@@ -323,7 +328,8 @@ export function outwardCheckTree({ cwd, taskDir, timeoutMs = PROOF_TIMEOUT_DEFAU
     } catch (error) {
       if (signal?.aborted) return
       // A failed copy can leave a partial checkpoint. Free that space before snapshotting.
-      try { await rm(saved, { recursive: true, force: true }) } catch { /* Disposal will retry. */ }
+      // A copy whose cleanup is unproven may still be writing there.
+      if (!keep()) try { await rm(saved, { recursive: true, force: true }) } catch { /* Disposal will retry. */ }
       discardReason = 'checkpoint-failed'
       run = { status: 'unmeasured', reason: discardReason, error: describeError(error) }
       return report()

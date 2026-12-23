@@ -1565,6 +1565,9 @@ test('Claude protects an issued return without trapping the turn', async () => {
       { name: 'probe without issue', probe: true, calls: [[0, stop], [0, batch]] },
       { name: 'Stop failures', calls: [[0, stop, undefined, 'stdin'], [0, stop, undefined, 'state'], [0, stop, undefined, 'node'], [0, stop, 'block']], faults: [null, stop] },
       { name: '85% after sleep credit', gaps: [gap], calls: [[gap + 25, batch], [gap + 825, batch], [gap + 850, batch, warning], [gap + 875, batch]], logged: 'sent' },
+      // marks, after each call: warning ready, warning claimed, journal written.
+      { name: 'scout batch leaves the warning to the builder', calls: [[850, batch, undefined, undefined, { agent_id: 'scout-1' }], [875, batch, warning]],
+        marks: [[true, false, false], [true, true, true]], logged: 'sent' },
       { name: 'wrong role', role: 'reviewer', calls: [[850, batch]] },
       { name: 'ineligible builder', eligible: false, calls: [[850, batch]] },
       { name: 'no completed batch', calls: [], cut: true },
@@ -1574,7 +1577,7 @@ test('Claude protects an issued return without trapping the turn', async () => {
     ]) {
       if (row.present) writeFileSync(returnPath, 'not an envelope yet')
       if (row.badJournal) mkdirSync(journal)
-      const observed = []
+      const observed = [], marks = []
       let env, settings
       await deadline({
         agent: 'claude', definition: { role: row.probe ? undefined : row.role ?? 'builder', wait_s: row.probe ? 120 : row.defaultWait ? undefined : 1 },
@@ -1588,13 +1591,14 @@ test('Claude protects an issued return without trapping the turn', async () => {
             settings = JSON.parse(readFileSync(sessionParams._meta.claudeCode.options.settings, 'utf8'))
             if (row.badReady) mkdirSync(join(env.CREW_CLAUDE_TURN_STATE, 'warning-ready'))
           }
-          for (const [, event, , fault] of row.calls.filter(([at]) => clock === at)) {
+          for (const [, event, , fault, input] of row.calls.filter(([at]) => clock === at)) {
             const command = settings.hooks[event]?.[0]?.hooks[0]?.command
             observed.push(command ? spawnSync('/bin/sh', ['-c', fault === 'stdout' ? `{ ${command}; } 1</dev/null` : command], {
-              input: fault === 'stdin' ? '{' : JSON.stringify({ hook_event_name: event }), encoding: 'utf8',
+              input: fault === 'stdin' ? '{' : JSON.stringify({ hook_event_name: event, ...input }), encoding: 'utf8',
               env: fault === 'state' ? { ...env, CREW_CLAUDE_TURN_STATE: join(env.CREW_CLAUDE_TURN_STATE, 'system.md') }
                 : fault === 'node' ? { ...env, CREW_CLAUDE_TURN_NODE: join(taskDir, 'missing-node') } : env,
             }) : { status: 0, stdout: '' })
+            if (row.marks) marks.push([...['warning-ready', 'warning-sent'].map((name) => existsSync(join(env.CREW_CLAUDE_TURN_STATE, name))), existsSync(journal)])
           }
         },
       }, (run) => {
@@ -1619,6 +1623,7 @@ test('Claude protects an issued return without trapping the turn', async () => {
           assert.equal(run.result.stopReason, 'end_turn', row.name)
         }
         if (row.gaps) assert.equal(run.result.sleep_credited_s, gap / 1000)
+        if (row.marks) assert.deepEqual(marks, row.marks, row.name)
         if (!row.badJournal) {
           const rows = existsSync(journal) ? readFileSync(journal, 'utf8').trim().split('\n').map(JSON.parse) : []
           if (row.faults) {

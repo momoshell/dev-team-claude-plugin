@@ -1,4 +1,4 @@
-import { readFileSync, realpathSync } from 'node:fs'
+import { appendFileSync, readFileSync, realpathSync } from 'node:fs'
 import { basename, sep } from 'node:path'
 
 // Lexical only; callers can keep a literal descendant prefix instead of normalizing the separator.
@@ -11,6 +11,14 @@ export function hookDeny(reason) {
 
 export function readHookInput() {
   return readFileSync(0, 'utf8')
+}
+
+// The path is resolved inside the catch: a diagnostic that cannot be written never fails its hook.
+export function appendHookJournal(resolvePath, row) {
+  try {
+    const path = resolvePath()
+    if (path) appendFileSync(path, `${JSON.stringify({ at: Date.now(), ...row })}\n`)
+  } catch { /* diagnostics cannot block a hook */ }
 }
 
 // A resolution failure must not skip the check for an unverifiable direct invocation.

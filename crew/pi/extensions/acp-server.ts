@@ -33,10 +33,10 @@ import { readOnlyCommandResult } from '../../acp-permission.mjs'
 import { signalCommandResult } from '../../acp-signal.mjs'
 import { ACP_PROTOCOL_VERSION, ACP_STOP_REASONS, ACP_UPDATE_KINDS } from '../../acp-client.mjs'
 import { sampledBudget } from '../../host-sleep.mjs'
+import { WAIT_WARNING_FRACTION } from '../../acp/wait-warning.mjs'
 import { journalPathOf } from '../context-layout.mjs'
 import { completePiUsage } from './subagent.ts'
 
-const WAIT_WARNING_FRACTION = 0.85
 const GATED_TOOLS_ENV = 'CREW_ACP_GATED_TOOLS'
 const PERMISSION_TIMEOUT_ENV = 'CREW_ACP_PERMISSION_TIMEOUT_MS'
 const DEFAULT_GATED_TOOLS = Object.freeze(['bash', 'edit', 'write', 'powershell'])

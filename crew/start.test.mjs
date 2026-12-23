@@ -15,6 +15,8 @@ import { main as leanMain, runLean } from './lean.mjs'
 import { finishLane } from './finish.mjs'
 import { runAcpSeat } from './acp/seat.mjs'
 import { runSuite } from './checks.mjs'
+import { signalCommandResult } from './acp-signal.mjs'
+import { outwardCheckTree } from './outward-check.mjs'
 import { readOnlyCommand } from './acp-permission.mjs'
 import { parseAgent, TIERS, validateEnvelope } from './protocols.mjs'
 import { resolveAgents, snapshotRoster } from './agents.mjs'
@@ -1452,6 +1454,8 @@ test('outward check grants repo writes only in the disposable checked tree', { t
       const rerunAt = journal.findIndex((row) => row.stage === 'outward-rerun' && row.event === 'stage-end')
       let reproId
       const reproFeedback = (prompt) => JSON.parse(prompt.split('\n## Feedback\n')[1].split('\n')[0]).filter((item) => item.repro)
+      const guard = (command) => signalCommandResult(command, { root: 901, processTable: () => '901 1 901\n', refuseNested: true })
+      for (const { repro: { command } } of batches.flatMap(reproFeedback)) assert.deepEqual(guard(command), { allowed: true, reason: null }, command)
       if (parallel) {
         assert.deepEqual(commits, [['src/a.mjs']])
         assert.equal(batches.length, 1)
@@ -1479,6 +1483,29 @@ test('outward check grants repo writes only in the disposable checked tree', { t
           assert.deepEqual(journal[rerunAt].outcome.checks[0].repro.rerun, { state: 'green', reason: null })
           assert.deepEqual(journal.filter(({ check }) => check === 'outward-cleanup').map(({ result }) => result.kept), [scratch])
           assert.equal(existsSync(peer), false)
+          // The retired checkout is banned from here on, so ask again the way a finish run does.
+          const { repro } = journal[rerunAt].outcome.checks[0]
+          const command = (lane) => outwardCheckTree({ cwd: lane, taskDir, project: { proof: [] } }).feedback(repro).command
+          const lane = fs.realpathSync(cwd), sibling = `${lane}-sibling`, allowed = scratchDir('repro-allowed-')
+          const odd = fs.realpathSync(scratchDir('repro-odd-')), special = join(odd, "it's $x [a] *"), lookalike = join(odd, "it's $x a b")
+          for (const dir of [sibling, allowed, lookalike, special]) {
+            mkdirSync(join(dir, 'src'), { recursive: true })
+            writeFileSync(join(dir, 'src/a.mjs'), 'fixed')
+          }
+          try {
+            for (const [line, banned, open] of [
+              [command(lane), [lane, join(lane, 'src'), scratch, join(scratch, 'src')], [sibling, allowed]],
+              [command(special), [special, join(special, 'src')], [lookalike]],
+            ]) {
+              assert.deepEqual(guard(line), { allowed: true, reason: null }, line)
+              for (const dir of [...banned, ...open]) {
+                rmSync(join(dir, repro.file), { force: true })
+                const { status } = spawnSync('/bin/sh', ['-c', line], { cwd: dir, env: { ...process.env, NODE_TEST_CONTEXT: undefined } })
+                const runs = open.includes(dir)
+                assert.deepEqual([status === 0, existsSync(join(dir, repro.file))], [runs, runs], dir)
+              }
+            }
+          } finally { rmSync(sibling, { recursive: true, force: true }) }
         } else assert.equal(runs[2].cwd, scratch)
         assert.equal(addedRoots.length, 2, 'the singleton rerun uses a retained checkout')
         if (timedOut) {

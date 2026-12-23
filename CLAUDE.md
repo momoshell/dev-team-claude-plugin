@@ -59,8 +59,10 @@ is not a parser, so review still checks the boundary. `crew/pi/extensions/subage
 which first-party paths specific modules may import.
 `devDependencies` exist only for the visualizer, which vite bundles into `dist/`
 (see the 2026-09-15 entry in `docs/conventions.md`). A visualizer
-dependency is still a decision: name it there with the page that needs it. `jq` is
-not available either — use `node -p` for JSON in shell recipes.
+dependency is still a decision: name it there with the page that needs it.
+Do not depend on `jq` in repo code or shell recipes; use `node -p` for JSON there.
+Read-only Bash refuses `node` but allows `jq` with an inline filter where it is installed,
+subject to the seat's Bash rules.
 
 ## Honesty doctrine
 

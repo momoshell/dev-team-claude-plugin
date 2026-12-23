@@ -69,8 +69,9 @@ There are two ways to use it:
 - **Skills only.** Nothing else to set up. The knowledge skills (`pr-review`,
   `qa-test-writing`, `test-economy`, `test-strength`, `backend-node`, `frontend-svelte`, `ui-design`, `ux`, `code-less`, `prose-plain`)
   work in any repo. Most repos stop here. The plugin registers the crew gate hooks (ADR-059); they do nothing outside a git checkout or in a crew seat.
-- **The crew runtime.** Lanes need one clone of this repo, node 26 or newer
-  (`engines` in `package.json`). Lanes keep their state under `~/.crew`.
+- **The crew runtime.** Lanes need one clone of this repo and Node 26 or newer
+  (`engines` in `package.json`). Claude seats need Claude Code 2.1.295 or later.
+  Lanes keep their state under `~/.crew`.
   The visualizer alone reads `DEVTEAM_CREW_ROOT` to serve journals from another root.
   Run the runtime from the clone and point it at the
   target with `--checkout`. Seats run over ACP; no terminal

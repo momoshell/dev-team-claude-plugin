@@ -78,6 +78,57 @@ function filterReadOnly(argv) {
   return operands.length >= (rule.min ?? 0) && operands.length <= (rule.max ?? Infinity)
 }
 
+function jqFilterReadOnly(filter) {
+  if (!filter?.trim()) return false
+  const stack = []
+  const token = /\.\.|\.[a-zA-Z_]\w*|\$?[a-zA-Z_]\w*|(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|[\s\S]/y
+  let previous
+  for (let i = 0; i < filter.length;) {
+    const c = filter[i]
+    const frame = stack.at(-1)
+    if (frame?.close === '"') {
+      if (c === '"') stack.pop()
+      // Interpolation uses code syntax until its matching close paren.
+      if (c === '\\' && filter[++i] === '(') stack.push({ close: ')' })
+      i++
+      continue
+    }
+    // Shell policy already rules out newlines, so a jq comment ends the filter.
+    if (c === '#') break
+    token.lastIndex = i
+    const word = token.exec(filter)[0]
+    i = token.lastIndex
+    if (/^(?:\$ENV|import|include)$/.test(word) || (word === 'ENV' && previous === '$')) return false
+    // A comma can be inside an if or def in a value. Once seen, don't trust later commas in that object.
+    if (frame?.close === '}' && (word === 'if' || word === 'def')) frame.commaInValue = true
+    if (word === 'env' && !(frame?.close === '}' &&
+      (/^\s*:(?!:)/.test(filter.slice(i)) ||
+        (previous === '{' || (previous === ',' && !frame.commaInValue)) && /^\s*[,}]/.test(filter.slice(i))))) return false
+    if ('"([{'.includes(word)) stack.push({ close: '")]}'.charAt('"([{'.indexOf(word)) })
+    else if (')]}'.includes(word) && stack.pop()?.close !== word) return false
+    if (word.trim()) previous = word
+  }
+  return stack.length === 0
+}
+
+function jqReadOnly(argv) {
+  // Trust the operator's ambient ~/.jq like Git config; check only command-selected code.
+  if (argv.some((arg) => arg.includes('\0'))) return false
+  let filter
+  for (let i = 1; i < argv.length; i++) {
+    const arg = argv[i]
+    if (arg === '--') return jqFilterReadOnly(filter ?? argv[i + 1])
+    if (!arg.startsWith('-') || arg === '-') { filter ??= arg; continue }
+    // jq still parses options after the filter. Recognize only exact options of known arity.
+    if (/^-[cCMenrRjsSa]+$/.test(arg) || /^--(?:ascii-output|args|color-output|compact-output|exit-status|join-output|jsonargs|monochrome-output|null-input|raw-input|raw-output|raw-output0|seq|slurp|sort-keys|stream|stream-errors|tab|unbuffered)$/.test(arg)) continue
+    if (arg === '--indent') i++
+    else if (/^--(?:arg|argjson|rawfile|slurpfile)$/.test(arg)) i += 2
+    else return false
+    if (i >= argv.length) return false
+  }
+  return jqFilterReadOnly(filter)
+}
+
 // Null admits the segment; otherwise return the reason to show the seat.
 function segmentReadOnly(argv, seatRoot, literal) {
   const [program] = argv
@@ -112,6 +163,7 @@ function segmentReadOnly(argv, seatRoot, literal) {
   if (program === 'cd') return argv.length === 2 ? null : NOT_LISTED
   if (['cat', 'head', 'tail', 'wc', 'ls'].includes(program)) return null
   if (program === 'sed' && argv.length >= 3 && argv.length <= 4 && argv[1] === '-n' && /^\d+(,\d+)?p$/.test(argv[2]) && (argv.length === 3 || !argv[3].startsWith('-'))) return null
+  if (program === 'jq') return !literal ? NONLITERAL : jqReadOnly(argv) ? null : NOT_LISTED
   if (!literal && (FILTERS.has(program) || program === 'echo' || program === 'printf')) return NONLITERAL
   return filterReadOnly(argv) ? null : NOT_LISTED
 }
@@ -138,6 +190,21 @@ export function readOnlyCommandResult(command, { gitRefusal, seatRoot } = {}) {
     },
   }) ?? { allowed: true, reason: null }
 }
+
+export const READ_ONLY_BASH_NOTE = `Read-only Bash policy examples (other grants may be stricter). Run Git from the seat root, with no cd in the same call. Use jq with an inline filter, not environment reads or file/module filters.
+Allowed:
+- git status --short
+- cd crew && cat README.md | head -n 5 2>/dev/null
+- sed -n '1,4p' crew/README.md
+- jq -r '.name' package.json
+Refused:
+- cd crew && git status
+- git push
+- cat a > b
+- cat $HOME
+- jq env
+- jq '$ENV'
+After you write the return file, you do not need to read it back; crew checks it.`
 
 function settlePermission({ toolCall, options, permit }) {
   const reject = options.find((o) => o.kind === 'reject_once') ?? options.find((o) => o.kind === 'reject_always')

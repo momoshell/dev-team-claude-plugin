@@ -10,6 +10,7 @@ import { permissionHandler, READ_ONLY_BASH_NOTE, readOnlyCommandResult } from '.
 import { SIGNAL_REFUSAL, signalCommandResult } from '../acp-signal.mjs'
 import { armGrants, PI_AGENT_DIR_ENV, refuse } from './grants.mjs'
 import { resolveBinary, resolveNodeBinary } from './resolve-binary.mjs'
+import { WAIT_WARNING_FRACTION } from './wait-warning.mjs'
 import { AGENT_ROLES, validateEnvelope } from '../protocols.mjs'
 import { DEFAULT_WAIT_S, gitRepoState } from '../lane-core.mjs'
 import { isInside } from '../../hooks/hook-helpers.mjs'
@@ -655,7 +656,7 @@ async function runSeat({ definition, cwd, taskDir, briefPath, planPath, prompt, 
           throw Object.assign(new Error(`${role} runtime ${runtime} disappeared mid-turn (acp-seat-runtime-missing)`), { reason: 'acp-seat-runtime-missing' })
         }
         // The hook runs in another process; publish readiness from the same sample that guards the cut.
-        if (warningReady && waitMs - beforePoll >= waitMs * 0.85) {
+        if (warningReady && waitMs - beforePoll >= waitMs * WAIT_WARNING_FRACTION) {
           try { writeFileSync(warningReady, '', { flag: 'wx', mode: 0o600 }) } catch { /* warning state is best effort */ }
           warningReady = null
         }

@@ -1,5 +1,6 @@
-import { appendFileSync, lstatSync, readFileSync, writeFileSync } from 'node:fs'
+import { lstatSync, writeFileSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
+import { appendHookJournal, readHookInput } from '../../hooks/hook-helpers.mjs'
 
 const { CREW_CLAUDE_TURN_RETURN: returnPath, CREW_CLAUDE_TURN_STATE: state,
   CREW_CLAUDE_TURN_JOURNAL: journal, CREW_CLAUDE_TURN_WARN: warn } = process.env
@@ -19,18 +20,20 @@ function returnMissing() {
 }
 
 function record(row) {
-  try { if (journal) appendFileSync(journal, `${JSON.stringify({ at: Date.now(), ...row })}\n`) } catch { /* journal faults cannot block the turn */ }
+  appendHookJournal(() => journal, row)
 }
 
 function output(value) {
   writeFileSync(1, `${JSON.stringify(value)}\n`)
 }
 
-function runHook(event) {
+function runHook(event, agentId) {
   if (event === 'Stop') {
     if (!returnMissing() || !claim('stop-blocked')) return
     output({ decision: 'block', reason: 'Finish any running work and write the issued return file before ending this turn.' })
-  } else if (event === 'PostToolBatch' && warn === '1' && lstatSync(join(state, 'warning-ready')).isFile()) {
+  } else if (event === 'PostToolBatch') {
+    // A subagent's batch is not the seat's own: it must not take the one warning.
+    if ((typeof agentId === 'string' && agentId !== '') || warn !== '1' || !lstatSync(join(state, 'warning-ready')).isFile()) return
     if (!returnMissing() || !claim('warning-sent')) return
     let wait_warning = 'failed'
     try {
@@ -48,8 +51,9 @@ function runHook(event) {
 if (returnPath && isAbsolute(returnPath) && state && isAbsolute(state)) {
   let event
   try {
-    event = JSON.parse(readFileSync(0, 'utf8'))?.hook_event_name
-    runHook(event)
+    const payload = JSON.parse(readHookInput())
+    event = payload?.hook_event_name
+    runHook(event, payload?.agent_id)
   } catch (error) {
     if (event === 'Stop' || event === undefined) {
       record({ claude_turn_hook_failure: { hook: event ?? null, reason: String(error) } })

@@ -54,8 +54,9 @@ the seat must return before the limit. Other turn errors keep the prompt unchang
 A second cut stops `seat-unmeasured`, or `lead-refused` for a lead turn. Outward
 reviews and checks classify either cut as `turn-timeout` without rerunning the
 seat. On a turn that can continue, a pi or Claude builder can get one warning
-at 85% of the limit to return partial work. Claude gets the warning only when a
-tool batch completes at or after 85% and the issued return is still missing.
+at 85% of the limit to return partial work. Claude gets the warning only when
+one of the builder's own tool batches (not a scout's) completes at or after 85%
+and the issued return is still missing.
 See [ADR-060](../../docs/adr/adr-060-local-roster-overrides.md).
 
 ## Checking seat availability

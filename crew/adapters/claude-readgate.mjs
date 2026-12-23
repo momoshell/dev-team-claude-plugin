@@ -1,7 +1,7 @@
-import { appendFileSync, closeSync, constants, openSync, readFileSync, writeSync } from 'node:fs'
+import { closeSync, constants, openSync, readFileSync, writeSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { isAbsolute } from 'node:path'
-import { hookDeny, readHookInput } from '../../hooks/hook-helpers.mjs'
+import { appendHookJournal, hookDeny, readHookInput } from '../../hooks/hook-helpers.mjs'
 import { journalPathOf } from '../pi/context-layout.mjs'
 import { createReadGate } from '../pi/extensions/readgate.ts'
 
@@ -12,7 +12,7 @@ const brief = env.CREW_READGATE_BRIEF
 const plan = env.CREW_READGATE_PLAN
 
 function journal(row) {
-  try { if (taskDir) appendFileSync(journalPathOf(taskDir), `${JSON.stringify({ at: Date.now(), ...row })}\n`) } catch { /* diagnostics cannot block a tool */ }
+  appendHookJournal(() => taskDir && journalPathOf(taskDir), row)
 }
 
 function appendState(row) {

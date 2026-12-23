@@ -187,13 +187,15 @@ export function outwardCheckTree({ cwd, taskDir, timeoutMs = PROOF_TIMEOUT_DEFAU
     if (process.platform !== 'darwin' || [...live.files.values()].some((entry) => entry.startsWith('special:'))) return false
     const inputs = (await readdir(root)).filter((name) => name !== '.git').map((name) => join(root, name))
     if (!inputs.length) return true
-    // -p keeps the modes that the caller's comparison needs. A copied immutable flag would block disposal.
+    // -p keeps the modes that the caller's comparison needs. A copied immutable flag would block removal, so clear
+    // the flags even after a failed copy. If that fails too, a locked copy leaves this checkout unavailable.
+    let cloned = true
     for (const [command, ...args] of [['/bin/cp', '-cRp', ...inputs, dest], ['/usr/bin/chflags', '-R', '0', dest]]) {
       const result = await tree.run({ cwd: root, command, args, timeoutMs })
       if (keep()) throw new Error('scratch copy cleanup unproven')
-      if (failed(result)) return false
+      cloned &&= !failed(result)
     }
-    return true
+    return cloned
   }
 
   // The returned inventory seals the copy: ignored files by the copy's own identity, the rest by content.

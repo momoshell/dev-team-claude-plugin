@@ -259,7 +259,7 @@ export function parseStatus(stdout) {
 // index-only changes and writes after unproven teardown escape detection; directories are status-only.
 export function gitRepoState(cwd) {
   try {
-    const result = spawnSync('git', [...GIT_STATUS_ARGS], { cwd, encoding: 'utf8', timeout: 10000, maxBuffer: 64 * 1024 * 1024 })
+    const result = spawnSync('git', ['--no-optional-locks', '-c', 'core.fsmonitor=false', ...GIT_STATUS_ARGS], { cwd, encoding: 'utf8', timeout: 10000, maxBuffer: 64 * 1024 * 1024 })
     if (result.status !== 0 || typeof result.stdout !== 'string') return null
     if (result.stdout === '') return ''
     const root = spawnSync('git', ['rev-parse', '--show-toplevel'], { cwd, encoding: 'utf8', timeout: 10000, maxBuffer: 64 * 1024 * 1024 })

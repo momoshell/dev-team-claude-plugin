@@ -1940,7 +1940,7 @@ test('a seat runtime another process creates in the system temp directory surviv
 })
 
 // Launches the real runner against a recording client factory: the launch an agent definition's arms produce, no process.
-function armLaunch(agent, role, arms, { env = {}, ...options } = {}) {
+function armLaunch(agent, role, arms, { env = {}, briefText, planPath, ...options } = {}) {
   const root = scratchDir('acp-seat-arms-')
   const cwd = join(root, 'checkout')
   const taskDir = join(root, 'lane')
@@ -1957,7 +1957,7 @@ function armLaunch(agent, role, arms, { env = {}, ...options } = {}) {
     model: agent === 'pi' ? 'openai/gpt-6.1-sol' : agent === 'muse' ? 'meta/muse-spark-1.3' : 'anthropic/claude-opus-4-6', ...arms,
   }
   const run = () => runAcpSeat({
-    definition, cwd, taskDir, prompt: 'p', sessionFile: join(taskDir, 'session.jsonl'),
+    definition, cwd, taskDir, briefText, planPath, prompt: 'p', sessionFile: join(taskDir, 'session.jsonl'),
     binaries: { pi: BIN, claude: BIN, claudeAcp: BIN, muse: BIN },
     deps: {
       runtimeRoot, env: { PATH: [dirname(fff), process.env.PATH].join(delimiter), PI_CODING_AGENT_DIR: baseAgentDir, ...env }, ...options.deps,
@@ -2125,7 +2125,7 @@ test('both agents refuse a retired lab grant before client construction', async 
 
 test('a claude seat refuses the arms it cannot carry before a client, including beside subagent', async () => {
   const requests = [
-    { extensions: ['readgate', 'subagent'] }, { extensions: ['subagent'], advisor: { agent: 'pi', model: 'openai/gpt-6.1-sol', effort: 'high' } },
+    { extensions: ['skeletonread', 'subagent'] }, { extensions: ['subagent'], advisor: { agent: 'pi', model: 'openai/gpt-6.1-sol', effort: 'high' } },
   ]
   for (const arms of requests) {
     const probe = armLaunch('claude', 'builder', arms)
@@ -2545,9 +2545,28 @@ test('a lean pi seat granted the advisor refuses without a pi cell or a written 
   assert.equal(existsSync(join(failing.taskDir, 'advisor-manifest.json')), false)
 })
 
-// MUTATION: admit extensions, or compute contextArms for claude.
-test('a claude seat refuses readgate, skeletonread and an advisor before a client', async () => {
-  for (const arms of [{ extensions: ['readgate'] }, { extensions: ['skeletonread'] }, { advisor: advisorArm }]) {
+test('a Claude readgate builder starts and supplies its paths after compaction', async () => {
+  const briefText = '# Task\n\nImplement the accepted plan.\n'
+  const builder = armLaunch('claude', 'builder', { extensions: ['readgate'] }, { briefText, planPath: 'plan.md' })
+  const plan = join(builder.taskDir, 'plan.md')
+  writeFileSync(plan, '# Accepted plan\n')
+  await assert.doesNotReject(() => builder.run())
+  const [launch] = builder.created
+  const options = claudeOptions(launch)
+  const brief = join(dirname(options.extraArgs['append-system-prompt-file']), 'brief.md')
+  assert.equal(readFileSync(brief, 'utf8'), briefText)
+  const settings = JSON.parse(readFileSync(options.settings, 'utf8'))
+  const command = settings.hooks.SessionStart.find(({ matcher }) => matcher === 'compact').hooks[0].command
+  const result = spawnSync('/bin/sh', ['-c', command], {
+    encoding: 'utf8', env: { ...process.env, ...launch.env },
+    input: JSON.stringify({ session_id: 'session', cwd: builder.cwd, hook_event_name: 'SessionStart', source: 'compact' }),
+  })
+  assert.equal(result.status, 0, result.stderr)
+  const { hookSpecificOutput } = JSON.parse(result.stdout)
+  assert.equal(hookSpecificOutput.hookEventName, 'SessionStart')
+  assert.ok(hookSpecificOutput.additionalContext.includes(`Brief: ${brief}\nPlan: ${plan}`))
+
+  for (const arms of [{ extensions: ['skeletonread'] }, { advisor: advisorArm }]) {
     const probe = armLaunch('claude', 'builder', arms)
     leanLane(probe.taskDir)
     await assert.rejects(() => probe.run(), { reason: 'grant-unsupported' })

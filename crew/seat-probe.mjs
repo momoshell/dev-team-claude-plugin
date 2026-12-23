@@ -1,14 +1,15 @@
-import { mkdtempSync, rmSync, rmdirSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, rmdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { loadRoster, resolveAgents } from './agents.mjs'
 import { TIERS } from './protocols.mjs'
-import { runAcpSeat } from './acp/seat.mjs'
+import { preflightSeatGrants, runAcpSeat } from './acp/seat.mjs'
+import { definitionFor } from './seat-definition.mjs'
 import { acpProviderFailureKind } from './acp/provider.mjs'
 
 export const SEAT_UNMEASURED_REASONS = Object.freeze(['timeout', 'binary-missing', 'spawn-failed', 'agent-exited', 'rate-limited', 'provider-error', 'turn-incomplete', 'probe-failed'])
 
-export async function probeRoster({ checkout, crewRoot, projectDir, readProject, binaries, clientFactory, env }) {
+export async function probeRoster({ checkout, crewRoot, projectDir, readProject, binaries, clientFactory, env, checkGrants = false }) {
   const { overrides } = loadRoster({ personal: join(crewRoot, 'agents.json'), project: join(projectDir, 'agents.json'), readProject })
   const cells = new Map()
   for (const tier of TIERS) {
@@ -16,8 +17,17 @@ export async function probeRoster({ checkout, crewRoot, projectDir, readProject,
     for (const [role, cell] of [...Object.entries(seats), ...(advisor ? [['advisor', advisor]] : [])]) {
       const model = `${cell.provider}/${cell.id}`
       const key = JSON.stringify([cell.agent, model, cell.effort])
-      if (!cells.has(key)) cells.set(key, { agent: cell.agent, model, effort: cell.effort, uses: [] })
-      cells.get(key).uses.push({ role, tier })
+      if (!cells.has(key)) cells.set(key, { agent: cell.agent, model, effort: cell.effort, uses: new Map() })
+      let text = null
+      if (checkGrants && role !== 'advisor') {
+        try {
+          const { definition } = definitionFor({ role, seat: cell }, tier, { readFileSync }, overrides)
+          preflightSeatGrants(definition, { cwd: checkout, binaries, deps: { env } })
+        } catch (error) { text = error.message }
+      }
+      const uses = cells.get(key).uses
+      if (!uses.has(text)) uses.set(text, [])
+      uses.get(text).push({ role, tier })
     }
   }
   const runtimeRoot = mkdtempSync(join(tmpdir(), 'crew-seat-probe-'))
@@ -40,7 +50,9 @@ export async function probeRoster({ checkout, crewRoot, projectDir, readProject,
         else Object.assign(cell, { status: 'unmeasured', reason: 'probe-failed' })
       }
     }
-    return [...cells.values()]
+    return [...cells.values()].flatMap(({ uses, ...cell }) => [...uses].map(([text, roles]) => ({
+      ...cell, uses: roles, ...(text === null ? {} : { status: 'unavailable', text }),
+    })))
   } finally {
     rmSync(join(runtimeRoot, 'sessions'), { recursive: true, force: true })
     try { rmdirSync(runtimeRoot) } catch { /* unproven teardown keeps its runtime */ }

@@ -333,7 +333,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
   } catch (error) { write(`crew onboard: ${error.message}\n`); return 1 }
   try {
     const { probeRoster } = await import('./seat-probe.mjs')
-    cells = await probeRoster({ checkout, crewRoot, projectDir, readProject: readRegular, binaries: deps.binaries, clientFactory: deps.clientFactory, env: deps.env })
+    cells = await probeRoster({ checkout, crewRoot, projectDir, readProject: readRegular, binaries: deps.binaries, clientFactory: deps.clientFactory, env: deps.env, checkGrants: seats })
   } catch (error) { write(`crew onboard: roster: ${error.message}\n`); return 1 }
   for (const cell of cells) {
     const uses = cell.uses.map(({ role, tier }) => `${role}@${tier}`).join(', ')

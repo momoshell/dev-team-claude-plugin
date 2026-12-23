@@ -164,13 +164,17 @@ function isPiSeatWithheldEnvKey(key) { return key.startsWith('CREW_ADVISOR') || 
 // drops undefined env values at spawn.
 export function piSeatSpawnEnv(inherited = {}, seatEnv = {}) { const env = { ...inherited, ...seatEnv }; for (const key of Object.keys(inherited)) if (isPiSeatWithheldEnvKey(key) && !Object.hasOwn(seatEnv, key)) env[key] = undefined; return env }
 
+export function piGrantTools(grants) {
+  const extensions = [...new Set([...(grants?.extensions || []), ...(grants?.advisor === true ? [PI_ADVISOR_EXTENSION] : [])])]
+  return { extensions, activatedTools: piActivatedTools({ tools: grants?.tools, extensions, agents: grants?.agents || [], mcpServers: grants?.mcp_servers || [] }) }
+}
+
 export function piSeatParts(spec = {}) {
   const { model, effort, promptFile, deny, env = {}, grants = NO_GRANTS, role, taskDir } = spec
   const agentDir = hasPiAgentDir(grants) ? piSeatAgentDir({ taskDir, role }) : undefined
   const piDeny = translateDeny(deny)
   const advisor = grants?.advisor === true
-  const extensions = [...new Set([...(grants?.extensions || []), ...(advisor ? [PI_ADVISOR_EXTENSION] : [])])]
-  const activatedTools = piActivatedTools({ tools: grants?.tools, extensions, agents: grants?.agents || [], mcpServers: grants?.mcp_servers || [] })
+  const { extensions, activatedTools } = piGrantTools(grants)
   const skills = grants?.skills || []
   return {
     args: [

@@ -18,6 +18,7 @@ const NO_GRANTS = Object.freeze({ tools: [], extensions: [], agents: [], skills:
 const FFF_MCP_NAME = 'fff'
 export const FFF_HOOK_PATH = fileURLToPath(import.meta.url)
 const SCOUT_DEFINITION = fileURLToPath(new URL('./claude-scout.json', import.meta.url))
+const READGATE_HOOK_PATH = fileURLToPath(new URL('./claude-readgate.mjs', import.meta.url))
 
 function hasFffGrant(grants = NO_GRANTS) {
   return Array.isArray(grants?.mcp_servers) && grants.mcp_servers.some((server) => (
@@ -154,12 +155,6 @@ function deniedTools(deny, grants = NO_GRANTS) {
   return [...new Set(names)].join(',')
 }
 
-function assertSupportedGrants(grants = NO_GRANTS) {
-  if ((grants?.extensions?.length ?? 0) > 0 || grants?.advisor === true) {
-    throw refuse('grant-unsupported', `adapter-claude cannot express grants ${JSON.stringify({ extensions: grants.extensions, advisor: grants.advisor })} — refusing to boot a silently weaker seat`)
-  }
-}
-
 function skillsPluginDir({ taskDir, role } = {}) {
   if (typeof taskDir !== 'string' || !isAbsolute(taskDir)) {
     throw new Error(`adapter-claude.skillsPluginDir: taskDir must be an ABSOLUTE path, got ${JSON.stringify(taskDir)}`)
@@ -203,20 +198,22 @@ function assertInsideTaskDir(root, taskDir, deps) {
   }
 }
 
-export function writeSeatSkills({ taskDir, role, grants } = {}, deps = {}) {
-  const skills = grants?.skills || []
-  if (skills.length === 0) return
-  const cp = deps.cpSync ?? cpSync
-  const mkdir = deps.mkdirSync ?? mkdirSync
-  const write = deps.writeFileSync ?? writeFileSync
-  const rm = deps.rmSync ?? rmSync
-  const stat = deps.statSync ?? statSync
-  const entries = preflightSeatSkills([...skills], {
-    stat, sourcePath: String,
+export function checkSeatSkills(grants, deps = {}) {
+  return preflightSeatSkills([...(grants?.skills || [])], {
+    stat: deps.statSync ?? statSync, sourcePath: String,
     unreadable: (source, error) => refuse('grant-unsupported', `adapter-claude cannot read granted skill ${JSON.stringify(source)} (${error?.message ?? error}) — refusing to boot a silently weaker seat`),
     invalid: (source) => refuse('grant-unsupported', `adapter-claude granted skill ${JSON.stringify(source)} is not a file — refusing to boot a seat whose skill the CLI will not load`),
     duplicate: (name, prior) => refuse('grant-unsupported', `adapter-claude cannot materialise duplicate skill name ${JSON.stringify(name)}: it collides with ${JSON.stringify(prior)}, which differs only in case on a case-insensitive filesystem — refusing to boot an ambiguous seat`),
   })
+}
+
+export function writeSeatSkills({ taskDir, role, grants } = {}, deps = {}) {
+  const entries = checkSeatSkills(grants, deps)
+  if (entries.length === 0) return
+  const cp = deps.cpSync ?? cpSync
+  const mkdir = deps.mkdirSync ?? mkdirSync
+  const write = deps.writeFileSync ?? writeFileSync
+  const rm = deps.rmSync ?? rmSync
   const root = skillsPluginDir({ taskDir, role })
   assertInsideTaskDir(root, taskDir, deps)
   rm(root, { recursive: true, force: true })
@@ -245,7 +242,10 @@ function assertSkillsMaterialised({ taskDir, role, grants } = {}) {
   }
 }
 
-function claudeAgents(grants) {
+export function checkGrants(grants) {
+  if ((grants?.extensions?.length ?? 0) > 0 || grants?.advisor === true) {
+    throw refuse('grant-unsupported', `adapter-claude cannot express grants ${JSON.stringify({ extensions: grants.extensions, advisor: grants.advisor })} — refusing to boot a silently weaker seat`)
+  }
   if (!grants?.agents?.length) return undefined
   const native = JSON.parse(fsReadFileSync(SCOUT_DEFINITION, 'utf8'))
   return Object.fromEntries(grants.agents.map(({ name, def }) => {
@@ -257,7 +257,7 @@ function claudeAgents(grants) {
 
 export function acpLaunch(spec = {}) {
   const { bin, claudeBin, cwd, model, tools, deny, effort, promptFile, role, taskDir, grants = NO_GRANTS, env = {} } = spec
-  assertSupportedGrants(grants)
+  const agents = checkGrants(grants)
   assertSkillsMaterialised({ role, taskDir, grants })
   if (typeof bin !== 'string' || !bin || !isAbsolute(bin)) {
     throw new Error(`adapter-claude.acpLaunch: bin must be a nonempty ABSOLUTE ACP path, got ${JSON.stringify(bin)}`)
@@ -265,8 +265,11 @@ export function acpLaunch(spec = {}) {
   if (!claudeBin || !isAbsolute(claudeBin)) {
     throw new Error(`adapter-claude.acpLaunch: claudeBin must be an ABSOLUTE frozen worker path, got ${JSON.stringify(claudeBin)}`)
   }
-  const agents = claudeAgents(grants)
-  const nodeBin = spec.nodeBin ?? (agents || hasFffGrant(grants) ? resolveNodeBinary(process.execPath, { ...process.env, ...env }) : undefined)
+  const readgate = grants?.readgate === true
+  if (readgate && (typeof spec.readgateState !== 'string' || !isAbsolute(spec.readgateState))) {
+    throw refuse('grant-unsupported', 'adapter-claude readgate requires an absolute seat state path')
+  }
+  const nodeBin = spec.nodeBin ?? (agents || readgate || hasFffGrant(grants) ? resolveNodeBinary(process.execPath, { ...process.env, ...env }) : undefined)
   const hasSkills = (grants?.skills?.length ?? 0) > 0
   const hasMcpServers = (grants?.mcp_servers?.length ?? 0) > 0
   const mcpServers = {}
@@ -289,7 +292,13 @@ export function acpLaunch(spec = {}) {
   return {
     bin,
     args: [],
-    env: { ...env, CLAUDE_CODE_EXECUTABLE: claudeBin, CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1', CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1', ...fffEnvironment(grants, nodeBin), CREW_SCOUT: agents ? '1' : '0', ...(agents ? { CREW_SCOUT_NODE: nodeBin, CREW_SCOUT_HOOK: FFF_HOOK_PATH } : {}) },
+    env: { ...env, CLAUDE_CODE_EXECUTABLE: claudeBin, CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1', CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1', ...fffEnvironment(grants, nodeBin), CREW_SCOUT: agents ? '1' : '0', ...(agents ? { CREW_SCOUT_NODE: nodeBin, CREW_SCOUT_HOOK: FFF_HOOK_PATH } : {}),
+      // A launch env value of undefined removes an inherited key at spawn.
+      CLAUDE_CODE_AUTO_COMPACT_WINDOW: role === 'builder' ? '233000' : undefined,
+      CREW_READGATE_STATE: readgate ? spec.readgateState : '',
+      ...(readgate ? { CREW_READGATE_NODE: nodeBin, CREW_READGATE_HOOK: READGATE_HOOK_PATH,
+        CREW_TASK_DIR: env.CREW_TASK_DIR ?? '', CREW_READGATE_BRIEF: spec.briefPath ?? '', CREW_READGATE_PLAN: spec.planPath ?? '' } : {}),
+    },
     mode: 'default',
     sessionParams: {
       cwd,

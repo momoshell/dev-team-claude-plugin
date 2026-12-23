@@ -14,13 +14,10 @@ import { openMemory, renderSection } from './memory.mjs'
 import { acpProviderFailureKind, acpTextReset, providerRetryDecision, PROVIDER_RETRY_TOTAL_WAIT_MS } from './acp/provider.mjs'
 import { runLoop } from './loop.mjs'
 import { runEndCommand } from './run-end-command.mjs'
-import { withRunOverride } from './agents.mjs'
-import { AGENT_ROLES, parseAgent } from './protocols.mjs'
-import { loadMap, MAP_SCHEMA_REPAIR, resolveSeatSkills } from '../hooks/skill-gate.mjs'
+import { AGENT_ROLES } from './protocols.mjs'
+import { definitionFor } from './seat-definition.mjs'
 import { loadGuidelines } from '../skills/review-procedure/scripts/load-guidelines.mjs'
 
-const HERE = dirname(fileURLToPath(import.meta.url))
-const CHARTER_LINK = /\]\((\.\.?\/[^)\s]+\.md)\)/g
 const MAX_DROPPED = 10
 const LOOP_STAGES = 'The loop runs each test the builder names on the old source and on the build. It then runs the suite, commits, rebases and opens the PR. Do not run those stages yourself.'
 const stopped = (reason) => ({ status: 'stopped', reason, pr: null })
@@ -73,40 +70,6 @@ function exampleEnvelope(role, id, tier, testsRequired, outwardReview) {
     lead: { decision: 'bounce', target: 'builder', instructions: '<what the bounced seat must do>' },
   }[role]
   return { role, id, status: 'done', summary: '<one line>', details }
-}
-
-// The definition one turn runs: the file's fields with the tier override applied, then the
-// received cell's agent, effort and model, which the loop resolved from the same definitions.
-function definitionFor({ role, seat, filesInScope, outwardReview, outwardCheck }, tier, d, overrides) {
-  if (!AGENT_ROLES.includes(role)) throw new Error(`unknown role ${JSON.stringify(role)}`)
-  const source = join(HERE, 'agents', `${role}.md`)
-  const parsed = parseAgent(d.readFileSync(source, 'utf8'))
-  const { defects } = parsed
-  if (defects.length) throw new Error(`agent definition ${source} is refused:\n- ${defects.join('\n- ')}`)
-  const fields = withRunOverride(parsed.fields, Object.hasOwn(overrides ?? {}, role) ? overrides[role] : undefined)
-  const override = fields.tiers?.[tier]
-  if (override === null) throw new Error(`role ${role} is unseated at tier ${tier}`)
-  const effective = { ...fields, ...override }
-  const laneRole = !outwardCheck && ['builder', 'reviewer', 'tech-lead'].includes(role)
-  let skills = effective.skills ?? []
-  if (laneRole) {
-    const loaded = loadMap(dirname(HERE), { requireSkillFiles: false })
-    if (!loaded.ok) throw new Error(`skill map: ${loaded.reason}${loaded.reason === 'map-schema' ? `. ${MAP_SCHEMA_REPAIR}` : ''}`)
-    const selected = resolveSeatSkills({ map: loaded.map, role, files: filesInScope ?? null })
-    skills = [...new Set([...skills, ...selected.skills.map((path) => path.split('/')[1])])]
-  }
-  const outward = role === 'reviewer' && outwardReview
-  const charter = outwardCheck ? join(HERE, 'agents', 'charters', 'disprove.md') : outward ? join(HERE, 'agents', 'charters', 'outward.md') : source
-  const body = charter !== source ? d.readFileSync(charter, 'utf8') : parsed.body
-  const charters = [...body.matchAll(CHARTER_LINK)].map((link) => resolve(dirname(charter), link[1]))
-  return {
-    definition: { role, agent: seat.agent, model: `${seat.provider}/${seat.id}`, effort: seat.effort, writes: effective.writes ?? 'none', skills, requires: effective.requires ?? [],
-      tools: effective.tools,
-      extensions: effective.extensions, advisor: effective.advisor,
-      wait_s: effective.wait_s,
-      body, ...(outwardCheck ? { writes: 'repo', skills: [], requires: [], extensions: [], advisor: null } : {}) },
-    source: charter, charters, memory: !outwardCheck && effective.memory,
-  }
 }
 
 // A repair turn: the work is done and its return file failed validation. Names the defects and the
@@ -392,6 +355,8 @@ export async function runLean(spec, deps = {}) {
           briefPath = join(crewRoot, 'briefs', 'started', `${spec.id}.md`)
         }
         if (request.planPath?.trim()) planPath = resolve(spec.taskDir, request.planPath)
+      } else if (definition.agent === 'claude' && !outwardCheck) {
+        planPath = request.planPath
       }
       let turn, turnError, failed = false
       try {

@@ -59,13 +59,16 @@ See [ADR-060](../../docs/adr/adr-060-local-roster-overrides.md).
 
 ## Checking seat availability
 
-`crew onboard --check` probes each distinct seat in the effective roster and
-refuses to record onboarding if an agent refuses a cell. Run `crew onboard
---seats --checkout <dir>` after editing overrides to probe without calibrating
-proof. Each cell is reported as available, unavailable with the refusal, or
-unmeasured with a reason. `crew start` fetches `origin/<base>` and refuses if
-the fetch fails; it does not probe seats. The probe is implemented in
-`crew/seat-probe.mjs`.
+`crew onboard --check` probes each distinct model cell in the effective roster
+and refuses to record onboarding if an agent refuses a cell. It does not check
+grants. After moving a role to another agent, run `crew onboard --seats
+--checkout <dir>`. It probes without calibrating proof and also checks the
+grants for each role and tier. It reports seats as available, unavailable with
+the refusal, or unmeasured with a reason. A grant refusal lists the affected
+role and tier as unavailable even if the model answers.
+
+`crew start` fetches `origin/<base>` and refuses if the fetch fails. It does not
+probe seats. The probe is implemented in `crew/seat-probe.mjs`.
 
 ## Onboarding a checkout for lean lanes
 

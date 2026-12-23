@@ -181,12 +181,27 @@ export function outwardCheckTree({ cwd, taskDir, timeoutMs = PROOF_TIMEOUT_DEFAU
     return { reason: 'setup-failed', detail: cause ? `${phase}: ${cause}` : phase }
   }
 
+  // Node copies one file at a time. On a large build cache, macOS cp clones the same files many times faster.
+  // -p keeps the modes that the caller's comparison needs. False leaves the copy to Node.
+  async function cloneInputs(dest) {
+    if (process.platform !== 'darwin') return false
+    const inputs = (await readdir(root)).filter((name) => name !== '.git').map((name) => join(root, name))
+    const result = await tree.run({ cwd: root, command: '/bin/cp', args: ['-cRp', ...inputs, dest], timeoutMs })
+    if (keep()) throw new Error('scratch copy cleanup unproven')
+    return !failed(result)
+  }
+
   // The returned inventory seals the copy: ignored files by the copy's own identity, the rest by content.
   async function saveInputs(dest, live) {
     const options = { ...copyInputs, recursive: true }
     // Create the snapshot root with the source mode; copy the payload off the event loop.
-    cpSync(root, dest, { ...options, filter: (src) => src === root })
-    await cp(root, dest, { ...options, filter: (src) => !signal?.aborted && src !== join(root, '.git') })
+    const createRoot = () => cpSync(root, dest, { ...options, filter: (src) => src === root })
+    createRoot()
+    if (!await cloneInputs(dest) && !signal?.aborted) {
+      await rm(dest, { recursive: true, force: true })
+      createRoot()
+      await cp(root, dest, { ...options, filter: (src) => !signal?.aborted && src !== join(root, '.git') })
+    }
     if (signal?.aborted) return
     const files = await filesIn(dest, new Map(), undefined, signal, byIdentity(live))
     // Identity says nothing about what an ignored copy holds, so its source must not have moved meanwhile.

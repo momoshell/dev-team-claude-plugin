@@ -38,7 +38,7 @@ test('outward scratch reuses only stable file digests', async (t) => {
   })
   const scratch = create(), other = create()
 
-  const read = fs.readFileSync, copy = fs.promises.cp, copies = []
+  const read = fs.readFileSync, copy = fs.cpSync, copies = []
   const spy = t.mock.method(fs, 'readFileSync', (input, ...args) => {
     const bytes = read(input, ...args)
     if (String(bytes).startsWith('hidden-')) hiddenReads++
@@ -54,9 +54,9 @@ test('outward scratch reuses only stable file digests', async (t) => {
     }
     return bytes
   })
-  const copySpy = t.mock.method(fs.promises, 'cp', (from, to, options) => {
+  const copySpy = t.mock.method(fs, 'cpSync', (from, to, options) => {
+    copy(from, to, options)
     copies.push({ from, to, bare: !['seed', ...hidden].some((file) => fs.existsSync(join(to, file))) })
-    return copy(from, to, options)
   })
   syncBuiltinESMExports()
   t.after(async () => {
@@ -70,7 +70,7 @@ test('outward scratch reuses only stable file digests', async (t) => {
   assert.equal(await scratch.prepare(tree, base), null)
   assert.equal(reads, 1, 'the seed is read during preparation')
   assert.equal(hiddenReads, 0, 'ignored files are compared without being read')
-  assert.ok(copies.some(({ from, bare }) => from === scratch.cwd && bare), 'the snapshot payload is copied off the event loop')
+  assert.ok(copies.length && copies.every(({ bare }) => bare), 'only the snapshot root is copied on the event loop')
   await scratch.restore()
   assert.equal(reads, 1, 'unchanged files are not read again')
 

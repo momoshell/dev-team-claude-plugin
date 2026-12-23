@@ -176,7 +176,7 @@ judge:      plan -> rebase -> build -> refresh base -> [fast checks] -> per-test
 mechanical: rebase -> build -> refresh base -> [fast checks] -> per-test proof -> project suite -> PR
 ```
 
-Authors write bare `issue N` pointers in `## Context`, not a `## Referenced issues` section. For both issue and operator-request briefs, `crew start` fetches each distinct Context issue other than the source and puts its title and whole quoted body in that section immediately after Context. Planner, reviewer and tech-lead prompts include the section, as do mechanical builder prompts. Lead and non-mechanical builder prompts omit it. Referenced issues are context, not asks; only `closes` binds an issue. An unreadable reference refuses start before worktree creation and names the issue. An empty or whitespace-only body appears as `empty body` with its title. `PR N` pointers are not fetched. Finish passes use the same enriched run brief.
+Authors write bare `issue N` pointers in `## Context`, not a `## Referenced issues` section. For both issue and operator-request briefs, `crew start` fetches each distinct Context issue other than the source and puts its title and whole quoted body in that section immediately after Context. Planner, reviewer and tech-lead prompts include the section, as do mechanical builder prompts. Lead and non-mechanical builder prompts omit it. A Pi builder's compaction reminder can point to the started brief, which keeps the section. Referenced issues are context, not asks; only `closes` binds an issue. An unreadable reference refuses start before worktree creation and names the issue. An empty or whitespace-only body appears as `empty body` with its title. `PR N` pointers are not fetched. Finish passes use the same enriched run brief.
 
 Ordinary reviewer and tech-lead prompts include a `## Do-not-flag list`: the reviewed repository's own copy when it has one, otherwise the plugin's `skills/review-procedure/references/do-not-flag.md`, which names the override path.
 
@@ -638,6 +638,22 @@ context tokens (500,000 minus 300,000). The override applies to every Pi session
 using that model and those settings, not just builders. It also applies to
 other seats and scouts using those settings, including when Crew copies the
 settings into a Pi MCP seat's agent directory.
+
+After a saved compaction, readgate forgets all delivered ranges. Reads already
+in flight still obey the byte cap, but their results do not count as delivered
+in the new stretch. Failed or aborted compactions leave the ledger alone. The
+line and byte limits, handed-file exceptions, and repeat rule between
+compactions are unchanged.
+
+After a saved compaction in a working Pi ACP builder prompt, readgate steers a
+short reminder to re-read the task instructions if needed. It lists the absolute
+paths of the started brief and selected plan only if those files exist. A final
+compaction does not start another model turn just to send the reminder.
+
+Readgate tries to append a `compaction_reminder` row to `journal.jsonl` with
+`turn_id` and the `brief` and `plan` inclusion flags. The outcome is `sent`,
+`failed`, or `skipped-final`. `sent` means Pi accepted the message, not that the
+model received it.
 
 In the lane's `journal.jsonl`, count distinct `pi_compaction.attempt_id` values
 by `turn_id` (and `spawn_id` for a scout). Recording is best effort and

@@ -9,7 +9,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { runAcpSeat } from './acp/seat.mjs'
 import { addSleepCredit } from './host-sleep.mjs'
-import { DEFAULT_WAIT_S, REPO_VIOLATIONS, REVIEW_DIFF_FLAGS, within } from './lane-core.mjs'
+import { DEFAULT_WAIT_S, LANE, REPO_VIOLATIONS, REVIEW_DIFF_FLAGS, within } from './lane-core.mjs'
 import { openMemory, renderSection } from './memory.mjs'
 import { acpProviderFailureKind, acpTextReset, providerRetryDecision, PROVIDER_RETRY_TOTAL_WAIT_MS } from './acp/provider.mjs'
 import { runLoop } from './loop.mjs'
@@ -385,11 +385,20 @@ export async function runLean(spec, deps = {}) {
       const fingerprint = checkRecords ? () => { try { return d.recordState(join(spec.taskDir, 'lean'), sessionFiles) } catch { return null } } : null
       const before = fingerprint?.()
       if (fingerprint && typeof before !== 'string') throw recordViolation('acp-seat-record-unmeasured')
+      let briefPath, planPath
+      if (definition.agent === 'pi' && role === 'builder') {
+        const crewRoot = resolve(spec.taskDir, '../../..')
+        if (LANE.test(spec.id) && spec.taskDir === join(crewRoot, `dt-${spec.id}`, spec.id, 'task')) {
+          briefPath = join(crewRoot, 'briefs', 'started', `${spec.id}.md`)
+        }
+        if (request.planPath?.trim()) planPath = resolve(spec.taskDir, request.planPath)
+      }
       let turn, turnError, failed = false
       try {
         turn = await d.runAcpSeat({
           definition, taskDir: spec.taskDir, prompt, sessionFile,
           ...(outwardCheck ? { cwd: outwardCheck.cwd, outwardCheck: true } : { cwd: spec.cwd, briefText: spec.brief }),
+          ...(briefPath ? { briefPath } : {}), ...(planPath ? { planPath } : {}),
           ...(signal ? { signal } : {}),
           turnId: request.id, partialReturnEligible: request.partialReturnEligible,
           deps: { appendFileSync: guardedAppend },

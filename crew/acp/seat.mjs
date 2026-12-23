@@ -291,7 +291,7 @@ export async function runAcpSeat(input) {
   }
 }
 
-async function runSeat({ definition, cwd, taskDir, prompt, sessionFile, turnId, partialReturnEligible, signal, binaries = {}, deps = {} }, onTeardown) {
+async function runSeat({ definition, cwd, taskDir, briefPath, planPath, prompt, sessionFile, turnId, partialReturnEligible, signal, binaries = {}, deps = {} }, onTeardown) {
   signal?.throwIfAborted()
   if (!definition || typeof definition !== 'object') throw new Error('definition must be an object')
   if (!['claude', 'pi', 'muse'].includes(definition.agent)) throw new Error(`unsupported agent: ${definition.agent}`)
@@ -506,7 +506,12 @@ async function runSeat({ definition, cwd, taskDir, prompt, sessionFile, turnId, 
       writePiAgentDir({ agentDir: piAdapter.piSeatAgentDir({ taskDir: runtime, role }), grants, cwd: workdir, env, role })
       launch = piAdapter.acpLaunch({
         ...spec, bin: pi, model: piModel,
-        env: { ...spec.env, CREW_ACP_WAIT_S: String(waitS), CREW_ACP_PARTIAL_RETURN_ELIGIBLE: partialReturnEligible === true ? '1' : '0' },
+        env: {
+          ...spec.env, CREW_ACP_WAIT_S: String(waitS), CREW_ACP_PARTIAL_RETURN_ELIGIBLE: partialReturnEligible === true ? '1' : '0',
+          // Override inherited paths even when this seat has none.
+          CREW_PI_BUILDER_BRIEF_PATH: role === 'builder' ? briefPath : undefined,
+          CREW_PI_BUILDER_PLAN_PATH: role === 'builder' ? planPath : undefined,
+        },
       })
     } else {
       const piBinary = grants.subagent ? resolveConsultPi().command : undefined

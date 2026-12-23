@@ -319,14 +319,47 @@ test('B1 admits a mostly new range without changing its input', () => {
 
 test('C1 explains refusal of a fully delivered range', () => {
   const f = fixture()
-  const gate = gateFor(f)
   const first = { path: f.ranged, offset: 10, limit: 20 }
-  assert.equal(call(gate, 'read', first, f.root, 'c1-first'), undefined)
-  deliver(gate, 'c1-first')
+  const second = { path: f.edge, offset: 10, limit: 20 }
   const contained = { path: f.ranged, offset: 15, limit: 5 }
-  const result = call(gate, 'read', contained, f.root, 'c1-contained')
+  const pending = { path: f.ranged, offset: 40, limit: 1 }
+  const oversized = { path: f.edge, offset: 40, limit: 5 }
   const expected = `Refusing repeated read of ${f.ranged}, range 15-19: unchanged content was delivered at turn 1. Use grep with a targeted pattern instead: grep ${JSON.stringify({ pattern: '<target>', path: f.ranged })}`
-  assert.equal(result?.reason, expected)
+  const compaction = { reason: 'threshold', fromExtension: false, willRetry: false }
+  for (const [type, fields, compacted] of [
+    ['session_compact', { ...compaction, compactionEntry: { type: 'compaction' } }, true],
+    ['session_compact_failed', { ...compaction, aborted: false, errorMessage: 'compaction failed' }, false],
+    ['session_compact_failed', { ...compaction, aborted: true }, false],
+    ['turn_start', { turnIndex: 1 }, false],
+  ]) {
+    const handlers = new Map()
+    mod.attachReadGate({ on: (name, handler) => handlers.set(name, handler) }, { cwd: f.root, env: { CREW_READGATE_MAX_BYTES: '16' }, taskDir: f.taskDir })
+    const gate = { onToolCall: handlers.get('tool_call'), onToolResult: handlers.get('tool_result') }
+    handlers.get('turn_start')({ type: 'turn_start', turnIndex: 0 })
+    assert.equal(call(gate, 'read', first, f.root, 'c1-first'), undefined)
+    deliver(gate, 'c1-first')
+    assert.equal(call(gate, 'read', contained, f.root, 'c1-contained')?.reason, expected)
+    assert.equal(call(gate, 'read', second, f.root, 'c1-second'), undefined)
+    deliver(gate, 'c1-second')
+    assert.equal(call(gate, 'read', pending, f.root, 'c1-pending'), undefined)
+    assert.equal(call(gate, 'read', oversized, f.root, 'c1-oversized'), undefined)
+
+    handlers.get(type)?.({ type, ...fields })
+    const block = compacted ? undefined : true
+    assert.equal(call(gate, 'read', first, f.root, 'c1-fresh')?.block, block, `${type}: first file`)
+    assert.equal(call(gate, 'read', second, f.root)?.block, block, `${type}: second file`)
+    deliver(gate, 'c1-pending', {}, { input: pending, content: [{ type: 'text', text: 'line-40' }] })
+    const capped = deliver(gate, 'c1-oversized', {}, { input: oversized, content: [{ type: 'text', text: 'edge\n'.repeat(5) }] })
+    const output = capped?.content[0].text
+    assert.equal(output?.split(readGateMarker)[0], 'edge\n'.repeat(3))
+    assert.match(output, /offset: 43\b/)
+    assert.equal(call(gate, 'read', pending, f.root)?.block, block, `${type}: pending read`)
+    assert.equal(call(gate, 'read', { ...oversized, limit: 3 }, f.root)?.block, block, `${type}: capped pending read`)
+    if (compacted) {
+      deliver(gate, 'c1-fresh')
+      assert.equal(call(gate, 'read', contained, f.root)?.reason, expected)
+    }
+  }
 })
 
 test('C2 blocks partial overlap and reports delivered lines', () => {
@@ -679,7 +712,7 @@ test('fffSearchProgram keeps measured direct and wrapper forms closed', () => {
 })
 
 
-test('readgate is zero-dependency, erasable, and exposes three lifecycle registrations', () => {
+test('readgate is zero-dependency, erasable, and exposes six lifecycle registrations', () => {
   const source = readFileSync(new URL('./readgate.ts', import.meta.url), 'utf8')
   const imports = [...source.matchAll(/^import[\s\S]*?from\s+["']([^"']+)["']/gm)].map((match) => match[1])
   assert.ok(imports.length > 0)
@@ -692,11 +725,11 @@ test('readgate is zero-dependency, erasable, and exposes three lifecycle registr
 
   const registrations = []
   const gate = mod.attachReadGate({ on: (...args) => registrations.push(args) }, { env: {} })
-  assert.equal(registrations.length, 3)
-  assert.deepEqual(registrations.map(([name]) => name), ['turn_start', 'tool_call', 'tool_result'])
+  assert.equal(registrations.length, 6)
+  assert.deepEqual(registrations.map(([name]) => name), ['turn_start', 'tool_call', 'tool_result', 'agent_start', 'agent_end', 'session_compact'])
   // Registered is not enough — Pi will CALL these. An undefined handler registers fine and fails at the first event.
   for (const [name, handler] of registrations) assert.doesNotThrow(() => handler({ toolName: 'bash', input: { command: 'echo x' } }, {}), `${name} handler must run`)
-  assert.deepEqual(Object.keys(gate).sort(), ['onToolCall', 'onToolResult', 'onTurnStart'].sort())
+  assert.deepEqual(Object.keys(gate).sort(), ['onToolCall', 'onToolResult', 'onTurnStart', 'onCompaction'].sort())
 })
 
 function byteFixture({ lines = 300, width = 100, env = {} } = {}) {

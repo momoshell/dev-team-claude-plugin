@@ -174,6 +174,8 @@ async function replaySeat(name, options = {}) {
       now: options.clientNow ?? (() => { clock += 1000; return clock }),
       sleep: () => {},
       seatCommandRoot: join(root, 'seat-runtime'),
+      // No process table, so a forced teardown never reads the host's.
+      processIdentityIO: { platform: 'none' },
     },
     ...options.deps,
     runtimeRoot,
@@ -562,6 +564,7 @@ test('every lean Claude seat launches with the plain-string system prompt asking
         assert.equal(meta.claudeCode.options.extraArgs.effort, 'high')
         assert.deepEqual(meta.claudeCode.options.settingSources, [])
         assert.equal(meta.claudeCode.options.settings, claude.CLAUDE_SEAT_SETTINGS)
+        assert.deepEqual(JSON.parse(readFileSync(meta.claudeCode.options.settings, 'utf8')).attribution, { commit: '', pr: '' })
       })
     }
   }
@@ -884,7 +887,8 @@ test('the runtime is removed once teardown is proven and retained when it is not
         assert.ok(run.rows.every((row) => !Object.keys(row).some((key) => key.startsWith('acp_'))))
 
         const rows = existsSync(journal) ? readFileSync(journal, 'utf8').trim().split('\n').map(JSON.parse) : []
-        assert.deepEqual(rows.filter((row) => row.acp_teardown).map((row) => row.acp_teardown), [{ role, outcome, reason }])
+        const forced = options.noExit ? { descendants: { unswept: 'unreadable-table' } } : {}
+        assert.deepEqual(rows.filter((row) => row.acp_teardown).map((row) => row.acp_teardown), [{ role, outcome, reason, ...forced }])
         assert.deepEqual(rows.filter((row) => row.at === 1234), options.deps ? diagnostics : [])
         assert.ok(rows.every((row, i) => Number.isFinite(row.at) && stateless(rows, row, i)))
         assert.deepEqual(rows.filter((row) => row.acp_turn_refused).map((row) => row.acp_turn_refused), refusal ? [{ role, ...refusal }] : [])

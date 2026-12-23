@@ -937,7 +937,8 @@ ending, add a row with each reader's expected result in
 - `seat-definition.mjs`: builds the effective role and tier definition for `lean.mjs` and `seat-probe.mjs`.
 - `acp/`, `acp-client.mjs`, `acp-permission.mjs`, `acp-signal.mjs` — the ACP seat transport, grants and permission handling.
 - ACP modules: `crew/acp/export-entries.mjs`, `crew/acp/grants.mjs`,
-  `crew/acp/group-proof.mjs`, `crew/acp/provider.mjs`, `crew/acp/refusal.mjs`,
+  `crew/acp/group-proof.mjs`, `crew/acp/process-identities.mjs` (with
+  `crew/acp/darwin-process-identities.rb`), `crew/acp/provider.mjs`, `crew/acp/refusal.mjs`,
   `crew/acp/resolve-binary.mjs`, `crew/acp/seat.mjs`,
   `crew/acp/wait-warning.mjs`, `crew/acp/wire.mjs`.
 - `show.mjs`, `lanes.mjs`, `leftovers.mjs`, `steps.mjs`, `finish.mjs`, `record-pr.mjs`, `closeout.mjs`: the other verbs.

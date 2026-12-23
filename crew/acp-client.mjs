@@ -52,7 +52,7 @@ function teardownOutcome(liveness) {
   return 'unproven'
 }
 
-export function acpClient({ launch, dir, cwd, role = 'builder', sinks = {}, onPermission = null, onActivity = null, deps = {} }) {
+export function acpClient({ launch, dir, cwd, role = 'builder', sinks = {}, onPermission = null, onActivity = null, reapDescendants = false, deps = {} }) {
   const spawn = deps.spawn || cpSpawn
   const open = deps.openSync || fsOpenSync
   const writeFd = deps.writeSync || fsWriteSync
@@ -142,6 +142,8 @@ export function acpClient({ launch, dir, cwd, role = 'builder', sinks = {}, onPe
     const reservation = store.reserve(role, {
       phase: PHASES.RESERVED, sessionId: null, evidence: { kind: EVIDENCE_KINDS.PGID, file: paths.pgid },
       role, id: role, dir: paths.dir, returnPath: '', exit: paths.exit, startedAt: now(),
+      // Tells a dead-run reap to sweep this seat's descendants too.
+      ...(reapDescendants ? { reapDescendants: true } : {}),
     })
     if (!reservation.ok) throw acpRefuse(reservation.reason === 'unresolvable' ? 'acp-unresolvable-reservation' : 'acp-session-busy', `acp seat ${role} is busy`)
     handle = reservation.handle
@@ -352,13 +354,16 @@ export function acpClient({ launch, dir, cwd, role = 'builder', sinks = {}, onPe
       pid: child?.pid, probeMarker: () => store.probeEvidence({ kind: EVIDENCE_KINDS.PGID, file: paths.pgid }),
       hasGroupMarker: () => exists(paths.pgid), hasExitMarker, kill, spawnSync: spawnSyncFn, now, sleep,
       pollMs: ACP_POLL_MS, liveness: LIVENESS,
+      // Once Node has reaped the wrapper its pid may be another seat's, so it anchors no descendant signal.
+      reap: reapDescendants && child?.exitCode == null && child?.signalCode == null ? { parent: pid, io: deps.processIdentityIO } : null,
     })
     if (proof.liveness === LIVENESS.DEAD && handle) { try { store.clear(handle) } catch {} }
     try { if (proof.liveness === LIVENESS.DEAD && exists(paths.fifo)) unlink(paths.fifo) } catch {}
     removeRuntimeDirs(proof.liveness === LIVENESS.DEAD && handle != null)
     const result = { outcome: teardownOutcome(proof.liveness), reason: proof.reason }
     closeResult = result
-    log({ at: now(), acp_teardown: { role, ...result } })
+    // A forced teardown also journals what the descendant sweep did, or why it could not run.
+    log({ at: now(), acp_teardown: { role, ...result, ...(proof.descendants ? { descendants: proof.descendants } : {}) } })
     return result
   }
 

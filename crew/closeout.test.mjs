@@ -724,7 +724,7 @@ test('merged closeout stops a proven live seat process group recorded under seat
     assert.match(r.out, new RegExp(`stopped.*planner.*${pgid}`))
   } finally { if (pgid) try { process.kill(-pgid, 'SIGKILL') } catch {} ; w.done() }
 
-  for (const match of [true, false]) {
+  for (const [match, forced] of [[true], [false], [true, true]]) {
     const w = world()
     try {
       const dir = join(w.leaf, 'seat-runtime', 'acp-seat-test', 'acp'), group = 12345
@@ -734,20 +734,22 @@ test('merged closeout stops a proven live seat process group recorded under seat
       const start = selfStartedAt(), now = () => start + 5000
       const deadOwner = (pid, stamp) => probeAlive(pid, stamp, () => ({ status: 0, stdout: new Date(start + 120_000).toUTCString().replace(/ GMT$/, '') }))
       const store = reclaimStore({ dir, actor: 'test', deps: { alive: deadOwner, now, kill: () => {} } })
-      const reservation = store.reserve('planner', { phase: PHASES.RESERVED, dir: seatDir, startedAt: now(), evidence: { kind: 'pgid', file } })
+      const reservation = store.reserve('planner', { phase: PHASES.RESERVED, dir: seatDir, startedAt: now(), evidence: { kind: 'pgid', file }, ...(forced && { reapDescendants: true }) })
       assert.equal(reservation.ok, true)
       assert.equal(reservation.marker.owner.processStartedAt, start)
       store.advance(reservation.handle, PHASES.RUNNING, { pid: group })
       assert.deepEqual(store.reserve('planner', { phase: PHASES.RESERVED }), { ok: false, reason: 'unresolvable' })
       const signals = []
-      const r = close(w, { alive: deadOwner, now, psStart: match ? 0 : -60_000, kill: (pid, signal) => {
+      const r = close(w, { alive: deadOwner, now, psStart: match ? 0 : -60_000, sleep: () => {}, processIdentityIO: { platform: 'none' }, kill: (pid, signal) => {
         assert.equal(pid, -group)
         if (signal !== 0) signals.push(signal)
-        else if (signals.length) throw Object.assign(new Error('dead'), { code: 'ESRCH' })
+        else if (signals.includes(forced ? 'SIGKILL' : 'SIGTERM')) throw Object.assign(new Error('dead'), { code: 'ESRCH' })
       } })
       assert.equal(r.status, 0, r.err)
-      assert.deepEqual(signals, match ? ['SIGTERM'] : [])
-      assert.match(r.out, match ? /stopped seat planner pgid 12345/ : /seat planner pgid 12345: not proven stopped/)
+      assert.deepEqual(signals, !match ? [] : forced ? ['SIGTERM', 'SIGKILL'] : ['SIGTERM'])
+      assert.match(r.out, !match ? /seat planner pgid 12345: not proven stopped/
+        : forced ? /^stopped seat planner pgid 12345; shell commands outside the seat's group were not checked and may still be running \(unreadable-table\)$/m
+          : /^stopped seat planner pgid 12345$/m)
     } finally { w.done() }
   }
 })

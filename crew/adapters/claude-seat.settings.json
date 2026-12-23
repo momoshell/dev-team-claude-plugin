@@ -1,4 +1,5 @@
 {
+  "attribution": { "commit": "", "pr": "" },
   "disableBundledSkills": true,
   "skillOverrides": { "design": "off", "doctor": "off", "plugin-authoring": "off" },
   "hooks": {

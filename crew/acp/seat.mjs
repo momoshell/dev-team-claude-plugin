@@ -346,7 +346,7 @@ export async function runAcpSeat(input) {
   }
 }
 
-async function runSeat({ definition, cwd, taskDir, briefPath, planPath, prompt, sessionFile, turnId, briefText, partialReturnEligible, signal, binaries = {}, deps = {} }, onTeardown) {
+async function runSeat({ definition, cwd, taskDir, briefPath, planPath, prompt, sessionFile, turnId, briefText, returnPath, partialReturnEligible, signal, binaries = {}, deps = {} }, onTeardown) {
   signal?.throwIfAborted()
   if (!definition || typeof definition !== 'object') throw new Error('definition must be an object')
   if (!['claude', 'pi', 'muse'].includes(definition.agent)) throw new Error(`unsupported agent: ${definition.agent}`)
@@ -368,6 +368,8 @@ async function runSeat({ definition, cwd, taskDir, briefPath, planPath, prompt, 
   const now = deps.now ?? (() => Number(process.hrtime.bigint()) / 1e6)
   const wait = deps.wait ?? deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)))
   const isClaude = definition.agent === 'claude'
+  const issuedReturn = isClaude && typeof returnPath === 'string' && isAbsolute(returnPath) ? returnPath : undefined
+  const claudeWarning = Boolean(issuedReturn) && role === 'builder' && partialReturnEligible === true
   const isPi = definition.agent === 'pi'
   const isMuse = definition.agent === 'muse'
   if (isMuse && !definition.model.startsWith('meta/')) throw new Error(`muse requires a meta model, got ${definition.model}`)
@@ -528,7 +530,7 @@ async function runSeat({ definition, cwd, taskDir, briefPath, planPath, prompt, 
           if (nonempty(planPath)) spec.planPath = resolve(laneTaskDir ?? workdir, planPath)
         }
       }
-      launch = claudeAdapter.acpLaunch({ ...spec, bin: claudeAcp, claudeBin: claude, model })
+      launch = claudeAdapter.acpLaunch({ ...spec, bin: claudeAcp, claudeBin: claude, model, waitS, returnPath: issuedReturn, journal, warn: claudeWarning })
       launch.sessionParams._meta.systemPrompt = LEAN_CLAUDE_SYSTEM_PROMPT
       const options = launch.sessionParams._meta.claudeCode.options
       // The target checkout's permissions.allow would approve calls before they reach onPermission.
@@ -575,7 +577,8 @@ async function runSeat({ definition, cwd, taskDir, briefPath, planPath, prompt, 
     client.initialize()
     client.newSession(launch.sessionParams)
     if (launch.mode) client.setMode(launch.mode)
-    budget = sampledBudget(waitS * 1000, { ...deps, now })
+    const waitMs = waitS * 1000
+    budget = sampledBudget(waitMs, { ...deps, now })
     // ACP's selected rejection carries only an option ID, so give the redirects before the turn.
     const guidance = (grants.readgate ? `\n\nReadgate is active: whole-file reads and cat/head/tail of large files are refused; use a ranged read instead.${grants.mcp_servers.some((server) => server.name === 'fff') ? ' Direct grep/rg/find/fd searches are refused; use mcp__fff__grep or mcp__fff__find_files instead.' : ''}` : '') + (isMuse && writes === 'repo' ? `\n\nSignal gate: rejected process signalling means ${SIGNAL_REFUSAL}` : '')
     const extras = [grants.skeletonread && 'mcp__crew-extras__retrieve', grants.skeletonread && 'mcp__crew-extras__skeleton', grants.subagent && 'mcp__crew-extras__agent'].filter(Boolean)
@@ -640,11 +643,19 @@ async function runSeat({ definition, cwd, taskDir, briefPath, planPath, prompt, 
 
     async function pollTurn({ client, budget, finishTurn }) {
       let stall = null
-      while (!signal?.aborted && budget.remaining() > 0) {
+      let warningReady = claudeWarning ? join(runtime, 'warning-ready') : null
+      while (!signal?.aborted) {
+        const beforePoll = budget.remaining()
+        if (!(beforePoll > 0)) break
         // Nothing can repair a lost runtime, and the stream it held would stay silent until the deadline.
         try { (deps.statSync ?? statSync)(runtime) } catch (error) {
           if (error.code !== 'ENOENT') throw error
           throw Object.assign(new Error(`${role} runtime ${runtime} disappeared mid-turn (acp-seat-runtime-missing)`), { reason: 'acp-seat-runtime-missing' })
+        }
+        // The hook runs in another process; publish readiness from the same sample that guards the cut.
+        if (warningReady && waitMs - beforePoll >= waitMs * 0.85) {
+          try { writeFileSync(warningReady, '', { flag: 'wx', mode: 0o600 }) } catch { /* warning state is best effort */ }
+          warningReady = null
         }
         const turn = client.pollPrompt(promptId)
         if (turn) {

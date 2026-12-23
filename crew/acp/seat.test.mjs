@@ -16,6 +16,7 @@ import { stateless } from '../lean-journal-order.mjs'
 import { parseAgent } from '../protocols.mjs'
 import * as claude from '../adapters/adapter-claude.mjs'
 import * as muse from '../adapters/adapter-muse.mjs'
+import { piSeatSpawnEnv } from '../adapters/adapter-pi.mjs'
 import { REGISTER } from './grants.mjs'
 import { loadAcceptedContext } from '../pi/extensions/skeletonread.ts'
 import { loadContext as advisorContext } from '../pi/extensions/advisor.ts'
@@ -1461,7 +1462,7 @@ test('Pi brings its own tools: an explicit empty list still launches', async () 
 })
 
 // A fake client under an injected clock: the deadline loop, cancellation and teardown are observable without a transport.
-async function deadlineSeat({ agent = 'pi', wait_s, answerAt = null, answer = { stopReason: 'end_turn', usage: null, refusal: null }, pollAdvance = 0, cancelError = null, closeError = null, closeOutcome = 'proven', pollError = null, exitAt = null, settleOnExit = false, exitPollAdvance = 0, exitPollError = null, onStart = () => {}, usageUpdates = [], setupUpdates = [], gaps = [], sampleNow } = {}) {
+async function deadlineSeat({ agent = 'pi', wait_s, answerAt = null, answer = { stopReason: 'end_turn', usage: null, refusal: null }, pollAdvance = 0, cancelError = null, closeError = null, closeOutcome = 'proven', pollError = null, exitAt = null, settleOnExit = false, exitPollAdvance = 0, exitPollError = null, onStart = () => {}, usageUpdates = [], setupUpdates = [], gaps = [], sampleNow, seat = {}, definition = {}, onPoll } = {}) {
   const root = scratchDir('acp-seat-deadline-')
   const runtimeRoot = join(root, 'runtimes')
   mkdirSync(runtimeRoot)
@@ -1470,9 +1471,9 @@ async function deadlineSeat({ agent = 'pi', wait_s, answerAt = null, answer = { 
   const sleeps = []
   let pending = false
   let exitSeen = false
-  let sinks
+  let sinks, launch, sessionParams
   const client = {
-    start() { onStart(); for (const update of setupUpdates) sinks.usage_update({ sessionId: 's', update }) }, initialize() {}, newSession() {}, setMode() {},
+    start() { onStart(); for (const update of setupUpdates) sinks.usage_update({ sessionId: 's', update }) }, initialize() {}, newSession(params) { sessionParams = params }, setMode() {},
     prompt() { throw new Error('the seat never calls the blocking prompt') },
     cancel() { events.push(['cancel-session', clock]) },
     // settleOnExit: the answer lands after the empty poll, at the moment the exit marker is observed.
@@ -1484,6 +1485,7 @@ async function deadlineSeat({ agent = 'pi', wait_s, answerAt = null, answer = { 
     },
     pollPrompt(id) {
       events.push(['poll', id, clock])
+      onPoll?.({ clock, launch, sessionParams })
       if (pollError || (exitSeen && exitPollError)) throw pollError ?? exitPollError
       clock += exitSeen ? exitPollAdvance : pollAdvance
       if (exitSeen) { pending = false; return answer }
@@ -1499,10 +1501,11 @@ async function deadlineSeat({ agent = 'pi', wait_s, answerAt = null, answer = { 
   let error
   try {
     result = await runAcpSeat({
-      definition: { role: 'planner', agent, model: agent === 'pi' ? 'openai/gpt-6.1-sol' : 'anthropic/claude-opus-4-6', effort: 'high', skills: [], ...(wait_s === undefined ? {} : { wait_s }) },
+      ...seat,
+      definition: { role: 'planner', agent, model: agent === 'pi' ? 'openai/gpt-6.1-sol' : 'anthropic/claude-opus-4-6', effort: 'high', skills: [], ...(wait_s === undefined ? {} : { wait_s }), ...definition },
       cwd: root, prompt: 'deadline prompt', sessionFile: join(root, 'session.jsonl'),
       binaries: { claudeAcp: BIN, claude: BIN, pi: BIN },
-      deps: { runtimeRoot, clientFactory: (options) => { sinks = options.sinks; return client }, now: () => clock, sampleNow, sleep: (ms) => { sleeps.push(ms); clock += ms + (gaps[sleeps.length - 1] ?? 0) } },
+      deps: { runtimeRoot, clientFactory: (options) => { ({ sinks, launch } = options); return client }, now: () => clock, sampleNow, sleep: (ms) => { sleeps.push(ms); clock += ms + (gaps[sleeps.length - 1] ?? 0) } },
     })
   } catch (caught) { error = caught }
   const leftover = [...runtimes(runtimeRoot)].filter((dir) => !before.has(dir)).map((dir) => join(runtimeRoot, dir))
@@ -1515,6 +1518,104 @@ async function deadline(options, inspect) {
   const run = await deadlineSeat(options)
   try { return inspect(run) } finally { run.cleanup() }
 }
+
+test('Claude protects an issued return without trapping the turn', async () => {
+  const taskDir = scratchDir('claude turn hooks-')
+  const returnPath = join(taskDir, 'builder-2.json')
+  const journal = join(taskDir, 'journal.jsonl')
+  const hookKeys = ['RETURN', 'STATE', 'JOURNAL', 'NODE', 'HOOK', 'WARN'].map((key) => `CREW_CLAUDE_TURN_${key}`)
+  const inherited = { ...process.env, CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '0', BASH_DEFAULT_TIMEOUT_MS: '8000', BASH_MAX_TIMEOUT_MS: '8000',
+    ...Object.fromEntries(hookKeys.map((key) => [key, 'poisoned'])),
+    CREW_CLAUDE_TURN_RETURN: returnPath, CREW_CLAUDE_TURN_WARN: '1',
+  }
+  const stop = 'Stop', batch = 'PostToolBatch', gap = 3_600_000
+  const warning = { hookSpecificOutput: { hookEventName: batch,
+    additionalContext: 'Crew wait limit: 85% of this turn is used. Return now by writing the issued return file with status "insufficient".',
+  } }
+  writeFileSync(join(taskDir, 'builder-1.json'), '{}')
+  try {
+    for (const row of [
+      { name: 'missing exact return, twice', calls: [[0, stop, 'block'], [0, stop]] },
+      { name: 'fresh runtime, same issue', role: 'reviewer', defaultWait: true, calls: [[0, stop, 'block']] },
+      { name: 'exact return exists', present: true, calls: [[0, stop], [850, batch]] },
+      { name: 'return check fails with ENOTDIR', badReturn: true, calls: [[0, stop], [850, batch]], faults: [stop] },
+      { name: 'probe without issue', probe: true, calls: [[0, stop], [0, batch]] },
+      { name: 'Stop failures', calls: [[0, stop, undefined, 'stdin'], [0, stop, undefined, 'state'], [0, stop, undefined, 'node'], [0, stop, 'block']], faults: [null, stop] },
+      { name: '85% after sleep credit', gaps: [gap], calls: [[gap + 25, batch], [gap + 825, batch], [gap + 850, batch, warning], [gap + 875, batch]], logged: 'sent' },
+      { name: 'wrong role', role: 'reviewer', calls: [[850, batch]] },
+      { name: 'ineligible builder', eligible: false, calls: [[850, batch]] },
+      { name: 'no completed batch', calls: [], cut: true },
+      { name: 'warning output fails', calls: [[850, batch, undefined, 'stdout'], [875, batch]], logged: 'failed' },
+      { name: 'journal write fails', calls: [[850, batch, warning]], badJournal: true },
+      { name: 'readiness state fails', calls: [[850, batch]], badReady: true },
+    ]) {
+      if (row.present) writeFileSync(returnPath, 'not an envelope yet')
+      if (row.badJournal) mkdirSync(journal)
+      const observed = []
+      let env, settings
+      await deadline({
+        agent: 'claude', definition: { role: row.probe ? undefined : row.role ?? 'builder', wait_s: row.probe ? 120 : row.defaultWait ? undefined : 1 },
+        seat: { partialReturnEligible: row.eligible ?? true,
+          ...(row.probe ? {} : { taskDir, returnPath: row.badReturn ? join(taskDir, 'builder-1.json', 'return.json') : returnPath }),
+        },
+        answerAt: row.cut ? null : row.calls.at(-1)[0], gaps: row.gaps,
+        onPoll({ clock, launch, sessionParams }) {
+          if (!env) {
+            env = piSeatSpawnEnv(inherited, launch.env)
+            settings = JSON.parse(readFileSync(sessionParams._meta.claudeCode.options.settings, 'utf8'))
+            if (row.badReady) mkdirSync(join(env.CREW_CLAUDE_TURN_STATE, 'warning-ready'))
+          }
+          for (const [, event, , fault] of row.calls.filter(([at]) => clock === at)) {
+            const command = settings.hooks[event]?.[0]?.hooks[0]?.command
+            observed.push(command ? spawnSync('/bin/sh', ['-c', fault === 'stdout' ? `{ ${command}; } 1</dev/null` : command], {
+              input: fault === 'stdin' ? '{' : JSON.stringify({ hook_event_name: event }), encoding: 'utf8',
+              env: fault === 'state' ? { ...env, CREW_CLAUDE_TURN_STATE: join(env.CREW_CLAUDE_TURN_STATE, 'system.md') }
+                : fault === 'node' ? { ...env, CREW_CLAUDE_TURN_NODE: join(taskDir, 'missing-node') } : env,
+            }) : { status: 0, stdout: '' })
+          }
+        },
+      }, (run) => {
+        assert.equal(observed.length, row.calls.length, row.name)
+        for (const [index, { status, stdout, stderr }] of observed.entries()) {
+          assert.equal(status, 0, stderr)
+          const actual = stdout ? JSON.parse(stdout) : undefined
+          const expected = row.calls[index][2]
+          if (expected === 'block') {
+            assert.equal(actual?.decision, 'block', row.name)
+            assert.match(actual.reason, /finish.*running work.*write.*issued return file/i)
+          } else assert.deepEqual(actual, expected, `${row.name} call ${index + 1}`)
+        }
+        const limit = row.probe ? '120000' : row.defaultWait ? '2400000' : '1000'
+        assert.deepEqual([env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS, env.BASH_DEFAULT_TIMEOUT_MS, env.BASH_MAX_TIMEOUT_MS], ['1', limit, limit], row.name)
+        if (row.probe) assert.deepEqual(hookKeys.map((key) => env[key]), ['', '', '', '', '', '0'])
+        if (row.cut) {
+          assert.equal(run.error?.reason, 'acp-seat-deadline')
+          assert.deepEqual(run.at('cancel'), [['cancel', 41, 1000]])
+        } else {
+          assert.equal(run.error, undefined, row.name)
+          assert.equal(run.result.stopReason, 'end_turn', row.name)
+        }
+        if (row.gaps) assert.equal(run.result.sleep_credited_s, gap / 1000)
+        if (!row.badJournal) {
+          const rows = existsSync(journal) ? readFileSync(journal, 'utf8').trim().split('\n').map(JSON.parse) : []
+          if (row.faults) {
+            assert.deepEqual(rows.map(({ at, claude_turn_hook_failure: fault, ...extra }) => {
+              assert.ok(Number.isFinite(at))
+              assert.deepEqual(extra, {})
+              assert.ok(fault?.reason)
+              return fault.hook
+            }), row.faults, row.name)
+          } else {
+            assert.deepEqual(rows, row.logged ? [{ at: rows[0]?.at, wait_warning: row.logged }] : [], row.name)
+            if (row.logged) assert.ok(Number.isFinite(rows[0].at))
+          }
+        }
+      })
+      rmSync(journal, { recursive: true, force: true })
+      rmSync(returnPath, { force: true })
+    }
+  } finally { rmSync(taskDir, { recursive: true, force: true }) }
+})
 
 test('interrupted pi prompts retain the latest running token usage', async () => {
   const first = { inputTokens: 10, outputTokens: 5, cachedReadTokens: 2, cachedWriteTokens: 1, totalTokens: 18 }

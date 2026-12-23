@@ -629,7 +629,7 @@ the seat refuses to start with `grant-unsupported`.
 
 Readgate tracks delivered ranges through the last real line, not the blank after a trailing newline. For whole-file reads and shell file operands, missing paths are left to the tool to report. Readgate still records inspection errors such as permission failures.
 
-A seat's `wait_s` must be a positive safe integer in seconds. When no override sets it, the seat definition supplies it, or it defaults to 2400 seconds. Start freezes the effective limit for each tier, including this fallback, for the lane and its finish passes. The timer in `crew/acp/seat.mjs` starts after ACP setup; setup has its own budget, `ACP_SETUP_TIMEOUT_MS` plus `ACP_FIFO_WAIT_MS` in `crew/acp-client.mjs`, as a fixed cost on top of `wait_s`. A Claude seat's prompt states its limit; only eligible pi builder turns get a warning near the limit.
+A seat's `wait_s` must be a positive safe integer in seconds. When no override sets it, the seat definition supplies it, or it defaults to 2400 seconds. Start freezes the effective limit for each tier, including this fallback, for the lane and its finish passes. The timer in `crew/acp/seat.mjs` starts after ACP setup; setup has its own budget, `ACP_SETUP_TIMEOUT_MS` plus `ACP_FIFO_WAIT_MS` in `crew/acp-client.mjs`, as a fixed cost on top of `wait_s`. A Claude seat's prompt states its limit. Eligible Pi and Claude builder turns can also get a warning near the limit.
 
 ### Claude readgate and compaction
 
@@ -708,7 +708,11 @@ An `acp-seat-deadline` cut means the turn used its full wait limit. An `acp-perm
 
 For ordinary seat turns without a valid return, either cut gets one rerun with the original prompt plus a note explaining the cut and the wait limit. Partial changes remain in the worktree, a long-running command may have been killed, and the seat must return before the limit. Other turn errors keep the original prompt unchanged. A second cut stops `seat-unmeasured`, or `lead-refused` for a lead turn. Outward reviews and checks classify either cut as `turn-timeout` without rerunning the seat.
 
-A pi builder turn the progress continuation can take (not held, not single-turn, and on a finish run or a non-mechanical tier) can get one warning at 85% of its wait limit (`WAIT_WARNING_FRACTION` in `crew/pi/extensions/acp-server.ts`). The callback steers a working turn and, when a task directory is set, tries to record `wait_warning` as `sent`, `skipped-idle` or `failed` in the lane journal. On receiving the warning the builder returns `insufficient` with no `details.gap` and `details.notes` saying what is built, verified and left. Other seats and turns get no warning (#2613).
+A pi builder turn the progress continuation can take (not held, not single-turn, and on a finish run or a non-mechanical tier) can get one warning at 85% of its wait limit (`WAIT_WARNING_FRACTION` in `crew/pi/extensions/acp-server.ts`). The callback steers a working turn and, when a task directory is set, tries to record `wait_warning` as `sent`, `skipped-idle` or `failed` in the lane journal. On receiving the warning the builder returns `insufficient` with no `details.gap` and `details.notes` saying what is built, verified and left. Other Pi seats and turns get no warning (#2613).
+
+Claude seats set `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` and set both `BASH_DEFAULT_TIMEOUT_MS` and `BASH_MAX_TIMEOUT_MS` to `wait_s` in milliseconds, overriding inherited values. The `Stop` hook blocks once per turn if the issued return file is missing. It asks Claude to finish running work and write the return. If the check fails or no return was issued (for example, in `crew onboard --seats`), it lets the turn end. The hook tries to record check failures as `claude_turn_hook_failure` in an eventless journal row.
+
+Claude builders with the same eligibility get the same return instruction on the first tool batch that completes once Crew's sleep-aware seat budget reaches 85%, if the issued return is still missing. There is no warning while a batch is still running or if no batch completes before the cut. The hook tries to record `wait_warning` as `sent` or `failed` in an eventless journal row. Hook and journal failures do not fail the turn.
 
 ## Test selection
 
@@ -933,7 +937,7 @@ ending, add a row with each reader's expected result in
 - `show.mjs`, `lanes.mjs`, `leftovers.mjs`, `steps.mjs`, `finish.mjs`, `record-pr.mjs`, `closeout.mjs`: the other verbs.
 - `reclaim.mjs` — token-fenced locks and the per-seat reservation markers the ACP client takes (`reserve`, `advance`, `clear`, `probeEvidence`).
 - `adapters/adapter-*.mjs` — per-agent launch shapes for `claude`, `pi` and `muse`.
-- `crew/adapters/seat-skills.mjs`, `crew/adapters/claude-readonly.mjs`, `crew/adapters/claude-readgate.mjs`: skill grants, Claude read-only settings, and the Claude readgate and compaction hook.
+- `crew/adapters/seat-skills.mjs`, `crew/adapters/claude-readonly.mjs`, `crew/adapters/claude-readgate.mjs`, `crew/adapters/claude-turn-hooks.mjs`: skill grants, Claude read-only settings, the Claude readgate and compaction hook, and the Claude Stop and wait-warning hook.
 - `crew/mcp/crew-extras.mjs`: Muse MCP server for skeletonread and subagent tools.
 - Pi helpers: `crew/pi/acp-bridge.mjs`, `crew/pi/compaction-record.mjs`,
   `crew/pi/context-layout.mjs`, `crew/pi/pi-child.mjs`, `crew/pi/text-bounds.mjs`.

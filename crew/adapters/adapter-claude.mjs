@@ -4,6 +4,7 @@ import { isAbsolute, join, dirname } from 'node:path'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { journalPathOf } from '../pi/context-layout.mjs'
+import { DEFAULT_WAIT_S } from '../lane-core.mjs'
 import { resolveNodeBinary } from '../acp/resolve-binary.mjs'
 import { refuse } from '../acp/refusal.mjs'
 import { copySeatSkill, preflightSeatSkills, skillDirName } from './seat-skills.mjs'
@@ -19,6 +20,7 @@ const FFF_MCP_NAME = 'fff'
 export const FFF_HOOK_PATH = fileURLToPath(import.meta.url)
 const SCOUT_DEFINITION = fileURLToPath(new URL('./claude-scout.json', import.meta.url))
 const READGATE_HOOK_PATH = fileURLToPath(new URL('./claude-readgate.mjs', import.meta.url))
+const TURN_HOOK_PATH = fileURLToPath(new URL('./claude-turn-hooks.mjs', import.meta.url))
 
 function hasFffGrant(grants = NO_GRANTS) {
   return Array.isArray(grants?.mcp_servers) && grants.mcp_servers.some((server) => (
@@ -256,7 +258,8 @@ export function checkGrants(grants) {
 }
 
 export function acpLaunch(spec = {}) {
-  const { bin, claudeBin, cwd, model, tools, deny, effort, promptFile, role, taskDir, grants = NO_GRANTS, env = {} } = spec
+  const { bin, claudeBin, cwd, model, tools, deny, effort, promptFile, role, taskDir, grants = NO_GRANTS, env = {}, waitS = DEFAULT_WAIT_S, returnPath, journal, warn } = spec
+  const bashTimeoutMs = `${waitS}000`
   const agents = checkGrants(grants)
   assertSkillsMaterialised({ role, taskDir, grants })
   if (typeof bin !== 'string' || !bin || !isAbsolute(bin)) {
@@ -293,6 +296,13 @@ export function acpLaunch(spec = {}) {
     bin,
     args: [],
     env: { ...env, CLAUDE_CODE_EXECUTABLE: claudeBin, CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1', CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1', ...fffEnvironment(grants, nodeBin), CREW_SCOUT: agents ? '1' : '0', ...(agents ? { CREW_SCOUT_NODE: nodeBin, CREW_SCOUT_HOOK: FFF_HOOK_PATH } : {}),
+      CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1', BASH_DEFAULT_TIMEOUT_MS: bashTimeoutMs, BASH_MAX_TIMEOUT_MS: bashTimeoutMs,
+      CREW_CLAUDE_TURN_RETURN: returnPath ?? '',
+      CREW_CLAUDE_TURN_STATE: returnPath ? taskDir : '',
+      CREW_CLAUDE_TURN_JOURNAL: returnPath ? journal ?? '' : '',
+      CREW_CLAUDE_TURN_NODE: returnPath ? nodeBin : '',
+      CREW_CLAUDE_TURN_HOOK: returnPath ? TURN_HOOK_PATH : '',
+      CREW_CLAUDE_TURN_WARN: returnPath && warn === true ? '1' : '0',
       // A launch env value of undefined removes an inherited key at spawn.
       CLAUDE_CODE_AUTO_COMPACT_WINDOW: role === 'builder' ? '233000' : undefined,
       CREW_READGATE_STATE: readgate ? spec.readgateState : '',

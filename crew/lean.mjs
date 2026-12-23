@@ -284,7 +284,7 @@ export async function runLean(spec, deps = {}) {
     const baseStem = request.repair ? `${id}.repair` : id
     const previous = prompts.get(baseStem)
     let prompt = request.rerun && previous ? previous.prompt : request.repair ? repairPromptFor({ request, spec }) : promptFor({ request, spec, source, charters, body: definition.body, section: sectionText })
-    // Claude seats get no warning near the deadline, so state it up front; a rerun's prompt already carries it.
+    // State the limit up front even for turns that may get a warning; reruns already carry it.
     if (definition.agent === 'claude' && !(request.rerun && previous)) prompt += `\n## Wait limit\nThis turn has a ${definition.wait_s ?? DEFAULT_WAIT_S}-second wait limit. Write your return before it; a turn with no return by then is cancelled.\n`
     const restartReason = request.rerun?.reason
     if (restartReason === 'acp-seat-deadline' || restartReason === 'acp-permission-stall') {
@@ -364,6 +364,7 @@ export async function runLean(spec, deps = {}) {
           definition, taskDir: spec.taskDir, prompt, sessionFile,
           ...(outwardCheck ? { cwd: outwardCheck.cwd, outwardCheck: true } : { cwd: spec.cwd, briefText: spec.brief }),
           ...(briefPath ? { briefPath } : {}), ...(planPath ? { planPath } : {}),
+          ...(definition.agent === 'claude' ? { returnPath: request.returnPath } : {}),
           ...(signal ? { signal } : {}),
           turnId: request.id, partialReturnEligible: request.partialReturnEligible,
           deps: { appendFileSync: guardedAppend },

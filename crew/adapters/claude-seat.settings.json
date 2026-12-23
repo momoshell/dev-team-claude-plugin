@@ -6,6 +6,8 @@
     "PostToolUse": [{ "matcher": "Read", "hooks": [{ "type": "command", "command": "if [ -z \"$CREW_READGATE_STATE\" ]; then exit 0; fi; exec \"$CREW_READGATE_NODE\" \"$CREW_READGATE_HOOK\"" }] }],
     "PostToolUseFailure": [{ "matcher": "Read", "hooks": [{ "type": "command", "command": "if [ -z \"$CREW_READGATE_STATE\" ]; then exit 0; fi; exec \"$CREW_READGATE_NODE\" \"$CREW_READGATE_HOOK\"" }] }],
     "PostCompact": [{ "hooks": [{ "type": "command", "command": "if [ -z \"$CREW_READGATE_STATE\" ]; then exit 0; fi; exec \"$CREW_READGATE_NODE\" \"$CREW_READGATE_HOOK\"" }] }],
-    "SessionStart": [{ "matcher": "compact", "hooks": [{ "type": "command", "command": "if [ -z \"$CREW_READGATE_BRIEF\" ] || [ -z \"$CREW_READGATE_STATE\" ]; then exit 0; fi; exec \"$CREW_READGATE_NODE\" \"$CREW_READGATE_HOOK\"" }] }]
+    "SessionStart": [{ "matcher": "compact", "hooks": [{ "type": "command", "command": "if [ -z \"$CREW_READGATE_BRIEF\" ] || [ -z \"$CREW_READGATE_STATE\" ]; then exit 0; fi; exec \"$CREW_READGATE_NODE\" \"$CREW_READGATE_HOOK\"" }] }],
+    "Stop": [{ "hooks": [{ "type": "command", "command": "if [ -n \"$CREW_CLAUDE_TURN_RETURN\" ]; then \"$CREW_CLAUDE_TURN_NODE\" \"$CREW_CLAUDE_TURN_HOOK\" 2>/dev/null || :; fi" }] }],
+    "PostToolBatch": [{ "hooks": [{ "type": "command", "command": "if [ \"$CREW_CLAUDE_TURN_WARN\" = 1 ]; then \"$CREW_CLAUDE_TURN_NODE\" \"$CREW_CLAUDE_TURN_HOOK\" 2>/dev/null || :; fi" }] }]
   }
 }

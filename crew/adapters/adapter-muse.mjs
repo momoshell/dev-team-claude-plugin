@@ -20,13 +20,16 @@ export function assertSupportedGrants(grants = {}) {
   }
 }
 
-export function writeSeatSkills({ taskDir, grants = {} } = {}) {
-  const skills = grants.skills || []
-  if (!skills.length) return
-  const entries = preflightSeatSkills(skills, {
+export function checkSeatSkills(grants) {
+  return preflightSeatSkills(grants.skills || [], {
     stat: statSync, validName: (name) => name && name !== '.' && name !== '..',
     invalid: (source) => refuse('grant-unsupported', `adapter-muse cannot materialise granted skill ${JSON.stringify(source)}`),
   })
+}
+
+export function writeSeatSkills({ taskDir, grants = {} } = {}) {
+  const entries = checkSeatSkills(grants)
+  if (!entries.length) return
   try {
     const root = join(taskDir, 'muse-skills')
     // The runtime is fresh; refusing an existing root also refuses a symlink escape.

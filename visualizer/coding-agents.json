@@ -15,7 +15,7 @@
       "providers": ["anthropic"],
       "transports": ["acp"],
       "adapter": "crew/adapters/adapter-claude.mjs",
-      "refuses": ["extensions", "local_provider"],
+      "refuses": ["skeletonread", "advisor", "local_provider"],
       "display_name": "Claude Code",
       "binary": "claude",
       "install_hint": "Install Claude Code and ensure the claude binary is on PATH.",

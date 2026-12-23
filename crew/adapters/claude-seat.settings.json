@@ -2,6 +2,10 @@
   "disableBundledSkills": true,
   "skillOverrides": { "design": "off", "doctor": "off", "plugin-authoring": "off" },
   "hooks": {
-    "PreToolUse": [{ "matcher": "Bash", "hooks": [{ "type": "command", "command": "if [ \"$CREW_FFF\" != \"1\" ]; then exit 0; fi; exec \"$CREW_FFF_NODE\" \"$CREW_FFF_HOOK\"" }] }, { "matcher": "Bash", "hooks": [{ "type": "command", "command": "case \"$CREW_READ_ONLY\" in 0|1) ;; *) exit 0;; esac; exec \"$CREW_READ_ONLY_NODE\" \"$CREW_READ_ONLY_HOOK\"" }] }, { "matcher": "Agent|Task", "hooks": [{ "type": "command", "command": "if [ \"$CREW_SCOUT\" != \"1\" ]; then exit 0; fi; exec \"$CREW_SCOUT_NODE\" \"$CREW_SCOUT_HOOK\"" }] }]
+    "PreToolUse": [{ "matcher": "Bash", "hooks": [{ "type": "command", "command": "if [ \"$CREW_FFF\" != \"1\" ]; then exit 0; fi; exec \"$CREW_FFF_NODE\" \"$CREW_FFF_HOOK\"" }] }, { "matcher": "Bash", "hooks": [{ "type": "command", "command": "case \"$CREW_READ_ONLY\" in 0|1) ;; *) exit 0;; esac; exec \"$CREW_READ_ONLY_NODE\" \"$CREW_READ_ONLY_HOOK\"" }] }, { "matcher": "Agent|Task", "hooks": [{ "type": "command", "command": "if [ \"$CREW_SCOUT\" != \"1\" ]; then exit 0; fi; exec \"$CREW_SCOUT_NODE\" \"$CREW_SCOUT_HOOK\"" }] }, { "matcher": "Read|Bash", "hooks": [{ "type": "command", "command": "if [ -z \"$CREW_READGATE_STATE\" ]; then exit 0; fi; exec \"$CREW_READGATE_NODE\" \"$CREW_READGATE_HOOK\"" }] }],
+    "PostToolUse": [{ "matcher": "Read", "hooks": [{ "type": "command", "command": "if [ -z \"$CREW_READGATE_STATE\" ]; then exit 0; fi; exec \"$CREW_READGATE_NODE\" \"$CREW_READGATE_HOOK\"" }] }],
+    "PostToolUseFailure": [{ "matcher": "Read", "hooks": [{ "type": "command", "command": "if [ -z \"$CREW_READGATE_STATE\" ]; then exit 0; fi; exec \"$CREW_READGATE_NODE\" \"$CREW_READGATE_HOOK\"" }] }],
+    "PostCompact": [{ "hooks": [{ "type": "command", "command": "if [ -z \"$CREW_READGATE_STATE\" ]; then exit 0; fi; exec \"$CREW_READGATE_NODE\" \"$CREW_READGATE_HOOK\"" }] }],
+    "SessionStart": [{ "matcher": "compact", "hooks": [{ "type": "command", "command": "if [ -z \"$CREW_READGATE_BRIEF\" ] || [ -z \"$CREW_READGATE_STATE\" ]; then exit 0; fi; exec \"$CREW_READGATE_NODE\" \"$CREW_READGATE_HOOK\"" }] }]
   }
 }

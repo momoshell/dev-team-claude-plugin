@@ -26,6 +26,19 @@ crew update [--force]                                # fast-forward the crew hom
 resolved), or `CREW_HOME` when set. State lives under `~/.crew/dt-<lane>/<lane>/`:
 the brief, the task directory, the lane journal and every seat's session file.
 
+`crew onboard --seats` uses seat startup's grant checks for each seated role and
+tier. It checks adapter support, grant assets such as skills and `fff-mcp`, and
+whether an advisor is a valid Pi cell. It judges the checkout you run it in (or
+pass with `--checkout`): Pi MCP grants check for project MCP config and validate
+the base Pi agent directory, and Muse `task-dir` seats need a readable Git
+worktree. Startup still checks the lane journal, accepted plan and scope-based
+skills, and prepares the seat's runtime files. A grant refusal is reported as
+`unavailable` with its role, tier and reason, even if another role can use that
+model. There is one model probe per distinct agent, model and effort, including
+the advisor cell. The probe does not exercise tools or compaction. `--check`
+still calibrates the project's proof commands and probes models without the
+grant check.
+
 `crew leftovers` reads archived lanes for the current checkout's GitHub `origin`,
 newest published PR first. It uses the last PR row's time, not the merge time:
 the last 14 days by default, or from `--since YYYY-MM-DD` at midnight UTC.
@@ -586,7 +599,7 @@ A frontmatter tier override replaces only the fields it names and keeps a raw ov
 ## Runtime feature map
 | Feature | Where it lives | ADR | Doc |
 |---|---|---|---|
-| Readgate | `crew/pi/extensions/readgate.ts` | - | - |
+| Readgate | Shared policy: `crew/pi/extensions/readgate.ts`; Claude hooks: `crew/adapters/claude-readgate.mjs` | - | - |
 | FFF | `crew/adapters/adapter-pi.mjs` | - | - |
 | Advisor | `crew/pi/extensions/advisor.ts`, `crew/agents/builder.md` (advisor model) | [ADR-047](../docs/adr/adr-047-the-advisor-is-a-roster-seat.md) | - |
 | Skeletonread (Muse) | `crew/pi/extensions/skeletonread.ts`, `crew/mcp/crew-extras.mjs` | - | - |
@@ -617,6 +630,22 @@ the seat refuses to start with `grant-unsupported`.
 Readgate tracks delivered ranges through the last real line, not the blank after a trailing newline. For whole-file reads and shell file operands, missing paths are left to the tool to report. Readgate still records inspection errors such as permission failures.
 
 A seat's `wait_s` must be a positive safe integer in seconds. When no override sets it, the seat definition supplies it, or it defaults to 2400 seconds. Start freezes the effective limit for each tier, including this fallback, for the lane and its finish passes. The timer in `crew/acp/seat.mjs` starts after ACP setup; setup has its own budget, `ACP_SETUP_TIMEOUT_MS` plus `ACP_FIFO_WAIT_MS` in `crew/acp-client.mjs`, as a fixed cost on top of `wait_s`. A Claude seat's prompt states its limit; only eligible pi builder turns get a warning near the limit.
+
+### Claude readgate and compaction
+
+Claude seats with `readgate` use the same whole-read, direct Bash read and
+repeat-read rules as Pi. Each seat turn tracks its own delivered ranges. Claude
+Code applies its own Read result limit; the hook does not change the output.
+After compaction, the hook clears the ranges and pending reads and writes a
+`claude_compaction` row to the lane journal. Claude does not report token counts
+to the hook. A builder gets the absolute path to its brief and, if one exists,
+to its accepted plan on the compact restart. Claude seats still refuse
+`skeletonread` and advisor grants.
+
+Only Claude builders set `CLAUDE_CODE_AUTO_COMPACT_WINDOW=233000`, aiming for
+compaction around 200,000 tokens with the documented 33,000-token margin. The
+actual trigger can vary. Other Claude seats use Claude Code's default, even if
+the operator's environment sets that variable.
 
 ### Pi compaction
 
@@ -896,6 +925,7 @@ ending, add a row with each reader's expected result in
 - `proof.mjs` — per-test proof.
 - `checks.mjs` — suite, commit, rebase, PR.
 - `agents.mjs`, `protocols.mjs` — agent definitions, tiers, and the closed protocols.
+- `seat-definition.mjs`: builds the effective role and tier definition for `lean.mjs` and `seat-probe.mjs`.
 - `acp/`, `acp-client.mjs`, `acp-permission.mjs`, `acp-signal.mjs` — the ACP seat transport, grants and permission handling.
 - ACP modules: `crew/acp/export-entries.mjs`, `crew/acp/grants.mjs`,
   `crew/acp/group-proof.mjs`, `crew/acp/provider.mjs`, `crew/acp/refusal.mjs`,
@@ -903,7 +933,7 @@ ending, add a row with each reader's expected result in
 - `show.mjs`, `lanes.mjs`, `leftovers.mjs`, `steps.mjs`, `finish.mjs`, `record-pr.mjs`, `closeout.mjs`: the other verbs.
 - `reclaim.mjs` — token-fenced locks and the per-seat reservation markers the ACP client takes (`reserve`, `advance`, `clear`, `probeEvidence`).
 - `adapters/adapter-*.mjs` — per-agent launch shapes for `claude`, `pi` and `muse`.
-- `crew/adapters/seat-skills.mjs`, `crew/adapters/claude-readonly.mjs`: skill grants and Claude read-only seat settings.
+- `crew/adapters/seat-skills.mjs`, `crew/adapters/claude-readonly.mjs`, `crew/adapters/claude-readgate.mjs`: skill grants, Claude read-only settings, and the Claude readgate and compaction hook.
 - `crew/mcp/crew-extras.mjs`: Muse MCP server for skeletonread and subagent tools.
 - Pi helpers: `crew/pi/acp-bridge.mjs`, `crew/pi/compaction-record.mjs`,
   `crew/pi/context-layout.mjs`, `crew/pi/pi-child.mjs`, `crew/pi/text-bounds.mjs`.
@@ -1032,7 +1062,7 @@ other deliberately hidden kill spellings, quotes inside the command word
 | Variable | Read by | Default | Effect |
 |---|---|---|---|
 | `CREW_READGATE_MAX_LINES` | `pi/extensions/readgate.ts`, `pi/extensions/skeletonread.ts` | 350 | Sets the whole-read line limit and skeletonread's source-line threshold; it does not limit skeleton output. |
-| `CREW_READGATE_MAX_BYTES` | `pi/extensions/readgate.ts` | 24576 | Sets the read output byte cap and cat refusal threshold; directly handed files have an exception. |
+| `CREW_READGATE_MAX_BYTES` | `pi/extensions/readgate.ts` | 24576 | Sets the cat refusal threshold on all readgate seats and the Read output byte cap on Pi only. Directly handed files have an exception. |
 | `CREW_ACP_PERMISSION_TIMEOUT_MS` | `pi/extensions/acp-server.ts` | 300000 | Sets the permission request timeout in milliseconds. |
 | `CREW_ACP_BRIDGE_STARTUP_MS` | `pi/acp-bridge.mjs` | 120000 | Sets the ACP bridge startup timeout in milliseconds. |
 | `CREW_MEMORY_DIR` | `lean.mjs` | `<checkout>/.claude/dev-team/memory` | Selects the memory directory loaded for a seat. |

@@ -444,17 +444,26 @@ export function createReadGate(options = {}) {
   const hasUnquotedPipe = input.hasUnquotedPipe || deps.hasUnquotedPipe || defaultHasUnquotedPipe
   const tokenize = input.tokenize || deps.tokenize || defaultTokenize
   const blockedRead = input.blockedRead || deps.blockedRead || defaultBlockedRead
+  const searchHint = input.searchHint || ((path) => `Use grep with a targeted pattern instead: grep ${JSON.stringify({ pattern: '<target>', path: String(path) })}`)
   const resolveFile = input.resolvePath || deps.resolvePath || resolvePath
   const snapshotFile = input.snapshotFile || deps.snapshotFile || defaultSnapshotFile
+  const storage = input.storage
   const readRanges = new Map()
-  const pendingReads = new Map()
+  const pendingReads = storage?.pendingReads ?? new Map()
+  for (const { resolved, fingerprint, delivery } of storage?.deliveries ?? []) {
+    rememberDelivery(resolved, fingerprint, delivery)
+  }
 
   function isHandedFile(path, cwd = cwdDefault) {
     try {
-      if (!taskDir) return false
-      const taskRoot = realpathSync(resolvePath(cwdDefault, taskDir))
+      if (!taskDir && !input.handedFiles?.length) return false
       const target = realpathSync(resolvePath(cwd, path))
       if (!statSync(target).isFile()) return false
+      for (const file of input.handedFiles ?? []) {
+        try { if (realpathSync(file) === target) return true } catch { /* an absent file grants nothing */ }
+      }
+      if (!taskDir) return false
+      const taskRoot = realpathSync(resolvePath(cwdDefault, taskDir))
       if (dirname(target) === taskRoot) return true
       for (const name of readdirSync(taskRoot)) {
         if (!/^planner-assignment-r[0-9]+\.md$/.test(name)) continue
@@ -468,7 +477,7 @@ export function createReadGate(options = {}) {
       return false
     } catch { return false }
   }
-  let currentTurn = 1
+  let currentTurn = storage ? null : 1
 
   const recordFailure = input.recordFailure || deps.recordFailure || ((row) => {
     if (!journalPath) return
@@ -508,12 +517,14 @@ export function createReadGate(options = {}) {
     const rangeText = `${requested.start}-${requested.end}`
     return {
       block: true,
-      reason: `Refusing repeated read of ${displayedPath}, range ${rangeText}: unchanged content was delivered at turn ${turn}. Use grep with a targeted pattern instead: grep ${JSON.stringify({ pattern: '<target>', path: displayedPath })}`,
+      reason: `Refusing repeated read of ${displayedPath}, range ${rangeText}: unchanged content was delivered${turn === null ? '' : ` at turn ${turn}`}. ${searchHint(path)}`,
     }
   }
 
   function rememberPending(toolCallId, path, requested, resolved, fingerprint, turn) {
-    pendingReads.set(toolCallId, { path, requested, resolved, fingerprint, turn })
+    const pending = { path, requested, resolved, fingerprint, turn }
+    if (storage) storage.save(toolCallId, { pending })
+    else pendingReads.set(toolCallId, pending)
     return undefined
   }
 
@@ -528,7 +539,9 @@ export function createReadGate(options = {}) {
 
   function recordRefusal(path, requested, overlap) {
     try {
-      recordFailure({ read_gate_refusal: { path: String(path), range: `${requested.start}-${requested.end}`, overlap_delivered: overlap.delivered, overlap_requested: overlap.requested, covering_turns: overlap.turns, uncovered_ranges: overlap.uncovered } })
+      const unreported = overlap.turns.includes(null)
+      recordFailure({ read_gate_refusal: { path: String(path), range: `${requested.start}-${requested.end}`, overlap_delivered: overlap.delivered, overlap_requested: overlap.requested,
+        covering_turns: unreported ? null : overlap.turns, ...(unreported ? { covering_turns_reason: 'not-reported' } : {}), uncovered_ranges: overlap.uncovered } })
     } catch {}
   }
 
@@ -551,11 +564,11 @@ export function createReadGate(options = {}) {
     const overlap = measureOverlap(intervals, requested)
     if (overlap.fraction >= REPEAT_OVERLAP_THRESHOLD) {
       const percentage = (overlap.fraction * 100).toFixed(2)
-      const turns = overlap.turns.length > 0 ? overlap.turns.join(', ') : 'none'
+      const turns = overlap.turns.includes(null) ? '' : `, covering turns ${overlap.turns.join(', ')}`
       const uncovered = overlap.uncovered.length > 0 ? overlap.uncovered.join(', ') : 'none'
       const result = {
         block: true,
-        reason: `Refusing repeated read of ${String(input.path)}, range ${requested.start}-${requested.end}: unchanged overlap ${overlap.delivered}/${overlap.requested} (${percentage}%), covering turns ${turns}, uncovered ranges ${uncovered}. Use grep with a targeted pattern instead: grep ${JSON.stringify({ pattern: '<target>', path: String(input.path) })}`,
+        reason: `Refusing repeated read of ${String(input.path)}, range ${requested.start}-${requested.end}: unchanged overlap ${overlap.delivered}/${overlap.requested} (${percentage}%)${turns}, uncovered ranges ${uncovered}. ${searchHint(input.path)}`,
       }
       recordRefusal(input.path, requested, overlap)
       return result
@@ -572,9 +585,26 @@ export function createReadGate(options = {}) {
     return undefined
   }
 
+  // External hooks supply the measured range. They cannot rewrite a Read result.
+  function finishStoredRead(event) {
+    const pending = pendingReads.get(event.toolCallId)
+    if (!pending) return
+    const { resolved, fingerprint, requested, turn } = pending
+    let delivery
+    try {
+      const { start, lines } = event.delivered ?? {}
+      if (event.isError || start !== requested.start || !Number.isSafeInteger(lines) || lines <= 0) return
+      const end = Math.min(requested.end, start + lines - 1)
+      if (end >= start && validSnapshot(snapshotFile(resolved)).fingerprint === fingerprint) {
+        delivery = { resolved, fingerprint, delivery: { start, end, turn } }
+      }
+    } finally { storage.save(event.toolCallId, { delivery }) }
+  }
+
   function onToolResult(event, ctx) {
     try {
       if (event?.toolName !== 'read') return undefined
+      if (storage) return finishStoredRead(event)
       if (event?.isError) { pendingReads.delete(event.toolCallId); return undefined }
       const resultCwd = ctx?.cwd || cwdDefault
       if (!hasRange(event.input) && isHandedFile(event.input?.path, resultCwd)) return undefined
@@ -650,7 +680,7 @@ export function createReadGate(options = {}) {
           if (missingPath(error)) continue
           throw error
         }
-        if (fileBytes > catMaxBytes) return { block: true, reason: `Refusing cat of ${path}: ${fileBytes} bytes exceeds ${catMaxBytes}. Use a ranged read or grep -n.` }
+        if (fileBytes > catMaxBytes) return { block: true, reason: `Refusing cat of ${path}: ${fileBytes} bytes exceeds ${catMaxBytes}. ${input.searchHint ? `Use a ranged read. ${searchHint(path)}` : 'Use a ranged read or grep -n.'}` }
       }
       const result = inspectPath(path, resolved, maxLines)
       if (result !== undefined) return result

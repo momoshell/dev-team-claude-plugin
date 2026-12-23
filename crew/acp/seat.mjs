@@ -57,45 +57,100 @@ const CONTEXT_ARMS = Object.freeze({
 
 const nonempty = (value) => typeof value === 'string' && value !== ''
 
-// armGrants resolves extension assets; muse handles readgate at its permission boundary.
-function seatGrants(definition, { role, isPi, skills, env, deps }) {
+// Check the effective grants and their sources without needing a lane or an ACP client.
+export function preflightSeatGrants(definition, { cwd, binaries = {}, deps = {} }) {
+  const { agent, role = ROLE } = definition
+  const env = deps.env ?? process.env
+  const isPi = agent === 'pi'
+  const isMuse = agent === 'muse'
+  const isClaude = agent === 'claude'
+  let before = null
+  if (isMuse && definition.writes === 'task-dir') {
+    try { before = (deps.repoState ?? gitRepoState)(cwd) } catch { /* an unreadable worktree fails closed */ }
+    if (typeof before !== 'string') throw refuse('grant-unsupported', 'muse task-dir seat needs a readable git worktree')
+  }
+  let tools
+  if (isClaude) {
+    const writes = WRITES.includes(definition.writes) ? definition.writes : 'none'
+    const requestedTools = definition.tools === undefined ? DEFAULT_TOOLS[writes].split(',') : definition.tools
+    if (!Array.isArray(requestedTools) || !requestedTools.every((tool) => typeof tool === 'string' && tool.trim() !== '')) throw new Error('tools must be a list of nonempty strings')
+    tools = [...new Set(requestedTools.map((tool) => tool.trim()))].join(',')
+    if (!tools) throw Object.assign(new Error('Claude seat requires at least one tool'), { code: 'ACP_EMPTY_TOOLS' })
+  }
+  const skills = definition.skills ?? []
+  if (!Array.isArray(skills)) throw new Error('skills must be a list of skill names or paths')
   const extensions = definition.extensions ?? []
   if (!Array.isArray(extensions) || !extensions.every(nonempty)) throw new Error('extensions must be a list of extension names')
   if (isPi && extensions.includes('skeletonread')) throw refuse('grant-unsupported', `skeletonread grant is unsupported for pi seat ${role}`)
   const advisor = definition.advisor !== undefined && definition.advisor !== null
-  if ((isPi || definition.agent === 'muse') && advisor && !ADVISED_ROLES.has(role)) throw refuse('grant-unsupported', `advisor grant is unsupported for seat ${role}`)
-  const readgate = definition.agent === 'muse' && extensions.includes('readgate')
-  const armed = armGrants({ role, agent: definition.agent, extensions: readgate ? extensions.filter((name) => name !== 'readgate') : extensions }, { register: deps.register, root: deps.root, exists: deps.exists, env })
+  const skeletonread = isMuse && extensions.includes('skeletonread')
+  const contextArms = skeletonread ? ['skeletonread'] : []
+  let advisorCell
+  if ((isPi || isMuse) && advisor) {
+    if (!ADVISED_ROLES.has(role)) throw refuse('grant-unsupported', `advisor grant is unsupported for seat ${role}`)
+    contextArms.push('advisor')
+    advisorCell = advisorCellOf(definition.advisor)
+    if (!advisorCell) throw laneContextRefusal(role, contextArms, 'the advisor cell is not a pi provider/id with an effort')
+  }
+  const readgate = (isMuse || isClaude) && extensions.includes('readgate')
+  const armed = armGrants({ role, agent, extensions: readgate ? extensions.filter((name) => name !== 'readgate') : extensions }, { register: deps.register, root: deps.root, exists: deps.exists, env })
   const mcp = armed.mcp_servers.length > 0
   const piBuiltins = isPi && mcp ? ['builtin:mcp'] : []
-  return {
+  const grants = {
     tools: [],
     extensions: [...armed.extensions, ...piBuiltins],
     agents: [...armed.agents],
-    skills,
+    skills: skills.map((skill) => resolveSkill(skill, cwd)),
     advisor,
     readgate,
-    skeletonread: definition.agent === 'muse' && extensions.includes('skeletonread'),
-    subagent: definition.agent === 'muse' && extensions.includes('subagent'),
+    skeletonread,
+    subagent: isMuse && extensions.includes('subagent'),
     mcp_servers: armed.mcp_servers.map((server) => ({ ...server })),
   }
+  let piBinary, piAgentConfig
+  if (isClaude) {
+    claudeAdapter.checkGrants(grants)
+    claudeAdapter.checkSeatSkills(grants, deps.skillDeps)
+  } else if (isPi) {
+    piAdapter.piGrantTools(grants)
+    for (const file of grants.skills) {
+      if (!statSync(file).isFile()) throw new Error(`granted skill ${JSON.stringify(file)} is not a file`)
+    }
+    if (mcp) piAgentConfig = readPiAgentConfig({ cwd, env, role })
+  } else if (isMuse) {
+    museAdapter.assertSupportedGrants(grants)
+    if (grants.subagent) {
+      try { piBinary = resolveBinary('pi', binaries.pi, 'pi', env) } catch { throw refuse('grant-unsupported', 'muse subagent grant requires an executable pi binary') }
+    }
+    museAdapter.checkSeatSkills(grants)
+  }
+  return { grants, tools, contextArms, advisorCell, piBinary, piAgentConfig, before }
 }
 
-// pi reads settings and MCP servers from its agent dir. A seat that needs either gets its own dir in the
-// per-seat runtime: the operator's dir symlinked in, settings.json and mcp.json written for the seat.
-function writePiAgentDir({ agentDir, grants, cwd, env, role }) {
-  if (!grants.extensions.includes('builtin:mcp')) return
+function piAgentDirRefusal(role, error) {
+  return refuse('grant-unsupported', `seat ${role} pi agent directory materialisation failed: ${error.message}`)
+}
+
+function readPiAgentConfig({ cwd, env, role }) {
   try {
-    if (existsSync(join(cwd, '.pi', 'mcp.json'))) throw new Error(`project MCP config ${join(cwd, '.pi', 'mcp.json')} would add to or override the granted servers`)
+    const project = join(cwd, '.pi', 'mcp.json')
+    if (existsSync(project)) throw new Error(`project MCP config ${project} would add to or override the granted servers`)
     if (env[PI_AGENT_DIR_ENV] === '') throw new Error(`${PI_AGENT_DIR_ENV} must not be empty`)
     const baseDir = resolve(env[PI_AGENT_DIR_ENV] ?? join(homedir(), '.pi', 'agent'))
-    const inside = relative(agentDir, baseDir)
-    if (inside === '' || (!inside.startsWith('..') && !isAbsolute(inside))) throw new Error(`base directory ${baseDir} is within seat destination ${agentDir}`)
     let base = {}
     try { base = JSON.parse(readFileSync(join(baseDir, 'settings.json'), 'utf8')) } catch (error) { if (error.code !== 'ENOENT') throw error }
     if (!base || typeof base !== 'object' || Array.isArray(base)) throw new Error('settings.json must contain an object')
     let names = []
     try { names = readdirSync(baseDir) } catch (error) { if (error.code !== 'ENOENT') throw error }
+    return { baseDir, base, names }
+  } catch (error) { throw piAgentDirRefusal(role, error) }
+}
+
+// Write the seat's settings and MCP servers, with the rest of the operator's agent dir symlinked in.
+function writePiAgentDir({ agentDir, grants, config: { baseDir, base, names }, role }) {
+  try {
+    const inside = relative(agentDir, baseDir)
+    if (inside === '' || (!inside.startsWith('..') && !isAbsolute(inside))) throw new Error(`base directory ${baseDir} is within seat destination ${agentDir}`)
     mkdirSync(agentDir, { recursive: true })
     writeFileSync(join(agentDir, 'settings.json'), JSON.stringify(base, null, 2))
     const mcpServers = {}
@@ -104,9 +159,7 @@ function writePiAgentDir({ agentDir, grants, cwd, env, role }) {
     }
     writeFileSync(join(agentDir, 'mcp.json'), JSON.stringify({ mcpServers }, null, 2))
     for (const name of names) if (name !== 'settings.json' && name !== 'mcp.json') symlinkSync(join(baseDir, name), join(agentDir, name))
-  } catch (error) {
-    throw refuse('grant-unsupported', `seat ${role} pi agent directory materialisation failed: ${error.message}`)
-  }
+  } catch (error) { throw piAgentDirRefusal(role, error) }
 }
 
 // An existing directory's real path; anything else grants nothing.
@@ -218,11 +271,15 @@ function advisorCellOf(advisor) {
   return Object.values(cell).every((value) => SAFE_MODEL.test(value)) ? cell : null
 }
 
+function laneContextRefusal(role, arms, why) {
+  return refuse('grant-unsupported', `seat ${role} declares ${arms.join(', ')}, which read the lane context, and ${why} — refusing to boot a silently weaker seat`)
+}
+
 // What a lean seat's context arms need, read from the lane's own task dir and nowhere else: the lane's run-start
 // anchor (written once by the loop, never per seat) and, past the planner, the planner's current return. A seat that
 // cannot be given them is refused here, before it starts, rather than booted with arms that read nothing.
-function laneContext({ arms, role, laneTaskDir, workdir, definition, deps, requirePlan = false }) {
-  const refusal = (why) => { throw refuse('grant-unsupported', `seat ${role} declares ${arms.join(', ')}, which read the lane context, and ${why} — refusing to boot a silently weaker seat`) }
+function laneContext({ arms, role, laneTaskDir, workdir, cell, deps, requirePlan = false }) {
+  const refusal = (why) => { throw laneContextRefusal(role, arms, why) }
   if (!laneTaskDir) return refusal('it has no task dir')
   const read = deps.readFileSync ?? readFileSync
   let journal
@@ -253,9 +310,7 @@ function laneContext({ arms, role, laneTaskDir, workdir, definition, deps, requi
     const unread = arms.filter((arm) => arm === 'skeletonread' && loadAcceptedContext({ taskDir: laneTaskDir, cwd: workdir, env }) === null)
     if (unread.length) return refusal(`${unread.join(', ')} cannot read the lane's planner return`)
   }
-  if (!arms.includes('advisor')) return
-  const cell = advisorCellOf(definition.advisor)
-  if (!cell) return refusal('the advisor cell is not a pi provider/id with an effort')
+  if (!cell) return
   const accepted = role !== 'planner' ? loadAcceptedContext({ taskDir: laneTaskDir, cwd: workdir }) : null
   const criteria = planCriteria(accepted?.plan_text)
   const tests = Array.isArray(planner?.details?.tests) ? planner.details.tests.filter((test) => nonempty(test?.file) && nonempty(test?.title)).map(({ file, title }) => ({ file, title })) : []
@@ -291,7 +346,7 @@ export async function runAcpSeat(input) {
   }
 }
 
-async function runSeat({ definition, cwd, taskDir, briefPath, planPath, prompt, sessionFile, turnId, partialReturnEligible, signal, binaries = {}, deps = {} }, onTeardown) {
+async function runSeat({ definition, cwd, taskDir, briefPath, planPath, prompt, sessionFile, turnId, briefText, partialReturnEligible, signal, binaries = {}, deps = {} }, onTeardown) {
   signal?.throwIfAborted()
   if (!definition || typeof definition !== 'object') throw new Error('definition must be an object')
   if (!['claude', 'pi', 'muse'].includes(definition.agent)) throw new Error(`unsupported agent: ${definition.agent}`)
@@ -305,8 +360,6 @@ async function runSeat({ definition, cwd, taskDir, briefPath, planPath, prompt, 
   const waitS = definition.wait_s === undefined ? DEFAULT_WAIT_S : definition.wait_s
   if (!Number.isSafeInteger(waitS) || waitS <= 0) throw new Error(`wait_s must be a positive safe integer, got ${JSON.stringify(definition.wait_s)}`)
   const writes = WRITES.includes(definition.writes) ? definition.writes : 'none'
-  const skills = definition.skills ?? []
-  if (!Array.isArray(skills)) throw new Error('skills must be a list of skill names or paths')
   const workdir = resolve(cwd)
   const recordTo = resolve(sessionFile)
   const model = definition.model.slice(definition.model.indexOf('/') + 1)
@@ -317,45 +370,24 @@ async function runSeat({ definition, cwd, taskDir, briefPath, planPath, prompt, 
   const isClaude = definition.agent === 'claude'
   const isPi = definition.agent === 'pi'
   const isMuse = definition.agent === 'muse'
-  const confineRepo = isMuse && writes === 'task-dir'
-  const repoState = deps.repoState ?? gitRepoState
-  let before = null
-  if (confineRepo) {
-    try { before = repoState(workdir) } catch { /* an unreadable worktree fails closed */ }
-    if (typeof before !== 'string') throw refuse('grant-unsupported', 'muse task-dir seat needs a readable git worktree')
-  }
   if (isMuse && !definition.model.startsWith('meta/')) throw new Error(`muse requires a meta model, got ${definition.model}`)
-  let tools
-  let deny = ''
-  if (isClaude) {
-    const requestedTools = definition.tools === undefined ? DEFAULT_TOOLS[writes].split(',') : definition.tools
-    if (!Array.isArray(requestedTools) || !requestedTools.every((tool) => typeof tool === 'string' && tool.trim() !== '')) throw new Error('tools must be a list of nonempty strings')
-    tools = [...new Set(requestedTools.map((tool) => tool.trim()))].join(',')
-    if (!tools) throw Object.assign(new Error('Claude seat requires at least one tool'), { code: 'ACP_EMPTY_TOOLS' })
-    deny = writes === 'task-dir' ? 'Edit,NotebookEdit' : ''
-  }
+  let deny = isClaude && writes === 'task-dir' ? 'Edit,NotebookEdit' : ''
   const claudeAcp = isClaude ? resolveBinary('claude ACP', binaries.claudeAcp, 'claude-agent-acp', env) : null
   const claude = isClaude ? resolveBinary('claude', binaries.claude, 'claude', env) : null
   const pi = isPi ? resolveBinary('pi', binaries.pi, 'pi', env) : null
   const muse = isMuse ? resolveBinary('muse', binaries.muse, 'muse', env) : null
-  const grantedSkills = skills.map((skill) => resolveSkill(skill, workdir))
-  const grants = seatGrants(definition, { role, isPi, skills: grantedSkills, env, deps })
-  if (isMuse) museAdapter.assertSupportedGrants(grants)
+  const { grants, tools, contextArms, advisorCell, piBinary, piAgentConfig, before } = preflightSeatGrants(definition, { cwd: workdir, binaries, deps })
   // fff replaces native search; pi reads Glob and Grep as find and grep.
   if (grants.mcp_servers.some((server) => server.name === 'fff')) deny = [deny, 'Glob,Grep'].filter(Boolean).join(',')
-  const contextArms = !(isPi || isMuse) ? [] : [
-    ...(grants.skeletonread ? ['skeletonread'] : []),
-    ...(grants.advisor ? ['advisor'] : []),
-  ]
 
   const append = deps.appendFileSync ?? appendFileSync
   const real = deps.realpathSync ?? realpathSync
   const laneTaskDir = nonempty(taskDir) ? resolve(taskDir) : null
   const nodeBin = resolveNodeBinary(deps.execPath ?? process.execPath, env, laneTaskDir ? journalPathOf(laneTaskDir) : null)
-  const readgate = grants.readgate ? createReadGate({ cwd: workdir, taskDir: laneTaskDir, env: { ...env, CREW_FFF: grants.mcp_servers.some((server) => server.name === 'fff') ? '1' : '0' }, recordFailure: (row) => {
+  const readgate = isMuse && grants.readgate ? createReadGate({ cwd: workdir, taskDir: laneTaskDir, env: { ...env, CREW_FFF: grants.mcp_servers.some((server) => server.name === 'fff') ? '1' : '0' }, recordFailure: (row) => {
     if (laneTaskDir) append(journalPathOf(laneTaskDir), `${JSON.stringify({ at: Date.now(), ...row })}\n`)
   } }) : null
-  if (contextArms.length) laneContext({ arms: contextArms, role, laneTaskDir, workdir, definition, deps, requirePlan: isMuse && grants.skeletonread })
+  if (contextArms.length) laneContext({ arms: contextArms, role, laneTaskDir, workdir, cell: advisorCell, deps, requirePlan: grants.skeletonread })
   const workRoot = canonicalRoot(workdir, real)
   const taskRoot = laneTaskDir ? canonicalRoot(laneTaskDir, real) : null
   // Refuse edit, write and delete requests under <taskDir>/lean; repo Bash is not confined.
@@ -487,6 +519,15 @@ async function runSeat({ definition, cwd, taskDir, briefPath, planPath, prompt, 
     let launch
     if (isClaude) {
       claudeAdapter.writeSeatSkills({ taskDir: runtime, role, grants }, deps.skillDeps ?? {})
+      if (grants.readgate) {
+        spec.readgateState = join(runtime, 'readgate.jsonl')
+        writeFileSync(spec.readgateState, '', { flag: 'wx', mode: 0o600 })
+        if (role === 'builder' && typeof briefText === 'string') {
+          spec.briefPath = join(runtime, 'brief.md')
+          writeFileSync(spec.briefPath, briefText, { mode: 0o600 })
+          if (nonempty(planPath)) spec.planPath = resolve(laneTaskDir ?? workdir, planPath)
+        }
+      }
       launch = claudeAdapter.acpLaunch({ ...spec, bin: claudeAcp, claudeBin: claude, model })
       launch.sessionParams._meta.systemPrompt = LEAN_CLAUDE_SYSTEM_PROMPT
       const options = launch.sessionParams._meta.claudeCode.options
@@ -500,10 +541,7 @@ async function runSeat({ definition, cwd, taskDir, briefPath, planPath, prompt, 
         return !UNASKED_WRITES.includes(name) && (name !== 'Bash' || writes === 'repo')
       })
     } else if (isPi) {
-      for (const file of grantedSkills) {
-        if (!statSync(file).isFile()) throw new Error(`granted skill ${JSON.stringify(file)} is not a file`)
-      }
-      writePiAgentDir({ agentDir: piAdapter.piSeatAgentDir({ taskDir: runtime, role }), grants, cwd: workdir, env, role })
+      if (piAgentConfig) writePiAgentDir({ agentDir: piAdapter.piSeatAgentDir({ taskDir: runtime, role }), grants, config: piAgentConfig, role })
       launch = piAdapter.acpLaunch({
         ...spec, bin: pi, model: piModel,
         env: {
@@ -514,8 +552,6 @@ async function runSeat({ definition, cwd, taskDir, briefPath, planPath, prompt, 
         },
       })
     } else {
-      const piBinary = grants.subagent ? resolveConsultPi().command : undefined
-      if (grants.subagent && !piBinary) throw refuse('grant-unsupported', 'muse subagent grant requires an executable pi binary')
       museAdapter.writeSeatSkills({ taskDir: runtime, grants })
       launch = museAdapter.acpLaunch({ ...spec, bin: muse, model, writes, piBinary })
     }
@@ -541,7 +577,7 @@ async function runSeat({ definition, cwd, taskDir, briefPath, planPath, prompt, 
     if (launch.mode) client.setMode(launch.mode)
     budget = sampledBudget(waitS * 1000, { ...deps, now })
     // ACP's selected rejection carries only an option ID, so give the redirects before the turn.
-    const guidance = (readgate ? `\n\nReadgate is active: whole-file reads and cat/head/tail of large files are refused; use a ranged read instead.${grants.mcp_servers.some((server) => server.name === 'fff') ? ' Direct grep/rg/find/fd searches are refused; use mcp__fff__grep or mcp__fff__find_files instead.' : ''}` : '') + (isMuse && writes === 'repo' ? `\n\nSignal gate: rejected process signalling means ${SIGNAL_REFUSAL}` : '')
+    const guidance = (grants.readgate ? `\n\nReadgate is active: whole-file reads and cat/head/tail of large files are refused; use a ranged read instead.${grants.mcp_servers.some((server) => server.name === 'fff') ? ' Direct grep/rg/find/fd searches are refused; use mcp__fff__grep or mcp__fff__find_files instead.' : ''}` : '') + (isMuse && writes === 'repo' ? `\n\nSignal gate: rejected process signalling means ${SIGNAL_REFUSAL}` : '')
     const extras = [grants.skeletonread && 'mcp__crew-extras__retrieve', grants.skeletonread && 'mcp__crew-extras__skeleton', grants.subagent && 'mcp__crew-extras__agent'].filter(Boolean)
     const extraGuidance = (extras.length ? `\n\nGranted tools: ${extras.join(', ')}.` : '') + (grants.skeletonread ? ' A whole read of a large in-scope source file is refused; call mcp__crew-extras__skeleton with its path for the indexed signatures and plan citations, then mcp__crew-extras__retrieve for a range or symbol.' : '') + (isClaude && grants.agents.length ? '\n\nThe Agent tool spawns only subagent_type: "scout"; other types are refused.' : '')
     // Muse writes without asking, so a return the advisor blocked is already on disk, however it was written. A
@@ -657,9 +693,9 @@ async function runSeat({ definition, cwd, taskDir, briefPath, planPath, prompt, 
     onTeardown?.(started || client?.spawned ? closed?.outcome === 'proven' ? 'proven' : 'unproven' : 'not-started')
     // An unproven teardown keeps the runtime: it holds the evidence the next owner reclaims by.
     if ((!started && !client?.spawned) || closed?.outcome === 'proven') { try { rmSync(runtime, { recursive: true, force: true }) } catch { /* best effort */ } }
-    if (confineRepo && (started || client?.spawned)) {
+    if (before !== null && (started || client?.spawned)) {
       let after = null
-      try { after = repoState(workdir) } catch { /* an unreadable worktree fails closed */ }
+      try { after = (deps.repoState ?? gitRepoState)(workdir) } catch { /* an unreadable worktree fails closed */ }
       if (typeof after !== 'string' || after !== before) {
         const reason = typeof after !== 'string' ? 'acp-seat-repo-unmeasured' : 'acp-seat-wrote-repo'
         const paths = typeof after === 'string' ? `: ${after.split('\0').filter((field) => field && !before.split('\0').includes(field)).slice(0, 3).join(', ') || 'content changed'}` : ''

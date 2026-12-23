@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { ONBOARD_REASONS, OnboardRefusal, checkOnboarding, main, projectHash, projectSettings, requireLaneProject, requireOnboarded } from './onboard.mjs'
 import { proveTests } from './proof.mjs'
@@ -284,7 +284,10 @@ test('crew onboard reports an unmeasured cell with its closed reason and not as 
 
 test('crew onboard probes each distinct seat cell once across roles and tiers, the advisor included', async () => {
   const shared = { agent: 'pi', model: 'openai/probe-shared', effort: 'high' }
-  const f = seatFixture({ planner: shared, builder: { advisor: { agent: 'pi', model: 'openai/probe-advisor', effort: 'medium' } } })
+  const advisor = { agent: 'pi', model: 'openai/probe-advisor', effort: 'medium' }
+  const f = seatFixture({ planner: shared, builder: { advisor } })
+  writeFileSync(join(f.deps.crewRoot, 'fff-mcp'), '', { mode: 0o755 })
+  f.deps.env = { PATH: f.deps.crewRoot, PI_CODING_AGENT_DIR: scratchDir('onboard-pi-agent-') }
   const personal = join(f.repo, 'personal-agents.json')
   writeFileSync(personal, JSON.stringify({ lead: shared }))
   symlinkSync(personal, join(f.deps.crewRoot, 'agents.json'))
@@ -299,6 +302,34 @@ test('crew onboard probes each distinct seat cell once across roles and tiers, t
   assert.ok(lines.some((line) => line.includes('openai/probe-shared') && line.includes('lead@') && line.includes('planner@')))
 
   const projectRoster = join(f.deps.crewRoot, 'projects/github.com/o/r/agents.json')
+  const claude = { agent: 'claude', model: 'anthropic/probe-claude', effort: 'high' }
+  writeFileSync(projectRoster, JSON.stringify({ planner: shared, builder: { advisor, tiers: { build: claude } }, lead: { tiers: { build: claude } } }))
+  f.launches.length = f.output.length = 0
+  const status = await main(argv, f.deps)
+  const claudeLines = f.output.filter((row) => row.includes('claude anthropic/probe-claude high'))
+  assert.ok(claudeLines.some((row) => row.includes('(builder@build): unavailable: adapter-claude cannot express grants {"extensions":[],"advisor":true}')))
+  assert.ok(claudeLines.some((row) => row.includes('(lead@build): available')))
+  assert.equal(f.launches.filter(({ model }) => model === 'probe-claude').length, 1)
+  assert.equal(status, 1)
+  const models = f.launches.map(({ model }) => model).sort()
+
+  mkdirSync(join(f.repo, '.pi'))
+  const mcp = join(f.repo, '.pi', 'mcp.json')
+  writeFileSync(mcp, '{}')
+  f.launches.length = f.output.length = 0
+  assert.equal(await main(argv, f.deps), 1)
+  assert.ok(f.output.some((row) => row.includes('seat pi ') && row.includes('builder@mechanical') &&
+    row.includes(`unavailable: seat builder pi agent directory materialisation failed: project MCP config ${mcp} would add to or override the granted servers`)))
+  assert.deepEqual(f.launches.map(({ model }) => model).sort(), models)
+  unlinkSync(mcp)
+
+  writeFileSync(projectRoster, JSON.stringify({ planner: shared, builder: { advisor, tiers: { build: { ...shared, advisor: claude } } }, lead: { tiers: { build: claude } } }))
+  f.launches.length = f.output.length = 0
+  assert.equal(await main(argv, f.deps), 1)
+  assert.ok(f.output.some((row) => row.includes('pi openai/probe-shared high (builder@build): unavailable: seat builder declares advisor, which read the lane context, and the advisor cell is not a pi provider/id with an effort — refusing to boot a silently weaker seat')))
+  assert.ok(f.output.some((row) => row.includes('pi openai/probe-shared high') && row.includes('planner@build') && row.includes('): available')))
+  assert.deepEqual(f.launches.map(({ model }) => model).sort(), models)
+
   renameSync(projectRoster, `${projectRoster}.real`)
   symlinkSync(`${projectRoster}.real`, projectRoster)
   f.launches.length = 0

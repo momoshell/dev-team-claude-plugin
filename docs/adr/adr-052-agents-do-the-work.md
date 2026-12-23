@@ -192,7 +192,7 @@ Nothing else in section 4 changes.
 
 ## Amendment 2 (2026-10-26): claude seats run the arms as plugin hooks
 
-*Withdrawn 2026-11-04: PR #2155 deleted `crew/adapters/claude-arms.mjs`; ADR-055 §8 removed builderloop, reminders and edit assist; and a claude seat now refuses readgate, skeletonread and an advisor before a client exists.*
+*Withdrawn 2026-11-04: PR #2155 deleted `crew/adapters/claude-arms.mjs`. ADR-055 §8 removed builderloop, reminders and edit assist. Since #2900, Claude seats run readgate through `crew/adapters/claude-readgate.mjs` and still refuse skeletonread and an advisor before creating a client.*
 
 A claude seat used to refuse every pi arm, because the arms are `crew/pi/extensions/*.ts` and attach to pi's
 events. Two live probes on 2026-10-26, over `claude-agent-acp` 0.86.0, showed that Claude Code plugin hooks

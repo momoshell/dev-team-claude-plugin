@@ -23,6 +23,7 @@ function prDetail(row) {
 }
 
 const namedDetails = new Map([
+  ['claude_compaction', (row) => parts(row.claude_compaction?.role, row.claude_compaction?.turn_id)],
   ['scout_nudge', (row) => parts(row.role, row.scout_nudge?.reads != null ? `${row.scout_nudge.reads} reads` : null, row.scout_nudge?.directories != null ? `${row.scout_nudge.directories} directories` : null)],
   ['subagent_usage', (row) => parts(row.role, row.subagent_usage?.agent, row.subagent_usage?.outcome)],
 ])

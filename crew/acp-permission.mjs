@@ -133,6 +133,7 @@ function jqReadOnly(argv) {
 function segmentReadOnly(argv, seatRoot, literal) {
   const [program] = argv
   if (program === 'git') {
+    if (argv.length === 2 && argv[1] === '--version') return null
     const scoped = argv[1] === '-C'
     if (scoped && !literal) return NONLITERAL
     if (scoped && !gitDirectoryInside(argv[2], seatRoot)) return 'git -C directory is outside the seat worktree, unverifiable, or in a nested repository'
@@ -160,9 +161,11 @@ function segmentReadOnly(argv, seatRoot, literal) {
   }
   if (['grep', 'rg'].includes(program))
     return argv.some((arg) => arg.startsWith('--pre') || arg.startsWith('--hostname-bin')) ? NOT_LISTED : null
+  if (program === 'pwd') return argv.length === 1 ? null : NOT_LISTED
+  if (program === 'which') return argv.length === 2 && /^\w[\w.-]*$/.test(argv[1]) ? null : NOT_LISTED
   if (program === 'cd') return argv.length === 2 ? null : NOT_LISTED
   if (['cat', 'head', 'tail', 'wc', 'ls'].includes(program)) return null
-  if (program === 'sed' && argv.length >= 3 && argv.length <= 4 && argv[1] === '-n' && /^\d+(,\d+)?p$/.test(argv[2]) && (argv.length === 3 || !argv[3].startsWith('-'))) return null
+  if (program === 'sed' && argv.length >= 3 && argv.length <= 4 && argv[1] === '-n' && /^\d+(?:,\d+)?p(?:;\d+(?:,\d+)?p)*$/.test(argv[2]) && (argv.length === 3 || !argv[3].startsWith('-'))) return null
   if (program === 'jq') return !literal ? NONLITERAL : jqReadOnly(argv) ? null : NOT_LISTED
   if (!literal && (FILTERS.has(program) || program === 'echo' || program === 'printf')) return NONLITERAL
   return filterReadOnly(argv) ? null : NOT_LISTED
@@ -191,17 +194,21 @@ export function readOnlyCommandResult(command, { gitRefusal, seatRoot } = {}) {
   }) ?? { allowed: true, reason: null }
 }
 
-export const READ_ONLY_BASH_NOTE = `Read-only Bash policy examples (other grants may be stricter). Run Git from the seat root, with no cd in the same call. Use jq with an inline filter, not environment reads or file/module filters.
+export const READ_ONLY_BASH_NOTE = `Read-only Bash policy examples (other grants may be stricter). Run Git from the seat root, with no cd in the same call. Write each path and commit out in full: variables, loops and {a,b} lists are refused. Use jq with an inline filter, not environment reads or file/module filters.
 Allowed:
 - git status --short
 - cd crew && cat README.md | head -n 5 2>/dev/null
-- sed -n '1,4p' crew/README.md
+- sed -n '1,4p;9p' crew/README.md
+- grep -nE "\\"name\\"|end$" package.json
 - jq -r '.name' package.json
 Refused:
 - cd crew && git status
 - git push
 - cat a > b
 - cat $HOME
+- F=package.json; cat "$F"
+- for f in a b; do cat "$f"; done
+- cat {a,b}.md
 - jq env
 - jq '$ENV'
 After you write the return file, you do not need to read it back; crew checks it.`

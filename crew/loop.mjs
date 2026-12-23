@@ -1816,7 +1816,7 @@ export async function runLoop(spec, deps = {}) {
       if (!fixedPlan && tier === 'mechanical') subject = details.subject
       buildId = id
       // An ordinary CI repair changes the evidence, not the published prose.
-      if (!published || republish) builderSummary = buildHow({ summary, details }, openFindingsFix ? builderSummary : undefined)
+      if (!published) builderSummary = buildHow({ summary, details }, openFindingsFix ? builderSummary : undefined)
       // Every return names its own tests; an earlier turn's names never stand in for this build.
       namedTests = Array.isArray(details.tests) ? details.tests : []
       lastProved.clear()
@@ -2844,7 +2844,7 @@ export async function runLoop(spec, deps = {}) {
       cwd, pr: published.pr, body: renderBody(planSections, head, ci), closes: spec.closes ?? [], builderNotes,
     }))
     const publicationEvidence = () => republish ? { head: pushed.head, onto: currentBase,
-      ...(handFinished ? { handFinished: true } : { buildId, reviewed: reviewMeasured === true }),
+      ...(handFinished ? { handFinished: true } : { buildId, builderSummary, reviewed: reviewMeasured === true }),
     } : {}
     const firstPush = !published
     if (published) {

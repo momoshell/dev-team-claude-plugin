@@ -10,7 +10,7 @@ function separatorWidth(c, next, mode) {
 function readOnlyEnd(text, index, quote) {
   for (; index < text.length; index++) {
     const c = text[index]
-    if (quote) { if (c === quote) quote = null }
+    if (quote) { if (c === '\\' && quote === '"') index++; else if (c === quote) quote = null }
     else if (c === '"' || c === "'") quote = c
     else if (separatorWidth(c, text[index + 1], 'read-only')) break
   }
@@ -264,8 +264,12 @@ export function scanShell(text, mode, { segment, fail, nested, braceOnly = false
   for (; i < text.length; i++) {
     const c = text[i], next = text[i + 1]
     if (readOnly) {
-      if (((c === '$' || c === '`') && quote !== "'")
-        || (c === '\\' && (!quote || (quote === '"' && (next === undefined || '"\\$`\n\r'.includes(next))))))
+      // In double quotes the shell drops the backslash from these pairs and keeps the character as text.
+      if (c === '\\' && quote === '"' && next && '"\\$`'.includes(next)) { add(next, true); i++; continue }
+      // A dollar before one of these cannot start an expansion, as in the regex "a$|b$".
+      const literalDollar = c === '$' && quote === '"' && next && '"|) \\'.includes(next)
+      if (((c === '$' || c === '`') && quote !== "'" && !literalDollar)
+        || (c === '\\' && (!quote || (quote === '"' && (next === undefined || '\n\r'.includes(next))))))
         return readOnlyError(i, 'shell expansion or escape')
       if (c === '\n' || c === '\r') return readOnlyError(i, 'newline')
     }
@@ -397,7 +401,7 @@ export function scanShell(text, mode, { segment, fail, nested, braceOnly = false
         const after = value && text[i + value.length]
         if (value && (after === undefined || '\t ;|&'.includes(after))) { i += value.length - 1; continue }
       }
-      if ('&><(){}'.includes(c)) return readOnlyError(i, 'background, redirection or grouping')
+      if ('&><(){}'.includes(c)) return readOnlyError(i, 'background, redirection, braces or grouping')
       if ('*?['.includes(c) || (!started && '~#'.includes(c))) literal = false
     }
     if (signal) {

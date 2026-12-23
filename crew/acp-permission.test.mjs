@@ -27,6 +27,7 @@ test('B1 read-only command allowlist accepts ten safe commands and pipelines', (
   for (const command of [
     'git diff', 'git log --oneline', 'git show HEAD', 'git status --short', 'git blame file',
     'git rev-parse HEAD', 'git ls-files', 'git grep pattern', 'grep -n pattern file', 'rg pattern file',
+    'pwd', 'git --version', 'which node', "sed -n '1,4p;9p;12,14p' file",
     'cat file', 'head -n 2 file', 'tail file', 'wc -l file', 'ls -la', 'sed -n 1,4p file',
     "cat 'file name' | wc -l", 'git diff | head -n 5',
     "git log -S'requireOnboarded' --oneline", 'git log -SrequireOnboarded', "git log -G'OnboardRefusal' -p",
@@ -46,6 +47,7 @@ test('B1 read-only command allowlist accepts ten safe commands and pipelines', (
 
 test('B2 read-only command allowlist rejects unsafe commands and malformed syntax', () => {
   for (const command of [
+    'pwd x', 'git --version x', 'git --exec-path=x', 'which -a node', 'which ./x', "sed -n '1,4p;w x' file", "sed -n '1p;1e' file",
     'git push', 'git diff --output=file', 'git diff --ext-diff', 'git diff -Ofoo', 'git diff --open-files-in-pager=x',
     'git grep -lOrm foo', 'git grep --open=rm foo', 'git grep --open-files=rm foo',
     'rg --pre=cmd pattern', 'rg --hostname-bin=./scripts/x foo', 'sh -c true', 'cat a > b',
@@ -100,11 +102,14 @@ test('RD1 a backslash inside a quoted argument is allowed only where the shell k
   for (const command of [
     String.raw`grep -n "a\|b" file`, String.raw`grep -n 'a\|b' file`,
     String.raw`rg "foo\.bar" crew`, String.raw`git grep -n "x\|y"`, "cat '$HOME'",
+    String.raw`grep "a\\b" f`, String.raw`grep "a\$b" f`, String.raw`grep "a\"b|c" f | wc -l`, 'grep "a\\`b" f',
+    String.raw`grep "\$(rm x)" f`, 'grep "a$|b$" f', 'grep "(a$)" f', String.raw`grep "a$\|b" f`,
   ]) assert.equal(readOnlyCommand(command), true, command)
   for (const command of [
     'cat "$(rm x)"', 'cat "`rm x`"', String.raw`cat a\ b`,
-    String.raw`cat "x\" "; rm -rf y; cat "z"`, String.raw`grep "a\\b" f`,
-    String.raw`grep "a\$b" f`, String.raw`grep 'a\'; rm -rf y`,
+    String.raw`cat "x\" "; rm -rf y; cat "z"`, String.raw`cat "x\\"; rm -rf y; cat "z"`, String.raw`cat "\\$HOME"`,
+    String.raw`cat "\\$(rm x)"`, 'cat "\\\\`rm x`"', 'cat "$(rm x)$"', String.raw`grep 'a\'; rm -rf y`, 'cat a$', String.raw`jq "\$ENV" f`,
+    String.raw`git diff "--out\put=f"; git diff "--output=\$f"`,
     'cat "a\\\nb"', 'cat "a\\\rb"', 'cat "a\\',
   ]) assert.equal(readOnlyCommand(command), false, command)
 })

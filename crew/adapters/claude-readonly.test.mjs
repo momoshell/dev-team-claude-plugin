@@ -59,7 +59,7 @@ test('a recorded chained read with a cd, a quoted backslash and a stderr redirec
     ['uniq -c f', 'uniq -c f out', 'uniq -c -- f out', 'uniq -c f -- out', 'uniq -c *'],
     ['diff -u f g', 'diff -u --output=out f g', 'diff --out=out f g'],
     ['shasum -a 256 f', 'shasum -a 256 f > out'],
-    ["grep -n 'foo$' f", "grep -n 'foo$' f > out", 'grep -n "foo$" f', 'grep -n foo$ f'],
+    ["grep -n 'foo$' f", "grep -n 'foo$' f > out", 'grep -n "foo$x" f', 'grep -n foo$ f'],
     ["grep -n 'foo`' f", "grep -n 'foo`' f > out", 'grep -n "foo`" f', 'grep -n foo` f'],
   ]) {
     admit(read)

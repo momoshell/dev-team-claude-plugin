@@ -2091,11 +2091,12 @@ test('a published rebase replaces only the journal-leased PR head', { timeout: 1
   for (const republish of ['clean', 'legacy', 'legacy-scanned', 'modern']) await committedReadyReturn(false, { republish })
   for (const republish of ['matched', 'stale', 'unknown']) await committedReadyReturn(true, { republish, capped: republish === 'matched', mock: t.mock })
   await committedReadyReturn(false, { republish: 'ci-repaired' })
+  await committedReadyReturn(false, { republish: 'ci-repair', diagnosis: 'different' })
   for (const republish of ['questionless', 'lead-bounce']) await committedReadyReturn(false, { republish })
 })
 
 async function committedReadyReturn(conflict, { stop = false, commitDuringBuild = false, republish, refusals, mock, diagnosis = 'pending', capped, unavailable, adopted } = {}) {
-  const hand = republish?.startsWith('hand-'), ci = republish === 'hand-ci'
+  const hand = republish?.startsWith('hand-'), repairCi = republish === 'ci-repair', ci = republish === 'hand-ci' || repairCi
   const mechanical = adopted === 'mechanical', repaired = republish === 'ci-repaired'
   const continuity = republish === 'continuity', cleanRecheck = republish === 'clean-recheck'
   const fixRetry = ['questionless', 'lead-bounce'].includes(republish), matched = republish === 'matched'
@@ -2164,7 +2165,7 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
     planner.details.plan_path = join(root, 'outside.md')
     writeFileSync(planner.details.plan_path, 'Not in the task directory.\n')
   }
-  if (!ci && !mechanical && unavailable !== 'missing') {
+  if ((!ci || repairCi) && !mechanical && unavailable !== 'missing') {
     writeFileSync(planPath, 'Return the committed build.\n')
     writeFileSync(join(taskDir, 'planner-1.json'), JSON.stringify(planner))
   }
@@ -2194,7 +2195,7 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
         ciHeads.push(oid)
         const node = diagnosis === 'pending'
           ? { __typename: 'StatusContext', context: 'test', isRequired: true, state: ciHeads.length === 1 ? 'PENDING' : 'SUCCESS', targetUrl: 'https://example.test/runs/1', createdAt: '2026-11-28T00:00:00Z' }
-          : { __typename: 'CheckRun', name: 'test', isRequired: true, status: 'COMPLETED', conclusion: diagnosis === 'flaky' && reruns ? 'SUCCESS' : 'FAILURE',
+          : { __typename: 'CheckRun', name: 'test', isRequired: true, status: 'COMPLETED', conclusion: (diagnosis === 'flaky' && reruns) || (repairCi && new Set(ciHeads).size > 1) ? 'SUCCESS' : 'FAILURE',
             detailsUrl: `https://github.com/o/r/actions/runs/123/job/${456 + reruns}`, startedAt: `2026-11-28T00:0${reruns}:00Z`, completedAt: `2026-11-28T00:0${reruns}:01Z`,
             checkSuite: { app: { slug: 'github-actions' }, workflowRun: { resourcePath: '/o/r/actions/runs/123', event: 'pull_request', workflow: { name: 'CI' } } },
           }
@@ -2224,7 +2225,7 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
       if (args[1] === 'edit') { assert.equal(args[2], String(pr.number)); body = args.at(-1); return green() }
       assert.equal(args[1], 'view')
       assert.equal(args[2], String(pr.number))
-      return json(args.at(-1) === 'body' ? { body } : { ...pr, state, mergeable, headRefOid: refusal === 'mismatch' ? base : head, isCrossRepository: false })
+      return json(args.at(-1) === 'body' ? { body } : { ...pr, state, mergeable, headRefOid: refusal === 'mismatch' ? base : repairCi ? repoGit(remote, 'rev-parse', ref).trim() : head, isCrossRepository: false })
     }
     if (args.includes('get-url')) return { ...green(), stdout: 'https://github.com/o/r.git\n' }
     if (command === 'git' && args.join(' ') === 'fetch origin' && dirtyPaths.length) {
@@ -2566,7 +2567,7 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
       assert.equal(finish.republish.builderSummary, 'Build the published change')
       return
     }
-    assert.equal(finish.planPath, ci || unavailable ? null : planPath)
+    assert.equal(finish.planPath, (ci && !repairCi) || unavailable ? null : planPath)
     if (unavailable) {
       assert.equal(warnings.length, 1)
       assert.match(warnings[0], unavailable === 'invalid' ? /invalid accepted planner return .*plan_path/ : /accepted plan is not an accessible file/)
@@ -2595,6 +2596,7 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
   const seats = fakes({ review: continuity ? 1 : 0, edit: (value) => {
     if (value.role === 'builder') {
       value.details.tests = [named]
+      if (repairCi) value.details.summary = 'Repair the required check'
       if (matched) value.details.notes = newNotes
       if (stop) {
         value.status = 'escalate'
@@ -2638,6 +2640,17 @@ async function committedReadyReturn(conflict, { stop = false, commitDuringBuild 
     },
   })
   const rows = readFileSync(journal, 'utf8').trim().split('\n').map((row) => JSON.parse(row)).slice(history.length + (hand ? 1 : 0))
+  if (repairCi) {
+    assert.equal(result.status, 'done', JSON.stringify(rows.at(-1)))
+    assert.ok(rows.some((row) => row.event === 'seat-turn' && row.stage === 'ci-repair'))
+    assert.ok(body.split('\n').includes('How: built'), body)
+    mergeable = 'CONFLICTING'
+    assert.equal(await finishMain(['lane', '--rebase'], { ...launchDeps, crewRoot: root, run: publishRun }), 0)
+    const again = JSON.parse(readFileSync(launched.specPath, 'utf8')).finish.republish
+    assert.equal(again.buildId, rows.at(-1).buildId)
+    assert.equal(again.builderSummary, 'built', 'a later rebase keeps the summary too')
+    return
+  }
   if (republish) {
     const checked = g('rev-parse', 'HEAD').trim()
     if (dirtyPaths.length) {

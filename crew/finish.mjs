@@ -1224,7 +1224,8 @@ function publishedBuild(rows, last, prRow, tier) {
     if (!prior) break
     prose.unshift(prior)
   }
-  const builderSummary = prose.reduce((prior, row) => buildHow(row.parsed, prior), '')
+  // A rebased publication records its summary: its build can be a CI repair, which does not describe the change.
+  const builderSummary = (explicit && prRow.builderSummary) || prose.reduce((prior, row) => buildHow(row.parsed, prior), '')
   return { expectedHead: head, onto, reviewed, buildId: build.id, tests: build.parsed.details.tests ?? [], builderSummary }
 }
 

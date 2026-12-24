@@ -5,8 +5,9 @@ import { dirname, join } from 'node:path'
 import { startServer } from '../visualizer/server/server.mjs'
 import { createLeanSource } from '../crew/lean-source.mjs'
 import { taskBoard, leanStatus, tokenCell, durationCell } from '../visualizer/web/src/lib/fleet.js'
-import { leanCheckStatus, leanCiPresentation, leanPullRequestUrl, leanStageStatus, leanView } from '../visualizer/web/src/lib/lean.js'
+import { leanCheckStatus, leanCiPresentation, leanPullRequestUrl, leanStageStatus, leanStageSummary, leanView } from '../visualizer/web/src/lib/lean.js'
 import { leanLaneNow } from '../visualizer/web/src/lib/lean-now.js'
+import { createJournalSource } from '../visualizer/server/journal-source.mjs'
 import { scratchDir } from './helpers.mjs'
 
 const jsonl = (rows) => rows.map((row) => JSON.stringify(row)).join('\n') + '\n'
@@ -249,6 +250,13 @@ test('a run that died keeps the stage it died in open, whether the death is infe
       assert.deepEqual([run.status, run.reason], ['stopped', 'run-died'], name)
       assert.deepEqual(run.phases.filter(({ id }) => run.open_phase_ids.includes(id)).map(({ name }) => name), ['outward-check'], name)
       assert.equal(leanLaneNow(run, [], { matched: true, items: [], passes: [], rows: [] }, at + 600_000).path.stopped, 'Final review', name)
+    }
+    // The verdict's time is when the death was found, so it never ends the round, before or after a return.
+    const journals = createJournalSource({ crewRoot, lean: createLeanSource({ crewRoot }) })
+    for (const name of ['journaled', 'returned']) {
+      const run = runs.find((r) => r.task_slug === name)
+      const dead = leanLaneNow(run, [], leanStageSummary(run, journals.readJournal(run)), at + 600_000).history.find((r) => r.state?.label === 'Stopped · run-died')
+      assert.deepEqual([dead.end, dead.unended, dead.partial, dead.span], [null, true, true, 180_000], name)
     }
   } finally { rmSync(sandbox, { recursive: true, force: true }) }
 })

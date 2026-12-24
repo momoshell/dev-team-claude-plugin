@@ -368,7 +368,7 @@ function history(run, summary, nowMs) {
       const first = all[0]
       const label = number ? `Round ${number}` : all.some(({ name }) => stageWork(name)[0] === 'Plan') ? 'Plan' : pass.label === 'Initial pass' ? 'Before build' : pass.label
       const startValues = all.map((item) => item.start).filter(Number.isFinite)
-      const endValues = [...all.map((item) => item.end), leanTime(terminal?.at)].filter(Number.isFinite)
+      const endValues = [...all.map((item) => item.end), terminal?.writtenLater ? null : leanTime(terminal?.at)].filter(Number.isFinite)
       const start = startValues.length ? Math.min(...startValues) : null
       // A live lane is still in its newest group between stages, unless CI has already handed it a repair.
       const running = !terminal && (all.some((item) => item.running) || (live && !all.some((item) => item.outcome?.repair)))
@@ -379,7 +379,7 @@ function history(run, summary, nowMs) {
         // Without any read the groups are cut at each build, so two in a row do not show a send-back.
         sentBack: Boolean(group.number) && !(pass.index === -1 && pass.label !== 'Initial pass') })
       // The last stage's end is not the round's end when the lane stopped without recording one.
-      const unended = !running && !terminal && (all.some((item) => item.open) || (current && !leanRunActive(run)))
+      const unended = !running && (terminal ? Boolean(terminal.writtenLater) : all.some((item) => item.open) || (current && !leanRunActive(run)))
       out.push({ key: first ? `stage:${first.phase.id}` : `pass:${pass.index}`, items, label, span, duration: timeLabel(span),
         running, state, reason, start, end: unended ? null : last, unended, partial: unended || all.some(({ ms }) => ms == null) })
     }

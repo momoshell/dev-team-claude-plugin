@@ -219,14 +219,17 @@ export function leanStageSummary(run, journal, { lastMatched, journalError, jour
       pass = startPass(decision.index, parts(`Finish pass ${passes.length}`, decision.choice), decision)
       awaitingCi = null
     }
-    // crew finish --rebase starts with checkout rather than a finish-decision row.
-    if (row.event === 'stage-start' && row.stage === 'republish-checkout') {
-      pass = startPass(row.index, `Finish pass ${passes.length} · rebase`)
+    // crew finish --rebase starts with checkout rather than a finish-decision row. A run that died records
+    // nothing more, so what follows it is a resumed run, even before its parent writes the decision row.
+    const rebase = row.event === 'stage-start' && row.stage === 'republish-checkout'
+    if (rebase || (pass.end?.writtenLater && ['stage-start', 'finish-ready', 'verdict'].includes(row.event))) {
+      pass = startPass(row.index, parts(`Finish pass ${passes.length}`, rebase ? 'rebase' : null))
       awaitingCi = null
     }
     if (row.event === 'lane-overlap-decision') pass.overlaps.push(row)
     if (row.event === 'verdict' && row.status === 'stopped') {
-      finishGroup({ label: parts('Stopped', row.reason), tone: 'attention', at: row.at,
+      // A run-died verdict is stamped when the death was found (crew/run-died.mjs), not when the run ended.
+      finishGroup({ label: parts('Stopped', row.reason), tone: 'attention', at: row.at, writtenLater: row.reason === 'run-died',
         summary: row.observation?.lead?.summary ?? row.observation?.envelope?.summary ?? row.observation?.question })
       awaitingCi = null
     } else if (row.event === 'finish-ready') {
@@ -236,7 +239,10 @@ export function leanStageSummary(run, journal, { lastMatched, journalError, jour
       const pr = { label: row.pr.number != null ? `PR #${row.pr.number}` : 'PR recorded', tone: 'ok', at: row.at }
       if (row.awaitingCi === true) awaitingCi = pr
       else {
-        if (!(row.actor === 'operator' && pass.groups.at(-1).end?.tone === 'attention')) finishGroup(pr)
+        const ended = pass.groups.at(-1).end
+        // crew record-pr runs whenever the operator gets to it, so its time never ends a round.
+        if (row.actor !== 'operator') finishGroup(pr)
+        else if (ended?.tone !== 'attention') finishGroup({ ...pr, at: ended?.at, writtenLater: !ended })
         awaitingCi = null
       }
     } else if (row.event === 'verdict' && row.status === 'done') {

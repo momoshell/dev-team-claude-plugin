@@ -9,8 +9,11 @@
   import { tokenCell } from './fleet.js'
   import LeanWaterfall from './LeanWaterfall.svelte'
   import DeveloperTools from './DeveloperTools.svelte'
+  import MachineBadge from './MachineBadge.svelte'
 
-  let { run, runs, nowMs, onback = () => {} } = $props()
+  let { run, runs, nowMs, federated = false, onback = () => {} } = $props()
+  // A peer's own errors arrive named; a failed request to this server does not.
+  const named = message => !run.machine || message.startsWith(`${run.machine}: `) ? message : `${run.machine}: ${message}`
   let journalRead=$state.raw(null),journalError=$state(''),journalLoading=$state(false),role=$state(''),sessionLoading=$state(false)
   let journal=$derived(journalRead && journalRead.id === run.adw_id ? journalRead.result : null)
   let loadedTaskIdentity=$state(null),loadedSeatIdentity=null,queuedPulse=false
@@ -46,7 +49,7 @@
   async function loadJournal(){
     const token=++journalGeneration,identity=run.adw_id;journalLoading=true
     try{const result=await getJournal(run.repo_slug,run.goal,identity,{signal:AbortSignal.timeout(15000)});if(token!==journalGeneration || identity!==run.adw_id)return;journalRead={id:identity,result};journalError=result?.error || ''}
-    catch(error){if(token===journalGeneration && identity===run.adw_id)journalError=error.message || 'Journal request failed.'}
+    catch(error){if(token===journalGeneration && identity===run.adw_id)journalError=named(error.message || 'Journal request failed.')}
     finally {
       if (token === journalGeneration) {
         if (identity === run.adw_id && !run.journal_error && !queuedPulse) settledMismatch = !stageSummary.matched
@@ -61,13 +64,13 @@
     if(reset)sessions={sessions:[],absent:null,error:''}
     if(!name){sessionLoading=false;return}sessionLoading=true
     try{const result=await getSeatSessions(run.repo_slug,run.goal,identity,name);if(token===sessionGeneration && identity===run.adw_id && name===activeRole)sessions={sessions:result.sessions ?? [],absent:result.absent ?? null,error:result.errors?.map(item=>`${item.file}: ${item.error}`).join('; ') || ''}}
-    catch(error){if(token===sessionGeneration && identity===run.adw_id && name===activeRole)sessions={...sessions,error:error.message || 'Session request failed.'}}
+    catch(error){if(token===sessionGeneration && identity===run.adw_id && name===activeRole)sessions={...sessions,error:named(error.message || 'Session request failed.')}}
     finally{if(token===sessionGeneration)sessionLoading=false}
   }
   async function copyCommand() {
     const id = run.adw_id, command = lane.command
     let message
-    try { await navigator.clipboard.writeText(command); message = 'Command copied.' }
+    try { await navigator.clipboard.writeText(run.machine ? `# Run on ${run.machine}\n${command}` : command); message = 'Command copied.' }
     catch { message = 'Could not copy. Select the command to copy it by hand.' }
     if (id === run.adw_id && command === lane.command) copyMessage = message
   }
@@ -124,6 +127,7 @@
   <header class="task-header">
     <button class="back" onclick={onback}><ArrowLeft size={16} aria-hidden="true" />Back to tasks</button>
     <h1 tabindex="-1" bind:this={heading}>{view.lane || 'Task name not recorded'}</h1>
+    {#if federated}<MachineBadge machine={run.machine} />{/if}
     <p class="muted">{started(run.started_at)?`Started ${started(run.started_at)} · local time`:'Start time not recorded'}{lane.active && lane.total !== 'not recorded' ? ` · ${lane.total} so far` : ''}{run.archived?' · Archived':''}</p>
   </header>
 
@@ -154,7 +158,7 @@
       {:else if lane.reason}<p class="muted">{lane.reason}</p>{/if}
       {#if run.stop_question || (lane.decision && !lane.chained)}<p class="question verbatim">{run.stop_question ?? 'Question not recorded.'}</p>{/if}
       {#if run.stop_summary || lane.decision}<p class="verbatim">{run.stop_summary ?? 'Seat summary not recorded.'}</p>{/if}
-      {#if lane.command}<div class="command"><code>{lane.command}</code><button onclick={copyCommand}>Copy command</button>{#if copyMessage}<span>{copyMessage}</span>{/if}</div>{/if}
+      {#if lane.command}<div class="command">{#if run.machine}<span>Run on {run.machine}:</span>{/if}<code>{lane.command}</code><button onclick={copyCommand}>Copy command</button>{#if copyMessage}<span>{copyMessage}</span>{/if}</div>{/if}
     {/if}
     {#if lane.finished || lane.archived}
       <p>{lane.total === 'not recorded' ? 'Total time not recorded' : `${lane.total} total`} · {lane.ci}</p>

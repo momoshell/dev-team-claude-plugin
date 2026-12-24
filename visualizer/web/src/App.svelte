@@ -21,7 +21,11 @@
   let themeValue = 'os'
   try { themeValue = localStorage.getItem('dt-theme') || 'os' } catch {}
   let theme = $state(themeValue)
-  let runs = $state([])
+  let localRuns = $state([])
+  // One entry per configured peer. `readable: null` is a peer still being read for the first time.
+  // `readAt` is when its reply arrived, so its rows are aged from then, not from the earlier local read.
+  let remoteFeeds = $state([])
+  let runs = $derived(remoteFeeds.length ? [...localRuns, ...remoteFeeds.flatMap((feed) => feed.rows)] : localRuns)
   let feedDegraded = $state(false)
   let feedSources = $state(null)
   let error = $state('')
@@ -33,12 +37,17 @@
   let lastRead = $state(null)
   let autoRefresh = $state(true)
   let refreshLoop
+  let unmounted = false
+  // Peers with a read outstanding, mapped to whether another was asked for meanwhile.
+  const peerReads = new Map()
 
   let runIndex = $derived(new Map(runs.map((run) => [run.adw_id, run])))
   let selectedRun = $derived(route.view === 'run' ? runIndex.get(route.adw_id) : null)
+  let routePeer = $derived(route.view === 'run' ? remoteFeeds.find((feed) => route.adw_id.startsWith(`${feed.name}~`)) : null)
   let attentionRows = $derived(taskBoard(runs, { state: 'attention' }).rows.map((run) => ({ run, status: leanStatus(run) })))
   let attentionSummary = $derived(attentionBreakdown(attentionRows))
-  let baseCi = $derived(summarizeBaseCi(runs.filter((run) => run.archived !== true)))
+  // Equal lane names on two machines are two lanes, and the summary tells lanes apart by name.
+  let baseCi = $derived(summarizeBaseCi(runs.filter((run) => run.archived !== true).map((run) => run.machine ? { ...run, task_slug: `${run.task_slug} on ${run.machine}` } : run)))
   let pageTitle = $derived(selectedRun?.source === 'lean' ? `${leanTabState(selectedRun)} · ${selectedRun.goal || 'Task'}` : route.view === 'agents' ? 'Agents · Factory' : route.view === 'skills' ? 'Skills · Factory' : 'Tasks · Factory')
 
   $effect(() => subscribeHash((next) => route = next))
@@ -50,6 +59,25 @@
   })
 
   const sourceLine = (sources) => ['lean'].map((name) => `Lean ${sources[name].readable ? 'readable' : `unavailable${sources[name].absent ? ` — ${sources[name].absent}` : ''}`}`).join(' · ')
+
+  // Peer reads run outside the local refresh, so a slow peer never holds local lanes back.
+  async function readPeer(name) {
+    if (peerReads.has(name)) { peerReads.set(name, true); return }
+    peerReads.set(name, false)
+    let feed
+    try {
+      const result = await getSessions({ machine: name }, { signal: AbortSignal.timeout(15000) })
+      const peer = result?.remotes?.[0]
+      const readable = peer?.readable === true
+      feed = { name, readable, absent: readable ? null : peer?.absent ?? 'no lane list in the reply', rows: readable ? result.runs : [] }
+    } catch (err) { feed = { name, readable: false, absent: err.message || 'session request failed', rows: [] } }
+    if (unmounted) return
+    remoteFeeds = remoteFeeds.map((current) => current.name === name ? { ...feed, readAt: Date.now() } : current)
+    if (selectedRun?.machine === name) journalPulse.pulse()
+    const again = peerReads.get(name)
+    peerReads.delete(name)
+    if (again) void readPeer(name)
+  }
 
   async function refresh() {
     if (refreshInFlight) return
@@ -63,16 +91,18 @@
       staleServer = Boolean(loaded_commit && current_commit && loaded_commit !== current_commit)
     })
     try {
-      const result = await getSessions({}, options)
+      const result = await getSessions({}, { ...options, headers: { 'x-devteam-viz-local-only': '1' } })
       if (generation !== refreshGeneration) return
-      const nextRuns = Array.isArray(result?.runs) ? result.runs : []
-      runs = nextRuns
+      localRuns = Array.isArray(result?.runs) ? result.runs : []
+      const configured = Array.isArray(result?.remotes) ? result.remotes : []
+      remoteFeeds = configured.map(({ name }) => remoteFeeds.find((feed) => feed.name === name) ?? { name, readable: null, absent: null, rows: [] })
       const nextFeed = sessionsFeedState(result)
       feedDegraded = nextFeed.degraded
       feedSources = nextFeed.sources
       lastRead = Date.now()
       error = ''
-      journalPulse.pulse()
+      if (!selectedRun?.machine) journalPulse.pulse()
+      for (const { name } of configured) void readPeer(name)
     } catch (err) {
       if (generation === refreshGeneration) {
         error = err.message || 'session request failed'
@@ -101,7 +131,7 @@
         if (autoRefresh) void refreshLoop.refresh()
       })
     }
-    return () => { refreshGeneration += 1; stream?.close(); refreshLoop.stop() }
+    return () => { unmounted = true; refreshGeneration += 1; stream?.close(); refreshLoop.stop() }
   })
 
   function navigate(next) { location.hash = formatHash(next) }
@@ -142,10 +172,16 @@
 
 {#if route.view === 'run'}
   {#if selectedRun?.source === 'lean'}
-    <LeanRunDetail run={selectedRun} {runs} nowMs={lastRead} onback={backToTasks} />
+    <LeanRunDetail run={selectedRun} {runs} nowMs={routePeer?.readAt ?? lastRead} federated={remoteFeeds.length > 0} onback={backToTasks} />
   {:else if !lastRead && !error}
     <main class="page"><section class="empty-state" role="status"><h1>Loading task…</h1><p>Reading the lane journals.</p></section></main>
-  {:else if error || feedDegraded}
+  {:else if routePeer?.readable === null}
+    <main class="page"><section class="empty-state" role="status"><h1>Loading task…</h1><p>Reading lanes from {routePeer.name}.</p></section></main>
+  {:else if routePeer?.readable === false}
+    <main class="page"><section class="empty-state" role="status"><h1>{routePeer.name} is unavailable</h1><p>{routePeer.absent}. Refresh once it is reachable to check this task.</p><button onclick={backToTasks}>Return to tasks</button></section></main>
+  {:else if !error && !routePeer && route.adw_id.includes('~')}
+    <main class="page"><section class="empty-state"><h1>Machine not configured</h1><p>This server has no remote named {route.adw_id.split('~')[0]}, so that machine's lane journals were not checked. Add it to DEVTEAM_VIZ_REMOTES, or open a task from the list.</p><button onclick={backToTasks}>Return to tasks</button></section></main>
+  {:else if !routePeer && (error || feedDegraded)}
     <main class="page"><section class="empty-state"><h1>Task records unavailable</h1><p>Refresh the lane list before checking whether this task exists.</p></section></main>
   {:else}
     <main class="page"><section class="empty-state"><span>404</span><h1>Task not found</h1><p>No lane journal holds this run, or the URL is incomplete.</p><button onclick={backToTasks}>Return to tasks</button></section></main>
@@ -180,7 +216,7 @@
     {#if attentionRows.length}
       <div class="attention-notice"><div><strong>{attentionSummary.total} runs to review</strong><p>{attentionSummary.text} · unarchived history</p></div><button onclick={focusActivity}>Review tasks →</button></div>
     {/if}
-    {#if !lastRead && !error}<p role="status">Loading task history…</p>{:else}<TaskList {runs} onopen={openRun} focus={taskFocus} />{/if}
+    {#if !lastRead && !error}<p role="status">Loading task history…</p>{:else}<TaskList {runs} remotes={remoteFeeds} localCount={feedSources?.lean.runs ?? null} onopen={openRun} focus={taskFocus} />{/if}
   </main>
 {/if}
 

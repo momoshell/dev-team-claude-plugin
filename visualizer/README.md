@@ -9,11 +9,55 @@ server with `npm run viz:serve` (or pass `--port`, `--host`, `--crew-root`,
 | `DEVTEAM_VIZ_PORT` | `4488`. Accepts `0` to let the OS pick a port, or `1`–`65535` for a fixed port. |
 | `DEVTEAM_CREW_ROOT` | `~/.crew` |
 | `DEVTEAM_VIZ_CHECKOUT` | The current working directory. `crew viz` passes it to the server unless the variable is already set. |
+| `DEVTEAM_VIZ_REMOTES` | Unset. Comma-separated `name=url` pairs naming other machines, such as `hall=http://127.0.0.1:4489`. |
 
 `crew/lean-source.mjs` and `server/journal-source.mjs` read task journals and
 seat sessions from disk. The board does not list lanes known only to the old
 ledger. A value the server cannot read is `null` with a reason. Archiving an
 open journal or detecting a dead process does not establish the end time.
+
+## Lanes from several machines
+
+One board can show this machine's lanes and those of other machines that run
+crew. Each other machine runs its own `crew viz`, reached through an SSH tunnel
+on loopback. With `DEVTEAM_VIZ_REMOTES` unset or empty there are no remotes and
+the board has no machine labels or filter.
+
+On the other machine:
+
+```sh
+crew viz --port 4489
+```
+
+On the viewing machine, open the tunnel and leave it running, then start the
+board in another terminal:
+
+```sh
+ssh -N -L 127.0.0.1:4489:127.0.0.1:4489 user@peer
+DEVTEAM_VIZ_REMOTES=hall=http://127.0.0.1:4489 crew viz
+```
+
+The port must be the same on both ends of the tunnel. A server refuses a
+request whose `Host` port differs from its own (`read host refused`). Give each
+remote a port that is free on both machines and differs from the viewing
+server's own.
+
+A name uses letters, digits, `-` and `_`. A URL is a plain `http` origin on a
+loopback host (`127.x.x.x`, `[::1]` or `localhost`). A malformed entry or a
+repeated name stops the server with exit 2 and names the entry.
+
+Federation only reads. The server sends a configured remote GETs for the lane
+list, journals, seat sessions and journal events. It follows no redirect and
+does not follow a remote's own remotes. Writes and the agent and skill pages
+stay local. Read routes have no authentication, so anyone who can reach a
+forwarded port can read that machine's lanes.
+
+A remote that refuses, does not answer in full within 10 seconds, returns
+something unreadable or reports another API `schema` shows as unavailable with
+the reason and no lane count. The board lists local lanes first and adds each
+remote's when it answers.
+
+## Routes and records
 
 Registered routes: `/api/sessions`, `/api/journal`,
 `/api/seat-sessions`, `/api/plugin-write-mode`, `/api/agent-library`,
@@ -29,13 +73,18 @@ About one second after the first client subscribes, the server checks the live
 root once for writes the watch may have missed. It does not scan the archive
 for this catch-up. With auto-refresh on, the board still polls 30 seconds
 after a read when no notice arrives and the page is visible.
+With `DEVTEAM_VIZ_REMOTES` set, the stream also relays journal notices from
+each remote. The server reconnects to a remote's stream after a refusal, close
+or 60 seconds of silence, and logs one line when the stream fails. Changes
+missed while it is down appear at the next poll.
 `/api/health` reports `loaded_commit` and `current_commit` for the visualizer's
 own checkout. Restart the server if the board reports a mismatch.
 
 Read routes have no authentication. When bound to a non-loopback host such as
 `--host 0.0.0.0`, the server exposes lane journals, seat sessions and agent
-definitions to any peer that can reach the port. Write routes still refuse
-non-loopback peers.
+definitions to any peer that can reach the port. With `DEVTEAM_VIZ_REMOTES`
+set, that bind also exposes the lane list, journals and seat sessions of every
+configured remote. Write routes still refuse non-loopback peers.
 
 Harness capabilities are read-only. The board checks for executables on `PATH`
 and lists capabilities from `visualizer/coding-agents.json` without changing

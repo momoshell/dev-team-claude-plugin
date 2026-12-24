@@ -113,7 +113,8 @@ export function attentionBreakdown(rows = []) {
   return { total, segments, text }
 }
 
-export function taskBoard(runs = [], { state = 'all', query = '', showArchived = false } = {}) {
+// `localName` is set only when other machines are configured, so their names and this one are searchable.
+export function taskBoard(runs = [], { state = 'all', query = '', showArchived = false, localName = null } = {}) {
   const visible = newestFirst(runs).filter((run) => showArchived || run.archived !== true)
   const predicates = {
     all: () => true,
@@ -124,7 +125,7 @@ export function taskBoard(runs = [], { state = 'all', query = '', showArchived =
   const counts = Object.fromEntries(Object.entries(predicates).map(([key, predicate]) => [key, visible.filter(predicate).length]))
   const needle = query.trim().toLowerCase()
   const rows = visible.filter(predicates[state] ?? predicates.all).filter((run) =>
-    !needle || [run.goal, run.repo_slug, run.adw_id, run.status, run.tier, run.shape, run.latest_stage].some((value) => String(value ?? '').toLowerCase().includes(needle)))
+    !needle || [run.goal, run.repo_slug, run.adw_id, run.status, run.tier, run.shape, run.latest_stage, run.machine ?? localName].some((value) => String(value ?? '').toLowerCase().includes(needle)))
   return { counts, rows }
 }
 

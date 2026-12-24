@@ -242,7 +242,7 @@ export function leanStageSummary(run, journal, { lastMatched, journalError, jour
         const ended = pass.groups.at(-1).end
         // crew record-pr runs whenever the operator gets to it, so its time never ends a round.
         if (row.actor !== 'operator') finishGroup(pr)
-        else if (ended?.tone !== 'attention') finishGroup({ ...pr, at: ended?.at, writtenLater: !ended })
+        else if (ended?.tone !== 'attention') finishGroup({ ...pr, at: ended?.at, writtenLater: leanTime(ended?.at) == null })
         awaitingCi = null
       }
     } else if (row.event === 'verdict' && row.status === 'done') {

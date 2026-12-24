@@ -50,8 +50,9 @@ function filterReadOnly(argv) {
   if (program === 'echo') return !/^--?[a-z]/i.test(args.find((arg) => !/^-[neE]+$/.test(arg)) ?? '')
   if (program === 'printf') {
     const format = args[0] === '--' ? args[1] : args[0]?.startsWith('-') ? undefined : args[0]
-    // In Bash, %n writes a shell variable. Accept only explicit output conversions and escapes.
-    return format !== undefined && /^(?:[^%\\]|\\[abefnrtv\\]|%(?:%|[-+ #]*\d*(?:\.\d+)?[bcsdiouxXfFeEgGq]))*$/.test(format)
+    // In Bash, %n writes a shell variable. In zsh, a number conversion evaluates its argument as
+    // arithmetic, which runs a $(...) inside a subscript. Accept only text conversions and escapes.
+    return format !== undefined && /^(?:[^%\\]|\\[abefnrtv\\]|%(?:%|[-+ #]*\d*(?:\.\d+)?[bcsq]))*$/.test(format)
   }
   const rule = FILTERS.get(program)
   if (!rule) return false

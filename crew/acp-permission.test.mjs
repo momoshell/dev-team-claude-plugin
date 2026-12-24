@@ -109,7 +109,8 @@ test('RD1 a backslash inside a quoted argument is allowed only where the shell k
     'cat "$(rm x)"', 'cat "`rm x`"', String.raw`cat a\ b`,
     String.raw`cat "x\" "; rm -rf y; cat "z"`, String.raw`cat "x\\"; rm -rf y; cat "z"`, String.raw`cat "\\$HOME"`,
     String.raw`cat "\\$(rm x)"`, 'cat "\\\\`rm x`"', 'cat "$(rm x)$"', String.raw`grep 'a\'; rm -rf y`, 'cat a$', String.raw`jq "\$ENV" f`,
-    String.raw`git diff "--out\put=f"; git diff "--output=\$f"`,
+    String.raw`git diff "--output=\$f"`,
+    "printf '%d' 'path[$(id)]'", String.raw`printf "%d" "path[\$(id)]"`, "printf '%s %x' a HOME", "printf '%5.2f' 1",
     'cat "a\\\nb"', 'cat "a\\\rb"', 'cat "a\\',
   ]) assert.equal(readOnlyCommand(command), false, command)
 })

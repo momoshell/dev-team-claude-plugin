@@ -16,6 +16,30 @@ seat sessions from disk. The board does not list lanes known only to the old
 ledger. A value the server cannot read is `null` with a reason. Archiving an
 open journal or detecting a dead process does not establish the end time.
 
+## Project names and colours
+
+A lane row shows the issue title, then the issue number and lane name, and the
+project the lane belongs to. The project is the GitHub `owner/repo` the lane
+saved. By default it is named after the repository, with a colour derived from
+`owner/repo`, so it stays the same across reloads and machines. Two projects can
+share a colour, and the name is always written out. A lane that recorded no
+project is grey and says so.
+
+`DEVTEAM_VIZ_PROJECTS` sets names and colours, as comma-separated
+`owner/repo=Name:colour` entries:
+
+```sh
+DEVTEAM_VIZ_PROJECTS='acme/widget=Widgets:teal,acme/api=Public API:violet' crew viz
+```
+
+The colours are `violet`, `pink` and `teal`. None of them is a status colour.
+`owner/repo` is matched without case. A name cannot contain `,`, `=` or `:`. A
+malformed entry, an unknown colour or a repeated project stops the server with
+exit 2 and names the entry. Quote the value when a name holds a space.
+
+The server you are viewing applies its own setting to every row, including lanes
+read from other machines.
+
 ## Lanes from several machines
 
 One board can show this machine's lanes and those of other machines that run

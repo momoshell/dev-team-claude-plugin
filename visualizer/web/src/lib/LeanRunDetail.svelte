@@ -2,11 +2,11 @@
   import { onMount, onDestroy, tick, untrack } from 'svelte'
   import { ArrowLeft, ArrowUpRight, ChevronDown, Bot, ListOrdered, FileText, RefreshCw, Info } from 'lucide-svelte'
   import { getJournal, getSeatSessions } from './api.js'
-  import { leanStageCountLabel, leanJournalEventLabel, leanView, leanStageStatus, leanStageSummary, leanCheckStatus, leanHttpUrl, leanPullRequestUrl, leanLabel } from './lean.js'
-  import { leanLaneNow } from './lean-now.js'
+  import { leanStageCountLabel, leanJournalEventLabel, leanView, leanStageStatus, leanStageSummary, leanCheckStatus, leanHttpUrl, leanPullRequestUrl, leanLabel, leanJournalPage } from './lean.js'
+  import { leanLaneNow, leanKeyNumbers, leanColumn, leanColumns, leanCheckPassed, leanItemPassed, leanCellState, leanCellLines } from './lean-now.js'
   import { formatLaneDuration } from './timeline.js'
   import { journalPulse } from './live.js'
-  import { tokenCell } from './fleet.js'
+  import { leanTitle, tokenCell } from './fleet.js'
   import LeanWaterfall from './LeanWaterfall.svelte'
   import DeveloperTools from './DeveloperTools.svelte'
   import MachineBadge from './MachineBadge.svelte'
@@ -24,7 +24,10 @@
   let matchedSummary = $state.raw(null)
   // A mismatch from a finished read stays visible while the next read is pending.
   let settledMismatch = $state(false)
-  let disclosures = $state({}), copyMessage = $state('')
+  let copyMessage = $state('')
+  // The picked history cell, as a row key and a column key.
+  let picked = $state(null), problemsOnly = $state(false)
+  let journalQuery = $state(''), journalEvent = $state(''), journalPage = $state(1)
   let stageSummary = $derived(leanStageSummary(run, journal, {
     lastMatched: matchedSummary,
     journalError: loadedTaskIdentity === run.adw_id ? journalError : '',
@@ -33,13 +36,25 @@
     nowMs,
   }))
   let lane = $derived(leanLaneNow(run, runs, stageSummary, nowMs))
+  // Never the retained rows: they belong to an older run snapshot than the other numbers.
+  let numbers = $derived(leanKeyNumbers(run, stageSummary, nowMs))
+  let columns = $derived(leanColumns(lane.history))
+  const inColumn = (row, key) => row.items?.filter((item) => leanColumn(item.name) === key) ?? []
+  let chosen = $derived.by(() => {
+    const row = picked && lane.history.find((candidate) => candidate.key === picked.row)
+    const column = row && columns.find((candidate) => candidate.key === picked.column)
+    const items = column ? inColumn(row, column.key) : []
+    return items.length ? { row, column, items } : null
+  })
+  $effect(() => { if (picked && !chosen) picked = null })
+  let journalView = $derived(leanJournalPage(view.lines, { query: journalQuery, event: journalEvent, page: journalPage }))
   let prUrl = $derived(leanPullRequestUrl(lane.pr))
   $effect(() => {
     const source = journalRead, id = run.adw_id, snapshot = run
     // Only source changes can update the cache; the display summary also reads it.
     untrack(() => {
       if (source && (matchedSummary?.source !== source || matchedSummary?.snapshot !== snapshot) && stageSummary.matched) {
-        matchedSummary = { id, source, snapshot, passes: stageSummary.passes }
+        matchedSummary = { id, source, snapshot, passes: stageSummary.passes, rows: stageSummary.rows }
         settledMismatch = false
       }
     })
@@ -74,7 +89,7 @@
     catch { message = 'Could not copy. Select the command to copy it by hand.' }
     if (id === run.adw_id && command === lane.command) copyMessage = message
   }
-  $effect(()=>{const identity=run.adw_id;untrack(()=>{if(identity===loadedTaskIdentity)return;loadedTaskIdentity=identity;role='';journalRead=null;queuedPulse=false;matchedSummary=null;settledMismatch=false;journalError='';disclosures={};copyMessage='';void loadJournal();void tick().then(()=>heading?.focus())})})
+  $effect(()=>{const identity=run.adw_id;untrack(()=>{if(identity===loadedTaskIdentity)return;loadedTaskIdentity=identity;role='';journalRead=null;queuedPulse=false;matchedSummary=null;settledMismatch=false;journalError='';picked=null;journalQuery='';journalEvent='';journalPage=1;copyMessage='';void loadJournal();void tick().then(()=>heading?.focus())})})
   $effect(()=>{const selected=activeRole,identity=`${run.adw_id}:${selected}`;if(identity===loadedSeatIdentity)return;loadedSeatIdentity=identity;untrack(()=>{void loadSessions(selected,{reset:true})})})
   // A pulse never supersedes a pending read, so a hung read still reaches its timeout and error; it is queued instead.
   onMount(()=>journalPulse.subscribe(()=>{if(journalLoading)queuedPulse=true;else void loadJournal();void loadSessions(activeRole)}))
@@ -106,30 +121,55 @@
   {#if report.results.length}<ul class="results">{#each report.results as result (result.slot)}<li><strong class={`badge ${result.tone}`}>{result.mark} {result.label}</strong> · {result.summary}{result.detail && result.label !== 'Not tested' ? ` (${result.detail})` : ''}</li>{/each}</ul>{/if}
 {/snippet}
 
+{#snippet checkList(checks)}
+  <ul class="checks" aria-label="Recorded checks">
+    {#each checks as check, index (index)}
+      {@const result=leanCheckStatus(check)}
+      <li class:passed={leanCheckPassed(check)}><span>{leanLabel(check.action ?? check.check)}</span><span class={`badge ${result.tone}`}>{result.label}</span>
+        {#if check.result?.reason}<p>{check.result.reason}</p>{/if}
+        {#if check.result?.rows?.length}<ul>{#each check.result.rows as row, i (i)}<li>{row.title || 'Title not recorded'} · {row.file || 'File not recorded'} · {row.proven ? 'proven' : row.reason || 'reason not recorded'}</li>{/each}</ul>{/if}
+        {#if check.result}<details class="check-evidence"><summary>Inspect check evidence<ChevronDown size={14} class="chevron" aria-hidden="true" /></summary><pre>{JSON.stringify(check.result,null,2)}</pre></details>{/if}
+      </li>
+    {/each}
+  </ul>
+{/snippet}
+
 {#snippet stageEvidence(item)}
+  {@const otherChecks = item.recordedChecks.filter((check) => !leanCheckPassed(check))}
+  {@const otherCi = item.phase.ci_checks?.filter((check) => check.bucket !== 'pass')}
   {#if item.outward}<p>{item.outward.tested == null ? 'Tested count not recorded.' : `${item.outward.tested} of ${item.outward.total} tested.`}</p>{@render outwardResults(item.outward)}{/if}
-  {#if item.phase.ci_checks}{@render requiredChecks(item.phase.ci_checks)}{/if}
-  {#if item.recordedChecks.length}
-    <ul class="checks" aria-label="Recorded checks">
-      {#each item.recordedChecks as check, index (index)}
-        {@const result=leanCheckStatus(check)}
-        <li><span>{leanLabel(check.action ?? check.check)}</span><span class={`badge ${result.tone}`}>{result.label}</span>
-          {#if check.result?.reason}<p>{check.result.reason}</p>{/if}
-          {#if check.result?.rows?.length}<ul>{#each check.result.rows as row, i (i)}<li>{row.title || 'Title not recorded'} · {row.file || 'File not recorded'} · {row.proven ? 'proven' : row.reason || 'reason not recorded'}</li>{/each}</ul>{/if}
-          {#if check.result}<details class="check-evidence"><summary>Inspect check evidence<ChevronDown size={14} class="chevron" aria-hidden="true" /></summary><pre>{JSON.stringify(check.result,null,2)}</pre></details>{/if}
-        </li>
+  {#if item.reruns?.length}<ul class="results" aria-label="Reruns that did not pass">{#each item.reruns as rerun (rerun.slot)}<li><strong class={`badge ${rerun.tone}`}>{marks[rerun.tone]} {rerun.label}</strong> · {rerun.summary}{rerun.detail ? ` (${rerun.detail})` : ''}</li>{/each}</ul>{/if}
+  {#if otherCi && (otherCi.length || !item.phase.ci_checks.length)}{@render requiredChecks(otherCi)}{/if}
+  {#if otherChecks.length}{@render checkList(otherChecks)}{/if}
+{/snippet}
+
+<!-- One counted line for everything that passed in the stages shown. -->
+{#snippet passedEvidence(items)}
+  {@const groups = items.map((item) => ({ id: item.phase.id, name: leanLabel(item.name), checks: item.recordedChecks.filter(leanCheckPassed), ci: item.phase.ci_checks?.filter((check) => check.bucket === 'pass') ?? [] })).filter((group) => group.checks.length || group.ci.length)}
+  {@const count = groups.reduce((sum, group) => sum + group.checks.length + group.ci.length, 0)}
+  {#if count}
+    <details class="check-evidence passed"><summary>{count} passed {count === 1 ? 'check' : 'checks'}<ChevronDown size={14} class="chevron" aria-hidden="true" /></summary>
+      {#each groups as group (group.id)}
+        {#if items.length > 1}<p class="passed-stage">{group.name}</p>{/if}
+        {#if group.ci.length}{@render requiredChecks(group.ci)}{/if}
+        {#if group.checks.length}{@render checkList(group.checks)}{/if}
       {/each}
-    </ul>
+    </details>
   {/if}
 {/snippet}
 
 <main class="lean-detail">
   <header class="task-header">
     <button class="back" onclick={onback}><ArrowLeft size={16} aria-hidden="true" />Back to tasks</button>
-    <h1 tabindex="-1" bind:this={heading}>{view.lane || 'Task name not recorded'}</h1>
+    <h1 tabindex="-1" bind:this={heading}>{leanTitle(run)}</h1>
+    <p class="identity" data-project={run.project_colour ?? 'grey'}>{run.issue_number ? `#${run.issue_number} · ` : ''}{view.lane || 'Task name not recorded'} · <span class="project" title={run.project_slug ?? undefined}>{run.project_name ?? 'Project not recorded'}</span></p>
     {#if federated}<MachineBadge machine={run.machine} />{/if}
     <p class="muted">{started(run.started_at)?`Started ${started(run.started_at)} · local time`:'Start time not recorded'}{lane.active && lane.total !== 'not recorded' ? ` · ${lane.total} so far` : ''}{run.archived?' · Archived':''}</p>
   </header>
+
+  <section aria-label="Key numbers">
+    <dl class="numbers">{#each numbers as number (number.label)}<div><dt>{number.label}</dt><dd class="number">{number.value ?? '—'}</dd>{#if number.detail}<dd class="detail">{number.detail}</dd>{/if}</div>{/each}</dl>
+  </section>
 
   <section aria-label="Lane progress">
     <div class="progress-heading">
@@ -163,7 +203,7 @@
     {#if lane.finished || lane.archived}
       <p>{lane.total === 'not recorded' ? 'Total time not recorded' : `${lane.total} total`} · {lane.ci}</p>
       {#if run.status === 'done' && run.hand_finished}<p>Hand-finished by the operator.</p>{/if}
-      {#if lane.notes?.length}<details class="open-notes" open><summary>Open notes · {lane.notes.length}<ChevronDown size={15} class="chevron" aria-hidden="true" /></summary>
+      {#if lane.notes?.length}<details class="open-notes" open={lane.notes.length <= 2}><summary>Open notes · {lane.notes.length}<ChevronDown size={15} class="chevron" aria-hidden="true" /></summary>
         <ul>{#each lane.notes as note, index (index)}<li><strong>{note.label}:</strong> <span class="verbatim">{note.summary}</span></li>{/each}</ul>
       </details>{:else}<p class="muted">{lane.notesMeasured ? 'No open notes recorded.' : 'Open notes not recorded or unavailable.'}</p>{/if}
     {:else if lane.active}
@@ -196,43 +236,56 @@
   </section>
 
   {#key run.adw_id}
-  <section class="history" aria-labelledby="history-heading">
-    <header class="section-header"><h2 id="history-heading">What happened</h2><span class="count">{leanStageCountLabel(run,{long:true})}</span></header>
+  <section class="history" class:problems-only={problemsOnly} aria-labelledby="history-heading">
+    <header class="section-header"><h2 id="history-heading">What happened</h2><label class="only"><input type="checkbox" bind:checked={problemsOnly} />Problems only</label><span class="count">{leanStageCountLabel(run,{long:true})}</span></header>
     {#if stageSummary.notice}<p class="read-status">{stageSummary.notice}</p>{/if}
     {#if !lane.history.length && !run.journal_error}<p class="empty">No stages were recorded. Refresh the journal or inspect agent sessions below.</p>{/if}
-    {#if lane.history.length}<ol class="history-rows">
-      {#each lane.history as row (row.key)}
-        <li>
+    {#if lane.history.length}<div class="card grid-wrap"><table class="grid">
+      <caption class="sr-only">Stage results by round and step, newest first</caption>
+      <thead><tr><th scope="col">Round</th>{#each columns as column (column.key)}<th scope="col">{column.label}</th>{/each}</tr></thead>
+      <tbody>
+        {#each lane.history as row (row.key)}
           {#if row.decision}
-            <div class="decision"><strong>Operator · {leanLabel(row.decision.choice)}</strong><span>{started(row.decision.at) ?? 'Time not recorded'}</span></div>
+            <tr class="decision-row"><td colspan={columns.length + 1}><div class="decision"><strong>Operator · {row.decision.label}</strong><span>{started(row.decision.at) ?? 'Time not recorded'}</span></div></td></tr>
           {:else}
-            <details open={disclosures[row.key] ?? row.current} ontoggle={(event) => {
-              if (event.currentTarget.open !== (disclosures[row.key] ?? row.current)) disclosures[row.key] = event.currentTarget.open
-            }}>
-              <summary class="round-summary">
-                <span class="round-title"><strong>{row.label}</strong><small>{clock(row.start)}{row.running ? ' – now' : row.end != null ? ` – ${clock(row.end)}` : ''}</small></span>
-                <span class="round-result"><strong class={`badge ${row.state.tone}`}><span aria-hidden="true">{marks[row.state.tone]}</span> {row.state.label}</strong>
-                  {#if row.reason}<span class="context">{row.reason}</span>{/if}
-                  {#if row.bars.length}<span class="bars" aria-hidden="true" style:--tracks={row.tracks}>
-                    {#each row.bars as bar (bar.id)}<span data-step={bar.label} style:left={`${bar.offset}%`} style:width={`${bar.width}%`} style:top={`${bar.track * 5}px`}></span>{/each}
-                  </span>{/if}
-                </span>
-                <span class="round-time">{row.duration}{row.running && row.span != null ? ' so far' : ''}{row.partial && row.span != null ? ' (partial)' : ''}</span><ChevronDown size={16} class="chevron" aria-hidden="true" />
-              </summary>
-              {#if row.reason}<p class="full-reason verbatim">{row.reason}</p>{/if}
-              <ol class="steps">
-                {#each row.items as item (item.phase.id)}
-                  <li><div class="step"><strong>{leanLabel(item.name)}</strong><span class={`badge ${item.state.tone}`}><span aria-hidden="true">{marks[item.state.tone]}</span> {item.state.label}{item.rerun ? ' · Rerun' : ''}{item.cut ? ' · Cut' : ''}</span><span>{item.duration}{item.running && item.ms != null ? ' so far' : ''}</span></div>
-                    {#each item.summaries.filter((summary) => summary !== row.reason) as summary (summary)}<p class="verbatim">{summary}</p>{/each}
-                    {@render stageEvidence(item)}
-                  </li>
-                {/each}
-              </ol>
-            </details>
+            <tr class="round-row">
+              <th scope="row"><strong>{row.label}</strong> <span class={`badge ${row.state.tone}`}><span aria-hidden="true">{marks[row.state.tone]}</span> {row.state.label}</span>
+                <small>{clock(row.start)}{row.running ? ' – now' : row.unended ? ' – end not recorded' : row.end != null ? ` – ${clock(row.end)}` : ''} · {row.duration}{row.running && row.span != null ? ' so far' : ''}{row.partial && row.span != null ? ' (partial)' : ''}</small></th>
+              {#each columns as column (column.key)}
+                {@const items = inColumn(row, column.key)}
+                {@const lines = leanCellLines(items)}
+                <td>
+                  {#if items.length}<button type="button" class="cell" aria-pressed={chosen?.row.key === row.key && chosen.column.key === column.key} aria-label={`${row.label}, ${column.label}: ${lines.map((line) => `${line.name} ${line.words ?? (line.passed ? 'passed' : 'not passed')} ${line.time}`).join(', ')}`} onclick={() => { picked = chosen?.row.key === row.key && chosen.column.key === column.key ? null : { row: row.key, column: column.key } }}>
+                    {#each lines as line (line.key)}
+                      <span class="cell-line" class:passed={line.passed}><span class="cell-step"><span class={`badge ${line.tone}`}><span aria-hidden="true">{marks[line.tone]}</span> {line.name}</span> <span class="cell-time">{line.time}</span></span>{#if line.words}{' '}<span class={`badge ${line.tone}`}>{line.words}</span>{/if}</span>
+                    {/each}
+                  </button>{:else}<span class="muted" aria-hidden="true">–</span>{/if}
+                </td>
+              {/each}
+            </tr>
+            {#if row.running || row.state.tone !== 'ok'}<tr class="reason-row"><td colspan={columns.length + 1}>
+              <details class="round-reason"><summary><span><b>{row.running ? 'Latest' : 'Why it ended'}:</b> <span class="context">{row.reason ?? (row.running ? 'No summary recorded yet' : 'Reason not recorded')}</span></span><ChevronDown size={14} class="chevron" aria-hidden="true" /></summary><p class="verbatim">{row.reason ?? (row.running ? 'No summary recorded yet' : 'Reason not recorded')}</p></details>
+            </td></tr>{/if}
           {/if}
-        </li>
-      {/each}
-    </ol>{/if}
+        {/each}
+      </tbody>
+    </table></div>{/if}
+    {#if chosen}
+      <section class="card picked" aria-labelledby="picked-heading">
+        <header class="section-header"><h3 id="picked-heading">{chosen.row.label} · {chosen.column.label}</h3><button onclick={() => picked = null}>Close</button></header>
+        <ol class="steps">
+          {#each chosen.items as item (item.phase.id)}
+            {@const cell = leanCellState(item)}
+            <li><div class="step" class:passed={leanItemPassed(item)}><strong>{leanLabel(item.name)}</strong><span class={`badge ${cell.tone}`}><span aria-hidden="true">{marks[cell.tone]}</span> {cell.label}{item.rerun ? ' · Rerun' : ''}{item.cut ? ' · Cut' : ''}</span><span>{item.exact}{item.running && item.ms != null ? ' so far' : ''}</span></div>
+              {#each item.summaries as summary (summary)}<p class="verbatim" class:passed={leanItemPassed(item)}>{summary}</p>{:else}<p>No summary recorded.</p>{/each}
+              {#if item.outcome}<details class="check-evidence"><summary>Inspect stage result<ChevronDown size={14} class="chevron" aria-hidden="true" /></summary><pre>{JSON.stringify(item.outcome,null,2)}</pre></details>{/if}
+              {@render stageEvidence(item)}
+            </li>
+          {/each}
+        </ol>
+        {#key `${chosen.row.key}:${chosen.column.key}`}{@render passedEvidence(chosen.items)}{/key}
+      </section>
+    {/if}
   </section>
 
   <details class="card evidence">
@@ -243,6 +296,7 @@
         <li><div class="step"><strong>{leanLabel(item.name)}</strong><span class={`badge ${item.state.tone}`}>{item.state.label}</span><span>{item.exact}{item.running && item.ms != null ? ' so far' : ''}</span></div>
           {#if item.outcome}<details class="check-evidence"><summary>Inspect stage result<ChevronDown size={14} class="chevron" aria-hidden="true" /></summary><pre>{JSON.stringify(item.outcome,null,2)}</pre></details>{/if}
           {@render stageEvidence(item)}
+          {@render passedEvidence([item])}
         </li>
       {/each}
     </ol>{/if}
@@ -253,7 +307,22 @@
     <header class="section-header"><p class="muted">Event order does not measure elapsed time.</p><button disabled={journalLoading} onclick={loadJournal}><RefreshCw size={15} aria-hidden="true" />Refresh journal</button></header>
     {#if journalError}<div class="read-error" role="alert"><strong>Could not refresh the journal.</strong><p>{journalError} Use Refresh journal to try again.</p></div>{/if}{#if journalLoading}<p class="read-status" role="status">Reading journal…</p>{/if}
     {#if skipped}<p class="data-warning">{skipped} malformed {skipped===1?'row was':'rows were'} omitted. The journal evidence is incomplete.</p>{/if}
-    {#if view.lines.length}<ol class="journal-lines">{#each view.lines as line (line.index)}<li><span class="event-number">{line.index+1}</span><div><strong>{leanLabel(line.event)}</strong>{#if line.stage!=='—'}<span class="event-stage">{leanLabel(line.stage)}</span>{/if}{#if line.detail}<p>{line.detail}</p>{/if}</div></li>{/each}</ol>{:else}<p class="empty">{journalLoading?'Reading journal…':'No readable events. Use Refresh journal to check the source again.'}</p>{/if}
+    {#if view.lines.length}
+      <div class="journal-controls">
+        <label>Search<input type="search" value={journalQuery} oninput={(event) => { journalQuery = event.currentTarget.value; journalPage = 1 }} /></label>
+        <label>Event type<select value={journalEvent} onchange={(event) => { journalEvent = event.currentTarget.value; journalPage = 1 }}><option value="">All events</option>{#each journalView.events as name (name)}<option value={name}>{leanLabel(name)}</option>{/each}</select></label>
+      </div>
+      {#if journalView.total}
+        <ol class="journal-lines">{#each journalView.lines as line (line.index)}<li><span class="event-number">{line.index+1}</span><div><strong>{leanLabel(line.event)}</strong>{#if line.stage!=='—'}<span class="event-stage">{leanLabel(line.stage)}</span>{/if}{#if line.detail}<p>{line.detail}</p>{/if}</div></li>{/each}</ol>
+      {:else}<p class="empty">No events match. Clear the search or choose all events.</p>{/if}
+      <nav class="pager" aria-label="Journal pages">
+        <span role="status">{journalView.total} of {view.lines.length} events · page {journalView.page} of {journalView.pages}</span>
+        <button aria-disabled={journalView.page === 1} onclick={() => journalPage = 1}>First</button>
+        <button aria-disabled={journalView.page === 1} onclick={() => journalPage = Math.max(1, journalView.page - 1)}>Previous</button>
+        <button aria-disabled={journalView.page === journalView.pages} onclick={() => journalPage = Math.min(journalView.pages, journalView.page + 1)}>Next</button>
+        <button aria-disabled={journalView.page === journalView.pages} onclick={() => journalPage = journalView.pages}>Last</button>
+      </nav>
+    {:else}<p class="empty">{journalLoading?'Reading journal…':'No readable events. Use Refresh journal to check the source again.'}</p>{/if}
   </details>
 
   <details class="card evidence">
@@ -273,34 +342,42 @@
 </main>
 
 <style>
-  .lean-detail{width:min(980px,100%);margin:auto;padding:1.5rem clamp(1rem,3vw,2rem) 4rem;display:grid;gap:1rem;min-width:0;overflow-wrap:anywhere}
+  .lean-detail{width:min(1440px,100%);margin:auto;padding:1rem clamp(1rem,3vw,3rem) 2rem;display:grid;grid-template-columns:minmax(0,1fr);gap:.65rem;min-width:0;overflow-wrap:anywhere}
   h1,h2,p,dl,dd{margin:0}h1{font-size:clamp(1.35rem,3vw,1.75rem);line-height:1.2;letter-spacing:-.025em}h2{font-size:1.05rem;line-height:1.3}
   .task-header{display:grid;gap:.3rem;justify-items:start}.task-header p,.muted,.count,.read-status,.empty{color:var(--muted);font-size:.85rem}
   button,a{font:inherit}button{max-width:100%;display:inline-flex;align-items:center;justify-content:center;gap:.45rem;padding:.4rem .7rem;border:1px solid var(--line);border-radius:var(--radius-sm);background:var(--panel);color:var(--text);font-size:.85rem;cursor:pointer}button:disabled{opacity:.55;cursor:default}
   a,.back{color:var(--accent);text-underline-offset:.2em;display:inline-flex;align-items:center;gap:.3rem}.back{padding-inline-start:0;border:0;background:transparent}
   .progress-heading,.work-heading,.section-header,.decision{display:flex;align-items:baseline;justify-content:space-between;gap:.4rem 1rem;flex-wrap:wrap}.progress-heading{justify-content:end;font-size:.8rem;color:var(--muted);margin-bottom:.3rem}
-  .phone-progress{display:none}.path,.history-rows,.work,.steps,.results,.checks,.journal-lines{list-style:none;margin:0;padding:0}
+  .phone-progress{display:none}.path,.work,.steps,.results,.checks,.journal-lines{list-style:none;margin:0;padding:0}
   .path{display:flex;gap:.3rem}.path li{flex:1;min-width:0;border-top:3px solid var(--line);padding-top:.3rem;color:var(--muted);font-size:.8rem}.path .done{border-color:var(--status-ok);color:var(--text)}.path .done b{color:var(--status-ok)}.path .current{border-color:var(--status-running);color:var(--status-running);font-weight:700}
   .path .stopped{border-color:var(--status-escalated);color:var(--status-escalated);font-weight:700}.path .stopped b{margin-inline-end:.25rem}
   .sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
-  .card,.history-rows{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);min-width:0}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);min-width:0}
   .now{--tone:var(--status-running);padding:clamp(.75rem,2.5vw,1.25rem);border-inline-start:4px solid var(--tone);font-size:.9rem}.now h2{font-size:clamp(1.1rem,2.5vw,1.35rem)}.now>p{margin-top:.45rem}.section-header{margin-bottom:.5rem}.eyebrow{font-size:.75rem;font-weight:700;color:var(--muted)}
   .badge{font-weight:650;color:var(--tone,var(--muted))}.ok{--tone:var(--status-ok)}.attention{--tone:var(--status-escalated)}.fail{--tone:var(--status-fail)}.busy{--tone:var(--status-running)}.quiet{--tone:var(--muted)}
-  .work li,.results li{padding:.45rem 0;border-top:1px solid var(--line)}.work-heading>span,.round-time,.step>span:last-child{font-variant-numeric:tabular-nums}.work-heading>span{color:var(--muted)}.activity{color:var(--muted)}.activity strong{color:var(--tone)}
+  .work li,.results li{padding:.45rem 0;border-top:1px solid var(--line)}.work-heading>span,.cell-time,.number,.step>span:last-child{font-variant-numeric:tabular-nums}.work-heading>span{color:var(--muted)}.activity{color:var(--muted)}.activity strong{color:var(--tone)}
   .now .next{border-top:1px solid var(--line);margin-top:.65rem;padding-top:.6rem}.next strong{color:var(--muted)}.question{font-size:1.05rem;font-weight:650}.verbatim{white-space:pre-wrap}.command{display:flex;align-items:center;gap:.65rem;flex-wrap:wrap;margin-top:.65rem}.command code{background:var(--panel-raised);padding:.25rem .45rem;border-radius:var(--radius-sm)}
   .meter{display:flex;gap:.3rem;margin:.65rem 0 .35rem}.meter span{flex:1;height:.45rem;border-radius:var(--radius-sm);background:var(--panel-raised)}.meter .tested{background:var(--accent)}.meter .reported{background:var(--accent-soft);border:1px solid var(--accent)}.meter .next-slot{border:1px dashed var(--muted)}.results{margin-top:.45rem}
-  .history{margin-top:.45rem}.history-rows>li+li{border-top:1px solid var(--line)}.decision{padding:.65rem 1rem;background:var(--accent-surface);font-size:.85rem}.decision strong{color:var(--accent)}.decision span{color:var(--muted)}
+  .decision{justify-content:start;padding:.25rem .6rem;background:var(--accent-surface);font-size:.8rem}.decision strong{color:var(--accent)}.decision span{color:var(--muted)}
+  .identity{color:var(--muted);font-size:.85rem;border-inline-start:4px solid var(--project);padding-inline-start:.5rem}.identity .project{color:var(--project);font-weight:650}
+  .numbers{display:grid;grid-template-columns:repeat(auto-fit,minmax(7.5rem,1fr));gap:.5rem}.numbers>div{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:.55rem .7rem;min-width:0}.number{font-size:1.1rem;font-weight:700;line-height:1.3}.detail{color:var(--muted);font-size:.75rem}
+  .only{display:inline-flex;align-items:center;gap:.4rem;font-size:.85rem;margin-inline-start:auto}.only input{min-height:auto;accent-color:var(--accent)}
+  .grid-wrap{overflow-x:auto}.grid{width:100%;border-collapse:collapse;font-size:.75rem;line-height:1.35;text-align:start}.grid th,.grid td{padding:.25rem .4rem;vertical-align:top;text-align:start;overflow-wrap:normal}.grid thead th{color:var(--muted)}.round-row{border-top:1px solid var(--line)}.round-row>th{white-space:nowrap}.round-row>th small{display:block;font-weight:400;color:var(--muted)}.grid .decision-row td{padding:0;border-top:1px solid var(--line)}.grid .reason-row td{padding-block:0 .15rem}
+  button.cell{display:grid;gap:0;justify-content:stretch;justify-items:start;text-align:start;width:100%;padding:.1rem .3rem;font-size:.75rem}button.cell[aria-pressed=true]{border-color:var(--accent);background:var(--accent-soft)}.cell-step{white-space:nowrap}.cell-time{color:var(--muted)}
+  .round-reason{contain:inline-size}.round-reason summary{padding:0;min-height:1.5rem;font-weight:400;font-size:.75rem}.round-reason summary>span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.round-reason .context{display:inline}.round-reason[open] .context{display:none}.round-reason p{padding-bottom:.35rem}.picked{margin-top:.6rem;padding:.75rem 0 0}.picked>header{padding:0 1rem}.picked>.check-evidence{width:auto;margin:0 1rem .65rem}.passed-stage{text-transform:capitalize;color:var(--muted)}.picked h3{margin:0;font-size:.95rem}
+  .problems-only .passed{opacity:.55}.problems-only .passed .passed{opacity:1}.problems-only .passed:hover,.problems-only .passed:focus-visible,.problems-only .passed:focus-within,.problems-only button:focus-visible .passed{opacity:1}
+  .journal-controls{display:flex;gap:.75rem;flex-wrap:wrap;margin-bottom:.5rem}.journal-controls label{display:flex;align-items:center;gap:.45rem;color:var(--muted);font-size:.8rem}.journal-controls input,.journal-controls select{border:1px solid var(--line);border-radius:var(--radius-sm);background:var(--bg);color:var(--text);padding:.35rem .6rem;min-width:0}.pager{display:flex;gap:.5rem;flex-wrap:wrap;align-items:center;justify-content:flex-end;margin-top:.5rem}.pager span{margin-inline-end:auto;color:var(--muted);font-size:.8rem}.pager [aria-disabled=true]{opacity:.55;cursor:default}
   summary{display:flex;align-items:center;gap:.6rem;padding:.65rem 0;min-height:2.5rem;list-style:none;cursor:pointer;font-size:.85rem;font-weight:650}summary::-webkit-details-marker{display:none}summary>span:first-of-type{flex:1;min-width:0}summary :global(svg){flex-shrink:0;color:var(--accent)}details[open]>summary :global(.chevron){transform:rotate(180deg)}
-  .round-summary{display:grid;grid-template-columns:minmax(5rem,8rem) minmax(0,1fr) auto auto;gap:.5rem 1rem;padding:.75rem 1rem;align-items:start}.round-title small{display:block;font-weight:400;color:var(--muted)}.round-result{min-width:0}.context{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;color:var(--muted);font-weight:400}.round-time{white-space:nowrap;color:var(--muted)}
-  .bars{display:block;position:relative;background:var(--bg);height:calc(var(--tracks) * 5px);margin-top:.35rem}.bars span{position:absolute;height:4px;border-radius:var(--radius-sm);background:var(--neutral)}.bars [data-step=Build]{background:var(--accent)}.bars [data-step=Checks]{background:color-mix(in srgb,var(--accent) 65%,var(--panel))}.bars [data-step=Review]{background:color-mix(in srgb,var(--neutral) 65%,var(--panel))}.bars [data-step='Final review']{background:color-mix(in srgb,var(--accent) 45%,var(--neutral))}
-  .full-reason,.steps{padding:0 1rem .65rem}.full-reason,.steps,.evidence{font-size:.85rem}.steps li{padding:.5rem 0;border-top:1px solid var(--line)}.steps p{color:var(--muted)}.step{display:grid;align-items:baseline;grid-template-columns:minmax(5rem,8rem) minmax(0,1fr) auto;gap:.3rem .8rem}.step>strong,.seat-picker button{text-transform:capitalize}.exact{padding:0;margin-top:.65rem}
+  .context{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;color:var(--muted);font-weight:400}
+  .steps{padding:0 1rem .65rem}.steps,.evidence{font-size:.85rem}.steps li{padding:.5rem 0;border-top:1px solid var(--line)}.steps p{color:var(--muted)}.step{display:grid;align-items:baseline;grid-template-columns:minmax(5rem,8rem) minmax(0,1fr) auto;gap:.3rem .8rem}.step>strong,.seat-picker button{text-transform:capitalize}.exact{padding:0;margin-top:.65rem}
   .evidence{padding:.15rem 1rem}.evidence>summary{color:var(--accent)}.evidence[open]{padding-bottom:1rem}.check-evidence{width:100%;min-width:0}.check-evidence summary{color:var(--accent);font-weight:400}.checks li{display:flex;flex-wrap:wrap;justify-content:space-between;gap:.2rem 1rem;font-size:.85rem}.checks p,.checks ul{width:100%}.checks ul li{display:list-item;list-style:disc;padding:0;border:0}.open-notes ul{margin:0 0 .6rem;padding-inline-start:1.25rem}
   pre{white-space:pre-wrap;max-width:100%;overflow-wrap:anywhere;margin:0 0 1rem;padding:1rem;background:var(--panel-raised);border-radius:var(--radius-sm);font:.8rem/1.6 var(--mono)}.seat-picker{display:flex;gap:.5rem;flex-wrap:wrap;margin:.6rem 0}.seat-picker [aria-pressed=true]{border-color:var(--accent);color:var(--accent);background:var(--accent-soft)}.seat-facts{display:flex;gap:1rem;flex-wrap:wrap;padding:.75rem;background:var(--panel-raised);margin-bottom:.65rem}dt{font-size:.8rem;color:var(--muted)}.read-error,.data-warning{padding:.65rem;border-inline-start:3px solid var(--status-escalated);background:var(--panel-raised);margin-bottom:.5rem}.read-status{margin-bottom:.5rem}.recording,.journal-lines li,.coverage dl>div{border-top:1px solid var(--line)}.journal-lines li,.coverage dl>div{display:flex;gap:.5rem 1rem;padding:.6rem 0}.event-number{font:.75rem/1.6 var(--mono);color:var(--muted);min-width:1.5rem}.event-stage{margin-inline-start:.65rem;color:var(--muted)}.coverage p{color:var(--muted);margin-bottom:.5rem}
   @media(hover:hover){button:not(:disabled):hover,summary:hover{background:var(--panel-raised)}}
   @media(width < 680px){
     .lean-detail{padding-top:.75rem;gap:.75rem}.progress-heading{justify-content:space-between}.phone-progress{display:block;color:var(--text)}
     .path li{padding:0;border-top-width:4px;border-radius:var(--radius-sm)}.path li>span{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}.path .current{border-top-width:6px}.path .done{border-top-style:double}
-    .round-summary{grid-template-columns:minmax(0,1fr) auto auto;gap:.35rem .6rem}.round-result{grid-column:1/-1;grid-row:2}.step{grid-template-columns:minmax(0,1fr) auto}.step>.badge{grid-row:2;grid-column:1/-1}
+    .round-reason{position:sticky;inset-inline-start:.4rem;width:calc(100vw - 3rem)}.decision{position:sticky;inset-inline-start:0;width:max-content;max-width:calc(100vw - 2rem)}
+    .step{grid-template-columns:minmax(0,1fr) auto}.step>.badge{grid-row:2;grid-column:1/-1}
   }
   :global([dir=rtl]) .back :global(svg){transform:scaleX(-1)}
 </style>

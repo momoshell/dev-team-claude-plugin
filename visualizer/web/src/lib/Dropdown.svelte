@@ -14,8 +14,12 @@
   let root = $state(null)
   let menuId = `dropdown-${Math.random().toString(36).slice(2)}`
   let open = $state(false)
-  let activeIndex = $state(0)
+  // The highlight follows its option, so a list that changes under an open menu cannot move or lose it.
+  let activeValue = $state.raw()
+  let activeIndex = $derived(Math.max(0, options.findIndex((option) => Object.is(option.value, activeValue))))
   let menuStyle = $state('')
+  // A long menu scrolls to a highlight the keyboard moved. The pointer's own highlight is already in view.
+  let byKey = true
   let selected = $derived(options.find((option) => Object.is(option.value, value)) || null)
 
   function close() { open = false }
@@ -35,13 +39,14 @@
   async function show(direction = 0) {
     if (disabled || !options.length) return
     const selectedIndex = options.findIndex((option) => Object.is(option.value, value))
-    activeIndex = selectedIndex >= 0 ? selectedIndex : direction < 0 ? options.length - 1 : 0
+    activeValue = options[selectedIndex >= 0 ? selectedIndex : direction < 0 ? options.length - 1 : 0].value
+    byKey = true
     open = true
     await tick()
     placeMenu()
   }
   function choose(option) {
-    if (option?.disabled) return
+    if (!option || option.disabled) return
     value = option.value
     onchange(option.value)
     close()
@@ -49,6 +54,7 @@
   }
   function keydown(event) {
     if (disabled) return
+    byKey = true
     if (event.key === 'Escape') { close(); return }
     if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault()
@@ -59,10 +65,15 @@
     if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp' && event.key !== 'Home' && event.key !== 'End') return
     event.preventDefault()
     if (!open) { void show(event.key === 'ArrowUp' || event.key === 'End' ? -1 : 1); return }
-    if (event.key === 'Home') activeIndex = 0
-    else if (event.key === 'End') activeIndex = options.length - 1
-    else activeIndex = (activeIndex + (event.key === 'ArrowDown' ? 1 : -1) + options.length) % options.length
+    const next = event.key === 'Home' ? 0 : event.key === 'End' ? options.length - 1
+      : (activeIndex + (event.key === 'ArrowDown' ? 1 : -1) + options.length) % options.length
+    activeValue = options[next]?.value
   }
+
+  $effect(() => {
+    activeIndex
+    if (open && byKey) root?.querySelector('.dropdown-menu .active')?.scrollIntoView({ block: 'nearest' })
+  })
 
   $effect(() => {
     if (typeof document === 'undefined') return
@@ -86,7 +97,7 @@
   {#if open}
     <div class="dropdown-menu" id={menuId} role="listbox" aria-label={ariaLabel} style={menuStyle}>
       {#each options as option, index (option.value)}
-        <button id={`${menuId}-option-${index}`} type="button" role="option" aria-selected={Object.is(option.value, value)} class:active={index === activeIndex} class:selected={Object.is(option.value, value)} disabled={option.disabled} onpointerenter={() => activeIndex = index} onclick={() => choose(option)}>
+        <button id={`${menuId}-option-${index}`} type="button" role="option" aria-selected={Object.is(option.value, value)} class:active={index === activeIndex} class:selected={Object.is(option.value, value)} disabled={option.disabled} onpointerenter={() => { byKey = false; activeValue = option.value }} onclick={() => choose(option)}>
           <span>{option.label}</span>{#if Object.is(option.value, value)}<b aria-hidden="true">✓</b>{/if}
         </button>
       {/each}

@@ -22,6 +22,8 @@ function prDetail(row) {
   return detail
 }
 
+export const leanOverlapDetail = (row) => parts(row.choice, Array.isArray(row.mergeOrder) && row.mergeOrder.length ? `merge order: ${row.mergeOrder.join(' → ')}` : row.choice === 'accept' ? 'merge order not recorded' : null) || 'overlap decision not recorded'
+
 const namedDetails = new Map([
   ['claude_compaction', (row) => parts(row.claude_compaction?.role, row.claude_compaction?.turn_id)],
   ['scout_nudge', (row) => parts(row.role, row.scout_nudge?.reads != null ? `${row.scout_nudge.reads} reads` : null, row.scout_nudge?.directories != null ? `${row.scout_nudge.directories} directories` : null)],
@@ -38,7 +40,7 @@ const eventDetails = new Map([
   ['finish-ready', (row) => parts(row.status, row.head) || 'finish details not recorded'],
   ['finish-decision', (row) => parts(row.choice) || 'choice not recorded'],
   ['memory-empty', (row) => parts(row.role, row.reason) || 'memory reason not recorded'],
-  ['lane-overlap-decision', (row) => parts(row.choice, Array.isArray(row.mergeOrder) && row.mergeOrder.length ? `merge order: ${row.mergeOrder.join(' → ')}` : row.choice === 'accept' ? 'merge order not recorded' : null) || 'overlap decision not recorded'],
+  ['lane-overlap-decision', leanOverlapDetail],
   ['pre-check-base-move', (row) => parts(row.from && `from ${row.from}`, row.onto && `onto ${row.onto}`, row.review && `review: ${row.review}`, typeof row.counted === 'boolean' ? (row.counted ? 'counted' : 'not counted') : null) || 'base move details not recorded'],
   ['recheck-scope', (row) => parts(row.scope && `scope: ${row.scope}`, row.review && `review: ${row.review}`, row.suite && `suite: ${row.suite}`, row.reason) || 'recheck scope not recorded'],
   ['review-reused', (row) => parts(row.role, row.tree && `tree: ${row.tree}`, row.verdict) || 'reused review details not recorded'],
@@ -132,10 +134,12 @@ export function leanStageSummary(run, journal, { lastMatched, journalError, jour
         && status === phase.status && started_at === phase.started_at && ended_at === phase.ended_at
     })
   let notice = null
-  let retained
+  // passRows are the rows the returned passes index into. A retained read's rows are never offered as `rows`,
+  // which is the current snapshot.
+  let retained, passRows
   if (!matched) {
     const cache = lastMatched?.id === run.adw_id ? lastMatched : null
-    retained = cache?.passes.length ? cache.passes : null
+    if (cache?.passes.length) { retained = cache.passes; passRows = cache.rows }
     if (readError || !journalLoading || settledMismatch || !cache) {
       const reason = fetchError ? `Could not read the journal: ${fetchError}`
         : run.journal_error ? leanRunJournalNotice(run)
@@ -172,12 +176,17 @@ export function leanStageSummary(run, journal, { lastMatched, journalError, jour
     const reason = detail?.stop ?? phase.reason
     const endRow = detail ? rows[detail.end_index ?? detail.index] : null
     const outcome = endRow?.event === 'stage-end' ? endRow.outcome : null
+    // A restart discards the build, then raises the tier (crew/loop.mjs restart).
+    const restart = detail && phase.name === 'discard'
+      ? rows.slice(detail.index + 1).find((row) => row.event === 'tier-raised' || (row.event === 'stage-start' && row.stage !== 'discard')) : null
     const envelopes = (detail?.envelope_indices ?? []).map((i) => rows[i]?.parsed).filter(Boolean)
     const summaries = [...new Set([...envelopes, outcome?.envelope, outcome?.held?.envelope, outcome?.halt?.observation?.envelope]
       .map((envelope) => envelope?.summary).filter((text) => typeof text === 'string' && text.trim()))]
     const item = { ...timing, index, name: phase.name, status: phase.status, phase, summaries, outcome, recordedChecks,
-      state: { ...timing.state, label: parts(timing.state.label, reason === timing.state.label ? null : reason, rebase) },
-      rerun: detail?.rerun, cut: detail?.cut, endIndex: detail?.end_index,
+      // A CI wait that hands off to repair records no status (crew/checks.mjs diagnoseCi): its required checks failed.
+      state: outcome?.repair ? { label: ciStops['ci-red'], tone: 'fail' } : { ...timing.state, label: parts(timing.state.label, reason === timing.state.label ? null : reason, rebase) },
+      rerun: detail?.rerun, cut: detail?.cut, endIndex: detail?.end_index, openFindingsTurn: detail ? rows[detail.index]?.openFindingsTurn : undefined,
+      restart: restart?.event === 'tier-raised' ? restart : undefined,
       hidden: bookkeeping.has(phase.name) && timing.state.tone === 'ok' && timing.ms != null && !failed && !reason
         && !checks.some((check) => check.tone === 'attention' || check.tone === 'quiet') }
     if (detail) byRow.set(detail.index, item)
@@ -185,7 +194,7 @@ export function leanStageSummary(run, journal, { lastMatched, journalError, jour
   })
   if (!matched) {
     const passes = items.length ? [{ index: -1, label: 'Ungrouped stages', groups: [{ number: 0, label: 'Recorded stages', items }] }] : []
-    return { matched, items, passes: retained ?? passes, notice, readError: Boolean(readError) }
+    return { matched, items, passes: retained ?? passes, passRows, notice, readError: Boolean(readError) }
   }
 
   // A detached return can append stage or stop rows before its parent's decision.
@@ -199,7 +208,7 @@ export function leanStageSummary(run, journal, { lastMatched, journalError, jour
   }
   const passes = []
   const startPass = (index, label, decision) => {
-    const pass = { index, label, decision, groups: [{ number: 0, label: 'Before build', items: [] }], end: null }
+    const pass = { index, label, decision, overlaps: [], groups: [{ number: 0, label: 'Before build', items: [] }], end: null }
     passes.push(pass)
     return pass
   }
@@ -210,13 +219,17 @@ export function leanStageSummary(run, journal, { lastMatched, journalError, jour
       pass = startPass(decision.index, parts(`Finish pass ${passes.length}`, decision.choice), decision)
       awaitingCi = null
     }
-    // crew finish --rebase starts with checkout rather than a finish-decision row.
-    if (row.event === 'stage-start' && row.stage === 'republish-checkout') {
-      pass = startPass(row.index, `Finish pass ${passes.length} · rebase`)
+    // crew finish --rebase starts with checkout rather than a finish-decision row. A run that died records
+    // nothing more, so what follows it is a resumed run, even before its parent writes the decision row.
+    const rebase = row.event === 'stage-start' && row.stage === 'republish-checkout'
+    if (rebase || (pass.end?.writtenLater && ['stage-start', 'finish-ready', 'verdict'].includes(row.event))) {
+      pass = startPass(row.index, parts(`Finish pass ${passes.length}`, rebase ? 'rebase' : null))
       awaitingCi = null
     }
+    if (row.event === 'lane-overlap-decision') pass.overlaps.push(row)
     if (row.event === 'verdict' && row.status === 'stopped') {
-      finishGroup({ label: parts('Stopped', row.reason), tone: 'attention', at: row.at,
+      // A run-died verdict is stamped when the death was found (crew/run-died.mjs), not when the run ended.
+      finishGroup({ label: parts('Stopped', row.reason), tone: 'attention', at: row.at, writtenLater: row.reason === 'run-died',
         summary: row.observation?.lead?.summary ?? row.observation?.envelope?.summary ?? row.observation?.question })
       awaitingCi = null
     } else if (row.event === 'finish-ready') {
@@ -226,7 +239,10 @@ export function leanStageSummary(run, journal, { lastMatched, journalError, jour
       const pr = { label: row.pr.number != null ? `PR #${row.pr.number}` : 'PR recorded', tone: 'ok', at: row.at }
       if (row.awaitingCi === true) awaitingCi = pr
       else {
-        if (!(row.actor === 'operator' && pass.groups.at(-1).end?.tone === 'attention')) finishGroup(pr)
+        const ended = pass.groups.at(-1).end
+        // crew record-pr runs whenever the operator gets to it, so its time never ends a round.
+        if (row.actor !== 'operator') finishGroup(pr)
+        else if (ended?.tone !== 'attention') finishGroup({ ...pr, at: ended?.at, writtenLater: leanTime(ended?.at) == null })
         awaitingCi = null
       }
     } else if (row.event === 'verdict' && row.status === 'done') {
@@ -238,7 +254,7 @@ export function leanStageSummary(run, journal, { lastMatched, journalError, jour
     if (leanBuildStage(item.name) && row.event === 'stage-start') pass.groups.push({ number: pass.groups.length, items: [] })
     pass.groups.at(-1).items.push(item)
   }
-  return { matched, items, rows, passes: passes.filter((pass) => pass.index !== -1 || pass.end || items.length || passes.length > 1), notice }
+  return { matched, items, rows, passRows: rows, passes: passes.filter((pass) => pass.index !== -1 || pass.end || items.length || passes.length > 1), notice }
 }
 
 export const leanBuildStage = (name) => ['build', 'suite-repair', 'ci-repair'].includes(name)
@@ -303,10 +319,17 @@ export const leanLabel = (value) => value === 'ci' ? 'CI' : value === 'ci-repair
 const budget = (value) => Number.isSafeInteger(value) && value > 0
 
 export function leanCheckStatus(check = {}) {
-  const result=check.result
+  // A green warm-up carries its status on the row itself and no result (crew/loop.mjs onOutwardWarmup).
+  const result=check.result ?? (check.check === 'outward-warmup' && check.status ? { status: check.status } : undefined)
   if(result?.accepted===true){const state=leanStageStatus(result.result?.status);return {label:`Baseline accepted · ${state.label.toLowerCase()}`,tone:state.tone==='fail'?'attention':state.tone}}
   if(result?.accepted===false)return {label:'Baseline rejected',tone:'fail'}
   if (result?.status === 'green' && ['rerun', 'base-comparison'].includes(check.action)) return { label: 'Completed', tone: 'quiet' }
+  // The loop writes outward-test only when the named test was not measured; result is just the runner's exit. An
+  // older machine sends the row without its reasons, so the check's kind decides.
+  if (check.check === 'outward-test') {
+    const reasons = [check.measurementReason, check.testReason].filter(Boolean)
+    return { label: ['Unmeasured', ...(reasons.length ? reasons : ['reason not recorded'])].join(' · '), tone: 'quiet' }
+  }
   const state = result?.status ? leanStageStatus(result.status)
     : Number.isFinite(result?.code) ? { label: `Exit code ${result.code} recorded`, tone: result.code === 0 ? 'quiet' : 'fail' }
       : { label: 'Outcome not recorded', tone: 'quiet' }
@@ -319,6 +342,18 @@ export function leanCheckStatus(check = {}) {
   }
   if (check.check === 'fast-check' && check.retry === true) state.label += ' · retry'
   return state
+}
+
+export const JOURNAL_PAGE_SIZE = 50
+// The journal lines that match, in recorded order and keeping their numbers, one page at a time.
+export function leanJournalPage(lines, { query = '', event = '', page = 1 } = {}) {
+  const needle = query.trim().toLowerCase()
+  const shown = (line) => `${leanLabel(line.event)} ${line.stage === '—' ? '' : leanLabel(line.stage)} ${line.detail ?? ''}`.toLowerCase()
+  const matches = lines.filter((line) => (!event || line.event === event) && (!needle || shown(line).includes(needle)))
+  const pages = Math.max(1, Math.ceil(matches.length / JOURNAL_PAGE_SIZE))
+  const current = Math.min(Math.max(1, page), pages)
+  return { events: [...new Set([...lines.map((line) => line.event), ...(event ? [event] : [])])].sort(), total: matches.length, pages, page: current,
+    lines: matches.slice((current - 1) * JOURNAL_PAGE_SIZE, current * JOURNAL_PAGE_SIZE) }
 }
 
 // Counts for an unreadable journal are unknown, never zero.

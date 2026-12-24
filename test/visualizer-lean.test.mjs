@@ -5,8 +5,9 @@ import { dirname, join } from 'node:path'
 import { startServer } from '../visualizer/server/server.mjs'
 import { createLeanSource } from '../crew/lean-source.mjs'
 import { taskBoard, leanStatus, tokenCell, durationCell } from '../visualizer/web/src/lib/fleet.js'
-import { leanCheckStatus, leanCiPresentation, leanPullRequestUrl, leanStageStatus, leanView } from '../visualizer/web/src/lib/lean.js'
+import { leanCheckStatus, leanCiPresentation, leanPullRequestUrl, leanStageStatus, leanStageSummary, leanView } from '../visualizer/web/src/lib/lean.js'
 import { leanLaneNow } from '../visualizer/web/src/lib/lean-now.js'
+import { createJournalSource } from '../visualizer/server/journal-source.mjs'
 import { scratchDir } from './helpers.mjs'
 
 const jsonl = (rows) => rows.map((row) => JSON.stringify(row)).join('\n') + '\n'
@@ -218,6 +219,11 @@ test('an archived lane with no terminal row reads stopped, never running, in lis
     assert.deepEqual([live.status, live.reason, live.running], ['running', null, true])
     assert.deepEqual([stopped.status, stopped.reason, stopped.running], ['stopped', 'seat-unmeasured', false])
     assert.equal(taskBoard(runs, { showArchived: true }).counts.open, 1)
+    const tagged = runs.map((run) => ['x-open', 'w-live'].includes(run.task_slug) ? { ...run, machine: 'peer' } : run)
+    const peers = [{ name: 'peer', readable: true }, { name: 'gone', readable: false }, { name: 'idle', readable: true }]
+    const counts = (options) => taskBoard(tagged, { peers, ...options }).machines?.map(({ key, count }) => [key, count])
+    assert.deepEqual(counts({}), [['all', 2], ['local', 1], ['remote:peer', 1], ['remote:gone', null], ['remote:idle', 0]])
+    assert.deepEqual(counts({ showArchived: true }), [['all', 5], ['local', 3], ['remote:peer', 2], ['remote:gone', null], ['remote:idle', 0]])
   } finally { rmSync(sandbox, { recursive: true, force: true }) }
 })
 
@@ -236,6 +242,10 @@ test('a run that died keeps the stage it died in open, whether the death is infe
     for (const [name, journal] of [['inferred', rows], ['journaled', [...rows, death]]]) put(join(lane(crewRoot, name, journal), 'task', 'run.pid'), '42\n')
     // A finish run can write its first stage before the return decision row: the death ends that pass again.
     lane(crewRoot, 'returned', [...rows, death, row(10, { event: 'stage-start', stage: 'base-paths' }), row(11, { event: 'finish-decision', choice: 'return', launchedAt: 9, notesSha256: null })])
+    lane(crewRoot, 'resumed', [...rows, death, row(10, { event: 'stage-start', stage: 'base-paths' }), row(11, { event: 'stage-end', stage: 'base-paths', outcome: { status: 'green' } })])
+    // An operator records the PR long after a done verdict that carries no time.
+    lane(crewRoot, 'recorded', [row(0, { event: 'run-start' }), row(1, { event: 'stage-start', stage: 'build' }), row(2, { event: 'stage-end', stage: 'build', outcome: { envelope: { status: 'done' } } }),
+      { event: 'verdict', stage: null, status: 'done' }, row(500, { event: 'pr', actor: 'operator', pr: { number: 7 } })])
     const runs = createLeanSource({ crewRoot, alive: () => false, visualizerDetail: true }).listRuns()
     const returned = runs.find((r) => r.task_slug === 'returned')
     assert.deepEqual(returned.phases.filter(({ id }) => returned.open_phase_ids.includes(id)).map(({ name }) => name), ['base-paths'])
@@ -245,6 +255,16 @@ test('a run that died keeps the stage it died in open, whether the death is infe
       assert.deepEqual(run.phases.filter(({ id }) => run.open_phase_ids.includes(id)).map(({ name }) => name), ['outward-check'], name)
       assert.equal(leanLaneNow(run, [], { matched: true, items: [], passes: [], rows: [] }, at + 600_000).path.stopped, 'Final review', name)
     }
+    // The verdict's time is when the death was found, so it never ends the round, before or after a return.
+    const journals = createJournalSource({ crewRoot, lean: createLeanSource({ crewRoot }) })
+    for (const name of ['journaled', 'returned', 'resumed']) {
+      const run = runs.find((r) => r.task_slug === name)
+      const dead = leanLaneNow(run, [], leanStageSummary(run, journals.readJournal(run)), at + 600_000).history.find((r) => r.state?.label === 'Stopped · run-died')
+      assert.deepEqual([dead.end, dead.unended, dead.partial, dead.span], [null, true, true, 180_000], name)
+    }
+    const recorded = runs.find((r) => r.task_slug === 'recorded')
+    const [round] = leanLaneNow(recorded, [], leanStageSummary(recorded, journals.readJournal(recorded)), at + 600_000).history
+    assert.deepEqual([round.state.label, round.end, round.unended, round.partial, round.span], ['PR #7', null, true, true, 60_000])
   } finally { rmSync(sandbox, { recursive: true, force: true }) }
 })
 

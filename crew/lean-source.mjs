@@ -6,7 +6,7 @@ import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { baseCiCheck, stateless, supersededReturn } from './lean-journal-order.mjs'
 import { deadRun, probeAlive } from './run-pid.mjs'
 import { deriveMembers, MAX_OUTWARD_CHECKS } from './protocols.mjs'
-import { isObject, LANE, validOid, within } from './lane-core.mjs'
+import { githubRepo, isObject, LANE, validOid, within } from './lane-core.mjs'
 import { CHECK_REASONS, CI_TIMEOUT_DEFAULT_MS, MAX_CI_REPAIRS, validTimeout } from './checks.mjs'
 
 const LEAN_SPEC_FILE = 'lean.json'
@@ -38,6 +38,28 @@ const phaseRows = (rows) => rows.filter((row) => row.event !== 'start-locator' &
 // Seat stages follow the stage(...seatTurn(...)) calls in crew/loop.mjs.
 const SEAT_STAGES = { plan: 'planner', replan: 'planner', build: 'builder', 'suite-repair': 'builder', 'ci-repair': 'builder', conflict: 'builder', review: 'reviewer', 'outward-review': 'reviewer', 'outward-check': 'reviewer', lead: 'lead', 'second-review': 'tech-lead' }
 const BILLED_FIELDS = ['billed_input_tokens', 'billed_output_tokens', 'billed_cache_write_tokens', 'billed_cache_read_tokens']
+
+// The title line the run brief writes after its front matter; the same words inside the quoted ask are not it.
+const ISSUE_TITLE = /^# Task\r?\n(?:<!-- crew:bound-issue #\d+ -->\r?\n)?\r?\n[^\S\r\n]*---[^\S\r\n]*\r?\n[\s\S]*?\r?\n[^\S\r\n]*---[^\S\r\n]*\r?\nIssue title: ([^\r\n]+)/
+const PROJECT_RECORD = /[\\/]projects[\\/]github\.com[\\/]([A-Za-z0-9_.-]+)[\\/]([A-Za-z0-9_.-]+)[\\/]?$/
+const REPO_NAME = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
+
+// `owner/repo` in lower case, or null. Also used on rows another machine sent.
+export const projectSlug = (value) => typeof value === 'string' && REPO_NAME.test(value)
+  && !value.split('/').some((part) => part === '.' || part === '..') ? value.toLowerCase() : null
+
+// Display fields from what the lane saved. Missing or unreadable evidence is null.
+function presentation(spec, pr, baseRepository) {
+  const title = typeof spec.brief === 'string' ? ISSUE_TITLE.exec(spec.brief)?.[1].trim() : null
+  const issue = Array.isArray(spec.closes) ? spec.closes[0] : null
+  const record = typeof spec.projectDir === 'string' ? PROJECT_RECORD.exec(spec.projectDir) : null
+  const pull = typeof pr?.url === 'string' ? /^(.+)\/pull\/\d+$/.exec(pr.url)?.[1] : null
+  return {
+    issue_title: title || null,
+    issue_number: Number.isSafeInteger(issue) && issue > 0 ? issue : null,
+    project_slug: projectSlug(record ? `${record[1]}/${record[2]}` : null) ?? projectSlug(pull ? githubRepo(pull) : null) ?? projectSlug(baseRepository),
+  }
+}
 
 function sideUsage(rows, getUsage) {
   if (!rows.length) return null
@@ -463,7 +485,9 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
           ...(row.check === 'ci' && nonEmpty(row.action) ? { action: row.action } : {}),
           ...(row.check === 'proof' && validTimeout(row.timeoutMs) ? { timeoutMs: row.timeoutMs } : {}),
           ...(row.check === 'proof' && validTimeout(row.retryOfTimeoutMs) ? { retryOfTimeoutMs: row.retryOfTimeoutMs } : {}),
-          ...(row.check === 'fast-check' && row.retry === true ? { retry: true } : {}) }
+          ...(row.check === 'fast-check' && row.retry === true ? { retry: true } : {}),
+          ...(row.check === 'outward-test' && nonEmpty(row.measurementReason) ? { measurementReason: row.measurementReason } : {}),
+          ...(row.check === 'outward-test' && nonEmpty(row.testReason) ? { testReason: row.testReason } : {}) }
         if (phase) phase.checks.push(check)
         else addPhase(row, { id: phases.length + 1, name: stage, status: 'running', checks: [check], started_at: null, ended_at: null })
       } else if (row.event === VERDICT_EVENT && stage && !phases.some((entry) => entry.name === stage)) {
@@ -708,7 +732,8 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
       latest_stage, open_stages, status, reason, running, phases, seats, pr, hand_finished, pr_actor,
       ...(includeStopText ? { stop_summary: chain ?? stop?.summary ?? null, stop_question: chain ? null : stop?.question ?? null } : {}),
       ...(visualizerDetail ? { suite_gate: found.spec.suiteGate ?? null, activity_by_role: Object.fromEntries(activity), open_phase_ids,
-        process_alive: state.process_alive, decision_at: rowTime(decision?.at), max_outward_checks: MAX_OUTWARD_CHECKS } : {}),
+        process_alive: state.process_alive, decision_at: rowTime(decision?.at), max_outward_checks: MAX_OUTWARD_CHECKS,
+        ...presentation(found.spec, pr, baseCheck?.repository) } : {}),
       ...(chain ? { overlap_chained: true } : {}),
       ...(rows.some(fastCheckTimedOut) ? { warning: FAST_CHECK_TIMEOUT_WARNING } : {}),
       ...(mergeOrders.length ? { merge_orders: mergeOrders } : {}),

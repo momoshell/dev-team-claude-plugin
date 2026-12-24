@@ -4,7 +4,7 @@
   import { summarizeBaseCi } from './lib/base-ci-summary.js'
   import { getHealth, getSessions } from './lib/api.js'
   import { sessionsFeedState } from './lib/activity.js'
-  import { attentionBreakdown, leanStatus, taskBoard } from './lib/fleet.js'
+  import { attentionBreakdown, leanStatus, taskBoard, leanTitle } from './lib/fleet.js'
   import { leanHttpUrl } from './lib/lean.js'
   import { leanTabState } from './lib/lean-now.js'
   import { createRefreshLoop, journalPulse } from './lib/live.js'
@@ -48,7 +48,7 @@
   let attentionSummary = $derived(attentionBreakdown(attentionRows))
   // Equal lane names on two machines are two lanes, and the summary tells lanes apart by name.
   let baseCi = $derived(summarizeBaseCi(runs.filter((run) => run.archived !== true).map((run) => run.machine ? { ...run, task_slug: `${run.task_slug} on ${run.machine}` } : run)))
-  let pageTitle = $derived(selectedRun?.source === 'lean' ? `${leanTabState(selectedRun)} · ${selectedRun.goal || 'Task'}` : route.view === 'agents' ? 'Agents · Factory' : route.view === 'skills' ? 'Skills · Factory' : 'Tasks · Factory')
+  let pageTitle = $derived(selectedRun?.source === 'lean' ? `${leanTabState(selectedRun)} · ${leanTitle(selectedRun)}` : route.view === 'agents' ? 'Agents · Factory' : route.view === 'skills' ? 'Skills · Factory' : 'Tasks · Factory')
 
   $effect(() => subscribeHash((next) => route = next))
   $effect(() => {
@@ -216,7 +216,7 @@
     {#if attentionRows.length}
       <div class="attention-notice"><div><strong>{attentionSummary.total} runs to review</strong><p>{attentionSummary.text} · unarchived history</p></div><button onclick={focusActivity}>Review tasks →</button></div>
     {/if}
-    {#if !lastRead && !error}<p role="status">Loading task history…</p>{:else}<TaskList {runs} remotes={remoteFeeds} localCount={feedSources?.lean.runs ?? null} onopen={openRun} focus={taskFocus} />{/if}
+    {#if !lastRead && !error}<p role="status">Loading task history…</p>{:else}<TaskList {runs} remotes={remoteFeeds} localCount={feedSources?.lean.runs ?? null} nowMs={lastRead} onopen={openRun} focus={taskFocus} />{/if}
   </main>
 {/if}
 

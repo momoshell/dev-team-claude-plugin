@@ -1,21 +1,23 @@
-import { ciStops, leanBuildStage, leanCiLabel, leanLabel, leanOpenPhases, leanPhaseOpen, leanPhaseTiming, leanRunActive, leanStageStatus } from './lean.js'
+import { tokenCell } from './fleet.js'
+import { ciStops, leanBuildStage, leanCheckStatus, leanCiLabel, leanLabel, leanOpenPhases, leanOverlapDetail, leanPhaseOpen, leanPhaseTiming, leanRunActive, leanStageStatus } from './lean.js'
 import { formatLaneDuration, leanTime } from './timeline.js'
 
 const steps = ['Plan', 'Build', 'Checks', 'Review', 'Final review', 'Pull request', 'CI']
+// stage → progress step, heading on the lane page, short words for the task list
 const work = {
-  plan: ['Plan', 'Planning the change'], replan: ['Plan', 'Revising the plan'],
-  build: ['Build', 'Building the change'], 'suite-repair': ['Build', 'Fixing the failing project suite'],
-  conflict: ['Build', 'Resolving a rebase conflict'], 'ci-repair': ['Build', 'Repairing CI failures'],
-  'fast-check': ['Checks', 'Running the fast check'], 'base-fast-check': ['Checks', 'Checking the base branch'],
-  proof: ['Checks', 'Testing the change against the old code'], suite: ['Checks', 'Running the project suite'],
-  review: ['Review', 'Reviewing the change'], 'second-review': ['Review', 'Reviewing the change with the tech lead'],
-  lead: ['Review', 'Deciding how the lane should continue'],
-  'outward-review': ['Final review', 'Looking for problems beyond the change'],
-  'outward-check': ['Final review', 'Testing the problems the final review reported'],
-  'outward-rerun': ['Final review', 'Retesting confirmed problems after the fix'],
-  commit: ['Pull request', 'Recording the change'], publish: ['Pull request', 'Publishing the pull request'],
-  'republish-checkout': ['Pull request', 'Preparing to update the pull request'],
-  ci: ['CI', 'Waiting for CI on the pull request'],
+  plan: ['Plan', 'Planning the change', 'Planning'], replan: ['Plan', 'Revising the plan', 'Revising the plan'],
+  build: ['Build', 'Building the change', 'Building'], 'suite-repair': ['Build', 'Fixing the failing project suite', 'Fixing the suite'],
+  conflict: ['Build', 'Resolving a rebase conflict', 'Resolving a conflict'], 'ci-repair': ['Build', 'Repairing CI failures', 'Repairing CI'],
+  'fast-check': ['Checks', 'Running the fast check', 'Fast check'], 'base-fast-check': ['Checks', 'Checking the base branch', 'Checking the base'],
+  proof: ['Checks', 'Testing the change against the old code', 'Proving tests'], suite: ['Checks', 'Running the project suite', 'Running the suite'],
+  review: ['Review', 'Reviewing the change', 'Reviewing'], 'second-review': ['Review', 'Reviewing the change with the tech lead', 'Second review'],
+  lead: ['Review', 'Deciding how the lane should continue', 'Lead deciding'],
+  'outward-review': ['Final review', 'Looking for problems beyond the change', 'Final review'],
+  'outward-check': ['Final review', 'Testing the problems the final review reported', 'Testing findings'],
+  'outward-rerun': ['Final review', 'Retesting confirmed problems after the fix', 'Retesting'],
+  commit: ['Pull request', 'Recording the change', 'Committing'], publish: ['Pull request', 'Publishing the pull request', 'Publishing'],
+  'republish-checkout': ['Pull request', 'Preparing to update the pull request', 'Preparing the update'],
+  ci: ['CI', 'Waiting for CI on the pull request', 'Waiting for CI'],
 }
 const stageWork = (name) => Object.hasOwn(work, name) ? work[name] : ['Checks', `Running ${leanLabel(name)}`]
 const stageStarted = (phase) => phase.recorded_start !== false
@@ -69,6 +71,20 @@ function stopIndex(run, phases, passStart, rows) {
 }
 
 export const leanTabState = (run) => laneState(run, leanOpenPhases(run))
+
+const buildRounds = (run) => (run.phases ?? []).filter((phase) => leanBuildStage(phase.name) && stageStarted(phase)).length
+
+// The task list's line: current work, round and how long the step has run. Null leaves the latest stage,
+// for a lane that is not running and for one from a machine that recorded no open stages.
+export function leanActivityLine(run, nowMs) {
+  if (!leanRunActive(run)) return null
+  const phase = steering(leanOpenPhases(run)).at(-1)
+  if (!phase && (!Array.isArray(run.open_stages) || run.open_stages.length)) return null
+  const rounds = buildRounds(run), round = rounds ? `round ${rounds}` : 'no build round yet'
+  if (!phase) return `Between steps · ${round}`
+  const ms = stageStarted(phase) ? leanPhaseTiming(run, phase, nowMs).ms : null
+  return `${work[phase.name]?.[2] ?? stageWork(phase.name)[1]} · ${round} · ${formatLaneDuration(ms) ?? 'step time not recorded'}`
+}
 
 const stageDone = (phase) => !leanPhaseOpen(phase) && (leanStageStatus(phase.status).tone === 'ok'
   || (phase.name === 'build' && phase.status === 'skipped'))
@@ -202,6 +218,14 @@ function outwardEvidence(rows, limit, before = rows.length) {
     meter: Array.from({ length: total }, (_, i) => i < (tested ?? 0) ? 'Tested' : i < reported ? 'Reported' : i === (tested ?? reported) ? 'Next' : 'Pending') }
 }
 
+const rerunNotGreen = (check) => Boolean(check?.repro?.rerun) && check.repro.rerun.state !== 'green'
+const failedReruns = (outward) => list(outward?.points).flatMap(({ item, slot, check }) => {
+  if (!rerunNotGreen(check)) return []
+  const { rerun } = check.repro
+  return [{ slot, summary: item.summary,
+    label: rerun.state === 'red' ? 'Still failing' : 'Rerun not measured', tone: rerun.state === 'red' ? 'fail' : 'quiet', detail: rerun.reason }]
+})
+
 function journalNotes(rows, limit, before = rows.length) {
   const reviews = new Map(), findings = new Map(), blockers = new Map(), closedDocs = new Set()
   let measured = false, builder = [], publication, fixing = false
@@ -261,19 +285,67 @@ function journalNotes(rows, limit, before = rows.length) {
       ...builder.map((summary) => ({ label: 'Builder', summary }))] }
 }
 
+// The loop consults the lead (consultLead) and restarts a mechanical build (restart) from inside another stage
+// (crew/loop.mjs). What was settled there is not how the round ended: what that stage and the round did next is.
+const nestable = (name) => name === 'lead' || name === 'discard'
+const settledInside = (item, items) => nestable(item.name)
+  && items.some((other) => !nestable(other.name) && other.index < item.index && (other.open || other.end > (item.start ?? Infinity)))
+
+const restartCauses = {
+  'protected-path': 'The mechanical build touched a protected path, so it was discarded',
+  'builder-insufficient': 'The mechanical builder could not finish, so its build was discarded',
+  'lead-bounce-planner': 'The lead sent the mechanical build back to planning, so it was discarded',
+}
+// Only a restart runs a discard stage, so a tier raise alone is not one.
+function restarted(discards) {
+  const row = discards.findLast((item) => item.restart)?.restart
+  const cause = !row ? 'The build was discarded and the lane restarted'
+    : Object.hasOwn(restartCauses, row.reason) ? restartCauses[row.reason] : `The build was discarded: ${row.reason ?? 'reason not recorded'}`
+  const paths = list(row?.paths).join(', ')
+  return { state: { label: row?.to ? `Restarted as ${row.to}` : 'Restarted', tone: 'attention' }, reason: paths ? `${cause} (${paths})` : cause }
+}
+
+// A round's badge and reason come from one place, so the two cannot disagree: a recorded end, then a recorded
+// hand-off to the next build, then the last stage that did not pass. Stages that all passed do not say how a round
+// ended, so Done needs the build a plan was for. A round that simply succeeded has no reason.
+// `current` is the newest group of the newest pass, from a matched read. `next` is the group after this one in its pass.
+function roundOutcome(all, { terminal, next, running, current, stopReason, built, sentBack }) {
+  const items = all.filter((item) => !settledInside(item, all))
+  // A stage that failed and passed later in the round did not end it.
+  const cause = items.findLast((item, i) => ['fail', 'attention'].includes(item.state.tone)
+    && !items.slice(i + 1).some((later) => later.name === item.name && later.state.tone === 'ok'))
+  // A check stage has no summary, so its outcome stands in.
+  const causeReason = cause && (cause.summaries.at(-1) ?? cause.state.label)
+  // A running round has not ended, so it shows the latest of what was said.
+  if (running) return { state: { label: 'In progress', tone: 'busy' }, reason: causeReason ?? all.findLast((item) => item.summaries.length)?.summaries.at(-1) ?? null }
+  const discards = items.filter((item) => item.name === 'discard')
+  const repair = all.findLast((item) => item.outcome?.repair)
+  const ended = terminal ? { state: terminal, reason: text(terminal.summary) ?? terminal.label }
+    : discards.length && discards.every(({ state }) => state.tone === 'ok') ? restarted(discards)
+      : next?.items[0]?.openFindingsTurn ? { state: { label: 'Findings sent back', tone: 'attention' }, reason: 'Open review findings went back to the builder' }
+        : repair ? { state: repair.state, reason: repair.state.label }
+          // Not running and not ended: the lane stopped here, whatever its stages say.
+          : current ? { state: { label: 'Stopped', tone: 'attention' }, reason: stopReason }
+            : cause ? { state: cause.state, reason: causeReason }
+              : next && sentBack ? { state: { label: 'Sent back to the builder', tone: 'attention' }, reason: null }
+                : built && items.length && items.every(({ state }) => state.tone === 'ok') ? { state: { label: 'Done', tone: 'ok' }, reason: null }
+                  : { state: { label: 'Outcome not recorded', tone: 'quiet' }, reason: null }
+  return ended.state.tone === 'ok' ? { state: ended.state, reason: null } : ended
+}
+
 function history(run, summary, nowMs) {
   const out = []
   let round = 0
   const fresh = new Map(summary.items.map((item) => [item.phase.id, item]))
   for (const pass of summary.passes) {
-    if (pass.decision) out.push({ key: `decision:${pass.index}`, decision: pass.decision })
+    if (pass.decision) out.push({ key: `decision:${pass.index}`, decision: { at: pass.decision.at, label: leanLabel(pass.decision.choice) } })
     const groups = summary.matched || pass.index !== -1 || pass.label === 'Initial pass' ? pass.groups : []
     // On the first read the round boundaries from operator decisions aren't known yet.
     if (!groups.length) for (const item of pass.groups.flatMap((group) => group.items)) {
       if (!groups.length || (leanBuildStage(item.name) && stageStarted(item.phase))) groups.push({ number: Number(leanBuildStage(item.name)), items: [] })
       groups.at(-1).items.push(item)
     }
-    for (const group of groups) {
+    for (const [position, group] of groups.entries()) {
       const all = group.items.map((item) => {
         if (summary.matched || !item.open) return item
         const current = fresh.get(item.phase.id)
@@ -282,44 +354,161 @@ function history(run, summary, nowMs) {
         return { ...item, ...timing }
       })
       const terminal = group.end
-      if ((!all.length || all.every((item) => item.hidden)) && !terminal) continue
-      const items = all.filter((item) => !item.hidden).map((item) => item.name === 'outward-check' && summary.rows && item.endIndex != null
-        ? { ...item, outward: outwardEvidence(summary.rows, run.max_outward_checks, item.endIndex + 1) } : item)
+      // A stale or missing read cannot say which group the lane is in now.
+      const current = summary.matched && pass === summary.passes.at(-1) && position === groups.length - 1
+      const live = current && leanRunActive(run)
+      // The newest group shows even with only housekeeping stages so far.
+      if ((!all.length || all.every((item) => item.hidden)) && !terminal && !(current && (live || all.length))) continue
+      const items = all.filter((item) => !item.hidden).map((item) => {
+        if (!batchStage(item.name) || !summary.passRows || item.endIndex == null) return item
+        const outward = outwardEvidence(summary.passRows, run.max_outward_checks, item.endIndex + 1)
+        return item.name === 'outward-check' ? { ...item, outward } : { ...item, reruns: failedReruns(outward) }
+      })
       const number = group.number ? ++round : null
       const first = all[0]
       const label = number ? `Round ${number}` : all.some(({ name }) => stageWork(name)[0] === 'Plan') ? 'Plan' : pass.label === 'Initial pass' ? 'Before build' : pass.label
-      const relevant = all.findLast((item) => ['changes-needed', 'escalate', 'bounce'].includes(item.status))
-        ?? all.findLast((item) => ['fail', 'attention'].includes(item.state.tone))
-      const reason = text(terminal?.summary) ?? relevant?.summaries.at(-1)
-        ?? (!terminal && !relevant ? all.findLast((item) => item.summaries.length)?.summaries.at(-1) : null)
       const startValues = all.map((item) => item.start).filter(Number.isFinite)
       const endValues = [...all.map((item) => item.end), leanTime(terminal?.at)].filter(Number.isFinite)
       const start = startValues.length ? Math.min(...startValues) : null
-      const end = endValues.length ? Math.max(...endValues) : null
-      const running = all.some((item) => item.running) && !terminal
-      const span = start != null && end != null && end >= start ? end - start : null
-      const uncertain = !terminal && all.some((item) => item.open && !item.running)
-      const state = terminal ?? (running ? { label: 'In progress', tone: 'busy' }
-        : relevant?.state ?? (uncertain ? { label: 'Stopped', tone: 'attention' } : all.length && all.every(({ state }) => state.tone === 'ok')
-          ? { label: 'Done', tone: 'ok' } : { label: 'Outcome not recorded', tone: 'quiet' }))
+      // A live lane is still in its newest group between stages, unless CI has already handed it a repair.
+      const running = !terminal && (all.some((item) => item.running) || (live && !all.some((item) => item.outcome?.repair)))
+      const last = running && live ? nowMs : endValues.length ? Math.max(...endValues) : null
+      const span = start != null && last != null && last >= start ? last - start : null
+      const { state, reason } = roundOutcome(all, { terminal, next: groups[position + 1], running, current, stopReason: text(run.reason),
+        built: Boolean(groups[position + 1]) && !group.number,
+        // Without any read the groups are cut at each build, so two in a row do not show a send-back.
+        sentBack: Boolean(group.number) && !(pass.index === -1 && pass.label !== 'Initial pass') })
+      // The last stage's end is not the round's end when the lane stopped without recording one.
+      const unended = !running && !terminal && (all.some((item) => item.open) || (current && !leanRunActive(run)))
       out.push({ key: first ? `stage:${first.phase.id}` : `pass:${pass.index}`, items, label, span, duration: timeLabel(span),
-        running, state, reason, start, end, partial: all.some(({ ms }) => ms == null) })
+        running, state, reason, start, end: unended ? null : last, unended, partial: unended || all.some(({ ms }) => ms == null) })
     }
-  }
-  const scale = Math.max(1, ...out.map(({ span }) => span ?? 0))
-  const current = leanRunActive(run) ? out.findLast((row) => !row.decision) : null
-  for (const row of out) if (row.items) {
-    row.current = row === current
-    const tracks = []
-    row.bars = row.items.filter(({ ms }) => ms != null).sort((a, b) => a.start - b.start).map((item) => {
-      let track = tracks.findIndex((end) => end <= item.start)
-      if (track < 0) track = tracks.length
-      tracks[track] = item.end
-      return { id: item.phase.id, label: stageWork(item.name)[0], track, offset: 100 * (item.start - row.start) / scale, width: 100 * item.ms / scale }
-    })
-    row.tracks = tracks.length
+    // An overlap choice comes after the stop that asked for it. It starts no pass and is not a round.
+    for (const row of pass.overlaps ?? []) out.push({ key: `overlap:${row.index}`, decision: { at: row.at, label: `Lane overlap · ${leanOverlapDetail(row)}` } })
   }
   return out.reverse()
+}
+
+// Known stages outside the progress steps still belong in one of its columns. Any other name is its own column.
+const aside = {
+  paths: 'Build', 'build-paths': 'Build', 'conflict-head': 'Build', 'conflict-paths': 'Build',
+  'suite-stage': 'Checks', 'checked-tree': 'Checks', 'check-base': 'Checks', 'base-paths': 'Checks', 'base-commit': 'Checks', 'base-unstage': 'Checks', uncommit: 'Checks',
+  discard: 'Build', 'review-paths': 'Review',
+  rebase: 'Pull request', 'post-rebase-clean': 'Pull request', fetch: 'Pull request', 'publish-paths': 'Pull request', 'publish-unstage': 'Pull request',
+}
+export const leanColumn = (name) => Object.hasOwn(work, name) ? work[name][0] : Object.hasOwn(aside, name) ? aside[name] : name
+export function leanColumns(rows) {
+  const present = new Set(rows.flatMap((row) => row.items?.map((item) => leanColumn(item.name)) ?? []))
+  return [...steps.filter((step) => present.has(step)).map((step) => ({ key: step, label: step })),
+    ...[...present].filter((key) => !steps.includes(key)).map((key) => ({ key, label: leanLabel(key) }))]
+}
+
+const batchStage = (name) => name === 'outward-check' || name === 'outward-rerun'
+// A final review batch ends 'done' whatever it found. It passes when every finding was ruled out, and a
+// rerun after a fix passes when every repro it ran is green. Without its recorded checks it has not passed.
+const batchPassed = ({ name, outcome }) => !batchStage(name) || Array.isArray(outcome?.checks)
+  && outcome.checks.every((check) => name === 'outward-check' ? check?.verdict === 'refuted' : !rerunNotGreen(check))
+
+export const leanCheckPassed = (check) => leanCheckStatus(check).tone === 'ok'
+// Neither passed nor failed: a completed baseline comparison or rerun is a step toward a result, and a
+// scratch command the loop called off (crew/outward-check.mjs) never had one.
+const judged = (check) => leanCheckStatus(check).label !== 'Completed'
+  && !(['outward-warmup', 'outward-command'].includes(check.check) && (check.result?.status ?? check.status) === 'cancelled')
+
+// A passed stage: it ended well and every check it recorded did too. The loop counts a skipped required
+// check as green (crew/checks.mjs), and a CI repair carries the checks that sent it there, not its own.
+export const leanItemPassed = (item) => item.state.tone === 'ok' && batchPassed(item) && item.recordedChecks.filter(judged).every(leanCheckPassed)
+  && (item.name === 'ci-repair' || (item.phase.ci_checks ?? []).every((check) => ['pass', 'skipping'].includes(check.bucket)))
+
+// What a history cell says. A stage that ended well with a check that did not is not shown as passed, and an
+// ended batch without its recorded checks has no result to judge.
+export function leanCellState(item) {
+  const { label, tone } = item.state
+  if (batchStage(item.name) && !item.open && !Array.isArray(item.outcome?.checks)) return { label: `${label} · result not available`, tone: tone === 'ok' ? 'quiet' : tone }
+  return tone === 'ok' && !leanItemPassed(item) ? { label: `${label} · a check did not pass`, tone: 'attention' } : { label, tone }
+}
+
+// A cell is one line per step. Steps of one kind that plainly passed fold into one counted line; the panel below
+// the grid still lists each of them.
+export function leanCellLines(items) {
+  const lines = []
+  for (const item of items) {
+    const passed = leanItemPassed(item), plain = passed && !item.running && !item.rerun && !item.cut
+    const same = plain && lines.find((line) => line.plain && line.steps[0].name === item.name)
+    if (same) same.steps.push(item)
+    else lines.push({ passed, plain, steps: [item] })
+  }
+  return lines.map(({ passed, plain, steps: folded }) => {
+    const [first] = folded, cell = leanCellState(first)
+    // The mark already says a stage ended or its checks passed.
+    const words = plain ? '' : [...cell.label.split(' · ').filter((word) => !['Checks passed', 'Stage ended'].includes(word)),
+      ...(first.rerun ? ['Rerun'] : []), ...(first.cut ? ['Cut'] : [])].join(' · ')
+    const times = folded.map(({ ms }) => ms).filter(Number.isFinite)
+    const total = folded.length === 1 ? `${first.duration}${first.running && first.ms != null ? ' so far' : ''}`
+      : `${timeLabel(times.length ? times.reduce((sum, ms) => sum + ms, 0) : null)}${times.length && times.length < folded.length ? ' (partial)' : ''}`
+    return { key: first.phase.id, passed, tone: cell.tone, words: words || null, time: total,
+      name: folded.length === 1 ? leanLabel(first.name) : `${leanLabel(first.name)} ×${folded.length}` }
+  })
+}
+
+const measured = (label, value, detail = null) => ({ label, value: String(value), detail })
+const unmeasured = (label, detail) => ({ label, value: null, detail })
+
+const CI_UNMEASURED = ['ci-unmeasured', 'ci-timeout', 'ci-no-required-checks', 'ci-base-red']
+
+// A test that never ran carries a placeholder proven:false (crew/proof.mjs), so only these two reasons are a
+// verdict. Even they are none when the base side was never read (crew/loop.mjs baseProofUnmeasured) and the
+// build side did not fail.
+const PROOF_VERDICTS = ['proof-not-red-on-base', 'proof-not-green']
+const proofVerdict = ({ proven, reason, base, build }) => proven ? true
+  : !PROOF_VERDICTS.includes(reason) || (base?.state === null && build?.state !== 'red' && ['base-build-unmeasured', 'base-report-malformed'].includes(base.reason)) ? null : false
+
+// The numbers on top of the lane page. A number without evidence is null with the reason, never zero.
+export function leanKeyNumbers(run, summary, nowMs) {
+  const active = leanRunActive(run)
+  const elapsed = active ? age(run.started_at, nowMs) : run.duration_ms
+  const total = Number.isFinite(elapsed) ? measured('Total time', timeLabel(elapsed), active ? 'so far' : null)
+    : unmeasured('Total time', (active ? run.pending?.started_at : run.pending?.duration_ms) ?? 'start or end not recorded')
+
+  const skipped = run.journal_skipped_malformed
+  const broken = run.journal_error ? `The journal could not be read: ${run.journal_error}`
+    : skipped > 0 ? `${skipped} malformed journal ${skipped === 1 ? 'row was' : 'rows were'} omitted` : null
+  const rounds = broken || !run.phases?.length ? unmeasured('Rounds', broken ?? 'No stage was recorded')
+    : measured('Rounds', buildRounds(run), 'build rounds')
+
+  const rows = summary.rows
+  const gap = broken ?? (Array.isArray(rows) ? null : summary.readError ? 'The journal could not be read' : 'No matching journal read yet')
+  const checks = gap ? [] : rows.filter((row) => row.event === 'check' && row.check !== 'base-ci')
+  const proofs = checks.filter((row) => row.check === 'proof')
+  const tests = proofs.flatMap((row) => list(row.result?.rows)).filter((test) => typeof test?.proven === 'boolean')
+  // The latest verdict per test; a run without one does not overwrite it.
+  const latest = new Map()
+  for (const test of tests) {
+    const key = JSON.stringify([test.file, test.title])
+    latest.set(key, proofVerdict(test) ?? latest.get(key) ?? null)
+  }
+  const results = [...latest.values()]
+  const unread = results.filter((verdict) => verdict == null).length
+  const why = () => {
+    const { reason, base } = tests.findLast((test) => proofVerdict(test) == null) ?? {}
+    return text(PROOF_VERDICTS.includes(reason) ? base?.reason : reason) ?? text(proofs.at(-1)?.result?.reason) ?? 'reason not recorded'
+  }
+  const proven = gap || unread === results.length
+    ? unmeasured('Tests proven', gap ?? (!proofs.length ? 'No proof run recorded' : tests.length ? `No test was measured: ${why()}` : `The proof recorded no per-test result: ${why()}`))
+    : measured('Tests proven', results.filter(Boolean).length, `of ${latest.size} named${unread ? ` · ${unread} not measured` : ''}`)
+  const runs = checks.filter(judged)
+  const failed = gap || !runs.length ? unmeasured('Checks not passed', gap ?? 'No check outcome recorded')
+    : measured('Checks not passed', runs.filter((row) => !leanCheckPassed(row)).length, `of ${runs.length} check runs`)
+
+  const label = leanCiLabel(run.ci)
+  // A stop that could not measure CI names why, not a result.
+  const ci = label && !CI_UNMEASURED.includes(run.ci.state) ? measured('CI', label) : unmeasured('CI', label ?? 'No CI result recorded')
+  const cell = tokenCell(run)
+  const tokens = cell.dashed ? unmeasured('Tokens', cell.text)
+    : measured('Tokens', Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 }).format(cell.value), cell.turns ?? 'seat turns only')
+  const notes = gap ? null : journalNotes(rows, run.max_outward_checks)
+  const open = notes?.measured ? measured('Open notes', notes.notes.length) : unmeasured('Open notes', gap ?? 'No build or review result recorded')
+  return [total, rounds, proven, failed, ci, tokens, open]
 }
 
 const STOP_NEXT = 'Fix the pull request by hand, then run crew closeout after merge.'

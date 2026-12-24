@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { createHash } from 'node:crypto'
 import { createServer } from 'node:http'
 import { isIP } from 'node:net'
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync, watch } from 'node:fs'
@@ -7,7 +8,7 @@ import { resolve, join, dirname, basename, sep, relative } from 'node:path'
 import { homedir, networkInterfaces } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { createJournalSource } from './journal-source.mjs'
-import { createLeanSource } from '../../crew/lean-source.mjs'
+import { createLeanSource, projectSlug } from '../../crew/lean-source.mjs'
 import { proposeAgentEdit } from './agents-edit.mjs'
 import { AGENT_ROLES } from '../../crew/protocols.mjs'
 import { HEX_OID, LANE } from '../../crew/lane-core.mjs'
@@ -92,6 +93,31 @@ function remotesFromEnv(env) {
   return remotes
 }
 
+// The colours a project can be given; web/src/lib/theme.css has a token for each. Order decides the fallback.
+const PROJECT_PALETTE = Object.freeze(['violet', 'pink', 'teal'])
+const PROJECT_ENTRY = /^([^=]+)=([^=:]+):([a-z]+)$/
+
+function projectsFromEnv(env) {
+  const projects = new Map(), text = env.DEVTEAM_VIZ_PROJECTS
+  if (!text?.trim()) return projects
+  for (const entry of text.split(',').map((part) => part.trim())) {
+    const [, repo, name, colour] = PROJECT_ENTRY.exec(entry) ?? []
+    const slug = projectSlug(repo?.trim())
+    if (!slug || !name?.trim() || !PROJECT_PALETTE.includes(colour)) throw new ServerUsageError(`DEVTEAM_VIZ_PROJECTS entry ${JSON.stringify(entry)} must be owner/repo=Name:colour, the colour one of ${PROJECT_PALETTE.join(', ')}`)
+    if (projects.has(slug)) throw new ServerUsageError(`DEVTEAM_VIZ_PROJECTS entry ${JSON.stringify(entry)} repeats the project ${slug}`)
+    projects.set(slug, { name: name.trim(), colour })
+  }
+  return projects
+}
+
+// The viewing server names and colours every row; what a peer sent for either is replaced.
+function withProject(projects, run) {
+  const slug = projectSlug(run.project_slug), chosen = projects.get(slug)
+  return { ...run, project_slug: slug,
+    project_name: chosen?.name ?? slug?.split('/')[1] ?? null,
+    project_colour: chosen?.colour ?? (slug ? PROJECT_PALETTE[createHash('sha256').update(slug).digest()[0] % PROJECT_PALETTE.length] : null) }
+}
+
 export function parseCliArgs(argv) {
   const out = defaults()
   const vocabulary = Object.keys(CLI_FLAGS).join(', ')
@@ -111,6 +137,7 @@ export function parseCliArgs(argv) {
     }
   }
   out.remotes = remotesFromEnv(process.env)
+  out.projects = projectsFromEnv(process.env)
   return out
 }
 function json(res, status, value, headers = {}) {
@@ -512,7 +539,8 @@ function sessionsResponse(lean, filters) {
   return { schema, runs, sources, degraded: !leanSource.readable }
 }
 
-function requestHandler(config, { lean, journal, stream, writeMode, loaded_commit, agentTarget, agentLibrary, skillTarget, skillLibrary, remotes, remoteRead }) {
+function requestHandler(config, { lean, journal, stream, writeMode, loaded_commit, agentTarget, agentLibrary, skillTarget, skillLibrary, remotes, remoteRead, projects }) {
+  const decorate = (runs) => runs.map((run) => withProject(projects, run))
   const remoteByName = new Map(remotes.map((remote) => [remote.name, remote]))
   // A peer's own reads carry this header: it gets local lanes only, so remotes are never followed.
   const localOnly = (req) => req.headers[LOCAL_ONLY_HEADER] === '1'
@@ -571,14 +599,15 @@ function requestHandler(config, { lean, journal, stream, writeMode, loaded_commi
         const remote = remoteByName.get(machine)
         if (!remote) return json(res, 400, { schema, error: `unknown machine ${machine}` })
         const peer = await remoteSessions(remote, filters, remoteRead)
-        return json(res, 200, { schema, runs: peer.runs.sort(newestFirst), remotes: [peer.entry] })
+        return json(res, 200, { schema, runs: decorate(peer.runs.sort(newestFirst)), remotes: [peer.entry] })
       }
       const local = sessionsResponse(lean, filters)
+      local.runs = decorate(local.runs)
       if (!remotes.length) return json(res, 200, local)
       // Local rows at once; each peer is pending (null), not empty.
       if (localOnly(req)) return json(res, 200, { ...local, remotes: remotes.map(({ name }) => ({ name, readable: null, absent: null, runs: null })) })
       const peers = await Promise.all(remotes.map((remote) => remoteSessions(remote, filters, remoteRead)))
-      return json(res, 200, { ...local, runs: [...local.runs, ...peers.flatMap((peer) => peer.runs)].sort(newestFirst), remotes: peers.map((peer) => peer.entry) })
+      return json(res, 200, { ...local, runs: [...local.runs, ...decorate(peers.flatMap((peer) => peer.runs))].sort(newestFirst), remotes: peers.map((peer) => peer.entry) })
     },
     '/api/journal'(req, res, params) {
       const journalRepo = params.get('repo_slug'), journalTask = params.get('task_slug')
@@ -652,6 +681,7 @@ export function startServer(options = {}) {
   config.checkout = resolve(config.checkout || process.cwd())
   const env = config.env ?? process.env
   const remotes = config.remotes ?? remotesFromEnv(env)
+  const projects = config.projects ?? projectsFromEnv(env)
   const remoteRead = { schema, timeoutMs: config.remoteTimeoutMs ?? 10_000, live: new Set() }
   const relays = remotes.map((remote) => (emit) => relayJournals(remote, {
     onLane: (lane) => emit(`data: ${JSON.stringify({ type: 'journal', lane, machine: remote.name })}\n\n`),
@@ -667,7 +697,7 @@ export function startServer(options = {}) {
   const skillRoot = config.skillRoot ?? config.pluginRoot ?? PROJECT_ROOT
   const skillTarget = join(skillRoot, 'skills')
   const skillLibrary = createSkillLibrary({root:skillRoot,writable:writeMode.writable && pluginWriteTargetMode({target:skillTarget,home:config.home ?? homedir()}).writable})
-  const server = createServer(requestHandler(config, { lean, journal, stream, writeMode, loaded_commit, agentTarget, agentLibrary, skillTarget, skillLibrary, remotes, remoteRead }))
+  const server = createServer(requestHandler(config, { lean, journal, stream, writeMode, loaded_commit, agentTarget, agentLibrary, skillTarget, skillLibrary, remotes, remoteRead, projects }))
   // server.close() alone lets one in-flight request hold the process open with no
   // timeout (h5 F11). This closes THIS server's own sockets and signals no other process.
   const close = () => { stream.close(); server.close(); server.closeIdleConnections(); server.closeAllConnections() }

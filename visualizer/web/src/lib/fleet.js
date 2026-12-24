@@ -113,9 +113,45 @@ export function attentionBreakdown(rows = []) {
   return { total, segments, text }
 }
 
+// Only conventional types are dropped: a title such as "Proof: …" keeps its first word.
+const COMMIT_PREFIX = /^(?:build|chore|ci|crew|docs|feat|fix|merge|perf|refactor|revert|spike|style|test|wip|workflow)(?:\([^)]*\))?!?:\s*/i
+export function leanTitle(run = {}) {
+  const title = typeof run?.issue_title === 'string' ? run.issue_title.trim().replace(COMMIT_PREFIX, '') : ''
+  return title || run?.goal || 'Untitled run'
+}
+
+const machineKey = (run) => run.machine ? `remote:${run.machine}` : 'local'
+const projectKey = (run) => run.project_slug ? `project:${run.project_slug}` : 'unrecorded'
+const projectFacet = (run) => ({ key: projectKey(run), slug: run.project_slug ?? null, name: run.project_name ?? null, colour: run.project_colour ?? null, count: 0 })
+
 // `localName` is set only when other machines are configured, so their names and this one are searchable.
-export function taskBoard(runs = [], { state = 'all', query = '', showArchived = false, localName = null } = {}) {
-  const visible = newestFirst(runs).filter((run) => showArchived || run.archived !== true)
+// Machine and project counts cover the lanes "Show archived" allows. A machine not yet read, or not
+// readable, counts null, never zero, and the totals are then partial.
+export function taskBoard(runs = [], { state = 'all', query = '', showArchived = false, localName = null, machine = 'all', project = 'all', peers = [], localRead = true } = {}) {
+  const eligible = newestFirst(runs).filter((run) => showArchived || run.archived !== true)
+  const onMachine = (key) => eligible.filter((run) => machineKey(run) === key).length
+  const machines = [
+    { key: 'all', count: eligible.length },
+    { key: 'local', count: localRead ? onMachine('local') : null },
+    ...peers.map(({ name, readable }) => ({ key: `remote:${name}`, name, readable, count: readable ? onMachine(`remote:${name}`) : null })),
+  ]
+  const facets = new Map()
+  for (const run of eligible) {
+    const facet = facets.get(projectKey(run)) ?? projectFacet(run)
+    facet.count += 1
+    facets.set(facet.key, facet)
+  }
+  const partial = !localRead || peers.some((peer) => !peer.readable)
+  // A selected project stays listed, so the filter can be seen and cleared, when none of its lanes is
+  // eligible or their rows are gone. Zero needs every source read.
+  if (project !== 'all' && !facets.has(project)) {
+    const run = (Array.isArray(runs) ? runs : []).find((run) => projectKey(run) === project)
+    const facet = run ? projectFacet(run) : { key: project, slug: project.startsWith('project:') ? project.slice('project:'.length) : null, name: null, colour: null }
+    facets.set(project, { ...facet, count: partial ? null : 0 })
+  }
+  const projects = [{ key: 'all', count: eligible.length }, ...[...facets.values()].sort((a, b) => (a.slug === null) - (b.slug === null) || String(a.name ?? a.slug).localeCompare(String(b.name ?? b.slug)) || String(a.slug).localeCompare(String(b.slug)))]
+
+  const visible = eligible.filter((run) => (machine === 'all' || machineKey(run) === machine) && (project === 'all' || projectKey(run) === project))
   const predicates = {
     all: () => true,
     open: (run) => run.running === true,
@@ -124,9 +160,11 @@ export function taskBoard(runs = [], { state = 'all', query = '', showArchived =
   }
   const counts = Object.fromEntries(Object.entries(predicates).map(([key, predicate]) => [key, visible.filter(predicate).length]))
   const needle = query.trim().toLowerCase()
+  const searched = (run) => [leanTitle(run), run.issue_number ? `#${run.issue_number}` : null, run.project_name, run.project_slug,
+    run.goal, run.repo_slug, run.adw_id, run.status, run.tier, run.shape, run.latest_stage, run.machine ?? localName]
   const rows = visible.filter(predicates[state] ?? predicates.all).filter((run) =>
-    !needle || [run.goal, run.repo_slug, run.adw_id, run.status, run.tier, run.shape, run.latest_stage, run.machine ?? localName].some((value) => String(value ?? '').toLowerCase().includes(needle)))
-  return { counts, rows }
+    !needle || searched(run).some((value) => String(value ?? '').toLowerCase().includes(needle)))
+  return { counts, rows, machines, projects, partial }
 }
 
 export function tokenCell(run = {}) {

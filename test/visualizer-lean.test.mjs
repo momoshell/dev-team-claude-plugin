@@ -218,6 +218,11 @@ test('an archived lane with no terminal row reads stopped, never running, in lis
     assert.deepEqual([live.status, live.reason, live.running], ['running', null, true])
     assert.deepEqual([stopped.status, stopped.reason, stopped.running], ['stopped', 'seat-unmeasured', false])
     assert.equal(taskBoard(runs, { showArchived: true }).counts.open, 1)
+    const tagged = runs.map((run) => ['x-open', 'w-live'].includes(run.task_slug) ? { ...run, machine: 'peer' } : run)
+    const peers = [{ name: 'peer', readable: true }, { name: 'gone', readable: false }, { name: 'idle', readable: true }]
+    const counts = (options) => taskBoard(tagged, { peers, ...options }).machines?.map(({ key, count }) => [key, count])
+    assert.deepEqual(counts({}), [['all', 2], ['local', 1], ['remote:peer', 1], ['remote:gone', null], ['remote:idle', 0]])
+    assert.deepEqual(counts({ showArchived: true }), [['all', 5], ['local', 3], ['remote:peer', 2], ['remote:gone', null], ['remote:idle', 0]])
   } finally { rmSync(sandbox, { recursive: true, force: true }) }
 })
 

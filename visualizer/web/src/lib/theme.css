@@ -68,6 +68,10 @@
   --status-waiting: #2f6db5;
   --status-skipped: var(--status-skipped-raw);
   --status-escalated: #b44432;
+  --project-violet: #7a3fc2;
+  --project-pink: #ad2c8c;
+  --project-teal: #00707c;
+  --project-grey: var(--neutral);
   --role-planner: var(--role-planner-light);
   --role-builder: var(--role-builder-light);
   --role-reviewer: var(--role-reviewer-light);
@@ -99,6 +103,10 @@
   --status-waiting: var(--status-waiting-raw);
   --status-skipped: var(--status-skipped-raw);
   --status-escalated: var(--serious);
+  --project-violet: #bd93f9;
+  --project-pink: #f28ad8;
+  --project-teal: #45cfe0;
+  --project-grey: var(--neutral);
   --role-planner: var(--role-planner-dark);
   --role-builder: var(--role-builder-dark);
   --role-reviewer: var(--role-reviewer-dark);
@@ -131,6 +139,10 @@
     --status-waiting: var(--status-waiting-raw);
     --status-skipped: var(--status-skipped-raw);
     --status-escalated: var(--serious);
+    --project-violet: #bd93f9;
+    --project-pink: #f28ad8;
+    --project-teal: #45cfe0;
+    --project-grey: var(--neutral);
     --role-planner: var(--role-planner-dark);
     --role-builder: var(--role-builder-dark);
     --role-reviewer: var(--role-reviewer-dark);
@@ -181,6 +193,10 @@ button, input, select, textarea { font: inherit; color: inherit; }
 button, select, input { min-height: 2.25rem; }
 button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .wide { overflow-x: auto; }
+[data-project] { --project: var(--project-grey); }
+[data-project='violet'] { --project: var(--project-violet); }
+[data-project='pink'] { --project: var(--project-pink); }
+[data-project='teal'] { --project: var(--project-teal); }
 .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
 .micro { text-transform: uppercase; letter-spacing: .13em; font-size: .68rem; font-weight: 700; }
 .muted { color: var(--muted); }

@@ -10,6 +10,7 @@ server with `npm run viz:serve` (or pass `--port`, `--host`, `--crew-root`,
 | `DEVTEAM_CREW_ROOT` | `~/.crew` |
 | `DEVTEAM_VIZ_CHECKOUT` | The current working directory. `crew viz` passes it to the server unless the variable is already set. |
 | `DEVTEAM_VIZ_REMOTES` | Unset. Comma-separated `name=url` pairs naming other machines, such as `hall=http://127.0.0.1:4489`. |
+| `DEVTEAM_VIZ_PROJECTS` | Unset. Comma-separated `owner/repo=Name:colour` entries naming and colouring projects. |
 
 `crew/lean-source.mjs` and `server/journal-source.mjs` read task journals and
 seat sessions from disk. The board does not list lanes known only to the old

@@ -348,12 +348,14 @@ export function leanLaneNow(run, runs, summary, nowMs) {
   const manualCi = (decision || archived) && (ciStop || published)
   const chained = decision && run.overlap_chained === true
   const finished = state === 'Finished'
+  // Stage times are compared within one machine only.
+  const sameMachine = runs.filter((other) => (other.machine ?? null) === (run.machine ?? null))
   const work = open.map((phase) => {
     const timing = leanPhaseTiming(run, phase, nowMs)
     const owner = phase.role ? leanLabel(phase.role) : phase.name === 'suite' ? 'Project suite' : 'Lane runner'
     const model = phase.role ? run.seats?.find(({ role }) => role === phase.role)?.model ?? 'Model not recorded' : null
     return { id: phase.id, heading: stageWork(phase.name)[1], owner, model, duration: timing.duration,
-      activity: phase.role ? age(run.activity_by_role?.[phase.role], nowMs) : null, ...comparison(runs, phase.name, timing.ms) }
+      activity: phase.role ? age(run.activity_by_role?.[phase.role], nowMs) : null, ...comparison(sameMachine, phase.name, timing.ms) }
   })
   const activities = work.map(({ activity }) => activity).filter(Number.isFinite)
   const activity = activities.length ? Math.min(...activities) : null

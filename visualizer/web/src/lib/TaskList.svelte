@@ -3,13 +3,16 @@
   import { leanCiLabel, leanCiPresentation, leanLabel, leanLatestStage, leanPullRequestUrl } from './lean.js'
   import Pagination from './Pagination.svelte'
   import Dropdown from './Dropdown.svelte'
+  import MachineBadge from './MachineBadge.svelte'
 
-  let { runs = [], onopen = () => {}, focus = null } = $props()
+  let { runs = [], remotes = [], localCount = null, onopen = () => {}, focus = null } = $props()
   let query = $state('')
   let state = $state('all')
   let assurance = $state('all')
   let executionShape = $state('all')
   let showArchived = $state(false)
+  // 'all', 'local' or 'remote:<name>', so a peer may itself be named all or local.
+  let machine = $state('all')
   let page = $state(1)
   let pageSize = $state(12)
 
@@ -26,7 +29,22 @@
   }
   function cacheRate(value) { return value == null ? null : `${value.toFixed(1)}% cache hit` }
 
-  let board = $derived(taskBoard(runs, { state, query, showArchived }))
+  let federated = $derived(remotes.length > 0)
+  let allMeasured = $derived(localCount != null && remotes.every((remote) => remote.readable === true))
+  let machineOptions = $derived([
+    { value:'all', label:`All machines (${allMeasured ? '' : 'at least '}${runs.length})` },
+    { value:'local', label:`This machine (${localCount ?? 'unavailable'})` },
+    ...remotes.map((remote) => ({ value:`remote:${remote.name}`, label:`${remote.name} (${remote.readable === null ? 'loading' : remote.readable ? remote.rows.length : 'unavailable'})` })),
+  ])
+  let scoped = $derived(!federated || machine === 'all' ? runs : runs.filter((run) => (run.machine ? `remote:${run.machine}` : 'local') === machine))
+  let board = $derived(taskBoard(scoped, { state, query, showArchived, localName: federated ? 'This machine' : null }))
+  let selectedPeer = $derived(remotes.find((remote) => machine === `remote:${remote.name}`))
+  // A selected machine with no rows because it was not read has no counts: zero would claim it has no tasks.
+  let unread = $derived(scoped.length ? null
+    : machine === 'local' && localCount == null ? { title:'This machine is unavailable', detail:'Its lane list could not be read.' }
+    : selectedPeer?.readable === null ? { title:`${selectedPeer.name} is loading`, detail:'Its tasks appear once the read finishes.' }
+    : selectedPeer?.readable === false ? { title:`${selectedPeer.name} is unavailable`, detail:`${selectedPeer.absent}. Refresh once it is reachable, or choose another machine.` }
+    : null)
   let baseRows = $derived(board.rows)
   let configurationView = $derived(configurationFilterView(baseRows, { execution_shape: executionShape, assurance }))
   let executionDimension = $derived(configurationView.dimensions.find((dimension) => dimension.key === 'execution_shape'))
@@ -36,11 +54,12 @@
   let filtered = $derived(configurationView.rows)
   let paged = $derived(filtered.slice((page - 1) * pageSize, page * pageSize))
 
-  $effect(() => { void `${query}|${state}|${assurance}|${executionShape}|${showArchived}`; page = 1 })
+  $effect(() => { void `${query}|${state}|${assurance}|${executionShape}|${showArchived}|${machine}`; page = 1 })
   $effect(() => {
     if (!focus?.revision || !['all', 'open', 'finished', 'attention'].includes(focus.state)) return
     state = focus.state
     query = ''
+    machine = 'all'
     assurance = 'all'
     executionShape = 'all'
     showArchived = false
@@ -52,16 +71,18 @@
   <div class="status-tabs" role="group" aria-label="Task status">
     {#each [['all','All tasks'], ['open','Open'], ['finished','Finished'], ['attention','Needs attention']] as tab (tab[0])}
       <button type="button" class:active={state === tab[0]} class:has-attention={tab[0] === 'attention' && board.counts[tab[0]] > 0} onclick={() => state = tab[0]} aria-pressed={state === tab[0]}>
-        {tab[1]} <span title={tab[0] === 'open' ? 'journal open · liveness not measured' : undefined}>{board.counts[tab[0]]}</span>
+        {tab[1]} {#if !unread}<span title={tab[0] === 'open' ? 'journal open · liveness not measured' : undefined}>{board.counts[tab[0]]}</span>{/if}
       </button>
     {/each}
   </div>
   <div class="toolbar">
+    {#if federated}<label class="select-label"><span>Machine</span><Dropdown bind:value={machine} options={machineOptions} ariaLabel="Machine" width="13rem" variant="compact" /></label>{/if}
     <label class="search"><span class="search-mark" aria-hidden="true"></span><input bind:value={query} placeholder="Search tasks, repositories, or run IDs" aria-label="Search tasks" /></label>
     {#if executionDimension}<label class="select-label"><span>Execution</span><Dropdown bind:value={executionShape} options={executionOptions} ariaLabel="Execution shape" width="9rem" variant="compact" /></label>{/if}
     {#if assuranceDimension}<label class="select-label"><span>Assurance</span><Dropdown bind:value={assurance} options={assuranceOptions} ariaLabel="Task assurance" width="10.5rem" variant="compact" /></label>{/if}
     <label class="archive"><input type="checkbox" bind:checked={showArchived} /><span>Show archived</span></label>
   </div>
+  {#each remotes.filter((remote) => remote.readable === false) as remote (remote.name)}<p class="configuration-note" role="status">{remote.name} is unavailable: {remote.absent}</p>{/each}
   {#if configurationView.excluded.count}<p class="configuration-note" role="status">{configurationView.excluded.line}</p>{/if}
 
   <div class="table-wrap">
@@ -81,7 +102,7 @@
           {@const executionCell = configurationDimensionCell(run, 'execution_shape')}
           {@const assuranceCell = configurationDimensionCell(run, 'assurance')}
           <tr class={ci?.tone} class:running={run.running === true}>
-            <td class="task-cell"><button type="button" class="task-link" onclick={(event) => { event.stopPropagation(); onopen(run) }}><strong>{run.goal || 'Untitled run'}</strong><span>{run.repo_slug || 'repository unavailable'}</span></button></td>
+            <td class="task-cell"><button type="button" class="task-link" onclick={(event) => { event.stopPropagation(); onopen(run) }}><strong>{run.goal || 'Untitled run'}</strong><span>{run.repo_slug || 'repository unavailable'}</span></button>{#if federated}<MachineBadge machine={run.machine} />{/if}</td>
             <td>
               <span class={`status ${tone}`} class:ci-status={ci != null}>
                 <span class="status-dot" aria-hidden="true"></span>
@@ -101,12 +122,12 @@
             <td><button class="open" type="button" aria-label={`Open ${run.goal || 'task'}`} onclick={(event) => { event.stopPropagation(); onopen(run) }}>→</button></td>
           </tr>
         {:else}
-          <tr><td colspan="7" class="empty"><strong>No tasks match this view.</strong><span>Try another status, assurance preset, or search term.</span></td></tr>
+          <tr><td colspan="7" class="empty"><strong>{unread?.title ?? 'No tasks match this view.'}</strong><span>{unread?.detail ?? `Try another status, ${federated ? 'machine, ' : ''}assurance preset, or search term.`}</span></td></tr>
         {/each}
       </tbody>
     </table>
   </div>
-  <Pagination bind:page bind:pageSize total={filtered.length} label="tasks" />
+  {#if !unread}<Pagination bind:page bind:pageSize total={filtered.length} label="tasks" />{/if}
 </section>
 
 <style>

@@ -6,6 +6,7 @@ import { EventEmitter } from 'node:events'
 import { tmpdir } from 'node:os'
 import { dirname, join, posix } from 'node:path'
 import { connect } from 'node:net'
+import { createServer } from 'node:http'
 import { spawn, spawn as spawnProcess, spawnSync } from 'node:child_process'
 import { pluginWriteMode, pluginWriteTargetMode, sameOrigin, hostGuard, ROUTE_PARAMS, ServerUsageError, startServer as startVisualizerServer, writeGuard } from '../visualizer/server/server.mjs'
 import { createJournalSource } from '../visualizer/server/journal-source.mjs'
@@ -706,4 +707,71 @@ test('AE1 /api/agents/propose proposes a crew/agents frontmatter edit over HTTP 
     await stopInProcess(server)
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('visualizer federation makes only configured read requests without redirects', async (t) => {
+  const dir = scratchDir('visualizer-federation-')
+  const servers = [], seen = [], strays = []
+  const listen = async (handler) => {
+    const server = createServer(handler)
+    servers.push(server)
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    return `http://127.0.0.1:${server.address().port}`
+  }
+  const elsewhere = await listen((req, res) => { strays.push(req.url); res.end() })
+  let redirect = false
+  const peer = await listen((req, res) => {
+    const path = req.url.split('?')[0]
+    seen.push({ method: req.method, path, localOnly: req.headers['x-devteam-viz-local-only'], cookie: req.headers.cookie })
+    if (redirect) return res.writeHead(302, { location: `${elsewhere}/followed` }).end()
+    if (path === '/api/stream') return res.writeHead(200, { 'content-type': 'text/event-stream' }).write('data: {"type":"journal","lane":"lane"}\n\n')
+    res.end(JSON.stringify({ schema: 2, runs: [{ adw_id: 'lean:lane', started_at: null }], sources: { lean: { readable: true } }, rows: [], sessions: [] }))
+  })
+  let started
+  t.after(async () => {
+    await stopInProcess(started)
+    for (const server of servers) { server.closeAllConnections(); server.close() }
+    rmSync(dir, { recursive: true, force: true })
+  })
+  started = await startInProcess({}, { crewRoot: dir, remoteRetryMs: 10, env: { DEVTEAM_VIZ_REMOTES: `hall=${peer}` } })
+  const get = (path) => json(started.base, path, { headers: { cookie: 'secret=1' } })
+  const lane = 'repo_slug=dt-lane&task_slug=lane&adw_id=hall~lean%3Alane'
+  const stream = async (until) => {
+    const abort = new AbortController()
+    const response = await fetch(`${started.base}/api/stream`, { signal: abort.signal })
+    let text = ''
+    for await (const chunk of response.body) { text += Buffer.from(chunk); if (until(text)) break }
+    abort.abort()
+    return text
+  }
+
+  assert.deepEqual((await get('/api/sessions')).json.runs.map((run) => run.adw_id), ['hall~lean:lane'])
+  assert.equal((await get(`/api/journal?${lane}`)).status, 200)
+  assert.equal((await get(`/api/seat-sessions?${lane}&role=builder`)).status, 200)
+  assert.match(await stream((text) => text.includes('journal')), /"machine":"hall"/)
+  assert.deepEqual([...new Set(seen.map(({ path }) => path))].sort(), ['/api/journal', '/api/seat-sessions', '/api/sessions', '/api/stream'])
+  for (const { method, localOnly, cookie } of seen) assert.deepEqual([method, localOnly, cookie], ['GET', '1', undefined])
+
+  const count = seen.length
+  assert.equal((await get(`/api/sessions?machine=${encodeURIComponent(elsewhere)}`)).status, 400)
+  assert.equal((await get(`/api/journal?repo_slug=dt-lane&task_slug=lane&adw_id=${encodeURIComponent(`${elsewhere}~lean:lane`)}`)).status, 404)
+  assert.equal((await get(`/api/journal?repo_slug=dt-lane&task_slug=lane&adw_id=hall~other~lean%3Alane`)).status, 404)
+  assert.equal((await json(started.base, `/api/journal?${lane}`, { headers: { 'x-devteam-viz-local-only': '1' } })).status, 404)
+  assert.equal((await json(started.base, `/api/journal?${lane}`, { method: 'POST' })).status, 405)
+  assert.equal((await get('/api/agent-library')).status, 200)
+  assert.equal((await get('/api/skill-library')).status, 200)
+  assert.equal((await json(started.base, '/api/agents/propose', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ role: 'builder', field: 'effort', value: 'max' }) })).status, 200)
+  assert.equal(seen.length, count, 'none of those reached the peer')
+  assert.equal(rawStatus(await rawRequest({ port: started.server.address().port, requestLine: 'GET /api/sessions HTTP/1.1', headers: ['Host: 127.0.0.1:1', 'Connection: close'] })), 403)
+
+  redirect = true
+  assert.equal((await get('/api/sessions')).json.remotes[0].runs, null)
+  assert.equal((await get(`/api/journal?${lane}`)).status, 502)
+  assert.equal((await get(`/api/seat-sessions?${lane}&role=builder`)).status, 502)
+  const before = seen.filter(({ path }) => path === '/api/stream').length
+  const abort = new AbortController()
+  await fetch(`${started.base}/api/stream`, { signal: abort.signal })
+  while (seen.filter(({ path }) => path === '/api/stream').length < before + 2) await new Promise((resolve) => setTimeout(resolve, 10))
+  abort.abort()
+  assert.deepEqual(strays, [])
 })

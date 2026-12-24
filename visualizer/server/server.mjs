@@ -13,6 +13,7 @@ import { AGENT_ROLES } from '../../crew/protocols.mjs'
 import { HEX_OID, LANE } from '../../crew/lane-core.mjs'
 import { createAgentLibrary } from './agent-library.mjs'
 import { createSkillLibrary } from './skill-library.mjs'
+import { LOCAL_ONLY_HEADER, parseRemotes, relayJournals, remoteDetail, remoteSessions } from './remotes.mjs'
 
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -62,7 +63,7 @@ const CLI_FLAGS = Object.freeze({
 // NAMES it, not a silently ignored default — the contract CLI_FLAGS has given
 // the flag door since #443, on the door a human actually types into (h5 F6).
 export const ROUTE_PARAMS = Object.freeze({
-  '/api/sessions': ['mode', 'status', 'since', 'until'],
+  '/api/sessions': ['mode', 'status', 'since', 'until', 'machine'],
   '/api/journal': ['repo_slug', 'task_slug', 'adw_id'],
   '/api/seat-sessions': ['repo_slug', 'task_slug', 'adw_id', 'role'],
   '/api/plugin-write-mode': [],
@@ -85,6 +86,12 @@ function refuseUnknownParams(url) {
   return null
 }
 
+function remotesFromEnv(env) {
+  const { remotes, error } = parseRemotes(env.DEVTEAM_VIZ_REMOTES)
+  if (error) throw new ServerUsageError(error)
+  return remotes
+}
+
 export function parseCliArgs(argv) {
   const out = defaults()
   const vocabulary = Object.keys(CLI_FLAGS).join(', ')
@@ -103,6 +110,7 @@ export function parseCliArgs(argv) {
       out[key] = value
     }
   }
+  out.remotes = remotesFromEnv(process.env)
   return out
 }
 function json(res, status, value, headers = {}) {
@@ -323,13 +331,17 @@ function pluginHead() {
   return read.status === 0 && HEX_OID.test(head) ? head : null
 }
 
-function journalStream(crewRoot, archiveRoot, watchPath = watch) {
+function journalStream(crewRoot, archiveRoot, watchPath = watch, relays = []) {
   const root = resolve(crewRoot)
   const roots = [root, resolve(archiveRoot ?? join(dirname(root), '.crew-journal-archive'))]
   const clients = new Set(), watchers = new Map(), pending = new Set()
+  // Ordinary clients also get peers' notices; a local-only subscriber is a peer server and never does.
+  const ordinary = new Set()
+  let relaying = []
+  function unrelay() { for (const end of relaying) end(); relaying = [] }
   let previous = new Map(), batch, scanLive = false, keepAlive, catchUp
-  function send(frame) {
-    for (const res of clients) {
+  function send(frame, to = clients) {
+    for (const res of to) {
       if (res.writableNeedDrain) res.destroy()
       else res.write(frame)
     }
@@ -426,7 +438,7 @@ function journalStream(crewRoot, archiveRoot, watchPath = watch) {
     watchers.clear(); previous.clear(); pending.clear(); scanLive = false
   }
   return {
-    subscribe(res) {
+    subscribe(res, localOnly) {
       if (!clients.size) {
         roots.forEach(watchRoot)
         previous = liveSnapshot()
@@ -435,10 +447,18 @@ function journalStream(crewRoot, archiveRoot, watchPath = watch) {
         keepAlive = setInterval(() => send(': keep-alive\n\n'), 25_000)
       }
       clients.add(res)
-      res.once('close', () => { clients.delete(res); if (!clients.size) stop() })
+      if (!localOnly) {
+        if (!ordinary.size) relaying = relays.map((relay) => relay((frame) => send(frame, ordinary)))
+        ordinary.add(res)
+      }
+      res.once('close', () => {
+        clients.delete(res)
+        if (ordinary.delete(res) && !ordinary.size) unrelay()
+        if (!clients.size) stop()
+      })
       res.write(': connected\n\n')
     },
-    close() { for (const res of clients) res.end(); clients.clear(); stop() },
+    close() { for (const res of clients) res.end(); clients.clear(); ordinary.clear(); unrelay(); stop() },
   }
 }
 
@@ -475,22 +495,38 @@ function sessionFilters(params) {
   return { filters }
 }
 
+function newestFirst(a, b) {
+  if (a.started_at == null || b.started_at == null) return Number(a.started_at == null) - Number(b.started_at == null)
+  return Date.parse(b.started_at) - Date.parse(a.started_at)
+}
+
 function sessionsResponse(lean, filters) {
   // Lean lanes are journals on disk; a lane only the ledger knew is not listed. A lean read that throws is
   // unreadable, not "no lean lanes": its run count is null with the reason, never a zero.
   let runs = []
   let leanSource = { readable: true, absent: null }
   try {
-    runs = lean.listRuns(filters).slice().sort((a, b) => {
-      if (a.started_at == null || b.started_at == null) return Number(a.started_at == null) - Number(b.started_at == null)
-      return Date.parse(b.started_at) - Date.parse(a.started_at)
-    })
+    runs = lean.listRuns(filters).slice().sort(newestFirst)
   } catch (err) { leanSource = { readable: false, absent: err?.message || String(err) } }
   const sources = { lean: { ...leanSource, runs: leanSource.readable ? runs.length : null } }
   return { schema, runs, sources, degraded: !leanSource.readable }
 }
 
-function requestHandler(config, { lean, journal, stream, writeMode, loaded_commit, agentTarget, agentLibrary, skillTarget, skillLibrary }) {
+function requestHandler(config, { lean, journal, stream, writeMode, loaded_commit, agentTarget, agentLibrary, skillTarget, skillLibrary, remotes, remoteRead }) {
+  const remoteByName = new Map(remotes.map((remote) => [remote.name, remote]))
+  // A peer's own reads carry this header: it gets local lanes only, so remotes are never followed.
+  const localOnly = (req) => req.headers[LOCAL_ONLY_HEADER] === '1'
+  // `<machine>~<id>` names a peer's lane; without remotes every id is local, as before.
+  function peerLane(params) {
+    const id = params.get('adw_id') || '', cut = id.indexOf('~')
+    return remotes.length && cut >= 0 ? { machine: id.slice(0, cut), adw_id: id.slice(cut + 1) } : null
+  }
+  async function forward(req, res, { machine, adw_id }, path, query, listKey) {
+    const remote = remoteByName.get(machine)
+    if (!remote || !adw_id || adw_id.includes('~') || localOnly(req)) return json(res, 404, { schema, error: `unknown machine or lane: ${machine}~${adw_id}`, [listKey]: [] })
+    const { status, body } = await remoteDetail(remote, path, { ...query, adw_id }, listKey, remoteRead)
+    return json(res, status, body)
+  }
   const pluginWriteRefusal = { schema, error:PLUGIN_WRITE_NOTICE, reason:writeMode.reason, basis:writeMode.basis, plugin_root:writeMode.plugin_root }
   const saveLimit = 1572864
   const skillWrite = { target: skillTarget, limit: saveLimit, preserveBodyError: true }
@@ -527,20 +563,36 @@ function requestHandler(config, { lean, journal, stream, writeMode, loaded_commi
     return json(res, status || 200, { schema, ...result })
   }
   const readRoutes = {
-    '/api/sessions'(_req, res, params) {
+    async '/api/sessions'(req, res, params) {
       const { filters, error } = sessionFilters(params)
       if (error) return json(res, 400, { schema, error })
-      return json(res, 200, sessionsResponse(lean, filters))
+      const machine = params.get('machine')
+      if (machine != null && !localOnly(req)) {
+        const remote = remoteByName.get(machine)
+        if (!remote) return json(res, 400, { schema, error: `unknown machine ${machine}` })
+        const peer = await remoteSessions(remote, filters, remoteRead)
+        return json(res, 200, { schema, runs: peer.runs.sort(newestFirst), remotes: [peer.entry] })
+      }
+      const local = sessionsResponse(lean, filters)
+      if (!remotes.length) return json(res, 200, local)
+      // Local rows at once; each peer is pending (null), not empty.
+      if (localOnly(req)) return json(res, 200, { ...local, remotes: remotes.map(({ name }) => ({ name, readable: null, absent: null, runs: null })) })
+      const peers = await Promise.all(remotes.map((remote) => remoteSessions(remote, filters, remoteRead)))
+      return json(res, 200, { ...local, runs: [...local.runs, ...peers.flatMap((peer) => peer.runs)].sort(newestFirst), remotes: peers.map((peer) => peer.entry) })
     },
-    '/api/journal'(_req, res, params) {
+    '/api/journal'(req, res, params) {
       const journalRepo = params.get('repo_slug'), journalTask = params.get('task_slug')
       if (!journalRepo || !journalTask) return json(res, 400, { schema, error: 'repo_slug and task_slug are required' })
+      const peer = peerLane(params)
+      if (peer) return forward(req, res, peer, '/api/journal', { repo_slug: journalRepo, task_slug: journalTask }, 'rows')
       const result = journal.readJournal({ repo_slug: journalRepo, task_slug: journalTask, adw_id: params.get('adw_id') || '' })
       return json(res, 200, { schema, ...result })
     },
-    '/api/seat-sessions'(_req, res, params) {
+    '/api/seat-sessions'(req, res, params) {
       const repo_slug = params.get('repo_slug'), task_slug = params.get('task_slug')
       if (!repo_slug || !task_slug) return json(res, 400, { schema, error: 'repo_slug and task_slug are required' })
+      const peer = peerLane(params)
+      if (peer) return forward(req, res, peer, '/api/seat-sessions', { repo_slug, task_slug, role: params.get('role') ?? '' }, 'sessions')
       const identity = lean.identify({ repo_slug, task_slug, adw_id: params.get('adw_id') || '' })
       if (!identity.lean) return json(res, 404, { schema, error: 'not a lean lane', sessions: [] })
       if (identity.error) return json(res, 404, { schema, error: identity.error, sessions: [] })
@@ -553,7 +605,7 @@ function requestHandler(config, { lean, journal, stream, writeMode, loaded_commi
     '/api/health': (_req, res) => json(res, 200, { schema, ...journal.health(), readonly: false, writes: SERVER_WRITES, loaded_commit, current_commit: pluginHead() }),
     '/api/stream'(req, res) {
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache, no-transform' })
-      return req.method === 'HEAD' ? res.end() : stream.subscribe(res)
+      return req.method === 'HEAD' ? res.end() : stream.subscribe(res, localOnly(req))
     },
   }
   return async (req, res) => {
@@ -586,7 +638,7 @@ function requestHandler(config, { lean, journal, stream, writeMode, loaded_commi
         const allow = route ? 'POST' : 'GET'
         if (method !== allow) return json(res, 405, { schema, error: 'method not allowed' }, { allow })
         if (route) return await dispatchWrite(req, res, route)
-        if (Object.hasOwn(readRoutes, url.pathname)) return readRoutes[url.pathname](req, res, url.searchParams)
+        if (Object.hasOwn(readRoutes, url.pathname)) return await readRoutes[url.pathname](req, res, url.searchParams)
       }
       if (url.pathname.startsWith('/api/')) return method === 'GET' ? json(res, 404, { schema, error: 'not found' }) : json(res, 405, { schema, error: 'not found' }, { allow: 'GET' })
       if (method !== 'GET' && method !== 'HEAD') return res.writeHead(405, { allow: 'GET, HEAD' }).end()
@@ -598,10 +650,16 @@ function requestHandler(config, { lean, journal, stream, writeMode, loaded_commi
 export function startServer(options = {}) {
   const config = { ...defaults(), ...options }
   config.checkout = resolve(config.checkout || process.cwd())
-  const loaded_commit = pluginHead()
-  const stream = journalStream(config.crewRoot, config.leanArchiveRoot, config.watch)
-  const writeMode = pluginWriteMode({ pluginRoot:config.pluginRoot ?? PROJECT_ROOT, home:config.home ?? homedir() })
   const env = config.env ?? process.env
+  const remotes = config.remotes ?? remotesFromEnv(env)
+  const remoteRead = { schema, timeoutMs: config.remoteTimeoutMs ?? 10_000, live: new Set() }
+  const relays = remotes.map((remote) => (emit) => relayJournals(remote, {
+    onLane: (lane) => emit(`data: ${JSON.stringify({ type: 'journal', lane, machine: remote.name })}\n\n`),
+    connectMs: remoteRead.timeoutMs, retryMs: config.remoteRetryMs ?? 1000, idleMs: config.remoteStreamIdleMs ?? 60_000,
+  }))
+  const loaded_commit = pluginHead()
+  const stream = journalStream(config.crewRoot, config.leanArchiveRoot, config.watch, relays)
+  const writeMode = pluginWriteMode({ pluginRoot:config.pluginRoot ?? PROJECT_ROOT, home:config.home ?? homedir() })
   const lean = config.lean || createLeanSource({ crewRoot: config.crewRoot, archiveRoot: config.leanArchiveRoot, includeStopText: true, visualizerDetail: true })
   const journal = config.journal || createJournalSource({ crewRoot: config.crewRoot, lean })
   const agentTarget = join(config.checkout, 'agents')
@@ -609,13 +667,14 @@ export function startServer(options = {}) {
   const skillRoot = config.skillRoot ?? config.pluginRoot ?? PROJECT_ROOT
   const skillTarget = join(skillRoot, 'skills')
   const skillLibrary = createSkillLibrary({root:skillRoot,writable:writeMode.writable && pluginWriteTargetMode({target:skillTarget,home:config.home ?? homedir()}).writable})
-  const server = createServer(requestHandler(config, { lean, journal, stream, writeMode, loaded_commit, agentTarget, agentLibrary, skillTarget, skillLibrary }))
+  const server = createServer(requestHandler(config, { lean, journal, stream, writeMode, loaded_commit, agentTarget, agentLibrary, skillTarget, skillLibrary, remotes, remoteRead }))
   // server.close() alone lets one in-flight request hold the process open with no
   // timeout (h5 F11). This closes THIS server's own sockets and signals no other process.
   const close = () => { stream.close(); server.close(); server.closeIdleConnections(); server.closeAllConnections() }
   process.once('SIGTERM', close); process.once('SIGINT', close)
   server.once('close', () => {
     stream.close()
+    for (const req of remoteRead.live) req.destroy()
     process.off('SIGTERM', close); process.off('SIGINT', close)
   })
   server.listen(config.port, config.host, () => {

@@ -985,7 +985,7 @@ ending, add a row with each reader's expected result in
   `crew/acp/darwin-process-identities.rb`), `crew/acp/provider.mjs`, `crew/acp/refusal.mjs`,
   `crew/acp/resolve-binary.mjs`, `crew/acp/seat.mjs`,
   `crew/acp/wait-warning.mjs`, `crew/acp/wire.mjs`.
-- `show.mjs`, `lanes.mjs`, `leftovers.mjs`, `steps.mjs`, `finish.mjs`, `record-pr.mjs`, `closeout.mjs`: the other verbs.
+- `show.mjs`, `lanes.mjs`, `leftovers.mjs`, `steps.mjs`, `pause.mjs`, `finish.mjs`, `record-pr.mjs`, `closeout.mjs`: the other verbs.
 - `reclaim.mjs` — token-fenced locks and the per-seat reservation markers the ACP client takes (`reserve`, `advance`, `clear`, `probeEvidence`).
 - `adapters/adapter-*.mjs` — per-agent launch shapes for `claude`, `pi` and `muse`.
 - `crew/adapters/seat-skills.mjs`, `crew/adapters/claude-readonly.mjs`, `crew/adapters/claude-readgate.mjs`, `crew/adapters/claude-turn-hooks.mjs`: skill grants, Claude read-only settings, the Claude readgate and compaction hook, and the Claude Stop and wait-warning hook.
@@ -1005,8 +1005,10 @@ ending, add a row with each reader's expected result in
 - `host-sleep.mjs`: credit host sleep in deadlines and block idle sleep on macOS.
 - `json-leaf.mjs`: distinguish absent, unreadable and readable JSON files.
 - `lane-overlap.mjs`: measure overlap with peer lanes and open PRs.
+- `loop-continuation.mjs`: record stage results, replay them on resume and compare a paused checkout.
 - `memory-md.mjs`: read Markdown memory and its linked files within a byte budget.
 - `onboard.mjs`: validate project settings and calibrate proof runners.
+- `pause-state.mjs`: read and write a lane's pause request.
 - `proof-reporter.mjs`: emit Node test events for proof.
 - `review-continuity.mjs`: measure the lane change since the reviewer's last complete review.
 - `run-died.mjs`: record proven dead runs and claim their stops.

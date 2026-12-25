@@ -33,6 +33,7 @@ crew lanes                              # list lanes from their journals
 crew leftovers [--since YYYY-MM-DD]      # list open points from merged lanes in this checkout's repository
 crew steps                              # count lane steps and repeat builder triggers
 crew show <lane> [<role>]               # read a seat's recorded session
+crew pause <lane>                       # stop a running lane after its current stage
 crew finish <lane>                      # report a stopped or ready lane; record a proven dead run
 crew finish <lane> --accept [--notes <file>] | --return <file|-> | --abandon | --rebase
 crew record-pr <lane> --pr <url>         # record a hand-opened PR or repair a missing PR row
@@ -93,7 +94,7 @@ before its first lane.
   `loop.mjs` (the loop), `proof.mjs` (per-test proof), `checks.mjs` (suite, commit, rebase,
   PR), `agents.mjs` and `protocols.mjs` (seat definitions and the closed
   protocols), `acp/` and `acp-client.mjs` (the ACP seat transport), and the
-  verbs `show`, `finish`, `record-pr`, `closeout`, `lanes`, `leftovers` and `steps`. Seat definitions
+  verbs `show`, `pause`, `finish`, `record-pr`, `closeout`, `lanes`, `leftovers` and `steps`. Seat definitions
   live in `crew/agents/*.md`. Outward review uses the reviewer seat with its own
   [charter](crew/agents/charters/outward.md). Fresh sessions check up to five
   non-doc items in a disposable checkout. Alongside open should-fixes and docs,

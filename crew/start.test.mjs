@@ -189,9 +189,10 @@ test('a started lane records its run pid, and a failed pid write only logs', asy
   for (const fail of [false, true]) {
     const { deps, calls } = fakes({ write: (kind, path) => { if (fail && path.endsWith('/run.pid')) throw new Error('disk') } })
     deps.rmSync = (path) => calls.push(['rm', path])
+    deps.pidIdentityIO = { platform: 'linux', readProc: (path) => path.endsWith('status') ? 'NSpid:\t1\n' : path.endsWith('boot_id') ? '1b4e28ba-2fa1-11d2-883f-0016d3cca427\n' : `4242 (node) S${' 0'.repeat(18)} 987654 0\n` }
     const result = await startLane({ briefPath: '/d/b1.md', checkout: '/repo/checkout', deps })
     assert.equal(result.pid, 4242)
-    assert.match(written(calls, '/task/run.pid')?.[2], /^4242 \d+\n$/)
+    assert.match(written(calls, '/task/run.pid')?.[2], /^4242 \d+ linux=1b4e28ba-2fa1-11d2-883f-0016d3cca427:987654\n$/)
     assert.equal(calls.some(([kind, line]) => kind === 'log' && /run pid not recorded.*launch\.pending/.test(line)), fail)
     assert.equal(calls.some(([kind, path]) => kind === 'rm' && path.endsWith('/launch.pending')), !fail)
   }
@@ -488,6 +489,7 @@ test('main reports usage, refusals and success as exit codes', async () => {
   for (const override of [false, true]) {
     const { deps, calls } = fakes({ project: { ...projectFile(), suiteGate: 'ci' } })
     deps.now = () => at
+    deps.pidIdentityIO = { platform: 'none' }
     const spawn = deps.spawnSync
     deps.spawnSync = (file, args, options) => {
       const result = spawn(file, args, options)

@@ -7,7 +7,7 @@ import { checkpointGitEnv } from './checkpoint.mjs'
 import { LANE, RUN_OPTIONS, isObject, parseWorktrees, readGitCommonDir, within } from './lane-core.mjs'
 import { baseCiCheck } from './lean-journal-order.mjs'
 import { createLeanSource, journalState } from './lean-source.mjs'
-import { LAUNCH_PENDING, deadRun, parsePidRecord, probeAlive } from './run-pid.mjs'
+import { LAUNCH_PENDING, deadRun, parsePidRecord, probeAlive, recordAlive } from './run-pid.mjs'
 
 export { parseWorktrees, resolveCommonDir } from './lane-core.mjs'
 export const MAX_ACTIVE_LANES = 'max-active-lanes'
@@ -95,7 +95,7 @@ function countActive({ crewRoot, commonDir, exclude }, d) {
     }
     if (prelaunch) {
       if (locator?.lane === lane.lane && locator.commonDir === commonDir && Number.isSafeInteger(locator.pid) && locator.pid > 0
-        && Number.isSafeInteger(locator.startedAt) && locator.startedAt > 0 && alive(locator.pid, locator.startedAt) !== false) {
+        && Number.isSafeInteger(locator.startedAt) && locator.startedAt > 0 && recordAlive(alive, locator) !== false) {
         count++
         continue
       }
@@ -103,7 +103,7 @@ function countActive({ crewRoot, commonDir, exclude }, d) {
       const pending = within(lane.dir, join(taskDir, 'launch.pending'))
       let pid
       try { pid = parsePidRecord(read(join(taskDir, 'run.pid'), 'utf8')) } catch { /* no recorded PID */ }
-      if (pid ? alive(pid.pid, pid.startedAt) !== false : pending) count++
+      if (pid ? recordAlive(alive, pid) !== false : pending) count++
     } else if (returning || running) {
       const stage = rows.findLast((row) => row.event !== 'ci-progress' && typeof row.stage === 'string' && row.stage.trim())?.stage
       if ((returning || stage !== 'ci') && !deadRun({ rows, taskDir, readFileSync: read, alive })) count++
@@ -112,14 +112,14 @@ function countActive({ crewRoot, commonDir, exclude }, d) {
       try {
         const text = read(join(taskDir, `finish-${rows.lastIndexOf(last)}.claim`), 'utf8')
         const record = parsePidRecord(text)
-        if (text === LAUNCH_PENDING || (record?.rebase && alive(record.pid, record.startedAt) !== false)) count++
+        if (text === LAUNCH_PENDING || (record?.rebase && recordAlive(alive, record) !== false)) count++
       } catch { /* no readable publication claim */ }
     } else {
       // If the parent could not append the decision, the new run can still own the stop claim.
       const boundary = rows.findLastIndex((row) => row.event === 'finish-ready' || (row.event === 'verdict' && row.status === 'stopped'))
       try {
         const pid = read(join(taskDir, 'run.pid'), 'utf8'), record = parsePidRecord(pid)
-        if (record && pid === read(join(taskDir, `finish-${boundary}.claim`), 'utf8') && alive(record.pid, record.startedAt) !== false) count++
+        if (record && pid === read(join(taskDir, `finish-${boundary}.claim`), 'utf8') && recordAlive(alive, record) !== false) count++
       } catch { /* no matching launch evidence */ }
     }
   }

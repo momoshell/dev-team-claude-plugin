@@ -1,10 +1,14 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { scratchDir } from '../test/helpers.mjs'
 import { stateless } from './lean-journal-order.mjs'
-import { deadRun, pidRecord } from './run-pid.mjs'
+import { deadRun, parsePidRecord, pidRecord, probeAlive } from './run-pid.mjs'
+import { admitLane } from './active-lanes.mjs'
+import { PHASES, reclaimStore } from './reclaim.mjs'
+import { reapLaneSeats } from './seat-reap.mjs'
 import { createLeanSource } from './lean-source.mjs'
 import { main as finish } from './finish.mjs'
 import { main as closeout } from './closeout.mjs'
@@ -157,6 +161,117 @@ function checkCloseout(f, discard, expected, ending, { lookup } = {}) {
 }
 
 test('lane endings through journal readers', async (t) => {
+  // A host sleep moves Linux's reported boot time, and `lstart` with it, for a process that never changed (#2920).
+  const bootId = '1b4e28ba-2fa1-11d2-883f-0016d3cca427', recorded = { bootId, ticks: '123456789012' }
+  const stat = (ticks) => `1 (a ) b) S${' 0'.repeat(18)} ${ticks} 0\n`
+  const proc = ({ boot = bootId, text = stat(recorded.ticks), nspid = '1' } = {}) => (path) => path.endsWith('status') ? `NSpid:\t${nspid}\n` : path.endsWith('boot_id') ? `${boot}\n` : text
+  const unreadable = () => { throw new Error('EACCES') }
+  const gone = () => { throw Object.assign(new Error('gone'), { code: 'ESRCH' }) }
+  const lstart = (time) => () => ({ status: 0, stdout: new Date(time).toUTCString().replace(/ GMT$/, '') })
+  let psCalls = 0
+  const slept = () => { psCalls++; return lstart(at + 24_000_000)() }
+  const probe = (linuxIdentity, io = {}, startedAt = at, ps = slept) => probeAlive(process.pid, startedAt, ps, { platform: 'linux', readProc: proc(), linuxIdentity, ...io })
+  assert.equal(probe(recorded), true, 'the same process after a sleep')
+  assert.equal(psCalls, 0)
+  for (const [label, expected, io, identity = recorded] of [
+    ['reused pid', false, { readProc: proc({ text: stat('7') }) }],
+    ['rebooted', false, { readProc: proc({ boot: bootId.replace('1', '2') }) }],
+    ['unreadable boot id', null, { readProc: (path) => path.endsWith('boot_id') ? unreadable() : proc()(path) }],
+    ['unreadable stat', null, { readProc: (path) => path.endsWith('stat') ? unreadable() : proc()(path) }],
+    ['procfs of an outer namespace', null, { readProc: proc({ text: stat('7'), nspid: '901\t1' }) }],
+    ['malformed boot id', null, { readProc: proc({ boot: 'x' }) }],
+    ['partial stat', null, { readProc: proc({ text: stat(recorded.ticks).slice(0, -5) }) }],
+    ['unknown at capture', null, {}, null],
+    ['exited', false, { kill: gone }],
+    ['exited, unknown at capture', false, { kill: gone }, null],
+  ]) assert.equal(probe(identity, io), expected, label)
+
+  const suffix = ` linux=${bootId}:${recorded.ticks}\n`
+  assert.deepEqual(['9\n', `9 ${at}\n`, `9 ${at} rebase\n`, `9 ${at} rebase${suffix}`, '9 linux=unknown\n'].map((text) => parsePidRecord(text)),
+    [{ pid: 9 }, { pid: 9, startedAt: at }, { pid: 9, startedAt: at, rebase: true }, { pid: 9, startedAt: at, rebase: true, linuxIdentity: recorded }, { pid: 9, linuxIdentity: null }])
+  assert.deepEqual(parsePidRecord(`9 ${at} rebase${suffix.slice(0, -4)}`), { pid: 9, startedAt: at, rebase: true, linuxIdentity: null }, 'short write')
+  assert.deepEqual([pidRecord(9, at), pidRecord(9, at, true, recorded), pidRecord(9, at, false, null)], [`9 ${at}\n`, `9 ${at} rebase${suffix}`, `9 ${at} linux=unknown\n`])
+  // Older records: a mismatch is unproven on Linux; macOS keeps its tolerance.
+  assert.deepEqual([probe(undefined), probe(undefined, {}, at, lstart(at)), probe(undefined, {}, null), probe(undefined, { kill: gone })], [null, true, true, false])
+  const mac = (ps, startedAt = at) => probe(recorded, { platform: 'darwin' }, startedAt, ps)
+  assert.deepEqual([mac(lstart(at + 60_000)), mac(lstart(at), at + 60_001), mac(() => ({ status: null }))], [true, false, null])
+
+  // The same three answers must reach every lane and owner decision.
+  const sleeper = scratchDir('journal-sleep-')
+  t.after(() => rmSync(sleeper, { recursive: true, force: true }))
+  const states = [['same process', proc(), true], ['unproven', unreadable, true], ['reused pid', proc({ text: stat('7') }), false]]
+  const linux = (readProc) => (pid, startedAt, ps, options) => probeAlive(pid, startedAt, slept, { ...options, platform: 'linux', readProc })
+  const record = `${process.pid} ${at}${suffix}`
+  const owner = { pid: process.pid, startedAt: at, linuxIdentity: recorded }, seatOwner = { ...owner, processStartedAt: at }
+  const numbered = (history) => history.map((row, i) => ({ lane, at: at + i, ...row }))
+  const finishError = async (f, alive) => {
+    let error = ''
+    const write = process.stderr.write
+    process.stderr.write = (text) => { error += text; return true }
+    try {
+      await finish([lane], { crewRoot: f.root, alive, now, log: () => {}, spawnDetached: unexpected, run: unexpected, git: unexpected, spawnSync: unexpected, kill: unexpected })
+    } finally { process.stderr.write = write }
+    return error
+  }
+  for (const [label, readProc, held] of states) {
+    const rows = numbered(openBuild), alive = linux(readProc)
+    const [f, absent] = [{}, { absent: true }].map((options) => {
+      const copy = fixture(sleeper, rows, null, options)
+      writeFileSync(join(copy.taskDir, 'run.pid'), record)
+      return { ...copy, alive }
+    })
+    assert.equal(deadRun({ ...f, rows })?.pid ?? null, held ? null : process.pid, label)
+    const [run] = createLeanSource({ crewRoot: f.root, archiveRoot: f.archiveRoot, alive }).listRuns()
+    assert.equal(run.reason === 'run-died', !held, label)
+    if (held) {
+      assert.match(await finishError(f, alive), NO_STOP, label)
+      assert.throws(() => recordPr({ lane, url: pr.url, root: f.root, alive, now }), NOT_STOPPED, label)
+      assert.equal(readFileSync(f.journal, 'utf8'), f.text, label)
+      checkCloseout(absent, true, NOT_STOPPED, '')
+    } else {
+      // A live claimant keeps the stop claim; a claimant whose pid now names another process loses it.
+      const claim = join(f.taskDir, `finish-${rows.length}.claim`)
+      writeFileSync(claim, `${process.pid} ${at} linux=${bootId}:7\n`)
+      assert.match(await finishError(f, alive), /finish-running: lane endings may still be running/, label)
+      assert.equal(readFileSync(f.journal, 'utf8'), f.text, label)
+      writeFileSync(claim, record)
+      assert.equal(await finishError(f, alive), '', label)
+      const died = JSON.parse(readFileSync(f.journal, 'utf8').slice(f.text.length))
+      assert.deepEqual([died.reason, died.observation.linuxIdentity], ['run-died', recorded], label)
+    }
+  }
+
+  const locator = { event: 'start-locator', commonDir: sleeper }
+  for (const [history, files] of [
+    [[{ ...locator, ...owner }], {}],
+    [[locator], { 'run.pid': record }],
+    [[locator, ...published], { [`finish-${published.length}.claim`]: `${process.pid} ${at} rebase${suffix}` }],
+    [[locator, ...stopped], { 'run.pid': record, 'finish-3.claim': record }],
+  ]) for (const [label, readProc, held] of states) {
+    const f = fixture(sleeper, numbered(history), null)
+    for (const [name, text] of Object.entries(files)) writeFileSync(join(f.taskDir, name), text)
+    const admitted = admitLane({ crewRoot: f.root, commonDir: sleeper, limit: 1 }, { alive: linux(readProc) }, (reason) => Object.assign(new Error(reason), { reason }))
+    if (held) await assert.rejects(admitted, { reason: 'max-active-lanes' }, `${label}: ${history.length} rows`)
+    else (await admitted)()
+  }
+
+  for (const [label, readProc, held] of states) {
+    const dir = scratchDir('owner-', { parent: sleeper }), acp = join(dir, 'seat-runtime', 'acp-seat-x', 'acp'), file = join(acp, 'builder', 'pgid')
+    let clock = 0
+    const store = reclaimStore({ dir, actor: 'test', deps: { alive: linux(readProc), now: () => clock, sleep: (ms) => { clock += ms } } })
+    writeFileSync(join(dir, '.a.active.json'), JSON.stringify({ reservation_id: 'r1', key: 'a', phase: PHASES.SPAWNING, owner: seatOwner }))
+    assert.equal(store.reserve('a', { phase: PHASES.RESERVED }).reason, held ? 'busy' : 'unresolvable', label)
+    const lock = createHash('sha256').update(JSON.stringify(['marker', 'b'])).digest('hex').slice(0, 32)
+    writeFileSync(join(dir, 'locks', `${lock}.lock.1`), JSON.stringify({ fence: 1, token: 'held', owner, released: false }))
+    assert.equal(store.reserve('b', { phase: PHASES.RESERVED }).reason, held ? 'contended' : undefined, label)
+    mkdirSync(join(acp, 'builder'), { recursive: true })
+    writeFileSync(file, '999')
+    writeFileSync(join(acp, '.builder.active.json'), JSON.stringify({ phase: 'running', dir: join(acp, 'builder'), startedAt: at, at, pid: 999, evidence: { kind: 'pgid', file }, owner: seatOwner }))
+    assert.deepEqual(reapLaneSeats({ dir, alive: linux(readProc), kill: gone }).unproven, held ? [{ role: 'builder', pgid: 999 }] : [], label)
+  }
+  const own = reclaimStore({ dir: join(sleeper, 'own'), actor: 'test', deps: { pidIdentityIO: { platform: 'linux', readProc: proc() } } }).reserve('a', { phase: PHASES.RESERVED })
+  assert.deepEqual(own.marker.owner.linuxIdentity, recorded)
+
   const missingPr = scratchDir('journal-missing-pr-')
   t.after(() => rmSync(missingPr, { recursive: true, force: true }))
   const commit = { event: 'commit', stage: 'commit', head, openFixes: { turns: 1, boundEnded: false } }

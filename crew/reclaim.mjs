@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import { readJsonAt, JSON_STATES } from './json-leaf.mjs'
 import { sleepSync } from './lane-core.mjs'
-import { probeAlive, selfStartedAt } from './run-pid.mjs'
+import { captureIdentity, probeAlive, recordAlive, selfStartedAt } from './run-pid.mjs'
 
 export const PHASES = { RESERVED: 'reserved', SPAWNING: 'spawning', RUNNING: 'running' }
 const VERDICTS = { FREE: 'free', RECLAIMABLE: 'reclaimable', BUSY: 'busy', UNRESOLVABLE: 'unresolvable' }
@@ -35,15 +35,24 @@ function normalDeps(deps) {
     uuid: deps.uuid || randomUUID,
     sleep: deps.sleep || sleepSync,
     pid: deps.pid ?? process.pid,
+    pidIdentityIO: deps.pidIdentityIO,
   }
+}
+
+// Only the real process can vouch for its identity; an injected pid stays a legacy record.
+function selfIdentity(d) {
+  const linuxIdentity = d.pid === process.pid ? captureIdentity(d.pid, d.pidIdentityIO) : undefined
+  return linuxIdentity === undefined ? {} : { linuxIdentity }
 }
 
 function ownerState(owner, d) {
   if (!owner || !Number.isSafeInteger(owner.pid) || owner.pid <= 0) return LIVENESS.UNKNOWN
-  if (owner.processStartedAt !== undefined) {
+  const { pid, processStartedAt, linuxIdentity } = owner
+  if (processStartedAt !== undefined || linuxIdentity !== undefined) {
     try {
-      if (Number.isSafeInteger(owner.processStartedAt) && owner.processStartedAt > 0
-        && d.alive(owner.pid, owner.processStartedAt) === false) return LIVENESS.DEAD
+      // A lock owner has an identity and no process start time.
+      if ((processStartedAt === undefined || (Number.isSafeInteger(processStartedAt) && processStartedAt > 0))
+        && recordAlive(d.alive, { pid, startedAt: processStartedAt, linuxIdentity }) === false) return LIVENESS.DEAD
     } catch { /* not proven dead */ }
     return LIVENESS.ALIVE
   }
@@ -169,7 +178,7 @@ export function reclaimStore({ dir, actor, evidencePolicies = {}, deps = {} }) {
       }
       const fence = (cur?.fence || 0) + 1
       const token = d.uuid()
-      const record = { fence, token, owner: { pid: d.pid, startedAt: d.now() }, actor, at: d.now(), released: false }
+      const record = { fence, token, owner: { pid: d.pid, startedAt: d.now(), ...selfIdentity(d) }, actor, at: d.now(), released: false }
       const tmp = join(lockDir, `.${name}.${token}.tmp`)
       try {
         d.writeFileSync(tmp, JSON.stringify(record))
@@ -295,7 +304,7 @@ function reservationEngine({ dir, phases, evidencePolicy, deps, lock }) {
         const verdict = verdictOf(key, item)
         if (verdict.verdict !== VERDICTS.FREE) return { ok: false, reason: verdict.verdict === VERDICTS.UNRESOLVABLE ? 'unresolvable' : 'busy' }
         const reservation_id = d.uuid()
-        const owner = { pid: d.pid, startedAt: d.now(), ...(d.pid === process.pid ? { processStartedAt: selfStartedAt() } : {}) }
+        const owner = { pid: d.pid, startedAt: d.now(), ...(d.pid === process.pid ? { processStartedAt: selfStartedAt() } : {}), ...selfIdentity(d) }
         const marker = { ...record, reservation_id, key, phase: record.phase, owner, evidence: record.evidence, at: d.now() }
         if (!validPhase(marker.phase)) return { ok: false, reason: 'unresolvable' }
         try { writeNew(pathOf(key), marker) } catch (err) {

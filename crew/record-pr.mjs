@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url'
 import { createLeanSource } from './lean-source.mjs'
 import { stateless, supersededReturn } from './lean-journal-order.mjs'
 import { LANE, findingLine, isObject, lastReviewedPoints, parseJournalRows, reviewLabel, within } from './lane-core.mjs'
-import { parsePidRecord, probeAlive } from './run-pid.mjs'
+import { parsePidRecord, probeAlive, recordAlive } from './run-pid.mjs'
 import { claimStopFile, recordDeadRun } from './run-died.mjs'
 
 class RecordPrRefusal extends Error {}
@@ -53,7 +53,7 @@ function quietReady(dir, taskDir, alive) {
     if (!entry) return true
     if (!entry.isFile()) return false
     const record = parsePidRecord(readFileSync(path, 'utf8'))
-    return !!record && alive(record.pid, record.startedAt) === false
+    return !!record && recordAlive(alive, record) === false
   } catch { return false }
 }
 

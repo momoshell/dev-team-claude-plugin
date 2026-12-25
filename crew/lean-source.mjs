@@ -191,10 +191,11 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
   const root = resolve(crewRoot)
   const archive = resolve(archiveRoot ?? join(dirname(root), '.crew-journal-archive'))
   const cache = new Map(), probes = new Map()
-  function memoAlive(pid, startedAt) {
-    const key = `${pid}:${startedAt}`, previous = probes.get(key), at = now()
+  function memoAlive(...args) {
+    const [pid, startedAt, , options] = args
+    const key = `${pid}:${startedAt}:${JSON.stringify(options?.linuxIdentity)}`, previous = probes.get(key), at = now()
     if (previous && (previous.value === false || at - previous.at < 60000)) return previous.value
-    const value = alive(pid, startedAt)
+    const value = alive(...args)
     probes.set(key, { value, at })
     return value
   }
@@ -599,8 +600,8 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
       status = 'stopped'; reason = 'archived-without-terminal-row'; running = false
       inferredEndReason = 'the lane was archived without a terminal row'
     }
-    if (!found.archived && !error && deadRun({ rows, taskDir: join(found.dir, 'task'), alive: (pid, startedAt) => {
-      const result = memoAlive(pid, startedAt)
+    if (!found.archived && !error && deadRun({ rows, taskDir: join(found.dir, 'task'), alive: (...args) => {
+      const result = memoAlive(...args)
       process_alive = typeof result === 'boolean' ? result : null
       return result
     }, readFileSync: (path, encoding) => {

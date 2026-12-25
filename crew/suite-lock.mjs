@@ -4,7 +4,7 @@ import { linkSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSyn
 import { hostname } from 'node:os'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
-import { probeAlive, selfStartedAt } from './run-pid.mjs'
+import { captureIdentity, probeAlive, recordAlive, selfStartedAt } from './run-pid.mjs'
 import { sampledBudget } from './host-sleep.mjs'
 import { readGitCommonDir } from './lane-core.mjs'
 
@@ -51,7 +51,7 @@ function holderState(record, path) {
     || !Number.isSafeInteger(record.pid) || record.pid <= 1 || !Number.isFinite(record.startedAt)) return unknown
   if (read(`${path}.released`).value?.token === record.token) return { ...record, state: 'dead' }
   if (record.host !== host) return unknown
-  const alive = probeAlive(record.pid, record.startedAt)
+  const alive = recordAlive(probeAlive, record)
   const group = read(`${path}.group`)
   const pgid = group.value?.token === record.token ? group.value.pgid : null
   const holder = { ...record, pgid, state: alive === true ? 'live' : 'unknown' }
@@ -106,7 +106,7 @@ export async function acquireSuiteLock({ cwd, lane, signal, suiteSlots = 1 }) {
         // Fenced exclusive publication, as in reclaim.mjs. Keep epoch records so a
         // delayed contender can never recreate an old epoch (or delete a successor).
         const token = randomUUID()
-        const record = { token, pid: process.pid, startedAt: selfStartedAt(), host, lane: lane ?? null }
+        const record = { token, pid: process.pid, startedAt: selfStartedAt(), linuxIdentity: captureIdentity(process.pid), host, lane: lane ?? null }
         const path = join(dir, `${fence + 1}.json`)
         const tmp = join(dir, `.${token}.tmp`)
         let published = false

@@ -98,8 +98,10 @@ test('closeout preserves journal refusal messages for malformed and non-object r
 test('discard is not blocked by a claim whose pid now names a later process (S3-4)', () => {
   const w = world({ rows: [...STOPPED, PR_ROW] })
   try {
-    writeFileSync(join(w.leaf, 'task', 'finish-1.claim'), `${process.pid} ${Date.now() - 86_400_000}\n`)
-    const result = close(w, { state: 'CLOSED', argv: [LANE, '--discard'], alive: probeAlive })
+    // On Linux only another identity proves reuse; macOS still reads the old start time.
+    writeFileSync(join(w.leaf, 'task', 'finish-1.claim'), `${process.pid} ${Date.now() - 86_400_000} linux=00000000-0000-0000-0000-000000000000:0\n`)
+    const readProc = (path) => path.endsWith('status') ? 'NSpid:\t1\n' : path.endsWith('boot_id') ? '1b4e28ba-2fa1-11d2-883f-0016d3cca427\n' : `1 (node) S${' 0'.repeat(18)} 987654 0\n`
+    const result = close(w, { state: 'CLOSED', argv: [LANE, '--discard'], alive: (pid, at, ps, options) => probeAlive(pid, at, ps, { ...options, readProc }) })
     assert.equal(result.status, 0, result.err)
   } finally { w.done() }
 })
@@ -732,7 +734,8 @@ test('merged closeout stops a proven live seat process group recorded under seat
       mkdirSync(seatDir, { recursive: true })
       writeFileSync(file, String(group))
       const start = selfStartedAt(), now = () => start + 5000
-      const deadOwner = (pid, stamp) => probeAlive(pid, stamp, () => ({ status: 0, stdout: new Date(start + 120_000).toUTCString().replace(/ GMT$/, '') }))
+      // The death here is a wall-time mismatch, which only the non-Linux probe accepts as proof.
+      const deadOwner = (pid, stamp) => probeAlive(pid, stamp, () => ({ status: 0, stdout: new Date(start + 120_000).toUTCString().replace(/ GMT$/, '') }), { platform: 'darwin' })
       const store = reclaimStore({ dir, actor: 'test', deps: { alive: deadOwner, now, kill: () => {} } })
       const reservation = store.reserve('planner', { phase: PHASES.RESERVED, dir: seatDir, startedAt: now(), evidence: { kind: 'pgid', file }, ...(forced && { reapDescendants: true }) })
       assert.equal(reservation.ok, true)

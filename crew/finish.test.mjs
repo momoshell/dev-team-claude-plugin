@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import { spawnSync } from 'node:child_process'
 import assert from 'node:assert/strict'
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { git, scratchDir, trackProcessGroupFile, treeDigest } from '../test/helpers.mjs'
 import { createHash } from 'node:crypto'
@@ -16,6 +16,7 @@ import { showLane } from './show.mjs'
 import { admitLane } from './active-lanes.mjs'
 import { readLaneOverlap } from './lane-overlap.mjs'
 import { probeAlive } from './run-pid.mjs'
+import { checkoutDrift, checkoutState, writeContinuation } from './loop-continuation.mjs'
 
 const FINDING = { id: 'R1', severity: 'must-fix', location: 'lib.mjs:1', summary: 'Fix the defect' }
 const STOP = { reason: 'round-bound', observation: { stage: 'review', detail: 'three review rounds spent' } }
@@ -1623,4 +1624,70 @@ test('main parses the decision flags and returns 2 for any other shape', async (
   for (const argv of [['lane9', '--accept', '--notes'], ['lane9', '--return'], ['lane9', '--abandon', 'x'], ['lane9', '--bogus'], ['lane9', '--notes', 'f'], ['--accept']]) {
     assert.equal(await main(argv, {}), 2, argv.join(' '))
   }
+})
+
+test('a paused checkout that cannot be compared exactly counts as changed', (t) => {
+  const cwd = scratchDir('pause-checkout-'), nested = join(cwd, 'nested'), link = join(cwd, 'link'), secret = join(cwd, 'secret')
+  git(cwd, 'init', '-qb', 'main'); git(cwd, 'config', 'user.name', 'Test'); git(cwd, 'config', 'user.email', 'test@example.invalid')
+  symlinkSync('a', link); git(cwd, 'add', '.'); git(cwd, 'commit', '-qm', 'link')
+  mkdirSync(nested); git(nested, 'init', '-qb', 'main'); writeFileSync(join(nested, 'file'), 'one\n')
+  // Targets that differ only in one byte that is not UTF-8. A filesystem may refuse to hold them.
+  const retarget = (byte) => { rmSync(link, { force: true }); symlinkSync(Buffer.from([0x61, byte]), link) }
+  let bytes = true
+  try { retarget(0xff) } catch { bytes = false; rmSync(link, { force: true }); symlinkSync('a', link) }
+  const paused = checkoutState(cwd)
+  assert.deepEqual([paused.unreadable, checkoutDrift(cwd, paused)], [[], null])
+  writeFileSync(join(nested, 'file'), 'two\n')
+  assert.deepEqual(checkoutDrift(cwd, paused)?.paths, ['nested/'])
+  writeFileSync(join(nested, 'file'), 'one\n')
+  if (bytes) {
+    retarget(0xfe)
+    assert.deepEqual(checkoutDrift(cwd, paused)?.paths, ['link'])
+    retarget(0xff)
+  }
+  if (process.getuid?.() === 0) return // root lists any directory
+  mkdirSync(secret); writeFileSync(join(secret, 'file'), 'unseen\n'); chmodSync(secret, 0o000)
+  t.after(() => chmodSync(secret, 0o755))
+  const drift = checkoutDrift(cwd, paused)
+  assert.deepEqual([drift?.head, drift?.paths], [false, []])
+  assert.match(drift.unreadable.join(), /secret/)
+})
+
+test('a paused return reads and launches its own repository, whatever Git settings the shell holds', async (t) => {
+  const f = fixture({ rows: [{ event: 'verdict', status: 'stopped', reason: 'paused', observation: { continuation: 'continuation-t.bin' } }] })
+  const { cwd } = f, held = { ...process.env }
+  t.after(() => {
+    for (const key of Object.keys(process.env)) if (!Object.hasOwn(held, key)) delete process.env[key]
+    Object.assign(process.env, held)
+    cleanup(f)
+  })
+  git(cwd, 'init', '-qb', 'lane9'); git(cwd, 'config', 'user.name', 'Test'); git(cwd, 'config', 'user.email', 'test@example.invalid')
+  writeFileSync(join(cwd, 'dep'), 'one\n'); git(cwd, 'add', '.'); git(cwd, 'commit', '-qm', 'dep'); git(cwd, 'update-index', '--assume-unchanged', 'dep')
+  const checkout = checkoutState(cwd)
+  writeContinuation(f.taskDir, 't', { log: [], stages: [], jumps: [], guidance: [], pausedStage: 'build', spec: { id: 'lane9', cwd }, checkout })
+
+  process.env.GIT_LITERAL_PATHSPECS = '1'
+  writeFileSync(join(cwd, 'dep'), 'two\n')
+  assert.deepEqual(checkoutDrift(cwd, checkout)?.paths, ['dep'])
+  writeFileSync(join(cwd, 'dep'), 'one\n')
+  git(cwd, 'switch', '-qc', 'lane9\u00a0') // trim() would read it as the branch it left
+  assert.equal(checkoutDrift(cwd, checkout)?.head, true)
+  git(cwd, 'switch', '-q', 'lane9')
+  chmodSync(join(cwd, 'dep'), 0o755)
+  for (const config of [{ GIT_CONFIG_PARAMETERS: "'core.filemode'='false'" }, { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.filemode', GIT_CONFIG_VALUE_0: 'false' }]) {
+    delete process.env.GIT_CONFIG_PARAMETERS
+    Object.assign(process.env, config)
+    assert.deepEqual(checkoutDrift(cwd, checkout)?.paths, ['dep'], Object.keys(config)[0])
+  }
+  chmodSync(join(cwd, 'dep'), 0o644)
+
+  const file = join(f.base, 'guidance'), elsewhere = join(f.base, 'elsewhere')
+  writeFileSync(file, '')
+  Object.assign(process.env, { GIT_DIR: elsewhere, GIT_WORK_TREE: elsewhere, GIT_INDEX_FILE: elsewhere,
+    GIT_GLOB_PATHSPECS: '1', GIT_ICASE_PATHSPECS: '1' })
+  let env
+  await decideFinish({ lane: 'lane9', root: f.root, choice: 'return', file, deps: { platform: 'linux', log: () => {}, spawnDetached: (_file, _args, options) => { env = options.env; return 4242 } } })
+  assert.deepEqual(['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_CONFIG_COUNT'].map((key) => env[key]), [undefined, undefined, undefined, undefined])
+  const added = spawnSync('git', ['--literal-pathspecs', 'add', '--', 'dep'], { cwd, env, encoding: 'utf8' })
+  assert.equal(added.status, 0, added.stderr)
 })

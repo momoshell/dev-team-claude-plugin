@@ -143,6 +143,39 @@ test('steps counts a red fast check as a builder repeat but not an unmeasured on
   } finally { w.done() }
 })
 
+test('steps keeps the trigger of a builder turn across a pause', () => {
+  const w = world(), at = '2026-11-20T00:00:00.000Z'
+  const builder = { event: 'seat-turn', stage: 'build', role: 'builder', at }
+  const paused = { event: 'verdict', status: 'stopped', reason: 'paused', at }
+  const rows = [builder]
+  const returned = () => ({ event: 'finish-decision', choice: 'return', launchedAt: rows.length, at })
+  // A fast child writes its turn before the decision row lands; `launchedAt` still places the launch after the pause.
+  const resumed = (before, turn = builder) => {
+    rows.push(...before, paused)
+    const decision = returned()
+    rows.push(turn, decision)
+  }
+  try {
+    resumed([{ event: 'builder-continue' }])
+    resumed([{ event: 'verdict', status: 'reviewed', verdict: 'changes-needed' }])
+    resumed([{ event: 'stage-start', stage: 'suite-repair' }], { ...builder, stage: 'suite-repair' })
+    resumed([{ event: 'lead-rulings', rulings: [{ id: 'lead-bounce' }] }])
+    resumed([])
+    rows.push({ event: 'check', check: 'fast-check', result: { status: 'red' } }, paused)
+    rows.push(returned(), paused)
+    rows.push(returned(), builder)
+    // A finish pass paused before its first builder turn is still that pass.
+    rows.push({ ...paused, reason: 'round-bound' })
+    rows.push(returned(), paused)
+    rows.push(returned(), builder)
+    w.lane('paused', rows)
+    let out = ''
+    assert.equal(steps(['--json'], { root: w.root, archiveRoot: w.archiveRoot, now: () => Date.parse('2026-11-23'), stdout: (t) => { out += t }, stderr: () => {} }), 0)
+    assert.deepEqual(JSON.parse(out).lanes.find((lane) => lane.lane === 'paused').repeat_builders.map(({ trigger }) => trigger),
+      ['builder-continue', 'review-changes', 'suite-red', 'lead-bounce', 'unclassified', 'fast-check-red', 'finish-return'])
+  } finally { w.done() }
+})
+
 function seat(w, n) {
   const file = join(w.root, 'dt-deadplan', 'deadplan', 'seat-runtime', `acp-seat-${n}`, 'acp', 'planner', 'pgid')
   mkdirSync(dirname(file), { recursive: true })

@@ -730,7 +730,9 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
       : status === 'stopped' && !state.inferredEndReason ? last : null
     return {
       source: 'lean', adw_id: leanIdentity(found.lane), goal: found.lane, repo_slug: `dt-${found.lane}`, task_slug: found.lane,
-      latest_stage, open_stages, status, reason, running, phases, seats, pr, hand_finished, pr_actor,
+      // A pause inside nested stages leaves the outer one unfinished; its verdict names the last one that finished.
+      latest_stage: status === 'stopped' && reason === 'paused' && !visualizerDetail && typeof last.stage === 'string' ? last.stage : latest_stage,
+      open_stages, status, reason, running, phases, seats, pr, hand_finished, pr_actor,
       ...(includeStopText ? { stop_summary: chain ?? stop?.summary ?? null, stop_question: chain ? null : stop?.question ?? null } : {}),
       ...(visualizerDetail ? { suite_gate: found.spec.suiteGate ?? null, activity_by_role: Object.fromEntries(activity), open_phase_ids,
         process_alive: state.process_alive, decision_at: rowTime(decision?.at), max_outward_checks: MAX_OUTWARD_CHECKS,

@@ -30,14 +30,16 @@ export function readCheckpointRepo(taskDir) {
   return commonDir
 }
 
-export function checkpointGitEnv() {
-  const env = { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_NO_LAZY_FETCH: '1' }
-  // Do not inherit another checkout's index, ref namespace or object store.
+// process.env without what points Git at another checkout, index, ref namespace, object store or configuration.
+export function gitRepoEnv() {
+  const env = { ...process.env }
   for (const key of ['GIT_DIR', 'GIT_COMMON_DIR', 'GIT_WORK_TREE', 'GIT_IMPLICIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_PREFIX', 'GIT_NAMESPACE',
     'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_QUARANTINE_PATH', 'GIT_CONFIG', 'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_COUNT',
     'GIT_SHALLOW_FILE', 'GIT_GRAFT_FILE']) delete env[key]
   return env
 }
+
+export const checkpointGitEnv = () => ({ ...gitRepoEnv(), GIT_OPTIONAL_LOCKS: '0', GIT_NO_LAZY_FETCH: '1' })
 
 class CheckpointGitError extends Error {}
 

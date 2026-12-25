@@ -21,7 +21,7 @@
 // `--return <file|->` uses a file or stdin as guidance for the whole run: it resumes planning or runs a post-build
 // finish pass on a finishable stop, dead run or ready lane (counted reviews across passes share three rounds).
 // `--abandon` ends a stopped, dead run or ready lane unpublished. Each appends a `finish-decision` row; a lane takes one decision per stop or ready.
-// Refusals write no decision: `finish-worktree` (the worktree is gone), `finish-premise` (the lane never reached
+// Refusals write no decision: `finish-worktree` (the worktree is gone, or changed while the lane was paused), `finish-premise` (the lane never reached
 // a build), `finish-running` (a run is active or has claimed the lane), `lane-admission-busy`
 // (the project admission lock is held), `finish-published` and `finish-committed` (the build is committed and cannot be proven to be the unpublished HEAD), `finish-no-build`
 // (no schema-valid builder envelope in the journal). A non-Chain return at the project's `maxActiveLanes` cap
@@ -41,18 +41,19 @@ import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
-import { FINISH_REVIEW_ROUNDS, checkRepublish, composeLanePrBody, openPullRequest, proofRetryTimeoutMs, runSuite, validTimeout, withoutIssueTokens } from './checks.mjs'
-import { HEX_OID, LANE, RUN_OPTIONS, buildHow, describeError, finishFindingRole, isObject, lastReviewedPoints, MAX_OPEN_FINDINGS_TURNS, mergeReviewFindings, openPointLine, orderedFindings, outwardPoints, parseJournalRows, sleepSync, techLeadSeedFindings, trackOpenFindings, validOid, validOpenFindings, within } from './lane-core.mjs'
+import { DIRTY_PATHS_MAX, FINISH_REVIEW_ROUNDS, checkRepublish, composeLanePrBody, openPullRequest, proofRetryTimeoutMs, runSuite, validTimeout, withoutIssueTokens } from './checks.mjs'
+import { HEX_OID, LANE, RUN_OPTIONS, buildHow, describeError, finishFindingRole, isObject, lastReviewedPoints, MAX_OPEN_FINDINGS_TURNS, mergeReviewFindings, openPointLine, orderedFindings, outwardPoints, parseJournalRows, resumesPause, sleepSync, techLeadSeedFindings, trackOpenFindings, validOid, validOpenFindings, within } from './lane-core.mjs'
+import { checkoutDrift, readContinuation } from './loop-continuation.mjs'
 import { chainGuidance, journalState, overlapDecision, stopDetails } from './lean-source.mjs'
 import { validReviewerSnapshot } from './review-continuity.mjs'
 import { AGENT_ROLES, FINDING_ID, MAX_OUTWARD_CHECKS, TIERS, markdownSection, mergeQuality, validateEnvelope, validOutwardReport, validQualityItem } from './protocols.mjs'
 import { LAUNCH_PENDING, captureIdentity, deadRun, parsePidRecord, pidRecord, probeAlive, provenQuiet, recordAlive, writeRunPid } from './run-pid.mjs'
 import { claimPidFile, claimStopFile, recordDeadRun } from './run-died.mjs'
 import { publicationRepairMessage, unrecordedPublication } from './record-pr.mjs'
-import { checkpointGitEnv } from './checkpoint.mjs'
+import { checkpointGitEnv, gitRepoEnv } from './checkpoint.mjs'
 import { holdIdleSleep } from './host-sleep.mjs'
 import { OnboardRefusal, requireLaneProject } from './onboard.mjs'
 import { admitLane, gitCommonDir, MAX_ACTIVE_LANES } from './active-lanes.mjs'
@@ -190,13 +191,15 @@ function planFor(d, lane, taskDir, recordedTier, rows) {
 const buildEvidence = (row) => row.role === 'builder' || (row.event === 'stage-start' && ['build', 'conflict', 'review', 'suite', 'commit'].includes(row.stage))
 const stageStart = (row, stage) => row.event === 'stage-start' && row.stage === stage
 const skippedFix = (row) => row.event === 'stage-end' && row.stage === 'build' && typeof row.outcome?.skippedOpenFindings === 'string' ? row.outcome.skippedOpenFindings : undefined
-const publicationStart = (row) => row.event === 'run-start' || row.event === 'finish-ready' || (row.event === 'verdict' && row.status === 'stopped')
+// A pause is not a boundary for evidence: the resumed run carries its checks, reviews and rounds on.
+const boundaryStop = (row) => row.event === 'verdict' && row.status === 'stopped' && row.reason !== 'paused'
+const publicationStart = (row) => row.event === 'run-start' || row.event === 'finish-ready' || boundaryStop(row)
   || stageStart(row, 'discard') || stageStart(row, 'republish-checkout')
 
 // Planning stops do not start the finish review budget or combine the two judge seats' findings.
 function finishReviewStart(rows, before, recoveredStopAt = before) {
   const build = rows.findIndex(buildEvidence)
-  const boundary = rows.findIndex((row, index) => (index > build && row.event === 'verdict' && row.status === 'stopped')
+  const boundary = rows.findIndex((row, index) => (index > build && boundaryStop(row))
     || (row.event === 'stage-start' && row.stage === 'base-paths'))
   return Math.min(before, recoveredStopAt, boundary < 0 ? before : boundary)
 }
@@ -207,7 +210,7 @@ function finishFindings(rows, before, judge, reviewStart, drops) {
   let imported = false
   for (let index = 0; index < before; index++) {
     const row = rows[index]
-    if (index >= reviewStart && (index === reviewStart || row.event === 'finish-ready' || row.event === 'verdict' && row.status === 'stopped')) imported = true
+    if (index >= reviewStart && (index === reviewStart || row.event === 'finish-ready' || boundaryStop(row))) imported = true
     if (row.event !== 'verdict' || row.status !== 'reviewed') continue
     const role = row.role ?? 'reviewer'
     // The first reviewer in each finish pass replaces both seats' imported findings.
@@ -290,7 +293,7 @@ function finishOpenHistory(rows, refusalReason, reviewStart = finishReviewStart(
   const reproReviewsComplete = () => reproReviews.size > 0 && [...reproReviews.values()].every(Boolean)
   let turns = 0, boundEnded = false, marked = false, outward, batchPending = false, reproIds, measured = false, imported = false
   for (const [index, row] of rows.entries()) {
-    if (index >= reviewStart && (index === reviewStart || row.event === 'finish-ready' || row.event === 'verdict' && row.status === 'stopped')) imported = true
+    if (index >= reviewStart && (index === reviewStart || row.event === 'finish-ready' || boundaryStop(row))) imported = true
     if (outward && stageStart(row, 'base-paths')) outward.report = withoutOutwardReruns(outward.report)
     if (stageStart(row, 'build')) marked = false
     const ordinal = stageStart(row, 'build') ? row.openFindingsTurn : undefined
@@ -390,7 +393,7 @@ function finishTechLeadPass(rows, drops) {
       secondReviewTree = checkedTree
       checkedTree = details = undefined
     } else if (['checked-tree', 'base-paths', 'build', 'suite-repair', 'ci-repair', 'rebase', 'uncommit', 'conflict'].some((stage) => stageStart(row, stage))
-      || row.event === 'run-start' || row.event === 'finish-ready' || row.event === 'verdict' && row.status === 'stopped') {
+      || row.event === 'run-start' || row.event === 'finish-ready' || boundaryStop(row)) {
       checkedTree = secondReviewTree = details = undefined
     } else if (row.event === 'check' && row.check === 'checked-tree') {
       const { status, stdout, stdoutBytes } = row.result ?? {}
@@ -457,8 +460,9 @@ function releaseClaim(d, claim) {
 }
 
 // Writes finish.json and spawns the detached run; a launch that fails releases the claim, so the lane can be retried.
-function launch(d, { crewRoot, taskDir, spec, finish, claim, decisionClaim, recovery, drops }) {
-  const specPath = join(taskDir, 'finish.json')
+function launch(d, { crewRoot, taskDir, spec, finish, resume, claim, decisionClaim, recovery, drops }) {
+  // A resumed pause runs the paused run's own spec, and leaves finish.json as that run wrote it.
+  const specPath = join(taskDir, resume ? 'resume.json' : 'finish.json')
   const started = join(crewRoot, 'briefs', 'started')
   const log = join(started, `${spec.id}.run.log`)
   const warnPid = () => {
@@ -467,12 +471,14 @@ function launch(d, { crewRoot, taskDir, spec, finish, claim, decisionClaim, reco
   let pid, startedAt, linuxIdentity
   try {
     d.mkdirSync(started, { recursive: true })
-    d.writeFileSync(specPath, `${JSON.stringify({ ...spec, shape: 'finish', finish }, null, 2)}\n`)
+    d.writeFileSync(specPath, `${JSON.stringify(resume ?? { ...spec, shape: 'finish', finish }, null, 2)}\n`)
     // Until the child PID is recorded, the stop claim must not prove only the launcher dead.
     d.writeFileSync(claim, LAUNCH_PENDING)
     d.rmSync(join(taskDir, 'run.pid'), { force: true })
     try {
-      pid = d.spawnDetached(process.execPath, [LEAN, specPath], { cwd: spec.cwd, log })
+      // A resumed run writes the checkout just compared, whatever repository or index this shell names. The two
+      // pathspec modes are off because its `git add --literal-pathspecs` dies beside them.
+      pid = d.spawnDetached(process.execPath, [LEAN, specPath], { cwd: spec.cwd, log, env: resume ? { ...gitRepoEnv(), GIT_GLOB_PATHSPECS: '0', GIT_ICASE_PATHSPECS: '0' } : undefined })
       startedAt = d.now()
       if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error('no valid pid')
       linuxIdentity = captureIdentity(pid, d.pidIdentityIO)
@@ -660,6 +666,7 @@ export function finishLane({ lane, root, deps = {}, guidance, priorReviewRounds 
   const { taskDir, spec, rows, recordedTier } = loaded
   checkFinishActivity(loaded)
   requireWorktree(d, spec)
+  if (rows.findLast((row) => row.event === 'verdict' && row.status === 'stopped')?.reason === 'paused') throw new FinishRefusal('finish-premise', `lane ${lane} is paused; resume it with crew finish ${lane} --return <file>`)
   const { stopped, stopAt, planning } = stoppedLane(d, lane, taskDir, rows, guidance !== undefined)
   if (stopped.reason === 'lane-overlap' && (!expected || guidance === undefined)) throw new FinishRefusal('finish-premise', 'use --return to answer the overlap stop')
   const died = stopped.reason === 'run-died'
@@ -911,12 +918,54 @@ export async function decideFinish({ lane, root, choice, file, deps = {} }) {
   } finally { release?.() }
 }
 
+// The paused run goes on from its record: no finish pass, no new round budget.
+function resumePausedLane(d, crewRoot, loaded, stopAt, notes) {
+  const { lane, taskDir, spec, rows } = loaded
+  if (rows.slice(stopAt + 1).some((row) => row.event === 'stage-start' || row.event === 'finish-ready')) throw new FinishRefusal('finish-running', `lane ${lane} has run again since it stopped`)
+  if (rows.some((row) => row.event === 'pr')) throw new FinishRefusal('finish-published', `lane ${lane} already has a recorded PR`)
+  const name = rows[stopAt].observation?.continuation
+  let continuation, record
+  try {
+    continuation = join(taskDir, basename(name))
+    record = readContinuation(continuation)
+    if (record.spec.id !== lane || record.spec.cwd !== spec.cwd) throw new Error('it belongs to another lane')
+  } catch (error) {
+    throw new FinishRefusal('finish-unreadable', `cannot read lane ${lane}'s pause record: ${error?.code ?? error?.message}`)
+  }
+  requireWorktree(d, spec)
+  // The resumed run keeps its results and runs its git steps, so the checkout must be as it paused.
+  const drift = checkoutDrift(spec.cwd, record.checkout)
+  if (drift) {
+    const [oid, ref] = record.checkout.head.split('\n')
+    const listed = (kind, paths) => paths.length
+      ? `; ${kind} paths: ${JSON.stringify(paths.slice(0, DIRTY_PATHS_MAX))}${paths.length > DIRTY_PATHS_MAX ? ` and ${paths.length - DIRTY_PATHS_MAX} more` : ''}` : ''
+    const unreadable = drift.unreadable ?? []
+    const what = `${drift.unreadable ? 'cannot be read' : 'changed while it was paused'}${drift.head ? ' (branch or HEAD)' : ''}`
+    throw new FinishRefusal('finish-worktree', `lane ${lane}'s checkout ${what}${listed('unreadable', unreadable)}${listed('changed', drift.paths.filter((path) => !unreadable.includes(path)))}. Restore it, on ${ref} at ${oid}, and return it again`)
+  }
+  const claim = claimDecision(d, lane, taskDir, stopAt)
+  let launched = false
+  try {
+    requireUnchanged(d, lane, crewRoot, loaded, 'claiming its decision')
+    const stopClaim = claimStop(d, lane, taskDir, stopAt)
+    const started = launch(d, { crewRoot, taskDir, spec, claim: stopClaim, decisionClaim: claim,
+      resume: { ...record.spec, resume: { continuation, guidance: notes } },
+      finish: { stop: { reason: 'paused' }, findings: [] }, drops: findingDrops() })
+    launched = true
+    d.appendFileSync(join(taskDir, 'journal.jsonl'), `${JSON.stringify(decisionRow(d, loaded, 'return', notes))}\n`)
+    return { ...started, choice: 'return' }
+  } finally {
+    if (!launched) releaseClaim(d, claim)
+  }
+}
+
 function returnStoppedLane(d, crewRoot, loaded, stopAt, file, { guidance, notesError }) {
   const { lane, taskDir, spec, rows } = loaded
   const choice = 'return'
   if (typeof file !== 'string') throw new FinishRefusal('finish-unreadable', '--return needs a guidance file or - for stdin')
   if (notesError) throw notesError
   const notes = guidance ?? readDecisionNotes(d, choice, file)
+  if (rows[stopAt].reason === 'paused') return resumePausedLane(d, crewRoot, loaded, stopAt, notes)
   const overlap = overlapResponse(lane, rows, stopAt, notes, spec.laneOverlapStop)
   let recoveredStopAt, previous, hasPrevious = false
   try { previous = JSON.parse(d.readFileSync(join(taskDir, 'finish.json'), 'utf8'))?.finish; hasPrevious = true } catch (error) {
@@ -991,7 +1040,7 @@ function verifyAcceptChecks({ lane, spec, rows }, readyAt) {
   const ready = rows[readyAt]
   // A new build or a soft reset for a recheck supersedes the previous checks, as does a new finish pass.
   const beforeReady = rows.slice(0, readyAt)
-  const roundStart = beforeReady.findLastIndex((row) => row.event === 'finish-ready' || (row.event === 'verdict' && row.status === 'stopped')
+  const roundStart = beforeReady.findLastIndex((row) => row.event === 'finish-ready' || boundaryStop(row)
     || (row.event === 'stage-start' && ['base-paths', 'build', 'suite-repair', 'uncommit'].includes(row.stage)))
   const round = beforeReady.slice(roundStart + 1)
   const checks = (spec.suiteGate === 'ci' ? ['proof'] : ['suite', 'proof']).map((name) => [name, round.findLast((row) => row.event === 'check' && row.check === name)])
@@ -1050,7 +1099,7 @@ async function decideLoadedFinish(d, crewRoot, current, choice, file, { chainSto
   if (choice === 'return' && typeof file !== 'string') throw new FinishRefusal('finish-unreadable', '--return needs a guidance file or - for stdin')
   let stopped, priorReviewRounds, recoveredStopAt, reviewStart
   if (choice === 'return') {
-    stopped = rows.slice(0, readyAt).findLast((row) => row.event === 'verdict' && row.status === 'stopped')
+    stopped = rows.slice(0, readyAt).findLast(boundaryStop)
     let previous
     try { previous = JSON.parse(d.readFileSync(join(taskDir, 'finish.json'), 'utf8')).finish } catch { /* older finishes may have no spec */ }
     if (previous?.stop?.reason === 'run-died' && Number.isSafeInteger(previous.recoveredStopAt)
@@ -1280,7 +1329,7 @@ function publishedBodySeed(rows, last, publication, recordedTier, { readingArchi
     if (readyAt >= 0) {
       // Seed blocking findings under the original seat before replaying the finish reviews.
       const resumedAt = rows.findLast((row) => row.event === 'finish-decision' && row.choice === 'return'
-        && Number.isSafeInteger(row.launchedAt) && row.launchedAt >= start && row.launchedAt < readyAt)?.launchedAt
+        && Number.isSafeInteger(row.launchedAt) && row.launchedAt >= start && row.launchedAt < readyAt && !resumesPause(rows, row.launchedAt))?.launchedAt
       const basePaths = before.findIndex((row, index) => index >= start && stageStart(row, 'base-paths'))
       start = resumedAt ?? (basePaths >= 0 ? basePaths : start)
       const prefix = before.slice(0, start)

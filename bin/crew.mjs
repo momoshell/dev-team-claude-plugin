@@ -36,7 +36,7 @@ export function crewHome(env = process.env, self = fileURLToPath(import.meta.url
   return env.CREW_HOME ? resolve(env.CREW_HOME) : dirname(dirname(realpathSync(self)))
 }
 
-const ENTRY = { onboard: 'crew/onboard.mjs', start: 'crew/start.mjs', show: 'crew/show.mjs', 'record-pr': 'crew/record-pr.mjs', closeout: 'crew/closeout.mjs', finish: 'crew/finish.mjs', lanes: 'crew/lanes.mjs', leftovers: 'crew/leftovers.mjs', steps: 'crew/steps.mjs' }
+const ENTRY = { onboard: 'crew/onboard.mjs', start: 'crew/start.mjs', show: 'crew/show.mjs', 'record-pr': 'crew/record-pr.mjs', closeout: 'crew/closeout.mjs', finish: 'crew/finish.mjs', pause: 'crew/pause.mjs', lanes: 'crew/lanes.mjs', leftovers: 'crew/leftovers.mjs', steps: 'crew/steps.mjs' }
 const MAX_BUFFER = 16 * 1024 * 1024
 const GIT_TIMEOUT_MS = 300_000
 const PGREP_TIMEOUT_MS = 10_000
@@ -135,7 +135,7 @@ async function main(argv = process.argv.slice(2), env = process.env) {
   const entry = Object.hasOwn(ENTRY, verb) ? ENTRY[verb] : null
   if (verb === 'steps') return (await import(pathToFileURL(join(home, entry)).href)).main(rest)
   if (entry) return run(process.execPath, [join(home, entry), ...rest])
-  process.stderr.write(`crew: unknown verb ${JSON.stringify(verb ?? '')}; expected onboard, start, show, record-pr, closeout, finish, lanes, leftovers, steps, viz, where or update\n`)
+  process.stderr.write(`crew: unknown verb ${JSON.stringify(verb ?? '')}; expected onboard, start, show, record-pr, closeout, finish, pause, lanes, leftovers, steps, viz, where or update\n`)
   return 2
 }
 

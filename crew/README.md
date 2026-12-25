@@ -32,7 +32,7 @@ is waiting or a background session that is blocked. A done lane stays listed
 until closeout, because the journal does not record a merge. Running lanes, busy
 and idle sessions and snoozed items are counts, and `--all` lists them. A session
 in a live lane's worktree is a lane's seat, as is a busy or idle one in a crew
-scratch checkout.
+scratch checkout, which `--all` still lists.
 The text listing cuts a need after 240 characters. Sessions come from
 `claude agents --json`, and an unrecognised state is listed as unknown. A source
 that cannot be read is named with its reason and its counts are `null` (`unknown`

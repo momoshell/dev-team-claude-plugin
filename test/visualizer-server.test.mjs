@@ -789,8 +789,8 @@ test('visualizer federation makes only configured read requests without redirect
   const local = { 'x-devteam-viz-local-only': '1' }
   const own = await json(started.base, '/api/inbox', { headers: local })
   assert.equal(own.status, 200)
-  assert.deepEqual(own.json.rows.map((row) => row.key), ['lane:alpha', 'session:aaaa', 'session:dddd'])
-  assert.deepEqual(own.json.sources.map(({ source, readable, lane_seats }) => [source, readable, lane_seats]), [['lanes', true, undefined], ['claude', true, 2]])
+  assert.deepEqual(own.json.rows.map((row) => row.key), ['lane:alpha', 'session:aaaa', 'session:cccc', 'session:dddd'])
+  assert.deepEqual(own.json.sources.map(({ source, readable, lane_seats }) => [source, readable, lane_seats]), [['lanes', true, undefined], ['claude', true, 1]])
   assert.equal(own.body.includes(worktree), false)
   assert.equal((await json(started.base, '/api/inbox')).status, 403)
   assert.equal((await json(started.base, '/api/inbox?machine=hall', { headers: local })).status, 400)
@@ -819,6 +819,7 @@ test('visualizer federation makes only configured read requests without redirect
   const inbox = JSON.parse(out)
   assert.deepEqual(inbox.items.map((item) => item.id).sort(), ['.local:session:aaaa', '.local:session:bbbb', '.local:session:dddd', 'hall:lane:alpha', 'hall:session:aaaa', 'hall:session:dddd'])
   assert.deepEqual([inbox.counts.needs_you, inbox.counts.running_lanes], [null, null])
+  assert.deepEqual(inbox.sources.find(({ machine, source }) => machine === 'hall' && source === 'claude').counts, { needs_you: 2, busy_sessions: 0, idle_sessions: 0, lane_seats: 2 })
   const unread = inbox.sources.filter((source) => !source.readable)
   assert.deepEqual([...new Set(unread.map((source) => source.machine))], ['mute', 'moved', 'old', 'other'])
   assert.ok(unread.every((source) => source.reason && Object.values(source.counts).every((count) => count === null)))

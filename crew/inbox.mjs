@@ -34,7 +34,7 @@ const COUNTS = Object.freeze({
 // The text listing cuts a longer need: a stop question can run to pages. `--json` has all of it.
 const MAX_NEED = 240
 const LABELS = Object.freeze({ needs_you: 'Needs you', running_lanes: 'Running lanes', other_lanes: 'Returned or abandoned lanes', busy_sessions: 'Busy sessions', idle_sessions: 'Idle sessions', lane_seats: 'Lane seats', snoozed: 'Snoozed' })
-const GROUPS = Object.freeze(['needs_you', 'running_lanes', 'other_lanes', 'busy_sessions', 'idle_sessions'])
+const GROUPS = Object.freeze(['needs_you', 'running_lanes', 'other_lanes', 'busy_sessions', 'idle_sessions', 'lane_seats'])
 const TEXT_FIELDS = Object.freeze(['name', 'state', 'need', 'reason', 'question', 'summary', 'pr', 'waiting_for', 'raw_state', 'directory'])
 const KEY = /^(?:lane|session):[A-Za-z0-9_.!~*'()%-]+$/
 const ID = /^(\.local|[A-Za-z0-9_-]+):((?:lane|session):[A-Za-z0-9_.!~*'()%-]+)$/
@@ -119,7 +119,7 @@ const inScratch = (cwd) => basename(cwd) === PROOF_SCRATCH.leaf
   && basename(dirname(cwd)).startsWith(PROOF_SCRATCH.prefix) && basename(dirname(cwd)).length === PROOF_SCRATCH.prefix.length + 6
 
 // A session in a live lane's worktree is that lane's seat, never the operator's session. A scratch checkout is
-// told by its path alone, which is no proof, so a session there that needs someone is still listed.
+// told by its path alone, which is no proof: a session there keeps its row, and only a busy or idle one counts as a seat.
 function sessionEntries({ sessions, error }, runs) {
   const source = (reason, laneSeats = null) => ({ source: 'claude', readable: reason === null, reason, lane_seats: laneSeats })
   if (error) return { source: source(error), rows: [] }
@@ -138,8 +138,8 @@ function sessionEntries({ sessions, error }, runs) {
     else if (cwd && unplaced.has(basename(cwd))) doubtful++
     else {
       const row = sessionEntry(session)
-      if (cwd && inScratch(cwd) && row.group !== 'needs_you') seats++
-      else rows.push(row)
+      if (cwd && inScratch(cwd) && row.group !== 'needs_you') row.group = 'lane_seats'
+      rows.push(row)
     }
   }
   // An id that two sessions share names neither of them.
@@ -310,8 +310,8 @@ function snapshot(machines, d, { all, configError, before }) {
   const storeError = applySnoozes(items, before, d)
   const sources = machines.flatMap(({ machine, sources: read }) => read.map(({ source, readable, reason, lane_seats: seats }) => ({
     machine, source, readable, reason,
-    counts: Object.fromEntries(COUNTS[source].map((key) => [key, !readable ? null : key === 'lane_seats' ? seats
-      : items.filter((item) => item.machine === machine && item.kind === ROW_TYPE[source] && item.group === key && !item.snoozed_until).length])),
+    counts: Object.fromEntries(COUNTS[source].map((key) => [key, !readable ? null : (key === 'lane_seats' ? seats : 0)
+      + items.filter((item) => item.machine === machine && item.kind === ROW_TYPE[source] && item.group === key && !item.snoozed_until).length])),
   })))
   if (configError) sources.push({ machine: CONFIG, source: 'config', readable: false, reason: printable(configError), counts: {} })
   const total = (key) => {

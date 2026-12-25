@@ -31,7 +31,8 @@ operator, done, unknown or has an unreadable journal, and a Claude session that
 is waiting or a background session that is blocked. A done lane stays listed
 until closeout, because the journal does not record a merge. Running lanes, busy
 and idle sessions and snoozed items are counts, and `--all` lists them. A session
-in a live lane's worktree or in one of crew's scratch checkouts is a lane's seat.
+in a live lane's worktree is a lane's seat, as is a busy or idle one in a crew
+scratch checkout.
 The text listing cuts a need after 240 characters. Sessions come from
 `claude agents --json`, and an unrecognised state is listed as unknown. A source
 that cannot be read is named with its reason and its counts are `null` (`unknown`
@@ -53,8 +54,9 @@ shares, or that has only a directory to tell it by, is listed and cannot be
 snoozed.
 
 `crew wait` (`crew/wait.mjs`) reads this machine's journals only. It returns at
-once for a settled lane, counts waiting for CI and a requested pause as running,
-and refuses an unknown name before waiting. It has no timeout; ending it has no
+once for a settled lane and prints every named lane that has settled. It counts
+waiting for CI and a requested pause as running, and refuses an unknown name
+before waiting. It has no timeout; ending it has no
 effect on a lane. For a lane on another machine, run it there over SSH.
 
 Both can differ from `crew lanes`. When a later launch (such as a rebase) died

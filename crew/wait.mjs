@@ -1,5 +1,5 @@
-// crew wait <lane> [<lane>…] — block until the first named lane is no longer running, print its row
-// and name the lanes still running.
+// crew wait <lane> [<lane>…] — block until a named lane is no longer running, print the row of each one
+// that is not, and name the lanes still running.
 //
 // Reads local lane journals and run PIDs. Starts no model, takes no lock and writes nothing, so ending
 // the command has no effect on a lane.
@@ -32,11 +32,13 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
     await d.sleep(d.pollMs)
     samples = sample()
   }
-  // Argument order breaks a tie between lanes that settled within one sample.
-  const { lane, run } = samples.find(({ run }) => !run?.inbox.active)
-  const lines = [run ? laneLine(run) : `${lane} | unknown | the lane can no longer be read`]
-  if (run?.stop_question) lines.push(`question: ${run.stop_question}`)
-  if (run?.stop_summary && !run.overlap_chained) lines.push(`summary: ${run.stop_summary}`)
+  const lines = []
+  // Every settled lane: one left out would be in neither list, and the next wait would not name it.
+  for (const { lane, run } of samples.filter(({ run }) => !run?.inbox.active)) {
+    lines.push(run ? laneLine(run) : `${lane} | unknown | the lane can no longer be read`)
+    if (run?.stop_question) lines.push(`question: ${run.stop_question}`)
+    if (run?.stop_summary && !run.overlap_chained) lines.push(`summary: ${run.stop_summary}`)
+  }
   lines.push(`Still running: ${samples.filter(({ run }) => run?.inbox.active).map(({ lane }) => lane).join(', ') || 'none'}`)
   d.stdout(`${lines.map(printable).join('\n')}\n`)
   return 0

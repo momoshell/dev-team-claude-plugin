@@ -118,7 +118,8 @@ function sessionEntry(session) {
 const inScratch = (cwd) => basename(cwd) === PROOF_SCRATCH.leaf
   && basename(dirname(cwd)).startsWith(PROOF_SCRATCH.prefix) && basename(dirname(cwd)).length === PROOF_SCRATCH.prefix.length + 6
 
-// A session in a live lane's worktree or a crew scratch checkout is a lane's seat, never the operator's session.
+// A session in a live lane's worktree is that lane's seat, never the operator's session. A scratch checkout is
+// told by its path alone, which is no proof, so a session there that needs someone is still listed.
 function sessionEntries({ sessions, error }, runs) {
   const source = (reason, laneSeats = null) => ({ source: 'claude', readable: reason === null, reason, lane_seats: laneSeats })
   if (error) return { source: source(error), rows: [] }
@@ -132,10 +133,14 @@ function sessionEntries({ sessions, error }, runs) {
   const rows = []
   for (const session of sessions) {
     const cwd = typeof session.cwd === 'string' && isAbsolute(session.cwd) ? resolve(session.cwd) : null
-    if (cwd && (worktrees.has(cwd) || inScratch(cwd))) seats++
+    if (cwd && worktrees.has(cwd)) seats++
     // `crew start` names a worktree dt-<lane>: with the lane's own record unread this cannot be settled.
     else if (cwd && unplaced.has(basename(cwd))) doubtful++
-    else rows.push(sessionEntry(session))
+    else {
+      const row = sessionEntry(session)
+      if (cwd && inScratch(cwd) && row.group !== 'needs_you') seats++
+      else rows.push(row)
+    }
   }
   // An id that two sessions share names neither of them.
   const keys = rows.map((row) => row.key)

@@ -83,7 +83,7 @@ reports the number it reached, and missing it alone does not block the PR.
    Use `--allow-red-base` only for a lane that fixes the base. Start does not wait for running checks;
    `crew lanes` shows the newest base CI state a lane recorded, not live CI.
    After start succeeds, don't check the lane periodically. Once the batch is started, run one `crew wait <lane> [<lane>…]` in the background naming every lane in it, without waiting for a watch request.
-   It returns when the first of them is no longer running (waiting for CI counts as running), prints that row and names the lanes still running. Report the PR, stop reason, or pending decision as applicable, then start one `crew wait` again for the lanes still running.
+   It returns when the first of them is no longer running (waiting for CI counts as running), prints the row of every named lane that has settled and names the lanes still running. Report the PR, stop reason, or pending decision as applicable, then start one `crew wait` again for the lanes still running.
    For a stopped lane, refer to `crew-recovery`; don't resume it on your own.
    A lane on another machine is waited for there: `ssh <host> 'crew wait <lane>'`, also in the background.
    Close the lane after its PR merges using `crew-recovery`.

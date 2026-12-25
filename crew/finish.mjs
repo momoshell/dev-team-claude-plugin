@@ -44,7 +44,7 @@ import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
-import { DIRTY_PATHS_MAX, FINISH_REVIEW_ROUNDS, checkRepublish, composeLanePrBody, openPullRequest, proofRetryTimeoutMs, runSuite, validTimeout, withoutIssueTokens } from './checks.mjs'
+import { DIRTY_PATHS_MAX, FINISH_REVIEW_ROUNDS, applyWaveLabel, checkRepublish, composeLanePrBody, openPullRequest, proofRetryTimeoutMs, runSuite, validTimeout, withoutIssueTokens } from './checks.mjs'
 import { HEX_OID, LANE, RUN_OPTIONS, buildHow, describeError, finishFindingRole, isObject, lastReviewedPoints, MAX_OPEN_FINDINGS_TURNS, mergeReviewFindings, openPointLine, orderedFindings, outwardPoints, parseJournalRows, resumesPause, sleepSync, techLeadSeedFindings, trackOpenFindings, validOid, validOpenFindings, within } from './lane-core.mjs'
 import { checkoutDrift, readContinuation } from './loop-continuation.mjs'
 import { chainGuidance, journalState, overlapDecision, stopDetails } from './lean-source.mjs'
@@ -1146,6 +1146,11 @@ async function decideLoadedFinish(d, crewRoot, current, choice, file, { chainSto
       if (edited?.status !== 'green') throw new FinishRefusal('finish-publish', `the pull request ${published.pr.number} (${published.pr.url ?? 'no url'}) is open but could not be updated with the measured text, and is not recorded: ${edited?.reason ?? 'unmeasured'}`)
       d.appendFileSync(journal, `${JSON.stringify({ event: 'pr', lane, stage: 'publish', at: d.now(), pr: published.pr })}\n`)
       decision()
+      const failed = await applyWaveLabel({ cwd: spec.cwd, pr: published.pr, wave: spec.wave }, { run: d.run })
+      if (failed) try { d.appendFileSync(journal, `${JSON.stringify({ event: 'wave-label-failed', lane, stage: 'publish', at: d.now(), ...failed, pr: published.pr.number })}\n`) } catch (error) {
+        // The PR is open and recorded, so this is said instead of thrown: without the row, `crew show` cannot report it.
+        d.log(`crew finish: lane=${lane} label ${failed.label} failed at ${failed.operation}: ${failed.reason}; not recorded in the journal: ${describeError(error).message}`)
+      }
       await runEndCommand({ ...spec, id: lane, taskDir }, { status: 'done', pr: published.pr }, { crewRoot, readFileSync: d.readFileSync, appendFileSync: d.appendFileSync, now: d.now, ...d.runEndCommandDeps })
       d.log(`crew finish: lane=${lane} published ${published.pr.url ?? ''}`)
       return { lane, choice, pr: published.pr }

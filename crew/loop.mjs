@@ -38,7 +38,7 @@ import { captureCheckpoint, measureWorktreeTree } from './checkpoint.mjs'
 import { checkoutDrift, checkoutState, effectLog, MOVED, PAUSED, readContinuation, writeContinuation } from './loop-continuation.mjs'
 import { openInvocation } from './pause-state.mjs'
 import {
-  CHECK_REASONS, DIRTY_PATHS_MAX, FINISH_REVIEW_ROUNDS, checkRepublish, ciActions, commitChanges, diagnoseCi, openPullRequest, parseStatus, predictConflict, proofRetryTimeoutMs, pushCiRepair, pushRepublish, rebaseBranch, retryRefLock, runSuite, updateRepublishedBody, validFastChecks, validGenerated, validReviewPartLines, validSuiteSlots, validTimeout, waitForRequiredChecks, withoutIssueTokens,
+  CHECK_REASONS, DIRTY_PATHS_MAX, FINISH_REVIEW_ROUNDS, applyWaveLabel, checkRepublish, ciActions, commitChanges, diagnoseCi, openPullRequest, parseStatus, predictConflict, proofRetryTimeoutMs, pushCiRepair, pushRepublish, rebaseBranch, retryRefLock, runSuite, updateRepublishedBody, validFastChecks, validGenerated, validReviewPartLines, validSuiteSlots, validTimeout, waitForRequiredChecks, withoutIssueTokens,
 } from './checks.mjs'
 import { HEX_OID, buildHow, describeError as describe, finishFindingRole, GIT_STATUS_ARGS, gitRepoState, isObject as object, MAX_OPEN_FINDINGS_TURNS, mergeReviewFindings, oneLine, openFindingsLine, openPointLine, orderedFindings, outwardPoints, outwardReportNote, parseJournalRows, REPO_VIOLATIONS, REVIEW_DIFF_FLAGS, techLeadSeedFindings, trackOpenFindings, validOid, validOpenFindings } from './lane-core.mjs'
 import { readLaneOverlap } from './lane-overlap.mjs'
@@ -801,6 +801,7 @@ export async function runLoop(spec, deps = {}) {
   let tier = spec.tier
   let testsRequired = !handFinished && (fixedPlan ? fin.testsRequired ?? fin.planPath !== null : tier !== 'mechanical')
   let buildBase = null, currentBase = null, published = null
+  let waveLabel
   let repaired = false
   let planPath = finishEntry ? fin.planPath : null
   let subject = fixedPlan ? fin.subject : null
@@ -3020,6 +3021,12 @@ export async function runLoop(spec, deps = {}) {
     // Only the CI wait is left once the PR is recorded, so a pending request is dropped with it.
     if (firstPush) invocation?.close()
     if (firstPush) await emit('pr', { pr: published.pr, ...(republish ? { rebased: true, ...publicationEvidence() } : {}), ...(ciGate ? { awaitingCi: true } : {}) })
+    // Runs beside the CI wait and is drained on the way out; its time and outcome reach neither.
+    if (firstPush && !republish && spec.wave !== undefined) {
+      const { number } = published.pr
+      waveLabel = applyWaveLabel({ cwd, pr: published.pr, wave: spec.wave }, { run: runUnrecorded })
+        .then((failed) => failed && emit('wave-label-failed', { ...failed, pr: number }))
+    }
     if (!ciGate) return { status: 'done', reason: null, pr: published.pr, ...(republish ? { head: pushed.head } : {}) }
 
     const { pr } = published
@@ -3063,6 +3070,7 @@ export async function runLoop(spec, deps = {}) {
     if (error === PAUSED) return pauseStop()
     return stop('runner-threw', { threw: describe(error) })
   } finally {
+    await waveLabel
     await disposeScratch()
     await parkScratchTermination()
   }

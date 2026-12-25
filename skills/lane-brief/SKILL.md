@@ -13,6 +13,13 @@ It is the only list of protected paths. If it is unset or empty, no path is prot
 For generated files, read the regenerate handling in `crew/checks.mjs`
 (`rebase-conflict` and its `regenerate` detail).
 
+An issue for performance, size or cost work states the measured baseline, the command or method that
+measured it, and a target number. Mark a baseline nobody measured as unmeasured; do not guess it.
+The target is an aim, not a check: the lane reports the number it reached, measured the same way.
+A missed target alone is not a reason to stop, bounce or refuse the PR.
+The seats read the issue, not this skill, so write that beside the target in the issue: it is an aim, the lane
+reports the number it reached, and missing it alone does not block the PR.
+
 ## Steps
 
 1. Read the source: `gh issue view <N>`, or the operator's words. For an issue, put the ask in the issue body;
@@ -82,6 +89,12 @@ For generated files, read the regenerate handling in `crew/checks.mjs`
 Use bare `issue N` pointers in `## Context` for related issues. For issue and operator-request briefs alike, `crew start` fetches each distinct reference other than the source and adds its title and whole quoted body under `## Referenced issues` immediately after Context. Do not write that generated section yourself. References are context, not asks; only `closes` binds an issue. Start refuses and names any reference it cannot read before creating the worktree. Empty or whitespace-only bodies appear as `empty body` with the title. `PR N` pointers are not fetched.
 
 ## Format
+
+`wave: <name>` is an optional field that ties a sweep's lanes together. The name is 1 to 40 lowercase
+letters, digits and hyphens, starting with a letter or digit, written without quotes. When the lane
+opens or reuses its PR, the PR gets the label `wave:<name>`. List a sweep with
+`gh pr list --state all --label wave:<name>`. It changes nothing about what the seats do or how lanes
+are ordered.
 
 ```markdown
 ---

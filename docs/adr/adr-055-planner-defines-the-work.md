@@ -57,6 +57,9 @@ belongs in the external project record, not brief frontmatter (ADR-057).
 
 Amended 2026-11-03, operator decision: Context items are bare pointers; `out_of_scope` is optional, and absent means none.
 
+Amended 2026-12-25, operator decision (#2925): optional `wave` names a sweep and becomes the PR label `wave:<name>`;
+absent means no label.
+
 ### 2. The planner defines the work
 
 `plan.md` takes Kiro's shape, trimmed:

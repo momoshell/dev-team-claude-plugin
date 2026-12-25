@@ -15,7 +15,7 @@ const brief = (overrides = {}, body = BODY) => {
 }
 
 test('P1 vocabularies are the ADR-052 fields, tiers and shapes', () => {
-  assert.deepEqual(BRIEF_FIELDS, ['source', 'closes', 'mechanical', 'shape', 'out_of_scope', 'generated', 'regenerate'])
+  assert.deepEqual(BRIEF_FIELDS, ['source', 'closes', 'mechanical', 'shape', 'out_of_scope', 'generated', 'regenerate', 'wave'])
   assert.deepEqual(TIERS, ['mechanical', 'build', 'judge'])
   assert.deepEqual(SHAPES, ['standard', 'finish'])
   assert.ok(Object.isFrozen(SHAPES))
@@ -52,11 +52,21 @@ test('a brief suite field is refused and points at onboarding (ADR-057)', () => 
 })
 
 // MUTATION: require out_of_scope like the other fields and an absent field is refused.
-test('out_of_scope is optional: absent parses with no defects and no field, an empty value is refused', () => {
+test('optional P1 fields accept absence and validate supplied values', () => {
   const absent = parseBrief(brief({ out_of_scope: undefined }))
   assert.deepEqual(absent.defects, [])
   assert.equal(Object.hasOwn(absent.fields, 'out_of_scope'), false)
+  assert.equal(Object.hasOwn(absent.fields, 'wave'), false)
   assert.deepEqual(parseBrief(brief({ out_of_scope: '' })).defects, ['out_of_scope says what the lane must not change'])
+  // MUTATION: coerce wave like the other fields and `007` or `null` is no longer its own text.
+  for (const wave of ['0', '0'.repeat(39) + '7', 'perf-sweep-2', 'null']) {
+    const parsed = parseBrief(brief({ wave }))
+    assert.deepEqual(parsed.defects, [], wave)
+    assert.equal(parsed.fields.wave, wave)
+  }
+  for (const wave of ['', 'Perf', '-perf', 'perf sweep', 'perf_sweep', 'a'.repeat(41)]) {
+    assert.deepEqual(parseBrief(brief({ wave })).defects, ['wave is 1 to 40 lowercase letters, digits and hyphens, starting with a letter or digit'], JSON.stringify(wave))
+  }
 })
 
 test('a regenerate line with a quote or backslash is refused', () => {
@@ -88,7 +98,7 @@ test('a brief without frontmatter is refused', () => {
 // MUTATION: skip the unknown-field check and a misspelt field is silently ignored.
 test('unknown and missing fields are refused by name', () => {
   const { defects } = parseBrief(brief({ shape: undefined, lane: 'b1' }))
-  assert.ok(defects.includes('unknown field lane; the fields are source, closes, mechanical, shape, out_of_scope, generated, regenerate'))
+  assert.ok(defects.includes('unknown field lane; the fields are source, closes, mechanical, shape, out_of_scope, generated, regenerate, wave'))
   assert.ok(defects.includes('missing field shape'))
 })
 

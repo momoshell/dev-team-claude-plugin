@@ -16,7 +16,7 @@ import { showLane } from './show.mjs'
 import { admitLane } from './active-lanes.mjs'
 import { readLaneOverlap } from './lane-overlap.mjs'
 import { probeAlive } from './run-pid.mjs'
-import { checkoutDrift, checkoutState } from './loop-continuation.mjs'
+import { checkoutDrift, checkoutState, writeContinuation } from './loop-continuation.mjs'
 
 const FINDING = { id: 'R1', severity: 'must-fix', location: 'lib.mjs:1', summary: 'Fix the defect' }
 const STOP = { reason: 'round-bound', observation: { stage: 'review', detail: 'three review rounds spent' } }
@@ -1651,4 +1651,34 @@ test('a paused checkout that cannot be compared exactly counts as changed', (t) 
   const drift = checkoutDrift(cwd, paused)
   assert.deepEqual([drift?.head, drift?.paths], [false, []])
   assert.match(drift.unreadable.join(), /secret/)
+})
+
+test('a paused return reads and launches its own repository, whatever Git settings the shell holds', async (t) => {
+  const f = fixture({ rows: [{ event: 'verdict', status: 'stopped', reason: 'paused', observation: { continuation: 'continuation-t.bin' } }] })
+  const { cwd } = f, held = { ...process.env }
+  t.after(() => {
+    for (const key of Object.keys(process.env)) if (!Object.hasOwn(held, key)) delete process.env[key]
+    Object.assign(process.env, held)
+    cleanup(f)
+  })
+  git(cwd, 'init', '-qb', 'lane9'); git(cwd, 'config', 'user.name', 'Test'); git(cwd, 'config', 'user.email', 'test@example.invalid')
+  writeFileSync(join(cwd, 'dep'), 'one\n'); git(cwd, 'add', '.'); git(cwd, 'commit', '-qm', 'dep'); git(cwd, 'update-index', '--assume-unchanged', 'dep')
+  const checkout = checkoutState(cwd)
+  writeContinuation(f.taskDir, 't', { log: [], stages: [], jumps: [], guidance: [], pausedStage: 'build', spec: { id: 'lane9', cwd }, checkout })
+
+  process.env.GIT_LITERAL_PATHSPECS = '1'
+  writeFileSync(join(cwd, 'dep'), 'two\n')
+  assert.deepEqual(checkoutDrift(cwd, checkout)?.paths, ['dep'])
+  writeFileSync(join(cwd, 'dep'), 'one\n')
+  git(cwd, 'switch', '-qc', 'lane9\u00a0') // trim() would read it as the branch it left
+  assert.equal(checkoutDrift(cwd, checkout)?.head, true)
+  git(cwd, 'switch', '-q', 'lane9')
+
+  const file = join(f.base, 'guidance'), elsewhere = join(f.base, 'elsewhere')
+  writeFileSync(file, '')
+  Object.assign(process.env, { GIT_DIR: elsewhere, GIT_WORK_TREE: elsewhere, GIT_INDEX_FILE: elsewhere,
+    GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'safe.directory', GIT_CONFIG_VALUE_0: '*' })
+  let env
+  await decideFinish({ lane: 'lane9', root: f.root, choice: 'return', file, deps: { platform: 'linux', log: () => {}, spawnDetached: (_file, _args, options) => { env = options.env; return 4242 } } })
+  assert.deepEqual(['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_CONFIG_COUNT'].map((key) => env[key]), [undefined, undefined, undefined, '1'])
 })

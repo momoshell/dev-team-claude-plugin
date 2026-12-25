@@ -7,8 +7,8 @@ import { createHash } from 'node:crypto'
 import { lstatSync, readFileSync, readlinkSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { deserialize, serialize } from 'node:v8'
-import { checkpointGitEnv } from './checkpoint.mjs'
-import { GIT_STATUS_ARGS, oneLine, parseStatus } from './lane-core.mjs'
+import { gitRepoEnv } from './checkpoint.mjs'
+import { GIT_STATUS_ARGS, gitLine, oneLine, parseStatus } from './lane-core.mjs'
 
 export const PAUSED = Symbol('paused')
 export const MOVED = Symbol('moved base')
@@ -144,7 +144,8 @@ function worktreeEntry(file, filemode) {
 // from a staged empty file. Each reading is exact or listed in `unreadable`. Null when Git cannot measure.
 export function checkoutState(cwd) {
   try {
-    const paths = new Map(), unreadable = [], env = checkpointGitEnv()
+    // The repository, index and configuration the resumed run writes through.
+    const paths = new Map(), unreadable = [], env = { ...gitRepoEnv(), GIT_OPTIONAL_LOCKS: '0', GIT_NO_LAZY_FETCH: '1' }
     // Git can exit zero and leave something out, as with a directory it cannot list: only a silent reading is exact.
     const git = (args, accepted) => {
       const result = spawnSync('git', ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-C', cwd, ...args], { encoding: 'utf8', env, maxBuffer: 64 * 1024 * 1024 })
@@ -152,12 +153,13 @@ export function checkoutState(cwd) {
       if (result.status !== 0 && result.status !== accepted) throw new Error(`git ${args[0]} failed`)
       return result.status === 0 ? result.stdout : null
     }
-    const root = git(['rev-parse', '--show-toplevel']).slice(0, -1)
+    const root = gitLine(git(['rev-parse', '--show-toplevel']))
     // With an empty or invalid `.git`, Git answers for an enclosing repository.
     if (realpathSync.native(root) !== realpathSync.native(cwd)) return null
     const filemode = git(['config', '--type=bool', '--default=true', 'core.filemode']).trim() === 'true'
     const add = (path, entry) => paths.set(path, `${paths.get(path) ?? ''}${entry}\n`)
-    for (const record of git(['ls-files', '-z', '-v', '--stage', '--full-name', ':/']).split('\0').filter(Boolean)) {
+    // No pathspec: Git is at the root, and GIT_LITERAL_PATHSPECS would read `:/` as a file name.
+    for (const record of git(['ls-files', '-z', '-v', '--stage', '--full-name']).split('\0').filter(Boolean)) {
       const tab = record.indexOf('\t')
       add(record.slice(tab + 1), record.slice(0, tab))
     }
@@ -171,10 +173,10 @@ export function checkoutState(cwd) {
       }
     }
     let head
-    if (git(['rev-parse', '--verify', '-q', 'HEAD'], 1) !== null) head = git(['rev-parse', 'HEAD', '--symbolic-full-name', 'HEAD']).trim()
+    if (git(['rev-parse', '--verify', '-q', 'HEAD'], 1) !== null) head = gitLine(git(['rev-parse', 'HEAD', '--symbolic-full-name', 'HEAD']))
     else {
       // Unborn only when the ref HEAD names is not there at all: a broken ref also fails to verify.
-      const ref = git(['symbolic-ref', 'HEAD']).trim()
+      const ref = gitLine(git(['symbolic-ref', 'HEAD']))
       if (git(['for-each-ref', ref])) return null
       head = `unborn\n${ref}`
     }

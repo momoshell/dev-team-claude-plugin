@@ -165,7 +165,7 @@ export function within(root, path) {
 
 export const githubRepo = (remote) => /^(?:https:\/\/(?:[^@/\s]+@)?github\.com\/|(?:ssh:\/\/)?git@github\.com[:/])([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/.exec(remote)?.slice(1, 3).join('/').toLowerCase() ?? null
 
-const gitLine = (text) => text.replace(/\n$/, '')
+export const gitLine = (text) => text.replace(/\n$/, '')
 
 export function resolveCommonDir(text, realpath, onInvalid) {
   const path = gitLine(text)

@@ -53,7 +53,7 @@ import { AGENT_ROLES, FINDING_ID, MAX_OUTWARD_CHECKS, TIERS, markdownSection, me
 import { LAUNCH_PENDING, captureIdentity, deadRun, parsePidRecord, pidRecord, probeAlive, provenQuiet, recordAlive, writeRunPid } from './run-pid.mjs'
 import { claimPidFile, claimStopFile, recordDeadRun } from './run-died.mjs'
 import { publicationRepairMessage, unrecordedPublication } from './record-pr.mjs'
-import { checkpointGitEnv } from './checkpoint.mjs'
+import { checkpointGitEnv, gitRepoEnv } from './checkpoint.mjs'
 import { holdIdleSleep } from './host-sleep.mjs'
 import { OnboardRefusal, requireLaneProject } from './onboard.mjs'
 import { admitLane, gitCommonDir, MAX_ACTIVE_LANES } from './active-lanes.mjs'
@@ -476,7 +476,9 @@ function launch(d, { crewRoot, taskDir, spec, finish, resume, claim, decisionCla
     d.writeFileSync(claim, LAUNCH_PENDING)
     d.rmSync(join(taskDir, 'run.pid'), { force: true })
     try {
-      pid = d.spawnDetached(process.execPath, [LEAN, specPath], { cwd: spec.cwd, log })
+      // A resumed run writes the checkout just compared, whatever repository or index this shell names. The two
+      // pathspec modes are off because its `git add --literal-pathspecs` dies beside them.
+      pid = d.spawnDetached(process.execPath, [LEAN, specPath], { cwd: spec.cwd, log, env: resume ? { ...gitRepoEnv(), GIT_GLOB_PATHSPECS: '0', GIT_ICASE_PATHSPECS: '0' } : undefined })
       startedAt = d.now()
       if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error('no valid pid')
       linuxIdentity = captureIdentity(pid, d.pidIdentityIO)

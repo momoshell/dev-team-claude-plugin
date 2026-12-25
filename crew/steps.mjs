@@ -1,7 +1,7 @@
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { parseArgs } from 'node:util'
-import { isoTime, journalTime } from './lane-core.mjs'
+import { isoTime, journalTime, resumesPause } from './lane-core.mjs'
 import { createLeanSource } from './lean-source.mjs'
 import { TIERS } from './protocols.mjs'
 
@@ -44,7 +44,8 @@ function summarize(rows, spec) {
   for (const [index, row] of rows.entries()) {
     if (row.event === 'finish-decision' && row.choice === 'return') {
       const { launchedAt } = row
-      returns.add(Number.isSafeInteger(launchedAt) && launchedAt >= 0 && launchedAt <= index ? launchedAt : index + 1)
+      const at = Number.isSafeInteger(launchedAt) && launchedAt >= 0 && launchedAt <= index ? launchedAt : index + 1
+      if (!resumesPause(rows, at)) returns.add(at)
     }
   }
   // Keep the latest evidence per source; a result can replace or withdraw it.
@@ -57,7 +58,8 @@ function summarize(rows, spec) {
     const { event, stage, role, result } = row
     if (event === 'roster' || event === 'tier-raised') tier = Math.max(tier, TIERS.indexOf(event === 'roster' ? row.tier : row.to))
     if (event === 'pr') has_pr = true
-    if (event === 'run-start' || event === 'pr' || event === 'finish-ready' || (event === 'verdict' && row.status === 'stopped')) {
+    // A paused lane goes on with its pass, so what led to its next builder turn still holds.
+    if (event === 'run-start' || event === 'pr' || event === 'finish-ready' || (event === 'verdict' && row.status === 'stopped' && row.reason !== 'paused')) {
       repair = routing = null
       if (event !== 'run-start') returned = false
       buildReasons.clear()

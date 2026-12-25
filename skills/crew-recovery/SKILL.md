@@ -234,6 +234,11 @@ protected paths.
 - `not-onboarded`, `onboarding-stale`: the lane's project snapshot is missing,
   invalid or inconsistent with its spec. Restart the lane from its brief.
   `crew show`, `crew lanes`, `--abandon` and `crew closeout` still work.
+- `paused`: an operator ran `crew pause`. Nothing needs repair. When the operator
+  wants it to continue, run `crew finish <lane> --return <file>`; an empty file
+  adds no guidance. A `finish-worktree` refusal that says the checkout changed or
+  cannot be read wrote nothing: restore the branch, HEAD and listed paths it
+  names, then return again. Use `--abandon` if the lane should not continue.
 - `authentication_failed`, `envelope-refused`, `lead-unavailable`, `lead-refused`:
   read the seat roster, sessions and journal `seat-turn` and `envelope` rows.
   Fix provider access, an invalid return or a missing lead as indicated. Do not

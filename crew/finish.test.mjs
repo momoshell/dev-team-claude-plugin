@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import { spawnSync } from 'node:child_process'
 import assert from 'node:assert/strict'
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { git, scratchDir, trackProcessGroupFile, treeDigest } from '../test/helpers.mjs'
 import { createHash } from 'node:crypto'
@@ -16,6 +16,7 @@ import { showLane } from './show.mjs'
 import { admitLane } from './active-lanes.mjs'
 import { readLaneOverlap } from './lane-overlap.mjs'
 import { probeAlive } from './run-pid.mjs'
+import { checkoutDrift, checkoutState } from './loop-continuation.mjs'
 
 const FINDING = { id: 'R1', severity: 'must-fix', location: 'lib.mjs:1', summary: 'Fix the defect' }
 const STOP = { reason: 'round-bound', observation: { stage: 'review', detail: 'three review rounds spent' } }
@@ -1623,4 +1624,31 @@ test('main parses the decision flags and returns 2 for any other shape', async (
   for (const argv of [['lane9', '--accept', '--notes'], ['lane9', '--return'], ['lane9', '--abandon', 'x'], ['lane9', '--bogus'], ['lane9', '--notes', 'f'], ['--accept']]) {
     assert.equal(await main(argv, {}), 2, argv.join(' '))
   }
+})
+
+test('a paused checkout that cannot be compared exactly counts as changed', (t) => {
+  const cwd = scratchDir('pause-checkout-'), nested = join(cwd, 'nested'), link = join(cwd, 'link'), secret = join(cwd, 'secret')
+  git(cwd, 'init', '-qb', 'main'); git(cwd, 'config', 'user.name', 'Test'); git(cwd, 'config', 'user.email', 'test@example.invalid')
+  symlinkSync('a', link); git(cwd, 'add', '.'); git(cwd, 'commit', '-qm', 'link')
+  mkdirSync(nested); git(nested, 'init', '-qb', 'main'); writeFileSync(join(nested, 'file'), 'one\n')
+  // Targets that differ only in one byte that is not UTF-8. A filesystem may refuse to hold them.
+  const retarget = (byte) => { rmSync(link, { force: true }); symlinkSync(Buffer.from([0x61, byte]), link) }
+  let bytes = true
+  try { retarget(0xff) } catch { bytes = false; rmSync(link, { force: true }); symlinkSync('a', link) }
+  const paused = checkoutState(cwd)
+  assert.deepEqual([paused.unreadable, checkoutDrift(cwd, paused)], [[], null])
+  writeFileSync(join(nested, 'file'), 'two\n')
+  assert.deepEqual(checkoutDrift(cwd, paused)?.paths, ['nested/'])
+  writeFileSync(join(nested, 'file'), 'one\n')
+  if (bytes) {
+    retarget(0xfe)
+    assert.deepEqual(checkoutDrift(cwd, paused)?.paths, ['link'])
+    retarget(0xff)
+  }
+  if (process.getuid?.() === 0) return // root lists any directory
+  mkdirSync(secret); writeFileSync(join(secret, 'file'), 'unseen\n'); chmodSync(secret, 0o000)
+  t.after(() => chmodSync(secret, 0o755))
+  const drift = checkoutDrift(cwd, paused)
+  assert.deepEqual([drift?.head, drift?.paths], [false, []])
+  assert.match(drift.unreadable.join(), /secret/)
 })

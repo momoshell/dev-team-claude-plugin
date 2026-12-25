@@ -12,6 +12,7 @@ crew lanes [--all] [--json]                          # list lanes from their jou
 crew leftovers [--since YYYY-MM-DD]                 # list open points from archived merged lanes
 crew steps [--since <ISO date>] [--json]             # report lane steps, stops and conflict paths
 crew show <lane> [<role>] [--json]                   # a lane's current stop, checkpoint and recorded seat sessions
+crew pause <lane>                                    # stop a running lane after its current stage
 crew finish <lane>                                   # report a stopped or ready lane; record a proven dead run
 crew finish <lane> --accept [--notes <file>] | --return <file|-> | --abandon | --rebase
 crew record-pr <lane> --pr <url>                     # record a hand-opened PR or repair a missing PR row
@@ -508,6 +509,44 @@ operator. Another planning stop before any build can resume the same way.
 Baseline-only stops still refuse. Post-build passes stop at `finish-ready` for
 `--accept` and cannot reopen planning: abandon, close out with `--discard` and
 restart from the brief when the build needs a new plan (ADR-051).
+
+`crew pause <lane>` records a pause request and returns at once. It signals no
+process, so work under way finishes. The loop reads the request before it starts
+the next stage, and between stages also before another seat turn or a suite or
+proof re-run. Work running side by side (suite with review, reviewer with
+tech-lead, the parts of a split review) is one unit: it runs to its ordinary end,
+with its own re-runs, repair turns and lead consults, and the request is read
+after it. The outward report's item checks and re-runs are one unit each. The
+lane then stops with reason `paused`, names the last finished stage, and releases
+locks and seats as for any stop. `crew lanes` shows `(pause requested)` until
+then. A checkout that cannot be read at the pause stops the lane `runner-threw`
+instead, naming what could not be read. The command refuses, and writes nothing,
+for a lane that is not running or already has a recorded PR. A lane that
+finishes or stops for another reason first keeps that outcome, and the request
+has no effect on a later run.
+
+Resume a paused lane with `crew finish <lane> --return <file>`; an empty file adds
+no guidance, and plain `crew finish <lane>` only reports the stop. The lane goes on from its
+next stage with the same plan, results and round budgets; this is not a finish
+pass. An ordinary lane publishes by itself, without `--accept`. A paused finish
+pass still stops at `finish-ready` and waits for `--accept`.
+
+Leave the checkout alone while the lane is paused. `--return` compares it with
+the record made at the pause: branch, HEAD, index (with intent-to-add and its
+per-file flags), tracked files (content and file mode) and untracked files that
+are not ignored. It reads every tracked file, including those Git is told not to
+check, and compares submodules and nested repositories by their own HEAD, index
+and files. A warning from Git, or a name that is not UTF-8, counts as
+unreadable. If any of these differ, or cannot be read, it refuses with
+`finish-worktree` and writes nothing. It names a changed branch or HEAD and lists
+up to 40 unreadable and 40 changed paths. Restore them and return again; the lane
+stays paused. The resumed run compares once more before it does live
+work. If the checkout changed in between, it stops `paused` again without a reset,
+clean, uncommit or seat turn, so the edits are kept. A base that moved during the
+pause is not a checkout change: the lane fetches it and rebases before it
+publishes. `--abandon` and `crew closeout <lane> --discard` work as for other
+stops.
+
 A `--return` pass whose branch equals its base after the initial rebase still runs the build; a later pre-check move that drops the change, or the commit stage, can stop `nothing-to-commit`.
 In a `lane` mode finish pass, the first repairable suite red after applying ADR-054 §1's re-run rules gives the builder its one repair turn. The repair repeats proof and the suite, and repeats review for each seated role without a reusable pass on the same checked tree. The finish report lists only reviews actually performed. After repair, the suite must pass, either on its first attempt or on a permitted re-run. An unmeasured suite stops without repair.
 `crew finish`, `crew record-pr` and `crew closeout` record a `run-died` stop

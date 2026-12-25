@@ -10,12 +10,18 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { summarizeBaseCi } from './base-ci-summary.mjs'
 import { createLeanSource } from './lean-source.mjs'
+import { liveInvocation } from './pause-state.mjs'
 import { probeAlive } from './run-pid.mjs'
 
 const shown = (value) => (typeof value === 'string' && value !== '' ? value : 'not recorded')
 
 function listedRuns({ root, archiveRoot, all, alive = probeAlive }) {
-  return createLeanSource({ crewRoot: root, archiveRoot, alive, includeStopText: true }).listRuns({ liveOnly: !all })
+  const source = createLeanSource({ crewRoot: root, archiveRoot, alive, includeStopText: true })
+  return source.listRuns({ liveOnly: !all }).map((run) => {
+    // Not only running lanes: a resumed run is live before it journals its first stage.
+    const found = run.archived ? null : source.resolveLane(run.task_slug)
+    return found && liveInvocation(join(found.dir, 'task'), alive)?.requested ? { ...run, pause_requested: true } : run
+  })
 }
 
 const laneRow = (run) => ({
@@ -32,6 +38,7 @@ const laneRow = (run) => ({
   unreadable_rows_reason: run.journal_error,
   base_ci: run.base_ci,
   ...(run.warning ? { warning: run.warning } : {}),
+  ...(run.pause_requested ? { pause_requested: true } : {}),
   ...(run.merge_orders ? { merge_orders: run.merge_orders } : {}),
 })
 
@@ -57,7 +64,8 @@ export function main(argv = process.argv.slice(2), deps = {}) {
     for (const run of runs) {
       const row = laneRow(run)
       const orders = row.merge_orders?.map((order) => ` | merge order: ${order.join(' -> ')}`).join('') ?? ''
-      d.stdout(`${[row.lane, row.unreadable_rows > 0 ? `${shown(row.status)} (journal has ${row.unreadable_rows} unreadable rows)` : shown(row.status), shown(row.latest_stage), shown(row.reason), shown(row.pr), row.archived ? 'archived' : 'not archived'].join(' | ')}${row.warning ? ` | Warning: ${row.warning}` : ''}${orders}${run.overlap_chained ? ` | ${row.stop_summary}` : ''}\n`)
+      const status = row.pause_requested ? `${shown(row.status)} (pause requested)` : shown(row.status)
+      d.stdout(`${[row.lane, row.unreadable_rows > 0 ? `${status} (journal has ${row.unreadable_rows} unreadable rows)` : status, shown(row.latest_stage), shown(row.reason), shown(row.pr), row.archived ? 'archived' : 'not archived'].join(' | ')}${row.warning ? ` | Warning: ${row.warning}` : ''}${orders}${run.overlap_chained ? ` | ${row.stop_summary}` : ''}\n`)
     }
   }
   return 0

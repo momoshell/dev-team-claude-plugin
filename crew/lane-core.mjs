@@ -31,6 +31,10 @@ export function trackOpenFindings(pending, open, role, prior, { findings, closed
   for (const { id } of closed) pending.delete(reviewFindingKey(role, id))
 }
 
+// A return from a paused stop goes on with the same pass: it starts no new one.
+export const resumesPause = (rows, launchedAt) => rows.slice(0, launchedAt)
+  .findLast((row) => row.event === 'finish-ready' || (row.event === 'verdict' && row.status === 'stopped'))?.reason === 'paused'
+
 export const buildHow = ({ summary, details }, prior) => [prior, oneLine(details.summary) || oneLine(summary)].filter(Boolean).join(' — ')
 export function parseJournalRows(text, refuse) {
   const rows = []

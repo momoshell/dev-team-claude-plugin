@@ -1680,11 +1680,13 @@ test('the loop imports only its pinned modules and only the lean bridge imports 
   const dir = fileURLToPath(new URL('.', import.meta.url))
   const source = readFileSync(join(dir, 'loop.mjs'), 'utf8')
   const specifiers = [...source.matchAll(/^(?:import|} from|export [^\n]* from)[^'\n]*'([^']+)'/gm)].map((m) => m[1]).sort()
-  assert.deepEqual(specifiers, ['./agents.mjs', './base-ci.mjs', './checkpoint.mjs', './checks.mjs', './lane-core.mjs', './lane-overlap.mjs', './onboard.mjs', './outward-check.mjs', './proof.mjs', './protocols.mjs', './review-continuity.mjs', 'node:async_hooks', 'node:crypto', 'node:fs/promises', 'node:path', 'node:util'])
+  assert.deepEqual(specifiers, ['./agents.mjs', './base-ci.mjs', './checkpoint.mjs', './checks.mjs', './lane-core.mjs', './lane-overlap.mjs', './loop-continuation.mjs', './onboard.mjs', './outward-check.mjs', './pause-state.mjs', './proof.mjs', './protocols.mjs', './review-continuity.mjs', 'node:async_hooks', 'node:crypto', 'node:fs/promises', 'node:path', 'node:util'])
   for (const [file, expected] of [
     ['lane-overlap.mjs', ['./lane-core.mjs', './lean-source.mjs', './protocols.mjs', 'node:fs', 'node:path', 'node:util']],
     ['lean-source.mjs', ['./checks.mjs', './lane-core.mjs', './lean-journal-order.mjs', './protocols.mjs', './run-pid.mjs', 'node:fs', 'node:path']],
     ['lean-journal-order.mjs', []],
+    ['loop-continuation.mjs', ['./checkpoint.mjs', './lane-core.mjs', 'node:async_hooks', 'node:child_process', 'node:crypto', 'node:fs', 'node:path', 'node:v8']],
+    ['pause-state.mjs', ['./run-pid.mjs', 'node:crypto', 'node:fs', 'node:path']],
     ['outward-check.mjs', ['./lane-core.mjs', './proof.mjs', './protocols.mjs', 'node:crypto', 'node:fs', 'node:fs/promises', 'node:path', 'node:timers/promises', 'node:util']],
     ['review-continuity.mjs', ['./lane-core.mjs']],
     ['run-pid.mjs', ['./lean-journal-order.mjs', 'node:child_process', 'node:fs', 'node:path']],
@@ -4949,4 +4951,67 @@ test('a should-fix or consider re-report replaces the earlier entry of that seat
   assert.deepEqual([...state.consider.keys()], ['tech-lead:S1'])
   mergeReviewFindings(state, 'tech-lead', { findings: [{ ...should, id: 'S1' }] }, { seed: true })
   assert.deepEqual([[...state.open.keys()], [...state.consider.keys()]], [['tech-lead:T1', 'tech-lead:S1'], []])
+})
+
+test("pause and return preserve the builder's uncommitted changes", async () => {
+  const root = scratchDir('loop-pause-'), crewRoot = join(root, '.crew'), laneDir = join(crewRoot, 'dt-lane', 'lane')
+  const taskDir = join(laneDir, 'task'), cwd = join(root, 'checkout'), remote = join(root, 'remote.git')
+  mkdirSync(taskDir, { recursive: true }); mkdirSync(cwd)
+  const g = (...args) => repoGit(cwd, ...args)
+  g('init', '-qb', 'main'); g('config', 'user.name', 'Test'); g('config', 'user.email', 'test@example.invalid')
+  writeFileSync(join(cwd, 'lib.mjs'), 'base\n'); g('add', '.'); g('commit', '-qm', 'base')
+  repoGit(root, 'init', '--bare', '-q', remote); g('remote', 'add', 'origin', remote); g('push', '-qu', 'origin', 'main'); g('checkout', '-qb', 'lane')
+  const seats = fakes({ spec: { cwd, taskDir } })
+  const journal = join(taskDir, 'journal.jsonl'), published = []
+  const building = Promise.withResolvers(), release = Promise.withResolvers()
+  writeFileSync(join(taskDir, 'lean.json'), JSON.stringify(seats.spec))
+  writeFileSync(join(taskDir, 'plan.md'), 'Build the lane.')
+  writeFileSync(join(taskDir, 'run.pid'), `${process.pid}\n`)
+  writeFileSync(join(laneDir, 'crew.json'), JSON.stringify({ members: { builder: {} } }))
+  const deps = {
+    resolveAgents: seats.deps.resolveAgents,
+    journal: async (row) => appendFileSync(journal, `${JSON.stringify(row)}\n`),
+    runSeat: async (request) => {
+      if (request.role === 'builder') {
+        writeFileSync(join(cwd, 'lib.mjs'), 'builder bytes\n')
+        building.resolve()
+        await release.promise
+      }
+      await seats.deps.runSeat(request); writeFileSync(request.returnPath, await seats.deps.readFile(request.returnPath))
+    },
+    proveTests: seats.deps.proveTests,
+    runSuite: async () => green(),
+    openPullRequest: async () => {
+      published.push(g('show', 'HEAD:lib.mjs'))
+      return { status: 'green', reason: null, pr: PR }
+    },
+  }
+
+  const first = runLoop(seats.spec, deps)
+  let asked
+  try {
+    await Promise.race([building.promise, first])
+    // An inherited CREW_HOME would send the verb to another checkout.
+    asked = spawnSync(process.execPath, [fileURLToPath(new URL('../bin/crew.mjs', import.meta.url)), 'pause', 'lane'], { env: { ...process.env, HOME: root, CREW_HOME: '' }, encoding: 'utf8' })
+  } finally { release.resolve() }
+  assert.equal((await first).reason, 'paused')
+  assert.equal(asked.status, 0, asked.stderr)
+  assert.deepEqual(published, [])
+
+  const guidance = join(root, 'guidance.txt')
+  writeFileSync(guidance, '')
+  const resume = () => decideFinish({ lane: 'lane', root: crewRoot, choice: 'return', file: guidance, deps: {
+    alive: () => false, spawnDetached: () => 4242, holdIdleSleep: () => {}, log: () => {},
+  } })
+  // A changed checkout is refused before anything is written; the restored one resumes.
+  const written = () => [readFileSync(journal, 'utf8'), readdirSync(taskDir).sort()]
+  const before = written()
+  writeFileSync(join(cwd, 'lib.mjs'), 'edited while paused\n')
+  await assert.rejects(resume(), { reason: 'finish-worktree', message: /changed paths: \["lib\.mjs"\]/ })
+  assert.deepEqual(written(), before)
+  writeFileSync(join(cwd, 'lib.mjs'), 'builder bytes\n')
+  const launched = await resume()
+  assert.equal((await runLoop(JSON.parse(readFileSync(launched.specPath, 'utf8')), deps)).status, 'done')
+  assert.deepEqual(published, ['builder bytes\n'])
+  assert.deepEqual(seats.requests.map((request) => request.role), ['planner', 'builder', 'reviewer'])
 })

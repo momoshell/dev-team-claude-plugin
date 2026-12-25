@@ -35,6 +35,8 @@ import { isDeepStrictEqual } from 'node:util'
 import { resolveAgents } from './agents.mjs'
 import { readBaseCi } from './base-ci.mjs'
 import { captureCheckpoint, measureWorktreeTree } from './checkpoint.mjs'
+import { checkoutDrift, checkoutState, effectLog, MOVED, PAUSED, readContinuation, writeContinuation } from './loop-continuation.mjs'
+import { openInvocation } from './pause-state.mjs'
 import {
   CHECK_REASONS, DIRTY_PATHS_MAX, FINISH_REVIEW_ROUNDS, checkRepublish, ciActions, commitChanges, diagnoseCi, openPullRequest, parseStatus, predictConflict, proofRetryTimeoutMs, pushCiRepair, pushRepublish, rebaseBranch, retryRefLock, runSuite, updateRepublishedBody, validFastChecks, validGenerated, validReviewPartLines, validSuiteSlots, validTimeout, waitForRequiredChecks, withoutIssueTokens,
 } from './checks.mjs'
@@ -137,7 +139,7 @@ function groupSplitFeedback(feedback, assignmentOf) {
 
 export const LOOP_REASONS = Object.freeze([
   ...CHECK_REASONS, ...ONBOARD_REASONS, 'unsupported-shape', 'envelope-refused', 'seat-unmeasured', 'authentication_failed', 'lead-escalated', 'lead-unavailable',
-  'lead-refused', 'seat-escalated', 'round-bound', 'paths-unmeasured', 'head-moved', 'no-progress', 'raise-needs-plan', 'recheck-bound', 'red-after-sleep-rerun', 'red-after-environment-rerun', 'lane-overlap',
+  'lead-refused', 'seat-escalated', 'round-bound', 'paths-unmeasured', 'head-moved', 'no-progress', 'raise-needs-plan', 'recheck-bound', 'red-after-sleep-rerun', 'red-after-environment-rerun', 'lane-overlap', 'paused',
 ])
 
 const REQUIRED_ROLES = ['planner', 'builder', 'reviewer']
@@ -710,13 +712,62 @@ export async function runLoop(spec, deps = {}) {
   }
   const seams = ['runSeat', 'resolveAgents', 'mkdir', 'readFile', 'stat', 'lstat', 'realpath', 'writeFile', 'journal', 'prepareBaseProof', 'proveTests', 'runSuite', 'commitChanges', 'rebaseBranch', 'openPullRequest', 'run', 'now', 'sleep', 'repoState']
   if (!seams.every((name) => typeof d[name] === 'function')) return early('invalid-input')
+  // A paused run's effect results are replayed, so the loop rebuilds its own state before it goes live.
+  let record = null
+  if (spec.resume !== undefined) {
+    try { record = readContinuation(spec.resume?.continuation) } catch (error) { return early('invalid-input', describe(error).message) }
+  }
+  const effects = effectLog(record)
+  // A resumed run is pausable while it measures the checkout and fetches, before any stage.
+  let invocation = record ? (deps.openInvocation ?? openInvocation)(spec.taskDir) : null
+  const refuse = (reason, detail) => { invocation?.close(); return early(reason, detail) }
+  // Disposable proof and scratch checkouts run unrecorded: a resumed run makes its own.
+  const runUnrecorded = d.run
+  // `drift`: what changed since `crew finish` compared the checkout. `upstream`: the base as it is on return.
+  const drift = record && checkoutDrift(spec.cwd, record.checkout)
+  let upstream
+  if (record && !drift) {
+    try {
+      // Name the base branch: a restricted refspec would leave its tracking ref stale.
+      const fetched = await retryRefLock(() => runUnrecorded({ cwd: spec.cwd, command: 'git', args: ['fetch', '--refmap=', 'origin', `+refs/heads/${spec.base}:refs/remotes/origin/${spec.base}`], lane: spec.id }), d.sleep)
+      if (fetched?.status !== 'green') throw new Error('unmeasured')
+      const tip = await runUnrecorded({ cwd: spec.cwd, command: 'git', args: ['rev-parse', `refs/remotes/origin/${spec.base}`], lane: spec.id })
+      if (tip?.status !== 'green') throw new Error('unmeasured')
+      upstream = tip.stdout.trim()
+    } catch { upstream = null }
+  }
+  const argv = (input) => [input?.command, ...(input?.args ?? [])].join(' ')
+  for (const [name, id] of [['runSeat', (request) => request.id], ['readFile', (path) => path], ['realpath', (path) => path], ['run', argv], ['repoState'], ['runSuite'], ['proveTests'], ['commitChanges'], ['rebaseBranch'], ['openPullRequest']]) d[name] = effects.wrap(name, d[name], { id })
+  // A Stats object's methods do not survive the record.
+  for (const name of ['stat', 'lstat']) {
+    const read = d[name]
+    const measure = effects.wrap(name, async (path) => {
+      const found = await read(path)
+      return { file: found.isFile?.(), link: found.isSymbolicLink?.() }
+    }, { id: (path) => path })
+    d[name] = async (path) => {
+      const { file, link } = await measure(path)
+      return { isFile: () => file, isSymbolicLink: () => link }
+    }
+  }
+  // What a replayed run wrote or waited for is already done.
+  for (const name of ['journal', 'writeFile', 'sleep']) {
+    const live = d[name]
+    d[name] = async (...args) => { if (!effects.replaying) return live(...args) }
+  }
+  d.resolveAgents = effects.sync('resolveAgents', d.resolveAgents)
+  const measureTree = effects.wrap('measure-tree', deps.measureWorktreeTree ?? measureWorktreeTree)
+  const baseCi = effects.wrap('base-ci', readBaseCi)
+  const laneOverlap = effects.wrap('lane-overlap', deps.readLaneOverlap ?? readLaneOverlap)
+  const resumeGuidance = [...(record?.guidance ?? []), spec.resume?.guidance].filter((guidance) => typeof guidance === 'string' && guidance.trim() !== '')
+  const guided = (items) => resumeGuidance.length ? [...resumeGuidance.map((guidance) => ({ id: 'pause-return', summary: 'The operator supplied guidance when resuming this paused lane. It stands for the rest of the run and outranks the plan and a lead ruling where they differ.', guidance })), ...items] : items
   let resolved
-  try { resolved = d.resolveAgents(spec.tier, undefined, spec.roster?.snapshot ?? spec.roster?.overrides) } catch { return early('seat-unmeasured') }
+  try { resolved = d.resolveAgents(spec.tier, undefined, spec.roster?.snapshot ?? spec.roster?.overrides) } catch { return refuse('seat-unmeasured') }
   const seats = { ...resolved?.seats }
   const requiredRoles = (tier) => handFinished ? ['builder'] : fixedPlan ? [...FINISH_ROLES, ...(republish && tier === 'judge' ? ['tech-lead'] : [])] : tier === 'mechanical' && !planning ? ['builder'] : tier === 'judge' ? [...REQUIRED_ROLES, 'tech-lead'] : REQUIRED_ROLES
-  if (!requiredRoles(spec.tier).every((role) => seats[role] && typeof seats[role] === 'object')) return early('seat-unmeasured')
+  if (!requiredRoles(spec.tier).every((role) => seats[role] && typeof seats[role] === 'object')) return refuse('seat-unmeasured')
   const bounded = (cell) => cell.rounds === undefined || (Number.isSafeInteger(cell.rounds) && cell.rounds > 0)
-  if (!Object.values(seats).every(bounded)) return early('invalid-input')
+  if (!Object.values(seats).every(bounded)) return refuse('invalid-input')
 
   const { cwd } = spec
   const fingerprint = async () => { try { const s = await d.repoState(cwd); return typeof s === 'string' ? s : null } catch { return null } }
@@ -731,8 +782,20 @@ export async function runLoop(spec, deps = {}) {
   const last = {}
   const context = new AsyncLocalStorage()
   let turn = finishEntry ? fin.turnOffset : 0
+  // Branches running side by side share this counter, so the pause record keeps which branch took which number.
+  const takeTurn = (branch) => {
+    const taken = effects.sync(`turn:${branch}`, () => turn + 1)()
+    turn = Math.max(turn, taken)
+    return taken
+  }
+  // Two consults can run at once and share the lead's state. A resumed run passes these points in the recorded order.
+  const inOrder = effects.wrap('order', async () => {}, { id: (point) => point })
   let checksSpent = finishEntry ? fin.checksSpent ?? 0 : 0
   let planningEntry = Boolean(planning)
+  // Pause: a request is read between units of work. A group running side by side is one unit; `active` counts them.
+  // `publishOnto` is the base of the latest publishing rebase.
+  let pause = null, active = 0, boundaries = 0, lastStage = null, publishOnto = null
+  const jumps = []
   let progressTurns = 0
   let builderMark = null, consultMustFix = null
   let tier = spec.tier
@@ -881,13 +944,15 @@ export async function runLoop(spec, deps = {}) {
   }
   const recordBaseCi = async (onto) => {
     if (!ciGate || onto === currentBase || typeof onto !== 'string' || !HEX_OID.test(onto)) return
-    const observation = await readBaseCi(cwd, spec.base, onto, deps.baseCiCommand)
+    const observation = await baseCi(cwd, spec.base, onto, deps.baseCiCommand)
     await emit('check', { check: 'base-ci', ...observation })
   }
   let preparedBase
   const onWorktreeSetup = (setup) => emit('worktree-setup', setup)
   const startBaseProof = (base, tests) => {
-    preparedBase = d.prepareBaseProof({ cwd, base, tests, lane: spec.id, timeoutMs: spec.proofTimeoutMs, ...proofPolicy }, { onWorktreeSetup, runSuite: d.run })
+    // A resumed run prepares its own when it proves.
+    if (effects.replaying) return
+    preparedBase = d.prepareBaseProof({ cwd, base, tests, lane: spec.id, timeoutMs: spec.proofTimeoutMs, ...proofPolicy }, { onWorktreeSetup, runSuite: runUnrecorded })
   }
   // A started worktree add is not cancelled, so cleanup can wait up to proofTimeoutMs. Journal the wait first.
   const discardBaseProof = async (stoppedFor = null) => {
@@ -912,6 +977,9 @@ export async function runLoop(spec, deps = {}) {
       }
       return refusal((reviewRound.halt ??= halt).reason)
     }
+    // A stop ends a replay, so its rows are written; and it wins over a request that is still pending.
+    effects.live()
+    invocation?.close()
     // Cancelled setup can still write a state row. Drain it before the stopped verdict.
     if (scratchSlots.size || scratchDisposal) await disposeScratch(closed)
     await parkScratchTermination()
@@ -941,19 +1009,65 @@ export async function runLoop(spec, deps = {}) {
     await emit('tier-raised', { from, to: tier, reason, ...detail, seats: rosterCells(seats) })
     return null
   }
+  const pausable = () => !published && !republish && Boolean(invocation?.requested())
+  const boundary = (name) => {
+    if (pause) throw PAUSED
+    if (active) return
+    const at = boundaries++
+    // Replay skips journal appends, so stages can end in another order. The record has the one the pause named.
+    if (effects.replaying && effects.reaches(name)) lastStage = record.lastStage
+    // A run that left the replayed path for a moved base leaves it at the same place again. Only publication is
+    // left at `publish`, so every check and review owed on the rebased commit has run.
+    const moved = effects.replaying ? record.jumps.includes(at) : name === 'publish' && !published && upstream !== undefined && upstream !== publishOnto
+    // A recorded PR leaves only the CI wait, so a request no longer applies.
+    if (!moved && !effects.replaying && pausable()) {
+      pause = { pausedStage: name, lastStage, ...effects.snapshot(), jumps: [...jumps] }
+      throw PAUSED
+    }
+    effects.entered(name)
+    if (!moved) return
+    jumps.push(at)
+    if (!effects.replaying) upstream = undefined
+    throw MOVED
+  }
+  // Work that runs side by side is admitted once, as a whole, and runs to its ordinary end.
+  const sideBySide = async (name, members) => {
+    boundary(name)
+    active++
+    try { return await Promise.allSettled(members.map((member) => member())) } finally { active-- }
+  }
   const stage = (name, work, fields = {}) => context.run(name, async () => {
+    boundary(name)
     await parkScratchTermination()
     await emit('stage-start', fields)
     await parkScratchTermination()
     let outcome = null
     try { outcome = await work(); return outcome } catch (error) { outcome = { threw: describe(error) }; throw error } finally {
       await parkScratchTermination()
-      if (plainObject(outcome)) {
-        const { stdout, stderr, ...rest } = outcome
-        await emit('stage-end', { outcome: rest })
-      } else await emit('stage-end', { outcome })
+      // A stage the pause is inside is not over: the resumed run ends it.
+      if (!pause) {
+        if (plainObject(outcome)) {
+          const { stdout, stderr, ...rest } = outcome
+          await emit('stage-end', { outcome: rest })
+        } else await emit('stage-end', { outcome })
+        lastStage = name
+      }
     }
   })
+  const pauseStop = async () => {
+    try {
+      const { resume, ...original } = spec
+      const checkout = checkoutState(cwd)
+      if (!checkout || checkout.unreadable.length) {
+        const which = checkout ? ` (${JSON.stringify(checkout.unreadable.slice(0, DIRTY_PATHS_MAX))})` : ''
+        throw new Error(`the checkout cannot be read${which}, so a pause could not be resumed`)
+      }
+      const path = writeContinuation(spec.taskDir, invocation.token, { ...pause, spec: original, guidance: resumeGuidance, checkout })
+      return await stop('paused', { lastStage: pause.lastStage, nextStage: pause.pausedStage, continuation: basename(path) }, pause.lastStage)
+    } catch (error) {
+      return stop('runner-threw', { threw: describe(error) })
+    }
+  }
   const acceptPlan = async ({ details, summary }) => {
     planSummary = summary
     planPath = resolve(spec.taskDir, details.plan_path)
@@ -968,7 +1082,7 @@ export async function runLoop(spec, deps = {}) {
     const halt = paths.length ? await raise('protected-path', { paths }) : null
     if (halt || spec.laneOverlapStop !== true) return halt
 
-    const { matches, unreadable } = await (deps.readLaneOverlap ?? readLaneOverlap)(spec, filesInScope ?? [], { run: d.run })
+    const { matches, unreadable } = await laneOverlap(spec, filesInScope ?? [], { run: d.run })
     for (const diagnostic of unreadable) {
       await emit('lane-overlap-unreadable', diagnostic)
       deps.log?.(`crew: lane-overlap: could not read ${diagnostic.source}: ${JSON.stringify(diagnostic.reason)}`)
@@ -1072,7 +1186,7 @@ export async function runLoop(spec, deps = {}) {
   }
   const fastCheckTree = async () => {
     try {
-      const measured = await (deps.measureWorktreeTree ?? measureWorktreeTree)({ lane: spec.id, cwd, taskDir: spec.taskDir })
+      const measured = await measureTree({ lane: spec.id, cwd, taskDir: spec.taskDir })
       if (typeof measured === 'string' && HEX_OID.test(measured)) return { tree: measured }
     } catch (error) {
       return { tree: null, treeReason: text(error?.code) ? error.code : 'snapshot-failed', treeError: describe(error).message }
@@ -1101,7 +1215,8 @@ export async function runLoop(spec, deps = {}) {
     if (published || !spec.fastChecks?.length || typeof onto !== 'string' || !HEX_OID.test(onto)) return null
     if (!baseChecks.has(onto)) await stage(BASE_FAST_CHECK, async () => {
       const runCommand = async (input) => measureCheck(await d.run({ ...input, lane: spec.id }), { command: true, fast: true })
-      const result = await withBaseWorktree({ cwd, base: onto, timeoutMs: spec.fastChecksTimeoutMs, runCommand, ...proofPolicy }, async (root) => {
+      const checkBase = effects.wrap('base-worktree', (options, work) => withBaseWorktree(options, work))
+      const result = await checkBase({ cwd, base: onto, timeoutMs: spec.fastChecksTimeoutMs, runCommand, ...proofPolicy }, async (root) => {
         for (const command of spec.fastChecks) {
           const check = await runCommand(fastCheckInput(command, root))
           if (check.status !== 'green') return { status: check.status, reason: check.reason, command, outputTail: suiteFailures([check]).tail }
@@ -1167,8 +1282,13 @@ export async function runLoop(spec, deps = {}) {
     let given = openFindingsFix ? feedback.filter((item) => !item.severity) : feedback
     const openBatch = openFindingsFix ? feedback.filter((item) => item.severity) : []
     let firstOpenFindingsAttempt = openFindingsFix
-    for (;;) {
+    // A split part goes by its assignment, a lead turn by the seat it was asked about.
+    const branch = `${role}:${reviewAssignment?.id ?? (role === 'lead' ? feedback[0]?.role : '')}`
+    for (let pass = 0;; pass++) {
+      if (role === 'lead') await inOrder(branch)
       if (reviewRound?.halt) return { halt: refusal(reviewRound.halt.reason) }
+      // The stage's own admission covers the first pass.
+      if (pass) boundary(context.getStore())
       let held, progressed = false
       if (!free && rounds[role] >= (seats[role].rounds ?? DEFAULT_ROUNDS)) {
         held = { reason: 'round-bound', envelope: null }
@@ -1178,11 +1298,11 @@ export async function runLoop(spec, deps = {}) {
         if (!free) rounds[role] += 1
         const uncounted = !counted || outwardReview || openFindingsFix || !reviewAssignment && isFinish && role === 'reviewer' && free
         if (reviewParts) return splitReview(feedback, { reserveReview, deltaReview, recheckReview, reviewContinuity }, reviewParts, !uncounted)
-        turn += 1
+        const number = takeTurn(branch)
         free = false
         if (role === 'lead') feedback = feedback.map((item) => Object.hasOwn(item, 'last') ? { ...item, last: rounds.lead >= (seats.lead.rounds ?? DEFAULT_ROUNDS) } : item)
-        const id = `${spec.id}.${role}.${turn}`
-        const returnFile = `${role}-${turn}.json`
+        const id = `${spec.id}.${role}.${number}`
+        const returnFile = `${role}-${number}.json`
         const returnPath = join(spec.taskDir, returnFile)
         const request = {
           partialReturnEligible: role === 'builder' && !hold && !singleTurn && (isFinish || tier !== 'mechanical'),
@@ -1190,7 +1310,7 @@ export async function runLoop(spec, deps = {}) {
           ...(techLeadChangeReview ? { techLeadChangeReview } : {}),
           ...(reviewContinuity ? { reviewContinuity } : {}),
           ...(isFinish && role === 'tech-lead' && !importedBlockersShown && importedTechFindings.size ? { importedBlockers: [...importedTechFindings] } : {}),
-          role, tier, seat: seats[role], id, returnPath, brief: spec.brief, planPath, feedback: role === 'builder' ? [...groupSplitFeedback(feedback.filter((item) => item.severity !== 'consider'), (item) => (item.role === 'reviewer' || priorFindings.includes(item) && !importedTechFindings.has(item)) && splitAssignments.get(item.id)), ...rulings] : feedback, ...(role === 'builder' ? { testsRequired } : {}), ...(['builder', 'reviewer', 'tech-lead'].includes(role) ? { filesInScope: filesInScope === null ? null : [...filesInScope] } : {}), ...(['reviewer', 'tech-lead'].includes(role) ? { changedPaths, builderReport, ...(republish ? { reviewBase: currentBase } : {}) } : {}), ...(reserveReview ? { reserveReview } : {}), ...(deltaReview ? { deltaReview } : {}), ...(recheckReview ? { recheckReview } : {}), ...(reviewAssignment ? { reviewAssignment } : {}),
+          role, tier, seat: seats[role], id, returnPath, brief: spec.brief, planPath, feedback: guided(role === 'builder' ? [...groupSplitFeedback(feedback.filter((item) => item.severity !== 'consider'), (item) => (item.role === 'reviewer' || priorFindings.includes(item) && !importedTechFindings.has(item)) && splitAssignments.get(item.id)), ...rulings] : feedback), ...(role === 'builder' ? { testsRequired } : {}), ...(['builder', 'reviewer', 'tech-lead'].includes(role) ? { filesInScope: filesInScope === null ? null : [...filesInScope] } : {}), ...(['reviewer', 'tech-lead'].includes(role) ? { changedPaths, builderReport, ...(republish ? { reviewBase: currentBase } : {}) } : {}), ...(reserveReview ? { reserveReview } : {}), ...(deltaReview ? { deltaReview } : {}), ...(recheckReview ? { recheckReview } : {}), ...(reviewAssignment ? { reviewAssignment } : {}),
         }
         if (request.importedBlockers) importedBlockersShown = true
         const earlierFindings = !outwardReview && ['reviewer', 'tech-lead'].includes(role) ? feedback.filter((item) => item.severity) : []
@@ -1205,7 +1325,8 @@ export async function runLoop(spec, deps = {}) {
           terminating: () => scratchTerminating,
         })
         const attempt = async (asked) => {
-          if (!openFindingsFix) return runAttempt(asked)
+          // A replayed turn needs no checkout for its repros.
+          if (!openFindingsFix || effects.replaying) return runAttempt(asked)
           await parkScratchTermination()
           const borrowed = new Set()
           const feedback = asked.feedback.map((item) => {
@@ -1263,6 +1384,7 @@ export async function runLoop(spec, deps = {}) {
             repairs += 1
             asked = { ...request, repair: { defects: latest.parseError ? [latest.parseError] : [...latest.checked.defects] } }
           } else break
+          boundary(context.getStore())
           latest = await attempt(asked)
         }
         let { failure, checked } = latest
@@ -1365,7 +1487,7 @@ export async function runLoop(spec, deps = {}) {
   // Admission and lead consultation belong to the logical turn, not to its assignments.
   const splitReview = async (feedback, options, { parts, ...range }, counted) => {
     const role = 'reviewer'
-    const round = turn + 1
+    const round = effects.sync('split-round', () => turn + 1)()
     const roundId = `${spec.id}.${role}.${round}`
     const assignments = [...parts, { id: 'seam', parts }]
     const owners = new Map(parts.flatMap(({ id, paths }) => paths.map((path) => [path, id])))
@@ -1378,7 +1500,7 @@ export async function runLoop(spec, deps = {}) {
         : owners.get(path) ?? owners.get(path.replace(/:\d+(?::\d+|-\d+)?$/, '')) ?? parts[0].id
       owned.get(owner).push(item)
     }
-    const settled = await Promise.allSettled(assignments.map((assignment) => seatTurn(role, [...guidance, ...owned.get(assignment.id)], {
+    const settled = await sideBySide(context.getStore(), assignments.map((assignment) => () => seatTurn(role, [...guidance, ...owned.get(assignment.id)], {
       ...options, free: true, hold: true, counted, reviewAssignment: { ...assignment, ...range, roundId },
     })))
     const rejected = settled.find((result) => result.status === 'rejected')
@@ -1421,6 +1543,7 @@ export async function runLoop(spec, deps = {}) {
   const consultLead = async (role, held, feedback, progressed, { requireRoute = false } = {}) => {
     if (!seats.lead) return { halt: await stop('lead-unavailable', { role, ...held }) }
     if (planning && !planningEntry) feedback = withGuidance(feedback)
+    await inOrder(`consult:${role}`)
     const mustFix = new Set(feedback.filter((item) => item.severity === 'must-fix').map((item) => `${importedTechFindings.has(item) || secondFindings.includes(item) ? 'tech-lead' : priorFindings.includes(item) ? 'reviewer' : 'loop'}\0${item.id}`))
     const carried = [...mustFix].some((key) => consultMustFix?.has(key))
     consultMustFix = mustFix
@@ -1719,8 +1842,11 @@ export async function runLoop(spec, deps = {}) {
     }
     return null
   }
+  invocation ??= (deps.openInvocation ?? openInvocation)(spec.taskDir)
   const result = await (async () => {
   try {
+    // Before any live work: a checkout that changed since `crew finish` compared it keeps its edits, and the lane stays paused.
+    if (drift) return await stop('paused', { lastStage: record.lastStage, nextStage: record.pausedStage, continuation: basename(spec.resume.continuation), changed: drift.paths.slice(0, DIRTY_PATHS_MAX) }, record.lastStage)
     try { await d.mkdir(spec.taskDir, { recursive: true }) } catch (error) { return await stop('runner-threw', { mkdir: describe(error) }) }
     // The lane's own start, written once: the arms of every seat (and every retry) date the planner's return against it.
     // A finish entry appends none: the original row stays the anchor the arms date the accepted plan against.
@@ -1834,6 +1960,7 @@ export async function runLoop(spec, deps = {}) {
     let firstCheck = !republish
     let openFix = null, reproContext = [], initialBatchPending = outwardSeed?.batchPending ?? false
     let repairing = false, recheck = false, rechecks = 0, uncountedReview = false, retryAfterPrediction = false
+    let refetch = false
     let enteringRepublish = Boolean(republish), candidate = null, candidatePaths, reviewMeasured = republish?.reviewed, reviewScope, fastHead
     let committed = republish ? { head: republish.expectedHead } : null
     let rebased, reviewStatus, checkedTree, recheckSkip
@@ -1866,7 +1993,9 @@ export async function runLoop(spec, deps = {}) {
       return { ...item, id: outwardSeed.reproIds[at], outwardId: item.id, contextOnly: true,
         repro: { artifact: resolve(spec.taskDir, artifact), file, title, input, writer } }
     })
-    const runScratch = (input) => d.run({ ...input, lane: spec.id })
+    // Recorded so a replayed batch still carries commands; the builder's turn rebuilds them.
+    const reproFeedback = effects.sync('repro-feedback', (check) => reproOwner(check.turnId).feedback(check.repro))
+    const runScratch = (input) => runUnrecorded({ ...input, lane: spec.id })
     const recordOutwardCheck = async (check, { command, args }, result, details) => emit('check', {
       check, command, args, result: journaled(result), ...details, ...await retainCheckOutput(check, result),
     })
@@ -1988,7 +2117,8 @@ export async function runLoop(spec, deps = {}) {
           if (admitted(check)) reproOwners.set(id, scratch)
         }
       }
-      const outcome = await stage(rerun ? 'outward-rerun' : 'outward-check', async () => {
+      const runChecks = effects.wrap('outward-checks', async () => {
+        const outcome = await (async () => {
         scratchWork = (async () => {
           if (!limit || halted()) return
           let slots = scratchSlots.size ? [...scratchSlots] : [addScratch()]
@@ -2058,6 +2188,13 @@ export async function runLoop(spec, deps = {}) {
           if (!integrity) await guarded()
         }
         return integrity ? { status: 'unmeasured', reason: integrity.reason } : { status: 'done', reason: null, outwardId, checks }
+        })()
+        return { outcome, integrity, turn, checksSpent, warmupCleanupUnproven }
+      })
+      const outcome = await stage(rerun ? 'outward-rerun' : 'outward-check', async () => {
+        const done = await runChecks()
+        ;({ integrity, turn, checksSpent, warmupCleanupUnproven } = done)
+        return done.outcome
       })
       if (integrity) return stop(integrity.reason, integrity)
       outward = foldOutwardChecks(outward, outwardId, outcome, rerun) ?? outward
@@ -2139,9 +2276,10 @@ export async function runLoop(spec, deps = {}) {
       })
     }
     for (;;) {
+    try {
     for (;;) {
     // A published pass already has a commit and first enters at the publishing fetch below.
-    if (!enteringRepublish) {
+    if (!enteringRepublish && !refetch) {
     for (;;) {
       buildRound: for (;;) {
         const lockOnly = recheckSkip?.reason === 'lockfile-only'
@@ -2362,10 +2500,11 @@ export async function runLoop(spec, deps = {}) {
             const ready = tier === 'judge' ? { reviewer: Promise.withResolvers(), 'tech-lead': Promise.withResolvers() } : null
             const round = reviewRound = { ready, halt: null }
             try {
-              const results = await Promise.allSettled([
-                runReview().finally(() => ready?.reviewer.resolve()),
-                ...(ready ? [stage('second-review', () => reviewTurn('tech-lead', reviewFeedback('tech-lead', secondFindings, reproContext), { free: freeReview, counted: !openFixReview, recheckReview, publishingRecheck, singleTurn: Boolean(republish) })).finally(() => ready['tech-lead'].resolve())] : []),
-              ])
+              const seated = [
+                () => runReview().finally(() => ready?.reviewer.resolve()),
+                ...(ready ? [() => stage('second-review', () => reviewTurn('tech-lead', reviewFeedback('tech-lead', secondFindings, reproContext), { free: freeReview, counted: !openFixReview, recheckReview, publishingRecheck, singleTurn: Boolean(republish) })).finally(() => ready['tech-lead'].resolve())] : []),
+              ]
+              const results = await (ready ? sideBySide('review', seated) : Promise.allSettled(seated.map((member) => member())))
               return { reviews: results.map(({ value }) => value), halt: round.halt, failed: results.find(({ status }) => status === 'rejected') }
             } finally { reviewRound = null }
           }
@@ -2373,7 +2512,7 @@ export async function runLoop(spec, deps = {}) {
           if (lockOnly && !republish || ciGate) reviewCheck = await runReviews()
           else if (tier === 'build') {
             const cancellation = new AbortController()
-            const pair = await Promise.allSettled([suiteRun(cancellation.signal), runReviews().then((check) => {
+            const pair = await sideBySide('suite', [() => suiteRun(cancellation.signal), () => runReviews().then((check) => {
               const [review] = check.reviews
               if (check.halt || check.failed || (!review?.reused && review?.envelope?.details.verdict === 'changes-needed')) cancellation.abort()
               return check
@@ -2450,13 +2589,14 @@ export async function runLoop(spec, deps = {}) {
         // The second seat has the same bound, but only the reviewer spends a finish round.
         const roles = seats['tech-lead'] ? ['reviewer', 'tech-lead'] : ['reviewer']
         const round = reviewRound = { halt: null, reviewerAtBound: !freeReview && rounds.reviewer >= seats.reviewer.rounds }
-        const results = await Promise.allSettled(roles.map((role) => {
+        const seated = roles.map((role) => () => {
           const second = role === 'tech-lead'
           return stage(second ? 'second-review' : 'review', () => reviewTurn(role, reviewFeedback(role, second ? secondFindings : priorFindings, reproContext), {
             singleTurn: true, free: freeReview, counted: !second && !openFixReview, publishingRecheck,
             ...(!second && openFixReview && reviewedTree ? { deltaReview: { baseTree: reviewedTree } } : {}),
           }))
-        })).finally(() => { reviewRound = null })
+        })
+        const results = await (roles.length > 1 ? sideBySide('review', seated) : Promise.allSettled(seated.map((member) => member()))).finally(() => { reviewRound = null })
         const nextFeedback = [], redReviews = []
         // Journal fresh returns in seat order before replaying a halt.
         for (const [index, role] of roles.entries()) {
@@ -2530,7 +2670,7 @@ export async function runLoop(spec, deps = {}) {
       const scan = outward === undefined
       if (scan) {
         await stage('outward-review', async () => {
-          if (warmOutward) startScratchPreparation(addScratch())
+          if (warmOutward && !effects.replaying) startScratchPreparation(addScratch())
           const { report, id, ...outcome } = await seatTurn('reviewer', [], { outwardReview: true, free: true })
           await parkScratchTermination()
           outward = report
@@ -2564,7 +2704,7 @@ export async function runLoop(spec, deps = {}) {
             let id = `outward-repro-${check.turnId.split('.').at(-1)}`
             while (taken.has(id)) id += '_'
             taken.add(id)
-            batch.push({ ...item, id, outwardId: item.id, severity: 'should-fix', repro: reproOwner(check.turnId).feedback(check.repro) })
+            batch.push({ ...item, id, outwardId: item.id, severity: 'should-fix', repro: reproFeedback(check) })
           }
         }
       }
@@ -2616,10 +2756,12 @@ export async function runLoop(spec, deps = {}) {
     }
     }
     const originalPublication = enteringRepublish
-    enteringRepublish = false
+    enteringRepublish = refetch = false
 
     const fetched = await fetchOrigin()
     if (fetched.status !== 'green') return stop(fetched.reason, fetched)
+    // A live fetch is newer than the base read on return.
+    if (!effects.replaying) upstream = undefined
 
     const publishStatus = await readStatus('publish-paths')
     if (publishStatus.status !== 'green' || typeof publishStatus.stdout !== 'string' || parseChangedPaths(publishStatus.stdout) === null) return stop('paths-unmeasured', publishStatus)
@@ -2634,14 +2776,16 @@ export async function runLoop(spec, deps = {}) {
 
     const conflictsBeforeRebase = conflictTurns
     const baseBeforeRebase = published ? rebased.onto : currentBase
-    const expectedHead = handFinished ? republish.expectedHead : undefined
+    // A second rebase of a hand-finished lane starts from the head the first one left.
+    const expectedHead = handFinished ? rebased?.head ?? republish.expectedHead : undefined
     rebased = await resolveConflict(await rebaseOnBase(undefined, expectedHead), withGuidance(conflictReviewFindings()), expectedHead)
     if (rebased.halt) return rebased.halt
     if (rebased.status !== 'green' || !text(rebased.head)) return stop(rebased.reason ?? 'runner-threw', rebased)
+    publishOnto = rebased.onto
     if (handFinished) {
       if (!HEX_OID.test(rebased.head) || !HEX_OID.test(rebased.onto ?? '')) return stop('runner-threw', rebased)
       if (rebased.feedback) return stop('rebase-conflict', rebased)
-      if (rebased.head === expectedHead) return stop('push-unmeasured', { detail: 'rebase did not produce a replacement head' })
+      if (rebased.head === republish.expectedHead) return stop('push-unmeasured', { detail: 'rebase did not produce a replacement head' })
       if (rebased.head === rebased.onto) return stop('nothing-to-commit', { head: rebased.head, onto: rebased.onto, committed: expectedHead })
       await recordBaseCi(rebased.onto)
       currentBase = rebased.onto
@@ -2835,6 +2979,7 @@ export async function runLoop(spec, deps = {}) {
       const body = renderBody(planSections)
       const report = { schema: 'finish-report/1', lane: spec.id, stop: { reason: fin.stop.reason, observation: fin.stop.observation ?? null }, subject, body, head: rebased.head, reviewRounds, reviews: finishReviews, measurements: checkMeasurements() }
       await d.writeFile(join(spec.taskDir, 'finish-report.json'), `${JSON.stringify(report, null, 2)}\n`)
+      invocation?.close()
       await emit('finish-ready', { status: 'ready-for-operator', head: rebased.head, subject, body, reviewRounds, ...(Object.hasOwn(spec, 'onboarded') ? { proofChecked: namedTests.length > 0 } : {}), ...(builderNotes ? { builderNotes } : {}) })
       return { status: 'done', reason: null, pr: null }
     }
@@ -2872,6 +3017,8 @@ export async function runLoop(spec, deps = {}) {
       const edited = await updateBody(pushed.head)
       if (edited.status !== 'green') return stop(edited.reason, edited)
     }
+    // Only the CI wait is left once the PR is recorded, so a pending request is dropped with it.
+    if (firstPush) invocation?.close()
     if (firstPush) await emit('pr', { pr: published.pr, ...(republish ? { rebased: true, ...publicationEvidence() } : {}), ...(ciGate ? { awaitingCi: true } : {}) })
     if (!ciGate) return { status: 'done', reason: null, pr: published.pr, ...(republish ? { head: pushed.head } : {}) }
 
@@ -2904,13 +3051,22 @@ export async function runLoop(spec, deps = {}) {
     ciRepairs++
     ciRepairPending = ciReviewPending = true
     candidate = recheckSkip = null
+    } catch (error) {
+      if (error !== MOVED) throw error
+      // The base moved while paused: fetch and rebase again, then take the ordinary recheck.
+      refetch = true
+      recheckSkip = recheckScope = null
+      fastHead = undefined
+    }
     }
   } catch (error) {
+    if (error === PAUSED) return pauseStop()
     return stop('runner-threw', { threw: describe(error) })
   } finally {
     await disposeScratch()
     await parkScratchTermination()
   }
   })()
+  invocation?.close()
   return unwritten ? { ...result, journal: { unwritten, error: journalError } } : result
 }

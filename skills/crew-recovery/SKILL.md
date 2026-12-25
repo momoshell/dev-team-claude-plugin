@@ -409,6 +409,12 @@ Read the refusal; it names the cause (`FINISH_REASONS` in `crew/finish.mjs`).
 For a blocked decision claim, it names the file. Crew retries the claim only
 when it can prove the owner dead. If the launcher dies during spawn and leaves
 no child PID proof, the launch stays unproven and needs manual recovery.
+On Linux, a `run.pid` or claim file without a boot id and start ticks (written
+before crew recorded them, or ending `linux=unknown`) can stay unproven while any
+process holds its PID. With such a `run.pid` on an open run, the lane keeps
+listing as running, and `finish`, `record-pr` and `closeout` refuse. Such a claim
+file can block a takeover without changing the lane's status. Check the PID in
+the file and retry once that process exits.
 A committed, unpublished build at HEAD on the lane branch is uncommitted
 before launch when its remote branch is absent. A provably dead open run is a
 new stop.

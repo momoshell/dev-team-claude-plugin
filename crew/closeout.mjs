@@ -22,7 +22,7 @@ import { GIT_STATUS_ARGS, HEX_OID, LANE, RUN_OPTIONS, fileHistory, findingLine, 
 import { reapLaneSeats, stoppedSeatLine } from './seat-reap.mjs'
 import { reapWorktreeProcesses } from './worktree-processes.mjs'
 import { parsePrUrl, publicationRepairMessage, unrecordedPublication } from './record-pr.mjs'
-import { deadRun, openTail, parsePidRecord, probeAlive } from './run-pid.mjs'
+import { deadRun, openTail, parsePidRecord, probeAlive, recordAlive } from './run-pid.mjs'
 import { claimStopFile, recordDeadRun } from './run-died.mjs'
 
 class CloseoutRefusal extends Error {}
@@ -133,7 +133,7 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
   const pending = join(taskDir, 'launch.pending')
   const pendingAdvice = `; confirm no run is live before removing ${pending} by hand`
   const starterStopped = () => Number.isSafeInteger(locator.pid) && locator.pid > 0 && Number.isSafeInteger(locator.startedAt)
-    && alive(locator.pid, locator.startedAt) === false && !statIfPresent(pending)
+    && recordAlive(alive, locator) === false && !statIfPresent(pending)
   const env = checkpointGitEnv()
   if (!discard) env.GIT_NO_REPLACE_OBJECTS = '1'
   const git = (prefix, args, mutation) => must(run, `git ${args.slice(0, 2).join(' ')}`, 'git', [...prefix, ...args], { env, ...mutation }, !mutation)
@@ -180,7 +180,7 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
         throw notStopped()
       }
       const record = parsePidRecord(text)
-      try { if (record && alive(record.pid, record.startedAt) === false) continue } catch { /* not proven dead */ }
+      try { if (record && recordAlive(alive, record) === false) continue } catch { /* not proven dead */ }
       throw notStopped()
     }
   }

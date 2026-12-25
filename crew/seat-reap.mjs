@@ -2,6 +2,7 @@ import { lstatSync, readdirSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { descendantSweep } from './acp/group-proof.mjs'
 import { isObject, within } from './lane-core.mjs'
+import { recordAlive } from './run-pid.mjs'
 
 export const stoppedSeatLine = ({ role, pgid, unswept }) => `stopped seat ${role} pgid ${pgid}`
   + (unswept ? `; shell commands outside the seat's group were not checked and may still be running (${unswept})` : '')
@@ -45,9 +46,9 @@ export function reapLaneSeats({ dir, alive, kill, spawnSync, sleep, now, process
         marker = JSON.parse(readFileSync(markerFile, 'utf8'))
       } catch { continue }
       if (!isObject(marker) || marker.evidence?.kind !== 'pgid' || marker.evidence?.file !== file || marker.pid !== pgid || marker.phase !== 'running' || marker.dir !== dirname(file) || !Number.isSafeInteger(marker.owner?.pid) || marker.owner.pid <= 0 || ![marker.startedAt, marker.owner.startedAt, marker.at].every(Number.isFinite)) continue
-      const { pid, processStartedAt } = marker.owner
+      const { pid, processStartedAt, linuxIdentity } = marker.owner
       if (processStartedAt !== undefined && (!Number.isSafeInteger(processStartedAt) || processStartedAt <= 0)) continue
-      try { if (alive(pid, processStartedAt) !== false) continue } catch { continue }
+      try { if (recordAlive(alive, { pid, startedAt: processStartedAt, linuxIdentity }) !== false) continue } catch { continue }
       record.marker = marker
       record.valid = true
     }

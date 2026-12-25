@@ -121,8 +121,10 @@ test('a claim whose pid now names a later process is taken over (S3-4)', () => {
   for (const [startedAt, dead] of [[Date.now() - 86_400_000, true], [Math.round(performance.timeOrigin), false]]) {
     const f = fixture()
     try {
-      writeFileSync(join(f.taskDir, 'finish-5.claim'), `${process.pid} ${startedAt}\n`)
-      const attempt = run(f, { alive: probeAlive })
+      // On Linux only another identity proves reuse; macOS still reads the old start time.
+      writeFileSync(join(f.taskDir, 'finish-5.claim'), `${process.pid} ${startedAt}${dead ? ' linux=00000000-0000-0000-0000-000000000000:0' : ''}\n`)
+      const readProc = (path) => path.endsWith('status') ? 'NSpid:\t1\n' : path.endsWith('boot_id') ? '1b4e28ba-2fa1-11d2-883f-0016d3cca427\n' : `1 (node) S${' 0'.repeat(18)} 987654 0\n`
+      const attempt = run(f, { alive: (pid, at, ps, options) => probeAlive(pid, at, ps, { ...options, readProc }) })
       if (dead) { assert.doesNotThrow(attempt.go); assert.equal(attempt.spawned.length, 1) }
       else { assert.throws(attempt.go, { reason: 'finish-running' }); assert.equal(attempt.spawned.length, 0) }
     } finally { cleanup(f) }
@@ -249,6 +251,7 @@ test('a dead open tail remains recoverable after finish spawning fails', () => {
       writeFileSync(path, '123\n')
       const attempt = run(f, {
         alive: (pid) => pid !== 123,
+        pidIdentityIO: { platform: 'linux', readProc: (path) => path.endsWith('status') ? 'NSpid:\t1\n' : path.endsWith('boot_id') ? '1b4e28ba-2fa1-11d2-883f-0016d3cca427\n' : `4242 (node) S${' 0'.repeat(18)} 987654 0\n` },
         log: (line) => logs.push(line),
         writeFileSync: (file, ...args) => {
           if (file === path) throw new Error('PID write failed')
@@ -259,7 +262,7 @@ test('a dead open tail remains recoverable after finish spawning fails', () => {
       if (failingSpawn) assert.throws(attempt.go, (error) => error === failure)
       else {
         assert.equal(attempt.go().pid, 4242)
-        assert.match(readFileSync(join(f.taskDir, 'finish-3.claim'), 'utf8'), /^4242 \d+\n$/)
+        assert.match(readFileSync(join(f.taskDir, 'finish-3.claim'), 'utf8'), /^4242 \d+ linux=1b4e28ba-2fa1-11d2-883f-0016d3cca427:987654\n$/)
       }
       assert.equal(existsSync(path), false)
       assert.equal(logs.filter((line) => line.includes('run pid not recorded') && line.includes('cannot prove this run dead')).length, 1)
@@ -947,6 +950,7 @@ test('--return spawns a finish run whose spec carries the guidance and the spent
       if (owner === 'locked') writeFileSync(join(lane.f.taskDir, `finish-decision-${at}.reclaim`), 'locked')
       if (owner === 'child' || owner === 'pending') writeFileSync(join(lane.f.taskDir, `finish-${at}.claim`), owner === 'child' ? '4242 42\n' : 'launch pending\n')
       let reads = 0, probes = 0
+      lane.deps.pidIdentityIO = { platform: 'none' }
       lane.deps.alive = (id) => id === 4242 || owner === 'live' || (owner === 'revived' && ++probes > 1) ? true : owner === 'unknown' ? null : false
       lane.deps.readFileSync = (path, ...args) => {
         if (owner === 'changed' && path === claim && existsSync(join(lane.f.taskDir, `finish-decision-${at}.reclaim`))) return '124 42\n'
@@ -1250,7 +1254,7 @@ test('a claim whose run is provably gone does not block a retry; a live, unknown
   for (const mode of ['dead', 'live', 'unknown', 'invalid', 'locked']) {
     const f = fixture()
     try {
-      run(f).go()
+      run(f, { pidIdentityIO: { platform: 'none' } }).go()
       const claim = join(f.taskDir, 'finish-5.claim')
       assert.match(readFileSync(claim, 'utf8'), /^4242 \d+\n$/)
       if (mode === 'invalid') writeFileSync(claim, 'not a pid\n')

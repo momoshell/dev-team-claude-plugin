@@ -1,23 +1,23 @@
 import { constants } from 'node:fs'
 import { join } from 'node:path'
 import { journalTime } from './lane-core.mjs'
-import { deadRun, parsePidRecord, pidRecord, selfStartedAt } from './run-pid.mjs'
+import { captureIdentity, deadRun, parsePidRecord, pidRecord, recordAlive, selfStartedAt } from './run-pid.mjs'
 
 export function claimPidFile(d, taskDir, stem, running, unreadable, canReclaim = () => true) {
   const claim = join(taskDir, `${stem}.claim`)
-  const self = pidRecord(process.pid, selfStartedAt())
+  const self = pidRecord(process.pid, selfStartedAt(), false, captureIdentity(process.pid, d.pidIdentityIO))
   try { d.writeFileSync(claim, self, { flag: 'wx' }) } catch (error) {
     if (error?.code !== 'EEXIST') throw unreadable(error)
     let text, record
     try {
       text = d.readFileSync(claim, 'utf8')
       record = parsePidRecord(text)
-      if (!record || text === self || d.alive(record.pid, record.startedAt) !== false) throw running(claim)
+      if (!record || text === self || recordAlive(d.alive, record) !== false) throw running(claim)
     } catch { throw running(claim) }
     const lock = join(taskDir, `${stem}.reclaim`)
     try { d.writeFileSync(lock, self, { flag: 'wx' }) } catch { throw running(claim) }
     try {
-      if (d.readFileSync(claim, 'utf8') !== text || d.alive(record.pid, record.startedAt) !== false || !canReclaim()) throw running(claim)
+      if (d.readFileSync(claim, 'utf8') !== text || recordAlive(d.alive, record) !== false || !canReclaim()) throw running(claim)
       d.rmSync(claim)
       d.writeFileSync(claim, self, { flag: 'wx' })
     } catch { throw running(claim) } finally { d.rmSync(lock, { force: true }) }
@@ -41,7 +41,7 @@ export function recordDeadRun({ lane, taskDir, journal, text, rows }, d, { chang
     // The parsed rows still describe the journal only if the bytes have not changed.
     if (current !== text) throw changed()
     const confirmed = probe()
-    if (confirmed?.pid !== died.pid || confirmed.startedAt !== died.startedAt) throw changed()
+    if (JSON.stringify(confirmed) !== JSON.stringify(died)) throw changed()
     const at = d.now()
     const { event, stage, role, at: lastAt } = rows.at(-1)
     const previous = journalTime(lastAt), found = journalTime(at)

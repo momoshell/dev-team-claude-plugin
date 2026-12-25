@@ -17,7 +17,7 @@ import { runSuite } from './checks.mjs'
 import { failedBaseRun, readBaseCi } from './base-ci.mjs'
 import { ISSUE_SOURCE, parseBrief, TIERS } from './protocols.mjs'
 import { resolveAgents, loadRoster, snapshotRoster } from './agents.mjs'
-import { selfStartedAt, writeRunPid } from './run-pid.mjs'
+import { captureIdentity, selfStartedAt, writeRunPid } from './run-pid.mjs'
 import { checkpointGitEnv } from './checkpoint.mjs'
 import { holdIdleSleep } from './host-sleep.mjs'
 import { askProvenance, readOperatorMessages } from './brief-provenance.mjs'
@@ -146,7 +146,7 @@ export async function startLane({ briefPath, checkout, allowRedBase = false, dep
   let commonDir
   try { commonDir = gitCommonDir(d, checkout) } catch (cause) { throw new StartRefusal(cause.message, { cause }) }
   const taskDir = join(crewDir, 'task'), journal = join(taskDir, 'journal.jsonl')
-  const writeLocator = (base, target = journal) => d.appendFileSync(target, `${JSON.stringify({ event: 'start-locator', lane, at: d.now(), worktree, commonDir, base, pid: process.pid, startedAt: selfStartedAt() })}\n`, { flag: 'wx' })
+  const writeLocator = (base, target = journal) => d.appendFileSync(target, `${JSON.stringify({ event: 'start-locator', lane, at: d.now(), worktree, commonDir, base, pid: process.pid, startedAt: selfStartedAt(), linuxIdentity: captureIdentity(process.pid, d.pidIdentityIO) })}\n`, { flag: 'wx' })
   const cleanups = []
   try {
     const release = await admitLane({ crewRoot: d.crewRoot, commonDir, limit: project.maxActiveLanes }, d, (reason, message) => {
@@ -369,17 +369,18 @@ async function launchLane({ d, lane, briefPath, text, fields, paths, issues, che
       return false
     }
   }
-  let pid, startedAt
+  let pid, startedAt, linuxIdentity
   try {
     pid = d.spawnDetached(process.execPath, [LEAN, specPath], { cwd: worktree, log, env: process.env })
     startedAt = d.now()
     if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error('no valid pid')
+    linuxIdentity = captureIdentity(pid, d.pidIdentityIO)
   } catch (cause) {
     const cleanup = clearPending() ? recover : `${left}; confirm no run is live, then ${handCleanup} (${pending} remains)`
     throw new StartRefusal(`cannot launch lane ${lane}; ${cleanup}`, { cause })
   }
   try { d.holdIdleSleep(pid, d) } catch { /* best-effort idle assertion */ }
-  if (writeRunPid(taskDir, pid, d, startedAt)) clearPending()
+  if (writeRunPid(taskDir, pid, d, startedAt, linuxIdentity)) clearPending()
   else logLine(`crew start: run pid not recorded; finish, record-pr and closeout cannot prove this run dead; left ${pending}`)
   logLine(`crew start: lane=${lane} loop=lean tier=${tier} shape=${fields.shape} closes=${fields.closes ?? 'none'} pid=${pid}`)
   logLine(`  worktree ${worktree}`)

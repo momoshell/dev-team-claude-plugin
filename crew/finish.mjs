@@ -49,7 +49,7 @@ import { HEX_OID, LANE, RUN_OPTIONS, buildHow, describeError, finishFindingRole,
 import { chainGuidance, journalState, overlapDecision, stopDetails } from './lean-source.mjs'
 import { validReviewerSnapshot } from './review-continuity.mjs'
 import { AGENT_ROLES, FINDING_ID, MAX_OUTWARD_CHECKS, TIERS, markdownSection, mergeQuality, validateEnvelope, validOutwardReport, validQualityItem } from './protocols.mjs'
-import { LAUNCH_PENDING, deadRun, parsePidRecord, pidRecord, probeAlive, provenQuiet, writeRunPid } from './run-pid.mjs'
+import { LAUNCH_PENDING, captureIdentity, deadRun, parsePidRecord, pidRecord, probeAlive, provenQuiet, recordAlive, writeRunPid } from './run-pid.mjs'
 import { claimPidFile, claimStopFile, recordDeadRun } from './run-died.mjs'
 import { publicationRepairMessage, unrecordedPublication } from './record-pr.mjs'
 import { checkpointGitEnv } from './checkpoint.mjs'
@@ -464,7 +464,7 @@ function launch(d, { crewRoot, taskDir, spec, finish, claim, decisionClaim, reco
   const warnPid = () => {
     try { d.log('crew finish: run pid not recorded; finish, record-pr and closeout cannot prove this run dead') } catch { /* preserve the launch outcome */ }
   }
-  let pid, startedAt
+  let pid, startedAt, linuxIdentity
   try {
     d.mkdirSync(started, { recursive: true })
     d.writeFileSync(specPath, `${JSON.stringify({ ...spec, shape: 'finish', finish }, null, 2)}\n`)
@@ -475,8 +475,9 @@ function launch(d, { crewRoot, taskDir, spec, finish, claim, decisionClaim, reco
       pid = d.spawnDetached(process.execPath, [LEAN, specPath], { cwd: spec.cwd, log })
       startedAt = d.now()
       if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error('no valid pid')
+      linuxIdentity = captureIdentity(pid, d.pidIdentityIO)
     } catch (error) {
-      if (recovery && !writeRunPid(taskDir, recovery.pid, d, recovery.startedAt)) warnPid()
+      if (recovery && !writeRunPid(taskDir, recovery.pid, d, recovery.startedAt, recovery.linuxIdentity)) warnPid()
       throw error
     }
   } catch (error) {
@@ -484,9 +485,9 @@ function launch(d, { crewRoot, taskDir, spec, finish, claim, decisionClaim, reco
     throw error
   }
   for (const path of decisionClaim ? [claim, decisionClaim] : [claim]) {
-    try { d.writeFileSync(path, pidRecord(pid, startedAt, !!finish.republish)) } catch { /* the detached run may already be active */ }
+    try { d.writeFileSync(path, pidRecord(pid, startedAt, !!finish.republish, linuxIdentity)) } catch { /* the detached run may already be active */ }
   }
-  if (!writeRunPid(taskDir, pid, d, startedAt)) warnPid()
+  if (!writeRunPid(taskDir, pid, d, startedAt, linuxIdentity)) warnPid()
   try { d.holdIdleSleep(pid, d) } catch { /* best-effort idle assertion */ }
   try {
     d.log(`crew finish: lane=${spec.id} ${finish.republish ? `rebase=${finish.republish.pr.url}` : `stop=${finish.stop.reason} findings=${finish.findings.length}`} pid=${pid}`)
@@ -644,7 +645,8 @@ function requireDeadRecovery(d, lane, taskDir, stopped) {
   let record
   try {
     record = parsePidRecord(d.readFileSync(join(taskDir, 'run.pid'), 'utf8'))
-    if (record && record.pid === stopped.observation?.pid && record.startedAt === stopped.observation?.startedAt && d.alive(record.pid, record.startedAt) === false) return record
+    if (record && record.pid === stopped.observation?.pid && record.startedAt === stopped.observation?.startedAt
+      && JSON.stringify(record.linuxIdentity) === JSON.stringify(stopped.observation?.linuxIdentity) && recordAlive(d.alive, record) === false) return record
   } catch { /* no current proof */ }
   throw new FinishRefusal('finish-running', `lane ${lane}'s run is no longer proven dead`)
 }
@@ -866,7 +868,7 @@ function checkFinishActivity({ lane, taskDir, rows }, choice, probe) {
   const recovering = active && probe && deadRun({ rows, taskDir, readFileSync: probe.readFileSync, alive: probe.alive })
   const unrecorded = choice !== 'accept' && unrecordedPublication(rows)?.outcome.pr
   if (unrecorded) {
-    if (active && !recovering) throw new FinishRefusal('finish-running', `lane ${lane} is running`)
+    if (active && !recovering) throw new FinishRefusal('finish-running', `lane ${lane} has an open run and run.pid did not prove it dead`)
     throw new FinishRefusal('finish-published', publicationRepairMessage(lane, unrecorded))
   }
   return { last, status, readyAt, active, recovering }
@@ -878,7 +880,7 @@ function decisionState(loaded, choice, probe) {
   const published = rows.some((row) => row.event === 'pr')
   if (published && (choice === 'abandon' || !active || recovering)) throw new FinishRefusal('finish-published', `lane ${lane} already has a recorded PR; close the PR before discarding the lane or fix the branch by hand`)
   if (recovering) return { readyAt, stopAt: rows.length }
-  if (active) throw new FinishRefusal('finish-running', `lane ${lane} is running`)
+  if (active) throw new FinishRefusal('finish-running', `lane ${lane} has an open run and run.pid did not prove it dead`)
   const stopAt = rows.findLastIndex((row) => row.event === 'verdict' && row.status === 'stopped')
   if ((choice === 'return' && stopAt > readyAt && status !== 'done') || (choice === 'abandon' && stopAt > readyAt)) {
     if (rows.slice(stopAt + 1).some((row) => decidedAt(row, stopAt))) throw new FinishRefusal('finish-decided', `lane ${lane} already has a decision on this stop`)
@@ -1423,7 +1425,7 @@ async function republishLane(lane, deps) {
       throw new FinishRefusal('finish-running', `lane ${lane}'s previous run is not proven quiet`)
     }
   }
-  if (running) throw new FinishRefusal('finish-running', `lane ${lane} is running`)
+  if (running) throw new FinishRefusal('finish-running', `lane ${lane} has an open run and run.pid did not prove it dead`)
   if (status !== 'done') throw new FinishRefusal('finish-not-done', `lane ${lane}'s last run did not end done (${status})`)
   requireQuiet()
   const publication = rows.findLast((row) => row.event === 'pr')

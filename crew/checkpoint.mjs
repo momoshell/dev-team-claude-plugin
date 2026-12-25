@@ -30,21 +30,16 @@ export function readCheckpointRepo(taskDir) {
   return commonDir
 }
 
-// process.env without what points Git at another checkout, index, ref namespace or object store. Configuration
-// given as GIT_CONFIG_PARAMETERS or GIT_CONFIG_COUNT stays: a fetch or push may need it.
+// process.env without what points Git at another checkout, index, ref namespace, object store or configuration.
 export function gitRepoEnv() {
   const env = { ...process.env }
   for (const key of ['GIT_DIR', 'GIT_COMMON_DIR', 'GIT_WORK_TREE', 'GIT_IMPLICIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_PREFIX', 'GIT_NAMESPACE',
-    'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_QUARANTINE_PATH', 'GIT_CONFIG', 'GIT_SHALLOW_FILE', 'GIT_GRAFT_FILE']) delete env[key]
+    'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_QUARANTINE_PATH', 'GIT_CONFIG', 'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_COUNT',
+    'GIT_SHALLOW_FILE', 'GIT_GRAFT_FILE']) delete env[key]
   return env
 }
 
-export function checkpointGitEnv() {
-  const env = { ...gitRepoEnv(), GIT_OPTIONAL_LOCKS: '0', GIT_NO_LAZY_FETCH: '1' }
-  delete env.GIT_CONFIG_PARAMETERS
-  delete env.GIT_CONFIG_COUNT
-  return env
-}
+export const checkpointGitEnv = () => ({ ...gitRepoEnv(), GIT_OPTIONAL_LOCKS: '0', GIT_NO_LAZY_FETCH: '1' })
 
 class CheckpointGitError extends Error {}
 

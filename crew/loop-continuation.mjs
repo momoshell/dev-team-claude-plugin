@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto'
 import { lstatSync, readFileSync, readlinkSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { deserialize, serialize } from 'node:v8'
-import { gitRepoEnv } from './checkpoint.mjs'
+import { checkpointGitEnv } from './checkpoint.mjs'
 import { GIT_STATUS_ARGS, gitLine, oneLine, parseStatus } from './lane-core.mjs'
 
 export const PAUSED = Symbol('paused')
@@ -144,8 +144,8 @@ function worktreeEntry(file, filemode) {
 // from a staged empty file. Each reading is exact or listed in `unreadable`. Null when Git cannot measure.
 export function checkoutState(cwd) {
   try {
-    // The repository, index and configuration the resumed run writes through.
-    const paths = new Map(), unreadable = [], env = { ...gitRepoEnv(), GIT_OPTIONAL_LOCKS: '0', GIT_NO_LAZY_FETCH: '1' }
+    // The repository, index and configuration the resumed run writes through: a shell's own settings could hide an edit.
+    const paths = new Map(), unreadable = [], env = checkpointGitEnv()
     // Git can exit zero and leave something out, as with a directory it cannot list: only a silent reading is exact.
     const git = (args, accepted) => {
       const result = spawnSync('git', ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-C', cwd, ...args], { encoding: 'utf8', env, maxBuffer: 64 * 1024 * 1024 })

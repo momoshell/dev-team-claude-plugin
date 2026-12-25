@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
@@ -5010,8 +5010,15 @@ test("pause and return preserve the builder's uncommitted changes", async () => 
   await assert.rejects(resume(), { reason: 'finish-worktree', message: /changed paths: \["lib\.mjs"\]/ })
   assert.deepEqual(written(), before)
   writeFileSync(join(cwd, 'lib.mjs'), 'builder bytes\n')
-  const launched = await resume()
-  assert.equal((await runLoop(JSON.parse(readFileSync(launched.specPath, 'utf8')), deps)).status, 'done')
+  const rerun = async () => runLoop(JSON.parse(readFileSync((await resume()).specPath, 'utf8')), deps)
+  if (process.getuid?.() !== 0) { // root lists any directory
+    // A directory that turns unreadable after the return compared the checkout stops the resumed run, by name.
+    const launched = await resume(), secret = join(cwd, 'secret')
+    mkdirSync(secret); chmodSync(secret, 0o000)
+    try { assert.equal((await runLoop(JSON.parse(readFileSync(launched.specPath, 'utf8')), deps)).reason, 'paused') } finally { rmdirSync(secret) }
+    assert.match(readFileSync(journal, 'utf8').trim().split('\n').map(JSON.parse).findLast((row) => row.reason === 'paused').observation.unreadable.join(), /secret/)
+  }
+  assert.equal((await rerun()).status, 'done')
   assert.deepEqual(published, ['builder bytes\n'])
   assert.deepEqual(seats.requests.map((request) => request.role), ['planner', 'builder', 'reviewer'])
 })

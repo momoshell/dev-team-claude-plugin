@@ -1673,12 +1673,18 @@ test('a paused return reads and launches its own repository, whatever Git settin
   git(cwd, 'switch', '-qc', 'lane9\u00a0') // trim() would read it as the branch it left
   assert.equal(checkoutDrift(cwd, checkout)?.head, true)
   git(cwd, 'switch', '-q', 'lane9')
+  Object.assign(process.env, { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.filemode', GIT_CONFIG_VALUE_0: 'false' })
+  chmodSync(join(cwd, 'dep'), 0o755)
+  assert.deepEqual(checkoutDrift(cwd, checkout)?.paths, ['dep'])
+  chmodSync(join(cwd, 'dep'), 0o644)
 
   const file = join(f.base, 'guidance'), elsewhere = join(f.base, 'elsewhere')
   writeFileSync(file, '')
   Object.assign(process.env, { GIT_DIR: elsewhere, GIT_WORK_TREE: elsewhere, GIT_INDEX_FILE: elsewhere,
-    GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'safe.directory', GIT_CONFIG_VALUE_0: '*' })
+    GIT_GLOB_PATHSPECS: '1', GIT_ICASE_PATHSPECS: '1' })
   let env
   await decideFinish({ lane: 'lane9', root: f.root, choice: 'return', file, deps: { platform: 'linux', log: () => {}, spawnDetached: (_file, _args, options) => { env = options.env; return 4242 } } })
-  assert.deepEqual(['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_CONFIG_COUNT'].map((key) => env[key]), [undefined, undefined, undefined, '1'])
+  assert.deepEqual(['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_CONFIG_COUNT'].map((key) => env[key]), [undefined, undefined, undefined, undefined])
+  const added = spawnSync('git', ['--literal-pathspecs', 'add', '--', 'dep'], { cwd, env, encoding: 'utf8' })
+  assert.equal(added.status, 0, added.stderr)
 })

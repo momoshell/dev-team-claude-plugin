@@ -1846,7 +1846,7 @@ export async function runLoop(spec, deps = {}) {
   const result = await (async () => {
   try {
     // Before any live work: a checkout that changed since `crew finish` compared it keeps its edits, and the lane stays paused.
-    if (drift) return await stop('paused', { lastStage: record.lastStage, nextStage: record.pausedStage, continuation: basename(spec.resume.continuation), changed: drift.paths.slice(0, DIRTY_PATHS_MAX), ...(drift.unreadable?.length ? { unreadable: drift.unreadable.slice(0, DIRTY_PATHS_MAX) } : {}) }, record.lastStage)
+    if (drift) return await stop('paused', { lastStage: record.lastStage, nextStage: record.pausedStage, continuation: basename(spec.resume.continuation), changed: drift.paths.slice(0, DIRTY_PATHS_MAX), ...(drift.unreadable ? { unreadable: drift.unreadable.slice(0, DIRTY_PATHS_MAX) } : {}) }, record.lastStage)
     try { await d.mkdir(spec.taskDir, { recursive: true }) } catch (error) { return await stop('runner-threw', { mkdir: describe(error) }) }
     // The lane's own start, written once: the arms of every seat (and every retry) date the planner's return against it.
     // A finish entry appends none: the original row stays the anchor the arms date the accepted plan against.

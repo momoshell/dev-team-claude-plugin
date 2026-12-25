@@ -399,6 +399,7 @@ function buildSpec({ lane, worktree, taskDir, tier, fields, run, base, project, 
     project, projectDir, onboarded: project.onboarded.hash,
     suite: suiteSpec(project.suite, suiteTimeoutMs, projectDir), ...settings, suiteGate, suiteLock,
     ...(fields.generated === undefined ? {} : { generated: { paths: fields.generated, ...suiteSpec(fields.regenerate) } }),
+    ...(fields.wave === undefined ? {} : { wave: fields.wave }),
     roster,
   }
 }

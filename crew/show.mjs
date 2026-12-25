@@ -243,6 +243,8 @@ export function showLane({ lane, role, json = false, deps = {} }) {
       heading += '\n'
     }
     if (rows.some(fastCheckTimedOut)) heading += `Warning: ${FAST_CHECK_TIMEOUT_WARNING}\n\n`
+    const unlabeled = rows.findLast((row) => row.event === 'wave-label-failed')
+    if (unlabeled) heading += `Warning: PR ${unlabeled.pr} label ${unlabeled.label} failed at ${unlabeled.operation}: ${unlabeled.reason}\n\n`
     const hasSha = (row) => typeof row.checkpoint === 'string' && HEX_OID.test(row.checkpoint)
     const captures = rows.filter((row) => (row.event === 'verdict' && row.status === 'stopped' && Object.hasOwn(row, 'checkpoint'))
       || (row.event === 'closeout-checkpoint' && hasSha(row)))

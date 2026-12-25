@@ -183,7 +183,7 @@ before Git collects it.
 ## The model
 
 **Agents do the work; code keeps it correct.** A lane starts from one P1 brief
-(`source`, `closes`, `shape`, optional `out_of_scope`, `mechanical`, `generated` and `regenerate`; absent `out_of_scope` means none. The
+(`source`, `closes`, `shape`, optional `out_of_scope`, `mechanical`, `generated`, `regenerate` and `wave`; absent `out_of_scope` means none. The
 body has the quoted operator ask and bare Context pointers, or bare Context pointers alone for an issue; `crew start` quotes the issue body as the ask). `crew/loop.mjs` runs it. Default (`suiteGate: lane`) paths:
 
 ```
@@ -191,6 +191,14 @@ build:      plan -> rebase -> build -> refresh base -> [fast checks] -> per-test
 judge:      plan -> rebase -> build -> refresh base -> [fast checks] -> per-test proof -> project suite -> (review || second review) -> outward review -> outward check -> PR
 mechanical: rebase -> build -> refresh base -> [fast checks] -> per-test proof -> project suite -> PR
 ```
+
+A brief may name a sweep with `wave: <name>`: 1 to 40 lowercase letters,
+digits and hyphens, starting with a letter or digit. When the lane opens or
+reuses its PR, in the loop or through `crew finish --accept`, the PR gets the
+label `wave:<name>`, and the label is created if the repository lacks it.
+Labeling is best-effort: a failure changes no result, the journal records it
+and `crew show <lane>` reports it. Without `wave` no label command runs. List a
+sweep with `gh pr list --state all --label wave:<name>`.
 
 Authors write bare `issue N` pointers in `## Context`, not a `## Referenced issues` section. For both issue and operator-request briefs, `crew start` fetches each distinct Context issue other than the source and puts its title and whole quoted body in that section immediately after Context. Planner, reviewer and tech-lead prompts include the section, as do mechanical builder prompts. Lead and non-mechanical builder prompts omit it. A Pi builder's compaction reminder can point to the started brief, which keeps the section. Referenced issues are context, not asks; only `closes` binds an issue. An unreadable reference refuses start before worktree creation and names the issue. An empty or whitespace-only body appears as `empty body` with its title. `PR N` pointers are not fetched. Finish passes use the same enriched run brief.
 

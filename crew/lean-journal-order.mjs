@@ -31,6 +31,7 @@ export const JOURNAL_EVENTS = Object.freeze({
   'start-locator': false,
   'tier-raised': true,
   verdict: true,
+  'wave-label-failed': false, // A PR label diagnostic; it changes no result.
   'worktree-setup': true,
 })
 

@@ -49,6 +49,8 @@ Read first, decide second, remove last.
   and each seat with its recorded sessions. For an escalation it prints the seat,
   decision, summary and full question. For other stops it shows recorded facts
   such as dirty paths, rebase conflicts and their target, or timed-out tests.
+  It warns when a lane's `wave:<name>` label could not be created or added to the
+  PR. Crew does not retry the label, so add `wave:<name>` to the PR by hand.
   If it cannot display facts from an observation, it points to the line in the
   journal. Like `crew lanes`, it shows `run-died` for a live lane whose run is
   proven dead, even without a stopped verdict. `crew show <lane> <role>` prints

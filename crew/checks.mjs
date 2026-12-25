@@ -7,7 +7,7 @@ import { join, resolve } from 'node:path'
 import { GIT_STATUS_ARGS, HEX_OID, describeError, githubRepo, parseStatus, validOid, worktreeRegistered } from './lane-core.mjs'
 import { sampledBudget } from './host-sleep.mjs'
 import { acquireSuiteLock } from './suite-lock.mjs'
-import { literalRelative } from './protocols.mjs'
+import { WAVE_NAME, literalRelative } from './protocols.mjs'
 
 export const FINISH_REVIEW_ROUNDS = 3
 export const DIRTY_PATHS_MAX = 40
@@ -867,6 +867,36 @@ const readJson = (result) => {
   if (result.status === 'green') try { return JSON.parse(result.stdout) } catch {}
   return null
 }
+
+// Puts `wave:<name>` on a confirmed PR. Best effort and never throws: null on success or without a wave, else what failed.
+export async function applyWaveLabel({ cwd, pr, wave, timeoutMs = DEFAULT_TIMEOUT_MS } = {}, deps = {}) {
+  if (wave === undefined) return null
+  const label = `wave:${wave}`
+  const failure = (operation, result, detail = result.stderr.trim() || result.error?.message) => ({
+    label, operation,
+    reason: stripVTControlCharacters([result.reason, detail].filter(Boolean).join(': ')).replace(/[\s\x00-\x1f\x7f-\x9f]+/g, ' ').slice(0, 300),
+  })
+  const repo = ciRepo(pr)?.join('/')
+  if (!repo || typeof wave !== 'string' || !WAVE_NAME.test(wave)) return failure('validate', unmeasured('invalid-input'))
+  const api = (path, ...args) => runCommand({ cwd, command: 'gh', args: ['api', '--hostname', 'github.com', `repos/${repo}/${path}`, ...args], timeoutMs }, deps)
+  const found = await api(`labels/${encodeURIComponent(label)}`)
+  let notCreated = null
+  if (found.status !== 'green') {
+    if (found.status !== 'red' || !found.stderr.includes('HTTP 404')) return failure('lookup', found)
+    // A create never overwrites: an existing label keeps its colour and description.
+    const created = await api('labels', '-f', `name=${label}`, '-f', 'color=ededed')
+    if (created.status !== 'green') notCreated = failure('create', created)
+  }
+  // POST adds to the PR's labels; it replaces none. A confirmed add also settles a lost create race.
+  const added = await api(`issues/${pr.number}/labels`, '-f', `labels[]=${label}`)
+  const labels = readJson(added)
+  // GitHub label names ignore case and the response carries the stored spelling; `label` is lowercase.
+  if (Array.isArray(labels) && labels.some((entry) => String(entry?.name).toLowerCase() === label)) return null
+  const unconfirmed = failure('add', added, added.status === 'green' ? 'the response does not confirm the label' : undefined)
+  // A create that lost the race may not be why the PR is unlabeled, so both reasons are kept.
+  return notCreated ? { ...notCreated, reason: `${notCreated.reason}; add: ${unconfirmed.reason}` } : unconfirmed
+}
+
 export const failedAction = (conclusion) => ['failure', 'action_required', 'startup_failure', 'timed_out'].includes(conclusion)
 
 // Use the required contexts gh pr checks uses, but read their commit OID in the same query.

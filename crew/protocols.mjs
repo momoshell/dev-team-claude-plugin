@@ -5,7 +5,9 @@
 // path never loads the old one.
 
 export const ISSUE_SOURCE = /^issue ([1-9]\d*)$/
-export const BRIEF_FIELDS = Object.freeze(['source', 'closes', 'mechanical', 'shape', 'out_of_scope', 'generated', 'regenerate'])
+export const BRIEF_FIELDS = Object.freeze(['source', 'closes', 'mechanical', 'shape', 'out_of_scope', 'generated', 'regenerate', 'wave'])
+// A sweep's name: the brief field and the PR label `wave:<name>`.
+export const WAVE_NAME = /^[a-z0-9][a-z0-9-]{0,39}$/
 export const TIERS = Object.freeze(['mechanical', 'build', 'judge'])
 
 // Shared by lane readers; keep this module import-free at the visualizer boundary.
@@ -107,9 +109,11 @@ function briefFrontmatter(lines) {
     if (pair[1] === 'tier') { defects.push('tier is not a brief field: use mechanical: true for a mechanical lane (ADR-055 §1)'); continue }
     if (pair[1] === 'suite') { defects.push('suite is not a brief field: the suite lives in the external project record; run crew onboard (ADR-057)'); continue }
     if (!BRIEF_FIELDS.includes(pair[1])) { defects.push(`unknown field ${pair[1]}; the fields are ${BRIEF_FIELDS.join(', ')}`); continue }
-    fields[pair[1]] = value(pair[2])
+    // A wave is its exact text: `0042` and `null` are names, not a number or nothing.
+    fields[pair[1]] = pair[1] === 'wave' ? pair[2].trim() : value(pair[2])
+    if (pair[1] === 'wave' && !WAVE_NAME.test(fields.wave)) defects.push('wave is 1 to 40 lowercase letters, digits and hyphens, starting with a letter or digit')
   }
-  for (const key of BRIEF_FIELDS) if (!['out_of_scope', 'mechanical', 'generated', 'regenerate'].includes(key) && !Object.hasOwn(fields, key)) defects.push(`missing field ${key}`)
+  for (const key of BRIEF_FIELDS) if (!['out_of_scope', 'mechanical', 'generated', 'regenerate', 'wave'].includes(key) && !Object.hasOwn(fields, key)) defects.push(`missing field ${key}`)
   if (typeof fields.source !== 'string' || !fields.source) defects.push('source names the issue or operator command the lane starts from')
   if (fields.closes !== null && !(Number.isSafeInteger(fields.closes) && fields.closes > 0)) defects.push('closes is null or one issue number')
   if (Object.hasOwn(fields, 'mechanical')) {

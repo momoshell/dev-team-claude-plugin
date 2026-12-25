@@ -5011,12 +5011,18 @@ test("pause and return preserve the builder's uncommitted changes", async () => 
   assert.deepEqual(written(), before)
   writeFileSync(join(cwd, 'lib.mjs'), 'builder bytes\n')
   const rerun = async () => runLoop(JSON.parse(readFileSync((await resume()).specPath, 'utf8')), deps)
+  const lastPause = () => readFileSync(journal, 'utf8').trim().split('\n').map(JSON.parse).findLast((row) => row.reason === 'paused').observation
+  // A checkout that cannot be read at all after the return compared it says so.
+  const unread = await resume()
+  renameSync(join(cwd, '.git'), join(root, 'git-away'))
+  try { assert.equal((await runLoop(JSON.parse(readFileSync(unread.specPath, 'utf8')), deps)).reason, 'paused') } finally { renameSync(join(root, 'git-away'), join(cwd, '.git')) }
+  assert.deepEqual(lastPause().unreadable, [])
   if (process.getuid?.() !== 0) { // root lists any directory
     // A directory that turns unreadable after the return compared the checkout stops the resumed run, by name.
     const launched = await resume(), secret = join(cwd, 'secret')
     mkdirSync(secret); chmodSync(secret, 0o000)
     try { assert.equal((await runLoop(JSON.parse(readFileSync(launched.specPath, 'utf8')), deps)).reason, 'paused') } finally { rmdirSync(secret) }
-    assert.match(readFileSync(journal, 'utf8').trim().split('\n').map(JSON.parse).findLast((row) => row.reason === 'paused').observation.unreadable.join(), /secret/)
+    assert.match(lastPause().unreadable.join(), /secret/)
   }
   assert.equal((await rerun()).status, 'done')
   assert.deepEqual(published, ['builder bytes\n'])

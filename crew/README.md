@@ -543,8 +543,9 @@ up to 40 unreadable and 40 changed paths. Restore them and return again; the lan
 stays paused. The resumed run compares once more before it does live
 work. If the checkout changed in between, it stops `paused` again without a reset,
 clean, uncommit or seat turn, so the edits are kept. The resumed run ignores
-inherited Git repository, index and `GIT_CONFIG_COUNT` settings, as the comparison
-does, and turns off `GIT_GLOB_PATHSPECS` and `GIT_ICASE_PATHSPECS`. A base that moved during the
+inherited Git repository and index settings, `GIT_CONFIG_COUNT` and
+`GIT_CONFIG_PARAMETERS`, as the comparison does, and turns off
+`GIT_GLOB_PATHSPECS` and `GIT_ICASE_PATHSPECS`. A base that moved during the
 pause is not a checkout change: the lane fetches it and rebases before it
 publishes. `--abandon` and `crew closeout <lane> --discard` work as for other
 stops.

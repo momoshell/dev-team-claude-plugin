@@ -1673,9 +1673,12 @@ test('a paused return reads and launches its own repository, whatever Git settin
   git(cwd, 'switch', '-qc', 'lane9\u00a0') // trim() would read it as the branch it left
   assert.equal(checkoutDrift(cwd, checkout)?.head, true)
   git(cwd, 'switch', '-q', 'lane9')
-  Object.assign(process.env, { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.filemode', GIT_CONFIG_VALUE_0: 'false' })
   chmodSync(join(cwd, 'dep'), 0o755)
-  assert.deepEqual(checkoutDrift(cwd, checkout)?.paths, ['dep'])
+  for (const config of [{ GIT_CONFIG_PARAMETERS: "'core.filemode'='false'" }, { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.filemode', GIT_CONFIG_VALUE_0: 'false' }]) {
+    delete process.env.GIT_CONFIG_PARAMETERS
+    Object.assign(process.env, config)
+    assert.deepEqual(checkoutDrift(cwd, checkout)?.paths, ['dep'], Object.keys(config)[0])
+  }
   chmodSync(join(cwd, 'dep'), 0o644)
 
   const file = join(f.base, 'guidance'), elsewhere = join(f.base, 'elsewhere')

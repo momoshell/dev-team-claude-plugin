@@ -62,4 +62,5 @@ description: >-
 - `crew update [--force]` fast-forwards the crew home to `origin/main` and
   rebuilds what changed (`bin/crew.mjs`). It refuses unless the home is on
   `stable` with no local changes, and refuses while processes run from the home
-  unless `--force`; with `--force`, restart those processes afterwards.
+  unless `--force`; with `--force`, restart those processes afterwards. A
+  `crew wait` or `crew inbox` only reads and does not count.

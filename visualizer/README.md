@@ -77,6 +77,13 @@ does not follow a remote's own remotes. Writes and the agent and skill pages
 stay local. Read routes have no authentication, so anyone who can reach a
 forwarded port can read that machine's lanes.
 
+`crew inbox` on another machine also sends a GET to `/api/inbox` here. It
+returns this machine's lane names, states, stop questions and summaries and PR
+links, and its Claude Code session names, directory names, states and
+`waitingFor` text. The route answers only a request with the federation header,
+a loopback peer and a loopback `Host`, so a forwarded port exposes it and a
+non-loopback bind does not.
+
 A remote that refuses, does not answer in full within 10 seconds, returns
 something unreadable or reports another API `schema` shows as unavailable with
 the reason and no lane count. The board lists local lanes first and adds each
@@ -88,7 +95,7 @@ Registered routes: `/api/sessions`, `/api/journal`,
 `/api/seat-sessions`, `/api/plugin-write-mode`, `/api/agent-library`,
 `/api/agent-library/save`, `/api/skill-library`,
 `/api/skill-library/save`, `/api/skill-rules`,
-`/api/agents/propose`, `/api/health` and `/api/stream`.
+`/api/agents/propose`, `/api/health`, `/api/stream` and `/api/inbox`.
 
 The board shows required CI checks from the lane journal, not from GitHub.
 `/api/stream` watches live and archived lane journals. If a root watch cannot

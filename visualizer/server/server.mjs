@@ -15,6 +15,7 @@ import { HEX_OID, LANE } from '../../crew/lane-core.mjs'
 import { createAgentLibrary } from './agent-library.mjs'
 import { createSkillLibrary } from './skill-library.mjs'
 import { LOCAL_ONLY_HEADER, parseRemotes, relayJournals, remoteDetail, remoteSessions } from './remotes.mjs'
+import { collectLocal, createClaudeReader, INBOX_VERSION } from '../../crew/inbox.mjs'
 
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -76,6 +77,7 @@ export const ROUTE_PARAMS = Object.freeze({
   '/api/agents/propose': [],
   '/api/health': [],
   '/api/stream': [],
+  '/api/inbox': [],
 })
 
 function refuseUnknownParams(url) {
@@ -184,15 +186,19 @@ export function hostGuard(req, label, addressSource = networkInterfaces) {
   return null
 }
 function isLoopbackPeer(remoteAddress) { if (typeof remoteAddress !== 'string' || !remoteAddress) return false; let address = remoteAddress.toLowerCase(); if (address === '::1') return true; if (address.startsWith('::ffff:')) address = address.slice('::ffff:'.length); const parts = address.split('.'); return parts.length === 4 && parts.every((p) => /^\d{1,3}$/.test(p) && Number(p) <= 255) && Number(parts[0]) === 127 }
-export function writeGuard(req) {
-  const type = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase()
-  if (type !== WRITE_CONTENT_TYPE) return { status: 415, error: 'state-writing requests require content-type: application/json' }
-  const refusal = hostGuard(req, 'write')
+// Loopback host name, loopback peer address and, when sent, a matching Origin.
+function loopbackGuard(req, label) {
+  const refusal = hostGuard(req, label)
   if (refusal) return refusal
-  if (!isLoopbackPeer(req.socket?.remoteAddress)) return { status: 403, error: `write peer refused: ${typeof req.socket?.remoteAddress === 'string' && req.socket.remoteAddress ? req.socket.remoteAddress : 'missing remote address'}` }
+  if (!isLoopbackPeer(req.socket?.remoteAddress)) return { status: 403, error: `${label} peer refused: ${typeof req.socket?.remoteAddress === 'string' && req.socket.remoteAddress ? req.socket.remoteAddress : 'missing remote address'}` }
   const origin = req.headers.origin
   if (origin != null && origin !== '' && !sameOrigin(origin, req.headers.host)) return { status: 403, error: 'cross-origin request refused' }
   return null
+}
+export function writeGuard(req) {
+  const type = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase()
+  if (type !== WRITE_CONTENT_TYPE) return { status: 415, error: 'state-writing requests require content-type: application/json' }
+  return loopbackGuard(req, 'write')
 }
 
 // The 400 has always said ISO-8601 is the contract; Date.parse never enforced
@@ -539,7 +545,7 @@ function sessionsResponse(lean, filters) {
   return { schema, runs, sources, degraded: !leanSource.readable }
 }
 
-function requestHandler(config, { lean, journal, stream, writeMode, loaded_commit, agentTarget, agentLibrary, skillTarget, skillLibrary, remotes, remoteRead, projects }) {
+function requestHandler(config, { lean, journal, stream, writeMode, loaded_commit, agentTarget, agentLibrary, skillTarget, skillLibrary, remotes, remoteRead, projects, readSessions }) {
   const decorate = (runs) => runs.map((run) => withProject(projects, run))
   const remoteByName = new Map(remotes.map((remote) => [remote.name, remote]))
   // A peer's own reads carry this header: it gets local lanes only, so remotes are never followed.
@@ -628,6 +634,13 @@ function requestHandler(config, { lean, journal, stream, writeMode, loaded_commi
       const { status, ...body } = lean.readSeatSessions(identity.lane, params.get('role'))
       return json(res, status, { schema, ...body, ...(status === 200 ? {} : { sessions: [] }) })
     },
+    // This machine's `crew inbox` rows, for a peer's `crew inbox`. It reads no peer and no snooze.
+    async '/api/inbox'(req, res) {
+      if (!localOnly(req)) return json(res, 403, { schema, error: `inbox requires the ${LOCAL_ONLY_HEADER} header` })
+      const refusal = loopbackGuard(req, 'inbox')
+      if (refusal) return json(res, refusal.status, { schema, error: refusal.error })
+      return json(res, 200, { schema, inbox: INBOX_VERSION, ...await collectLocal({ root: config.crewRoot, readSessions }) })
+    },
     '/api/plugin-write-mode': (_req, res) => json(res, 200, { schema, ...writeMode, notice: writeMode.writable ? null : PLUGIN_WRITE_NOTICE }),
     '/api/skill-library': (_req, res) => json(res, 200, { schema, ...skillLibrary.read() }),
     '/api/agent-library': (_req, res) => json(res, 200, { schema, ...agentLibrary.read() }),
@@ -697,7 +710,8 @@ export function startServer(options = {}) {
   const skillRoot = config.skillRoot ?? config.pluginRoot ?? PROJECT_ROOT
   const skillTarget = join(skillRoot, 'skills')
   const skillLibrary = createSkillLibrary({root:skillRoot,writable:writeMode.writable && pluginWriteTargetMode({target:skillTarget,home:config.home ?? homedir()}).writable})
-  const server = createServer(requestHandler(config, { lean, journal, stream, writeMode, loaded_commit, agentTarget, agentLibrary, skillTarget, skillLibrary, remotes, remoteRead, projects }))
+  const readSessions = createClaudeReader({ env })
+  const server = createServer(requestHandler(config, { lean, journal, stream, writeMode, loaded_commit, agentTarget, agentLibrary, skillTarget, skillLibrary, remotes, remoteRead, projects, readSessions }))
   // server.close() alone lets one in-flight request hold the process open with no
   // timeout (h5 F11). This closes THIS server's own sockets and signals no other process.
   const close = () => { stream.close(); server.close(); server.closeIdleConnections(); server.closeAllConnections() }

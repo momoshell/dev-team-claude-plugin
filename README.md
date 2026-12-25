@@ -30,6 +30,9 @@ and where each piece lives.
 crew onboard [--check <draft.json> | --seats] [--checkout <dir>] # migrate, calibrate or probe seats
 crew start /abs/path/brief.md          # worktree + journal + a detached lane
 crew lanes                              # list lanes from their journals
+crew inbox [--all] [--json]             # what needs you: stopped or finished lanes, waiting Claude sessions
+crew inbox snooze <id> <duration> | unsnooze <id> # hide an item here (30m, 2h, 1d) until it changes
+crew wait <lane> [<lane>…]              # block until one of the lanes is no longer running
 crew leftovers [--since YYYY-MM-DD]      # list open points from merged lanes in this checkout's repository
 crew steps                              # count lane steps and repeat builder triggers
 crew show <lane> [<role>]               # read a seat's recorded session
@@ -94,7 +97,8 @@ before its first lane.
   `loop.mjs` (the loop), `proof.mjs` (per-test proof), `checks.mjs` (suite, commit, rebase,
   PR), `agents.mjs` and `protocols.mjs` (seat definitions and the closed
   protocols), `acp/` and `acp-client.mjs` (the ACP seat transport), and the
-  verbs `show`, `pause`, `finish`, `record-pr`, `closeout`, `lanes`, `leftovers` and `steps`. Seat definitions
+  verbs `show`, `pause`, `finish`, `record-pr`, `closeout`, `lanes`, `inbox`, `wait`,
+  `leftovers` and `steps`. Seat definitions
   live in `crew/agents/*.md`. Outward review uses the reviewer seat with its own
   [charter](crew/agents/charters/outward.md). Fresh sessions check up to five
   non-doc items in a disposable checkout. Alongside open should-fixes and docs,
@@ -114,7 +118,7 @@ before its first lane.
   procedure. Commands are thin entry points that name the skill owning each
   procedure: `/dispatch`, `/close-out`, `/status`, `/onboard`, `/review`.
 - **`bin/crew.mjs`** — the crew launcher: start, show, record-pr, finish,
-  closeout, lanes, leftovers, steps, viz, where, update, onboard.
+  closeout, lanes, inbox, wait, leftovers, steps, viz, where, update, onboard.
 - **`hooks/`** — the skill-map selector (`hooks/skill-gate.mjs`) and the
   crew gate hooks (`hooks/crew-gates.mjs`, ADR-059).
 - **`visualizer/`** — the local visualizer over lane journals (see Visualizer

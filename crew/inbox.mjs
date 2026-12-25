@@ -7,9 +7,9 @@ import { spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, isAbsolute, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { isObject, sleepSync } from './lane-core.mjs'
+import { PROOF_SCRATCH, isObject, sleepSync } from './lane-core.mjs'
 import { inboxReader, printable } from './lanes.mjs'
 import { parseRemotes, remoteInbox } from './peer-read.mjs'
 import { claimPidFile } from './run-died.mjs'
@@ -31,6 +31,8 @@ const COUNTS = Object.freeze({
   lanes: Object.freeze(['needs_you', 'running_lanes', 'other_lanes']),
   claude: Object.freeze(['needs_you', 'busy_sessions', 'idle_sessions', 'lane_seats']),
 })
+// The text listing cuts a longer need: a stop question can run to pages. `--json` has all of it.
+const MAX_NEED = 240
 const LABELS = Object.freeze({ needs_you: 'Needs you', running_lanes: 'Running lanes', other_lanes: 'Returned or abandoned lanes', busy_sessions: 'Busy sessions', idle_sessions: 'Idle sessions', lane_seats: 'Lane seats', snoozed: 'Snoozed' })
 const GROUPS = Object.freeze(['needs_you', 'running_lanes', 'other_lanes', 'busy_sessions', 'idle_sessions'])
 const TEXT_FIELDS = Object.freeze(['name', 'state', 'need', 'reason', 'question', 'summary', 'pr', 'waiting_for', 'raw_state', 'directory'])
@@ -112,7 +114,11 @@ function sessionEntry(session) {
   }
 }
 
-// A session in a live lane's worktree is that lane's seat, never the operator's session.
+// Crew's own checkout, which no lane record names: `mkdtemp` adds six characters to the prefix.
+const inScratch = (cwd) => basename(cwd) === PROOF_SCRATCH.leaf
+  && basename(dirname(cwd)).startsWith(PROOF_SCRATCH.prefix) && basename(dirname(cwd)).length === PROOF_SCRATCH.prefix.length + 6
+
+// A session in a live lane's worktree or a crew scratch checkout is a lane's seat, never the operator's session.
 function sessionEntries({ sessions, error }, runs) {
   const source = (reason, laneSeats = null) => ({ source: 'claude', readable: reason === null, reason, lane_seats: laneSeats })
   if (error) return { source: source(error), rows: [] }
@@ -126,7 +132,7 @@ function sessionEntries({ sessions, error }, runs) {
   const rows = []
   for (const session of sessions) {
     const cwd = typeof session.cwd === 'string' && isAbsolute(session.cwd) ? resolve(session.cwd) : null
-    if (cwd && worktrees.has(cwd)) seats++
+    if (cwd && (worktrees.has(cwd) || inScratch(cwd))) seats++
     // `crew start` names a worktree dt-<lane>: with the lane's own record unread this cannot be settled.
     else if (cwd && unplaced.has(basename(cwd))) doubtful++
     else rows.push(sessionEntry(session))
@@ -317,9 +323,14 @@ function snapshot(machines, d, { all, configError, before }) {
   }
 }
 
+function shortNeed(need) {
+  const chars = [...need ?? '']
+  return chars.length > MAX_NEED ? `${chars.slice(0, MAX_NEED).join('').trimEnd()}… (cut; --json has all of it)` : need
+}
+
 function itemLine(item) {
   const state = `${item.state}${item.reason && item.state !== 'running' ? ` (${item.reason})` : ''}${item.pause_requested ? ' (pause requested)' : ''}`
-  return [item.machine, `${item.kind} ${item.name}${item.directory ? ` in ${item.directory}` : ''}`, state, item.need, item.pr,
+  return [item.machine, `${item.kind} ${item.name}${item.directory ? ` in ${item.directory}` : ''}`, state, shortNeed(item.need), item.pr,
     item.unreadable_rows > 0 ? `journal has ${item.unreadable_rows} unreadable rows` : null,
     item.snoozed_until ? `snoozed until ${item.snoozed_until}` : null, `id ${item.id}`].filter(Boolean).join(' | ')
 }

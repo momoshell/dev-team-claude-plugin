@@ -10,6 +10,8 @@ export function sleepSync(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
 }
 
+// Proof and outward checks run seats in a detached checkout, `<tmp>/<prefix>XXXXXX/<leaf>`.
+export const PROOF_SCRATCH = Object.freeze({ prefix: 'crew-proof-', leaf: 'base' })
 export const LANE = /^[a-z0-9][a-z0-9-]{0,62}$/
 export const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
 export const oneLine = (value) => String(value ?? '').replace(/\s*[\r\n]+\s*/g, ' ').trim()

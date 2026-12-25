@@ -15,13 +15,32 @@ import { probeAlive } from './run-pid.mjs'
 
 const shown = (value) => (typeof value === 'string' && value !== '' ? value : 'not recorded')
 
+// Lane, peer and session text is printed to a terminal: blank control and format characters.
+export const printable = (value) => value.replace(/[\p{Cc}\p{Cf}\u2028\u2029]+/gu, ' ')
+
+function withPause(source, run, alive) {
+  // Not only running lanes: a resumed run is live before it journals its first stage.
+  const found = run.archived ? null : source.resolveLane(run.task_slug)
+  // A live row whose copy just left is not answered from the archive.
+  return found && !found.archived && liveInvocation(join(found.dir, 'task'), alive)?.requested ? { ...run, pause_requested: true } : run
+}
+
 function listedRuns({ root, archiveRoot, all, alive = probeAlive }) {
   const source = createLeanSource({ crewRoot: root, archiveRoot, alive, includeStopText: true })
-  return source.listRuns({ liveOnly: !all }).map((run) => {
-    // Not only running lanes: a resumed run is live before it journals its first stage.
-    const found = run.archived ? null : source.resolveLane(run.task_slug)
-    return found && liveInvocation(join(found.dir, 'task'), alive)?.requested ? { ...run, pause_requested: true } : run
-  })
+  return source.listRuns({ liveOnly: !all }).map((run) => withPause(source, run, alive))
+}
+
+// The rows `crew inbox` and `crew wait` read: `run.inbox` carries what their decisions need. Each
+// reader probes PIDs afresh, so a long-running caller makes a new one for every sample.
+export function inboxReader({ root, archiveRoot, alive = probeAlive }) {
+  const source = createLeanSource({ crewRoot: root, archiveRoot, alive, includeStopText: true, includeInbox: true })
+  return {
+    live: () => source.liveRuns().map((run) => withPause(source, run, alive)),
+    named: (lane) => {
+      const run = source.readRun(lane)
+      return run && withPause(source, run, alive)
+    },
+  }
 }
 
 const laneRow = (run) => ({
@@ -46,6 +65,13 @@ export function laneRows(options = {}) {
   return listedRuns(options).map(laneRow)
 }
 
+export function laneLine(run) {
+  const row = laneRow(run)
+  const orders = row.merge_orders?.map((order) => ` | merge order: ${order.join(' -> ')}`).join('') ?? ''
+  const status = row.pause_requested ? `${shown(row.status)} (pause requested)` : shown(row.status)
+  return `${[row.lane, row.unreadable_rows > 0 ? `${status} (journal has ${row.unreadable_rows} unreadable rows)` : status, shown(row.latest_stage), shown(row.reason), shown(row.pr), row.archived ? 'archived' : 'not archived'].join(' | ')}${row.warning ? ` | Warning: ${row.warning}` : ''}${orders}${run.overlap_chained ? ` | ${row.stop_summary}` : ''}`
+}
+
 export function main(argv = process.argv.slice(2), deps = {}) {
   const d = { root: join(homedir(), '.crew'), stdout: (text) => process.stdout.write(text), stderr: (text) => process.stderr.write(text), ...deps }
   const flags = new Set(['--all', '--json'])
@@ -61,12 +87,7 @@ export function main(argv = process.argv.slice(2), deps = {}) {
       d.stdout(`Base CI ${shown(repository)} ${shown(branch)}: ${shown(state)}${reason ? ` (${reason})` : ''} ${shown(sha?.slice(0, 8))} (recorded by ${lane} at ${shown(recorded_at)})\n`)
     }
     for (const { link, count } of stops) d.stdout(`ci-base-red: ${count} lane${count === 1 ? '' : 's'} stopped | ${link}\n`)
-    for (const run of runs) {
-      const row = laneRow(run)
-      const orders = row.merge_orders?.map((order) => ` | merge order: ${order.join(' -> ')}`).join('') ?? ''
-      const status = row.pause_requested ? `${shown(row.status)} (pause requested)` : shown(row.status)
-      d.stdout(`${[row.lane, row.unreadable_rows > 0 ? `${status} (journal has ${row.unreadable_rows} unreadable rows)` : status, shown(row.latest_stage), shown(row.reason), shown(row.pr), row.archived ? 'archived' : 'not archived'].join(' | ')}${row.warning ? ` | Warning: ${row.warning}` : ''}${orders}${run.overlap_chained ? ` | ${row.stop_summary}` : ''}\n`)
-    }
+    for (const run of runs) d.stdout(`${laneLine(run)}\n`)
   }
   return 0
 }

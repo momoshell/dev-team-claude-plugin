@@ -19,6 +19,10 @@
 //                                a quiet lane without a journal can be discarded; unpushed tips are refused
 //                                an absent worktree is skipped on retry; use crew finish for other finish records
 //   crew lanes [--all] [--json]  list lean lanes from their journals (crew/lanes.mjs)
+//   crew inbox [--all] [--json]  list only what needs the operator, on this machine and its peers (crew/inbox.mjs)
+//   crew inbox snooze <id> <duration>  hide an item on this machine for 30m, 2h or 1d, or until it changes
+//   crew inbox unsnooze <id>     show a snoozed item again
+//   crew wait <lane> [<lane>…]   block until the first named lane is no longer running (crew/wait.mjs)
 //   crew leftovers [--since YYYY-MM-DD]  list open points from archived merged lanes (crew/leftovers.mjs)
 //   crew steps [--since <ISO date>] [--json]  count lane steps and repeat builder triggers (crew/steps.mjs)
 //   crew viz                     serve the visualizer from the crew home
@@ -36,7 +40,7 @@ export function crewHome(env = process.env, self = fileURLToPath(import.meta.url
   return env.CREW_HOME ? resolve(env.CREW_HOME) : dirname(dirname(realpathSync(self)))
 }
 
-const ENTRY = { onboard: 'crew/onboard.mjs', start: 'crew/start.mjs', show: 'crew/show.mjs', 'record-pr': 'crew/record-pr.mjs', closeout: 'crew/closeout.mjs', finish: 'crew/finish.mjs', pause: 'crew/pause.mjs', lanes: 'crew/lanes.mjs', leftovers: 'crew/leftovers.mjs', steps: 'crew/steps.mjs' }
+const ENTRY = { onboard: 'crew/onboard.mjs', start: 'crew/start.mjs', show: 'crew/show.mjs', 'record-pr': 'crew/record-pr.mjs', closeout: 'crew/closeout.mjs', finish: 'crew/finish.mjs', pause: 'crew/pause.mjs', lanes: 'crew/lanes.mjs', inbox: 'crew/inbox.mjs', wait: 'crew/wait.mjs', leftovers: 'crew/leftovers.mjs', steps: 'crew/steps.mjs' }
 const MAX_BUFFER = 16 * 1024 * 1024
 const GIT_TIMEOUT_MS = 300_000
 const PGREP_TIMEOUT_MS = 10_000
@@ -62,14 +66,18 @@ function git(home, args) {
 
 // Processes started from the home, other than this one and its parent shell:
 // lanes, drivers, the daemon and the visualizer all carry the home path in argv.
+// The launcher does not count, nor do `crew wait` and `crew inbox`: they only read, with their modules loaded.
+const UNCOUNTED = Object.freeze(['bin/crew.mjs', ENTRY.wait, ENTRY.inbox])
 function homeProcesses(home, self = [process.pid, process.ppid]) {
-  const result = spawnSync('pgrep', ['-fl', `${home}/`], { encoding: 'utf8', timeout: PGREP_TIMEOUT_MS, maxBuffer: MAX_BUFFER })
-  if (result.error) throw new Error(`pgrep -fl ${home}/: ${spawnFailure(result.error, PGREP_TIMEOUT_MS)}`)
+  // The paths below need each command line: procps prints only the name for -l, and on macOS -a means something else.
+  const flags = process.platform === 'linux' ? '-af' : '-fl'
+  const result = spawnSync('pgrep', [flags, `${home}/`], { encoding: 'utf8', timeout: PGREP_TIMEOUT_MS, maxBuffer: MAX_BUFFER })
+  if (result.error) throw new Error(`pgrep ${flags} ${home}/: ${spawnFailure(result.error, PGREP_TIMEOUT_MS)}`)
   if (result.status === 1) return []
-  if (result.status !== 0) throw new Error(`pgrep -fl ${home}/: ${(result.stderr || '').trim() || `exit status ${result.status}`}`)
+  if (result.status !== 0) throw new Error(`pgrep ${flags} ${home}/: ${(result.stderr || '').trim() || `exit status ${result.status}`}`)
   return (result.stdout || '').split('\n').filter(Boolean)
     .filter((line) => !self.includes(Number(line.split(' ')[0])))
-    .filter((line) => !line.includes(`${home}/bin/crew.mjs`))
+    .filter((line) => !UNCOUNTED.some((path) => line.includes(`${home}/${path}`)))
 }
 
 function changedPaths(home, from, to) {
@@ -134,8 +142,12 @@ async function main(argv = process.argv.slice(2), env = process.env) {
   if (verb === 'viz') { const vizEnv = env.DEVTEAM_VIZ_CHECKOUT ? env : { ...env, DEVTEAM_VIZ_CHECKOUT: process.cwd() }; return run(process.execPath, ['--env-file-if-exists=.env.local', 'visualizer/server/server.mjs', ...rest], { cwd: home, env: vizEnv }) }
   const entry = Object.hasOwn(ENTRY, verb) ? ENTRY[verb] : null
   if (verb === 'steps') return (await import(pathToFileURL(join(home, entry)).href)).main(rest)
-  if (entry) return run(process.execPath, [join(home, entry), ...rest])
-  process.stderr.write(`crew: unknown verb ${JSON.stringify(verb ?? '')}; expected onboard, start, show, record-pr, closeout, finish, pause, lanes, leftovers, steps, viz, where or update\n`)
+  // The inbox reads DEVTEAM_VIZ_REMOTES from the crew home, like viz; exported values win.
+  // Passed only when present: node reports a missing file on stderr, and the inbox may be polled.
+  const local = join(home, '.env.local')
+  const envFile = verb === 'inbox' && existsSync(local) ? [`--env-file-if-exists=${local}`] : []
+  if (entry) return run(process.execPath, [...envFile, join(home, entry), ...rest])
+  process.stderr.write(`crew: unknown verb ${JSON.stringify(verb ?? '')}; expected onboard, start, show, record-pr, closeout, finish, pause, lanes, inbox, wait, leftovers, steps, viz, where or update\n`)
   return 2
 }
 

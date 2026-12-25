@@ -14,6 +14,12 @@ Read first, decide second, remove last.
 
 ## Read a stopped lane
 
+- `crew inbox [--all] [--json]` lists what needs the operator, lanes and Claude
+  sessions, on this machine and each `DEVTEAM_VIZ_REMOTES` peer
+  (`crew/inbox.mjs`). `crew inbox snooze <id> <duration>` and `unsnooze <id>`
+  only hide or show an item on this machine. Neither resumes nor closes a lane.
+  `crew wait <lane> [<lane>…]` blocks until the first named local lane is no
+  longer running (`crew/wait.mjs`).
 - `crew lanes [--all] [--json]` lists lanes with status, latest stage, stop
   reason and PR, read from each lane journal (`crew/lanes.mjs`). `--json` also
   carries `stop_summary` and `stop_question` from the latest stop, null while the

@@ -9,6 +9,9 @@ plan, superseded by this README.
 crew onboard [--check <draft.json> | --seats] [--checkout <dir>] # migrate, calibrate or probe seats
 crew start <brief.md> [--checkout <dir>] [--allow-red-base] # worktree + journal + a detached lane
 crew lanes [--all] [--json]                          # list lanes from their journals
+crew inbox [--all] [--json]                          # what needs the operator, here and on each peer
+crew inbox snooze <id> <duration> | unsnooze <id>    # hide an item on this machine until it expires or changes
+crew wait <lane> [<lane>…]                           # block until the first named lane is no longer running
 crew leftovers [--since YYYY-MM-DD]                 # list open points from archived merged lanes
 crew steps [--since <ISO date>] [--json]             # report lane steps, stops and conflict paths
 crew show <lane> [<role>] [--json]                   # a lane's current stop, checkpoint and recorded seat sessions
@@ -22,6 +25,46 @@ crew viz                                             # serve the visualizer from
 crew where                                           # the crew home, its branch and its commit
 crew update [--force]                                # fast-forward the crew home to origin/main and rebuild what changed
 ```
+
+`crew inbox` (`crew/inbox.mjs`) lists a lane that is stopped, ready for the
+operator, done, unknown or has an unreadable journal, and a Claude session that
+is waiting or a background session that is blocked. A done lane stays listed
+until closeout, because the journal does not record a merge. Running lanes, busy
+and idle sessions and snoozed items are counts, and `--all` lists them. A session
+in a live lane's worktree is a lane's seat, as is a busy or idle one in a crew
+scratch checkout, which `--all` still lists.
+The text listing cuts a need after 240 characters. Sessions come from
+`claude agents --json`, and an unrecognised state is listed as unknown. A source
+that cannot be read is named with its reason and its counts are `null` (`unknown`
+in text). It calls no model and changes no lane. `--json` prints one object with
+`items`, `counts` and `sources`.
+
+Item ids start with the machine: `.local` for this one, else the peer's name.
+Peers are the `DEVTEAM_VIZ_REMOTES` entries, exported or in the crew home's
+`.env.local`. Each peer must run a visualizer new enough to serve
+`GET /api/inbox`, reachable over your loopback tunnel; an older one is reported
+as unread (HTTP 404). Peers are read in parallel with a 10 second deadline each,
+so a silent peer holds a listing for up to 10 seconds.
+`DEVTEAM_INBOX_REMOTE_TIMEOUT_MS` changes the deadline (1 to 60000 ms). Snoozes
+are kept in `~/.crew/inbox-snoozes.json` on this machine and never written to a
+lane or a peer. A snooze ends early when a listing sees a new stop, question,
+PR, `waitingFor` or session start time. A change that reverts between two
+listings goes unseen. A session whose id another session
+shares, or that has only a directory to tell it by, is listed and cannot be
+snoozed.
+
+`crew wait` (`crew/wait.mjs`) reads this machine's journals only. It returns at
+once for a settled lane and prints every named lane that has settled. It counts
+waiting for CI and a requested pause as running, and refuses an unknown name
+before waiting. It has no timeout; ending it has no
+effect on a lane. For a lane on another machine, run it there over SSH.
+
+Both can differ from `crew lanes`. When a later launch (such as a rebase) died
+before it recorded anything, they report `run-died` while `crew lanes` and
+`crew finish` keep the earlier result. When `crew start` could
+not launch a run, they report the lane as unknown rather than running. When a
+returned run has started a stage and its decision is not yet recorded, they
+report it as running while `crew lanes` still reads ready for the operator.
 
 `crew` is `bin/crew.mjs`. The crew home is the checkout it lives in (symlinks
 resolved), or `CREW_HOME` when set. State lives under `~/.crew/dt-<lane>/<lane>/`:
@@ -151,7 +194,7 @@ removing it by hand. With `maxActiveLanes` set, `crew start`, `crew finish --ret
 and `crew finish --rebase` refuse and name any unreadable candidate journal.
 A missing journal does not block admission.
 
-`crew update` refuses unless the crew home is on branch `stable` with no tracked changes; `--force` only overrides the refusal when processes still run from the home.
+`crew update` refuses unless the crew home is on branch `stable` with no tracked changes; `--force` only overrides the refusal when processes still run from the home. `crew wait` and `crew inbox` only read and do not count.
 
 ### Stop checkpoints
 
@@ -993,7 +1036,8 @@ ending, add a row with each reader's expected result in
   `crew/acp/darwin-process-identities.rb`), `crew/acp/provider.mjs`, `crew/acp/refusal.mjs`,
   `crew/acp/resolve-binary.mjs`, `crew/acp/seat.mjs`,
   `crew/acp/wait-warning.mjs`, `crew/acp/wire.mjs`.
-- `show.mjs`, `lanes.mjs`, `leftovers.mjs`, `steps.mjs`, `pause.mjs`, `finish.mjs`, `record-pr.mjs`, `closeout.mjs`: the other verbs.
+- `show.mjs`, `lanes.mjs`, `inbox.mjs`, `wait.mjs`, `leftovers.mjs`, `steps.mjs`, `pause.mjs`, `finish.mjs`, `record-pr.mjs`, `closeout.mjs`: the other verbs.
+- `peer-read.mjs`: the bounded loopback GET shared by `crew inbox` and the visualizer's federation.
 - `reclaim.mjs` — token-fenced locks and the per-seat reservation markers the ACP client takes (`reserve`, `advance`, `clear`, `probeEvidence`).
 - `adapters/adapter-*.mjs` — per-agent launch shapes for `claude`, `pi` and `muse`.
 - `crew/adapters/seat-skills.mjs`, `crew/adapters/claude-readonly.mjs`, `crew/adapters/claude-readgate.mjs`, `crew/adapters/claude-turn-hooks.mjs`: skill grants, Claude read-only settings, the Claude readgate and compaction hook, and the Claude Stop and wait-warning hook.

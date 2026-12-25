@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { basename, dirname, extname, isAbsolute, join, matchesGlob, relative, sep } from 'node:path'
 import { literalRelative, runSuite } from './checks.mjs'
 import { addSleepCredit } from './host-sleep.mjs'
-import { HEX_OID, worktreeRegistered } from './lane-core.mjs'
+import { HEX_OID, PROOF_SCRATCH, worktreeRegistered } from './lane-core.mjs'
 
 export function testState(events) {
   const hits = events ?? []
@@ -253,7 +253,7 @@ export function scratchWorktree({ cwd, timeoutMs, runCommand, prefix, leaf, cano
 
 export function baseWorktree({ cwd, base, timeoutMs, runCommand, disposeCommand = runCommand, onWorktreeSetup, signal, config, canonical, probeAdd = false }) {
   // Use a checkout like the build's, so an environment difference (a missing .git, for one) cannot supply the red.
-  const tree = scratchWorktree({ cwd, timeoutMs, runCommand, prefix: 'crew-proof-', leaf: 'base', canonical, gitOptions: ['--no-replace-objects'], signal, probeAdd })
+  const tree = scratchWorktree({ cwd, timeoutMs, runCommand, ...PROOF_SCRATCH, canonical, gitOptions: ['--no-replace-objects'], signal, probeAdd })
   let disposal
   const run = async (spec, runner) => tree.keep ? { ...unmeasured('cleanup-unproven'), stdout: '' } : tree.run(spec, runner)
   const ready = (async () => {

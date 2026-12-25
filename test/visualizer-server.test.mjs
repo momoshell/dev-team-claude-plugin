@@ -630,7 +630,7 @@ test('the stream catches a missed first append with one live-only diff', async t
 })
 
 test('VC1 visualizer server imports only admitted crew modules and pins run-pid dependencies', () => {
-  const allowed = new Set(['crew/protocols.mjs', 'crew/agents.mjs', 'crew/lean-source.mjs', 'crew/lane-core.mjs'])
+  const allowed = new Set(['crew/protocols.mjs', 'crew/agents.mjs', 'crew/lean-source.mjs', 'crew/lane-core.mjs', 'crew/inbox.mjs', 'crew/peer-read.mjs'])
   const bad = []
   for (const name of readdirSync(join(ROOT, 'visualizer/server')).filter((file) => file.endsWith('.mjs'))) {
     const source = readFileSync(join(ROOT, 'visualizer/server', name), 'utf8')
@@ -646,6 +646,9 @@ test('VC1 visualizer server imports only admitted crew modules and pins run-pid 
   assert.deepEqual(pidImports.filter((path) => !path.startsWith('node:')), ['./lean-journal-order.mjs'])
   assert.deepEqual(imports('crew/lean-journal-order.mjs'), [])
   assert.deepEqual(imports('crew/lane-core.mjs').filter((path) => !path.startsWith('node:')), [])
+  assert.deepEqual(imports('crew/peer-read.mjs').filter((path) => !path.startsWith('node:')), [])
+  assert.deepEqual(imports('crew/inbox.mjs').filter((path) => !path.startsWith('node:')), ['./lane-core.mjs', './lanes.mjs', './peer-read.mjs', './run-died.mjs', './run-pid.mjs'])
+  assert.deepEqual(imports('crew/run-died.mjs').filter((path) => !path.startsWith('node:')), ['./lane-core.mjs', './run-pid.mjs'])
 })
 
 test('VC2 nothing under crew/ or bin/ imports from visualizer/ and the lean modules live in crew/', () => {
@@ -733,7 +736,8 @@ test('visualizer federation makes only configured read requests without redirect
     for (const server of servers) { server.closeAllConnections(); server.close() }
     rmSync(dir, { recursive: true, force: true })
   })
-  started = await startInProcess({}, { crewRoot: dir, remoteRetryMs: 10, env: { DEVTEAM_VIZ_REMOTES: `hall=${peer}` } })
+  const PATH = `${join(dir, 'bin')}:${process.env.PATH}`
+  started = await startInProcess({}, { crewRoot: dir, remoteRetryMs: 10, env: { DEVTEAM_VIZ_REMOTES: `hall=${peer}`, PATH } })
   const get = (path) => json(started.base, path, { headers: { cookie: 'secret=1' } })
   const lane = 'repo_slug=dt-lane&task_slug=lane&adw_id=hall~lean%3Alane'
   const stream = async (until) => {
@@ -773,5 +777,54 @@ test('visualizer federation makes only configured read requests without redirect
   await fetch(`${started.base}/api/stream`, { signal: abort.signal })
   while (seen.filter(({ path }) => path === '/api/stream').length < before + 2) await new Promise((resolve) => setTimeout(resolve, 10))
   abort.abort()
+
+  // `crew inbox` reads a peer through one fixed, local-only route.
+  const put = (file, text, options) => { mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, text, options) }
+  const lane_dir = join(dir, 'dt-alpha', 'alpha'), worktree = join(dir, 'checkouts', 'dt-alpha')
+  put(join(lane_dir, 'crew.json'), JSON.stringify({ members: { planner: { agent: 'pi' } } }))
+  put(join(lane_dir, 'task', 'lean.json'), JSON.stringify({ id: 'alpha', cwd: worktree }))
+  put(join(lane_dir, 'task', 'journal.jsonl'), `${JSON.stringify({ event: 'verdict', stage: 'build', status: 'stopped', reason: 'needs-guidance', observation: { question: 'Which port?' } })}\n`)
+  put(join(dir, 'sessions.json'), JSON.stringify([['aaaa', '/nowhere/project'], ['bbbb', worktree], ['cccc', join(dir, 'crew-proof-Ab12Cd', 'base'), 'busy'], ['dddd', join(dir, 'crew-proof-Ab12Cd', 'base')]].map(([sessionId, cwd, status = 'waiting']) => ({ kind: 'interactive', sessionId, cwd, status, waitingFor: 'permission prompt' }))))
+  put(join(dir, 'bin', 'claude'), `#!/bin/sh\ncat '${join(dir, 'sessions.json')}'\n`, { mode: 0o755 })
+  const local = { 'x-devteam-viz-local-only': '1' }
+  const own = await json(started.base, '/api/inbox', { headers: local })
+  assert.equal(own.status, 200)
+  assert.deepEqual(own.json.rows.map((row) => row.key), ['lane:alpha', 'session:aaaa', 'session:cccc', 'session:dddd'])
+  assert.deepEqual(own.json.sources.map(({ source, readable, lane_seats }) => [source, readable, lane_seats]), [['lanes', true, undefined], ['claude', true, 1]])
+  assert.equal(own.body.includes(worktree), false)
+  assert.equal((await json(started.base, '/api/inbox')).status, 403)
+  assert.equal((await json(started.base, '/api/inbox?machine=hall', { headers: local })).status, 400)
+  const port = started.server.address().port
+  for (const headers of [['Host: evil.example'], [`Host: 127.0.0.1:${port}`, 'Origin: http://evil.example']]) {
+    assert.equal(rawStatus(await rawRequest({ port, requestLine: 'GET /api/inbox HTTP/1.1', headers: [...headers, 'x-devteam-viz-local-only: 1', 'Connection: close'] })), 403, headers.join())
+  }
+
+  const asked = []
+  const bad = (reply) => listen((req, res) => { asked.push([req.method, req.url, req.headers['x-devteam-viz-local-only'], req.headers.cookie, req.headers.authorization]); reply(res) })
+  const peers = {
+    hall: started.base,
+    mute: await bad(() => {}),
+    moved: await bad((res) => res.writeHead(302, { location: `${elsewhere}/followed` }).end()),
+    old: await bad((res) => res.writeHead(404).end(JSON.stringify({ schema: 2, error: 'not found' }))),
+    other: await bad((res) => res.end(JSON.stringify({ schema: 2, inbox: 99, sources: [], rows: [] }))),
+  }
+  const cli = spawnProcess(process.execPath, [join(ROOT, 'bin', 'crew.mjs'), 'inbox', '--json'], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, HOME: join(dir, 'home'), CREW_HOME: '', PATH, DEVTEAM_INBOX_REMOTE_TIMEOUT_MS: '3000',
+      DEVTEAM_VIZ_REMOTES: Object.entries(peers).map(([name, base]) => `${name}=${base}`).join(',') },
+  })
+  let out = ''
+  cli.stdout.on('data', (chunk) => { out += chunk })
+  assert.equal(await new Promise((resolve) => cli.once('close', resolve)), 0)
+  const inbox = JSON.parse(out)
+  assert.deepEqual(inbox.items.map((item) => item.id).sort(), ['.local:session:aaaa', '.local:session:bbbb', '.local:session:dddd', 'hall:lane:alpha', 'hall:session:aaaa', 'hall:session:dddd'])
+  assert.deepEqual([inbox.counts.needs_you, inbox.counts.running_lanes], [null, null])
+  assert.deepEqual(inbox.sources.find(({ machine, source }) => machine === 'hall' && source === 'claude').counts, { needs_you: 2, busy_sessions: 0, idle_sessions: 0, lane_seats: 2 })
+  const unread = inbox.sources.filter((source) => !source.readable)
+  assert.deepEqual([...new Set(unread.map((source) => source.machine))], ['mute', 'moved', 'old', 'other'])
+  assert.ok(unread.every((source) => source.reason && Object.values(source.counts).every((count) => count === null)))
+  assert.match(unread[0].reason, /no complete reply within 3 seconds/)
+  assert.deepEqual(asked, Array(4).fill(['GET', '/api/inbox', '1', undefined, undefined]))
+  assert.equal(seen.some(({ path }) => path === '/api/inbox'), false, 'the route does not follow its own remotes')
   assert.deepEqual(strays, [])
 })

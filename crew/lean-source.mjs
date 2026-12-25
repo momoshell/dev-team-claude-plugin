@@ -4,9 +4,9 @@
 import { closeSync, lstatSync, openSync, readFileSync, readdirSync, readSync, realpathSync, statSync } from 'node:fs'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { baseCiCheck, stateless, supersededReturn } from './lean-journal-order.mjs'
-import { deadRun, probeAlive } from './run-pid.mjs'
+import { deadRun, openTail, parsePidRecord, probeAlive, recordAlive } from './run-pid.mjs'
 import { deriveMembers, MAX_OUTWARD_CHECKS } from './protocols.mjs'
-import { githubRepo, isObject, LANE, validOid, within } from './lane-core.mjs'
+import { githubRepo, isObject, journalTime, LANE, validOid, within } from './lane-core.mjs'
 import { CHECK_REASONS, CI_TIMEOUT_DEFAULT_MS, MAX_CI_REPAIRS, validTimeout } from './checks.mjs'
 
 const LEAN_SPEC_FILE = 'lean.json'
@@ -186,7 +186,7 @@ export function stopDetails(observation) {
   }
 }
 
-export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, now = Date.now, includeStopText = false, visualizerDetail = false } = {}) {
+export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, now = Date.now, includeStopText = false, visualizerDetail = false, includeInbox = false } = {}) {
   if (!nonEmpty(crewRoot)) throw new TypeError('crewRoot must be a non-empty path')
   const root = resolve(crewRoot)
   const archive = resolve(archiveRoot ?? join(dirname(root), '.crew-journal-archive'))
@@ -591,7 +591,9 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
 
   const diedReason = 'run-died: discovery does not establish when the run ended'
   function runState(found, { rows, skipped_malformed, error }) {
-    let { last, status, reason, running, stop } = journalState(rows)
+    // `crew inbox` and `crew wait` read no run into rows that carry no state; the board shows the newest of them.
+    const stated = !includeInbox || rows.some((row, index) => !stateless(rows, row, index))
+    let { last, status, reason, running, stop } = journalState(stated ? rows : [])
     if (error || !last) {
       reason = error ?? (rows.length ? 'task journal has no state rows' : skipped_malformed ? 'task journal has no readable rows' : 'task journal is empty')
     }
@@ -608,7 +610,25 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
       if (!within(found.dir, path)) throw new Error('run pid resolves outside the lane')
       return readFileSync(path, encoding)
     } })) { status = 'stopped'; reason = 'run-died'; running = false; stop = null; inferredEndReason = diedReason }
-    return { last, status, reason, running, stop, inferredEndReason, process_alive }
+    // For `crew inbox` and `crew wait`: a returned run can start stages before its parent records the
+    // decision, leaving the journal ready-for-operator. `checkFinishActivity` (crew/finish.mjs) reads these
+    // rows as a run at work, whatever its PID says; a proven death has already taken the status above.
+    const returning = includeInbox && !found.archived && !error && status === 'ready-for-operator' && openTail(rows)
+      && rows.slice(rows.findLastIndex((row) => row.event === 'finish-ready') + 1).some((row) => row.event === 'run-start' || row.event === 'stage-start')
+    // For `crew inbox` and `crew wait`: a launched invocation that died before it journaled a state row
+    // leaves the previous result, or none, standing in the journal. With no state row, only this lane's
+    // start-locator shows that there was a launch to speak of: a damaged journal stays unknown.
+    const launched = includeInbox && !found.archived && !error && !running && (last || startLocator(rows, found.lane))
+      ? launchedSince(found.dir, last, status) : null
+    // A closed tail keeps its result for every other reader: `earlier` names it when only the newer launch died.
+    let earlier = null
+    if (launched?.alive === false) {
+      if (last && !openTail(rows)) earlier = status
+      status = 'stopped'; reason = 'run-died'; stop = null; inferredEndReason = diedReason
+    }
+    const unlaunched = includeInbox && !found.archived && !error && running && neverLaunched(found, rows)
+    if (unlaunched) { status = 'unknown'; reason = 'crew start launched no run'; running = false }
+    return { last, status, reason, running, stop, inferredEndReason, process_alive, returning, launched, earlier, unlaunched }
   }
 
   function baseRedLinks(rows, last) {
@@ -680,6 +700,99 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
     return pending
   }
 
+  // The row `crew start` writes before the lane has a spec, or null.
+  const startLocator = (rows, lane) => rows[0]?.event === 'start-locator' && rows[0].lane === lane ? rows[0] : null
+
+  // `crew start` that cannot launch clears launch.pending and writes no run.pid, leaving rows that read as
+  // running. It takes a dead starter and neither file to say so, as for `crew closeout --discard`.
+  function neverLaunched(found, rows) {
+    const locator = startLocator(rows, found.lane)
+    if (!locator || !rows.slice(1).every((row) => row.event === 'worktree-setup' || row.event === 'closeout-checkpoint' || baseCiCheck(row))) return false
+    if (!(Number.isSafeInteger(locator.pid) && locator.pid > 0 && Number.isSafeInteger(locator.startedAt)) || recordAlive(memoAlive, locator) !== false) return false
+    // The starter writes run.pid before it clears launch.pending: look for them in the reverse order.
+    return ['launch.pending', 'run.pid'].every((name) => {
+      try { lstatSync(join(found.dir, 'task', name)); return false } catch (error) { return error?.code === 'ENOENT' }
+    })
+  }
+
+  // The invocation run.pid names, when it is newer than the journal's state: before its first state row,
+  // after a return and before its first stage, or during a rebase. `alive` is false only on proof of death.
+  function launchedSince(dir, last, status) {
+    let record
+    try {
+      const path = join(dir, 'task', 'run.pid')
+      record = within(dir, path) ? parsePidRecord(readFileSync(path, 'utf8')) : null
+    } catch { return null }
+    if (!record || (last && status !== 'returned' && !(record.startedAt > journalTime(last.at)))) return null
+    return { ...record, alive: recordAlive(memoAlive, record) }
+  }
+
+  // What `crew inbox` and `crew wait` need beyond the board's row. `worktree` is only compared, never opened.
+  // `generation` tells two stops or publications with the same text apart.
+  function inboxView(found, rows, { last, running, returning, launched, earlier, unlaunched }) {
+    const published = rows.findLast((row) => row.event === 'pr' && isObject(row.pr))
+    const cwd = found.spec ? found.spec.cwd : startLocator(rows, found.lane)?.worktree
+    return {
+      // Unknown liveness is no proof of death: the invocation still counts as at work.
+      active: running || !!returning || (!!launched && launched.alive !== false),
+      worktree: typeof cwd === 'string' && isAbsolute(cwd) ? cwd : null,
+      earlier, unlaunched,
+      generation: [rows[0]?.at, last?.line_number, last?.at, published?.line_number, published?.at, launched?.pid, launched?.startedAt].map((value) => value ?? null),
+    }
+  }
+
+  // A live lane directory, even one whose metadata `lanes(true)` drops. Null only when it is proven absent.
+  function liveDir(lane) {
+    if (typeof lane !== 'string' || !LANE.test(lane)) return null
+    const dir = join(root, `dt-${lane}`, lane)
+    try { if (!statSync(dir).isDirectory()) return null } catch (error) {
+      return error?.code === 'ENOENT' || error?.code === 'ENOTDIR' ? null : dir
+    }
+    return within(root, dir) ? dir : null
+  }
+
+  // A live lane whose spec or members cannot be read: being started, or in need of the operator.
+  function unreadRun(lane, dir) {
+    const { rows, error, skipped_malformed } = readJournalRows({ dir })
+    const locator = startLocator(rows, lane)
+    const starting = !!locator && recordAlive(memoAlive, locator) === true
+    const inbox = inboxView({ lane, dir }, rows, { ...journalState(rows), running: starting })
+    return {
+      task_slug: lane, status: starting ? 'running' : 'unknown', running: starting, latest_stage: null,
+      reason: starting ? null : 'lane metadata is missing or unreadable', stop_summary: null, stop_question: null, pr: null,
+      archived: false, journal_error: error, journal_skipped_malformed: skipped_malformed, base_ci: null, inbox,
+    }
+  }
+
+  // The live copy of a lane, never an archived one. Null when there is none, or when it is gone by the time
+  // it has been read: `crew closeout` can move it meanwhile.
+  function readLive(lane) {
+    const dir = liveDir(lane)
+    if (!dir) return null
+    const read = () => {
+      const found = resolveIn(lane, null)
+      return found ? summarize(found) : unreadRun(lane, dir)
+    }
+    let run = read()
+    // A run can write its last row and exit between the journal read and the PID probe. The proof of death
+    // is remembered, so a second read sees the journal as that run left it.
+    if (run.reason === 'run-died') run = read()
+    return liveDir(lane) ? run : null
+  }
+
+  // One lane by name: its live copy, else its newest archived one. Null when neither exists.
+  function readRun(lane) {
+    const live = readLive(lane)
+    if (live) return live
+    const found = resolveLane(lane)
+    return found ? summarize(found) : null
+  }
+
+  // Every live lane. Archives are not listed.
+  function liveRuns() {
+    return laneNames(root).filter((name) => name.startsWith('dt-')).map((name) => readLive(name.slice(3))).filter(Boolean)
+  }
+
   function summarize(found) {
     const journal = readJournalRows(found)
     const { rows, skipped_malformed, error } = journal
@@ -734,6 +847,7 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
       latest_stage: status === 'stopped' && reason === 'paused' && !visualizerDetail && typeof last.stage === 'string' ? last.stage : latest_stage,
       open_stages, status, reason, running, phases, seats, pr, hand_finished, pr_actor,
       ...(includeStopText ? { stop_summary: chain ?? stop?.summary ?? null, stop_question: chain ? null : stop?.question ?? null } : {}),
+      ...(includeInbox ? { inbox: inboxView(found, rows, state) } : {}),
       ...(visualizerDetail ? { suite_gate: found.spec.suiteGate ?? null, activity_by_role: Object.fromEntries(activity), open_phase_ids,
         process_alive: state.process_alive, decision_at: rowTime(decision?.at), max_outward_checks: MAX_OUTWARD_CHECKS,
         ...presentation(found.spec, pr, baseCheck?.repository) } : {}),
@@ -774,5 +888,5 @@ export function createLeanSource({ crewRoot, archiveRoot, alive = probeAlive, no
     }).filter((run) => !filters.mode && (!filters.status || filters.status === run.status) && inWindow(run))
   }
 
-  return { lanes, allRuns, archivedCopies, listRuns, identify, readJournalRows, readStageEvidence, readSeatSessions, resolveLane }
+  return { lanes, allRuns, archivedCopies, listRuns, identify, readJournalRows, readStageEvidence, readSeatSessions, resolveLane, readRun, liveRuns }
 }

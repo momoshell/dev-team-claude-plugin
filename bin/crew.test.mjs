@@ -117,7 +117,7 @@ test('an unknown or missing verb is refused with exit 2 and runs nothing', () =>
       const out = crew(args, { cwd: root, env: { CREW_HOME: home } })
       assert.equal(out.status, 2)
       assert.equal(out.stdout, '')
-      assert.match(out.stderr, /^crew: unknown verb ".*"; expected onboard, start, show, record-pr, closeout, finish, pause, lanes, leftovers, steps, viz, where or update$/m)
+      assert.match(out.stderr, /^crew: unknown verb ".*"; expected onboard, start, show, record-pr, closeout, finish, pause, lanes, inbox, wait, leftovers, steps, viz, where or update$/m)
     }
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
@@ -147,7 +147,7 @@ test('update refuses when pgrep cannot run, rather than reading it as no process
     const dir = fakeBin(root, 'pgrep', 'head -c 20000000 /dev/zero')
     const out = crew(['update', '--force'], { cwd: root, env: { CREW_HOME: home, PATH: `${dir}:${process.env.PATH}` } })
     assert.equal(out.status, 1)
-    assert.match(out.stderr, /^crew update: pgrep -fl .*: output exceeded \d+ bytes\n$/)
+    assert.match(out.stderr, /^crew update: pgrep -(?:fl|af) .*: output exceeded \d+ bytes\n$/)
     assert.equal(out.stderr.trim().split('\n').length, 1)
     assert.equal(git(home, 'rev-parse', 'HEAD'), head)
   } finally { rmSync(root, { recursive: true, force: true }) }

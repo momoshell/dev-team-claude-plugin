@@ -70,8 +70,8 @@ for example in `.env.local`:
 DEVTEAM_VIZ_LINK='ssh -N -L 127.0.0.1:4489:127.0.0.1:4489 user@peer'
 ```
 
-The server runs it in a shell once it is listening and stops it on exit the way
-Ctrl-C would, unless the server is killed with `SIGKILL`. It logs a command that fails and does not
+The server runs it in a shell once it is listening and sends SIGTERM to it and
+everything it started on exit, unless the server is killed with `SIGKILL`. It logs a command that fails and does not
 restart it, so a command that must survive a dropped connection reconnects by
 itself.
 

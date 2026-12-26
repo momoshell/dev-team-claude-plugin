@@ -714,8 +714,8 @@ test('AE1 /api/agents/propose proposes a crew/agents frontmatter edit over HTTP 
 
 test('DEVTEAM_VIZ_LINK runs with the board and stops with it, children included', async () => {
   const dir = scratchDir('viz-link'), pidFile = join(dir, 'pid')
-  // The sleep is a child of the command's shell, as ssh is under a tunnel script.
-  const { child } = await startServer(null, null, dir, null, { DEVTEAM_VIZ_LINK: `sh -c 'echo $$ > "${pidFile}"; exec sleep 60'; true` })
+  // A background job of the command's shell, which ignores SIGINT.
+  const { child } = await startServer(null, null, dir, null, { DEVTEAM_VIZ_LINK: `sleep 60 & echo $! > '${pidFile}'; wait` })
   const until = async (ready) => { for (let i = 0; i < 200 && !ready(); i += 1) await new Promise((resolve) => setTimeout(resolve, 25)); return ready() }
   const alive = (pid) => { try { process.kill(pid, 0); return true } catch { return false } }
   assert.ok(await until(() => existsSync(pidFile) && readFileSync(pidFile, 'utf8').trim()), 'the link command ran')

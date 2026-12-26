@@ -690,15 +690,22 @@ function requestHandler(config, { lean, journal, stream, writeMode, loaded_commi
 }
 
 // DEVTEAM_VIZ_LINK: the operator's own command, such as an SSH tunnel to a remote, kept running with the board.
-// It gets its own process group, so stopping it reaches the ssh under its shell. SIGINT is what Ctrl-C would send it.
+// It gets its own process group, so stopping it reaches every process under its shell. SIGTERM, because a shell's
+// background jobs ignore SIGINT. Returns the stop, which signals once.
 function startLink(command) {
   const child = spawn(command, { shell: true, detached: true, stdio: ['ignore', 'inherit', 'inherit'] })
-  const stop = () => { try { process.kill(-child.pid, 'SIGINT') } catch { /* already gone */ } }
+  let stopped = false
+  const stop = () => {
+    if (stopped) return
+    stopped = true
+    try { process.kill(-child.pid, 'SIGTERM') } catch { /* already gone */ }
+  }
   const ended = (reason) => { process.off('exit', stop); if (reason) process.stderr.write(`visualizer: DEVTEAM_VIZ_LINK command ${reason}\n`) }
   child.once('error', (error) => ended(`did not start: ${error.message}`))
-  child.once('exit', (code, signal) => ended(code === 0 || signal === 'SIGINT' ? null : `ended with ${signal ?? `exit ${code}`}`))
+  child.once('exit', (code, signal) => ended(stopped || code === 0 ? null : `ended with ${signal ?? `exit ${code}`}`))
   child.unref()
   process.once('exit', stop)
+  return stop
 }
 
 export function startServer(options = {}) {
@@ -725,8 +732,10 @@ export function startServer(options = {}) {
   const readSessions = createClaudeReader({ env })
   const server = createServer(requestHandler(config, { lean, journal, stream, writeMode, loaded_commit, agentTarget, agentLibrary, skillTarget, skillLibrary, remotes, remoteRead, projects, readSessions }))
   // server.close() alone lets one in-flight request hold the process open with no
-  // timeout (h5 F11). This closes THIS server's own sockets and signals no other process.
-  const close = () => { stream.close(); server.close(); server.closeIdleConnections(); server.closeAllConnections() }
+  // timeout (h5 F11). This closes THIS server's own sockets and signals only its own link command.
+  // The link stops first: npm forwards a Ctrl-C the terminal already sent, and the second one kills this process.
+  let stopLink = null
+  const close = () => { stopLink?.(); stream.close(); server.close(); server.closeIdleConnections(); server.closeAllConnections() }
   const link = env.DEVTEAM_VIZ_LINK?.trim()
   // A closed terminal sends SIGHUP to the board but not to the link's own process group.
   const signals = link ? ['SIGTERM', 'SIGINT', 'SIGHUP'] : ['SIGTERM', 'SIGINT']
@@ -739,7 +748,7 @@ export function startServer(options = {}) {
   server.listen(config.port, config.host, () => {
     const address = server.address()
     process.stdout.write(`${JSON.stringify({ listening: true, port: address.port, crew_root: config.crewRoot, readonly: false, writes: SERVER_WRITES })}\n`)
-    if (link) startLink(link)
+    if (link) stopLink = startLink(link)
   })
   return { server }
 }

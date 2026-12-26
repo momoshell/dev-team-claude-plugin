@@ -10,6 +10,7 @@ server with `npm run viz:serve` (or pass `--port`, `--host`, `--crew-root`,
 | `DEVTEAM_CREW_ROOT` | `~/.crew` |
 | `DEVTEAM_VIZ_CHECKOUT` | The current working directory. `crew viz` passes it to the server unless the variable is already set. |
 | `DEVTEAM_VIZ_REMOTES` | Unset. Comma-separated `name=url` pairs naming other machines, such as `hall=http://127.0.0.1:4489`. |
+| `DEVTEAM_VIZ_LINK` | Unset. A shell command the server runs while it is up, such as the SSH tunnel to a remote. |
 | `DEVTEAM_VIZ_PROJECTS` | Unset. Comma-separated `owner/repo=Name:colour` entries naming and colouring projects. |
 
 `crew/lean-source.mjs` and `server/journal-source.mjs` read task journals and
@@ -61,6 +62,18 @@ board in another terminal:
 ssh -N -L 127.0.0.1:4489:127.0.0.1:4489 user@peer
 DEVTEAM_VIZ_REMOTES=hall=http://127.0.0.1:4489 crew viz
 ```
+
+To open the tunnel with the board instead, set `DEVTEAM_VIZ_LINK` to its command,
+for example in `.env.local`:
+
+```sh
+DEVTEAM_VIZ_LINK='ssh -N -L 127.0.0.1:4489:127.0.0.1:4489 user@peer'
+```
+
+The server runs it in a shell once it is listening and stops it on exit the way
+Ctrl-C would, unless the server is killed with `SIGKILL`. It logs a command that fails and does not
+restart it, so a command that must survive a dropped connection reconnects by
+itself.
 
 The port must be the same on both ends of the tunnel. A server refuses a
 request whose `Host` port differs from its own (`read host refused`). Give each

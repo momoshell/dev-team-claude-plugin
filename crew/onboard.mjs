@@ -6,6 +6,7 @@ import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, matchesGlob, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { CI_TIMEOUT_DEFAULT_MS, literalRelative, runSuite, validFastChecks, validReviewPartLines, validSuiteSlots, validTimeout } from './checks.mjs'
+import { acceptedSteps, checkEntry, checkScript, withClaim } from './ci-learning.mjs'
 import { githubRepo, RUN_OPTIONS } from './lane-core.mjs'
 import { checkpointGitEnv } from './checkpoint.mjs'
 import { entryCommand, entryValues, missingProjectSnapshot, PROOF_ENTRY_KEYS, PROOF_TIMEOUT_DEFAULT_MS, readJUnitReport, scratchWorktree, splitCommand, testState, titleHits, validProjectDir, validProofEntry, validWorktreeSetup, WORKTREE_SETUP_TIMEOUT_MS } from './proof.mjs'
@@ -212,14 +213,41 @@ function writeProjectFile(dir, crewRoot, project) {
   requireProjectDirectory(dir, crewRoot)
   regularFile(target)
   mkdirSync(dir, { recursive: true })
-  const staged = join(dir, `.onboard-${randomUUID()}`)
-  try {
-    writeFileSync(staged, `${JSON.stringify({ ...project, onboarded: { hash: projectHash(project) } }, null, 2)}\n`, { flag: 'wx' })
-    renameSync(staged, target)
-  } catch (error) {
-    rmSync(staged, { force: true })
+  // The claim `crew ci-checks accept` writes under: no entry it adds can fall between this read and the replace.
+  withClaim(dir, () => {
+    const merged = keepAcceptedChecks(target, project)
+    replaceProjectRecord(dir, { ...merged, onboarded: { hash: projectHash(merged) } })
+  })
+}
+
+// `crew ci-checks accept` adds its entry to the record, not to a draft, so a re-onboard keeps the ones the draft
+// lacks. To drop one, delete it from the record.
+function keepAcceptedChecks(target, project) {
+  let recorded
+  try { recorded = JSON.parse(readRegular(target, 'utf8'))?.fastChecks } catch (error) {
+    if (error.code === 'ENOENT' || error instanceof SyntaxError) return project
     throw error
   }
+  const kept = [...acceptedSteps(recorded)].map(([id, at]) => checkEntry(checkScript(id, at))).filter((entry) => !project.fastChecks?.includes(entry))
+  return kept.length ? { ...project, fastChecks: [...(project.fastChecks ?? []), ...kept] } : project
+}
+
+// Staged beside the record and renamed over it, so a reader sees the old record or the new one.
+function replaceProjectRecord(dir, record) {
+  const staged = join(dir, `.onboard-${randomUUID()}`)
+  try {
+    writeFileSync(staged, `${JSON.stringify(record, null, 2)}\n`, { flag: 'wx' })
+    renameSync(staged, join(dir, 'project.json'))
+  } finally { rmSync(staged, { force: true }) }
+}
+
+// Appends one `fastChecks` entry and keeps every other value, the onboarding hash included: the hash does
+// not cover `fastChecks`. `expected` is the text the caller validated, so a record edited since is refused.
+export function addFastCheck(projectDir, expected, entry) {
+  const target = join(projectDir, 'project.json')
+  if (readRegular(target, 'utf8') !== expected) throw new Error(`${target} changed while the check ran`)
+  const project = JSON.parse(expected)
+  replaceProjectRecord(projectDir, { ...project, fastChecks: [...(project.fastChecks ?? []), entry] })
 }
 
 export async function checkOnboarding({ checkout, draft, projectDir, crewRoot = typeof projectDir === 'string' ? dirname(projectDir) : null, timeoutMs = 120_000 }) {

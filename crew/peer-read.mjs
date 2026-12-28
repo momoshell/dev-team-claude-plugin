@@ -60,7 +60,7 @@ export function read(remote, path, { timeoutMs, live, maxBytes = Infinity }) {
   })
 }
 
-const MAX_INBOX_BYTES = 4 * 1024 * 1024
+export const MAX_INBOX_BYTES = 4 * 1024 * 1024
 
 // A peer's inbox rows, for `crew inbox`. Settles with { value } of the expected version, or { error }.
 export async function remoteInbox(remote, { version, timeoutMs }) {

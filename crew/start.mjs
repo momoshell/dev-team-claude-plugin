@@ -210,7 +210,7 @@ function readLaneBase({ d, checkout, base, paths, briefPath }) {
   return baseCommit
 }
 
-function readLaneSettings(d, project) {
+export function readLaneSettings(d, project) {
   const settingsPath = join(d.crewRoot, 'settings.json')
   let rawSettings
   try { rawSettings = d.readFileSync(settingsPath, 'utf8') } catch (cause) {

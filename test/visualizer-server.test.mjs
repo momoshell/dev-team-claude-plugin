@@ -647,7 +647,8 @@ test('VC1 visualizer server imports only admitted crew modules and pins run-pid 
   assert.deepEqual(imports('crew/lean-journal-order.mjs'), [])
   assert.deepEqual(imports('crew/lane-core.mjs').filter((path) => !path.startsWith('node:')), [])
   assert.deepEqual(imports('crew/peer-read.mjs').filter((path) => !path.startsWith('node:')), [])
-  assert.deepEqual(imports('crew/inbox.mjs').filter((path) => !path.startsWith('node:')), ['./lane-core.mjs', './lanes.mjs', './peer-read.mjs', './run-died.mjs', './run-pid.mjs'])
+  assert.deepEqual(imports('crew/inbox.mjs').filter((path) => !path.startsWith('node:')), ['./ci-learning.mjs', './lane-core.mjs', './lanes.mjs', './peer-read.mjs', './run-died.mjs', './run-pid.mjs'])
+  assert.deepEqual(imports('crew/ci-learning.mjs').filter((path) => !path.startsWith('node:')), ['./run-died.mjs', './run-pid.mjs'])
   assert.deepEqual(imports('crew/run-died.mjs').filter((path) => !path.startsWith('node:')), ['./lane-core.mjs', './run-pid.mjs'])
 })
 

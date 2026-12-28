@@ -40,6 +40,7 @@ import { openInvocation } from './pause-state.mjs'
 import {
   CHECK_REASONS, DIRTY_PATHS_MAX, FINISH_REVIEW_ROUNDS, applyWaveLabel, checkRepublish, ciActions, commitChanges, diagnoseCi, openPullRequest, parseStatus, predictConflict, proofRetryTimeoutMs, pushCiRepair, pushRepublish, rebaseBranch, retryRefLock, runSuite, updateRepublishedBody, validFastChecks, validGenerated, validReviewPartLines, validSuiteSlots, validTimeout, waitForRequiredChecks, withoutIssueTokens,
 } from './checks.mjs'
+import { recordCiFailures } from './ci-learning.mjs'
 import { HEX_OID, buildHow, describeError as describe, finishFindingRole, GIT_STATUS_ARGS, gitRepoState, isObject as object, MAX_OPEN_FINDINGS_TURNS, mergeReviewFindings, oneLine, openFindingsLine, openPointLine, orderedFindings, outwardPoints, outwardReportNote, parseJournalRows, REPO_VIOLATIONS, REVIEW_DIFF_FLAGS, techLeadSeedFindings, trackOpenFindings, validOid, validOpenFindings } from './lane-core.mjs'
 import { readLaneOverlap } from './lane-overlap.mjs'
 import { ONBOARD_REASONS, OnboardRefusal, requireLaneProject, validEnvironmentSignatures, validProtectedPaths, validSuiteGate } from './onboard.mjs'
@@ -1037,7 +1038,8 @@ export async function runLoop(spec, deps = {}) {
     active++
     try { return await Promise.allSettled(members.map((member) => member())) } finally { active-- }
   }
-  const stage = (name, work, fields = {}) => context.run(name, async () => {
+  // `ended` is read when the stage ends, so work can add to its `stage-end` row without changing its outcome.
+  const stage = (name, work, fields = {}, ended = {}) => context.run(name, async () => {
     boundary(name)
     await parkScratchTermination()
     await emit('stage-start', fields)
@@ -1049,8 +1051,8 @@ export async function runLoop(spec, deps = {}) {
       if (!pause) {
         if (plainObject(outcome)) {
           const { stdout, stderr, ...rest } = outcome
-          await emit('stage-end', { outcome: rest })
-        } else await emit('stage-end', { outcome })
+          await emit('stage-end', { outcome: rest, ...ended })
+        } else await emit('stage-end', { outcome, ...ended })
         lastStage = name
       }
     }
@@ -2380,7 +2382,7 @@ export async function runLoop(spec, deps = {}) {
             const diagnostics = { command: configuredCommand, failingTests, failingFiles, ...(testsOmitted ? { failingTestsOmitted: testsOmitted } : {}), ...(filesOmitted ? { failingFilesOmitted: filesOmitted } : {}), ...(outputTail.length ? { outputTail } : {}) }
             const failure = { role: 'builder', failure: FAST_CHECK, ...diagnostics }
             if (repeatsFailure(failure)) return stop('no-progress', failure)
-            feedback = [{ id: FAST_CHECK, severity: 'must-fix', summary: `Fast check failed: ${oneLine(configuredCommand)}.`, checkout: cwd, ...diagnostics }, ...feedback]
+            feedback = [{ id: FAST_CHECK, severity: 'must-fix', summary: `Fast check failed: ${oneLine(configuredCommand.replaceAll('{projectDir}', spec.projectDir ?? '{projectDir}'))}.`, checkout: cwd, ...diagnostics }, ...feedback]
             recheck = false
             continue buildRound
           }
@@ -3032,13 +3034,25 @@ export async function runLoop(spec, deps = {}) {
     const { pr } = published
     const { head, parent, ciGraceMs } = pushed
     const actions = ciActions({ cwd, pr }, { run: d.run })
+    // Only an onboarded project has a record to learn into (#2933). A failure here is journaled and changes nothing.
+    const learned = {}
+    const learn = !spec.onboarded || !spec.projectDir ? undefined : async (observe) => {
+      if (effects.replaying) return
+      let error
+      try {
+        const rows = await observe()
+        const at = d.now()
+        error = (deps.recordCiFailures ?? recordCiFailures)(spec.projectDir, rows.map((row) => ({ lane: spec.id, at, ...row })))
+      } catch (thrown) { error = `CI learning was not recorded: ${describe(thrown).message}` }
+      if (error) learned.learningError = error
+    }
     const ci = await stage('ci', () => diagnoseCi({
-      actions, callCheck, signatureIn, suiteFailures, listMax: SUITE_LIST_MAX, head, base: spec.base, ciRepairs, handFinished,
+      actions, callCheck, signatureIn, suiteFailures, listMax: SUITE_LIST_MAX, head, base: spec.base, ciRepairs, handFinished, learn,
       onProgress: (progress) => emit('ci-progress', progress),
       wait: ({ reruns, onProgress, environmentSignature }) => callCheck('ci', (input) => waitForRequiredChecks(input, { run: d.run, now: deps.now, sleep: d.sleep, onProgress }), {
         cwd, pr, head, parent, ciGraceMs, timeoutMs: spec.ciTimeoutMs, reruns,
       }, { row: { action: 'wait', ...(environmentSignature === undefined ? {} : { environmentSignature }) } }),
-    }))
+    }), {}, learned)
     if (!ci.repair) {
       if (ci.status !== 'green') return stop(ci.reason, ci)
       if (republish && !handFinished) {

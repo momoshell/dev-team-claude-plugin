@@ -86,7 +86,7 @@ You do not need the operator's pinned worktree or a `crew` launcher on your
 PATH (`bin/crew.mjs`). Both are the operator's own setup for running lanes from
 a frozen copy. A clone run with `node bin/crew.mjs` is enough.
 
-An optional operator setup keeps a stable worktree at ~/Dev/dev-team-stable installed user-scope through a local link-mode marketplace, with ~/.local/bin/crew linked to its bin/crew.mjs; `crew update`, which fast-forwards that home to origin/main, rebuilds what changed, and refuses unless it is on branch stable and clean and, without --force, runs no process.
+An optional operator setup keeps a stable worktree at ~/Dev/dev-team-stable installed user-scope through a local link-mode marketplace, with ~/.local/bin/crew linked to its bin/crew.mjs; `crew update`, which fast-forwards that home to origin/main, rebuilds what changed, and refuses unless it is on branch stable and clean and, without --force, runs no process other than `crew wait` or `crew inbox`.
 
 [`skills/crew-onboard/`](skills/crew-onboard/SKILL.md) covers the rest:
 deciding what a target can use, and profiling and ratifying a foreign checkout

@@ -93,7 +93,9 @@ forwarded port can read that machine's lanes.
 `crew inbox` on another machine also sends a GET to `/api/inbox` here. It
 returns this machine's lane names, states, stop questions and summaries and PR
 links, and its Claude Code session names, directory names, states and
-`waitingFor` text. The route answers only a request with the federation header,
+`waitingFor` text. If the machine has suggested CI checks, it also returns their
+project, workflow, job and step names, lane counts, CI time and recorded command.
+The route answers only a request with the federation header,
 a loopback peer and a loopback `Host`, so a forwarded port exposes it and a
 non-loopback bind does not.
 

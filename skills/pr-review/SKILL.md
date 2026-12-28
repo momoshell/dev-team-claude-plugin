@@ -57,7 +57,7 @@ should-fixes and docs, and no session checks it first.
 
 - The do-not-flag guidelines are repo data. Ordinary reviewer and tech-lead
   prompts carry them under `## Do-not-flag list`; the `/review` procedure loads
-  them separately. Outward review and check prompts omit the list. If the loader
+  them separately. Outward review prompts omit the list. If the loader
   reports that no guidelines were found, state that the list is **empty**. That
   is a blind spot, not a clear or a claim that the repository is defective.
 

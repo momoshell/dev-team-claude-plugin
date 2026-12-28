@@ -51,8 +51,8 @@ For ordinary seat turns without a valid return, either cut gets one rerun with
 the original prompt and a note explaining the cut and the wait limit. Partial
 changes remain in the worktree, a long-running command may have been killed, and
 the seat must return before the limit. Other turn errors keep the prompt unchanged.
-A second cut stops `seat-unmeasured`, or `lead-refused` for a lead turn. Outward
-reviews and checks classify either cut as `turn-timeout` without rerunning the
+A second cut stops `seat-unmeasured`, or `lead-refused` for a lead turn. The
+outward review classifies either cut as `turn-timeout` without rerunning the
 seat. On a turn that can continue, a pi or Claude builder can get one warning
 at 85% of the limit to return partial work. Claude gets the warning only when
 one of the builder's own tool batches (not a scout's) completes at or after 85%

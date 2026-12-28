@@ -498,6 +498,9 @@ async function measureRecheckScope({ committed, rebased, republish, currentBase,
   return { recheckScope: { scope, measured: Boolean(baseChanges), scoped, disjoint, after }, candidatePaths, reason, lockOnlyShared }
 }
 
+// Marks a replayed omission count that may include must-fixes (#2930). A symbol: a details spread keeps it, JSON does not.
+const UNSORTED_OMISSIONS = Symbol('unsorted omissions')
+
 // Run the seat, then read the issued path back, parse it and validate it in full.
 async function runSeatAttempt(asked, { role, id, returnPath, tier, outwardReview, outwardCheck, afterTurn, reviewAssignment, earlierFindings = [], earlierIds, outward, openFindingsFix, fixedPlan, d, fingerprint, prepareProof, parkScratchTermination, terminating, emit, planArtifact }) {
   let failure = null
@@ -531,17 +534,25 @@ async function runSeatAttempt(asked, { role, id, returnPath, tier, outwardReview
     routed = typeof error?.providerKind === 'string' || repoViolation
     if (repoViolation) failure = { reason: 'seat-unmeasured', error: turnError }
   }
-  let raw = null
+  let raw = null, legacy = false
+  const review = ['reviewer', 'tech-lead'].includes(role) && !outwardReview && !outwardCheck
   if (outwardCheck && (!await afterTurn() || turnError || recording?.teardown !== 'proven' || recording?.outwardCheckIssued !== true)) failure ??= { reason: 'seat-unmeasured' }
   if (!failure) try {
     if (outwardCheck && (!(await d.lstat(returnPath)).isFile() || await d.realpath(returnPath) !== join(await d.realpath(dirname(returnPath)), `${role}-${id.split('.').at(-1)}.json`))) throw new Error('unsafe checker return path')
-    raw = await d.readFile(returnPath, 'utf8')
+    const read = await d.readFile(returnPath, 'utf8', review)
+    // Only a pause record written before the lesser-only cap replays a review return as a bare string.
+    legacy = review && typeof read === 'string'
+    raw = review && !legacy ? read.raw : read
   } catch (error) { failure = { reason: 'seat-unmeasured', error: describe(error) } }
   if (!failure && (typeof raw !== 'string' || raw.trim() === '')) failure = { reason: 'seat-unmeasured', error: { code: null, message: 'the seat returned an empty file' } }
   if (!failure) {
     try { parsed = JSON.parse(raw) } catch (error) { parseError = error.message; failure = { reason: 'envelope-refused', error: describe(error) } }
   }
   const checked = failure ? { envelope: null, defects: [] } : validateEnvelope(role, parsed, { outwardReview, outwardCheck, prior: earlierFindings.filter((finding) => finding?.severity === 'must-fix').map((finding) => finding.id) })
+  if (legacy) {
+    // Refuse what the old cap refused, so its repair attempts replay the same way. A pause can send this text to a live repair, so it states only the new rule.
+    if (checked.envelope?.status === 'done' && checked.envelope.details?.findings?.length > 5) checked.defects.push('details.findings keeps every must-fix, beside at most five should-fix and consider findings together; count only the omitted should-fix and consider findings in details.findings_omitted')
+  }
   if (reviewAssignment && checked.envelope?.status === 'done' && checked.defects.length === 0) {
     for (const { id } of checked.envelope.details.closed ?? []) {
       if (!earlierIds.has(id)) checked.defects.push(`closed finding ${id} is not in this assignment's feedback`)
@@ -561,7 +572,9 @@ async function runSeatAttempt(asked, { role, id, returnPath, tier, outwardReview
     const { defect } = await planArtifact(checked.envelope.details.plan_path)
     if (defect) checked.defects.push(defect)
   }
-  return { failure, parsed, raw, parseError, checked, turnError, turnReason, routed, repoViolation, providerKind, method, turnBefore, turnAfter, ...(outwardCheck || asked.signal ? { recording } : {}) }
+  // An old return may have omitted must-fixes unless its count is readably absent or 0.
+  const oldCount = legacy && !(object(parsed) && [undefined, 0].includes(parsed.details?.findings_omitted))
+  return { failure, parsed, raw, parseError, oldCount, checked, turnError, turnReason, routed, repoViolation, providerKind, method, turnBefore, turnAfter, ...(outwardCheck || asked.signal ? { recording } : {}) }
 }
 
 const questionFeedback = { id: 'escalate-no-question', summary: 'Name the decision needed from the operator in details.question.' }
@@ -737,6 +750,9 @@ export async function runLoop(spec, deps = {}) {
     } catch { upstream = null }
   }
   const argv = (input) => [input?.command, ...(input?.args ?? [])].join(' ')
+  // The record tags a review return's read, to tell it from one made before #2930.
+  const readText = d.readFile
+  d.readFile = async (path, encoding, review) => review ? { raw: await readText(path, encoding) } : readText(path, encoding)
   for (const [name, id] of [['runSeat', (request) => request.id], ['readFile', (path) => path], ['realpath', (path) => path], ['run', argv], ['repoState'], ['runSuite'], ['proveTests'], ['commitChanges'], ['rebaseBranch'], ['openPullRequest']]) d[name] = effects.wrap(name, d[name], { id })
   // A Stats object's methods do not survive the record.
   for (const name of ['stat', 'lstat']) {
@@ -871,7 +887,7 @@ export async function runLoop(spec, deps = {}) {
   const { open: openFindings, consider: considerFindings } = findingState
   const openDocs = (points = outwardPoints(outward, closedDocs)) => points.filter(({ id, resolved }) => id !== null && !resolved)
     .map(({ id, item }) => ({ ...item, id, outwardId: item.id, location: item.other, changed: item.location, severity: 'should-fix' }))
-  const omitted = (role, details) => Number.isSafeInteger(details.findings_omitted) && details.findings_omitted > 0 ? [{ id: 'findings-omitted', role, count: details.findings_omitted, summary: `The ${role} listed ${details.findings.length} findings and omitted ${details.findings_omitted} more; fix the listed ones and check the same code for the omitted ones.` }] : []
+  const omitted = (role, details) => Number.isSafeInteger(details.findings_omitted) && details.findings_omitted > 0 ? [{ id: 'findings-omitted', role, count: details.findings_omitted, summary: `The ${role} listed ${details.findings.length} findings and omitted ${details.findings_omitted} more${details[UNSORTED_OMISSIONS] ? '' : ' should-fix or consider findings, none a must-fix'}; fix the listed ones and check the same code for the omitted ones.` }] : []
   for (const finding of priorFindings) mergeReviewFindings(findingState, importedTechFindings.has(finding) ? 'tech-lead' : 'reviewer', { findings: [finding] }, { seed: true })
   mergeReviewFindings(findingState, 'reviewer', { findings: reviewerShouldFixes }, { seed: true })
   if (isFinish) mergeReviewFindings(findingState, 'tech-lead', {
@@ -1369,6 +1385,8 @@ export async function runLoop(spec, deps = {}) {
           return { ...outcome, id }
         }
         const firstBefore = latest.turnBefore
+        // A repair keeps the count of the return it corrects, so an old count stays unsorted.
+        let unsorted = latest.oldCount
         for (;;) {
           await observe(latest)
           if (checkHead) {
@@ -1387,6 +1405,7 @@ export async function runLoop(spec, deps = {}) {
           } else break
           boundary(context.getStore())
           latest = await attempt(asked)
+          unsorted = latest.oldCount || Boolean(asked.repair) && unsorted
         }
         let { failure, checked } = latest
         const valid = !failure && checked.defects.length === 0 && checked.envelope?.id === id
@@ -1401,6 +1420,7 @@ export async function runLoop(spec, deps = {}) {
           given = [{ id: 'open-findings-incomplete', summary: 'Resolve the blocker from the unfinished builder return; do not take a second pass over the open findings.', envelope: checked.envelope }, ...given]
         }
         firstOpenFindingsAttempt = false
+        if (unsorted && checked.envelope.details?.findings_omitted > 0) checked.envelope.details[UNSORTED_OMISSIONS] = true
         if (!reviewAssignment) last[role] = checked.envelope
         if (role === 'builder') {
           builderMark = { changed: progressed, refunded: false }
@@ -1537,6 +1557,7 @@ export async function runLoop(spec, deps = {}) {
       failure_modes: details.flatMap((detail) => detail.failure_modes),
       coverage: { read: [...new Set(details.flatMap((detail) => detail.coverage.read))], complete: details.every((detail) => detail.coverage.complete) },
     } }
+    if (details.some((detail) => detail[UNSORTED_OMISSIONS])) envelope.details[UNSORTED_OMISSIONS] = true
     last[role] = envelope
     return { envelope }
   }

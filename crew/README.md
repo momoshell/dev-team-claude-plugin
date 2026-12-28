@@ -693,13 +693,13 @@ text and notes are rewritten; issue numbers appear only on trailer lines.
 
 If a builder turn in the `build` stage leaves HEAD at a different commit, the lane stops `head-moved` before proof. The verdict records the held checkout commit (`base`) and the observed HEAD (`head`). Conflict turns are exempt.
 
-If every unproven named test timed out on the old source or the build, the loop retries proof once at twice the first budget, capped at 2^31−1 ms. The journal records both attempts. If the retry also times out, the lane stops `proof-timeout` without another builder or lead turn. The verdict observation shows each timed-out test, which side timed out, and the retry's `proofTimeoutMs`. To raise `proofTimeoutMs`, edit the external record and restart the lane from its brief. During build proof, if any unproven test has another reason, the proof stays red and builder feedback includes the timeout rows too.
+If every unproven named test timed out on the old source or the build, the loop retries proof once at twice the first budget, capped at 2^31−1 ms. A test whose build side is measured red does not count as timed out: the proof stays red and goes back to the builder. The journal records both attempts. If the retry also times out, the lane stops `proof-timeout` without another builder or lead turn. The verdict observation shows each timed-out test, which side timed out, and the retry's `proofTimeoutMs`. To raise `proofTimeoutMs`, edit the external record and restart the lane from its brief. During build proof, if any unproven test has another reason, the proof stays red and builder feedback includes the timeout rows too.
 
 The proof check records selected old-source prebuild outcomes in `result.build` as `{entry, status, reason}`, with a zero-based `proof[]` index. A failed build or `missing-prebuilt-index` can fall back to a cold run. The record remains even if the cold run proves the tests. It is separate from `rows[].build`, which describes the test on the build side. When prebuild disposal fails during a stop, `cleanup-unproven` remains the verdict reason. Its observation keeps cleanup evidence, `stoppedFor` and the original nested `observation`. `crew finish` still prints the original escalation summary and question.
 
 For a configured `proof[]` runner, after the package and test-file absence checks, `proveTests` (`crew/proof.mjs`) classifies a base build failure by the paths named in that run's stdout or stderr. A mention of the row's own test file or support path gives `base-test-uncompilable`. If only another row's path copied into the same base checkout is named, the reason stays `base-does-not-build`. If no copied path is named, the reason is `base-build-unmeasured`. Paths match as literal repo-relative strings, including within absolute paths. None of these reasons proves a test. Target selection remains the project runner's responsibility.
 
-If a configured base runner exits 0 and writes a JUnit report that proof cannot parse, the row gets `base-report-malformed`, not a base build failure. This comes before the package, test-file and named-path checks above. Those checks explain a base run that failed; this runner reported success. A written report rules out both absence exceptions regardless of exit code. The row records `reportBytes` (the file size in bytes) and `reportHead` (the first 500 characters). The temporary report is deleted after proof.
+If a configured base runner exits 0 and writes a JUnit report that proof cannot parse (one that is not valid UTF-8, whose XML declaration names another encoding or XML 1.1, with a testcase anywhere other than directly in a suite, or with a `failure`, `error` or `skipped` element wrapped inside another element of its testcase, included), the row gets `base-report-malformed`, not a base build failure. This comes before the package, test-file and named-path checks above. Those checks explain a base run that failed; this runner reported success. A written report rules out both absence exceptions regardless of exit code, and so does a report that cannot be read. The row records `reportBytes` (the file size in bytes) and `reportHead` (the first 500 characters). The temporary report is deleted after proof.
 
 If every unproven row has no base state, has either of these two reasons and is green on the build, the proof is unmeasured. A proof with at least 30 seconds of sleep credit runs once more first, as a red one does. If the lane's fast checks fail on the base, it stops `base-red` instead. Otherwise it stops with no builder turn: `base-report-malformed` if all unproven rows carry that reason, `base-build-unmeasured` otherwise, including when the reasons are mixed. If any unproven row fails the stop conditions, normal proof handling continues.
 
@@ -956,6 +956,86 @@ together to the cold checkout; setup and cleanup failures are not bypassed. Buil
 use the effective `proofTimeoutMs`. Only the qualifying
 timeout retry re-prepares at the doubled, capped budget. There is no build-side
 prebuild.
+
+#### Reusing an old-source result
+
+Within one run of a lane, a proof reuses a named test's old-source result while
+its inputs are unchanged: the resolved old-source commit, the test's file and
+title, the paths, bytes and permission bits of the test file and its `support`
+files, the first matching `proof[]` entry, `worktreeSetup`, and, for a row that
+runs any of those commands, the bytes and permission bits of every file under the
+project directory except crew's own CI learning record with its claim and
+temporary files. The named files
+copied into the same old-source checkout, and the entry setups run there, must
+be the same too, with none added or removed. Rows whose entry has `build` share
+a checkout per entry and all other rows share one, so naming or editing one test
+file can measure its neighbours again. Only a result that proved the test is
+kept: red, `base-package-absent` or `base-test-absent`. Green, unmeasured,
+timed-out, cancelled and malformed runs are measured again, as is an absence
+whose `list` command was unmeasured or cancelled. A Node row is not kept either
+when the old-source runner output has a line that cannot be read or an event
+with its title cannot be placed in a file. A proof that credited any host
+sleep, or could not read the clock, at any point of the attempt (setup, prebuild, tests or checkout
+removal) keeps none of its new results; what an earlier proof kept stays. A proof
+that fails as a whole (in setup, the runner or checkout cleanup) keeps none
+either. When a failed prebuild puts its rows in the shared checkout, every row
+there is measured again and nothing from that checkout is kept. A row is also
+measured again when its inputs, or the files of another row in its checkout,
+cannot be read (a symlink in the project directory, for one).
+
+The commands are `worktreeSetup`, the setups of the row's checkout and the
+entry's `run`, `build` and `list`. They are checked on the arguments they expand
+to, title included, and a row is measured again when a path cannot be shown to
+be inside the checkout or project directory:
+
+- a `/` that does not continue a relative path (`/x`, `@/x`, `cc -I/opt`, `$x/y`);
+- a `..` segment or a `~`;
+- text joined to `{projectDir}` (`{projectDir}-shared/x`, `a/{projectDir}`);
+- a `$` or backtick in the command as written;
+- the path of a symlink tracked in the old-source commit, or a path through one,
+  or a link list Git could not give.
+
+Each path those arguments can name is also resolved in the prepared checkout, as
+each command starts and ends and again before a result is kept, from the checkout
+root and from every directory the arguments name (`env -C ui`). When one resolves
+outside the checkout and project directory (a link that setup installed, or a
+virtual environment's interpreter), nothing from that checkout is kept. The same
+holds for an argument that can name more than 10,000 paths, such as a long
+comma-separated title inside an option.
+
+The check reads text, so some inside paths are refused too. Tools found on
+`PATH` and files a script opens by itself are not compared. Neither is a tracked
+link the command reaches without spelling it, such as Node resolving an
+extensionless path, or a path relative to a directory no argument names.
+
+The build side always runs, also when the old-source run timed out. A proof
+where every test has a reusable result creates and prepares no old-source
+checkout. With only some, only the others run on the old source, and a checkout
+they need still gets every file and setup it would have had. The Node runner
+still selects by file, and a reused title keeps its earlier result and location.
+While a run holds a result measured on the builder's base, the loop does not
+prepare checkouts alongside the builder before it knows the test names.
+
+The result lives in memory. A new run, `crew finish` and a resumed lane measure
+again, and a replan or a mechanical lane's restart drops it. Each proof `check` row
+carries `proofId`; each of its rows carries `oldSource` (`measured`,
+`reused` or `not-run`) and, when reused, `measuredBy`, the `proofId` that
+measured it. A row that could not reuse for a reason other than a changed input,
+or whose proving result was measured here but not kept, so that the next proof
+measures it again, also carries `oldSourceReason`: `project-dir-unreadable`,
+`inputs-unreadable`, `base-unresolved`, `command-expands` (a `$` or backtick),
+`path-not-covered`, `tracked-link`, `links-unlisted`, `absence-unconfirmed` (the
+absence could not be checked again, or a manifest was added), `sleep-credited`,
+`prebuild-failed` or `prebuild-scripts-changed`. A row has one, the first found.
+A refusal found at lookup is set before anything runs, so it can sit beside an
+old-source result that did not prove the test. Otherwise none is set for a
+changed input, a result that did not prove the test, a row rejected with its own
+`reason`, an absence whose `list` command was unmeasured or cancelled, or a
+proof that failed as a whole without sleep credit. `baseSeconds` and
+`buildSeconds` are the command time of each side, `null` for a side that ran
+nothing. `baseSeconds` includes the checkout, setup and prebuild this proof used;
+a prebuild runs alongside the builder, so it can exceed the row's `seconds`. The
+commit and PR body mark a reused old-source result.
 
 ### Suite Git state
 

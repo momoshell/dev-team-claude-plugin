@@ -98,7 +98,10 @@ reports it as invalid, calibrate one.
    `worktreeSetup` can use an absolute script path or `{projectDir}`, such as
    `node {projectDir}/suite.mjs`. Crew expands the token when starting the
    command, without changing its working directory. The project directory
-   cannot contain whitespace.
+   cannot contain whitespace. In proof and `worktreeSetup` commands, prefer
+   `{projectDir}/...` or checkout-relative paths: an absolute path there makes
+   the row measure the old source in every proof. See
+   [reusing an old-source result](../../crew/README.md#reusing-an-old-source-result).
 2. Write a draft JSON file outside the checkout. Set `suite` to that command and
    `proof` to an array of runner entries. Node's built-in test runner is the
    default for JavaScript tests, so use `proof: []` if it covers all proof tests.
@@ -317,8 +320,10 @@ reports it as invalid, calibrate one.
    it takes literal arguments except for `{projectDir}`, with no title, file or report substitutions. It
    runs after `worktreeSetup` and before named tests are copied. `run` must pick
    up new or changed tests, recompiling as needed rather than replaying an old
-   binary. Proof waits for build results only for entries selected by the
-   named tests. Crew skips or cancels setup and builds for unselected entries,
+   binary. Once a run holds a reusable old-source result for the base, nothing
+   is prebuilt before the test names are known, and an entry whose named tests
+   all reuse a result is not built. Proof waits for build results only for
+   entries selected by the named tests with no reusable result. Crew skips or cancels setup and builds for unselected entries,
    but does not cancel a worktree add in progress. Proof and lane stops wait for
    that add to finish or reach `proofTimeoutMs`. Unconsumed builds started before
    test selection can survive builder retries on the same base; a base move or

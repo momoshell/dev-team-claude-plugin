@@ -146,7 +146,7 @@ test('a timed-out runner row is unmeasured on its own and the remaining rows are
     assert.equal(result.status, 'red'); assert.equal(result.reason, 'proof-unproven')
     assert.deepEqual(result.rows[0][side], { state: null, reason: 'timeout' })
     assert.equal(result.rows[0].reason, 'timeout'); assert.equal(result.rows[0].proven, false)
-    assert.deepEqual(result.rows[0][side === 'base' ? 'build' : 'base'], side === 'base' ? { state: null, reason: 'not-run' } : { state: 'red', reason: null })
+    assert.deepEqual(result.rows[0][side === 'base' ? 'build' : 'base'], { state: side === 'base' ? 'green' : 'red', reason: null })
     assert.equal(result.rows[1].proven, true); assert.equal(result.rows[1].reason, null)
     assert.equal(git(cwd, 'worktree', 'list').trim().split('\n').length, 1)
   }
@@ -804,8 +804,7 @@ test('a timed-out test file is unmeasured on its own rows and rows in other file
     for (const row of result.rows.slice(0, 2)) {
       assert.deepEqual(row[side], { state: null, reason: 'timeout' })
       assert.equal(row.reason, 'timeout'); assert.equal(row.proven, false)
-      if (side === 'base') assert.deepEqual(row.build, { state: null, reason: 'not-run' })
-      else assert.deepEqual(row.base, { state: 'green', reason: null })
+      assert.deepEqual(row[side === 'base' ? 'build' : 'base'], { state: 'green', reason: null })
     }
     assert.equal(result.rows[2].proven, true); assert.equal(result.rows[2].reason, null)
     assert.equal(git(cwd, 'worktree', 'list').trim().split('\n').length, 1)

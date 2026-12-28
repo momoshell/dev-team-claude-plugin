@@ -9,7 +9,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { runAcpSeat } from './acp/seat.mjs'
 import { addSleepCredit } from './host-sleep.mjs'
-import { DEFAULT_WAIT_S, LANE, REPO_VIOLATIONS, REVIEW_DIFF_FLAGS, within } from './lane-core.mjs'
+import { DEFAULT_WAIT_S, LANE, REPO_VIOLATIONS, REVIEW_DIFF_FLAGS } from './lane-core.mjs'
 import { openMemory, renderSection } from './memory.mjs'
 import { acpProviderFailureKind, acpTextReset, providerRetryDecision, PROVIDER_RETRY_TOTAL_WAIT_MS } from './acp/provider.mjs'
 import { runLoop } from './loop.mjs'
@@ -42,7 +42,7 @@ function recordState(leanDir, sessionFiles) {
 }
 
 // The P2 shape this turn must write; the role's own detail keys, with the issued role and id.
-function exampleEnvelope(role, id, tier, testsRequired, outwardReview) {
+function exampleEnvelope(role, id, tier, testsRequired, outwardReview, outwardBatch) {
   const review = {
     verdict: 'changes-needed',
     findings: [{ id: 'R1', severity: 'must-fix', location: 'path/to/file.mjs:10', summary: 'what breaks', trigger: 'the concrete state that breaks it', start_line: 10, end_line: 10, uncertain: 'what was not verified' }],
@@ -64,6 +64,7 @@ function exampleEnvelope(role, id, tier, testsRequired, outwardReview) {
       ...(tier === 'mechanical' ? { subject: 'docs(crew): correct a lane brief typo' } : {}),
       ...(testsRequired === false ? {} : { tests: [{ file: '<repo-relative test file>', title: '<exact test title>' }] }),
       notes: '<what you did not test, the guards you relied on, the checks you ran>',
+      ...(outwardBatch ? { outwardAnswers: [{ id: outwardBatch.items[0].id, result: 'fixed', file: '<repo-relative test file>', title: '<exact test title>', input: '<what the test feeds in>', writer: '<path:line of the production code that writes the input>' }] } : {}),
     },
     reviewer: outwardReview ? { items: [{ id: 'O1', kind: 'docs', location: 'src/file.mjs:10', other: 'README.md:20', summary: 'what disagrees', fix: 'what to correct' }] } : review,
     'tech-lead': review,
@@ -72,22 +73,35 @@ function exampleEnvelope(role, id, tier, testsRequired, outwardReview) {
   return { role, id, status: 'done', summary: '<one line>', details }
 }
 
+// The outward items a builder owes answers for. A repair turn runs in a fresh session, so it gets them too.
+const outwardSection = ({ runner, items }) => ['', '## Outward items to answer',
+  'Each item below was found by the outward review. Nothing has checked it. Before you change production code for an item, write one standalone test that fails because of it and run it. Then fix the item.',
+  'Save the exact bytes of that test to the item\'s candidate path. Remove the copy you ran in the checkout unless your charter calls for a lasting test. Code runs the saved bytes on the tree from before the fix, where the test must be red, and again on the fixed tree.',
+  runner,
+  ...items.map(({ id, item, candidate }) => JSON.stringify({ id, candidate, item })),
+  'details.outwardAnswers has exactly one entry for every id above, with all values as nonblank strings:',
+  '- {id, result: "fixed", file, title, input, writer}: file is where the test runs, title is its exact name, writer is the path:line of the production code that writes the input or takes it in from outside.',
+  '- {id, result: "untested", reason, writer}: you fixed the item and could not write a test for it.',
+  '- {id, result: "left", reason, citation}: you did not fix it. reason is no-writer (no production code writes the input or takes it in from outside), item-wrong, or unreachable-by-test. citation is a path:line.']
+
 // A repair turn: the work is done and its return file failed validation. Names the defects and the
-// path, and asks for nothing but a corrected envelope there.
+// path, and asks for a corrected envelope there, plus any outward item work the defects name.
 function repairPromptFor({ request, spec }) {
-  const { role, id, returnPath, repair } = request
+  const { role, id, returnPath, repair, outwardBatch } = request
   return [
-    'Your envelope was refused. Do not redo the assignment and do not edit any other file.',
+    outwardBatch ? 'Your envelope was refused. Do not redo the assignment. For an outward item named in the defects you may test and fix it and write its candidate file; edit nothing else.'
+      : 'Your envelope was refused. Do not redo the assignment and do not edit any other file.',
     '',
     '## Defects',
     ...repair.defects.map((defect) => `- ${defect}`),
+    ...(outwardBatch ? outwardSection(outwardBatch) : []),
     '',
     '## Return',
     'Read the existing file at the return path below and keep its completed results. Write only a corrected',
     'P2 envelope, as JSON, to that same path; nothing else you write counts as your return.',
     `Envelope id: ${id}`,
     `Return path: ${returnPath}`,
-    JSON.stringify(exampleEnvelope(role, id, request.tier ?? spec.tier, request.testsRequired), null, 2),
+    JSON.stringify(exampleEnvelope(role, id, request.tier ?? spec.tier, request.testsRequired, false, request.outwardBatch), null, 2),
     'status is done, insufficient or escalate; use insufficient or escalate instead of faking a done.',
     '',
   ].join('\n')
@@ -104,12 +118,7 @@ function assignedPathspecs(paths) {
 }
 
 export function promptFor({ request, spec, source, charters, body, section }) {
-  const { role, id, returnPath, brief, planPath, feedback, reviewAssignment, reviewBase, outwardReview, outwardCheck } = request
-  if (outwardCheck) return [body, '## Item', JSON.stringify(outwardCheck.item), '',
-    `Checkout: ${outwardCheck.cwd}`, outwardCheck.runner, '', '## Return',
-    `Envelope id: ${id}`, `Return path: ${returnPath}`, 'Write only this JSON envelope to the return path. Use the fields for your verdict as described above.',
-    JSON.stringify({ role, id, status: 'done', summary: '<one line>', details: { verdict: 'unverified', evidence: '<what you tried>' } }, null, 2), '',
-  ].join('\n')
+  const { role, id, returnPath, brief, planPath, feedback, reviewAssignment, reviewBase, outwardReview, outwardBatch } = request
   const partPaths = reviewAssignment?.paths
   const pathspecs = assignedPathspecs(partPaths)
   const scopedGit = (command, fallback) => pathspecs ? `${command} -- ${pathspecs}` : fallback
@@ -218,6 +227,7 @@ export function promptFor({ request, spec, source, charters, body, section }) {
     '## Feedback',
     JSON.stringify(feedback ?? []),
     ...(request.importedBlockers?.length ? ['', '## Imported blockers', 'Context only, not Feedback: blockers an earlier pass recorded, which this finish fixes. Their IDs are in use; give a new finding a new ID.', JSON.stringify(request.importedBlockers)] : []),
+    ...(outwardBatch ? outwardSection(outwardBatch) : []),
     '',
     '## Return',
     'This ACP turn has no submit_envelope tool. When the work is done, write your envelope as JSON',
@@ -226,7 +236,7 @@ export function promptFor({ request, spec, source, charters, body, section }) {
     `Envelope id: ${id}`,
     `Return path: ${returnPath}`,
     `Task directory: ${spec.taskDir}`,
-    JSON.stringify(exampleEnvelope(role, id, request.tier ?? spec.tier, request.testsRequired, outwardReview), null, 2),
+    JSON.stringify(exampleEnvelope(role, id, request.tier ?? spec.tier, request.testsRequired, outwardReview, outwardBatch), null, 2),
     outwardReview ? 'Use status done for a completed report, including an empty list. Do not report a verdict.'
       : 'status is done, insufficient or escalate; use insufficient or escalate instead of faking a done.',
     '',
@@ -258,17 +268,13 @@ export async function runLean(spec, deps = {}) {
   const prompts = new Map()
   const activeSessions = new Map()
   const runSeat = async (request, { emit, terminating }) => {
-    const { role, id, outwardCheck } = request
-    let recording = outwardCheck || request.signal ? { teardown: 'not-started' } : undefined
+    const { role, id } = request
+    let recording = request.signal ? { teardown: 'not-started' } : undefined
     const credit = {}
     try {
     const { definition, source, charters, memory } = definitionFor(request, request.tier ?? spec.tier, d, spec.roster?.snapshot ?? spec.roster?.overrides)
     const cost = definition.agent === 'pi' ? { cost: null, cost_reason: 'not-reported' } : {}
     recording = { ...recording, definition, ...cost }
-    if (outwardCheck) {
-      const lane = realpathSync(spec.cwd), scratch = realpathSync(outwardCheck.cwd)
-      if (role !== 'reviewer' || scratch !== outwardCheck.cwd || scratch === lane || within(lane, scratch) || within(scratch, lane)) throw new Error('outward check requires a separate canonical checkout')
-    }
     let sectionText = ''
     if (!request.repair) {
       if (memory === true) {
@@ -295,7 +301,7 @@ export async function runLean(spec, deps = {}) {
       prompt += `\n## Wait limit restart\n${cut} Its partial changes remain in the worktree. A long-running command may have been killed. You must return before the ${waitS}-second wait limit.\n`
     }
     if (request.rerun) prompts.delete(baseStem)
-    else if (!outwardCheck) prompts.set(baseStem, { prompt, wait_s: definition.wait_s ?? DEFAULT_WAIT_S })
+    else prompts.set(baseStem, { prompt, wait_s: definition.wait_s ?? DEFAULT_WAIT_S })
     // Keep sibling directory creation out of a concurrent turn's record fingerprint.
     for (const seatRole of AGENT_ROLES) d.mkdirSync(join(spec.taskDir, 'lean', seatRole), { recursive: true })
     const stem = `${baseStem}${request.rerun ? '.rerun' : ''}`
@@ -326,12 +332,10 @@ export async function runLean(spec, deps = {}) {
   async function attemptTurn({ request, role, definition, cost, credit, prompt, stem, terminating, saveRecording }, { attempts, waitedMs }) {
     const sessionFile = join(spec.taskDir, 'lean', role, attempts === 0 ? `${stem}.jsonl` : `${stem}.retry-${attempts}.jsonl`)
     // 'wx': a turn id is issued once, so an existing recording is never appended to or reused.
-    const outwardCheck = request.outwardCheck
-    const signal = outwardCheck?.signal ?? request.signal
+    const signal = request.signal
     signal?.throwIfAborted()
-    const header = `${JSON.stringify({ type: 'prompt', text: prompt, ...(outwardCheck ? { outwardCheck: true } : {}) })}\n`
+    const header = `${JSON.stringify({ type: 'prompt', text: prompt })}\n`
     d.writeFileSync(sessionFile, header, { flag: 'wx' })
-    if (outwardCheck) saveRecording({ definition, ...cost, outwardCheckIssued: true, teardown: 'not-started' })
     // runAcpSeat swallows a failed append; the first one is kept and fails the turn afterwards.
     // The relayed copy serves the muse integrity check and the tool-call count.
     let recordError = null
@@ -355,14 +359,14 @@ export async function runLean(spec, deps = {}) {
           briefPath = join(crewRoot, 'briefs', 'started', `${spec.id}.md`)
         }
         if (request.planPath?.trim()) planPath = resolve(spec.taskDir, request.planPath)
-      } else if (definition.agent === 'claude' && !outwardCheck) {
+      } else if (definition.agent === 'claude') {
         planPath = request.planPath
       }
       let turn, turnError, failed = false
       try {
         turn = await d.runAcpSeat({
           definition, taskDir: spec.taskDir, prompt, sessionFile,
-          ...(outwardCheck ? { cwd: outwardCheck.cwd, outwardCheck: true } : { cwd: spec.cwd, briefText: spec.brief }),
+          cwd: spec.cwd, briefText: spec.brief,
           ...(briefPath ? { briefPath } : {}), ...(planPath ? { planPath } : {}),
           ...(definition.agent === 'claude' ? { returnPath: request.returnPath } : {}),
           ...(signal ? { signal } : {}),
@@ -394,7 +398,7 @@ export async function runLean(spec, deps = {}) {
         } catch { /* skip malformed session lines */ }
       }
       const teardown = (turn ?? turnError)?.teardown
-      const recording = { definition, ...(outwardCheck ? { outwardCheckIssued: true, teardown } : request.signal ? { teardown: ['proven', 'not-started'].includes(teardown) ? teardown : 'unproven' } : {}), stopReason: turn?.stopReason ?? null, usage: turn?.usage ?? null, ...(!turn?.usage && (turnError?.usage_partial ?? turn?.usage_partial) ? { usage_partial: turnError?.usage_partial ?? turn.usage_partial } : {}), ...(typeof turn?.usage_reason === 'string' ? { usage_reason: turn.usage_reason } : {}), toolCalls: recordError ? null : toolIds.size, ...cost, ...credit }
+      const recording = { definition, ...(request.signal ? { teardown: ['proven', 'not-started'].includes(teardown) ? teardown : 'unproven' } : {}), stopReason: turn?.stopReason ?? null, usage: turn?.usage ?? null, ...(!turn?.usage && (turnError?.usage_partial ?? turn?.usage_partial) ? { usage_partial: turnError?.usage_partial ?? turn.usage_partial } : {}), ...(typeof turn?.usage_reason === 'string' ? { usage_reason: turn.usage_reason } : {}), toolCalls: recordError ? null : toolIds.size, ...cost, ...credit }
       // The loop needs this snapshot even if integrity checking or refusal handling throws.
       saveRecording(recording)
       checkRecordIntegrity({ fingerprint, before, sessionFiles, intact })
@@ -406,7 +410,7 @@ export async function runLean(spec, deps = {}) {
         if (!turn?.refusal) throw failure
         const kind = acpProviderFailureKind(turn?.refusal?.errorKind, turn?.refusal?.errorMessage)
         if (kind !== null) failure.providerKind = kind
-        if (request.outwardReview || outwardCheck) throw Object.assign(failure, { reason: 'acp-seat-refused' })
+        if (request.outwardReview) throw Object.assign(failure, { reason: 'acp-seat-refused' })
         if (request.signal && recording.teardown === 'unproven') throw failure
         const at = d.now()
         const reset = kind === 'rate_limit' ? acpTextReset(turn.refusal.message, at) : null
@@ -421,7 +425,6 @@ export async function runLean(spec, deps = {}) {
         if (request.returnPath) d.rmSync(request.returnPath, { force: true })
         return { recording, retry: true, waitedMs, failure }
       }
-      if (outwardCheck && turn.stopReason !== 'end_turn') throw new Error(`outward check ended with ${turn.stopReason}`)
       return { recording, retry: false, waitedMs }
     } finally { activeSessions.delete(sessionFile) }
   }

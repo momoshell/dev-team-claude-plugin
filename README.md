@@ -101,10 +101,10 @@ before its first lane.
   verbs `show`, `pause`, `finish`, `record-pr`, `closeout`, `lanes`, `inbox`, `wait`,
   `leftovers` and `steps`. Seat definitions
   live in `crew/agents/*.md`. Outward review uses the reviewer seat with its own
-  [charter](crew/agents/charters/outward.md). Fresh sessions check up to five
-  non-doc items in a disposable checkout. Alongside open should-fixes and docs,
-  the builder gets only confirmed repros whose `writer` cites where production
-  code writes the input or takes it in from the environment.
+  [charter](crew/agents/charters/outward.md). No session checks its non-doc
+  items: they go to the builder with the open should-fixes and docs. The builder
+  writes a failing test for each before fixing it, or leaves it with a reason and
+  a citation, and code reruns the saved tests.
 - **`skills/`, `commands/`** — the operating knowledge as Claude Code surfaces.
   The knowledge skills (`pr-review`, `qa-test-writing`, `test-economy`, `test-strength`, `backend-node`,
   `frontend-svelte`, `ui-design`, `ux`, `code-less`, `prose-plain`)

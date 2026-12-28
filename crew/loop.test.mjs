@@ -1,6 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { deserialize, serialize } from 'node:v8'
 import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
@@ -13,7 +15,7 @@ import { decideFinish, FinishRefusal, finishLane, main as finishMain, publishedO
 import { recordPr } from './record-pr.mjs'
 import { LOOP_REASONS, runLoop } from './loop.mjs'
 import { promptFor } from './lean.mjs'
-import { mergeReviewFindings } from './lane-core.mjs'
+import { mergeReviewFindings, passedRerun } from './lane-core.mjs'
 import { main as lanes } from './lanes.mjs'
 import { showLane } from './show.mjs'
 import { resolveAgents } from './agents.mjs'
@@ -943,6 +945,18 @@ test('a refused, unreadable, empty or stale envelope stops the lane and a lead a
   const stale = fakes({ edit: (v, r) => r.role === 'builder' ? { ...v, id: 'lane.planner.1' } : v })
   assert.deepEqual(await stale.go(), stopped('envelope-refused'))
   assert.equal(stale.calls.includes('proof'), false)
+  // An outward batch return that leaves an item out, or leaves one without its citation, goes to ordinary repair.
+  const six = [1, 2, 3, 4, 5, 6].map((n) => ({ id: `R${n}`, kind: 'reader', location: `lib.mjs:${n}`, other: `lib.mjs:${n}`, summary: `Wrong value ${n}`, fix: 'Write it' }))
+  const left = (request) => request.outwardBatch.items.map(({ id }) => ({ id, result: 'left', reason: 'item-wrong', citation: 'lib.mjs:1' }))
+  for (const [name, refused] of [['omitted', (all) => all.slice(1)], ['uncited', ([{ citation: _, ...first }, ...rest]) => [first, ...rest]]]) {
+    const run = fakes({ outwardItems: six, edit: (v, r) => r.outwardBatch
+      ? { ...v, details: { ...v.details, outwardAnswers: r.repair ? left(r) : refused(left(r)) } } : v })
+    assert.equal((await run.go()).status, 'done', name)
+    const asked = run.requests.filter(({ outwardBatch }) => outwardBatch)
+    assert.deepEqual(asked.map(({ repair }) => Boolean(repair)), [false, true], name)
+    assert.equal(asked[0].outwardBatch.items.length, 6, name)
+    assert.equal(run.seen.publish.body.match(/\(reader, left: item-wrong\): lib\.mjs:1: /g)?.length, 6, name)
+  }
 })
 
 // MUTATION: drop the changes-needed branch and the findings never reach a second build.
@@ -1140,6 +1154,23 @@ test('a lead accept releases only a valid non-done envelope and never an exhaust
   const { finish } = JSON.parse(readFileSync(join(taskDir, 'finish.json'), 'utf8'))
   assert.equal(finish.outwardSeed.batchPending, false)
   assert.deepEqual(finish.openFixes, { turns: 1, boundEnded: false })
+
+  // A held return never answers its batch's outward items: the accept is refused and the builder is asked again.
+  const item = { id: 'R1', kind: 'reader', location: 'lib.mjs:1', other: 'lib.mjs:1', summary: 'Wrong value', fix: 'Write it' }
+  const outwardSeed = { id: 'lane.reviewer.1', closedDocs: [], batchPending: true, report: { items: [item], docsIds: [], reason: null } }
+  for (const [status, start] of [['escalate', { outwardItems: [item] }], ['insufficient', { spec: finishSpec({ outwardSeed }), unseated: ['planner'], reviewPaths: [' M lib.mjs\0', 'M  lib.mjs\0'] }]]) {
+    let leads = 0
+    const owing = fakes({ ...start, lead: 'accept', edit: (v, request) => {
+      if (v.role === 'lead' && ++leads === 2) v.details = { decision: 'bounce', target: 'builder' }
+      if (!request.outwardBatch) return
+      if (!leads) Object.assign(v, { status, details: { ...v.details, ...(status === 'escalate' ? { question: 'What next?' } : {}) } })
+      else v.details.outwardAnswers = request.outwardBatch.items.map(({ id }) => ({ id, result: 'left', reason: 'item-wrong', citation: 'lib.mjs:1' }))
+    } })
+    assert.equal((await owing.go()).status, 'done', status)
+    assert.deepEqual(owing.requests.filter(({ role }) => role === 'lead').map(({ feedback }) => feedback[0].feedback.some(({ id }) => id === 'accept-owes-answers')), [false, true], status)
+    assert.deepEqual(owing.requests.filter(({ outwardBatch }) => outwardBatch).map(({ outwardBatch }) => outwardBatch.items.length), [1, 1], status)
+    assert.match(owing.rows.findLast(({ event }) => event === 'pr' || event === 'finish-ready').body ?? owing.seen.publish.body, /R1 \(reader, left: item-wrong\)/, status)
+  }
 
   const exhausted = fakes({ lead: 'accept', review: 10, bounds: { builder: 1, reviewer: 10 } })
   assert.deepEqual(await exhausted.go(), stopped('lead-escalated'))
@@ -2932,6 +2963,17 @@ test('a green finish run writes a fused report and a finish-ready row with the m
   const ready = f.rows.at(-1)
   assert.deepEqual([ready.subject, ready.reviewRounds, ready.body.includes('## Verification')], ['fix(crew): planned lane', 2, true])
   assert.equal(ready.body, report.body)
+  // An archived check-seat report renders its own states.
+  const items = ['a', 'b', 'c'].map((id) => ({ id, kind: 'reader', location: 'lib.mjs:1', other: 'lib.mjs:2', summary: `old ${id}`, fix: 'write it' }))
+  const checks = [{ verdict: 'refuted', citation: 'lib.mjs:7', evidence: 'read', turnId: 'lane.reviewer.2' },
+    { verdict: 'reproduced', turnId: 'lane.reviewer.3', evidence: 'read', repro: { artifact: 'outward-repro-3.bin', sha256: 'a'.repeat(64), file: 'repro.test.mjs', title: 'reads it', input: 'staged', writer: null, initial: { state: 'red', reason: null } } },
+    { verdict: 'unverified', reason: 'setup-failed', detail: 'no lockfile' }]
+  const outwardSeed = { id: 'lane.reviewer.1', closedDocs: [], batchPending: false, report: { items, docsIds: [], reason: null, checks } }
+  const old = fakes({ spec: finishSpec({ outwardSeed }), unseated: ['planner'] })
+  assert.equal((await old.go()).status, 'done')
+  const lines = ['refuted (not run)): lib.mjs:7: lib.mjs:1 <> lib.mjs:2: old a Fix: write it', 'reproduced, no writer named): lib.mjs:1 <> lib.mjs:2: old b Fix: write it',
+    'unverified: setup-failed: no lockfile): lib.mjs:1 <> lib.mjs:2: old c Fix: write it']
+  assert.equal(old.rows.at(-1).body.split('## Outward review\n')[1].split('\n\n')[0], lines.map((line, at) => `- ${items[at].id} (reader, ${line}`).join('\n'))
   assert.ok(report.body.includes('The lane stopped with reason mutations-survived. This report covers only this finish run.\n2 reviews in this finish run; final verdict: pass.'))
   assert.equal(BODY.includes('## Finish'), false)
   assert.equal(Object.hasOwn(ready, 'mutations'), false)
@@ -5027,4 +5069,238 @@ test("pause and return preserve the builder's uncommitted changes", async () => 
   assert.equal((await rerun()).status, 'done')
   assert.deepEqual(published, ['builder bytes\n'])
   assert.deepEqual(seats.requests.map((request) => request.role), ['planner', 'builder', 'reviewer'])
+  await oldFlowPauses()
+  await unprovenWarmPauses()
+})
+
+// The pause cancels a pending warm-up and cannot prove it dead. No later checkout of either resumed run warms again.
+async function unprovenWarmPauses() {
+  const root = scratchDir('loop-warm-pause-'), taskDir = join(root, 'task'), cwd = join(root, 'checkout'), remote = join(root, 'remote.git')
+  mkdirSync(taskDir); mkdirSync(cwd)
+  const g = (...args) => repoGit(cwd, ...args)
+  // A reftable checkout is kept cold, so the warm-up this case waits for needs the files backend.
+  execFileSync('git', ['init', '-qb', 'main'], { cwd, env: { ...process.env, GIT_DEFAULT_REF_FORMAT: 'files' } })
+  g('config', 'user.name', 'Test'); g('config', 'user.email', 'test@example.invalid')
+  writeFileSync(join(cwd, 'lib.mjs'), 'base\n'); g('add', '.'); g('commit', '-qm', 'base')
+  repoGit(root, 'init', '--bare', '-q', remote); g('remote', 'add', 'origin', remote); g('push', '-qu', 'origin', 'main'); g('checkout', '-qb', 'lane')
+  writeFileSync(join(taskDir, 'plan.md'), 'Build the lane.')
+  const source = "import { test } from 'node:test'\nimport assert from 'node:assert/strict'\nimport { readFileSync } from 'node:fs'\ntest('reads it', () => assert.equal(readFileSync(new URL('./lib.mjs', import.meta.url), 'utf8'), 'fixed\\n'))\n"
+  const warmups = [], warming = Promise.withResolvers(), rows = []
+  let want = false, pauseWhen
+  const seats = fakes({
+    spec: { cwd, taskDir, projectDir: taskDir, project: { suite: 'npm test', proof: [], outwardWarmup: `${process.execPath} {projectDir}/warm.mjs` } },
+    outwardItems: [{ id: 'R1', kind: 'reader', location: 'lib.mjs:1', other: 'lib.mjs:1', summary: 'Wrong value', fix: 'Write it' }],
+    edit: (v, request) => {
+      if (request.role !== 'builder') return
+      writeFileSync(join(cwd, 'lib.mjs'), request.outwardBatch ? 'fixed\n' : 'built\n')
+      if (request.outwardBatch) v.details.outwardAnswers = request.outwardBatch.items.map(({ id, candidate }) => {
+        writeFileSync(candidate, source)
+        return { id, result: 'fixed', file: 'repro.test.mjs', title: 'reads it', input: 'staged', writer: 'lib.mjs:1' }
+      })
+    },
+  })
+  const deps = {
+    resolveAgents: seats.deps.resolveAgents, proveTests: seats.deps.proveTests, runSuite: async () => green(),
+    openPullRequest: async () => ({ status: 'green', reason: null, pr: PR }),
+    openInvocation: () => ({ token: `w${rows.length}`, requested: () => want, close: () => {} }),
+    journal: async (row) => { rows.push(row); if (pauseWhen?.(row)) want = true },
+    run: async (input) => {
+      if (input.args[0] !== join(taskDir, 'warm.mjs')) return runSuite(input)
+      warmups.push(input.cwd)
+      warming.resolve()
+      if (!input.signal.aborted) await new Promise((wake) => input.signal.addEventListener('abort', wake, { once: true }))
+      return { ...green(), status: 'cancelled', reason: 'cancelled', cleanup: 'unproven' }
+    },
+    runSeat: async (request) => {
+      await seats.deps.runSeat(request)
+      if (request.outwardReview) {
+        // A preparation that never warms releases the seat, so the assertions below report it.
+        const bound = setTimeout(warming.resolve, 30_000)
+        await warming.promise
+        clearTimeout(bound)
+        want = true
+      }
+      writeFileSync(request.returnPath, await seats.deps.readFile(request.returnPath))
+    },
+  }
+  const paused = async (spec) => {
+    assert.equal((await runLoop(spec, deps)).reason, 'paused', JSON.stringify(rows.at(-1)))
+    want = false
+    pauseWhen = undefined
+    const path = join(taskDir, rows.findLast((row) => row.reason === 'paused').observation.continuation)
+    assert.equal(deserialize(readFileSync(path)).warmupCleanupUnproven, true)
+    return { ...seats.spec, resume: { continuation: path } }
+  }
+  // The unproven checkouts are kept on purpose; they go under this case's own directory.
+  const tmp = join(root, 'tmp'), prior = process.env.TMPDIR
+  mkdirSync(tmp)
+  try {
+    process.env.TMPDIR = tmp
+    const first = await paused(seats.spec)
+    pauseWhen = (row) => row.event === 'stage-end' && row.stage === 'build' && Boolean(row.outcome?.outward)
+    const second = await paused(first)
+    assert.equal((await runLoop(second, deps)).status, 'done', JSON.stringify(rows.at(-1)))
+    assert.equal(warmups.length, 1)
+    const { repro } = rows.find((row) => row.event === 'stage-end' && row.stage === 'outward-rerun').outcome.checks[0]
+    assert.deepEqual([repro.initial.state, repro.rerun.state], ['red', 'green'])
+  } finally { if (prior === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = prior }
+}
+
+// A check-seat record names no `oldStages` and holds no HEAD read for a finish pass whose checks were seeded.
+async function oldFlowPauses() {
+  for (const at of ['before the batch', 'after the batch', 'at the rerun', 'twice']) {
+    const root = scratchDir('loop-old-pause-'), taskDir = join(root, 'task'), cwd = join(root, 'checkout'), remote = join(root, 'remote.git')
+    mkdirSync(taskDir); mkdirSync(cwd)
+    const g = (...args) => repoGit(cwd, ...args)
+    g('init', '-qb', 'main'); g('config', 'user.name', 'Test'); g('config', 'user.email', 'test@example.invalid')
+    writeFileSync(join(cwd, 'lib.mjs'), 'base\n'); g('add', '.'); g('commit', '-qm', 'base')
+    repoGit(root, 'init', '--bare', '-q', remote); g('remote', 'add', 'origin', remote); g('push', '-qu', 'origin', 'main'); g('checkout', '-qb', 'lane')
+    writeFileSync(join(cwd, 'lib.mjs'), 'built\n'); g('commit', '-qam', 'build')
+    const source = "import { test } from 'node:test'\nimport assert from 'node:assert/strict'\nimport { readFileSync } from 'node:fs'\ntest('reads it', () => assert.equal(readFileSync(new URL('./lib.mjs', import.meta.url), 'utf8'), 'built\\n'))\n"
+    writeFileSync(join(taskDir, 'outward-repro-2.bin'), source)
+    writeFileSync(join(taskDir, 'plan.md'), 'Plan')
+    const outwardSeed = { id: 'lane.reviewer.1', closedDocs: [], batchPending: true, report: {
+      items: [{ id: 'R1', kind: 'reader', location: 'lib.mjs:1', other: 'lib.mjs:1', summary: 'Wrong value', fix: 'Write it' }], docsIds: [], reason: null,
+      checks: [{ verdict: 'reproduced', turnId: 'lane.reviewer.2', evidence: 'read', repro: { artifact: 'outward-repro-2.bin', sha256: createHash('sha256').update(source).digest('hex'),
+        file: 'repro.test.mjs', title: 'reads it', input: 'staged', writer: 'lib.mjs:1', initial: { state: 'red', reason: null } } }] } }
+    let invalid = at === 'twice', want = false, batches = 0, pauseWhen
+    const seats = fakes({ spec: { ...finishSpec({ outwardSeed, planPath: join(taskDir, 'plan.md'), mutations: [], findings: [{ ...finding, severity: 'should-fix' }] }), cwd, taskDir }, edit: (v, request) => {
+      if (!request.outwardBatch) return
+      batches++
+      if (invalid) { invalid = false; want = true; return }
+      v.details.outwardAnswers = request.outwardBatch.items.map(({ id, candidate }) => {
+        writeFileSync(candidate, source)
+        return { id, result: 'fixed', file: 'repro.test.mjs', title: 'reads it', input: 'staged', writer: 'lib.mjs:1' }
+      })
+    } })
+    const rows = []
+    const deps = {
+      resolveAgents: seats.deps.resolveAgents, proveTests: seats.deps.proveTests, runSuite: async () => green(),
+      openInvocation: () => ({ token: `t${rows.length}`, requested: () => want, close: () => {} }),
+      journal: async (row) => { rows.push(row); if (pauseWhen?.(row)) want = true },
+      runSeat: async (request) => { await seats.deps.runSeat(request); writeFileSync(request.returnPath, await seats.deps.readFile(request.returnPath)) },
+    }
+    const batched = () => rows.some((row) => row.event === 'stage-start' && row.openFindingsTurn)
+    const ended = (stage) => (row) => row.event === 'stage-end' && row.stage === stage
+    const paused = async (spec, when) => {
+      want = false
+      pauseWhen = when
+      const result = await runLoop(spec, deps)
+      assert.equal(result.reason, 'paused', `${at}: ${JSON.stringify(rows.at(-1))}`)
+      want = false
+      pauseWhen = undefined
+      const { nextStage, continuation } = rows.findLast((row) => row.reason === 'paused').observation
+      return { nextStage, path: join(taskDir, continuation) }
+    }
+    const first = await paused(seats.spec, at === 'at the rerun' ? (row) => batched() && ended('suite')(row)
+      : at === 'after the batch' ? (row) => batched() && ended('outward-rerun')(row) : ended('suite'))
+    assert.equal(first.nextStage, at === 'at the rerun' ? 'outward-rerun' : 'paths', at)
+
+    // Age the record: drop the marker, and the one HEAD read this flow adds before a seeded batch.
+    const { oldStages, log, ...record } = deserialize(readFileSync(first.path))
+    assert.equal(oldStages, -1, at)
+    const head = log.findIndex(({ key }) => key === 'run:git rev-parse HEAD')
+    assert.ok(head >= 0, at)
+    // Its saved-test run returned the old checks, not the answers this flow records.
+    const age = (row) => {
+      if (row.key !== 'outward-checks') return row
+      const { outcome, ...done } = deserialize(row.ok)
+      const checks = outwardSeed.report.checks.map((check, n) => {
+        const { tree: _, ...rerun } = outcome.checks[n].repro.rerun
+        return { ...check, repro: { ...check.repro, rerun } }
+      })
+      return { ...row, ok: serialize({ ...done, outcome: { ...outcome, checks } }) }
+    }
+    writeFileSync(first.path, serialize({ ...record, log: log.toSpliced(head, 1).map(age) }))
+
+    const seated = seats.requests.length
+    const resume = (path) => ({ ...seats.spec, resume: { continuation: path } })
+    let last = first.path
+    if (at === 'twice') {
+      const second = await paused(resume(first.path))
+      assert.equal(deserialize(readFileSync(second.path)).oldStages, record.stages.length, at)
+      last = second.path
+    }
+    assert.equal((await runLoop(resume(last), deps)).status, 'done', `${at}: ${JSON.stringify(rows.at(-1))}`)
+    const later = seats.requests.slice(seated).map(({ role, outwardBatch }) => [role, Boolean(outwardBatch)])
+    // An old batch that ran owes nothing and keeps its reused review; one that goes live owes its answers.
+    assert.deepEqual(later, at === 'before the batch' ? [['builder', true], ['reviewer', false]]
+      : at === 'twice' ? [['builder', true], ['builder', true], ['reviewer', false]] : [], at)
+    assert.equal(batches, at === 'twice' ? 2 : 1, at)
+  }
+}
+
+test('a batch resent by crew finish is measured on the tree from before it was first sent', { timeout: 120_000 }, async () => {
+  const items = ['first', 'second'].map((id) => ({ id, kind: 'reader', location: 'lib.mjs:1', other: 'lib.mjs:1', summary: `outward item ${id}`, fix: 'write it' }))
+  const source = "import { test } from 'node:test'\nimport assert from 'node:assert/strict'\nimport { readFileSync } from 'node:fs'\ntest('reads it', () => assert.equal(readFileSync(new URL('./lib.mjs', import.meta.url), 'utf8'), 'fixed\\n'))\n"
+  // The first run saves the first item's test, makes the fix and stops before its return is accepted.
+  for (const variant of ['reused', 'resaved', 'unknown']) {
+    const root = scratchDir('loop-resent-batch-'), taskDir = join(root, 'dt-lane', 'lane', 'task'), cwd = join(root, 'checkout'), remote = join(root, 'remote.git')
+    mkdirSync(taskDir, { recursive: true }); mkdirSync(cwd)
+    const g = (...args) => repoGit(cwd, ...args)
+    g('init', '-qb', 'main'); g('config', 'user.name', 'Test'); g('config', 'user.email', 'test@example.invalid')
+    writeFileSync(join(cwd, 'lib.mjs'), 'base\n'); g('add', '.'); g('commit', '-qm', 'base')
+    repoGit(root, 'init', '--bare', '-q', remote); g('remote', 'add', 'origin', remote); g('push', '-qu', 'origin', 'main'); g('checkout', '-qb', 'lane')
+    writeFileSync(join(cwd, 'lib.mjs'), 'built\n'); g('commit', '-qam', 'build')
+    const before = g('write-tree').trim()
+    writeFileSync(join(taskDir, 'plan.md'), 'Plan')
+    let first = true
+    const seats = fakes({ outwardItems: items, spec: { ...finishSpec({ planPath: join(taskDir, 'plan.md'), mutations: [], findings: [{ ...finding, severity: 'should-fix' }] }), cwd, taskDir }, edit: (v, request) => {
+      if (!request.outwardBatch) return
+      const answered = request.outwardBatch.items
+      // 'reused' saves in the resumed turn only what the stopped one did not; 'resaved' saves both again.
+      for (const [at, { candidate }] of answered.entries()) if (first ? at === 0 : variant === 'resaved' || at === 1) writeFileSync(candidate, source)
+      if (first) {
+        writeFileSync(join(cwd, 'lib.mjs'), 'fixed\n'); g('add', 'lib.mjs')
+        v.status = 'escalate'
+        v.details.question = 'Which way should the lane go?'
+        return
+      }
+      v.details.outwardAnswers = answered.map(({ id }) => ({ id, result: 'fixed', file: 'repro.test.mjs', title: 'reads it', input: 'staged', writer: 'lib.mjs:1' }))
+    } })
+    const rows = []
+    const deps = {
+      resolveAgents: seats.deps.resolveAgents, proveTests: seats.deps.proveTests, runSuite: async () => green(),
+      journal: async (row) => { rows.push(structuredClone(row)) },
+      runSeat: async (request) => { await seats.deps.runSeat(request); writeFileSync(request.returnPath, await seats.deps.readFile(request.returnPath)) },
+    }
+    assert.notEqual((await runLoop(seats.spec, deps)).status, 'done', variant)
+    first = false
+    const sent = (row) => row.event === 'stage-start' && row.stage === 'build' && row.openFindingsTurn
+    const stop = { event: 'verdict', status: 'stopped', stage: 'build', reason: 'runner-threw' }
+    const seedFrom = (journal, task, spec = seats.spec) => {
+      writeFileSync(join(task, 'lean.json'), JSON.stringify({ ...spec, taskDir: task }))
+      writeFileSync(join(task, 'planner-1.json'), JSON.stringify({ role: 'planner', id: 'lane.planner.1', status: 'done', summary: 'planned', details: { subject: 'fix(crew): planned lane', plan_path: join(task, 'plan.md'), tests: [], files_in_scope: ['lib.mjs'] } }))
+      const planned = { event: 'envelope', role: 'planner', id: 'lane.planner.1', defects: [], parsed: { status: 'done' } }
+      writeFileSync(join(task, 'journal.jsonl'), [planned, ...journal].map((row) => JSON.stringify(row)).join('\n') + '\n')
+      finishLane({ lane: 'lane', root: join(task, '..', '..', '..'), guidance: 'Resume the stopped lane.', deps: { platform: 'linux', log: () => {}, spawnDetached: () => 4242 } })
+      return JSON.parse(readFileSync(join(task, 'finish.json'), 'utf8'))
+    }
+    const history = (name, journal) => {
+      const task = join(root, name, 'dt-lane', 'lane', 'task')
+      mkdirSync(task, { recursive: true })
+      return seedFrom(journal, task).finish.outwardSeed
+    }
+    // Without a tree read before the first send, the finish seed says so rather than naming a later one.
+    const readings = variant === 'unknown' ? rows.filter((row, at) => !(row.check === 'checked-tree' && at < rows.findIndex(sent))) : rows
+    const resumed = seedFrom(readings, taskDir)
+    assert.equal(resumed.finish.outwardSeed.batchTree, variant === 'unknown' ? null : before, variant)
+    const stoppedRows = rows.length
+    assert.equal((await runLoop(resumed, deps)).status, 'done', `${variant}: ${JSON.stringify(rows.at(-1))}`)
+    const checks = rows.findLast((row) => row.event === 'stage-end' && row.stage === 'outward-rerun').outcome.checks
+    const initial = variant === 'unknown' ? { state: null, reason: 'pre-fix-tree-unknown' } : { state: 'red', reason: null }
+    assert.deepEqual(checks.map(({ repro }) => [repro.tree, repro.initial, repro.rerun.state]),
+      Array(2).fill([variant === 'unknown' ? undefined : before, initial, 'green']), variant)
+    // An item resolves only on a test that was red before the fix and is green after it.
+    assert.deepEqual(checks.map(passedRerun), Array(2).fill(variant !== 'unknown'), variant)
+    if (variant !== 'resaved') continue
+    // The first send wins over a later one, and the tree goes with the batch once it completes.
+    const again = rows.findIndex((row, at) => at >= stoppedRows && sent(row))
+    assert.equal(rows[again].owesAnswers, true)
+    assert.notEqual(rows.slice(stoppedRows, again).findLast((row) => row.check === 'checked-tree').result.stdout.trim(), before)
+    const twice = history('twice', [...rows.slice(0, again + 1), stop])
+    assert.deepEqual([twice.batchPending, twice.batchTree], [true, before])
+    const completed = history('completed', [...rows.slice(0, rows.findIndex((row, at) => at > again && row.event === 'stage-end' && row.stage === 'build') + 1), stop])
+    assert.deepEqual([completed.batchPending, 'batchTree' in completed], [false, false])
+  }
 })

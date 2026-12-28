@@ -336,7 +336,7 @@ function laneContext({ arms, role, laneTaskDir, workdir, cell, deps, requirePlan
 }
 
 export async function runAcpSeat(input) {
-  if (!input.outwardCheck && !input.signal) return runSeat(input)
+  if (!input.signal) return runSeat(input)
   let teardown = 'not-started'
   const mark = (value) => Object.assign(value, { teardown })
   try { return mark({ ...await runSeat(input, (outcome) => { teardown = outcome }) }) } catch (error) {

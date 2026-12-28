@@ -12,11 +12,9 @@ This skill is **measured, not asserted**: every ordering rule cites its exhibit
 from the b152 register, and rules without an exhibit are listed as such in
 `references/evidence.md`. This skill is the knowledge layer; the
 `review-procedure` skill is the `/review` procedure. Ordinary lane reviewer
-and tech-lead prompts include the do-not-flag list. The outward review and
-one-item check prompts do not. The loop checks up to five non-doc items in a
-disposable checkout. Only confirmed repros whose `writer` cites where
-production code writes the input or takes it in from the environment join open
-should-fixes and docs for the builder.
+and tech-lead prompts include the do-not-flag list. The outward review prompt
+does not. Every non-doc outward item goes to the builder with the open
+should-fixes and docs, and no session checks it first.
 
 ## Routing
 

@@ -38,6 +38,9 @@ export function effectLog(record) {
     queues.get(row.key).push({ at, row })
   }
   let replaying = Boolean(record), scheduled = false
+  // How many of the record's stages the retired check-seat flow ran: all of them when the record does not say,
+  // none (-1) for a run that began in the builder-first flow. A later pause carries it on.
+  const oldStages = record ? record.oldStages ?? record.stages.length : -1
   // Release results in the order they first completed, one per turn of the event loop.
   const schedule = () => {
     if (scheduled || !waiting.size) return
@@ -60,6 +63,10 @@ export function effectLog(record) {
   }
   return {
     get replaying() { return replaying },
+    // What a replay still has ahead: the stages that ran, then the one the pause refused.
+    get ahead() { return replaying ? [...record.stages.slice(stages.length), record.pausedStage] : [] },
+    // How many of the stages ahead the check-seat flow ran, or null when this point of the run is not its replay.
+    get oldAhead() { return replaying && stages.length <= oldStages ? oldStages - stages.length : null },
     live() { replaying = false },
     wrap(name, effect, { id } = {}) {
       return (...args) => {
@@ -105,7 +112,7 @@ export function effectLog(record) {
     },
     entered: (name) => { stages.push(name) },
     // Taken when the pause is latched: nothing that happens while the run stops belongs to the record.
-    snapshot: () => ({ log: [...log], stages: [...stages] }),
+    snapshot: () => ({ log: [...log], stages: [...stages], oldStages }),
   }
 }
 

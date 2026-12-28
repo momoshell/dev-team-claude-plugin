@@ -14,7 +14,7 @@ const work = {
   lead: ['Review', 'Deciding how the lane should continue', 'Lead deciding'],
   'outward-review': ['Final review', 'Looking for problems beyond the change', 'Final review'],
   'outward-check': ['Final review', 'Testing the problems the final review reported', 'Testing findings'],
-  'outward-rerun': ['Final review', 'Retesting confirmed problems after the fix', 'Retesting'],
+  'outward-rerun': ['Final review', 'Running the saved tests for reported problems', 'Retesting'],
   commit: ['Pull request', 'Recording the change', 'Committing'], publish: ['Pull request', 'Publishing the pull request', 'Publishing'],
   'republish-checkout': ['Pull request', 'Preparing to update the pull request', 'Preparing the update'],
   ci: ['CI', 'Waiting for CI on the pull request', 'Waiting for CI'],
@@ -193,20 +193,23 @@ function outwardEvidence(rows, limit, before = rows.length) {
     if (row.event === 'stage-end' && ['outward-check', 'outward-rerun'].includes(row.stage) && Array.isArray(row.outcome?.checks)) {
       const end = row.outcome
       if (reportId && end.outwardId === reportId) checks = end.checks
-      for (const check of end.checks) if (text(check?.turnId)) issued.add(check.turnId)
+      for (const check of end.checks) if (!check?.answer && text(check?.turnId)) issued.add(check.turnId)
     }
+    // Builder answers arrive on the batch's build stage and are no capped checker attempt.
+    const answered = row.event === 'stage-end' && leanBuildStage(row.stage) && row.outcome?.outward
+    if (reportId && answered?.outwardId === reportId && Array.isArray(answered.checks)) checks = answered.checks
   }
   if (!Array.isArray(report?.items) || report.items.some((item) => !text(item?.summary))) return null
   let doc = 0, nonDoc = 0
   const points = report.items.map((item) => item.kind === 'docs'
     ? { item, docId: list(report.docsIds)[doc++] }
     : { item, check: checks?.[nonDoc], slot: nonDoc++ })
-  const total = Math.min(nonDoc, available)
+  const total = checks?.some((check) => check?.answer) ? 0 : Math.min(nonDoc, available)
   const attempts = [...interim.values()].slice(0, total)
   // Interim reports precede scratch verification; only the stage-end checks are results.
   const tested = checks ? Math.min(total, new Set(checks.map((check) => check?.turnId).filter(text)).size) : null
   const results = points.flatMap(({ item, slot, check }) => {
-    if (slot == null) return []
+    if (slot == null || check?.answer) return []
     if (check?.reason === 'over-limit' || (!checks && slot >= total)) return [{ summary: item.summary, ...notTested, slot }]
     if (!check) return []
     return [{ summary: item.summary, ...verdictState(check.verdict), detail: check.reason, slot }]
@@ -218,17 +221,44 @@ function outwardEvidence(rows, limit, before = rows.length) {
     meter: Array.from({ length: total }, (_, i) => i < (tested ?? 0) ? 'Tested' : i < reported ? 'Reported' : i === (tested ?? reported) ? 'Next' : 'Pending') }
 }
 
-const rerunNotGreen = (check) => Boolean(check?.repro?.rerun) && check.repro.rerun.state !== 'green'
+// A builder's test resolves its item only when it was measured red before the fix and green after it.
+const passedCheck = (check) => check?.repro?.rerun?.state === 'green' && (!check.answer || check.repro.initial?.state === 'red')
+// A builder's saved test is held to that rule; a left or untested answer has none. A check seat's repro is held to its rerun.
+const rerunNotPassed = (check) => check?.answer ? check.answer === 'fixed' && !passedCheck(check) : Boolean(check?.repro?.rerun) && check.repro.rerun.state !== 'green'
+// The pre-fix run is reported first: only a test that was red there can be still failing.
+const answerLabel = ({ answer, repro }) => answer === 'left' ? 'Left' : answer === 'untested' ? 'Fixed without a test'
+  : repro?.initial?.state === 'green' ? 'Not reproduced' : repro?.initial?.state === null ? 'Not measured before the fix'
+    : repro?.rerun?.state === 'red' ? 'Still failing' : 'Fixed, not measured'
 const failedReruns = (outward) => list(outward?.points).flatMap(({ item, slot, check }) => {
-  if (!rerunNotGreen(check)) return []
-  const { rerun } = check.repro
+  if (!rerunNotPassed(check)) return []
+  const { initial, rerun } = check.repro
+  const redBefore = !check.answer || initial?.state === 'red'
   return [{ slot, summary: item.summary,
-    label: rerun.state === 'red' ? 'Still failing' : 'Rerun not measured', tone: rerun.state === 'red' ? 'fail' : 'quiet', detail: rerun.reason }]
+    label: !redBefore ? answerLabel(check) : rerun?.state === 'red' ? 'Still failing' : 'Rerun not measured',
+    tone: redBefore && rerun?.state === 'red' ? 'fail' : 'quiet', detail: initial?.state === null ? initial.reason : rerun?.reason }]
 })
+
+// The tree of the commit the latest finish report or PR describes; null before either is recorded.
+function publication(rows) {
+  let rebased, published, head = null
+  for (const row of rows) {
+    if (row.event === 'stage-end' && row.stage === 'rebase' && row.outcome?.status === 'green') rebased = row.outcome.head
+    else if (row.event === 'stage-end' && row.stage === 'publish') published = row.outcome?.head
+    else if (row.event === 'finish-ready') head = row.head
+    else if (row.event === 'pr') head = row.head ?? head ?? published ?? rebased
+    else if (row.event === 'check' && row.check === 'push' && row.result?.status === 'green') head = row.result.head
+  }
+  if (head === null) return null
+  const reading = rows.findLast((row) => row.event === 'check' && row.check === 'outward-published-tree' && head && row.head === head)
+  return { tree: reading?.result?.status === 'green' ? text(reading.result.stdout)?.trim() : undefined }
+}
+// A rerun that names its tree counts for a publication only when that commit's tree was read and matches.
+const stalePass = (check, latest) => !latest || !passedCheck(check) || check.repro.rerun.tree === undefined || check.repro.rerun.tree === latest.tree ? null
+  : latest.tree ? 'Passed on an earlier tree' : 'Published tree not measured'
 
 function journalNotes(rows, limit, before = rows.length) {
   const reviews = new Map(), findings = new Map(), blockers = new Map(), closedDocs = new Set()
-  let measured = false, builder = [], publication, fixing = false
+  let measured = false, builder = [], recordedPr, fixing = false
   for (let i = 0; i < before; i++) {
     const row = rows[i]
     const reviewStage = row.stage === 'review' ? 'reviewer' : row.stage === 'second-review' ? 'tech-lead' : null
@@ -245,14 +275,14 @@ function journalNotes(rows, limit, before = rows.length) {
       const notes = text(row.outcome.envelope.details?.notes)
       measured = true
       if (row.outcome.openFindingsFix || fixing) { if (notes) builder.push(notes) }
-      else if (!publication) builder = notes ? [notes] : []
+      else if (!recordedPr) builder = notes ? [notes] : []
     }
     if (row.event === 'finish-ready') {
       measured = true
       const recorded = text(row.builderNotes?.text)
       if (recorded) builder = [recorded]
     }
-    if (row.event === 'pr') publication = row
+    if (row.event === 'pr') recordedPr = row
     const reused = row.event === 'review-reused' && row.role === 'tech-lead' && row.verdict === 'pass' && Array.isArray(row.findings)
     if (!reused && !(row.event === 'verdict' && row.status === 'reviewed')) continue
     const role = row.role ?? 'reviewer', review = reviews.get(role)
@@ -275,13 +305,17 @@ function journalNotes(rows, limit, before = rows.length) {
     }
   }
   const outward = outwardEvidence(rows, limit, before)
+  const latest = publication(rows.slice(0, before))
+  // The batch starting at `before` owes every non-doc item, whatever a check seat had found.
+  const owesAnswers = rows[before]?.owesAnswers === true
   const outwardNotes = outward?.points.filter(({ docId, check }) => docId ? !closedDocs.has(docId)
-    : check?.verdict !== 'refuted' && check?.repro?.rerun?.state !== 'green') ?? []
+    : owesAnswers || (check?.verdict !== 'refuted' && (!passedCheck(check) || stalePass(check, latest) !== null))) ?? []
   return { measured: measured || outward != null, blockers: [...blockers.values()].flat(),
     openFixes: [...[...findings.values()].filter(({ severity }) => severity === 'should-fix').map(({ summary }) => summary),
-      ...outwardNotes.filter(({ docId, check }) => docId || (check?.verdict === 'reproduced' && text(check.repro?.writer) && !check.repro.rerun)).map(({ item }) => item.summary)],
+      ...outwardNotes.filter(({ docId, check }) => docId || owesAnswers || (check?.verdict === 'reproduced' && text(check.repro?.writer) && !check.repro.rerun)).map(({ item }) => item.summary)],
     notes: [...[...findings.values()].map(({ role, summary }) => ({ label: leanLabel(role), summary })),
-      ...outwardNotes.map(({ item, docId, check }) => ({ label: `Final review · ${docId ? 'Docs' : check?.reason === 'over-limit' ? 'Not tested' : check ? verdictState(check.verdict).label : 'Result not recorded'}`, summary: item.summary })),
+      ...outwardNotes.map(({ item, docId, check }) => ({ label: `Final review · ${docId ? 'Docs' : stalePass(check, latest) ?? (check?.answer ? answerLabel(check) : check?.reason === 'over-limit' ? 'Not tested' : check ? verdictState(check.verdict).label : 'Result not recorded')}`,
+        summary: check?.answer === 'left' ? `${item.summary} (left: ${check.reason}; ${check.citation})` : item.summary })),
       ...builder.map((summary) => ({ label: 'Builder', summary }))] }
 }
 
@@ -405,9 +439,9 @@ export function leanColumns(rows) {
 
 const batchStage = (name) => name === 'outward-check' || name === 'outward-rerun'
 // A final review batch ends 'done' whatever it found. It passes when every finding was ruled out, and a
-// rerun after a fix passes when every repro it ran is green. Without its recorded checks it has not passed.
+// rerun after a fix passes when rerunNotPassed holds for none of its checks. Without its recorded checks it has not passed.
 const batchPassed = ({ name, outcome }) => !batchStage(name) || Array.isArray(outcome?.checks)
-  && outcome.checks.every((check) => name === 'outward-check' ? check?.verdict === 'refuted' : !rerunNotGreen(check))
+  && outcome.checks.every((check) => name === 'outward-check' ? check?.verdict === 'refuted' : !rerunNotPassed(check))
 
 export const leanCheckPassed = (check) => leanCheckStatus(check).tone === 'ok'
 // Neither passed nor failed: a completed baseline comparison or rerun is a step toward a result, and a
@@ -564,7 +598,7 @@ export function leanLaneNow(run, runs, summary, nowMs) {
         : testingOutward ? `Finish testing → fix confirmed problems if needed → pull request${hasCi ? ' → CI' : ''}`
           : state === 'Plan' ? 'Build → checks → review' : state === 'Build' ? 'Checks → review'
             : state === 'Checks' ? 'Review the checked change' : state === 'Review' ? run.tier === 'mechanical' ? 'Pull request if checks and review pass' : 'Final review if needed → pull request if checks and review pass'
-              : state === 'Final review' ? 'Test reported problems if needed → pull request'
+              : state === 'Final review' ? 'Fix reported problems if needed → pull request'
                 : state === 'Pull request' && hasCi ? 'Wait for CI after publication' : null
   const rows = summary.rows, limit = run.max_outward_checks
   const start = rows?.findLast((row) => row.event === 'stage-start' && leanBuildStage(row.stage))

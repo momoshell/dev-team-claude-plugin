@@ -81,17 +81,37 @@ export const orderedFindings = (findings, include = () => true) => [...findings.
 
 const outwardReason = ({ reason, detail }) => detail ? `${reason}: ${detail}` : reason
 
+const EARLIER_TREE = 'test passed on an earlier tree, not rerun'
+const UNREAD_TREE = 'test passed, published tree not measured'
+// A builder's test counts only if code saw it red before the fix and green after it.
+export const passedRerun = (check) => check?.repro?.rerun?.state === 'green' && (!check.answer || check.repro.initial?.state === 'red')
+
+function answerState({ answer, reason, repro }, resolved, stale) {
+  if (answer === 'left') return `left: ${reason}`
+  if (answer === 'untested') return `fixed without a test: ${oneLine(reason)}`
+  const { initial, rerun } = repro
+  if (!initial) return 'fixed, test not measured yet'
+  if (initial.state === 'green') return 'not reproduced, test green before the fix'
+  if (initial.state === null) return `test not measured before the fix: ${outwardReason(initial)}`
+  return `reproduced, ${resolved ? 'resolved' : stale ? stale : rerun?.state === null ? `rerun not measured: ${outwardReason(rerun)}` : 'not fixed'}`
+}
+
 // The report has parallel lists for doc closure IDs and non-doc checks.
-export function outwardPoints(report, closedDocs) {
+// A rerun that names its tree counts only while `tree` is that one, and `tree` may be unread; older reports name none.
+export function outwardPoints(report, closedDocs, tree) {
   let doc = 0, nonDoc = 0
   return (report?.items ?? []).map((item) => {
     const id = item.kind === 'docs' ? report.docsIds[doc++] : null
     const check = id === null ? report.checks?.[nonDoc++] : null
     const rerun = check?.repro?.rerun
-    const resolved = id === null ? rerun?.state === 'green' : Boolean(closedDocs?.has(id))
-    const state = !check ? (resolved ? 'resolved' : null) : check.verdict === 'refuted' ? 'refuted (not run)'
+    const passed = id === null && passedRerun(check)
+    const stale = !passed || rerun.tree === undefined || rerun.tree === tree ? null : tree ? EARLIER_TREE : UNREAD_TREE
+    const resolved = id === null ? passed && !stale : Boolean(closedDocs?.has(id))
+    // An unchecked item with readable checks is one no builder answered, for one when the turn cap ended first.
+    const unanswered = id === null && !report.checksUnreadable ? 'not answered by the builder' : null
+    const state = !check ? (resolved ? 'resolved' : unanswered) : check.answer ? answerState(check, resolved, stale) : check.verdict === 'refuted' ? 'refuted (not run)'
       : check.verdict === 'unverified' ? `unverified: ${outwardReason(check)}`
-        : `reproduced, ${check.repro.writer === null ? 'no writer named' : resolved ? 'resolved'
+        : `reproduced, ${check.repro.writer === null ? 'no writer named' : resolved ? 'resolved' : stale ? stale
           : rerun?.state === null ? `rerun not measured: ${outwardReason(rerun)}` : 'not fixed'}`
     return { item, id, check, resolved, state }
   })
@@ -148,7 +168,7 @@ export function findingLine({ role, finding }, history) {
 
 export function outwardLine({ item, check, state }, history) {
   const { kind, location, other, summary } = item
-  const status = state ? ` (${state}${check?.verdict === 'refuted' ? `: ${terminalLine(check.citation)}` : ''})` : ''
+  const status = state ? ` (${state}${check?.citation ? `: ${terminalLine(check.citation)}` : ''})` : ''
   return `outward ${kind}${status}: ${terminalLine(location)} <> ${terminalLine(other)} — ${terminalLine(summary)}${history ? ` | reviewer | ${history(kind === 'docs' ? other : location)}` : ''}`
 }
 

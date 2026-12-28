@@ -168,6 +168,9 @@ reviewer sessions (#2829). The initial builder batch contains open `should-fix`
 findings, outward `docs` and confirmed repros with a `writer` citation. The
 citation points to where production code writes the input or takes it in from
 the environment (#2867).
+[ADR-055's 2026-12-28 amendment](adr-055-planner-defines-the-work.md#amendment-2026-12-28-issue-2932-outward-items-go-to-the-builder)
+replaces the check sessions and the five-item limit: every non-doc item goes to
+the builder unchecked (#2932).
 New `should-fix` findings can trigger up to two more batches of open review
 `should-fix` findings (#2833). Rerun the admitted repros after the last fix
 turn clears checks. A repro stays in task artifacts, not in the commit. The PR

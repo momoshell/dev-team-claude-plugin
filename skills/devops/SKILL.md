@@ -35,11 +35,11 @@ description: >-
   and `## Open points` for unresolved should-fix findings when present.
   Follow `prose-plain` for PR prose.
 - Crew lanes generate their own body. Build and judge lanes add `## Outward review`
-  with the items found, an empty list, or why the review was not measured. Up to
-  five non-doc items get separate checks. Only confirmed repros whose `writer`
-  cites where production code writes the input or takes it in from the environment
-  join open should-fixes and docs for the builder. The PR shows the check
-  results and whether the rerun resolved an admitted repro. Build and judge PR
+  with the items found, an empty list, or why the review was not measured. Every
+  non-doc item goes to the builder with the open should-fixes and docs; no
+  session checks it first. The PR lists each item with its result: the builder's
+  reason and citation for a left item, and whether the saved test resolved a
+  fixed one. Build and judge PR
   bodies also state how many open-findings turns ran (up to three) and whether
   the cap ended fixing. Crew adds `## Quality` after `## Open points` when both
   are present, or on its own when there are no open points. `## Quality` carries

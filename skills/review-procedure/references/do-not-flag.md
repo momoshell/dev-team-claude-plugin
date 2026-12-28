@@ -2,10 +2,9 @@
 
 Judgment data for reviews. The `review-procedure` skill loads it in a `/review`
 session. `crew/lean.mjs` puts it in ordinary reviewer and tech-lead prompts,
-not in outward review or check prompts. Those checks try to reproduce up to
-five non-doc outward items. Only confirmed repros whose `writer` cites where
-production code writes the input or takes it in from the environment join open
-should-fixes and docs for the builder. A repository can replace this list
+not in outward review prompts. Every non-doc outward item goes to the builder
+with the open should-fixes and docs, and no session checks it first. A review
+after that batch gets the items and the builder's answers as context. A repository can replace this list
 with its own copy at `crew/guidelines/review-do-not-flag.md`.
 
 ## Do not flag

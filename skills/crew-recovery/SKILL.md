@@ -69,8 +69,8 @@ Read first, decide second, remove last.
 - For a red or unmeasured suite or proof, find the `suite` or `proof` check row.
   For `setup-failed`, read `detail` beside the reason in the `outward-check` or
   `outward-rerun` stage-end outcome first. Older rows may omit it.
-  `outward-peer-unavailable` records a second-checkout setup failure and serial
-  fallback. Look for `outward-command` when a Git, build or setup command failed
+  Lanes from before issue #2932 may hold `outward-check` stages and checker turns; finish still reads them. In a current lane the builder's answers sit on the build stage-end row (`outcome.outward`) and the saved-test runs on `outward-rerun`. A batch resumed by `crew finish` is still measured on the tree from before it was first sent; if that tree is not known, its saved tests are unmeasured before the fix (`pre-fix-tree-unknown`). `outward-peer-unavailable` records a second-checkout setup failure and serial
+  fallback. An `outward-published-tree` row that is not green, or names another `head`, leaves reruns unresolved. Look for `outward-command` when a Git, build or setup command failed
   or was cancelled during scratch preparation, or `outward-test` when a repro
   run was unmeasured.
   Those rows include the actual `command` and `args`. `outward-warmup` records
@@ -90,11 +90,10 @@ Read first, decide second, remove last.
   unknown timing, not a zero-length run. `outward-command` and `outward-test`
   do not record `seconds`. A red or unmeasured warm-up does not stop the check
   if crew can prove cleanup and restore. Check `kept` and `discardReason` to
-  see whether crew accepted the output. Up to two outward checks or reruns
-  can run at once in separate checkouts. Warm-up is opt-in and runs only on a
-  fresh checkout. An extra `outward-warmup` row can be for a fresh second
-  checkout or a fresh checkout in a finish rerun, not for a reused checkout
-  moving to the fixed tree.
+  see whether crew accepted the output. Warm-up is opt-in and runs only on a fresh
+  checkout, not on a reused one moving to the fixed tree. An extra
+  `outward-warmup` row can be for a second checkout or for a fresh checkout in a
+  finish rerun.
   After closeout, use the archived journal and resolve the filename beside it in
   the archived task directory; closeout keeps the output files with the journal.
 
@@ -230,9 +229,9 @@ finish procedure below, not a journal edit or an assumed automatic restart.
 Use the last stopped verdict's stage, reason and observation, then the matching
 session or check row. `LOOP_REASONS` in `crew/loop.mjs` and `CHECK_REASONS` in
 `crew/checks.mjs` are the reason lists. Not every check reason stops a lane:
-a `cancelled` suite can be part of an ordinary review fix. An outward check
-can record `setup-failed` or `cleanup-unproven` on an item without stopping the
-lane. For `setup-failed`, read the stage-end outcome's `detail` first, as
+a `cancelled` suite can be part of an ordinary review fix. A saved outward test
+can record `setup-failed` or `cleanup-unproven` as unmeasured without stopping
+the lane. For `setup-failed`, read the stage-end outcome's `detail` first, as
 above. A failed command or unmeasured test can also have saved output.
 If an `outward-cleanup` check row records `result.kept`, remove the
 worktree at that path only after confirming its processes have exited. See

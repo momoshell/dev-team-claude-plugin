@@ -772,3 +772,26 @@ Code cannot check the severity of a finding that is not listed, so the charters 
 their counts and are not held to the new limit. A lane paused before this change replays its saved review returns under
 the old limit, and the builder is not told that their omitted findings are lesser.
 
+## Amendment, 2026-12-28 (issue #2932): outward items go to the builder
+
+The separate check session for each outward item is removed, with its limit of five.
+Every non-doc item joins the initial builder batch with the docs and open should-fixes.
+The builder writes a failing test per item before fixing it, or leaves it with a reason
+and a `path:line` citation. Code saves the test's bytes, requires it red on the tree
+from before the fix and green on the fixed tree, and calls no model to do so. The next
+fresh review sees the items and answers. Reports, finish seeds and journals from the
+old flow stay readable, and a lane paused in the old flow resumes without a check session.
+The lead cannot accept a builder return in place of those answers: it bounces the
+builder or escalates. A batch resumed by `crew finish` is still measured on the tree from
+before it was first sent. If that tree is not known, its saved tests are unmeasured before
+the fix and its items stay unresolved. Saved tests still run up to two at a time in separate checkouts.
+After a warm-up with unproven cleanup, later checkouts of the lane run are prepared without
+a warm-up.
+A rerun result names the tree it ran on. A later repair, or a rebase onto a moved base, can
+change the tree of the published commit. The item is then not resolved and the PR says the
+test passed on an earlier tree and was not rerun. If that tree cannot be read, the item
+stays unresolved as not measured and the lane does not stop.
+It also replaces the #2779 rule for a measured no-op. An unchanged worktree and a gapless
+`insufficient` return do not complete a batch that holds outward items, because those items
+owe answers. The rule still holds for a batch without them.
+This supersedes earlier text describing checker sessions.

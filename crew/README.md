@@ -21,6 +21,7 @@ crew finish <lane> --accept [--notes <file>] | --return <file|-> | --abandon | -
 crew record-pr <lane> --pr <url>                     # record a hand-opened PR or repair a missing PR row
 crew closeout <lane>                                 # remove a quiet merged lane's worktree, branch and checkpoint ref, archive its directory
 crew closeout <lane> --discard                       # archive a stopped lane with no PR or a CLOSED PR
+crew ci-checks list | dismiss <id> | accept <id> [--command <text>]  # failed CI steps of this project; accept adds a local check
 crew viz                                             # serve the visualizer from the crew home
 crew where                                           # the crew home, its branch and its commit
 crew update [--force]                                # fast-forward the crew home to origin/main and rebuild what changed
@@ -38,6 +39,18 @@ The text listing cuts a need after 240 characters. Sessions come from
 that cannot be read is named with its reason and its counts are `null` (`unknown`
 in text). It calls no model and changes no lane. `--json` prints one object with
 `items`, `counts` and `sources`.
+
+The listing also shows this machine's pending CI-check suggestions (see
+[CI checks learned from failures](#ci-checks-learned-from-failures)) and those
+its peers report. They count toward `needs_you`, and `--json` puts them in
+`ci_learning`, beside `items` and `sources`. A project whose history cannot be
+read, or a peer whose suggestions are malformed, is named and makes `needs_you`
+`null`. So does a peer whose suggestions would take its reply past 4 MiB: it
+sends its lanes and sessions, and `crew inbox` on that machine lists them. When
+not even that note fits in the reply, the reply omits `ci_learning`, so the
+reader's total leaves those suggestions out with no warning. A peer running an
+older crew shows none, and an older crew ignores the field. They cannot be
+snoozed; dismiss one instead.
 
 Item ids start with the machine: `.local` for this one, else the peer's name.
 Peers are the `DEVTEAM_VIZ_REMOTES` entries, exported or in the crew home's
@@ -473,7 +486,7 @@ Above the limit, the loop packs changed paths by directory up to the limit and g
 
 Acquisition waits at most two hours of awake time, separately from `suiteTimeoutMs`, which starts after acquisition. The suite's journal `check.result.suite_lock_wait_s` records total measured elapsed acquisition seconds, including suspension. `suite_lock_sleep_credited_s` records acquisition sleep credit separately from the suite subprocess's `sleep_credited_s`. Measured zero may be absent. If sampling is unavailable, acquisition credit is `null` with `suite_lock_sleep_credit_reason: 'clock-unavailable'`, and ordinary elapsed-time enforcement remains in effect. An acquired lock records `suite_lock_slot` (1-based). A bounded wait stops unmeasured with `suite-lock-timeout` and `suite_lock_holders`, the last observed holder or unknown state for each eligible slot. `suite_lock_holder` still reports slot 1 for lock failures, including `suite-lock-unavailable` on I/O or resolution failures. Holder details include lane, host, PID/start identity, process group and live/dead/unknown state when available. Only proven-dead ownership is reclaimed, never an old timestamp. An unreadable or uncertain owner stays unknown and is not reclaimed; a surviving suite process group also prevents reclamation after its launcher dies. To clear an unknown or wrongly live-judged holder, first ensure no suite in any worktree is running or waiting, then remove `<git-common-dir>/crew-suite-lock/` to clear all slots (resolve the common directory with `git rev-parse --git-common-dir`).
 
-Suite, proof (base/build, setup and listing), `fastChecks`, `worktreeSetup` and `outwardWarmup` commands receive `CREW_LANE`, the lane name, overriding an inherited value only in the child environment. Project scripts can use it to name separate databases, ports or containers. This is independent of suite queueing and affected-package selection; onboarding has no lane name to supply. These commands can use `{projectDir}`
+Suite, proof (base/build, setup and listing), `fastChecks`, `worktreeSetup` and `outwardWarmup` commands receive `CREW_LANE`, the lane name, overriding an inherited value only in the child environment. Project scripts can use it to name separate databases, ports or containers. This is independent of suite queueing and affected-package selection; onboarding and `crew ci-checks accept` have no lane name to supply. These commands can use `{projectDir}`
 for an absolute script path, for example `node {projectDir}/suite.mjs`. Crew
 substitutes the path without a shell or a change to the working directory. The
 project directory cannot contain whitespace. Keep scripts used by running lanes
@@ -499,6 +512,60 @@ per run. Its `check` row has `onto` and an inline `result` with `status` and
 `reason`, plus `command` and `outputTail` if a command fails or `kept` if checkout
 cleanup cannot be proven. There is no separate output file. Only red stops the
 lane as `base-red`; green or unmeasured leaves routing unchanged.
+
+#### CI checks learned from failures
+
+`fastChecks` are written at onboarding, and CI changes later. Crew records the
+failed steps of CI that a lane already waits for, so only a project with
+`suiteGate: "ci"` learns anything. A project with the default `lane` gate records
+nothing and gets no suggestion. Nothing watches CI after a lane ends. A project
+that changes to `suiteGate: "ci"` needs no other step, unless the machine's
+personal `~/.crew/settings.json` sets `suiteGate: "lane"`: that turns learning
+off for every lane started there, and `crew ci-checks list` says so.
+
+When a lane's CI is red, each failed job that is not shown to fail the same way
+on the base goes into
+`~/.crew/projects/github.com/<owner>/<repo>/ci-learning.json`, on the machine
+that ran the lane: lane, time, workflow, job, step, job link, the step's `run:`
+script, its duration in CI and whether the lane's diagnosis listed failing
+tests. No model is called and no log is kept. A
+value that could not be read is `null` with a reason, as is a script that holds a
+control or format character other than newline and tab. A failure whose log was
+not read or was empty has `tests: null`: it still counts, and the list and inbox
+say that its failing tests are unknown. A failed required check
+with no verified Actions job is kept with what is known and is never suggested.
+Past 200 rows the history is compacted: the oldest rows that no suggestion reads
+are dropped first (failures with failing tests, incomplete rows and a lane's
+earlier failures of a step). The latest qualifying failure of each step and lane
+stays, so the file can hold more than 200 rows. A failed read or write is noted
+as `learningError` on the lane's `ci` `stage-end` journal row and changes nothing
+else. The CI repair prompt names each failed step.
+
+A step is suggested once two different lanes of the project have failed it. The
+same step means the same workflow, job and step names, so a renamed step counts
+as new. A failure that listed failing tests never counts. That is the only test
+exclusion: a test suite that fails before it names a test can be suggested.
+
+`crew ci-checks` (`crew/ci-checks.mjs`) finds the project from the checkout's
+origin (`--checkout <dir>`, else the current directory). `list` shows the
+recorded steps, and how many lanes have failed an accepted or dismissed step
+since that decision. `dismiss <id>` stops a suggestion. `accept <id>` prints the
+exact script and asks before it runs anything, because the text comes from a CI
+log that a pull request can influence. `--command <text>` replaces the recorded
+text, and is required when none was recorded or it holds a masked secret
+(`***`). The script runs with `bash` under `set -eo pipefail`, and first prints the
+step's workflow, job and step names. It runs in a scratch checkout of the current
+HEAD after `worktreeSetup`, within `fastChecksTimeoutMs` (120 seconds by
+default). A scratch checkout is not a
+sandbox: the command runs as you. `worktreeSetup` must leave HEAD on that
+commit, or the command is not run. Only a green run that leaves the checkout's
+`git status` and HEAD as they were changes anything: the script is saved in the project folder and one `bash {projectDir}/…` entry is appended to
+`fastChecks`. Lanes started after that run it, on the builder's uncommitted
+changes, so a step that compares with git (for example `git diff --exit-code`)
+needs a `--command` that does not. `crew onboard --check` keeps accepted entries
+that the draft lacks. To remove an accepted check for good, delete
+its entry from the project record and then dismiss the step, or its old failures
+suggest it again.
 
 `DEFAULT_ROUNDS` in `crew/loop.mjs` bounds seat rounds. When the reviewer's last round returns `changes-needed` or a red suite, `reservePending` and `reserveSpent` grant a reserve re-review after repair; once spent, the loop stops at `round-bound` before another builder turn. `MAX_ENVELOPE_REPAIRS` in `crew/loop.mjs` permits one envelope repair turn.
 
@@ -1036,7 +1103,8 @@ ending, add a row with each reader's expected result in
   `crew/acp/darwin-process-identities.rb`), `crew/acp/provider.mjs`, `crew/acp/refusal.mjs`,
   `crew/acp/resolve-binary.mjs`, `crew/acp/seat.mjs`,
   `crew/acp/wait-warning.mjs`, `crew/acp/wire.mjs`.
-- `show.mjs`, `lanes.mjs`, `inbox.mjs`, `wait.mjs`, `leftovers.mjs`, `steps.mjs`, `pause.mjs`, `finish.mjs`, `record-pr.mjs`, `closeout.mjs`: the other verbs.
+- `show.mjs`, `lanes.mjs`, `inbox.mjs`, `wait.mjs`, `leftovers.mjs`, `steps.mjs`, `pause.mjs`, `finish.mjs`, `record-pr.mjs`, `closeout.mjs`, `ci-checks.mjs`: the other verbs.
+- `ci-learning.mjs`: each project's record of failed CI steps and the suggestions drawn from it.
 - `peer-read.mjs`: the bounded loopback GET shared by `crew inbox` and the visualizer's federation.
 - `reclaim.mjs` — token-fenced locks and the per-seat reservation markers the ACP client takes (`reserve`, `advance`, `clear`, `probeEvidence`).
 - `adapters/adapter-*.mjs` — per-agent launch shapes for `claude`, `pi` and `muse`.

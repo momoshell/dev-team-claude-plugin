@@ -22,6 +22,8 @@
 //   crew inbox [--all] [--json]  list only what needs the operator, on this machine and its peers (crew/inbox.mjs)
 //   crew inbox snooze <id> <duration>  hide an item on this machine for 30m, 2h or 1d, or until it changes
 //   crew inbox unsnooze <id>     show a snoozed item again
+//   crew ci-checks list | dismiss <id> | accept <id> [--command <text>] [--checkout <dir>]
+//                                the CI steps recorded for a project; accept adds one as a local check (crew/ci-checks.mjs)
 //   crew wait <lane> [<lane>…]   block until the first named lane is no longer running (crew/wait.mjs)
 //   crew leftovers [--since YYYY-MM-DD]  list open points from archived merged lanes (crew/leftovers.mjs)
 //   crew steps [--since <ISO date>] [--json]  count lane steps and repeat builder triggers (crew/steps.mjs)
@@ -40,7 +42,7 @@ export function crewHome(env = process.env, self = fileURLToPath(import.meta.url
   return env.CREW_HOME ? resolve(env.CREW_HOME) : dirname(dirname(realpathSync(self)))
 }
 
-const ENTRY = { onboard: 'crew/onboard.mjs', start: 'crew/start.mjs', show: 'crew/show.mjs', 'record-pr': 'crew/record-pr.mjs', closeout: 'crew/closeout.mjs', finish: 'crew/finish.mjs', pause: 'crew/pause.mjs', lanes: 'crew/lanes.mjs', inbox: 'crew/inbox.mjs', wait: 'crew/wait.mjs', leftovers: 'crew/leftovers.mjs', steps: 'crew/steps.mjs' }
+const ENTRY = { onboard: 'crew/onboard.mjs', start: 'crew/start.mjs', show: 'crew/show.mjs', 'record-pr': 'crew/record-pr.mjs', closeout: 'crew/closeout.mjs', finish: 'crew/finish.mjs', pause: 'crew/pause.mjs', lanes: 'crew/lanes.mjs', inbox: 'crew/inbox.mjs', 'ci-checks': 'crew/ci-checks.mjs', wait: 'crew/wait.mjs', leftovers: 'crew/leftovers.mjs', steps: 'crew/steps.mjs' }
 const MAX_BUFFER = 16 * 1024 * 1024
 const GIT_TIMEOUT_MS = 300_000
 const PGREP_TIMEOUT_MS = 10_000
@@ -147,7 +149,7 @@ async function main(argv = process.argv.slice(2), env = process.env) {
   const local = join(home, '.env.local')
   const envFile = verb === 'inbox' && existsSync(local) ? [`--env-file-if-exists=${local}`] : []
   if (entry) return run(process.execPath, [...envFile, join(home, entry), ...rest])
-  process.stderr.write(`crew: unknown verb ${JSON.stringify(verb ?? '')}; expected onboard, start, show, record-pr, closeout, finish, pause, lanes, inbox, wait, leftovers, steps, viz, where or update\n`)
+  process.stderr.write(`crew: unknown verb ${JSON.stringify(verb ?? '')}; expected onboard, start, show, record-pr, closeout, finish, pause, lanes, inbox, ci-checks, wait, leftovers, steps, viz, where or update\n`)
   return 2
 }
 

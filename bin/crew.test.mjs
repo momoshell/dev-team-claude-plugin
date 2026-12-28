@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import { createHash } from 'node:crypto'
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -33,8 +33,8 @@ function fakeBin(root, name, script) {
   return dir
 }
 
-function crew(args, { cwd, env = {} }) {
-  const result = spawnSync(process.execPath, [BIN, ...args], { cwd, env: { ...process.env, ...env }, encoding: 'utf8' })
+function crew(args, { cwd, env = {}, input }) {
+  const result = spawnSync(process.execPath, [BIN, ...args], { cwd, env: { ...process.env, ...env }, encoding: 'utf8', input })
   return { status: result.status, stdout: result.stdout, stderr: result.stderr }
 }
 
@@ -63,6 +63,87 @@ function gitHome(root) {
   writeFileSync(join(home, 'visualizer', 'web', 'dist', 'index.html'), '')
   return { seed, origin, home }
 }
+
+// The command text comes from a CI log a pull request can influence: only a confirmed, green run installs it.
+test('ci-checks installs only a confirmed green command from a scratch HEAD', () => {
+  const root = scratch('ci-checks')
+  try {
+    const repo = join(root, 'repo'), projectDir = join(root, '.crew/projects/github.com/o/r'), target = join(projectDir, 'project.json')
+    mkdirSync(repo)
+    mkdirSync(projectDir, { recursive: true })
+    git(repo, 'init', '-q')
+    writeFileSync(join(repo, 'README'), 'committed\n')
+    git(repo, 'add', '.')
+    git(repo, 'commit', '-qm', 'base')
+    git(repo, 'remote', 'add', 'origin', 'https://github.com/O/R.git')
+    writeFileSync(join(repo, 'README'), 'dirty\n')
+    writeFileSync(join(projectDir, 'setup.mjs'), "import { writeFileSync } from 'node:fs'\nwriteFileSync('setup-marker', '')\n")
+    const worktreeSetup = `${process.execPath} {projectDir}/setup.mjs`
+    const project = { suite: 'npm test', proof: [], worktreeSetup, suiteGate: 'ci', fastChecks: ['node --version'], fastChecksTimeoutMs: 3000,
+      onboarded: { hash: createHash('sha256').update(JSON.stringify(['npm test', [], worktreeSetup])).digest('hex') } }
+    writeFileSync(target, JSON.stringify(project))
+    // Inside the test's root and outside the scratch checkout, so it shows whether the command ran at all.
+    const ran = join(root, 'ran')
+    const green = `test -f setup-marker\ntest "$(cat README)" = committed\n: > '${ran}'`
+    const id = createHash('sha256').update(JSON.stringify(['o/r', 'CI', 'lint', 'Run lint'])).digest('hex').slice(0, 16)
+    const seen = (lane, command) => ({ lane, at: 1, run: '1', job: lane, workflow: 'CI', jobName: 'lint', step: 'Run lint', command, tests: false })
+    writeFileSync(join(projectDir, 'ci-learning.json'), JSON.stringify({ version: 1, observations: [seen('a', green), seen('b', 'deploy --token ***')], dismissed: {} }))
+    const before = readFileSync(target, 'utf8')
+    const scripts = () => readdirSync(projectDir).filter((name) => name.startsWith('ci-check-'))
+    const accept = (input, ...command) => crew(['ci-checks', 'accept', id, ...command, '--checkout', repo], { cwd: root, env: { CREW_HOME: '', HOME: root }, input })
+
+    for (const [name, input, command, refusal] of [
+      ['no consent', 'n\n', ['--command', green], /not confirmed/],
+      ['closed stdin', '', ['--command', green], /not confirmed/],
+      ['masked recorded text', 'y\n', [], /masked secret/],
+      ['control characters', 'y\n', ['--command', 'true \x1b[2J'], /control characters/],
+      ['red', 'y\n', ['--command', 'exit 3\ntrue'], /did not pass: exit-nonzero \(exit 3\)/],
+      ['over the deadline', 'y\n', ['--command', 'sleep 30'], /did not pass: timeout/],
+      // Setup leaves only `setup-marker`: with it gone the status is empty, and still changed.
+      ['dirty to clean', 'y\n', ['--command', 'rm setup-marker'], /changed the scratch checkout.*gone: \?\? setup-marker/],
+    ]) {
+      const out = accept(input, ...command)
+      assert.equal(out.status, 1, `${name}: ${out.stderr}${out.stdout}`)
+      assert.match(out.stderr, refusal, name)
+      assert.equal(readFileSync(target, 'utf8'), before, name)
+      assert.deepEqual(scripts(), [], name)
+      assert.equal(existsSync(ran), false, name)
+    }
+
+    const setup = readFileSync(join(projectDir, 'setup.mjs'), 'utf8')
+    writeFileSync(join(projectDir, 'setup.mjs'), `${setup}import { execFileSync } from 'node:child_process'\nexecFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'setup'])\n`)
+    const moved = accept('y\n', '--command', green)
+    assert.equal(moved.status, 1, moved.stderr + moved.stdout)
+    assert.match(moved.stderr, /worktreeSetup moved HEAD/)
+    assert.equal(readFileSync(target, 'utf8'), before)
+    assert.equal(existsSync(ran), false)
+    writeFileSync(join(projectDir, 'setup.mjs'), setup)
+
+    // A green command whose record changed while it ran: not published, and the time is still shown.
+    const unpublished = accept('y\n', '--command', `printf ' ' >> '${target}'`)
+    assert.equal(unpublished.status, 1, unpublished.stderr + unpublished.stdout)
+    assert.match(unpublished.stderr, /changed while the check ran\nthe command took \d+\.\ds; nothing was changed/)
+    assert.equal(readFileSync(target, 'utf8'), `${before} `)
+    assert.deepEqual(scripts(), [])
+    writeFileSync(target, before)
+
+    const out = accept('y\n', '--command', green)
+    assert.equal(out.status, 0, out.stderr + out.stdout)
+    assert.match(out.stdout, /\| test -f setup-marker/)
+    assert.match(out.stdout, /the command took \d+\.\ds/)
+    assert.equal(existsSync(ran), true)
+    const [script] = scripts()
+    assert.equal(readFileSync(join(projectDir, script), 'utf8'), `set -eo pipefail\nprintf '%s\\n' 'CI step: CI / lint / Run lint'\n${green}\n`)
+    const entry = `bash {projectDir}/${script}`
+    assert.deepEqual(JSON.parse(readFileSync(target, 'utf8')), { ...project, fastChecks: [...project.fastChecks, entry] })
+    // The loop splits an entry on whitespace and expands {projectDir}, with no shell.
+    const [command, ...args] = entry.split(' ').map((part) => part.replace('{projectDir}', projectDir))
+    writeFileSync(join(repo, 'README'), 'committed\n')
+    writeFileSync(join(repo, 'setup-marker'), '')
+    assert.equal(spawnSync(command, args, { cwd: repo }).status, 0)
+    assert.equal(git(repo, 'worktree', 'list').split('\n').length, 1)
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
 
 test('onboard --check writes the external project.json only when the pass probe reads green and the fail probe red by failure', () => {
   const root = scratch('onboard')
@@ -117,7 +198,7 @@ test('an unknown or missing verb is refused with exit 2 and runs nothing', () =>
       const out = crew(args, { cwd: root, env: { CREW_HOME: home } })
       assert.equal(out.status, 2)
       assert.equal(out.stdout, '')
-      assert.match(out.stderr, /^crew: unknown verb ".*"; expected onboard, start, show, record-pr, closeout, finish, pause, lanes, inbox, wait, leftovers, steps, viz, where or update$/m)
+      assert.match(out.stderr, /^crew: unknown verb ".*"; expected onboard, start, show, record-pr, closeout, finish, pause, lanes, inbox, ci-checks, wait, leftovers, steps, viz, where or update$/m)
     }
   } finally { rmSync(root, { recursive: true, force: true }) }
 })

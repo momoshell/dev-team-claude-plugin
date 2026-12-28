@@ -165,8 +165,8 @@ reports it as invalid, calibrate one.
    Suite, proof (both sides, setup and listing), `fastChecks`, `worktreeSetup` and
    `outwardWarmup` commands receive `CREW_LANE`, the lane name, overriding an
    inherited value only in the child environment. A script can name per-lane services instead of
-   queueing. This is separate from affected-package selection. Onboarding
-   has no lane name to supply.
+   queueing. This is separate from affected-package selection. Onboarding and
+   `crew ci-checks accept` have no lane name to supply.
    Optionally set `environmentSignatures` to a list of non-blank strings such as
    `PoolTimedOut`. The loop matches each string verbatim as a literal substring
    in either stdout or stderr of an `exit-nonzero` red suite. A match allows one
@@ -281,6 +281,22 @@ reports it as invalid, calibrate one.
    commands pass without changing the Git worktree or `HEAD`. See
    [ADR-054 §1](../../docs/adr/adr-054-each-tier-runs-its-own-loop.md#1-the-rule)
    for the measured cost of finding cheap failures in the suite.
+   With `suiteGate: "ci"`, crew can also suggest `fastChecks`. It records the
+   failed steps of the CI each lane waits for, on that machine, and `crew inbox`
+   suggests a step once two lanes have failed it without listing failing tests.
+   A project with the default `lane` gate records nothing, and neither do lanes
+   started under a personal `suiteGate: "lane"`. A test suite that
+   fails before it names a test can be suggested too. `crew ci-checks list`
+   shows the records and `crew ci-checks dismiss <id>` drops one.
+   `crew ci-checks accept <id>` prints the script and asks first, since its text
+   comes from a CI log that a pull request can influence; `--command <text>`
+   overrides it. The script must pass in a scratch checkout of HEAD within
+   `fastChecksTimeoutMs`, leaving its `git status` and HEAD unchanged, before one
+   entry is appended to `fastChecks`. A `worktreeSetup` that moves HEAD there
+   refuses the accept. `--check` keeps accepted entries that the
+   draft lacks. Lanes
+   started after that run it on uncommitted changes, so a step that compares with
+   git (for example `git diff --exit-code`) needs a `--command` that does not.
 3. For each other runner, add `match` (a file glob), `run`, and `calibrate`.
    `calibrate` holds `file` (a literal relative path matched first by this entry),
    `text` (the throwaway test source), and distinct `pass` and `fail` test titles. The source must contain a passing test and a test that

@@ -15,7 +15,7 @@ import { HEX_OID, LANE } from '../../crew/lane-core.mjs'
 import { createAgentLibrary } from './agent-library.mjs'
 import { createSkillLibrary } from './skill-library.mjs'
 import { LOCAL_ONLY_HEADER, parseRemotes, relayJournals, remoteDetail, remoteSessions } from './remotes.mjs'
-import { collectLocal, createClaudeReader, INBOX_VERSION } from '../../crew/inbox.mjs'
+import { collectLocal, createClaudeReader, INBOX_VERSION, peerReply } from '../../crew/inbox.mjs'
 
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -639,7 +639,7 @@ function requestHandler(config, { lean, journal, stream, writeMode, loaded_commi
       if (!localOnly(req)) return json(res, 403, { schema, error: `inbox requires the ${LOCAL_ONLY_HEADER} header` })
       const refusal = loopbackGuard(req, 'inbox')
       if (refusal) return json(res, refusal.status, { schema, error: refusal.error })
-      return json(res, 200, { schema, inbox: INBOX_VERSION, ...await collectLocal({ root: config.crewRoot, readSessions }) })
+      return json(res, 200, peerReply({ schema, inbox: INBOX_VERSION, ...await collectLocal({ root: config.crewRoot, readSessions }) }))
     },
     '/api/plugin-write-mode': (_req, res) => json(res, 200, { schema, ...writeMode, notice: writeMode.writable ? null : PLUGIN_WRITE_NOTICE }),
     '/api/skill-library': (_req, res) => json(res, 200, { schema, ...skillLibrary.read() }),

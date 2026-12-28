@@ -30,8 +30,9 @@ and where each piece lives.
 crew onboard [--check <draft.json> | --seats] [--checkout <dir>] # migrate, calibrate or probe seats
 crew start /abs/path/brief.md          # worktree + journal + a detached lane
 crew lanes                              # list lanes from their journals
-crew inbox [--all] [--json]             # what needs you: stopped or finished lanes, waiting Claude sessions
+crew inbox [--all] [--json]             # what needs you: stopped or finished lanes, waiting Claude sessions, suggested CI checks
 crew inbox snooze <id> <duration> | unsnooze <id> # hide an item here (30m, 2h, 1d) until it changes
+crew ci-checks list | dismiss <id> | accept <id> # failed CI steps of this project; accept adds a local check
 crew wait <lane> [<lane>…]              # block until one of the lanes is no longer running
 crew leftovers [--since YYYY-MM-DD]      # list open points from merged lanes in this checkout's repository
 crew steps                              # count lane steps and repeat builder triggers

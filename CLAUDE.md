@@ -25,7 +25,7 @@ npm test              # node --test over **/*.test.mjs, the default lane suite
 npm run viz:build     # release-time check: operator runs it on main before tagging
 npm run viz:serve     # local visualizer, reads .env.local
 crew lanes            # lane state, from the lane journals
-crew inbox            # what needs the operator, lanes and Claude sessions
+crew inbox            # what needs the operator: lanes, Claude sessions and suggested CI checks
 crew wait <lane>…     # block until one of the lanes stops running
 crew leftovers        # open points from archived merged lanes in this checkout
 ```

@@ -4,6 +4,9 @@ import { createHash } from 'node:crypto'
 import { lstatSync, readFileSync, readlinkSync, realpathSync } from 'node:fs'
 import { isAbsolute, join, sep } from 'node:path'
 
+// What a check script may not hold: any control or format character other than newline and tab.
+export const UNSAFE_SCRIPT_CHAR = /[^\P{Cc}\n\t]|[\p{Cf}\u2028\u2029]/u
+
 export const RUN_OPTIONS = Object.freeze({ encoding: 'utf8', timeout: 60_000, maxBuffer: 16 * 1024 * 1024 })
 export const DEFAULT_WAIT_S = 2400
 export function sleepSync(ms) {

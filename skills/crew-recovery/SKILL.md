@@ -18,6 +18,9 @@ Read first, decide second, remove last.
   sessions, on this machine and each `DEVTEAM_VIZ_REMOTES` peer
   (`crew/inbox.mjs`). `crew inbox snooze <id> <duration>` and `unsnooze <id>`
   only hide or show an item on this machine. Neither resumes nor closes a lane.
+  The inbox also lists CI-check suggestions. They cannot be snoozed: accept or
+  dismiss one with `crew ci-checks accept <id>` or `dismiss <id>` on the machine
+  that reports it.
   `crew wait <lane> [<lane>…]` blocks until the first named local lane is no
   longer running (`crew/wait.mjs`).
 - `crew lanes [--all] [--json]` lists lanes with status, latest stage, stop

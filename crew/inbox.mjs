@@ -1,17 +1,18 @@
 // crew inbox [--all] [--json] — what needs the operator, on this machine and each DEVTEAM_VIZ_REMOTES peer.
 // crew inbox snooze <id> <duration> | unsnooze <id> — hide an item here until it expires or its state changes.
 //
-// Reads local lane journals, `claude agents --json` and each peer's GET /api/inbox. Calls no model,
-// writes no lane and signals no process. An unread source has null counts, never zero.
+// Reads local lane journals, `claude agents --json`, each project's CI learning and each peer's GET /api/inbox.
+// Calls no model, writes no lane and signals no process. An unread source has null counts, never zero.
 import { spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { PROOF_SCRATCH, isObject, sleepSync } from './lane-core.mjs'
+import { suggestions } from './ci-learning.mjs'
+import { PROOF_SCRATCH, UNSAFE_SCRIPT_CHAR, isObject, sleepSync } from './lane-core.mjs'
 import { inboxReader, printable } from './lanes.mjs'
-import { parseRemotes, remoteInbox } from './peer-read.mjs'
+import { MAX_INBOX_BYTES, parseRemotes, remoteInbox } from './peer-read.mjs'
 import { claimPidFile } from './run-died.mjs'
 import { probeAlive } from './run-pid.mjs'
 
@@ -191,18 +192,52 @@ export function createClaudeReader({ env = process.env, timeoutMs = 2000, maxByt
   }
 }
 
-// This machine's lanes and Claude sessions. The peer route serves exactly this.
+// This machine's lanes, Claude sessions and CI-check suggestions. The peer route serves this through `peerReply`.
 export async function collectLocal({ root, alive, readSessions }) {
   // Sessions first: a lane directory exists before its seats do.
   const claude = await readSessions()
   let runs = null, laneError = null
   try { runs = inboxReader({ root, alive }).live() } catch (error) { laneError = printable(error?.message || String(error)) }
   const sessions = sessionEntries(claude, runs)
+  // Beside the version 1 `sources` and `rows`, so a peer of either age reads the other's.
+  let learned
+  try { learned = suggestions(root).map(cardFields) } catch (error) { learned = [cardFields({ project: 'unknown', error: error?.message || String(error) })] }
   return {
     sources: [{ source: 'lanes', readable: !laneError, reason: laneError }, sessions.source],
     rows: [...(runs ?? []).map(laneEntry), ...sessions.rows].map(rowFields),
+    ...(learned.length ? { ci_learning: learned } : {}),
   }
 }
+
+// What `/api/inbox` answers. A peer refuses a reply over its limit whole, so a learning list that does not fit
+// becomes one unread card, or nothing, and the lanes and sessions stay readable.
+export function peerReply(body) {
+  const fits = (reply) => Buffer.byteLength(JSON.stringify(reply)) <= MAX_INBOX_BYTES
+  if (!body.ci_learning || fits(body)) return body
+  const { ci_learning, ...rest } = body
+  const short = { ...rest, ci_learning: [cardFields({ project: 'unknown', error: 'the learning list was too large to send; run crew inbox on that machine' })] }
+  // With no room for the card either, the extension is left out: the lanes and sessions matter more.
+  return fits(short) ? short : rest
+}
+
+// A suggestion, or a project whose learning could not be read. The command keeps its lines; `render` and
+// `crew ci-checks` escape them.
+const CARD_TEXT = Object.freeze(['project', 'workflow', 'job', 'step'])
+function cardFields(card) {
+  if (typeof card.error === 'string') return { project: printable(card.project), error: printable(card.error) }
+  return {
+    ...Object.fromEntries(CARD_TEXT.map((field) => [field, printable(card[field])])), id: card.id, lanes: card.lanes, seconds: card.seconds,
+    tests_unknown: card.testsUnknown ?? card.tests_unknown,
+    command: card.command === null ? null : card.command.replace(new RegExp(UNSAFE_SCRIPT_CHAR, 'gu'), ' '),
+    command_reason: card.command === null ? printable(card.commandReason ?? card.command_reason ?? 'unknown') : null,
+  }
+}
+
+const validCard = (card) => isObject(card) && typeof card.project === 'string' && (typeof card.error === 'string'
+  || (CARD_TEXT.every((field) => typeof card[field] === 'string') && typeof card.id === 'string' && /^[0-9a-f]{16}$/.test(card.id)
+    && Number.isSafeInteger(card.lanes) && card.lanes > 0 && Number.isSafeInteger(card.tests_unknown) && card.tests_unknown >= 0
+    && (card.seconds === null || Number.isFinite(card.seconds))
+    && (card.command === null ? typeof card.command_reason === 'string' : typeof card.command === 'string')))
 
 const optionalText = (value) => value === null || typeof value === 'string'
 
@@ -223,8 +258,12 @@ async function readPeer(remote, timeoutMs) {
   const { error, value } = await remoteInbox(remote, { version: INBOX_VERSION, timeoutMs })
   if (error) return unreadMachine(remote.name, error)
   if (!validSnapshot(value)) return unreadMachine(remote.name, 'unreadable inbox reply')
+  // An absent extension says nothing and a malformed one is one unread card. The lanes and sessions stay.
+  const { ci_learning: cards = [] } = value
+  const learned = Array.isArray(cards) && cards.every(validCard) ? cards.map(cardFields)
+    : [cardFields({ project: 'unknown', error: 'unreadable CI learning reply' })]
   return {
-    machine: remote.name, rows: value.rows.map(rowFields),
+    machine: remote.name, rows: value.rows.map(rowFields), ci_learning: learned,
     sources: value.sources.map(({ source, readable, reason, lane_seats: seats }) => ({ source, readable, reason: reason === null ? null : printable(reason), lane_seats: seats ?? null })),
   }
 }
@@ -319,12 +358,17 @@ function snapshot(machines, d, { all, configError, before }) {
     return configError || parts.some((source) => source.counts[key] === null) ? null : parts.reduce((sum, source) => sum + source.counts[key], 0)
   }
   const counts = Object.fromEntries([...new Set(Object.values(COUNTS).flat())].map((key) => [key, total(key)]))
+  const learned = machines.flatMap(({ machine, ci_learning: cards = [] }) => cards.map((card) => ({ machine, ...card })))
+  // An unread project leaves what needs the operator unknown, not smaller.
+  if (learned.some((card) => card.error)) counts.needs_you = null
+  else if (counts.needs_you !== null) counts.needs_you += learned.length
   counts.snoozed = storeError || sources.some((source) => !source.readable) ? null : items.filter((item) => item.snoozed_until).length
   sources.push({ machine: LOCAL, source: 'snoozes', readable: !storeError, reason: storeError, counts: {} })
   const listed = all ? items : items.filter((item) => item.group === 'needs_you' && !item.snoozed_until)
   return {
     items: listed.sort((a, b) => GROUPS.indexOf(a.group) - GROUPS.indexOf(b.group)).map(({ signature, ...item }) => item),
     counts, sources,
+    ...(learned.length ? { ci_learning: learned } : {}),
   }
 }
 
@@ -340,14 +384,27 @@ function itemLine(item) {
     item.snoozed_until ? `snoozed until ${item.snoozed_until}` : null, `id ${item.id}`].filter(Boolean).join(' | ')
 }
 
-function render({ items, counts, sources }) {
+// One line each. The command is printed as a JSON string, so its line breaks stay visible and nothing runs.
+function cardLine(card) {
+  // `accept` refuses a masked secret, so ask for the override as for a command that was never read.
+  const masked = card.command?.includes('***')
+  const command = card.command === null ? `no command recorded (${card.command_reason}); give it with --command`
+    : `command ${JSON.stringify(card.command)}${masked ? ' holds a masked secret (***); give one without it with --command' : ''}`
+  return [card.machine, `ci-step ${card.project} ${card.workflow} / ${card.job} / ${card.step}`, `failed in ${card.lanes} lanes${card.tests_unknown ? ` (failing tests unknown in ${card.tests_unknown}: log not read)` : ''}`,
+    `CI time ${card.seconds === null ? 'unknown' : `${card.seconds}s`}`, command,
+    `accept${card.machine === LOCAL ? '' : ` on ${card.machine}`}: crew ci-checks accept ${card.id}${card.command === null || masked ? ' --command <text>' : ''} --checkout <checkout of ${card.project}>`].join(' | ')
+}
+
+function render({ items, counts, sources, ci_learning: learned = [] }) {
   const unread = sources.filter((source) => !source.readable)
-  const lines = items.map(itemLine)
-  if (!items.some((item) => item.group === 'needs_you' && !item.snoozed_until)) {
-    lines.unshift(unread.length ? 'No item found that needs you in what could be read; not every source was read.' : 'Nothing needs you.')
+  const cards = learned.filter((card) => !card.error), failed = learned.filter((card) => card.error)
+  const lines = [...items.map(itemLine), ...cards.map(cardLine)]
+  if (!cards.length && !items.some((item) => item.group === 'needs_you' && !item.snoozed_until)) {
+    lines.unshift(unread.length || failed.length ? 'No item found that needs you in what could be read; not every source was read.' : 'Nothing needs you.')
   }
   lines.push(Object.entries(counts).map(([key, value]) => `${LABELS[key]}: ${value ?? 'unknown'}`).join(' | '))
   for (const source of unread) lines.push(`Unread: ${source.machine} ${source.source}: ${source.reason}`)
+  for (const card of failed) lines.push(`Unread: ${card.machine} CI learning ${card.project}: ${card.error}`)
   return `${lines.join('\n')}\n`
 }
 

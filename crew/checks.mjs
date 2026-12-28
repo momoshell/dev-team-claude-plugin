@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { GIT_STATUS_ARGS, HEX_OID, describeError, githubRepo, parseStatus, validOid, worktreeRegistered } from './lane-core.mjs'
+import { GIT_STATUS_ARGS, HEX_OID, UNSAFE_SCRIPT_CHAR, describeError, githubRepo, parseStatus, validOid, worktreeRegistered } from './lane-core.mjs'
 import { sampledBudget } from './host-sleep.mjs'
 import { acquireSuiteLock } from './suite-lock.mjs'
 import { WAVE_NAME, literalRelative } from './protocols.mjs'
@@ -931,6 +931,54 @@ function checkTimes(source) {
 const failedStep = (steps) => Array.isArray(steps)
   ? steps.find((step) => step?.conclusion === 'failure' && typeof step.name === 'string' && step.name.trim())?.name
   : undefined
+
+const MAX_STEP_COMMAND = 8192
+const RUN_MARK = '##[group]Run '
+const EXIT_MARK = '##[error]Process completed with exit code'
+
+// The step's `run:` script in an unmodified `gh run view --log` reply: the last `##[group]Run` block before the
+// first process-exit error. `gh` prefixes each line with job, step and time, and often labels every line
+// `UNKNOWN STEP`. Only the runner's framing is removed, so the script is returned as CI ran it or not at all.
+function stepCommand(log, step) {
+  const none = (commandReason) => ({ command: null, commandReason })
+  if (typeof log !== 'string') return none('log-unavailable')
+  if (!log.trim()) return none('empty-log')
+  let raw = log.split('\n')
+  if (raw.at(-1) === '') raw.pop()
+  // A CR is the log's line ending only when every line has one.
+  if (raw.every((line) => line.endsWith('\r'))) raw = raw.map((line) => line.slice(0, -1))
+  // Each line keeps its place in the log, so a gap in the chosen block shows. Null is an unframed line.
+  const parsed = raw.map((line, at) => {
+    const match = /^[^\t]*\t([^\t]*)\t\uFEFF?\d{4}-\d\d-\d\dT\S+Z ?([\s\S]*)$/.exec(line)
+    return match ? { label: match[1], text: match[2], at } : null
+  })
+  let lines = parsed.filter(Boolean)
+  // The failed step's own lines where `gh` names them, else the whole job's only when it names no step at all.
+  if (step !== null && lines.some(({ label }) => label === step)) lines = lines.filter(({ label }) => label === step)
+  else if (lines.some(({ label }) => label !== 'UNKNOWN STEP')) return none(step === null ? 'no-failed-step' : 'ambiguous-step-labels')
+  const texts = lines.map(({ text }) => text)
+  const exit = texts.findIndex((text) => text.startsWith(EXIT_MARK))
+  if (exit < 0) return none('no-exit-error')
+  const start = texts.slice(0, exit).findLastIndex((text) => text.startsWith(RUN_MARK))
+  if (start < 0) return none('no-run-group')
+  const end = texts.indexOf('##[endgroup]', start)
+  if (end < 0 || end > exit) return none('incomplete-log')
+  // A line left out inside the block shortens the script. A left-out header or exit error, or an unframed exit
+  // error anywhere before, means another block may be the one that failed.
+  const kept = new Set(lines.map(({ at }) => at))
+  const from = lines[start].at
+  const hides = (line, at) => !kept.has(at) && (line.includes(EXIT_MARK) ? at > from || !parsed[at] : at > from && line.includes(RUN_MARK))
+  if (lines[end].at - from !== end - start || raw.slice(0, lines[exit].at).some(hides)) return none('incomplete-log')
+  // The script sits between the header and `shell:`. A `uses:` action has no shell line and no script.
+  const shell = texts.slice(start + 1, end).findLastIndex((text) => text.startsWith('shell: '))
+  if (shell < 0) return none('not-a-script')
+  // The runner colours each script line as a whole.
+  const command = texts.slice(start + 1, start + 1 + shell).map((line) => line.replace(/^\x1b\[36;1m([\s\S]*)\x1b\[0m$/, '$1')).join('\n')
+  if (!command.trim()) return none('not-a-script')
+  if (UNSAFE_SCRIPT_CHAR.test(command)) return none('unsafe-text')
+  return command.length > MAX_STEP_COMMAND ? none('too-long') : { command, commandReason: null }
+}
+
 const actionJobId = (job) => Number.isSafeInteger(job?.databaseId) && job.databaseId > 0 ? String(job.databaseId) : null
 
 function requiredRows(nodes, repo) {
@@ -971,12 +1019,14 @@ function requiredRows(nodes, repo) {
 export function ciActions({ cwd, pr }, deps) {
   const repo = ciRepo(pr)?.join('/')
   const gh = (args) => repo ? runCommand({ cwd, command: 'gh', args: [...args, '-R', `github.com/${repo}`], timeoutMs: DEFAULT_TIMEOUT_MS }, deps) : unmeasured('invalid-input')
-  const log = async (run, args, failedStep) => {
+  const log = async (run, args, failedStep, seen) => {
     const result = await gh(['run', 'view', run, ...args])
     if (result.status !== 'green') return null
     // Strip terminal strings before the individual control characters. Keep tabs for gh's column prefix.
     const cleaned = stripVTControlCharacters(result.stdout.replace(/(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)|(?:\x1b[P^_X]|[\x90\x98\x9e\x9f])[^\x1b\x9c]*(?:\x1b\\|\x9c)/g, ''))
       .replace(/\x1b[ -/]*[0-~]|[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '')
+    // `seen` reads the reply as `gh` sent it, with its columns and its characters.
+    seen?.(result.stdout)
     const selected = failedStep === undefined ? '' : cleaned.split('\n').filter((line) => {
       const columns = line.split('\t', 3)
       return columns.length === 3 && columns[1] === failedStep
@@ -1019,7 +1069,7 @@ export function ciActions({ cwd, pr }, deps) {
   }
 }
 
-export async function diagnoseCi({ actions, wait, callCheck, onProgress, signatureIn, suiteFailures, listMax, head, base, ciRepairs, handFinished }) {
+export async function diagnoseCi({ actions, wait, callCheck, onProgress, signatureIn, suiteFailures, listMax, head, base, ciRepairs, handFinished, learn }) {
   const reruns = []
   let environmentSignature
   for (;;) {
@@ -1032,15 +1082,81 @@ export async function diagnoseCi({ actions, wait, callCheck, onProgress, signatu
     }
     const ci = await wait({ reruns, onProgress: progress, environmentSignature })
     if (ci.reason !== 'ci-red') return ci
+    const reads = new Map()
+    const readRun = async (run) => {
+      const latest = await actions.run(run)
+      if (latest) reads.set(run, latest)
+      return latest
+    }
+    const jobOf = ({ run, job }) => {
+      const jobs = reads.get(run)?.jobs
+      return Array.isArray(jobs) ? jobs.find((candidate) => actionJobId(candidate) === job) : undefined
+    }
+    const stepOf = (failure) => failure.failedStep ?? failedStep(jobOf(failure)?.steps) ?? null
     const failed = ci.checks.filter(({ bucket }) => bucket === 'fail')
     const failures = []
     for (const check of failed) {
       const promoted = check.originalBucket === 'cancel'
-      const log = check.run ? await actions.log(check.run, [promoted ? '--log' : '--log-failed', '--job', check.job], promoted ? check.failedStep : undefined) : null
-      failures.push({ ...check, available: log !== null, signature: signatureIn(log), ...suiteFailures([{ stdout: log }], Infinity) })
+      let raw
+      const log = check.run ? await actions.log(check.run, [promoted ? '--log' : '--log-failed', '--job', check.job], promoted ? check.failedStep : undefined, (text) => { raw = text }) : null
+      failures.push({ ...check, raw, available: log !== null, signature: signatureIn(log), ...suiteFailures([{ stdout: log }], Infinity) })
     }
+    const compare = async ({ name, run, tests, available }) => {
+      const unknown = { status: 'unmeasured', reason: 'ci-unmeasured', comparison: 'unmeasured' }
+      const workflow = run ? (await readRun(run))?.workflowDatabaseId : null
+      const baseRun = await actions.base(workflow, base)
+      if (!baseRun) return unknown
+      const links = { baseLink: baseRun.link }
+      let matches = false
+      if (baseRun.failed) {
+        if (!available) return { ...unknown, ...links }
+        if (tests.length) {
+          const log = await baseRun.log()
+          if (log === null) return { ...unknown, ...links }
+          const baseNames = new Set(suiteFailures([{ stdout: log }], Infinity).tests)
+          matches = tests.every((test) => baseNames.has(test))
+        } else {
+          const jobs = await baseRun.failedJobs()
+          if (jobs === null) return { ...unknown, ...links }
+          matches = jobs.includes(name)
+        }
+      }
+      return matches ? { status: 'unmeasured', reason: 'ci-base-red', comparison: 'same', ...links } : { status: 'green', reason: null, comparison: 'different', ...links }
+    }
+    // What a red job teaches the project (#2933). `learn` owns every failure in here, so none reaches the lane.
+    const observe = async (notBase) => learn?.(async () => {
+      const observations = []
+      for (const failure of failures) {
+        const { run, job, name, workflow, link, raw, available, tests, startedAt, completedAt } = failure
+        if (!await notBase(failure)) continue
+        // Without a verified Actions link there is no run to read and no log: what they would tell is unknown.
+        const unlinked = run ? null : 'no-verified-run'
+        if (run && !reads.has(run)) await readRun(run)
+        const step = stepOf(failure)
+        const timed = step === null ? undefined : jobOf(failure)?.steps?.find((entry) => entry?.name === step && entry.conclusion === 'failure')
+        const started = Date.parse(timed?.startedAt), ended = Date.parse(timed?.completedAt)
+        // GitHub reports a step it never timed as year 1.
+        const seconds = started > 0 && ended >= started ? (ended - started) / 1000 : null
+        observations.push({
+          run: run ?? null, job: job ?? null, workflow: workflow || null, jobName: name, link: link || null, step,
+          // With no job to name it, the head and the times tell one failure of a check from the next.
+          ...(unlinked ? { runReason: unlinked, jobReason: unlinked, head, startedAt, completedAt, startedAtReason: failure.startedAtReason, completedAtReason: failure.completedAtReason } : {}),
+          ...(workflow ? {} : { workflowReason: 'not-reported' }), ...(link ? {} : { linkReason: 'not-reported' }),
+          stepReason: step !== null ? null : unlinked ?? (jobOf(failure) ? 'no-failed-step' : 'job-unreadable'),
+          ...(unlinked ? { command: null, commandReason: unlinked } : stepCommand(raw, step)),
+          seconds, secondsReason: seconds === null ? unlinked ?? 'not-reported' : null,
+          // A log that was not read listed nothing: that is not "no failing tests".
+          ...(available ? { tests: tests.length > 0 } : { tests: null, testsReason: unlinked ?? 'log-unavailable' }),
+        })
+      }
+      return observations
+    })
+    // Where no gate decision compares with the base, this lookup is for the record only.
+    const observeUncompared = () => observe(async (failure) => (await compare(failure)).comparison !== 'same')
     const repeated = failures.find(({ signature }) => signature !== undefined)?.signature
     if (repeated !== undefined) {
+      // Before the rerun: the next attempt replaces these jobs.
+      await observeUncompared()
       if (reruns.length) return { ...ci, reason: 'red-after-environment-rerun', environmentSignature: repeated }
       environmentSignature = repeated
       const runs = new Map(failures.flatMap(({ run, signature }) => signature === undefined ? [] : [[run, signature]]))
@@ -1062,40 +1178,31 @@ export async function diagnoseCi({ actions, wait, callCheck, onProgress, signatu
       }
       continue
     }
-    if (ciRepairs >= MAX_CI_REPAIRS) return ci
-    let baseRed = null
-    for (const { name, link, run, tests, available } of failures) {
-      const comparison = await callCheck('ci', async () => {
-        const unknown = { status: 'unmeasured', reason: 'ci-unmeasured', comparison: 'unmeasured' }
-        const workflow = run ? (await actions.run(run))?.workflowDatabaseId : null
-        const baseRun = await actions.base(workflow, base)
-        if (!baseRun) return unknown
-        const links = { baseLink: baseRun.link }
-        let matches = false
-        if (baseRun.failed) {
-          if (!available) return { ...unknown, ...links }
-          if (tests.length) {
-            const log = await baseRun.log()
-            if (log === null) return { ...unknown, ...links }
-            const baseNames = new Set(suiteFailures([{ stdout: log }], Infinity).tests)
-            matches = tests.every((test) => baseNames.has(test))
-          } else {
-            const jobs = await baseRun.failedJobs()
-            if (jobs === null) return { ...unknown, ...links }
-            matches = jobs.includes(name)
-          }
-        }
-        return matches ? { status: 'unmeasured', reason: 'ci-base-red', comparison: 'same', ...links } : { status: 'green', reason: null, comparison: 'different', ...links }
-      }, null, { row: { action: 'base-comparison', head, name, link } })
-      if (comparison.reason === 'ci-base-red') baseRed ??= { ...ci, ...comparison, name, link }
+    if (ciRepairs >= MAX_CI_REPAIRS) {
+      await observeUncompared()
+      return ci
     }
+    let baseRed = null
+    const same = new Set()
+    for (const failure of failures) {
+      const { name, link } = failure
+      const comparison = await callCheck('ci', () => compare(failure), null, { row: { action: 'base-comparison', head, name, link } })
+      if (comparison.reason === 'ci-base-red') {
+        same.add(failure)
+        baseRed ??= { ...ci, ...comparison, name, link }
+      }
+    }
+    await observe((failure) => !same.has(failure))
     if (baseRed) return baseRed
     if (handFinished) return ci
     if (!await actions.current(head)) return { ...ci, status: 'unmeasured', reason: 'ci-unmeasured', detail: 'PR head or target could not be reconfirmed' }
-    return { repair: failures.map(({ name, link, tests, files, tail, available }) => ({
-      name, link, failingTests: tests.slice(0, listMax), failingFiles: files.slice(0, listMax),
-      ...(available ? { outputTail: tail } : { diagnostic: 'Failed log unavailable.' }),
-    })) }
+    return { repair: failures.map((failure) => {
+      const { name, link, tests, files, tail, available } = failure
+      return {
+        name, link, failedStep: stepOf(failure)?.replace(/[\p{Cc}\p{Cf}\u2028\u2029]+/gu, ' ') ?? 'unavailable', failingTests: tests.slice(0, listMax), failingFiles: files.slice(0, listMax),
+        ...(available ? { outputTail: tail } : { diagnostic: 'Failed log unavailable.' }),
+      }
+    }) }
   }
 }
 

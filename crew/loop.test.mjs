@@ -3485,7 +3485,7 @@ test('a reviewer findings_omitted count reaches the builder fix turn (S6-12)', a
     const item = f.requests.filter((r) => r.role === 'builder')[1].feedback.find((x) => x.id === 'findings-omitted')
     assert.equal(item?.role, role, mode)
     assert.equal(item?.count, count, mode)
-    assert.match(item.summary, new RegExp(`omitted ${count}`))
+    assert.match(item.summary, new RegExp(`omitted ${count} more should-fix or consider findings, none a must-fix`))
   }
 
   const f = fakes({ spec: { ...finishSpec(), tier: 'judge' }, review: 1, secondReview: 1, edit: (v) => {

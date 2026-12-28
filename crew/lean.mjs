@@ -174,7 +174,7 @@ export function promptFor({ request, spec, source, charters, body, section }) {
           'Read other code only to check a caller, callee or contract of assigned code. For earlier findings in Feedback, you may also read their locations and the code needed to carry or close them.',
         ]),
         'Scope requirements, failure modes, test-diff checks and coverage to this assignment. Report quality only on assigned paths, or across parts on the seam. Report the paths you inspected, not coverage of the whole diff. The review limits above still apply.',
-        'The prior findings in Feedback belong only to this assignment. Apply the carry and closure rules above under the original IDs, even if paths moved or are outside this range. List at most five findings for this assignment.',
+        'The prior findings in Feedback belong only to this assignment. Apply the carry and closure rules above under the original IDs, even if paths moved or are outside this range. For this assignment, list every must-fix and at most five should-fix and consider findings together; count only omitted should-fix and consider findings in `findings_omitted`.',
         '',
       ] : [],
     }

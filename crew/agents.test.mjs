@@ -34,7 +34,7 @@ test('charter copies of subject and review limits match protocol rules', () => {
     assert.ok(body.includes(`at most ${subjectLimit} characters`))
   }
   const reviewer = readFileSync(join(AGENTS_DIR, 'reviewer.md'), 'utf8')
-  const findings = Number(source.match(/v\.length > (\d+)\) defects\.push\('details\.findings/)[1])
+  const findings = Number(source.match(/\.length > (\d+)\) defects\.push\('details\.findings/)[1])
   const modes = Number(source.match(/failure_modes: \[\(v\) => Array\.isArray\(v\) && v\.length <= (\d+)/)[1])
   assert.equal(findings, 5)
   assert.equal(modes, 3)

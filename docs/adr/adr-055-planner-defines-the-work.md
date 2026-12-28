@@ -119,7 +119,8 @@ After PR-Agent and qodo-skills (ideas only):
 - **Requirements:** the reviewer restates the brief's ask as requirements and marks each `met`, `unmet` or
   `human-verify` with evidence. A `pass` carries no `unmet`.
 - **Findings:** a `must-fix` carries a `trigger`, the concrete state that breaks it; any finding may carry `start_line`,
-  `end_line` and `uncertain` (what was not verified). Findings are ranked, at most five per round, the rest counted.
+  `end_line` and `uncertain` (what was not verified). Every `must-fix` is listed. `should-fix` and `consider` findings are
+  ranked, at most five of the two together per turn, the rest counted (see the 2026-12-27 amendment, #2930).
   The reviewer reports only what it can explain with a concrete scenario, and does not flag style, docstrings, type
   hints or "verify" requests.
 - **Quality:** a separate report-only list (see the 2026-12-12 amendment, #2740).
@@ -754,3 +755,20 @@ No setting enables this. It applies to planning resumes and before
 `finish-ready`, without changing the finish reviewer or replenishing the check
 allowance. It does not apply to mechanical lanes and does not repeat on publishing rechecks,
 CI repairs or `crew finish --rebase`.
+
+## Amendment 2026-12-27: every must-fix is listed (#2930)
+
+Section 5 capped a review at five findings and counted the rest. An omitted finding's text was written nowhere. In the
+journals of 77 lanes started on one machine from 2026-12-24 to 2026-12-27, 11 returns in 5 lanes omitted 33 findings,
+and five of those returns listed five must-fixes. Whether an omitted finding was a must-fix was not recorded.
+
+A reviewer or tech-lead return now lists every `must-fix`, with no limit in code. The limit of five covers `should-fix`
+and `consider` findings together, and `findings_omitted` counts only the omitted ones of those two. A must-fix is never
+omitted or counted there. In a split review this applies to each assignment, and the counts are added. The validator
+does not apply the limit to an `insufficient` or `escalate` return: that path deletes a refused field, so the refusal
+would delete the must-fixes with the rest of the list.
+
+Code cannot check the severity of a finding that is not listed, so the charters carry that rule. Archived returns keep
+their counts and are not held to the new limit. A lane paused before this change replays its saved review returns under
+the old limit, and the builder is not told that their omitted findings are lesser.
+

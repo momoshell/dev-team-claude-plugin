@@ -783,7 +783,7 @@ test('P2 a reviewer pass carries no unmet requirement and follows a complete rev
   }
 })
 
-test('P2 a reviewer must-fix names its trigger, and at most five findings are listed with the rest counted', () => {
+test('P2 review returns list every must-fix and cap only lesser findings', () => {
   for (const severity of FINDING_SEVERITIES) {
     const defects = validateEnvelope('reviewer', review([finding({ severity })])).defects
     assert.equal(defects.some((d) => d.startsWith('details.findings[0].trigger')), severity === 'must-fix')
@@ -794,6 +794,17 @@ test('P2 a reviewer must-fix names its trigger, and at most five findings are li
     for (const [key, bad] of [['trigger', ''], ['uncertain', null], ['start_line', 0], ['end_line', Number.MAX_SAFE_INTEGER + 1]]) {
       assert.ok(validateEnvelope(role, review([{ ...valid, [key]: bad }], 'changes-needed', role)).defects.some((d) => d.startsWith(`details.findings[0].${key}`)))
     }
+  }
+  for (const role of ['reviewer', 'tech-lead']) {
+    const lesser = (i) => finding({ id: `L${i}`, severity: i % 2 ? 'consider' : 'should-fix' })
+    const listed = [...Array.from({ length: 6 }, (_, i) => finding({ id: `M${i}`, severity: 'must-fix', trigger: 'x' })), ...Array.from({ length: 5 }, (_, i) => lesser(i))]
+    assert.deepEqual(validateEnvelope(role, review(listed, 'changes-needed', role)).defects, [])
+    const over = review([...listed, lesser(5)], 'changes-needed', role)
+    assert.ok(validateEnvelope(role, over).defects.some((d) => d.includes('five should-fix and consider') && d.includes('details.findings_omitted')))
+    over.details.findings_omitted = 1
+    assert.deepEqual(validateEnvelope(role, over, { archived: true }).defects, [])
+    // A refusal would delete a non-done return's whole list, must-fixes included.
+    for (const status of ['insufficient', 'escalate']) assert.deepEqual(validateEnvelope(role, { ...over, status }).envelope.details.findings, over.details.findings)
   }
   const value = review(Array.from({ length: 6 }, (_, i) => finding({ id: `R${i}` })), 'pass')
   assert.ok(validateEnvelope('reviewer', value).defects.some((d) => d.includes('five') && d.includes('details.findings_omitted')))

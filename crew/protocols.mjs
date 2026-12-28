@@ -550,7 +550,7 @@ export function validateEnvelope(role, envelope, { archived = false, prior = [],
         else if (key === 'findings' && !Array.isArray(v)) defects.push('details.findings is a list of findings')
         else if (key === 'findings') {
           const seen = new Set()
-          if (['reviewer', 'tech-lead'].includes(role) && !archived && v.length > 5) defects.push('details.findings is limited to five; count the rest in details.findings_omitted')
+          if (['reviewer', 'tech-lead'].includes(role) && !archived && !tolerant && v.filter((finding) => ['should-fix', 'consider'].includes(finding?.severity)).length > 5) defects.push('details.findings is limited to five should-fix and consider findings together, beside every must-fix; count only the omitted should-fix and consider findings in details.findings_omitted')
           v.forEach((finding, index) => {
             const path = `details.findings[${index}]`
             if (!plain(finding)) { defects.push(`${path} is an object with ${FINDING_REQUIRED.join(', ')}`); return }

@@ -7,10 +7,8 @@ description: Use when running a /review session on a pull request or the local b
 
 The procedure for a `/review` session. Lane reviewers and tech-leads follow
 their seat charters instead. The runtime puts the do-not-flag list in ordinary
-reviewer and tech-lead prompts, not in outward review or check prompts. The
-loop checks up to five non-doc outward items in a disposable checkout. Only
-confirmed repros whose `writer` cites where production code writes the input
-or takes it in from the environment join open should-fixes and docs for the
+reviewer and tech-lead prompts, not in outward review prompts. Every non-doc
+outward item goes to the builder with the open should-fixes and docs for the
 builder. The judgment guidance is data in `references/do-not-flag.md`; this
 skill loads it and never restates it.
 

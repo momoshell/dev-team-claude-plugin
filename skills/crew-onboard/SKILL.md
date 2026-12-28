@@ -215,25 +215,27 @@ reports it as invalid, calibrate one.
    runs it before an old-source entry builds or runs. Once named paths are
    known, proof skips setup in a tree with no runnable rows. A setup failure
    that blocks a runnable row stops proof unmeasured as `setup-failed`, with
-   the command's reason in `setupReason`. Outward checks and reruns run up to
-   two items at once in separate disposable checkouts of the staged tree. Each
+   the command's reason in `setupReason`. Code measures the tests the builder
+   saved for outward items up to two at once, each in its own disposable
+   checkout, first on the tree before the fix and then on the fixed tree. Each
    fresh checkout runs `worktreeSetup` once with the same 10-minute timeout.
-   If the second checkout cannot be prepared, the first runs the items in order.
-   If no checkout is usable, a setup failure with proven cleanup marks items
-   `unverified: setup-failed: <detail>` without stopping the lane. Staging a
-   change or moving HEAD in the disposable checkout also counts as a setup
-   failure, even if the command exits successfully.
+   Warm-ups run one at a time per lane, also in a second checkout. If the second
+   checkout cannot be prepared, the first runs the tests in order. A proof
+   command must therefore tolerate two runs at once with the same `CREW_LANE`. A
+   setup failure leaves the tests unmeasured as `setup-failed: <detail>` without
+   stopping the lane.
+   Staging a change or moving HEAD in the disposable checkout also counts as a
+   setup failure, even if the command exits successfully.
    Optionally set `outwardWarmup` to compile the changed packages during the
    outward review. It uses the same command syntax and `{projectDir}` as
    `worktreeSetup`, gets `CREW_LANE`, and has the `proofTimeoutMs` deadline.
-   It runs after setup in a fresh outward checkout, including a second
-   checkout or one created for a finish rerun. Warm-up commands run one at a
-   time per lane. A reused checkout does not warm up again, even on a changed tree.
-   `git diff HEAD^ HEAD` shows the checked changes. Only ignored outputs from
-   a successful, clean warm-up are kept. On failure, crew can check from the
-   pre-warm state if it verifies cleanup and restore. Without `outwardWarmup`,
-   scratch setup still waits for a check. Changing the command does not require
-   recalibration.
+   It runs after setup in a fresh outward checkout, including one created for a
+   finish rerun. A reused checkout does not warm up again, even on a changed
+   tree. `git diff HEAD^ HEAD` shows the checked changes. Only ignored outputs
+   from a successful, clean warm-up are kept. On failure, crew can measure from
+   the pre-warm state if it verifies cleanup and restore. Without
+   `outwardWarmup`, scratch setup still waits for a saved test to run. Changing
+   the command does not require recalibration.
    Optionally set `builderChecks` to a list of non-empty, one-line commands,
    such as a lint or one package's tests. The builder runs them before returning
    and reports each result in `notes`; the loop does not run them or read results.

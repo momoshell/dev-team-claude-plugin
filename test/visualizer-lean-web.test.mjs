@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs'
 import { leanView, leanStageStatus, leanStageSummary, leanStageCountLabel, leanJournalEventLabel } from '../visualizer/web/src/lib/lean.js'
 import { sessionsFeedState } from '../visualizer/web/src/lib/activity.js'
 import { leanStatus } from '../visualizer/web/src/lib/fleet.js'
+import { publishedOpenPoints } from '../crew/finish.mjs'
 
 test('leanStageStatus gives every phase status the server sends a tone and a label', () => {
   for (const [status, label, tone] of [['escalate', 'Escalated', 'attention'], ['held', 'Held', 'attention'], ['insufficient', 'Insufficient', 'attention'], ['unmeasured', 'Unmeasured', 'quiet'], ['unknown', 'Outcome unknown', 'quiet'], ['running', 'No stage-end record', 'quiet'], ['done', 'Stage ended', 'ok'], ['failed', 'failed', 'fail'], ['stopped', 'stopped', 'attention']]) assert.deepEqual(leanStageStatus(status), { label, tone })
@@ -322,4 +323,103 @@ test('interim final review reports count as reported, not tested, until the batc
   const ended = outwardOf([...rows, { index: rows.length, event: 'stage-end', stage: 'outward-check', outcome: { outwardId: 'r1', checks } }])
   assert.deepEqual([ended.tested, ended.reported, ended.confirmed, ended.attempts.length], [3, 0, 2, 0])
   assert.deepEqual(ended.meter, ['Tested', 'Tested', 'Tested'])
+  // A builder-first lane answers every item on its build stage, with no limit of five.
+  const six = [...items, { summary: 'An upload leaks a handle.' }, { summary: 'A retry drops the header.' }, { summary: 'A stale lock survives.' }]
+  const answers = six.map((_, n) => ({ answer: 'left', turnId: 'o.builder.2', reason: 'item-wrong', citation: `src/upload.mjs:${n + 1}` }))
+  const answeredRows = [{ event: 'envelope', outwardReview: true, id: 'r1', report: { items: six } },
+    { event: 'stage-end', stage: 'build', outcome: { openFindingsFix: true, outward: { outwardId: 'r1', checks: answers } } }].map((row, index) => ({ index, ...row }))
+  const finished = leanLaneNow({ ...run, status: 'done', running: false, phases: [], open_stages: [] }, [], { matched: true, items: [], passes: [], rows: answeredRows }, at)
+  const left = finished.notes?.filter(({ label }) => label === 'Final review · Left') ?? []
+  assert.deepEqual([left.length, left.at(-1)?.summary], [6, 'A stale lock survives. (left: item-wrong; src/upload.mjs:6)'])
+})
+
+// Rows carry the fields the loop writes; the board and the archive replay must read them alike.
+test('the board and the archive replay count a saved test only for the published tree', async () => {
+  const { leanLaneNow, leanItemPassed } = await import('../visualizer/web/src/lib/lean-now.js')
+  const head = 'a'.repeat(40), pushed = 'b'.repeat(40), checked = 'c'.repeat(40), other = 'd'.repeat(40)
+  const pr = { number: 7, url: 'https://example.test/7' }
+  const items = ['first', 'second'].map((id) => ({ id, kind: 'reader', location: 'src/a.mjs:1', other: 'src/a.mjs:2', summary: `outward item ${id}`, fix: 'read fixed data' }))
+  // The second item's test was already green before the fix.
+  const journalOf = (rerunTree) => {
+    const checks = (measured) => ['red', 'green'].map((initial, at) => ({ answer: 'fixed', turnId: 'lane.builder.5',
+      repro: { file: `repro-${at + 1}.test.mjs`, title: `reads the value ${at + 1}`, input: 'staged contents', writer: 'src/a.mjs:1',
+        artifact: `outward-repro-5-${at + 1}.bin`, sha256: 'e'.repeat(64), tree: other, base: head,
+        ...(measured ? { initial: { state: initial, reason: null }, rerun: { state: at ? 'red' : 'green', reason: null, ...(rerunTree ? { tree: rerunTree } : {}) } } : {}) } }))
+    return [
+      { event: 'envelope', stage: 'outward-review', role: 'reviewer', id: 'lane.reviewer.4', outwardReview: true, counted: false, defects: [], error: null, turnError: null,
+        parsed: { role: 'reviewer', id: 'lane.reviewer.4', status: 'done', summary: 'outward report', details: { items } }, report: { items, reason: null, docsIds: [] } },
+      { event: 'stage-end', stage: 'build', outcome: { envelope: { role: 'builder', id: 'lane.builder.5', status: 'done', details: {} },
+        openFindingsFix: true, outward: { outwardId: 'lane.reviewer.4', checks: checks(false) }, reproIds: ['outward-item-1', 'outward-item-2'] } },
+      { event: 'stage-end', stage: 'outward-rerun', outcome: { status: 'done', reason: null, outwardId: 'lane.reviewer.4', checks: checks(true) } },
+      { event: 'stage-end', stage: 'rebase', outcome: { status: 'green', reason: null, head } },
+      { event: 'stage-end', stage: 'publish', outcome: { status: 'green', reason: null, pr } },
+      { event: 'pr', stage: null, pr },
+    ]
+  }
+  const reading = (commit, tree) => ({ event: 'check', check: 'outward-published-tree', head: commit,
+    result: tree ? { status: 'green', reason: null, stdout: `${tree}\n` } : { status: 'red', reason: 'nonzero-exit' } })
+  const firstPr = (rerunTree, ...trees) => { const rows = journalOf(rerunTree); return [...rows.slice(0, -1), ...trees.map((tree) => reading(head, tree)), rows.at(-1)] }
+  // A CI repair pushes another head: only a reading of that head can resolve the pass.
+  const repaired = (result) => [...journalOf(checked).slice(0, -1), reading(head, checked), { event: 'pr', stage: null, pr, awaitingCi: true },
+    { event: 'check', check: 'push', result: { status: 'green', reason: null, head: pushed } },
+    ...(result === undefined ? [] : [reading(pushed, result)]), { event: 'verdict', status: 'stopped', stage: 'ci-repair', reason: 'push-unmeasured' }]
+  for (const [name, rows, label] of [
+    ['first PR, matching tree', firstPr(checked, checked), null],
+    ['first PR, different tree', firstPr(checked, other), 'Passed on an earlier tree'],
+    ['first PR, failed reading', firstPr(checked, null), 'Published tree not measured'],
+    ['different tree, rerun names no tree', firstPr(undefined, other), null],
+    // One head read twice: the latest reading stands, whether or not it was measured.
+    ['matching tree, then a failed reading', firstPr(checked, checked, null), 'Published tree not measured'],
+    ['failed reading, then matching tree', firstPr(checked, null, checked), null],
+    ['failed reading, then different tree', firstPr(checked, null, other), 'Passed on an earlier tree'],
+    ['repair, current reading', repaired(checked), null],
+    ['repair, earlier tree', repaired(other), 'Passed on an earlier tree'],
+    ['repair, failed reading', repaired(null), 'Published tree not measured'],
+    ['repair, no reading', repaired(undefined), 'Published tree not measured'],
+  ]) {
+    const board = leanLaneNow({ adw_id: 'lean:s', goal: 's', status: 'done', running: false, tier: 'build', max_outward_checks: 5, phases: [], open_stages: [] },
+      [], { matched: true, items: [], passes: [], rows: rows.map((row, index) => ({ ...row, index })) }, Date.parse('2026-12-17T09:10:00Z'))
+      .notes.filter((note) => note.label.startsWith('Final review · ')).map((note) => `${note.label.split(' · ')[1]}: ${note.summary}`)
+    assert.deepEqual(board, [...(label ? [`${label}: outward item first`] : []), 'Not reproduced: outward item second'], name)
+    assert.deepEqual(publishedOpenPoints(rows, 'build').outward.map(({ item }) => item.id), label ? ['first', 'second'] : ['second'], name)
+  }
+
+  // The rerun stage reports the run before the fix first; only a test red there passes or is still failing.
+  const repro = journalOf(checked)[2].outcome.checks[0].repro
+  const answered = (state, after) => ({ answer: 'fixed', turnId: 'lane.builder.5',
+    repro: { ...repro, initial: { state, reason: state ? null : 'setup-failed' }, rerun: { state: after, reason: null } } })
+  const old = (after) => ({ verdict: 'reproduced', turnId: 'lane.reviewer.5', repro: { ...repro, initial: { state: 'red', reason: null }, rerun: { state: after, reason: null } } })
+  const unmeasured = ['Not measured before the fix', 'quiet', 'setup-failed']
+  for (const [name, check, shown, note] of [
+    ['green before, green after', answered('green', 'green'), ['Not reproduced', 'quiet', null], 'Not reproduced'],
+    ['green before, red after', answered('green', 'red'), ['Not reproduced', 'quiet', null], 'Not reproduced'],
+    ['unmeasured before, green after', answered(null, 'green'), unmeasured, 'Not measured before the fix'],
+    ['unmeasured before, red after', answered(null, 'red'), unmeasured, 'Not measured before the fix'],
+    ['red before, green after', answered('red', 'green'), null, null],
+    ['red before, red after', answered('red', 'red'), ['Still failing', 'fail', null], 'Still failing'],
+    ['old flow, green after', old('green'), null, null],
+    ['old flow, red after', old('red'), ['Still failing', 'fail', null], 'Confirmed'],
+  ]) {
+    const rows = journalOf(undefined).slice(0, 3).map((row, index) => ({ ...row, index }))
+    rows[0] = { ...rows[0], report: { items: [items[0]], reason: null, docsIds: [] } }
+    rows[2] = { ...rows[2], outcome: { ...rows[2].outcome, checks: [check] } }
+    const item = { name: 'outward-rerun', endIndex: 2, phase: { id: 1 }, state: { label: 'Done', tone: 'ok' }, summaries: [], recordedChecks: [], outcome: rows[2].outcome }
+    const lane = leanLaneNow({ adw_id: 'lean:s', goal: 's', status: 'done', running: false, tier: 'build', max_outward_checks: 5, phases: [], open_stages: [] },
+      [], { matched: true, items: [], rows, passRows: rows, passes: [{ index: -1, label: 'Initial pass', groups: [{ number: 0, items: [item] }] }] }, Date.parse('2026-12-17T09:10:00Z'))
+    const [stage] = lane.history[0].items
+    assert.deepEqual([leanItemPassed(stage), stage.reruns.map(({ label, tone, detail }) => [label, tone, detail])], [!shown, shown ? [shown] : []], name)
+    assert.deepEqual(lane.notes.filter((entry) => entry.label.startsWith('Final review · ')).map((entry) => entry.label.split(' · ')[1]), note ? [note] : [], name)
+  }
+
+  // A lane stopped after its check seats: the batch that owes answers lists every item, a historical one only the confirmed.
+  const judged = [{ verdict: 'reproduced', turnId: 'lane.reviewer.5', repro: { writer: 'src/a.mjs:1' } }, { verdict: 'refuted', turnId: 'lane.reviewer.6' }]
+  // A repeat turn after a batch that recorded no check was sent the review findings only.
+  for (const [start, expected, checks = judged] of [[{ owesAnswers: true }, ['outward item first', 'outward item second']], [{}, ['outward item first']], [{}, [], []]]) {
+    const rows = [journalOf(undefined)[0], { event: 'stage-end', stage: 'outward-check', outcome: { outwardId: 'lane.reviewer.4', checks } },
+      { event: 'stage-start', stage: 'build', openFindingsTurn: 1, ...start }].map((row, index) => ({ ...row, index }))
+    const building = { id: 1, name: 'build', status: 'running', started_at: '2026-12-17T09:00:00Z', recorded_end: false }
+    const lane = leanLaneNow({ adw_id: 'lean:s', goal: 's', status: 'running', running: true, tier: 'build', max_outward_checks: 5, phases: [building], open_stages: ['build'] },
+      [], { matched: true, items: [], passes: [], rows }, Date.parse('2026-12-17T09:10:00Z'))
+    assert.deepEqual(lane.fixes, expected)
+  }
 })

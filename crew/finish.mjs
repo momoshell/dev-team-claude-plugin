@@ -274,9 +274,13 @@ function outwardReviewRecord(row, refusalReason) {
 }
 
 function replayOutwardChecks(report, id, row) {
-  if (!report?.items || report.checksUnreadable || row.event !== 'stage-end' || !['outward-check', 'outward-rerun'].includes(row.stage)
-    || !Object.hasOwn(row.outcome ?? {}, 'checks')) return report
-  const updated = foldOutwardChecks(report, id, row.outcome, row.stage === 'outward-rerun')
+  if (!report?.items || row.event !== 'stage-end') return report
+  // The builder's answers arrive on its batch's build stage; the same row read twice changes nothing.
+  const answered = row.stage === 'build' && row.outcome?.outward
+  if (report.checksUnreadable && !answered) return report
+  if (answered ? report.checks?.some(({ answer }) => answer)
+    : !['outward-check', 'outward-rerun'].includes(row.stage) || !Object.hasOwn(row.outcome ?? {}, 'checks')) return report
+  const updated = foldOutwardChecks(report, id, answered || row.outcome, row.stage === 'outward-rerun')
   if (updated) return updated
   const { checks: _, ...retained } = report
   return { ...retained, checksUnreadable: true }
@@ -287,14 +291,24 @@ function markMissingOutwardChecks(report) {
     ? { ...report, checksUnreadable: true } : report
 }
 
+// The tree a `checked-tree` row read, or undefined unless the row holds all of a green reading.
+function greenTree(row) {
+  const { status, stdout, stdoutBytes } = row.result ?? {}
+  return status === 'green' && typeof stdout === 'string' && (stdoutBytes === undefined || stdoutBytes === Buffer.byteLength(stdout)) ? stdout.trim() : undefined
+}
+
 function finishOpenHistory(rows, refusalReason, reviewStart = finishReviewStart(rows, rows.length), drops) {
   const logical = new Map(), prior = new Map(), pending = new Set(), closedDocs = new Set(), reproReviews = new Map()
   const findingState = { open: new Map(), closedDocs, order: 0 }
   const reproReviewsComplete = () => reproReviews.size > 0 && [...reproReviews.values()].every(Boolean)
   let turns = 0, boundEnded = false, marked = false, outward, batchPending = false, reproIds, measured = false, imported = false
+  // batchTree is the pending batch's pre-fix tree: undefined until it is first sent, null if no tree was read before that.
+  let checkedTree, batchTree
   for (const [index, row] of rows.entries()) {
     if (index >= reviewStart && (index === reviewStart || row.event === 'finish-ready' || boundaryStop(row))) imported = true
     if (outward && stageStart(row, 'base-paths')) outward.report = withoutOutwardReruns(outward.report)
+    if (row.event === 'check' && row.check === 'checked-tree') checkedTree = greenTree(row) ?? checkedTree
+    if (batchPending && batchTree === undefined && stageStart(row, 'build') && row.openFindingsTurn) batchTree = validOid(checkedTree) ? checkedTree : null
     if (stageStart(row, 'build')) marked = false
     const ordinal = stageStart(row, 'build') ? row.openFindingsTurn : undefined
     const completed = row.event === 'stage-end' && row.stage === 'build' && (row.outcome?.openFindingsFix === true || skippedFix(row))
@@ -305,11 +319,12 @@ function finishOpenHistory(rows, refusalReason, reviewStart = finishReviewStart(
     }
     if (completed) {
       // The initial batch runs after checking non-doc items, even if no repro was admitted.
-      if (batchPending) outward.report = markMissingOutwardChecks(outward.report)
+      if (batchPending) outward.report = markMissingOutwardChecks(replayOutwardChecks(outward.report, outward.id, row))
       // Keep the IDs the builder received, including any suffixes added to avoid collisions.
       reproIds = batchPending && outward.report.checks ? row.outcome.reproIds : undefined
       reproReviews.clear()
       batchPending = false
+      batchTree = undefined
       pending.clear()
     }
     if (row.event === 'commit') {
@@ -323,11 +338,13 @@ function finishOpenHistory(rows, refusalReason, reviewStart = finishReviewStart(
       if (!boundEnded) {
         if (outward) outward.report = markMissingOutwardChecks(outward.report)
         batchPending = false
+        batchTree = undefined
       }
     }
     if (row.event === 'envelope' && row.outwardReview === true) {
       outward = outwardReviewRecord(row, refusalReason)
       batchPending = true
+      batchTree = undefined
       reproIds = undefined
       closedDocs.clear()
     } else if (outward) {
@@ -368,6 +385,7 @@ function finishOpenHistory(rows, refusalReason, reviewStart = finishReviewStart(
     ...(turns || measured ? { openFixes: { turns, boundEnded } } : {}),
     ...(pending.size ? { pendingOpenFindings: [...pending] } : {}),
     ...(outward ? { outwardSeed: { ...outward, report: withoutOutwardReruns(outward.report), closedDocs: [...closedDocs], batchPending,
+      ...(batchTree !== undefined ? { batchTree } : {}),
       ...(reproIds !== undefined && !reproReviewsComplete() ? { reproIds } : {}) } } : {}),
   }
 }
@@ -396,9 +414,8 @@ function finishTechLeadPass(rows, drops) {
       || row.event === 'run-start' || row.event === 'finish-ready' || boundaryStop(row)) {
       checkedTree = secondReviewTree = details = undefined
     } else if (row.event === 'check' && row.check === 'checked-tree') {
-      const { status, stdout, stdoutBytes } = row.result ?? {}
       secondReviewTree = details = undefined
-      checkedTree = status === 'green' && typeof stdout === 'string' && (stdoutBytes === undefined || stdoutBytes === Buffer.byteLength(stdout)) ? stdout.trim() : undefined
+      checkedTree = greenTree(row)
     } else if (row.event === 'stage-end' && row.stage === 'second-review') {
       details = reviewDetails(row)
     } else if (row.role === 'tech-lead' && (row.event === 'review-reused' || row.event === 'verdict' && row.status === 'reviewed')) {
@@ -1453,10 +1470,13 @@ export function publishedOpenPoints(rows, recordedTier) {
     throw new FinishRefusal('finish-rebase-evidence', 'the journal has an invalid open finding')
   }
   const { outward: report, openFixes } = bodySeed ?? {}
+  // Only a reading of this very head says whether a saved rerun is about the published tree.
+  // The latest reading is the one the body was written from, so a failed one is not skipped.
+  const measured = rows.findLast((row) => row.event === 'check' && row.check === 'outward-published-tree' && head !== undefined && row.head === head)
   return {
     head, findings,
     ...(openFixes ? { openFixes } : {}),
-    outward: outwardPoints(report, new Set(bodySeed?.closedDocs)).filter(({ resolved }) => !resolved),
+    outward: outwardPoints(report, new Set(bodySeed?.closedDocs), measured?.result?.status === 'green' ? measured.result.stdout?.trim() : undefined).filter(({ resolved }) => !resolved),
     outwardReport: report && { reason: report.reason, dropped: report.dropped, ...(report.checksUnreadable ? { checksUnreadable: true } : {}) },
   }
 }

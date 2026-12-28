@@ -361,21 +361,61 @@ const pathLine = (v) => nonblank(v) && /:[1-9]\d*$/.test(v) && citation(v, true)
 const reproFields = ['file', 'title', 'input', 'writer']
 const validRepro = (v) => [v.file, v.title, v.input].every(nonblank) && literalRelative(v.file) && !/[\x00-\x1f\x7f\uFFFD]/.test(v.file) && !v.title.includes('\0')
   && (v.writer === null || pathLine(v.writer))
-const checkFields = (verdict) => verdict === 'refuted' ? ['verdict', 'evidence', 'citation'] : ['verdict', 'evidence']
-function validCheckerReturn(v) {
-  if (!plain(v) || !nonblank(v.evidence)) return false
-  if (v.verdict === 'reproduced') return exact(v, [...checkFields(v.verdict), ...reproFields]) && validRepro(v)
-  return exact(v, checkFields(v.verdict)) && (v.verdict === 'refuted' ? pathLine(v.citation) : v.verdict === 'unverified')
+// The builder's answer for each outward item it was sent, by the ID the loop issued.
+const LEFT_REASONS = Object.freeze(['no-writer', 'item-wrong', 'unreachable-by-test'])
+const ANSWER_FIELDS = Object.freeze({
+  fixed: ['id', 'result', ...reproFields],
+  untested: ['id', 'result', 'reason', 'writer'],
+  left: ['id', 'result', 'reason', 'citation'],
+})
+function outwardAnswerDefects(answers, ids) {
+  if (!Array.isArray(answers)) return [`details.outwardAnswers is required: one entry for each of ${ids.join(', ')}`]
+  const defects = []
+  answers.forEach((answer, i) => {
+    const path = `details.outwardAnswers[${i}]`
+    const result = plain(answer) && Object.hasOwn(ANSWER_FIELDS, answer.result) ? answer.result : null
+    if (!result || !exact(answer, ANSWER_FIELDS[result]) || !ANSWER_FIELDS[result].every((key) => nonblank(answer[key]))) {
+      defects.push(`${path} is one of ${Object.entries(ANSWER_FIELDS).map(([name, keys]) => `{${keys.join(', ')}} with result ${name}`).join('; ')}, all nonblank strings`)
+    } else if (result === 'fixed' && !validRepro(answer)) defects.push(`${path} has a repo-relative file, a title, an input and a path:line writer`)
+    else if (result === 'untested' && !pathLine(answer.writer)) defects.push(`${path}.writer is path:line`)
+    else if (result === 'left' && !LEFT_REASONS.includes(answer.reason)) defects.push(`${path}.reason is one of ${LEFT_REASONS.join(', ')}`)
+    else if (result === 'left' && !pathLine(answer.citation)) defects.push(`${path}.citation is path:line`)
+  })
+  for (const id of ids) if (answers.filter((answer) => answer?.id === id).length !== 1) defects.push(`details.outwardAnswers answers ${id} exactly once`)
+  if (answers.some((answer) => plain(answer) && !ids.includes(answer.id))) defects.push(`details.outwardAnswers answers only ${ids.join(', ')}`)
+  return defects
 }
 
-const OUTWARD_RUN_REASONS = Object.freeze(['cleanup-unproven', 'unsupported-runner', 'unsafe-path', 'setup-failed', 'runner-failed', 'no-report', 'named-test-unmeasured', 'artifact-failed'])
+const OUTWARD_RUN_REASONS = Object.freeze(['cleanup-unproven', 'unsupported-runner', 'unsafe-path', 'setup-failed', 'runner-failed', 'no-report', 'named-test-unmeasured', 'artifact-failed', 'pre-fix-tree-unknown'])
 const OUTWARD_CHECK_REASONS = Object.freeze([...OUTWARD_REASONS, ...OUTWARD_RUN_REASONS, 'over-limit', 'not-reached', 'extra-changes', 'test-passed'])
 const validSetupDetail = ({ reason, detail }) => reason === 'setup-failed' && nonblank(detail) && detail.length <= 160 && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(detail)
 const validRun = (v) => plain(v) && exact(v, ['state', 'reason', ...(Object.hasOwn(v, 'detail') ? ['detail'] : [])])
   && (!Object.hasOwn(v, 'detail') || validSetupDetail(v))
   && (v.state === null ? OUTWARD_RUN_REASONS.includes(v.reason) : ['red', 'green'].includes(v.state) && v.reason === null)
+// A rerun names the tree it ran on; reports written before that name none.
+const validRerun = (v) => {
+  if (!plain(v) || !Object.hasOwn(v, 'tree')) return validRun(v)
+  const { tree, ...run } = v
+  return /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(tree) && validRun(run)
+}
+// A builder's answer as the report keeps it. A saved test carries the pre-fix tree it must be red on.
+function validOutwardAnswer(check) {
+  const { answer, turnId, reason, writer, citation, repro } = check
+  if (!nonblank(turnId) || !/\.builder\.[1-9]\d*$/.test(turnId)) return false
+  if (answer === 'left') return exact(check, ['answer', 'turnId', 'reason', 'citation']) && LEFT_REASONS.includes(reason) && pathLine(citation)
+  if (answer === 'untested') return exact(check, ['answer', 'turnId', 'reason', 'writer']) && nonblank(reason) && pathLine(writer)
+  if (answer !== 'fixed' || !exact(check, ['answer', 'turnId', 'repro']) || !plain(repro)) return false
+  const has = (key) => Object.hasOwn(repro, key)
+  // A saved test names no pre-fix tree only where that tree is not known.
+  const treeless = repro?.initial?.reason === 'pre-fix-tree-unknown'
+  const keys = [...reproFields, ...(has('artifact') ? ['artifact', 'sha256', ...(treeless ? [] : ['tree', 'base'])] : []), ...(has('initial') ? ['initial'] : []), ...(has('rerun') ? ['rerun'] : [])]
+  return exact(repro, keys) && validRepro(repro) && repro.writer !== null
+    && (!has('artifact') || (/^outward-repro-[1-9]\d*-[1-9]\d*\.bin$/.test(repro.artifact) && /^[a-f0-9]{64}$/.test(repro.sha256) && (treeless || [repro.tree, repro.base].every((oid) => /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(oid)))))
+    && (!has('initial') || validRun(repro.initial)) && (!has('rerun') || (has('artifact') && has('initial') && validRerun(repro.rerun)))
+}
 function validOutwardCheck(check) {
   if (!plain(check)) return false
+  if (Object.hasOwn(check, 'answer')) return validOutwardAnswer(check)
   const { verdict, turnId, evidence, repro, reason } = check
   const issued = Object.hasOwn(check, 'turnId')
   if (issued && (!nonblank(turnId) || !/\.reviewer\.[1-9]\d*$/.test(turnId))) return false
@@ -390,7 +430,7 @@ function validOutwardCheck(check) {
     const reran = plain(repro) && Object.hasOwn(repro, 'rerun')
     if (!issued || !cited || !exact(repro, [...reproFields, 'artifact', 'sha256', 'initial', ...(reran ? ['rerun'] : [])]) || !validRepro(repro)
       || repro.artifact !== `outward-repro-${turnId.split('.').at(-1)}.bin` || typeof repro.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(repro.sha256) || !validRun(repro.initial)
-      || (reran && !(reproduced && repro.writer !== null && validRun(repro.rerun)))) return false
+      || (reran && !(reproduced && repro.writer !== null && validRerun(repro.rerun)))) return false
   }
   if (reproduced) return ran && repro.initial.state === 'red'
   return verdict === 'unverified' && OUTWARD_CHECK_REASONS.includes(reason)
@@ -413,8 +453,10 @@ export function validOutwardReport(report) {
   return reason === null && Array.isArray(items) && items.every((item) => !outwardItemDefect(item))
     && docsIds.length === items.filter(({ kind }) => kind === 'docs').length
     && (!checked || (Array.isArray(checks) && checks.length === items.length - docsIds.length && checks.every(validOutwardCheck)
-      && new Set(checks.flatMap(({ turnId }) => turnId ? [turnId] : [])).size === checks.filter(({ turnId }) => turnId).length
-      && checks.filter(({ turnId }) => turnId).length <= MAX_OUTWARD_CHECKS))
+      // Only the retired checker seats had one turn each and a cap; one builder turn answers many items.
+      && (checks.every((check) => check.answer) || (checks.every((check) => !check.answer)
+        && new Set(checks.flatMap(({ turnId }) => turnId ? [turnId] : [])).size === checks.filter(({ turnId }) => turnId).length
+        && checks.filter(({ turnId }) => turnId).length <= MAX_OUTWARD_CHECKS))))
     && new Set(docsIds).size === docsIds.length && docsIds.every((id) => typeof id === 'string' && /^outward-doc-[1-9]\d*$/.test(id) && FINDING_ID.test(id))
 }
 const QUALITY_CLASSES = Object.freeze(['reuse', 'shape'])
@@ -429,7 +471,7 @@ const DETAIL_KEYS = Object.freeze({
 // Fields a role may carry beyond its required ones. A planner states the context the builder's arms read.
 const OPTIONAL_DETAIL_KEYS = Object.freeze({
   planner: ['validation_lane', 'judge', 'question'],
-  builder: ['tests', 'notes', 'question', 'subject', 'gap'],
+  builder: ['tests', 'notes', 'question', 'subject', 'gap', 'outwardAnswers'],
   reviewer: ['question', 'closed', 'findings_omitted'],
   'tech-lead': ['question', 'closed', 'findings_omitted'],
   lead: ['question', 'target', 'instructions'],
@@ -494,7 +536,7 @@ const FINDING_RULES = {
 
 // Returns { envelope, defects, dropped?, outwardDrops? }. An empty defects list is an envelope the loop can act on;
 // a refused object root is still returned, a non-object root is null.
-export function validateEnvelope(role, envelope, { archived = false, prior = [], outwardReview = false, outwardCheck = false } = {}) {
+export function validateEnvelope(role, envelope, { archived = false, prior = [], outwardReview = false, outwardIds = null } = {}) {
   if (!plain(envelope)) return { envelope: null, defects: ['envelope is a JSON object'] }
   const defects = []
   for (const key of Object.keys(envelope)) {
@@ -506,10 +548,6 @@ export function validateEnvelope(role, envelope, { archived = false, prior = [],
   if (!nonempty(envelope.id)) defects.push('id is a nonempty string')
   if (!ENVELOPE_STATUSES.includes(envelope.status)) defects.push(`status is one of ${ENVELOPE_STATUSES.join(', ')}`)
   if (!nonempty(envelope.summary)) defects.push('summary is a nonempty string')
-  if (outwardCheck) {
-    if (role !== 'reviewer' || envelope.status !== 'done' || !nonblank(envelope.summary) || !validCheckerReturn(envelope.details)) defects.push('outward check requires one done reviewer verdict with evidence and its variant fields')
-    return { envelope, defects }
-  }
   if (outwardReview) {
     if (role !== 'reviewer') defects.push('outward review requires the reviewer role')
     if (nonempty(envelope.summary) && !envelope.summary.trim()) defects.push('outward review summary is nonblank')
@@ -587,5 +625,6 @@ export function validateEnvelope(role, envelope, { archived = false, prior = [],
       if (!tolerant && role === 'lead' && details.decision === 'bounce' && !Object.hasOwn(details, 'target')) defects.push('details.target is required for a bounce: builder or planner')
     }
   }
+  if (outwardIds && role === 'builder' && envelope.status === 'done' && plain(envelope.details)) defects.push(...outwardAnswerDefects(envelope.details.outwardAnswers, outwardIds))
   return { envelope, defects, ...(tolerant ? { dropped } : {}) }
 }

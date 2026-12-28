@@ -997,11 +997,21 @@ be inside the checkout or project directory:
 
 Each path those arguments can name is also resolved in the prepared checkout, as
 each command starts and ends and again before a result is kept, from the checkout
-root and from every directory the arguments name (`env -C ui`). When one resolves
-outside the checkout and project directory (a link that setup installed, or a
-virtual environment's interpreter), nothing from that checkout is kept. The same
-holds for an argument that can name more than 10,000 paths, such as a long
-comma-separated title inside an option.
+root and from every directory the arguments name (`env -C ui`). A path can
+resolve outside the checkout and project directory (a link that setup installed,
+or a virtual environment's interpreter). When a check at a command's start or end
+finds one, nothing from that checkout is kept. When the check before a result is
+kept finds one, only that row's result is not kept. The same holds for an
+argument that can name more than 10,000 paths, such as a long comma-separated
+title inside an option.
+
+Each check also makes at most 10,000 lookups over all its arguments and
+directories. A lookup is one name resolved from one directory, so the count grows
+with names times directories. A check that needs more has not shown the paths to
+be covered, and counts as one that found a path outside, with the same scope. A
+result that is not kept is not reused, and its row says `path-not-covered`. The
+check before a result is kept takes the arguments of all the row's commands
+together, so it can pass the limit when no single command does.
 
 The check reads text, so some inside paths are refused too. Tools found on
 `PATH` and files a script opens by itself are not compared. Neither is a tracked

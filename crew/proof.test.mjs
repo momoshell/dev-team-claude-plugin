@@ -931,3 +931,48 @@ test('proof imports only builtins and its pinned check runner and leaves', () =>
   assert.ok(hostSleep.length > 0 && hostSleep.every((name) => name.startsWith('node:')))
   assert.deepEqual(imports('./proof-reporter.mjs'), [])
 })
+
+test('proof reuse bounds path lookups across arguments and discovered directories', async () => {
+  const outside = join(scratchDir('proof-lookups-outside-'), 'file')
+  writeFileSync(outside, '')
+  const names = (prefix, length) => Array.from({ length }, (_, i) => `${prefix}${i}`)
+  const dirs = names('d', 79), many = names('d', 101)
+  const make = (list) => (root) => { for (const dir of list) mkdirSync(join(root, dir)) }
+  const link = (path) => (root) => { mkdirSync(dirname(join(root, path)), { recursive: true }); symlinkSync(outside, join(root, path)) }
+  // With the root, 79 directories are 80 places. The names are those, the padding, `fake` and the report's stand-in.
+  const flat = (padding) => ({ setup: ['fake', ...dirs.slice(0, 40), ...names('m', padding)], run: ['fake', '{report}', ...dirs.slice(40)], arrange: make(dirs) })
+  const cases = {
+    under: { ...flat(43), kept: true },
+    exact: { ...flat(44), kept: true },
+    'over, all commands together': { ...flat(45), kept: false },
+    'over, one command as it starts': { setup: ['fake'], run: ['fake', '{report}', ...many], arrange: make(many), cleared: many, kept: false },
+    'another argument\'s directory': { setup: ['fake', 'outer', 'leaf'], run: ['fake', '{report}'], arrange: link('outer/leaf'), kept: false },
+    'a directory reached through another': { setup: ['fake', 'outer', 'inner', 'leaf'], run: ['fake', '{report}'], arrange: link('outer/inner/leaf'), kept: false },
+  }
+  for (const [label, { setup, run, arrange, cleared = [], kept }] of Object.entries(cases)) {
+    const cwd = scratchDir('proof-lookups-')
+    git(cwd, 'init', '-q'); git(cwd, '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '--allow-empty', '-qm', 'base')
+    writeFileSync(join(cwd, 'a.xml'), '')
+    const project = { proof: [{ match: '*.xml', setup: setup.join(' '), run: run.join(' ') }] }
+    const ran = { base: 0, build: 0 }, proofCache = new Map()
+    const fake = async (spec) => {
+      if (spec.command !== 'fake') return runSuite(spec)
+      const report = spec.args[0]?.endsWith('.xml') ? spec.args[0] : null
+      if (!report) arrange(spec.cwd)
+      else {
+        const side = spec.cwd === cwd ? 'build' : 'base'
+        ran[side]++
+        writeFileSync(report, `<testsuite><testcase name="works">${side === 'base' ? '<failure/>' : ''}</testcase></testsuite>`)
+        if (side === 'base') for (const dir of cleared) rmSync(join(spec.cwd, dir), { recursive: true })
+      }
+      return { status: 'green', reason: null, stdout: '', stderr: '' }
+    }
+    for (const attempt of [1, 2]) {
+      const result = await proveTests({ cwd, project, tests: [{ file: 'a.xml', title: 'works' }] }, { runSuite: fake, proofCache })
+      assert.equal(result.status, 'green', label)
+      assert.equal(result.rows[0].oldSource, kept && attempt === 2 ? 'reused' : 'measured', label)
+      assert.equal(result.rows[0].oldSourceReason, kept ? undefined : 'path-not-covered', label)
+    }
+    assert.deepEqual(ran, { base: kept ? 1 : 2, build: 2 }, label)
+  }
+})

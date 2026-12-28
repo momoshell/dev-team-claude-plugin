@@ -19,7 +19,7 @@ import { definitionFor } from './seat-definition.mjs'
 import { loadGuidelines } from '../skills/review-procedure/scripts/load-guidelines.mjs'
 
 const MAX_DROPPED = 10
-const LOOP_STAGES = 'The loop runs each test the builder names on the old source and on the build. It then runs the suite, commits, rebases and opens the PR. Do not run those stages yourself.'
+const LOOP_STAGES = 'The loop proves each test the builder names on the old source and on the build, may reuse a proving old-source result from earlier in the run while its inputs are unchanged, and always runs the build side. It then runs the suite, commits, rebases and opens the PR. Do not run those stages yourself.'
 const stopped = (reason) => ({ status: 'stopped', reason, pr: null })
 
 function recordState(leanDir, sessionFiles) {

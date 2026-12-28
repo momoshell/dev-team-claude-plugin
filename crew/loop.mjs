@@ -28,7 +28,7 @@
 // A seat's return is never trusted from the callback: the envelope is read back from the path
 // the loop issued, parsed and validated as P2, and must carry the id the loop issued.
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { appendFile, lstat, mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
@@ -44,7 +44,7 @@ import { recordCiFailures } from './ci-learning.mjs'
 import { HEX_OID, buildHow, describeError as describe, finishFindingRole, GIT_STATUS_ARGS, gitRepoState, isObject as object, MAX_OPEN_FINDINGS_TURNS, mergeReviewFindings, oneLine, openFindingsLine, openPointLine, orderedFindings, outwardPoints, outwardReportNote, parseJournalRows, passedRerun, REPO_VIOLATIONS, REVIEW_DIFF_FLAGS, techLeadSeedFindings, trackOpenFindings, validOid, validOpenFindings } from './lane-core.mjs'
 import { readLaneOverlap } from './lane-overlap.mjs'
 import { ONBOARD_REASONS, OnboardRefusal, requireLaneProject, validEnvironmentSignatures, validProtectedPaths, validSuiteGate } from './onboard.mjs'
-import { prepareBaseProof, PROOF_TIMEOUT_DEFAULT_MS, proveTests, splitCommand, withBaseWorktree } from './proof.mjs'
+import { prepareBaseProof, PROOF_TIMEOUT_DEFAULT_MS, proofMisses, proveTests, splitCommand, withBaseWorktree } from './proof.mjs'
 import { foldOutwardChecks, freezeCandidate, outwardCheckTree, outwardRunner } from './outward-check.mjs'
 import { measureReviewContinuity, reviewNumstat, validReviewerSnapshot } from './review-continuity.mjs'
 import { TIERS, AGENT_ROLES, FINDING_ID, FINDING_SEVERITIES, MAX_OUTWARD_CHECKS, markdownSection, mergeQuality, runOverrideDefects, validateEnvelope, validOutwardReport, validQualityItem } from './protocols.mjs'
@@ -399,6 +399,7 @@ function compactOpenPointLine({ id, outwardId, severity, summary }, link) {
   return `${prefix}: ${firstSentence(summary)}`
 }
 
+const reusedNote = ({ oldSource }) => oldSource === 'reused' ? ' (result reused from an earlier proof in this run)' : ''
 function renderLaneBody({ spec, tier, open, openFixes, outward, outwardEntries, carriedOutward, reviewQuality, fastMeasurements, provedTests, lastProved, republish, recheckSkip, reviewScope, currentBase, planSummary, subject, builderSummary, isFinish, stop, finishReviews, ciGate, fixedPlan, testsRequired, suiteLines, planSections, head, ci }) {
   const outwardNote = outwardReportNote(outward)
   const outwardLines = tier === 'mechanical' ? [] : ['', '## Outward review', ...(!outward
@@ -454,7 +455,7 @@ function renderLaneBody({ spec, tier, open, openFixes, outward, outwardEntries, 
       ...spec.fastChecks.map((command) => `- Fast check on rebased commit ${recheckSkip.rebased}: green; ${oneLine(command)}.`),
       `- Scoped review on rebased commit ${recheckSkip.rebased}: pass (${tier === 'judge' ? 'reviewer and tech-lead' : 'reviewer'}).`,
     ] : recheckSkip ? [`- ${ciGate ? 'Reviews' : 'The suite and reviews'} checked pre-rebase commit ${recheckSkip.reviewed} on old base ${recheckSkip.oldBase}. They were not repeated on rebased commit ${recheckSkip.rebased} on new base ${recheckSkip.onto} because the rebase was clean and shared no path.`] : []),
-    ...(proved.length ? [...proved.map(({ file, title, base }) => `- ${oneLine(file)}: ${oneLine(title)} ${base?.reason === 'base-package-absent' ? 'had its package absent on the old source (base-package-absent)' : base?.reason === 'base-test-absent' ? 'had its test file absent on the old source (base-test-absent)' : 'was red on the old source'}, green on ${lastProved.has(`${file}\0${title}`) ? proofTarget : 'an earlier build turn; the last build turn did not name it.'}`), ...(!fixedPlan && tier === 'mechanical' ? ['Review: none, mechanical lane, not reviewed.'] : [])]
+    ...(proved.length ? [...proved.map(({ file, title, base, oldSource }) => `- ${oneLine(file)}: ${oneLine(title)} ${base?.reason === 'base-package-absent' ? 'had its package absent on the old source (base-package-absent)' : base?.reason === 'base-test-absent' ? 'had its test file absent on the old source (base-test-absent)' : 'was red on the old source'}${reusedNote({ oldSource })}, green on ${lastProved.has(`${file}\0${title}`) ? proofTarget : 'an earlier build turn; the last build turn did not name it.'}`), ...(!fixedPlan && tier === 'mechanical' ? ['Review: none, mechanical lane, not reviewed.'] : [])]
       : !fixedPlan && tier === 'mechanical' ? ['Proof: mechanical lane, not reviewed.']
         : republish ? ['Proof: no test was named for this build.'] : !isFinish && !testsRequired ? ['Proof: no criterion is machine-checked.'] : ['Proof: unmeasured.']),
     ...suiteLines,
@@ -966,11 +967,19 @@ export async function runLoop(spec, deps = {}) {
     await emit('check', { check: 'base-ci', ...observation })
   }
   let preparedBase
+  // Old-source results that proved a test, for this run only: never written, never rebuilt from a replay.
+  const proofCache = new Map()
   const onWorktreeSetup = (setup) => emit('worktree-setup', setup)
   const startBaseProof = (base, tests) => {
     // A resumed run prepares its own when it proves.
     if (effects.replaying) return
-    preparedBase = d.prepareBaseProof({ cwd, base, tests, lane: spec.id, timeoutMs: spec.proofTimeoutMs, ...proofPolicy }, { onWorktreeSetup, runSuite: runUnrecorded })
+    const prepare = (named) => {
+      preparedBase = d.prepareBaseProof({ cwd, base, tests: named, lane: spec.id, timeoutMs: spec.proofTimeoutMs, ...proofPolicy }, { onWorktreeSetup, runSuite: runUnrecorded })
+    }
+    if (!tests || !proofCache.size) return prepare(tests)
+    return proofMisses({ cwd, base, tests, lane: spec.id, timeoutMs: spec.proofTimeoutMs, ...proofPolicy }, { proofCache, runSuite: runUnrecorded })
+      .catch(() => tests)
+      .then((misses) => { if (misses.length) prepare(misses) })
   }
   // A started worktree add is not cancelled, so cleanup can wait up to proofTimeoutMs. Journal the wait first.
   const discardBaseProof = async (stoppedFor = null) => {
@@ -1344,7 +1353,9 @@ export async function runLoop(spec, deps = {}) {
           .filter(({ id }) => earlierFindings.some((f) => f.severity === 'must-fix' && f.id === id)).map(({ id }) => id)) : undefined
         const attempt = (asked) => runSeatAttempt(asked, {
         role, id, returnPath, tier, outwardReview, reviewAssignment, earlierFindings, earlierIds, outward, openFindingsFix, fixedPlan,
-        d, fingerprint, emit, planArtifact, prepareProof: () => proofBase && !preparedBase && startBaseProof(proofBase),
+        d, fingerprint, emit, planArtifact,
+        // Once a result may be reused, the proof prepares only what it has to measure.
+        prepareProof: () => proofBase && !preparedBase && ![...proofCache.values()].some(({ commit }) => commit === proofBase) && startBaseProof(proofBase),
         parkScratchTermination, terminating: () => scratchTerminating,
       })
       const observe = (a, extra) => emit('envelope', { role, id, returnPath, parsed: a.parsed, dropped: a.checked.dropped ?? [], defects: a.checked.defects, error: a.failure?.error ?? null, turnError: a.turnError, ...(uncounted ? { counted: false } : {}), ...(reviewAssignment ? { reviewAssignment } : {}),
@@ -1581,6 +1592,7 @@ export async function runLoop(spec, deps = {}) {
     }
   }
   const replan = async (envelope, lead) => {
+    proofCache.clear()
     const cleanup = await discardBaseProof()
     if (cleanup) return { halt: await stop(cleanup.reason, cleanup) }
     const planned = await stage('replan', () => seatTurn('planner', withGuidance([{ id: 'plan-gap', role: 'builder', envelope, ...(lead ? { lead } : {}) }])))
@@ -1615,6 +1627,7 @@ export async function runLoop(spec, deps = {}) {
   // ADR-055 §7: discard the entire mechanical build before planning the raised lane.
   const restart = async (to, reason, detail) => {
     if (published) return { halt: await stop('raise-needs-plan', { reason, ...detail }) }
+    proofCache.clear()
     const cleanup = await discardBaseProof()
     if (cleanup) return { halt: await stop(cleanup.reason, cleanup) }
     for (const args of [['reset', '--hard', buildBase], ['clean', '-f', '-d']]) {
@@ -1794,10 +1807,13 @@ export async function runLoop(spec, deps = {}) {
     callCheck('suite', d.runSuite, { cwd, command: spec.suite.command, args: spec.suite.args, timeoutMs: spec.suite.timeoutMs, suiteLock: spec.suiteLock, lane: spec.id,
       ...(spec.suiteSlots === undefined ? {} : { suiteSlots: spec.suiteSlots }), ...(signal ? { signal } : {}) }, { command: true, cancellable: !!signal, row: { ...budgetRow(spec.suite.timeoutMs), ...retryRow } }))
   const proofRun = async (base, onto) => {
-    const attempt = ({ timeoutMs, row }) => callCheck('proof', async (input) => {
+    // The row is written after the check returns, so the side times measured inside it are on it.
+    const attempt = ({ timeoutMs, row }, proofId = randomUUID(), checkRow = { ...row, proofId }) => callCheck('proof', async (input) => {
       let result
-      try { result = await d.proveTests(input, { onWorktreeSetup, preparedBase }) }
+      const spent = { base: null, build: null }
+      try { result = await d.proveTests(input, { onWorktreeSetup, preparedBase, proofCache, proofId, spent }) }
       catch (error) { result = { status: 'unmeasured', reason: 'runner-threw', error: describe(error) } }
+      Object.assign(checkRow, { baseSeconds: spent.base, buildSeconds: spent.build })
       const cleanup = await discardBaseProof()
       if (cleanup) return { ...result, ...cleanup }
       if (!object(result) || result.status !== 'red' || result.reason !== 'proof-unproven' || !Array.isArray(result.rows)) return result
@@ -1808,10 +1824,11 @@ export async function runLoop(spec, deps = {}) {
         const reason = unproven.every((test) => test.base.reason === 'base-report-malformed') ? 'base-report-malformed' : 'base-build-unmeasured'
         return { ...result, status: 'unmeasured', reason }
       }
-      if (!unproven.every((test) => test?.reason === 'timeout'
+      // A build side measured red needs a builder turn, whatever the old source did.
+      if (!unproven.every((test) => test?.reason === 'timeout' && test.build?.state !== 'red'
         && [test.base, test.build].some((side) => side?.reason === 'timeout' && side.state === null))) return result
       return { ...result, status: 'unmeasured', reason: 'proof-timeout', proofTimeoutMs: timeoutMs ?? PROOF_TIMEOUT_DEFAULT_MS }
-    }, { cwd, base, tests: namedTests, timeoutMs, lane: spec.id, ...proofPolicy }, { row })
+    }, { cwd, base, tests: namedTests, timeoutMs, lane: spec.id, ...proofPolicy }, { row: checkRow })
     let check = await withCheckRerun('proof', () => attempt({ timeoutMs: spec.proofTimeoutMs, row: budgetRow(spec.proofTimeoutMs) }))
     if (check.result.status === 'unmeasured' && check.result.reason === 'proof-timeout') {
       const retryOfTimeoutMs = check.result.proofTimeoutMs
@@ -2427,7 +2444,7 @@ export async function runLoop(spec, deps = {}) {
             provedTests.set(key, row)
             lastProved.add(key)
           }
-          proofLines = rows.map(({ file, title, base }) => `- proof: ${file} ${JSON.stringify(oneLine(title))}: ${base?.reason === 'base-package-absent' ? 'package absent on the old source (base-package-absent)' : base?.reason === 'base-test-absent' ? 'test file absent on the old source (base-test-absent)' : 'red on the old source'}, green on the build`)
+          proofLines = rows.map(({ file, title, base, oldSource }) => `- proof: ${file} ${JSON.stringify(oneLine(title))}: ${base?.reason === 'base-package-absent' ? 'package absent on the old source (base-package-absent)' : base?.reason === 'base-test-absent' ? 'test file absent on the old source (base-test-absent)' : 'red on the old source'}${reusedNote({ oldSource })}, green on the build`)
         }
 
         // Committed rechecks already have measured diff paths. Otherwise read the worktree for review.

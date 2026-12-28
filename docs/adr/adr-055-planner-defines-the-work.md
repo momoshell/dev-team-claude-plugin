@@ -772,6 +772,31 @@ Code cannot check the severity of a finding that is not listed, so the charters 
 their counts and are not held to the new limit. A lane paused before this change replays its saved review returns under
 the old limit, and the builder is not told that their omitted findings are lesser.
 
+## Amendment 2026-12-27: a proof reuses the old-source result (#2931)
+
+This amends §4. Across 77 lanes started from 2026-12-24 to 2026-12-27, 195 of
+275 proofs ran after the lane already had a green one, and 146 of those had the
+same named tests and base commit (8.1 h). Whether the test bytes also matched was
+not measured, so 8.1 h is an upper bound.
+
+Within one run of a lane, a proof reuses a named test's old-source result while
+the old-source commit, the test file and title, the bytes and permission bits of
+the test, its support files and the project scripts, and the proof entry are
+unchanged, and so are the files copied into that checkout and the setups run
+there. crew's own CI learning record is not a project script. Commands are checked
+on their expanded arguments, and a row reuses nothing when a path cannot be shown
+to be inside the checkout or project directory, resolves outside them in the
+prepared checkout while its commands run or when a result is kept, or spells a
+tracked symlink. A tracked link reached without
+being spelled is not seen. A
+failed prebuild that puts its rows in the shared checkout measures every row
+there again. Only a result that proved the test is reused: red on the old source,
+`base-package-absent` or `base-test-absent`, and none from a proof that credited
+host sleep. The build side always runs. The
+result is held in memory, so `crew finish` and a resumed lane measure again. The
+journal says which rows were measured, reused (and by which proof) or not run,
+why a row could not reuse or was not kept, and how long each side took. The PR body marks a reused result. `crew/README.md` has the details.
+
 ## Amendment, 2026-12-28 (issue #2932): outward items go to the builder
 
 The separate check session for each outward item is removed, with its limit of five.

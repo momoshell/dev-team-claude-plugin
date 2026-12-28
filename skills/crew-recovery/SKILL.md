@@ -87,7 +87,11 @@ Read first, decide second, remove last.
   the same check result.
   For suite, proof and `outward-warmup`, `seconds` measures the runner, not the
   output write. Null seconds with `secondsReason: 'clock-unmeasured'` means
-  unknown timing, not a zero-length run. `outward-command` and `outward-test`
+  unknown timing, not a zero-length run. On proof rows, a null `baseSeconds` or
+  `buildSeconds` means that side ran no command, not a clock failure. A test
+  with `oldSource: 'reused'` names in `measuredBy` the proof whose old-source
+  result it took, and `oldSourceReason` says why a measured one could not
+  reuse or was not kept. `outward-command` and `outward-test`
   do not record `seconds`. A red or unmeasured warm-up does not stop the check
   if crew can prove cleanup and restore. Check `kept` and `discardReason` to
   see whether crew accepted the output. Warm-up is opt-in and runs only on a fresh

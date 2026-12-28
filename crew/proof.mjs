@@ -272,7 +272,8 @@ export function baseWorktree({ cwd, base, timeoutMs, runCommand, disposeCommand 
   // Use a checkout like the build's, so an environment difference (a missing .git, for one) cannot supply the red.
   const tree = scratchWorktree({ cwd, timeoutMs, runCommand, ...PROOF_SCRATCH, canonical, gitOptions: ['--no-replace-objects'], signal, probeAdd })
   let disposal
-  // Set once a command here names a path outside the checkout and projectDir. Every holder of this checkout sees it.
+  // Set once a command here names a path outside the checkout and projectDir, or too many to show that it does not.
+  // Every holder of this checkout sees it.
   const paths = { uncovered: false }
   // A link a command runs through can be gone when a result is stored, so look as it starts and as it ends.
   // crew's own Node run is left out: an absolute command of a project's is refused by its text.
@@ -413,6 +414,8 @@ function namesLink(arg, link) {
 
 // Each name costs a filesystem probe, and an option can name one at every pair of its characters.
 const MAX_PATH_NAMES = 10_000
+// Every directory found is one more place to try every name from, so one check's total is limited too.
+const MAX_PATH_LOOKUPS = 10_000
 
 // A link setup installed is in no commit. Every path an argument can name must resolve, in the prepared checkout,
 // inside it or projectDir: elsewhere no key holds the bytes. A command can change directory (env -C ui), so each
@@ -443,8 +446,10 @@ function resolvesInside(root, projectDir, args) {
   }
   // A Set visits what is added while it is walked, so a directory named from another one counts too.
   const from = new Set([root])
+  let lookups = 0
   for (const base of from) {
     for (const name of names) {
+      if (++lookups > MAX_PATH_LOOKUPS) return false
       const path = join(base, name)
       if (!inside(path)) return false
       try { if (statSync(path).isDirectory()) from.add(realpathSync.native(path)) } catch {}

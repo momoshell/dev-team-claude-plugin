@@ -739,9 +739,12 @@ test "a remembered archived lane is read again when its files change, and forgot
         let board = Board.new(root, archive)
         let every = Filters { mode: .None, status: .None, since: .None, until: .None }
         let first = list_runs(mut board, every, 0)?
-        assert board.settled.lookup("$archive/dt-a/a").is_some()
+        let .Some(kept) = board.settled.lookup("$archive/dt-a/a") else { assert false }
         // The same rows, whether read or remembered.
         assert std.json.encode(list(first)) == std.json.encode(list(list_runs(mut board, every, 0)?))
+        // The second listing takes what is remembered, not the files.
+        board.settled.insert("$archive/dt-a/a", Settled { stamp: kept.stamp.clone(), run: kept.run.replace("\"stopped\"", "\"remembered\"") })
+        assert is(run_of(list_runs(mut board, every, 0)?, "a"), "status", "remembered")
 
         crew.journal.append(std.path.join(archive, "dt-a/a/task/journal.jsonl"), std.json.Value.parse("{\"event\":\"pr\",\"actor\":\"operator\",\"pr\":{\"url\":\"u\"},\"at\":2000}")?)?
         assert is(run_of(list_runs(mut board, every, 0)?, "a"), "status", "done")
@@ -749,6 +752,20 @@ test "a remembered archived lane is read again when its files change, and forgot
         assert is(run_of(list_runs(mut board, every, 0)?, "a"), "tier", "judge")
         put(archive, "dt-a/a/crew.json", "{\"members\":{\"lead\":{\"agent\":\"pi\"}}}")?
         assert each(run_of(list_runs(mut board, every, 0)?, "a"), "seats", "role") == ["\"lead\""].to_vec()
+
+        // A role recorded later joins a raised lane's seats.
+        crew.journal.append(std.path.join(archive, "dt-a/a/task/journal.jsonl"), std.json.Value.parse("{\"event\":\"tier-raised\",\"to\":\"judge\",\"at\":1500}")?)?
+        let _ = list_runs(mut board, every, 0)?
+        std.sys.Fs.make_dir_all(std.path.join(archive, "dt-a/a/task/lean/tech-lead"))?
+        assert each(run_of(list_runs(mut board, every, 0)?, "a"), "seats", "role").contains("\"tech-lead\"")
+
+        // Neither a linked journal nor a run with no recorded end is remembered.
+        std.sys.Fs.rename("$archive/dt-b/b/task/journal.jsonl", "$archive/dt-b/b/task/other.jsonl")?
+        std.sys.Fs.symlink("other.jsonl", "$archive/dt-b/b/task/journal.jsonl")?
+        lane(archive, "d", "{\"event\":\"run-start\",\"at\":1000}\n{\"event\":\"stage-start\",\"stage\":\"plan\",\"at\":1001}\n")?
+        assert list_runs(mut board, every, 0)?.len() == 3
+        assert board.settled.lookup("$archive/dt-b/b") is .None && board.settled.lookup("$archive/dt-d/d") is .None
+        std.sys.Fs.remove_tree(std.path.join(archive, "dt-d"))?
 
         std.sys.Fs.remove_tree(std.path.join(archive, "dt-a"))?
         assert list_runs(mut board, every, 0)?.len() == 1

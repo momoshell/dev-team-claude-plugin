@@ -1188,20 +1188,23 @@ needs { std.sys.Fs, std.sys.Clock, crew.run_pid.ProbeIo } {
     std.json.ObjectBuilder.finish(move out)
 }
 
-/// The size and time of each file a summary is made from, or `.None` when one cannot be read.
+/// The identity, size and times of each file a summary is made from, and the roles recorded, which
+/// `derive` reads. `.None` when a file cannot be read or is a link, whose target can change unseen.
 fn stamp_of(dir: str) -> Option<str> needs { std.sys.Fs } {
     try {
         let out = ""
         for name in ["task/journal.jsonl", "task/lean.json", "crew.json"] {
-            let stat = std.sys.Fs.stat(std.path.join(dir, name))?
-            out = "$out${stat.len}:${stat.modified.ns} "
+            let stat = std.sys.Fs.lstat(std.path.join(dir, name))?
+            if !(stat.kind is .File) { return .None }
+            out = "$out${stat.dev}:${stat.inode}:${stat.len}:${stat.modified.ns}:${stat.changed.ns} "
         }
+        for role in lean_roles(dir) { out = "$out$role/" }
         .Some(out)
     } catch { std.sys.IoError { .. } => .None }
 }
 
 /// The summary of `found`: the remembered one while the lane is archived and its files are unchanged.
-/// A lane with a run whose process was probed is always read again.
+/// Only a run with a recorded end is remembered: one archived while open may still have a process.
 fn summary_of(mut board: Board, mut met: Map<str, Settled>, found: crew.lane_source.Found, now: i64) -> std.json.Value
 needs { std.sys.Fs, std.sys.Clock, crew.run_pid.ProbeIo } {
     let stamp: Option<str> = if found.archived { stamp_of(found.dir) } else { .None }
@@ -1215,7 +1218,7 @@ needs { std.sys.Fs, std.sys.Clock, crew.run_pid.ProbeIo } {
         }
     }
     let run = summarize(mut board, found, now)
-    if get(run, "running").as_bool() == .Some(false) && get(run, "process_alive").is_null() {
+    if get(run, "running").as_bool() == .Some(false) && get(run, "process_alive").is_null() && !get(run, "ended_at").is_null() {
         met.insert(found.dir.clone(), Settled { stamp: now_stamp, run: run.encode() })
     }
     run

@@ -23,7 +23,7 @@ Three programs outside the crew cannot move: `claude-agent-acp` and pi are Node 
 6. **The work lands on `integration/blood`.** `main` takes crew changes with no limit meanwhile and is merged into the branch at each phase boundary.
 7. **Tests are Blood `test` blocks**, run by `blood test`. `npm test` runs them through `test/blood.test.mjs` and fails when the toolchain is missing.
 8. **The compiler version is pinned** in `blood/package.blood`, and CI installs that version by archive digest. An upgrade is its own change.
-9. **The zero-dependency rule carries over**: the binary uses the Blood standard library and nothing else. Tests may also use `pkg/verify`, from the toolchain's own repository, for the lane loop model. Any other package is its own decision. (Operator, 2026-12-29.)
+9. **The zero-dependency rule carries over**: the binary uses the Blood standard library and nothing else. Tests may also use `pkg/verify`, from the toolchain's own repository, for the lane loop model. Any other package is its own decision. (Operator, 2026-12-29.) The one exception: the binary may use Blood's own `watch` package, and `walk` and `git.config` which it brings, so `crew serve` can tell the visualizer that a journal changed. (Operator, 2026-12-29.)
 
 ## Not decided
 

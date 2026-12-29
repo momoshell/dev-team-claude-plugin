@@ -173,8 +173,13 @@ pub fn iso_ms(s: str) -> Option<i64> {
     iso_in(year, s)
 }
 
-/// `s` with its year, the first four characters, given.
+/// `s` with its year, the first four characters, given. `.None` outside the times a Node `Date` holds.
 fn iso_in(year: i64, s: str) -> Option<i64> {
+    let .Some(ms) = iso_at(year, s) else { return .None }
+    if ms < -8640000000000000 || ms > 8640000000000000 { .None } else { .Some(ms) }
+}
+
+fn iso_at(year: i64, s: str) -> Option<i64> {
     let .Some(month) = digits(s, 5, 2) else { return .None }
     let .Some(day) = digits(s, 8, 2) else { return .None }
     if !byte_is(s, 4, '-') || !byte_is(s, 7, '-') { return .None }

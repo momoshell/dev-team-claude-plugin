@@ -86,11 +86,15 @@ needs { std.sys.Fs, std.sys.ProcSys, crew.run_pid.ProbeIo } {
     with_state(record, crew.checks.group_state(.Real, leader.to_i32()), pgid)
 }
 
-/// The number of an epoch file, `<n>.json`.
+/// Node's largest safe integer: past it an epoch is no longer told from the next.
+const LAST_EPOCH: u64 = 9007199254740991
+
+/// The number of an epoch file, `<n>.json`. One too large to hold counts as past `LAST_EPOCH`.
 fn epoch(name: str) -> Option<u64> {
     if !name.ends_with(".json") { return .None }
     let stem = name[0..name.len() - 5].clone()
-    if !crew.lane_core.all_digits(stem) || stem.starts_with("0") || stem.len() > 15 { return .None }
+    if !crew.lane_core.all_digits(stem) || stem.starts_with("0") { return .None }
+    if stem.len() > 16 { return .Some(LAST_EPOCH + 1) }
     try {
         .Some(std.num.parse_u64(stem)?)
     } catch {
@@ -106,6 +110,7 @@ fails { std.sys.IoError } {
     for entry in std.sys.Fs.list(dir)? {
         if epoch(entry.name) is .Some(n) { if n > fence { fence = n } }
     }
+    if fence >= LAST_EPOCH { fail std.sys.IoError { path: "$dir: suite lock epoch exhausted", kind: .Invalid } }
     if fence == 0 { return Seen { fence, holder: .Null } }
     let path = "$dir/$fence.json"
     let (record, _) = read(path)
@@ -117,7 +122,10 @@ fn root(cwd: str, timeout_ms: u64) -> Option<str>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
 fails { std.sys.IoError } {
     let watcher = crew.child.stop_signals()?
-    let ran = crew.checks.run(crew.checks.Spec { cwd: cwd.clone(), program: "git", args: ["rev-parse", "--git-common-dir"].to_vec(), env: crew.checks.git_env(), timeout_ms }, crew.checks.Controls.new(), watcher)
+    // Node asks Git with the environment as it is, and both must find the same folder.
+    let env: Vec<str> = []
+    for (name, value) in std.sys.Env.vars() { env.push("$name=$value") }
+    let ran = crew.checks.run(crew.checks.Spec { cwd: cwd.clone(), program: "git", args: ["rev-parse", "--git-common-dir"].to_vec(), env, timeout_ms }, crew.checks.Controls.new(), watcher)
     crew.child.end_if_stopped(move watcher, ran.stopped || ran.status == "cancelled")?
     let said = ran.stdout.trim().clone()
     if ran.status != "green" || said.is_empty() { return .None }

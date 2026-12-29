@@ -129,6 +129,8 @@ struct Run {
     observation: std.json.Value = .Null
     /// The last green suite's PR line, its re-run note, and the notes of earlier passes.
     suite_line: str = ""
+    /// The tree the last green suite ran on; the review and the commit are of this one.
+    suite_tree: str = ""
     suite_rerun: str = ""
     earlier_reruns: Vec<str> = []
     /// Red suites over the whole lane.
@@ -504,6 +506,7 @@ fails { std.sys.IoError } {
             run.suite_rerun = if signature.is_empty() { "" } else { "on tree $tree, triggered by environment signature ${std.json.encode(signature)}." }
             let after = if run.suite_rerun.is_empty() { "" } else { " Passed after a re-run ${run.suite_rerun}" }
             run.suite_line = "- Suite: green; exit $code; $command.$after"
+            run.suite_tree = tree.clone()
             if mechanical(run) { run.passed = tree.clone() }
             .Passed
         },
@@ -534,6 +537,10 @@ fn review(mut run: Run) -> crew.r#loop.Event
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
 fails { std.sys.IoError, crew.lean_turn.Unseated } {
     let .Some(tree) = crew.publish.snapshot(run.checkout) else { return failed(.PathsUnmeasured) }
+    if !run.suite_tree.is_empty() && tree != run.suite_tree {
+        run.observation = dirtied(run.checkout)
+        return failed(.DirtyWorktree)
+    }
     let request = base_request(run)
     let files: Option<Vec<str>> = .None
     if run.files is .Some(named) { files = .Some(named.clone()) }

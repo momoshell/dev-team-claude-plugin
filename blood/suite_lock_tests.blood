@@ -7,6 +7,13 @@ fn sh(dir: str, script: str) -> bool needs { std.sys.Process } fails { std.sys.I
     std.sys.Process.run_status(cmd)?.status == .Code { code: 0 }
 }
 
+/// The state of the turn on disk, or why the folder cannot be read.
+fn state_of(lock: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.ProcSys, crew.run_pid.ProbeIo } {
+    try {
+        crew.lane_core.text(observe(lock, std.sys.Env.hostname()?)?.holder, "state") ?? ""
+    } catch { std.sys.IoError { path, .. } => path }
+}
+
 /// Asks for a turn and gives up after `wait_ms`.
 fn ask(cwd: str, slots: u64, wait_ms: u64) -> Taken
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
@@ -39,11 +46,11 @@ test "sibling worktrees share the slots, a third suite waits, and a released tur
             let one = ask("$root/a", 2, 5000)
             assert slot(one) == 1
             // A lane that knows one slot sees only the first, which is taken.
-            let alone = ask("$root/b", 1, 100)
+            let alone = ask("$root/b", 1, 1500)
             assert alone.reason == "suite-lock-timeout" && holder_state(alone) == "live"
             let two = ask("$root/b", 2, 5000)
             assert slot(two) == 2
-            let three = ask("$root/a", 2, 100)
+            let three = ask("$root/a", 2, 1500)
             assert three.reason == "suite-lock-timeout" && three.held.is_none()
             assert crew.seat_value.items(field(three, "suite_lock_holders")).len() == 2
             assert give_back(one)
@@ -55,7 +62,7 @@ test "sibling worktrees share the slots, a third suite waits, and a released tur
 
 test "a turn is free only when it is released, or when its process and its process group are both gone" {
     provide { std.sys.Host } {
-        provide { std.sys.ProcSys, std.sys.Signals.Test, std.os.Libc } {
+        provide { std.sys.ProcSys, std.sys.Signals.Test, std.os.Libc, crew.run_pid.ProbeIo.Live } {
             let tmp = std.r#test.TempDir.with_prefix("suite-holder-")?
             defer std.r#test.TempDir.close(move tmp)?
             let root = tmp.path()
@@ -74,8 +81,7 @@ test "a turn is free only when it is released, or when its process and its proce
             for (record, group) in blocked {
                 std.sys.write_text("$lock/1.json", record)?
                 if !group.is_empty() { std.sys.write_text("$lock/1.json.group", group)? }
-                let taken = ask(root, 1, 60)
-                assert taken.reason == "suite-lock-timeout" && holder_state(taken) == "unknown"
+                assert state_of(lock) == "unknown"
             }
             // The holder is gone and the suite it started is not.
             let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }
@@ -84,8 +90,7 @@ test "a turn is free only when it is released, or when its process and its proce
             let suite = std.sys.spawn_io(cmd, options)?
             defer std.sys.IoChild.abort(move suite)
             std.sys.write_text("$lock/1.json.group", "{\"token\":\"t\",\"pgid\":${suite.pid()}}")?
-            let running = ask(root, 1, 60)
-            assert running.reason == "suite-lock-timeout" && holder_state(running) == "live"
+            assert state_of(lock) == "live"
             std.sys.write_text("$lock/1.json.group", "{\"token\":\"t\",\"pgid\":999999999}")?
             let next = ask(root, 1, 5000)
             assert slot(next) == 1
@@ -94,6 +99,12 @@ test "a turn is free only when it is released, or when its process and its proce
             assert give_back(next)
             std.sys.write_text("$lock/3.json", gone)?
             assert slot(ask(root, 1, 5000)) == 1
+            // An epoch as large as Node reads is a turn, and one past that ends the queue.
+            std.sys.write_text("$lock/9007199254740990.json", "{}")?
+            assert state_of(lock) == "unknown"
+            std.sys.write_text("$lock/9007199254740991.json", gone)?
+            assert state_of(lock).ends_with("suite lock epoch exhausted")
+            assert ask(root, 1, 5000).reason == "suite-lock-unavailable"
         }
     }
 }

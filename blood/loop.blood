@@ -138,7 +138,7 @@ pub fn table() -> Vec<Row> {
         row(.BaseFetch, "fetch", .Some(.BaseRebase), .None, [.FetchFailed, .RunnerThrew], .None),
         row(.BaseRebase, "rebase", .Some(.Build), .None, [.FetchFailed, .RebaseConflict, .DirtyWorktree, .RunnerThrew], .None),
         row(.Build, "build", .Some(.FastCheck), .Some(.Build), seat_stops([.HeadMoved, .PathsUnmeasured, .DirtyWorktree]), .Some(.Builder)),
-        row(.FastCheck, "fast-check", .Some(.Proof), .Some(.Build), [.BaseRed, .CleanupUnproven, .NoProgress, .RunnerThrew], .None),
+        row(.FastCheck, "fast-check", .Some(.Proof), .Some(.Build), [.BaseRed, .NoProgress, .RunnerThrew], .None),
         proof_row(),
         row(.Suite, "suite", .Some(.Review), .Some(.Build), [.SeatUnmeasured, .PathsUnmeasured, .DirtyWorktree, .Timeout, .SpawnError, .CleanupUnproven, .OutputLimit, .Signalled, .Cancelled, .InvalidInput, .SuiteLockTimeout, .SuiteLockUnavailable, .ExitNonzero, .RedAfterEnvironmentRerun, .RunnerThrew], .None),
         row(.Review, "review", .Some(.SecondReview), .Some(.Build), seat_stops([.PathsUnmeasured, .DirtyWorktree]), .Some(.Reviewer)),

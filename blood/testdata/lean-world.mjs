@@ -136,11 +136,11 @@ exec '${real}' "$@"
 `)
     chmodSync(join(bin, 'git'), 0o755)
   }
-  // Holds the removal of the first scratch checkout, after the proof has measured everything.
-  if (mode === 'proof-unproven-stop') {
+  // Holds the removal of the first scratch checkout, after the proof has measured everything, or refuses it once.
+  if (mode === 'proof-unproven-stop' || mode === 'proof-base-kept') {
     const real = spawnSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim()
     writeFileSync(join(bin, 'git'), `#!/bin/sh
-case "$*" in *'worktree remove'*) : > '${task}/stop.ready'; sleep 1;; esac
+case "$*" in *'worktree remove'*) ${mode === 'proof-base-kept' ? `[ -e '${root}/refused' ] || { : > '${root}/refused'; exit 1; }` : `: > '${task}/stop.ready'; sleep 1`};; esac
 exec '${real}' "$@"
 `)
     chmodSync(join(bin, 'git'), 0o755)
@@ -163,7 +163,7 @@ exec '${real}' "$@"
   writeFileSync(join(work, 'README.md'), 'x\n')
   // A proof entry's runner: it reports only where the builder's `a.txt` is.
   const runner = "const f = require('node:fs'); if (!f.existsSync('a.txt')) process.exit(1); f.writeFileSync(process.argv[2], '<testsuite><testcase name=\"greets\"/></testsuite>')\n"
-  writeFileSync(join(work, 'check.cjs'), ['proof-absent', 'proof-unmeasured', 'proof-base-red'].includes(mode) ? runner : mode === 'fast-differs' ? "const f = require('node:fs'); const said = f.existsSync('a.txt') ? f.readFileSync('a.txt', 'utf8') : 'hello 3'; if (!said.startsWith('hello 3')) { console.error(said + 'x'.repeat(3000)); process.exit(1) }\n" : "if (require('node:fs').existsSync('a.txt')) { console.error('greeting-broken'); process.exit(1) }\n")
+  writeFileSync(join(work, 'check.cjs'), ['proof-absent', 'proof-unmeasured', 'proof-base-red', 'proof-base-once', 'proof-base-kept'].includes(mode) ? runner : mode === 'fast-differs' ? "const f = require('node:fs'); const said = f.existsSync('a.txt') ? f.readFileSync('a.txt', 'utf8') : 'hello 3'; if (!said.startsWith('hello 3')) { console.error(said + 'x'.repeat(3000)); process.exit(1) }\n" : "if (require('node:fs').existsSync('a.txt')) { console.error('greeting-broken'); process.exit(1) }\n")
   writeFileSync(join(work, 'suite.cjs'), suiteSource(task))
   git(work, 'add', '-A')
   git(work, 'commit', '-q', '-m', 'base')
@@ -235,7 +235,7 @@ const LANES = [
   // A tier override can seat the tech-lead; the roster row names it.
   ['part-read', null, 'planner builder reviewer builder reviewer', { roster: { overrides: { planner: seat, builder: seat, reviewer: seat, 'tech-lead': { ...seat, tiers: { build: seat } } } } }],
   // Two failures that end in the same 2,000 characters are two failures.
-  ['fast-differs', null, 'planner builder builder builder reviewer', { fastChecks: ['node check.cjs'], roster: { overrides: { planner: seat, builder: { ...seat, rounds: 3 }, reviewer: seat } } }],
+  ['fast-differs', null, 'planner builder builder builder reviewer', { projectDir: '/', fastChecks: ['node check.cjs', 'test -d {projectDir}'], roster: { overrides: { planner: seat, builder: { ...seat, rounds: 3 }, reviewer: seat } } }],
   ['continue', null, 'planner builder builder reviewer'],
   ['rounds', 'lead-unavailable', 'planner builder reviewer builder reviewer'],
   ['question', 'lead-unavailable', 'planner builder'],
@@ -497,6 +497,18 @@ for (const [mode, reason, turns, checks, changes] of [
   const checked = lane.rows().filter((row) => row.check === 'proof')
   assert.deepEqual(checked.map((row) => [row.result.status, row.result.reason]), [['red', 'proof-unproven']], JSON.stringify(lane.rows().slice(-4)))
   assert.equal(lane.git(lane.work, 'worktree', 'list').split('\n').length, 1)
+}
+
+// The base is checked once for a red fast check and a proof that measured nothing. A checkout Git does not
+// remove is named in the row and does not stop the lane.
+for (const mode of ['proof-base-once', 'proof-base-kept']) {
+  const lane = world(mode)
+  writeFileSync(join(lane.root, 'fast.sh'), "! grep -qs 'hello 1' a.txt\n")
+  const got = ran(lane, { ...entry(), projectDir: lane.root, fastChecks: ['sh {projectDir}/fast.sh'] })
+  assert.equal(got.result.reason, 'base-build-unmeasured', got.context)
+  assert.equal(got.turns, 'planner builder builder', got.context)
+  const based = got.rows.filter((row) => row.check === 'base-fast-check').map((row) => [row.result.status, row.result.reason, Boolean(row.result.kept)])
+  assert.deepEqual(based, [mode === 'proof-base-once' ? ['green', null, false] : ['unmeasured', 'cleanup-unproven', true]], got.context)
 }
 
 // The proof and the suite in one lane: each build is proved before its suite, and both are in the commit and the PR.

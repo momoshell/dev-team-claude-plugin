@@ -1098,6 +1098,9 @@ fails { std.sys.IoError } {
         let tree = checkout_of(mut st, mut scratch.trees, input.cwd, input.base, watcher)?
         let root = scratch.trees[tree].root.clone()
         if !set_up(mut st, found, root, watcher).is_empty() { fail Unmeasured { reason: "setup-failed" } }
+        // As a fast check on the build, which knows the folder without a project record too.
+        found.project_dir = text(input.spec, "projectDir")
+        found.has_project_dir = true
         for command in commands {
             let ran = exec(mut st, root, root, command_words(command, found), limit, watcher)
             if ran.status == "green" { continue }
@@ -1131,9 +1134,9 @@ fails { std.sys.IoError } {
     for fields in st.setups { crew.lean_turn.row(mut lane, "worktree-setup", .Some("base-fast-check"), crew.record_json.fields(fields) ?? []) }
     crew.lean_turn.row(mut lane, "check", .Some("base-fast-check"), [("check", string("base-fast-check")), ("onto", string(input.base)), ("result", object(result))].to_vec())
     crew.lean_turn.row(mut lane, "stage-end", .Some("base-fast-check"), [("outcome", object(result))].to_vec())
-    if !kept.is_empty() { return .Some(.Stopped { reason: "cleanup-unproven", observation: object([("kept", string(kept))].to_vec()) }) }
     if st.stopped { crew.child.end_now() }
-    if status != "red" { return .None }
+    // Only a red base stops the lane: a checkout that could not be removed is named in the row.
+    if status != "red" || !kept.is_empty() { return .None }
     .Some(.Stopped { reason: "base-red", observation: object([("onto", string(input.base)), ("command", string(failed)), ("outputTail", tails)].to_vec()) })
 }
 

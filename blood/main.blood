@@ -51,7 +51,7 @@ fails { std.sys.IoError, std.Malformed } {
 
 /// Replaces this process with the Node crew running `verb`, so the PID, terminal, signals, streams
 /// and exit code are Node's own. `env` finds `node`, so `PATH` is searched by the system's rules, and
-/// it prints one line and exits 126 or 127 when there is no `node` to run.
+/// it says so and exits 126 or 127 when there is no `node` to run.
 fn pass_through(verb: str) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys } {
     try {
         let .Some(script) = node_script()? else {

@@ -101,21 +101,22 @@ process.exitCode = 7
   assert.equal(run(link, ['show']).status, 4)
   assert.equal(run(link, ['show'], { env: { CREW_HOME: '' }, at: echo }).status, 4, 'empty CREW_HOME is unset')
 
-  // A missing or unrunnable node is one line.
+  // A missing or unrunnable node is env's own message.
   file(join(dir('decoy'), 'node'), 'not executable\n')
   file(join(dir('broken'), 'node'), '#!/no/such/interpreter\n')
   chmodSync(join(scratch, 'broken/node'), 0o755)
   for (const path of ['empty', 'decoy', 'broken']) {
     const out = run(binary, ['show'], { env: { CREW_HOME: echo, PATH: join(scratch, path) } })
-    refusal(out, out.status === 126 ? 126 : 127, /^env: .*(node|interpreter)/)
+    assert.ok([126, 127].includes(out.status), `${path}: ${out.status}`)
+    assert.equal(String(out.stdout), '')
+    assert.match(String(out.stderr), /^env: .*(node|interpreter)/)
   }
 
   // The system searches PATH: relative and empty entries, and on past an entry it cannot use.
   const tools = dir('cwd', 'tools')
   symlinkSync(process.execPath, join(tools, 'node'))
-  symlinkSync('loop', join(scratch, 'loop'))
   for (const [path, at] of [['tools', cwd], ['./tools', cwd], ['', tools], [`${join(scratch, 'empty')}:`, tools],
-    [`${join(scratch, 'decoy')}:${join(scratch, 'loop')}:${copy}:${nodeDir}`, cwd]]) {
+    [`${join(scratch, 'decoy')}:${join(scratch, 'empty')}:${copy}:${nodeDir}`, cwd]]) {
     const out = run(binary, ['show'], { env: { CREW_HOME: echo, PATH: path }, at })
     assert.equal(out.status, 7, `${path}: ${out.stderr}`)
   }

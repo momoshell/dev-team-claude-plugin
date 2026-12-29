@@ -52,7 +52,7 @@ function act(prompt) {
     if (mode === 'split') { mkdirSync(work + '/lib'); writeFileSync(work + '/lib/b.txt', 'b\\n') }
     const sh = (line) => spawnSync('sh', ['-c', line], { cwd: work })
     if (mode === 'rework' && nth === 2) writeFileSync(work + '/late.txt', 'late\\n')
-    if (mode === 'conflict' || mode === 'moved-base') sh('git clone -q -b trunk ../origin.git ../other && cd ../other && echo theirs > ' + (mode === 'conflict' ? 'a.txt' : 'b.txt') + ' && git add -A && git commit -qm theirs && git push -q origin trunk')
+    if (mode === 'conflict' || mode.endsWith('moved-base')) sh('git clone -q -b trunk ../origin.git ../other && cd ../other && echo theirs > ' + (mode === 'conflict' ? 'a.txt' : 'b.txt') + ' && git add -A && git commit -qm theirs && git push -q origin trunk')
     // Work a restart has to discard: an edit of a tracked file, and a new one.
     if (['mech-gap', 'mech-guard'].includes(mode) && nth === 1) sh('echo x >> "$(git ls-files | head -1)"; echo x > left.txt')
     if (mode === 'stray-protected') sh('mkdir -p guard && echo x > guard/x')
@@ -536,6 +536,8 @@ const outcome = (got) => ({ status: got.status, reason: got.reason ?? null, rows
 const entry = (more) => ({ project: { proof: [{ match: '*.test.mjs', run: 'node check.cjs {report}', ...more }] } })
 for (const [mode, reason, turns, checks, changes] of [
   ['proof', null, 'planner builder reviewer', [['green', null]]],
+  // A base that moves under the commit leaves the proof on the commit before it, and the PR says so.
+  ['proof-moved-base', null, 'planner builder reviewer', [['green', null]]],
   ['proof-silent', 'no-progress', 'planner builder builder', []],
   ['proof-unproven', 'no-progress', 'planner builder builder', [['red', 'proof-unproven'], ['red', 'proof-unproven']]],
   ['proof-setup', 'setup-failed', 'planner builder', [['unmeasured', 'setup-failed']], { project: { proof: [], worktreeSetup: 'false' } }],
@@ -564,11 +566,12 @@ for (const [mode, reason, turns, checks, changes] of [
     assert.deepEqual(outcome(checked[0].result).rows, outcome(node).rows, context())
     assert.equal(checked[0].result.setupReason, node.setupReason, context())
   }
-  const said = { proof: 'red on the old source', 'proof-absent': 'test file absent on the old source (base-test-absent)' }[mode]
+  const said = { proof: 'red on the old source', 'proof-moved-base': 'red on the old source', 'proof-absent': 'test file absent on the old source (base-test-absent)' }[mode]
   if (said) {
     assert.ok(lane.git(lane.origin, 'log', '-1', '--format=%B', 'lane').includes(`\n## Measurements\n- proof: a.test.mjs "greets": ${said}, green on the build\n`), context())
     const body = readFileSync(join(lane.root, 'gh.log'), 'utf8')
-    assert.ok(body.includes(`a.test.mjs: greets ${mode === 'proof' ? 'was red on the old source' : 'had its test file absent on the old source (base-test-absent)'}, green on the build.`), context())
+    assert.ok(body.includes(`a.test.mjs: greets ${mode !== 'proof-absent' ? 'was red on the old source' : 'had its test file absent on the old source (base-test-absent)'}, green on the build.`), context())
+    assert.equal(/Proof ran on pre-rebase commit [0-9a-f]{40} and was not repeated on this head\./.test(body), mode === 'proof-moved-base', context())
   } else assert.equal(lane.git(lane.origin, 'for-each-ref', 'refs/heads/lane'), '', context())
 }
 

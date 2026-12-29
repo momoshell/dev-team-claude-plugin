@@ -494,7 +494,9 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
 fn drop_proof_feedback(mut run: Run) {
     let others: Vec<std.json.Value> = []
     for item in run.feedback {
-        if text(item, "id") != "proof-no-tests" && text(item, "id") != "proof-unproven" { others.push(item.clone()) }
+        // A review finding has a location, and keeps its place whatever a reviewer calls it.
+        let owned = (text(item, "id") == "proof-no-tests" || text(item, "id") == "proof-unproven") && !crew.seat_value.has(item, "location")
+        if !owned { others.push(item.clone()) }
     }
     run.feedback = others
 }
@@ -940,6 +942,7 @@ fails { std.sys.IoError } {
     // Node's order: what the fast checks could not measure, the proof, the suite.
     let said = run.gaps.clone()
     for line in run.described_proof { said.push(line.clone()) }
+    if run.proved.len() > 0 && !run.pre_rebase.is_empty() { said.push("Proof ran on pre-rebase commit ${run.pre_rebase} and was not repeated on this head.") }
     if mechanical(run) && run.proved.len() > 0 { said.push("Review: none, mechanical lane, not reviewed.") }
     for line in suite_lines(run) { said.push(line.clone()) }
     if !crew.seat_value.has(run.lane.spec, "suite") { said.push("- Suite: not run (no suite configured)") }

@@ -114,7 +114,7 @@ needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, st
     crew.onboard.verb(argv, no_node, crew.calibration.Budgets.new()) ?? pass_through("onboard")
 }
 
-const USAGE: str = "usage: crew seat-turn REQUEST.json\n       crew pi-turn MESSAGE PROGRAM [ARG...]\n       crew hook readonly|turn|scout|gates|readgate|fff"
+const USAGE: str = "usage: crew seat-turn REQUEST.json\n       crew pi-turn MESSAGE PROGRAM [ARG...]\n       crew hook readonly|turn|scout|gates|readgate|fff\n       crew lean <spec.json>"
 
 /// Where the seat's launch is built from: the runtime checkout, this folder and this environment.
 pub fn seat_host() -> crew.claude.Host needs { std.sys.Env, std.sys.Fs, std.sys.Process }
@@ -129,6 +129,22 @@ fails { std.sys.IoError, crew.claude.Refused } {
     let bin = "${std.path.parent_view(std.sys.Fs.resolve(script)?) ?? "/"}"
     let home = "${std.path.parent_view(bin) ?? "/"}"
     crew.claude.Host { home, base: std.sys.Fs.resolve(".")?, env: std.sys.Env.vars() }
+}
+
+fn lean(args: Vec<str>) -> u8
+needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals } {
+    try {
+        crew.lean.verb(args, seat_host()?.home.clone())
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("crew lean: io error at '$path'")
+            1
+        },
+        crew.claude.Refused { message, .. } => {
+            std.sys.Stdio.eprintln("crew lean: $message")
+            1
+        },
+    }
 }
 
 fn refusal_line(reason: str, message: str, detail: str, usage_partial: Option<str>) -> str {
@@ -221,6 +237,13 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
                 rest.push(std.sys.decode_utf8_lossy(raw[i].view_of().to_vec()))
             }
             return provide { std.sys.ProcSys } { crew.start.verb(rest) }
+        }
+        if verb == "lean" {
+            let rest: Vec<str> = []
+            for i in 1..raw.len() {
+                rest.push(std.sys.decode_utf8_lossy(raw[i].view_of().to_vec()))
+            }
+            return provide { std.sys.ProcSys } { lean(rest) }
         }
         if refuse(verb, no_node) is .Some(code) {
             return code

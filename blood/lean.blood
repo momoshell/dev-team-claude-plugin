@@ -1,0 +1,783 @@
+/// `crew lean <spec.json>`: a lane from plan to an open PR. The stages and their transitions are
+/// `crew.r#loop`'s; this module runs what each stage does and writes the journal rows.
+namespace crew.lean
+
+pub const USAGE: str = "usage: crew lean <spec.json>"
+
+/// Free builder turns for a builder that changed the worktree and has no plan gap (ADR-055 §12).
+const MAX_PROGRESS_TURNS: u64 = 6
+
+/// Node's `WORKTREE_SETUP_TIMEOUT_MS`.
+const SETUP_TIMEOUT_MS: u64 = 600000
+
+/// Whether this process may run the Blood loop: while any step is pass-through, only when asked to.
+pub fn allowed(flag: Option<str>) -> bool {
+    for row in crew.r#loop.table() {
+        if !row.ported { return flag == .Some("1") }
+    }
+    true
+}
+
+fn string(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+fn at(v: std.json.Value, key: str) -> std.json.Value {
+    crew.seat_value.at(v, key)
+}
+
+fn text(v: std.json.Value, key: str) -> str {
+    crew.lane_core.text(v, key) ?? ""
+}
+
+/// Why the spec is refused before any seat runs, `.None` when it is admitted.
+pub fn refusal(spec: std.json.Value) -> Option<str> {
+    for key in ["id", "cwd", "taskDir", "brief", "branch", "base"] {
+        if text(spec, key).is_empty() { return .Some("invalid spec: $key must be a nonempty string") }
+    }
+    if text(spec, "tier") != "build" { return .Some("only tier build runs in the Blood loop, not \"${text(spec, "tier")}\"") }
+    let shape = text(spec, "shape")
+    if shape == "finish" || crew.seat_value.has(spec, "finish") { return .Some("shape finish is not ported to the Blood loop") }
+    if shape != "standard" { return .Some("unsupported shape \"$shape\"") }
+    if crew.seat_value.has(spec, "resume") { return .Some("a paused run's continuation is not ported to the Blood loop") }
+    if text(spec, "suiteGate") == "ci" { return .Some("suiteGate ci is not ported to the Blood loop") }
+    for key in ["fastChecks", "fastChecksTimeoutMs", "protectedPaths", "laneOverlapStop"] {
+        if crew.seat_value.has(spec, key) && !crew.onboard_record.valid_setting(key, at(spec, key)) { return .Some("invalid spec: $key is malformed") }
+    }
+    if crew.record_json.boolean(at(spec, "laneOverlapStop")) == .Some(true) { return .Some("laneOverlapStop is not ported to the Blood loop") }
+    if crew.seat_value.has(spec, "closes") {
+        let listed = crew.record_json.list(at(spec, "closes"))
+        let numbers = listed.is_some()
+        for one in crew.seat_value.items(at(spec, "closes")) { if (crew.record_json.integer(one) ?? 0) <= 0 { numbers = false } }
+        if !numbers { return .Some("invalid spec: closes is a list of issue numbers") }
+    }
+    if crew.seat_value.has(spec, "suite") && text(at(spec, "suite"), "command").is_empty() { return .Some("invalid spec: suite is malformed") }
+    .None
+}
+
+fn timed(project: std.json.Value, key: str, held: std.json.Value, otherwise: i64) -> bool {
+    (crew.record_json.integer(at(project, key)) ?? otherwise) == (crew.record_json.integer(held) ?? 0)
+}
+
+/// `requireLaneProject`: why an onboarded spec's project snapshot no longer matches it.
+fn stale(spec: std.json.Value) -> Option<str> {
+    if !crew.seat_value.has(spec, "onboarded") { return .None }
+    let project = at(spec, "project")
+    let restart = "; restart the lane from its brief"
+    try {
+        crew.onboard_record.validate_record(project, "lane project snapshot")?
+    } catch {
+        crew.onboard_record.Refusal { .. } => { return .Some("lane project snapshot is invalid$restart") },
+    }
+    let project_dir = text(spec, "projectDir")
+    let suite = at(spec, "suite")
+    let argv: Vec<str> = [text(suite, "command")].to_vec()
+    for one in crew.seat_value.items(at(suite, "args")) { argv.push(crew.seat_value.str_of(one) ?? "") }
+    let words = crew.calibration.words(text(project, "suite"), ["projectDir"].to_vec(), [project_dir.clone()].to_vec())
+    let matches = crew.lane_core.text(at(project, "onboarded"), "hash") == crew.lane_core.text(spec, "onboarded")
+        && crew.onboard_record.valid_project_dir(project_dir)
+        && std.text.join(words, "\0") == std.text.join(argv, "\0")
+        && timed(project, "suiteTimeoutMs", at(suite, "timeoutMs"), crew.start.SUITE_TIMEOUT_MS.to_i64())
+        && timed(project, "proofTimeoutMs", at(spec, "proofTimeoutMs"), 120000)
+    if matches { .None } else { .Some("lane project snapshot does not match its saved record$restart") }
+}
+
+struct Run {
+    lane: crew.lean_turn.Lane
+    checkout: crew.publish.Checkout
+    plan_path: str = ""
+    subject: str = ""
+    files: Option<Vec<str>> = .None
+    tests: std.json.Value = .Null
+    notes: str = ""
+    report: std.json.Value = .Null
+    feedback: Vec<std.json.Value>
+    /// Heard by the builder turns of this build stage only, ahead of `feedback`.
+    asked: Vec<std.json.Value>
+    /// Escalations with no question, so that a repeat stops the lane.
+    failures: Vec<str>
+    /// The last review's open findings, whose must-fix ones the next review carries or closes.
+    findings: Vec<std.json.Value>
+    /// Every should-fix no review has closed, for the PR's Open points.
+    kept: Vec<std.json.Value> = []
+    /// The fast checks the last pass of them could not measure.
+    gaps: Vec<str> = []
+    /// Free builder turns taken, over the whole lane.
+    progressed: u64 = 0
+    /// The last red fast check and the tree it ran on.
+    red: str = ""
+    purpose: str = ""
+    how: str = ""
+    planned: u64 = 0
+    built: u64 = 0
+    reviewed: u64 = 0
+    /// The tree the reviewer passed.
+    passed: str = ""
+    sha: str = ""
+    pr: str = ""
+    observation: std.json.Value = .Null
+}
+
+fn base_request(run: Run) -> Vec<(str, std.json.Value)> {
+    let items: Vec<std.json.Value> = []
+    for item in run.asked { items.push(item.clone()) }
+    for item in run.feedback { items.push(item.clone()) }
+    [("brief", string(text(run.lane.spec, "brief"))), ("planPath", string(run.plan_path)), ("feedback", std.json.Value.List { items: items.items })].to_vec()
+}
+
+fn failed(why: crew.r#loop.Stop) -> crew.r#loop.Event {
+    .Failed { why }
+}
+
+fn details_of(envelope: std.json.Value) -> std.json.Value {
+    at(envelope, "details")
+}
+
+fn object(fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    crew.record_json.object(fields)
+}
+
+/// Node's evidence of a seat that could not go on.
+fn held(role: str, envelope: std.json.Value) -> std.json.Value {
+    let details = details_of(envelope)
+    let question = crew.lane_core.text(details, "question") ?? text(envelope, "summary")
+    object([("role", string(role)), ("reason", string(text(envelope, "status"))), ("envelope", envelope.clone()), ("question", string(question))].to_vec())
+}
+
+fn listed(all: Vec<str>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for one in all { out.push(string(one)) }
+    .List { items: out.items }
+}
+
+fn dirtied(at_checkout: crew.publish.Checkout) -> std.json.Value
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    object([("paths", listed(crew.publish.dirty(at_checkout))), ("busy", .Bool { value: crew.publish.busy(at_checkout) })].to_vec())
+}
+
+fn moved(base: str, at_checkout: crew.publish.Checkout) -> std.json.Value
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    object([("base", string(base)), ("head", string(crew.publish.head(at_checkout) ?? ""))].to_vec())
+}
+
+/// A `must-fix` item of the loop's own, ahead of what was already heard.
+fn ahead(id: str, summary: str, items: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = [crew.record_json.object([("id", string(id)), ("severity", string("must-fix")), ("summary", string(summary))].to_vec())].to_vec()
+    for item in items { out.push(item.clone()) }
+    out
+}
+
+/// Node's `protectedPaths`: exact files, and directory trees named with a trailing `/`.
+fn protected(spec: std.json.Value, files: Vec<str>) -> bool {
+    for entry in crew.seat_value.items(at(spec, "protectedPaths")) {
+        let guarded = crew.seat_value.str_of(entry) ?? ""
+        if guarded.is_empty() { continue }
+        for file in files {
+            let path = file.clone()
+            while path.starts_with("./") { path = path[2..path.len()].clone() }
+            if path == guarded || (guarded.ends_with("/") && (path.starts_with(guarded) || "$path/" == guarded)) { return true }
+        }
+    }
+    false
+}
+
+fn plan(mut run: Run) -> crew.r#loop.Event
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
+fails { std.sys.IoError, crew.lean_turn.Unseated } {
+    run.planned += 1
+    let got = crew.lean_turn.turn(mut run.lane, "plan", "planner", run.planned, crew.record_json.object(base_request(run)), .None)?
+    if got.stop is .Some(why) {
+        run.observation = got.observation.clone()
+        return failed(why)
+    }
+    let .Some(envelope) = got.envelope else { return failed(.RunnerThrew) }
+    if text(envelope, "status") != "done" {
+        run.observation = held("planner", envelope)
+        return failed(.SeatEscalated)
+    }
+    let details = details_of(envelope)
+    let planned = text(details, "plan_path")
+    run.plan_path = if planned.is_empty() { planned } else { crew.lean_turn.planned_path(run.lane.task_dir, planned) }
+    run.purpose = text(envelope, "summary")
+    run.subject = text(details, "subject")
+    let files: Vec<str> = []
+    for one in crew.seat_value.items(at(details, "files_in_scope")) {
+        if crew.seat_value.str_of(one) is .Some(file) { files.push(file.clone()) }
+    }
+    let raises = crew.seat_value.truthy(at(details, "judge")) || protected(run.lane.spec, files)
+    run.files = .Some(files)
+    run.tests = at(details, "tests")
+    // A raise to tier judge needs the second review, which is not ported.
+    if raises {
+        run.observation = crew.record_json.object([("raise", string("judge")), ("judge", at(details, "judge"))].to_vec())
+        return failed(.SeatUnmeasured)
+    }
+    .Passed
+}
+
+fn build(mut run: Run) -> crew.r#loop.Event
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
+fails { std.sys.IoError, crew.lean_turn.Unseated } {
+    loop {
+        let .Some(head) = crew.publish.head(run.checkout) else { return failed(.HeadMoved) }
+        let before = crew.publish.snapshot(run.checkout)
+        run.built += 1
+        let request = base_request(run)
+        request.push(("testsRequired", .Bool { value: crew.seat_value.items(run.tests).len() > 0 }))
+        let scope: Vec<std.json.Value> = []
+        if run.files is .Some(files) { for file in files { scope.push(string(file)) } }
+        request.push(("filesInScope", std.json.Value.List { items: scope.items }))
+        let files: Option<Vec<str>> = .None
+        if run.files is .Some(named) { files = .Some(named.clone()) }
+        let got = crew.lean_turn.turn(mut run.lane, "build", "builder", run.built, crew.record_json.object(request), files)?
+        if got.stop is .Some(why) {
+            run.observation = got.observation.clone()
+            return failed(why)
+        }
+        let .Some(envelope) = got.envelope else { return failed(.RunnerThrew) }
+        if crew.publish.head(run.checkout) != .Some(head.clone()) {
+            run.observation = moved(head, run.checkout)
+            return failed(.HeadMoved)
+        }
+        let after = crew.publish.snapshot(run.checkout)
+        let .Some(tree) = after else {
+            run.observation = object([("role", string("builder")), ("detail", string("the worktree could not be read"))].to_vec())
+            return failed(.PathsUnmeasured)
+        }
+        let details = details_of(envelope)
+        let status = text(envelope, "status")
+        if status == "done" {
+            run.asked = []
+            run.notes = text(details, "notes")
+            run.how = text(envelope, "summary")
+            run.report = crew.record_json.object([("tests", at(details, "tests")), ("notes", at(details, "notes"))].to_vec())
+            return .Passed
+        }
+        if status == "insufficient" && !crew.seat_value.truthy(at(details, "gap")) && before != .Some(tree.clone()) && run.progressed < MAX_PROGRESS_TURNS {
+            run.progressed += 1
+            run.asked = ahead("builder-continue", "Continue the unfinished work: ${text(details, "summary")}", run.asked)
+            crew.lean_turn.row(mut run.lane, "builder-continue", .Some("build"), [("id", string(text(envelope, "id"))), ("progressTurns", std.json.Value.from_u64(run.progressed))].to_vec())
+            continue
+        }
+        // Node's retry spends a builder round, and the same escalation twice is no progress.
+        if status == "escalate" && !crew.seat_value.truthy(at(details, "question")) {
+            let seen = std.json.encode(details)
+            if run.failures.contains(seen) {
+                run.observation = held("builder", envelope)
+                return failed(.NoProgress)
+            }
+            run.failures.push(seen)
+            run.asked = ahead("escalate-no-question", "Name the decision needed from the operator in details.question.", run.asked)
+            return .Rework
+        }
+        // Node would consult the lead here.
+        run.observation = held("builder", envelope)
+        return failed(.LeadUnavailable)
+    }
+    failed(.RunnerThrew)
+}
+
+/// Runs one configured fast check in `dir`.
+fn check(spec: std.json.Value, command: str, dir: str) -> crew.checks.Run
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { std.sys.IoError } {
+    let timeout_ms = (crew.record_json.integer(at(spec, "fastChecksTimeoutMs")) ?? 600000).to_u64()
+    check_within(spec, command, dir, timeout_ms)?
+}
+
+fn check_within(spec: std.json.Value, command: str, dir: str, timeout_ms: u64) -> crew.checks.Run
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { std.sys.IoError } {
+    let words = crew.calibration.words(command, ["projectDir"].to_vec(), [text(spec, "projectDir")].to_vec())
+    exec(spec, words, dir, timeout_ms)?
+}
+
+/// A command that was not run.
+fn unrun(reason: str) -> crew.checks.Run {
+    crew.checks.Run { status: "unmeasured", reason: reason.clone(), code: .None, stdout: "", stderr: "", timed_out: false, unproven: false, stopped: false }
+}
+
+/// Runs `argv` in `dir` as a lane command, once more when it times out.
+fn exec(spec: std.json.Value, argv: Vec<str>, dir: str, timeout_ms: u64) -> crew.checks.Run
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { std.sys.IoError } {
+    if argv.len() == 0 { return unrun("spawn-error") }
+    let env: Vec<str> = []
+    for entry in crew.checks.clean_env() {
+        if !entry.starts_with("CREW_LANE=") { env.push(entry.clone()) }
+    }
+    env.push("CREW_LANE=${text(spec, "id")}")
+    let attempt: u64 = 0
+    loop {
+        let watcher = crew.child.stop_signals()?
+        let ran = crew.checks.run(crew.checks.Spec { cwd: dir.clone(), program: argv[0].clone(), args: argv[1..argv.len()].to_vec(), env: env.clone(), timeout_ms },
+            crew.checks.Controls.new(), watcher)
+        crew.child.end_if_stopped(move watcher, ran.stopped || ran.status == "cancelled")?
+        attempt += 1
+        if ran.timed_out && attempt < 2 { continue }
+        return ran
+    }
+    unrun("runner-threw")
+}
+
+/// A check run as Node journals it.
+fn measured(ran: crew.checks.Run) -> std.json.Value {
+    let code: std.json.Value = if ran.code is .Some(c) { std.json.Value.from_i64(c.to_i64()) } else { .Null }
+    object([("status", string(ran.status)), ("reason", if ran.reason.is_empty() { .Null } else { string(ran.reason) }), ("code", code), ("timedOut", .Bool { value: ran.timed_out }), ("signal", if ran.signal is .Some(name) { string(name) } else { .Null })].to_vec())
+}
+
+/// The base commit, the status of `command` on it and the tail of its output.
+fn on_base(mut run: Run, command: str) -> (str, crew.checks.Run)
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { std.sys.IoError } {
+    let .Some(head) = crew.publish.head(run.checkout) else { return ("", unrun("base-unavailable")) }
+    // A path of its own, so a checkout an earlier run left behind never blocks this one.
+    let root = "${run.lane.task_dir}/base-fast-check-${std.sys.Clock.wall().ns}"
+    let added = exec(run.lane.spec, ["git", "worktree", "add", "--detach", root.clone(), head.clone()].to_vec(), run.lane.cwd, SETUP_TIMEOUT_MS)?
+    if added.status != "green" { return (head, unrun("base-unavailable")) }
+    // As Node, the base is set up first; a setup that fails leaves the base unmeasured.
+    let ready = if crew.lane_core.text(at(run.lane.spec, "project"), "worktreeSetup") is .Some(setup) {
+        check_within(run.lane.spec, setup, root, SETUP_TIMEOUT_MS)?.status == "green"
+    } else { true }
+    let ran = if ready { check(run.lane.spec, command, root)? } else { unrun("base-unavailable") }
+    let removed = exec(run.lane.spec, ["git", "worktree", "remove", "--force", root.clone()].to_vec(), run.lane.cwd, SETUP_TIMEOUT_MS)?
+    if removed.status != "green" { crew.lean_turn.row(mut run.lane, "check", .Some("fast-check"), [("check", string("base-fast-check-remove")), ("path", string(root)), ("result", measured(removed))].to_vec()) }
+    (head, ran)
+}
+
+fn fast_checks(mut run: Run) -> crew.r#loop.Event
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { std.sys.IoError } {
+    run.gaps = []
+    for entry in crew.seat_value.items(at(run.lane.spec, "fastChecks")) {
+        let command = crew.seat_value.str_of(entry) ?? ""
+        let ran = check(run.lane.spec, command, run.lane.cwd)?
+        crew.lean_turn.row(mut run.lane, "check", .Some("fast-check"), [("check", string("fast-check")), ("command", string(command)), ("result", measured(ran))].to_vec())
+        // An unmeasured check stays unmeasured: it sends nothing back and is not called green.
+        if ran.status == "unmeasured" { run.gaps.push("- Fast check: unmeasured (${ran.reason}), ${one_line(command, "")}") }
+        if ran.status != "red" { continue }
+        let (onto, base) = on_base(mut run, command)?
+        crew.lean_turn.row(mut run.lane, "check", .Some("fast-check"), [("check", string("base-fast-check")), ("onto", string(onto)), ("result", measured(base))].to_vec())
+        if base.status == "red" {
+            let output = "${base.stdout}${base.stderr}"
+            let from = if output.len() > 4000 { output.len() - 4000 } else { 0 }
+            while !output.is_char_boundary(from) { from += 1 }
+            run.observation = object([("onto", string(onto)), ("command", string(command)), ("outputTail", string(output[from..output.len()].clone()))].to_vec())
+            return failed(.BaseRed)
+        }
+        // The same failure over the same tree would only repeat.
+        let seen = "$command ${crew.publish.snapshot(run.checkout) ?? ""}"
+        if run.red == seen {
+            run.observation = object([("role", string("builder")), ("failure", string("fast-check")), ("command", string(command))].to_vec())
+            return failed(.NoProgress)
+        }
+        run.red = seen
+        run.feedback = ahead("fast-check", "Fast check failed: $command.", run.feedback)
+        return .Rework
+    }
+    .Passed
+}
+
+fn review(mut run: Run) -> crew.r#loop.Event
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
+fails { std.sys.IoError, crew.lean_turn.Unseated } {
+    let .Some(tree) = crew.publish.snapshot(run.checkout) else { return failed(.PathsUnmeasured) }
+    run.reviewed += 1
+    let request = base_request(run)
+    let files: Option<Vec<str>> = .None
+    if run.files is .Some(named) { files = .Some(named.clone()) }
+    let .Some(paths) = crew.publish.changed(run.checkout, tree) else { return failed(.PathsUnmeasured) }
+    // The build may have left its planned scope: a protected path it changed needs the second review.
+    if protected(run.lane.spec, paths) {
+        run.observation = crew.record_json.object([("raise", string("judge"))].to_vec())
+        return failed(.SeatUnmeasured)
+    }
+    let changed: Vec<std.json.Value> = []
+    for path in paths { changed.push(string(path)) }
+    request.push(("changedPaths", std.json.Value.List { items: changed.items }))
+    request.push(("builderReport", run.report.clone()))
+    // The reviewer hears its own earlier findings, not what sent the builder back since.
+    let earlier: Vec<std.json.Value> = []
+    for finding in run.findings { earlier.push(finding.clone()) }
+    crew.record_json.put(mut request, "feedback", std.json.Value.List { items: earlier.items })
+    let got = crew.lean_turn.turn(mut run.lane, "review", "reviewer", run.reviewed, crew.record_json.object(request), files)?
+    if got.stop is .Some(why) {
+        run.observation = got.observation.clone()
+        return failed(why)
+    }
+    let .Some(envelope) = got.envelope else { return failed(.RunnerThrew) }
+    if text(envelope, "status") != "done" {
+        run.observation = held("reviewer", envelope)
+        return failed(.SeatEscalated)
+    }
+    if crew.publish.snapshot(run.checkout) != .Some(tree.clone()) {
+        run.observation = dirtied(run.checkout)
+        return failed(.DirtyWorktree)
+    }
+    let details = details_of(envelope)
+    crew.lean_turn.row(mut run.lane, "verdict", .Some("review"), [("status", string("reviewed")), ("verdict", at(details, "verdict")), ("findings", at(details, "findings"))].to_vec())
+    let replaced: Vec<str> = []
+    for entry in crew.seat_value.items(at(details, "closed")) { replaced.push(text(entry, "id")) }
+    for finding in crew.seat_value.items(at(details, "findings")) {
+        if text(finding, "severity") != "must-fix" { replaced.push(text(finding, "id")) }
+    }
+    let kept: Vec<std.json.Value> = []
+    for finding in run.kept { if !replaced.contains(text(finding, "id")) { kept.push(finding.clone()) } }
+    for finding in crew.seat_value.items(at(details, "findings")) {
+        if text(finding, "severity") == "should-fix" { kept.push(finding.clone()) }
+    }
+    run.kept = kept
+    if text(details, "verdict") == "pass" {
+        run.passed = tree.clone()
+        run.feedback = crew.seat_value.items(at(details, "findings"))
+        return .Passed
+    }
+    let open: Vec<std.json.Value> = []
+    for finding in crew.seat_value.items(at(details, "findings")) {
+        if text(finding, "severity") != "consider" { open.push(finding.clone()) }
+    }
+    run.findings = open.clone()
+    let omitted = crew.record_json.integer(at(details, "findings_omitted")) ?? 0
+    if omitted > 0 {
+        open.push(object([("id", string("findings-omitted")), ("role", string("reviewer")), ("count", std.json.Value.from_i64(omitted)), ("summary", string("The reviewer listed ${crew.seat_value.items(at(details, "findings")).len()} findings and omitted $omitted more; fix the listed ones and check the same code for the omitted ones."))].to_vec()))
+    }
+    run.feedback = open
+    .Rework
+}
+
+/// The plan's section under `heading`, empty when it has none.
+pub fn section(plan: str, heading: str) -> str {
+    let out: Vec<str> = []
+    let inside = false
+    for line in plan.split("\n") {
+        if line.starts_with("## ") { inside = crew.readgate.trim_space(line) == heading }
+        if inside { out.push(line.clone()) }
+    }
+    crew.readgate.trim_space(std.text.join(out, "\n"))
+}
+
+fn closes(spec: std.json.Value) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for one in crew.seat_value.items(at(spec, "closes")) {
+        if crew.record_json.integer(one) is .Some(number) { out.push(number.to_u64()) }
+    }
+    out
+}
+
+fn one_line(said: str, otherwise: str) -> str {
+    let chosen = crew.readgate.trim_space(if said.is_empty() { otherwise } else { said }).replace("\n", " ")
+    crew.publish.without_issue_tokens(chosen)
+}
+
+pub fn pr_body(spec: std.json.Value, purpose: str, how: str, subject: str, notes: str, plan: str, open: Vec<std.json.Value>, gaps: Vec<str>, notes_file: str) -> str {
+    // One line each, so a seat's words cannot forge a section.
+    let parts: Vec<str> = ["## Summary\n\nPurpose: ${one_line(purpose, subject)}\nHow: ${one_line(how, subject)}"].to_vec()
+    let checked = crew.r#loop.verification()
+    for gap in gaps { checked.push("\n${crew.publish.without_issue_tokens(gap)}") }
+    parts.push(checked)
+    for heading in ["## Drill steps", "## Follow-ups"] {
+        let found = section(plan, heading)
+        if !found.is_empty() { parts.push(crew.publish.without_issue_tokens(found)) }
+    }
+    if !notes.is_empty() {
+        let capped = if notes.len() > 1500 {
+            let end = 1500
+            while !notes.is_char_boundary(end) { end -= 1 }
+            notes[0..end].clone()
+        } else { notes.clone() }
+        // Quoted, so a seat's own words cannot forge a section such as Verification.
+        parts.push("## Builder notes\n\n> ${crew.publish.without_issue_tokens(capped).replace("\n", "\n> ")}")
+        if notes.len() > 1500 { parts.push("Builder notes were cut. Full notes: `$notes_file`.") }
+    }
+    let points: Vec<str> = []
+    for finding in open {
+        if text(finding, "severity") != "should-fix" { continue }
+        let location = text(finding, "location")
+        let where = if location.is_empty() { "" } else { " (${location})" }
+        points.push("- ${crew.publish.without_issue_tokens("${text(finding, "summary")}$where".replace("\n", " "))}")
+    }
+    if points.len() > 0 { parts.push("## Open points\n\n${std.text.join(points, "\n")}") }
+    let trailers: Vec<str> = []
+    for number in closes(spec) { trailers.push("Closes: #$number") }
+    if trailers.len() > 0 { parts.push(std.text.join(trailers, "\n")) }
+    std.text.join(parts, "\n\n")
+}
+
+fn commit(mut run: Run) -> crew.r#loop.Event
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { std.sys.IoError } {
+    if run.passed.is_empty() || crew.publish.snapshot(run.checkout) != .Some(run.passed.clone()) {
+        run.observation = dirtied(run.checkout)
+        return failed(.DirtyWorktree)
+    }
+    let .Some(head) = crew.publish.head(run.checkout) else { return failed(.CommitFailed) }
+    let .Some(paths) = crew.publish.changed(run.checkout, run.passed) else {
+        run.observation = object([("detail", string("the changed paths could not be read"))].to_vec())
+        return failed(.PathsUnmeasured)
+    }
+    if protected(run.lane.spec, paths) {
+        run.observation = object([("paths", listed(paths)), ("busy", .Bool { value: false })].to_vec())
+        return failed(.DirtyWorktree)
+    }
+    let message = crew.publish.message(run.subject, "", closes(run.lane.spec))
+    match crew.publish.commit(run.checkout, run.passed, head, message) {
+        .Commit { head } => {
+            run.sha = head.clone()
+            crew.lean_turn.row(mut run.lane, "commit", .Some("commit"), [("head", string(head))].to_vec())
+            .Passed
+        },
+        .Refused { why, detail } => {
+            run.observation = if why == .DirtyWorktree { dirtied(run.checkout) } else { object([("detail", string(detail))].to_vec()) }
+            failed(why)
+        },
+    }
+}
+
+fn rebase(mut run: Run) -> crew.r#loop.Event
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    match crew.publish.rebase(run.checkout) {
+        .Onto { head, .. } => {
+            if !run.sha.is_empty() { run.sha = head.clone() }
+            .Passed
+        },
+        .Refused { why, detail } => {
+            run.observation = if why == .RebaseConflict {
+                object([("onto", string(crew.publish.onto(run.checkout))), ("conflicts", listed(detail.split("\n").map({ path => path.clone() })))].to_vec())
+            } else if why == .DirtyWorktree {
+                dirtied(run.checkout)
+            } else {
+                object([("detail", string(detail))].to_vec())
+            }
+            failed(why)
+        },
+    }
+}
+
+fn publish(mut run: Run) -> crew.r#loop.Event
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { std.sys.IoError } {
+    if run.sha.is_empty() { return failed(.PushFailed) }
+    let plan = crew.lane_core.read_lossy(run.plan_path)?
+    let title = crew.publish.without_issue_tokens(run.subject)
+    match crew.publish.publish(run.checkout, run.sha, title, pr_body(run.lane.spec, run.purpose, run.how, run.subject, run.notes, plan, run.kept, run.gaps, "task/builder-${run.built}.json")) {
+        .Open { pr } => {
+            run.pr = pr.url.clone()
+            let found = crew.record_json.object([("number", std.json.Value.from_u64(pr.number)), ("url", string(pr.url)), ("state", string("OPEN")), ("headRefName", string(run.checkout.branch)), ("baseRefName", string(run.checkout.base))].to_vec())
+            crew.lean_turn.row(mut run.lane, "pr", .Some("publish"), [("pr", found)].to_vec())
+            if crew.lane_core.text(run.lane.spec, "wave") is .Some(wave) {
+                crew.lean_turn.row(mut run.lane, "wave-label-failed", .Some("publish"), [("label", string("wave:$wave")), ("operation", string("apply")), ("reason", string("step-not-ported")), ("pr", std.json.Value.from_u64(pr.number))].to_vec())
+            }
+            .Passed
+        },
+        .Refused { why, detail } => {
+            run.observation = crew.record_json.object([("detail", string(detail))].to_vec())
+            failed(why)
+        },
+    }
+}
+
+fn fetch(mut run: Run) -> crew.r#loop.Event
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let .Some(ran) = crew.publish.fetch_failure(run.checkout) else { return .Passed }
+    run.observation = object([("reason", string(ran.reason)), ("stderr", string(ran.stderr.trim().clone()))].to_vec())
+    failed(.FetchFailed)
+}
+
+fn handle(mut run: Run, stage: crew.r#loop.Stage) -> crew.r#loop.Event
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
+fails { std.sys.IoError, crew.lean_turn.Unseated } {
+    match stage {
+        .Plan => plan(mut run)?,
+        .BaseFetch | .Fetch => fetch(mut run),
+        .BaseRebase | .Rebase => rebase(mut run),
+        .Build => build(mut run)?,
+        .FastCheck => fast_checks(mut run)?,
+        .Review => review(mut run)?,
+        .Commit => commit(mut run)?,
+        .Publish => publish(mut run)?,
+        .Proof | .Suite | .SecondReview | .OutwardCheck | .Lead | .Recheck | .Ci => .Passed,
+    }
+}
+
+/// Runs the lane to its ending: `.None` with an open PR, else the stop reason.
+fn drive(mut run: Run, rounds: crew.r#loop.Rounds) -> Option<str>
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
+fails { std.sys.IoError, crew.lean_turn.Unseated } {
+    let rows = crew.r#loop.table()
+    let state = crew.r#loop.start()
+    loop {
+        let row = crew.r#loop.find(rows, state.at)
+        let name = rows[row].name.clone()
+        let ported = rows[row].ported
+        crew.lean_turn.row(mut run.lane, "stage-start", .Some(name.clone()), [])
+        let event = handle(mut run, state.at)?
+        let outcome: std.json.Value = if !ported {
+            crew.r#loop.not_ported()
+        } else {
+            match event {
+                .Passed => crew.record_json.object([("status", string("done"))].to_vec()),
+                .Rework => crew.record_json.object([("status", string("rework"))].to_vec()),
+                .Failed { why } => crew.record_json.object([("status", string("stopped")), ("reason", string(why.reason()))].to_vec()),
+            }
+        }
+        crew.lean_turn.row(mut run.lane, "stage-end", .Some(name.clone()), [("outcome", outcome)].to_vec())
+        let .Some(next) = crew.r#loop.step(rows, rounds, state, event) else { return .Some("runner-threw") }
+        // A spent round bound stops between stages: name the seat that had no turn left.
+        if next.ending == (crew.r#loop.Ending.Stopped { why: .LeadUnavailable }) && run.observation.is_null() {
+            let target = if event == .Rework { rows[row].rework } else { rows[row].next }
+            if target is .Some(stage) && rows[crew.r#loop.find(rows, stage)].seat is .Some(seat) {
+                let role = match seat { .Planner => "planner", .Builder => "builder", .Reviewer => "reviewer" }
+                run.observation = object([("role", string(role)), ("feedback", std.json.Value.List { items: run.feedback.map({ item => item.clone() }).items })].to_vec())
+            }
+        }
+        state = next
+        match state.ending {
+            .Open => {},
+            .Pr => { return .None },
+            .Stopped { why } => { return .Some(why.reason()) },
+        }
+    }
+    .Some("runner-threw")
+}
+
+/// Every seat must be seatable before the first one runs. Returns the rounds each one may spend.
+fn seats(lane: crew.lean_turn.Lane) -> crew.r#loop.Rounds needs { std.sys.Fs } fails { crew.lean_turn.Unseated } {
+    let rounds = crew.r#loop.Rounds {}
+    for role in ["planner", "builder", "reviewer"] {
+        let seat = crew.lean_turn.seated(lane, role, .None)?
+        if seat.agent != "claude" && seat.agent != "pi" {
+            fail crew.lean_turn.Unseated { why: "$role: agent \"${seat.agent}\" has no Blood turn" }
+        }
+        if role == "planner" { rounds.planner = seat.rounds }
+        if role == "builder" { rounds.builder = seat.rounds }
+        if role == "reviewer" { rounds.reviewer = seat.rounds }
+    }
+    rounds
+}
+
+/// The one verdict row of a lane refused before any seat ran, when the spec names its lane and task
+/// directory.
+fn refused_row(spec: std.json.Value, reason: str, why: str) needs { std.sys.Fs, std.sys.Clock } {
+    let id = text(spec, "id")
+    let task_dir = text(spec, "taskDir")
+    if id.is_empty() || task_dir.is_empty() { return }
+    let lane = crew.lean_turn.Lane { spec: spec.clone(), root: "", id: id.clone(), cwd: "", task_dir: task_dir.clone(), tier: "", journal: "$task_dir/journal.jsonl" }
+    crew.lean_turn.row(mut lane, "verdict", .None, [("status", string("stopped")), ("reason", string(reason)), ("observation", crew.record_json.object([("message", string(why))].to_vec())), ("checkpoint", std.json.Value.Null), ("checkpointReason", string("checkpoint capture unmeasured"))].to_vec())
+}
+
+fn result_line(status: str, reason: Option<str>, pr: str, unwritten: u64, error: str) -> str {
+    let journal = if unwritten == 0 { "" } else { ",\"journal\":{\"unwritten\":$unwritten,\"error\":{\"message\":${std.json.encode(error)}}}" }
+    let why = if reason is .Some(r) { std.json.encode(r) } else { "null" }
+    let url = if pr.is_empty() { "null" } else { std.json.encode(pr) }
+    "{\"event\":\"loop-result\",\"status\":${std.json.encode(status)},\"reason\":$why,\"pr\":$url$journal}\n"
+}
+
+fn unread() -> str {
+    result_line("stopped", .Some("invalid-input"), "", 0, "")
+}
+
+/// Ends the log of a spec that could not be read with its result line.
+fn unreadable() -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(unread())?
+    } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("crew lean: the result line could not be written") }
+    1
+}
+
+fn lane_of(spec: std.json.Value, root: str) -> crew.lean_turn.Lane {
+    let task_dir = text(spec, "taskDir")
+    crew.lean_turn.Lane {
+        spec: spec.clone(), root: root.clone(), id: text(spec, "id"), cwd: text(spec, "cwd"),
+        task_dir: task_dir.clone(), tier: text(spec, "tier"), journal: "$task_dir/journal.jsonl",
+    }
+}
+
+/// What every ending does, a refusal included: the account's run-end command, then the result line.
+fn ended(mut lane: crew.lean_turn.Lane, reason: Option<str>, pr: str) -> u8
+needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { std.sys.IoError } {
+    // A spec with no lane or task dir has no journal to record the command in.
+    if !lane.id.is_empty() && !lane.task_dir.is_empty() && crew.lane_core.os_home() is .Some(home) {
+        crew.run_end_command.run(crew.run_end_command.Ended {
+            lane: lane.id.clone(), cwd: lane.cwd.clone(), journal: lane.journal.clone(),
+            ending: if reason.is_some() { "stopped" } else { "pr" },
+            payload: if reason is .Some(why) { why.clone() } else { pr.clone() },
+        }, home, crew.run_end_command.TIMEOUT_MS)
+    }
+    let status = if reason.is_some() { "stopped" } else { "done" }
+    std.sys.Stdio.write_out(result_line(status, reason, pr, lane.unwritten, lane.journal_error))?
+    if reason.is_some() { 1 } else { 0 }
+}
+
+fn refused(spec: std.json.Value, reason: str, why: str) -> u8
+needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { std.sys.IoError } {
+    refused_row(spec, reason, why)
+    let lane = lane_of(spec, "")
+    ended(mut lane, .Some(reason.clone()), "")?
+}
+
+/// `crew lean <spec.json>` with the crew checkout at `root`.
+pub fn verb(args: Vec<str>, root: str) -> u8
+needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals } {
+    if args.len() != 1 || args[0].starts_with("--") {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    if !allowed(std.sys.Env.var("CREW_BLOOD_LOOP")) {
+        std.sys.Stdio.eprintln("crew lean: the Blood loop has pass-through steps; set CREW_BLOOD_LOOP=1 to run it")
+        return 2
+    }
+    try {
+        let read: Option<std.json.Value> = crew.record_json.parse(std.sys.Fs.read_text(args[0])?)
+        let .Some(spec) = read else {
+            std.sys.Stdio.eprintln("crew lean: cannot read the spec ${args[0]}: not JSON")
+            std.sys.Stdio.write_out(unread())?
+            return 1
+        }
+        if refusal(spec).is_none() && stale(spec) is .Some(why) {
+            std.sys.Stdio.eprintln("crew lean: $why")
+            return refused(spec, "onboarding-stale", why)?
+        }
+        if refusal(spec) is .Some(why) {
+            std.sys.Stdio.eprintln("crew lean: $why")
+            let shaped = text(spec, "shape") == "standard" && !crew.seat_value.has(spec, "finish")
+            return refused(spec, if shaped { "invalid-input" } else { "unsupported-shape" }, why)?
+        }
+        let task_dir = text(spec, "taskDir")
+        let lane = lane_of(spec, root)
+        let rounds = crew.r#loop.Rounds {}
+        try { rounds = seats(lane)? } catch {
+            crew.lean_turn.Unseated { why } => {
+                std.sys.Stdio.eprintln("crew lean: $why")
+                return refused(spec, "seat-unmeasured", why)?
+            },
+        }
+        let checkout = crew.publish.Checkout { cwd: text(spec, "cwd"), task_dir: task_dir.clone(), branch: text(spec, "branch"), base: text(spec, "base") }
+        let run = Run { lane, checkout, feedback: [], asked: [], failures: [], findings: [] }
+        // A stage that cannot go on still ends the run with one verdict.
+        let reason: Option<str> = try { drive(mut run, rounds)? } catch {
+            std.sys.IoError { path, .. } => {
+                run.observation = crew.record_json.object([("detail", string("io error at '$path'"))].to_vec())
+                .Some("runner-threw")
+            },
+            crew.lean_turn.Unseated { why } => {
+                run.observation = crew.record_json.object([("detail", string(why))].to_vec())
+                .Some("runner-threw")
+            },
+        }
+        if reason is .Some(why) {
+            crew.lean_turn.row(mut run.lane, "verdict", .None, [("status", string("stopped")), ("reason", string(why)), ("observation", run.observation.clone()), ("checkpoint", std.json.Value.Null), ("checkpointReason", string("checkpoint capture unmeasured"))].to_vec())
+        }
+        ended(mut run.lane, reason, run.pr)?
+        } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("crew lean: io error at '$path'")
+            unreadable()
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("crew lean: the spec is not UTF-8")
+            unreadable()
+        },
+    }
+}

@@ -267,7 +267,7 @@ fn valid_entry(e: std.json.Value) -> bool {
     get(e, "match").is_some() && get(e, "run").is_some()
 }
 
-fn valid_setting(key: str, v: std.json.Value) -> bool {
+pub fn valid_setting(key: str, v: std.json.Value) -> bool {
     let n = crew.record_json.integer(v) ?? 0
     if key == "suiteTimeoutMs" || key == "proofTimeoutMs" || key == "ciTimeoutMs" || key == "fastChecksTimeoutMs" {
         n > 0 && n <= 2147483647
@@ -401,7 +401,7 @@ pub fn project_hash(p: std.json.Value) -> str {
     hash_with(p, false)
 }
 
-fn validate_record(p: std.json.Value, path: str) fails { Refusal } {
+pub fn validate_record(p: std.json.Value, path: str) fails { Refusal } {
     if crew.record_json.fields(p).is_none() { fail stale() }
     let defect = policy_defect(p)
     if defect != "" { fail refusal("onboarding-stale", "$path: $defect") }

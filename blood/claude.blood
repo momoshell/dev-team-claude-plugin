@@ -60,6 +60,8 @@ pub struct Host {
     pub home: str
     pub base: str
     pub env: Vec<(str, str)>
+    /// Fails the turn when a session row cannot be appended.
+    pub strict_record: bool = false
 }
 
 /// A checked request: everything the launch needs, resolved before anything is written.

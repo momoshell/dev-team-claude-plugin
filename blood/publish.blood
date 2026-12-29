@@ -1,0 +1,311 @@
+/// The thin loop's Git and PR effects, after `commitChanges`, `rebaseBranch` and `openPullRequest`
+/// of `crew/checks.mjs`. A commit is made from the reviewed tree itself, the lane branch is never
+/// forced, and a claim counts only once Git or `gh` reads it back.
+namespace crew.publish
+
+pub const COMMAND_MS: u64 = 120000
+
+/// The checkout the effects run in. `task_dir` holds the private index.
+pub struct Checkout {
+    pub cwd: str
+    pub task_dir: str
+    pub branch: str
+    pub base: str
+    pub command_ms: u64 = 120000
+    /// The programs run, so a test can stand a double in for either.
+    pub git: str = "git"
+    pub gh: str = "gh"
+}
+
+fn run(at: Checkout, program: str, args: Vec<str>, env: Vec<str>) -> crew.checks.Run
+needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    try {
+        let watcher = crew.child.stop_signals()?
+        let out = crew.checks.run(crew.checks.Spec { cwd: at.cwd.clone(), program: program.clone(), args: args.clone(), env: env.clone(), timeout_ms: at.command_ms },
+            crew.checks.Controls.new(), watcher)
+        crew.child.end_if_stopped(move watcher, out.stopped || out.status == "cancelled")?
+        out
+    } catch {
+        std.sys.IoError { .. } => crew.checks.Run { status: "unmeasured", reason: "spawn-error", code: .None, stdout: "", stderr: "", timed_out: false, unproven: false, stopped: false },
+    }
+}
+
+fn git(at: Checkout, args: Vec<str>) -> crew.checks.Run
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    run(at, at.git, args, crew.checks.git_env())
+}
+
+/// The trimmed output of a Git command that came back green.
+fn read(at: Checkout, args: Vec<str>) -> Option<str>
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let out = git(at, args)
+    if out.status != "green" { return .None }
+    .Some(out.stdout.trim().clone())
+}
+
+pub fn head(at: Checkout) -> Option<str>
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    read(at, ["rev-parse", "HEAD"])
+}
+
+fn clean(at: Checkout) -> bool
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    read(at, ["status", "--porcelain=v1", "--untracked-files=all"]) == .Some("")
+}
+
+/// A merge, pick, revert or rebase in progress, a held index lock or an unmerged path. A probe that
+/// fails counts as busy.
+pub fn busy(at: Checkout) -> bool
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    for marker in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "index.lock"] {
+        let .Some(path) = read(at, ["rev-parse", "--path-format=absolute", "--git-path", marker.clone()]) else { return true }
+        try {
+            if std.sys.Fs.exists(path)? { return true }
+        } catch {
+            std.sys.IoError { .. } => { return true },
+        }
+    }
+    read(at, ["ls-files", "--unmerged"]) != .Some("")
+}
+
+/// The paths `tree` changes against HEAD, which before the commit is the lane's measured base; the
+/// shared `origin/<base>` ref may have moved since. `.None` when Git cannot say.
+pub fn changed(at: Checkout, tree: str) -> Option<Vec<str>>
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let listed = git(at, ["diff", "--name-only", "--no-renames", "-z", "HEAD", tree.clone()])
+    if listed.status != "green" { return .None }
+    let out: Vec<str> = []
+    for path in listed.stdout.split("\0") { if !path.is_empty() { out.push(path.clone()) } }
+    .Some(out)
+}
+
+/// The tree the worktree holds now, read through a copy of the index so the live one is untouched.
+pub fn snapshot(at: Checkout) -> Option<str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let .Some(live) = read(at, ["rev-parse", "--path-format=absolute", "--git-path", "index"]) else { return .None }
+    let index = "${at.task_dir}/.publish-index"
+    try {
+        let _ = std.sys.Fs.copy_file(live, index)?
+    } catch {
+        std.sys.IoError { .. } => { return .None },
+    }
+    let env = crew.checks.git_env()
+    env.push("GIT_INDEX_FILE=$index")
+    let added = run(at, at.git, ["add", "-A"], env)
+    let written = run(at, at.git, ["write-tree"], env)
+    try {
+        std.sys.Fs.remove(index)?
+    } catch {
+        std.sys.IoError { .. } => { return .None },
+    }
+    if added.status != "green" || written.status != "green" { return .None }
+    .Some(written.stdout.trim().clone())
+}
+
+/// `withoutIssueTokens`: prose can never close or reference an issue.
+pub fn without_issue_tokens(text: str) -> str {
+    let parts = text.split("#")
+    let out = parts[0].clone()
+    for i in 1..parts.len() {
+        let digit = !parts[i].is_empty() && parts[i].byte(0) >= '0' && parts[i].byte(0) <= '9'
+        out.push(if digit { "issue " } else { "#" })
+        out.push(parts[i])
+    }
+    out
+}
+
+/// The blocks that are not empty, then one `Closes:` line per issue.
+pub fn message(subject: str, body: str, closes: Vec<u64>) -> str {
+    let out = without_issue_tokens(subject)
+    if body != "" { out.push("\n\n${without_issue_tokens(body)}") }
+    for i in 0..closes.len() {
+        out.push(if i == 0 { "\n\n" } else { "\n" })
+        out.push("Closes: #${closes[i]}")
+    }
+    out
+}
+
+/// A commit, or why there is none. The reason is a stop reason of the loop.
+pub enum Made {
+    Commit { head: str }
+    Refused { why: crew.r#loop.Stop, detail: str }
+}
+
+fn refused(why: crew.r#loop.Stop, detail: str) -> Made {
+    .Refused { why, detail: detail.clone() }
+}
+
+/// Commits `tree`, the one the reviewer passed, on top of `parent`. The worktree must still hold it.
+/// No hook runs, and the branch moves only when it is still at `parent`.
+pub fn commit(at: Checkout, tree: str, parent: str, text: str) -> Made
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let .Some(branch) = read(at, ["symbolic-ref", "--short", "HEAD"]) else { return refused(.DirtyWorktree, "HEAD is detached") }
+    if branch != at.branch || head(at) != .Some(parent.clone()) { return refused(.DirtyWorktree, "the checkout moved after review") }
+    if busy(at) { return refused(.DirtyWorktree, "the checkout has a merge, lock or unmerged path in progress") }
+    if snapshot(at) != .Some(tree.clone()) { return refused(.DirtyWorktree, "the worktree is not the reviewed tree") }
+    if read(at, ["rev-parse", "$parent^{tree}"]) == .Some(tree.clone()) { return refused(.CommitFailed, "nothing-to-commit") }
+    let .Some(made) = read(at, ["commit-tree", tree.clone(), "-p", parent.clone(), "-m", text.clone()]) else { return refused(.CommitFailed, "commit-tree failed") }
+    let moved = git(at, ["update-ref", "refs/heads/${at.branch}", made.clone(), parent.clone()])
+    if moved.status != "green" { return refused(.CommitFailed, moved.stderr.trim().clone()) }
+    // The index follows the new HEAD; the worktree is not touched.
+    if git(at, ["reset", "--quiet"]).status != "green" { return refused(.CommitFailed, "cleanup-unproven") }
+    .Commit { head: made }
+}
+
+/// The changed and untracked paths of the worktree, empty when Git cannot list them.
+pub fn dirty(at: Checkout) -> Vec<str>
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let listed = git(at, ["status", "--porcelain=v1", "--no-renames", "--untracked-files=all", "-z"])
+    let out: Vec<str> = []
+    for entry in listed.stdout.split("\0") { if entry.len() > 3 { out.push(entry[3..entry.len()].clone()) } }
+    out
+}
+
+/// The commit `origin/<base>` names, empty when there is none.
+pub fn onto(at: Checkout) -> str
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    read(at, ["rev-parse", "--verify", "--quiet", "refs/remotes/origin/${at.base}^{commit}"]) ?? ""
+}
+
+pub fn fetch(at: Checkout) -> bool
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    fetch_failure(at).is_none()
+}
+
+/// `git fetch origin`, retried as `retryRefLock` does when another writer holds a ref. `.None` is a
+/// fetch that worked, else the last run of it.
+pub fn fetch_failure(at: Checkout) -> Option<crew.checks.Run>
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let last: Option<crew.checks.Run> = .None
+    for attempt in 1u64..=3u64 {
+        let out = git(at, ["fetch", "origin"])
+        if out.status == "green" { return .None }
+        let locked = out.reason == "exit-nonzero" && (out.stderr.contains("cannot lock ref") || out.stderr.contains("unable to update local ref"))
+        last = .Some(out)
+        if !locked || attempt == 3 { break }
+        std.sys.Clock.sleep(std.time.nanos(attempt * 1000000000))
+    }
+    last
+}
+
+pub enum Rebased {
+    Onto { head: str, onto: str }
+    Refused { why: crew.r#loop.Stop, detail: str }
+}
+
+fn not_rebased(why: crew.r#loop.Stop, detail: str) -> Rebased {
+    .Refused { why, detail: detail.clone() }
+}
+
+/// An ignored file the base tracks can be overwritten by a rebase, and an abort does not bring it
+/// back.
+fn collides(at: Checkout, onto: str) -> Option<bool>
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let ignored = git(at, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"])
+    let tracked = git(at, ["ls-tree", "-r", "-z", "--name-only", onto.clone()])
+    if ignored.status != "green" || tracked.status != "green" { return .None }
+    let files = tracked.stdout.split("\0")
+    for path in ignored.stdout.split("\0") {
+        if path.is_empty() { continue }
+        for i in 0..files.len() {
+            let file = files[i]
+            if !file.is_empty() && (if path.ends_with("/") { file.starts_with(path) } else { file == path }) { return .Some(true) }
+        }
+    }
+    .Some(false)
+}
+
+/// Rebases the clean lane branch on the fetched `origin/<base>`, resolved once. A conflict is
+/// undone and reported; no hook runs and nothing is regenerated.
+pub fn rebase(at: Checkout) -> Rebased
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let .Some(before) = head(at) else { return not_rebased(.RunnerThrew, "HEAD could not be read") }
+    if read(at, ["symbolic-ref", "--short", "HEAD"]) != .Some(at.branch.clone()) || !clean(at) || busy(at) { return not_rebased(.DirtyWorktree, "the checkout is not clean on the lane branch") }
+    let .Some(onto) = read(at, ["rev-parse", "--verify", "--quiet", "refs/remotes/origin/${at.base}^{commit}"]) else { return not_rebased(.FetchFailed, "the base has no remote-tracking branch") }
+    if collides(at, onto) != .Some(false) { return not_rebased(.DirtyWorktree, "ignored files the base tracks would be overwritten, or could not be listed") }
+    let ahead = read(at, ["rev-list", "--count", "$onto..$before"])
+    let out = git(at, ["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false", "-c", "rebase.autoStash=false", "rebase", onto.clone()])
+    if out.status == "green" {
+        let .Some(after) = head(at) else { return not_rebased(.RunnerThrew, "HEAD could not be read") }
+        let proven = clean(at) && git(at, ["merge-base", "--is-ancestor", onto.clone(), after.clone()]).status == "green"
+        if !proven { return not_rebased(.RunnerThrew, "the rebased checkout could not be proven") }
+        // A lane commit the base already holds is dropped, and there is nothing left to publish.
+        if ahead != .Some("0") && read(at, ["rev-list", "--count", "$onto..$after"]) != ahead { return not_rebased(.RunnerThrew, "the rebase dropped a lane commit") }
+        return .Onto { head: after, onto: onto.clone() }
+    }
+    let listed = git(at, ["diff", "--name-only", "--diff-filter=U"])
+    let _ = git(at, ["rebase", "--abort"])
+    // A rebase that finished and still reported failure leaves nothing to abort: put the branch back.
+    if head(at) != .Some(before.clone()) && clean(at) && !busy(at) && read(at, ["symbolic-ref", "--short", "HEAD"]) == .Some(at.branch.clone()) {
+        let _ = git(at, ["reset", "--quiet", "--keep", before.clone()])
+    }
+    if head(at) != .Some(before.clone()) || !clean(at) { return not_rebased(.RunnerThrew, "cleanup-unproven") }
+    if listed.status == "green" && !listed.stdout.trim().is_empty() { return not_rebased(.RebaseConflict, listed.stdout.trim().clone()) }
+    not_rebased(.FetchFailed, out.stderr.trim().clone())
+}
+
+pub struct Pr {
+    pub number: u64
+    pub url: str
+}
+
+pub enum Published {
+    Open { pr: Pr }
+    Refused { why: crew.r#loop.Stop, detail: str }
+}
+
+fn unpublished(why: crew.r#loop.Stop, detail: str) -> Published {
+    .Refused { why, detail: detail.clone() }
+}
+
+fn member(v: std.json.Value, key: str) -> str {
+    let .Some(value) = crew.record_json.get(v, key) else { return "" }
+    crew.record_json.text(value) ?? ""
+}
+
+/// The open PRs of the lane branch, each with its base. `.None` is unknown, never "no PR".
+fn open_prs(at: Checkout) -> Option<Vec<(Pr, str)>>
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let listed = run(at, at.gh, ["pr", "list", "--state", "open", "--head", at.branch.clone(), "--json", "number,url,state,headRefName,baseRefName,isCrossRepository"], crew.checks.clean_env())
+    if listed.status != "green" { return .None }
+    let .Some(value) = crew.record_json.parse(listed.stdout) else { return .None }
+    let .Some(records) = crew.record_json.list(value) else { return .None }
+    let out: Vec<(Pr, str)> = []
+    for record in records {
+        let .Some(n) = crew.record_json.get(record, "number") else { return .None }
+        let .Some(number) = crew.record_json.integer(n) else { return .None }
+        let .Some(cross) = crew.record_json.get(record, "isCrossRepository") else { return .None }
+        let url = member(record, "url")
+        if number <= 0 || !url.starts_with("https://") || member(record, "state") != "OPEN" || member(record, "headRefName") != at.branch || crew.record_json.boolean(cross) != .Some(false) { return .None }
+        out.push((Pr { number: number.to_u64(), url }, member(record, "baseRefName")))
+    }
+    .Some(out)
+}
+
+/// Pushes `sha` to the lane branch, never forced, and opens its PR or updates the one already open.
+pub fn publish(at: Checkout, sha: str, title: str, body: str) -> Published
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    if at.branch == at.base { return unpublished(.PushFailed, "the lane branch is its own base") }
+    if head(at) != .Some(sha.clone()) || read(at, ["symbolic-ref", "--short", "HEAD"]) != .Some(at.branch.clone()) || !clean(at) {
+        return unpublished(.DirtyWorktree, "the checkout is not clean on the expected branch and head")
+    }
+    let .Some(existing) = open_prs(at) else { return unpublished(.PrFailed, "pr-unmeasured") }
+    if existing.len() > 1 || existing.len() == 1 && existing[0].1 != at.base { return unpublished(.PrFailed, "an open PR of this branch targets another base") }
+    let ref = "refs/heads/${at.branch}"
+    let pushed = git(at, ["push", "origin", "$sha:$ref"])
+    if pushed.status != "green" { return unpublished(.PushFailed, pushed.stderr.trim().clone()) }
+    if read(at, ["ls-remote", "origin", ref.clone()]) != .Some("$sha\t$ref") { return unpublished(.PushFailed, "the pushed head was not confirmed on origin") }
+    if existing.len() == 1 {
+        let number = "${existing[0].0.number}"
+        if run(at, at.gh, ["pr", "edit", number.clone(), "--body", body.clone()], crew.checks.clean_env()).status != "green" { return unpublished(.PrFailed, "the PR body was not updated") }
+        let viewed = run(at, at.gh, ["pr", "view", number.clone(), "--json", "body"], crew.checks.clean_env())
+        let found: Option<std.json.Value> = if viewed.status == "green" { crew.record_json.parse(viewed.stdout) } else { .None }
+        let .Some(record) = found else { return unpublished(.PrFailed, "the PR body was not confirmed") }
+        if member(record, "body") != body { return unpublished(.PrFailed, "the PR body was not confirmed") }
+    } else {
+        let _ = run(at, at.gh, ["pr", "create", "--base", at.base.clone(), "--head", at.branch.clone(), "--title", without_issue_tokens(title), "--body", body.clone()], crew.checks.clean_env())
+    }
+    let .Some(confirmed) = open_prs(at) else { return unpublished(.PrFailed, "pr-unmeasured") }
+    if confirmed.len() != 1 || confirmed[0].1 != at.base { return unpublished(.PrFailed, "the PR was not confirmed") }
+    .Open { pr: Pr { number: confirmed[0].0.number, url: confirmed[0].0.url.clone() } }
+}

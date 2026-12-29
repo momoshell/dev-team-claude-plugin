@@ -251,6 +251,19 @@ try {
   release()
   assert.equal(await closed, 0, stderr)
   await launched(w, stdout)
+
+  // With the flag the lane launched is this executable's own `lean`, not Node's loop.
+  const flagged = world(join(scratch, 'flagged'))
+  flagged.env = { ...flagged.env, CREW_BLOOD_LOOP: '1' }
+  put(join(flagged.root, 'b1.md'), BRIEF)
+  const started = spawnSync(...command(flagged, 'blood', [join(flagged.root, 'b1.md')]), { cwd: flagged.checkout, env: flagged.env, encoding: 'utf8', timeout: 60_000 })
+  assert.equal(started.status, 0, started.stderr)
+  const lane = /crew start: lane=(\S+) /.exec(started.stdout)[1]
+  pids.push(Number(readFileSync(join(flagged.home, '.crew', `dt-${lane}`, lane, 'task', 'run.pid'), 'utf8').split(' ')[0]))
+  const runLog = () => readFileSync(join(flagged.home, '.crew/briefs/started', `${lane}.run.log`), 'utf8')
+  for (let i = 0; i < 400 && !/loop-result|crew lean:/.test(runLog()); i++) await sleep(25)
+  assert.match(runLog(), /loop-result|crew lean:/)
+  assert.doesNotMatch(runLog(), /fake loop/)
 } finally {
   for (const pid of pids) try { process.kill(pid) } catch {}
 }

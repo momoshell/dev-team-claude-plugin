@@ -1,0 +1,110 @@
+/// The personal run-end command, as `crew/run-end-command.mjs` runs it. It is instrumentation: it
+/// never changes the lane's verdict, and only the account's own settings name the executable.
+namespace crew.run_end_command
+
+pub const TIMEOUT_MS: u64 = 5000
+
+/// The lane that ended. `ending` is `stopped` or `pr`, and `payload` the stop reason or the PR URL.
+pub struct Ended {
+    pub lane: str
+    pub cwd: str
+    pub journal: str
+    pub ending: str
+    pub payload: str
+}
+
+/// The evidence of one attempt, in the order the row is written.
+struct Evidence {
+    command: Option<str> = .None
+    status: str = "unmeasured"
+    reason: Option<str>
+    code: Option<u8> = .None
+    signal: Option<str> = .None
+    timed_out: Option<bool> = .None
+}
+
+fn optional(v: Option<str>) -> std.json.Value {
+    if v is .Some(text) { std.json.Value.Str { value: text.clone() } } else { std.json.Value.Null }
+}
+
+fn string(v: str) -> std.json.Value {
+    std.json.Value.Str { value: v.clone() }
+}
+
+fn words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for word in text.replace("\t", " ").replace("\n", " ").replace("\r", " ").split(" ") {
+        if !word.is_empty() { out.push(word.clone()) }
+    }
+    out
+}
+
+fn execute(ended: Ended, command: str, timeout_ms: u64) -> Evidence
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let evidence = Evidence { command: .Some(command.clone()), reason: .Some("runner-threw") }
+    let argv = words(command)
+    let args = argv.slice(1, argv.len())
+    args.push(ended.lane.clone())
+    args.push(ended.ending.clone())
+    args.push(ended.payload.clone())
+    args.push(ended.cwd.clone())
+    try {
+        let watcher = crew.child.stop_signals()?
+        let run = crew.checks.run(crew.checks.Spec { cwd: ended.cwd.clone(), program: argv[0].clone(), args, env: crew.checks.clean_env(), timeout_ms },
+            crew.checks.Controls.new(), watcher)
+        std.sys.Signals.close(move watcher)?
+        evidence.status = run.status.clone()
+        evidence.reason = if run.reason == "" { .None } else { .Some(run.reason.clone()) }
+        evidence.code = run.code
+        evidence.signal = run.signal.clone()
+        evidence.timed_out = .Some(run.timed_out)
+    } catch {
+        // The row keeps `runner-threw`.
+        std.sys.IoError { .. } => { evidence.status = "unmeasured" },
+    }
+    evidence
+}
+
+/// The evidence to append, or `.None` when the account configures no command.
+fn measure(ended: Ended, home: str, timeout_ms: u64) -> Option<Evidence>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let unread = Evidence { reason: .Some("settings-unreadable") }
+    let text = ""
+    try {
+        text = crew.lane_core.read_lossy(std.path.join(home, ".crew/settings.json"))?
+    } catch {
+        std.sys.IoError { kind, .. } => { return if kind is .NotFound { .None } else { .Some(unread) } },
+    }
+    let invalid = Evidence { reason: .Some("invalid-settings") }
+    let .Some(settings) = crew.record_json.parse(text) else { return .Some(invalid) }
+    if !settings.is_object() { return .Some(invalid) }
+    let .Some(value) = crew.record_json.get(settings, "runEndCommand") else { return .None }
+    let command = crew.record_json.text(value)
+    if command is .Some(c) && !c.trim().is_empty() && !c.contains("\0") {
+        return .Some(execute(ended, c.clone(), timeout_ms))
+    }
+    .Some(Evidence { command: command.clone(), reason: .Some("invalid-command") })
+}
+
+/// Runs the account's command for `ended`, if `home` configures one, and appends what was measured.
+pub fn run(ended: Ended, home: str, timeout_ms: u64)
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let .Some(seen) = measure(ended, home, timeout_ms) else { return }
+    let row = std.json.object()
+    row.push("event", string("run-end-command"))
+    row.push("lane", string(ended.lane))
+    row.push("ending", string(ended.ending))
+    row.push("payload", string(ended.payload))
+    row.push("command", optional(seen.command.clone()))
+    row.push("at", std.json.Value.from_i64(std.sys.Clock.wall().ns / 1000000))
+    row.push("status", string(seen.status))
+    row.push("reason", optional(seen.reason.clone()))
+    row.push("code", if seen.code is .Some(code) { std.json.Value.from_u64(code.to_u64()) } else { std.json.Value.Null })
+    row.push("signal", optional(seen.signal.clone()))
+    row.push("timedOut", if seen.timed_out is .Some(value) { std.json.Value.Bool { value } } else { std.json.Value.Null })
+    // Instrumentation cannot change the lane's outcome, and the row is stateless.
+    let _ = try {
+        crew.journal.append(ended.journal, row.finish())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}

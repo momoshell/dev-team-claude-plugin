@@ -143,6 +143,7 @@ Each row is one lane and one feature an operator can use end to end. Shared code
 | F18 | Outward check | `outward-check` (592) | Same findings rows as Node for the Node test cases |
 | F19 | Rebase, recheck and publish, with the `suiteGate: ci` wait and CI repair | rest of `checks`, `base-ci` | A moved base is rechecked. A conflict stops `rebase-conflict` |
 | F20 | Continuation: checkpoint, pause, resume after host sleep or a dead run | `loop-continuation` (220), `host-sleep` (80) | A paused run resumes at the recorded stage. As in Node, a killed run is recorded `run-died` and goes on through `finish` |
+| F20a | Work side by side, as Node does: the suite beside the review, the two reviews, the parts of a split review, the old source's build beside the builder, a second outward checkout. Old-source proof results are reused within a run | parts of `loop` and `proof` | Stops match Node. Rows match apart from the order of overlapping work |
 | F21 | `finish` | `finish` (1,594) | `--accept`, `--return`, `--abandon` and `--rebase` each match Node on the Node test cases |
 | F22 | `closeout` | `closeout` (585), `reclaim` (349), `seat-reap` (117), `worktree-processes` (85) | A dirty worktree is refused. A clean one is removed and archived |
 
@@ -193,11 +194,12 @@ A feature may start when its blockers are merged, regardless of phase.
 | F14b | F1 |
 | F14 | F2, F9, F11, F14a, F14b |
 | F15 to F21 | F14 |
+| F20a | F15 to F20 |
 | F22 | F21 |
 | F27 | F12 |
 | F28 | F5 |
 | F29 | F14 to F27 |
-| F30 | F29 |
+| F30 | F20a, F29 |
 | F31 | F30 |
 
 ## Checkpoints
@@ -219,7 +221,7 @@ The project record sets `verificationBoundary` to `drill`. The operator session 
 
 - **D1, 2026-12-29.** Everything lives in Blood, with one explicit bridge per agent. See Agent bridges.
 - **D5, 2026-12-29.** The binary is named `crew`. The name does not depend on the implementation.
-- **D4, 2026-12-29.** One epic, one epic and one milestone per phase, and one issue per feature, all filed on GitHub. The epic is #2940. The phase epics are #2941 (phase 0) to #2949 (phase 8). The features are #2950 (F1) to #2980 (F31), in order. A PR into `integration/blood` does not close its issue, so each one is closed by hand at merge.
+- **D4, 2026-12-29.** One epic, one epic and one milestone per phase, and one issue per feature, all filed on GitHub. The epic is #2940. The phase epics are #2941 (phase 0) to #2949 (phase 8). The features are #2950 (F1) to #2980 (F31), in order. F20a, added on 2026-12-29, is #3004. A PR into `integration/blood` does not close its issue, so each one is closed by hand at merge.
 - **D3, 2026-12-29.** `main` takes crew changes with no limit during the port. Everything is made ready on `integration/blood`. Measured on that day: 34 commits and 4,078 added source lines under `crew/`, `bin/` and `hooks/` in 7 days, with `loop.mjs` the most-changed file. If phase 6 cannot keep up with it, this decision is reopened at the F14 checkpoint.
 - **D2, 2026-12-29.** The visualizer server stays in Node and gets its data from the binary. A move to Blood can be looked at again after cutover.
 

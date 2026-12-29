@@ -57,6 +57,11 @@ test "an early refusal journals one stopped verdict row, and none when the spec 
     }
 }
 
+test "an onboarded spec with no project snapshot is not-onboarded" {
+    let spec = crew.record_json.parse("{\"onboarded\":\"x\"}") ?? std.json.Value.Null
+    assert stale(spec) == .Some("not-onboarded: no saved project snapshot; restart the lane from its brief")
+}
+
 test "the PR body states that the suite did not run" {
     let body = pr_body(admitted("")?, "", "", "feat: x", "", "", [], [], "")
     assert body.contains("## Verification\n- suite: not run (step-not-ported)")

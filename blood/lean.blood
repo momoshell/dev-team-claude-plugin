@@ -64,6 +64,7 @@ fn stale(spec: std.json.Value) -> Option<str> {
     if !crew.seat_value.has(spec, "onboarded") { return .None }
     let project = at(spec, "project")
     let restart = "; restart the lane from its brief"
+    if project.is_null() { return .Some("not-onboarded: no saved project snapshot$restart") }
     try {
         crew.onboard_record.validate_record(project, "lane project snapshot")?
     } catch {
@@ -875,7 +876,7 @@ needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, st
         }
         if refusal(spec).is_none() && stale(spec) is .Some(why) {
             std.sys.Stdio.eprintln("crew lean: $why")
-            return refused(spec, "onboarding-stale", why)?
+            return refused(spec, if why.starts_with("not-onboarded: ") { "not-onboarded" } else { "onboarding-stale" }, why)?
         }
         if refusal(spec) is .Some(why) {
             std.sys.Stdio.eprintln("crew lean: $why")
@@ -908,7 +909,9 @@ needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, st
             },
         }
         if reason is .Some(why) {
-            crew.lean_turn.row(mut run.lane, "verdict", .None, [("status", string("stopped")), ("reason", string(why)), ("observation", run.observation.clone()), ("checkpoint", std.json.Value.Null), ("checkpointReason", string("checkpoint capture unmeasured"))].to_vec())
+            // Node names the stage of the base's own check, whichever step ran it.
+            let stage: Option<str> = if why == "base-red" { .Some("base-fast-check") } else { .None }
+            crew.lean_turn.row(mut run.lane, "verdict", stage, [("status", string("stopped")), ("reason", string(why)), ("observation", run.observation.clone()), ("checkpoint", std.json.Value.Null), ("checkpointReason", string("checkpoint capture unmeasured"))].to_vec())
         }
         ended(mut run.lane, reason, run.pr)?
         } catch {

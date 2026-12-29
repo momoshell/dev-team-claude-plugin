@@ -598,7 +598,9 @@ test "setup runs in the old-source worktree before the runner and a failing setu
         let failed = run(d, "{\"worktreeSetup\":\"node -e process.exit(1)\",\"proof\":[{\"match\":\"**/*.xml\",\"run\":\"cp {file} {report}\"}]}", tests, 60000)?
         assert failed.status == "unmeasured"
         assert failed.reason == "setup-failed"
+        assert failed.setup_reason == "exit-nonzero"
         assert failed.setups.len() == 1
+        assert std.json.encode(result_value(failed, false)).contains("\"setupReason\":\"exit-nonzero\"")
         assert sh(d, "test $(git worktree list | wc -l) = 1")?
       }
     }
@@ -838,7 +840,7 @@ test "failed proofs retain captured output from Node runners, configured runners
 }
 
 /// Leaves a child holding this process's output, and records it with the checkout that owns it.
-const HELD: str = "import { spawn } from 'node:child_process'\nimport { writeFileSync } from 'node:fs'\nexport function hold(file, owner, out = 'inherit') {\n  const child = spawn('sleep', ['20'], { detached: true, stdio: ['ignore', out, 'ignore'] })\n  child.unref()\n  writeFileSync(file, child.pid + ' ' + owner + '\\n')\n}\n"
+const HELD: str = "import { spawn } from 'node:child_process'\nimport { writeFileSync } from 'node:fs'\nexport function hold(file, owner, out = 'inherit') {\n  const child = spawn('sleep', ['40'], { detached: true, stdio: ['ignore', out, 'ignore'] })\n  child.unref()\n  writeFileSync(file, child.pid + ' ' + owner + '\\n')\n}\n"
 
 /// Whether only the checkout recorded in `../held` is left, and `got` names it. Ends the held child
 /// and removes that checkout.
@@ -859,7 +861,7 @@ test "an unproven run command on the build keeps the checkout that owns it" {
         put(d, "run.mjs", "import { statSync, writeFileSync } from 'node:fs'\nimport { dirname } from 'node:path'\nimport { hold } from './held.mjs'\nwriteFileSync(process.argv[2], '<testsuite><testcase name=\"x\"/></testsuite>')\nif (statSync('.git').isDirectory()) hold('../held', dirname(process.argv[2]) + '/base', 'inherit')\n")?
         commit(d)?
         put(d, "t.xml", "<testsuite/>")?
-        let got = run(d, "{\"proof\":[{\"match\":\"*.xml\",\"run\":\"node run.mjs {report}\"}]}", want("t.xml", "x"), 3000)?
+        let got = run(d, "{\"proof\":[{\"match\":\"*.xml\",\"run\":\"node run.mjs {report}\"}]}", want("t.xml", "x"), 8000)?
         assert only_owner_kept(d, got)?
       }
     }
@@ -872,11 +874,13 @@ test "an unproven Node test on the build keeps the checkout that owns it" {
         defer std.test.TempDir.close(move dir) ?? ()
         let d = "${std.test.TempDir.path(dir)}/repo"
         init(d)?
+        // Only Linux lets a test open its runner's output; elsewhere there is nothing to hold.
+        if crew.onboard_record.entry_kind("/proc/self")?.is_none() { return }
         put(d, "held.mjs", HELD)?
         commit(d)?
         // The runner holds the pipes, so the child takes the runner's output, not the test's.
         put(d, "a.test.mjs", "import test from 'node:test'\nimport { openSync, readFileSync, statSync, writeFileSync } from 'node:fs'\nimport { hold } from './held.mjs'\ntest('x', () => {\n  if (!statSync('.git').isDirectory()) return writeFileSync('$d/../owner', process.cwd())\n  hold('../held', readFileSync('../owner', 'utf8'), openSync('/proc/' + process.ppid + '/fd/1', 'w'))\n})\n")?
-        let got = run(d, "", want("a.test.mjs", "x"), 3000)?
+        let got = run(d, "", want("a.test.mjs", "x"), 8000)?
         assert only_owner_kept(d, got)?
       }
     }
@@ -895,8 +899,17 @@ test "of two entries that build only the owner of the unproven command is kept" 
         put(d, "a/t.xml", "<testsuite/>")?
         put(d, "b/t.xml", "<testsuite/>")?
         let project = "{\"proof\":[{\"match\":\"a/*.xml\",\"run\":\"cp {file} {report}\",\"build\":\"true\"},{\"match\":\"b/*.xml\",\"run\":\"cp {file} {report}\",\"build\":\"node build.mjs {projectDir}/../held\"}]}"
-        let got = run(d, project, "${want("a/t.xml", "x")},${want("b/t.xml", "x")}", 3000)?
+        let got = run(d, project, "${want("a/t.xml", "x")},${want("b/t.xml", "x")}", 8000)?
         assert only_owner_kept(d, got)?
       }
     }
+}
+
+test "a proved test is named on one line, as Node names it" {
+    let row = TestRow { file: "a.test.mjs", title: "says  two\r\n   words ", paths: [], base: Side { state: "red", reason: "" }, build: Side { state: "green", reason: "" }, proven: true, reason: "" }
+    let .Proved { measured, tests } = proved([row].to_vec()) else { assert false; return }
+    assert measured == ["- proof: a.test.mjs \"says  two words\": red on the old source, green on the build"].to_vec()
+    let (key, line) = tests[0]
+    assert described([(key.clone(), line.clone())].to_vec(), [key.clone()].to_vec(), "none") == ["- a.test.mjs: says  two words was red on the old source, green on the build."].to_vec()
+    assert described([(key.clone(), line.clone())].to_vec(), [], "none") == ["- a.test.mjs: says  two words was red on the old source, green on an earlier build turn; the last build turn did not name it."].to_vec()
 }

@@ -298,6 +298,7 @@ for (const [mode, reason, turns, checks, changes] of [
   assert.equal(rows.filter((row) => row.event === 'seat-turn').map((row) => row.role).join(' '), turns, context())
   const checked = rows.filter((row) => row.event === 'check' && row.check === 'proof')
   assert.deepEqual(checked.map((row) => [row.result.status, row.result.reason]), checks, context())
+  assert.equal(rows.findLast((row) => row.event === 'verdict').stage, reason === 'base-red' ? 'base-fast-check' : reason === null ? 'review' : null, context())
   const shown = lane.readers()
   if (mode === 'proof-silent') assert.match(lane.prompt('builder', 3), /proof/, context())
   if (mode === 'proof-timeout') {
@@ -307,6 +308,7 @@ for (const [mode, reason, turns, checks, changes] of [
   } else if (checks.length) {
     const node = await proveTests({ cwd: lane.work, base: lane.git(lane.work, 'rev-parse', 'trunk'), tests: [{ file: 'a.test.mjs', title: 'greets' }], lane: 'lane', ...changes, ...changes?.project })
     assert.deepEqual(outcome(checked[0].result).rows, outcome(node).rows, context())
+    assert.equal(checked[0].result.setupReason, node.setupReason, context())
   }
   const said = { proof: 'red on the old source', 'proof-absent': 'test file absent on the old source (base-test-absent)' }[mode]
   if (said) {

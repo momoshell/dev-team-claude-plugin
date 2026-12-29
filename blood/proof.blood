@@ -73,6 +73,8 @@ struct State {
     stopped: bool = false
     /// The `worktree-setup` rows, in order.
     setups: Vec<std.json.Value>
+    /// Why `worktreeSetup` left a checkout unusable.
+    setup_reason: str = ""
 }
 
 /// One attempt. An empty `reason` is green.
@@ -88,6 +90,8 @@ pub struct Attempt {
     pub base_ns: Option<u64>
     pub build_ns: Option<u64>
     pub setups: Vec<std.json.Value>
+    /// Node's `setupReason`: why `worktreeSetup` failed, empty when it did not.
+    pub setup_reason: str
     /// A stop signal was taken and every scratch checkout is gone.
     pub stopped: bool
     /// The budget every unproven test ran out of, when nothing else was wrong.
@@ -315,15 +319,28 @@ fn path_reason(input: Input, root: str, row: TestRow, has_entry: bool) -> str ne
     ""
 }
 
+/// Whether every part of `path` is spelled as on disk. A file system that ignores case finds a file
+/// under another spelling too, and `std.sys.Fs.resolve` keeps the spelling it was asked for.
+fn spelled(root: str, path: str) -> bool needs { std.sys.Fs } {
+    let dir = root.clone()
+    try {
+        for part in path.split("/") {
+            let found = false
+            for entry in std.sys.Fs.list(dir)? { if entry.name == part { found = true } }
+            if !found { return false }
+            dir = "$dir/$part"
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
 /// Whether `path` is verifiably absent from the old source's tree, never from a checkout.
 fn commit_absent(mut st: State, input: Input, commit: str, path: str, watcher: std.sys.SignalWatcher) -> bool
 needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     if !safe_path(input.cwd, path, true) { return false }
-    try {
-        if crew.lane_core.real("${input.cwd}/$path")? != "${crew.lane_core.real(input.cwd)?}/$path" { return false }
-    } catch {
-        std.sys.IoError { .. } => return false,
-    }
+    if !spelled(input.cwd, path) { return false }
     let timeout = st.timeout_ms
     let ran = timed(mut st, true, "", input.cwd, ["git", "--no-replace-objects", "--literal-pathspecs", "ls-tree", "--full-tree", "--name-only", commit.clone(), "--", path.clone()].to_vec(), timeout, watcher)
     ran.status == "green" && ran.stdout.is_empty()
@@ -641,7 +658,9 @@ needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     let ran = timed(mut st, true, root, root, command_words(config.worktree_setup, config), crew.calibration.Budgets.new().setup_ms, watcher)
     let reason = if ran.status == "green" { "" } else { ran.reason.clone() }
     st.setups.push(object([("command", string(config.worktree_setup)), ("status", string(ran.status)), ("reason", or_null(reason))].to_vec()))
-    if ran.status == "green" && !st.unproven { "" } else { "setup-failed" }
+    if ran.status == "green" && !st.unproven { return "" }
+    st.setup_reason = if reason.is_empty() { "cleanup-unproven" } else { reason }
+    "setup-failed"
 }
 
 /// Every scratch checkout this attempt made, and where each entry's rows run.
@@ -857,13 +876,17 @@ fails { std.sys.IoError } {
     }
     let _ = heard(mut st, watcher)
     let stopped = st.stopped && kept.is_empty()
+    // What a stop signal cut short was not measured.
+    if stopped && !reason.is_empty() { reason = "cancelled" }
     std.sys.Signals.close(move watcher)?
+    // An entry's own `setup` that failed has no reason of its own.
+    let setup_reason = if reason == "setup-failed" { st.setup_reason.clone() } else { "" }
     let status = if reason.is_empty() { "green" } else if reason == "proof-unproven" { "red" } else { "unmeasured" }
     Attempt {
         status, reason, rows, builds,
         stdout: if st.captured { .Some(st.stdout.clone()) } else { .None },
         stderr: if st.captured { .Some(st.stderr.clone()) } else { .None },
-        kept, detail, base_ns: st.base_ns, build_ns: st.build_ns, setups: st.setups.map({ v => v.clone() }), stopped,
+        kept, detail, base_ns: st.base_ns, build_ns: st.build_ns, setups: st.setups.map({ v => v.clone() }), stopped, setup_reason,
     }
 }
 
@@ -894,6 +917,7 @@ fn tail(said: str) -> str {
 /// The attempt as Node journals it: streams cut to their tail.
 fn result_value(got: Attempt, streams: bool) -> std.json.Value {
     let out: Vec<(str, std.json.Value)> = [("status", string(got.status)), ("reason", or_null(got.reason))].to_vec()
+    if !got.setup_reason.is_empty() { out.push(("setupReason", string(got.setup_reason))) }
     out.push(("rows", listed(got.rows.map({ row => row_value(row) }))))
     if got.builds.len() > 0 { out.push(("build", listed(got.builds))) }
     if !got.kept.is_empty() {
@@ -1020,8 +1044,8 @@ fn proved(rows: Vec<TestRow>) -> Outcome {
     let measured: Vec<str> = []
     let tests: Vec<(str, str)> = []
     for row in rows {
-        let title = crew.readgate.trim_space(row.title.replace("\n", " "))
-        let file = row.file.replace("\n", " ")
+        let title = crew.published_points.one_line(row.title)
+        let file = crew.published_points.one_line(row.file)
         let (short, long) = if row.base.reason == "base-package-absent" {
             ("package absent on the old source (base-package-absent)", "had its package absent on the old source (base-package-absent)")
         } else if row.base.reason == "base-test-absent" {
@@ -1043,7 +1067,6 @@ pub fn described(proved: Vec<(str, str)>, current: Vec<str>, none: str) -> Vec<s
     for (key, line) in proved {
         out.push("$line${if current.contains(key) { "the build." } else { "an earlier build turn; the last build turn did not name it." }}")
     }
-    out.push("- Proof ran its steps one after another, so time and row order differ from a Node lane; no old-source result was used again, every test was measured.")
     out
 }
 

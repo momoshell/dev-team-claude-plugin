@@ -1,0 +1,667 @@
+/// The project record: where it lives, what a valid one holds, its hash, and the claimed atomic
+/// write. It re-expresses the record half of `crew/onboard.mjs`, and the claim of
+/// `crew/ci-learning.mjs` that `crew ci-checks accept` writes under.
+namespace crew.onboard_record
+
+/// Why a record is refused. `reason` is `not-onboarded` or `onboarding-stale`.
+pub struct Refusal {
+    reason: str
+    message: str
+}
+
+/// Any other failure, with the message a row or a line shows.
+pub struct Failed {
+    message: str
+}
+
+const HINT: str = "run crew onboard (or /onboard to calibrate) for this checkout"
+const ENTRY_KEYS: [str; 7] = ["match", "run", "setup", "build", "list", "manifest", "newTestFile"]
+const PROJECT_KEYS: [str; 22] = [
+    "suite", "proof", "suiteTimeoutMs", "proofTimeoutMs", "suiteLock", "builderChecks", "worktreeSetup",
+    "outwardWarmup", "verificationBoundary", "baseGaps", "suiteGate", "ciTimeoutMs", "maxActiveLanes",
+    "suiteSlots", "reviewPartLines", "fastChecks", "fastChecksTimeoutMs", "environmentSignatures",
+    "protectedPaths", "laneOverlapStop", "onboarded", "",
+]
+
+pub fn refusal(reason: str, message: str) -> Refusal {
+    Refusal { reason: reason.clone(), message: "$reason: $message" }
+}
+
+pub fn stale() -> Refusal {
+    refusal("onboarding-stale", HINT)
+}
+
+fn words(list: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for word in list {
+        if word != "" { out.push(word.clone()) }
+    }
+    out
+}
+
+/// What is at `path`, without following a link. `.None` when nothing is.
+pub fn entry_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        .Some(std.sys.Fs.lstat(path)?.kind)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        std.sys.IoError { kind: .NotDir, .. } => .None,
+        _ => ?,
+    }
+}
+
+fn require_directory(path: str, location: str) needs { std.sys.Fs } fails { std.sys.IoError, Failed } {
+    if entry_kind(path)? is .Some(kind) {
+        if !(kind is .Dir) {
+            fail Failed { message: "$path must be a real directory$location with no symbolic links" }
+        }
+    }
+}
+
+/// Whether `path` is a regular file. Anything else that is there is refused.
+pub fn regular_file(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refusal } {
+    let .Some(kind) = entry_kind(path)? else { return false }
+    if !(kind is .File) {
+        fail refusal("onboarding-stale", "$path must be a regular file with no symbolic links")
+    }
+    true
+}
+
+/// Absolute, with no whitespace.
+pub fn valid_project_dir(dir: str) -> bool {
+    std.path.is_abs(dir) && !dir.contains(" ") && !dir.contains("\t") && !dir.contains("\n") && !dir.contains("\r")
+}
+
+/// `dir` must be under `root`, with no symbolic link between them.
+pub fn require_project_directory(dir: str, root: str) needs { std.sys.Fs } fails { std.sys.IoError, Failed } {
+    if !valid_project_dir(dir) {
+        fail Failed { message: "expected an absolute project record directory without whitespace" }
+    }
+    if !dir.starts_with("$root/") {
+        fail Failed { message: "project record directory is outside $root" }
+    }
+    let at = root.clone()
+    let rest = dir[root.len() + 1..dir.len()].clone()
+    for part in rest.split("/") {
+        at = "$at/$part"
+        require_directory(at, " under the crew root")?
+    }
+}
+
+/// Node's `path.resolve(base, path)`, `base` being absolute.
+pub fn resolve(base: str, path: str) -> str {
+    let joined = if path.starts_with("/") { path.clone() } else { "$base/$path" }
+    let parts: Vec<str> = []
+    for part in joined.split("/") {
+        if part == ".." {
+            if parts.len() > 0 {
+                let last = parts.len() - 1
+                parts = parts.slice(0, last)
+            }
+        } else if part != "" && part != "." {
+            parts.push(part.clone())
+        }
+    }
+    "/${std.text.join(parts, "/")}"
+}
+
+fn name_part(part: str) -> bool {
+    if part == "" || part == "." || part == ".." { return false }
+    for i in 0..part.len() {
+        let b = part.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '.' || b == '-') { return false }
+    }
+    true
+}
+
+fn after(text: str, prefix: str) -> Option<str> {
+    if text.starts_with(prefix) { .Some(text[prefix.len()..text.len()].clone()) } else { .None }
+}
+
+/// `owner/repo`, lower case, of a GitHub origin URL.
+pub fn github_repo(remote: str) -> Option<str> {
+    let rest: Option<str> = .None
+    if after(remote, "https://") is .Some(url) {
+        let at = url
+        let slash = at.find("/") catch { NotFound => at.len() }
+        let authority = at[0..slash].clone()
+        if authority == "github.com" {
+            rest = after(at, "github.com/")
+        } else if authority.ends_with("@github.com") && authority.len() > 11 && authority.split("@").len() == 2 {
+            rest = after(at, "$authority/")
+        }
+    } else {
+        let at = after(remote, "ssh://") ?? remote.clone()
+        if after(at, "git@github.com") is .Some(tail) {
+            if tail.starts_with(":") || tail.starts_with("/") { rest = .Some(tail[1..tail.len()].clone()) }
+        }
+    }
+    let .Some(path) = rest else { return .None }
+    if path.contains(" ") || path.contains("\t") || path.contains("\n") || path.contains("\r") { return .None }
+    if path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+    let parts = path.split("/")
+    if parts.len() != 2 || parts[0] == "" { return .None }
+    let repo = parts[1].clone()
+    if repo.ends_with(".git") && repo.len() > 4 { repo = repo[0..repo.len() - 4].clone() }
+    if repo == "" { return .None }
+    .Some(lower("${parts[0]}/$repo"))
+}
+
+pub fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    std.sys.decode_utf8_lossy(out.view_of().to_vec())
+}
+
+/// A file error as a message names it: the path and the cause.
+pub fn io_text(path: str, kind: std.sys.IoKind) -> str {
+    "$path: ${std.sys.IoKind.message(kind)}"
+}
+
+/// The project's record folder under `crew_root`, from the checkout's origin.
+pub fn project_dir(checkout: str, crew_root: str, timeout_ms: u64, watcher: std.sys.SignalWatcher) -> str
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { Refusal } {
+    let run = crew.checks.run(crew.checks.Spec {
+        cwd: ".", program: "git", args: ["-C", checkout.clone(), "remote", "get-url", "origin"].to_vec(),
+        env: crew.checks.git_env(), timeout_ms,
+    }, crew.checks.Controls { output_cap: 16777216, probe: .Real, hold_stop: false }, watcher)
+    if run.stopped || run.status == "cancelled" { fail refusal("not-onboarded", "stopped by a signal") }
+    let url = run.stdout.trim().clone()
+    if run.status != "green" || url == "" {
+        fail refusal("not-onboarded", "cannot read origin (missing or unreadable); set a GitHub origin and run crew onboard")
+    }
+    let repo = github_repo(url) ?? ""
+    let parts = repo.split("/")
+    if parts.len() != 2 || !name_part(parts[0].clone()) || !name_part(parts[1].clone()) {
+        fail refusal("not-onboarded", "origin is not a supported GitHub repository URL; set a GitHub origin and run crew onboard")
+    }
+    let dir = "$crew_root/projects/github.com/$repo"
+    if !valid_project_dir(dir) {
+        fail refusal("not-onboarded", "project record directory contains whitespace: $dir")
+    }
+    try {
+        require_project_directory(dir, crew_root)?
+    } catch {
+        Failed { message } => fail refusal("onboarding-stale", message),
+        std.sys.IoError { path, kind } => fail refusal("onboarding-stale", "cannot read ${io_text(path, kind)}"),
+    }
+    dir
+}
+
+fn get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    crew.record_json.get(v, key)
+}
+
+fn text_of(v: Option<std.json.Value>) -> Option<str> {
+    let .Some(value) = v else { return .None }
+    crew.record_json.text(value)
+}
+
+fn nonblank(v: Option<std.json.Value>) -> bool {
+    let .Some(s) = text_of(v) else { return false }
+    crew.readgate.trim_space(s) != ""
+}
+
+fn command(v: std.json.Value) -> bool {
+    let .Some(s) = crew.record_json.text(v) else { return false }
+    crew.readgate.trim_space(s) != "" && !s.contains("\u{0}")
+}
+
+/// Every item is a non-blank string holding none of `banned`.
+fn lines(v: std.json.Value, banned: [str]) -> bool {
+    let .Some(items) = crew.record_json.list(v) else { return false }
+    for item in items {
+        let .Some(s) = crew.record_json.text(item) else { return false }
+        if crew.readgate.trim_space(s) == "" { return false }
+        for bad in banned {
+            if s.contains(bad) { return false }
+        }
+    }
+    true
+}
+
+pub fn literal_relative(file: str) -> bool {
+    if file == "" || file.starts_with("/") || file.contains("\\") || file.contains("\u{0}") { return false }
+    for part in file.split("/") {
+        if part == "" || part == "." || part == ".." || lower(part) == ".git" { return false }
+    }
+    true
+}
+
+fn protected_paths(v: std.json.Value) -> bool {
+    let .Some(items) = crew.record_json.list(v) else { return false }
+    for item in items {
+        let .Some(path) = crew.record_json.text(item) else { return false }
+        let file = if path.ends_with("/") { path[0..path.len() - 1].clone() } else { path.clone() }
+        if crew.readgate.trim_space(file) == "" || !literal_relative(file) { return false }
+        if file.contains("*") || file.contains("?") || file.contains("[") || file.contains("]") { return false }
+    }
+    true
+}
+
+pub fn entry_key(key: str) -> bool {
+    words(ENTRY_KEYS).contains(key)
+}
+
+fn valid_entry(e: std.json.Value) -> bool {
+    let .Some(all) = crew.record_json.fields(e) else { return false }
+    for (key, value) in all {
+        if !entry_key(key) { return false }
+        let ok = if key == "newTestFile" {
+            crew.record_json.boolean(value).is_some()
+        } else if key == "match" || key == "run" || key == "setup" || key == "list" {
+            nonblank(.Some(value.clone()))
+        } else if key == "build" {
+            command(value)
+        } else {
+            let name = crew.record_json.text(value) ?? ""
+            crew.readgate.trim_space(name) != "" && !name.contains("/") && !name.contains("\\") && !name.contains("\u{0}")
+                && name != "." && name != ".."
+        }
+        if !ok { return false }
+    }
+    get(e, "match").is_some() && get(e, "run").is_some()
+}
+
+fn valid_setting(key: str, v: std.json.Value) -> bool {
+    let n = crew.record_json.integer(v) ?? 0
+    if key == "suiteTimeoutMs" || key == "proofTimeoutMs" || key == "ciTimeoutMs" || key == "fastChecksTimeoutMs" {
+        n > 0 && n <= 2147483647
+    } else if key == "suiteLock" || key == "laneOverlapStop" {
+        crew.record_json.boolean(v).is_some()
+    } else if key == "builderChecks" {
+        lines(v, ["\r", "\n"])
+    } else if key == "worktreeSetup" || key == "outwardWarmup" {
+        command(v)
+    } else if key == "suiteGate" {
+        let gate = crew.record_json.text(v) ?? ""
+        gate == "lane" || gate == "ci"
+    } else if key == "maxActiveLanes" || key == "reviewPartLines" {
+        n > 0
+    } else if key == "suiteSlots" {
+        n >= 1 && n <= 8
+    } else if key == "fastChecks" {
+        lines(v, ["\u{0}"])
+    } else if key == "environmentSignatures" {
+        lines(v, [])
+    } else if key == "protectedPaths" {
+        protected_paths(v)
+    } else {
+        true
+    }
+}
+
+pub fn project_key(key: str) -> bool {
+    key != "onboarded" && words(PROJECT_KEYS).contains(key)
+}
+
+fn quoted(s: str) -> str {
+    crew.record_json.encode(std.json.Value.Str { value: s.clone() }, 0)
+}
+
+/// A key as `JSON.stringify(key).slice(1, -1)` shows it.
+pub fn shown(key: str) -> str {
+    let text = quoted(key)
+    text[1..text.len() - 1].clone()
+}
+
+fn policy_of(p: std.json.Value, key: str, first: str, second: str) -> str {
+    let .Some(v) = get(p, key) else { return "" }
+    let .Some(all) = crew.record_json.fields(v) else { return "$key must be an object" }
+    let policy = text_of(get(v, "policy")) ?? ""
+    if policy != first && policy != second { return "$key.policy must be one of: $first, $second" }
+    if get(v, "note") is .Some(note) {
+        let s = crew.record_json.text(note) ?? "\n"
+        if s.contains("\n") || s.contains("\r") || s.contains("\u{2028}") || s.contains("\u{2029}") {
+            return "$key.note must be a one-line string"
+        }
+    }
+    for (name, _) in all {
+        if name != "policy" && name != "note" { return "unknown key $key.${shown(name)}" }
+    }
+    ""
+}
+
+/// What is wrong with a planning policy, or "" when nothing is.
+pub fn policy_defect(p: std.json.Value) -> str {
+    let first = policy_of(p, "verificationBoundary", "ask", "drill")
+    if first != "" { return first }
+    policy_of(p, "baseGaps", "build", "prerequisite")
+}
+
+/// Whether `p` is a project; `record` also allows the `onboarded` stamp.
+pub fn valid_project(p: std.json.Value, record: bool) -> bool {
+    let .Some(all) = crew.record_json.fields(p) else { return false }
+    for (key, value) in all {
+        if !project_key(key) && !(record && key == "onboarded") { return false }
+        if !valid_setting(key, value) { return false }
+    }
+    let suite = text_of(get(p, "suite")) ?? ""
+    if crew.readgate.trim_space(suite) == "" || suite.contains("\"") || suite.contains("'") || suite.contains("\\") || suite.contains("\u{0}") {
+        return false
+    }
+    let .Some(proof) = get(p, "proof") else { return false }
+    let .Some(entries) = crew.record_json.list(proof) else { return false }
+    for entry in entries {
+        if !valid_entry(entry) { return false }
+    }
+    true
+}
+
+fn field_of(e: std.json.Value, key: str) -> std.json.Value {
+    get(e, key) ?? std.json.Value.Null
+}
+
+fn hash_with(p: std.json.Value, legacy: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    out.push_str(crew.record_json.encode(field_of(p, "suite"), 0))
+    out.push_str(",[")
+    let entries = crew.record_json.list(field_of(p, "proof")) ?? []
+    for i in 0..entries.len() {
+        let e = entries[i].clone()
+        let keys = ["match", "setup", "run"].to_vec()
+        let newer = get(e, "newTestFile").is_some()
+        let manifest = get(e, "manifest").is_some()
+        if newer {
+            keys.push("list")
+            keys.push("manifest")
+            keys.push("newTestFile")
+        } else if manifest {
+            keys.push("list")
+            keys.push("manifest")
+        } else if legacy || get(e, "list").is_some() {
+            keys.push("list")
+        }
+        if i > 0 { out.push_str(",") }
+        out.push_str("[")
+        for k in 0..keys.len() {
+            if k > 0 { out.push_str(",") }
+            out.push_str(crew.record_json.encode(field_of(e, keys[k].clone()), 0))
+        }
+        if !legacy && get(e, "build") is .Some(build) {
+            out.push_str(",{\"build\":${crew.record_json.encode(build, 0)}}")
+        }
+        out.push_str("]")
+    }
+    out.push_str("]")
+    if !legacy && get(p, "worktreeSetup") is .Some(setup) {
+        out.push_str(",${crew.record_json.encode(setup, 0)}")
+    }
+    out.push_str("]")
+    crew.readgate.sha256_hex(out.view_of())
+}
+
+/// `projectHash` of `crew/onboard.mjs`.
+pub fn project_hash(p: std.json.Value) -> str {
+    hash_with(p, false)
+}
+
+fn validate_record(p: std.json.Value, path: str) fails { Refusal } {
+    if crew.record_json.fields(p).is_none() { fail stale() }
+    let defect = policy_defect(p)
+    if defect != "" { fail refusal("onboarding-stale", "$path: $defect") }
+    let .Some(stamp) = get(p, "onboarded") else { fail refusal("not-onboarded", HINT) }
+    if !valid_project(p, true) { fail stale() }
+    let hash = text_of(get(stamp, "hash")) ?? ""
+    if hash == project_hash(p) { return }
+    if get(p, "worktreeSetup").is_some() { fail stale() }
+    let entries = crew.record_json.list(field_of(p, "proof")) ?? []
+    for e in entries {
+        if get(e, "build").is_some() { fail stale() }
+    }
+    if hash != hash_with(p, true) { fail stale() }
+}
+
+/// Refuses a missing, unreadable or stale record.
+pub fn require_onboarded(dir: str) needs { std.sys.Fs } fails { Refusal } {
+    let path = "$dir/project.json"
+    let text = try {
+        if !regular_file(path)? {
+            fail refusal("not-onboarded", "$path: ENOENT; $HINT_SHORT")
+        }
+        std.sys.Fs.read_text(path)?
+    } catch {
+        Refusal { reason, message } => fail Refusal { reason, message },
+        std.sys.IoError { .. } => fail refusal("onboarding-stale", "$path: cannot read project record; $HINT_SHORT"),
+        std.Malformed { .. } => fail refusal("onboarding-stale", "$path: cannot read project record; $HINT_SHORT"),
+    }
+    let .Some(p) = crew.record_json.parse(text) else {
+        fail refusal("onboarding-stale", "$path: cannot read project record; $HINT_SHORT")
+    }
+    validate_record(p, path)?
+}
+
+const HINT_SHORT: str = "run crew onboard (or /onboard to calibrate)"
+
+/// Creates `path` with `bytes`, refusing one that is there.
+pub fn create_new(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+/// Best effort: false when there was nothing to remove or it could not be.
+fn remove_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// The text of `path`, or "" when it cannot be read. Every caller treats "" as proving nothing.
+fn read_or_empty(path: str) -> str needs { std.sys.Fs } {
+    let read: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    read ?? ""
+}
+
+fn digits(s: str) -> bool {
+    if s == "" { return false }
+    for i in 0..s.len() {
+        if s.byte(i) < '0' || s.byte(i) > '9' { return false }
+    }
+    true
+}
+
+fn number(s: str) -> Option<u64> {
+    if !digits(s) || s.len() > 16 { return .None }
+    try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+/// What a claim records of this process beside its pid and start: nothing off Linux.
+fn own_identity(pid: u64) -> str needs { crew.run_pid.ProbeIo } {
+    if !(crew.run_pid.ProbeIo.platform() is .Linux) { return "" }
+    match crew.run_pid.current(pid) {
+        .Known { boot, ticks } => " linux=$boot:$ticks",
+        _ => " linux=unknown",
+    }
+}
+
+/// Takes `ci-learning.claim` in `dir` without waiting, reclaiming only from a dead owner.
+/// Returns the claim's path, which the caller removes.
+pub fn claim(dir: str, started_ms: u64) -> str
+needs { std.sys.Fs, std.sys.Process, crew.run_pid.ProbeIo }
+fails { Failed, std.sys.IoError } {
+    let path = "$dir/ci-learning.claim"
+    let held = "$path is held by another writer"
+    let pid = std.sys.Process.pid().to_u64()
+    let mine = "$pid $started_ms${own_identity(pid)}\n"
+    let taken = try {
+        create_new(path, mine)?
+        true
+    } catch {
+        std.sys.IoError { kind: .Exists, .. } => false,
+        _ => ?,
+    }
+    if taken { return path }
+    let text = read_or_empty(path)
+    let .Some(owner) = crew.run_pid.parse(text) else { fail Failed { message: held.clone() } }
+    if text == mine || crew.run_pid.probe(owner) != .Some(false) { fail Failed { message: held.clone() } }
+    let lock = "$dir/ci-learning.reclaim"
+    try {
+        create_new(lock, mine)?
+    } catch {
+        std.sys.IoError { .. } => fail Failed { message: held.clone() },
+    }
+    defer { let _ = remove_quiet(lock) }
+    if read_or_empty(path) != text || crew.run_pid.probe(owner) != .Some(false) { fail Failed { message: held.clone() } }
+    try {
+        std.sys.Fs.remove(path)?
+        create_new(path, mine)?
+    } catch {
+        std.sys.IoError { .. } => fail Failed { message: held.clone() },
+    }
+    path
+}
+
+/// The entry `accept` writes for a step, or "" when `entry` is not one.
+fn accepted(entry: str) -> (str, u64) {
+    let head = "bash {projectDir}/ci-check-"
+    if !entry.starts_with(head) || !entry.ends_with(".sh") { return ("", 0) }
+    let middle = entry[head.len()..entry.len() - 3].clone()
+    let parts = middle.split("-")
+    if parts.len() != 2 || parts[0].len() != 16 { return ("", 0) }
+    let id = parts[0].clone()
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return ("", 0) }
+    }
+    let .Some(at) = number(parts[1].clone()) else { return ("", 0) }
+    (id, at)
+}
+
+/// `project` with the accepted CI checks the record holds and the draft lacks.
+fn keep_accepted(target: str, project: std.json.Value) -> std.json.Value
+needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Refusal } {
+    if !regular_file(target)? { return project.clone() }
+    let .Some(record) = crew.record_json.parse(std.sys.Fs.read_text(target)?) else { return project.clone() }
+    let .Some(recorded) = get(record, "fastChecks") else { return project.clone() }
+    let ids: Vec<str> = []
+    let entries: Vec<str> = []
+    for item in crew.record_json.list(recorded) ?? [] {
+        let (id, at) = accepted(crew.record_json.text(item) ?? "")
+        if id == "" { continue }
+        let entry = "bash {projectDir}/ci-check-$id-$at.sh"
+        let found = false
+        for i in 0..ids.len() {
+            if ids[i] == id {
+                entries[i] = entry.clone()
+                found = true
+            }
+        }
+        if !found {
+            ids.push(id.clone())
+            entries.push(entry)
+        }
+    }
+    let current: Vec<std.json.Value> = []
+    if get(project, "fastChecks") is .Some(list) { current = crew.record_json.list(list) ?? [] }
+    let have: Vec<str> = []
+    for item in current { have.push(crew.record_json.text(item) ?? "") }
+    let joined: Vec<str> = []
+    for item in have { joined.push(quoted(item)) }
+    let added = false
+    for entry in entries {
+        if !have.contains(entry) {
+            joined.push(quoted(entry))
+            added = true
+        }
+    }
+    if !added { return project.clone() }
+    let .Some(list) = crew.record_json.parse("[${std.text.join(joined, ",")}]") else { return project.clone() }
+    let all = crew.record_json.fields(project) ?? []
+    crew.record_json.put(mut all, "fastChecks", list)
+    crew.record_json.object(all)
+}
+
+/// The record bytes: `project` with its stamp, two-space JSON and a final newline.
+pub fn record_text(project: std.json.Value) -> str {
+    let all = crew.record_json.fields(project) ?? []
+    let stamp = std.json.object()
+    stamp.push("hash", std.json.Value.Str { value: project_hash(project) })
+    crew.record_json.put(mut all, "onboarded", stamp.finish())
+    "${crew.record_json.encode(crew.record_json.object(all), 2)}\n"
+}
+
+/// Writes the record under the claim, staged beside it and renamed over it.
+pub fn write(dir: str, crew_root: str, project: std.json.Value, started_ms: u64, watcher: std.sys.SignalWatcher)
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, crew.run_pid.ProbeIo }
+fails { Failed, Refusal, std.sys.IoError, std.Malformed } {
+    let target = "$dir/project.json"
+    require_project_directory(dir, crew_root)?
+    let _ = regular_file(target)?
+    std.sys.Fs.make_dir_all(dir)?
+    let held = claim(dir, started_ms)?
+    defer { let _ = remove_quiet(held) }
+    let merged = keep_accepted(target, project)?
+    let staged = "$dir/.onboard-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+    defer { let _ = remove_quiet(staged) }
+    create_new(staged, record_text(merged))?
+    // A stop that arrived while the claim's owner was probed ends the run without a new record.
+    if std.sys.Signals.wait(watcher, .Some(0))? is .Some(_) { fail Failed { message: "cancelled" } }
+    std.sys.Fs.rename(staged, target)?
+}
+
+/// Copies `source` with its mode to a file that must not exist. A copy that fails leaves none.
+fn copy_new(source: str, destination: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let _ = std.sys.Fs.copy_file_with(source, destination, std.sys.CopyOptions { overwrite: .FailIfExists, mode: .Preserve })?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            // A file that was already there is not ours to remove.
+            if !(kind is .Exists) { let _ = remove_quiet(destination) }
+            fail std.sys.IoError { path, kind }
+        },
+    }
+}
+
+/// Copies a legacy `.crew` record out of the checkout, never over a file that is there.
+/// Each line is printed as it happens, so a later refusal does not hide a copy. True when a current
+/// record is there.
+pub fn migrate(checkout: str, dir: str) -> bool
+needs { std.sys.Fs, std.sys.Stdio } fails { Failed, Refusal, std.sys.IoError } {
+    let target = "$dir/project.json"
+    if !regular_file(target)? {
+        let legacy = "$checkout/.crew"
+        require_directory(legacy, "")?
+        // The record goes last, so a failed agents copy can be retried.
+        for name in ["agents.json", "project.json"] {
+            let source = "$legacy/$name"
+            let destination = "$dir/$name"
+            if regular_file(destination)? || !regular_file(source)? { continue }
+            std.sys.Fs.make_dir_all(dir)?
+            copy_new(source, destination)?
+            let _ = crew.onboard.say("crew onboard: copied $source to $destination; the repository copy can be deleted\n")
+        }
+    }
+    if !regular_file(target)? {
+        let _ = crew.onboard.say("crew onboard: no project record; run crew onboard --check <draft.json>\n")
+        return false
+    }
+    try {
+        require_onboarded(dir)?
+    } catch {
+        Refusal { reason, .. } => {
+            let _ = crew.onboard.say("crew onboard: $reason; run crew onboard --check <draft.json>\n")
+            return false
+        },
+    }
+    let _ = crew.onboard.say("crew onboard: project record at $target\n")
+    true
+}

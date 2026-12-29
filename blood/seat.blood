@@ -394,7 +394,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { crew.claude.Refused, st
     }
 }
 
-fn accepted(frame: std.json.Value, method: str) fails { crew.claude.Refused } {
+fn accepted(frame: std.json.Value, role: str, method: str) fails { crew.claude.Refused } {
     let .Some(error) = frame.get_view("error") else { return }
     let message = if error.get_view("message") is .Some(m) { m.as_str() ?? "" } else { "" }
     let detail = ""
@@ -407,7 +407,7 @@ fn accepted(frame: std.json.Value, method: str) fails { crew.claude.Refused } {
         }
         detail = ",\"errorKind\":$kind,\"errorMessage\":${std.json.encode(said)},\"method\":\"session/new\""
     }
-    fail crew.claude.Refused { reason: "acp-protocol-mismatch", message: "seat refused $method: $message [acp-protocol-mismatch]", detail }
+    fail crew.claude.Refused { reason: "acp-protocol-mismatch", message: "acp seat $role refused $method: $message [acp-protocol-mismatch]", detail }
 }
 
 /// The turn result of a `session/prompt` response.
@@ -444,14 +444,14 @@ fn converse(ctx: Context, mut turn: Turn, mut wire: crew.seat_transport.Wire, pi
 needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { crew.claude.Refused, std.json.Bad, std.sys.IoError } {
     let setup = std.sys.Clock.now() + 180000000000
     let hello = request(ctx, mut turn, mut wire, pipe, paths.exit.clone(), "initialize", crew.acp.INITIALIZE.clone(), check, setup)?
-    accepted(hello, "initialize")?
+    accepted(hello, plan.role, "initialize")?
     let version = if hello.get_view("result") is .Some(r) && r.get_view("protocolVersion") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
     if version != 1 { fail crew.claude.refused("acp-protocol-mismatch", "acp seat ${plan.role} answered protocolVersion $version [acp-protocol-mismatch]") }
     let opened = request(ctx, mut turn, mut wire, pipe, paths.exit.clone(), "session/new", launch.session_params.clone(), check, setup)?
-    accepted(opened, "session/new")?
+    accepted(opened, plan.role, "session/new")?
     if opened.get_view("result") is .Some(r) && r.get_view("sessionId") is .Some(id) { turn.session_id = id.to_owned().encode() }
     let moded = request(ctx, mut turn, mut wire, pipe, paths.exit.clone(), "session/set_mode", "{\"sessionId\":${turn.session_id},\"modeId\":\"default\"}", check, setup)?
-    accepted(moded, "session/set_mode")?
+    accepted(moded, plan.role, "session/set_mode")?
 
     let started = std.sys.Clock.now()
     // A wait too long for the clock never ends the turn.

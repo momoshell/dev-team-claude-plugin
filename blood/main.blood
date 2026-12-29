@@ -27,7 +27,7 @@ pub fn refuse(verb: str, no_node: bool) -> Option<u8> needs { std.sys.Stdio } {
 
 /// `bin/crew.mjs` under `CREW_HOME` when it is set and not empty, else under the nearest folder
 /// above this program that holds one.
-fn node_script() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+pub fn node_script() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process }
 fails { std.sys.IoError, std.Malformed } {
     if std.sys.Env.var_bytes("CREW_HOME") is .Some(bytes) && bytes.len() > 0 {
         let home = bytes.to_str()?
@@ -88,6 +88,26 @@ fn pass_through(verb: str) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs,
 pub fn native(verb: str, args: Vec<str>) -> u8
 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, crew.run_pid.ProbeIo, crew.wait.PollSleep } {
     if verb == "lanes" { crew.lanes.run(args) } else { crew.wait.run(args) }
+}
+
+/// `onboard` runs here. `--seats` is Node's own process, exactly as an unported verb is.
+fn onboard(no_node: bool) -> u8
+needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, crew.run_pid.ProbeIo } {
+    let argv: Vec<str> = []
+    try {
+        let raw = std.os.args_bytes()
+        for i in 1..raw.len() { argv.push(raw[i].to_str()?) }
+    } catch {
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("crew onboard: an argument is not UTF-8")
+            return 1
+        },
+    }
+    if !no_node && crew.onboard.passes_through(argv) {
+        pass_through("onboard")
+    } else {
+        crew.onboard.verb(argv, no_node, crew.calibration.Budgets.new())
+    }
 }
 
 const USAGE: str = "usage: crew seat-turn REQUEST.json\n       crew pi-turn MESSAGE PROGRAM [ARG...]\n       crew hook readgate|fff"
@@ -163,7 +183,7 @@ fails { std.sys.IoError } {
 /// `crew pi-turn MESSAGE PROGRAM [ARG...]` runs one turn of a pi started in RPC mode with the
 /// forwarder loaded, and prints what the turn collected as one JSON line.
 /// `crew hook readgate` and `crew hook fff` are the claude hooks of the read gate.
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc, crew.readgate.Inspect, crew.run_pid.ProbeIo, crew.wait.PollSleep } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc, crew.readgate.Inspect, crew.run_pid.ProbeIo, crew.wait.PollSleep } {
     let raw = std.os.args_bytes()
     let verb = if raw.len() > 0 { std.sys.decode_utf8_lossy(raw[0].view_of().to_vec()) } else { "" }
     if verb == "hook" {
@@ -184,6 +204,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
     }
     if verb != "seat-turn" && verb != "pi-turn" {
         let no_node = std.sys.Env.var("CREW_NO_NODE") is .Some(value) && value == "1"
+        if verb == "onboard" {
+            return provide { std.sys.ProcSys } { onboard(no_node) }
+        }
         if refuse(verb, no_node) is .Some(code) {
             return code
         }

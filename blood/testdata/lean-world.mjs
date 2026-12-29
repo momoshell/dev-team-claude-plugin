@@ -447,7 +447,8 @@ for (const [mode, reason, turns, changes] of LANES) {
     assert.equal(rows.some((row) => row.event === 'commit'), ['late-lock-red', 'absorbed', 'taken', 'other-base'].includes(mode), mode)
     assert.equal(rows.filter((row) => row.status === 'stopped').length, 1, mode)
     // The stop names the stage that was running, not the lead's, whose rows come last.
-    if (reason === 'lead-escalated') assert.equal(rows.find((row) => row.status === 'stopped').stage, 'build', mode)
+    // Node names none for a decision over a conflict turn.
+    if (reason === 'lead-escalated') assert.equal(rows.find((row) => row.status === 'stopped').stage, mode === 'resolved-gap' ? null : 'build', mode)
     continue
   }
   assert.equal(result.pr, 'https://example.invalid/pr/1')

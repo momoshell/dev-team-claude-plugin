@@ -1,0 +1,1059 @@
+/// The cases of `crew/pi/extensions/readgate.test.mjs`, one block each.
+namespace crew.readgate
+
+fn lines(line: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(line) }
+    out
+}
+
+fn numbered(n: u64) -> str {
+    let out = "line-1"
+    for i in 2..=n { out.push("\nline-$i") }
+    out
+}
+
+fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, text)?
+}
+
+fn mkdir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(path)?
+}
+
+/// The shared files of the Node fixture, under `root`.
+fn fixture(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    mkdir("$root/task")?
+    put("$root/large.txt", lines("large\n", 351))?
+    put("$root/ranged.txt", numbered(700))?
+    put("$root/edge.txt", lines("edge\n", 350))?
+    let flat = "line-0"
+    for i in 1..350u64 { flat.push("\nline-$i") }
+    put("$root/no-newline.txt", flat)?
+    put("$root/large|name.txt", lines("quoted pipe\n", 351))?
+    put("$root/escaped|name.txt", lines("escaped pipe\n", 351))?
+    put("$root/large file.txt", lines("spaced\n", 351))?
+    put("$root/-n", lines("dash\n", 351))?
+    put("$root/+20", lines("plus\n", 351))?
+    put("$root/task/journal.jsonl", "")?
+}
+
+fn config(root: str) -> Config {
+    Config {
+        cwd: root.clone(), task_dir: "$root/task", handed: [], max_lines: .None, max_bytes: .None,
+        fff: false, stored: false, read_tool: "read", path_key: "path", hint: .None,
+    }
+}
+
+fn gate(root: str) -> Gate needs { Inspect } {
+    let g = new(config(root))
+    on_turn_start(mut g, .Some(0))
+    g
+}
+
+fn at(value: Option<u64>) -> Bound {
+    if value is .Some(n) { .At { value: n } } else { .Absent }
+}
+
+fn read_call(path: str, offset: Option<u64>, limit: Option<u64>, id: str) -> Request {
+    Request { tool: "read", call_id: id.clone(), path: .Some(path.clone()), command: .None, offset: at(offset), limit: at(limit) }
+}
+
+fn other_call(tool: str, path: str, command: str) -> Request {
+    Request { tool: tool.clone(), call_id: "c", path: .Some(path.clone()), command: .Some(command.clone()), offset: .Absent, limit: .Absent }
+}
+
+fn read(mut g: Gate, path: str, offset: u64, limit: u64, id: str) -> Option<str> needs { Inspect, std.sys.Fs } {
+    on_call(mut g, read_call(path, .Some(offset), .Some(limit), id))
+}
+
+fn whole(mut g: Gate, path: str) -> Option<str> needs { Inspect, std.sys.Fs } {
+    on_call(mut g, read_call(path, .None, .None, "whole"))
+}
+
+fn bash(mut g: Gate, command: str) -> Option<str> needs { Inspect, std.sys.Fs } {
+    on_call(mut g, other_call("bash", "", command))
+}
+
+fn outcome(call: Request, parts: Vec<str>) -> Outcome {
+    let content: Vec<Option<str>> = []
+    for p in parts { content.push(.Some(p.clone())) }
+    Outcome { call: call.clone(), is_error: false, parts: content, output_lines: .None, measured: .None }
+}
+
+fn deliver(mut g: Gate, path: str, id: str) needs { Inspect, std.sys.Fs } {
+    let _ = on_result(mut g, outcome(read_call(path, .Some(1), .None, id), []))
+}
+
+/// A ranged read that is admitted and then delivered.
+fn seen(mut g: Gate, path: str, offset: u64, limit: u64, id: str) needs { Inspect, std.sys.Fs } {
+    assert read(mut g, path, offset, limit, id) == .None
+    deliver(mut g, path, id)
+}
+
+fn refused(reason: Option<str>, path: str, count: u64) -> bool {
+    let .Some(r) = reason else { return false }
+    r.contains(path) && r.contains("$count") && r.contains("350") && r.contains("offset") && r.contains("limit")
+}
+
+fn has(reason: Option<str>, part: str) -> bool {
+    let .Some(r) = reason else { return false }
+    r.contains(part)
+}
+
+/// The journal rows under `root`, as written.
+fn rows(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<str> = []
+    for line in std.sys.Fs.read_text("$root/task/journal.jsonl")?.lines() {
+        if !line.is_empty() { out.push("$line") }
+    }
+    out
+}
+
+/// Fails the one inspection `which` names.
+layer Fault(which: str): Inspect needs { Inspect } {
+    fn count(path: str) -> Option<u64> fails { crew.readgate.Failure } {
+        if which == "count boom" || which == "denied" || which == "directory" || which == "sink count boom" { fail crew.readgate.Failure { message: which.clone() } }
+        if which == "refusal boom" { return .Some(351) }
+        Inspect.count(path)?
+    }
+    fn snapshot(path: str) -> crew.readgate.Snapshot fails { crew.readgate.Failure } {
+        if which == "call snapshot boom" || which == "unexpected snapshot" { fail crew.readgate.Failure { message: which.clone() } }
+        if which == "empty" { return crew.readgate.Snapshot { fingerprint: "empty", line_count: 0 } }
+        Inspect.snapshot(path)?
+    }
+    fn resolve(cwd: str, path: Option<str>) -> str fails { crew.readgate.Failure } {
+        if which == "resolve boom" { fail crew.readgate.Failure { message: which.clone() } }
+        Inspect.resolve(cwd, path)?
+    }
+    fn piped(command: str) -> bool fails { crew.readgate.Failure } {
+        if which == "detector boom" { fail crew.readgate.Failure { message: which.clone() } }
+        Inspect.piped(command)?
+    }
+    fn words(command: str) -> Option<Vec<str>> fails { crew.readgate.Failure } {
+        if which == "tokenizer boom" { fail crew.readgate.Failure { message: which.clone() } }
+        Inspect.words(command)?
+    }
+    fn refusal(reason: str) -> str fails { crew.readgate.Failure } {
+        if which == "classifier boom" || which == "refusal boom" { fail crew.readgate.Failure { message: which.clone() } }
+        Inspect.refusal(reason)?
+    }
+    fn record(task_dir: str, fields: std.json.Value) fails { crew.readgate.Failure } {
+        if which == "sink count boom" || which == "sink" { fail crew.readgate.Failure { message: "journal unavailable" } }
+        Inspect.record(task_dir, fields.clone())?
+    }
+}
+
+test "a codemode-shaped result and a nested read pass through the read gate as plain tool calls" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        fixture(root)?
+        let g = gate(root)
+        assert on_result(mut g, outcome(other_call("codemode", "", ""), [])) == .None
+        assert whole(mut g, "$root/large.txt").is_some()
+    }
+}
+
+test "oversized whole reads and direct commands refuse without changing inputs" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        fixture(root)?
+        let g = gate(root)
+        let large = "$root/large.txt"
+        assert refused(whole(mut g, large), large, 351)
+        for program in ["cat", "head", "tail"] {
+            assert refused(bash(mut g, "$program '$large'"), large, 351)
+        }
+    }
+}
+
+test "bounded head and tail count spellings pass byte-identically" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        fixture(root)?
+        let g = gate(root)
+        for head in [
+            "head -n 20", "tail -c 500", "head -n20", "tail -c500", "head -n=20", "tail -c=500", "head --lines 20",
+            "tail --bytes 500", "head --lines=20", "tail --bytes=500", "head -20", "tail +20", "head +20", "tail -20",
+        ] {
+            assert bash(mut g, "$head '$root/large.txt'") == .None
+        }
+        assert rows(root)?.is_empty()
+    }
+}
+
+test "ranged reads, grep, and real pipelines pass without capping inputs" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        fixture(root)?
+        let g = gate(root)
+        let large = "$root/large.txt"
+        assert read(mut g, large, 999999, 999999, "a") == .None
+        assert on_call(mut g, read_call(large, .Some(999999), .None, "b")) == .None
+        assert on_call(mut g, read_call(large, .None, .Some(999999), "c")) == .None
+        // An offset that is present but not a number is a range, and an inspection failure.
+        let call = Request { tool: "read", call_id: "d", path: .Some(large.clone()), command: .None, offset: .Invalid, limit: .Absent }
+        assert on_call(mut g, call) == .None
+        assert on_call(mut g, other_call("grep", large, "")) == .None
+        assert bash(mut g, "cat '$large' | grep large") == .None
+    }
+}
+
+test "350-line files remain allowed for read, cat, bounded head, and unbounded tail" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        fixture(root)?
+        let g = gate(root)
+        assert whole(mut g, "$root/edge.txt") == .None
+        for head in ["cat", "head -n 20", "head", "tail -c 500", "tail"] {
+            assert bash(mut g, "$head '$root/edge.txt'") == .None
+        }
+        assert whole(mut g, "$root/no-newline.txt") == .None
+        assert rows(root)?.is_empty()
+    }
+}
+
+test "quoted and escaped pipes inspect direct operands while compounds stay untouched" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        fixture(root)?
+        let g = gate(root)
+        let quoted = "$root/large|name.txt"
+        let escaped = "$root/escaped|name.txt"
+        let spaced = "$root/large file.txt"
+        assert refused(bash(mut g, "cat '$quoted'"), quoted, 351)
+        assert refused(bash(mut g, "cat ${escaped.replace("|", "\\|")}"), escaped, 351)
+        assert refused(bash(mut g, "cat '$spaced'"), spaced, 351)
+        let large = "$root/large.txt"
+        assert bash(mut g, "cat '$large' ; echo still-unknown") == .None
+        assert bash(mut g, "cat '$large' && echo still-unknown") == .None
+        assert bash(mut g, "printf '%s' '$large'") == .None
+    }
+}
+
+test "head and tail option-looking filenames after -- remain unbounded" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        fixture(root)?
+        let g = gate(root)
+        assert refused(bash(mut g, "head -- -n"), "-n", 351)
+        assert refused(bash(mut g, "tail -- +20"), "+20", 351)
+    }
+}
+
+test "relative paths use the gate's cwd" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        fixture(root)?
+        // A bridge passes the call's cwd, or its own when the call has none, as the gate's.
+        let g = gate(root)
+        assert refused(whole(mut g, "large.txt"), "large.txt", 351)
+        let elsewhere = gate("$root/task")
+        assert whole(mut elsewhere, "large.txt") == .None
+    }
+}
+
+test "threshold configuration and trailing newline counts are fail-open and observable" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        fixture(root)?
+        let raised = config(root)
+        raised.max_lines = .Some("400")
+        let admitted = new(move raised)
+        assert whole(mut admitted, "$root/large.txt") == .None
+        let broken = config(root)
+        broken.max_lines = .Some("not-an-integer")
+        let malformed = new(move broken)
+        assert whole(mut malformed, "$root/large.txt") == .None
+        assert rows(root)?.len() == 1
+        assert rows(root)?[0].contains("CREW_READGATE_MAX_LINES must be a positive integer")
+        assert Inspect.count("$root/edge.txt")? == .Some(350)
+        assert Inspect.count("$root/no-newline.txt")? == .Some(350)
+        assert DEFAULT_MAX_LINES == 350
+    }
+}
+
+test "missing files, injected failures, and throwing recorders always allow" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        fixture(root)?
+        let large = "$root/large.txt"
+        let g = gate(root)
+        for path in ["$root/missing.txt", "$large/child.txt"] {
+            assert whole(mut g, path) == .None
+            for program in ["cat", "head", "tail"] {
+                assert bash(mut g, "$program '$path'") == .None
+                assert bash(mut g, "$program '$path' '$large'").is_some()
+            }
+        }
+        assert rows(root)?.is_empty()
+        let cases = [
+            ("count boom", "read", ""), ("denied", "read", ""), ("directory", "bash", "head"), ("detector boom", "bash", "cat"),
+            ("tokenizer boom", "bash", "cat"), ("classifier boom", "bash", "head"), ("refusal boom", "read", ""), ("resolve boom", "read", ""),
+        ]
+        for entry in cases {
+            let (which, tool, program) = entry
+            put("$root/task/journal.jsonl", "")?
+            provide { Fault(which) } {
+                let faulty = gate(root)
+                let reason = if tool == "read" { whole(mut faulty, large) } else { bash(mut faulty, "$program '$large'") }
+                assert reason == .None
+            }
+            assert rows(root)?.len() == 1
+            assert rows(root)?[0].contains("\"reason\":\"$which\",\"tool\":\"$tool\"")
+        }
+        provide { Fault("sink count boom") } {
+            let throwing = gate(root)
+            assert whole(mut throwing, large) == .None
+        }
+    }
+}
+
+test "A1 blocks a sliding read with excess delivered overlap" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        fixture(root)?
+        let g = gate(root)
+        let ranged = "$root/ranged.txt"
+        seen(mut g, ranged, 180, 251, "first")
+        let reason = read(mut g, ranged, 400, 201, "sliding")
+        assert has(reason, "31/201 (15.42%)")
+        assert has(reason, "431-600")
+    }
+}
+
+test "B1 admits a mostly new range without changing its input" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        fixture(root)?
+        let g = gate(root)
+        let ranged = "$root/ranged.txt"
+        seen(mut g, ranged, 1, 10, "first")
+        assert read(mut g, ranged, 10, 91, "mostly-new") == .None
+        // The threshold is 15%: 3 of 20 lines refuses and 2 of 20 does not.
+        assert read(mut g, ranged, 9, 20, "tenth") == .None
+        assert read(mut g, ranged, 8, 20, "fifteenth").is_some()
+    }
+}
+
+test "C1 explains refusal of a fully delivered range" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        fixture(root)?
+        let ranged = "$root/ranged.txt"
+        let edge = "$root/edge.txt"
+        let expected = "Refusing repeated read of $ranged, range 15-19: unchanged content was delivered at turn 1. Use grep with a targeted pattern instead: grep {\"pattern\":\"<target>\",\"path\":\"$ranged\"}"
+        // A failed or aborted compaction reaches the policy as no event at all.
+        for event in ["compacted", "failed", "turn"] {
+            let capped = config(root)
+            capped.max_bytes = .Some("16")
+            let g = new(move capped)
+            on_turn_start(mut g, .Some(0))
+            seen(mut g, ranged, 10, 20, "first")
+            assert read(mut g, ranged, 15, 5, "contained") == .Some(expected.clone())
+            seen(mut g, edge, 10, 20, "second")
+            assert read(mut g, ranged, 40, 1, "pending") == .None
+            assert read(mut g, edge, 40, 5, "oversized") == .None
+            if event == "turn" { on_turn_start(mut g, .Some(1)) }
+            if event == "compacted" {
+                let facts = Compaction { role: .None, channel: false, agent_ended: false, will_retry: false, brief: .None, plan: .None, turn_id: .None }
+                assert on_compaction(mut g, facts) is .Quiet
+            }
+            let fresh = event == "compacted"
+            assert read(mut g, ranged, 10, 20, "fresh").is_none() == fresh
+            assert read(mut g, edge, 10, 20, "x").is_none() == fresh
+            let _ = on_result(mut g, outcome(read_call(ranged, .Some(40), .Some(1), "pending"), ["line-40"]))
+            let cut = on_result(mut g, outcome(read_call(edge, .Some(40), .Some(5), "oversized"), [lines("edge\n", 5)]))
+            let .Some(output) = cut else { assert false
+                return }
+            assert output.starts_with("edge\nedge\nedge\n\n\n[read gate: ")
+            assert output.contains("offset: 43 ")
+            assert read(mut g, ranged, 40, 1, "y").is_none() == fresh
+            assert read(mut g, edge, 40, 3, "z").is_none() == fresh
+            if fresh {
+                deliver(mut g, ranged, "fresh")
+                assert read(mut g, ranged, 15, 5, "again") == .Some(expected.clone())
+            }
+        }
+    }
+}
+
+test "C2 blocks partial overlap and reports delivered lines" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        fixture(root)?
+        let g = gate(root)
+        seen(mut g, "$root/ranged.txt", 10, 20, "first")
+        assert has(read(mut g, "$root/ranged.txt", 25, 20, "partial"), "5/20")
+    }
+}
+
+test "coverage unions deduplicate overlaps and merge adjacent deliveries" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        fixture(root)?
+        let g = gate(root)
+        let ranged = "$root/ranged.txt"
+        seen(mut g, ranged, 1, 20, "a")
+        on_turn_start(mut g, .Some(1))
+        seen(mut g, ranged, 20, 20, "b")
+        let overlap = read(mut g, ranged, 10, 30, "c")
+        assert has(overlap, "30/30")
+        assert has(overlap, "covering turns 1, 2")
+        on_turn_start(mut g, .Some(2))
+        seen(mut g, ranged, 100, 10, "d")
+        on_turn_start(mut g, .Some(3))
+        seen(mut g, ranged, 110, 10, "e")
+        let adjacent = read(mut g, ranged, 105, 15, "f")
+        assert has(adjacent, "15/15")
+        assert has(adjacent, "covering turns 3, 4")
+    }
+}
+
+test "disjoint coverage reports each uncovered remainder once" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        fixture(root)?
+        let g = gate(root)
+        let ranged = "$root/ranged.txt"
+        seen(mut g, ranged, 1, 10, "a")
+        on_turn_start(mut g, .Some(1))
+        seen(mut g, ranged, 30, 10, "b")
+        let reason = read(mut g, ranged, 1, 39, "c")
+        assert has(reason, "20/39")
+        assert has(reason, "uncovered ranges 11-29")
+    }
+}
+
+test "empty, past-EOF, and failed deliveries remain admissible" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        fixture(root)?
+        let g = gate(root)
+        let ranged = "$root/ranged.txt"
+        seen(mut g, ranged, 999, 10, "past")
+        assert read(mut g, ranged, 999, 10, "past-again") == .None
+        let two = "$root/two.txt"
+        put(two, "a\nb\n")?
+        seen(mut g, two, 1, 1, "first-line")
+        assert has(on_call(mut g, read_call(two, .Some(1), .None, "partial")), "1/2")
+        let fresh = gate(root)
+        assert on_call(mut fresh, read_call(two, .Some(1), .None, "two")) == .None
+        deliver(mut fresh, two, "two")
+        assert on_call(mut fresh, read_call(two, .Some(3), .None, "eof")) == .None
+        provide { Fault("empty") } {
+            let empty = gate(root)
+            seen(mut empty, ranged, 1, 1, "empty")
+            assert read(mut empty, ranged, 1, 1, "empty-again") == .None
+        }
+        let failing = gate(root)
+        assert read(mut failing, ranged, 1, 10, "failed") == .None
+        let result = outcome(read_call(ranged, .Some(1), .Some(10), "failed"), [])
+        result.is_error = true
+        assert on_result(mut failing, result.clone()) == .None
+        assert read(mut failing, ranged, 1, 10, "failed-again") == .None
+    }
+}
+
+test "ranged inspection and result failures fail open" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        fixture(root)?
+        let ranged = "$root/ranged.txt"
+        provide { Fault("call snapshot boom") } {
+            let g = gate(root)
+            assert read(mut g, ranged, 10, 20, "call") == .None
+        }
+        assert rows(root)?.len() == 1
+        assert rows(root)?[0].contains("call snapshot boom")
+        let g = gate(root)
+        assert read(mut g, ranged, 10, 20, "result") == .None
+        std.sys.Fs.remove(ranged)?
+        deliver(mut g, ranged, "result")
+        assert rows(root)?.len() == 2
+        assert rows(root)?[1].contains("no such file")
+    }
+}
+
+test "D1 admits a repeated range after the file changes" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        fixture(root)?
+        let g = gate(root)
+        let ranged = "$root/ranged.txt"
+        seen(mut g, ranged, 10, 20, "first")
+        put(ranged, "changed\n${numbered(699)}")?
+        assert read(mut g, ranged, 10, 20, "again") == .None
+    }
+}
+
+test "E1 records overlap and covering turns for refusals" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        fixture(root)?
+        let g = gate(root)
+        let ranged = "$root/ranged.txt"
+        seen(mut g, ranged, 10, 20, "a")
+        assert read(mut g, ranged, 15, 5, "contained").is_some()
+        on_turn_start(mut g, .Some(1))
+        seen(mut g, ranged, 180, 251, "b")
+        on_turn_start(mut g, .Some(2))
+        seen(mut g, ranged, 500, 50, "c")
+        assert read(mut g, ranged, 400, 201, "sliding").is_some()
+        let found = rows(root)?
+        assert found.len() == 2
+        assert found[0].contains("\"read_gate_refusal\":{\"path\":\"$ranged\",\"range\":\"15-19\",\"overlap_delivered\":5,\"overlap_requested\":5,\"covering_turns\":[1],\"uncovered_ranges\":[]}")
+        assert found[1].contains("\"overlap_delivered\":81,\"overlap_requested\":201,\"covering_turns\":[2,3],\"uncovered_ranges\":[\"431-499\",\"550-600\"]")
+        provide { Fault("sink") } {
+            let throwing = gate(root)
+            seen(mut throwing, ranged, 10, 20, "d")
+            assert read(mut throwing, ranged, 15, 5, "e").is_some()
+        }
+    }
+}
+
+test "F1 enforces the whole read threshold for planner and tech lead" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        fixture(root)?
+        // The policy takes no role, so one gate stands for both.
+        let g = gate(root)
+        let large = "$root/large.txt"
+        assert whole(mut g, "$root/edge.txt") == .None
+        assert whole(mut g, large) == .Some("Refusing whole-file read of $large: 351 lines exceeds threshold 350. Use a ranged read, for example: read {\"path\":\"$large\",\"offset\":1,\"limit\":350}")
+    }
+}
+
+test "F3 admits unrelated tools unchanged" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        fixture(root)?
+        let g = gate(root)
+        assert on_call(mut g, other_call("other-tool", "$root/large.txt", "")) == .None
+    }
+}
+
+test "G1 admits grep and retrieve without taking snapshots" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        fixture(root)?
+        provide { Fault("unexpected snapshot") } {
+            let g = gate(root)
+            assert on_call(mut g, other_call("grep", "$root/ranged.txt", "")) == .None
+            assert on_call(mut g, other_call("retrieve", "$root/ranged.txt", "")) == .None
+        }
+        assert rows(root)?.is_empty()
+    }
+}
+
+test "G2 leaves no readgate state file after a delivery" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        fixture(root)?
+        let before = std.sys.Fs.list(root)?.len()
+        let g = gate(root)
+        seen(mut g, "$root/edge.txt", 10, 20, "g2")
+        assert std.sys.Fs.list(root)?.len() == before
+        assert g.saved.is_none()
+    }
+}
+
+test "RV1-1 truncation metadata admits the untruncated tail" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        fixture(root)?
+        let g = gate(root)
+        let edge = "$root/edge.txt"
+        assert read(mut g, edge, 1, 100, "initial") == .None
+        let result = outcome(read_call(edge, .Some(1), .Some(100), "initial"), [])
+        result.output_lines = .Some(10)
+        assert on_result(mut g, result.clone()) == .None
+        assert read(mut g, edge, 11, 10, "tail") == .None
+    }
+}
+
+test "I1 includes the file path in repeat refusal" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        fixture(root)?
+        let g = gate(root)
+        seen(mut g, "$root/edge.txt", 1, 20, "first")
+        assert has(read(mut g, "$root/edge.txt", 5, 4, "again"), "$root/edge.txt")
+    }
+}
+
+test "I2 includes the requested range in repeat refusal" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        fixture(root)?
+        let g = gate(root)
+        seen(mut g, "$root/edge.txt", 1, 20, "first")
+        assert has(read(mut g, "$root/edge.txt", 5, 4, "again"), "range 5-8")
+    }
+}
+
+test "I3 includes the delivery turn in repeat refusal" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        fixture(root)?
+        let g = gate(root)
+        on_turn_start(mut g, .Some(4))
+        seen(mut g, "$root/edge.txt", 1, 20, "first")
+        assert has(read(mut g, "$root/edge.txt", 5, 4, "again"), "turn 5")
+    }
+}
+
+test "the search classifier keeps measured direct and wrapper forms closed" {
+    for entry in [
+        ("grep needle", "grep"), ("rg needle", "rg"), ("find .", "find"), ("fd needle", "fd"), ("git grep needle", "grep"),
+        ("xargs grep needle", "grep"), ("env rg needle", "rg"), ("command find .", "find"), ("cd src && rg needle", "rg"),
+        ("cd src && grep -rn foo .", "grep"), ("cd src && find . -name x", "find"), ("cd src && fd x", "fd"),
+    ] {
+        let (command, program) = entry
+        assert search_program(command) == .Some(program.clone())
+    }
+    for command in [
+        "echo grep needle", "git -C src grep needle", "xargs -0 grep needle", "env FOO=bar rg needle", "command -- find .",
+        "cd src; rg needle", "cd src && rg needle && echo done", "grep \"unterminated", "",
+    ] {
+        assert search_program(command) == .None
+    }
+}
+
+/// A file of `count` lines of `width` bytes each.
+fn wide(root: str, count: u64, width: u64) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$root/bytes-$count-$width.txt"
+    let text = lines("${lines("x", width - 1)}\n", count)
+    put(path, text)?
+    (path, text)
+}
+
+/// Delivers `text` for a ranged read admitted at `offset` and returns what the agent is shown.
+fn shown(mut g: Gate, path: str, text: str, offset: u64, limit: u64) -> str needs { Inspect, std.sys.Fs } {
+    assert read(mut g, path, offset, limit, "bytes") == .None
+    on_result(mut g, outcome(read_call(path, .Some(offset), .Some(limit), "bytes"), [text.clone()])) ?? text.clone()
+}
+
+/// What precedes the read gate's notice.
+fn body(output: str) -> str {
+    let parts = output.split("\n\n[read gate: ")
+    parts[0].clone()
+}
+
+test "byte cap truncates oversized whole-read result to DEFAULT_MAX_BYTES" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        fixture(root)?
+        let (path, text) = wide(root, 300, 100)?
+        let g = new(config(root))
+        assert DEFAULT_MAX_BYTES == 24576
+        assert body(shown(mut g, path, text, 1, 300)).len() <= 24576
+    }
+}
+
+test "byte cap keeps complete lines, not a raw byte prefix" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        fixture(root)?
+        let (path, text) = wide(root, 300, 100)?
+        let g = new(config(root))
+        assert body(shown(mut g, path, text, 1, 300)) == "${text[0..24500]}"
+    }
+}
+
+test "byte cap continuation hint names the offset after delivered whole lines" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        fixture(root)?
+        let (path, text) = wide(root, 300, 100)?
+        let g = new(config(root))
+        assert shown(mut g, path, text, 1, 300).contains("offset: 246 ")
+    }
+}
+
+test "byte cap records only delivered lines as read, allowing the next range" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        fixture(root)?
+        let (path, text) = wide(root, 300, 100)?
+        let g = new(config(root))
+        let _ = shown(mut g, path, text, 1, 300)
+        assert read(mut g, path, 246, 55, "next") == .None
+    }
+}
+
+test "byte cap honours CREW_READGATE_MAX_BYTES override" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        fixture(root)?
+        let (path, text) = wide(root, 20, 100)?
+        let small = config(root)
+        small.max_bytes = .Some("1000")
+        let g = new(move small)
+        assert body(shown(mut g, path, text, 1, 20)) == "${text[0..1000]}"
+    }
+}
+
+/// A brief outside the task folder, named by a planner assignment inside it.
+fn handed(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    mkdir("$root/out")?
+    let brief = "$root/out/brief.md"
+    put(brief, lines("${lines("x", 79)}\n", 400))?
+    put("$root/task/planner-assignment-r1.md", "Planner source brief: $brief.\n")?
+    brief
+}
+
+test "RB1 exempts handed briefs and aliases from whole read caps" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        fixture(root)?
+        let brief = handed(root)?
+        let long = std.sys.Fs.read_text(brief)?
+        let g = gate(root)
+        assert whole(mut g, brief) == .None
+        assert on_result(mut g, outcome(read_call(brief, .None, .None, "w"), [long.clone()])) == .None
+        for entry in [("Read the current planner brief at ", "current.md"), ("Original task brief: ", "original.md")] {
+            let (prefix, name) = entry
+            let path = "$root/$name"
+            put(path, long)?
+            put("$root/task/planner-assignment-r3.md", "$prefix$path.\r\n")?
+            assert whole(mut g, path) == .None
+        }
+        std.sys.Fs.symlink(brief, "$root/alias.md")?
+        assert whole(mut g, "$root/alias.md") == .None
+    }
+}
+
+test "RB2 exempts handed briefs from cat head and tail limits" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        fixture(root)?
+        let brief = handed(root)?
+        let g = gate(root)
+        for program in ["cat", "head", "tail"] {
+            assert bash(mut g, "$program '$brief'") == .None
+        }
+    }
+}
+
+test "RB3 exempts task files and briefs but refuses other large files" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        fixture(root)?
+        let brief = handed(root)?
+        let short = lines("x\n", 400)
+        let decision = "$root/task/decision-1.md"
+        let other = "$root/other.md"
+        put(decision, short)?
+        put(other, short)?
+        let g = gate(root)
+        assert whole(mut g, decision) == .None
+        assert whole(mut g, brief) == .None
+        assert refused(whole(mut g, other), other, 400)
+        assert refused(bash(mut g, "cat '$other'"), other, 400)
+        assert bash(mut g, "cat '$brief' '$other'").is_some()
+        for task in ["", "$root/missing"] {
+            let changed = config(root)
+            changed.task_dir = task.clone()
+            let bare = new(move changed)
+            assert refused(whole(mut bare, other), other, 400)
+        }
+    }
+}
+
+test "RB4 refuses large files outside direct task and handed brief exemptions" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        fixture(root)?
+        let brief = handed(root)?
+        let short = lines("x\n", 400)
+        mkdir("$root/elsewhere/task")?
+        mkdir("$root/task-x")?
+        mkdir("$root/task/nested")?
+        let paths = ["$root/elsewhere/task/big.md", "$root/task-x/big.md", "$root/task/nested/big.md", "$root/other.md", "$root/ignored.md"].to_vec()
+        for path in paths { put(path, short)? }
+        std.sys.Fs.symlink("$root/other.md", "$root/task/link.md")?
+        paths.push("$root/task/link.md")
+        put("$root/task/planner-assignment-r9.md", "Not a source brief: $root/ignored.md.\n")?
+        let g = gate(root)
+        for path in paths { assert refused(whole(mut g, path), path, 400) }
+        assert whole(mut g, brief) == .None
+        put("$root/task/nested/planner-assignment-r4.md", "Planner source brief: $root/ignored.md.\n")?
+        assert refused(whole(mut g, "$root/ignored.md"), "$root/ignored.md", 400)
+    }
+}
+
+test "RB5 refreshes handed brief exemptions when wrappers change" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        fixture(root)?
+        let brief = handed(root)?
+        let g = gate(root)
+        let second = "$root/second.md"
+        put(second, std.sys.Fs.read_text(brief)?)?
+        let wrapper = "$root/task/planner-assignment-r2.md"
+        put(wrapper, "Read the current planner brief at $second.\n")?
+        assert whole(mut g, second) == .None
+        std.sys.Fs.remove(wrapper)?
+        assert refused(whole(mut g, second), second, 400)
+        assert whole(mut g, brief) == .None
+    }
+}
+
+test "RB6 refuses oversized direct cat output" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        fixture(root)?
+        let (path, _) = wide(root, 100, 300)?
+        let g = new(config(root))
+        assert bash(mut g, "cat '$path'") == .Some("Refusing cat of $path: 30000 bytes exceeds 24576. Use a ranged read or grep -n.")
+    }
+}
+
+test "RB7 caps an oversized first line at a valid utf8 prefix" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        fixture(root)?
+        let (path, text) = wide(root, 1, 30000)?
+        let g = new(config(root))
+        let kept = body(shown(mut g, path, text, 1, 1))
+        assert kept.len() > 0 && kept.len() <= 24576
+    }
+}
+
+test "RB8 caps oversized read results without a pending range" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        fixture(root)?
+        let (path, text) = wide(root, 100, 300)?
+        let g = new(config(root))
+        assert has(on_result(mut g, outcome(read_call(path, .None, .None, "rb8"), [text.clone()])), "[read gate: ")
+    }
+}
+
+test "read result exactly at byte cap is unchanged" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        let path = "$root/exact.txt"
+        let text = lines("z", 24576)
+        put(path, text)?
+        let g = new(config(root))
+        assert read(mut g, path, 1, 1, "exact") == .None
+        assert on_result(mut g, outcome(read_call(path, .Some(1), .Some(1), "exact"), [text.clone()])) == .None
+    }
+}
+
+test "invalid byte config logs and leaves result untouched" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        fixture(root)?
+        let (path, text) = wide(root, 300, 100)?
+        let bad = config(root)
+        bad.max_bytes = .Some("01")
+        let g = new(move bad)
+        assert read(mut g, path, 1, 300, "bad") == .None
+        assert on_result(mut g, outcome(read_call(path, .Some(1), .Some(300), "bad"), [text.clone()])) == .None
+        assert rows(root)?.len() == 1
+        assert rows(root)?[0].contains("CREW_READGATE_MAX_BYTES")
+    }
+}
+
+test "multibyte oversized first line ends at a valid UTF-8 boundary" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        let g = new(config(root))
+        let text = "a${lines("😀", 7000)}"
+        let result = on_result(mut g, outcome(read_call("$root/x", .Some(1), .Some(1), "u"), [text.clone()]))
+        assert body(result ?? "") == "a${lines("😀", 6143)}"
+    }
+}
+
+test "multiple text parts are joined before byte capping" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        let g = new(config(root))
+        let first = lines("a", 15000)
+        let result = on_result(mut g, outcome(read_call("$root/x", .Some(1), .Some(300), "p"), [first.clone(), lines("b", 15000)]))
+        assert has(result.clone(), "[read gate: ")
+        assert (result ?? "").starts_with("$first\n")
+    }
+}
+
+test "errors and mixed content are not byte-capped" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        fixture(root)?
+        let (path, text) = wide(root, 300, 100)?
+        let g = new(config(root))
+        assert read(mut g, path, 1, 300, "error") == .None
+        let failed = outcome(read_call(path, .Some(1), .Some(300), "error"), [text.clone()])
+        failed.is_error = true
+        assert on_result(mut g, failed.clone()) == .None
+        assert read(mut g, path, 1, 300, "mixed") == .None
+        let mixed = outcome(read_call(path, .Some(1), .Some(300), "mixed"), [text.clone()])
+        mixed.parts.push(.None)
+        assert on_result(mut g, mixed.clone()) == .None
+    }
+}
+
+test "the default read-gate recorder journals a numeric at" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        fixture(root)?
+        let g = gate(root)
+        assert bash(mut g, "cat .") == .None
+        let found = rows(root)?
+        assert found.len() == 1
+        let row = std.json.Value.parse(found[0])?
+        let .Some(stamp) = row.get_view("at") else { assert false
+            return }
+        assert (stamp.as_i64() ?? 0) > 0
+    }
+}
+
+test "missing cat operand leaves no inspection failure" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        fixture(root)?
+        let g = gate(root)
+        assert bash(mut g, "cat 'missing.txt'") == .None
+        assert rows(root)?.is_empty()
+    }
+}
+
+test "offset greater than one advances by delivered lines and head or tail remain unchanged" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        fixture(root)?
+        let (path, text) = wide(root, 300, 100)?
+        let g = new(config(root))
+        assert shown(mut g, path, text, 20, 300).contains("offset: 265 ")
+        assert read(mut g, path, 265, 300, "next") == .None
+        // Three hundred lines are within the line limit, so only `cat` sees the bytes.
+        assert bash(mut g, "head '$path'") == .None
+        assert bash(mut g, "tail '$path'") == .None
+    }
+}
+
+/// The reminder half of the extension's `session_compact` handler, which the Node file covers only
+/// through registration.
+test "a builder seat is owed a compaction reminder that names its handed files" {
+    provide { std.sys.Host, Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        fixture(root)?
+        let g = gate(root)
+        let brief = "$root/edge.txt"
+        let facts = Compaction { role: .Some("builder"), channel: true, agent_ended: false, will_retry: false, brief: .Some(brief.clone()), plan: .Some("relative"), turn_id: .Some("t1") }
+        let owed = on_compaction(mut g, facts.clone())
+        let .Send { text, plan, .. } = owed else { assert false
+            return }
+        assert !plan
+        assert text == "Pi compacted the session. Re-read the brief if needed.\nBrief: ${std.json.encode(brief)}\nIn the brief, ## Referenced issues is context, not part of the ask."
+        record_reminder(g, "failed", .Some("t1"), true, false)
+        facts.agent_ended = true
+        assert on_compaction(mut g, facts.clone()) is .Quiet
+        let found = rows(root)?
+        assert found[0].contains("\"compaction_reminder\":\"failed\",\"turn_id\":\"t1\",\"brief\":true,\"plan\":false")
+        assert found[1].contains("\"compaction_reminder\":\"skipped-final\"")
+    }
+}

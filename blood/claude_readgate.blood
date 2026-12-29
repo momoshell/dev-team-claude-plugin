@@ -1,0 +1,402 @@
+/// The claude bridge of the read gate: `crew hook readgate` and `crew hook fff`, the counterparts of
+/// `crew/adapters/claude-readgate.mjs` and the fff search check in `crew/adapters/adapter-claude.mjs`.
+/// The state file is shared with the Node hook, so its rows keep that shape.
+namespace crew.claude_readgate
+
+pub enum Hook { Readgate, Fff }
+
+/// The environment both hooks read.
+pub struct Env {
+    pub state: Option<str>
+    pub task_dir: Option<str>
+    pub brief: Option<str>
+    pub plan: Option<str>
+    pub max_lines: Option<str>
+    pub max_bytes: Option<str>
+    pub fff: Option<str>
+    pub role: Option<str>
+    pub turn_id: Option<str>
+    pub recording: Option<str>
+}
+
+pub fn environment() -> Env needs { std.sys.Env } {
+    Env {
+        state: std.sys.Env.var("CREW_READGATE_STATE"),
+        task_dir: std.sys.Env.var("CREW_TASK_DIR"),
+        brief: std.sys.Env.var("CREW_READGATE_BRIEF"),
+        plan: std.sys.Env.var("CREW_READGATE_PLAN"),
+        max_lines: std.sys.Env.var("CREW_READGATE_MAX_LINES"),
+        max_bytes: std.sys.Env.var("CREW_READGATE_MAX_BYTES"),
+        fff: std.sys.Env.var("CREW_FFF"),
+        role: std.sys.Env.var("CREW_ROLE"),
+        turn_id: std.sys.Env.var("CREW_SCOUT_TURN_ID"),
+        recording: std.sys.Env.var("CREW_PARENT_RECORDING"),
+    }
+}
+
+/// Runs one hook over standard input. It prints one JSON line or nothing, and always exits 0.
+pub fn run(hook: Hook, env: Env) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, crew.readgate.Inspect } {
+    let wanted = if hook is .Readgate { (env.state.clone() ?? "") != "" } else { (env.fff.clone() ?? "") == "1" }
+    if !wanted { return 0 }
+    let input = read_input()
+    if decide(hook, env, input.clone()) is .Some(line) {
+        try { std.sys.Stdio.write_out("$line\n")? } catch {
+            std.sys.IoError { .. } => {
+                // A lost refusal lets the call through, so the read gate records it.
+                if hook is .Readgate {
+                    let value = try { std.json.Value.parse(input ?? "")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+                    call_failure(env, "cannot write the readgate decision", value)
+                }
+            },
+        }
+    }
+    0
+}
+
+/// Standard input to its end, `.None` when it cannot be read.
+fn read_input() -> Option<str> needs { std.sys.Stdio } {
+    let bytes = std.bytes.Bytes.new()
+    try {
+        while std.sys.Stdio.read_in(mut bytes)? > 0 {}
+        .Some(std.text.from_utf8_lossy(bytes.view_of()))
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+/// The line a wanted hook prints for `input`.
+pub fn decide(hook: Hook, env: Env, input: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, crew.readgate.Inspect } {
+    match hook {
+        .Fff => fff(input),
+        .Readgate => readgate(env, input),
+    }
+}
+
+fn text(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+fn field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let .Some(found) = v.get_view(key) else { return .None }
+    .Some(found.to_owned())
+}
+
+/// The first of `keys` that is present and not null.
+fn first(v: std.json.Value, keys: [str]) -> Option<std.json.Value> {
+    for key in keys {
+        if field(v, key) is .Some(found) && !found.is_null() { return .Some(found.clone()) }
+    }
+    .None
+}
+
+fn string(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(found) = field(v, key) else { return .None }
+    found.as_str()
+}
+
+fn output(move body: std.json.ObjectBuilder) -> str {
+    let out = std.json.object()
+    out.push("hookSpecificOutput", body.finish())
+    out.finish().encode()
+}
+
+fn deny(reason: str) -> str {
+    let body = std.json.object()
+    body.push("hookEventName", text("PreToolUse"))
+    body.push("permissionDecision", text("deny"))
+    body.push("permissionDecisionReason", text(reason))
+    output(move body)
+}
+
+const UNVERIFIABLE: str = "Refusing Bash: unable to verify the command for fff search enforcement."
+
+/// Refuses a direct search, and whatever it cannot read.
+fn fff(input: Option<str>) -> Option<str> {
+    let .Some(raw) = input else { return .Some(deny(UNVERIFIABLE)) }
+    let value = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    // A payload encoded twice is decoded once more.
+    if value.as_str() is .Some(inner) {
+        value = try { std.json.Value.parse(inner)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    }
+    if !value.is_object() || (value.get_view("tool_name") is .None && value.get_view("toolName") is .None) {
+        return .Some(deny(UNVERIFIABLE))
+    }
+    let tool = first(value, ["tool_name", "toolName"]) ?? std.json.Value.Null
+    if (tool.as_str() ?? "") != "Bash" { return .None }
+    let tool_input = first(value, ["tool_input", "toolInput", "input"]) ?? std.json.Value.Null
+    let command = string(tool_input, "command") ?? ""
+    if command.trim() == "" { return .Some(deny(UNVERIFIABLE)) }
+    let .Some(program) = crew.readgate.search_program(command) else { return .None }
+    .Some(deny("Refusing $program: use ${crew.readgate.replacement(program)} instead."))
+}
+
+fn journal(env: Env, key: str, move body: std.json.ObjectBuilder) needs { crew.readgate.Inspect } {
+    let row = std.json.object()
+    row.push(key, body.finish())
+    let _journaled = try { crew.readgate.Inspect.record(env.task_dir.clone() ?? "", row.finish())?; true } catch { crew.readgate.Failure { .. } => false }
+}
+
+fn journal_failure(env: Env, reason: str, tool: std.json.Value, target: std.json.Value) needs { crew.readgate.Inspect } {
+    let body = std.json.object()
+    body.push("reason", text(reason))
+    body.push("tool", tool.clone())
+    body.push("target", target.clone())
+    journal(env, "read_gate_failure", move body)
+}
+
+/// A failure row that names the call in `payload`.
+fn call_failure(env: Env, reason: str, payload: std.json.Value) needs { crew.readgate.Inspect } {
+    let tool_input = field(payload, "tool_input") ?? std.json.Value.Null
+    journal_failure(env, reason, first(payload, ["tool_name"]) ?? text(""), first(tool_input, ["file_path", "command"]) ?? text(""))
+}
+
+fn readgate(env: Env, input: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Random, std.os.Libc, crew.readgate.Inspect } {
+    let payload: Option<std.json.Value> = .None
+    if input is .Some(raw) {
+        payload = try { .Some(std.json.Value.parse(raw)?) } catch { std.json.Bad { .. } => .None }
+    }
+    let .Some(value) = payload else {
+        journal_failure(env, "the hook payload cannot be read", text(""), text(""))
+        return .None
+    }
+    try { handle(env, value)? } catch {
+        crew.readgate.Failure { message } => {
+            call_failure(env, message, value)
+            .None
+        },
+    }
+}
+
+fn not_reported(mut body: std.json.ObjectBuilder, key: str) {
+    body.push(key, std.json.Value.Null)
+    body.push("${key}_reason", text("not-reported"))
+}
+
+fn or_null(value: Option<str>) -> std.json.Value {
+    let s = value ?? ""
+    if s == "" { std.json.Value.Null } else { text(s) }
+}
+
+/// Appends one record with a single write and never creates the file. A leading newline and an end
+/// marker isolate a torn write.
+fn append_state(path: str, row: std.json.Value) needs { std.os.Libc } fails { crew.readgate.Failure } {
+    let record = "\n${row.encode()}\t\n"
+    let written = try {
+        let fd = std.os.open(path, std.os.O_WRONLY | std.os.O_APPEND, 0u32)?
+        defer std.os.close_quiet(move fd)
+        let borrowed = std.os.Fd.borrow(fd)
+        std.os.Libc.write(std.os.BorrowedFd.raw_fd(borrowed), std.bytes.of_str(record).view_of())?
+    } catch {
+        std.os.Errno { code } => { fail crew.readgate.Failure { message: "cannot write the readgate state (errno $code)" } },
+    }
+    if written != record.len().to_i64() { fail crew.readgate.Failure { message: "incomplete readgate state write" } }
+}
+
+struct State {
+    /// The last reset's ID as JSON text, `null` before the first.
+    generation: str
+    pending: Map<str, std.json.Value>
+    deliveries: Vec<std.json.Value>
+}
+
+fn open_state(path: str) -> State needs { std.sys.Fs } fails { crew.readgate.Failure } {
+    let state = State { generation: "null", pending: Map.new(), deliveries: [] }
+    let .Some(raw) = crew.readgate.read_present(path)? else { fail crew.readgate.Failure { message: "no readgate state at $path" } }
+    let lines = std.text.from_utf8_lossy(raw.view_of()).split("\n")
+    for i in 0..lines.len() - 1 {
+        if !lines[i].ends_with("\t") { continue }
+        let row = try { std.json.Value.parse(lines[i])? } catch {
+            std.json.Bad { at, .. } => { fail crew.readgate.Failure { message: "the readgate state is not JSON (byte $at)" } },
+        }
+        let id = string(row, "id") ?? ""
+        if string(row, "reset") is .Some(reset) && reset != "" {
+            state.generation = text(reset).encode()
+            state.pending = Map.new()
+            state.deliveries = []
+        } else if field(row, "generation") is .Some(generation) && generation.encode() == state.generation {
+            if field(row, "pending") is .Some(pending) {
+                state.pending.insert(id.clone(), pending.clone())
+            } else if state.pending.remove(id.clone()) is .Some(_) && field(row, "delivery") is .Some(delivery) {
+                state.deliveries.push(delivery.clone())
+            }
+        }
+    }
+    state
+}
+
+fn number(v: std.json.Value, key: str) -> Option<u64> {
+    let .Some(found) = field(v, key) else { return .None }
+    found.as_u64()
+}
+
+fn span(v: std.json.Value) -> Option<crew.readgate.Span> {
+    let .Some(start) = number(v, "start") else { return .None }
+    let .Some(end) = number(v, "end") else { return .None }
+    .Some(crew.readgate.Span { start, end })
+}
+
+fn settled(v: std.json.Value) -> Option<crew.readgate.Settled> {
+    let .Some(resolved) = string(v, "resolved") else { return .None }
+    let .Some(fingerprint) = string(v, "fingerprint") else { return .None }
+    let .Some(d) = field(v, "delivery") else { return .None }
+    let .Some(range) = span(d) else { return .None }
+    let delivery = crew.readgate.Delivery { start: range.start, end: range.end, turn: number(d, "turn") }
+    .Some(crew.readgate.Settled { resolved, fingerprint, delivery })
+}
+
+fn held(v: std.json.Value) -> Option<crew.readgate.Pending> {
+    let .Some(resolved) = string(v, "resolved") else { return .None }
+    let .Some(fingerprint) = string(v, "fingerprint") else { return .None }
+    let .Some(requested) = field(v, "requested") else { return .None }
+    let .Some(range) = span(requested) else { return .None }
+    .Some(crew.readgate.Pending { path: string(v, "path") ?? "", requested: range, resolved, fingerprint, turn: number(v, "turn") })
+}
+
+fn turn_value(turn: Option<u64>) -> std.json.Value {
+    if turn is .Some(t) { std.json.Value.from_u64(t) } else { std.json.Value.Null }
+}
+
+fn state_row(generation: str, saved: crew.readgate.Saved) -> std.json.Value fails { crew.readgate.Failure } {
+    let row = std.json.object()
+    row.push("generation", try { std.json.Value.parse(generation)? } catch { std.json.Bad { .. } => { fail crew.readgate.Failure { message: "bad generation" } } })
+    match saved {
+        .Held { id, pending } => {
+            let range = std.json.object()
+            range.push("start", std.json.Value.from_u64(pending.requested.start))
+            range.push("end", std.json.Value.from_u64(pending.requested.end))
+            let body = std.json.object()
+            body.push("path", text(pending.path))
+            body.push("requested", range.finish())
+            body.push("resolved", text(pending.resolved))
+            body.push("fingerprint", text(pending.fingerprint))
+            body.push("turn", turn_value(pending.turn))
+            row.push("id", text(id))
+            row.push("pending", body.finish())
+        },
+        .Done { id, delivery } => {
+            row.push("id", text(id))
+            if delivery is .Some(done) {
+                let range = std.json.object()
+                range.push("start", std.json.Value.from_u64(done.delivery.start))
+                range.push("end", std.json.Value.from_u64(done.delivery.end))
+                range.push("turn", turn_value(done.delivery.turn))
+                let body = std.json.object()
+                body.push("resolved", text(done.resolved))
+                body.push("fingerprint", text(done.fingerprint))
+                body.push("delivery", range.finish())
+                row.push("delivery", body.finish())
+            }
+        },
+    }
+    row.finish()
+}
+
+fn bound(input: std.json.Value, key: str) -> crew.readgate.Bound {
+    let .Some(found) = field(input, key) else { return .Absent }
+    let .Some(n) = found.as_f64() else { return .Invalid }
+    if n < 1.0 || std.f64.floor(n) != n { return .Invalid }
+    .At { value: std.f64.floor(std.num.min(n, 9007199254740991.0)).to_u64() }
+}
+
+/// The range a text result shows was delivered.
+fn measured(payload: std.json.Value) -> Option<crew.readgate.Measured> {
+    let .Some(response) = field(payload, "tool_response") else { return .None }
+    if (string(response, "type") ?? "") != "text" { return .None }
+    let .Some(file) = field(response, "file") else { return .None }
+    let content = string(file, "content") ?? ""
+    let .Some(lines) = number(file, "numLines") else { return .None }
+    // Claude counts the trailing empty segment. The pending range ends at the last real file line.
+    if content == "" || lines != content.split("\n").len() { return .None }
+    let .Some(start) = number(file, "startLine") else { return .None }
+    .Some(crew.readgate.Measured { start, lines })
+}
+
+fn handle(env: Env, payload: std.json.Value) -> Option<str> needs { std.sys.Fs, std.sys.Random, std.os.Libc, crew.readgate.Inspect } fails { crew.readgate.Failure } {
+    if payload.is_null() { fail crew.readgate.Failure { message: "the hook payload is null" } }
+    if (string(payload, "agent_id") ?? "") != "" { return .None }
+    let name = string(payload, "hook_event_name") ?? ""
+    let state_path = env.state.clone() ?? ""
+    if name == "PostCompact" {
+        defer compacted(env)
+        let id = try { std.Uuid.text(std.Uuid.v4()?) } catch {
+            std.os.Errno { code } => { fail crew.readgate.Failure { message: "no random ID (errno $code)" } },
+        }
+        let row = std.json.object()
+        row.push("reset", text(id))
+        append_state(state_path, row.finish())?
+        return .None
+    }
+    if name == "SessionStart" {
+        let brief = env.brief.clone() ?? ""
+        if (string(payload, "source") ?? "") != "compact" || (env.role.clone() ?? "") != "builder" || brief == "" { return .None }
+        let plan = env.plan.clone() ?? ""
+        let context = "After compaction, use the lane's handed files:\nBrief: $brief"
+        if plan != "" { context.push("\nPlan: $plan") }
+        let body = std.json.object()
+        body.push("hookEventName", text(name))
+        body.push("additionalContext", text(context))
+        return .Some(output(move body))
+    }
+    let tool = string(payload, "tool_name") ?? ""
+    if tool != "Read" && tool != "Bash" { return .None }
+    let pre = name == "PreToolUse"
+    if !pre && name != "PostToolUse" && name != "PostToolUseFailure" { return .None }
+    let cwd = string(payload, "cwd") ?? ""
+    if !std.path.is_abs(cwd) { fail crew.readgate.Failure { message: "hook cwd is not absolute" } }
+    let read = tool == "Read"
+    let tool_input = field(payload, "tool_input") ?? std.json.Value.Null
+    let persisted = read && (!pre || tool_input.get_view("offset") is .Some(_) || tool_input.get_view("limit") is .Some(_))
+    let id = string(payload, "tool_use_id") ?? ""
+    if persisted && id == "" { fail crew.readgate.Failure { message: "Read hook has no tool_use_id" } }
+    let handed: Vec<str> = []
+    for file in [env.brief.clone() ?? "", env.plan.clone() ?? ""] {
+        if file != "" { handed.push(file.clone()) }
+    }
+    let hint = "Use ${if (env.fff.clone() ?? "") == "1" { "mcp__fff__grep" } else { "Grep" }} with a targeted pattern instead."
+    // fff has its own hook, so this gate never decides on a search.
+    let config = crew.readgate.Config {
+        cwd: cwd.clone(), task_dir: env.task_dir.clone() ?? "", handed, max_lines: env.max_lines.clone(), max_bytes: env.max_bytes.clone(),
+        fff: false, stored: persisted, read_tool: "Read", path_key: "file_path", hint: .Some(hint),
+    }
+    let gate = crew.readgate.new(move config)
+    let generation = "null"
+    if persisted {
+        let state = open_state(state_path)?
+        generation = state.generation.clone()
+        for row in state.deliveries {
+            if settled(row) is .Some(done) { crew.readgate.seed(mut gate, done.clone()) }
+        }
+        if state.pending.get_view(id) is .Some(row) && held(row.to_owned()) is .Some(pending) {
+            gate.pending.insert(id.clone(), pending.clone())
+        }
+    }
+    let call = crew.readgate.Request {
+        tool: if read { "read" } else { "bash" }, call_id: id, path: string(tool_input, "file_path"), command: string(tool_input, "command"),
+        offset: bound(tool_input, "offset"), limit: bound(tool_input, "limit"),
+    }
+    let reason: Option<str> = .None
+    if pre {
+        reason = crew.readgate.on_call(mut gate, call.clone())
+    } else if read {
+        let outcome = crew.readgate.Outcome {
+            call: call.clone(), is_error: name == "PostToolUseFailure", parts: [], output_lines: .None, measured: measured(payload),
+        }
+        let _ = crew.readgate.on_result(mut gate, outcome)
+    }
+    if gate.saved is .Some(saved) {
+        try { append_state(state_path, state_row(generation, saved.clone())?)? } catch {
+            crew.readgate.Failure { message } => { journal_failure(env, message, text(call.tool), text(call.path.clone() ?? "")) },
+        }
+    }
+    let .Some(why) = reason else { return .None }
+    .Some(deny(why))
+}
+
+/// Journals a compaction, whether or not the reset could be written.
+fn compacted(env: Env) needs { crew.readgate.Inspect } {
+    let body = std.json.object()
+    body.push("turn_id", or_null(env.turn_id.clone()))
+    body.push("role", or_null(env.role.clone()))
+    body.push("recording", or_null(env.recording.clone()))
+    not_reported(mut body, "tokens_before")
+    not_reported(mut body, "summary_usage")
+    journal(env, "claude_compaction", move body)
+}

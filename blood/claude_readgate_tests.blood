@@ -1,0 +1,307 @@
+/// The claude hooks against the Node hooks on the same payloads and environment, and the hook cases
+/// of `crew/pi/extensions/fff.test.mjs`.
+namespace crew.claude_readgate
+
+fn env_at(state: str, task: str) -> Env {
+    Env {
+        state: .Some(state.clone()), task_dir: .Some(task.clone()), brief: .None, plan: .None, max_lines: .None, max_bytes: .None,
+        fff: .None, role: .Some("builder"), turn_id: .Some("turn-1"), recording: .None,
+    }
+}
+
+/// The `NAME=value` words of the variables `env` sets.
+fn words(env: Env) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in [
+        ("CREW_READGATE_STATE", env.state.clone()), ("CREW_TASK_DIR", env.task_dir.clone()), ("CREW_READGATE_BRIEF", env.brief.clone()),
+        ("CREW_READGATE_PLAN", env.plan.clone()), ("CREW_READGATE_MAX_LINES", env.max_lines.clone()),
+        ("CREW_READGATE_MAX_BYTES", env.max_bytes.clone()), ("CREW_FFF", env.fff.clone()), ("CREW_ROLE", env.role.clone()),
+        ("CREW_SCOUT_TURN_ID", env.turn_id.clone()), ("CREW_PARENT_RECORDING", env.recording.clone()),
+    ] {
+        let (name, value) = entry
+        if value is .Some(v) { out.push("$name=$v") }
+    }
+    out
+}
+
+/// What the Node hook `script` prints for `input`, after checking it exits 0 and says nothing on
+/// standard error.
+fn node(script: str, env: Env, input: str) -> str needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let cmd = std.sys.command("/usr/bin/env")
+    std.sys.arg(mut cmd, "-i")
+    std.sys.arg(mut cmd, "PATH=${std.sys.Env.var("PATH") ?? ""}")
+    for word in words(env) { std.sys.arg(mut cmd, word) }
+    std.sys.arg(mut cmd, "node")
+    std.sys.arg(mut cmd, "../crew/adapters/$script")
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    defer std.sys.IoChild.abort(move child)
+    std.sys.IoChild.write_all(mut child, std.bytes.of_str(input).view_of())?
+    std.sys.IoChild.close_stdin(mut child)
+    // The deadlines only keep a hung hook from hanging the test.
+    let out = std.bytes.Bytes.new()
+    while std.sys.IoChild.read_stdout_within(mut child, mut out, 30000000000)? > 0 {}
+    let said = std.bytes.Bytes.new()
+    while std.sys.IoChild.read_stderr_within(mut child, mut said, 30000000000)? > 0 {}
+    assert std.sys.IoChild.wait_within(mut child, 30000000000)? == .Some(.Code { code: 0 })
+    assert said.len() == 0
+    out.to_str()?.clone()
+}
+
+/// What `run` prints for `input`.
+fn blood(hook: Hook, env: Env, input: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, crew.readgate.Inspect } fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(input)
+        assert run(hook, env) == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        std.sys.Stdio.Capture.stdout_text()?
+    }
+}
+
+fn pre(root: str, tool: str, input: str, id: str) -> str {
+    "{\"hook_event_name\":\"PreToolUse\",\"cwd\":${std.json.encode(root)},\"tool_name\":\"$tool\",\"tool_input\":$input,\"tool_use_id\":\"$id\"}"
+}
+
+fn range_of(path: str, offset: u64, limit: u64) -> str {
+    "{\"file_path\":${std.json.encode(path)},\"offset\":$offset,\"limit\":$limit}"
+}
+
+/// A completed ranged read of `count` lines from `start`.
+fn post(root: str, path: str, id: str, start: u64, count: u64) -> str {
+    let content = ""
+    for _ in 1..count { content.push("line\n") }
+    "{\"hook_event_name\":\"PostToolUse\",\"cwd\":${std.json.encode(root)},\"tool_name\":\"Read\",\"tool_input\":${range_of(path, start, count)},\"tool_use_id\":\"$id\",\"tool_response\":{\"type\":\"text\",\"file\":{\"content\":${std.json.encode(content)},\"startLine\":$start,\"numLines\":$count}}}"
+}
+
+const POST_COMPACT: str = "{\"hook_event_name\":\"PostCompact\",\"trigger\":\"auto\"}"
+
+fn prepare(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for name in ["node", "blood"] {
+        std.sys.Fs.make_dir_all("$root/$name")?
+        std.sys.write_text("$root/$name/state", "")?
+    }
+    let large = ""
+    for _ in 0..400u64 { large.push("line\n") }
+    std.sys.write_text("$root/large é.txt", large)?
+    std.sys.write_text("$root/brief.md", large)?
+}
+
+/// The journal's rows without their `at`, which is checked to lead each one.
+fn journal_rows(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<str> = []
+    for line in std.sys.Fs.read_text("$dir/journal.jsonl")?.lines() {
+        assert line.starts_with("{\"at\":")
+        let parts = line.split(",")
+        out.push("${line[parts[0].len()..line.len()]}")
+    }
+    out
+}
+
+/// The state file with each reset's ID replaced by its ordinal.
+fn state_text(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text("$dir/state")?
+    let ids: Vec<str> = []
+    for line in text.split("\n") {
+        if line.starts_with("{\"reset\":\"") { ids.push("${line.split("\"")[3]}") }
+    }
+    let out = text.clone()
+    for i in 0..ids.len() {
+        assert ids[i].len() == 36
+        out = out.replace(ids[i], "ID$i")
+    }
+    out
+}
+
+test "the readgate hook prints what the Node hook prints and writes the same state and journal" {
+    provide { std.sys.Host, std.os.Libc, crew.readgate.Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("claude-readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        prepare(root)?
+        let large = "$root/large é.txt"
+        let quoted = std.json.encode(large)
+        let brief = "$root/brief.md"
+        let start = "{\"hook_event_name\":\"SessionStart\",\"source\":\"compact\"}"
+        let payloads = [
+            pre(root, "Read", "{\"file_path\":$quoted}", "w"),
+            pre(root, "Bash", "{\"command\":${std.json.encode("cat '$large'")}}", "b"),
+            pre(root, "Bash", "{\"command\":${std.json.encode("head '$large'")}}", "h"),
+            pre(root, "Bash", "{\"command\":\"rg needle\"}", "s"),
+            pre(root, "Read", "{\"file_path\":${std.json.encode(brief)}}", "handed"),
+            pre(root, "Read", "{\"file_path\":\"missing.txt\"}", "missing"),
+            pre(root, "Read", "{\"file_path\":$quoted,\"offset\":1,\"limit\":100}", "r1"),
+            post(root, large, "r1", 1, 100),
+            post(root, large, "r1", 1, 100),
+            pre(root, "Read", range_of(large, 1, 100), "r2"),
+            pre(root, "Read", range_of(large, 80, 100), "r3"),
+            pre(root, "Read", range_of(large, 200, 50), "r4"),
+            post(root, large, "r4", 1, 50),
+            pre(root, "Read", range_of(large, 200, 50), "r5"),
+            post(root, large, "r5", 200, 20),
+            pre(root, "Read", range_of(large, 220, 30), "r6"),
+            pre(root, "Read", range_of(large, 300, 10), "f"),
+            "{\"hook_event_name\":\"PostToolUseFailure\",\"cwd\":${std.json.encode(root)},\"tool_name\":\"Read\",\"tool_input\":${range_of(large, 300, 10)},\"tool_use_id\":\"f\"}",
+            pre(root, "Read", range_of(large, 300, 10), "f2"),
+            POST_COMPACT,
+            post(root, large, "f2", 300, 10),
+            pre(root, "Read", range_of(large, 1, 100), "after"),
+            pre(root, "Read", range_of(large, 300, 10), "stale"),
+            start,
+            "{\"hook_event_name\":\"SessionStart\",\"source\":\"startup\"}",
+            "{\"agent_id\":\"sub\",\"hook_event_name\":\"PreToolUse\"}",
+            pre(root, "Grep", "{}", "g"),
+            pre("relative", "Read", "{\"file_path\":\"x\"}", "c"),
+            pre(root, "Read", "{\"file_path\":$quoted,\"offset\":1}", ""),
+            pre(root, "Read", "{\"file_path\":$quoted,\"offset\":0}", "zero"),
+            "not json",
+        ]
+        let denied: u64 = 0
+        for payload in payloads {
+            let from_node = env_at("$root/node/state", "$root/node")
+            let from_blood = env_at("$root/blood/state", "$root/blood")
+            from_node.brief = .Some(brief.clone())
+            from_blood.brief = .Some(brief.clone())
+            let expected = node("claude-readgate.mjs", from_node.clone(), payload)?
+            assert blood(.Readgate, from_blood.clone(), payload)? == expected
+            if expected.contains("\"deny\"") { denied += 1 }
+        }
+        assert denied == 5
+        assert state_text("$root/blood")? == state_text("$root/node")?.replace("$root/node/", "$root/blood/")
+        let theirs = journal_rows("$root/node")?
+        let ours = journal_rows("$root/blood")?
+        assert ours.len() == theirs.len()
+        for i in 0..ours.len() {
+            // Parser and schema messages are each runtime's own; the row's shape is not.
+            if theirs[i].contains("read_gate_failure") {
+                assert ours[i].starts_with(",\"read_gate_failure\":{\"reason\":\"")
+                assert ours[i].split("\"tool\":")[1] == theirs[i].split("\"tool\":")[1]
+            } else {
+                assert ours[i] == theirs[i]
+            }
+        }
+    }
+}
+
+test "the compact reminder names the handed files, and fff changes the advice" {
+    provide { std.sys.Host, std.os.Libc, crew.readgate.Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("claude-readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        prepare(root)?
+        let env = env_at("$root/blood/state", "$root/blood")
+        env.brief = .Some("/b/brief.md")
+        env.plan = .Some("/b/plan.md")
+        env.fff = .Some("1")
+        let start = "{\"hook_event_name\":\"SessionStart\",\"source\":\"compact\"}"
+        let expected = node("claude-readgate.mjs", env, start)?
+        assert expected.contains("Plan: /b/plan.md")
+        assert blood(.Readgate, env, start)? == expected
+        let large = "$root/large é.txt"
+        for payload in [pre(root, "Read", range_of(large, 1, 100), "a"), post(root, large, "a", 1, 100)] {
+            assert blood(.Readgate, env, payload)? == ""
+        }
+        let again = pre(root, "Read", range_of(large, 1, 100), "b")
+        let refusal = blood(.Readgate, env, again)?
+        assert refusal.contains("Use mcp__fff__grep with a targeted pattern instead.")
+        // The Node hook reads what Blood wrote.
+        assert node("claude-readgate.mjs", env, again)? == refusal
+        env.role = .Some("planner")
+        assert blood(.Readgate, env, start)? == ""
+    }
+}
+
+test "state is shared with the Node hook in both directions, and a torn record is ignored" {
+    provide { std.sys.Host, std.os.Libc, crew.readgate.Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("claude-readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        prepare(root)?
+        let env = env_at("$root/node/state", "$root/node")
+        let large = "$root/large é.txt"
+        // Node holds, Blood settles, both refuse.
+        assert node("claude-readgate.mjs", env, pre(root, "Read", range_of(large, 1, 100), "a"))? == ""
+        std.sys.write_text("$root/node/state", "${std.sys.Fs.read_text("$root/node/state")?}\n{\"reset\":\"torn\"}")?
+        assert blood(.Readgate, env, post(root, large, "a", 1, 100))? == ""
+        let again = pre(root, "Read", range_of(large, 1, 100), "b")
+        let refusal = blood(.Readgate, env, again)?
+        assert refusal.contains("\"deny\"")
+        assert node("claude-readgate.mjs", env, again)? == refusal
+        // Blood holds, Node settles.
+        assert blood(.Readgate, env, pre(root, "Read", range_of(large, 200, 50), "c"))? == ""
+        assert node("claude-readgate.mjs", env, post(root, large, "c", 200, 50))? == ""
+        assert blood(.Readgate, env, pre(root, "Read", range_of(large, 200, 50), "d"))?.contains("\"deny\"")
+    }
+}
+
+test "a state file that is missing is not created, and the hook allows even with no journal" {
+    provide { std.sys.Host, std.os.Libc, crew.readgate.Inspect.Real } {
+        let dir = std.r#test.TempDir.with_prefix("claude-readgate")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+        prepare(root)?
+        let env = env_at("$root/absent", "$root/blood")
+        let ranged = pre(root, "Read", range_of("$root/large é.txt", 1, 10), "a")
+        assert blood(.Readgate, env, ranged)? == ""
+        assert blood(.Readgate, env, POST_COMPACT)? == ""
+        assert !std.sys.Fs.exists("$root/absent")?
+        let found = journal_rows("$root/blood")?
+        assert found.len() == 3
+        assert found[0].contains("read_gate_failure")
+        assert found[1] == ",\"claude_compaction\":{\"turn_id\":\"turn-1\",\"role\":\"builder\",\"recording\":null,\"tokens_before\":null,\"tokens_before_reason\":\"not-reported\",\"summary_usage\":null,\"summary_usage_reason\":\"not-reported\"}}"
+        assert found[2].contains("read_gate_failure")
+        env.task_dir = .Some("$root/no-such-folder")
+        assert blood(.Readgate, env, ranged)? == ""
+        env.state = .Some("")
+        assert blood(.Readgate, env, ranged)? == ""
+    }
+}
+
+test "A1 granted claude Bash search is refused with the fff replacement" {
+    provide { std.sys.Host, std.os.Libc, crew.readgate.Inspect.Real } {
+        let env = env_at("", "")
+        env.fff = .Some("1")
+        let payload = "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"rg needle\"}}"
+        let expected = "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"Refusing rg: use mcp__fff__grep instead.\"}}\n"
+        assert blood(.Fff, env, payload)? == expected
+        assert node("adapter-claude.mjs", env, payload)? == expected
+        for raw in [
+            "", "{bad", "null", "0", "[]", "\"x\"", "{}", "{\"tool_name\":\"Read\"}", "{\"tool_name\":\"Bash\"}",
+            "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"  \"}}", "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":3}}",
+            "{\"toolName\":\"Bash\",\"toolInput\":{\"command\":\"find .\"}}", "{\"tool_name\":\"Bash\",\"input\":{\"command\":\"fd x\"}}",
+            "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"ls\"}}", "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"echo $(rg x)\"}}",
+        ] {
+            assert blood(.Fff, env, raw)? == node("adapter-claude.mjs", env, raw)?
+        }
+        assert decide(.Fff, env, .None) == decide(.Fff, env, .Some(""))
+        env.fff = .Some("0")
+        assert blood(.Fff, env, payload)? == ""
+    }
+}
+
+test "cd-prefixed grep, find and fd searches are refused by the policy and the claude hook alike" {
+    provide { std.sys.Host, std.os.Libc, crew.readgate.Inspect.Real } {
+        let env = env_at("", "")
+        env.fff = .Some("1")
+        let gate = crew.readgate.new(crew.readgate.Config {
+            cwd: "/tmp", task_dir: "", handed: [], max_lines: .None, max_bytes: .None,
+            fff: true, stored: false, read_tool: "read", path_key: "path", hint: .None,
+        })
+        for entry in [
+            ("cd src && grep -rn foo .", "mcp__fff__grep"), ("cd src && find . -name x", "mcp__fff__find_files"),
+            ("cd src && fd x", "mcp__fff__find_files"), ("cd /tmp/wt && grep -rn \"needle\" crew/", "mcp__fff__grep"),
+            ("cd src && grep foo && echo done", ""),
+        ] {
+            let (command, tool) = entry
+            let call = crew.readgate.Request {
+                tool: "bash", call_id: "c", path: .None, command: .Some(command.clone()), offset: .Absent, limit: .Absent,
+            }
+            let reason = crew.readgate.on_call(mut gate, call)
+            let hook = decide(.Fff, env, .Some("{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":${std.json.encode(command)}}}"))
+            if tool == "" {
+                assert reason == .None && hook == .None
+            } else {
+                assert (reason ?? "").contains(tool)
+                assert (hook ?? "").contains(tool)
+            }
+        }
+    }
+}

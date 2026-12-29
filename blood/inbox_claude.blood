@@ -1,0 +1,131 @@
+/// One `claude agents --json`, never signalled: a child that outlives its deadline is left to end on
+/// its own.
+namespace crew.inbox_claude
+
+pub struct Sessions {
+    pub rows: Vec<std.json.Value>
+    pub error: Option<str>
+}
+
+fn failed(error: str) -> Sessions {
+    Sessions { rows: [], error: .Some(error.clone()) }
+}
+
+pub fn seconds(ms: u64) -> str {
+    let rest = ms % 1000
+    if rest == 0 { return "${ms / 1000}" }
+    let digits = "${1000 + rest}"[1..4].clone()
+    while digits.ends_with("0") {
+        digits = digits[0..digits.len() - 1].clone()
+    }
+    "${ms / 1000}.$digits"
+}
+
+fn signal_name(number: u8) -> str {
+    match number {
+        1 => "SIGHUP",
+        2 => "SIGINT",
+        6 => "SIGABRT",
+        9 => "SIGKILL",
+        11 => "SIGSEGV",
+        13 => "SIGPIPE",
+        15 => "SIGTERM",
+        _ => "signal $number",
+    }
+}
+
+fn leave(move child: std.sys.IoChild) needs { std.sys.Process } {
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => (),
+        .Err(refused) => {
+            let std.sys.IoDetachError { child: kept, error: _ } = move refused
+            std.sys.IoChild.abort(move kept)
+        },
+    }
+}
+
+fn parse(out: std.bytes.Bytes) -> Sessions {
+    let wrong = "claude agents --json printed no session list"
+    try {
+        let value = std.json.Value.parse(std.sys.decode_utf8_lossy(out.view_of().to_vec()))?
+        if !value.is_array() { return failed(wrong) }
+        let rows: Vec<std.json.Value> = []
+        for i in 0..value.len() {
+            let .Some(row) = value.at_view(i) else { continue }
+            if !row.is_object() { return failed(wrong) }
+            rows.push(row.to_owned())
+        }
+        Sessions { rows, error: .None }
+    } catch {
+        std.json.Bad { .. } => failed(wrong),
+    }
+}
+
+/// The `claude` that `env`'s own `PATH` names. A spawn would search this process's instead. When
+/// none can be run, the first that exists is given, so the spawn says why.
+fn program(env: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    let blocked: Option<str> = .None
+    for pair in env {
+        if !pair.starts_with("PATH=") { continue }
+        for dir in pair[5..pair.len()].clone().split(":") {
+            let path = std.path.join(if dir == "" { "." } else { dir.clone() }, "claude")
+            try {
+                // A file this cannot run is passed over, as the system's own search does.
+                let found = std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?
+                if found.kind is .File && found.mode & 73u16 != 0u16 { return .Some(path) }
+                if blocked is .None { blocked = .Some(path.clone()) }
+            } catch {
+                std.sys.IoError { .. } => continue,
+            }
+        }
+    }
+    blocked
+}
+
+/// `env` is the child's whole environment, and its `PATH` finds `claude`.
+pub fn read(env: Vec<str>, timeout_ms: u64, max_bytes: u64) -> Sessions needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(path) = program(env) else { return failed("the claude command was not found") }
+    let cmd = std.sys.command(path)
+    std.sys.arg(mut cmd, "agents")
+    std.sys.arg(mut cmd, "--json")
+    cmd.env = .Some(env.clone())
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true }
+    let deadline = std.sys.Clock.now() + timeout_ms * 1000000
+    let late = "claude agents --json did not answer within ${seconds(timeout_ms)} seconds"
+    let child = try { std.sys.spawn_io(cmd, options)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return failed("the claude command was not found"),
+        std.sys.IoError { kind, .. } => return failed("claude agents --json could not run: ${crew.journal.error_code(kind)}"),
+    }
+    let out = std.bytes.Bytes.new()
+    let problem = ""
+    let exit: Option<std.sys.Exit> = .None
+    try {
+        loop {
+            let now = std.sys.Clock.now()
+            if now >= deadline {
+                problem = late.clone()
+                break
+            }
+            if std.sys.IoChild.read_stdout_within(mut child, mut out, deadline - now)? == 0 { break }
+            if out.len() > max_bytes {
+                problem = "claude agents --json printed more than $max_bytes bytes"
+                break
+            }
+        }
+        if problem == "" {
+            let now = std.sys.Clock.now()
+            exit = std.sys.IoChild.wait_within(mut child, if now < deadline { deadline - now } else { 0 })?
+            if exit is .None { problem = late.clone() }
+        }
+    } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => { problem = late.clone() },
+        std.sys.IoError { kind, .. } => { problem = "claude agents --json could not run: ${crew.journal.error_code(kind)}" },
+    }
+    leave(move child)
+    if problem != "" { return failed(problem) }
+    match exit {
+        .Some(.Code { code }) => if code == 0 { parse(out) } else { failed("claude agents --json exited $code") },
+        .Some(.Signal { number }) => failed("claude agents --json exited ${signal_name(number)}"),
+        _ => failed("claude agents --json exited unknown"),
+    }
+}

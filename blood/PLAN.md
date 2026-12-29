@@ -1,6 +1,6 @@
 # Crew in Blood: port plan
 
-**Status (2026-12-29).** Decisions D1 to D5 are closed and phase 0 is done. F1, F2, F23 and F24 are in: `lanes`, `wait`, `hook readonly`, `hook turn`, `hook scout`, `hook gates`, `hook readgate` and `hook fff` run in Blood, and no seat uses the hooks until F29. F9 runs `onboard` and the `--check` calibration in Blood; `--seats`, and the seat probe ahead of `--check`, still run in Node. The `crew` binary passes every other verb to Node. The work is tracked in epic #2940.
+**Status (2026-12-29).** Decisions D1 to D5 are closed and phase 0 is done. The `crew` binary runs `lanes`, `wait`, `pause`, `steps`, `record-pr`, `leftovers` and `inbox` in Blood (F1, F2, F4 to F8). F9 runs `onboard` and the `--check` calibration in Blood; `--seats`, and the seat probe ahead of `--check`, still run in Node. F11 added `crew seat-turn` for claude seats, with the shell command check from F23; the lane loop does not use it until F14. F23 and F24 run the claude hooks `readonly`, `turn`, `scout`, `gates`, `readgate` and `fff`; no seat uses them until F29. Every other verb is passed to Node. The work is tracked in epic #2940.
 
 This plan moves the crew runtime from Node to [Blood](https://blood-lang.org/) on the branch `integration/blood`. Node crew on `main` stays the runtime until the last phase.
 

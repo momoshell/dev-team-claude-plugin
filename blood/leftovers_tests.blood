@@ -1,0 +1,133 @@
+namespace crew.leftovers
+
+/// Noon UTC on 2026-12-29, the time both verbs are given.
+const NOW: i64 = 1798545600000
+
+/// Runs `crew/leftovers.mjs` and `report_at` in `cwd` for the same time, environment and bounds, and
+/// asserts the same exit code, stdout and stderr. Returns stdout followed by stderr.
+fn same(home: str, cwd: str, args: Vec<str>, bounds: RunLimits) -> str
+needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Stdio.CaptureControl }
+fails { std.sys.IoError, std.Malformed } {
+    let script = "import { spawnSync } from 'node:child_process'; import { main } from ${std.json.encode(std.sys.Fs.resolve("../crew/leftovers.mjs")?)}; const run = (cmd, args, options) => spawnSync(cmd, args, { encoding: 'utf8', maxBuffer: ${bounds.max_stream_bytes}, timeout: ${bounds.timeout_ns / 1000000}, ...options }); process.exitCode = main(process.argv.slice(2), { now: () => $NOW, run })"
+    let node = std.sys.command("node")
+    for arg in ["--input-type=module", "-e", script.clone(), "--", "/dev/null"].to_vec() {
+        std.sys.arg(mut node, arg)
+    }
+    for arg in args {
+        std.sys.arg(mut node, arg)
+    }
+    std.sys.in_dir(mut node, cwd)
+    node.env = .Some(process_env())
+    let expected = std.sys.Process.run_status(node)?
+    std.sys.Stdio.CaptureControl.clear_stdout()
+    std.sys.Stdio.CaptureControl.clear_stderr()
+    let code = report_at(args.clone(), home, cwd, NOW, bounds)
+    let out = std.sys.Stdio.CaptureControl.stdout_text()?
+    let err = std.sys.Stdio.CaptureControl.stderr_text()?
+    assert err == expected.stderr
+    assert out == expected.stdout
+    assert expected.status is .Code
+    if expected.status is .Code { code: want } { assert code == want }
+    "$out$err"
+}
+
+fn set_mode(mode: str, path: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let chmod = std.sys.command("chmod")
+    std.sys.arg(mut chmod, mode)
+    std.sys.arg(mut chmod, path)
+    let _ = std.sys.Process.run_status(chmod)?
+}
+
+fn script(path: str, text: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.write_text(path, text)?
+    set_mode("755", path)?
+}
+
+test "crew leftovers matches Node on the same archived copies" {
+    let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
+    defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
+    let home = provide { std.sys.SystemFs } { std.sys.Fs.resolve(std.test.TempDir.path(dir))? }
+    let env = provide { std.sys.SystemEnv } {
+        let path = std.sys.Env.var("PATH") ?? ""
+        let map = std.sys.EnvMap.set(std.sys.Env.snapshot(), "HOME", home)?
+        map = std.sys.EnvMap.set(map, "PATH", "$home/bin:$path")?
+        // Node's cleared environment: none of this may reach Git.
+        map = std.sys.EnvMap.set(map, "GIT_DIR", "/nowhere")?
+        std.sys.EnvMap.set(map, "CREW_HOME", "/nowhere")?
+    }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Fixed(move env), std.sys.Stdio.Capture } {
+        let make = std.sys.command("node")
+        std.sys.arg(mut make, "testdata/leftovers-world.mjs")
+        std.sys.arg(mut make, home)
+        assert std.sys.Process.run_status(make)?.stderr == ""
+        let repo = "$home/repo"
+        let none: Vec<str> = []
+
+        let locked = "$home/.crew-journal-archive/dt-locked/locked/task"
+        set_mode("000", locked)?
+        defer set_mode("755", locked) ?? ()
+        let all = same(home, repo, none.clone(), limits())?
+        set_mode("755", locked)?
+        for want in [
+            "alpha | https://github.com/o/r/pull/1 | should-fix: a.txt:1 — point one | reviewer | unchanged",
+            "| tech-lead | changed since", "| unknown", "Open-findings turns: 3. The three-turn cap ended fixing.",
+            "hand-finished (never reviewed;", "hand-finished (last review: tech-lead pass; no fresh reviewer verdict;",
+            "left: no-writer: a.txt:1", "test passed on an earlier tree, not rerun",
+            "test passed, published tree not measured", "refuted (not run)", "unverified: over-limit", "no writer named",
+            "Not measured: turn-failed.", "tier unknown", "the journal has an invalid outward-review report",
+            "task journal is not a regular file", "gh pr view did not give a PR state", "no lane journal: 1",
+            "Outward checks were unreadable", "Expected property name or '}' in JSON at position 1", "Unterminated string in JSON",
+            "Unexpected token 'o', ", "EACCES: permission denied, lstat",
+        ].to_vec() {
+            assert all.contains(want)
+        }
+        // A journal that resolves outside the lane is never read.
+        assert !all.contains("pull/99")
+        assert all.contains("journal-link/journal-link (task journal is not a regular file)")
+
+        let _ = same(home, repo, ["--since", "2026-12-20"].to_vec(), limits())?
+        let _ = same(home, repo, ["--since", "2027-01-01"].to_vec(), limits())?
+        for args in [["--since"].to_vec(), ["--since", "2026-02-30"].to_vec(), ["--since", "2026-12-1"].to_vec(), ["--bogus"].to_vec()] {
+            assert same(home, repo, args, limits())? == "usage: crew leftovers [--since YYYY-MM-DD]\n"
+        }
+        // The stub saw only the copies without a receipt or with a hand-recorded PR, with these arguments.
+        let asked = std.sys.Fs.read_text("$home/gh.log")?
+        assert asked.contains("pr view https://github.com/o/r/pull/45 --json state,headRefOid\n")
+        assert !asked.contains("pull/1 ") && !asked.contains("pull/44 ")
+
+        // A child that stalls or floods either stream is cut off; noise under the cap is not.
+        let short = RunLimits { timeout_ns: 1500000000, max_stream_bytes: 4096 }
+        for body in ["case $3 in */pull/45) exec sleep 20;; esac; echo '{\"state\":\"OPEN\"}'", "head -c 9000 /dev/zero", "head -c 9000 /dev/zero >&2", "echo noise >&2; echo '{\"state\":\"OPEN\"}'", "exit 3"].to_vec() {
+            script("$home/bin/gh", "#!/bin/sh\n$body\n")?
+            let got = same(home, repo, Vec.new(), short)?
+            if body.contains("sleep") { assert got.contains("ETIMEDOUT") }
+            if body.contains("9000") { assert got.contains("ENOBUFS") }
+        }
+        std.sys.Fs.remove("$home/bin/gh")?
+        script("$home/bin/git", "#!/bin/sh\nexec sleep 20\n")?
+        assert same(home, repo, none.clone(), short.clone())? == "crew leftovers: git remote get-url failed (ETIMEDOUT)\n"
+        std.sys.Fs.remove("$home/bin/git")?
+
+        // No checkout, a remote elsewhere, and a lane root that is not a folder.
+        let _ = same(home, home, none.clone(), limits())?
+        let elsewhere = std.sys.command("git")
+        for arg in ["-C", repo.clone(), "remote", "set-url", "origin", "https://example.com/o/r"].to_vec() {
+            std.sys.arg(mut elsewhere, arg)
+        }
+        assert std.sys.Process.run_status(elsewhere)?.stderr == ""
+        assert same(home, repo, none.clone(), limits())?.starts_with("crew leftovers: ")
+        for args in [["-C", repo.clone(), "remote", "set-url", "origin", "https://github.com/O/R.git"].to_vec()] {
+            let restore = std.sys.command("git")
+            for arg in args {
+                std.sys.arg(mut restore, arg)
+            }
+            assert std.sys.Process.run_status(restore)?.stderr == ""
+        }
+        let aside = std.sys.command("mv")
+        std.sys.arg(mut aside, "$home/.crew")
+        std.sys.arg(mut aside, "$home/crew-aside")
+        assert std.sys.Process.run_status(aside)?.stderr == ""
+        std.sys.write_text("$home/.crew", "not a folder")?
+        assert same(home, repo, none.clone(), limits())?.starts_with("crew leftovers: ")
+    }
+}

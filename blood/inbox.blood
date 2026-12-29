@@ -1,0 +1,971 @@
+/// `crew inbox`: what needs the operator, on this machine and each `DEVTEAM_VIZ_REMOTES` peer, as
+/// `crew/inbox.mjs` prints it. It writes only the snooze file.
+namespace crew.inbox
+
+const LOCAL: str = ".local"
+const MAX_NEED: u64 = 240
+const USAGE: str = "usage: crew inbox [--all] [--json] | crew inbox snooze <id> <duration, such as 30m, 2h or 1d> | crew inbox unsnooze <id>"
+const TEXT_FIELDS: [str; 10] = ["name", "state", "need", "reason", "question", "summary", "pr", "waiting_for", "raw_state", "directory"]
+const GROUPS: [str; 6] = ["needs_you", "running_lanes", "other_lanes", "busy_sessions", "idle_sessions", "lane_seats"]
+const LABELS: [str; 7] = ["Needs you", "Running lanes", "Returned or abandoned lanes", "Busy sessions", "Idle sessions", "Lane seats", "Snoozed"]
+
+/// A row, with only the fields that reach the output. `text` follows `TEXT_FIELDS`.
+pub struct Row {
+    pub kind: str
+    pub key: str
+    pub group: str
+    pub signature: str
+    pub text: Vec<Option<str>>
+    pub pause_requested: bool
+    pub ambiguous: bool
+    pub unreadable_rows: i64
+}
+
+pub struct Source {
+    pub source: str
+    pub readable: bool
+    pub reason: Option<str>
+    pub lane_seats: Option<i64>
+}
+
+pub struct Machine {
+    pub name: str
+    pub sources: Vec<Source>
+    pub rows: Vec<Row>
+    pub cards: Vec<std.json.Value>
+}
+
+struct Item {
+    id: str
+    machine: str
+    row: Row
+    snoozed_until: Option<str>
+}
+
+/// What one command reads from. `env` is the whole environment `claude` gets.
+pub struct Setup {
+    pub home: str
+    pub env: Vec<str>
+    pub claude_timeout_ms: u64
+}
+
+fn str_value(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+fn or_null(value: Option<str>) -> std.json.Value {
+    if value is .Some(s) { str_value(s) } else { .Null }
+}
+
+fn member(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(found) { found.to_owned() } else { .Null }
+}
+
+/// A non-empty string.
+fn filled(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(found) = crew.lane_core.text(v, key) else { return .None }
+    if found == "" { .None } else { .Some(found) }
+}
+
+fn clean(value: Option<str>) -> Option<str> {
+    if value is .Some(s) { .Some(crew.lane_core.printable(s)) } else { .None }
+}
+
+/// `JSON.stringify`: a whole number is written without a fraction or exponent.
+fn js_json(v: std.json.Value) -> str {
+    match v.clone() {
+        .Number { value: _ } => {
+            let n = v.as_f64() ?? 0.0
+            if n >= -9007199254740991.0 && n <= 9007199254740991.0 && n.to_i64().to_f64() == n { "${n.to_i64()}" } else { v.encode() }
+        },
+        .List { items } => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() {
+                parts.push(js_json(items[i].clone()))
+            }
+            "[${std.text.join(parts, ",")}]"
+        },
+        .Object { keys, values } => {
+            let parts: Vec<str> = []
+            for i in 0..keys.len() {
+                parts.push("${std.json.encode(keys[i].clone())}:${js_json(values[i].clone())}")
+            }
+            "{${std.text.join(parts, ",")}}"
+        },
+        _ => v.encode(),
+    }
+}
+
+fn hash(parts: Vec<std.json.Value>) -> str {
+    let texts: Vec<str> = []
+    for part in parts {
+        texts.push(js_json(part))
+    }
+    digest_of(texts)
+}
+
+fn digest_of(texts: Vec<str>) -> str {
+    let digest = std.crypto.sha256("[${std.text.join(texts, ",")}]")
+    std.text.to_hex(Vec.from_fn(32) { i => digest[i] })
+}
+
+fn row(kind: str, key: str, group: str, signature: str, text: Vec<Option<str>>) -> Row {
+    let cleaned: Vec<Option<str>> = []
+    for value in text {
+        cleaned.push(clean(value))
+    }
+    Row { kind: kind.clone(), key: key.clone(), group: group.clone(), signature: signature.clone(), text: cleaned, pause_requested: false, ambiguous: false, unreadable_rows: 0 }
+}
+
+fn lane_row(run: crew.lane_source.Run) -> Row {
+    let lane = run.lane.clone()
+    let pr: Option<str> = if run.pr_url.as_str() is .Some(url) && url != "" { .Some(url.clone()) } else { .None }
+    let question: Option<str> = if run.stop_question is .Some(q) && q != "" { .Some(q.clone()) } else { .None }
+    let summary: Option<str> = if run.stop_summary is .Some(s) && s != "" { .Some(s.clone()) } else { .None }
+    let group = "needs_you"
+    let state = run.status.clone()
+    let need: Option<str> = .None
+    if run.journal_error is .Some(error) {
+        state = "unknown"
+        need = .Some("journal could not be read: $error")
+    } else if run.active {
+        group = "running_lanes"
+        if !run.running { state = "running" }
+    } else if run.earlier is .Some(earlier) {
+        need = .Some("a later launch died before it recorded anything; the earlier $earlier result still stands in crew lanes and crew finish, so relaunch or act on that result")
+    } else if run.unlaunched {
+        need = .Some("crew start launched no run; discard it with crew closeout $lane --discard")
+    } else if run.status == "stopped" {
+        need = if question is .Some(q) { .Some(q.clone()) } else if summary is .Some(t) { .Some(t.clone()) } else { .Some("stopped: ${run.reason ?? "no reason recorded"}") }
+    } else if run.status == "ready-for-operator" {
+        need = .Some("run crew finish $lane")
+    } else if run.status == "done" {
+        // Closeout refuses a done lane with no PR row; finish prints the repair when one was published.
+        let act = if pr is .Some(_) { "merge the PR, or run crew closeout $lane if it has merged" } else { "no PR row is recorded; run crew finish $lane, which prints the repair if a PR was published" }
+        need = .Some("$act (merge state is not recorded)")
+    } else if run.status == "returned" || run.status == "abandoned" {
+        group = "other_lanes"
+    } else {
+        need = .Some("state unknown: ${run.reason ?? run.status}")
+    }
+    let parts: Vec<str> = []
+    for value in [str_value(state), or_null(run.reason), or_null(question), or_null(summary), or_null(pr), or_null(run.journal_error)] {
+        parts.push(js_json(value))
+    }
+    let generation: Vec<str> = []
+    for value in run.generation {
+        generation.push(js_json(value))
+    }
+    parts.push("[${std.text.join(generation, ",")}]")
+    let signature = digest_of(parts)
+    let out = row("lane", "lane:$lane", group, signature, [Option.Some(lane), Option.Some(state), need, run.reason.clone(), question, summary, pr, .None, .None, .None].to_vec())
+    out.pause_requested = run.pause_requested
+    out.unreadable_rows = run.skipped.to_i64()
+    out
+}
+
+fn uri_component(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let hex = "0123456789ABCDEF"
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == '!' || b == '~' || b == '*' || b == '\'' || b == '(' || b == ')' {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((b / 16).to_u64()))
+            out.push_byte(hex.byte((b % 16).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// `path.resolve` of an absolute path.
+fn resolved(path: str) -> str {
+    let parts: Vec<str> = []
+    for part in path.split("/") {
+        if part == "" || part == "." { continue }
+        if part == ".." {
+            if parts.len() > 0 { let _ = std.Vec.remove(mut parts, parts.len() - 1) ?? "" }
+            continue
+        }
+        parts.push(part.clone())
+    }
+    "/${std.text.join(parts, "/")}"
+}
+
+fn basename(path: str) -> str {
+    let parts = path.split("/")
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        if parts[i] != "" { return parts[i].clone() }
+    }
+    ""
+}
+
+fn session_row(session: std.json.Value) -> Row {
+    let kind = member(session, "kind")
+    let status = member(session, "status")
+    let phase = member(session, "state")
+    // The recorded background row has an `id` and a `state`; a version that names no `kind` is read the same way.
+    let background = kind.as_str() == .Some("background") || (kind.is_null() && filled(session, "id") is .Some(_) && !phase.is_null() && status.is_null())
+    let field = if background { phase.clone() } else if kind.as_str() == .Some("interactive") { status.clone() } else { std.json.Value.Null }
+    let word = field.as_str() ?? ""
+    let known = if background { word == "blocked" } else { word == "busy" || word == "idle" || word == "waiting" }
+    let state = if known { word.clone() } else { "unknown" }
+    let raw: std.json.Value = .Null
+    if !field.is_null() {
+        raw = field
+    } else if !status.is_null() && !phase.is_null() {
+        let both = std.json.object()
+        both.push("status", status.clone())
+        both.push("state", phase.clone())
+        raw = std.json.ObjectBuilder.finish(move both)
+    } else {
+        raw = if status.is_null() { phase.clone() } else { status.clone() }
+    }
+    let waiting_value = member(session, "waitingFor")
+    let waiting: Option<str> = if waiting_value.is_null() { .None } else if waiting_value.as_str() is .Some(s) { .Some(s.clone()) } else { .Some(js_json(waiting_value)) }
+    let own = filled(session, "sessionId") ?? filled(session, "id") ?? ""
+    let pid = ""
+    if member(session, "pid").as_f64() is .Some(n) && n >= -9007199254740991.0 && n <= 9007199254740991.0 && n.to_i64().to_f64() == n { pid = "pid-${n.to_i64()}" }
+    let started = member(session, "startedAt")
+    let identity = own.clone()
+    if identity == "" {
+        identity = if pid != "" {
+            let at = if session.get_view("startedAt") is .None { "undefined" } else if started.as_str() is .Some(s) { s.clone() } else { js_json(started) }
+            "$pid-$at"
+        } else {
+            "cwd-${hash([member(session, "cwd"), started.clone()].to_vec())}"
+        }
+    }
+    let directory: Option<str> = if filled(session, "cwd") is .Some(cwd) { .Some(basename(cwd)) } else { .None }
+    let need: Option<str> = if state == "waiting" {
+        .Some("waiting for ${waiting ?? "a reason it did not record"}")
+    } else if state == "blocked" {
+        if waiting is .Some(why) && why != "" { .Some("blocked: $why") } else { .Some("blocked") }
+    } else if state == "unknown" {
+        .Some("unknown session state ${js_json(raw)}")
+    } else {
+        .None
+    }
+    let group = if state == "busy" { "busy_sessions" } else if state == "idle" { "idle_sessions" } else { "needs_you" }
+    let name = filled(session, "name") ?? filled(session, "id") ?? if own != "" || pid != "" {
+        identity.clone()
+    } else if directory is .Some(folder) && folder != "" {
+        folder.clone()
+    } else {
+        "unnamed session"
+    }
+    let raw_state: Option<str> = if state != "unknown" || raw.is_null() { .None } else if raw.as_str() is .Some(s) { .Some(s.clone()) } else { .Some(js_json(raw)) }
+    // `startedAt` too: a session resumed under the same id is another instance, with another dialog.
+    let signature = hash([str_value(state), kind, status, phase, waiting_value, started.clone()].to_vec())
+    let out = row("session", "session:${uri_component(identity)}", group, signature, [Option.Some(name), Option.Some(state), need, .None, .None, .None, .None, waiting, raw_state, directory].to_vec())
+    // A directory alone is no identity.
+    out.ambiguous = own == "" && pid == "" && started.is_null()
+    out
+}
+
+/// Crew's own proof checkout, `<tmp>/crew-proof-XXXXXX/base`, which no lane record names.
+fn in_scratch(cwd: str) -> bool {
+    if basename(cwd) != "base" { return false }
+    let parent = basename(cwd[0..cwd.len() - 5].clone())
+    parent.starts_with("crew-proof-") && parent.len() == 17
+}
+
+fn source(name: str, reason: Option<str>, lane_seats: Option<i64>) -> Source {
+    Source { source: name.clone(), readable: reason is .None, reason: reason.clone(), lane_seats }
+}
+
+/// A session in a live lane's worktree is that lane's seat, never the operator's session.
+fn session_rows(sessions: crew.inbox_claude.Sessions, runs: Option<Vec<crew.lane_source.Run>>, mut rows: Vec<Row>) -> Source {
+    if sessions.error is .Some(error) { return source("claude", .Some(error.clone()), .None) }
+    let .Some(lanes) = runs else { return source("claude", .Some("lane worktrees are unread, so crew seats cannot be told from your sessions"), .None) }
+    let worktrees: Vec<str> = []
+    let unplaced: Vec<str> = []
+    for run in lanes {
+        if run.worktree is .Some(path) { worktrees.push(resolved(path)) } else { unplaced.push("dt-${run.lane}") }
+    }
+    let seats: i64 = 0
+    let doubtful: u64 = 0
+    let first = rows.len()
+    for session in sessions.rows {
+        let cwd: Option<str> = if crew.lane_core.text(session, "cwd") is .Some(path) && std.path.is_abs(path) { .Some(resolved(path)) } else { .None }
+        if cwd is .Some(path) && worktrees.contains(path) {
+            seats += 1
+        } else if cwd is .Some(path) && unplaced.contains(basename(path)) {
+            // `crew start` names a worktree dt-<lane>: with the lane's own record unread this cannot be settled.
+            doubtful += 1
+        } else {
+            let one = session_row(session)
+            if cwd is .Some(path) && in_scratch(path) && one.group != "needs_you" { one.group = "lane_seats" }
+            rows.push(one)
+        }
+    }
+    // An id that two sessions share names neither of them.
+    for i in first..rows.len() {
+        for j in first..rows.len() {
+            if i != j && rows[i].key == rows[j].key { rows[i].ambiguous = true }
+        }
+    }
+    if doubtful > 0 {
+        source("claude", .Some("$doubtful session(s) may be crew seats of a lane whose worktree is unread"), .None)
+    } else {
+        source("claude", .None, .Some(seats))
+    }
+}
+
+fn local(setup: Setup) -> Machine needs { std.sys.Fs, std.sys.Process, std.sys.Clock, crew.run_pid.ProbeIo } {
+    // Sessions first: a lane directory exists before its seats do.
+    let sessions = crew.inbox_claude.read(setup.env, setup.claude_timeout_ms, 1048576)
+    let runs: Option<Vec<crew.lane_source.Run>> = .None
+    let lane_error: Option<str> = .None
+    try {
+        let lanes = crew.lane_source.Source.new(setup.home, true)
+        runs = .Some(crew.lane_source.live(mut lanes)?)
+    } catch {
+        crew.lane_source.Unreadable { root, code } => { lane_error = .Some(crew.lane_core.printable("lean root $root unreadable: $code")) },
+    }
+    let rows: Vec<Row> = []
+    if runs is .Some(found) {
+        for run in found {
+            rows.push(lane_row(run))
+        }
+    }
+    let claude = session_rows(sessions, runs, mut rows)
+    let cards = crew.ci_learning.suggestions(std.path.join(setup.home, ".crew"))
+    Machine { name: LOCAL, sources: [source("lanes", lane_error, .None), claude].to_vec(), rows, cards }
+}
+
+fn unread_machine(name: str, reason: str) -> Machine {
+    let why = crew.lane_core.printable(reason)
+    Machine { name: name.clone(), sources: [source("lanes", .Some(why.clone()), .None), source("claude", .Some(why.clone()), .None)].to_vec(), rows: [], cards: [] }
+}
+
+/// The characters `encodeURIComponent` leaves, and `%`.
+fn valid_key(key: str) -> bool {
+    let at: u64 = if key.starts_with("lane:") { 5 } else if key.starts_with("session:") { 8 } else { return false }
+    if key.len() == at { return false }
+    for i in at..key.len() {
+        let b = key.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '_' || b == '.' || b == '!' || b == '~' || b == '*' || b == '\'' || b == '(' || b == ')' || b == '%' || b == '-') { return false }
+    }
+    true
+}
+
+fn optional_text(v: std.json.Value, key: str) -> bool {
+    let .Some(found) = v.get_view(key) else { return false }
+    let value = found.to_owned()
+    value.is_null() || value.is_str()
+}
+
+fn bool_member(v: std.json.Value, key: str) -> bool {
+    member(v, key).as_bool() == .Some(true)
+}
+
+fn peer_source(v: std.json.Value, name: str) -> Option<Source> {
+    if crew.lane_core.text(v, "source") != .Some(name.clone()) || !optional_text(v, "reason") { return .None }
+    let .Some(readable) = member(v, "readable").as_bool() else { return .None }
+    let seats = crew.lane_core.safe_uint(v, "lane_seats")
+    if name == "claude" && readable && seats is .None { return .None }
+    let count: Option<i64> = if seats is .Some(n) { .Some(n.to_i64()) } else { .None }
+    .Some(Source { source: name.clone(), readable, reason: clean(crew.lane_core.text(v, "reason")), lane_seats: count })
+}
+
+fn peer_row(v: std.json.Value) -> Option<Row> {
+    let .Some(kind) = crew.lane_core.text(v, "type") else { return .None }
+    if kind != "lane" && kind != "session" { return .None }
+    let .Some(key) = crew.lane_core.text(v, "key") else { return .None }
+    if !valid_key(key) || !key.starts_with("$kind:") { return .None }
+    let .Some(group) = crew.lane_core.text(v, "group") else { return .None }
+    let known = false
+    for i in 0..GROUPS.len() {
+        if GROUPS[i] == group { known = true }
+    }
+    let .Some(signature) = crew.lane_core.text(v, "signature") else { return .None }
+    if !known || crew.lane_core.text(v, "name") is .None || crew.lane_core.text(v, "state") is .None { return .None }
+    let text: Vec<Option<str>> = []
+    for i in 0..TEXT_FIELDS.len() {
+        if !optional_text(v, TEXT_FIELDS[i]) { return .None }
+        text.push(crew.lane_core.text(v, TEXT_FIELDS[i]))
+    }
+    let out = row(kind, key, group, signature, text)
+    out.pause_requested = bool_member(v, "pause_requested")
+    out.ambiguous = bool_member(v, "ambiguous")
+    if member(v, "unreadable_rows").as_f64() is .Some(n) && n >= -9007199254740991.0 && n <= 9007199254740991.0 && n.to_i64().to_f64() == n { out.unreadable_rows = n.to_i64() }
+    .Some(out)
+}
+
+/// The machine a peer's version 1 snapshot describes, or `.None` when it is not one.
+fn snapshot_of(name: str, value: std.json.Value) -> Option<Machine> {
+    let listed = member(value, "sources")
+    let found = member(value, "rows")
+    if !listed.is_array() || listed.len() != 2 || !found.is_array() { return .None }
+    let sources: Vec<Source> = []
+    for i in 0..2 {
+        let .Some(view) = listed.at_view(i) else { return .None }
+        let entry = view.to_owned()
+        let wanted = crew.lane_core.text(entry, "source") ?? ""
+        if wanted != "lanes" && wanted != "claude" { return .None }
+        let .Some(one) = peer_source(entry, wanted) else { return .None }
+        sources.push(one)
+    }
+    if sources[0].source == sources[1].source { return .None }
+    let rows: Vec<Row> = []
+    for i in 0..found.len() {
+        let .Some(view) = found.at_view(i) else { return .None }
+        let .Some(one) = peer_row(view.to_owned()) else { return .None }
+        rows.push(one)
+    }
+    // An absent extension says nothing and a malformed one is one unread card.
+    let cards: Vec<std.json.Value> = []
+    if value.get_view("ci_learning") is .Some(view) {
+        let learned = view.to_owned()
+        let good = learned.is_array()
+        for i in 0..(if good { learned.len() } else { 0 }) {
+            if learned.at_view(i) is .Some(card) && crew.ci_learning.valid_card(card.to_owned()) {
+                cards.push(crew.ci_learning.card(card.to_owned()))
+            } else {
+                good = false
+            }
+        }
+        if !good { cards = [crew.ci_learning.unread_card("unknown", "unreadable CI learning reply")].to_vec() }
+    }
+    .Some(Machine { name: name.clone(), sources, rows, cards })
+}
+
+fn peer(name: str, reply: crew.peer_read.Reply) -> Machine {
+    if reply.error is .Some(error) { return unread_machine(name, error) }
+    let value = reply.value.clone()
+    if reply.status != 200 {
+        let why = member(value, "error")
+        let detail = if why.as_str() is .Some(s) && s != "" { ": $s" } else { "" }
+        return unread_machine(name, "answered HTTP ${reply.status}$detail")
+    }
+    let version = member(value, "inbox")
+    if version.as_f64() != .Some(1.0) {
+        let shown = if version.is_null() { "none" } else if version.as_str() is .Some(s) { s.clone() } else { js_json(version) }
+        return unread_machine(name, "reports inbox version $shown, this command uses 1")
+    }
+    snapshot_of(name, value) ?? unread_machine(name, "unreadable inbox reply")
+}
+
+fn group_at(name: str) -> u64 {
+    for i in 0..GROUPS.len() {
+        if GROUPS[i] == name { return i }
+    }
+    GROUPS.len()
+}
+
+struct Snapshot {
+    items: Vec<Item>
+    counts: Vec<Option<i64>>
+    sources: Vec<std.json.Value>
+    cards: Vec<std.json.Value>
+    unread: Vec<str>
+    needs_now: bool
+}
+
+fn source_value(machine: str, name: str, readable: bool, reason: Option<str>, counts: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push("machine", str_value(machine))
+    out.push("source", str_value(name))
+    out.push("readable", .Bool { value: readable })
+    out.push("reason", or_null(reason))
+    out.push("counts", counts)
+    std.json.ObjectBuilder.finish(move out)
+}
+
+/// Marks snoozed rows. An item seen in another state loses its snooze; an unread one keeps it. Only an
+/// entry that was there before the sample is judged stale by it. Returns why the file failed.
+fn apply_snoozes(setup: Setup, mut all: Vec<Item>, before: crew.inbox_snoozes.Store) -> Option<str>
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, crew.run_pid.ProbeIo } {
+    let root = std.path.join(setup.home, ".crew")
+    let store = crew.inbox_snoozes.read(root)
+    if store.error is .Some(error) { return .Some(error.clone()) }
+    let now = std.sys.Clock.wall().ns / 1000000
+    let stale: Vec<(str, std.json.Value)> = []
+    for i in 0..all.len() {
+        if all[i].row.ambiguous { continue }
+        let .Some(entry) = crew.inbox_snoozes.Store.find(store, all[i].id) else { continue }
+        if crew.inbox_snoozes.signature(entry) != all[i].row.signature {
+            if crew.inbox_snoozes.same(crew.inbox_snoozes.Store.find(before, all[i].id), entry) { stale.push((all[i].id.clone(), entry)) }
+        } else if all[i].row.group == "needs_you" && now.to_f64() < crew.inbox_snoozes.until(entry) {
+            all[i].snoozed_until = .Some(iso(crew.inbox_snoozes.until(entry).to_i64()))
+        }
+    }
+    if stale.len() == 0 { return .None }
+    crew.inbox_snoozes.update(root, crew.inbox_snoozes.Change { set: .None, remove: .None, stale }, now)
+}
+
+fn iso(ms: i64) -> str {
+    let out = std.json.object()
+    out.push("at", std.json.Value.from_i64(ms))
+    crew.lane_core.row_time(std.json.ObjectBuilder.finish(move out)) ?? ""
+}
+
+fn count_keys(name: str) -> Vec<u64> {
+    if name == "lanes" { [0u64, 1, 2].to_vec() } else { [0u64, 3, 4, 5].to_vec() }
+}
+
+fn count_name(i: u64) -> str {
+    if i < 6 { GROUPS[i] } else { "snoozed" }
+}
+
+fn snapshot(setup: Setup, machines: Vec<Machine>, all: bool, config_error: Option<str>, before: crew.inbox_snoozes.Store) -> Snapshot
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, crew.run_pid.ProbeIo } {
+    let found: Vec<Item> = []
+    for machine in machines {
+        for one in machine.rows {
+            found.push(Item { id: "${machine.name}:${one.key}", machine: machine.name.clone(), row: one.clone(), snoozed_until: .None })
+        }
+    }
+    let store_error = apply_snoozes(setup, mut found, before)
+    let totals: Vec<Option<i64>> = Vec.from_fn(6) { _i => Option.Some(0i64) }
+    let sources: Vec<std.json.Value> = []
+    let unread: Vec<str> = []
+    for machine in machines {
+        for read in machine.sources {
+            let counts = std.json.object()
+            let kind = if read.source == "lanes" { "lane" } else { "session" }
+            for key in count_keys(read.source) {
+                let count: Option<i64> = .None
+                if read.readable {
+                    let n: i64 = if key == 5 { read.lane_seats ?? 0 } else { 0 }
+                    for item in found {
+                        if item.machine == machine.name && item.row.kind == kind && item.row.group == GROUPS[key] && item.snoozed_until is .None { n += 1 }
+                    }
+                    count = .Some(n)
+                }
+                counts.push(GROUPS[key], if count is .Some(n) { std.json.Value.from_i64(n) } else { .Null })
+                totals[key] = if totals[key] is .Some(sum) && count is .Some(n) { .Some(sum + n) } else { .None }
+            }
+            sources.push(source_value(machine.name, read.source, read.readable, read.reason, std.json.ObjectBuilder.finish(move counts)))
+            if !read.readable { unread.push("Unread: ${machine.name} ${read.source}: ${read.reason ?? "null"}") }
+        }
+    }
+    if config_error is .Some(error) {
+        let why = crew.lane_core.printable(error)
+        sources.push(source_value(".remotes", "config", false, .Some(why.clone()), std.json.ObjectBuilder.finish(std.json.object())))
+        unread.push("Unread: .remotes config: $why")
+        for i in 0..totals.len() {
+            totals[i] = .None
+        }
+    }
+    let cards: Vec<std.json.Value> = []
+    let failed_card = false
+    for machine in machines {
+        for card in machine.cards {
+            let out = std.json.object()
+            out.push("machine", str_value(machine.name))
+            if card.clone() is .Object { keys, values } {
+                for i in 0..keys.len() {
+                    out.push(keys[i].clone(), values[i].clone())
+                }
+            }
+            if crew.lane_core.text(card, "error") is .Some(_) { failed_card = true }
+            cards.push(std.json.ObjectBuilder.finish(move out))
+        }
+    }
+    // An unread project leaves what needs the operator unknown, not smaller.
+    if failed_card {
+        totals[0] = .None
+    } else if totals[0] is .Some(n) {
+        totals[0] = .Some(n + cards.len().to_i64())
+    }
+    let snoozed: Option<i64> = .None
+    if store_error is .None && unread.len() == 0 {
+        let n: i64 = 0
+        for item in found {
+            if item.snoozed_until is .Some(_) { n += 1 }
+        }
+        snoozed = .Some(n)
+    }
+    totals.push(snoozed)
+    sources.push(source_value(LOCAL, "snoozes", store_error is .None, store_error, std.json.ObjectBuilder.finish(std.json.object())))
+    if store_error is .Some(error) { unread.push("Unread: .local snoozes: $error") }
+    let needs_now = false
+    for item in found {
+        if item.row.group == "needs_you" && item.snoozed_until is .None { needs_now = true }
+    }
+    let listed: Vec<Item> = []
+    for group in 0..GROUPS.len() {
+        for item in found {
+            if group_at(item.row.group) != group { continue }
+            if all || (group == 0 && item.snoozed_until is .None) { listed.push(item.clone()) }
+        }
+    }
+    Snapshot { items: listed, counts: totals, sources, cards, unread, needs_now }
+}
+
+fn item_value(item: Item) -> std.json.Value {
+    let out = std.json.object()
+    out.push("id", str_value(item.id))
+    out.push("machine", str_value(item.machine))
+    out.push("kind", str_value(item.row.kind))
+    out.push("group", str_value(item.row.group))
+    for i in 0..TEXT_FIELDS.len() {
+        out.push(TEXT_FIELDS[i], or_null(item.row.text[i]))
+    }
+    out.push("pause_requested", .Bool { value: item.row.pause_requested })
+    out.push("ambiguous", .Bool { value: item.row.ambiguous })
+    out.push("unreadable_rows", std.json.Value.from_i64(item.row.unreadable_rows))
+    out.push("snoozed_until", or_null(item.snoozed_until))
+    std.json.ObjectBuilder.finish(move out)
+}
+
+fn to_json(result: Snapshot) -> str {
+    let listed: Vec<str> = []
+    for item in result.items {
+        listed.push(item_value(item).encode())
+    }
+    let counts: Vec<str> = []
+    for i in 0..result.counts.len() {
+        counts.push("\"${count_name(i)}\":${if result.counts[i] is .Some(n) { "$n" } else { "null" }}")
+    }
+    let sources: Vec<str> = []
+    for one in result.sources {
+        sources.push(one.encode())
+    }
+    let cards: Vec<str> = []
+    for card in result.cards {
+        cards.push(js_json(card))
+    }
+    let learned = if cards.len() > 0 { ",\"ci_learning\":[${std.text.join(cards, ",")}]" } else { "" }
+    "{\"items\":[${std.text.join(listed, ",")}],\"counts\":{${std.text.join(counts, ",")}},\"sources\":[${std.text.join(sources, ",")}]$learned}\n"
+}
+
+/// The first `MAX_NEED` code points of a longer need.
+fn short_need(need: str) -> str {
+    let count: u64 = 0
+    let cut: u64 = 0
+    for i in 0..need.len() {
+        if need.is_char_boundary(i) {
+            if count == MAX_NEED { cut = i }
+            count += 1
+        }
+    }
+    if count <= MAX_NEED { return need.clone() }
+    let head = need[0..cut].clone()
+    while head.ends_with(" ") {
+        head = head[0..head.len() - 1].clone()
+    }
+    "$head… (cut; --json has all of it)"
+}
+
+fn item_line(item: Item) -> str {
+    let text: Vec<Option<str>> = []
+    for value in item.row.text {
+        text.push(value.clone())
+    }
+    let state: str = if text[1] is .Some(word) { word.clone() } else { "" }
+    let reason = if text[3] is .Some(r) && r != "" && state != "running" { " ($r)" } else { "" }
+    let name: str = if text[0] is .Some(word) { word.clone() } else { "" }
+    let paused = if item.row.pause_requested { " (pause requested)" } else { "" }
+    let folder = if text[9] is .Some(d) && d != "" { " in $d" } else { "" }
+    let parts: Vec<str> = [item.machine.clone(), "${item.row.kind} $name$folder", "$state$reason$paused"].to_vec()
+    if text[2] is .Some(need) && need != "" { parts.push(short_need(need)) }
+    if text[6] is .Some(pr) && pr != "" { parts.push(pr.clone()) }
+    if item.row.unreadable_rows > 0 { parts.push("journal has ${item.row.unreadable_rows} unreadable rows") }
+    if item.snoozed_until is .Some(at) { parts.push("snoozed until $at") }
+    parts.push("id ${item.id}")
+    std.text.join(parts, " | ")
+}
+
+fn field(card: std.json.Value, key: str) -> str {
+    let value = member(card, key)
+    if value.as_str() is .Some(s) { s.clone() } else { js_json(value) }
+}
+
+/// One line each. The command is printed as a JSON string, so its line breaks stay visible.
+fn card_line(card: std.json.Value) -> str {
+    let command = crew.lane_core.text(card, "command")
+    let masked = if command is .Some(text) { text.contains("***") } else { false }
+    let shown = if command is .Some(text) {
+        let warn = if masked { " holds a masked secret (***); give one without it with --command" } else { "" }
+        "command ${std.json.encode(text)}$warn"
+    } else {
+        "no command recorded (${field(card, "command_reason")}); give it with --command"
+    }
+    let machine = field(card, "machine")
+    let project = field(card, "project")
+    let unknown = field(card, "tests_unknown")
+    let tests = if unknown == "0" { "" } else { " (failing tests unknown in $unknown: log not read)" }
+    let time = if member(card, "seconds").is_null() { "unknown" } else { "${field(card, "seconds")}s" }
+    let on = if machine == LOCAL { "" } else { " on $machine" }
+    let ask = if command is .None || masked { " --command <text>" } else { "" }
+    "$machine | ci-step $project ${field(card, "workflow")} / ${field(card, "job")} / ${field(card, "step")} | failed in ${field(card, "lanes")} lanes$tests | CI time $time | $shown | accept$on: crew ci-checks accept ${field(card, "id")}$ask --checkout <checkout of $project>"
+}
+
+fn render(result: Snapshot) -> str {
+    let lines: Vec<str> = []
+    for item in result.items {
+        lines.push(item_line(item))
+    }
+    let good: u64 = 0
+    let failed: Vec<str> = []
+    for card in result.cards {
+        if crew.lane_core.text(card, "error") is .Some(error) {
+            failed.push("Unread: ${field(card, "machine")} CI learning ${field(card, "project")}: $error")
+        } else {
+            lines.push(card_line(card))
+            good += 1
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    if good == 0 && !result.needs_now {
+        out.push_str(if result.unread.len() > 0 || failed.len() > 0 { "No item found that needs you in what could be read; not every source was read.\n" } else { "Nothing needs you.\n" })
+    }
+    for line in lines {
+        out.push_str("$line\n")
+    }
+    let counts: Vec<str> = []
+    for i in 0..result.counts.len() {
+        counts.push("${LABELS[i]}: ${if result.counts[i] is .Some(n) { "$n" } else { "unknown" }}")
+    }
+    out.push_str("${std.text.join(counts, " | ")}\n")
+    for line in result.unread {
+        out.push_str("$line\n")
+    }
+    for line in failed {
+        out.push_str("$line\n")
+    }
+    out.to_str() ?? ""
+}
+
+/// The machine and key of a well-formed item id.
+fn split_id(id: str) -> Option<(str, str)> {
+    let at = try { id.find(":")? } catch { NotFound => return .None }
+    let machine = id[0..at].clone()
+    if machine != LOCAL {
+        if machine.is_empty() { return .None }
+        for i in 0..machine.len() {
+            let b = machine.byte(i)
+            if !(std.text.is_ascii_alnum(b) || b == '_' || b == '-') { return .None }
+        }
+    }
+    let key = id[at + 1..id.len()].clone()
+    if valid_key(key) { .Some((machine, key)) } else { .None }
+}
+
+/// The milliseconds of `30m`, `2h` or `1d`.
+fn duration_ms(text: str) -> Option<i64> {
+    if text.len() < 2 || text.len() > 6 || text.starts_with("0") { return .None }
+    let unit = text.byte(text.len() - 1)
+    let scale: i64 = if unit == 'm' { 60000 } else if unit == 'h' { 3600000 } else if unit == 'd' { 86400000 } else { return .None }
+    let n: i64 = 0
+    for i in 0..text.len() - 1 {
+        let b = text.byte(i)
+        if !std.text.is_ascii_digit(b) { return .None }
+        n = n * 10 + (b - '0').to_i64()
+    }
+    .Some(n * scale)
+}
+
+fn refuse(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("crew inbox: $why")
+    1
+}
+
+fn snooze(setup: Setup, id: str, span: i64, remotes: crew.peer_read.Remotes, timeout_ms: u64) -> u8
+needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, crew.run_pid.ProbeIo } fails { std.sys.IoError } {
+    let .Some((machine, key)) = split_id(id) else { return 2 }
+    let root = std.path.join(setup.home, ".crew")
+    let store = crew.inbox_snoozes.read(root)
+    if store.error is .Some(error) { return refuse("$error; not overwriting it") }
+    // One bad entry leaves no peers at all: name the setting, not the machine.
+    if machine != LOCAL && remotes.error is .Some(error) { return refuse(error) }
+    let wanted: Vec<crew.peer_read.Remote> = []
+    for remote in remotes.list {
+        if remote.name == machine { wanted.push(remote.clone()) }
+    }
+    if machine != LOCAL && wanted.len() == 0 { return refuse("unknown machine $machine") }
+    let read = if machine == LOCAL { local(setup) } else { peer(machine, crew.peer_read.fetch(wanted, timeout_ms)[0]) }
+    let matched: Vec<Row> = []
+    for one in read.rows {
+        if one.key == key { matched.push(one.clone()) }
+    }
+    for one in matched {
+        if one.ambiguous { return refuse("$id may name more than one session; not snoozing it") }
+    }
+    if matched.len() == 0 || matched[0].group != "needs_you" {
+        let name = if key.starts_with("lane:") { "lanes" } else { "claude" }
+        for one in read.sources {
+            if one.source == name && !one.readable && matched.len() == 0 { return refuse("cannot read $machine $name: ${one.reason ?? "null"}") }
+        }
+        return refuse("no item $id needs you now")
+    }
+    let now = std.sys.Clock.wall().ns / 1000000
+    let until = now + span
+    let entry = std.json.object()
+    entry.push("signature", str_value(matched[0].signature))
+    entry.push("until", std.json.Value.from_i64(until))
+    let change = crew.inbox_snoozes.Change { set: .Some((id.clone(), std.json.ObjectBuilder.finish(move entry))), remove: .None, stale: [] }
+    if crew.inbox_snoozes.update(root, change, now) is .Some(failed) { return refuse(failed) }
+    std.sys.Stdio.write_out("snoozed $id until ${iso(until)}\n")?
+    0
+}
+
+fn unsnooze(setup: Setup, id: str) -> u8
+needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, crew.run_pid.ProbeIo } fails { std.sys.IoError } {
+    let root = std.path.join(setup.home, ".crew")
+    let store = crew.inbox_snoozes.read(root)
+    if store.error is .Some(error) { return refuse("$error; not overwriting it") }
+    if crew.inbox_snoozes.Store.find(store, id) is .None { return refuse("$id is not snoozed") }
+    let change = crew.inbox_snoozes.Change { set: .None, remove: .Some(id.clone()), stale: [] }
+    if crew.inbox_snoozes.update(root, change, std.sys.Clock.wall().ns / 1000000) is .Some(failed) { return refuse(failed) }
+    std.sys.Stdio.write_out("unsnoozed $id\n")?
+    0
+}
+
+fn lookup(env: Vec<str>, name: str) -> Option<str> {
+    let prefix = "$name="
+    for pair in env {
+        if pair.starts_with(prefix) { return .Some(pair[prefix.len()..pair.len()].clone()) }
+    }
+    .None
+}
+
+/// Whether `args` is a listing, a snooze or an unsnooze.
+fn usable(args: Vec<str>) -> bool {
+    let listing = true
+    for arg in args {
+        if arg != "--all" && arg != "--json" { listing = false }
+    }
+    let verb = if args.len() > 0 { args[0].clone() } else { "" }
+    listing
+        || (verb == "snooze" && args.len() == 3 && split_id(args[1]) is .Some(_) && duration_ms(args[2]) is .Some(_))
+        || (verb == "unsnooze" && args.len() == 2 && split_id(args[1]) is .Some(_))
+}
+
+pub fn run_with(setup: Setup, args: Vec<str>) -> u8
+needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, crew.run_pid.ProbeIo } {
+    if !usable(args) {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    let all = false
+    let json = false
+    for arg in args {
+        if arg == "--all" { all = true }
+        if arg == "--json" { json = true }
+    }
+    let verb = if args.len() > 0 { args[0].clone() } else { "" }
+    try {
+        if verb == "unsnooze" { return unsnooze(setup, args[1])? }
+        let timeout_ms: u64 = 10000
+        if lookup(setup.env, "DEVTEAM_INBOX_REMOTE_TIMEOUT_MS") is .Some(text) && text != "" {
+            let value = try { std.num.parse_f64(text.trim().clone())? } catch { std.Malformed { .. } => 0.0 }
+            if !(value >= 1.0 && value <= 60000.0 && value.to_u64().to_f64() == value) {
+                std.sys.Stdio.eprintln("crew inbox: DEVTEAM_INBOX_REMOTE_TIMEOUT_MS must be an integer from 1 to 60000")
+                return 2
+            }
+            timeout_ms = value.to_u64()
+        }
+        let remotes = crew.peer_read.parse(lookup(setup.env, "DEVTEAM_VIZ_REMOTES") ?? "")
+        if verb == "snooze" { return snooze(setup, args[1], duration_ms(args[2]) ?? 0, remotes, timeout_ms)? }
+        let before = crew.inbox_snoozes.read(std.path.join(setup.home, ".crew"))
+        // Peers are read together, then this machine: a peer's deadline does not wait on the local reads.
+        let replies = crew.peer_read.fetch(remotes.list, timeout_ms)
+        let machines: Vec<Machine> = [local(setup)].to_vec()
+        for i in 0..replies.len() {
+            machines.push(peer(remotes.list[i].name, replies[i]))
+        }
+        let result = snapshot(setup, machines, all, remotes.error, before)
+        std.sys.Stdio.write_out(if json { to_json(result) } else { render(result) })?
+        0
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("crew inbox: io error at '$path'")
+            1
+        },
+    }
+}
+
+/// `<crew home>/.env.local` as `KEY=value` pairs, for the keys the environment does not already hold.
+fn env_file(text: str, have: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        let one = line.trim().clone()
+        if one.starts_with("export ") { one = one[7..one.len()].trim().clone() }
+        if one.starts_with("#") { continue }
+        let at = try { one.find("=")? } catch { NotFound => continue }
+        let key = one[0..at].trim().clone()
+        let value = one[at + 1..one.len()].trim().clone()
+        if value.len() > 1 && (value.starts_with("\"") || value.starts_with("'")) {
+            let quote = value[0..1].clone()
+            let rest = value[1..value.len()].clone()
+            if rest.contains(quote) { value = rest.split(quote)[0].clone() }
+        } else if value.contains("#") {
+            value = value.split("#")[0].trim().clone()
+        }
+        if key == "" || lookup(have, key) is .Some(_) { continue }
+        // A key set twice keeps its last value, as Node's `--env-file` does.
+        let prefix = "$key="
+        let at_key: u64 = 0
+        while at_key < out.len() && !out[at_key].starts_with(prefix) {
+            at_key += 1
+        }
+        if at_key < out.len() { out[at_key] = "$key=$value" } else { out.push("$key=$value") }
+    }
+    out
+}
+
+/// The crew home: `CREW_HOME`, else the nearest folder above this program that holds `bin/crew.mjs`.
+fn crew_home() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if std.sys.Env.var("CREW_HOME") is .Some(home) && home != "" { return .Some(home) }
+    let dir = std.sys.Fs.resolve(std.sys.Process.self_path()?)?
+    loop {
+        let .Some(up) = std.path.parent_view(dir) else { return .None }
+        let next = "$up"
+        if next == dir { return .None }
+        dir = next
+        if std.sys.Fs.exists(std.path.join(dir, "bin/crew.mjs"))? { return .Some(dir) }
+    }
+}
+
+/// The crew home's `.env.local` settings that `env` lacks. A missing file gives none; a home that is
+/// not found or does not exist, or a file that cannot be read, also gives none and says so on stderr.
+fn local_env(env: Vec<str>) -> Vec<str> needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    try {
+        let .Some(checkout) = crew_home()? else {
+            std.sys.Stdio.eprintln("crew inbox: no crew home found, so .env.local was not read; set CREW_HOME to the crew home")
+            return []
+        }
+        if !std.sys.Fs.exists(checkout)? {
+            std.sys.Stdio.eprintln("crew inbox: .env.local was not read: no crew home at '$checkout'")
+            return []
+        }
+        env_file(crew.lane_core.read_lossy(std.path.join(checkout, ".env.local"))?, env)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => [],
+        std.sys.IoError { kind, path, .. } => {
+            std.sys.Stdio.eprintln("crew inbox: .env.local was not read: ${crew.journal.error_code(kind)} at '$path'")
+            []
+        },
+    }
+}
+
+/// `crew inbox`, with the settings of this process and of the crew home's `.env.local`.
+pub fn run(args: Vec<str>) -> u8
+needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, crew.run_pid.ProbeIo } {
+    // Taken first: a reader takes a claim whose start is over a minute off the process's own for dead.
+    // Before HOME: bad arguments are a usage error whatever the environment.
+    if !usable(args) {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    let .Some(home) = crew.lane_core.home() else {
+        std.sys.Stdio.eprintln("crew inbox: HOME is not set")
+        return 1
+    }
+    let env: Vec<str> = []
+    for (key, value) in std.sys.Env.vars() {
+        env.push("$key=$value")
+    }
+    for pair in local_env(env) {
+        env.push(pair.clone())
+    }
+    run_with(Setup { home, env, claude_timeout_ms: 2000 }, args)
+}

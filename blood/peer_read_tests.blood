@@ -1,0 +1,30 @@
+namespace crew.peer_read
+
+test "inbox peer requests stay on loopback" {
+    for bad in ["x=http://example.com", "x=http://10.0.0.1", "x=https://127.0.0.1", "x=http://127.0.0.1.example.com", "x=http://127.0.0.256", "x=http://user@127.0.0.1", "x=http://127.0.0.1/api", "x=http://localhost:0", "a=http://localhost,a=http://[::1]"] {
+        let got = parse(bad)
+        assert got.list.len() == 0
+        assert got.error is .Some(_)
+    }
+    for remote in parse("a=http://localhost:5,b=http://127.1.2.3,c=http://[::1]:7/").list {
+        for address in addresses(remote) {
+            let ip = std.sys.SocketAddr.ip(address).text()
+            assert ip == "::1" || ip.starts_with("127.")
+        }
+    }
+    let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
+    defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
+    let home = std.test.TempDir.path(dir).clone()
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live } {
+        let line = std.bytes.Bytes.new()
+        let server = crew.inbox.peers("$home/requests", "hall,moved", mut line)?
+        defer std.sys.IoChild.abort(move server)
+        let replies = fetch(parse(std.sys.decode_utf8_lossy(line.view_of().to_vec()).trim().clone()).list, 5000)
+        assert replies[0].status == 200
+        assert replies[1].error == .Some("answered HTTP 302")
+        let log = std.sys.Fs.read_text("$home/requests")?
+        assert log.lines().len() == 2
+        assert log.contains("hall GET /api/inbox 1 - -")
+        assert log.contains("moved GET /api/inbox 1 - -")
+    }
+}

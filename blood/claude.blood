@@ -1,0 +1,565 @@
+/// The claude seat launch: the arguments, environment and `session/new` parameters that
+/// `crew/acp/seat.mjs`, `crew/acp/grants.mjs` and `crew/adapters/adapter-claude.mjs` build.
+namespace crew.claude
+
+/// Why a seat did not run or did not finish. `reason` is Node's reason code, or empty where Node
+/// throws a plain error.
+pub struct Refused {
+    pub reason: str
+    pub message: str
+    /// More members of the refusal object, as `,"key":value` pairs.
+    pub detail: str = ""
+}
+
+pub fn refused(reason: str, message: str) -> Refused {
+    Refused { reason: reason.clone(), message: message.clone() }
+}
+
+const SYSTEM_PROMPT: str = "You are a coding agent. Work in the current directory with the tools you have. Prefer short command output: use quiet or dot reporters and tail long logs. Be concise."
+
+pub const READ_ONLY_BASH_NOTE: str = r#"
+Read-only Bash policy examples (other grants may be stricter). Run Git from the seat root, with no cd in the same call. Write each path and commit out in full: variables, loops and {a,b} lists are refused. Use jq with an inline filter, not environment reads or file/module filters.
+Allowed:
+- git status --short
+- cd crew && cat README.md | head -n 5 2>/dev/null
+- sed -n '1,4p;9p' crew/README.md
+- grep -nE "\"name\"|end$" package.json
+- jq -r '.name' package.json
+Refused:
+- cd crew && git status
+- git push
+- cat a > b
+- cat $HOME
+- F=package.json; cat "$F"
+- for f in a b; do cat "$f"; done
+- cat {a,b}.md
+- jq env
+- jq '$ENV'
+After you write the return file, you do not need to read it back; crew checks it.
+"#
+
+/// The request of one seat turn: the fields `runAcpSeat` takes.
+pub struct Request {
+    pub definition: std.json.Value
+    pub cwd: str
+    pub task_dir: str
+    pub prompt: Option<str>
+    pub session_file: str
+    pub turn_id: str
+    pub return_path: str
+    pub brief_text: Option<str>
+    pub plan_path: str
+    pub partial_return_eligible: bool
+    pub binaries: std.json.Value
+}
+
+/// Where the launch is built from: the runtime checkout, the folder relative paths start in, and
+/// the environment the seat inherits.
+pub struct Host {
+    pub home: str
+    pub base: str
+    pub env: Vec<(str, str)>
+}
+
+/// A checked request: everything the launch needs, resolved before anything is written.
+pub struct Plan {
+    pub role: str
+    pub writes: str
+    pub wait_s: u64
+    pub model: str
+    pub effort: str
+    pub workdir: str
+    pub session_file: str
+    pub task_dir: Option<str>
+    pub claude_acp: str
+    pub claude: str
+    pub node: str
+    tools: Vec<str>
+    skills: Vec<Skill>
+    pub readgate: bool
+    pub fff: Option<str>
+    agents: Option<str>
+    pub deny: str
+}
+
+struct Skill {
+    path: str
+    name: str
+}
+
+/// What is spawned and what `session/new` is sent.
+pub struct Launch {
+    pub program: str
+    /// The whole environment of the seat, as `NAME=value`.
+    pub env: Vec<str>
+    pub session_params: str
+    /// Appended to the prompt.
+    pub guidance: str
+}
+
+pub fn text(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(got) = v.get_view(key) else { return .None }
+    got.as_str()
+}
+
+fn str_or(v: std.json.Value, key: str, other: str) -> str {
+    text(v, key) ?? other.clone()
+}
+
+/// The request in `json`. A missing or wrongly typed field is left empty, for `preflight` to refuse.
+pub fn request(json: std.json.Value) -> Request fails { std.json.Bad } {
+    let definition = if json.get_view("definition") is .Some(d) { d.to_owned() } else { std.json.Value.parse("null")? }
+    let binaries = if json.get_view("binaries") is .Some(b) { b.to_owned() } else { std.json.Value.parse("{}")? }
+    let partial = if json.get_view("partialReturnEligible") is .Some(p) { p.as_bool() == .Some(true) } else { false }
+    Request {
+        definition, binaries,
+        cwd: str_or(json, "cwd", ""),
+        task_dir: str_or(json, "taskDir", ""),
+        prompt: text(json, "prompt"),
+        session_file: str_or(json, "sessionFile", ""),
+        turn_id: str_or(json, "turnId", ""),
+        return_path: str_or(json, "returnPath", ""),
+        brief_text: text(json, "briefText"),
+        plan_path: str_or(json, "planPath", ""),
+        partial_return_eligible: partial,
+    }
+}
+
+pub fn env_of(env: Vec<(str, str)>, name: str) -> Option<str> {
+    for i in 0..env.len() {
+        if env[i].0 == name { return .Some(env[i].1.clone()) }
+    }
+    .None
+}
+
+/// `path` made absolute against `base`, lexically.
+pub fn absolute(base: str, path: str) -> str {
+    if path.starts_with("/") { std.path.normalize(path) } else { std.path.normalize(std.path.join(base, path)) }
+}
+
+fn executable(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?
+        st.kind == std.sys.FileKind.File && (st.mode & 0o111u16) != 0u16
+    } catch { std.sys.IoError { .. } => false }
+}
+
+fn on_path(name: str, env: Vec<(str, str)>) -> Option<str> needs { std.sys.Fs } {
+    let path = env_of(env, "PATH") ?? ""
+    for dir in path.split(":") {
+        if !dir.starts_with("/") { continue }
+        let candidate = std.path.join(dir, name)
+        if executable(candidate) { return .Some(candidate) }
+    }
+    .None
+}
+
+fn binary(label: str, binaries: std.json.Value, key: str, name: str, env: Vec<(str, str)>) -> str
+needs { std.sys.Fs } fails { Refused } {
+    if binaries.get_view(key) is .Some(explicit) {
+        let path = explicit.as_str() ?? ""
+        if !path.starts_with("/") { fail refused("", "$label binary must be an absolute path, got ${explicit.to_owned().encode()}") }
+        if !executable(path) { fail refused("", "$label binary ${std.json.encode(path)} is not an executable file") }
+        return path
+    }
+    let .Some(found) = on_path(name, env) else {
+        fail refused("ACP_BINARY_MISSING", "$label binary \"$name\" was not found on an absolute PATH directory")
+    }
+    found
+}
+
+fn one_of(value: str, allowed: [str]) -> bool {
+    for a in allowed { if a == value { return true } }
+    false
+}
+
+/// Whether every character of `value` is a lower-case letter, a digit or in `extra`; `upper` also
+/// lets capitals through.
+fn made_of(value: str, extra: str, upper: bool) -> bool {
+    if value.is_empty() { return false }
+    for c in value.chars() {
+        let lower = c >= 97 && c <= 122
+        let digit = c >= 48 && c <= 57
+        let capital = upper && c >= 65 && c <= 90
+        let other = false
+        for e in extra.chars() { if e == c { other = true } }
+        if !(lower || digit || capital || other) { return false }
+    }
+    true
+}
+
+fn letters(value: str) -> bool {
+    for c in value.chars() { if c < 97 || c > 122 { return false } }
+    !value.is_empty()
+}
+
+fn strings(v: std.json.Value) -> Option<Vec<str>> {
+    if !v.is_array() { return .None }
+    let out: Vec<str> = []
+    for i in 0..v.len() {
+        let .Some(item) = v.at_view(i) else { return .None }
+        let .Some(s) = item.as_str() else { return .None }
+        out.push(s)
+    }
+    .Some(out)
+}
+
+fn list(definition: std.json.Value, key: str, refusal: str) -> Vec<str> fails { Refused } {
+    let .Some(got) = definition.get_view(key) else { return [] }
+    if got.is_null() { return [] }
+    let .Some(items) = strings(got.to_owned()) else { fail refused("", refusal) }
+    items
+}
+
+fn push_new(mut out: Vec<str>, item: str) {
+    if !out.contains(item) { out.push(item.clone()) }
+}
+
+fn tool_list(definition: std.json.Value, writes: str) -> Vec<str> fails { Refused } {
+    let requested: Vec<str> = []
+    if definition.get_view("tools") is .Some(got) {
+        let .Some(items) = strings(got.to_owned()) else { fail refused("", "tools must be a list of nonempty strings") }
+        requested = items
+    } else {
+        let defaults = if writes == "repo" { "Read,Edit,Write,Glob,Grep,Bash" } else if writes == "task-dir" { "Read,Glob,Grep,Bash,Write" } else { "Read,Glob,Grep" }
+        requested = defaults.split(",")
+    }
+    let out: Vec<str> = []
+    for i in 0..requested.len() {
+        let tool = "${requested[i].trim()}"
+        if tool.is_empty() { fail refused("", "tools must be a list of nonempty strings") }
+        push_new(mut out, tool)
+    }
+    if out.is_empty() { fail refused("ACP_EMPTY_TOOLS", "Claude seat requires at least one tool") }
+    out
+}
+
+/// A bare identifier names a checkout skill; a string with a slash or `.md` suffix is a path.
+fn skill(name: str, host: Host, workdir: str) -> Skill needs { std.sys.Fs } fails { Refused } {
+    if name.is_empty() { fail refused("", "skill must be a nonempty string, got \"\"") }
+    let path = ""
+    if name.contains("/") || name.ends_with(".md") {
+        path = absolute(workdir, name)
+    } else {
+        let root = std.path.join(host.home, "skills")
+        path = absolute(root, "$name/SKILL.md")
+        if !path.starts_with("$root/") { fail refused("", "skill ${std.json.encode(name)} escapes the skills root") }
+    }
+    let file = try {
+        std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.kind == std.sys.FileKind.File
+    } catch { std.sys.IoError { .. } => false }
+    if !file { fail refused("grant-unsupported", "adapter-claude granted skill ${std.json.encode(path)} is not a readable file") }
+    let parts = path.split("/")
+    let last = parts[parts.len() - 1].clone()
+    let dir_name = if last == "SKILL.md" { parts[parts.len() - 2].clone() } else if last.ends_with(".md") { "${last[0..last.len() - 3]}" } else { last }
+    Skill { path, name: dir_name }
+}
+
+fn scout(host: Host) -> str needs { std.sys.Fs } fails { Refused } {
+    let def_path = std.path.join(host.home, "crew/pi/agents/scout.json")
+    let native_path = std.path.join(host.home, "crew/adapters/claude-scout.json")
+    try {
+        let def = std.json.Value.parse(std.sys.Fs.read_text(def_path)?)?
+        let native = std.json.Value.parse(std.sys.Fs.read_text(native_path)?)?
+        let description = str_or(def, "description", "")
+        let prompt = str_or(def, "prompt", "")
+        if str_or(def, "name", "") != "scout" || str_or(native, "name", "") != "scout" || prompt.trim().is_empty() {
+            fail refused("agent-def-invalid", "agent definition scout is invalid at $def_path")
+        }
+        let model = str_or(native, "model", "").split("/")
+        let tools = if native.get_view("tools") is .Some(t) { t.to_owned().encode() } else { "[]" }
+        let denied = if native.get_view("disallowedTools") is .Some(t) { t.to_owned().encode() } else { "[]" }
+        "{\"scout\":{\"description\":${std.json.encode(description)},\"prompt\":${std.json.encode(prompt)},\"tools\":$tools,\"disallowedTools\":$denied,\"model\":${std.json.encode(model[model.len() - 1].clone())}}}"
+    } catch {
+        std.sys.IoError { .. } => fail refused("agent-def-invalid", "agent definition scout is unreadable at $def_path"),
+        std.Malformed { .. } => fail refused("agent-def-invalid", "agent definition scout is unreadable at $def_path"),
+        std.json.Bad { .. } => fail refused("agent-def-invalid", "agent definition scout is unparseable at $def_path"),
+        _ => ?,
+    }
+}
+
+/// Every check that comes before a seat: a refusal here starts no process and writes nothing.
+pub fn preflight(req: Request, host: Host) -> Plan needs { std.sys.Fs } fails { Refused } {
+    if !req.definition.is_object() { fail refused("", "definition must be an object") }
+    let agent = str_or(req.definition, "agent", "")
+    if agent != "claude" { fail refused("", "unsupported agent: ${if agent.is_empty() { "undefined" } else { agent }}") }
+    if req.cwd.is_empty() { fail refused("", "cwd must be a nonempty string") }
+    if req.session_file.is_empty() { fail refused("", "sessionFile must be a nonempty string") }
+    if req.prompt.is_none() { fail refused("", "prompt must be a string") }
+    let model = str_or(req.definition, "model", "")
+    let parts = model.split("/")
+    if parts.len() != 2 || !made_of(parts[0].clone(), "-", false) || !made_of(parts[1].clone(), "._-", true) {
+        fail refused("", "model must be provider/id, got ${std.json.encode(model)}")
+    }
+    let effort = str_or(req.definition, "effort", "")
+    if !one_of(effort, ["low", "medium", "high", "xhigh", "max"]) {
+        fail refused("", "effort must be one of low, medium, high, xhigh, max, got ${std.json.encode(effort)}")
+    }
+    let role = "seat"
+    if req.definition.get_view("role") is .Some(r) {
+        role = r.as_str() ?? ""
+        if !one_of(role, ["lead", "planner", "builder", "reviewer", "tech-lead"]) {
+            fail refused("", "unknown role ${r.to_owned().encode()}")
+        }
+    }
+    let wait_s: u64 = 2400
+    if req.definition.get_view("wait_s") is .Some(w) {
+        let given = w.as_u64() ?? 0
+        if given == 0 || given > 9007199254740991 { fail refused("", "wait_s must be a positive safe integer, got ${w.to_owned().encode()}") }
+        wait_s = given
+    }
+    let declared = str_or(req.definition, "writes", "")
+    let writes = if declared == "repo" || declared == "task-dir" { declared.clone() } else { "none" }
+    let workdir = absolute(host.base, req.cwd)
+    let claude_acp = binary("claude ACP", req.binaries, "claudeAcp", "claude-agent-acp", host.env)?
+    let claude = binary("claude", req.binaries, "claude", "claude", host.env)?
+    let tools = tool_list(req.definition, writes)?
+
+    let names = list(req.definition, "skills", "skills must be a list of skill names or paths")?
+    let extensions = list(req.definition, "extensions", "extensions must be a list of extension names")?
+    let skills: Vec<Skill> = []
+    let seen: Vec<str> = []
+    let readgate = false
+    let fff: Option<str> = .None
+    let subagent = false
+    let unsupported: Vec<str> = []
+    for i in 0..extensions.len() {
+        let name = extensions[i].clone()
+        if name == "readgate" {
+            readgate = true
+        } else if name == "fff" {
+            let .Some(bin) = on_path("fff-mcp", host.env) else {
+                fail refused("extension-missing", "seat $role: fff MCP server binary \"fff-mcp\" was not found on an absolute PATH directory")
+            }
+            fff = .Some(bin)
+        } else if name == "subagent" {
+            subagent = true
+        } else if letters(name) {
+            let path = std.path.join(host.home, "crew/pi/extensions/$name.ts")
+            let there = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+            if !there { fail refused("extension-missing", "seat $role extension grant expected an existing checkout-relative path, found missing, at $path") }
+            unsupported.push(name)
+        } else {
+            fail refused("unknown-grant", "seat $role has unregistered extension ${std.json.encode(name)}")
+        }
+    }
+    let agents: Option<str> = .None
+    if subagent { agents = .Some(scout(host)?) }
+    let advisor = req.definition.get_view("advisor") is .Some(a) && !a.is_null()
+    for i in 0..names.len() {
+        let found = skill(names[i].clone(), host, workdir)?
+        let key = found.name.lower()
+        if seen.contains(key) {
+            fail refused("grant-unsupported", "adapter-claude cannot materialise duplicate skill name ${std.json.encode(found.name)}")
+        }
+        seen.push(key)
+        skills.push(found)
+    }
+    if !unsupported.is_empty() || advisor {
+        fail refused("grant-unsupported", "adapter-claude cannot express grants [${std.text.join(unsupported, ", ")}] advisor=$advisor — refusing to boot a silently weaker seat")
+    }
+    let deny = if writes == "task-dir" { "Edit,NotebookEdit" } else { "" }
+    if fff.is_some() { deny = if deny.is_empty() { "Glob,Grep" } else { "$deny,Glob,Grep" } }
+    let .Some(found) = on_path("node", host.env) else { fail refused("ACP_BINARY_MISSING", "Node executable is unavailable: \"node\" was not found on an absolute PATH directory") }
+    let node = try { std.sys.Fs.resolve(found)? } catch { std.sys.IoError { .. } => found.clone() }
+    let task_dir: Option<str> = .None
+    if !req.task_dir.is_empty() { task_dir = .Some(absolute(host.base, req.task_dir)) }
+    Plan {
+        role, writes, wait_s, effort, workdir, claude_acp, claude, node, tools, skills, readgate, fff, agents, deny, task_dir,
+        model: parts[1].clone(),
+        session_file: absolute(host.base, req.session_file),
+    }
+}
+
+fn copy_tree(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(to)?
+    for entry in std.sys.Fs.list(from)? {
+        let source = std.path.join(from, entry.name)
+        let dest = std.path.join(to, entry.name)
+        if entry.kind == std.sys.FileKind.Dir {
+            copy_tree(source, dest)?
+        } else if entry.kind == std.sys.FileKind.Symlink {
+            // A relative target is resolved against the source folder, as Node's cpSync does.
+            let target = std.sys.Fs.read_link(source)?
+            if !target.starts_with("/") { target = "$from/$target" }
+            std.sys.Fs.symlink(target, dest)?
+        } else {
+            let _ = std.sys.Fs.copy_file(source, dest)?
+        }
+    }
+}
+
+/// The skills plugin, written inside the seat's own fresh runtime.
+fn write_skills(plan: Plan, runtime: str) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let root = "$runtime/claude-skills/${plan.role}"
+    for i in 0..plan.skills.len() {
+        let dest = "$root/skills/${plan.skills[i].name}"
+        let source = plan.skills[i].path.clone()
+        if source.ends_with("/SKILL.md") {
+            copy_tree("${source[0..source.len() - 9]}", dest)?
+        } else {
+            std.sys.Fs.make_dir_all(dest)?
+            let _ = std.sys.Fs.copy_file(source, "$dest/SKILL.md")?
+        }
+        if !std.sys.Fs.exists("$dest/SKILL.md")? {
+            fail refused("grant-unsupported", "adapter-claude skills not materialised at ${std.json.encode("$dest/SKILL.md")} — refusing to boot a silently weaker seat")
+        }
+    }
+    std.sys.Fs.make_dir_all("$root/.claude-plugin")?
+    std.sys.write_text("$root/.claude-plugin/plugin.json", "{\n  \"name\": \"crew-skills-${plan.role}\",\n  \"version\": \"0.0.0\",\n  \"description\": \"Crew skills for the ${plan.role} seat\",\n  \"author\": {\n    \"name\": \"crew\"\n  }\n}")?
+}
+
+fn json_list(items: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for i in 0..items.len() { out.push(std.json.encode(items[i].clone())) }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// The inherited environment with `overrides` applied; `.None` removes a name. As in Node, the pi
+/// seat keys are never inherited.
+fn environment(inherited: Vec<(str, str)>, overrides: Vec<(str, Option<str>)>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..inherited.len() {
+        let overridden = inherited[i].0 == "CREW_PI_AGENTS" || inherited[i].0.starts_with("CREW_ADVISOR")
+        for j in 0..overrides.len() {
+            if overrides[j].0 == inherited[i].0 { overridden = true }
+        }
+        if !overridden { out.push("${inherited[i].0}=${inherited[i].1}") }
+    }
+    for j in 0..overrides.len() {
+        if overrides[j].1 is .Some(value) { out.push("${overrides[j].0}=$value") }
+    }
+    out
+}
+
+fn set(mut vars: Vec<(str, Option<str>)>, name: str, value: str) {
+    vars.push((name.clone(), .Some(value.clone())))
+}
+
+/// Writes the runtime's files and returns the launch. `journal` is the canonical lane journal.
+pub fn launch(plan: Plan, req: Request, host: Host, runtime: str, journal: str) -> Launch
+needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let prompt_file = "$runtime/system.md"
+    std.sys.write_text(prompt_file, "")?
+    if !plan.skills.is_empty() { write_skills(plan, runtime)? }
+    let adapters = std.path.join(host.home, "crew/adapters")
+    let issued = if req.return_path.starts_with("/") { req.return_path.clone() } else { "" }
+    let warn = !issued.is_empty() && plan.role == "builder" && req.partial_return_eligible
+    let bash_ms = "${plan.wait_s}000"
+
+    let vars: Vec<(str, Option<str>)> = []
+    set(mut vars, "CREW_ROLE", plan.role)
+    if plan.task_dir is .Some(dir) { set(mut vars, "CREW_TASK_DIR", dir) }
+    set(mut vars, "CREW_SCOUT_TURN_ID", if plan.task_dir.is_some() { req.turn_id.clone() } else { "" })
+    let session_parts = plan.session_file.split("/")
+    set(mut vars, "CREW_PARENT_RECORDING", session_parts[session_parts.len() - 1].clone())
+    set(mut vars, "CREW_READ_ONLY", if plan.writes == "repo" { "0" } else { "1" })
+    set(mut vars, "CREW_READ_ONLY_ROOT", plan.workdir)
+    set(mut vars, "CREW_READ_ONLY_NODE", plan.node)
+    set(mut vars, "CREW_READ_ONLY_HOOK", "$adapters/claude-readonly.mjs")
+    set(mut vars, "CLAUDE_CODE_EXECUTABLE", plan.claude)
+    set(mut vars, "CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1")
+    set(mut vars, "CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1")
+    set(mut vars, "CREW_FFF", if plan.fff.is_some() { "1" } else { "0" })
+    set(mut vars, "CREW_FFF_NODE", if plan.fff.is_some() { plan.node.clone() } else { "" })
+    set(mut vars, "CREW_FFF_HOOK", if plan.fff.is_some() { "$adapters/adapter-claude.mjs" } else { "" })
+    set(mut vars, "CREW_SCOUT", if plan.agents.is_some() { "1" } else { "0" })
+    if plan.agents.is_some() {
+        set(mut vars, "CREW_SCOUT_NODE", plan.node)
+        set(mut vars, "CREW_SCOUT_HOOK", "$adapters/adapter-claude.mjs")
+    }
+    set(mut vars, "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1")
+    set(mut vars, "BASH_DEFAULT_TIMEOUT_MS", bash_ms)
+    set(mut vars, "BASH_MAX_TIMEOUT_MS", bash_ms)
+    set(mut vars, "CREW_CLAUDE_TURN_RETURN", issued)
+    set(mut vars, "CREW_CLAUDE_TURN_STATE", if issued.is_empty() { "" } else { runtime.clone() })
+    set(mut vars, "CREW_CLAUDE_TURN_JOURNAL", if issued.is_empty() { "" } else { journal.clone() })
+    set(mut vars, "CREW_CLAUDE_TURN_NODE", if issued.is_empty() { "" } else { plan.node.clone() })
+    set(mut vars, "CREW_CLAUDE_TURN_HOOK", if issued.is_empty() { "" } else { "$adapters/claude-turn-hooks.mjs" })
+    set(mut vars, "CREW_CLAUDE_TURN_WARN", if warn { "1" } else { "0" })
+    let window: Option<str> = .None
+    if plan.role == "builder" { window = .Some("233000") }
+    vars.push(("CLAUDE_CODE_AUTO_COMPACT_WINDOW", window))
+    if plan.readgate {
+        let state = "$runtime/readgate.jsonl"
+        std.sys.write_text(state, "")?
+        let brief = ""
+        let plan_file = ""
+        if plan.role == "builder" && req.brief_text is .Some(content) {
+            brief = "$runtime/brief.md"
+            std.sys.write_text(brief, content)?
+            if !req.plan_path.is_empty() {
+                plan_file = absolute(plan.task_dir.clone() ?? plan.workdir.clone(), req.plan_path)
+            }
+        }
+        set(mut vars, "CREW_READGATE_STATE", state)
+        set(mut vars, "CREW_READGATE_NODE", plan.node)
+        set(mut vars, "CREW_READGATE_HOOK", "$adapters/claude-readgate.mjs")
+        // `CREW_TASK_DIR` comes from the seat's own values only.
+        if plan.task_dir.is_none() { set(mut vars, "CREW_TASK_DIR", "") }
+        set(mut vars, "CREW_READGATE_BRIEF", brief)
+        set(mut vars, "CREW_READGATE_PLAN", plan_file)
+    } else {
+        set(mut vars, "CREW_READGATE_STATE", "")
+    }
+
+    let allowed: Vec<str> = []
+    for i in 0..plan.tools.len() {
+        for part in plan.tools[i].split(",") {
+            if !part.is_empty() { push_new(mut allowed, part.clone()) }
+        }
+    }
+    if plan.fff.is_some() {
+        for tool in ["mcp__fff__find_files", "mcp__fff__grep", "mcp__fff__multi_grep"] { push_new(mut allowed, "$tool") }
+    }
+    if plan.agents.is_some() { push_new(mut allowed, "Agent") }
+    if !plan.skills.is_empty() {
+        let kept: Vec<str> = []
+        for i in 0..allowed.len() { if allowed[i] != "Skill" { kept.push(allowed[i].clone()) } }
+        kept.push("Skill")
+        allowed = kept
+    }
+    // Ask before every file change, and before Bash for a seat that may not write the worktree.
+    let unasked: Vec<str> = []
+    let has_bash = false
+    for i in 0..allowed.len() {
+        let head = allowed[i].split("(")
+        let name = "${head[0].trim()}"
+        if name == "Bash" { has_bash = true }
+        if !one_of(name, ["Write", "Edit", "NotebookEdit"]) && (name != "Bash" || plan.writes == "repo") {
+            unasked.push(allowed[i].clone())
+        }
+    }
+    let denied: Vec<str> = []
+    for part in plan.deny.split(",") {
+        let name = "${part.trim()}"
+        if !name.is_empty() { push_new(mut denied, name) }
+    }
+    if plan.fff.is_none() { push_new(mut denied, "mcp__*") }
+
+    let options = "{\"model\":${std.json.encode(plan.model)},\"settingSources\":[],\"settings\":${std.json.encode("$adapters/claude-seat.settings.json")}"
+    if plan.fff is .Some(bin) { options.push(",\"mcpServers\":{\"fff\":{\"command\":${std.json.encode(bin)},\"args\":[]}}") }
+    if plan.agents is .Some(agents) { options.push(",\"agents\":$agents") }
+    options.push(",\"strictMcpConfig\":true,\"allowedTools\":${json_list(unasked)},\"tools\":${json_list(allowed)}")
+    if !plan.skills.is_empty() {
+        options.push(",\"plugins\":[{\"type\":\"local\",\"path\":${std.json.encode("$runtime/claude-skills/${plan.role}")}}]")
+    }
+    let writable: Vec<str> = []
+    if plan.writes != "none" && plan.task_dir is .Some(dir) { writable.push(dir.clone()) }
+    options.push(",\"disallowedTools\":${json_list(denied)},\"additionalDirectories\":${json_list(writable)},\"extraArgs\":{\"effort\":${std.json.encode(plan.effort)},\"append-system-prompt-file\":${std.json.encode(prompt_file)}}}")
+
+    let guidance = ""
+    if plan.readgate {
+        guidance.push("\n\nReadgate is active: whole-file reads and cat/head/tail of large files are refused; use a ranged read instead.")
+        if plan.fff.is_some() { guidance.push(" Direct grep/rg/find/fd searches are refused; use mcp__fff__grep or mcp__fff__find_files instead.") }
+    }
+    if plan.agents.is_some() { guidance.push("\n\nThe Agent tool spawns only subagent_type: \"scout\"; other types are refused.") }
+    if plan.writes != "repo" && has_bash { guidance.push("\n\n${READ_ONLY_BASH_NOTE.trim()}") }
+
+    Launch {
+        program: plan.claude_acp.clone(),
+        env: environment(host.env, vars),
+        session_params: "{\"cwd\":${std.json.encode(plan.workdir)},\"mcpServers\":[],\"_meta\":{\"claudeCode\":{\"options\":$options},\"systemPrompt\":${std.json.encode(SYSTEM_PROMPT)}}}",
+        guidance,
+    }
+}

@@ -72,6 +72,7 @@ pub struct Record {
     pub pid: u64
     pub started_at: Option<i64>
     pub identity: Identity
+    pub rebase: bool = false
 }
 
 fn all_digits(s: str) -> bool {
@@ -116,25 +117,29 @@ pub fn parse(text: str) -> Option<Record> {
     if pid == 0 { return .None }
     let at = end
     let started_at: Option<i64> = .None
+    let rebase = false
     if at + 1 < text.len() && text.byte(at) == ' ' && std.text.is_ascii_digit(text.byte(at + 1)) {
         let stop = digit_run(text, at + 1)
         let .Some(n) = safe(text[at + 1..stop].clone()) else { return .None }
         started_at = .Some(n.to_i64())
         at = stop
-        if text[at..text.len()].clone().starts_with(" rebase") { at += 7 }
+        if text[at..text.len()].clone().starts_with(" rebase") {
+            rebase = true
+            at += 7
+        }
     }
     let rest = text[at..text.len()].clone()
-    if rest == "" || rest == "\n" { return .Some(Record { pid, started_at, identity: .Absent }) }
+    if rest == "" || rest == "\n" { return .Some(Record { pid, started_at, identity: .Absent, rebase }) }
     if rest.starts_with(" linux=") && rest.ends_with("\n") {
         let value = rest[7..rest.len() - 1].clone()
-        if value == "unknown" { return .Some(Record { pid, started_at, identity: .Unknown }) }
+        if value == "unknown" { return .Some(Record { pid, started_at, identity: .Unknown, rebase }) }
         let parts = value.split(":")
         if parts.len() == 2 && is_hex_dash(parts[0].clone()) && all_digits(parts[1].clone()) {
-            return .Some(Record { pid, started_at, identity: .Known { boot: parts[0].clone(), ticks: parts[1].clone() } })
+            return .Some(Record { pid, started_at, identity: .Known { boot: parts[0].clone(), ticks: parts[1].clone() }, rebase })
         }
     }
     if rest == " " || (rest.starts_with(" l") && !rest.contains("\n")) {
-        return .Some(Record { pid, started_at, identity: .Unknown })
+        return .Some(Record { pid, started_at, identity: .Unknown, rebase })
     }
     .None
 }
@@ -191,6 +196,22 @@ pub fn current(pid: u64) -> Identity needs { ProbeIo } {
     let trimmed = boot.trim().clone()
     if !is_boot_id(trimmed) { return .Unknown }
     .Known { boot: trimmed, ticks }
+}
+
+/// The `run.pid` text that names process `pid`, as `pidRecord` in `crew/run-pid.mjs` writes it: its
+/// start time when `ps` tells it, and on Linux its identity.
+pub fn own_record(pid: u64) -> str needs { ProbeIo } {
+    let out = "$pid"
+    if ProbeIo.ps(pid, PS_TIMEOUT_MS) is .Some(text) {
+        if lstart_ms(text) is .Some(at) { out = "$out $at" }
+    }
+    if ProbeIo.platform() is .Linux {
+        out = match current(pid) {
+            .Known { boot, ticks } => "$out linux=$boot:$ticks",
+            _ => "$out linux=unknown",
+        }
+    }
+    "$out\n"
 }
 
 /// Milliseconds since the epoch of `lstart` in the C locale and UTC, as `Mon Dec 29 10:11:12 2026`.

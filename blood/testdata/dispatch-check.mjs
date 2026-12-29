@@ -48,7 +48,7 @@ const USAGE = [
   ['viz', '--bogus'], ['where', 'extra'], ['update', '--bogus'], ['update', '--force', '--force'],
 ]
 
-const PORTED = ['lanes', 'wait']
+const PORTED = ['pause', 'lanes', 'wait', 'steps', 'record-pr', 'leftovers', 'inbox']
 
 // A node that only records that it was started.
 const trip = join(scratch, 'tripped')
@@ -65,7 +65,7 @@ async function main() {
     if (PORTED.includes(args[0])) assert.deepEqual(run(binary, args, { env: noNode }), node, args.join(' '))
     else refusal(run(binary, args, { env: noNode }), 1, new RegExp(`^crew ${args[0]}: not ported`))
   }
-  for (const args of [[], [''], ['boot'], ['a"b\\c\n\t\r\b\f\u0001\u001f\u007f é \u2028']]) {
+  for (const args of [[], [''], ['boot'], ['handshake'], ['a"b\\c\n\t\r\b\f\u0001\u001f\u007f é \u2028']]) {
     const node = run(process.execPath, [join(checkout, 'bin/crew.mjs'), ...args], { env: { CREW_HOME: checkout } })
     assert.equal(node.status, 2)
     for (const env of [noNode, { PATH: join(scratch, 'tripwire'), CREW_HOME: join(scratch, 'absent') }]) {
@@ -78,14 +78,68 @@ async function main() {
   const task = dir('ported', '.crew', 'dt-one', 'one', 'task')
   file(join(task, '..', 'crew.json'), '{"members":{"planner":{"agent":"pi"}}}')
   file(join(task, 'lean.json'), '{"id":"one"}')
-  file(join(task, 'journal.jsonl'), '{"event":"verdict","stage":"build","status":"done"}\n')
-  for (const args of [['lanes'], ['wait', 'one']]) {
+  file(join(task, 'journal.jsonl'), `{"event":"verdict","stage":"build","status":"done","at":${Date.now() - 60_000}}\n`)
+  for (const args of [['lanes'], ['wait', 'one'], ['steps'], ['steps', '--json']]) {
     const env = { HOME: join(scratch, 'ported') }
     const node = run(process.execPath, [join(checkout, 'bin/crew.mjs'), ...args], { env })
     assert.equal(node.status, 0, String(node.stderr))
     assert.deepEqual(run(binary, args, { env: { ...noNode, ...env } }), node, args.join(' '))
   }
+  // `inbox` reads its sources without Node, and takes the checkout's `.env.local` under what is exported.
+  const stubs = dir('stubs')
+  chmodSync(file(join(stubs, 'claude'), "#!/bin/sh\necho '[]'\n"), 0o755)
+  const inbox = { ...noNode, PATH: `${stubs}${delimiter}${noNode.PATH}${delimiter}/usr/bin${delimiter}/bin`, HOME: join(scratch, 'ported') }
+  const listed = run(binary, ['inbox', '--json'], { env: inbox })
+  assert.equal(listed.status, 0, String(listed.stderr))
+  assert.ok(JSON.parse(listed.stdout).sources.every((source) => source.readable), String(listed.stdout))
+  const settings = dir('settings')
+  file(join(settings, '.env.local'), 'DEVTEAM_INBOX_REMOTE_TIMEOUT_MS=0\n')
+  refusal(run(binary, ['inbox'], { env: { ...inbox, CREW_HOME: settings } }), 2, /DEVTEAM_INBOX_REMOTE_TIMEOUT_MS/)
+  assert.equal(run(binary, ['inbox'], { env: { ...inbox, CREW_HOME: settings, DEVTEAM_INBOX_REMOTE_TIMEOUT_MS: '5' } }).status, 0)
+  assert.match(String(run(binary, ['inbox'], { env: { ...inbox, CREW_HOME: join(scratch, 'absent') } }).stderr), /\.env\.local was not read: no crew home at .*absent/)
+  // A `claude` that cannot be run is not reported as missing.
+  const blocked = dir('blocked')
+  file(join(blocked, 'claude'), '')
+  const unrunnable = { ...inbox, PATH: `${blocked}${delimiter}${noNode.PATH}` }
+  const reported = run(binary, ['inbox', '--json'], { env: unrunnable })
+  const byNode = run(process.execPath, [join(checkout, 'bin/crew.mjs'), 'inbox', '--json'], { env: { ...unrunnable, CREW_HOME: checkout } })
+  const reasons = (out) => JSON.parse(out.stdout).sources.map((source) => source.reason)
+  assert.deepEqual(reasons(reported), reasons(byNode))
+  assert.match(String(reported.stdout), /could not run: EACCES/)
+  // record-pr writes the row Node writes, but for the time it measures.
+  const journal = join(task, 'journal.jsonl')
+  const stopped = '{"event":"verdict","stage":"build","status":"stopped"}\n'
+  const record = (cmd, argv, env) => {
+    writeFileSync(journal, stopped)
+    const out = run(cmd, [...argv, 'record-pr', 'one', '--pr', 'https://github.com/o/r/pull/1'], { env: { HOME: join(scratch, 'ported'), ...env } })
+    assert.equal(out.status, 0, String(out.stderr))
+    return { ...out, journal: readFileSync(journal, 'utf8').replace(/"at":\d+/, '"at":0') }
+  }
+  assert.deepEqual(record(binary, [], noNode), record(process.execPath, [join(checkout, 'bin/crew.mjs')]))
+  // A pause of a lane this process stands for, which Node's listing then shows.
+  const live = dir('paused', '.crew', 'dt-one', 'one', 'task')
+  file(join(live, '..', 'crew.json'), '{"members":{"planner":{"agent":"pi"}}}')
+  file(join(live, 'lean.json'), '{"id":"one"}')
+  file(join(live, 'journal.jsonl'), '{"event":"stage-start","stage":"build"}\n')
+  file(join(live, 'run.pid'), `${process.pid}\n`)
+  const invocation = dir('paused', '.crew', 'dt-one', 'one', 'task', 'pause-00000000-0000-0000-0000-000000000000')
+  file(join(invocation, 'invocation.json'), JSON.stringify({ pid: process.pid }))
+  const paused = { HOME: join(scratch, 'paused') }
+  const asked = run(binary, ['pause', 'one'], { env: { ...noNode, ...paused } })
+  assert.equal(asked.status, 0, String(asked.stderr))
+  assert.match(readFileSync(join(invocation, 'request'), 'utf8'), /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z\n$/)
+  assert.deepEqual(run(process.execPath, [join(checkout, 'bin/crew.mjs'), 'pause', 'one'], { env: paused }), asked)
+  assert.match(String(run(process.execPath, [join(checkout, 'bin/crew.mjs'), 'lanes'], { env: paused }).stdout), /\(pause requested\)/)
   assert.equal(existsSync(trip), false, 'a ported verb started node')
+
+  const repo = dir('leftovers-repo')
+  assert.equal(run('/usr/bin/git', ['init', '-q'], { at: repo }).status, 0)
+  assert.equal(run('/usr/bin/git', ['remote', 'add', 'origin', 'https://github.com/o/r.git'], { at: repo }).status, 0)
+  // The tripwire is not on this PATH: the verb starts git, so it needs the system's folders.
+  const home = { HOME: join(scratch, 'ported') }
+  const leftovers = run(process.execPath, [join(checkout, 'bin/crew.mjs'), 'leftovers'], { env: home, at: repo })
+  assert.equal(leftovers.status, 0, String(leftovers.stderr))
+  assert.deepEqual(run(binary, ['leftovers'], { env: { ...home, CREW_NO_NODE: '1' }, at: repo }), leftovers)
 
   // Arguments, cwd, environment, stdin, both outputs and the exit code pass through.
   const echo = dir('echo')
@@ -174,17 +228,40 @@ console.log(process.pid)
   }
 }
 
+// One claude seat turn against the replay agent, and a refusal that spawns nothing. The fake home's
+// bin/crew.mjs trips if either is handed to Node.
+function seatTurn(doubles) {
+  const home = dir('seat', 'home')
+  const ran = join(scratch, 'seat', 'dispatched')
+  file(join(home, 'bin/crew.mjs'), `import { writeFileSync } from 'node:fs'\nwriteFileSync(${JSON.stringify(ran)}, '')\n`)
+  const task = dir('seat', 'task')
+  const sessionFile = join(task, 'lean', 'turn.jsonl')
+  const request = (agent) => file(join(scratch, 'seat', `${agent}.json`), JSON.stringify({
+    definition: { agent, model: 'anthropic/x', effort: 'low', role: 'builder', writes: 'repo', wait_s: 20 },
+    cwd: dir('seat', 'work'), taskDir: task, prompt: 'hi', sessionFile,
+    binaries: { claudeAcp: join(doubles, 'seat-replay.mjs'), claude: process.execPath },
+  }))
+  const env = { CREW_HOME: home, CREW_NO_NODE: '1', SEAT_FIXTURE: join(checkout, 'test/fixtures/acp/claude-turn.ndjson') }
+  const refused = run(binary, ['seat-turn', request('pi')], { env })
+  assert.equal(refused.status, 1, String(refused.stderr))
+  assert.equal(JSON.parse(refused.stdout).message, 'unsupported agent: pi')
+  assert.equal(existsSync(sessionFile), false, 'a refused agent started a seat')
+  const out = run(binary, ['seat-turn', request('claude')], { env })
+  assert.equal(out.status, 0, `${out.stdout}${out.stderr}`)
+  assert.equal(JSON.parse(out.stdout).stopReason, 'end_turn')
+  assert.equal(existsSync(sessionFile), true)
+  assert.equal(existsSync(ran), false, 'seat-turn started the Node CLI')
+}
+
 function spikes() {
   const env = { CREW_NO_NODE: '1' }
-  for (const args of [['handshake'], ['pi-turn', 'hello']]) {
+  for (const args of [['seat-turn'], ['seat-turn', 'a', 'b'], ['pi-turn', 'hello']]) {
     const out = run(binary, args, { env })
     assert.equal(out.status, 2)
-    assert.match(String(out.stderr), /^usage: crew handshake/)
+    assert.match(String(out.stderr), /^usage: crew seat-turn/)
   }
   const doubles = join(checkout, 'blood/testdata')
-  const shake = run(binary, ['handshake', process.execPath, join(doubles, 'replay-agent.mjs'), join(checkout, 'test/fixtures/acp/pi-handshake.ndjson')], { env })
-  assert.equal(shake.status, 0, String(shake.stderr))
-  assert.equal(JSON.parse(shake.stdout).protocolVersion, 1)
+  seatTurn(doubles)
   const turn = run(binary, ['pi-turn', 'hello', process.execPath, join(doubles, 'pi-double.mjs'), 'turn'], { env })
   assert.equal(turn.status, 0, String(turn.stderr))
   assert.equal(JSON.parse(turn.stdout).aborted, false)

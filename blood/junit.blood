@@ -1,0 +1,354 @@
+/// The JUnit reader of `crew/proof.mjs` (ADR-058). A report is validated as a whole before any
+/// result is read, so a truncated one never proves green. DTDs are refused.
+namespace crew.junit
+
+/// One testcase. `outcome` is `green`, `red`, or why it is neither.
+pub struct Case {
+    name: str
+    classname: str
+    outcome: str
+}
+
+/// One piece of markup. `name` is empty for a comment, CDATA section or instruction.
+struct Tag {
+    name: str
+    end: bool
+    empty: bool
+    keys: Vec<str>
+    values: Vec<str>
+}
+
+@derive(Copy)
+struct Invalid {}
+
+priv fn markup(name: str, end: bool, empty: bool) -> Tag {
+    Tag { name: name.clone(), end, empty, keys: [], values: [] }
+}
+
+fn space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 13 || b == 10
+}
+
+fn name_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == ':'
+}
+
+fn name_char(b: u8) -> bool {
+    name_start(b) || (b >= '0' && b <= '9') || b == '.' || b == '-'
+}
+
+fn at(s: str, i: u64) -> u8 {
+    if i < s.len() { s.byte(i) } else { 0 }
+}
+
+fn part(s: str, from: u64, to: u64) -> str {
+    s[from..to].clone()
+}
+
+fn skip_space(s: str, from: u64) -> u64 {
+    let i = from
+    while space(at(s, i)) { i += 1 }
+    i
+}
+
+fn skip_name(s: str, from: u64) -> u64 {
+    if !name_start(at(s, from)) { return from }
+    let i = from + 1
+    while name_char(at(s, i)) { i += 1 }
+    i
+}
+
+fn find(s: str, what: str, from: u64) -> u64 fails { Invalid } {
+    try {
+        s.find_from(what, from)?
+    } catch {
+        NotFound => fail Invalid {},
+    }
+}
+
+fn xml_char(c: u32) -> bool {
+    c == 9 || c == 10 || c == 13 || (c >= 0x20 && c <= 0xd7ff) || (c >= 0xe000 && c <= 0xfffd) || (c >= 0x10000 && c <= 0x10ffff)
+}
+
+/// The character a reference `&body;` names, or `.None` when it names none.
+fn reference(body: str) -> Option<str> {
+    if body == "amp" { return .Some("&") }
+    if body == "lt" { return .Some("<") }
+    if body == "gt" { return .Some(">") }
+    if body == "quot" { return .Some("\"") }
+    if body == "apos" { return .Some("'") }
+    if at(body, 0) != '#' { return .None }
+    let hex = at(body, 1) == 'x'
+    let from: u64 = if hex { 2 } else { 1 }
+    if from >= body.len() { return .None }
+    let code: u64 = 0
+    for i in from..body.len() {
+        let b = body.byte(i)
+        let digit: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if hex && b >= 'a' && b <= 'f' {
+            (b - 'a').to_u64() + 10
+        } else if hex && b >= 'A' && b <= 'F' {
+            (b - 'A').to_u64() + 10
+        } else {
+            return .None
+        }
+        code = code * (if hex { 16 } else { 10 }) + digit
+        if code > 0x10ffff { return .None }
+    }
+    let c = code.to_u32()
+    if !xml_char(c) { return .None }
+    let out = std.bytes.Bytes.new()
+    if code < 0x80 {
+        out.push_byte(code.to_u8())
+    } else if code < 0x800 {
+        out.push_byte((0xc0 + code / 64).to_u8())
+        out.push_byte((0x80 + code % 64).to_u8())
+    } else if code < 0x10000 {
+        out.push_byte((0xe0 + code / 4096).to_u8())
+        out.push_byte((0x80 + code / 64 % 64).to_u8())
+        out.push_byte((0x80 + code % 64).to_u8())
+    } else {
+        out.push_byte((0xf0 + code / 262144).to_u8())
+        out.push_byte((0x80 + code / 4096 % 64).to_u8())
+        out.push_byte((0x80 + code / 64 % 64).to_u8())
+        out.push_byte((0x80 + code % 64).to_u8())
+    }
+    .Some(std.sys.decode_utf8_lossy(out.view_of().to_vec()))
+}
+
+/// Text or an attribute value with its references resolved. In an attribute a literal line end,
+/// tab or newline reads as a space; a referenced one stays itself.
+fn decode(s: str, attribute: bool) -> str fails { Invalid } {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '&' {
+            let end = find(s, ";", i + 1)?
+            let .Some(c) = reference(part(s, i + 1, end)) else { fail Invalid {} }
+            out.push_str(c)
+            i = end + 1
+            continue
+        }
+        if attribute && (b == 9 || b == 10 || b == 13) {
+            if b == 13 && at(s, i + 1) == 10 { i += 1 }
+            out.push_byte(32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    std.sys.decode_utf8_lossy(out.view_of().to_vec())
+}
+
+/// The quoted value starting at `from` (after spaces and `=`), and where it ends.
+fn quoted(s: str, from: u64) -> (str, u64) fails { Invalid } {
+    let i = skip_space(s, from)
+    if at(s, i) != '=' { fail Invalid {} }
+    i = skip_space(s, i + 1)
+    let quote = at(s, i)
+    if quote != '"' && quote != '\'' { fail Invalid {} }
+    let end = find(s, if quote == '"' { "\"" } else { "'" }, i + 1)?
+    (part(s, i + 1, end), end + 1)
+}
+
+/// `<?xml version="1.0" encoding="utf-8" standalone="yes"?>`, the last two optional.
+fn declaration(tag: str) -> bool fails { Invalid } {
+    let i: u64 = 5
+    let next: u64 = 0
+    let names = ["version", "encoding", "standalone"].to_vec()
+    loop {
+        let after = skip_space(tag, i)
+        if after + 2 == tag.len() { return next > 0 }
+        if after == i { return false }
+        let end = skip_name(tag, after)
+        let key = part(tag, after, end)
+        while next < 3 && names[next] != key {
+            if next == 0 { return false }
+            next += 1
+        }
+        if next == 3 { return false }
+        let (value, stop) = quoted(tag, end)?
+        let ok = if next == 0 {
+            value == "1.0"
+        } else if next == 1 {
+            crew.onboard_record.lower(value) == "utf-8"
+        } else {
+            value == "yes" || value == "no"
+        }
+        if !ok { return false }
+        next += 1
+        i = stop
+    }
+}
+
+fn suite(name: str) -> bool {
+    name == "testsuite" || name == "testsuites"
+}
+
+fn tokens(xml: str) -> Vec<Tag> fails { Invalid } {
+    for c in xml.chars() {
+        if !xml_char(c) { fail Invalid {} }
+    }
+    let stack: Vec<str> = []
+    let tags: Vec<Tag> = []
+    let pos: u64 = 0
+    let roots: u64 = 0
+    while pos < xml.len() {
+        let next = xml.find_from("<", pos) catch { NotFound => xml.len() }
+        let text = part(xml, pos, next)
+        if stack.len() == 0 && skip_space(text, 0) != text.len() { fail Invalid {} }
+        if text.contains("]]>") { fail Invalid {} }
+        let _ = decode(text, false)?
+        if next >= xml.len() { break }
+        let rest = part(xml, next, xml.len())
+        if rest.starts_with("<!--") {
+            let end = find(xml, "-->", next + 4)?
+            if part(xml, next + 4, end + 1).contains("--") { fail Invalid {} }
+            tags.push(markup("", false, true))
+            pos = end + 3
+        } else if rest.starts_with("<![CDATA[") {
+            if stack.len() == 0 { fail Invalid {} }
+            tags.push(markup("", false, true))
+            pos = find(xml, "]]>", next + 9)? + 3
+        } else if rest.starts_with("<?") {
+            let end = find(xml, "?>", next + 2)?
+            let tag = part(xml, next, end + 2)
+            let stop = skip_name(tag, 2)
+            if stop == 2 || (stop + 2 != tag.len() && !space(at(tag, stop))) { fail Invalid {} }
+            if crew.onboard_record.lower(part(tag, 2, stop)) == "xml" {
+                if next != 0 || !tag.starts_with("<?xml") || !declaration(tag)? { fail Invalid {} }
+            }
+            tags.push(markup("", false, true))
+            pos = end + 2
+        } else if rest.starts_with("</") {
+            let stop = skip_name(xml, next + 2)
+            let name = part(xml, next + 2, stop)
+            let close = skip_space(xml, stop)
+            if name == "" || at(xml, close) != '>' || stack.len() == 0 { fail Invalid {} }
+            let last = stack.len() - 1
+            if stack[last] != name { fail Invalid {} }
+            stack = stack.slice(0, last)
+            tags.push(markup(name, true, false))
+            pos = close + 1
+        } else {
+            let stop = skip_name(xml, next + 1)
+            if stop == next + 1 { fail Invalid {} }
+            let tag = markup(part(xml, next + 1, stop), false, false)
+            let i = stop
+            loop {
+                let after = skip_space(xml, i)
+                if at(xml, after) == '>' {
+                    pos = after + 1
+                    break
+                }
+                if at(xml, after) == '/' && at(xml, after + 1) == '>' {
+                    tag.empty = true
+                    pos = after + 2
+                    break
+                }
+                let end = skip_name(xml, after)
+                if after == i || end == after { fail Invalid {} }
+                let key = part(xml, after, end)
+                let (value, behind) = quoted(xml, end)?
+                if value.contains("<") || tag.keys.contains(key) { fail Invalid {} }
+                tag.values.push(decode(value, true)?)
+                tag.keys.push(key)
+                i = behind
+            }
+            let name = tag.name.clone()
+            if stack.len() == 0 {
+                roots += 1
+                if roots > 1 || !suite(name) { fail Invalid {} }
+            }
+            // Only a suite's own testcase is a result, and an outcome must be its direct child.
+            if name == "testcase" {
+                for outer in stack {
+                    if !suite(outer) { fail Invalid {} }
+                }
+            }
+            if (name == "failure" || name == "error" || name == "skipped") && stack.contains("testcase") {
+                if stack[stack.len() - 1] != "testcase" { fail Invalid {} }
+            }
+            if !tag.empty { stack.push(name) }
+            tags.push(tag)
+        }
+    }
+    if stack.len() != 0 || roots != 1 { fail Invalid {} }
+    tags
+}
+
+fn attribute(keys: Vec<str>, values: Vec<str>, key: str) -> str {
+    for i in 0..keys.len() {
+        if keys[i] == key { return values[i].clone() }
+    }
+    ""
+}
+
+/// The testcases of `xml`, or `.None` when it is not a whole, well-formed report.
+pub fn cases(xml: str) -> Option<Vec<Case>> {
+    let body = if xml.starts_with("\u{FEFF}") { part(xml, 3, xml.len()) } else { xml.clone() }
+    let tags: Vec<Tag> = []
+    try {
+        tags = tokens(body)?
+    } catch {
+        Invalid { .. } => return .None,
+    }
+    let out: Vec<Case> = []
+    for i in 0..tags.len() {
+        if tags[i].end || tags[i].name != "testcase" { continue }
+        let skipped = false
+        let failed: u64 = 0
+        let errored: u64 = 0
+        if !tags[i].empty {
+            let k = i + 1
+            while !(tags[k].end && tags[k].name == "testcase") {
+                if !tags[k].end {
+                    if tags[k].name == "skipped" { skipped = true }
+                    if tags[k].name == "failure" && failed == 0 { failed = k }
+                    if tags[k].name == "error" && errored == 0 { errored = k }
+                }
+                k += 1
+            }
+        }
+        let bad = if errored != 0 { errored } else { failed }
+        let outcome = if skipped {
+            "skipped"
+        } else if bad == 0 {
+            "green"
+        } else {
+            let kind = attribute(tags[bad].keys, tags[bad].values, "type")
+            if kind == "hookFailed" {
+                "hook-failed"
+            } else if kind == "cancelledByParent" {
+                "cancelled"
+            } else if errored != 0 {
+                "not-body-failure"
+            } else {
+                "red"
+            }
+        }
+        out.push(Case {
+            name: attribute(tags[i].keys, tags[i].values, "name"),
+            classname: attribute(tags[i].keys, tags[i].values, "classname"),
+            outcome,
+        })
+    }
+    .Some(out)
+}
+
+/// The state of the one testcase titled `title`: its outcome, `missing` or `ambiguous`.
+pub fn state(all: Vec<Case>, title: str) -> str {
+    let hits: u64 = 0
+    let outcome = "missing"
+    for c in all {
+        let class = c.classname.clone()
+        let name = c.name.clone()
+        if name == title || (class != "" && ("$class.$name" == title || "$class::$name" == title)) {
+            hits += 1
+            outcome = c.outcome.clone()
+        }
+    }
+    if hits > 1 { "ambiguous" } else { outcome }
+}

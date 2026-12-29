@@ -129,7 +129,7 @@ needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, crew.run_pid.ProbeIo, crew.r
     if !crew.lane_source.is_lane(lane) { fail refused("lane must be a lean lane slug") }
     let .Some(pr) = parse_url(url) else { fail refused("--pr must be https://github.com/<owner>/<repo>/pull/<number>") }
     let source = crew.lane_source.Source.new(home, false)
-    let .Some(found) = crew.lane_source.resolve_lane(source, lane) else { fail refused("no lean lane $lane") }
+    let .Some(found) = crew.lane_source.resolve(source, lane) else { fail refused("no lean lane $lane") }
     let task = std.path.join(found.dir, "task")
     let path = std.path.join(task, "journal.jsonl")
     if !crew.lane_core.within(found.dir, task) || !crew.lane_core.within(found.dir, path) || !there(path) {

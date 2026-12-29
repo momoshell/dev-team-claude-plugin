@@ -186,7 +186,8 @@ fn stat_ticks(stat: str) -> Option<str> {
     .Some(fields[19].clone())
 }
 
-fn current(pid: u64) -> Identity needs { ProbeIo } {
+/// What Linux says of `pid` now.
+pub fn current(pid: u64) -> Identity needs { ProbeIo } {
     let .Some(status) = ProbeIo.proc("/proc/self/status") else { return .Unknown }
     if !one_namespace(status) { return .Unknown }
     let .Some(boot) = ProbeIo.proc("/proc/sys/kernel/random/boot_id") else { return .Unknown }

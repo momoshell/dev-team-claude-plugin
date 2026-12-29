@@ -106,7 +106,8 @@ fn byte_is(s: str, at: u64, want: u8) -> bool {
     at < s.len() && s.byte(at) == want
 }
 
-fn days(year: i64, month: i64, day: i64) -> Option<i64> {
+/// The day number of a date, or `.None` when there is no such date.
+pub fn days(year: i64, month: i64, day: i64) -> Option<i64> {
     if month < 1 || month > 12 || day < 1 || day > 31 { return .None }
     let y = year.to_i32()
     let .Some(m) = std.time.Month.check(month.to_u8()) else { return .None }
@@ -182,14 +183,26 @@ fn pad(n: i64, width: u64) -> str {
 /// The row's time as `toISOString` writes it. An invalid time is unknown.
 pub fn row_time(row: std.json.Value) -> Option<str> {
     let .Some(ms) = journal_ms(row) else { return .None }
+    let text = iso_text(ms)
+    if text.starts_with("+") || text.starts_with("-") { .None } else { .Some(text) }
+}
+
+/// `ms`, which a journal time holds, as `toISOString` writes it: a year outside 0 to 9999 has a sign
+/// and six digits.
+pub fn iso_text(ms: i64) -> str {
     let day = ms / 86400000
     if ms - day * 86400000 < 0 { day -= 1 }
-    if day < std.time.CIVIL_MIN_DAY || day > std.time.CIVIL_MAX_DAY { return .None }
     let rest = ms - day * 86400000
     let date = std.time.civil_from_days(day)
     let year = date.year.to_i64()
-    if year < 0 || year > 9999 { return .None }
-    .Some("${pad(year, 4)}-${pad(date.month.to_i64(), 2)}-${pad(date.day.to_i64(), 2)}T${pad(rest / 3600000, 2)}:${pad(rest / 60000 % 60, 2)}:${pad(rest / 1000 % 60, 2)}.${pad(rest % 1000, 3)}Z")
+    let shown = if year >= 0 && year <= 9999 {
+        pad(year, 4)
+    } else if year < 0 {
+        "-${pad(0 - year, 6)}"
+    } else {
+        "+${pad(year, 6)}"
+    }
+    "$shown-${pad(date.month.to_i64(), 2)}-${pad(date.day.to_i64(), 2)}T${pad(rest / 3600000, 2)}:${pad(rest / 60000 % 60, 2)}:${pad(rest / 1000 % 60, 2)}.${pad(rest % 1000, 3)}Z"
 }
 
 /// Whether `c` is a control or format character, or a line or paragraph separator.

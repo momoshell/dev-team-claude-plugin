@@ -42,6 +42,7 @@ pub fn Source.new(home: str, inbox: bool) -> Source {
     Source { root: std.path.join(home, ".crew"), archive: std.path.join(home, ".crew-journal-archive"), inbox, probes: Map.new() }
 }
 
+/// The copy of a lane that answers for it.
 pub struct Found {
     pub lane: str
     pub dir: str
@@ -184,6 +185,11 @@ fn resolve_in(s: Source, lane: str, archive_names: Option<Vec<str>>) -> Option<F
         if valid(lane, copy.base, copy.dir) is .Some(_) { return .Some(Found { lane: lane.clone(), dir: copy.dir.clone(), archived: copy.archived }) }
     }
     .None
+}
+
+/// Whether `lane` is a lean lane slug.
+pub fn is_lane(lane: str) -> bool {
+    name_like(lane, false)
 }
 
 /// The copy of `lane` a verb that takes a lane name acts on: the live one, else an archived one.

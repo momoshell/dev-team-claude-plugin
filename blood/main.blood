@@ -183,7 +183,7 @@ fails { std.sys.IoError } {
 /// `crew pi-turn MESSAGE PROGRAM [ARG...]` runs one turn of a pi started in RPC mode with the
 /// forwarder loaded, and prints what the turn collected as one JSON line.
 /// `crew hook readgate` and `crew hook fff` are the claude hooks of the read gate.
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc, crew.readgate.Inspect, crew.run_pid.ProbeIo, crew.wait.PollSleep } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc, crew.readgate.Inspect, crew.run_pid.ProbeIo, crew.wait.PollSleep, crew.run_died.WriteIo } {
     let raw = std.os.args_bytes()
     let verb = if raw.len() > 0 { std.sys.decode_utf8_lossy(raw[0].view_of().to_vec()) } else { "" }
     if verb == "hook" {
@@ -195,13 +195,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
         let hook: crew.claude_readgate.Hook = if name == "fff" { .Fff } else { .Readgate }
         return crew.claude_readgate.run(hook, crew.claude_readgate.environment())
     }
-    if verb == "lanes" || verb == "wait" || verb == "pause" || verb == "steps" {
+    if verb == "lanes" || verb == "wait" || verb == "pause" || verb == "steps" || verb == "record-pr" {
         let rest: Vec<str> = []
         for i in 1..raw.len() {
             rest.push(std.sys.decode_utf8_lossy(raw[i].view_of().to_vec()))
         }
         if verb == "steps" { return crew.steps.run(rest) }
         if verb == "pause" { return crew.pause.run(rest) }
+        if verb == "record-pr" { return crew.record_pr.run(rest) }
         return native(verb, rest)
     }
     if verb != "seat-turn" && verb != "pi-turn" {

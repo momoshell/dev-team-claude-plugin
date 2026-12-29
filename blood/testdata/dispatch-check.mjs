@@ -48,7 +48,7 @@ const USAGE = [
   ['viz', '--bogus'], ['where', 'extra'], ['update', '--bogus'], ['update', '--force', '--force'],
 ]
 
-const PORTED = ['pause', 'lanes', 'wait', 'steps']
+const PORTED = ['pause', 'lanes', 'wait', 'steps', 'record-pr']
 
 // A node that only records that it was started.
 const trip = join(scratch, 'tripped')
@@ -85,6 +85,16 @@ async function main() {
     assert.equal(node.status, 0, String(node.stderr))
     assert.deepEqual(run(binary, args, { env: { ...noNode, ...env } }), node, args.join(' '))
   }
+  // record-pr writes the row Node writes, but for the time it measures.
+  const journal = join(task, 'journal.jsonl')
+  const stopped = '{"event":"verdict","stage":"build","status":"stopped"}\n'
+  const record = (cmd, argv, env) => {
+    writeFileSync(journal, stopped)
+    const out = run(cmd, [...argv, 'record-pr', 'one', '--pr', 'https://github.com/o/r/pull/1'], { env: { HOME: join(scratch, 'ported'), ...env } })
+    assert.equal(out.status, 0, String(out.stderr))
+    return { ...out, journal: readFileSync(journal, 'utf8').replace(/"at":\d+/, '"at":0') }
+  }
+  assert.deepEqual(record(binary, [], noNode), record(process.execPath, [join(checkout, 'bin/crew.mjs')]))
   // A pause of a lane this process stands for, which Node's listing then shows.
   const live = dir('paused', '.crew', 'dt-one', 'one', 'task')
   file(join(live, '..', 'crew.json'), '{"members":{"planner":{"agent":"pi"}}}')

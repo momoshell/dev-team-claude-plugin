@@ -1,0 +1,233 @@
+/// `crew record-pr <lane> --pr <url>`: record a hand-opened PR or repair a missing PR row, as
+/// `crew/record-pr.mjs` does. GitHub is never called.
+namespace crew.record_pr
+
+const USAGE: str = "usage: crew record-pr <lane> --pr https://github.com/<owner>/<repo>/pull/<number>"
+
+pub struct Pr {
+    pub number: u64
+    pub url: str
+}
+
+fn refused(message: str) -> crew.run_died.Refused {
+    crew.run_died.Refused { message: message.clone() }
+}
+
+/// An owner or repository name. A dot segment is resolved away by a URL parser, so the link would
+/// name another PR.
+fn segment(s: str) -> bool {
+    if s.is_empty() || s == "." || s == ".." { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '_' || b == '.' || b == '-') { return false }
+    }
+    true
+}
+
+/// The pull request `url` names, or `.None` when it is not one of GitHub's.
+pub fn parse_url(url: str) -> Option<Pr> {
+    if !url.starts_with("https://github.com/") { return .None }
+    let parts = url[19..url.len()].clone().split("/")
+    if parts.len() != 4 || !segment(parts[0].clone()) || !segment(parts[1].clone()) || parts[2] != "pull" { return .None }
+    let digits = parts[3].clone()
+    if digits.is_empty() || digits.starts_with("0") { return .None }
+    for i in 0..digits.len() {
+        if !std.text.is_ascii_digit(digits.byte(i)) { return .None }
+    }
+    let number = try { std.num.parse_u64(digits)? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if number > crew.lane_core.MAX_SAFE { return .None }
+    .Some(Pr { number, url: url.clone() })
+}
+
+/// The last green publish stage that names a pull request.
+fn publication(rows: Vec<std.json.Value>) -> Option<std.json.Value> {
+    let i = rows.len()
+    while i > 0 {
+        i -= 1
+        let row = rows[i].clone()
+        if !crew.lane_core.is(row, "event", "stage-end") || !crew.lane_core.is(row, "stage", "publish") { continue }
+        let .Some(outcome) = row.get_view("outcome") else { continue }
+        if !crew.lane_core.is(outcome.to_owned(), "status", "green") { continue }
+        if outcome.get_view("pr") is .Some(pr) && pr.is_object() { return .Some(pr.to_owned()) }
+    }
+    .None
+}
+
+/// Whether no run of the lane can still be at work: it left no `run.pid`, or its owner is dead.
+fn quiet(dir: str, task: str) -> bool needs { std.sys.Fs, crew.run_pid.ProbeIo } {
+    if !crew.lane_core.within(dir, task) { return false }
+    let path = std.path.join(task, "run.pid")
+    try {
+        if !(std.sys.Fs.lstat(path)?.kind is .File) { return false }
+    } catch {
+        std.sys.IoError { kind, .. } => return kind is .NotFound,
+    }
+    // Only a missing entry is quiet: a file gone before this read was never read.
+    try {
+        let .Some(record) = crew.run_pid.parse(crew.lane_core.read_lossy(path)?) else { return false }
+        crew.run_pid.probe(record) == .Some(false)
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Whether `path` leads to something. `within` resolves a path whose last name is missing.
+fn there(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Whether the line reached standard output. A failure must not stop the append that follows.
+fn say(line: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str("$line\n").view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Prints the last review, then appends the `pr` row. Says whether all of the review was written.
+fn publish(lane: str, path: str, seen: crew.run_died.Journal, pr: Pr) -> bool
+needs { std.sys.Fs, std.sys.Stdio, crew.run_died.WriteIo } fails { crew.run_died.Refused } {
+    let review = crew.lane_core.last_review(seen.rows)
+    let written = say("$lane: ${review.label}")
+    for finding in review.findings {
+        written = say(finding) && written
+    }
+    if review.malformed { std.sys.Stdio.eprintln("crew record-pr: some last review data could not be read") }
+    let link = std.json.object()
+    link.push("number", std.json.Value.from_u64(pr.number))
+    link.push("url", .Str { value: pr.url.clone() })
+    let row = std.json.object()
+    row.push("event", .Str { value: "pr" })
+    row.push("lane", .Str { value: lane.clone() })
+    row.push("stage", .Str { value: "operator" })
+    row.push("actor", .Str { value: "operator" })
+    row.push("at", std.json.Value.from_i64(crew.run_died.WriteIo.now_ms()))
+    row.push("pr", std.json.ObjectBuilder.finish(move link))
+    let line = "${crew.run_died.separator(seen.text)}${std.json.ObjectBuilder.finish(move row).encode()}\n"
+    try {
+        if crew.run_died.WriteIo.append(std.sys.Fs.resolve(path)?, line, true) is .Some(code) { fail crew.run_died.unappended(code) }
+    } catch {
+        std.sys.IoError { kind, .. } => { fail crew.run_died.unappended(crew.journal.error_code(kind)) },
+        _ => ?,
+    }
+    written
+}
+
+/// Records `url` for `lane` under `home`. Says whether the lane is archived, and whether all of the
+/// last review was written.
+fn record(home: str, lane: str, url: str) -> (bool, bool)
+needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, crew.run_pid.ProbeIo, crew.run_died.WriteIo } fails { crew.run_died.Refused } {
+    if !crew.lane_source.is_lane(lane) { fail refused("lane must be a lean lane slug") }
+    let .Some(pr) = parse_url(url) else { fail refused("--pr must be https://github.com/<owner>/<repo>/pull/<number>") }
+    let source = crew.lane_source.Source.new(home, false)
+    let .Some(found) = crew.lane_source.resolve(source, lane) else { fail refused("no lean lane $lane") }
+    let task = std.path.join(found.dir, "task")
+    let path = std.path.join(task, "journal.jsonl")
+    if !crew.lane_core.within(found.dir, task) || !crew.lane_core.within(found.dir, path) || !there(path) {
+        fail refused("task journal is missing or resolves outside the lane")
+    }
+    let text = try { crew.run_died.WriteIo.read(path)? } catch {
+        std.sys.IoError { kind, .. } => { fail refused("task journal unreadable: ${crew.journal.error_code(kind)}") },
+    }
+    let parsed = try { crew.journal.parse_rows(text)? } catch {
+        crew.journal.BadRow { kind } => { fail refused("task journal has a $kind row; refusing to append") },
+    }
+    if parsed.len() == 0 { fail refused("task journal is empty") }
+    let seen = crew.run_died.record_dead(lane, task, path, crew.run_died.Journal { text, rows: parsed })?
+    for row in seen.rows {
+        if crew.lane_core.is(row, "event", "pr") { fail refused("lane $lane already records a pull request") }
+    }
+    let .Some(at) = crew.journal_order.last_state(seen.rows) else { fail crew.run_died.changed(lane) }
+    let last = seen.rows[at].clone()
+    if crew.lane_core.is(last, "event", "finish-decision") && crew.lane_core.is(last, "choice", "abandon") {
+        fail refused("lane $lane was abandoned with crew finish --abandon and ended unpublished; record-pr does not record a pull request for it")
+    }
+    if crew.lane_core.is(last, "event", "finish-ready") {
+        if !quiet(found.dir, task) { fail refused("lane $lane is ready-for-operator but not proven quiet; wait for its run to exit") }
+    } else if crew.lane_core.is(last, "event", "verdict") && crew.lane_core.is(last, "status", "done") {
+        let .Some(published) = publication(seen.rows) else { fail crew.run_died.changed(lane) }
+        // Publish evidence can lack a safe URL.
+        if crew.lane_core.text(published, "url") is .Some(link) {
+            if parse_url(link) is .Some(expected) && expected.url != url {
+                fail refused("lane $lane published ${expected.url}; use --pr ${expected.url}")
+            }
+        }
+    } else if !(crew.lane_core.is(last, "event", "verdict") && crew.lane_core.is(last, "status", "stopped")) {
+        fail crew.run_died.changed(lane)
+    }
+    let written = if crew.lane_core.is(last, "event", "verdict") {
+        // A finish can be spawning from this stop before its new run.pid or first run row exists.
+        let claim = crew.run_died.claim_stop(task, at, lane)?
+        defer crew.run_died.remove_quiet(claim)
+        let current = try { crew.run_died.WriteIo.read(path)? } catch {
+            std.sys.IoError { kind, .. } => { fail crew.run_died.unappended(crew.journal.error_code(kind)) },
+        }
+        if current != seen.text || !quiet(found.dir, task) { fail crew.run_died.changed(lane) }
+        publish(lane, path, seen, pr)?
+    } else {
+        publish(lane, path, seen, pr)?
+    };
+    (found.archived, written)
+}
+
+/// The text of a refusal on one line: each run of control characters becomes one space.
+fn flat(message: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let blanked = false
+    let at: u64 = 0
+    while at < message.len() {
+        let next = at + 1
+        while next < message.len() && !message.is_char_boundary(next) {
+            next += 1
+        }
+        let c = std.text.decode_char(message, at).c
+        if c < 32 || (c >= 127 && c <= 159) {
+            if !blanked { out.push_str(" ") }
+            blanked = true
+        } else {
+            out.push_str(message[at..next])
+            blanked = false
+        }
+        at = next
+    }
+    out.to_str() ?? ""
+}
+
+/// Runs the verb and returns its exit code.
+pub fn run(args: Vec<str>) -> u8
+needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, crew.run_pid.ProbeIo, crew.run_died.WriteIo } {
+    if args.len() != 3 || args[0].starts_with("-") || args[1] != "--pr" {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    // As `os.homedir`: an empty `HOME` is taken as it is, and only an unset one asks the system.
+    let home = if std.sys.Env.var("HOME") is .Some(set) { Option.Some(set.clone()) } else { crew.run_died.WriteIo.passwd_home() }
+    let .Some(found_home) = home else {
+        std.sys.Stdio.eprintln("crew record-pr: HOME is not set")
+        return 1
+    }
+    let lane = args[0].clone()
+    let url = args[2].clone()
+    try {
+        let (archived, written) = record(found_home, lane, url)?
+        let number = if parse_url(url) is .Some(pr) { pr.number } else { 0 }
+        let where_from = if archived { " (archived lane)" } else { "" }
+        if say("recorded operator-written pr #$number for $lane$where_from") && written { return 0 }
+        std.sys.Stdio.eprintln("crew record-pr: recorded pr #$number for $lane, but the output could not be written")
+        1
+    } catch {
+        crew.run_died.Refused { message } => {
+            std.sys.Stdio.eprintln("crew record-pr: ${flat(message)}")
+            1
+        },
+    }
+}

@@ -664,6 +664,7 @@ test "the search classifier keeps measured direct and wrapper forms closed" {
         ("grep needle", "grep"), ("rg needle", "rg"), ("find .", "find"), ("fd needle", "fd"), ("git grep needle", "grep"),
         ("xargs grep needle", "grep"), ("env rg needle", "rg"), ("command find .", "find"), ("cd src && rg needle", "rg"),
         ("cd src && grep -rn foo .", "grep"), ("cd src && find . -name x", "find"), ("cd src && fd x", "fd"),
+        ("cd 'a b\\' && rg needle", "rg"), ("cd src\\ && rg needle", "rg"), ("cd \"a \\\" b\" && rg needle", "rg"),
     ] {
         let (command, program) = entry
         assert search_program(command) == .Some(program.clone())

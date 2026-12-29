@@ -194,16 +194,7 @@ pub fn count_lines(raw: [u8]) -> u64 {
 }
 
 pub fn sha256_hex(raw: [u8]) -> str {
-    let digest = std.crypto.sha256(raw)
-    let digits = "0123456789abcdef"
-    let out = ""
-    for i in 0..32u64 {
-        let high = (digest[i] / 16u8).to_u64()
-        let low = (digest[i] % 16u8).to_u64()
-        out.push(digits[high..high + 1])
-        out.push(digits[low..low + 1])
-    }
-    out
+    std.enc.hex_32(std.crypto.sha256(raw))
 }
 
 /// JavaScript's `\s`.
@@ -224,7 +215,8 @@ fn utf8_len(c: u32) -> u64 {
     if c < 128 { 1 } else if c < 2048 { 2 } else if c < 65536 { 3 } else { 4 }
 }
 
-fn trim_space(s: str) -> str {
+/// JavaScript's `trim`.
+pub fn trim_space(s: str) -> str {
     let start: u64 = 0
     let end: u64 = 0
     let at: u64 = 0
@@ -398,12 +390,51 @@ fn leading_pair(chars: [u32], command: str) -> Option<(str, str)> {
     .Some(("${command[0..first_end]}", "${command[second_from..second_from + i - second_start]}"))
 }
 
-/// The index after the quoted run opened at `from`, or `.None` when it never closes.
-fn closing(chars: [u32], from: u64) -> Option<u64> {
-    let i = from + 1
-    while i < chars.len() {
-        if chars[i] == chars[from] { return .Some(i + 1) }
-        i += if chars[i] == 92 { 2 } else { 1 }
+/// JavaScript's `.` leaves these out.
+fn is_line_end(c: u32) -> bool {
+    c == 10 || c == 13 || c == 8232 || c == 8233
+}
+
+/// Where the `&&` after the blank at `i` starts, when a blank also follows it.
+fn chained(chars: [u32], i: u64) -> Option<u64> {
+    let at = i
+    while at < chars.len() && is_space(chars[at]) { at += 1 }
+    if at == i || at + 2 >= chars.len() || chars[at] != 38 || chars[at + 1] != 38 || !is_space(chars[at + 2]) { return .None }
+    .Some(at)
+}
+
+const PLAIN: u64 = 0
+const DOUBLE: u64 = 1
+const SINGLE: u64 = 2
+const END: u64 = 3
+
+/// The end of the DIR that starts at `from`, where a blank and `&&` follow. A backslash or a quote
+/// may be read two ways. Each reading is tried in the order of the Node gate's pattern, once per
+/// place, and the first that reaches `&&` wins.
+fn dir_end(chars: [u32], from: u64) -> Option<u64> {
+    let n = chars.len()
+    let tried: Set<u64> = Set.new()
+    let next: Vec<(u64, u64)> = [(from, PLAIN)]
+    while next.len() > 0 {
+        let (i, mode) = next.pop() ?? (n, END)
+        if !tried.insert(i * 4 + mode) { continue }
+        if mode == END {
+            if i > from && chained(chars, i) is .Some(_) { return .Some(i) }
+            continue
+        }
+        // The last one pushed is tried first.
+        if mode == PLAIN { next.push((i, END)) }
+        if i >= n { continue }
+        let c = chars[i]
+        let quote: u32 = if mode == DOUBLE { 34 } else { 39 }
+        if mode != PLAIN && c == quote {
+            next.push((i + 1, PLAIN))
+        } else if mode != PLAIN || !(is_space(c) || c == 59 || c == 38 || c == 124) {
+            next.push((i + 1, mode))
+        }
+        if c == 92 && i + 1 < n && !is_line_end(chars[i + 1]) { next.push((i + 2, mode)) }
+        if mode == PLAIN && c == 34 { next.push((i + 1, DOUBLE)) }
+        if mode == PLAIN && c == 39 { next.push((i + 1, SINGLE)) }
     }
     .None
 }
@@ -411,33 +442,16 @@ fn closing(chars: [u32], from: u64) -> Option<u64> {
 /// The command after a leading `cd DIR &&` whose DIR expands nothing.
 fn after_cd(command: str) -> Option<str> {
     let chars = codes(command)
-    let n = chars.len()
-    if n < 3 || chars[0] != 99 || chars[1] != 100 || !is_space(chars[2]) { return .None }
-    let i: u64 = 2
-    while i < n && is_space(chars[i]) { i += 1 }
-    let from = i
-    while i < n {
-        let c = chars[i]
-        if (c == 34 || c == 39) && closing(chars.view_of(), i) is .Some(end) {
-            i = end
-        } else if c == 92 && i + 1 < n {
-            i += 2
-        } else if is_space(c) || c == 59 || c == 38 || c == 124 {
-            break
-        } else {
-            i += 1
-        }
-    }
-    if i == from { return .None }
-    for j in from..i {
+    if chars.len() < 3 || chars[0] != 99 || chars[1] != 100 || !is_space(chars[2]) { return .None }
+    let from: u64 = 2
+    while from < chars.len() && is_space(chars[from]) { from += 1 }
+    let .Some(end) = dir_end(chars.view_of(), from) else { return .None }
+    for j in from..end {
         if chars[j] == 36 || chars[j] == 96 { return .None }
     }
-    let gap = i
-    while i < n && is_space(chars[i]) { i += 1 }
-    if i == gap || i + 2 >= n || chars[i] != 38 || chars[i + 1] != 38 || !is_space(chars[i + 2]) { return .None }
-    i += 2
+    let .Some(chain) = chained(chars.view_of(), end) else { return .None }
     let skip: u64 = 0
-    for j in 0..i { skip += utf8_len(chars[j]) }
+    for j in 0..chain + 2 { skip += utf8_len(chars[j]) }
     .Some("${command[skip..command.len()]}")
 }
 

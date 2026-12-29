@@ -123,7 +123,7 @@ fn fff(input: Option<str>) -> Option<str> {
     if (tool.as_str() ?? "") != "Bash" { return .None }
     let tool_input = first(value, ["tool_input", "toolInput", "input"]) ?? std.json.Value.Null
     let command = string(tool_input, "command") ?? ""
-    if command.trim() == "" { return .Some(deny(UNVERIFIABLE)) }
+    if crew.readgate.trim_space(command) == "" { return .Some(deny(UNVERIFIABLE)) }
     let .Some(program) = crew.readgate.search_program(command) else { return .None }
     .Some(deny("Refusing $program: use ${crew.readgate.replacement(program)} instead."))
 }

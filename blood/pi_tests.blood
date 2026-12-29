@@ -17,7 +17,7 @@ test "pi forwarder blocks an unanswered permission question" {
         std.sys.arg(mut cmd, "testdata/forwarder-check.mjs")
         cmd.stdout = .Capture
         let out = std.sys.Process.run(cmd)?.stdout
-        assert out.trim() == "unanswered:block cancelled:block unreadable:block shapeless:block refused:block:no allowed:allow"
+        assert out.trim() == "unanswered:block cancelled:block unreadable:block shapeless:block refused:block:no allowed:allow\n[\"agent\",\"parallel\",\"crew.agent\",\"a\",\"/w\",\"m\",\"high\",1,14628000,true,true,\"agent_abort:c\",true]"
     }
 }
 

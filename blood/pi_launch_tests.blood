@@ -52,7 +52,7 @@ test "a pi grant that cannot be honoured is refused with Node's reason" {
             ("builder", ",\"extensions\":[\"passive\"]", "grant-unsupported adapter-pi: unknown-registering-extension"),
             ("builder", ",\"skills\":\"s\"", "skills must be a list of skill names or paths"),
             ("builder", ",\"skills\":[\"\"]", "skill must be a nonempty string"),
-            ("builder", ",\"skills\":[\"missing\"]", "is not a file"),
+            ("builder", ",\"skills\":[\"missing\"]", "ENOENT: no such file or directory, stat "),
             ("builder", ",\"extensions\":[\"fff\",\"subagent\",\"readgate\"],\"skills\":[\"s\"]", ""),
         ] {
             let got = refusal(root, "$role", "$extra")?
@@ -88,7 +88,22 @@ test "a granted pi seat launches with Node's tools, files, environment and advis
         let args = std.text.join(launched.args.clone(), " ")
         assert args.starts_with("--mode rpc --no-session -e $root/home/blood/bridges/pi/forwarder.ts --model openai-codex/m --thinking low --append-system-prompt $runtime/system.md --tools ")
         assert args.contains("--tools read,bash,edit,write,grep,find,ls,agent,mcp__fff__find_files,mcp__fff__grep,mcp__fff__multi_grep --exclude-tools find,grep --no-context-files --no-extensions ")
-        assert args.ends_with("-e $root/home/crew/pi/extensions/subagent.ts -e builtin:mcp -e $root/home/crew/pi/extensions/advisor.ts --no-skills --skill $root/home/skills/s/SKILL.md")
+        assert !args.contains("subagent.ts")
+        let declared = ""
+        for i in 0..launched.env.len() {
+            if launched.env[i].starts_with("CREW_PI_AGENT_TOOL=") { declared = launched.env[i].clone() }
+        }
+        assert declared.contains("\"name\":\"agent\"") && declared.contains("\"enum\":[\"scout\"]")
+        assert launched.env.contains("CREW_PI_AGENT_REPLY_TIMEOUT_MS=14628000")
+        // Without the grant nothing inherited can declare the tool.
+        let seeded = host(root)
+        seeded.env.push(("CREW_PI_AGENT_TOOL", "{}"))
+        let plain = asked(root, "builder", "")?
+        std.sys.Fs.make_dir_all("$root/plain")?
+        let without = launch(preflight(plain, seeded)?, plain, seeded, "$root/plain")?
+        assert !std.text.join(without.env.clone(), "\n").contains("CREW_PI_AGENT_")
+        assert !std.text.join(without.args.clone(), " ").contains(",agent")
+        assert args.ends_with("-e builtin:mcp -e $root/home/crew/pi/extensions/advisor.ts --no-skills --skill $root/home/skills/s/SKILL.md")
         assert !args.contains("readgate.ts")
         for want in ["CREW_ROLE=builder", "CREW_TASK_DIR=$task", "CREW_SCOUT_TURN_ID=t1", "CREW_READ_ONLY=0", "CREW_FFF=1", "CREW_ADVISOR=1", "CREW_ACP_GATED_TOOLS=bash,edit,write,powershell", "PI_CODING_AGENT_DIR=$runtime/pi-agent/builder"] {
             assert launched.env.contains("$want")

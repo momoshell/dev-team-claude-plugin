@@ -544,9 +544,9 @@ fn clear_pending(pending: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
 
 /// Closes a stop watcher. True when a stop is still pending on it, or that cannot be told.
 ///
-/// The watcher is open only around a command in its own process group, which a stop would leave
-/// running. Everywhere else a stop ends the start, as it ends Node's.
-fn close_watcher(move watcher: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+/// A watcher is open only around work in its own process group, which a stop would leave running.
+/// Everywhere else a stop ends crew, as it ends Node's.
+pub fn close_watcher(move watcher: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
     let pending = try { std.sys.Signals.wait(watcher, .Some(0))?.is_some() } catch { std.sys.IoError { .. } => true }
     try {
         std.sys.Signals.close(move watcher)?

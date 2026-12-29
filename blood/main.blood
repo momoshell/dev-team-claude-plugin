@@ -98,9 +98,9 @@ needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, crew.run_pid.Prob
     }
 }
 
-/// `onboard` runs here. `--seats` is Node's own process, exactly as an unported verb is.
+/// `onboard` runs here, unless its roster needs a seat only Node can play.
 fn onboard(no_node: bool) -> u8
-needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, crew.run_pid.ProbeIo } {
+needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, std.sys.Random, crew.run_pid.ProbeIo } {
     let argv: Vec<str> = []
     try {
         let raw = std.os.args_bytes()
@@ -111,17 +111,13 @@ needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys
             return 1
         },
     }
-    if !no_node && crew.onboard.passes_through(argv) {
-        pass_through("onboard")
-    } else {
-        crew.onboard.verb(argv, no_node, crew.calibration.Budgets.new())
-    }
+    crew.onboard.verb(argv, no_node, crew.calibration.Budgets.new()) ?? pass_through("onboard")
 }
 
 const USAGE: str = "usage: crew seat-turn REQUEST.json\n       crew pi-turn MESSAGE PROGRAM [ARG...]\n       crew hook readonly|turn|scout|gates|readgate|fff"
 
 /// Where the seat's launch is built from: the runtime checkout, this folder and this environment.
-fn seat_host() -> crew.claude.Host needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+pub fn seat_host() -> crew.claude.Host needs { std.sys.Env, std.sys.Fs, std.sys.Process }
 fails { std.sys.IoError, crew.claude.Refused } {
     let found = try { node_script()? } catch {
         std.Malformed { .. } => fail crew.claude.refused("", "cannot find bin/crew.mjs: CREW_HOME is not UTF-8"),
@@ -142,26 +138,26 @@ fn refusal_line(reason: str, message: str, detail: str, usage_partial: Option<st
 }
 
 /// Says so when the seat may still be running.
-fn report_teardown(outcome: str) needs { std.sys.Stdio } {
+fn report_teardown(outcome: str, left: str) needs { std.sys.Stdio } {
     if outcome == "failed" || outcome == "unproven" {
-        std.sys.Stdio.eprintln("crew seat-turn: teardown $outcome: the seat's process group may still be running; its runtime is kept")
+        std.sys.Stdio.eprintln("crew seat-turn: teardown $outcome: process groups of the seat or its children may still be running: $left; its runtime is kept")
     }
 }
 
 /// Runs the request in the file at `path` and prints the turn result, or why there is none, as one
 /// JSON line.
 fn seat_turn(path: str) -> u8
-needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random }
+needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
 fails { std.sys.IoError } {
     try {
         let req = crew.claude.request(std.json.Value.parse(std.sys.Fs.read_text(path)?)?)?
         let ran = crew.seat.run_acp_seat(req, seat_host()?, { ask => crew.seat.shell_allowed(ask) })?
-        report_teardown(ran.teardown)
+        report_teardown(ran.teardown, ran.left)
         std.sys.Stdio.write_out("${ran.result}\n")?
         0
     } catch {
-        crew.seat.Failure { reason, message, usage_partial, detail, teardown } => {
-            report_teardown(teardown.clone())
+        crew.seat.Failure { reason, message, usage_partial, detail, teardown, left } => {
+            report_teardown(teardown.clone(), left.clone())
             std.sys.Stdio.write_out(refusal_line(reason.clone(), message.clone(), detail.clone(), usage_partial.clone()))?
             1
         },

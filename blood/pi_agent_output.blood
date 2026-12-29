@@ -1,0 +1,280 @@
+/// What a scout child says, read as `crew/pi/pi-child.mjs` and `crew/pi/extensions/subagent.ts`
+/// read it. The rules are re-expressed from those files (dev-team, MIT).
+namespace crew.pi_agent_output
+
+pub const STREAM_CAP_BYTES: u64 = 4194304
+pub const OUTPUT_CAP_BYTES: u64 = 51200
+pub const OUTPUT_CAP_LINES: u64 = 2000
+pub const NAME_CAP_BYTES: u64 = 128
+const SAFE_INTEGER: u64 = 9007199254740991
+const CHECKS: u64 = 10
+
+/// The last assistant reply and the spend of every assistant `message_end`.
+pub struct Reducer {
+    pub text: str = ""
+    seen: bool = false
+    incomplete: bool = false
+    /// input, output, cacheRead, cacheWrite, totalTokens.
+    tokens: Vec<u64>
+    /// input, output, cacheRead, cacheWrite, total.
+    cost: Vec<f64>
+}
+
+pub fn reducer() -> Reducer { Reducer { tokens: [0, 0, 0, 0, 0], cost: [0.0, 0.0, 0.0, 0.0, 0.0] } }
+
+fn number_of(v: std.json.Value, key: str) -> f64 {
+    let got = crew.pi.member(v, key)
+    got.as_f64() ?? 0.0
+}
+
+pub fn push(mut r: Reducer, frame: std.json.Value) {
+    if crew.claude.text(frame, "type") != .Some("message_end") { return }
+    let message = crew.pi.member(frame, "message")
+    if crew.claude.text(message, "role") != .Some("assistant") { return }
+    let content = crew.pi.member(message, "content")
+    if content.as_str() is .Some(whole) {
+        r.text = whole.clone()
+    } else if content.is_array() {
+        let joined = ""
+        for i in 0..content.len() {
+            let .Some(view) = content.at_view(i) else { continue }
+            let part = view.to_owned()
+            if crew.claude.text(part, "type") != .Some("text") { continue }
+            let text = crew.pi.member(part, "text")
+            if text.as_str() is .Some(s) { joined.push(s) } else if !text.is_null() { joined.push(text.encode()) }
+        }
+        r.text = joined
+    }
+    if r.incomplete { return }
+    let usage = crew.pi.member(message, "usage")
+    let got: Vec<u64> = []
+    for key in ["input", "output", "cacheRead", "cacheWrite"] {
+        let n = crew.pi.member(usage, "$key")
+        let .Some(value) = n.as_u64() else { break }
+        if value > SAFE_INTEGER { break }
+        got.push(value)
+    }
+    if got.len() != 4 {
+        r.incomplete = true
+        return
+    }
+    r.seen = true
+    for i in 0..4u64 { r.tokens[i] += got[i] }
+    let total = crew.pi.member(usage, "totalTokens")
+    r.tokens[4] += total.as_u64() ?? 0
+    let cost = crew.pi.member(usage, "cost")
+    r.cost[0] += number_of(cost, "input")
+    r.cost[1] += number_of(cost, "output")
+    r.cost[2] += number_of(cost, "cacheRead")
+    r.cost[3] += number_of(cost, "cacheWrite")
+    r.cost[4] += number_of(cost, "total")
+}
+
+/// Part of the stream was never read, so what was summed is not the whole spend.
+pub fn lose(mut r: Reducer) { r.incomplete = true }
+
+fn measured(r: Reducer) -> bool { r.seen && !r.incomplete }
+
+pub fn usage(r: Reducer) -> str {
+    if !measured(r) { return "null" }
+    "{\"billed_input_tokens\":${r.tokens[0]},\"billed_output_tokens\":${r.tokens[1]},\"billed_cache_write_tokens\":${r.tokens[3]},\"billed_cache_read_tokens\":${r.tokens[2]}}"
+}
+
+pub fn usage_reason(r: Reducer) -> Option<str> {
+    if measured(r) { return .None }
+    .Some(if r.incomplete { "usage-incomplete" } else { "usage-unavailable" })
+}
+
+/// The whole usage pi dereferences, or `.None`.
+pub fn pi_usage(r: Reducer) -> Option<str> {
+    if !measured(r) { return .None }
+    let cost: Vec<str> = []
+    for i in 0..5u64 { cost.push(std.json.Value.from_f64(r.cost[i]).encode()) }
+    .Some("{\"input\":${r.tokens[0]},\"output\":${r.tokens[1]},\"cacheRead\":${r.tokens[2]},\"cacheWrite\":${r.tokens[3]},\"totalTokens\":${r.tokens[4]},\"cost\":{\"input\":${cost[0]},\"output\":${cost[1]},\"cacheRead\":${cost[2]},\"cacheWrite\":${cost[3]},\"total\":${cost[4]}}}")
+}
+
+fn non_empty_string(v: std.json.Value) -> bool {
+    let .Some(s) = v.as_str() else { return false }
+    !s.is_empty()
+}
+
+fn add(mut errors: Vec<str>, code: str) { crew.claude.push_new(mut errors, code.clone()) }
+
+fn unknown_keys(v: std.json.Value, known: [str]) -> bool {
+    match v {
+        .Object { keys, values: _ } => {
+            for i in 0..keys.len() {
+                if !crew.claude.one_of(keys[i].clone(), known) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// The closed codes a findings payload breaks, each once, in Node's order of discovery.
+pub fn validate(value: std.json.Value) -> Vec<str> {
+    let errors: Vec<str> = []
+    if !value.is_object() {
+        add(mut errors, "payload-not-an-object")
+        return errors
+    }
+    if unknown_keys(value, ["summary", "findings", "gaps"]) { add(mut errors, "unknown-key") }
+    if !non_empty_string(crew.pi.member(value, "summary")) { add(mut errors, "summary-invalid") }
+    let findings = crew.pi.member(value, "findings")
+    if !findings.is_array() || findings.len() == 0 {
+        add(mut errors, "findings-not-a-non-empty-array")
+    } else {
+        for i in 0..findings.len() {
+            let .Some(view) = findings.at_view(i) else { continue }
+            let item = view.to_owned()
+            if !item.is_object() {
+                add(mut errors, "finding-not-an-object")
+                continue
+            }
+            if unknown_keys(item, ["claim", "evidence", "confidence"]) { add(mut errors, "finding-unknown-key") }
+            if !non_empty_string(crew.pi.member(item, "claim")) { add(mut errors, "finding-claim-invalid") }
+            let evidence = crew.pi.member(item, "evidence")
+            let cited = evidence.is_array() && evidence.len() > 0
+            for j in 0..evidence.len() {
+                if evidence.at_view(j) is .Some(one) && !non_empty_string(one.to_owned()) { cited = false }
+            }
+            if !cited { add(mut errors, "finding-evidence-invalid") }
+            let confidence = crew.claude.text(item, "confidence")
+            if confidence != .Some("verified") && confidence != .Some("assumed") { add(mut errors, "finding-confidence-invalid") }
+        }
+    }
+    if value.get_view("gaps") is .Some(view) {
+        let gaps = view.to_owned()
+        let listed = gaps.is_array()
+        for i in 0..gaps.len() {
+            if gaps.at_view(i) is .Some(one) && !one.is_str() { listed = false }
+        }
+        if !listed { add(mut errors, "gaps-invalid") }
+    }
+    errors
+}
+
+/// The bodies of the ```` ```json ```` blocks in `raw`.
+fn fences(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lines = raw.split("\n")
+    let body: Vec<str> = []
+    let inside = false
+    for i in 0..lines.len() {
+        let line = lines[i].clone()
+        if inside {
+            let trimmed = "${line.trim()}"
+            if trimmed.starts_with("```") {
+                out.push(std.text.join(body.clone(), "\n"))
+                body.clear()
+                inside = false
+            } else {
+                body.push(line)
+            }
+        } else if i + 1 < lines.len() {
+            let trimmed = "${line.trim()}"
+            inside = trimmed.ends_with("```json")
+        }
+    }
+    out
+}
+
+/// What the reply gives: the payload, or why there is none. Never quotes the reply.
+pub struct Extracted {
+    pub value: Option<std.json.Value> = .None
+    pub error: str = ""
+}
+
+fn parsed(text: str, error: str) -> Extracted {
+    try { Extracted { value: .Some(std.json.Value.parse(text)?) } } catch { std.json.Bad { .. } => Extracted { error: error.clone() } }
+}
+
+pub fn extract(text: str) -> Extracted {
+    let raw = "${text.trim()}"
+    if raw.is_empty() { return Extracted { error: "the child returned no text" } }
+    if raw.starts_with("{") { return parsed(raw, "the child's JSON did not parse") }
+    let blocks = fences(raw)
+    if blocks.len() == 0 { return Extracted { error: "the child returned prose, not a findings payload" } }
+    if blocks.len() > 1 { return Extracted { error: "the child returned ${blocks.len()} json blocks; exactly one is required" } }
+    parsed(blocks[0].clone(), "the child's fenced JSON did not parse")
+}
+
+/// A reply judged: the rendered findings, or the refusal.
+pub struct Judged {
+    pub findings: Option<std.json.Value> = .None
+    pub rendered: str = ""
+    pub refused: str = ""
+}
+
+pub fn judge(text: str) -> Judged {
+    let got = extract(text)
+    let .Some(value) = got.value else { return Judged { refused: "refused: ${got.error}" } }
+    let errors = validate(value)
+    if errors.len() > 0 {
+        return Judged { refused: "refused: the child's findings violated the contract (${errors.len()} of $CHECKS checks: ${std.text.join(errors.clone(), ", ")})" }
+    }
+    let rendered = try { std.json.format_pretty(value.encode())? } catch { std.json.Bad { .. } => value.encode() }
+    let rendered_text = "${rendered.trim()}"
+    let bytes = rendered_text.len()
+    if bytes > OUTPUT_CAP_BYTES { return Judged { refused: "refused: the findings payload is $bytes bytes, over the $OUTPUT_CAP_BYTES-byte result cap" } }
+    let lines = rendered_text.split("\n").len()
+    if lines > OUTPUT_CAP_LINES { return Judged { refused: "refused: the findings payload is $lines lines, over the $OUTPUT_CAP_LINES-line result cap" } }
+    Judged { findings: .Some(value), rendered: rendered_text }
+}
+
+/// At most `cap` bytes of `text`, never splitting a character.
+pub fn prefix(text: str, cap: u64) -> str {
+    if text.len() <= cap { text.clone() } else { "${text[0..text.floor_char_boundary(cap)]}" }
+}
+
+/// The last bound on model-visible refusal text.
+pub fn bound_refusal(text: str) -> str {
+    let mark = " …[truncated]"
+    let out = text.clone()
+    let lines = out.split("\n")
+    if lines.len() > OUTPUT_CAP_LINES {
+        let kept: Vec<str> = []
+        for i in 0..OUTPUT_CAP_LINES { kept.push(lines[i].clone()) }
+        out = "${std.text.join(kept, "\n")}$mark"
+    }
+    if out.len() > OUTPUT_CAP_BYTES { out = "${prefix(out, OUTPUT_CAP_BYTES - mark.len())}$mark" }
+    out
+}
+
+/// LF framing over raw bytes: a line over the stream cap is dropped up to its LF.
+pub struct Framer {
+    held: std.bytes.Bytes
+    dropping: bool = false
+}
+
+pub fn framer() -> Framer { Framer { held: std.bytes.Bytes.new() } }
+
+/// The complete lines `chunk` ends, decoded whole so a split character survives.
+pub fn feed(mut f: Framer, chunk: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..chunk.len() {
+        if chunk[i] != '\n' { continue }
+        hold(mut f, chunk[start..i])
+        if !f.dropping { out.push(std.text.from_utf8_lossy(f.held.view_of())) }
+        f.held.clear()
+        f.dropping = false
+        start = i + 1
+    }
+    hold(mut f, chunk[start..chunk.len()])
+    out
+}
+
+fn hold(mut f: Framer, part: [u8]) {
+    if f.dropping { return }
+    if f.held.len() + part.len() > STREAM_CAP_BYTES {
+        f.held.clear()
+        f.dropping = true
+        return
+    }
+    f.held.push_bytes(part)
+}
+
+/// The unterminated last line.
+pub fn rest(f: Framer) -> str { std.text.from_utf8_lossy(f.held.view_of()) }

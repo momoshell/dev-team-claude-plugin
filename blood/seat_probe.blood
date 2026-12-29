@@ -1,0 +1,307 @@
+/// `crew/seat-probe.mjs`: one real read-only turn for each distinct `(agent, model, effort)` of the
+/// roster, run one after another.
+namespace crew.seat_probe
+
+const PROMPT: str = "Reply with the single word OK. Do not use any tools."
+const WAIT_S: u64 = 120
+
+/// The roles that share one grant refusal; an empty `refusal` means none.
+pub struct Uses {
+    pub refusal: str
+    pub roles: Vec<str>
+}
+
+pub struct Cell {
+    pub agent: str
+    pub model: str
+    pub effort: str
+    pub uses: Vec<Uses>
+}
+
+/// `status` is `available`, `unavailable` with the refusal in `text`, or `unmeasured` with one of
+/// Node's closed reasons there.
+@derive(Copy, std.Eq)
+pub enum Status { Available, Unavailable, Unmeasured }
+
+pub struct Verdict {
+    pub status: Status
+    pub text: str
+}
+
+fn verdict(status: Status, text: str) -> Verdict { Verdict { status, text: text.clone() } }
+
+fn field(v: std.json.Value, key: str) -> str { crew.claude.text(v, key) ?? "" }
+
+/// Whether `text` is pi's websocket idle timeout, at its start and with nothing after it.
+fn idle_timeout(text: str) -> bool {
+    let head = "WebSocket idle timeout after "
+    if !text.starts_with(head) || !text.ends_with("ms") || text.len() < head.len() + 3 { return false }
+    crew.lane_core.all_digits("${text[head.len()..text.len() - 2]}")
+}
+
+/// A provider refusal: a rate limit and a provider error are unmeasured, anything else is final.
+pub fn refusal(kind: str, text: str) -> Verdict {
+    if kind == "pi-agent-error" {
+        if text == "WebSocket error" || idle_timeout(text) || text == "Codex error: Our servers are currently overloaded. Please try again later." {
+            return verdict(.Unmeasured, "provider-error")
+        }
+        if text == "Codex error: The usage limit has been reached" { return verdict(.Unmeasured, "rate-limited") }
+    }
+    if kind == "rate_limit" { return verdict(.Unmeasured, "rate-limited") }
+    if kind == "overloaded" || kind == "server_error" { return verdict(.Unmeasured, "provider-error") }
+    verdict(.Unavailable, text)
+}
+
+/// The verdict of a turn that came back.
+pub fn of_turn(result: str) -> Verdict {
+    let .Some(turn) = crew.record_json.parse(result) else { return verdict(.Unmeasured, "probe-failed") }
+    if turn.get_view("refusal") is .Some(found) && !found.is_null() {
+        let error = found.to_owned()
+        let said = crew.claude.text(error, "errorMessage") ?? field(error, "message")
+        return refusal(field(error, "errorKind"), said)
+    }
+    if field(turn, "stopReason") == "end_turn" { verdict(.Available, "") } else { verdict(.Unmeasured, "turn-incomplete") }
+}
+
+/// The verdict of a turn that did not come back. `detail` holds a refused `session/new`.
+pub fn of_failure(reason: str, detail: str) -> Verdict {
+    if reason == "ACP_BINARY_MISSING" { return verdict(.Unmeasured, "binary-missing") }
+    if reason == "acp-request-timeout" || reason == "acp-seat-deadline" || reason == "acp-prompt-write-timeout" { return verdict(.Unmeasured, "timeout") }
+    if reason == "acp-spawn-failed" { return verdict(.Unmeasured, "spawn-failed") }
+    if reason == "acp-seat-closed" { return verdict(.Unmeasured, "agent-exited") }
+    if reason == "acp-protocol-mismatch" && !detail.is_empty() && crew.record_json.parse("{${detail[1..detail.len()]}}") is .Some(error) && field(error, "method") == "session/new" {
+        return refusal(field(error, "errorKind"), field(error, "errorMessage"))
+    }
+    verdict(.Unmeasured, "probe-failed")
+}
+
+fn json_field(cell: std.json.Value, key: str) -> Option<std.json.Value> {
+    let .Some(found) = crew.record_json.get(cell, key) else { return .None }
+    if found.is_null() { .None } else { .Some(found) }
+}
+
+/// Adds one role's use of a seat to the cell of that agent, model and effort, in first-seen order.
+fn add(mut cells: Vec<Cell>, seat: std.json.Value, refusal: str, use_of: str) {
+    let agent = field(seat, "agent")
+    let model = field(seat, "model")
+    let effort = field(seat, "effort")
+    let at = cells.len()
+    for i in 0..cells.len() {
+        if cells[i].agent == agent && cells[i].model == model && cells[i].effort == effort { at = i }
+    }
+    if at == cells.len() { cells.push(Cell { agent, model, effort, uses: [] }) }
+    for i in 0..cells[at].uses.len() {
+        if cells[at].uses[i].refusal == refusal {
+            cells[at].uses[i].roles.push(use_of.clone())
+            return
+        }
+    }
+    cells[at].uses.push(Uses { refusal: refusal.clone(), roles: [use_of.clone()].to_vec() })
+}
+
+/// The skills the skill map gives `role` whatever files are in scope.
+fn map_skills(role: str, home: str) -> Vec<str> needs { std.sys.Fs } fails { crew.claude.Refused } {
+    let text = try {
+        std.sys.Fs.read_text(std.path.join(home, "skills/skill-map.json"))?
+    } catch {
+        std.sys.IoError { .. } => fail crew.claude.refused("", "skill map: map-unreadable"),
+        std.Malformed { .. } => fail crew.claude.refused("", "skill map: map-unparseable"),
+    }
+    let .Some(map) = crew.record_json.parse(text) else { fail crew.claude.refused("", "skill map: map-unparseable") }
+    let .Some(found) = selected(map, role) else {
+        fail crew.claude.refused("", "skill map: map-schema. Repair skills/skill-map.json in the checkout. Remove delivery keys and change dev-team:<name>#<reference> entries to dev-team:<name>.")
+    }
+    found
+}
+
+fn only(v: std.json.Value, keys: [str]) -> bool {
+    let .Some(all) = crew.record_json.fields(v) else { return false }
+    for (key, _) in all { if !crew.claude.one_of(key.clone(), keys) { return false } }
+    true
+}
+
+fn nonempty_strings(v: Option<std.json.Value>) -> Option<Vec<str>> {
+    let .Some(value) = v else { return .None }
+    let .Some(all) = crew.claude.strings(value) else { return .None }
+    if all.is_empty() { .None } else { .Some(all) }
+}
+
+fn valid_glob(glob: str) -> bool {
+    if glob.is_empty() || glob.starts_with("/") || glob.ends_with("/") || glob.contains("\\") || glob.contains("?") { return false }
+    for part in glob.split("/") {
+        if part == "" || part == "." || part == ".." || (part.contains("**") && part != "**") { return false }
+    }
+    true
+}
+
+fn valid_globs(v: Option<std.json.Value>) -> bool {
+    let .Some(all) = nonempty_strings(v) else { return false }
+    for i in 0..all.len() { if !valid_glob(all[i].clone()) { return false } }
+    true
+}
+
+/// `validateMap` of `hooks/skill-gate.mjs` without the skill files, then the role's rules; `.None`
+/// when the map is not valid.
+fn selected(map: std.json.Value, role: str) -> Option<Vec<str>> {
+    if !only(map, ["version", "exempt", "rules"]) || !valid_globs(crew.record_json.get(map, "exempt")) { return .None }
+    let .Some(version) = crew.record_json.get(map, "version") else { return .None }
+    if version.as_f64() != .Some(1.0) { return .None }
+    let .Some(rules) = crew.record_json.get(map, "rules") else { return .None }
+    let .Some(rows) = crew.record_json.list(rules) else { return .None }
+    if rows.is_empty() { return .None }
+    let out: Vec<str> = []
+    for i in 0..rows.len() {
+        let rule = rows[i].clone()
+        if !only(rule, ["when", "skills"]) { return .None }
+        let .Some(when) = crew.record_json.get(rule, "when") else { return .None }
+        let paths = crew.record_json.get(when, "paths")
+        let roles = crew.record_json.get(when, "roles")
+        if !only(when, ["paths", "roles"]) || (paths.is_none() && roles.is_none()) { return .None }
+        if paths.is_some() && !valid_globs(paths.clone()) { return .None }
+        let named: Vec<str> = []
+        if roles.is_some() {
+            let .Some(all) = nonempty_strings(roles.clone()) else { return .None }
+            for j in 0..all.len() { if all[j].is_empty() { return .None } }
+            named = all
+        }
+        let .Some(skills) = nonempty_strings(crew.record_json.get(rule, "skills")) else { return .None }
+        for j in 0..skills.len() {
+            let entry = skills[j].clone()
+            if !entry.starts_with("dev-team:") { return .None }
+            let name = "${entry[9..entry.len()]}"
+            if !crew.claude.made_of(name.clone(), "-", false) || name.starts_with("-") { return .None }
+            if paths.is_none() && named.contains(role) { crew.claude.push_new(mut out, name) }
+        }
+    }
+    .Some(out)
+}
+
+/// The refusal the seat of `role` would give for its grants, or "" when it would start.
+fn grant_refusal(role: str, seat: std.json.Value, checkout: str, host: crew.claude.Host) -> str needs { std.sys.Fs } {
+    try {
+        let fields: Vec<(str, std.json.Value)> = []
+        crew.record_json.put(mut fields, "role", .Str { value: role.clone() })
+        crew.record_json.put(mut fields, "model", .Str { value: field(seat, "model") })
+        crew.record_json.put(mut fields, "effort", .Str { value: field(seat, "effort") })
+        for key in ["tools", "extensions", "advisor"] {
+            if json_field(seat, "$key") is .Some(value) { crew.record_json.put(mut fields, "$key", value) }
+        }
+        let skills = json_field(seat, "skills") ?? std.json.Value.parse("[]")?
+        if crew.claude.one_of(role, ["builder", "reviewer", "tech-lead"]) {
+            let names = crew.claude.list(crew.record_json.object([("skills", skills.clone())].to_vec()), "skills", "skills must be a list of skill names or paths")?
+            let mapped = map_skills(role, host.home)?
+            for i in 0..mapped.len() { crew.claude.push_new(mut names, mapped[i].clone()) }
+            skills = .List { items: names_json(names).items }
+        }
+        crew.record_json.put(mut fields, "skills", skills)
+        let none = std.json.Value.parse("{}")?
+        let req = crew.claude.Request {
+            definition: crew.record_json.object(fields), binaries: none, cwd: checkout.clone(), task_dir: "",
+            prompt: .Some(""), session_file: "unused", turn_id: "", return_path: "", brief_text: .None,
+            plan_path: "", brief_path: "", partial_return_eligible: false,
+        }
+        let agent = field(seat, "agent")
+        let declared = field(seat, "writes")
+        let writes = if declared == "repo" || declared == "task-dir" { declared } else { "none" }
+        let workdir = crew.claude.absolute(host.base, checkout)
+        if agent == "pi" {
+            let _ = crew.pi_launch.grants(req, host, role, workdir)?
+        } else if agent == "claude" {
+            let _ = crew.claude.grants(req, host, role, writes, workdir)?
+        }
+        ""
+    } catch {
+        // Node's capability refusals end with their reason.
+        crew.claude.Refused { reason, message, .. } => if crew.claude.one_of(reason, ["register-invalid", "unknown-grant", "grant-unsupported", "extension-missing", "agent-def-invalid"]) { "$message [$reason]" } else { message.clone() },
+        std.json.Bad { .. } => "the seat definition is not JSON",
+    }
+}
+
+fn names_json(names: Vec<str>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..names.len() { out.push(.Str { value: names[i].clone() }) }
+    out
+}
+
+/// The cells of every tier in Node's order: the seated roles, then the tier's one advisor.
+pub fn cells(definitions: str, overrides: Vec<(str, std.json.Value)>, checkout: str, host: crew.claude.Host, check_grants: bool) -> Vec<Cell>
+needs { std.sys.Fs } fails { crew.agents.Refused } {
+    let out: Vec<Cell> = []
+    for i in 0..crew.brief.TIERS.len() {
+        let tier = "${crew.brief.TIERS[i]}"
+        let advisor: Option<std.json.Value> = .None
+        for (role, seat) in crew.agents.resolve(tier.clone(), definitions, overrides)? {
+            let refused = if check_grants { grant_refusal(role.clone(), seat.clone(), checkout, host) } else { "" }
+            add(mut out, seat.clone(), refused, "$role@$tier")
+            if advisor.is_none() { advisor = json_field(seat.clone(), "advisor") }
+        }
+        if advisor is .Some(cell) { add(mut out, cell, "", "advisor@$tier") }
+    }
+    out
+}
+
+/// Plays the cell's turn, its session and runtime under `scratch`. `.None` when it was stopped.
+pub fn play(cell: Cell, index: u64, checkout: str, scratch: str, host: crew.claude.Host) -> Option<Verdict>
+needs { crew.seat_transport.Stop, std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random } {
+    try {
+        let definition = "{\"agent\":${std.json.encode(cell.agent)},\"model\":${std.json.encode(cell.model)},\"effort\":${std.json.encode(cell.effort)},\"writes\":\"none\",\"skills\":[],\"wait_s\":$WAIT_S}"
+        let request = "{\"definition\":$definition,\"cwd\":${std.json.encode(checkout)},\"prompt\":${std.json.encode(PROMPT)},\"sessionFile\":${std.json.encode("$scratch/sessions/$index.ndjson")}}"
+        let req = crew.claude.request(std.json.Value.parse(request)?)?
+        let ran = crew.seat.run_controlled(req, host, .Some(scratch.clone()), { ask => crew.seat.shell_allowed(ask) })?
+        kept(ran.teardown, cell, scratch)
+        .Some(of_turn(ran.result))
+    } catch {
+        crew.seat.Failure { reason, detail, teardown, .. } => {
+            kept(teardown.clone(), cell, scratch)
+            if reason == "acp-session-cancelled" { return .None }
+            .Some(of_failure(reason.clone(), detail.clone()))
+        },
+        std.json.Bad { .. } => .Some(verdict(.Unmeasured, "probe-failed")),
+    }
+}
+
+fn kept(teardown: str, cell: Cell, scratch: str) needs { std.sys.Stdio } {
+    if teardown == "failed" || teardown == "unproven" {
+        std.sys.Stdio.eprintln("crew onboard: seat ${cell.agent} ${cell.model} ${cell.effort}: teardown $teardown: the seat's process group may still be running; its runtime is kept in $scratch")
+    }
+}
+
+/// A new folder under Node's `os.tmpdir()`, private to this user.
+pub fn scratch() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let tmp = "/tmp"
+    for name in ["TEMP", "TMP", "TMPDIR"] {
+        if std.sys.Env.var("$name") is .Some(dir) && dir != "" { tmp = dir.clone() }
+    }
+    std.sys.Fs.make_dir_all(tmp)?
+    let random = std.sys.Random.bytes(8)?
+    let path = "${std.sys.Fs.resolve(tmp)?}/crew-seat-probe-${std.enc.hex_32(std.crypto.sha256(std.sys.decode_utf8_lossy(random.view_of().to_vec())))[0..12]}"
+    std.sys.Fs.create_dir_mode(path, 0o700)?
+    path
+}
+
+/// Removes the sessions, then the folder only if nothing else is in it: a seat whose group is not
+/// proven dead has left its runtime there. A folder that stays is named; false when the sessions
+/// could not be removed.
+pub fn remove_scratch(path: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let removed = try {
+        std.sys.Fs.remove_tree("$path/sessions")?
+        true
+    } catch { std.sys.IoError { kind, .. } => kind is .NotFound }
+    let gone = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch { std.sys.IoError { kind, .. } => kind is .NotFound }
+    if !gone { std.sys.Stdio.eprintln("crew onboard: the probe's scratch folder could not be removed: $path") }
+    removed
+}
+
+/// The report line of one group of uses, and whether it makes the run fail.
+pub fn row(cell: Cell, uses: Uses, played: Verdict) -> (str, bool) {
+    let found = if uses.refusal.is_empty() { verdict(played.status, played.text.clone()) } else { verdict(.Unavailable, uses.refusal.clone()) }
+    let status = match found.status {
+        .Available => "available",
+        .Unavailable => "unavailable: ${found.text}",
+        .Unmeasured => "unmeasured: ${found.text}",
+    }
+    ("crew onboard: seat ${cell.agent} ${cell.model} ${cell.effort} (${std.text.join(uses.roles, ", ")}): $status\n", found.status == .Unavailable)
+}

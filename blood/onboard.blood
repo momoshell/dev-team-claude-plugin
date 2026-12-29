@@ -1,5 +1,6 @@
-/// `crew onboard [--check <draft.json> | --seats] [--checkout <dir>]`. The seat probe plays a real
-/// turn on every seat, so `--seats`, and the probe ahead of `--check`, stay in Node for now.
+/// `crew onboard [--check <draft.json> | --seats] [--checkout <dir>]`. `--seats`, and the probe ahead
+/// of `--check`, play a real turn on every claude and pi seat. A roster with a muse seat goes to Node
+/// whole, as muse turns are not in Blood.
 namespace crew.onboard
 
 const USAGE: str = "usage: crew onboard [--check <draft.json> | --seats] [--checkout <dir>]"
@@ -34,11 +35,6 @@ fn parse(argv: Vec<str>, cwd: str) -> Option<Args> {
     .Some(out)
 }
 
-/// Whether the command line is a valid `--seats` run, which Node does whole.
-pub fn passes_through(argv: Vec<str>) -> bool {
-    if parse(argv, "/") is .Some(a) { a.seats } else { false }
-}
-
 /// A closed stdout does not change the exit code.
 pub fn say(line: str) -> bool needs { std.sys.Stdio } {
     try {
@@ -49,147 +45,113 @@ pub fn say(line: str) -> bool needs { std.sys.Stdio } {
     }
 }
 
-/// Writes on what the probe wrote. As with `say`, a closed stream does not change the exit code.
-fn relay(chunk: std.bytes.Bytes, errors: bool) -> bool needs { std.sys.Stdio } {
-    try {
-        if errors {
-            std.sys.Stdio.write_err_bytes(chunk.view_of())?
-        } else {
-            std.sys.Stdio.write_out(chunk.view_of())?
-        }
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
+const STOPPED: str = "crew onboard: the seat probe was stopped by a signal; nothing was calibrated"
+
+/// How the probe left the run: its exit code and whether calibration may follow, or `.Node` when
+/// the whole run is Node's.
+@derive(Copy)
+enum Probed {
+    Done { code: u8 }
+    Passed
+    Node
 }
 
-/// Sends the probe's process group TERM, gives it a second to end, then kills what is left.
-fn stop(mut child: std.sys.IoChild) needs { std.sys.ProcSys, std.sys.Clock } fails { std.sys.IoError } {
-    let pgid = child.pid().to_u64().to_i32()
-    if !crew.checks.signal_group(pgid, 15) { return }
-    for _ in 0..200 {
-        // Reaps the leader, so that the group reads empty once the rest has ended.
-        let _ = child.try_wait()?
-        if !crew.checks.signal_group(pgid, 0) { return }
-        std.sys.Clock.sleep(std.time.nanos(5000000))
-    }
-    let _ = crew.checks.signal_group(pgid, 9)
-}
-
-/// The exit code of Node's `crew onboard --seats`, after relaying both its streams unchanged. It
-/// gets no deadline here: Node bounds each seat itself. A stop signal is passed on and ends the run.
-fn probe(checkout: str, watcher: std.sys.SignalWatcher) -> u8
-needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+/// Probes every seat of the roster and prints Node's report.
+fn probe(checkout: str, dir: str, crew_root: str, check_grants: bool, watcher: std.sys.SignalWatcher) -> Probed
+needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, std.sys.Random } {
+    let personal = std.path.join(crew_root, "agents.json")
+    let project = std.path.join(dir, "agents.json")
     try {
-        let .Some(script) = crew.node_script()? else {
-            std.sys.Stdio.eprintln("crew onboard: cannot find bin/crew.mjs; set CREW_HOME to the crew home")
-            return 1
+        let host = crew.seat_host()?
+        let definitions = std.path.join(host.home, "crew/agents")
+        let overrides = crew.agents.load_roster(personal.clone(), project.clone())?.overrides
+        let cells = crew.seat_probe.cells(definitions.clone(), overrides.clone(), checkout, host, false)?
+        for i in 0..cells.len() {
+            if cells[i].agent == "muse" { return .Node }
         }
-        let cmd = std.sys.command("env")
-        for arg in ["node", script.clone(), "onboard", "--seats", "--checkout", checkout.clone()] {
-            std.sys.arg(mut cmd, arg)
+        if check_grants { cells = crew.seat_probe.cells(definitions, overrides, checkout, host, true)? }
+        let scratch = crew.seat_probe.scratch()?
+        let swept = false
+        defer { if !swept { let _ = crew.seat_probe.remove_scratch(scratch.clone()) } }
+        let played: Vec<crew.seat_probe.Verdict> = []
+        provide { crew.seat_transport.Stop.Watching(watcher) } {
+            for i in 0..cells.len() {
+                let found: Option<crew.seat_probe.Verdict> = if crew.seat_transport.Stop.stopped() { .None } else { crew.seat_probe.play(cells[i], i, checkout, scratch, host) }
+                let .Some(one) = found else {
+                    std.sys.Stdio.eprintln(STOPPED)
+                    return .Done { code: 1 }
+                }
+                played.push(one)
+            }
+            if crew.seat_transport.Stop.stopped() {
+                std.sys.Stdio.eprintln(STOPPED)
+                return .Done { code: 1 }
+            }
         }
-        let env: Vec<str> = []
-        for (name, value) in std.sys.Env.vars() { env.push("$name=$value") }
-        cmd.env = .Some(env)
-        // The launcher starts further processes, so it leads a group that can be signalled whole.
-        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
-            stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
-        })?
-        defer std.sys.IoChild.abort(move child)
-        let chunk = std.bytes.Bytes.new()
-        let out_open = true
-        let err_open = true
-        loop {
-            // The terminal's signals do not reach the probe's group, so they are passed on here.
-            if std.sys.Signals.wait(watcher, .Some(0))? is .Some(_) {
-                stop(mut child)?
-                std.sys.Stdio.eprintln("crew onboard: the seat probe was stopped by a signal; nothing was calibrated")
-                return 1
+        // Node's failed removal of the sessions ends the run before the report.
+        swept = true
+        if !crew.seat_probe.remove_scratch(scratch.clone()) { return .Done { code: 1 } }
+        let failed = false
+        for i in 0..cells.len() {
+            for j in 0..cells[i].uses.len() {
+                let (line, unavailable) = crew.seat_probe.row(cells[i], cells[i].uses[j], played[i])
+                let _ = say(line)
+                if unavailable { failed = true }
             }
-            if out_open {
-                chunk.clear()
-                try {
-                    out_open = child.read_stdout_within(mut chunk, 5000000)? != 0
-                } catch {
-                    std.sys.IoError { kind: .TimedOut, .. } => out_open = true,
-                    _ => ?,
-                }
-                let _ = relay(chunk, false)
-            }
-            if err_open {
-                chunk.clear()
-                try {
-                    err_open = child.read_stderr_within(mut chunk, 5000000)? != 0
-                } catch {
-                    std.sys.IoError { kind: .TimedOut, .. } => err_open = true,
-                    _ => ?,
-                }
-                let _ = relay(chunk, true)
-            }
-            if out_open || err_open { continue }
-            if child.try_wait()? is .Some(exit) {
-                return match exit {
-                    .Code { code } => code,
-                    _ => {
-                        std.sys.Stdio.eprintln("crew onboard: the seat probe was ended by a signal; nothing was calibrated")
-                        1
-                    },
-                }
-            }
-            std.sys.Clock.sleep(std.time.nanos(5000000))
         }
+        if failed {
+            let _ = say("crew onboard: unavailable seats above; override in $personal or $project\n")
+            return .Done { code: 1 }
+        }
+        .Passed
     } catch {
+        crew.agents.Refused { message } => {
+            let _ = say("crew onboard: roster: $message\n")
+            .Done { code: 1 }
+        },
+        crew.claude.Refused { message, .. } => {
+            std.sys.Stdio.eprintln("crew onboard: $message")
+            .Done { code: 1 }
+        },
         std.sys.IoError { path, kind } => {
-            std.sys.Stdio.eprintln("crew onboard: cannot run the Node seat probe: io error at ${crew.onboard_record.io_text(path, kind)}")
-            1
+            std.sys.Stdio.eprintln("crew onboard: cannot run the seat probe: io error at ${crew.onboard_record.io_text(path, kind)}")
+            .Done { code: 1 }
         },
-        std.Malformed { .. } => {
-            std.sys.Stdio.eprintln("crew onboard: cannot run the Node seat probe: CREW_HOME is not UTF-8")
-            1
+        std.os.Errno { code } => {
+            std.sys.Stdio.eprintln("crew onboard: cannot run the seat probe: system error $code")
+            .Done { code: 1 }
         },
     }
 }
 
-/// Runs the verb on the arguments after `onboard` and returns its exit code.
-pub fn verb(argv: Vec<str>, no_node: bool, budgets: crew.calibration.Budgets) -> u8
-needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, crew.run_pid.ProbeIo } {
+/// Runs the verb on the arguments after `onboard` and returns its exit code, or `.None` when the
+/// whole command line is to be run by Node.
+pub fn verb(argv: Vec<str>, no_node: bool, budgets: crew.calibration.Budgets) -> Option<u8>
+needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, std.sys.Random, crew.run_pid.ProbeIo } {
     let cwd = try {
         std.sys.Fs.resolve(".")?
     } catch {
         std.sys.IoError { .. } => "/",
     }
-    let parsed = parse(argv, cwd)
-    if no_node {
-        let refused = if parsed is .Some(a) {
-            if a.seats { "onboard --seats" } else if a.draft != "" { "onboard --check" } else { "" }
-        } else {
-            "onboard"
-        }
-        if refused != "" {
-            std.sys.Stdio.eprintln("crew $refused: not ported to Blood, and CREW_NO_NODE=1 refuses to pass it to Node")
-            return 1
-        }
-    }
-    let .Some(args) = parsed else {
+    let .Some(args) = parse(argv, cwd) else {
         std.sys.Stdio.eprintln(USAGE)
-        return 2
+        return .Some(2)
     }
     try {
         let watcher = crew.child.stop_signals()?
-        let code = run(args, cwd, budgets, watcher)
+        let code = run(args, cwd, no_node, budgets, watcher)
         std.sys.Signals.close(move watcher)?
         code
     } catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("crew onboard: cannot watch for signals")
-            1
+            .Some(1)
         },
     }
 }
 
-fn run(args: Args, cwd: str, budgets: crew.calibration.Budgets, watcher: std.sys.SignalWatcher) -> u8
-needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, crew.run_pid.ProbeIo } {
+fn run(args: Args, cwd: str, no_node: bool, budgets: crew.calibration.Budgets, watcher: std.sys.SignalWatcher) -> Option<u8>
+needs { std.os.Libc, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, crew.run_pid.ProbeIo } {
     let checkout = args.checkout.clone()
     if checkout == "" {
         let git = crew.checks.run(crew.checks.Spec {
@@ -198,17 +160,17 @@ needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys
         }, budgets.controls, watcher)
         if git.stopped || git.status == "cancelled" {
             std.sys.Stdio.eprintln("crew onboard: stopped by a signal")
-            return 1
+            return .Some(1)
         }
         if git.status != "green" {
             std.sys.Stdio.eprintln("crew onboard: not inside a git checkout; pass --checkout <dir>")
-            return 1
+            return .Some(1)
         }
         checkout = git.stdout.trim().clone()
     }
     let .Some(home) = crew.lane_core.home() else {
         std.sys.Stdio.eprintln("crew onboard: HOME is not set")
-        return 1
+        return .Some(1)
     }
     let crew_root = crew.onboard_record.resolve(cwd, "$home/.crew")
     let dir = ""
@@ -216,24 +178,36 @@ needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys
         dir = crew.onboard_record.project_dir(checkout, crew_root, 60000, watcher)?
         if args.draft == "" && !args.seats {
             let ok = crew.onboard_record.migrate(checkout, dir)?
-            return if ok { 0 } else { 1 }
+            return .Some(if ok { 0 } else { 1 })
         }
     } catch {
         crew.onboard_record.Refusal { message, .. } => {
             let _ = say("crew onboard: $message\n")
-            return 1
+            return .Some(1)
         },
         crew.onboard_record.Failed { message } => {
             let _ = say("crew onboard: $message\n")
-            return 1
+            return .Some(1)
         },
         std.sys.IoError { path, kind } => {
             let _ = say("crew onboard: io error at ${crew.onboard_record.io_text(path, kind)}\n")
-            return 1
+            return .Some(1)
         },
     }
-    let code = probe(checkout, watcher)
-    if args.seats || code != 0 { return code }
+    match probe(checkout, dir, crew_root, args.seats, watcher) {
+        .Done { code } => return .Some(code),
+        .Node => {
+            let name = if args.seats { "onboard --seats" } else { "onboard --check" }
+            if no_node {
+                std.sys.Stdio.eprintln("crew $name: muse seats are not ported to Blood, and CREW_NO_NODE=1 refuses to pass the run to Node")
+                return .Some(1)
+            }
+            std.sys.Stdio.eprintln("crew $name: the roster seats muse, which is not ported to Blood; passing the whole run to Node")
+            return .None
+        },
+        .Passed => {},
+    }
+    if args.seats { return .Some(0) }
     let report = crew.calibration.check(checkout, args.draft, dir, crew_root, budgets, watcher)
     for row in report.rows {
         let _ = say("crew onboard: ${row.pattern}: ${if row.reason == "" { "proven" } else { row.reason.clone() }}\n")
@@ -241,5 +215,5 @@ needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys
     if report.rows.len() == 0 {
         let _ = say("crew onboard: ${if report.green { "no proof entries; project recorded" } else { "failed" }}\n")
     }
-    if report.green { 0 } else { 1 }
+    .Some(if report.green { 0 } else { 1 })
 }

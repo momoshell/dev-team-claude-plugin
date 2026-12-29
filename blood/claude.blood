@@ -251,8 +251,10 @@ fn skill(name: str, host: Host, workdir: str) -> Skill needs { std.sys.Fs } fail
     let path = skill_path(name, host, workdir)?
     let file = try {
         std.sys.Fs.stat(crew.lane_core.real(path)?)?.kind == std.sys.FileKind.File
-    } catch { std.sys.IoError { .. } => false }
-    if !file { fail refused("grant-unsupported", "adapter-claude granted skill ${std.json.encode(path)} is not a readable file") }
+    } catch {
+        std.sys.IoError { kind, .. } => fail refused("grant-unsupported", "adapter-claude cannot read granted skill ${std.json.encode(path)} (${crew.show_json.fs_fault(kind, "stat", path)}) — refusing to boot a silently weaker seat"),
+    }
+    if !file { fail refused("grant-unsupported", "adapter-claude granted skill ${std.json.encode(path)} is not a file — refusing to boot a seat whose skill the CLI will not load") }
     let parts = path.split("/")
     let last = parts[parts.len() - 1].clone()
     let dir_name = if last == "SKILL.md" { parts[parts.len() - 2].clone() } else if last.ends_with(".md") { "${last[0..last.len() - 3]}" } else { last }
@@ -263,7 +265,7 @@ fn scout(host: Host) -> str needs { std.sys.Fs } fails { Refused } {
     let def_path = std.path.join(host.home, "crew/pi/agents/scout.json")
     let native_path = std.path.join(host.home, "crew/adapters/claude-scout.json")
     try {
-        let def = std.json.Value.parse(std.sys.Fs.read_text(def_path)?)?
+        let def = std.json.Value.parse(crew.lane_core.read_lossy(def_path)?)?
         let native = std.json.Value.parse(std.sys.Fs.read_text(native_path)?)?
         let description = str_or(def, "description", "")
         let prompt = str_or(def, "prompt", "")
@@ -330,19 +332,16 @@ pub fn number_of(value: str) -> Option<u64> {
     try { .Some(std.num.parse_u64(value)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
 }
 
-/// Every check that comes before a seat: a refusal here starts no process and writes nothing.
-pub fn preflight(req: Request, host: Host) -> Plan needs { std.sys.Fs } fails { Refused } {
-    if !req.definition.is_object() { fail refused("", "definition must be an object") }
-    let agent = str_or(req.definition, "agent", "")
-    if agent != "claude" { fail refused("", "unsupported agent: ${if agent.is_empty() { "undefined" } else { agent }}") }
-    let shared = common(req, host)?
-    let role = shared.role.clone()
-    let writes = shared.writes.clone()
-    let wait_s = shared.wait_s
-    let effort = shared.effort.clone()
-    let workdir = shared.workdir.clone()
-    let claude_acp = binary("claude ACP", req.binaries, "claudeAcp", "claude-agent-acp", host.env)?
-    let claude = binary("claude", req.binaries, "claude", "claude", host.env)?
+/// What a claude seat is granted, resolved without writing or looking for the seat's binaries.
+pub struct Grants {
+    tools: Vec<str>
+    skills: Vec<Skill>
+    readgate: bool
+    fff: Option<str>
+    agents: Option<str>
+}
+
+pub fn grants(req: Request, host: Host, role: str, writes: str, workdir: str) -> Grants needs { std.sys.Fs } fails { Refused } {
     let tools = tool_list(req.definition, writes)?
 
     let names = list(req.definition, "skills", "skills must be a list of skill names or paths")?
@@ -351,7 +350,6 @@ pub fn preflight(req: Request, host: Host) -> Plan needs { std.sys.Fs } fails { 
         if name.is_empty() { fail refused("", "extensions must be a list of extension names") }
     }
     let skills: Vec<Skill> = []
-    let seen: Vec<str> = []
     let readgate = false
     let fff: Option<str> = .None
     let subagent = false
@@ -371,26 +369,47 @@ pub fn preflight(req: Request, host: Host) -> Plan needs { std.sys.Fs } fails { 
             let path = std.path.join(host.home, "crew/pi/extensions/$name.ts")
             let there = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
             if !there { fail refused("extension-missing", "seat $role extension grant expected an existing checkout-relative path, found missing, at $path") }
-            unsupported.push(name)
+            unsupported.push(path)
         } else {
             fail refused("unknown-grant", "seat $role has unregistered extension ${std.json.encode(name)}")
         }
     }
     let agents: Option<str> = .None
-    if subagent { agents = .Some(scout(host)?) }
+    if subagent {
+        // Node checks the registered definition first, with the same words for every agent.
+        let _ = crew.pi_launch.scout(role, host)?
+        agents = .Some(scout(host)?)
+    }
     let advisor = req.definition.get_view("advisor") is .Some(a) && !a.is_null()
+    if !unsupported.is_empty() || advisor {
+        fail refused("grant-unsupported", "adapter-claude cannot express grants {\"extensions\":${json_list(unsupported)},\"advisor\":$advisor} — refusing to boot a silently weaker seat")
+    }
     for i in 0..names.len() {
         let found = skill(names[i].clone(), host, workdir)?
-        let key = found.name.lower()
-        if seen.contains(key) {
-            fail refused("grant-unsupported", "adapter-claude cannot materialise duplicate skill name ${std.json.encode(found.name)}")
+        for j in 0..skills.len() {
+            if skills[j].name.lower() == found.name.lower() {
+                fail refused("grant-unsupported", "adapter-claude cannot materialise duplicate skill name ${std.json.encode(found.name)}: it collides with ${std.json.encode(skills[j].name)}, which differs only in case on a case-insensitive filesystem — refusing to boot an ambiguous seat")
+            }
         }
-        seen.push(key)
         skills.push(found)
     }
-    if !unsupported.is_empty() || advisor {
-        fail refused("grant-unsupported", "adapter-claude cannot express grants [${std.text.join(unsupported, ", ")}] advisor=$advisor — refusing to boot a silently weaker seat")
-    }
+    Grants { tools, skills, readgate, fff, agents }
+}
+
+/// Every check that comes before a seat: a refusal here starts no process and writes nothing.
+pub fn preflight(req: Request, host: Host) -> Plan needs { std.sys.Fs } fails { Refused } {
+    if !req.definition.is_object() { fail refused("", "definition must be an object") }
+    let agent = str_or(req.definition, "agent", "")
+    if agent != "claude" { fail refused("", "unsupported agent: ${if agent.is_empty() { "undefined" } else { agent }}") }
+    let shared = common(req, host)?
+    let role = shared.role.clone()
+    let writes = shared.writes.clone()
+    let wait_s = shared.wait_s
+    let effort = shared.effort.clone()
+    let workdir = shared.workdir.clone()
+    let claude_acp = binary("claude ACP", req.binaries, "claudeAcp", "claude-agent-acp", host.env)?
+    let claude = binary("claude", req.binaries, "claude", "claude", host.env)?
+    let Grants { tools, skills, readgate, fff, agents } = grants(req, host, role, writes, workdir)?
     let deny = if writes == "task-dir" { "Edit,NotebookEdit" } else { "" }
     if fff.is_some() { deny = if deny.is_empty() { "Glob,Grep" } else { "$deny,Glob,Grep" } }
     let .Some(found) = on_path("node", host.env) else { fail refused("ACP_BINARY_MISSING", "Node executable is unavailable: \"node\" was not found on an absolute PATH directory") }
@@ -453,7 +472,7 @@ pub fn json_list(items: Vec<str>) -> str {
 pub fn environment(inherited: Vec<(str, str)>, overrides: Vec<(str, Option<str>)>) -> Vec<str> {
     let out: Vec<str> = []
     for i in 0..inherited.len() {
-        let overridden = inherited[i].0 == "CREW_PI_AGENTS" || inherited[i].0.starts_with("CREW_ADVISOR")
+        let overridden = inherited[i].0.starts_with("CREW_PI_AGENT") || inherited[i].0.starts_with("CREW_ADVISOR")
         for j in 0..overrides.len() {
             if overrides[j].0 == inherited[i].0 { overridden = true }
         }

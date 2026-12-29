@@ -28,6 +28,7 @@ function act(prompt) {
   if (role === 'lead') {
     envelope(mode === 'replan' ? { decision: 'bounce', target: 'planner', instructions: 'plan the greeting' } : ['lead-bounce', 'lead-again', 'continue'].includes(mode) ? { decision: 'bounce', target: 'builder', instructions: 'say hello properly' } : { decision: 'escalate', question: 'which way?' })
   } else if (role === 'planner') {
+    writeFileSync(task + '/planned-on', spawnSync('git', ['status', '--porcelain'], { cwd: work, encoding: 'utf8' }).stdout)
     writeFileSync(task + '/plan.md', '# Plan\\n\\n## Drill steps\\n\\nRun it.\\n')
     const subject = mode === 'repair' && !repaired ? 'no type' : 'feat(greet): add a greeting'
     if (mode === 'repair') writeFileSync(task + '/asked', '')
@@ -50,6 +51,8 @@ function act(prompt) {
     const sh = (line) => spawnSync('sh', ['-c', line], { cwd: work })
     if (mode === 'rework' && nth === 2) writeFileSync(work + '/late.txt', 'late\\n')
     if (mode === 'conflict' || mode === 'moved-base') sh('git clone -q -b trunk ../origin.git ../other && cd ../other && echo theirs > ' + (mode === 'conflict' ? 'a.txt' : 'b.txt') + ' && git add -A && git commit -qm theirs && git push -q origin trunk')
+    // Work a restart has to discard: an edit of a tracked file, and a new one.
+    if (['mech-gap', 'mech-guard'].includes(mode) && nth === 1) sh('echo x >> "$(git ls-files | head -1)"; echo x > left.txt')
     if (mode === 'stray-protected') sh('mkdir -p guard && echo x > guard/x')
     if (mode === 'taken') sh('git push -q origin $(git commit-tree -p HEAD -m other HEAD^{tree}):refs/heads/lane')
     if (mode === 'commits') { spawnSync('git', ['add', '-A'], { cwd: work }); spawnSync('git', ['commit', '-qm', 'seat'], { cwd: work }) }
@@ -57,6 +60,7 @@ function act(prompt) {
     else if (mode === 'silent') envelope({ summary: 'stuck' }, 'escalate')
     else if (mode === 'continue' && nth === 1) envelope({ summary: 'half' }, 'insufficient')
     else if (mode === 'continue' && nth === 2) envelope({ summary: 'stuck', question: 'which?' }, 'escalate')
+    else if (mode === 'question-blank' && nth === 1) envelope({ summary: 'stuck', question: ' ' }, 'escalate')
     else if (mode === 'mech-gap' && nth === 1) envelope({ summary: 'half', gap: 'which greeting' }, 'insufficient')
     else envelope({ summary: 'added', tests: [], notes: 'built', ...(mode.startsWith('mech') ? { subject: 'feat(greet): greet by hand' } : {}) })
     if (mode === 'stop-returned') { ready(); return 'hold' }
@@ -230,6 +234,8 @@ const LANES = [
   // Both reviews run before the builder gets their findings.
   ['judge', null, 'planner builder reviewer tech-lead builder reviewer tech-lead', { tier: 'judge', roster: judged }],
   ['silent', 'no-progress', 'planner builder builder'],
+  // A blank question is no question.
+  ['question-blank', null, 'planner builder builder reviewer'],
   ['commits', 'head-moved', 'planner builder'],
   ['stray', 'dirty-worktree', 'planner builder reviewer'],
   // A red fast check goes back to the builder, unless the base is red too.
@@ -377,6 +383,11 @@ const stopped = (lane, got, reason, turns) => {
   const lane = world('suite-dirty')
   stopped(lane, ran(lane, { suite: { command: 'touch', args: ['made.txt'] } }), 'dirty-worktree', 'planner builder')
 }
+// A red suite that committed moved the lane: no build, restart or review goes on from its commit.
+{
+  const lane = world('suite-commits')
+  stopped(lane, ran(lane, { suite: { command: 'sh', args: ['-c', 'git commit -qm suite; exit 1'] } }), 'head-moved', 'planner builder')
+}
 // An edit after the green suite is not reviewed or committed as what the suite passed.
 {
   const lane = world('suite-late-edit')
@@ -408,6 +419,7 @@ for (const [mode, more, turns, tier] of [
   assert.equal(got.rows.find((row) => row.event === 'tier-raised').to, tier, got.context)
   assert.equal(got.rows.filter((row) => row.check === 'discard').length, 2, got.context)
   assert.match(lane.prompt('planner', 2), /mechanical-restart/, got.context)
+  assert.equal(readFileSync(join(lane.task, 'planned-on'), 'utf8'), '', got.context)
   assert.doesNotMatch(got.made(), /not reviewed/)
 }
 // On a judge lane both reviews wait for a green suite, and the builder hears the suite alone.

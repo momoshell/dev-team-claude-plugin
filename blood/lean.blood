@@ -99,6 +99,8 @@ struct Run {
     notes: str = ""
     report: std.json.Value = .Null
     feedback: Vec<std.json.Value>
+    /// The commit every build of the lane starts from, once the lane is on its base.
+    start: str = ""
     /// Heard by the builder's next turn only, ahead of `feedback`.
     asked: Vec<std.json.Value>
     ledger: crew.lead.Ledger = .{}
@@ -336,6 +338,11 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
             run.changed = false
             run.ledger.refunded = false
             let .Some(head) = crew.publish.head(run.checkout) else { return failed(.HeadMoved) }
+            // A check that committed has moved the lane from under its review.
+            if head != run.start {
+                run.observation = moved(run.start, run.checkout)
+                return failed(.HeadMoved)
+            }
             let before = crew.publish.snapshot(run.checkout)
             let sent: Vec<std.json.Value> = []
             for item in run.asked { sent.push(item.clone()) }
@@ -385,7 +392,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
                 return failed(.NoProgress)
             }
             // Node's retry spends a builder round.
-            if status == "escalate" && !crew.seat_value.truthy(at(details, "question")) {
+            if status == "escalate" && crew.readgate.trim_space(text(details, "question")).is_empty() {
                 run.asked = [crew.lead.question_item()].to_vec()
                 continue
             }
@@ -434,8 +441,11 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
 fn restarted(mut run: Run, to: str, reason: str, detail: Vec<(str, std.json.Value)>) -> Option<crew.r#loop.Event>
 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
 fails { std.sys.IoError, crew.lean_turn.Unseated } {
-    let .Some(start) = crew.publish.head(run.checkout) else { return .Some(failed(.HeadMoved)) }
-    match crew.review.restart(mut run.lane, mut run.ledger, run.checkout, start, to, reason, detail) {
+    if crew.publish.head(run.checkout) != .Some(run.start.clone()) {
+        run.observation = moved(run.start, run.checkout)
+        return .Some(failed(.HeadMoved))
+    }
+    match crew.review.restart(mut run.lane, mut run.ledger, run.checkout, run.start, to, reason, detail) {
         .Halt { reason, observation } => {
             run.observation = observation.clone()
             .Some(failed(match reason {
@@ -833,7 +843,9 @@ fn rebase(mut run: Run) -> crew.r#loop.Event
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     match crew.publish.rebase(run.checkout) {
         .Onto { head, .. } => {
-            if !run.sha.is_empty() {
+            if run.sha.is_empty() {
+                run.start = head.clone()
+            } else {
                 if head != run.sha { run.pre_rebase = run.sha.clone() }
                 run.sha = head.clone()
             }

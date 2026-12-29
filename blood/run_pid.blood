@@ -23,40 +23,76 @@ pub layer ProbeIo.Live: ProbeIo needs { std.sys.Process, std.sys.Fs, std.sys.Env
     }
 
     fn signal(pid: u64) -> i32 {
-        try {
-            std.sys.Process.kill(pid, 0)?
-            0
-        } catch {
-            std.os.Errno { code } => code,
-        }
+        signal_errno(pid)
     }
 
     fn proc(path: str) -> Option<str> {
-        try {
-            .Some(crew.lane_core.read_lossy(path)?)
-        } catch {
-            std.sys.IoError { .. } => .None,
-        }
+        proc_text(path)
     }
 
     fn ps(pid: u64, timeout_ms: u64) -> Option<str> {
-        let cmd = std.sys.command("ps")
-        std.sys.arg(mut cmd, "-o")
-        std.sys.arg(mut cmd, "lstart=")
-        std.sys.arg(mut cmd, "-p")
-        std.sys.arg(mut cmd, "$pid")
-        let env: Vec<str> = ["LC_ALL=C", "TZ=UTC0"].to_vec()
+        let vars: Vec<str> = []
         for (key, value) in std.sys.Env.vars() {
-            if key != "LC_ALL" && key != "TZ" { env.push("$key=$value") }
+            vars.push("$key=$value")
         }
-        cmd.env = .Some(env)
-        std.sys.timeout(mut cmd, timeout_ms * 1000000)
-        try {
-            let out = std.sys.Process.run_status(cmd)?
-            if !out.timed_out && out.status is .Code { code: 0 } { .Some(out.stdout.clone()) } else { .None }
-        } catch {
-            std.sys.IoError { .. } => .None,
-        }
+        ps_under(vars, pid, timeout_ms)
+    }
+}
+
+/// `ProbeIo.Live` for threads: the environment is read once by the caller, because reading it is not
+/// safe to share.
+pub layer ProbeIo.Held(move vars: Vec<str>): ProbeIo needs { std.sys.Process, std.sys.Fs } {
+    fn platform() -> std.os.Os {
+        std.os.target()
+    }
+
+    fn signal(pid: u64) -> i32 {
+        signal_errno(pid)
+    }
+
+    fn proc(path: str) -> Option<str> {
+        proc_text(path)
+    }
+
+    fn ps(pid: u64, timeout_ms: u64) -> Option<str> {
+        ps_under(vars, pid, timeout_ms)
+    }
+}
+
+fn signal_errno(pid: u64) -> i32 needs { std.sys.Process } {
+    try {
+        std.sys.Process.kill(pid, 0)?
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    }
+}
+
+fn proc_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(crew.lane_core.read_lossy(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+fn ps_under(vars: Vec<str>, pid: u64, timeout_ms: u64) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("ps")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, "lstart=")
+    std.sys.arg(mut cmd, "-p")
+    std.sys.arg(mut cmd, "$pid")
+    let env: Vec<str> = ["LC_ALL=C", "TZ=UTC0"].to_vec()
+    for pair in vars {
+        if !pair.starts_with("LC_ALL=") && !pair.starts_with("TZ=") { env.push(pair.clone()) }
+    }
+    cmd.env = .Some(env)
+    std.sys.timeout(mut cmd, timeout_ms * 1000000)
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        if !out.timed_out && out.status is .Code { code: 0 } { .Some(out.stdout.clone()) } else { .None }
+    } catch {
+        std.sys.IoError { .. } => .None,
     }
 }
 

@@ -346,8 +346,14 @@ Decide that when you plan, not after the build.
 ### The suite
 
 ```bash
-npm test          # node --test --test-timeout=30000 "**/*.test.mjs"
+npm test          # node blood/testdata/visualizer-setup.mjs --test-timeout=30000 "**/*.test.mjs"
 ```
+
+The setup script builds the Blood `crew` binary, sets `DEVTEAM_CREW_BIN` and runs
+`node --test`. A visualizer test file that reaches the server needs that binary:
+run it as `node blood/testdata/visualizer-setup.mjs <file>`, or set
+`DEVTEAM_CREW_BIN` before `node --test <file>`. This applies to the direct form
+used below.
 
 Builtins-only: no test framework, no runner dependency. `node --test` with
 `node:test` and `node:assert/strict`. A fresh worktree with **no `node_modules`**

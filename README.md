@@ -149,9 +149,12 @@ What is enforced instead is the thing that actually shipped wrong metadata:
 
 ## Visualizer
 
-Build and start the local visualizer:
+Build and start the local visualizer. The server needs the Blood `crew` binary;
+the Node `crew` launcher cannot serve it.
 
 ```bash
+(cd blood && blood build crew.main -o /tmp/crew-blood)
+export DEVTEAM_CREW_BIN=/tmp/crew-blood
 npm run viz:build
 npm run viz:serve
 ```

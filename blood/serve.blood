@@ -1,0 +1,590 @@
+/// `crew serve --crew-root DIR`: one JSON request per stdin line, one JSON answer or event per stdout
+/// line, until stdin ends. blood/README.md lists the messages.
+namespace crew.serve
+
+const USAGE: str = "usage: crew serve --crew-root <dir>"
+const LISTERS: u64 = 2
+const DETAILERS: u64 = 4
+/// Requests a queue holds; one more is refused as overload.
+const ASKS: u64 = 64
+/// Lines waiting for the writer; a worker with one more waits, so encoded answers cannot pile up.
+const REPLIES: u64 = 8
+/// A lane answer of `LARGE` bytes or more waits until the ones queued leave it room under `BACKLOG`;
+/// one larger than that goes alone. None is cut.
+const LARGE: u64 = 1048576
+const BACKLOG: u64 = 67108864
+/// The backlog once the writer has gone: nobody waits for room.
+const GONE: u64 = 18446744073709551615
+
+struct Ask {
+    id: std.json.Value
+    method: str
+    params: std.json.Value
+}
+
+fn member(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(found) { found.to_owned() } else { .Null }
+}
+
+fn word(v: std.json.Value, key: str) -> str {
+    crew.lane_core.text(v, key) ?? ""
+}
+
+fn string(value: str) -> std.json.Value {
+    .Str { value: value.clone() }
+}
+
+fn flag(value: bool) -> std.json.Value {
+    .Bool { value }
+}
+
+fn list(items: Vec<std.json.Value>) -> std.json.Value {
+    let owned = items.clone()
+    .List { items: move owned.items }
+}
+
+fn reply(id: std.json.Value, key: str, value: std.json.Value) -> str {
+    let out = std.json.object()
+    out.push("id", id)
+    out.push(key, value)
+    std.json.encode(std.json.ObjectBuilder.finish(move out))
+}
+
+fn result(id: std.json.Value, value: std.json.Value) -> str {
+    reply(id, "result", value)
+}
+
+fn refusal(id: std.json.Value, why: str) -> str {
+    reply(id, "error", string(why))
+}
+
+/// The request on one line, or the answer that refuses it. A line with no readable id is refused with
+/// a null one.
+fn ask_of(line: str) -> Result<(std.json.Value, str, std.json.Value), str> {
+    let value: std.json.Value = .Null
+    try {
+        value = std.json.Value.parse(line)?
+    } catch {
+        std.json.Bad { .. } => return .Err(refusal(.Null, "the line is not JSON")),
+    }
+    let id = member(value, "id")
+    if !value.is_object() || id.is_null() { return .Err(refusal(.Null, "a request needs an id, a method and params")) }
+    let method = word(value, "method")
+    let params = member(value, "params")
+    if method == "" || !params.is_object() { return .Err(refusal(id, "a request needs an id, a method and params")) }
+    .Ok((id, method, params))
+}
+
+fn runs_answer(mut board: crew.lane_view.Board, params: std.json.Value) -> std.json.Value
+needs { std.sys.Fs, std.sys.Clock, crew.run_pid.ProbeIo } {
+    let mode = word(params, "mode")
+    let status = word(params, "status")
+    let filters = crew.lane_view.Filters {
+        mode: if mode == "" { .None } else { .Some(mode.clone()) },
+        status: if status == "" { .None } else { .Some(status.clone()) },
+        since: crew.lane_core.iso_ms(word(params, "since")),
+        until: crew.lane_core.iso_ms(word(params, "until")),
+    }
+    let runs: Vec<std.json.Value> = []
+    let absent: std.json.Value = .Null
+    let readable = true
+    try {
+        runs = crew.lane_view.list_runs(mut board, filters, std.sys.Clock.wall().ns / 1000000)?
+    } catch {
+        crew.lane_source.Unreadable { root, code } => {
+            readable = false
+            absent = string("lean root $root unreadable: $code")
+        },
+    }
+    let lean = std.json.object()
+    lean.push("readable", flag(readable))
+    lean.push("absent", absent)
+    lean.push("runs", if readable { std.json.Value.from_u64(runs.len()) } else { .Null })
+    let sources = std.json.object()
+    sources.push("lean", std.json.ObjectBuilder.finish(move lean))
+    let out = std.json.object()
+    out.push("runs", list(runs))
+    out.push("sources", std.json.ObjectBuilder.finish(move sources))
+    out.push("degraded", flag(!readable))
+    std.json.ObjectBuilder.finish(move out)
+}
+
+fn identity(board: crew.lane_view.Board, params: std.json.Value) -> crew.lane_view.Identified needs { std.sys.Fs } {
+    crew.lane_view.identify(board, word(params, "repo_slug"), word(params, "task_slug"), word(params, "adw_id"))
+}
+
+fn identify_answer(board: crew.lane_view.Board, params: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+    let found = identity(board, params)
+    let out = std.json.object()
+    out.push("lean", flag(found.lean))
+    if found.lane is .Some(lane) {
+        let one = std.json.object()
+        one.push("lane", string(lane.lane))
+        one.push("dir", string(lane.dir))
+        one.push("archived", flag(lane.archived))
+        out.push("lane", std.json.ObjectBuilder.finish(move one))
+    }
+    if found.error is .Some(error) { out.push("error", string(error)) }
+    std.json.ObjectBuilder.finish(move out)
+}
+
+fn segment(value: str) -> bool {
+    value != "" && value != "." && value != ".." && !value.contains("/") && !value.contains("\\")
+}
+
+fn journal_body(dir: str, verified: bool, rows: Vec<std.json.Value>, skipped: u64, lines: Vec<u64>, degraded: bool, error: Option<str>, stages: Option<std.json.Value>) -> std.json.Value {
+    let numbers: Vec<std.json.Value> = []
+    for line in lines {
+        numbers.push(std.json.Value.from_u64(line))
+    }
+    let out = std.json.object()
+    out.push("dir", if dir == "" { .Null } else { string(dir) })
+    out.push("verified", flag(verified))
+    out.push("rows", list(rows))
+    out.push("skipped_malformed", std.json.Value.from_u64(skipped))
+    out.push("skipped_line_numbers", list(numbers))
+    out.push("degraded", flag(degraded))
+    if error is .Some(why) { out.push("error", string(why)) }
+    if stages is .Some(found) { out.push("stage_evidence", found.clone()) }
+    std.json.ObjectBuilder.finish(move out)
+}
+
+fn journal_refusal(why: str) -> std.json.Value {
+    journal_body("", false, [], 0, [], false, .Some(why.clone()), .None)
+}
+
+fn journal_answer(board: crew.lane_view.Board, params: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+    if !segment(word(params, "repo_slug")) || !segment(word(params, "task_slug")) { return journal_refusal("invalid repo_slug or task_slug") }
+    let found = identity(board, params)
+    if !found.lean { return journal_refusal("only lean lanes have journals") }
+    if found.error is .Some(error) { return journal_refusal(error) }
+    let .Some(lane) = found.lane else { return journal_refusal("only lean lanes have journals") }
+    let read = crew.journal.read(lane.dir)
+    let rows = crew.lane_view.journal_rows(read)
+    let stages: Option<std.json.Value> = .None
+    if read.error is .None { stages = .Some(crew.lane_view.stage_evidence(lane.dir, rows)) }
+    journal_body(lane.dir, true, rows, read.skipped, read.skipped_lines, read.error is .Some(_), read.error.clone(), stages)
+}
+
+fn seat_refusal(status: u64, why: str) -> std.json.Value {
+    let out = std.json.object()
+    out.push("status", std.json.Value.from_u64(status))
+    out.push("error", string(why))
+    out.push("sessions", list([]))
+    std.json.ObjectBuilder.finish(move out)
+}
+
+fn seats_answer(board: crew.lane_view.Board, params: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+    let found = identity(board, params)
+    if !found.lean { return seat_refusal(404, "not a lean lane") }
+    if found.error is .Some(error) { return seat_refusal(404, error) }
+    let .Some(lane) = found.lane else { return seat_refusal(404, "not a lean lane") }
+    let .Some(role) = crew.lane_core.text(params, "role") else { return seat_refusal(400, "null is not a member of lane ${lane.lane}") }
+    crew.lane_view.seat_sessions(lane, role)
+}
+
+fn map_answer(params: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+    let strict = member(params, "requireSkillFiles").as_bool() == .Some(true)
+    let out = std.json.object()
+    out.push("valid", flag(crew.skill_map.valid(member(params, "map"), word(params, "root"), strict)))
+    std.json.ObjectBuilder.finish(move out)
+}
+
+/// The answer to one request that reads lanes. `subscribe` and `localInbox` are answered elsewhere.
+pub fn answer(mut board: crew.lane_view.Board, id: std.json.Value, method: str, params: std.json.Value) -> str
+needs { std.sys.Fs, std.sys.Clock, crew.run_pid.ProbeIo } {
+    match method {
+        "listRuns" => result(id, runs_answer(mut board, params)),
+        "identify" => result(id, identify_answer(board, params)),
+        "journal" => result(id, journal_answer(board, params)),
+        "seatSessions" => result(id, seats_answer(board, params)),
+        "validateSkillMap" => result(id, map_answer(params)),
+        _ => refusal(id, "unknown method $method"),
+    }
+}
+
+/// Queues a line for the writer, waiting while the queue is full. It fails only once the writer has
+/// gone and closed the queue.
+fn post(out: std.sync.Channel<str>, line: str) {
+    match out.send(line.clone()) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+/// Posts a lane answer once its bytes fit beside the large ones not yet written.
+fn post_answer(out: std.sync.Channel<str>, backlog: view std.sync.Mutex<u64>, line: str) needs { std.sys.Clock } {
+    let len = line.len()
+    if len >= LARGE {
+        loop {
+            let taken: bool = backlog.with({ mut held: u64 =>
+                if held == GONE { true }
+                else if held == 0 || held + len <= BACKLOG {
+                    held = held + len
+                    true
+                } else { false }
+            })
+            if taken { break }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+    }
+    post(out, line)
+}
+
+/// The next line queued, or `.None` once the queue is closed and empty.
+fn queued(from: std.sync.Channel<str>) -> Option<str> {
+    try {
+        .Some(from.recv()?)
+    } catch {
+        std.sync.ChannelClosed => .None,
+    }
+}
+
+fn write_loop(out: std.sync.Channel<str>, backlog: view std.sync.Mutex<u64>) needs { std.sys.Stdio } {
+    try {
+        while queued(out) is .Some(line) {
+            std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str("$line\n").view_of())?
+            let len = line.len()
+            if len >= LARGE { backlog.with({ mut held: u64 => held = if held > len { held - len } else { 0 } }) }
+        }
+    } catch {
+        // The reader has gone; its end of stdin closes too.
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("crew serve: cannot write: ${crew.journal.error_code(kind)}")
+            // Whoever is waiting to queue a line is let go.
+            std.sync.Channel.close(out)
+            backlog.with({ mut held: u64 => held = GONE })
+        },
+    }
+}
+
+/// A worker on a queue of lane reads; several share a queue, so a slow answer holds only one of them.
+/// `memo` carries the liveness probes from one listing to the next, whichever worker makes it.
+fn read_loop(root: str, archive: str, memo: view std.sync.Mutex<crew.lane_view.Kept>, backlog: view std.sync.Mutex<u64>, asks: std.sync.Channel<str>, out: std.sync.Channel<str>)
+needs { std.sys.Fs, std.sys.Clock, crew.run_pid.ProbeIo } {
+    let board = crew.lane_view.Board.new(root, archive)
+    while queued(asks) is .Some(line) {
+        match ask_of(line) {
+            .Ok((id, method, params)) => {
+                let listing = method == "listRuns"
+                if listing { memo.with({ mut kept: crew.lane_view.Kept => board.recall(kept) }) }
+                let answered = answer(mut board, id, method, params)
+                if listing { memo.with({ mut kept: crew.lane_view.Kept => kept = board.merged(kept) }) }
+                post_answer(out, backlog, answered)
+            },
+            .Err(refused) => post(out, refused),
+        }
+    }
+}
+
+/// Whether the child `pid` has ended, taking its exit status if it has.
+fn reaped(pid: u32) -> bool needs { std.sys.ProcSys } {
+    let status = std.sys.SpawnStatus { value: 0 }
+    try {
+        // 1 is WNOHANG: 0 says it is still running.
+        std.sys.ProcSys.wait(pid.to_i32(), mut status, 1)? != 0i32
+    } catch {
+        std.os.Errno { .. } => true,
+    }
+}
+
+/// Claude's sessions, unless the program an earlier read gave up on is still running; then nothing is
+/// started. Returns the pid of a program this read gave up on.
+fn one_claude(held: Option<u32>, env: Vec<str>) -> (crew.inbox_claude.Sessions, Option<u32>)
+needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock } {
+    if held is .Some(pid) && !reaped(pid) {
+        return (crew.inbox_claude.Sessions { rows: [], error: .Some("an earlier claude agents --json has not exited") }, held)
+    }
+    let (sessions, child) = crew.inbox_claude.read_owned(env, 2000, 1048576)
+    match move child {
+        .Some(running) => (sessions, crew.inbox_claude.leave(move running)),
+        .None => (sessions, .None),
+    }
+}
+
+/// Reads this machine's inbox once for every request that is waiting or arrives while `claude` runs.
+fn inbox_loop(root: str, env: Vec<str>, backlog: view std.sync.Mutex<u64>, asks: std.sync.Channel<str>, out: std.sync.Channel<str>)
+needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, crew.run_pid.ProbeIo } {
+    let held: Option<u32> = .None
+    while queued(asks) is .Some(first) {
+        let (sessions, next) = one_claude(held, env)
+        held = next
+        let waiting: Vec<str> = [first.clone()].to_vec()
+        loop {
+            match asks.try_recv() {
+                .Ok(more) => waiting.push(more),
+                .Err(_) => break,
+            }
+        }
+        let body = crew.inbox.local_peer(root, sessions)
+        for line in waiting {
+            match ask_of(line) {
+                .Ok((id, _, _)) => post_answer(out, backlog, result(id, body)),
+                .Err(refused) => post(out, refused),
+            }
+        }
+    }
+}
+
+fn subscribed_line(id: std.json.Value, enabled: bool) -> str {
+    let out = std.json.object()
+    out.push("subscribed", flag(enabled))
+    result(id, std.json.ObjectBuilder.finish(move out))
+}
+
+fn event_line(lane: str) -> str {
+    let out = std.json.object()
+    out.push("type", string("journal"))
+    out.push("lane", string(lane))
+    std.json.encode(std.json.ObjectBuilder.finish(move out))
+}
+
+fn enabled_of(line: str) -> Option<(std.json.Value, bool)> {
+    match ask_of(line) {
+        .Ok((id, _, params)) => .Some((id, member(params, "enabled").as_bool() == .Some(true))),
+        .Err(_) => .None,
+    }
+}
+
+/// The links in `path` followed, when it names something.
+fn real(path: str) -> str needs { std.sys.Fs } {
+    try { crew.lane_core.real(path)? } catch { std.sys.IoError { .. } => path.clone() }
+}
+
+/// What a subscribe request leaves the watch to do.
+pub enum Asked {
+    Nothing,
+    /// An enable that began a schedule of its own, to be answered with `started`.
+    Start { id: std.json.Value },
+    End,
+}
+
+/// Takes one subscribe request. A disable ends the subscription. An enable while none is `running` begins
+/// one; while one is, it changes nothing. All but a beginning are answered here.
+fn requested(root: str, archive: str, mut sched: crew.serve_watch.Schedule, running: bool, line: str, out: std.sync.Channel<str>, now: u64) -> Asked {
+    let .Some((id, on)) = enabled_of(line) else { return .Nothing }
+    if on && !running {
+        sched.enable(root, archive, now)
+        return .Start { id }
+    }
+    post(out, subscribed_line(id, on))
+    if on { return .Nothing }
+    sched.disable()
+    .End
+}
+
+/// Takes the request waiting now, if any. The end of the requests ends the subscription too.
+pub fn waiting(root: str, archive: str, mut sched: crew.serve_watch.Schedule, running: bool, asks: std.sync.Channel<str>, out: std.sync.Channel<str>, now: u64) -> Asked {
+    match asks.try_recv() {
+        .Ok(line) => requested(root, archive, mut sched, running, line, out, now),
+        .Err(.Closed) => .End,
+        .Err(.Empty) => .Nothing,
+    }
+}
+
+/// Answers the enable that began this schedule, once what can be watched is.
+pub fn started(mut sched: crew.serve_watch.Schedule, id: std.json.Value, out: std.sync.Channel<str>)
+needs { std.sys.Fs } {
+    sched.begin()
+    post(out, subscribed_line(id, true))
+}
+
+/// Serves one subscription from one operating-system watch: `true` when it has ended, `false` when a new
+/// watch is wanted, because this one stopped working or could not be opened. `first` is the request still
+/// to be answered.
+fn watch_once(root: str, archive: str, mut sched: crew.serve_watch.Schedule, first: Option<std.json.Value>, asks: std.sync.Channel<str>, out: std.sync.Channel<str>) -> bool
+needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Stdio } {
+    let opened: Result<watch.Watch, std.sys.IoError> = try watch.Watch.open(watch.Config.new())
+    let w = match move opened {
+        .Ok(found) => found,
+        .Err(refused) => {
+            if sched.open_failed(std.sys.Clock.now()) is .Some(note) {
+                std.sys.Stdio.eprintln("crew serve: $note")
+            }
+            // Changes made while waiting are told once a watch opens.
+            if first is .Some(id) { started(mut sched, id, out) }
+            while !sched.may_open(std.sys.Clock.now()) {
+                if waiting(root, archive, mut sched, true, asks, out, std.sys.Clock.now()) is .End { return true }
+                std.sys.Clock.sleep(std.time.millis(100))
+            }
+            return false
+        },
+    }
+    defer watch.Watch.close(move w)
+    if sched.open_ok() is .Some(note) { std.sys.Stdio.eprintln("crew serve: $note") }
+    let answered = false
+    loop {
+        let now = std.sys.Clock.now()
+        for archived in [false, true] {
+            let present = if archived { crew.lane_core.is_dir(archive) } else { crew.lane_core.is_dir(root) }
+            if !sched.wants(archived, present, now) && !(present && sched.holds(archived)) { continue }
+            let path = if archived { real(archive) } else { real(root) }
+            if archived { sched.stamps.archive = path.clone() } else { sched.stamps.root = path.clone() }
+            let before = watch.Watch.watch_errors(w)
+            let id = watch.Watch.attach(mut w, path)
+            if sched.attached(archived, id, before, watch.Watch.watch_errors(w), now) is .Some(note) {
+                std.sys.Stdio.eprintln("crew serve: $note")
+            }
+        }
+        if !answered {
+            answered = true
+            if first is .Some(id) { started(mut sched, id, out) }
+        }
+        // Looked at only once the request in hand is answered: a disable or the end may be queued behind it.
+        if waiting(root, archive, mut sched, true, asks, out, std.sys.Clock.now()) is .End { return true }
+        let events: Vec<watch.Event> = []
+        try {
+            let _ = watch.Watch.next_batch(mut w, mut events, 100)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                let note = sched.broke(crew.journal.error_code(kind), std.sys.Clock.now())
+                std.sys.Stdio.eprintln("crew serve: $note")
+                return false
+            },
+        }
+        let paths: Vec<str> = []
+        for event in events {
+            paths.push(event.path.clone())
+        }
+        let lost: Vec<watch.Overflow> = []
+        let dropped = watch.Watch.take_overflow(mut w, mut lost) > 0
+        let (rearm, note) = sched.partial(watch.Watch.watch_errors(w), std.sys.Clock.now())
+        if note is .Some(text) { std.sys.Stdio.eprintln("crew serve: $text") }
+        if dropped || rearm {
+            let _ = watch.Watch.rescan(mut w)
+        }
+        for lane in sched.turn(paths, dropped || rearm, std.sys.Clock.now()) {
+            post(out, event_line(lane))
+        }
+    }
+}
+
+/// One subscription: watches both roots, answers once it has tried both, then sends one event for each
+/// changed lane. A watch or root that is missing or refused is tried again. Returns when disabled or when
+/// the requests end.
+fn watching(root: str, archive: str, mut sched: crew.serve_watch.Schedule, first: std.json.Value, asks: std.sync.Channel<str>, out: std.sync.Channel<str>)
+needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Stdio } {
+    let pending: Option<std.json.Value> = .Some(first.clone())
+    loop {
+        if watch_once(root, archive, mut sched, pending, asks, out) { return }
+        pending = .None
+    }
+}
+
+fn watch_loop(root: str, archive: str, asks: std.sync.Channel<str>, out: std.sync.Channel<str>)
+needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Stdio } {
+    let sched = crew.serve_watch.Schedule.new(root, archive, 0)
+    while queued(asks) is .Some(line) {
+        if requested(root, archive, mut sched, false, line, out, std.sys.Clock.now()) is .Start { id } {
+            watching(root, archive, mut sched, id, asks, out)
+        }
+    }
+}
+
+/// Queues a request, or answers it with the overload when its queue is full.
+fn admit(queue: std.sync.Channel<str>, id: std.json.Value, out: std.sync.Channel<str>, line: str) {
+    match queue.try_send(line.clone()) {
+        .Ok(_) => (),
+        .Err(_) => post(out, refusal(id, "too many requests are waiting")),
+    }
+}
+
+fn route(board: std.sync.Channel<str>, detail: std.sync.Channel<str>, inbox: std.sync.Channel<str>, watched: std.sync.Channel<str>, out: std.sync.Channel<str>, line: str) {
+    match ask_of(line) {
+        .Err(refused) => post(out, refused),
+        .Ok((id, method, _)) => {
+            if method == "subscribe" {
+                admit(watched, id, out, line)
+            } else if method == "localInbox" {
+                admit(inbox, id, out, line)
+            } else if method == "listRuns" {
+                admit(board, id, out, line)
+            } else {
+                admit(detail, id, out, line)
+            }
+        },
+    }
+}
+
+/// Hands each stdin line to its queue until stdin ends.
+fn take_requests(board: std.sync.Channel<str>, detail: std.sync.Channel<str>, inbox: std.sync.Channel<str>, watched: std.sync.Channel<str>, out: std.sync.Channel<str>) needs { std.sys.Stdio } {
+    let line: Vec<u8> = []
+    let chunk = std.bytes.Bytes.new()
+    try {
+        loop {
+            chunk.clear()
+            if std.sys.Stdio.read_in(mut chunk)? == 0 { break }
+            for b in chunk.view_of() {
+                if b == 10u8 {
+                    let text = std.sys.decode_utf8_lossy(line.clone())
+                    if !text.trim().is_empty() { route(board, detail, inbox, watched, out, text) }
+                    line = []
+                } else {
+                    line.push(b)
+                }
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("crew serve: cannot read: ${crew.journal.error_code(kind)}"),
+    }
+}
+
+pub fn run(args: Vec<str>) -> u8
+needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.os.Libc, std.tasks.Tasks } {
+    if args.len() != 2 || args[0] != "--crew-root" || args[1] == "" {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    let root = args[1].clone()
+    let beside = "$root/../.crew-journal-archive"
+    let archive = std.sys.Env.var("DEVTEAM_CREW_ARCHIVE_ROOT") ?? std.path.normalize(beside)
+    // What the server was given and no more: the crew home's `.env.local` belongs to `crew inbox`.
+    let vars: Vec<str> = []
+    for (key, value) in std.sys.Env.vars() {
+        vars.push("$key=$value")
+    }
+    let out = std.sync.Channel.new(REPLIES)
+    let board = std.sync.Channel.new(ASKS)
+    let detail = std.sync.Channel.new(ASKS)
+    let inbox = std.sync.Channel.new(ASKS)
+    let watched = std.sync.Channel.new(ASKS)
+    let memo: std.sync.Mutex<crew.lane_view.Kept> = std.sync.Mutex.new(crew.lane_view.Kept.new())
+    let backlog: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    scope {
+        let writer = fork { write_loop(out, backlog) }
+        scope {
+            let readers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            for _ in 0..LISTERS {
+                readers.push(fork { provide { crew.run_pid.ProbeIo.Held(vars.clone()) } { read_loop(root, archive, memo, backlog, board, out) } })
+            }
+            for _ in 0..DETAILERS {
+                readers.push(fork { provide { crew.run_pid.ProbeIo.Held(vars.clone()) } { read_loop(root, archive, memo, backlog, detail, out) } })
+            }
+            let inboxes = fork { provide { crew.run_pid.ProbeIo.Held(vars.clone()) } { inbox_loop(root, vars.clone(), backlog, inbox, out) } }
+            let requests = fork {
+                take_requests(board, detail, inbox, watched, out)
+                std.sync.Channel.close(board)
+                std.sync.Channel.close(detail)
+                std.sync.Channel.close(inbox)
+                std.sync.Channel.close(watched)
+            }
+            // The watch stays on this thread: the calls it makes are not shareable between threads.
+            watch_loop(root, archive, watched, out)
+            std.tasks.Task.join_ok(move requests)
+            for reader in move readers {
+                std.tasks.Task.join_ok(move reader)
+            }
+            std.tasks.Task.join_ok(move inboxes)
+        }
+        std.sync.Channel.close(out)
+        std.tasks.Task.join_ok(move writer)
+    }
+    let _ = std.sync.Mutex.into_inner(move memo)
+    let _ = std.sync.Mutex.into_inner(move backlog)
+    std.sync.Channel.release(move board)
+    std.sync.Channel.release(move detail)
+    std.sync.Channel.release(move inbox)
+    std.sync.Channel.release(move watched)
+    std.sync.Channel.release(move out)
+    0
+}

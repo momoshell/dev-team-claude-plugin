@@ -1,8 +1,8 @@
 // Read-only federation, and the only place the visualizer makes outbound requests: fixed GETs
 // to the loopback origins in DEVTEAM_VIZ_REMOTES. No caller supplies a destination, no client header or body is
 // forwarded, no proxy is used and no redirect is followed.
-import { LANE } from '../../crew/lane-core.mjs'
-import { LOCAL_ONLY_HEADER, outbound, parseRemotes, read } from '../../crew/peer-read.mjs'
+import { LANE } from './crew-values.mjs'
+import { LOCAL_ONLY_HEADER, outbound, parseRemotes, read } from './peer-read.mjs'
 
 export { LOCAL_ONLY_HEADER, parseRemotes }
 
@@ -43,19 +43,28 @@ export async function remoteDetail(remote, path, query, listKey, { schema, ...op
   return { status, body }
 }
 
-// Heartbeat comments and anything that is not a journal notice yield null.
-function frameLane(frame) {
+// A journal notice, or the peer's own crew binary going or coming back. Comments and anything else yield null.
+function frameEvent(frame) {
   const data = frame.split(/\r?\n/).filter((line) => line.startsWith('data:')).map((line) => line.slice(5)).join('\n')
   try {
     const value = JSON.parse(data)
-    return value?.type === 'journal' && typeof value.lane === 'string' && LANE.test(value.lane) ? value.lane : null
+    if (value?.type === 'journal') return typeof value.lane === 'string' && LANE.test(value.lane) ? { type: 'journal', lane: value.lane } : null
+    if (value?.type === 'outage') return typeof value.reason === 'string' ? { type: 'outage', reason: value.reason } : null
+    return value?.type === 'recovered' ? { type: 'recovered' } : null
   } catch { return null }
 }
 
 // Holds one upstream event stream open, reconnecting after refusal, close or silence. Returns its stop function.
 // Writes one stderr line per outage, not one per retry.
-export function relayJournals(remote, { onLane, connectMs, retryMs, idleMs }) {
-  let req, deadline, retry, reason, stopped = false, failed = false
+export function relayJournals(remote, { onEvent, connectMs, retryMs, idleMs }) {
+  let req, deadline, retry, reason, stopped = false, failed = false, down = false
+  // A new stream names only an outage still in force: its greeting alone ends the one last told.
+  const hear = (frame) => {
+    const event = down && frame === ': connected' ? { type: 'recovered' } : frameEvent(frame)
+    if (!event) return
+    if (event.type !== 'journal') down = event.type === 'outage'
+    onEvent({ ...event, machine: remote.name })
+  }
   const give = (why) => { reason ??= why; req.destroy() }
   const arm = (ms, why) => { clearTimeout(deadline); deadline = setTimeout(() => give(why), ms) }
   const silent = `silent for ${idleMs / 1000} seconds`
@@ -73,10 +82,7 @@ export function relayJournals(remote, { onLane, connectMs, retryMs, idleMs }) {
         arm(idleMs, silent)
         const frames = (buffer + chunk).split(/\r?\n\r?\n/)
         buffer = frames.pop()
-        for (const frame of frames) {
-          const lane = frameLane(frame)
-          if (lane) onLane(lane)
-        }
+        for (const frame of frames) hear(frame)
         if (buffer.length > MAX_FRAME) give('oversized event')
       })
     })

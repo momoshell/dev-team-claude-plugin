@@ -1,0 +1,276 @@
+namespace crew.serve_watch_tests
+
+test "a changed, moved or removed journal names its lane once, and a missing root names none" {
+    provide { std.sys.Host } {
+        try {
+            let dir = std.r#test.TempDir.with_prefix("crew-serve-watch")?
+            defer std.r#test.TempDir.close(move dir)?
+            let tmp = dir.path()
+            let root = "$tmp/crew"
+            let archive = "$tmp/archive"
+            let stamps = crew.serve_watch.Stamps.new(root, archive)
+            stamps.rescan(false)
+            assert stamps.take().len() == 0
+
+            std.sys.Fs.make_dir_all("$root/dt-alpha/alpha/task")?
+            std.sys.write_text("$root/dt-alpha/alpha/task/journal.jsonl", "{\"at\":1}\n")?
+            stamps.rescan(false)
+            assert stamps.take() == ["alpha"].to_vec()
+            stamps.rescan(false)
+            assert stamps.take().len() == 0
+
+            std.sys.write_text("$root/dt-alpha/alpha/task/journal.jsonl", "{\"at\":1}\n{\"at\":2}\n")?
+            stamps.changed("$root/dt-alpha/alpha/task/journal.jsonl")
+            stamps.changed("$tmp/elsewhere")
+            assert stamps.take() == ["alpha"].to_vec()
+
+            std.sys.Fs.make_dir_all(archive)?
+            std.sys.Fs.rename("$root/dt-alpha", "$archive/dt-alpha.archive-1")?
+            stamps.rescan(false)
+            stamps.rescan(true)
+            assert stamps.take() == ["alpha"].to_vec()
+        } catch {
+            std.sys.IoError { path, .. } => {
+            assert false
+        },
+        }
+    }
+}
+
+test "only a lane folder's name holds a lane" {
+    assert crew.serve_watch.lane_of("dt-alpha", false) == .Some("alpha")
+    assert crew.serve_watch.lane_of("dt-alpha.archive-2", true) == .Some("alpha")
+    assert crew.serve_watch.lane_of("dt-alpha.archive-2", false) == .None
+    assert crew.serve_watch.lane_of("alpha", false) == .None
+}
+
+const S: u64 = 1000000000
+const MS: u64 = 1000000
+
+/// Writes a lane's journal with one more row than the last call did.
+fn append(root: str, rows: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/dt-alpha/alpha/task")?
+    std.sys.write_text("$root/dt-alpha/alpha/task/journal.jsonl", rows)?
+}
+
+/// The lines posted so far.
+fn answers(out: std.sync.Channel<str>) -> Vec<str> {
+    let lines: Vec<str> = []
+    loop {
+        match out.try_recv() {
+            .Ok(line) => lines.push(line),
+            .Err(_) => break,
+        }
+    }
+    lines
+}
+
+test "a refused watch is reported once, tried again, and tells what changed when it takes" {
+    provide { std.sys.Host } {
+        try {
+            let dir = std.r#test.TempDir.with_prefix("crew-serve-refused")?
+            defer std.r#test.TempDir.close(move dir)?
+            let root = "${dir.path()}/crew"
+            std.sys.Fs.make_dir_all(root)?
+            let s = crew.serve_watch.Schedule.new(root, "${dir.path()}/archive", 0)
+            assert s.wants(false, true, 0)
+            assert s.attached(false, .None, 0, 1, 0) == .Some("cannot watch the journals of the live root; trying again")
+            s.begin()
+            // The refusal the watch counted is not taken for a second fault.
+            let (rearm, note) = s.partial(1, 0)
+            assert !rearm && note == .None
+            append(root, "{}\n")?
+            assert !s.wants(false, true, S - 1)
+            assert s.wants(false, true, S)
+            assert s.attached(false, .None, 1, 2, S) == .None
+            assert !s.wants(false, true, 3 * S - 1)
+            assert s.wants(false, true, 3 * S)
+            assert s.attached(false, .Some(1), 2, 2, 3 * S) == .Some("watching the journals of the live root again")
+            assert !s.wants(false, true, 4 * S)
+            assert s.turn([], false, 3 * S).len() == 0
+            assert s.turn([], false, 3 * S + 250 * MS) == ["alpha"].to_vec()
+
+            // Folders the live root could not take stay unanswered when the archive is then refused.
+            let both = crew.serve_watch.Schedule.new(root, "${dir.path()}/archive", 0)
+            let _ = both.attached(false, .Some(1), 0, 3, 0)
+            let _ = both.attached(true, .None, 3, 4, 0)
+            let (_, partly) = both.partial(4, 0)
+            assert partly == .Some("part of the journals cannot be watched; trying again")
+            let (rearm, _) = both.partial(4, S)
+            assert rearm
+            // A retry refused between the re-arm, which counts two more, and the next look hides neither.
+            let _ = both.attached(true, .None, 6, 7, S)
+            let (again, _) = both.partial(7, S)
+            assert !again
+            let (due, _) = both.partial(7, 3 * S)
+            assert due
+            // Nothing is all watched while a root is refused, even by a refusal that counted no error.
+            let _ = both.attached(true, .None, 7, 7, 3 * S)
+            let (_, held_back) = both.partial(7, 3 * S)
+            assert held_back == .None
+            let _ = both.attached(true, .Some(2), 7, 7, 7 * S)
+            let (_, healed) = both.partial(7, 7 * S)
+            assert healed == .Some("watching all the journals again")
+
+            // The reverse: the live root refused, then folders of the archive not taken.
+            let other = crew.serve_watch.Schedule.new(root, "${dir.path()}/archive", 0)
+            let _ = other.attached(false, .None, 0, 1, 0)
+            let _ = other.attached(true, .Some(1), 1, 4, 0)
+            let (_, seen) = other.partial(4, 0)
+            assert seen == .Some("part of the journals cannot be watched; trying again")
+        } catch {
+            std.sys.IoError { .. } => {
+                assert false
+            },
+        }
+    }
+}
+
+test "a broken watch is attached again after a wait and the roots are read again" {
+    provide { std.sys.Host } {
+        try {
+            let dir = std.r#test.TempDir.with_prefix("crew-serve-broken")?
+            defer std.r#test.TempDir.close(move dir)?
+            let root = "${dir.path()}/crew"
+            append(root, "{}\n")?
+            let s = crew.serve_watch.Schedule.new(root, "${dir.path()}/archive", 0)
+            assert s.wants(false, true, 0)
+            assert s.attached(false, .Some(1), 0, 0, 0) == .None
+            s.begin()
+            assert s.turn([], false, 2 * S).len() == 0
+            assert s.broke("EIO", 5 * S) == "journal watch error: EIO; watching again"
+            append(root, "{}\n{}\n")?
+            assert !s.wants(false, true, 6 * S - 1)
+            assert s.wants(false, true, 6 * S)
+            assert s.attached(false, .Some(1), 0, 0, 6 * S) == .None
+            assert s.turn([], false, 6 * S).len() == 0
+            assert s.turn([], false, 6 * S + 250 * MS) == ["alpha"].to_vec()
+            // The next append, named by the watch that took over, gives its own notice.
+            append(root, "{}\n{}\n{}\n")?
+            assert s.turn(["$root/dt-alpha/alpha/task/journal.jsonl"].to_vec(), false, 7 * S).len() == 0
+            assert s.turn([], false, 7 * S + 250 * MS) == ["alpha"].to_vec()
+        } catch {
+            std.sys.IoError { .. } => {
+                assert false
+            },
+        }
+    }
+}
+
+test "folders the watch could not take are re-armed after a growing wait" {
+    let s = crew.serve_watch.Schedule.new("/nonexistent/crew", "/nonexistent/archive", 0)
+    let (first, note) = s.partial(2, 0)
+    assert !first && note == .Some("part of the journals cannot be watched; trying again")
+    let (early, _) = s.partial(2, S - 1)
+    assert !early
+    let (due, _) = s.partial(2, S)
+    assert due
+    let (again, quiet) = s.partial(3, S)
+    assert !again && quiet == .None
+    let (soon, _) = s.partial(3, 3 * S - 1)
+    assert !soon
+    let (second, _) = s.partial(3, 3 * S)
+    assert second
+    let (done, healed) = s.partial(3, 3 * S + 1)
+    assert !done && healed == .Some("watching all the journals again")
+}
+
+test "a missed first append gives one live-only notice, and a cancelled catch-up does not carry over" {
+    provide { std.sys.Host } {
+        try {
+            let dir = std.r#test.TempDir.with_prefix("crew-serve-catch-up")?
+            defer std.r#test.TempDir.close(move dir)?
+            let root = "${dir.path()}/crew"
+            let archive = "${dir.path()}/archive"
+            append(root, "{}\n")?
+            std.sys.Fs.make_dir_all("$archive/dt-old/old/task")?
+            let first = crew.serve_watch.Schedule.new(root, archive, 0)
+            first.begin()
+            append(root, "{}\n{}\n")?
+            std.sys.write_text("$archive/dt-old/old/task/journal.jsonl", "{\"at\":1}\n")?
+            assert first.turn([], false, S - 1).len() == 0
+            assert first.turn([], false, S).len() == 0
+            assert first.turn([], false, S + 250 * MS - 1).len() == 0
+            assert first.turn([], false, S + 250 * MS) == ["alpha"].to_vec()
+            append(root, "{}\n{}\n{}\n")?
+            assert first.turn([], false, 4 * S).len() == 0
+            assert first.turn([], false, 5 * S).len() == 0
+
+            // Through the step the watch takes its requests with, at chosen times. A disable and an enable
+            // are queued together, with a batch still waiting and before the catch-up.
+            let asks = std.sync.Channel.new(8)
+            let out = std.sync.Channel.new(8)
+            let sched = crew.serve_watch.Schedule.new(root, archive, 0)
+            let _ = asks.try_send("{\"id\":1,\"method\":\"subscribe\",\"params\":{\"enabled\":true}}")
+            let asked = crew.serve.waiting(root, archive, mut sched, false, asks, out, 10 * S)
+            let .Start { id } = asked else { assert false; return }
+            crew.serve.started(mut sched, id, out)
+            assert answers(out) == ["{\"id\":1,\"result\":{\"subscribed\":true}}"].to_vec()
+            append(root, "{}\n{}\n{}\n{}\n")?
+            let journal = "$root/dt-alpha/alpha/task/journal.jsonl"
+            assert sched.turn([journal.clone()].to_vec(), false, 10 * S + 500 * MS).len() == 0
+
+            let _ = asks.try_send("{\"id\":2,\"method\":\"subscribe\",\"params\":{\"enabled\":false}}")
+            let _ = asks.try_send("{\"id\":3,\"method\":\"subscribe\",\"params\":{\"enabled\":true}}")
+            let ending = crew.serve.waiting(root, archive, mut sched, true, asks, out, 10 * S + 600 * MS)
+            assert ending is .End
+            let again = crew.serve.waiting(root, archive, mut sched, false, asks, out, 10 * S + 600 * MS)
+            let .Start { id } = again else { assert false; return }
+            crew.serve.started(mut sched, id, out)
+            assert answers(out) == ["{\"id\":2,\"result\":{\"subscribed\":false}}", "{\"id\":3,\"result\":{\"subscribed\":true}}"].to_vec()
+            append(root, "{}\n{}\n{}\n{}\n{}\n")?
+            // Neither the old batch's deadline nor the old catch-up's tells anything.
+            assert sched.turn([], false, 10 * S + 750 * MS).len() == 0
+            assert sched.turn([], false, 11 * S).len() == 0
+            assert sched.turn([], false, 11 * S + 250 * MS).len() == 0
+            assert sched.turn([], false, 11 * S + 600 * MS).len() == 0
+            assert sched.turn([], false, 11 * S + 850 * MS - 1).len() == 0
+            assert sched.turn([], false, 11 * S + 850 * MS) == ["alpha"].to_vec()
+
+            // An enable while one runs is answered and starts nothing over; the end of the requests ends it.
+            append(root, "{}\n")?
+            assert sched.turn([journal.clone()].to_vec(), false, 12 * S).len() == 0
+            let _ = asks.try_send("{\"id\":4,\"method\":\"subscribe\",\"params\":{\"enabled\":true}}")
+            let kept = crew.serve.waiting(root, archive, mut sched, true, asks, out, 12 * S + 100 * MS)
+            assert kept is .Nothing
+            assert sched.turn([], false, 12 * S + 250 * MS) == ["alpha"].to_vec()
+
+            // Once disabled, a batch that was waiting is not told however late it is looked at.
+            append(root, "{}\n{}\n")?
+            assert sched.turn([journal.clone()].to_vec(), false, 13 * S).len() == 0
+            let _ = asks.try_send("{\"id\":5,\"method\":\"subscribe\",\"params\":{\"enabled\":false}}")
+            let stopped = crew.serve.waiting(root, archive, mut sched, true, asks, out, 13 * S + 100 * MS)
+            assert stopped is .End
+            // No stamp is kept: a lane deleted while disabled, live or archived, is named by nothing.
+            std.sys.Fs.remove_tree("$root/dt-alpha")?
+            std.sys.Fs.remove_tree("$archive/dt-old")?
+            sched.stamps.rescan(false)
+            sched.stamps.rescan(true)
+            assert sched.stamps.take().len() == 0
+            assert sched.turn([], false, 20 * S).len() == 0
+            std.sync.Channel.close(asks)
+            let closed = crew.serve.waiting(root, archive, mut sched, true, asks, out, 20 * S)
+            assert closed is .End
+            std.sync.Channel.release(move asks)
+            std.sync.Channel.close(out)
+            std.sync.Channel.release(move out)
+        } catch {
+            std.sys.IoError { .. } => {
+                assert false
+            },
+        }
+    }
+}
+
+test "a watch that cannot be opened is reported once and opened again after a growing wait" {
+    let s = crew.serve_watch.Schedule.new("/nonexistent/crew", "/nonexistent/archive", 0)
+    assert s.may_open(0)
+    assert s.open_failed(0) == .Some("cannot watch the journals; trying again")
+    assert !s.may_open(S - 1)
+    assert s.may_open(S)
+    assert s.open_failed(S) == .None
+    assert !s.may_open(3 * S - 1)
+    assert s.may_open(3 * S)
+    assert s.open_ok() == .Some("watching the journals again")
+    assert s.open_ok() == .None
+}

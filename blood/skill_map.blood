@@ -1,0 +1,100 @@
+/// `validateMap` in `hooks/skill-gate.mjs`: whether a skill map has the shape the gate loads. No hook
+/// matching is ported here.
+namespace crew.skill_map
+
+fn valid_glob(value: std.json.Value) -> bool {
+    let .Some(g) = value.as_str() else { return false }
+    if g.is_empty() || g.starts_with("/") || g.ends_with("/") || g.contains("\\") || g.contains("?") { return false }
+    for part in g.split("/") {
+        if part.is_empty() || part == "." || part == ".." || (part.contains("**") && part != "**") { return false }
+    }
+    true
+}
+
+/// An object whose every key is one of `allowed`.
+fn key_set(value: std.json.Value, allowed: Vec<str>) -> bool {
+    let .Object { keys, values } = value else { return false }
+    for i in 0..keys.len() {
+        if !allowed.contains(keys[i].clone()) { return false }
+    }
+    true
+}
+
+/// A non-empty array, or `.None`.
+fn items_of(value: std.json.Value, key: str) -> Option<Vec<std.json.Value>> {
+    let .Some(found) = value.get_view(key) else { return .None }
+    let .List { items } = found.to_owned() else { return .None }
+    if items.len() == 0 { return .None }
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        out.push(items[i].clone())
+    }
+    .Some(out)
+}
+
+fn skill_name(value: std.json.Value) -> Option<str> {
+    let .Some(entry) = value.as_str() else { return .None }
+    let prefix = "dev-team:"
+    if !entry.starts_with(prefix) || entry.len() == prefix.len() { return .None }
+    let name = entry[prefix.len()..entry.len()].clone()
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(std.text.is_ascii_digit(b) || std.text.is_ascii_lower(b) || (i > 0 && b == '-')) { return .None }
+    }
+    .Some(name)
+}
+
+fn readable(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.read(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn rule_ok(rule: std.json.Value, root: str, require_skill_files: bool) -> bool needs { std.sys.Fs } {
+    if !key_set(rule, ["when", "skills"].to_vec()) { return false }
+    let .Some(when_view) = rule.get_view("when") else { return false }
+    let when = when_view.to_owned()
+    if !key_set(when, ["paths", "roles"].to_vec()) { return false }
+    let has_paths = when.get_view("paths") is .Some(_)
+    let has_roles = when.get_view("roles") is .Some(_)
+    if !has_paths && !has_roles { return false }
+    let .Some(skills) = items_of(rule, "skills") else { return false }
+    if has_paths {
+        let .Some(paths) = items_of(when, "paths") else { return false }
+        for path in paths {
+            if !valid_glob(path) { return false }
+        }
+    }
+    if has_roles {
+        let .Some(roles) = items_of(when, "roles") else { return false }
+        for role in roles {
+            let .Some(text) = role.as_str() else { return false }
+            if text.is_empty() { return false }
+        }
+    }
+    for skill in skills {
+        let .Some(name) = skill_name(skill) else { return false }
+        if require_skill_files && !readable(std.path.join(root, "skills/$name/SKILL.md")) { return false }
+    }
+    true
+}
+
+/// Whether `map` is a version-1 skill map. With `require_skill_files`, each named skill's `SKILL.md`
+/// under `root` must be readable.
+pub fn valid(map: std.json.Value, root: str, require_skill_files: bool) -> bool needs { std.sys.Fs } {
+    if !key_set(map, ["version", "exempt", "rules"].to_vec()) { return false }
+    let .Some(version) = map.get_view("version") else { return false }
+    if !(version.as_f64() is .Some(n) && n == 1.0) { return false }
+    let .Some(exempt) = items_of(map, "exempt") else { return false }
+    for glob in exempt {
+        if !valid_glob(glob) { return false }
+    }
+    let .Some(rules) = items_of(map, "rules") else { return false }
+    for rule in rules {
+        if !rule_ok(rule, root, require_skill_files) { return false }
+    }
+    true
+}

@@ -1,8 +1,8 @@
+import { EventEmitter } from 'node:events'
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { appendFileSync, cpSync, mkdtempSync, realpathSync, rmSync, existsSync, readFileSync, mkdirSync, writeFileSync, readdirSync, statSync, symlinkSync } from 'node:fs'
-import { EventEmitter } from 'node:events'
 import { tmpdir } from 'node:os'
 import { dirname, join, posix } from 'node:path'
 import { connect } from 'node:net'
@@ -12,6 +12,7 @@ import { pluginWriteMode, pluginWriteTargetMode, sameOrigin, hostGuard, ROUTE_PA
 import { createJournalSource } from '../visualizer/server/journal-source.mjs'
 import * as webApi from '../visualizer/web/src/lib/api.js'
 import { git, ROOT, rawRequest, scratchDir } from './helpers.mjs'
+import { createCrewBridge } from '../visualizer/server/crew-bridge.mjs'
 const children = new Set()
 after(() => { for (const child of children) { try { child.kill('SIGKILL') } catch {} } })
 async function json(base, path, options) {
@@ -512,7 +513,7 @@ test('route tombstones: every removed server.mjs route is unregistered and has n
 test('/api/sessions validates and canonicalises its optional window', async () => {
   let started
   try {
-    started = await startInProcess({}, { lean: { listRuns: (filters) => [{ adw_id: 'lean:w', filters }] } })
+    started = await startInProcess({}, { crew: { call: async (_method, filters) => ({ runs: [{ adw_id: 'lean:w', filters }], sources: {}, degraded: false }), listen: () => () => {}, outage: async () => null } })
     const ok = await json(started.base, '/api/sessions?since=2026-01-01T00:00:00%2B01:00&until=')
     assert.equal(ok.status, 200)
     assert.equal(ok.json.runs[0].filters.since, '2025-12-31T23:00:00.000Z')
@@ -524,119 +525,350 @@ test('/api/sessions validates and canonicalises its optional window', async () =
   }
 })
 
-async function streamFixture(t, failInstall = () => false) {
-  const root = realpathSync(scratchDir('visualizer-stream-'))
-  const crewRoot = join(root, 'live'), archiveRoot = join(root, 'archive')
-  mkdirSync(crewRoot); mkdirSync(archiveRoot)
-  const calls = [], clients = new Set()
-  let started
-  t.after(async () => {
-    for (const res of clients) res.emit('close')
-    await stopInProcess(started)
-    rmSync(root, { recursive: true, force: true })
-  })
-  started = await startInProcess({}, { crewRoot, leanArchiveRoot: archiveRoot, watch(path, { recursive }, notify) {
-    const call = { path, recursive }; calls.push(call)
-    if (failInstall(path, recursive)) throw Object.assign(new Error('watch limit'), { code: 'ENOSPC' })
-    const watcher = new EventEmitter()
-    call.watcher = watcher
-    watcher.notify = name => notify('change', name)
-    watcher.close = () => { watcher.closed = true }
-    return watcher
-  } })
-  t.mock.timers.enable({ apis: ['setTimeout'] })
-  const log = t.mock.method(process.stderr, 'write', () => true)
-  function subscribe() {
-    const frames = [], res = new EventEmitter(), port = started.server.address().port
-    res.writeHead = (status, headers) => { res.status = status; res.headers = headers }
-    res.write = (frame) => frames.push(frame)
-    res.end = () => res.emit('close')
-    clients.add(res)
-    res.once('close', () => clients.delete(res))
-    started.server.emit('request', { method: 'GET', url: '/api/stream', headers: { host: `127.0.0.1:${port}` }, socket: { localPort: port } }, res)
-    assert.equal(res.status, 200)
-    assert.equal(res.headers['content-type'], 'text/event-stream')
-    assert.deepEqual(frames, [': connected\n\n'])
-    return { frames, close: res.end }
+test('reports a missing, dead or unreadable crew binary without reusing live data', async (t) => {
+  const dir = realpathSync(scratchDir('visualizer-outage-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  // A stand-in binary: `body` handles each request line.
+  const fake = (name, body) => {
+    const path = join(dir, name)
+    writeFileSync(path, `#!${process.execPath}\nconst reply = (id, result) => process.stdout.write(JSON.stringify({ id, result }) + '\\n')\nconst empty = { runs: [], sources: { lean: { readable: true, absent: null, runs: 0 } }, degraded: false }\nrequire('node:readline').createInterface({ input: process.stdin }).on('line', (line) => { const { id, method } = JSON.parse(line)\n${body} })\n`, { mode: 0o755 })
+    return path
   }
-  return { root, crewRoot, archiveRoot, calls, subscribe, stderr: () => log.mock.calls.map(({ arguments: [line] }) => line).join('') }
-}
-
-const journalNotice = 'data: {"type":"journal","lane":"lane"}\n\n'
-const journalName = join('dt-lane', 'lane', 'task', 'journal.jsonl')
-
-test('a failed recursive journal watch logs and promotes from the parent', async t => {
-  let denied = true
-  const { root, crewRoot, calls, subscribe, stderr } = await streamFixture(t, (path, recursive) => denied && recursive && path === crewRoot)
-  const { frames } = subscribe()
-  const parent = calls.find(call => call.path === root && !call.recursive)?.watcher
-  assert.ok(parent, 'a failed root watch falls back to the parent')
-  assert.ok(!parent.closed, 'a failed promotion leaves the parent watch active')
-  assert.match(stderr(), /cannot install recursive journal watch .*ENOSPC/)
-  denied = false
-  parent.notify('live')
-  assert.equal(parent.closed, true)
-  const promoted = calls.findLast(call => call.path === crewRoot && call.recursive).watcher
-  promoted.notify(journalName)
-  t.mock.timers.tick(250)
-  assert.deepEqual(frames.slice(1), [journalNotice])
+  const cases = {
+    missing: join(dir, 'no-such-crew'),
+    dead: fake('dead', 'process.exit(3)'),
+    junk: fake('junk', "process.stdout.write('not json\\n')"),
+    shapeless: fake('shapeless', 'reply(id, {})'),
+    nullrow: fake('nullrow', "reply(id, method === 'listRuns' ? { runs: [null], sources: { lean: { readable: true } }, degraded: false } : { subscribed: false })"),
+    // A reply that is both an answer and a refusal.
+    both: fake('both', "process.stdout.write(JSON.stringify({ id, result: empty, error: 'no' }) + '\\n')"),
+    truncated: fake('truncated', `process.stdout.write('{"id":', () => process.exit(0))`),
+    silent: fake('silent', ''),
+  }
+  for (const [name, binary] of Object.entries(cases)) {
+    const started = await startInProcess({}, { env: { DEVTEAM_CREW_BIN: binary }, crewRoot: dir, crewRequestMs: 500, crewRetryBaseMs: 60_000 })
+    try {
+      const sessions = await json(started.base, '/api/sessions')
+      assert.equal(sessions.status, 503, name)
+      assert.match(sessions.json.error, /^crew binary unavailable: /, name)
+      assert.equal(sessions.json.runs, undefined, name)
+      assert.equal((await json(started.base, '/api/journal?repo_slug=a&task_slug=b')).status, 503, name)
+      const health = await json(started.base, '/api/health')
+      assert.equal(health.status, 200, name)
+      assert.equal(typeof health.json.crew_unavailable, 'string', name)
+      assert.equal((await json(started.base, '/api/plugin-write-mode')).status, 200, name)
+    } finally {
+      await stopInProcess(started.server)
+    }
+  }
+  // One bad value per rule group, beside the good answer it differs from.
+  const seat = { status: 200, role: 'lead', source: 'live', absent: null, sessions: [], errors: [{ file: 'f', error: 'e' }] }
+  const source = (name) => ({ source: name, readable: true, reason: null, lane_seats: 0 })
+  const row = { type: 'lane', key: 'lane:a', group: 'needs_you', signature: 's', name: 'n', state: 's', need: null, reason: null, question: null, summary: null, pr: null, waiting_for: null, raw_state: null, directory: null }
+  const inbox = { sources: [source('lanes'), source('claude')], rows: [row] }
+  const empty = { runs: [], sources: { lean: { readable: true, absent: null, runs: 0 } }, degraded: false }
+  const rules = {
+    seatSessions: [seat, { ...seat, errors: [{ file: 'f' }] }, { ...seat, absent: undefined }, { ...seat, source: 1 }],
+    localInbox: [inbox, { ...inbox, sources: [source('lanes'), { ...source('claude'), lane_seats: -1 }] }, { ...inbox, sources: [{ ...source('lanes'), reason: 1 }, source('claude')] },
+      ...[{ key: 'session:a' }, { key: 'lane:a b' }, { group: 'other' }, { state: null }, { pr: 1 }].map((change) => ({ ...inbox, rows: [{ ...row, ...change }] }))],
+  }
+  for (const [method, [good, ...bad]] of Object.entries(rules)) {
+    for (const [index, answer] of [good, ...bad].entries()) {
+      const binary = fake(`${method}-${index}`, `reply(id, ${JSON.stringify(answer)})`)
+      const bridge = createCrewBridge({ crewRoot: dir, env: { DEVTEAM_CREW_BIN: binary }, crewRetryBaseMs: 60_000 })
+      try {
+        if (index === 0) assert.deepEqual(await bridge.call(method), JSON.parse(JSON.stringify(good)), method)
+        else await assert.rejects(bridge.call(method), { message: `crew binary unavailable: its ${method} answer is unreadable` }, `${method} ${index}`)
+      } finally {
+        bridge.close()
+      }
+    }
+  }
+  // It answers once, dies, and is started again: the answer in between is the failure, never the old rows.
+  const marker = join(dir, 'ran')
+  const flaky = fake('flaky', `const fs = require('node:fs'); if (method === 'listRuns') { reply(id, empty); if (!fs.existsSync(${JSON.stringify(marker)})) { fs.writeFileSync(${JSON.stringify(marker)}, ''); setTimeout(() => process.exit(1), 20) } } else reply(id, { subscribed: false })`)
+  const started = await startInProcess({}, { env: { DEVTEAM_CREW_BIN: flaky }, crewRoot: dir, crewRetryBaseMs: 300 })
+  try {
+    assert.equal((await json(started.base, '/api/sessions')).status, 200)
+    const status = async () => (await json(started.base, '/api/sessions')).status
+    const until = async (want) => { for (let i = 0; i < 200; i += 1) { if (await status() === want) return true; await new Promise((ok) => setTimeout(ok, 10)) } return false }
+    assert.ok(await until(503), 'a dead binary must be reported')
+    assert.ok(await until(200), 'it must be started again')
+    assert.equal((await json(started.base, '/api/health')).json.crew_unavailable, undefined)
+  } finally {
+    await stopInProcess(started.server)
+  }
 })
 
-test('a journal watcher error logs and restores the watch for connected clients', async t => {
-  const { crewRoot, calls, subscribe, stderr } = await streamFixture(t)
-  const { frames } = subscribe()
-  const first = calls.find(call => call.path === crewRoot).watcher
-  const journal = join(crewRoot, journalName)
-  mkdirSync(join(journal, '..'), { recursive: true })
-  writeFileSync(journal, '{"event":"stage-end"}\n')
-  first.emit('error', Object.assign(new Error('watch failed'), { code: 'EIO' }))
-  assert.equal(first.closed, true)
-  assert.match(stderr(), /journal watch error .*EIO/)
-  const live = calls.filter(call => call.path === crewRoot && call.recursive)
-  assert.equal(live.length, 2)
-  t.mock.timers.tick(250)
-  assert.deepEqual(frames.slice(1), [journalNotice], 'recovery rescans without a watch event')
-  appendFileSync(journal, '{"event":"verdict"}\n')
-  live[1].watcher.notify(journalName)
-  t.mock.timers.tick(250)
-  assert.deepEqual(frames.slice(1), [journalNotice, journalNotice])
+test('every field the crew binary types in a board answer is checked, and lane values it copies are not', async (t) => {
+  const dir = realpathSync(scratchDir('visualizer-shapes-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const at = (second) => `2026-01-01T00:00:${String(second).padStart(2, '0')}.000Z`
+  const usage = { billed_input_tokens: 1, billed_output_tokens: 2, billed_cache_write_tokens: 3, billed_cache_read_tokens: 4 }
+  const timed = (rows) => rows.map((row, i) => (row === null ? 'not json' : JSON.stringify({ at: at(i), ...row })))
+  const lane = (name, rows) => {
+    const task = join(dir, `crew/dt-${name}/${name}/task`)
+    mkdirSync(task, { recursive: true })
+    writeFileSync(join(dir, `crew/dt-${name}/${name}/crew.json`), JSON.stringify({ members: { planner: { agent: 'a', model: 'm', transport: 'acp' }, builder: {} } }))
+    writeFileSync(join(task, 'lean.json'), JSON.stringify({ id: name, tier: 'build', shape: 'standard', closes: [7], suiteGate: 'ci', ciTimeoutMs: 1000, brief: '# Task\n\n---\nsource: issue 7\n---\nIssue title: seven\n' }))
+    writeFileSync(join(task, 'journal.jsonl'), `${timed(rows).join('\n')}\n`)
+  }
+  lane('one', [
+    { event: 'run-start' },
+    { event: 'check', check: 'base-ci', state: 'red', reason: 'r', baseCommit: 'c', repository: 'o/r', base: 'main' },
+    { event: 'stage-start', stage: 'plan' },
+    { event: 'seat-turn', stage: 'plan', role: 'planner', id: 'p.planner.1', seconds: 3, usage: { inputTokens: 1, outputTokens: 2, cachedReadTokens: 3, cachedWriteTokens: 4 }, subagent_usage: {}, advisor_usage: { usage }, stop_reason: 'acp-seat-deadline' },
+    { event: 'envelope', stage: 'plan', role: 'planner' },
+    { event: 'stage-end', stage: 'plan', outcome: { status: 'done' } },
+    null,
+    { event: 'stage-start', stage: 'build' },
+    { event: 'check', stage: 'build', check: 'proof', timeoutMs: 1000, retryOfTimeoutMs: 500, result: { accepted: false, status: 'red', code: 1, reason: 'r', rows: [{ file: 'f', title: 't', proven: false, reason: 'r' }], result: { status: 'red' } } },
+    { event: 'check', stage: 'build', check: 'fast-check', retry: true, result: { status: 'green' } },
+    { event: 'check', stage: 'build', check: 'outward-test', measurementReason: 'm', testReason: 't', result: null },
+    { event: 'seat-turn', stage: 'build', role: 'builder', unmeasured: { seconds: 'none' }, usage: { inputTokens: 1, outputTokens: 1, cachedReadTokens: 1, cachedWriteTokens: 1 } },
+    { event: 'verdict', stage: 'build', status: 'stopped', reason: 'halted' },
+    { event: 'stage-end', stage: 'build', outcome: { halt: { reason: 'r' } } },
+    { event: 'stage-start', stage: 'ci' },
+    { event: 'check', stage: 'ci', check: 'ci', action: 'wait', result: { status: 'red', head: 'h', checks: [{ name: 'n' }] } },
+    { event: 'stage-end', stage: 'ci', outcome: { status: 'red', checks: [{ name: 'n' }] } },
+    { event: 'pr', pr: { url: 'https://github.com/o/r/pull/1' } },
+    { event: 'stage-start', stage: 'review' },
+  ])
+  const identity = { repo_slug: 'dt-one', task_slug: 'one', adw_id: 'lean:one' }
+  const real = createCrewBridge({ crewRoot: join(dir, 'crew'), archiveRoot: join(dir, 'archive') })
+  t.after(() => real.close())
+  const healthy = { listRuns: await real.call('listRuns'), journal: await real.call('journal', identity) }
+
+  // The same answers through an in-memory child, one bridge each: an unreadable answer ends it.
+  const asked = async (method, answer) => {
+    const child = Object.assign(new EventEmitter(), { stderr: { pipe() {} }, kill() {} })
+    child.stdout = Object.assign(new EventEmitter(), { setEncoding() {} })
+    child.stdin = Object.assign(new EventEmitter(), { write: (line) => { child.id = JSON.parse(line).id }, end() {} })
+    const bridge = createCrewBridge({ crewRoot: 'unused', crewSpawn: () => child, crewTimers: { setTimeout: () => ({}), clearTimeout() {} } })
+    const reply = bridge.call(method)
+    child.stdout.emit('data', `${JSON.stringify({ id: child.id, result: answer })}\n`)
+    try { return await reply } finally { bridge.close() }
+  }
+  const changed = (answer, path, change) => {
+    const copy = structuredClone(answer)
+    change(path.slice(0, -1).reduce((value, key) => value[key], copy), path.at(-1))
+    return copy
+  }
+  const refused = (method, answer, label) => assert.rejects(asked(method, answer), { message: `crew binary unavailable: its ${method} answer is unreadable` }, label)
+
+  // Copied from the lane's files unchanged, whatever they hold.
+  const raw = [/\.suite_gate$/, /\.pr\./, /\.phases\.\*\.reason$/, /\.checks\.\*\.(check|action|measurementReason|testReason|timeoutMs|retryOfTimeoutMs)$/,
+    /\.result\.(accepted|status|code|reason)$/, /\.result\.rows\.\*\./, /\.result\.result\.status$/, /\.(ci_checks|ci\.checks)\.\*\./,
+    /^journal\.rows\.\*\.(?!(index|line_number)$)/]
+  // May be left out. A result row's members and a journal row's own are always written or are the lane's.
+  const optional = [/\.(overlap_chained|warning|ci)$/, /\.phases\.\*\.(reason|turns|ci_checks)$/, /\.checks\.\*\.(action|measurementReason|testReason|timeoutMs|retryOfTimeoutMs|retry)$/,
+    /\.result\.(accepted|status|code|reason|rows|result)$/, /\.result\.result\.status$/, /\.(pending|activity_by_role|pr)\.[^.]+$/, /\.(ci_checks|ci\.checks)\.\*\./,
+    /^journal\.(error|stage_evidence\.\*\.(end_index|check_indices|envelope_indices|stop|cut|rerun))$/, /^journal\.rows\.\*\.(?!(index|line_number)$)/]
+  // `[]` for an object, `{}` for anything else. A check with no result is null, and `{}` would be one.
+  const wrong = (held, label) => (held === null ? (label.endsWith('.result') ? [] : {}) : typeof held === 'object' && !Array.isArray(held) ? [] : {})
+  const seen = new Set()
+  for (const [method, answer] of Object.entries(healthy)) {
+    assert.deepEqual(await asked(method, answer), answer, method)
+    const walk = async (value, path, name) => {
+      for (const [key, held] of Object.entries(value)) {
+        const here = [...path, key], label = `${name}.${Array.isArray(value) ? '*' : key}`
+        seen.add(label)
+        if (!raw.some((known) => known.test(label))) await refused(method, changed(answer, here, (parent, at) => { parent[at] = wrong(held, label) }), `${here.join('.')} of the wrong type`)
+        if (!Array.isArray(value) && !optional.some((known) => known.test(label))) await refused(method, changed(answer, here, (parent, at) => { delete parent[at] }), `${here.join('.')} left out`)
+        if (held !== null && typeof held === 'object') await walk(held, here, label)
+      }
+    }
+    await walk(answer, [], method)
+  }
+  // The lane above reaches every part that only some lanes have.
+  for (const part of ['turns.*.seconds', 'ci_checks.*', 'result.rows.*.proven', 'result.result.status', 'ci.checks.*', 'base_ci.state', 'usage_advisor.total', 'open_phase_ids.*', 'activity_by_role.reviewer', 'skipped_line_numbers.*', 'check_indices.*', 'envelope_indices.*', 'stage_evidence.*.stop', 'stage_evidence.*.cut']) {
+    assert.ok([...seen].some((label) => label.endsWith(`.${part}`)), part)
+  }
+
+  // References into the answer stay in bounds and in order.
+  const evidence = (at, key, value) => (journal) => { journal.stage_evidence[at][key] = value }
+  const run = (change) => (listed) => Object.assign(listed.runs[0], change)
+  const broken = [
+    ...['check_indices', 'envelope_indices'].flatMap((key) => [[null], [99], [-1], [1, 1], [2, 1]].map((value) => ['journal', evidence(0, key, value)])),
+    ['journal', evidence(0, 'end_index', 99)], ['journal', evidence(1, 'end_index', 0)], ['journal', evidence(1, 'index', healthy.journal.stage_evidence[0].index)],
+    ['journal', evidence(1, 'id', 1)], ['journal', (journal) => { journal.rows[1].index = 5 }], ['journal', (journal) => { journal.rows[0].line_number = 0 }],
+    ['journal', (journal) => { delete journal.stage_evidence }],
+    ['listRuns', run({ open_phase_ids: ['1'] })], ['listRuns', run({ open_phase_ids: [99] })], ['listRuns', run({ open_phase_ids: [4, 4] })],
+    ['listRuns', run({ ci: { state: 'repair' } })], ['listRuns', run({ usage_turns: {} })],
+    ['listRuns', (listed) => { delete listed.sources.lean.runs }], ['listRuns', (listed) => { listed.sources.lean.runs = 2 }],
+  ]
+  for (const [index, [method, change]] of broken.entries()) {
+    const copy = structuredClone(healthy[method])
+    change(copy)
+    await refused(method, copy, `reference case ${index}`)
+  }
+
+  // Odd values the lane's own files supply do not take the binary down.
+  lane('one', [
+    { event: 'run-start' },
+    { event: 'stage-start', stage: 'plan' },
+    { event: 'check', stage: 'plan', check: 7, result: { status: 7, code: 'x', rows: [{ file: 1 }] } },
+    { event: 'seat-turn', stage: 'plan', role: 'planner', seconds: 'ODD', usage: { inputTokens: 'ODD', outputTokens: 1, cachedReadTokens: 1, cachedWriteTokens: 1 }, subagent_usage: {}, advisor_usage: { usage: { ...usage, billed_input_tokens: 'ODD' } } },
+    { event: 'stage-end', stage: 'plan', outcome: { halt: { reason: 7 } } },
+    { event: 'pr', pr: { url: 7 } },
+  ])
+  const journal = join(dir, 'crew/dt-one/one/task/journal.jsonl')
+  writeFileSync(journal, readFileSync(journal, 'utf8').replaceAll('"ODD"', '1e999'))
+  const odd = await real.call('listRuns')
+  assert.equal(odd.runs[0].phases[0].reason, 7)
+  assert.equal(odd.runs[0].phases[0].checks[0].check, 7)
+  await real.call('journal', identity)
 })
 
-test('the stream catches a missed first append with one live-only diff', async t => {
-  const { crewRoot, archiveRoot, subscribe } = await streamFixture(t)
-  const live = leanLane(crewRoot, 'lane'), archived = leanLane(archiveRoot, 'archived')
-  const append = path => appendFileSync(path, '{"event":"stage-end"}\n')
-  const first = subscribe()
-  append(live); append(archived)
-  t.mock.timers.tick(1000)
-  t.mock.timers.tick(250)
-  assert.deepEqual(first.frames.slice(1), [journalNotice])
-  append(live)
-  t.mock.timers.tick(3000)
-  assert.deepEqual(first.frames.slice(1), [journalNotice], 'no periodic scan')
-  first.close()
+test('a crew child that never answers backs off up to the bound, and one that answers and stays up does not', async () => {
+  let now = 0
+  const timers = new Set()
+  const crewTimers = { setTimeout: (run, ms) => { const timer = { run, at: now + ms }; timers.add(timer); return timer }, clearTimeout: (timer) => timers.delete(timer) }
+  const advance = (ms) => {
+    const end = now + ms
+    for (;;) {
+      const [due] = [...timers].filter((timer) => timer.at <= end).sort((a, b) => a.at - b.at)
+      if (!due) break
+      timers.delete(due)
+      now = due.at
+      due.run()
+    }
+    now = end
+  }
+  const children = []
+  const crewSpawn = () => {
+    const child = Object.assign(new EventEmitter(), { sent: [], stderr: { pipe() {} }, kill() {} })
+    child.stdout = Object.assign(new EventEmitter(), { setEncoding() {} })
+    child.stdin = Object.assign(new EventEmitter(), { write: (line) => child.sent.push(JSON.parse(line)), end() {} })
+    children.push(child)
+    return child
+  }
+  const bridge = createCrewBridge({ crewRoot: 'unused', crewSpawn, crewTimers, crewRequestMs: 5000, crewCheckMs: 5000, crewRetryBaseMs: 250, crewRetryMaxMs: 1000 })
+  const wait = () => [...timers][0].at - now
+  bridge.call('subscribe', { enabled: false }).catch(() => {})
+  const waits = []
+  for (let i = 0; i < 4; i += 1) {
+    advance(5000)
+    waits.push(wait())
+    advance(wait())
+  }
+  assert.deepEqual(waits, [250, 500, 1000, 1000])
+  const child = children.at(-1)
+  child.stdout.emit('data', `${JSON.stringify({ id: child.sent[0].id, result: { subscribed: false } })}\n`)
+  advance(1000)
+  // A read past its bound is refused alone: a younger one stays, and the child is kept while it answers.
+  const ask = (id, result) => child.stdout.emit('data', `${JSON.stringify({ id, result })}\n`)
+  const slow = bridge.call('listRuns')
+  advance(4000)
+  const younger = bridge.call('validateSkillMap')
+  advance(1000)
+  await assert.rejects(slow, { message: 'crew: it did not answer listRuns within 5000 ms' })
+  const [first, second, probe] = child.sent.slice(-3)
+  assert.equal(probe.method, 'subscribe')
+  ask(probe.id, { subscribed: false })
+  ask(first.id, {})
+  ask(second.id, { valid: true })
+  assert.deepEqual(await younger, { valid: true })
+  assert.equal(children.at(-1), child)
+  child.emit('close', 0, null)
+  assert.equal(wait(), 250)
 
-  const canceled = subscribe()
-  t.mock.timers.tick(500)
-  canceled.close()
-  const reconnected = subscribe()
-  append(live)
-  t.mock.timers.tick(500)
-  t.mock.timers.tick(250)
-  assert.deepEqual(reconnected.frames.slice(1), [], 'the old timer did not run')
-  t.mock.timers.tick(250)
-  t.mock.timers.tick(250)
-  assert.deepEqual(reconnected.frames.slice(1), [journalNotice])
+  // A child that has stopped reading: a read over the byte bound is refused alone, the check is still
+  // written, and unanswered it replaces the child.
+  advance(250)
+  const deaf = children.at(-1)
+  deaf.stdout.emit('data', `${JSON.stringify({ id: deaf.sent[0].id, result: { subscribed: false } })}\n`)
+  const owed = bridge.call('listRuns')
+  deaf.stdin.writableLength = 9 * 1024 * 1024
+  await assert.rejects(bridge.call('listRuns'), { message: 'crew: too many requests are waiting' })
+  advance(5000)
+  await assert.rejects(owed, { message: 'crew: it did not answer listRuns within 5000 ms' })
+  assert.equal(deaf.sent.at(-1).method, 'subscribe')
+  advance(5000)
+  await assert.rejects(bridge.call('listRuns'), { message: 'crew binary unavailable: it did not answer subscribe within 5000 ms' })
+  bridge.close()
+
+  // A refused enable is not readiness: it is asked again, and the listener is ready once one holds.
+  const refused = createCrewBridge({ crewRoot: 'unused', crewSpawn, crewTimers, crewRetryBaseMs: 250 })
+  const flushed = () => new Promise(setImmediate)
+  let ready = false
+  refused.listen(() => {}).ready.then(() => { ready = true })
+  const asked = children.at(-1)
+  const answer = async (body) => { asked.stdout.emit('data', `${JSON.stringify({ id: asked.sent.at(-1).id, ...body })}\n`); await flushed() }
+  await answer({ error: 'too many requests are waiting' })
+  assert.deepEqual([ready, asked.sent.length], [false, 1])
+  advance(250)
+  await flushed()
+  await answer({ result: { subscribed: true } })
+  assert.deepEqual([ready, asked.sent.map((sent) => sent.params.enabled)], [true, [true, true]])
+  refused.close()
+
+  // An outage is over only once a replacement holds the listeners' subscription, not at its first answer.
+  const again = createCrewBridge({ crewRoot: 'unused', crewSpawn, crewTimers, crewRetryBaseMs: 250 })
+  const heard = [], joined = []
+  again.listen((event) => heard.push(event.type))
+  children.at(-1).emit('close', 1, null)
+  advance(250)
+  const next = children.at(-1)
+  const reply = async (sent, body) => { next.stdout.emit('data', `${JSON.stringify({ id: sent.id, ...body })}\n`); await flushed() }
+  const read = again.call('listRuns')
+  await reply(next.sent.at(-1), { result: { runs: [], sources: { lean: { readable: true, absent: null, runs: 0 } }, degraded: false } })
+  await read
+  // One that joins now is told of the outage and waits for nothing.
+  await again.listen((event) => joined.push(event.type)).ready
+  await reply(next.sent[0], { result: { subscribed: false } })
+  assert.deepEqual([heard, joined], [['outage'], ['outage']])
+  advance(250)
+  await flushed()
+  await reply(next.sent.at(-1), { result: { subscribed: true } })
+  assert.deepEqual([heard, joined], [['outage', 'recovered'], ['outage', 'recovered']])
+  again.close()
+})
+
+test('the crew binary answers every subscribe, and an ended subscription sends nothing later', async (t) => {
+  const dir = realpathSync(scratchDir('visualizer-subscribe-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const journal = join(dir, 'crew/dt-one/one/task/journal.jsonl')
+  mkdirSync(dirname(journal), { recursive: true })
+  writeFileSync(journal, '{"at":1}\n')
+  const child = spawn(process.env.DEVTEAM_CREW_BIN || 'crew', ['serve', '--crew-root', join(dir, 'crew')], { stdio: ['pipe', 'pipe', 'inherit'] })
+  children.add(child)
+  t.after(() => child.kill('SIGKILL'))
+  let out = ''
+  child.stdout.on('data', (chunk) => { out += chunk })
+  const lines = () => out.split('\n').filter(Boolean).map((line) => JSON.parse(line))
+  const until = async (count) => { for (let i = 0; i < 500 && lines().length < count; i += 1) await new Promise((ok) => setTimeout(ok, 10)) }
+  const ask = (...requests) => child.stdin.write(requests.map(([id, enabled]) => `${JSON.stringify({ id, method: 'subscribe', params: { enabled } })}\n`).join(''))
+  // Both queued at once: each still gets its one answer, in order.
+  ask([1, true], [2, false])
+  await until(2)
+  assert.deepEqual(lines(), [{ id: 1, result: { subscribed: true } }, { id: 2, result: { subscribed: false } }])
+  ask([3, true])
+  await until(3)
+  appendFileSync(journal, '{"at":2}\n')
+  await until(4)
+  assert.deepEqual(lines()[3], { type: 'journal', lane: 'one' })
+  ask([4, false])
+  await until(5)
+  appendFileSync(journal, '{"at":3}\n')
+  // One thread answers these in turn, so nothing can come between the two answers from an ended subscription.
+  ask([5, false])
+  await until(6)
+  assert.deepEqual(lines().slice(4), [{ id: 4, result: { subscribed: false } }, { id: 5, result: { subscribed: false } }])
+  child.stdin.end()
 })
 
 test('VC1 visualizer server imports only admitted crew modules and pins run-pid dependencies', () => {
-  const allowed = new Set(['crew/protocols.mjs', 'crew/agents.mjs', 'crew/lean-source.mjs', 'crew/lane-core.mjs', 'crew/inbox.mjs', 'crew/peer-read.mjs'])
+  // The one admitted import, in the one file, until #2993.
+  const admitted = /^import \{ parseAgent \} from '\.\.\/\.\.\/crew\/protocols\.mjs'$/m
+  assert.match(readFileSync(join(ROOT, 'visualizer/server/agents-edit.mjs'), 'utf8'), admitted)
   const bad = []
   for (const name of readdirSync(join(ROOT, 'visualizer/server')).filter((file) => file.endsWith('.mjs'))) {
-    const source = readFileSync(join(ROOT, 'visualizer/server', name), 'utf8')
+    const text = readFileSync(join(ROOT, 'visualizer/server', name), 'utf8')
+    const source = name === 'agents-edit.mjs' ? text.replace(admitted, '') : text
     for (const match of source.matchAll(/(?:from|import)\s*\(?\s*['"](\.[^'"]+)['"]/g)) {
       const target = join('visualizer/server', match[1]).split('\\').join('/')
-      if ((target.startsWith('crew/') || target.startsWith('scripts/')) && !allowed.has(target)) bad.push(`${name} -> ${match[1]}`)
+      if (['crew/', 'scripts/', 'hooks/', 'bin/'].some((dir) => target.startsWith(dir))) bad.push(`${name} -> ${match[1]}`)
     }
   }
   assert.deepEqual(bad, [])
@@ -738,12 +970,16 @@ test('visualizer federation makes only configured read requests without redirect
     return `http://127.0.0.1:${server.address().port}`
   }
   const elsewhere = await listen((req, res) => { strays.push(req.url); res.end() })
-  let redirect = false
+  let redirect = false, feed = 'data: {"type":"journal","lane":"lane"}\n\n', upstream
+  // Settles once the server lets go of the last stream it opened on the peer. A client that joins before
+  // then shares that stream and is never sent a changed `feed`.
+  let released
   const peer = await listen((req, res) => {
     const path = req.url.split('?')[0]
     seen.push({ method: req.method, path, localOnly: req.headers['x-devteam-viz-local-only'], cookie: req.headers.cookie })
     if (redirect) return res.writeHead(302, { location: `${elsewhere}/followed` }).end()
-    if (path === '/api/stream') return res.writeHead(200, { 'content-type': 'text/event-stream' }).write('data: {"type":"journal","lane":"lane"}\n\n')
+    if (path === '/api/stream') released = new Promise((resolve) => res.once('close', resolve))
+    if (path === '/api/stream') return (upstream = res).writeHead(200, { 'content-type': 'text/event-stream' }).write(feed)
     res.end(JSON.stringify({ schema: 2, runs: [{ adw_id: 'lean:lane', started_at: null }], sources: { lean: { readable: true } }, rows: [], sessions: [] }))
   })
   let started
@@ -771,6 +1007,22 @@ test('visualizer federation makes only configured read requests without redirect
   assert.match(await stream((text) => text.includes('journal')), /"machine":"hall"/)
   assert.deepEqual([...new Set(seen.map(({ path }) => path))].sort(), ['/api/journal', '/api/seat-sessions', '/api/sessions', '/api/stream'])
   for (const { method, localOnly, cookie } of seen) assert.deepEqual([method, localOnly, cookie], ['GET', '1', undefined])
+
+  await released
+  // The peer's binary going is told as that machine's, to a client that joins later too, and a new greeting ends it.
+  feed = ': connected\n\ndata: {"type":"outage","reason":"gone"}\n\n'
+  const gone = '{"type":"outage","reason":"gone","machine":"hall"}'
+  const stay = new AbortController()
+  const reader = (await fetch(`${started.base}/api/stream`, { signal: stay.signal })).body.getReader()
+  let told = ''
+  const hear = async (text) => { while (!told.includes(text)) told += Buffer.from((await reader.read()).value) }
+  await hear(gone)
+  assert.ok((await stream((text) => text.includes(gone))).includes(gone))
+  feed = ': connected\n\n'
+  upstream.end()
+  await hear('{"type":"recovered","machine":"hall"}')
+  stay.abort()
+  await released
 
   const count = seen.length
   assert.equal((await get(`/api/sessions?machine=${encodeURIComponent(elsewhere)}`)).status, 400)

@@ -1,0 +1,729 @@
+namespace crew.lane_view
+
+fn put(dir: str, file: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir, file)
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? dir)?
+    std.sys.write_text(path, text)?
+}
+
+fn lane_at(root: str, name: str, suffix: str, journal: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.join(root, "dt-$name/$name$suffix")
+    put(dir, "crew.json", r#"{"members":{"planner":{"agent":"pi"},"builder":{"agent":"pi"}}}"#)?
+    put(dir, "task/lean.json", "{\"id\":\"$name\",\"tier\":\"build\"}")?
+    put(dir, "task/journal.jsonl", journal)?
+}
+
+fn lane(root: str, name: str, journal: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    lane_at(root, name, "", journal)?
+}
+
+/// A field as the wire shows it.
+fn wire(v: std.json.Value, key: str) -> str {
+    std.json.encode(get(v, key))
+}
+
+/// Every lane of `root` and its `archive`, with every recorded process gone.
+fn listed(root: str) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Clock } fails { crew.lane_source.Unreadable } {
+    provide { ProbeIo.Until(root.clone()) } {
+        let board = Board.new(root, std.path.join(root, "archive"))
+        list_runs(mut board, Filters { mode: .None, status: .None, since: .None, until: .None }, 0)?
+    }
+}
+
+fn run_of(runs: Vec<std.json.Value>, name: str) -> std.json.Value {
+    for run in runs {
+        if is(run, "task_slug", name) { return run.clone() }
+    }
+    .Null
+}
+
+/// One field of each element of an array field.
+fn each(v: std.json.Value, key: str, field: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items(get(v, key)) {
+        out.push(wire(item, field))
+    }
+    out
+}
+
+test "a board row folds a lane's stages and its detail reads rows and recordings in turn order" {
+    provide { std.sys.Host, std.sys.ProcSys, crew.run_pid.ProbeIo.Live } {
+        let dir = std.r#test.TempDir.with_prefix("crew-lane-view")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        lane(root, "a", "{\"event\":\"run-start\",\"at\":1000}\n{\"event\":\"stage-start\",\"stage\":\"build\",\"at\":2000}\nnot json\n{\"event\":\"stage-end\",\"stage\":\"build\",\"outcome\":{\"code\":0},\"at\":3000}\n{\"event\":\"verdict\",\"status\":\"done\",\"at\":4000}\n")?
+        put(root, "dt-a/a/task/lean/builder/x.builder.10.jsonl", "ten")?
+        put(root, "dt-a/a/task/lean/builder/x.builder.2.rerun.jsonl", "again")?
+        put(root, "dt-a/a/task/lean/builder/x.builder.2.jsonl", "two")?
+        let board = Board.new(root, std.path.join(root, "none"))
+        let runs = list_runs(mut board, Filters { mode: .None, status: .None, since: .None, until: .None }, 0)?
+        assert runs.len() == 1
+        assert is(runs[0], "status", "done")
+        assert is(runs[0], "latest_stage", "build")
+        assert get(runs[0], "duration_ms").as_u64() == .Some(3000)
+        let phases = items(get(runs[0], "phases"))
+        assert phases.len() == 1
+        assert is(phases[0], "status", "done") && is(phases[0], "role", "builder")
+        assert list_runs(mut board, Filters { mode: .None, status: .Some("stopped"), since: .None, until: .None }, 0)?.len() == 0
+
+        let asked = identify(board, "dt-a", "a", "lean:a")
+        assert asked.lane is .Some(_)
+        let found = asked.lane ?? crew.lane_source.Found { lane: "", dir: "", archived: false }
+        let rows = journal_rows(crew.journal.read(found.dir))
+        assert rows.len() == 4
+        assert get(rows[2], "line_number").as_u64() == .Some(4)
+        let sessions = items(get(seat_sessions(found, "builder"), "sessions"))
+        assert sessions.len() == 3
+        assert is(sessions[0], "raw", "two") && is(sessions[1], "raw", "again") && is(sessions[2], "raw", "ten")
+        assert get(seat_sessions(found, "nobody"), "status").as_u64() == .Some(400)
+        assert identify(board, "dt-b", "a", "lean:a").error is .Some(_)
+
+        // A raised lane's seats are folders, and a pull request's `.git` address names its repository.
+        lane(root, "b", "{\"event\":\"tier-raised\",\"at\":1}\n{\"event\":\"pr\",\"pr\":{\"url\":\"https://github.com/org/repo.git/pull/7\"},\"at\":2}\n")?
+        put(root, "dt-b/b/task/lean/notes", "not a seat")?
+        let raised = identify(board, "dt-b", "b", "lean:b").lane ?? crew.lane_source.Found { lane: "", dir: "", archived: false }
+        assert get(seat_sessions(raised, "notes"), "status").as_u64() == .Some(400)
+        let shown = list_runs(mut board, Filters { mode: .None, status: .None, since: .None, until: .None }, 0)?
+        assert wire(run_of(shown, "b"), "project_slug") == "\"org/repo\""
+    }
+}
+
+/// Answers for a process that is alive until the file at `gone` exists.
+layer ProbeIo.Until(move gone: str): crew.run_pid.ProbeIo needs { std.sys.Fs } {
+    fn platform() -> std.os.Os {
+        std.os.target()
+    }
+
+    fn signal(pid: u64) -> i32 {
+        try {
+            let _ = std.sys.Fs.stat(gone)?
+            std.os.ESRCH
+        } catch {
+            std.sys.IoError { .. } => 0,
+        }
+    }
+
+    fn proc(path: str) -> Option<str> {
+        .None
+    }
+
+    fn ps(pid: u64, timeout_ms: u64) -> Option<str> {
+        .None
+    }
+}
+
+test "a live answer is kept for under a minute and a proven death for good" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("crew-lane-memo")?
+        defer std.r#test.TempDir.close(move dir)?
+        let gone = std.path.join(dir.path(), "gone")
+        provide { ProbeIo.Until(gone.clone()) } {
+            let board = Board.new(dir.path(), dir.path())
+            let record = crew.run_pid.Record { pid: 4242, started_at: .None, identity: .Absent }
+            let first = alive(mut board, record.clone(), 0)
+            assert first != .Some(false)
+            std.sys.write_text(gone, "")?
+            assert alive(mut board, record.clone(), 59999) == first
+            assert alive(mut board, record.clone(), 60000) == .Some(false)
+            std.sys.Fs.remove(gone)?
+            assert alive(mut board, record.clone(), 120000) == .Some(false)
+
+            // A slower listing that saw it alive does not undo the death another one remembered.
+            let slower = Board.new(dir.path(), dir.path())
+            let _ = alive(mut slower, record.clone(), 0)
+            let merged = slower.merged(board.memo())
+            slower.recall(merged)
+            assert alive(mut slower, record, 1) == .Some(false)
+
+            // Either way round, a listing that lacks a probe drops it only if it began after the probe
+            // was last asked for.
+            let holds = Board.new(dir.path(), dir.path())
+            holds.probes.insert("k", Memo { value: .Some(true), at: 0, seen: 20 })
+            let lacks = Board.new(dir.path(), dir.path())
+            let cases: Vec<(u64, bool)> = [(0u64, true), (19u64, true), (20u64, true), (21u64, false)].to_vec()
+            for (began, stays) in cases {
+                lacks.listed = began
+                assert lacks.merged(holds.memo()).probes.lookup("k").is_some() == stays
+                assert holds.merged(lacks.memo()).probes.lookup("k").is_some() == stays
+            }
+        }
+    }
+}
+
+test "the latest stage is the open review, not the ended suite" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("crew-lane-view")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        lane(root, "first", "{\"event\":\"stage-start\",\"stage\":\"review\",\"at\":1700000000000}\n{\"event\":\"stage-start\",\"stage\":\"suite\",\"at\":1700000000000}\n{\"event\":\"check\",\"stage\":\"suite\",\"at\":1700000001000}\n{\"event\":\"stage-end\",\"stage\":\"suite\",\"at\":1700000002000}\n")?
+        lane(root, "second", "{\"event\":\"stage-start\",\"stage\":\"suite\",\"at\":1700000000000}\n{\"event\":\"stage-start\",\"stage\":\"review\",\"at\":1700000000000}\n{\"event\":\"check\",\"stage\":\"suite\",\"at\":1700000001000}\n{\"event\":\"stage-end\",\"stage\":\"suite\",\"at\":1700000002000}\n")?
+        lane(root, "nested", "{\"event\":\"stage-start\",\"stage\":\"build\",\"at\":1700000000000}\n{\"event\":\"stage-start\",\"stage\":\"lead\",\"at\":1700000000000}\n")?
+        lane(root, "legacy", "{\"event\":\"check\",\"stage\":\"suite\",\"check\":\"proof\"}\n{\"event\":\"stage-end\",\"stage\":\"suite\",\"outcome\":{\"status\":\"done\"}}\n")?
+        let runs = listed(root)?
+        let legacy = run_of(runs, "legacy")
+        assert wire(legacy, "open_stages") == "[]"
+        assert each(legacy, "phases", "status") == ["\"done\""].to_vec()
+        assert items(get(items(get(legacy, "phases"))[0], "checks")).len() == 1
+        for name in ["first", "second"] {
+            let run = run_of(runs, name)
+            assert wire(run, "latest_stage") == "\"review\"" && wire(run, "open_stages") == "[\"review\"]"
+        }
+        assert wire(run_of(runs, "nested"), "open_stages") == "[\"build\",\"lead\"]"
+    }
+}
+
+test "lane tokens sum the seat turns, or are null with the unmeasured reason and the turn count" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("crew-lane-view")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        lane(root, "measured", "{\"event\":\"seat-turn\",\"role\":\"builder\",\"usage\":{\"inputTokens\":32823,\"outputTokens\":3792,\"cachedReadTokens\":374528,\"cachedWriteTokens\":0,\"totalTokens\":411143}}\n{\"event\":\"seat-turn\",\"role\":\"lead\",\"usage\":{\"inputTokens\":6,\"outputTokens\":1674,\"cachedReadTokens\":25986,\"cachedWriteTokens\":10022,\"totalTokens\":37688}}\n")?
+        lane(root, "missing", "{\"event\":\"seat-turn\",\"usage\":null,\"unmeasured\":{\"usage\":\"not-reported\"}}\n{\"event\":\"seat-turn\",\"role\":\"lead\",\"usage\":{\"inputTokens\":6,\"outputTokens\":1674,\"cachedReadTokens\":25986,\"cachedWriteTokens\":10022,\"totalTokens\":37688}}\n")?
+        lane(root, "empty", "")?
+        lane(root, "malformed", "{\"event\":\"seat-turn\",\"usage\":{\"inputTokens\":-1,\"outputTokens\":3792,\"cachedReadTokens\":374528,\"cachedWriteTokens\":0,\"totalTokens\":411143}}\n")?
+        let runs = listed(root)?
+        let measured = run_of(runs, "measured")
+        assert wire(measured, "metrics") == "{\"billed_input_tokens\":32829.0,\"billed_output_tokens\":5466.0,\"billed_cache_read_tokens\":400514.0,\"billed_cache_write_tokens\":10022.0}"
+        assert wire(measured, "usage_turns") == "{\"measured\":2,\"total\":2}"
+        assert get(measured, "pending").get_view("tokens") is .None
+        let missing = run_of(runs, "missing")
+        assert wire(missing, "metrics") == "{\"billed_input_tokens\":null,\"billed_output_tokens\":null,\"billed_cache_read_tokens\":null,\"billed_cache_write_tokens\":null}"
+        assert wire(missing, "usage_turns") == "{\"measured\":1,\"total\":2}"
+        assert wire(get(missing, "pending"), "tokens") == "\"not-reported\""
+        let empty = run_of(runs, "empty")
+        assert wire(empty, "metrics") == "{\"billed_input_tokens\":null,\"billed_output_tokens\":null,\"billed_cache_read_tokens\":null,\"billed_cache_write_tokens\":null}"
+        assert wire(empty, "usage_turns") == "null"
+        assert wire(get(empty, "pending"), "tokens") == "\"no seat-turn rows recorded\""
+        let malformed = run_of(runs, "malformed")
+        assert wire(malformed, "metrics") == "{\"billed_input_tokens\":null,\"billed_output_tokens\":null,\"billed_cache_read_tokens\":null,\"billed_cache_write_tokens\":null}"
+        assert wire(malformed, "usage_turns") == "{\"measured\":0,\"total\":1}"
+        assert wire(get(malformed, "pending"), "tokens") == "\"usage-malformed\""
+    }
+}
+
+test "a red suite stage keeps its recorded reason and reads as a code check with no seat" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("crew-lane-view")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        lane(root, "suite", "{\"event\":\"stage-start\",\"stage\":\"suite\"}\n{\"event\":\"stage-end\",\"stage\":\"suite\",\"outcome\":{\"status\":\"red\",\"reason\":\"exit-nonzero\",\"code\":1,\"signal\":null,\"timedOut\":false}}\n")?
+        let phase = items(get(listed(root)?[0], "phases"))[0].clone()
+        assert wire(phase, "status") == "\"red\""
+        assert wire(phase, "reason") == "\"exit-nonzero\""
+        assert wire(phase, "kind") == "\"check\""
+        assert wire(phase, "role") == "null"
+    }
+}
+
+test "proof check evidence keeps the recorded reason and each test row" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("crew-lane-view")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        lane(root, "proof", "{\"event\":\"stage-start\",\"stage\":\"proof\"}\n{\"event\":\"check\",\"stage\":\"proof\",\"check\":\"proof\",\"timeoutMs\":120000,\"result\":{\"status\":\"unmeasured\",\"reason\":\"proof-timeout\",\"proofTimeoutMs\":120000,\"rows\":[{\"file\":\"test/a.test.mjs\",\"title\":\"example\",\"base\":{\"state\":null,\"reason\":\"timeout\"},\"build\":{\"state\":\"green\"},\"proven\":false,\"reason\":\"timeout\"}]}}\n{\"event\":\"stage-end\",\"stage\":\"proof\",\"outcome\":{\"status\":\"unmeasured\",\"reason\":\"proof-timeout\",\"proofTimeoutMs\":120000,\"rows\":[{\"file\":\"test/a.test.mjs\",\"title\":\"example\",\"base\":{\"state\":null,\"reason\":\"timeout\"},\"build\":{\"state\":\"green\"},\"proven\":false,\"reason\":\"timeout\"}]}}\n{\"event\":\"stage-start\",\"stage\":\"proof\"}\n{\"event\":\"check\",\"stage\":\"proof\",\"check\":\"proof\",\"retryOfTimeoutMs\":120000,\"timeoutMs\":240000,\"result\":{\"status\":\"red\",\"reason\":\"proof-unproven\",\"rows\":[{\"file\":\"test/a.test.mjs\",\"title\":\"example\",\"base\":{\"state\":\"green\"},\"build\":{\"state\":\"green\"},\"proven\":false,\"reason\":\"proof-not-red-on-base\"}]}}\n{\"event\":\"stage-end\",\"stage\":\"proof\",\"outcome\":{\"status\":\"red\",\"reason\":\"proof-unproven\",\"rows\":[{\"file\":\"test/a.test.mjs\",\"title\":\"example\",\"base\":{\"state\":\"green\"},\"build\":{\"state\":\"green\"},\"proven\":false,\"reason\":\"proof-not-red-on-base\"}]}}\n")?
+        let phases = items(get(listed(root)?[0], "phases"))
+        assert phases.len() == 2
+        let first = items(get(phases[0], "checks"))[0].clone()
+        let second = items(get(phases[1], "checks"))[0].clone()
+        assert wire(first, "timeoutMs") == "120000"
+        assert first.get_view("retryOfTimeoutMs") is .None
+        assert wire(second, "timeoutMs") == "240000"
+        assert wire(second, "retryOfTimeoutMs") == "120000"
+        assert wire(get(first, "result"), "reason") == "\"proof-timeout\""
+        assert wire(get(first, "result"), "rows") == "[{\"file\":\"test/a.test.mjs\",\"title\":\"example\",\"proven\":false,\"reason\":\"timeout\"}]"
+        assert wire(get(second, "result"), "reason") == "\"proof-unproven\""
+        assert wire(get(second, "result"), "rows") == "[{\"file\":\"test/a.test.mjs\",\"title\":\"example\",\"proven\":false,\"reason\":\"proof-not-red-on-base\"}]"
+    }
+}
+
+test "review, second-review and lead stages carry their verdict or decision" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("crew-lane-view")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        lane(root, "verdict", "{\"event\":\"stage-start\",\"stage\":\"review\"}\n{\"event\":\"stage-end\",\"stage\":\"review\",\"outcome\":{\"envelope\":{\"status\":\"done\",\"details\":{\"verdict\":\"changes-needed\"}}}}\n{\"event\":\"stage-start\",\"stage\":\"second-review\"}\n{\"event\":\"stage-end\",\"stage\":\"second-review\",\"outcome\":{\"envelope\":{\"status\":\"done\",\"details\":{\"verdict\":\"changes-needed\"}}}}\n{\"event\":\"stage-start\",\"stage\":\"lead\"}\n{\"event\":\"stage-end\",\"stage\":\"lead\",\"outcome\":{\"envelope\":{\"status\":\"done\",\"details\":{\"decision\":\"bounce\"}}}}\n{\"event\":\"stage-start\",\"stage\":\"lead\"}\n{\"event\":\"stage-end\",\"stage\":\"lead\",\"outcome\":{\"envelope\":{\"status\":\"done\",\"details\":{\"decision\":\"escalate\"}}}}\n{\"event\":\"stage-start\",\"stage\":\"review\"}\n{\"event\":\"stage-end\",\"stage\":\"review\",\"outcome\":{\"envelope\":{\"status\":\"done\",\"details\":{\"verdict\":\"pass\"}}}}\n{\"event\":\"stage-start\",\"stage\":\"lead\"}\n{\"event\":\"stage-end\",\"stage\":\"lead\",\"outcome\":{\"envelope\":{\"status\":\"done\",\"details\":{\"decision\":\"accept\"}}}}\n")?
+        assert each(listed(root)?[0], "phases", "status") == ["\"changes-needed\"", "\"changes-needed\"", "\"bounce\"", "\"escalate\"", "\"pass\"", "\"accept\""].to_vec()
+    }
+}
+
+test "subagent and advisor usage are summed apart from the seat total" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("crew-lane-view")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        lane(root, "side", "{\"event\":\"seat-turn\",\"usage\":{\"inputTokens\":1,\"outputTokens\":2,\"cachedWriteTokens\":3,\"cachedReadTokens\":4}}\n{\"subagent_usage\":{},\"usage\":{\"billed_input_tokens\":1000,\"billed_output_tokens\":200,\"billed_cache_write_tokens\":30,\"billed_cache_read_tokens\":4}}\n{\"subagent_usage\":{},\"usage\":null}\n{\"advisor_usage\":{\"usage\":{\"billed_input_tokens\":1000,\"billed_output_tokens\":200,\"billed_cache_write_tokens\":30,\"billed_cache_read_tokens\":4}}}\n")?
+        lane(root, "old", "{\"event\":\"stage-start\",\"stage\":\"suite\"}\n")?
+        lane(root, "bad", "{\"subagent_usage\":{},\"usage\":{\"billed_input_tokens\":-1,\"billed_output_tokens\":200,\"billed_cache_write_tokens\":30,\"billed_cache_read_tokens\":4}}\n{\"advisor_usage\":{\"usage\":null}}\n{\"subagent_usage\":null,\"usage\":{\"billed_input_tokens\":1000,\"billed_output_tokens\":200,\"billed_cache_write_tokens\":30,\"billed_cache_read_tokens\":4}}\n{\"advisor_usage\":null}\n")?
+        let runs = listed(root)?
+        let side = run_of(runs, "side")
+        assert wire(side, "usage_subagents") == "{\"measured\":1,\"total\":2,\"billed_tokens\":1234.0}"
+        assert wire(side, "usage_advisor") == "{\"measured\":1,\"total\":1,\"billed_tokens\":1234.0}"
+        assert wire(side, "metrics") == "{\"billed_input_tokens\":1.0,\"billed_output_tokens\":2.0,\"billed_cache_read_tokens\":4.0,\"billed_cache_write_tokens\":3.0}"
+        let old = run_of(runs, "old")
+        assert wire(old, "usage_subagents") == "null"
+        assert wire(old, "usage_advisor") == "null"
+        assert wire(get(old, "pending"), "tokens") == "\"no seat-turn rows recorded\""
+        let bad = run_of(runs, "bad")
+        assert wire(bad, "usage_subagents") == "{\"measured\":0,\"total\":2,\"billed_tokens\":null}"
+        assert wire(bad, "usage_advisor") == "{\"measured\":0,\"total\":2,\"billed_tokens\":null}"
+    }
+}
+
+test "stage-end outcomes set phase status from halt, held, envelope and threw, else unknown with a reason" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("crew-lane-view")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        lane(root, "outcomes", "{\"event\":\"stage-start\",\"stage\":\"s0\"}\n{\"event\":\"stage-end\",\"stage\":\"s0\",\"outcome\":{\"halt\":{\"status\":\"stopped\",\"reason\":\"round-bound\",\"pr\":null}}}\n{\"event\":\"stage-start\",\"stage\":\"s1\"}\n{\"event\":\"stage-end\",\"stage\":\"s1\",\"outcome\":{\"held\":{\"reason\":\"insufficient\",\"envelope\":{\"status\":\"insufficient\"}}}}\n{\"event\":\"stage-start\",\"stage\":\"s2\"}\n{\"event\":\"stage-end\",\"stage\":\"s2\",\"outcome\":{\"envelope\":{\"role\":\"builder\",\"status\":\"insufficient\"}}}\n{\"event\":\"stage-start\",\"stage\":\"s3\"}\n{\"event\":\"stage-end\",\"stage\":\"s3\",\"outcome\":{\"envelope\":{\"status\":\"done\"}}}\n{\"event\":\"stage-start\",\"stage\":\"s4\"}\n{\"event\":\"stage-end\",\"stage\":\"s4\",\"outcome\":{\"envelope\":{}}}\n{\"event\":\"stage-start\",\"stage\":\"s5\"}\n{\"event\":\"stage-end\",\"stage\":\"s5\",\"outcome\":{\"threw\":{\"message\":\"x\"}}}\n{\"event\":\"stage-start\",\"stage\":\"s6\"}\n{\"event\":\"stage-end\",\"stage\":\"s6\",\"outcome\":null}\n{\"event\":\"stage-start\",\"stage\":\"s7\"}\n{\"event\":\"stage-end\",\"stage\":\"s7\",\"outcome\":{}}\n")?
+        let run = listed(root)?[0].clone()
+        assert each(run, "phases", "status") == ["\"stopped\"", "\"held\"", "\"insufficient\"", "\"done\"", "\"unknown\"", "\"failed\"", "\"unknown\"", "\"unknown\""].to_vec()
+        assert each(run, "phases", "reason") == ["\"round-bound\"", "\"insufficient\"", "null", "null", "\"envelope records no status\"", "\"stage threw\"", "\"stage-end records no outcome\"", "\"stage-end outcome records no status\""].to_vec()
+    }
+}
+
+test "seat sessions of one turn list base, rerun, repair, repair.rerun as crew show orders them" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("crew-lane-view")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        lane(root, "order", "")?
+        put(root, "dt-order/order/task/lean/planner/p.planner.1.jsonl", "base")?
+        put(root, "dt-order/order/task/lean/planner/p.planner.1.repair.jsonl", ".repair")?
+        put(root, "dt-order/order/task/lean/planner/p.planner.1.repair.rerun.jsonl", ".repair.rerun")?
+        put(root, "dt-order/order/task/lean/planner/p.planner.1.rerun.jsonl", ".rerun")?
+        let found = identify(Board.new(root, root), "dt-order", "order", "lean:order").lane ?? crew.lane_source.Found { lane: "", dir: "", archived: false }
+        assert each(seat_sessions(found, "planner"), "sessions", "raw") == ["\"base\"", "\".rerun\"", "\".repair\"", "\".repair.rerun\""].to_vec()
+    }
+}
+
+test "an archived lane with no terminal row reads stopped, never running" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("crew-lane-view")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        lane(std.path.join(root, "archive"), "x-open", "{\"event\":\"run-start\",\"at\":1700000000000}\n{\"event\":\"stage-start\",\"stage\":\"gate\",\"at\":1700000060000}\n")?
+        lane_at(root, "y-rev", ".archive-2026-11-01", "{\"event\":\"run-start\",\"at\":1700000000000}\n{\"event\":\"verdict\",\"stage\":\"review\",\"status\":\"reviewed\",\"at\":1700000060000}\n")?
+        lane(std.path.join(root, "archive"), "z-stop", "{\"event\":\"verdict\",\"status\":\"stopped\",\"reason\":\"seat-unmeasured\"}\n{\"event\":\"stage-end\"}\n")?
+        lane(root, "w-live", "{\"event\":\"stage-start\",\"stage\":\"build\"}\n")?
+        lane(root, "dead", "{\"event\":\"run-start\",\"at\":1700000000000}\n{\"event\":\"stage-start\",\"stage\":\"gate\",\"at\":1700000060000}\n")?
+        put(root, "dt-dead/dead/task/run.pid", "42\n")?
+        let runs = listed(root)?
+        for name in ["x-open", "y-rev", "dead"] {
+            let run = run_of(runs, name)
+            let died = name == "dead"
+            assert is(run, "status", "stopped") && wire(run, "running") == "false"
+            assert is(run, "reason", if died { "run-died" } else { "archived-without-terminal-row" })
+            assert get(run, "ended_at").is_null() && get(run, "duration_ms").is_null()
+            let why = if died { "discovery does not establish when the run ended" } else { "archived without a terminal row" }
+            assert wire(get(run, "pending"), "ended_at").contains(why) && wire(get(run, "pending"), "duration_ms").contains(why)
+        }
+        let live = run_of(runs, "w-live")
+        assert wire(live, "status") == "\"running\""
+        assert wire(live, "reason") == "null"
+        assert wire(live, "running") == "true"
+        let halted = run_of(runs, "z-stop")
+        assert wire(halted, "status") == "\"stopped\""
+        assert wire(halted, "reason") == "\"seat-unmeasured\""
+        assert wire(halted, "running") == "false"
+    }
+}
+
+test "a run that died keeps the stage it died in open, whether the death is inferred or journaled" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("crew-lane-view")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        lane(root, "inferred", "{\"at\":1700000000000,\"event\":\"run-start\"}\n{\"at\":1700000060000,\"event\":\"stage-start\",\"stage\":\"review\"}\n{\"at\":1700000120000,\"event\":\"verdict\",\"stage\":\"review\",\"status\":\"stopped\",\"reason\":\"seat-unmeasured\"}\n{\"at\":1700000180000,\"event\":\"stage-start\",\"stage\":\"build\"}\n{\"at\":1700000240000,\"event\":\"stage-end\",\"stage\":\"build\",\"outcome\":{\"envelope\":{\"status\":\"done\"}}}\n{\"at\":1700000300000,\"event\":\"stage-start\",\"stage\":\"outward-review\"}\n{\"at\":1700000360000,\"event\":\"stage-end\",\"stage\":\"outward-review\",\"outcome\":{\"envelope\":{\"status\":\"done\"}}}\n{\"at\":1700000420000,\"event\":\"stage-start\",\"stage\":\"outward-check\"}\n")?
+        put(root, "dt-inferred/inferred/task/run.pid", "42\n")?
+        lane(root, "journaled", "{\"at\":1700000000000,\"event\":\"run-start\"}\n{\"at\":1700000060000,\"event\":\"stage-start\",\"stage\":\"review\"}\n{\"at\":1700000120000,\"event\":\"verdict\",\"stage\":\"review\",\"status\":\"stopped\",\"reason\":\"seat-unmeasured\"}\n{\"at\":1700000180000,\"event\":\"stage-start\",\"stage\":\"build\"}\n{\"at\":1700000240000,\"event\":\"stage-end\",\"stage\":\"build\",\"outcome\":{\"envelope\":{\"status\":\"done\"}}}\n{\"at\":1700000300000,\"event\":\"stage-start\",\"stage\":\"outward-review\"}\n{\"at\":1700000360000,\"event\":\"stage-end\",\"stage\":\"outward-review\",\"outcome\":{\"envelope\":{\"status\":\"done\"}}}\n{\"at\":1700000420000,\"event\":\"stage-start\",\"stage\":\"outward-check\"}\n{\"at\":1700000540000,\"event\":\"verdict\",\"stage\":null,\"status\":\"stopped\",\"reason\":\"run-died\",\"observation\":{\"pid\":42}}\n")?
+        put(root, "dt-journaled/journaled/task/run.pid", "42\n")?
+        lane(root, "returned", "{\"at\":1700000000000,\"event\":\"run-start\"}\n{\"at\":1700000060000,\"event\":\"stage-start\",\"stage\":\"review\"}\n{\"at\":1700000120000,\"event\":\"verdict\",\"stage\":\"review\",\"status\":\"stopped\",\"reason\":\"seat-unmeasured\"}\n{\"at\":1700000180000,\"event\":\"stage-start\",\"stage\":\"build\"}\n{\"at\":1700000240000,\"event\":\"stage-end\",\"stage\":\"build\",\"outcome\":{\"envelope\":{\"status\":\"done\"}}}\n{\"at\":1700000300000,\"event\":\"stage-start\",\"stage\":\"outward-review\"}\n{\"at\":1700000360000,\"event\":\"stage-end\",\"stage\":\"outward-review\",\"outcome\":{\"envelope\":{\"status\":\"done\"}}}\n{\"at\":1700000420000,\"event\":\"stage-start\",\"stage\":\"outward-check\"}\n{\"at\":1700000540000,\"event\":\"verdict\",\"stage\":null,\"status\":\"stopped\",\"reason\":\"run-died\",\"observation\":{\"pid\":42}}\n{\"at\":1700000600000,\"event\":\"stage-start\",\"stage\":\"base-paths\"}\n{\"at\":1700000660000,\"event\":\"finish-decision\",\"choice\":\"return\",\"launchedAt\":9,\"notesSha256\":null}\n")?
+        let runs = listed(root)?
+        for (name, stage) in [("inferred", "outward-check"), ("journaled", "outward-check"), ("returned", "base-paths")] {
+            let run = run_of(runs, name)
+            let open: Vec<str> = []
+            for phase in items(get(run, "phases")) {
+                for id in items(get(run, "open_phase_ids")) {
+                    if std.json.encode(id) == wire(phase, "id") { open.push(wire(phase, "name")) }
+                }
+            }
+            assert open == ["\"$stage\""].to_vec()
+        }
+        for name in ["inferred", "journaled"] {
+            let run = run_of(runs, name)
+            assert is(run, "status", "stopped") && is(run, "reason", "run-died") && get(run, "ended_at").is_null()
+        }
+    }
+}
+
+test "listed check results match the full journal rows" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("crew-lane-view")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        lane(root, "statuses", "{\"event\":\"stage-start\",\"stage\":\"build\"}\n{\"event\":\"check\",\"stage\":\"build\",\"result\":{\"accepted\":true,\"result\":{\"status\":\"red\"}}}\n{\"event\":\"check\",\"stage\":\"build\",\"check\":\"check-1\",\"result\":{\"accepted\":true,\"result\":{\"status\":\"green\"}}}\n{\"event\":\"check\",\"stage\":\"build\",\"check\":\"check-2\",\"result\":{\"accepted\":true}}\n{\"event\":\"check\",\"stage\":\"build\",\"check\":\"check-3\",\"result\":{\"accepted\":false,\"status\":\"green\",\"code\":0}}\n{\"event\":\"check\",\"stage\":\"build\",\"check\":\"check-4\",\"result\":{\"status\":\"green\",\"code\":9}}\n{\"event\":\"check\",\"stage\":\"build\",\"check\":\"check-5\",\"result\":{\"status\":\"red\",\"code\":9}}\n{\"event\":\"check\",\"stage\":\"build\",\"check\":\"check-6\",\"result\":{\"status\":\"done\",\"code\":9}}\n{\"event\":\"check\",\"stage\":\"build\",\"check\":\"check-7\",\"result\":{\"status\":\"ok\",\"code\":9}}\n{\"event\":\"check\",\"stage\":\"build\",\"check\":\"check-8\",\"result\":{\"status\":\"pass\",\"code\":9}}\n{\"event\":\"check\",\"stage\":\"build\",\"check\":\"check-9\",\"result\":{\"status\":\"passed\",\"code\":9}}\n{\"event\":\"check\",\"stage\":\"build\",\"check\":\"check-10\",\"result\":{\"status\":\"completed\",\"code\":9}}\n{\"event\":\"check\",\"stage\":\"build\",\"check\":\"check-11\",\"result\":{\"status\":\"success\",\"code\":9}}\n{\"event\":\"check\",\"stage\":\"build\",\"check\":\"check-12\",\"result\":{\"status\":\"reviewed\",\"code\":9}}\n{\"event\":\"check\",\"stage\":\"build\",\"check\":\"check-13\",\"result\":{\"status\":\"failed\",\"code\":9}}\n{\"event\":\"check\",\"stage\":\"build\",\"check\":\"check-14\",\"result\":{\"status\":\"fail\",\"code\":9}}\n{\"event\":\"check\",\"stage\":\"build\",\"check\":\"check-15\",\"result\":{\"status\":\"error\",\"code\":9}}\n{\"event\":\"check\",\"stage\":\"build\",\"check\":\"check-16\",\"result\":{\"status\":\"stopped\",\"code\":9}}\n{\"event\":\"check\",\"stage\":\"build\",\"check\":\"check-17\",\"result\":{\"status\":\"blocked\",\"code\":9}}\n{\"event\":\"check\",\"stage\":\"build\",\"check\":\"check-18\",\"result\":{\"status\":\"escalated\",\"code\":9}}\n{\"event\":\"check\",\"stage\":\"build\",\"check\":\"check-19\",\"result\":{\"status\":\"changes-needed\",\"code\":9}}\n{\"event\":\"check\",\"stage\":\"build\",\"check\":\"check-20\",\"result\":{\"status\":\"running\",\"code\":9}}\n{\"event\":\"check\",\"stage\":\"build\",\"check\":\"check-21\",\"result\":{\"status\":\"skipped\",\"code\":9}}\n{\"event\":\"check\",\"stage\":\"build\",\"check\":\"check-22\",\"result\":{\"status\":\"mystery\",\"code\":9}}\n{\"event\":\"check\",\"stage\":\"build\",\"check\":\"check-23\",\"result\":{\"code\":0}}\n{\"event\":\"check\",\"stage\":\"build\",\"check\":\"check-24\",\"result\":{\"code\":3}}\n{\"event\":\"check\",\"stage\":\"build\",\"check\":\"check-25\",\"result\":{\"code\":-1}}\n{\"event\":\"check\",\"stage\":\"build\",\"check\":\"check-26\",\"result\":{\"code\":\"0\"}}\n{\"event\":\"check\",\"stage\":\"build\",\"check\":\"check-27\",\"result\":null}\n{\"event\":\"check\",\"stage\":\"build\",\"check\":\"check-28\",\"result\":\"text\"}\n{\"event\":\"check\",\"stage\":\"build\",\"check\":\"check-29\",\"result\":4}\n{\"event\":\"check\",\"stage\":\"build\",\"check\":\"check-30\",\"result\":[]}\n{\"event\":\"check\",\"stage\":\"build\",\"check\":\"check-31\",\"result\":{}}\n{\"event\":\"check\",\"stage\":\"build\",\"check\":\"absent\"}\n")?
+        lane(root, "recovered", "{\"event\":\"stage-start\",\"stage\":\"fast-check\"}\n{\"event\":\"check\",\"check\":\"fast-check\",\"stage\":\"fast-check\",\"command\":\"verify quick\",\"result\":{\"status\":\"unmeasured\",\"reason\":\"timeout\"}}\n{\"event\":\"check\",\"check\":\"fast-check\",\"stage\":\"fast-check\",\"command\":\"verify quick\",\"retry\":true,\"result\":{\"status\":\"green\",\"reason\":null}}\n{\"event\":\"stage-end\",\"stage\":\"fast-check\",\"outcome\":{\"status\":\"green\"}}\n{\"event\":\"verdict\",\"status\":\"done\"}\n")?
+        lane(root, "asked", "{\"event\":\"stage-start\",\"stage\":\"build\"}\n{\"event\":\"verdict\",\"stage\":\"build\",\"status\":\"stopped\",\"reason\":\"lead-escalated\",\"observation\":{\"role\":\"builder\",\"question\":\"Which rule wins?\",\"lead\":{\"role\":\"lead\",\"summary\":\"Two rules in the task contradict each other.\",\"details\":{\"decision\":\"escalate\"}}}}\n")?
+        let runs = listed(root)?
+        let asked = run_of(runs, "asked")
+        assert wire(asked, "status") == "\"stopped\""
+        assert wire(asked, "stop_summary") == "\"Two rules in the task contradict each other.\""
+        assert wire(asked, "stop_question") == "\"Which rule wins?\""
+        let ordinary = run_of(runs, "statuses")
+        let checks = items(get(items(get(ordinary, "phases"))[0], "checks"))
+        assert checks.len() == 33 && get(checks[0], "check").is_null()
+        let results = ["{\"accepted\":true,\"result\":{\"status\":\"red\"}}", "{\"accepted\":true,\"result\":{\"status\":\"green\"}}", "{\"accepted\":true}", "{\"accepted\":false,\"status\":\"green\",\"code\":0}", "{\"status\":\"green\",\"code\":9}", "{\"status\":\"red\",\"code\":9}", "{\"status\":\"done\",\"code\":9}", "{\"status\":\"ok\",\"code\":9}", "{\"status\":\"pass\",\"code\":9}", "{\"status\":\"passed\",\"code\":9}", "{\"status\":\"completed\",\"code\":9}", "{\"status\":\"success\",\"code\":9}", "{\"status\":\"reviewed\",\"code\":9}", "{\"status\":\"failed\",\"code\":9}", "{\"status\":\"fail\",\"code\":9}", "{\"status\":\"error\",\"code\":9}", "{\"status\":\"stopped\",\"code\":9}", "{\"status\":\"blocked\",\"code\":9}", "{\"status\":\"escalated\",\"code\":9}", "{\"status\":\"changes-needed\",\"code\":9}", "{\"status\":\"running\",\"code\":9}", "{\"status\":\"skipped\",\"code\":9}", "{\"status\":\"mystery\",\"code\":9}", "{\"code\":0}", "{\"code\":3}", "{\"code\":-1}", "{\"code\":\"0\"}", "null", "null", "null", "null", "{}", "null"].to_vec()
+        for i in 0..results.len() {
+            assert wire(checks[i], "result") == results[i]
+        }
+        let recovered = run_of(runs, "recovered")
+        let retried = items(get(items(get(recovered, "phases"))[0], "checks"))
+        assert retried.len() == 2 && retried[0].get_view("retry") is .None && wire(retried[1], "retry") == "true"
+        assert wire(recovered, "status") == "\"done\""
+        assert wire(recovered, "warning") == "\"fast-check timeout\""
+        assert wire(recovered, "stop_summary") == "null"
+        assert wire(recovered, "stop_question") == "null"
+        assert ordinary.get_view("warning") is .None && recovered.get_view("merge_orders") is .None
+        let found = identify(Board.new(root, root), "dt-recovered", "recovered", "lean:recovered").lane ?? crew.lane_source.Found { lane: "", dir: "", archived: false }
+        let raw: Vec<str> = []
+        for row in journal_rows(crew.journal.read(found.dir)) {
+            if is(row, "event", "check") { raw.push(wire(row, "result")) }
+        }
+        assert raw == ["{\"status\":\"unmeasured\",\"reason\":\"timeout\"}", "{\"status\":\"green\",\"reason\":null}"].to_vec()
+    }
+}
+
+test "terminal verdicts and pr rows settle a lane; empty journals are unknown" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("crew-lane-view")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        lane(root, "stopped", "{\"event\":\"stage-start\",\"stage\":\"build\"}\n{\"event\":\"verdict\",\"stage\":\"build\",\"status\":\"stopped\",\"reason\":\"runner-threw\"}\n")?
+        lane(root, "pub", "{\"event\":\"verdict\",\"stage\":\"review\",\"status\":\"reviewed\"}\n{\"event\":\"stage-start\",\"stage\":\"publish\"}\n{\"event\":\"pr\",\"stage\":\"start\",\"pr\":{\"number\":3,\"url\":\"u\"}}\n")?
+        lane(root, "empty", "")?
+        lane(root, "waiting", "{\"event\":\"pr\",\"stage\":null,\"pr\":{\"number\":4,\"url\":\"https://github.com/o/r/pull/4\"},\"awaitingCi\":true,\"at\":1699999999999}\n{\"event\":\"stage-start\",\"stage\":\"ci\",\"at\":1700000000000}\n{\"event\":\"ci-progress\",\"stage\":\"ci\",\"head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"checks\":[{\"name\":\"test\",\"workflow\":\"suite\",\"bucket\":\"pending\",\"link\":\"https://github.com/o/r/actions/runs/1/job/2\",\"run\":\"1\",\"job\":\"2\"}],\"at\":1700000000001}\n")?
+        lane(root, "repairing", "{\"event\":\"pr\",\"stage\":null,\"pr\":{\"number\":4,\"url\":\"https://github.com/o/r/pull/4\"},\"awaitingCi\":true,\"at\":1699999999999}\n{\"event\":\"stage-start\",\"stage\":\"ci\",\"at\":1700000000000}\n{\"event\":\"check\",\"stage\":\"ci\",\"check\":\"ci\",\"action\":\"wait\",\"at\":1700000000002,\"result\":{\"status\":\"red\",\"reason\":\"ci-red\",\"head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"checks\":[{\"name\":\"test\",\"workflow\":\"suite\",\"bucket\":\"fail\",\"link\":\"https://github.com/o/r/actions/runs/1/job/2\",\"run\":\"1\",\"job\":\"2\"}]}}\n{\"event\":\"check\",\"stage\":\"ci\",\"check\":\"ci\",\"action\":\"base-comparison\",\"at\":1700000000002,\"result\":{\"status\":\"green\",\"reason\":null,\"comparison\":\"different\"}}\n{\"event\":\"stage-end\",\"stage\":\"ci\",\"at\":1700000000003,\"outcome\":{\"repair\":[]}}\n{\"event\":\"stage-start\",\"stage\":\"ci-repair\",\"at\":1700000000004}\n")?
+        lane(root, "green", "{\"event\":\"pr\",\"stage\":null,\"pr\":{\"number\":4,\"url\":\"https://github.com/o/r/pull/4\"},\"awaitingCi\":true,\"at\":1699999999999}\n{\"event\":\"stage-start\",\"stage\":\"ci\",\"at\":1700000000000}\n{\"event\":\"check\",\"stage\":\"ci\",\"check\":\"ci\",\"action\":\"wait\",\"at\":1700000000002,\"result\":{\"status\":\"green\",\"reason\":null,\"head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"checks\":[{\"name\":\"test\",\"workflow\":\"suite\",\"bucket\":\"pass\",\"link\":\"https://github.com/o/r/actions/runs/1/job/2\",\"run\":\"1\",\"job\":\"2\"}]}}\n{\"event\":\"stage-end\",\"stage\":\"ci\",\"at\":1700000000003,\"outcome\":{\"status\":\"green\",\"reason\":null,\"head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"checks\":[{\"name\":\"test\",\"workflow\":\"suite\",\"bucket\":\"pass\",\"link\":\"https://github.com/o/r/actions/runs/1/job/2\",\"run\":\"1\",\"job\":\"2\"}]}}\n{\"event\":\"verdict\",\"stage\":null,\"at\":1700000000004,\"status\":\"done\",\"reason\":null}\n")?
+        lane(root, "ci-stopped", "{\"event\":\"pr\",\"stage\":null,\"pr\":{\"number\":4,\"url\":\"https://github.com/o/r/pull/4\"},\"awaitingCi\":true,\"at\":1699999999999}\n{\"event\":\"stage-start\",\"stage\":\"ci\",\"at\":1700000000000}\n{\"event\":\"check\",\"stage\":\"ci\",\"check\":\"ci\",\"action\":\"wait\",\"at\":1700000000002,\"result\":{\"status\":\"red\",\"reason\":\"ci-red\",\"head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"checks\":[{\"name\":\"test\",\"workflow\":\"suite\",\"bucket\":\"fail\",\"link\":\"https://github.com/o/r/actions/runs/1/job/2\",\"run\":\"1\",\"job\":\"2\"}]}}\n{\"event\":\"stage-end\",\"stage\":\"ci\",\"at\":1700000000003,\"outcome\":{\"status\":\"red\",\"reason\":\"ci-red\",\"head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"checks\":[{\"name\":\"test\",\"workflow\":\"suite\",\"bucket\":\"fail\",\"link\":\"https://github.com/o/r/actions/runs/1/job/2\",\"run\":\"1\",\"job\":\"2\"}]}}\n{\"event\":\"verdict\",\"stage\":null,\"at\":1700000000004,\"status\":\"stopped\",\"reason\":\"ci-base-red\",\"observation\":{\"status\":\"red\",\"reason\":\"ci-red\",\"head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"checks\":[{\"name\":\"test\",\"workflow\":\"suite\",\"bucket\":\"fail\",\"link\":\"https://github.com/o/r/actions/runs/1/job/2\",\"run\":\"1\",\"job\":\"2\"}]}}\n{\"event\":\"ci-progress\",\"stage\":\"ci\",\"head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"checks\":[{\"name\":\"test\",\"workflow\":\"suite\",\"bucket\":\"pending\",\"link\":\"https://github.com/o/r/actions/runs/1/job/2\",\"run\":\"1\",\"job\":\"2\"}],\"at\":1700000000005}\n")?
+        let runs = listed(root)?
+        let halted = run_of(runs, "stopped")
+        assert wire(halted, "status") == "\"stopped\""
+        assert wire(halted, "reason") == "\"runner-threw\""
+        assert wire(halted, "running") == "false"
+        let published = run_of(runs, "pub")
+        assert wire(published, "status") == "\"done\""
+        assert wire(published, "reason") == "null"
+        assert !is(get(published, "ship"), "state", "merged") && published.get_view("ci") is .None
+        let empty = run_of(runs, "empty")
+        assert wire(empty, "status") == "\"unknown\""
+        assert !get(empty, "reason").is_null()
+        provide { crew.run_pid.ProbeIo.Live } {
+            let board = Board.new(root, std.path.join(root, "archive"))
+            assert list_runs(mut board, Filters { mode: .None, status: .Some("stopped"), since: .None, until: .None }, 0)?.len() == 2
+        }
+        let waiting_run = run_of(runs, "waiting")
+        assert wire(waiting_run, "status") == "\"running\""
+        assert wire(waiting_run, "reason") == "null"
+        assert wire(waiting_run, "pr") == "{\"number\":4,\"url\":\"https://github.com/o/r/pull/4\"}"
+        assert wire(waiting_run, "ci") == "{\"state\":\"waiting\",\"checks\":[{\"name\":\"test\",\"workflow\":\"suite\",\"bucket\":\"pending\",\"link\":\"https://github.com/o/r/actions/runs/1/job/2\",\"run\":\"1\",\"job\":\"2\"}],\"head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"repair_round\":0,\"max_repairs\":2,\"updated_at\":\"2023-11-14T22:13:20.001Z\",\"timeout_ms\":3600000}"
+        let waiting_run_phases = items(get(waiting_run, "phases"))
+        assert wire(waiting_run_phases[waiting_run_phases.len() - 1], "ci_checks") == "[{\"name\":\"test\",\"workflow\":\"suite\",\"bucket\":\"pending\",\"link\":\"https://github.com/o/r/actions/runs/1/job/2\",\"run\":\"1\",\"job\":\"2\"}]"
+        let repairing_run = run_of(runs, "repairing")
+        assert wire(repairing_run, "status") == "\"running\""
+        assert wire(repairing_run, "reason") == "null"
+        assert wire(repairing_run, "pr") == "{\"number\":4,\"url\":\"https://github.com/o/r/pull/4\"}"
+        assert wire(repairing_run, "ci") == "{\"state\":\"repair\",\"checks\":[{\"name\":\"test\",\"workflow\":\"suite\",\"bucket\":\"fail\",\"link\":\"https://github.com/o/r/actions/runs/1/job/2\",\"run\":\"1\",\"job\":\"2\"}],\"head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"repair_round\":1,\"max_repairs\":2,\"updated_at\":\"2023-11-14T22:13:20.004Z\",\"timeout_ms\":3600000}"
+        let repairing_run_phases = items(get(repairing_run, "phases"))
+        assert wire(repairing_run_phases[repairing_run_phases.len() - 1], "ci_checks") == "[{\"name\":\"test\",\"workflow\":\"suite\",\"bucket\":\"fail\",\"link\":\"https://github.com/o/r/actions/runs/1/job/2\",\"run\":\"1\",\"job\":\"2\"}]"
+        let green_run = run_of(runs, "green")
+        assert wire(green_run, "status") == "\"done\""
+        assert wire(green_run, "reason") == "null"
+        assert wire(green_run, "pr") == "{\"number\":4,\"url\":\"https://github.com/o/r/pull/4\"}"
+        assert wire(green_run, "ci") == "{\"state\":\"green\",\"checks\":[{\"name\":\"test\",\"workflow\":\"suite\",\"bucket\":\"pass\",\"link\":\"https://github.com/o/r/actions/runs/1/job/2\",\"run\":\"1\",\"job\":\"2\"}],\"head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"repair_round\":0,\"max_repairs\":2,\"updated_at\":\"2023-11-14T22:13:20.002Z\",\"timeout_ms\":3600000}"
+        let green_run_phases = items(get(green_run, "phases"))
+        assert wire(green_run_phases[green_run_phases.len() - 1], "ci_checks") == "[{\"name\":\"test\",\"workflow\":\"suite\",\"bucket\":\"pass\",\"link\":\"https://github.com/o/r/actions/runs/1/job/2\",\"run\":\"1\",\"job\":\"2\"}]"
+        let ci_stopped_run = run_of(runs, "ci-stopped")
+        assert wire(ci_stopped_run, "status") == "\"stopped\""
+        assert wire(ci_stopped_run, "reason") == "\"ci-base-red\""
+        assert wire(ci_stopped_run, "pr") == "{\"number\":4,\"url\":\"https://github.com/o/r/pull/4\"}"
+        assert wire(ci_stopped_run, "ci") == "{\"state\":\"ci-base-red\",\"checks\":[{\"name\":\"test\",\"workflow\":\"suite\",\"bucket\":\"fail\",\"link\":\"https://github.com/o/r/actions/runs/1/job/2\",\"run\":\"1\",\"job\":\"2\"}],\"head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"repair_round\":0,\"max_repairs\":2,\"updated_at\":\"2023-11-14T22:13:20.004Z\",\"timeout_ms\":3600000}"
+        let ci_stopped_run_phases = items(get(ci_stopped_run, "phases"))
+        assert wire(ci_stopped_run_phases[ci_stopped_run_phases.len() - 1], "ci_checks") == "[{\"name\":\"test\",\"workflow\":\"suite\",\"bucket\":\"fail\",\"link\":\"https://github.com/o/r/actions/runs/1/job/2\",\"run\":\"1\",\"job\":\"2\"}]"
+    }
+}
+
+test "a lane journal is read from task/ and an identity mismatch is refused" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("crew-lane-view")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        lane(root, "j", "{\"event\":\"stage-start\",\"stage\":\"plan\"}\n")?
+        put(root, "dt-j/j/task/journal.jsonl", "{\"event\":\"stage-start\",\"stage\":\"plan\"}\n{torn\n{\"event\":\"stage-end\",\"stage\":\"plan\"}\n")?
+        let found = identify(Board.new(root, root), "dt-j", "j", "lean:j").lane ?? crew.lane_source.Found { lane: "", dir: "", archived: false }
+        let journal = crew.journal.read(found.dir)
+        let shown = journal_rows(journal)
+        assert shown.len() == 2 && is(shown[0], "event", "stage-start") && is(shown[1], "event", "stage-end")
+        assert journal.skipped == 1 && journal.skipped_lines == [2u64].to_vec()
+        assert wire(shown[1], "line_number") == "3" && shown[0].get_view("at") is .None
+        let other = identify(Board.new(root, root), "dt-j", "j", "lean:other")
+        assert other.lane is .None && other.error is .Some(_)
+    }
+}
+
+test "a lane raised to judge serves its tech-lead sessions and reads at the raised tier with the added seat" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("crew-lane-view")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        lane(root, "raised1", "{\"event\":\"tier-raised\",\"lane\":\"raised1\",\"stage\":\"plan\",\"from\":\"build\",\"to\":\"judge\",\"reason\":\"protected-path\",\"paths\":[\"crew/loop.mjs\"],\"at\":1,\"seats\":{\"planner\":{\"agent\":\"pi\"},\"builder\":{\"agent\":\"pi\"},\"lead\":{\"agent\":null,\"model\":null},\"tech-lead\":{\"agent\":\"claude\",\"model\":\"anthropic/claude-opus-5\",\"effort\":\"high\"},\"2\":{\"agent\":\"pi\"}}}\n")?
+        put(root, "dt-raised1/raised1/task/lean/tech-lead/raised1.tech-lead.1.jsonl", "recorded")?
+        lane(root, "raised2", "{\"event\":\"tier-raised\",\"lane\":\"raised2\",\"stage\":\"plan\",\"from\":\"build\",\"to\":\"judge\",\"reason\":\"protected-path\",\"paths\":[\"crew/loop.mjs\"],\"at\":1}\n")?
+        put(root, "dt-raised2/raised2/task/lean/tech-lead/raised2.tech-lead.1.jsonl", "recorded")?
+        lane(root, "plain", "")?
+        put(root, "dt-plain/plain/task/lean/tech-lead/plain.tech-lead.1.jsonl", "recorded")?
+        let runs = listed(root)?
+        for (name, agent, model) in [("raised1", "\"claude\"", "\"anthropic/claude-opus-5\""), ("raised2", "null", "null")] {
+            let run = run_of(runs, name)
+            assert is(run, "tier", "judge")
+            let roles = each(run, "seats", "role")
+            assert roles.contains("\"tech-lead\"") && !roles.contains("\"lead\"")
+            for seat in items(get(run, "seats")) {
+                if is(seat, "role", "tech-lead") {
+                    assert wire(seat, "agent") == agent && wire(seat, "model") == model && is(seat, "transport", "lean-acp")
+                }
+            }
+            let found = identify(Board.new(root, root), "dt-$name", name, "lean:$name").lane ?? crew.lane_source.Found { lane: "", dir: "", archived: false }
+            assert each(seat_sessions(found, "tech-lead"), "sessions", "raw") == ["\"recorded\""].to_vec()
+        }
+        // A role named like an array index is listed first, as the Node server listed it.
+        assert each(run_of(runs, "raised1"), "seats", "role")[0] == "\"2\""
+        let plain = run_of(runs, "plain")
+        assert is(plain, "tier", "build") && !each(plain, "seats", "role").contains("\"tech-lead\"")
+        let found = identify(Board.new(root, root), "dt-plain", "plain", "lean:plain").lane ?? crew.lane_source.Found { lane: "", dir: "", archived: false }
+        assert wire(seat_sessions(found, "tech-lead"), "status") == "400"
+    }
+}
+
+test "seat sessions are served by role in numeric turn order, confined to the lane" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("crew-lane-view")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        lane(root, "s", "{\"event\":\"stage-start\",\"stage\":\"plan\"}\n")?
+        put(root, "dt-s/s/task/lean/planner/s.planner.10.jsonl", "raw 10")?
+        put(root, "dt-s/s/task/lean/planner/s.planner.2.jsonl", "raw 2")?
+        put(root, "dt-s/s/task/lean/planner/s.planner.1.jsonl", "raw 1")?
+        put(root, "dt-s/s/task/lean/planner/s.planner.1.repair.jsonl", "raw 1.repair")?
+        put(root, "dt-s/s/task/lean/builder/s.builder.1.jsonl", "BUILDER")?
+        put(root, "secret.jsonl", "SECRET")?
+        std.sys.Fs.symlink(std.path.join(root, "secret.jsonl"), std.path.join(root, "dt-s/s/task/lean/planner/s.planner.3.jsonl"))?
+        let found = identify(Board.new(root, root), "dt-s", "s", "lean:s").lane ?? crew.lane_source.Found { lane: "", dir: "", archived: false }
+        let body = seat_sessions(found, "planner")
+        assert each(body, "sessions", "raw") == ["\"raw 1\"", "\"raw 1.repair\"", "\"raw 2\"", "\"raw 10\""].to_vec()
+        assert !std.json.encode(body).contains("SECRET") && !std.json.encode(body).contains("BUILDER")
+        assert wire(items(get(body, "sessions"))[0], "file").starts_with("\"task/lean/planner/")
+        for role in ["../planner", "outsider"] {
+            assert wire(seat_sessions(found, role), "status") == "400"
+        }
+        assert identify(Board.new(root, root), "dt-s", "s", "lean:x").lane is .None
+        assert items(get(seat_sessions(found, "builder"), "sessions")).len() == 1
+        std.sys.Fs.remove(std.path.join(root, "dt-s/s/task/lean/builder/s.builder.1.jsonl"))?
+        assert !get(seat_sessions(found, "builder"), "absent").is_null()
+    }
+}
+
+test "a lane journal that symlinks out of the lane is never read" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("crew-lane-view")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        lane(root, "leak", "")?
+        put(root, "outside.jsonl", "{\"event\":\"stage-start\",\"stage\":\"OUTSIDE\"}\n")?
+        let journal = std.path.join(root, "dt-leak/leak/task/journal.jsonl")
+        std.sys.Fs.remove(journal)?
+        std.sys.Fs.symlink(std.path.join(root, "outside.jsonl"), journal)?
+        let found = identify(Board.new(root, root), "dt-leak", "leak", "lean:leak").lane ?? crew.lane_source.Found { lane: "", dir: "", archived: false }
+        assert journal_rows(crew.journal.read(found.dir)).len() == 0
+        for run in listed(root)? {
+            assert !std.json.encode(run).contains("OUTSIDE")
+        }
+    }
+}
+
+test "a lane is dated by its run-start and placed in the time window by it" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("crew-lane-view")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        lane(root, "dated", "{\"event\":\"run-start\",\"at\":1700000000000,\"run_id\":\"dated\"}\n{\"event\":\"stage-start\",\"stage\":\"plan\"}\n")?
+        lane(root, "undated", "{\"event\":\"stage-start\",\"stage\":\"plan\"}\n")?
+        provide { crew.run_pid.ProbeIo.Live } {
+            let board = Board.new(root, std.path.join(root, "archive"))
+            let windowed = list_runs(mut board, Filters { mode: .None, status: .None, since: .Some(1699913600000), until: .None }, 0)?
+            assert windowed.len() == 1 && is(windowed[0], "adw_id", "lean:dated") && is(windowed[0], "started_at", "2023-11-14T22:13:20.000Z")
+            assert list_runs(mut board, Filters { mode: .None, status: .None, since: .None, until: .Some(1700000000000) }, 0)?.len() == 0
+        }
+        let undated = run_of(listed(root)?, "undated")
+        assert get(undated, "started_at").is_null() && !get(get(undated, "pending"), "started_at").is_null()
+    }
+}
+
+test "a lane whose spec or crew file symlinks out of the lane is not listed" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("crew-lane-view")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        lane(root, "spec-out", "{\"event\":\"stage-start\",\"stage\":\"plan\"}\n")?
+        let spec_out = std.path.join(root, "dt-spec-out/spec-out/task/lean.json")
+        put(root, "spec-out.json", crew.lane_core.read_lossy(spec_out)?)?
+        std.sys.Fs.remove(spec_out)?
+        std.sys.Fs.symlink(std.path.join(root, "spec-out.json"), spec_out)?
+        lane(root, "crew-out", "{\"event\":\"stage-start\",\"stage\":\"plan\"}\n")?
+        let crew_out = std.path.join(root, "dt-crew-out/crew-out/crew.json")
+        put(root, "crew-out.json", crew.lane_core.read_lossy(crew_out)?)?
+        std.sys.Fs.remove(crew_out)?
+        std.sys.Fs.symlink(std.path.join(root, "crew-out.json"), crew_out)?
+        assert listed(root)?.len() == 0
+    }
+}
+
+test "a lane whose last row is an operator pr row is done and hand-finished; the final pr row decides" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("crew-lane-view")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        lane(root, "hf-live", "{\"event\":\"verdict\",\"stage\":\"build\",\"status\":\"stopped\",\"reason\":\"seat-unmeasured\"}\n{\"event\":\"stage-end\",\"stage\":\"build\"}\n")?
+        lane(std.path.join(root, "archive"), "hf-arch", "{\"event\":\"verdict\",\"stage\":\"build\",\"status\":\"stopped\",\"reason\":\"seat-unmeasured\"}\n{\"event\":\"stage-end\",\"stage\":\"build\"}\n{\"event\":\"pr\",\"actor\":\"operator\",\"pr\":{\"number\":5,\"url\":\"https://github.com/o/r/pull/5\"}}\n")?
+        lane(root, "hf-loop", "{\"event\":\"verdict\",\"stage\":\"build\",\"status\":\"stopped\",\"reason\":\"seat-unmeasured\"}\n{\"event\":\"stage-end\",\"stage\":\"build\"}\n{\"event\":\"pr\",\"actor\":\"operator\",\"pr\":{\"number\":5,\"url\":\"https://github.com/o/r/pull/5\"}}\n{\"event\":\"pr\",\"stage\":\"start\",\"pr\":{\"number\":5,\"url\":\"https://github.com/o/r/pull/5\"}}\n")?
+        lane(root, "loop-then-stop", "{\"event\":\"run-start\",\"at\":1700000000000}\n{\"event\":\"pr\",\"pr\":{\"number\":5,\"url\":\"https://github.com/o/r/pull/5\"}}\n{\"event\":\"verdict\",\"stage\":\"build\",\"status\":\"stopped\",\"reason\":\"dirty-worktree\",\"at\":1700000000010}\n")?
+        lane(root, "operator-then-stop", "{\"event\":\"run-start\",\"at\":1700000000000}\n{\"event\":\"pr\",\"pr\":{\"number\":5,\"url\":\"https://github.com/o/r/pull/5\"},\"awaitingCi\":true}\n{\"event\":\"pr\",\"actor\":\"operator\",\"pr\":{\"number\":6,\"url\":\"https://github.com/o/r/pull/6\"}}\n{\"event\":\"pr\",\"pr\":[]}\n{\"event\":\"verdict\",\"stage\":\"build\",\"status\":\"stopped\",\"reason\":\"dirty-worktree\",\"at\":1700000000010}\n")?
+        lane(root, "invalid-then-stop", "{\"event\":\"run-start\",\"at\":1700000000000}\n{\"event\":\"pr\",\"pr\":[]}\n{\"event\":\"verdict\",\"stage\":\"build\",\"status\":\"stopped\",\"reason\":\"dirty-worktree\",\"at\":1700000000010}\n")?
+        let before = run_of(listed(root)?, "hf-live")
+        assert wire(before, "status") == "\"stopped\""
+        assert wire(before, "hand_finished") == "false"
+        put(root, "dt-hf-live/hf-live/task/journal.jsonl", "{\"event\":\"verdict\",\"stage\":\"build\",\"status\":\"stopped\",\"reason\":\"seat-unmeasured\"}\n{\"event\":\"stage-end\",\"stage\":\"build\"}\n{\"event\":\"pr\",\"actor\":\"operator\",\"pr\":{\"number\":5,\"url\":\"https://github.com/o/r/pull/5\"}}\n")?
+        let runs = listed(root)?
+        for name in ["hf-live", "hf-arch"] {
+            let run = run_of(runs, name)
+            assert is(run, "status", "done") && wire(run, "running") == "false" && wire(run, "hand_finished") == "true"
+            assert is(run, "pr_actor", "operator") && wire(run, "pr") == "{\"number\":5,\"url\":\"https://github.com/o/r/pull/5\"}" && !is(get(run, "ship"), "state", "merged")
+        }
+        let looped = run_of(runs, "hf-loop")
+        assert wire(looped, "status") == "\"done\""
+        assert wire(looped, "hand_finished") == "false"
+        assert wire(looped, "pr_actor") == "\"loop\""
+        let loop_then_stop = run_of(runs, "loop-then-stop")
+        assert wire(loop_then_stop, "pr") == "{\"number\":5,\"url\":\"https://github.com/o/r/pull/5\"}"
+        assert wire(loop_then_stop, "pr_actor") == "\"loop\""
+        assert wire(loop_then_stop, "hand_finished") == "false"
+        assert wire(loop_then_stop, "ship") == "{\"state\":\"unmeasured\",\"reason\":\"pull request recorded; merge state is not recorded in the lane\",\"stale\":false}"
+        assert wire(loop_then_stop, "status") == "\"stopped\""
+        assert wire(loop_then_stop, "reason") == "\"dirty-worktree\""
+        assert wire(loop_then_stop, "running") == "false"
+        assert wire(loop_then_stop, "duration_ms") == "10"
+        let operator_then_stop = run_of(runs, "operator-then-stop")
+        assert wire(operator_then_stop, "pr") == "{\"number\":6,\"url\":\"https://github.com/o/r/pull/6\"}"
+        assert wire(operator_then_stop, "pr_actor") == "\"operator\""
+        assert wire(operator_then_stop, "hand_finished") == "true"
+        assert wire(operator_then_stop, "ship") == "{\"state\":\"unmeasured\",\"reason\":\"pull request recorded; merge state is not recorded in the lane\",\"stale\":false}"
+        assert wire(operator_then_stop, "status") == "\"stopped\""
+        assert wire(operator_then_stop, "reason") == "\"dirty-worktree\""
+        assert wire(operator_then_stop, "running") == "false"
+        assert wire(operator_then_stop, "duration_ms") == "10"
+        let only = run_of(runs, "invalid-then-stop")
+        assert wire(only, "pr") == "null"
+        assert wire(only, "hand_finished") == "false"
+        assert wire(only, "pr_actor") == "null"
+        assert wire(get(only, "ship"), "reason") == "\"lean lanes record no ship state\""
+    }
+}
+
+test "a crew root that is a file is unreadable, not an empty list" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("crew-lane-view")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let file = std.path.join(root, "crew")
+        std.sys.write_text(file, "not a directory")?
+        provide { crew.run_pid.ProbeIo.Live } {
+            let board = Board.new(file, std.path.join(root, "archive"))
+            let code = try {
+                let _ = list_runs(mut board, Filters { mode: .None, status: .None, since: .None, until: .None }, 0)?
+                "listed"
+            } catch {
+                crew.lane_source.Unreadable { code, .. } => code.clone(),
+            }
+            assert code == "ENOTDIR"
+        }
+    }
+}
+
+test "a lane's last finish-ready or finish-decision row decides ready-for-operator, abandoned, returned or done" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("crew-lane-view")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        lane(root, "ready", "{\"event\":\"verdict\",\"stage\":\"build\",\"status\":\"stopped\"}\n{\"event\":\"finish-ready\"}\n")?
+        lane(root, "abandoned", "{\"event\":\"verdict\",\"stage\":\"build\",\"status\":\"stopped\"}\n{\"event\":\"finish-ready\"}\n{\"event\":\"finish-decision\",\"lane\":\"abandoned\",\"choice\":\"abandon\",\"notesSha256\":null}\n")?
+        lane(root, "stale", "{\"event\":\"pr\",\"pr\":{\"number\":7}}\n{\"event\":\"verdict\",\"stage\":\"build\",\"status\":\"stopped\"}\n{\"event\":\"finish-ready\"}\n{\"event\":\"finish-decision\",\"lane\":\"stale\",\"choice\":\"abandon\",\"notesSha256\":null}\n")?
+        lane(root, "returned", "{\"event\":\"finish-ready\"}\n{\"event\":\"finish-decision\",\"lane\":\"returned\",\"choice\":\"return\",\"notesSha256\":null}\n{\"event\":\"run-start\"}\n")?
+        lane(root, "ran", "{\"event\":\"finish-ready\"}\n{\"event\":\"finish-decision\",\"lane\":\"ran\",\"choice\":\"return\",\"notesSha256\":null}\n{\"event\":\"stage-start\",\"stage\":\"build\"}\n")?
+        lane(root, "accepted", "{\"event\":\"finish-ready\"}\n{\"event\":\"pr\",\"pr\":{\"number\":7}}\n{\"event\":\"finish-decision\",\"lane\":\"accepted\",\"choice\":\"accept\",\"notesSha256\":null}\n")?
+        let runs = listed(root)?
+        let ready_run = run_of(runs, "ready")
+        assert wire(ready_run, "status") == "\"ready-for-operator\""
+        assert wire(ready_run, "running") == "false"
+        assert wire(ready_run, "pr") == "null"
+        let abandoned_run = run_of(runs, "abandoned")
+        assert wire(abandoned_run, "status") == "\"abandoned\""
+        assert wire(abandoned_run, "running") == "false"
+        assert wire(abandoned_run, "pr") == "null"
+        let stale_run = run_of(runs, "stale")
+        assert wire(stale_run, "status") == "\"abandoned\""
+        assert wire(stale_run, "running") == "false"
+        assert wire(stale_run, "pr") == "{\"number\":7}"
+        let returned_run = run_of(runs, "returned")
+        assert wire(returned_run, "status") == "\"returned\""
+        assert wire(returned_run, "running") == "false"
+        assert wire(returned_run, "pr") == "null"
+        let ran_run = run_of(runs, "ran")
+        assert wire(ran_run, "status") == "\"running\""
+        assert wire(ran_run, "running") == "true"
+        assert wire(ran_run, "pr") == "null"
+        let accepted_run = run_of(runs, "accepted")
+        assert wire(accepted_run, "status") == "\"done\""
+        assert wire(accepted_run, "running") == "false"
+        assert wire(accepted_run, "pr") == "{\"number\":7}"
+    }
+}
+
+test "phases and the run take their times from timestamped journal rows; undated journals stay unknown" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("crew-lane-view")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        lane(root, "timed", "{\"event\":\"run-start\",\"at\":1700000000000}\n{\"event\":\"stage-start\",\"stage\":\"build\",\"at\":1700000000010}\n{\"event\":\"verdict\",\"stage\":\"build\",\"status\":\"stopped\",\"reason\":\"gate-failed\",\"at\":1700000000020}\n{\"event\":\"stage-end\",\"stage\":\"build\",\"outcome\":{\"status\":\"done\"},\"at\":1700000000035}\n{\"event\":\"stage-end\",\"stage\":\"plan\",\"at\":\"bad\"}\n")?
+        lane(root, "legacy", "{\"event\":\"run-start\",\"at\":1700000000000}\n{\"event\":\"stage-start\",\"stage\":\"build\"}\n{\"event\":\"verdict\",\"stage\":\"build\",\"status\":\"stopped\",\"reason\":\"gate-failed\"}\n{\"event\":\"stage-end\",\"stage\":\"build\",\"outcome\":{\"status\":\"done\"}}\n")?
+        lane(root, "open", "{\"event\":\"run-start\",\"at\":1700000000000}\n{\"event\":\"stage-start\",\"stage\":\"build\",\"at\":1700000000005}\n")?
+        let runs = listed(root)?
+        let timed = run_of(runs, "timed")
+        let first = items(get(timed, "phases"))[0].clone()
+        assert wire(first, "started_at") == "\"2023-11-14T22:13:20.010Z\""
+        assert wire(first, "ended_at") == "\"2023-11-14T22:13:20.035Z\""
+        assert wire(timed, "ended_at") == "\"2023-11-14T22:13:20.035Z\""
+        assert wire(timed, "duration_ms") == "35"
+        assert get(timed, "pending").get_view("ended_at") is .None && get(timed, "pending").get_view("duration_ms") is .None
+        let legacy = run_of(runs, "legacy")
+        let old = items(get(legacy, "phases"))[0].clone()
+        assert wire(old, "started_at") == "null"
+        assert wire(old, "ended_at") == "null"
+        assert wire(legacy, "ended_at") == "null"
+        assert wire(legacy, "duration_ms") == "null"
+        assert wire(get(legacy, "pending"), "ended_at").contains("carry no timestamps") && wire(get(legacy, "pending"), "duration_ms").contains("carry no timestamps")
+        provide { crew.run_pid.ProbeIo.Live } {
+            let board = Board.new(root, std.path.join(root, "archive"))
+            let open = run_of(list_runs(mut board, Filters { mode: .None, status: .None, since: .None, until: .None }, 0)?, "open")
+            assert wire(open, "running") == "true" && get(open, "ended_at").is_null() && get(open, "duration_ms").is_null()
+        }
+    }
+}

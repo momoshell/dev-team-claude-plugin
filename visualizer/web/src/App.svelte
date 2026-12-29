@@ -40,6 +40,8 @@
   let unmounted = false
   // Peers with a read outstanding, mapped to whether another was asked for meanwhile.
   const peerReads = new Map()
+  // Moved on when a peer's binary goes: a read asked before then no longer describes it.
+  const peerOutages = new Map()
 
   let runIndex = $derived(new Map(runs.map((run) => [run.adw_id, run])))
   let selectedRun = $derived(route.view === 'run' ? runIndex.get(route.adw_id) : null)
@@ -64,6 +66,7 @@
   async function readPeer(name) {
     if (peerReads.has(name)) { peerReads.set(name, true); return }
     peerReads.set(name, false)
+    const outages = peerOutages.get(name)
     let feed
     try {
       const result = await getSessions({ machine: name }, { signal: AbortSignal.timeout(15000) })
@@ -72,11 +75,30 @@
       feed = { name, readable, absent: readable ? null : peer?.absent ?? 'no lane list in the reply', rows: readable ? result.runs : [] }
     } catch (err) { feed = { name, readable: false, absent: err.message || 'session request failed', rows: [] } }
     if (unmounted) return
-    remoteFeeds = remoteFeeds.map((current) => current.name === name ? { ...feed, readAt: Date.now() } : current)
-    if (selectedRun?.machine === name) journalPulse.pulse()
+    if (outages === peerOutages.get(name)) {
+      remoteFeeds = remoteFeeds.map((current) => current.name === name ? { ...feed, readAt: Date.now() } : current)
+      if (selectedRun?.machine === name) journalPulse.pulse()
+    }
     const again = peerReads.get(name)
     peerReads.delete(name)
     if (again) void readPeer(name)
+  }
+
+  // The same for a peer's binary, and only its rows.
+  function losePeer(name, reason) {
+    peerOutages.set(name, (peerOutages.get(name) ?? 0) + 1)
+    remoteFeeds = remoteFeeds.map((feed) => feed.name === name ? { name, readable: false, absent: `crew binary unavailable: ${reason}`, rows: [] } : feed)
+  }
+
+  // With the server's crew binary gone, earlier local rows are no longer live: drop them and any reply on
+  // its way. Peers' rows are theirs and stay.
+  function loseLocal(reason) {
+    refreshGeneration += 1
+    refreshing = false
+    localRuns = []
+    feedDegraded = true
+    feedSources = null
+    error = reason
   }
 
   async function refresh() {
@@ -102,14 +124,16 @@
       lastRead = Date.now()
       error = ''
       if (!selectedRun?.machine) journalPulse.pulse()
-      for (const { name } of configured) void readPeer(name)
     } catch (err) {
       if (generation === refreshGeneration) {
         error = err.message || 'session request failed'
+        if (error.startsWith('crew binary unavailable')) localRuns = []
         feedDegraded = true
         feedSources = null
       }
     } finally {
+      // A peer's rows come from its own request: read the known peers whether or not the local read worked.
+      for (const { name } of remoteFeeds) void readPeer(name)
       await health
       refreshInFlight = false
       if (generation === refreshGeneration) refreshing = false
@@ -121,14 +145,26 @@
     void refreshLoop.refresh()
     const stream = typeof EventSource === 'function' ? new EventSource('/api/stream') : null
     let queued = false
-    if (stream) stream.onmessage = () => {
-      if (!autoRefresh || queued) return
+    if (stream) stream.onmessage = (message) => {
+      // An outage is shown even with automatic reads paused.
+      let event = null
+      try { event = JSON.parse(message.data) } catch {}
+      if (event?.type === 'outage') {
+        if (event.machine) losePeer(event.machine, event.reason)
+        else loseLocal(`crew binary unavailable: ${event.reason}`)
+        return
+      }
+      // A peer that is back is read again, paused or not.
+      if (event?.type === 'recovered' && event.machine) { void readPeer(event.machine); return }
+      // A board an outage emptied is read again once the binary is back, paused or not.
+      const recovery = event?.type === 'recovered' && error.startsWith('crew binary unavailable')
+      if (!(autoRefresh || recovery) || queued) return
       if (!refreshInFlight) { void refreshLoop.refresh(); return }
       // An append during a read may have landed after the server read the journal.
       queued = true
       void refreshLoop.refresh().then(() => {
         queued = false
-        if (autoRefresh) void refreshLoop.refresh()
+        if (autoRefresh || error.startsWith('crew binary unavailable')) void refreshLoop.refresh()
       })
     }
     return () => { unmounted = true; refreshGeneration += 1; stream?.close(); refreshLoop.stop() }
@@ -168,7 +204,7 @@
 </aside>
 <div class="workspace" id="main-content" tabindex="-1">
 {#if staleServer}<p class="error-banner" role="status">Visualizer server is running older code; restart it</p>{/if}
-{#if error}<p class="error-banner" role="alert">Could not refresh the lane list: {error}. Use Refresh to try again. Existing rows may be out of date.</p>{/if}
+{#if error}<p class="error-banner" role="alert">Could not refresh the lane list: {error}. Use Refresh to try again. {error.startsWith('crew binary unavailable') ? "This machine's lanes are not shown." : 'Existing rows may be out of date.'}</p>{/if}
 
 {#if route.view === 'run'}
   {#if selectedRun?.source === 'lean'}

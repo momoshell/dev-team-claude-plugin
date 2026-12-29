@@ -124,7 +124,8 @@ else writeFileSync(open, JSON.stringify([{ number: 1, url: 'https://example.inva
   if (mode === 'suite-late-edit') {
     const real = spawnSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim()
     writeFileSync(join(bin, 'git'), `#!/bin/sh
-if [ ! -e '${root}/edited' ] && grep '"stage-end"' '${task}/journal.jsonl' 2>/dev/null | grep -q '"suite"'; then : > '${root}/edited'; echo 'changed after suite' > '${work}/a.txt'; fi
+root="\${0%/*}/.."
+if [ ! -e "$root/edited" ] && grep '"stage-end"' "$root/home/.crew/dt-lane/lane/task/journal.jsonl" 2>/dev/null | grep -q '"suite"'; then : > "$root/edited"; echo 'changed after suite' > "$root/work/a.txt"; fi
 exec '${real}' "$@"
 `)
     chmodSync(join(bin, 'git'), 0o755)

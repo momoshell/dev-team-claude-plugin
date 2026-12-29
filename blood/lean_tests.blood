@@ -32,12 +32,12 @@ test "a seat's notes and findings cannot forge a section of the PR body" {
 }
 
 fn admitted(more: str) -> std.json.Value fails { std.json.Bad } {
-    std.json.Value.parse("{\"id\":\"lane\",\"cwd\":\"/w\",\"taskDir\":\"/t\",\"brief\":\"b\",\"branch\":\"lane\",\"base\":\"trunk\",\"tier\":\"build\",\"shape\":\"standard\"$more}")?
+    std.json.Value.parse("{\"id\":\"lane\",\"cwd\":\"/w\",\"taskDir\":\"/t\",\"brief\":\"b\",\"source\":\"issue 1\",\"branch\":\"lane\",\"base\":\"trunk\",\"tier\":\"build\",\"shape\":\"standard\"$more}")?
 }
 
 test "an unsupported shape, tier, gate or invalid spec is refused before any seat" {
     assert refusal(admitted("")?).is_none()
-    for more in [",\"shape\":\"finish\"", ",\"finish\":{}", ",\"tier\":\"judge\"", ",\"tier\":\"mechanical\"", ",\"suiteGate\":\"ci\"", ",\"shape\":\"other\"", ",\"resume\":{}", ",\"brief\":\"\"", ",\"id\":\"\""] {
+    for more in [",\"shape\":\"finish\"", ",\"finish\":{}", ",\"tier\":\"judge\"", ",\"tier\":\"mechanical\"", ",\"suiteGate\":\"ci\"", ",\"shape\":\"other\"", ",\"resume\":{}", ",\"brief\":\"\"", ",\"source\":\"\"", ",\"id\":\"\""] {
         assert refusal(admitted(more.clone())?).is_some()
     }
 }

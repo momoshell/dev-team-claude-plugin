@@ -1,0 +1,1020 @@
+/// The read gate's rules, ported from `crew/pi/extensions/readgate.ts`. They know nothing of which
+/// agent asks: a bridge passes the call, its configuration and its wording, and reads back a refusal
+/// reason or replaced text. A gate with `stored` set keeps nothing itself: the bridge seeds it from
+/// its own store and persists what the gate leaves in `saved`.
+namespace crew.readgate
+
+pub const DEFAULT_MAX_LINES: u64 = 350
+pub const DEFAULT_MAX_BYTES: u64 = 24576
+const MAX_SAFE: u64 = 9007199254740991
+// Measured after landing: 10 sessions, 558 ranged reads; 15% would refuse 192/558 (34.4%).
+// 5%: 210 (37.6%), 10%: 199 (35.7%), 15%: 192 (34.4%), 20%: 183 (32.8%), 50%: 146 (26.2%),
+// 80%: 121 (21.7%), 90%: 104 (18.6%), 100%: 45 (8.1%).
+const REPEAT_OVERLAP_PERCENT: u64 = 15
+
+/// Why an inspection could not be made. The gate records it and allows the call.
+pub struct Failure { pub message: str }
+
+/// A range bound as the agent sent it.
+pub enum Bound { Absent, Invalid, At { value: u64 } }
+
+pub struct Request {
+    pub tool: str
+    pub call_id: str
+    pub path: Option<str>
+    pub command: Option<str>
+    pub offset: Bound
+    pub limit: Bound
+}
+
+/// What a hook measured of a delivered range.
+pub struct Measured {
+    pub start: u64
+    pub lines: u64
+}
+
+/// A tool result. A part that is not text is `.None`.
+pub struct Outcome {
+    pub call: Request
+    pub is_error: bool
+    pub parts: Vec<Option<str>>
+    pub output_lines: Option<u64>
+    pub measured: Option<Measured>
+}
+
+pub struct Config {
+    pub cwd: str
+    pub task_dir: str
+    pub handed: Vec<str>
+    pub max_lines: Option<str>
+    pub max_bytes: Option<str>
+    pub fff: bool
+    pub stored: bool
+    /// The read tool's name and path field, as a refusal's example spells them.
+    pub read_tool: str
+    pub path_key: str
+    /// Replaces the default advice of a refusal.
+    pub hint: Option<str>
+}
+
+pub struct Snapshot {
+    pub fingerprint: str
+    pub line_count: u64
+}
+
+@derive(Copy)
+pub struct Span {
+    pub start: u64
+    pub end: u64
+}
+
+@derive(Copy)
+pub struct Delivery {
+    pub start: u64
+    pub end: u64
+    /// `.None` when the agent reports no turns.
+    pub turn: Option<u64>
+}
+
+pub struct Pending {
+    pub path: str
+    pub requested: Span
+    pub resolved: str
+    pub fingerprint: str
+    pub turn: Option<u64>
+}
+
+/// What a stored gate asks its bridge to persist for one call.
+pub enum Saved {
+    Held { id: str, pending: Pending },
+    Done { id: str, delivery: Option<Settled> },
+}
+
+pub struct Settled {
+    pub resolved: str
+    pub fingerprint: str
+    pub delivery: Delivery
+}
+
+struct Interval {
+    start: u64
+    end: u64
+    deliveries: Vec<Delivery>
+}
+
+pub struct Gate {
+    pub config: Config
+    ranges: Map<str, Vec<Interval>>
+    pub pending: Map<str, Pending>
+    turn: Option<u64>
+    pub saved: Option<Saved>
+}
+
+/// The effects the gate inspects and records through.
+pub service Inspect default Inspect.Real {
+    /// `.None` when there is no such file.
+    fn count(path: str) -> Option<u64> fails { crew.readgate.Failure };
+    fn snapshot(path: str) -> crew.readgate.Snapshot fails { crew.readgate.Failure };
+    fn resolve(cwd: str, path: Option<str>) -> str fails { crew.readgate.Failure };
+    fn piped(command: str) -> bool fails { crew.readgate.Failure };
+    /// `.None` when the command is not one plain command.
+    fn words(command: str) -> Option<Vec<str>> fails { crew.readgate.Failure };
+    fn refusal(reason: str) -> str fails { crew.readgate.Failure };
+    /// Appends `fields`, stamped with `at`, to the journal under `task_dir`.
+    fn record(task_dir: str, fields: std.json.Value) fails { crew.readgate.Failure };
+}
+
+pub layer Inspect.Real: Inspect needs { std.sys.Fs, std.sys.Clock } {
+    fn count(path: str) -> Option<u64> fails { crew.readgate.Failure } {
+        crew.readgate.read_present(path)?.map { move raw => crew.readgate.count_lines(raw.view_of()) }
+    }
+    fn snapshot(path: str) -> crew.readgate.Snapshot fails { crew.readgate.Failure } {
+        let .Some(raw) = crew.readgate.read_present(path)? else {
+            fail crew.readgate.Failure { message: "no such file: $path" }
+        }
+        crew.readgate.Snapshot { fingerprint: crew.readgate.sha256_hex(raw.view_of()), line_count: crew.readgate.count_lines(raw.view_of()) }
+    }
+    fn resolve(cwd: str, path: Option<str>) -> str fails { crew.readgate.Failure } {
+        let .Some(p) = path else { fail crew.readgate.Failure { message: "the path is not a string" } }
+        crew.readgate.absolute(cwd, p)
+    }
+    fn piped(command: str) -> bool fails { crew.readgate.Failure } { crew.readgate.unquoted_pipe(command)? }
+    fn words(command: str) -> Option<Vec<str>> fails { crew.readgate.Failure } { crew.readgate.tokenize(command)? }
+    fn refusal(reason: str) -> str fails { crew.readgate.Failure } { reason.clone() }
+    fn record(task_dir: str, fields: std.json.Value) fails { crew.readgate.Failure } {
+        if task_dir == "" {
+            return
+        }
+        let row = std.json.object()
+        row.push("at", std.json.Value.from_i64(std.time.wall_ns() / 1000000))
+        if fields is .Object { keys, values } {
+            for i in 0..keys.len() {
+                row.push(keys[i].clone(), values[i].clone())
+            }
+        }
+        try { crew.journal.append(std.path.join(task_dir, "journal.jsonl"), row.finish())? } catch {
+            std.sys.IoError { kind, path } => { fail crew.readgate.Failure { message: "$kind: $path" } },
+        }
+    }
+}
+
+pub fn new(move config: Config) -> Gate {
+    let turn: Option<u64> = if config.stored { .None } else { .Some(1) }
+    Gate { config, ranges: Map.new(), pending: Map.new(), turn, saved: .None }
+}
+
+/// Seeds one delivery the bridge stored earlier.
+pub fn seed(mut gate: Gate, settled: Settled) {
+    remember(mut gate, settled.resolved, settled.fingerprint, settled.delivery)
+}
+
+pub fn absolute(cwd: str, path: str) -> str {
+    std.path.normalize(if std.path.is_abs(path) { path.clone() } else { std.path.join(cwd, path) })
+}
+
+/// The file's bytes, `.None` when there is no such file.
+pub fn read_present(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Failure } {
+    try { .Some(std.sys.Fs.read(path)?) } catch {
+        std.sys.IoError { kind, path } => match kind {
+            std.sys.IoKind.NotFound => .None,
+            std.sys.IoKind.NotDir => .None,
+            _ => { fail Failure { message: "$kind: $path" } },
+        },
+    }
+}
+
+/// Lines ended by LF, plus a last one without it.
+pub fn count_lines(raw: [u8]) -> u64 {
+    let n: u64 = 0
+    for i in 0..raw.len() {
+        if raw[i] == 10u8 { n += 1 }
+    }
+    if raw.len() > 0 && raw[raw.len() - 1] != 10u8 { n += 1 }
+    n
+}
+
+pub fn sha256_hex(raw: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(raw))
+}
+
+/// JavaScript's `\s`.
+fn is_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 160 || c == 5760 || (c >= 8192 && c <= 8202) || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288 || c == 65279
+}
+
+fn codes(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for ch in s.chars() {
+        let c: u32 = ch
+        out.push(c)
+    }
+    out
+}
+
+fn utf8_len(c: u32) -> u64 {
+    if c < 128 { 1 } else if c < 2048 { 2 } else if c < 65536 { 3 } else { 4 }
+}
+
+/// JavaScript's `trim`.
+pub fn trim_space(s: str) -> str {
+    let start: u64 = 0
+    let end: u64 = 0
+    let at: u64 = 0
+    let seen = false
+    for ch in s.chars() {
+        let c: u32 = ch
+        let next = at + utf8_len(c)
+        if !is_space(c) {
+            if !seen { start = at }
+            seen = true
+            end = next
+        }
+        at = next
+    }
+    if seen { "${s[start..end]}" } else { "" }
+}
+
+pub fn unquoted_pipe(command: str) -> bool fails { Failure } {
+    let quote: u32 = 0
+    let escaped = false
+    let comment = false
+    let token = false
+    for ch in command.chars() {
+        let c: u32 = ch
+        if comment {
+            if c == 10 { comment = false }
+        } else if escaped {
+            escaped = false
+            token = true
+        } else if c == 92 {
+            escaped = true
+            token = true
+        } else if quote != 0 {
+            if c == quote { quote = 0 }
+        } else if c == 34 || c == 39 {
+            quote = c
+            token = true
+        } else if is_space(c) {
+            token = false
+        } else if c == 35 && !token {
+            comment = true
+        } else if c == 124 {
+            return true
+        } else {
+            token = true
+        }
+    }
+    if escaped || quote != 0 {
+        fail Failure { message: "unterminated shell escape or quote" }
+    }
+    false
+}
+
+/// The words of one plain command, `.None` for anything the shell would expand or chain.
+pub fn tokenize(command: str) -> Option<Vec<str>> fails { Failure } {
+    let words: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let in_word = false
+    let quote: u32 = 0
+    let escaped = false
+    let comment = false
+    let comment_newline = false
+    let at: u64 = 0
+    let chars = codes(command)
+    let i: u64 = 0
+    while i < chars.len() {
+        let c = chars[i]
+        let from = at
+        at += utf8_len(c)
+        i += 1
+        let take = false
+        if comment {
+            if c == 10 {
+                comment = false
+                comment_newline = true
+            }
+        } else if quote == 39 {
+            if c == 39 { quote = 0 } else { take = true }
+            in_word = true
+        } else if quote == 34 {
+            if c == 34 {
+                quote = 0
+                in_word = true
+            } else if c == 92 {
+                if i >= chars.len() { fail Failure { message: "unterminated shell escape" } }
+                let next = chars[i]
+                if next == 10 { fail Failure { message: "continued shell command is outside the direct read shape" } }
+                word.push_str(command[at..at + utf8_len(next)])
+                at += utf8_len(next)
+                i += 1
+                in_word = true
+            } else if c == 36 || c == 96 {
+                return .None
+            } else {
+                take = true
+                in_word = true
+            }
+        } else if escaped {
+            if c == 10 { fail Failure { message: "continued shell command is outside the direct read shape" } }
+            take = true
+            in_word = true
+            escaped = false
+        } else if c == 92 {
+            escaped = true
+            in_word = true
+        } else if c == 39 || c == 34 {
+            if comment_newline { return .None }
+            quote = c
+            in_word = true
+        } else if is_space(c) {
+            if c == 10 || c == 13 { return .None }
+            if in_word {
+                words.push(word.to_str() ?? "")
+                word.clear()
+                in_word = false
+            }
+        } else if c == 35 && !in_word {
+            comment = true
+        } else {
+            if comment_newline { return .None }
+            if c < 128 && ";&<>|(){}*?[]$`".contains(command[from..at]) { return .None }
+            take = true
+            in_word = true
+        }
+        if take { word.push_str(command[from..at]) }
+    }
+    if escaped || quote != 0 {
+        fail Failure { message: "unterminated shell escape or quote" }
+    }
+    if in_word { words.push(word.to_str() ?? "") }
+    .Some(words)
+}
+
+fn base_name(word: str) -> str {
+    "${std.path.file_name_view(word) ?? ""}"
+}
+
+fn is_search(program: str) -> bool {
+    program == "grep" || program == "rg" || program == "find" || program == "fd"
+}
+
+fn direct_search(command: str) -> Option<str> {
+    let trimmed = trim_space(command)
+    if trimmed == "" { return .None }
+    let words = try { tokenize(trimmed)? } catch { Failure { .. } => .None }
+    let .Some(list) = words else { return .None }
+    if list.is_empty() { return .None }
+    let program = base_name(list[0])
+    if is_search(program) { .Some(program) } else { .None }
+}
+
+fn is_plain(c: u32) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 46 || c == 47 || c == 45
+}
+
+/// The first two words when both are plain.
+fn leading_pair(chars: [u32], command: str) -> Option<(str, str)> {
+    let i: u64 = 0
+    let at: u64 = 0
+    while i < chars.len() && is_plain(chars[i]) { i += 1 }
+    let first_end = i
+    while i < chars.len() && is_space(chars[i]) {
+        at += utf8_len(chars[i])
+        i += 1
+    }
+    if first_end == 0 || i == first_end { return .None }
+    let second_from = first_end + at
+    let second_start = i
+    while i < chars.len() && is_plain(chars[i]) { i += 1 }
+    if i == second_start || (i < chars.len() && !is_space(chars[i])) { return .None }
+    .Some(("${command[0..first_end]}", "${command[second_from..second_from + i - second_start]}"))
+}
+
+/// JavaScript's `.` leaves these out.
+fn is_line_end(c: u32) -> bool {
+    c == 10 || c == 13 || c == 8232 || c == 8233
+}
+
+/// Where the `&&` after the blank at `i` starts, when a blank also follows it.
+fn chained(chars: [u32], i: u64) -> Option<u64> {
+    let at = i
+    while at < chars.len() && is_space(chars[at]) { at += 1 }
+    if at == i || at + 2 >= chars.len() || chars[at] != 38 || chars[at + 1] != 38 || !is_space(chars[at + 2]) { return .None }
+    .Some(at)
+}
+
+const PLAIN: u64 = 0
+const DOUBLE: u64 = 1
+const SINGLE: u64 = 2
+const END: u64 = 3
+
+/// The end of the DIR that starts at `from`, where a blank and `&&` follow. A backslash or a quote
+/// may be read two ways. Each reading is tried in the order of the Node gate's pattern, once per
+/// place, and the first that reaches `&&` wins.
+fn dir_end(chars: [u32], from: u64) -> Option<u64> {
+    let n = chars.len()
+    let tried: Set<u64> = Set.new()
+    let next: Vec<(u64, u64)> = [(from, PLAIN)]
+    while next.len() > 0 {
+        let (i, mode) = next.pop() ?? (n, END)
+        if !tried.insert(i * 4 + mode) { continue }
+        if mode == END {
+            if i > from && chained(chars, i) is .Some(_) { return .Some(i) }
+            continue
+        }
+        // The last one pushed is tried first.
+        if mode == PLAIN { next.push((i, END)) }
+        if i >= n { continue }
+        let c = chars[i]
+        let quote: u32 = if mode == DOUBLE { 34 } else { 39 }
+        if mode != PLAIN && c == quote {
+            next.push((i + 1, PLAIN))
+        } else if mode != PLAIN || !(is_space(c) || c == 59 || c == 38 || c == 124) {
+            next.push((i + 1, mode))
+        }
+        if c == 92 && i + 1 < n && !is_line_end(chars[i + 1]) { next.push((i + 2, mode)) }
+        if mode == PLAIN && c == 34 { next.push((i + 1, DOUBLE)) }
+        if mode == PLAIN && c == 39 { next.push((i + 1, SINGLE)) }
+    }
+    .None
+}
+
+/// The command after a leading `cd DIR &&` whose DIR expands nothing.
+fn after_cd(command: str) -> Option<str> {
+    let chars = codes(command)
+    if chars.len() < 3 || chars[0] != 99 || chars[1] != 100 || !is_space(chars[2]) { return .None }
+    let from: u64 = 2
+    while from < chars.len() && is_space(chars[from]) { from += 1 }
+    let .Some(end) = dir_end(chars.view_of(), from) else { return .None }
+    for j in from..end {
+        if chars[j] == 36 || chars[j] == 96 { return .None }
+    }
+    let .Some(chain) = chained(chars.view_of(), end) else { return .None }
+    let skip: u64 = 0
+    for j in 0..chain + 2 { skip += utf8_len(chars[j]) }
+    .Some("${command[skip..command.len()]}")
+}
+
+/// The search program a shell command runs directly or behind a known wrapper.
+pub fn search_program(command: str) -> Option<str> {
+    let trimmed = trim_space(command)
+    if trimmed == "" { return .None }
+    if direct_search(trimmed) is .Some(program) { return .Some(program) }
+    let chars = codes(trimmed)
+    if leading_pair(chars.view_of(), trimmed) is .Some(pair) {
+        let (wrapper, program) = pair
+        if (wrapper == "git" || wrapper == "xargs" || wrapper == "env" || wrapper == "command") && is_search(program) {
+            let words = try { tokenize(trimmed)? } catch { Failure { .. } => .None }
+            let .Some(list) = words else { return .None }
+            return if list.len() > 1 && list[0] == wrapper && list[1] == program { .Some(program) } else { .None }
+        }
+    }
+    if after_cd(trimmed) is .Some(rest) { return direct_search(rest) }
+    .None
+}
+
+/// The fff tool that replaces `program`.
+pub fn replacement(program: str) -> str {
+    if program == "grep" || program == "rg" { "mcp__fff__grep" } else { "mcp__fff__find_files" }
+}
+
+/// A positive integer setting.
+fn setting(value: Option<str>, name: str, fallback: u64) -> u64 fails { Failure } {
+    let .Some(text) = value else { return fallback }
+    let n = try { std.num.parse_u64(text)? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+    if n == 0 || n > MAX_SAFE || text.starts_with("0") || text.starts_with("+") {
+        fail Failure { message: "$name must be a positive integer" }
+    }
+    n
+}
+
+fn is_file(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat(path)?.kind is .File
+}
+
+fn is_wrapper_name(name: str) -> bool {
+    if !name.starts_with("planner-assignment-r") || !name.ends_with(".md") || name.len() < 24 { return false }
+    let digits = name[20..name.len() - 3]
+    for ch in digits.chars() {
+        let c: u32 = ch
+        if c < 48 || c > 57 { return false }
+    }
+    true
+}
+
+/// Whether a planner assignment in `root` names `target` as a brief.
+fn named_brief(root: str, target: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for entry in std.sys.Fs.list(root)? {
+        if !is_wrapper_name(entry.name) { continue }
+        let wrapper = std.sys.Fs.resolve(std.path.join(root, entry.name))?
+        if !is_file(wrapper)? || "${std.path.parent_view(wrapper) ?? ""}" != root { continue }
+        for raw in std.text.from_utf8_lossy(std.sys.Fs.read(wrapper)?.view_of()).split("\n") {
+            let line = if raw.ends_with("\r") { "${raw[0..raw.len() - 1]}" } else { "$raw" }
+            if !line.ends_with(".") { continue }
+            for prefix in ["Read the current planner brief at ", "Planner source brief: ", "Original task brief: "] {
+                if !line.starts_with(prefix) || line.len() <= prefix.len() + 1 { continue }
+                let named = "${line[prefix.len()..line.len() - 1]}"
+                if std.path.is_abs(named) && std.sys.Fs.resolve(named)? == target { return true }
+            }
+        }
+    }
+    false
+}
+
+/// A file handed to the lane: a named brief or plan, or one directly in the task folder. Anything
+/// that cannot be resolved grants nothing.
+fn is_handed(config: Config, path: Option<str>, cwd: str) -> bool needs { std.sys.Fs } {
+    let .Some(p) = path else { return false }
+    if config.task_dir == "" && config.handed.is_empty() { return false }
+    try {
+        let target = std.sys.Fs.resolve(absolute(cwd, p))?
+        if !is_file(target)? { return false }
+        for file in config.handed {
+            if (try { std.sys.Fs.resolve(file)? == target } catch { std.sys.IoError { .. } => false }) { return true }
+        }
+        if config.task_dir == "" { return false }
+        let root = std.sys.Fs.resolve(absolute(config.cwd, config.task_dir))?
+        if "${std.path.parent_view(target) ?? ""}" == root { return true }
+        named_brief(root, target)?
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.Malformed { .. } => false,
+    }
+}
+
+fn text_json(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+/// Records why an inspection failed. A sink that fails is ignored.
+fn record_failure(config: Config, message: str, tool: str, target: str) needs { Inspect } {
+    let body = std.json.object()
+    body.push("reason", text_json(if message == "" { "read gate inspection failed" } else { message }))
+    body.push("tool", text_json(tool))
+    body.push("target", text_json(target))
+    let row = std.json.object()
+    row.push("read_gate_failure", body.finish())
+    let _journaled = try { Inspect.record(config.task_dir, row.finish())?; true } catch { Failure { .. } => false }
+}
+
+fn record_call_failure(config: Config, message: str, call: Request) needs { Inspect } {
+    let field = if call.tool == "bash" { call.command.clone() } else { call.path.clone() }
+    record_failure(config, message, call.tool, field ?? "")
+}
+
+fn span_len(start: u64, end: u64) -> u64 {
+    if end < start { 0 } else { end - start + 1 }
+}
+
+fn add_unique(mut out: Vec<Delivery>, more: Vec<Delivery>) {
+    for d in more {
+        let seen = false
+        for k in out {
+            if k.start == d.start && k.end == d.end && k.turn == d.turn { seen = true }
+        }
+        if !seen { out.push(d) }
+    }
+}
+
+fn coverage_key(resolved: str, fingerprint: str) -> str {
+    "$fingerprint $resolved"
+}
+
+fn intervals_of(gate: Gate, key: str) -> Vec<Interval> {
+    let out: Vec<Interval> = []
+    if gate.ranges.get_view(key) is .Some(found) {
+        for i in found {
+            let deliveries: Vec<Delivery> = []
+            for d in i.deliveries { deliveries.push(d) }
+            out.push(Interval { start: i.start, end: i.end, deliveries })
+        }
+    }
+    out
+}
+
+fn remember(mut gate: Gate, resolved: str, fingerprint: str, delivery: Delivery) {
+    let key = coverage_key(resolved, fingerprint)
+    let sorted: Vec<Interval> = []
+    let added = false
+    for i in intervals_of(gate, key) {
+        if !added && (delivery.start < i.start || (delivery.start == i.start && delivery.end < i.end)) {
+            sorted.push(Interval { start: delivery.start, end: delivery.end, deliveries: [delivery] })
+            added = true
+        }
+        sorted.push(i.clone())
+    }
+    if !added { sorted.push(Interval { start: delivery.start, end: delivery.end, deliveries: [delivery] }) }
+    let merged: Vec<Interval> = []
+    for i in sorted {
+        if merged.len() > 0 && i.start <= merged[merged.len() - 1].end + 1 {
+            let last = try { merged.pop()? } catch { std.NotFound { .. } => Interval { start: i.start, end: i.end, deliveries: [] } }
+            let deliveries: Vec<Delivery> = []
+            add_unique(mut deliveries, last.deliveries)
+            add_unique(mut deliveries, i.deliveries)
+            merged.push(Interval { start: last.start, end: std.num.max(last.end, i.end), deliveries })
+        } else {
+            merged.push(i.clone())
+        }
+    }
+    gate.ranges.insert(key, merged)
+}
+
+struct Overlap {
+    delivered: u64
+    requested: u64
+    turns: Vec<u64>
+    unreported: bool
+    uncovered: Vec<str>
+}
+
+fn note_turn(mut o: Overlap, turn: Option<u64>) {
+    if turn is .Some(t) {
+        if !o.turns.contains(t) { o.turns.push(t) }
+    } else {
+        o.unreported = true
+    }
+}
+
+fn overlap_of(intervals: Vec<Interval>, want: Span) -> Overlap {
+    let o = Overlap { delivered: 0, requested: span_len(want.start, want.end), turns: [], unreported: false, uncovered: [] }
+    if o.requested == 0 { return o }
+    let cursor = want.start
+    for i in intervals {
+        let start = std.num.max(want.start, i.start)
+        let end = std.num.min(want.end, i.end)
+        if start > end { continue }
+        for d in i.deliveries {
+            if d.start <= want.end && d.end >= want.start { note_turn(mut o, d.turn) }
+        }
+        if start > cursor { o.uncovered.push("$cursor-${start - 1}") }
+        o.delivered += span_len(start, end)
+        cursor = std.num.max(cursor, end + 1)
+    }
+    if cursor <= want.end { o.uncovered.push("$cursor-${want.end}") }
+    o.turns.sort()
+    o
+}
+
+fn containing(intervals: Vec<Interval>, want: Span) -> Option<Delivery> {
+    if span_len(want.start, want.end) == 0 { return .None }
+    for i in intervals {
+        for d in i.deliveries {
+            if d.start <= want.start && d.end >= want.end { return .Some(d) }
+        }
+    }
+    .None
+}
+
+fn hint_for(config: Config, path: str) -> str {
+    if config.hint is .Some(hint) { return hint.clone() }
+    "Use grep with a targeted pattern instead: grep {\"pattern\":\"<target>\",\"path\":${std.json.encode(path)}}"
+}
+
+fn record_refusal(config: Config, path: str, want: Span, o: Overlap) needs { Inspect } {
+    let body = std.json.object()
+    body.push("path", text_json(path))
+    body.push("range", text_json("${want.start}-${want.end}"))
+    body.push("overlap_delivered", std.json.Value.from_u64(o.delivered))
+    body.push("overlap_requested", std.json.Value.from_u64(o.requested))
+    if o.unreported {
+        body.push("covering_turns", std.json.Value.Null)
+        body.push("covering_turns_reason", text_json("not-reported"))
+    } else {
+        let turns: Vec<u64> = []
+        for t in o.turns { turns.push(t) }
+        body.push("covering_turns", try { std.json.Value.parse(std.json.encode(turns))? } catch { std.json.Bad { .. } => std.json.Value.Null })
+    }
+    let uncovered = try { std.json.Value.parse(std.json.encode(o.uncovered))? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    body.push("uncovered_ranges", uncovered)
+    let row = std.json.object()
+    row.push("read_gate_refusal", body.finish())
+    let _journaled = try { Inspect.record(config.task_dir, row.finish())?; true } catch { Failure { .. } => false }
+}
+
+fn positive(bound: Bound, fallback: u64, name: str) -> u64 fails { Failure } {
+    match bound {
+        .Absent => fallback,
+        .At { value } if value > 0 => std.num.min(value, MAX_SAFE),
+        _ => { fail Failure { message: "$name must be a finite positive integer" } },
+    }
+}
+
+fn ranged_read(mut gate: Gate, call: Request) -> Option<str> needs { Inspect } fails { Failure } {
+    let resolved = Inspect.resolve(gate.config.cwd, call.path.clone())?
+    let snapshot = Inspect.snapshot(resolved)?
+    let start = positive(call.offset, 1, "offset")?
+    let end = if call.limit is .Absent {
+        snapshot.line_count
+    } else {
+        std.num.min(snapshot.line_count, start + positive(call.limit, 1, "limit")? - 1)
+    }
+    let want = Span { start, end }
+    let path = call.path.clone() ?? ""
+    let intervals = intervals_of(gate, coverage_key(resolved, snapshot.fingerprint))
+    if containing(intervals, want) is .Some(cover) {
+        let o = Overlap { delivered: span_len(start, end), requested: span_len(start, end), turns: [], unreported: false, uncovered: [] }
+        note_turn(mut o, cover.turn)
+        let at = ""
+        if cover.turn is .Some(t) { at = " at turn $t" }
+        record_refusal(gate.config, path, want, o)
+        return .Some("Refusing repeated read of $path, range $start-$end: unchanged content was delivered$at. ${hint_for(gate.config, path)}")
+    }
+    let o = overlap_of(intervals, want)
+    if o.requested > 0 && o.delivered * 100 >= o.requested * REPEAT_OVERLAP_PERCENT {
+        let percent = ""
+        std.text.push_f64(mut percent, o.delivered.to_f64() / o.requested.to_f64() * 100.0, 2u8)
+        let turns = ""
+        if !o.unreported {
+            let names: Vec<str> = []
+            for t in o.turns { names.push("$t") }
+            turns = ", covering turns ${std.text.join(names, ", ")}"
+        }
+        let uncovered = if o.uncovered.is_empty() { "none" } else { std.text.join(o.uncovered.slice(0, o.uncovered.len()), ", ") }
+        record_refusal(gate.config, path, want, o)
+        return .Some("Refusing repeated read of $path, range $start-$end: unchanged overlap ${o.delivered}/${o.requested} ($percent%)$turns, uncovered ranges $uncovered. ${hint_for(gate.config, path)}")
+    }
+    let pending = Pending { path, requested: want, resolved, fingerprint: snapshot.fingerprint.clone(), turn: gate.turn }
+    if gate.config.stored {
+        gate.saved = .Some(.Held { id: call.call_id.clone(), pending })
+    } else {
+        gate.pending.insert(call.call_id.clone(), pending)
+    }
+    .None
+}
+
+/// The refusal for a whole read of `path` when it is longer than the line limit.
+fn too_long(config: Config, path: str, resolved: str, max: u64) -> Option<str> needs { Inspect } fails { Failure } {
+    let .Some(lines) = Inspect.count(resolved)? else { return .None }
+    if lines <= max { return .None }
+    let example = "{\"${config.path_key}\":${std.json.encode(path)},\"offset\":1,\"limit\":$max}"
+    .Some(Inspect.refusal("Refusing whole-file read of $path: $lines lines exceeds threshold $max. Use a ranged read, for example: ${config.read_tool} $example")?)
+}
+
+fn has_count_option(words: Vec<str>) -> bool {
+    for i in 1..words.len() {
+        let w = words[i].clone()
+        if w == "--" { return false }
+        if w == "-n" || w == "-c" || w == "--lines" || w == "--bytes" { return true }
+        for flag in ["-n", "-c", "--lines", "--bytes"] {
+            if w.starts_with(flag) && w.len() > flag.len() {
+                let next = w.byte(flag.len())
+                if next == 61u8 || next == 43u8 || next == 45u8 || (next >= 48u8 && next <= 57u8) { return true }
+            }
+        }
+        if (w.starts_with("+") || w.starts_with("-")) && w.len() > 1 {
+            let digits = true
+            for j in 1..w.len() {
+                if w.byte(j) < 48u8 || w.byte(j) > 57u8 { digits = false }
+            }
+            if digits { return true }
+        }
+    }
+    false
+}
+
+fn operands(words: Vec<str>, program: str) -> Vec<str> fails { Failure } {
+    let out: Vec<str> = []
+    let options = true
+    let i: u64 = 1
+    while i < words.len() {
+        let w = words[i].clone()
+        i += 1
+        if options && w == "--" {
+            options = false
+        } else if options && w.starts_with("-") {
+            if (program == "head" || program == "tail") && (w == "-n" || w == "-c" || w == "--lines" || w == "--bytes") {
+                if i >= words.len() { fail Failure { message: "$program count option has no value" } }
+                i += 1
+            }
+        } else if options && program != "cat" && w.len() > 1 && w.starts_with("+") && w.byte(1) >= 48u8 && w.byte(1) <= 57u8 {
+            // A `+N` count, not a file.
+        } else {
+            out.push(w)
+        }
+    }
+    out
+}
+
+fn shell_read(config: Config, words: Vec<str>, program: str, max_lines: u64) -> Option<str> needs { Inspect, std.sys.Fs } fails { Failure } {
+    for path in operands(words, program)? {
+        if path == "-" || is_handed(config, .Some(path.clone()), config.cwd) { continue }
+        let resolved = ""
+        if program == "cat" {
+            let cap = setting(config.max_bytes, "CREW_READGATE_MAX_BYTES", DEFAULT_MAX_BYTES)?
+            resolved = Inspect.resolve(config.cwd, .Some(path.clone()))?
+            let .Some(raw) = read_present(resolved)? else { continue }
+            if raw.len() > cap {
+                let advice = if config.hint is .Some(hint) { "Use a ranged read. $hint" } else { "Use a ranged read or grep -n." }
+                return .Some("Refusing cat of $path: ${raw.len()} bytes exceeds $cap. $advice")
+            }
+        } else {
+            resolved = Inspect.resolve(config.cwd, .Some(path.clone()))?
+        }
+        if too_long(config, path, resolved, max_lines)? is .Some(reason) { return .Some(reason) }
+    }
+    .None
+}
+
+fn decide(mut gate: Gate, call: Request) -> Option<str> needs { Inspect, std.sys.Fs } fails { Failure } {
+    if call.tool == "read" {
+        if !(call.offset is .Absent) || !(call.limit is .Absent) { return ranged_read(mut gate, call)? }
+        if is_handed(gate.config, call.path.clone(), gate.config.cwd) { return .None }
+        let max = setting(gate.config.max_lines.clone(), "CREW_READGATE_MAX_LINES", DEFAULT_MAX_LINES)?
+        let resolved = Inspect.resolve(gate.config.cwd, call.path.clone())?
+        return too_long(gate.config, call.path.clone() ?? "", resolved, max)?
+    }
+    if call.tool != "bash" { return .None }
+    let .Some(command) = call.command.clone() else { fail Failure { message: "bash command must be a string" } }
+    if Inspect.piped(command)? { return .None }
+    if gate.config.fff && search_program(command) is .Some(program) {
+        return .Some("Refusing direct $program: use ${replacement(program)} instead.")
+    }
+    let .Some(words) = Inspect.words(command)? else { return .None }
+    if words.is_empty() { return .None }
+    let program = base_name(words[0])
+    if program != "cat" && program != "head" && program != "tail" { return .None }
+    let max = setting(gate.config.max_lines.clone(), "CREW_READGATE_MAX_LINES", DEFAULT_MAX_LINES)?
+    if program != "cat" && has_count_option(words) { return .None }
+    shell_read(gate.config, words, program, max)?
+}
+
+/// The refusal reason for a tool call, `.None` to allow it. `call.tool` is `read`, `bash` or other.
+pub fn on_call(mut gate: Gate, call: Request) -> Option<str> needs { Inspect, std.sys.Fs } {
+    try { decide(mut gate, call)? } catch {
+        Failure { message } => {
+            record_call_failure(gate.config, message, call)
+            .None
+        },
+    }
+}
+
+/// The text cut to whole lines within `cap` bytes plus a notice, and how many whole lines it keeps.
+fn cap_text(text: str, cap: u64, start: u64, path: str) -> Option<(str, u64)> {
+    if text.len() <= cap { return .None }
+    let end: u64 = 0
+    let whole: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) != 10u8 { continue }
+        if i + 1 > cap { break }
+        end = i + 1
+        whole += 1
+    }
+    let prefix = if whole > 0 { "${text[0..end]}" } else { "${text[0..text.floor_char_boundary(cap)]}" }
+    let next = start + whole
+    let range = if whole > 0 { "$start-${next - 1}" } else { "0 lines from $start" }
+    let notice = "\n\n[read gate: $path delivered $whole whole line(s) ($range); ${text.len()} UTF-8 bytes total, cap $cap. Continue with read { path: ${std.json.encode(path)}, offset: $next } or targeted grep.]"
+    .Some(("$prefix$notice", whole))
+}
+
+fn take_pending(mut gate: Gate, id: str) -> Option<Pending> {
+    gate.pending.remove(id.clone())
+}
+
+/// A stored gate only settles what the hook measured. It cannot rewrite the result.
+fn finish_stored(mut gate: Gate, outcome: Outcome) needs { Inspect } fails { Failure } {
+    let .Some(pending) = take_pending(mut gate, outcome.call.call_id) else { return }
+    let id = outcome.call.call_id.clone()
+    let .Some(measured) = outcome.measured.clone() else {
+        gate.saved = .Some(.Done { id, delivery: .None })
+        return
+    }
+    if outcome.is_error || measured.start != pending.requested.start || measured.lines == 0 || measured.lines > MAX_SAFE {
+        gate.saved = .Some(.Done { id, delivery: .None })
+        return
+    }
+    let end = std.num.min(pending.requested.end, measured.start + measured.lines - 1)
+    gate.saved = .Some(.Done { id: id.clone(), delivery: .None })
+    if end >= measured.start && Inspect.snapshot(pending.resolved)?.fingerprint == pending.fingerprint {
+        let delivery = Delivery { start: measured.start, end, turn: pending.turn }
+        gate.saved = .Some(.Done { id, delivery: .Some(Settled { resolved: pending.resolved.clone(), fingerprint: pending.fingerprint.clone(), delivery }) })
+    }
+}
+
+fn settle(mut gate: Gate, outcome: Outcome) -> Option<str> needs { Inspect, std.sys.Fs } fails { Failure } {
+    let call = outcome.call.clone()
+    if call.tool != "read" { return .None }
+    if gate.config.stored {
+        finish_stored(mut gate, outcome)?
+        return .None
+    }
+    if outcome.is_error {
+        let _ = take_pending(mut gate, call.call_id)
+        return .None
+    }
+    if call.offset is .Absent && call.limit is .Absent && is_handed(gate.config, call.path.clone(), gate.config.cwd) { return .None }
+    let all_text = !outcome.parts.is_empty()
+    let texts: Vec<str> = []
+    for part in outcome.parts {
+        if part is .Some(t) { texts.push(t.clone()) } else { all_text = false }
+    }
+    let capped: Option<(str, u64)> = .None
+    let start: u64 = 1
+    if all_text {
+        if call.offset is .At { value } && value > 0 && value <= MAX_SAFE { start = value }
+        let cap = setting(gate.config.max_bytes.clone(), "CREW_READGATE_MAX_BYTES", DEFAULT_MAX_BYTES)?
+        capped = cap_text(std.text.join(texts, "\n"), cap, start, call.path.clone() ?? "undefined")
+    }
+    let pending = take_pending(mut gate, call.call_id)
+    if capped is .Some(cut) {
+        let (text, whole) = cut
+        if pending is .Some(p) && whole > 0 {
+            try {
+                let snapshot = Inspect.snapshot(p.resolved)?
+                let end = std.num.min(p.requested.end, start + whole - 1)
+                remember(mut gate, p.resolved, snapshot.fingerprint, Delivery { start: p.requested.start, end, turn: p.turn })
+            } catch {
+                Failure { message } => { record_call_failure(gate.config, message, call) },
+            }
+        }
+        return .Some(text.clone())
+    }
+    let .Some(p) = pending else { return .None }
+    let snapshot = Inspect.snapshot(p.resolved)?
+    let end = p.requested.end
+    if outcome.output_lines is .Some(n) && n > 0 && n <= MAX_SAFE { end = std.num.min(end, n) }
+    if end >= p.requested.start {
+        remember(mut gate, p.resolved, snapshot.fingerprint, Delivery { start: p.requested.start, end, turn: p.turn })
+    }
+    .None
+}
+
+/// The replacement text of a tool result, `.None` to leave it.
+pub fn on_result(mut gate: Gate, outcome: Outcome) -> Option<str> needs { Inspect, std.sys.Fs } {
+    let call = outcome.call.clone()
+    try { settle(mut gate, outcome.clone())? } catch {
+        Failure { message } => {
+            record_call_failure(gate.config, message, call)
+            .None
+        },
+    }
+}
+
+/// `index` is the agent's zero-based turn number.
+pub fn on_turn_start(mut gate: Gate, index: Option<u64>) needs { Inspect } {
+    if index is .Some(i) && i <= MAX_SAFE {
+        gate.turn = .Some(i + 1)
+    } else {
+        record_failure(gate.config, "turn_start returned an invalid turn index", "", "")
+    }
+}
+
+/// What is known when the agent compacts its context.
+pub struct Compaction {
+    pub role: Option<str>
+    pub channel: bool
+    pub agent_ended: bool
+    pub will_retry: bool
+    pub brief: Option<str>
+    pub plan: Option<str>
+    pub turn_id: Option<str>
+}
+
+pub enum Reminder {
+    Quiet,
+    Send { text: str, brief: bool, plan: bool },
+}
+
+/// Journals what became of a compaction reminder: `sent`, `failed` or `skipped-final`.
+pub fn record_reminder(gate: Gate, outcome: str, turn_id: Option<str>, brief: bool, plan: bool) needs { Inspect } {
+    let row = std.json.object()
+    row.push("compaction_reminder", text_json(outcome))
+    let turn = turn_id ?? ""
+    row.push("turn_id", if turn == "" { std.json.Value.Null } else { text_json(turn) })
+    row.push("brief", std.json.Value.Bool { value: brief })
+    row.push("plan", std.json.Value.Bool { value: plan })
+    let _journaled = try { Inspect.record(gate.config.task_dir, row.finish())?; true } catch { Failure { .. } => false }
+}
+
+fn handed_path(path: Option<str>) -> Option<str> needs { std.sys.Fs } {
+    let .Some(p) = path else { return .None }
+    if !std.path.is_abs(p) { return .None }
+    try { if is_file(p)? { .Some(p.clone()) } else { .None } } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Forgets what was delivered and says which reminder a builder seat is owed. The caller sends it
+/// and reports the outcome with `record_reminder`.
+pub fn on_compaction(mut gate: Gate, facts: Compaction) -> Reminder needs { Inspect, std.sys.Fs } {
+    gate.ranges = Map.new()
+    gate.pending = Map.new()
+    if (facts.role.clone() ?? "") != "builder" || !facts.channel { return .Quiet }
+    if facts.agent_ended && !facts.will_retry {
+        record_reminder(gate, "skipped-final", facts.turn_id.clone(), false, false)
+        return .Quiet
+    }
+    let brief = handed_path(facts.brief.clone())
+    let plan = handed_path(facts.plan.clone())
+    let target = if brief.is_some() && plan.is_some() {
+        "brief and plan"
+    } else if brief.is_some() {
+        "brief"
+    } else if plan.is_some() {
+        "plan"
+    } else {
+        "task instructions"
+    }
+    let text = "Pi compacted the session. Re-read the $target if needed."
+    if brief is .Some(path) { text.push("\nBrief: ${std.json.encode(path)}") }
+    if plan is .Some(path) { text.push("\nPlan: ${std.json.encode(path)}") }
+    if brief.is_some() { text.push("\nIn the brief, ## Referenced issues is context, not part of the ask.") }
+    .Send { text, brief: brief.is_some(), plan: plan.is_some() }
+}

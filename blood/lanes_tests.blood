@@ -21,6 +21,9 @@ fn world(home: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoErro
     put(root, "beta", [r#"{"event":"check","check":"base-ci","state":"red","reason":"failed","baseCommit":"0123456789abcdef","repository":"github.com/o/r","base":"main","at":1798538400123}"#, OPEN, STOP, r#"{"event":"check","check":"fast-check","result":{"status":"unmeasured","reason":"timeout"}}"#].to_vec())?
     put(root, "gamma", [OPEN, r#"{"event":"stage-start","stage":"review"}"#, r#"{"event":"verdict","stage":"review","status":"stopped","reason":"paused"}"#].to_vec())?
     put(root, "delta", [r#"{"event":"pr","stage":"publish","pr":{"number":7,"url":"https://github.com/o/r/pull/7"}}"#, r#"{"event":"lane-overlap-decision","choice":"accept","mergeOrder":["delta","alpha"]}"#].to_vec())?
+    let ended = r#"{"event":"stage-end","stage":"build"}"#
+    put(root, "ended", [OPEN, ended.clone()].to_vec())?
+    put(root, "nested", [r#"{"event":"stage-start","stage":"ci"}"#, OPEN, ended].to_vec())?
     put(root, "died", [OPEN].to_vec())?
     std.sys.write_text("$root/dt-died/died/task/run.pid", "999999999\n")?
     put(root, "eps", [OPEN, r#"{"event":"verdict","sta"#].to_vec())?

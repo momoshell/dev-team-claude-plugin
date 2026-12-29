@@ -90,14 +90,24 @@ needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, crew.run_pid.ProbeIo, crew.wait.
     if verb == "lanes" { crew.lanes.run(args) } else { crew.wait.run(args) }
 }
 
-const USAGE: str = "usage: crew handshake PROGRAM [ARG...]\n       crew pi-turn MESSAGE PROGRAM [ARG...]"
+const USAGE: str = "usage: crew handshake PROGRAM [ARG...]\n       crew pi-turn MESSAGE PROGRAM [ARG...]\n       crew hook readgate|fff"
 
 /// `crew handshake PROGRAM [ARG...]` prints the agent's `initialize` result as one JSON line.
 /// `crew pi-turn MESSAGE PROGRAM [ARG...]` runs one turn of a pi started in RPC mode with the
 /// forwarder loaded, and prints what the turn collected as one JSON line.
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, crew.run_pid.ProbeIo, crew.wait.PollSleep } {
+/// `crew hook readgate` and `crew hook fff` are the claude hooks of the read gate.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc, crew.readgate.Inspect, crew.run_pid.ProbeIo, crew.wait.PollSleep } {
     let raw = std.os.args_bytes()
     let verb = if raw.len() > 0 { std.sys.decode_utf8_lossy(raw[0].view_of().to_vec()) } else { "" }
+    if verb == "hook" {
+        let name = if raw.len() == 2 { std.sys.decode_utf8_lossy(raw[1].view_of().to_vec()) } else { "" }
+        if name != "readgate" && name != "fff" {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        let hook: crew.claude_readgate.Hook = if name == "fff" { .Fff } else { .Readgate }
+        return crew.claude_readgate.run(hook, crew.claude_readgate.environment())
+    }
     let first: u64 = if verb == "handshake" { 1 } else if verb == "pi-turn" { 2 } else { 0 }
     if verb == "lanes" || verb == "wait" {
         let rest: Vec<str> = []

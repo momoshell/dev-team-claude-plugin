@@ -585,7 +585,7 @@ fn latest_stage(rows: Vec<std.json.Value>) -> Option<str> {
             while i > 0 {
                 i -= 1
                 if open[i] == stage {
-                    let _ = std.Vec.take(mut open, i) ?? ""
+                    let _ = std.Vec.remove(mut open, i) ?? ""
                     break
                 }
             }

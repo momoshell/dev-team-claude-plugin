@@ -1,5 +1,5 @@
-/// One `claude agents --json`, never signalled: a child that outlives its deadline is left to end on
-/// its own.
+/// One `claude agents --json`, never signalled: a child that outlives its deadline has its pipe closed
+/// and is left to end on its own.
 namespace crew.inbox_claude
 
 pub struct Sessions {
@@ -34,12 +34,14 @@ fn signal_name(number: u8) -> str {
     }
 }
 
-fn leave(move child: std.sys.IoChild) needs { std.sys.Process } {
+/// Closes the child's pipes and lets it run on. Returns its pid, which the caller still has to reap.
+pub fn leave(move child: std.sys.IoChild) -> Option<u32> needs { std.sys.Process } {
     match std.sys.IoChild.detach(move child) {
-        .Ok(_) => (),
+        .Ok(pid) => .Some(pid),
         .Err(refused) => {
             let std.sys.IoDetachError { child: kept, error: _ } = move refused
             std.sys.IoChild.abort(move kept)
+            .None
         },
     }
 }
@@ -84,7 +86,18 @@ fn program(env: Vec<str>) -> Option<str> needs { std.sys.Fs } {
 
 /// `env` is the child's whole environment, and its `PATH` finds `claude`.
 pub fn read(env: Vec<str>, timeout_ms: u64, max_bytes: u64) -> Sessions needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let .Some(path) = program(env) else { return failed("the claude command was not found") }
+    let (sessions, child) = read_owned(env, timeout_ms, max_bytes)
+    match move child {
+        .Some(running) => { let _ = leave(move running) },
+        .None => (),
+    }
+    sessions
+}
+
+/// `read`, handing the child back for a caller that stays up and must know whether it has ended.
+pub fn read_owned(env: Vec<str>, timeout_ms: u64, max_bytes: u64) -> (Sessions, Option<std.sys.IoChild>)
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(path) = program(env) else { return (failed("the claude command was not found"), .None) }
     let cmd = std.sys.command(path)
     std.sys.arg(mut cmd, "agents")
     std.sys.arg(mut cmd, "--json")
@@ -93,8 +106,8 @@ pub fn read(env: Vec<str>, timeout_ms: u64, max_bytes: u64) -> Sessions needs { 
     let deadline = std.sys.Clock.now() + timeout_ms * 1000000
     let late = "claude agents --json did not answer within ${seconds(timeout_ms)} seconds"
     let child = try { std.sys.spawn_io(cmd, options)? } catch {
-        std.sys.IoError { kind: .NotFound, .. } => return failed("the claude command was not found"),
-        std.sys.IoError { kind, .. } => return failed("claude agents --json could not run: ${crew.journal.error_code(kind)}"),
+        std.sys.IoError { kind: .NotFound, .. } => return (failed("the claude command was not found"), .None),
+        std.sys.IoError { kind, .. } => return (failed("claude agents --json could not run: ${crew.journal.error_code(kind)}"), .None),
     }
     let out = std.bytes.Bytes.new()
     let problem = ""
@@ -121,11 +134,12 @@ pub fn read(env: Vec<str>, timeout_ms: u64, max_bytes: u64) -> Sessions needs { 
         std.sys.IoError { kind: .TimedOut, .. } => { problem = late.clone() },
         std.sys.IoError { kind, .. } => { problem = "claude agents --json could not run: ${crew.journal.error_code(kind)}" },
     }
-    leave(move child)
-    if problem != "" { return failed(problem) }
-    match exit {
+    if problem != "" { return (failed(problem), .Some(move child)) }
+    let _ = leave(move child)
+    let sessions = match exit {
         .Some(.Code { code }) => if code == 0 { parse(out) } else { failed("claude agents --json exited $code") },
         .Some(.Signal { number }) => failed("claude agents --json exited ${signal_name(number)}"),
         _ => failed("claude agents --json exited unknown"),
     }
+    (sessions, .None)
 }

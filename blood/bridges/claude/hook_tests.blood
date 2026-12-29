@@ -204,9 +204,9 @@ test "a repo seat hook denies pkill and a foreign pid with the ownership reason 
 }
 
 test "an unknown hook name is one stderr line, no output and exit 2" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
         provide { std.sys.Stdio.Capture } {
-            for name in ["session-start", ""] {
+            for name in ["session-stop", ""] {
                 assert run(name) == 2
             }
             assert std.sys.Stdio.Capture.stdout_bytes().len() == 0
@@ -217,7 +217,7 @@ test "an unknown hook name is one stderr line, no output and exit 2" {
 }
 
 test "a refusal that cannot be written fails readonly and scout, so the seat blocks the call" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
         let pairs: Vec<(str, str)> = [("CREW_READ_ONLY", "1"), ("CREW_SCOUT", "1")]
         provide { std.sys.Env.Fixed(std.sys.EnvMap.from(pairs.view_of())?) } {
             provide { std.sys.Stdio.BrokenPipe } {
@@ -244,6 +244,141 @@ test "a payload nested deeper than std.json reads is still read, as JSON.parse r
         // A deep part that is not JSON makes the whole payload unreadable.
         for broken in ["${times("[", 200)}1,${times("]", 200)}", "${times("[", 200)}${times("]", 199)}", "${times("[", 100)}}${times("]", 99)}", "1${times("[", 100)}${times("]", 100)}"] {
             assert flag("0", "{\"a\":$broken,$call}") is .None
+        }
+    }
+}
+
+/// The provided environment and nothing of the caller's, so no `GIT_DIR` of theirs reaches a fixture.
+fn vars() -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = []
+    for (key, value) in std.sys.Env.vars() { env.push("$key=$value") }
+    env
+}
+
+/// Fed input is read as usual, and nothing can be written to standard output.
+layer std.sys.Stdio.Unwritable: std.sys.Stdio needs { std.sys.Stdio } {
+    fn write_out_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } {
+        let _ = bytes
+        fail std.sys.io_of(std.os.EPIPE, "<stdout>")
+    }
+    ..
+}
+
+/// What `crew hook session-start` wrote for `input`, having exited 0 with an empty stderr, and the
+/// same bytes `hooks/crew-gates.mjs session-start` writes for it in the same environment.
+fn session(root: str, input: str) -> str
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc }
+fails { std.sys.IoError, std.Malformed } {
+    std.sys.write_text("$root/stdin", input)?
+    let node = std.sys.command("sh")
+    for arg in ["-c", "exec node ../hooks/crew-gates.mjs session-start < \"$0\"", "$root/stdin"] { std.sys.arg(mut node, arg) }
+    node.env = .Some(vars())
+    let expected = std.sys.Process.run_status(node)?
+    assert expected.status == .Code { code: 0 }
+    assert expected.stderr == ""
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.CaptureControl.feed_text(input)
+        assert run("session-start") == 0
+        assert std.sys.Stdio.CaptureControl.stderr_text()? == ""
+        let said = std.sys.Stdio.CaptureControl.stdout_text()?
+        assert said == expected.stdout
+        said
+    }
+}
+
+test "SessionStart matches Node and never blocks" {
+    let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
+    defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
+    let root = std.test.TempDir.path(dir).clone()
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "/usr/bin:/bin" }
+    // Only these two, so no `CREW_ROLE` of the running seat reaches the hook.
+    let pairs: Vec<(str, str)> = [("HOME", "$root/home"), ("PATH", path)]
+    let env = std.sys.EnvMap.from(pairs.view_of())?
+    provide { std.sys.Host, std.os.Libc, crew.run_died.WriteIo.Live } {
+        provide { std.sys.ProcSys, std.sys.Signals.Test, std.sys.Env.Fixed(move env) } {
+            let checkout = "$root/checkout"
+            let record = "$root/home/.crew/projects/github.com/o/r"
+            std.sys.Fs.make_dir_all("$checkout/sub")?
+            std.sys.Fs.make_dir_all("$root/outside")?
+            let setup = std.sys.command("sh")
+            for arg in ["-c", "git -C \"$0\" init -q && git -C \"$0\" remote add origin https://github.com/O/R.git", checkout.clone()] { std.sys.arg(mut setup, arg) }
+            setup.env = .Some(vars())
+            assert std.sys.Process.run_status(setup)?.status == .Code { code: 0 }
+            let at = "{\"hook_event_name\":\"SessionStart\",\"cwd\":${std.json.encode(checkout)}}"
+
+            let missing = session(root, at)?
+            assert missing.contains("not onboarded (not-onboarded: ") && missing.contains("run crew onboard")
+            assert session(root, "{\"cwd\":${std.json.encode("$checkout/sub")}}")? == missing
+            // A note that cannot be written still does not block.
+            provide { std.sys.Stdio.Capture } {
+                std.sys.Stdio.CaptureControl.feed_text(at)
+                provide { std.sys.Stdio.Unwritable } { assert run("session-start") == 0 }
+                assert std.sys.Stdio.CaptureControl.stderr_text()? == "crew hook: the answer could not be written\n"
+            }
+            for role in ["builder", ""] {
+                let patch = std.sys.EnvPatch.new().set("CREW_ROLE", role.clone())?
+                provide { std.sys.Env.Overlay(patch) } {
+                    assert session(root, at)? == ""
+                    assert session(root, "not json")? == ""
+                    // A seat's input is left unread.
+                    provide { std.sys.Stdio.Capture } {
+                        std.sys.Stdio.CaptureControl.feed_text(at)
+                        assert run("session-start") == 0
+                        assert std.sys.Stdio.read_all_bytes(std.u64.MAX)?.len() == at.len()
+                    }
+                }
+            }
+            for input in ["", "not json", "null", "{}", "{\"cwd\":7}", "{\"cwd\":\"checkout\"}", "{\"cwd\":${std.json.encode("$root/outside")}}"] {
+                assert session(root, input)? == ""
+            }
+
+            std.sys.Fs.make_dir_all(record)?
+            std.sys.write_text("$record/project.json", r#"{"suite":"npm test","proof":[],"onboarded":{"hash":"wrong"}}"#)?
+            assert session(root, at)?.contains("onboarded but stale (onboarding-stale: ")
+            let .Some(fields) = crew.record_json.parse(r#"{"suite":"npm test","proof":[]}"#) else {
+                assert false
+                return
+            }
+            std.sys.write_text("$record/project.json", "{\"suite\":\"npm test\",\"proof\":[],\"onboarded\":{\"hash\":\"${crew.onboard_record.project_hash(fields)}\"}}")?
+            assert session(root, at)? == ""
+
+            for linked in ["$record/project.json", "$root/home/.crew/projects"] {
+                std.sys.Fs.rename(linked, "$linked.real")?
+                std.sys.Fs.symlink("$linked.real", linked)?
+                let said = session(root, at)?
+                assert said.contains(linked.clone()) && said.contains("no symbolic links") && !said.contains("run crew onboard")
+                std.sys.Fs.remove(linked)?
+                std.sys.Fs.rename("$linked.real", linked)?
+            }
+
+            // A project directory `lstat` refuses, for any user: an origin name too long for one.
+            let origin = std.sys.command("sh")
+            let long = std.text.join(Vec.from_fn(300) { _ => "r" }, "")
+            for arg in ["-c", "git -C \"$0\" remote set-url origin \"$1\"", checkout.clone(), "https://github.com/O/$long.git"] { std.sys.arg(mut origin, arg) }
+            origin.env = .Some(vars())
+            assert std.sys.Process.run_status(origin)?.status == .Code { code: 0 }
+            let refused = session(root, at)?
+            assert refused.contains("onboarded but stale (onboarding-stale: ENAMETOOLONG: name too long, lstat '")
+            origin.args = ["-c", "git -C \"$0\" remote set-url origin \"$1\"", checkout.clone(), "https://first last@github.com/O/R.git"].to_vec()
+            assert std.sys.Process.run_status(origin)?.status == .Code { code: 0 }
+            assert session(root, at)?.contains("not a supported GitHub repository URL")
+            origin.args = ["-c", "git -C \"$0\" remote set-url origin \"$1\"", checkout.clone(), "https://github.com/O/R.git"].to_vec()
+            assert std.sys.Process.run_status(origin)?.status == .Code { code: 0 }
+            // A space JavaScript knows and ASCII does not.
+            provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("HOME", "$root/ho\u{a0}me")?) } {
+                assert session(root, at)?.contains("contains whitespace")
+            }
+
+            // Input that cannot be read.
+            provide { std.sys.Stdio.BrokenPipe } { assert run("session-start") == 0 }
+
+            // Git blocks opening a pipe that nothing writes to.
+            let block = std.sys.command("sh")
+            for arg in ["-c", "mkfifo \"$1/fifo\" && git -C \"$0\" config include.path \"$1/fifo\"", checkout.clone(), root.clone()] { std.sys.arg(mut block, arg) }
+            block.env = .Some(vars())
+            assert std.sys.Process.run_status(block)?.status == .Code { code: 0 }
+            let slow = session_start(at, 500) ?? ""
+            assert slow.contains("cannot read origin")
         }
     }
 }

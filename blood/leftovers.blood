@@ -253,7 +253,7 @@ fn entry(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } fails { cre
     } catch {
         std.sys.IoError { kind: .NotFound, .. } => .None,
         std.sys.IoError { kind: .NotDir, .. } => .None,
-        std.sys.IoError { kind, .. } => { fail crew.published_points.Refused { message: crew.show_json.fs_fault(kind, "lstat", path) } },
+        std.sys.IoError { kind, .. } => { fail crew.published_points.Refused { message: crew.journal.fault(kind, "lstat", path) } },
     }
 }
 
@@ -272,7 +272,7 @@ fn receipt(copy: crew.lane_source.Archived) -> Option<Receipt> needs { std.sys.F
     let text = try {
         crew.lane_core.read_lossy(file)?
     } catch {
-        std.sys.IoError { kind, .. } => { fail crew.published_points.Refused { message: crew.show_json.fs_fault(kind, "open", file) } },
+        std.sys.IoError { kind, .. } => { fail crew.published_points.Refused { message: crew.journal.fault(kind, "open", file) } },
     }
     let row = json(text)?
     let destination = crew.lane_core.text(row, "destination") ?? ""

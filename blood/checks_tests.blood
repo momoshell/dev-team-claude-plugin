@@ -122,3 +122,51 @@ test "a stop signal cancels the run and its group" {
         }
     }
 }
+
+test "the output limit counts the decoded text of both streams, as runSuite does" {
+    provide { std.sys.Host } {
+        provide { std.sys.ProcSys, std.sys.Signals.Test } {
+            // Four invalid bytes are twelve bytes of replacement text.
+            for script in [
+                r#"printf '\377\377\377\377'"#, r#"printf '\377\377\377\377' >&2"#,
+                r#"printf '\377\377'; printf '\377\377' >&2"#,
+            ] {
+                let controls = Controls.new()
+                controls.output_cap = 11
+                let over = once(spec("/", script.clone(), 10000), controls)?
+                assert over.status == "unmeasured" && over.reason == "output-limit"
+                controls.output_cap = 12
+                assert once(spec("/", script.clone(), 10000), controls)?.status == "green"
+            }
+            // An unfinished last character is charged when its stream ends.
+            let controls = Controls.new()
+            controls.output_cap = 4
+            assert once(spec("/", r#"printf 'ab\302'"#, 10000), controls)?.reason == "output-limit"
+            controls.output_cap = 5
+            let last = once(spec("/", r#"printf 'ab\302'"#, 10000), controls)?
+            assert last.status == "green" && last.stdout == "ab\u{fffd}"
+            // Two bytes on each stream: a half charged as its own U+FFFD would pass the cap.
+            controls.output_cap = 4
+            let split = once(
+                spec("/", r#"printf '\303'; printf '\303' >&2; sleep 0.2; printf '\251'; printf '\251' >&2"#, 10000),
+                controls,
+            )?
+            assert split.status == "green" && split.stdout == "é" && split.stderr == "é"
+        }
+    }
+}
+
+test "the cleanup after a close or an overflow is not charged to the deadline" {
+    provide { std.sys.Host } {
+        provide { std.sys.ProcSys, std.sys.Signals.Test } {
+            // A probe that never says dead makes the cleanup outlast the deadline.
+            let controls = Controls.new()
+            controls.probe = .Fails { errno: 1 }
+            controls.output_cap = 2
+            for script in ["true", "printf abc; exec sleep 30"] {
+                let got = once(spec("/", script.clone(), 1000), controls)?
+                assert got.reason == "cleanup-unproven" && !got.timed_out
+            }
+        }
+    }
+}

@@ -317,14 +317,16 @@ test "a symlinked project record is refused" {
 }
 
 fn claimed(dir: str) -> bool
-needs { std.sys.Fs, std.sys.Process, crew.run_pid.ProbeIo }
-fails { std.sys.IoError } {
+needs { std.sys.Fs, std.sys.Process, crew.run_pid.ProbeIo } {
     try {
         let _ = crew.onboard_record.claim(dir)?
         true
     } catch {
-        crew.onboard_record.Failed { .. } => false,
-        _ => ?,
+        // A held claim, and no failed call, is what is false.
+        crew.onboard_record.Failed { message } => {
+            assert message.ends_with("is held by another writer")
+            false
+        },
     }
 }
 
@@ -334,17 +336,17 @@ test "a record claim is refused while its holder lives or is unreadable, and rec
             let tmp = std.r#test.TempDir.with_prefix("onboard-claim-")?
             defer std.r#test.TempDir.close(move tmp)?
             let path = tmp.join("ci-learning.claim")?
-            assert claimed(tmp.path())?
+            assert claimed(tmp.path())
             // The claim just taken names this live process.
-            assert !claimed(tmp.path())?
+            assert !claimed(tmp.path())
             let other = "${std.sys.Process.pid()}\n"
             put(path, other)?
-            assert !claimed(tmp.path())?
+            assert !claimed(tmp.path())
             assert std.sys.Fs.read_text(path)? == other
             put(path, "not a claim\n")?
-            assert !claimed(tmp.path())?
+            assert !claimed(tmp.path())
             put(path, "999999999 1\n")?
-            assert claimed(tmp.path())?
+            assert claimed(tmp.path())
         }
     }
 }
@@ -441,11 +443,13 @@ test "onboard compares with Node on one synthetic checkout" {
             // An accepted CI check in the record outlives a draft that lacks it.
             let target = "$root/home/.crew/projects/github.com/o/r/project.json"
             let kept = "bash {projectDir}/ci-check-0123456789abcdef-1.sh"
+            // A time in milliseconds, past the 32 bits of the short one.
+            let timed = "bash {projectDir}/ci-check-fedcba9876543210-1767000000001.sh"
             std.sys.Fs.make_dir_all("$root/home/.crew/projects/github.com/o/r")?
-            put(target, "{\"fastChecks\":[\"$kept\"]}")?
+            put(target, "{\"fastChecks\":[\"$kept\",\"$timed\"]}")?
             compare(root, home, ["--check", "$root/green.json"].to_vec())?
             // `compare` held the two records to the same bytes.
-            assert std.sys.Fs.read_text(target)?.contains(kept)
+            assert std.sys.Fs.read_text(target)?.contains(kept) && std.sys.Fs.read_text(target)?.contains(timed)
             compare(root, home, [])?
             put(target, std.sys.Fs.read_text(target)?.replace("npm test", "cargo test"))?
             compare(root, home, [])?

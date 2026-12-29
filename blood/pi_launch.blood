@@ -57,7 +57,7 @@ fn skill(name: str, host: crew.claude.Host, workdir: str) -> str needs { std.sys
     let path = crew.claude.skill_path(name, host, workdir)?
     let file = try {
         std.sys.Fs.stat(crew.lane_core.real(path)?)?.kind == std.sys.FileKind.File
-    } catch { std.sys.IoError { kind, .. } => fail refused("", crew.show_json.fs_fault(kind, "stat", path)) }
+    } catch { std.sys.IoError { kind, .. } => fail refused("", crew.journal.fault(kind, "stat", path)) }
     if !file { fail refused("", "granted skill ${std.json.encode(path)} is not a file") }
     path
 }
@@ -78,7 +78,7 @@ pub fn scout(role: str, host: crew.claude.Host) -> str needs { std.sys.Fs } fail
     let raw = try { crew.lane_core.read_lossy(path)? } catch {
         std.sys.IoError { kind, .. } => {
             let call = if crew.journal.error_code(kind) == "EISDIR" { "read" } else { "open" }
-            fail refused("agent-def-invalid", "$bad a readable JSON definition, found unreadable (${crew.show_json.fs_fault(kind, call, path)}), at $path")
+            fail refused("agent-def-invalid", "$bad a readable JSON definition, found unreadable (${crew.journal.fault(kind, call, path)}), at $path")
         },
     }
     let def = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => fail refused("agent-def-invalid", "$bad parseable JSON, found unparseable (${crew.show_json.json_fault(raw.clone())}), at $path") }
@@ -120,7 +120,7 @@ fn agent_config(role: str, host: crew.claude.Host, workdir: str) -> AgentConfig 
             for entry in std.sys.Fs.list(base_dir)? { names.push(entry.name.clone()) }
         }
     } catch {
-        std.sys.IoError { kind, .. } => fail refused("grant-unsupported", "$failed ${crew.show_json.fs_fault(kind, call, at)}"),
+        std.sys.IoError { kind, .. } => fail refused("grant-unsupported", "$failed ${crew.journal.fault(kind, call, at)}"),
         std.json.Bad { .. } => fail refused("grant-unsupported", "$failed ${crew.show_json.json_fault(raw.clone())}"),
         _ => ?,
     }

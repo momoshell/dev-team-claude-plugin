@@ -67,9 +67,17 @@ pub fn regular_file(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoEr
     true
 }
 
+/// Whether `text` holds what JavaScript's `\s` matches.
+fn has_space(text: str) -> bool {
+    for ch in text.chars() {
+        if crew.readgate.is_space(ch) { return true }
+    }
+    false
+}
+
 /// Absolute, with no whitespace.
 pub fn valid_project_dir(dir: str) -> bool {
-    std.path.is_abs(dir) && !dir.contains(" ") && !dir.contains("\t") && !dir.contains("\n") && !dir.contains("\r")
+    std.path.is_abs(dir) && !has_space(dir)
 }
 
 /// `dir` must be under `root`, with no symbolic link between them.
@@ -127,7 +135,7 @@ pub fn github_repo(remote: str) -> Option<str> {
         let authority = at[0..slash].clone()
         if authority == "github.com" {
             rest = after(at, "github.com/")
-        } else if authority.ends_with("@github.com") && authority.len() > 11 && authority.split("@").len() == 2 {
+        } else if authority.ends_with("@github.com") && authority.len() > 11 && authority.split("@").len() == 2 && !has_space(authority) {
             rest = after(at, "$authority/")
         }
     } else {
@@ -137,7 +145,7 @@ pub fn github_repo(remote: str) -> Option<str> {
         }
     }
     let .Some(path) = rest else { return .None }
-    if path.contains(" ") || path.contains("\t") || path.contains("\n") || path.contains("\r") { return .None }
+    if has_space(path) { return .None }
     if path.ends_with("/") { path = path[0..path.len() - 1].clone() }
     let parts = path.split("/")
     if parts.len() != 2 || parts[0] == "" { return .None }
@@ -168,9 +176,12 @@ fails { Refusal } {
     let run = crew.checks.run(crew.checks.Spec {
         cwd: ".", program: "git", args: ["-C", checkout.clone(), "remote", "get-url", "origin"].to_vec(),
         env: crew.checks.git_env(), timeout_ms,
-    }, crew.checks.Controls { output_cap: 16777216, probe: .Real, hold_stop: false }, watcher)
-    if run.stopped || run.status == "cancelled" { fail refusal("not-onboarded", "stopped by a signal") }
-    let url = run.stdout.trim().clone()
+    }, crew.checks.Controls { output_cap: 16777216, probe: .Real, hold_stop: false, raw_output: true }, watcher)
+    if run.stopped || run.status == "cancelled" {
+        // A reason of its own: the checkout is not known to be anything, so `session-start` says nothing.
+        fail Refusal { reason: "stopped", message: "not-onboarded: stopped by a signal" }
+    }
+    let url = crew.readgate.trim_space(run.stdout)
     if run.status != "green" || url == "" {
         fail refusal("not-onboarded", "cannot read origin (missing or unreadable); set a GitHub origin and run crew onboard")
     }
@@ -187,7 +198,8 @@ fails { Refusal } {
         require_project_directory(dir, crew_root)?
     } catch {
         Failed { message } => fail refusal("onboarding-stale", message),
-        std.sys.IoError { path, kind } => fail refusal("onboarding-stale", "cannot read ${io_text(path, kind)}"),
+        // Its only file call is `lstat`.
+        std.sys.IoError { path, kind } => fail refusal("onboarding-stale", crew.journal.fault(kind, "lstat", path)),
     }
     dir
 }
@@ -417,23 +429,120 @@ pub fn validate_record(p: std.json.Value, path: str) fails { Refusal } {
     if hash != hash_with(p, true) { fail stale() }
 }
 
+/// The rename that publishes a learning file, a check script or a project record.
+pub service Publish default Publish.Live {
+    fn rename(from: str, to: str) fails { std.sys.IoError };
+}
+
+pub layer Publish.Live: Publish needs { std.sys.Fs } {
+    fn rename(from: str, to: str) fails { std.sys.IoError } { std.sys.Fs.rename(from, to)? }
+}
+
+/// A validated record and the text it was read from.
+pub struct Project {
+    pub text: str
+    pub fields: std.json.Value
+}
+
 /// Refuses a missing, unreadable or stale record.
 pub fn require_onboarded(dir: str) needs { std.sys.Fs } fails { Refusal } {
+    let _ = read_onboarded(dir)?
+}
+
+/// `require_onboarded`, keeping what one read held.
+pub fn read_onboarded(dir: str) -> Project needs { std.sys.Fs } fails { Refusal } {
     let path = "$dir/project.json"
     let text = try {
         if !regular_file(path)? {
             fail refusal("not-onboarded", "$path: ENOENT; $HINT_SHORT")
         }
-        std.sys.Fs.read_text(path)?
+        crew.lane_core.read_lossy(path)?
     } catch {
         Refusal { reason, message } => fail Refusal { reason, message },
-        std.sys.IoError { .. } => fail refusal("onboarding-stale", "$path: cannot read project record; $HINT_SHORT"),
-        std.Malformed { .. } => fail refusal("onboarding-stale", "$path: cannot read project record; $HINT_SHORT"),
+        std.sys.IoError { kind: .NotFound, .. } => fail refusal("not-onboarded", "$path: ENOENT; $HINT_SHORT"),
+        std.sys.IoError { kind, .. } => fail refusal("onboarding-stale", "$path: ${crew.journal.error_code(kind)}; $HINT_SHORT"),
     }
     let .Some(p) = crew.record_json.parse(text) else {
         fail refusal("onboarding-stale", "$path: cannot read project record; $HINT_SHORT")
     }
     validate_record(p, path)?
+    Project { text, fields: p }
+}
+
+/// The text of `path` as Node reads it. A failure names the call that failed, as Node does.
+pub fn read_file(path: str) -> str needs { std.sys.Fs } fails { Failed } {
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Failed { message: crew.journal.fault(kind, "open", path) },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    try {
+        loop {
+            chunk.clear()
+            if std.sys.Fs.read_some(fd, mut chunk)? == 0 { break }
+            bytes.push_bytes(chunk.view_of())
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail Failed { message: crew.journal.bare_fault(kind, "read") },
+    }
+    std.sys.decode_utf8_lossy(bytes.view_of().to_vec())
+}
+
+/// Creates `path` with `mode`, refusing one that is there, and writes `bytes`. A failure names the
+/// call that failed, as Node does.
+pub fn write_new(path: str, bytes: [u8], mode: u32) needs { std.sys.Fs } fails { Failed } {
+    let fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, mode)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Failed { message: crew.journal.fault(kind, "open", path) },
+    }
+    if crew.run_died.write_close(move fd, bytes) is .Some((kind, op)) {
+        fail Failed { message: crew.journal.bare_fault(kind, op) }
+    }
+}
+
+/// Refuses a record edited since `expected` was read.
+pub fn require_unchanged(dir: str, expected: Project) needs { std.sys.Fs } fails { Failed, Refusal } {
+    let target = "$dir/project.json"
+    try {
+        let _ = regular_file(target)?
+    } catch {
+        std.sys.IoError { path, kind } => fail Failed { message: crew.journal.fault(kind, "lstat", path) },
+        _ => ?,
+    }
+    if read_file(target)? != expected.text { fail Failed { message: "$target changed while the check ran" } }
+}
+
+/// `addFastCheck`: appends one `fastChecks` entry and keeps every other value, the onboarding hash
+/// included. A record edited since `expected` was read is refused. The caller holds the claim.
+pub fn add_fast_check(dir: str, expected: Project, entry: str)
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Publish }
+fails { Failed, Refusal } {
+    let target = "$dir/project.json"
+    require_unchanged(dir, expected)?
+    let checks = crew.record_json.list(field_of(expected.fields, "fastChecks")) ?? []
+    let parts: Vec<str> = []
+    for check in checks { parts.push(crew.record_json.encode(check, 0)) }
+    parts.push(quoted(entry))
+    let .Some(list) = crew.record_json.parse("[${std.text.join(parts, ",")}]") else { fail Failed { message: "$target: cannot add the check" } }
+    let all = crew.record_json.fields(expected.fields) ?? []
+    crew.record_json.put(mut all, "fastChecks", list)
+    let staged = staged_path(dir)
+    defer { let _ = remove_quiet(staged) }
+    // Node creates it 0666, less the umask.
+    write_new(staged, "${crew.record_json.encode(crew.record_json.object(all), 2)}\n", 438u32)?
+    try {
+        Publish.rename(staged, target)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Failed { message: crew.journal.fault(kind, "rename", "$staged' -> '$target") },
+    }
+}
+
+fn staged_path(dir: str) -> str needs { std.sys.Process, std.sys.Clock } {
+    "$dir/.onboard-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
 }
 
 /// The validated record, key order kept, as `crew start` saves it.
@@ -461,8 +570,9 @@ const HINT_SHORT: str = "run crew onboard (or /onboard to calibrate)"
 /// Creates `path` with `bytes`, refusing one that is there.
 pub fn create_new(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .CreateNew)?
-    defer std.sys.Fs.close_quiet(move fd)
-    std.sys.Fs.write_all(fd, bytes)?
+    if crew.run_died.write_close(move fd, bytes) is .Some((kind, _)) {
+        fail std.sys.IoError { path: path.clone(), kind }
+    }
 }
 
 /// Best effort: false when there was nothing to remove or it could not be.
@@ -486,38 +596,38 @@ fn read_or_empty(path: str) -> str needs { std.sys.Fs } {
     read ?? ""
 }
 
-fn number(s: str) -> Option<u64> {
-    if !crew.lane_core.all_digits(s) || s.len() > 16 { return .None }
-    try {
-        .Some(std.num.parse_u64(s)?)
-    } catch {
-        std.Malformed { .. } => .None,
-        std.Overflow { .. } => .None,
-    }
-}
-
 /// Takes `ci-learning.claim` in `dir`, which the caller removes.
 pub fn claim(dir: str) -> str
 needs { std.sys.Fs, std.sys.Process, crew.run_pid.ProbeIo }
-fails { Failed, std.sys.IoError } {
-    let .Some(path) = crew.run_died.claim(dir, "ci-learning")? else { fail Failed { message: "$dir/ci-learning.claim is held by another writer" } }
+fails { Failed } {
+    let taken = try {
+        crew.run_died.claim(dir, "ci-learning")?
+    } catch {
+        std.sys.IoError { path, kind } => fail Failed { message: crew.journal.fault(kind, "open", path) },
+        crew.run_died.Unwritten { kind, op } => fail Failed { message: crew.journal.bare_fault(kind, op) },
+    }
+    let .Some(path) = taken else { fail Failed { message: "$dir/ci-learning.claim is held by another writer" } }
     path
 }
 
-/// The entry `accept` writes for a step, or "" when `entry` is not one.
-fn accepted(entry: str) -> (str, u64) {
+/// The id and time in an entry `accept` writes for a step, or "" when `entry` is not one. The time
+/// is any run of digits, read as `Number` reads it.
+pub fn accepted(entry: str) -> (str, f64) {
     let head = "bash {projectDir}/ci-check-"
-    if !entry.starts_with(head) || !entry.ends_with(".sh") { return ("", 0) }
+    if !entry.starts_with(head) || !entry.ends_with(".sh") { return ("", 0.0) }
     let middle = entry[head.len()..entry.len() - 3].clone()
     let parts = middle.split("-")
-    if parts.len() != 2 || parts[0].len() != 16 { return ("", 0) }
+    if parts.len() != 2 || parts[0].len() != 16 || !crew.lane_core.all_digits(parts[1]) { return ("", 0.0) }
     let id = parts[0].clone()
     for i in 0..id.len() {
         let b = id.byte(i)
-        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return ("", 0) }
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return ("", 0.0) }
     }
-    let .Some(at) = number(parts[1].clone()) else { return ("", 0) }
-    (id, at)
+    try {
+        (id, std.num.parse_f64(parts[1])?)
+    } catch {
+        std.Malformed { .. } => ("", 0.0),
+    }
 }
 
 /// `project` with the accepted CI checks the record holds and the draft lacks.
@@ -531,7 +641,9 @@ needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Refusal } {
     for item in crew.record_json.list(recorded) ?? [] {
         let (id, at) = accepted(crew.record_json.text(item) ?? "")
         if id == "" { continue }
-        let entry = "bash {projectDir}/ci-check-$id-$at.sh"
+        // `String(at)`; `spell` has `null` for a time too long to be finite.
+        let time = if std.f64.is_finite(at) { crew.show_json.spell(at) } else { "Infinity" }
+        let entry = "bash {projectDir}/ci-check-$id-$time.sh"
         let found = false
         for i in 0..ids.len() {
             if ids[i] == id {
@@ -584,7 +696,7 @@ fails { Failed, Refusal, std.sys.IoError, std.Malformed } {
     let held = claim(dir)?
     defer { let _ = remove_quiet(held) }
     let merged = keep_accepted(target, project)?
-    let staged = "$dir/.onboard-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+    let staged = staged_path(dir)
     defer { let _ = remove_quiet(staged) }
     create_new(staged, record_text(merged))?
     // A stop that arrived while the claim's owner was probed ends the run without a new record.

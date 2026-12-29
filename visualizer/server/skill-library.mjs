@@ -1,16 +1,19 @@
 import { lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { createHash, randomUUID } from 'node:crypto'
 import { dirname, join, relative, resolve } from 'node:path'
-import { MAP_SCHEMA_REPAIR, validateMap } from '../../hooks/skill-gate.mjs'
 import { parseSkillFile, validateSkillFile, SKILL_FILE_LIMIT, SKILL_ROLES } from '../shared/skill-files.js'
 
+const MAP_SCHEMA_REPAIR = 'Repair skills/skill-map.json in the checkout. Remove delivery keys and change dev-team:<name>#<reference> entries to dev-team:<name>.'
 const hash = text => createHash('sha256').update(text).digest('hex')
 const problem = (error,status=400) => ({ok:false,error,status})
 const validName = name => typeof name==='string' && /^[a-z0-9][a-z0-9-]{0,79}$/.test(name)
+// A valid map nests five deep. A far deeper one is past what the binary can parse, so it is never sent.
+const nestsPast = (value,levels) => value!==null && typeof value==='object' && (levels===0 || Object.values(value).some(item=>nestsPast(item,levels-1)))
 function stat(path) { try { return lstatSync(path) } catch(error) { if(error.code==='ENOENT') return null; throw error } }
 
 // Every path is derived from a server-owned root, never from a client path.
-export function createSkillLibrary({root=process.cwd(),writable=true}={}) {
+// `validateMap(map, root, {requireSkillFiles})` asks the crew binary; the rules for a skill map are its own.
+export function createSkillLibrary({root=process.cwd(),writable=true,validateMap}={}) {
   root=resolve(root)
   const directory=join(root,'skills'), mapPath=join(directory,'skill-map.json')
   function regular(path,kind='file') {
@@ -18,7 +21,7 @@ export function createSkillLibrary({root=process.cwd(),writable=true}={}) {
     if(!value || value.isSymbolicLink() || realpathSync(path)!==path || (kind==='file' ? !value.isFile() : !value.isDirectory())) throw new Error(`Use a regular ${kind} inside the source checkout: ${relative(root,path)}`)
     return value
   }
-  function read() {
+  async function read() {
     const definitions=[],notes=[]
     try {
       regular(directory,'directory')
@@ -50,7 +53,7 @@ export function createSkillLibrary({root=process.cwd(),writable=true}={}) {
     let map=null,map_revision=null,map_error=null
     try {
       regular(mapPath); const text=readFileSync(mapPath,'utf8'); map=JSON.parse(text); map_revision=hash(text)
-      if(!validateMap(map,root,{requireSkillFiles:false})) throw new Error(`The skill map has an unsupported format. ${MAP_SCHEMA_REPAIR}`)
+      if(nestsPast(map,5) || !await validateMap(map,root,{requireSkillFiles:false})) throw new Error(`The skill map has an unsupported format. ${MAP_SCHEMA_REPAIR}`)
     } catch(error) { map=null; map_error=error.message }
     return {definitions,notes,directory,writable,map,map_revision,map_error}
   }
@@ -91,10 +94,10 @@ export function createSkillLibrary({root=process.cwd(),writable=true}={}) {
       return replace(join(folder,'SKILL.md'),text,expected_revision)
     } catch(error) { return problem(`Could not save: ${error.message}`,409) }
   }
-  function saveRules({map,expected_revision}={}) {
+  async function saveRules({map,expected_revision}={}) {
     if(!writable) return problem('Open a source checkout to configure skills; installed plugins are read-only.',409)
     if(typeof expected_revision!=='string') return problem('Reload the skill map before saving.')
-    if(!validateMap(map,root)) return problem('Choose existing whole skills, valid relative file patterns and at least one rule. Rules do not accept delivery or reference slices. Patterns support * and **, not ?.')
+    if(nestsPast(map,5) || !await validateMap(map,root)) return problem('Choose existing whole skills, valid relative file patterns and at least one rule. Rules do not accept delivery or reference slices. Patterns support * and **, not ?.')
     if(map.rules.some(rule=>rule.when.roles?.some(role=>!SKILL_ROLES.includes(role)))) return problem('Choose roles available in Crew.')
     try {
       // validateMap follows reads; additionally refuse linked skill targets.

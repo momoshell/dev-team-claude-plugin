@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { appendFileSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, watch, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { startServer } from '../visualizer/server/server.mjs'
 import { createLeanSource } from '../crew/lean-source.mjs'
@@ -365,7 +365,6 @@ test('LV2 terminal verdicts and pr rows settle a lane; empty journals are unknow
 })
 
 test('the stream reports a lane after its task journal changes', async () => {
-  const calls = []
   await withServer(async ({ crewRoot, archiveRoot, base }) => {
     const dir = lane(crewRoot, 'live', [{ event: 'stage-start', stage: 'ci' }])
     for (let i = 0; i < 50; i++) lane(archiveRoot, `archived-${i}`, [])
@@ -383,7 +382,6 @@ test('the stream reports a lane after its task journal changes', async () => {
           buffer = buffer.slice(end + 2)
           if (!connected && frame === ': connected\n\n') {
             connected = true
-            assert.deepEqual(calls, [crewRoot, archiveRoot].map((root) => [realpathSync(root), { recursive: true }]))
             appendFileSync(join(dir, 'task', 'journal.jsonl'), jsonl([{ event: 'ci-progress', stage: 'ci', checks: [] }]))
           }
           if (frame.startsWith(':')) continue
@@ -395,10 +393,7 @@ test('the stream reports a lane after its task journal changes', async () => {
       }
       assert.fail('stream closed before delivering a journal event')
     } finally { controller.abort() }
-  }, { watch(path, options, notify) {
-    calls.push([path, options])
-    return watch(path, options, notify)
-  } })
+  })
 })
 
 test('LV3 journal route reads task/journal.jsonl and refuses identity mismatches', async () => {

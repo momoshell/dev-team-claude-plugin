@@ -319,10 +319,61 @@ fn session_rows(sessions: crew.inbox_claude.Sessions, runs: Option<Vec<crew.lane
 fn local(setup: Setup) -> Machine needs { std.sys.Fs, std.sys.Process, std.sys.Clock, crew.run_pid.ProbeIo } {
     // Sessions first: a lane directory exists before its seats do.
     let sessions = crew.inbox_claude.read(setup.env, setup.claude_timeout_ms, 1048576)
+    machine_of(std.path.join(setup.home, ".crew"), sessions)
+}
+
+/// What `/api/inbox` answers for this machine, under the crew root the server names: no peer, no snooze.
+pub fn local_peer(root: str, sessions: crew.inbox_claude.Sessions) -> std.json.Value
+needs { std.sys.Fs, crew.run_pid.ProbeIo } {
+    let machine = machine_of(root, sessions)
+    let sources: Vec<std.json.Value> = []
+    for one in machine.sources {
+        let out = std.json.object()
+        out.push("source", str_value(one.source))
+        out.push("readable", .Bool { value: one.readable })
+        out.push("reason", or_null(one.reason))
+        if one.source == "claude" {
+            out.push("lane_seats", if one.lane_seats is .Some(n) { std.json.Value.from_i64(n) } else { .Null })
+        }
+        sources.push(std.json.ObjectBuilder.finish(move out))
+    }
+    let rows: Vec<std.json.Value> = []
+    for found in machine.rows {
+        let out = std.json.object()
+        out.push("type", str_value(found.kind))
+        out.push("key", str_value(found.key))
+        out.push("group", str_value(found.group))
+        out.push("signature", str_value(found.signature))
+        for i in 0..TEXT_FIELDS.len() {
+            out.push(TEXT_FIELDS[i], or_null(clean(found.text[i].clone())))
+        }
+        out.push("pause_requested", .Bool { value: found.pause_requested })
+        out.push("ambiguous", .Bool { value: found.ambiguous })
+        out.push("unreadable_rows", std.json.Value.from_i64(found.unreadable_rows))
+        rows.push(std.json.ObjectBuilder.finish(move out))
+    }
+    let body = std.json.object()
+    let listed = list_value(sources)
+    body.push("sources", listed)
+    let entries = list_value(rows)
+    body.push("rows", entries)
+    if machine.cards.len() > 0 {
+        body.push("ci_learning", list_value(machine.cards))
+    }
+    std.json.ObjectBuilder.finish(move body)
+}
+
+fn list_value(items: Vec<std.json.Value>) -> std.json.Value {
+    let owned = items.clone()
+    .List { items: move owned.items }
+}
+
+fn machine_of(root: str, sessions: crew.inbox_claude.Sessions) -> Machine
+needs { std.sys.Fs, crew.run_pid.ProbeIo } {
     let runs: Option<Vec<crew.lane_source.Run>> = .None
     let lane_error: Option<str> = .None
     try {
-        let lanes = crew.lane_source.Source.new(setup.home, true)
+        let lanes = crew.lane_source.Source.for_inbox(root)
         runs = .Some(crew.lane_source.live(mut lanes)?)
     } catch {
         crew.lane_source.Unreadable { root, code } => { lane_error = .Some(crew.lane_core.printable("lean root $root unreadable: $code")) },
@@ -334,7 +385,7 @@ fn local(setup: Setup) -> Machine needs { std.sys.Fs, std.sys.Process, std.sys.C
         }
     }
     let claude = session_rows(sessions, runs, mut rows)
-    let cards = crew.ci_learning.suggestions(std.path.join(setup.home, ".crew"))
+    let cards = crew.ci_learning.suggestions(root)
     Machine { name: LOCAL, sources: [source("lanes", lane_error, .None), claude].to_vec(), rows, cards }
 }
 
@@ -947,6 +998,18 @@ fn local_env(env: Vec<str>) -> Vec<str> needs { std.sys.Env, std.sys.Stdio, std.
     }
 }
 
+/// The environment `crew inbox` gives its `claude`.
+fn claude_env() -> Vec<str> needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let env: Vec<str> = []
+    for (key, value) in std.sys.Env.vars() {
+        env.push("$key=$value")
+    }
+    for pair in local_env(env) {
+        env.push(pair.clone())
+    }
+    env
+}
+
 /// `crew inbox`, with the settings of this process and of the crew home's `.env.local`.
 pub fn run(args: Vec<str>) -> u8
 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, crew.run_pid.ProbeIo } {
@@ -960,12 +1023,5 @@ needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, 
         std.sys.Stdio.eprintln("crew inbox: HOME is not set")
         return 1
     }
-    let env: Vec<str> = []
-    for (key, value) in std.sys.Env.vars() {
-        env.push("$key=$value")
-    }
-    for pair in local_env(env) {
-        env.push(pair.clone())
-    }
-    run_with(Setup { home, env, claude_timeout_ms: 2000 }, args)
+    run_with(Setup { home, env: claude_env(), claude_timeout_ms: 2000 }, args)
 }

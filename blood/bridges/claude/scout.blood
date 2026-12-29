@@ -90,7 +90,7 @@ pub fn decision(payload: str) -> Option<str>
 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     if (std.sys.Env.var("CREW_SCOUT") ?? "") != "1" { return .None }
     let value: Option<std.json.Value> = .None
-    if crew.bridges.claude.hook.parsed(payload) is .Some(found) {
+    if crew.record_json.parse_read(payload) is .Some(found) {
         if found is .Object { .. } {
             value = .Some(found.clone())
         } else {

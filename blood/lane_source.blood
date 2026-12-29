@@ -54,6 +54,16 @@ pub fn Source.at(crew_root: str) -> Source {
     Source { root: crew_root.clone(), archive: "$crew_root-journal-archive", inbox: false, probes: Map.new() }
 }
 
+/// A reading of the lanes under a crew root and archive the caller names.
+pub fn Source.over(root: str, archive: str) -> Source {
+    Source { root: root.clone(), archive: archive.clone(), inbox: false, probes: Map.new() }
+}
+
+/// `Source.new(home, true)` for a crew root the caller names.
+pub fn Source.for_inbox(root: str) -> Source {
+    Source { root: root.clone(), archive: "", inbox: true, probes: Map.new() }
+}
+
 /// The copy of a lane that answers for it.
 pub struct Found {
     pub lane: str
@@ -88,10 +98,9 @@ fn name_like(s: str, extra: bool) -> bool {
     true
 }
 
-/// Whether `s` is `dt-<lane>` itself (suffix 1), or a numbered archive of it.
-fn archive_suffix(s: str, lane: str) -> Option<f64> {
-    if s == "dt-$lane" { return .Some(1.0) }
-    let prefix = "dt-$lane.archive-"
+/// Whether `s` is a lane's own folder (suffix 1), or a numbered archive of it, which starts with `prefix`.
+fn archive_suffix(s: str, own: str, prefix: str) -> Option<f64> {
+    if s == own { return .Some(1.0) }
     if !s.starts_with(prefix) { return .None }
     let n = s[prefix.len()..s.len()].clone()
     if !positive(n) { return .None }
@@ -127,8 +136,10 @@ fn candidates(s: Source, lane: str, archive_names: Vec<str>, by_journal: bool) -
         let from_archive = r == 1
         let outer: Vec<Outer> = []
         if from_archive {
+            let own = "dt-$lane"
+            let numbered = "$own.archive-"
             for name in archive_names {
-                let .Some(suffix) = archive_suffix(name, lane) else { continue }
+                let .Some(suffix) = archive_suffix(name, own, numbered) else { continue }
                 let dir = std.path.join(std.path.join(roots[r], name), lane)
                 let path = std.path.join(dir, "task/journal.jsonl")
                 let at: Option<f64> = .None
@@ -167,7 +178,7 @@ fn members_ok(crew_file: std.json.Value) -> bool {
 }
 
 /// A lane file is read only when it resolves inside the lane.
-fn lane_json(dir: str, file: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+pub fn lane_json(dir: str, file: str) -> Option<std.json.Value> needs { std.sys.Fs } {
     let path = std.path.join(dir, file)
     if !crew.lane_core.within(dir, path) { return .None }
     crew.lane_core.read_value(path)
@@ -340,8 +351,8 @@ pub fn archived_copies(s: Source) -> Vec<Archived> needs { std.sys.Fs } fails { 
     out
 }
 
-/// The lanes the listing shows: live copies only, or every lane with `all`.
-pub fn list(mut s: Source, all: bool) -> Vec<Run> needs { std.sys.Fs, crew.run_pid.ProbeIo } fails { Unreadable } {
+/// The copy that answers for each live lane, or for every lane with `all`.
+pub fn found_lanes(s: Source, all: bool) -> Vec<Found> needs { std.sys.Fs } fails { Unreadable } {
     let found: Vec<Found> = []
     if all {
         let names = all_names(s)?
@@ -354,6 +365,12 @@ pub fn list(mut s: Source, all: bool) -> Vec<Run> needs { std.sys.Fs, crew.run_p
             if resolve_in(s, entry[3..entry.len()].clone(), .None) is .Some(one) { found.push(one) }
         }
     }
+    found
+}
+
+/// The lanes the listing shows: live copies only, or every lane with `all`.
+pub fn list(mut s: Source, all: bool) -> Vec<Run> needs { std.sys.Fs, crew.run_pid.ProbeIo } fails { Unreadable } {
+    let found = found_lanes(s, all)?
     let out: Vec<Run> = []
     for one in found {
         let run = summarize(mut s, one)
@@ -376,7 +393,7 @@ pub fn named(mut s: Source, lane: str) -> Option<Run> needs { std.sys.Fs, crew.r
 }
 
 /// A live lane folder, even one whose metadata is unreadable. `.None` only when it is proven absent.
-fn live_dir(s: Source, lane: str) -> Option<str> needs { std.sys.Fs } {
+pub fn live_dir(s: Source, lane: str) -> Option<str> needs { std.sys.Fs } {
     if !name_like(lane, false) { return .None }
     let dir = std.path.join(std.path.join(s.root, "dt-$lane"), lane)
     try {
@@ -414,7 +431,7 @@ fn blank(lane: str) -> Run {
 }
 
 /// The row `crew start` writes before the lane has a spec.
-fn start_locator(rows: Vec<std.json.Value>, lane: str) -> bool {
+pub fn start_locator(rows: Vec<std.json.Value>, lane: str) -> bool {
     rows.len() > 0 && crew.lane_core.is(rows[0], "event", "start-locator") && crew.lane_core.is(rows[0], "lane", lane)
 }
 
@@ -529,7 +546,7 @@ fn record_at(path: str) -> Option<crew.run_pid.Record> needs { std.sys.Fs } {
     }
 }
 
-fn lane_record(dir: str) -> Option<crew.run_pid.Record> needs { std.sys.Fs } {
+pub fn lane_record(dir: str) -> Option<crew.run_pid.Record> needs { std.sys.Fs } {
     let path = std.path.join(dir, "task/run.pid")
     if crew.lane_core.within(dir, path) { record_at(path) } else { .None }
 }
@@ -542,7 +559,7 @@ pub fn dead_run(dir: str, rows: Vec<std.json.Value>) -> bool needs { std.sys.Fs,
 }
 
 /// Whether nothing is at `path`, not even a dangling link.
-fn absent(path: str) -> bool needs { std.sys.Fs } {
+pub fn absent(path: str) -> bool needs { std.sys.Fs } {
     try {
         let _ = std.sys.Fs.stat(path)?
         false
@@ -723,7 +740,7 @@ fn add_link(mut links: Vec<str>, v: std.json.Value) {
 }
 
 /// The base branch runs a `ci-base-red` stop names.
-fn base_red_links(rows: Vec<std.json.Value>, last: u64) -> Vec<str> {
+pub fn base_red_links(rows: Vec<std.json.Value>, last: u64) -> Vec<str> {
     let links: Vec<str> = []
     if !crew.lane_core.is(rows[last], "event", "verdict") { return links }
     let .Some(found) = rows[last].get_view("observation") else { return links }

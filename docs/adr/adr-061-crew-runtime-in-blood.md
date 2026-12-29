@@ -18,12 +18,12 @@ Three programs outside the crew cannot move: `claude-agent-acp` and pi are Node 
    - claude: hooks are subcommands of the binary, and the runtime answers permission requests over ACP.
    - pi: one forwarder extension in TypeScript passes each tool call, tool result and tool run to the binary and applies the answer. It holds no rule and imports no crew module.
    - muse: the launch spec and the MCP server are Blood.
-4. **The visualizer server stays a small Node server.** It imports no crew module. It gets one-off answers by running the binary and streams and events from one long-running child, one JSON line per message.
+4. **The visualizer server stays a small Node server.** It imports no crew module. It keeps one long-running `crew serve` child, which gives it both one-off answers and events, one JSON line per message.
 5. **On-disk formats do not change.** Journals, `lean.json`, the project record and session files keep their shape, so a lane started by one runtime can be read by the other.
 6. **The work lands on `integration/blood`.** `main` takes crew changes with no limit meanwhile and is merged into the branch at each phase boundary.
 7. **Tests are Blood `test` blocks**, run by `blood test`. `npm test` runs them through `test/blood.test.mjs` and fails when the toolchain is missing.
 8. **The compiler version is pinned** in `blood/package.blood`, and CI installs that version by archive digest. An upgrade is its own change.
-9. **The zero-dependency rule carries over**: the binary uses the Blood standard library and nothing else. Tests may also use `pkg/verify`, from the toolchain's own repository, for the lane loop model. Any other package is its own decision. (Operator, 2026-12-29.)
+9. **The zero-dependency rule carries over**: the binary uses the Blood standard library and nothing else. Tests may also use `pkg/verify`, from the toolchain's own repository, for the lane loop model. Any other package is its own decision. (Operator, 2026-12-29.) The one exception: the binary may use Blood's own `watch` package, and `walk` and `git.config` which it brings, so `crew serve` can tell the visualizer that a journal changed. (Operator, 2026-12-29.)
 
 ## Not decided
 

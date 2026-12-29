@@ -343,7 +343,7 @@ fn checkout_of(from: str) -> Option<str> needs { std.sys.Fs } {
 /// The line the gates hook prints for `payload`, or `.None` for silence.
 pub fn pre_tool_use(payload: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
     if std.sys.Env.var("CREW_ROLE") is .Some(_) { return .None }
-    let .Some(value) = crew.bridges.claude.hook.parsed(payload) else { return .None }
+    let .Some(value) = crew.record_json.parse_read(payload) else { return .None }
     let .Some(cwd) = crew.bridges.claude.hook.text_field(value, "cwd") else { return .None }
     // A relative cwd names no checkout, as in Node.
     if !cwd.starts_with("/") { return .None }

@@ -1,0 +1,22 @@
+namespace crew.serve_tests
+
+fn ask(line: str) -> str needs { std.sys.Fs, std.sys.Clock, crew.run_pid.ProbeIo } {
+    let board = crew.lane_view.Board.new("/nonexistent/crew", "/nonexistent/archive")
+    let value: std.json.Value = .Null
+    try { value = std.json.Value.parse(line)? } catch { std.json.Bad { .. } => {
+            assert false
+        } }
+    let id: std.json.Value = if value.get_view("id") is .Some(found) { found.to_owned() } else { .Null }
+    let params: std.json.Value = if value.get_view("params") is .Some(found) { found.to_owned() } else { .Null }
+    let method = crew.lane_core.text(value, "method") ?? ""
+    crew.serve.answer(mut board, id, method, params)
+}
+
+test "an answer carries the request's id, and a refusal is not a missing lane" {
+    provide { std.sys.Host, std.sys.ProcSys, crew.run_pid.ProbeIo.Live } {
+        assert ask("{\"id\":7,\"method\":\"listRuns\",\"params\":{}}") == "{\"id\":7,\"result\":{\"runs\":[],\"sources\":{\"lean\":{\"readable\":true,\"absent\":null,\"runs\":0}},\"degraded\":false}}"
+        assert ask("{\"id\":8,\"method\":\"nope\",\"params\":{}}") == "{\"id\":8,\"error\":\"unknown method nope\"}"
+        assert ask("{\"id\":9,\"method\":\"journal\",\"params\":{\"repo_slug\":\"..\",\"task_slug\":\"a\"}}").contains("invalid repo_slug or task_slug")
+        assert ask("{\"id\":10,\"method\":\"seatSessions\",\"params\":{\"repo_slug\":\"x\",\"task_slug\":\"a\"}}").contains("\"status\":404,\"error\":\"not a lean lane\"")
+    }
+}

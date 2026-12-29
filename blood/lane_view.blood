@@ -1,0 +1,1410 @@
+/// The board's projection of lean lanes, from `crew/lean-source.mjs`: what each `/api/` route of the
+/// visualizer server says about a lane. Reading and folding stay with `crew.lane_source`.
+namespace crew.lane_view
+
+/// One answer of the liveness probe, kept for the board's memo window.
+pub struct Memo {
+    value: Option<bool>
+    at: i64
+    /// When it was last asked for, on the monotonic clock.
+    seen: u64
+}
+
+/// What is remembered between listings, and when the latest listing published into it began.
+pub struct Kept {
+    listed: u64
+    probes: Map<str, Memo>
+    settled: Map<str, Settled>
+}
+
+pub fn Kept.new() -> Kept {
+    Kept { listed: 0, probes: Map.new(), settled: Map.new() }
+}
+
+/// The summary of an archived lane, and the state of the files it was made from.
+struct Settled {
+    stamp: str
+    /// As JSON text, a fraction of the memory of the value.
+    run: str
+}
+
+/// Where the lanes are, and what the board remembers between requests: the liveness probes, and the
+/// summaries of archived lanes, whose journals no longer change. A listing keeps only what it met.
+pub struct Board {
+    pub root: str
+    pub archive: str
+    probes: Map<str, Memo>
+    /// The probes asked for since the last listing began.
+    asked: Vec<str>
+    settled: Map<str, Settled>
+    /// When the last listing began, or 0 while there is none that read every lane.
+    listed: u64
+}
+
+pub fn Board.new(root: str, archive: str) -> Board {
+    Board { root: root.clone(), archive: archive.clone(), probes: Map.new(), asked: [], settled: Map.new(), listed: 0 }
+}
+
+fn copied(from: Map<str, Memo>) -> Map<str, Memo> {
+    let out: Map<str, Memo> = Map.new()
+    for key in from.keys() {
+        if from.lookup(key) is .Some(memo) { out.insert(key.clone(), Memo { value: memo.value, at: memo.at, seen: memo.seen }) }
+    }
+    out
+}
+
+fn settled_in(from: Map<str, Settled>) -> Map<str, Settled> {
+    let out: Map<str, Settled> = Map.new()
+    for key in from.keys() {
+        if from.lookup(key) is .Some(one) { out.insert(key.clone(), Settled { stamp: one.stamp.clone(), run: one.run.clone() }) }
+    }
+    out
+}
+
+/// Takes over what another board of the same roots remembers.
+pub fn Board.recall(mut board: Board, kept: Kept) {
+    board.probes = copied(kept.probes)
+    board.settled = settled_in(kept.settled)
+}
+
+/// What this board remembers.
+pub fn Board.memo(board: Board) -> Kept {
+    Kept { listed: board.listed, probes: copied(board.probes), settled: settled_in(board.settled) }
+}
+
+/// What to remember after this board's listing, when others remembered `kept` meanwhile. A probe both
+/// hold is the proof of death or else the newer one. A probe one of them lacks is dropped only if the
+/// listing that lacks it began after the probe was last asked for. The summaries are those of the later
+/// listing.
+pub fn Board.merged(board: Board, kept: Kept) -> Kept {
+    let out = board.memo().probes
+    for key in board.probes.keys() {
+        let .Some(mine) = board.probes.lookup(key) else { continue }
+        if kept.probes.lookup(key) is .Some(other) {
+            let theirs = mine.value != .Some(false) && (other.value == .Some(false) || other.at > mine.at)
+            out.insert(key.clone(), Memo { value: if theirs { other.value } else { mine.value }, at: if theirs { other.at } else { mine.at }, seen: std.num.max(mine.seen, other.seen) })
+        } else if kept.listed > mine.seen {
+            let _ = out.remove(key)
+        }
+    }
+    for key in kept.probes.keys() {
+        let .Some(other) = kept.probes.lookup(key) else { continue }
+        if board.probes.lookup(key) is .None && board.listed <= other.seen {
+            out.insert(key.clone(), Memo { value: other.value, at: other.at, seen: other.seen })
+        }
+    }
+    let later = if board.listed >= kept.listed { settled_in(board.settled) } else { settled_in(kept.settled) }
+    Kept { listed: std.num.max(kept.listed, board.listed), probes: out, settled: later }
+}
+
+/// The filters of a run list. `since` and `until` are epoch milliseconds.
+pub struct Filters {
+    pub mode: Option<str>
+    pub status: Option<str>
+    pub since: Option<i64>
+    pub until: Option<i64>
+}
+
+fn source(board: Board) -> crew.lane_source.Source {
+    crew.lane_source.Source.over(board.root, board.archive)
+}
+
+fn get(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(found) { found.to_owned() } else { .Null }
+}
+
+fn string(value: str) -> std.json.Value {
+    .Str { value: value.clone() }
+}
+
+fn or_null(value: Option<str>) -> std.json.Value {
+    if value is .Some(s) { string(s) } else { .Null }
+}
+
+fn flag(value: bool) -> std.json.Value {
+    .Bool { value }
+}
+
+fn count(n: u64) -> std.json.Value {
+    std.json.Value.from_u64(n)
+}
+
+fn list(items: Vec<std.json.Value>) -> std.json.Value {
+    let owned = items.clone()
+    .List { items: move owned.items }
+}
+
+fn strings(values: Vec<str>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for value in values { out.push(string(value)) }
+    list(out)
+}
+
+fn filled(v: std.json.Value, key: str) -> Option<str> {
+    crew.lane_core.non_empty(v, key)
+}
+
+fn is(v: std.json.Value, key: str, want: str) -> bool {
+    crew.lane_core.is(v, key, want)
+}
+
+/// The elements of an array, or none.
+fn items(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if !v.is_array() { return out }
+    for i in 0..v.len() {
+        if v.at_view(i) is .Some(item) { out.push(item.to_owned()) }
+    }
+    out
+}
+
+/// An object's fields as they stand.
+fn pairs(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    let .Object { keys, values } = v else { return out }
+    for i in 0..keys.len() {
+        out.push((keys[i].clone(), values[i].clone()))
+    }
+    out
+}
+
+fn number(v: std.json.Value) -> Option<f64> {
+    let n = v.as_f64()?
+    if n >= 0.0 { .Some(n) } else { .None }
+}
+
+fn timeout_value(v: std.json.Value) -> Option<std.json.Value> {
+    let n = v.as_f64()?
+    if n > 0.0 && n <= 2147483647.0 && n == n.to_i64().to_f64() { .Some(v.clone()) } else { .None }
+}
+
+fn boundary_row(rows: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for row in rows {
+        if !is(row, "event", "start-locator") && !crew.journal_order.base_ci_check(row) { out.push(row.clone()) }
+    }
+    out
+}
+
+// ---- liveness ----
+
+fn alive(mut board: Board, record: crew.run_pid.Record, now: i64) -> Option<bool> needs { std.sys.Clock, crew.run_pid.ProbeIo } {
+    let identity = match record.identity.clone() {
+        .Absent => "absent",
+        .Unknown => "unknown",
+        .Known { boot, ticks } => "$boot:$ticks",
+    }
+    let started = if record.started_at is .Some(at) { "$at" } else { "" }
+    let key = "${record.pid}:$started:$identity"
+    board.asked.push(key.clone())
+    let seen = std.sys.Clock.now()
+    if board.probes.lookup(key) is .Some(known) {
+        let (value, at) = (known.value, known.at)
+        if value == .Some(false) || now - at < 60000 {
+            board.probes.insert(key, Memo { value, at, seen })
+            return value
+        }
+    }
+    let value = crew.run_pid.probe(record)
+    board.probes.insert(key, Memo { value, at: now, seen })
+    value
+}
+
+// ---- phases ----
+
+/// What the recordings and rows of one stage occurrence show.
+struct Evidence {
+    index: u64
+    end_index: Option<u64>
+    check_indices: Vec<std.json.Value>
+    envelope_indices: Vec<std.json.Value>
+    stop: Option<str>
+    cut: bool
+    rerun: bool
+}
+
+struct Phase {
+    name: str
+    status: str
+    /// Present only once an outcome is recorded.
+    reason: Option<std.json.Value>
+    checks: Vec<std.json.Value>
+    started_at: Option<str>
+    ended_at: Option<str>
+    role: Option<str>
+    turns: Vec<std.json.Value>
+    ci_checks: Option<std.json.Value>
+    recorded_start: bool
+    recorded_end: bool
+    started_here: bool
+    evidence: Evidence
+}
+
+struct Folded {
+    phases: Vec<Phase>
+    /// Indices into `phases` of the stages still open.
+    open: Vec<u64>
+    latest_stage: Option<str>
+}
+
+fn blank_phase(index: u64, name: str, status: str) -> Phase {
+    Phase {
+        name: name.clone(), status: status.clone(), reason: .None, checks: [], started_at: .None, ended_at: .None,
+        role: .None, turns: [], ci_checks: .None, recorded_start: false, recorded_end: false, started_here: false,
+        evidence: Evidence { index, end_index: .None, check_indices: [], envelope_indices: [], stop: .None, cut: false, rerun: false },
+    }
+}
+
+fn outcome_of(status: str, reason: std.json.Value) -> (str, std.json.Value) {
+    (status.clone(), reason.clone())
+}
+
+/// The status and reason a `stage-end` records.
+fn stage_outcome(outcome: std.json.Value) -> (str, std.json.Value) {
+    if filled(outcome, "status") is .Some(status) { return outcome_of(status, or_null(filled(outcome, "reason"))) }
+    if get(outcome, "code").as_f64() is .Some(code) { return outcome_of(if code != 0.0 { "failed" } else { "done" }, .Null) }
+    let halt = get(outcome, "halt")
+    if halt.is_object() { return outcome_of(filled(halt, "status") ?? "stopped", get(halt, "reason")) }
+    let held = get(outcome, "held")
+    if held.is_object() { return outcome_of("held", get(held, "reason")) }
+    if filled(outcome, "skippedOpenFindings") is .Some(_) { return outcome_of("skipped", string("The open-findings turn left the checked build unchanged.")) }
+    if get(outcome, "reused").as_bool() == .Some(true) { return outcome_of("pass", string("Reused a recorded review pass.")) }
+    let envelope = get(outcome, "envelope")
+    if envelope.is_object() {
+        let .Some(status) = filled(envelope, "status") else { return outcome_of("unknown", string("envelope records no status")) }
+        let details = get(envelope, "details")
+        if status != "done" { return outcome_of(status, .Null) }
+        return outcome_of(filled(details, "verdict") ?? (filled(details, "decision") ?? status.clone()), .Null)
+    }
+    let threw = get(outcome, "threw")
+    let quiet = threw.is_null() || threw.as_bool() == .Some(false) || threw.as_str() == .Some("") || threw.as_f64() == .Some(0.0)
+    if !quiet { return outcome_of("failed", string("stage threw")) }
+    outcome_of("unknown", string(if outcome.is_null() { "stage-end records no outcome" } else { "stage-end outcome records no status" }))
+}
+
+fn keep(mut out: std.json.ObjectBuilder, from: std.json.Value, key: str) {
+    if from.get_view(key) is .Some(found) { out.push(key, found.to_owned()) }
+}
+
+fn check_result(result: std.json.Value) -> std.json.Value {
+    if !result.is_object() { return .Null }
+    let out = std.json.object()
+    keep(mut out, result, "accepted")
+    keep(mut out, result, "status")
+    keep(mut out, result, "code")
+    if filled(result, "reason") is .Some(reason) { out.push("reason", string(reason)) }
+    let rows = get(result, "rows")
+    if rows.is_array() {
+        let shown: Vec<std.json.Value> = []
+        for row in items(rows) {
+            if !row.is_object() { continue }
+            let one = std.json.object()
+            one.push("file", get(row, "file"))
+            one.push("title", get(row, "title"))
+            one.push("proven", get(row, "proven"))
+            one.push("reason", get(row, "reason"))
+            shown.push(std.json.ObjectBuilder.finish(move one))
+        }
+        out.push("rows", list(shown))
+    }
+    let inner = get(result, "result")
+    if inner.is_object() {
+        let one = std.json.object()
+        keep(mut one, inner, "status")
+        out.push("result", std.json.ObjectBuilder.finish(move one))
+    }
+    std.json.ObjectBuilder.finish(move out)
+}
+
+fn check_of(row: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push("check", get(row, "check"))
+    out.push("result", check_result(get(row, "result")))
+    if is(row, "check", "ci") && filled(row, "action") is .Some(_) { out.push("action", get(row, "action")) }
+    if is(row, "check", "proof") {
+        if timeout_value(get(row, "timeoutMs")) is .Some(ms) { out.push("timeoutMs", ms) }
+        if timeout_value(get(row, "retryOfTimeoutMs")) is .Some(ms) { out.push("retryOfTimeoutMs", ms) }
+    }
+    if is(row, "check", "fast-check") && get(row, "retry").as_bool() == .Some(true) { out.push("retry", flag(true)) }
+    if is(row, "check", "outward-test") {
+        if filled(row, "measurementReason") is .Some(_) { out.push("measurementReason", get(row, "measurementReason")) }
+        if filled(row, "testReason") is .Some(_) { out.push("testReason", get(row, "testReason")) }
+    }
+    std.json.ObjectBuilder.finish(move out)
+}
+
+/// The last phase named `name`.
+fn named(phases: Vec<Phase>, name: str) -> Option<u64> {
+    let i = phases.len()
+    while i > 0 {
+        i -= 1
+        if phases[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+fn open_named(phases: Vec<Phase>, open: Vec<u64>, name: str) -> Option<u64> {
+    let i = open.len()
+    while i > 0 {
+        i -= 1
+        if phases[open[i]].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// `acp-seat-deadline` or `acp-permission-stall`, not part of a longer word.
+fn seat_cut(value: std.json.Value) -> bool {
+    let .Some(text) = value.as_str() else { return false }
+    for word in ["acp-seat-deadline", "acp-permission-stall"] {
+        let parts = text.split(word)
+        for i in 1..parts.len() {
+            if !word_end(parts[i - 1].clone()) && !word_start(parts[i].clone()) { return true }
+        }
+    }
+    false
+}
+
+fn word_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b == '-'
+}
+
+fn word_end(s: str) -> bool {
+    !s.is_empty() && word_byte(s.byte(s.len() - 1))
+}
+
+fn word_start(s: str) -> bool {
+    !s.is_empty() && word_byte(s.byte(0))
+}
+
+/// Whether the recording of the seat turn `row` names was run again.
+fn rerun(dir: str, row: std.json.Value) -> bool needs { std.sys.Fs } {
+    let .Some(role) = crew.lane_core.text(row, "role") else { return false }
+    let .Some(id) = filled(row, "id") else { return false }
+    if !crew.lane_source.role_name(role) { return false }
+    let role_dir = std.path.join(dir, "task/lean/$role")
+    if !crew.lane_core.within(dir, role_dir) { return false }
+    for turn in session_files(role_dir, role) {
+        if turn.id == id && turn.rank % 2 == 1 && regular(dir, std.path.join(role_dir, turn.file)) { return true }
+    }
+    false
+}
+
+fn regular(dir: str, path: str) -> bool needs { std.sys.Fs } {
+    if !crew.lane_core.within(dir, path) { return false }
+    try {
+        std.sys.Fs.stat(crew.lane_core.real(path)?)?.kind is .File
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Folds `rows` into stage occurrences. `active_since` is the index of the row that began the current
+/// pass; `reruns` holds the indices of seat rows whose recording was run again.
+fn fold(rows: Vec<std.json.Value>, indices: Vec<u64>, ci: Map<u64, std.json.Value>, active_since: u64, reruns: Vec<u64>) -> Folded {
+    let phases: Vec<Phase> = []
+    let open: Vec<u64> = []
+    let latest: Option<str> = .None
+    for n in 0..rows.len() {
+        let row = rows[n].clone()
+        let index = indices[n]
+        let at = crew.lane_core.row_time(row)
+        let stage = filled(row, "stage") ?? ""
+        let staged = !stage.is_empty()
+        let event = crew.lane_core.text(row, "event") ?? ""
+        let added: Option<Phase> = .None
+        if staged && event != "ci-progress" { latest = .Some(stage.clone()) }
+        if event == "stage-start" && staged {
+            let phase = blank_phase(index, stage, "running")
+            phase.started_at = at.clone()
+            open.push(phases.len())
+            added = .Some(phase)
+        } else if event == "stage-end" && staged {
+            let found: Option<u64> = .None
+            if open_named(phases, open, stage) is .Some(o) {
+                found = .Some(std.Vec.remove(mut open, o) ?? 0)
+            } else {
+                let i = phases.len()
+                while i > 0 && found is .None {
+                    i -= 1
+                    if phases[i].name == stage && phases[i].status == "running" { found = .Some(i) }
+                }
+            }
+            let (status, reason) = stage_outcome(get(row, "outcome"))
+            if found is .Some(i) {
+                phases[i].status = status
+                phases[i].reason = .Some(reason)
+                phases[i].ended_at = at.clone()
+                phases[i].recorded_end = true
+                phases[i].evidence.end_index = .Some(index)
+            } else {
+                let phase = blank_phase(index, stage, status)
+                phase.reason = .Some(reason)
+                phase.ended_at = at.clone()
+                added = .Some(phase)
+            }
+        } else if event == "envelope" && staged && filled(row, "role") is .Some(role) {
+            if named(phases, stage) is .Some(i) { phases[i].role = .Some(role.clone()) }
+        } else if event == "seat-turn" && staged && filled(row, "role") is .Some(role) {
+            if named(phases, stage) is .Some(i) {
+                let turn = std.json.object()
+                turn.push("role", string(role))
+                if number(get(row, "seconds")) is .Some(_) {
+                    turn.push("seconds", get(row, "seconds"))
+                    turn.push("reason", .Null)
+                } else {
+                    turn.push("seconds", .Null)
+                    turn.push("reason", string(filled(get(row, "unmeasured"), "seconds") ?? "seconds-malformed"))
+                }
+                phases[i].turns.push(std.json.ObjectBuilder.finish(move turn))
+            }
+        } else if event == "check" && staged {
+            if named(phases, stage) is .Some(i) {
+                phases[i].checks.push(check_of(row))
+            } else {
+                let phase = blank_phase(index, stage, "running")
+                phase.checks.push(check_of(row))
+                added = .Some(phase)
+            }
+        } else if event == "verdict" && staged && named(phases, stage) is .None {
+            added = .Some(blank_phase(index, stage, filled(row, "status") ?? "unknown"))
+        }
+        if added is .Some(phase) {
+            let one = phase.clone()
+            one.recorded_start = event == "stage-start"
+            one.recorded_end = event == "stage-end"
+            one.started_here = one.recorded_start && index >= active_since
+            phases.push(one)
+        }
+        let stopped = event == "verdict" && is(row, "status", "stopped")
+        let seat = event == "seat-turn" || event == "envelope"
+        if staged && (stopped || seat || event == "check") {
+            // An inner occurrence may already have ended while the outer one is still writing.
+            let target: Option<u64> = if open_named(phases, open, stage) is .Some(o) { .Some(open[o]) } else { named(phases, stage) }
+            if target is .Some(i) {
+                if event == "check" {
+                    phases[i].evidence.check_indices.push(count(index))
+                } else if stopped {
+                    phases[i].evidence.stop = .Some(filled(row, "reason") ?? "stopped")
+                } else if seat {
+                    let cut = if event == "seat-turn" {
+                        seat_cut(get(row, "stop_reason"))
+                    } else {
+                        let failure = get(row, "turnError")
+                        seat_cut(get(failure, "code")) || seat_cut(get(failure, "message"))
+                    }
+                    if cut { phases[i].evidence.cut = true }
+                    if reruns.contains(index) { phases[i].evidence.rerun = true }
+                    if event == "envelope" { phases[i].evidence.envelope_indices.push(count(index)) }
+                }
+            }
+        }
+        if ci.lookup(index) is .Some(checks) {
+            if named(phases, stage) is .Some(i) { phases[i].ci_checks = .Some(checks) }
+        }
+    }
+    let latest_stage: Option<str> = if open.len() > 0 { .Some(phases[open[open.len() - 1]].name.clone()) } else { latest }
+    Folded { phases, open, latest_stage }
+}
+
+/// The rows a stage fold reads, and the index of each in the journal.
+fn phase_rows(rows: Vec<std.json.Value>) -> (Vec<std.json.Value>, Vec<u64>) {
+    let out: Vec<std.json.Value> = []
+    let indices: Vec<u64> = []
+    for i in 0..rows.len() {
+        if is(rows[i], "event", "start-locator") || crew.journal_order.base_ci_check(rows[i]) { continue }
+        out.push(rows[i].clone())
+        indices.push(i)
+    }
+    (out, indices)
+}
+
+/// The seat whose turns each stage runs, from `crew/loop.mjs`.
+fn seat_stage(name: str) -> Option<str> {
+    if name == "plan" || name == "replan" { return .Some("planner") }
+    if name == "build" || name == "suite-repair" || name == "ci-repair" || name == "conflict" { return .Some("builder") }
+    if name == "review" || name == "outward-review" || name == "outward-check" { return .Some("reviewer") }
+    if name == "lead" { return .Some("lead") }
+    if name == "second-review" { return .Some("tech-lead") }
+    .None
+}
+
+fn phase_value(phase: Phase, id: u64) -> std.json.Value {
+    let out = std.json.object()
+    out.push("id", count(id))
+    out.push("name", string(phase.name))
+    out.push("status", string(phase.status))
+    if phase.reason is .Some(reason) { out.push("reason", reason.clone()) }
+    out.push("checks", list(phase.checks.clone()))
+    out.push("started_at", or_null(phase.started_at))
+    out.push("ended_at", or_null(phase.ended_at))
+    if phase.turns.len() > 0 { out.push("turns", list(phase.turns.clone())) }
+    if phase.ci_checks is .Some(checks) { out.push("ci_checks", checks.clone()) }
+    out.push("recorded_start", flag(phase.recorded_start))
+    out.push("recorded_end", flag(phase.recorded_end))
+    let role: Option<str> = if phase.role is .Some(recorded) { .Some(recorded.clone()) } else { seat_stage(phase.name) }
+    out.push("role", or_null(role))
+    out.push("kind", string(if role is .Some(_) { "seat" } else { "check" }))
+    std.json.ObjectBuilder.finish(move out)
+}
+
+/// What each stage occurrence shows, for a lane's journal detail.
+pub fn stage_evidence(dir: str, rows: Vec<std.json.Value>) -> std.json.Value needs { std.sys.Fs } {
+    let (kept, indices) = phase_rows(rows)
+    let reruns: Vec<u64> = []
+    for n in 0..kept.len() {
+        if (is(kept[n], "event", "seat-turn") || is(kept[n], "event", "envelope")) && rerun(dir, kept[n]) { reruns.push(indices[n]) }
+    }
+    let folded = fold(kept, indices, Map.new(), 0, reruns)
+    let out: Vec<std.json.Value> = []
+    for i in 0..folded.phases.len() {
+        let phase = folded.phases[i].clone()
+        let e = phase.evidence.clone()
+        let one = std.json.object()
+        one.push("id", count(i + 1))
+        one.push("started_at", or_null(phase.started_at))
+        one.push("ended_at", or_null(phase.ended_at))
+        one.push("status", string(phase.status))
+        one.push("index", count(e.index))
+        if e.end_index is .Some(at) { one.push("end_index", count(at)) }
+        if e.check_indices.len() > 0 { one.push("check_indices", list(e.check_indices.clone())) }
+        if e.stop is .Some(reason) { one.push("stop", string(reason)) }
+        if e.cut { one.push("cut", flag(true)) }
+        if e.rerun { one.push("rerun", flag(true)) }
+        if e.envelope_indices.len() > 0 { one.push("envelope_indices", list(e.envelope_indices.clone())) }
+        out.push(std.json.ObjectBuilder.finish(move one))
+    }
+    list(out)
+}
+
+// ---- CI ----
+
+struct Ci {
+    state: Option<str>
+    checks: std.json.Value
+    head: Option<str>
+    repair_round: u64
+    updated_at: Option<str>
+}
+
+struct CiFold {
+    ci: Option<Ci>
+    snapshots: Map<u64, std.json.Value>
+}
+
+fn objects(v: std.json.Value) -> std.json.Value {
+    if !v.is_array() { return .Null }
+    let out: Vec<std.json.Value> = []
+    for item in items(v) {
+        if item.is_object() { out.push(item.clone()) }
+    }
+    list(out)
+}
+
+/// `CHECK_REASONS` in `crew/checks.mjs` that a CI stop can carry.
+fn ci_stop(reason: str) -> bool {
+    ["ci-red", "ci-unmeasured", "ci-timeout", "ci-no-required-checks", "ci-base-red", "red-after-environment-rerun"].to_vec().contains(reason.clone())
+}
+
+fn summarize_ci(rows: Vec<std.json.Value>, state: Run) -> CiFold {
+    let (kept, indices) = phase_rows(rows)
+    let snapshots: Map<u64, std.json.Value> = Map.new()
+    let found = false
+    let settled = false
+    let ci = Ci { state: .None, checks: .Null, head: .None, repair_round: 0, updated_at: .None }
+    for n in 0..kept.len() {
+        let row = kept[n].clone()
+        if is(row, "event", "run-start") { settled = false }
+        if is(row, "event", "verdict") && (is(row, "status", "done") || is(row, "status", "stopped")) { settled = true }
+        let stage = crew.lane_core.text(row, "stage") ?? ""
+        if stage != "ci" && stage != "ci-repair" { continue }
+        let start = is(row, "event", "stage-start")
+        if start { settled = false }
+        if settled { continue }
+        found = true
+        let at = crew.lane_core.row_time(row)
+        if start {
+            if stage == "ci-repair" {
+                ci.state = .Some("repair")
+                ci.repair_round += 1
+                snapshots.insert(indices[n], ci.checks.clone())
+            } else {
+                ci.state = .Some("waiting")
+                ci.checks = .Null
+                ci.head = .None
+            }
+            ci.updated_at = at.clone()
+        } else if stage == "ci" {
+            let check_row = is(row, "event", "check") && is(row, "check", "ci")
+            let wait = check_row && (get(row, "action").is_null() || is(row, "action", "wait"))
+            let again = check_row && is(row, "action", "rerun") && is(get(row, "result"), "status", "green")
+            let outcome = get(row, "outcome")
+            let ended = is(row, "event", "stage-end") && ci.state != .Some("green") && ci.state != .Some("red")
+                && (is(outcome, "status", "green") || is(outcome, "status", "red"))
+            if is(row, "event", "ci-progress") || wait || again || ended {
+                let snapshot = if ended { outcome } else if wait { get(row, "result") } else { row.clone() }
+                let said = if wait || ended { crew.lane_core.text(snapshot, "status") ?? "" } else { "waiting" }
+                ci.state = if said == "waiting" || said == "green" || said == "red" { .Some(said) } else { .None }
+                ci.checks = objects(get(snapshot, "checks"))
+                ci.head = filled(snapshot, "head")
+                ci.updated_at = at.clone()
+                // Keep the measured failure on this phase until the rerun reports new checks.
+                if !again { snapshots.insert(indices[n], ci.checks.clone()) }
+            }
+        }
+    }
+    if found && state.status == "stopped" && state.reason is .Some(reason) && ci_stop(reason) && state.last is .Some(at) {
+        let last = rows[at].clone()
+        let observation = get(last, "observation")
+        ci.state = .Some(reason.clone())
+        ci.updated_at = crew.lane_core.row_time(last)
+        if filled(observation, "head") is .Some(head) { ci.head = .Some(head.clone()) }
+        if get(observation, "checks").is_array() { ci.checks = objects(get(observation, "checks")) }
+    }
+    if !state.running && (ci.state == .Some("waiting") || ci.state == .Some("repair")) { ci.state = .None }
+    CiFold { ci: if found { .Some(ci) } else { .None }, snapshots }
+}
+
+// ---- state ----
+
+struct Run {
+    last: Option<u64>
+    status: str
+    reason: Option<str>
+    running: bool
+    /// Whether the status is one a stop row records, so its summary and question apply.
+    stopped_by_row: bool
+    inferred_end: Option<str>
+    process_alive: Option<bool>
+}
+
+const DIED: str = "run-died: discovery does not establish when the run ended"
+
+fn run_state(mut board: Board, found: crew.lane_source.Found, journal: crew.journal.Read, now: i64) -> Run
+needs { std.sys.Fs, std.sys.Clock, crew.run_pid.ProbeIo } {
+    let state = crew.lane_source.journal_state(journal.rows)
+    let out = Run {
+        last: state.last, status: state.status.clone(), reason: state.reason.clone(), running: state.running,
+        stopped_by_row: state.status == "stopped", inferred_end: .None, process_alive: .None,
+    }
+    let failed = journal.error is .Some(_)
+    if failed || state.last is .None {
+        out.reason = if journal.error is .Some(error) { .Some(error.clone()) } else if journal.rows.len() > 0 {
+            .Some("task journal has no state rows")
+        } else if journal.skipped > 0 {
+            .Some("task journal has no readable rows")
+        } else {
+            .Some("task journal is empty")
+        }
+    }
+    if found.archived && out.running {
+        out.status = "stopped"
+        out.reason = .Some("archived-without-terminal-row")
+        out.running = false
+        out.inferred_end = .Some("the lane was archived without a terminal row")
+    }
+    if !found.archived && !failed && crew.journal_order.open_tail(journal.rows) {
+        if crew.lane_source.lane_record(found.dir) is .Some(record) {
+            out.process_alive = alive(mut board, record, now)
+            if out.process_alive == .Some(false) {
+                out.status = "stopped"
+                out.reason = .Some("run-died")
+                out.running = false
+                out.stopped_by_row = false
+                out.inferred_end = .Some(DIED)
+            }
+        }
+    }
+    out
+}
+
+// ---- the row ----
+
+/// The title line the run brief writes after its front matter.
+fn issue_title(brief: str) -> Option<str> {
+    let lines = brief.replace("\r\n", "\n").split("\n")
+    if lines.len() < 2 || lines[0] != "# Task" { return .None }
+    let i: u64 = 1
+    if lines[i].starts_with("<!-- crew:bound-issue #") && lines[i].ends_with(" -->") { i += 1 }
+    if i + 1 >= lines.len() || !lines[i].is_empty() || lines[i + 1].trim() != "---" { return .None }
+    let prefix = "Issue title: "
+    for j in i + 3..lines.len() {
+        if lines[j].trim() != "---" || j + 1 >= lines.len() { continue }
+        let line = lines[j + 1].clone()
+        if line.starts_with(prefix) && line.len() > prefix.len() {
+            let rest = line[prefix.len()..line.len()].clone()
+            let title = rest.trim().clone()
+            return if title.is_empty() { .None } else { .Some(title) }
+        }
+    }
+    .None
+}
+
+fn repo_part(s: str) -> bool {
+    if s.is_empty() || s == "." || s == ".." { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '_' || b == '.' || b == '-') { return false }
+    }
+    true
+}
+
+/// `owner/repo` in lower case.
+fn slug(owner: str, repo: str) -> Option<str> {
+    if repo_part(owner) && repo_part(repo) { .Some(std.text.lower("$owner/$repo")) } else { .None }
+}
+
+fn slug_of(text: str) -> Option<str> {
+    let parts = text.split("/")
+    if parts.len() == 2 { slug(parts[0], parts[1]) } else { .None }
+}
+
+/// The slug a project record folder names.
+fn record_slug(path: str) -> Option<str> {
+    let parts = path.replace("\\", "/").split("/")
+    let n = parts.len()
+    if n > 0 && parts[n - 1].is_empty() { n -= 1 }
+    if n < 5 || parts[n - 4] != "projects" || parts[n - 3] != "github.com" { return .None }
+    slug(parts[n - 2], parts[n - 1])
+}
+
+/// The slug a pull request's address names.
+fn pull_slug(url: str) -> Option<str> {
+    let parts = url.split("/")
+    let n = parts.len()
+    if n < 3 || parts[n - 2] != "pull" || !crew.lane_core.all_digits(parts[n - 1]) { return .None }
+    let remote = url[0..url.len() - parts[n - 1].len() - "/pull/".len()].clone()
+    let .Some(repo) = crew.onboard_record.github_repo(remote) else { return .None }
+    let named = repo.split("/")
+    slug(named[0], named[1])
+}
+
+fn usage_measured(usage: std.json.Value, fields: Vec<str>) -> Option<f64> {
+    let sum: f64 = 0.0
+    for field in fields {
+        sum += number(get(usage, field))?
+    }
+    .Some(sum)
+}
+
+/// The billed tokens of the subagent or advisor turns, or null when the rows name none.
+fn side_usage(rows: Vec<std.json.Value>, advisor: bool) -> std.json.Value {
+    let key = if advisor { "advisor_usage" } else { "subagent_usage" }
+    let total: u64 = 0
+    let measured: u64 = 0
+    let billed: f64 = 0.0
+    let fields = ["billed_input_tokens", "billed_output_tokens", "billed_cache_write_tokens", "billed_cache_read_tokens"].to_vec()
+    for row in rows {
+        if row.get_view(key) is .None { continue }
+        total += 1
+        let usage = if advisor {
+            get(get(row, key), "usage")
+        } else if get(row, key).is_object() && get(row, "usage_partial").as_bool() != .Some(true) {
+            get(row, "usage")
+        } else {
+            std.json.Value.Null
+        }
+        if usage_measured(usage, fields) is .Some(n) {
+            measured += 1
+            billed += n
+        }
+    }
+    if total == 0 { return .Null }
+    let out = std.json.object()
+    out.push("measured", count(measured))
+    out.push("total", count(total))
+    out.push("billed_tokens", if measured > 0 { std.json.Value.from_f64(billed) } else { .Null })
+    std.json.ObjectBuilder.finish(move out)
+}
+
+struct Usage {
+    metrics: std.json.Value
+    turns: std.json.Value
+    /// Why the token counts are unknown.
+    missing: Option<str>
+}
+
+fn usage_metrics(rows: Vec<std.json.Value>) -> Usage {
+    let sources = ["inputTokens", "outputTokens", "cachedReadTokens", "cachedWriteTokens"].to_vec()
+    let targets = ["billed_input_tokens", "billed_output_tokens", "billed_cache_read_tokens", "billed_cache_write_tokens"].to_vec()
+    let total: u64 = 0
+    let measured: u64 = 0
+    let why: Option<str> = .None
+    let sums: Vec<f64> = [0.0f64, 0.0f64, 0.0f64, 0.0f64].to_vec()
+    for row in rows {
+        if !is(row, "event", "seat-turn") { continue }
+        total += 1
+        let usage = get(row, "usage")
+        if usage_measured(usage, sources) is .Some(_) {
+            measured += 1
+            for i in 0..4 {
+                sums[i] += number(get(usage, sources[i])) ?? 0.0
+            }
+        } else if why is .None {
+            why = .Some(filled(get(row, "unmeasured"), "usage") ?? "usage-malformed")
+        }
+    }
+    let metrics = std.json.object()
+    for i in 0..4 {
+        metrics.push(targets[i], if total > 0 && why is .None { std.json.Value.from_f64(sums[i]) } else { .Null })
+    }
+    let turns: std.json.Value = .Null
+    if total > 0 {
+        let out = std.json.object()
+        out.push("measured", count(measured))
+        out.push("total", count(total))
+        turns = std.json.ObjectBuilder.finish(move out)
+    } else {
+        why = .Some("no seat-turn rows recorded")
+    }
+    Usage { metrics: std.json.ObjectBuilder.finish(move metrics), turns, missing: why }
+}
+
+struct Times {
+    started_at: Option<i64>
+    ended_at: Option<i64>
+    unmeasured_end: Option<str>
+}
+
+fn shown(ms: Option<i64>) -> std.json.Value {
+    if ms is .Some(at) { string(crew.lane_core.iso_text(at)) } else { .Null }
+}
+
+fn timing(rows: Vec<std.json.Value>, state: Run) -> Times {
+    let (kept, _) = phase_rows(rows)
+    let started: Option<i64> = .None
+    let last: Option<i64> = .None
+    let died = false
+    for row in kept {
+        let at: Option<i64> = if crew.lane_core.row_time(row) is .Some(_) { crew.lane_core.journal_ms(row) } else { .None }
+        if is(row, "event", "run-start") {
+            started = at
+            last = .None
+            died = false
+        } else if is(row, "event", "verdict") && is(row, "status", "stopped") && is(row, "reason", "run-died") {
+            died = true
+            last = .None
+        } else {
+            // Finish passes do not emit run-start. An operator decision or PR alone does not resume the run.
+            if died && (is(row, "event", "stage-start") || is(row, "event", "finish-ready")
+                || (is(row, "event", "verdict") && (is(row, "status", "done") || is(row, "status", "stopped")))) { died = false }
+            if !died && at is .Some(_) && !is(row, "event", "ci-progress") && !is(row, "event", "base-proof-discard") { last = at }
+        }
+    }
+    let unmeasured: Option<str> = if state.inferred_end is .Some(why) { .Some(why.clone()) } else if died { .Some(DIED) } else { .None }
+    Times { started_at: started, ended_at: if state.running || unmeasured is .Some(_) { .None } else { last }, unmeasured_end: unmeasured }
+}
+
+fn pending(rows: Vec<std.json.Value>, state: Run, failed: bool, tokens: Option<str>, times: Times) -> std.json.Value {
+    let start: Option<u64> = .None
+    for i in 0..rows.len() {
+        if is(rows[i], "event", "run-start") { start = .Some(i) }
+    }
+    let why = if failed || state.last is .None {
+        state.reason.clone() ?? ""
+    } else if times.unmeasured_end is .Some(unmeasured) {
+        unmeasured.clone()
+    } else if state.running {
+        "the lane is still open: no terminal row recorded"
+    } else if start is .Some(at) && at + 1 == rows.len() {
+        "the lane journal records no row after run-start"
+    } else {
+        "lean journal rows after run-start carry no timestamps"
+    }
+    let no_start = "the lane journal records no valid run-start time"
+    let out = std.json.object()
+    if times.ended_at is .None || times.started_at is .None {
+        out.push("duration_ms", string(if times.unmeasured_end is .None && times.started_at is .None { no_start } else { why.clone() }))
+    }
+    if times.ended_at is .None { out.push("ended_at", string(why)) }
+    out.push("last_heartbeat_at", string("lean lanes record no heartbeat"))
+    out.push("cost", string("lean lanes record no cost"))
+    out.push("mode", string("lean lanes record no mode"))
+    if tokens is .Some(reason) { out.push("tokens", string(reason)) }
+    if times.started_at is .None { out.push("started_at", string(no_start)) }
+    std.json.ObjectBuilder.finish(move out)
+}
+
+fn lean_roles(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let root = std.path.join(dir, "task/lean")
+    if !crew.lane_core.within(dir, root) { return out }
+    for name in crew.lane_core.dirs(root) {
+        let seat = std.path.join(root, name)
+        if crew.lane_core.is_dir(seat) && crew.lane_core.within(dir, seat) { out.push(name.clone()) }
+    }
+    out
+}
+
+fn has_role(members: Vec<(str, std.json.Value)>, role: str) -> bool {
+    for member in members {
+        if member.0 == role { return true }
+    }
+    false
+}
+
+fn tier_rank(tier: std.json.Value) -> i64 {
+    let name = tier.as_str() ?? ""
+    if name == "mechanical" { 0 } else if name == "build" { 1 } else if name == "judge" { 2 } else { -1 }
+}
+
+struct Crew {
+    members: Vec<(str, std.json.Value)>
+    tier: std.json.Value
+}
+
+/// `deriveMembers` in `crew/protocols.mjs`: the seats and tier a `tier-raised` row brought.
+fn derive(dir: str, members: std.json.Value, rows: Vec<std.json.Value>, tier: std.json.Value) -> Crew needs { std.sys.Fs } {
+    let out = Crew { members: crew.seat_value.entries(members), tier: tier.clone() }
+    let raised = false
+    for row in rows {
+        if !is(row, "event", "tier-raised") { continue }
+        raised = true
+        if tier_rank(get(row, "to")) > tier_rank(out.tier) { out.tier = get(row, "to") }
+        for (role, cell) in crew.seat_value.entries(get(row, "seats")) {
+            if crew.lane_source.role_name(role) && cell.is_object() && !(get(cell, "agent").is_null() && get(cell, "model").is_null()) && !has_role(out.members, role) {
+                out.members.push((role.clone(), crew.show.lean_member(cell)))
+            }
+        }
+    }
+    if raised {
+        for role in lean_roles(dir) {
+            if crew.lane_source.role_name(role) && !has_role(out.members, role) { out.members.push((role.clone(), crew.show.lean_member(.Null))) }
+        }
+    }
+    // A role named like an array index is listed first, wherever it was added.
+    let names: Vec<str> = []
+    for member in out.members { names.push(member.0.clone()) }
+    let listed: Vec<(str, std.json.Value)> = []
+    for at in crew.show_json.order(names) { listed.push((out.members[at].0.clone(), out.members[at].1.clone())) }
+    out.members = listed
+    out
+}
+
+/// The time of the newest recording of `role`, for a seat at work.
+fn activity(dir: str, role: str) -> std.json.Value needs { std.sys.Fs } {
+    if !crew.lane_source.role_name(role) { return .Null }
+    let role_dir = std.path.join(dir, "task/lean/$role")
+    if !crew.lane_core.within(dir, role_dir) { return .Null }
+    let newest: Option<i64> = .None
+    for turn in session_files(role_dir, role) {
+        let path = std.path.join(role_dir, turn.file)
+        if !crew.lane_core.within(dir, path) { continue }
+        try {
+            let stat = std.sys.Fs.stat(crew.lane_core.real(path)?)?
+            if stat.kind is .File {
+                let ms = stat.modified.ns / 1000000
+                if ms > (newest ?? ms - 1) { newest = .Some(ms) }
+            }
+        } catch {
+            std.sys.IoError { .. } => return .Null,
+        }
+    }
+    shown(newest)
+}
+
+fn summarize(mut board: Board, found: crew.lane_source.Found, now: i64) -> std.json.Value
+needs { std.sys.Fs, std.sys.Clock, crew.run_pid.ProbeIo } {
+    let journal = crew.journal.read(found.dir)
+    let rows = journal.rows.clone()
+    let spec = crew.lane_source.lane_json(found.dir, "task/lean.json") ?? std.json.Value.Null
+    let crew_file = crew.lane_source.lane_json(found.dir, "crew.json") ?? std.json.Value.Null
+    let seats_of = derive(found.dir, get(crew_file, "members"), rows, get(spec, "tier"))
+    let state = run_state(mut board, found, journal, now)
+    let status = state.status.clone()
+    let reason = state.reason.clone() ?? ""
+    let ci = summarize_ci(rows, state.clone())
+
+    // The death verdict of a run ends no pass: the stages it left open stay open until a later run.
+    let death: Option<u64> = .None
+    if state.last is .Some(at) && is(rows[at], "event", "verdict") && is(rows[at], "status", "stopped") && is(rows[at], "reason", "run-died") { death = .Some(at) }
+    let boundary: u64 = 0
+    for i in 0..rows.len() {
+        let row = rows[i].clone()
+        if is(row, "event", "run-start") || is(row, "event", "finish-ready")
+            || (is(row, "event", "verdict") && is(row, "status", "stopped") && death != .Some(i))
+            || (is(row, "event", "stage-start") && is(row, "stage", "republish-checkout"))
+            || (is(row, "event", "finish-decision") && !crew.journal_order.superseded_return(rows, i)) { boundary = i }
+    }
+    let (kept, indices) = phase_rows(rows)
+    let folded = fold(kept, indices, ci.snapshots, boundary, [])
+    let phases: Vec<std.json.Value> = []
+    for i in 0..folded.phases.len() {
+        phases.push(phase_value(folded.phases[i], i + 1))
+    }
+    let open_stages: Vec<std.json.Value> = []
+    let open_ids: Vec<std.json.Value> = []
+    let busy = std.json.object()
+    let listed: Vec<str> = []
+    for i in folded.open {
+        open_stages.push(string(folded.phases[i].name))
+    }
+    for i in 0..folded.phases.len() {
+        if !folded.open.contains(i) || !folded.phases[i].started_here { continue }
+        open_ids.push(count(i + 1))
+        let role: Option<str> = if folded.phases[i].role is .Some(recorded) { .Some(recorded.clone()) } else { seat_stage(folded.phases[i].name) }
+        if state.running && role is .Some(name) && !listed.contains(name) {
+            listed.push(name.clone())
+            busy.push(name, if has_role(seats_of.members, name) { activity(found.dir, name) } else { .Null })
+        }
+    }
+
+    let base: Option<u64> = .None
+    let published: Option<u64> = .None
+    let timed_out = false
+    for i in 0..rows.len() {
+        if crew.journal_order.base_ci_check(rows[i]) { base = .Some(i) }
+        if is(rows[i], "event", "pr") && get(rows[i], "pr").is_object() { published = .Some(i) }
+        if crew.lane_source.fast_check_timed_out(rows[i]) { timed_out = true }
+    }
+    let base_row = if base is .Some(i) { rows[i].clone() } else { std.json.Value.Null }
+    let publication = if published is .Some(i) { rows[i].clone() } else { std.json.Value.Null }
+    let pr = get(publication, "pr")
+    let usage = usage_metrics(rows)
+    let times = timing(rows, state.clone())
+
+    let seats: Vec<std.json.Value> = []
+    for (role, member) in seats_of.members {
+        let seat = std.json.object()
+        seat.push("role", string(role))
+        seat.push("agent", or_null(filled(member, "agent")))
+        seat.push("model", or_null(filled(member, "model")))
+        seat.push("transport", or_null(filled(member, "transport")))
+        seats.push(std.json.ObjectBuilder.finish(move seat))
+    }
+
+    let chain: Option<str> = .None
+    if status == "stopped" && reason == "lane-overlap" && state.last is .Some(at) {
+        if is(rows[at], "event", "verdict") && is(rows[at], "status", "stopped") && is(rows[at], "reason", "lane-overlap") {
+            chain = crew.lane_source.chain_guidance(rows, at)
+        }
+    }
+    let summary: Option<str> = .None
+    let question: Option<str> = .None
+    if state.stopped_by_row && state.last is .Some(at) {
+        let observation = get(rows[at], "observation")
+        question = filled(observation, "question")
+        let lead = get(observation, "lead")
+        summary = filled(if lead.is_object() { lead } else { get(observation, "envelope") }, "summary")
+    }
+    let decision: std.json.Value = .Null
+    if status == "ready-for-operator" {
+        for row in rows {
+            if is(row, "event", "finish-ready") { decision = or_null(crew.lane_core.row_time(row)) }
+        }
+    } else if status == "stopped" && state.inferred_end is .None && state.last is .Some(at) {
+        decision = or_null(crew.lane_core.row_time(rows[at]))
+    }
+
+    let latest = folded.latest_stage.clone()
+    let title: Option<str> = if get(spec, "brief").as_str() is .Some(brief) { issue_title(brief) } else { .None }
+    let closes = items(get(spec, "closes"))
+    let issue: std.json.Value = .Null
+    if closes.len() > 0 && closes[0].as_u64() is .Some(n) && n > 0 && n <= 9007199254740991 { issue = count(n) }
+    let project: Option<str> = .None
+    if crew.lane_core.text(spec, "projectDir") is .Some(path) { project = record_slug(path) }
+    if project is .None && crew.lane_core.text(pr, "url") is .Some(url) { project = pull_slug(url) }
+    if project is .None && crew.lane_core.text(base_row, "repository") is .Some(repository) { project = slug_of(repository) }
+
+    let lane = found.lane.clone()
+    let out = std.json.object()
+    out.push("source", string("lean"))
+    out.push("adw_id", string("lean:$lane"))
+    out.push("goal", string(lane))
+    out.push("repo_slug", string("dt-$lane"))
+    out.push("task_slug", string(lane))
+    out.push("latest_stage", or_null(latest))
+    out.push("open_stages", list(open_stages))
+    out.push("status", string(status))
+    out.push("reason", or_null(state.reason))
+    out.push("running", flag(state.running))
+    out.push("phases", list(phases))
+    out.push("seats", list(seats))
+    out.push("pr", pr.clone())
+    out.push("hand_finished", flag(is(publication, "actor", "operator") || get(publication, "handFinished").as_bool() == .Some(true)))
+    out.push("pr_actor", if published is .None { .Null } else if is(publication, "actor", "operator") { string("operator") } else { string("loop") })
+    out.push("stop_summary", or_null(if chain is .Some(guidance) { .Some(guidance.clone()) } else { summary }))
+    out.push("stop_question", or_null(if chain is .Some(_) { .None } else { question }))
+    out.push("suite_gate", get(spec, "suiteGate"))
+    out.push("activity_by_role", std.json.ObjectBuilder.finish(move busy))
+    out.push("open_phase_ids", list(open_ids))
+    out.push("process_alive", if state.process_alive is .Some(known) { flag(known) } else { .Null })
+    out.push("decision_at", decision)
+    out.push("max_outward_checks", count(5))
+    out.push("issue_title", or_null(title))
+    out.push("issue_number", issue)
+    out.push("project_slug", or_null(project))
+    if chain is .Some(_) { out.push("overlap_chained", flag(true)) }
+    if timed_out { out.push("warning", string("fast-check timeout")) }
+    if ci.ci is .Some(c) {
+        let one = std.json.object()
+        one.push("state", or_null(c.state))
+        one.push("checks", c.checks.clone())
+        one.push("head", or_null(c.head))
+        one.push("repair_round", count(c.repair_round))
+        one.push("max_repairs", count(2))
+        one.push("updated_at", or_null(c.updated_at))
+        one.push("timeout_ms", timeout_value(get(spec, "ciTimeoutMs")) ?? count(3600000))
+        out.push("ci", std.json.ObjectBuilder.finish(move one))
+    }
+    let base_ci: std.json.Value = .Null
+    if base is .Some(_) {
+        let one = std.json.object()
+        one.push("state", or_null(filled(base_row, "state")))
+        one.push("reason", or_null(filled(base_row, "reason")))
+        one.push("sha", or_null(filled(base_row, "baseCommit")))
+        one.push("recorded_at", or_null(crew.lane_core.row_time(base_row)))
+        one.push("override", flag(get(base_row, "override").as_bool() == .Some(true)))
+        base_ci = std.json.ObjectBuilder.finish(move one)
+    }
+    out.push("base_ci", base_ci)
+    out.push("base_ci_repository", or_null(filled(base_row, "repository")))
+    out.push("base_ci_branch", or_null(filled(base_row, "base")))
+    let links: Vec<str> = []
+    if status == "stopped" && reason == "ci-base-red" && state.last is .Some(at) { links = crew.lane_source.base_red_links(rows, at) }
+    out.push("base_red_links", strings(links))
+    out.push("archived", flag(found.archived))
+    out.push("journal_rows", count(rows.len()))
+    out.push("journal_skipped_malformed", count(journal.skipped))
+    out.push("journal_error", or_null(journal.error))
+    out.push("tier", or_null(if seats_of.tier.as_str() is .Some(t) && !t.trim().is_empty() { .Some(t.clone()) } else { .None }))
+    out.push("shape", or_null(filled(spec, "shape")))
+    out.push("mode", .Null)
+    out.push("started_at", shown(times.started_at))
+    out.push("ended_at", shown(times.ended_at))
+    let duration: std.json.Value = .Null
+    if times.started_at is .Some(from) && times.ended_at is .Some(to) { duration = std.json.Value.from_i64(to - from) }
+    out.push("duration_ms", duration)
+    out.push("last_heartbeat_at", .Null)
+    out.push("pending", pending(rows, state.clone(), journal.error is .Some(_), usage.missing, times.clone()))
+    out.push("metrics", usage.metrics.clone())
+    out.push("usage_turns", usage.turns.clone())
+    out.push("usage_subagents", side_usage(rows, false))
+    out.push("usage_advisor", side_usage(rows, true))
+    let ship = std.json.object()
+    ship.push("state", string("unmeasured"))
+    ship.push("reason", string(if pr.is_null() { "lean lanes record no ship state" } else { "pull request recorded; merge state is not recorded in the lane" }))
+    ship.push("stale", flag(false))
+    out.push("ship", std.json.ObjectBuilder.finish(move ship))
+    std.json.ObjectBuilder.finish(move out)
+}
+
+/// The identity, size and times of each file a summary is made from, and the roles recorded, which
+/// `derive` reads. `.None` when a file cannot be read or is a link, whose target can change unseen.
+fn stamp_of(dir: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let out = ""
+        for name in ["task/journal.jsonl", "task/lean.json", "crew.json"] {
+            let stat = std.sys.Fs.lstat(std.path.join(dir, name))?
+            if !(stat.kind is .File) { return .None }
+            out = "$out${stat.dev}:${stat.inode}:${stat.len}:${stat.modified.ns}:${stat.changed.ns} "
+        }
+        for role in lean_roles(dir) { out = "$out$role/" }
+        .Some(out)
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+/// The summary of `found`: the remembered one while the lane is archived and its files are unchanged.
+/// Only a run with a recorded end is remembered: one archived while open may still have a process.
+fn summary_of(mut board: Board, mut met: Map<str, Settled>, found: crew.lane_source.Found, now: i64) -> std.json.Value
+needs { std.sys.Fs, std.sys.Clock, crew.run_pid.ProbeIo } {
+    let stamp: Option<str> = if found.archived { stamp_of(found.dir) } else { .None }
+    let .Some(now_stamp) = stamp else { return summarize(mut board, found, now) }
+    if board.settled.lookup(found.dir) is .Some(kept) {
+        if kept.stamp == now_stamp {
+            let text = kept.run.clone()
+            met.insert(found.dir.clone(), Settled { stamp: now_stamp.clone(), run: text.clone() })
+            let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
+            if parsed is .Some(run) { return run }
+        }
+    }
+    let run = summarize(mut board, found, now)
+    if get(run, "running").as_bool() == .Some(false) && get(run, "process_alive").is_null() && !get(run, "ended_at").is_null() {
+        met.insert(found.dir.clone(), Settled { stamp: now_stamp, run: run.encode() })
+    }
+    run
+}
+
+/// Every lane the filters admit. A lane with no start time cannot be placed in a window.
+pub fn list_runs(mut board: Board, filters: Filters, now: i64) -> Vec<std.json.Value>
+needs { std.sys.Fs, std.sys.Clock, crew.run_pid.ProbeIo } fails { crew.lane_source.Unreadable } {
+    let out: Vec<std.json.Value> = []
+    let began = std.sys.Clock.now()
+    board.asked = []
+    // A listing that fails part of the way says nothing about the lanes it did not reach.
+    board.listed = 0
+    let met: Map<str, Settled> = Map.new()
+    for found in crew.lane_source.found_lanes(source(board), true)? {
+        let run = summary_of(mut board, mut met, found, now)
+        if filters.mode is .Some(_) { continue }
+        if filters.status is .Some(status) && !is(run, "status", status) { continue }
+        if filters.since is .Some(_) || filters.until is .Some(_) {
+            let .Some(text) = crew.lane_core.text(run, "started_at") else { continue }
+            let .Some(at) = crew.lane_core.iso_ms(text) else { continue }
+            if filters.since is .Some(since) && at < since { continue }
+            if filters.until is .Some(until) && at >= until { continue }
+        }
+        out.push(run)
+    }
+    forget_vanished(mut board)
+    board.settled = met
+    board.listed = began
+    out
+}
+
+/// A listing asks about every lane on disk, so an answer it did not ask for belongs to none.
+fn forget_vanished(mut board: Board) {
+    let kept: Map<str, Memo> = Map.new()
+    for key in board.asked {
+        if board.probes.lookup(key) is .Some(memo) { kept.insert(key.clone(), Memo { value: memo.value, at: memo.at, seen: memo.seen }) }
+    }
+    board.probes = kept
+}
+
+// ---- one lane ----
+
+/// What a request's identity names.
+pub struct Identified {
+    /// False when the identity is not a lean lane's at all.
+    pub lean: bool
+    pub lane: Option<crew.lane_source.Found>
+    pub error: Option<str>
+}
+
+/// All of `repo_slug`, `task_slug` and `adw_id` must name the same lane.
+pub fn identify(board: Board, repo_slug: str, task_slug: str, adw_id: str) -> Identified needs { std.sys.Fs } {
+    let prefixed = adw_id.starts_with("lean:")
+    let bare = !prefixed && adw_id.is_empty() && repo_slug.starts_with("dt-") && repo_slug == "dt-$task_slug"
+        && crew.lane_source.resolve(source(board), task_slug) is .Some(_)
+    if !prefixed && !bare { return Identified { lean: false, lane: .None, error: .None } }
+    let lane = if prefixed { adw_id[5..adw_id.len()].clone() } else { task_slug.clone() }
+    if lane != task_slug || repo_slug != "dt-$lane" {
+        return Identified { lean: true, lane: .None, error: .Some("lean identity does not match repo_slug and task_slug") }
+    }
+    let found = crew.lane_source.resolve(source(board), lane)
+    let error: Option<str> = if found is .None { .Some("no lean lane $lane") } else { .None }
+    Identified { lean: true, lane: found, error }
+}
+
+/// The object rows of a lane's journal, each with its place among them and its line in the file.
+pub fn journal_rows(journal: crew.journal.Read) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..journal.rows.len() {
+        let row = std.json.object()
+        for (key, value) in pairs(journal.rows[i]) {
+            if key != "index" && key != "line_number" { row.push(key, value.clone()) }
+        }
+        row.push("index", count(i))
+        row.push("line_number", count(journal.lines[i]))
+        out.push(std.json.ObjectBuilder.finish(move row))
+    }
+    out
+}
+
+fn file_word(s: str, dots: bool) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '-' || (dots && (b == '.' || b == '_'))) { return false }
+    }
+    true
+}
+
+/// `<prefix>.<role>.<turn>[.suffix]*.jsonl`
+fn session_file(name: str, role: str) -> Option<crew.show.Turn> {
+    if !name.ends_with(".jsonl") { return .None }
+    let stem = name[0..name.len() - 6].clone()
+    let parts = stem.split(".")
+    if parts.len() < 3 { return .None }
+    let k = parts.len() - 2
+    while k >= 1 {
+        let fits = parts[k] == role && crew.lane_core.all_digits(parts[k + 1])
+        for i in k + 2..parts.len() {
+            if !file_word(parts[i], false) { fits = false }
+        }
+        let prefix = parts[0].clone()
+        for i in 1..k {
+            prefix = "$prefix.${parts[i]}"
+        }
+        if fits && file_word(prefix, true) {
+            let repair = false
+            let again = false
+            let retry: f64 = 0.0
+            for i in k + 2..parts.len() {
+                let part = parts[i].clone()
+                if part == "repair" { repair = true }
+                if part == "rerun" { again = true }
+                if retry == 0.0 && part.starts_with("retry-") {
+                    let n = part[6..part.len()].clone()
+                    if crew.lane_core.all_digits(n) && !n.starts_with("0") { retry = crew.show.decimal(n) }
+                }
+            }
+            let rank: u64 = (if repair { 2 } else { 0 }) + (if again { 1 } else { 0 })
+            return .Some(crew.show.Turn { file: name.clone(), id: "$prefix.$role.${parts[k + 1]}", rel: "task/lean/$role/$name", turn: crew.show.decimal(parts[k + 1]), rank, retry })
+        }
+        k -= 1
+    }
+    .None
+}
+
+fn session_files(dir: str, role: str) -> Vec<crew.show.Turn> needs { std.sys.Fs } {
+    let out: Vec<crew.show.Turn> = []
+    for name in crew.lane_core.dirs(dir) {
+        if session_file(name, role) is .Some(turn) { out.push(turn) }
+    }
+    out.sort_by(crew.show.turn_order)
+    out
+}
+
+fn refused(role: str, lane: str) -> std.json.Value {
+    let out = std.json.object()
+    out.push("status", count(400))
+    out.push("error", string("${std.json.encode(role)} is not a member of lane $lane"))
+    std.json.ObjectBuilder.finish(move out)
+}
+
+/// The seat recordings of one role in turn order, read as they are.
+pub fn seat_sessions(found: crew.lane_source.Found, role: str) -> std.json.Value needs { std.sys.Fs } {
+    if !crew.lane_source.role_name(role) { return refused(role, found.lane) }
+    let crew_file = crew.lane_source.lane_json(found.dir, "crew.json") ?? std.json.Value.Null
+    let members = get(crew_file, "members")
+    if members.get_view(role) is .None {
+        let spec = crew.lane_source.lane_json(found.dir, "task/lean.json") ?? std.json.Value.Null
+        let derived = derive(found.dir, members, crew.journal.read(found.dir).rows, get(spec, "tier"))
+        if !has_role(derived.members, role) { return refused(role, found.lane) }
+    }
+    let role_dir = std.path.join(found.dir, "task/lean/$role")
+    let sessions: Vec<std.json.Value> = []
+    let errors: Vec<std.json.Value> = []
+    for turn in session_files(role_dir, role) {
+        let path = std.path.join(role_dir, turn.file)
+                let one = std.json.object()
+        one.push("file", string(turn.rel))
+        if !crew.lane_core.within(found.dir, path) {
+            one.push("error", string("recording resolves outside the lane"))
+            errors.push(std.json.ObjectBuilder.finish(move one))
+            continue
+        }
+        try {
+            one.push("raw", string(crew.lane_core.read_lossy(path)?))
+            sessions.push(std.json.ObjectBuilder.finish(move one))
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                one.push("error", string("unreadable: ${crew.journal.error_code(kind)}"))
+                errors.push(std.json.ObjectBuilder.finish(move one))
+            },
+        }
+    }
+    let absent: Option<str> = if sessions.len() > 0 { .None } else if errors.len() > 0 {
+        .Some("recordings exist but could not be read")
+    } else {
+        .Some("no $role recording under task/lean/$role")
+    }
+    let out = std.json.object()
+    out.push("status", count(200))
+    out.push("role", string(role))
+    out.push("sessions", list(sessions))
+    out.push("absent", or_null(absent))
+    if errors.len() > 0 { out.push("errors", list(errors)) }
+    out.push("source", string(if found.archived { "archive" } else { "live" }))
+    std.json.ObjectBuilder.finish(move out)
+}

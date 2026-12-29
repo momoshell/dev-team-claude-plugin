@@ -9,7 +9,7 @@ import {createAgentLibrary} from '../visualizer/server/agent-library.mjs'
 import {parseAgentFile,composeAgentFile,validateAgentFile} from '../visualizer/shared/agent-files.js'
 import {startServer} from '../visualizer/server/server.mjs'
 const definition=(instructions='Review the change and explain findings.')=>composeAgentFile({name:'reviewer',description:'Review code',metadata:'tools: Read, Grep\nmodel: sonnet\ncustom:\n  nested: true',instructions})
-function fixture(t) {const root=realpathSync(scratchDir('agent-library-'));t.after(()=>rmSync(root,{recursive:true,force:true}));mkdirSync(join(root,'home'));return {root,library:createAgentLibrary({checkout:root,home:join(root,'home'),env:{PATH:''}})}}
+function fixture(t) {const root=realpathSync(scratchDir('agent-library-'));t.after(()=>rmSync(root,{recursive:true,force:true}));mkdirSync(join(root,'home'));return {root,library:createAgentLibrary({checkout:root,home:join(root,'home'),env:{PATH:'',DEVTEAM_CREW_BIN:process.env.DEVTEAM_CREW_BIN}})}}
 test('agent files preserve unknown frontmatter and multiline instructions',()=>{
  const text=definition('First step.\n\nSecond step.\n');const parsed=parseAgentFile(text)
  assert.equal(composeAgentFile(parsed),text);assert.equal(validateAgentFile(text),null)
@@ -34,13 +34,13 @@ test('invalid names, symlinks and read-only libraries cannot write',t=>{
  mkdirSync(join(root,'agents'));writeFileSync(join(root,'original'),definition());symlinkSync(join(root,'original'),join(root,'agents/reviewer.md'))
  assert.equal(library.save({filename:'reviewer.md',text:definition('Damage'),expected_revision:null}).status,409)
  assert.equal(readFileSync(join(root,'original'),'utf8'),definition())
- const readonly=createAgentLibrary({checkout:root,writable:false,home:join(root,'home'),env:{PATH:''}})
+ const readonly=createAgentLibrary({checkout:root,writable:false,home:join(root,'home'),env:{PATH:'',DEVTEAM_CREW_BIN:process.env.DEVTEAM_CREW_BIN}})
  assert.equal(readonly.save({filename:'new.md',text:definition(),expected_revision:null}).status,409)
  assert.equal(existsSync(join(root,'new.md')),false)
 })
 test('HTTP local save validates origin, fields, revisions and large definition bodies',async t=>{
  const {root}=fixture(t)
- const {server}=startServer({port:0,host:'127.0.0.1',checkout:root,home:join(root,'home'),env:{PATH:''},feed:{},crewRoot:join(root,'crew-state')})
+ const {server}=startServer({port:0,host:'127.0.0.1',checkout:root,home:join(root,'home'),env:{PATH:'',DEVTEAM_CREW_BIN:process.env.DEVTEAM_CREW_BIN},feed:{},crewRoot:join(root,'crew-state')})
  await new Promise((resolve,reject)=>{server.once('listening',resolve);server.once('error',reject)})
  t.after(()=>new Promise(resolve=>{server.closeAllConnections();server.close(resolve)}))
  const base=`http://127.0.0.1:${server.address().port}`
@@ -69,7 +69,7 @@ test('linked library directory is refused, and HTTP installed-copy mode prevents
  assert.equal(library.save({filename:'reviewer.md',text:definition(),expected_revision:null}).status,409)
  assert.equal(existsSync(join(root,'elsewhere/reviewer.md')),false)
  const pluginRoot=join(root,'home/.claude/plugins/cache/example/1');mkdirSync(pluginRoot,{recursive:true})
- const {server}=startServer({port:0,host:'127.0.0.1',checkout:root,pluginRoot,home:join(root,'home'),env:{PATH:''},feed:{}})
+ const {server}=startServer({port:0,host:'127.0.0.1',checkout:root,pluginRoot,home:join(root,'home'),env:{PATH:'',DEVTEAM_CREW_BIN:process.env.DEVTEAM_CREW_BIN},feed:{}})
  await new Promise((resolve,reject)=>{server.once('listening',resolve);server.once('error',reject)})
  t.after(()=>new Promise(resolve=>{server.closeAllConnections();server.close(resolve)}))
  const base=`http://127.0.0.1:${server.address().port}`

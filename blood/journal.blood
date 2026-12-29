@@ -60,6 +60,8 @@ pub struct Read {
     pub lines: Vec<u64>
     /// The line of the first row that was counted as skipped.
     pub first_skipped: Option<u64>
+    /// The line of every row that was counted as skipped.
+    pub skipped_lines: Vec<u64>
     pub error: Option<str>
 }
 
@@ -86,6 +88,32 @@ pub fn error_code(kind: std.sys.IoKind) -> str {
     code(kind)
 }
 
+/// Node's message for a failed call that names no path, as a read or write of an open file:
+/// `CODE: description, op`, the description in libuv's words.
+pub fn bare_fault(kind: std.sys.IoKind, op: str) -> str {
+    let name = code(kind)
+    let what = match name {
+        "EACCES" => "permission denied",
+        "EPERM" => "operation not permitted",
+        "ENOENT" => "no such file or directory",
+        "EEXIST" => "file already exists",
+        "EISDIR" => "illegal operation on a directory",
+        "EIO" => "i/o error",
+        "ELOOP" => "too many symbolic links encountered",
+        "ENAMETOOLONG" => "name too long",
+        "EMFILE" => "too many open files",
+        "ENFILE" => "file table overflow",
+        "ENOMEM" => "not enough memory",
+        _ => crew.onboard_record.lower(std.sys.IoKind.message(kind)),
+    }
+    "$name: $what, $op"
+}
+
+/// Node's message for a failed file call: `CODE: description, op 'path'`.
+pub fn fault(kind: std.sys.IoKind, op: str, path: str) -> str {
+    "${bare_fault(kind, op)} '$path'"
+}
+
 /// The JSON object on one line, if the line holds one.
 fn object_in(line: str) -> Option<std.json.Value> {
     try {
@@ -101,7 +129,7 @@ fn object_in(line: str) -> Option<std.json.Value> {
 /// outside the lane is not read.
 pub fn read(dir: str) -> Read needs { std.sys.Fs } {
     let path = std.path.join(dir, "task/journal.jsonl")
-    let out = Read { rows: [], skipped: 0, lines: [], first_skipped: .None, error: .None }
+    let out = Read { rows: [], skipped: 0, lines: [], first_skipped: .None, skipped_lines: [], error: .None }
     try {
         if !crew.lane_core.within(dir, path) {
             let _ = std.sys.Fs.stat(crew.lane_core.real(path)?)?
@@ -117,6 +145,7 @@ pub fn read(dir: str) -> Read needs { std.sys.Fs } {
                 out.lines.push(number)
             } else {
                 out.skipped += 1
+                out.skipped_lines.push(number)
                 if out.first_skipped is .None { out.first_skipped = .Some(number) }
             }
         }

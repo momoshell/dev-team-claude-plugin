@@ -1,7 +1,7 @@
 async function request(path, options) {
   const response = await fetch(path, options)
   const data = await response.json()
-  if (!response.ok) throw new Error(data.error || `request failed (${response.status})`)
+  if (!response.ok) throw Object.assign(new Error(data.error || `request failed (${response.status})`), { data })
   return data
 }
 export const getHealth = (options) => request('/api/health', options)

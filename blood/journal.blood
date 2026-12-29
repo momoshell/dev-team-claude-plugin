@@ -21,6 +21,10 @@ pub fn rows(path: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { std.s
 pub struct Read {
     pub rows: Vec<std.json.Value>
     pub skipped: u64
+    /// The line in the file of each row, counted from one.
+    pub lines: Vec<u64>
+    /// The line of the first row that was counted as skipped.
+    pub first_skipped: Option<u64>
     pub error: Option<str>
 }
 
@@ -47,25 +51,38 @@ pub fn error_code(kind: std.sys.IoKind) -> str {
     code(kind)
 }
 
+/// The JSON object on one line, if the line holds one.
+fn object_in(line: str) -> Option<std.json.Value> {
+    try {
+        let row = std.json.Value.parse(line)?
+        if row.is_object() { .Some(row) } else { .None }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
 /// Every object row of the journal in the lane at `dir`, as `crew/lean-source.mjs` reads it: a blank
 /// line is skipped, any other line that is not an object is counted, and a journal that resolves
 /// outside the lane is not read.
 pub fn read(dir: str) -> Read needs { std.sys.Fs } {
     let path = std.path.join(dir, "task/journal.jsonl")
-    let out = Read { rows: [], skipped: 0, error: .None }
+    let out = Read { rows: [], skipped: 0, lines: [], first_skipped: .None, error: .None }
     try {
         if !crew.lane_core.within(dir, path) {
             let _ = std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?
             out.error = .Some("task journal resolves outside the lane")
             return out
         }
+        let number: u64 = 0
         for line in crew.lane_core.read_lossy(path)?.split("\n") {
+            number += 1
             if line.trim().is_empty() { continue }
-            try {
-                let row = std.json.Value.parse(line)?
-                if row.is_object() { out.rows.push(row) } else { out.skipped += 1 }
-            } catch {
-                std.json.Bad { .. } => { out.skipped += 1 },
+            if object_in(line) is .Some(row) {
+                out.rows.push(row)
+                out.lines.push(number)
+            } else {
+                out.skipped += 1
+                if out.first_skipped is .None { out.first_skipped = .Some(number) }
             }
         }
     } catch {

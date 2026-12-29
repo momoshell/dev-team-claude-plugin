@@ -48,7 +48,7 @@ const USAGE = [
   ['viz', '--bogus'], ['where', 'extra'], ['update', '--bogus'], ['update', '--force', '--force'],
 ]
 
-const PORTED = ['lanes', 'wait']
+const PORTED = ['lanes', 'wait', 'steps']
 
 // A node that only records that it was started.
 const trip = join(scratch, 'tripped')
@@ -78,8 +78,8 @@ async function main() {
   const task = dir('ported', '.crew', 'dt-one', 'one', 'task')
   file(join(task, '..', 'crew.json'), '{"members":{"planner":{"agent":"pi"}}}')
   file(join(task, 'lean.json'), '{"id":"one"}')
-  file(join(task, 'journal.jsonl'), '{"event":"verdict","stage":"build","status":"done"}\n')
-  for (const args of [['lanes'], ['wait', 'one']]) {
+  file(join(task, 'journal.jsonl'), `{"event":"verdict","stage":"build","status":"done","at":${Date.now() - 60_000}}\n`)
+  for (const args of [['lanes'], ['wait', 'one'], ['steps'], ['steps', '--json']]) {
     const env = { HOME: join(scratch, 'ported') }
     const node = run(process.execPath, [join(checkout, 'bin/crew.mjs'), ...args], { env })
     assert.equal(node.status, 0, String(node.stderr))

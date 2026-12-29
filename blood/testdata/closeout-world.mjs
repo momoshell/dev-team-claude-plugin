@@ -264,7 +264,17 @@ const cases = {
     compare('unreadable pgid', () => mkdirSync(join(laneDir, lane, 'seat-runtime/acp-seat-x/acp/builder/pgid'), { recursive: true }), [lane], /not proven/)
   },
   27() { seated(seat({ evidence: { kind: 'pgid', file: '/other' } }), /not proven stopped/, true); seated(seat({ phase: 'reserved' }), /not proven stopped/, true) },
-  28() { seated(seat(), /stopped seat builder/, false) },
+  28() {
+    seated(seat(), /stopped seat builder/, false)
+    // A seat that started just before the clocks went back, as `ps` prints it in local time.
+    env.TZ = 'Europe/Budapest'
+    const at = Date.parse('2026-10-24T23:30:00Z')
+    seated(then(() => {
+      write(join(home, 'bin/ps'), `#!/bin/sh\necho "$5 $5 Sun Oct 25 01:30:00 2026 ${join(laneDir, lane, 'seat-runtime/acp-seat-x/acp/builder/pgid')}"\n`)
+      chmodSync(join(home, 'bin/ps'), 0o755)
+    }, seat({ startedAt: at, at, owner: { pid: deadPid, startedAt: at } })), /stopped seat builder/, false)
+    env.TZ = 'UTC'
+  },
   29() { seated(seat({ owner: { pid: process.pid, startedAt: 1 } }), /not proven stopped/, true) },
   30() { seated(seat({ startedAt: 1, at: 2, owner: { pid: deadPid, startedAt: 1 } }), /not proven stopped/, true) },
   31() { compare('live pid', () => { rows(stopped); note('run.pid', `${process.pid}\n`) }, discard, /is not stopped/) },

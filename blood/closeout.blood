@@ -110,12 +110,6 @@ fn shown_value(v: std.json.Value, key: str) -> str {
 
 // ---- Git ----
 
-fn process_env() -> Vec<str> needs { std.sys.Env } {
-    let env: Vec<str> = []
-    for (key, value) in std.sys.Env.vars() { env.push("$key=$value") }
-    env
-}
-
 /// `checkpointGitEnv`, and no replace refs on a plain closeout.
 struct Git {
     plain: bool
@@ -479,8 +473,7 @@ needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { crew.r
         let named = common_dir(git, at)?
         if !named.starts_with("/") { fail refuse("git rev-parse did not name an absolute common directory") }
         commons = real_or(named)?
-        if !git.plain {
-        } else {
+        if git.plain {
             let origin = crew.leftovers.github_repo("${ask(git, at, ["remote", "get-url", "origin"].to_vec())?.trim()}")
             let parts = c.pr_url.split("/pull/")
             if origin is .None || origin != crew.leftovers.github_repo(parts[0].clone()) {
@@ -900,7 +893,7 @@ needs { std.sys.Fs, std.sys.Process, crew.run_pid.ProbeIo } fails { crew.run_die
 }
 
 fn pr_view(c_url: str, fields: str) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { crew.run_died.Refused } {
-    let out = exec("gh", ["pr", "view", c_url.clone(), "--json", fields.clone()].to_vec(), ".", process_env(), 60000000000)
+    let out = exec("gh", ["pr", "view", c_url.clone(), "--json", fields.clone()].to_vec(), ".", crew.leftovers.process_env(), 60000000000)
     let body = must("gh pr view", "gh", out, false)?
     try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => { fail refuse("gh pr view returned unparseable output") } }
 }

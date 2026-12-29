@@ -22,12 +22,10 @@ fn real(path: str) -> str needs { std.sys.Fs } {
 }
 
 fn output(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
-    let env: Vec<str> = []
-    for (name, value) in std.sys.Env.vars() { env.push("$name=$value") }
     let program = args[0].clone()
     let rest: Vec<str> = []
     for i in 1..args.len() { rest.push(args[i].clone()) }
-    let out = crew.leftovers.run_child(program, rest, ".", env, crew.leftovers.RunLimits { timeout_ns: 2000000000, max_stream_bytes: 4194304 })
+    let out = crew.leftovers.run_child(program, rest, ".", crew.leftovers.process_env(), crew.leftovers.RunLimits { timeout_ns: 2000000000, max_stream_bytes: 4194304 })
     if out.ok { out.stdout.clone() } else { "" }
 }
 

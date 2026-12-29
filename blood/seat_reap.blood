@@ -142,10 +142,11 @@ fn probe(record: Record) -> str needs { std.sys.Fs, std.sys.ProcSys } {
     if code == 0i32 || code == 1i32 { "alive" } else if code == 3i32 { "dead" } else { "unknown" }
 }
 
-/// Signals the group and returns the errno, or 0.
+/// Signals the group and returns the errno, or 0. A number no process can have is `EINVAL`.
 fn signal(pgid: i64, sig: i32) -> i32 needs { std.sys.ProcSys } {
+    if pgid > 2147483648 { return 22i32 }
     try {
-        let _ = std.sys.ProcSys.send_signal(0i32 - pgid.to_i32(), sig)?
+        let _ = std.sys.ProcSys.send_signal((0 - pgid).to_i32(), sig)?
         0i32
     } catch { std.os.Errno { code } => code }
 }
@@ -160,7 +161,9 @@ fn local_ms(month: str, day: str, clock: str, year: str) -> Option<i64> needs { 
     let dd = if day.len() == 1 { "0$day" } else { day.clone() }
     let ms = crew.lane_core.iso_ms("$year-$mm-${dd}T${clock}Z")?
     try {
-        .Some(ms - std.sys.Clock.zone_offset(std.time.Timestamp { ns: ms * 1000000 })? * 1000)
+        // The offset at the local time read as UTC can be the one of the other side of a clock change.
+        let near = ms - std.sys.Clock.zone_offset(std.time.Timestamp { ns: ms * 1000000 })? * 1000
+        .Some(ms - std.sys.Clock.zone_offset(std.time.Timestamp { ns: near * 1000000 })? * 1000)
     } catch {
         std.sys.IoError { .. } => .None,
     }
@@ -168,10 +171,8 @@ fn local_ms(month: str, day: str, clock: str, year: str) -> Option<i64> needs { 
 
 /// Whether `ps` shows the group's leader with the command and a start time the marker allows.
 fn leads(record: Record, marker: Marker) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
-    let env: Vec<str> = []
-    for (name, value) in std.sys.Env.vars() { env.push("$name=$value") }
     let args: Vec<str> = ["-ww", "-o", "pid=,pgid=,lstart=,command=", "-p", "${record.pgid}"].to_vec()
-    let out = crew.leftovers.run_child("ps", args, ".", env, crew.leftovers.RunLimits { timeout_ns: 1000000000, max_stream_bytes: 1048576 })
+    let out = crew.leftovers.run_child("ps", args, ".", crew.leftovers.process_env(), crew.leftovers.RunLimits { timeout_ns: 1000000000, max_stream_bytes: 1048576 })
     if !out.ok { return false }
     for line in out.stdout.split("\n") {
         let parts: Vec<str> = []

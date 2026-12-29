@@ -131,7 +131,8 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { crew.published_poin
     crew.published_points.trim(out.stdout)
 }
 
-fn process_env() -> Vec<str> needs { std.sys.Env } {
+/// The environment of this process as `NAME=value` entries.
+pub fn process_env() -> Vec<str> needs { std.sys.Env } {
     let env: Vec<str> = []
     for (key, value) in std.sys.Env.vars() {
         env.push("$key=$value")

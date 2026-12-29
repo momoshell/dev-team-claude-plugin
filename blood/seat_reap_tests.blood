@@ -89,6 +89,13 @@ test "alive pgid evidence under the acp policy makes reserve busy" { provide { s
     left_alive(false, "")?
 } }
 
+test "a pgid no process can have is unproven, even with a whole marker" { provide { std.sys.Host, std.sys.ProcSys, crew.run_pid.ProbeIo.Live } {
+    let tmp = std.test.TempDir.new()?
+    defer std.test.TempDir.close(move tmp) ?? ()
+    let dir = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?
+    for pgid in [2147483649i64, 4294967297, 9999999999] { unproven(dir, "$pgid", .Some(marker(dir, pgid, NOBODY, "")))? }
+} }
+
 test "invalid pgid values are unknown" { provide { std.sys.Host, std.sys.ProcSys, crew.run_pid.ProbeIo.Live } {
     for value in ["0", "-1", "1.5", "9007199254740992", ""] {
         unproven_in_scratch(value.clone(), .None)?

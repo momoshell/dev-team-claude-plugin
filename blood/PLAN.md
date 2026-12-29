@@ -89,7 +89,7 @@ Each row is one lane and one feature an operator can use end to end. Shared code
 
 | # | Feature | Replaces | Gate line |
 |---|---|---|---|
-| F1 | `crew-blood` accepts all 16 verbs. A ported verb runs in Blood. Every other verb is passed to `node bin/crew.mjs` with the same arguments, streams and exit code. `CREW_BLOOD_STRICT=1` refuses to pass through | `bin/crew.mjs` dispatch (158) | For each verb, usage errors match Node. In strict mode each unported verb is refused by name |
+| F1 | The Blood program is named `crew` and is built from `blood/` (decision D5). It accepts all 16 verbs. A ported verb runs in Blood. Every other verb is passed to `node bin/crew.mjs` with the same arguments, streams and exit code. `CREW_NO_NODE=1` refuses to pass through. Until F29 the `crew` on PATH stays the Node one, and the Blood one is run from its build path | `bin/crew.mjs` dispatch (158) | For each verb, usage errors match Node. With `CREW_NO_NODE=1` each unported verb is refused by name |
 
 ### Phase 2: reading lanes
 
@@ -156,7 +156,7 @@ Before a pi extension is ported, its brief names the seats that load it today. A
 |---|---|---|
 | F29 | `update` builds the binary and `where` reports it. Plugin manifests and CI ship it | `crew update` on a clean machine ends with a working `crew` |
 | F30 | Live trial: 20 lanes of this repository on the Blood runtime | Stops, rounds, tokens and lane time reported next to the last 20 Node lanes |
-| F31 | Delete the replaced Node modules and their tests. The pi forwarder is the only crew file left that an agent loads. Update the zero-dependency test, `README.md`, `crew/README.md`, `CLAUDE.md` and the skills. Merge to `main` | `CREW_BLOOD_STRICT=1` is the default and the suite is green |
+| F31 | Delete the replaced Node modules and their tests. The pi forwarder is the only crew file left that an agent loads. Update the zero-dependency test, `README.md`, `crew/README.md`, `CLAUDE.md` and the skills. Merge to `main` | The pass-through to Node is deleted and the suite is green |
 
 ## Order
 
@@ -196,18 +196,11 @@ The project record sets `verificationBoundary` to `drill`. The operator session 
 
 ## Decisions
 
-Closed:
-
 - **D1, 2026-12-29.** Everything lives in Blood, with one explicit bridge per agent. See Agent bridges.
+- **D5, 2026-12-29.** The binary is named `crew`. The name does not depend on the implementation.
+- **D4, 2026-12-29.** One epic, one epic and one milestone per phase, and one issue per feature, all filed on GitHub.
 - **D3, 2026-12-29.** `main` takes crew changes with no limit during the port. Everything is made ready on `integration/blood`. Measured on that day: 34 commits and 4,078 added source lines under `crew/`, `bin/` and `hooks/` in 7 days, with `loop.mjs` the most-changed file. If phase 6 cannot keep up with it, this decision is reopened at the F14 checkpoint.
 - **D2, 2026-12-29.** The visualizer server stays in Node and gets its data from the binary. A move to Blood can be looked at again after cutover.
-
-To close before filing:
-
-| # | Question | Recommendation |
-|---|---|---|
-| D4 | File an epic with one issue per feature, or start lanes from briefs alone? | An epic and issues, so each gate line has a home |
-| D5 | Name of the binary until cutover | `crew-blood`. It becomes `crew` in F31 |
 
 ## Blind spots
 

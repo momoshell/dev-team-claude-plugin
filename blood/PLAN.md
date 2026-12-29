@@ -23,14 +23,14 @@ The runtime is 94 source files and 26,912 lines under `crew/`, `bin/`, `hooks/`,
 |---|---|---|
 | Runtime under `crew/` and `bin/`, without the pi extensions and the claude seat hooks | 20,418 | Port |
 | `hooks/` and the three claude seat hooks | 939 | Port as subcommands of the binary |
-| Visualizer server | 1,293 | Decide after phase 6 (decision D2) |
+| Visualizer server | 1,293 | Stays in Node as a bridge. Its imports of crew code are replaced by calls to the binary (decision D2) |
 | pi extensions in TypeScript | 4,130 | Port. One forwarder file stays in TypeScript (see Agent bridges) |
 | `scripts/factory/prose-lint.mjs` | 132 | Stays. A skill runs it |
 | Svelte front end, skills, charters, docs | n/a | Stay |
 
-That is 25,487 lines to port, or 26,780 with the visualizer server.
+That is 25,487 lines to port.
 
-Node stays installed on every machine after the port, because `claude-agent-acp` and pi are Node programs. After cutover the only crew code that runs in Node is the pi forwarder.
+Node stays installed on every machine after the port, because `claude-agent-acp` and pi are Node programs. After cutover the only crew code that runs in Node is the pi forwarder and the visualizer server, and neither holds a crew rule.
 
 ## Agent bridges
 
@@ -41,6 +41,13 @@ Decided by momoshell on 2026-12-29 (decision D1): every rule and all logic live 
 | claude | Hooks are commands. Permission requests arrive over ACP | The hooks are subcommands of the binary and the runtime answers ACP. Nothing is loaded into the agent |
 | pi | Only an extension inside pi sees a tool call and can block it. pi 1.12.0 has no setting that runs a command on a tool call, and its RPC mode has no command to allow or refuse one | One forwarder extension in TypeScript. It sends each tool call, tool result and tool run to Blood and applies the answer. It holds no rule |
 | muse | Launch arguments and MCP servers | The launch spec and the MCP server are Blood |
+
+The visualizer server follows the same rule (decision D2, 2026-12-29). It stays a small Node server that serves the board and edits agent and skill files, code it shares with the Svelte front end. It imports no crew module. It talks to the binary over the child's standard input and output, one JSON line per message:
+
+- A one-off answer (lane list, lane detail, sessions, inbox): run the binary and read one JSON answer.
+- Streams and events: one long-running child. The server sends a line to subscribe and the binary sends a line per event, such as a journal change or a stopped lane.
+
+The message list is a contract. It starts with what the board uses today and grows one message at a time.
 
 Bridges live under `blood/bridges/<agent>/`. The pi extensions today import 13 Node modules directly. With the forwarder none of them has to stay.
 
@@ -141,7 +148,7 @@ Before a pi extension is ported, its brief names the seats that load it today. A
 | F25 | pi skeleton read in Blood | `skeletonread.ts` (668) | Same skeleton as the extension on its test inputs |
 | F26 | pi advisor in Blood | `advisor.ts`, `advisor-diff.ts`, `advisor-redaction.ts` (1,578) | Same consult decision and same redacted text as the extension on its test inputs |
 | F27 | pi `agent` tool in Blood. The forwarder registers the tool and passes each call to Blood | `subagent.ts` (714) | A child pi run returns the same result and usage rows as the extension |
-| F28 | Visualizer server (decision D2) | `visualizer/server` (1,293) | The existing server tests pass against the Blood server |
+| F28 | Visualizer bridge: the binary gives JSON answers and one event stream, and the Node server uses them in place of its crew imports | The server's imports of `lean-source`, `lane-core`, `inbox`, `peer-read`, `protocols` and `hooks/skill-gate` | The existing server tests pass with no import from `crew/` or `hooks/`. A journal change reaches the page |
 
 ### Phase 8: cutover
 
@@ -192,12 +199,12 @@ The project record sets `verificationBoundary` to `drill`. The operator session 
 Closed:
 
 - **D1, 2026-12-29.** Everything lives in Blood, with one explicit bridge per agent. See Agent bridges.
+- **D2, 2026-12-29.** The visualizer server stays in Node and gets its data from the binary. A move to Blood can be looked at again after cutover.
 
 To close before filing:
 
 | # | Question | Recommendation |
 |---|---|---|
-| D2 | Port the visualizer server? | Decide after phase 6. Nothing blocks on it |
 | D3 | While the port runs, does `main` keep taking crew changes? | Yes, with one catch-up lane per phase |
 | D4 | File an epic with one issue per feature, or start lanes from briefs alone? | An epic and issues, so each gate line has a home |
 | D5 | Name of the binary until cutover | `crew-blood`. It becomes `crew` in F31 |
@@ -207,6 +214,7 @@ To close before filing:
 - Linux is unrun until step 0.4.
 - No seat has written Blood. Models were not trained on it, and claude seats run with project instruction files disabled, so the brief must carry the rules.
 - `pkg/verify` is untried here.
+- Blood has no ready-made file watcher that was found. The event stream may have to check the journals on a timer.
 - The pi forwarder is unbuilt until step 0.8. Gating a pi tool call depends on it, because pi offers no other way to block one.
 - A test that times out leaves the children it started running, when they are in their own process group.
 - Blood's ownership checker "still accepts some unsafe programs" (its `SECURITY.md`).

@@ -31,6 +31,9 @@ pub enum Stop {
     LeadUnavailable, SeatUnmeasured, AuthenticationFailed, SeatEscalated, EnvelopeRefused, NoProgress,
     HeadMoved, PathsUnmeasured, DirtyWorktree, BaseRed, RebaseConflict, CommitFailed, FetchFailed,
     PushFailed, PrFailed, RunnerThrew,
+    /// A proof that could not be measured, under its own reason.
+    ProofTimeout, CleanupUnproven, BaseBuildUnmeasured, BaseReportMalformed, SetupFailed, InvalidInput,
+    InvalidProjectConfig, NotOnboarded, CommandTimeout, SpawnError, OutputLimit, Signalled, ExitNonzero, Cancelled,
 }
 
 pub fn Stop.reason(why: Stop) -> str {
@@ -51,7 +54,42 @@ pub fn Stop.reason(why: Stop) -> str {
         .PushFailed => "push-unmeasured",
         .PrFailed => "pr-unmeasured",
         .RunnerThrew => "runner-threw",
+        .ProofTimeout => "proof-timeout",
+        .CleanupUnproven => "cleanup-unproven",
+        .BaseBuildUnmeasured => "base-build-unmeasured",
+        .BaseReportMalformed => "base-report-malformed",
+        .SetupFailed => "setup-failed",
+        .InvalidInput => "invalid-input",
+        .InvalidProjectConfig => "invalid-project-config",
+        .NotOnboarded => "not-onboarded",
+        .CommandTimeout => "timeout",
+        .SpawnError => "spawn-error",
+        .OutputLimit => "output-limit",
+        .Signalled => "signal",
+        .ExitNonzero => "exit-nonzero",
+        .Cancelled => "cancelled",
     }
+}
+
+/// The stops only the proof stage takes.
+fn proof_stops() -> Vec<Stop> {
+    [Stop.ProofTimeout, Stop.CleanupUnproven, Stop.BaseBuildUnmeasured, Stop.BaseReportMalformed, Stop.SetupFailed, Stop.InvalidInput,
+        Stop.InvalidProjectConfig, Stop.NotOnboarded, Stop.CommandTimeout, Stop.SpawnError, Stop.OutputLimit, Stop.Signalled, Stop.ExitNonzero, Stop.Cancelled].to_vec()
+}
+
+/// The stop a proof's reason ends the lane in.
+pub fn proof_stop(reason: str) -> Stop {
+    if reason == "base-red" { return .BaseRed }
+    for stop in proof_stops() {
+        if stop.reason() == reason { return stop }
+    }
+    .RunnerThrew
+}
+
+fn proof_row() -> Row {
+    let stops = proof_stops()
+    for stop in [Stop.BaseRed, Stop.NoProgress, Stop.RunnerThrew] { stops.push(stop) }
+    row(.Proof, "proof", .Some(.Suite), .Some(.Build), stops, .None)
 }
 
 /// The seat a stage gives a turn to.
@@ -96,7 +134,7 @@ pub fn table() -> Vec<Row> {
         row(.BaseRebase, "rebase", .Some(.Build), .None, [.FetchFailed, .RebaseConflict, .DirtyWorktree, .RunnerThrew], .None),
         row(.Build, "build", .Some(.FastCheck), .Some(.Build), seat_stops([.HeadMoved, .PathsUnmeasured, .DirtyWorktree]), .Some(.Builder)),
         row(.FastCheck, "fast-check", .Some(.Proof), .Some(.Build), [.BaseRed, .NoProgress, .RunnerThrew], .None),
-        unported(.Proof, "proof", .Some(.Suite)),
+        proof_row(),
         unported(.Suite, "suite", .Some(.Review)),
         row(.Review, "review", .Some(.SecondReview), .Some(.Build), seat_stops([.PathsUnmeasured, .DirtyWorktree]), .Some(.Reviewer)),
         unported(.SecondReview, "second-review", .Some(.OutwardCheck)),

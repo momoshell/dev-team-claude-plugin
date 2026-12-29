@@ -41,7 +41,7 @@ pub fn refusal(spec: std.json.Value) -> Option<str> {
     if shape != "standard" { return .Some("unsupported shape \"$shape\"") }
     if crew.seat_value.has(spec, "resume") { return .Some("a paused run's continuation is not ported to the Blood loop") }
     if text(spec, "suiteGate") == "ci" { return .Some("suiteGate ci is not ported to the Blood loop") }
-    for key in ["fastChecks", "fastChecksTimeoutMs", "protectedPaths", "laneOverlapStop"] {
+    for key in ["fastChecks", "fastChecksTimeoutMs", "proofTimeoutMs", "protectedPaths", "laneOverlapStop"] {
         if crew.seat_value.has(spec, key) && !crew.onboard_record.valid_setting(key, at(spec, key)) { return .Some("invalid spec: $key is malformed") }
     }
     if crew.record_json.boolean(at(spec, "laneOverlapStop")) == .Some(true) { return .Some("laneOverlapStop is not ported to the Blood loop") }
@@ -88,7 +88,19 @@ struct Run {
     plan_path: str = ""
     subject: str = ""
     files: Option<Vec<str>> = .None
+    /// The plan's `details.tests`, which says whether a build has to name any.
     tests: std.json.Value = .Null
+    /// The tests the builder's latest return names.
+    named: Vec<std.json.Value> = []
+    /// The builder's starting commit, which is the proof's old source.
+    start: str = ""
+    /// What the last proof adds to the commit and to the PR.
+    measured_proof: Vec<str> = []
+    described_proof: Vec<str> = []
+    /// Every test proved in the lane, as `crew.proof.described` reads it.
+    proved: Vec<(str, str)> = []
+    /// The commits whose fast checks a proof has already run.
+    base_checked: Vec<str> = []
     notes: str = ""
     report: std.json.Value = .Null
     feedback: Vec<std.json.Value>
@@ -222,7 +234,8 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         let .Some(head) = crew.publish.head(run.checkout) else { return failed(.HeadMoved) }
         let before = crew.publish.snapshot(run.checkout)
         let request = base_request(run)
-        request.push(("testsRequired", .Bool { value: crew.seat_value.items(run.tests).len() > 0 }))
+        request.push(("testsRequired", .Bool { value: crew.proof.requires_tests(run.tests) }))
+        run.start = head.clone()
         let scope: Vec<std.json.Value> = []
         if run.files is .Some(files) { for file in files { scope.push(string(file)) } }
         request.push(("filesInScope", std.json.Value.List { items: scope.items }))
@@ -251,7 +264,25 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
             run.notes = text(details, "notes")
             run.how = text(details, "summary")
             run.report = crew.record_json.object([("tests", at(details, "tests")), ("notes", at(details, "notes"))].to_vec())
-            return .Passed
+            // An earlier turn's names never stand in for this build.
+            run.named = crew.seat_value.items(at(details, "tests"))
+            run.measured_proof = ["- proof: unmeasured"].to_vec()
+            run.described_proof = ["Proof: unmeasured."].to_vec()
+            if run.named.len() > 0 { return .Passed }
+            if !crew.proof.requires_tests(run.tests) {
+                drop_proof_feedback(mut run)
+                run.measured_proof = ["- proof: none, no criterion is machine-checked"].to_vec()
+                run.described_proof = crew.proof.described(run.proved, [], "Proof: no criterion is machine-checked.")
+                return .Passed
+            }
+            let failure = object([("role", string("builder")), ("failure", string("proof-no-tests"))].to_vec())
+            if repeats(mut run, failure) {
+                run.observation = failure
+                return failed(.NoProgress)
+            }
+            drop_proof_feedback(mut run)
+            run.feedback = ahead("proof-no-tests", "Name at least one test in details.tests ({file, title}); the loop proves each red on the old source and green on the build, or green with base-package-absent or base-test-absent.", run.feedback)
+            return .Rework
         }
         if status == "insufficient" && !crew.seat_value.truthy(at(details, "gap")) && before != .Some(tree.clone()) && run.progressed < MAX_PROGRESS_TURNS {
             run.progressed += 1
@@ -275,6 +306,67 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         return failed(.LeadUnavailable)
     }
     failed(.RunnerThrew)
+}
+
+fn drop_proof_feedback(mut run: Run) {
+    let others: Vec<std.json.Value> = []
+    for item in run.feedback {
+        if text(item, "id") != "proof-no-tests" && text(item, "id") != "proof-unproven" { others.push(item.clone()) }
+    }
+    run.feedback = others
+}
+
+/// Whether this failure was seen before; it is kept either way.
+fn repeats(mut run: Run, failure: std.json.Value) -> bool {
+    let seen = std.json.encode(failure)
+    if run.failures.contains(seen) { return true }
+    run.failures.push(seen)
+    false
+}
+
+/// Proves the latest build's named tests. It writes its own stage rows, and none when no test is named.
+fn proof(mut run: Run) -> crew.r#loop.Event
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
+fails { std.sys.IoError } {
+    if run.named.len() == 0 { return .Passed }
+    let input = crew.proof.Input { cwd: run.lane.cwd.clone(), base: run.start.clone(), tests: run.named.map({ one => one.clone() }), spec: run.lane.spec.clone(), root: run.lane.root.clone() }
+    match crew.proof.stage(mut run.lane, input, mut run.base_checked) ? {
+        .Proved { measured, tests } => {
+            drop_proof_feedback(mut run)
+            run.measured_proof = measured
+            let current: Vec<str> = []
+            for (key, line) in tests {
+                current.push(key.clone())
+                let seen = false
+                for i in 0..run.proved.len() {
+                    let (other, _) = run.proved[i]
+                    if other == key {
+                        run.proved[i] = (key.clone(), line.clone())
+                        seen = true
+                    }
+                }
+                if !seen { run.proved.push((key.clone(), line.clone())) }
+            }
+            run.described_proof = crew.proof.described(run.proved, current, "Proof: unmeasured.")
+            .Passed
+        },
+        .Unproven { tests } => {
+            let failure = object([("role", string("builder")), ("failure", string("proof-unproven")), ("tests", tests.clone())].to_vec())
+            if repeats(mut run, failure) {
+                run.observation = failure
+                return failed(.NoProgress)
+            }
+            drop_proof_feedback(mut run)
+            let feedback: Vec<std.json.Value> = [object([("id", string("proof-unproven")), ("severity", string("must-fix")), ("summary", string("Named tests must be green on the build and red on the old source, or have base-package-absent or base-test-absent.")), ("tests", tests)].to_vec())].to_vec()
+            for item in run.feedback { feedback.push(item.clone()) }
+            run.feedback = feedback
+            .Rework
+        },
+        .Stopped { reason, observation } => {
+            run.observation = observation
+            failed(crew.r#loop.proof_stop(reason))
+        },
+    }
 }
 
 /// Runs one configured fast check in `dir`.
@@ -545,7 +637,8 @@ fails { std.sys.IoError } {
         run.observation = object([("paths", listed(paths)), ("busy", .Bool { value: false })].to_vec())
         return failed(.DirtyWorktree)
     }
-    let message = crew.publish.message(run.subject, "Source: ${std.json.encode(text(run.lane.spec, "source"))}", closes(run.lane.spec))
+    let body = "Source: ${std.json.encode(text(run.lane.spec, "source"))}\n\n## Measurements\n${std.text.join(run.measured_proof, "\n")}"
+    let message = crew.publish.message(run.subject, body, closes(run.lane.spec))
     match crew.publish.commit(run.checkout, run.passed, head, message) {
         .Commit { head } => {
             run.sha = head.clone()
@@ -585,7 +678,10 @@ fails { std.sys.IoError } {
     if run.sha.is_empty() { return failed(.PushFailed) }
     let plan = crew.lane_core.read_lossy(run.plan_path)?
     let title = crew.publish.without_issue_tokens(run.subject)
-    match crew.publish.publish(run.checkout, run.sha, title, pr_body(run.lane.spec, run.purpose, run.how, run.subject, run.notes, plan, run.kept, run.gaps, "task/builder-${run.build_turn}.json")) {
+    let checked: Vec<str> = []
+    for line in run.described_proof { checked.push(line.clone()) }
+    for gap in run.gaps { checked.push(gap.clone()) }
+    match crew.publish.publish(run.checkout, run.sha, title, pr_body(run.lane.spec, run.purpose, run.how, run.subject, run.notes, plan, run.kept, checked, "task/builder-${run.build_turn}.json")) {
         .Open { pr } => {
             run.pr = pr.url.clone()
             let found = crew.record_json.object([("number", std.json.Value.from_u64(pr.number)), ("url", string(pr.url)), ("state", string("OPEN")), ("headRefName", string(run.checkout.branch)), ("baseRefName", string(run.checkout.base))].to_vec())
@@ -621,7 +717,8 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         .Review => review(mut run)?,
         .Commit => commit(mut run)?,
         .Publish => publish(mut run)?,
-        .Proof | .Suite | .SecondReview | .OutwardCheck | .Lead | .Recheck | .Ci => .Passed,
+        .Proof => proof(mut run)?,
+        .Suite | .SecondReview | .OutwardCheck | .Lead | .Recheck | .Ci => .Passed,
     }
 }
 
@@ -635,7 +732,9 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         let row = crew.r#loop.find(rows, state.at)
         let name = rows[row].name.clone()
         let ported = rows[row].ported
-        crew.lean_turn.row(mut run.lane, "stage-start", .Some(name.clone()), [])
+        // The proof writes its own stage rows, one pair per attempt.
+        let own = state.at == .Proof
+        if !own { crew.lean_turn.row(mut run.lane, "stage-start", .Some(name.clone()), []) }
         let event = handle(mut run, state.at)?
         let outcome: std.json.Value = if !ported {
             crew.r#loop.not_ported()
@@ -646,7 +745,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
                 .Failed { why } => crew.record_json.object([("status", string("stopped")), ("reason", string(why.reason()))].to_vec()),
             }
         }
-        crew.lean_turn.row(mut run.lane, "stage-end", .Some(name.clone()), [("outcome", outcome)].to_vec())
+        if !own { crew.lean_turn.row(mut run.lane, "stage-end", .Some(name.clone()), [("outcome", outcome)].to_vec()) }
         let .Some(next) = crew.r#loop.step(rows, rounds, state, event) else { return .Some("runner-threw") }
         // A spent round bound stops between stages: name the seat that had no turn left.
         if next.ending == (crew.r#loop.Ending.Stopped { why: .LeadUnavailable }) && run.observation.is_null() {

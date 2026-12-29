@@ -39,12 +39,12 @@ fn after(stage: Stage) -> Option<Stage> {
 }
 
 fn may_rework(stage: Stage) -> bool {
-    stage == .Build || stage == .FastCheck || stage == .Review
+    stage == .Build || stage == .FastCheck || stage == .Proof || stage == .Review
 }
 
-/// The seven steps that are not ported can only pass.
+/// The six steps that are not ported can only pass.
 fn passes_only(stage: Stage) -> bool {
-    stage == .Proof || stage == .Suite || stage == .SecondReview || stage == .OutwardCheck || stage == .Lead || stage == .Recheck || stage == .Ci
+    stage == .Suite || stage == .SecondReview || stage == .OutwardCheck || stage == .Lead || stage == .Recheck || stage == .Ci
 }
 
 /// Whether passing every remaining stage from `from` ends the run.

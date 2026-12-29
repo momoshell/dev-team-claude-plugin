@@ -263,8 +263,8 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let def = crew.seat_prompt.Definition { source: seat.source.clone(), charters: seat.charters.clone(), body: seat.body.clone() }
     let do_not_flag = if role == "reviewer" { guidelines(lane) } else { "" }
     let wait: Option<i64> = if seat.agent == "claude" { .Some(seat.wait_s) } else { .None }
-    // The shared text is Node's, which runs both; this loop does not yet.
-    "${crew.seat_prompt.render(request, lane.spec, def, section, do_not_flag, seat.agent, wait, prior)}\nProof and suite do not run in this lane, whatever is said above: the PR lists them as not run.\n"
+    // The shared text is Node's, which also runs the suite; this loop does not run the suite yet.
+    "${crew.seat_prompt.render(request, lane.spec, def, section, do_not_flag, seat.agent, wait, prior)}\nThe suite does not run in this lane, whatever is said above: the PR lists it as not run.\n"
 }
 
 /// Appends one journal row. A row that cannot be written is counted and never changes the outcome.

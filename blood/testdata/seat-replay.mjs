@@ -5,7 +5,8 @@
 // without its answer, `answer-exit` answers it and leaves at once, `garbage` writes a line that is not
 // JSON, `vanish` removes the seat's runtime, and `refuse:<method>` answers that
 // method with an error. SEAT_LOG, when set, collects every line the agent was sent, after one line
-// naming the runtime it was launched with.
+// naming the runtime it was launched with. For the seat probe, SEAT_LAUNCHES collects each session's
+// model, and a model holding `probe-key` or `probe-limit` has its prompt refused.
 import { appendFileSync, readFileSync, rmSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 
@@ -22,7 +23,10 @@ const send = (frame) => process.stdout.write(`${JSON.stringify(frame.result ? { 
 const replies = new Map()
 const log = (line) => process.env.SEAT_LOG && appendFileSync(process.env.SEAT_LOG, `${line}\n`)
 log(`runtime ${process.env.CREW_CLAUDE_TURN_STATE}`)
+let model = ''
 async function play(method, id) {
+  const refused = model.includes('probe-key') ? 'authentication_failed' : model.includes('probe-limit') ? 'rate_limit' : null
+  if (method === 'session/prompt' && refused) return send({ jsonrpc: '2.0', id, error: { code: -32603, message: 'Internal error: Invalid API key', data: { errorKind: refused } } })
   if (method === 'session/prompt' && process.env.SEAT_MODE === 'silent') return
   if (method === 'session/prompt' && process.env.SEAT_MODE === 'exit') process.exit(3)
   if (process.env.SEAT_MODE === `refuse:${method}`) return send({ jsonrpc: '2.0', id, error: { code: -32603, message: 'no', data: { errorKind: 'authentication_failed' } } })
@@ -45,6 +49,10 @@ async function play(method, id) {
 createInterface({ input: process.stdin }).on('line', (line) => {
   log(line)
   const frame = JSON.parse(line)
+  if (frame.method === 'session/new') {
+    model = frame.params._meta?.claudeCode?.options?.model ?? ''
+    if (process.env.SEAT_LAUNCHES) appendFileSync(process.env.SEAT_LAUNCHES, `claude ${model}\n`)
+  }
   if (frame.method && frame.id !== undefined) play(frame.method, frame.id)
   else if (!frame.method) replies.get(frame.id)?.()
 }).on('close', () => process.exit(0))

@@ -98,9 +98,9 @@ needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, crew.run_pid.Prob
     }
 }
 
-/// `onboard` runs here. `--seats` is Node's own process, exactly as an unported verb is.
+/// `onboard` runs here, unless its roster needs a seat only Node can play.
 fn onboard(no_node: bool) -> u8
-needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, crew.run_pid.ProbeIo } {
+needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, std.sys.Random, crew.run_pid.ProbeIo } {
     let argv: Vec<str> = []
     try {
         let raw = std.os.args_bytes()
@@ -111,17 +111,13 @@ needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys
             return 1
         },
     }
-    if !no_node && crew.onboard.passes_through(argv) {
-        pass_through("onboard")
-    } else {
-        crew.onboard.verb(argv, no_node, crew.calibration.Budgets.new())
-    }
+    crew.onboard.verb(argv, no_node, crew.calibration.Budgets.new()) ?? pass_through("onboard")
 }
 
 const USAGE: str = "usage: crew seat-turn REQUEST.json\n       crew pi-turn MESSAGE PROGRAM [ARG...]\n       crew hook readonly|turn|scout|gates|readgate|fff"
 
 /// Where the seat's launch is built from: the runtime checkout, this folder and this environment.
-fn seat_host() -> crew.claude.Host needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+pub fn seat_host() -> crew.claude.Host needs { std.sys.Env, std.sys.Fs, std.sys.Process }
 fails { std.sys.IoError, crew.claude.Refused } {
     let found = try { node_script()? } catch {
         std.Malformed { .. } => fail crew.claude.refused("", "cannot find bin/crew.mjs: CREW_HOME is not UTF-8"),

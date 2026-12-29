@@ -96,9 +96,17 @@ fn alternatives(pattern: str) -> Option<Vec<str>> {
 pub fn glob(pattern: str, file: str) -> Option<bool> needs { std.sys.Fs } {
     if pattern.starts_with("!") || pattern.starts_with("#") { return .None }
     let .Some(choices) = alternatives(pattern) else { return .None }
-    // Node simplifies alternatives together, so one can change what another matches.
-    if choices.len() > 1 && pattern.contains("**") && (pattern.contains("/.") || pattern.contains("{.") || pattern.contains(",.") || pattern.starts_with(".")) {
-        return .None
+    // Node simplifies alternatives together, so a `**` in one can change what a dot name in another matches.
+    if choices.len() > 1 {
+        let globstar = false
+        let dotted = false
+        for choice in choices {
+            for part in choice.split("/") {
+                if part == "**" { globstar = true }
+                if part.starts_with(".") { dotted = true }
+            }
+        }
+        if globstar && dotted { return .None }
     }
     let hit = false
     for choice in choices {
@@ -122,7 +130,12 @@ fn plain_glob(pattern: str, file: str) -> Option<bool> needs { std.sys.Fs } {
         if part == "" || part == "." || part == ".." { return .None }
         if part == "**" { globstars += 1 }
         if part.starts_with(".") { dotted = true }
-        if fold && part.contains("*") && (!part.is_ascii() || file.contains("\u{212a}") || file.contains("\u{17f}")) { return .None }
+        if fold && part != "**" && part.contains("*") {
+            let low = crew.onboard_record.lower(part)
+            if !part.is_ascii() || (low.contains("k") && file.contains("\u{212a}")) || (low.contains("s") && file.contains("\u{17f}")) {
+                return .None
+            }
+        }
     }
     if globstars > 1 && dotted { return .None }
     .Some(path_match(parts, 0, file.split("/"), 0, fold))

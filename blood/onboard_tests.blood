@@ -211,6 +211,32 @@ test "a record claim is refused while its holder lives or is unreadable, and rec
     }
 }
 
+test "a stop that arrives before the rename leaves the old record and no other file" {
+    provide { std.sys.Host } {
+        provide { std.sys.ProcSys, std.sys.Signals.Test, crew.run_pid.ProbeIo.Live } {
+            let tmp = std.r#test.TempDir.with_prefix("onboard-stop-")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let root = std.sys.Fs.resolve(tmp.path())?
+            std.sys.Fs.make_dir_all("$root/dir")?
+            put("$root/dir/project.json", "old")?
+            let watcher = crew.child.stop_signals()?
+            defer std.sys.Signals.close(move watcher)?
+            std.sys.Signals.Test.inject(.Term)
+            let said = try {
+                crew.onboard_record.write("$root/dir", root, value(HASH_INPUT), 1, watcher)?
+                "written"
+            } catch {
+                crew.onboard_record.Failed { message } => message,
+                crew.onboard_record.Refusal { message, .. } => message,
+                _ => ?,
+            }
+            assert said == "cancelled"
+            assert std.sys.Fs.read_text("$root/dir/project.json")? == "old"
+            assert std.sys.Fs.list("$root/dir")?.len() == 1
+        }
+    }
+}
+
 /// Node's `crew` in the isolated environment of the comparison: only git, node, env and sh on PATH.
 fn node_crew(root: str, home: str, argv: Vec<str>) -> crew.checks.Run
 needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }

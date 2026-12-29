@@ -57,7 +57,7 @@ function act(prompt) {
     else if (mode.startsWith('proof') && mode !== 'proof-silent') {
       const body = mode === 'proof-unproven' ? 'assert.ok(true)' : mode === 'proof-timeout' ? 'return new Promise((done) => setTimeout(done, 60000))' : "assert.match(readFileSync(new URL('./a.txt', import.meta.url), 'utf8'), /^hello/)"
       writeFileSync(work + '/a.test.mjs', "import test from 'node:test'\\nimport assert from 'node:assert/strict'\\nimport { readFileSync } from 'node:fs'\\ntest('greets', () => { " + body + " })\\n")
-      envelope({ summary: 'added', tests: [{ file: 'a.test.mjs', title: 'greets' }], notes: 'built' })
+      envelope({ summary: 'added', tests: [{ file: 'a.test.mjs', title: 'greets' }], notes: 'built' , ...(mode === 'proof-mech' ? { subject: 'feat(greet): greet by hand' } : {}) })
     } else envelope({ summary: 'added', tests: [], notes: 'built', ...(mode.startsWith('mech') ? { subject: 'feat(greet): greet by hand' } : {}) })
     if (mode === 'stop-returned') { ready(); return 'hold' }
   } else {
@@ -454,4 +454,20 @@ for (const [mode, reason, turns, checks, changes] of [
     const body = readFileSync(join(lane.root, 'gh.log'), 'utf8')
     assert.ok(body.includes(`a.test.mjs: greets ${mode === 'proof' ? 'was red on the old source' : 'had its test file absent on the old source (base-test-absent)'}, green on the build.`), context())
   } else assert.equal(lane.git(lane.origin, 'for-each-ref', 'refs/heads/lane'), '', context())
+}
+
+// The proof and the suite in one lane: each build is proved before its suite, and both are in the commit and the PR.
+for (const [mode, tier, turns, steps] of [
+  ['proof-build', 'build', 'planner builder builder reviewer', 'build proof suite suite-repair proof suite review'],
+  ['proof-mech', 'mechanical', 'builder builder', 'build proof suite suite-repair proof suite'],
+]) {
+  const lane = world(mode)
+  const got = ran(lane, { tier, ...suite('red-once') })
+  assert.equal(got.result.reason, null, got.context)
+  assert.equal(got.turns, turns, got.context)
+  assert.equal(got.rows.filter((row) => row.event === 'stage-start' && ['build', 'suite-repair', 'proof', 'suite', 'review'].includes(row.stage)).map((row) => row.stage).join(' '), steps, got.context)
+  const none = tier === 'mechanical' ? '\n- Review: none, mechanical lane, not reviewed.' : ''
+  assert.ok(lane.git(lane.origin, 'log', '-1', '--format=%B', 'lane').includes(`\n## Measurements\n- proof: a.test.mjs "greets": red on the old source, green on the build\n- Suite: green; exit 0; node suite.cjs red-once.${none}\n`), got.context)
+  assert.match(got.made(), /greets was red on the old source, green on the build\.\n[^]*\n- Suite: green; exit 0;/, got.context)
+  assert.doesNotMatch(lane.prompt('builder', tier === 'build' ? 2 : 1), /does not run in this lane/, got.context)
 }

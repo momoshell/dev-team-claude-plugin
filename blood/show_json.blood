@@ -1,7 +1,8 @@
-/// JSON as `JSON.parse` then `JSON.stringify` see it, for what `crew show` reads and prints: array
-/// index keys first, a repeated key in its first place with its last value, numbers in JavaScript's
-/// spelling, and lone surrogates kept. A lone surrogate is held as U+FDD0 and four hex digits, which
-/// `plain` turns into U+FFFD for text and `compact` and `pretty` into its escape.
+/// JSON as `JSON.parse` then `JSON.stringify` see it, for what `crew show` reads and prints and for
+/// the seat prompts and return checks: array index keys first, a repeated key in its first place with
+/// its last value, numbers in JavaScript's spelling, and lone surrogates kept. A lone surrogate is held
+/// as U+FDD0 and four hex digits, which `plain` turns into U+FFFD for text and `compact` and `pretty`
+/// into its escape.
 namespace crew.show_json
 
 /// The text is not JSON.
@@ -13,14 +14,34 @@ const MARK: u32 = 64976
 
 // shortcut: values nested deeper than `std.json` reads (256) are refused; `JSON.parse` has no bound.
 pub fn parse(text: str) -> std.json.Value fails { Bad } {
+    read(text, false, 256)?
+}
+
+/// `parse` for a seat's return: an overflowing number stays a number, held as
+/// `1e400` or `-1e400`, which `record_json.encode` writes as `null`. Malformed text fails with the
+/// message `JSON.parse` gives, which a repair prompt carries to the seat.
+// shortcut: 256 levels is the cap of `std.json`, so a deeper return is refused
+// even where Node would read it; lift it when the toolchain does.
+pub fn parse_seat(text: str) -> std.json.Value fails { Bad } {
+    read(text, true, 256)?
+}
+
+fn read(text: str, keep: bool, depth: u64) -> std.json.Value fails { Bad } {
     let out = std.bytes.Bytes.new()
-    let at = value(text, blank_end(text, 0), mut out)?
-    if blank_end(text, at) != text.len() { fail bad(at) }
-    try {
-        std.json.decode_value_bytes(out.view_of(), 256)?
-    } catch {
-        std.json.Bad { .. } => { fail bad(0) },
+    scan(text, keep, mut out) catch {
+        Bad { message } => { fail Bad { message: if keep { json_fault(text) } else { message.clone() } } },
     }
+    try {
+        std.json.decode_value_bytes(out.view_of(), depth)?
+    } catch {
+        std.json.Bad { .. } => { fail Bad { message: "JSON is nested deeper than $depth levels" } },
+    }
+}
+
+/// Writes the whole of `text` to `out` in its canonical spelling.
+fn scan(text: str, keep: bool, mut out: std.bytes.Bytes) fails { Bad } {
+    let at = value(text, blank_end(text, 0), keep, mut out)?
+    if blank_end(text, at) != text.len() { fail bad(at) }
 }
 
 fn bad(at: u64) -> Bad {
@@ -40,10 +61,10 @@ fn next_is(text: str, at: u64, want: u8) -> bool {
 }
 
 /// Writes the value at `at` to `out` in its canonical spelling and returns where it ends.
-fn value(text: str, at: u64, mut out: std.bytes.Bytes) -> u64 fails { Bad } {
+fn value(text: str, at: u64, keep: bool, mut out: std.bytes.Bytes) -> u64 fails { Bad } {
     if at >= text.len() { fail bad(at) }
     let first = text.byte(at)
-    if first == '{' { return object(text, at, mut out)? }
+    if first == '{' { return object(text, at, keep, mut out)? }
     if first == '[' {
         out.push_str("[")
         let i = blank_end(text, at + 1)
@@ -54,7 +75,7 @@ fn value(text: str, at: u64, mut out: std.bytes.Bytes) -> u64 fails { Bad } {
                 out.push_str(",")
                 i = blank_end(text, i + 1)
             }
-            i = blank_end(text, value(text, i, mut out)?)
+            i = blank_end(text, value(text, i, keep, mut out)?)
             comma = true
         }
         out.push_str("]")
@@ -73,7 +94,7 @@ fn value(text: str, at: u64, mut out: std.bytes.Bytes) -> u64 fails { Bad } {
             return at + word.len()
         }
     }
-    number(text, at, mut out)?
+    number(text, at, keep, mut out)?
 }
 
 struct Member {
@@ -81,7 +102,7 @@ struct Member {
     text: str
 }
 
-fn object(text: str, at: u64, mut out: std.bytes.Bytes) -> u64 fails { Bad } {
+fn object(text: str, at: u64, keep: bool, mut out: std.bytes.Bytes) -> u64 fails { Bad } {
     let members: Vec<Member> = []
     let places: Map<str, u64> = Map.new()
     let i = blank_end(text, at + 1)
@@ -96,7 +117,7 @@ fn object(text: str, at: u64, mut out: std.bytes.Bytes) -> u64 fails { Bad } {
         i = blank_end(text, string(text, i, mut key)?)
         if !next_is(text, i, ':') { fail bad(i) }
         let one = std.bytes.Bytes.new()
-        i = blank_end(text, value(text, blank_end(text, i + 1), mut one)?)
+        i = blank_end(text, value(text, blank_end(text, i + 1), keep, mut one)?)
         let written = std.sys.decode_utf8_lossy(one.view_of().to_vec())
         if places.lookup(key) is .Some(place) {
             members[place] = Member { key: key.clone(), text: written }
@@ -254,7 +275,7 @@ fn digits_end(text: str, from: u64) -> u64 {
     at
 }
 
-fn number(text: str, at: u64, mut out: std.bytes.Bytes) -> u64 fails { Bad } {
+fn number(text: str, at: u64, keep: bool, mut out: std.bytes.Bytes) -> u64 fails { Bad } {
     let i = at
     if next_is(text, i, '-') { i += 1 }
     let whole = digits_end(text, i)
@@ -275,7 +296,12 @@ fn number(text: str, at: u64, mut out: std.bytes.Bytes) -> u64 fails { Bad } {
     let n = try { std.num.parse_f64(text[at..i].clone())? } catch {
         std.Malformed { .. } => { fail bad(at) },
     }
-    out.push_str(spell(n))
+    let spelled = spell(n)
+    if keep && spelled == "null" {
+        out.push_str(if text.byte(at) == '-' { "-1e400" } else { "1e400" })
+    } else {
+        out.push_str(spelled)
+    }
     i
 }
 
@@ -380,4 +406,252 @@ pub fn compact(v: std.json.Value) -> str {
 /// `JSON.stringify(v, null, 2)`.
 pub fn pretty(v: std.json.Value) -> str {
     unmark(crew.record_json.encode(v, 2), true)
+}
+
+/// Where `JSON.parse` stops in a text: the UTF-16 units and the index of the next one.
+struct Scan {
+    units: Vec<u32>
+    /// The character each unit starts; empty for the second half of a pair.
+    pieces: Vec<str>
+    at: u64
+}
+
+/// The unit at the cursor, or `END`.
+fn peek(s: Scan) -> u32 {
+    if s.at < s.units.len() { s.units[s.at] } else { END }
+}
+
+const END: u32 = 0x110000
+
+fn skip_space(mut s: Scan) {
+    while peek(s) == 32 || peek(s) == 9 || peek(s) == 10 || peek(s) == 13 {
+        s.at += 1
+    }
+}
+
+fn digit(u: u32) -> bool {
+    u >= '0' && u <= '9'
+}
+
+fn hex_digit(u: u32) -> bool {
+    digit(u) || (u >= 'a' && u <= 'f') || (u >= 'A' && u <= 'F')
+}
+
+/// The text of the units `from..to`; half of a pair becomes U+FFFD, as it does when Node writes it.
+fn from_units(s: Scan, from: u64, to: u64) -> str {
+    let out = ""
+    let i = from
+    while i < to {
+        let u = s.units[i]
+        if u >= 0xD800 && u < 0xDC00 && i + 1 < to {
+            out.push(s.pieces[i])
+            i += 1
+        } else if u >= 0xD800 && u < 0xE000 {
+            out.push("\u{FFFD}")
+        } else {
+            out.push(s.pieces[i])
+        }
+        i += 1
+    }
+    out
+}
+
+/// V8's message with the place of the fault; lines end at CR, LF or CR LF.
+fn placed(s: Scan, what: str) -> str {
+    let line: u64 = 1
+    let column: u64 = 1
+    for i in 0..s.at {
+        let u = s.units[i]
+        column += 1
+        if u == 10 || (u == 13 && !(i + 1 < s.units.len() && s.units[i + 1] == 10)) {
+            line += 1
+            column = 1
+        }
+    }
+    let in_json = if what.ends_with("JSON") { "" } else { " in JSON" }
+    "$what$in_json at position ${s.at} (line $line column $column)"
+}
+
+/// V8's message for the unit at the cursor where nothing names what was expected.
+fn unexpected(s: Scan) -> str {
+    let u = peek(s)
+    if u == END { return "Unexpected end of JSON input" }
+    if digit(u) || u == '-' { return placed(s, "Unexpected number") }
+    if u == '"' { return placed(s, "Unexpected string") }
+    let len = s.units.len()
+    let whole = from_units(s, 0, len)
+    if whole == "NaN" || whole == "Infinity" || whole == "undefined" || whole == "[object Object]" { return "\"$whole\" is not valid JSON" }
+    let shown = "\"$whole\""
+    if len > 20 {
+        if s.at < 10 {
+            shown = "\"${from_units(s, 0, s.at + 10)}\"..."
+        } else if s.at + 10 >= len {
+            shown = "...\"${from_units(s, s.at - 10, len)}\""
+        } else {
+            shown = "...\"${from_units(s, s.at - 10, s.at + 10)}\"..."
+        }
+    }
+    "Unexpected token '${from_units(s, s.at, s.at + 1)}', $shown is not valid JSON"
+}
+
+/// Passes the string at the cursor, or says why it cannot.
+fn scan_string(mut s: Scan) -> Option<str> {
+    s.at += 1
+    loop {
+        let u = peek(s)
+        if u == END { return .Some(placed(s, "Unterminated string")) }
+        if u < 32 { return .Some(placed(s, "Bad control character in string literal")) }
+        s.at += 1
+        if u == '"' { return .None }
+        if u != '\\' { continue }
+        let e = peek(s)
+        if e == END { return .Some("Unexpected end of JSON input") }
+        // V8 calls a unit past Latin-1 a bad token, not a bad escape.
+        if e > 255 { return .Some(unexpected(s)) }
+        if e == 'u' {
+            for _ in 0..4 {
+                s.at += 1
+                if !hex_digit(peek(s)) { return .Some(placed(s, "Bad Unicode escape")) }
+            }
+        } else if !(e == '"' || e == '\\' || e == '/' || e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't') {
+            return .Some(placed(s, "Bad escaped character"))
+        }
+        s.at += 1
+    }
+}
+
+fn scan_digits(mut s: Scan) -> bool {
+    let from = s.at
+    while digit(peek(s)) {
+        s.at += 1
+    }
+    s.at > from
+}
+
+fn scan_number(mut s: Scan) -> Option<str> {
+    if peek(s) == '-' { s.at += 1 }
+    if !digit(peek(s)) { return .Some(placed(s, "No number after minus sign")) }
+    if peek(s) == '0' {
+        s.at += 1
+        if digit(peek(s)) { return .Some(unexpected(s)) }
+    } else {
+        let _ = scan_digits(mut s)
+    }
+    if peek(s) == '.' {
+        s.at += 1
+        if !scan_digits(mut s) { return .Some(placed(s, "Unterminated fractional number")) }
+    }
+    if peek(s) == 'e' || peek(s) == 'E' {
+        s.at += 1
+        if peek(s) == '+' || peek(s) == '-' { s.at += 1 }
+        if !scan_digits(mut s) { return .Some(placed(s, "Exponent part is missing a number")) }
+    }
+    .None
+}
+
+/// Passes a member name and its colon.
+fn scan_name(mut s: Scan, expected: str) -> Option<str> {
+    skip_space(mut s)
+    if peek(s) != '"' { return .Some(placed(s, expected)) }
+    if scan_string(mut s) is .Some(why) { return .Some(why) }
+    skip_space(mut s)
+    if peek(s) != ':' { return .Some(placed(s, "Expected ':' after property name")) }
+    s.at += 1
+    .None
+}
+
+/// The message `JSON.parse` gives for a text it rejects. The open containers are kept on a list, so
+/// depth costs no stack.
+pub fn json_fault(text: str) -> str {
+    let s = Scan { units: [], pieces: [], at: 0 }
+    let byte: u64 = 0
+    for c in text.chars() {
+        let end = byte + 1
+        while end < text.len() && !text.is_char_boundary(end) {
+            end += 1
+        }
+        s.pieces.push(text[byte..end].clone())
+        byte = end
+        if c >= 0x10000 {
+            s.pieces.push("")
+            s.units.push(0xD800 + (c - 0x10000) / 0x400)
+            s.units.push(0xDC00 + (c - 0x10000) % 0x400)
+        } else {
+            s.units.push(c + 0)
+        }
+    }
+    let open: Vec<u32> = []
+    loop {
+        skip_space(mut s)
+        let u = peek(s)
+        if u == '{' {
+            s.at += 1
+            skip_space(mut s)
+            if peek(s) != '}' {
+                if scan_name(mut s, "Expected property name or '}'") is .Some(why) { return why }
+                open.push('}')
+                continue
+            }
+            s.at += 1
+        } else if u == '[' {
+            s.at += 1
+            skip_space(mut s)
+            if peek(s) != ']' {
+                open.push(']')
+                continue
+            }
+            s.at += 1
+        } else if u == '"' {
+            if scan_string(mut s) is .Some(why) { return why }
+        } else if digit(u) || u == '-' {
+            if scan_number(mut s) is .Some(why) { return why }
+        } else if u == 't' || u == 'f' || u == 'n' {
+            let word = if u == 't' { "true" } else if u == 'f' { "false" } else { "null" }
+            for i in 0..word.len() {
+                if peek(s) != word.byte(i).to_u32() { return unexpected(s) }
+                s.at += 1
+            }
+        } else {
+            return unexpected(s)
+        }
+        // A value ended: close what it completes, up to the next value.
+        loop {
+            skip_space(mut s)
+            if open.len() == 0 {
+                return if peek(s) == END { "Unexpected end of JSON input" } else { placed(s, "Unexpected non-whitespace character after JSON") }
+            }
+            let close = open[open.len() - 1]
+            if peek(s) == close {
+                s.at += 1
+                let _ = open.pop() ?? 0
+                continue
+            }
+            if peek(s) != ',' {
+                return placed(s, if close == '}' { "Expected ',' or '}' after property value" } else { "Expected ',' or ']' after array element" })
+            }
+            s.at += 1
+            if close == '}' {
+                if scan_name(mut s, "Expected double-quoted property name") is .Some(why) { return why }
+            }
+            break
+        }
+    }
+}
+
+/// Node's message for a failed filesystem call: the code, libuv's words for it, the call and the path.
+pub fn fs_fault(kind: std.sys.IoKind, call: str, path: str) -> str {
+    let code = crew.journal.error_code(kind)
+    let words = match code {
+        "EACCES" => "permission denied",
+        "EPERM" => "operation not permitted",
+        "ENOENT" => "no such file or directory",
+        "EIO" => "i/o error",
+        "ELOOP" => "too many symbolic links encountered",
+        "ENAMETOOLONG" => "name too long",
+        "EMFILE" => "too many open files",
+        "ENFILE" => "file table overflow",
+        "ENOMEM" => "not enough memory",
+        _ => std.sys.IoKind.message(kind),
+    }
+    "$code: $words, $call '$path'"
 }

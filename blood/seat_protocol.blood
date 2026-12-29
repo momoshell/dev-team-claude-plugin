@@ -1,0 +1,806 @@
+/// The check of what a seat returns: the envelope half of `crew/protocols.mjs`. Values come from
+/// `show_json.parse_seat`, and text is compared and printed as `show_json` holds it.
+namespace crew.seat_protocol
+
+pub struct Options {
+    pub archived: bool
+    pub prior: std.json.Value
+    pub outward_review: bool
+    pub outward_ids: Option<Vec<str>>
+}
+
+pub fn options() -> Options {
+    Options { archived: false, prior: std.json.Value.Null, outward_review: false, outward_ids: .None }
+}
+
+pub struct Checked {
+    pub envelope: std.json.Value
+    pub defects: Vec<str>
+    pub dropped: Option<Vec<str>>
+    pub outward_drops: Option<Vec<str>>
+}
+
+fn str_list(all: Vec<str>) -> std.json.Value {
+    let out: Vec<str> = []
+    for one in all {
+        let b = std.bytes.Bytes.new()
+        crew.record_json.push_string(mut b, one)
+        out.push(std.sys.decode_utf8_lossy(b.view_of().to_vec()))
+    }
+    std.json.Value.parse("[${std.text.join(out, ",")}]") catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+/// `JSON.stringify` of what Node's `validateEnvelope` returns.
+pub fn encode(r: Checked) -> str {
+    let all: Vec<(str, std.json.Value)> = [("envelope", r.envelope.clone()), ("defects", str_list(r.defects))].to_vec()
+    if r.dropped is .Some(dropped) { all.push(("dropped", str_list(dropped))) }
+    if r.outward_drops is .Some(reasons) {
+        let drops: Vec<(str, std.json.Value)> = [("count", std.json.Value.from_u64(reasons.len())), ("reasons", str_list(reasons))].to_vec()
+        all.push(("outwardDrops", crew.record_json.object(drops)))
+    }
+    crew.show_json.plain(crew.show_json.compact(crew.record_json.object(all)))
+}
+
+fn roles() -> Vec<str> {
+    ["lead", "planner", "builder", "reviewer", "tech-lead"].to_vec()
+}
+
+fn statuses() -> Vec<str> {
+    ["done", "insufficient", "escalate"].to_vec()
+}
+
+fn severities() -> Vec<str> {
+    ["must-fix", "should-fix", "consider"].to_vec()
+}
+
+fn subject_types() -> Vec<str> {
+    ["chore", "ci", "crew", "docs", "feat", "fix", "merge", "perf", "refactor", "revert", "spike", "test", "wip", "workflow"].to_vec()
+}
+
+fn review_role(role: str) -> bool {
+    role == "reviewer" || role == "tech-lead"
+}
+
+fn finding_id(v: std.json.Value) -> bool {
+    let .Some(s) = crew.seat_value.str_of(v) else { return false }
+    if s.is_empty() || s.len() > 64 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !(std.text.is_ascii_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '-') { return false }
+    }
+    true
+}
+
+/// `path:line` or `path:start-end`; `outward` refuses control characters in the path.
+fn citation(s: str, outward: bool) -> bool {
+    if s.contains("\r") || s.contains("\n") { return false }
+    let parts = s.split(":")
+    if parts.len() < 2 { return false }
+    let tail = parts[parts.len() - 1].clone()
+    let span = tail.split("-")
+    if span.len() > 2 || !crew.seat_value.positive(span[0]) { return false }
+    if span.len() == 2 {
+        if !crew.seat_value.positive(span[1]) { return false }
+        // Compared as digits: a line number may pass every integer type.
+        let a = span[0].clone()
+        let b = span[1].clone()
+        if a.len() > b.len() || (a.len() == b.len() && later(a, b)) { return false }
+    }
+    let path = s[0..s.len() - tail.len() - 1].clone()
+    !crew.readgate.trim_space(path).is_empty() && !(outward && crew.seat_value.controls(path))
+}
+
+/// Whether `a` sorts after `b`, the two being of one length.
+fn later(a: str, b: str) -> bool {
+    for i in 0..a.len() {
+        if a.byte(i) != b.byte(i) { return a.byte(i) > b.byte(i) }
+    }
+    false
+}
+
+fn path_line(v: std.json.Value) -> bool {
+    let .Some(s) = crew.seat_value.str_of(v) else { return false }
+    if !crew.seat_value.nonblank(v) || !citation(s, true) { return false }
+    let parts = s.split(":")
+    crew.seat_value.positive(parts[parts.len() - 1])
+}
+
+/// An object with exactly `keys`.
+fn exact(v: std.json.Value, keys: Vec<str>) -> bool {
+    if !crew.seat_value.plain_object(v) || crew.seat_value.entries(v).len() != keys.len() { return false }
+    for key in keys {
+        if !crew.seat_value.has(v, key) { return false }
+    }
+    true
+}
+
+fn all_nonblank(v: std.json.Value, keys: Vec<str>) -> bool {
+    for key in keys {
+        if !crew.seat_value.nonblank(crew.seat_value.at(v, key)) { return false }
+    }
+    true
+}
+
+fn item_defect(item: std.json.Value) -> Option<str> {
+    let keys: Vec<str> = ["id", "kind", "location", "other", "summary", "fix"].to_vec()
+    if !exact(item, keys) || !all_nonblank(item, keys) { return .Some("item must have exactly six nonblank string fields") }
+    if !crew.seat_value.one_of(crew.seat_value.at(item, "kind"), ["entry-point", "reader", "silent", "order", "docs"].to_vec()) { return .Some("kind is not supported") }
+    if !citation(crew.seat_value.str_of(crew.seat_value.at(item, "location")) ?? "", true) { return .Some("location is not path:line") }
+    if !citation(crew.seat_value.str_of(crew.seat_value.at(item, "other")) ?? "", true) { return .Some("other is not path:line") }
+    .None
+}
+
+fn repro_fields() -> Vec<str> {
+    ["file", "title", "input", "writer"].to_vec()
+}
+
+fn valid_repro(v: std.json.Value) -> bool {
+    let file = crew.seat_value.at(v, "file")
+    let title = crew.seat_value.at(v, "title")
+    if !crew.seat_value.nonblank(file) || !crew.seat_value.nonblank(title) || !crew.seat_value.nonblank(crew.seat_value.at(v, "input")) { return false }
+    let path = crew.seat_value.str_of(file) ?? ""
+    if !crew.onboard_record.literal_relative(path) || crew.seat_value.controls(path) || path.contains("\u{fffd}") { return false }
+    if (crew.seat_value.str_of(title) ?? "").contains("\u{0}") { return false }
+    if crew.seat_value.get(v, "writer") is .Some(writer) { writer is .Null || path_line(writer) } else { false }
+}
+
+fn left_reasons() -> Vec<str> {
+    ["no-writer", "item-wrong", "unreachable-by-test"].to_vec()
+}
+
+fn answer_fields(result: str) -> Vec<str> {
+    if result == "fixed" { return ["id", "result", "file", "title", "input", "writer"].to_vec() }
+    if result == "untested" { return ["id", "result", "reason", "writer"].to_vec() }
+    ["id", "result", "reason", "citation"].to_vec()
+}
+
+fn answers_id(answer: std.json.Value, id: str) -> bool {
+    crew.seat_value.is_text(crew.seat_value.at(answer, "id"), id)
+}
+
+fn outward_answer_defects(answers: std.json.Value, ids: Vec<str>, mut defects: Vec<str>) {
+    let listed = std.text.join(ids, ", ")
+    if !crew.seat_value.is_list(answers) {
+        defects.push("details.outwardAnswers is required: one entry for each of $listed")
+        return
+    }
+    let all = crew.seat_value.items(answers)
+    for i in 0..all.len() {
+        let answer = all[i].clone()
+        let path = "details.outwardAnswers[$i]"
+        let result = crew.seat_value.str_of(crew.seat_value.at(answer, "result")) ?? ""
+        let known = result == "fixed" || result == "untested" || result == "left"
+        if !known || !exact(answer, answer_fields(result)) || !all_nonblank(answer, answer_fields(result)) {
+            let shapes: Vec<str> = []
+            for name in ["fixed", "untested", "left"].to_vec() { shapes.push("{${std.text.join(answer_fields(name), ", ")}} with result $name") }
+            defects.push("$path is one of ${std.text.join(shapes, "; ")}, all nonblank strings")
+        } else if result == "fixed" {
+            if !valid_repro(answer) { defects.push("$path has a repo-relative file, a title, an input and a path:line writer") }
+        } else if result == "untested" {
+            if !path_line(crew.seat_value.at(answer, "writer")) { defects.push("$path.writer is path:line") }
+        } else if !crew.seat_value.one_of(crew.seat_value.at(answer, "reason"), left_reasons()) {
+            defects.push("$path.reason is one of ${std.text.join(left_reasons(), ", ")}")
+        } else if !path_line(crew.seat_value.at(answer, "citation")) {
+            defects.push("$path.citation is path:line")
+        }
+    }
+    for id in ids {
+        let count: u64 = 0
+        for answer in all { if answers_id(answer, id) { count += 1 } }
+        if count != 1 { defects.push("details.outwardAnswers answers $id exactly once") }
+    }
+    let stray = false
+    for answer in all {
+        if !crew.seat_value.plain_object(answer) { continue }
+        if !crew.seat_value.one_of(crew.seat_value.at(answer, "id"), ids) { stray = true }
+    }
+    if stray { defects.push("details.outwardAnswers answers only $listed") }
+}
+
+fn run_reasons() -> Vec<str> {
+    ["cleanup-unproven", "unsupported-runner", "unsafe-path", "setup-failed", "runner-failed", "no-report", "named-test-unmeasured", "artifact-failed", "pre-fix-tree-unknown"].to_vec()
+}
+
+fn turn_reasons() -> Vec<str> {
+    ["turn-failed", "turn-refused", "turn-timeout", "authentication-failed", "integrity-check-failed", "return-unreadable", "return-empty", "return-invalid-json", "return-wrong-id", "return-not-done", "report-refused"].to_vec()
+}
+
+fn check_reasons() -> Vec<str> {
+    let out = turn_reasons()
+    for one in run_reasons() { out.push(one.clone()) }
+    for one in ["over-limit", "not-reached", "extra-changes", "test-passed"].to_vec() { out.push(one.clone()) }
+    out
+}
+
+/// A `\p{Cc}`, `\p{Cf}`, `\p{Zl}` or `\p{Zp}` character.
+fn hidden(c: u32) -> bool {
+    c < 32 || (c >= 127 && c <= 159) || c == 173 || (c >= 1536 && c <= 1541) || c == 1564 || c == 1757 || c == 1807 || c == 2192 || c == 2193 || c == 2274 || c == 6158 || (c >= 8203 && c <= 8207) || (c >= 8232 && c <= 8238) || (c >= 8288 && c <= 8292) || (c >= 8294 && c <= 8303) || c == 65279 || (c >= 65529 && c <= 65531) || c == 69821 || c == 69837 || (c >= 78896 && c <= 78911) || (c >= 113824 && c <= 113827) || (c >= 119155 && c <= 119162) || c == 917505 || (c >= 917536 && c <= 917631)
+}
+
+fn setup_detail(v: std.json.Value) -> bool {
+    let detail = crew.seat_value.at(v, "detail")
+    if !crew.seat_value.is_text(crew.seat_value.at(v, "reason"), "setup-failed") || !crew.seat_value.nonblank(detail) { return false }
+    let s = crew.seat_value.str_of(detail) ?? ""
+    if crew.seat_value.units(s) > 160 { return false }
+    let i: u64 = 0
+    while i < s.len() {
+        let (c, n) = crew.seat_value.scalar(s, i)
+        if hidden(c) { return false }
+        i += n
+    }
+    true
+}
+
+fn valid_run(v: std.json.Value) -> bool {
+    let keys: Vec<str> = ["state", "reason"].to_vec()
+    let detailed = crew.seat_value.has(v, "detail")
+    if detailed { keys.push("detail") }
+    if !exact(v, keys) || (detailed && !setup_detail(v)) { return false }
+    let state = crew.seat_value.at(v, "state")
+    if state is .Null { return crew.seat_value.one_of(crew.seat_value.at(v, "reason"), run_reasons()) }
+    crew.seat_value.one_of(state, ["red", "green"].to_vec()) && crew.seat_value.at(v, "reason") is .Null
+}
+
+fn oid(v: std.json.Value) -> bool {
+    crew.seat_value.hex(crew.seat_value.coerced(v), 40, 64)
+}
+
+fn valid_rerun(v: std.json.Value) -> bool {
+    if !crew.seat_value.has(v, "tree") { return valid_run(v) }
+    let rest: Vec<(str, std.json.Value)> = []
+    for (key, value) in crew.seat_value.entries(v) {
+        if key != "tree" { rest.push((key.clone(), value.clone())) }
+    }
+    oid(crew.seat_value.at(v, "tree")) && valid_run(crew.record_json.object(rest))
+}
+
+/// `\.<role>\.[1-9]\d*$` over a nonblank turn id.
+fn turn_of(v: std.json.Value, role: str) -> bool {
+    if !crew.seat_value.nonblank(v) { return false }
+    let parts = (crew.seat_value.str_of(v) ?? "").split(".")
+    parts.len() >= 3 && parts[parts.len() - 2] == role && crew.seat_value.positive(parts[parts.len() - 1])
+}
+
+fn artifact_name(s: str) -> bool {
+    if !s.starts_with("outward-repro-") || !s.ends_with(".bin") || s.len() < 18 { return false }
+    let parts = s[14..s.len() - 4].clone().split("-")
+    parts.len() == 2 && crew.seat_value.positive(parts[0]) && crew.seat_value.positive(parts[1])
+}
+
+fn valid_answer(check: std.json.Value) -> bool {
+    let answer = crew.seat_value.at(check, "answer")
+    let reason = crew.seat_value.at(check, "reason")
+    if !turn_of(crew.seat_value.at(check, "turnId"), "builder") { return false }
+    if crew.seat_value.is_text(answer, "left") {
+        return exact(check, ["answer", "turnId", "reason", "citation"].to_vec()) && crew.seat_value.one_of(reason, left_reasons()) && path_line(crew.seat_value.at(check, "citation"))
+    }
+    if crew.seat_value.is_text(answer, "untested") {
+        return exact(check, ["answer", "turnId", "reason", "writer"].to_vec()) && crew.seat_value.nonblank(reason) && path_line(crew.seat_value.at(check, "writer"))
+    }
+    let repro = crew.seat_value.at(check, "repro")
+    if !crew.seat_value.is_text(answer, "fixed") || !exact(check, ["answer", "turnId", "repro"].to_vec()) || !crew.seat_value.plain_object(repro) { return false }
+    let initial = crew.seat_value.at(repro, "initial")
+    let treeless = crew.seat_value.is_text(crew.seat_value.at(initial, "reason"), "pre-fix-tree-unknown")
+    let artifact = crew.seat_value.has(repro, "artifact")
+    let keys = repro_fields()
+    if artifact {
+        keys.push("artifact")
+        keys.push("sha256")
+        if !treeless {
+            keys.push("tree")
+            keys.push("base")
+        }
+    }
+    if crew.seat_value.has(repro, "initial") { keys.push("initial") }
+    if crew.seat_value.has(repro, "rerun") { keys.push("rerun") }
+    if !exact(repro, keys) || !valid_repro(repro) || crew.seat_value.at(repro, "writer") is .Null { return false }
+    if artifact {
+        if !artifact_name(crew.seat_value.coerced(crew.seat_value.at(repro, "artifact"))) || !crew.seat_value.hex(crew.seat_value.coerced(crew.seat_value.at(repro, "sha256")), 64, 64) { return false }
+        if !treeless && (!oid(crew.seat_value.at(repro, "tree")) || !oid(crew.seat_value.at(repro, "base"))) { return false }
+    }
+    if crew.seat_value.has(repro, "initial") && !valid_run(initial) { return false }
+    !crew.seat_value.has(repro, "rerun") || (artifact && crew.seat_value.has(repro, "initial") && valid_rerun(crew.seat_value.at(repro, "rerun")))
+}
+
+fn valid_check(check: std.json.Value) -> bool {
+    if !crew.seat_value.plain_object(check) { return false }
+    if crew.seat_value.has(check, "answer") { return valid_answer(check) }
+    let verdict = crew.seat_value.at(check, "verdict")
+    let turn = crew.seat_value.at(check, "turnId")
+    let issued = crew.seat_value.has(check, "turnId")
+    if issued && !turn_of(turn, "reviewer") { return false }
+    let keys: Vec<str> = ["verdict"].to_vec()
+    if issued { keys.push("turnId") }
+    let evidence = crew.seat_value.at(check, "evidence")
+    if crew.seat_value.is_text(verdict, "refuted") {
+        keys.push("citation")
+        keys.push("evidence")
+        return issued && exact(check, keys) && path_line(crew.seat_value.at(check, "citation")) && crew.seat_value.nonblank(evidence)
+    }
+    let reproduced = crew.seat_value.is_text(verdict, "reproduced")
+    let ran = crew.seat_value.has(check, "repro")
+    let cited = crew.seat_value.has(check, "evidence")
+    let detailed = crew.seat_value.has(check, "detail")
+    if !reproduced { keys.push("reason") }
+    if cited { keys.push("evidence") }
+    if ran { keys.push("repro") }
+    if detailed { keys.push("detail") }
+    if !exact(check, keys) || (detailed && (reproduced || !setup_detail(check))) { return false }
+    if cited && (!issued || !crew.seat_value.nonblank(evidence)) { return false }
+    let repro = crew.seat_value.at(check, "repro")
+    let initial = crew.seat_value.at(repro, "initial")
+    if ran {
+        let reran = crew.seat_value.has(repro, "rerun")
+        let wanted = repro_fields()
+        wanted.push("artifact")
+        wanted.push("sha256")
+        wanted.push("initial")
+        if reran { wanted.push("rerun") }
+        if !issued || !cited || !exact(repro, wanted) || !valid_repro(repro) { return false }
+        let parts = (crew.seat_value.str_of(turn) ?? "").split(".")
+        if !crew.seat_value.is_text(crew.seat_value.at(repro, "artifact"), "outward-repro-${parts[parts.len() - 1]}.bin") { return false }
+        if !crew.seat_value.hex(crew.seat_value.str_of(crew.seat_value.at(repro, "sha256")) ?? "", 64, 64) || !valid_run(initial) { return false }
+        if reran && !(reproduced && !(crew.seat_value.at(repro, "writer") is .Null) && valid_rerun(crew.seat_value.at(repro, "rerun"))) { return false }
+    }
+    let red = crew.seat_value.is_text(crew.seat_value.at(initial, "state"), "red")
+    if reproduced { return ran && red }
+    let reason = crew.seat_value.str_of(crew.seat_value.at(check, "reason")) ?? ""
+    if !crew.seat_value.is_text(verdict, "unverified") || !check_reasons().contains(reason) { return false }
+    if ran {
+        if red { return false }
+        let want = if crew.seat_value.is_text(crew.seat_value.at(initial, "state"), "green") { "test-passed" } else { crew.seat_value.str_of(crew.seat_value.at(initial, "reason")) ?? "" }
+        if reason != want { return false }
+        // Both absent, or the same string: `setup_detail` holds each to one.
+        if crew.seat_value.str_of(crew.seat_value.at(check, "detail")) != crew.seat_value.str_of(crew.seat_value.at(initial, "detail")) { return false }
+    } else if reason == "test-passed" || reason == "no-report" || reason == "named-test-unmeasured" {
+        return false
+    }
+    reason != "over-limit" || !issued
+}
+
+fn doc_id(v: std.json.Value) -> bool {
+    let .Some(s) = crew.seat_value.str_of(v) else { return false }
+    s.starts_with("outward-doc-") && crew.seat_value.positive(s[12..s.len()].clone()) && finding_id(v)
+}
+
+/// `validOutwardReport`.
+pub fn valid_report(report: std.json.Value) -> bool {
+    let ids = crew.seat_value.at(report, "docsIds")
+    if !crew.seat_value.plain_object(report) || !crew.seat_value.is_list(ids) { return false }
+    let docs = crew.seat_value.items(ids)
+    let partial = crew.seat_value.has(report, "dropped")
+    let checked = crew.seat_value.has(report, "checks")
+    let unreadable = crew.seat_value.has(report, "checksUnreadable")
+    let count: u64 = 3
+    if partial { count += 1 }
+    if checked { count += 1 }
+    if unreadable { count += 1 }
+    if crew.seat_value.entries(report).len() != count { return false }
+    if unreadable {
+        if checked || !(crew.record_json.boolean(crew.seat_value.at(report, "checksUnreadable")) ?? false) { return false }
+    }
+    let .Some(items_value) = crew.seat_value.get(report, "items") else { return false }
+    let reason = crew.seat_value.get(report, "reason")
+    if items_value is .Null {
+        return !partial && !checked && !unreadable && crew.seat_value.one_of(reason ?? std.json.Value.Null, turn_reasons()) && docs.len() == 0
+    }
+    let all = crew.seat_value.items(items_value)
+    if partial {
+        let dropped = crew.seat_value.at(report, "dropped")
+        let n = crew.record_json.integer(crew.seat_value.at(dropped, "count")) ?? 0
+        let reasons = crew.seat_value.at(dropped, "reasons")
+        if !crew.seat_value.plain_object(dropped) || crew.seat_value.entries(dropped).len() != 2 || n <= 0 { return false }
+        let whys = crew.seat_value.items(reasons)
+        if !crew.seat_value.is_list(reasons) || whys.len().to_i64() != n || all.len() == 0 { return false }
+        let known: Vec<str> = ["item must have exactly six nonblank string fields", "kind is not supported", "location is not path:line", "other is not path:line"].to_vec()
+        for why in whys {
+            if !crew.seat_value.one_of(why, known) { return false }
+        }
+    }
+    let said = reason ?? std.json.Value.from_i64(0)
+    if !(said is .Null) || !crew.seat_value.is_list(items_value) { return false }
+    let doc_items: u64 = 0
+    for item in all {
+        if item_defect(item).is_some() { return false }
+        if crew.seat_value.is_text(crew.seat_value.at(item, "kind"), "docs") { doc_items += 1 }
+    }
+    if docs.len() != doc_items { return false }
+    if checked {
+        let value = crew.seat_value.at(report, "checks")
+        let checks = crew.seat_value.items(value)
+        if !crew.seat_value.is_list(value) || checks.len() != all.len() - docs.len() { return false }
+        let answered: u64 = 0
+        let turns: Vec<str> = []
+        let unique = true
+        for check in checks {
+            if !valid_check(check) { return false }
+            if crew.seat_value.has(check, "answer") { answered += 1 }
+            if crew.seat_value.str_of(crew.seat_value.at(check, "turnId")) is .Some(turn) {
+                if turns.contains(turn) { unique = false }
+                turns.push(turn.clone())
+            }
+        }
+        // Only the retired checker seats had one turn each and a cap of five.
+        if answered != checks.len() && !(answered == 0 && unique && turns.len() <= 5) { return false }
+    }
+    let seen: Vec<str> = []
+    for id in docs {
+        if !doc_id(id) { return false }
+        let s = crew.seat_value.str_of(id) ?? ""
+        if seen.contains(s) { return false }
+        seen.push(s.clone())
+    }
+    true
+}
+
+/// `validQualityItem`.
+pub fn valid_quality(item: std.json.Value) -> bool {
+    let class = crew.seat_value.at(item, "class")
+    if !crew.seat_value.plain_object(item) || !crew.seat_value.one_of(class, ["reuse", "shape"].to_vec()) || !all_nonblank(item, ["id", "location", "summary", "better"].to_vec()) { return false }
+    if !crew.seat_value.is_text(class, "reuse") { return crew.seat_value.entries(item).len() == 5 }
+    let existing = crew.seat_value.at(item, "existing")
+    crew.seat_value.entries(item).len() == 6 && crew.seat_value.nonempty(existing) && citation(crew.seat_value.str_of(existing) ?? "", false)
+}
+
+pub struct Quality {
+    pub key: str
+    pub role: str
+    pub item: std.json.Value
+}
+
+/// `mergeQuality`: an item of the same class and location replaces the held one in its place.
+pub fn merge_quality(mut quality: Vec<Quality>, role: str, items: Vec<std.json.Value>) {
+    for item in items {
+        let pair = std.bytes.Bytes.new()
+        for name in ["class", "location"].to_vec() {
+            pair.push_str("${crew.record_json.encode(crew.seat_value.at(item, name), 0)},")
+        }
+        let key = std.sys.decode_utf8_lossy(pair.view_of().to_vec())
+        let place: Option<u64> = .None
+        for i in 0..quality.len() {
+            if quality[i].key == key { place = .Some(i) }
+        }
+        let held = Quality { key: key.clone(), role: role.clone(), item: item.clone() }
+        if place is .Some(i) {
+            quality[i] = held
+        } else {
+            quality.push(held)
+        }
+    }
+}
+
+/// The end of the white space that opens `line`, at most `most` characters of it.
+fn every(v: std.json.Value, ok: fn(std.json.Value) -> bool) -> bool {
+    if !crew.seat_value.is_list(v) { return false }
+    for one in crew.seat_value.items(v) {
+        if !ok(one.clone()) { return false }
+    }
+    true
+}
+
+fn count_keys(v: std.json.Value, want: u64) -> bool {
+    crew.seat_value.plain_object(v) && crew.seat_value.entries(v).len() == want
+}
+
+fn named_test(t: std.json.Value) -> bool {
+    if !crew.seat_value.plain_object(t) { return false }
+    for (key, _) in crew.seat_value.entries(t) {
+        if key != "file" && key != "title" && key != "support" { return false }
+    }
+    if !crew.seat_value.nonempty(crew.seat_value.at(t, "file")) || !crew.seat_value.nonempty(crew.seat_value.at(t, "title")) { return false }
+    let .Some(support) = crew.seat_value.get(t, "support") else { return true }
+    crew.seat_value.items(support).len() > 0 && every(support, { one => crew.seat_value.nonempty(one) })
+}
+
+fn requirement(r: std.json.Value) -> bool {
+    count_keys(r, 3) && crew.seat_value.nonempty(crew.seat_value.at(r, "requirement")) && crew.seat_value.one_of(crew.seat_value.at(r, "status"), ["met", "unmet", "human-verify"].to_vec()) && crew.seat_value.nonempty(crew.seat_value.at(r, "evidence"))
+}
+
+fn failure_mode(f: std.json.Value) -> bool {
+    if !count_keys(f, 5) { return false }
+    let texts = crew.seat_value.nonempty(crew.seat_value.at(f, "breaks")) && crew.seat_value.nonempty(crew.seat_value.at(f, "where")) && crew.seat_value.nonempty(crew.seat_value.at(f, "trigger"))
+    texts && crew.record_json.boolean(crew.seat_value.at(f, "tested")).is_some() && crew.record_json.boolean(crew.seat_value.at(f, "covered")).is_some()
+}
+
+fn closed_entry(c: std.json.Value) -> bool {
+    count_keys(c, 2) && finding_id(crew.seat_value.at(c, "id")) && crew.seat_value.nonempty(crew.seat_value.at(c, "evidence"))
+}
+
+fn whole(v: std.json.Value, least: i64) -> bool {
+    if crew.record_json.integer(v) is .Some(n) { n >= least } else { false }
+}
+
+/// `type(scope)!: summary` of at most 72 characters.
+fn subject(v: std.json.Value) -> bool {
+    let .Some(s) = crew.seat_value.str_of(v) else { return false }
+    if crew.seat_value.units(s) > 72 || crew.seat_value.controls(s) || s.contains("\u{2028}") || s.contains("\u{2029}") { return false }
+    let at: u64 = 0
+    while at < s.len() && s.byte(at) >= 'a' && s.byte(at) <= 'z' { at += 1 }
+    if !subject_types().contains(s[0..at].clone()) { return false }
+    if at < s.len() && s.byte(at) == '(' {
+        let i = at + 1
+        while i < s.len() && s.byte(i) != ')' {
+            let c = s.byte(i)
+            let word = std.text.is_ascii_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+            if !(word || (i > at + 1 && (c == '.' || c == '_' || c == '/' || c == '-'))) { return false }
+            i += 1
+        }
+        if i >= s.len() || i == at + 1 { return false }
+        at = i + 1
+    }
+    if at < s.len() && s.byte(at) == '!' { at += 1 }
+    if at + 2 >= s.len() || s.byte(at) != ':' || s.byte(at + 1) != ' ' { return false }
+    let rest = s[at + 2..s.len()].clone()
+    crew.readgate.trim_space(rest) == rest
+}
+
+/// What the rule for `key` says is wrong with `v`; `.None` when it passes or `key` has no rule.
+fn rule(key: str, v: std.json.Value) -> Option<str> {
+    let text: bool = crew.seat_value.nonempty(v)
+    if key == "plan_path" || key == "validation_lane" || key == "summary" || key == "notes" || key == "gap" || key == "question" || key == "instructions" {
+        if !text { return .Some("is a nonempty string") }
+    } else if key == "subject" {
+        if !subject(v) { return .Some("is a conventional-commit subject of at most 72 characters: type(scope): summary, type one of ${std.text.join(subject_types(), ", ")}") }
+    } else if key == "files_in_scope" {
+        if crew.seat_value.items(v).len() == 0 || !every(v, { one => crew.seat_value.nonempty(one) }) { return .Some("is a nonempty list of nonempty strings") }
+    } else if key == "judge" {
+        if !text || crew.seat_value.controls(crew.seat_value.str_of(v) ?? "") { return .Some("is a one-line reason the lane needs judge review") }
+    } else if key == "verdict" {
+        if !crew.seat_value.one_of(v, ["pass", "changes-needed"].to_vec()) { return .Some("is one of pass, changes-needed") }
+    } else if key == "quality" {
+        if crew.seat_value.items(v).len() > 3 || !every(v, { one => valid_quality(one) }) { return .Some("is a list of at most three {id, class, location, summary, better} with nonblank strings, class one of reuse, shape, and existing as path:line or path:start-end with positive lines and start <= end for reuse only") }
+    } else if key == "decision" {
+        if !crew.seat_value.one_of(v, ["bounce", "accept", "escalate"].to_vec()) { return .Some("is one of bounce, accept, escalate") }
+    } else if key == "tests" {
+        if !every(v, { one => named_test(one) }) { return .Some("is a list of {file, title, support?} with nonempty strings and optional nonempty support list") }
+    } else if key == "target" {
+        if !crew.seat_value.one_of(v, ["builder", "planner"].to_vec()) { return .Some("is one of builder, planner") }
+    } else if key == "requirements" {
+        if crew.seat_value.items(v).len() == 0 || !every(v, { one => requirement(one) }) { return .Some("is a nonempty list of {requirement, status, evidence}") }
+    } else if key == "failure_modes" {
+        if crew.seat_value.items(v).len() > 3 || !every(v, { one => failure_mode(one) }) { return .Some("is a list of at most three {breaks, where, trigger, tested, covered}") }
+    } else if key == "coverage" {
+        let read = crew.seat_value.at(v, "read")
+        let ok = count_keys(v, 2) && crew.seat_value.items(read).len() > 0 && every(read, { one => crew.seat_value.nonempty(one) }) && crew.record_json.boolean(crew.seat_value.at(v, "complete")).is_some()
+        if !ok { return .Some("is {read, complete} with a nonempty read list and a boolean") }
+    } else if key == "findings_omitted" {
+        if !whole(v, 0) { return .Some("is a non-negative safe integer") }
+    } else if key == "closed" {
+        if !every(v, { one => closed_entry(one) }) { return .Some("is a list of {id, evidence}") }
+    }
+    .None
+}
+
+fn finding_rule(key: str, v: std.json.Value) -> Option<str> {
+    if key == "id" {
+        if !finding_id(v) { return .Some("is 1-64 letters, digits, _ or -") }
+    } else if key == "severity" {
+        if !crew.seat_value.one_of(v, severities()) { return .Some("is one of must-fix, should-fix, consider") }
+    } else if key == "disposition" {
+        if !crew.seat_value.one_of(v, ["auto-fix", "ask-user", "no-op"].to_vec()) { return .Some("is one of auto-fix, ask-user, no-op") }
+    } else if key == "start_line" || key == "end_line" {
+        if !whole(v, 1) { return .Some("is a positive safe integer") }
+    } else if !crew.seat_value.nonempty(v) {
+        return .Some("is a nonempty string")
+    }
+    .None
+}
+
+fn findings(v: std.json.Value, role: str, archived: bool, tolerant: bool, mut defects: Vec<str>) {
+    let all = crew.seat_value.items(v)
+    let lesser: u64 = 0
+    for one in all {
+        if crew.seat_value.one_of(crew.seat_value.at(one, "severity"), ["should-fix", "consider"].to_vec()) { lesser += 1 }
+    }
+    let strict = review_role(role) && !archived
+    if strict && !tolerant && lesser > 5 { defects.push("details.findings is limited to five should-fix and consider findings together, beside every must-fix; count only the omitted should-fix and consider findings in details.findings_omitted") }
+    let fields: Vec<str> = ["id", "severity", "location", "summary", "disposition", "patch", "trigger", "uncertain", "start_line", "end_line"].to_vec()
+    let seen: Vec<str> = []
+    for index in 0..all.len() {
+        let finding = all[index].clone()
+        let path = "details.findings[$index]"
+        if !crew.seat_value.plain_object(finding) {
+            defects.push("$path is an object with id, severity, location, summary")
+            continue
+        }
+        for (key, value) in crew.seat_value.entries(finding) {
+            if !fields.contains(key) {
+                defects.push("$path.$key is not a finding field")
+            } else if finding_rule(key, value) is .Some(why) {
+                defects.push("$path.$key $why")
+            }
+        }
+        for key in ["id", "severity", "location", "summary"].to_vec() {
+            if !crew.seat_value.has(finding, key) { defects.push("$path.$key is required") }
+        }
+        if finding_id(crew.seat_value.at(finding, "id")) {
+            let id = crew.seat_value.str_of(crew.seat_value.at(finding, "id")) ?? ""
+            if seen.contains(id) { defects.push("$path.id repeats $id") }
+            seen.push(id.clone())
+        }
+        if strict && crew.seat_value.is_text(crew.seat_value.at(finding, "severity"), "must-fix") && !crew.seat_value.has(finding, "trigger") { defects.push("$path.trigger is required for a must-fix") }
+        let patched = crew.seat_value.has(finding, "patch")
+        let auto = crew.seat_value.is_text(crew.seat_value.at(finding, "disposition"), "auto-fix")
+        if auto && !patched { defects.push("$path.patch is required for disposition auto-fix") }
+        if patched && !auto { defects.push("$path.patch is only allowed with disposition auto-fix") }
+    }
+}
+
+fn any_has(v: std.json.Value, key: str, want: str) -> bool {
+    for one in crew.seat_value.items(v) {
+        if crew.seat_value.is_text(crew.seat_value.at(one, key), want) { return true }
+    }
+    false
+}
+
+fn required_keys(role: str) -> Vec<str> {
+    if role == "planner" { return ["subject", "plan_path", "tests", "files_in_scope"].to_vec() }
+    if role == "builder" { return ["summary"].to_vec() }
+    if role == "lead" { return ["decision"].to_vec() }
+    ["verdict", "findings", "quality", "requirements", "failure_modes", "coverage"].to_vec()
+}
+
+fn optional_keys(role: str) -> Vec<str> {
+    if role == "planner" { return ["validation_lane", "judge", "question"].to_vec() }
+    if role == "builder" { return ["tests", "notes", "question", "subject", "gap", "outwardAnswers"].to_vec() }
+    if role == "lead" { return ["question", "target", "instructions"].to_vec() }
+    ["question", "closed", "findings_omitted"].to_vec()
+}
+
+fn archived_optional(role: str) -> Vec<str> {
+    if role == "planner" { return ["tests", "files_in_scope"].to_vec() }
+    if review_role(role) { return ["quality", "requirements", "failure_modes", "coverage"].to_vec() }
+    []
+}
+
+fn empty(v: std.json.Value) -> bool {
+    if crew.seat_value.is_text(v, "") { return true }
+    if crew.seat_value.is_list(v) { return crew.seat_value.items(v).len() == 0 }
+    crew.seat_value.plain_object(v) && crew.seat_value.entries(v).len() == 0
+}
+
+fn without(all: Vec<(str, std.json.Value)>, drop: str) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    for (key, value) in all {
+        if key != drop { out.push((key.clone(), value.clone())) }
+    }
+    out
+}
+
+fn outward(role: str, envelope: std.json.Value, mut defects: Vec<str>) -> Checked {
+    let summary = crew.seat_value.at(envelope, "summary")
+    let details = crew.seat_value.at(envelope, "details")
+    let listed = crew.seat_value.at(details, "items")
+    if role != "reviewer" { defects.push("outward review requires the reviewer role") }
+    if crew.seat_value.nonempty(summary) && !crew.seat_value.nonblank(summary) { defects.push("outward review summary is nonblank") }
+    if !crew.seat_value.is_text(crew.seat_value.at(envelope, "status"), "done") { defects.push("outward review status must be done") }
+    if !count_keys(details, 1) || !crew.seat_value.is_list(listed) { defects.push("details must contain only items as a list") }
+    let found: Vec<str> = []
+    for one in defects { found.push(one.clone()) }
+    if found.len() > 0 { return Checked { envelope: envelope.clone(), defects: found, dropped: .None, outward_drops: .None } }
+    let kept: Vec<std.json.Value> = []
+    let reasons: Vec<str> = []
+    for item in crew.seat_value.items(listed) {
+        if item_defect(item) is .Some(why) {
+            reasons.push(why.clone())
+        } else {
+            kept.push(item.clone())
+        }
+    }
+    if reasons.len() == 0 { return Checked { envelope: envelope.clone(), defects: found, dropped: .None, outward_drops: .None } }
+    if kept.len() == 0 {
+        found.push("details.items has no valid items")
+        return Checked { envelope: envelope.clone(), defects: found, dropped: .None, outward_drops: .None }
+    }
+    let texts: Vec<str> = []
+    for item in kept { texts.push(crew.record_json.encode(item, 0)) }
+    let items = std.json.Value.parse("{\"items\":[${std.text.join(texts, ",")}]}") catch { std.json.Bad { .. } => std.json.Value.Null }
+    let all = crew.seat_value.entries(envelope)
+    crew.record_json.put(mut all, "details", items)
+    Checked { envelope: crew.record_json.object(all), defects: found, dropped: .None, outward_drops: .Some(reasons) }
+}
+
+/// `validateEnvelope`: no defect means a return the loop can act on. A refused object is still
+/// returned; anything else gives `null`.
+pub fn validate(role: str, envelope: std.json.Value, o: Options) -> Checked {
+    let defects: Vec<str> = []
+    if !crew.seat_value.plain_object(envelope) {
+        defects.push("envelope is a JSON object")
+        return Checked { envelope: std.json.Value.Null, defects, dropped: .None, outward_drops: .None }
+    }
+    let fields: Vec<str> = ["role", "id", "status", "summary", "details"].to_vec()
+    for (key, _) in crew.seat_value.entries(envelope) {
+        if !fields.contains(key) { defects.push("unknown field $key") }
+    }
+    for key in fields {
+        if !crew.seat_value.has(envelope, key) { defects.push("missing field $key") }
+    }
+    let status = crew.seat_value.at(envelope, "status")
+    if !crew.seat_value.one_of(crew.seat_value.at(envelope, "role"), roles()) { defects.push("role is one of ${std.text.join(roles(), ", ")}") }
+    if !crew.seat_value.is_text(crew.seat_value.at(envelope, "role"), role) { defects.push("role must match the expected role") }
+    if !crew.seat_value.nonempty(crew.seat_value.at(envelope, "id")) { defects.push("id is a nonempty string") }
+    if !crew.seat_value.one_of(status, statuses()) { defects.push("status is one of ${std.text.join(statuses(), ", ")}") }
+    if !crew.seat_value.nonempty(crew.seat_value.at(envelope, "summary")) { defects.push("summary is a nonempty string") }
+    if o.outward_review { return outward(role, envelope, mut defects) }
+    let tolerant = (role == "planner" || review_role(role) || role == "lead") && crew.seat_value.one_of(status, ["insufficient", "escalate"].to_vec())
+    let dropped: Vec<str> = []
+    let kept = envelope.clone()
+    if roles().contains(role) && crew.seat_value.has(envelope, "details") {
+        let required = required_keys(role)
+        let value = crew.seat_value.at(envelope, "details")
+        if !crew.seat_value.plain_object(value) {
+            defects.push("details is an object with ${std.text.join(required, ", ")}")
+        } else {
+            let optional = optional_keys(role)
+            let details = crew.seat_value.entries(value)
+            for (key, v) in crew.seat_value.entries(value) {
+                let legacy = o.archived && role == "planner" && (key == "acceptance" || key == "gate_path" || key == "gate_cmd" || key == "mutations")
+                let unknown = !optional.contains(key) && !required.contains(key) && !legacy
+                if tolerant && !(role == "lead" && key == "decision") && (unknown || empty(v)) {
+                    details = without(details, key)
+                    dropped.push(key.clone())
+                } else if unknown {
+                    defects.push("details.$key is not a field of $role details")
+                }
+            }
+            let checked: Vec<str> = []
+            for key in required { checked.push(key.clone()) }
+            let present = crew.record_json.object(details)
+            for key in optional {
+                if crew.seat_value.has(present, key) { checked.push(key.clone()) }
+            }
+            for key in checked {
+                let now = crew.record_json.object(details)
+                let .Some(v) = crew.seat_value.get(now, key) else {
+                    if (!tolerant || key == "decision") && (!o.archived || !archived_optional(role).contains(key)) { defects.push("details.$key is required") }
+                    continue
+                }
+                let start = defects.len()
+                if key == "findings" {
+                    if !crew.seat_value.is_list(v) {
+                        defects.push("details.findings is a list of findings")
+                    } else {
+                        findings(v, role, o.archived, tolerant, mut defects)
+                        if !tolerant && crew.seat_value.is_text(crew.seat_value.at(now, "verdict"), "pass") && any_has(v, "severity", "must-fix") { defects.push("details.verdict is pass but the findings include a must-fix") }
+                    }
+                } else if rule(key, v) is .Some(why) {
+                    defects.push("details.$key $why")
+                }
+                if tolerant && !(role == "lead" && key == "decision") && defects.len() > start {
+                    while defects.len() > start { let _ = defects.pop() catch { std.NotFound { .. } => break } }
+                    details = without(details, key)
+                    dropped.push(key.clone())
+                }
+            }
+            let held = crew.record_json.object(details)
+            if !tolerant && review_role(role) {
+                let pass = crew.seat_value.is_text(crew.seat_value.at(held, "verdict"), "pass")
+                let done = crew.seat_value.is_text(status, "done")
+                let listed = crew.seat_value.at(held, "findings")
+                if !o.archived && done && crew.seat_value.is_text(crew.seat_value.at(held, "verdict"), "changes-needed") && crew.seat_value.is_list(listed) && !any_has(listed, "severity", "must-fix") { defects.push("details.verdict is changes-needed but no finding is must-fix") }
+                if pass && any_has(crew.seat_value.at(held, "requirements"), "status", "unmet") { defects.push("details.verdict is pass but a requirement is unmet") }
+                if pass && crew.seat_value.has(held, "coverage") && !(crew.record_json.boolean(crew.seat_value.at(crew.seat_value.at(held, "coverage"), "complete")) ?? false) { defects.push("details.verdict is pass but coverage is incomplete") }
+                if !o.archived && (done || crew.seat_value.has(held, "findings")) {
+                    for prior in crew.seat_value.items(o.prior) {
+                        if !finding_id(prior) { continue }
+                        let id = crew.seat_value.str_of(prior) ?? ""
+                        if !any_has(listed, "id", id) && !any_has(crew.seat_value.at(held, "closed"), "id", id) { defects.push("details must carry or close prior finding $id") }
+                    }
+                }
+            }
+            if !tolerant && role == "lead" && crew.seat_value.is_text(crew.seat_value.at(held, "decision"), "bounce") && !crew.seat_value.has(held, "target") { defects.push("details.target is required for a bounce: builder or planner") }
+            if tolerant {
+                let all = crew.seat_value.entries(envelope)
+                crew.record_json.put(mut all, "details", held)
+                kept = crew.record_json.object(all)
+            }
+        }
+    }
+    if o.outward_ids is .Some(ids) {
+        let details = crew.seat_value.at(kept, "details")
+        if role == "builder" && crew.seat_value.is_text(status, "done") && crew.seat_value.plain_object(details) { outward_answer_defects(crew.seat_value.at(details, "outwardAnswers"), ids, mut defects) }
+    }
+    let out: Option<Vec<str>> = .None
+    if tolerant { out = .Some(dropped) }
+    Checked { envelope: kept, defects, dropped: out, outward_drops: .None }
+}

@@ -192,7 +192,7 @@ fn value_of(v: std.json.Value, key: str) -> str {
     got.to_owned().encode()
 }
 
-fn member(v: std.json.Value, key: str) -> std.json.Value {
+pub fn member(v: std.json.Value, key: str) -> std.json.Value {
     let .Some(got) = v.get_view(key) else { return std.json.Value.Null }
     got.to_owned()
 }
@@ -282,7 +282,7 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Clock, crew.readgate.Inspect } fail
 fn replaced(mut talk: Talk, question: std.json.Value) -> str needs { std.sys.Fs, crew.readgate.Inspect } {
     if !talk.reads { return "{}" }
     if !question.is_object() {
-        crew.readgate.record_lapse(talk.gate, "", "")
+        crew.readgate.record_lapse(talk.gate, request_of(question))
         return "{}"
     }
     let parts: Vec<Option<str>> = []
@@ -367,9 +367,7 @@ fn told(mut talk: Talk, notice: std.json.Value) needs { std.sys.Fs, std.sys.Cloc
         crew.readgate.record_reminder(talk.gate, field(notice, "outcome") ?? "failed", .Some(talk.turn_id.clone()), member(notice, "brief").as_bool() == .Some(true), member(notice, "plan").as_bool() == .Some(true))
     }
     if event == "tool_result_unanswered" && talk.reads {
-        let input = member(notice, "input")
-        let tool = field(notice, "tool") ?? ""
-        crew.readgate.record_lapse(talk.gate, tool, field(input, if tool == "bash" { "command" } else { "path" }) ?? "")
+        crew.readgate.record_lapse(talk.gate, request_of(notice))
     }
     if event == "warn" { crew.seat.note(talk.seating.journal, "wait_warning", std.json.encode(field(notice, "outcome") ?? "failed")) }
 }

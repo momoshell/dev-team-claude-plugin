@@ -13,7 +13,7 @@ pub service ShowRead default ShowRead.Live {
 pub layer ShowRead.Live: ShowRead needs { std.sys.Fs } {
     fn stat(path: str) -> Result<bool, str> {
         try {
-            .Ok(std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.kind is .Dir)
+            .Ok(std.sys.Fs.stat(crew.lane_core.real(path)?)?.kind is .Dir)
         } catch {
             std.sys.IoError { kind, .. } => .Err(crew.journal.error_code(kind)),
         }

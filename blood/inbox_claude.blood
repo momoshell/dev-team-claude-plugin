@@ -71,7 +71,7 @@ fn program(env: Vec<str>) -> Option<str> needs { std.sys.Fs } {
             let path = std.path.join(if dir == "" { "." } else { dir.clone() }, "claude")
             try {
                 // A file this cannot run is passed over, as the system's own search does.
-                let found = std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?
+                let found = std.sys.Fs.stat(crew.lane_core.real(path)?)?
                 if found.kind is .File && found.mode & 73u16 != 0u16 { return .Some(path) }
                 if blocked is .None { blocked = .Some(path.clone()) }
             } catch {

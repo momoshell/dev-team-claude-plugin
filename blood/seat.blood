@@ -19,7 +19,7 @@ pub struct Seat {
 /// An existing directory's real path; anything else grants nothing.
 fn canonical_root(dir: str) -> Option<str> needs { std.sys.Fs } {
     try {
-        let path = std.sys.Fs.resolve(dir)?
+        let path = crew.lane_core.real(dir)?
         if std.sys.Fs.stat(path)?.kind == std.sys.FileKind.Dir { .Some(path) } else { .None }
     } catch { std.sys.IoError { .. } => .None }
 }
@@ -51,7 +51,7 @@ pub fn canonical_write_path(target: str, base: str) -> Option<str> needs { std.s
             continue
         }
         try {
-            current = std.sys.Fs.resolve(next)?
+            current = crew.lane_core.real(next)?
         } catch { std.sys.IoError { .. } => return .None }
     }
     .Some(current)

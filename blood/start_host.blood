@@ -1,0 +1,180 @@
+/// The host effects of `crew start`: bounded commands, the detached launch and the idle-sleep hold.
+namespace crew.start_host
+
+const CAP: u64 = 16777216
+const READ_NS: u64 = 2000000
+
+/// The limits of the Git and issue reads.
+@derive(Copy)
+pub struct Git {
+    timeout_ms: u64
+}
+
+pub fn Git.new() -> Git {
+    Git { timeout_ms: 60000 }
+}
+
+/// What `spawnSync` answers: `status` is -1 when there is none, `signal` and `error` empty when
+/// there was none.
+pub struct Ran {
+    pub status: i64
+    pub signal: str
+    pub error: str
+    pub stdout: str
+    pub stderr: str
+}
+
+fn signal_name(number: u8) -> str {
+    match number {
+        1u8 => "SIGHUP",
+        2u8 => "SIGINT",
+        3u8 => "SIGQUIT",
+        6u8 => "SIGABRT",
+        9u8 => "SIGKILL",
+        11u8 => "SIGSEGV",
+        13u8 => "SIGPIPE",
+        15u8 => "SIGTERM",
+        _ => "signal $number",
+    }
+}
+
+fn pump(mut child: std.sys.IoChild, errors: bool, mut into: std.bytes.Bytes) -> bool fails { std.sys.IoError } {
+    try {
+        let n = if errors {
+            std.sys.IoChild.read_stderr_within(mut child, mut into, READ_NS)?
+        } else {
+            std.sys.IoChild.read_stdout_within(mut child, mut into, READ_NS)?
+        }
+        n > 0
+    } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => true,
+        _ => ?,
+    }
+}
+
+fn collect(mut child: std.sys.IoChild, timeout_ms: u64, stop: i32) -> Ran
+needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let out_open = true
+    let err_open = true
+    let exit: Option<std.sys.Exit> = .None
+    let error = ""
+    let program_pid = std.sys.IoChild.pid(child).to_u64()
+    let deadline = std.sys.Clock.now() + timeout_ms * 1000000
+    let ended: u64 = 0
+    loop {
+        if out_open { out_open = pump(mut child, false, mut out)? }
+        if err_open { err_open = pump(mut child, true, mut err)? }
+        if exit.is_none() { exit = child.try_wait()? }
+        if exit.is_some() {
+            if !out_open && !err_open { break }
+            // A descendant can hold the pipes open past the command.
+            if ended == 0 { ended = std.sys.Clock.now() + 1000000000 }
+            if std.sys.Clock.now() >= ended { break }
+        }
+        if error.is_empty() && (std.sys.Clock.now() >= deadline || out.len() + err.len() > CAP) {
+            error = if out.len() + err.len() > CAP { "ENOBUFS" } else { "ETIMEDOUT" }
+            if exit.is_none() {
+                try {
+                    std.sys.Process.kill(program_pid, stop)?
+                } catch {
+                    std.os.Errno { code } => {
+                        if code != 3 { fail std.sys.IoError { kind: .Other { code }, path: "" } }
+                    },
+                }
+            }
+        }
+        if !out_open && !err_open { std.sys.Clock.sleep(std.time.nanos(READ_NS)) }
+    }
+    let status: i64 = -1
+    let signal = ""
+    if exit is .Some(how) {
+        match how {
+            .Code { code } => { status = code.to_i64() },
+            .Signal { number } => { signal = signal_name(number) },
+            .Unknown => {},
+        }
+    }
+    Ran {
+        status, signal, error,
+        stdout: std.sys.decode_utf8_lossy(out.view_of().to_vec()),
+        stderr: std.sys.decode_utf8_lossy(err.view_of().to_vec()),
+    }
+}
+
+/// Runs `program` as `spawnSync` does. An empty `cwd` is this process's; `.None` for `env` is
+/// inherited.
+pub fn run(program: str, args: Vec<str>, cwd: str, env: Option<Vec<str>>, timeout_ms: u64, stop: i32) -> Ran
+needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.command(program)
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    if cwd != "" { std.sys.in_dir(mut cmd, cwd) }
+    if env is .Some(vars) { cmd.env = .Some(vars.clone()) }
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true,
+    }
+    try {
+        let child = std.sys.spawn_io(cmd, options)?
+        defer std.sys.IoChild.abort(move child)
+        let ran = collect(mut child, timeout_ms, stop)?
+        if ran.error != "" { ran.error = "spawnSync $program ${ran.error}" }
+        ran
+    } catch {
+        std.sys.IoError { kind, .. } => Ran { status: -1, signal: "", error: "spawnSync $program ${crew.journal.error_code(kind)}", stdout: "", stderr: "" },
+    }
+}
+
+/// Git with nothing in the environment pointing it somewhere else.
+pub fn git(limits: Git, args: Vec<str>) -> Ran needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    run("git", args, "", .Some(crew.checks.git_env()), limits.timeout_ms, 15)
+}
+
+/// Starts `program` detached in `cwd`, both outputs appended to `log`, and gives its PID.
+pub fn launch(program: str, args: Vec<str>, cwd: str, log: str) -> Option<u64> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    std.sys.in_dir(mut cmd, cwd)
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .File { path: log.clone(), append: true }, stderr: .MergeStdout,
+        own_group: true, reset_sigpipe: true, detached: true,
+    }
+    try {
+        let child = std.sys.spawn_io(cmd, options)?
+        match std.sys.IoChild.detach(move child) {
+            .Ok(id) => .Some(id.to_u64()),
+            .Err(refusal) => {
+                let std.sys.IoDetachError { child: left, error: _ } = refusal
+                std.sys.IoChild.abort(move left)
+                .None
+            },
+        }
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// `holdIdleSleep` of `crew/host-sleep.mjs`: on macOS, hold idle sleep while `pid` lives. A test
+/// worker never holds a real assertion.
+pub fn hold_idle_sleep(pid: u64) needs { std.sys.Env, std.sys.Process } {
+    if !(std.os.target() is .MacOs) || pid <= 1 || std.sys.Env.var("NODE_TEST_CONTEXT").is_some() { return }
+    let cmd = std.sys.command("caffeinate")
+    for arg in ["-i", "-w", "$pid"] { std.sys.arg(mut cmd, arg.clone()) }
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true,
+    }
+    // No assertion is not a launch failure.
+    let _ = try {
+        let child = std.sys.spawn_io(cmd, options)?
+        match std.sys.IoChild.detach(move child) {
+            .Ok(_) => {},
+            .Err(refusal) => {
+                let std.sys.IoDetachError { child: left, error: _ } = refusal
+                std.sys.IoChild.abort(move left)
+            },
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}

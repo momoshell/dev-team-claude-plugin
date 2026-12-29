@@ -436,6 +436,26 @@ pub fn require_onboarded(dir: str) needs { std.sys.Fs } fails { Refusal } {
     validate_record(p, path)?
 }
 
+/// The validated record, key order kept, as `crew start` saves it.
+pub fn read_record(dir: str) -> std.json.Value needs { std.sys.Fs } fails { Refusal } {
+    let path = "$dir/project.json"
+    let text = try {
+        let _ = regular_file(path)?
+        std.sys.Fs.read(path)?
+    } catch {
+        Refusal { reason, message } => fail Refusal { reason, message },
+        std.sys.IoError { kind, .. } => {
+            let reason = if kind is .NotFound { "not-onboarded" } else { "onboarding-stale" }
+            fail refusal(reason, "$path: ${crew.journal.error_code(kind)}; $HINT_SHORT")
+        },
+    }
+    let .Some(p) = crew.record_json.parse(std.sys.decode_utf8_lossy(text)) else {
+        fail refusal("onboarding-stale", "$path: cannot read project record; $HINT_SHORT")
+    }
+    validate_record(p, path)?
+    p
+}
+
 const HINT_SHORT: str = "run crew onboard (or /onboard to calibrate)"
 
 /// Creates `path` with `bytes`, refusing one that is there.

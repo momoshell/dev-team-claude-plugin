@@ -1,0 +1,490 @@
+/// The agent definitions and the roster: `crew/agents.mjs` and the agent half of
+/// `crew/protocols.mjs`. It stands apart from `start`, because the loop reads the same definitions.
+namespace crew.agents
+
+pub const ROLES: [str; 5] = ["lead", "planner", "builder", "reviewer", "tech-lead"]
+const RUN_FIELDS: [str; 6] = ["agent", "model", "effort", "advisor", "wait_s", "tiers"]
+const DEFAULT_WAIT_S: u64 = 2400
+
+pub struct Refused {
+    pub message: str
+}
+
+fn refused(message: str) -> Refused {
+    Refused { message: message.clone() }
+}
+
+fn role_names() -> Vec<str> {
+    Vec.from_fn(ROLES.len()) { n => ROLES[n] }
+}
+
+fn run_fields() -> Vec<str> {
+    Vec.from_fn(RUN_FIELDS.len()) { n => RUN_FIELDS[n] }
+}
+
+fn tier_names() -> Vec<str> {
+    Vec.from_fn(crew.brief.TIERS.len()) { n => crew.brief.TIERS[n] }
+}
+
+fn agent_fields() -> Vec<str> {
+    ["name", "description", "role", "writes", "envelope", "agent", "model", "effort", "skills", "requires", "tools", "extensions", "advisor", "memory", "rounds", "wait_s", "tiers"].to_vec()
+}
+
+/// What a tier may override: how a seat runs, never who it is or which tiers exist.
+fn tier_overrides() -> Vec<str> {
+    ["writes", "envelope", "agent", "model", "effort", "skills", "requires", "tools", "extensions", "advisor", "memory", "rounds", "wait_s"].to_vec()
+}
+
+fn member(all: Vec<(str, std.json.Value)>, key: str) -> Option<std.json.Value> {
+    crew.brief.field(all, key)
+}
+
+fn text_of(v: std.json.Value) -> str {
+    v.as_str() ?? ""
+}
+
+fn all_of(v: std.json.Value, ok: fn(std.json.Value) -> bool) -> bool {
+    match v {
+        .List { items } => {
+            let good = true
+            for i in 0..items.len() {
+                if !ok(items[i].clone()) { good = false }
+            }
+            good
+        },
+        _ => false,
+    }
+}
+
+fn nonempty(v: std.json.Value) -> bool {
+    !text_of(v).is_empty()
+}
+
+fn extension(v: std.json.Value) -> bool {
+    let name = text_of(v)
+    name == "readgate" || name == "skeletonread" || name == "subagent" || name == "fff"
+}
+
+fn bytes_of(s: str, ok: fn(u8) -> bool) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !ok(s.byte(i)) { return false }
+    }
+    true
+}
+
+fn id_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '-'
+}
+
+fn provider_byte(b: u8) -> bool {
+    std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-'
+}
+
+fn identifier(s: str) -> bool {
+    bytes_of(s, id_byte) && std.text.is_ascii_alpha(s.byte(0))
+}
+
+fn model(s: str) -> bool {
+    let parts = s.split("/")
+    parts.len() == 2 && bytes_of(parts[0].clone(), provider_byte) && bytes_of(parts[1].clone(), id_byte)
+}
+
+fn positive(v: std.json.Value) -> bool {
+    let .Some(n) = v.as_f64() else { return false }
+    n > 0.0 && n <= 9007199254740991.0 && n.to_u64().to_f64() == n
+}
+
+/// What is wrong with the value of `key`, or `.None` when it is good or `key` has no rule.
+fn rule(key: str, v: std.json.Value) -> Option<str> {
+    let (ok, why) = match key {
+        "name" => (identifier(text_of(v)), "is an identifier: a letter then letters, digits, . _ or -"),
+        "description" => (nonempty(v), "is a nonempty string"),
+        "role" => (role_names().contains(text_of(v)), "is one of lead, planner, builder, reviewer, tech-lead"),
+        "writes" => (["none", "task-dir", "repo"].to_vec().contains(text_of(v)), "is one of none, task-dir, repo"),
+        "envelope" => (nonempty(v), "is a nonempty string"),
+        "agent" => (["claude", "pi", "muse"].to_vec().contains(text_of(v)), "is one of claude, pi, muse"),
+        "model" => (model(text_of(v)), "is provider/id: provider [a-z0-9-]+, id [A-Za-z0-9._-]+"),
+        "effort" => (["low", "medium", "high", "xhigh", "max"].to_vec().contains(text_of(v)), "is one of low, medium, high, xhigh, max"),
+        "skills" => (all_of(v, nonempty), "is a list of nonempty strings"),
+        "requires" => (all_of(v, nonempty), "is a list of nonempty strings"),
+        "tools" => (all_of(v, nonempty), "is a list of nonempty strings"),
+        "extensions" => (all_of(v, extension), "is a list drawn from readgate, skeletonread, subagent, fff"),
+        "memory" => (v.is_bool(), "is true or false"),
+        "rounds" => (positive(v), "is a positive safe integer"),
+        "wait_s" => (positive(v), "is a positive safe integer"),
+        _ => (true, ""),
+    }
+    if ok { .None } else { .Some(why) }
+}
+
+/// An advisor object holds exactly `agent`, `model` and `effort`.
+fn advisor_defects(v: std.json.Value, path: str, mut out: Vec<str>) {
+    let .Some(entry) = crew.record_json.fields(v) else {
+        out.push("$path is an object with agent, model, effort")
+        return
+    }
+    for (key, value) in entry {
+        if key != "agent" && key != "model" && key != "effort" {
+            out.push("$path.$key is not a field of $path")
+        } else if rule(key.clone(), value.clone()) is .Some(why) {
+            out.push("$path.$key $why")
+        }
+    }
+    for key in ["agent", "model", "effort"] {
+        if member(entry, key).is_none() { out.push("$path.$key is required") }
+    }
+}
+
+fn field_defects(fields: Vec<(str, std.json.Value)>, prefix: str, mut out: Vec<str>) {
+    for (key, v) in fields {
+        if key == "advisor" {
+            if !v.is_null() { advisor_defects(v.clone(), "${prefix}advisor", mut out) }
+        } else if rule(key.clone(), v.clone()) is .Some(why) {
+            out.push("$prefix$key $why")
+        }
+    }
+}
+
+fn run_override_defects(role: str, entry: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(all) = crew.record_json.fields(entry) else {
+        out.push("$role is an object")
+        return out
+    }
+    for (key, _) in all {
+        if !run_fields().contains(key) { out.push("$role.$key is not a run field") }
+    }
+    field_defects(all, "$role.", mut out)
+    if member(all, "tiers") is .Some(tiers) {
+        if crew.record_json.fields(tiers) is .Some(rows) {
+            for (tier, value) in rows {
+                let path = "$role.tiers.$tier"
+                if !tier_names().contains(tier) { out.push("$path is not a tier") }
+                if value.is_null() { continue }
+                let .Some(inner) = crew.record_json.fields(value.clone()) else {
+                    out.push("$path is an object or null")
+                    continue
+                }
+                for (key, _) in inner {
+                    if key == "tiers" || !run_fields().contains(key) { out.push("$path.$key is not a run field") }
+                }
+                field_defects(inner, "$path.", mut out)
+            }
+        } else {
+            out.push("$role.tiers is an object")
+        }
+    }
+    out
+}
+
+fn pi_skeleton(fields: Vec<(str, std.json.Value)>, prefix: str, mut out: Vec<str>) {
+    if text_of(member(fields, "agent") ?? .Null) != "pi" { return }
+    let .Some(extensions) = member(fields, "extensions") else { return }
+    match extensions {
+        .List { items } => {
+            for i in 0..items.len() {
+                if text_of(items[i].clone()) == "skeletonread" {
+                    out.push("${prefix}extensions cannot grant skeletonread to pi")
+                    return
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+fn json_value(text: str) -> Option<std.json.Value> {
+    crew.record_json.parse(text)
+}
+
+/// `^[A-Za-z][A-Za-z0-9._-]*$`.
+fn token_list(trimmed: str) -> Option<std.json.Value> {
+    if !trimmed.starts_with("[") || !trimmed.ends_with("]") { return .None }
+    let items: Vec<std.json.Value> = []
+    for part in trimmed[1..trimmed.len() - 1].clone().split(",") {
+        let token = crew.readgate.trim_space(part)
+        if !identifier(token) { return .None }
+        items.push(.Str { value: token.clone() })
+    }
+    .Some(.List { items: items.items })
+}
+
+/// One definition value: scalars as the brief reads them plus true and false; `{` and `[` open JSON.
+fn agent_value(raw: str, key: str, mut defects: Vec<str>) -> Option<std.json.Value> {
+    let text = crew.readgate.trim_space(raw)
+    if text.starts_with("{") || text.starts_with("[") {
+        if json_value(text.clone()) is .Some(v) { return .Some(v) }
+        if token_list(text.clone()) is .Some(v) { return .Some(v) }
+        defects.push("$key is not valid JSON (${crew.show_json.json_fault(text.clone())})")
+        return .None
+    }
+    if text == "null" { return .Some(.Null) }
+    if text == "true" || text == "false" { return .Some(.Bool { value: text == "true" }) }
+    let digits = if text.starts_with("-") { text[1..text.len()].clone() } else { text.clone() }
+    if crew.lane_core.all_digits(digits.clone()) {
+        return .Some(crew.brief.number(text))
+    }
+    .Some(.Str { value: crew.brief.unquote(text) })
+}
+
+pub struct Definition {
+    pub fields: Vec<(str, std.json.Value)>
+    pub defects: Vec<str>
+}
+
+pub fn parse_agent(text: str) -> Option<Definition> {
+    let lines = text.split("\n")
+    let out = Definition { fields: [], defects: [] }
+    if crew.readgate.trim_space(lines[0]) != "---" {
+        out.defects.push("the agent definition does not open with a --- frontmatter block")
+        return .Some(out)
+    }
+    let end: u64 = 0
+    for i in 1..lines.len() {
+        if crew.readgate.trim_space(lines[i]) == "---" {
+            end = i
+            break
+        }
+    }
+    if end == 0 {
+        out.defects.push("the frontmatter block is never closed with ---")
+        return .Some(out)
+    }
+    for i in 1..end {
+        let line = lines[i].clone()
+        if line.ends_with("\r") { line = line[0..line.len() - 1].clone() }
+        if crew.readgate.trim_space(line).is_empty() { continue }
+        let .Some((key, raw)) = crew.brief.pair(line) else {
+            out.defects.push("frontmatter line is not key: value: ${crew.record_json.encode(.Str { value: line.clone() }, 0)}")
+            continue
+        }
+        if !agent_fields().contains(key) {
+            out.defects.push("unknown field $key; the fields are ${std.text.join(agent_fields(), ", ")}")
+            continue
+        }
+        if member(out.fields, key).is_some() {
+            out.defects.push("duplicate field $key")
+            continue
+        }
+        if agent_value(raw, key, mut out.defects) is .Some(value) { out.fields.push((key.clone(), value)) }
+    }
+    for key in ["name", "description", "role", "agent", "model", "effort"] {
+        if member(out.fields, key).is_none() { out.defects.push("missing field $key") }
+    }
+    field_defects(out.fields, "", mut out.defects)
+    pi_skeleton(out.fields, "", mut out.defects)
+    if member(out.fields, "tiers") is .Some(tiers) {
+        let all = std.text.join(tier_names(), ", ")
+        if crew.record_json.fields(tiers) is .Some(rows) {
+            for (tier, over) in rows {
+                let path = "tiers.$tier"
+                if !tier_names().contains(tier) {
+                    out.defects.push("$path is not a tier; the tiers are $all")
+                    continue
+                }
+                if over.is_null() { continue }
+                let .Some(inner) = crew.record_json.fields(over.clone()) else {
+                    out.defects.push("$path is null (unseated) or an object of overrides")
+                    continue
+                }
+                let allowed: Vec<(str, std.json.Value)> = []
+                let merged = out.fields.clone()
+                for (key, value) in inner {
+                    if !tier_overrides().contains(key) {
+                        out.defects.push("$path.$key cannot be overridden; the overrides are ${std.text.join(tier_overrides(), ", ")}")
+                    } else {
+                        allowed.push((key.clone(), value.clone()))
+                        crew.record_json.put(mut merged, key.clone(), value.clone())
+                    }
+                }
+                field_defects(allowed, "$path.", mut out.defects)
+                pi_skeleton(merged, "$path.", mut out.defects)
+            }
+        } else {
+            out.defects.push("tiers is an object keyed by $all")
+        }
+    }
+    .Some(out)
+}
+
+/// One override file that was read, with the hash of its text.
+pub struct Layer {
+    pub layer: str
+    pub path: str
+    pub sha256: str
+}
+
+pub struct Roster {
+    pub overrides: Vec<(str, std.json.Value)>
+    pub files: Vec<Layer>
+}
+
+/// `{...under, ...over}`, keeping the first place of each key.
+fn spread(under: Vec<(str, std.json.Value)>, over: Vec<(str, std.json.Value)>) -> Vec<(str, std.json.Value)> {
+    let out = under.clone()
+    for (key, value) in over { crew.record_json.put(mut out, key.clone(), value.clone()) }
+    out
+}
+
+fn entries(v: Option<std.json.Value>) -> Vec<(str, std.json.Value)> {
+    let .Some(value) = v else { return [] }
+    crew.record_json.fields(value) ?? []
+}
+
+/// The text of an override file, `.None` when there is none. The project's one must be a regular file.
+fn read_layer(path: str, regular: bool) -> Option<str> needs { std.sys.Fs } fails { Refused } {
+    try {
+        if regular {
+            if !(std.sys.Fs.lstat(path)?.kind is .File) {
+                fail refused("$path: cannot read: onboarding-stale: $path must be a regular file with no symbolic links")
+            }
+        }
+        .Some(crew.lane_core.read_lossy(path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .None }
+            let call = if crew.journal.error_code(kind) == "EISDIR" { "read" } else { "open" }
+            fail refused("$path: cannot read: ${crew.show_json.fs_fault(kind, call, path)}")
+        },
+        Refused { message } => { fail Refused { message } },
+    }
+}
+
+/// The personal and the project override, the project's winning.
+pub fn load_roster(personal: str, project: str) -> Roster needs { std.sys.Fs } fails { Refused } {
+    let out = Roster { overrides: [], files: [] }
+    for (layer, path, regular) in [("personal", personal.clone(), false), ("project", project.clone(), true)].to_vec() {
+        let .Some(raw) = read_layer(path.clone(), regular)? else { continue }
+        let .Some(data) = json_value(raw.clone()) else { fail refused("$path: root is not valid JSON: ${crew.show_json.json_fault(raw.clone())}") }
+        let .Some(rows) = crew.record_json.fields(data) else { fail refused("$path: root must be an object") }
+        for (role, entry) in rows {
+            if !role_names().contains(role) { fail refused("$path: $role is not a role") }
+            let defects = run_override_defects(role.clone(), entry.clone())
+            if defects.len() > 0 { fail refused("$path: ${std.text.join(defects, "; ")}") }
+            let previous = entries(member(out.overrides, role.clone()))
+            let next = entries(.Some(entry.clone()))
+            let merged = spread(previous.clone(), next.clone())
+            if member(next, "tiers") is .Some(tiers) {
+                let joined = spread(entries(member(previous, "tiers")), entries(.Some(tiers)))
+                crew.record_json.put(mut merged, "tiers", crew.record_json.object(joined))
+            }
+            crew.record_json.put(mut out.overrides, role.clone(), crew.record_json.object(merged))
+        }
+        out.files.push(Layer { layer: layer.clone(), path: path.clone(), sha256: std.enc.hex_32(std.crypto.sha256(raw)) })
+    }
+    out
+}
+
+fn with_override(fields: Vec<(str, std.json.Value)>, over: Option<std.json.Value>) -> Vec<(str, std.json.Value)> {
+    let .Some(value) = over else { return fields.clone() }
+    let top = entries(.Some(value.clone()))
+    let tiers = entries(member(fields, "tiers"))
+    for (tier, entry) in entries(member(top, "tiers")) {
+        let next: std.json.Value = .Null
+        if !entry.is_null() {
+            let kept: Vec<(str, std.json.Value)> = []
+            for (key, v) in entries(member(tiers.clone(), tier.clone())) {
+                if !run_fields().contains(key) { kept.push((key.clone(), v.clone())) }
+            }
+            next = crew.record_json.object(spread(kept, entries(.Some(entry.clone()))))
+        }
+        crew.record_json.put(mut tiers, tier.clone(), next)
+    }
+    let out = spread(fields, top)
+    crew.record_json.put(mut out, "tiers", crew.record_json.object(tiers))
+    out
+}
+
+/// The five definitions in `directory`, in role order.
+fn definitions(directory: str) -> Vec<Vec<(str, std.json.Value)>> needs { std.sys.Fs } fails { Refused } {
+    let problems: Vec<str> = []
+    let out: Vec<Vec<(str, std.json.Value)>> = []
+    for role in role_names() {
+        let path = std.path.join(directory, "$role.md")
+        let text = try {
+            crew.lane_core.read_lossy(path)?
+        } catch {
+            std.sys.IoError { kind, .. } => { fail refused("cannot read agent definition $path: ${crew.journal.error_code(kind)}") },
+        }
+        let .Some(parsed) = parse_agent(text) else { continue }
+        let found = parsed.defects.clone()
+        let name = member(parsed.fields, "name")
+        let named = member(parsed.fields, "role")
+        let framed = parsed.fields.len() > 0
+        if framed && (text_of(name ?? .Null) != role || text_of(named ?? .Null) != role) {
+            found.push("name and role are both $role, the filename; found name ${shown(name)}, role ${shown(named)}")
+        }
+        for defect in found { problems.push("$path: $defect") }
+        out.push(parsed.fields.clone())
+    }
+    if problems.len() > 0 { fail refused("agent definitions are refused:\n${std.text.join(problems, "\n")}") }
+    out
+}
+
+/// A value as a JavaScript template writes it.
+fn shown(v: Option<std.json.Value>) -> str {
+    let .Some(value) = v else { return "undefined" }
+    if value.as_str() is .Some(s) { return s }
+    crew.record_json.encode(value, 0)
+}
+
+fn cell(fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let out: Vec<(str, std.json.Value)> = []
+    for key in ["agent", "model", "effort"] {
+        if member(fields, key) is .Some(v) { out.push((key.clone(), v.clone())) }
+    }
+    out.push(("advisor", member(fields, "advisor") ?? .Null))
+    let wait = member(fields, "wait_s") ?? .Null
+    out.push(("wait_s", if wait.is_null() { std.json.Value.from_u64(DEFAULT_WAIT_S) } else { wait }))
+    crew.record_json.object(out)
+}
+
+/// The complete run fields of every role for every tier, a `null` tier left `null`.
+pub fn snapshot_roster(overrides: Vec<(str, std.json.Value)>, directory: str) -> std.json.Value needs { std.sys.Fs } fails { Refused } {
+    let all = definitions(directory)?
+    let out: Vec<(str, std.json.Value)> = []
+    let index: u64 = 0
+    for role in role_names() {
+        let fields = with_override(all[index].clone(), member(overrides, role.clone()))
+        index += 1
+        let tiers: Vec<(str, std.json.Value)> = []
+        for tier in tier_names() {
+            let over = member(entries(member(fields, "tiers")), tier.clone())
+            let value = if over is .Some(v) && v.is_null() { std.json.Value.Null } else { cell(spread(fields, entries(over.clone()))) }
+            tiers.push((tier.clone(), value))
+        }
+        let row = entries(.Some(cell(fields.clone())))
+        row.push(("tiers", crew.record_json.object(tiers)))
+        out.push((role.clone(), crew.record_json.object(row)))
+    }
+    crew.record_json.object(out)
+}
+
+/// The effective fields of each role seated in `tier`, in role order; refused when two of them name different advisors.
+pub fn resolve(tier: str, directory: str, overrides: Vec<(str, std.json.Value)>) -> Vec<(str, std.json.Value)> needs { std.sys.Fs } fails { Refused } {
+    if !tier_names().contains(tier) { fail refused("unknown tier \"$tier\" — valid tiers: ${std.text.join(tier_names(), ", ")}") }
+    let all = definitions(directory)?
+    let seats: Vec<(str, std.json.Value)> = []
+    let advisors: Vec<str> = []
+    let named: Vec<str> = []
+    let index: u64 = 0
+    for role in role_names() {
+        let base = with_override(all[index].clone(), member(overrides, role.clone()))
+        index += 1
+        let over = member(entries(member(base.clone(), "tiers")), tier)
+        if over is .Some(v) && v.is_null() { continue }
+        let effective = spread(base.clone(), entries(over.clone()))
+        seats.push((role.clone(), crew.record_json.object(effective.clone())))
+        let advisor = member(effective, "advisor") ?? .Null
+        if !advisor.is_null() {
+            let one = entries(.Some(advisor))
+            let full = text_of(member(one.clone(), "model") ?? .Null)
+            let key = "${text_of(member(one.clone(), "agent") ?? .Null)} ${text_of(member(one.clone(), "effort") ?? .Null)} $full"
+            if !advisors.contains(key) { advisors.push(key.clone()) }
+            named.push("$role names $full")
+        }
+    }
+    if advisors.len() > 1 { fail refused("conflicting advisors in tier $tier: ${std.text.join(named, ", ")}") }
+    seats
+}

@@ -749,14 +749,7 @@ pub fn run_at(home: str, args: Vec<str>, now: i64) -> u8 needs { std.sys.Stdio, 
 
 /// Runs the verb on the lanes of this account.
 pub fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
-    let home: Option<str> = .None
-    if std.sys.Env.var("HOME") is .Some(set) {
-        home = .Some(set.clone())
-    } else {
-        // One that cannot be looked up is no home.
-        home = try { crew.lane_core.account_home()? } catch { std.sys.IoError { .. } => .None }
-    }
-    let .Some(found) = home else {
+    let .Some(found) = crew.lane_core.os_home() else {
         std.sys.Stdio.eprintln("crew steps: HOME is not set")
         return 1
     }

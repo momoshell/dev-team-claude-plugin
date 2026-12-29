@@ -637,7 +637,7 @@ test "a pi that exits before it is ready closes the seat and keeps no runtime" {
                 defer std.r#test.TempDir.close(move dir)?
                 let root = std.sys.Fs.resolve(dir.join(".")?)?
                 let checkout = std.sys.Fs.resolve("..")?
-                let request = pi_request(root, checkout)?.replace("$checkout/blood/testdata/pi-double.mjs", "/bin/true")
+                let request = pi_request(root, checkout)?.replace("$checkout/blood/testdata/pi-double.mjs", "/usr/bin/true")
                 let req = crew.claude.request(std.json.Value.parse(request)?)?
                 let ran = try {
                     run_acp_seat(req, crew.claude.Host { home: checkout, base: root.clone(), env: std.sys.Env.vars() }, { _ => false })?
@@ -645,6 +645,36 @@ test "a pi that exits before it is ready closes the seat and keeps no runtime" {
                 assert ran.result == "acp-seat-closed" && ran.teardown == "proven"
                 assert entries("$root/seat-runtime") == 0
                 assert !std.sys.Fs.exists("$root/task/lean/turn.jsonl")?
+            }
+        }
+    }
+}
+
+test "a pi whose gate never reports is not prompted" {
+    provide { std.sys.Host } {
+        provide { std.sys.ProcSys } {
+            provide { std.os.Libc } {
+                let dir = std.r#test.TempDir.with_prefix("crew-pi-seat")?
+                defer std.r#test.TempDir.close(move dir)?
+                let root = std.sys.Fs.resolve(dir.join(".")?)?
+                let checkout = std.sys.Fs.resolve("..")?
+                // Answers `get_state`, never loads the forwarder, and notes any further command.
+                std.sys.write_text("$root/bare-pi", r#"#!/usr/bin/env node
+require('node:readline').createInterface({ input: process.stdin }).on('line', (line) => {
+  if (JSON.parse(line).type !== 'get_state') return require('node:fs').writeFileSync('prompted', line)
+  console.log('{"type":"response","id":"state","success":true,"data":{"sessionId":"s"}}')
+  setTimeout(() => process.exit(0), 500)
+})
+"#)?
+                let _ = std.sys.Process.run(std.sys.argv_command(["/bin/chmod", "755", "$root/bare-pi"]))?
+                let request = pi_request(root, checkout)?.replace("$checkout/blood/testdata/pi-double.mjs", "$root/bare-pi")
+                let req = crew.claude.request(std.json.Value.parse(request)?)?
+                let ran = try {
+                    run_acp_seat(req, crew.claude.Host { home: checkout, base: root.clone(), env: std.sys.Env.vars() }, { _ => false })?
+                } catch { Failure { reason, teardown } => Ran { result: reason.clone(), teardown: teardown.clone() } }
+                assert ran.result == "acp-seat-closed" && ran.teardown == "proven"
+                assert entries("$root/seat-runtime") == 0
+                assert !std.sys.Fs.exists("$root/work/prompted")?
             }
         }
     }

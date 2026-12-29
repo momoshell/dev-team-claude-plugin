@@ -68,7 +68,8 @@ pub fn message_tokens(frame: std.json.Value) -> u64 {
 pub fn turn(mut child: std.sys.IoChild, mut lines: crew.acp.Lines, message: str, deadline_ns: u64) -> Turn
 needs { std.sys.Clock }
 fails { std.sys.IoError, std.json.Bad, std.Malformed, TurnError } {
-    child.write_all("{\"id\":\"prompt\",\"type\":\"prompt\",\"message\":${std.json.encode(message)}}\n")?
+    let record = "{\"id\":\"prompt\",\"type\":\"prompt\",\"message\":${std.json.encode(message)}}\n"
+    if !crew.acp.write_open(mut child, record)? { fail .Closed }
     let chunk = std.bytes.Bytes.new()
     let t = Turn { text: "", allowed: 0, blocked: 0, total_tokens: 0, aborted: false }
     loop {
@@ -91,9 +92,11 @@ fails { std.sys.IoError, std.json.Bad, std.Malformed, TurnError } {
                     } else {
                         t.allowed += 1
                     }
-                    child.write_all("{\"type\":\"extension_ui_response\",\"id\":${std.json.encode(id)},\"value\":${std.json.encode(verdict)}}\n")?
+                    let record = "{\"type\":\"extension_ui_response\",\"id\":${std.json.encode(id)},\"value\":${std.json.encode(verdict)}}\n"
+                    if !crew.acp.write_open(mut child, record)? { fail .Closed }
                 } else {
-                    child.write_all("{\"type\":\"extension_ui_response\",\"id\":${std.json.encode(id)},\"cancelled\":true}\n")?
+                    let record = "{\"type\":\"extension_ui_response\",\"id\":${std.json.encode(id)},\"cancelled\":true}\n"
+                    if !crew.acp.write_open(mut child, record)? { fail .Closed }
                 }
             }
             if kind == "message_update" {

@@ -91,3 +91,20 @@ test "one recorded claude turn: session, mode, prompt and the streamed answer" {
         assert turn.updates == 14
     }
 }
+
+test "a request to an agent that already exited is closed, not a broken pipe" {
+    provide { std.sys.Host } {
+        let child = std.sys.spawn_io(std.sys.command("true"), std.sys.SpawnOptions.piped())?
+        defer std.sys.IoChild.abort(move child)
+        assert child.wait_within(20000000000)? is .Some(_)
+        let lines = Lines.new()
+        let closed = try {
+            let _ = call(mut child, mut lines, 1, "initialize", INITIALIZE, std.sys.Clock.now() + 20000000000)?
+            false
+        } catch {
+            CallError.Closed => true,
+            _ => ?,
+        }
+        assert closed
+    }
+}

@@ -78,12 +78,24 @@ pub fn chunk_text(frame: std.json.Value) -> Option<str> {
     text.as_str()
 }
 
+/// Writes `bytes` to `child`. Returns false when the child has closed its stdin, as an exited child has.
+pub fn write_open(mut child: std.sys.IoChild, bytes: str) -> bool fails { std.sys.IoError } {
+    try {
+        child.write_all(bytes)?
+        true
+    } catch {
+        std.sys.IoError { kind: .BrokenPipe, .. } => false,
+        _ => ?,
+    }
+}
+
 /// Sends request `id` to `child` and reads frames until its response arrives or `deadline_ns` passes.
 /// Lines read after the response stay in `lines` for the next call.
 pub fn call(mut child: std.sys.IoChild, mut lines: Lines, id: u64, method: str, params: str, deadline_ns: u64) -> Reply
 needs { std.sys.Clock }
 fails { std.sys.IoError, std.json.Bad, std.Malformed, CallError } {
-    child.write_all("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":${std.json.encode(method)},\"params\":$params}\n")?
+    let request = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":${std.json.encode(method)},\"params\":$params}\n"
+    if !write_open(mut child, request)? { fail .Closed }
     let chunk = std.bytes.Bytes.new()
     let text = ""
     let updates: u64 = 0

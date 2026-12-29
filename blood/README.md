@@ -8,6 +8,7 @@ Read this file before writing Blood here. Models were not trained on Blood, so d
 
 - Version 0.0.26, pinned in `package.blood`. Do not upgrade it inside a feature.
 - The binary is `blood`. If it is not on `PATH`, it is at `~/.blood/bin/blood`.
+- Linux needs Clang 16 or newer to run native tests and to build.
 - The language is pre-alpha. Five of its eight releases from 22 to 28 December 2026 had breaking changes.
 
 ## Where to read the language
@@ -68,6 +69,7 @@ Each line is a compile error or a failed run from writing the first 11 tests.
 - **A test that times out leaves its child processes running** when they are in their own process group. After a timeout, look for them and stop them.
 - **`read_stdout_within` appends** to the buffer it is given, returns 0 at end of input and fails with `TimedOut`.
 - **`IoChild.abort` stops the whole process group**, not only the child.
+- **Writing to a child that already exited fails with `IoKind.BrokenPipe`.** Whether that happens depends on timing, so a test can pass for hours and then fail under load. Write through `crew.acp.write_open`, which reports it as closed.
 - **A bare number sometimes needs a type.** `let first = if a { 1 } else { 0 }` is refused as `untyped_literal`. Write `let first: u64 = ...`.
 - **There is no function to set a child's environment variable that the spike found.** Pass the value as an argument.
 - **In a Node test double, read standard input with a `line` handler**, not `for await`. A loop body that waits for the next line never gets it.

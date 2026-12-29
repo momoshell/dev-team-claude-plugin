@@ -1,0 +1,459 @@
+/// The text a seat is given: the prompt half of `crew/lean.mjs`. `request` and `spec` come from
+/// `show_json.parse_seat`, and a string the caller adds to them goes through `show_json.hold`; the
+/// definition, memory section and do-not-flag list are the caller's text. No wording
+/// differs from Node: these texts are measured.
+namespace crew.seat_prompt
+
+pub struct Definition {
+    pub source: str
+    pub charters: Vec<str>
+    pub body: str
+}
+
+/// The prompt last rendered for a turn, kept for its rerun.
+pub struct Prior {
+    pub prompt: str
+    pub wait_s: i64
+}
+
+fn val(v: std.json.Value, key: str) -> std.json.Value {
+    crew.seat_value.at(v, key)
+}
+
+fn on(v: std.json.Value, key: str) -> bool {
+    crew.seat_value.truthy(val(v, key))
+}
+
+fn show(v: std.json.Value) -> str {
+    if crew.seat_value.str_of(v) is .Some(s) { return crew.show_json.plain(s) }
+    json(v)
+}
+
+/// `${v.key}`.
+fn field(v: std.json.Value, key: str) -> str {
+    if crew.seat_value.get(v, key) is .Some(found) { show(found) } else { "undefined" }
+}
+
+/// `JSON.stringify(v)`.
+fn json(v: std.json.Value) -> str {
+    crew.show_json.plain(crew.show_json.compact(v))
+}
+
+fn add(mut lines: Vec<str>, more: Vec<str>) {
+    for line in more { lines.push(line.clone()) }
+}
+
+fn parsed(text: str) -> std.json.Value {
+    crew.show_json.parse_seat(text) catch { crew.show_json.Bad { .. } => std.json.Value.Null }
+}
+
+/// Node's posix `path.dirname`.
+pub fn dirname(path: str) -> str {
+    if path.is_empty() { return "." }
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
+    let at = end
+    while at > 0 && path.byte(at - 1) != '/' { at -= 1 }
+    if at == 0 { return "." }
+    let cut = at - 1
+    if cut == 0 { return "/" }
+    if cut == 1 && path.byte(0) == '/' { return "//" }
+    path[0..cut].clone()
+}
+
+/// The example envelope a turn is shown, as `JSON.stringify(example, null, 2)`.
+fn example(role: str, id: std.json.Value, tier: std.json.Value, request: std.json.Value, outward_review: bool, batch: std.json.Value) -> str {
+    let review = "{\"verdict\":\"changes-needed\",\"findings\":[{\"id\":\"R1\",\"severity\":\"must-fix\",\"location\":\"path/to/file.mjs:10\",\"summary\":\"what breaks\",\"trigger\":\"the concrete state that breaks it\",\"start_line\":10,\"end_line\":10,\"uncertain\":\"what was not verified\"}],\"quality\":[{\"id\":\"Q1\",\"class\":\"reuse\",\"location\":\"path/to/file.mjs:20\",\"summary\":\"Repeats the path guard\",\"better\":\"Call checkPath instead\",\"existing\":\"path/to/guard.mjs:12\"}],\"requirements\":[{\"requirement\":\"the brief asks for this\",\"status\":\"unmet\",\"evidence\":\"what was read\"}],\"failure_modes\":[{\"breaks\":\"what breaks\",\"where\":\"where it breaks\",\"trigger\":\"when it breaks\",\"tested\":false,\"covered\":false}],\"coverage\":{\"read\":[\"paths read\"],\"complete\":true}}"
+    let details: Option<std.json.Value> = .None
+    let named = "[{\"file\":\"<repo-relative test file>\",\"title\":\"<exact test title>\"}]"
+    if role == "planner" {
+        details = .Some(parsed("{\"subject\":\"fix(crew): publish measured lane results\",\"plan_path\":\"<absolute path of the plan you wrote>\",\"tests\":$named,\"files_in_scope\":[\"<repo-relative file the build touches>\"],\"validation_lane\":\"<the node --test command that checks the change>\"}"))
+    } else if role == "builder" {
+        let all: Vec<(str, std.json.Value)> = [("summary", crew.seat_value.text_value("<what you built>"))].to_vec()
+        if crew.seat_value.is_text(tier, "mechanical") { all.push(("subject", crew.seat_value.text_value("docs(crew): correct a lane brief typo"))) }
+        if !(crew.record_json.boolean(val(request, "testsRequired")) ?? true) {
+        } else {
+            all.push(("tests", parsed(named)))
+        }
+        all.push(("notes", crew.seat_value.text_value("<what you did not test, the guards you relied on, the checks you ran>")))
+        if crew.seat_value.truthy(batch) {
+            let items = crew.seat_value.items(val(batch, "items"))
+            let answer: Vec<(str, std.json.Value)> = []
+            if items.len() > 0 {
+                if crew.seat_value.get(items[0].clone(), "id") is .Some(first) { answer.push(("id", first.clone())) }
+            }
+            add_pairs(mut answer, parsed("{\"result\":\"fixed\",\"file\":\"<repo-relative test file>\",\"title\":\"<exact test title>\",\"input\":\"<what the test feeds in>\",\"writer\":\"<path:line of the production code that writes the input>\"}"))
+            let text = "[${crew.record_json.encode(crew.record_json.object(answer), 0)}]"
+            all.push(("outwardAnswers", std.json.Value.parse(text) catch { std.json.Bad { .. } => std.json.Value.Null }))
+        }
+        details = .Some(crew.record_json.object(all))
+    } else if role == "reviewer" && outward_review {
+        details = .Some(parsed("{\"items\":[{\"id\":\"O1\",\"kind\":\"docs\",\"location\":\"src/file.mjs:10\",\"other\":\"README.md:20\",\"summary\":\"what disagrees\",\"fix\":\"what to correct\"}]}"))
+    } else if role == "reviewer" || role == "tech-lead" {
+        details = .Some(parsed(review))
+    } else if role == "lead" {
+        details = .Some(parsed("{\"decision\":\"bounce\",\"target\":\"builder\",\"instructions\":\"<what the bounced seat must do>\"}"))
+    }
+    let out: Vec<(str, std.json.Value)> = [("role", crew.seat_value.text_value(crew.show_json.hold(role)))].to_vec()
+    if !(id is .Null) { out.push(("id", id.clone())) }
+    out.push(("status", crew.seat_value.text_value("done")))
+    out.push(("summary", crew.seat_value.text_value("<one line>")))
+    if details is .Some(d) { out.push(("details", d.clone())) }
+    crew.show_json.plain(crew.show_json.pretty(crew.record_json.object(out)))
+}
+
+fn add_pairs(mut all: Vec<(str, std.json.Value)>, from: std.json.Value) {
+    for (key, value) in crew.seat_value.entries(from) { all.push((key.clone(), value.clone())) }
+}
+
+/// The outward items a builder owes answers for.
+fn outward_section(batch: std.json.Value, mut lines: Vec<str>) {
+    add(mut lines, ["", "## Outward items to answer",
+        "Each item below was found by the outward review. Nothing has checked it. Before you change production code for an item, write one standalone test that fails because of it and run it. Then fix the item.",
+        "Save the exact bytes of that test to the item's candidate path. Remove the copy you ran in the checkout unless your charter calls for a lasting test. Code runs the saved bytes on the tree from before the fix, where the test must be red, and again on the fixed tree."].to_vec())
+    lines.push(if crew.seat_value.has(batch, "runner") { field(batch, "runner") } else { "" })
+    for entry in crew.seat_value.items(val(batch, "items")) {
+        let all: Vec<(str, std.json.Value)> = []
+        for key in ["id", "candidate", "item"].to_vec() {
+            if crew.seat_value.get(entry, key) is .Some(found) { all.push((key.clone(), found.clone())) }
+        }
+        lines.push(json(crew.record_json.object(all)))
+    }
+    add(mut lines, ["details.outwardAnswers has exactly one entry for every id above, with all values as nonblank strings:",
+        "- {id, result: \"fixed\", file, title, input, writer}: file is where the test runs, title is its exact name, writer is the path:line of the production code that writes the input or takes it in from outside.",
+        "- {id, result: \"untested\", reason, writer}: you fixed the item and could not write a test for it.",
+        "- {id, result: \"left\", reason, citation}: you did not fix it. reason is no-writer (no production code writes the input or takes it in from outside), item-wrong, or unreachable-by-test. citation is a path:line."].to_vec())
+}
+
+fn tier_of(request: std.json.Value, spec: std.json.Value) -> std.json.Value {
+    let own = val(request, "tier")
+    if own is .Null { val(spec, "tier") } else { own }
+}
+
+/// `repairPromptFor`: the return file failed validation.
+pub fn repair_prompt(request: std.json.Value, spec: std.json.Value) -> str {
+    let role = crew.show_json.plain(crew.seat_value.str_of(val(request, "role")) ?? "")
+    let batch = val(request, "outwardBatch")
+    let outward = crew.seat_value.truthy(batch)
+    let lines: Vec<str> = []
+    lines.push(if outward { "Your envelope was refused. Do not redo the assignment. For an outward item named in the defects you may test and fix it and write its candidate file; edit nothing else." } else { "Your envelope was refused. Do not redo the assignment and do not edit any other file." })
+    add(mut lines, ["", "## Defects"].to_vec())
+    for defect in crew.seat_value.items(val(val(request, "repair"), "defects")) { lines.push("- ${show(defect)}") }
+    if outward { outward_section(batch, mut lines) }
+    add(mut lines, ["", "## Return",
+        "Read the existing file at the return path below and keep its completed results. Write only a corrected",
+        "P2 envelope, as JSON, to that same path; nothing else you write counts as your return."].to_vec())
+    lines.push("Envelope id: ${field(request, "id")}")
+    lines.push("Return path: ${field(request, "returnPath")}")
+    lines.push(example(role, val(request, "id"), tier_of(request, spec), request, false, batch))
+    add(mut lines, ["status is done, insufficient or escalate; use insufficient or escalate instead of faking a done.", ""].to_vec())
+    std.text.join(lines, "\n")
+}
+
+/// The pathspecs of the assigned paths, or nothing when a command cannot name them.
+fn pathspecs(paths: Vec<std.json.Value>) -> str {
+    let out: Vec<str> = []
+    for value in paths {
+        let path = show(value)
+        if path.contains("\r") || path.contains("\n") { return "" }
+        let pattern = std.bytes.Bytes.new()
+        for i in 0..path.len() {
+            let b = path.byte(i)
+            if i == 0 || b == '*' || b == '?' || b == '[' || b == '\\' { pattern.push_str("\\") }
+            pattern.push_byte(b)
+        }
+        let escaped = std.sys.decode_utf8_lossy(pattern.view_of().to_vec()).replace("'", "'\"'\"'")
+        out.push("':(top,glob)$escaped'")
+    }
+    std.text.join(out, " ")
+}
+
+/// What the diff and log commands of one request read.
+struct Scope {
+    part: bool
+    specs: str
+}
+
+fn scoped(s: Scope, command: str, fallback: str) -> str {
+    if s.specs.is_empty() { fallback.clone() } else { "$command -- ${s.specs}" }
+}
+
+fn compare_files(from: str, to: str) -> str {
+    "assigned file entries at $from and $to"
+}
+
+/// `reviewDiff(from, to)`; an empty `to` is one argument.
+fn review_diff(s: Scope, from: str, to: str) -> str {
+    let range = if to.is_empty() { from.clone() } else { "$from $to" }
+    let command = "git diff --no-ext-diff --no-textconv --no-renames --no-relative --ignore-submodules=none $range"
+    if !s.part { return "$command --" }
+    scoped(s, command, compare_files(from, if to.is_empty() { "the worktree" } else { to }))
+}
+
+fn legacy_diff(s: Scope, from: str, to: str) -> str {
+    let command = if to.is_empty() { "git diff $from" } else { "git diff $from $to" }
+    if !s.part { return command }
+    scoped(s, command, compare_files(from, if to.is_empty() { "the worktree" } else { to }))
+}
+
+struct Review {
+    early: Vec<str>
+    reserve: Vec<str>
+    assignment: Vec<str>
+}
+
+fn review_sections(role: str, request: std.json.Value, spec: std.json.Value, s: Scope) -> Review {
+    let assignment = val(request, "reviewAssignment")
+    let assigned = crew.seat_value.truthy(assignment)
+    let outward = on(request, "outwardReview")
+    let rechecking = on(request, "recheckReview")
+    let tech: std.json.Value = .Null
+    if role == "tech-lead" && !rechecking { tech = val(request, "techLeadChangeReview") }
+    let continuity: std.json.Value = .Null
+    if role == "reviewer" && !outward { continuity = val(request, "reviewContinuity") }
+    let continued = crew.seat_value.truthy(continuity)
+    let previous = val(continuity, "previous")
+    let current = val(continuity, "current")
+    let lane = crew.seat_value.is_text(val(continuity, "scope"), "continuity")
+    let moved = lane && field(previous, "base") != field(current, "base")
+    let base_range = if moved { "${field(previous, "base")}..${field(current, "base")}" } else { "" }
+    let evidence: Vec<str> = []
+    if lane {
+        let parts = crew.seat_value.items(val(assignment, "paths"))
+        for entry in crew.seat_value.items(val(continuity, "paths")) {
+            let path = field(entry, "path")
+            let wanted = !s.part
+            for one in parts {
+                if show(one) == path { wanted = true }
+            }
+            if wanted { evidence.push(json(entry)) }
+        }
+    }
+    let evidence_json = "[${std.text.join(evidence, ",")}]"
+    let republish = on(val(spec, "finish"), "republish")
+    let early: Vec<str> = []
+    if continued {
+        add(mut early, ["", if lane { "## Review continuity" } else { "## Full review" }].to_vec())
+        early.push(if lane { "Start with the lane change${if s.part { " on the assigned paths" } else { "" }} since your last complete review." } else { "Earlier review comparison unavailable (${field(continuity, "reason")}). ${if s.part { "Review only the assigned paths." } else { "Review the full lane diff." }}" })
+        if !s.part { early.push("Whole diff for context: ${review_diff(s, field(current, "base"), field(current, "tree"))}") }
+        early.push("A must-fix may be anywhere in the lane diff. Still carry or close each earlier must-fix.")
+        if lane && !moved { early.push("Lane change: ${review_diff(s, field(previous, "tree"), field(current, "tree"))}") }
+        if moved {
+            early.push("Compare the old lane patch (${review_diff(s, field(previous, "base"), field(previous, "tree"))}) and the new lane patch (${review_diff(s, field(current, "base"), field(current, "tree"))}). Use the measured paths below; a diff between the checked trees would also include base changes.")
+            let log = if s.part { scoped(s, "git log $base_range", "commits in $base_range affecting the assigned file entries") } else { "git log $base_range --" }
+            early.push("New base commits: $log (${crew.seat_value.items(val(continuity, "baseCommits")).len()} ${if s.part { "base commits total" } else { "commits" }}). Base changes: ${review_diff(s, field(previous, "base"), field(current, "base"))}")
+            early.push("Check where the new base commits meet the lane change, including edits made by the rebase or the conflict turn.")
+            early.push("Hunk ranges are [old gap, deleted lines, new gap, added lines]; gaps count lines before the hunk.")
+        }
+        if lane && !assigned { early.push("Lane change paths: $evidence_json") }
+    }
+    let finish_shape = crew.seat_value.is_text(val(spec, "shape"), "finish")
+    let whole_review = (role == "reviewer" && (!finish_shape || on(val(spec, "finish"), "planning") || republish)) || (role == "tech-lead" && republish)
+    if !continued && !outward && whole_review && !on(request, "deltaReview") && !on(request, "reserveReview") && !rechecking && !crew.seat_value.truthy(tech) {
+        add(mut early, ["", "## Full review"].to_vec())
+        early.push(if assigned { "No earlier reviewed tree is given: any defect in your assignment may be a must-fix. Still carry or close each earlier must-fix in Feedback." } else { "No earlier reviewed tree is given: review the whole diff. The round-2 must-fix limit does not apply; any defect in the diff may be a must-fix. Still carry or close each earlier must-fix." })
+    }
+    if rechecking {
+        let recheck = val(request, "recheckReview")
+        let old = if val(recheck, "oldBase") is .Null { "${field(recheck, "reviewed")}^" } else { field(recheck, "oldBase") }
+        let onto = field(recheck, "onto")
+        add(mut early, ["", "## Recheck review"].to_vec())
+        early.push("Compare ${legacy_diff(s, old, field(recheck, "reviewed"))} with ${legacy_diff(s, onto, field(recheck, "rebased"))} to inspect lane code the rebase or the conflict turn altered. Use ${legacy_diff(s, old, onto)} to inspect the base's new commits. A must-fix is an earlier finding still unresolved, a defect in lane code the rebase or the conflict turn altered, or a defect where the base's new commits meet the lane's change. A new problem elsewhere in the already-reviewed diff is a should-fix. Report quality only in lane code altered by the rebase or conflict turn, or where the base changes meet the lane diff.")
+    }
+    if on(request, "deltaReview") {
+        let tree = field(val(request, "deltaReview"), "baseTree")
+        add(mut early, ["", "## Delta review"].to_vec())
+        early.push("A must-fix must be an earlier finding still unresolved or a defect in code changed since tree $tree. Use ${legacy_diff(s, tree, "")} to inspect the delta. Raise a new problem elsewhere as a should-fix. Report quality only in code changed since that tree.")
+    }
+    if crew.seat_value.truthy(tech) {
+        let tree = field(tech, "baseTree")
+        add(mut early, ["", "## Tech-lead change review"].to_vec())
+        early.push("Your last review in this run checked tree $tree. Use git diff $tree -- to see what changed. Review that change and what it affects first. You need not re-read unchanged code you have no reason to doubt. A must-fix may be anywhere in the lane diff. Still carry or close each earlier must-fix.")
+    }
+    let reserve: Vec<str> = []
+    if on(request, "reserveReview") {
+        let tree = field(val(request, "reserveReview"), "baseTree")
+        add(mut reserve, ["", "## Reserve re-review"].to_vec())
+        reserve.push("Review only the fix since tree $tree against the prior findings below, including regressions introduced by that fix. Use ${legacy_diff(s, tree, "")} to inspect the fix. Do not raise unrelated defects in the earlier diff. Report quality only in the fix since that tree. This is the final review: pass or stop.")
+    }
+    let out: Vec<str> = []
+    if assigned {
+        out.push("## Review assignment: ${field(assignment, "id")}")
+        if !s.part && !continued { out.push("Whole diff for context: ${review_diff(s, field(assignment, "wholeBase"), field(assignment, "tree"))}") }
+        out.push(if lane { "Assignment lane change: $evidence_json" } else { "Assignment range: ${review_diff(s, field(assignment, "base"), field(assignment, "tree"))}" })
+        if on(assignment, "parts") {
+            out.push("Parts: ${json(val(assignment, "parts"))}")
+            out.push("Check behaviour that crosses parts: callers and callees, or producers and consumers of types, schemas and wire shapes. ${if continued { "The assignment covers the seam, but a must-fix may be anywhere in the lane diff." } else { "Do not report defects local to a part." }}")
+        } else {
+            out.push("Assigned paths: ${json(val(assignment, "paths"))}")
+            if lane {
+                out.push("Read each assigned path in full. For a deleted path, read it from the current base ${field(current, "base")}, the earlier checked tree ${field(previous, "tree")}, or the earlier base ${field(previous, "base")}, in that order. Report on assigned paths; a must-fix may be anywhere in the lane diff.")
+            } else {
+                out.push("Read each assigned path in full (read deleted paths on the base). ${if continued { "Report on assigned paths; a must-fix may be anywhere in the lane diff." } else { "Report on those paths only." }}")
+            }
+            out.push("If an assigned path is an ordinary directory at a compared revision, treat the file as absent there. Do not recurse into the directory. For a submodule, review the commit pointer at the assigned path.")
+            out.push("Read other code only to check a caller, callee or contract of assigned code. For earlier findings in Feedback, you may also read their locations and the code needed to carry or close them.")
+        }
+        out.push("Scope requirements, failure modes, test-diff checks and coverage to this assignment. Report quality only on assigned paths, or across parts on the seam. Report the paths you inspected, not coverage of the whole diff. The review limits above still apply.")
+        out.push("The prior findings in Feedback belong only to this assignment. Apply the carry and closure rules above under the original IDs, even if paths moved or are outside this range. For this assignment, list every must-fix and at most five should-fix and consider findings together; count only omitted should-fix and consider findings in `findings_omitted`.")
+        out.push("")
+    }
+    Review { early, reserve, assignment: out }
+}
+
+/// A line break JavaScript's `^` follows ends at `at`.
+fn line_start(s: str, at: u64) -> bool {
+    if at == 0 { return true }
+    let b = s.byte(at - 1)
+    if b == '\n' || b == '\r' { return true }
+    at >= 3 && s.byte(at - 3) == 226 && s.byte(at - 2) == 128 && (b == 168 || b == 169)
+}
+
+fn line_end(s: str, at: u64) -> bool {
+    if at == s.len() || s.byte(at) == '\n' || s.byte(at) == '\r' { return true }
+    at + 3 <= s.len() && s.byte(at) == 226 && s.byte(at + 1) == 128 && (s.byte(at + 2) == 168 || s.byte(at + 2) == 169)
+}
+
+/// Whether a level one or two heading opens at `at`.
+fn heading_at(s: str, at: u64) -> bool {
+    if !line_start(s, at) { return false }
+    let i = at
+    while i < s.len() && i < at + 3 && s.byte(i) == ' ' { i += 1 }
+    let from = i
+    while i < s.len() && i < from + 2 && s.byte(i) == '#' { i += 1 }
+    i > from && (line_end(s, i) || s.byte(i) == ' ' || s.byte(i) == '\t')
+}
+
+/// The brief without its first `## Referenced issues` section.
+fn without_references(brief: str) -> str {
+    let head = "## Referenced issues"
+    for at in 0..brief.len() {
+        if !brief.is_char_boundary(at) || !line_start(brief, at) || !brief[at..brief.len()].starts_with(head) { continue }
+        let q = at + head.len()
+        if q < brief.len() && brief.byte(q) == '\r' { q += 1 }
+        if q >= brief.len() || brief.byte(q) != '\n' { continue }
+        q += 1
+        while q < brief.len() && !(brief.is_char_boundary(q) && heading_at(brief, q)) { q += 1 }
+        return "${brief[0..at]}${brief[q..brief.len()]}"
+    }
+    brief.clone()
+}
+
+/// `promptFor`: the first prompt of a turn. `guidelines` is the do-not-flag list, read by reviewers.
+pub fn prompt(request: std.json.Value, spec: std.json.Value, def: Definition, section: str, guidelines: str) -> str {
+    let role = crew.show_json.plain(crew.seat_value.str_of(val(request, "role")) ?? "")
+    let assignment = val(request, "reviewAssignment")
+    let paths = val(assignment, "paths")
+    let part = crew.seat_value.truthy(paths)
+    let scope = Scope { part, specs: pathspecs(crew.seat_value.items(paths)) }
+    let outward = on(request, "outwardReview")
+    let batch = val(request, "outwardBatch")
+    let ci = crew.seat_value.is_text(val(spec, "suiteGate"), "ci")
+    let plans = role == "planner" || role == "lead"
+    let boundary = val(spec, "verificationBoundary")
+    let gaps = val(spec, "baseGaps")
+    let finish = val(spec, "finish")
+    let republish = val(finish, "republish")
+    let hand = crew.record_json.boolean(val(republish, "handFinished")) ?? false
+    let review = review_sections(role, request, spec, scope)
+    let lines: Vec<str> = [def.body.clone(), "", "Definition source: ${def.source}"].to_vec()
+    for charter in def.charters { lines.push("Charter file (relative links in the definition resolve from ${dirname(def.source)}): $charter") }
+    if !outward {
+        if crew.seat_value.truthy(republish) {
+            let runs = if hand { "The loop runs fast checks without proof or review and leaves the PR body alone. " } else { "The loop runs proof, review and fast checks. " }
+            let gate = if ci { "It skips the local suite, pushes with a lease and waits for required PR checks. ${if hand { "A CI failure stops the pass." } else { "Leave CI repairs uncommitted for the loop to check and push." }}" } else { "It runs the local suite before pushing with a lease." }
+            add(mut lines, ["", "This pass rebases and updates the existing PR. $runs$gate Do not push, edit the PR or run the gates yourself."].to_vec())
+        } else if ci {
+            let unplanned = crew.seat_value.is_text(val(spec, "shape"), "finish") && !on(finish, "planning")
+            add(mut lines, ["", if unplanned { "The loop proves the named tests but does not run the suite (`suiteGate: ci`). CI runs it after the operator publishes the PR. Do not run these stages yourself." } else { "The loop proves the named tests, commits, rebases and opens the PR without running the suite (`suiteGate: ci`). CI runs the suite after the PR opens. The loop waits for the required checks and may ask the builder to repair a CI failure. Leave repairs uncommitted: the loop checks them and pushes a new commit without rebasing or editing the PR. Do not run these stages yourself." }].to_vec())
+        } else if role != "builder" {
+            add(mut lines, ["", "The loop proves each test the builder names on the old source and on the build, may reuse a proving old-source result from earlier in the run while its inputs are unchanged, and always runs the build side. It then runs the suite, commits, rebases and opens the PR. Do not run those stages yourself."].to_vec())
+        }
+    }
+    add(mut lines, ["", "## Brief"].to_vec())
+    let brief = field(request, "brief")
+    let trimmed = role == "lead" || (role == "builder" && !crew.seat_value.is_text(tier_of(request, spec), "mechanical"))
+    lines.push(if trimmed { without_references(brief) } else { brief })
+    if on(request, "planPath") { add(mut lines, ["", "Plan path: ${field(request, "planPath")}"].to_vec()) }
+    if plans && crew.seat_value.is_text(val(boundary, "policy"), "drill") {
+        add(mut lines, ["", "## Project verification boundary", "Policy: drill"].to_vec())
+        if crew.seat_value.get(boundary, "note") is .Some(note) { lines.push("Project note: ${json(note)}") }
+    }
+    if plans {
+        let policy = if val(gaps, "policy") is .Null { "build" } else { field(gaps, "policy") }
+        add(mut lines, ["", "## Project base gaps", "Policy: $policy"].to_vec())
+        if crew.seat_value.get(gaps, "note") is .Some(note) { lines.push("Project note: ${json(note)}") }
+    }
+    let checks = crew.seat_value.items(val(spec, "builderChecks"))
+    if role == "builder" && checks.len() > 0 {
+        add(mut lines, ["", "## Project checks", "Before returning, run each line below in the checkout, as written. They are this project's own fast checks and an exception to the rule against running whole packages. Report each line's command and result in `notes`. The loop does not run them or read their result; ${if ci { "the PR's required CI checks stay the gate." } else { "the suite stays the gate." }}"].to_vec())
+        for check in checks { lines.push("- ${show(check)}") }
+    }
+    if on(request, "reviewBase") && !on(request, "reviewContinuity") {
+        add(mut lines, ["", "Review ${if part { "the assigned paths in the lane range" } else { "the lane range" }} with ${review_diff(scope, field(request, "reviewBase"), "")}${if part { "." } else { " (plain git diff omits committed changes)." }}"].to_vec())
+    }
+    add(mut lines, review.early)
+    if role == "reviewer" || role == "tech-lead" {
+        if !outward {
+            let report = val(request, "builderReport")
+            let tests = val(report, "tests")
+            add(mut lines, ["", "## Builder report", "Tests: ${if tests is .Null { "[]" } else { json(tests) }}", "Notes: ${json(val(report, "notes"))}"].to_vec())
+        }
+        add(mut lines, ["", "## Changed paths"].to_vec())
+        for path in crew.seat_value.items(val(request, "changedPaths")) { lines.push("- ${json(path)}") }
+        if !outward {
+            add(mut lines, ["", "## Do-not-flag list", if part { "Apply this list before writing findings. Its instructions to read the diff or untracked files apply only to assigned paths." } else { "Apply this list before writing findings." }, ""].to_vec())
+            lines.push(crew.seat_value.trim_end(guidelines))
+        }
+    }
+    if !section.is_empty() { add(mut lines, ["", section.clone()].to_vec()) }
+    add(mut lines, review.reserve)
+    lines.push("")
+    add(mut lines, review.assignment)
+    let feedback = val(request, "feedback")
+    add(mut lines, ["## Feedback", if feedback is .Null { "[]" } else { json(feedback) }].to_vec())
+    let blockers = val(request, "importedBlockers")
+    if crew.seat_value.items(blockers).len() > 0 {
+        add(mut lines, ["", "## Imported blockers", "Context only, not Feedback: blockers an earlier pass recorded, which this finish fixes. Their IDs are in use; give a new finding a new ID.", json(blockers)].to_vec())
+    }
+    if crew.seat_value.truthy(batch) { outward_section(batch, mut lines) }
+    add(mut lines, ["", "## Return",
+        "This ACP turn has no submit_envelope tool. When the work is done, write your envelope as JSON",
+        "directly to the return path below. This P2 shape overrides any envelope or submission instruction",
+        "in the definition or charter above; nothing else you write counts as your return."].to_vec())
+    lines.push("Envelope id: ${field(request, "id")}")
+    lines.push("Return path: ${field(request, "returnPath")}")
+    lines.push("Task directory: ${field(spec, "taskDir")}")
+    lines.push(example(role, val(request, "id"), tier_of(request, spec), request, outward, batch))
+    lines.push(if outward { "Use status done for a completed report, including an empty list. Do not report a verdict." } else { "status is done, insufficient or escalate; use insufficient or escalate instead of faking a done." })
+    lines.push("")
+    std.text.join(lines, "\n")
+}
+
+/// The bytes one attempt is sent: a rerun repeats the `prior` prompt, a claude seat is told its wait
+/// limit, and a turn cut at that limit is told so. `wait_s` is the definition's own, 2400 when unset.
+pub fn render(request: std.json.Value, spec: std.json.Value, def: Definition, section: str, guidelines: str, agent: str, wait_s: Option<i64>, prior: Option<Prior>) -> str {
+    let rerun = val(request, "rerun")
+    let own = wait_s ?? 2400
+    let out = ""
+    let repeated = false
+    if crew.seat_value.truthy(rerun) {
+        if prior is .Some(p) {
+            out = p.prompt.clone()
+            repeated = true
+        }
+    }
+    if !repeated {
+        out = if on(request, "repair") { repair_prompt(request, spec) } else { prompt(request, spec, def, section, guidelines) }
+        if agent == "claude" { out.push("\n## Wait limit\nThis turn has a $own-second wait limit. Write your return before it; a turn with no return by then is cancelled.\n") }
+    }
+    let reason = val(rerun, "reason")
+    let stall = crew.seat_value.is_text(reason, "acp-permission-stall")
+    if stall || crew.seat_value.is_text(reason, "acp-seat-deadline") {
+        let limit = own
+        if prior is .Some(p) { limit = p.wait_s }
+        let cut = if stall { "The previous attempt stalled after an edit permission grant and was cut without a return." } else { "The previous attempt was cut after $limit seconds without a return." }
+        out.push("\n## Wait limit restart\n$cut Its partial changes remain in the worktree. A long-running command may have been killed. You must return before the $limit-second wait limit.\n")
+    }
+    out
+}

@@ -1,0 +1,170 @@
+/// The JavaScript operations on parsed values and strings that the seat text and return checks share.
+/// Strings from a parsed value are held as `show_json` holds them.
+namespace crew.seat_value
+
+/// `v.key` of a plain object, `.None` for `undefined`.
+pub fn get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    crew.record_json.get(v, key)
+}
+
+pub fn has(v: std.json.Value, key: str) -> bool {
+    get(v, key).is_some()
+}
+
+/// `v.key`, with `null` for `undefined`.
+pub fn at(v: std.json.Value, key: str) -> std.json.Value {
+    get(v, key) ?? std.json.Value.Null
+}
+
+pub fn plain_object(v: std.json.Value) -> bool {
+    crew.record_json.fields(v).is_some()
+}
+
+/// `Object.entries(v)`, in JavaScript's key order.
+pub fn entries(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    let .Some(all) = crew.record_json.fields(v) else { return out }
+    let keys: Vec<str> = []
+    for (key, _) in all { keys.push(key.clone()) }
+    for i in crew.show_json.order(keys) { out.push((all[i].0.clone(), all[i].1.clone())) }
+    out
+}
+
+pub fn str_of(v: std.json.Value) -> Option<str> {
+    crew.record_json.text(v)
+}
+
+/// The items of a list, empty for anything else.
+pub fn items(v: std.json.Value) -> Vec<std.json.Value> {
+    crew.record_json.list(v) ?? []
+}
+
+pub fn is_list(v: std.json.Value) -> bool {
+    crew.record_json.list(v).is_some()
+}
+
+pub fn truthy(v: std.json.Value) -> bool {
+    match v {
+        .Null => false,
+        .Bool { value } => value,
+        .Str { value } => !value.is_empty(),
+        .Number { value } => value.text != "0",
+        _ => true,
+    }
+}
+
+pub fn text_value(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+pub fn is_text(v: std.json.Value, want: str) -> bool {
+    if str_of(v) is .Some(s) { s == want } else { false }
+}
+
+pub fn one_of(v: std.json.Value, allowed: Vec<str>) -> bool {
+    if str_of(v) is .Some(s) { allowed.contains(s) } else { false }
+}
+
+/// A character JavaScript's `\s` and `trim` take as white space.
+pub fn space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 160 || c == 5760 || (c >= 8192 && c <= 8202) || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288 || c == 65279
+}
+
+/// The code point at `i` and its length in bytes.
+pub fn scalar(s: str, i: u64) -> (u32, u64) {
+    let d = std.text.decode_char(s, i)
+    let code: u32 = 0
+    let b = s.byte(i).to_u32()
+    if d.len == 1 {
+        code = b
+    } else if d.len == 2 {
+        code = (b - 192) * 64 + (s.byte(i + 1).to_u32() - 128)
+    } else if d.len == 3 {
+        code = (b - 224) * 4096 + (s.byte(i + 1).to_u32() - 128) * 64 + (s.byte(i + 2).to_u32() - 128)
+    } else {
+        code = (b - 240) * 262144 + (s.byte(i + 1).to_u32() - 128) * 4096 + (s.byte(i + 2).to_u32() - 128) * 64 + (s.byte(i + 3).to_u32() - 128)
+    }
+    (code, d.len)
+}
+
+pub fn trim_end(s: str) -> str {
+    let end: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let (c, n) = scalar(s, i)
+        i += n
+        if !space(c) { end = i }
+    }
+    s[0..end].clone()
+}
+
+pub fn trim(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() {
+        let (c, n) = scalar(s, i)
+        if !space(c) { break }
+        i += n
+    }
+    trim_end(s[i..s.len()].clone())
+}
+
+/// `s.length`: UTF-16 units. A held code unit (U+FDD0 and four hex digits) is one.
+pub fn units(s: str) -> u64 {
+    let out: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let (c, n) = scalar(s, i)
+        i += n
+        if c == 64976 { i += 4 }
+        out += if c > 65535 { 2 } else { 1 }
+    }
+    out
+}
+
+/// A control character: `[\x00-\x1f\x7f]`.
+pub fn controls(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) < 32 || s.byte(i) == 127 { return true }
+    }
+    false
+}
+
+/// A nonempty string.
+pub fn nonempty(v: std.json.Value) -> bool {
+    if str_of(v) is .Some(s) { !s.is_empty() } else { false }
+}
+
+/// A string with something besides white space.
+pub fn nonblank(v: std.json.Value) -> bool {
+    if str_of(v) is .Some(s) { !trim(s).is_empty() } else { false }
+}
+
+pub fn digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+/// `[1-9]\d*`
+pub fn positive(s: str) -> bool {
+    digits(s) && s.byte(0) != '0'
+}
+
+pub fn hex(s: str, a: u64, b: u64) -> bool {
+    if s.len() != a && s.len() != b { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !(std.text.is_ascii_digit(c) || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+/// What `RegExp.test` reads of a value that may be a string or a list holding one.
+pub fn coerced(v: std.json.Value) -> str {
+    if str_of(v) is .Some(s) { return s }
+    let all = items(v)
+    if all.len() == 1 { return coerced(all[0].clone()) }
+    ""
+}

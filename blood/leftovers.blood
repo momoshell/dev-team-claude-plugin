@@ -392,7 +392,7 @@ fn scan_name(mut s: Scan, expected: str) -> Option<str> {
 
 /// The message `JSON.parse` gives for a text it rejects. The open containers are kept on a list, so
 /// depth costs no stack.
-fn json_fault(text: str) -> str {
+pub fn json_fault(text: str) -> str {
     let s = Scan { units: [], pieces: [], at: 0 }
     let byte: u64 = 0
     for c in text.chars() {

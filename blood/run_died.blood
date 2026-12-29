@@ -58,16 +58,58 @@ pub fn remove_quiet(path: str) needs { std.sys.Fs } {
     let _ = try std.sys.Fs.remove(path)
 }
 
-/// Creates `path` holding `text`. False when something is already there.
-fn create(path: str, text: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Node's `homedir()`: `HOME` as it is, even when empty, else the account's home, from
+/// `/etc/passwd` and then from the system's lookup. `.None` when neither names one.
+pub fn node_home() -> Option<str> needs { std.sys.Env, std.sys.Fs, WriteIo } {
+    if std.sys.Env.var("HOME") is .Some(set) { return .Some(set.clone()) }
+    let listed: Option<str> = try {
+        crew.lane_core.account_home()?
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let found = listed ?? WriteIo.passwd_home() ?? ""
+    if found == "" { .None } else { .Some(found) }
+}
+
+/// Writes `bytes` to `fd` and closes it, once. `.Some` names the call that failed and why: a close
+/// after a good write can fail, and Node's `writeFileSync` fails with it.
+pub fn write_close(move fd: std.os.Fd, bytes: [u8]) -> Option<(std.sys.IoKind, str)> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write_all(fd, bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            return .Some((kind, "write"))
+        },
+    }
+    try {
+        std.sys.Fs.close(move fd)?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some((kind, "close")),
+    }
+}
+
+/// A claim file that was made and could not be written, and the call that failed. An `IoError` of
+/// a claim is its open.
+pub struct Unwritten {
+    kind: std.sys.IoKind
+    op: str
+}
+
+/// Creates `path` holding `text`. False when something is already there. A file this call made and
+/// could not write is removed: an empty claim names no holder and would never be reclaimed.
+fn create(path: str, text: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Unwritten } {
     let fd = try {
         std.sys.Fs.open(path, std.sys.OpenHow.CreateNew)?
     } catch {
         std.sys.IoError { kind: .Exists, .. } => return false,
         _ => ?,
     }
-    defer std.sys.Fs.close_quiet(move fd)
-    std.sys.Fs.write_all(fd, text)?
+    if write_close(move fd, text) is .Some((kind, op)) {
+        remove_quiet(path)
+        fail Unwritten { kind, op }
+    }
     true
 }
 
@@ -79,7 +121,7 @@ fn dead(text: str) -> bool needs { crew.run_pid.ProbeIo } {
 /// Takes `<stem>.claim` in `dir` without waiting. Returns its path, or `.None` when another process
 /// holds it. Only a holder proven dead loses it, to one contender at a time.
 pub fn claim(dir: str, stem: str) -> Option<str>
-needs { std.sys.Fs, std.sys.Process, crew.run_pid.ProbeIo } fails { std.sys.IoError } {
+needs { std.sys.Fs, std.sys.Process, crew.run_pid.ProbeIo } fails { std.sys.IoError, Unwritten } {
     let path = std.path.join(dir, "$stem.claim")
     let mine = crew.run_pid.own_record(std.sys.Process.pid().to_u64())
     if create(path, mine)? { return .Some(path) }
@@ -94,6 +136,7 @@ needs { std.sys.Fs, std.sys.Process, crew.run_pid.ProbeIo } fails { std.sys.IoEr
         if create(path, mine)? { .Some(path) } else { .None }
     } catch {
         std.sys.IoError { .. } => .None,
+        Unwritten { .. } => .None,
     }
 }
 
@@ -102,6 +145,7 @@ pub fn claim_stop(task: str, at: u64, lane: str) -> str
 needs { std.sys.Fs, std.sys.Process, crew.run_pid.ProbeIo } fails { Refused } {
     let taken = try { claim(task, "finish-$at")? } catch {
         std.sys.IoError { kind, .. } => { fail unappended(crew.journal.error_code(kind)) },
+        Unwritten { kind, .. } => { fail unappended(crew.journal.error_code(kind)) },
     }
     let .Some(path) = taken else { fail changed(lane) }
     path

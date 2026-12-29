@@ -252,7 +252,7 @@ fn skill(name: str, host: Host, workdir: str) -> Skill needs { std.sys.Fs } fail
     let file = try {
         std.sys.Fs.stat(crew.lane_core.real(path)?)?.kind == std.sys.FileKind.File
     } catch {
-        std.sys.IoError { kind, .. } => fail refused("grant-unsupported", "adapter-claude cannot read granted skill ${std.json.encode(path)} (${crew.show_json.fs_fault(kind, "stat", path)}) — refusing to boot a silently weaker seat"),
+        std.sys.IoError { kind, .. } => fail refused("grant-unsupported", "adapter-claude cannot read granted skill ${std.json.encode(path)} (${crew.journal.fault(kind, "stat", path)}) — refusing to boot a silently weaker seat"),
     }
     if !file { fail refused("grant-unsupported", "adapter-claude granted skill ${std.json.encode(path)} is not a file — refusing to boot a seat whose skill the CLI will not load") }
     let parts = path.split("/")

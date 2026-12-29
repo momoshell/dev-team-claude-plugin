@@ -30,22 +30,40 @@ pub struct Report {
     rows: Vec<Row>
 }
 
-/// What the calibration needs to run a command.
-struct Runner {
-    checkout: str
-    project_dir: str
-    budgets: Budgets
-    proof_ms: u64
+/// What it takes to run a command in a scratch worktree. `crew ci-checks accept` uses it too.
+pub struct Runner {
+    pub checkout: str
+    pub project_dir: str
+    pub budgets: Budgets
+    pub proof_ms: u64
+    /// The whole environment of each command.
+    pub env: Vec<str>
+    /// The scratch folder under `TMPDIR` is `<prefix>-<suffix>`, or `<prefix>-<pid>-<time>` without
+    /// a suffix, and the worktree is `leaf` in it.
+    pub prefix: str
+    pub suffix: str
+    pub leaf: str
+    pub git_options: Vec<str>
+    /// What the worktree checks out.
+    pub revision: str
+}
+
+/// The calibration's own: `HEAD` in `crew-onboard-*/tree`.
+pub fn Runner.new(checkout: str, project_dir: str, budgets: Budgets) -> Runner needs { std.sys.Env } {
+    Runner {
+        checkout: checkout.clone(), project_dir: project_dir.clone(), budgets, proof_ms: budgets.proof_ms,
+        env: crew.checks.clean_env(), prefix: "crew-onboard", suffix: "", leaf: "tree", git_options: [], revision: "HEAD",
+    }
 }
 
 /// A scratch worktree. `keep` once a command's cleanup is unproven: nothing is deleted then.
-struct Tree {
-    tmp: str
-    root: str
+pub struct Tree {
+    pub tmp: str
+    pub root: str
     added: bool
-    keep: bool
+    pub keep: bool
     /// A stop signal reached a command here: nothing more is started.
-    stopped: bool
+    pub stopped: bool
 }
 
 /// The proof entry being calibrated.
@@ -197,7 +215,8 @@ fn expand(token: str, keys: Vec<str>, values: Vec<str>) -> str {
         if token.byte(i) == '{' {
             for k in 0..keys.len() {
                 let name = "{${keys[k]}}"
-                if i + name.len() <= token.len() && token[i..i + name.len()].clone() == name {
+                // `{` starts a character; the byte where `name` would end may not.
+                if token[i..token.len()].starts_with(name) {
                     out.push_str(values[k].clone())
                     i += name.len()
                     hit = true
@@ -234,30 +253,45 @@ fn split(text: str, project_dir: str) -> Vec<str> {
     words(text, ["projectDir"].to_vec(), [project_dir.clone()].to_vec())
 }
 
-fn command(cwd: str, argv: Vec<str>, timeout_ms: u64, budgets: Budgets, watcher: std.sys.SignalWatcher) -> crew.checks.Run
-needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+fn command(cwd: str, argv: Vec<str>, timeout_ms: u64, budgets: Budgets, env: Vec<str>, watcher: std.sys.SignalWatcher) -> crew.checks.Run
+needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     let program = if argv.len() > 0 { argv[0].clone() } else { "" }
     let args = if argv.len() > 0 { argv.slice(1, argv.len()) } else { [] }
     crew.checks.run(crew.checks.Spec {
-        cwd: cwd.clone(), program, args, env: crew.checks.clean_env(), timeout_ms,
+        cwd: cwd.clone(), program, args, env: env.clone(), timeout_ms,
     }, budgets.controls, watcher)
 }
 
 /// Runs a command in `tree`, and keeps the tree when its group may have survived.
-fn in_tree(mut tree: Tree, argv: Vec<str>, timeout_ms: u64, r: Runner, watcher: std.sys.SignalWatcher) -> crew.checks.Run
-needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
-    let run = command(tree.root, argv, timeout_ms, r.budgets, watcher)
+pub fn in_tree(mut tree: Tree, argv: Vec<str>, timeout_ms: u64, r: Runner, watcher: std.sys.SignalWatcher) -> crew.checks.Run
+needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let run = command(tree.root, argv, timeout_ms, r.budgets, r.env, watcher)
     if run.unproven { tree.keep = true }
     if run.stopped { tree.stopped = true }
     run
 }
 
-fn scratch() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
-    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
-    let root = crew.onboard_record.resolve("/", std.sys.Fs.resolve(if base == "" { "/tmp" } else { base })?)
-    let dir = "$root/crew-onboard-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+/// As `mkdtemp(join(os.tmpdir(), prefix))`, then `realpathSync`: the folder's path, relative or
+/// through a link as the variable gave it, and its real path, which only the worktree takes.
+fn scratch(prefix: str, suffix: str) -> (str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    // As `os.tmpdir()`: the first of these that is set and not empty.
+    let base = ""
+    for name in ["TMPDIR", "TMP", "TEMP"] {
+        base = std.sys.Env.var(name) ?? ""
+        if base != "" { break }
+    }
+    if base == "" { base = "/tmp" }
+    let own = if suffix == "" { "${std.sys.Process.pid()}-${std.sys.Clock.now()}" } else { suffix.clone() }
+    let dir = std.path.normalize("$base/$prefix-$own")
     std.sys.Fs.create_dir_mode(dir, 448)?
-    dir
+    try {
+        (dir.clone(), crew.lane_core.real(dir)?)
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Fs.remove_tree(dir) ?? ()
+            fail std.sys.IoError { path, kind }
+        },
+    }
 }
 
 /// For the worktree commands: a stop signal waits, since a killed `git worktree add` or `remove` can
@@ -268,19 +302,33 @@ fn to_the_end(budgets: Budgets) -> Budgets {
     held
 }
 
-/// Adds a detached worktree of `HEAD` and runs `worktreeSetup` in it. The tree joins `trees` first,
-/// so a failure still cleans it up.
+/// Adds a detached worktree of `r.revision` and returns the `git worktree add` run. The tree joins
+/// `trees` first, so a failure still cleans it up.
+pub fn add(mut trees: Vec<Tree>, r: Runner, watcher: std.sys.SignalWatcher) -> crew.checks.Run
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { std.sys.IoError } {
+    let (tmp, real) = scratch(r.prefix, r.suffix)?
+    let k = trees.len()
+    let root = "$real/${r.leaf}"
+    trees.push(Tree { tmp: tmp.clone(), root: root.clone(), added: false, keep: false, stopped: false })
+    let argv = ["git"].to_vec()
+    for option in r.git_options { argv.push(option.clone()) }
+    for word in ["worktree", "add", "--detach", "--quiet"] { argv.push(word.clone()) }
+    argv.push(root)
+    argv.push(r.revision.clone())
+    let run = command(r.checkout, argv, r.budgets.git_ms, to_the_end(r.budgets), r.env, watcher)
+    if run.unproven { trees[k].keep = true }
+    if run.status == "green" { trees[k].added = true }
+    run
+}
+
+/// Adds a tree and runs `worktreeSetup` in it.
 fn open(mut trees: Vec<Tree>, setup: str, r: Runner, watcher: std.sys.SignalWatcher) -> u64
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
 fails { std.sys.IoError, crew.onboard_record.Failed } {
-    let tmp = scratch()?
     let k = trees.len()
-    trees.push(Tree { tmp: tmp.clone(), root: "$tmp/tree", added: false, keep: false, stopped: false })
-    let argv = ["git", "worktree", "add", "--detach", "--quiet", "$tmp/tree", "HEAD"].to_vec()
-    let add = command(r.checkout, argv, r.budgets.git_ms, to_the_end(r.budgets), watcher)
-    if add.unproven { trees[k].keep = true }
-    if add.status != "green" { fail crew.onboard_record.Failed { message: "worktree add: ${crew.checks.why(add)}" } }
-    trees[k].added = true
+    let added = add(mut trees, r, watcher)?
+    if added.status != "green" { fail crew.onboard_record.Failed { message: "worktree add: ${crew.checks.why(added)}" } }
     if std.sys.Signals.wait(watcher, .Some(0))? is .Some(_) { fail crew.onboard_record.Failed { message: "worktree add: cancelled" } }
     if setup != "" {
         let run = in_tree(mut trees[k], split(setup, r.project_dir), r.budgets.setup_ms, r, watcher)
@@ -302,32 +350,32 @@ pub fn registered(text: str, path: str) -> Option<bool> {
     .Some(found)
 }
 
-/// Removes one scratch tree. Returns why and what was kept when that is not proven. Git's
+/// Removes one scratch tree. Returns why and the path that was kept when that is not proven. Git's
 /// registration goes first: nothing is deleted under a tree Git still lists.
-fn dispose(tree: Tree, r: Runner, watcher: std.sys.SignalWatcher) -> Option<str>
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+pub fn dispose(tree: Tree, r: Runner, watcher: std.sys.SignalWatcher) -> Option<(str, str)>
+needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     let kept = tree.root.clone()
-    if tree.keep { return .Some("command cleanup unproven; kept $kept") }
+    if tree.keep { return .Some(("command cleanup unproven", kept)) }
     let listed = tree.added
     if !listed {
-        let list = command(r.checkout, ["git", "worktree", "list", "--porcelain", "-z"].to_vec(), r.budgets.git_ms, to_the_end(r.budgets), watcher)
+        let list = command(r.checkout, ["git", "worktree", "list", "--porcelain", "-z"].to_vec(), r.budgets.git_ms, to_the_end(r.budgets), r.env, watcher)
         let found: Option<bool> = .None
         if list.status == "green" { found = registered(list.stdout, kept) }
         let .Some(known) = found else {
-            return .Some("worktree registration could not be measured; kept $kept")
+            return .Some(("worktree registration could not be measured", kept))
         }
         listed = known
     }
     if listed {
         let argv = ["git", "worktree", "remove", "--force", "--force", kept.clone()].to_vec()
-        let removed = command(r.checkout, argv, r.budgets.git_ms, to_the_end(r.budgets), watcher)
-        if removed.status != "green" { return .Some("${crew.checks.why(removed)}; kept $kept") }
+        let removed = command(r.checkout, argv, r.budgets.git_ms, to_the_end(r.budgets), r.env, watcher)
+        if removed.status != "green" { return .Some((crew.checks.why(removed), kept)) }
     }
     try {
         std.sys.Fs.remove_tree(tree.tmp)?
         .None
     } catch {
-        std.sys.IoError { path, kind } => .Some("cannot remove ${crew.onboard_record.io_text(path, kind)}; kept ${tree.tmp}"),
+        std.sys.IoError { path, kind } => .Some(("cannot remove ${crew.onboard_record.io_text(path, kind)}", tree.tmp.clone())),
     }
 }
 
@@ -549,7 +597,7 @@ pub fn check(checkout: str, draft: str, project_dir: str, crew_root: str, budget
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, crew.run_pid.ProbeIo } {
     let rows: Vec<Row> = []
     let trees: Vec<Tree> = []
-    let r = Runner { checkout: checkout.clone(), project_dir: project_dir.clone(), budgets, proof_ms: budgets.proof_ms }
+    let r = Runner.new(checkout, project_dir, budgets)
     let project = std.json.Value.Null
     try {
         crew.onboard_record.require_project_directory(project_dir, crew_root)?
@@ -564,8 +612,8 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
         std.sys.IoError { path, kind } => refuse(mut rows, "io error at ${crew.onboard_record.io_text(path, kind)}"),
     }
     for i in 0..trees.len() {
-        if dispose(trees[i], r, watcher) is .Some(why) {
-            rows.push(Row { pattern: "cleanup", reason: "cleanup-unproven: $why" })
+        if dispose(trees[i], r, watcher) is .Some(left) {
+            rows.push(Row { pattern: "cleanup", reason: "cleanup-unproven: ${left.0}; kept ${left.1}" })
         }
     }
     if !all_proven(rows) { return Report { green: false, rows } }

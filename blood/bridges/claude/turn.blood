@@ -88,7 +88,7 @@ pub fn run(payload: Option<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs,
         failure(.None, "Error: standard input could not be read")
         return
     }
-    let .Some(value) = crew.bridges.claude.hook.parsed(text) else {
+    let .Some(value) = crew.record_json.parse_read(text) else {
         failure(.None, "SyntaxError: the hook payload is not JSON")
         return
     }

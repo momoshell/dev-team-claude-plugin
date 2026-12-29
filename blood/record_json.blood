@@ -11,6 +11,56 @@ pub fn parse(text: str) -> Option<std.json.Value> {
     }
 }
 
+/// Containers kept as written; `std.json` stops at 128 levels and `JSON.parse` does not.
+const KEEP: u64 = 64
+
+/// `text` with each container deeper than `KEEP` checked on its own and left as null. `.None` when
+/// one of them is not JSON or never closes.
+fn shallow(text: str) -> Option<str> {
+    let raw = std.bytes.of_str(text)
+    let out: Vec<u8> = []
+    let starts: Vec<u64> = []
+    let depth: u64 = 0
+    let quoted = false
+    let escaped = false
+    for byte in raw.view_of() {
+        out.push(byte)
+        if quoted {
+            if escaped {
+                escaped = false
+            } else if byte == '\\' {
+                escaped = true
+            } else if byte == '"' {
+                quoted = false
+            }
+        } else if byte == '"' {
+            quoted = true
+        } else if byte == '[' || byte == '{' {
+            depth += 1
+            if depth > KEEP { starts.push(out.len() - 1) }
+        } else if (byte == ']' || byte == '}') && depth > 0 {
+            if depth > KEEP {
+                let start = starts.pop() ?? out.len()
+                let chunk: Vec<u8> = []
+                for k in start..out.len() { chunk.push(out[k]) }
+                if parse(std.sys.decode_utf8_lossy(chunk)) is .None { return .None }
+                out.truncate(start)
+                for c in std.bytes.of_str("null") { out.push(c) }
+            }
+            depth -= 1
+        }
+    }
+    if depth > KEEP { return .None }
+    .Some(std.sys.decode_utf8_lossy(out))
+}
+
+/// `JSON.parse` of a value that is only read, however deep it is: what lies below `KEEP` levels is
+/// null, so never write the result back.
+pub fn parse_read(text: str) -> Option<std.json.Value> {
+    let .Some(kept) = shallow(text) else { return .None }
+    parse(kept)
+}
+
 /// The fields of an object, a repeated key keeping its first place and its last value.
 /// `.None` when `v` is not an object.
 pub fn fields(v: std.json.Value) -> Option<Vec<(str, std.json.Value)>> {

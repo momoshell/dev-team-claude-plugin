@@ -1,0 +1,647 @@
+/// `crew ci-checks list | dismiss <id> | accept <id> [--command <text>] [--checkout <dir>]`, from
+/// `crew/ci-checks.mjs`: the failed CI steps crew recorded for this project. The recorded command
+/// text comes from a CI log, which a pull request can influence: it is never run or stored as a
+/// check before the operator reads it and says yes.
+namespace crew.ci_checks
+
+const USAGE: str = "usage: crew ci-checks list | dismiss <id> | accept <id> [--command <text>] [--checkout <dir>]"
+const PROMPT: str = "Run it in a scratch checkout and add it if green? [y/N] "
+/// How many taken scratch folder names end the run.
+const SCRATCH_TRIES: u32 = 8
+
+/// The limits of one run of the verb.
+@derive(Copy)
+pub struct Budgets {
+    /// `git remote get-url origin`.
+    origin_ms: u64
+    /// The script, when the record has no `fastChecksTimeoutMs`.
+    check_ms: u64
+    /// Every Git command, `worktreeSetup`, and how commands are watched.
+    trees: crew.calibration.Budgets
+}
+
+pub fn Budgets.new() -> Budgets {
+    let trees = crew.calibration.Budgets.new()
+    trees.controls.sleep_credit = true
+    Budgets { origin_ms: 60000, check_ms: 120000, trees }
+}
+
+/// A parsed command line.
+struct Cli {
+    verb: str
+    id: str
+    command: Option<str>
+    checkout: Option<str>
+}
+
+fn parse(args: Vec<str>) -> Option<Cli> {
+    let words: Vec<str> = []
+    let command: Option<str> = .None
+    let checkout: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let flag = args[i].clone()
+        if !flag.starts_with("-") {
+            words.push(flag)
+        } else if flag == "--command" && i + 1 < args.len() && command.is_none() {
+            i += 1
+            command = .Some(args[i].clone())
+        } else if flag == "--checkout" && i + 1 < args.len() && checkout.is_none() {
+            i += 1
+            checkout = .Some(args[i].clone())
+        } else {
+            return .None
+        }
+        i += 1
+    }
+    if words.len() == 0 { return .None }
+    let verb = words[0].clone()
+    let arity: u64 = if verb == "list" { 1 } else if verb == "dismiss" || verb == "accept" { 2 } else { 0 }
+    if words.len() != arity || (command.is_some() && verb != "accept") { return .None }
+    let id = if words.len() > 1 { words[1].clone() } else { "" }
+    .Some(Cli { verb, id, command, checkout })
+}
+
+fn hex(code: u32) -> str {
+    let digits = "0123456789abcdef"
+    let n = code.to_u64()
+    let out = ""
+    loop {
+        let d = n % 16
+        out = "${digits[d..d + 1]}$out"
+        n = n / 16
+        if n == 0 { break }
+    }
+    out
+}
+
+/// For printing: nothing from a log or a command reaches the terminal as a control.
+pub fn shown(text: str) -> str {
+    // One buffer: a failed command can print a line of many megabytes.
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    for ch in text.chars() {
+        let code: u32 = ch
+        let next = at + crew.readgate.utf8_len(code)
+        if crew.lane_core.unprintable(code) { out.push_str("\\u{${hex(code)}}") } else { out.push_str(text[at..next]) }
+        at = next
+    }
+    out.to_str() ?? ""
+}
+
+/// Whether a check script may not hold `text`: a control or format character other than newline
+/// and tab.
+fn unsafe_script(text: str) -> bool {
+    for ch in text.chars() {
+        let code: u32 = ch
+        if code != 9 && code != 10 && crew.lane_core.unprintable(code) { return true }
+    }
+    false
+}
+
+/// The script shown, run and installed. `-e` and `pipefail` stop a failed line from passing. A red
+/// check's output names its step first. The names come from CI, so they are quoted for the shell.
+fn script_of(names: Vec<str>, command: str) -> str {
+    let step = "CI step: ${names[0]} / ${names[1]} / ${names[2]}"
+    let label = ""
+    let at: u64 = 0
+    for ch in step.chars() {
+        let code: u32 = ch
+        let next = at + crew.readgate.utf8_len(code)
+        label.push(if crew.lane_core.unprintable(code) { " " } else if code == '\'' { "'\\''" } else { step[at..next].clone() })
+        at = next
+    }
+    "set -eo pipefail\nprintf '%s\\n' '$label'\n$command\n"
+}
+
+fn title(names: Vec<str>) -> str {
+    shown("${names[0]} / ${names[1]} / ${names[2]}")
+}
+
+fn preview(names: Vec<str>, script: str, head: str) -> str {
+    let lines: Vec<str> = []
+    for line in script[0..script.len() - 1].clone().split("\n") {
+        let parts: Vec<str> = []
+        for part in line.split("\t") { parts.push(shown(part)) }
+        lines.push("  | ${std.text.join(parts, "\t")}")
+    }
+    "${title(names)}\nThe script, exactly:\n${std.text.join(lines, "\n")}\nIt runs as `bash <script>` at HEAD $head.\nLanes run it on uncommitted changes: a step that compares with git (for example git diff --exit-code) needs a --command that does not.\n"
+}
+
+/// A recorded value as a template string shows it.
+fn plain(value: std.json.Value) -> str {
+    crew.record_json.text(value) ?? crew.record_json.encode(value, 0)
+}
+
+fn describe(step: crew.ci_learning.Step) -> str fails { crew.onboard_record.Failed } {
+    let status = if step.decision != "" {
+        "${step.decision}; failed in ${step.since} lane(s) since"
+    } else if step.suggested {
+        "suggested"
+    } else {
+        "recorded"
+    }
+    let unread = if step.tests_unknown > 0 { " (failing tests unknown in ${step.tests_unknown}: log not read)" } else { "" }
+    let time = if step.seconds.is_null() { "unknown (${plain(step.seconds_reason)})" } else { "${plain(step.seconds)}s" }
+    let last = ""
+    if step.decision == "accepted" {
+        // `String(at)`; `spell` has `null` for a time too long to be finite.
+        let time = if std.f64.is_finite(step.accepted_at) { crew.show_json.spell(step.accepted_at) } else { "Infinity" }
+        last = "  check: bash {projectDir}/ci-check-${step.id}-$time.sh"
+    } else if step.command.is_null() {
+        last = "  command: ${shown("not recorded (${plain(step.command_reason)}); give it with --command")}"
+    } else {
+        let .Some(command) = crew.record_json.text(step.command) else {
+            fail crew.onboard_record.Failed { message: "step.command?.includes is not a function" }
+        }
+        let masked = if command.contains("***") { " (holds a masked secret (***); give one without it with --command)" } else { "" }
+        last = "  command: ${shown(command)}$masked"
+    }
+    "${step.id}  ${title(step.names)}\n  $status; failed in ${step.lanes} lane(s)$unread; CI time $time\n$last"
+}
+
+/// The `suiteGate` of the personal `settings.json` that `crew start` applies, or "" when it sets none.
+fn personal_gate(path: str) -> str needs { std.sys.Fs } fails { crew.onboard_record.Failed } {
+    let text = try {
+        crew.lane_core.read_lossy(path)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return "",
+        std.sys.IoError { kind, .. } => fail crew.onboard_record.Failed { message: "cannot read $path for suiteLock: ${crew.journal.error_code(kind)}" },
+    }
+    let .Some(settings) = crew.record_json.parse_read(text) else {
+        fail crew.onboard_record.Failed { message: "invalid JSON in $path for suiteLock: ${crew.show_json.json_fault(text)}" }
+    }
+    if crew.record_json.fields(settings).is_none() { fail crew.onboard_record.Failed { message: "$path must contain a JSON object for suiteLock" } }
+    if crew.record_json.get(settings, "suiteLock") is .Some(lock) && crew.record_json.boolean(lock).is_none() {
+        fail crew.onboard_record.Failed { message: "$path: suiteLock must be a boolean" }
+    }
+    let .Some(gate) = crew.record_json.get(settings, "suiteGate") else { return "" }
+    if crew.record_json.text(gate) != .Some("lane") { fail crew.onboard_record.Failed { message: "$path: suiteGate must be \"lane\"" } }
+    "lane"
+}
+
+fn refuse(why: str) -> u8 needs { std.sys.Stdio } {
+    // Best-effort, and a closed standard error must not end the process by SIGPIPE.
+    let _ = try {
+        std.sys.Stdio.write_err_bytes_no_sigpipe("crew ci-checks: $why\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    1
+}
+
+/// Prints `lines` after a write. A failure says what was `done`, so it does not read as a refusal.
+fn report(lines: str, done: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out_no_sigpipe(lines)?
+        0
+    } catch {
+        std.sys.IoError { .. } => refuse("$done, but the output could not be written"),
+    }
+}
+
+/// The environment of every command but the origin probe: a suite command's, with nothing that
+/// points Git at a repository other than the checkout.
+fn command_env() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for entry in crew.checks.clean_env() {
+        if !crew.checks.redirects_git(entry.split("=")[0]) { out.push(entry.clone()) }
+    }
+    out
+}
+
+fn git_output(cwd: str, args: Vec<str>, budgets: Budgets) -> Option<str>
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { std.sys.IoError, crew.onboard_record.Failed } {
+    let watcher = crew.child.stop_signals()?
+    defer std.sys.Signals.close(move watcher) ?? ()
+    let run = crew.checks.run(crew.checks.Spec {
+        cwd: cwd.clone(), program: "git", args: args.clone(), env: command_env(), timeout_ms: budgets.trees.git_ms,
+    }, budgets.trees.controls, watcher)
+    // Before green: a Git that had already exited is green with the signal taken.
+    if run.stopped || run.status == "cancelled" { fail crew.onboard_record.Failed { message: "stopped by a signal" } }
+    if run.status == "green" { .Some(crew.readgate.trim_space(run.stdout)) } else { .None }
+}
+
+/// The first line of standard input, ended as Node's `readline` ends one. "" when there is none.
+fn answer() -> str needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let got = std.bytes.Bytes.new()
+    loop {
+        // Only what is new, and the two bytes before it: U+2028 and U+2029 are E2 80 A8 and A9.
+        let at = if got.len() > 2 { got.len() - 2 } else { 0 }
+        let more = std.sys.Stdio.read_in(mut got)?
+        let end = got.len()
+        while at < end {
+            let b = got.byte(at)
+            if b == '\n' || b == '\r' || (b == 226u8 && at + 2 < end && got.byte(at + 1) == 128u8 && (got.byte(at + 2) == 168u8 || got.byte(at + 2) == 169u8)) {
+                end = at
+            } else {
+                at += 1
+            }
+        }
+        if end < got.len() || more == 0 { return std.sys.decode_utf8_lossy(got.view_of()[0..end].to_vec()) }
+    }
+}
+
+fn confirmed() -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(PROMPT)?
+    // Input that cannot be read is a closed one.
+    let line = answer() ?? ""
+    let said = crew.onboard_record.lower(crew.readgate.trim_space(line))
+    said == "y" || said == "yes"
+}
+
+fn wall_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1000000
+}
+
+/// `(millis / 1000).toFixed(1)`: the sign, then the exact value of the double, a half upwards.
+fn seconds(millis: i64) -> str {
+    let sign = if millis < 0 { "-" } else { "" }
+    let x = std.f64.abs(millis.to_f64() / 1000.0)
+    // Doubled, which is exact, until it is a whole number: `x` is then that number over `unit`.
+    let unit: u64 = 1
+    while x != 0.0 && x < 4503599627370496.0 {
+        x *= 2.0
+        unit *= 2
+    }
+    let scaled = std.f64.to_u64(x)
+    let tenths = scaled / unit * 10 + (scaled % unit * 10 + unit / 2) / unit
+    "$sign${tenths / 10}.${tenths % 10}"
+}
+
+/// What the check came to. An empty `failure` is green; `millis` is how long the script ran.
+struct Checked {
+    failure: str
+    millis: Option<i64>
+}
+
+/// `HEAD` and the porcelain status of the scratch checkout, byte for byte.
+fn state(mut tree: crew.calibration.Tree, r: crew.calibration.Runner, watcher: std.sys.SignalWatcher) -> (str, str)
+needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { crew.onboard_record.Failed } {
+    let reads: Vec<str> = []
+    for argv in [["git", "rev-parse", "HEAD"].to_vec(), ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"].to_vec()] {
+        let read = crew.calibration.in_tree(mut tree, argv, r.budgets.git_ms, r, watcher)
+        if read.status != "green" { fail crew.onboard_record.Failed { message: "cannot read the scratch checkout: ${crew.checks.why(read)}" } }
+        reads.push(read.stdout.clone())
+    }
+    (reads[0].clone(), reads[1].clone())
+}
+
+fn entries(status: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in status.split("\u{0}") {
+        if entry != "" { out.push(entry.clone()) }
+    }
+    out
+}
+
+/// The last 20 lines of what a failed command wrote, after a newline, or "".
+fn tail(run: crew.checks.Run) -> str {
+    let marked = crew.readgate.trim_space("|${run.stdout}${run.stderr}")
+    let text = marked[1..marked.len()].clone()
+    if text == "" { return "" }
+    // Found from the end: a list of every line of a long output is not made.
+    let from = text.len()
+    let breaks: u32 = 0
+    while from > 0 {
+        if text.byte(from - 1) == '\n' {
+            if breaks == 19 { break }
+            breaks += 1
+        }
+        from -= 1
+    }
+    let out: Vec<str> = []
+    for line in text[from..text.len()].clone().split("\n") { out.push(shown(line.clone())) }
+    "\n${std.text.join(out, "\n")}"
+}
+
+/// How the command changed the scratch checkout, or "".
+fn changes(before: (str, str), after: (str, str)) -> str {
+    let changed: Vec<str> = []
+    if after.0 != before.0 { changed.push("HEAD moved") }
+    // The bytes decide. The list only says what differs, and can be empty when setup's leftovers
+    // were removed.
+    if after.1 != before.1 {
+        let was = entries(before.1)
+        let is = entries(after.1)
+        let differs: Vec<str> = []
+        for entry in is {
+            if !was.contains(entry) { differs.push(entry.clone()) }
+        }
+        for entry in was {
+            if !is.contains(entry) { differs.push("gone: $entry") }
+        }
+        if differs.len() == 0 { differs.push("git status changed") }
+        for i in 0..(if differs.len() > 20 { 20 } else { differs.len() }) { changed.push(differs[i].clone()) }
+    }
+    let out: Vec<str> = []
+    for entry in changed { out.push(shown(entry)) }
+    std.text.join(out, ", ")
+}
+
+/// Ends the run when a command of `tree` took a stop signal off the watcher, whatever its status.
+fn require_running(tree: crew.calibration.Tree) fails { crew.onboard_record.Failed } {
+    if tree.stopped { fail crew.onboard_record.Failed { message: "cancelled" } }
+}
+
+/// Whether Bash, started in `root`, would open some other file for the relative `path` than the one
+/// `path` names from the launch folder, where the script was written.
+fn names_another(root: str, path: str) -> bool needs { std.sys.Fs } {
+    let there = try {
+        crew.lane_core.real("$root/$path")?
+    } catch {
+        // Nothing there: Bash fails, as it does for Node.
+        std.sys.IoError { kind: .NotFound, .. } => return false,
+        std.sys.IoError { kind: .NotDir, .. } => return false,
+        std.sys.IoError { .. } => return true,
+    }
+    try {
+        there != crew.lane_core.real(path)?
+    } catch {
+        std.sys.IoError { .. } => true,
+    }
+}
+
+/// Runs the script in the tree that was just added, and fills `checked`.
+fn run_script(mut tree: crew.calibration.Tree, script: str, project: std.json.Value, r: crew.calibration.Runner, budgets: Budgets, mut checked: Checked, watcher: std.sys.SignalWatcher)
+needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { crew.onboard_record.Failed } {
+    if crew.record_json.get(project, "worktreeSetup") is .Some(value) {
+        let words = crew.calibration.words(plain(value), ["projectDir"].to_vec(), [r.project_dir.clone()].to_vec())
+        let setup = crew.calibration.in_tree(mut tree, words, r.budgets.setup_ms, r, watcher)
+        if setup.status != "green" || tree.keep {
+            let why = if setup.status == "green" { "cleanup-unproven" } else { crew.checks.why(setup) }
+            fail crew.onboard_record.Failed { message: "worktreeSetup did not pass: $why" }
+        }
+    }
+    // Beside the checkout, not in it: the command sees a clean tree.
+    let path = "${tree.tmp}/ci-check.sh"
+    try {
+        crew.onboard_record.write_new(path, script, 438u32)?
+    } catch {
+        // It holds `TMPDIR`; `validate` passes a message on as it is.
+        crew.onboard_record.Failed { message } => fail crew.onboard_record.Failed { message: shown(message) },
+    }
+    // The loop reads status and HEAD after a fast check: what a command writes would become part of
+    // a lane.
+    // shortcut: ignored files are not seen, nor a rewrite (worktree or index) of a file
+    // `worktreeSetup` had already left changed that keeps its status; compare tree snapshots if that
+    // matters.
+    let before = state(mut tree, r, watcher)?
+    // The operator approved a run at this commit: a setup that left another one checked out proves
+    // nothing about it.
+    if crew.readgate.trim_space(before.0) != r.revision {
+        fail crew.onboard_record.Failed { message: "worktreeSetup moved HEAD off ${r.revision}, so the command was not run" }
+    }
+    require_running(tree)?
+    let limit = budgets.check_ms
+    if crew.record_json.get(project, "fastChecksTimeoutMs") is .Some(value) {
+        limit = (crew.record_json.integer(value) ?? 0).to_u64()
+    }
+    // The bytes shown are the bytes run.
+    if !path.starts_with("/") && names_another(tree.root, path) {
+        fail crew.onboard_record.Failed { message: "${shown(path)} names another file in the scratch checkout, so the command was not run" }
+    }
+    let started = wall_ms()
+    let run = crew.calibration.in_tree(mut tree, ["bash", path.clone()].to_vec(), limit, r, watcher)
+    checked.millis = .Some(wall_ms() - started)
+    if run.status != "green" {
+        let exit = ""
+        if run.code is .Some(code) && code != 0 { exit = " (exit $code)" }
+        fail crew.onboard_record.Failed { message: "the command did not pass: ${crew.checks.why(run)}$exit${tail(run)}" }
+    }
+    let changed = changes(before, state(mut tree, r, watcher)?)
+    if changed != "" {
+        fail crew.onboard_record.Failed { message: "the command changed the scratch checkout, so in a lane it would change the lane's files or HEAD: $changed" }
+    }
+    require_running(tree)?
+}
+
+/// `calibration.add` in a new scratch folder `crew-proof-XXXXXX`, six fresh characters for each
+/// attempt as `mkdtemp` adds them: an inbox knows crew's own checkout by them. A folder that is
+/// there is another's, and is neither used nor removed.
+fn add_scratch(mut trees: Vec<crew.calibration.Tree>, mut r: crew.calibration.Runner, watcher: std.sys.SignalWatcher) -> crew.checks.Run
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, std.sys.Random }
+fails { std.sys.IoError, std.os.Errno } {
+    let attempt = 1
+    loop {
+        r.suffix = std.text.to_hex(std.sys.Random.bytes(3)?.view_of().to_vec())
+        try {
+            return crew.calibration.add(mut trees, r, watcher)?
+        } catch {
+            std.sys.IoError { path, kind } => {
+                if !(kind is .Exists) || attempt == SCRATCH_TRIES { fail std.sys.IoError { path, kind } }
+            },
+        }
+        attempt += 1
+    }
+}
+
+/// Green only when the script passed in a checkout of `r.revision`, left it as it was and that
+/// checkout is gone again.
+fn validate(script: str, project: std.json.Value, mut r: crew.calibration.Runner, budgets: Budgets, watcher: std.sys.SignalWatcher) -> Checked
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, std.sys.Random } {
+    let trees: Vec<crew.calibration.Tree> = []
+    let checked = Checked { failure: "", millis: .None }
+    let unmade = "the scratch checkout could not be made"
+    try {
+        // Node's `runner-threw`: the scratch folder itself could not be made.
+        let added = try {
+            add_scratch(mut trees, mut r, watcher)?
+        } catch {
+            std.sys.IoError { .. } => fail crew.onboard_record.Failed { message: "$unmade: runner-threw" },
+            std.os.Errno { .. } => fail crew.onboard_record.Failed { message: "$unmade: runner-threw" },
+        }
+        if added.status != "green" { fail crew.onboard_record.Failed { message: "$unmade: ${crew.checks.why(added)}" } }
+        if std.sys.Signals.wait(watcher, .Some(0))? is .Some(_) { fail crew.onboard_record.Failed { message: "$unmade: cancelled" } }
+        run_script(mut trees[0], script, project, r, budgets, mut checked, watcher)?
+    } catch {
+        crew.onboard_record.Failed { message } => checked.failure = message,
+        std.sys.IoError { path, kind } => checked.failure = shown("${crew.journal.error_code(kind)}: '$path'"),
+    }
+    for i in 0..trees.len() {
+        if crew.calibration.dispose(trees[i], r, watcher) is .Some(left) && checked.failure == "" {
+            checked.failure = "the scratch checkout could not be removed: ${shown(left.1)}"
+        }
+    }
+    checked
+}
+
+fn step_of(steps: Vec<crew.ci_learning.Step>, id: str) -> Option<crew.ci_learning.Step> {
+    for step in steps {
+        if step.id == id { return .Some(step.clone()) }
+    }
+    .None
+}
+
+fn read_learning(dir: str) -> std.json.Value
+needs { std.sys.Fs }
+fails { crew.onboard_record.Failed, crew.ci_learning.Refused } {
+    crew.ci_learning.learning(std.path.join(dir, crew.ci_learning.FILE))?
+}
+
+/// Installs the script and its entry under the claim, unless the step was decided or the record
+/// edited since they were read. The record goes last: a script with no entry never runs.
+fn publish(dir: str, name: str, step: crew.ci_learning.Step, project: crew.onboard_record.Project, file: str, script: str)
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, crew.run_pid.ProbeIo, crew.onboard_record.Publish }
+fails { crew.onboard_record.Failed, crew.onboard_record.Refusal, crew.ci_learning.Refused } {
+    let held = crew.onboard_record.claim(dir)?
+    defer crew.run_died.remove_quiet(held)
+    let record = read_learning(dir)?
+    let checks = crew.record_json.get(project.fields, "fastChecks") ?? std.json.Value.Null
+    let now = step_of(crew.ci_learning.steps(name, record, checks), step.id)
+    let same = false
+    if now is .Some(found) { same = found.decision == step.decision }
+    if !same { fail crew.onboard_record.Failed { message: "${step.id} was decided while the check ran" } }
+    // Both before the script goes in: an accept that loses neither replaces nor removes another's.
+    crew.onboard_record.require_unchanged(dir, project)?
+    let installed = std.path.join(dir, file)
+    let there = try {
+        crew.onboard_record.entry_kind(installed)?
+    } catch {
+        std.sys.IoError { path, kind } => fail crew.onboard_record.Failed { message: crew.journal.fault(kind, "lstat", path) },
+    }
+    if there is .Some(_) { fail crew.onboard_record.Failed { message: "$installed is there already" } }
+    crew.ci_learning.replace_file(dir, file, script)?
+    errdefer crew.run_died.remove_quiet(std.path.join(dir, file))
+    crew.onboard_record.add_fast_check(dir, project, "bash {projectDir}/$file")?
+}
+
+fn dismiss(dir: str, id: str)
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, crew.run_pid.ProbeIo, crew.onboard_record.Publish }
+fails { crew.onboard_record.Failed, crew.ci_learning.Refused } {
+    let held = crew.onboard_record.claim(dir)?
+    defer crew.run_died.remove_quiet(held)
+    let record = read_learning(dir)?
+    let all = crew.record_json.fields(record) ?? []
+    let dismissed = crew.record_json.fields(crew.record_json.get(record, "dismissed") ?? std.json.Value.Null) ?? []
+    crew.record_json.put(mut dismissed, id, std.json.Value.from_i64(wall_ms()))
+    crew.record_json.put(mut all, "dismissed", crew.record_json.object(dismissed))
+    crew.ci_learning.replace_file(dir, crew.ci_learning.FILE, "${crew.record_json.encode(crew.record_json.object(all), 0)}\n")?
+}
+
+fn verb(cli: Cli, budgets: Budgets) -> u8
+needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, std.sys.Random, crew.run_pid.ProbeIo, crew.run_died.WriteIo, crew.onboard_record.Publish }
+fails { crew.onboard_record.Failed, crew.onboard_record.Refusal, crew.ci_learning.Refused, std.sys.IoError } {
+    let cwd = try {
+        std.sys.Fs.resolve(".")?
+    } catch {
+        std.sys.IoError { kind, .. } => fail crew.onboard_record.Failed { message: crew.journal.bare_fault(kind, "uv_cwd") },
+    }
+    let checkout = ""
+    if cli.checkout is .Some(given) && given != "" {
+        checkout = crew.onboard_record.resolve(cwd, given)
+    } else {
+        let .Some(top) = git_output(".", ["rev-parse", "--show-toplevel"].to_vec(), budgets)? else {
+            return refuse("not inside a git checkout; pass --checkout <dir>")
+        }
+        checkout = top
+    }
+    // Never the current folder for want of a home: its records are not the operator's.
+    let .Some(home) = crew.run_died.node_home() else { return refuse("cannot find the home folder; set HOME") }
+    let crew_root = crew.onboard_record.resolve(cwd, if home == "" { ".crew" } else { "$home/.crew" })
+    let dir = ""
+    {
+        let watcher = crew.child.stop_signals()?
+        defer std.sys.Signals.close(move watcher) ?? ()
+        dir = crew.onboard_record.project_dir(checkout, crew_root, budgets.origin_ms, watcher)?
+    }
+    // One read: the bytes that were validated are the bytes the append expects to replace.
+    let project = crew.onboard_record.read_onboarded(dir)?
+    let folders = dir.split("/")
+    let name = "${folders[folders.len() - 2]}/${folders[folders.len() - 1]}"
+    let record = read_learning(dir)?
+    let checks = crew.record_json.get(project.fields, "fastChecks") ?? std.json.Value.Null
+    let steps = crew.ci_learning.steps(name, record, checks)
+    if cli.verb == "list" {
+        let out: Vec<str> = []
+        for step in steps { out.push(describe(step)?) }
+        let listed = if out.len() > 0 { std.text.join(out, "\n") } else { "no CI step is recorded for $name" }
+        std.sys.Stdio.write_out("$listed\n")?
+        let gate = crew.record_json.get(project.fields, "suiteGate") ?? std.json.Value.Null
+        let settings = std.path.join(crew_root, "settings.json")
+        if crew.record_json.text(gate) != .Some("ci") {
+            std.sys.Stdio.write_out("Crew records CI failures only for a project with suiteGate \"ci\".\n")?
+        } else if personal_gate(settings)? == "lane" {
+            std.sys.Stdio.write_out("$settings sets suiteGate \"lane\", so lanes started on this machine record nothing.\n")?
+        }
+        return 0
+    }
+    let id = cli.id.clone()
+    let .Some(step) = step_of(steps, id) else { return refuse("no recorded step ${shown(id)} for $name; run crew ci-checks list") }
+    if step.decision == "accepted" { return refuse("$id is already accepted") }
+    if cli.verb == "dismiss" {
+        dismiss(dir, id)?
+        return report("dismissed $id; it will not be suggested again\n", "dismissed $id")
+    }
+    let command = ""
+    if cli.command is .Some(given) {
+        command = given.clone()
+    } else if step.command.is_null() {
+        return refuse("no command was recorded (${plain(step.command_reason)}); give it with --command")
+    } else {
+        let .Some(recorded) = crew.record_json.text(step.command) else { return refuse("command.trim is not a function") }
+        command = recorded
+    }
+    if crew.readgate.trim_space(command) == "" { return refuse("the command is empty") }
+    if command.contains("***") { return refuse("the command holds a masked secret (***); give one without it with --command") }
+    if unsafe_script(command) { return refuse("the command holds control characters; give it with --command: ${shown(command)}") }
+    let .Some(head) = git_output(checkout, ["rev-parse", "HEAD"].to_vec(), budgets)? else { return refuse("cannot read the checkout HEAD") }
+
+    let script = script_of(step.names, command)
+    // A preview that cannot be written fails here, before anything is asked or run.
+    std.sys.Stdio.write_out(preview(step.names, script, head))?
+    let yes = confirmed()?
+    std.sys.Stdio.write_out("\n")?
+    if !yes { return refuse("not confirmed; nothing was run or changed") }
+
+    let watcher = crew.child.stop_signals()?
+    defer std.sys.Signals.close(move watcher) ?? ()
+    let r = crew.calibration.Runner.new(checkout, dir, budgets.trees)
+    r.env = command_env()
+    r.prefix = "crew-proof"
+    r.leaf = "base"
+    r.git_options = ["--no-replace-objects"].to_vec()
+    r.revision = head.clone()
+    let checked = validate(script, project.fields, mut r, budgets, watcher)
+    let took = "the command time is unavailable: it did not run"
+    if checked.millis is .Some(millis) {
+        took = "the command took ${seconds(millis)}s"
+    }
+    let failure = checked.failure.clone()
+    if failure == "" && std.sys.Signals.wait(watcher, .Some(0))? is .Some(_) { failure = "cancelled" }
+    if failure != "" { return refuse("$failure\n$took; nothing was changed") }
+
+    let file = "ci-check-$id-${wall_ms()}.sh"
+    let unpublished = ""
+    try {
+        publish(dir, name, step, project, file, script)?
+    } catch {
+        crew.onboard_record.Failed { message } => unpublished = message,
+        crew.onboard_record.Refusal { message, .. } => unpublished = message,
+        crew.ci_learning.Refused { why } => unpublished = why,
+    }
+    if unpublished != "" { return refuse("${shown(unpublished)}\n$took; nothing was changed") }
+    let added = "added to fastChecks: bash {projectDir}/$file"
+    report("green; $took\n$added\nLanes started from now on run it.\n", added)
+}
+
+/// The exit code: 0 done, 1 refused, 2 for a command line that is not the verb's.
+pub fn run(args: Vec<str>, budgets: Budgets) -> u8
+needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, std.sys.Random, crew.run_pid.ProbeIo, crew.run_died.WriteIo, crew.onboard_record.Publish } {
+    let .Some(cli) = parse(args) else {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    try {
+        verb(cli, budgets)?
+    } catch {
+        crew.onboard_record.Failed { message } => refuse(shown(message)),
+        crew.onboard_record.Refusal { message, .. } => refuse(shown(message)),
+        crew.ci_learning.Refused { why } => refuse(shown(why)),
+        std.sys.IoError { path, kind } => refuse(shown("${crew.journal.error_code(kind)}: '$path'")),
+    }
+}

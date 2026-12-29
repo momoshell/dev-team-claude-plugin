@@ -173,7 +173,7 @@ fn prepare(grant: Grant, question: std.json.Value, mut call: Call) -> Option<str
     let raw = try { crew.lane_core.read_lossy(path)? } catch {
         std.sys.IoError { kind, .. } => {
             let step = if crew.journal.error_code(kind) == "EISDIR" { "read" } else { "open" }
-            return .Some("refused: expected a readable JSON definition, found unreadable (${crew.show_json.fs_fault(kind, step, path)}), at $path")
+            return .Some("refused: expected a readable JSON definition, found unreadable (${crew.journal.fault(kind, step, path)}), at $path")
         },
     }
     let def = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => return .Some("refused: expected parseable JSON, found unparseable (${crew.show_json.json_fault(raw.clone())}), at $path") }

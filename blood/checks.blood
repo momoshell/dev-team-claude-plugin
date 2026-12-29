@@ -11,6 +11,7 @@ const TERM_GRACE_NS: u64 = 150000000
 const REAP_SETTLE_NS: u64 = 1000000000
 const POLL_NS: u64 = 25000000
 const READ_NS: u64 = 2000000
+/// A gap between two samples over this is host sleep (`SUSPEND_GAP_MS` of `crew/host-sleep.mjs`).
 const SUSPEND_GAP_NS: u64 = 5000000000
 
 /// What to run. `env` is the whole environment of the child, as `NAME=value`.
@@ -39,6 +40,23 @@ pub struct Controls {
     hold_stop: bool
     /// Give back the time of a gap over five seconds, which a suspended host leaves.
     sleep_credit: bool = false
+    /// Count `output_cap` on the bytes read, as `spawnSync` does. `runSuite` counts the text.
+    raw_output: bool = false
+}
+
+/// The deadline of one run. With `credit`, a gap over 5 s between two samples is host sleep: all of
+/// it but one sample interval is added back.
+@derive(Copy)
+pub struct Deadline {
+    pub at: u64
+    pub last: u64
+    pub credit: bool
+}
+
+pub fn Deadline.expired(mut d: Deadline, now: u64) -> bool {
+    if d.credit && now > d.last + SUSPEND_GAP_NS { d.at += now - d.last - POLL_NS }
+    d.last = now
+    now >= d.at
 }
 
 pub fn Controls.new() -> Controls {
@@ -74,17 +92,22 @@ pub fn clean_env() -> Vec<str> needs { std.sys.Env } {
     out
 }
 
-/// The environment `checkpointGitEnv` gives Git: nothing that points it somewhere else.
-pub fn git_env() -> Vec<str> needs { std.sys.Env } {
+/// Whether the variable `name` points Git at another checkout, index, ref namespace, object store
+/// or configuration.
+pub fn redirects_git(name: str) -> bool {
     let drop = [
         "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX",
         "GIT_NAMESPACE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_QUARANTINE_PATH",
         "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_SHALLOW_FILE", "GIT_GRAFT_FILE",
-        "GIT_OPTIONAL_LOCKS", "GIT_NO_LAZY_FETCH",
     ].to_vec()
+    drop.contains(name)
+}
+
+/// The environment `checkpointGitEnv` gives Git: nothing that points it somewhere else.
+pub fn git_env() -> Vec<str> needs { std.sys.Env } {
     let out: Vec<str> = []
     for (name, value) in std.sys.Env.vars() {
-        if !drop.contains(name) { out.push("$name=$value") }
+        if !redirects_git(name) && name != "GIT_OPTIONAL_LOCKS" && name != "GIT_NO_LAZY_FETCH" { out.push("$name=$value") }
     }
     out.push("GIT_OPTIONAL_LOCKS=0")
     out.push("GIT_NO_LAZY_FETCH=1")
@@ -132,6 +155,19 @@ fn pump(mut child: std.sys.IoChild, errors: bool, mut into: std.bytes.Bytes) -> 
     }
 }
 
+/// How much of `bytes` ends on a whole character: all but an unfinished one of up to three bytes.
+fn whole_len(bytes: std.bytes.Bytes) -> u64 {
+    let len = bytes.len()
+    for back in 1u64..4 {
+        if back > len { break }
+        let b = bytes.view_of()[len - back]
+        if b >= 0x80 && b < 0xc0 { continue }
+        let want: u64 = if b >= 0xf0 && b <= 0xf4 { 4 } else if b >= 0xe0 && b < 0xf0 { 3 } else if b >= 0xc2 && b < 0xe0 { 2 } else { 1 }
+        return if want > back { len - back } else { len }
+    }
+    len
+}
+
 /// Runs `spec`. A stop signal on `watcher` cancels it, unless `controls.hold_stop` is set.
 pub fn run(spec: Spec, controls: Controls, watcher: std.sys.SignalWatcher) -> Run
 needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
@@ -169,6 +205,9 @@ fails { std.sys.IoError } {
     let out = std.bytes.Bytes.new()
     let err = std.bytes.Bytes.new()
     let chunk = std.bytes.Bytes.new()
+    // The start of a character each stream has not finished.
+    let out_held: Vec<u8> = []
+    let err_held: Vec<u8> = []
     let out_open = true
     let err_open = true
     let code: Option<u8> = .None
@@ -179,25 +218,35 @@ fails { std.sys.IoError } {
     let cancelled = false
     let stopped = false
     let proven = false
+    // False once a close or an overflow has ended the command's time.
+    let timing = true
+    // Whether the TERM and KILL under way were sent for a stop signal.
+    let by_cancel = false
     // 0 while the command runs, 1 after TERM, 2 after KILL.
     let phase: u64 = 0
     let until: u64 = 0
-    let deadline = std.sys.Clock.now() + timeout_ms * 1000000
-    let sampled = std.sys.Clock.now()
+    let started = std.sys.Clock.now()
+    let deadline = Deadline { at: started + timeout_ms * 1000000, last: started, credit: controls.sleep_credit }
     loop {
         for errors in [false, true] {
             if (errors && !err_open) || (!errors && !out_open) { continue }
             chunk.clear()
+            for b in if errors { err_held.clone() } else { out_held.clone() } { chunk.push_byte(b) }
             let open = pump(mut child, errors, mut chunk)?
             if errors { err_open = open } else { out_open = open }
-            if !overflow && chunk.len() > 0 {
-                size += chunk.len()
+            // At the end of a stream the unfinished character is flushed.
+            let cut = if open && !controls.raw_output { whole_len(chunk) } else { chunk.len() }
+            let held = chunk.view_of()[cut..chunk.len()].to_vec()
+            if errors { err_held = held } else { out_held = held }
+            if !overflow && cut > 0 {
+                let whole = chunk.view_of()[0..cut]
+                size += if controls.raw_output { cut } else { std.sys.decode_utf8_lossy(whole.to_vec()).len() }
                 if size > controls.output_cap {
                     overflow = true
                 } else if errors {
-                    err.push_bytes(chunk.view_of())
+                    err.push_bytes(whole)
                 } else {
-                    out.push_bytes(chunk.view_of())
+                    out.push_bytes(whole)
                 }
             }
         }
@@ -207,9 +256,9 @@ fails { std.sys.IoError } {
         }
         let closed = exited && !out_open && !err_open
         let now = std.sys.Clock.now()
-        if controls.sleep_credit && now - sampled > SUSPEND_GAP_NS { deadline += now - sampled - POLL_NS }
-        sampled = now
-        if now >= deadline { timed_out = true }
+        // A cancellation leaves the deadline running until it is back in phase 0.
+        if phase == 0 && (closed || overflow) { timing = false }
+        if timing && deadline.expired(now) { timed_out = true }
         let start = false
         if phase == 0 {
             if closed && group_state(controls.probe, pgid) == "dead" {
@@ -222,6 +271,7 @@ fails { std.sys.IoError } {
                 stopped = true
                 if !exited || group_state(controls.probe, pgid) == "live" {
                     cancelled = true
+                    by_cancel = true
                     start = true
                 }
             }
@@ -240,8 +290,9 @@ fails { std.sys.IoError } {
                     let _ = signal_group(pgid, 9)
                     phase = 2
                     until = now + REAP_SETTLE_NS
-                } else if cancelled && !timed_out && !overflow && !closed {
+                } else if by_cancel {
                     // The cancellation mark stays; the deadline and the close path still apply.
+                    by_cancel = false
                     phase = 0
                 } else {
                     break

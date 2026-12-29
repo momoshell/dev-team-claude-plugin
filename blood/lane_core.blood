@@ -245,7 +245,7 @@ pub fn iso_text(ms: i64) -> str {
 }
 
 /// Whether `c` is a control or format character, or a line or paragraph separator.
-fn unprintable(c: u32) -> bool {
+pub fn unprintable(c: u32) -> bool {
     c < 32 || (c >= 127 && c <= 159) || c == 173 || (c >= 1536 && c <= 1541) || c == 1564 || c == 1757
         || c == 1807 || c == 2192 || c == 2193 || c == 2274 || c == 6158 || (c >= 8203 && c <= 8207)
         || (c >= 8232 && c <= 8238) || (c >= 8288 && c <= 8292) || (c >= 8294 && c <= 8303) || c == 65279

@@ -345,7 +345,7 @@ fn read_layer(path: str, regular: bool) -> Option<str> needs { std.sys.Fs } fail
         std.sys.IoError { kind, .. } => {
             if kind is .NotFound { return .None }
             let call = if crew.journal.error_code(kind) == "EISDIR" { "read" } else { "open" }
-            fail refused("$path: cannot read: ${crew.show_json.fs_fault(kind, call, path)}")
+            fail refused("$path: cannot read: ${crew.journal.fault(kind, call, path)}")
         },
         Refused { message } => { fail Refused { message } },
     }

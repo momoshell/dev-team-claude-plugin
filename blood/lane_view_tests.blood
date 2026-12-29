@@ -755,9 +755,21 @@ test "a remembered archived lane is read again when its files change, and forgot
 
         // A role recorded later joins a raised lane's seats.
         crew.journal.append(std.path.join(archive, "dt-a/a/task/journal.jsonl"), std.json.Value.parse("{\"event\":\"tier-raised\",\"to\":\"judge\",\"at\":1500}")?)?
+        crew.journal.append(std.path.join(archive, "dt-a/a/task/journal.jsonl"), std.json.Value.parse("{\"event\":\"verdict\",\"status\":\"stopped\",\"reason\":\"y\",\"at\":3000}")?)?
         let _ = list_runs(mut board, every, 0)?
+        assert board.settled.lookup("$archive/dt-a/a").is_some()
         std.sys.Fs.make_dir_all(std.path.join(archive, "dt-a/a/task/lean/tech-lead"))?
         assert each(run_of(list_runs(mut board, every, 0)?, "a"), "seats", "role").contains("\"tech-lead\"")
+
+        // A journal replaced by one of the same size and time is another file.
+        let journal = "$archive/dt-a/a/task/journal.jsonl"
+        let old = std.sys.Fs.stat(journal)?
+        std.sys.write_text("$journal.new", std.sys.Fs.read_text(journal)?.replace("\"y\"", "\"z\""))?
+        std.sys.Fs.set_times("$journal.new", old.modified, old.modified)?
+        let new = std.sys.Fs.stat("$journal.new")?
+        assert old.len == new.len && old.modified.ns == new.modified.ns
+        std.sys.Fs.rename("$journal.new", journal)?
+        assert is(run_of(list_runs(mut board, every, 0)?, "a"), "reason", "z")
 
         // Neither a linked journal nor a run with no recorded end is remembered.
         std.sys.Fs.rename("$archive/dt-b/b/task/journal.jsonl", "$archive/dt-b/b/task/other.jsonl")?

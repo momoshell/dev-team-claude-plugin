@@ -35,8 +35,9 @@ Run them in this folder.
 | `blood check` and `blood lint` | Once, before returning the work. Both must be clean |
 | `blood build` | Builds the `crew` binary |
 | `blood build crew.main -o /tmp/crew-blood && node testdata/dispatch-check.mjs /tmp/crew-blood` | The dispatch gate, run by hand on a built binary. It expects `lanes` and `wait` to run natively and every other verb's malformed command line to be refused as not ported under `CREW_NO_NODE=1`, so porting a verb adds it to `PORTED` there. `onboard` is ported but stays off that list: under `CREW_NO_NODE=1` it refuses `--check`, `--seats` and malformed arguments, and runs plain `onboard` |
+| `blood build crew.hook_compare.main -o /tmp/hook-compare && /tmp/hook-compare /tmp/crew-blood` | The hook gate, run by hand against the same built binary. It runs the Node tests that reach the shell check and compares the Node hooks with `crew hook` |
 
-`npm test` at the repository root runs `blood check` and every Blood test through `test/blood.test.mjs`. It fails when a Blood test fails, is refused or is missing, and when `blood` is not installed. It does not run the dispatch gate.
+`npm test` at the repository root runs `blood check` and every Blood test through `test/blood.test.mjs`. It fails when a Blood test fails, is refused or is missing, and when `blood` is not installed. It does not run the dispatch gate or the hook gate.
 
 `blood test` caches verdicts. A cached pass is not a fresh run. Set `BLOOD_NO_VERDICT_CACHE=1` to run everything.
 
@@ -44,10 +45,10 @@ Run them in this folder.
 
 - One namespace per file: `acp.blood` is `crew.acp`. There are no imports. Write the full path of another namespace's item, such as `crew.acp.call` or `std.json.Value.parse`.
 - Tests go in the sibling file `<name>_tests.blood` as `test "what it proves" { ... }` blocks.
-- The package has no C of its own. `package.blood` declares `ffi` with no symbols, because `std.sys.exec_replace` and the single-write state append through `std.os.Libc` need the capability. An unported verb replaces the Blood process with Node, so there is no parent process to relay signals or the terminal.
-- `testdata/` holds test doubles and `dispatch-check.mjs`, the dispatch gate. `testdata/replay-agent.mjs` replays a recorded ACP fixture from `../test/fixtures/acp/` over standard input and output. `testdata/pi-double.mjs` stands in for pi in RPC mode.
-- Code an agent loads goes in `bridges/<agent>/`. The Blood side of a bridge is a namespace file in this folder, such as `pi.blood` and `claude_readgate.blood`.
-- `crew hook readgate` and `crew hook fff` are the claude hooks of the read gate and of the fff search check. No seat uses them until F29.
+- The package has no C of its own. `package.blood` declares `ffi` with no symbols, because `std.sys.exec_replace`, the single-write state append through `std.os.Libc` and the gates hook's execute-permission check through `std.os.DirFd.access_bytes` need the capability. An unported verb replaces the Blood process with Node, so there is no parent process to relay signals or the terminal.
+- `testdata/` holds test doubles, `dispatch-check.mjs`, the dispatch gate, and `hook-compare.mjs` with its recorder `hook-record.mjs`, the hook gate that `hook_compare.blood` starts. `testdata/replay-agent.mjs` replays a recorded ACP fixture from `../test/fixtures/acp/` over standard input and output. `testdata/pi-double.mjs` stands in for pi in RPC mode.
+- Code an agent loads goes in `bridges/<agent>/`. The Blood side of a bridge is a namespace file in this folder, such as `pi.blood` and `claude_readgate.blood`, or in `bridges/<agent>/`, such as `bridges/claude/`.
+- `crew hook <name>` runs one claude hook. `readonly` checks a Bash command of a read-only or repo seat, `turn` blocks one Stop until the return is written and sends the wait warning, `scout` admits only the scout subagent and spends the spawn budget, `gates` is the PreToolUse gate that refuses writes to Claude transcripts and started briefs, and a `crew start` or `crew finish` from a stale launcher, `readgate` is the read gate and `fff` is the fff search check. No seat or `hooks.json` uses any of the six until F29.
 
 ## Rules for port work
 

@@ -1,0 +1,198 @@
+/// `crew hook <name>`: each Claude Code hook as a subcommand. Nothing of the crew is loaded
+/// into the agent. The `readonly` hook, `crew/adapters/claude-readonly.mjs`, is here.
+namespace crew.bridges.claude.hook
+
+const MALFORMED: str = "Refusing Bash: unable to verify the command is read-only."
+const USAGE: str = "crew hook: expected readonly, turn, scout, gates, readgate or fff"
+
+/// The PreToolUse refusal line, without its newline.
+pub fn deny(reason: str) -> str {
+    let quoted = std.json.encode(reason)
+    "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":$quoted}}"
+}
+
+/// The first of `keys` whose value is present and not null, as `a ?? b` reads it.
+pub fn first_of(value: std.json.Value, keys: [str]) -> Option<std.json.Value> {
+    for key in keys {
+        if value.get_view(key) is .Some(found) {
+            if !(found.to_owned() is .Null) { return .Some(found.to_owned()) }
+        }
+    }
+    .None
+}
+
+pub fn text_field(value: std.json.Value, key: str) -> Option<str> {
+    let .Some(found) = value.get_view(key) else { return .None }
+    found.as_str()
+}
+
+/// Containers kept as written; `std.json` stops at 128 levels and `JSON.parse` does not.
+const KEEP: u64 = 64
+
+/// `payload` with each container deeper than `KEEP` checked on its own and left as null, which
+/// no hook reads. `.None` when one of them is not JSON or never closes.
+fn shallow(payload: str) -> Option<str> {
+    let raw = std.bytes.of_str(payload)
+    let out: Vec<u8> = []
+    let starts: Vec<u64> = []
+    let depth: u64 = 0
+    let quoted = false
+    let escaped = false
+    for byte in raw.view_of() {
+        out.push(byte)
+        if quoted {
+            if escaped {
+                escaped = false
+            } else if byte == '\\' {
+                escaped = true
+            } else if byte == '"' {
+                quoted = false
+            }
+        } else if byte == '"' {
+            quoted = true
+        } else if byte == '[' || byte == '{' {
+            depth += 1
+            if depth > KEEP { starts.push(out.len() - 1) }
+        } else if (byte == ']' || byte == '}') && depth > 0 {
+            if depth > KEEP {
+                let start = starts.pop() ?? out.len()
+                let chunk: Vec<u8> = []
+                for k in start..out.len() { chunk.push(out[k]) }
+                if json(std.sys.decode_utf8_lossy(chunk)) is .None { return .None }
+                out.truncate(start)
+                for c in std.bytes.of_str("null") { out.push(c) }
+            }
+            depth -= 1
+        }
+    }
+    if depth > KEEP { return .None }
+    .Some(std.sys.decode_utf8_lossy(out))
+}
+
+fn json(text: str) -> Option<std.json.Value> {
+    try {
+        .Some(std.json.Value.parse(text)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// `JSON.parse` of a hook payload.
+pub fn parsed(payload: str) -> Option<std.json.Value> {
+    let .Some(text) = shallow(payload) else { return .None }
+    json(text)
+}
+
+/// `Number(CREW_SEAT_PID)` for plain digits; anything else refuses every numbered target.
+fn seat_pid() -> Option<u64> needs { std.sys.Env } {
+    let .Some(text) = std.sys.Env.var("CREW_SEAT_PID") else { return .None }
+    try {
+        .Some(std.num.parse_u64(crew.shell_tokenizer.js_trim(text))?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+pub fn real(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.resolve(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+fn verdict_line(verdict: crew.acp_permission.Verdict) -> Option<str> {
+    if verdict.allowed { return .None }
+    .Some(deny(verdict.reason ?? ""))
+}
+
+/// The line the `readonly` hook prints for `payload`, or `.None` for silence.
+pub fn readonly(payload: str) -> Option<str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let mode = std.sys.Env.var("CREW_READ_ONLY") ?? ""
+    if mode == "0" {
+        let .Some(value) = parsed(payload) else { return .None }
+        let .Some(input) = first_of(value, ["tool_input", "toolInput", "input"].to_vec().view_of()) else { return .None }
+        let .Some(name) = first_of(value, ["tool_name", "toolName"].to_vec().view_of()) else { return .None }
+        if name.as_str() != .Some("Bash") { return .None }
+        let .Some(command) = text_field(input, "command") else { return .None }
+        return verdict_line(crew.acp_permission.check_shell(command, .Signal { seat_pid: seat_pid(), refuse_nested: true }))
+    }
+    if mode != "1" { return .None }
+    let .Some(value) = parsed(payload) else { return .Some(deny(MALFORMED)) }
+    if !(value is .Object { .. }) { return .Some(deny(MALFORMED)) }
+    let name = first_of(value, ["tool_name", "toolName"].to_vec().view_of())
+    if name is .None && value.get_view("toolName") is .None { return .Some(deny(MALFORMED)) }
+    let tool: str = match name {
+        .Some(found) => found.as_str() ?? "",
+        .None => "",
+    }
+    if tool != "Bash" { return .None }
+    let .Some(input) = first_of(value, ["tool_input", "toolInput", "input"].to_vec().view_of()) else { return .Some(deny(MALFORMED)) }
+    let .Some(command) = text_field(input, "command") else { return .Some(deny(MALFORMED)) }
+    let root = std.sys.Env.var("CREW_READ_ONLY_ROOT")
+    let at_root = false
+    if root is .Some(r) && text_field(value, "cwd") is .Some(cwd) && r.starts_with("/") && cwd.starts_with("/") {
+        if real(cwd) is .Some(a) && real(r) is .Some(b) { at_root = a == b }
+    }
+    let git_refusal: Option<str> = .None
+    if !at_root {
+        let place = ""
+        if root is .Some(r) && !r.is_empty() {
+            place.push(" ")
+            place.push(r)
+        }
+        git_refusal = .Some("git runs only in the seat's root directory$place; cd there in a call of its own first")
+    }
+    verdict_line(crew.acp_permission.check_shell(command, .ReadOnly { seat_root: root, git_refusal }))
+}
+
+/// Standard input as Node's `readFileSync(0, 'utf8')` decodes it, or `.None` when it cannot be read.
+fn input() -> Option<str> needs { std.sys.Stdio } {
+    try {
+        let bytes = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+        .Some(std.sys.decode_utf8_lossy(bytes.view_of().to_vec()))
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// Writes `line`. False when it could not be written.
+fn print(line: Option<str>) -> bool needs { std.sys.Stdio } {
+    if line is .Some(text) {
+        try {
+            std.sys.Stdio.write_out("$text\n")?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("crew hook: the answer could not be written")
+                return false
+            },
+        }
+    }
+    true
+}
+
+/// Runs the hook `name`. 0 once it has answered or stayed silent, 2 for a name that is none, and
+/// 1 when a refusal of `readonly` or `scout` could not be written: exit 0 with no answer reads as
+/// an allow, and the seat blocks the call only when such a hook fails.
+pub fn run(name: str) -> u8
+needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    if !(name == "readonly" || name == "turn" || name == "scout" || name == "gates") {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    let payload = input()
+    if name == "readonly" {
+        // An unreadable payload reads as empty, which the check refuses.
+        if !print(readonly(payload ?? "")) { return 1 }
+    } else if name == "gates" {
+        // `gates` never blocks on its own failure.
+        if payload is .Some(text) { let _ = print(crew.bridges.claude.gates.pre_tool_use(text)) }
+    } else if name == "scout" {
+        if !print(crew.bridges.claude.scout.decision(payload ?? "")) { return 1 }
+    } else {
+        crew.bridges.claude.turn.run(payload)
+    }
+    0
+}

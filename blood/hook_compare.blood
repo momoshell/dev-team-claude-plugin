@@ -1,0 +1,72 @@
+/// The hook comparison gate, run by hand in `blood/` and never wired into `crew`:
+///
+///     blood build crew.hook_compare.main -o <comparator>
+///     <comparator> <built crew>
+///
+/// `testdata/hook-compare.mjs` drives it. It calls `<comparator> row` for a shell-check row with
+/// a fixed process table, which the built `crew` has no input for.
+namespace crew.hook_compare
+
+fn text(row: std.json.Value, key: str) -> Option<str> { crew.bridges.claude.hook.text_field(row, key) }
+
+fn number(row: std.json.Value, key: str) -> Option<u64> {
+    let .Some(digits) = text(row, key) else { return .None }
+    try {
+        .Some(std.num.parse_u64(digits)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+/// The refusal of one recorded call, or `.None` when it is allowed.
+pub fn answer(row: std.json.Value) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let command = text(row, "command") ?? ""
+    if text(row, "kind") == .Some("readonly") {
+        return crew.acp_permission.read_only_refusal(command, text(row, "seatRoot"), text(row, "gitRefusal"))
+    }
+    let table: crew.acp_signal.Table = match text(row, "table") {
+        .Some(rows) => .Fixed { text: rows.clone() },
+        .None => .Failed,
+    }
+    let refuse_nested = text(row, "refuseNested") == .Some("true")
+    crew.acp_signal.refusal_with(command, number(row, "root"), table, refuse_nested)
+}
+
+pub fn main() -> u8
+needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let args = std.os.args()
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln("usage: hook-compare <built crew>")
+        return 2
+    }
+    try {
+        if args[0] == "row" {
+            let bytes = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+            let row = std.json.Value.parse(std.sys.decode_utf8_lossy(bytes.view_of().to_vec()))?
+            let out: str = match answer(row) {
+                .Some(reason) => std.json.encode(reason),
+                .None => "null",
+            }
+            std.sys.Stdio.write_out("$out\n")?
+            return 0
+        }
+        let me = std.sys.Process.self_path()?
+        let argv = ["env", "node", "testdata/hook-compare.mjs", args[0].clone(), me.clone()].to_vec()
+        provide { std.sys.ProcSys } { std.sys.exec_replace("/usr/bin/env", argv, std.sys.Env.snapshot())? }
+        1
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("hook-compare: io error at '$path'")
+            1
+        },
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("hook-compare: the row is not JSON")
+            1
+        },
+        std.os.Errno { code } => {
+            std.sys.Stdio.eprintln("hook-compare: cannot run node (errno $code)")
+            1
+        },
+    }
+}

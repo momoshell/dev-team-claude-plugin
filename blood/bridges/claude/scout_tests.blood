@@ -1,0 +1,113 @@
+namespace crew.bridges.claude.scout
+
+const TURN: str = "lane.reviewer.1"
+
+fn hook(task: str, scout: str, input: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let pairs: Vec<(str, str)> = [("CREW_SCOUT", scout.clone()), ("CREW_TASK_DIR", task.clone()), ("CREW_ROLE", "reviewer"), ("CREW_SCOUT_TURN_ID", TURN)]
+    let map = std.sys.EnvMap.from(pairs.view_of()) catch { std.Malformed { .. } => std.sys.EnvMap.empty() }
+    provide { std.sys.Env.Fixed(move map) } { decision(input) }
+}
+
+fn spawn(tool: str, tool_input: str) -> str {
+    "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"$tool\",\"tool_input\":$tool_input,\"tool_use_id\":\"spawn-1\"}"
+}
+
+const SCOUT: str = r#"{"description":"recon","prompt":"question","subagent_type":"scout"}"#
+
+test "the claude scout hook spends the seat turn spawn budget and refuses at 24" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("claude-scout-budget")?
+        defer std.r#test.TempDir.close(move dir)?
+        let task = std.sys.Fs.resolve(dir.path())?
+        let turn = std.bytes.of_str(TURN)
+        let key = std.enc.hex_32(std.crypto.sha256(turn.view_of()))
+        let slots = "$task/subagent-spawns/$key"
+        std.sys.Fs.make_dir_all(slots)?
+        for slot in 1..24 { std.sys.Fs.write("$slots/$slot", std.bytes.of_str(""))? }
+        assert hook(task, "1", spawn("Agent", SCOUT)) is .None
+        assert std.sys.Fs.list(slots)?.len() == 24
+        let why = hook(task, "1", spawn("Agent", SCOUT)) ?? ""
+        assert why.contains("\"permissionDecision\":\"deny\"")
+        assert why.contains("this seat turn has spent its subagent spawn budget")
+        assert why.contains(slots)
+        assert std.sys.Fs.list(slots)?.len() == 24
+        let rows = crew.journal.rows("$task/journal.jsonl")?
+        assert rows.len() == 2
+        let want: Vec<(str, str)> = [("ok", "sdk-reports-no-subagent-usage"), ("budget-refused", "not-spawned")]
+        for i in 0..2 {
+            let row = rows[i].encode()
+            assert row.contains("\"subagent_usage\":{\"spawn_id\":\"spawn-1\",\"parent_role\":\"reviewer\",\"agent\":\"scout\",\"model\":\"anthropic/claude-haiku-5-5\",\"outcome\":\"${want[i].0}\"}")
+            assert row.contains("\"role\":\"reviewer\",\"usage\":null,\"usage_reason\":\"${want[i].1}\"")
+        }
+    }
+}
+
+test "the claude scout hook refuses another agent type or a model override" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("claude-scout-refuse")?
+        defer std.r#test.TempDir.close(move dir)?
+        let task = std.sys.Fs.resolve(dir.path())?
+        let cases: Vec<(str, str)> = [
+            ("Agent", r#"{"subagent_type":"general-purpose"}"#), ("Task", r#"{"subagent_type":"Explore"}"#),
+            ("Agent", "{}"), ("Agent", r#"{"subagent_type":"scout","model":"opus"}"#),
+            ("Agent", r#"{"subagent_type":"scout","isolation":"worktree"}"#), ("Task", r#"{"subagent_type":"scout","isolation":"remote"}"#),
+        ]
+        for row in cases {
+            let why = hook(task, "1", spawn(row.0, row.1)) ?? ""
+            assert why.contains("\"permissionDecision\":\"deny\"")
+            assert why.contains("scout")
+        }
+        assert !std.sys.Fs.exists("$task/subagent-spawns")?
+        for falsy in ["not json", "", "null", "false", "0", "-0", "0.0", "0e5", "1e-400"] { assert hook(task, "1", falsy) is .Some(_) }
+        for truthy in ["[]", "true", "7", "1e-3", "\"text\""] { assert hook(task, "1", truthy) is .None }
+        assert hook(task, "1", spawn("Bash", "{}")) is .None
+        assert hook(task, "0", spawn("Agent", "{}")) is .None
+    }
+}
+
+test "a spawn without a task directory or turn is refused" {
+    provide { std.sys.Host } {
+        let why = hook("", "1", spawn("Agent", SCOUT)) ?? ""
+        assert why.contains("cannot be scoped to a seat turn")
+    }
+}
+
+test "the last allowance spawns, the next does not, and the next turn starts fresh" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("subagent-budget-last")?
+        defer std.r#test.TempDir.close(move dir)?
+        let task = std.sys.Fs.resolve(dir.path())?
+        for _slot in 0..24 { assert hook(task, "1", spawn("Agent", SCOUT)) is .None }
+        assert (hook(task, "1", spawn("Agent", SCOUT)) ?? "").contains("The seat is fine and nothing failed; the budget is spent")
+        let pairs: Vec<(str, str)> = [("CREW_SCOUT", "1"), ("CREW_TASK_DIR", task.clone()), ("CREW_SCOUT_TURN_ID", "lane.planner.2")]
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from(pairs.view_of())?) } {
+            assert decision(spawn("Agent", SCOUT)) is .None
+        }
+        assert hook(task, "1", spawn("Agent", SCOUT)) is .Some(_)
+    }
+}
+
+test "a file blocking the spawn reservation directory refuses rather than being replaced" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("subagent-budget-blocked")?
+        defer std.r#test.TempDir.close(move dir)?
+        let task = std.sys.Fs.resolve(dir.path())?
+        let path = "$task/subagent-spawns"
+        std.sys.Fs.write(path, std.bytes.of_str("existing file"))?
+        assert (hook(task, "1", spawn("Agent", SCOUT)) ?? "").contains("reservation could not be recorded")
+        assert std.sys.Fs.read_text(path)? == "existing file"
+    }
+}
+
+test "an unset turn id refuses because the budget cannot be scoped" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("subagent-budget-unscoped")?
+        defer std.r#test.TempDir.close(move dir)?
+        let task = std.sys.Fs.resolve(dir.path())?
+        let pairs: Vec<(str, str)> = [("CREW_SCOUT", "1"), ("CREW_TASK_DIR", task.clone())]
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from(pairs.view_of())?) } {
+            assert (decision(spawn("Agent", SCOUT)) ?? "").contains("cannot be scoped")
+        }
+    }
+}
+

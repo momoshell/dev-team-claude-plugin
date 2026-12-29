@@ -1,7 +1,9 @@
 // The world of Blood lanes: a bare origin, a `gh` double and an ACP agent that does each seat's
 // work from the prompt it is sent, over the replayed claude recording. A lane's mode says what its seats do. Argv: CREW_BINARY SCRATCH.
+import { publishedOpenPoints } from '../../crew/finish.mjs'
 import { spawn, spawnSync } from 'node:child_process'
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -42,7 +44,24 @@ function act(prompt) {
       while (!existsSync(task + '/trapped')) spawnSync('sleep', ['0.02'])
       process.exit(3)
     }
+    // An open-findings turn: a saved test and an answer for each owed item, or a first return that changed nothing.
+    if (mode === 'outward-held' && nth === 2) return void envelope({ summary: 'nothing to do' }, 'insufficient')
+    const owed = [...prompt.matchAll(/^(\{"id":"outward-item-.*)$/gm)].map((found) => JSON.parse(found[1]))
+    for (const { candidate } of owed) writeFileSync(candidate, mode === 'outward-items'
+      ? "import test from 'node:test'\\nimport assert from 'node:assert'\\nimport { readFileSync } from 'node:fs'\\ntest('greets', () => assert.equal(readFileSync('a.txt', 'utf8'), 'hello 2\\\\n'))\\n"
+      // A saved test that writes into the lane, which the guard stops.
+      : mode === 'outward-touched' ? "import test from 'node:test'\\nimport { writeFileSync } from 'node:fs'\\ntest('greets', () => writeFileSync(" + JSON.stringify(work + '/stray') + ", 'x'))\\n"
+      // One that is still running when the lane is told to stop.
+      : mode === 'outward-signal' ? "import test from 'node:test'\\nimport { writeFileSync } from 'node:fs'\\ntest('greets', async () => { writeFileSync(" + JSON.stringify(task + '/stop.ready') + ", ''); await new Promise((done) => setTimeout(done, 30000)) })\\n"
+      : 'saved test\\n')
     writeFileSync(work + '/a.txt', 'hello ' + nth + '\\n')
+    if (owed.length && mode === 'outward-measured') {
+      // One item left, one without a test, one whose test is green before the fix and one still red after it.
+      for (const [at, pass] of [[2, true], [3, false]]) writeFileSync(owed[at].candidate, "import test from 'node:test'\\nimport assert from 'node:assert'\\ntest('t', () => assert.ok(" + pass + "))\\n")
+      const answers = [{ result: 'left', reason: 'item-wrong', citation: 'a.txt:1' }, { result: 'untested', reason: 'no seam', writer: 'a.txt:1' }, ...['g', 'r'].map((name) => ({ result: 'fixed', file: name + '.test.mjs', title: 't', input: 'run it', writer: 'a.txt:1' }))]
+      return void envelope({ summary: 'answered', tests: [], notes: 'built', outwardAnswers: owed.map(({ id }, at) => ({ id, ...answers[at] })) })
+    }
+    if (owed.length) return void envelope({ summary: 'fixed it', tests: [], notes: 'built', outwardAnswers: owed.map(({ id }) => ({ id, result: 'fixed', file: 'o.test.mjs', title: 'greets', input: 'run it', writer: 'a.txt:1' })) })
     const sh = (line) => spawnSync('sh', ['-c', line], { cwd: work })
     if (mode === 'rework' && nth === 2) writeFileSync(work + '/late.txt', 'late\\n')
     if (mode === 'conflict' || mode === 'moved-base') sh('git clone -q -b trunk ../origin.git ../other && cd ../other && echo theirs > ' + (mode === 'conflict' ? 'a.txt' : 'b.txt') + ' && git add -A && git commit -qm theirs && git push -q origin trunk')
@@ -54,14 +73,19 @@ function act(prompt) {
     else if (mode === 'continue' && nth === 1) envelope({ summary: 'half' }, 'insufficient')
     else envelope({ summary: 'added', tests: [], notes: 'built' })
     if (mode === 'stop-returned') { ready(); return 'hold' }
+  } else if (prompt.includes('Use status done for a completed report')) {
+    const item = (id, kind) => ({ id, kind, location: 'a.txt:1', other: 'README.md:1', summary: 'The ' + kind + ' point. Closes #7.', fix: 'say it' })
+    envelope(mode === 'outward-held' ? { items: [item('D1', 'docs')] } : mode === 'outward-items' || mode === 'outward-touched' || mode === 'outward-signal' ? { items: [item('O1', 'reader'), item('D1', 'docs'), { id: 'bad' }] } : mode === 'outward-measured' ? { items: ['L', 'U', 'G', 'R'].map((id) => item(id, 'reader')) } : mode === 'outward-refused' ? { items: {} } : { items: [] })
   } else {
     if (mode === 'stray') writeFileSync(work + '/stray.txt', 'x')
     // What the prescribed command shows this reviewer.
     const [, tree] = /changed since tree ([0-9a-f]{40})/.exec(prompt) ?? []
     if (tree) writeFileSync(task + '/delta', spawnSync('git', ['diff', '--name-status', tree], { cwd: work, encoding: 'utf8' }).stdout)
     const changes = mode === 'rounds' || mode === 'one-round' || (['rework', 'part-read'].includes(mode) && nth === 1)
-    const findings = changes ? [{ id: 'F1', severity: 'must-fix', summary: 'greet better', location: 'a.txt:1', trigger: 'run it' }] : []
-    envelope({ verdict: changes ? 'changes-needed' : 'pass', findings, closed: ['rework', 'part-read'].includes(mode) && nth === 2 ? [{ id: 'F1', evidence: 'fixed' }] : [], quality: [], requirements: [{ requirement: 'greet', status: 'met', evidence: 'read' }], failure_modes: [], coverage: { read: ['a.txt'], complete: mode !== 'part-read' || nth === 2 } })
+    // Under the cap mode each review raises a should-fix of its own, so one is always left to send.
+    const findings = changes ? [{ id: 'F1', severity: 'must-fix', summary: 'greet better', location: 'a.txt:1', trigger: 'run it' }]
+      : mode === 'outward-cap' ? [{ id: 'S' + nth, severity: 'should-fix', summary: 'point ' + nth, location: 'a.txt:1', trigger: 'run it' }] : []
+    envelope({ verdict: changes ? 'changes-needed' : 'pass', findings, closed: ['rework', 'part-read'].includes(mode) && nth === 2 ? [{ id: 'F1', evidence: 'fixed' }] : mode === 'outward-items' && nth === 3 ? [{ id: 'outward-doc-1', evidence: 'a.txt:1 says it' }] : [], quality: [], requirements: [{ requirement: 'greet', status: 'met', evidence: 'read' }], failure_modes: [], coverage: { read: ['a.txt'], complete: mode !== 'part-read' || nth === 2 } })
   }
 }
 createInterface({ input: process.stdin }).on('line', (line) => {
@@ -166,14 +190,21 @@ for (const [changes, flag] of [[{}, false], [{ tier: 'judge' }, true], [{ suiteG
 
 // Mode, stop reason (null for an opened PR), seat turns by role.
 const LANES = [
-  ['pr', null, 'planner builder reviewer'],
-  ['repair', null, 'planner planner builder reviewer'],
-  ['rework', null, 'planner builder reviewer builder reviewer'],
+  ['pr', null, 'planner builder reviewer reviewer'],
+  // The batch, its free build and free review, with the builder and reviewer already out of rounds.
+  ['outward-items', null, 'planner builder reviewer reviewer builder reviewer', { roster: { overrides: { planner: seat, builder: { ...seat, rounds: 1 }, reviewer: { ...seat, rounds: 1 } } } }],
+  ['outward-measured', null, 'planner builder reviewer reviewer builder reviewer'],
+  ['outward-held', null, 'planner builder reviewer reviewer builder'],
+  ['outward-cap', null, 'planner builder reviewer reviewer builder reviewer builder reviewer builder reviewer'],
+  ['outward-touched', 'dirty-worktree', 'planner builder reviewer reviewer builder reviewer'],
+  ['outward-refused', null, 'planner builder reviewer reviewer'],
+  ['repair', null, 'planner planner builder reviewer reviewer'],
+  ['rework', null, 'planner builder reviewer builder reviewer reviewer'],
   // A tier override can seat the tech-lead; the roster row names it.
-  ['part-read', null, 'planner builder reviewer builder reviewer', { roster: { overrides: { planner: seat, builder: seat, reviewer: seat, 'tech-lead': { ...seat, tiers: { build: seat } } } } }],
+  ['part-read', null, 'planner builder reviewer builder reviewer reviewer', { roster: { overrides: { planner: seat, builder: seat, reviewer: seat, 'tech-lead': { ...seat, tiers: { build: seat } } } } }],
   // Two failures that end in the same 2,000 characters are two failures.
-  ['fast-differs', null, 'planner builder builder builder reviewer', { fastChecks: ['node check.cjs'], roster: { overrides: { planner: seat, builder: { ...seat, rounds: 3 }, reviewer: seat } } }],
-  ['continue', null, 'planner builder builder reviewer'],
+  ['fast-differs', null, 'planner builder builder builder reviewer reviewer', { fastChecks: ['node check.cjs'], roster: { overrides: { planner: seat, builder: { ...seat, rounds: 3 }, reviewer: seat } } }],
+  ['continue', null, 'planner builder builder reviewer reviewer'],
   ['rounds', 'lead-unavailable', 'planner builder reviewer builder reviewer'],
   ['question', 'lead-unavailable', 'planner builder'],
   ['silent', 'no-progress', 'planner builder builder'],
@@ -188,10 +219,10 @@ const LANES = [
   ['stray-protected', 'seat-unmeasured', 'planner builder', { protectedPaths: ['guard/'] }],
   // A seat's `rounds` bounds its turns.
   ['one-round', 'lead-unavailable', 'planner builder reviewer', { roster: { overrides: { planner: seat, builder: { ...seat, rounds: 1 }, reviewer: seat } } }],
-  ['moved-base', null, 'planner builder reviewer'],
-  ['conflict', 'rebase-conflict', 'planner builder reviewer'],
-  ['taken', 'push-unmeasured', 'planner builder reviewer'],
-  ['other-base', 'pr-unmeasured', 'planner builder reviewer'],
+  ['moved-base', null, 'planner builder reviewer reviewer'],
+  ['conflict', 'rebase-conflict', 'planner builder reviewer reviewer'],
+  ['taken', 'push-unmeasured', 'planner builder reviewer reviewer'],
+  ['other-base', 'pr-unmeasured', 'planner builder reviewer reviewer'],
 ]
 for (const [mode, reason, turns, changes] of LANES) {
   const lane = world(mode)
@@ -237,8 +268,45 @@ for (const [mode, reason, turns, changes] of LANES) {
   const created = readFileSync(join(lane.root, 'gh.log'), 'utf8').trim().split('\n').map((line) => JSON.parse(line)).filter((args) => args[1] === 'create')
   assert.equal(created.length, 1)
   const body = created[0].join('\n')
-  for (const step of ['proof', 'suite', 'outward-check', 'recheck', 'ci', 'lead', 'second-review']) assert.match(body, new RegExp(`- ${step}: not run \\(step-not-ported\\)`))
-  assert.match(body, /\nHow: added\n/)
+  for (const step of ['proof', 'suite', 'recheck', 'ci', 'lead', 'second-review']) assert.match(body, new RegExp(`- ${step}: not run \\(step-not-ported\\)`))
+  assert.match(body, /\nHow: added(\n| — )/)
+  // The scan is one uncounted reviewer turn whose report the PR shows.
+  const scan = rows.find((row) => row.event === 'envelope' && row.outwardReview)
+  const ended = rows.find((row) => row.event === 'stage-end' && row.stage === 'outward-review').outcome
+  assert.equal(scan.counted, false, context())
+  // Node's journal reader takes the report, its checks and the published tree.
+  const points = publishedOpenPoints(rows, 'build')
+  assert.equal(points.outwardReport?.checksUnreadable, undefined, context())
+  if (mode === 'outward-items') assert.deepEqual(points.outward, [], context())
+  assert.deepEqual(ended.report, scan.report, context())
+  if (mode === 'outward-items') {
+    assert.deepEqual([ended.status, ended.report.docsIds, ended.report.dropped.count], ['done', ['outward-doc-1'], 1], context())
+    assert.match(body, /## Outward review\n\n- O1 \(reader, resolved\): a\.txt:1 <> README\.md:1: The reader point\.\n- D1 \(docs, resolved\): /, context())
+    assert.match(body, /1 item dropped: /)
+    assert.doesNotMatch(body, /## Open points/, context())
+    // The saved bytes are frozen under the issued turn, with their digest.
+    const answered = rows.find((row) => row.event === 'stage-end' && row.outcome.openFindingsFix).outcome.outward
+    const { artifact, sha256 } = answered.checks[0].repro
+    assert.equal(artifact, 'outward-repro-5-1.bin', context())
+    assert.equal(sha256, createHash('sha256').update(readFileSync(join(lane.task, artifact))).digest('hex'), context())
+    assert.equal(answered.outwardId, 'lane.reviewer.4', context())
+    // Red on the tree before the fix, green on the checked tree, measured by code.
+    const rerun = rows.find((row) => row.event === 'stage-end' && row.stage === 'outward-rerun').outcome
+    const { initial, rerun: after } = rerun.checks[0].repro
+    assert.deepEqual([rerun.status, initial.state, after.state], ['done', 'red', 'green'], context())
+    assert.equal(rows.filter((row) => row.check === 'outward-published-tree').length, 1, context())
+    assert.deepEqual(rows.filter((row) => row.openFindingsTurn).map((row) => [row.stage, row.openFindingsTurn, row.owesAnswers]), [['build', 1, true]], context())
+  } else if (mode === 'outward-measured') {
+    assert.match(body, /- L \(reader, left: item-wrong\).*\n- U \(reader, fixed without a test: no seam\).*\n- G \(reader, not reproduced, test green before the fix\).*\n- R \(reader, reproduced, not fixed\)/, context())
+  } else if (mode === 'outward-refused') {
+    assert.deepEqual([ended.status, ended.reason], ['unmeasured', 'report-refused'], context())
+    assert.match(body, /## Outward review\n\nNot measured: report-refused\./, context())
+  } else if (mode === 'outward-held') {
+    assert.match(body, /## Open points\n\n- outward docs: The docs point\./, context())
+  } else assert.match(body, /## Outward review\n\nNo items\./, context())
+  const fixes = { 'outward-items': 1, 'outward-measured': 1, 'outward-held': 1, 'outward-cap': 3 }[mode] ?? 0
+  assert.deepEqual(rows.find((row) => row.event === 'commit').openFixes, { turns: fixes, boundEnded: mode === 'outward-cap' }, context())
+  assert.match(body, new RegExp(`\nOpen-findings turns: ${fixes}\\.`), context())
   assert.match(body, /Closes: #7/)
   assert.deepEqual(rows.find((row) => row.event === 'stage-end' && row.stage === 'suite').outcome, { status: 'unmeasured', reason: 'step-not-ported' })
 }
@@ -264,4 +332,14 @@ for (const [mode, ready, sessions] of [
   assert.deepEqual(lane.rows().filter((row) => row.event === 'seat-turn' && row.role !== 'planner').map((row) => row.id), mode === 'stop-rerun' ? ['lane.builder.2'] : [], mode)
   assert.equal(lane.git(lane.work, 'rev-list', '--count', 'trunk..lane'), '0', mode)
   assert.equal(lane.git(lane.origin, 'for-each-ref', 'refs/heads/lane'), '', mode)
+}
+
+// A stop signal during a saved test ends the lane only after its scratch checkout is gone.
+{
+  const lane = world('outward-signal')
+  const ended = await lane.stop((task) => existsSync(join(task, 'stop.ready')))
+  assert.ok(existsSync(join(lane.task, 'stop.ready')), 'the saved test ran')
+  assert.notEqual(ended.status, 0)
+  assert.equal(lane.git(lane.work, 'worktree', 'list').split('\n').length, 1)
+  assert.equal(lane.rows().some((row) => row.event === 'commit'), false)
 }

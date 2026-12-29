@@ -100,7 +100,7 @@ pub fn table() -> Vec<Row> {
         unported(.Suite, "suite", .Some(.Review)),
         row(.Review, "review", .Some(.SecondReview), .Some(.Build), seat_stops([.PathsUnmeasured, .DirtyWorktree]), .Some(.Reviewer)),
         unported(.SecondReview, "second-review", .Some(.OutwardCheck)),
-        unported(.OutwardCheck, "outward-check", .Some(.Lead)),
+        row(.OutwardCheck, "outward-review", .Some(.Lead), .Some(.Build), [.HeadMoved, .PathsUnmeasured, .DirtyWorktree, .RunnerThrew], .None),
         unported(.Lead, "lead", .Some(.Commit)),
         row(.Commit, "commit", .Some(.Fetch), .None, [.PathsUnmeasured, .DirtyWorktree, .CommitFailed, .RunnerThrew], .None),
         row(.Fetch, "fetch", .Some(.Rebase), .None, [.FetchFailed, .RunnerThrew], .None),
@@ -142,6 +142,9 @@ pub struct State {
     pub built: u64
     pub reviewed: u64
     pub ending: Ending
+    /// An open-findings turn is coming: its build and its review spend no round.
+    pub free_build: bool = false
+    pub free_review: bool = false
 }
 
 /// A run about to take its first planner turn.
@@ -150,12 +153,23 @@ pub fn start() -> State {
 }
 
 fn stopped(state: State, why: Stop) -> State {
-    State { at: state.at, planned: state.planned, built: state.built, reviewed: state.reviewed, ending: .Stopped { why } }
+    let next = state
+    next.ending = .Stopped { why }
+    next
 }
 
 /// Enters `stage`, spending its seat's round. A spent bound is where Node consults the lead.
 fn enter(rows: Vec<Row>, rounds: Rounds, state: State, stage: Stage) -> State {
-    let next = State { at: stage, planned: state.planned, built: state.built, reviewed: state.reviewed, ending: state.ending }
+    let next = state
+    next.at = stage
+    if stage == .Build && state.free_build {
+        next.free_build = false
+        return next
+    }
+    if stage == .Review && state.free_review {
+        next.free_review = false
+        return next
+    }
     if rows[find(rows, stage)].seat is .Some(seat) {
         match seat {
             .Planner => {
@@ -183,10 +197,19 @@ pub fn step(rows: Vec<Row>, rounds: Rounds, state: State, event: Event) -> Optio
     match event {
         .Passed => {
             if rows[at].next is .Some(stage) { return .Some(enter(rows, rounds, state, stage)) }
-            .Some(State { at: state.at, planned: state.planned, built: state.built, reviewed: state.reviewed, ending: .Pr })
+            let done = state
+            done.ending = .Pr
+            .Some(done)
         },
         .Rework => {
-            if rows[at].rework is .Some(stage) { return .Some(enter(rows, rounds, state, stage)) }
+            if rows[at].rework is .Some(stage) {
+                let from = state
+                if state.at == .OutwardCheck {
+                    from.free_build = true
+                    from.free_review = true
+                }
+                return .Some(enter(rows, rounds, from, stage))
+            }
             .None
         },
         .Failed { why } => {

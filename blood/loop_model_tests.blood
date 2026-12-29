@@ -13,6 +13,8 @@ struct Rules {
     passed: u64
     committed: u64
     ending: Ending
+    free_build: bool
+    free_review: bool
 }
 
 /// The order of a clean run, as the plan states it.
@@ -39,12 +41,12 @@ fn after(stage: Stage) -> Option<Stage> {
 }
 
 fn may_rework(stage: Stage) -> bool {
-    stage == .Build || stage == .FastCheck || stage == .Review
+    stage == .Build || stage == .FastCheck || stage == .Review || stage == .OutwardCheck
 }
 
-/// The seven steps that are not ported can only pass.
+/// The six steps that are not ported can only pass.
 fn passes_only(stage: Stage) -> bool {
-    stage == .Proof || stage == .Suite || stage == .SecondReview || stage == .OutwardCheck || stage == .Lead || stage == .Recheck || stage == .Ci
+    stage == .Proof || stage == .Suite || stage == .SecondReview || stage == .Lead || stage == .Recheck || stage == .Ci
 }
 
 /// Whether passing every remaining stage from `from` ends the run.
@@ -61,8 +63,12 @@ fn ends(rows: Vec<Row>, rounds: Rounds, from: State) -> bool {
 fn goto(s: Rules, rounds: Rounds, stage: Stage) -> Rules {
     let n = s
     n.at = stage
-    let spent = stage == .Build && s.built >= rounds.builder || stage == .Review && s.reviewed >= rounds.reviewer
-    if spent {
+    // The build and the review of an open-findings turn are free, once each.
+    let free = stage == .Build && s.free_build || stage == .Review && s.free_review
+    let spent = !free && (stage == .Build && s.built >= rounds.builder || stage == .Review && s.reviewed >= rounds.reviewer)
+    if free {
+        if stage == .Build { n.free_build = false } else { n.free_review = false }
+    } else if spent {
         n.at = s.at
         n.ending = .Stopped { why: .LeadUnavailable }
     } else if stage == .Build {
@@ -77,7 +83,7 @@ struct Lane { rounds: Rounds, rows: Vec<Row> }
 
 impl verify.Model<Rules, Event> for Lane {
     fn init(m: Self, mut out: Vec<Rules>) {
-        out.push(Rules { at: .Plan, planned: 1, built: 0, reviewed: 0, passed: 0, committed: 0, ending: .Open })
+        out.push(Rules { at: .Plan, planned: 1, built: 0, reviewed: 0, passed: 0, committed: 0, ending: .Open, free_build: false, free_review: false })
     }
 
     fn actions(m: Self, s: Rules, mut out: Vec<Event>) {
@@ -98,7 +104,14 @@ impl verify.Model<Rules, Event> for Lane {
                 n.ending = .Pr
                 .Some(n)
             },
-            .Rework => if may_rework(s.at) { .Some(goto(s, m.rounds, .Build)) } else { .None },
+            .Rework => if may_rework(s.at) {
+                let from = s
+                if s.at == .OutwardCheck {
+                    from.free_build = true
+                    from.free_review = true
+                }
+                .Some(goto(from, m.rounds, .Build))
+            } else { .None },
             .Failed { why } => {
                 if passes_only(s.at) { return .None }
                 let n = s

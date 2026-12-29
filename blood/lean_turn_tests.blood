@@ -12,7 +12,7 @@ test "a planner return whose plan_path is missing, a directory or carries a line
         std.sys.write_text("$root/plan.md", "# Plan")?
         for named in ["$root/plan.md", "$root/gone.md", "$root", "$root/plan.md:3-4"] {
             std.sys.write_text("$root/r.json", plan_return(named))?
-            let read = read_return("planner", "lane.planner.1", "$root/r.json", .Null)
+            let read = read_return("planner", "lane.planner.1", "$root/r.json", .Null, false)
             assert (read.defects.len() == 0) == (named == "$root/plan.md")
         }
     }
@@ -25,10 +25,10 @@ test "a refused, unreadable, empty or stale envelope is never accepted" {
         let root = std.test.TempDir.path(dir).clone()
         std.sys.write_text("$root/plan.md", "# Plan")?
         let good = plan_return("$root/plan.md")
-        assert !read_return("planner", "lane.planner.1", "$root/none.json", .Null).error.is_empty()
+        assert !read_return("planner", "lane.planner.1", "$root/none.json", .Null, false).error.is_empty()
         for body in ["", "not json", "{}", good.replace("planner.1", "planner.0"), good.replace("\"done\"", "\"sure\"")] {
             std.sys.write_text("$root/r.json", body)?
-            let read = read_return("planner", "lane.planner.1", "$root/r.json", .Null)
+            let read = read_return("planner", "lane.planner.1", "$root/r.json", .Null, false)
             assert !read.error.is_empty() || read.defects.len() > 0
         }
     }
@@ -54,7 +54,7 @@ test "from round 2 a reviewer return that drops an earlier must-fix finding is r
         let prior = std.json.Value.parse("[\"F1\"]")?
         for (closed, kept) in [("", false), (",\"closed\":[{\"id\":\"F1\",\"evidence\":\"fixed\"}]", true)].to_vec() {
             std.sys.write_text("$root/r.json", "{\"role\":\"reviewer\",\"id\":\"lane.reviewer.2\",\"status\":\"done\",\"summary\":\"ok\",\"details\":{\"verdict\":\"pass\",\"findings\":[],\"quality\":[],\"requirements\":[],\"failure_modes\":[],\"coverage\":{\"read\":[\"a\"],\"complete\":true}$closed}}")?
-            let read = read_return("reviewer", "lane.reviewer.2", "$root/r.json", prior)
+            let read = read_return("reviewer", "lane.reviewer.2", "$root/r.json", prior, false)
             let dropped = false
             for defect in read.defects { if defect.contains("prior finding F1") { dropped = true } }
             assert dropped != kept

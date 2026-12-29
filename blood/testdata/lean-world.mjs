@@ -413,13 +413,14 @@ assert.equal(seen.node.turns, `${seen.blood.turns} reviewer`)
 }
 
 {
-  // A rebase that gives no answer says why.
+  // A rebase that gives no answer says why. The pause invocation is closed before the stop's checkpoint is taken.
   const lane = world('cont', 'rebase-signal', 'dt-lane')
-  gitDouble(lane, `case " $* " in *" rebase --abort "*) ;; *" rebase "*) kill -KILL $$;; esac\nexec '${REAL_GIT}' "$@"\n`)
+  gitDouble(lane, `case " $* " in *" rebase --abort "*) ;; *" rebase "*) kill -KILL $$;; *" commit-tree "*) ls '${lane.task}' > '${lane.task}/at-capture';; esac\nexec '${REAL_GIT}' "$@"\n`)
   const ran = await launch(lane, BLOOD).ended
   const row = verdictOf(lane)
   assert.equal(row?.reason, 'rebase-failed', ran.out)
   assert.match(row.observation.detail, /^signal/)
+  assert.doesNotMatch(readFileSync(join(lane.task, 'at-capture'), 'utf8'), /^pause-[^.]*$/m)
 }
 
 // A recorded PR ends the pause: a request made while the PR was being opened is not taken.

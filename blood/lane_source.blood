@@ -956,7 +956,8 @@ fn summarize(mut s: Source, found: Found) -> Run needs { std.sys.Fs, crew.run_pi
     run
 }
 
-fn is_invocation(name: str) -> bool {
+/// `pause-<uuid>`, the folder of an open invocation.
+pub fn is_invocation(name: str) -> bool {
     if name.len() != 42 || !name.starts_with("pause-") { return false }
     for i in 6..42 {
         let b = name.byte(i)

@@ -15,18 +15,7 @@ pub struct Invocation {
 }
 
 fn is_invocation(name: str) -> bool {
-    let bare = if name.ends_with(".closed") { name[0..name.len() - 7].clone() } else { name.clone() }
-    bare.starts_with("pause-") && is_uuid(bare[6..bare.len()].clone())
-}
-
-fn is_uuid(token: str) -> bool {
-    let parts = token.split("-")
-    if parts.len() != 5 { return false }
-    let lengths: Vec<u64> = [8u64, 4, 4, 4, 12].to_vec()
-    for i in 0..5 {
-        if !crew.seat_value.hex(parts[i].clone(), lengths[i], lengths[i]) { return false }
-    }
-    true
+    crew.lane_source.is_invocation(if name.ends_with(".closed") { name[0..name.len() - 7].clone() } else { name.clone() })
 }
 
 /// The rename is the handoff: a request written after it finds no folder and is refused.
@@ -46,7 +35,7 @@ pub fn open(task_dir: str) -> Invocation needs { std.sys.Fs, std.sys.Process, st
         for name in crew.lane_core.dirs(task_dir) {
             if is_invocation(name) { retire("$task_dir/$name") }
         }
-        let token = crew.checkpoint.uuid()?
+        let token = std.Uuid.text(std.Uuid.v4()?)
         let dir = "$task_dir/pause-$token"
         std.sys.Fs.create_dir_mode(dir, 0o777)?
         std.sys.write_text("$dir/invocation.json", "{\"pid\":${std.sys.Process.pid()}}")?
@@ -229,7 +218,8 @@ pub fn described(found: Drift, paused: Checkout) -> str {
     out
 }
 
-fn capped(all: Vec<str>) -> Vec<str> {
+/// At most `PATHS_MAX` of `all`.
+pub fn capped(all: Vec<str>) -> Vec<str> {
     let out: Vec<str> = []
     for one in all { if out.len() < PATHS_MAX { out.push(one.clone()) } }
     out
@@ -288,7 +278,7 @@ needs { std.sys.Fs } fails { Refused } {
     let name = pieces[pieces.len() - 1].clone()
     let node = "the pause record was written by Node; resume it with Node's crew finish"
     if name.ends_with(".bin") { fail Refused { why: node, node: true } }
-    let named = name.starts_with("continuation-") && name.ends_with(".json") && is_uuid(name[13..name.len() - 5].clone())
+    let named = name.starts_with("continuation-") && name.ends_with(".json") && crew.lane_source.is_invocation("pause-${name[13..name.len() - 5]}")
     if !named || path != "$task_dir/$name" { fail Refused { why: "resume names no pause record of this lane" } }
     let text = try { std.sys.Fs.read_text(path)? } catch {
         std.sys.IoError { kind, .. } => fail Refused { why: "cannot read the pause record: ${crew.journal.error_code(kind)}" },

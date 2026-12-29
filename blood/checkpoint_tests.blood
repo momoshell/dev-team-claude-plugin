@@ -20,7 +20,7 @@ test "a capture commits the whole worktree, conflicts and staged files included,
         std.sys.Fs.make_dir_all("$root/task")?
         std.sys.Fs.make_dir_all("$root/node-task")?
         let work = "$root/dt-lane"
-        let _ = sh(work, "export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid\ngit init -q -b lane .\necho base > a; echo base > gone; printf 'kept\\n' > .gitignore; git add -A; git commit -qm base\ngit checkout -qb other; echo other > a; git commit -qam other; git checkout -q lane; echo mine > a; git commit -qam mine; git merge -q other >/dev/null || true\ngit rm -q --cached gone; echo kept > kept; git add -f kept; echo new > \"$$(printf 'n\\377')\"")?
+        let _ = sh(work, "export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid\ngit init -q -b lane .\necho base > a; echo base > gone; printf 'kept\\n' > .gitignore; git add -A; git commit -qm base\ngit checkout -qb other; echo other > a; git commit -qam other; git checkout -q lane; echo mine > a; git commit -qam mine; git merge -q other >/dev/null || true\ngit rm -q --cached gone; echo kept > kept; git add -f kept; { echo new > \"$$(printf 'n\\377')\"; } 2>/dev/null || echo new > n")?
         let state = "git ls-files --stage -v; git status --porcelain; git rev-parse HEAD; cat a gone"
         let before = sh(work, state)?
         let taken = capture("lane", work, "$root/task", GIT_MS)
@@ -29,7 +29,9 @@ test "a capture commits the whole worktree, conflicts and staged files included,
         assert sh(work, state)? == before
         assert sh(work, "git rev-parse refs/crew/lane/checkpoint")? == commit
         assert sh(work, "git rev-parse $commit^")? == sh(work, "git rev-parse HEAD")?
-        assert sh(work, "git ls-tree -r --name-only $commit")? == ".gitignore\na\ngone\nkept\n\"n\\377\""
+        // macOS takes no name that is not UTF-8, so the new file is `n` there.
+        let names = sh(work, "git ls-tree -r --name-only $commit")?
+        assert names == ".gitignore\na\ngone\nkept\n\"n\\377\"" || names == ".gitignore\na\ngone\nkept\nn"
         assert sh(work, "git show $commit:a")?.contains("<<<<<<<")
         assert read_repo("$root/task")? == .Some("$work/.git")
         let script = "const m = await import(process.argv[1]); const [lane, cwd, taskDir, mine] = process.argv.slice(2); if (m.readCheckpointRepo(mine) !== cwd + '/.git') process.exit(3); process.stdout.write(m.captureCheckpoint({ lane, cwd, taskDir }).checkpoint)"
@@ -42,6 +44,9 @@ test "a capture commits the whole worktree, conflicts and staged files included,
         std.sys.write_text("$root/task/checkpoint-repo.json", "{\"commonDir\":\"$root/node-task\"}\n")?
         let collided = capture("lane", work, "$root/task", GIT_MS)
         assert collided.checkpoint.is_none() && collided.reason == "checkpoint repository changed"
+        std.sys.write_text("$root/task/checkpoint-repo.json", "{\"commonDir\":\"$root/gone\"}\n")?
+        assert capture("lane", work, "$root/task", GIT_MS).reason == "ENOENT"
+        assert capture("lane", "$root/gone/dt-lane", "$root/task", GIT_MS).reason == "ENOENT"
         assert capture("other", work, "$root/task", GIT_MS).reason == "checkpoint needs the lane worktree"
         assert capture("lane", work, "$work/.git", GIT_MS).reason == "checkpoint task directory is inside the worktree"
     } }

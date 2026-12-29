@@ -273,7 +273,11 @@ fails { std.sys.IoError } {
         let closed = exited && !out_open && !err_open
         let now = std.sys.Clock.now()
         // A cancellation leaves the deadline running until it is back in phase 0.
-        if phase == 0 && (closed || overflow) { timing = false }
+        if timing && phase == 0 && (closed || overflow) {
+            // One last sample: a command that ended while the host slept is given that time back, too.
+            let _ = deadline.expired(now)
+            timing = false
+        }
         if timing && deadline.expired(now) { timed_out = true }
         let start = false
         if phase == 0 {

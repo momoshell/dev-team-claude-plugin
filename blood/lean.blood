@@ -306,7 +306,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
     let checkout = crew.continuation.checkout(run.lane.cwd, run.checkout.command_ms)
     let .Some(found) = checkout else { return unpausable(mut run, "") }
     if found.unreadable.len() > 0 {
-        return unpausable(mut run, " (${std.json.encode(found.unreadable)})")
+        return unpausable(mut run, " (${std.json.encode(crew.continuation.capped(found.unreadable))})")
     }
     try {
         let name = crew.continuation.write(run.lane.task_dir, token, record(run, state, rounds, last, found))?
@@ -1098,8 +1098,8 @@ needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, st
                 std.sys.Stdio.eprintln("crew lean: ${crew.continuation.described(found, paused)}")
                 let stage = ""
                 if last is .Some(ran) { stage = ran.clone() }
-                verdict(mut run.lane, "paused", object(seen), stage)
                 crew.continuation.close(invocation)
+                verdict(mut run.lane, "paused", object(seen), stage)
                 return ended(mut run.lane, .Some("paused"), "")?
             }
             // A base that moved while the lane was paused is taken in before anything is published.
@@ -1120,12 +1120,13 @@ needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, st
                 .Some("runner-threw")
             },
         }
+        // Before the checkpoint, so a request made while it is taken is refused.
+        crew.continuation.close(invocation)
         if reason is .Some(why) {
             let stage = ""
             if why == "paused" { stage = crew.lane_core.text(run.observation, "lastStage") ?? "" }
             verdict(mut run.lane, why, run.observation, stage)
         }
-        crew.continuation.close(invocation)
         ended(mut run.lane, reason, run.pr)?
         } catch {
         std.sys.IoError { path, .. } => {

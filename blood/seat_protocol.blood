@@ -470,63 +470,6 @@ pub fn merge_quality(mut quality: Vec<Quality>, role: str, items: Vec<std.json.V
 }
 
 /// The end of the white space that opens `line`, at most `most` characters of it.
-fn indent(line: str, most: u64) -> u64 {
-    let i: u64 = 0
-    let n: u64 = 0
-    while i < line.len() && n < most {
-        let (c, len) = crew.seat_value.scalar(line, i)
-        if !crew.readgate.is_space(c) { break }
-        i += len
-        n += 1
-    }
-    i
-}
-
-fn run_of(line: str, from: u64, byte: u8) -> u64 {
-    let i = from
-    while i < line.len() && line.byte(i) == byte { i += 1 }
-    i - from
-}
-
-/// The fence that opens `line`: three or more backticks or tildes after up to three spaces.
-fn fence_mark(line: str) -> str {
-    let at = indent(line, 3)
-    if at >= line.len() || (line.byte(at) != '`' && line.byte(at) != '~') { return "" }
-    let n = run_of(line, at, line.byte(at))
-    if n < 3 { return "" }
-    line[at..at + n].clone()
-}
-
-fn heading_line(line: str) -> bool {
-    let at = run_of(line, 0, ' ')
-    if at > 3 { return false }
-    let hashes = run_of(line, at, '#')
-    let after = at + hashes
-    if hashes < 1 || hashes > 2 || after >= line.len() { return false }
-    let (c, _) = crew.seat_value.scalar(line, after)
-    crew.readgate.is_space(c)
-}
-
-/// `markdownSection`: the first section under `heading`, or nothing.
-pub fn section(body: str, heading: str) -> str {
-    let out: Vec<str> = []
-    let open = false
-    let fence = ""
-    for line in body.split("\n") {
-        let mark = fence_mark(line)
-        if !fence.is_empty() {
-            if !mark.is_empty() && mark.byte(0) == fence.byte(0) && mark.len() >= fence.len() && crew.readgate.trim_space(line) == mark { fence = "" }
-        } else if !mark.is_empty() {
-            fence = mark.clone()
-        } else if heading_line(line) {
-            if open { return "${std.text.join(out, "\n")}\n" }
-            open = crew.readgate.trim_space(line) == heading
-        }
-        if open { out.push(line.clone()) }
-    }
-    std.text.join(out, "\n")
-}
-
 fn every(v: std.json.Value, ok: fn(std.json.Value) -> bool) -> bool {
     if !crew.seat_value.is_list(v) { return false }
     for one in crew.seat_value.items(v) {

@@ -223,7 +223,7 @@ fn crew_home(words: [str], cwd: str, named: str) -> Option<(str, str)> needs { s
     let .Some(program) = found else { return .None }
     if !(verb == "start" || verb == "finish") { return .None }
     try {
-        let real = std.sys.Fs.resolve(program)?
+        let real = crew.lane_core.real(program)?
         .Some((parent_of(parent_of(real)), verb.clone()))
     } catch {
         std.sys.IoError { .. } => .None,

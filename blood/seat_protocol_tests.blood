@@ -412,7 +412,7 @@ test "a builder envelope carries the tests it names and its notes, refused when 
 
 // The refusal of a repeated brief heading is the P1 parser's; this is the reading it guards.
 test "a repeated section is read once, the first" {
-    let got = section("## Context\n\n- one\n\n## Context\n\n- two\n", "## Context")
+    let got = crew.brief.markdown_section("## Context\n\n- one\n\n## Context\n\n- two\n", "## Context")
     assert got.contains("one")
     assert !got.contains("two")
 }

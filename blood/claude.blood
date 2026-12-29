@@ -139,12 +139,12 @@ pub fn absolute(base: str, path: str) -> str {
 
 fn executable(path: str) -> bool needs { std.sys.Fs } {
     try {
-        let st = std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?
+        let st = std.sys.Fs.stat(crew.lane_core.real(path)?)?
         st.kind == std.sys.FileKind.File && (st.mode & 0o111u16) != 0u16
     } catch { std.sys.IoError { .. } => false }
 }
 
-fn on_path(name: str, env: Vec<(str, str)>) -> Option<str> needs { std.sys.Fs } {
+pub fn on_path(name: str, env: Vec<(str, str)>) -> Option<str> needs { std.sys.Fs } {
     let path = env_of(env, "PATH") ?? ""
     for dir in path.split(":") {
         if !dir.starts_with("/") { continue }
@@ -246,7 +246,7 @@ fn skill(name: str, host: Host, workdir: str) -> Skill needs { std.sys.Fs } fail
         if !path.starts_with("$root/") { fail refused("", "skill ${std.json.encode(name)} escapes the skills root") }
     }
     let file = try {
-        std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.kind == std.sys.FileKind.File
+        std.sys.Fs.stat(crew.lane_core.real(path)?)?.kind == std.sys.FileKind.File
     } catch { std.sys.IoError { .. } => false }
     if !file { fail refused("grant-unsupported", "adapter-claude granted skill ${std.json.encode(path)} is not a readable file") }
     let parts = path.split("/")
@@ -317,6 +317,9 @@ pub fn preflight(req: Request, host: Host) -> Plan needs { std.sys.Fs } fails { 
 
     let names = list(req.definition, "skills", "skills must be a list of skill names or paths")?
     let extensions = list(req.definition, "extensions", "extensions must be a list of extension names")?
+    for name in extensions {
+        if name.is_empty() { fail refused("", "extensions must be a list of extension names") }
+    }
     let skills: Vec<Skill> = []
     let seen: Vec<str> = []
     let readgate = false
@@ -361,7 +364,7 @@ pub fn preflight(req: Request, host: Host) -> Plan needs { std.sys.Fs } fails { 
     let deny = if writes == "task-dir" { "Edit,NotebookEdit" } else { "" }
     if fff.is_some() { deny = if deny.is_empty() { "Glob,Grep" } else { "$deny,Glob,Grep" } }
     let .Some(found) = on_path("node", host.env) else { fail refused("ACP_BINARY_MISSING", "Node executable is unavailable: \"node\" was not found on an absolute PATH directory") }
-    let node = try { std.sys.Fs.resolve(found)? } catch { std.sys.IoError { .. } => found.clone() }
+    let node = try { crew.lane_core.real(found)? } catch { std.sys.IoError { .. } => found.clone() }
     let task_dir: Option<str> = .None
     if !req.task_dir.is_empty() { task_dir = .Some(absolute(host.base, req.task_dir)) }
     Plan {

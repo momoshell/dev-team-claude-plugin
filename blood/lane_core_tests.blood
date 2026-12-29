@@ -1,0 +1,19 @@
+namespace crew.lane_core
+
+test "a missing path has no real path and is inside nothing" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let root = real(std.test.TempDir.path(dir).clone())?
+        std.sys.write_text("$root/there", "x")?
+        std.sys.Fs.symlink("$root/there", "$root/link")?
+        std.sys.Fs.symlink("$root/gone", "$root/dangling")?
+        assert real("$root/link")? == "$root/there"
+        assert within(root, "$root/link")
+        for name in ["gone", "dangling", "gone/..", "there/x"] {
+            assert !within(root, "$root/$name")
+            let found = try { real("$root/$name")? } catch { std.sys.IoError { .. } => "" }
+            assert found == ""
+        }
+    }
+}

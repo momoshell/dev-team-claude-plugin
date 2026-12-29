@@ -92,9 +92,9 @@ fn git_directory_inside(dir: str, seat_root: Option<str>) -> bool needs { std.sy
     let .Some(given) = seat_root else { return false }
     if dir.is_empty() || !given.starts_with("/") { return false }
     try {
-        let root = std.sys.Fs.resolve(given)?
+        let root = crew.lane_core.real(given)?
         // Resolve the raw path: normalizing `..` first can hide a symlink escape.
-        let target = std.sys.Fs.resolve(if dir.starts_with("/") { dir.clone() } else { "$root/$dir" })?
+        let target = crew.lane_core.real(if dir.starts_with("/") { dir.clone() } else { "$root/$dir" })?
         let prefix = if root == "/" { "/" } else { "$root/" }
         if target != root && !target.starts_with(prefix) { return false }
         if std.sys.Fs.stat(target)?.kind != .Dir { return false }

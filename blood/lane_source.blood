@@ -49,6 +49,11 @@ pub fn Source.new(home: str, inbox: bool) -> Source {
     Source { root: std.path.join(home, ".crew"), archive: std.path.join(home, ".crew-journal-archive"), inbox, probes: Map.new() }
 }
 
+/// The live lanes under a crew root that is named, not derived from a home.
+pub fn Source.at(crew_root: str) -> Source {
+    Source { root: crew_root.clone(), archive: "$crew_root-journal-archive", inbox: false, probes: Map.new() }
+}
+
 /// The copy of a lane that answers for it.
 pub struct Found {
     pub lane: str
@@ -197,6 +202,11 @@ pub fn is_lane(lane: str) -> bool {
     name_like(lane, false)
 }
 
+/// The spec of the live copy of `lane`, or `.None` when its spec or members are missing.
+pub fn live_spec(s: Source, lane: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    valid(lane, s.root, std.path.join(std.path.join(s.root, "dt-$lane"), lane))
+}
+
 /// The copy of `lane` a verb that takes a lane name acts on: the live one, else an archived one.
 pub fn resolve(s: Source, lane: str) -> Option<Found> needs { std.sys.Fs } {
     resolve_in(s, lane, .Some(crew.lane_core.dirs(s.archive)))
@@ -263,7 +273,7 @@ pub struct AnyRun {
 
 fn real_path(path: str) -> Option<str> needs { std.sys.Fs } {
     try {
-        .Some(std.sys.Fs.resolve(path)?)
+        .Some(crew.lane_core.real(path)?)
     } catch {
         std.sys.IoError { .. } => .None,
     }
@@ -300,7 +310,7 @@ fn spec_tier(path: str, lane: str) -> Option<str> needs { std.sys.Fs } {
     let file = std.path.join(path, "task/lean.json")
     if !crew.lane_core.within(path, file) { return .None }
     try {
-        if !(std.sys.Fs.stat(std.sys.Fs.resolve(file)?)?.kind is .File) { return .None }
+        if !(std.sys.Fs.stat(crew.lane_core.real(file)?)?.kind is .File) { return .None }
     } catch {
         std.sys.IoError { .. } => return .None,
     }
@@ -370,7 +380,7 @@ fn live_dir(s: Source, lane: str) -> Option<str> needs { std.sys.Fs } {
     if !name_like(lane, false) { return .None }
     let dir = std.path.join(std.path.join(s.root, "dt-$lane"), lane)
     try {
-        if !(std.sys.Fs.stat(std.sys.Fs.resolve(dir)?)?.kind is .Dir) { return .None }
+        if !(std.sys.Fs.stat(crew.lane_core.real(dir)?)?.kind is .Dir) { return .None }
     } catch {
         std.sys.IoError { kind: .NotFound, .. } => return .None,
         std.sys.IoError { kind: .NotDir, .. } => return .None,
@@ -424,7 +434,7 @@ fn alive(mut s: Source, record: crew.run_pid.Record) -> Option<bool> needs { cre
 }
 
 /// The process a `start-locator` row names.
-fn locator_record(row: std.json.Value) -> Option<crew.run_pid.Record> {
+pub fn locator_record(row: std.json.Value) -> Option<crew.run_pid.Record> {
     let .Some(pid) = crew.lane_core.safe_uint(row, "pid") else { return .None }
     if pid == 0 { return .None }
     let started_at: Option<i64> = if crew.lane_core.safe_uint(row, "startedAt") is .Some(at) { .Some(at.to_i64()) } else { .None }

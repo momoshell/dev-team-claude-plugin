@@ -49,17 +49,19 @@ fails { std.sys.IoError, std.Malformed } {
     }
 }
 
+/// Why `node_script` found none.
+pub fn missing_script() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("CREW_HOME") is .Some(home) && home != "" { return "cannot find bin/crew.mjs under CREW_HOME '$home'" }
+    "cannot find bin/crew.mjs; set CREW_HOME to the crew home"
+}
+
 /// Replaces this process with the Node crew running `verb`, so the PID, terminal, signals, streams
 /// and exit code are Node's own. `env` finds `node`, so `PATH` is searched by the system's rules, and
 /// it says so and exits 126 or 127 when there is no `node` to run.
 fn pass_through(verb: str) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys } {
     try {
         let .Some(script) = node_script()? else {
-            if std.sys.Env.var("CREW_HOME") is .Some(home) && home != "" {
-                std.sys.Stdio.eprintln("crew $verb: cannot find bin/crew.mjs under CREW_HOME '$home'")
-            } else {
-                std.sys.Stdio.eprintln("crew $verb: cannot find bin/crew.mjs; set CREW_HOME to the crew home")
-            }
+            std.sys.Stdio.eprintln("crew $verb: ${missing_script()}")
             return 1
         }
         let argv = ["env", "node", script].to_vec()
@@ -126,10 +128,7 @@ fails { std.sys.IoError, crew.claude.Refused } {
         _ => ?,
     }
     let .Some(script) = found else {
-        if std.sys.Env.var("CREW_HOME") is .Some(home) && home != "" {
-            fail crew.claude.refused("", "cannot find bin/crew.mjs under CREW_HOME '$home'")
-        }
-        fail crew.claude.refused("", "cannot find bin/crew.mjs; set CREW_HOME to the crew home")
+        fail crew.claude.refused("", missing_script())
     }
     let bin = "${std.path.parent_view(std.sys.Fs.resolve(script)?) ?? "/"}"
     let home = "${std.path.parent_view(bin) ?? "/"}"
@@ -219,6 +218,13 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
         let no_node = std.sys.Env.var("CREW_NO_NODE") is .Some(value) && value == "1"
         if verb == "onboard" {
             return provide { std.sys.ProcSys } { onboard(no_node) }
+        }
+        if verb == "start" {
+            let rest: Vec<str> = []
+            for i in 1..raw.len() {
+                rest.push(std.sys.decode_utf8_lossy(raw[i].view_of().to_vec()))
+            }
+            return provide { std.sys.ProcSys } { crew.start.verb(rest) }
         }
         if refuse(verb, no_node) is .Some(code) {
             return code

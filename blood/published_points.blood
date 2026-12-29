@@ -1197,52 +1197,6 @@ fn empty_points() -> Points {
 
 // ---- the published body ----
 
-fn markdown_section(body: str, heading: str) -> str {
-    let lines = body.split("\n")
-    let start: Option<u64> = .None
-    let fence_byte: u8 = 0
-    let fence_len: u64 = 0
-    for index in 0..lines.len() {
-        let line = lines[index].clone()
-        let at: u64 = 0
-        while at < 3 && at < line.len() && (line.byte(at) == ' ' || line.byte(at) == '\t') {
-            at += 1
-        }
-        let mark: u64 = 0
-        if at < line.len() && (line.byte(at) == '`' || line.byte(at) == '~') {
-            while at + mark < line.len() && line.byte(at + mark) == line.byte(at) {
-                mark += 1
-            }
-        }
-        if fence_len > 0 {
-            if mark >= 3 && line.byte(at) == fence_byte && mark >= fence_len && trim(line) == line[at..at + mark].clone() { fence_len = 0 }
-        } else if mark >= 3 {
-            fence_byte = line.byte(at)
-            fence_len = mark
-        } else {
-            let p: u64 = 0
-            while p < 3 && p < line.len() && line.byte(p) == ' ' {
-                p += 1
-            }
-            let hashes: u64 = 0
-            while p + hashes < line.len() && line.byte(p + hashes) == '#' {
-                hashes += 1
-            }
-            let after = p + hashes
-            if (hashes == 1 || hashes == 2) && after < line.len() && (line.byte(after) == ' ' || line.byte(after) == '\t' || line.byte(after) == '\r') {
-                if start is .Some(from) {
-                    if trim(lines[from]) == heading { return "${std.text.join(lines.slice(from, index), "\n")}\n" }
-                }
-                start = .Some(index)
-            }
-        }
-    }
-    if start is .Some(from) {
-        if trim(lines[from]) == heading { return std.text.join(lines.slice(from, lines.len()), "\n") }
-    }
-    ""
-}
-
 /// `openPointLine`.
 fn open_point_line(f: std.json.Value) -> str {
     let label = if truthy(get(f, "outwardId")) { "outward docs" } else { text(f, "severity") ?? "" }
@@ -1254,8 +1208,8 @@ fn open_point_line(f: std.json.Value) -> str {
 fn legacy_closures(entries: Vec<Entry>, confirmed: Vec<u64>, body: Option<str>) -> Vec<str> {
     let none: Vec<str> = []
     let .Some(got) = body else { return none }
-    if !got.starts_with("## Summary\nPurpose: ") || markdown_section(got, "## Verification").is_empty() { return none }
-    let section = markdown_section(got, "## Open points")
+    if !got.starts_with("## Summary\nPurpose: ") || crew.brief.markdown_section(got, "## Verification").is_empty() { return none }
+    let section = crew.brief.markdown_section(got, "## Open points")
     let all = trim_end(section).split("\n")
     let points: Vec<str> = []
     for i in 1..all.len() {

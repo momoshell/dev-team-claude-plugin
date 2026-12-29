@@ -93,7 +93,7 @@ fn others(all: std.json.Value, mut t: Tally) needs { std.sys.Stdio } {
         same(mut t, "quality $raw", "$got", "${crew.seat_value.truthy(crew.seat_value.at(row, "node"))}")
     }
     for row in rows(all, "sections") {
-        same(mut t, "section", crew.seat_protocol.section(plain_at(row, "body"), plain_at(row, "heading")), plain_at(row, "node"))
+        same(mut t, "section", crew.brief.markdown_section(plain_at(row, "body"), plain_at(row, "heading")), plain_at(row, "node"))
     }
     let quality: Vec<crew.seat_protocol.Quality> = []
     for row in rows(all, "merges") {

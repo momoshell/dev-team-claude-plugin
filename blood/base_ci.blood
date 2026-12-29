@@ -1,0 +1,139 @@
+/// The fetched base's push checks, as `crew/base-ci.mjs` reads them.
+namespace crew.base_ci
+
+const LIMIT: u64 = 1000
+
+/// `row` holds the observation's fields in the order the journal row has them.
+pub struct BaseCi {
+    pub state: str
+    pub row: Vec<(str, std.json.Value)>
+    /// The links of the failed runs.
+    pub failed: Vec<str>
+}
+
+fn str_value(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+fn word(s: str) -> bool {
+    if s.is_empty() || s == "." || s == ".." { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '_' || b == '.' || b == '-') { return false }
+    }
+    true
+}
+
+/// `host/owner/repo` of a URL or scp-style remote, in lower case.
+fn repository(origin: str) -> Option<str> {
+    let url = origin.clone()
+    if !url.contains("://") {
+        // `[user@]host:path`
+        let parts = url.split(":")
+        if parts.len() < 2 || parts[1].is_empty() || parts[1].starts_with("/") { return .None }
+        let head = parts[0].split("@")
+        let host = head[head.len() - 1].clone()
+        if head.len() > 2 || head[0].contains("/") || !word(host.clone()) { return .None }
+        url = "ssh://$host/${url[parts[0].len() + 1..url.len()]}"
+    }
+    let scheme = url.split("://")[0].clone()
+    if !["https", "http", "ssh", "git"].to_vec().contains(scheme.lower()) { return .None }
+    let after = url[scheme.len() + 3..url.len()].clone()
+    let query = after.split("?")[0].clone()
+    let rest = query.split("#")[0].clone()
+    let segments = rest.split("/")
+    if segments.len() < 3 { return .None }
+    let authority = segments[0].split("@")
+    let host = authority[authority.len() - 1].split(":")[0].clone()
+    let path = "/${std.text.join(after_first(segments), "/")}"
+    if path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+    if path.lower().ends_with(".git") { path = path[0..path.len() - 4].clone() }
+    let names = path.split("/")
+    if !word(host.clone()) || names.len() != 3 || !word(names[1].clone()) || !word(names[2].clone()) { return .None }
+    .Some("$host$path".lower())
+}
+
+fn after_first(parts: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 1..parts.len() { out.push(parts[i].clone()) }
+    out
+}
+
+fn failed_action(conclusion: str) -> bool {
+    conclusion == "failure" || conclusion == "action_required" || conclusion == "startup_failure" || conclusion == "timed_out"
+}
+
+fn positive(row: std.json.Value, key: str) -> Option<u64> {
+    let .Some(n) = crew.lane_core.safe_uint(row, key) else { return .None }
+    if n == 0 { .None } else { .Some(n) }
+}
+
+fn observe(base: str, commit: str, repo: str, state: str, reason: str, runs: Vec<std.json.Value>, failed: Vec<str>) -> BaseCi {
+    let row: Vec<(str, std.json.Value)> = [
+        ("base", str_value(base)), ("baseCommit", str_value(commit)),
+        ("repository", if repo.is_empty() { std.json.Value.Null } else { str_value(repo) }),
+    ].to_vec()
+    let list = std.json.Value.List { items: runs.clone().items }
+    if reason.is_empty() {
+        row.push(("runs", list))
+        row.push(("state", str_value(state)))
+    } else {
+        row.push(("state", str_value(state)))
+        row.push(("reason", str_value(reason)))
+        row.push(("runs", list))
+    }
+    BaseCi { state: state.clone(), row, failed: failed.clone() }
+}
+
+fn unmeasured(base: str, commit: str, repo: str, reason: str, runs: Vec<std.json.Value>) -> BaseCi {
+    observe(base, commit, repo, "unmeasured", reason, runs, [])
+}
+
+pub fn read(checkout: str, base: str, commit: str, git_ms: u64, gh_ms: u64) -> BaseCi
+needs { std.sys.Process, std.sys.Clock } {
+    let remote = crew.start_host.run("git", ["-C", checkout.clone(), "remote", "get-url", "origin"].to_vec(), "", .None, git_ms, 9)
+    if remote.error != "" || remote.status != 0 { return unmeasured(base, commit, "", "read-failed", []) }
+    let .Some(repo) = repository(remote.stdout.trim()) else { return unmeasured(base, commit, "", "read-failed", []) }
+    // GitHub caps filtered lists at 1,000. At the cap, completeness is unknown.
+    let args = [
+        "run", "list", "--repo", repo.clone(), "--commit", commit.clone(), "--branch", base.clone(), "--event", "push", "--all",
+        "--limit", "$LIMIT", "--json", "workflowName,databaseId,attempt,status,conclusion,url,headSha",
+    ].to_vec()
+    let result = crew.start_host.run("gh", args, checkout, .None, gh_ms, 9)
+    let bad = unmeasured(base, commit, repo, "read-failed", [])
+    if result.error != "" || result.status != 0 { return bad }
+    let .Some(data) = crew.record_json.parse(result.stdout) else { return bad }
+    let .Some(rows) = crew.record_json.list(data) else { return bad }
+    let runs: Vec<std.json.Value> = []
+    let failed: Vec<str> = []
+    let ids: Vec<u64> = []
+    let pending = false
+    let clean = true
+    for row in rows {
+        if !crew.lane_core.is(row, "headSha", commit) { return bad }
+        let .Some(workflow) = crew.lane_core.text(row, "workflowName") else { return bad }
+        let .Some(id) = positive(row, "databaseId") else { return bad }
+        let .Some(attempt) = positive(row, "attempt") else { return bad }
+        let .Some(status) = crew.lane_core.non_empty(row, "status") else { return bad }
+        let .Some(conclusion) = crew.lane_core.text(row, "conclusion") else { return bad }
+        let .Some(link) = crew.lane_core.text(row, "url") else { return bad }
+        if link.lower() != "https://$repo/actions/runs/$id" || ids.contains(id) { return bad }
+        ids.push(id)
+        let out = std.json.object()
+        out.push("workflow", str_value(workflow))
+        out.push("id", std.json.Value.from_u64(id))
+        out.push("attempt", std.json.Value.from_u64(attempt))
+        out.push("status", str_value(status))
+        out.push("conclusion", str_value(conclusion))
+        out.push("link", str_value(link))
+        runs.push(out.finish())
+        if status == "completed" && failed_action(conclusion) { failed.push(link.clone()) }
+        if status != "completed" { pending = true }
+        if conclusion != "success" && conclusion != "skipped" && conclusion != "neutral" { clean = false }
+    }
+    if failed.len() > 0 { return observe(base, commit, repo, "red", "", runs, failed) }
+    if runs.len() >= LIMIT { return unmeasured(base, commit, repo, "read-failed", runs) }
+    if runs.len() == 0 { return unmeasured(base, commit, repo, "no-runs", []) }
+    if pending { return observe(base, commit, repo, "running", "", runs, []) }
+    if clean { observe(base, commit, repo, "green", "", runs, []) } else { unmeasured(base, commit, repo, "not-green", runs) }
+}

@@ -1,0 +1,279 @@
+/// The command runner: `runSuite` of `crew/checks.mjs`, without the suite lock and slots or host
+/// sleep credit. A command runs in its own process group with bounded output and time, and the
+/// group is proved gone before the run is reported as measured. POSIX only.
+namespace crew.checks
+
+pub const DEFAULT_TIMEOUT_MS: u64 = 120000
+pub const MAX_TIMEOUT_MS: u64 = 2147483647
+pub const OUTPUT_LIMIT_BYTES: u64 = 67108864
+const TERM_GRACE_NS: u64 = 150000000
+const REAP_SETTLE_NS: u64 = 1000000000
+const POLL_NS: u64 = 25000000
+const READ_NS: u64 = 2000000
+
+/// What to run. `env` is the whole environment of the child, as `NAME=value`.
+pub struct Spec {
+    cwd: str
+    program: str
+    args: Vec<str>
+    env: Vec<str>
+    timeout_ms: u64
+}
+
+/// How the group is asked whether it is still there.
+@derive(Copy, std.Eq, std.Show)
+pub enum Probe {
+    /// Signal 0 to the group.
+    Real
+    /// A test double: the probe always fails with this errno.
+    Fails { errno: i32 }
+}
+
+/// Limits a test can lower, and whether a stop signal is left on the watcher while the command runs.
+@derive(Copy)
+pub struct Controls {
+    output_cap: u64
+    probe: Probe
+    hold_stop: bool
+}
+
+pub fn Controls.new() -> Controls {
+    Controls { output_cap: OUTPUT_LIMIT_BYTES, probe: .Real, hold_stop: false }
+}
+
+/// One run. `status` is `green`, `red`, `unmeasured` or `cancelled`; `reason` is empty when green.
+pub struct Run {
+    status: str
+    reason: str
+    code: Option<u8>
+    stdout: str
+    stderr: str
+    timed_out: bool
+    /// The process group may have survived.
+    unproven: bool
+    /// A stop signal was taken off the watcher, whatever the status says.
+    stopped: bool
+}
+
+fn not_run(reason: str) -> Run {
+    Run { status: "unmeasured", reason: reason.clone(), code: .None, stdout: "", stderr: "", timed_out: false, unproven: false, stopped: false }
+}
+
+/// The environment `runSuite` gives a command.
+pub fn clean_env() -> Vec<str> needs { std.sys.Env } {
+    let drop = ["NO_COLOR", "FORCE_COLOR", "CLICOLOR_FORCE", "NODE_TEST_CONTEXT", "NODE_TEST_WORKER_ID"].to_vec()
+    let out: Vec<str> = []
+    for (name, value) in std.sys.Env.vars() {
+        if !drop.contains(name) { out.push("$name=$value") }
+    }
+    out.push("NO_COLOR=1")
+    out
+}
+
+/// The environment `checkpointGitEnv` gives Git: nothing that points it somewhere else.
+pub fn git_env() -> Vec<str> needs { std.sys.Env } {
+    let drop = [
+        "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX",
+        "GIT_NAMESPACE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_QUARANTINE_PATH",
+        "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_SHALLOW_FILE", "GIT_GRAFT_FILE",
+        "GIT_OPTIONAL_LOCKS", "GIT_NO_LAZY_FETCH",
+    ].to_vec()
+    let out: Vec<str> = []
+    for (name, value) in std.sys.Env.vars() {
+        if !drop.contains(name) { out.push("$name=$value") }
+    }
+    out.push("GIT_OPTIONAL_LOCKS=0")
+    out.push("GIT_NO_LAZY_FETCH=1")
+    out
+}
+
+/// `live`, `dead` or `unknown`. Only ESRCH proves the group dead: EPERM is a live group.
+fn group_state(probe: Probe, pgid: i32) -> str needs { std.sys.ProcSys } {
+    if pgid <= 1 { return "unknown" }
+    let code: i32 = match probe {
+        .Fails { errno } => errno,
+        .Real => try {
+            let _ = std.sys.ProcSys.send_signal(0 - pgid, 0)?
+            0
+        } catch {
+            std.os.Errno { code } => code,
+        },
+    }
+    if code == 0 || code == 1 { "live" } else if code == 3 { "dead" } else { "unknown" }
+}
+
+/// False when nothing could be signalled; the probe then decides what is left.
+pub fn signal_group(pgid: i32, signal: i32) -> bool needs { std.sys.ProcSys } {
+    if pgid <= 1 { return false }
+    try {
+        let _ = std.sys.ProcSys.send_signal(0 - pgid, signal)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+}
+
+/// Appends what one pipe has ready. False once it is at its end.
+fn pump(mut child: std.sys.IoChild, errors: bool, mut into: std.bytes.Bytes) -> bool fails { std.sys.IoError } {
+    try {
+        let got = if errors {
+            child.read_stderr_within(mut into, READ_NS)?
+        } else {
+            child.read_stdout_within(mut into, READ_NS)?
+        }
+        got != 0
+    } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => true,
+        _ => ?,
+    }
+}
+
+/// Runs `spec`. A stop signal on `watcher` cancels it, unless `controls.hold_stop` is set.
+pub fn run(spec: Spec, controls: Controls, watcher: std.sys.SignalWatcher) -> Run
+needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    if spec.cwd == "" || spec.program == "" || spec.timeout_ms == 0 || spec.timeout_ms > MAX_TIMEOUT_MS {
+        return not_run("invalid-input")
+    }
+    let cmd = std.sys.command(spec.program)
+    for arg in spec.args { std.sys.arg(mut cmd, arg) }
+    std.sys.in_dir(mut cmd, spec.cwd)
+    cmd.env = .Some(spec.env.clone())
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
+    }
+    try {
+        let child = std.sys.spawn_io(cmd, options)?
+        defer std.sys.IoChild.abort(move child)
+        try {
+            supervise(mut child, spec.timeout_ms, controls, watcher)?
+        } catch {
+            // The command started and was not watched to its end, so nothing proves its group gone.
+            std.sys.IoError { .. } => Run {
+                status: "unmeasured", reason: "cleanup-unproven", code: .None, stdout: "", stderr: "",
+                timed_out: false, unproven: true, stopped: false,
+            },
+        }
+    } catch {
+        std.sys.IoError { .. } => not_run("spawn-error"),
+    }
+}
+
+fn supervise(mut child: std.sys.IoChild, timeout_ms: u64, controls: Controls, watcher: std.sys.SignalWatcher) -> Run
+needs { std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { std.sys.IoError } {
+    let pgid = child.pid().to_u64().to_i32()
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    let out_open = true
+    let err_open = true
+    let code: Option<u8> = .None
+    let exited = false
+    let size: u64 = 0
+    let timed_out = false
+    let overflow = false
+    let cancelled = false
+    let proven = false
+    // 0 while the command runs, 1 after TERM, 2 after KILL.
+    let phase: u64 = 0
+    let until: u64 = 0
+    let deadline = std.sys.Clock.now() + timeout_ms * 1000000
+    loop {
+        for errors in [false, true] {
+            if (errors && !err_open) || (!errors && !out_open) { continue }
+            chunk.clear()
+            let open = pump(mut child, errors, mut chunk)?
+            if errors { err_open = open } else { out_open = open }
+            if !overflow && chunk.len() > 0 {
+                size += chunk.len()
+                if size > controls.output_cap {
+                    overflow = true
+                } else if errors {
+                    err.push_bytes(chunk.view_of())
+                } else {
+                    out.push_bytes(chunk.view_of())
+                }
+            }
+        }
+        if !exited && child.try_wait()? is .Some(exit) {
+            exited = true
+            if exit is .Code { code: status } { code = .Some(status) }
+        }
+        let closed = exited && !out_open && !err_open
+        let now = std.sys.Clock.now()
+        if now >= deadline { timed_out = true }
+        let start = false
+        if phase == 0 {
+            if closed && group_state(controls.probe, pgid) == "dead" {
+                proven = true
+                break
+            }
+            if closed || timed_out || overflow {
+                start = true
+            } else if !controls.hold_stop && std.sys.Signals.wait(watcher, .Some(0))? is .Some(_) {
+                if !exited || group_state(controls.probe, pgid) == "live" {
+                    cancelled = true
+                    start = true
+                }
+            }
+            if start {
+                let _ = signal_group(pgid, 15)
+                phase = 1
+                until = now + TERM_GRACE_NS
+            }
+        } else {
+            if closed && group_state(controls.probe, pgid) == "dead" {
+                proven = true
+                break
+            }
+            if now >= until {
+                if phase == 1 {
+                    let _ = signal_group(pgid, 9)
+                    phase = 2
+                    until = now + REAP_SETTLE_NS
+                } else if cancelled && !timed_out && !overflow && !closed {
+                    // The cancellation mark stays; the deadline and the close path still apply.
+                    phase = 0
+                } else {
+                    break
+                }
+            }
+        }
+        if !out_open && !err_open { std.sys.Clock.sleep(std.time.nanos(if phase == 0 { READ_NS } else { POLL_NS })) }
+    }
+    let reason = if !proven {
+        "cleanup-unproven"
+    } else if timed_out {
+        "timeout"
+    } else if overflow {
+        "output-limit"
+    } else if cancelled {
+        "cancelled"
+    } else if code.is_none() {
+        "signal"
+    } else if code == .Some(0) {
+        ""
+    } else {
+        "exit-nonzero"
+    }
+    let status = if reason == "" {
+        "green"
+    } else if reason == "exit-nonzero" {
+        "red"
+    } else if reason == "cancelled" {
+        "cancelled"
+    } else {
+        "unmeasured"
+    }
+    Run {
+        status, reason, code,
+        stdout: std.sys.decode_utf8_lossy(out.view_of().to_vec()),
+        stderr: std.sys.decode_utf8_lossy(err.view_of().to_vec()),
+        timed_out, unproven: !proven, stopped: cancelled,
+    }
+}
+
+/// The failure a row names: the reason, or the status when there is none.
+pub fn why(r: Run) -> str {
+    if r.reason == "" { r.status.clone() } else { r.reason.clone() }
+}

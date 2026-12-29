@@ -1,0 +1,173 @@
+/// JSON as Node reads and writes it, for the files both crews share: object keys keep the order
+/// they were first written in, and `encode` writes the bytes `JSON.stringify` writes.
+namespace crew.record_json
+
+/// The value `JSON.parse` would give, or `.None` when the text is not JSON.
+pub fn parse(text: str) -> Option<std.json.Value> {
+    try {
+        .Some(std.json.Value.parse(text)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// The fields of an object, a repeated key keeping its first place and its last value.
+/// `.None` when `v` is not an object.
+pub fn fields(v: std.json.Value) -> Option<Vec<(str, std.json.Value)>> {
+    match v {
+        .Object { keys, values } => {
+            let out: Vec<(str, std.json.Value)> = []
+            for i in 0..keys.len() {
+                put(mut out, keys[i].clone(), values[i].clone())
+            }
+            .Some(out)
+        },
+        _ => .None,
+    }
+}
+
+/// Sets `key`, in its place when it is there and at the end when it is not.
+pub fn put(mut all: Vec<(str, std.json.Value)>, key: str, value: std.json.Value) {
+    for i in 0..all.len() {
+        if all[i].0 == key {
+            all[i] = (key.clone(), value.clone())
+            return
+        }
+    }
+    all.push((key.clone(), value.clone()))
+}
+
+pub fn object(all: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let builder = std.json.object()
+    for (key, value) in all { builder.push(key, value) }
+    builder.finish()
+}
+
+pub fn get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let .Some(all) = fields(v) else { return .None }
+    for (name, value) in all {
+        if name == key { return .Some(value.clone()) }
+    }
+    .None
+}
+
+pub fn text(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+pub fn list(v: std.json.Value) -> Option<Vec<std.json.Value>> {
+    match v {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(items[i].clone()) }
+            .Some(out)
+        },
+        _ => .None,
+    }
+}
+
+pub fn boolean(v: std.json.Value) -> Option<bool> {
+    match v {
+        .Bool { value } => .Some(value),
+        _ => .None,
+    }
+}
+
+/// A number that is a safe integer, however it was written (`1e3` is 1000).
+pub fn integer(v: std.json.Value) -> Option<i64> {
+    match v {
+        .Number { value } => try {
+            let n = std.num.parse_f64(value.text)?
+            if n >= -9007199254740991.0 && n <= 9007199254740991.0 && n.to_i64().to_f64() == n {
+                .Some(n.to_i64())
+            } else {
+                .None
+            }
+        } catch {
+            std.Malformed { .. } => .None,
+        },
+        _ => .None,
+    }
+}
+
+pub fn push_string(mut out: std.bytes.Bytes, s: str) {
+    let hex = "0123456789abcdef"
+    out.push_str("\"")
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34 {
+            out.push_str("\\\"")
+        } else if b == 92 {
+            out.push_str("\\\\")
+        } else if b >= 32 {
+            out.push_byte(b)
+        } else if b == 8 {
+            out.push_str("\\b")
+        } else if b == 9 {
+            out.push_str("\\t")
+        } else if b == 10 {
+            out.push_str("\\n")
+        } else if b == 12 {
+            out.push_str("\\f")
+        } else if b == 13 {
+            out.push_str("\\r")
+        } else {
+            out.push_str("\\u00")
+            out.push_byte(hex.byte(b.to_u64() / 16))
+            out.push_byte(hex.byte(b.to_u64() % 16))
+        }
+    }
+    out.push_str("\"")
+}
+
+fn newline(mut out: std.bytes.Bytes, indent: u64, depth: u64) {
+    if indent == 0 { return }
+    out.push_str("\n")
+    for _ in 0..indent * depth { out.push_str(" ") }
+}
+
+fn write(mut out: std.bytes.Bytes, v: std.json.Value, indent: u64, depth: u64) {
+    if fields(v) is .Some(all) {
+        out.push_str("{")
+        for i in 0..all.len() {
+            if i > 0 { out.push_str(",") }
+            newline(mut out, indent, depth + 1)
+            push_string(mut out, all[i].0.clone())
+            out.push_str(if indent == 0 { ":" } else { ": " })
+            write(mut out, all[i].1.clone(), indent, depth + 1)
+        }
+        if all.len() > 0 { newline(mut out, indent, depth) }
+        out.push_str("}")
+    } else if list(v) is .Some(items) {
+        out.push_str("[")
+        for i in 0..items.len() {
+            if i > 0 { out.push_str(",") }
+            newline(mut out, indent, depth + 1)
+            write(mut out, items[i].clone(), indent, depth + 1)
+        }
+        if items.len() > 0 { newline(mut out, indent, depth) }
+        out.push_str("]")
+    } else if text(v) is .Some(s) {
+        push_string(mut out, s)
+    } else if boolean(v) is .Some(b) {
+        out.push_str(if b { "true" } else { "false" })
+    } else if integer(v) is .Some(n) {
+        out.push_i64(n)
+    } else {
+        match v {
+            // No record field holds any other number: the validators ask for safe integers.
+            .Number { value } => out.push_str(value.text),
+            _ => out.push_str("null"),
+        }
+    }
+}
+
+/// `JSON.stringify(v, null, indent)`; an indent of 0 is the compact form.
+pub fn encode(v: std.json.Value, indent: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    write(mut out, v, indent, 0)
+    std.sys.decode_utf8_lossy(out.view_of().to_vec())
+}

@@ -56,7 +56,7 @@ chmodSync(file(join(dir('tripwire'), 'node'), `#!/bin/sh\n: > '${trip}'\n`), 0o7
 const noNode = { CREW_HOME: checkout, PATH: join(scratch, 'tripwire'), CREW_NO_NODE: '1' }
 
 async function main() {
-  // Usage errors match Node's, and CREW_NO_NODE=1 refuses by name each verb that is not in PORTED.
+  // Usage errors match Node's (onboard's come from Blood), and CREW_NO_NODE=1 refuses by name each verb that is not in PORTED.
   assert.deepEqual([...new Set(USAGE.map(([verb]) => verb))], VERBS)
   for (const args of USAGE) {
     const node = run(process.execPath, [join(checkout, 'bin/crew.mjs'), ...args], { env: { CREW_HOME: checkout } })

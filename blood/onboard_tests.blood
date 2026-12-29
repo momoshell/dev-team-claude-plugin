@@ -1,0 +1,287 @@
+namespace crew.onboard
+
+const HASH_INPUT: str = r#"{"suite":"npm test","proof":[{"match":"*.xml","run":"node run.mjs"}]}"#
+
+fn value(text: str) -> std.json.Value {
+    crew.record_json.parse(text) ?? std.json.Value.Null
+}
+
+fn hash_of(text: str) -> str {
+    crew.onboard_record.project_hash(value(text))
+}
+
+fn with_entry(extra: str) -> str {
+    HASH_INPUT.replace("run.mjs\"", "run.mjs\"$extra")
+}
+
+fn sealed(project: str, hash: str) -> str {
+    "{\"onboarded\":{\"hash\":\"$hash\"},${project[1..project.len()].clone()}"
+}
+
+/// The refusal reason `require_onboarded` gives `dir`, or "" when it accepts.
+fn reason_in(dir: str) -> str needs { std.sys.Fs } {
+    try {
+        crew.onboard_record.require_onboarded(dir)?
+        ""
+    } catch {
+        crew.onboard_record.Refusal { reason, .. } => reason,
+    }
+}
+
+fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+test "projectHash changes when a proof entry gains a list command" {
+    assert hash_of(HASH_INPUT) != hash_of(with_entry(r#","list":"node list.mjs""#))
+}
+
+test "projectHash changes when a proof entry gains a manifest" {
+    let cargo = with_entry(r#","manifest":"Cargo.toml""#)
+    assert hash_of(HASH_INPUT) != hash_of(cargo.clone())
+    assert hash_of(cargo) != hash_of(with_entry(r#","manifest":"pkg.json""#))
+}
+
+test "projectHash changes when a proof entry gains newTestFile" {
+    let opted = with_entry(r#","newTestFile":true"#)
+    assert hash_of(HASH_INPUT) != hash_of(opted.clone())
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("onboard-hash-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        put(tmp.join("project.json")?, sealed(opted.clone(), hash_of(HASH_INPUT)))?
+        assert reason_in(tmp.path()) == "onboarding-stale"
+        put(tmp.join("project.json")?, sealed(opted.clone(), hash_of(opted.clone())))?
+        assert reason_in(tmp.path()) == ""
+    }
+}
+
+test "requireOnboarded distinguishes missing and stale project records" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("onboard-record-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        assert reason_in(tmp.path()) == "not-onboarded"
+        let project = r#"{"suite":"npm test","proof":[]}"#
+        let hash = hash_of(project)
+        let valid = sealed(project, hash)
+        for (text, reason) in [
+            (valid.clone(), ""), (project.clone(), "not-onboarded"), ("{", "onboarding-stale"),
+            (valid.replace("npm test", "cargo test"), "onboarding-stale"),
+            (valid.replace("\"npm test\"", "\"\\\"npm test\\\"\""), "onboarding-stale"),
+            (valid.replace("\"proof\":[]", "\"proof\":null"), "onboarding-stale"),
+            (r#"{"suite":"npm test","proof":[],"onboarded":null}"#, "onboarding-stale"),
+        ] {
+            put(tmp.join("project.json")?, text.clone())?
+            assert reason_in(tmp.path()) == reason.clone()
+        }
+    }
+}
+
+fn sh(dir: str, script: str) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("sh")
+    for arg in ["-c", script.clone()] { std.sys.arg(mut cmd, arg) }
+    std.sys.in_dir(mut cmd, dir)
+    std.sys.Process.run_status(cmd)?.status == .Code { code: 0 }
+}
+
+/// A checkout of `o/r` and a stand-in crew home whose seat probe writes its arguments to
+/// `seen`, prints `rows` and exits with `code`. No seat is ever played.
+fn fixture(root: str, rows: str, code: u8) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    for dir in ["repo", "home", "stand/bin"] { std.sys.Fs.make_dir_all("$root/${dir.clone()}")? }
+    assert sh("$root/repo", "git init -q && git -c user.name=t -c user.email=t@e commit -q --allow-empty -m initial && git remote add origin git@github.com:O/R.git")?
+    put("$root/rows", rows)?
+    let stand = "import { readFileSync, writeFileSync } from 'node:fs'\nwriteFileSync('$root/seen', process.argv.slice(2).join(' '))\nprocess.stdout.write(readFileSync('$root/rows'))\nprocess.exit($code)\n"
+    put("$root/stand/bin/crew.mjs", stand)?
+}
+
+fn isolated(root: str) -> std.sys.EnvPatch fails { std.Malformed } {
+    std.sys.EnvPatch.new().set("HOME", "$root/home")?.set("CREW_HOME", "$root/stand")?
+}
+
+fn run_verb(argv: Vec<str>, no_node: bool) -> u8
+needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    verb(argv, no_node, crew.calibration.Budgets.new())
+}
+
+test "bare onboard directs invalid records to calibration and prints a valid one" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("onboard-bare-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        fixture(root, "", 0)?
+        let repo = "$root/repo"
+        let target = "$root/home/.crew/projects/github.com/o/r/project.json"
+        let project = r#"{"suite":"npm test","proof":[]}"#
+        std.sys.Fs.make_dir_all("$repo/.crew")?
+        provide { std.sys.Env.Overlay(isolated(root)?) } {
+            provide { std.sys.ProcSys, std.sys.Signals.Test } {
+                for (path, text, reason) in [
+                    ("$repo/.crew/project.json", project.clone(), "not-onboarded"),
+                    (target.clone(), sealed(project, "wrong"), "onboarding-stale"),
+                    (target.clone(), "{", "onboarding-stale"),
+                ] {
+                    put(path.clone(), text.clone())?
+                    provide { std.sys.Stdio.Capture } {
+                        assert run_verb(["--checkout", repo.clone()].to_vec(), false) == 1
+                        let out = std.sys.Stdio.Capture.stdout_text()?
+                        assert out.contains("crew onboard: ${reason.clone()}; run crew onboard --check <draft.json>\n")
+                        assert !out.contains("project record at")
+                    }
+                    assert std.sys.Fs.read_text(target)? == text.clone()
+                }
+                put(target, sealed(project, hash_of(project)))?
+                provide { std.sys.Stdio.Capture } {
+                    // Plain onboard needs no Node.
+                    assert run_verb(["--checkout", repo.clone()].to_vec(), true) == 0
+                    assert std.sys.Stdio.Capture.stdout_text()? == "crew onboard: project record at $target\n"
+                }
+            }
+        }
+    }
+}
+
+test "check prints the seat probe rows unchanged and stops with its status without writing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("onboard-probe-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        fixture(root, "crew onboard: seat x: unavailable: refused\n", 3)?
+        put("$root/draft.json", r#"{"suite":"npm test","proof":[]}"#)?
+        provide { std.sys.Env.Overlay(isolated(root)?) } {
+            provide { std.sys.ProcSys, std.sys.Signals.Test, std.sys.Stdio.Capture } {
+                assert run_verb(["--check", "$root/draft.json", "--checkout", "$root/repo"].to_vec(), false) == 3
+                assert std.sys.Stdio.Capture.stdout_text()? == "crew onboard: seat x: unavailable: refused\n"
+            }
+        }
+        assert std.sys.Fs.read_text("$root/seen")? == "onboard --seats --checkout $root/repo"
+        assert !std.sys.Fs.exists("$root/home/.crew/projects/github.com/o/r/project.json")?
+    }
+}
+
+test "CREW_NO_NODE refuses check and seats by name" {
+    provide { std.sys.Host } {
+        for (argv, name) in [(["--check", "draft.json"].to_vec(), "onboard --check"), (["--seats"].to_vec(), "onboard --seats")] {
+            provide { std.sys.ProcSys, std.sys.Signals.Test, std.sys.Stdio.Capture } {
+                assert run_verb(argv.clone(), true) == 1
+                assert std.sys.Stdio.Capture.stderr_text()? == "crew ${name.clone()}: not ported to Blood, and CREW_NO_NODE=1 refuses to pass it to Node\n"
+            }
+        }
+    }
+}
+
+test "a symlinked project record is refused" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("onboard-link-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        put(tmp.join("real.json")?, "{}")?
+        assert sh(tmp.path(), "ln -s real.json project.json")?
+        assert reason_in(tmp.path()) != ""
+    }
+}
+
+fn claimed(dir: str) -> bool
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { std.sys.IoError } {
+    let watcher = crew.child.stop_signals()?
+    defer std.sys.Signals.close(move watcher)?
+    try {
+        let _ = crew.onboard_record.claim(dir, 1, watcher)?
+        true
+    } catch {
+        crew.onboard_record.Failed { .. } => false,
+        _ => ?,
+    }
+}
+
+test "a record claim is refused while its holder lives or is unreadable, and reclaimed when it is dead" {
+    provide { std.sys.Host } {
+        provide { std.sys.ProcSys, std.sys.Signals.Test } {
+            let tmp = std.r#test.TempDir.with_prefix("onboard-claim-")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let path = tmp.join("ci-learning.claim")?
+            assert claimed(tmp.path())?
+            // The claim just taken names this live process.
+            assert !claimed(tmp.path())?
+            put(path, "not a claim\n")?
+            assert !claimed(tmp.path())?
+            put(path, "999999999 1\n")?
+            assert claimed(tmp.path())?
+        }
+    }
+}
+
+/// Node's `crew` in the isolated environment of the comparison: only git, node, env and sh on PATH.
+fn node_crew(root: str, home: str, argv: Vec<str>) -> crew.checks.Run
+needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { std.sys.IoError } {
+    let args = ["node", "$home/bin/crew.mjs", "onboard"].to_vec()
+    for arg in argv { args.push(arg.clone()) }
+    args.push("--checkout")
+    args.push("$root/repo")
+    let watcher = crew.child.stop_signals()?
+    let out = crew.checks.run(crew.checks.Spec {
+        cwd: "$root/repo", program: "$root/shims/env", args,
+        env: ["PATH=$root/shims", "HOME=$root/home", "CREW_HOME="].to_vec(), timeout_ms: 60000,
+    }, crew.checks.Controls.new(), watcher)
+    std.sys.Signals.close(move watcher)?
+    out
+}
+
+/// Runs Node and then Blood on the same files and compares what each says and writes.
+fn compare(root: str, home: str, argv: Vec<str>)
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { std.sys.IoError, std.Malformed } {
+    let target = "$root/home/.crew/projects/github.com/o/r/project.json"
+    let had = std.sys.Fs.exists(target)?
+    let before = if had { std.sys.Fs.read_text(target)? } else { "" }
+    let node = node_crew(root, home, argv.clone())?
+    let wrote = std.sys.Fs.exists(target)?
+    let record = if wrote { std.sys.Fs.read_text(target)? } else { "" }
+    if had { put(target, before)? } else if wrote { std.sys.Fs.remove(target)? }
+    let full = argv.clone()
+    full.push("--checkout")
+    full.push("$root/repo")
+    let patch = isolated(root)?.set("PATH", "$root/shims")?
+    provide { std.sys.Env.Overlay(patch) } {
+        provide { std.sys.Stdio.Capture } {
+            let code = run_verb(full, false)
+            assert node.code == Option.Some(code)
+            assert std.sys.Stdio.Capture.stdout_text()? == node.stdout
+            assert std.sys.Stdio.Capture.stderr_text()? == node.stderr
+        }
+    }
+    assert std.sys.Fs.exists(target)? == wrote
+    if wrote { assert std.sys.Fs.read_text(target)? == record }
+}
+
+test "onboard compares with Node on one synthetic checkout" {
+    provide { std.sys.Host } {
+        provide { std.sys.ProcSys, std.sys.Signals.Test } {
+            let tmp = std.r#test.TempDir.with_prefix("onboard-compare-")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let root = tmp.path()
+            let home = std.path.parent(std.sys.Fs.resolve(".")?) ?? ""
+            fixture(root, "", 0)?
+            assert sh(root, r#"mkdir shims && for t in git node env sh cp; do ln -s "$(command -v $t)" shims/$t; done; : > shims/fff-mcp; chmod +x shims/fff-mcp"#)?
+            // No agent executable is on PATH, so every seat reads unmeasured without a turn.
+            let seats = node_crew(root, home, ["--seats"].to_vec())?
+            assert seats.code == .Some(0) && seats.stdout.contains("unmeasured: binary-missing")
+            put("$root/rows", seats.stdout)?
+            let probe = r#"<testsuite><testcase name=\"passes\"/><testcase name=\"fails\"><failure/></testcase></testsuite>"#
+            let entry = "{\"match\":\"probe/**\",\"run\":\"cp {file} {report}\",\"build\":\"git --version\",\"list\":\"git --version\",\"calibrate\":{\"file\":\"probe/p.xml\",\"text\":\"$probe\",\"pass\":\"passes\",\"fail\":\"fails\"}}"
+            put("$root/green.json", "{\"suite\":\"npm test — é\",\"maxActiveLanes\":1e3,\"suiteLock\":true,\"builderChecks\":[\"a\\tb\"],\"worktreeSetup\":\"git --version\",\"proof\":[$entry]}")?
+            put("$root/red.json", "{\"suite\":\"npm test\",\"proof\":[${entry.replace("\"pass\":\"passes\"", "\"pass\":\"absent\"")}]}")?
+            compare(root, home, ["--check", "$root/red.json"].to_vec())?
+            // An accepted CI check in the record outlives a draft that lacks it.
+            let target = "$root/home/.crew/projects/github.com/o/r/project.json"
+            let kept = "bash {projectDir}/ci-check-0123456789abcdef-1.sh"
+            std.sys.Fs.make_dir_all("$root/home/.crew/projects/github.com/o/r")?
+            put(target, "{\"fastChecks\":[\"$kept\"]}")?
+            compare(root, home, ["--check", "$root/green.json"].to_vec())?
+            // `compare` held the two records to the same bytes.
+            assert std.sys.Fs.read_text(target)?.contains(kept)
+            compare(root, home, [])?
+            put(target, std.sys.Fs.read_text(target)?.replace("npm test", "cargo test"))?
+            compare(root, home, [])?
+        }
+    }
+}

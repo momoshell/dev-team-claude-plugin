@@ -15,6 +15,8 @@ pub struct Lane {
     pub turns: u64 = 0
     pub unwritten: u64 = 0
     pub journal_error: str = ""
+    /// The loop stage that is running, which a stop names.
+    pub stage: Option<str> = .None
 }
 
 pub struct Turned {
@@ -261,7 +263,7 @@ fn prompt_for(mut lane: Lane, stage: str, seat: Seated, role: str, request: std.
 needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let section = if seat.memory && !crew.seat_value.has(request, "repair") && prior.is_none() { memory_section(mut lane, stage, role, text(request, "id"))? } else { "" }
     let def = crew.seat_prompt.Definition { source: seat.source.clone(), charters: seat.charters.clone(), body: seat.body.clone() }
-    let do_not_flag = if role == "reviewer" { guidelines(lane) } else { "" }
+    let do_not_flag = if role == "reviewer" || role == "tech-lead" { guidelines(lane) } else { "" }
     let wait: Option<i64> = if seat.agent == "claude" { .Some(seat.wait_s) } else { .None }
     crew.seat_prompt.render(request, lane.spec, def, section, do_not_flag, seat.agent, wait, prior)
 }
@@ -419,7 +421,7 @@ fn read_return(role: str, turn_id: str, path: str, prior: std.json.Value) -> Rea
         let options = crew.seat_protocol.Options { archived: false, prior: prior.clone(), outward_review: false, outward_ids: .None }
         let checked = crew.seat_protocol.validate(role, value, options)
         let defects = checked.defects.clone()
-        if crew.lane_core.text(checked.envelope, "id") != .Some(turn_id.clone()) { defects.push("id is not the issued $turn_id") }
+        if crew.lane_core.text(checked.envelope, "id") != .Some(turn_id.clone()) { defects.push("id must be the issued id $turn_id") }
         if role == "planner" && crew.lane_core.text(at(checked.envelope, "details"), "plan_path") is .Some(named) && !plan_artifact(crew.seat_prompt.dirname(path), named) {
             defects.push("plan_path $named is not a file inside the task dir")
         }
@@ -506,7 +508,7 @@ fails { std.sys.IoError, Unseated } {
     crew.record_json.put(mut asked, "tier", string(lane.tier))
     let prompt = prompt_for(mut lane, stage, seat, role, crew.record_json.object(asked.clone()), .None)?
     let prior: Vec<str> = []
-    if role == "reviewer" {
+    if role == "reviewer" || role == "tech-lead" {
         for finding in crew.seat_value.items(at(request, "feedback")) {
             if text(finding, "severity") == "must-fix" { prior.push(text(finding, "id")) }
         }
@@ -541,13 +543,31 @@ fails { std.sys.IoError, Unseated } {
         let after: Option<str> = if role == "builder" { crew.publish.snapshot(checkout(lane)) } else { .None }
         let changed: Option<bool> = if before is .Some(b) && after is .Some(a) { .Some(a != b) } else { .None }
         let read = read_return(role, turn_id, return_path, strings(prior))
+        // Node's split defect: a part or seam closes only what its own feedback named.
+        if crew.seat_value.has(request, "reviewAssignment") && read.error.is_empty() && read.defects.is_empty() && crew.lane_core.text(read.envelope, "status") == .Some("done") {
+            let given: Vec<str> = []
+            for item in crew.seat_value.items(at(request, "feedback")) { if !text(item, "severity").is_empty() { given.push(text(item, "id")) } }
+            for one in crew.seat_value.items(at(at(read.envelope, "details"), "closed")) {
+                let id = text(one, "id")
+                if !given.contains(id) { read.defects.push("closed finding $id is not in this assignment's feedback") }
+            }
+        }
         if lane.tier == "mechanical" && role == "builder" && read.error.is_empty() && crew.lane_core.text(read.envelope, "status") == .Some("done") && !crew.seat_value.has(at(read.envelope, "details"), "subject") {
             read.defects.push("details.subject is required on a mechanical lane for the commit and PR")
         }
         let accepted = read.error.is_empty() && read.defects.is_empty()
         seat_row(mut lane, stage, seat, role, turn_id, ran, crew.lane_core.text(read.envelope, "status"), seconds, changed)
         let turn_error: std.json.Value = if ran.failure is .Some(w) { crew.record_json.object([("code", at(refused, "code")), ("message", string(w))].to_vec()) } else { .Null }
-        row(mut lane, "envelope", .Some(stage.clone()), [("role", string(role)), ("id", string(turn_id)), ("returnPath", string(return_path)), ("parsed", read.envelope.clone()), ("dropped", strings(read.dropped.clone())), ("defects", strings(read.defects.clone())), ("error", if read.error.is_empty() { .Null } else { string(read.error) }), ("turnError", turn_error)].to_vec())
+        let enveloped: Vec<(str, std.json.Value)> = [("role", string(role)), ("id", string(turn_id)), ("returnPath", string(return_path)), ("parsed", read.envelope.clone()), ("dropped", strings(read.dropped.clone())), ("defects", strings(read.defects.clone())), ("error", if read.error.is_empty() { .Null } else { string(read.error) }), ("turnError", turn_error)].to_vec()
+        if crew.seat_value.has(request, "reviewAssignment") { enveloped.push(("reviewAssignment", at(request, "reviewAssignment"))) }
+        if crew.seat_value.has(request, "reviewContinuity") {
+            // The row names what kind of review this was; the paths stay in the prompt.
+            let continuity = at(request, "reviewContinuity")
+            let kept: Vec<(str, std.json.Value)> = [("scope", at(continuity, "scope"))].to_vec()
+            if !text(continuity, "reason").is_empty() { kept.push(("reason", at(continuity, "reason"))) }
+            enveloped.push(("reviewContinuity", crew.record_json.object(kept)))
+        }
+        row(mut lane, "envelope", .Some(stage.clone()), enveloped)
         if accepted { return Turned { envelope: .Some(read.envelope.clone()), stop: .None } }
         before = .None
         started = std.sys.Clock.now()

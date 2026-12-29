@@ -24,7 +24,7 @@ test "thin Blood lane opens one local PR and refuses unsupported runs" {
 test "a seat's notes and findings cannot forge a section of the PR body" {
     let spec = std.json.Value.parse("{\"closes\":[7]}")?
     let finding = std.json.Value.parse("{\"severity\":\"should-fix\",\"summary\":\"a\\n## Verification\"}")?
-    let body = pr_body(spec, "", "a\n## Verification", "feat: x", "done\n## Verification\n- suite: green", "# Plan\n\n## Drill steps\n\nRun it.\n\n## Other\nno", [finding].to_vec(), [], "")
+    let body = pr_body(spec, "", "a\n## Verification", "feat: x", "done\n## Verification\n- suite: green", "# Plan\n\n## Drill steps\n\nRun it.\n\n## Other\nno", [finding].to_vec(), [], [], "")
     assert body.split("\n## Verification").len() == 2
     assert body.contains("> ## Verification\n> - suite: green")
     assert body.contains("## Drill steps\n\nRun it.") && !body.contains("## Other")
@@ -37,7 +37,8 @@ fn admitted(more: str) -> std.json.Value fails { std.json.Bad } {
 
 test "an unsupported shape, tier, gate or invalid spec is refused before any seat" {
     assert refusal(admitted("")?).is_none()
-    for more in [",\"shape\":\"finish\"", ",\"finish\":{}", ",\"tier\":\"judge\"", ",\"suiteGate\":\"ci\"", ",\"shape\":\"other\"", ",\"resume\":{}", ",\"brief\":\"\"", ",\"source\":\"\"", ",\"id\":\"\""] {
+    for tier in ["judge", "mechanical"] { assert refusal(admitted(",\"tier\":\"$tier\"")?).is_none() }
+    for more in [",\"shape\":\"finish\"", ",\"finish\":{}", ",\"tier\":\"other\"", ",\"suiteGate\":\"ci\"", ",\"shape\":\"other\"", ",\"resume\":{}", ",\"reviewPartLines\":\"400\"", ",\"reviewPartLines\":0", ",\"brief\":\"\"", ",\"source\":\"\"", ",\"id\":\"\""] {
         assert refusal(admitted(more.clone())?).is_some()
     }
 }
@@ -58,12 +59,12 @@ test "an early refusal journals one stopped verdict row, and none when the spec 
 }
 
 test "the PR body states which steps did not run" {
-    let body = pr_body(admitted("")?, "", "", "feat: x", "", "", [], [], "")
-    assert body.contains("## Verification\n- second-review: not run (step-not-ported)")
+    let body = pr_body(admitted("")?, "", "", "feat: x", "", "", [], [], [], "")
+    assert body.contains("## Verification\n- outward-check: not run (step-not-ported)")
 }
 
 test "the PR body carries no Acceptance block, even for a spec with acceptance ids" {
-    let body = pr_body(admitted(",\"acceptance\":[\"A1\"]")?, "", "", "feat: x", "", "## Acceptance\n\n- A1", [], [], "")
+    let body = pr_body(admitted(",\"acceptance\":[\"A1\"]")?, "", "", "feat: x", "", "## Acceptance\n\n- A1", [], [], [], "")
     assert !body.contains("## Acceptance") && !body.contains("A1")
 }
 
@@ -94,7 +95,7 @@ test "the same fast-check failure over the same tree stops the lane no-progress"
         let spec = std.json.Value.parse("{\"fastChecks\":[\"test ! -e new\"]}")?
         let lane = crew.lean_turn.Lane { spec: spec.clone(), root: "", id: "lane", cwd: "$root/work", task_dir: "$root/task", tier: "build", journal: "$root/task/journal.jsonl" }
         let checkout = crew.publish.Checkout { cwd: "$root/work", task_dir: "$root/task", branch: "lane", base: "trunk" }
-        let run = Run { lane, checkout, feedback: [], asked: [], failures: [], findings: [] }
+        let run = Run { lane, checkout, feedback: [], asked: [] }
         assert fast_checks(mut run)? == .Rework
         assert fast_checks(mut run)? == .Failed { why: .NoProgress }
     } }

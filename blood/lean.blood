@@ -7,8 +7,6 @@ pub const USAGE: str = "usage: crew lean <spec.json>"
 /// Free builder turns for a builder that changed the worktree and has no plan gap (ADR-055 §12).
 const MAX_PROGRESS_TURNS: u64 = 6
 
-/// Node's `WORKTREE_SETUP_TIMEOUT_MS`.
-const SETUP_TIMEOUT_MS: u64 = 600000
 
 /// Whether this process may run the Blood loop: while any step is pass-through, only when asked to.
 pub fn allowed(flag: Option<str>) -> bool {
@@ -378,13 +376,16 @@ fn repeats(mut run: Run, failure: std.json.Value) -> bool {
     false
 }
 
+fn proof_input(run: Run) -> crew.proof.Input {
+    crew.proof.Input { cwd: run.lane.cwd.clone(), base: run.start.clone(), tests: run.named.map({ one => one.clone() }), spec: run.lane.spec.clone(), root: run.lane.root.clone() }
+}
+
 /// Proves the latest build's named tests. It writes its own stage rows, and none when no test is named.
 fn proof(mut run: Run) -> crew.r#loop.Event
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
 fails { std.sys.IoError } {
     if run.named.len() == 0 { return .Passed }
-    let input = crew.proof.Input { cwd: run.lane.cwd.clone(), base: run.start.clone(), tests: run.named.map({ one => one.clone() }), spec: run.lane.spec.clone(), root: run.lane.root.clone() }
-    match crew.proof.stage(mut run.lane, input, mut run.base_checked) ? {
+    match crew.proof.stage(mut run.lane, proof_input(run), mut run.base_checked) ? {
         .Proved { measured, tests } => {
             drop_proof_feedback(mut run)
             run.measured_proof = measured
@@ -428,12 +429,6 @@ fn check(spec: std.json.Value, command: str, dir: str) -> crew.checks.Run
 needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
 fails { std.sys.IoError } {
     let timeout_ms = (crew.record_json.integer(at(spec, "fastChecksTimeoutMs")) ?? 600000).to_u64()
-    check_within(spec, command, dir, timeout_ms)?
-}
-
-fn check_within(spec: std.json.Value, command: str, dir: str, timeout_ms: u64) -> crew.checks.Run
-needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
-fails { std.sys.IoError } {
     let words = crew.calibration.words(command, ["projectDir"].to_vec(), [text(spec, "projectDir")].to_vec())
     exec(spec, words, dir, timeout_ms)?
 }
@@ -472,25 +467,6 @@ fn measured(ran: crew.checks.Run) -> std.json.Value {
     object([("status", string(ran.status)), ("reason", if ran.reason.is_empty() { .Null } else { string(ran.reason) }), ("code", code), ("timedOut", .Bool { value: ran.timed_out }), ("signal", if ran.signal is .Some(name) { string(name) } else { .Null })].to_vec())
 }
 
-/// The base commit, the status of `command` on it and the tail of its output.
-fn on_base(mut run: Run, command: str) -> (str, crew.checks.Run)
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
-fails { std.sys.IoError } {
-    let .Some(head) = crew.publish.head(run.checkout) else { return ("", unrun("base-unavailable")) }
-    // A path of its own, so a checkout an earlier run left behind never blocks this one.
-    let root = "${run.lane.task_dir}/base-fast-check-${std.sys.Clock.wall().ns}"
-    let added = exec(run.lane.spec, ["git", "worktree", "add", "--detach", root.clone(), head.clone()].to_vec(), run.lane.cwd, SETUP_TIMEOUT_MS)?
-    if added.status != "green" { return (head, unrun("base-unavailable")) }
-    // As Node, the base is set up first; a setup that fails leaves the base unmeasured.
-    let ready = if crew.lane_core.text(at(run.lane.spec, "project"), "worktreeSetup") is .Some(setup) {
-        check_within(run.lane.spec, setup, root, SETUP_TIMEOUT_MS)?.status == "green"
-    } else { true }
-    let ran = if ready { check(run.lane.spec, command, root)? } else { unrun("base-unavailable") }
-    let removed = exec(run.lane.spec, ["git", "worktree", "remove", "--force", root.clone()].to_vec(), run.lane.cwd, SETUP_TIMEOUT_MS)?
-    if removed.status != "green" { crew.lean_turn.row(mut run.lane, "check", .Some("fast-check"), [("check", string("base-fast-check-remove")), ("path", string(root)), ("result", measured(removed))].to_vec()) }
-    (head, ran)
-}
-
 fn output_tail(ran: crew.checks.Run) -> Vec<str> {
     crew.failures.of(ran.stdout, ran.stderr).tail
 }
@@ -506,7 +482,7 @@ fn diagnostics(stdout: str, stderr: str) -> Vec<(str, std.json.Value)> {
 }
 
 fn fast_checks(mut run: Run) -> crew.r#loop.Event
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
 fails { std.sys.IoError } {
     run.gaps = []
     let others: Vec<std.json.Value> = []
@@ -519,11 +495,9 @@ fails { std.sys.IoError } {
         // An unmeasured check stays unmeasured: it sends nothing back and is not called green.
         if ran.status == "unmeasured" { run.gaps.push("- Fast check: unmeasured (${ran.reason}), ${one_line(command, "")}") }
         if ran.status != "red" { continue }
-        let (onto, base) = on_base(mut run, command)?
-        crew.lean_turn.row(mut run.lane, "check", .Some("fast-check"), [("check", string("base-fast-check")), ("onto", string(onto)), ("result", measured(base))].to_vec())
-        if base.status == "red" {
-            run.observation = object([("onto", string(onto)), ("command", string(command)), ("outputTail", listed(output_tail(base)))].to_vec())
-            return failed(.BaseRed)
+        if crew.proof.base_failure(mut run.lane, proof_input(run), mut run.base_checked)? is .Some(.Stopped { reason, observation }) {
+            run.observation = observation
+            return failed(crew.r#loop.proof_stop(reason))
         }
         // A check that fails again with the same output is no progress.
         let found: Vec<(str, std.json.Value)> = [("command", string(command))].to_vec()

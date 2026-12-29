@@ -1137,9 +1137,19 @@ fails { std.sys.IoError } {
     .Some(.Stopped { reason: "base-red", observation: object([("onto", string(input.base)), ("command", string(failed)), ("outputTail", tails)].to_vec()) })
 }
 
+/// Node's `checkBaseFailure`: the fast checks on the base, once for each commit in `base_checked`
+/// whether a fast check or the proof asks. `.Some` is the stop.
+pub fn base_failure(mut lane: crew.lean_turn.Lane, input: Input, mut base_checked: Vec<str>) -> Option<Outcome>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
+fails { std.sys.IoError } {
+    if base_checked.contains(input.base) { return .None }
+    base_checked.push(input.base.clone())
+    base_check(mut lane, input)?
+}
+
 /// The proof stage of a lane: an attempt, one more with twice the time when every unproven test
-/// only timed out, then the base's fast checks when the old source could not be measured, once for
-/// each commit in `base_checked`. It writes the stage rows itself.
+/// only timed out, then the base's fast checks when the old source could not be
+/// measured. It writes the stage rows itself.
 pub fn stage(mut lane: crew.lean_turn.Lane, input: Input, mut base_checked: Vec<str>) -> Outcome
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
 fails { std.sys.IoError } {
@@ -1158,9 +1168,8 @@ fails { std.sys.IoError } {
     for row in got.rows {
         if !row.proven && !(row.build.state.is_empty() && row.build.reason == "no-report") { silent = false }
     }
-    if (silent || base_unmeasured(got.reason)) && !base_checked.contains(input.base) {
-        base_checked.push(input.base.clone())
-        if base_check(mut lane, input)? is .Some(outcome) { return outcome }
+    if silent || base_unmeasured(got.reason) {
+        if base_failure(mut lane, input, mut base_checked)? is .Some(outcome) { return outcome }
     }
     if got.reason == "proof-unproven" {
         let tests: Vec<std.json.Value> = []

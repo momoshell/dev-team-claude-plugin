@@ -1,6 +1,6 @@
 /// A read-only view of lean lanes, `~/.crew/dt-<lane>/<lane>/{crew.json,task/...}`: what
-/// `crew lanes` and `crew wait` print or decide on, from `crew/lean-source.mjs`. Nothing here writes
-/// or follows a path the lane's own files name.
+/// `crew lanes` and `crew wait` print or decide on, from `crew/lean-source.mjs`, and the archived
+/// copies `crew leftovers` reads. Nothing here writes or follows a path the lane's own files name.
 namespace crew.lane_source
 
 /// One lane as the two verbs see it.
@@ -108,7 +108,7 @@ fn copy_at(base: str, holder: str, name: str, archived: bool) -> Copy {
 }
 
 /// Live lanes and their sibling archives come first, followed by the newest closeout archive.
-fn candidates(s: Source, lane: str, archive_names: Vec<str>) -> Vec<Copy> needs { std.sys.Fs } {
+fn candidates(s: Source, lane: str, archive_names: Vec<str>, by_journal: bool) -> Vec<Copy> needs { std.sys.Fs } {
     let out: Vec<Copy> = []
     let prefix = "$lane.archive-"
     let roots: Vec<str> = [s.root.clone(), s.archive.clone()].to_vec()
@@ -121,7 +121,7 @@ fn candidates(s: Source, lane: str, archive_names: Vec<str>) -> Vec<Copy> needs 
                 let dir = std.path.join(std.path.join(roots[r], name), lane)
                 let path = std.path.join(dir, "task/journal.jsonl")
                 let at: Option<f64> = .None
-                if crew.lane_core.within(roots[r], dir) && crew.lane_core.within(dir, path) { at = crew.journal.first_row_at(path) }
+                if by_journal && crew.lane_core.within(roots[r], dir) && crew.lane_core.within(dir, path) { at = crew.journal.first_row_at(path) }
                 outer.push(Outer { name: name.clone(), at, suffix })
             }
             outer.sort_by(newer)
@@ -175,7 +175,7 @@ fn resolve_in(s: Source, lane: str, archive_names: Option<Vec<str>>) -> Option<F
     if !name_like(lane, false) { return .None }
     let copies: Vec<Copy> = []
     if archive_names is .Some(names) {
-        copies = candidates(s, lane, names)
+        copies = candidates(s, lane, names, true)
     } else {
         copies.push(Copy { base: s.root.clone(), dir: std.path.join(std.path.join(s.root, "dt-$lane"), lane), archived: false })
     }
@@ -214,6 +214,65 @@ fn add_name(mut names: Vec<str>, folder: str) {
     if !folder.starts_with("dt-") { return }
     let lane = folder[3..folder.len()].clone()
     if name_like(lane, false) && !names.contains(lane) { names.push(lane) }
+}
+
+/// An archived copy of a lane, whatever it holds. `path` is `dir` with its links followed.
+pub struct Archived {
+    pub lane: str
+    pub dir: str
+    pub path: str
+    pub tier: Option<str>
+}
+
+fn real(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.resolve(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// The tier of the lane's spec, which an archive may lack.
+fn spec_tier(path: str, lane: str) -> Option<str> needs { std.sys.Fs } {
+    let file = std.path.join(path, "task/lean.json")
+    if !crew.lane_core.within(path, file) { return .None }
+    try {
+        if !(std.sys.Fs.stat(std.sys.Fs.resolve(file)?)?.kind is .File) { return .None }
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let .Some(spec) = crew.lane_core.read_value(file) else { return .None }
+    if !crew.lane_core.is(spec, "id", lane) { return .None }
+    crew.lane_core.text(spec, "tier")
+}
+
+/// Every distinct archived copy, with or without a spec or members.
+pub fn archived_copies(s: Source) -> Vec<Archived> needs { std.sys.Fs } fails { Unreadable } {
+    let archive_names = lane_names(s.archive)?
+    let names: Vec<str> = []
+    for entry in lane_names(s.root)? {
+        add_name(mut names, entry)
+    }
+    for entry in archive_names {
+        add_name(mut names, without_archive(entry))
+    }
+    names.sort()
+    let seen: Vec<str> = []
+    for lane in names {
+        if real(std.path.join(std.path.join(s.root, "dt-$lane"), lane)) is .Some(live) { seen.push(live) }
+    }
+    let out: Vec<Archived> = []
+    for lane in names {
+        for copy in candidates(s, lane, archive_names, false) {
+            if !copy.archived || !crew.lane_core.is_dir(copy.dir) || !crew.lane_core.within(copy.base, copy.dir) { continue }
+            let .Some(path) = real(copy.dir) else { continue }
+            if seen.contains(path) { continue }
+            seen.push(path.clone())
+            let tier = spec_tier(path, lane)
+            out.push(Archived { lane: lane.clone(), dir: copy.dir.clone(), path, tier })
+        }
+    }
+    out
 }
 
 /// The lanes the listing shows: live copies only, or every lane with `all`.

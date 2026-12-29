@@ -116,6 +116,13 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
         }
         return native(verb, rest)
     }
+    if verb == "leftovers" {
+        let rest: Vec<str> = []
+        for i in 1..raw.len() {
+            rest.push(std.sys.decode_utf8_lossy(raw[i].view_of().to_vec()))
+        }
+        return crew.leftovers.run(rest)
+    }
     if first == 0 {
         let no_node = std.sys.Env.var("CREW_NO_NODE") is .Some(value) && value == "1"
         if refuse(verb, no_node) is .Some(code) {

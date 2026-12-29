@@ -48,7 +48,7 @@ const USAGE = [
   ['viz', '--bogus'], ['where', 'extra'], ['update', '--bogus'], ['update', '--force', '--force'],
 ]
 
-const PORTED = ['lanes', 'wait']
+const PORTED = ['lanes', 'wait', 'leftovers']
 
 // A node that only records that it was started.
 const trip = join(scratch, 'tripped')
@@ -86,6 +86,15 @@ async function main() {
     assert.deepEqual(run(binary, args, { env: { ...noNode, ...env } }), node, args.join(' '))
   }
   assert.equal(existsSync(trip), false, 'a ported verb started node')
+
+  const repo = dir('leftovers-repo')
+  assert.equal(run('/usr/bin/git', ['init', '-q'], { at: repo }).status, 0)
+  assert.equal(run('/usr/bin/git', ['remote', 'add', 'origin', 'https://github.com/o/r.git'], { at: repo }).status, 0)
+  // The tripwire is not on this PATH: the verb starts git, so it needs the system's folders.
+  const home = { HOME: join(scratch, 'ported') }
+  const listed = run(process.execPath, [join(checkout, 'bin/crew.mjs'), 'leftovers'], { env: home, at: repo })
+  assert.equal(listed.status, 0, String(listed.stderr))
+  assert.deepEqual(run(binary, ['leftovers'], { env: { ...home, CREW_NO_NODE: '1' }, at: repo }), listed)
 
   // Arguments, cwd, environment, stdin, both outputs and the exit code pass through.
   const echo = dir('echo')

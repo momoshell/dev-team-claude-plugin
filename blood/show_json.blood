@@ -1,0 +1,383 @@
+/// JSON as `JSON.parse` then `JSON.stringify` see it, for what `crew show` reads and prints: array
+/// index keys first, a repeated key in its first place with its last value, numbers in JavaScript's
+/// spelling, and lone surrogates kept. A lone surrogate is held as U+FDD0 and four hex digits, which
+/// `plain` turns into U+FFFD for text and `compact` and `pretty` into its escape.
+namespace crew.show_json
+
+/// The text is not JSON.
+pub struct Bad {
+    pub message: str
+}
+
+const MARK: u32 = 64976
+
+// shortcut: values nested deeper than `std.json` reads (256) are refused; `JSON.parse` has no bound.
+pub fn parse(text: str) -> std.json.Value fails { Bad } {
+    let out = std.bytes.Bytes.new()
+    let at = value(text, blank_end(text, 0), mut out)?
+    if blank_end(text, at) != text.len() { fail bad(at) }
+    try {
+        std.json.decode_value_bytes(out.view_of(), 256)?
+    } catch {
+        std.json.Bad { .. } => { fail bad(0) },
+    }
+}
+
+fn bad(at: u64) -> Bad {
+    Bad { message: "Unexpected token in JSON at position $at" }
+}
+
+fn blank_end(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() && (text.byte(at) == ' ' || text.byte(at) == '\t' || text.byte(at) == '\n' || text.byte(at) == '\r') {
+        at += 1
+    }
+    at
+}
+
+fn next_is(text: str, at: u64, want: u8) -> bool {
+    at < text.len() && text.byte(at) == want
+}
+
+/// Writes the value at `at` to `out` in its canonical spelling and returns where it ends.
+fn value(text: str, at: u64, mut out: std.bytes.Bytes) -> u64 fails { Bad } {
+    if at >= text.len() { fail bad(at) }
+    let first = text.byte(at)
+    if first == '{' { return object(text, at, mut out)? }
+    if first == '[' {
+        out.push_str("[")
+        let i = blank_end(text, at + 1)
+        let comma = false
+        while !next_is(text, i, ']') {
+            if comma {
+                if !next_is(text, i, ',') { fail bad(i) }
+                out.push_str(",")
+                i = blank_end(text, i + 1)
+            }
+            i = blank_end(text, value(text, i, mut out)?)
+            comma = true
+        }
+        out.push_str("]")
+        return i + 1
+    }
+    if first == '"' {
+        let decoded = ""
+        let end = string(text, at, mut decoded)?
+        crew.record_json.push_string(mut out, decoded)
+        return end
+    }
+    for word in ["true", "false", "null"].to_vec() {
+        if at + word.len() <= text.len() && text.byte(at) == word.byte(0) {
+            if !text[at..text.len()].starts_with(word) { fail bad(at) }
+            out.push_str(word)
+            return at + word.len()
+        }
+    }
+    number(text, at, mut out)?
+}
+
+struct Member {
+    key: str
+    text: str
+}
+
+fn object(text: str, at: u64, mut out: std.bytes.Bytes) -> u64 fails { Bad } {
+    let members: Vec<Member> = []
+    let places: Map<str, u64> = Map.new()
+    let i = blank_end(text, at + 1)
+    let comma = false
+    while !next_is(text, i, '}') {
+        if comma {
+            if !next_is(text, i, ',') { fail bad(i) }
+            i = blank_end(text, i + 1)
+        }
+        if !next_is(text, i, '"') { fail bad(i) }
+        let key = ""
+        i = blank_end(text, string(text, i, mut key)?)
+        if !next_is(text, i, ':') { fail bad(i) }
+        let one = std.bytes.Bytes.new()
+        i = blank_end(text, value(text, blank_end(text, i + 1), mut one)?)
+        let written = std.sys.decode_utf8_lossy(one.view_of().to_vec())
+        if places.lookup(key) is .Some(place) {
+            members[place] = Member { key: key.clone(), text: written }
+        } else {
+            places.insert(key.clone(), members.len())
+            members.push(Member { key: key.clone(), text: written })
+        }
+        comma = true
+    }
+    let keys: Vec<str> = []
+    for member in members { keys.push(member.key.clone()) }
+    out.push_str("{")
+    let ordered = order(keys)
+    for n in 0..ordered.len() {
+        if n > 0 { out.push_str(",") }
+        let member = ordered[n]
+        crew.record_json.push_string(mut out, members[member].key)
+        out.push_str(":")
+        out.push_str(members[member].text)
+    }
+    out.push_str("}")
+    i + 1
+}
+
+/// The array index `key` spells, which JavaScript lists ahead of every other key.
+fn index_key(key: str) -> Option<u64> {
+    if key.is_empty() || key.len() > 10 || (key.len() > 1 && key.byte(0) == '0') { return .None }
+    let n: u64 = 0
+    for i in 0..key.len() {
+        if !std.text.is_ascii_digit(key.byte(i)) { return .None }
+        n = n * 10 + (key.byte(i) - '0').to_u64()
+    }
+    if n < 4294967295 { .Some(n) } else { .None }
+}
+
+struct Indexed {
+    index: u64
+    at: u64
+}
+
+fn by_index(a: Indexed, b: Indexed) -> std.Ordering {
+    if a.index < b.index { return .Less }
+    if a.index > b.index { return .Greater }
+    .Equal
+}
+
+/// The places of `keys`, which are all different, in the order JavaScript lists them.
+pub fn order(keys: Vec<str>) -> Vec<u64> {
+    let numbered: Vec<Indexed> = []
+    for i in 0..keys.len() {
+        if index_key(keys[i]) is .Some(index) { numbered.push(Indexed { index, at: i }) }
+    }
+    numbered.sort_by(by_index)
+    let out: Vec<u64> = []
+    for one in numbered { out.push(one.at) }
+    for i in 0..keys.len() {
+        if index_key(keys[i]) is .None { out.push(i) }
+    }
+    out
+}
+
+fn hex4(text: str, at: u64) -> u32 fails { Bad } {
+    if at + 4 > text.len() { fail bad(at) }
+    let n: u32 = 0
+    for i in at..at + 4 {
+        let b = text.byte(i)
+        let digit = if std.text.is_ascii_digit(b) {
+            b - '0'
+        } else if b >= 'a' && b <= 'f' {
+            b - 'a' + 10
+        } else if b >= 'A' && b <= 'F' {
+            b - 'A' + 10
+        } else {
+            fail bad(i)
+        }
+        n = n * 16 + digit.to_u32()
+    }
+    n
+}
+
+fn push_code(mut out: str, code: u32) {
+    if (code >= 55296 && code <= 57343) || code == MARK {
+        let hex = "0123456789abcdef"
+        std.text.push_scalar(mut out, MARK)
+        let shift: u32 = 4096
+        while shift > 0 {
+            let digit = ((code / shift) % 16).to_u64()
+            out.push(hex[digit..digit + 1])
+            shift = shift / 16
+        }
+    } else {
+        std.text.push_scalar(mut out, code)
+    }
+}
+
+/// Decodes the string that opens at `at` into `out` and returns where it ends.
+fn string(text: str, at: u64, mut out: str) -> u64 fails { Bad } {
+    let i = at + 1
+    let from = i
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < 32 { fail bad(i) }
+        if b == 239 && i + 3 <= text.len() && std.text.decode_char(text, i).c == MARK {
+            out.push(text[from..i])
+            push_code(mut out, MARK)
+            i += 3
+            from = i
+            continue
+        }
+        if b != '"' && b != '\\' {
+            i += 1
+            continue
+        }
+        out.push(text[from..i])
+        if b == '"' { return i + 1 }
+        if i + 1 >= text.len() { fail bad(i) }
+        let e = text.byte(i + 1)
+        i += 2
+        if e == '"' || e == '\\' || e == '/' {
+            out.push(text[i - 1..i])
+        } else if e == 'b' {
+            push_code(mut out, 8)
+        } else if e == 'f' {
+            push_code(mut out, 12)
+        } else if e == 'n' {
+            push_code(mut out, 10)
+        } else if e == 'r' {
+            push_code(mut out, 13)
+        } else if e == 't' {
+            push_code(mut out, 9)
+        } else if e == 'u' {
+            let code = hex4(text, i)?
+            i += 4
+            if code >= 55296 && code <= 56319 && next_is(text, i, '\\') && next_is(text, i + 1, 'u') {
+                let low = hex4(text, i + 2)?
+                if low >= 56320 && low <= 57343 {
+                    code = 65536 + (code - 55296) * 1024 + (low - 56320)
+                    i += 6
+                }
+            }
+            push_code(mut out, code)
+        } else {
+            fail bad(i)
+        }
+        from = i
+    }
+    fail bad(i)
+}
+
+fn digits_end(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() && std.text.is_ascii_digit(text.byte(at)) {
+        at += 1
+    }
+    at
+}
+
+fn number(text: str, at: u64, mut out: std.bytes.Bytes) -> u64 fails { Bad } {
+    let i = at
+    if next_is(text, i, '-') { i += 1 }
+    let whole = digits_end(text, i)
+    if whole == i || (whole > i + 1 && text.byte(i) == '0') { fail bad(i) }
+    i = whole
+    if next_is(text, i, '.') {
+        let end = digits_end(text, i + 1)
+        if end == i + 1 { fail bad(i) }
+        i = end
+    }
+    if next_is(text, i, 'e') || next_is(text, i, 'E') {
+        let from = i + 1
+        if next_is(text, from, '+') || next_is(text, from, '-') { from += 1 }
+        let end = digits_end(text, from)
+        if end == from { fail bad(i) }
+        i = end
+    }
+    let n = try { std.num.parse_f64(text[at..i].clone())? } catch {
+        std.Malformed { .. } => { fail bad(at) },
+    }
+    out.push_str(spell(n))
+    i
+}
+
+fn zeros(count: i64) -> str {
+    let out = ""
+    for _ in 0..count { out.push("0") }
+    out
+}
+
+/// `String(n)` for a finite number; `null`, as `JSON.stringify` writes it, for any other.
+pub fn spell(n: f64) -> str {
+    if !(n >= -1.7976931348623157e308 && n <= 1.7976931348623157e308) { return "null" }
+    if n == 0.0 { return "0" }
+    if n < 0.0 { return "-${spell(0.0 - n)}" }
+    let shortest = ""
+    std.text.push_f64_shortest(mut shortest, n)
+    // The shortest digits, and where the point falls among them.
+    let digits = ""
+    let point: i64 = 0
+    let seen_point = false
+    let exponent: i64 = 0
+    let i: u64 = 0
+    while i < shortest.len() {
+        let b = shortest.byte(i)
+        if b == 'e' || b == 'E' {
+            let sign: i64 = 1
+            i += 1
+            if shortest.byte(i) == '-' { sign = -1 }
+            if shortest.byte(i) == '-' || shortest.byte(i) == '+' { i += 1 }
+            while i < shortest.len() {
+                exponent = exponent * 10 + (shortest.byte(i) - '0').to_i64()
+                i += 1
+            }
+            exponent = exponent * sign
+            break
+        }
+        if b == '.' {
+            seen_point = true
+        } else if digits.is_empty() && b == '0' {
+            if seen_point { point -= 1 }
+        } else {
+            digits.push(shortest[i..i + 1])
+            if !seen_point { point += 1 }
+        }
+        i += 1
+    }
+    point += exponent
+    let count = digits.len()
+    while count > 1 && digits.byte(count - 1) == '0' {
+        count -= 1
+    }
+    let d = digits[0..count].clone()
+    let k = count.to_i64()
+    if k <= point && point <= 21 { return "$d${zeros(point - k)}" }
+    if point > 0 && point <= 21 { return "${d[0..point.to_u64()]}.${d[point.to_u64()..count]}" }
+    if point > -6 && point <= 0 { return "0.${zeros(0 - point)}$d" }
+    let e = point - 1
+    let power = if e < 0 { "e-${0 - e}" } else { "e+$e" }
+    if k == 1 { "$d$power" } else { "${d[0..1]}.${d[1..count]}$power" }
+}
+
+/// Puts what `after` writes for each held code unit in its place.
+fn unmark(s: str, escape: bool) -> str {
+    let mark = ""
+    std.text.push_scalar(mut mark, MARK)
+    if !s.contains(mark) { return s.clone() }
+    let parts = s.split(mark)
+    let out = parts[0].clone()
+    for i in 1..parts.len() {
+        let code = parts[i][0..4].clone()
+        if code == "fdd0" {
+            out.push(mark)
+            // Still held, for `plain` to read.
+            if escape { out.push(code) }
+        } else if escape {
+            out.push("\\u$code")
+        } else {
+            std.text.push_scalar(mut out, 65533)
+        }
+        out.push(parts[i][4..parts[i].len()])
+    }
+    out
+}
+
+/// Text that did not come from `parse`, held so that `plain` and `compact` give it back.
+pub fn hold(s: str) -> str {
+    let mark = ""
+    std.text.push_scalar(mut mark, MARK)
+    s.replace(mark, "${mark}fdd0")
+}
+
+/// Parsed text as it is printed.
+pub fn plain(s: str) -> str {
+    unmark(s, false)
+}
+
+/// `JSON.stringify(v)`.
+pub fn compact(v: std.json.Value) -> str {
+    unmark(crew.record_json.encode(v, 0), true)
+}
+
+/// `JSON.stringify(v, null, 2)`.
+pub fn pretty(v: std.json.Value) -> str {
+    unmark(crew.record_json.encode(v, 2), true)
+}

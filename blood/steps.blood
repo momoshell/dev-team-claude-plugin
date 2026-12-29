@@ -90,34 +90,6 @@ fn count(t: Tally, key: str) -> u64 {
     0
 }
 
-/// The key as an array index, which JavaScript lists ahead of every other key.
-fn array_index(key: str) -> Option<u64> {
-    if key.is_empty() || key.len() > 10 || (key.len() > 1 && key.starts_with("0")) { return .None }
-    let n: u64 = 0
-    for i in 0..key.len() {
-        let b = key.byte(i)
-        if !std.text.is_ascii_digit(b) { return .None }
-        n = n * 10 + (b - '0').to_u64()
-    }
-    if n < 4294967295 { .Some(n) } else { .None }
-}
-
-fn ordered(t: Tally) -> Vec<u64> {
-    let out: Vec<u64> = []
-    for i in 0..t.keys.len() {
-        if array_index(t.keys[i].clone()) is .Some(_) { out.push(i) }
-    }
-    out.sort_by { a, b =>
-        let x = array_index(t.keys[a].clone()) ?? 0
-        let y = array_index(t.keys[b].clone()) ?? 0
-        if x < y { .Less } else if x > y { .Greater } else { .Equal }
-    }
-    for i in 0..t.keys.len() {
-        if array_index(t.keys[i].clone()) is .None { out.push(i) }
-    }
-    out
-}
-
 fn field(key: str, value: str) -> str {
     "${std.json.encode(key)}:$value"
 }
@@ -132,7 +104,7 @@ fn list(items: Vec<str>) -> str {
 
 fn tally_json(t: Tally) -> str {
     let out: Vec<str> = []
-    for i in ordered(t) {
+    for i in crew.show_json.order(t.keys) {
         out.push(field(t.keys[i].clone(), "${t.counts[i]}"))
     }
     object(out)
@@ -140,7 +112,7 @@ fn tally_json(t: Tally) -> str {
 
 fn tally_text(t: Tally) -> str {
     let out: Vec<str> = []
-    for i in ordered(t) {
+    for i in crew.show_json.order(t.keys) {
         out.push("${t.keys[i]}: ${t.counts[i]}")
     }
     if out.is_empty() { "none" } else { std.text.join(out, ", ") }
@@ -242,7 +214,7 @@ fn iso_time(s: str) -> Option<i64> needs { std.sys.Clock } {
     if zoned { .Some(ms) } else { from_local(ms) }
 }
 
-fn journal_time(row: std.json.Value) -> Option<i64> needs { std.sys.Clock } {
+pub fn journal_time(row: std.json.Value) -> Option<i64> needs { std.sys.Clock } {
     if crew.lane_core.text(row, "at") is .Some(s) { return iso_time(s.clone()) }
     crew.lane_core.journal_ms(row)
 }
@@ -673,7 +645,7 @@ needs { std.sys.Fs, std.sys.Clock } fails { crew.lane_source.Unreadable, std.jso
     for kind in kinds {
         let new = !previous_kinds.contains(kind.key.clone())
         let buckets_text: Vec<str> = []
-        for i in ordered(kind.buckets) {
+        for i in crew.show_json.order(kind.buckets.keys) {
             buckets_text.push("${kind.buckets.keys[i]}: ${kind.buckets.counts[i]} of ${kind.stops} stops")
         }
         kinds_json.push(object([
@@ -775,33 +747,14 @@ pub fn run_at(home: str, args: Vec<str>, now: i64) -> u8 needs { std.sys.Stdio, 
     }
 }
 
-/// The home folder of the account this process runs as, from `/etc/passwd`.
-// shortcut: Linux only, and no directory service; `getpwuid_r` if a lane host needs one.
-fn login_home() -> Option<str> needs { std.sys.Fs } {
-    try {
-        let status = crew.lane_core.read_lossy("/proc/self/status")?
-        let uid = ""
-        for line in status.split("\n") {
-            let parts = line.split("\t")
-            if parts.len() > 2 && parts[0] == "Uid:" { uid = parts[2].clone() }
-        }
-        for line in crew.lane_core.read_lossy("/etc/passwd")?.split("\n") {
-            let parts = line.split(":")
-            if parts.len() > 5 && parts[2] == uid { return .Some(parts[5].clone()) }
-        }
-        .None
-    } catch {
-        std.sys.IoError { .. } => .None,
-    }
-}
-
 /// Runs the verb on the lanes of this account.
 pub fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
     let home: Option<str> = .None
     if std.sys.Env.var("HOME") is .Some(set) {
         home = .Some(set.clone())
     } else {
-        home = login_home()
+        // One that cannot be looked up is no home.
+        home = try { crew.lane_core.account_home()? } catch { std.sys.IoError { .. } => .None }
     }
     let .Some(found) = home else {
         std.sys.Stdio.eprintln("crew steps: HOME is not set")

@@ -91,6 +91,31 @@ pub fn safe_uint(v: std.json.Value, key: str) -> Option<u64> {
     if whole.to_f64() == n { .Some(whole) } else { .None }
 }
 
+/// Whether `s` is one or more ASCII digits.
+pub fn all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+/// The account's folder, from `/proc` and `/etc/passwd`.
+// shortcut: a system that keeps accounts elsewhere (macOS) needs `getpwuid_r`.
+pub fn account_home() -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    for line in read_lossy("/proc/self/status")?.split("\n") {
+        if !line.starts_with("Uid:") { continue }
+        // Real, effective, saved, filesystem: the effective one is the second.
+        let ids = line[4..line.len()].trim().replace("\t", " ").split(" ")
+        if ids.len() < 2 { continue }
+        for account in read_lossy("/etc/passwd")?.split("\n") {
+            let fields = account.split(":")
+            if fields.len() > 5 && fields[2] == ids[1] { return .Some(fields[5].clone()) }
+        }
+    }
+    .None
+}
+
 fn digits(s: str, at: u64, count: u64) -> Option<i64> {
     if at + count > s.len() { return .None }
     let n: i64 = 0

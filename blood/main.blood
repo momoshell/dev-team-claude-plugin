@@ -84,10 +84,16 @@ fn pass_through(verb: str) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs,
     }
 }
 
-/// Runs `lanes` or `wait`. `main` runs the other ported verbs itself.
+/// Runs `lanes`, `show` or `wait`. `main` runs the other ported verbs itself.
 pub fn native(verb: str, args: Vec<str>) -> u8
-needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, crew.run_pid.ProbeIo, crew.wait.PollSleep } {
-    if verb == "lanes" { crew.lanes.run(args) } else { crew.wait.run(args) }
+needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, crew.run_pid.ProbeIo, crew.wait.PollSleep } {
+    if verb == "lanes" {
+        crew.lanes.run(args)
+    } else if verb == "show" {
+        provide { crew.show.ShowRead.Live } { crew.show.run(args) }
+    } else {
+        crew.wait.run(args)
+    }
 }
 
 /// `onboard` runs here. `--seats` is Node's own process, exactly as an unported verb is.
@@ -195,7 +201,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
         }
         return crew.bridges.claude.hook.run(name)
     }
-    if verb == "lanes" || verb == "wait" || verb == "pause" || verb == "steps" || verb == "record-pr" || verb == "leftovers" || verb == "inbox" {
+    if verb == "lanes" || verb == "wait" || verb == "pause" || verb == "steps" || verb == "record-pr" || verb == "leftovers" || verb == "inbox" || verb == "show" {
         let rest: Vec<str> = []
         for i in 1..raw.len() {
             rest.push(std.sys.decode_utf8_lossy(raw[i].view_of().to_vec()))

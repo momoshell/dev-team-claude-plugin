@@ -18,20 +18,12 @@ pub struct Remotes {
     pub error: Option<str>
 }
 
-fn digits(s: str) -> bool {
-    if s.is_empty() { return false }
-    for i in 0..s.len() {
-        if !std.text.is_ascii_digit(s.byte(i)) { return false }
-    }
-    true
-}
-
 /// A `127.` address as four decimal parts with no leading zero.
 fn loopback_v4(host: str) -> bool {
     let parts = host.split(".")
     if parts.len() != 4 || parts[0] != "127" { return false }
     for part in parts {
-        if !digits(part) || part.len() > 3 || (part.len() > 1 && part.starts_with("0")) { return false }
+        if !crew.lane_core.all_digits(part) || part.len() > 3 || (part.len() > 1 && part.starts_with("0")) { return false }
         let value: u64 = 0
         for i in 0..part.len() {
             value = value * 10 + (part.byte(i) - '0').to_u64()
@@ -76,7 +68,7 @@ fn entry(text: str) -> Option<Remote> {
     if tail != "" {
         if !tail.starts_with(":") { return .None }
         let number = tail[1..tail.len()].clone()
-        if !digits(number) || number.len() > 5 { return .None }
+        if !crew.lane_core.all_digits(number) || number.len() > 5 { return .None }
         port = 0
         for i in 0..number.len() {
             port = port * 10 + (number.byte(i) - '0').to_u64()

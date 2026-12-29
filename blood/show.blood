@@ -1,0 +1,912 @@
+/// `crew show <lane> [<role>] [--json]`, from `crew/show.mjs`: a read-only view of a lane's recorded
+/// seat sessions. Nothing here starts a seat or writes a file.
+namespace crew.show
+
+/// What `show` reads from a lane. A failure is the code Node gives it.
+pub service ShowRead default ShowRead.Live {
+    /// Whether `path`, with its links followed, is a folder.
+    fn stat(path: str) -> Result<bool, str>;
+    fn list(path: str) -> Result<Vec<std.sys.DirEntry>, str>;
+    fn read(path: str) -> Result<Vec<u8>, str>;
+}
+
+pub layer ShowRead.Live: ShowRead needs { std.sys.Fs } {
+    fn stat(path: str) -> Result<bool, str> {
+        try {
+            .Ok(std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.kind is .Dir)
+        } catch {
+            std.sys.IoError { kind, .. } => .Err(crew.journal.error_code(kind)),
+        }
+    }
+
+    fn list(path: str) -> Result<Vec<std.sys.DirEntry>, str> {
+        try {
+            .Ok(std.sys.Fs.list(path)?)
+        } catch {
+            std.sys.IoError { kind, .. } => .Err(crew.journal.error_code(kind)),
+        }
+    }
+
+    fn read(path: str) -> Result<Vec<u8>, str> {
+        try {
+            .Ok(std.sys.Fs.read(path)?)
+        } catch {
+            std.sys.IoError { kind, .. } => .Err(crew.journal.error_code(kind)),
+        }
+    }
+}
+
+pub struct Refusal {
+    pub message: str
+}
+
+fn refusal(message: str) -> Refusal {
+    Refusal { message: message.clone() }
+}
+
+fn cannot(path: str, code: str) -> Refusal {
+    refusal("cannot read ${crew.show_json.hold(path)}: $code")
+}
+
+/// Only a missing path is absence, here and in `list_at` and `text_at`.
+fn stat_at(path: str) -> Option<bool> needs { ShowRead } fails { Refusal } {
+    match ShowRead.stat(path) {
+        .Ok(dir) => .Some(dir),
+        .Err(code) => if code == "ENOENT" { .None } else { fail cannot(path, code) },
+    }
+}
+
+fn list_at(path: str) -> Vec<std.sys.DirEntry> needs { ShowRead } fails { Refusal } {
+    match ShowRead.list(path) {
+        .Ok(entries) => entries.clone(),
+        .Err(code) => if code == "ENOENT" { [] } else { fail cannot(path, code) },
+    }
+}
+
+fn text_at(path: str) -> Option<str> needs { ShowRead } fails { Refusal } {
+    match ShowRead.read(path) {
+        .Ok(bytes) => .Some(std.sys.decode_utf8_lossy(bytes.clone())),
+        .Err(code) => if code == "ENOENT" { .None } else { fail cannot(path, code) },
+    }
+}
+
+fn names_of(entries: Vec<std.sys.DirEntry>) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in entries { out.push(entry.name.clone()) }
+    out.sort()
+    out
+}
+
+/// `path.join`, where an empty part adds nothing.
+fn join(a: str, b: str) -> str {
+    if a.is_empty() { b.clone() } else { std.path.normalize(std.path.join(a, b)) }
+}
+
+/// `os.homedir()`: `HOME` as it is set, even to nothing, else the account's folder.
+fn home() -> str needs { std.sys.Env, std.sys.Fs } fails { Refusal } {
+    if std.sys.Env.var("HOME") is .Some(set) { return set.clone() }
+    try {
+        let .Some(found) = crew.lane_core.account_home()? else { fail refusal("HOME is unset and this account has no home folder") }
+        found
+    } catch {
+        std.sys.IoError { path, kind } => {
+            fail refusal("HOME is unset and the account's home folder could not be read: $path: ${crew.journal.error_code(kind)}")
+        },
+        Refusal { message } => { fail refusal(message) },
+    }
+}
+
+fn get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    crew.record_json.get(v, key)
+}
+
+fn path_of(v: std.json.Value, keys: Vec<str>) -> Option<std.json.Value> {
+    let at = v.clone()
+    for key in keys {
+        let .Some(next) = get(at, key) else { return .None }
+        at = next
+    }
+    .Some(at)
+}
+
+fn str_of(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(got) = get(v, key) else { return .None }
+    crew.record_json.text(got)
+}
+
+/// The member `key` when it is a string that is not empty.
+fn filled(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(got) = str_of(v, key) else { return .None }
+    if got.is_empty() { .None } else { .Some(got) }
+}
+
+fn number_of(v: Option<std.json.Value>) -> Option<f64> {
+    let .Some(got) = v else { return .None }
+    got.as_f64()
+}
+
+fn measured(v: Option<std.json.Value>) -> Option<f64> {
+    let .Some(n) = number_of(v) else { return .None }
+    if n >= 0.0 { .Some(n) } else { .None }
+}
+
+/// `value ?? fallback`: a member that is absent or null gives way.
+fn present(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let .Some(got) = get(v, key) else { return .None }
+    if got.is_null() { .None } else { .Some(got) }
+}
+
+/// What a template literal writes for a value.
+fn js_string(v: Option<std.json.Value>) -> str {
+    let .Some(got) = v else { return "undefined" }
+    if got.is_null() { return "null" }
+    if crew.record_json.text(got) is .Some(s) { return s }
+    if crew.record_json.list(got) is .Some(items) {
+        let parts: Vec<str> = []
+        for item in items { parts.push(if item.is_null() { "" } else { js_string(.Some(item.clone())) }) }
+        return std.text.join(parts, ",")
+    }
+    if got.is_object() { return "[object Object]" }
+    got.encode()
+}
+
+fn truthy(v: std.json.Value) -> bool {
+    if v.is_null() { return false }
+    if crew.record_json.text(v) is .Some(s) { return !s.is_empty() }
+    if crew.record_json.boolean(v) is .Some(b) { return b }
+    if v.as_f64() is .Some(n) { return n != 0.0 }
+    true
+}
+
+/// White space as `String.prototype.trim` counts it.
+fn js_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 160 || c == 5760 || (c >= 8192 && c <= 8202) || c == 8232
+        || c == 8233 || c == 8239 || c == 8287 || c == 12288 || c == 65279
+}
+
+fn trim_end(s: str) -> str {
+    let end = s.len()
+    while end > 0 {
+        let at = s.floor_char_boundary(end - 1)
+        if !js_space(std.text.decode_char(s, at).c) { break }
+        end = at
+    }
+    s[0..end].clone()
+}
+
+struct Journal {
+    rows: Vec<std.json.Value>
+    lines: Vec<u64>
+    skipped: u64
+}
+
+/// Every object row of a journal's text, as `crew/lean-source.mjs` reads it.
+fn journal_rows(text: str) -> Journal {
+    let out = Journal { rows: [], lines: [], skipped: 0 }
+    let lines = text.split("\n")
+    for i in 0..lines.len() {
+        if trim_end(lines[i]).is_empty() { continue }
+        try {
+            let row = crew.show_json.parse(lines[i])?
+            if row.is_object() {
+                out.rows.push(row)
+                out.lines.push(i + 1)
+            } else {
+                out.skipped += 1
+            }
+        } catch {
+            crew.show_json.Bad { .. } => { out.skipped += 1 },
+        }
+    }
+    out
+}
+
+fn listed(label: str, observation: std.json.Value, key: str, mut facts: Vec<str>) {
+    let .Some(got) = get(observation, key) else { return }
+    let .Some(items) = crew.record_json.list(got) else { return }
+    let kept: Vec<str> = []
+    for item in items {
+        if crew.record_json.text(item) is .Some(s) && !s.is_empty() { kept.push(crew.show_json.compact(item)) }
+    }
+    if kept.len() > 0 { facts.push("$label: [${std.text.join(kept, ",")}]") }
+}
+
+fn timed_out_side(row: std.json.Value, side: str) -> bool {
+    let .Some(got) = get(row, side) else { return false }
+    let .Some(state) = get(got, "state") else { return false }
+    str_of(got, "reason") == .Some("timeout") && state.is_null()
+}
+
+fn stop_facts(reason: str, row: std.json.Value) -> Vec<str> needs { std.sys.Clock } {
+    let facts: Vec<str> = []
+    let observation = get(row, "observation") ?? std.json.Value.Null
+    if reason == "dirty-worktree" {
+        listed("Paths", observation, "paths", mut facts)
+        listed("Busy", observation, "busy", mut facts)
+    } else if reason == "rebase-conflict" {
+        listed("Conflicts", observation, "conflicts", mut facts)
+        if filled(observation, "onto") is .Some(_) {
+            if get(observation, "onto") is .Some(onto) { facts.push("Onto: ${crew.show_json.compact(onto)}") }
+        }
+    } else if reason == "run-died" {
+        let at = if crew.steps.journal_time(row) is .Some(ms) { crew.lane_core.iso_text(ms) } else { "unknown" }
+        facts.push("Found at: $at")
+        let last = if get(observation, "lastRow") is .Some(found) && found.is_object() { crew.show_json.compact(found) } else { "unknown" }
+        facts.push("Last row: $last")
+        let spent = if measured(get(observation, "unattributedMs")) is .Some(ms) { "${crew.show_json.spell(ms)} ms" } else { "unknown" }
+        facts.push("Unattributed: $spent")
+    } else if reason == "proof-timeout" {
+        if get(observation, "rows") is .Some(found) && crew.record_json.list(found) is .Some(tests) {
+            for one in tests {
+                let proven = if get(one, "proven") is .Some(flag) { crew.record_json.boolean(flag) == .Some(true) } else { false }
+                if proven || !(timed_out_side(one, "base") || timed_out_side(one, "build")) { continue }
+                if filled(one, "file") is .None || filled(one, "title") is .None { continue }
+                let file = get(one, "file") ?? std.json.Value.Null
+                let title = get(one, "title") ?? std.json.Value.Null
+                facts.push("Test: ${crew.show_json.compact(file)} ${crew.show_json.compact(title)}")
+            }
+        }
+    }
+    facts
+}
+
+struct Turn {
+    file: str
+    id: str
+    rel: str
+    turn: f64
+    rank: u64
+    retry: f64
+}
+
+fn turn_order(a: Turn, b: Turn) -> std.Ordering {
+    if a.turn < b.turn { return .Less }
+    if a.turn > b.turn { return .Greater }
+    if a.rank < b.rank { return .Less }
+    if a.rank > b.rank { return .Greater }
+    if a.retry < b.retry { return .Less }
+    if a.retry > b.retry { return .Greater }
+    std.text.cmp(a.file, b.file)
+}
+
+fn decimal(s: str) -> f64 {
+    try {
+        std.num.parse_f64(s)?
+    } catch {
+        std.Malformed { .. } => 0.0,
+    }
+}
+
+/// `<lane>.<role>.<turn>[.repair][.rerun][.retry-N].jsonl`
+fn session_file(name: str, file: str) -> Option<Turn> {
+    if !file.ends_with(".jsonl") { return .None }
+    let id = file[0..file.len() - 6].clone()
+    let retry = 0.0
+    let parts = id.split(".retry-")
+    if parts.len() > 1 {
+        let n = parts[parts.len() - 1].clone()
+        if crew.lane_core.all_digits(n) && !n.starts_with("0") {
+            retry = decimal(n)
+            id = id[0..id.len() - n.len() - 7].clone()
+        }
+    }
+    let rank: u64 = 0
+    if id.ends_with(".rerun") {
+        rank += 1
+        id = id[0..id.len() - 6].clone()
+    }
+    if id.ends_with(".repair") {
+        rank += 2
+        id = id[0..id.len() - 7].clone()
+    }
+    let dots = id.split(".")
+    if dots.len() < 3 { return .None }
+    let number = dots[dots.len() - 1].clone()
+    if !crew.lane_core.all_digits(number) || dots[dots.len() - 2] != name { return .None }
+    let head = id.len() - number.len() - name.len() - 2
+    if head == 0 { return .None }
+    for i in 0..head {
+        let b = id.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '-') { return .None }
+    }
+    .Some(Turn { file: file.clone(), id, rel: "task/lean/$name/$file", turn: decimal(number), rank, retry })
+}
+
+fn sessions_of(crew_dir: str, name: str, transport: str) -> Vec<Turn> needs { ShowRead } fails { Refusal } {
+    let out: Vec<Turn> = []
+    if transport != "lean-acp" { return out }
+    for entry in list_at(join(crew_dir, "task/lean/$name"))? {
+        if session_file(name, entry.name) is .Some(turn) { out.push(turn) }
+    }
+    out.sort_by(turn_order)
+    out
+}
+
+fn no_session(transport: str) -> str {
+    if transport == "lean-acp" { "no session file recorded" } else { "no session file: transport $transport records none this reads" }
+}
+
+/// The records of a recording, or a refusal that names the line that is not one.
+fn events_of(rel: str, raw: str) -> Vec<std.json.Value> fails { Refusal } {
+    let out: Vec<std.json.Value> = []
+    let lines = raw.split("\n")
+    for i in 0..lines.len() {
+        if trim_end(lines[i]).is_empty() { continue }
+        try {
+            out.push(crew.show_json.parse(lines[i])?)
+        } catch {
+            crew.show_json.Bad { message } => { fail refusal("$rel line ${i + 1} is not a complete JSON record ($message)") },
+        }
+    }
+    out
+}
+
+struct Part {
+    heading: str
+    text: str
+    joins: bool
+}
+
+fn chunk(mut parts: Vec<Part>, heading: str, text: str) {
+    if parts.len() > 0 {
+        let last = parts.len() - 1
+        if parts[last].joins && parts[last].heading == heading {
+            parts[last].text.push(text)
+            return
+        }
+    }
+    parts.push(Part { heading: heading.clone(), text: text.clone(), joins: true })
+}
+
+fn part(mut parts: Vec<Part>, heading: str, text: str) {
+    parts.push(Part { heading: heading.clone(), text: text.clone(), joins: false })
+}
+
+/// ACP recordings as text. Adjacent chunks of one kind are one utterance.
+fn render_acp(events: Vec<std.json.Value>) -> str {
+    let parts: Vec<Part> = []
+    for event in events {
+        let update = get(event, "update") ?? std.json.Value.Null
+        let kind = str_of(update, "sessionUpdate") ?? ""
+        let said: Option<str> = .None
+        if get(update, "content") is .Some(content) && str_of(content, "type") == .Some("text") { said = str_of(content, "text") }
+        let speaker = if kind == "user_message_chunk" { "USER" } else if kind == "agent_message_chunk" { "ASSISTANT" } else if kind == "agent_thought_chunk" { "THINKING" } else { "" }
+        if str_of(event, "type") == .Some("prompt") && str_of(event, "text") is .Some(prompt) {
+            part(mut parts, "USER", prompt)
+        } else if speaker != "" && said is .Some(words) {
+            chunk(mut parts, speaker, words)
+        } else if kind == "tool_call" {
+            let title = present(update, "title") ?? (present(update, "kind") ?? std.json.Value.Str { value: "" })
+            let call = present(update, "toolCallId") ?? std.json.Value.Str { value: "" }
+            let input = present(update, "rawInput") ?? (present(update, "content") ?? std.json.Value.Null)
+            part(mut parts, trim_end("TOOL ${js_string(.Some(title))} ${js_string(.Some(call))}"), crew.show_json.pretty(input))
+        } else if kind == "tool_call_update" {
+            let call = present(update, "toolCallId") ?? std.json.Value.Str { value: "" }
+            let status = if get(update, "status") is .Some(found) && truthy(found) { " ${js_string(.Some(found))}" } else { "" }
+            let output = present(update, "content") ?? (present(update, "rawOutput") ?? std.json.Value.Null)
+            part(mut parts, trim_end("TOOL UPDATE ${js_string(.Some(call))}$status"), crew.show_json.pretty(output))
+        } else {
+            part(mut parts, "EVENT", crew.show_json.pretty(event))
+        }
+    }
+    let out: Vec<str> = []
+    for one in parts { out.push("${one.heading}\n${one.text}") }
+    std.text.join(out, "\n\n")
+}
+
+struct Attempt {
+    file: str
+    id: str
+    events: Vec<std.json.Value>
+    journal: Option<std.json.Value>
+    turn: Option<std.json.Value>
+    agent: str
+    first: Option<f64>
+    last: Option<f64>
+    spawn_ids: Vec<str>
+    call_ids: Vec<str>
+    scouts: Vec<std.json.Value>
+}
+
+struct Session {
+    turn: Turn
+    events: Vec<std.json.Value>
+}
+
+/// A stored time in milliseconds: a number, or ISO text.
+fn stamp(v: Option<std.json.Value>) -> Option<f64> {
+    let .Some(got) = v else { return .None }
+    if crew.record_json.text(got) is .Some(s) {
+        let .Some(ms) = crew.lane_core.iso_ms(s) else { return .None }
+        return .Some(ms.to_f64())
+    }
+    got.as_f64()
+}
+
+fn attempt_of(session: Session, turns: Vec<std.json.Value>, alone: bool, agent: str) -> Attempt {
+    let matching: Vec<std.json.Value> = []
+    for row in turns {
+        if str_of(row, "id") == .Some(session.turn.id.clone()) { matching.push(row.clone()) }
+    }
+    let out = Attempt {
+        file: session.turn.file.clone(), id: session.turn.id.clone(), events: session.events.clone(), journal: .None,
+        turn: .None, agent: agent.clone(), first: .None, last: .None, spawn_ids: [], call_ids: [], scouts: [],
+    }
+    if matching.len() == 1 && alone {
+        out.journal = .Some(matching[0].clone())
+        if present(matching[0], "agent") is .Some(found) { out.agent = crew.record_json.text(found) ?? "" }
+    }
+    for event in session.events {
+        if str_of(event, "type") == .Some("turn") { out.turn = .Some(event.clone()) }
+        let .Some(update) = get(event, "update") else { continue }
+        if !truthy(update) { continue }
+        if stamp(get(event, "at")) is .Some(at) {
+            if out.first is .None { out.first = .Some(at) }
+            out.last = .Some(at)
+        }
+        if path_of(update, ["rawOutput", "details"].to_vec()) is .Some(details) && filled(details, "spawn_id") is .Some(id) { out.spawn_ids.push(id) }
+        if filled(update, "toolCallId") is .Some(id) { out.call_ids.push(id) }
+    }
+    out
+}
+
+const TOKEN_LABELS: [str; 4] = ["input", "output", "cache read", "cache write"]
+const SEAT_TOKENS: [str; 4] = ["inputTokens", "outputTokens", "cachedReadTokens", "cachedWriteTokens"]
+const SCOUT_TOKENS: [str; 4] = ["billed_input_tokens", "billed_output_tokens", "billed_cache_read_tokens", "billed_cache_write_tokens"]
+
+fn token_text(counts: Vec<Option<f64>>) -> str {
+    let out: Vec<str> = []
+    for i in 0..4 {
+        let count = if counts[i] is .Some(n) { crew.show_json.spell(n) } else { "unmeasured" }
+        out.push("${TOKEN_LABELS[i]} $count")
+    }
+    std.text.join(out, ", ")
+}
+
+/// Whether the recording of `attempts[at]` is where the spend of the journal row at `when` belongs
+/// by its time.
+fn brackets(attempts: Vec<Attempt>, at: u64, role: str, when: f64) -> bool {
+    let .Some(first) = attempts[at].first else { return false }
+    let .Some(last) = attempts[at].last else { return false }
+    if !(first < when && when < last) { return false }
+    if role != "reviewer" { return true }
+    for i in 0..attempts.len() {
+        if attempts[i].id == attempts[at].id { continue }
+        let .Some(journal) = attempts[i].journal.clone() else { return false }
+        let .Some(found) = get(journal, "at") else { return false }
+        // JavaScript compares null as 0.
+        let ended = if found.is_null() { 0.0 } else { stamp(.Some(found)) ?? when }
+        if !(ended < when) { return false }
+    }
+    true
+}
+
+/// The token lines of each session, in the order of `sessions`; empty where nothing is to be said.
+fn measurements(sessions: Vec<Session>, rows: Vec<std.json.Value>, lane: str, role: str, agent: str, incomplete: bool) -> Vec<str> {
+    let lane_rows: Vec<std.json.Value> = []
+    let turns: Vec<std.json.Value> = []
+    for row in rows {
+        if get(row, "lane") is .Some(_) && str_of(row, "lane") != .Some(lane.clone()) { continue }
+        lane_rows.push(row.clone())
+        if str_of(row, "event") == .Some("seat-turn") && str_of(row, "role") == .Some(role.clone()) { turns.push(row.clone()) }
+    }
+    let attempts: Vec<Attempt> = []
+    for session in sessions {
+        let same: u64 = 0
+        for other in sessions {
+            if other.turn.id == session.turn.id { same += 1 }
+        }
+        attempts.push(attempt_of(session, turns, same == 1, agent))
+    }
+    let unattributed = false
+    for row in lane_rows {
+        let .Some(scout) = get(row, "subagent_usage") else { continue }
+        if str_of(scout, "parent_role") != .Some(role.clone()) { continue }
+        if get(row, "role") is .Some(_) && str_of(row, "role") != .Some(role.clone()) { continue }
+        let matches: Vec<u64> = []
+        if get(scout, "parent_recording") is .Some(_) {
+            // A journal identifier can match a listed file, never cause a path to be read.
+            for i in 0..attempts.len() {
+                if str_of(scout, "parent_recording") == .Some(attempts[i].file.clone()) { matches.push(i) }
+            }
+        } else {
+            if str_of(scout, "spawn_id") is .Some(id) {
+                for i in 0..attempts.len() {
+                    if attempts[i].spawn_ids.contains(id) || (attempts[i].agent == "claude" && attempts[i].call_ids.contains(id)) { matches.push(i) }
+                }
+            }
+            if matches.len() == 0 && stamp(get(row, "at")) is .Some(when) {
+                for i in 0..attempts.len() {
+                    if brackets(attempts, i, role, when) { matches.push(i) }
+                }
+            }
+        }
+        if matches.len() == 1 {
+            let partial = if get(row, "usage_partial") is .Some(flag) { crew.record_json.boolean(flag) == .Some(true) } else { false }
+            attempts[matches[0]].scouts.push(if partial { std.json.Value.Null } else { get(row, "usage") ?? std.json.Value.Null })
+        } else {
+            unattributed = true
+        }
+    }
+    let out: Vec<str> = []
+    for one in attempts {
+        if one.agent != "pi" && one.turn is .None && one.journal is .None && one.scouts.len() == 0 && !unattributed {
+            out.push("")
+            continue
+        }
+        let source = if one.turn is .Some(turn) { turn.clone() } else { one.journal.clone() ?? std.json.Value.Null }
+        let usage = get(source, "usage") ?? std.json.Value.Null
+        let counts: Vec<Option<f64>> = []
+        let any = false
+        for i in 0..4 {
+            let count = measured(get(usage, SEAT_TOKENS[i]))
+            if count is .Some(_) { any = true }
+            counts.push(count)
+        }
+        let totals: Vec<f64> = Vec.filled(4, 0.0)
+        let whole: u64 = 0
+        for scout in one.scouts {
+            let all = true
+            for i in 0..4 {
+                if measured(get(scout, SCOUT_TOKENS[i])) is .None { all = false }
+            }
+            if !all { continue }
+            whole += 1
+            for i in 0..4 { totals[i] = totals[i] + (measured(get(scout, SCOUT_TOKENS[i])) ?? 0.0) }
+        }
+        let coverage = if one.scouts.len() > 0 { "$whole of ${one.scouts.len()} scouts measured" } else { "no attributable scout usage recorded" }
+        if unattributed { coverage.push("; attribution incomplete") }
+        if incomplete { coverage.push("; journal incomplete") }
+        let seat = if any { token_text(counts) } else { "unmeasured" }
+        let reported = if one.turn is .Some(turn) { str_of(turn, "cost_reason") != .Some("not-reported") } else { true }
+        let cost = if one.agent == "pi" || !reported { "; cost unmeasured" } else { "" }
+        let sums: Vec<Option<f64>> = []
+        for i in 0..4 { sums.push(.Some(totals[i])) }
+        let spent = if whole > 0 { token_text(sums) } else { "unmeasured" }
+        out.push("Seat tokens: $seat$cost\nScout tokens: $spent ($coverage)")
+    }
+    out
+}
+
+/// A seat as the metadata names it.
+struct Seat {
+    agent: str
+    model: str
+    transport: str
+}
+
+fn seat_of(member: std.json.Value) -> Seat {
+    Seat {
+        agent: filled(member, "agent") ?? "unknown",
+        model: filled(member, "model") ?? "unknown",
+        transport: filled(member, "transport") ?? "unknown",
+    }
+}
+
+struct Member {
+    name: str
+    value: std.json.Value
+}
+
+fn has(members: Vec<Member>, name: str) -> bool {
+    for member in members {
+        if member.name == name { return true }
+    }
+    false
+}
+
+fn lean_member(cell: std.json.Value) -> std.json.Value {
+    let seat = std.json.object()
+    seat.push("agent", get(cell, "agent") ?? std.json.Value.Null)
+    seat.push("model", get(cell, "model") ?? std.json.Value.Null)
+    seat.push("transport", .Str { value: "lean-acp" })
+    std.json.ObjectBuilder.finish(move seat)
+}
+
+/// Adds the seats a raised tier brought, in JavaScript's key order (`crew/protocols.mjs`).
+fn derive(members: Vec<Member>, rows: Vec<std.json.Value>, crew_dir: str) -> Vec<Member>
+needs { ShowRead } fails { Refusal } {
+    let raised = false
+    for row in rows {
+        if str_of(row, "event") == .Some("tier-raised") { raised = true }
+    }
+    if !raised { return members.clone() }
+    let lean_roles: Vec<str> = []
+    for entry in list_at(join(crew_dir, "task/lean"))? {
+        if entry.kind is .Dir { lean_roles.push(entry.name.clone()) }
+    }
+    lean_roles.sort()
+    let all = members.clone()
+    for row in rows {
+        if str_of(row, "event") != .Some("tier-raised") { continue }
+        let .Some(seats) = get(row, "seats") else { continue }
+        let .Some(cells) = crew.record_json.fields(seats) else { continue }
+        for (role, cell) in cells {
+            if crew.lane_source.role_name(role) && cell.is_object() && (present(cell, "agent") is .Some(_) || present(cell, "model") is .Some(_)) && !has(all, role) {
+                all.push(Member { name: role.clone(), value: lean_member(cell) })
+            }
+        }
+    }
+    for role in lean_roles {
+        if crew.lane_source.role_name(role) && !has(all, role) { all.push(Member { name: role.clone(), value: lean_member(std.json.Value.Null) }) }
+    }
+    let names: Vec<str> = []
+    for member in all { names.push(member.name.clone()) }
+    let out: Vec<Member> = []
+    for at in crew.show_json.order(names) { out.push(all[at].clone()) }
+    out
+}
+
+fn is_sha(s: str) -> bool {
+    if s.len() != 40 && s.len() != 64 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+fn has_sha(row: std.json.Value) -> bool {
+    let .Some(sha) = str_of(row, "checkpoint") else { return false }
+    is_sha(sha)
+}
+
+fn checkpoint_line(rows: Vec<std.json.Value>, lane: str, archived: bool) -> str {
+    let count: u64 = 0
+    let sha: Option<str> = .None
+    let failed = false
+    for row in rows {
+        let stopped = str_of(row, "event") == .Some("verdict") && str_of(row, "status") == .Some("stopped") && get(row, "checkpoint") is .Some(_)
+        if !(stopped || (str_of(row, "event") == .Some("closeout-checkpoint") && has_sha(row))) { continue }
+        count += 1
+        if has_sha(row) { sha = str_of(row, "checkpoint") }
+        failed = if get(row, "checkpoint") is .Some(found) { found.is_null() } else { false }
+    }
+    if count == 0 { return "" }
+    let label = if archived { "historical checkpoint" } else { "checkpoint" }
+    let recorded = if sha is .Some(last) { " (last recorded: $last)" } else { " (no SHA recorded)" }
+    let latest = if failed { "; latest capture failed" } else { "" }
+    "$label ${crew.checkpoint.checkpoint_ref(lane)}$recorded$latest\n"
+}
+
+/// The current stop of a lane, then its warnings.
+fn heading(journal: Journal, died: bool) -> str needs { std.sys.Clock } {
+    let rows = journal.rows.clone()
+    let out = ""
+    let state = crew.lane_source.journal_state(rows)
+    if died {
+        out = "Stop reason: run-died\n\n"
+    } else if state.status == "stopped" && state.last is .Some(at) {
+        let row = rows[at].clone()
+        let reason = state.reason ?? ""
+        out = "Stop reason: ${if reason.is_empty() { "unknown" } else { reason.clone() }}\n"
+        let observation = get(row, "observation") ?? std.json.Value.Null
+        let lead = if get(observation, "lead") is .Some(found) { found.is_object() } else { false }
+        let envelope = get(observation, if lead { "lead" } else { "envelope" }) ?? std.json.Value.Null
+        let question = crew.lane_core.non_empty(observation, "question")
+        let chain: Option<str> = .None
+        if str_of(row, "event") == .Some("verdict") && str_of(row, "status") == .Some("stopped") && str_of(row, "reason") == .Some("lane-overlap") {
+            chain = crew.lane_source.chain_guidance(rows, at)
+        }
+        if chain is .Some(guidance) {
+            out.push("$guidance\n")
+        } else if reason == "seat-escalated" || reason == "lead-escalated" {
+            let missing = "not recorded"
+            let seat = if lead { "lead" } else { crew.lane_core.non_empty(observation, "role") ?? missing }
+            let decision: Option<str> = .None
+            if get(envelope, "details") is .Some(details) { decision = crew.lane_core.non_empty(details, "decision") }
+            if decision is .None && !lead { decision = crew.lane_core.non_empty(envelope, "status") }
+            out.push("Seat: $seat\nDecision: ${decision ?? missing}\nSummary: ${crew.lane_core.non_empty(envelope, "summary") ?? missing}\nQuestion:\n${question ?? missing}\n")
+        } else if reason == "lane-overlap" && question is .Some(asked) {
+            out.push("Question:\n$asked\n")
+        } else {
+            let facts = stop_facts(reason, row)
+            if facts.len() == 0 && present(row, "observation") is .Some(_) { facts.push("see the observation in journal row ${journal.lines[at]}") }
+            if facts.len() > 0 { out.push("${std.text.join(facts, "\n")}\n") }
+        }
+        out.push("\n")
+    }
+    let timed_out = false
+    let unlabeled: Option<std.json.Value> = .None
+    for row in rows {
+        if crew.lane_source.fast_check_timed_out(row) { timed_out = true }
+        if str_of(row, "event") == .Some("wave-label-failed") { unlabeled = .Some(row.clone()) }
+    }
+    if timed_out { out.push("Warning: fast-check timeout\n\n") }
+    if unlabeled is .Some(row) {
+        out.push("Warning: PR ${js_string(get(row, "pr"))} label ${js_string(get(row, "label"))} failed at ${js_string(get(row, "operation"))}: ${js_string(get(row, "reason"))}\n\n")
+    }
+    out
+}
+
+struct Lane {
+    dir: str
+    archived: bool
+}
+
+fn find(lane: str) -> Lane needs { std.sys.Env, std.sys.Fs, ShowRead } fails { Refusal } {
+    let user = home()?
+    let base = if user.is_empty() { "" } else { std.path.normalize(user) }
+    let root = join(base, ".crew")
+    let lane_dir = join(root, "dt-$lane")
+    let live = join(lane_dir, lane)
+    if stat_at(live)? is .Some(dir) {
+        if !dir { fail refusal("lane $lane: ${crew.show_json.hold(live)} is not a directory") }
+        return Lane { dir: live, archived: false }
+    }
+    let names = names_of(list_at(lane_dir)?)
+    let i = names.len()
+    while i > 0 {
+        i -= 1
+        if !names[i].starts_with("$lane.archive-") { continue }
+        let path = join(lane_dir, names[i])
+        if stat_at(path)? == .Some(true) { return Lane { dir: path, archived: true } }
+    }
+    let absolute = base.clone()
+    if !std.path.is_abs(base) {
+        try {
+            absolute = join(std.sys.Fs.resolve(".")?, base)
+        } catch {
+            std.sys.IoError { kind, .. } => { fail cannot(".", crew.journal.error_code(kind)) },
+        }
+    }
+    if crew.lane_source.resolve(crew.lane_source.Source.new(absolute, false), lane) is .Some(found) {
+        return Lane { dir: found.dir.clone(), archived: found.archived }
+    }
+    fail refusal("unknown lane $lane: no crew directory ${crew.show_json.hold(live)}, no $lane.archive-* beside it, and none in ${crew.show_json.hold(join(base, ".crew-journal-archive"))}")
+}
+
+fn quoted(s: str) -> str {
+    crew.show_json.compact(.Str { value: s.clone() })
+}
+
+/// The members `crew.json` names, each of them safe to use in a path.
+fn members_of(lane: str, crew_path: str) -> Vec<Member> needs { ShowRead } fails { Refusal } {
+    let shown = crew.show_json.hold(crew_path)
+    let .Some(text) = text_at(crew_path)? else { fail refusal("lane $lane: $shown is missing") }
+    let document = std.json.Value.Null
+    try {
+        document = crew.show_json.parse(text)?
+    } catch {
+        crew.show_json.Bad { message } => { fail refusal("lane $lane: $shown is not valid JSON ($message)") },
+    }
+    if document.is_null() { fail refusal("lane $lane: $shown is not valid JSON (Cannot read properties of null (reading 'members'))") }
+    let found = get(document, "members") ?? std.json.Value.Null
+    let .Some(all) = crew.record_json.fields(found) else { fail refusal("lane $lane: $shown has no members object") }
+    if all.len() == 0 { fail refusal("lane $lane: $shown lists no members") }
+    let out: Vec<Member> = []
+    for (name, value) in all {
+        if !crew.lane_source.role_name(name) { fail refusal("lane $lane: $shown names unsafe member ${quoted(name)}") }
+        if !value.is_object() { fail refusal("lane $lane: member $name in $shown is not an object") }
+        out.push(Member { name: name.clone(), value: value.clone() })
+    }
+    out
+}
+
+fn listing(lane: str, found: Lane, journal: Journal, members: Vec<Member>, incomplete: bool) -> str
+needs { std.sys.Fs, std.sys.Clock, ShowRead, crew.run_pid.ProbeIo } fails { Refusal } {
+    let journal_path = join(found.dir, "task/journal.jsonl")
+    let died = !found.archived && crew.lane_core.within(found.dir, journal_path) && crew.lane_source.dead_run(found.dir, journal.rows)
+    let out = heading(journal, died)
+    out.push(checkpoint_line(journal.rows, lane, found.archived))
+    for member in members {
+        let seat = seat_of(member.value)
+        out.push("${member.name}  ${seat.agent}  ${seat.model}  ${seat.transport}\n")
+        let files = sessions_of(found.dir, member.name, seat.transport)?
+        if files.len() == 0 {
+            out.push("  ${no_session(seat.transport)}\n")
+            continue
+        }
+        let sessions: Vec<Session> = []
+        for file in files {
+            let path = join(found.dir, file.rel)
+            let events: Vec<std.json.Value> = []
+            // A broken recording does not hide the rest of the inventory.
+            if crew.lane_core.within(found.dir, path) {
+                try {
+                    events = events_of(file.rel, text_at(path)? ?? "")?
+                } catch {
+                    Refusal { .. } => { events = [] },
+                }
+            }
+            sessions.push(Session { turn: file.clone(), events })
+        }
+        let usage = measurements(sessions, journal.rows, lane, member.name, seat.agent, incomplete)
+        for i in 0..sessions.len() {
+            out.push("  ${sessions[i].turn.rel}\n")
+            if !usage[i].is_empty() { out.push("    ${usage[i].replace("\n", "\n    ")}\n") }
+        }
+    }
+    crew.show_json.plain(out)
+}
+
+/// What `crew show` prints on standard output.
+pub fn show_lane(lane: str, role: Option<str>, json: bool) -> str
+needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ShowRead, crew.run_pid.ProbeIo } fails { Refusal } {
+    if !crew.lane_source.is_lane(lane) { fail refusal("${quoted(crew.show_json.hold(lane))} is not a lane name: lowercase letters, digits and -") }
+    if json && role is .None { fail refusal("--json needs a role") }
+    if role is .Some(name) && !crew.lane_source.role_name(name) { fail refusal("${quoted(crew.show_json.hold(name))} is not a role name") }
+    let found = find(lane)?
+    let listed_members = members_of(lane, join(found.dir, "crew.json"))?
+    let text = text_at(join(found.dir, "task/journal.jsonl"))?
+    let journal = journal_rows(text ?? "")
+    let incomplete = text is .None || journal.skipped > 0
+    let members = derive(listed_members, journal.rows, found.dir)?
+    let .Some(wanted) = role else { return listing(lane, found, journal, members, incomplete)? }
+    let member = std.json.Value.Null
+    let names: Vec<str> = []
+    for one in members {
+        names.push(one.name.clone())
+        if one.name == wanted { member = one.value.clone() }
+    }
+    if !has(members, wanted) { fail refusal("lane $lane has no role $wanted; it has ${std.text.join(names, ", ")}") }
+    let seat = seat_of(member)
+    let files = sessions_of(found.dir, wanted, seat.transport)?
+    if files.len() == 0 { fail refusal("lane $lane role $wanted has no session: ${no_session(seat.transport)}") }
+    let raws: Vec<str> = []
+    let rels: Vec<str> = []
+    let empty = true
+    for file in files {
+        let .Some(raw) = text_at(join(found.dir, file.rel))? else { fail refusal("lane $lane role $wanted: ${file.rel} disappeared while reading") }
+        if !trim_end(raw).is_empty() { empty = false }
+        raws.push(raw)
+        rels.push(file.rel.clone())
+    }
+    if empty { fail refusal("lane $lane role $wanted recorded no events: ${std.text.join(rels, ", ")} is empty") }
+    if json { return std.text.join(raws, "") }
+    let sessions: Vec<Session> = []
+    for i in 0..files.len() {
+        sessions.push(Session { turn: files[i].clone(), events: events_of(files[i].rel, raws[i])? })
+    }
+    let usage = measurements(sessions, journal.rows, lane, wanted, seat.agent, incomplete)
+    let out: Vec<str> = []
+    for i in 0..sessions.len() {
+        let head = if usage[i].is_empty() { "" } else { "${usage[i]}\n\n" }
+        let body = if sessions[i].events.len() > 0 { render_acp(sessions[i].events) } else { "no recorded events" }
+        out.push("=== ${sessions[i].turn.rel} ===\n$head$body\n")
+    }
+    crew.show_json.plain(std.text.join(out, "\n"))
+}
+
+/// Each run of control characters becomes one space, so a refusal is one line.
+fn one_line(message: str) -> str {
+    let out = ""
+    let blanked = false
+    for c in message.chars() {
+        if c < 32 || (c >= 127 && c <= 159) {
+            if !blanked { out.push(" ") }
+            blanked = true
+        } else {
+            std.text.push_scalar(mut out, c)
+            blanked = false
+        }
+    }
+    out
+}
+
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, ShowRead, crew.run_pid.ProbeIo } {
+    let flags: Vec<str> = []
+    let rest: Vec<str> = []
+    for arg in args {
+        if arg.starts_with("-") { flags.push(arg.clone()) } else { rest.push(arg.clone()) }
+    }
+    let json = flags.len() == 1 && flags[0] == "--json"
+    if rest.len() == 0 || rest.len() > 2 || (flags.len() > 0 && !json) || (json && rest.len() < 2) {
+        std.sys.Stdio.eprintln("usage: crew show <lane> [<role>] [--json]")
+        return 2
+    }
+    let role: Option<str> = if rest.len() == 2 { .Some(rest[1].clone()) } else { .None }
+    try {
+        std.sys.Stdio.write_out(show_lane(rest[0], role, json)?)?
+        0
+    } catch {
+        Refusal { message } => {
+            std.sys.Stdio.eprintln("crew show: ${one_line(crew.show_json.plain(message))}")
+            1
+        },
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("crew show: io error at '$path'")
+            1
+        },
+    }
+}

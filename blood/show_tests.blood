@@ -1,0 +1,369 @@
+namespace crew.show
+
+/// Fails `op` on the paths that end with `suffix` with `code`, and reads everything else.
+layer ShowRead.Fault(move op: str, move suffix: str, move code: str): ShowRead needs { ShowRead } {
+    fn stat(path: str) -> Result<bool, str> {
+        if op == "stat" && path.ends_with(suffix) { return .Err(code.clone()) }
+        ShowRead.stat(path)
+    }
+
+    fn list(path: str) -> Result<Vec<std.sys.DirEntry>, str> {
+        if op == "list" && path.ends_with(suffix) { return .Err(code.clone()) }
+        ShowRead.list(path)
+    }
+
+    fn read(path: str) -> Result<Vec<u8>, str> {
+        if op == "read" && path.ends_with(suffix) { return .Err(code.clone()) }
+        ShowRead.read(path)
+    }
+}
+
+/// Answers `TRIPPED` for any path that holds `part`.
+layer ShowRead.Tripwire(move part: str): ShowRead needs { ShowRead } {
+    fn stat(path: str) -> Result<bool, str> {
+        if path.contains(part) { return .Err("TRIPPED") }
+        ShowRead.stat(path)
+    }
+
+    fn list(path: str) -> Result<Vec<std.sys.DirEntry>, str> {
+        if path.contains(part) { return .Err("TRIPPED") }
+        ShowRead.list(path)
+    }
+
+    fn read(path: str) -> Result<Vec<u8>, str> {
+        if path.contains(part) { return .Err("TRIPPED") }
+        ShowRead.read(path)
+    }
+}
+
+fn file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parts = path.split("/")
+    let dir = path[0..path.len() - parts[parts.len() - 1].len()].clone()
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text(path, text)?
+}
+
+/// A lane folder at `dir` with these members and journal rows.
+fn put(dir: str, lane: str, members: str, rows: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    file("$dir/crew.json", "{\"members\":$members}")?
+    file("$dir/task/lean.json", "{\"id\":\"$lane\"}")?
+    file("$dir/task/journal.jsonl", "${std.text.join(rows, "\n")}\n")?
+}
+
+fn live(home: str, lane: str) -> str {
+    "$home/.crew/dt-$lane/$lane"
+}
+
+const SEATS: str = r#"{"planner":{"agent":"pi","model":"m/one","transport":"lean-acp"},"builder":{"agent":"claude","model":"","transport":"tmux"}}"#
+const SHA: str = "0123456789012345678901234567890123456789"
+const OPEN: str = r#"{"event":"stage-start","stage":"build"}"#
+
+/// A lane whose journal is `rows`, with the plain seats.
+fn stopped(home: str, lane: str, rows: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    put(live(home, lane), lane, SEATS, rows)?
+}
+
+fn verdict(reason: str, observation: str) -> str {
+    "{\"event\":\"verdict\",\"status\":\"stopped\",\"reason\":\"$reason\",\"observation\":$observation}"
+}
+
+/// Runs the Node verb and the Blood verb on the same home and compares exit code, stdout and stderr.
+/// A refusal that carries a JSON parser's message is compared up to that message.
+fn same(label: str, args: Vec<str>)
+needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl, crew.run_pid.ProbeIo, crew.wait.PollSleep, std.test.Asserts }
+fails { std.sys.IoError, std.Malformed } {
+    let node = std.sys.command("node")
+    std.sys.arg(mut node, "../bin/crew.mjs")
+    std.sys.arg(mut node, "show")
+    for arg in args { std.sys.arg(mut node, arg) }
+    let env: Vec<str> = []
+    for (key, value) in std.sys.Env.vars() {
+        if key != "CREW_HOME" { env.push("$key=$value") }
+    }
+    node.env = .Some(env)
+    let expected = std.sys.Process.run_status(node)?
+    std.sys.Stdio.CaptureControl.clear_stdout()
+    std.sys.Stdio.CaptureControl.clear_stderr()
+    let code = crew.native("show", args)
+    let name = "$label: ${std.text.join(args, " ")}"
+    let want: i64 = -1
+    if expected.status is .Code { code: got } { want = got.to_i64() }
+    std.test.assert_eq("$name (status)", code.to_i64(), want)
+    std.test.assert_eq("$name (stdout)", std.sys.Stdio.CaptureControl.stdout_text()?, expected.stdout.clone())
+    std.test.assert_eq("$name (stderr)", without_parser(std.sys.Stdio.CaptureControl.stderr_text()?), without_parser(expected.stderr.clone()))
+}
+
+fn without_parser(line: str) -> str {
+    for marker in ["is not valid JSON (", "is not a complete JSON record ("].to_vec() {
+        let parts = line.split(marker)
+        if parts.len() == 2 && !line.contains("reading 'members'") { return "${parts[0]}$marker)\n" }
+    }
+    line.clone()
+}
+
+fn none_of() -> Vec<str> {
+    []
+}
+
+/// The listing, then each role's text and recorded bytes.
+fn views(label: str, lane: str, roles: Vec<str>)
+needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl, crew.run_pid.ProbeIo, crew.wait.PollSleep, std.test.Asserts }
+fails { std.sys.IoError, std.Malformed } {
+    same(label, [lane.clone()].to_vec())?
+    for role in roles {
+        same(label, [lane.clone(), role.clone()].to_vec())?
+        same(label, [lane.clone(), role.clone(), "--json"].to_vec())?
+    }
+}
+
+/// What the Blood verb prints when a read fails.
+fn faulted(op: str, suffix: str, code: str, args: Vec<str>) -> str
+needs { std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Fs, std.sys.Clock, crew.run_pid.ProbeIo }
+fails { std.Malformed } {
+    std.sys.Stdio.CaptureControl.clear_stdout()
+    std.sys.Stdio.CaptureControl.clear_stderr()
+    let status = provide { ShowRead.Live, ShowRead.Fault(op.clone(), suffix.clone(), code.clone()) } { run(args) }
+    "$status ${std.sys.Stdio.CaptureControl.stdout_text()?}${std.sys.Stdio.CaptureControl.stderr_text()?}"
+}
+
+/// Names, kinds, modes, times, sizes, link targets and bytes of everything under `home`.
+fn fingerprint(home: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "find \"$0\" -printf '%p %y %m %T@ %s %l\\n' | sort; find \"$0\" -type f -print0 | sort -z | xargs -0 cksum")
+    std.sys.arg(mut cmd, home)
+    std.sys.Process.run_status(cmd)?.stdout.clone()
+}
+
+/// Seats raised by a later tier, with a recording for the raised one and a torn tail.
+fn judge(home: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = live(home, "raised")
+    put(dir, "raised", r#"{"planner":{"agent":"pi","transport":"lean-acp"},"7":{},"reviewer":{"agent":"claude","transport":"lean-acp"}}"#, [r#"{"event":"tier-raised","to":"judge","seats":{"tech-lead":{"agent":"claude","model":"m/two"},"other":{},"../x":{"agent":"pi"}}}"#, r#"{"event":"tier-raised","to":"judge"}"#, r#"{"event":"sta"#].to_vec())?
+    file("$dir/task/lean/tech-lead/raised.tech-lead.1.jsonl", "{\"type\":\"prompt\",\"text\":\"Look\"}\n")?
+    file("$dir/task/lean/scratch/raised.scratch.1.jsonl", "{}\n")?
+    file("$dir/task/lean/loose", "x")?
+}
+
+const TURN: str = r#"{"type":"prompt","text":"Plan it"}
+{"sessionId":"s","at":1000,"update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"th"}}}
+{"sessionId":"s","at":2000,"update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"ink \ud800 \ud83d\ude00 é"}}}
+
+{"update":{"sessionUpdate":"tool_call","title":null,"kind":"read","toolCallId":"call-1","rawInput":{"b":1,"10":[],"2":{},"a":[1e21,1e-7,0.000001,-0,1.50,123456789012345678,5e-324,1e400],"b":"two\u0001\ud800\ufdd0"}}}
+{"update":{"sessionUpdate":"tool_call","toolCallId":7,"content":[null,true]}}
+{"update":{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"completed","rawOutput":{"details":{"spawn_id":"sp-1"}}}}
+{"update":{"sessionUpdate":"tool_call_update","status":0,"content":null}}
+{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Do"}}}
+{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ne"}}}
+{"update":{"sessionUpdate":"user_message_chunk","content":{"type":"image"}},"at":"2026-12-29T10:00:00Z"}
+{"update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"hi"}},"at":5000}
+null
+[3,{"k":[]}]
+{"type":"turn","usage":{"inputTokens":0,"outputTokens":12,"cachedReadTokens":-1},"cost_reason":"not-reported"}
+"#
+
+/// Turns 2 and 10, mixed frames, ignored names, and scout spend by name, call, time and not at all.
+fn numbered(home: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = live(home, "turns")
+    let usage = r#""usage":{"billed_input_tokens":5,"billed_output_tokens":6,"billed_cache_read_tokens":7,"billed_cache_write_tokens":8}"#
+    put(dir, "turns", r#"{"planner":{"agent":"claude","model":"m","transport":"lean-acp"},"builder":{"agent":"pi","transport":"lean-acp"},"reviewer":{"agent":"claude","transport":"lean-acp"}}"#, [
+        "{\"event\":\"seat-turn\",\"role\":\"planner\",\"id\":\"turns.planner.10\",\"agent\":\"claude\",\"usage\":{\"inputTokens\":3},\"at\":9000}",
+        "{\"event\":\"seat-turn\",\"role\":\"reviewer\",\"id\":\"turns.reviewer.1\",\"at\":null}",
+        "{\"subagent_usage\":{\"parent_role\":\"planner\",\"parent_recording\":\"turns.planner.2.jsonl\"},$usage}",
+        "{\"subagent_usage\":{\"parent_role\":\"planner\",\"spawn_id\":\"sp-1\"},$usage}",
+        "{\"subagent_usage\":{\"parent_role\":\"planner\",\"spawn_id\":\"call-1\"},\"usage_partial\":true,$usage}",
+        "{\"subagent_usage\":{\"parent_role\":\"planner\"},\"at\":1500,$usage}",
+        "{\"subagent_usage\":{\"parent_role\":\"reviewer\"},\"at\":1500,$usage}",
+        "{\"subagent_usage\":{\"parent_role\":\"builder\",\"parent_recording\":\"../../x\"},$usage}",
+        "{\"subagent_usage\":{\"parent_role\":\"planner\"},\"lane\":\"elsewhere\",$usage}",
+    ].to_vec())?
+    file("$dir/task/lean/planner/turns.planner.10.jsonl", "{\"update\":{\"sessionUpdate\":\"plan\"},\"at\":8000}\n")?
+    file("$dir/task/lean/planner/turns.planner.2.jsonl", TURN)?
+    file("$dir/task/lean/planner/turns.planner.03.retry-0.jsonl", "{}\n")?
+    file("$dir/task/lean/planner/turns.builder.1.jsonl", "{}\n")?
+    file("$dir/task/lean/planner/notes.txt", "x")?
+    file("$dir/task/lean/builder/turns.builder.1.jsonl", "\n  \n")?
+    file("$dir/task/lean/reviewer/turns.reviewer.1.jsonl", "{\"update\":{},\"at\":1000}\n{\"update\":{},\"at\":2000}\n")?
+    file("$dir/task/lean/reviewer/turns.reviewer.2.jsonl", "{}\n")?
+}
+
+fn attempts(home: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let dir = live(home, "again")
+    put(dir, "again", r#"{"planner":{"agent":"pi","transport":"lean-acp"}}"#, [r#"{"event":"seat-turn","role":"planner","id":"again.planner.1","usage":{"outputTokens":2}}"#, "torn{"].to_vec())?
+    let names: Vec<str> = ["2", "1.retry-10", "1.retry-2", "1.repair.rerun", "1.repair", "1.rerun", "1.repair.rerun.retry-1", "1", "10", "1.retry-1", "1.rerun.retry-3", "bogus"].to_vec()
+    for name in names {
+        file("$dir/task/lean/planner/again.planner.$name.jsonl", "{\"type\":\"prompt\",\"text\":\"$name\\r\"}\r\n")?
+    }
+    let none = live(home, "nojournal")
+    put(none, "nojournal", r#"{"planner":{"agent":"pi","transport":"lean-acp"}}"#, [OPEN].to_vec())?
+    std.sys.Fs.remove("$none/task/journal.jsonl")?
+    file("$none/task/lean/planner/nojournal.planner.1.jsonl", "{\"type\":\"turn\",\"usage\":{\"inputTokens\":4}}\n")?
+    // Bytes that are not UTF-8, a NUL and no last newline.
+    let odd = std.sys.command("sh")
+    std.sys.arg(mut odd, "-c")
+    std.sys.arg(mut odd, "printf '{\"a\":\"\\377\\000\"}\\r\\n{\"b\":1}' > \"$0\"")
+    std.sys.arg(mut odd, "$none/task/lean/planner/nojournal.planner.2.jsonl")
+    let _ = std.sys.Process.run_status(odd)?
+}
+
+/// One lane for each stop class, warning and checkpoint shape.
+fn stops(home: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    stopped(home, "dirty", [OPEN, verdict("dirty-worktree", r#"{"paths":["a b","",3],"busy":["x"]}"#)].to_vec())?
+    stopped(home, "conflict", [verdict("rebase-conflict", r#"{"conflicts":["f.rs"],"onto":"main"}"#), r#"{"event":"stage-end","stage":"build"}"#, r#"{"event":"check","check":"ci"}"#].to_vec())?
+    stopped(home, "timeout", [verdict("proof-timeout", r#"{"rows":[{"file":"a","title":"t","base":{"reason":"timeout","state":null}},{"file":"b","title":"u","proven":true,"build":{"reason":"timeout","state":null}},{"file":"c","title":"v","build":{"reason":"timeout"}}]}"#)].to_vec())?
+    stopped(home, "seat", [verdict("seat-escalated", r#"{"role":"planner","question":"Which\nport?","envelope":{"status":"escalate","summary":"Blocked"}}"#)].to_vec())?
+    stopped(home, "lead", [verdict("lead-escalated", r#"{"lead":{"details":{"decision":"ask"}}}"#)].to_vec())?
+    stopped(home, "overlap", [verdict("lane-overlap", r#"{"question":"Wait?"}"#)].to_vec())?
+    stopped(home, "chained", [verdict("lane-overlap", r#"{"question":"Wait?"}"#), r#"{"event":"lane-overlap-decision","choice":"chain","stopAt":0,"at":1798538400123}"#].to_vec())?
+    stopped(home, "chainless", [verdict("lane-overlap", "{}"), r#"{"event":"lane-overlap-decision","choice":"chain","stopAt":0}"#].to_vec())?
+    stopped(home, "other", [OPEN, "", "junk", verdict("needs-guidance", r#"{"x":1}"#)].to_vec())?
+    stopped(home, "bare", [r#"{"event":"verdict","status":"stopped"}"#].to_vec())?
+    stopped(home, "found", [verdict("run-died", r#"{"lastRow":{"event":"x","2":1},"unattributedMs":12.5}"#)].to_vec())?
+    stopped(home, "warned", [OPEN, r#"{"event":"check","check":"fast-check","result":{"status":"unmeasured","reason":"timeout"}}"#, r#"{"event":"wave-label-failed","pr":7,"label":"wave:a","operation":"add"}"#].to_vec())?
+    stopped(home, "ready", [verdict("x", "null"), r#"{"event":"finish-ready"}"#].to_vec())?
+    stopped(home, "returned", [r#"{"event":"finish-ready"}"#, r#"{"event":"finish-decision","choice":"return"}"#].to_vec())?
+    stopped(home, "nosha", ["{\"event\":\"verdict\",\"status\":\"stopped\",\"checkpoint\":null}"].to_vec())?
+    stopped(home, "failed", ["{\"event\":\"closeout-checkpoint\",\"checkpoint\":\"$SHA\"}", "{\"event\":\"verdict\",\"status\":\"stopped\",\"checkpoint\":null}"].to_vec())?
+    stopped(home, "died", [OPEN].to_vec())?
+    file("${live(home, "died")}/task/run.pid", "999999999\n")?
+    stopped(home, "running", [OPEN].to_vec())?
+    file("${live(home, "running")}/task/run.pid", "junk\n")?
+}
+
+test "crew show matches Node on the same synthetic lanes" {
+    let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
+    defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
+    let home = std.test.TempDir.path(dir).clone()
+    let env = provide { std.sys.SystemEnv } { std.sys.EnvMap.set(std.sys.Env.snapshot(), "HOME", home)? }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, crew.wait.PollSleep.Live, crew.run_pid.ProbeIo.Live } {
+        let archive = "$home/.crew-journal-archive"
+
+        judge(home)?
+        views("judge raise", "raised", ["tech-lead", "lead"].to_vec())?
+
+        put("$archive/dt-gone/gone", "gone", SEATS, [r#"{"at":5,"event":"stage-start"}"#].to_vec())?
+        file("$archive/dt-gone/gone/task/lean/planner/gone.planner.1.jsonl", "{\"type\":\"prompt\",\"text\":\"old\"}\n")?
+        put("$archive/dt-gone.archive-99999999999999999999/gone", "gone", SEATS, [r#"{"at":1}"#].to_vec())?
+        file("$archive/dt-gone.archive-2", "not a folder")?
+        views("journal archive", "gone", ["planner"].to_vec())?
+        put("$home/.crew/dt-gone/gone.archive-1", "gone", r#"{"one":{}}"#, [OPEN].to_vec())?
+        put("$home/.crew/dt-gone/gone.archive-2", "gone", r#"{"two":{}}"#, [OPEN].to_vec())?
+        file("$home/.crew/dt-gone/gone.archive-3", "not a folder")?
+        views("journal archive, sibling first", "gone", none_of())?
+        put(live(home, "gone"), "gone", r#"{"now":{}}"#, [OPEN].to_vec())?
+        views("journal archive, live first", "gone", none_of())?
+
+        let none: Vec<str> = []
+        for args in [none, ["a", "b", "c"].to_vec(), ["a", "--bogus"].to_vec(), ["--json"].to_vec(), ["a", "--json"].to_vec(), ["a", "b", "--json", "--json"].to_vec()] {
+            same("usage", args)?
+        }
+
+        for args in [["../x"].to_vec(), ["a/b"].to_vec(), ["a.b"].to_vec(), ["Up"].to_vec(), [""].to_vec(), ["raised", "a/b"].to_vec(), ["raised", ""].to_vec(), ["raised", "constructor"].to_vec(), ["\u{fdd0}"].to_vec(), ["raised", "\u{fdd0}abcd"].to_vec()] {
+            same("name and own-role safety", args)?
+        }
+
+        let bad: Vec<(str, str)> = [("syntax", "{"), ("nomembers", "{}"), ("list", r#"{"members":[]}"#), ("empty", r#"{"members":{}}"#), ("scalar", r#"{"members":{"a":1}}"#), ("unsafe", r#"{"members":{"../a\n":{}}}"#), ("nul", "null"), ("number", "3")].to_vec()
+        for (lane, text) in bad {
+            file("${live(home, lane)}/crew.json", text)?
+            same("metadata", [lane.clone()].to_vec())?
+        }
+        std.sys.Fs.make_dir_all(live(home, "nocrew"))?
+        same("metadata", ["nocrew"].to_vec())?
+        file(live(home, "flat"), "x")?
+        same("metadata", ["flat"].to_vec())?
+        file("$home/.crew/dt-under", "x")?
+        same("metadata", ["under"].to_vec())?
+        std.sys.Fs.make_dir_all("${live(home, "isdir")}/crew.json")?
+        same("metadata", ["isdir"].to_vec())?
+
+        stopped(home, "plain", [OPEN].to_vec())?
+        same("refusal and streams", ["plain", "a\u{1b}\u{7}b"].to_vec())?
+        same("refusal and streams", ["plain", "builder"].to_vec())?
+        same("refusal and streams", ["plain", "planner"].to_vec())?
+        same("refusal and streams", ["absent"].to_vec())?
+        file("${live(home, "plain")}/task/lean/planner/plain.planner.1.jsonl", "{\"a\":1}\n")?
+        views("refusal and streams", "plain", ["planner"].to_vec())?
+
+        stopped(home, "quiet", [OPEN].to_vec())?
+        file("$home/.crew/dt-kept/kept.archive-1/crew.json", "{\"members\":$SEATS}")?
+        file("$home/.crew/dt-kept/kept.archive-1/task/lean/planner/kept.planner.1.jsonl", "{}\n")?
+        let before = fingerprint(home)?
+        views("no writes", "quiet", ["planner"].to_vec())?
+        views("no writes", "kept", ["planner", "builder"].to_vec())?
+        same("no writes", ["unknown"].to_vec())?
+        std.test.assert_eq("no writes: the home folder is unchanged", fingerprint(home)?, before)
+
+        numbered(home)?
+        views("numeric turns and usage", "turns", ["planner", "builder", "reviewer"].to_vec())?
+
+        attempts(home)?
+        views("repair, rerun and retry", "again", ["planner"].to_vec())?
+        views("repair, rerun and retry", "nojournal", ["planner"].to_vec())?
+
+        for (lane, text) in [("blank", "\n \n"), ("torn", "{}\n{\"a\":")].to_vec() {
+            stopped(home, lane, [OPEN].to_vec())?
+            file("${live(home, lane)}/task/lean/planner/$lane.planner.1.jsonl", text)?
+            views("recording refusals", lane, ["planner"].to_vec())?
+        }
+        for code in ["EACCES", "EINTR", "EPERM"].to_vec() {
+            for (op, suffix) in [("list", "lean/planner"), ("read", "plain.planner.1.jsonl")].to_vec() {
+                let got = faulted(op, suffix, code, ["plain", "planner"].to_vec())?
+                std.test.assert_eq("recording refusals: $op $code", got, "1 crew show: cannot read ${live(home, "plain")}/task/lean/planner${if op == "read" { "/plain.planner.1.jsonl" } else { "" }}: $code\n")
+            }
+        }
+        std.test.assert_eq("recording refusals: gone after listing", faulted("read", "plain.planner.1.jsonl", "ENOENT", ["plain", "planner"].to_vec())?,
+            "1 crew show: lane plain role planner: task/lean/planner/plain.planner.1.jsonl disappeared while reading\n")
+        std.test.assert_eq("recording refusals: listing keeps a broken file", faulted("read", "plain.planner.1.jsonl", "EACCES", ["plain"].to_vec())?.starts_with("0 "), true)
+        std.test.assert_eq("recording refusals: live stat", faulted("stat", "dt-plain/plain", "EACCES", ["plain"].to_vec())?, "1 crew show: cannot read ${live(home, "plain")}: EACCES\n")
+
+        let died = verdict("run-died", r#"{"lastRow":{"event":"stage-start","stage":"build"},"unattributedMs":1200}"#).replace("{\"event\"", "{\"at\":1798538400000,\"event\"")
+        stopped(home, "buried", [OPEN, died.clone()].to_vec())?
+        same("recorded death after build", ["buried"].to_vec())?
+        let waiting = r#"{"event":"pr","awaitingCi":true,"pr":{"number":1}}"#
+        let unknown = verdict("run-died", r#"{"lastRow":{"event":"pr"}}"#)
+        stopped(home, "ciburied", [waiting.clone(), unknown.clone()].to_vec())?
+        same("recorded death awaiting CI", ["ciburied"].to_vec())?
+        let operator = r#"{"event":"pr","actor":"operator","pr":{"number":2}}"#
+        stopped(home, "cleared", [OPEN, died, operator.clone()].to_vec())?
+        same("operator PR clears build death", ["cleared"].to_vec())?
+        stopped(home, "cicleared", [waiting.clone(), unknown, operator.clone()].to_vec())?
+        same("operator PR clears CI death", ["cicleared"].to_vec())?
+        stopped(home, "closed", ["{\"event\":\"verdict\",\"status\":\"stopped\",\"reason\":\"x\",\"checkpoint\":\"$SHA\"}", "{\"event\":\"closeout-checkpoint\",\"checkpoint\":\"${SHA.replace("0", "a")}\"}"].to_vec())?
+        same("checkpoint after stop", ["closed"].to_vec())?
+
+        stops(home)?
+        let lanes: Vec<str> = ["dirty", "conflict", "timeout", "seat", "lead", "overlap", "chained", "chainless", "other", "bare", "found", "warned", "ready", "returned", "nosha", "failed", "died", "running"].to_vec()
+        for lane in lanes {
+            same("stop states and warnings", [lane.clone()].to_vec())?
+        }
+    }
+}
+
+test "crew show refuses unsafe lane and role paths natively" {
+    let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
+    defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
+    let home = std.test.TempDir.path(dir).clone()
+    let env = provide { std.sys.SystemEnv } { std.sys.EnvMap.set(std.sys.Env.snapshot(), "HOME", home)? }
+    provide { std.sys.SystemFs, std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, crew.run_pid.ProbeIo.Live, std.sys.SystemProcess, std.sys.Clock.Live } {
+        stopped(home, "safe", [OPEN].to_vec())?
+        file("${live(home, "safe")}/task/sentinel/safe.sentinel.1.jsonl", "secret\n")?
+        let cases: Vec<(Vec<str>, str)> = [
+            (["../sentinel"].to_vec(), "\"../sentinel\" is not a lane name: lowercase letters, digits and -"),
+            (["safe", "../sentinel"].to_vec(), "\"../sentinel\" is not a role name"),
+            (["safe", "constructor"].to_vec(), "lane safe has no role constructor; it has planner, builder"),
+        ].to_vec()
+        for (args, message) in cases {
+            std.sys.Stdio.CaptureControl.clear_stdout()
+            std.sys.Stdio.CaptureControl.clear_stderr()
+            let status = provide { ShowRead.Live, ShowRead.Tripwire("sentinel"), ShowRead.Tripwire("constructor") } { run(args.clone()) }
+            assert status == 1
+            assert std.sys.Stdio.CaptureControl.stdout_text()? == ""
+            assert std.sys.Stdio.CaptureControl.stderr_text()? == "crew show: $message\n"
+        }
+        file("${live(home, "safe")}/crew.json", r#"{"members":{"../sentinel":{"transport":"lean-acp"}}}"#)?
+        std.sys.Stdio.CaptureControl.clear_stderr()
+        let status = provide { ShowRead.Live, ShowRead.Tripwire("sentinel") } { run(["safe"].to_vec()) }
+        assert status == 1
+        assert std.sys.Stdio.CaptureControl.stdout_text()? == ""
+        assert std.sys.Stdio.CaptureControl.stderr_text()? == "crew show: lane safe: ${live(home, "safe")}/crew.json names unsafe member \"../sentinel\"\n"
+    }
+}

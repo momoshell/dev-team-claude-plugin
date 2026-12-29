@@ -62,7 +62,7 @@ Not built yet: the forwarder. Step 0.8 is its spike.
 5. **`blood check` passes and `blood lint` reports no warning** other than `unwired_export` for code a later feature wires in.
 6. **No archived journal is committed.** The repository is public and the archive holds other projects' lanes. Comparison over the archive is a drill step.
 7. **The compiler stays at 0.0.26 inside a feature.** An upgrade is its own lane at a phase boundary, using `blood rewrite --to`. Five of the eight releases from 22 to 28 December had breaking changes.
-8. **`main` keeps shipping.** The port targets `18f12b9f`. At each phase boundary one catch-up lane ports what `main` changed under `crew/`, `bin/` and `hooks/` since the last catch-up (decision D3).
+8. **`main` keeps shipping with no limit** (decision D3). All port work merges into `integration/blood`. At each phase boundary `main` is merged into the branch. Port lanes do not edit Node files, so the merge does not conflict. The comparison tests that turn red after the merge are the catch-up list, and one catch-up lane clears it.
 
 This repository's project record has an empty `proof` array, so lanes here are gated by the project suite, not by per-test proof.
 
@@ -199,13 +199,13 @@ The project record sets `verificationBoundary` to `drill`. The operator session 
 Closed:
 
 - **D1, 2026-12-29.** Everything lives in Blood, with one explicit bridge per agent. See Agent bridges.
+- **D3, 2026-12-29.** `main` takes crew changes with no limit during the port. Everything is made ready on `integration/blood`. Measured on that day: 34 commits and 4,078 added source lines under `crew/`, `bin/` and `hooks/` in 7 days, with `loop.mjs` the most-changed file. If phase 6 cannot keep up with it, this decision is reopened at the F14 checkpoint.
 - **D2, 2026-12-29.** The visualizer server stays in Node and gets its data from the binary. A move to Blood can be looked at again after cutover.
 
 To close before filing:
 
 | # | Question | Recommendation |
 |---|---|---|
-| D3 | While the port runs, does `main` keep taking crew changes? | Yes, with one catch-up lane per phase |
 | D4 | File an epic with one issue per feature, or start lanes from briefs alone? | An epic and issues, so each gate line has a home |
 | D5 | Name of the binary until cutover | `crew-blood`. It becomes `crew` in F31 |
 

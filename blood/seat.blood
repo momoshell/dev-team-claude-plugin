@@ -299,6 +299,8 @@ struct Turn {
     response: Option<str>
     /// The monotonic time of an unanswered-by-progress edit grant; 0 is no watch.
     granted_at: u64
+    /// A session row could not be appended.
+    unrecorded: bool = false
 }
 
 struct Context {
@@ -351,7 +353,7 @@ needs { crew.seat_transport.Stop, std.os.Libc, std.sys.Fs, std.sys.Clock } fails
             return
         }
         let replied = answer(ctx.seat, params, { line => check(ShellAsk { command: line.clone(), writes: ctx.seat.writes.clone(), root: ctx.seat.roots.work.clone() ?? "", pid: ctx.pid }) })?
-        let _ = record(ctx.session_file, replied.row.clone())
+        if !record(ctx.session_file, replied.row.clone()) { turn.unrecorded = true }
         let chosen = quoted(replied.option.clone())
         let call = std.json.Value.parse(field(params, "toolCall"))?
         note(ctx.journal, "acp_permission", "{\"role\":${std.json.encode(ctx.seat.role)},\"policy\":${if replied.option.is_some() { "\"injected\"" } else { "\"no-lead\"" }},\"optionId\":$chosen,\"tool\":${field(call, "kind")}}")
@@ -373,7 +375,7 @@ needs { crew.seat_transport.Stop, std.os.Libc, std.sys.Fs, std.sys.Clock } fails
     for k in known { if k == kind { listed = true } }
     if !listed { note(ctx.journal, "acp_unknown_update", "{\"role\":${std.json.encode(ctx.seat.role)},\"sessionUpdate\":${field(update, "sessionUpdate")}}") }
     if turn.prompting && kind == "usage_update" && partial(update) is .Some(measured) { turn.usage_partial = .Some(measured) }
-    let _ = record(ctx.session_file, update_row(params, (std.sys.Clock.wall().ns / 1000000).to_u64()))
+    if !record(ctx.session_file, update_row(params, (std.sys.Clock.wall().ns / 1000000).to_u64())) { turn.unrecorded = true }
 }
 
 fn pump(ctx: Context, mut turn: Turn, mut wire: crew.seat_transport.Wire, pipe: std.os.Fd, check: ShellAsk -> bool, setup_deadline: u64)
@@ -583,7 +585,11 @@ fails { Failure } {
     }
     let stopped = crew.start.close_watcher(move watcher)
     match ran {
-        .Err(failure) => fail failure,
+        .Err(failure) => {
+            // A stop taken during teardown wins over the reason the turn had already failed for.
+            if stopped { fail Failure { reason: "acp-session-cancelled", message: "the seat was stopped by a signal [acp-session-cancelled]", usage_partial: failure.usage_partial.clone(), teardown: failure.teardown.clone(), left: failure.left.clone() } }
+            fail failure
+        },
         .Ok(turn) => {
             if stopped { fail Failure { reason: "acp-session-cancelled", message: "the seat was stopped by a signal [acp-session-cancelled]", usage_partial: .None, teardown: turn.teardown.clone(), left: turn.left.clone() } }
             turn
@@ -671,11 +677,16 @@ fails { Failure } {
                     })
                 }
                 defer { orphans = crew.pi.stop_agents(mut talk) }
-                crew.pi.converse(mut talk, mut wire, pipe, "${req.prompt.clone() ?? ""}${launch.guidance}")?
+                let said = crew.pi.converse(mut talk, mut wire, pipe, "${req.prompt.clone() ?? ""}${launch.guidance}")?
+                if host.strict_record && talk.unrecorded { fail crew.claude.refused("session-record-failed", "the seat's session record could not be written") }
+                said
                 }
             } else {
                 let .Some(p) = claude_plan else { fail crew.claude.refused("", "definition must be an object") }
-                converse(ctx, mut turn, mut wire, pipe, paths, p, launch, req.prompt.clone() ?? "", runtime.clone(), warn, check)?
+                let said = converse(ctx, mut turn, mut wire, pipe, paths, p, launch, req.prompt.clone() ?? "", runtime.clone(), warn, check)?
+                // The lane loop counts a turn only with its whole record; `seat-turn` alone stays fail-open.
+                if host.strict_record && turn.unrecorded { fail crew.claude.refused("session-record-failed", "the seat's session record could not be written") }
+                said
             }
         } catch {
             std.json.Bad { .. } => fail crew.claude.refused("acp-malformed-frame", "acp seat wrote a frame crew cannot read [acp-malformed-frame]"),

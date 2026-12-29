@@ -1,0 +1,31 @@
+namespace crew.run_end_command
+
+/// The row `settings` leaves for a stopped lane, or "" when none is written.
+fn row_for(settings: Option<str>, timeout_ms: u64) -> str
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { std.sys.IoError, std.Malformed } {
+    let tmp = std.r#test.TempDir.with_prefix("run-end-")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let home: str = "${tmp.path()}"
+    std.sys.Fs.make_dir_all("$home/.crew")?
+    if settings is .Some(text) { std.sys.write_text("$home/.crew/settings.json", text)? }
+    let journal = "$home/journal.jsonl"
+    run(Ended { lane: "l1", cwd: home.clone(), journal: journal.clone(), ending: "stopped", payload: "round-bound" }, home, timeout_ms)
+    if std.sys.Fs.exists(journal)? { std.sys.Fs.read_text(journal)? } else { "" }
+}
+
+test "the run-end command leaves evidence only when the account configures one" {
+    provide { std.sys.Host } {
+        provide { std.sys.ProcSys, std.sys.Signals.Test } {
+            assert row_for(.None, 5000)? == ""
+            assert row_for(.Some("{}"), 5000)? == ""
+            assert row_for(.Some("[]"), 5000)?.contains(r#""reason":"invalid-settings""#)
+            assert row_for(.Some(r#"{"runEndCommand":" "}"#), 5000)?.contains(r#""reason":"invalid-command""#)
+            let green = row_for(.Some(r#"{"runEndCommand":"true extra"}"#), 5000)?
+            assert green.starts_with(r#"{"event":"run-end-command","lane":"l1","ending":"stopped","payload":"round-bound","command":"true extra""#)
+            assert green.contains(r#""status":"green","reason":null,"code":0,"signal":null,"timedOut":false"#)
+            assert row_for(.Some(r#"{"runEndCommand":"false"}"#), 5000)?.contains(r#""status":"red","reason":"exit-nonzero","code":1"#)
+            assert row_for(.Some(r#"{"runEndCommand":"tail -f /dev/null"}"#), 200)?.contains(r#""reason":"timeout""#)
+        }
+    }
+}

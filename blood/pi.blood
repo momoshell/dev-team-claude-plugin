@@ -160,6 +160,8 @@ pub struct Talk {
     prompting: bool
     cut: bool
     pub usage_partial: Option<str>
+    /// A session row could not be appended.
+    pub unrecorded: bool = false
     /// The running sum of the four token classes and the total; `.None` once a message is incomplete.
     running: Option<Vec<u64>>
     /// The sum over `agent_end` batches; `spoiled` once an assistant message is incomplete.
@@ -283,10 +285,10 @@ fn usage_json(sums: Vec<u64>) -> str {
     "{\"inputTokens\":${sums[0]},\"outputTokens\":${sums[1]},\"cachedReadTokens\":${sums[2]},\"cachedWriteTokens\":${sums[3]}$total}"
 }
 
-fn update(talk: Talk, body: str) needs { std.sys.Fs, std.sys.Clock } {
+fn update(mut talk: Talk, body: str) needs { std.sys.Fs, std.sys.Clock } {
     if !talk.prompting { return }
     let .Some(session) = talk.session_id else { return }
-    let _ = crew.seat.record(talk.seating.session_file, "{\"sessionId\":${std.json.encode(session)},\"update\":$body,\"at\":${std.sys.Clock.wall().ns / 1000000}}")
+    if !crew.seat.record(talk.seating.session_file, "{\"sessionId\":${std.json.encode(session)},\"update\":$body,\"at\":${std.sys.Clock.wall().ns / 1000000}}") { talk.unrecorded = true }
 }
 
 fn bound(input: std.json.Value, key: str) -> crew.readgate.Bound {
@@ -321,7 +323,7 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Clock, crew.readgate.Inspect } fail
         let params = std.json.Value.parse("{\"sessionId\":${std.json.encode(session)},\"toolCall\":{\"toolCallId\":${value_of(question, "id")},\"title\":${std.json.encode(tool)},\"kind\":\"$kind\",\"status\":\"pending\",\"rawInput\":${value_of(question, "input")}},\"options\":[{\"optionId\":\"allow_once\",\"name\":\"Allow once\",\"kind\":\"allow_once\"},{\"optionId\":\"reject_once\",\"name\":\"Reject\",\"kind\":\"reject_once\"}]}")?
         // A command reaches here only after the check above allowed it.
         let replied = crew.seat.answer(talk.seating.seat, params, { _ => true })?
-        let _ = crew.seat.record(talk.seating.session_file, replied.row)
+        if !crew.seat.record(talk.seating.session_file, replied.row) { talk.unrecorded = true }
         let chosen = replied.option ?? ""
         crew.seat.note(talk.seating.journal, "acp_permission", "{\"role\":${std.json.encode(talk.seating.role)},\"policy\":\"injected\",\"optionId\":${std.json.encode(chosen)},\"tool\":\"$kind\"}")
         if chosen != "allow_once" { return .Some("ACP permission rejected") }
@@ -487,14 +489,14 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Clock, crew.readgate.Inspect } fail
         let row = if what == "text_delta" { "agent_message_chunk" } else if what == "thinking_delta" { "agent_thought_chunk" } else { "" }
         if row != "" && field(step, "delta") is .Some(more) {
             talk.granted_at = 0
-            update(talk, "{\"sessionUpdate\":\"$row\",\"content\":{\"type\":\"text\",\"text\":${std.json.encode(more)}}}")
+            update(mut talk, "{\"sessionUpdate\":\"$row\",\"content\":{\"type\":\"text\",\"text\":${std.json.encode(more)}}}")
         }
     }
     if kind == "message_end" && field(member(frame, "message"), "role") == .Some("assistant") {
         if talk.running is .Some(sums) {
             if usage_of(member(frame, "message")) is .Some(got) {
                 let next = summed(sums, got)
-                update(talk, "{\"sessionUpdate\":\"usage_update\",\"usage\":${usage_json(next)}}")
+                update(mut talk, "{\"sessionUpdate\":\"usage_update\",\"usage\":${usage_json(next)}}")
                 talk.usage_partial = .Some("{\"kind\":\"tokens\",${usage_json(next)[1..usage_json(next).len()]}")
                 talk.running = .Some(next)
             } else {
@@ -505,12 +507,12 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Clock, crew.readgate.Inspect } fail
     if kind == "tool_execution_start" {
         talk.granted_at = 0
         let tool = field(frame, "toolName") ?? ""
-        update(talk, "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":${value_of(frame, "toolCallId")},\"title\":${std.json.encode(tool)},\"kind\":\"${kind_of(tool)}\",\"status\":\"in_progress\",\"rawInput\":${value_of(frame, "args")}}")
+        update(mut talk, "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":${value_of(frame, "toolCallId")},\"title\":${std.json.encode(tool)},\"kind\":\"${kind_of(tool)}\",\"status\":\"in_progress\",\"rawInput\":${value_of(frame, "args")}}")
     }
     if kind == "tool_execution_end" {
         talk.granted_at = 0
         let status = if member(frame, "isError").as_bool() == .Some(true) { "failed" } else { "completed" }
-        update(talk, "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":${value_of(frame, "toolCallId")},\"status\":\"$status\",\"rawOutput\":${value_of(frame, "result")}}")
+        update(mut talk, "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":${value_of(frame, "toolCallId")},\"status\":\"$status\",\"rawOutput\":${value_of(frame, "result")}}")
     }
     if kind == "agent_end" {
         let messages = member(frame, "messages")

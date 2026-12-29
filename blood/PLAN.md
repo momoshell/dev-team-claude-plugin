@@ -1,6 +1,6 @@
 # Crew in Blood: port plan
 
-**Status (2026-12-29).** Decisions D1 to D5 are closed and phase 0 is done. F1 is merged: the `crew` binary passes every verb to Node. The other Blood code here is the spikes. The work is tracked in epic #2940.
+**Status (2026-12-29).** Decisions D1 to D5 are closed and phase 0 is done. F1 is merged: the `crew` binary passes every Node verb to Node. F24 added `crew hook readgate` and `crew hook fff` in Blood, and no seat uses them until F29. The work is tracked in epic #2940.
 
 This plan moves the crew runtime from Node to [Blood](https://blood-lang.org/) on the branch `integration/blood`. Node crew on `main` stays the runtime until the last phase.
 
@@ -57,7 +57,7 @@ The visualizer server follows the same rule (decision D2, 2026-12-29). It stays 
 
 The message list is a contract. It starts with what the board uses today and grows one message at a time.
 
-Bridges live under `blood/bridges/<agent>/`. The pi extensions today import 13 Node modules directly. With the forwarder none of them has to stay.
+Code an agent loads lives under `blood/bridges/<agent>/`; the Blood side of a bridge is a namespace file in `blood/`, such as `pi.blood` and `claude_readgate.blood`. The pi extensions today import 13 Node modules directly. With the forwarder none of them has to stay.
 
 The forwarder exists as a spike that gates one tool call (step 0.8). F12 makes it the seat's real gate.
 

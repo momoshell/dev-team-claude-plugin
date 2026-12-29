@@ -162,7 +162,7 @@ Before a pi extension is ported, its brief names the seats that load it today. A
 
 | # | Feature | Gate line |
 |---|---|---|
-| F29 | `update` builds the binary and `where` reports it. Plugin manifests and CI ship it. `update`'s busy check exempts the Blood launcher, its calling shell, and Blood `wait` and `inbox` | `crew update` on a clean machine ends with a working `crew` |
+| F29 | `update` builds the binary and `where` reports it. Plugin manifests and CI ship it. `update`'s busy check exempts a `wait` or `inbox` that runs in Blood | `crew update` on a clean machine ends with a working `crew` |
 | F30 | Live trial: 20 lanes of this repository on the Blood runtime | Stops, rounds, tokens and lane time reported next to the last 20 Node lanes |
 | F31 | Delete the replaced Node modules and their tests. The pi forwarder is the only crew file left that an agent loads. Update the zero-dependency test, `README.md`, `crew/README.md`, `CLAUDE.md` and the skills. Merge to `main` | The pass-through to Node is deleted and the suite is green |
 
@@ -218,8 +218,7 @@ The project record sets `verificationBoundary` to `drill`. The operator session 
 
 ## Blind spots
 
-- The F1 dispatcher has not been run on macOS.
-- F1 showed that a seat can write Blood, with two limits: a stored function value cannot have `needs`, and terminal control took a C source. Models were not trained on Blood, and claude seats run with project instruction files disabled, so the brief must carry the rules.
+- F1 showed that a seat can write Blood, with one limit: a stored function value cannot have `needs`. Models were not trained on Blood, and claude seats run with project instruction files disabled, so the brief must carry the rules.
 - `pkg/verify` is untried here.
 - Blood has no ready-made file watcher that was found. The event stream may have to check the journals on a timer.
 - The pi forwarder has run one live turn. Gating a pi tool call depends on it, because pi offers no other way to block one. A changed tool result and a registered tool have not been tried through it.

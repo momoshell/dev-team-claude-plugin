@@ -110,66 +110,26 @@ process.exitCode = 7
   }
 
   await signals()
-  await viz()
   spikes()
 }
 
-const pgrep = (flag, id) => String(spawnSync('pgrep', [flag, String(id)]).stdout).split('\n').filter(Boolean).map(Number)
-const alive = (pid) => {
-  try { process.kill(pid, 0) } catch (error) { if (error.code === 'ESRCH') return false }
-  // A zombie still takes signal 0; only /proc, where there is one, tells it apart.
-  try { return !/^\d+ \(.*\) Z/.test(readFileSync(`/proc/${pid}/stat`, 'utf8')) } catch { return true }
-}
-async function until(what, check) {
-  const end = Date.now() + 10_000
-  while (!check()) {
-    assert.ok(Date.now() < end, `timed out waiting for ${what}`)
-    await new Promise((done) => setTimeout(done, 20))
-  }
-}
-/** Starts the Blood crew, waits for `ready` on stdout, signals its PID only and waits for it to end. */
-async function signalled(args, env, ready, signal) {
-  const child = spawn(binary, args, { cwd, env: { ...base, ...env }, stdio: ['ignore', 'pipe', 'pipe'] })
-  let text = ''
-  child.stdout.on('data', (chunk) => { text += chunk })
-  child.stderr.on('data', (chunk) => { text += chunk })
-  const closed = new Promise((done) => child.on('exit', (status, by) => done({ status, by })))
-  try {
-    await until(`${args[0]} to be ready, got: ${text}`, () => ready.test(text))
-    const launcher = pgrep('-P', child.pid)
-    assert.equal(launcher.length, 1, 'one launcher under crew')
-    const found = pgrep('-g', launcher[0])
-    child.kill(signal)
-    const end = await Promise.race([closed, new Promise((done) => setTimeout(done, 10_000, null).unref())])
-    assert.ok(end, `${args[0]} did not end after ${signal}`)
-    await until(`processes ${found} to end`, () => !found.some(alive))
-    return { ...end, found, text }
-  } finally {
-    child.kill('SIGKILL')
-  }
-}
+// The pass-through replaces the Blood process, so a signal to its PID is a signal to Node.
 async function signals() {
   const home = dir('signals')
-  file(join(home, 'worker.mjs'), `for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => { console.log('worker got ' + signal); if (!process.env.STUBBORN) process.exit(0) })
-setInterval(() => {}, 1000)
-console.log('ready')
-`)
-  file(join(home, 'bin/crew.mjs'), `import { spawnSync } from 'node:child_process'
-spawnSync(process.execPath, [new URL('../worker.mjs', import.meta.url).pathname], { stdio: 'inherit' })
+  file(join(home, 'bin/crew.mjs'), `setInterval(() => {}, 1000)
+console.log(process.pid)
 `)
   for (const signal of ['SIGTERM', 'SIGINT']) {
-    for (const STUBBORN of ['', '1']) {
-      const out = await signalled(['finish'], { CREW_HOME: home, STUBBORN }, /ready/, signal)
-      assert.equal(out.by, signal)
-      assert.equal(out.found.length, 2, 'launcher and worker')
-      assert.match(out.text, new RegExp(`worker got ${signal}`))
-    }
+    const child = spawn(binary, ['finish'], { cwd, env: { ...base, CREW_HOME: home }, stdio: ['ignore', 'pipe', 'inherit'] })
+    const timer = setTimeout(() => child.kill('SIGKILL'), 10_000)
+    child.stdout.once('data', (pid) => {
+      assert.equal(Number(pid), child.pid, 'node keeps the PID')
+      child.kill(signal)
+    })
+    const by = await new Promise((done) => child.on('exit', (status, name) => done(name)))
+    clearTimeout(timer)
+    assert.equal(by, signal)
   }
-}
-
-async function viz() {
-  const out = await signalled(['viz', '--port', '0', '--crew-root', dir('crew-root')], { CREW_HOME: checkout, DEVTEAM_VIZ_LINK: '' }, /"listening":true/, 'SIGTERM')
-  assert.ok(out.found.length >= 2, out.text)
 }
 
 function spikes() {

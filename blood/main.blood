@@ -9,15 +9,6 @@ const VERBS: [str; 16] = [
     "ci-checks", "wait", "leftovers", "steps", "viz", "where", "update",
 ]
 
-/// How long a signalled Node run has to end before its process group is killed.
-const STOP_GRACE_MS: u64 = 1000
-
-/// `dispatch_posix.c`: runs `node` from `PATH` on the NUL-ended `args` and returns its exit code,
-/// or -errno when it could not be started.
-pub extern service Node {
-    fn run(args: [u8], stop_grace_ms: u64) -> i32 = "crew_run_node"
-}
-
 /// The exit code of a verb that is refused without starting anything, after printing why.
 /// `.None` when `verb` goes to the Node crew.
 pub fn refuse(verb: str, no_node: bool) -> Option<u8> needs { std.sys.Stdio } {
@@ -58,8 +49,9 @@ fails { std.sys.IoError, std.Malformed } {
     }
 }
 
-/// Runs `verb` in the Node crew with the arguments, streams and exit code unchanged.
-fn pass_through(verb: str) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, Node } {
+/// Replaces this process with the Node crew running `verb`, so the PID, terminal, signals, streams
+/// and exit code are Node's own. Returns only when Node could not be started.
+fn pass_through(verb: str) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys } {
     try {
         let .Some(script) = node_script()? else {
             if std.sys.Env.var("CREW_HOME") is .Some(home) && home != "" {
@@ -69,26 +61,27 @@ fn pass_through(verb: str) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs,
             }
             return 1
         }
-        let args = std.bytes.Bytes.new()
-        args.push_str(script)
-        args.push_byte(0)
-        for arg in std.os.args_bytes() {
-            args.push_bytes(arg.view_of())
-            args.push_byte(0)
-        }
-        let code = Node.run(args.view_of(), STOP_GRACE_MS)
-        if code < 0 {
-            std.sys.Stdio.eprintln("crew $verb: cannot run node from PATH (errno ${0 - code})")
+        let .Some(node) = std.sys.which("node", .AllowScripts) else {
+            std.sys.Stdio.eprintln("crew $verb: cannot run node from PATH: not found")
             return 1
         }
-        code.to_u8()
+        let argv = ["node", script].to_vec()
+        for arg in std.os.args_bytes() {
+            argv.push(arg.to_str()?)
+        }
+        std.sys.exec_replace(node, argv, std.sys.Env.snapshot())?
+        1
     } catch {
         std.sys.IoError { path, .. } => {
             std.sys.Stdio.eprintln("crew $verb: cannot find bin/crew.mjs: io error at '$path'")
             1
         },
         std.Malformed { .. } => {
-            std.sys.Stdio.eprintln("crew $verb: cannot find bin/crew.mjs: CREW_HOME is not UTF-8")
+            std.sys.Stdio.eprintln("crew $verb: cannot run the Node crew: CREW_HOME or an argument is not UTF-8")
+            1
+        },
+        std.os.Errno { code } => {
+            std.sys.Stdio.eprintln("crew $verb: cannot run node from PATH (errno $code)")
             1
         },
     }
@@ -108,7 +101,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
         if refuse(verb, no_node) is .Some(code) {
             return code
         }
-        return provide { Node } { pass_through(verb) }
+        return provide { std.sys.ProcSys } { pass_through(verb) }
     }
     let args = std.os.args()
     if args.len() <= first {

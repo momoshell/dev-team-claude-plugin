@@ -38,15 +38,13 @@ Run them in this folder.
 
 `npm test` at the repository root runs `blood check` and every Blood test through `test/blood.test.mjs`. It fails when a Blood test fails, is refused or is missing, and when `blood` is not installed. It does not run the dispatch gate.
 
-Do not run `crew closeout` from a Blood binary built inside the worktree it closes. The Node closeout stops every process whose program file is inside that worktree, the Blood parent included, and so stops itself before the worktree is removed.
-
 `blood test` caches verdicts. A cached pass is not a fresh run. Set `BLOOD_NO_VERDICT_CACHE=1` to run everything.
 
 ## Layout
 
 - One namespace per file: `acp.blood` is `crew.acp`. There are no imports. Write the full path of another namespace's item, such as `crew.acp.call` or `std.json.Value.parse`.
 - Tests go in the sibling file `<name>_tests.blood` as `test "what it proves" { ... }` blocks.
-- `dispatch_posix.c` is the package's one C source: it runs `node` for the unported verbs, with the process group, signal and terminal calls that takes.
+- The package has no C of its own. `package.blood` declares `ffi` with no symbols, because `std.sys.exec_replace` needs the capability. An unported verb replaces the Blood process with Node, so there is no parent process to relay signals or the terminal.
 - `testdata/` holds test doubles and `dispatch-check.mjs`, the dispatch gate. `testdata/replay-agent.mjs` replays a recorded ACP fixture from `../test/fixtures/acp/` over standard input and output. `testdata/pi-double.mjs` stands in for pi in RPC mode.
 - A bridge for one agent goes in `bridges/<agent>/`.
 
@@ -80,6 +78,5 @@ Each line is a compile error or a failed run from writing the first 11 tests.
 
 ## Not known yet
 
-- The `crew` dispatcher and its gate have not been run on macOS.
 - `pkg/verify` is untried in this folder.
 - Whether a read-only seat can run `blood guide`. If it cannot, it reads the files under `share/guide/`.

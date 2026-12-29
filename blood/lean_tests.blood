@@ -130,12 +130,12 @@ test "an unproved test after the PR opens goes back to the builder and measures 
         std.sys.Fs.make_dir_all("$root/work")?
         std.sys.Fs.make_dir_all("$root/task")?
         assert check(.Null, "sh ../setup.sh", "$root/work")?.status == "green"
-        let spec = std.json.Value.parse("{\"id\":\"lane\",\"fastChecks\":[\"false\"],\"project\":{\"proof\":[{\"match\":\"*.test.mjs\",\"run\":\"true {report}\"}]}}")?
+        let spec = std.json.Value.parse("{\"id\":\"lane\",\"fastChecks\":[\"false\"],\"project\":{\"proof\":[{\"match\":\"*.test.mjs\",\"run\":\"false {report}\"}]}}")?
         let lane = crew.lean_turn.Lane { spec, root: "", id: "lane", cwd: "$root/work", task_dir: "$root/task", tier: "build", journal: "$root/task/journal.jsonl" }
         let checkout = crew.publish.Checkout { cwd: "$root/work", task_dir: "$root/task", branch: "trunk", base: "trunk" }
         let named = [std.json.Value.parse("{\"file\":\"a.test.mjs\",\"title\":\"greets\"}")?].to_vec()
         for (pr, event) in [("", crew.r#loop.Event.Failed { why: .BaseRed }), ("https://github.com/o/r/pull/1", .Rework)] {
-            let run = Run { lane: lane.clone(), checkout: checkout.clone(), start: crew.publish.head(checkout) ?? "", feedback: [], asked: [], named: named.clone(), pr }
+            let run = Run { lane: lane.clone(), checkout: checkout.clone(), start: crew.publish.head(checkout) ?? "", feedback: [], asked: [], named: named.clone(), pr: pr.clone() }
             assert proof(mut run)? == event
         }
     } }

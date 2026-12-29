@@ -1,0 +1,583 @@
+/// `checkOnboarding` of `crew/onboard.mjs`: each proof entry is shown a passing and a failing test
+/// in a disposable worktree, and the record is written only when every one is told apart and the
+/// cleanup is proved.
+namespace crew.calibration
+
+/// The limits of one calibration.
+@derive(Copy)
+pub struct Budgets {
+    /// `git worktree` add, list and remove.
+    git_ms: u64
+    /// The draft's `worktreeSetup`.
+    setup_ms: u64
+    /// Every entry command, when the draft has no `proofTimeoutMs`.
+    proof_ms: u64
+    controls: crew.checks.Controls
+}
+
+pub fn Budgets.new() -> Budgets {
+    Budgets { git_ms: 120000, setup_ms: 600000, proof_ms: 120000, controls: crew.checks.Controls.new() }
+}
+
+/// One row of the report. An empty `reason` is `proven`.
+pub struct Row {
+    pattern: str
+    reason: str
+}
+
+pub struct Report {
+    green: bool
+    rows: Vec<Row>
+}
+
+/// What the calibration needs to run a command.
+struct Runner {
+    checkout: str
+    project_dir: str
+    budgets: Budgets
+    proof_ms: u64
+}
+
+/// A scratch worktree. `keep` once a command's cleanup is unproven: nothing is deleted then.
+struct Tree {
+    tmp: str
+    root: str
+    added: bool
+    keep: bool
+    /// A stop signal reached a command here: nothing more is started.
+    stopped: bool
+}
+
+/// The proof entry being calibrated.
+struct Entry {
+    pattern: str
+    run: str
+    setup: str
+    build: str
+}
+
+struct Probe {
+    file: str
+    text: str
+    pass: str
+    fail_title: str
+}
+
+const PENDING: str = "not-run"
+
+/// Far below the count at which Node drops alternatives.
+const MAX_ALTERNATIVES: u64 = 1000
+
+/// `pattern` with each `{a,b}` written out, or `.None` for a brace form this does not support:
+/// nested, unpaired, a `..` range, a group with no comma, or more than `MAX_ALTERNATIVES`.
+fn alternatives(pattern: str) -> Option<Vec<str>> {
+    let pieces = pattern.split("{")
+    let out = [pieces[0].clone()].to_vec()
+    if out[0].contains("}") { return .None }
+    for i in 1..pieces.len() {
+        let halves = pieces[i].split("}")
+        if halves.len() != 2 || !halves[0].contains(",") || halves[0].contains("..") || pieces[i - 1].ends_with("$$") {
+            return .None
+        }
+        let choices = halves[0].split(",")
+        if out.len() * choices.len() > MAX_ALTERNATIVES { return .None }
+        let next: Vec<str> = []
+        for head in out {
+            for choice in choices { next.push("$head$choice${halves[1]}") }
+        }
+        out = next
+    }
+    .Some(out)
+}
+
+/// Where `pattern` has a whole `**` segment.
+fn globstars(pattern: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let parts = pattern.split("/")
+    for i in 0..parts.len() {
+        if parts[i] == "**" { out.push(i) }
+    }
+    out
+}
+
+/// Whether `file` matches `pattern` as Node's `matchesGlob` says, or `.None` for a pattern form this
+/// does not support: literal segments, `*` within a segment, a whole `**` segment and `{a,b}` do. Two
+/// `**` with a dot name are refused, because Node's answer then depends on where the name falls.
+pub fn glob(pattern: str, file: str) -> Option<bool> needs { std.sys.Fs } {
+    if pattern.starts_with("!") || pattern.starts_with("#") { return .None }
+    let .Some(choices) = alternatives(pattern) else { return .None }
+    // Node simplifies alternatives together. Their answers stay separate only when every one has its
+    // `**` in the same places and none has a dot name beside one.
+    let dotted = false
+    let first = globstars(choices[0])
+    for choice in choices {
+        if globstars(choice) != first { return .None }
+        for part in choice.split("/") {
+            if part.starts_with(".") { dotted = true }
+        }
+    }
+    if choices.len() > 1 && dotted && first.len() > 0 { return .None }
+    let hit = false
+    for choice in choices {
+        let .Some(one) = plain_glob(choice, file) else { return .None }
+        if one { hit = true }
+    }
+    .Some(hit)
+}
+
+fn plain_glob(pattern: str, file: str) -> Option<bool> needs { std.sys.Fs } {
+    for form in ["?", "[", "]", "\\", "@(", "+(", "!(", "*("] {
+        if pattern.contains(form) { return .None }
+    }
+    // Node ignores case in wildcard segments on macOS, and `lower` knows only ASCII letters. Two other
+    // letters fold to an ASCII one: the Kelvin sign and the long s.
+    let fold = try { !std.sys.Fs.exists("/proc/self/stat")? } catch { std.sys.IoError { .. } => false }
+    let parts = pattern.split("/")
+    let globstars: u64 = 0
+    let dotted = false
+    for part in parts {
+        if part == "" || part == "." || part == ".." { return .None }
+        if part == "**" { globstars += 1 }
+        if part.starts_with(".") { dotted = true }
+        if fold && part != "**" && part.contains("*") {
+            let low = crew.onboard_record.lower(part)
+            if !part.is_ascii() || (low.contains("k") && file.contains("\u{212a}")) || (low.contains("s") && file.contains("\u{17f}")) {
+                return .None
+            }
+        }
+    }
+    if globstars > 1 && dotted { return .None }
+    .Some(path_match(parts, 0, file.split("/"), 0, fold))
+}
+
+fn path_match(parts: Vec<str>, i: u64, names: Vec<str>, j: u64, fold: bool) -> bool {
+    if i == parts.len() { return j == names.len() }
+    if parts[i] == "**" {
+        if i + 1 == parts.len() {
+            if j == names.len() { return false }
+            for k in j..names.len() {
+                if names[k].starts_with(".") { return false }
+            }
+            return true
+        }
+        if path_match(parts, i + 1, names, j, fold) { return true }
+        return j < names.len() && !names[j].starts_with(".") && path_match(parts, i, names, j + 1, fold)
+    }
+    j < names.len() && segment(parts[i].clone(), names[j].clone(), fold) && path_match(parts, i + 1, names, j + 1, fold)
+}
+
+fn segment(pattern: str, name: str, fold: bool) -> bool {
+    if !pattern.contains("*") { return pattern == name }
+    if name.starts_with(".") && !pattern.starts_with(".") { return false }
+    let p = if fold { crew.onboard_record.lower(pattern) } else { pattern.clone() }
+    let n = if fold { crew.onboard_record.lower(name) } else { name.clone() }
+    let pieces = p.split("*")
+    let first = pieces[0].clone()
+    let last = pieces[pieces.len() - 1].clone()
+    if n.len() < first.len() + last.len() || !n.starts_with(first) || !n.ends_with(last) { return false }
+    let at = first.len()
+    let end = n.len() - last.len()
+    for i in 1..pieces.len() - 1 {
+        if pieces[i] == "" { continue }
+        try {
+            let found = n.find_from(pieces[i].clone(), at)?
+            at = found + pieces[i].len()
+        } catch {
+            NotFound => return false,
+        }
+    }
+    at <= end
+}
+
+fn expand(token: str, keys: Vec<str>, values: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < token.len() {
+        let hit = false
+        if token.byte(i) == '{' {
+            for k in 0..keys.len() {
+                let name = "{${keys[k]}}"
+                if i + name.len() <= token.len() && token[i..i + name.len()].clone() == name {
+                    out.push_str(values[k].clone())
+                    i += name.len()
+                    hit = true
+                    break
+                }
+            }
+        }
+        if !hit {
+            out.push_byte(token.byte(i))
+            i += 1
+        }
+    }
+    std.sys.decode_utf8_lossy(out.view_of().to_vec())
+}
+
+/// A command's words with its `{tokens}` replaced. No shell reads them.
+pub fn words(text: str, keys: Vec<str>, values: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let at: u64 = 0
+    for ch in text.chars() {
+        let next = at + crew.readgate.utf8_len(ch)
+        if crew.readgate.is_space(ch) {
+            if at > start { out.push(expand(text[start..at].clone(), keys, values)) }
+            start = next
+        }
+        at = next
+    }
+    if at > start { out.push(expand(text[start..at].clone(), keys, values)) }
+    out
+}
+
+fn split(text: str, project_dir: str) -> Vec<str> {
+    words(text, ["projectDir"].to_vec(), [project_dir.clone()].to_vec())
+}
+
+fn command(cwd: str, argv: Vec<str>, timeout_ms: u64, budgets: Budgets, watcher: std.sys.SignalWatcher) -> crew.checks.Run
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let program = if argv.len() > 0 { argv[0].clone() } else { "" }
+    let args = if argv.len() > 0 { argv.slice(1, argv.len()) } else { [] }
+    crew.checks.run(crew.checks.Spec {
+        cwd: cwd.clone(), program, args, env: crew.checks.clean_env(), timeout_ms,
+    }, budgets.controls, watcher)
+}
+
+/// Runs a command in `tree`, and keeps the tree when its group may have survived.
+fn in_tree(mut tree: Tree, argv: Vec<str>, timeout_ms: u64, r: Runner, watcher: std.sys.SignalWatcher) -> crew.checks.Run
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let run = command(tree.root, argv, timeout_ms, r.budgets, watcher)
+    if run.unproven { tree.keep = true }
+    if run.stopped { tree.stopped = true }
+    run
+}
+
+fn scratch() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let root = crew.onboard_record.resolve("/", std.sys.Fs.resolve(if base == "" { "/tmp" } else { base })?)
+    let dir = "$root/crew-onboard-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    dir
+}
+
+/// For the worktree commands: a stop signal waits, since a killed `git worktree add` or `remove` can
+/// leave a registration behind.
+fn to_the_end(budgets: Budgets) -> Budgets {
+    let held = budgets
+    held.controls.hold_stop = true
+    held
+}
+
+/// Adds a detached worktree of `HEAD` and runs `worktreeSetup` in it. The tree joins `trees` first,
+/// so a failure still cleans it up.
+fn open(mut trees: Vec<Tree>, setup: str, r: Runner, watcher: std.sys.SignalWatcher) -> u64
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { std.sys.IoError, crew.onboard_record.Failed } {
+    let tmp = scratch()?
+    let k = trees.len()
+    trees.push(Tree { tmp: tmp.clone(), root: "$tmp/tree", added: false, keep: false, stopped: false })
+    let argv = ["git", "worktree", "add", "--detach", "--quiet", "$tmp/tree", "HEAD"].to_vec()
+    let add = command(r.checkout, argv, r.budgets.git_ms, to_the_end(r.budgets), watcher)
+    if add.unproven { trees[k].keep = true }
+    if add.status != "green" { fail crew.onboard_record.Failed { message: "worktree add: ${crew.checks.why(add)}" } }
+    trees[k].added = true
+    if std.sys.Signals.wait(watcher, .Some(0))? is .Some(_) { fail crew.onboard_record.Failed { message: "worktree add: cancelled" } }
+    if setup != "" {
+        let run = in_tree(mut trees[k], split(setup, r.project_dir), r.budgets.setup_ms, r, watcher)
+        if run.status != "green" { fail crew.onboard_record.Failed { message: "worktreeSetup: ${crew.checks.why(run)}" } }
+    }
+    k
+}
+
+/// Whether `git worktree list --porcelain -z` names `path`, or `.None` when the list is not whole.
+pub fn registered(text: str, path: str) -> Option<bool> {
+    let end = "\u{0}\u{0}"
+    if !text.ends_with(end) { return .None }
+    let found = false
+    for entry in text[0..text.len() - 2].clone().split(end) {
+        let label = entry.split("\u{0}")[0].clone()
+        if !label.starts_with("worktree /") { return .None }
+        if label == "worktree $path" { found = true }
+    }
+    .Some(found)
+}
+
+/// Removes one scratch tree. Returns why and what was kept when that is not proven. Git's
+/// registration goes first: nothing is deleted under a tree Git still lists.
+fn dispose(tree: Tree, r: Runner, watcher: std.sys.SignalWatcher) -> Option<str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let kept = tree.root.clone()
+    if tree.keep { return .Some("command cleanup unproven; kept $kept") }
+    let listed = tree.added
+    if !listed {
+        let list = command(r.checkout, ["git", "worktree", "list", "--porcelain", "-z"].to_vec(), r.budgets.git_ms, to_the_end(r.budgets), watcher)
+        let found: Option<bool> = .None
+        if list.status == "green" { found = registered(list.stdout, kept) }
+        let .Some(known) = found else {
+            return .Some("worktree registration could not be measured; kept $kept")
+        }
+        listed = known
+    }
+    if listed {
+        let argv = ["git", "worktree", "remove", "--force", "--force", kept.clone()].to_vec()
+        let removed = command(r.checkout, argv, r.budgets.git_ms, to_the_end(r.budgets), watcher)
+        if removed.status != "green" { return .Some("${crew.checks.why(removed)}; kept $kept") }
+    }
+    try {
+        std.sys.Fs.remove_tree(tree.tmp)?
+        .None
+    } catch {
+        std.sys.IoError { path, kind } => .Some("cannot remove ${crew.onboard_record.io_text(path, kind)}; kept ${tree.tmp}"),
+    }
+}
+
+fn write_probe(root: str, probe: Probe) needs { std.sys.Fs } fails { std.sys.IoError, crew.onboard_record.Failed } {
+    let path = root.clone()
+    let parts = probe.file.split("/")
+    for i in 0..parts.len() {
+        path = "$path/${parts[i]}"
+        if crew.onboard_record.entry_kind(path)? is .Some(kind) {
+            if kind is .Symlink || (i + 1 < parts.len() && !(kind is .Dir)) {
+                fail crew.onboard_record.Failed { message: "unsafe probe path" }
+            }
+        }
+    }
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? root.clone())?
+    std.sys.Fs.write(path, std.bytes.of_str(probe.text))?
+}
+
+/// The cases of the report at `path`; `.None` when there is none to read or it is not whole.
+fn report(path: str) -> Option<Vec<crew.junit.Case>> needs { std.sys.Fs } {
+    try {
+        crew.junit.cases(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// Returns why the entry is not proven, or "" when it is.
+fn calibrate(entry: Entry, i: u64, mut tree: Tree, probe: Probe, r: Runner, watcher: std.sys.SignalWatcher) -> str
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { std.sys.IoError, crew.onboard_record.Failed } {
+    if tree.keep { return "command cleanup unproven" }
+    write_probe(tree.root, probe)?
+    if entry.setup != "" {
+        let setup = in_tree(mut tree, split(entry.setup, r.project_dir), r.proof_ms, r, watcher)
+        if setup.status != "green" { return "setup: ${crew.checks.why(setup)}" }
+    }
+    let base = probe.file.split("/")
+    let stem = base[base.len() - 1].clone()
+    let dots = stem.split(".")
+    if dots.len() > 1 && !(dots.len() == 2 && dots[0] == "") {
+        stem = stem[0..stem.len() - dots[dots.len() - 1].len() - 1].clone()
+    }
+    for (side, title, expected) in [("pass", probe.pass.clone(), "green"), ("fail", probe.fail_title.clone(), "red")] {
+        let file = "${tree.tmp}/report-$i-$side.xml"
+        let keys = ["file", "title", "report", "stem", "projectDir"].to_vec()
+        let values = [probe.file.clone(), title.clone(), file.clone(), stem.clone(), r.project_dir.clone()].to_vec()
+        let run = in_tree(mut tree, words(entry.run, keys, values), r.proof_ms, r, watcher)
+        if run.status == "unmeasured" || run.status == "cancelled" { return "$side: ${crew.checks.why(run)}" }
+        let got = if report(file) is .Some(cases) { crew.junit.state(cases, title) } else { "missing" }
+        if got != expected { return "$side: expected $expected, got $got" }
+    }
+    ""
+}
+
+fn string(v: std.json.Value, key: str) -> str {
+    let .Some(value) = crew.record_json.get(v, key) else { return "" }
+    crew.record_json.text(value) ?? ""
+}
+
+/// The draft as a project without its `calibrate` probes, and the probes by entry.
+fn read_draft(draft: str) -> (std.json.Value, Vec<std.json.Value>)
+needs { std.sys.Fs } fails { crew.onboard_record.Failed } {
+    let text = try {
+        std.sys.Fs.read_text(draft)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail crew.onboard_record.Failed { message: "ENOENT: no such file or directory, open '$draft'" },
+        std.sys.IoError { kind, .. } => fail crew.onboard_record.Failed { message: "cannot read ${crew.onboard_record.io_text(draft, kind)}" },
+        std.Malformed { .. } => fail crew.onboard_record.Failed { message: "$draft is not UTF-8" },
+    }
+    let .Some(p) = crew.record_json.parse(text) else { fail crew.onboard_record.Failed { message: "$draft is not JSON" } }
+    let invalid = "invalid suite or proof"
+    let .Some(proof) = crew.record_json.get(p, "proof") else { fail crew.onboard_record.Failed { message: invalid } }
+    let .Some(raw) = crew.record_json.list(proof) else { fail crew.onboard_record.Failed { message: invalid } }
+    let probes: Vec<std.json.Value> = []
+    let entries: Vec<std.json.Value> = []
+    for e in raw {
+        let .Some(all) = crew.record_json.fields(e) else { fail crew.onboard_record.Failed { message: invalid } }
+        probes.push(crew.record_json.get(e, "calibrate") ?? std.json.Value.Null)
+        let kept: Vec<(str, std.json.Value)> = []
+        for (key, value) in all {
+            if key != "calibrate" { kept.push((key.clone(), value.clone())) }
+        }
+        entries.push(crew.record_json.object(kept))
+    }
+    let all = crew.record_json.fields(p) ?? []
+    let list = std.json.Value.Null
+    // `JSON.parse` of the encoded entries keeps their order.
+    let parts: Vec<str> = []
+    for e in entries { parts.push(crew.record_json.encode(e, 0)) }
+    if crew.record_json.parse("[${std.text.join(parts, ",")}]") is .Some(parsed) { list = parsed }
+    crew.record_json.put(mut all, "proof", list)
+    for (key, _) in all {
+        if !crew.onboard_record.project_key(key) {
+            fail crew.onboard_record.Failed { message: "unknown key ${crew.onboard_record.shown(key)}" }
+        }
+    }
+    for i in 0..entries.len() {
+        for (key, _) in crew.record_json.fields(entries[i].clone()) ?? [] {
+            if !crew.onboard_record.entry_key(key) {
+                fail crew.onboard_record.Failed { message: "unknown key proof[$i].${crew.onboard_record.shown(key)}" }
+            }
+        }
+    }
+    let project = crew.record_json.object(all)
+    if !crew.onboard_record.valid_project(project, false) { fail crew.onboard_record.Failed { message: invalid } }
+    let defect = crew.onboard_record.policy_defect(project)
+    if defect != "" { fail crew.onboard_record.Failed { message: "$draft: $defect" } }
+    (project, probes)
+}
+
+fn refuse(mut rows: Vec<Row>, message: str) {
+    if rows.len() == 0 {
+        rows.push(Row { pattern: "draft", reason: message.clone() })
+        return
+    }
+    for i in 0..rows.len() {
+        if rows[i].reason == "" || rows[i].reason == PENDING { rows[i].reason = message.clone() }
+    }
+}
+
+fn entries_of(project: std.json.Value) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    let .Some(proof) = crew.record_json.get(project, "proof") else { return out }
+    for e in crew.record_json.list(proof) ?? [] {
+        out.push(Entry {
+            pattern: string(e, "match"), run: string(e, "run"),
+            setup: string(e, "setup"), build: string(e, "build"),
+        })
+    }
+    out
+}
+
+fn probes_of(entries: Vec<Entry>, raw: Vec<std.json.Value>) -> Vec<Probe>
+needs { std.sys.Fs } fails { crew.onboard_record.Failed } {
+    let out: Vec<Probe> = []
+    for i in 0..raw.len() {
+        let c = raw[i].clone()
+        let probe = Probe {
+            file: string(c, "file"), text: string(c, "text"),
+            pass: string(c, "pass"), fail_title: string(c, "fail"),
+        }
+        let bad = "invalid calibration for ${entries[i].pattern}"
+        if !crew.onboard_record.literal_relative(probe.file) || probe.text == "" || crew.readgate.trim_space(probe.pass) == ""
+            || crew.readgate.trim_space(probe.fail_title) == "" || probe.pass == probe.fail_title {
+            fail crew.onboard_record.Failed { message: bad }
+        }
+        // The probe's own entry must be the first that claims its file.
+        let first = entries.len()
+        for k in 0..entries.len() {
+            let .Some(hit) = glob(entries[k].pattern.clone(), probe.file) else {
+                fail crew.onboard_record.Failed { message: "unsupported match pattern ${entries[k].pattern}" }
+            }
+            if hit {
+                first = k
+                break
+            }
+        }
+        if first != i { fail crew.onboard_record.Failed { message: bad } }
+        out.push(probe)
+    }
+    out
+}
+
+/// Everything that runs in scratch trees. Rows are filled as it goes.
+fn prove(project: std.json.Value, raw: Vec<std.json.Value>, mut rows: Vec<Row>, mut trees: Vec<Tree>, mut r: Runner, watcher: std.sys.SignalWatcher)
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { std.sys.IoError, crew.onboard_record.Failed } {
+    let entries = entries_of(project)
+    let probes = probes_of(entries, raw)?
+    if crew.record_json.get(project, "proofTimeoutMs") is .Some(v) {
+        r.proof_ms = (crew.record_json.integer(v) ?? 0).to_u64()
+    }
+    let setup = string(project, "worktreeSetup")
+    // The tree of each entry that builds; the others share one.
+    let built: Vec<u64> = []
+    let builds: u64 = 0
+    let red = false
+    for i in 0..entries.len() {
+        if entries[i].build == "" {
+            built.push(0)
+            continue
+        }
+        let k = open(mut trees, setup, r, watcher)?
+        built.push(k)
+        builds += 1
+        let run = in_tree(mut trees[k], split(entries[i].build.clone(), r.project_dir), r.proof_ms, r, watcher)
+        if run.status != "green" {
+            rows[i].reason = "build: ${crew.checks.why(run)}"
+            red = true
+        }
+        if trees[k].stopped { return }
+    }
+    if red { return }
+    let shared: u64 = 0
+    if entries.len() == 0 || builds != entries.len() { shared = open(mut trees, setup, r, watcher)? }
+    for i in 0..entries.len() {
+        let k = if entries[i].build == "" { shared } else { built[i] }
+        try {
+            rows[i].reason = calibrate(entries[i], i, mut trees[k], probes[i], r, watcher)?
+        } catch {
+            crew.onboard_record.Failed { message } => rows[i].reason = message,
+            std.sys.IoError { path, kind } => rows[i].reason = "io error at ${crew.onboard_record.io_text(path, kind)}",
+        }
+        if trees[k].stopped { return }
+    }
+}
+
+fn all_proven(rows: Vec<Row>) -> bool {
+    for row in rows {
+        if row.reason != "" { return false }
+    }
+    true
+}
+
+/// Calibrates the draft and, only when everything is proven and cleaned up, writes the record.
+pub fn check(checkout: str, draft: str, project_dir: str, crew_root: str, budgets: Budgets, started_ms: u64, watcher: std.sys.SignalWatcher) -> Report
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, crew.run_pid.ProbeIo } {
+    let rows: Vec<Row> = []
+    let trees: Vec<Tree> = []
+    let r = Runner { checkout: checkout.clone(), project_dir: project_dir.clone(), budgets, proof_ms: budgets.proof_ms }
+    let project = std.json.Value.Null
+    try {
+        crew.onboard_record.require_project_directory(project_dir, crew_root)?
+        let _ = crew.onboard_record.regular_file("$project_dir/project.json")?
+        let (validated, raw) = read_draft(draft)?
+        project = validated.clone()
+        for entry in entries_of(validated) { rows.push(Row { pattern: entry.pattern.clone(), reason: PENDING.clone() }) }
+        prove(validated, raw, mut rows, mut trees, mut r, watcher)?
+    } catch {
+        crew.onboard_record.Failed { message } => refuse(mut rows, message),
+        crew.onboard_record.Refusal { message, .. } => refuse(mut rows, message),
+        std.sys.IoError { path, kind } => refuse(mut rows, "io error at ${crew.onboard_record.io_text(path, kind)}"),
+    }
+    for i in 0..trees.len() {
+        if dispose(trees[i], r, watcher) is .Some(why) {
+            rows.push(Row { pattern: "cleanup", reason: "cleanup-unproven: $why" })
+        }
+    }
+    if !all_proven(rows) { return Report { green: false, rows } }
+    try {
+        // A stop that arrived during cleanup still ends the run without writing.
+        if std.sys.Signals.wait(watcher, .Some(0))? is .Some(_) { fail crew.onboard_record.Failed { message: "cancelled" } }
+        crew.onboard_record.write(project_dir, crew_root, project, started_ms, watcher)?
+    } catch {
+        crew.onboard_record.Failed { message } => refuse(mut rows, message),
+        crew.onboard_record.Refusal { message, .. } => refuse(mut rows, message),
+        std.sys.IoError { path, kind } => refuse(mut rows, "io error at ${crew.onboard_record.io_text(path, kind)}"),
+        std.Malformed { .. } => refuse(mut rows, "the project record is not UTF-8"),
+    }
+    Report { green: all_proven(rows), rows }
+}

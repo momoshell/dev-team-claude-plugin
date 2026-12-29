@@ -1,0 +1,30 @@
+namespace crew.seat_transport
+
+/// How many frames the next pump returns, or the reason it refuses the batch.
+fn pumped(mut wire: Wire, stream: str) -> str needs { std.sys.Fs } {
+    try {
+        "${pump(mut wire, stream)?.len()}"
+    } catch {
+        crew.claude.Refused { reason, .. } => reason,
+        std.sys.IoError { path, .. } => path,
+    }
+}
+
+test "a torn frame waits for its end and a batch with a bad line has no effect" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("crew-wire")?
+        defer std.r#test.TempDir.close(move dir)?
+        let stream = "${std.sys.Fs.resolve(dir.join(".")?)?}/stream.jsonl"
+        let w = wire("builder")
+        assert pumped(mut w, stream) == "0"
+        std.sys.write_text(stream, "{\"jsonrpc\":\"2.0\",\"method\":\"a\"}\n{\"jsonrpc\":\"2.0\",")?
+        assert pumped(mut w, stream) == "1"
+        assert pumped(mut w, stream) == "0"
+        std.sys.write_text(stream, "{\"jsonrpc\":\"2.0\",\"method\":\"a\"}\n{\"jsonrpc\":\"2.0\",\"id\":1}\n{\"jsonrpc\":\"2.0\",\"method\":\"b\"}\n{\"id\":2}\n")?
+        assert pumped(mut w, stream) == "acp-malformed-frame"
+    }
+}
+
+test "a shell argument keeps every byte inside one quoted word" {
+    assert shq("a b'c$$d") == r#"'a b'\''c$d'"#
+}

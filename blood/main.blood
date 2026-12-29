@@ -27,7 +27,7 @@ pub fn refuse(verb: str, no_node: bool) -> Option<u8> needs { std.sys.Stdio } {
 
 /// `bin/crew.mjs` under `CREW_HOME` when it is set and not empty, else under the nearest folder
 /// above this program that holds one.
-fn node_script() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+pub fn node_script() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process }
 fails { std.sys.IoError, std.Malformed } {
     if std.sys.Env.var_bytes("CREW_HOME") is .Some(bytes) && bytes.len() > 0 {
         let home = bytes.to_str()?
@@ -84,19 +84,106 @@ fn pass_through(verb: str) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs,
     }
 }
 
-/// Runs `lanes` or `wait`. `steps` needs the clock, so `main` calls `crew.steps.run` for it.
+/// Runs `lanes` or `wait`. `main` runs the other ported verbs itself.
 pub fn native(verb: str, args: Vec<str>) -> u8
 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, crew.run_pid.ProbeIo, crew.wait.PollSleep } {
     if verb == "lanes" { crew.lanes.run(args) } else { crew.wait.run(args) }
 }
 
-const USAGE: str = "usage: crew handshake PROGRAM [ARG...]\n       crew pi-turn MESSAGE PROGRAM [ARG...]\n       crew hook readgate|fff"
+/// `onboard` runs here. `--seats` is Node's own process, exactly as an unported verb is.
+fn onboard(no_node: bool) -> u8
+needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, crew.run_pid.ProbeIo } {
+    let argv: Vec<str> = []
+    try {
+        let raw = std.os.args_bytes()
+        for i in 1..raw.len() { argv.push(raw[i].to_str()?) }
+    } catch {
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("crew onboard: an argument is not UTF-8")
+            return 1
+        },
+    }
+    if !no_node && crew.onboard.passes_through(argv) {
+        pass_through("onboard")
+    } else {
+        crew.onboard.verb(argv, no_node, crew.calibration.Budgets.new())
+    }
+}
 
-/// `crew handshake PROGRAM [ARG...]` prints the agent's `initialize` result as one JSON line.
+const USAGE: str = "usage: crew seat-turn REQUEST.json\n       crew pi-turn MESSAGE PROGRAM [ARG...]\n       crew hook readgate|fff"
+
+/// Where the seat's launch is built from: the runtime checkout, this folder and this environment.
+fn seat_host() -> crew.claude.Host needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+fails { std.sys.IoError, crew.claude.Refused } {
+    let found = try { node_script()? } catch {
+        std.Malformed { .. } => fail crew.claude.refused("", "cannot find bin/crew.mjs: CREW_HOME is not UTF-8"),
+        _ => ?,
+    }
+    let .Some(script) = found else {
+        if std.sys.Env.var("CREW_HOME") is .Some(home) && home != "" {
+            fail crew.claude.refused("", "cannot find bin/crew.mjs under CREW_HOME '$home'")
+        }
+        fail crew.claude.refused("", "cannot find bin/crew.mjs; set CREW_HOME to the crew home")
+    }
+    let bin = "${std.path.parent_view(std.sys.Fs.resolve(script)?) ?? "/"}"
+    let home = "${std.path.parent_view(bin) ?? "/"}"
+    crew.claude.Host { home, base: std.sys.Fs.resolve(".")?, env: std.sys.Env.vars() }
+}
+
+fn refusal_line(reason: str, message: str, detail: str, usage_partial: Option<str>) -> str {
+    let extra = detail.clone()
+    if usage_partial is .Some(measured) { extra.push(",\"usage_partial\":$measured") }
+    "{\"reason\":${std.json.encode(reason)},\"message\":${std.json.encode(message)}$extra}\n"
+}
+
+/// Says so when the seat may still be running.
+fn report_teardown(outcome: str) needs { std.sys.Stdio } {
+    if outcome == "failed" || outcome == "unproven" {
+        std.sys.Stdio.eprintln("crew seat-turn: teardown $outcome: the seat's process group may still be running; its runtime is kept")
+    }
+}
+
+/// Runs the request in the file at `path` and prints the turn result, or why there is none, as one
+/// JSON line. Every shell command the agent asks about is refused until F23's check is connected.
+fn seat_turn(path: str) -> u8
+needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random }
+fails { std.sys.IoError } {
+    try {
+        let req = crew.claude.request(std.json.Value.parse(std.sys.Fs.read_text(path)?)?)?
+        let ran = crew.seat.run_acp_seat(req, seat_host()?, { _ => false })?
+        report_teardown(ran.teardown)
+        std.sys.Stdio.write_out("${ran.result}\n")?
+        0
+    } catch {
+        crew.seat.Failure { reason, message, usage_partial, detail, teardown } => {
+            report_teardown(teardown.clone())
+            std.sys.Stdio.write_out(refusal_line(reason.clone(), message.clone(), detail.clone(), usage_partial.clone()))?
+            1
+        },
+        crew.claude.Refused { reason, message, detail } => {
+            std.sys.Stdio.write_out(refusal_line(reason.clone(), message.clone(), detail.clone(), .None))?
+            1
+        },
+        std.sys.IoError { path: at, .. } => {
+            std.sys.Stdio.write_out(refusal_line("", "io error at '$at'", "", .None))?
+            1
+        },
+        std.json.Bad { at, .. } => {
+            std.sys.Stdio.write_out(refusal_line("", "the request is not JSON (byte $at)", "", .None))?
+            1
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.write_out(refusal_line("", "the request is not UTF-8", "", .None))?
+            1
+        },
+    }
+}
+
+/// `crew seat-turn REQUEST.json` runs one claude seat turn.
 /// `crew pi-turn MESSAGE PROGRAM [ARG...]` runs one turn of a pi started in RPC mode with the
 /// forwarder loaded, and prints what the turn collected as one JSON line.
 /// `crew hook readgate` and `crew hook fff` are the claude hooks of the read gate.
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc, crew.readgate.Inspect, crew.run_pid.ProbeIo, crew.wait.PollSleep } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc, crew.readgate.Inspect, crew.run_pid.ProbeIo, crew.wait.PollSleep } {
     let raw = std.os.args_bytes()
     let verb = if raw.len() > 0 { std.sys.decode_utf8_lossy(raw[0].view_of().to_vec()) } else { "" }
     if verb == "hook" {
@@ -108,41 +195,43 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
         let hook: crew.claude_readgate.Hook = if name == "fff" { .Fff } else { .Readgate }
         return crew.claude_readgate.run(hook, crew.claude_readgate.environment())
     }
-    let first: u64 = if verb == "handshake" { 1 } else if verb == "pi-turn" { 2 } else { 0 }
-    if verb == "lanes" || verb == "wait" || verb == "steps" {
+    if verb == "lanes" || verb == "wait" || verb == "pause" || verb == "steps" {
         let rest: Vec<str> = []
         for i in 1..raw.len() {
             rest.push(std.sys.decode_utf8_lossy(raw[i].view_of().to_vec()))
         }
-        return if verb == "steps" { crew.steps.run(rest) } else { native(verb, rest) }
+        if verb == "steps" { return crew.steps.run(rest) }
+        if verb == "pause" { return crew.pause.run(rest) }
+        return native(verb, rest)
     }
-    if first == 0 {
+    if verb != "seat-turn" && verb != "pi-turn" {
         let no_node = std.sys.Env.var("CREW_NO_NODE") is .Some(value) && value == "1"
+        if verb == "onboard" {
+            return provide { std.sys.ProcSys } { onboard(no_node) }
+        }
         if refuse(verb, no_node) is .Some(code) {
             return code
         }
         return provide { std.sys.ProcSys } { pass_through(verb) }
     }
     let args = std.os.args()
-    if args.len() <= first {
+    if (verb == "seat-turn" && args.len() != 2) || (verb == "pi-turn" && args.len() <= 2) {
         std.sys.Stdio.eprintln(USAGE)
         return 2
     }
-    let cmd = std.sys.argv_command(args.slice(first, args.len()))
     try {
-        if verb == "handshake" {
-            let result = crew.acp.handshake(cmd, 120000000000)?
-            std.sys.Stdio.write_out("${result.encode()}\n")?
-        } else {
-            let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
-            defer std.sys.IoChild.abort(move child)
-            let lines = crew.acp.Lines.new()
-            let t = crew.pi.turn(mut child, mut lines, args[1], std.sys.Clock.now() + 300000000000)?
-            std.sys.Stdio.write_out("{\"text\":${std.json.encode(t.text)},\"allowed\":${t.allowed},\"blocked\":${t.blocked},\"totalTokens\":${t.total_tokens},\"aborted\":${t.aborted}}\n")?
+        if verb == "seat-turn" {
+            return provide { std.sys.ProcSys } { seat_turn(args[1].clone())? }
         }
+        let cmd = std.sys.argv_command(args.slice(2, args.len()))
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        defer std.sys.IoChild.abort(move child)
+        let lines = crew.acp.Lines.new()
+        let t = crew.pi.turn(mut child, mut lines, args[1], std.sys.Clock.now() + 300000000000)?
+        std.sys.Stdio.write_out("{\"text\":${std.json.encode(t.text)},\"allowed\":${t.allowed},\"blocked\":${t.blocked},\"totalTokens\":${t.total_tokens},\"aborted\":${t.aborted}}\n")?
         0
     } catch {
-        std.sys.IoError { path, kind } => {
+        std.sys.IoError { path, .. } => {
             std.sys.Stdio.eprintln("crew $verb: io error at '$path'")
             1
         },
@@ -152,14 +241,6 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
         },
         std.Malformed { .. } => {
             std.sys.Stdio.eprintln("crew $verb: the agent wrote a line that is not UTF-8")
-            1
-        },
-        crew.acp.CallError.Closed => {
-            std.sys.Stdio.eprintln("crew handshake: the agent exited before answering initialize")
-            1
-        },
-        crew.acp.CallError.Refused => {
-            std.sys.Stdio.eprintln("crew handshake: the agent answered initialize with an error")
             1
         },
         crew.pi.TurnError.Closed => {

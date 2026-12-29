@@ -1,4 +1,4 @@
-/// The helpers `crew lanes`, `crew wait` and `crew steps` share, as `crew/lane-core.mjs` has them.
+/// The helpers the ported verbs share, as `crew/lane-core.mjs` has them.
 namespace crew.lane_core
 
 /// The largest integer JavaScript holds exactly.

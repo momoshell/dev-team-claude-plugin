@@ -1,7 +1,6 @@
-/// A read-only view of lean lanes, `~/.crew/dt-<lane>/<lane>/{crew.json,task/...}`: what
-/// `crew lanes`, `crew wait` and `crew steps` print or decide on, from `crew/lean-source.mjs`.
-/// `crew steps` reads every valid run of a lane through `all_runs`, not only the one that answers
-/// for it. Nothing here writes or follows a path the lane's own files name.
+/// A read-only view of lean lanes, `~/.crew/dt-<lane>/<lane>/{crew.json,task/...}`: what the ported
+/// verbs print or decide on, from `crew/lean-source.mjs`. Nothing here writes or follows a path the
+/// lane's own files name.
 namespace crew.lane_source
 
 /// One lane as the two verbs see it.
@@ -43,10 +42,10 @@ pub fn Source.new(home: str, inbox: bool) -> Source {
     Source { root: std.path.join(home, ".crew"), archive: std.path.join(home, ".crew-journal-archive"), inbox, probes: Map.new() }
 }
 
-struct Found {
-    lane: str
-    dir: str
-    archived: bool
+pub struct Found {
+    pub lane: str
+    pub dir: str
+    pub archived: bool
 }
 
 struct Copy {
@@ -187,6 +186,11 @@ fn resolve_in(s: Source, lane: str, archive_names: Option<Vec<str>>) -> Option<F
     .None
 }
 
+/// The copy of `lane` a verb that takes a lane name acts on: the live one, else an archived one.
+pub fn resolve(s: Source, lane: str) -> Option<Found> needs { std.sys.Fs } {
+    resolve_in(s, lane, .Some(crew.lane_core.dirs(s.archive)))
+}
+
 /// Why a lane root could not be listed.
 pub struct Unreadable {
     pub root: str
@@ -300,7 +304,7 @@ pub fn named(mut s: Source, lane: str) -> Option<Run> needs { std.sys.Fs, crew.r
     let run = if read_live(mut s, lane) is .Some(live) {
         live
     } else {
-        let .Some(found) = resolve_in(s, lane, .Some(crew.lane_core.dirs(s.archive))) else { return .None }
+        let .Some(found) = resolve(s, lane) else { return .None }
         summarize(mut s, found)
     }
     with_pause(s, mut run)
@@ -802,25 +806,28 @@ fn is_invocation(name: str) -> bool {
     true
 }
 
-/// Whether a pause was asked of the invocation the live process in `run.pid` owns.
-fn pause_asked(task: str) -> bool needs { std.sys.Fs, crew.run_pid.ProbeIo } {
-    let .Some(record) = record_at(std.path.join(task, "run.pid")) else { return false }
-    if crew.run_pid.probe(record) != .Some(true) { return false }
+/// The folder of the invocation the live process in `run.pid` owns, only while that process is
+/// proven alive.
+pub fn live_invocation(task: str) -> Option<str> needs { std.sys.Fs, crew.run_pid.ProbeIo } {
+    let .Some(record) = record_at(std.path.join(task, "run.pid")) else { return .None }
+    if crew.run_pid.probe(record) != .Some(true) { return .None }
     for name in crew.lane_core.dirs(task) {
         if !is_invocation(name) { continue }
         let dir = std.path.join(task, name)
         let .Some(owner) = crew.lane_core.read_value(std.path.join(dir, "invocation.json")) else { continue }
         if crew.lane_core.safe_uint(owner, "pid") != .Some(record.pid) { continue }
-        return !absent(std.path.join(dir, "request"))
+        return .Some(dir)
     }
-    false
+    .None
 }
 
 /// Not only running lanes: a resumed run is live before it journals its first stage.
 fn with_pause(s: Source, mut run: Run) needs { std.sys.Fs, crew.run_pid.ProbeIo } {
     if run.archived { return }
     // A live row whose copy just left is not answered from the archive.
-    if resolve_in(s, run.lane, .Some(crew.lane_core.dirs(s.archive))) is .Some(found) && !found.archived {
-        run.pause_requested = pause_asked(std.path.join(found.dir, "task"))
+    if resolve(s, run.lane) is .Some(found) && !found.archived {
+        if live_invocation(std.path.join(found.dir, "task")) is .Some(dir) {
+            run.pause_requested = !absent(std.path.join(dir, "request"))
+        }
     }
 }

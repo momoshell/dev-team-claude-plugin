@@ -1,6 +1,6 @@
 # Crew in Blood: port plan
 
-**Status (2026-12-29).** Decisions D1 to D5 are closed and phase 0 is done. The `crew` binary runs `lanes`, `wait`, `show`, `pause`, `steps`, `record-pr`, `leftovers` and `inbox` in Blood (F1 to F8). F9 runs `onboard` and the `--check` calibration in Blood; `--seats`, and the seat probe ahead of `--check`, still run in Node. F11 added `crew seat-turn` for claude seats, with the shell command check from F23; the lane loop does not use it until F14. F23 and F24 run the claude hooks `readonly`, `turn`, `scout`, `gates`, `readgate` and `fff`; no seat uses them until F29. Every other verb is passed to Node. The work is tracked in epic #2940.
+**Status (2026-12-29).** Decisions D1 to D5 are closed and phase 0 is done. The `crew` binary runs `lanes`, `wait`, `show`, `pause`, `steps`, `record-pr`, `leftovers` and `inbox` in Blood (F1 to F8). F9 runs `onboard` and the `--check` calibration in Blood; `--seats`, and the seat probe ahead of `--check`, still run in Node. F11 and F12 added `crew seat-turn` for claude and pi seats, with the shell command check from F23; the lane loop does not use it until F14. F14a runs `start` in Blood, which launches the Node loop. F14b builds the seat prompts and checks what a seat returns, for F14 to use. F23 and F24 run the claude hooks `readonly`, `turn`, `scout`, `gates`, `readgate` and `fff`; no seat uses them until F29. Every other verb is passed to Node. The work is tracked in epic #2940.
 
 This plan moves the crew runtime from Node to [Blood](https://blood-lang.org/) on the branch `integration/blood`. Node crew on `main` stays the runtime until the last phase.
 
@@ -129,7 +129,8 @@ Each row is one lane and one feature an operator can use end to end. Shared code
 |---|---|---|---|
 | F11 | A claude seat turn: start, prompt, permission answers from the read-only gate, usage row, teardown with group proof | the claude path of `acp/seat` (720), `acp-client` (371), `adapter-claude` (331), `acp/grants`, `acp/group-proof` | Each recorded claude fixture replays to the same session file rows as Node |
 | F12 | A pi seat turn through the pi bridge: Blood drives pi over its RPC mode, and the forwarder asks Blood for each permission answer, as the phase 0 spike does (`pi.blood`). The other pi extensions load as they do today | `adapter-pi` (219), `pi/pi-child` (242), `pi/acp-bridge` (154), `acp-server.ts` (395) | A recorded pi turn replays to session file rows that Node `show` reads. One command is allowed or refused the same way in a claude seat and a pi seat |
-| F13 | A muse seat turn | `adapter-muse` (95), `mcp/crew-extras` | Same launch spec as Node |
+| F13a | The seat probe behind `onboard --seats` and `--check`, for claude and pi seats | `seat-probe` (60) | For the same roster, Node and Blood print the same lines and exit alike |
+| F13 | A muse seat turn, and the muse cell of the seat probe | `adapter-muse` (95), `mcp/crew-extras` | Same launch spec as Node |
 
 ### Phase 6: the lane loop
 
@@ -178,7 +179,8 @@ A feature may start when its blockers are merged, regardless of phase.
 | F2, F9, F11, F23, F24 | F1 |
 | F3, F4, F5, F6, F7, F8 | F2 |
 | F10 | F9, F5, F23 |
-| F13 | F11, and F12 for the seat probe |
+| F13a | F9, F11, F12 |
+| F13 | F11, and F13a for the muse cell of the seat probe |
 | F12 | F11, F23, F24 and step 0.8 |
 | F14a | F2, F9 |
 | F14b | F1 |

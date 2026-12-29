@@ -1,0 +1,77 @@
+/// `crew pause <lane>`: asks a running lane to stop after its current stage, as `crew/pause.mjs`
+/// does. The loop takes the request between stages. No process is signalled, and a refused request
+/// writes nothing.
+namespace crew.pause
+
+fn refuse(lane: str, why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("crew pause: lane $lane $why")
+    1
+}
+
+fn asked(lane: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out("crew pause: lane=$lane stops after its current stage; resume it with crew finish $lane --return <file>\n")?
+        0
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("crew pause: io error at '$path'")
+            1
+        },
+    }
+}
+
+/// Removes a request whose write failed: the loop takes a request by its file being there.
+fn discard(path: str) needs { std.sys.Stdio, std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("crew pause: cannot remove $path, so the request may still take effect: ${crew.journal.error_code(kind)}"),
+    }
+}
+
+/// Writes the request into the invocation folder `dir` and reports the outcome. A second request
+/// changes nothing. A folder that is gone belongs to a run that has ended.
+pub fn request(lane: str, dir: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let path = std.path.join(dir, "request")
+    let created = false
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, 0o666)?
+        defer std.sys.Fs.close_quiet(move fd)
+        created = true
+        // Every wall-clock reading is within the years `iso_text` writes.
+        let at = crew.lane_core.iso_text(std.sys.Clock.wall().ns / 1000000) ?? ""
+        std.sys.Fs.write_all(fd, "$at\n")?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return refuse(lane, "is not running"),
+        std.sys.IoError { kind: .Exists, .. } => return asked(lane),
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("crew pause: cannot write $path: ${crew.journal.error_code(kind)}")
+            if created { discard(path) }
+            return 1
+        },
+    }
+    asked(lane)
+}
+
+/// Runs the verb on the lanes under `$HOME` and returns its exit code.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, crew.run_pid.ProbeIo } {
+    if args.len() != 1 || args[0].starts_with("-") {
+        std.sys.Stdio.eprintln("usage: crew pause <lane>")
+        return 2
+    }
+    let lane = args[0].clone()
+    let .Some(home) = crew.lane_core.home() else {
+        std.sys.Stdio.eprintln("crew pause: HOME is not set")
+        return 1
+    }
+    let source = crew.lane_source.Source.new(home, false)
+    let .Some(found) = crew.lane_source.resolve(source, lane) else { return refuse(lane, "was not found") }
+    if found.archived { return refuse(lane, "is archived") }
+    let journal = crew.journal.read(found.dir)
+    if journal.error is .Some(why) { return refuse(lane, "cannot be read: $why") }
+    for row in journal.rows {
+        if crew.lane_core.is(row, "event", "pr") { return refuse(lane, "already has a recorded PR; only the CI wait is left") }
+    }
+    let .Some(dir) = crew.lane_source.live_invocation(std.path.join(found.dir, "task")) else { return refuse(lane, "is not running") }
+    request(lane, dir)
+}

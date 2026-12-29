@@ -34,7 +34,7 @@ Run them in this folder.
 | `blood test -k TEXT` | Only the tests whose name contains TEXT. Exit 2 means none matched |
 | `blood check` and `blood lint` | Once, before returning the work. Both must be clean |
 | `blood build` | Builds the `crew` binary |
-| `blood build crew.main -o /tmp/crew-blood && node testdata/dispatch-check.mjs /tmp/crew-blood` | The dispatch gate, run by hand on a built binary. It expects `lanes` and `wait` to run natively and every other verb's malformed command line to be refused as not ported under `CREW_NO_NODE=1`, so porting a verb adds it to `PORTED` there. `onboard` is ported but stays off that list: under `CREW_NO_NODE=1` it refuses `--check`, `--seats` and malformed arguments, and runs plain `onboard`. It also runs one `seat-turn` against `testdata/seat-replay.mjs` |
+| `blood build crew.main -o /tmp/crew-blood && node testdata/dispatch-check.mjs /tmp/crew-blood` | The dispatch gate, run by hand on a built binary. It expects the verbs in its `PORTED` list to run natively and every other verb's malformed command line to be refused as not ported under `CREW_NO_NODE=1`, so porting a verb adds it to that list. `onboard` is ported but stays off the list: under `CREW_NO_NODE=1` it refuses `--check`, `--seats` and malformed arguments, and runs plain `onboard`. It also runs one `seat-turn` against `testdata/seat-replay.mjs` |
 
 `npm test` at the repository root runs `blood check` and every Blood test through `test/blood.test.mjs`. It fails when a Blood test fails, is refused or is missing, and when `blood` is not installed. It does not run the dispatch gate.
 

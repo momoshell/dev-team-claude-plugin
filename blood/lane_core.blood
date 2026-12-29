@@ -1,4 +1,4 @@
-/// The helpers `crew lanes` and `crew wait` share, as `crew/lane-core.mjs` has them.
+/// The helpers `crew lanes`, `crew wait` and `crew pause` share, as `crew/lane-core.mjs` has them.
 namespace crew.lane_core
 
 /// The largest integer JavaScript holds exactly.
@@ -182,6 +182,11 @@ fn pad(n: i64, width: u64) -> str {
 /// The row's time as `toISOString` writes it. An invalid time is unknown.
 pub fn row_time(row: std.json.Value) -> Option<str> {
     let .Some(ms) = journal_ms(row) else { return .None }
+    iso_text(ms)
+}
+
+/// Epoch milliseconds as `toISOString` writes them, for the years 0 to 9999.
+pub fn iso_text(ms: i64) -> Option<str> {
     let day = ms / 86400000
     if ms - day * 86400000 < 0 { day -= 1 }
     if day < std.time.CIVIL_MIN_DAY || day > std.time.CIVIL_MAX_DAY { return .None }

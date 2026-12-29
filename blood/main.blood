@@ -195,7 +195,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
         let hook: crew.claude_readgate.Hook = if name == "fff" { .Fff } else { .Readgate }
         return crew.claude_readgate.run(hook, crew.claude_readgate.environment())
     }
-    if verb == "lanes" || verb == "wait" || verb == "pause" || verb == "steps" || verb == "record-pr" {
+    if verb == "lanes" || verb == "wait" || verb == "pause" || verb == "steps" || verb == "record-pr" || verb == "leftovers" {
         let rest: Vec<str> = []
         for i in 1..raw.len() {
             rest.push(std.sys.decode_utf8_lossy(raw[i].view_of().to_vec()))
@@ -203,6 +203,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
         if verb == "steps" { return crew.steps.run(rest) }
         if verb == "pause" { return crew.pause.run(rest) }
         if verb == "record-pr" { return crew.record_pr.run(rest) }
+        if verb == "leftovers" { return crew.leftovers.run(rest) }
         return native(verb, rest)
     }
     if verb != "seat-turn" && verb != "pi-turn" {

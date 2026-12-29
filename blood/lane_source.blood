@@ -109,7 +109,7 @@ fn copy_at(base: str, holder: str, name: str, archived: bool) -> Copy {
 }
 
 /// Live lanes and their sibling archives come first, followed by the newest closeout archive.
-fn candidates(s: Source, lane: str, archive_names: Vec<str>) -> Vec<Copy> needs { std.sys.Fs } {
+fn candidates(s: Source, lane: str, archive_names: Vec<str>, by_journal: bool) -> Vec<Copy> needs { std.sys.Fs } {
     let out: Vec<Copy> = []
     let prefix = "$lane.archive-"
     let roots: Vec<str> = [s.root.clone(), s.archive.clone()].to_vec()
@@ -122,7 +122,7 @@ fn candidates(s: Source, lane: str, archive_names: Vec<str>) -> Vec<Copy> needs 
                 let dir = std.path.join(std.path.join(roots[r], name), lane)
                 let path = std.path.join(dir, "task/journal.jsonl")
                 let at: Option<f64> = .None
-                if crew.lane_core.within(roots[r], dir) && crew.lane_core.within(dir, path) { at = crew.journal.first_row_at(path) }
+                if by_journal && crew.lane_core.within(roots[r], dir) && crew.lane_core.within(dir, path) { at = crew.journal.first_row_at(path) }
                 outer.push(Outer { name: name.clone(), at, suffix })
             }
             outer.sort_by(newer)
@@ -177,7 +177,7 @@ fn resolve_in(s: Source, lane: str, archive_names: Option<Vec<str>>) -> Option<F
     if !name_like(lane, false) { return .None }
     let copies: Vec<Copy> = []
     if archive_names is .Some(names) {
-        copies = candidates(s, lane, names)
+        copies = candidates(s, lane, names, true)
     } else {
         copies.push(Copy { base: s.root.clone(), dir: std.path.join(std.path.join(s.root, "dt-$lane"), lane), archived: false })
     }
@@ -271,12 +271,55 @@ pub fn all_runs(s: Source) -> Vec<AnyRun> needs { std.sys.Fs } fails { Unreadabl
     let out: Vec<AnyRun> = []
     for lane in names.lanes {
         if !name_like(lane.clone(), false) { continue }
-        for copy in candidates(s, lane, names.archive) {
+        for copy in candidates(s, lane, names.archive, true) {
             let .Some(spec) = valid(lane, copy.base, copy.dir) else { continue }
             let .Some(real) = real_path(copy.dir) else { continue }
             if seen.contains(real) { continue }
             seen.push(real.clone())
             out.push(AnyRun { lane: lane.clone(), dir: copy.dir.clone(), archived: copy.archived, spec })
+        }
+    }
+    out
+}
+
+/// An archived copy of a lane, whatever it holds. `path` is `dir` with its links followed.
+pub struct Archived {
+    pub lane: str
+    pub dir: str
+    pub path: str
+    pub tier: Option<str>
+}
+
+/// The tier of the lane's spec, which an archive may lack.
+fn spec_tier(path: str, lane: str) -> Option<str> needs { std.sys.Fs } {
+    let file = std.path.join(path, "task/lean.json")
+    if !crew.lane_core.within(path, file) { return .None }
+    try {
+        if !(std.sys.Fs.stat(std.sys.Fs.resolve(file)?)?.kind is .File) { return .None }
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let .Some(spec) = crew.lane_core.read_value(file) else { return .None }
+    if !crew.lane_core.is(spec, "id", lane) { return .None }
+    crew.lane_core.text(spec, "tier")
+}
+
+/// Every distinct archived copy, with or without a spec or members.
+pub fn archived_copies(s: Source) -> Vec<Archived> needs { std.sys.Fs } fails { Unreadable } {
+    let names = all_names(s)?
+    let seen: Vec<str> = []
+    for lane in names.lanes {
+        if real_path(std.path.join(std.path.join(s.root, "dt-$lane"), lane)) is .Some(live) { seen.push(live) }
+    }
+    let out: Vec<Archived> = []
+    for lane in names.lanes {
+        for copy in candidates(s, lane, names.archive, false) {
+            if !copy.archived || !crew.lane_core.is_dir(copy.dir) || !crew.lane_core.within(copy.base, copy.dir) { continue }
+            let .Some(path) = real_path(copy.dir) else { continue }
+            if seen.contains(path) { continue }
+            seen.push(path.clone())
+            let tier = spec_tier(path, lane)
+            out.push(Archived { lane: lane.clone(), dir: copy.dir.clone(), path, tier })
         }
     }
     out

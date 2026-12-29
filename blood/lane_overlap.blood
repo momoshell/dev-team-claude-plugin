@@ -183,7 +183,10 @@ fails { std.sys.IoError } {
         for node in found {
             let key = if number == 0 {
                 let n = crew.record_json.integer(at(node, "number")) ?? 0
-                if n > 0 && !text(node, "headRefName").is_empty() { "$n" } else { "" }
+                // A PR whose fork is gone has a null head repository; any other shape is unreadable.
+                let from = at(node, "headRepository")
+                let sound = if from.is_null() { crew.seat_value.has(node, "headRepository") } else { repo_name(text(from, "nameWithOwner")) }
+                if n > 0 && !text(node, "headRefName").is_empty() && sound { "$n" } else { "" }
             } else { relative(text(node, "path")) ?? "" }
             if key.is_empty() || !seen.insert(key) { defect = "invalid or repeated entries" } else { nodes.push(node.clone()) }
         }
@@ -211,7 +214,7 @@ fails { std.sys.IoError } {
 /// The text of a regular file that, links followed, lies inside `dir`.
 fn read_inside(dir: str, path: str) -> Option<str> needs { std.sys.Fs } {
     try {
-        if std.sys.Fs.stat(crew.lane_core.real(path)?)?.kind is .Dir || !crew.lane_core.within(dir, path) { return .None }
+        if !(std.sys.Fs.stat(crew.lane_core.real(path)?)?.kind is .File) || !crew.lane_core.within(dir, path) { return .None }
         .Some(crew.lane_core.read_lossy(path)?)
     } catch { std.sys.IoError { .. } => .None }
 }
@@ -264,7 +267,7 @@ fn recorded_scope(task: str, lane: str, rows: Vec<std.json.Value>) -> (str, Vec<
         for (k, v) in recorded { if k == n { row = v.clone() } }
         if row.is_null() { return ("$file has no planner journal row", []) }
         let parsed = at(row, "parsed")
-        if !text(row, "error").is_empty() || crew.seat_value.items(at(row, "defects")).len() > 0 || text(parsed, "status") != "done" { continue }
+        if crew.seat_value.truthy(at(row, "error")) || crew.seat_value.items(at(row, "defects")).len() > 0 || text(parsed, "status") != "done" { continue }
         let held = crew.record_json.parse(read_inside(task, "$task/$file") ?? "") ?? std.json.Value.Null
         let options = crew.seat_protocol.Options { archived: true, prior: .Null, outward_review: false, outward_ids: .None }
         if text(held, "id") != "$lane.planner.$n" || !same(parsed, held) || crew.seat_protocol.validate("planner", held, options).defects.len() > 0 {
@@ -409,9 +412,11 @@ pub fn find(spec: std.json.Value, planned: Vec<str>, budgets: Budgets) -> Found
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
 fails { std.sys.IoError } {
     let s = State { timeout_ms: budgets.command_timeout_ms, scope: [], matches: [], unreadable: [] }
+    let invalid = false
     for name in planned {
-        if relative(name) is .Some(path) { s.scope.push(path) } else { s.warn("accepted plan scope", "contains a path that is not repo-relative or is not readable as UTF-8") }
+        if relative(name) is .Some(path) { s.scope.push(path) } else { invalid = true }
     }
+    if invalid { s.warn("accepted plan scope", "contains a path that is not repo-relative or is not readable as UTF-8") }
     let cwd = text(spec, "cwd")
     let (has_repo, said) = repository(s.timeout_ms, cwd)?
     let repo = if has_repo { said.clone() } else { "" }

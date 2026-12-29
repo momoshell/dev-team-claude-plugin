@@ -662,13 +662,13 @@ pub fn pr_body(spec: std.json.Value, purpose: str, how: str, subject: str, notes
 /// Node's `checkMeasurements`: what the lane measured, for the PR and the commit.
 fn measurements(run: Run) -> Vec<str> {
     let out: Vec<str> = []
+    let tested = crew.seat_value.items(run.tests).len() > 0
+    if mechanical(run) && !tested { out.push("- proof: none, mechanical lane, not reviewed") }
     if !run.suite_line.is_empty() {
         out.push(if run.pre_rebase.is_empty() { run.suite_line.clone() } else { run.suite_line.replace("- Suite:", "- Suite on pre-rebase commit ${run.pre_rebase}:") })
     }
     for line in run.earlier_reruns { out.push(line.clone()) }
-    if mechanical(run) {
-        out.push(if crew.seat_value.items(run.tests).len() > 0 { "- Review: none, mechanical lane, not reviewed." } else { "- proof: none, mechanical lane, not reviewed" })
-    }
+    if mechanical(run) && tested { out.push("- Review: none, mechanical lane, not reviewed.") }
     out
 }
 
@@ -690,7 +690,7 @@ fails { std.sys.IoError } {
     }
     let body = "Source: ${std.json.encode(text(run.lane.spec, "source"))}"
     let said = measurements(run)
-    if said.len() > 0 { body.push("\n\n${std.text.join(said, "\n")}") }
+    if said.len() > 0 { body.push("\n\n## Measurements\n${std.text.join(said, "\n")}") }
     let message = crew.publish.message(run.subject, body, closes(run.lane.spec))
     match crew.publish.commit(run.checkout, run.passed, head, message) {
         .Commit { head } => {

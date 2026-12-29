@@ -315,13 +315,18 @@ const stopped = (lane, got, reason, turns) => {
   stopped(lane, got, 'timeout', 'planner builder')
   assert.equal(got.checks.length, 1, got.context)
 }
+// A green suite that changed the tree is not what would be committed.
+{
+  const lane = world('suite-dirty')
+  stopped(lane, ran(lane, { suite: { command: 'touch', args: ['made.txt'] } }), 'dirty-worktree', 'planner builder')
+}
 // Mechanical: no planner or reviewer, the builder's subject, one repair turn.
 {
   const lane = world('mech-green')
   const got = ran(lane, { tier: 'mechanical', ...suite('red-once') })
   assert.equal(got.result.reason, null, got.context)
   assert.equal(got.turns, 'builder builder', got.context)
-  assert.match(lane.git(lane.origin, 'log', '-1', '--format=%B', 'lane'), /^feat\(greet\): greet by hand\n[^]*not reviewed/)
+  assert.match(lane.git(lane.origin, 'log', '-1', '--format=%B', 'lane'), /^feat\(greet\): greet by hand\n[^]*\n## Measurements\n- proof: none, mechanical lane, not reviewed\n- Suite: green;/)
   assert.match(got.made(), /not reviewed/)
 }
 {

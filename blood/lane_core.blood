@@ -159,11 +159,27 @@ pub fn days(year: i64, month: i64, day: i64) -> Option<i64> {
     }
 }
 
-/// Milliseconds since the epoch of an ISO 8601 date or date and time.
+/// Milliseconds since the epoch of an ISO 8601 date or date and time. A year outside 0 to 9999 has a sign
+/// and six digits, as `toISOString` writes it.
 // shortcut: a time with no zone is read as UTC, and the other formats `Date.parse` takes are unknown.
 // Every journal writer records epoch milliseconds or `toISOString` text.
 pub fn iso_ms(s: str) -> Option<i64> {
+    if byte_is(s, 0, '+') || byte_is(s, 0, '-') {
+        let .Some(year) = digits(s, 1, 6) else { return .None }
+        if byte_is(s, 0, '+') { return iso_in(year, "0000${s[7..s.len()]}") }
+        return if year == 0 { .None } else { iso_in(-year, "0000${s[7..s.len()]}") }
+    }
     let .Some(year) = digits(s, 0, 4) else { return .None }
+    iso_in(year, s)
+}
+
+/// `s` with its year, the first four characters, given. `.None` outside the times a Node `Date` holds.
+fn iso_in(year: i64, s: str) -> Option<i64> {
+    let .Some(ms) = iso_at(year, s) else { return .None }
+    if ms < -8640000000000000 || ms > 8640000000000000 { .None } else { .Some(ms) }
+}
+
+fn iso_at(year: i64, s: str) -> Option<i64> {
     let .Some(month) = digits(s, 5, 2) else { return .None }
     let .Some(day) = digits(s, 8, 2) else { return .None }
     if !byte_is(s, 4, '-') || !byte_is(s, 7, '-') { return .None }

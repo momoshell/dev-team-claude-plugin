@@ -1,0 +1,301 @@
+/// What the `serve` subscription watches: one stamp of each lane folder's journals, compared after the
+/// operating system names a change there. Nothing is scanned on a timer.
+namespace crew.serve_watch
+
+/// The lane an outer folder `dt-<lane>` holds; an archived folder's name may end `.archive-N`.
+pub fn lane_of(outer: str, archived: bool) -> Option<str> {
+    if !outer.starts_with("dt-") { return .None }
+    let name = outer[3..outer.len()].clone()
+    if archived {
+        let cut = name.split(".archive-")
+        if cut.len() == 2 && crew.lane_core.all_digits(cut[1]) && !cut[1].starts_with("0") {
+            let head = cut[0].clone()
+            name = head
+        }
+    }
+    if !crew.lane_source.is_lane(name) { return .None }
+    .Some(name)
+}
+
+/// The identity, size and times of every journal the lane folder `base/outer` holds; empty when none.
+pub fn stamp(base: str, outer: str, archived: bool) -> str needs { std.sys.Fs } {
+    let .Some(lane) = lane_of(outer, archived) else { return "" }
+    let folder = std.path.join(base, outer)
+    let out = ""
+    for entry in crew.lane_core.dirs(folder) {
+        if entry != lane && !entry.starts_with("$lane.archive-") { continue }
+        // As the lane listing: a folder that resolves outside the root is not a lane.
+        if !crew.lane_core.within(base, std.path.join(folder, entry)) { continue }
+        let task = std.path.join(folder, "$entry/task")
+        try {
+            if !(std.sys.Fs.lstat(task)?.kind is .Dir) { continue }
+            let found = std.sys.Fs.lstat(std.path.join(task, "journal.jsonl"))?
+            if found.kind is .File {
+                out = "$out$entry:${found.dev}:${found.inode}:${found.len}:${found.modified.ns}:${found.changed.ns};"
+            }
+        } catch {
+            // A lane may not have its journal yet.
+            std.sys.IoError { .. } => continue,
+        }
+    }
+    out
+}
+
+/// The stamps of the lane folders under the live root and the archive, and the lanes changed since the
+/// last `take`.
+pub struct Stamps {
+    pub root: str
+    pub archive: str
+    seen: Map<str, str>
+    pending: Vec<str>
+}
+
+pub fn Stamps.new(root: str, archive: str) -> Stamps {
+    Stamps { root: root.clone(), archive: archive.clone(), seen: Map.new(), pending: [] }
+}
+
+/// Stamps one lane folder again, and marks its lane when the stamp differs.
+pub fn Stamps.check(mut s: Stamps, outer: str, archived: bool) needs { std.sys.Fs } {
+    let .Some(lane) = lane_of(outer, archived) else { return }
+    let base = if archived { s.archive.clone() } else { s.root.clone() }
+    let now = stamp(base, outer, archived)
+    let key = if archived { "a/$outer" } else { "l/$outer" }
+    let before = s.seen.lookup(key) ?? ""
+    if now == before { return }
+    if now == "" {
+        let _ = s.seen.remove(key)
+    } else {
+        s.seen.insert(key, now)
+    }
+    if !s.pending.contains(lane) { s.pending.push(lane) }
+}
+
+/// Checks every lane folder of one root, the ones that have gone included.
+pub fn Stamps.rescan(mut s: Stamps, archived: bool) needs { std.sys.Fs } {
+    let base = if archived { s.archive.clone() } else { s.root.clone() }
+    let prefix = if archived { "a/" } else { "l/" }
+    let names = crew.lane_core.dirs(base)
+    for key in s.seen.keys() {
+        if key.starts_with(prefix) {
+            let outer = key[2..key.len()].clone()
+            if !names.contains(outer) { s.check(outer, archived) }
+        }
+    }
+    for outer in names {
+        s.check(outer, archived)
+    }
+}
+
+/// A change the watch named. A path outside both roots says nothing.
+pub fn Stamps.changed(mut s: Stamps, path: str) needs { std.sys.Fs } {
+    for archived in [false, true] {
+        let base = if archived { s.archive.clone() } else { s.root.clone() }
+        if !path.starts_with("$base/") { continue }
+        let rest = path[base.len() + 1..path.len()].clone()
+        let parts = rest.split("/")
+        let outer = parts[0].clone()
+        s.check(outer, archived)
+    }
+}
+
+/// The lanes marked since the last call.
+pub fn Stamps.take(mut s: Stamps) -> Vec<str> {
+    let out = s.pending.clone()
+    s.pending = []
+    out
+}
+
+const FIRST_WAIT: u64 = 1000000000
+const LAST_WAIT: u64 = 60000000000
+
+/// The watch of one root: whether it is there, the id it is attached as, refused, and when to try again.
+struct Side {
+    present: bool
+    id: Option<u32>
+    refused: bool
+    at: u64
+    wait: u64
+}
+
+fn side() -> Side {
+    Side { present: false, id: .None, refused: false, at: 0, wait: FIRST_WAIT }
+}
+
+/// What one subscription does and when. Times are the monotonic clock in nanoseconds; the caller does the
+/// watching and says what came of it.
+pub struct Schedule {
+    pub stamps: Stamps
+    live: Side
+    kept: Side
+    catch_up: Option<u64>
+    due: Option<u64>
+    lanes: Vec<str>
+    /// The watch's error count already answered for.
+    errors: u64
+    blind: bool
+    rearm_at: Option<u64>
+    rearm_wait: u64
+    /// When to open a watch again after it could not be opened.
+    open_at: u64
+    open_wait: u64
+    unopened: bool
+}
+
+fn doubled(wait: u64) -> u64 { if wait * 2 > LAST_WAIT { LAST_WAIT } else { wait * 2 } }
+
+pub fn Schedule.new(root: str, archive: str, now: u64) -> Schedule {
+    // The watch can miss a write made just after it was installed.
+    Schedule { stamps: Stamps.new(root, archive), live: side(), kept: side(), catch_up: .Some(now + FIRST_WAIT), due: .None, lanes: [], errors: 0, blind: false, rearm_at: .None, rearm_wait: FIRST_WAIT, open_at: 0, open_wait: FIRST_WAIT, unopened: false }
+}
+
+/// Holds nothing to be told, no batch waiting and no catch-up, and keeps no stamp of a lane: one may
+/// be gone from disk long before another subscription.
+pub fn Schedule.disable(mut s: Schedule) {
+    s.stamps = Stamps.new(s.stamps.root, s.stamps.archive)
+    s.catch_up = .None
+    s.due = .None
+    s.lanes = []
+}
+
+/// The next subscription on this schedule: nothing the last one had waiting, its catch-up included,
+/// carries over.
+pub fn Schedule.enable(mut s: Schedule, root: str, archive: str, now: u64) {
+    s = Schedule.new(root, archive, now)
+}
+
+/// Whether to open a watch now.
+pub fn Schedule.may_open(s: Schedule, now: u64) -> bool { now >= s.open_at }
+
+/// No watch could be opened. Returns what to report, once.
+pub fn Schedule.open_failed(mut s: Schedule, now: u64) -> Option<str> {
+    let before = s.unopened
+    s.unopened = true
+    s.open_at = now + s.open_wait
+    s.open_wait = doubled(s.open_wait)
+    if before { .None } else { .Some("cannot watch the journals; trying again") }
+}
+
+/// A watch is open. Returns what to report.
+pub fn Schedule.open_ok(mut s: Schedule) -> Option<str> {
+    if !s.unopened { return .None }
+    s.unopened = false
+    s.open_wait = FIRST_WAIT
+    .Some("watching the journals again")
+}
+
+/// Whether to attach a root's watch now. A root that has gone is looked at once more.
+pub fn Schedule.wants(mut s: Schedule, archived: bool, present: bool, now: u64) -> bool needs { std.sys.Fs } {
+    let was = if archived { s.kept.present } else { s.live.present }
+    if !present {
+        if was {
+            if archived { s.kept = side() } else { s.live = side() }
+            s.stamps.rescan(archived)
+        }
+        return false
+    }
+    if archived {
+        s.kept.present = true
+        s.kept.id is .None && now >= s.kept.at
+    } else {
+        s.live.present = true
+        s.live.id is .None && now >= s.live.at
+    }
+}
+
+/// Whether a root is attached. The caller attaches it again on every pass: the watch gives the same id
+/// while it still holds the folder, and a new one when the folder was replaced.
+pub fn Schedule.holds(s: Schedule, archived: bool) -> bool {
+    if archived { s.kept.id is .Some(_) } else { s.live.id is .Some(_) }
+}
+
+/// What the attach came to, with the watch's error count before and after it. Returns what to report.
+pub fn Schedule.attached(mut s: Schedule, archived: bool, id: Option<u32>, before: u64, after: u64, now: u64) -> Option<str> needs { std.sys.Fs } {
+    let root = if archived { "archive" } else { "live root" }
+    let held = if archived { s.kept.id } else { s.live.id }
+    let refused = if archived { s.kept.refused } else { s.live.refused }
+    let wait = if archived { s.kept.wait } else { s.live.wait }
+    if id is .Some(_) && id == held { return .None }
+    let next = if id is .Some(_) {
+        Side { present: true, id, refused: false, at: 0, wait: FIRST_WAIT }
+    } else {
+        Side { present: true, id, refused: true, at: now + wait, wait: doubled(wait) }
+    }
+    if archived { s.kept = next } else { s.live = next }
+    if id is .None {
+        // Only what this refusal added is answered here; folders not taken stay for `partial`.
+        s.errors += after - before
+        if refused { return .None }
+        return .Some("cannot watch the journals of the $root; trying again")
+    }
+    s.stamps.rescan(archived)
+    if refused { .Some("watching the journals of the $root again") } else { .None }
+}
+
+/// The watch has stopped working: both roots are attached again, to a new one, after a wait. Returns
+/// what to report.
+pub fn Schedule.broke(mut s: Schedule, cause: str, now: u64) -> str {
+    s.live = Side { present: s.live.present, id: .None, refused: false, at: now + FIRST_WAIT, wait: FIRST_WAIT }
+    s.kept = Side { present: s.kept.present, id: .None, refused: false, at: now + FIRST_WAIT, wait: FIRST_WAIT }
+    s.errors = 0
+    s.blind = false
+    s.rearm_at = .None
+    s.rearm_wait = FIRST_WAIT
+    "journal watch error: $cause; watching again"
+}
+
+/// Folders below a root that the watch could not take. Returns whether to re-arm the watch now, and what
+/// to report.
+pub fn Schedule.partial(mut s: Schedule, errors: u64, now: u64) -> (bool, Option<str>) {
+    if errors > s.errors {
+        let note: Option<str> = if s.blind { .None } else { .Some("part of the journals cannot be watched; trying again") }
+        s.errors = errors
+        s.blind = true
+        s.rearm_at = .Some(now + s.rearm_wait)
+        s.rearm_wait = doubled(s.rearm_wait)
+        return (false, note)
+    }
+    if s.rearm_at is .Some(at) {
+        if now < at { return (false, .None) }
+        s.rearm_at = .None
+        return (true, .None)
+    }
+    // A refused root is not watched either.
+    if !s.blind || s.live.refused || s.kept.refused { return (false, .None) }
+    s.blind = false
+    s.rearm_wait = FIRST_WAIT
+    (false, .Some("watching all the journals again"))
+}
+
+/// Stamps both roots as they are now; only later changes are told.
+pub fn Schedule.begin(mut s: Schedule) needs { std.sys.Fs } {
+    s.stamps.rescan(false)
+    s.stamps.rescan(true)
+    let _ = s.stamps.take()
+}
+
+/// Takes the paths the watch named, or a loss of them, and returns the lanes to tell now: batched over
+/// 250 ms, with one catch-up of the live root a second after the subscription.
+pub fn Schedule.turn(mut s: Schedule, changed: Vec<str>, lost: bool, now: u64) -> Vec<str> needs { std.sys.Fs } {
+    for path in changed {
+        s.stamps.changed(path)
+    }
+    if lost {
+        s.stamps.rescan(false)
+        s.stamps.rescan(true)
+    }
+    if s.catch_up is .Some(at) && now >= at {
+        s.catch_up = .None
+        s.stamps.rescan(false)
+    }
+    for lane in s.stamps.take() {
+        if !s.lanes.contains(lane) { s.lanes.push(lane.clone()) }
+        if s.due is .None { s.due = .Some(now + 250000000) }
+    }
+    let out: Vec<str> = []
+    if s.due is .Some(at) && now >= at {
+        s.due = .None
+        out = s.lanes.clone()
+        s.lanes = []
+    }
+    out
+}

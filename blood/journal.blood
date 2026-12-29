@@ -60,6 +60,8 @@ pub struct Read {
     pub lines: Vec<u64>
     /// The line of the first row that was counted as skipped.
     pub first_skipped: Option<u64>
+    /// The line of every row that was counted as skipped.
+    pub skipped_lines: Vec<u64>
     pub error: Option<str>
 }
 
@@ -127,7 +129,7 @@ fn object_in(line: str) -> Option<std.json.Value> {
 /// outside the lane is not read.
 pub fn read(dir: str) -> Read needs { std.sys.Fs } {
     let path = std.path.join(dir, "task/journal.jsonl")
-    let out = Read { rows: [], skipped: 0, lines: [], first_skipped: .None, error: .None }
+    let out = Read { rows: [], skipped: 0, lines: [], first_skipped: .None, skipped_lines: [], error: .None }
     try {
         if !crew.lane_core.within(dir, path) {
             let _ = std.sys.Fs.stat(crew.lane_core.real(path)?)?
@@ -143,6 +145,7 @@ pub fn read(dir: str) -> Read needs { std.sys.Fs } {
                 out.lines.push(number)
             } else {
                 out.skipped += 1
+                out.skipped_lines.push(number)
                 if out.first_skipped is .None { out.first_skipped = .Some(number) }
             }
         }

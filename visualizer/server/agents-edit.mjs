@@ -1,6 +1,6 @@
-// Proposes one-line edits to a crew/agents/<role>.md frontmatter field. Pure: it reads
-// nothing and writes nothing; the caller supplies the file text and applies the diff.
-import { AGENT_ROLES, TIERS, parseAgent } from '../../crew/protocols.mjs'
+// Proposes one-line edits to a crew/agents/<role>.md frontmatter field. It reads nothing and
+// writes nothing; the caller supplies the file text and the parser, and applies the diff.
+import { AGENT_ROLES, TIERS } from './crew-values.mjs'
 import { unifiedDiff } from './diff.mjs'
 
 const FIELDS = ['model', 'effort']
@@ -13,7 +13,7 @@ function refused(refusals) {
 
 const roleRefusal = (role) => ({ code: 'unknown_role', message: `unknown role ${JSON.stringify(role)}: role is one of ${AGENT_ROLES.join(', ')}` })
 
-export function proposeAgentEdit({ agentText, agentPath, readError = null, role, tier = null, field, value } = {}) {
+export async function proposeAgentEdit({ parseAgent, agentText, agentPath, readError = null, role, tier = null, field, value } = {}) {
   if (typeof agentText !== 'string') {
     if (!AGENT_ROLES.includes(role)) return refused([roleRefusal(role)])
     const where = agentPath || `crew/agents/${role}.md`
@@ -25,7 +25,7 @@ export function proposeAgentEdit({ agentText, agentPath, readError = null, role,
   if (tier === null && typeof value !== 'string') return refused([{ code: 'bad_value', message: `${field} needs a string value; only a tier override can be cleared` }])
   if (value !== null && (typeof value !== 'string' || /[\r\n]/.test(value))) return refused([{ code: 'bad_value', message: 'value must be a single-line string or null' }])
 
-  const original = parseAgent(agentText)
+  const original = await parseAgent(agentText)
   if (original.defects.length) return refused(original.defects.map((message) => ({ code: 'agent_defect', message })))
   if (original.fields.name !== role || original.fields.role !== role) {
     return refused([{ code: 'agent_mismatch', message: `name and role are both ${role}, the filename; found name ${original.fields.name}, role ${original.fields.role}` }])
@@ -65,9 +65,8 @@ export function proposeAgentEdit({ agentText, agentPath, readError = null, role,
   } else lines[index] = `${text}${eol(index)}`
   const afterText = lines.join('\n')
 
-  const editedDefects = parseAgent(afterText).defects
-  if (editedDefects.length) return refused(editedDefects.map((message) => ({ code: 'agent_defect', message })))
-  const edited = parseAgent(afterText).fields
+  const { fields: edited, defects } = await parseAgent(afterText)
+  if (defects.length) return refused(defects.map((message) => ({ code: 'agent_defect', message })))
   const landed = tier === null ? edited[field] : (edited.tiers?.[tier]?.[field] ?? null)
   if (landed !== value) return refused([{ code: 'bad_value', message: `value ${JSON.stringify(value)} does not round-trip through the frontmatter (read back ${JSON.stringify(landed)})` }])
 

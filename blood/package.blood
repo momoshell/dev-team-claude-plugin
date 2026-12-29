@@ -7,4 +7,7 @@ Package {
     // `std.os.Libc`, the admission lock's socket calls through it and the gates hook's
     // execute-permission check need the capability to be declared.
     ffi: Ffi { symbols: [] }
+    // The visualizer subscription watches lane journals with the first-party `watch` package.
+    deps: [Dep { name: "watch", source: .Blood, caps: [.Clock, .Env, .Fs], allow_ffi: true }]
+    grants: [Grant { via: ["watch", "walk"], caps: [.Env, .Fs], allow_ffi: true }]
 }

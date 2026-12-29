@@ -196,6 +196,13 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
         }
         return provide { std.sys.ProcSys } { crew.bridges.claude.hook.run(name) }
     }
+    if verb == "serve" {
+        let rest: Vec<str> = []
+        for i in 1..raw.len() {
+            rest.push(std.sys.decode_utf8_lossy(raw[i].view_of().to_vec()))
+        }
+        return provide { std.tasks.PoolTasks, std.sys.ProcSys } { crew.serve.run(rest) }
+    }
     if verb == "lanes" || verb == "wait" || verb == "pause" || verb == "steps" || verb == "record-pr" || verb == "leftovers" || verb == "inbox" || verb == "show" || verb == "ci-checks" {
         let rest: Vec<str> = []
         for i in 1..raw.len() {

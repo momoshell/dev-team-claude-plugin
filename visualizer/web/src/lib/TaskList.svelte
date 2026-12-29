@@ -50,7 +50,7 @@
   let selectedPeer = $derived(remotes.find((remote) => machine === `remote:${remote.name}`))
   // A selected machine with no rows because it was not read has no counts: zero would claim it has no tasks.
   let unread = $derived(scoped.length ? null
-    : machine === 'local' && localCount == null ? { title:'This machine is unavailable', detail:'Its lane list could not be read.' }
+    : (!federated || machine === 'all' || machine === 'local') && localCount == null ? { title:'This machine is unavailable', detail:'Its lane list could not be read.' }
     : selectedPeer?.readable === null ? { title:`${selectedPeer.name} is loading`, detail:'Its tasks appear once the read finishes.' }
     : selectedPeer?.readable === false ? { title:`${selectedPeer.name} is unavailable`, detail:`${selectedPeer.absent}. Refresh once it is reachable, or choose another machine.` }
     : null)

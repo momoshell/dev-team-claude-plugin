@@ -1,0 +1,27 @@
+namespace crew.skill_map
+
+fn checked(text: str, root: str, strict: bool) -> bool needs { std.sys.Fs } fails { std.json.Bad } {
+    valid(std.json.Value.parse(text)?, root, strict)
+}
+
+test "a skill map is checked for shape, and strictly for its skill files" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("crew-skill-map")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        std.sys.Fs.make_dir_all(std.path.join(root, "skills/a"))?
+        std.sys.write_text(std.path.join(root, "skills/a/SKILL.md"), "a")?
+        let good = r#"{"version":1,"exempt":["docs/**"],"rules":[{"when":{"roles":["builder"]},"skills":["dev-team:a"]}]}"#
+        assert checked(good, root, true)?
+        let absent = good.replace("dev-team:a", "dev-team:b")
+        assert !checked(absent, root, true)?
+        assert checked(absent, root, false)?
+        assert !checked(good.replace("docs/**", "docs/?"), root, false)?
+        assert !checked(good.replace("docs/**", "a/../b"), root, false)?
+        assert !checked(good.replace("dev-team:a", "dev-team:a#ref"), root, false)?
+        assert !checked(good.replace("\"version\":1", "\"version\":2"), root, false)?
+        assert !checked(good.replace("\"skills\":", "\"delivery\":\"inline\",\"skills\":"), root, false)?
+        assert !checked(good.replace("[\"builder\"]", "[]"), root, false)?
+        assert !checked(r#"{"version":1,"exempt":["a"],"rules":[]}"#, root, false)?
+    }
+}

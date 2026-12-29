@@ -360,6 +360,12 @@ function seatTurn(doubles) {
 
 function spikes() {
   const env = { CREW_NO_NODE: '1' }
+  // `serve` answers without Node, refuses other arguments, and ends when its input does.
+  for (const args of [['serve'], ['serve', '--crew-root'], ['serve', '--root', scratch]]) refusal(run(binary, args, { env }), 2, /^usage: crew serve --crew-root <dir>/)
+  assert.equal(String(run(binary, ['serve', '--crew-root', join(scratch, 'none')], { env, input: '' }).stdout), '')
+  const served = run(binary, ['serve', '--crew-root', join(scratch, 'none')], { env, input: '{"id":1,"method":"identify","params":{}}\n' })
+  assert.equal(served.status, 0, String(served.stderr))
+  assert.equal(String(served.stdout), '{"id":1,"result":{"lean":false}}\n')
   for (const args of [['seat-turn'], ['seat-turn', 'a', 'b'], ['pi-turn', 'hello']]) {
     const out = run(binary, args, { env })
     assert.equal(out.status, 2)

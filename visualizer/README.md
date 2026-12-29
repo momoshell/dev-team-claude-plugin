@@ -8,13 +8,23 @@ server with `npm run viz:serve` (or pass `--port`, `--host`, `--crew-root`,
 | --- | --- |
 | `DEVTEAM_VIZ_PORT` | `4488`. Accepts `0` to let the OS pick a port, or `1`–`65535` for a fixed port. |
 | `DEVTEAM_CREW_ROOT` | `~/.crew` |
+| `DEVTEAM_CREW_BIN` | `crew` on `PATH`. The crew binary the server starts. |
 | `DEVTEAM_VIZ_CHECKOUT` | The current working directory. `crew viz` passes it to the server unless the variable is already set. |
 | `DEVTEAM_VIZ_REMOTES` | Unset. Comma-separated `name=url` pairs naming other machines, such as `hall=http://127.0.0.1:4489`. |
 | `DEVTEAM_VIZ_LINK` | Unset. A shell command the server runs while it is up, such as the SSH tunnel to a remote. |
 | `DEVTEAM_VIZ_PROJECTS` | Unset. Comma-separated `owner/repo=Name:colour` entries naming and colouring projects. |
 
-`crew/lean-source.mjs` and `server/journal-source.mjs` read task journals and
-seat sessions from disk. The board does not list lanes known only to the old
+The server reads no lane itself. It starts `crew serve`, the binary built from
+`blood/`, and asks it for task journals and seat sessions; `blood/README.md`
+lists the messages. The binary is `DEVTEAM_CREW_BIN`, else `crew` on `PATH`.
+The `crew` command installed today is the Node launcher `bin/crew.mjs`, which
+cannot serve. Build the binary with `blood build crew.main -o <path>` in
+`blood/` and set `DEVTEAM_CREW_BIN=<path>`.
+While it is missing, ends or answers unreadably, the routes that need it answer
+503 with the reason, `/api/health` adds `crew_unavailable`, the board drops its
+local rows, and the server starts it again after a growing wait.
+`/api/skill-library` is the exception: it still answers 200 with the skills, and
+gives the outage in `map_error`. The board does not list lanes known only to the old
 ledger. A value the server cannot read is `null` with a reason. Archiving an
 open journal or detecting a dead process does not establish the end time.
 
@@ -113,15 +123,16 @@ Registered routes: `/api/sessions`, `/api/journal`,
 `/api/agents/propose`, `/api/health`, `/api/stream` and `/api/inbox`.
 
 The board shows required CI checks from the lane journal, not from GitHub.
-`/api/stream` watches live and archived lane journals. If a root watch cannot
-be installed, the server logs the failure and tries watching its parent. If
-an active watch errors, the server logs it and tries to restore the watch.
-About one second after the first client subscribes, the server checks the live
-root once for writes the watch may have missed. It does not scan the archive
-for this catch-up. With auto-refresh on, the board still polls 30 seconds
-after a read when no notice arrives and the page is visible.
+`/api/stream` relays the binary's notices for live and archived lane journals,
+and says when the binary is lost or back. While a stream is open, it is back
+only once it holds the subscription again. A root that does not exist yet is
+looked for by name until it appears. About one second after the first client
+subscribes, the live root is checked once for writes the watch may have missed.
+With auto-refresh on, the board still polls 30 seconds after a read when no
+notice arrives and the page is visible.
 With `DEVTEAM_VIZ_REMOTES` set, the stream also relays journal notices from
-each remote. The server reconnects to a remote's stream after a refusal, close
+each remote, and says when a remote's crew binary is lost or back: the board
+drops that machine's rows alone. The server reconnects to a remote's stream after a refusal, close
 or 60 seconds of silence, and logs one line when the stream fails. Changes
 missed while it is down appear at the next poll.
 `/api/health` reports `loaded_commit` and `current_commit` for the visualizer's

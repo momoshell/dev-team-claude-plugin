@@ -250,7 +250,7 @@ fn stop_facts(reason: str, row: std.json.Value) -> Vec<str> needs { std.sys.Cloc
     facts
 }
 
-struct Turn {
+pub struct Turn {
     file: str
     id: str
     rel: str
@@ -259,7 +259,7 @@ struct Turn {
     retry: f64
 }
 
-fn turn_order(a: Turn, b: Turn) -> std.Ordering {
+pub fn turn_order(a: Turn, b: Turn) -> std.Ordering {
     if a.turn < b.turn { return .Less }
     if a.turn > b.turn { return .Greater }
     if a.rank < b.rank { return .Less }
@@ -269,7 +269,7 @@ fn turn_order(a: Turn, b: Turn) -> std.Ordering {
     std.text.cmp(a.file, b.file)
 }
 
-fn decimal(s: str) -> f64 {
+pub fn decimal(s: str) -> f64 {
     try {
         std.num.parse_f64(s)?
     } catch {
@@ -595,7 +595,7 @@ fn has(members: Vec<Member>, name: str) -> bool {
     false
 }
 
-fn lean_member(cell: std.json.Value) -> std.json.Value {
+pub fn lean_member(cell: std.json.Value) -> std.json.Value {
     let seat = std.json.object()
     seat.push("agent", get(cell, "agent") ?? std.json.Value.Null)
     seat.push("model", get(cell, "model") ?? std.json.Value.Null)

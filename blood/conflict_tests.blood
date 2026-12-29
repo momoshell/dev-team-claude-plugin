@@ -1,0 +1,73 @@
+namespace crew.conflict
+
+/// Runs `script` in `dir` and returns its trimmed output.
+fn sh(dir: str, script: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command("sh")
+    for arg in ["-c", "cd '$dir' && $script"] { std.sys.arg(mut command, arg) }
+    let ran = std.sys.Process.run_status(command)?
+    ran.stdout.trim().clone()
+}
+
+test "a prediction names a clean or conflicting merge and changes neither HEAD, index nor worktree" {
+    provide { std.sys.Host } { provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let root = std.test.TempDir.path(dir).clone()
+        let work = "$root/work"
+        let _ = sh(root, "git init -q --bare origin.git && git clone -q origin.git work 2>/dev/null && cd work && git config user.name t && git config user.email t@example.invalid && git checkout -q -b trunk && echo a > a && git add a && git commit -qm base && git push -q origin trunk && git checkout -q -b lane && echo theirs > a && git commit -qam theirs && git push -q origin lane:trunk && git reset -q --hard HEAD~1")?
+        let at = crew.publish.Checkout { cwd: work.clone(), task_dir: root.clone(), branch: "lane", base: "trunk" }
+        let _ = sh(work, "echo c > c && git add c")?
+        let state = "git rev-parse HEAD; git status --porcelain; git diff --cached"
+        let before = sh(work, state)?
+        assert std.json.encode(predict(at, sh(work, "git write-tree")?)).contains("\"result\":\"clean\"")
+        assert sh(work, state)? == before
+        let _ = sh(work, "echo mine > a && git add a")?
+        let dirty = sh(work, state)?
+        let found = std.json.encode(predict(at, sh(work, "git write-tree")?))
+        assert found.contains("\"result\":\"conflict\"") && found.contains("\"conflicts\":[\"a\"]")
+        assert sh(work, state)? == dirty
+        assert std.json.encode(predict(at, "nope")).contains("\"reason\":\"invalid-input\"")
+    } }
+}
+
+fn why(resolved: Resolved) -> str {
+    match resolved {
+        .Stopped { why, .. } => why.reason(),
+        .Done { .. } => "done",
+        .Unproven { .. } => "unproven",
+    }
+}
+
+test "a second turn is only for a moved base, turns end at three, and an undo restores the checkout or says it did not" {
+    provide { std.sys.Host } { provide { std.sys.ProcSys, std.sys.Signals.Test, std.os.Libc } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let root = std.test.TempDir.path(dir).clone()
+        let before = sh(root, "git init -q -b lane && git config user.name t && git config user.email t@example.invalid && echo a > a && git add a && git commit -qm base && git rev-parse HEAD")?
+        let at = crew.publish.Checkout { cwd: root.clone(), task_dir: root.clone(), branch: "lane", base: "trunk" }
+        let lane = crew.lean_turn.Lane { spec: .Null, root: root.clone(), id: "lane", cwd: root.clone(), task_dir: root.clone(), tier: "build", journal: "$root/.git/journal.jsonl" }
+        let tried: Vec<Turns> = [Turns { taken: MAX_TURNS, base: "x", progressed: 0 }, Turns { taken: 1, base: "onto", progressed: 0 }].to_vec()
+        for turns in mut tried {
+            let ended = resolve(mut lane, at, mut turns, "onto", "a", .Null)?
+            assert why(ended) == "rebase-conflict"
+        }
+        let state = "git rev-parse HEAD; git status --porcelain; git diff --cached"
+        let clean = sh(root, state)?
+        let _ = sh(root, "echo b > a && git commit -qam later && echo c > a && git add a && echo d > stray")?
+        assert undo(mut lane, at, before)
+        assert sh(root, state)? == clean
+        // Another branch is checked out: nothing is reset.
+        let _ = sh(root, "git checkout -q -b other && echo e > a")?
+        assert !undo(mut lane, at, before)
+        assert sh(root, "cat a")? == "e"
+        // A reset that fails is reported, and the edit is left.
+        let _ = sh(root, "git checkout -q lane 2>/dev/null; printf '#!/bin/sh\\ncase \"$$*\" in *reset*) exit 1 ;; esac\\nexec git \"$$@\"\\n' > .git/git-double && chmod +x .git/git-double")?
+        let broken = crew.publish.Checkout { cwd: root.clone(), task_dir: root.clone(), branch: "lane", base: "trunk", git: "$root/.git/git-double" }
+        assert !undo(mut lane, broken, before)
+        assert sh(root, "cat a")? == "e"
+        // So is a clean that fails after the reset.
+        let _ = sh(root, "printf '#!/bin/sh\\ncase \"$$1\" in clean) exit 1 ;; esac\\nexec git \"$$@\"\\n' > .git/git-double && echo d > stray")?
+        assert !undo(mut lane, broken, before)
+        assert sh(root, "cat stray")? == "d"
+    } }
+}

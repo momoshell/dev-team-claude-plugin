@@ -321,7 +321,7 @@ fn brief_path(lane: Lane) -> str {
 }
 
 /// Runs the seat once over `prompt`, recording the prompt and turn rows of its session file.
-fn run_once(lane: Lane, seat: Seated, role: str, turn_id: str, stem: str, prompt: str, return_path: str, plan_path: str) -> Ran
+fn run_once(lane: Lane, seat: Seated, role: str, turn_id: str, stem: str, prompt: str, return_path: str, plan_path: str, early: bool) -> Ran
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
 fails { std.sys.IoError } {
     let dir = "${lane.task_dir}/lean/$role"
@@ -333,7 +333,7 @@ fails { std.sys.IoError } {
         prompt: .Some(prompt.clone()), session_file: session.clone(), turn_id: turn_id.clone(),
         return_path: return_path.clone(), brief_text: crew.lane_core.text(lane.spec, "brief"),
         plan_path: plan_path.clone(), brief_path: brief_path(lane),
-        partial_return_eligible: role == "builder" && lane.tier != "mechanical", binaries: crew.record_json.object([]),
+        partial_return_eligible: early && role == "builder" && lane.tier != "mechanical", binaries: crew.record_json.object([]),
     }
     let result: std.json.Value = .Null
     let failure: Option<str> = .None
@@ -522,7 +522,7 @@ fails { std.sys.IoError, Unseated } {
     let started = std.sys.Clock.now()
     loop {
         if role == "builder" && before.is_none() { before = crew.publish.snapshot(checkout(lane)) }
-        let ran = run_once(lane, seat, role, turn_id, stem, prompt, return_path, text(request, "planPath"))?
+        let ran = run_once(lane, seat, role, turn_id, stem, prompt, return_path, text(request, "planPath"), crew.record_json.boolean(at(request, "partialReturnEligible")) != .Some(false))?
         let refused = at(ran.result, "refusal")
         let message = text(refused, "errorMessage")
         let kind = crew.provider_retry.kind(text(refused, "errorKind"), message)
@@ -548,7 +548,12 @@ fails { std.sys.IoError, Unseated } {
         let accepted = read.error.is_empty() && read.defects.is_empty()
         seat_row(mut lane, stage, seat, role, turn_id, ran, crew.lane_core.text(read.envelope, "status"), seconds, changed)
         let turn_error: std.json.Value = if ran.failure is .Some(w) { crew.record_json.object([("code", at(refused, "code")), ("message", string(w))].to_vec()) } else { .Null }
-        row(mut lane, "envelope", .Some(stage.clone()), [("role", string(role)), ("id", string(turn_id)), ("returnPath", string(return_path)), ("parsed", read.envelope.clone()), ("dropped", strings(read.dropped.clone())), ("defects", strings(read.defects.clone())), ("error", if read.error.is_empty() { .Null } else { string(read.error) }), ("turnError", turn_error)].to_vec())
+        let seen: Vec<(str, std.json.Value)> = [("role", string(role)), ("id", string(turn_id)), ("returnPath", string(return_path)), ("parsed", read.envelope.clone()), ("dropped", strings(read.dropped.clone())), ("defects", strings(read.defects.clone())), ("error", if read.error.is_empty() { .Null } else { string(read.error) }), ("turnError", turn_error)].to_vec()
+        // `crew finish` takes a conflict return for the build only when it is marked.
+        if accepted && text(read.envelope, "status") == "done" && crew.record_json.boolean(at(request, "conflictFollowUp")) == .Some(true) {
+            seen.push(("conflictFollowUp", .Bool { value: true }))
+        }
+        row(mut lane, "envelope", .Some(stage.clone()), seen)
         if accepted { return Turned { envelope: .Some(read.envelope.clone()), stop: .None } }
         before = .None
         started = std.sys.Clock.now()

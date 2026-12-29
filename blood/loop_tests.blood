@@ -12,13 +12,13 @@ fn ending_of(events: Vec<Event>) -> Ending {
 }
 
 test "a lane out of builder rounds stops lead-unavailable and takes no event after its ending" {
-    // plan, fetch, rebase, then a build the fast check keeps sending back.
-    let events: Vec<Event> = [Event.Passed, Event.Passed, Event.Passed, Event.Passed, Event.Rework, Event.Passed, Event.Rework].to_vec()
+    // plan, fetch, rebase, a build and its base refresh, then a build the fast check keeps sending back.
+    let events: Vec<Event> = [Event.Passed, Event.Passed, Event.Passed, Event.Passed, Event.Passed, Event.Rework, Event.Passed, Event.Passed, Event.Rework].to_vec()
     assert ending_of(events) is .Stopped { why } && why.reason() == "lead-unavailable"
     let rows = table()
     let stopped = State { at: .Build, planned: 1, built: 1, reviewed: 0, ending: .Stopped { why: .NoProgress } }
     assert step(rows, Rounds {}, stopped, .Passed).is_none()
-    for name in ["proof", "second-review", "outward-check", "lead", "recheck", "ci"] {
+    for name in ["proof", "second-review", "outward-check", "lead"] {
         assert verification().contains("- $name: not run (step-not-ported)")
     }
 }

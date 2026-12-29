@@ -437,7 +437,7 @@ test "a commit message keeps issue tokens to its closes lines" {
 }
 
 test "three ref-lock fetch failures stop after the third attempt" {
-    provide { std.sys.Host } { provide { std.sys.ProcSys, std.sys.Signals.Test } {
+    provide { std.sys.Host } { provide { std.sys.ProcSys, std.sys.Signals.Test, std.sys.Clock.Test } {
         let dir = std.test.TempDir.new()?
         defer std.test.TempDir.close(move dir) ?? ()
         let root = std.test.TempDir.path(dir).clone()
@@ -445,5 +445,106 @@ test "three ref-lock fetch failures stop after the third attempt" {
         let locked = with_git(at, root, "echo \"$$1\" >> '$root/git.log'; echo 'error: cannot lock ref' >&2; exit 1")?
         assert !fetch(locked)
         assert sh(root, "cat git.log")? == "fetch\nfetch\nfetch"
+        // One second, then two.
+        assert std.sys.Clock.Test.reading() == 3000000000
+    } }
+}
+
+test "a repair is pushed only as one checked commit on the published head, and its body is read back" {
+    provide { std.sys.Host } { provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let root = std.test.TempDir.path(dir).clone()
+        let at = with_gh(checkout(root)?, root, "case \"$$2\" in edit) exit 0 ;; view) cat '$root/body'; exit 0 ;; esac")?
+        let _ = sh(at.cwd, "git push -q origin lane && echo fix > c && git add c && git commit -qm fix")?
+        let parent = sh(at.cwd, "git rev-parse HEAD^")?
+        let sha = head(at) ?? ""
+        let tree = sh(at.cwd, "git rev-parse 'HEAD^{tree}'")?
+        std.sys.write_text("$root/body", "{\"body\":\"other\"}")?
+        assert push_repair(at, sha, sha, tree, 1, "text") is .Some((why, _)) && why.reason() == "push-unmeasured"
+        assert sh(at.cwd, "git ls-remote origin refs/heads/lane")?.starts_with(parent)
+        // A tree other than the checked one is refused as well.
+        assert push_repair(at, sha, parent, parent, 1, "text") is .Some((why, _)) && why.reason() == "push-unmeasured"
+        assert push_repair(at, sha, parent, tree, 1, "text") is .Some((why, _)) && why.reason() == "pr-unmeasured"
+        assert sh(at.cwd, "git ls-remote origin refs/heads/lane")?.starts_with(sha)
+        assert push_repair(at, sha, parent, tree, 1, "text") is .Some((why, _)) && why.reason() == "push-unmeasured"
+    } }
+}
+
+fn labelled(found: Option<Vec<(str, std.json.Value)>>) -> str {
+    let .Some(fields) = found else { return "added" }
+    std.json.encode(crew.record_json.object(fields))
+}
+
+test "a wave label is added to a PR, created when missing, and a failure is one row" {
+    provide { std.sys.Host } { provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let root = std.test.TempDir.path(dir).clone()
+        let at = checkout(root)?
+        let pr = Pr { number: 7, url: "https://github.com/o/r/pull/7" }
+        let added = "echo '[{\"name\":\"kept\"},{\"name\":\"wave:one\"}]'"
+        let missing = "echo 'HTTP 404' >&2; exit 1"
+        // Present, missing then created, a lost create race, and an add nothing confirms.
+        let cases = [("echo '{}'", "exit 0", added.clone()), (missing.clone(), "exit 0", added.clone()), (missing.clone(), "exit 1", added.clone()), ("echo '{}'", "exit 0", "echo '[]'")]
+        let said: Vec<str> = []
+        for (lookup, create, add) in cases {
+            script("$root/gh-label", "case \"$$4\" in\n*/labels/wave*) $lookup ;;\n*/issues/*) $add ;;\n*) $create ;;\nesac")?
+            let doubled = Checkout { cwd: at.cwd.clone(), task_dir: at.task_dir.clone(), branch: "lane", base: "trunk", gh: "$root/gh-label" }
+            said.push(labelled(apply_wave_label(doubled, Pr { number: pr.number, url: pr.url.clone() }, "one")))
+        }
+        assert said[0] == "added" && said[1] == "added" && said[2] == "added"
+        assert said[3].contains("\"operation\":\"add\"")
+    } }
+}
+
+test "a commit or push whose effect cannot be read back is never claimed" {
+    provide { std.sys.Host } { provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let root = std.test.TempDir.path(dir).clone()
+        let at = with_gh(checkout(root)?, root, "")?
+        let _ = sh(at.cwd, "echo changed > a")?
+        let parent = head(at) ?? ""
+        let tree = snapshot(at) ?? ""
+        // The ref moves and git still reports failure.
+        let late = with_git(at, root, "case \"$$1 $$4\" in 'update-ref '?*) git \"$$@\"; exit 1 ;; esac")?
+        assert commit(late, tree, parent, "feat: x") is .Refused { why, .. } && why.reason() == "commit-failed"
+        assert head(at) == .Some(parent.clone())
+        let slow = Checkout { cwd: at.cwd.clone(), task_dir: at.task_dir.clone(), branch: "lane", base: "trunk", command_ms: 300, git: with_git(at, root, "case \"$$1\" in symbolic-ref) exec sleep 5 ;; esac")?.git }
+        assert commit(slow, tree, head(at) ?? "", "feat: x") is .Refused { .. }
+        let _ = sh(at.cwd, "git reset -q --hard && echo mine > c && git add c && git commit -qm mine")?
+        let blind = with_git(at, root, "case \"$$1\" in ls-remote) exit 1 ;; esac")?
+        let doubled = Checkout { cwd: at.cwd.clone(), task_dir: at.task_dir.clone(), branch: "lane", base: "trunk", git: blind.git.clone(), gh: at.gh.clone() }
+        assert unopened(publish(doubled, head(at) ?? "", "feat: x", "body")) == "push-unmeasured"
+    } }
+}
+
+test "an invalid ref or an empty HEAD commits and rebases nothing" {
+    provide { std.sys.Host } { provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let root = std.test.TempDir.path(dir).clone()
+        let at = checkout(root)?
+        let bad = Checkout { cwd: at.cwd.clone(), task_dir: at.task_dir.clone(), branch: "lane", base: "no..such" }
+        assert rebase(bad) is .Refused { .. }
+        let _ = sh(at.cwd, "git checkout -q --orphan empty && git rm -rqf .")?
+        let empty = Checkout { cwd: at.cwd.clone(), task_dir: at.task_dir.clone(), branch: "empty", base: "trunk" }
+        assert commit(empty, "0", "0", "feat: x") is .Refused { .. }
+        assert rebase(empty) is .Refused { .. }
+        assert sh(at.cwd, "git rev-parse --verify -q HEAD || echo none")? == "none"
+    } }
+}
+
+test "an ignored file that collides past a long listing still refuses the rebase" {
+    provide { std.sys.Host } { provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let root = std.test.TempDir.path(dir).clone()
+        let at = checkout(root)?
+        let _ = sh(at.cwd, "echo '*.tmp' > .git/info/exclude && long=$$(printf '%0200d' 0) && for i in $$(seq 1 6000); do : > a$$long$$i.tmp; done && echo precious > zz.tmp && git clone -q -b trunk ../origin.git ../other && cd ../other && echo base > zz.tmp && git add -f zz.tmp && git -c user.name=t -c user.email=t@example.invalid commit -qm tmp && git push -q origin trunk")?
+        assert fetch(at)
+        assert refusal(rebase(at)).0 == "dirty-worktree"
+        assert sh(at.cwd, "cat zz.tmp")? == "precious"
     } }
 }

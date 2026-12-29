@@ -42,10 +42,32 @@ function act(prompt) {
       while (!existsSync(task + '/trapped')) spawnSync('sleep', ['0.02'])
       process.exit(3)
     }
+    // A conflict turn: finish the rebase the way the prompt names it, keeping the lane's line.
+    const onto = /git log HEAD\\.\\.([0-9a-f]{40})/.exec(prompt)?.[1]
+    // resolved-silent is asked again after the rebase: it leaves an edit half made, then commits it.
+    if (mode === 'resolved-silent' && prompt.includes('"rebase-resolved"')) {
+      writeFileSync(work + '/more.txt', 'more')
+      if (nth === 3) return void envelope({ summary: 'half' }, 'insufficient')
+      spawnSync('sh', ['-c', 'git add -A && git commit -qm more'], { cwd: work })
+      return void envelope({ summary: 'resolved', tests: [], notes: 'kept both' })
+    }
+    if ((mode.startsWith('resolved') || mode === 'late-conflict') && onto) {
+      spawnSync('sh', ['-c', 'git rebase ' + onto + ' || { echo hello both > a.txt && git add a.txt && GIT_EDITOR=true git rebase --continue; }'], { cwd: work })
+      if (mode === 'resolved-escalate') envelope({ summary: 'stuck', question: 'which?' }, 'escalate')
+      else if (mode === 'resolved-silent') envelope({ summary: 'stuck' }, 'escalate')
+      else if (mode === 'resolved-gap') envelope({ summary: 'half', gap: 'the plan misses a file' }, 'insufficient')
+      else envelope({ summary: 'resolved', tests: [], notes: 'kept both' })
+      return
+    }
+    // A conflict turn that leaves the rebase undone and asks.
+    if (mode === 'conflict-escalate' && onto) return void envelope({ summary: 'stuck', question: 'which?' }, 'escalate')
     writeFileSync(work + '/a.txt', 'hello ' + nth + '\\n')
+    if (mode.startsWith('late-lock')) spawnSync('sh', ['-c', 'sed -i s/^one$/ours/ package-lock.json'], { cwd: work })
     const sh = (line) => spawnSync('sh', ['-c', line], { cwd: work })
     if (mode === 'rework' && nth === 2) writeFileSync(work + '/late.txt', 'late\\n')
-    if (mode === 'conflict' || mode === 'moved-base') sh('git clone -q -b trunk ../origin.git ../other && cd ../other && echo theirs > ' + (mode === 'conflict' ? 'a.txt' : 'b.txt') + ' && git add -A && git commit -qm theirs && git push -q origin trunk')
+    if (mode === 'symlink-kept' || (mode === 'symlink' && nth === 1)) sh('ln -sfn a.txt link')
+    if (mode === 'symlink' && nth === 2) sh('rm link')
+    if (['conflict', 'conflict-escalate', 'resolved', 'resolved-escalate', 'resolved-silent', 'resolved-gap', 'moved-base', 'ci-moved'].includes(mode)) sh('git clone -q -b trunk ../origin.git ../other && cd ../other && echo theirs > ' + (mode.endsWith('moved-base') || mode === 'ci-moved' ? 'b.txt' : 'a.txt') + ' && git add -A && git commit -qm theirs && git push -q origin trunk')
     if (mode === 'stray-protected') sh('mkdir -p guard && echo x > guard/x')
     if (mode === 'taken') sh('git push -q origin $(git commit-tree -p HEAD -m other HEAD^{tree}):refs/heads/lane')
     if (mode === 'commits') { spawnSync('git', ['add', '-A'], { cwd: work }); spawnSync('git', ['commit', '-qm', 'seat'], { cwd: work }) }
@@ -56,6 +78,11 @@ function act(prompt) {
     if (mode === 'stop-returned') { ready(); return 'hold' }
   } else {
     if (mode === 'stray') writeFileSync(work + '/stray.txt', 'x')
+    // The base moves after the refresh and the prediction, so only the publication recheck sees it.
+    if (['late-base', 'late-conflict', 'absorbed'].includes(mode)) spawnSync('sh', ['-c', 'git clone -q -b trunk ../origin.git ../other && cd ../other && ' + (mode === 'absorbed' ? 'echo hello 1 > a.txt' : mode === 'late-conflict' ? 'echo theirs > a.txt' : 'echo theirs > b.txt') + ' && git add -A && git commit -qm theirs && git push -q origin trunk'], { cwd: work })
+    if (mode.startsWith('late-lock') && nth === 1) spawnSync('sh', ['-c', 'git clone -q -b trunk ../origin.git ../other && cd ../other && sed -i s/^nine$/theirs/ package-lock.json && git commit -qam theirs && git push -q origin trunk'], { cwd: work })
+    // The base moves again during the lock-only review: the commit is published where it is.
+    if (mode === 'late-lock' && nth === 2) spawnSync('sh', ['-c', 'cd ../other && echo again > b.txt && git add -A && git commit -qm again && git push -q origin trunk'], { cwd: work })
     // What the prescribed command shows this reviewer.
     const [, tree] = /changed since tree ([0-9a-f]{40})/.exec(prompt) ?? []
     if (tree) writeFileSync(task + '/delta', spawnSync('git', ['diff', '--name-status', tree], { cwd: work, encoding: 'utf8' }).stdout)
@@ -102,8 +129,8 @@ if (how === 'contended') {
 
 const seat = { agent: 'claude', model: 'anthropic/m', effort: 'low', advisor: null }
 
-function world(mode) {
-  const root = join(scratch, mode)
+function world(mode, name = mode) {
+  const root = join(scratch, name)
   const [origin, work, home, bin] = ['origin.git', 'work', 'home', 'bin'].map((name) => join(root, name))
   // Where `crew start` puts a lane, so both runtimes' readers find it.
   const task = join(home, '.crew/dt-lane/lane/task')
@@ -111,6 +138,28 @@ function world(mode) {
   const gh = `#!/usr/bin/env node
 const { appendFileSync, existsSync, readFileSync, writeFileSync } = require('node:fs')
 const args = process.argv.slice(2), open = ${JSON.stringify(join(root, 'pr.json'))}
+if (${JSON.stringify(mode.startsWith('ci-'))}) {
+  const { execFileSync } = require('node:child_process')
+  const root = ${JSON.stringify(root)}, mode = ${JSON.stringify(mode)}, url = 'https://github.com/o/r/pull/1'
+  const head = () => execFileSync('git', ['-C', root + '/origin.git', 'rev-parse', 'lane'], { encoding: 'utf8' }).trim()
+  const say = (value) => process.stdout.write(typeof value === 'string' ? value : JSON.stringify(value))
+  const rerun = existsSync(root + '/rerun')
+  appendFileSync(root + '/gh.log', JSON.stringify(args) + '\\n')
+  if (args[1] === 'list' && args[0] === 'pr') say(existsSync(open) ? readFileSync(open, 'utf8') : '[]')
+  else if (args[1] === 'create') { writeFileSync(root + '/first', head()); writeFileSync(open, JSON.stringify([{ number: 1, url, state: 'OPEN', headRefName: 'lane', baseRefName: 'trunk', isCrossRepository: false }])) }
+  else if (args[1] === 'edit') writeFileSync(root + '/body', args[args.indexOf('--body') + 1])
+  else if (args[1] === 'graphql') {
+    const oid = head(), first = readFileSync(root + '/first', 'utf8')
+    const red = mode === 'ci-base-red' || (mode === 'ci-repair' && oid === first) || (mode === 'ci-environment' && !rerun)
+    const job = rerun ? 8 : 7
+    say({ data: { repository: { pullRequest: { headRefOid: oid, baseRefName: 'trunk', state: 'OPEN', mergeable: 'MERGEABLE', commits: { nodes: [{ commit: { oid, statusCheckRollup: { contexts: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ __typename: 'CheckRun', name: 'test', status: mode === 'ci-timeout' ? 'IN_PROGRESS' : 'COMPLETED', conclusion: mode === 'ci-timeout' ? null : red ? 'FAILURE' : 'SUCCESS', isRequired: true, startedAt: '2026-01-01T00:00:00Z', completedAt: '2026-01-01T00:01:00Z', detailsUrl: 'https://github.com/o/r/actions/runs/5/job/' + job, checkSuite: { app: { slug: 'github-actions' }, workflowRun: { resourcePath: '/o/r/actions/runs/5', event: 'pull_request', workflow: { name: 'CI' } } } }] } } } }] } } } } })
+  } else if (args[0] === 'pr') say(args.includes('body') ? { body: readFileSync(root + '/body', 'utf8') } : { headRefOid: head(), baseRefName: 'trunk', state: 'OPEN' })
+  else if (args[1] === 'rerun') writeFileSync(root + '/rerun', '')
+  else if (args[1] === 'list') say([{ databaseId: 4, attempt: 1, headBranch: 'trunk', event: 'push', status: 'completed', conclusion: mode === 'ci-base-red' ? 'failure' : 'success' }])
+  else if (args.includes('--log-failed')) say('test\\tRun tests\\t2026-01-01T00:00:30Z ' + (mode === 'ci-environment' ? 'runner lost' : 'assertion broke') + '\\n')
+  else say({ attempt: rerun ? 2 : 1, status: 'completed', workflowDatabaseId: 3, jobs: [{ databaseId: args[2] === '4' ? 6 : rerun ? 8 : 7, name: 'test', status: 'completed', conclusion: rerun ? 'success' : 'failure', steps: [] }] })
+  process.exit(0)
+}
 appendFileSync(${JSON.stringify(join(root, 'gh.log'))}, JSON.stringify(args) + '\\n')
 if (args[1] === 'list') process.stdout.write(existsSync(open) ? readFileSync(open) : ${JSON.stringify(mode === 'other-base' ? '[{"number":2,"url":"https://example.invalid/pr/2","state":"OPEN","headRefName":"lane","baseRefName":"main","isCrossRepository":false}]' : '[]')})
 else writeFileSync(open, JSON.stringify([{ number: 1, url: 'https://example.invalid/pr/1', state: 'OPEN', headRefName: 'lane', baseRefName: 'trunk', isCrossRepository: false }]))
@@ -148,6 +197,7 @@ exec '${real}' "$@"
   writeFileSync(join(work, 'README.md'), 'x\n')
   writeFileSync(join(work, 'check.cjs'), mode === 'fast-differs' ? "const f = require('node:fs'); const said = f.existsSync('a.txt') ? f.readFileSync('a.txt', 'utf8') : 'hello 3'; if (!said.startsWith('hello 3')) { console.error(said + 'x'.repeat(3000)); process.exit(1) }\n" : "if (require('node:fs').existsSync('a.txt')) { console.error('greeting-broken'); process.exit(1) }\n")
   writeFileSync(join(work, 'suite.cjs'), suiteSource(task))
+  if (mode.startsWith('late-lock')) writeFileSync(join(work, 'package-lock.json'), 'one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\n')
   git(work, 'add', '-A')
   git(work, 'commit', '-q', '-m', 'base')
   git(work, 'push', '-q', 'origin', 'trunk')
@@ -189,17 +239,52 @@ exec '${real}' "$@"
     return result
   }
 
+  const node = (changes = {}) => {
+    writeFileSync(specPath, JSON.stringify({ ...spec, ...changes }))
+    return spawnSync(process.execPath, [join(here, 'node-lane.mjs'), specPath, join(bin, 'claude-agent-acp')], { cwd: work, env, encoding: 'utf8', timeout: 90000 })
+  }
+
   const prompt = (role, n) => JSON.parse(readFileSync(join(task, `lean/${role}/lane.${role}.${n}.jsonl`), 'utf8').split('\n')[0]).text
-  return { env, prompt, root, origin, lean, rows, git, journal, readers, task, work, stop }
+  return { env, prompt, root, origin, lean, node, rows, git, journal, readers, task, work, stop }
+}
+
+// Ids, times, paths and commit ids are each run's own.
+function owned(rows, lane) {
+  const stages = ['conflict', 'conflict-undo', 'base-commit', 'uncommit', 'rebase', 'commit', 'ci', 'ci-repair']
+  const kept = rows.filter((row) => ['conflict-prediction', 'pre-check-base-move', 'recheck-scope', 'ci-progress', 'pr', 'wave-label-failed'].includes(row.event)
+    || ['base-ci', 'ci'].includes(row.check) || (['stage-start', 'stage-end'].includes(row.event) && stages.includes(row.stage)) || (row.event === 'verdict' && row.status !== 'reviewed'))
+  for (const row of kept) {
+    // A stage's outcome is compared by the fields `crew finish` and the stops read.
+    if (row.event === 'stage-end') row.outcome = Object.fromEntries(['status', 'reason', 'head', 'onto', 'conflicts', 'repair'].map((key) => [key, row.outcome?.[key] ?? null]).concat([['envelope', row.outcome?.envelope?.status ?? null], ['held', row.outcome?.held?.reason ?? null]]))
+    if (['push-unmeasured', 'pr-unmeasured'].includes(row.reason)) delete row.observation
+    if (row.reason === 'rebase-conflict') for (const key of ['detail', 'busy', 'paths']) delete row.observation.turn[key]
+  }
+  return JSON.parse(JSON.stringify(kept, (key, value) => ['at', 'sleep_credited_s', 'id', 'lane', 'ms', 'seconds', 'elapsedMs', 'waitedMs', 'checkpoint', 'checkpointReason'].includes(key) ? undefined : value)
+    .replaceAll(lane.root, 'ROOT').replace(/\b[0-9a-f]{40}\b/g, 'OID'))
 }
 
 // Every refusal comes before any seat runs.
 const refused = world('refused')
-for (const [changes, flag] of [[{}, false], [{ tier: 'judge' }, true], [{ suiteGate: 'ci' }, true], [{ shape: 'finish' }, true], [{ roster: { overrides: { planner: { agent: 'muse', model: 'meta/m' } } } }, true]]) {
+for (const [changes, flag] of [[{}, false], [{ tier: 'judge' }, true], [{ suiteGate: 'later' }, true], [{ shape: 'finish' }, true], [{ roster: { overrides: { planner: { agent: 'muse', model: 'meta/m' } } } }, true]]) {
   const before = refused.rows().length
   assert.notEqual(refused.lean(changes, flag).status, 0)
   // Without the flag nothing is written; every other refusal is one stopped verdict and no seat.
   assert.deepEqual(refused.rows().slice(before).map((row) => [row.event, row.status]), flag ? [['verdict', 'stopped'], ['run-end-command', 'green']] : [])
+}
+
+// The scenarios that guard one of this step's stops or rows. The others belong to earlier steps.
+const OWNED_LANES = ['pr', 'moved-base', 'conflict', 'conflict-escalate', 'resolved', 'resolved-escalate', 'resolved-silent', 'late-base', 'late-conflict', 'late-lock', 'late-lock-red', 'absorbed', 'taken', 'other-base']
+// The rows, stage names and stops this step owns are Node's on the same scenario. Allowed
+// differences, each removed by `owned` and no other:
+// - `sleep_credited_s`: Node credits host suspension to a CI wait; Blood does not measure it.
+// - `push-unmeasured`, `pr-unmeasured`: Blood's observation is `detail`, Node's the command result.
+// - a conflict stop's `turn`: the failed rebase is `{reason, status, detail}` in Blood and carries
+//   `busy` and `paths` instead of `detail` in Node.
+function compare(mode, changes, ran, rows, lane) {
+  const oracle = world(mode, `node-${mode}`)
+  const node = oracle.node(changes)
+  const a = owned(rows, lane), b = owned(oracle.rows(), oracle)
+  assert.deepEqual(a, b, `${mode}: ${node.stderr}\n${node.stdout}`)
 }
 
 // Mode, stop reason (null for an opened PR), seat turns by role.
@@ -227,7 +312,25 @@ const LANES = [
   // A seat's `rounds` bounds its turns.
   ['one-round', 'lead-unavailable', 'planner builder reviewer', { roster: { overrides: { planner: seat, builder: { ...seat, rounds: 1 }, reviewer: seat } } }],
   ['moved-base', null, 'planner builder reviewer'],
-  ['conflict', 'rebase-conflict', 'planner builder reviewer'],
+  // The base-side change of the same file stops before any review.
+  ['conflict', 'rebase-conflict', 'planner builder builder'],
+  ['resolved', null, 'planner builder builder reviewer'],
+  // The turn's return is routed by what it left: an undone rebase stops as a conflict, a finished
+  // one keeps the resolution.
+  ['conflict-escalate', 'rebase-conflict', 'planner builder builder'],
+  ['resolved-escalate', 'seat-escalated', 'planner builder builder'],
+  ['resolved-silent', null, 'planner builder builder builder builder reviewer'],
+  // Node consults the lead here, so this one is not compared.
+  ['resolved-gap', 'lead-unavailable', 'planner builder builder'],
+  ['symlink', null, 'planner builder builder reviewer'],
+  ['symlink-kept', 'no-progress', 'planner builder builder'],
+  ['late-base', null, 'planner builder reviewer'],
+  ['late-conflict', null, 'planner builder reviewer builder reviewer'],
+  // Only a lock file is shared: the commit gets the fast checks and a scoped review, and no suite.
+  ['late-lock', null, 'planner builder reviewer reviewer', { fastChecks: ['true'], roster: { overrides: { planner: seat, builder: seat, reviewer: { ...seat, rounds: 1 } } } }],
+  // The lock-only fast check is red on the new base too.
+  ['late-lock-red', 'base-red', 'planner builder reviewer', { fastChecks: [`node -e process.exit(require('fs').readFileSync('package-lock.json','utf8').includes('theirs')?1:0)`] }],
+  ['absorbed', 'nothing-to-commit', 'planner builder reviewer'],
   ['taken', 'push-unmeasured', 'planner builder reviewer'],
   ['other-base', 'pr-unmeasured', 'planner builder reviewer'],
 ]
@@ -256,7 +359,20 @@ for (const [mode, reason, turns, changes] of LANES) {
   assert.deepEqual(rows[1].seats.builder, { agent: 'claude', model: 'anthropic/m', effort: 'low' }, context())
   assert.deepEqual(Object.keys(rows[1].seats), ['lead', 'planner', 'builder', 'reviewer', ...(mode === 'part-read' ? ['tech-lead'] : [])], context())
   assert.equal(rows.find((row) => row.event === 'memory-empty').stage, 'plan', context())
+  // A moved base is rebased before the review, or rechecked before publishing.
+  const moves = rows.filter((row) => ['pre-check-base-move', 'recheck-scope'].includes(row.event)).map((row) => [row.event, row.review])
+  assert.deepEqual(moves, ['moved-base', 'resolved', 'resolved-silent'].includes(mode) ? [['pre-check-base-move', 'fresh']] : mode === 'late-base' ? [['recheck-scope', 'skipped']] : mode === 'late-conflict' ? [['recheck-scope', 'fresh']] : mode === 'late-lock' ? [['recheck-scope', 'scoped']] : [], context())
+  assert.equal(rows.some((row) => row.check === 'base-ci'), false, context())
+  if (turns.includes('reviewer')) assert.equal(rows.find((row) => row.event === 'conflict-prediction').result, 'clean', context())
   lane.readers()
+  if (OWNED_LANES.includes(mode)) compare(mode, changes, ran, rows, lane)
+  // An unresolved conflict is undone: the build is uncommitted on the old base again.
+  if (mode === 'conflict') {
+    assert.equal(rows.at(-2).observation.conflicts.join(), 'a.txt', context())
+    assert.equal(rows.at(-2).observation.turn.status, 'red', context())
+    assert.equal(lane.git(lane.work, 'rev-list', '--count', 'trunk..lane'), '0', context())
+    assert.equal(readFileSync(join(lane.work, 'a.txt'), 'utf8'), 'hello 1\n', context())
+  }
   const pushed = lane.git(lane.origin, 'for-each-ref', 'refs/heads/lane')
   if (reason !== null) {
     // A stopped lane opens no PR and ends in exactly one verdict. Only the publication stages can
@@ -264,20 +380,30 @@ for (const [mode, reason, turns, changes] of LANES) {
     if (mode === 'taken') assert.equal(lane.git(lane.origin, 'log', '-1', '--format=%s', 'lane'), 'other')
     else assert.equal(pushed, '', mode)
     assert.equal(rows.some((row) => row.event === 'pr'), false, mode)
-    assert.equal(rows.some((row) => row.event === 'commit'), ['conflict', 'taken', 'other-base'].includes(mode), mode)
+    assert.equal(rows.some((row) => row.event === 'commit'), ['late-lock-red', 'absorbed', 'taken', 'other-base'].includes(mode), mode)
     assert.equal(rows.filter((row) => row.status === 'stopped').length, 1, mode)
     continue
   }
   assert.equal(result.pr, 'https://example.invalid/pr/1')
-  assert.match(lane.git(lane.origin, 'show', 'lane:a.txt'), /^hello \d$/)
+  assert.match(lane.git(lane.origin, 'show', 'lane:a.txt'), ['resolved', 'resolved-silent', 'late-conflict'].includes(mode) ? /^hello both$/ : /^hello \d$/)
   assert.equal(lane.git(lane.origin, 'rev-list', '--count', 'trunk..lane'), '1')
   assert.match(lane.git(lane.origin, 'log', '-1', '--format=%B', 'lane'), /^feat\(greet\): add a greeting\n\nSource: "issue 7"\n\nCloses: #7$/)
   const created = readFileSync(join(lane.root, 'gh.log'), 'utf8').trim().split('\n').map((line) => JSON.parse(line)).filter((args) => args[1] === 'create')
   assert.equal(created.length, 1)
   const body = created[0].join('\n')
-  for (const step of ['proof', 'outward-check', 'recheck', 'ci', 'lead', 'second-review']) assert.match(body, new RegExp(`- ${step}: not run \\(step-not-ported\\)`))
-  assert.match(body, /\nHow: added\n/)
+  for (const step of ['proof', 'outward-check', 'lead', 'second-review']) assert.match(body, new RegExp(`- ${step}: not run \\(step-not-ported\\)`))
+  // A follow-up after a conflict is the builder's latest account of the build.
+  assert.match(body, mode === 'resolved-silent' ? /\nHow: resolved\n/ : /\nHow: added\n/)
   assert.match(body, /Closes: #7/)
+  // A conflict turn's notes are the build's.
+  if (mode === 'resolved') assert.match(body, /> kept both/)
+  // `crew finish` undoes a rebased commit from the last green `rebase` outcome.
+  if (mode === 'late-base' || mode === 'late-lock') {
+    const last = rows.filter((row) => row.event === 'stage-end' && row.stage === 'rebase').at(-1).outcome
+    assert.deepEqual([last.status, last.head, last.onto], ['green', lane.git(lane.work, 'rev-parse', 'HEAD'), lane.git(lane.work, 'rev-parse', 'HEAD^')], context())
+    // The base's own rebase and the publication's: none follows the lock-only review.
+    assert.equal(rows.filter((row) => row.event === 'stage-start' && row.stage === 'rebase').length, 2, context())
+  }
   assert.match(body, /\n- Suite: not run \(no suite configured\)/)
   assert.deepEqual(rows.find((row) => row.event === 'stage-end' && row.stage === 'suite').outcome, { status: 'unmeasured', reason: 'no-suite' })
 }
@@ -404,6 +530,36 @@ const asleep = (task) => {
   const session = join(task, 'lean/builder/lane.builder.2.jsonl')
   return existsSync(session) && readFileSync(session, 'utf8').includes('"type":"turn"')
 }
+// `suiteGate: ci`: the required checks of the pushed head decide the lane. Mode, stop reason, seat
+// turns, the `check: ci` actions, spec changes.
+const CI_LANES = [
+  ['ci-green', null, 'planner builder reviewer', ['wait']],
+  ['ci-repair', null, 'planner builder reviewer builder reviewer', ['wait', 'base-comparison', 'wait'], { roster: { overrides: { planner: seat, builder: { ...seat, rounds: 1 }, reviewer: { ...seat, rounds: 1 } } } }],
+  ['ci-base-red', 'ci-base-red', 'planner builder reviewer', ['wait', 'base-comparison']],
+  ['ci-environment', null, 'planner builder reviewer', ['wait', 'rerun', 'wait'], { environmentSignatures: ['runner lost'] }],
+  ['ci-moved', null, 'planner builder reviewer', ['wait']],
+  ['ci-timeout', 'ci-timeout', 'planner builder reviewer', ['wait'], { ciTimeoutMs: 1500 }],
+]
+for (const [mode, reason, turns, actions, changes] of CI_LANES) {
+  const lane = world(mode)
+  const ran = lane.lean({ suiteGate: 'ci', ...changes })
+  const rows = lane.rows()
+  const context = () => `${mode}: ${ran.stderr}\n${ran.stdout}\n${JSON.stringify(rows.filter((row) => ['check', 'stage-end', 'verdict'].includes(row.event)))}`
+  assert.equal(JSON.parse(ran.stdout.trim().split('\n').at(-1) || '{}').reason, reason, context())
+  assert.equal(rows.filter((row) => row.event === 'seat-turn').map((row) => row.role).join(' '), turns, context())
+  assert.deepEqual(rows.filter((row) => row.check === 'ci').map((row) => row.action), actions, context())
+  assert.deepEqual(rows.filter((row) => row.event === 'pr').map((row) => row.awaitingCi), [true], context())
+  assert.deepEqual(rows.filter((row) => row.event === 'verdict' && row.status !== 'reviewed').map((row) => [row.status, row.reason]), [[reason === null ? 'done' : 'stopped', reason]], context())
+  assert.equal(rows.some((row) => row.event === 'ci-progress'), true, context())
+  assert.equal(rows.filter((row) => row.check === 'base-ci').length, mode === 'ci-moved' ? 1 : 0, context())
+  // A repair is one more commit on the same PR branch, with its body read back.
+  assert.equal(lane.git(lane.origin, 'rev-list', '--count', 'trunk..lane'), mode === 'ci-repair' ? '2' : '1', context())
+  assert.equal(existsSync(join(lane.root, 'body')), mode === 'ci-repair', context())
+  if (mode === 'ci-repair') assert.match(lane.prompt('builder', 4), /assertion broke/, context())
+  lane.readers()
+  compare(mode, { suiteGate: 'ci', ...changes }, ran, rows, lane)
+}
+
 for (const [mode, ready, sessions] of [
   ['stop-working', held, ['lane.builder.2.jsonl']],
   ['stop-returned', held, ['lane.builder.2.jsonl']],

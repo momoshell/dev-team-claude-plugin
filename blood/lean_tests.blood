@@ -6,8 +6,9 @@ test "thin Blood lane opens one local PR and refuses unsupported runs" {
         let dir = std.test.TempDir.new()?
         defer std.test.TempDir.close(move dir) ?? ()
         let root = std.test.TempDir.path(dir).clone()
-        let build = std.sys.command("blood")
-        for arg in ["build", "crew.main", "-o", "$root/crew"] { std.sys.arg(mut build, arg.clone()) }
+        // The suite also runs a Blood found under `~/.blood/bin`, which need not be on PATH.
+        let build = std.sys.command("sh")
+        for arg in ["-c", r#"PATH="$PATH:$HOME/.blood/bin" exec "${BLOOD_BIN:-blood}" build crew.main -o "$0""#, "$root/crew"] { std.sys.arg(mut build, arg.clone()) }
         let built = std.sys.Process.run_status(build)?
         assert built.status is .Code
         if built.status is .Code { code } { assert code == 0 }
@@ -37,7 +38,8 @@ fn admitted(more: str) -> std.json.Value fails { std.json.Bad } {
 
 test "an unsupported shape, tier, gate or invalid spec is refused before any seat" {
     assert refusal(admitted("")?).is_none()
-    for more in [",\"shape\":\"finish\"", ",\"finish\":{}", ",\"tier\":\"judge\"", ",\"suiteGate\":\"ci\"", ",\"shape\":\"other\"", ",\"resume\":{}", ",\"brief\":\"\"", ",\"source\":\"\"", ",\"id\":\"\""] {
+    assert refusal(admitted(",\"suiteGate\":\"ci\",\"ciTimeoutMs\":7200000")?).is_none()
+    for more in [",\"shape\":\"finish\"", ",\"finish\":{}", ",\"tier\":\"judge\"", ",\"suiteGate\":\"later\"", ",\"ciTimeoutMs\":0", ",\"shape\":\"other\"", ",\"resume\":{}", ",\"brief\":\"\"", ",\"source\":\"\"", ",\"id\":\"\""] {
         assert refusal(admitted(more.clone())?).is_some()
     }
 }
@@ -97,5 +99,96 @@ test "the same fast-check failure over the same tree stops the lane no-progress"
         let run = Run { lane, checkout, feedback: [], asked: [], failures: [], findings: [] }
         assert fast_checks(mut run)? == .Rework
         assert fast_checks(mut run)? == .Failed { why: .NoProgress }
+    } }
+}
+
+test "a red fast check after the PR opens goes back to the builder and measures no base" {
+    provide { std.sys.Host } { provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let root = std.test.TempDir.path(dir).clone()
+        std.sys.write_text("$root/setup.sh", "git init -q . && git -c user.name=t -c user.email=t@example.invalid commit -qm base --allow-empty\n")?
+        std.sys.Fs.make_dir_all("$root/work")?
+        std.sys.Fs.make_dir_all("$root/task")?
+        assert check(.Null, "sh ../setup.sh", "$root/work")?.status == "green"
+        let spec = std.json.Value.parse("{\"fastChecks\":[\"false\"]}")?
+        let lane = crew.lean_turn.Lane { spec: spec.clone(), root: "", id: "lane", cwd: "$root/work", task_dir: "$root/task", tier: "build", journal: "$root/task/journal.jsonl" }
+        let checkout = crew.publish.Checkout { cwd: "$root/work", task_dir: "$root/task", branch: "lane", base: "trunk" }
+        let run = Run { lane, checkout, feedback: [], asked: [], failures: [], findings: [], pr: "https://example.invalid/pr/1" }
+        assert fast_checks(mut run)? == .Rework
+        assert !std.sys.Fs.read_text("$root/task/journal.jsonl")?.contains("base-fast-check")
+    } }
+}
+
+test "a build turn starts a new pass, and one review uses the recheck scope" {
+    provide { std.sys.Host } { provide { std.sys.ProcSys, std.sys.Signals.Test, std.os.Libc } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let root = std.test.TempDir.path(dir).clone()
+        std.sys.write_text("$root/setup.sh", "git init -q . && git -c user.name=t -c user.email=t@example.invalid commit -qm base --allow-empty\n")?
+        std.sys.Fs.make_dir_all("$root/work")?
+        std.sys.Fs.make_dir_all("$root/task")?
+        assert check(.Null, "sh ../setup.sh", "$root/work")?.status == "green"
+        let lane = crew.lean_turn.Lane { spec: std.json.Value.parse("{}")?, root: "", id: "lane", cwd: "$root/work", task_dir: "$root/task", tier: "build", journal: "$root/task/journal.jsonl" }
+        let checkout = crew.publish.Checkout { cwd: "$root/work", task_dir: "$root/task", branch: "lane", base: "trunk" }
+        let run = Run { lane, checkout, feedback: [], asked: [], failures: [], findings: [], predicted: true, recheck_review: std.json.Value.parse("{\"onto\":\"o\"}")? }
+        // No seat is configured, so each turn fails after its pass began.
+        let build_failed = try {
+            let _ = build(mut run)?
+            false
+        } catch { std.sys.IoError { .. } => true, crew.lean_turn.Unseated { .. } => true }
+        assert build_failed
+        assert !run.predicted && run.recheck_review.is_null()
+        run.recheck_review = std.json.Value.parse("{\"onto\":\"o\"}")?
+        let review_failed = try {
+            let _ = review(mut run)?
+            false
+        } catch { std.sys.IoError { .. } => true, crew.lean_turn.Unseated { .. } => true }
+        assert review_failed
+        assert run.recheck_review.is_null()
+    } }
+}
+
+test "the recheck stops base-red only where its row lists it, and a conflict turn's notes are the build's" {
+    let rows = crew.r#loop.table()
+    let state = crew.r#loop.start(crew.r#loop.Rounds {})
+    state.at = .Recheck
+    assert crew.r#loop.step(rows, crew.r#loop.Rounds {}, state, .Failed { why: .BaseRed }) is .Some(_)
+    let lane = crew.lean_turn.Lane { spec: .Null, root: "", id: "lane", cwd: "", task_dir: "", tier: "build", journal: "" }
+    let checkout = crew.publish.Checkout { cwd: "", task_dir: "", branch: "lane", base: "trunk" }
+    let run = Run { lane, checkout, feedback: [], asked: [], failures: [], findings: [], notes: "built", notes_turn: 2 }
+    run.conflicts.notes = .Some("kept both")
+    run.conflicts.notes_turn = 3
+    take_notes(mut run)
+    assert run.notes == "kept both" && run.notes_turn == 3
+}
+
+test "a mechanical recheck runs the suite on the rebased commit, and a red one stops the lane" {
+    provide { std.sys.Host } { provide { std.sys.ProcSys, std.sys.Signals.Test, std.os.Libc } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let root = std.test.TempDir.path(dir).clone()
+        std.sys.write_text("$root/setup.sh", "git init -q . && git -c user.name=t -c user.email=t@example.invalid commit -qm base --allow-empty\n")?
+        std.sys.Fs.make_dir_all("$root/work")?
+        std.sys.Fs.make_dir_all("$root/task")?
+        assert check(.Null, "sh ../setup.sh", "$root/work")?.status == "green"
+        let checkout = crew.publish.Checkout { cwd: "$root/work", task_dir: "$root/task", branch: "lane", base: "trunk" }
+        let head = crew.publish.head(checkout) ?? ""
+        for (command, green) in [("true", true), ("false", false)] {
+            let spec = std.json.Value.parse("{\"id\":\"lane\",\"suite\":{\"command\":\"$command\"}}")?
+            let lane = crew.lean_turn.Lane { spec, root: "", id: "lane", cwd: "$root/work", task_dir: "$root/task", tier: "mechanical", journal: "$root/task/journal.jsonl" }
+            let run = Run { lane, checkout: checkout.clone(), feedback: [], asked: [], failures: [], findings: [], sha: head.clone(), committed: "committed", base: "base", pre_rebase: "committed" }
+            let event = recheck(mut run)?
+            if green {
+                assert event == .Passed && run.pre_rebase.is_empty() && run.suite_line.starts_with("- Suite: green")
+            } else {
+                assert event == failed(.ExitNonzero)
+            }
+            // `crew steps` files a stop under the last stage that started.
+            let journal = std.sys.Fs.read_text("$root/task/journal.jsonl")?
+            let status = if green { "green" } else { "red" }
+            assert journal.contains("\"event\":\"stage-start\",\"lane\":\"lane\",\"stage\":\"suite\"")
+            assert journal.contains("\"event\":\"stage-end\",\"lane\":\"lane\",\"stage\":\"suite\",\"outcome\":{\"status\":\"$status\"")
+        }
     } }
 }

@@ -1,5 +1,5 @@
-/// `crew/ci-learning.mjs` without `recordCiFailures`: the learning file, the step each of its rows
-/// belongs to, and what `crew inbox` shows of the pending suggestions of this machine's
+/// `crew/ci-learning.mjs`: the learning file and its writer, the step each of its rows belongs to,
+/// and what `crew inbox` shows of the pending suggestions of this machine's
 /// `suiteGate: ci` projects and of the cards a peer sends.
 namespace crew.ci_learning
 
@@ -348,5 +348,106 @@ fails { crew.onboard_record.Failed } {
         crew.onboard_record.Publish.rename(temp, target)?
     } catch {
         std.sys.IoError { kind, .. } => fail crew.onboard_record.Failed { message: crew.journal.fault(kind, "rename", "$temp' -> '$target") },
+    }
+}
+
+/// Past this many rows the history is compacted; no row a suggestion reads is dropped.
+const KEPT: u64 = 200
+
+fn row_key(row: std.json.Value) -> str {
+    let job = crew.lane_core.text(row, "job") ?? ""
+    let names = if job.is_empty() { ["lane", "jobName", "workflow", "head", "startedAt", "completedAt", "link"].to_vec() } else { ["lane", "job"].to_vec() }
+    let out = ""
+    for name in names { out.push("${member(row, name).encode()}\0") }
+    out
+}
+
+/// Drops the oldest rows no suggestion reads, and the command of all but each step's latest.
+fn compact(move rows: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    if rows.len() <= KEPT { return rows }
+    let excess = rows.len() - KEPT
+    let lanes: Vec<str> = []
+    let steps: Vec<str> = []
+    // 0 is a row no suggestion reads, 1 a step's latest, 2 another lane's latest.
+    let marks: Vec<u64> = []
+    for _ in 0..rows.len() { marks.push(1) }
+    for back in 0..rows.len() {
+        let i = rows.len() - 1 - back
+        let step = ""
+        let named = true
+        for name in ["workflow", "jobName", "step"] {
+            let value = crew.lane_core.text(rows[i], name) ?? ""
+            if value.is_empty() { named = false }
+            step.push("$value\0")
+        }
+        if !named || member(rows[i], "tests").as_bool() == .Some(true) { continue }
+        let lane = "$step${member(rows[i], "lane").encode()}"
+        let latest = !steps.contains(step)
+        marks[i] = if lanes.contains(lane) { 0 } else if latest { 1 } else { 2 }
+        lanes.push(lane)
+        steps.push(step)
+    }
+    let out: Vec<std.json.Value> = []
+    for i in 0..rows.len() {
+        let row = rows[i].clone()
+        let step = ""
+        let named = true
+        for name in ["workflow", "jobName", "step"] {
+            let value = crew.lane_core.text(row, name) ?? ""
+            if value.is_empty() { named = false }
+            step.push("$value\0")
+        }
+        let read = named && member(row, "tests").as_bool() != .Some(true)
+        if !read || marks[i] == 0 {
+            if excess > 0 {
+                excess -= 1
+                continue
+            }
+            out.push(row)
+            continue
+        }
+        if marks[i] == 2 && !member(row, "command").is_null() {
+            let fields = crew.record_json.fields(row) ?? []
+            crew.record_json.put(mut fields, "command", .Null)
+            crew.record_json.put(mut fields, "commandReason", str_value("compacted"))
+            row = crew.record_json.object(fields)
+        }
+        out.push(row)
+    }
+    out
+}
+
+fn write_failures(dir: str, rows: Vec<std.json.Value>)
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, crew.run_pid.ProbeIo, crew.onboard_record.Publish }
+fails { crew.onboard_record.Failed, Refused } {
+    let held = crew.onboard_record.claim(dir)?
+    defer crew.run_died.remove_quiet(held)
+    let record = learning(std.path.join(dir, FILE))?
+    let all: Vec<std.json.Value> = []
+    let observations = member(record, "observations")
+    let seen: Vec<str> = []
+    for i in 0..observations.len() {
+        let .Some(view) = observations.at_view(i) else { continue }
+        let row = view.to_owned()
+        seen.push(row_key(row))
+        all.push(row)
+    }
+    for row in rows { if !seen.contains(row_key(row)) { all.push(row.clone()) } }
+    let fields = crew.record_json.fields(record) ?? []
+    let kept = compact(move all)
+    crew.record_json.put(mut fields, "observations", .List { items: kept.items })
+    replace_file(dir, FILE, "${crew.record_json.encode(crew.record_json.object(fields), 0)}\n")?
+}
+
+/// `recordCiFailures`: why nothing was written, `.None` when it was. A lane never fails on it.
+pub fn record_failures(dir: str, rows: Vec<std.json.Value>) -> Option<str>
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, crew.run_pid.ProbeIo, crew.onboard_record.Publish } {
+    if rows.len() == 0 { return .None }
+    try {
+        write_failures(dir, rows)?
+        .None
+    } catch {
+        Refused { why } => .Some("CI learning was not recorded: $why"),
+        crew.onboard_record.Failed { message } => .Some("CI learning was not recorded: $message"),
     }
 }

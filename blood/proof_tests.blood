@@ -913,3 +913,22 @@ test "a proved test is named on one line, as Node names it" {
     assert described([(key.clone(), line.clone())].to_vec(), [key.clone()].to_vec(), "none") == ["- a.test.mjs: says  two words was red on the old source, green on the build."].to_vec()
     assert described([(key.clone(), line.clone())].to_vec(), [], "none") == ["- a.test.mjs: says  two words was red on the old source, green on an earlier build turn; the last build turn did not name it."].to_vec()
 }
+
+test "a body that fails on the build too does not prove, though the old source is red" {
+    provide { std.sys.Host } {
+      provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let d = "${std.test.TempDir.path(dir)}/repo"
+        init(d)?
+        commit(d)?
+        put(d, "a.test.mjs", "import test from 'node:test'\ntest('fails', () => { throw new Error('no') })\n")?
+        let got = run(d, "", want("a.test.mjs", "fails"), 60000)?
+        assert said(got.rows[0].base) == "red/"
+        assert said(got.rows[0].build) == "red/"
+        assert !got.rows[0].proven
+        assert got.rows[0].reason == "proof-not-green"
+        assert got.reason == "proof-unproven"
+      }
+    }
+}

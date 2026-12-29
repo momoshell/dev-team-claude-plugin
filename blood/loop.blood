@@ -98,7 +98,7 @@ pub fn table() -> Vec<Row> {
         row(.FastCheck, "fast-check", .Some(.Proof), .Some(.Build), [.BaseRed, .NoProgress, .RunnerThrew], .None),
         unported(.Proof, "proof", .Some(.Suite)),
         unported(.Suite, "suite", .Some(.Review)),
-        row(.Review, "review", .Some(.SecondReview), .Some(.Build), seat_stops([.PathsUnmeasured, .DirtyWorktree]), .Some(.Reviewer)),
+        row(.Review, "review", .Some(.SecondReview), .Some(.Build), seat_stops([.HeadMoved, .PathsUnmeasured, .DirtyWorktree]), .Some(.Reviewer)),
         unported(.SecondReview, "second-review", .Some(.OutwardCheck)),
         row(.OutwardCheck, "outward-review", .Some(.Lead), .Some(.Build), [.HeadMoved, .PathsUnmeasured, .DirtyWorktree, .RunnerThrew], .None),
         unported(.Lead, "lead", .Some(.Commit)),

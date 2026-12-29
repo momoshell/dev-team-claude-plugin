@@ -539,6 +539,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
     if !run.reviewed.is_empty() { request.push(("deltaReview", object([("baseTree", string(run.reviewed))].to_vec()))) }
     run.lane.uncounted = run.fix_review
     if !run.outward.is_null() { request.push(("reservedIds", at(run.outward, "docsIds"))) }
+    let .Some(head) = crew.publish.head(run.checkout) else { return failed(.HeadMoved) }
     let got = crew.lean_turn.turn(mut run.lane, "review", "reviewer", crew.record_json.object(request), files)?
     if got.stop is .Some(why) {
         run.observation = got.observation.clone()
@@ -548,6 +549,10 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
     if text(envelope, "status") != "done" {
         run.observation = held("reviewer", envelope)
         return failed(.SeatEscalated)
+    }
+    if crew.publish.head(run.checkout) != .Some(head.clone()) {
+        run.observation = moved(head, run.checkout)
+        return failed(.HeadMoved)
     }
     if crew.publish.snapshot(run.checkout) != .Some(tree.clone()) {
         run.observation = dirtied(run.checkout)
@@ -702,11 +707,15 @@ fails { std.sys.IoError } {
     let index = index_tree(mut run)?
     let files = crew.publish.snapshot(run.checkout)
     if head is .None || index.is_empty() || files is .None { return unguarded(mut run, .PathsUnmeasured) }
+    let base = head ?? ""
+    if !crew.outward_tree.based_on(checks, base) {
+        run.observation = moved(base, run.checkout)
+        return unguarded(mut run, .HeadMoved)
+    }
     if index != run.passed || files != .Some(run.passed.clone()) {
         run.observation = dirtied(run.checkout)
         return unguarded(mut run, .DirtyWorktree)
     }
-    let base = head ?? ""
     let measured = crew.outward_tree.measure(checks, run.lane.spec, run.lane.task_dir, run.lane.cwd, base, run.passed)?
     for found in measured.rows {
         // Node's setup row is an event of its own, not a check.

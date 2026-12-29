@@ -75,9 +75,12 @@ function act(prompt) {
     if (mode === 'stop-returned') { ready(); return 'hold' }
   } else if (prompt.includes('Use status done for a completed report')) {
     const item = (id, kind) => ({ id, kind, location: 'a.txt:1', other: 'README.md:1', summary: 'The ' + kind + ' point. Closes #7.', fix: 'say it' })
-    envelope(mode === 'outward-held' ? { items: [item('D1', 'docs')] } : mode === 'outward-items' || mode === 'outward-touched' || mode === 'outward-signal' ? { items: [item('O1', 'reader'), item('D1', 'docs'), { id: 'bad' }] } : mode === 'outward-measured' ? { items: ['L', 'U', 'G', 'R'].map((id) => item(id, 'reader')) } : mode === 'outward-refused' ? { items: {} } : { items: [] })
+    envelope(mode === 'outward-held' ? { items: [item('D1', 'docs')] } : ['outward-items', 'outward-touched', 'outward-staged'].includes(mode) || mode === 'outward-signal' ? { items: [item('O1', 'reader'), item('D1', 'docs'), { id: 'bad' }] } : mode === 'outward-measured' ? { items: ['L', 'U', 'G', 'R'].map((id) => item(id, 'reader')) } : mode === 'outward-refused' ? { items: {} } : { items: [] })
   } else {
     if (mode === 'stray') writeFileSync(work + '/stray.txt', 'x')
+    // A review that commits, and one whose change is only staged, which no snapshot shows.
+    if (mode === 'review-commits') spawnSync('git', ['commit', '-q', '--allow-empty', '-m', 'seat'], { cwd: work })
+    if (mode === 'outward-staged' && nth === 3) spawnSync('git', ['rm', '-q', '--cached', 'a.txt'], { cwd: work })
     // What the prescribed command shows this reviewer.
     const [, tree] = /changed since tree ([0-9a-f]{40})/.exec(prompt) ?? []
     if (tree) writeFileSync(task + '/delta', spawnSync('git', ['diff', '--name-status', tree], { cwd: work, encoding: 'utf8' }).stdout)
@@ -197,6 +200,7 @@ const LANES = [
   ['outward-held', null, 'planner builder reviewer reviewer builder'],
   ['outward-cap', null, 'planner builder reviewer reviewer builder reviewer builder reviewer builder reviewer'],
   ['outward-touched', 'dirty-worktree', 'planner builder reviewer reviewer builder reviewer'],
+  ['outward-staged', 'dirty-worktree', 'planner builder reviewer reviewer builder reviewer'],
   ['outward-refused', null, 'planner builder reviewer reviewer'],
   ['repair', null, 'planner planner builder reviewer reviewer'],
   ['rework', null, 'planner builder reviewer builder reviewer reviewer'],
@@ -210,6 +214,7 @@ const LANES = [
   ['silent', 'no-progress', 'planner builder builder'],
   ['commits', 'head-moved', 'planner builder'],
   ['stray', 'dirty-worktree', 'planner builder reviewer'],
+  ['review-commits', 'head-moved', 'planner builder reviewer'],
   // A red fast check goes back to the builder, unless the base is red too.
   ['fast-red', 'no-progress', 'planner builder builder', { fastChecks: ['node check.cjs'] }],
   ['base-red', 'base-red', 'planner builder', { fastChecks: ['false'] }],

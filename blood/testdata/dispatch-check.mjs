@@ -106,17 +106,25 @@ process.exitCode = 7
   file(join(dir('broken'), 'node'), '#!/no/such/interpreter\n')
   chmodSync(join(scratch, 'broken/node'), 0o755)
   for (const path of ['empty', 'decoy', 'broken']) {
-    refusal(run(binary, ['show'], { env: { CREW_HOME: echo, PATH: join(scratch, path) } }), 1, /^crew show: cannot run node/)
+    const out = run(binary, ['show'], { env: { CREW_HOME: echo, PATH: join(scratch, path) } })
+    refusal(out, out.status === 126 ? 126 : 127, /^env: .*(node|interpreter)/)
   }
 
-  // PATH is searched as execvp searches it: relative and empty entries, and on past a broken node.
+  // The system searches PATH: relative and empty entries, and on past an entry it cannot use.
   const tools = dir('cwd', 'tools')
   symlinkSync(process.execPath, join(tools, 'node'))
+  symlinkSync('loop', join(scratch, 'loop'))
   for (const [path, at] of [['tools', cwd], ['./tools', cwd], ['', tools], [`${join(scratch, 'empty')}:`, tools],
-    [`${join(scratch, 'decoy')}:${join(scratch, 'broken')}:${copy}:${nodeDir}`, cwd]]) {
+    [`${join(scratch, 'decoy')}:${join(scratch, 'loop')}:${copy}:${nodeDir}`, cwd]]) {
     const out = run(binary, ['show'], { env: { CREW_HOME: echo, PATH: path }, at })
     assert.equal(out.status, 7, `${path}: ${out.stderr}`)
   }
+
+  // An unset PATH never means the current folder.
+  const stub = dir('stub')
+  chmodSync(file(join(stub, 'node'), '#!/bin/sh\nexit 66\n'), 0o755)
+  const unset = spawnSync(binary, ['show'], { cwd: stub, env: { HOME: base.HOME, CREW_HOME: echo }, input: '' })
+  assert.notEqual(unset.status, 66, 'ran ./node with PATH unset')
 
   await signals()
   spikes()

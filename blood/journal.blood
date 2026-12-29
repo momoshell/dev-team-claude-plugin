@@ -88,6 +88,32 @@ pub fn error_code(kind: std.sys.IoKind) -> str {
     code(kind)
 }
 
+/// Node's message for a failed call that names no path, as a read or write of an open file:
+/// `CODE: description, op`, the description in libuv's words.
+pub fn bare_fault(kind: std.sys.IoKind, op: str) -> str {
+    let name = code(kind)
+    let what = match name {
+        "EACCES" => "permission denied",
+        "EPERM" => "operation not permitted",
+        "ENOENT" => "no such file or directory",
+        "EEXIST" => "file already exists",
+        "EISDIR" => "illegal operation on a directory",
+        "EIO" => "i/o error",
+        "ELOOP" => "too many symbolic links encountered",
+        "ENAMETOOLONG" => "name too long",
+        "EMFILE" => "too many open files",
+        "ENFILE" => "file table overflow",
+        "ENOMEM" => "not enough memory",
+        _ => crew.onboard_record.lower(std.sys.IoKind.message(kind)),
+    }
+    "$name: $what, $op"
+}
+
+/// Node's message for a failed file call: `CODE: description, op 'path'`.
+pub fn fault(kind: std.sys.IoKind, op: str, path: str) -> str {
+    "${bare_fault(kind, op)} '$path'"
+}
+
 /// The JSON object on one line, if the line holds one.
 fn object_in(line: str) -> Option<std.json.Value> {
     try {

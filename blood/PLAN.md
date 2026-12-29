@@ -48,7 +48,6 @@ Decided by momoshell on 2026-12-29 (decision D1): every rule and all logic live 
 |---|---|---|
 | claude | Hooks are commands. Permission requests arrive over ACP | The hooks are subcommands of the binary and the runtime answers ACP. Nothing is loaded into the agent |
 | pi | Only an extension inside pi sees a tool call and can block it. pi 1.12.0 has no setting that runs a command on a tool call, and its RPC mode has no command to allow or refuse one | One forwarder extension in TypeScript. It sends each tool call, tool result and tool run to Blood and applies the answer. It holds no rule |
-| muse | Launch arguments and MCP servers | The launch spec and the MCP server are Blood |
 
 The visualizer server follows the same rule (decision D2, 2026-12-29). It stays a small Node server that serves the board and edits agent and skill files, code it shares with the Svelte front end. It imports no crew module. It talks to the binary over the child's standard input and output, one JSON line per message:
 
@@ -130,7 +129,6 @@ Each row is one lane and one feature an operator can use end to end. Shared code
 | F11 | A claude seat turn: start, prompt, permission answers from the read-only gate, usage row, teardown with group proof | the claude path of `acp/seat` (720), `acp-client` (371), `adapter-claude` (331), `acp/grants`, `acp/group-proof` | Each recorded claude fixture replays to the same session file rows as Node |
 | F12 | A pi seat turn through the pi bridge: Blood drives pi over its RPC mode, and the forwarder asks Blood for each permission answer, as the phase 0 spike does (`pi.blood`). The other pi extensions load as they do today | `adapter-pi` (219), `pi/pi-child` (242), `pi/acp-bridge` (154), `acp-server.ts` (395) | A recorded pi turn replays to session file rows that Node `show` reads. One command is allowed or refused the same way in a claude seat and a pi seat |
 | F13a | The seat probe behind `onboard --seats` and `--check`, for claude and pi seats | `seat-probe` (60) | For the same roster, Node and Blood print the same lines and exit alike |
-| F13 | A muse seat turn, and the muse cell of the seat probe | `adapter-muse` (95), `mcp/crew-extras` | Same launch spec as Node |
 
 ### Phase 6: the lane loop
 
@@ -156,8 +154,6 @@ Before a pi extension is ported, its brief names the seats that load it today. A
 |---|---|---|---|
 | F23 | claude bridge: hooks as subcommands of the binary, and the shell command check F11 and F12 use | `crew-gates` (160), `hooks/shell-tokenizer` (459), `acp-permission` (235), `acp-signal` (576), `claude-readonly`, `claude-turn-hooks`, the scout hook | Each hook gives the same decision as the Node hook on the Node test inputs |
 | F24 | Read gate in Blood, first behind the claude hook. F12 connects it to pi | `readgate.ts` (775), `claude-readgate`, the fff hook | Same decision as the extension on its test inputs |
-| F25 | pi skeleton read in Blood | `skeletonread.ts` (668) | Same skeleton as the extension on its test inputs |
-| F26 | pi advisor in Blood | `advisor.ts`, `advisor-diff.ts`, `advisor-redaction.ts` (1,578) | Same consult decision and same redacted text as the extension on its test inputs |
 | F27 | pi `agent` tool in Blood. The forwarder registers the tool and passes each call to Blood | `subagent.ts` (714) | A child pi run returns the same result and usage rows as the extension |
 | F28 | Visualizer bridge: the binary gives JSON answers and one event stream, and the Node server uses them in place of its crew imports | The server's imports of `lean-source`, `lane-core`, `inbox`, `peer-read`, `protocols` and `hooks/skill-gate` | The existing server tests pass with no import from `crew/` or `hooks/`. A journal change reaches the page |
 
@@ -168,6 +164,18 @@ Before a pi extension is ported, its brief names the seats that load it today. A
 | F29 | `update` builds the binary and `where` reports it. Plugin manifests and CI ship it. `update`'s busy check exempts a `wait` or `inbox` that runs in Blood | `crew update` on a clean machine ends with a working `crew` |
 | F30 | Live trial: 20 lanes of this repository on the Blood runtime | Stops, rounds, tokens and lane time reported next to the last 20 Node lanes |
 | F31 | Delete the replaced Node modules and their tests. The pi forwarder is the only crew file left that an agent loads. Update the zero-dependency test, `README.md`, `crew/README.md`, `CLAUDE.md` and the skills. Merge to `main` | The pass-through to Node is deleted and the suite is green |
+
+## Left out, kept for later
+
+Decided by momoshell on 2026-12-29. These are not ported, and cutover (F31) deletes their Node code. Git history keeps it.
+
+| # | Feature | Why it is left out | What to keep of the idea |
+|---|---|---|---|
+| F13 | The muse seat | It is not used any more | A new agent gets its own bridge, as above |
+| F25 | The skeleton read: a seat reads a file's outline before its body | Only a muse seat could load it. In a trial on claude builders (18 runs with it and the read gate, 18 without) no seat ever used it and tokens rose 32% | Give a seat an outline first when a file is large |
+| F26 | The advisor: a second model reads the builder's diff before it returns | No lane has used it since 2026-11-15, and none of the 577 lanes of the last 30 days. In 54 blind-scored runs it found no quality gain and cost 12% to 27% more tokens. When it did raise a real finding that blocked the return, all 3 of those diffs passed review, but it spoke in only 3 of 12 runs | A cheap check before the builder returns, once one catches more real defects |
+
+If one of these comes back, it starts as a new issue with a measurement, not as a port.
 
 ## Order
 
@@ -180,14 +188,13 @@ A feature may start when its blockers are merged, regardless of phase.
 | F3, F4, F5, F6, F7, F8 | F2 |
 | F10 | F9, F5, F23 |
 | F13a | F9, F11, F12 |
-| F13 | F11, and F13a for the muse cell of the seat probe |
 | F12 | F11, F23, F24 and step 0.8 |
 | F14a | F2, F9 |
 | F14b | F1 |
 | F14 | F2, F9, F11, F14a, F14b |
 | F15 to F21 | F14 |
 | F22 | F21 |
-| F25 to F27 | F12 |
+| F27 | F12 |
 | F28 | F5 |
 | F29 | F14 to F27 |
 | F30 | F29 |

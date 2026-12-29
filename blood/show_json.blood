@@ -637,21 +637,3 @@ pub fn json_fault(text: str) -> str {
         }
     }
 }
-
-/// Node's message for a failed filesystem call: the code, libuv's words for it, the call and the path.
-pub fn fs_fault(kind: std.sys.IoKind, call: str, path: str) -> str {
-    let code = crew.journal.error_code(kind)
-    let words = match code {
-        "EACCES" => "permission denied",
-        "EPERM" => "operation not permitted",
-        "ENOENT" => "no such file or directory",
-        "EIO" => "i/o error",
-        "ELOOP" => "too many symbolic links encountered",
-        "ENAMETOOLONG" => "name too long",
-        "EMFILE" => "too many open files",
-        "ENFILE" => "file table overflow",
-        "ENOMEM" => "not enough memory",
-        _ => std.sys.IoKind.message(kind),
-    }
-    "$code: $words, $call '$path'"
-}

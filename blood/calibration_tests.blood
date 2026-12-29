@@ -289,6 +289,14 @@ test "without a proc file system a wildcard ignores ASCII case and refuses the t
 test "a command splits on every JavaScript space, and a title or setup of only such spaces is blank" {
     let got = words("\u{a0}a\u{2003}{file}\tb\u{feff}", ["file"].to_vec(), ["x y"].to_vec())
     assert got == ["a", "x y", "b"].to_vec()
+    // A character of 2, 3 or 4 bytes across the byte where `{projectDir}` would end, a word shorter
+    // than it, one beside such text on each side, and two in one word.
+    for (text, want) in [
+        ("{abcdefghijé}", "{abcdefghijé}"), ("{abcdefghij€}", "{abcdefghij€}"), ("{abcdefghij😀}", "{abcdefghij😀}"),
+        ("{p", "{p"), ("é{projectDir}€", "é/p€"), ("{projectDir}{projectDir}", "/p/p"),
+    ] {
+        assert words(text, ["projectDir"].to_vec(), ["/p"].to_vec()) == [want.clone()].to_vec()
+    }
     let project = crew.record_json.parse("{\"suite\":\"s\",\"proof\":[],\"worktreeSetup\":\"\u{a0}\"}") ?? std.json.Value.Null
     assert !crew.onboard_record.valid_project(project, false)
 }

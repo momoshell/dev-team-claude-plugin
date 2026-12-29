@@ -383,7 +383,7 @@ fails { std.sys.IoError } {
         let failure: Vec<(str, std.json.Value)> = [("role", string("builder")), ("failure", string("fast-check"))].to_vec()
         for (key, value) in found { failure.push((key.clone(), value.clone())) }
         // The whole output tells two failures apart; the tail alone can hide the line that differs.
-        let seen = "$command\0${ran.stdout}\0${ran.stderr}"
+        let seen = std.json.encode(listed([command.clone(), ran.stdout, ran.stderr].to_vec()))
         if run.reds.contains(seen) {
             run.observation = object(failure)
             return failed(.NoProgress)

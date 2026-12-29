@@ -98,7 +98,7 @@ else writeFileSync(open, JSON.stringify([{ number: 1, url: 'https://example.inva
   writeFileSync(join(home, '.crew/settings.json'), '{"runEndCommand":"/usr/bin/true"}')
   writeFileSync(join(task, '../crew.json'), '{"members":{"planner":{"agent":"claude","transport":"lean-acp"}}}')
 
-  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, HOME: home, CREW_HOME: checkout, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.invalid', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.invalid' }
+  const env = { ...process.env, CREW_MEMORY_DIR: undefined, PATH: `${bin}:${process.env.PATH}`, HOME: home, CREW_HOME: checkout, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.invalid', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.invalid' }
   delete env.CREW_BLOOD_LOOP
   const git = (cwd, ...args) => {
     const ran = spawnSync('git', args, { cwd, env, encoding: 'utf8' })
@@ -169,7 +169,8 @@ const LANES = [
   ['pr', null, 'planner builder reviewer'],
   ['repair', null, 'planner planner builder reviewer'],
   ['rework', null, 'planner builder reviewer builder reviewer'],
-  ['part-read', null, 'planner builder reviewer builder reviewer'],
+  // A tier override can seat the tech-lead; the roster row names it.
+  ['part-read', null, 'planner builder reviewer builder reviewer', { roster: { overrides: { planner: seat, builder: seat, reviewer: seat, 'tech-lead': { ...seat, tiers: { build: seat } } } } }],
   // Two failures that end in the same 2,000 characters are two failures.
   ['fast-differs', null, 'planner builder builder builder reviewer', { fastChecks: ['node check.cjs'], roster: { overrides: { planner: seat, builder: { ...seat, rounds: 3 }, reviewer: seat } } }],
   ['continue', null, 'planner builder builder reviewer'],
@@ -215,7 +216,7 @@ for (const [mode, reason, turns, changes] of LANES) {
   }
   if (mode === 'part-read') assert.match(lane.prompt('reviewer', 5), /\n## Full review\n/, context())
   assert.deepEqual(rows[1].seats.builder, { agent: 'claude', model: 'anthropic/m', effort: 'low' }, context())
-  assert.deepEqual(Object.keys(rows[1].seats), ['lead', 'planner', 'builder', 'reviewer'], context())
+  assert.deepEqual(Object.keys(rows[1].seats), ['lead', 'planner', 'builder', 'reviewer', ...(mode === 'part-read' ? ['tech-lead'] : [])], context())
   assert.equal(rows.find((row) => row.event === 'memory-empty').stage, 'plan', context())
   lane.readers()
   const pushed = lane.git(lane.origin, 'for-each-ref', 'refs/heads/lane')

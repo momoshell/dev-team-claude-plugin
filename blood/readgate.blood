@@ -562,6 +562,11 @@ fn record_call_failure(config: Config, message: str, call: Request) needs { Insp
     record_failure(config, message, call.tool, field ?? "")
 }
 
+/// Records a tool result that passed uncapped because the pi bridge's question got no answer.
+pub fn record_lapse(gate: Gate, tool: str, target: str) needs { Inspect } {
+    record_failure(gate.config, "the read gate question was not answered", tool, target)
+}
+
 fn span_len(start: u64, end: u64) -> u64 {
     if end < start { 0 } else { end - start + 1 }
 }

@@ -11,15 +11,22 @@ fn question(text: str) -> std.json.Value fails { std.json.Bad } {
     std.json.Value.parse(text)?
 }
 
-test "a bash command with touch is refused and another is allowed" {
-    assert refusal(question(r#"{"tool":"bash","input":{"command":"touch x"}}"#)?) == .Some("crew refuses this command in a read-only seat")
-    assert refusal(question(r#"{"tool":"bash","input":{"command":"ls"}}"#)?) == .None
+test "pi forwarder blocks an unanswered permission question" {
+    provide { std.sys.Host } {
+        let cmd = std.sys.command("node")
+        std.sys.arg(mut cmd, "testdata/forwarder-check.mjs")
+        cmd.stdout = .Capture
+        let out = std.sys.Process.run(cmd)?.stdout
+        assert out.trim() == "unanswered:block cancelled:block unreadable:block shapeless:block refused:block:no allowed:allow"
+    }
 }
 
-test "a tool that is not bash is allowed and a bash call without a command is refused" {
-    assert refusal(question(r#"{"tool":"read","input":{"path":"a"}}"#)?) == .None
-    assert refusal(question(r#"{"tool":"bash","input":{}}"#)?) == .Some("the bash call has no command")
-    assert refusal(question(r#"{"input":{}}"#)?) == .Some("the question names no tool")
+test "a spike question with no tool or no command is refused" {
+    provide { std.sys.Host } {
+        assert read_only(question(r#"{"tool":"read","input":{"path":"a"}}"#)?) == .None
+        assert read_only(question(r#"{"tool":"bash","input":{}}"#)?) == .Some("the bash call has no command")
+        assert read_only(question(r#"{"input":{}}"#)?) == .Some("the question names no tool")
+    }
 }
 
 test "a turn answers each forwarder question and collects text and usage until pi settles" {
@@ -29,7 +36,7 @@ test "a turn answers each forwarder question and collects text and usage until p
         let lines = crew.acp.Lines.new()
         let t = turn(mut child, mut lines, "go", std.sys.Clock.now() + 20000000000)?
         assert t.allowed == 1 && t.blocked == 1
-        assert t.text == "first:true second:false crew refuses this command in a read-only seat"
+        assert t.text.starts_with("first:true second:false ")
         assert t.total_tokens == 130
         assert !t.aborted
     }
@@ -64,4 +71,162 @@ test "a prompt to a pi that already exited closes the turn, not a broken pipe" {
         let closed = try { let _ = turn(mut child, mut lines, "go", std.sys.Clock.now() + 20000000000)?; false } catch { TurnError.Closed => true, _ => ? }
         assert closed
     }
+}
+
+/// A pi talk in `root` that has its session and, when `prompting`, its prompt in flight.
+fn talking(root: str, writes: str, reads: bool) -> Talk
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, crew.readgate.Inspect } fails { std.json.Bad } {
+    let req = crew.claude.request(std.json.Value.parse("{\"turnId\":\"turn\"}")?)?
+    let seat = crew.seat.Seat { role: "builder", writes: writes.clone(), roots: crew.seat.roots("$root/work", .Some("$root/task")) }
+    let seating = Seating {
+        role: "builder", writes: writes.clone(), seat, session_file: "$root/turn.jsonl", journal: .Some("$root/journal.jsonl"),
+        exit: "$root/exit", runtime: root.clone(), pid: std.sys.Process.pid(), wait_s: 60, warn: false,
+    }
+    let t = talk(move seating, crew.readgate.new(gate_config("$root/work", .None, false, [])), reads, req, crew.claude.Host { home: root.clone(), base: root.clone(), env: [] })
+    feed(mut t, r#"{"type":"response","id":"state","success":true,"data":{"sessionId":"s"}}"#)?
+    t.prompting = true
+    t
+}
+
+fn feed(mut t: Talk, record: str) -> str
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, crew.readgate.Inspect } fails { std.json.Bad } {
+    receive(mut t, std.json.Value.parse(record)?)? ?? ""
+}
+
+/// A forwarder question as pi puts it on the pipe.
+fn ui(title: str, question: str) -> str {
+    "{\"type\":\"extension_ui_request\",\"id\":\"q\",\"method\":\"input\",\"title\":\"$title\",\"placeholder\":${std.json.encode(question)}}"
+}
+
+test "a settled pi run gives Node's stop reason, usage and error detail" {
+    provide { std.sys.Host } {
+        provide { crew.readgate.Inspect.Real } {
+            let dir = std.r#test.TempDir.with_prefix("crew-pi-talk")?
+            defer std.r#test.TempDir.close(move dir)?
+            let root = std.sys.Fs.resolve(dir.join(".")?)?
+            let whole = "{\"role\":\"assistant\",\"stopReason\":\"stop\",\"usage\":{\"input\":1,\"output\":2,\"cacheRead\":3,\"cacheWrite\":4,\"totalTokens\":10}}"
+            let long = whole.replace("\"stop\"", "\"length\"")
+            let broken = "{\"role\":\"assistant\",\"stopReason\":\"error\",\"errorMessage\":\"\",\"usage\":{\"input\":1}}"
+            let used = "\"usage\":{\"inputTokens\":1,\"outputTokens\":2,\"cachedReadTokens\":3,\"cachedWriteTokens\":4,\"totalTokens\":10}"
+            for (message, outcome, want) in [
+                (whole.clone(), "completed", "{\"result\":{\"stopReason\":\"end_turn\",$used}}"),
+                (long, "completed", "{\"result\":{\"stopReason\":\"max_tokens\",$used}}"),
+                (whole.clone(), "aborted", "{\"result\":{\"stopReason\":\"cancelled\",$used}}"),
+                (broken.clone(), "completed", "{\"result\":{\"stopReason\":\"end_turn\"}}"),
+                (broken, "failed", "{\"error\":{\"code\":-32603,\"message\":\"pi agent run ended with outcome \\\"failed\\\"\",\"data\":{\"errorKind\":\"pi-agent-error\",\"errorMessage\":\"\"}}}"),
+            ] {
+                let t = talking(root, "repo", false)?
+                feed(mut t, "{\"type\":\"agent_end\",\"messages\":[$message]}")?
+                feed(mut t, "{\"type\":\"crew\",\"crew\":\"ignored\"}")?
+                feed(mut t, "{\"type\":\"extension_ui_request\",\"id\":\"n\",\"method\":\"notify\",\"message\":\"{\\\"crew\\\":\\\"outcome\\\",\\\"outcome\\\":\\\"$outcome\\\"}\"}")?
+                feed(mut t, "{\"type\":\"agent_settled\",\"aborted\":false}")?
+                assert t.done == .Some("$want")
+            }
+            // The running sum freezes at the last complete message.
+            let t = talking(root, "repo", false)?
+            for message in [whole.clone(), whole.clone(), "{\"role\":\"assistant\"}", whole] {
+                feed(mut t, "{\"type\":\"message_end\",\"message\":$message}")?
+            }
+            assert t.usage_partial == .Some("{\"kind\":\"tokens\",\"inputTokens\":2,\"outputTokens\":4,\"cachedReadTokens\":6,\"cachedWriteTokens\":8,\"totalTokens\":20}")
+            assert std.sys.Fs.read_text("$root/turn.jsonl")?.lines().len() == 2
+        }
+    }
+}
+
+test "a read-only pi seat is refused writes and unsafe shell, and every seat is refused after a cut" {
+    provide { std.sys.Host } {
+        provide { crew.readgate.Inspect.Real } {
+            let dir = std.r#test.TempDir.with_prefix("crew-pi-talk")?
+            defer std.r#test.TempDir.close(move dir)?
+            let root = std.sys.Fs.resolve(dir.join(".")?)?
+            std.sys.Fs.make_dir_all("$root/work")?
+            std.sys.Fs.make_dir_all("$root/task")?
+            for (writes, tool, input, allowed) in [
+                ("none", "bash", "{\"command\":\"git status\"}", true),
+                ("none", "bash", "{\"command\":\"git status && touch x\"}", false),
+                ("repo", "bash", "{\"command\":\"pkill node\"}", false),
+                ("repo", "powershell", "{\"command\":\"kill 1\"}", false),
+                ("none", "edit", "{\"path\":\"a\"}", false),
+                ("repo", "write", "{\"path\":\"a\"}", true),
+                ("none", "read", "{\"path\":\"a\"}", true),
+            ] {
+                let t = talking(root, "$writes", false)?
+                let reply = feed(mut t, ui("crew.tool_call", "{\"id\":\"c\",\"tool\":\"$tool\",\"input\":$input}"))?
+                assert reply.contains("\\\"allow\\\":true") == allowed
+                // A claude seat puts the same command to the same check.
+                if tool == "bash" {
+                    let call = std.json.Value.parse("{\"kind\":\"execute\",\"rawInput\":$input}")?
+                    let pid = std.sys.Process.pid()
+                    assert crew.seat.permitted(t.seating.seat, call, { line => crew.seat.shell_allowed(crew.seat.ShellAsk { command: line.clone(), writes: "$writes", root: "$root/work", pid }) }) == allowed
+                }
+            }
+            let t = talking(root, "repo", false)?
+            assert feed(mut t, ui("crew.tool_call", "{\"id\":\"c\",\"input\":{}}"))?.contains("the question names no tool")
+            t.cut = true
+            assert feed(mut t, ui("crew.tool_call", "{\"id\":\"c\",\"tool\":\"read\",\"input\":{}}"))?.contains("ACP prompt cancelled")
+            assert feed(mut t, ui("crew.tool_call", "not json"))?.contains("\\\"allow\\\":false")
+        }
+    }
+}
+
+test "compaction attempts are paired in the journal and a read gate replaces a truncated result" {
+    provide { std.sys.Host } {
+        provide { crew.readgate.Inspect.Real } {
+            let dir = std.r#test.TempDir.with_prefix("crew-pi-talk")?
+            defer std.r#test.TempDir.close(move dir)?
+            let root = std.sys.Fs.resolve(dir.join(".")?)?
+            let t = talking(root, "repo", false)?
+            feed(mut t, r#"{"type":"compaction_start","reason":"threshold"}"#)?
+            feed(mut t, r#"{"type":"compaction_end","reason":"threshold","result":{"tokensBefore":9}}"#)?
+            feed(mut t, r#"{"type":"compaction_end","reason":"overflow","aborted":true}"#)?
+            let rows = std.sys.Fs.read_text("$root/journal.jsonl")?.lines()
+            assert rows.len() == 3
+            assert rows[0].contains("\"outcome\":null,\"tokens_before\":null,\"tokens_before_reason\":\"not-reported\"")
+            assert rows[1].contains("\"outcome\":\"completed\",\"tokens_before\":9,\"tokens_before_reason\":null")
+            assert rows[2].contains("\"outcome\":\"aborted\"")
+            let attempt = rows[0].split("\"attempt_id\":")[1].split(",")[0].clone()
+            assert rows[1].contains("\"attempt_id\":$attempt,") && !rows[2].contains("\"attempt_id\":$attempt,")
+            // Without the grant the result is left alone.
+            let asked = ui("crew.tool_result", "{\"id\":\"c\",\"tool\":\"read\",\"input\":{\"path\":\"a\"},\"content\":[{\"type\":\"text\",\"text\":\"body\"}],\"outputLines\":1}")
+            assert feed(mut t, asked)?.contains("\"value\":\"{}\"")
+            // With it, a whole read of a large file is refused and a ranged one is not.
+            std.sys.Fs.make_dir_all("$root/work")?
+            let lines: Vec<str> = []
+            for i in 0..3000 { lines.push("line $i") }
+            std.sys.write_text("$root/work/big.txt", std.text.join(lines, "\n"))?
+            let gated = talking(root, "repo", true)?
+            for (input, allowed) in [("{\"path\":\"big.txt\"}", false), ("{\"path\":\"big.txt\",\"offset\":1,\"limit\":5}", true)] {
+                assert feed(mut gated, ui("crew.tool_call", "{\"id\":\"r\",\"tool\":\"read\",\"input\":$input}"))?.contains("\\\"allow\\\":true") == allowed
+            }
+        }
+    }
+}
+
+test "the pi wait credits a host sleep and ranks the answer, the cut, an exit and a stall" {
+    let second: u64 = 1000000000
+    for (gap, step) in [(3600 * second, Step.Wait), (4975000000u64, Step.Cut), (4976000000u64, Step.Cut), (5000000000u64, Step.Cut), (5000000001u64, Step.Wait)] {
+        let t = timing(0, 1)
+        assert poll_at(mut t, Look { now: gap, sample: .Some(gap) }) == step
+    }
+    let t = timing(0, 3)
+    assert poll_at(mut t, Look { now: 3600 * second, sample: .Some(3600 * second) }) == .Wait
+    assert sleep_fields(t) == ",\"sleep_credited_s\":3599.975"
+    let blind = timing(0, 1)
+    assert poll_at(mut blind, Look { now: second, sample: .None }) == .Cut
+    assert sleep_fields(blind) == ",\"sleep_credited_s\":null,\"sleep_credit_reason\":\"clock-unavailable\""
+    for (look, step) in [
+        (Look { now: 3 * second, sample: .Some(3 * second), settled: true, exited: true }, Step.Answer),
+        (Look { now: 3 * second, sample: .Some(3 * second), exited: true }, Step.Cut),
+        (Look { now: 2 * second, sample: .Some(2 * second), exited: true }, Step.Closed),
+    ] {
+        let fresh = timing(0, 3)
+        assert poll_at(mut fresh, look) == step
+    }
+    let long = timing(0, 600)
+    let stalled: u64 = 0
+    for i in 1u64..121u64 {
+        let now = i * second + second
+        if poll_at(mut long, Look { now, sample: .Some(now), granted_at: second }) == .Stalled(120) { stalled = i }
+    }
+    assert stalled == 120
 }

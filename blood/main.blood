@@ -185,7 +185,7 @@ fails { std.sys.IoError } {
     }
 }
 
-/// `crew seat-turn REQUEST.json` runs one claude seat turn.
+/// `crew seat-turn REQUEST.json` runs one claude or pi seat turn.
 /// `crew pi-turn MESSAGE PROGRAM [ARG...]` runs one turn of a pi started in RPC mode with the
 /// forwarder loaded, and prints what the turn collected as one JSON line.
 /// `crew hook NAME` runs one Claude Code hook in place of its Node script; `readgate` and `fff` are

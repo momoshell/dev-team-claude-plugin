@@ -49,6 +49,7 @@ pub struct Request {
     pub return_path: str
     pub brief_text: Option<str>
     pub plan_path: str
+    pub brief_path: str
     pub partial_return_eligible: bool
     pub binaries: std.json.Value
 }
@@ -90,6 +91,7 @@ struct Skill {
 /// What is spawned and what `session/new` is sent.
 pub struct Launch {
     pub program: str
+    pub args: Vec<str> = []
     /// The whole environment of the seat, as `NAME=value`.
     pub env: Vec<str>
     pub session_params: str
@@ -102,7 +104,7 @@ pub fn text(v: std.json.Value, key: str) -> Option<str> {
     got.as_str()
 }
 
-fn str_or(v: std.json.Value, key: str, other: str) -> str {
+pub fn str_or(v: std.json.Value, key: str, other: str) -> str {
     text(v, key) ?? other.clone()
 }
 
@@ -121,6 +123,7 @@ pub fn request(json: std.json.Value) -> Request fails { std.json.Bad } {
         return_path: str_or(json, "returnPath", ""),
         brief_text: text(json, "briefText"),
         plan_path: str_or(json, "planPath", ""),
+        brief_path: str_or(json, "briefPath", ""),
         partial_return_eligible: partial,
     }
 }
@@ -137,14 +140,14 @@ pub fn absolute(base: str, path: str) -> str {
     if path.starts_with("/") { std.path.normalize(path) } else { std.path.normalize(std.path.join(base, path)) }
 }
 
-fn executable(path: str) -> bool needs { std.sys.Fs } {
+pub fn executable(path: str) -> bool needs { std.sys.Fs } {
     try {
         let st = std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?
         st.kind == std.sys.FileKind.File && (st.mode & 0o111u16) != 0u16
     } catch { std.sys.IoError { .. } => false }
 }
 
-fn on_path(name: str, env: Vec<(str, str)>) -> Option<str> needs { std.sys.Fs } {
+pub fn on_path(name: str, env: Vec<(str, str)>) -> Option<str> needs { std.sys.Fs } {
     let path = env_of(env, "PATH") ?? ""
     for dir in path.split(":") {
         if !dir.starts_with("/") { continue }
@@ -154,7 +157,7 @@ fn on_path(name: str, env: Vec<(str, str)>) -> Option<str> needs { std.sys.Fs } 
     .None
 }
 
-fn binary(label: str, binaries: std.json.Value, key: str, name: str, env: Vec<(str, str)>) -> str
+pub fn binary(label: str, binaries: std.json.Value, key: str, name: str, env: Vec<(str, str)>) -> str
 needs { std.sys.Fs } fails { Refused } {
     if binaries.get_view(key) is .Some(explicit) {
         let path = explicit.as_str() ?? ""
@@ -168,14 +171,14 @@ needs { std.sys.Fs } fails { Refused } {
     found
 }
 
-fn one_of(value: str, allowed: [str]) -> bool {
+pub fn one_of(value: str, allowed: [str]) -> bool {
     for a in allowed { if a == value { return true } }
     false
 }
 
 /// Whether every character of `value` is a lower-case letter, a digit or in `extra`; `upper` also
 /// lets capitals through.
-fn made_of(value: str, extra: str, upper: bool) -> bool {
+pub fn made_of(value: str, extra: str, upper: bool) -> bool {
     if value.is_empty() { return false }
     for c in value.chars() {
         let lower = c >= 97 && c <= 122
@@ -188,12 +191,12 @@ fn made_of(value: str, extra: str, upper: bool) -> bool {
     true
 }
 
-fn letters(value: str) -> bool {
+pub fn letters(value: str) -> bool {
     for c in value.chars() { if c < 97 || c > 122 { return false } }
     !value.is_empty()
 }
 
-fn strings(v: std.json.Value) -> Option<Vec<str>> {
+pub fn strings(v: std.json.Value) -> Option<Vec<str>> {
     if !v.is_array() { return .None }
     let out: Vec<str> = []
     for i in 0..v.len() {
@@ -204,14 +207,14 @@ fn strings(v: std.json.Value) -> Option<Vec<str>> {
     .Some(out)
 }
 
-fn list(definition: std.json.Value, key: str, refusal: str) -> Vec<str> fails { Refused } {
+pub fn list(definition: std.json.Value, key: str, refusal: str) -> Vec<str> fails { Refused } {
     let .Some(got) = definition.get_view(key) else { return [] }
     if got.is_null() { return [] }
     let .Some(items) = strings(got.to_owned()) else { fail refused("", refusal) }
     items
 }
 
-fn push_new(mut out: Vec<str>, item: str) {
+pub fn push_new(mut out: Vec<str>, item: str) {
     if !out.contains(item) { out.push(item.clone()) }
 }
 
@@ -278,11 +281,18 @@ fn scout(host: Host) -> str needs { std.sys.Fs } fails { Refused } {
     }
 }
 
-/// Every check that comes before a seat: a refusal here starts no process and writes nothing.
-pub fn preflight(req: Request, host: Host) -> Plan needs { std.sys.Fs } fails { Refused } {
-    if !req.definition.is_object() { fail refused("", "definition must be an object") }
-    let agent = str_or(req.definition, "agent", "")
-    if agent != "claude" { fail refused("", "unsupported agent: ${if agent.is_empty() { "undefined" } else { agent }}") }
+/// The request fields every seat checks, in Node's order.
+pub struct Common {
+    pub role: str
+    pub writes: str
+    pub wait_s: u64
+    pub provider: str
+    pub id: str
+    pub effort: str
+    pub workdir: str
+}
+
+pub fn common(req: Request, host: Host) -> Common fails { Refused } {
     if req.cwd.is_empty() { fail refused("", "cwd must be a nonempty string") }
     if req.session_file.is_empty() { fail refused("", "sessionFile must be a nonempty string") }
     if req.prompt.is_none() { fail refused("", "prompt must be a string") }
@@ -311,6 +321,25 @@ pub fn preflight(req: Request, host: Host) -> Plan needs { std.sys.Fs } fails { 
     let declared = str_or(req.definition, "writes", "")
     let writes = if declared == "repo" || declared == "task-dir" { declared.clone() } else { "none" }
     let workdir = absolute(host.base, req.cwd)
+    Common { role, writes, wait_s, effort, workdir, provider: parts[0].clone(), id: parts[1].clone() }
+}
+
+/// `value` as a number when it is all digits.
+pub fn number_of(value: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(value)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+/// Every check that comes before a seat: a refusal here starts no process and writes nothing.
+pub fn preflight(req: Request, host: Host) -> Plan needs { std.sys.Fs } fails { Refused } {
+    if !req.definition.is_object() { fail refused("", "definition must be an object") }
+    let agent = str_or(req.definition, "agent", "")
+    if agent != "claude" { fail refused("", "unsupported agent: ${if agent.is_empty() { "undefined" } else { agent }}") }
+    let shared = common(req, host)?
+    let role = shared.role.clone()
+    let writes = shared.writes.clone()
+    let wait_s = shared.wait_s
+    let effort = shared.effort.clone()
+    let workdir = shared.workdir.clone()
     let claude_acp = binary("claude ACP", req.binaries, "claudeAcp", "claude-agent-acp", host.env)?
     let claude = binary("claude", req.binaries, "claude", "claude", host.env)?
     let tools = tool_list(req.definition, writes)?
@@ -366,7 +395,7 @@ pub fn preflight(req: Request, host: Host) -> Plan needs { std.sys.Fs } fails { 
     if !req.task_dir.is_empty() { task_dir = .Some(absolute(host.base, req.task_dir)) }
     Plan {
         role, writes, wait_s, effort, workdir, claude_acp, claude, node, tools, skills, readgate, fff, agents, deny, task_dir,
-        model: parts[1].clone(),
+        model: shared.id.clone(),
         session_file: absolute(host.base, req.session_file),
     }
 }
@@ -409,7 +438,7 @@ fn write_skills(plan: Plan, runtime: str) needs { std.sys.Fs } fails { std.sys.I
     std.sys.write_text("$root/.claude-plugin/plugin.json", "{\n  \"name\": \"crew-skills-${plan.role}\",\n  \"version\": \"0.0.0\",\n  \"description\": \"Crew skills for the ${plan.role} seat\",\n  \"author\": {\n    \"name\": \"crew\"\n  }\n}")?
 }
 
-fn json_list(items: Vec<str>) -> str {
+pub fn json_list(items: Vec<str>) -> str {
     let out: Vec<str> = []
     for i in 0..items.len() { out.push(std.json.encode(items[i].clone())) }
     "[${std.text.join(out, ",")}]"
@@ -417,7 +446,7 @@ fn json_list(items: Vec<str>) -> str {
 
 /// The inherited environment with `overrides` applied; `.None` removes a name. As in Node, the pi
 /// seat keys are never inherited.
-fn environment(inherited: Vec<(str, str)>, overrides: Vec<(str, Option<str>)>) -> Vec<str> {
+pub fn environment(inherited: Vec<(str, str)>, overrides: Vec<(str, Option<str>)>) -> Vec<str> {
     let out: Vec<str> = []
     for i in 0..inherited.len() {
         let overridden = inherited[i].0 == "CREW_PI_AGENTS" || inherited[i].0.starts_with("CREW_ADVISOR")
@@ -432,7 +461,7 @@ fn environment(inherited: Vec<(str, str)>, overrides: Vec<(str, Option<str>)>) -
     out
 }
 
-fn set(mut vars: Vec<(str, Option<str>)>, name: str, value: str) {
+pub fn set(mut vars: Vec<(str, Option<str>)>, name: str, value: str) {
     vars.push((name.clone(), .Some(value.clone())))
 }
 

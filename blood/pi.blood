@@ -35,17 +35,6 @@ pub fn field(frame: std.json.Value, key: str) -> Option<str> {
     v.as_str()
 }
 
-/// The reason to refuse the tool call in `question`, or `.None` to allow it.
-/// A stand-in for the read-only gate: it refuses a bash command that contains `touch`.
-pub fn refusal(question: std.json.Value) -> Option<str> {
-    let .Some(tool) = field(question, "tool") else { return .Some("the question names no tool") }
-    if tool != "bash" { return .None }
-    let .Some(input) = question.get_view("input") else { return .Some("the bash call has no input") }
-    let .Some(command) = field(input.to_owned(), "command") else { return .Some("the bash call has no command") }
-    if command.contains("touch") { return .Some("crew refuses this command in a read-only seat") }
-    .None
-}
-
 /// The text a `message_update` frame adds, or `.None` when it adds none.
 pub fn delta(frame: std.json.Value) -> Option<str> {
     let .Some(event) = frame.get_view("assistantMessageEvent") else { return .None }
@@ -66,7 +55,7 @@ pub fn message_tokens(frame: std.json.Value) -> u64 {
 /// Sends `message` as a prompt to a pi running in RPC mode with the forwarder loaded.
 /// Answers each forwarder question and reads events until pi settles or `deadline_ns` passes.
 pub fn turn(mut child: std.sys.IoChild, mut lines: crew.acp.Lines, message: str, deadline_ns: u64) -> Turn
-needs { std.sys.Clock }
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
 fails { std.sys.IoError, std.json.Bad, std.Malformed, TurnError } {
     let record = "{\"id\":\"prompt\",\"type\":\"prompt\",\"message\":${std.json.encode(message)}}\n"
     if !crew.acp.write_open(mut child, record)? { fail .Closed }
@@ -83,21 +72,19 @@ fails { std.sys.IoError, std.json.Bad, std.Malformed, TurnError } {
             }
             if kind == "extension_ui_request" && field(frame, "method") == .Some("input") {
                 let id = field(frame, "id") ?? ""
+                let record = cancelled(id)
                 if field(frame, "title") == .Some(ASK) {
                     let question = std.json.Value.parse(field(frame, "placeholder") ?? "")?
-                    let verdict = "{\"allow\":true}"
-                    if refusal(question) is .Some(why) {
-                        verdict = "{\"allow\":false,\"reason\":${std.json.encode(why)}}"
+                    let verdict = allowing()
+                    if read_only(question) is .Some(why) {
+                        verdict = refusing(why)
                         t.blocked += 1
                     } else {
                         t.allowed += 1
                     }
-                    let record = "{\"type\":\"extension_ui_response\",\"id\":${std.json.encode(id)},\"value\":${std.json.encode(verdict)}}\n"
-                    if !crew.acp.write_open(mut child, record)? { fail .Closed }
-                } else {
-                    let record = "{\"type\":\"extension_ui_response\",\"id\":${std.json.encode(id)},\"cancelled\":true}\n"
-                    if !crew.acp.write_open(mut child, record)? { fail .Closed }
+                    record = answered(id, verdict)
                 }
+                if !crew.acp.write_open(mut child, "$record\n")? { fail .Closed }
             }
             if kind == "message_update" {
                 if delta(frame) is .Some(more) { t.text.push(more) }
@@ -114,4 +101,539 @@ fails { std.sys.IoError, std.json.Bad, std.Malformed, TurnError } {
         if child.read_stdout_within(mut chunk, left)? == 0 { fail .Closed }
         lines.feed(chunk)?
     }
+}
+
+fn cancelled(id: str) -> str { "{\"type\":\"extension_ui_response\",\"id\":${std.json.encode(id)},\"cancelled\":true}" }
+fn answered(id: str, value: str) -> str { "{\"type\":\"extension_ui_response\",\"id\":${std.json.encode(id)},\"value\":${std.json.encode(value)}}" }
+fn allowing() -> str { "{\"allow\":true}" }
+fn refusing(why: str) -> str { "{\"allow\":false,\"reason\":${std.json.encode(why)}}" }
+
+/// The `pi-turn` spike's gate: a shell command goes to the read-only list and a write is refused.
+fn read_only(question: std.json.Value) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(tool) = field(question, "tool") else { return .Some("the question names no tool") }
+    if tool == "edit" || tool == "write" { return .Some("this turn is read-only: $tool is refused") }
+    if tool != "bash" && tool != "powershell" { return .None }
+    let .Some(input) = question.get_view("input") else { return .Some("the $tool call has no input") }
+    let .Some(command) = field(input.to_owned(), "command") else { return .Some("the $tool call has no command") }
+    let verdict = crew.acp_permission.check_shell(command, .ReadOnly { seat_root: .None, git_refusal: .None })
+    if verdict.allowed { .None } else { .Some(verdict.reason ?? "refused") }
+}
+
+/// The reading tool and searches the read gate judges, for a pi seat.
+pub fn gate_config(workdir: str, task_dir: Option<str>, fff: bool, env: Vec<(str, str)>) -> crew.readgate.Config {
+    crew.readgate.Config {
+        cwd: workdir.clone(), task_dir: "${task_dir ?? ""}", handed: [],
+        max_lines: crew.claude.env_of(env, "CREW_READGATE_MAX_LINES"), max_bytes: crew.claude.env_of(env, "CREW_READGATE_MAX_BYTES"),
+        fff, stored: false, read_tool: "read", path_key: "path", hint: .None,
+    }
+}
+
+/// What a seat turn trusts about its pi: nothing in a frame can change it.
+pub struct Seating {
+    pub role: str
+    pub writes: str
+    pub seat: crew.seat.Seat
+    pub session_file: str
+    pub journal: Option<str>
+    pub exit: str
+    pub runtime: str
+    pub pid: u32
+    pub wait_s: u64
+    /// Whether this seat is owed a wait-limit warning.
+    pub warn: bool
+}
+
+/// One seat turn's state between frames.
+pub struct Talk {
+    seating: Seating
+    gate: crew.readgate.Gate
+    reads: bool
+    brief: Option<str>
+    plan: Option<str>
+    turn_id: str
+    session_id: Option<str>
+    ready: bool
+    /// Whether pi's run began, after which a refused command no longer ends the turn.
+    started: bool
+    /// The setup command pi refused, with its words.
+    refused: Option<str>
+    prompting: bool
+    cut: bool
+    pub usage_partial: Option<str>
+    /// The running sum of the four token classes and the total; `.None` once a message is incomplete.
+    running: Option<Vec<u64>>
+    /// The sum over `agent_end` batches; `spoiled` once an assistant message is incomplete.
+    total: Vec<u64>
+    counted: bool
+    spoiled: bool
+    stop: Option<str>
+    error: Option<str>
+    outcome: Option<str>
+    compacting: Option<str>
+    granted_at: u64
+    /// The response-shaped frame of the settled prompt.
+    done: Option<str>
+}
+
+pub fn talk(move seating: Seating, move gate: crew.readgate.Gate, reads: bool, req: crew.claude.Request, host: crew.claude.Host) -> Talk {
+    let builder = seating.role == "builder"
+    Talk {
+        seating, gate, reads,
+        brief: if builder && req.brief_path != "" { .Some(req.brief_path.clone()) } else { .None },
+        plan: if builder && req.plan_path != "" { .Some(req.plan_path.clone()) } else { .None },
+        turn_id: req.turn_id.clone(), session_id: .None, ready: false, started: false, refused: .None, prompting: false, cut: false, usage_partial: .None,
+        running: .Some([0, 0, 0, 0]), total: [0, 0, 0, 0], counted: false, spoiled: false,
+        stop: .None, error: .None, outcome: .None, compacting: .None, granted_at: 0, done: .None,
+    }
+}
+
+fn value_of(v: std.json.Value, key: str) -> str {
+    let .Some(got) = v.get_view(key) else { return "null" }
+    got.to_owned().encode()
+}
+
+fn member(v: std.json.Value, key: str) -> std.json.Value {
+    let .Some(got) = v.get_view(key) else { return std.json.Value.Null }
+    got.to_owned()
+}
+
+fn kind_of(tool: str) -> str {
+    if tool == "bash" || tool == "powershell" { return "execute" }
+    if tool == "read" { return "read" }
+    if tool == "edit" || tool == "write" { return "edit" }
+    if tool == "grep" || tool == "find" || tool == "ls" { return "search" }
+    "other"
+}
+
+/// The four token classes of an assistant message, then `totalTokens` when it is reported; `.None`
+/// unless all four classes are.
+fn usage_of(message: std.json.Value) -> Option<Vec<u64>> {
+    let usage = member(message, "usage")
+    let out: Vec<u64> = []
+    for key in ["input", "output", "cacheRead", "cacheWrite"] {
+        let .Some(n) = member(usage, "$key").as_u64() else { return .None }
+        out.push(n)
+    }
+    if member(usage, "totalTokens").as_u64() is .Some(n) { out.push(n) }
+    .Some(out)
+}
+
+/// Two usage sums; the total is there once either side reports it.
+fn summed(a: Vec<u64>, b: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..std.num.max(a.len(), b.len()) { out.push((if i < a.len() { a[i] } else { 0 }) + (if i < b.len() { b[i] } else { 0 })) }
+    out
+}
+
+fn usage_json(sums: Vec<u64>) -> str {
+    let total = if sums.len() > 4 { ",\"totalTokens\":${sums[4]}" } else { "" }
+    "{\"inputTokens\":${sums[0]},\"outputTokens\":${sums[1]},\"cachedReadTokens\":${sums[2]},\"cachedWriteTokens\":${sums[3]}$total}"
+}
+
+fn update(talk: Talk, body: str) needs { std.sys.Fs, std.sys.Clock } {
+    if !talk.prompting { return }
+    let .Some(session) = talk.session_id else { return }
+    let _ = crew.seat.record(talk.seating.session_file, "{\"sessionId\":${std.json.encode(session)},\"update\":$body,\"at\":${std.sys.Clock.wall().ns / 1000000}}")
+}
+
+fn bound(input: std.json.Value, key: str) -> crew.readgate.Bound {
+    let .Some(got) = input.get_view(key) else { return .Absent }
+    if got.to_owned().as_u64() is .Some(value) { return .At { value } }
+    .Invalid
+}
+
+fn request_of(question: std.json.Value) -> crew.readgate.Request {
+    let input = member(question, "input")
+    crew.readgate.Request {
+        tool: field(question, "tool") ?? "", call_id: field(question, "id") ?? "",
+        path: field(input, "path"), command: field(input, "command"),
+        offset: bound(input, "offset"), limit: bound(input, "limit"),
+    }
+}
+
+/// Why the tool call in `question` is refused, `.None` to allow it. A gated call is put to the same
+/// checks a claude seat's is and recorded as a permission row; then the read gate judges it.
+fn judge(mut talk: Talk, question: std.json.Value) -> Option<str>
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, crew.readgate.Inspect } fails { std.json.Bad } {
+    if talk.cut { return .Some("ACP prompt cancelled") }
+    let .Some(session) = talk.session_id.clone() else { return .Some("ACP session not established") }
+    let .Some(tool) = field(question, "tool") else { return .Some("the question names no tool") }
+    if tool == "bash" || tool == "powershell" || tool == "edit" || tool == "write" {
+        let kind = kind_of(tool)
+        if kind == "execute" {
+            let command = field(member(question, "input"), "command") ?? ""
+            let verdict = crew.seat.shell_verdict(crew.seat.ShellAsk { command, writes: talk.seating.writes.clone(), root: talk.seating.seat.roots.work.clone() ?? "", pid: talk.seating.pid })
+            if !verdict.allowed { return .Some(verdict.reason ?? "ACP permission rejected") }
+        }
+        let params = std.json.Value.parse("{\"sessionId\":${std.json.encode(session)},\"toolCall\":{\"toolCallId\":${value_of(question, "id")},\"title\":${std.json.encode(tool)},\"kind\":\"$kind\",\"status\":\"pending\",\"rawInput\":${value_of(question, "input")}},\"options\":[{\"optionId\":\"allow_once\",\"name\":\"Allow once\",\"kind\":\"allow_once\"},{\"optionId\":\"reject_once\",\"name\":\"Reject\",\"kind\":\"reject_once\"}]}")?
+        // A command reaches here only after the check above allowed it.
+        let replied = crew.seat.answer(talk.seating.seat, params, { _ => true })?
+        let _ = crew.seat.record(talk.seating.session_file, replied.row)
+        let chosen = replied.option ?? ""
+        crew.seat.note(talk.seating.journal, "acp_permission", "{\"role\":${std.json.encode(talk.seating.role)},\"policy\":\"injected\",\"optionId\":${std.json.encode(chosen)},\"tool\":\"$kind\"}")
+        if chosen != "allow_once" { return .Some("ACP permission rejected") }
+        talk.granted_at = if kind == "edit" { std.sys.Clock.now() } else { 0 }
+    }
+    if talk.reads { return crew.readgate.on_call(mut talk.gate, request_of(question)) }
+    .None
+}
+
+/// The answer to a tool result: the replacement the read gate gives it, or nothing.
+fn replaced(mut talk: Talk, question: std.json.Value) -> str needs { std.sys.Fs, crew.readgate.Inspect } {
+    if !talk.reads { return "{}" }
+    if !question.is_object() {
+        crew.readgate.record_lapse(talk.gate, "", "")
+        return "{}"
+    }
+    let parts: Vec<Option<str>> = []
+    let content = member(question, "content")
+    for i in 0..content.len() {
+        let .Some(part) = content.at_view(i) else { continue }
+        let part = part.to_owned()
+        parts.push(if field(part, "type") == .Some("text") { field(part, "text") } else { .None })
+    }
+    let outcome = crew.readgate.Outcome {
+        call: request_of(question), is_error: member(question, "isError").as_bool() == .Some(true), parts,
+        output_lines: member(question, "outputLines").as_u64(), measured: .None,
+    }
+    let .Some(text) = crew.readgate.on_result(mut talk.gate, outcome) else { return "{}" }
+    "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}]}"
+}
+
+fn compacted(mut talk: Talk, question: std.json.Value) -> str needs { std.sys.Fs, crew.readgate.Inspect } {
+    if !talk.reads { return "{}" }
+    let facts = crew.readgate.Compaction {
+        role: .Some(talk.seating.role.clone()), channel: true,
+        agent_ended: member(question, "agentEnded").as_bool() == .Some(true),
+        will_retry: member(question, "willRetry").as_bool() == .Some(true),
+        brief: talk.brief.clone(), plan: talk.plan.clone(), turn_id: .Some(talk.turn_id.clone()),
+    }
+    match crew.readgate.on_compaction(mut talk.gate, facts) {
+        .Quiet => "{}",
+        .Send { text, brief, plan } => "{\"send\":${std.json.encode(text)},\"brief\":$brief,\"plan\":$plan}",
+    }
+}
+
+/// A `pi_compaction` row: a start with no end still counts, and a lone end gets its own id.
+fn compaction(mut talk: Talk, frame: std.json.Value, started: bool) needs { std.sys.Fs, std.sys.Clock } {
+    if talk.turn_id.trim().is_empty() { return }
+    let fresh = "${talk.turn_id}-${std.sys.Clock.wall().ns}"
+    let attempt = if started { fresh.clone() } else { talk.compacting.clone() ?? fresh.clone() }
+    talk.compacting = if started { .Some(attempt.clone()) } else { .None }
+    let result = if started { std.json.Value.Null } else { member(frame, "result") }
+    let outcome = if started { "null" } else if member(frame, "aborted").as_bool() == .Some(true) { "\"aborted\"" } else if result.is_object() { "\"completed\"" } else { "\"failed\"" }
+    let extra = ""
+    if frame.get_view("willRetry") is .Some(w) && w.is_bool() { extra.push(",\"will_retry\":${w.to_owned().encode()}") }
+    if field(frame, "errorMessage") is .Some(message) { extra.push(",\"error_message\":${std.json.encode(message)}") }
+    let before = member(result, "tokensBefore")
+    let tokens = if before.as_u64() is .Some(n) { "$n,\"tokens_before_reason\":null" } else if before.is_null() { "null,\"tokens_before_reason\":\"not-reported\"" } else { "null,\"tokens_before_reason\":\"invalid\"" }
+    let usage = member(result, "usage")
+    let summary = "null,\"summary_usage_reason\":\"not-reported\""
+    if usage_of(result) is .Some(n) {
+        let whole = if n.len() > 4 { ",\"totalTokens\":${n[4]}" } else { "" }
+        summary = "{\"input\":${n[0]},\"output\":${n[1]},\"cacheRead\":${n[2]},\"cacheWrite\":${n[3]}$whole},\"summary_usage_reason\":null"
+    } else if !usage.is_null() {
+        summary = "null,\"summary_usage_reason\":\"incomplete\""
+    }
+    let reason = if field(frame, "reason") is .Some(r) { std.json.encode(r) } else { "null" }
+    crew.seat.note(talk.seating.journal, "pi_compaction", "{\"turn_id\":${std.json.encode(talk.turn_id)},\"role\":${std.json.encode(talk.seating.role)},\"recording\":${std.json.encode(recording(talk.seating.session_file))},\"attempt_id\":${std.json.encode(attempt)},\"reason\":$reason,\"outcome\":$outcome$extra,\"tokens_before\":$tokens,\"summary_usage\":$summary}")
+}
+
+fn recording(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+/// The `session/prompt` response Node's server gives for the settled run.
+fn settled(talk: Talk) -> str {
+    let outcome = talk.outcome.clone() ?? ""
+    let reason = if talk.cut || outcome == "aborted" { "cancelled" } else if outcome != "completed" { "" } else if talk.stop == .Some("length") { "max_tokens" } else { "end_turn" }
+    if reason == "" {
+        let named = if talk.outcome is .Some(o) { std.json.encode(o) } else { "null" }
+        let detail = if talk.error is .Some(e) { ",\"errorMessage\":${std.json.encode(e)}" } else { "" }
+        return "{\"error\":{\"code\":-32603,\"message\":${std.json.encode("pi agent run ended with outcome $named")},\"data\":{\"errorKind\":\"pi-agent-error\"$detail}}}"
+    }
+    let usage = if talk.counted && !talk.spoiled { ",\"usage\":${usage_json(talk.total)}" } else { "" }
+    "{\"result\":{\"stopReason\":\"$reason\"$usage}}"
+}
+
+/// What the forwarder tells without waiting for an answer.
+fn told(mut talk: Talk, notice: std.json.Value) needs { std.sys.Fs, std.sys.Clock, crew.readgate.Inspect } {
+    let event = field(notice, "crew") ?? ""
+    if event == "ready" { talk.ready = member(notice, "v").as_u64() == .Some(1) }
+    if event == "turn_start" && talk.reads { crew.readgate.on_turn_start(mut talk.gate, member(notice, "index").as_u64()) }
+    if event == "outcome" { talk.outcome = field(notice, "outcome") }
+    if event == "reminder" {
+        crew.readgate.record_reminder(talk.gate, field(notice, "outcome") ?? "failed", .Some(talk.turn_id.clone()), member(notice, "brief").as_bool() == .Some(true), member(notice, "plan").as_bool() == .Some(true))
+    }
+    if event == "tool_result_unanswered" && talk.reads {
+        let input = member(notice, "input")
+        let tool = field(notice, "tool") ?? ""
+        crew.readgate.record_lapse(talk.gate, tool, field(input, if tool == "bash" { "command" } else { "path" }) ?? "")
+    }
+    if event == "warn" { crew.seat.note(talk.seating.journal, "wait_warning", std.json.encode(field(notice, "outcome") ?? "failed")) }
+}
+
+/// Applies one record from pi and returns the answer to send, if it asked for one.
+pub fn receive(mut talk: Talk, frame: std.json.Value) -> Option<str>
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, crew.readgate.Inspect } fails { std.json.Bad } {
+    let kind = field(frame, "type") ?? ""
+    if kind == "response" {
+        let state = field(frame, "id") == .Some("state")
+        if member(frame, "success").as_bool() == .Some(false) {
+            let prompt = field(frame, "command") == .Some("prompt") && talk.prompting && !talk.started
+            if state || prompt { talk.refused = .Some("${if state { "get_state" } else { "prompt" }}: ${field(frame, "error") ?? ""}") }
+        } else if state {
+            if field(member(frame, "data"), "sessionId") is .Some(id) && id != "" { talk.session_id = .Some(id.clone()) }
+        }
+        return .None
+    }
+    if kind == "extension_ui_request" {
+        let method = field(frame, "method") ?? ""
+        let id = field(frame, "id") ?? ""
+        if method == "notify" {
+            let notice = try { std.json.Value.parse(field(frame, "message") ?? "")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            told(mut talk, notice)
+            return .None
+        }
+        if method == "input" {
+            let title = field(frame, "title") ?? ""
+            let question = try { std.json.Value.parse(field(frame, "placeholder") ?? "")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            if title == ASK {
+                return .Some(answered(id, if judge(mut talk, question)? is .Some(why) { refusing(why) } else { allowing() }))
+            }
+            if title == "crew.tool_result" { return .Some(answered(id, replaced(mut talk, question))) }
+            if title == "crew.compaction" { return .Some(answered(id, compacted(mut talk, question))) }
+        }
+        // Nobody is there to answer another extension's dialog.
+        if method == "input" || method == "select" || method == "confirm" || method == "editor" { return .Some(cancelled(id)) }
+        return .None
+    }
+    if kind == "compaction_start" || kind == "compaction_end" {
+        compaction(mut talk, frame, kind == "compaction_start")
+        return .None
+    }
+    if kind == "extension_error" {
+        crew.seat.note(talk.seating.journal, "pi_extension_error", "{\"role\":${std.json.encode(talk.seating.role)},\"event\":${value_of(frame, "event")},\"error\":${value_of(frame, "error")}}")
+        return .None
+    }
+    if !talk.prompting { return .None }
+    if kind == "agent_start" { talk.started = true }
+    if kind == "message_update" {
+        let step = member(frame, "assistantMessageEvent")
+        let what = field(step, "type") ?? ""
+        let row = if what == "text_delta" { "agent_message_chunk" } else if what == "thinking_delta" { "agent_thought_chunk" } else { "" }
+        if row != "" && field(step, "delta") is .Some(more) {
+            talk.granted_at = 0
+            update(talk, "{\"sessionUpdate\":\"$row\",\"content\":{\"type\":\"text\",\"text\":${std.json.encode(more)}}}")
+        }
+    }
+    if kind == "message_end" && field(member(frame, "message"), "role") == .Some("assistant") {
+        if talk.running is .Some(sums) {
+            if usage_of(member(frame, "message")) is .Some(got) {
+                let next = summed(sums, got)
+                update(talk, "{\"sessionUpdate\":\"usage_update\",\"usage\":${usage_json(next)}}")
+                talk.usage_partial = .Some("{\"kind\":\"tokens\",${usage_json(next)[1..usage_json(next).len()]}")
+                talk.running = .Some(next)
+            } else {
+                talk.running = .None
+            }
+        }
+    }
+    if kind == "tool_execution_start" {
+        talk.granted_at = 0
+        let tool = field(frame, "toolName") ?? ""
+        update(talk, "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":${value_of(frame, "toolCallId")},\"title\":${std.json.encode(tool)},\"kind\":\"${kind_of(tool)}\",\"status\":\"in_progress\",\"rawInput\":${value_of(frame, "args")}}")
+    }
+    if kind == "tool_execution_end" {
+        talk.granted_at = 0
+        let status = if member(frame, "isError").as_bool() == .Some(true) { "failed" } else { "completed" }
+        update(talk, "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":${value_of(frame, "toolCallId")},\"status\":\"$status\",\"rawOutput\":${value_of(frame, "result")}}")
+    }
+    if kind == "agent_end" {
+        let messages = member(frame, "messages")
+        for i in 0..messages.len() {
+            let .Some(view) = messages.at_view(i) else { continue }
+            let message = view.to_owned()
+            if field(message, "role") != .Some("assistant") { continue }
+            talk.stop = field(message, "stopReason")
+            talk.error = field(message, "errorMessage")
+            if usage_of(message) is .Some(got) {
+                talk.total = summed(talk.total, got)
+                talk.counted = true
+            } else {
+                talk.spoiled = true
+            }
+        }
+    }
+    if kind == "agent_settled" {
+        if talk.outcome.is_none() && member(frame, "aborted").as_bool() == .Some(true) { talk.outcome = .Some("aborted") }
+        talk.done = .Some(settled(talk))
+    }
+    .None
+}
+
+/// A forwarder command: host text reaches the model through the forwarder, which never expands it.
+fn host(payload: str) -> str {
+    "{\"type\":\"prompt\",\"message\":${std.json.encode("/crew-host $payload")}}"
+}
+
+const RETURN_NOW: str = "Pi wait limit warning: Return now by writing the issued return file. Set status: \"insufficient\", include summary and details.summary, omit details.gap, and use details.notes to say what is built, what is verified, and what remains."
+const READY_NS: u64 = 120000000000
+const STALL_NS: u64 = 120000000000
+const SAMPLE_NS: u64 = 25000000
+/// A polling gap over this is read as the host having slept, as `host-sleep.mjs` does.
+const SUSPEND_GAP_NS: u64 = 5000000000
+
+/// The turn's wait, with the host sleep credited back to it.
+@derive(Copy)
+pub struct SeatTiming {
+    start: u64
+    budget: u64
+    last: u64
+    credited: u64
+    available: bool
+}
+
+pub fn timing(now: u64, wait_s: u64) -> SeatTiming {
+    // A wait too long for the clock never ends the turn.
+    let budget = if wait_s > 9000000000 { 9000000000000000000 } else { wait_s * 1000000000 }
+    SeatTiming { start: now, budget, last: now, credited: 0, available: true }
+}
+
+/// One look at the seat, at monotonic time `now`; `sample` is the sleep sampler's reading.
+@derive(Copy)
+pub struct Look {
+    pub now: u64
+    pub sample: Option<u64>
+    pub settled: bool = false
+    pub exited: bool = false
+    /// The time of an edit grant with no progress since; 0 is none.
+    pub granted_at: u64 = 0
+}
+
+/// What the turn does after a look. `Stalled` carries the silent seconds.
+@derive(Copy, std.Eq, std.Show)
+pub enum Step {
+    Answer
+    Cut
+    Closed
+    Stalled(u64)
+    Wait
+}
+
+/// The time spent against the budget; a gap between samples over 5s is credited, less one poll.
+pub fn spent(mut t: SeatTiming, now: u64, sample: Option<u64>) -> u64 {
+    if t.available {
+        if sample is .Some(at) && at >= t.last {
+            if at - t.last > SUSPEND_GAP_NS { t.credited += at - t.last - SAMPLE_NS }
+            t.last = at
+        } else {
+            t.available = false
+        }
+    }
+    let gone = now - t.start
+    if gone > t.credited { gone - t.credited } else { 0 }
+}
+
+/// A settled answer outranks the cut, the cut outranks an exit, and an exit outranks a stall.
+pub fn poll_at(mut t: SeatTiming, look: Look) -> Step {
+    let used = spent(mut t, look.now, look.sample)
+    if look.settled { return .Answer }
+    if used >= t.budget { return .Cut }
+    if look.exited { return .Closed }
+    if look.granted_at != 0 && look.now - look.granted_at >= STALL_NS { return .Stalled((look.now - look.granted_at) / 1000000000) }
+    .Wait
+}
+
+/// The members Node adds to a result or error for the host sleep, empty when there was none.
+pub fn sleep_fields(t: SeatTiming) -> str {
+    if !t.available { return ",\"sleep_credited_s\":null,\"sleep_credit_reason\":\"clock-unavailable\"" }
+    let ms = t.credited / 1000000
+    if ms == 0 { return "" }
+    let part = "${1000 + ms % 1000}"
+    ",\"sleep_credited_s\":${ms / 1000}.${part[1..4]}"
+}
+
+fn pump(mut talk: Talk, mut wire: crew.seat_transport.Wire, pipe: std.os.Fd, setup: u64)
+needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, crew.readgate.Inspect }
+fails { crew.claude.Refused, std.json.Bad, std.sys.IoError } {
+    let batch = crew.seat_transport.pump(mut wire, "${std.path.parent_view(talk.seating.exit) ?? ""}/stream.jsonl")?
+    for i in 0..batch.len() {
+        if receive(mut talk, batch[i].frame.clone())? is .Some(reply) { crew.seat_transport.send(mut wire, pipe, reply, setup)? }
+    }
+}
+
+/// Fails the turn once pi has refused a command it cannot go on without.
+fn unrefused(talk: Talk) fails { crew.claude.Refused } {
+    let .Some(why) = talk.refused else { return }
+    fail crew.claude.refused("acp-protocol-mismatch", "acp seat ${talk.seating.role} refused $why [acp-protocol-mismatch]")
+}
+
+/// Waits for pi and its forwarder, runs the one prompt and returns the turn result, or cuts it.
+pub fn converse(mut talk: Talk, mut wire: crew.seat_transport.Wire, pipe: std.os.Fd, prompt: str) -> str
+needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, crew.readgate.Inspect }
+fails { crew.claude.Refused, std.json.Bad, std.sys.IoError } {
+    let role = talk.seating.role.clone()
+    let setup = std.sys.Clock.now() + READY_NS
+    crew.seat_transport.send(mut wire, pipe, "{\"id\":\"state\",\"type\":\"get_state\"}", setup)?
+    // A successful `get_state` alone does not prove the gate loaded.
+    while !talk.ready || talk.session_id.is_none() {
+        let exited = crew.seat.seen(talk.seating.exit)
+        pump(mut talk, mut wire, pipe, setup)?
+        unrefused(talk)?
+        if talk.ready && talk.session_id.is_some() { break }
+        if exited { fail crew.claude.refused("acp-seat-closed", "acp seat $role exited before it was ready [acp-seat-closed]") }
+        if std.sys.Clock.now() >= setup { fail crew.claude.refused("acp-request-timeout", "acp seat $role did not report a session and its forwarder [acp-request-timeout]") }
+        std.time.sleep(std.time.millis(25))
+    }
+
+    let wait_s = talk.seating.wait_s
+    let clock = timing(std.sys.Clock.now(), wait_s)
+    talk.prompting = true
+    crew.seat_transport.send(mut wire, pipe, host("{\"op\":\"prompt\",\"text\":${std.json.encode(prompt)}}"), std.u64.MAX)?
+    let warning = talk.seating.warn
+    let stalled: u64 = 0
+    loop {
+        let now = std.sys.Clock.now()
+        let slept = clock.credited
+        let used = spent(mut clock, now, .Some(now))
+        // A suspended host does not make an edit grant silent.
+        if talk.granted_at != 0 { talk.granted_at += clock.credited - slept }
+        if used >= clock.budget { break }
+        if !std.sys.Fs.exists(talk.seating.runtime)? {
+            fail crew.claude.Refused { reason: "acp-seat-runtime-missing", message: "$role runtime ${talk.seating.runtime} disappeared mid-turn (acp-seat-runtime-missing)", detail: sleep_fields(clock) }
+        }
+        if warning && used >= clock.budget / 100 * 85 {
+            crew.seat_transport.send(mut wire, pipe, host("{\"op\":\"warn\",\"text\":${std.json.encode(RETURN_NOW)}}"), std.u64.MAX)?
+            warning = false
+        }
+        let exited = crew.seat.seen(talk.seating.exit)
+        pump(mut talk, mut wire, pipe, std.u64.MAX)?
+        unrefused(talk)?
+        let after = std.sys.Clock.now()
+        match poll_at(mut clock, Look { now: after, sample: .Some(after), settled: talk.done.is_some(), exited, granted_at: talk.granted_at }) {
+            .Answer => {
+                let result = crew.seat.result_of(role, talk.seating.journal, talk.usage_partial, std.json.Value.parse(talk.done.clone() ?? "")?)?
+                return "${result[0..result.len() - 1]}${sleep_fields(clock)}}"
+            },
+            .Cut => break,
+            .Closed => fail crew.claude.Refused { reason: "acp-seat-closed", message: "$role exited before answering (acp-seat-closed)", detail: sleep_fields(clock) },
+            .Stalled(silence) => {
+                stalled = silence
+                crew.seat.note(talk.seating.journal, "acp_permission_stall", "{\"role\":${std.json.encode(role)},\"tool\":\"edit\",\"permission_at\":${std.sys.Clock.wall().ns / 1000000 - (stalled * 1000).to_i64()},\"silence_s\":$stalled}")
+                break
+            },
+            .Wait => std.time.sleep(std.time.millis(25)),
+        }
+    }
+    // The abort is a courtesy: its answer is never awaited, and a failed write cannot replace the cut.
+    talk.cut = true
+    try {
+        crew.seat_transport.send(mut wire, pipe, "{\"type\":\"abort\"}", std.u64.MAX)?
+    } catch {
+        crew.claude.Refused { reason, .. } => crew.seat.note(talk.seating.journal, "acp_cancel_failed", "{\"role\":${std.json.encode(role)},\"reason\":${std.json.encode(reason)},\"bytesWritten\":${wire.torn}}"),
+    }
+    if stalled != 0 { fail crew.claude.Refused { reason: "acp-permission-stall", message: "$role produced no non-usage update for ${stalled}s after an edit permission grant (acp-permission-stall)", detail: sleep_fields(clock) } }
+    fail crew.claude.Refused { reason: "acp-seat-deadline", message: "$role produced no answer within ${wait_s}s (acp-seat-deadline)", detail: sleep_fields(clock) }
 }

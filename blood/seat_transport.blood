@@ -1,4 +1,4 @@
-/// The private, detached claude seat: its runtime layout, its command FIFO and its stream file, as
+/// The private, detached claude or pi seat: its runtime layout, its command FIFO and its stream file, as
 /// `crew/acp-client.mjs` and `crew/acp/wire.mjs` keep them.
 namespace crew.seat_transport
 
@@ -30,6 +30,8 @@ pub struct Wire {
     pub seq: u64
     /// Bytes of a frame that was only partly written. Nothing may follow it.
     pub torn: u64
+    /// Frames are pi RPC records, not JSON-RPC 2.0.
+    pub rpc: bool = false
 }
 
 pub fn wire(role: str) -> Wire {
@@ -143,7 +145,9 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { crew.claude.Refused
     mark(paths, .None)?
     let pgid_tmp = "${paths.pgid}.tmp"
     let exit_tmp = "${paths.exit}.tmp"
-    let shell = "trap ':' TERM INT; rm -f ${shq(paths.exit)}; mkfifo ${shq(paths.fifo)} 2>/dev/null; printf '%s' $$$$ >${shq(pgid_tmp)}; mv ${shq(pgid_tmp)} ${shq(paths.pgid)}; CREW_SEAT_PID=$$$$; export CREW_SEAT_PID; ${shq(launch.program)}  <${shq(paths.fifo)} >>${shq(paths.stream)} 2>>${shq(paths.stderr)}; printf '%s' $$? >${shq(exit_tmp)}; mv ${shq(exit_tmp)} ${shq(paths.exit)}"
+    let command = shq(launch.program)
+    for i in 0..launch.args.len() { command.push(" ${shq(launch.args[i])}") }
+    let shell = "trap ':' TERM INT; rm -f ${shq(paths.exit)}; mkfifo ${shq(paths.fifo)} 2>/dev/null; printf '%s' $$$$ >${shq(pgid_tmp)}; mv ${shq(pgid_tmp)} ${shq(paths.pgid)}; CREW_SEAT_PID=$$$$; export CREW_SEAT_PID; $command <${shq(paths.fifo)} >>${shq(paths.stream)} 2>>${shq(paths.stderr)}; printf '%s' $$? >${shq(exit_tmp)}; mv ${shq(exit_tmp)} ${shq(paths.exit)}"
     let pid: u32 = 0u32
     try {
         let cmd = std.sys.argv_command(["/bin/sh", "-c", shell])
@@ -240,8 +244,9 @@ pub fn pump(mut wire: Wire, stream: str) -> Vec<Frame> needs { std.sys.Fs } fail
             let frame = std.json.Value.parse(line)?
             let version = if frame.get_view("jsonrpc") is .Some(v) { v.as_str() ?? "" } else { "" }
             let method = if frame.get_view("method") is .Some(m) { m.is_str() } else { false }
-            if version != "2.0" || (!method && frame.get_view("id").is_none()) {
-                fail acp("acp-malformed-frame", "acp seat ${wire.role} wrote a frame that is not JSON-RPC 2.0")
+            let typed = if frame.get_view("type") is .Some(t) { t.is_str() } else { false }
+            if (wire.rpc && !typed) || (!wire.rpc && (version != "2.0" || (!method && frame.get_view("id").is_none()))) {
+                fail acp("acp-malformed-frame", "acp seat ${wire.role} wrote a frame that is not ${if wire.rpc { "a pi RPC record" } else { "JSON-RPC 2.0" }}")
             }
             out.push(Frame { frame })
         }

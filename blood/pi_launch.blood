@@ -1,0 +1,522 @@
+/// The pi seat launch: the arguments, environment and files `crew/adapters/adapter-pi.mjs` and the pi
+/// branches of `crew/acp/seat.mjs` build. The forwarder stands where Node loads `acp-server.ts`, and
+/// `readgate.ts` is not loaded: its rules answer through the forwarder.
+namespace crew.pi_launch
+
+const SUBAGENT: str = "crew/pi/extensions/subagent.ts"
+const ADVISOR: str = "crew/pi/extensions/advisor.ts"
+const READGATE: str = "crew/pi/extensions/readgate.ts"
+/// The bounds `advisor.ts` reads the manifest with.
+const MANIFEST_CAP: u64 = 65536
+
+/// A checked request for a pi seat.
+pub struct Plan {
+    pub role: str
+    pub writes: str
+    pub wait_s: u64
+    pub workdir: str
+    pub session_file: str
+    pub task_dir: Option<str>
+    pub readgate: bool
+    pub fff: Option<str>
+    model: str
+    effort: str
+    pi: str
+    skills: Vec<str>
+    extensions: Vec<str>
+    agents: Option<str>
+    advisor: Option<Cell>
+    agent_config: Option<AgentConfig>
+}
+
+struct Cell {
+    model: str
+    effort: str
+    provider: str
+    id: str
+}
+
+struct AgentConfig {
+    base_dir: str
+    settings: str
+    names: Vec<str>
+}
+
+fn refused(reason: str, message: str) -> crew.claude.Refused { crew.claude.refused(reason, message) }
+
+fn provider_of(name: str) -> Option<str> {
+    if name == "openai" { return .Some("openai-codex") }
+    if name == "anthropic" { return .Some("anthropic") }
+    if name == "meta" { return .Some("meta") }
+    .None
+}
+
+fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.kind == std.sys.FileKind.File } catch { std.sys.IoError { .. } => false }
+}
+
+fn there(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+fn skill(name: str, host: crew.claude.Host, workdir: str) -> str needs { std.sys.Fs } fails { crew.claude.Refused } {
+    if name.is_empty() { fail refused("", "skill must be a nonempty string, got \"\"") }
+    let path = ""
+    if name.contains("/") || name.ends_with(".md") {
+        path = crew.claude.absolute(workdir, name)
+    } else {
+        let root = std.path.join(host.home, "skills")
+        path = crew.claude.absolute(root, "$name/SKILL.md")
+        if !path.starts_with("$root/") { fail refused("", "skill ${std.json.encode(name)} escapes the skills root") }
+    }
+    if !is_file(path) { fail refused("", "granted skill ${std.json.encode(path)} is not a file") }
+    path
+}
+
+fn advisor_cell(advisor: std.json.Value) -> Option<Cell> {
+    let model = crew.claude.text(advisor, "model") ?? ""
+    let effort = crew.claude.text(advisor, "effort") ?? ""
+    if (crew.claude.text(advisor, "agent") ?? "") != "pi" || !crew.claude.one_of(effort, ["low", "medium", "high", "xhigh", "max"]) { return .None }
+    let parts = model.split("/")
+    if parts.len() != 2 || model.len() > 128 || !crew.claude.made_of(parts[0].clone(), "-", false) || !crew.claude.made_of(parts[1].clone(), "._-", true) || parts[1].starts_with(".") || parts[1].starts_with("_") || parts[1].starts_with("-") { return .None }
+    .Some(Cell { model, effort, provider: parts[0].clone(), id: parts[1].clone() })
+}
+
+/// The registered scout as `CREW_PI_AGENTS` carries it, after the checks Node makes on its definition.
+fn scout(role: str, host: crew.claude.Host) -> str needs { std.sys.Fs } fails { crew.claude.Refused } {
+    let path = std.path.join(host.home, "crew/pi/agents/scout.json")
+    let bad = "seat $role agent definition scout expected"
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail refused("agent-def-invalid", "$bad a readable JSON definition, found unreadable, at $path"),
+        std.Malformed { .. } => fail refused("agent-def-invalid", "$bad a readable JSON definition, found unreadable, at $path"),
+    }
+    let def = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => fail refused("agent-def-invalid", "$bad parseable JSON, found unparseable, at $path") }
+    if (crew.claude.text(def, "name") ?? "") != "scout" {
+        let named = if def.get_view("name") is .Some(v) { v.to_owned().encode() } else if def.is_object() || def.is_array() { "undefined" } else { def.encode() }
+        fail refused("agent-def-invalid", "$bad name \"scout\", found name $named, at $path")
+    }
+    if (crew.claude.text(def, "prompt") ?? "").trim().is_empty() {
+        let got = if def.get_view("prompt") is .Some(v) { v.to_owned().encode() } else { "missing prompt" }
+        fail refused("agent-def-invalid", "$bad a non-empty prompt, found $got, at $path")
+    }
+    "[{\"name\":\"scout\",\"def\":${std.json.encode(path)}}]"
+}
+
+/// The operator's pi agent directory, read before anything is written.
+fn agent_config(role: str, host: crew.claude.Host, workdir: str) -> AgentConfig needs { std.sys.Fs } fails { crew.claude.Refused } {
+    let failed = "seat $role pi agent directory materialisation failed:"
+    let project = std.path.join(workdir, ".pi/mcp.json")
+    if there(project) { fail refused("grant-unsupported", "$failed project MCP config $project would add to or override the granted servers") }
+    let given = crew.claude.env_of(host.env, "PI_CODING_AGENT_DIR")
+    if given == .Some("") { fail refused("grant-unsupported", "$failed PI_CODING_AGENT_DIR must not be empty") }
+    let base_dir = crew.claude.absolute(host.base, given ?? "${crew.claude.env_of(host.env, "HOME") ?? "/"}/.pi/agent")
+    let settings = "{}"
+    let names: Vec<str> = []
+    try {
+        let file = std.path.join(base_dir, "settings.json")
+        if std.sys.Fs.exists(file)? {
+            let parsed = std.json.Value.parse(std.sys.Fs.read_text(file)?)?
+            if !parsed.is_object() { fail refused("grant-unsupported", "$failed settings.json must contain an object") }
+            settings = parsed.encode()
+        }
+        if std.sys.Fs.exists(base_dir)? {
+            for entry in std.sys.Fs.list(base_dir)? { names.push(entry.name.clone()) }
+        }
+    } catch {
+        std.sys.IoError { path, .. } => fail refused("grant-unsupported", "$failed cannot read $path"),
+        std.json.Bad { .. } => fail refused("grant-unsupported", "$failed settings.json is not JSON"),
+        std.Malformed { .. } => fail refused("grant-unsupported", "$failed settings.json is not UTF-8"),
+        _ => ?,
+    }
+    AgentConfig { base_dir, settings, names }
+}
+
+/// Every check that comes before a pi seat: a refusal here starts no process and writes nothing.
+pub fn preflight(req: crew.claude.Request, host: crew.claude.Host) -> Plan needs { std.sys.Fs } fails { crew.claude.Refused } {
+    let shared = crew.claude.common(req, host)?
+    let role = shared.role.clone()
+    let workdir = shared.workdir.clone()
+    let .Some(mapped) = provider_of(shared.provider) else {
+        fail refused("", "adapter-pi: no pi provider for roster provider \"${shared.provider}\" (known: openai, anthropic, meta) — refusing a guessed passthrough: pi synthesizes phantom models on narrowed lookups")
+    }
+    let pi = crew.claude.binary("pi", req.binaries, "pi", "pi", host.env)?
+
+    let skills_refusal = "skills must be a list of skill names or paths"
+    let names = crew.claude.list(req.definition, "skills", skills_refusal)?
+    let extensions_refusal = "extensions must be a list of extension names"
+    let asked = crew.claude.list(req.definition, "extensions", extensions_refusal)?
+    for i in 0..asked.len() { if asked[i].is_empty() { fail refused("", extensions_refusal) } }
+    if asked.contains("skeletonread") { fail refused("grant-unsupported", "skeletonread grant is unsupported for pi seat $role") }
+    let advisor: Option<Cell> = .None
+    if req.definition.get_view("advisor") is .Some(given) && !given.is_null() {
+        if role != "builder" { fail refused("grant-unsupported", "advisor grant is unsupported for seat $role") }
+        advisor = advisor_cell(given.to_owned())
+        if advisor.is_none() { fail lane_refusal(role, "the advisor cell is not a pi provider/id with an effort") }
+    }
+
+    let fff: Option<str> = .None
+    let readgate = false
+    let subagent = false
+    let extensions: Vec<str> = []
+    for i in 0..asked.len() {
+        let name = asked[i].clone()
+        if name == "fff" {
+            let .Some(bin) = crew.claude.on_path("fff-mcp", host.env) else {
+                fail refused("extension-missing", "seat $role: fff MCP server binary \"fff-mcp\" was not found on an absolute PATH directory")
+            }
+            fff = .Some(bin)
+        } else if crew.claude.letters(name) {
+            let relative = "crew/pi/extensions/$name.ts"
+            let path = std.path.join(host.home, relative)
+            if !there(path) { fail refused("extension-missing", "seat $role extension grant expected an existing checkout-relative path, found missing, at $path") }
+            if relative == READGATE {
+                readgate = true
+            } else if relative == SUBAGENT {
+                subagent = true
+                crew.claude.push_new(mut extensions, path)
+            } else if relative == ADVISOR {
+                crew.claude.push_new(mut extensions, path)
+            } else {
+                fail refused("grant-unsupported", "adapter-pi: unknown-registering-extension \"$path\": expected a declared first-party extension, found missing declaration")
+            }
+        } else {
+            fail refused("unknown-grant", "seat $role has unregistered extension ${std.json.encode(name)}")
+        }
+    }
+    let agents: Option<str> = .None
+    if subagent { agents = .Some(scout(role, host)?) }
+    if fff.is_some() { extensions.push("builtin:mcp") }
+    let skills: Vec<str> = []
+    for i in 0..names.len() { skills.push(skill(names[i].clone(), host, workdir)?) }
+    if advisor.is_some() { crew.claude.push_new(mut extensions, std.path.join(host.home, ADVISOR)) }
+    let config: Option<AgentConfig> = .None
+    if fff.is_some() { config = .Some(agent_config(role, host, workdir)?) }
+    let task_dir: Option<str> = .None
+    if !req.task_dir.is_empty() { task_dir = .Some(crew.claude.absolute(host.base, req.task_dir)) }
+    if advisor is .Some(cell) { write_manifest(role, task_dir.clone(), cell)? }
+    Plan {
+        role, writes: shared.writes.clone(), wait_s: shared.wait_s, workdir,
+        session_file: crew.claude.absolute(host.base, req.session_file),
+        task_dir, readgate, fff, model: "$mapped/${shared.id}", effort: shared.effort.clone(), pi, skills, extensions, agents,
+        advisor, agent_config: config,
+    }
+}
+
+fn lane_refusal(role: str, why: str) -> crew.claude.Refused {
+    refused("grant-unsupported", "seat $role declares advisor, which read the lane context, and $why — refusing to boot a silently weaker seat")
+}
+
+fn epoch_ms(row: std.json.Value) -> Option<i64> {
+    for key in ["at", "started_at", "run_started_at", "timestamp"] {
+        let .Some(value) = row.get_view(key) else { continue }
+        if value.is_null() { continue }
+        if value.as_i64() is .Some(ms) { return .Some(ms) }
+        let .Some(text) = value.as_str() else { return .None }
+        return crew.lane_core.iso_ms(text)
+    }
+    .None
+}
+
+fn nonempty(v: std.json.Value) -> bool { (v.as_str() ?? "") != "" }
+
+fn printable(text: str) -> bool {
+    for c in text.chars() { if c < 32 || c == 127 { return false } }
+    true
+}
+
+/// Whether every member of `object` is named in `allowed` and every name in `required` is there.
+fn shaped(object: std.json.Value, allowed: [str], required: [str]) -> bool {
+    let .Object { keys, .. } = object.clone() else { return false }
+    for i in 0..keys.len() { if !crew.claude.one_of(keys[i].clone(), allowed) { return false } }
+    for key in required { if object.get_view("$key").is_none() { return false } }
+    true
+}
+
+/// A list whose items all pass `good`.
+fn each(list: std.json.Value, good: fn(std.json.Value) -> bool) -> bool {
+    if !list.is_array() { return false }
+    for i in 0..list.len() {
+        let .Some(item) = list.at_view(i) else { return false }
+        if !good(item.to_owned()) { return false }
+    }
+    true
+}
+
+fn subject(text: str) -> bool {
+    let at = text.split(": ")
+    let length: u64 = 0
+    for _ in text.chars() { length += 1 }
+    if at.len() < 2 || length > 72 || !printable(text.clone()) { return false }
+    let head = if at[0].ends_with("!") { "${at[0][0..at[0].len() - 1]}" } else { at[0].clone() }
+    let rest = "${text[at[0].len() + 2..text.len()]}"
+    if rest.is_empty() || rest.trim() != rest { return false }
+    let kind = head.split("(")[0].clone()
+    if !crew.claude.one_of(kind, ["chore", "ci", "crew", "docs", "feat", "fix", "merge", "perf", "refactor", "revert", "spike", "test", "wip", "workflow"]) { return false }
+    if head == kind { return true }
+    if !head.ends_with(")") { return false }
+    let scope = "${head[kind.len() + 1..head.len() - 1]}"
+    crew.claude.made_of(scope.clone(), "._/-", true) && !scope.starts_with(".") && !scope.starts_with("_") && !scope.starts_with("/") && !scope.starts_with("-")
+}
+
+fn proof(row: std.json.Value) -> bool {
+    if !shaped(row.clone(), ["file", "title", "support"], ["file", "title"]) { return false }
+    for key in ["file", "title"] { if !nonempty(member(row, "$key")) { return false } }
+    if row.get_view("support") is .None { return true }
+    let support = member(row, "support")
+    support.len() > 0 && each(support, nonempty)
+}
+
+fn member(v: std.json.Value, key: str) -> std.json.Value {
+    let .Some(got) = v.get_view(key) else { return std.json.Value.Null }
+    got.to_owned()
+}
+
+/// Whether one `details` member of an archived planner return is well formed.
+fn detail(key: str, v: std.json.Value) -> bool {
+    if key == "subject" { return subject(v.as_str() ?? "") }
+    if key == "files_in_scope" { return v.len() > 0 && each(v, nonempty) }
+    if key == "tests" { return each(v, proof) }
+    if key == "judge" { return nonempty(v.clone()) && printable(v.as_str() ?? "") }
+    nonempty(v)
+}
+
+/// Whether Node's `validateEnvelope` passes this as an archived, finished planner return.
+fn accepted(envelope: std.json.Value) -> bool {
+    let fields = ["role", "id", "status", "summary", "details"]
+    if !shaped(envelope.clone(), fields, fields) { return false }
+    if (crew.claude.text(envelope, "role") ?? "") != "planner" || (crew.claude.text(envelope, "status") ?? "") != "done" { return false }
+    if !nonempty(member(envelope.clone(), "id")) || !nonempty(member(envelope.clone(), "summary")) { return false }
+    let details = member(envelope, "details")
+    let checked = ["subject", "plan_path", "tests", "files_in_scope", "validation_lane", "judge", "question"]
+    let allowed = ["subject", "plan_path", "tests", "files_in_scope", "validation_lane", "judge", "question", "acceptance", "gate_path", "gate_cmd", "mutations"]
+    if !shaped(details.clone(), allowed, ["subject", "plan_path"]) { return false }
+    for key in checked {
+        if details.get_view("$key") is .Some(v) && !detail("$key", v.to_owned()) { return false }
+    }
+    true
+}
+
+fn highest(a: (u64, str), b: (u64, str)) -> std.Ordering {
+    let (x, _) = a
+    let (y, _) = b
+    if x > y { return .Less }
+    if x < y { return .Greater }
+    .Equal
+}
+
+/// The newest accepted planner return written since `since`, by its number, and whether it or a
+/// newer one is too large for `advisor.ts` to read. One that is not JSON fails before an older one
+/// is read.
+fn planner_return(task_dir: str, since: i64) -> Option<(std.json.Value, bool)> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let found: Vec<(u64, str)> = []
+    for entry in std.sys.Fs.list(task_dir)? {
+        let name = entry.name.clone()
+        if !name.starts_with("planner-") || !name.ends_with(".json") { continue }
+        let .Some(number) = crew.claude.number_of("${name[8..name.len() - 5]}") else { continue }
+        let path = std.path.join(task_dir, name)
+        if std.sys.Fs.stat(path)?.modified.ns / 1000000 >= since { found.push((number, path)) }
+    }
+    found.sort_by(highest)
+    let oversized = false
+    for i in 0..found.len() {
+        let text = std.sys.Fs.read_text(found[i].1)?
+        if text.len() > MANIFEST_CAP { oversized = true }
+        let envelope = std.json.Value.parse(text)?
+        if accepted(envelope.clone()) { return .Some((envelope, oversized)) }
+    }
+    .None
+}
+
+fn criteria(plan: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let inside = false
+    for raw in plan.split("\n") {
+        let line = "${raw.trim()}"
+        if !inside {
+            inside = line == "## Criteria"
+            continue
+        }
+        if line.starts_with("## ") { break }
+        let dot = line.split(". ")
+        if dot.len() > 1 && crew.lane_core.all_digits(dot[0]) { out.push(line) }
+    }
+    out
+}
+
+fn bounded(text: str, cap: u64) -> str {
+    if text.len() <= cap { text.clone() } else { "${text[0..text.floor_char_boundary(cap)]}" }
+}
+
+fn render(since: i64, lane: str, cell: Cell, items: Vec<str>, pairs: Vec<(str, str)>) -> str {
+    let rows: Vec<str> = []
+    for i in 0..pairs.len() { rows.push("{\"file\":${std.json.encode(pairs[i].0)},\"title\":${std.json.encode(pairs[i].1)}}") }
+    "{\"schema_version\":1,\"generated_at\":${std.json.encode(crew.lane_core.iso_text(since))},\"task\":${std.json.encode(lane)},\"run_started_at\":$since,\"criteria\":${crew.claude.json_list(items.clone())},\"tests\":[${std.text.join(rows, ",")}],\"cell\":{\"provider\":${std.json.encode(cell.provider)},\"id\":${std.json.encode(cell.id)},\"agent\":\"pi\",\"effort\":${std.json.encode(cell.effort)},\"model\":${std.json.encode(cell.model)}}}"
+}
+
+/// Node's error code for the two ways a read is most likely to fail.
+fn error_code(kind: std.sys.IoKind) -> str {
+    match kind {
+        .Denied => "EACCES",
+        .IsDir => "EISDIR",
+        _ => std.sys.IoKind.message(kind),
+    }
+}
+
+/// Writes the lane-anchored manifest the unchanged `advisor.ts` reads.
+fn write_manifest(role: str, task_dir: Option<str>, cell: Cell) needs { std.sys.Fs } fails { crew.claude.Refused } {
+    let .Some(task) = task_dir else { fail lane_refusal(role, "it has no task dir") }
+    let journal = std.path.join(task, "journal.jsonl")
+    let unreadable = "the lane journal $journal is unreadable"
+    let written = try { std.sys.Fs.read_text(journal)? } catch {
+        std.sys.IoError { .. } => fail lane_refusal(role, unreadable),
+        std.Malformed { .. } => fail lane_refusal(role, unreadable),
+    }
+    try {
+        let anchor: Option<i64> = .None
+        for line in written.lines() {
+            let row = try { Option.Some(std.json.Value.parse(line)?) } catch { std.json.Bad { .. } => .None }
+            let .Some(found) = row else { continue }
+            if (crew.claude.text(found, "event") ?? "") != "run-start" { continue }
+            if epoch_ms(found) is .Some(at) { anchor = .Some(at) }
+        }
+        let .Some(since) = anchor else { fail lane_refusal(role, "the lane journal has no run-start") }
+        let unchecked = "the lane's planner return could not be checked"
+        let newest = try { planner_return(task, since)? } catch {
+            std.sys.IoError { kind, .. } => fail lane_refusal(role, "$unchecked (${error_code(kind)})"),
+            std.Malformed { .. } => fail lane_refusal(role, "$unchecked (it is not UTF-8)"),
+            std.json.Bad { .. } => fail lane_refusal(role, "$unchecked (it is not JSON)"),
+        }
+        let .Some((envelope, oversized)) = newest else {
+            fail lane_refusal(role, "the lane's planner return written since its start does not carry files_in_scope")
+        }
+        let .Some(details) = envelope.get_view("details") else { fail lane_refusal(role, "the planner return has no details") }
+        let details = details.to_owned()
+        let scoped = if details.get_view("files_in_scope") is .Some(f) { f.is_array() && f.len() > 0 } else { false }
+        if !scoped { fail lane_refusal(role, "the lane's planner return written since its start does not carry files_in_scope") }
+        let found: Vec<str> = []
+        if crew.claude.text(details, "plan_path") is .Some(plan) {
+            let path = crew.claude.absolute(task, plan)
+            // A plan that cannot be read gives no criteria; the named tests are kept.
+            found = try { criteria(std.sys.Fs.read_text(path)?) } catch {
+                std.sys.IoError { .. } => [],
+                std.Malformed { .. } => [],
+            }
+        }
+        let tests: Vec<(str, str)> = []
+        if details.get_view("tests") is .Some(list) && list.is_array() {
+            for i in 0..list.len() {
+                let .Some(item) = list.at_view(i) else { continue }
+                let item = item.to_owned()
+                let file = crew.claude.text(item, "file") ?? ""
+                let title = crew.claude.text(item, "title") ?? ""
+                if file != "" && title != "" { tests.push((file, title)) }
+            }
+        }
+        let parts = task.split("/")
+        let lane = if parts.len() > 1 { parts[parts.len() - 2].clone() } else { "" }
+        let manifest = render(since, lane, cell, found, tests)
+        if manifest.len() > MANIFEST_CAP {
+            let items: Vec<str> = []
+            for i in 0..std.num.min(found.len(), 32) { items.push(bounded(found[i], 512)) }
+            let pairs: Vec<(str, str)> = []
+            for i in 0..std.num.min(tests.len(), 32) { pairs.push((bounded(tests[i].0, 256), bounded(tests[i].1, 256))) }
+            manifest = render(since, lane, cell, items.clone(), pairs.clone())
+            // JSON escaping can expand the bounded items past what `advisor.ts` reads.
+            while manifest.len() > MANIFEST_CAP && (!items.is_empty() || !pairs.is_empty()) {
+                if !items.is_empty() { let _ = items.pop() ?? "" } else { let _ = pairs.pop() ?? ("", "") }
+                manifest = render(since, lane, cell, items.clone(), pairs.clone())
+            }
+        }
+        let target = std.path.join(task, "advisor-manifest.json")
+        std.sys.write_text("$target.tmp", manifest)?
+        std.sys.Fs.rename("$target.tmp", target)?
+        if oversized { fail lane_refusal(role, "the advisor cannot read the lane's planner return") }
+    } catch {
+        std.sys.IoError { path, .. } => fail lane_refusal(role, "the advisor manifest could not be written: $path"),
+        _ => ?,
+    }
+}
+
+/// Writes the seat's agent directory: the settings, the granted MCP server and the rest symlinked.
+fn write_agent_dir(role: str, dir: str, config: AgentConfig, fff: str) needs { std.sys.Fs } fails { crew.claude.Refused } {
+    let failed = "seat $role pi agent directory materialisation failed:"
+    if dir == config.base_dir || config.base_dir.starts_with("$dir/") { fail refused("grant-unsupported", "$failed base directory ${config.base_dir} is within seat destination $dir") }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/settings.json", config.settings)?
+        std.sys.write_text("$dir/mcp.json", "{\"mcpServers\":{\"fff\":{\"command\":${std.json.encode(fff)},\"args\":[],\"exposure\":\"direct\"}}}")?
+        for i in 0..config.names.len() {
+            let name = config.names[i].clone()
+            if name != "settings.json" && name != "mcp.json" { std.sys.Fs.symlink("${config.base_dir}/$name", "$dir/$name")? }
+        }
+    } catch { std.sys.IoError { path, .. } => fail refused("grant-unsupported", "$failed cannot write $path") }
+}
+
+/// Writes the runtime's files and returns the launch.
+pub fn launch(plan: Plan, req: crew.claude.Request, host: crew.claude.Host, runtime: str) -> crew.claude.Launch
+needs { std.sys.Fs } fails { std.sys.IoError, crew.claude.Refused } {
+    let prompt_file = "$runtime/system.md"
+    std.sys.write_text(prompt_file, "")?
+    let tools = "read,bash,edit,write,grep,find,ls".split(",")
+    if plan.agents.is_some() { crew.claude.push_new(mut tools, "agent") }
+    if plan.fff.is_some() {
+        for tool in ["mcp__fff__find_files", "mcp__fff__grep", "mcp__fff__multi_grep"] { crew.claude.push_new(mut tools, "$tool") }
+    }
+    let args: Vec<str> = []
+    for value in ["--mode", "rpc", "--no-session", "-e"] { args.push("$value") }
+    args.push(std.path.join(host.home, "blood/bridges/pi/forwarder.ts"))
+    args.push("--model")
+    args.push(plan.model.clone())
+    args.push("--thinking")
+    args.push(plan.effort.clone())
+    args.push("--append-system-prompt")
+    args.push(prompt_file.clone())
+    args.push("--tools")
+    args.push(std.text.join(tools, ","))
+    if plan.fff.is_some() {
+        args.push("--exclude-tools")
+        args.push("find,grep")
+    }
+    args.push("--no-context-files")
+    args.push("--no-extensions")
+    for i in 0..plan.extensions.len() {
+        args.push("-e")
+        args.push(plan.extensions[i].clone())
+    }
+    args.push("--no-skills")
+    for i in 0..plan.skills.len() {
+        args.push("--skill")
+        args.push(plan.skills[i].clone())
+    }
+
+    let vars: Vec<(str, Option<str>)> = []
+    crew.claude.set(mut vars, "CREW_ROLE", plan.role)
+    if plan.task_dir is .Some(dir) { crew.claude.set(mut vars, "CREW_TASK_DIR", dir) }
+    crew.claude.set(mut vars, "CREW_SCOUT_TURN_ID", if plan.task_dir.is_some() { req.turn_id.clone() } else { "" })
+    let session = plan.session_file.split("/")
+    crew.claude.set(mut vars, "CREW_PARENT_RECORDING", session[session.len() - 1].clone())
+    crew.claude.set(mut vars, "CREW_READ_ONLY", if plan.writes == "repo" { "0" } else { "1" })
+    crew.claude.set(mut vars, "CREW_READ_ONLY_ROOT", plan.workdir)
+    let found = crew.claude.on_path("node", host.env) ?? "node"
+    let node = try { std.sys.Fs.resolve(found)? } catch { std.sys.IoError { .. } => found.clone() }
+    crew.claude.set(mut vars, "CREW_READ_ONLY_NODE", node)
+    crew.claude.set(mut vars, "CREW_READ_ONLY_HOOK", std.path.join(host.home, "crew/adapters/claude-readonly.mjs"))
+    crew.claude.set(mut vars, "CREW_ACP_WAIT_S", "${plan.wait_s}")
+    crew.claude.set(mut vars, "CREW_ACP_PARTIAL_RETURN_ELIGIBLE", if req.partial_return_eligible { "1" } else { "0" })
+    let builder = plan.role == "builder"
+    vars.push(("CREW_PI_BUILDER_BRIEF_PATH", if builder && req.brief_path != "" { .Some(req.brief_path.clone()) } else { .None }))
+    vars.push(("CREW_PI_BUILDER_PLAN_PATH", if builder && req.plan_path != "" { .Some(req.plan_path.clone()) } else { .None }))
+    crew.claude.set(mut vars, "CREW_FFF", if plan.fff.is_some() { "1" } else { "0" })
+    if plan.fff is .Some(bin) && plan.agent_config is .Some(config) {
+        let dir = "$runtime/pi-agent/${plan.role}"
+        write_agent_dir(plan.role, dir, config, bin)?
+        crew.claude.set(mut vars, "PI_CODING_AGENT_DIR", dir)
+    }
+    if plan.advisor.is_some() { crew.claude.set(mut vars, "CREW_ADVISOR", "1") }
+    if plan.agents is .Some(agents) { crew.claude.set(mut vars, "CREW_PI_AGENTS", agents) }
+    crew.claude.set(mut vars, "CREW_PI_BIN", plan.pi)
+    crew.claude.set(mut vars, "CREW_ACP_GATED_TOOLS", "bash,edit,write,powershell")
+
+    // Node adds no grant guidance to a pi seat's prompt.
+    crew.claude.Launch { program: plan.pi.clone(), args, env: crew.claude.environment(host.env, vars), session_params: "", guidance: "" }
+}

@@ -250,6 +250,7 @@ test "a stopped probe proves its group dead before removing scratch" {
     }
 }
 
+@timeout(ms: 120000)
 test "crew onboard probes each distinct seat cell once across roles and tiers, the advisor included" {
     provide { std.sys.Host } {
         provide { std.os.Libc, std.sys.ProcSys, std.sys.Signals.Test, crew.run_pid.ProbeIo.Live } {

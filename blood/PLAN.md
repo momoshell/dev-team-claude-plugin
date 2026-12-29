@@ -1,6 +1,6 @@
 # Crew in Blood: port plan
 
-**Status (2026-12-29).** Decisions D1 to D5 are closed and phase 0 is done. The `crew` binary runs `lanes`, `wait`, `pause`, `steps`, `record-pr`, `leftovers` and `inbox` in Blood (F1, F2, F4 to F8). F9 runs `onboard` and the `--check` calibration in Blood; `--seats`, and the seat probe ahead of `--check`, still run in Node. F11 added `crew seat-turn` for claude seats, with the shell command check from F23; the lane loop does not use it until F14. F23 and F24 run the claude hooks `readonly`, `turn`, `scout`, `gates`, `readgate` and `fff`; no seat uses them until F29. Every other verb is passed to Node. The work is tracked in epic #2940.
+**Status (2026-12-29).** Decisions D1 to D5 are closed and phase 0 is done. The `crew` binary runs `lanes`, `wait`, `show`, `pause`, `steps`, `record-pr`, `leftovers` and `inbox` in Blood (F1 to F8). F9 runs `onboard` and the `--check` calibration in Blood; `--seats`, and the seat probe ahead of `--check`, still run in Node. F11 added `crew seat-turn` for claude seats, with the shell command check from F23; the lane loop does not use it until F14. F23 and F24 run the claude hooks `readonly`, `turn`, `scout`, `gates`, `readgate` and `fff`; no seat uses them until F29. Every other verb is passed to Node. The work is tracked in epic #2940.
 
 This plan moves the crew runtime from Node to [Blood](https://blood-lang.org/) on the branch `integration/blood`. Node crew on `main` stays the runtime until the last phase.
 
@@ -135,7 +135,9 @@ Each row is one lane and one feature an operator can use end to end. Shared code
 
 | # | Feature | Replaces | Gate line |
 |---|---|---|---|
-| F14 | `start`, thin: a brief goes from plan to an open PR on the build tier with planner, builder and reviewer. Proof, suite, outward check, recheck, CI wait, lead and second review are pass-through steps. The loop is written as a `pkg/verify` model and the code is checked against it | `start` (438), `lean` (466), the core of `loop` (3,169) | A scripted lane with replayed seats opens a PR against a local remote. A lane without the experiment flag is refused while any step is a pass-through |
+| F14a | `start`, launching the Node loop | `start` (438), `agents`, `active-lanes`, `brief-provenance`, `base-ci` | For the same brief, Node and Blood write the same lane files |
+| F14b | The seat prompts and the check of what a seat returns | the prompt half of `lean`, the envelope half of `protocols`, `memory` | Every prompt is byte for byte what Node builds |
+| F14 | The lane loop, thin: a lane goes from plan to an open PR on the build tier with planner, builder and reviewer. Proof, suite, outward check, recheck, CI wait, lead and second review are pass-through steps. The loop is written as a `pkg/verify` model and the code is checked against it | the turn half of `lean` (466), the core of `loop` (3,169) | A scripted lane with replayed seats opens a PR against a local remote. A lane without the experiment flag is refused while any step is a pass-through |
 | F15 | Proof step | `proof` (rest) | Red on old source and green on the build is accepted. Both green-only exceptions are reported as such |
 | F16 | Suite step with suite lock and suite slots | `suite-lock` (156) | Two lanes never run the suite at once beyond the slot count |
 | F17 | Review rounds: review continuity, second review on judge lanes, lead escalation | `review-continuity` (231) | The round bound and each escalation stop match Node |
@@ -175,10 +177,12 @@ A feature may start when its blockers are merged, regardless of phase.
 | F1 | Phase 0 |
 | F2, F9, F11, F23, F24 | F1 |
 | F3, F4, F5, F6, F7, F8 | F2 |
-| F10 | F9 |
+| F10 | F9, F5, F23 |
 | F13 | F11, and F12 for the seat probe |
 | F12 | F11, F23, F24 and step 0.8 |
-| F14 | F2, F9, F11 |
+| F14a | F2, F9 |
+| F14b | F1 |
+| F14 | F2, F9, F11, F14a, F14b |
 | F15 to F21 | F14 |
 | F22 | F21 |
 | F25 to F27 | F12 |

@@ -34,8 +34,9 @@ Run them in this folder.
 | `blood test -k TEXT` | Only the tests whose name contains TEXT. Exit 2 means none matched |
 | `blood check` and `blood lint` | Once, before returning the work. Both must be clean |
 | `blood build` | Builds the `crew` binary |
+| `blood build crew.main -o /tmp/crew-blood && node testdata/dispatch-check.mjs /tmp/crew-blood` | The dispatch gate, run by hand on a built binary. It expects every verb to be refused as not ported, so porting a verb changes that verb's row in it |
 
-`npm test` at the repository root runs `blood check` and every Blood test through `test/blood.test.mjs`. It fails when a Blood test fails, is refused or is missing, and when `blood` is not installed.
+`npm test` at the repository root runs `blood check` and every Blood test through `test/blood.test.mjs`. It fails when a Blood test fails, is refused or is missing, and when `blood` is not installed. It does not run the dispatch gate.
 
 `blood test` caches verdicts. A cached pass is not a fresh run. Set `BLOOD_NO_VERDICT_CACHE=1` to run everything.
 
@@ -43,7 +44,8 @@ Run them in this folder.
 
 - One namespace per file: `acp.blood` is `crew.acp`. There are no imports. Write the full path of another namespace's item, such as `crew.acp.call` or `std.json.Value.parse`.
 - Tests go in the sibling file `<name>_tests.blood` as `test "what it proves" { ... }` blocks.
-- `testdata/` holds test doubles. `testdata/replay-agent.mjs` replays a recorded ACP fixture from `../test/fixtures/acp/` over standard input and output. `testdata/pi-double.mjs` stands in for pi in RPC mode.
+- The package has no C of its own. `package.blood` declares `ffi` with no symbols, because `std.sys.exec_replace` needs the capability. An unported verb replaces the Blood process with Node, so there is no parent process to relay signals or the terminal.
+- `testdata/` holds test doubles and `dispatch-check.mjs`, the dispatch gate. `testdata/replay-agent.mjs` replays a recorded ACP fixture from `../test/fixtures/acp/` over standard input and output. `testdata/pi-double.mjs` stands in for pi in RPC mode.
 - A bridge for one agent goes in `bridges/<agent>/`.
 
 ## Rules for port work
@@ -76,6 +78,5 @@ Each line is a compile error or a failed run from writing the first 11 tests.
 
 ## Not known yet
 
-- Nothing here has run on Linux outside CI.
 - `pkg/verify` is untried in this folder.
 - Whether a read-only seat can run `blood guide`. If it cannot, it reads the files under `share/guide/`.

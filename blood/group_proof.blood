@@ -1,0 +1,259 @@
+/// Proof that a seat's process group is gone, as `crew/acp/group-proof.mjs` takes it.
+namespace crew.group_proof
+
+const SIGTERM: i32 = 15i32
+const SIGKILL: i32 = 9i32
+const ESRCH: i32 = 3i32
+const EPERM: i32 = 1i32
+const PS_TIMEOUT_NS: u64 = 1000000000
+const GRACE_NS: u64 = 5000000000
+const KILL_PROOF_NS: u64 = 5000000000
+
+pub struct Proof {
+    pub dead: bool
+    /// `exit-marker`, `probe`, `zombie-group`, `signal-esrch` or `invalid-pgid`.
+    pub reason: str
+    /// The group was seen alive; neither this nor `dead` means the probe could not tell.
+    pub alive: bool = false
+    /// What a forced teardown's descendant sweep did, as JSON; empty when none ran.
+    pub descendants: str = ""
+}
+
+struct Row {
+    pid: i32
+    ppid: i32
+    pgid: i32
+    started: u64
+    identity: str
+}
+
+/// Sends `sig` to `pid`; a negative `pid` names a group. Returns the errno, or 0.
+fn signal(pid: i32, sig: i32) -> i32 needs { std.sys.ProcSys } {
+    try {
+        let _ = std.sys.ProcSys.send_signal(pid, sig)?
+        0i32
+    } catch { std.os.Errno { code } => code }
+}
+
+/// Whether every member `ps` lists for the group is a zombie: the kernel holds its exit status for
+/// a parent that has not reaped it.
+fn all_zombie(pgid: i32) -> bool needs { std.sys.Process } {
+    try {
+        let cmd = std.sys.argv_command(["ps", "-A", "-o", "pgid=,stat="])
+        cmd.timeout_ns = PS_TIMEOUT_NS
+        cmd.stdout = .Capture
+        let out = std.sys.Process.run(cmd)?
+        let members: u64 = 0
+        let wanted = "$pgid"
+        for line in out.stdout.lines() {
+            let trimmed = "${line.trim()}"
+            let parts = trimmed.split(" ")
+            if parts.len() < 2 || parts[0] != wanted { continue }
+            let state = "${trimmed[parts[0].len()..trimmed.len()].trim()}"
+            if !state.starts_with("Z") { return false }
+            members += 1
+        }
+        members > 0
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.sys.Nonzero { .. } => false,
+    }
+}
+
+fn probe(pgid: i32, exit_marker: str) -> Proof needs { std.sys.ProcSys, std.sys.Process, std.sys.Fs } {
+    let found = signal(0i32 - pgid, 0i32)
+    if found == ESRCH {
+        let left = try { std.sys.Fs.exists(exit_marker)? } catch { std.sys.IoError { .. } => false }
+        return Proof { dead: true, reason: if left { "exit-marker" } else { "probe" } }
+    }
+    if all_zombie(pgid) { return Proof { dead: true, reason: "zombie-group" } }
+    Proof { dead: false, reason: "probe", alive: found == 0i32 || found == EPERM }
+}
+
+fn bounded(pgid: i32, exit_marker: str, window_ns: u64) -> Proof needs { std.sys.ProcSys, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + window_ns
+    loop {
+        let found = probe(pgid, exit_marker)
+        if found.dead || std.sys.Clock.now() >= deadline { return found }
+        std.time.sleep(std.time.millis(25))
+    }
+}
+
+fn number(text: str) -> i32 {
+    let out: i32 = 0i32
+    for c in text.chars() {
+        if c < 48 || c > 57 { return 0i32 - 1i32 }
+        out = out * 10i32 + (c - 48).to_i32()
+    }
+    out
+}
+
+/// One `/proc/<pid>/stat`. Start ticks repeat within one tick, so they are paired with the inode of
+/// the process's procfs record. A process that cannot be read is left out.
+fn linux_row(pid: i32) -> Option<Row> needs { std.sys.Fs } {
+    try {
+        let path = "/proc/$pid/stat"
+        let inode = std.sys.Fs.stat(path)?.inode
+        let text = std.sys.Fs.read_text(path)?
+        // The command name may hold spaces and parentheses, so fields follow its last `)`.
+        let parts = text.split(")")
+        let tail = "${parts[parts.len() - 1].trim()}"
+        let fields = tail.split(" ")
+        if fields.len() < 20 { return .None }
+        let ticks = fields[19].clone()
+        let started = std.num.parse_u64(ticks)?
+        .Some(Row { pid, ppid: number(fields[1].clone()), pgid: number(fields[2].clone()), started, identity: "$ticks:$inode" })
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+/// Whether procfs lists the PIDs of our own namespace: a single `NSpid` entry means it does.
+fn own_procfs() -> bool needs { std.sys.Fs } {
+    try {
+        for line in std.sys.Fs.read_text("/proc/self/status")?.lines() {
+            if line.starts_with("NSpid:") {
+                let rest = "${line[6..line.len()].trim()}"
+                return !rest.is_empty() && !rest.contains(" ") && !rest.contains("\t")
+            }
+        }
+        false
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.Malformed { .. } => false,
+    }
+}
+
+/// The process table, or nothing when it cannot be read. `helper` is Darwin's ruby reader.
+fn snapshot(helper: str) -> Vec<Row> needs { std.sys.Fs, std.sys.Process } {
+    let rows: Vec<Row> = []
+    try {
+        if std.sys.Fs.exists("/proc/self/stat")? {
+            if !own_procfs() { return rows }
+            for entry in std.sys.Fs.list("/proc")? {
+                let pid = number(entry.name)
+                if pid > 0i32 && linux_row(pid) is .Some(row) { rows.push(row) }
+            }
+        } else {
+            let cmd = std.sys.argv_command(["/usr/bin/ruby", "--disable-gems", helper.clone()])
+            cmd.timeout_ns = PS_TIMEOUT_NS
+            cmd.stdout = .Capture
+            for line in std.sys.Process.run(cmd)?.stdout.lines() {
+                let fields = line.split(" ")
+                if line.is_empty() { continue }
+                // One line that cannot be read makes the whole table unreadable.
+                if fields.len() != 4 { return [] }
+                let row = Row { pid: number(fields[0].clone()), ppid: number(fields[1].clone()), pgid: number(fields[2].clone()), started: std.num.parse_u64(fields[3].clone())?, identity: fields[3].clone() }
+                if row.pid < 0i32 || row.ppid < 0i32 || row.pgid < 0i32 { return [] }
+                rows.push(row)
+            }
+        }
+        rows
+    } catch {
+        std.sys.IoError { .. } => [],
+        std.sys.Nonzero { .. } => [],
+        std.Malformed { .. } => [],
+        std.Overflow { .. } => [],
+    }
+}
+
+fn index_of(rows: Vec<Row>, pid: i32) -> Option<u64> {
+    for i in 0..rows.len() {
+        if rows[i].pid == pid { return .Some(i) }
+    }
+    .None
+}
+
+fn held(again: Vec<Row>, pid: i32, identity: str) -> bool {
+    let .Some(i) = index_of(again, pid) else { return false }
+    again[i].identity == identity
+}
+
+/// Whether row `at` is a member of the group, or descends from one through parents that both
+/// looks agree on.
+fn descends(rows: Vec<Row>, again: Vec<Row>, at: u64, pgid: i32) -> bool {
+    if rows[at].pgid == pgid { return held(again, rows[at].pid, rows[at].identity.clone()) }
+    let current = at
+    for _ in 0..rows.len() {
+        let .Some(parent) = index_of(rows, rows[current].ppid) else { return false }
+        if rows[parent].started > rows[current].started || !held(again, rows[current].pid, rows[current].identity.clone()) { return false }
+        let .Some(seen) = index_of(again, rows[current].pid) else { return false }
+        if again[seen].ppid != rows[current].ppid { return false }
+        if rows[parent].pgid == pgid { return held(again, rows[parent].pid, rows[parent].identity.clone()) }
+        current = parent
+    }
+    false
+}
+
+/// This process's procfs identity as `crew/run-pid.mjs` records it: `.None` off Linux, `null`
+/// when Linux cannot read one.
+pub fn own_identity() -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    try {
+        if !std.sys.Fs.exists("/proc/self/stat")? { return .None }
+        if !own_procfs() { return .Some("null") }
+        let boot = "${std.sys.Fs.read_text("/proc/sys/kernel/random/boot_id")?.trim()}"
+        let .Some(row) = linux_row(number("${std.sys.Process.pid()}")) else { return .Some("null") }
+        .Some("{\"bootId\":${std.json.encode(boot)},\"ticks\":\"${row.started}\"}")
+    } catch {
+        std.sys.IoError { .. } => .Some("null"),
+        std.Malformed { .. } => .Some("null"),
+    }
+}
+
+/// The descendants recorded before the SIGKILL, or why none could be: `unswept` is then not empty.
+struct Sweep {
+    unswept: str = ""
+    strays: Vec<(i32, str)>
+}
+
+/// What the group kill may miss: descendants outside the group, which the kill would reparent out
+/// of reach. Recorded before the SIGKILL, signalled after it. `parent` anchors the group number: a
+/// process found under the leader's PID must still be our unreaped child.
+fn record_descendants(pgid: i32, parent: i32, helper: str) -> Sweep needs { std.sys.Fs, std.sys.Process } {
+    let rows = snapshot(helper)
+    let again = snapshot(helper)
+    let out: Vec<(i32, str)> = []
+    if rows.is_empty() || again.is_empty() { return Sweep { unswept: "unreadable-table", strays: out } }
+    for table in [0u64, 1u64] {
+        let seen = if table == 0u64 { index_of(rows, pgid) } else { index_of(again, pgid) }
+        if seen is .Some(i) {
+            let leader_parent = if table == 0u64 { rows[i].ppid } else { again[i].ppid }
+            let leader_group = if table == 0u64 { rows[i].pgid } else { again[i].pgid }
+            if leader_parent != parent || leader_group != pgid { return Sweep { unswept: "unproven-leader", strays: out } }
+        }
+    }
+    for i in 0..rows.len() {
+        if rows[i].pid != pgid && descends(rows, again, i, pgid) { out.push((rows[i].pid, rows[i].identity.clone())) }
+    }
+    Sweep { strays: out }
+}
+
+/// TERM, five seconds of grace, KILL, five more of proof. Only ESRCH or an all-zombie group counts.
+/// The wrapper `pid` leads the group and must not have been reaped.
+pub fn prove_dead(pid: u32, exit_marker: str, helper: str) -> Proof
+needs { std.sys.ProcSys, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let pgid: i32 = number("$pid")
+    if pgid <= 1i32 { return Proof { dead: false, reason: "invalid-pgid" } }
+    let first = probe(pgid, exit_marker)
+    if first.dead { return first }
+    let _ = signal(0i32 - pgid, SIGTERM)
+    let graced = bounded(pgid, exit_marker, GRACE_NS)
+    if graced.dead { return graced }
+    let sweep = record_descendants(pgid, number("${std.sys.Process.pid()}"), helper)
+    let proof = if signal(0i32 - pgid, SIGKILL) == ESRCH { Proof { dead: true, reason: "signal-esrch" } } else { bounded(pgid, exit_marker, KILL_PROOF_NS) }
+    let signalled: u64 = 0
+    for i in 0..sweep.strays.len() {
+        // Each pid is signalled only while it still reads as the recorded process.
+        let now = snapshot(helper)
+        if held(now, sweep.strays[i].0, sweep.strays[i].1.clone()) && signal(sweep.strays[i].0, SIGKILL) == 0i32 { signalled += 1 }
+    }
+    let recorded = sweep.strays.len()
+    let descendants = if sweep.unswept.is_empty() {
+        "{\"recorded\":$recorded,\"signalled\":$signalled,\"skipped\":${recorded - signalled}}"
+    } else {
+        "{\"unswept\":\"${sweep.unswept}\"}"
+    }
+    Proof { dead: proof.dead, reason: proof.reason.clone(), alive: proof.alive, descendants }
+}

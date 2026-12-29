@@ -82,7 +82,7 @@ This repository's project record has an empty `proof` array, so lanes here are g
 | 0.2 | Pin `toolchain: "0.0.26"` in `package.blood` | Done |
 | 0.3 | `test/blood.test.mjs` runs `blood check` and `blood test --format=json` in `blood/` with `BLOOD_NO_VERDICT_CACHE=1` | Done. Checked by hand: it fails with no toolchain, with one failing Blood test and with a package that does not compile |
 | 0.4 | CI installs Blood 0.0.26 from the release archive and checks its SHA-256 | Done. Green on ubuntu |
-| 0.5 | A separate clone whose `origin/HEAD` points at `integration/blood` | Set up at `~/Dev/dev-team-blood` on the laptop. `crew start` reads the base from `origin/HEAD`, and a worktree shares that ref with the main checkout. Not yet proven: the first lane shows whether its PR targets the branch |
+| 0.5 | A separate clone whose `origin/HEAD` points at `integration/blood` | Set up at `~/Dev/dev-team-blood` on the laptop. `crew start` reads the base from `origin/HEAD`, and a worktree shares that ref with the main checkout. A second clone is on the PC, where the port lanes run. F1 proves that a lane's PR targets the branch |
 | 0.6 | `blood/README.md`: the rules a seat needs before writing Blood, with the idioms the spike needed | Done |
 | 0.7 | ADR for the port | Done: ADR-061, proposed. `main`'s register does not list the number until the branch merges |
 | 0.8 | pi bridge spike: Blood starts pi in RPC mode with a forwarder extension and answers its tool calls | Done, see the spike results. The forwarder asks over pi's RPC extension request |
@@ -200,7 +200,7 @@ The project record sets `verificationBoundary` to `drill`. The operator session 
 - Phase 2: run each read verb in Node and Blood over every lane in the local journal archive and report the count that differ.
 - Phase 5: one live turn per adapter with a real model.
 - Phase 6: one real lane from a brief to an open PR, then `finish` and `closeout` on it.
-- Phase 8: `crew update` on the second machine.
+- Phase 8: `crew update` on the second machine. Blood 0.0.26 and Clang 21 are there since 2026-12-29, when the operator moved the port lanes to it.
 
 ## Decisions
 
@@ -213,7 +213,6 @@ The project record sets `verificationBoundary` to `drill`. The operator session 
 ## Later, not in this plan
 
 - **Testing.** The port is tested the standard Blood way: `test` blocks, `provide` layers, `blood check` and `blood lint`. The operator decided on 2026-12-29 to switch to his separate verification tool once that tool is complete. Nothing here depends on it.
-- **The second machine.** All work is completed on the laptop first. Blood is installed on the PC only at cutover (the phase 8 drill), or earlier if the operator asks.
 - **Tests a lane changed or deleted.** An idea for `main`, independent of Blood: the review input names, from code, the tests a lane changed or deleted, apart from the implementation. Offered to the operator, not decided, not filed.
 - **Moving the visualizer server to Blood.** Looked at again after cutover (decision D2).
 

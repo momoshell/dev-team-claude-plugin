@@ -302,11 +302,28 @@ needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock } {
     }
 }
 
+/// The next inbox request, or `.None` once they end. A program an earlier read gave up on has its exit
+/// status taken as soon as it exits, so it is not left a zombie until someone asks again.
+fn next_inbox(asks: std.sync.Channel<str>, mut held: Option<u32>) -> Option<str> needs { std.sys.ProcSys, std.sys.Clock } {
+    while held is .Some(pid) {
+        if reaped(pid) {
+            held = .None
+            break
+        }
+        match asks.try_recv() {
+            .Ok(line) => return .Some(line.clone()),
+            .Err(.Closed) => return .None,
+            .Err(.Empty) => std.sys.Clock.sleep(std.time.millis(200)),
+        }
+    }
+    queued(asks)
+}
+
 /// Reads this machine's inbox once for every request that is waiting or arrives while `claude` runs.
 fn inbox_loop(root: str, env: Vec<str>, backlog: view std.sync.Mutex<u64>, asks: std.sync.Channel<str>, out: std.sync.Channel<str>)
 needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, crew.run_pid.ProbeIo } {
     let held: Option<u32> = .None
-    while queued(asks) is .Some(first) {
+    while next_inbox(asks, mut held) is .Some(first) {
         let (sessions, next) = one_claude(held, env)
         held = next
         let waiting: Vec<str> = [first.clone()].to_vec()

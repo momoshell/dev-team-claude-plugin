@@ -555,11 +555,17 @@ function requestHandler(config, { crew, stream, writeMode, loaded_commit, agentT
         const peer = await remoteSessions(remote, filters, remoteRead)
         return json(res, 200, { schema, runs: decorate(peer.runs.sort(newestFirst)), remotes: [peer.entry] })
       }
-      const local = await sessionsResponse(crew, filters)
+      // Each peer is pending (null), not empty.
+      const pending = remotes.map(({ name }) => ({ name, readable: null, absent: null, runs: null }))
+      let local
+      try { local = await sessionsResponse(crew, filters) } catch (err) {
+        // The page reads each peer itself, so it learns their names even while the binary is gone.
+        if (!(err instanceof CrewUnavailableError) || !remotes.length || !localOnly(req)) throw err
+        return json(res, 503, { schema, error: err.message, remotes: pending })
+      }
       local.runs = decorate(local.runs)
       if (!remotes.length) return json(res, 200, local)
-      // Local rows at once; each peer is pending (null), not empty.
-      if (localOnly(req)) return json(res, 200, { ...local, remotes: remotes.map(({ name }) => ({ name, readable: null, absent: null, runs: null })) })
+      if (localOnly(req)) return json(res, 200, { ...local, remotes: pending })
       const peers = await Promise.all(remotes.map((remote) => remoteSessions(remote, filters, remoteRead)))
       return json(res, 200, { ...local, runs: [...local.runs, ...decorate(peers.flatMap((peer) => peer.runs))].sort(newestFirst), remotes: peers.map((peer) => peer.entry) })
     },

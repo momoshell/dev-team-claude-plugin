@@ -24,6 +24,16 @@ test "a changed, moved or removed journal names its lane once, and a missing roo
             stamps.changed("$tmp/elsewhere")
             assert stamps.take() == ["alpha"].to_vec()
 
+            // A lane folder that is a link out of the root is not a lane, at either level.
+            std.sys.Fs.make_dir_all("$tmp/out/beta/task")?
+            std.sys.write_text("$tmp/out/beta/task/journal.jsonl", "{\"at\":1}\n")?
+            std.sys.Fs.symlink("$tmp/out", "$root/dt-beta")?
+            std.sys.Fs.make_dir_all("$root/dt-gamma")?
+            std.sys.Fs.symlink("$tmp/out/beta", "$root/dt-gamma/gamma")?
+            stamps.rescan(false)
+            stamps.changed("$root/dt-beta/beta/task/journal.jsonl")
+            assert stamps.take().len() == 0
+
             std.sys.Fs.make_dir_all(archive)?
             std.sys.Fs.rename("$root/dt-alpha", "$archive/dt-alpha.archive-1")?
             stamps.rescan(false)

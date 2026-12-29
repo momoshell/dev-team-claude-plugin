@@ -101,6 +101,11 @@
     error = reason
   }
 
+  function knowPeers(remotes) {
+    const configured = Array.isArray(remotes) ? remotes : []
+    remoteFeeds = configured.map(({ name }) => remoteFeeds.find((feed) => feed.name === name) ?? { name, readable: null, absent: null, rows: [] })
+  }
+
   async function refresh() {
     if (refreshInFlight) return
     refreshInFlight = true
@@ -116,8 +121,7 @@
       const result = await getSessions({}, { ...options, headers: { 'x-devteam-viz-local-only': '1' } })
       if (generation !== refreshGeneration) return
       localRuns = Array.isArray(result?.runs) ? result.runs : []
-      const configured = Array.isArray(result?.remotes) ? result.remotes : []
-      remoteFeeds = configured.map(({ name }) => remoteFeeds.find((feed) => feed.name === name) ?? { name, readable: null, absent: null, rows: [] })
+      knowPeers(result?.remotes)
       const nextFeed = sessionsFeedState(result)
       feedDegraded = nextFeed.degraded
       feedSources = nextFeed.sources
@@ -128,6 +132,8 @@
       if (generation === refreshGeneration) {
         error = err.message || 'session request failed'
         if (error.startsWith('crew binary unavailable')) localRuns = []
+        // An outage still names the peers, so a page opened during one shows them.
+        if (err.data?.remotes) knowPeers(err.data.remotes)
         feedDegraded = true
         feedSources = null
       }

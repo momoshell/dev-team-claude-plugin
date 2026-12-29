@@ -22,12 +22,14 @@ const flag = (value) => typeof value === 'boolean'
 // Not finiteness: a lane file can hold 1e999.
 const number = (value) => typeof value === 'number'
 const count = (value) => Number.isSafeInteger(value) && value >= 0
+const positive = (value) => count(value) && value > 0
 // Present, whatever it holds.
 const present = (value) => value !== undefined
 const nil = (sound) => (value) => value === null || sound(value)
 // A key the binary may leave out, checked when it is there.
 const maybe = (sound) => (value) => value === undefined || sound(value)
 const list = (sound) => (value) => Array.isArray(value) && value.every(sound)
+const isEmpty = (value) => Array.isArray(value) && value.length === 0
 const values = (sound) => (value) => isObject(value) && Object.values(value).every(sound)
 const record = (fields) => (value) => isObject(value) && Object.entries(fields).every(([key, sound]) => sound(value[key]))
 const each = (keys, sound) => Object.fromEntries(keys.split(' ').map((key) => [key, sound]))
@@ -49,13 +51,14 @@ const isRunFields = record({
   ...each('running hand_finished archived', flag),
   ...each('reason latest_stage journal_error stop_summary stop_question pr_actor decision_at issue_title project_slug tier shape mode started_at ended_at last_heartbeat_at base_ci_repository base_ci_branch', nil(text)),
   ...each('max_outward_checks journal_rows journal_skipped_malformed', count),
-  issue_number: nil((value) => count(value) && value > 0),
+  issue_number: nil(positive),
   process_alive: nil(flag),
   duration_ms: nil(number),
   suite_gate: present,
   ...each('open_stages base_red_links', list(text)),
   activity_by_role: values(nil(text)),
-  pending: values(text),
+  // Why a field is null. Three are never recorded, so their reasons are always there.
+  pending: (value) => values(text)(value) && record(each('last_heartbeat_at cost mode', text))(value),
   metrics: record(each('billed_input_tokens billed_output_tokens billed_cache_read_tokens billed_cache_write_tokens', nil(number))),
   usage_turns: nil(record(usage)),
   ...each('usage_subagents usage_advisor', nil(record({ ...usage, billed_tokens: nil(number) }))),
@@ -77,8 +80,8 @@ const isListRuns = record({ runs: list(isRun), degraded: flag, sources: record({
 const isRunList = (result) => isListRuns(result) && result.sources.lean.runs === (result.sources.lean.readable ? result.runs.length : null)
 
 const isJournalFields = record({
-  dir: nil(text), verified: flag, degraded: flag, skipped_malformed: count, skipped_line_numbers: list(count), error: maybe(text),
-  rows: list(record({ index: count, line_number: (value) => count(value) && value > 0 })),
+  dir: nil(text), verified: flag, degraded: flag, skipped_malformed: count, skipped_line_numbers: list(positive), error: maybe(text),
+  rows: list(record({ index: count, line_number: positive })),
   stage_evidence: maybe(list(isObject)),
 })
 // The evidence the page follows into `rows`: every reference is a row's place, in the order rows come.
@@ -111,8 +114,9 @@ const SHAPES = {
   listRuns: isRunList,
   identify: record({ lean: flag, lane: maybe(record({ lane: text, dir: text, archived: flag })), error: maybe(text) }),
   journal: isJournal,
-  // `status` becomes the HTTP status.
-  seatSessions: (result) => (result.status === 200 ? isSeats(result) : (result.status === 400 || result.status === 404) && text(result.error)),
+  // `status` becomes the HTTP status. A 404 lists no sessions; a 400 for a role may leave the list out.
+  seatSessions: (result) => (result.status === 200 ? isSeats(result) : text(result.error)
+    && (result.status === 404 ? isEmpty(result.sessions) : result.status === 400 && maybe(isEmpty)(result.sessions))),
   localInbox: isInbox,
   validateSkillMap: record({ valid: flag }),
   subscribe: record({ subscribed: flag }),

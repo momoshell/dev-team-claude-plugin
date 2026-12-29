@@ -561,6 +561,16 @@ test('reports a missing, dead or unreadable crew binary without reusing live dat
       await stopInProcess(started.server)
     }
   }
+  // The page reads each peer itself: it is told their names, and nothing else, while the binary is gone.
+  const cut = await startInProcess({}, { env: { DEVTEAM_CREW_BIN: cases.missing, DEVTEAM_VIZ_REMOTES: 'hall=http://127.0.0.1:9' }, crewRoot: dir, crewRetryBaseMs: 60_000 })
+  try {
+    const page = await json(cut.base, '/api/sessions', { headers: { 'x-devteam-viz-local-only': '1' } })
+    assert.equal(page.status, 503)
+    assert.equal(page.json.runs, undefined)
+    assert.deepEqual(page.json.remotes, [{ name: 'hall', readable: null, absent: null, runs: null }])
+  } finally {
+    await stopInProcess(cut.server)
+  }
   // One bad value per rule group, beside the good answer it differs from.
   const seat = { status: 200, role: 'lead', source: 'live', absent: null, sessions: [], errors: [{ file: 'f', error: 'e' }] }
   const source = (name) => ({ source: name, readable: true, reason: null, lane_seats: 0 })
@@ -568,7 +578,8 @@ test('reports a missing, dead or unreadable crew binary without reusing live dat
   const inbox = { sources: [source('lanes'), source('claude')], rows: [row] }
   const empty = { runs: [], sources: { lean: { readable: true, absent: null, runs: 0 } }, degraded: false }
   const rules = {
-    seatSessions: [seat, { ...seat, errors: [{ file: 'f' }] }, { ...seat, absent: undefined }, { ...seat, source: 1 }],
+    seatSessions: [seat, { ...seat, errors: [{ file: 'f' }] }, { ...seat, absent: undefined }, { ...seat, source: 1 },
+      { status: 404, error: 'e' }, { status: 404, error: 'e', sessions: 0 }, { status: 400, error: 'e', sessions: 0 }, { status: 400, sessions: [] }],
     localInbox: [inbox, { ...inbox, sources: [source('lanes'), { ...source('claude'), lane_seats: -1 }] }, { ...inbox, sources: [{ ...source('lanes'), reason: 1 }, source('claude')] },
       ...[{ key: 'session:a' }, { key: 'lane:a b' }, { group: 'other' }, { state: null }, { pr: 1 }].map((change) => ({ ...inbox, rows: [{ ...row, ...change }] }))],
   }
@@ -662,7 +673,7 @@ test('every field the crew binary types in a board answer is checked, and lane v
     /^journal\.rows\.\*\.(?!(index|line_number)$)/]
   // May be left out. A result row's members and a journal row's own are always written or are the lane's.
   const optional = [/\.(overlap_chained|warning|ci)$/, /\.phases\.\*\.(reason|turns|ci_checks)$/, /\.checks\.\*\.(action|measurementReason|testReason|timeoutMs|retryOfTimeoutMs|retry)$/,
-    /\.result\.(accepted|status|code|reason|rows|result)$/, /\.result\.result\.status$/, /\.(pending|activity_by_role|pr)\.[^.]+$/, /\.(ci_checks|ci\.checks)\.\*\./,
+    /\.result\.(accepted|status|code|reason|rows|result)$/, /\.result\.result\.status$/, /\.pending\.(?!(last_heartbeat_at|cost|mode)$)[^.]+$/, /\.(activity_by_role|pr)\.[^.]+$/, /\.(ci_checks|ci\.checks)\.\*\./,
     /^journal\.(error|stage_evidence\.\*\.(end_index|check_indices|envelope_indices|stop|cut|rerun))$/, /^journal\.rows\.\*\.(?!(index|line_number)$)/]
   // `[]` for an object, `{}` for anything else. A check with no result is null, and `{}` would be one.
   const wrong = (held, label) => (held === null ? (label.endsWith('.result') ? [] : {}) : typeof held === 'object' && !Array.isArray(held) ? [] : {})
@@ -691,7 +702,7 @@ test('every field the crew binary types in a board answer is checked, and lane v
   const broken = [
     ...['check_indices', 'envelope_indices'].flatMap((key) => [[null], [99], [-1], [1, 1], [2, 1]].map((value) => ['journal', evidence(0, key, value)])),
     ['journal', evidence(0, 'end_index', 99)], ['journal', evidence(1, 'end_index', 0)], ['journal', evidence(1, 'index', healthy.journal.stage_evidence[0].index)],
-    ['journal', evidence(1, 'id', 1)], ['journal', (journal) => { journal.rows[1].index = 5 }], ['journal', (journal) => { journal.rows[0].line_number = 0 }],
+    ['journal', evidence(1, 'id', 1)], ['journal', (journal) => { journal.rows[1].index = 5 }], ['journal', (journal) => { journal.rows[0].line_number = 0 }], ['journal', (journal) => { journal.skipped_line_numbers[0] = 0 }],
     ['journal', (journal) => { delete journal.stage_evidence }],
     ['listRuns', run({ open_phase_ids: ['1'] })], ['listRuns', run({ open_phase_ids: [99] })], ['listRuns', run({ open_phase_ids: [4, 4] })],
     ['listRuns', run({ ci: { state: 'repair' } })], ['listRuns', run({ usage_turns: {} })],

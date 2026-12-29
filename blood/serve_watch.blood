@@ -24,6 +24,8 @@ pub fn stamp(base: str, outer: str, archived: bool) -> str needs { std.sys.Fs } 
     let out = ""
     for entry in crew.lane_core.dirs(folder) {
         if entry != lane && !entry.starts_with("$lane.archive-") { continue }
+        // As the lane listing: a folder that resolves outside the root is not a lane.
+        if !crew.lane_core.within(base, std.path.join(folder, entry)) { continue }
         let task = std.path.join(folder, "$entry/task")
         try {
             if !(std.sys.Fs.lstat(task)?.kind is .Dir) { continue }

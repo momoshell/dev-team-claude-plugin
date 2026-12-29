@@ -1,0 +1,302 @@
+namespace crew.calibration
+
+/// A committed repository and an empty record directory under one temporary directory.
+struct Fx {
+    repo: str
+    crew_root: str
+    dir: str
+}
+
+const BOTH: str = r#"<testsuite><testcase name="passes"/><testcase name="fails"><failure/></testcase></testsuite>"#
+
+fn sh(dir: str, script: str) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("sh")
+    for arg in ["-c", script.clone()] { std.sys.arg(mut cmd, arg) }
+    std.sys.in_dir(mut cmd, dir)
+    std.sys.Process.run_status(cmd)?.status == .Code { code: 0 }
+}
+
+fn fixture(root: str) -> Fx needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let f = Fx { repo: "$root/repo", crew_root: "$root/crew", dir: "$root/crew/projects/github.com/o/r" }
+    std.sys.Fs.make_dir_all(f.repo)?
+    std.sys.Fs.make_dir_all(f.dir)?
+    assert sh(f.repo, "git init -q && git -c user.name=t -c user.email=t@e commit -q --allow-empty -m initial")?
+    f
+}
+
+fn quoted(text: str) -> str {
+    crew.record_json.encode(std.json.Value.Str { value: text.clone() }, 0)
+}
+
+/// A proof entry whose probe is the report itself.
+fn entry(dir_name: str, extra: str, text: str) -> str {
+    let calibrate = "{\"file\":\"$dir_name/probe.xml\",\"text\":${quoted(text)},\"pass\":\"passes\",\"fail\":\"fails\"}"
+    "{\"match\":\"$dir_name/**\",\"run\":\"cp {file} {report}\"$extra,\"calibrate\":$calibrate}"
+}
+
+fn calibrated(f: Fx, draft: str) -> Report
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, crew.run_pid.ProbeIo }
+fails { std.sys.IoError } {
+    let path = "${f.repo}/../draft.json"
+    std.sys.Fs.write(path, std.bytes.of_str(draft))?
+    let watcher = crew.child.stop_signals()?
+    let out = check(f.repo, path, f.dir, f.crew_root, Budgets.new(), 1, watcher)
+    std.sys.Signals.close(move watcher)?
+    out
+}
+
+fn recorded(f: Fx) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists("${f.dir}/project.json")?
+}
+
+fn forget(f: Fx) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if recorded(f)? { std.sys.Fs.remove("${f.dir}/project.json")? }
+}
+
+fn reload(f: Fx) -> bool needs { std.sys.Fs } {
+    try {
+        crew.onboard_record.require_onboarded(f.dir)?
+        true
+    } catch {
+        crew.onboard_record.Refusal { .. } => false,
+    }
+}
+
+/// Green or red as expected, a record exactly when green, and one that reads back.
+fn expect(f: Fx, field: str, green: bool)
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, crew.run_pid.ProbeIo }
+fails { std.sys.IoError } {
+    forget(f)?
+    let got = calibrated(f, "{\"suite\":\"npm test\",\"proof\":[]$field}")?
+    assert got.green == green
+    assert recorded(f)? == green
+    if green { assert reload(f) }
+}
+
+test "checkOnboarding records a valid builderChecks list and refuses a string, an empty or a multi-line entry and unknown keys without writing" {
+    provide { std.sys.Host } {
+        provide { std.sys.ProcSys, std.sys.Signals.Test, crew.run_pid.ProbeIo.Live } {
+            let tmp = std.r#test.TempDir.with_prefix("cal-checks-")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let f = fixture(tmp.path())?
+            expect(f, r#","builderChecks":["cargo clippy -- -D warnings","cargo test -p fence"],"laneOverlapStop":true"#, true)?
+            assert std.sys.Fs.read_text("${f.dir}/project.json")?.contains("\"laneOverlapStop\": true")
+            expect(f, "", true)?
+            assert !std.sys.Fs.read_text("${f.dir}/project.json")?.contains("builderChecks")
+            for bad in [r#","builderChecks":"cargo test""#, r#","builderChecks":[""]"#, r#","builderChecks":["  "]"#, r#","builderChecks":["a\nb"]"#] {
+                expect(f, bad.clone(), false)?
+            }
+            for (field, key) in [(r#","suiteSlot":3"#, "suiteSlot"), (r#","laneOverlapstop":true"#, "laneOverlapstop"), (r#","maxActiveLane":2"#, "maxActiveLane")] {
+                forget(f)?
+                let got = calibrated(f, "{\"suite\":\"npm test\",\"proof\":[]${field.clone()}}")?
+                assert !got.green && got.rows[0].reason == "unknown key ${key.clone()}"
+                assert !recorded(f)?
+            }
+            let got = calibrated(f, "{\"suite\":\"npm test\",\"proof\":[${entry("probe", r#","newTestfile":true"#, BOTH)}]}")?
+            assert got.rows[0].reason == "unknown key proof[0].newTestfile"
+        }
+    }
+}
+
+test "checkOnboarding records a configured proofTimeoutMs and maxActiveLanes and refuses an invalid one without writing it" {
+    provide { std.sys.Host } {
+        provide { std.sys.ProcSys, std.sys.Signals.Test, crew.run_pid.ProbeIo.Live } {
+            let tmp = std.r#test.TempDir.with_prefix("cal-timeout-")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let f = fixture(tmp.path())?
+            expect(f, r#","proofTimeoutMs":360000"#, true)?
+            assert std.sys.Fs.read_text("${f.dir}/project.json")?.contains("\"proofTimeoutMs\": 360000")
+            expect(f, r#","proofTimeoutMs":0"#, false)?
+            expect(f, r#","maxActiveLanes":1"#, true)?
+            expect(f, r#","maxActiveLanes":9007199254740991"#, true)?
+            for bad in ["0", "-1", "1.5", "9007199254740992", "\"1\"", "null"] {
+                expect(f, ",\"maxActiveLanes\":${bad.clone()}", false)?
+            }
+            // The probe budget is the draft's, for setup and for each probe run.
+            assert sh(f.repo, "printf 'sleep 1\\n' > wait.sh && git add wait.sh && git -c user.name=t -c user.email=t@e commit -qm wait")?
+            forget(f)?
+            let got = calibrated(f, "{\"suite\":\"npm test\",\"proofTimeoutMs\":1,\"proof\":[${entry("probe", r#","setup":"sh wait.sh""#, BOTH)}]}")?
+            assert !got.green && got.rows[0].reason == "setup: timeout"
+            let slow = entry("probe", "", "sleep 1\n").replace("cp {file} {report}", "sh {file}")
+            let pass = calibrated(f, "{\"suite\":\"npm test\",\"proofTimeoutMs\":100,\"proof\":[$slow]}")?
+            assert !pass.green && pass.rows[0].reason == "pass: timeout"
+            assert !recorded(f)?
+        }
+    }
+}
+
+test "checkOnboarding records a configured suiteTimeoutMs and refuses an invalid one without writing it" {
+    provide { std.sys.Host } {
+        provide { std.sys.ProcSys, std.sys.Signals.Test, crew.run_pid.ProbeIo.Live } {
+            let tmp = std.r#test.TempDir.with_prefix("cal-suite-")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let f = fixture(tmp.path())?
+            expect(f, r#","suiteTimeoutMs":3600000"#, true)?
+            assert std.sys.Fs.read_text("${f.dir}/project.json")?.contains("\"suiteTimeoutMs\": 3600000")
+            expect(f, r#","suiteTimeoutMs":0"#, false)?
+        }
+    }
+}
+
+test "checkOnboarding records worktreeSetup, and a changed or added worktreeSetup reads onboarding-stale" {
+    provide { std.sys.Host } {
+        provide { std.sys.ProcSys, std.sys.Signals.Test, crew.run_pid.ProbeIo.Live } {
+            let tmp = std.r#test.TempDir.with_prefix("cal-setup-")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let f = fixture(tmp.path())?
+            std.sys.Fs.write("${f.dir}/seed.sh", std.bytes.of_str(r#"[ "$1" != fail ]"#))?
+            expect(f, r#","worktreeSetup":"sh {projectDir}/seed.sh""#, true)?
+            let target = "${f.dir}/project.json"
+            let text = std.sys.Fs.read_text(target)?
+            assert text.contains("\"worktreeSetup\": \"sh {projectDir}/seed.sh\"")
+            std.sys.Fs.write(target, std.bytes.of_str(text.replace("sh {projectDir}/seed.sh", "sh other.sh")))?
+            assert !reload(f)
+            expect(f, "", true)?
+            std.sys.Fs.write(target, std.bytes.of_str(std.sys.Fs.read_text(target)?.replace("\"proof\"", "\"worktreeSetup\": \"sh x\", \"proof\"")))?
+            assert !reload(f)
+            expect(f, r#","worktreeSetup":" ""#, false)?
+            forget(f)?
+            let got = calibrated(f, r#"{"suite":"npm test","proof":[],"worktreeSetup":"sh {projectDir}/seed.sh fail"}"#)?
+            assert !got.green && got.rows[0].reason == "worktreeSetup: exit-nonzero"
+            assert !recorded(f)?
+        }
+    }
+}
+
+test "calibration isolates each build and its probes" {
+    provide { std.sys.Host } {
+        provide { std.sys.ProcSys, std.sys.Signals.Test, crew.run_pid.ProbeIo.Live } {
+            let tmp = std.r#test.TempDir.with_prefix("cal-isolated-")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let f = fixture(tmp.path())?
+            std.sys.Fs.write("${f.dir}/build.sh", std.bytes.of_str(r#": > "$1""#))?
+            let red = r#"<testsuite><testcase name="passes"><failure/></testcase><testcase name="fails"><failure/></testcase></testsuite>"#
+            for (needed, independent) in [("first", false), ("second", true)] {
+                let entries: Vec<str> = []
+                for (name, artifact) in [("first", "first"), ("second", needed.clone())] {
+                    let script = "if [ -e ${artifact.clone()}.artifact ]; then echo '$BOTH' > \"$$1\"; else echo '$red' > \"$$1\"; fi\n"
+                    let build = ",\"build\":\"sh {projectDir}/build.sh ${name.clone()}.artifact\""
+                    entries.push(entry(name.clone(), build, script).replace("cp {file} {report}", "sh {file} {report}"))
+                }
+                let got = calibrated(f, "{\"suite\":\"npm test\",\"proof\":[${std.text.join(entries, ",")}]}")?
+                assert got.green == independent
+                assert got.rows[0].reason == ""
+                assert got.rows[1].reason == if independent { "" } else { "pass: expected green, got red" }
+                assert recorded(f)? == independent
+                assert sh(f.repo, r#"[ -z "$(git status --porcelain)" ] && [ $(git worktree list | wc -l) -eq 1 ]"#)?
+            }
+        }
+    }
+}
+
+test "a worktree that cannot be removed is kept and reported as cleanup-unproven" {
+    provide { std.sys.Host } {
+        provide { std.sys.ProcSys, std.sys.Signals.Test, crew.run_pid.ProbeIo.Live } {
+            let tmp = std.r#test.TempDir.with_prefix("cal-kept-")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let f = fixture(tmp.path())?
+            let scratch = tmp.join("scratch")?
+            std.sys.Fs.make_dir_all(scratch)?
+            // Removing `.git` from the scratch tree makes Git refuse to remove it.
+            std.sys.Fs.write("${f.dir}/break.sh", std.bytes.of_str("rm .git\nexit 1\n"))?
+            let patch = std.sys.EnvPatch.new().set("TMPDIR", scratch)?
+            provide { std.sys.Env.Overlay(patch) } {
+                let got = calibrated(f, r#"{"suite":"npm test","proof":[],"worktreeSetup":"sh {projectDir}/break.sh"}"#)?
+                assert !got.green && got.rows[0].reason == "worktreeSetup: exit-nonzero"
+                assert got.rows[1].pattern == "cleanup" && got.rows[1].reason.starts_with("cleanup-unproven: ")
+                assert got.rows[1].reason.contains("; kept ${scratch}/")
+                assert !recorded(f)?
+                assert sh(f.repo, r#"[ $(git worktree list | wc -l) -eq 2 ]"#)?
+            }
+        }
+    }
+}
+
+test "a failed git worktree add is reported, runs no command and leaves no temp dir" {
+    provide { std.sys.Host } {
+        provide { std.sys.ProcSys, std.sys.Signals.Test, crew.run_pid.ProbeIo.Live } {
+            let tmp = std.r#test.TempDir.with_prefix("cal-add-")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let f = fixture(tmp.path())?
+            let scratch = tmp.join("scratch")?
+            std.sys.Fs.make_dir_all(scratch)?
+            // An unborn branch has no HEAD to check out.
+            assert sh(f.repo, "git checkout -q --orphan empty")?
+            let patch = std.sys.EnvPatch.new().set("TMPDIR", scratch)?
+            provide { std.sys.Env.Overlay(patch) } {
+                let got = calibrated(f, r#"{"suite":"npm test","proof":[]}"#)?
+                assert !got.green && got.rows.len() == 1 && got.rows[0].reason.starts_with("worktree add: ")
+                assert !recorded(f)?
+                assert sh(scratch, r#"[ -z "$(ls)" ]"#)?
+            }
+        }
+    }
+}
+
+fn state_of(body: str, title: str) -> str {
+    let found = crew.junit.cases("<testsuites><testsuite>$body</testsuite></testsuites>")
+    if found is .Some(cases) { crew.junit.state(cases, title) } else { "unreadable" }
+}
+
+test "JUnit failure, pass, error, skip, absence and duplicates map to the node proof states" {
+    let body = r#"<testcase classname="tests.test_add" name="test_fails"><failure message="bad">a &lt; b</failure></testcase><testcase classname="tests.test_add" name="test_passes"/><testcase name="test_errors"><error/></testcase><testcase name="test_skipped"><skipped type="pytest.skip"/></testcase><testcase name="test_twice"/><testcase name="test_twice"/><testcase name="a &lt; b"/><testcase classname="suite&#46;one" name="a &amp; &quot;b&quot; &apos;&#x63;&#100;&apos;"/><!-- <testcase name="hidden"/> --><![CDATA[<testcase name="hidden"/>]]>"#
+    for (title, want) in [("tests.test_add.test_fails", "red"), ("test_passes", "green"), ("test_errors", "not-body-failure"),
+        ("test_skipped", "skipped"), ("test_absent", "missing"), ("test_twice", "ambiguous"), ("a < b", "green"),
+        ("suite.one::a & \"b\" 'cd'", "green"), ("hidden", "missing")] {
+        assert state_of(body, title.clone()) == want.clone()
+    }
+}
+
+test "a file-level failure with no matching row is missing" {
+    assert state_of(r#"<error message="load failed"/>"#, "works") == "missing"
+    assert state_of("<failure>load failed</failure>", "works") == "missing"
+}
+
+test "quoted testcase attributes cannot create a false proof" {
+    let first = r#"<testcase name="works" classname="Comparison>Test"/><testcase name="other"><failure/></testcase>"#
+    assert state_of(first, "works") == "green"
+    assert state_of(r#"<testcase classname="x name='works'" name="other"><failure/></testcase>"#, "works") == "missing"
+}
+
+test "match globs agree with Node matchesGlob for the supported forms" {
+    provide { std.sys.Host } {
+        for (pattern, file, want) in [
+            ("*.js", ".a.js", false), ("**", ".a.js", false), ("x/*", "x/.a", false), ("**/*.js", ".d/a.js", false),
+            ("**/*.js", "a.js", true), ("a/**", "a/b", true), ("a/**", "a", false), ("**/a", "a", true), (".*", ".a", true),
+            (".d/**", ".d/x", true), ("a/**/x", "a/.d/x", false), ("a.js", "A.js", false), ("*.js*", "a.js", true),
+            ("a**", "ab", true), ("a**", "a/b", false), ("a*c", "abc", true), ("a/**/c", "a/b/c", true),
+            ("a/**/c", "a/c", true), ("*", "a/b", false), ("**", "a/b", true), ("**/.a", ".a", true),
+            ("{a,b}/*.{js,ts}", "b/x.ts", true), ("{a,b}/*.{js,ts}", "c/x.ts", false), ("{a,b}*", ".a", false), ("{a/b,c}", "a/b", true),
+            ("{a,b}/.c/**.js", "a/.c/x.js", true), ("**", "\u{212a}/p.xml", true),
+        ] {
+            assert glob(pattern.clone(), file.clone()) == .Some(want)
+        }
+        for pattern in ["a?", "[ab]", "{a}", "{a", "a}", "{a,{b,c}}", "{1..3}", "$${a,b}", "{a,}/b", "{?,b}", "**/a/**/.b", "{**,.*}/.*", "{*,.}*/.*", "{**/a,a/**}", "{x,x}{x,x}{x,x}{x,x}{x,x}{x,x}{x,x}{x,x}{x,x}{x,x}", "!a", "#a", "./x.js", "a//b", "+(a)"] {
+            assert glob(pattern.clone(), "a") == .None
+        }
+    }
+}
+
+test "without a proc file system a wildcard ignores ASCII case and refuses the two letters it cannot fold" {
+    provide { std.sys.Fs.Empty } {
+        assert glob("*.xml", "K.XML") == .Some(true)
+        assert glob("*.xml", "\u{212a}.xml") == .Some(true)
+        assert glob("*.k", "x.\u{212a}") == .None
+        assert glob("*s", "a\u{17f}") == .None
+    }
+}
+
+test "a command splits on every JavaScript space, and a title or setup of only such spaces is blank" {
+    let got = words("\u{a0}a\u{2003}{file}\tb\u{feff}", ["file"].to_vec(), ["x y"].to_vec())
+    assert got == ["a", "x y", "b"].to_vec()
+    let project = crew.record_json.parse("{\"suite\":\"s\",\"proof\":[],\"worktreeSetup\":\"\u{a0}\"}") ?? std.json.Value.Null
+    assert !crew.onboard_record.valid_project(project, false)
+}
+
+test "a truncated or unreadable worktree list measures no registration" {
+    let whole = "worktree /a\u{0}HEAD x\u{0}\u{0}worktree /b\u{0}\u{0}"
+    assert registered(whole, "/b") == .Some(true)
+    assert registered(whole, "/c") == .Some(false)
+    assert registered(whole[0..whole.len() - 1].clone(), "/b") == .None
+    assert registered("garbage\u{0}\u{0}", "/b") == .None
+}

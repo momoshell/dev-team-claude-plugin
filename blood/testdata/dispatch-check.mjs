@@ -56,7 +56,7 @@ chmodSync(file(join(dir('tripwire'), 'node'), `#!/bin/sh\n: > '${trip}'\n`), 0o7
 const noNode = { CREW_HOME: checkout, PATH: join(scratch, 'tripwire'), CREW_NO_NODE: '1' }
 
 async function main() {
-  // Usage errors match Node's, and CREW_NO_NODE=1 refuses by name each verb that is not in PORTED.
+  // Usage errors match Node's (onboard's come from Blood), and CREW_NO_NODE=1 refuses by name each verb that is not in PORTED.
   assert.deepEqual([...new Set(USAGE.map(([verb]) => verb))], VERBS)
   for (const args of USAGE) {
     const node = run(process.execPath, [join(checkout, 'bin/crew.mjs'), ...args], { env: { CREW_HOME: checkout } })
@@ -65,7 +65,7 @@ async function main() {
     if (PORTED.includes(args[0])) assert.deepEqual(run(binary, args, { env: noNode }), node, args.join(' '))
     else refusal(run(binary, args, { env: noNode }), 1, new RegExp(`^crew ${args[0]}: not ported`))
   }
-  for (const args of [[], [''], ['boot'], ['a"b\\c\n\t\r\b\f\u0001\u001f\u007f é \u2028']]) {
+  for (const args of [[], [''], ['boot'], ['handshake'], ['a"b\\c\n\t\r\b\f\u0001\u001f\u007f é \u2028']]) {
     const node = run(process.execPath, [join(checkout, 'bin/crew.mjs'), ...args], { env: { CREW_HOME: checkout } })
     assert.equal(node.status, 2)
     for (const env of [noNode, { PATH: join(scratch, 'tripwire'), CREW_HOME: join(scratch, 'absent') }]) {
@@ -188,17 +188,40 @@ console.log(process.pid)
   }
 }
 
+// One claude seat turn against the replay agent, and a refusal that spawns nothing. The fake home's
+// bin/crew.mjs trips if either is handed to Node.
+function seatTurn(doubles) {
+  const home = dir('seat', 'home')
+  const ran = join(scratch, 'seat', 'dispatched')
+  file(join(home, 'bin/crew.mjs'), `import { writeFileSync } from 'node:fs'\nwriteFileSync(${JSON.stringify(ran)}, '')\n`)
+  const task = dir('seat', 'task')
+  const sessionFile = join(task, 'lean', 'turn.jsonl')
+  const request = (agent) => file(join(scratch, 'seat', `${agent}.json`), JSON.stringify({
+    definition: { agent, model: 'anthropic/x', effort: 'low', role: 'builder', writes: 'repo', wait_s: 20 },
+    cwd: dir('seat', 'work'), taskDir: task, prompt: 'hi', sessionFile,
+    binaries: { claudeAcp: join(doubles, 'seat-replay.mjs'), claude: process.execPath },
+  }))
+  const env = { CREW_HOME: home, CREW_NO_NODE: '1', SEAT_FIXTURE: join(checkout, 'test/fixtures/acp/claude-turn.ndjson') }
+  const refused = run(binary, ['seat-turn', request('pi')], { env })
+  assert.equal(refused.status, 1, String(refused.stderr))
+  assert.equal(JSON.parse(refused.stdout).message, 'unsupported agent: pi')
+  assert.equal(existsSync(sessionFile), false, 'a refused agent started a seat')
+  const out = run(binary, ['seat-turn', request('claude')], { env })
+  assert.equal(out.status, 0, `${out.stdout}${out.stderr}`)
+  assert.equal(JSON.parse(out.stdout).stopReason, 'end_turn')
+  assert.equal(existsSync(sessionFile), true)
+  assert.equal(existsSync(ran), false, 'seat-turn started the Node CLI')
+}
+
 function spikes() {
   const env = { CREW_NO_NODE: '1' }
-  for (const args of [['handshake'], ['pi-turn', 'hello']]) {
+  for (const args of [['seat-turn'], ['seat-turn', 'a', 'b'], ['pi-turn', 'hello']]) {
     const out = run(binary, args, { env })
     assert.equal(out.status, 2)
-    assert.match(String(out.stderr), /^usage: crew handshake/)
+    assert.match(String(out.stderr), /^usage: crew seat-turn/)
   }
   const doubles = join(checkout, 'blood/testdata')
-  const shake = run(binary, ['handshake', process.execPath, join(doubles, 'replay-agent.mjs'), join(checkout, 'test/fixtures/acp/pi-handshake.ndjson')], { env })
-  assert.equal(shake.status, 0, String(shake.stderr))
-  assert.equal(JSON.parse(shake.stdout).protocolVersion, 1)
+  seatTurn(doubles)
   const turn = run(binary, ['pi-turn', 'hello', process.execPath, join(doubles, 'pi-double.mjs'), 'turn'], { env })
   assert.equal(turn.status, 0, String(turn.stderr))
   assert.equal(JSON.parse(turn.stdout).aborted, false)

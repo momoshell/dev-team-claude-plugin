@@ -229,7 +229,7 @@ console.log(process.pid)
   }
 }
 
-// One claude seat turn against the replay agent, and a refusal that spawns nothing. The fake home's
+// One claude seat turn against the replay agent, one pi turn on the RPC double, and a refusal that spawns nothing. The fake home's
 // bin/crew.mjs trips if either is handed to Node.
 function seatTurn(doubles) {
   const home = dir('seat', 'home')
@@ -237,20 +237,24 @@ function seatTurn(doubles) {
   file(join(home, 'bin/crew.mjs'), `import { writeFileSync } from 'node:fs'\nwriteFileSync(${JSON.stringify(ran)}, '')\n`)
   const task = dir('seat', 'task')
   const sessionFile = join(task, 'lean', 'turn.jsonl')
-  const request = (agent) => file(join(scratch, 'seat', `${agent}.json`), JSON.stringify({
+  const request = (agent, name = agent) => file(join(scratch, 'seat', `${name}.json`), JSON.stringify({
     definition: { agent, model: 'anthropic/x', effort: 'low', role: 'builder', writes: 'repo', wait_s: 20 },
     cwd: dir('seat', 'work'), taskDir: task, prompt: 'hi', sessionFile,
-    binaries: { claudeAcp: join(doubles, 'seat-replay.mjs'), claude: process.execPath },
+    binaries: { claudeAcp: join(doubles, 'seat-replay.mjs'), claude: process.execPath, pi: join(doubles, 'pi-double.mjs') },
   }))
   const env = { CREW_HOME: home, CREW_NO_NODE: '1', SEAT_FIXTURE: join(checkout, 'test/fixtures/acp/claude-turn.ndjson') }
-  const refused = run(binary, ['seat-turn', request('pi')], { env })
+  const refused = run(binary, ['seat-turn', request('muse')], { env })
   assert.equal(refused.status, 1, String(refused.stderr))
-  assert.equal(JSON.parse(refused.stdout).message, 'unsupported agent: pi')
+  assert.equal(JSON.parse(refused.stdout).message, 'unsupported agent: muse')
   assert.equal(existsSync(sessionFile), false, 'a refused agent started a seat')
   const out = run(binary, ['seat-turn', request('claude')], { env })
   assert.equal(out.status, 0, `${out.stdout}${out.stderr}`)
   assert.equal(JSON.parse(out.stdout).stopReason, 'end_turn')
   assert.equal(existsSync(sessionFile), true)
+  // The pi launch needs the real checkout's forwarder.
+  const pi = run(binary, ['seat-turn', request('pi')], { env: { ...env, CREW_HOME: checkout } })
+  assert.equal(pi.status, 0, `${pi.stdout}${pi.stderr}`)
+  assert.equal(JSON.parse(pi.stdout).stopReason, 'end_turn')
   assert.equal(existsSync(ran), false, 'seat-turn started the Node CLI')
 }
 

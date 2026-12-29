@@ -1,0 +1,111 @@
+namespace crew.pi_launch
+
+/// A checkout, a PATH and a lane under `root`.
+fn tree(root: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    for dir in ["home/crew/pi/extensions", "home/crew/pi/agents", "home/skills/s", "bin", "work", "lane/task", "runtime", "user/.pi/agent"] {
+        std.sys.Fs.make_dir_all("$root/$dir")?
+    }
+    for name in ["subagent", "advisor", "readgate", "passive"] { std.sys.write_text("$root/home/crew/pi/extensions/$name.ts", "")? }
+    std.sys.write_text("$root/home/crew/pi/agents/scout.json", "{\"name\":\"scout\",\"prompt\":\"look\"}")?
+    std.sys.write_text("$root/home/skills/s/SKILL.md", "")?
+    std.sys.write_text("$root/user/.pi/agent/auth.json", "{}")?
+    for name in ["pi", "fff-mcp"] {
+        std.sys.write_text("$root/bin/$name", "")?
+        let _ = std.sys.Process.run(std.sys.argv_command(["/bin/chmod", "755", "$root/bin/$name"]))?
+    }
+}
+
+fn host(root: str) -> crew.claude.Host {
+    crew.claude.Host { home: "$root/home", base: root.clone(), env: [("PATH", "$root/bin"), ("HOME", "$root/user")] }
+}
+
+fn asked(root: str, role: str, extra: str) -> crew.claude.Request fails { std.json.Bad } {
+    crew.claude.request(std.json.Value.parse("{\"definition\":{\"agent\":\"pi\",\"model\":\"openai/m\",\"effort\":\"low\",\"role\":\"$role\",\"writes\":\"repo\"$extra},\"cwd\":\"$root/work\",\"taskDir\":\"$root/lane/task\",\"prompt\":\"hi\",\"turnId\":\"t1\",\"sessionFile\":\"$root/lane/task/lean/turn.jsonl\"}")?)?
+}
+
+/// The refusal's reason and message, or empty when the request passes.
+fn refusal(root: str, role: str, extra: str) -> str needs { std.sys.Fs } fails { std.json.Bad } {
+    try {
+        let _ = preflight(asked(root, role, extra)?, host(root))?
+        ""
+    } catch { crew.claude.Refused { reason, message } => "$reason $message", _ => ? }
+}
+
+const ADVISOR_CELL: str = ",\"advisor\":{\"agent\":\"pi\",\"model\":\"openai/a\",\"effort\":\"low\"}"
+
+test "a pi grant that cannot be honoured is refused with Node's reason" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("crew-pi-launch")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(dir.join(".")?)?
+        tree(root)?
+        for (role, extra, want) in [
+            ("builder", ",\"extensions\":[\"skeletonread\"]", "grant-unsupported skeletonread grant is unsupported for pi seat builder"),
+            ("planner", ADVISOR_CELL, "grant-unsupported advisor grant is unsupported for seat planner"),
+            ("builder", ",\"advisor\":{\"agent\":\"claude\",\"model\":\"openai/a\",\"effort\":\"low\"}", "the advisor cell is not a pi provider/id"),
+            ("builder", ",\"advisor\":{\"agent\":\"pi\",\"model\":\"openai/.a\",\"effort\":\"low\"}", "the advisor cell is not a pi provider/id"),
+            ("builder", ADVISOR_CELL, "task/journal.jsonl is unreadable"),
+            ("builder", ",\"extensions\":\"fff\"", "extensions must be a list of extension names"),
+            ("builder", ",\"extensions\":[\"\"]", "extensions must be a list of extension names"),
+            ("builder", ",\"extensions\":[\"nope\"]", "extension-missing seat builder extension grant expected an existing"),
+            ("builder", ",\"extensions\":[\"No.pe\"]", "unknown-grant seat builder has unregistered extension"),
+            ("builder", ",\"extensions\":[\"passive\"]", "grant-unsupported adapter-pi: unknown-registering-extension"),
+            ("builder", ",\"skills\":\"s\"", "skills must be a list of skill names or paths"),
+            ("builder", ",\"skills\":[\"\"]", "skill must be a nonempty string"),
+            ("builder", ",\"skills\":[\"missing\"]", "is not a file"),
+            ("builder", ",\"extensions\":[\"fff\",\"subagent\",\"readgate\"],\"skills\":[\"s\"]", ""),
+        ] {
+            let got = refusal(root, "$role", "$extra")?
+            if want == "" { assert got == "" } else { assert got.contains("$want") }
+        }
+        assert refusal(root, "builder", "")? == ""
+        let unmapped = try {
+            let _ = preflight(crew.claude.request(std.json.Value.parse("{\"definition\":{\"agent\":\"pi\",\"model\":\"constructor/m\",\"effort\":\"low\"},\"cwd\":\"$root/work\",\"prompt\":\"\",\"sessionFile\":\"s\"}")?)?, host(root))?
+            ""
+        } catch { crew.claude.Refused { message } => message.clone(), _ => ? }
+        assert unmapped.contains("no pi provider for roster provider \"constructor\"")
+        std.sys.write_text("$root/home/crew/pi/agents/scout.json", "{\"name\":\"other\"}")?
+        assert refusal(root, "builder", ",\"extensions\":[\"subagent\"]")?.contains("expected name \"scout\", found name \"other\", at ")
+        std.sys.Fs.make_dir_all("$root/work/.pi")?
+        std.sys.write_text("$root/work/.pi/mcp.json", "{}")?
+        assert refusal(root, "builder", ",\"extensions\":[\"fff\"]")?.contains("project MCP config")
+    }
+}
+
+test "a granted pi seat launches with Node's tools, files, environment and advisor manifest" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("crew-pi-launch")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(dir.join(".")?)?
+        tree(root)?
+        let task = "$root/lane/task"
+        std.sys.write_text("$task/journal.jsonl", "{\"event\":\"run-start\",\"at\":1000}\n")?
+        std.sys.write_text("$task/plan.md", "## Criteria\n\n1. one\nprose\n2. two\n\n## Tasks\n3. no\n")?
+        std.sys.write_text("$task/planner-1.json", "{\"role\":\"planner\",\"id\":\"p\",\"status\":\"done\",\"summary\":\"s\",\"details\":{\"subject\":\"feat(blood): x\",\"files_in_scope\":[\"a\"],\"plan_path\":\"plan.md\",\"tests\":[{\"file\":\"f\",\"title\":\"t\"}]}}")?
+        let req = asked(root, "builder", ",\"extensions\":[\"fff\",\"subagent\",\"readgate\"],\"skills\":[\"s\"]$ADVISOR_CELL")?
+        let runtime = "$root/runtime"
+        let launched = launch(preflight(req, host(root))?, req, host(root), runtime.clone())?
+        let args = std.text.join(launched.args.clone(), " ")
+        assert args.starts_with("--mode rpc --no-session -e $root/home/blood/bridges/pi/forwarder.ts --model openai-codex/m --thinking low --append-system-prompt $runtime/system.md --tools ")
+        assert args.contains("--tools read,bash,edit,write,grep,find,ls,agent,mcp__fff__find_files,mcp__fff__grep,mcp__fff__multi_grep --exclude-tools find,grep --no-context-files --no-extensions ")
+        assert args.ends_with("-e $root/home/crew/pi/extensions/subagent.ts -e builtin:mcp -e $root/home/crew/pi/extensions/advisor.ts --no-skills --skill $root/home/skills/s/SKILL.md")
+        assert !args.contains("readgate.ts")
+        for want in ["CREW_ROLE=builder", "CREW_TASK_DIR=$task", "CREW_SCOUT_TURN_ID=t1", "CREW_READ_ONLY=0", "CREW_FFF=1", "CREW_ADVISOR=1", "CREW_ACP_GATED_TOOLS=bash,edit,write,powershell", "PI_CODING_AGENT_DIR=$runtime/pi-agent/builder"] {
+            assert launched.env.contains("$want")
+        }
+        assert std.sys.Fs.read_text("$runtime/system.md")? == ""
+        assert std.sys.Fs.read_text("$runtime/pi-agent/builder/mcp.json")?.contains("\"exposure\":\"direct\"")
+        assert std.sys.Fs.read_text("$runtime/pi-agent/builder/auth.json")? == "{}"
+        assert launched.guidance == ""
+        let manifest = std.sys.Fs.read_text("$task/advisor-manifest.json")?
+        assert manifest.contains("\"task\":\"lane\",\"run_started_at\":1000,\"criteria\":[\"1. one\",\"2. two\"],\"tests\":[{\"file\":\"f\",\"title\":\"t\"}]")
+        // A newer return Node's validation rejects is passed over; one that is not JSON is refused.
+        std.sys.write_text("$task/planner-2.json", "{\"status\":\"done\",\"details\":{\"files_in_scope\":[\"a\"]}}")?
+        assert refusal(root, "builder", ADVISOR_CELL)? == ""
+        std.sys.write_text("$task/planner-3.json", "{")?
+        assert refusal(root, "builder", ADVISOR_CELL)?.contains("planner return could not be checked")
+        std.sys.Fs.remove("$task/planner-3.json")?
+        std.sys.Fs.remove("$task/planner-1.json")?
+        assert refusal(root, "builder", ADVISOR_CELL)?.contains("does not carry files_in_scope")
+    }
+}

@@ -1,4 +1,4 @@
-/// A claude seat's permission answers and session rows, as `crew/acp/seat.mjs` writes them.
+/// A claude or pi seat's permission answers and session rows, as `crew/acp/seat.mjs` writes them.
 namespace crew.seat
 
 /// The canonical roots a write is judged against. A missing root grants nothing.
@@ -253,12 +253,17 @@ pub struct ShellAsk {
 /// The check of a live seat: a `repo` seat may signal only its own processes, and any other seat
 /// gets the read-only list.
 pub fn shell_allowed(ask: ShellAsk) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    shell_verdict(ask).allowed
+}
+
+/// `shell_allowed` with the reason of a refusal.
+pub fn shell_verdict(ask: ShellAsk) -> crew.acp_permission.Verdict needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let policy: crew.acp_permission.Policy = if ask.writes == "repo" {
         .Signal { seat_pid: .Some(ask.pid.to_u64()), refuse_nested: true }
     } else {
         .ReadOnly { seat_root: .Some(ask.root.clone()), git_refusal: .None }
     }
-    crew.acp_permission.check_shell(ask.command, policy).allowed
+    crew.acp_permission.check_shell(ask.command, policy)
 }
 
 /// Why a turn did not come back. `reason` is Node's reason code, or empty.
@@ -300,13 +305,13 @@ struct Context {
     pid: u32
 }
 
-fn note(journal: Option<str>, key: str, body: str) needs { std.sys.Fs, std.sys.Clock } {
+pub fn note(journal: Option<str>, key: str, body: str) needs { std.sys.Fs, std.sys.Clock } {
     let .Some(path) = journal else { return }
     let _ = record(path.clone(), "{\"at\":${std.sys.Clock.wall().ns / 1000000},\"$key\":$body}")
 }
 
 /// The usage a `usage_update` measured, as `usage_partial`.
-fn partial(update: std.json.Value) -> Option<str> {
+pub fn partial(update: std.json.Value) -> Option<str> {
     if update.get_view("usage") is .Some(usage) {
         let fields: Vec<str> = []
         for key in ["inputTokens", "outputTokens", "cachedReadTokens", "cachedWriteTokens", "totalTokens"] {
@@ -376,7 +381,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { crew.claude.Refused, st
 }
 
 /// Whether `path` was seen to be there; one that cannot be looked at was not.
-fn seen(path: str) -> bool needs { std.sys.Fs } {
+pub fn seen(path: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
 }
 
@@ -415,7 +420,7 @@ fn accepted(frame: std.json.Value, role: str, method: str) fails { crew.claude.R
 }
 
 /// The turn result of a `session/prompt` response.
-fn result_of(ctx: Context, turn: Turn, frame: std.json.Value) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.json.Bad } {
+pub fn result_of(role: str, journal: Option<str>, usage_partial: Option<str>, frame: std.json.Value) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.json.Bad } {
     let stop = "null"
     let usage = "null"
     let refusal = "null"
@@ -429,7 +434,7 @@ fn result_of(ctx: Context, turn: Turn, frame: std.json.Value) -> str needs { std
             if data.get_view("errorMessage") is .Some(m) && m.is_str() { detail = ",\"errorMessage\":${m.to_owned().encode()}" }
         }
         refusal = "{\"code\":${field(error, "code")},\"message\":${field(error, "message")},\"errorKind\":$kind$detail}"
-        note(ctx.journal, "acp_turn_refused", "{\"role\":${std.json.encode(ctx.seat.role)},${refusal[1..refusal.len()]}")
+        note(journal, "acp_turn_refused", "{\"role\":${std.json.encode(role)},${refusal[1..refusal.len()]}")
     } else {
         let result = std.json.Value.parse(field(frame, "result"))?
         if text_of(result, "stopReason") is .Some(reason) {
@@ -439,7 +444,7 @@ fn result_of(ctx: Context, turn: Turn, frame: std.json.Value) -> str needs { std
         if result.get_view("usage") is .Some(u) && (u.is_object() || u.is_array()) { usage = u.to_owned().encode() }
     }
     let extra = ""
-    if usage == "null" && !finished && turn.usage_partial is .Some(measured) { extra = ",\"usage_partial\":$measured" }
+    if usage == "null" && !finished && usage_partial is .Some(measured) { extra = ",\"usage_partial\":$measured" }
     "{\"stopReason\":$stop,\"usage\":$usage,\"refusal\":$refusal$extra}"
 }
 
@@ -488,7 +493,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { crew.claude.Refused, st
         // Read before the pump, so an answer written just before the marker is not missed.
         let exited = seen(paths.exit)
         pump(ctx, mut turn, mut wire, pipe, check, std.u64.MAX)?
-        if turn.response is .Some(found) { return result_of(ctx, turn, std.json.Value.parse(found)?)? }
+        if turn.response is .Some(found) { return result_of(ctx.seat.role, ctx.journal, turn.usage_partial, std.json.Value.parse(found)?)? }
         if std.sys.Clock.now() - started >= budget { break }
         if exited { fail crew.claude.refused("acp-seat-closed", "${plan.role} exited before answering (acp-seat-closed)") }
         if turn.granted_at != 0 && std.sys.Clock.now() - turn.granted_at >= STALL_NS {
@@ -530,15 +535,35 @@ needs { std.sys.ProcSys, std.sys.Process, std.sys.Fs, std.sys.Clock } {
     outcome
 }
 
-/// Runs one claude seat turn and returns the turn result as JSON with the teardown outcome. `check` is the shell command
-/// check; it and `host` are trusted inputs, never part of a request.
+/// What the shared lifecycle needs of either bridge's checked request.
+struct Planned {
+    role: str
+    writes: str
+    wait_s: u64
+    workdir: str
+    session_file: str
+    task_dir: Option<str>
+}
+
+/// Runs one claude or pi seat turn and returns the turn result as JSON with the teardown outcome. `check` is the shell command
+/// check of a claude seat; a pi seat always uses
+/// `shell_verdict`. It and `host` are trusted inputs, never part of a request.
 pub fn run_acp_seat(req: crew.claude.Request, host: crew.claude.Host, check: ShellAsk -> bool) -> Ran
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random }
 fails { Failure } {
     let usage_partial: Option<str> = .None
     let ended = "not-started"
     let result = try {
-        let plan = crew.claude.preflight(req, host)?
+        let agent = if req.definition.is_object() { crew.claude.text(req.definition, "agent") ?? "" } else { "" }
+        let claude_plan: Option<crew.claude.Plan> = .None
+        let pi_plan: Option<crew.pi_launch.Plan> = .None
+        if agent == "pi" { pi_plan = .Some(crew.pi_launch.preflight(req, host)?) } else { claude_plan = .Some(crew.claude.preflight(req, host)?) }
+        let plan = if pi_plan is .Some(p) {
+            Planned { role: p.role.clone(), writes: p.writes.clone(), wait_s: p.wait_s, workdir: p.workdir.clone(), session_file: p.session_file.clone(), task_dir: p.task_dir.clone() }
+        } else {
+            let .Some(p) = claude_plan else { fail crew.claude.refused("", "definition must be an object") }
+            Planned { role: p.role.clone(), writes: p.writes.clone(), wait_s: p.wait_s, workdir: p.workdir.clone(), session_file: p.session_file.clone(), task_dir: p.task_dir.clone() }
+        }
         let root = std.sys.temp_dir_for(std.path.host_flavor())
         if plan.task_dir is .Some(dir) { root = "${std.path.parent_view(dir) ?? "/"}/seat-runtime" }
         let runtime = crew.seat_transport.make_runtime(root)?
@@ -547,7 +572,12 @@ fails { Failure } {
         let lane = roots(plan.workdir.clone(), plan.task_dir.clone())
         let journal: Option<str> = .None
         if plan.task_dir is .Some(dir) { journal = .Some("$dir/journal.jsonl") }
-        let launch = crew.claude.launch(plan, req, host, runtime.clone(), lane.journal.clone() ?? "")?
+        let launch = if pi_plan is .Some(p) {
+            crew.pi_launch.launch(p, req, host, runtime.clone())?
+        } else {
+            let .Some(p) = claude_plan else { fail crew.claude.refused("", "definition must be an object") }
+            crew.claude.launch(p, req, host, runtime.clone(), lane.journal.clone() ?? "")?
+        }
         let paths = crew.seat_transport.paths(runtime.clone(), plan.role.clone())
         // A session record that cannot be made never changes the turn.
         let _ = try {
@@ -565,11 +595,27 @@ fails { Failure } {
         let pipe = crew.seat_transport.open_fifo(paths, plan.role.clone())?
         defer std.sys.Fs.close_quiet(move pipe)
         let wire = crew.seat_transport.wire(plan.role.clone())
+        wire.rpc = pi_plan.is_some()
         let turn = Turn { session_id: "null", prompt_id: 0, prompting: false, usage_partial: .None, waiting: 0, response: .None, granted_at: 0 }
         let warn = req.return_path.starts_with("/") && plan.role == "builder" && req.partial_return_eligible
-        defer { usage_partial = turn.usage_partial.clone() }
+        defer { if turn.usage_partial is .Some(measured) { usage_partial = .Some(measured.clone()) } }
         try {
-            converse(ctx, mut turn, mut wire, pipe, paths, plan, launch, req.prompt.clone() ?? "", runtime.clone(), warn, check)?
+            if pi_plan is .Some(p) {
+                let seating = crew.pi.Seating {
+                    role: p.role.clone(), writes: p.writes.clone(), seat: Seat { role: p.role.clone(), writes: p.writes.clone(), roots: roots(p.workdir.clone(), p.task_dir.clone()) }, session_file: ctx.session_file.clone(), journal: ctx.journal.clone(),
+                    exit: paths.exit.clone(), runtime: runtime.clone(), pid, wait_s: p.wait_s,
+                    warn: p.role == "builder" && req.partial_return_eligible,
+                }
+                provide { crew.readgate.Inspect.Real } {
+                let config = crew.pi.gate_config(p.workdir.clone(), p.task_dir.clone(), p.fff.is_some(), host.env)
+                let talk = crew.pi.talk(move seating, crew.readgate.new(move config), p.readgate, req, host)
+                defer { if talk.usage_partial is .Some(measured) { usage_partial = .Some(measured.clone()) } }
+                crew.pi.converse(mut talk, mut wire, pipe, "${req.prompt.clone() ?? ""}${launch.guidance}")?
+                }
+            } else {
+                let .Some(p) = claude_plan else { fail crew.claude.refused("", "definition must be an object") }
+                converse(ctx, mut turn, mut wire, pipe, paths, p, launch, req.prompt.clone() ?? "", runtime.clone(), warn, check)?
+            }
         } catch {
             std.json.Bad { .. } => fail crew.claude.refused("acp-malformed-frame", "acp seat wrote a frame crew cannot read [acp-malformed-frame]"),
             _ => ?,

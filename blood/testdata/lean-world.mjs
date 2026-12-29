@@ -5,6 +5,7 @@ import assert from 'node:assert/strict'
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { proveTests } from '../../crew/proof.mjs'
 
 const [crew, scratch] = process.argv.slice(2)
 const here = dirname(fileURLToPath(import.meta.url))
@@ -29,7 +30,8 @@ function act(prompt) {
     writeFileSync(task + '/plan.md', '# Plan\\n\\n## Drill steps\\n\\nRun it.\\n')
     const subject = mode === 'repair' && !repaired ? 'no type' : 'feat(greet): add a greeting'
     if (mode === 'repair') writeFileSync(task + '/asked', '')
-    envelope({ subject, plan_path: task + '/plan.md', tests: [], files_in_scope: ['a.txt'] })
+    const proof = mode.startsWith('proof')
+    envelope({ subject, plan_path: task + '/plan.md', tests: proof ? [{ file: 'a.test.mjs', title: 'greets' }] : [], files_in_scope: proof ? ['a.txt', 'a.test.mjs'] : ['a.txt'] })
   } else if (role === 'builder') {
     // The test sends TERM once stop.ready exists; a held prompt is never answered.
     const ready = () => writeFileSync(task + '/stop.ready', '')
@@ -74,7 +76,11 @@ function act(prompt) {
     if (mode === 'question') envelope({ summary: 'stuck', question: 'which?' }, 'escalate')
     else if (mode === 'silent') envelope({ summary: 'stuck' }, 'escalate')
     else if (mode === 'continue' && nth === 1) envelope({ summary: 'half' }, 'insufficient')
-    else envelope({ summary: 'added', tests: [], notes: 'built', ...(mode.startsWith('mech') ? { subject: 'feat(greet): greet by hand' } : {}) })
+    else if (mode.startsWith('proof') && mode !== 'proof-silent') {
+      const body = mode.startsWith('proof-unproven') ? 'assert.ok(true)' : mode === 'proof-timeout' ? 'return new Promise((done) => setTimeout(done, 60000))' : "assert.match(readFileSync(new URL('./a.txt', import.meta.url), 'utf8'), /^hello/)"
+      writeFileSync(work + '/a.test.mjs', "import test from 'node:test'\\nimport assert from 'node:assert/strict'\\nimport { readFileSync } from 'node:fs'\\ntest('greets', () => { " + body + " })\\n")
+      envelope({ summary: 'added', tests: mode === 'proof-mech-dropped' && nth > 1 ? [] : [{ file: 'a.test.mjs', title: 'greets' }], notes: 'built' , ...(mode.startsWith('proof-mech') ? { subject: 'feat(greet): greet by hand' } : {}) })
+    } else envelope({ summary: 'added', tests: [], notes: 'built', ...(mode.startsWith('mech') ? { subject: 'feat(greet): greet by hand' } : {}) })
     if (mode === 'stop-returned') { ready(); return 'hold' }
   } else {
     if (mode === 'stray') writeFileSync(work + '/stray.txt', 'x')
@@ -179,6 +185,15 @@ exec '${real}' "$@"
 `)
     chmodSync(join(bin, 'git'), 0o755)
   }
+  // Holds the removal of the first scratch checkout, after the proof has measured everything, or refuses it once.
+  if (mode === 'proof-unproven-stop' || mode === 'proof-base-kept') {
+    const real = spawnSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim()
+    writeFileSync(join(bin, 'git'), `#!/bin/sh
+case "$*" in *'worktree remove'*) ${mode === 'proof-base-kept' ? `[ -e '${root}/refused' ] || { : > '${root}/refused'; exit 1; }` : `: > '${task}/stop.ready'; sleep 1`};; esac
+exec '${real}' "$@"
+`)
+    chmodSync(join(bin, 'git'), 0o755)
+  }
   // A builder is refused where `fff-mcp` is not installed; the replayed seat never starts it.
   symlinkSync('/bin/sh', join(bin, 'fff-mcp'))
   writeFileSync(join(home, '.crew/settings.json'), '{"runEndCommand":"/usr/bin/true"}')
@@ -195,7 +210,9 @@ exec '${real}' "$@"
   git(root, 'clone', '-q', origin, work)
   git(work, 'checkout', '-q', '-b', 'trunk')
   writeFileSync(join(work, 'README.md'), 'x\n')
-  writeFileSync(join(work, 'check.cjs'), mode === 'fast-differs' ? "const f = require('node:fs'); const said = f.existsSync('a.txt') ? f.readFileSync('a.txt', 'utf8') : 'hello 3'; if (!said.startsWith('hello 3')) { console.error(said + 'x'.repeat(3000)); process.exit(1) }\n" : "if (require('node:fs').existsSync('a.txt')) { console.error('greeting-broken'); process.exit(1) }\n")
+  // A proof entry's runner: it reports only where the builder's `a.txt` is.
+  const runner = "const f = require('node:fs'); if (!f.existsSync('a.txt')) process.exit(1); f.writeFileSync(process.argv[2], '<testsuite><testcase name=\"greets\"/></testsuite>')\n"
+  writeFileSync(join(work, 'check.cjs'), ['proof-absent', 'proof-unmeasured', 'proof-base-red', 'proof-base-once', 'proof-base-kept'].includes(mode) ? runner : mode === 'fast-differs' ? "const f = require('node:fs'); const said = f.existsSync('a.txt') ? f.readFileSync('a.txt', 'utf8') : 'hello 3'; if (!said.startsWith('hello 3')) { console.error(said + 'x'.repeat(3000)); process.exit(1) }\n" : "if (require('node:fs').existsSync('a.txt')) { console.error('greeting-broken'); process.exit(1) }\n")
   writeFileSync(join(work, 'suite.cjs'), suiteSource(task))
   if (mode.startsWith('late-lock')) writeFileSync(join(work, 'package-lock.json'), 'one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\n')
   git(work, 'add', '-A')
@@ -222,6 +239,7 @@ exec '${real}' "$@"
       assert.equal(node.status, 0, `${mode}: ${args}: ${node.stderr}`)
       assert.deepEqual(read(crew, args), node, `${mode}: ${args}`)
     }
+    return read(crew, ['show', 'lane']).stdout
   }
   // Starts the lane and, unless the seat does it, sends TERM once `ready` holds.
   const stop = async (ready) => {
@@ -272,6 +290,13 @@ for (const [changes, flag] of [[{}, false], [{ tier: 'judge' }, true], [{ suiteG
   assert.deepEqual(refused.rows().slice(before).map((row) => [row.event, row.status]), flag ? [['verdict', 'stopped'], ['run-end-command', 'green']] : [])
 }
 
+const unstamped = { suite: 'true', proof: [] }
+for (const [project, reason] of [[undefined, 'not-onboarded'], [unstamped, 'not-onboarded'], [{ ...unstamped, onboarded: null }, 'onboarding-stale']]) {
+  const before = refused.rows().length
+  assert.notEqual(refused.lean({ onboarded: 'x', project }).status, 0)
+  assert.equal(refused.rows()[before].reason, reason)
+}
+
 // The scenarios that guard one of this step's stops or rows. The others belong to earlier steps.
 const OWNED_LANES = ['pr', 'moved-base', 'conflict', 'conflict-escalate', 'resolved', 'resolved-escalate', 'resolved-silent', 'late-base', 'late-conflict', 'late-lock', 'late-lock-red', 'absorbed', 'taken', 'other-base']
 // The rows, stage names and stops this step owns are Node's on the same scenario. Allowed
@@ -295,7 +320,7 @@ const LANES = [
   // A tier override can seat the tech-lead; the roster row names it.
   ['part-read', null, 'planner builder reviewer builder reviewer', { roster: { overrides: { planner: seat, builder: seat, reviewer: seat, 'tech-lead': { ...seat, tiers: { build: seat } } } } }],
   // Two failures that end in the same 2,000 characters are two failures.
-  ['fast-differs', null, 'planner builder builder builder reviewer', { fastChecks: ['node check.cjs'], roster: { overrides: { planner: seat, builder: { ...seat, rounds: 3 }, reviewer: seat } } }],
+  ['fast-differs', null, 'planner builder builder builder reviewer', { projectDir: '/', fastChecks: ['node check.cjs', 'test -d {projectDir}'], roster: { overrides: { planner: seat, builder: { ...seat, rounds: 3 }, reviewer: seat } } }],
   ['continue', null, 'planner builder builder reviewer'],
   ['rounds', 'lead-unavailable', 'planner builder reviewer builder reviewer'],
   ['question', 'lead-unavailable', 'planner builder'],
@@ -348,6 +373,8 @@ for (const [mode, reason, turns, changes] of LANES) {
   // One number per turn over the whole lane, as Node counts; a repair or rerun keeps its turn's.
   const issued = [...new Set(rows.filter((row) => row.event === 'seat-turn').map((row) => row.id))]
   assert.deepEqual(issued.map((id) => Number(id.split('.').at(-1))), issued.map((_, i) => i + 1), context())
+  // The base is checked once, however often a build is red.
+  if (mode === 'fast-differs') assert.equal(rows.filter((row) => row.check === 'base-fast-check').length, 1, context())
   if (mode === 'fast-red') assert.match(lane.prompt('builder', 3), /greeting-broken/, context())
   // A repeat review is given the tree the last one read, unless that one left paths unread.
   if (mode === 'rework') {
@@ -387,13 +414,14 @@ for (const [mode, reason, turns, changes] of LANES) {
   assert.equal(result.pr, 'https://example.invalid/pr/1')
   assert.match(lane.git(lane.origin, 'show', 'lane:a.txt'), ['resolved', 'resolved-silent', 'late-conflict'].includes(mode) ? /^hello both$/ : /^hello \d$/)
   assert.equal(lane.git(lane.origin, 'rev-list', '--count', 'trunk..lane'), '1')
-  assert.match(lane.git(lane.origin, 'log', '-1', '--format=%B', 'lane'), /^feat\(greet\): add a greeting\n\nSource: "issue 7"\n\nCloses: #7$/)
+  assert.match(lane.git(lane.origin, 'log', '-1', '--format=%B', 'lane'), /^feat\(greet\): add a greeting\n\nSource: "issue 7"\n\n## Measurements\n- proof: none, no criterion is machine-checked\n\nCloses: #7$/)
   const created = readFileSync(join(lane.root, 'gh.log'), 'utf8').trim().split('\n').map((line) => JSON.parse(line)).filter((args) => args[1] === 'create')
   assert.equal(created.length, 1)
   const body = created[0].join('\n')
-  for (const step of ['proof', 'outward-check', 'lead', 'second-review']) assert.match(body, new RegExp(`- ${step}: not run \\(step-not-ported\\)`))
+  for (const step of ['outward-check', 'lead', 'second-review']) assert.match(body, new RegExp(`- ${step}: not run \\(step-not-ported\\)`))
   // A follow-up after a conflict is the builder's latest account of the build.
   assert.match(body, mode === 'resolved-silent' ? /\nHow: resolved\n/ : /\nHow: added\n/)
+  assert.match(body, /Proof: no criterion is machine-checked\./)
   assert.match(body, /Closes: #7/)
   // A conflict turn's notes are the build's.
   if (mode === 'resolved') assert.match(body, /> kept both/)
@@ -574,4 +602,88 @@ for (const [mode, ready, sessions] of [
   assert.deepEqual(lane.rows().filter((row) => row.event === 'seat-turn' && row.role !== 'planner').map((row) => row.id), mode === 'stop-rerun' ? ['lane.builder.2'] : [], mode)
   assert.equal(lane.git(lane.work, 'rev-list', '--count', 'trunk..lane'), '0', mode)
   assert.equal(lane.git(lane.origin, 'for-each-ref', 'refs/heads/lane'), '', mode)
+}
+
+// The proof step. Where an attempt ran, Node's `proveTests` over the same worktree reads the same rows;
+// the `check` rows carry the status and reason Node's loop journals over them.
+const outcome = (got) => ({ status: got.status, reason: got.reason ?? null, rows: got.rows.map((row) => [row.file, row.title, row.base.state, row.base.reason ?? null, row.build.state, row.build.reason ?? null, row.proven, row.reason ?? null]) })
+const entry = (more) => ({ project: { proof: [{ match: '*.test.mjs', run: 'node check.cjs {report}', ...more }] } })
+for (const [mode, reason, turns, checks, changes] of [
+  ['proof', null, 'planner builder reviewer', [['green', null]]],
+  ['proof-silent', 'no-progress', 'planner builder builder', []],
+  ['proof-unproven', 'no-progress', 'planner builder builder', [['red', 'proof-unproven'], ['red', 'proof-unproven']]],
+  ['proof-setup', 'setup-failed', 'planner builder', [['unmeasured', 'setup-failed']], { project: { proof: [], worktreeSetup: 'false' } }],
+  ['proof-timeout', 'proof-timeout', 'planner builder', [['unmeasured', 'proof-timeout'], ['unmeasured', 'proof-timeout']], { proofTimeoutMs: 2000 }],
+  ['proof-absent', null, 'planner builder reviewer', [['green', null]], entry({ newTestFile: true })],
+  ['proof-unmeasured', 'base-build-unmeasured', 'planner builder', [['unmeasured', 'base-build-unmeasured']], entry()],
+  ['proof-base-red', 'base-red', 'planner builder', [['unmeasured', 'base-build-unmeasured']], { ...entry(), fastChecks: ['test -f a.txt'] }],
+]) {
+  const lane = world(mode)
+  const ran = lane.lean(changes)
+  const rows = lane.rows()
+  const context = () => `${mode}: ${ran.stderr}\n${ran.stdout}\n${JSON.stringify(rows.filter((row) => ['check', 'stage-end', 'verdict'].includes(row.event)))}`
+  assert.equal(JSON.parse(ran.stdout.trim().split('\n').at(-1) || '{}').reason, reason, context())
+  assert.equal(rows.filter((row) => row.event === 'seat-turn').map((row) => row.role).join(' '), turns, context())
+  const checked = rows.filter((row) => row.event === 'check' && row.check === 'proof')
+  assert.deepEqual(checked.map((row) => [row.result.status, row.result.reason]), checks, context())
+  assert.equal(rows.findLast((row) => row.event === 'verdict').stage, reason === 'base-red' ? 'base-fast-check' : reason === null ? 'review' : null, context())
+  const shown = lane.readers()
+  if (mode === 'proof-silent') assert.match(lane.prompt('builder', 3), /proof-no-tests/, context())
+  if (mode === 'proof-timeout') {
+    assert.deepEqual(checked.map((row) => [row.result.proofTimeoutMs, row.retryOfTimeoutMs, row.timeoutMs]), [[2000, undefined, undefined], [4000, 2000, 4000]], context())
+    assert.deepEqual(rows.at(-2).observation, checked[1].result, context())
+    assert.match(shown, /Test: .*greets/, context())
+  } else if (checks.length) {
+    const node = await proveTests({ cwd: lane.work, base: lane.git(lane.work, 'rev-parse', 'trunk'), tests: [{ file: 'a.test.mjs', title: 'greets' }], lane: 'lane', ...changes, ...changes?.project })
+    assert.deepEqual(outcome(checked[0].result).rows, outcome(node).rows, context())
+    assert.equal(checked[0].result.setupReason, node.setupReason, context())
+  }
+  const said = { proof: 'red on the old source', 'proof-absent': 'test file absent on the old source (base-test-absent)' }[mode]
+  if (said) {
+    assert.ok(lane.git(lane.origin, 'log', '-1', '--format=%B', 'lane').includes(`\n## Measurements\n- proof: a.test.mjs "greets": ${said}, green on the build\n`), context())
+    const body = readFileSync(join(lane.root, 'gh.log'), 'utf8')
+    assert.ok(body.includes(`a.test.mjs: greets ${mode === 'proof' ? 'was red on the old source' : 'had its test file absent on the old source (base-test-absent)'}, green on the build.`), context())
+  } else assert.equal(lane.git(lane.origin, 'for-each-ref', 'refs/heads/lane'), '', context())
+}
+
+// A stop signal while the scratch checkouts are removed changes no measured result.
+{
+  const lane = world('proof-unproven-stop')
+  assert.deepEqual(await lane.stop(held), { status: null, signal: 'SIGTERM' })
+  const checked = lane.rows().filter((row) => row.check === 'proof')
+  assert.deepEqual(checked.map((row) => [row.result.status, row.result.reason]), [['red', 'proof-unproven']], JSON.stringify(lane.rows().slice(-4)))
+  assert.equal(lane.git(lane.work, 'worktree', 'list').split('\n').length, 1)
+}
+
+// The base is checked once for a red fast check and a proof that measured nothing. A checkout Git does not
+// remove is named in the row and does not stop the lane.
+for (const mode of ['proof-base-once', 'proof-base-kept']) {
+  const lane = world(mode)
+  writeFileSync(join(lane.root, 'fast.sh'), "! grep -qs 'hello 1' a.txt\n")
+  const got = ran(lane, { ...entry(), projectDir: lane.root, fastChecks: ['sh {projectDir}/fast.sh'] })
+  assert.equal(got.result.reason, 'base-build-unmeasured', got.context)
+  assert.equal(got.turns, 'planner builder builder', got.context)
+  const based = got.rows.filter((row) => row.check === 'base-fast-check').map((row) => [row.result.status, row.result.reason, Boolean(row.result.kept)])
+  assert.deepEqual(based, [mode === 'proof-base-once' ? ['green', null, false] : ['unmeasured', 'cleanup-unproven', true]], got.context)
+}
+
+// The proof and the suite in one lane: each build is proved before its suite, and both are in the commit and the PR.
+for (const [mode, tier, turns, steps] of [
+  ['proof-build', 'build', 'planner builder builder reviewer', 'build proof suite suite-repair proof suite review'],
+  ['proof-mech', 'mechanical', 'builder builder', 'build proof suite suite-repair proof suite'],
+  // The repair names no test: the first build's name does not stand in for it.
+  ['proof-mech-dropped', 'mechanical', 'builder builder', 'build proof suite suite-repair suite'],
+]) {
+  const lane = world(mode)
+  const got = ran(lane, { tier, ...suite('red-once') })
+  assert.equal(got.result.reason, null, got.context)
+  assert.equal(got.turns, turns, got.context)
+  assert.equal(got.rows.filter((row) => row.event === 'stage-start' && ['build', 'suite-repair', 'proof', 'suite', 'review'].includes(row.stage)).map((row) => row.stage).join(' '), steps, got.context)
+  const dropped = mode === 'proof-mech-dropped', unreviewed = tier === 'mechanical'
+  const measured = dropped ? '- proof: none, mechanical lane, not reviewed' : '- proof: a.test.mjs "greets": red on the old source, green on the build'
+  const suiteLine = '- Suite: green; exit 0; node suite.cjs red-once.'
+  assert.ok(lane.git(lane.origin, 'log', '-1', '--format=%B', 'lane').includes(`\n## Measurements\n${measured}\n${suiteLine}\n${unreviewed && !dropped ? '- Review: none, mechanical lane, not reviewed.\n' : ''}\nCloses`), got.context)
+  const target = dropped ? 'an earlier build turn; the last build turn did not name it.' : 'the build.'
+  assert.ok(got.made().includes(`- a.test.mjs: greets was red on the old source, green on ${target}\n${unreviewed ? 'Review: none, mechanical lane, not reviewed.\n' : ''}${suiteLine}\n`), got.made())
+  assert.doesNotMatch(lane.prompt('builder', tier === 'build' ? 2 : 1), /does not run in this lane/, got.context)
 }

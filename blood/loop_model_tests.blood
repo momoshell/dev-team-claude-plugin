@@ -46,7 +46,7 @@ fn after(stage: Stage) -> Option<Stage> {
 }
 
 fn may_rework(stage: Stage) -> bool {
-    stage == .Build || stage == .FastCheck || stage == .Suite || stage == .Review
+    stage == .Build || stage == .FastCheck || stage == .Proof || stage == .Suite || stage == .Review
 }
 
 /// A moved base sends the lane back to its checks, from the prediction and the recheck only; a red
@@ -57,9 +57,9 @@ fn may_again(stage: Stage) -> bool {
     stage == .Predict || stage == .Recheck || stage == .Ci
 }
 
-/// The five steps that are not ported can only pass.
+/// The three steps that are not ported can only pass.
 fn passes_only(stage: Stage) -> bool {
-    stage == .Proof || stage == .SecondReview || stage == .OutwardCheck || stage == .Lead
+    stage == .SecondReview || stage == .OutwardCheck || stage == .Lead
 }
 
 /// Whether passing every remaining stage from `from` ends the run.

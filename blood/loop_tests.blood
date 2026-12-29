@@ -18,7 +18,7 @@ test "a lane out of builder rounds stops lead-unavailable and takes no event aft
     let rows = table()
     let stopped = State { at: .Build, planned: 1, built: 1, reviewed: 0, ending: .Stopped { why: .NoProgress } }
     assert step(rows, Rounds {}, stopped, .Passed).is_none()
-    for name in ["proof", "second-review", "outward-check", "lead"] {
+    for name in ["second-review", "outward-check", "lead"] {
         assert verification().contains("- $name: not run (step-not-ported)")
     }
 }

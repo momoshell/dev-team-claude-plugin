@@ -33,9 +33,11 @@ pub enum Stop {
     LeadUnavailable, SeatUnmeasured, AuthenticationFailed, SeatEscalated, EnvelopeRefused, NoProgress,
     HeadMoved, PathsUnmeasured, DirtyWorktree, BaseRed, RebaseConflict, CommitFailed, FetchFailed,
     PushFailed, PrFailed, RunnerThrew, NothingToCommit, RecheckBound, CiRed, CiTimeout, CiUnmeasured,
-    CiNoRequiredChecks, CiBaseRed, RoundBound,
-    Timeout, SpawnError, CleanupUnproven, OutputLimit, SuiteSignal, SuiteCancelled, InvalidInput,
-    SuiteLockTimeout, SuiteLockUnavailable, ExitNonzero, RedAfterEnvironmentRerun, LaneOverlap,
+    CiNoRequiredChecks, CiBaseRed, RoundBound, ProofUnproven,
+    /// A proof or a suite that could not be measured, under its own reason.
+    Timeout, SpawnError, CleanupUnproven, OutputLimit, Signalled, Cancelled, InvalidInput, ExitNonzero,
+    ProofTimeout, BaseBuildUnmeasured, BaseReportMalformed, SetupFailed, InvalidProjectConfig, NotOnboarded,
+    SuiteLockTimeout, SuiteLockUnavailable, RedAfterEnvironmentRerun, LaneOverlap,
 }
 
 pub fn Stop.reason(why: Stop) -> str {
@@ -57,6 +59,7 @@ pub fn Stop.reason(why: Stop) -> str {
         .PrFailed => "pr-unmeasured",
         .RunnerThrew => "runner-threw",
         .NothingToCommit => "nothing-to-commit",
+        .ProofUnproven => "proof-unproven",
         .RecheckBound => "recheck-bound",
         .CiRed => "ci-red",
         .CiTimeout => "ci-timeout",
@@ -68,15 +71,42 @@ pub fn Stop.reason(why: Stop) -> str {
         .SpawnError => "spawn-error",
         .CleanupUnproven => "cleanup-unproven",
         .OutputLimit => "output-limit",
-        .SuiteSignal => "signal",
-        .SuiteCancelled => "cancelled",
+        .Signalled => "signal",
+        .Cancelled => "cancelled",
         .InvalidInput => "invalid-input",
         .SuiteLockTimeout => "suite-lock-timeout",
         .SuiteLockUnavailable => "suite-lock-unavailable",
         .ExitNonzero => "exit-nonzero",
         .RedAfterEnvironmentRerun => "red-after-environment-rerun",
         .LaneOverlap => "lane-overlap",
+        .ProofTimeout => "proof-timeout",
+        .BaseBuildUnmeasured => "base-build-unmeasured",
+        .BaseReportMalformed => "base-report-malformed",
+        .SetupFailed => "setup-failed",
+        .InvalidProjectConfig => "invalid-project-config",
+        .NotOnboarded => "not-onboarded",
     }
+}
+
+/// The stops only the proof stage takes.
+fn proof_stops() -> Vec<Stop> {
+    [Stop.ProofTimeout, Stop.CleanupUnproven, Stop.BaseBuildUnmeasured, Stop.BaseReportMalformed, Stop.SetupFailed, Stop.InvalidInput,
+        Stop.InvalidProjectConfig, Stop.NotOnboarded, Stop.Timeout, Stop.SpawnError, Stop.OutputLimit, Stop.Signalled, Stop.ExitNonzero, Stop.Cancelled].to_vec()
+}
+
+/// The stop a proof's reason ends the lane in.
+pub fn proof_stop(reason: str) -> Stop {
+    if reason == "base-red" { return .BaseRed }
+    for stop in proof_stops() {
+        if stop.reason() == reason { return stop }
+    }
+    .RunnerThrew
+}
+
+fn proof_row() -> Row {
+    let stops = proof_stops()
+    for stop in [Stop.BaseRed, Stop.NoProgress, Stop.RunnerThrew] { stops.push(stop) }
+    row(.Proof, "proof", .Some(.Predict), .Some(.Build), stops, .None)
 }
 
 /// The seat a stage gives a turn to.
@@ -124,8 +154,15 @@ fn seat_stops(more: Vec<Stop>) -> Vec<Stop> {
 
 /// What a suite run can stop with, after `more`.
 fn suite_stops(more: Vec<Stop>) -> Vec<Stop> {
-    let out: Vec<Stop> = [.Timeout, .SpawnError, .CleanupUnproven, .OutputLimit, .SuiteSignal, .SuiteCancelled, .InvalidInput, .SuiteLockTimeout, .SuiteLockUnavailable, .ExitNonzero, .RedAfterEnvironmentRerun, .RunnerThrew]
+    let out: Vec<Stop> = [.Timeout, .SpawnError, .CleanupUnproven, .OutputLimit, .Signalled, .Cancelled, .InvalidInput, .SuiteLockTimeout, .SuiteLockUnavailable, .ExitNonzero, .RedAfterEnvironmentRerun, .RunnerThrew]
     for stop in more { out.push(stop) }
+    out
+}
+
+/// The recheck proves the rebased commit again, and a mechanical lane's suite follows.
+fn recheck_stops() -> Vec<Stop> {
+    let out = suite_stops(proof_stops())
+    for stop in [Stop.NothingToCommit, Stop.RecheckBound, Stop.BaseRed, Stop.PathsUnmeasured, Stop.DirtyWorktree, Stop.ProofUnproven] { out.push(stop) }
     out
 }
 
@@ -138,17 +175,17 @@ pub fn table() -> Vec<Row> {
         row(.Build, "build", .Some(.Refresh), .Some(.Build), seat_stops([.HeadMoved, .PathsUnmeasured, .DirtyWorktree, .RoundBound]), .Some(.Builder)),
         moving(.Refresh, "refresh", .Some(.FastCheck), .None, seat_stops([.FetchFailed, .RebaseConflict, .DirtyWorktree, .PathsUnmeasured, .CommitFailed, .NothingToCommit])),
         row(.FastCheck, "fast-check", .Some(.Proof), .Some(.Build), [.BaseRed, .NoProgress, .RunnerThrew], .None),
-        unported(.Proof, "proof", .Some(.Predict)),
+        proof_row(),
         moving(.Predict, "predict", .Some(.Suite), .Some(.FastCheck), seat_stops([.FetchFailed, .RebaseConflict, .DirtyWorktree, .PathsUnmeasured, .CommitFailed, .NothingToCommit])),
         row(.Suite, "suite", .Some(.Review), .Some(.Build), suite_stops([.SeatUnmeasured, .PathsUnmeasured, .DirtyWorktree]), .None),
         row(.Review, "review", .Some(.SecondReview), .Some(.Build), seat_stops([.PathsUnmeasured, .DirtyWorktree]), .Some(.Reviewer)),
         unported(.SecondReview, "second-review", .Some(.OutwardCheck)),
         unported(.OutwardCheck, "outward-check", .Some(.Lead)),
         unported(.Lead, "lead", .Some(.Commit)),
-        row(.Commit, "commit", .Some(.Fetch), .None, [.PathsUnmeasured, .DirtyWorktree, .CommitFailed, .RunnerThrew], .None),
+        row(.Commit, "commit", .Some(.Fetch), .None, [.PathsUnmeasured, .DirtyWorktree, .CommitFailed, .NothingToCommit, .RunnerThrew], .None),
         row(.Fetch, "fetch", .Some(.Rebase), .None, [.FetchFailed, .RunnerThrew], .None),
         row(.Rebase, "rebase", .Some(.Recheck), .None, seat_stops([.FetchFailed, .RebaseConflict, .DirtyWorktree, .PathsUnmeasured]), .None),
-        moving(.Recheck, "recheck", .Some(.Publish), .Some(.Proof), suite_stops([.NothingToCommit, .RecheckBound, .BaseRed, .PathsUnmeasured, .DirtyWorktree])),
+        moving(.Recheck, "recheck", .Some(.Publish), .Some(.Proof), recheck_stops()),
         row(.Publish, "publish", .Some(.Ci), .None, [.PushFailed, .PrFailed, .DirtyWorktree, .RunnerThrew], .None),
         Row { stage: .Ci, name: "ci", next: .None, rework: .None, stops: [.CiRed, .CiTimeout, .CiUnmeasured, .CiNoRequiredChecks, .CiBaseRed, .RedAfterEnvironmentRerun, .DirtyWorktree, .RunnerThrew], seat: .None, ported: true, again: .Some(.Build), silent: true },
     ]

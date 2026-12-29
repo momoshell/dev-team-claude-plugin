@@ -317,6 +317,10 @@ needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Si
     .Some(out)
 }
 
+fn unconfirmed(pushed: crew.checks.Run) -> str {
+    if pushed.status == "green" { "the pushed head was not confirmed on origin" } else { pushed.stderr.trim().clone() }
+}
+
 /// Pushes `sha` to the lane branch, never forced, and opens its PR or updates the one already open.
 pub fn publish(at: Checkout, sha: str, title: str, body: str) -> Published
 needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
@@ -328,8 +332,8 @@ needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Si
     if existing.len() > 1 || existing.len() == 1 && existing[0].1 != at.base { return unpublished(.PrFailed, "an open PR of this branch targets another base") }
     let ref = "refs/heads/${at.branch}"
     let pushed = git(at, ["push", "origin", "$sha:$ref"])
-    if pushed.status != "green" { return unpublished(.PushFailed, pushed.stderr.trim().clone()) }
-    if read(at, ["ls-remote", "origin", ref.clone()]) != .Some("$sha\t$ref") { return unpublished(.PushFailed, "the pushed head was not confirmed on origin") }
+    // As Node, the remote says whether the push landed, not the command's own exit.
+    if read(at, ["ls-remote", "origin", ref.clone()]) != .Some("$sha\t$ref") { return unpublished(.PushFailed, unconfirmed(pushed)) }
     let confirmed_ms = std.sys.Clock.now() / 1000000
     if existing.len() == 1 {
         let number = "${existing[0].0.number}"
@@ -427,8 +431,7 @@ needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Si
     let ref = "refs/heads/${at.branch}"
     if read(at, ["ls-remote", "origin", ref.clone()]) != .Some("$parent\t$ref") { return .Some((.PushFailed, "remote branch no longer names the published head")) }
     let pushed = git(at, ["push", "origin", "$sha:$ref"])
-    if pushed.status != "green" { return .Some((.PushFailed, pushed.stderr.trim().clone())) }
-    if read(at, ["ls-remote", "origin", ref.clone()]) != .Some("$sha\t$ref") { return .Some((.PushFailed, "the pushed head was not confirmed on origin")) }
+    if read(at, ["ls-remote", "origin", ref.clone()]) != .Some("$sha\t$ref") { return .Some((.PushFailed, unconfirmed(pushed))) }
     if gh(at, ["pr", "edit", "$number", "--body", body.clone()]).status != "green" { return .Some((.PrFailed, "the PR body was not updated")) }
     let viewed = gh(at, ["pr", "view", "$number", "--json", "body"])
     let found: Option<std.json.Value> = if viewed.status == "green" { crew.record_json.parse(viewed.stdout) } else { .None }

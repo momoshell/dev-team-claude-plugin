@@ -4,8 +4,6 @@ namespace crew.lean
 
 pub const USAGE: str = "usage: crew lean <spec.json>"
 
-/// Node's `WORKTREE_SETUP_TIMEOUT_MS`.
-const SETUP_TIMEOUT_MS: u64 = 600000
 
 /// Whether this process may run the Blood loop: while any step is pass-through, only when asked to.
 pub fn allowed(flag: Option<str>) -> bool {
@@ -48,7 +46,7 @@ pub fn refusal(spec: std.json.Value) -> Option<str> {
     if shape == "finish" || crew.seat_value.has(spec, "finish") { return .Some("shape finish is not ported to the Blood loop") }
     if shape != "standard" { return .Some("unsupported shape \"$shape\"") }
     if crew.seat_value.has(spec, "resume") { return .Some("a paused run's continuation is not ported to the Blood loop") }
-    for key in ["fastChecks", "fastChecksTimeoutMs", "protectedPaths", "laneOverlapStop", "environmentSignatures", "suiteLock", "suiteSlots", "suiteGate", "ciTimeoutMs"] {
+    for key in ["fastChecks", "fastChecksTimeoutMs", "proofTimeoutMs", "protectedPaths", "laneOverlapStop", "environmentSignatures", "suiteLock", "suiteSlots", "suiteGate", "ciTimeoutMs"] {
         if crew.seat_value.has(spec, key) && !crew.onboard_record.valid_setting(key, at(spec, key)) { return .Some("invalid spec: $key is malformed") }
     }
     if crew.seat_value.has(spec, "closes") {
@@ -65,15 +63,16 @@ fn timed(project: std.json.Value, key: str, held: std.json.Value, otherwise: i64
     (crew.record_json.integer(at(project, key)) ?? otherwise) == (crew.record_json.integer(held) ?? 0)
 }
 
-/// `requireLaneProject`: why an onboarded spec's project snapshot no longer matches it.
-fn stale(spec: std.json.Value) -> Option<str> {
+/// `requireLaneProject`: why an onboarded spec's project snapshot no longer matches it, as a stop reason and its message.
+fn stale(spec: std.json.Value) -> Option<(str, str)> {
     if !crew.seat_value.has(spec, "onboarded") { return .None }
     let project = at(spec, "project")
     let restart = "; restart the lane from its brief"
+    if project.is_null() { return .Some(("not-onboarded", "not-onboarded: no saved project snapshot$restart")) }
     try {
         crew.onboard_record.validate_record(project, "lane project snapshot")?
     } catch {
-        crew.onboard_record.Refusal { .. } => { return .Some("lane project snapshot is invalid$restart") },
+        crew.onboard_record.Refusal { reason, .. } => { return .Some((reason.clone(), "lane project snapshot is invalid$restart")) },
     }
     let project_dir = text(spec, "projectDir")
     let suite = at(spec, "suite")
@@ -85,7 +84,7 @@ fn stale(spec: std.json.Value) -> Option<str> {
         && std.text.join(words, "\0") == std.text.join(argv, "\0")
         && timed(project, "suiteTimeoutMs", at(suite, "timeoutMs"), crew.start.SUITE_TIMEOUT_MS.to_i64())
         && timed(project, "proofTimeoutMs", at(spec, "proofTimeoutMs"), 120000)
-    if matches { .None } else { .Some("lane project snapshot does not match its saved record$restart") }
+    if matches { .None } else { .Some(("onboarding-stale", "lane project snapshot does not match its saved record$restart")) }
 }
 
 struct Run {
@@ -94,7 +93,19 @@ struct Run {
     plan_path: str = ""
     subject: str = ""
     files: Option<Vec<str>> = .None
+    /// The plan's `details.tests`, which says whether a build has to name any.
     tests: std.json.Value = .Null
+    /// The tests the builder's latest return names.
+    named: Vec<std.json.Value> = []
+    /// The builder's starting commit, which is the proof's old source.
+    start: str = ""
+    /// What the last proof adds to the commit and to the PR.
+    measured_proof: Vec<str> = []
+    described_proof: Vec<str> = []
+    /// Every test proved in the lane, as `crew.proof.described` reads it.
+    proved: Vec<(str, str)> = []
+    /// The commits whose fast checks a proof has already run.
+    base_checked: Vec<str> = []
     notes: str = ""
     report: std.json.Value = .Null
     feedback: Vec<std.json.Value>
@@ -108,6 +119,8 @@ struct Run {
     kept: Vec<std.json.Value> = []
     /// The fast checks the last pass of them could not measure.
     gaps: Vec<str> = []
+    /// What the last publication recheck did not repeat, for the PR.
+    recheck_lines: Vec<str> = []
     /// Each red fast check with its output, so that a repeat stops the lane.
     reds: Vec<str> = []
     /// The builder turn whose return file holds `notes`.
@@ -174,6 +187,8 @@ fn ci_gate(run: Run) -> bool {
 /// A new base: on the `ci` gate its push checks are journalled.
 fn adopt(mut run: Run, from: str, onto: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     run.base = onto.clone()
+    // A proof from here on compares with the base the build now sits on.
+    run.start = onto.clone()
     if !ci_gate(run) || onto == from || onto.is_empty() { return }
     let found = crew.base_ci.read(run.checkout.cwd, run.checkout.base, onto, 60000, 30000)
     let fields: Vec<(str, std.json.Value)> = [("check", string("base-ci"))].to_vec()
@@ -196,7 +211,7 @@ fn base_request(run: Run) -> Vec<(str, std.json.Value)> {
     for item in run.feedback { items.push(item.clone()) }
     let scope: Vec<std.json.Value> = []
     if run.files is .Some(files) { for file in files { scope.push(string(file)) } }
-    [("brief", string(text(run.lane.spec, "brief"))), ("planPath", string(run.plan_path)), ("feedback", std.json.Value.List { items: items.items }), ("testsRequired", .Bool { value: crew.seat_value.items(run.tests).len() > 0 }), ("filesInScope", std.json.Value.List { items: scope.items })].to_vec()
+    [("brief", string(text(run.lane.spec, "brief"))), ("planPath", string(run.plan_path)), ("feedback", std.json.Value.List { items: items.items }), ("testsRequired", .Bool { value: !mechanical(run) && crew.proof.requires_tests(run.tests) }), ("filesInScope", std.json.Value.List { items: scope.items })].to_vec()
 }
 
 fn failed(why: crew.r#loop.Stop) -> crew.r#loop.Event {
@@ -323,6 +338,8 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         let .Some(head) = crew.publish.head(run.checkout) else { return failed(.HeadMoved) }
         let before = crew.publish.snapshot(run.checkout)
         let request = base_request(run)
+        // A CI repair sits on the published commit; its old source stays the base the lane is on.
+        if run.pr.is_empty() { run.start = head.clone() }
         let files: Option<Vec<str>> = .None
         if run.files is .Some(named) { files = .Some(named.clone()) }
         let repair = run.ci_repairing
@@ -354,16 +371,10 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         if status == "done" {
             run.asked = []
             run.repairing = false
-            // A CI repair keeps what the PR already says of the build.
-            if run.pr.is_empty() {
-                run.how = text(details, "summary")
-            }
-            if mechanical(run) {
-                run.subject = text(details, "subject")
-                run.tests = at(details, "tests")
-            }
-            run.report = crew.record_json.object([("tests", at(details, "tests")), ("notes", at(details, "notes"))].to_vec())
-            return linked(mut run)
+            adopt_build(mut run, envelope)
+            let checked = linked(mut run)
+            if checked != .Passed { return checked }
+            return untested(mut run) ?? .Passed
         }
         // Node's repair turn is one turn: only a question for the operator is a decision.
         if repair {
@@ -418,12 +429,35 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
 fn adopt_build(mut run: Run, envelope: std.json.Value) {
     if envelope.is_null() { return }
     let details = details_of(envelope)
+    // A CI repair keeps what the PR already says of the build.
     if run.pr.is_empty() { run.how = text(details, "summary") }
-    if mechanical(run) {
-        run.subject = text(details, "subject")
-        run.tests = at(details, "tests")
-    }
+    if mechanical(run) { run.subject = text(details, "subject") }
     run.report = object([("tests", at(details, "tests")), ("notes", at(details, "notes"))].to_vec())
+    // An earlier turn's names never stand in for this build.
+    run.named = crew.seat_value.items(at(details, "tests"))
+    run.measured_proof = ["- proof: unmeasured"].to_vec()
+    run.described_proof = ["Proof: unmeasured."].to_vec()
+}
+
+/// Node's `requireBuildTests`: a build that names no test although the plan asks for one goes back.
+/// A lane that needs none says so in its proof lines.
+fn untested(mut run: Run) -> Option<crew.r#loop.Event> {
+    if run.named.len() > 0 { return .None }
+    if mechanical(run) || !crew.proof.requires_tests(run.tests) {
+        drop_proof_feedback(mut run)
+        let (measured, none) = if mechanical(run) { ("mechanical lane, not reviewed", "Proof: mechanical lane, not reviewed.") } else { ("no criterion is machine-checked", "Proof: no criterion is machine-checked.") }
+        run.measured_proof = ["- proof: none, $measured"].to_vec()
+        run.described_proof = crew.proof.described(run.proved, [], none, "")
+        return .None
+    }
+    let failure = object([("role", string("builder")), ("failure", string("proof-no-tests"))].to_vec())
+    if repeats(mut run, failure) {
+        run.observation = failure
+        return .Some(failed(.NoProgress))
+    }
+    drop_proof_feedback(mut run)
+    run.feedback = ahead("proof-no-tests", "Name at least one test in details.tests ({file, title}); the loop proves each red on the old source and green on the build, or green with base-package-absent or base-test-absent.", run.feedback)
+    .Some(.Rework)
 }
 
 /// The notes of the last accepted conflict turn stand for the build, with their return file.
@@ -531,12 +565,22 @@ enum Locked {
     Red
     /// A check wrote, so nothing narrows the review.
     Wrote
-    BaseRed
+    /// The proof or the base stopped the lane, with the observation in place.
+    Ended { why: crew.r#loop.Stop }
 }
 
 fn lock_checks(mut run: Run) -> Locked
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
 fails { std.sys.IoError } {
+    if crew.publish.head(run.checkout) != .Some(run.sha.clone()) || !crew.publish.clean(run.checkout) { return .Red }
+    match reprove(mut run)? {
+        .Failed { why } => { return .Ended { why } },
+        .Passed => {},
+        _ => {
+            run.observation = .Null
+            return .Red
+        },
+    }
     if crew.publish.head(run.checkout) != .Some(run.sha.clone()) || !crew.publish.clean(run.checkout) { return .Red }
     for entry in crew.seat_value.items(at(run.lane.spec, "fastChecks")) {
         let command = crew.seat_value.str_of(entry) ?? ""
@@ -544,12 +588,9 @@ fails { std.sys.IoError } {
         crew.lean_turn.row(mut run.lane, "check", .Some("fast-check"), [("check", string("fast-check")), ("command", string(command)), ("result", measured(ran))].to_vec())
         let wrote = crew.publish.head(run.checkout) != .Some(run.sha.clone()) || !crew.publish.clean(run.checkout)
         if ran.status == "red" {
-            let onto = run.base.clone()
-            let base = on_base(mut run, onto, command)?
-            crew.lean_turn.row(mut run.lane, "check", .Some("fast-check"), [("check", string("base-fast-check")), ("onto", string(onto)), ("result", measured(base))].to_vec())
-            if base.status == "red" {
-                run.observation = object([("onto", string(onto)), ("command", string(command)), ("outputTail", listed(output_tail(base)))].to_vec())
-                return .BaseRed
+            if crew.proof.base_failure(mut run.lane, proof_input(run), mut run.base_checked)? is .Some(.Stopped { reason, observation }) {
+                run.observation = observation
+                return .Ended { why: crew.r#loop.proof_stop(reason) }
             }
         }
         if wrote { return .Wrote }
@@ -558,10 +599,28 @@ fails { std.sys.IoError } {
     .Green
 }
 
+/// Node's PR lines for a recheck that shared only lock files with the new base.
+fn lock_lines(run: Run, old_base: str, shared: Option<(Vec<str>, Vec<str>)>) -> Vec<str> {
+    let names: Vec<str> = []
+    if shared is .Some(found) { for path in found.0 { names.push(std.json.encode(path)) } }
+    let paths = std.text.join(names, ", ")
+    let out: Vec<str> = []
+    if ci_gate(run) || !crew.seat_value.has(run.lane.spec, "suite") {
+        out.push("- The clean rebase from ${run.committed} on old base $old_base to ${run.sha} on new base ${run.base} shared only these lock files: $paths.")
+    } else {
+        out.push("- The suite ran on pre-rebase commit ${run.committed} on old base $old_base. It was not repeated on rebased commit ${run.sha} on new base ${run.base} because the clean rebase shared only these lock files: $paths.")
+    }
+    for entry in crew.seat_value.items(at(run.lane.spec, "fastChecks")) {
+        out.push("- Fast check on rebased commit ${run.sha}: green; ${one_line(crew.seat_value.str_of(entry) ?? "", "")}.")
+    }
+    // The lane publishes only after this review passed.
+    out.push("- Scoped review on rebased commit ${run.sha}: pass (reviewer).")
+    out
+}
+
 /// Whether the rebased commit may be published as reviewed, after Node's `recheck-scope`.
-// shortcut: the named proof is not repeated on the rebased commit; that comes with the proof step.
 fn recheck(mut run: Run) -> crew.r#loop.Event
-needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
 fails { std.sys.IoError } {
     if !run.pr.is_empty() || run.sha == run.committed { return .Passed }
     if run.sha == run.base {
@@ -575,24 +634,38 @@ fails { std.sys.IoError } {
         mechanical: run.lane.tier == "mechanical", ci: ci_gate(run), scope: found, head_changed: true,
         rechecks: run.rechecks, resolved: run.resolved, lock_only: shared.is_some(),
     })
-    // Only the lines of this recheck belong in the PR.
-    let gaps: Vec<str> = []
-    for gap in run.gaps { if !gap.starts_with("- Lock files only") && !gap.starts_with("- Reviews checked") { gaps.push(gap.clone()) } }
-    run.gaps = gaps
+    run.recheck_lines = []
     if !route.row {
-        run.gaps.push("- Reviews: none, mechanical lane. The rebased commit ${run.sha} on new base ${run.base} was not proved again.")
+        match reprove(mut run)? {
+            .Passed => {},
+            .Rework => { return failed(.ProofUnproven) },
+            other => { return other },
+        }
         if route.suite && crew.seat_value.has(run.lane.spec, "suite") { return recheck_suite(mut run)? }
         return .Passed
     }
     let fields = scope_fields(run)
     let measured_scope = !(found is .Unmeasured)
-    if route.review is .Skipped {
+    let disjoint = route.review is .Skipped
+    if disjoint {
+        match reprove(mut run)? {
+            .Passed => {},
+            // As Node, a test that is no longer proved takes the full recheck, which asks the builder.
+            .Rework => {
+                disjoint = false
+                run.observation = .Null
+            },
+            other => { return other },
+        }
+    }
+    if disjoint {
         let row: Vec<(str, std.json.Value)> = [("scope", string("measured")), ("review", string("skipped"))].to_vec()
         for (key, value) in fields { row.push((key.clone(), value.clone())) }
         row.push(("oldBase", string(old_base)))
         row.push(("reason", string("clean-disjoint")))
         crew.lean_turn.row(mut run.lane, "recheck-scope", .None, row)
-        run.gaps.push("- Reviews checked pre-rebase commit ${run.committed} on old base $old_base. They were not repeated on rebased commit ${run.sha} on new base ${run.base} because the rebase was clean and shared no path.")
+        let what = if ci_gate(run) || !crew.seat_value.has(run.lane.spec, "suite") { "Reviews" } else { "The suite and reviews" }
+        run.recheck_lines.push("- $what checked pre-rebase commit ${run.committed} on old base $old_base. They were not repeated on rebased commit ${run.sha} on new base ${run.base} because the rebase was clean and shared no path.")
         return .Passed
     }
     let wrote = false
@@ -605,7 +678,7 @@ fails { std.sys.IoError } {
                 row.push(("reason", string("lockfile-only")))
                 if shared is .Some(found) { row.push(("shared", listed(found.0))) }
                 crew.lean_turn.row(mut run.lane, "recheck-scope", .None, row)
-                run.gaps.push("- Lock files only were shared with new base ${run.base}: the rebased commit ${run.sha} got fast checks and a scoped review, and no suite.")
+                run.recheck_lines = lock_lines(run, old_base, shared)
                 run.rechecks += 1
                 run.lock_only = true
                 run.recheck_review = object(fields)
@@ -616,7 +689,7 @@ fails { std.sys.IoError } {
             },
             .Red => {},
             .Wrote => { wrote = true },
-            .BaseRed => { return failed(.BaseRed) },
+            .Ended { why } => { return failed(why) },
         }
     }
     let review = if route.review is .Fresh { "fresh" } else if wrote || !measured_scope { "full" } else { "scoped" }
@@ -640,17 +713,105 @@ fails { std.sys.IoError } {
     .Again
 }
 
+fn drop_proof_feedback(mut run: Run) {
+    let others: Vec<std.json.Value> = []
+    for item in run.feedback {
+        if text(item, "id") != "proof-no-tests" && text(item, "id") != "proof-unproven" { others.push(item.clone()) }
+    }
+    run.feedback = others
+}
+
+/// Whether this failure was seen before; it is kept either way.
+fn repeats(mut run: Run, failure: std.json.Value) -> bool {
+    let seen = std.json.encode(failure)
+    if run.failures.contains(seen) { return true }
+    run.failures.push(seen)
+    false
+}
+
+fn proof_input(run: Run) -> crew.proof.Input {
+    crew.proof.Input { cwd: run.lane.cwd.clone(), base: run.start.clone(), tests: run.named.map({ one => one.clone() }), spec: run.lane.spec.clone(), root: run.lane.root.clone() }
+}
+
+/// Takes the lines of a green proof; `green_on` ends each PR line of a test it proved.
+fn take_proof(mut run: Run, measured: Vec<str>, tests: Vec<(str, str)>, green_on: str) {
+    drop_proof_feedback(mut run)
+    run.measured_proof = measured.clone()
+    let current: Vec<str> = []
+    for (key, line) in tests {
+        current.push(key.clone())
+        let seen = false
+        for i in 0..run.proved.len() {
+            let (other, _) = run.proved[i]
+            if other == key {
+                run.proved[i] = (key.clone(), line.clone())
+                seen = true
+            }
+        }
+        if !seen { run.proved.push((key.clone(), line.clone())) }
+    }
+    run.described_proof = crew.proof.described(run.proved, current, "Proof: unmeasured.", green_on)
+}
+
+/// Proves the latest build's named tests. It writes its own stage rows, and none when no test is named.
+fn proof(mut run: Run) -> crew.r#loop.Event
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
+fails { std.sys.IoError } {
+    // A conflict turn's follow-up may have replaced the build's report since the build stage asked.
+    if untested(mut run) is .Some(event) { return event }
+    if run.named.len() == 0 || run.lock_only { return .Passed }
+    match crew.proof.stage(mut run.lane, proof_input(run), mut run.base_checked) ? {
+        .Proved { measured, tests } => {
+            take_proof(mut run, measured, tests, "the build.")
+            .Passed
+        },
+        .Unproven { tests } => {
+            let failure = object([("role", string("builder")), ("failure", string("proof-unproven")), ("tests", tests.clone())].to_vec())
+            if repeats(mut run, failure) {
+                run.observation = failure
+                return failed(.NoProgress)
+            }
+            drop_proof_feedback(mut run)
+            let feedback: Vec<std.json.Value> = [object([("id", string("proof-unproven")), ("severity", string("must-fix")), ("summary", string("Named tests must be green on the build and red on the old source, or have base-package-absent or base-test-absent.")), ("tests", tests)].to_vec())].to_vec()
+            for item in run.feedback { feedback.push(item.clone()) }
+            run.feedback = feedback
+            .Rework
+        },
+        .Stopped { reason, observation } => {
+            run.observation = observation
+            failed(crew.r#loop.proof_stop(reason))
+        },
+    }
+}
+
+/// Node's `reproveCommit`: the named tests again on the rebased commit, against its new base.
+/// `.Rework` when one is no longer proved.
+fn reprove(mut run: Run) -> crew.r#loop.Event
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
+fails { std.sys.IoError } {
+    if run.named.len() == 0 { return .Passed }
+    match crew.proof.stage(mut run.lane, proof_input(run), mut run.base_checked) ? {
+        .Proved { measured, tests } => {
+            let on = if mechanical(run) { "the build." } else { "rebased commit ${run.sha} (proof repeated against the new base)." }
+            take_proof(mut run, measured, tests, on)
+            .Passed
+        },
+        .Unproven { tests } => {
+            run.observation = object([("reason", string("proof-unproven")), ("tests", tests)].to_vec())
+            .Rework
+        },
+        .Stopped { reason, observation } => {
+            run.observation = observation
+            failed(crew.r#loop.proof_stop(reason))
+        },
+    }
+}
+
 /// Runs one configured fast check in `dir`.
 fn check(spec: std.json.Value, command: str, dir: str) -> crew.checks.Run
 needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
 fails { std.sys.IoError } {
     let timeout_ms = (crew.record_json.integer(at(spec, "fastChecksTimeoutMs")) ?? 600000).to_u64()
-    check_within(spec, command, dir, timeout_ms)?
-}
-
-fn check_within(spec: std.json.Value, command: str, dir: str, timeout_ms: u64) -> crew.checks.Run
-needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
-fails { std.sys.IoError } {
     let words = crew.calibration.words(command, ["projectDir"].to_vec(), [text(spec, "projectDir")].to_vec())
     exec(spec, words, dir, timeout_ms)?
 }
@@ -693,24 +854,6 @@ fn measured_run(ran: crew.checks.Run) -> std.json.Value {
     object([("status", string(ran.status)), ("reason", if ran.reason.is_empty() { .Null } else { string(ran.reason) }), ("code", code), ("timedOut", .Bool { value: ran.timed_out }), ("signal", if ran.signal is .Some(name) { string(name) } else { .Null })].to_vec())
 }
 
-/// The base commit, the status of `command` on it and the tail of its output.
-fn on_base(mut run: Run, head: str, command: str) -> crew.checks.Run
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
-fails { std.sys.IoError } {
-    // A path of its own, so a checkout an earlier run left behind never blocks this one.
-    let root = "${run.lane.task_dir}/base-fast-check-${std.sys.Clock.wall().ns}"
-    let added = exec(run.lane.spec, ["git", "worktree", "add", "--detach", root.clone(), head.clone()].to_vec(), run.lane.cwd, SETUP_TIMEOUT_MS)?
-    if added.status != "green" { return unrun("base-unavailable") }
-    // As Node, the base is set up first; a setup that fails leaves the base unmeasured.
-    let ready = if crew.lane_core.text(at(run.lane.spec, "project"), "worktreeSetup") is .Some(setup) {
-        check_within(run.lane.spec, setup, root, SETUP_TIMEOUT_MS)?.status == "green"
-    } else { true }
-    let ran = if ready { check(run.lane.spec, command, root)? } else { unrun("base-unavailable") }
-    let removed = exec(run.lane.spec, ["git", "worktree", "remove", "--force", root.clone()].to_vec(), run.lane.cwd, SETUP_TIMEOUT_MS)?
-    if removed.status != "green" { crew.lean_turn.row(mut run.lane, "check", .Some("fast-check"), [("check", string("base-fast-check-remove")), ("path", string(root)), ("result", measured(removed))].to_vec()) }
-    ran
-}
-
 fn output_tail(ran: crew.checks.Run) -> Vec<str> {
     crew.failures.of(ran.stdout, ran.stderr).tail
 }
@@ -726,9 +869,10 @@ fn diagnostics(stdout: str, stderr: str) -> Vec<(str, std.json.Value)> {
 }
 
 fn fast_checks(mut run: Run) -> crew.r#loop.Event
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
 fails { std.sys.IoError } {
     run.gaps = []
+    run.recheck_lines = []
     let others: Vec<std.json.Value> = []
     for item in run.feedback { if text(item, "id") != "fast-check" { others.push(item.clone()) } }
     run.feedback = others
@@ -741,12 +885,9 @@ fails { std.sys.IoError } {
         if ran.status != "red" { continue }
         // As Node, nothing is blamed on the base once the PR is open: HEAD is then the lane's own.
         if run.pr.is_empty() {
-            let onto = crew.publish.head(run.checkout) ?? ""
-            let base = if onto.is_empty() { unrun("base-unavailable") } else { on_base(mut run, onto, command)? }
-            crew.lean_turn.row(mut run.lane, "check", .Some("fast-check"), [("check", string("base-fast-check")), ("onto", string(onto)), ("result", measured(base))].to_vec())
-            if base.status == "red" {
-                run.observation = object([("onto", string(onto)), ("command", string(command)), ("outputTail", listed(output_tail(base)))].to_vec())
-                return failed(.BaseRed)
+            if crew.proof.base_failure(mut run.lane, proof_input(run), mut run.base_checked)? is .Some(.Stopped { reason, observation }) {
+                run.observation = observation
+                return failed(crew.r#loop.proof_stop(reason))
             }
         }
         // A check that fails again with the same output is no progress.
@@ -778,8 +919,8 @@ fn suite_stop(reason: str) -> crew.r#loop.Stop {
         "spawn-error" => .SpawnError,
         "cleanup-unproven" => .CleanupUnproven,
         "output-limit" => .OutputLimit,
-        "signal" => .SuiteSignal,
-        "cancelled" => .SuiteCancelled,
+        "signal" => .Signalled,
+        "cancelled" => .Cancelled,
         "invalid-input" => .InvalidInput,
         "suite-lock-timeout" => .SuiteLockTimeout,
         "suite-lock-unavailable" => .SuiteLockUnavailable,
@@ -1041,14 +1182,19 @@ pub fn pr_body(spec: std.json.Value, purpose: str, how: str, subject: str, notes
 
 /// Node's `checkMeasurements`: what the lane measured, for the PR and the commit.
 fn measurements(run: Run) -> Vec<str> {
+    let out = run.measured_proof.clone()
+    for line in suite_lines(run) { out.push(line.clone()) }
+    if mechanical(run) && run.named.len() > 0 { out.push("- Review: none, mechanical lane, not reviewed.") }
+    out
+}
+
+fn suite_lines(run: Run) -> Vec<str> {
     let out: Vec<str> = []
-    let tested = crew.seat_value.items(run.tests).len() > 0
-    if mechanical(run) && !tested { out.push("- proof: none, mechanical lane, not reviewed") }
+    if ci_gate(run) { return ["- Suite: not run in the lane (`suiteGate: ci`); the PR’s required checks gate the change."].to_vec() }
     if !run.suite_line.is_empty() {
         out.push(if run.pre_rebase.is_empty() { run.suite_line.clone() } else { run.suite_line.replace("- Suite:", "- Suite on pre-rebase commit ${run.pre_rebase}:") })
     }
     for line in run.earlier_reruns { out.push(line.clone()) }
-    if mechanical(run) && tested { out.push("- Review: none, mechanical lane, not reviewed.") }
     out
 }
 
@@ -1076,7 +1222,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
     }
     let body = "Source: ${std.json.encode(text(run.lane.spec, "source"))}"
     let said = measurements(run)
-    if said.len() > 0 { body.push("\n\n## Measurements\n${std.text.join(said, "\n")}") }
+    body.push("\n\n## Measurements\n${std.text.join(said, "\n")}")
     let message = crew.publish.message(run.subject, body, closes(run.lane.spec))
     match crew.publish.commit(run.checkout, run.passed, head, message) {
         .Commit { head } => {
@@ -1088,7 +1234,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
         },
         .Refused { why, detail } => {
             run.observation = if why == .DirtyWorktree { dirtied(run.checkout) } else { object([("detail", string(detail))].to_vec()) }
-            failed(why)
+            failed(if detail == "nothing-to-commit" { .NothingToCommit } else { why })
         },
     }
 }
@@ -1167,13 +1313,15 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
 fails { std.sys.IoError } {
     if run.sha.is_empty() { return failed(.PushFailed) }
     let plan = if run.plan_path.is_empty() { "" } else { crew.lane_core.read_lossy(run.plan_path)? }
-    let said = measurements(run)
+    // Node's order: what the fast checks could not measure, the recheck, the proof, the suite.
+    let said = run.gaps.clone()
+    for line in run.recheck_lines { said.push(line.clone()) }
+    for line in run.described_proof { said.push(line.clone()) }
+    if mechanical(run) && run.proved.len() > 0 { said.push("Review: none, mechanical lane, not reviewed.") }
+    for line in suite_lines(run) { said.push(line.clone()) }
     if !ci_gate(run) && !crew.seat_value.has(run.lane.spec, "suite") { said.push("- Suite: not run (no suite configured)") }
-    for gap in run.gaps { said.push(gap.clone()) }
     let title = crew.publish.without_issue_tokens(run.subject)
-    let gaps = said
-    if ci_gate(run) { gaps.push("- Suite: not run by the lane; the required CI checks of the pushed head are waited for.") }
-    let body = pr_body(run.lane.spec, run.purpose, run.how, run.subject, run.notes, plan, run.kept, gaps, "task/builder-${run.notes_turn}.json")
+    let body = pr_body(run.lane.spec, run.purpose, run.how, run.subject, run.notes, plan, run.kept, said, "task/builder-${run.notes_turn}.json")
     if !run.pr.is_empty() {
         // A CI repair: the same PR, one commit on the head it shows.
         let refused = crew.publish.push_repair(run.checkout, run.sha, run.published, run.passed, run.pr_number, body)
@@ -1299,7 +1447,8 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         .Commit => commit(mut run),
         .Publish => publish(mut run)?,
         .Ci => ci(mut run),
-        .Proof | .SecondReview | .OutwardCheck | .Lead => .Passed,
+        .Proof => proof(mut run)?,
+        .SecondReview | .OutwardCheck | .Lead => .Passed,
     }
 }
 
@@ -1317,7 +1466,9 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         let carried = state.at == .Commit && run.lock_only || run.carried && (state.at == .Fetch || state.at == .Rebase)
         // The ci gate skips the lane's suite by design, so no stage says it was not run.
         let silent = rows[row].silent || carried || state.at == .Suite && (ci_gate(run) || run.lock_only) || (!run.pr.is_empty() && (state.at == .Fetch || state.at == .Rebase))
-        if !silent { crew.lean_turn.row(mut run.lane, "stage-start", .Some(name.clone()), []) }
+        // The proof writes its own stage rows, one pair per attempt.
+        let own = silent || state.at == .Proof
+        if !own { crew.lean_turn.row(mut run.lane, "stage-start", .Some(name.clone()), []) }
         // A lock-only commit is on its base already: Node goes straight to publication.
         let on_base = run.carried && (state.at == .Fetch || state.at == .Rebase)
         let event = if on_base { crew.r#loop.Event.Passed } else { handle(mut run, state.at)? }
@@ -1335,7 +1486,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
             }
         }
         let said = if run.outcome.is_null() { outcome } else { run.outcome.clone() }
-        if !silent && !run.ended { crew.lean_turn.row(mut run.lane, "stage-end", .Some(name.clone()), [("outcome", said)].to_vec()) }
+        if !own && !run.ended { crew.lean_turn.row(mut run.lane, "stage-end", .Some(name.clone()), [("outcome", said)].to_vec()) }
         run.outcome = .Null
         run.ended = false
         let .Some(next) = crew.r#loop.step(rows, rounds, state, event) else { return .Some("runner-threw") }
@@ -1466,9 +1617,9 @@ needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, st
             std.sys.Stdio.write_out(unread())?
             return 1
         }
-        if refusal(spec).is_none() && stale(spec) is .Some(why) {
+        if refusal(spec).is_none() && stale(spec) is .Some((reason, why)) {
             std.sys.Stdio.eprintln("crew lean: $why")
-            return refused(spec, "onboarding-stale", why)?
+            return refused(spec, reason, why)?
         }
         if refusal(spec) is .Some(why) {
             std.sys.Stdio.eprintln("crew lean: $why")

@@ -20,5 +20,10 @@ test "inbox snooze writes preserve the shared Node store" {
         let drop = Change { set: .None, remove: .Some("hall:lane:far"), stale: [] }
         assert update(root, drop, 2) is .Some(_)
         assert std.sys.Fs.read_text("$root/inbox-snoozes.json")?.contains("hall:lane:far")
+        std.sys.Fs.remove("$root/inbox-snoozes.json.claim")?
+        // A file that cannot be read is left as it is.
+        std.sys.write_text("$root/inbox-snoozes.json", "{")?
+        assert update(root, change, 2) is .Some(_)
+        assert std.sys.Fs.read_text("$root/inbox-snoozes.json")? == "{"
     }
 }

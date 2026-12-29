@@ -47,7 +47,7 @@ pub fn shq(value: str) -> str {
     "'${value.replace("'", r#"'\''"#)}'"
 }
 
-fn hex(bytes: [u8], count: u64) -> str {
+pub fn hex(bytes: [u8], count: u64) -> str {
     let digits = "0123456789abcdef"
     let out = ""
     for i in 0..count {

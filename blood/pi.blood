@@ -173,6 +173,17 @@ pub struct Talk {
     granted_at: u64
     /// The response-shaped frame of the settled prompt.
     done: Option<str>
+    agents: crew.pi_agent.Supervisor
+    nudge: Nudge
+    /// Records owed to pi that answer no record of this batch.
+    outbox: Vec<str>
+}
+
+/// The read-type calls since the last write or scout call.
+struct Nudge {
+    reads: u64 = 0
+    dirs: Vec<str>
+    sent: bool = false
 }
 
 pub fn talk(move seating: Seating, move gate: crew.readgate.Gate, reads: bool, req: crew.claude.Request, host: crew.claude.Host) -> Talk {
@@ -184,7 +195,49 @@ pub fn talk(move seating: Seating, move gate: crew.readgate.Gate, reads: bool, r
         turn_id: req.turn_id.clone(), session_id: .None, ready: false, started: false, refused: .None, prompting: false, cut: false, usage_partial: .None,
         running: .Some([0, 0, 0, 0]), total: [0, 0, 0, 0], counted: false, spoiled: false,
         stop: .None, error: .None, outcome: .None, compacting: .None, granted_at: 0, done: .None,
+        agents: crew.pi_agent.idle(), nudge: Nudge { dirs: [] }, outbox: [],
     }
+}
+
+/// Gives the seat its `agent` tool.
+pub fn grant_agents(mut talk: Talk, move grant: crew.pi_agent.Grant) {
+    talk.agents = crew.pi_agent.granted(move grant)
+}
+
+/// Ends the seat's children and returns the groups not proved gone, as `crew.pi_agent.shutdown`.
+pub fn stop_agents(mut talk: Talk) -> Vec<(u32, bool)> needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock } {
+    crew.pi_agent.shutdown(mut talk.agents)
+}
+
+const NUDGE_TEXT: str = "You have made many read-type calls across several directories since your last write or scout call. Consider asking a scout that question instead, then read only what its findings cite."
+
+/// Node's `dirname` of a read path.
+fn dir_of(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
+    while end > 0 && path.byte(end - 1) != '/' { end -= 1 }
+    if end == 0 { return "." }
+    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
+    "${path[0..end]}"
+}
+
+/// Counts one tool call, and once per seat steers it towards a scout.
+fn nudged(mut talk: Talk, question: std.json.Value) needs { std.sys.Fs, std.sys.Clock } {
+    if !crew.pi_agent.active(talk.agents) { return }
+    let tool = field(question, "tool") ?? ""
+    if tool == "edit" || tool == "write" || tool == "agent" {
+        talk.nudge.reads = 0
+        talk.nudge.dirs.clear()
+        return
+    }
+    if tool != "read" && tool != "grep" && tool != "find" && tool != "ls" { return }
+    let path = field(member(question, "input"), "path") ?? ""
+    talk.nudge.reads += 1
+    crew.claude.push_new(mut talk.nudge.dirs, if tool == "read" { dir_of(path) } else if path.is_empty() { "." } else { path.clone() })
+    if talk.nudge.reads < 8 || talk.nudge.dirs.len() < 3 || talk.nudge.sent { return }
+    talk.nudge.sent = true
+    talk.outbox.push(host("{\"op\":\"steer\",\"type\":\"crew-scout-nudge\",\"text\":${std.json.encode(NUDGE_TEXT)}}"))
+    crew.seat.note(talk.seating.journal, "scout_nudge", "{\"reads\":${talk.nudge.reads},\"directories\":${talk.nudge.dirs.len()}},\"role\":${std.json.encode(talk.seating.role)}")
 }
 
 fn value_of(v: std.json.Value, key: str) -> str {
@@ -320,6 +373,11 @@ fn compaction(mut talk: Talk, frame: std.json.Value, started: bool) needs { std.
     let fresh = "${talk.turn_id}-${std.sys.Clock.wall().ns}"
     let attempt = if started { fresh.clone() } else { talk.compacting.clone() ?? fresh.clone() }
     talk.compacting = if started { .Some(attempt.clone()) } else { .None }
+    crew.seat.note(talk.seating.journal, "pi_compaction", compaction_body(talk.turn_id, talk.seating.role, recording(talk.seating.session_file), "", attempt, frame, started))
+}
+
+/// The value of a `pi_compaction` row; `scout` names the child it came from, or is empty.
+pub fn compaction_body(turn_id: str, role: str, recorded: str, scout: str, attempt: str, frame: std.json.Value, started: bool) -> str {
     let result = if started { std.json.Value.Null } else { member(frame, "result") }
     let outcome = if started { "null" } else if member(frame, "aborted").as_bool() == .Some(true) { "\"aborted\"" } else if result.is_object() { "\"completed\"" } else { "\"failed\"" }
     let extra = ""
@@ -336,7 +394,7 @@ fn compaction(mut talk: Talk, frame: std.json.Value, started: bool) needs { std.
         summary = "null,\"summary_usage_reason\":\"incomplete\""
     }
     let reason = if field(frame, "reason") is .Some(r) { std.json.encode(r) } else { "null" }
-    crew.seat.note(talk.seating.journal, "pi_compaction", "{\"turn_id\":${std.json.encode(talk.turn_id)},\"role\":${std.json.encode(talk.seating.role)},\"recording\":${std.json.encode(recording(talk.seating.session_file))},\"attempt_id\":${std.json.encode(attempt)},\"reason\":$reason,\"outcome\":$outcome$extra,\"tokens_before\":$tokens,\"summary_usage\":$summary}")
+    "{\"turn_id\":${std.json.encode(turn_id)},\"role\":${std.json.encode(role)},\"recording\":${std.json.encode(recorded)}$scout,\"attempt_id\":${std.json.encode(attempt)},\"reason\":$reason,\"outcome\":$outcome$extra,\"tokens_before\":$tokens,\"summary_usage\":$summary}"
 }
 
 fn recording(path: str) -> str {
@@ -369,6 +427,7 @@ fn told(mut talk: Talk, notice: std.json.Value) needs { std.sys.Fs, std.sys.Cloc
     if event == "tool_result_unanswered" && talk.reads {
         crew.readgate.record_lapse(talk.gate, request_of(notice))
     }
+    if event == "agent_abort" { crew.pi_agent.cancel(mut talk.agents, field(notice, "id") ?? "") }
     if event == "warn" { crew.seat.note(talk.seating.journal, "wait_warning", std.json.encode(field(notice, "outcome") ?? "failed")) }
 }
 
@@ -397,7 +456,12 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Clock, crew.readgate.Inspect } fail
         if method == "input" {
             let title = field(frame, "title") ?? ""
             let question = try { std.json.Value.parse(field(frame, "placeholder") ?? "")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            if title == "crew.agent" {
+                crew.pi_agent.submit(mut talk.agents, id, question)
+                return .None
+            }
             if title == ASK {
+                nudged(mut talk, question)
                 return .Some(answered(id, if judge(mut talk, question)? is .Some(why) { refusing(why) } else { allowing() }))
             }
             if title == "crew.tool_result" { return .Some(answered(id, replaced(mut talk, question))) }
@@ -560,6 +624,17 @@ fails { crew.claude.Refused, std.json.Bad, std.sys.IoError } {
     for i in 0..batch.len() {
         if receive(mut talk, batch[i].frame.clone())? is .Some(reply) { crew.seat_transport.send(mut wire, pipe, reply, setup)? }
     }
+    flush(mut talk, mut wire, pipe, setup)?
+}
+
+/// Sends the finished `agent` answers and the steering owed.
+fn flush(mut talk: Talk, mut wire: crew.seat_transport.Wire, pipe: std.os.Fd, setup: u64)
+needs { std.os.Libc, std.sys.Clock } fails { crew.claude.Refused } {
+    let replies = crew.pi_agent.take_replies(mut talk.agents)
+    for i in 0..replies.len() { crew.seat_transport.send(mut wire, pipe, answered(replies[i].0.clone(), replies[i].1.clone()), setup)? }
+    let owed = talk.outbox.clone()
+    talk.outbox.clear()
+    for i in 0..owed.len() { crew.seat_transport.send(mut wire, pipe, owed[i].clone(), setup)? }
 }
 
 /// Fails the turn once pi has refused a command it cannot go on without.
@@ -569,8 +644,8 @@ fn unrefused(talk: Talk) fails { crew.claude.Refused } {
 }
 
 /// Waits for pi and its forwarder, runs the one prompt and returns the turn result, or cuts it.
-pub fn converse(mut talk: Talk, mut wire: crew.seat_transport.Wire, pipe: std.os.Fd, prompt: str) -> str
-needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, crew.readgate.Inspect }
+pub fn converse(mut talk: Talk, mut wire: crew.seat_transport.Wire, pipe: std.os.Fd, prompt: str, watcher: std.sys.SignalWatcher) -> str
+needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, crew.readgate.Inspect }
 fails { crew.claude.Refused, std.json.Bad, std.sys.IoError } {
     let role = talk.seating.role.clone()
     let setup = std.sys.Clock.now() + READY_NS
@@ -582,6 +657,7 @@ fails { crew.claude.Refused, std.json.Bad, std.sys.IoError } {
         unrefused(talk)?
         if talk.ready && talk.session_id.is_some() { break }
         if exited { fail crew.claude.refused("acp-seat-closed", "acp seat $role exited before it was ready [acp-seat-closed]") }
+        if std.sys.Signals.wait(watcher, .Some(0))?.is_some() { fail crew.claude.refused("acp-session-cancelled", "$role was stopped by a signal (acp-session-cancelled)") }
         if std.sys.Clock.now() >= setup { fail crew.claude.refused("acp-request-timeout", "acp seat $role did not report a session and its forwarder [acp-request-timeout]") }
         std.time.sleep(std.time.millis(25))
     }
@@ -609,6 +685,11 @@ fails { crew.claude.Refused, std.json.Bad, std.sys.IoError } {
         let exited = crew.seat.seen(talk.seating.exit)
         pump(mut talk, mut wire, pipe, std.u64.MAX)?
         unrefused(talk)?
+        if std.sys.Signals.wait(watcher, .Some(0))?.is_some() {
+            fail crew.claude.Refused { reason: "acp-session-cancelled", message: "$role was stopped by a signal (acp-session-cancelled)", detail: sleep_fields(clock) }
+        }
+        crew.pi_agent.tick(mut talk.agents, std.sys.Clock.now())
+        flush(mut talk, mut wire, pipe, std.u64.MAX)?
         let after = std.sys.Clock.now()
         match poll_at(mut clock, Look { now: after, sample: .Some(after), settled: talk.done.is_some(), exited, granted_at: talk.granted_at }) {
             .Answer => {

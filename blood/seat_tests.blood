@@ -224,7 +224,7 @@ test "each decision is one session row, in request order, correlated to the repl
 /// Runs one real seat in `root` against the replay agent; returns the result JSON, or
 /// `!`, the reason and, on a line of its own, the message when there is none.
 fn run_seat(root: str, fixture: str, mode: str, extra: str, allow: bool) -> str
-needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random }
+needs { std.sys.Signals, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random }
 fails { std.sys.IoError, std.json.Bad } {
     let checkout = std.sys.Fs.resolve("..")?
     let env = std.sys.Env.vars()
@@ -675,6 +675,143 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', (l
                 assert ran.result == "acp-seat-closed" && ran.teardown == "proven"
                 assert entries("$root/seat-runtime") == 0
                 assert !std.sys.Fs.exists("$root/work/prompted")?
+            }
+        }
+    }
+}
+
+/// A granted pi seat in `root` that runs the double's `script`, and what it came back with.
+fn scout_seat(root: str, checkout: str, script: str, wait_s: u64) -> str
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
+fails { std.sys.IoError, std.json.Bad } {
+    std.sys.Fs.make_dir_all("$root/kids")?
+    let env = std.sys.Env.vars()
+    env.push(("SEAT_LOG", "$root/log"))
+    env.push(("AGENT_SCRIPT", script.clone()))
+    env.push(("AGENT_DIR", "$root/kids"))
+    let req = crew.claude.request(std.json.Value.parse(granted_request(root, checkout, wait_s)?)?)?
+    try {
+        run_acp_seat(req, crew.claude.Host { home: checkout.clone(), base: root.clone(), env }, { _ => false })?.teardown
+    } catch { Failure { message } => message.clone() }
+}
+
+fn granted_request(root: str, checkout: str, wait_s: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let plain = pi_request(root, checkout)?
+    plain.replace("\"wait_s\":60", "\"wait_s\":$wait_s,\"extensions\":[\"subagent\"]").replace("\"prompt\":\"hi\"", "\"prompt\":\"hi\",\"turnId\":\"t1\",\"partialReturnEligible\":true,\"returnPath\":\"$root/task/r.json\"")
+}
+
+/// The journal rows holding `key`, without their times and ids.
+fn child_rows(path: str, key: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let out: Vec<str> = []
+    for line in std.sys.Fs.read_text(path)?.lines() {
+        if !line.contains("\"$key\":{") { continue }
+        let row = std.json.Value.parse(line)?
+        let body = crew.pi.member(row, key)
+        let text = "${line[(line.find(",") ?? 0)..line.len()]}"
+        for name in ["attempt_id", "spawn_id"] {
+            if crew.claude.text(body, "$name") is .Some(id) { text = text.replace(id, "ID") }
+        }
+        out.push(text)
+    }
+    std.text.join(out, "\n")
+}
+
+/// Node's results with its random spawn ids taken out.
+fn child_results(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let text = std.sys.Fs.read_text(path)?
+    let all = std.json.Value.parse(text)?
+    for i in 0..all.len() {
+        let one = all.at_view(i) ?? all
+        if crew.claude.text(crew.pi.member(one.to_owned(), "details"), "spawn_id") is .Some(id) { text = text.replace(id, "ID") }
+    }
+    text
+}
+
+fn gone(pid: str) -> bool needs { std.sys.Fs } {
+    try {
+        let stat = std.sys.Fs.read_text("/proc/$pid/stat")?
+        stat.contains(") Z ")
+    } catch {
+        std.sys.IoError { .. } => true,
+        std.Malformed { .. } => false,
+    }
+}
+
+test "a pi seat's scout returns Node's results, usage rows and compaction rows" {
+    provide { std.sys.Host } {
+        provide { std.sys.ProcSys } {
+            provide { std.os.Libc } {
+                let dir = std.r#test.TempDir.with_prefix("crew-pi-scout")?
+                defer std.r#test.TempDir.close(move dir)?
+                let base = std.sys.Fs.resolve(dir.join(".")?)?
+                let checkout = std.sys.Fs.resolve("..")?
+
+                let node_root = "$base/node"
+                std.sys.Fs.make_dir_all("$node_root/kids")?
+                std.sys.write_text("$base/node.json", granted_request(node_root, checkout, 60)?)?
+                let cmd = std.sys.command("node")
+                std.sys.arg(mut cmd, "testdata/pi-seat-node.mjs")
+                std.sys.arg(mut cmd, "$base/node.json")
+                cmd.stdout = .Capture
+                let env = std.sys.Env.vars()
+                let node_env: Vec<str> = ["SEAT_LOG=$node_root/log", "AGENT_SCRIPT=results", "AGENT_DIR=$node_root/kids"]
+                for i in 0..env.len() { node_env.push("${env[i].0}=${env[i].1}") }
+                cmd.env = .Some(node_env)
+                let _ = std.sys.Process.run(cmd)?
+
+                let root = "$base/blood"
+                assert scout_seat(root, checkout, "results", 60)? == "proven"
+                assert child_results("$root/log.agent")? == child_results("$node_root/log.agent")?
+                for key in ["subagent_usage", "pi_compaction"] {
+                    let mine = child_rows("$root/task/journal.jsonl", "$key")?
+                    assert !mine.is_empty()
+                    assert mine == child_rows("$node_root/task/journal.jsonl", "$key")?
+                }
+            }
+        }
+    }
+}
+
+test "a pi seat answers another tool while scout children queue" {
+    provide { std.sys.Host } {
+        provide { std.sys.ProcSys } {
+            provide { std.os.Libc } {
+                let dir = std.r#test.TempDir.with_prefix("crew-pi-queue")?
+                defer std.r#test.TempDir.close(move dir)?
+                let root = std.sys.Fs.resolve(dir.join(".")?)?
+                assert scout_seat(root, std.sys.Fs.resolve("..")?, "queue", 12)? == "proven"
+                let order = std.sys.Fs.read_text("$root/log.agent")?
+                assert order.starts_with("[\"sibling:false\",\"warned\",\"four:refused: the call was aborted\",\"launched-four:false\",")
+                for name in ["one", "two", "three"] { assert order.contains("\"$name:false\"") }
+                let slots: u64 = 0
+                for turn in crew.lane_core.sorted_names("$root/task/subagent-spawns")? { slots += crew.lane_core.sorted_names("$root/task/subagent-spawns/$turn")?.len() }
+                assert slots == 3
+            }
+        }
+    }
+}
+
+test "a pi seat proves scout groups dead before removing its runtime" {
+    provide { std.sys.Host } {
+        provide { std.sys.ProcSys } {
+            provide { std.os.Libc } {
+                let dir = std.r#test.TempDir.with_prefix("crew-pi-left")?
+                defer std.r#test.TempDir.close(move dir)?
+                let root = std.sys.Fs.resolve(dir.join(".")?)?
+                assert scout_seat(root, std.sys.Fs.resolve("..")?, "leave", 60)? == "proven"
+                for pid in std.sys.Fs.read_text("$root/kids/left.pid")?.split(" ") { assert gone(pid.clone()) }
+                // TERM came first, and the child ignored it.
+                assert std.sys.Fs.exists("$root/kids/left.term")?
+                let args = std.json.Value.parse(std.sys.Fs.read_text("$root/kids/left.argv")?)?
+                let flags = crew.pi.member(args, "args")
+                for i in 0..flags.len() {
+                    let flag = flags.at_view(i) ?? flags
+                    let text = flag.to_owned().as_str() ?? ""
+                    if text.ends_with("/agent-prompt.md") { assert !std.sys.Fs.exists(text)? }
+                }
+                assert crew.claude.text(args, "depth") == .Some("1") && crew.pi.member(args, "agents").is_null()
+                assert entries("$root/seat-runtime") == 0
+                assert child_rows("$root/task/journal.jsonl", "subagent_usage")?.contains("\"outcome\":\"refused\"")
             }
         }
     }

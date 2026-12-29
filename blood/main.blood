@@ -142,26 +142,26 @@ fn refusal_line(reason: str, message: str, detail: str, usage_partial: Option<st
 }
 
 /// Says so when the seat may still be running.
-fn report_teardown(outcome: str) needs { std.sys.Stdio } {
+fn report_teardown(outcome: str, left: str) needs { std.sys.Stdio } {
     if outcome == "failed" || outcome == "unproven" {
-        std.sys.Stdio.eprintln("crew seat-turn: teardown $outcome: the seat's process group may still be running; its runtime is kept")
+        std.sys.Stdio.eprintln("crew seat-turn: teardown $outcome: process groups of the seat or its children may still be running: $left; its runtime is kept")
     }
 }
 
 /// Runs the request in the file at `path` and prints the turn result, or why there is none, as one
 /// JSON line.
 fn seat_turn(path: str) -> u8
-needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random }
+needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
 fails { std.sys.IoError } {
     try {
         let req = crew.claude.request(std.json.Value.parse(std.sys.Fs.read_text(path)?)?)?
         let ran = crew.seat.run_acp_seat(req, seat_host()?, { ask => crew.seat.shell_allowed(ask) })?
-        report_teardown(ran.teardown)
+        report_teardown(ran.teardown, ran.left)
         std.sys.Stdio.write_out("${ran.result}\n")?
         0
     } catch {
-        crew.seat.Failure { reason, message, usage_partial, detail, teardown } => {
-            report_teardown(teardown.clone())
+        crew.seat.Failure { reason, message, usage_partial, detail, teardown, left } => {
+            report_teardown(teardown.clone(), left.clone())
             std.sys.Stdio.write_out(refusal_line(reason.clone(), message.clone(), detail.clone(), usage_partial.clone()))?
             1
         },

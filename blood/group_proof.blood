@@ -60,7 +60,7 @@ fn all_zombie(pgid: i32) -> bool needs { std.sys.Process } {
     }
 }
 
-fn probe(pgid: i32, exit_marker: str) -> Proof needs { std.sys.ProcSys, std.sys.Process, std.sys.Fs } {
+pub fn probe(pgid: i32, exit_marker: str) -> Proof needs { std.sys.ProcSys, std.sys.Process, std.sys.Fs } {
     let found = signal(0i32 - pgid, 0i32)
     if found == ESRCH {
         let left = try { std.sys.Fs.exists(exit_marker)? } catch { std.sys.IoError { .. } => false }

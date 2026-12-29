@@ -1,9 +1,9 @@
 /// The pi seat launch: the arguments, environment and files `crew/adapters/adapter-pi.mjs` and the pi
 /// branches of `crew/acp/seat.mjs` build. The forwarder stands where Node loads `acp-server.ts`, and
-/// `readgate.ts` is not loaded: its rules answer through the forwarder.
+/// `readgate.ts` is not loaded: its rules answer through the forwarder. `subagent.ts` is not loaded
+/// either: `crew.pi_agent` runs the `agent` tool.
 namespace crew.pi_launch
 
-const SUBAGENT: str = "crew/pi/extensions/subagent.ts"
 const ADVISOR: str = "crew/pi/extensions/advisor.ts"
 const READGATE: str = "crew/pi/extensions/readgate.ts"
 /// The bounds `advisor.ts` reads the manifest with.
@@ -26,7 +26,7 @@ pub struct Plan {
     pi: str
     skills: Vec<str>
     extensions: Vec<str>
-    agents: Option<str>
+    pub agents: Option<str>
     advisor: Option<Cell>
     agent_config: Option<AgentConfig>
 }
@@ -46,7 +46,7 @@ struct AgentConfig {
 
 fn refused(reason: str, message: str) -> crew.claude.Refused { crew.claude.refused(reason, message) }
 
-fn provider_of(name: str) -> Option<str> {
+pub fn provider_of(name: str) -> Option<str> {
     if name == "openai" { return .Some("openai-codex") }
     if name == "anthropic" { return .Some("anthropic") }
     if name == "meta" { return .Some("meta") }
@@ -156,14 +156,16 @@ pub fn preflight(req: crew.claude.Request, host: crew.claude.Host) -> Plan needs
             }
             fff = .Some(bin)
         } else if crew.claude.letters(name) {
+            // The `agent` tool is Blood's; pi never loads Node's extension for it.
+            if name == "subagent" {
+                subagent = true
+                continue
+            }
             let relative = "crew/pi/extensions/$name.ts"
             let path = std.path.join(host.home, relative)
             if !crew.seat.seen(path) { fail refused("extension-missing", "seat $role extension grant expected an existing checkout-relative path, found missing, at $path") }
             if relative == READGATE {
                 readgate = true
-            } else if relative == SUBAGENT {
-                subagent = true
-                crew.claude.push_new(mut extensions, path)
             } else if relative == ADVISOR {
                 crew.claude.push_new(mut extensions, path)
             } else {
@@ -425,7 +427,15 @@ needs { std.sys.Fs } fails { std.sys.IoError, crew.claude.Refused } {
         crew.claude.set(mut vars, "PI_CODING_AGENT_DIR", dir)
     }
     if plan.advisor.is_some() { crew.claude.set(mut vars, "CREW_ADVISOR", "1") }
-    if plan.agents is .Some(agents) { crew.claude.set(mut vars, "CREW_PI_AGENTS", agents) }
+    let declared: Option<str> = .None
+    let reply_wait: Option<str> = .None
+    if plan.agents is .Some(agents) {
+        crew.claude.set(mut vars, "CREW_PI_AGENTS", agents)
+        declared = .Some(crew.pi_agent.declaration(agents))
+        reply_wait = .Some("${crew.pi_agent.REPLY_TIMEOUT_MS}")
+    }
+    vars.push(("CREW_PI_AGENT_TOOL", declared))
+    vars.push(("CREW_PI_AGENT_REPLY_TIMEOUT_MS", reply_wait))
     crew.claude.set(mut vars, "CREW_PI_BIN", plan.pi)
     crew.claude.set(mut vars, "CREW_ACP_GATED_TOOLS", "bash,edit,write,powershell")
 

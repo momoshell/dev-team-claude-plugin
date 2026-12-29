@@ -1,0 +1,981 @@
+/// `crew start <brief.md> [--checkout <dir>] [--allow-red-base]`, as `crew/start.mjs` does it: one
+/// brief in, one lane worktree out, and the Node loop launched detached on it.
+namespace crew.start
+
+const USAGE: str = "usage: crew start <brief.md> [--checkout <dir>] [--allow-red-base]"
+const SETUP_TIMEOUT_MS: u64 = 600000
+const SUITE_TIMEOUT_MS: u64 = 1800000
+
+/// The limits of one start.
+@derive(Copy)
+pub struct Budgets {
+    git: crew.start_host.Git
+    ci_ms: u64
+    setup_ms: u64
+    admit: crew.active_lanes.Budgets
+}
+
+pub fn Budgets.new() -> Budgets {
+    Budgets { git: crew.start_host.Git.new(), ci_ms: 30000, setup_ms: SETUP_TIMEOUT_MS, admit: crew.active_lanes.Budgets.new() }
+}
+
+/// Where a start runs. `home` is the account's home folder and `crew_home` the crew's own.
+pub struct Host {
+    pub home: str
+    pub crew_home: str
+    /// An absolute folder that relative paths are read from.
+    pub cwd: str
+}
+
+struct Refused {
+    message: str
+    code: u8
+}
+
+fn refused(message: str) -> Refused {
+    Refused { message: message.clone(), code: 1 }
+}
+
+fn say(line: str) needs { std.sys.Stdio } {
+    // Printing is best-effort.
+    let _ = try {
+        std.sys.Stdio.write_out_no_sigpipe("$line\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn str_value(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+fn num(n: u64) -> std.json.Value {
+    std.json.Value.from_u64(n)
+}
+
+fn strings(all: Vec<str>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for s in all { out.push(str_value(s.clone())) }
+    .List { items: out.items }
+}
+
+fn get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    crew.record_json.get(v, key)
+}
+
+fn code_of(kind: std.sys.IoKind) -> str {
+    crew.journal.error_code(kind)
+}
+
+fn lane_name(brief_path: str) -> str fails { Refused } {
+    let parts = brief_path.split("/")
+    let base = parts[parts.len() - 1].clone()
+    let lane = if base.ends_with(".md") { base[0..base.len() - 3].clone() } else { base.clone() }
+    if !crew.lane_source.is_lane(lane) {
+        fail refused("the brief file name ${crew.record_json.encode(str_value(base), 0)} is not a lane name: lowercase letters, digits and -, then .md")
+    }
+    lane
+}
+
+/// Git in `checkout`, trimmed, or `.None` when it failed.
+fn git(limits: crew.start_host.Git, checkout: str, args: Vec<str>) -> Option<str>
+needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let all = ["-C", checkout.clone()].to_vec()
+    for arg in args { all.push(arg.clone()) }
+    let ran = crew.start_host.git(limits, all)
+    if ran.status == 0 { .Some(ran.stdout.trim().clone()) } else { .None }
+}
+
+fn quote_body(body: str) -> str {
+    let out: Vec<str> = []
+    for line in body.trim_end().split("\n") {
+        let text = if line.ends_with("\r") { line[0..line.len() - 1].clone() } else { line.clone() }
+        out.push(if text.trim().is_empty() { ">" } else { "> $text" })
+    }
+    std.text.join(out, "\n")
+}
+
+/// One issue the context names.
+pub struct Reference {
+    pub number: str
+    pub title: str
+    pub body: str
+}
+
+fn bare(line: str) -> str {
+    if line.ends_with("\r") { line[0..line.len() - 1].clone() } else { line.clone() }
+}
+
+/// `## Context` after at most three spaces, and only blanks after it.
+fn context_heading(line: str) -> bool {
+    let text = bare(line)
+    let at: u64 = 0
+    while at < 3 && at < text.len() && text.byte(at) == ' ' {
+        at += 1
+    }
+    let rest = text[at..text.len()].clone()
+    if !rest.starts_with("## Context") { return false }
+    for i in 10..rest.len() {
+        if rest.byte(i) != ' ' && rest.byte(i) != '\t' { return false }
+    }
+    true
+}
+
+fn join_range(lines: Vec<str>, from: u64, to: u64) -> str {
+    let out: Vec<str> = []
+    for i in from..to { out.push(lines[i].clone()) }
+    std.text.join(out, "\n")
+}
+
+/// Puts `section` at the end of the draft's `## Context`.
+fn with_references(text: str, section: str) -> str {
+    let lines = text.split("\n")
+    for i in 0..lines.len() {
+        if i + 1 >= lines.len() || !context_heading(lines[i].clone()) { continue }
+        let end = i + 1
+        while end < lines.len() && !crew.brief.heading(lines[end].clone()) {
+            end += 1
+        }
+        let head = if i == 0 { "" } else { "${join_range(lines, 0, i)}\n" }
+        let context = join_range(lines, i, end).trim_end().clone()
+        let tail = join_range(lines, end, lines.len())
+        return "$head$context\n\n$section$tail"
+    }
+    text.clone()
+}
+
+/// Puts `ask` straight after the frontmatter.
+fn with_ask(text: str, ask: str) -> str {
+    let lines = text.split("\n")
+    if lines.len() < 3 || crew.readgate.trim_space(lines[0].clone()) != "---" { return text.clone() }
+    for i in 2..lines.len() - 1 {
+        if crew.readgate.trim_space(lines[i].clone()) == "---" {
+            return "${join_range(lines, 0, i + 1)}\n$ask${join_range(lines, i + 1, lines.len())}"
+        }
+    }
+    text.clone()
+}
+
+/// The snapshot the run reads.
+pub fn run_brief(text: str, closes: Option<u64>, ask: Option<str>, title: Option<str>, references: Vec<Reference>) -> str {
+    let out = text.clone()
+    if references.len() > 0 {
+        let parts: Vec<str> = []
+        for r in references {
+            let body = if r.body.trim().is_empty() { "empty body" } else { r.body.clone() }
+            parts.push("### issue ${r.number}: ${r.title}\n\n${quote_body(body)}")
+        }
+        out = with_references(out, "## Referenced issues\n\nThese are context, not asks; only closes binds an issue.\n\n${std.text.join(parts, "\n\n")}\n\n")
+    }
+    if ask is .Some(words) {
+        let line = if title is .Some(t) { "Issue title: ${crew.brief_provenance.normalise(t)}\n" } else { "" }
+        out = with_ask(out, "$line## The ask\n\n${quote_body(words)}\n\n")
+    }
+    let marker = if closes is .Some(n) { "<!-- crew:bound-issue #$n -->\n" } else { "" }
+    "# Task\n$marker\n$out"
+}
+
+/// The saved suite, lock and gate settings, the personal `settings.json` only ever tightening them.
+fn lane_settings(crew_root: str, project: std.json.Value) -> (Option<std.json.Value>, Option<std.json.Value>)
+needs { std.sys.Fs } fails { Refused } {
+    let path = std.path.join(crew_root, "settings.json")
+    let lock = get(project, "suiteLock")
+    let gate = get(project, "suiteGate")
+    if gate is .None || (gate is .Some(v) && v.is_null()) { gate = .Some(str_value("lane")) }
+    if lock is .Some(v) && v.is_null() { lock = .None }
+    let raw: Option<str> = try {
+        .Some(crew.lane_core.read_lossy(path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .NotFound) { fail refused("cannot read $path for suiteLock: ${code_of(kind)}") }
+            .None
+        },
+    }
+    if raw is .Some(text) {
+        let .Some(settings) = crew.record_json.parse(text) else {
+            fail refused("invalid JSON in $path for suiteLock: ${crew.show_json.json_fault(text)}")
+        }
+        if crew.record_json.fields(settings).is_none() { fail refused("$path must contain a JSON object for suiteLock") }
+        if get(settings, "suiteLock") is .Some(value) {
+            let .Some(on) = value.as_bool() else { fail refused("$path: suiteLock must be a boolean") }
+            if on { lock = .Some(.Bool { value: true }) }
+        }
+        if get(settings, "suiteGate") is .Some(value) {
+            if value.as_str() != .Some("lane") { fail refused("$path: suiteGate must be \"lane\"") }
+            gate = .Some(str_value("lane"))
+        }
+    }
+    (lock, gate)
+}
+
+/// A path as `posix.normalize` writes it, without trailing slashes.
+fn tree_name(path: str) -> str {
+    let out: Vec<str> = []
+    for part in path.split("/") {
+        if part == "" || part == "." { continue }
+        out.push(part.clone())
+    }
+    if out.len() == 0 { "." } else { std.text.join(out, "/") }
+}
+
+/// Whether every prefix of `path` is a folder or a regular file in the commit.
+fn in_tree(limits: crew.start_host.Git, checkout: str, commit: str, path: str) -> bool
+needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let name = tree_name(path)
+    if git(limits, checkout, ["cat-file", "-e", "$commit:$name"].to_vec()) is .None { return false }
+    if name == "." { return true }
+    let prefix = ""
+    for part in name.split("/") {
+        prefix = if prefix.is_empty() { part.clone() } else { "$prefix/$part" }
+        let entry = git(limits, checkout, ["--literal-pathspecs", "ls-tree", "-z", commit.clone(), "--", prefix.clone()].to_vec()) ?? ""
+        let halves = entry.split("\t")
+        if halves.len() < 2 { return false }
+        let head = halves[0].split(" ")
+        let kind = if head.len() == 3 { "${head[0]} ${head[1]}" } else { "" }
+        if kind != "040000 tree" && kind != "100644 blob" && kind != "100755 blob" { return false }
+        let listed = entry[halves[0].len() + 1..entry.len()].clone()
+        if listed.ends_with("\u{0}") { listed = listed[0..listed.len() - 1].clone() }
+        if listed != prefix { return false }
+    }
+    true
+}
+
+/// Fetches the base alone and checks the `## Context` paths on it.
+fn lane_base(limits: crew.start_host.Git, checkout: str, base: str, paths: Vec<str>, brief_path: str) -> str
+needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Refused } {
+    let fetch = crew.start_host.git(limits, ["-C", checkout.clone(), "fetch", "--refmap=", "origin", "+refs/heads/$base:refs/remotes/origin/$base"].to_vec())
+    if fetch.status != 0 {
+        let said = fetch.stderr.trim()
+        let why = if fetch.error != "" {
+            fetch.error.clone()
+        } else if said != "" {
+            said.clone()
+        } else if fetch.signal != "" {
+            "git interrupted"
+        } else {
+            "git exited with status ${fetch.status}"
+        }
+        let by = if fetch.signal != "" { " (signal ${fetch.signal})" } else { "" }
+        fail refused("cannot fetch $base from origin: $why$by; the lane was not started and the local branch was not used")
+    }
+    let commit = git(limits, checkout, ["rev-parse", "--verify", "refs/remotes/origin/$base^{commit}"].to_vec()) ?? ""
+    if commit.is_empty() { fail refused("cannot resolve lane base origin/$base") }
+    let missing: Vec<str> = []
+    for path in paths {
+        if !in_tree(limits, checkout, commit, path.clone()) { missing.push(path.clone()) }
+    }
+    if missing.len() > 0 {
+        fail refused("brief $brief_path could not verify ## Context paths on origin/$base (ADR-056 Amendment 1); they may be missing, symlinks, submodules, or the git check may have failed:\n- ${std.text.join(missing, "\n- ")}")
+    }
+    commit
+}
+
+fn read_issue(limits: crew.start_host.Git, checkout: str, number: str, wanted: str, what: str) -> std.json.Value
+needs { std.sys.Process, std.sys.Clock } fails { Refused } {
+    let ran = crew.start_host.run("gh", ["issue", "view", number.clone(), "--json", wanted.clone()].to_vec(), checkout, .None, limits.timeout_ms, 15)
+    let unreadable = "cannot read the $what of issue $number"
+    if ran.error != "" || ran.status != 0 {
+        let said = ran.stderr.trim()
+        let why = if ran.error != "" { ran.error.clone() } else if said != "" { said.clone() } else { "gh exited with status ${ran.status}" }
+        fail refused("$unreadable: $why")
+    }
+    let .Some(issue) = crew.record_json.parse(ran.stdout) else { fail refused("$unreadable: invalid JSON") }
+    issue
+}
+
+fn issue_title(issue: std.json.Value, number: str) -> str fails { Refused } {
+    let title = crew.brief_provenance.normalise(crew.lane_core.text(issue, "title") ?? "")
+    if title.is_empty() { fail refused("issue $number has an empty title") }
+    title
+}
+
+struct IssueContext {
+    ask: Option<str>
+    title: Option<str>
+    references: Vec<Reference>
+}
+
+fn issue_context(limits: crew.start_host.Git, checkout: str, source: str, issues: Vec<str>) -> IssueContext
+needs { std.sys.Process, std.sys.Clock } fails { Refused } {
+    let out = IssueContext { ask: .None, title: .None, references: [] }
+    let own = crew.brief.source_issue(source)
+    if own is .Some(number) {
+        let issue = read_issue(limits, checkout, number, "body,title,blockedBy", "body, title and blockedBy")?
+        let bad = "cannot read blockedBy of issue $number: expected a complete list of blocking issues"
+        let blocked = get(issue, "blockedBy") ?? .Null
+        let .Some(nodes) = crew.record_json.list(get(blocked, "nodes") ?? .Null) else { fail refused(bad) }
+        if crew.lane_core.safe_uint(blocked, "totalCount") != .Some(nodes.len()) { fail refused(bad) }
+        let open: Vec<str> = []
+        for blocker in nodes {
+            if crew.lane_core.is(blocker, "state", "CLOSED") { continue }
+            let id = crew.lane_core.safe_uint(blocker, "number") ?? 0
+            let .Some(title) = crew.lane_core.non_empty(blocker, "title") else { fail refused(bad) }
+            if !crew.lane_core.is(blocker, "state", "OPEN") || id == 0 { fail refused(bad) }
+            open.push("#$id: ${crew.brief_provenance.normalise(title)}")
+        }
+        if open.len() > 0 { fail refused("issue $number is blocked by open issues:\n- ${std.text.join(open, "\n- ")}") }
+        let body = crew.lane_core.text(issue, "body")
+        if !(body is .Some(words) && crew.brief.worded(words)) { fail refused("issue $number has an empty body: no letter or digit") }
+        out.ask = body
+        out.title = .Some(issue_title(issue, number)?)
+    }
+    for number in issues {
+        if own == .Some(number.clone()) { continue }
+        let issue = read_issue(limits, checkout, number.clone(), "body,title", "body and title")?
+        out.references.push(Reference { number: number.clone(), title: issue_title(issue, number.clone())?, body: crew.lane_core.text(issue, "body") ?? "" })
+    }
+    out
+}
+
+fn words(command: str, project_dir: str) -> Vec<str> {
+    crew.calibration.words(command, ["projectDir"].to_vec(), [project_dir.clone()].to_vec())
+}
+
+/// A project command as a spec command: split on white space, no shell.
+fn suite_spec(command: Vec<str>, timeout_ms: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let args: Vec<str> = []
+    for i in 1..command.len() { args.push(command[i].clone()) }
+    let out: Vec<(str, std.json.Value)> = []
+    if command.len() > 0 { out.push(("command", str_value(command[0].clone()))) }
+    out.push(("args", strings(args)))
+    out.push(("timeoutMs", timeout_ms.clone()))
+    out
+}
+
+/// The optional settings of the record with their defaults, in Node's order.
+fn settings_of(project: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    let keys = [
+        "suiteTimeoutMs", "proofTimeoutMs", "suiteLock", "builderChecks", "worktreeSetup", "outwardWarmup",
+        "verificationBoundary", "baseGaps", "suiteGate", "ciTimeoutMs", "maxActiveLanes", "suiteSlots",
+        "reviewPartLines", "fastChecks", "fastChecksTimeoutMs", "environmentSignatures", "protectedPaths",
+        "laneOverlapStop",
+    ]
+    for key in keys {
+        let value = get(project, key) ?? .Null
+        if value.is_null() {
+            if key == "suiteTimeoutMs" { value = num(SUITE_TIMEOUT_MS) }
+            if key == "proofTimeoutMs" { value = num(120000) }
+            if key == "suiteGate" { value = str_value("lane") }
+            if key == "ciTimeoutMs" { value = num(3600000) }
+        }
+        if !value.is_null() { out.push((key.clone(), value)) }
+    }
+    out
+}
+
+/// The changed and untracked paths of a porcelain `-z` status, or `.None` when it is not whole.
+fn changed_paths(status: str) -> Option<Vec<str>> {
+    if !status.is_empty() && !status.ends_with("\u{0}") { return .None }
+    let fields = status.split("\u{0}")
+    let paths: Vec<str> = []
+    let i: u64 = 0
+    while i < fields.len() && !fields[i].is_empty() {
+        let entry = fields[i].clone()
+        if entry.len() < 4 || entry.byte(2) != ' ' { return .None }
+        let moved = entry.byte(0) == 'R' || entry.byte(0) == 'C'
+        if moved && (i + 1 >= fields.len() || fields[i + 1].is_empty()) { return .None }
+        paths.push(entry[3..entry.len()].clone())
+        i += if moved { 2 } else { 1 }
+    }
+    .Some(paths)
+}
+
+/// The lane being started.
+struct Lane {
+    name: str
+    crew_root: str
+    worktree: str
+    crew_dir: str
+    task_dir: str
+    journal: str
+    common_dir: str
+}
+
+fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1000000
+}
+
+/// The recovery row, naming this process.
+fn locator(lane: Lane, base: str, started: i64) -> str needs { std.sys.Process, std.sys.Clock, crew.run_pid.ProbeIo } {
+    let pid = std.sys.Process.pid().to_u64()
+    let row: Vec<(str, std.json.Value)> = [
+        ("event", str_value("start-locator")), ("lane", str_value(lane.name)), ("at", std.json.Value.from_i64(now_ms())),
+        ("worktree", str_value(lane.worktree)), ("commonDir", str_value(lane.common_dir)), ("base", str_value(base)),
+        ("pid", num(pid)), ("startedAt", std.json.Value.from_i64(started)),
+    ].to_vec()
+    if crew.run_pid.ProbeIo.platform() is .Linux {
+        let identity = match crew.run_pid.current(pid) {
+            .Known { boot, ticks } => crew.record_json.object([("bootId", str_value(boot)), ("ticks", str_value(ticks))].to_vec()),
+            _ => std.json.Value.Null,
+        }
+        row.push(("linuxIdentity", identity))
+    }
+    "${crew.record_json.encode(crew.record_json.object(row), 0)}\n"
+}
+
+/// Removes what a reservation made, newest first.
+fn clear_reservation(made: Vec<str>, crew_dir: str) needs { std.sys.Fs, std.os.Libc, std.sys.Stdio } {
+    let i = made.len()
+    while i > 0 {
+        i -= 1
+        let path = made[i].clone()
+        try {
+            if path.ends_with("/journal.jsonl") {
+                std.sys.Fs.remove(path)?
+            } else {
+                std.os.rmdir(path)?
+            }
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .NotFound) { say("crew start: cannot clear reservation in $crew_dir: ${code_of(kind)}") }
+            },
+            std.os.Errno { code } => say("crew start: cannot clear reservation in $crew_dir: ${std.os.Errno.name(std.os.Errno { code })}"),
+        }
+    }
+}
+
+/// Reserves the lane folder and its locator while the admission lock is held. `made` records what
+/// this start created.
+fn reserve(lane: Lane, base: str, started: i64, mut made: Vec<str>)
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, crew.run_pid.ProbeIo } fails { Refused } {
+    let outer = std.path.join(lane.crew_root, "dt-${lane.name}")
+    let cannot = "cannot reserve lane ${lane.name} in ${lane.crew_dir}"
+    try {
+        std.sys.Fs.make_dir_all(lane.crew_root)?
+        try {
+            std.sys.Fs.create_dir_mode(outer, 511u32)?
+            made.push(outer.clone())
+        } catch {
+            std.sys.IoError { kind, path } => {
+                if !(kind is .Exists) { fail std.sys.IoError { kind, path } }
+            },
+        }
+        if std.sys.Fs.resolve(outer)? != std.path.join(std.sys.Fs.resolve(lane.crew_root)?, "dt-${lane.name}") {
+            fail refused("$cannot: lane parent is not canonical")
+        }
+        std.sys.Fs.create_dir_mode(lane.crew_dir, 511u32)?
+        made.push(lane.crew_dir.clone())
+        std.sys.Fs.create_dir_mode(lane.task_dir, 511u32)?
+        made.push(lane.task_dir.clone())
+        // Recorded first: a failed write leaves the file behind.
+        made.push(lane.journal.clone())
+        crew.onboard_record.create_new(lane.journal, std.bytes.of_str(locator(lane, base, started)).view_of())?
+    } catch {
+        std.sys.IoError { kind, .. } => { fail refused("$cannot: ${code_of(kind)}") },
+        Refused { message, code } => { fail Refused { message, code } },
+    }
+}
+
+/// What the preflight settled.
+struct Plan {
+    brief_path: str
+    text: str
+    fields: Vec<(str, std.json.Value)>
+    paths: Vec<str>
+    issues: Vec<str>
+    checkout: str
+    project: std.json.Value
+    project_dir: str
+    roster: std.json.Value
+    seats: Vec<(str, std.json.Value)>
+    tier: str
+    allow_red: bool
+    base: str
+}
+
+fn members(seats: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let out: Vec<(str, std.json.Value)> = []
+    for (role, fields) in seats {
+        let entry = [
+            ("agent", get(fields, "agent") ?? .Null), ("model", get(fields, "model") ?? .Null), ("transport", str_value("lean-acp")),
+        ].to_vec()
+        out.push((role.clone(), crew.record_json.object(entry)))
+    }
+    crew.record_json.object(out)
+}
+
+fn spec(lane: Lane, plan: Plan, brief: str, lock: Option<std.json.Value>, gate: Option<std.json.Value>) -> std.json.Value {
+    let settings = settings_of(plan.project)
+    let timeout = crew.brief.field(settings, "suiteTimeoutMs") ?? num(SUITE_TIMEOUT_MS)
+    let fields = plan.fields
+    let closes = crew.brief.field(fields, "closes") ?? .Null
+    let closing: Vec<std.json.Value> = []
+    if !closes.is_null() { closing.push(closes) }
+    let stamp = get(get(plan.project, "onboarded") ?? .Null, "hash") ?? .Null
+    let out: Vec<(str, std.json.Value)> = [
+        ("id", str_value(lane.name)), ("cwd", str_value(lane.worktree)), ("taskDir", str_value(lane.task_dir)),
+        ("tier", str_value(plan.tier)), ("shape", crew.brief.field(fields, "shape") ?? .Null), ("brief", str_value(brief)),
+        ("source", crew.brief.field(fields, "source") ?? .Null), ("branch", str_value(lane.name)), ("base", str_value(plan.base)),
+        ("closes", .List { items: closing.items }), ("project", plan.project.clone()), ("projectDir", str_value(plan.project_dir)),
+        ("onboarded", stamp),
+    ].to_vec()
+    let suite = words(crew.lane_core.text(plan.project, "suite") ?? "", plan.project_dir)
+    out.push(("suite", crew.record_json.object(suite_spec(suite, timeout))))
+    for (key, value) in settings {
+        if key == "suiteTimeoutMs" || key == "worktreeSetup" || key == "outwardWarmup" || key == "maxActiveLanes" || key == "suiteGate" || key == "suiteLock" { continue }
+        crew.record_json.put(mut out, key.clone(), value.clone())
+    }
+    if gate is .Some(v) { out.push(("suiteGate", v.clone())) }
+    if lock is .Some(v) { out.push(("suiteLock", v.clone())) }
+    if crew.brief.field(fields, "generated") is .Some(paths) {
+        let command = crew.calibration.words(crew.brief.field_text(fields, "regenerate") ?? "", [], [])
+        let generated: Vec<(str, std.json.Value)> = [("paths", paths)].to_vec()
+        for (key, value) in suite_spec(command, num(SUITE_TIMEOUT_MS)) { generated.push((key.clone(), value.clone())) }
+        out.push(("generated", crew.record_json.object(generated)))
+    }
+    if crew.brief.field(fields, "wave") is .Some(wave) { out.push(("wave", wave)) }
+    out.push(("roster", plan.roster.clone()))
+    crew.record_json.object(out)
+}
+
+fn clear_pending(pending: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        std.sys.Fs.remove(pending)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .NotFound) { say("crew start: cannot clear launch intent $pending: ${code_of(kind)}") }
+            kind is .NotFound
+        },
+    }
+}
+
+/// Closes a stop watcher. True when a stop is still pending on it, or that cannot be told.
+///
+/// The watcher is open only around a command in its own process group, which a stop would leave
+/// running. Everywhere else a stop ends the start, as it ends Node's.
+fn close_watcher(move watcher: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    let pending = try { std.sys.Signals.wait(watcher, .Some(0))?.is_some() } catch { std.sys.IoError { .. } => true }
+    try {
+        std.sys.Signals.close(move watcher)?
+    } catch {
+        std.sys.IoError { .. } => { pending = true },
+    }
+    pending
+}
+
+fn open_watcher() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { Refused } {
+    try {
+        crew.child.stop_signals()?
+    } catch {
+        std.sys.IoError { .. } => { fail refused("cannot watch for stop signals") },
+    }
+}
+
+/// Runs `worktreeSetup`, records it, and refuses a worktree it left dirty or unreadable.
+fn set_up(lane: Lane, command: str, project_dir: str, recover: str, budgets: Budgets)
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.os.Libc }
+fails { Refused } {
+    let argv = words(command, project_dir)
+    let program = if argv.len() > 0 { argv[0].clone() } else { "" }
+    let args: Vec<str> = []
+    for i in 1..argv.len() { args.push(argv[i].clone()) }
+    let env: Vec<str> = []
+    for entry in crew.checks.clean_env() {
+        if !entry.starts_with("CREW_LANE=") { env.push(entry.clone()) }
+    }
+    env.push("CREW_LANE=${lane.name}")
+    let watcher = open_watcher()?
+    let run = crew.checks.run(crew.checks.Spec { cwd: lane.worktree.clone(), program, args, env, timeout_ms: budgets.setup_ms },
+        crew.checks.Controls { output_cap: crew.checks.OUTPUT_LIMIT_BYTES, probe: .Real, hold_stop: false, sleep_credit: true }, watcher)
+    let pending = close_watcher(move watcher)
+    if pending || run.stopped || run.status == "cancelled" { fail refused("worktree setup stopped by a signal; $recover") }
+    let known = run.status == "green" || run.status == "red" || run.status == "unmeasured"
+    let status = if known { run.status.clone() } else { "unmeasured" }
+    let reason = if known { run.reason.clone() } else { "runner-threw" }
+    let row: Vec<(str, std.json.Value)> = [
+        ("event", str_value("worktree-setup")), ("lane", str_value(lane.name)), ("stage", .Null), ("status", str_value(status)),
+        ("reason", if status == "green" { std.json.Value.Null } else { str_value(reason) }), ("command", str_value(command)),
+        ("at", std.json.Value.from_i64(now_ms())),
+    ].to_vec()
+    if crew.journal.append_once(lane.journal, "${crew.record_json.encode(crew.record_json.object(row), 0)}\n", true) is .Some(why) {
+        say("crew start: worktree setup journal not recorded: $why")
+    }
+    let shown = if status == "green" { status.clone() } else { "$status: $reason" }
+    say("crew start: worktree setup $shown")
+    let ran = crew.start_host.git(budgets.git, ["-C", lane.worktree.clone(), "status", "--porcelain=v1", "-z", "--untracked-files=all"].to_vec())
+    let unread = "worktree setup $shown; git status could not be read; $recover"
+    if ran.status != 0 { fail refused(unread) }
+    let .Some(paths) = changed_paths(ran.stdout) else { fail refused(unread) }
+    if paths.len() > 0 { fail refused("worktree setup $shown; changed or untracked paths:\n- ${std.text.join(paths, "\n- ")}; $recover") }
+}
+
+/// Everything from the fetch to the running lane. `reserved` is whether admission wrote the locator;
+/// `made` is emptied once that reservation is one to keep.
+fn launch_lane(lane: Lane, plan: Plan, host: Host, budgets: Budgets, started: i64, reserved: bool, mut made: Vec<str>)
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.os.Libc, crew.run_pid.ProbeIo }
+fails { Refused } {
+    let name = lane.name.clone()
+    let base = plan.base.clone()
+    let commit = lane_base(budgets.git, plan.checkout, base, plan.paths, plan.brief_path)?
+    let saved = lane_settings(lane.crew_root, crew.record_json.object(settings_of(plan.project)))?
+    let ci: Option<crew.base_ci.BaseCi> = .None
+    if saved.1 is .Some(gate) && gate.as_str() == .Some("ci") {
+        ci = .Some(crew.base_ci.read(plan.checkout, base, commit, budgets.git.timeout_ms, budgets.ci_ms))
+    }
+    if ci is .Some(found) && found.state == "red" && !plan.allow_red {
+        let lines: Vec<str> = []
+        for link in found.failed { lines.push("base-red: $commit $link") }
+        fail refused(std.text.join(lines, "\n"))
+    }
+    let source = crew.brief.field_text(plan.fields, "source") ?? ""
+    let context = issue_context(budgets.git, plan.checkout, source, plan.issues)?
+    let closes_value = crew.brief.field(plan.fields, "closes") ?? .Null
+    let closes: Option<u64> = if closes_value.as_f64() is .Some(n) { .Some(n.to_u64()) } else { .None }
+    let brief_text = run_brief(plan.text, closes, context.ask, context.title, context.references)
+    let added = crew.start_host.git(budgets.git, ["-C", plan.checkout.clone(), "worktree", "add", "-b", name.clone(), lane.worktree.clone(), commit.clone()].to_vec())
+    if added.error != "" || added.status != 0 { fail refused("git worktree add -b $name ${lane.worktree} $base failed in ${plan.checkout}") }
+    let left = "the worktree ${lane.worktree} and branch $name are left for inspection"
+    let by_hand = "inspect ${lane.crew_dir} and clean up by hand"
+    if reserved {
+        made.clear()
+    } else {
+        try {
+            std.sys.Fs.make_dir_all(lane.task_dir)?
+            crew.onboard_record.create_new(lane.journal, std.bytes.of_str(locator(lane, base, started)).view_of())?
+        } catch {
+            std.sys.IoError { kind, .. } => { fail refused("cannot record recovery journal ${lane.journal}: ${code_of(kind)}; $left; $by_hand") },
+        }
+    }
+    let recover = "$left; use crew closeout $name --discard"
+    if get(plan.project, "worktreeSetup") is .Some(setup) {
+        set_up(lane, crew.record_json.text(setup) ?? "", plan.project_dir, recover, budgets)?
+    }
+    // The run reads a snapshot, so editing the draft cannot change a running lane.
+    let folder = std.path.join(lane.crew_root, "briefs/started")
+    let brief = std.path.join(folder, "$name.md")
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.write_text(brief, brief_text)?
+    } catch {
+        std.sys.IoError { kind, .. } => { fail refused("cannot snapshot lane $name into $folder: ${code_of(kind)}; $recover") },
+    }
+    let log = std.path.join(folder, "$name.run.log")
+    let spec_path = std.path.join(lane.task_dir, "lean.json")
+    let document = spec(lane, plan, brief_text, saved.0, saved.1)
+    let cannot = "cannot record lean lane $name in ${lane.crew_dir}"
+    try {
+        let crew_file = crew.record_json.object([("members", members(plan.seats))].to_vec())
+        std.sys.write_text(std.path.join(lane.crew_dir, "crew.json"), "${crew.record_json.encode(crew_file, 2)}\n")?
+        try {
+            crew.onboard_record.create_new(spec_path, std.bytes.of_str("${crew.record_json.encode(document, 2)}\n").view_of())?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                // Leave a missing spec, not a partial JSON file that closeout must refuse.
+                if !(kind is .Exists) {
+                    try {
+                        std.sys.Fs.remove(spec_path)?
+                    } catch {
+                        std.sys.IoError { kind: left_kind, .. } => {
+                            if !(left_kind is .NotFound) {
+                                fail refused("$cannot: ${code_of(kind)}; could not clear $spec_path: ${code_of(left_kind)}; $recover")
+                            }
+                        },
+                    }
+                }
+                fail std.sys.IoError { kind, path }
+            },
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => { fail refused("$cannot: ${code_of(kind)}; $recover") },
+        Refused { message, code } => { fail Refused { message, code } },
+    }
+    if ci is .Some(found) {
+        // The archive reader recognizes this prefix when the run list makes the row large.
+        let row: Vec<(str, std.json.Value)> = [("event", str_value("check")), ("check", str_value("base-ci")), ("at", std.json.Value.from_i64(now_ms())), ("lane", str_value(name))].to_vec()
+        for (key, value) in found.row { row.push((key.clone(), value.clone())) }
+        if found.state == "red" { row.push(("override", .Bool { value: true })) }
+        if crew.journal.append_once(lane.journal, "${crew.record_json.encode(crew.record_json.object(row), 0)}\n", true) is .Some(why) {
+            fail refused("$cannot: $why; $recover")
+        }
+    }
+    // A detached child can outlive the starter before either its PID or its first row is recorded.
+    let pending = std.path.join(lane.task_dir, "launch.pending")
+    try {
+        crew.onboard_record.create_new(pending, std.bytes.of_str("").view_of())?
+    } catch {
+        std.sys.IoError { kind, .. } => { fail refused("cannot record launch intent $pending: ${code_of(kind)}; $recover") },
+    }
+    let lean = std.path.join(host.crew_home, "crew/lean.mjs")
+    let .Some(pid) = crew.start_host.launch("node", [lean, spec_path.clone()].to_vec(), lane.worktree, log) else {
+        let cleanup = if clear_pending(pending) { recover.clone() } else { "$left; confirm no run is live, then $by_hand ($pending remains)" }
+        fail refused("cannot launch lane $name; $cleanup")
+    }
+    let spawned = now_ms()
+    crew.start_host.hold_idle_sleep(pid)
+    let record = "$pid $spawned"
+    if crew.run_pid.ProbeIo.platform() is .Linux {
+        record = match crew.run_pid.current(pid) {
+            .Known { boot, ticks } => "$record linux=$boot:$ticks",
+            _ => "$record linux=unknown",
+        }
+    }
+    let run_pid = std.path.join(lane.task_dir, "run.pid")
+    let written = try {
+        std.sys.write_text(run_pid, "$record\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if written {
+        let _ = clear_pending(pending)
+    } else {
+        // The notice below stands whether or not the partial record could be removed.
+        let _ = try {
+            std.sys.Fs.remove(run_pid)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        say("crew start: run pid not recorded; finish, record-pr and closeout cannot prove this run dead; left $pending")
+    }
+    let shape = crew.brief.field_text(plan.fields, "shape") ?? ""
+    let closing = if closes is .Some(n) { "$n" } else { "none" }
+    say("crew start: lane=$name loop=lean tier=${plan.tier} shape=$shape closes=$closing pid=$pid")
+    say("  worktree ${lane.worktree}")
+    say("  brief    $brief")
+    say("  log      $log")
+    say("  spec     $spec_path")
+    say("  sessions node ${std.path.join(host.crew_home, "bin/crew.mjs")} show $name [<role>]")
+}
+
+fn absolute(cwd: str, path: str) -> str {
+    crew.onboard_record.resolve(cwd, path)
+}
+
+fn start_lane(brief_path: str, asked: Option<str>, allow_red: bool, host: Host, budgets: Budgets, started: i64)
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.os.Libc, crew.run_pid.ProbeIo }
+fails { Refused } {
+    let name = lane_name(brief_path)?
+    let text = try {
+        crew.lane_core.read_lossy(brief_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => { fail refused("cannot read $brief_path: ${code_of(kind)}") },
+    }
+    let brief = crew.brief.parse(text)
+    if brief.defects.len() > 0 { fail refused("brief $brief_path is not a P1 brief:\n- ${std.text.join(brief.defects.clone(), "\n- ")}") }
+    let fields = brief.fields.clone()
+    if crew.brief.field_text(fields, "shape") == .Some("finish") {
+        fail refused("shape finish starts from an escalated lane, not a new brief; crew start runs standard only")
+    }
+    if brief.ask.len() > 0 {
+        let scan = crew.brief_provenance.read_messages(std.path.join(host.home, ".claude/projects"), now_ms())
+        if scan.messages.len() == 0 {
+            say("crew start: ask provenance unmeasured: ${scan.reason}")
+        } else {
+            let missing = crew.brief_provenance.provenance(brief.ask, scan.messages)
+            if missing.len() > 0 { fail refused("brief $brief_path quotes words the operator did not type (ADR-056):\n- ${std.text.join(missing, "\n- ")}") }
+        }
+    }
+    let tier = if crew.brief.field(fields, "mechanical") is .Some(.Bool { value: true }) { "mechanical" } else { "build" }
+    let definitions = std.path.join(host.crew_home, "crew/agents")
+    let seats = try {
+        crew.agents.resolve(tier, definitions, [])?
+    } catch {
+        crew.agents.Refused { message } => { fail refused("cannot resolve the agent definitions: $message") },
+    }
+    let checkout = asked ?? (git(budgets.git, host.cwd, ["rev-parse", "--show-toplevel"].to_vec()) ?? "")
+    if checkout.is_empty() { fail Refused { message: "not inside a git checkout; pass --checkout <dir>", code: 2 } }
+    let crew_root = std.path.join(host.home, ".crew")
+    let watcher = open_watcher()?
+    let found: Result<str, str> = try {
+        .Ok(crew.onboard_record.project_dir(checkout, crew_root, budgets.git.timeout_ms, watcher)?)
+    } catch {
+        crew.onboard_record.Refusal { message, .. } => .Err(message),
+    }
+    if close_watcher(move watcher) { fail refused("stopped by a signal") }
+    let project_dir = match found {
+        .Ok(dir) => dir,
+        .Err(message) => { fail refused(message) },
+    }
+    let project = try {
+        crew.onboard_record.read_record(project_dir)?
+    } catch {
+        crew.onboard_record.Refusal { message, .. } => { fail refused(message) },
+    }
+    let paths_read: Vec<str> = []
+    let roster: std.json.Value = .Null
+    try {
+        let loaded = crew.agents.load_roster(std.path.join(crew_root, "agents.json"), std.path.join(project_dir, "agents.json"))?
+        for file in loaded.files { paths_read.push(file.path.clone()) }
+        if loaded.files.len() > 0 {
+            for t in crew.brief.TIERS {
+                let found = try {
+                    crew.agents.resolve(t, definitions, loaded.overrides)?
+                } catch {
+                    crew.agents.Refused { message } => {
+                        let keys: Vec<str> = []
+                        for (role, entry) in loaded.overrides {
+                            for (key, _) in crew.record_json.fields(entry) ?? [] { keys.push("$role.$key") }
+                        }
+                        fail crew.agents.Refused { message: "${std.text.join(keys, ", ")}: $message" }
+                    },
+                }
+                let required = if t == "mechanical" {
+                    ["builder"].to_vec()
+                } else if t == "judge" {
+                    ["planner", "builder", "reviewer", "tech-lead"].to_vec()
+                } else {
+                    ["planner", "builder", "reviewer"].to_vec()
+                }
+                for role in required {
+                    if crew.brief.field(found, role).is_none() {
+                        fail crew.agents.Refused { message: "$role.tiers.$t leaves a required seat unseated" }
+                    }
+                }
+                if t == tier { seats = found.clone() }
+            }
+        }
+        let snapshot = crew.agents.snapshot_roster(loaded.overrides, definitions)?
+        let files: Vec<std.json.Value> = []
+        for file in loaded.files {
+            files.push(crew.record_json.object([("layer", str_value(file.layer)), ("path", str_value(file.path)), ("sha256", str_value(file.sha256))].to_vec()))
+        }
+        roster = crew.record_json.object([
+            ("overrides", crew.record_json.object(loaded.overrides.clone())), ("files", .List { items: files.items }), ("snapshot", snapshot),
+        ].to_vec())
+    } catch {
+        crew.agents.Refused { message } => { fail refused("cannot resolve roster ${std.text.join(paths_read, ", ")}: $message") },
+    }
+    let real = try {
+        std.sys.Fs.resolve(checkout)?
+    } catch {
+        std.sys.IoError { kind, .. } => { fail refused("cannot resolve checkout $checkout: ${code_of(kind)}") },
+    }
+    let parent = std.path.parent_view(real).map({ move p => "$p" }) ?? "/"
+    let worktree = std.path.join(parent, "dt-$name")
+    let crew_dir = std.path.join(std.path.join(crew_root, "dt-$name"), name)
+    for (what, path) in [("crew lane directory", crew_dir.clone()), ("worktree", worktree.clone())].to_vec() {
+        let there = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+        if there { fail refused("$what $path already exists; pick another lane name or use crew closeout $name or crew closeout $name --discard") }
+    }
+    let answer = git(budgets.git, real, ["rev-parse", "--path-format=absolute", "--git-common-dir"].to_vec()) ?? ""
+    if !std.path.is_abs(answer) { fail refused("cannot measure the Git common directory in $real") }
+    let common_dir = try {
+        std.sys.Fs.resolve(answer)?
+    } catch {
+        std.sys.IoError { kind, .. } => { fail refused("cannot resolve Git common directory $answer: ${code_of(kind)}") },
+    }
+    let task_dir = std.path.join(crew_dir, "task")
+    let lane = Lane { name: name.clone(), crew_root: crew_root.clone(), worktree, crew_dir: crew_dir.clone(), task_dir: task_dir.clone(), journal: std.path.join(task_dir, "journal.jsonl"), common_dir }
+    // Node runs on the runtime it launches; here a missing one must refuse before anything is made.
+    if crew.claude.on_path("node", std.sys.Env.vars()).is_none() { fail refused("cannot find node on PATH; install Node or add its folder to PATH") }
+    let made: Vec<str> = []
+    defer clear_reservation(made, crew_dir)
+    let cap = crew.lane_core.safe_uint(project, "maxActiveLanes")
+    let held = try {
+        crew.active_lanes.admit(crew_root, lane.common_dir, cap, budgets.admit, budgets.git)?
+    } catch {
+        crew.active_lanes.Refused { message, .. } => { fail refused(message) },
+    }
+    let base = ""
+    try {
+        let head = git(budgets.git, real, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"].to_vec()) ?? ""
+        if head.is_empty() { fail refused("cannot read origin/HEAD; repair it with git remote set-head origin --auto") }
+        base = if head.starts_with("origin/") { head[7..head.len()].clone() } else { head.clone() }
+        if held.is_some() { reserve(lane, base, started, mut made)? }
+    } catch {
+        Refused { message, code } => {
+            if held is .Some(fd) { crew.active_lanes.unlock(fd) }
+            fail Refused { message, code }
+        },
+    }
+    if held is .Some(fd) { crew.active_lanes.unlock(fd) }
+    let plan = Plan {
+        brief_path: brief_path.clone(), text, fields, paths: brief.paths.clone(), issues: brief.issues.clone(), checkout: real,
+        project, project_dir, roster, seats, tier: tier.clone(), allow_red, base,
+    }
+    launch_lane(lane, plan, host, budgets, started, held.is_some(), mut made)?
+}
+
+/// The command line: the brief path, the checkout when named and whether a red base is allowed.
+struct Args {
+    brief: str
+    checkout: Option<str>
+    allow_red: bool
+}
+
+fn parse_args(args: Vec<str>) -> Option<Args> {
+    let rest: Vec<str> = []
+    let checkout: Option<str> = .None
+    let allow_red = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if !arg.starts_with("-") {
+            rest.push(arg)
+        } else if arg == "--checkout" && checkout.is_none() {
+            if i >= args.len() || args[i].is_empty() || args[i].starts_with("--") { return .None }
+            checkout = .Some(args[i].clone())
+            i += 1
+        } else if arg == "--allow-red-base" && !allow_red {
+            allow_red = true
+        } else {
+            return .None
+        }
+    }
+    if rest.len() != 1 { return .None }
+    .Some(Args { brief: rest[0].clone(), checkout, allow_red })
+}
+
+/// Runs `crew start` and gives its exit status.
+pub fn run_with(args: Vec<str>, host: Host, budgets: Budgets) -> u8
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.os.Libc, crew.run_pid.ProbeIo } {
+    let started = now_ms()
+    let .Some(parsed) = parse_args(args) else {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    let checkout: Option<str> = if parsed.checkout is .Some(dir) { .Some(absolute(host.cwd, dir)) } else { .None }
+    try {
+        start_lane(absolute(host.cwd, parsed.brief), checkout, parsed.allow_red, host, budgets, started)?
+        0
+    } catch {
+        Refused { message, code } => {
+            std.sys.Stdio.eprintln("crew start: $message")
+            code
+        },
+    }
+}
+
+/// `crew start` from the program's arguments, the verb left off.
+pub fn verb(args: Vec<str>) -> u8
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.os.Libc, crew.run_pid.ProbeIo } {
+    // Bad usage is answered before anything is looked up.
+    if parse_args(args).is_none() {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    try {
+        // As `homedir()`: the account's folder when `HOME` is unset.
+        let found = if std.sys.Env.var("HOME").is_some() { crew.lane_core.home() } else { crew.lane_core.account_home()? }
+        let .Some(home) = found else {
+            std.sys.Stdio.eprintln("crew start: HOME is not set")
+            return 1
+        }
+        let .Some(script) = crew.node_script()? else {
+            if std.sys.Env.var("CREW_HOME") is .Some(set) && set != "" {
+                std.sys.Stdio.eprintln("crew start: cannot find bin/crew.mjs under CREW_HOME '$set'")
+            } else {
+                std.sys.Stdio.eprintln("crew start: cannot find bin/crew.mjs; set CREW_HOME to the crew home")
+            }
+            return 1
+        }
+        let parent = std.path.parent_view(std.sys.Fs.resolve(script)?).map({ move p => "$p" }) ?? "/"
+        let crew_home = std.path.parent_view(parent).map({ move p => "$p" }) ?? "/"
+        let cwd = std.sys.Fs.resolve(".")?
+        run_with(args, Host { home: absolute(cwd, home), crew_home, cwd }, Budgets.new())
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("crew start: cannot find where it runs: ${code_of(kind)}")
+            1
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("crew start: CREW_HOME is not UTF-8")
+            1
+        },
+    }
+}

@@ -49,6 +49,11 @@ pub fn Source.new(home: str, inbox: bool) -> Source {
     Source { root: std.path.join(home, ".crew"), archive: std.path.join(home, ".crew-journal-archive"), inbox, probes: Map.new() }
 }
 
+/// The live lanes under a crew root that is named, not derived from a home.
+pub fn Source.at(crew_root: str) -> Source {
+    Source { root: crew_root.clone(), archive: "$crew_root-journal-archive", inbox: false, probes: Map.new() }
+}
+
 /// The copy of a lane that answers for it.
 pub struct Found {
     pub lane: str
@@ -195,6 +200,11 @@ fn resolve_in(s: Source, lane: str, archive_names: Option<Vec<str>>) -> Option<F
 /// Whether `lane` is a lean lane slug: `LANE` in `crew/lane-core.mjs`.
 pub fn is_lane(lane: str) -> bool {
     name_like(lane, false)
+}
+
+/// The spec of the live copy of `lane`, or `.None` when its spec or members are missing.
+pub fn live_spec(s: Source, lane: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    valid(lane, s.root, std.path.join(std.path.join(s.root, "dt-$lane"), lane))
 }
 
 /// The copy of `lane` a verb that takes a lane name acts on: the live one, else an archived one.
@@ -424,7 +434,7 @@ fn alive(mut s: Source, record: crew.run_pid.Record) -> Option<bool> needs { cre
 }
 
 /// The process a `start-locator` row names.
-fn locator_record(row: std.json.Value) -> Option<crew.run_pid.Record> {
+pub fn locator_record(row: std.json.Value) -> Option<crew.run_pid.Record> {
     let .Some(pid) = crew.lane_core.safe_uint(row, "pid") else { return .None }
     if pid == 0 { return .None }
     let started_at: Option<i64> = if crew.lane_core.safe_uint(row, "startedAt") is .Some(at) { .Some(at.to_i64()) } else { .None }

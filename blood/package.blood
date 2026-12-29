@@ -4,6 +4,7 @@ Package {
     entry: "crew.main"
     toolchain: "0.0.26"
     // No C of our own: `std.sys.exec_replace`, the single-write state and journal appends through
-    // `std.os.Libc` and the gates hook's execute-permission check need the capability to be declared.
+    // `std.os.Libc`, the admission lock's socket calls through it and the gates hook's
+    // execute-permission check need the capability to be declared.
     ffi: Ffi { symbols: [] }
 }

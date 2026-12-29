@@ -220,6 +220,13 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
         if verb == "onboard" {
             return provide { std.sys.ProcSys } { onboard(no_node) }
         }
+        if verb == "start" {
+            let rest: Vec<str> = []
+            for i in 1..raw.len() {
+                rest.push(std.sys.decode_utf8_lossy(raw[i].view_of().to_vec()))
+            }
+            return provide { std.sys.ProcSys } { crew.start.verb(rest) }
+        }
         if refuse(verb, no_node) is .Some(code) {
             return code
         }

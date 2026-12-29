@@ -1,0 +1,146 @@
+/// Ask provenance, as `crew/brief-provenance.mjs` measures it (ADR-056): only typed or queued Claude
+/// Code messages count, not seat prompts or pasted text.
+namespace crew.brief_provenance
+
+const DAY_MS: i64 = 86400000
+
+/// The typed messages, or why they could not all be read. An incomplete scan holds no messages.
+pub struct Scan {
+    pub messages: Vec<str>
+    pub reason: str
+}
+
+/// `"promptSource"\s*:\s*"(?:typed|queued)"`.
+fn typed_line(line: str) -> bool {
+    let parts = line.split("\"promptSource\"")
+    for i in 1..parts.len() {
+        let rest = parts[i].trim()
+        if !rest.starts_with(":") { continue }
+        let after = rest[1..rest.len()].trim()
+        if after.starts_with("\"typed\"") || after.starts_with("\"queued\"") { return true }
+    }
+    false
+}
+
+/// The text without each `<pasted_content id="X">...</pasted_content id="X">`.
+fn unpasted(text: str) -> str {
+    let parts = text.split("<pasted_content id=\"")
+    let out = parts[0].clone()
+    let skip = ""
+    for i in 1..parts.len() {
+        let part = parts[i].clone()
+        if !skip.is_empty() {
+            if !part.contains(skip) { continue }
+            let at = try { part.find(skip)? } catch { NotFound => part.len() }
+            out.push(part[at + skip.len()..part.len()])
+            skip = ""
+            continue
+        }
+        let head = part.split("\"")
+        let id = head[0].clone()
+        let close = "</pasted_content id=\"$id\">"
+        if id.is_empty() || head.len() < 2 || !head[1].starts_with(">") {
+            out.push("<pasted_content id=\"")
+            out.push(part)
+            continue
+        }
+        if part.contains(close) {
+            let at = try { part.find(close)? } catch { NotFound => part.len() }
+            out.push(part[at + close.len()..part.len()])
+        } else if closes_later(parts, i + 1, close) {
+            skip = close
+        } else {
+            out.push("<pasted_content id=\"")
+            out.push(part)
+        }
+    }
+    out
+}
+
+fn closes_later(parts: Vec<str>, from: u64, close: str) -> bool {
+    for i in from..parts.len() {
+        if parts[i].contains(close) { return true }
+    }
+    false
+}
+
+/// Adds the typed message of one transcript line; false when the line cannot be read.
+fn read_line(line: str, mut out: Vec<str>) -> bool {
+    if !typed_line(line) { return true }
+    let .Some(row) = crew.record_json.parse(line) else { return false }
+    if !crew.lane_core.is(row, "type", "user") { return true }
+    let .Some(origin) = crew.record_json.get(row, "origin") else { return true }
+    if !crew.lane_core.is(origin, "kind", "human") { return true }
+    if !crew.lane_core.is(row, "promptSource", "typed") && !crew.lane_core.is(row, "promptSource", "queued") { return true }
+    let .Some(message) = crew.record_json.get(row, "message") else { return true }
+    if crew.lane_core.text(message, "content") is .Some(content) { out.push(unpasted(content)) }
+    true
+}
+
+pub fn read_messages(root: str, now_ms: i64) -> Scan needs { std.sys.Fs } {
+    let messages: Vec<str> = []
+    let incomplete = false
+    try {
+        for project in std.sys.Fs.list(root)? {
+            if !(project.kind is .Dir) { continue }
+            let dir = std.path.join(root, project.name)
+            try {
+                for file in std.sys.Fs.list(dir)? {
+                    if !(file.kind is .File) || !file.name.ends_with(".jsonl") { continue }
+                    try {
+                        let path = std.path.join(dir, file.name)
+                        if std.sys.Fs.stat(path)?.modified.ns / 1000000 < now_ms - 30 * DAY_MS { continue }
+                        for line in crew.lane_core.read_lossy(path)?.split("\n") {
+                            if !read_line(line.clone(), mut messages) { incomplete = true }
+                        }
+                    } catch {
+                        std.sys.IoError { .. } => { incomplete = true },
+                    }
+                }
+            } catch {
+                std.sys.IoError { .. } => { incomplete = true },
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let reason = if kind is .NotFound {
+                "no Claude Code transcript directory at $root"
+            } else {
+                "cannot read Claude Code transcript directory at $root: ${crew.journal.error_code(kind)}"
+            }
+            return Scan { messages: [], reason }
+        },
+    }
+    if incomplete { return Scan { messages: [], reason: "incomplete Claude Code transcript scan under $root" } }
+    if messages.len() == 0 { return Scan { messages: [], reason: "no typed operator message under $root in the last 30 days" } }
+    Scan { messages, reason: "" }
+}
+
+/// `text.replace(/\s+/g, ' ').trim()`.
+pub fn normalise(text: str) -> str {
+    let out = ""
+    let gap = false
+    for c in text.chars() {
+        if std.text.is_whitespace(c) || c == 0xFEFF {
+            gap = !out.is_empty()
+        } else {
+            if gap { out.push(" ") }
+            gap = false
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+/// One refusal for each ask block that is not one whole message the operator typed.
+pub fn provenance(ask: Vec<crew.brief.Quote>, messages: Vec<str>) -> Vec<str> {
+    let typed: Vec<str> = []
+    for message in messages { typed.push(normalise(message.clone())) }
+    let out: Vec<str> = []
+    for quote in ask {
+        if !typed.contains(normalise(quote.text.clone())) {
+            out.push("ask block at line ${quote.line} is not one whole message the operator typed: ${crew.record_json.encode(.Str { value: quote.text.clone() }, 0)}")
+        }
+    }
+    out
+}

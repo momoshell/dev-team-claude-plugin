@@ -144,7 +144,7 @@ fn executable(path: str) -> bool needs { std.sys.Fs } {
     } catch { std.sys.IoError { .. } => false }
 }
 
-fn on_path(name: str, env: Vec<(str, str)>) -> Option<str> needs { std.sys.Fs } {
+pub fn on_path(name: str, env: Vec<(str, str)>) -> Option<str> needs { std.sys.Fs } {
     let path = env_of(env, "PATH") ?? ""
     for dir in path.split(":") {
         if !dir.starts_with("/") { continue }

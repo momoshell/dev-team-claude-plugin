@@ -1,0 +1,19 @@
+namespace crew.start
+
+test "crew start matches Node files, refusals, and last-slot admission" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let root = std.test.TempDir.path(dir).clone()
+        let build = std.sys.command("blood")
+        for arg in ["build", "crew.main", "-o", "$root/crew"] { std.sys.arg(mut build, arg.clone()) }
+        let built = std.sys.Process.run_status(build)?
+        assert built.status is .Code
+        if built.status is .Code { code } { assert code == 0 }
+        std.sys.Fs.make_dir_all("$root/worlds")?
+        let world = std.sys.command("node")
+        for arg in ["testdata/start-world.mjs", "$root/crew", "$root/worlds"] { std.sys.arg(mut world, arg.clone()) }
+        let ran = std.sys.Process.run_status(world)?
+        assert ran.stderr == ""
+    }
+}

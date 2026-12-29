@@ -1,0 +1,124 @@
+namespace crew.checks
+
+fn spec(cwd: str, script: str, timeout_ms: u64) -> Spec {
+    Spec { cwd: cwd.clone(), program: "sh", args: ["-c", script.clone()].to_vec(), env: ["PATH=/usr/bin:/bin"].to_vec(), timeout_ms }
+}
+
+fn once(s: Spec, controls: Controls) -> Run
+needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { std.sys.IoError } {
+    let watcher = crew.child.stop_signals()?
+    let out = run(s, controls, watcher)
+    std.sys.Signals.close(move watcher)?
+    out
+}
+
+/// Whether no process of the group `pid` led is left.
+fn group_gone(pid: str) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    // A real pid, or the check below would pass for nothing.
+    if (std.num.parse_u64(pid) ?? 0) <= 1 { return false }
+    let cmd = std.sys.command("sh")
+    for arg in ["-c", r#"! kill -0 -- "-$0" 2>/dev/null"#, pid.clone()] { std.sys.arg(mut cmd, arg) }
+    std.sys.Process.run_status(cmd)?.status == .Code { code: 0 }
+}
+
+test "runSuite maps exit zero to green and another code to red" {
+    provide { std.sys.Host } {
+        provide { std.sys.ProcSys, std.sys.Signals.Test } {
+            let green = once(spec("/", "echo done", 10000), Controls.new())?
+            assert green.status == "green" && green.reason == "" && green.stdout == "done\n" && !green.unproven
+            let red = once(spec("/", "echo no >&2; exit 3", 10000), Controls.new())?
+            assert red.status == "red" && red.reason == "exit-nonzero" && red.code == .Some(3) && red.stderr == "no\n"
+        }
+    }
+}
+
+test "runSuite refuses invalid input as unmeasured without spawning" {
+    provide { std.sys.Host } {
+        provide { std.sys.ProcSys, std.sys.Signals.Test } {
+            let empty_cwd = spec("", "true", 1000)
+            let zero = spec("/", "true", 0)
+            let huge = spec("/", "true", MAX_TIMEOUT_MS + 1)
+            let empty_program = spec("/", "true", 1000)
+            empty_program.program = ""
+            for bad in [empty_cwd, zero, huge, empty_program] {
+                let got = once(bad.clone(), Controls.new())?
+                assert got.status == "unmeasured" && got.reason == "invalid-input"
+            }
+        }
+    }
+}
+
+test "runSuite reports an unavailable executable or working directory as spawn-error" {
+    provide { std.sys.Host } {
+        provide { std.sys.ProcSys, std.sys.Signals.Test } {
+            let missing = spec("/", "true", 10000)
+            missing.program = "/no-such-binary"
+            for bad in [missing, spec("/no-such-directory", "true", 10000)] {
+                let got = once(bad.clone(), Controls.new())?
+                assert got.status == "unmeasured" && got.reason == "spawn-error"
+            }
+        }
+    }
+}
+
+test "runSuite reports a signalled leader as unmeasured signal, never red or green" {
+    provide { std.sys.Host } {
+        provide { std.sys.ProcSys, std.sys.Signals.Test } {
+            let got = once(spec("/", r#"kill -KILL $$"#, 10000), Controls.new())?
+            assert got.status == "unmeasured" && got.reason == "signal" && got.code == .None
+        }
+    }
+}
+
+test "runSuite stops a runaway writer at the output limit" {
+    provide { std.sys.Host } {
+        provide { std.sys.ProcSys, std.sys.Signals.Test } {
+            let tmp = std.r#test.TempDir.with_prefix("checks-cap-")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let controls = Controls.new()
+            controls.output_cap = 65536
+            let got = once(spec(tmp.path(), r#"echo $$ > leader; exec yes"#, 20000), controls)?
+            assert got.status == "unmeasured" && got.reason == "output-limit" && !got.unproven
+            assert got.stdout.len() <= 65536
+            assert group_gone(std.sys.Fs.read_text(tmp.join("leader")?)?.trim().clone())?
+        }
+    }
+}
+
+test "runSuite never reports green when the group probe says EPERM or fails unknown" {
+    provide { std.sys.Host } {
+        provide { std.sys.ProcSys, std.sys.Signals.Test } {
+            // EPERM and EIO.
+            for errno in [1i32, 5] {
+                let controls = Controls.new()
+                controls.probe = .Fails { errno }
+                let got = once(spec("/", "echo done", 10000), controls)?
+                assert got.status == "unmeasured" && got.reason == "cleanup-unproven" && got.unproven
+                assert got.code == .Some(0) && got.stdout == "done\n"
+            }
+        }
+    }
+}
+
+test "a timed out run stops descendants holding its pipes and proves the group gone" {
+    provide { std.sys.Host } {
+        provide { std.sys.ProcSys, std.sys.Signals.Test } {
+            let got = once(spec("/", r#"echo $$; sleep 30 & sleep 30"#, 200), Controls.new())?
+            assert got.status == "unmeasured" && got.reason == "timeout" && got.timed_out && !got.unproven
+            assert group_gone(got.stdout.trim().clone())?
+        }
+    }
+}
+
+test "a stop signal cancels the run and its group" {
+    provide { std.sys.Host } {
+        provide { std.sys.ProcSys, std.sys.Signals.Test } {
+            let watcher = crew.child.stop_signals()?
+            defer std.sys.Signals.close(move watcher)?
+            std.sys.Signals.Test.inject(.Term)
+            let got = run(spec("/", r#"echo $$; sleep 30"#, 20000), Controls.new(), watcher)
+            assert got.status == "cancelled" && got.reason == "cancelled" && !got.unproven
+        }
+    }
+}

@@ -32,7 +32,7 @@ fn text(v: std.json.Value, key: str) -> str {
 
 /// Why the spec is refused before any seat runs, `.None` when it is admitted.
 pub fn refusal(spec: std.json.Value) -> Option<str> {
-    for key in ["id", "cwd", "taskDir", "brief", "branch", "base"] {
+    for key in ["id", "cwd", "taskDir", "brief", "source", "branch", "base"] {
         if text(spec, key).is_empty() { return .Some("invalid spec: $key must be a nonempty string") }
     }
     if text(spec, "tier") != "build" { return .Some("only tier build runs in the Blood loop, not \"${text(spec, "tier")}\"") }
@@ -382,7 +382,8 @@ fails { std.sys.IoError } {
         if tail.len() > 0 { found.push(("outputTail", listed(tail))) }
         let failure: Vec<(str, std.json.Value)> = [("role", string("builder")), ("failure", string("fast-check"))].to_vec()
         for (key, value) in found { failure.push((key.clone(), value.clone())) }
-        let seen = std.json.encode(object(failure))
+        // The whole output tells two failures apart; the tail alone can hide the line that differs.
+        let seen = "$command\0${ran.stdout}\0${ran.stderr}"
         if run.reds.contains(seen) {
             run.observation = object(failure)
             return failed(.NoProgress)
@@ -435,8 +436,10 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         run.observation = dirtied(run.checkout)
         return failed(.DirtyWorktree)
     }
-    run.reviewed = tree.clone()
     let details = details_of(envelope)
+    // A review that left paths unread does not narrow the next one.
+    let covered = crew.record_json.boolean(at(at(details, "coverage"), "complete")) == .Some(true)
+    run.reviewed = if covered { tree.clone() } else { "" }
     crew.lean_turn.row(mut run.lane, "verdict", .Some("review"), [("status", string("reviewed")), ("verdict", at(details, "verdict")), ("findings", at(details, "findings"))].to_vec())
     let replaced: Vec<str> = []
     for entry in crew.seat_value.items(at(details, "closed")) { replaced.push(text(entry, "id")) }
@@ -666,8 +669,8 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
 fn opened(mut lane: crew.lean_turn.Lane) needs { std.sys.Fs, std.sys.Clock } {
     crew.lean_turn.row(mut lane, "run-start", .None, [("run_id", string(lane.id))].to_vec())
     let seats: Vec<(str, std.json.Value)> = []
-    for role in ["lead", "planner", "builder", "reviewer"] {
-        // A tier can seat no lead.
+    for role in ["lead", "planner", "builder", "reviewer", "tech-lead"] {
+        // A tier need not seat every role.
         let seat = try { crew.lean_turn.seated(lane, role, .None)? } catch { crew.lean_turn.Unseated { .. } => continue }
         seats.push((role.clone(), object([("agent", string(seat.agent)), ("model", string(seat.model)), ("effort", string(seat.effort))].to_vec())))
     }

@@ -55,9 +55,9 @@ function act(prompt) {
     if (mode === 'stop-returned') { ready(); return 'hold' }
   } else {
     if (mode === 'stray') writeFileSync(work + '/stray.txt', 'x')
-    const changes = mode === 'rounds' || mode === 'one-round' || (mode === 'rework' && nth === 1)
+    const changes = mode === 'rounds' || mode === 'one-round' || (['rework', 'part-read'].includes(mode) && nth === 1)
     const findings = changes ? [{ id: 'F1', severity: 'must-fix', summary: 'greet better', location: 'a.txt:1', trigger: 'run it' }] : []
-    envelope({ verdict: changes ? 'changes-needed' : 'pass', findings, closed: mode === 'rework' && nth === 2 ? [{ id: 'F1', evidence: 'fixed' }] : [], quality: [], requirements: [{ requirement: 'greet', status: 'met', evidence: 'read' }], failure_modes: [], coverage: { read: ['a.txt'], complete: true } })
+    envelope({ verdict: changes ? 'changes-needed' : 'pass', findings, closed: ['rework', 'part-read'].includes(mode) && nth === 2 ? [{ id: 'F1', evidence: 'fixed' }] : [], quality: [], requirements: [{ requirement: 'greet', status: 'met', evidence: 'read' }], failure_modes: [], coverage: { read: ['a.txt'], complete: mode !== 'part-read' || nth === 2 } })
   }
 }
 createInterface({ input: process.stdin }).on('line', (line) => {
@@ -105,7 +105,7 @@ else writeFileSync(open, JSON.stringify([{ number: 1, url: 'https://example.inva
   git(root, 'clone', '-q', origin, work)
   git(work, 'checkout', '-q', '-b', 'trunk')
   writeFileSync(join(work, 'README.md'), 'x\n')
-  writeFileSync(join(work, 'check.cjs'), "if (require('node:fs').existsSync('a.txt')) { console.error('greeting-broken'); process.exit(1) }\n")
+  writeFileSync(join(work, 'check.cjs'), mode === 'fast-differs' ? "const f = require('node:fs'); const said = f.existsSync('a.txt') ? f.readFileSync('a.txt', 'utf8') : 'hello 3'; if (!said.startsWith('hello 3')) { console.error(said + 'x'.repeat(3000)); process.exit(1) }\n" : "if (require('node:fs').existsSync('a.txt')) { console.error('greeting-broken'); process.exit(1) }\n")
   git(work, 'add', '-A')
   git(work, 'commit', '-q', '-m', 'base')
   git(work, 'push', '-q', 'origin', 'trunk')
@@ -165,6 +165,9 @@ const LANES = [
   ['pr', null, 'planner builder reviewer'],
   ['repair', null, 'planner planner builder reviewer'],
   ['rework', null, 'planner builder reviewer builder reviewer'],
+  ['part-read', null, 'planner builder reviewer builder reviewer'],
+  // Two failures that end in the same 2,000 characters are two failures.
+  ['fast-differs', null, 'planner builder builder builder reviewer', { fastChecks: ['node check.cjs'], roster: { overrides: { planner: seat, builder: { ...seat, rounds: 3 }, reviewer: seat } } }],
   ['continue', null, 'planner builder builder reviewer'],
   ['rounds', 'lead-unavailable', 'planner builder reviewer builder reviewer'],
   ['question', 'lead-unavailable', 'planner builder'],
@@ -200,7 +203,15 @@ for (const [mode, reason, turns, changes] of LANES) {
   const issued = [...new Set(rows.filter((row) => row.event === 'seat-turn').map((row) => row.id))]
   assert.deepEqual(issued.map((id) => Number(id.split('.').at(-1))), issued.map((_, i) => i + 1), context())
   if (mode === 'fast-red') assert.match(lane.prompt('builder', 3), /greeting-broken/, context())
-  if (mode === 'rework') assert.match(lane.prompt('reviewer', 5), /## Delta review/, context())
+  // A repeat review is given the tree the last one read, unless that one left paths unread.
+  if (mode === 'rework') {
+    const [, tree] = /changed since tree ([0-9a-f]{40})\. Use git diff/.exec(lane.prompt('reviewer', 5)) ?? []
+    assert.equal(lane.git(lane.work, 'show', `${tree}:a.txt`), 'hello 1', context())
+  }
+  if (mode === 'part-read') assert.match(lane.prompt('reviewer', 5), /\n## Full review\n/, context())
+  assert.deepEqual(rows[1].seats.builder, { agent: 'claude', model: 'anthropic/m', effort: 'low' }, context())
+  assert.deepEqual(Object.keys(rows[1].seats), ['lead', 'planner', 'builder', 'reviewer'], context())
+  assert.equal(rows.find((row) => row.event === 'memory-empty').stage, 'plan', context())
   lane.readers()
   const pushed = lane.git(lane.origin, 'for-each-ref', 'refs/heads/lane')
   if (reason !== null) {
@@ -221,6 +232,7 @@ for (const [mode, reason, turns, changes] of LANES) {
   assert.equal(created.length, 1)
   const body = created[0].join('\n')
   for (const step of ['proof', 'suite', 'outward-check', 'recheck', 'ci', 'lead', 'second-review']) assert.match(body, new RegExp(`- ${step}: not run \\(step-not-ported\\)`))
+  assert.match(body, /\nHow: added\n/)
   assert.match(body, /Closes: #7/)
   assert.deepEqual(rows.find((row) => row.event === 'stage-end' && row.stage === 'suite').outcome, { status: 'unmeasured', reason: 'step-not-ported' })
 }

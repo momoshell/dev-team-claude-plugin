@@ -30,7 +30,7 @@ pub enum Event {
 pub enum Stop {
     LeadUnavailable, SeatUnmeasured, AuthenticationFailed, SeatEscalated, EnvelopeRefused, NoProgress,
     HeadMoved, PathsUnmeasured, DirtyWorktree, BaseRed, RebaseConflict, CommitFailed, FetchFailed,
-    PushFailed, PrFailed, RunnerThrew,
+    PushFailed, PrFailed, RunnerThrew, Paused, RedAfterSleep,
 }
 
 pub fn Stop.reason(why: Stop) -> str {
@@ -51,6 +51,8 @@ pub fn Stop.reason(why: Stop) -> str {
         .PushFailed => "push-unmeasured",
         .PrFailed => "pr-unmeasured",
         .RunnerThrew => "runner-threw",
+        .Paused => "paused",
+        .RedAfterSleep => "red-after-sleep-rerun",
     }
 }
 
@@ -194,6 +196,13 @@ pub fn step(rows: Vec<Row>, rounds: Rounds, state: State, event: Event) -> Optio
             .Some(stopped(state, why))
         },
     }
+}
+
+/// The state after a pause request taken before `state.at`. `.None` when the run has ended, or
+/// only the CI wait of an open PR is left, which cannot be paused. No round is spent.
+pub fn pause(state: State) -> Option<State> {
+    if state.ending != .Open || state.at == .Ci { return .None }
+    .Some(stopped(state, .Paused))
 }
 
 /// The outcome row of a step that is not ported.

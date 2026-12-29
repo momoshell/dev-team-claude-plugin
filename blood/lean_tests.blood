@@ -6,7 +6,15 @@ test "thin Blood lane opens one local PR and refuses unsupported runs" {
         let dir = std.test.TempDir.new()?
         defer std.test.TempDir.close(move dir) ?? ()
         let root = std.test.TempDir.path(dir).clone()
-        let build = std.sys.command("blood")
+        // Looked up as test/blood.test.mjs does: the suite's PATH need not hold the toolchain.
+        let blood = "${std.sys.Env.var("HOME") ?? ""}/.blood/bin/blood"
+        for place in (std.sys.Env.var("PATH") ?? "").split(":") {
+            if std.sys.Fs.exists("$place/blood") ?? false {
+                blood = "$place/blood"
+                break
+            }
+        }
+        let build = std.sys.command(std.sys.Env.var("BLOOD_BIN") ?? blood)
         for arg in ["build", "crew.main", "-o", "$root/crew"] { std.sys.arg(mut build, arg.clone()) }
         let built = std.sys.Process.run_status(build)?
         assert built.status is .Code
@@ -43,7 +51,7 @@ test "an unsupported shape, tier, gate or invalid spec is refused before any sea
 }
 
 test "an early refusal journals one stopped verdict row, and none when the spec names no lane or task dir" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host } { provide { std.sys.ProcSys, std.sys.Signals.Test, std.os.Libc } {
         let dir = std.test.TempDir.new()?
         defer std.test.TempDir.close(move dir) ?? ()
         let root = std.test.TempDir.path(dir).clone()
@@ -54,7 +62,7 @@ test "an early refusal journals one stopped verdict row, and none when the spec 
         let written = std.sys.Fs.read_text("$root/journal.jsonl")?
         assert written.trim().split("\n").len() == 1
         assert written.contains("\"reason\":\"unsupported-shape\"") && written.contains("\"checkpoint\":null")
-    }
+    } }
 }
 
 test "the PR body states that proof and suite did not run" {
@@ -98,4 +106,93 @@ test "the same fast-check failure over the same tree stops the lane no-progress"
         assert fast_checks(mut run)? == .Rework
         assert fast_checks(mut run)? == .Failed { why: .NoProgress }
     } }
+}
+
+test "every field of a run is kept in the pause record, and a record without one is refused" {
+    provide { std.sys.Host } {
+        let lane = crew.lean_turn.Lane { spec: .Null, root: "", id: "lane", cwd: "/w", task_dir: "/t", tier: "build", journal: "/t/journal.jsonl" }
+        let run = Run { lane, checkout: crew.publish.Checkout { cwd: "/w", task_dir: "/t", branch: "lane", base: "trunk" }, feedback: [], asked: [], failures: [], findings: [] }
+        let kept = saved(run)
+        let source = std.sys.Fs.read_text("lean.blood")?
+        let fields = source.split("\nstruct Run {\n")[1].split("\n}\n")[0].clone()
+        let named: u64 = 0
+        for line in fields.split("\n") {
+            let text = line.trim()
+            if text.starts_with("///") || !text.contains(":") { continue }
+            let name = text.split(":")[0].clone()
+            if name == "lane" || name == "checkout" { continue }
+            assert crew.record_json.get(kept, name).is_some()
+            named += 1
+        }
+        let all: Vec<(str, std.json.Value)> = []
+        if crew.record_json.fields(kept) is .Some(found) { all = found.clone() }
+        // The lane's turn count is kept beside the fields.
+        assert all.len() == named + 1
+        for i in 0..all.len() {
+            let less: Vec<(str, std.json.Value)> = []
+            for j in 0..all.len() { if i != j { less.push((all[j].0.clone(), all[j].1.clone())) } }
+            let why = try {
+                restore(mut run, object(less))?
+                ""
+            } catch { crew.continuation.Refused { why } => why.clone() }
+            assert why == "the pause record has no ${all[i].0}"
+        }
+    }
+}
+
+test "what a run held comes back from its record, and the operator's words go ahead of the feedback" {
+    let lane = crew.lean_turn.Lane { spec: .Null, root: "", id: "lane", cwd: "/w", task_dir: "/t", tier: "build", journal: "/t/journal.jsonl", turns: 4 }
+    let checkout = crew.publish.Checkout { cwd: "/w", task_dir: "/t", branch: "lane", base: "trunk" }
+    let finding = std.json.Value.parse("{\"id\":\"F1\"}")?
+    let run = Run { lane, checkout, feedback: [finding.clone()].to_vec(), asked: [], failures: ["x"].to_vec(), findings: [], files: .Some(["a"].to_vec()), passed: "tree", progressed: 2, guidance: ["go on"].to_vec() }
+    let again = Run { lane: crew.lean_turn.Lane { spec: .Null, root: "", id: "lane", cwd: "/w", task_dir: "/t", tier: "build", journal: "/t/journal.jsonl" }, checkout: crew.publish.Checkout { cwd: "/w", task_dir: "/t", branch: "lane", base: "trunk" }, feedback: [], asked: [], failures: [], findings: [] }
+    restore(mut again, saved(run))?
+    assert std.json.encode(saved(again)) == std.json.encode(saved(run))
+    assert again.lane.turns == 4
+    let heard = crew.seat_value.items(guided(again, again.feedback))
+    assert heard.len() == 2 && text(heard[0], "guidance") == "go on" && text(heard[1], "id") == "F1"
+}
+
+fn slept(slept_s: u64, clock_lost: bool) -> crew.checks.Run {
+    crew.checks.Run { status: "green", reason: "", code: .None, stdout: "", stderr: "", timed_out: false, unproven: false, stopped: false, slept_ns: slept_s * 1000000000, clock_lost }
+}
+
+test "a rerun's row keeps the credit of the run it stands for, on a green run too" {
+    let cases: Vec<(u64, bool, u64, bool, str)> = [
+        (7u64, false, 0u64, false, ",\"sleep_credited_s\":7"),
+        (0u64, false, 9u64, false, ",\"sleep_credited_s\":9"),
+        (7u64, false, 9u64, false, ",\"sleep_credited_s\":16"),
+        (7u64, true, 9u64, false, ",\"sleep_credited_s\":null,\"sleep_credit_reason\":\"clock-unavailable\""),
+        (7u64, false, 9u64, true, ",\"sleep_credited_s\":null,\"sleep_credit_reason\":\"clock-unavailable\""),
+        (0u64, false, 0u64, false, ""),
+    ].to_vec()
+    for (first_s, first_lost, then_s, then_lost, members) in cases {
+        let ran = slept(then_s, then_lost)
+        credit(mut ran, slept(first_s, first_lost))
+        assert crew.record_json.encode(measured(ran), 0) == "{\"status\":\"green\",\"reason\":null,\"code\":null,\"timedOut\":false,\"signal\":null$members}"
+    }
+}
+
+test "a stage's end reports the credit on its outcome and on what stops it, and an unported stage leaves it" {
+    let lane = crew.lean_turn.Lane { spec: .Null, root: "", id: "lane", cwd: "/w", task_dir: "/t", tier: "build", journal: "/t/journal.jsonl" }
+    let run = Run { lane, checkout: crew.publish.Checkout { cwd: "/w", task_dir: "/t", branch: "lane", base: "trunk" }, feedback: [], asked: [], failures: [], findings: [] }
+    let kept = std.json.Value.parse("{\"detail\":\"d\"}")?
+    run.observation = kept.clone()
+    run.checkout.slept_ns.store(7000000000u64, .Relaxed)
+    assert crew.record_json.encode(stage_outcome(mut run, false, .Passed), 0) == crew.record_json.encode(crew.r#loop.not_ported(), 0)
+    assert run.checkout.slept_ns.load(.Relaxed) == 7000000000
+    assert crew.record_json.encode(stage_outcome(mut run, true, .Passed), 0) == "{\"status\":\"done\",\"sleep_credited_s\":7}"
+    assert crew.record_json.encode(stage_outcome(mut run, true, .Passed), 0) == "{\"status\":\"done\"}"
+    run.checkout.slept_ns.store(7000000000u64, .Relaxed)
+    assert crew.record_json.encode(stage_outcome(mut run, true, .Rework), 0) == "{\"status\":\"rework\",\"sleep_credited_s\":7}"
+    assert crew.record_json.encode(run.observation, 0) == "{\"detail\":\"d\"}"
+    assert crew.record_json.encode(stage_outcome(mut run, true, .Failed { why: .NoProgress }), 0) == "{\"status\":\"stopped\",\"reason\":\"no-progress\"}"
+    assert crew.record_json.encode(run.observation, 0) == "{\"detail\":\"d\"}"
+    run.checkout.slept_ns.store(7000000000u64, .Relaxed)
+    assert crew.record_json.encode(stage_outcome(mut run, true, .Failed { why: .NoProgress }), 0) == "{\"status\":\"stopped\",\"reason\":\"no-progress\",\"sleep_credited_s\":7}"
+    assert crew.record_json.encode(run.observation, 0) == "{\"detail\":\"d\",\"sleep_credited_s\":7}"
+    run.observation = .Null
+    run.checkout.clock_lost.store(true, .Relaxed)
+    assert crew.record_json.encode(stage_outcome(mut run, true, .Failed { why: .NoProgress }), 0).ends_with("\"sleep_credited_s\":null,\"sleep_credit_reason\":\"clock-unavailable\"}")
+    assert run.observation.is_null()
 }

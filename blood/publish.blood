@@ -15,15 +15,37 @@ pub struct Checkout {
     /// The programs run, so a test can stand a double in for either.
     pub git: str = "git"
     pub gh: str = "gh"
+    /// Fetch the base by name, so a restricted refspec cannot leave its tracking ref stale.
+    pub explicit_base: bool = false
+    /// Host sleep given back to the commands run here since `take_credit`.
+    pub slept_ns: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    pub clock_lost: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+}
+
+/// The row members for the credit not yet reported, which this reports.
+pub fn take_credit(at: Checkout) -> Vec<(str, std.json.Value)> {
+    let given = crew.checks.Run { status: "", reason: "", code: .None, stdout: "", stderr: "", timed_out: false, unproven: false, stopped: false, slept_ns: at.slept_ns.load(.Relaxed), clock_lost: at.clock_lost.load(.Relaxed) }
+    at.slept_ns.store(0u64, .Relaxed)
+    at.clock_lost.store(false, .Relaxed)
+    crew.host_sleep.fields(given)
+}
+
+/// Keeps the host sleep given back to one command until `take_credit`.
+fn add_credit(at: Checkout, out: crew.checks.Run) {
+    let _ = at.slept_ns.fetch_add(out.slept_ns, .Relaxed)
+    if out.clock_lost { at.clock_lost.store(true, .Relaxed) }
 }
 
 fn run(at: Checkout, program: str, args: Vec<str>, env: Vec<str>) -> crew.checks.Run
 needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     try {
         let watcher = crew.child.stop_signals()?
+        let controls = crew.checks.Controls.new()
+        controls.sleep_credit = true
         let out = crew.checks.run(crew.checks.Spec { cwd: at.cwd.clone(), program: program.clone(), args: args.clone(), env: env.clone(), timeout_ms: at.command_ms },
-            crew.checks.Controls.new(), watcher)
+            controls, watcher)
         crew.child.end_if_stopped(move watcher, out.stopped || out.status == "cancelled")?
+        add_credit(at, out)
         out
     } catch {
         std.sys.IoError { .. } => crew.checks.Run { status: "unmeasured", reason: "spawn-error", code: .None, stdout: "", stderr: "", timed_out: false, unproven: false, stopped: false },
@@ -188,7 +210,9 @@ pub fn fetch_failure(at: Checkout) -> Option<crew.checks.Run>
 needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     let last: Option<crew.checks.Run> = .None
     for attempt in 1u64..=3u64 {
-        let out = git(at, ["fetch", "origin"])
+        let args: Vec<str> = ["fetch", "origin"].to_vec()
+        if at.explicit_base { args = ["fetch", "--refmap=", "origin", "+refs/heads/${at.base}:refs/remotes/origin/${at.base}"].to_vec() }
+        let out = git(at, args)
         if out.status == "green" { return .None }
         let locked = out.reason == "exit-nonzero" && (out.stderr.contains("cannot lock ref") || out.stderr.contains("unable to update local ref"))
         last = .Some(out)
@@ -225,6 +249,12 @@ needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Si
     .Some(false)
 }
 
+/// Whether HEAD already holds the fetched `origin/<base>`. An unmeasured answer is no.
+pub fn holds_base(at: Checkout) -> bool
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    git(at, ["merge-base", "--is-ancestor", "refs/remotes/origin/${at.base}", "HEAD"]).status == "green"
+}
+
 /// Rebases the clean lane branch on the fetched `origin/<base>`, resolved once. A conflict is
 /// undone and reported; no hook runs and nothing is regenerated.
 pub fn rebase(at: Checkout) -> Rebased
@@ -251,7 +281,8 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
     }
     if head(at) != .Some(before.clone()) || !clean(at) { return not_rebased(.RunnerThrew, "cleanup-unproven") }
     if listed.status == "green" && !listed.stdout.trim().is_empty() { return not_rebased(.RebaseConflict, listed.stdout.trim().clone()) }
-    not_rebased(.FetchFailed, out.stderr.trim().clone())
+    // A run that gave no answer says why, as Node's run does.
+    not_rebased(.FetchFailed, if out.status == "red" { out.stderr.trim().clone() } else { "${out.reason} ${out.stderr}".trim().clone() })
 }
 
 pub struct Pr {

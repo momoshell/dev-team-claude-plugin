@@ -1,0 +1,34 @@
+/// What a lane does with the host sleep its commands were given back, after `crew/host-sleep.mjs`
+/// and `withCheckRerun` of `crew/loop.mjs`.
+namespace crew.host_sleep
+
+/// A red proof or suite that was given back this much runs once more.
+pub const RERUN_NS: u64 = 30000000000
+
+/// The members a row gets for one run: nothing when nothing was given back.
+pub fn fields(run: crew.checks.Run) -> Vec<(str, std.json.Value)> {
+    if run.clock_lost {
+        return [("sleep_credited_s", std.json.Value.Null), ("sleep_credit_reason", std.json.Value.Str { value: "clock-unavailable" })].to_vec()
+    }
+    if run.slept_ns == 0 { return [] }
+    // Node's seconds are milliseconds over a thousand.
+    [("sleep_credited_s", std.json.Value.from_f64((run.slept_ns / 1000000).to_f64() / 1000.0))].to_vec()
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Next {
+    /// The result stands.
+    Keep
+    Rerun
+    /// Red again after the one rerun: the lane stops `red-after-sleep-rerun`.
+    Stop
+}
+
+/// What to do with a proof or suite result. `red` is a red run, `retryable` a proof base that could
+/// not be measured (`base-build-unmeasured` or `base-report-malformed`), and `reran` is true for the
+/// second run.
+// shortcut: no caller until the proof (#2964) and suite (#2965) steps are on the branch.
+pub fn after_sleep(red: bool, retryable: bool, run: crew.checks.Run, reran: bool) -> Next {
+    if reran { return if red { .Stop } else { .Keep } }
+    if (red || retryable) && !run.clock_lost && run.slept_ns >= RERUN_NS { .Rerun } else { .Keep }
+}

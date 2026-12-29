@@ -3,4 +3,8 @@ Package {
     version: "0.0.1"
     entry: "crew.main"
     toolchain: "0.0.26"
+    ffi: Ffi {
+        symbols: ["crew_run_node"]
+        common: Link { c_sources: ["dispatch_posix.c"] }
+    }
 }

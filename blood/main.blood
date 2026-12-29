@@ -1,16 +1,117 @@
-/// The Blood crew. Two spike verbs so far.
+/// The Blood crew. Ported verbs run here; the others are passed to the Node crew.
 namespace crew
+
+/// Every verb of the Node crew, in the order its refusal names them. A ported verb gets its own
+/// branch in `main`, ahead of the `refuse` call: `refuse` turns every verb here away under
+/// `CREW_NO_NODE=1`.
+const VERBS: [str; 16] = [
+    "onboard", "start", "show", "record-pr", "closeout", "finish", "pause", "lanes", "inbox",
+    "ci-checks", "wait", "leftovers", "steps", "viz", "where", "update",
+]
+
+/// How long a signalled Node run has to end before its process group is killed.
+const STOP_GRACE_MS: u64 = 1000
+
+/// `dispatch_posix.c`: runs `node` from `PATH` on the NUL-ended `args` and returns its exit code,
+/// or -errno when it could not be started.
+pub extern service Node {
+    fn run(args: [u8], stop_grace_ms: u64) -> i32 = "crew_run_node"
+}
+
+/// The exit code of a verb that is refused without starting anything, after printing why.
+/// `.None` when `verb` goes to the Node crew.
+pub fn refuse(verb: str, no_node: bool) -> Option<u8> needs { std.sys.Stdio } {
+    let names = Vec.from_fn(VERBS.len()) { i => VERBS[i] }
+    if !names.contains(verb) {
+        let first = std.text.join(names.slice(0, names.len() - 1), ", ")
+        std.sys.Stdio.eprintln("crew: unknown verb ${std.json.encode(verb)}; expected $first or ${names[names.len() - 1]}")
+        return .Some(2)
+    }
+    if no_node {
+        std.sys.Stdio.eprintln("crew $verb: not ported to Blood, and CREW_NO_NODE=1 refuses to pass it to Node")
+        return .Some(1)
+    }
+    .None
+}
+
+/// `bin/crew.mjs` under `CREW_HOME` when it is set and not empty, else under the nearest folder
+/// above this program that holds one.
+fn node_script() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+fails { std.sys.IoError, std.Malformed } {
+    if std.sys.Env.var_bytes("CREW_HOME") is .Some(bytes) && bytes.len() > 0 {
+        let home = bytes.to_str()?
+        let script = std.path.join(if std.path.is_abs(home) { home.clone() } else { "./$home" }, "bin/crew.mjs")
+        return if std.sys.Fs.exists(script)? { .Some(script) } else { .None }
+    }
+    let dir = std.sys.Fs.resolve(std.sys.Process.self_path()?)?
+    loop {
+        let .Some(up) = std.path.parent_view(dir) else { return .None }
+        let next = "$up"
+        if next == dir {
+            return .None
+        }
+        dir = next
+        let script = std.path.join(dir, "bin/crew.mjs")
+        if std.sys.Fs.exists(script)? {
+            return .Some(script)
+        }
+    }
+}
+
+/// Runs `verb` in the Node crew with the arguments, streams and exit code unchanged.
+fn pass_through(verb: str) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, Node } {
+    try {
+        let .Some(script) = node_script()? else {
+            if std.sys.Env.var("CREW_HOME") is .Some(home) && home != "" {
+                std.sys.Stdio.eprintln("crew $verb: cannot find bin/crew.mjs under CREW_HOME '$home'")
+            } else {
+                std.sys.Stdio.eprintln("crew $verb: cannot find bin/crew.mjs; set CREW_HOME to the crew home")
+            }
+            return 1
+        }
+        let args = std.bytes.Bytes.new()
+        args.push_str(script)
+        args.push_byte(0)
+        for arg in std.os.args_bytes() {
+            args.push_bytes(arg.view_of())
+            args.push_byte(0)
+        }
+        let code = Node.run(args.view_of(), STOP_GRACE_MS)
+        if code < 0 {
+            std.sys.Stdio.eprintln("crew $verb: cannot run node from PATH (errno ${0 - code})")
+            return 1
+        }
+        code.to_u8()
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("crew $verb: cannot find bin/crew.mjs: io error at '$path'")
+            1
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("crew $verb: cannot find bin/crew.mjs: CREW_HOME is not UTF-8")
+            1
+        },
+    }
+}
 
 const USAGE: str = "usage: crew handshake PROGRAM [ARG...]\n       crew pi-turn MESSAGE PROGRAM [ARG...]"
 
 /// `crew handshake PROGRAM [ARG...]` prints the agent's `initialize` result as one JSON line.
 /// `crew pi-turn MESSAGE PROGRAM [ARG...]` runs one turn of a pi started in RPC mode with the
 /// forwarder loaded, and prints what the turn collected as one JSON line.
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
-    let args = std.os.args()
-    let verb = if args.len() > 0 { args[0].clone() } else { "" }
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let raw = std.os.args_bytes()
+    let verb = if raw.len() > 0 { std.sys.decode_utf8_lossy(raw[0].view_of().to_vec()) } else { "" }
     let first: u64 = if verb == "handshake" { 1 } else if verb == "pi-turn" { 2 } else { 0 }
-    if first == 0 || args.len() <= first {
+    if first == 0 {
+        let no_node = std.sys.Env.var("CREW_NO_NODE") is .Some(value) && value == "1"
+        if refuse(verb, no_node) is .Some(code) {
+            return code
+        }
+        return provide { Node } { pass_through(verb) }
+    }
+    let args = std.os.args()
+    if args.len() <= first {
         std.sys.Stdio.eprintln(USAGE)
         return 2
     }

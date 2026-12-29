@@ -54,14 +54,11 @@ test "after a signal, aborting the child kills its grandchild too" {
         let seen = signalled_run()?
         assert seen.ended == .Signalled { signal: .Term }
         assert !alive(seen.leader)
-        let gone = false
-        for _ in 0..200 {
-            if !alive(seen.grandchild) {
-                gone = true
-                break
-            }
-            std.sys.Clock.sleep(std.time.millis(10))
+        // The grandchild is not ours to wait on, so a shell watches until it is gone.
+        let gone = std.sys.command("sh")
+        for arg in ["-c", r#"for i in $(seq 1000); do kill -0 "$0" 2>/dev/null || exit 0; sleep 0.01; done; exit 1"#, "${seen.grandchild}"] {
+            std.sys.arg(mut gone, arg)
         }
-        assert gone
+        assert std.sys.Process.run_status(gone)?.status == .Code { code: 0 }
     }
 }

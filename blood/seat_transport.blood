@@ -37,7 +37,7 @@ pub layer Stop.Watching(watcher: view std.sys.SignalWatcher): Stop needs { std.s
 }
 
 pub fn unstopped() needs { Stop } fails { crew.claude.Refused } {
-    if Stop.stopped() { fail acp("stopped", "the turn was stopped by a signal") }
+    if Stop.stopped() { fail acp("acp-session-cancelled", "the seat was stopped by a signal") }
 }
 
 /// One complete frame from the agent.
@@ -70,7 +70,7 @@ pub fn shq(value: str) -> str {
     "'${value.replace("'", r#"'\''"#)}'"
 }
 
-fn hex(bytes: [u8], count: u64) -> str {
+pub fn hex(bytes: [u8], count: u64) -> str {
     let digits = "0123456789abcdef"
     let out = ""
     for i in 0..count {
@@ -234,7 +234,7 @@ pub fn send(mut wire: Wire, pipe: std.os.Fd, frame: str, setup_deadline: u64) ne
         if written > 0 || now > deadline - WRITE_NS + 25000000 {
             if Stop.stopped() {
                 wire.torn = written
-                fail acp("stopped", "the turn was stopped by a signal")
+                fail acp("acp-session-cancelled", "the seat was stopped by a signal")
             }
         }
         try {

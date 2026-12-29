@@ -275,6 +275,8 @@ pub struct Failure {
     pub detail: str = ""
     /// As `Ran.teardown`.
     pub teardown: str = "not-started"
+    /// As `Ran.left`.
+    pub left: str = ""
 }
 
 /// A turn that came back, and how its seat was torn down: `proven`, `failed` (the group is still
@@ -282,6 +284,8 @@ pub struct Failure {
 pub struct Ran {
     pub result: str
     pub teardown: str
+    /// The process groups not proved gone, comma-separated.
+    pub left: str = ""
 }
 
 /// What the turn has collected so far.
@@ -511,7 +515,7 @@ needs { crew.seat_transport.Stop, std.os.Libc, std.sys.Fs, std.sys.Clock } fails
         crew.seat_transport.send(mut wire, pipe, "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":${turn.session_id}}}", std.u64.MAX)?
     } catch {
         // No torn frame can precede this: every failed write has already ended the turn.
-        crew.claude.Refused { reason: "stopped", message, .. } => fail crew.claude.refused("stopped", message),
+        crew.claude.Refused { reason: "acp-session-cancelled", message, .. } => fail crew.claude.refused("acp-session-cancelled", message),
         crew.claude.Refused { reason, .. } => note(ctx.journal, "acp_cancel_failed", "{\"role\":${std.json.encode(plan.role)},\"reason\":${std.json.encode(reason)},\"bytesWritten\":${wire.torn}}"),
     }
     if failed is .Some(stall) { fail crew.claude.refused(stall.reason.clone(), stall.message.clone()) }
@@ -527,14 +531,27 @@ fn remove_runtime(runtime: str) -> bool needs { std.sys.Fs } {
     } catch { std.sys.IoError { .. } => false }
 }
 
-fn teardown(ctx: Context, host: crew.claude.Host, paths: crew.seat_transport.Paths, runtime: str) -> str
+fn teardown(ctx: Context, host: crew.claude.Host, paths: crew.seat_transport.Paths, runtime: str, orphans: Vec<(u32, bool)>, mut survivors: Vec<str>) -> str
 needs { std.sys.ProcSys, std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let helper = std.path.join(host.home, "crew/acp/darwin-process-identities.rb")
     let proof = crew.group_proof.prove_dead(ctx.pid, paths.exit.clone(), helper)
-    let outcome = if proof.dead { "proven" } else if proof.alive { "failed" } else { "unproven" }
+    let alive = proof.alive
+    let pids = ""
+    for i in 0..orphans.len() {
+        let comma = if i == 0 { "" } else { "," }
+        pids = "$pids$comma${orphans[i].0}"
+        if orphans[i].1 { alive = true }
+    }
+    if !proof.dead { survivors.push("${ctx.pid}") }
+    for i in 0..orphans.len() { survivors.push("${orphans[i].0}") }
+    let gone = proof.dead && pids.is_empty()
+    let outcome = if gone { "proven" } else if alive { "failed" } else { "unproven" }
+    // With the seat's own group gone, its reason would name the wrong process.
+    let reason = if proof.dead && !gone { "child-group" } else { "${proof.reason}" }
     let swept = if proof.descendants.is_empty() { "" } else { ",\"descendants\":${proof.descendants}" }
-    note(ctx.journal, "acp_teardown", "{\"role\":${std.json.encode(ctx.seat.role)},\"outcome\":\"$outcome\",\"reason\":\"${proof.reason}\"$swept}")
-    if proof.dead { let _ = remove_runtime(runtime) }
+    let left = if pids.is_empty() { "" } else { ",\"orphans\":[$pids]" }
+    note(ctx.journal, "acp_teardown", "{\"role\":${std.json.encode(ctx.seat.role)},\"outcome\":\"$outcome\",\"reason\":\"$reason\"$swept$left}")
+    if gone { let _ = remove_runtime(runtime) }
     outcome
 }
 
@@ -552,9 +569,26 @@ struct Planned {
 /// check of a claude seat; a pi seat always uses
 /// `shell_verdict`. It and `host` are trusted inputs, never part of a request.
 pub fn run_acp_seat(req: crew.claude.Request, host: crew.claude.Host, check: ShellAsk -> bool) -> Ran
-needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random }
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
 fails { Failure } {
-    provide { crew.seat_transport.Stop.Never } { run_controlled(req, host, .None, check)? }
+    // A seat and its children lead their own groups, so a stop must not end crew until they are torn
+    // down: the watcher closes after that.
+    let watcher = try { crew.child.stop_signals()? } catch {
+        std.sys.IoError { .. } => fail Failure { reason: "", message: "cannot watch for stop signals", usage_partial: .None },
+    }
+    let ran: Result<Ran, Failure> = try {
+        provide { crew.seat_transport.Stop.Watching(watcher) } { .Ok(run_controlled(req, host, .None, check)?) }
+    } catch {
+        Failure { reason, message, usage_partial, detail, teardown, left } => .Err(Failure { reason: reason.clone(), message: message.clone(), usage_partial: usage_partial.clone(), detail: detail.clone(), teardown: teardown.clone(), left: left.clone() }),
+    }
+    let stopped = crew.start.close_watcher(move watcher)
+    match ran {
+        .Err(failure) => fail failure,
+        .Ok(turn) => {
+            if stopped { fail Failure { reason: "acp-session-cancelled", message: "the seat was stopped by a signal [acp-session-cancelled]", usage_partial: .None, teardown: turn.teardown.clone(), left: turn.left.clone() } }
+            turn
+        },
+    }
 }
 
 /// `run_acp_seat` that a `Stop` can end. With `scratch`, the runtime goes under it.
@@ -563,6 +597,7 @@ needs { crew.seat_transport.Stop, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.
 fails { Failure } {
     let usage_partial: Option<str> = .None
     let ended = "not-started"
+    let survivors: Vec<str> = []
     let result = try {
         let agent = if req.definition.is_object() { crew.claude.text(req.definition, "agent") ?? "" } else { "" }
         let claude_plan: Option<crew.claude.Plan> = .None
@@ -595,6 +630,9 @@ fails { Failure } {
             std.sys.Fs.make_dir_all("${std.path.parent_view(plan.session_file) ?? "/"}")?
             true
         } catch { std.sys.IoError { .. } => false }
+        let program = launch.program.clone()
+        let seat_env = launch.env.clone()
+        let tmp = std.sys.temp_dir_for(std.path.host_flavor())
         crew.seat_transport.unstopped()?
         let pid = crew.seat_transport.spawn(launch, plan.workdir.clone(), runtime.clone(), paths)?
         spawned = true
@@ -602,7 +640,8 @@ fails { Failure } {
             seat: Seat { role: plan.role.clone(), writes: plan.writes.clone(), roots: lane },
             session_file: plan.session_file.clone(), journal, stream: paths.stream.clone(), pid,
         }
-        defer { ended = teardown(ctx, host, paths, runtime.clone()) }
+        let orphans: Vec<(u32, bool)> = []
+        defer { ended = teardown(ctx, host, paths, runtime.clone(), orphans, mut survivors) }
         crew.seat_transport.mark(paths, .Some(pid))?
         let pipe = crew.seat_transport.open_fifo(paths, plan.role.clone())?
         defer std.sys.Fs.close_quiet(move pipe)
@@ -622,6 +661,16 @@ fails { Failure } {
                 let config = crew.pi.gate_config(p.workdir.clone(), p.task_dir.clone(), p.fff.is_some(), host.env)
                 let talk = crew.pi.talk(move seating, crew.readgate.new(move config), p.readgate, req, host)
                 defer { if talk.usage_partial is .Some(measured) { usage_partial = .Some(measured.clone()) } }
+                if p.agents is .Some(agents) {
+                    let env = seat_env
+                    env.push("CREW_SEAT_PID=$pid")
+                    let session = ctx.session_file.split("/")
+                    crew.pi.grant_agents(mut talk, crew.pi_agent.Grant {
+                        program, env, agents: agents.clone(), role: p.role.clone(), task_dir: p.task_dir.clone(),
+                        turn_id: req.turn_id.clone(), recording: session[session.len() - 1].clone(), tmp: tmp.clone(), runtime: runtime.clone(),
+                    })
+                }
+                defer { orphans = crew.pi.stop_agents(mut talk) }
                 crew.pi.converse(mut talk, mut wire, pipe, "${req.prompt.clone() ?? ""}${launch.guidance}")?
                 }
             } else {
@@ -633,9 +682,9 @@ fails { Failure } {
             _ => ?,
         }
     } catch {
-        crew.claude.Refused { reason, message, detail } => fail Failure { reason: reason.clone(), message: message.clone(), usage_partial: usage_partial.clone(), detail: detail.clone(), teardown: ended.clone() },
-        std.sys.IoError { path, .. } => fail Failure { reason: "", message: "io error at '$path'", usage_partial: usage_partial.clone(), teardown: ended.clone() },
-        std.os.Errno { code } => fail Failure { reason: "", message: "system error $code", usage_partial: usage_partial.clone(), teardown: ended.clone() },
+        crew.claude.Refused { reason, message, detail } => fail Failure { reason: reason.clone(), message: message.clone(), usage_partial: usage_partial.clone(), detail: detail.clone(), teardown: ended.clone(), left: std.text.join(survivors.clone(), ", ") },
+        std.sys.IoError { path, .. } => fail Failure { reason: "", message: "io error at '$path'", usage_partial: usage_partial.clone(), teardown: ended.clone(), left: std.text.join(survivors.clone(), ", ") },
+        std.os.Errno { code } => fail Failure { reason: "", message: "system error $code", usage_partial: usage_partial.clone(), teardown: ended.clone(), left: std.text.join(survivors.clone(), ", ") },
     }
-    Ran { result, teardown: ended }
+    Ran { result, teardown: ended, left: std.text.join(survivors, ", ") }
 }

@@ -253,7 +253,7 @@ needs { crew.seat_transport.Stop, std.os.Libc, std.sys.Env, std.sys.Stdio, std.s
     } catch {
         crew.seat.Failure { reason, detail, teardown, .. } => {
             kept(teardown.clone(), cell, scratch)
-            if reason == "stopped" { return .None }
+            if reason == "acp-session-cancelled" { return .None }
             .Some(of_failure(reason.clone(), detail.clone()))
         },
         std.json.Bad { .. } => .Some(verdict(.Unmeasured, "probe-failed")),

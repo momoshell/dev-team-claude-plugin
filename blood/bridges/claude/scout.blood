@@ -9,7 +9,7 @@ pub const BUDGET: u64 = 24
 const SLOTS_DIR: str = "subagent-spawns"
 
 /// `mkdir -p` with mode 0700 for each directory it creates.
-fn make_private(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn make_private(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let at = if path.starts_with("/") { "" } else { "." }
     for part in path.split("/") {
         if part.is_empty() { continue }

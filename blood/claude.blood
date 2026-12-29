@@ -472,7 +472,7 @@ pub fn json_list(items: Vec<str>) -> str {
 pub fn environment(inherited: Vec<(str, str)>, overrides: Vec<(str, Option<str>)>) -> Vec<str> {
     let out: Vec<str> = []
     for i in 0..inherited.len() {
-        let overridden = inherited[i].0 == "CREW_PI_AGENTS" || inherited[i].0.starts_with("CREW_ADVISOR")
+        let overridden = inherited[i].0.starts_with("CREW_PI_AGENT") || inherited[i].0.starts_with("CREW_ADVISOR")
         for j in 0..overrides.len() {
             if overrides[j].0 == inherited[i].0 { overridden = true }
         }

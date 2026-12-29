@@ -1,0 +1,581 @@
+/// The `agent` tool of a pi seat: Node's checks, budget and child run from
+/// `crew/pi/extensions/subagent.ts` (dev-team, MIT), driven by polling so the seat's loop never
+/// waits on a child. A child leads its own group, writes to files in a private folder and is never
+/// reaped, so its PID names that group until crew exits.
+namespace crew.pi_agent
+
+pub const BUDGET: u64 = 24
+const CONCURRENT: u64 = 3
+pub const CHILD_TIMEOUT_MS: u64 = 600000
+const GRACE_NS: u64 = 2000000000
+const PROOF_NS: u64 = 5000000000
+const PROBE_NS: u64 = 100000000
+const READ_CAP: u64 = 1048576
+const DEPTH_ENV: str = "CREW_PI_SUBAGENT_DEPTH"
+const AGENTS_ENV: str = "CREW_PI_AGENTS"
+/// Long enough for every slot of the budget to run before this call, one after another.
+pub const REPLY_TIMEOUT_MS: u64 = 14628000
+
+/// What the seat trusts about its children: nothing in a question can change it.
+pub struct Grant {
+    /// The seat's own pi.
+    pub program: str
+    /// The seat's environment as `KEY=value`, with its wrapper's `CREW_SEAT_PID`.
+    pub env: Vec<str>
+    /// The allowlist as `CREW_PI_AGENTS` carries it.
+    pub agents: str
+    pub role: str
+    pub task_dir: Option<str>
+    pub turn_id: str
+    pub recording: str
+    /// Where the private prompt folders are made.
+    pub tmp: str
+    /// The seat's runtime, where each child's group is recorded for `crew/seat-reap.mjs`.
+    pub runtime: str
+}
+
+struct Call {
+    reply_to: str
+    id: str
+    agent: str
+    spawn_id: str
+    prompt: str = ""
+    tools: str = ""
+    model: Option<str> = .None
+    thinking: Option<str> = .None
+    task: str = ""
+    cwd: str = ""
+}
+
+struct Job {
+    call: Call
+    pid: u32
+    dir: str
+    offset: u64 = 0
+    framer: crew.pi_agent_output.Framer
+    reducer: crew.pi_agent_output.Reducer
+    compacting: Option<str> = .None
+    oversize: bool = false
+    aborted: bool = false
+    /// Why the last read of the child's output failed.
+    unreadable: Option<str> = .None
+    timed_out: bool = false
+    deadline: u64
+    /// 0 while running, 1 after TERM, 2 after KILL.
+    phase: u64 = 0
+    until: u64 = 0
+    probed: u64 = 0
+}
+
+/// The queue, the running children and the answers ready to send.
+pub struct Supervisor {
+    grant: Option<Grant>
+    queue: Vec<Call>
+    running: Vec<Job>
+    /// `(rpc dialog id, answer)`.
+    replies: Vec<(str, str)>
+    /// Children whose group could not be proved gone.
+    orphans: Vec<u32>
+    seq: u64 = 0
+}
+
+pub fn idle() -> Supervisor { Supervisor { grant: .None, queue: [], running: [], replies: [], orphans: [] } }
+
+pub fn granted(move grant: Grant) -> Supervisor {
+    let s = idle()
+    s.grant = .Some(grant)
+    s
+}
+
+pub fn active(s: Supervisor) -> bool { s.grant.is_some() }
+
+pub fn take_replies(mut s: Supervisor) -> Vec<(str, str)> {
+    let out = s.replies.clone()
+    s.replies.clear()
+    out
+}
+
+/// The granted `(name, definition path)` pairs.
+pub fn allowlist(raw: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let parsed = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    if !parsed.is_array() { return out }
+    for i in 0..parsed.len() {
+        let .Some(view) = parsed.at_view(i) else { continue }
+        let one = view.to_owned()
+        if crew.claude.text(one, "name") is .Some(name) && crew.claude.text(one, "def") is .Some(def) { out.push((name.clone(), def.clone())) }
+    }
+    out
+}
+
+fn name_of(value: str) -> str { crew.pi_agent_output.prefix(value, crew.pi_agent_output.NAME_CAP_BYTES) }
+
+/// The declaration the forwarder registers.
+pub fn declaration(agents: str) -> str {
+    let names: Vec<str> = []
+    let granted = allowlist(agents)
+    for i in 0..granted.len() { crew.claude.push_new(mut names, name_of(granted[i].0.clone())) }
+    let listed = if names.len() > 0 { ",\"enum\":${crew.claude.json_list(names.clone())}" } else { "" }
+    "{\"name\":\"agent\",\"label\":\"Agent\",\"description\":\"Spawn a read-only scout subagent from the crew capability register and return its schema-validated findings.\",\"parameters\":{\"type\":\"object\",\"additionalProperties\":true,\"properties\":{\"agent\":{\"description\":\"The name of an agent granted to this seat by the crew capability register.\"$listed},\"task\":{\"description\":\"The one narrow question the scout must answer.\"}}}}"
+}
+
+fn env_value(env: Vec<str>, name: str) -> Option<str> {
+    let head = "$name="
+    for i in 0..env.len() {
+        if env[i].starts_with(head) { return .Some("${env[i][head.len()..env[i].len()]}") }
+    }
+    .None
+}
+
+/// The tool result: one shape for a success and for every refusal.
+fn answer(agent: str, spawn_id: str, usage: str, judged: crew.pi_agent_output.Judged, pi_usage: Option<str>) -> str {
+    let text = judged.rendered.clone()
+    let tail = ""
+    let failed = false
+    if judged.findings is .Some(found) {
+        tail = ",\"findings\":${found.encode()}"
+    } else {
+        text = crew.pi_agent_output.bound_refusal(judged.refused)
+        tail = ",\"refused\":${std.json.encode(text)}"
+        failed = true
+    }
+    let spent = ""
+    if pi_usage is .Some(u) { spent = ",\"usage\":$u" }
+    "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}],\"details\":{\"agent\":${std.json.encode(agent)},\"spawn_id\":${std.json.encode(spawn_id)},\"usage\":$usage$tail}$spent,\"isError\":$failed}"
+}
+
+fn refuse(mut s: Supervisor, call: Call, why: str) {
+    s.replies.push((call.reply_to.clone(), answer(call.agent, call.spawn_id, "null", crew.pi_agent_output.Judged { refused: why.clone() }, .None)))
+}
+
+/// Fills `call` from its definition, or says why it may not run.
+fn prepare(grant: Grant, question: std.json.Value, mut call: Call) -> Option<str> needs { std.sys.Fs } {
+    let params = crew.pi.member(question, "params")
+    let depth = env_value(grant.env, "$DEPTH_ENV") ?? ""
+    if depth != "" && (try { std.num.parse_f64(depth)? >= 1.0 } catch { std.Malformed { .. } => false }) {
+        return .Some("refused: spawn depth is already 1 — a subagent may not fan out again ($DEPTH_ENV is set)")
+    }
+    let granted = allowlist(grant.agents)
+    if granted.len() == 0 { return .Some("refused: no spawnable agents are granted to this seat; the allowlist comes from the crew capability register (crew/acp/grants.mjs), transported as $AGENTS_ENV") }
+    let names: Vec<str> = []
+    for i in 0..granted.len() { names.push(name_of(granted[i].0.clone())) }
+    let allowed = std.text.join(names, ", ")
+    if call.agent.is_empty() { return .Some("refused: the \"agent\" argument must be a non-empty string naming a granted agent; allowed: $allowed") }
+    call.task = crew.claude.text(params, "task") ?? ""
+    if call.task.trim().is_empty() { return .Some("refused: the \"task\" argument must be a non-empty string") }
+    let path = ""
+    let name = crew.claude.text(params, "agent") ?? ""
+    for i in 0..granted.len() {
+        if granted[i].0 == name && path.is_empty() { path = granted[i].1.clone() }
+    }
+    if path.is_empty() { return .Some("refused: that agent is not granted to this seat; allowed: $allowed") }
+
+    let raw = try { crew.lane_core.read_lossy(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            let step = if crew.journal.error_code(kind) == "EISDIR" { "read" } else { "open" }
+            return .Some("refused: expected a readable JSON definition, found unreadable (${crew.show_json.fs_fault(kind, step, path)}), at $path")
+        },
+    }
+    let def = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => return .Some("refused: expected parseable JSON, found unparseable (${crew.show_json.json_fault(raw.clone())}), at $path") }
+    if crew.claude.text(def, "name") != .Some(name.clone()) {
+        let found = if def.get_view("name") is .Some(v) { v.to_owned().encode() } else { "undefined" }
+        return .Some("refused: expected name ${std.json.encode(name)}, found name $found, at $path")
+    }
+    call.prompt = crew.claude.text(def, "prompt") ?? ""
+    if call.prompt.trim().is_empty() {
+        let found = if def.get_view("prompt") is .Some(v) { v.to_owned().encode() } else { "undefined" }
+        return .Some("refused: expected a non-empty prompt, found $found, at $path")
+    }
+    let tools: Vec<str> = []
+    let listed = crew.pi.member(def, "tools")
+    for i in 0..listed.len() {
+        if !listed.is_array() { break }
+        if listed.at_view(i) is .Some(one) { tools.push(one.as_str() ?? one.to_owned().encode()) }
+    }
+    call.tools = if tools.len() > 0 { std.text.join(tools, ",") } else { "read,grep,find,ls" }
+    let cell = crew.pi.member(def, "model")
+    let effort: Option<str> = .None
+    if !cell.is_null() {
+        if cell.is_str() { return .Some("refused: expected a model cell {provider, id}, found a bare string ${cell.encode()} — declare a cell, at $path") }
+        let provider = crew.claude.text(cell, "provider") ?? ""
+        let id = crew.claude.text(cell, "id") ?? ""
+        if provider.trim().is_empty() || id.trim().is_empty() { return .Some("refused: expected a model cell {provider, id}, found ${cell.encode()} — declare a cell, at $path") }
+        let .Some(mapped) = crew.pi_launch.provider_of(provider) else {
+            return .Some("refused: adapter-pi: no pi provider for roster provider \"$provider\" (known: openai, anthropic, meta) — refusing a guessed passthrough: pi synthesizes phantom models on narrowed lookups, at $path")
+        }
+        call.model = .Some("$mapped/$id")
+        if crew.claude.text(cell, "effort") is .Some(e) && !e.trim().is_empty() { effort = .Some(e.clone()) }
+    }
+    call.thinking = effort
+    if crew.claude.text(def, "thinking") is .Some(t) && !t.trim().is_empty() { call.thinking = .Some(t.clone()) }
+
+    call.cwd = crew.claude.text(question, "cwd") ?? ""
+    if !call.cwd.starts_with("/") || !crew.lane_core.is_dir(call.cwd) { return .Some("refused: the session cwd is not an existing absolute directory, at ${call.cwd}") }
+    // The session's model and thinking level stand in only where the definition pins none.
+    if call.model.is_none() {
+        let parent = crew.pi.member(question, "model")
+        let provider = crew.claude.text(parent, "provider") ?? ""
+        let id = crew.claude.text(parent, "id") ?? ""
+        if provider != "" && id != "" { call.model = .Some("$provider/$id") }
+        if call.thinking.is_none() { call.thinking = crew.claude.text(question, "thinking") }
+    }
+    .None
+}
+
+/// Takes one `crew.agent` question: it is refused at once or queued in arrival order.
+pub fn submit(mut s: Supervisor, reply_to: str, question: std.json.Value) needs { std.sys.Fs, std.sys.Clock } {
+    s.seq += 1
+    let agent = crew.claude.text(crew.pi.member(question, "params"), "agent") ?? ""
+    let call = Call { reply_to: reply_to.clone(), id: crew.claude.text(question, "id") ?? "", agent: name_of(agent), spawn_id: "${std.sys.Clock.wall().ns}-${s.seq}" }
+    let why: Option<str> = .Some("refused: no spawnable agents are granted to this seat")
+    if s.grant is .Some(grant) { why = prepare(grant, question, mut call) }
+    if why is .Some(reason) {
+        refuse(mut s, call, reason)
+    } else if crew.pi.member(question, "aborted").as_bool() == .Some(true) {
+        refuse(mut s, call, "refused: the call was aborted")
+    } else {
+        s.queue.push(call)
+    }
+}
+
+/// An aborted call leaves the queue uncharged, or has its child ended at the next tick.
+pub fn cancel(mut s: Supervisor, id: str) {
+    for i in 0..s.queue.len() {
+        if s.queue[i].id == id {
+            let call = s.queue[i].clone()
+            let _ = std.Vec.remove(mut s.queue, i) ?? call.clone()
+            refuse(mut s, call, "refused: the call was aborted")
+            return
+        }
+    }
+    for i in 0..s.running.len() {
+        if s.running[i].call.id == id { s.running[i].aborted = true }
+    }
+}
+
+/// Appends the `subagent_usage` row.
+fn usage_row(grant: Grant, call: Call, usage: str, reason: Option<str>, outcome: str) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(task) = grant.task_dir else { return }
+    let model = if outcome == "budget-refused" { "null" } else if call.model is .Some(m) { std.json.encode(m) } else { "null" }
+    let parent = if grant.recording.is_empty() { "" } else { ",\"parent_recording\":${std.json.encode(grant.recording)}" }
+    let why = if outcome == "budget-refused" { "\"not-spawned\"" } else if reason is .Some(r) { std.json.encode(r) } else if outcome == "ok" { "null" } else { "\"usage-incomplete\"" }
+    let partial = if outcome == "ok" { "" } else { ",\"usage_partial\":true" }
+    let row = "{\"at\":${std.sys.Clock.wall().ns / 1000000},\"subagent_usage\":{\"spawn_id\":${std.json.encode(call.spawn_id)},\"parent_role\":${std.json.encode(grant.role)},\"agent\":${std.json.encode(call.agent)},\"model\":$model,\"outcome\":\"$outcome\"$parent},\"role\":${std.json.encode(grant.role)},\"usage\":$usage,\"usage_reason\":$why$partial}"
+    let _ = crew.seat.record("$task/journal.jsonl", row)
+}
+
+/// Exclusive creation reserves a slot across processes. A slot is never refunded.
+fn reserve(grant: Grant) -> Option<str> needs { std.sys.Fs } {
+    let .Some(task) = grant.task_dir else { return .Some(unscoped()) }
+    if grant.turn_id.trim().is_empty() { return .Some(unscoped()) }
+    let digest: [u8; 32] = [0u8; 32]
+    std.crypto.sha256_into(std.bytes.of_str(grant.turn_id).view_of(), mut digest[0..32])
+    let dir = "$task/subagent-spawns/${crew.seat_transport.hex(digest[0..32], 32)}"
+    try {
+        crew.bridges.claude.scout.make_private(dir)?
+        for slot in 1..=BUDGET {
+            try {
+                let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$dir/$slot"), std.sys.OpenHow.CreateNew, 0o600u32)?
+                std.sys.Fs.close_quiet(move fd)
+                return .None
+            } catch {
+                std.sys.IoError { kind: .Exists, .. } => { continue },
+                _ => ?,
+            }
+        }
+        .Some("refused: this seat turn has spent its subagent spawn budget: $BUDGET of $BUDGET spawns are already recorded. The seat is fine and nothing failed; the budget is spent (SUBAGENT_SPAWN_BUDGET, counted at $dir)")
+    } catch {
+        std.sys.IoError { kind, .. } => .Some("refused: the seat turn's spawn reservation could not be recorded (${crew.journal.error_code(kind)}), at $dir"),
+    }
+}
+
+fn unscoped() -> str { "refused: the subagent spawn budget cannot be scoped to a seat turn without CREW_TASK_DIR and CREW_SCOUT_TURN_ID" }
+
+/// The child's argv after the program: a one-shot, read-only run with no extension to fan out by.
+fn child_args(call: Call, prompt_file: str) -> Vec<str> {
+    let args: Vec<str> = ["--mode", "json", "-p", "--no-session"]
+    if call.model is .Some(m) {
+        args.push("--model")
+        args.push(m.clone())
+    }
+    if call.thinking is .Some(t) {
+        args.push("--thinking")
+        args.push(t.clone())
+    }
+    for one in ["--tools", call.tools.clone(), "--exclude-tools", "edit,write,bash", "--no-context-files", "--no-extensions", "--no-skills", "--append-system-prompt", prompt_file.clone(), "Task: ${call.task}"] {
+        args.push(one.clone())
+    }
+    args
+}
+
+fn child_env(env: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..env.len() {
+        let one = env[i].clone()
+        if one.starts_with("CREW_PI_AGENT") || one.starts_with("$DEPTH_ENV=") { continue }
+        out.push(one)
+    }
+    out.push("$DEPTH_ENV=1")
+    out
+}
+
+/// The child's record in the seat runtime, shaped like a seat's.
+fn record_paths(grant: Grant, call: Call) -> crew.seat_transport.Paths {
+    crew.seat_transport.paths(grant.runtime.clone(), "scout-${call.spawn_id}")
+}
+
+/// Drops the record of a group that is gone or never started.
+fn unrecord(paths: crew.seat_transport.Paths) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove(paths.marker)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    remove(paths.dir)
+}
+
+/// Starts the child detached in its own group, its output going to files in `dir`. The group's leader
+/// is a shell that does not exec pi: pi rewrites its process title, and the reaper needs the record's
+/// path in the leader's command line. A child's death by signal is raised again on the shell.
+fn spawn(grant: Grant, call: Call, dir: str) -> Result<u32, str> needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock } {
+    let prompt_file = "$dir/agent-prompt.md"
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(prompt_file), std.sys.OpenHow.CreateNew, 0o600u32)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, call.prompt)?
+    } catch { std.sys.IoError { kind, .. } => return .Err("refused: the spawn failed (${crew.journal.error_code(kind)})") }
+    if !crew.claude.executable(grant.program) { return .Err("refused: the child could not be spawned (${grant.program} is not executable)") }
+    let record = record_paths(grant, call)
+    try {
+        std.sys.Fs.make_dir_all(record.dir)?
+        crew.seat_transport.mark(record, .None)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("refused: the spawn failed (${crew.journal.error_code(kind)})"),
+        crew.claude.Refused { message, .. } => return .Err("refused: the spawn failed ($message)"),
+    }
+    let wrapper = r#"p=$1; o=$2; e=$3; shift 3; trap ':' TERM INT; printf '%s' $$ >"$p.tmp"; mv "$p.tmp" "$p"; "$@" >"$o" 2>"$e"; s=$?; trap - TERM INT; case "$s" in 129|130|131|134|137|139|141|143) kill -"$((s-128))" $$ ;; esac; exit "$s""#
+    let argv: Vec<str> = ["/bin/sh", "-c", wrapper, "sh", record.pgid.clone(), "$dir/stdout", "$dir/stderr", grant.program.clone()]
+    let args = child_args(call, prompt_file)
+    for i in 0..args.len() { argv.push(args[i].clone()) }
+    try {
+        let cmd = std.sys.argv_command(argv)
+        cmd.cwd = call.cwd.clone()
+        cmd.env = .Some(child_env(grant.env))
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true })?
+        match std.sys.IoChild.detach(move child) {
+            .Ok(pid) => {
+                try {
+                    crew.seat_transport.mark(record, .Some(pid))?
+                    .Ok(pid)
+                } catch {
+                    crew.claude.Refused { message, .. } => {
+                        let _ = crew.checks.signal_group(pid.to_i32(), 9i32)
+                        .Err("refused: the spawn failed ($message)")
+                    },
+                }
+            },
+            .Err(refusal) => {
+                let std.sys.IoDetachError { child: left, error: _ } = refusal
+                std.sys.IoChild.abort(move left)
+                .Err("refused: the child could not be spawned (it could not be detached)")
+            },
+        }
+    } catch { std.sys.IoError { kind, .. } => .Err("refused: the child could not be spawned (${crew.journal.error_code(kind)})") }
+}
+
+fn remove(dir: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove_tree(dir)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Starts the oldest queued call.
+fn admit(mut s: Supervisor, now: u64) needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock } {
+    let call = s.queue[0].clone()
+    let _ = std.Vec.remove(mut s.queue, 0u64) ?? call.clone()
+    let .Some(grant) = s.grant else { return }
+    if reserve(grant) is .Some(why) {
+        usage_row(grant, call, "null", .None, "budget-refused")
+        refuse(mut s, call, why)
+        return
+    }
+    let dir = "${grant.tmp}/crew-pi-subagent-${call.spawn_id}-${std.sys.Process.pid()}"
+    let made = try {
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    let started: Result<u32, str> = if made { spawn(grant, call, dir) } else { .Err("refused: the spawn failed (no private prompt folder)") }
+    match started {
+        .Ok(pid) => s.running.push(Job { call, pid, dir, framer: crew.pi_agent_output.framer(), reducer: crew.pi_agent_output.reducer(), deadline: now + CHILD_TIMEOUT_MS * 1000000 }),
+        .Err(why) => {
+            if made { remove(dir) }
+            unrecord(record_paths(grant, call))
+            usage_row(grant, call, "null", .Some("usage-unavailable"), "refused")
+            refuse(mut s, call, why)
+        },
+    }
+}
+
+fn consume(grant: Grant, mut job: Job, line: str) needs { std.sys.Fs, std.sys.Clock } {
+    let frame = try { std.json.Value.parse("${line.trim()}")? } catch { std.json.Bad { .. } => return }
+    if !job.oversize { crew.pi_agent_output.push(mut job.reducer, frame) }
+    // Compaction is observed whatever the reply reader still takes.
+    let kind = crew.claude.text(frame, "type") ?? ""
+    let started = kind == "compaction_start"
+    if (!started && kind != "compaction_end") || grant.task_dir.is_none() || grant.turn_id.trim().is_empty() { return }
+    let fresh = "${job.call.spawn_id}-${std.sys.Clock.wall().ns}"
+    let attempt = if started { fresh.clone() } else { job.compacting.clone() ?? fresh.clone() }
+    job.compacting = if started { .Some(attempt.clone()) } else { .None }
+    let scout = ",\"agent\":${std.json.encode(job.call.agent)},\"spawn_id\":${std.json.encode(job.call.spawn_id)}"
+    let body = crew.pi.compaction_body(grant.turn_id, grant.role, grant.recording, scout, attempt, frame, started)
+    crew.seat.note(.Some("${grant.task_dir ?? ""}/journal.jsonl"), "pi_compaction", body)
+}
+
+/// Reads up to `READ_CAP` new bytes of the child's stdout; false when there were none.
+fn drain(grant: Grant, mut job: Job) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let chunk = std.bytes.Bytes.new()
+    job.unreadable = .None
+    try {
+        let path = "${job.dir}/stdout"
+        if !std.sys.Fs.exists(path)? { return false }
+        let size = std.sys.Fs.stat(path)?.len
+        if size <= job.offset { return false }
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let got = std.sys.Fs.read_at(fd, job.offset, std.num.min(size - job.offset, READ_CAP), mut chunk)?
+        job.offset += got
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            job.unreadable = .Some(crew.journal.error_code(kind))
+            return false
+        },
+    }
+    // The cap counts raw bytes, before any decoding.
+    if job.offset > crew.pi_agent_output.STREAM_CAP_BYTES { job.oversize = true }
+    let lines = crew.pi_agent_output.feed(mut job.framer, chunk.view_of())
+    for i in 0..lines.len() { consume(grant, mut job, lines[i].clone()) }
+    chunk.len() > 0
+}
+
+fn stderr_head(dir: str) -> str needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open("$dir/stderr", std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let chunk = std.bytes.Bytes.new()
+        let _ = std.sys.Fs.read_at(fd, 0, 1600, mut chunk)?
+        let text = std.text.from_utf8_lossy(chunk.view_of())
+        crew.pi_agent_output.prefix(text, 400)
+    } catch { std.sys.IoError { .. } => "(stderr unreadable)" }
+}
+
+/// Classifies a child whose group is gone, or was given up on, and queues its answer.
+fn finish(mut s: Supervisor, i: u64, exit: Option<std.sys.Exit>) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(grant) = s.grant else { return }
+    let job = s.running[i].clone()
+    let _ = std.Vec.remove(mut s.running, i) ?? job.clone()
+    // Bounded: a child that outran the stream cap has nothing left worth reading past twice it.
+    while job.offset < crew.pi_agent_output.STREAM_CAP_BYTES * 2 {
+        if !drain(grant, mut job) { break }
+    }
+    if !job.oversize {
+        let last = crew.pi_agent_output.rest(job.framer)
+        if !last.trim().is_empty() { consume(grant, mut job, last) }
+    }
+    let code: str = if exit is .Some(e) {
+        match e {
+            .Code { code } => "$code",
+            _ => "null",
+        }
+    } else {
+        "null"
+    }
+    let refused = ""
+    if job.oversize {
+        refused = "refused: the child's event stream exceeded the ${crew.pi_agent_output.STREAM_CAP_BYTES}-byte stream cap"
+    } else if job.aborted {
+        refused = "refused: the call was aborted"
+    } else if job.timed_out {
+        refused = "refused: the child did not finish inside the ${CHILD_TIMEOUT_MS}ms deadline and was terminated"
+    } else if code != "0" {
+        let said = stderr_head(job.dir)
+        let why = if said.is_empty() { "" } else { " ($said)" }
+        refused = "refused: the child exited $code$why"
+    } else if job.unreadable is .Some(why) {
+        refused = "refused: the child's output could not be read ($why)"
+    }
+    if job.unreadable.is_some() { crew.pi_agent_output.lose(mut job.reducer) }
+    let judged = if refused.is_empty() { crew.pi_agent_output.judge(job.reducer.text) } else { crew.pi_agent_output.Judged { refused: refused.clone() } }
+    remove(job.dir)
+    let usage = crew.pi_agent_output.usage(job.reducer)
+    // The row is written before the answer, so no failure can erase the spend.
+    usage_row(grant, job.call, usage, crew.pi_agent_output.usage_reason(job.reducer), if judged.findings.is_some() { "ok" } else { "refused" })
+    s.replies.push((job.call.reply_to.clone(), answer(job.call.agent, job.call.spawn_id, usage, judged, crew.pi_agent_output.pi_usage(job.reducer))))
+}
+
+fn exit_of(pid: u32) -> Option<std.sys.Exit> needs { std.sys.ProcSys } {
+    try { std.sys.peek_child_exit(pid.to_i32())? } catch { std.sys.IoError { .. } => .None }
+}
+
+/// One look at every child at monotonic time `now`, then admits what now has room. Never waits
+/// beyond one bounded process-table read.
+pub fn tick(mut s: Supervisor, now: u64) needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock } {
+    if s.grant.is_none() { return }
+    let i: u64 = 0
+    while i < s.running.len() {
+        if s.grant is .Some(grant) {
+            let job = s.running[i].clone()
+            let _ = drain(grant, mut job)
+            s.running[i] = job
+        }
+        let pid = s.running[i].pid
+        let group = pid.to_i32()
+        let exit = exit_of(pid)
+        if exit.is_some() && now >= s.running[i].probed + PROBE_NS {
+            s.running[i].probed = now
+            // A leader's exit is not the group's death.
+            if crew.group_proof.probe(group, "").dead {
+                if s.grant is .Some(grant) { unrecord(record_paths(grant, s.running[i].call)) }
+                finish(mut s, i, exit)
+                continue
+            }
+        }
+        if s.running[i].phase == 0 {
+            if exit.is_none() && now >= s.running[i].deadline { s.running[i].timed_out = true }
+            if s.running[i].aborted || s.running[i].timed_out || exit.is_some() {
+                let _ = crew.checks.signal_group(group, 15i32)
+                s.running[i].phase = 1
+                s.running[i].until = now + GRACE_NS
+            }
+        } else if now >= s.running[i].until {
+            if s.running[i].phase == 1 {
+                let _ = crew.checks.signal_group(group, 9i32)
+                s.running[i].phase = 2
+                s.running[i].until = now + PROOF_NS
+            } else {
+                s.orphans.push(pid)
+                finish(mut s, i, exit)
+                continue
+            }
+        }
+        i += 1
+    }
+    while s.running.len() < CONCURRENT && s.queue.len() > 0 { admit(mut s, now) }
+}
+
+/// Drops the queue and ends every child. Returns each group not proved gone: its PID, and whether
+/// it was seen alive.
+pub fn shutdown(mut s: Supervisor) -> Vec<(u32, bool)> needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock } {
+    s.queue.clear()
+    for i in 0..s.running.len() { s.running[i].aborted = true }
+    while s.running.len() > 0 {
+        tick(mut s, std.sys.Clock.now())
+        if s.running.len() > 0 { std.time.sleep(std.time.millis(25)) }
+    }
+    s.replies.clear()
+    let left: Vec<(u32, bool)> = []
+    for i in 0..s.orphans.len() {
+        let proof = crew.group_proof.probe(s.orphans[i].to_i32(), "")
+        if !proof.dead { left.push((s.orphans[i], proof.alive)) }
+    }
+    left
+}

@@ -35,6 +35,38 @@ export default function forwarder(pi: any) {
     }
   }
 
+  // Blood declares the `agent` tool and runs it; this only carries the call and its answer.
+  const declared = process.env.CREW_PI_AGENT_TOOL
+  if (declared) {
+    const wait = Number(process.env.CREW_PI_AGENT_REPLY_TIMEOUT_MS)
+    pi.registerTool({
+      ...JSON.parse(declared),
+      executionMode: 'parallel',
+      async execute(id: string, params: any, signal: any, _onUpdate: any, handlerCtx: any) {
+        remember(handlerCtx)
+        // The signal is not given to the dialog: that would discard the answer to an aborted call.
+        const abort = () => tell('agent_abort', { id })
+        const early = signal?.aborted === true
+        let answer: any = null
+        try {
+          const asked = handlerCtx.ui.input('crew.agent', JSON.stringify({
+            id, params, cwd: handlerCtx.cwd, thinking: handlerCtx.thinkingLevel, aborted: early,
+            model: handlerCtx.model ? { provider: handlerCtx.model.provider, id: handlerCtx.model.id } : null,
+          }), { timeout: wait })
+          if (!early && signal?.aborted) abort()
+          else if (!early) signal?.addEventListener?.('abort', abort, { once: true })
+          answer = JSON.parse(await asked)
+        } catch {
+        } finally {
+          signal?.removeEventListener?.('abort', abort)
+        }
+        if (Array.isArray(answer?.content) && typeof answer.isError === 'boolean') return answer
+        const text = 'refused: crew gave no answer to the agent call'
+        return { content: [{ type: 'text', text }], details: { refused: text }, isError: true }
+      },
+    })
+  }
+
   pi.on('session_start', (_event: any, handlerCtx: any) => { remember(handlerCtx); tell('ready', { v: 1 }) })
   pi.on('tool_call', async (event: any, handlerCtx: any) => {
     const answer = await ask(ASK, { id: event.toolCallId, tool: event.toolName, input: event.input }, handlerCtx)
@@ -69,8 +101,13 @@ export default function forwarder(pi: any) {
     description: 'crew runtime protocol',
     handler: async (args: string, handlerCtx: any) => {
       remember(handlerCtx)
-      const { op, text } = JSON.parse(args)
+      const { op, text, type } = JSON.parse(args)
       if (op === 'prompt') pi.sendUserMessage([{ type: 'text', text }])
+      if (op === 'steer') {
+        try {
+          await pi.sendMessage({ customType: type, content: text, display: true }, { deliverAs: 'steer' })
+        } catch {}
+      }
       if (op === 'warn') {
         let outcome = 'failed'
         try {

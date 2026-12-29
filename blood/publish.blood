@@ -85,7 +85,11 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
     let .Some(live) = read(at, ["rev-parse", "--path-format=absolute", "--git-path", "index"]) else { return .None }
     let index = "${at.task_dir}/.publish-index"
     try {
+        // The copy keeps the time of the index: Git reads a file again when its time is not before that,
+        // and would otherwise miss an edit of the same size made in the second the file was staged.
+        let from = std.sys.Fs.stat(live)?
         let _ = std.sys.Fs.copy_file(live, index)?
+        std.sys.Fs.set_times(index, .Omit, .At { value: from.modified })?
     } catch {
         std.sys.IoError { .. } => { return .None },
     }

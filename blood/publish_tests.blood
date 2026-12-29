@@ -84,6 +84,18 @@ test "commit takes deletions whether staged or not, and both ends of a rename" {
     } }
 }
 
+test "a snapshot sees an edit of the same size made in the second the file was staged" {
+    provide { std.sys.Host } { provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let at = checkout(std.test.TempDir.path(dir).clone())?
+        // The staged file, its edit and the index all carry one time, as in a quick second build.
+        let _ = sh(at.cwd, "git config core.trustctime false && echo 1 > a && touch -t 202601010000 a && git add a && touch -t 202601010000 .git/index && echo 2 > a && touch -t 202601010000 a")?
+        let .Some(tree) = snapshot(at) else { assert false }
+        assert sh(at.cwd, "git show $tree:a")? == "2"
+    } }
+}
+
 test "commit refuses an unchanged tree without staging or committing" {
     provide { std.sys.Host } { provide { std.sys.ProcSys, std.sys.Signals.Test } {
         let dir = std.test.TempDir.new()?

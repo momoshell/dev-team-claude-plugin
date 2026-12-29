@@ -1,6 +1,6 @@
 # Crew in Blood: port plan
 
-**Status (2026-12-29).** Decisions D1 to D5 are closed and phase 0 is done. F1, the first lane, is built: the `crew` binary passes every verb to Node. The other Blood code here is the spikes. The work is tracked in epic #2940.
+**Status (2026-12-29).** Decisions D1 to D5 are closed and phase 0 is done. F1 is merged: the `crew` binary passes every verb to Node. The other Blood code here is the spikes. The work is tracked in epic #2940.
 
 This plan moves the crew runtime from Node to [Blood](https://blood-lang.org/) on the branch `integration/blood`. Node crew on `main` stays the runtime until the last phase.
 
@@ -121,13 +121,13 @@ Each row is one lane and one feature an operator can use end to end. Shared code
 | # | Feature | Replaces | Gate line |
 |---|---|---|---|
 | F9 | `onboard`, with `--check` | `onboard` (381), the command runner and suite run in `checks` (1,363), probe runs in `proof` (986) | The stored record and hash are byte-equal to Node's for the same draft. A stale record is refused |
-| F10 | `ci-checks` | `ci-checks` (188) | Same suggestion as Node |
+| F10 | `ci-checks`, and the `session-start` hook | `ci-checks` (188), the `session-start` part of `crew-gates` | Same suggestion as Node |
 
 ### Phase 5: one seat turn
 
 | # | Feature | Replaces | Gate line |
 |---|---|---|---|
-| F11 | A claude seat turn: start, prompt, permission answers from the read-only gate, usage row, teardown with group proof | `acp/seat` (720), `acp-client` (371), `acp-permission` (235), `acp-signal` (576), `adapter-claude` (331), `acp/grants`, `acp/group-proof`, `hooks/shell-tokenizer` (459) | Each recorded claude fixture replays to the same session file rows as Node |
+| F11 | A claude seat turn: start, prompt, permission answers from the read-only gate, usage row, teardown with group proof | the claude path of `acp/seat` (720), `acp-client` (371), `adapter-claude` (331), `acp/grants`, `acp/group-proof` | Each recorded claude fixture replays to the same session file rows as Node |
 | F12 | A pi seat turn through the pi bridge: Blood drives pi over its RPC mode, and the forwarder asks Blood for each permission answer, as the phase 0 spike does (`pi.blood`). The other pi extensions load as they do today | `adapter-pi` (219), `pi/pi-child` (242), `pi/acp-bridge` (154), `acp-server.ts` (395) | A recorded pi turn replays to session file rows that Node `show` reads. One command is allowed or refused the same way in a claude seat and a pi seat |
 | F13 | A muse seat turn | `adapter-muse` (95), `mcp/crew-extras` | Same launch spec as Node |
 
@@ -151,8 +151,8 @@ Before a pi extension is ported, its brief names the seats that load it today. A
 
 | # | Feature | Replaces | Gate line |
 |---|---|---|---|
-| F23 | claude bridge: hooks as subcommands of the binary | `hooks/` (721), `claude-readonly`, `claude-readgate`, `claude-turn-hooks` | Each hook gives the same decision as the Node hook on the Node test inputs |
-| F24 | pi read gate in Blood, behind the forwarder | `readgate.ts` (775) | Same decision and same changed tool result as the extension on its test inputs |
+| F23 | claude bridge: hooks as subcommands of the binary, and the shell command check F11 and F12 use | `crew-gates` (160), `hooks/shell-tokenizer` (459), `acp-permission` (235), `acp-signal` (576), `claude-readonly`, `claude-turn-hooks`, the scout hook | Each hook gives the same decision as the Node hook on the Node test inputs |
+| F24 | Read gate in Blood, first behind the claude hook. F12 connects it to pi | `readgate.ts` (775), `claude-readgate`, the fff hook | Same decision as the extension on its test inputs |
 | F25 | pi skeleton read in Blood | `skeletonread.ts` (668) | Same skeleton as the extension on its test inputs |
 | F26 | pi advisor in Blood | `advisor.ts`, `advisor-diff.ts`, `advisor-redaction.ts` (1,578) | Same consult decision and same redacted text as the extension on its test inputs |
 | F27 | pi `agent` tool in Blood. The forwarder registers the tool and passes each call to Blood | `subagent.ts` (714) | A child pi run returns the same result and usage rows as the extension |
@@ -173,15 +173,15 @@ A feature may start when its blockers are merged, regardless of phase.
 | Feature | Blocked by |
 |---|---|
 | F1 | Phase 0 |
-| F2, F9, F11 | F1 |
+| F2, F9, F11, F23, F24 | F1 |
 | F3, F4, F5, F6, F7, F8 | F2 |
 | F10 | F9 |
-| F13, F23 | F11 |
-| F12 | F11 and step 0.8 |
+| F13 | F11, and F12 for the seat probe |
+| F12 | F11, F23, F24 and step 0.8 |
 | F14 | F2, F9, F11 |
 | F15 to F21 | F14 |
 | F22 | F21 |
-| F24 to F27 | F12 |
+| F25 to F27 | F12 |
 | F28 | F5 |
 | F29 | F14 to F27 |
 | F30 | F29 |
@@ -189,7 +189,7 @@ A feature may start when its blockers are merged, regardless of phase.
 
 ## Checkpoints
 
-- **After F2.** It is the first feature a seat writes in Blood. If it stops at the round bound twice, stop and review before starting F3 to F8.
+- **After F2.** F2, F9, F11, F23 and F24 start together after F1. If F2 stops at the round bound twice, stop and review before starting F3 to F8.
 - **After F14.** It is the first use of `pkg/verify` and the first loop in Blood. Decide then whether phases 6 to 8 go ahead.
 - **After F30.** Decide to switch, keep both or drop.
 

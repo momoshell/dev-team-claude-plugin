@@ -203,7 +203,7 @@ fn token_list(trimmed: str) -> Option<std.json.Value> {
     if !trimmed.starts_with("[") || !trimmed.ends_with("]") { return .None }
     let items: Vec<std.json.Value> = []
     for part in trimmed[1..trimmed.len() - 1].clone().split(",") {
-        let token = part.trim()
+        let token = crew.readgate.trim_space(part)
         if !identifier(token) { return .None }
         items.push(.Str { value: token.clone() })
     }
@@ -212,7 +212,7 @@ fn token_list(trimmed: str) -> Option<std.json.Value> {
 
 /// One definition value: scalars as the brief reads them plus true and false; `{` and `[` open JSON.
 fn agent_value(raw: str, key: str, mut defects: Vec<str>) -> Option<std.json.Value> {
-    let text = raw.trim()
+    let text = crew.readgate.trim_space(raw)
     if text.starts_with("{") || text.starts_with("[") {
         if json_value(text.clone()) is .Some(v) { return .Some(v) }
         if token_list(text.clone()) is .Some(v) { return .Some(v) }
@@ -223,17 +223,7 @@ fn agent_value(raw: str, key: str, mut defects: Vec<str>) -> Option<std.json.Val
     if text == "true" || text == "false" { return .Some(.Bool { value: text == "true" }) }
     let digits = if text.starts_with("-") { text[1..text.len()].clone() } else { text.clone() }
     if crew.lane_core.all_digits(digits.clone()) {
-        let n = try {
-            std.num.parse_u64(digits)?
-        } catch {
-            std.Malformed { .. } => std.u64.MAX,
-            std.Overflow { .. } => std.u64.MAX,
-        }
-        return if text.starts_with("-") && n > 0 {
-            .Some(std.json.Value.from_i64(-1))
-        } else {
-            .Some(std.json.Value.from_u64(n))
-        }
+        return .Some(crew.brief.number(text))
     }
     .Some(.Str { value: crew.brief.unquote(text) })
 }
@@ -246,13 +236,13 @@ pub struct Definition {
 pub fn parse_agent(text: str) -> Option<Definition> {
     let lines = text.split("\n")
     let out = Definition { fields: [], defects: [] }
-    if lines[0].trim() != "---" {
+    if crew.readgate.trim_space(lines[0]) != "---" {
         out.defects.push("the agent definition does not open with a --- frontmatter block")
         return .Some(out)
     }
     let end: u64 = 0
     for i in 1..lines.len() {
-        if lines[i].trim() == "---" {
+        if crew.readgate.trim_space(lines[i]) == "---" {
             end = i
             break
         }
@@ -264,7 +254,7 @@ pub fn parse_agent(text: str) -> Option<Definition> {
     for i in 1..end {
         let line = lines[i].clone()
         if line.ends_with("\r") { line = line[0..line.len() - 1].clone() }
-        if line.trim().is_empty() { continue }
+        if crew.readgate.trim_space(line).is_empty() { continue }
         let .Some((key, raw)) = crew.brief.pair(line) else {
             out.defects.push("frontmatter line is not key: value: ${crew.record_json.encode(.Str { value: line.clone() }, 0)}")
             continue

@@ -1,0 +1,43 @@
+namespace crew.seat_memory
+
+fn file(path: str, text: str) -> Observed {
+    Observed { path: path.clone(), kind: .File, size: text.len(), text: .Some(text.clone()) }
+}
+
+fn dir(path: str) -> Observed {
+    Observed { path: path.clone(), kind: .Dir, size: 0, text: .None }
+}
+
+fn read(world: Vec<Observed>) -> Extract fails { UnknownBackend } {
+    context("markdown", "/m", world, .Some(8000))?
+}
+
+test "an unknown backend name refuses by name — the check is closed, not a lookup that falls through" {
+    let message = try { let _ = context("misspelt", "/m", [], .None)?
+        "" } catch { UnknownBackend { message } => message }
+    assert message == "unknown memory backend \"misspelt\""
+}
+
+test "missing index, empty index, and unreadable linked files carry reasons without hiding readable files" {
+    assert read([dir("/m")].to_vec())?.reason == "no-index"
+    let bare = read([dir("/m"), file("/m/MEMORY.md", "just prose, no markdown links\n")].to_vec())?
+    assert bare.reason == "empty-index"
+    assert bare.included[0].path == "MEMORY.md"
+    let index = "- [Gone](gone.md) — missing\n- [Directory](subdir) — not a file\n- [Kept](kept.md) — readable\n"
+    let partial = read([dir("/m"), file("/m/MEMORY.md", index), dir("/m/subdir"), file("/m/kept.md", "kept body\n")].to_vec())?
+    assert partial.text.contains("kept body")
+    let dropped: Vec<str> = []
+    for e in partial.dropped { dropped.push("${e.path} ${e.reason}") }
+    assert std.text.join(dropped, ",") == "gone.md unreadable,subdir unreadable"
+}
+
+test "markdown memory rejects parent and absolute links with outside-dir drops" {
+    let index = "- [Parent](../crew-memory-secret.md) — escape\n- [Absolute](/absolute-secret.md) — absolute\n"
+    let got = read([dir("/m"), file("/m/MEMORY.md", index), file("/crew-memory-secret.md", "PARENT SECRET"), file("/absolute-secret.md", "ABSOLUTE SECRET")].to_vec())?
+    assert !got.text.contains("SECRET")
+    assert got.dropped.len() == 2
+    for e in got.dropped {
+        assert e.reason == "outside-dir"
+        assert !e.path.starts_with("/")
+    }
+}

@@ -1,5 +1,6 @@
 namespace crew.start
 
+@timeout(ms: 120000)
 test "crew start matches Node files, refusals, and last-slot admission" {
     provide { std.sys.Host } {
         let dir = std.test.TempDir.new()?

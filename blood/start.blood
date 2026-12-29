@@ -84,14 +84,14 @@ needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
     let all = ["-C", checkout.clone()].to_vec()
     for arg in args { all.push(arg.clone()) }
     let ran = crew.start_host.git(limits, all)
-    if ran.status == 0 { .Some(ran.stdout.trim().clone()) } else { .None }
+    if ran.status == 0 { .Some(crew.readgate.trim_space(ran.stdout)) } else { .None }
 }
 
 fn quote_body(body: str) -> str {
     let out: Vec<str> = []
-    for line in body.trim_end().split("\n") {
+    for line in crew.seat_value.trim_end(body).split("\n") {
         let text = if line.ends_with("\r") { line[0..line.len() - 1].clone() } else { line.clone() }
-        out.push(if text.trim().is_empty() { ">" } else { "> $text" })
+        out.push(if crew.readgate.trim_space(text).is_empty() { ">" } else { "> $text" })
     }
     std.text.join(out, "\n")
 }
@@ -138,7 +138,7 @@ fn with_references(text: str, section: str) -> str {
             end += 1
         }
         let head = if i == 0 { "" } else { "${join_range(lines, 0, i)}\n" }
-        let context = join_range(lines, i, end).trim_end().clone()
+        let context = crew.seat_value.trim_end(join_range(lines, i, end))
         let tail = join_range(lines, end, lines.len())
         return "$head$context\n\n$section$tail"
     }
@@ -163,7 +163,7 @@ pub fn run_brief(text: str, closes: Option<u64>, ask: Option<str>, title: Option
     if references.len() > 0 {
         let parts: Vec<str> = []
         for r in references {
-            let body = if r.body.trim().is_empty() { "empty body" } else { r.body.clone() }
+            let body = if crew.readgate.trim_space(r.body).is_empty() { "empty body" } else { r.body.clone() }
             parts.push("### issue ${r.number}: ${r.title}\n\n${quote_body(body)}")
         }
         out = with_references(out, "## Referenced issues\n\nThese are context, not asks; only closes binds an issue.\n\n${std.text.join(parts, "\n\n")}\n\n")
@@ -246,7 +246,7 @@ fn lane_base(limits: crew.start_host.Git, checkout: str, base: str, paths: Vec<s
 needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Refused } {
     let fetch = crew.start_host.git(limits, ["-C", checkout.clone(), "fetch", "--refmap=", "origin", "+refs/heads/$base:refs/remotes/origin/$base"].to_vec())
     if fetch.status != 0 {
-        let said = fetch.stderr.trim()
+        let said = crew.readgate.trim_space(fetch.stderr)
         let why = if fetch.error != "" {
             fetch.error.clone()
         } else if said != "" {
@@ -276,7 +276,7 @@ needs { std.sys.Process, std.sys.Clock } fails { Refused } {
     let ran = crew.start_host.run("gh", ["issue", "view", number.clone(), "--json", wanted.clone()].to_vec(), checkout, .None, limits.timeout_ms, 15)
     let unreadable = "cannot read the $what of issue $number"
     if ran.error != "" || ran.status != 0 {
-        let said = ran.stderr.trim()
+        let said = crew.readgate.trim_space(ran.stderr)
         let why = if ran.error != "" { ran.error.clone() } else if said != "" { said.clone() } else { "gh exited with status ${ran.status}" }
         fail refused("$unreadable: $why")
     }
@@ -452,7 +452,7 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Clock, crew.run_pid.ProbeIo } fails
                 if !(kind is .Exists) { fail std.sys.IoError { kind, path } }
             },
         }
-        if std.sys.Fs.resolve(outer)? != std.path.join(std.sys.Fs.resolve(lane.crew_root)?, "dt-${lane.name}") {
+        if crew.lane_core.real(outer)? != std.path.join(crew.lane_core.real(lane.crew_root)?, "dt-${lane.name}") {
             fail refused("$cannot: lane parent is not canonical")
         }
         std.sys.Fs.create_dir_mode(lane.crew_dir, 511u32)?
@@ -840,7 +840,7 @@ fails { Refused } {
         crew.agents.Refused { message } => { fail refused("cannot resolve roster ${std.text.join(paths_read, ", ")}: $message") },
     }
     let real = try {
-        std.sys.Fs.resolve(checkout)?
+        crew.lane_core.real(checkout)?
     } catch {
         std.sys.IoError { kind, .. } => { fail refused("cannot resolve checkout $checkout: ${code_of(kind)}") },
     }
@@ -854,7 +854,7 @@ fails { Refused } {
     let answer = git(budgets.git, real, ["rev-parse", "--path-format=absolute", "--git-common-dir"].to_vec()) ?? ""
     if !std.path.is_abs(answer) { fail refused("cannot measure the Git common directory in $real") }
     let common_dir = try {
-        std.sys.Fs.resolve(answer)?
+        crew.lane_core.real(answer)?
     } catch {
         std.sys.IoError { kind, .. } => { fail refused("cannot resolve Git common directory $answer: ${code_of(kind)}") },
     }
@@ -921,14 +921,10 @@ fn parse_args(args: Vec<str>) -> Option<Args> {
     .Some(Args { brief: rest[0].clone(), checkout, allow_red })
 }
 
-/// Runs `crew start` and gives its exit status.
-pub fn run_with(args: Vec<str>, host: Host, budgets: Budgets) -> u8
+/// Starts the lane and gives the exit status.
+fn run_with(parsed: Args, host: Host, budgets: Budgets) -> u8
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.os.Libc, crew.run_pid.ProbeIo } {
     let started = now_ms()
-    let .Some(parsed) = parse_args(args) else {
-        std.sys.Stdio.eprintln(USAGE)
-        return 2
-    }
     let checkout: Option<str> = if parsed.checkout is .Some(dir) { .Some(absolute(host.cwd, dir)) } else { .None }
     try {
         start_lane(absolute(host.cwd, parsed.brief), checkout, parsed.allow_red, host, budgets, started)?
@@ -945,29 +941,23 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
 pub fn verb(args: Vec<str>) -> u8
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.os.Libc, crew.run_pid.ProbeIo } {
     // Bad usage is answered before anything is looked up.
-    if parse_args(args).is_none() {
+    let .Some(parsed) = parse_args(args) else {
         std.sys.Stdio.eprintln(USAGE)
         return 2
     }
     try {
-        // As `homedir()`: the account's folder when `HOME` is unset.
-        let found = if std.sys.Env.var("HOME").is_some() { crew.lane_core.home() } else { crew.lane_core.account_home()? }
-        let .Some(home) = found else {
+        let .Some(home) = crew.lane_core.os_home() else {
             std.sys.Stdio.eprintln("crew start: HOME is not set")
             return 1
         }
         let .Some(script) = crew.node_script()? else {
-            if std.sys.Env.var("CREW_HOME") is .Some(set) && set != "" {
-                std.sys.Stdio.eprintln("crew start: cannot find bin/crew.mjs under CREW_HOME '$set'")
-            } else {
-                std.sys.Stdio.eprintln("crew start: cannot find bin/crew.mjs; set CREW_HOME to the crew home")
-            }
+            std.sys.Stdio.eprintln("crew start: ${crew.missing_script()}")
             return 1
         }
-        let parent = std.path.parent_view(std.sys.Fs.resolve(script)?).map({ move p => "$p" }) ?? "/"
+        let parent = std.path.parent_view(crew.lane_core.real(script)?).map({ move p => "$p" }) ?? "/"
         let crew_home = std.path.parent_view(parent).map({ move p => "$p" }) ?? "/"
         let cwd = std.sys.Fs.resolve(".")?
-        run_with(args, Host { home: absolute(cwd, home), crew_home, cwd }, Budgets.new())
+        run_with(parsed, Host { home: absolute(cwd, home), crew_home, cwd }, Budgets.new())
     } catch {
         std.sys.IoError { kind, .. } => {
             std.sys.Stdio.eprintln("crew start: cannot find where it runs: ${code_of(kind)}")

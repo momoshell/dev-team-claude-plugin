@@ -1,0 +1,274 @@
+namespace crew.seat_prompt
+
+struct Tally {
+    compared: u64
+    refused: u64
+    differences: Vec<str>
+}
+
+fn plain_at(v: std.json.Value, key: str) -> str {
+    crew.show_json.plain(crew.seat_value.str_of(crew.seat_value.at(v, key)) ?? "")
+}
+
+fn rows(all: std.json.Value, key: str) -> Vec<std.json.Value> {
+    crew.seat_value.items(crew.seat_value.at(all, key))
+}
+
+fn number(v: std.json.Value, key: str) -> Option<i64> {
+    crew.record_json.integer(crew.seat_value.at(v, key))
+}
+
+/// Counts one input, and keeps the first byte that differs.
+fn same(mut t: Tally, what: str, got: str, want: str) {
+    t.compared += 1
+    if got == want { return }
+    let i: u64 = 0
+    while i < got.len() && i < want.len() && got.byte(i) == want.byte(i) { i += 1 }
+    while !got.is_char_boundary(i) { i -= 1 }
+    let a = got.floor_char_boundary(i + 160)
+    let b = want.floor_char_boundary(i + 160)
+    t.differences.push("$what at byte $i\n  blood: ${got[i..a]}\n  node:  ${want[i..b]}")
+}
+
+fn prompts(all: std.json.Value, mut t: Tally) {
+    let list = rows(all, "prompts")
+    for i in 0..list.len() {
+        let row = list[i].clone()
+        let charters: Vec<str> = []
+        for one in rows(row, "charters") { charters.push(crew.show_json.plain(crew.seat_value.str_of(one) ?? "")) }
+        let def = Definition { source: plain_at(row, "source"), charters, body: plain_at(row, "body") }
+        let prior: Option<Prior> = .None
+        let held = crew.seat_value.at(row, "prior")
+        if crew.seat_value.truthy(held) { prior = .Some(Prior { prompt: plain_at(held, "prompt"), wait_s: number(held, "wait_s") ?? 0 }) }
+        let got = render(crew.seat_value.at(row, "request"), crew.seat_value.at(row, "spec"), def, plain_at(row, "section"), plain_at(row, "guidelines"), plain_at(row, "agent"), number(row, "wait_s"), prior)
+        same(mut t, "prompt $i ${crew.show_json.compact(crew.seat_value.at(row, "request"))}", got, plain_at(row, "node"))
+    }
+}
+
+fn returns(all: std.json.Value, mut t: Tally) needs { std.sys.Stdio } {
+    for row in rows(all, "envelopes") {
+        let o = crew.seat_protocol.options()
+        o.archived = crew.seat_value.truthy(crew.seat_value.at(row, "archived"))
+        o.prior = crew.seat_value.at(row, "prior")
+        o.outward_review = crew.seat_value.truthy(crew.seat_value.at(row, "outwardReview"))
+        if crew.seat_value.is_list(crew.seat_value.at(row, "outwardIds")) {
+            let ids: Vec<str> = []
+            for id in rows(row, "outwardIds") { ids.push(crew.seat_value.str_of(id) ?? "") }
+            o.outward_ids = .Some(ids)
+        }
+        let raw = plain_at(row, "raw")
+        let role = plain_at(row, "role")
+        let got = crew.seat_protocol.encode(crew.seat_protocol.validate(role, read(raw), o))
+        let want = plain_at(row, "node")
+        if !want.contains("\"defects\":[]") { t.refused += 1 }
+        same(mut t, "return $role $raw", got, want)
+    }
+}
+
+/// A generated input, which must parse.
+fn read(raw: str) -> std.json.Value needs { std.sys.Stdio } {
+    crew.show_json.parse_seat(raw) catch {
+        crew.show_json.Bad { message } => {
+            std.sys.Stdio.eprintln("$message: ${raw[0..raw.floor_char_boundary(200)]}")
+            std.json.Value.Null
+        },
+    }
+}
+
+fn others(all: std.json.Value, mut t: Tally) needs { std.sys.Stdio } {
+    for row in rows(all, "malformed") {
+        let raw = plain_at(row, "raw")
+        let got = try { let _ = crew.show_json.parse_seat(raw)?
+            "" } catch { crew.show_json.Bad { message } => message }
+        same(mut t, "parse $raw", got, plain_at(row, "node"))
+    }
+    for row in rows(all, "reports") {
+        let raw = plain_at(row, "raw")
+        let got = crew.seat_protocol.valid_report(read(raw))
+        same(mut t, "report $raw", "$got", "${crew.seat_value.truthy(crew.seat_value.at(row, "node"))}")
+    }
+    for row in rows(all, "qualities") {
+        let raw = plain_at(row, "raw")
+        let got = crew.seat_protocol.valid_quality(read(raw))
+        same(mut t, "quality $raw", "$got", "${crew.seat_value.truthy(crew.seat_value.at(row, "node"))}")
+    }
+    for row in rows(all, "sections") {
+        same(mut t, "section", crew.brief.markdown_section(plain_at(row, "body"), plain_at(row, "heading")), plain_at(row, "node"))
+    }
+    let quality: Vec<crew.seat_protocol.Quality> = []
+    for row in rows(all, "merges") {
+        crew.seat_protocol.merge_quality(mut quality, plain_at(row, "role"), rows(row, "items"))
+        let held: Vec<str> = []
+        for one in quality { held.push("{\"role\":\"${one.role}\",\"item\":${crew.show_json.plain(crew.show_json.compact(one.item))}}") }
+        same(mut t, "merge", "[${std.text.join(held, ",")}]", plain_at(row, "node"))
+    }
+}
+
+fn entries(list: Vec<crew.seat_memory.Entry>, reasons: bool) -> str {
+    let out: Vec<str> = []
+    for e in list {
+        let tail = if reasons { ",\"reason\":\"${e.reason}\"" } else { "" }
+        out.push("{\"path\":\"${e.path}\",\"bytes\":${e.bytes}$tail}")
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+fn memories(all: std.json.Value, mut t: Tally) fails { crew.seat_memory.UnknownBackend } {
+    for row in rows(all, "memories") {
+        let world: Vec<crew.seat_memory.Observed> = []
+        for seen in rows(row, "world") {
+            let kind: crew.seat_memory.Kind = .Other
+            if plain_at(seen, "kind") == "file" { kind = .File }
+            if plain_at(seen, "kind") == "dir" { kind = .Dir }
+            let text: Option<str> = .None
+            if !(crew.seat_value.at(seen, "text") is .Null) { text = .Some(plain_at(seen, "text")) }
+            world.push(crew.seat_memory.Observed { path: plain_at(seen, "path"), kind, size: (number(seen, "size") ?? 0).to_u64(), text })
+        }
+        let budget: Option<u64> = .None
+        if number(row, "budget") is .Some(n) { budget = .Some(n.to_u64()) }
+        let x = crew.seat_memory.context("markdown", plain_at(row, "dir"), world, budget)?
+        let text = std.bytes.Bytes.new()
+        crew.record_json.push_string(mut text, x.text)
+        let quoted = std.sys.decode_utf8_lossy(text.view_of().to_vec())
+        let reason = if x.reason.is_empty() { "null" } else { "\"${x.reason}\"" }
+        let got = "{\"text\":$quoted,\"bytes\":${x.bytes},\"included\":${entries(x.included, false)},\"dropped\":${entries(x.dropped, true)},\"reason\":$reason}"
+        same(mut t, "memory", got, plain_at(row, "node"))
+        same(mut t, "memory section", crew.seat_memory.render("markdown", x), plain_at(row, "section"))
+    }
+}
+
+fn loads(all: std.json.Value, mut t: Tally) fails { crew.seat_guidelines.Unreadable } {
+    for row in rows(all, "loads") {
+        let world: Vec<crew.seat_guidelines.Seen> = []
+        for seen in rows(row, "world") {
+            let text: Option<str> = .None
+            if !(crew.seat_value.at(seen, "text") is .Null) { text = .Some(plain_at(seen, "text")) }
+            world.push(crew.seat_guidelines.Seen { path: plain_at(seen, "path"), text, error: "" })
+        }
+        let got = crew.seat_guidelines.load(plain_at(row, "cwd"), plain_at(row, "bundled"), world)?
+        same(mut t, "guidelines text", got.text, plain_at(row, "text"))
+        same(mut t, "guidelines source", got.source.clone() ?? "", plain_at(row, "source"))
+    }
+}
+
+test "seat prompts and returns match Node byte for byte" {
+    let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
+    defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let node = std.sys.command("node")
+        std.sys.arg(mut node, "testdata/seat-oracle.mjs")
+        std.sys.arg(mut node, std.test.TempDir.path(dir).clone())
+        let path = "${std.test.TempDir.path(dir)}/oracle.json"
+        let ran = std.sys.Process.run_status(node)?
+        if ran.stderr != "" { std.sys.Stdio.eprintln(ran.stderr) }
+        assert ran.status is .Code
+        if ran.status is .Code { code } { assert code == 0 }
+        let all = crew.show_json.parse_seat(std.sys.Fs.read_text(path)?)?
+        let t = Tally { compared: 0, refused: 0, differences: [] }
+        prompts(all, mut t)
+        returns(all, mut t)
+        others(all, mut t)
+        memories(all, mut t)?
+        loads(all, mut t)?
+        std.sys.Stdio.eprintln("compared ${t.compared} inputs; Node refused ${t.refused} returns; ${t.differences.len()} differ")
+        let shown = if t.differences.len() < 8 { t.differences.len() } else { 8 }
+        for i in 0..shown { std.sys.Stdio.eprintln(t.differences[i]) }
+        assert t.compared > 0
+        assert t.differences.len() == 0
+    }
+}
+
+fn case_json(text: str) -> std.json.Value {
+    crew.show_json.parse_seat(text.replace("'", "\"")) catch { crew.show_json.Bad { .. } => std.json.Value.Null }
+}
+
+fn definition() -> Definition {
+    Definition { source: "/defs/agents/x.md", charters: [], body: "You are a seat." }
+}
+
+/// The prompt of a `role` turn with more request and spec members.
+fn built(role: str, request: str, spec: str, guidelines: str) -> str {
+    let req = case_json("{'role':'$role','id':'l.$role.1','returnPath':'/t/r.json','brief':'b','changedPaths':['src/a.mjs']$request}")
+    prompt(req, case_json("{'taskDir':'/t','tier':'build','shape':'standard'$spec}"), definition(), "", guidelines)
+}
+
+fn roles_shown() -> Vec<str> {
+    ["lead", "planner", "builder", "reviewer", "tech-lead"].to_vec()
+}
+
+test "with builderChecks set, builder prompts hold every entry verbatim and other roles hold none" {
+    for role in roles_shown() {
+        let got = built(role, "", ",'builderChecks':['npm run lint','node x.mjs']", "")
+        assert got.contains("## Project checks") == (role == "builder")
+        assert got.contains("- npm run lint\n- node x.mjs\n") == (role == "builder")
+    }
+}
+
+test "a builder prompt's P2 example names tests only when the lane requires them" {
+    assert built("builder", "", "", "").contains("\"title\": \"<exact test title>\"")
+    assert !built("builder", ",'testsRequired':false", "", "").contains("<exact test title>")
+    let brief = ",'brief':'x\\n## Referenced issues\\n> quoted\\n## Context\\n'"
+    assert !built("builder", brief, "", "").contains("> quoted")
+    assert built("builder", "$brief,'tier':'mechanical'", "", "").contains("## Referenced issues\n> quoted")
+}
+
+test "Claude seat prompts state their wait limit, pi seat prompts do not, and a cut rerun repeats its prompt" {
+    let req = case_json("{'role':'builder','id':'l.builder.1','returnPath':'/t/r.json','brief':'b'}")
+    let spec = case_json("{'taskDir':'/t'}")
+    let first = render(req, spec, definition(), "", "", "claude", .None, .None)
+    assert first.split("\n## Wait limit\n").len() == 2
+    assert first.contains("This turn has a 2400-second wait limit.")
+    assert !render(req, spec, definition(), "", "", "pi", .None, .None).contains("## Wait limit")
+    let again = case_json("{'role':'builder','rerun':{'reason':'acp-seat-deadline'}}")
+    let second = render(again, spec, definition(), "", "", "claude", .None, .Some(Prior { prompt: first.clone(), wait_s: 2400 }))
+    assert second.starts_with(first)
+    assert second.split("\n## Wait limit\n").len() == 2
+    assert second.contains("\n## Wait limit restart\n")
+}
+
+test "review turns carry the do-not-flag list, and the builder does not" {
+    for role in ["reviewer", "tech-lead"].to_vec() {
+        assert built(role, "", "", "repo list\n\n").contains("## Do-not-flag list\nApply this list before writing findings.\n\nrepo list\n")
+    }
+    assert !built("builder", "", "", "repo list").contains("## Do-not-flag list")
+}
+
+test "a judge tech-lead turn gets the builder report, the changed paths and a valid P2 tech-lead example" {
+    let got = built("tech-lead", ",'builderReport':{'tests':[{'file':'lib.test.mjs','title':'works'}],'notes':'builder turn 2'}", "", "")
+    assert got.contains("## Builder report\nTests: [{\"file\":\"lib.test.mjs\",\"title\":\"works\"}]\nNotes: \"builder turn 2\"")
+    assert got.contains("## Changed paths\n- \"src/a.mjs\"")
+    let after = got.split("Task directory: /t\n")[1].split("\nstatus is done")[0].clone()
+    let example = crew.show_json.parse_seat(after) catch { crew.show_json.Bad { .. } => std.json.Value.Null }
+    assert crew.seat_protocol.validate("tech-lead", example, crew.seat_protocol.options()).defects.len() == 0
+}
+
+test "a moved-head recheck prompt scopes the reviewer and the tech-lead to what the rebase changed, with no full review (#2359)" {
+    for role in ["reviewer", "tech-lead"].to_vec() {
+        let got = built(role, ",'recheckReview':{'reviewed':'aaa','onto':'bbb','rebased':'ccc'}", "", "")
+        assert got.contains("\n## Recheck review\n")
+        assert !got.contains("\n## Full review\n")
+        assert got.contains("Compare git diff aaa^ aaa with git diff bbb ccc ")
+        assert got.contains("git diff aaa^ bbb")
+        assert got.contains("A new problem elsewhere in the already-reviewed diff is a should-fix.")
+    }
+    assert built("reviewer", "", "", "").contains("\n## Full review\n")
+}
+
+test "outward items reach the builder unchecked, with their candidate paths" {
+    let batch = ",'outwardBatch':{'runner':'node --test','items':[{'id':'outward-item-1','candidate':'/t/c1','item':{'id':'O1'}}]}"
+    let got = built("builder", batch, "", "")
+    assert got.contains("\n## Outward items to answer\n")
+    assert got.contains("{\"id\":\"outward-item-1\",\"candidate\":\"/t/c1\",\"item\":{\"id\":\"O1\"}}")
+}
+
+test "a planner prompt carries the lane checkout memory it was given" {
+    let world = [
+        crew.seat_memory.Observed { path: "/m", kind: .Dir, size: 0, text: .None },
+        crew.seat_memory.Observed { path: "/m/MEMORY.md", kind: .File, size: 16, text: .Some("- [J](j.md) — j\n") },
+        crew.seat_memory.Observed { path: "/m/j.md", kind: .File, size: 16, text: .Some("shipped judgment") }
+    ].to_vec()
+    let held = crew.seat_memory.context("markdown", "/m", world, .Some(8000))?
+    let req = case_json("{'role':'planner','id':'l.planner.1','returnPath':'/t/r.json','brief':'b'}")
+    let got = prompt(req, case_json("{'taskDir':'/t'}"), definition(), crew.seat_memory.render("markdown", held), "")
+    assert got.split("## Team memory")[1].contains("shipped judgment")
+}

@@ -38,7 +38,7 @@ fn locate(program: str, cwd: str, env: Vec<str>) -> Option<str> needs { std.sys.
         // `join` keeps an absolute entry as it is and reads an empty one as the folder itself.
         let file = std.path.join(std.path.join(cwd, dir), program)
         try {
-            let stat = std.sys.Fs.stat(std.sys.Fs.resolve(file)?)?
+            let stat = std.sys.Fs.stat(crew.lane_core.real(file)?)?
             if stat.kind is .File && stat.mode & 73 != 0 { return .Some(file) }
             blocked = .Some(file.clone())
         } catch {
@@ -693,12 +693,6 @@ needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio }
     }
 }
 
-/// `homedir()`: `HOME` even when empty, else the account's folder.
-fn home() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    if std.sys.Env.var("HOME") is .Some(set) { return .Some(set.clone()) }
-    try { crew.lane_core.account_home()? } catch { std.sys.IoError { .. } => .None }
-}
-
 /// `crew leftovers` as the operator runs it.
 pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let cwd = try {
@@ -706,7 +700,7 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Proces
     } catch {
         std.sys.IoError { .. } => ".",
     }
-    let .Some(folder) = home() else {
+    let .Some(folder) = crew.lane_core.os_home() else {
         std.sys.Stdio.eprintln("crew leftovers: no home folder")
         return 1
     }

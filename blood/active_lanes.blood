@@ -128,7 +128,7 @@ fn uncountable(why: str) -> Refused {
 fn candidates(crew_root: str) -> Vec<str> needs { std.sys.Fs } fails { Refused } {
     let out: Vec<str> = []
     try {
-        let root = std.sys.Fs.resolve(crew_root)?
+        let root = crew.lane_core.real(crew_root)?
         for name in crew.lane_core.sorted_names(root)? {
             if !name.starts_with("dt-") { continue }
             let lane = name[3..name.len()].clone()
@@ -146,7 +146,7 @@ fn candidates(crew_root: str) -> Vec<str> needs { std.sys.Fs } fails { Refused }
 fn own_journal(dir: str) -> bool needs { std.sys.Fs } fails { Refused } {
     let journal = std.path.join(dir, "task/journal.jsonl")
     try {
-        std.sys.Fs.resolve(journal)? == journal && std.sys.Fs.lstat(journal)?.kind is .File
+        crew.lane_core.real(journal)? == journal && std.sys.Fs.lstat(journal)?.kind is .File
     } catch {
         std.sys.IoError { kind, .. } => {
             let code = crew.journal.error_code(kind)
@@ -164,7 +164,7 @@ fails { Refused } {
     let names = candidates(crew_root)?
     if names.len() == 0 { return 0 }
     let source = crew.lane_source.Source.at(crew_root)
-    let root = try { std.sys.Fs.resolve(crew_root)? } catch { std.sys.IoError { kind, .. } => { fail uncountable(crew.journal.error_code(kind)) } }
+    let root = try { crew.lane_core.real(crew_root)? } catch { std.sys.IoError { kind, .. } => { fail uncountable(crew.journal.error_code(kind)) } }
     for lane in names {
         if lane == exclude { continue }
         let dir = "$root/dt-$lane/$lane"
@@ -200,7 +200,7 @@ fails { Refused } {
         } else {
             let cwd = if spec is .Some(found) { crew.lane_core.text(found, "cwd") ?? "" } else { "" }
             if !std.path.is_abs(cwd) { continue }
-            let real = try { std.sys.Fs.resolve(cwd)? } catch { std.sys.IoError { .. } => cwd.clone() }
+            let real = try { crew.lane_core.real(cwd)? } catch { std.sys.IoError { .. } => cwd.clone() }
             if registered.is_none() { registered = .Some(worktrees(common_dir, git)?) }
             if registered is .Some(all) && !all.contains(real) { continue }
         }

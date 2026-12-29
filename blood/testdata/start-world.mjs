@@ -88,7 +88,7 @@ const normalise = (w, text) => text
   .replace(/pid=\d+/g, 'pid=PID')
   .replace(/"pid":\d+/g, '"pid":PID')
   .replace(/"ticks":"\d+"/g, '"ticks":"T"')
-  .replace(/^\d+ TIME linux=[^:\n]+:\d+$/gm, 'PID TIME linux=BOOT:T')
+  .replace(/^\d+ TIME( linux=[^:\n]+:\d+)?$/gm, (_, linux) => `PID TIME${linux ? ' linux=BOOT:T' : ''}`)
 
 // Everything a start can write: the crew folder, and the lane's branches and worktrees.
 function written(w) {
@@ -111,37 +111,41 @@ const command = (w, runtime, args) => runtime === 'node'
   ? [process.execPath, [join(w.crewHome, 'bin/crew.mjs'), 'start', ...args]]
   : [binary, ['start', ...args]]
 
-function launched(w, stdout) {
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms))
+
+async function launched(w, stdout) {
   const lane = /crew start: lane=(\S+) /.exec(stdout)?.[1]
   if (!lane) return
   const task = join(w.home, '.crew', `dt-${lane}`, lane, 'task')
   pids.push(Number(readFileSync(join(task, 'run.pid'), 'utf8').split(' ')[0]))
   const log = join(w.home, '.crew/briefs/started', `${lane}.run.log`)
-  for (let i = 0; i < 400 && !readFileSync(log, 'utf8').includes('fake loop'); i++) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25)
+  for (let i = 0; i < 400 && !readFileSync(log, 'utf8').includes('fake loop'); i++) await sleep(25)
 }
 
-function start(w, runtime, args) {
-  const out = spawnSync(...command(w, runtime, args), { cwd: w.checkout, env: w.env, encoding: 'utf8', timeout: 60_000 })
-  assert.equal(out.error, undefined, String(out.error))
-  launched(w, out.stdout)
-  return { status: out.status, stdout: normalise(w, out.stdout), stderr: normalise(w, out.stderr) }
+async function start(w, runtime, args) {
+  const child = spawn(...command(w, runtime, args), { cwd: w.checkout, env: w.env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 60_000 })
+  const out = { stdout: '', stderr: '' }
+  for (const name of ['stdout', 'stderr']) child[name].setEncoding('utf8').on('data', (chunk) => { out[name] += chunk })
+  const status = await new Promise((done, fail) => child.on('error', fail).on('close', done))
+  await launched(w, out.stdout)
+  return { status, stdout: normalise(w, out.stdout), stderr: normalise(w, out.stderr) }
 }
 
-let count = 0
+const cases = []
 // `steps` are [args, expected status, stderr or stdout pattern]; both worlds take them in order.
-function same(name, options, steps, prepare = () => {}) {
+const same = (...args) => cases.push(args)
+
+async function compare(at, name, options, steps, prepare = () => {}) {
   const [node, blood] = ['node', 'blood'].map((runtime) => {
-    const w = world(join(scratch, `${count}`, runtime[0]), options)
+    const w = world(join(scratch, `${at}`, runtime[0]), options)
     put(join(w.root, 'b1.md'), options.brief ?? BRIEF)
     put(join(w.root, 'b2.md'), options.brief ?? BRIEF)
     prepare(w)
     return w
   })
-  count++
   for (const [args, status, pattern] of steps) {
     const run = (w, runtime) => start(w, runtime, args.map((a) => a.replace('W/', `${w.root}/`)))
-    const want = run(node, 'node')
-    const got = run(blood, 'blood')
+    const [want, got] = await Promise.all([run(node, 'node'), run(blood, 'blood')])
     assert.equal(want.status, status, `${name}: node: ${want.stderr}`)
     assert.match(want.stdout + want.stderr, pattern, name)
     assert.deepEqual(got, want, name)
@@ -171,6 +175,7 @@ try {
     `${JSON.stringify({ type: 'user', promptSource: 'typed', origin: { kind: 'human' }, message: { role: 'user', content: 'something else' } })}\n`))
   same('bad override', {}, [[go, 1, /cannot resolve roster/]], (w) => put(join(w.home, '.crew/agents.json'), '{"ghost":{}}'))
   same('dirty setup', { project: { worktreeSetup: 'touch left.txt' } }, [[go, 1, /changed or untracked/]])
+  same('a refused setup frees the slot', { project: { maxActiveLanes: 1, worktreeSetup: 'touch left.txt' } }, [[go, 1, /changed or untracked/], [['W/b2.md'], 1, /changed or untracked/]])
   same('missing path', brief('src/a.mjs', 'src/gone.mjs'), [[go, 1, /could not verify/]])
   same('blocked', { issues: { ...ISSUES, 7: { ...ISSUES[7], blockedBy: { nodes: [{ number: 3, title: 'first', state: 'OPEN' }], totalCount: 1 } } } }, [[go, 1, /blocked by open issues/]])
   same('unreadable issue', { issues: {} }, [[go, 1, /cannot read the body/]])
@@ -211,12 +216,24 @@ try {
   same('no origin HEAD', {}, [[go, 1, /cannot read origin\/HEAD/]], (w) => rmSync(join(w.checkout, '.git/refs/remotes/origin/HEAD')))
   same('fetch fails', {}, [[go, 1, /cannot fetch main from origin/]], (w) => rmSync(join(w.root, 'origin.git'), { recursive: true }))
 
+  let next = 0
+  await Promise.all(Array.from({ length: 4 }, async () => { while (next < cases.length) { const at = next++; await compare(at, ...cases[at]) } }))
+
   // A lane Node started holds the only slot against Blood, and the other way round.
   for (const [first, second] of [['node', 'blood'], ['blood', 'node']]) {
     const w = world(join(scratch, `mixed-${first}`), { project: { maxActiveLanes: 1 } })
     for (const lane of ['b1', 'b2']) put(join(w.root, `${lane}.md`), BRIEF)
-    assert.equal(start(w, first, [join(w.root, 'b1.md')]).status, 0)
-    assert.match(start(w, second, [join(w.root, 'b2.md')]).stderr, /max-active-lanes/, `${first} then ${second}`)
+    assert.equal((await start(w, first, [join(w.root, 'b1.md')])).status, 0)
+    assert.match((await start(w, second, [join(w.root, 'b2.md')])).stderr, /max-active-lanes/, `${first} then ${second}`)
+  }
+
+  // Two starts at the same moment and one slot: the count and the reservation are one step.
+  for (const [i, pair] of [['blood', 'blood'], ['node', 'blood'], ['blood', 'blood']].entries()) {
+    const w = world(join(scratch, `race-${i}`), { project: { maxActiveLanes: 1 } })
+    for (const lane of ['b1', 'b2']) put(join(w.root, `${lane}.md`), BRIEF)
+    const both = await Promise.all(pair.map((runtime, n) => start(w, runtime, [join(w.root, `b${n + 1}.md`)])))
+    assert.deepEqual(both.map((r) => r.status).sort(), [0, 1], `race ${pair}: ${both.map((r) => r.stderr)}`)
+    assert.match(both.find((r) => r.status === 1).stderr, /max-active-lanes/, `race ${pair}`)
   }
 
   // The admission lock is Node's own: while it is held here, Blood waits and reserves nothing.
@@ -228,12 +245,12 @@ try {
   child.stdout.on('data', (chunk) => { stdout += chunk })
   child.stderr.on('data', (chunk) => { stderr += chunk })
   const closed = new Promise((done) => child.on('close', done))
-  await new Promise((done) => setTimeout(done, 1500))
+  await sleep(1500)
   assert.equal(child.exitCode, null, stderr)
   assert.equal(existsSync(join(w.home, '.crew/dt-b1')), false, 'reserved without the lock')
   release()
   assert.equal(await closed, 0, stderr)
-  launched(w, stdout)
+  await launched(w, stdout)
 } finally {
   for (const pid of pids) try { process.kill(pid) } catch {}
 }

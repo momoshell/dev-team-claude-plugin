@@ -114,7 +114,7 @@ needs { std.sys.Fs, std.sys.Stdio, crew.run_died.WriteIo } fails { crew.run_died
     row.push("pr", std.json.ObjectBuilder.finish(move link))
     let line = "${crew.run_died.separator(seen.text)}${std.json.ObjectBuilder.finish(move row).encode()}\n"
     try {
-        if crew.run_died.WriteIo.append(std.sys.Fs.resolve(path)?, line, true) is .Some(code) { fail crew.run_died.unappended(code) }
+        if crew.run_died.WriteIo.append(crew.lane_core.real(path)?, line, true) is .Some(code) { fail crew.run_died.unappended(code) }
     } catch {
         std.sys.IoError { kind, .. } => { fail crew.run_died.unappended(crew.journal.error_code(kind)) },
         _ => ?,

@@ -57,31 +57,42 @@ fn leading_spaces(line: str) -> u64 {
     n
 }
 
-/// The code fence a line opens or closes: three or more of one mark, after at most three blanks.
-fn fence_mark(line: str) -> Option<str> {
-    let at: u64 = 0
-    while at < 3 && at < line.len() && (line.byte(at) == ' ' || line.byte(at) == '\t') {
-        at += 1
+fn indent(line: str, most: u64) -> u64 {
+    let i: u64 = 0
+    let n: u64 = 0
+    while i < line.len() && n < most {
+        let (c, len) = crew.seat_value.scalar(line, i)
+        if !crew.readgate.is_space(c) { break }
+        i += len
+        n += 1
     }
-    if at >= line.len() || (line.byte(at) != '`' && line.byte(at) != '~') { return .None }
-    let end = at
-    while end < line.len() && line.byte(end) == line.byte(at) {
-        end += 1
-    }
-    if end - at < 3 { .None } else { .Some(line[at..end].clone()) }
+    i
+}
+
+fn run_of(line: str, from: u64, byte: u8) -> u64 {
+    let i = from
+    while i < line.len() && line.byte(i) == byte { i += 1 }
+    i - from
+}
+
+/// The fence that opens `line`: three or more backticks or tildes after up to three spaces.
+fn fence_mark(line: str) -> str {
+    let at = indent(line, 3)
+    if at >= line.len() || (line.byte(at) != '`' && line.byte(at) != '~') { return "" }
+    let n = run_of(line, at, line.byte(at))
+    if n < 3 { return "" }
+    line[at..at + n].clone()
 }
 
 /// `^ {0,3}#{1,2}\s+`.
 pub fn heading(line: str) -> bool {
-    let at = leading_spaces(line)
+    let at = run_of(line, 0, ' ')
     if at > 3 { return false }
-    let marks: u64 = 0
-    while at + marks < line.len() && line.byte(at + marks) == '#' {
-        marks += 1
-    }
-    if marks < 1 || marks > 2 { return false }
-    let after = at + marks
-    after < line.len() && (line.byte(after) == ' ' || line.byte(after) == '\t' || line.byte(after) == '\r')
+    let hashes = run_of(line, at, '#')
+    let after = at + hashes
+    if hashes < 1 || hashes > 2 || after >= line.len() { return false }
+    let (c, _) = crew.seat_value.scalar(line, after)
+    crew.readgate.is_space(c)
 }
 
 fn sections(lines: Vec<str>) -> Vec<Section> {
@@ -92,11 +103,11 @@ fn sections(lines: Vec<str>) -> Vec<Section> {
         let line = lines[i].clone()
         let mark = fence_mark(line)
         if !fence.is_empty() {
-            if mark is .Some(m) && m.byte(0) == fence.byte(0) && m.len() >= fence.len() && line.trim() == m {
+            if !mark.is_empty() && mark.byte(0) == fence.byte(0) && mark.len() >= fence.len() && crew.readgate.trim_space(line) == mark {
                 fence = ""
             }
-        } else if mark is .Some(m) {
-            fence = m.clone()
+        } else if !mark.is_empty() {
+            fence = mark.clone()
         } else if heading(line) {
             if start is .Some(from) {
                 out.push(Section { start: from, lines: copy(lines, from, i), followed: true })
@@ -119,7 +130,7 @@ fn copy(lines: Vec<str>, from: u64, to: u64) -> Vec<str> {
 /// The text of the first section under `heading`, or nothing.
 pub fn markdown_section(body: str, name: str) -> str {
     for section in sections(body.split("\n")) {
-        if section.lines[0].trim() == name {
+        if crew.readgate.trim_space(section.lines[0]) == name {
             let tail = if section.followed { "\n" } else { "" }
             return "${std.text.join(section.lines.clone(), "\n")}$tail"
         }
@@ -144,10 +155,18 @@ pub fn worded(text: str) -> bool {
     false
 }
 
+/// `Number(digits)`, whose sign may lead.
+pub fn number(digits: str) -> std.json.Value {
+    let from: u64 = if digits.starts_with("-") { 1 } else { 0 }
+    let sign = if from == 1 { "-" } else { "" }
+    while from + 1 < digits.len() && digits.byte(from) == '0' { from += 1 }
+    crew.show_json.parse_seat("$sign${digits[from..digits.len()]}") catch { crew.show_json.Bad { .. } => .Null }
+}
+
 /// One frontmatter value: `[a, b]` is a list, `null` is null, digits are an integer, anything else
 /// is a string with one pair of surrounding quotes removed.
 fn value(raw: str) -> std.json.Value {
-    let text = raw.trim()
+    let text = crew.readgate.trim_space(raw)
     if text.starts_with("[") && text.ends_with("]") {
         let items: Vec<std.json.Value> = []
         for part in text[1..text.len() - 1].clone().split(",") {
@@ -158,13 +177,7 @@ fn value(raw: str) -> std.json.Value {
     }
     if text == "null" { return .Null }
     if crew.lane_core.all_digits(text) {
-        return try {
-            std.json.Value.from_u64(std.num.parse_u64(text)?)
-        } catch {
-            std.Malformed { .. } => .Str { value: text.clone() },
-            // Past every safe integer, so `closes` refuses it as Node does.
-            std.Overflow { .. } => std.json.Value.from_u64(std.u64.MAX),
-        }
+        return number(text)
     }
     .Str { value: unquote(text) }
 }
@@ -177,7 +190,7 @@ pub fn unquote(text: str) -> str {
     }
 }
 
-/// `^([a-z_]+):(.*)$`.
+/// `^([a-z_]+):(.*)$`, where `.` is no line end.
 pub fn pair(line: str) -> Option<(str, str)> {
     let at: u64 = 0
     while at < line.len() && (std.text.is_ascii_lower(line.byte(at)) || line.byte(at) == '_') {
@@ -185,7 +198,7 @@ pub fn pair(line: str) -> Option<(str, str)> {
     }
     if at == 0 || at >= line.len() || line.byte(at) != ':' { return .None }
     let rest = line[at + 1..line.len()].clone()
-    if rest.contains("\r") { return .None }
+    if rest.contains("\r") || rest.contains("\u{2028}") || rest.contains("\u{2029}") { return .None }
     .Some((line[0..at].clone(), rest))
 }
 
@@ -234,7 +247,7 @@ fn frontmatter(mut brief: Brief, lines: Vec<str>) -> u64 {
     brief.opened = true
     for i in 1..end {
         let line = lines[i].clone()
-        if line.trim().is_empty() { continue }
+        if crew.readgate.trim_space(line).is_empty() { continue }
         let .Some((key, raw)) = pair(line) else {
             brief.defects.push("frontmatter line is not key: value: ${crew.record_json.encode(.Str { value: line.clone() }, 0)}")
             continue
@@ -249,8 +262,8 @@ fn frontmatter(mut brief: Brief, lines: Vec<str>) -> u64 {
             brief.defects.push("unknown field $key; the fields are ${std.text.join(field_names(), ", ")}")
         } else {
             // A wave is its exact text: `0042` and `null` are names, not a number or nothing.
-            let read = if key == "wave" { std.json.Value.Str { value: raw.trim() } } else { value(raw) }
-            if key == "wave" && !wave_name(raw.trim()) {
+            let read = if key == "wave" { std.json.Value.Str { value: crew.readgate.trim_space(raw) } } else { value(raw) }
+            if key == "wave" && !wave_name(crew.readgate.trim_space(raw)) {
                 brief.defects.push("wave is 1 to 40 lowercase letters, digits and hyphens, starting with a letter or digit")
             }
             crew.record_json.put(mut brief.fields, key, read)
@@ -299,7 +312,7 @@ fn frontmatter(mut brief: Brief, lines: Vec<str>) -> u64 {
     }
     if regenerate is .Some(command) {
         let text = command.as_str() ?? ""
-        if text.trim().is_empty() || text.contains("\0") { brief.defects.push("regenerate is a nonempty command line") }
+        if crew.readgate.trim_space(text).is_empty() || text.contains("\0") { brief.defects.push("regenerate is a nonempty command line") }
         if text.contains("\"") || text.contains("'") || text.contains("\\") {
             brief.defects.push("regenerate is split on whitespace and run without a shell: quotes and backslashes are refused")
         }
@@ -388,7 +401,7 @@ fn read_body(mut brief: Brief, body: str, offset: u64) {
     let context: Vec<str> = []
     let has_ask = false
     for section in sections(lines) {
-        let key = section.lines[0].trim()
+        let key = crew.readgate.trim_space(section.lines[0])
         let first = !names.contains(key)
         if first { names.push(key.clone()) } else { once(mut repeated, key) }
         if key == "## The ask" { has_ask = true }
@@ -406,12 +419,12 @@ fn read_body(mut brief: Brief, body: str, offset: u64) {
     }
     for line in lines {
         if heading(line.clone()) { break }
-        if !line.trim().is_empty() { brief.defects.push("the body holds only ## The ask and ## Context: $line") }
+        if !crew.readgate.trim_space(line).is_empty() { brief.defects.push("the body holds only ## The ask and ## Context: $line") }
     }
     for name in names {
         if name == "## The ask" || name == "## Context" { continue }
         for line in lines {
-            if line.trim() == name {
+            if crew.readgate.trim_space(line) == name {
                 brief.defects.push("the body holds only ## The ask and ## Context: $line")
                 break
             }
@@ -429,14 +442,14 @@ fn read_body(mut brief: Brief, body: str, offset: u64) {
         }
         if !any { brief.defects.push("the body has no ## The ask; quote the operator's words there") }
         for line in ask {
-            if !line.trim().is_empty() && quoted(line.clone()).is_none() {
+            if !crew.readgate.trim_space(line).is_empty() && quoted(line.clone()).is_none() {
                 brief.defects.push("## The ask quotes the source: every line starts with >: $line")
             }
         }
     }
     let has_item = false
     for line in context {
-        if line.trim().is_empty() { continue }
+        if crew.readgate.trim_space(line).is_empty() { continue }
         let at = leading_spaces(line.clone())
         if at <= 3 && at + 1 < line.len() && (line.byte(at) == '-' || line.byte(at) == '*') && line.byte(at + 1) == ' ' { has_item = true }
         if pointers(line.clone()) is .None {

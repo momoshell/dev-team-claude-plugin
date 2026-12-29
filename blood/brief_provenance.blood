@@ -14,9 +14,9 @@ pub struct Scan {
 fn typed_line(line: str) -> bool {
     let parts = line.split("\"promptSource\"")
     for i in 1..parts.len() {
-        let rest = parts[i].trim()
+        let rest = crew.readgate.trim_space(parts[i].clone())
         if !rest.starts_with(":") { continue }
-        let after = rest[1..rest.len()].trim()
+        let after = crew.readgate.trim_space(rest[1..rest.len()].clone())
         if after.starts_with("\"typed\"") || after.starts_with("\"queued\"") { return true }
     }
     false

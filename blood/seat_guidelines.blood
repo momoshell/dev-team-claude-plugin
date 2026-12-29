@@ -1,0 +1,55 @@
+/// The reviewer do-not-flag list, chosen as `load-guidelines.mjs` chooses it, over file observations
+/// the caller made: nothing here reads the disk. Paths are absolute.
+namespace crew.seat_guidelines
+
+/// A path that exists. `text` is `.None` for a directory or a file that could not be read, and
+/// `error` then says why the read failed; it is empty otherwise.
+pub struct Seen {
+    pub path: str
+    pub text: Option<str>
+    pub error: str
+}
+
+pub struct Loaded {
+    pub text: str
+    /// `.None` when no list was found.
+    pub source: Option<str>
+}
+
+/// The chosen list could not be read.
+pub struct Unreadable {
+    pub path: str
+    pub error: str
+}
+
+pub fn empty_statement() -> str {
+    "no reviewer guidelines were loaded: neither crew/guidelines/review-do-not-flag.md in the repository under review nor the skill's references/do-not-flag.md was found. Treat the do-not-flag list as empty and state that blind spot in the review; it is never a clear.\n"
+}
+
+fn find(world: Vec<Seen>, path: str) -> Option<u64> {
+    for i in 0..world.len() {
+        if world[i].path == path { return .Some(i) }
+    }
+    .None
+}
+
+/// The nearest ancestor of `cwd` holding the override list and a `.git` entry or `package.json`.
+fn walk_up(cwd: str, world: Vec<Seen>) -> Option<str> {
+    let dir = crew.seat_memory.normalize(cwd)
+    loop {
+        let base = if dir == "/" { "" } else { dir.clone() }
+        let list = "$base/crew/guidelines/review-do-not-flag.md"
+        if find(world, list).is_some() && (find(world, "$base/.git").is_some() || find(world, "$base/package.json").is_some()) { return .Some(list) }
+        if dir == "/" { return .None }
+        dir = crew.seat_prompt.dirname(dir)
+    }
+}
+
+pub fn load(cwd: str, bundled: str, world: Vec<Seen>) -> Loaded fails { Unreadable } {
+    let chosen = walk_up(cwd, world)
+    if chosen.is_none() && find(world, bundled).is_some() { chosen = .Some(bundled.clone()) }
+    let .Some(path) = chosen else { return Loaded { text: empty_statement(), source: .None } }
+    let .Some(i) = find(world, path) else { fail Unreadable { path: path.clone(), error: "" } }
+    let .Some(text) = world[i].text.clone() else { fail Unreadable { path: path.clone(), error: world[i].error.clone() } }
+    Loaded { text: text.clone(), source: .Some(path.clone()) }
+}

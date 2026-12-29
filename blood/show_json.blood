@@ -1,7 +1,8 @@
-/// JSON as `JSON.parse` then `JSON.stringify` see it, for what `crew show` reads and prints: array
-/// index keys first, a repeated key in its first place with its last value, numbers in JavaScript's
-/// spelling, and lone surrogates kept. A lone surrogate is held as U+FDD0 and four hex digits, which
-/// `plain` turns into U+FFFD for text and `compact` and `pretty` into its escape.
+/// JSON as `JSON.parse` then `JSON.stringify` see it, for what `crew show` reads and prints and for
+/// the seat prompts and return checks: array index keys first, a repeated key in its first place with
+/// its last value, numbers in JavaScript's spelling, and lone surrogates kept. A lone surrogate is held
+/// as U+FDD0 and four hex digits, which `plain` turns into U+FFFD for text and `compact` and `pretty`
+/// into its escape.
 namespace crew.show_json
 
 /// The text is not JSON.
@@ -13,14 +14,34 @@ const MARK: u32 = 64976
 
 // shortcut: values nested deeper than `std.json` reads (256) are refused; `JSON.parse` has no bound.
 pub fn parse(text: str) -> std.json.Value fails { Bad } {
+    read(text, false, 256)?
+}
+
+/// `parse` for a seat's return: an overflowing number stays a number, held as
+/// `1e400` or `-1e400`, which `record_json.encode` writes as `null`. Malformed text fails with the
+/// message `JSON.parse` gives, which a repair prompt carries to the seat.
+// shortcut: 256 levels is the cap of `std.json`, so a deeper return is refused
+// even where Node would read it; lift it when the toolchain does.
+pub fn parse_seat(text: str) -> std.json.Value fails { Bad } {
+    read(text, true, 256)?
+}
+
+fn read(text: str, keep: bool, depth: u64) -> std.json.Value fails { Bad } {
     let out = std.bytes.Bytes.new()
-    let at = value(text, blank_end(text, 0), mut out)?
-    if blank_end(text, at) != text.len() { fail bad(at) }
-    try {
-        std.json.decode_value_bytes(out.view_of(), 256)?
-    } catch {
-        std.json.Bad { .. } => { fail bad(0) },
+    scan(text, keep, mut out) catch {
+        Bad { message } => { fail Bad { message: if keep { json_fault(text) } else { message.clone() } } },
     }
+    try {
+        std.json.decode_value_bytes(out.view_of(), depth)?
+    } catch {
+        std.json.Bad { .. } => { fail Bad { message: "JSON is nested deeper than $depth levels" } },
+    }
+}
+
+/// Writes the whole of `text` to `out` in its canonical spelling.
+fn scan(text: str, keep: bool, mut out: std.bytes.Bytes) fails { Bad } {
+    let at = value(text, blank_end(text, 0), keep, mut out)?
+    if blank_end(text, at) != text.len() { fail bad(at) }
 }
 
 fn bad(at: u64) -> Bad {
@@ -40,10 +61,10 @@ fn next_is(text: str, at: u64, want: u8) -> bool {
 }
 
 /// Writes the value at `at` to `out` in its canonical spelling and returns where it ends.
-fn value(text: str, at: u64, mut out: std.bytes.Bytes) -> u64 fails { Bad } {
+fn value(text: str, at: u64, keep: bool, mut out: std.bytes.Bytes) -> u64 fails { Bad } {
     if at >= text.len() { fail bad(at) }
     let first = text.byte(at)
-    if first == '{' { return object(text, at, mut out)? }
+    if first == '{' { return object(text, at, keep, mut out)? }
     if first == '[' {
         out.push_str("[")
         let i = blank_end(text, at + 1)
@@ -54,7 +75,7 @@ fn value(text: str, at: u64, mut out: std.bytes.Bytes) -> u64 fails { Bad } {
                 out.push_str(",")
                 i = blank_end(text, i + 1)
             }
-            i = blank_end(text, value(text, i, mut out)?)
+            i = blank_end(text, value(text, i, keep, mut out)?)
             comma = true
         }
         out.push_str("]")
@@ -73,7 +94,7 @@ fn value(text: str, at: u64, mut out: std.bytes.Bytes) -> u64 fails { Bad } {
             return at + word.len()
         }
     }
-    number(text, at, mut out)?
+    number(text, at, keep, mut out)?
 }
 
 struct Member {
@@ -81,7 +102,7 @@ struct Member {
     text: str
 }
 
-fn object(text: str, at: u64, mut out: std.bytes.Bytes) -> u64 fails { Bad } {
+fn object(text: str, at: u64, keep: bool, mut out: std.bytes.Bytes) -> u64 fails { Bad } {
     let members: Vec<Member> = []
     let places: Map<str, u64> = Map.new()
     let i = blank_end(text, at + 1)
@@ -96,7 +117,7 @@ fn object(text: str, at: u64, mut out: std.bytes.Bytes) -> u64 fails { Bad } {
         i = blank_end(text, string(text, i, mut key)?)
         if !next_is(text, i, ':') { fail bad(i) }
         let one = std.bytes.Bytes.new()
-        i = blank_end(text, value(text, blank_end(text, i + 1), mut one)?)
+        i = blank_end(text, value(text, blank_end(text, i + 1), keep, mut one)?)
         let written = std.sys.decode_utf8_lossy(one.view_of().to_vec())
         if places.lookup(key) is .Some(place) {
             members[place] = Member { key: key.clone(), text: written }
@@ -254,7 +275,7 @@ fn digits_end(text: str, from: u64) -> u64 {
     at
 }
 
-fn number(text: str, at: u64, mut out: std.bytes.Bytes) -> u64 fails { Bad } {
+fn number(text: str, at: u64, keep: bool, mut out: std.bytes.Bytes) -> u64 fails { Bad } {
     let i = at
     if next_is(text, i, '-') { i += 1 }
     let whole = digits_end(text, i)
@@ -275,7 +296,12 @@ fn number(text: str, at: u64, mut out: std.bytes.Bytes) -> u64 fails { Bad } {
     let n = try { std.num.parse_f64(text[at..i].clone())? } catch {
         std.Malformed { .. } => { fail bad(at) },
     }
-    out.push_str(spell(n))
+    let spelled = spell(n)
+    if keep && spelled == "null" {
+        out.push_str(if text.byte(at) == '-' { "-1e400" } else { "1e400" })
+    } else {
+        out.push_str(spelled)
+    }
     i
 }
 

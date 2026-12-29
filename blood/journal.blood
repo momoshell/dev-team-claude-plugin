@@ -104,7 +104,7 @@ pub fn read(dir: str) -> Read needs { std.sys.Fs } {
     let out = Read { rows: [], skipped: 0, lines: [], first_skipped: .None, error: .None }
     try {
         if !crew.lane_core.within(dir, path) {
-            let _ = std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?
+            let _ = std.sys.Fs.stat(crew.lane_core.real(path)?)?
             out.error = .Some("task journal resolves outside the lane")
             return out
         }

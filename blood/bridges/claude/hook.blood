@@ -96,7 +96,7 @@ fn seat_pid() -> Option<u64> needs { std.sys.Env } {
 
 pub fn real(path: str) -> Option<str> needs { std.sys.Fs } {
     try {
-        .Some(std.sys.Fs.resolve(path)?)
+        .Some(crew.lane_core.real(path)?)
     } catch {
         std.sys.IoError { .. } => .None,
     }

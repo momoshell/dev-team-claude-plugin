@@ -132,7 +132,7 @@ test "a build turn ends the recheck and its scope" {
         assert check(.Null, "sh ../setup.sh", "$root/work")?.status == "green"
         let lane = crew.lean_turn.Lane { spec: std.json.Value.parse("{}")?, root: "", id: "lane", cwd: "$root/work", task_dir: "$root/task", tier: "build", journal: "$root/task/journal.jsonl" }
         let checkout = crew.publish.Checkout { cwd: "$root/work", task_dir: "$root/task", branch: "lane", base: "trunk" }
-        let run = Run { lane, checkout, feedback: [], asked: [], predicted: true, rechecking: true, recheck_review: std.json.Value.parse("{\"onto\":\"o\"}")? }
+        let run = Run { lane, checkout, start: crew.publish.head(checkout) ?? "", feedback: [], asked: [], predicted: true, rechecking: true, recheck_review: std.json.Value.parse("{\"onto\":\"o\"}")? }
         // No seat is configured, so each turn fails after its pass began.
         let build_failed = try {
             let _ = build(mut run)?

@@ -495,7 +495,8 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
     let checks: Vec<Check> = []
     let last_error = ""
     let unread = true
-    let reported = ""
+    // No reading was reported yet; one with no checks is reported too.
+    let reported = "unread"
     loop {
         let polled = (std.sys.Clock.now() - began) / 1000000
         if polled >= timeout_ms { break }

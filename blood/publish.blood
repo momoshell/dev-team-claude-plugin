@@ -262,14 +262,17 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
         if ahead != .Some("0") && after != onto && read(at, ["rev-list", "--count", "$onto..$after"]) != ahead { return not_rebased(.RunnerThrew, "the rebase dropped a lane commit") }
         return .Onto { head: after, onto: onto.clone() }
     }
-    let listed = git(at, ["diff", "--name-only", "--diff-filter=U"])
+    let listed = git(at, ["diff", "--name-only", "-z", "--diff-filter=U"])
     let _ = git(at, ["rebase", "--abort"])
     // A rebase that finished and still reported failure leaves nothing to abort: put the branch back.
     if head(at) != .Some(before.clone()) && clean(at) && !busy(at) && read(at, ["symbolic-ref", "--short", "HEAD"]) == .Some(at.branch.clone()) {
         let _ = git(at, ["reset", "--quiet", "--keep", before.clone()])
     }
     if head(at) != .Some(before.clone()) || !clean(at) { return not_rebased(.RunnerThrew, "cleanup-unproven") }
-    if listed.status == "green" && !listed.stdout.trim().is_empty() { return not_rebased(.RebaseConflict, listed.stdout.trim().clone()) }
+    // One path to a line, without the quotes git puts around an unusual name.
+    let conflicts: Vec<str> = []
+    for path in listed.stdout.split("\0") { if !path.is_empty() { conflicts.push(path.clone()) } }
+    if listed.status == "green" && !conflicts.is_empty() { return not_rebased(.RebaseConflict, std.text.join(conflicts, "\n")) }
     not_rebased(.FetchFailed, out.stderr.trim().clone())
 }
 

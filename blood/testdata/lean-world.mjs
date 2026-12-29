@@ -309,7 +309,7 @@ for (const [project, reason] of [[undefined, 'not-onboarded'], [unstamped, 'not-
 }
 
 // The scenarios that guard one of this step's stops or rows. The others belong to earlier steps.
-const OWNED_LANES = ['pr', 'moved-base', 'conflict', 'conflict-escalate', 'resolved', 'resolved-escalate', 'resolved-silent', 'late-base', 'late-conflict', 'late-lock', 'late-lock-red', 'absorbed', 'taken', 'other-base']
+const OWNED_LANES = ['pr', 'moved-base', 'conflict', 'conflict-escalate', 'resolved', 'resolved-escalate', 'resolved-silent', 'resolved-gap', 'late-base', 'late-conflict', 'late-lock', 'late-lock-red', 'absorbed', 'taken', 'other-base']
 // The rows, stage names and stops this step owns are Node's on the same scenario. Allowed
 // differences, each removed by `owned` and no other:
 // - `sleep_credited_s`: Node credits host suspension to a CI wait; Blood does not measure it.
@@ -372,8 +372,8 @@ const LANES = [
   ['conflict-escalate', 'rebase-conflict', 'planner builder builder'],
   ['resolved-escalate', 'seat-escalated', 'planner builder builder'],
   ['resolved-silent', null, 'planner builder builder builder builder reviewer'],
-  // Node consults the lead here, so this one is not compared.
-  ['resolved-gap', 'lead-unavailable', 'planner builder builder'],
+  // A gap over a finished rebase is the lead's to rule on, and the stop names the lead's decision.
+  ['resolved-gap', 'lead-escalated', 'planner builder builder lead'],
   ['symlink', null, 'planner builder builder reviewer'],
   ['symlink-kept', 'no-progress', 'planner builder builder'],
   ['late-base', null, 'planner builder reviewer'],

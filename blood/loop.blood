@@ -10,7 +10,7 @@ pub const DEFAULT_ROUNDS: u64 = 2
 /// build; `Fetch` and `Rebase` carry the same names after the commit.
 @derive(Copy, std.Eq, std.Hash, std.Show)
 pub enum Stage {
-    Plan, BaseFetch, BaseRebase, Build, FastCheck, Proof, Suite, Review, SecondReview, OutwardCheck, Lead,
+    Plan, BaseFetch, BaseRebase, Build, FastCheck, Proof, Suite, Review, SecondReview, OutwardCheck,
     Commit, Fetch, Rebase, Recheck, Publish, Ci,
 }
 
@@ -30,7 +30,7 @@ pub enum Event {
 pub enum Stop {
     LeadUnavailable, SeatUnmeasured, AuthenticationFailed, SeatEscalated, EnvelopeRefused, NoProgress,
     HeadMoved, PathsUnmeasured, DirtyWorktree, BaseRed, RebaseConflict, CommitFailed, FetchFailed,
-    PushFailed, PrFailed, RunnerThrew,
+    PushFailed, PrFailed, RunnerThrew, RoundBound, LeadRefused, LeadEscalated,
 }
 
 pub fn Stop.reason(why: Stop) -> str {
@@ -51,12 +51,11 @@ pub fn Stop.reason(why: Stop) -> str {
         .PushFailed => "push-unmeasured",
         .PrFailed => "pr-unmeasured",
         .RunnerThrew => "runner-threw",
+        .RoundBound => "round-bound",
+        .LeadRefused => "lead-refused",
+        .LeadEscalated => "lead-escalated",
     }
 }
-
-/// The seat a stage gives a turn to.
-@derive(Copy, std.Eq, std.Hash, std.Show)
-pub enum Seat { Planner, Builder, Reviewer }
 
 /// One row of the stage table.
 pub struct Row {
@@ -68,22 +67,20 @@ pub struct Row {
     /// Where a rework goes; `.None` when the stage cannot ask for one.
     pub rework: Option<Stage>
     pub stops: Vec<Stop>
-    /// The seat whose logical round this stage spends.
-    pub seat: Option<Seat>
     /// False for a step that is not ported: it says so and passes.
     pub ported: bool
 }
 
-fn row(stage: Stage, name: str, next: Option<Stage>, rework: Option<Stage>, stops: Vec<Stop>, seat: Option<Seat>) -> Row {
-    Row { stage, name: name.clone(), next, rework, stops: stops.clone(), seat, ported: true }
+fn row(stage: Stage, name: str, next: Option<Stage>, rework: Option<Stage>, stops: Vec<Stop>) -> Row {
+    Row { stage, name: name.clone(), next, rework, stops: stops.clone(), ported: true }
 }
 
 fn unported(stage: Stage, name: str, next: Option<Stage>) -> Row {
-    Row { stage, name: name.clone(), next, rework: .None, stops: [], seat: .None, ported: false }
+    Row { stage, name: name.clone(), next, rework: .None, stops: [], ported: false }
 }
 
 fn seat_stops(more: Vec<Stop>) -> Vec<Stop> {
-    let out: Vec<Stop> = [.LeadUnavailable, .SeatUnmeasured, .AuthenticationFailed, .SeatEscalated, .EnvelopeRefused, .NoProgress, .RunnerThrew]
+    let out: Vec<Stop> = [.LeadUnavailable, .LeadRefused, .LeadEscalated, .SeatUnmeasured, .AuthenticationFailed, .SeatEscalated, .EnvelopeRefused, .NoProgress, .RunnerThrew]
     for stop in more { out.push(stop) }
     out
 }
@@ -91,22 +88,21 @@ fn seat_stops(more: Vec<Stop>) -> Vec<Stop> {
 /// The stage table.
 pub fn table() -> Vec<Row> {
     [
-        row(.Plan, "plan", .Some(.BaseFetch), .None, seat_stops([]), .Some(.Planner)),
-        row(.BaseFetch, "fetch", .Some(.BaseRebase), .None, [.FetchFailed, .RunnerThrew], .None),
-        row(.BaseRebase, "rebase", .Some(.Build), .None, [.FetchFailed, .RebaseConflict, .DirtyWorktree, .RunnerThrew], .None),
-        row(.Build, "build", .Some(.FastCheck), .Some(.Build), seat_stops([.HeadMoved, .PathsUnmeasured, .DirtyWorktree]), .Some(.Builder)),
-        row(.FastCheck, "fast-check", .Some(.Proof), .Some(.Build), [.BaseRed, .NoProgress, .RunnerThrew], .None),
+        row(.Plan, "plan", .Some(.BaseFetch), .None, seat_stops([])),
+        row(.BaseFetch, "fetch", .Some(.BaseRebase), .None, [.FetchFailed, .RunnerThrew]),
+        row(.BaseRebase, "rebase", .Some(.Build), .None, [.FetchFailed, .RebaseConflict, .DirtyWorktree, .RunnerThrew]),
+        row(.Build, "build", .Some(.FastCheck), .Some(.Build), seat_stops([.HeadMoved, .PathsUnmeasured, .DirtyWorktree, .RoundBound])),
+        row(.FastCheck, "fast-check", .Some(.Proof), .Some(.Build), [.BaseRed, .NoProgress, .RunnerThrew]),
         unported(.Proof, "proof", .Some(.Suite)),
         unported(.Suite, "suite", .Some(.Review)),
-        row(.Review, "review", .Some(.SecondReview), .Some(.Build), seat_stops([.PathsUnmeasured, .DirtyWorktree]), .Some(.Reviewer)),
-        unported(.SecondReview, "second-review", .Some(.OutwardCheck)),
-        unported(.OutwardCheck, "outward-check", .Some(.Lead)),
-        unported(.Lead, "lead", .Some(.Commit)),
-        row(.Commit, "commit", .Some(.Fetch), .None, [.PathsUnmeasured, .DirtyWorktree, .CommitFailed, .RunnerThrew], .None),
-        row(.Fetch, "fetch", .Some(.Rebase), .None, [.FetchFailed, .RunnerThrew], .None),
-        row(.Rebase, "rebase", .Some(.Recheck), .None, [.FetchFailed, .RebaseConflict, .DirtyWorktree, .PathsUnmeasured, .RunnerThrew], .None),
+        row(.Review, "review", .Some(.SecondReview), .Some(.Build), seat_stops([.PathsUnmeasured, .DirtyWorktree, .RoundBound])),
+        row(.SecondReview, "second-review", .Some(.OutwardCheck), .Some(.Build), seat_stops([.PathsUnmeasured, .DirtyWorktree, .RoundBound])),
+        unported(.OutwardCheck, "outward-check", .Some(.Commit)),
+        row(.Commit, "commit", .Some(.Fetch), .None, [.PathsUnmeasured, .DirtyWorktree, .CommitFailed, .RunnerThrew]),
+        row(.Fetch, "fetch", .Some(.Rebase), .None, [.FetchFailed, .RunnerThrew]),
+        row(.Rebase, "rebase", .Some(.Recheck), .None, [.FetchFailed, .RebaseConflict, .DirtyWorktree, .PathsUnmeasured, .RunnerThrew]),
         unported(.Recheck, "recheck", .Some(.Publish)),
-        row(.Publish, "publish", .Some(.Ci), .None, [.PushFailed, .PrFailed, .DirtyWorktree, .RunnerThrew], .None),
+        row(.Publish, "publish", .Some(.Ci), .None, [.PushFailed, .PrFailed, .DirtyWorktree, .RunnerThrew]),
         unported(.Ci, "ci", .None),
     ]
 }
@@ -119,14 +115,6 @@ pub fn find(rows: Vec<Row>, stage: Stage) -> u64 {
     rows.len()
 }
 
-/// The logical rounds each seat may spend.
-@derive(Copy)
-pub struct Rounds {
-    pub planner: u64 = 2
-    pub builder: u64 = 2
-    pub reviewer: u64 = 2
-}
-
 @derive(Copy, std.Eq, std.Hash, std.Show)
 pub enum Ending {
     Open
@@ -134,64 +122,47 @@ pub enum Ending {
     Stopped { why: Stop }
 }
 
-/// Where a run is: the stage it is in, the rounds spent, and how it ended.
+/// Where a run is: the stage it is in, whether its tier takes a second review, whether the first
+/// review of this batch asked for changes, and how it ended. The seats' rounds are `crew.lead`'s.
 @derive(Copy, std.Eq, std.Hash, std.Show)
 pub struct State {
     pub at: Stage
-    pub planned: u64
-    pub built: u64
-    pub reviewed: u64
+    pub judge: bool
+    pub owed: bool
     pub ending: Ending
 }
 
 /// A run about to take its first planner turn.
-pub fn start() -> State {
-    State { at: .Plan, planned: 1, built: 0, reviewed: 0, ending: .Open }
+pub fn start(judge: bool) -> State {
+    State { at: .Plan, judge, owed: false, ending: .Open }
 }
 
-fn stopped(state: State, why: Stop) -> State {
-    State { at: state.at, planned: state.planned, built: state.built, reviewed: state.reviewed, ending: .Stopped { why } }
-}
-
-/// Enters `stage`, spending its seat's round. A spent bound is where Node consults the lead.
-fn enter(rows: Vec<Row>, rounds: Rounds, state: State, stage: Stage) -> State {
-    let next = State { at: stage, planned: state.planned, built: state.built, reviewed: state.reviewed, ending: state.ending }
-    if rows[find(rows, stage)].seat is .Some(seat) {
-        match seat {
-            .Planner => {
-                if state.planned >= rounds.planner { return stopped(state, .LeadUnavailable) }
-                next.planned += 1
-            },
-            .Builder => {
-                if state.built >= rounds.builder { return stopped(state, .LeadUnavailable) }
-                next.built += 1
-            },
-            .Reviewer => {
-                if state.reviewed >= rounds.reviewer { return stopped(state, .LeadUnavailable) }
-                next.reviewed += 1
-            },
-        }
-    }
-    next
+fn to(state: State, stage: Stage, owed: bool) -> State {
+    State { at: stage, judge: state.judge, owed, ending: state.ending }
 }
 
 /// The state after `event`. `.None` when the run has ended, or the stage's row does not allow the
 /// event.
-pub fn step(rows: Vec<Row>, rounds: Rounds, state: State, event: Event) -> Option<State> {
+pub fn step(rows: Vec<Row>, state: State, event: Event) -> Option<State> {
     if state.ending != .Open { return .None }
     let at = find(rows, state.at)
     match event {
         .Passed => {
-            if rows[at].next is .Some(stage) { return .Some(enter(rows, rounds, state, stage)) }
-            .Some(State { at: state.at, planned: state.planned, built: state.built, reviewed: state.reviewed, ending: .Pr })
+            // The second review runs whatever the first found; the builder hears both after it.
+            if state.at == .SecondReview && state.owed { return .Some(to(state, .Build, false)) }
+            // Only tier judge takes the second review.
+            if state.at == .Review && !state.judge { return .Some(to(state, .OutwardCheck, false)) }
+            if rows[at].next is .Some(stage) { return .Some(to(state, stage, state.owed)) }
+            .Some(State { at: state.at, judge: state.judge, owed: state.owed, ending: .Pr })
         },
         .Rework => {
-            if rows[at].rework is .Some(stage) { return .Some(enter(rows, rounds, state, stage)) }
+            if state.at == .Review && state.judge { return .Some(to(state, .SecondReview, true)) }
+            if rows[at].rework is .Some(stage) { return .Some(to(state, stage, false)) }
             .None
         },
         .Failed { why } => {
             if !rows[at].stops.contains(why) { return .None }
-            .Some(stopped(state, why))
+            .Some(State { at: state.at, judge: state.judge, owed: state.owed, ending: .Stopped { why } })
         },
     }
 }

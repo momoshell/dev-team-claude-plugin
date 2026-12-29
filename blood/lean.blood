@@ -4,9 +4,6 @@ namespace crew.lean
 
 pub const USAGE: str = "usage: crew lean <spec.json>"
 
-/// Free builder turns for a builder that changed the worktree and has no plan gap (ADR-055 §12).
-const MAX_PROGRESS_TURNS: u64 = 6
-
 /// Node's `WORKTREE_SETUP_TIMEOUT_MS`.
 const SETUP_TIMEOUT_MS: u64 = 600000
 
@@ -35,13 +32,13 @@ pub fn refusal(spec: std.json.Value) -> Option<str> {
     for key in ["id", "cwd", "taskDir", "brief", "source", "branch", "base"] {
         if text(spec, key).is_empty() { return .Some("invalid spec: $key must be a nonempty string") }
     }
-    if text(spec, "tier") != "build" { return .Some("only tier build runs in the Blood loop, not \"${text(spec, "tier")}\"") }
+    if text(spec, "tier") != "build" && text(spec, "tier") != "judge" { return .Some("only tiers build and judge run in the Blood loop, not \"${text(spec, "tier")}\"") }
     let shape = text(spec, "shape")
     if shape == "finish" || crew.seat_value.has(spec, "finish") { return .Some("shape finish is not ported to the Blood loop") }
     if shape != "standard" { return .Some("unsupported shape \"$shape\"") }
     if crew.seat_value.has(spec, "resume") { return .Some("a paused run's continuation is not ported to the Blood loop") }
     if text(spec, "suiteGate") == "ci" { return .Some("suiteGate ci is not ported to the Blood loop") }
-    for key in ["fastChecks", "fastChecksTimeoutMs", "protectedPaths", "laneOverlapStop"] {
+    for key in ["fastChecks", "fastChecksTimeoutMs", "protectedPaths", "laneOverlapStop", "reviewPartLines"] {
         if crew.seat_value.has(spec, key) && !crew.onboard_record.valid_setting(key, at(spec, key)) { return .Some("invalid spec: $key is malformed") }
     }
     if crew.record_json.boolean(at(spec, "laneOverlapStop")) == .Some(true) { return .Some("laneOverlapStop is not ported to the Blood loop") }
@@ -94,26 +91,22 @@ struct Run {
     feedback: Vec<std.json.Value>
     /// Heard by the builder turns of this build stage only, ahead of `feedback`.
     asked: Vec<std.json.Value>
-    /// Escalations with no question, so that a repeat stops the lane.
-    failures: Vec<str>
-    /// The last review's open findings, whose must-fix ones the next review carries or closes.
-    findings: Vec<std.json.Value>
-    /// Every should-fix no review has closed, for the PR's Open points.
-    kept: Vec<std.json.Value> = []
+    ledger: crew.lead.Ledger = .{}
+    reviews: crew.review.Reviews = .{}
+    /// Whether the builder's last turn changed the worktree.
+    changed: bool = false
+    /// The builder's last return.
+    built: std.json.Value = .Null
+    /// The planner's last return.
+    drafted: std.json.Value = .Null
     /// The fast checks the last pass of them could not measure.
     gaps: Vec<str> = []
-    /// Free builder turns taken, over the whole lane.
-    progressed: u64 = 0
     /// Each red fast check with its output, so that a repeat stops the lane.
     reds: Vec<str> = []
     /// The builder's last turn, whose return file the PR names.
     build_turn: u64 = 0
-    /// The tree the last review read, which the next one compares with.
-    reviewed: str = ""
     purpose: str = ""
     how: str = ""
-    /// The tree the reviewer passed.
-    passed: str = ""
     sha: str = ""
     pr: str = ""
     observation: std.json.Value = .Null
@@ -168,111 +161,207 @@ fn ahead(id: str, summary: str, items: Vec<std.json.Value>) -> Vec<std.json.Valu
     out
 }
 
-/// Node's `protectedPaths`: exact files, and directory trees named with a trailing `/`.
-fn protected(spec: std.json.Value, files: Vec<str>) -> bool {
-    for entry in crew.seat_value.items(at(spec, "protectedPaths")) {
-        let guarded = crew.seat_value.str_of(entry) ?? ""
-        if guarded.is_empty() { continue }
-        for file in files {
-            let path = file.clone()
-            while path.starts_with("./") { path = path[2..path.len()].clone() }
-            if path == guarded || (guarded.ends_with("/") && (path.starts_with(guarded) || "$path/" == guarded)) { return true }
+/// Node's `protectedPaths`: the files that are exact entries or lie in trees named with a trailing `/`.
+fn protected(spec: std.json.Value, files: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for file in files {
+        let path = file.clone()
+        while path.starts_with("./") { path = path[2..path.len()].clone() }
+        for entry in crew.seat_value.items(at(spec, "protectedPaths")) {
+            let guarded = crew.seat_value.str_of(entry) ?? ""
+            if guarded.is_empty() { continue }
+            if path == guarded || (guarded.ends_with("/") && (path.starts_with(guarded) || "$path/" == guarded)) {
+                out.push(file.clone())
+                break
+            }
         }
     }
-    false
+    out
 }
 
-fn plan(mut run: Run) -> crew.r#loop.Event
+fn copies(all: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for one in all { out.push(one.clone()) }
+    out
+}
+
+/// Gives the planner its turn in `stage`, inside its round bound, and adopts the plan it returns.
+fn planned(mut run: Run, stage: str, told: Vec<std.json.Value>) -> crew.r#loop.Event
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
 fails { std.sys.IoError, crew.lean_turn.Unseated } {
-    let got = crew.lean_turn.turn(mut run.lane, "plan", "planner", crew.record_json.object(base_request(run)), .None)?
+    let feedback = copies(told)
+    while run.ledger.planner.spent() {
+        let held = crew.lead.Held { role: "planner", reason: "round-bound", last: run.drafted.clone() }
+        match crew.lead.consult(mut run.lane, mut run.ledger, held, copies(feedback), false, run.plan_path)? {
+            .Halt { why, observation } => {
+                run.observation = observation.clone()
+                return failed(why)
+            },
+            .Bounce { summary, .. } => { feedback = crew.lead.bounce(mut run.lane, mut run.ledger, "planner", summary, feedback) },
+            .Accept => { crew.lead.widen(mut run.ledger, "planner") },
+        }
+    }
+    run.ledger.take("planner")
+    let request: Vec<(str, std.json.Value)> = [("brief", string(text(run.lane.spec, "brief"))), ("planPath", string(run.plan_path)), ("feedback", std.json.Value.List { items: copies(feedback).items })].to_vec()
+    if stage != "plan" { crew.lean_turn.row(mut run.lane, "stage-start", .Some(stage.clone()), []) }
+    let got = crew.lean_turn.turn(mut run.lane, stage, "planner", crew.record_json.object(request), .None)?
+    if stage != "plan" { crew.lean_turn.row(mut run.lane, "stage-end", .Some(stage.clone()), [("outcome", object([("status", string(if got.stop.is_some() { "stopped" } else { "done" }))].to_vec()))].to_vec()) }
     if got.stop is .Some(why) {
         run.observation = got.observation.clone()
         return failed(why)
     }
     let .Some(envelope) = got.envelope else { return failed(.RunnerThrew) }
+    run.drafted = envelope.clone()
     if text(envelope, "status") != "done" {
         run.observation = held("planner", envelope)
         return failed(.SeatEscalated)
     }
+    if stage == "replan" { crew.lead.clear_rulings(mut run.lane, mut run.ledger) }
     let details = details_of(envelope)
-    let planned = text(details, "plan_path")
-    run.plan_path = if planned.is_empty() { planned } else { crew.lean_turn.planned_path(run.lane.task_dir, planned) }
+    let named = text(details, "plan_path")
+    run.plan_path = if named.is_empty() { named } else { crew.lean_turn.planned_path(run.lane.task_dir, named) }
     run.purpose = text(envelope, "summary")
     run.subject = text(details, "subject")
     let files: Vec<str> = []
     for one in crew.seat_value.items(at(details, "files_in_scope")) {
         if crew.seat_value.str_of(one) is .Some(file) { files.push(file.clone()) }
     }
-    let raises = crew.seat_value.truthy(at(details, "judge")) || protected(run.lane.spec, files)
+    let guarded = protected(run.lane.spec, files)
     run.files = .Some(files)
     run.tests = at(details, "tests")
-    // A raise to tier judge needs the second review, which is not ported.
-    if raises {
-        run.observation = crew.record_json.object([("raise", string("judge")), ("judge", at(details, "judge"))].to_vec())
+    let raised: Option<std.json.Value> = .None
+    if crew.seat_value.truthy(at(details, "judge")) {
+        raised = crew.review.raise(mut run.lane, mut run.ledger, "planner-judge", [("judge", at(details, "judge"))].to_vec(), "judge")
+    }
+    if raised.is_none() && guarded.len() > 0 {
+        raised = crew.review.raise(mut run.lane, mut run.ledger, "protected-path", [("paths", listed(guarded))].to_vec(), "judge")
+    }
+    if raised is .Some(seen) {
+        run.observation = seen.clone()
         return failed(.SeatUnmeasured)
     }
     .Passed
 }
 
+/// What the builder's `done` return, or one the lead accepts, leaves for the PR.
+fn adopt(mut run: Run, envelope: std.json.Value) {
+    let details = details_of(envelope)
+    run.asked = []
+    run.notes = text(details, "notes")
+    run.how = text(details, "summary")
+    run.report = crew.record_json.object([("tests", at(details, "tests")), ("notes", at(details, "notes"))].to_vec())
+}
+
+/// What this turn and earlier ones sent the builder.
+fn owed(run: Run) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for item in run.asked { out.push(item.clone()) }
+    for item in run.feedback { out.push(item.clone()) }
+    out
+}
+
 fn build(mut run: Run) -> crew.r#loop.Event
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
 fails { std.sys.IoError, crew.lean_turn.Unseated } {
+    // As Node, no build follows a spent reserve: no review is left to read it.
+    if run.reviews.reserve_spent && run.ledger.reviewer.spent() {
+        run.observation = object([("role", string("reviewer")), ("reason", string("round-bound")), ("findings", std.json.Value.List { items: copies(run.reviews.reviewer.findings).items }), ("feedback", std.json.Value.List { items: copies(run.feedback).items })].to_vec())
+        return failed(.RoundBound)
+    }
+    let free = false
     loop {
-        let .Some(head) = crew.publish.head(run.checkout) else { return failed(.HeadMoved) }
-        let before = crew.publish.snapshot(run.checkout)
-        let request = base_request(run)
-        request.push(("testsRequired", .Bool { value: crew.seat_value.items(run.tests).len() > 0 }))
-        let scope: Vec<std.json.Value> = []
-        if run.files is .Some(files) { for file in files { scope.push(string(file)) } }
-        request.push(("filesInScope", std.json.Value.List { items: scope.items }))
-        let files: Option<Vec<str>> = .None
-        if run.files is .Some(named) { files = .Some(named.clone()) }
-        let got = crew.lean_turn.turn(mut run.lane, "build", "builder", crew.record_json.object(request), files)?
-        run.build_turn = run.lane.turns
-        if got.stop is .Some(why) {
-            run.observation = got.observation.clone()
-            return failed(why)
-        }
-        let .Some(envelope) = got.envelope else { return failed(.RunnerThrew) }
-        if crew.publish.head(run.checkout) != .Some(head.clone()) {
-            run.observation = moved(head, run.checkout)
-            return failed(.HeadMoved)
-        }
-        let after = crew.publish.snapshot(run.checkout)
-        let .Some(tree) = after else {
-            run.observation = object([("role", string("builder")), ("detail", string("the worktree could not be read"))].to_vec())
-            return failed(.PathsUnmeasured)
-        }
-        let details = details_of(envelope)
-        let status = text(envelope, "status")
-        if status == "done" {
-            run.asked = []
-            run.notes = text(details, "notes")
-            run.how = text(details, "summary")
-            run.report = crew.record_json.object([("tests", at(details, "tests")), ("notes", at(details, "notes"))].to_vec())
-            return .Passed
-        }
-        if status == "insufficient" && !crew.seat_value.truthy(at(details, "gap")) && before != .Some(tree.clone()) && run.progressed < MAX_PROGRESS_TURNS {
-            run.progressed += 1
-            run.asked = ahead("builder-continue", "Continue the unfinished work: ${text(details, "summary")}", run.asked)
-            crew.lean_turn.row(mut run.lane, "builder-continue", .Some("build"), [("id", string(text(envelope, "id"))), ("progressTurns", std.json.Value.from_u64(run.progressed))].to_vec())
-            continue
-        }
-        // Node's retry spends a builder round, and the same escalation twice is no progress.
-        if status == "escalate" && !crew.seat_value.truthy(at(details, "question")) {
-            let seen = std.json.encode(details)
-            if run.failures.contains(seen) {
-                run.observation = held("builder", envelope)
+        let why: str = "round-bound"
+        let envelope: std.json.Value = .Null
+        let progressed = false
+        if !free && run.ledger.builder.spent() {
+            progressed = run.changed && !run.ledger.refunded
+        } else {
+            if !free { run.ledger.take("builder") }
+            free = false
+            run.changed = false
+            run.ledger.refunded = false
+            let .Some(head) = crew.publish.head(run.checkout) else { return failed(.HeadMoved) }
+            let before = crew.publish.snapshot(run.checkout)
+            let sent: Vec<std.json.Value> = []
+            for item in crew.review.group_split(owed(run)) { if text(item, "severity") != "consider" { sent.push(item.clone()) } }
+            for item in crew.lead.ruling_items(run.ledger) { sent.push(item.clone()) }
+            let request = base_request(run)
+            crew.record_json.put(mut request, "feedback", std.json.Value.List { items: sent.items })
+            request.push(("testsRequired", .Bool { value: crew.seat_value.items(run.tests).len() > 0 }))
+            let scope: Vec<std.json.Value> = []
+            if run.files is .Some(files) { for file in files { scope.push(string(file)) } }
+            request.push(("filesInScope", std.json.Value.List { items: scope.items }))
+            let files: Option<Vec<str>> = .None
+            if run.files is .Some(named) { files = .Some(named.clone()) }
+            let got = crew.lean_turn.turn(mut run.lane, "build", "builder", crew.record_json.object(request), files)?
+            run.build_turn = run.lane.turns
+            if got.stop is .Some(stop) {
+                run.observation = got.observation.clone()
+                return failed(stop)
+            }
+            let .Some(returned) = got.envelope else { return failed(.RunnerThrew) }
+            if crew.publish.head(run.checkout) != .Some(head.clone()) {
+                run.observation = moved(head, run.checkout)
+                return failed(.HeadMoved)
+            }
+            let .Some(tree) = crew.publish.snapshot(run.checkout) else {
+                run.observation = object([("role", string("builder")), ("detail", string("the worktree could not be read"))].to_vec())
+                return failed(.PathsUnmeasured)
+            }
+            run.changed = before != .Some(tree.clone())
+            run.built = returned.clone()
+            let details = details_of(returned)
+            let status = text(returned, "status")
+            if status == "done" {
+                adopt(mut run, returned)
+                return .Passed
+            }
+            if status == "insufficient" && !crew.seat_value.truthy(at(details, "gap")) && run.changed && run.ledger.progressed < crew.lead.MAX_PROGRESS_TURNS {
+                run.ledger.progressed += 1
+                run.asked = ahead("builder-continue", "Continue the unfinished work: ${text(details, "summary")}", run.asked)
+                crew.lean_turn.row(mut run.lane, "builder-continue", .Some("build"), [("id", string(text(returned, "id"))), ("progressTurns", std.json.Value.from_u64(run.ledger.progressed))].to_vec())
+                free = true
+                continue
+            }
+            if run.ledger.repeats("builder", returned) {
+                run.observation = held("builder", returned)
                 return failed(.NoProgress)
             }
-            run.failures.push(seen)
-            run.asked = ahead("escalate-no-question", "Name the decision needed from the operator in details.question.", run.asked)
-            return .Rework
+            // Node's retry spends a builder round.
+            if status == "escalate" && !crew.seat_value.truthy(at(details, "question")) {
+                run.asked = ahead("escalate-no-question", "Name the decision needed from the operator in details.question.", run.asked)
+                continue
+            }
+            why = status
+            envelope = returned.clone()
+            progressed = run.changed
         }
-        // Node would consult the lead here.
-        run.observation = held("builder", envelope)
-        return failed(.LeadUnavailable)
+        let blocked = crew.lead.Held { role: "builder", reason: why.clone(), envelope: envelope.clone(), last: run.built.clone(), reviewer: copies(run.reviews.reviewer.findings), tech: copies(run.reviews.tech.findings) }
+        match crew.lead.consult(mut run.lane, mut run.ledger, blocked, owed(run), progressed, run.plan_path)? {
+            .Halt { why, observation } => {
+                run.observation = observation.clone()
+                return failed(why)
+            },
+            .Accept => {
+                adopt(mut run, envelope)
+                return .Passed
+            },
+            .Bounce { target, summary } => {
+                if target == "planner" {
+                    run.ledger.grant("planner")
+                    let shown = if envelope.is_null() { run.built.clone() } else { envelope.clone() }
+                    let gap = object([("id", string("plan-gap")), ("role", string("builder")), ("envelope", shown), ("lead", string(summary))].to_vec())
+                    let revised = planned(mut run, "replan", [gap].to_vec())?
+                    if revised != .Passed { return revised }
+                    let next: Vec<std.json.Value> = [object([("id", string("plan-revised")), ("summary", string("The planner revised the plan at plan_path: continue on the revised plan.")), ("plan_path", string(run.plan_path))].to_vec())].to_vec()
+                    for item in run.asked { next.push(item.clone()) }
+                    run.asked = next
+                    crew.lead.widen(mut run.ledger, "builder")
+                } else {
+                    let _ = crew.lead.bounce(mut run.lane, mut run.ledger, "builder", summary, [])
+                }
+            },
+        }
     }
     failed(.RunnerThrew)
 }
@@ -400,75 +489,57 @@ fails { std.sys.IoError } {
     .Passed
 }
 
-fn review(mut run: Run) -> crew.r#loop.Event
+/// One seat's part of a review batch. The reviewer's also checks the tree the whole batch reads, and
+/// the batch's last decides the round bound.
+fn review(mut run: Run, role: str) -> crew.r#loop.Event
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
 fails { std.sys.IoError, crew.lean_turn.Unseated } {
-    let .Some(tree) = crew.publish.snapshot(run.checkout) else { return failed(.PathsUnmeasured) }
-    let request = base_request(run)
+    let .Some(tree) = crew.publish.snapshot(run.checkout) else {
+        run.observation = object([("detail", string("the lane tree could not be read"))].to_vec())
+        return failed(.PathsUnmeasured)
+    }
+    let .Some(paths) = crew.publish.changed(run.checkout, tree) else {
+        run.observation = object([("detail", string("the changed paths could not be read"))].to_vec())
+        return failed(.PathsUnmeasured)
+    }
+    if role == "reviewer" {
+        // The build may have left its planned scope: a protected path it changed raises the tier.
+        let guarded = protected(run.lane.spec, paths)
+        if guarded.len() > 0 {
+            if crew.review.raise(mut run.lane, mut run.ledger, "protected-path", [("paths", listed(guarded))].to_vec(), "judge") is .Some(seen) {
+                run.observation = seen.clone()
+                return failed(.SeatUnmeasured)
+            }
+        }
+        if crew.review.checked_tree(mut run.lane, mut run.reviews, run.checkout) is .Some(seen) {
+            run.observation = seen.clone()
+            return failed(.PathsUnmeasured)
+        }
+    }
+    let .Some(base) = crew.publish.head(run.checkout) else {
+        run.observation = object([("detail", string("HEAD could not be read"))].to_vec())
+        return failed(.PathsUnmeasured)
+    }
     let files: Option<Vec<str>> = .None
     if run.files is .Some(named) { files = .Some(named.clone()) }
-    let .Some(paths) = crew.publish.changed(run.checkout, tree) else { return failed(.PathsUnmeasured) }
-    // The build may have left its planned scope: a protected path it changed needs the second review.
-    if protected(run.lane.spec, paths) {
-        run.observation = crew.record_json.object([("raise", string("judge"))].to_vec())
-        return failed(.SeatUnmeasured)
+    let input = crew.review.Input { plan_path: run.plan_path.clone(), files, changed: paths, report: run.report.clone(), base }
+    let found = crew.review.run(mut run.lane, mut run.ledger, mut run.reviews, run.checkout, role, input)?
+    let passed = match found {
+        .Halt { why, observation } => {
+            run.observation = observation.clone()
+            return failed(why)
+        },
+        .Pass => true,
+        .Changes => false,
     }
-    if !crew.publish.stage(run.checkout) { return failed(.PathsUnmeasured) }
-    let changed: Vec<std.json.Value> = []
-    for path in paths { changed.push(string(path)) }
-    request.push(("changedPaths", std.json.Value.List { items: changed.items }))
-    request.push(("builderReport", run.report.clone()))
-    // The reviewer hears its own earlier findings, not what sent the builder back since.
-    let earlier: Vec<std.json.Value> = []
-    for finding in run.findings { earlier.push(finding.clone()) }
-    crew.record_json.put(mut request, "feedback", std.json.Value.List { items: earlier.items })
-    if !run.reviewed.is_empty() { request.push(("deltaReview", object([("baseTree", string(run.reviewed))].to_vec()))) }
-    let got = crew.lean_turn.turn(mut run.lane, "review", "reviewer", crew.record_json.object(request), files)?
-    if got.stop is .Some(why) {
-        run.observation = got.observation.clone()
-        return failed(why)
+    if role == "tech-lead" || run.lane.tier != "judge" {
+        if !run.reviews.bound.is_null() {
+            run.observation = run.reviews.bound.clone()
+            return failed(.RoundBound)
+        }
+        run.feedback = copies(run.reviews.batch)
     }
-    let .Some(envelope) = got.envelope else { return failed(.RunnerThrew) }
-    if text(envelope, "status") != "done" {
-        run.observation = held("reviewer", envelope)
-        return failed(.SeatEscalated)
-    }
-    if crew.publish.snapshot(run.checkout) != .Some(tree.clone()) {
-        run.observation = dirtied(run.checkout)
-        return failed(.DirtyWorktree)
-    }
-    let details = details_of(envelope)
-    // A review that left paths unread does not narrow the next one.
-    let covered = crew.record_json.boolean(at(at(details, "coverage"), "complete")) == .Some(true)
-    run.reviewed = if covered { tree.clone() } else { "" }
-    crew.lean_turn.row(mut run.lane, "verdict", .Some("review"), [("status", string("reviewed")), ("verdict", at(details, "verdict")), ("findings", at(details, "findings"))].to_vec())
-    let replaced: Vec<str> = []
-    for entry in crew.seat_value.items(at(details, "closed")) { replaced.push(text(entry, "id")) }
-    for finding in crew.seat_value.items(at(details, "findings")) {
-        if text(finding, "severity") != "must-fix" { replaced.push(text(finding, "id")) }
-    }
-    let kept: Vec<std.json.Value> = []
-    for finding in run.kept { if !replaced.contains(text(finding, "id")) { kept.push(finding.clone()) } }
-    for finding in crew.seat_value.items(at(details, "findings")) {
-        if text(finding, "severity") == "should-fix" { kept.push(finding.clone()) }
-    }
-    run.kept = kept
-    if text(details, "verdict") == "pass" {
-        run.passed = tree.clone()
-        run.feedback = crew.seat_value.items(at(details, "findings"))
-        return .Passed
-    }
-    let open: Vec<std.json.Value> = []
-    for finding in crew.seat_value.items(at(details, "findings")) {
-        if text(finding, "severity") != "consider" { open.push(finding.clone()) }
-    }
-    run.findings = open.clone()
-    let omitted = crew.record_json.integer(at(details, "findings_omitted")) ?? 0
-    if omitted > 0 {
-        open.push(object([("id", string("findings-omitted")), ("role", string("reviewer")), ("count", std.json.Value.from_i64(omitted)), ("summary", string("The reviewer listed ${crew.seat_value.items(at(details, "findings")).len()} findings and omitted $omitted more; fix the listed ones and check the same code for the omitted ones."))].to_vec()))
-    }
-    run.feedback = open
-    .Rework
+    if passed { .Passed } else { .Rework }
 }
 
 /// The plan's section under `heading`, empty when it has none.
@@ -495,7 +566,7 @@ fn one_line(said: str, otherwise: str) -> str {
     crew.publish.without_issue_tokens(chosen)
 }
 
-pub fn pr_body(spec: std.json.Value, purpose: str, how: str, subject: str, notes: str, plan: str, open: Vec<std.json.Value>, gaps: Vec<str>, notes_file: str) -> str {
+pub fn pr_body(spec: std.json.Value, purpose: str, how: str, subject: str, notes: str, plan: str, open: Vec<std.json.Value>, quality: Vec<str>, gaps: Vec<str>, notes_file: str) -> str {
     // One line each, so a seat's words cannot forge a section.
     let parts: Vec<str> = ["## Summary\n\nPurpose: ${one_line(purpose, subject)}\nHow: ${one_line(how, subject)}"].to_vec()
     let checked = crew.r#loop.verification()
@@ -515,14 +586,12 @@ pub fn pr_body(spec: std.json.Value, purpose: str, how: str, subject: str, notes
         parts.push("## Builder notes\n\n> ${crew.publish.without_issue_tokens(capped).replace("\n", "\n> ")}")
         if notes.len() > 1500 { parts.push("Builder notes were cut. Full notes: `$notes_file`.") }
     }
-    let points: Vec<str> = []
-    for finding in open {
-        if text(finding, "severity") != "should-fix" { continue }
-        let location = text(finding, "location")
-        let where = if location.is_empty() { "" } else { " (${location})" }
-        points.push("- ${crew.publish.without_issue_tokens("${text(finding, "summary")}$where".replace("\n", " "))}")
+    for (heading, lines) in [("## Open points", crew.review.open_lines(open)), ("## Quality", quality.clone())] {
+        if lines.len() == 0 { continue }
+        let kept: Vec<str> = []
+        for one in lines { kept.push(crew.publish.without_issue_tokens(one)) }
+        parts.push("$heading\n\n${std.text.join(kept, "\n")}")
     }
-    if points.len() > 0 { parts.push("## Open points\n\n${std.text.join(points, "\n")}") }
     let trailers: Vec<str> = []
     for number in closes(spec) { trailers.push("Closes: #$number") }
     if trailers.len() > 0 { parts.push(std.text.join(trailers, "\n")) }
@@ -532,21 +601,26 @@ pub fn pr_body(spec: std.json.Value, purpose: str, how: str, subject: str, notes
 fn commit(mut run: Run) -> crew.r#loop.Event
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
 fails { std.sys.IoError } {
-    if run.passed.is_empty() || crew.publish.snapshot(run.checkout) != .Some(run.passed.clone()) {
+    let passed = run.reviews.checked.clone()
+    let judge = run.lane.tier == "judge"
+    if passed.is_empty() || run.reviews.reviewer.passed != passed || (judge && run.reviews.tech.passed != passed) || crew.publish.snapshot(run.checkout) != .Some(passed.clone()) {
         run.observation = dirtied(run.checkout)
         return failed(.DirtyWorktree)
     }
     let .Some(head) = crew.publish.head(run.checkout) else { return failed(.CommitFailed) }
-    let .Some(paths) = crew.publish.changed(run.checkout, run.passed) else {
+    let .Some(paths) = crew.publish.changed(run.checkout, passed) else {
         run.observation = object([("detail", string("the changed paths could not be read"))].to_vec())
         return failed(.PathsUnmeasured)
     }
-    if protected(run.lane.spec, paths) {
+    if !judge && protected(run.lane.spec, paths).len() > 0 {
         run.observation = object([("paths", listed(paths)), ("busy", .Bool { value: false })].to_vec())
         return failed(.DirtyWorktree)
     }
-    let message = crew.publish.message(run.subject, "Source: ${std.json.encode(text(run.lane.spec, "source"))}", closes(run.lane.spec))
-    match crew.publish.commit(run.checkout, run.passed, head, message) {
+    let body = "Source: ${std.json.encode(text(run.lane.spec, "source"))}"
+    let open = crew.review.should_fix(run.reviews, judge)
+    if !open.is_empty() { body.push("\n\n$open") }
+    let message = crew.publish.message(run.subject, body, closes(run.lane.spec))
+    match crew.publish.commit(run.checkout, passed, head, message) {
         .Commit { head } => {
             run.sha = head.clone()
             crew.lean_turn.row(mut run.lane, "commit", .Some("commit"), [("head", string(head))].to_vec())
@@ -585,7 +659,7 @@ fails { std.sys.IoError } {
     if run.sha.is_empty() { return failed(.PushFailed) }
     let plan = crew.lane_core.read_lossy(run.plan_path)?
     let title = crew.publish.without_issue_tokens(run.subject)
-    match crew.publish.publish(run.checkout, run.sha, title, pr_body(run.lane.spec, run.purpose, run.how, run.subject, run.notes, plan, run.kept, run.gaps, "task/builder-${run.build_turn}.json")) {
+    match crew.publish.publish(run.checkout, run.sha, title, pr_body(run.lane.spec, run.purpose, run.how, run.subject, run.notes, plan, crew.review.open_findings(run.reviews), crew.review.quality_lines(run.reviews), run.gaps, "task/builder-${run.build_turn}.json")) {
         .Open { pr } => {
             run.pr = pr.url.clone()
             let found = crew.record_json.object([("number", std.json.Value.from_u64(pr.number)), ("url", string(pr.url)), ("state", string("OPEN")), ("headRefName", string(run.checkout.branch)), ("baseRefName", string(run.checkout.base))].to_vec())
@@ -613,49 +687,63 @@ fn handle(mut run: Run, stage: crew.r#loop.Stage) -> crew.r#loop.Event
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
 fails { std.sys.IoError, crew.lean_turn.Unseated } {
     match stage {
-        .Plan => plan(mut run)?,
+        .Plan => planned(mut run, "plan", [])?,
         .BaseFetch | .Fetch => fetch(mut run),
         .BaseRebase | .Rebase => rebase(mut run),
         .Build => build(mut run)?,
         .FastCheck => fast_checks(mut run)?,
-        .Review => review(mut run)?,
+        .Review => review(mut run, "reviewer")?,
+        .SecondReview => review(mut run, "tech-lead")?,
         .Commit => commit(mut run)?,
         .Publish => publish(mut run)?,
-        .Proof | .Suite | .SecondReview | .OutwardCheck | .Lead | .Recheck | .Ci => .Passed,
+        .Proof | .Suite | .OutwardCheck | .Recheck | .Ci => .Passed,
     }
 }
 
 /// Runs the lane to its ending: `.None` with an open PR, else the stop reason.
-fn drive(mut run: Run, rounds: crew.r#loop.Rounds) -> Option<str>
+fn drive(mut run: Run) -> Option<str>
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
 fails { std.sys.IoError, crew.lean_turn.Unseated } {
     let rows = crew.r#loop.table()
-    let state = crew.r#loop.start()
+    let state = crew.r#loop.start(run.lane.tier == "judge")
     loop {
         let row = crew.r#loop.find(rows, state.at)
         let name = rows[row].name.clone()
         let ported = rows[row].ported
         crew.lean_turn.row(mut run.lane, "stage-start", .Some(name.clone()), [])
         let event = handle(mut run, state.at)?
-        let outcome: std.json.Value = if !ported {
+        let status = match event {
+            .Passed => "done",
+            .Rework => "rework",
+            .Failed { .. } => "stopped",
+        }
+        let fields: Vec<(str, std.json.Value)> = [("status", string(status))].to_vec()
+        if event is .Failed { why } { fields.push(("reason", string(why.reason()))) }
+        // `crew finish` reads a review's closures from this row, ahead of its verdict.
+        let reviewed = !run.reviews.accepted.is_null()
+        if reviewed { fields.push(("envelope", run.reviews.accepted.clone())) }
+        // Lane views read a `status` ahead of the envelope, so only a stopped stage records one.
+        let went_on = !(event is .Failed { .. })
+        let outcome: std.json.Value = if went_on && reviewed {
+            crew.record_json.object([("envelope", run.reviews.accepted.clone())].to_vec())
+        } else if went_on && run.reviews.reused {
+            crew.record_json.object([("reused", std.json.Value.Bool { value: true })].to_vec())
+        } else if !reviewed && !ported {
             crew.r#loop.not_ported()
         } else {
-            match event {
-                .Passed => crew.record_json.object([("status", string("done"))].to_vec()),
-                .Rework => crew.record_json.object([("status", string("rework"))].to_vec()),
-                .Failed { why } => crew.record_json.object([("status", string("stopped")), ("reason", string(why.reason()))].to_vec()),
-            }
+            crew.record_json.object(fields)
         }
+        run.reviews.reused = false
         crew.lean_turn.row(mut run.lane, "stage-end", .Some(name.clone()), [("outcome", outcome)].to_vec())
-        let .Some(next) = crew.r#loop.step(rows, rounds, state, event) else { return .Some("runner-threw") }
-        // A spent round bound stops between stages: name the seat that had no turn left.
-        if next.ending == (crew.r#loop.Ending.Stopped { why: .LeadUnavailable }) && run.observation.is_null() {
-            let target = if event == .Rework { rows[row].rework } else { rows[row].next }
-            if target is .Some(stage) && rows[crew.r#loop.find(rows, stage)].seat is .Some(seat) {
-                let role = match seat { .Planner => "planner", .Builder => "builder", .Reviewer => "reviewer" }
-                run.observation = object([("role", string(role)), ("feedback", std.json.Value.List { items: run.feedback.map({ item => item.clone() }).items })].to_vec())
-            }
+        if !run.reviews.accepted.is_null() {
+            let verdict: Vec<(str, std.json.Value)> = []
+            for (key, value) in run.reviews.verdict { verdict.push((key.clone(), value.clone())) }
+            crew.lean_turn.row(mut run.lane, "verdict", .Some(name.clone()), verdict)
+            run.reviews.accepted = .Null
         }
+        // A raise in this stage changes what follows it.
+        let now = crew.r#loop.State { at: state.at, judge: run.lane.tier == "judge", owed: state.owed, ending: state.ending }
+        let .Some(next) = crew.r#loop.step(rows, now, event) else { return .Some("runner-threw") }
         state = next
         match state.ending {
             .Open => {},
@@ -669,29 +757,27 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
 /// The two rows that open a run: its id, and the seats of its tier.
 fn opened(mut lane: crew.lean_turn.Lane) needs { std.sys.Fs, std.sys.Clock } {
     crew.lean_turn.row(mut lane, "run-start", .None, [("run_id", string(lane.id))].to_vec())
-    let seats: Vec<(str, std.json.Value)> = []
-    for role in ["lead", "planner", "builder", "reviewer", "tech-lead"] {
-        // A tier need not seat every role.
-        let seat = try { crew.lean_turn.seated(lane, role, .None)? } catch { crew.lean_turn.Unseated { .. } => continue }
-        seats.push((role.clone(), object([("agent", string(seat.agent)), ("model", string(seat.model)), ("effort", string(seat.effort))].to_vec())))
-    }
     let files = at(at(lane.spec, "roster"), "files")
-    crew.lean_turn.row(mut lane, "roster", .None, [("tier", string(lane.tier)), ("seats", object(seats)), ("files", if files.is_null() { listed([]) } else { files })].to_vec())
+    crew.lean_turn.row(mut lane, "roster", .None, [("tier", string(lane.tier)), ("seats", crew.review.cells(lane)), ("files", if files.is_null() { listed([]) } else { files })].to_vec())
 }
 
 /// Every seat must be seatable before the first one runs. Returns the rounds each one may spend.
-fn seats(lane: crew.lean_turn.Lane) -> crew.r#loop.Rounds needs { std.sys.Fs } fails { crew.lean_turn.Unseated } {
-    let rounds = crew.r#loop.Rounds {}
-    for role in ["planner", "builder", "reviewer"] {
-        let seat = crew.lean_turn.seated(lane, role, .None)?
-        if seat.agent != "claude" && seat.agent != "pi" {
-            fail crew.lean_turn.Unseated { why: "$role: agent \"${seat.agent}\" has no Blood turn" }
-        }
-        if role == "planner" { rounds.planner = seat.rounds }
-        if role == "builder" { rounds.builder = seat.rounds }
-        if role == "reviewer" { rounds.reviewer = seat.rounds }
+fn seats(lane: crew.lean_turn.Lane) -> crew.lead.Ledger needs { std.sys.Fs } fails { crew.lean_turn.Unseated } {
+    let ledger = crew.lead.Ledger {}
+    for role in crew.review.required(lane.tier) {
+        ledger.set(role, crew.lead.Bound { cap: crew.review.seat_rounds(lane, role)? })
     }
-    rounds
+    // A tier may seat a tech-lead it does not require; a raise keeps that bound.
+    if lane.tier != "judge" {
+        let extra: Option<u64> = try { .Some(crew.review.seat_rounds(lane, "tech-lead")?) } catch { crew.lean_turn.Unseated { .. } => .None }
+        if extra is .Some(rounds) { ledger.tech_lead.cap = rounds }
+    }
+    // A lane with no lead seat stops where it would first ask one.
+    try {
+        ledger.lead.cap = crew.review.seat_rounds(lane, "lead")?
+        ledger.has_lead = true
+    } catch { crew.lean_turn.Unseated { why } => { ledger.no_lead = why.clone() } }
+    ledger
 }
 
 /// The one verdict row of a lane refused before any seat ran, when the spec names its lane and task
@@ -785,9 +871,9 @@ needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, st
         }
         let task_dir = text(spec, "taskDir")
         let lane = lane_of(spec, root)
-        let rounds = crew.r#loop.Rounds {}
+        let ledger = crew.lead.Ledger {}
         try {
-            rounds = seats(lane)?
+            ledger = seats(lane)?
             opened(mut lane)
         } catch {
             crew.lean_turn.Unseated { why } => {
@@ -796,9 +882,9 @@ needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, st
             },
         }
         let checkout = crew.publish.Checkout { cwd: text(spec, "cwd"), task_dir: task_dir.clone(), branch: text(spec, "branch"), base: text(spec, "base") }
-        let run = Run { lane, checkout, feedback: [], asked: [], failures: [], findings: [] }
+        let run = Run { lane, checkout, feedback: [], asked: [], ledger }
         // A stage that cannot go on still ends the run with one verdict.
-        let reason: Option<str> = try { drive(mut run, rounds)? } catch {
+        let reason: Option<str> = try { drive(mut run)? } catch {
             std.sys.IoError { path, .. } => {
                 run.observation = crew.record_json.object([("detail", string("io error at '$path'"))].to_vec())
                 .Some("runner-threw")

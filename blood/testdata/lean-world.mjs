@@ -229,6 +229,7 @@ for (const [mode, reason, turns, changes] of LANES) {
   assert.deepEqual(issued.map((id) => Number(id.split('.').at(-1))), issued.map((_, i) => i + 1), context())
   // A builder that goes on hears that once, ahead of what it was already told.
   if (mode === 'continue') assert.match(lane.prompt('builder', 3), /\[\{"id":"builder-continue","summary":"Your insufficient names no plan gap/, context())
+  if (mode === 'lead-bounce') assert.match(lane.prompt('builder', 7), /\{"id":"lead-bounce","summary":"say hello properly"\}/, context())
   if (mode === 'fast-red') assert.match(lane.prompt('builder', 3), /greeting-broken/, context())
   // A repeat review is given the tree the last one read, unless that one left paths unread.
   if (mode === 'rework') {

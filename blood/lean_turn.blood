@@ -15,7 +15,7 @@ pub struct Lane {
     pub turns: u64 = 0
     pub unwritten: u64 = 0
     pub journal_error: str = ""
-    /// The loop stage that is running, which a raise and a stop name.
+    /// The loop stage that is running, which a stop names.
     pub stage: Option<str> = .None
 }
 

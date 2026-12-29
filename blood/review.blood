@@ -777,7 +777,9 @@ needs { std.sys.Fs, std.sys.Clock } {
     let row: Vec<(str, std.json.Value)> = [("from", string(from)), ("to", string(to)), ("reason", string(reason))].to_vec()
     for (key, value) in detail { row.push((key.clone(), value.clone())) }
     row.push(("seats", cells(lane)))
-    crew.lean_turn.row(mut lane, "tier-raised", lane.stage.clone(), row)
+    // Node names a stage only for a raise inside the build, after a replan or a protected change.
+    let inside: Option<str> = if lane.stage == .Some("build") { lane.stage.clone() } else { .None }
+    crew.lean_turn.row(mut lane, "tier-raised", inside, row)
     .None
 }
 

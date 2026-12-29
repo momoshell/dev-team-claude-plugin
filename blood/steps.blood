@@ -242,7 +242,7 @@ fn iso_time(s: str) -> Option<i64> needs { std.sys.Clock } {
     if zoned { .Some(ms) } else { from_local(ms) }
 }
 
-fn journal_time(row: std.json.Value) -> Option<i64> needs { std.sys.Clock } {
+pub fn journal_time(row: std.json.Value) -> Option<i64> needs { std.sys.Clock } {
     if crew.lane_core.text(row, "at") is .Some(s) { return iso_time(s.clone()) }
     crew.lane_core.journal_ms(row)
 }

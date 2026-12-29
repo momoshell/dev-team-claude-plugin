@@ -58,7 +58,12 @@ struct Copy {
 struct Outer {
     name: str
     at: Option<f64>
-    suffix: u64
+    suffix: f64
+}
+
+/// `ROLE` in `crew/show.mjs` and `crew/lean-source.mjs`.
+pub fn role_name(s: str) -> bool {
+    name_like(s, true)
 }
 
 fn name_like(s: str, extra: bool) -> bool {
@@ -72,24 +77,17 @@ fn name_like(s: str, extra: bool) -> bool {
 }
 
 /// Whether `s` is `dt-<lane>` itself (suffix 1), or a numbered archive of it.
-fn archive_suffix(s: str, lane: str) -> Option<u64> {
-    if s == "dt-$lane" { return .Some(1) }
+fn archive_suffix(s: str, lane: str) -> Option<f64> {
+    if s == "dt-$lane" { return .Some(1.0) }
     let prefix = "dt-$lane.archive-"
     if !s.starts_with(prefix) { return .None }
-    positive(s[prefix.len()..s.len()].clone())
-}
-
-/// A decimal number with no leading zero.
-fn positive(s: str) -> Option<u64> {
-    if s.is_empty() || s.starts_with("0") { return .None }
-    for i in 0..s.len() {
-        if !std.text.is_ascii_digit(s.byte(i)) { return .None }
-    }
+    let n = s[prefix.len()..s.len()].clone()
+    if !positive(n) { return .None }
+    // As a JavaScript number, so a suffix past u64 still counts.
     try {
-        .Some(std.num.parse_u64(s)?)
+        .Some(std.num.parse_f64(n)?)
     } catch {
         std.Malformed { .. } => .None,
-        std.Overflow { .. } => .None,
     }
 }
 
@@ -127,7 +125,7 @@ fn candidates(s: Source, lane: str, archive_names: Vec<str>, by_journal: bool) -
             }
             outer.sort_by(newer)
         } else {
-            outer.push(Outer { name: "dt-$lane", at: .None, suffix: 1 })
+            outer.push(Outer { name: "dt-$lane", at: .None, suffix: 1.0 })
         }
         for entry in outer {
             let holder = std.path.join(roots[r], entry.name)
@@ -187,7 +185,7 @@ fn resolve_in(s: Source, lane: str, archive_names: Option<Vec<str>>) -> Option<F
     .None
 }
 
-/// Whether `lane` is a lean lane slug.
+/// Whether `lane` is a lean lane slug: `LANE` in `crew/lane-core.mjs`.
 pub fn is_lane(lane: str) -> bool {
     name_like(lane, false)
 }
@@ -217,7 +215,7 @@ fn without_archive(name: str) -> str {
     let parts = name.split(".archive-")
     if parts.len() < 2 { return name.clone() }
     let tail = parts[parts.len() - 1].clone()
-    if positive(tail) is .None { return name.clone() }
+    if !positive(tail) { return name.clone() }
     name[0..name.len() - tail.len() - 9].clone()
 }
 
@@ -463,6 +461,13 @@ fn lane_record(dir: str) -> Option<crew.run_pid.Record> needs { std.sys.Fs } {
     if crew.lane_core.within(dir, path) { record_at(path) } else { .None }
 }
 
+/// Whether the journal ends part way through a run whose process is proven dead.
+pub fn dead_run(dir: str, rows: Vec<std.json.Value>) -> bool needs { std.sys.Fs, crew.run_pid.ProbeIo } {
+    if !crew.journal_order.open_tail(rows) { return false }
+    let .Some(record) = lane_record(dir) else { return false }
+    crew.run_pid.probe(record) == .Some(false)
+}
+
 /// Whether nothing is at `path`, not even a dangling link.
 fn absent(path: str) -> bool needs { std.sys.Fs } {
     try {
@@ -488,12 +493,12 @@ fn never_launched(mut s: Source, rows: Vec<std.json.Value>, found: Found) -> boo
 }
 
 /// The state a journal records, before what the process table adds.
-struct State {
+pub struct State {
     /// The index of the row that decides the state.
-    last: Option<u64>
-    status: str
-    reason: Option<str>
-    running: bool
+    pub last: Option<u64>
+    pub status: str
+    pub reason: Option<str>
+    pub running: bool
 }
 
 fn stopped_row(row: std.json.Value) -> bool {
@@ -507,7 +512,7 @@ fn published(row: std.json.Value) -> bool {
     pr.is_object()
 }
 
-fn journal_state(rows: Vec<std.json.Value>) -> State {
+pub fn journal_state(rows: Vec<std.json.Value>) -> State {
     let none: Option<u64> = .None
     let last = none
     let fallback = none
@@ -602,7 +607,7 @@ fn stop_details(mut run: Run, row: std.json.Value) {
 }
 
 /// The guidance for a lane stopped on an overlap whose holders it was chained behind.
-fn chain_guidance(rows: Vec<std.json.Value>, stop: u64) -> Option<str> {
+pub fn chain_guidance(rows: Vec<std.json.Value>, stop: u64) -> Option<str> {
     let i = rows.len()
     while i > stop + 1 {
         i -= 1
@@ -618,7 +623,7 @@ fn run_link(link: str) -> bool {
     if !link.starts_with("https://github.com/") { return false }
     let tail = link[19..link.len()].clone()
     let parts = tail.split("/")
-    if parts.len() != 5 || parts[2] != "actions" || parts[3] != "runs" || positive_digits(parts[4].clone()) == false { return false }
+    if parts.len() != 5 || parts[2] != "actions" || parts[3] != "runs" || !positive(parts[4].clone()) { return false }
     for i in 0..2 {
         let part = parts[i].clone()
         if part.is_empty() { return false }
@@ -630,7 +635,8 @@ fn run_link(link: str) -> bool {
     true
 }
 
-fn positive_digits(s: str) -> bool {
+/// A decimal number with no leading zero.
+fn positive(s: str) -> bool {
     if s.is_empty() || s.starts_with("0") { return false }
     for i in 0..s.len() {
         if !std.text.is_ascii_digit(s.byte(i)) { return false }
@@ -699,6 +705,13 @@ fn or_null(value: Option<str>) -> std.json.Value {
     if value is .Some(s) { .Str { value: s.clone() } } else { .Null }
 }
 
+pub fn fast_check_timed_out(row: std.json.Value) -> bool {
+    if !crew.lane_core.is(row, "event", "check") || !crew.lane_core.is(row, "check", "fast-check") { return false }
+    let .Some(result) = row.get_view("result") else { return false }
+    let value = result.to_owned()
+    crew.lane_core.is(value, "status", "unmeasured") && crew.lane_core.is(value, "reason", "timeout")
+}
+
 /// What the rows say beside the lane's state.
 fn annotate(mut run: Run, rows: Vec<std.json.Value>) {
     let base: Option<u64> = .None
@@ -707,12 +720,7 @@ fn annotate(mut run: Run, rows: Vec<std.json.Value>) {
         let row = rows[i].clone()
         if crew.journal_order.base_ci_check(row) { base = .Some(i) }
         if published(row) { pr = .Some(i) }
-        if crew.lane_core.is(row, "event", "check") && crew.lane_core.is(row, "check", "fast-check") {
-            if row.get_view("result") is .Some(result) {
-                let value = result.to_owned()
-                if crew.lane_core.is(value, "status", "unmeasured") && crew.lane_core.is(value, "reason", "timeout") { run.timed_out = true }
-            }
-        }
+        if fast_check_timed_out(row) { run.timed_out = true }
         if crew.lane_core.is(row, "event", "lane-overlap-decision") && crew.lane_core.is(row, "choice", "accept") {
             if row.get_view("mergeOrder") is .Some(order) && order.is_array() { run.merge_orders.push(order.to_owned()) }
         }

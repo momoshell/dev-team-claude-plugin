@@ -1,0 +1,7 @@
+/// The checkpoint ref of a lane, from `crew/checkpoint.mjs`. The capture is a later feature.
+namespace crew.checkpoint
+
+/// The ref that holds the checkpoint of `lane`, a lane name the caller has checked.
+pub fn checkpoint_ref(lane: str) -> str {
+    "refs/crew/$lane/checkpoint"
+}

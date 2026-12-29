@@ -48,7 +48,7 @@ const USAGE = [
   ['viz', '--bogus'], ['where', 'extra'], ['update', '--bogus'], ['update', '--force', '--force'],
 ]
 
-const PORTED = ['pause', 'lanes', 'wait', 'steps', 'record-pr', 'leftovers']
+const PORTED = ['show', 'pause', 'lanes', 'wait', 'steps', 'record-pr', 'leftovers']
 
 // A node that only records that it was started.
 const trip = join(scratch, 'tripped')
@@ -76,10 +76,11 @@ async function main() {
 
   // The ported verbs read a settled lane without Node.
   const task = dir('ported', '.crew', 'dt-one', 'one', 'task')
-  file(join(task, '..', 'crew.json'), '{"members":{"planner":{"agent":"pi"}}}')
+  file(join(task, '..', 'crew.json'), '{"members":{"planner":{"agent":"pi","transport":"lean-acp"}}}')
+  file(join(task, 'lean', 'planner', 'one.planner.1.jsonl'), '{"type":"prompt","text":"hi"}\n')
   file(join(task, 'lean.json'), '{"id":"one"}')
   file(join(task, 'journal.jsonl'), `{"event":"verdict","stage":"build","status":"done","at":${Date.now() - 60_000}}\n`)
-  for (const args of [['lanes'], ['wait', 'one'], ['steps'], ['steps', '--json']]) {
+  for (const args of [['lanes'], ['wait', 'one'], ['steps'], ['steps', '--json'], ['show', 'one'], ['show', 'one', 'planner'], ['show', 'one', 'planner', '--json']]) {
     const env = { HOME: join(scratch, 'ported') }
     const node = run(process.execPath, [join(checkout, 'bin/crew.mjs'), ...args], { env })
     assert.equal(node.status, 0, String(node.stderr))
@@ -127,7 +128,7 @@ process.stdout.write(Buffer.concat([Buffer.from([0, 255]), readFileSync(0)]))
 process.stderr.write(JSON.stringify([process.argv.slice(2), process.cwd(), process.env.SENTINEL, process.env.CREW_HOME, process.env.PATH, process.execPath]))
 process.exitCode = 7
 `)
-  const args = ['show', '', 'a b', '$(x); *', 'é ☃', '-n']
+  const args = ['finish', '', 'a b', '$(x); *', 'é ☃', '-n']
   const input = Buffer.from([1, 0, 254, 10])
   for (const env of [{}, { CREW_NO_NODE: '0' }, { CREW_NO_NODE: '01' }, { CREW_NO_NODE: '' }]) {
     const opts = { env: { CREW_HOME: echo, SENTINEL: 'kept', ...env }, input }
@@ -135,8 +136,8 @@ process.exitCode = 7
     assert.equal(node.status, 7)
     assert.deepEqual(run(binary, args, opts), node)
   }
-  assert.equal(run(binary, ['show'], { env: { CREW_HOME: '../echo' } }).status, 7, 'relative CREW_HOME')
-  refusal(run(binary, ['show'], { env: { CREW_HOME: join(scratch, 'absent') } }), 1, /^crew show: cannot find bin\/crew\.mjs/)
+  assert.equal(run(binary, ['finish'], { env: { CREW_HOME: '../echo' } }).status, 7, 'relative CREW_HOME')
+  refusal(run(binary, ['finish'], { env: { CREW_HOME: join(scratch, 'absent') } }), 1, /^crew finish: cannot find bin\/crew\.mjs/)
 
   // Without CREW_HOME, the nearest folder above the resolved program wins.
   const copy = join(dir('tree', 'deep', 'er'), 'crew')
@@ -144,18 +145,18 @@ process.exitCode = 7
   chmodSync(copy, 0o755)
   const link = join(dir('links'), 'crew')
   symlinkSync(copy, link)
-  refusal(run(link, ['show']), 1, /cannot find bin\/crew\.mjs/)
+  refusal(run(link, ['finish']), 1, /cannot find bin\/crew\.mjs/)
   file(join(scratch, 'bin/crew.mjs'), 'process.exitCode = 3\n')
   file(join(scratch, 'tree/bin/crew.mjs'), 'process.exitCode = 4\n')
-  assert.equal(run(link, ['show']).status, 4)
-  assert.equal(run(link, ['show'], { env: { CREW_HOME: '' }, at: echo }).status, 4, 'empty CREW_HOME is unset')
+  assert.equal(run(link, ['finish']).status, 4)
+  assert.equal(run(link, ['finish'], { env: { CREW_HOME: '' }, at: echo }).status, 4, 'empty CREW_HOME is unset')
 
   // A missing or unrunnable node is env's own message.
   file(join(dir('decoy'), 'node'), 'not executable\n')
   file(join(dir('broken'), 'node'), '#!/no/such/interpreter\n')
   chmodSync(join(scratch, 'broken/node'), 0o755)
   for (const path of ['empty', 'decoy', 'broken']) {
-    const out = run(binary, ['show'], { env: { CREW_HOME: echo, PATH: join(scratch, path) } })
+    const out = run(binary, ['finish'], { env: { CREW_HOME: echo, PATH: join(scratch, path) } })
     assert.ok([126, 127].includes(out.status), `${path}: ${out.status}`)
     assert.equal(String(out.stdout), '')
     assert.match(String(out.stderr), /^env: .*(node|interpreter)/)
@@ -166,17 +167,17 @@ process.exitCode = 7
   chmodSync(file(join(tools, 'node'), '#!/bin/sh\nexit 9\n'), 0o755)
   for (const [path, at, status] of [['tools', cwd, 9], ['./tools', cwd, 9], ['', tools, 9], [`${join(scratch, 'empty')}:`, tools, 9],
     [`${join(scratch, 'decoy')}:${join(scratch, 'empty')}:${copy}:${nodeDir}`, cwd, 7]]) {
-    const out = run(binary, ['show'], { env: { CREW_HOME: echo, PATH: path }, at })
+    const out = run(binary, ['finish'], { env: { CREW_HOME: echo, PATH: path }, at })
     assert.equal(out.status, status, `${path}: ${out.stderr}`)
   }
 
   // An argument that is not UTF-8 is refused before node starts. A shell passes the raw byte.
-  refusal(run('/bin/sh', ['-c', '"$0" show "$(printf "\\377")"', binary], { env: { CREW_HOME: echo } }), 1, /^crew show: .* not UTF-8/)
+  refusal(run('/bin/sh', ['-c', '"$0" finish "$(printf "\\377")"', binary], { env: { CREW_HOME: echo } }), 1, /^crew finish: .* not UTF-8/)
 
   // An unset PATH never means the current folder.
   const stub = dir('stub')
   chmodSync(file(join(stub, 'node'), '#!/bin/sh\nexit 66\n'), 0o755)
-  const unset = spawnSync(binary, ['show'], { cwd: stub, env: { HOME: base.HOME, CREW_HOME: echo }, input: '' })
+  const unset = spawnSync(binary, ['finish'], { cwd: stub, env: { HOME: base.HOME, CREW_HOME: echo }, input: '' })
   assert.notEqual(unset.status, 66, 'ran ./node with PATH unset')
 
   await signals()

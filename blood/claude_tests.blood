@@ -176,7 +176,7 @@ test "granted skills become one plugin with their support files, and fff and the
         assert option(got, "agents")?.starts_with("{\"scout\":")
         assert has(got, "CREW_FFF=1")
         assert has(got, "CREW_SCOUT=1")
-        assert verdict(ask("\"claude\"", ",\"skills\":[\"own/SKILL.md\",\"own/SKILL.md\"]")?, host_at(base)?).contains("duplicate skill name")
+        assert verdict(ask("\"claude\"", ",\"skills\":[\"own/SKILL.md\",\"own/SKILL.md\"]")?, host_at(base)?).contains("duplicate skill name \"own\": it collides with \"own\"")
     }
 }
 

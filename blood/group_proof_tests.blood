@@ -24,7 +24,7 @@ test "a group whose leader ignores TERM and whose child left it is proven dead, 
             let launch = crew.claude.Launch { program: "$root/seat", env: ["PATH=/usr/bin:/bin"], session_params: "{}", guidance: "" }
             let paths = crew.seat_transport.paths(root.clone(), "builder")
             let pid = crew.seat_transport.spawn(launch, root.clone(), root.clone(), paths)?
-            let pipe = crew.seat_transport.open_fifo(paths, "builder")?
+            let pipe = provide { crew.seat_transport.Stop.Never } { crew.seat_transport.open_fifo(paths, "builder")? }
             defer std.os.close_quiet(move pipe)
             while !std.sys.Fs.exists("$root/stray")? { settle() }
             settle()

@@ -142,7 +142,7 @@ Each row is one lane and one feature an operator can use end to end. Shared code
 | F17 | Review rounds: review continuity, second review on judge lanes, lead escalation | `review-continuity` (231) | The round bound and each escalation stop match Node |
 | F18 | Outward check | `outward-check` (592) | Same findings rows as Node for the Node test cases |
 | F19 | Rebase, recheck and publish, with the `suiteGate: ci` wait and CI repair | rest of `checks`, `base-ci` | A moved base is rechecked. A conflict stops `rebase-conflict` |
-| F20 | Continuation: checkpoint, pause, resume after host sleep or a dead run | `loop-continuation` (220), `host-sleep` (80) | A killed run resumes at the recorded stage |
+| F20 | Continuation: checkpoint, pause, resume after host sleep or a dead run | `loop-continuation` (220), `host-sleep` (80) | A paused run resumes at the recorded stage. As in Node, a killed run is recorded `run-died` and goes on through `finish` |
 | F21 | `finish` | `finish` (1,594) | `--accept`, `--return`, `--abandon` and `--rebase` each match Node on the Node test cases |
 | F22 | `closeout` | `closeout` (585), `reclaim` (349), `seat-reap` (117), `worktree-processes` (85) | A dirty worktree is refused. A clean one is removed and archived |
 

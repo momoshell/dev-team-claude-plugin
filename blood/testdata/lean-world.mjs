@@ -89,6 +89,8 @@ else writeFileSync(open, JSON.stringify([{ number: 1, url: 'https://example.inva
   for (const name of ['claude-agent-acp', 'gh']) chmodSync(join(bin, name), 0o755)
   writeFileSync(join(bin, 'package.json'), '{"type":"commonjs"}')
   symlinkSync('/bin/sh', join(bin, 'claude'))
+  // A builder is refused where `fff-mcp` is not installed; the replayed seat never starts it.
+  symlinkSync('/bin/sh', join(bin, 'fff-mcp'))
   writeFileSync(join(home, '.crew/settings.json'), '{"runEndCommand":"/usr/bin/true"}')
   writeFileSync(join(task, '../crew.json'), '{"members":{"planner":{"agent":"claude","transport":"lean-acp"}}}')
 

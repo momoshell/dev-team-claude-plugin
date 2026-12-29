@@ -72,6 +72,7 @@ out of order. A refusal about a lane or a map is a `result`, so it is not mistak
 | `seatSessions` | `repo_slug`, `task_slug`, `adw_id`, `role` | `{status, role?, sessions, absent?, errors?, error?, source?}`; `status` is the HTTP status |
 | `localInbox` | none | `{sources, rows, ci_learning?}`: this machine's part of a version 1 inbox reply |
 | `validateSkillMap` | `map`, `root`, `requireSkillFiles` | `{valid}` |
+| `parseAgent` | `text` of an agent definition | `{fields, defects}` |
 | `subscribe` | `enabled` | `{subscribed}`, sent once the watches have been tried |
 
 While subscribed, each changed lane journal is one event, `{"type":"journal","lane":<name>}`, batched over

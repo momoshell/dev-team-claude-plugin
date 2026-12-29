@@ -18,7 +18,7 @@ Three programs outside the crew cannot move: `claude-agent-acp` and pi are Node 
    - claude: hooks are subcommands of the binary, and the runtime answers permission requests over ACP.
    - pi: one forwarder extension in TypeScript passes each tool call, tool result and tool run to the binary and applies the answer. It holds no rule and imports no crew module.
    - muse: the launch spec and the MCP server are Blood.
-4. **The visualizer server stays a small Node server.** It imports no crew module, except `parseAgent` until the Blood agent parser (#2993) is connected. It keeps one long-running `crew serve` child, which gives it both one-off answers and events, one JSON line per message.
+4. **The visualizer server stays a small Node server.** It imports no crew module. It keeps one long-running `crew serve` child, which gives it both one-off answers and events, one JSON line per message.
 5. **On-disk formats do not change.** Journals, `lean.json`, the project record and session files keep their shape, so a lane started by one runtime can be read by the other.
 6. **The work lands on `integration/blood`.** `main` takes crew changes with no limit meanwhile and is merged into the branch at each phase boundary.
 7. **Tests are Blood `test` blocks**, run by `blood test`. `npm test` runs them through `test/blood.test.mjs` and fails when the toolchain is missing.

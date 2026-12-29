@@ -190,6 +190,20 @@ fn map_answer(params: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
     std.json.ObjectBuilder.finish(move out)
 }
 
+/// The frontmatter fields of an agent definition and what is wrong with it.
+fn agent_answer(params: std.json.Value) -> std.json.Value {
+    let fields = std.json.object()
+    let defects: Vec<std.json.Value> = []
+    if crew.agents.parse_agent(word(params, "text")) is .Some(parsed) {
+        for (key, value) in parsed.fields { fields.push(key, value.clone()) }
+        for defect in parsed.defects { defects.push(string(defect)) }
+    }
+    let out = std.json.object()
+    out.push("fields", std.json.ObjectBuilder.finish(move fields))
+    out.push("defects", list(defects))
+    std.json.ObjectBuilder.finish(move out)
+}
+
 /// The answer to one request that reads lanes. `subscribe` and `localInbox` are answered elsewhere.
 pub fn answer(mut board: crew.lane_view.Board, id: std.json.Value, method: str, params: std.json.Value) -> str
 needs { std.sys.Fs, std.sys.Clock, crew.run_pid.ProbeIo } {
@@ -199,6 +213,7 @@ needs { std.sys.Fs, std.sys.Clock, crew.run_pid.ProbeIo } {
         "journal" => result(id, journal_answer(board, params)),
         "seatSessions" => result(id, seats_answer(board, params)),
         "validateSkillMap" => result(id, map_answer(params)),
+        "parseAgent" => result(id, agent_answer(params)),
         _ => refusal(id, "unknown method $method"),
     }
 }

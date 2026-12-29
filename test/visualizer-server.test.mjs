@@ -869,15 +869,11 @@ test('the crew binary answers every subscribe, and an ended subscription sends n
   child.stdin.end()
 })
 
-test('VC1 visualizer server imports only admitted crew modules and pins run-pid dependencies', () => {
-  // The one admitted import, in the one file, until #2993.
-  const admitted = /^import \{ parseAgent \} from '\.\.\/\.\.\/crew\/protocols\.mjs'$/m
-  assert.match(readFileSync(join(ROOT, 'visualizer/server/agents-edit.mjs'), 'utf8'), admitted)
+test('VC1 visualizer server imports no crew module and pins run-pid dependencies', () => {
   const bad = []
   for (const name of readdirSync(join(ROOT, 'visualizer/server')).filter((file) => file.endsWith('.mjs'))) {
     const text = readFileSync(join(ROOT, 'visualizer/server', name), 'utf8')
-    const source = name === 'agents-edit.mjs' ? text.replace(admitted, '') : text
-    for (const match of source.matchAll(/(?:from|import)\s*\(?\s*['"](\.[^'"]+)['"]/g)) {
+    for (const match of text.matchAll(/(?:from|import)\s*\(?\s*['"](\.[^'"]+)['"]/g)) {
       const target = join('visualizer/server', match[1]).split('\\').join('/')
       if (['crew/', 'scripts/', 'hooks/', 'bin/'].some((dir) => target.startsWith(dir))) bad.push(`${name} -> ${match[1]}`)
     }

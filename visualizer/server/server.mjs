@@ -450,7 +450,7 @@ function journalStream(crew, relays = []) {
 
 const PLUGIN_WRITE_NOTICE = 'This plugin runs from an installed, version-pinned copy whose edits the next plugin update would overwrite.'
 
-function proposeAgentResponse(checkout, input) {
+async function proposeAgentResponse(checkout, parseAgent, input) {
   if (typeof input.role !== 'string' || typeof input.field !== 'string') return { status: 400, error: 'role and field are required strings' }
   if (!Object.hasOwn(input, 'value')) return { status: 400, error: 'value is required: only an explicit null clears a tier override' }
   const tier = input.tier ?? null, value = input.value ?? null
@@ -461,7 +461,7 @@ function proposeAgentResponse(checkout, input) {
   if (AGENT_ROLES.includes(input.role)) {
     try { agentText = readFileSync(agentPath, 'utf8') } catch (err) { readError = `unable to read agent definition: ${err.code || err.message || 'unknown read error'}, at ${agentPath}` }
   }
-  const edit = proposeAgentEdit({ agentText, agentPath, readError, role: input.role, tier, field: input.field, value })
+  const edit = await proposeAgentEdit({ parseAgent, agentText, agentPath, readError, role: input.role, tier, field: input.field, value })
   const { afterText, ...editResponse } = edit
   return { proposal: 'agent-edit', agent_path: `crew/agents/${input.role}.md`, applyable_with: 'git apply / patch -p1', ...editResponse }
 }
@@ -522,7 +522,7 @@ function requestHandler(config, { crew, stream, writeMode, loaded_commit, agentT
     '/api/agents/propose': {
       fields: ['role', 'tier', 'field', 'value'],
       requiredError: (input) => Object.hasOwn(input, 'field') ? null : 'field is required: only a crew/agents frontmatter edit is proposed',
-      run: (input) => proposeAgentResponse(config.checkout, input),
+      run: (input) => proposeAgentResponse(config.checkout, (text) => crew.call('parseAgent', { text }), input),
     },
   }
   async function dispatchWrite(req, res, { target, targetRefusal = pluginWriteRefusal, limit, preserveBodyError, requiredError, fields, run }) {

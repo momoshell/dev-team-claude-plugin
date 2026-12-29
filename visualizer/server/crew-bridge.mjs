@@ -119,6 +119,7 @@ const SHAPES = {
     && (result.status === 404 ? isEmpty(result.sessions) : result.status === 400 && maybe(isEmpty)(result.sessions))),
   localInbox: isInbox,
   validateSkillMap: record({ valid: flag }),
+  parseAgent: record({ fields: isObject, defects: list(text) }),
   subscribe: record({ subscribed: flag }),
 }
 

@@ -56,7 +56,8 @@ Run them in this folder.
 3. Each case of the Node test file becomes a `test` block. The PR body states how many cases were re-expressed out of how many, and lists each one left out with its reason.
 4. Use `provide` layers for tests (`std.sys.MemFs`, `std.sys.Clock.Test`, `std.sys.Stdio.Capture`, `std.sys.Signals.Test`) unless the behaviour under test is the real process or file system.
 5. Commit no archived lane journal. Fixtures are synthetic.
-6. `blood lint` may report `unwired_export` for code a later feature wires in. Any other warning is fixed.
+6. A comparison fixture reaches every branch of the output. `lanes` passed its own tests with a wrong latest stage, because no fixture lane had a finished stage.
+7. `blood lint` may report `unwired_export` for code a later feature wires in. Any other warning is fixed.
 
 ## What the spike ran into
 
@@ -76,6 +77,8 @@ Each line is a compile error or a failed run from writing the first 11 tests.
 - **A bare number sometimes needs a type.** `let first = if a { 1 } else { 0 }` is refused as `untyped_literal`. Write `let first: u64 = ...`.
 - **To set a child's environment, assign `cmd.env = .Some(["KEY=value", ...].to_vec())`.** It replaces the whole environment, so copy `std.sys.Env.vars()` first when the child needs the rest.
 - **In a Node test double, read standard input with a `line` handler**, not `for await`. A loop body that waits for the next line never gets it.
+
+- **`Vec.take(mut v, i)` does not shrink the vector.** It leaves the type's default value at `i`. To drop an element, use `std.Vec.remove(mut v, i)`.
 
 ## Not known yet
 

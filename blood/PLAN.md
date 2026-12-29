@@ -210,6 +210,13 @@ The project record sets `verificationBoundary` to `drill`. The operator session 
 - **D3, 2026-12-29.** `main` takes crew changes with no limit during the port. Everything is made ready on `integration/blood`. Measured on that day: 34 commits and 4,078 added source lines under `crew/`, `bin/` and `hooks/` in 7 days, with `loop.mjs` the most-changed file. If phase 6 cannot keep up with it, this decision is reopened at the F14 checkpoint.
 - **D2, 2026-12-29.** The visualizer server stays in Node and gets its data from the binary. A move to Blood can be looked at again after cutover.
 
+## Later, not in this plan
+
+- **Testing.** The port is tested the standard Blood way: `test` blocks, `provide` layers, `blood check` and `blood lint`. The operator decided on 2026-12-29 to switch to his separate verification tool once that tool is complete. Nothing here depends on it.
+- **The second machine.** All work is completed on the laptop first. Blood is installed on the PC only at cutover (the phase 8 drill), or earlier if the operator asks.
+- **Tests a lane changed or deleted.** An idea for `main`, independent of Blood: the review input names, from code, the tests a lane changed or deleted, apart from the implementation. Offered to the operator, not decided, not filed.
+- **Moving the visualizer server to Blood.** Looked at again after cutover (decision D2).
+
 ## Blind spots
 
 - Linux has run in CI only.

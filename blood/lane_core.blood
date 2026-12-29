@@ -1,0 +1,225 @@
+/// The helpers `crew lanes` and `crew wait` share, as `crew/lane-core.mjs` has them.
+namespace crew.lane_core
+
+/// The largest integer JavaScript holds exactly.
+pub const MAX_SAFE: u64 = 9007199254740991
+
+/// The home folder, which holds the lane roots, or `.None` when `HOME` is unset or empty: an empty
+/// one would put the roots under the current folder.
+pub fn home() -> Option<str> needs { std.sys.Env } {
+    let .Some(got) = std.sys.Env.var("HOME") else { return .None }
+    if got.is_empty() { .None } else { .Some(got) }
+}
+
+/// Whether `path` resolves to `root` or to something inside it.
+pub fn within(root: str, path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let base = std.sys.Fs.resolve(root)?
+        let real = std.sys.Fs.resolve(path)?
+        real == base || real.starts_with("$base/")
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Whether `path`, with its links followed, is a folder.
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.kind is .Dir
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// The names in `path`, sorted. A folder that cannot be read holds none.
+pub fn dirs(path: str) -> Vec<str> needs { std.sys.Fs } {
+    try {
+        sorted_names(path)?
+    } catch {
+        std.sys.IoError { .. } => [],
+    }
+}
+
+/// The names in `path`, sorted.
+pub fn sorted_names(path: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for entry in std.sys.Fs.list(path)? {
+        out.push(entry.name.clone())
+    }
+    out.sort()
+    out
+}
+
+/// The text of the file at `path`, with what is not UTF-8 replaced, as Node reads it.
+pub fn read_lossy(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.decode_utf8_lossy(std.sys.Fs.read(path)?)
+}
+
+/// The JSON value in the file at `path`, or `.None` when it cannot be read or parsed.
+pub fn read_value(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    try {
+        .Some(std.json.Value.parse(read_lossy(path)?)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// The member `key` of `v` when it is a string.
+pub fn text(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(got) = v.get_view(key) else { return .None }
+    got.as_str()
+}
+
+/// Whether the member `key` of `v` is the string `want`.
+pub fn is(v: std.json.Value, key: str, want: str) -> bool {
+    text(v, key) == .Some(want.clone())
+}
+
+/// The member `key` of `v` when it is a string with more than white space.
+pub fn non_empty(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(got) = text(v, key) else { return .None }
+    if got.trim().is_empty() { .None } else { .Some(got) }
+}
+
+/// The member `key` of `v` when it is a whole number JavaScript holds exactly, and not negative.
+pub fn safe_uint(v: std.json.Value, key: str) -> Option<u64> {
+    let .Some(got) = v.get_view(key) else { return .None }
+    let .Some(n) = got.as_f64() else { return .None }
+    if n < 0.0 || n > 9007199254740991.0 { return .None }
+    let whole = n.to_u64()
+    if whole.to_f64() == n { .Some(whole) } else { .None }
+}
+
+fn digits(s: str, at: u64, count: u64) -> Option<i64> {
+    if at + count > s.len() { return .None }
+    let n: i64 = 0
+    for i in at..at + count {
+        let b = s.byte(i)
+        if !std.text.is_ascii_digit(b) { return .None }
+        n = n * 10 + (b - '0').to_i64()
+    }
+    .Some(n)
+}
+
+fn byte_is(s: str, at: u64, want: u8) -> bool {
+    at < s.len() && s.byte(at) == want
+}
+
+fn days(year: i64, month: i64, day: i64) -> Option<i64> {
+    if month < 1 || month > 12 || day < 1 || day > 31 { return .None }
+    let y = year.to_i32()
+    let .Some(m) = std.time.Month.check(month.to_u8()) else { return .None }
+    let .Some(d) = std.time.Day.check(day.to_u8()) else { return .None }
+    if day > std.time.days_in_month(y, m).to_i64() { return .None }
+    try {
+        .Some(std.time.days_from_civil(std.time.date(y, m, d)?))
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// Milliseconds since the epoch of an ISO 8601 date or date and time.
+// shortcut: a time with no zone is read as UTC, and the other formats `Date.parse` takes are unknown.
+// Every journal writer records epoch milliseconds or `toISOString` text.
+pub fn iso_ms(s: str) -> Option<i64> {
+    let .Some(year) = digits(s, 0, 4) else { return .None }
+    let .Some(month) = digits(s, 5, 2) else { return .None }
+    let .Some(day) = digits(s, 8, 2) else { return .None }
+    if !byte_is(s, 4, '-') || !byte_is(s, 7, '-') { return .None }
+    let .Some(since) = days(year, month, day) else { return .None }
+    let ms = since * 86400000
+    if s.len() == 10 { return .Some(ms) }
+    let .Some(hour) = digits(s, 11, 2) else { return .None }
+    let .Some(minute) = digits(s, 14, 2) else { return .None }
+    if !byte_is(s, 10, 'T') || !byte_is(s, 13, ':') || hour > 24 || minute > 59 { return .None }
+    ms += hour * 3600000 + minute * 60000
+    let at: u64 = 16
+    if byte_is(s, at, ':') {
+        let .Some(second) = digits(s, at + 1, 2) else { return .None }
+        if second > 59 { return .None }
+        ms += second * 1000
+        at += 3
+        if byte_is(s, at, '.') {
+            at += 1
+            let from = at
+            let scale: i64 = 100
+            while at < s.len() && std.text.is_ascii_digit(s.byte(at)) {
+                ms += (s.byte(at) - '0').to_i64() * scale
+                scale = scale / 10
+                at += 1
+            }
+            if at == from { return .None }
+        }
+    }
+    if at == s.len() { return .Some(ms) }
+    if byte_is(s, at, 'Z') { return if at + 1 == s.len() { .Some(ms) } else { .None } }
+    let sign: i64 = if byte_is(s, at, '+') { 1 } else if byte_is(s, at, '-') { -1 } else { return .None }
+    let .Some(zone_hour) = digits(s, at + 1, 2) else { return .None }
+    let next = if byte_is(s, at + 3, ':') { at + 4 } else { at + 3 }
+    let .Some(zone_minute) = digits(s, next, 2) else { return .None }
+    if next + 2 != s.len() { return .None }
+    .Some(ms - sign * (zone_hour * 3600000 + zone_minute * 60000))
+}
+
+/// A journal time: epoch milliseconds, or ISO text.
+pub fn journal_ms(row: std.json.Value) -> Option<i64> {
+    let .Some(at) = row.get_view("at") else { return .None }
+    if at.as_str() is .Some(s) { return iso_ms(s) }
+    let .Some(n) = at.as_f64() else { return .None }
+    if n > 8640000000000000.0 || n < -8640000000000000.0 { return .None }
+    .Some(n.to_i64())
+}
+
+fn pad(n: i64, width: u64) -> str {
+    let out = "$n"
+    while out.len() < width {
+        out = "0$out"
+    }
+    out
+}
+
+/// The row's time as `toISOString` writes it. An invalid time is unknown.
+pub fn row_time(row: std.json.Value) -> Option<str> {
+    let .Some(ms) = journal_ms(row) else { return .None }
+    let day = ms / 86400000
+    if ms - day * 86400000 < 0 { day -= 1 }
+    if day < std.time.CIVIL_MIN_DAY || day > std.time.CIVIL_MAX_DAY { return .None }
+    let rest = ms - day * 86400000
+    let date = std.time.civil_from_days(day)
+    let year = date.year.to_i64()
+    if year < 0 || year > 9999 { return .None }
+    .Some("${pad(year, 4)}-${pad(date.month.to_i64(), 2)}-${pad(date.day.to_i64(), 2)}T${pad(rest / 3600000, 2)}:${pad(rest / 60000 % 60, 2)}:${pad(rest / 1000 % 60, 2)}.${pad(rest % 1000, 3)}Z")
+}
+
+/// Whether `c` is a control or format character, or a line or paragraph separator.
+fn unprintable(c: u32) -> bool {
+    c < 32 || (c >= 127 && c <= 159) || c == 173 || (c >= 1536 && c <= 1541) || c == 1564 || c == 1757
+        || c == 1807 || c == 2192 || c == 2193 || c == 2274 || c == 6158 || (c >= 8203 && c <= 8207)
+        || (c >= 8232 && c <= 8238) || (c >= 8288 && c <= 8292) || (c >= 8294 && c <= 8303) || c == 65279
+        || (c >= 65529 && c <= 65531) || c == 69821 || c == 69837 || (c >= 78896 && c <= 78911)
+        || (c >= 113824 && c <= 113827) || (c >= 119155 && c <= 119162) || c == 917505
+        || (c >= 917536 && c <= 917631)
+}
+
+/// Lane text is printed to a terminal: each run of control and format characters becomes one space.
+pub fn printable(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let blanked = false
+    let at: u64 = 0
+    while at < value.len() {
+        let next = at + 1
+        while next < value.len() && !value.is_char_boundary(next) {
+            next += 1
+        }
+        if unprintable(std.text.decode_char(value, at).c) {
+            if !blanked { out.push_str(" ") }
+            blanked = true
+        } else {
+            out.push_str(value[at..next])
+            blanked = false
+        }
+        at = next
+    }
+    out.to_str() ?? ""
+}

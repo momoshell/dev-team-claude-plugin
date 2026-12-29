@@ -1,0 +1,237 @@
+namespace crew.lanes
+
+/// A lane under `base` whose journal is `rows`, one line each.
+fn put(base: str, lane: str, rows: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let task = "$base/dt-$lane/$lane/task"
+    std.sys.Fs.make_dir_all(task)?
+    std.sys.write_text("$task/../crew.json", r#"{"members":{"planner":{"agent":"pi"}}}"#)?
+    std.sys.write_text("$task/lean.json", "{\"id\":\"$lane\"}")?
+    std.sys.write_text("$task/journal.jsonl", "${std.text.join(rows, "\n")}\n")?
+}
+
+const OPEN: str = r#"{"event":"stage-start","stage":"build"}"#
+const STOP: str = r#"{"event":"verdict","stage":"build","status":"stopped","reason":"needs-guidance","observation":{"question":"Which\u001b port?","envelope":{"summary":"Blocked é \u2028 <here>"}}}"#
+
+/// Running, stopped, paused, done, run-died, archived, unreadable and linked-out lanes.
+fn world(home: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let root = "$home/.crew"
+    let archive = "$home/.crew-journal-archive"
+    put(root, "alpha", [OPEN].to_vec())?
+    std.sys.write_text("$root/dt-alpha/alpha/task/run.pid", "${std.sys.Process.pid()}\n")?
+    put(root, "beta", [r#"{"event":"check","check":"base-ci","state":"red","reason":"failed","baseCommit":"0123456789abcdef","repository":"github.com/o/r","base":"main","at":1798538400123}"#, OPEN, STOP, r#"{"event":"check","check":"fast-check","result":{"status":"unmeasured","reason":"timeout"}}"#].to_vec())?
+    put(root, "gamma", [OPEN, r#"{"event":"stage-start","stage":"review"}"#, r#"{"event":"verdict","stage":"review","status":"stopped","reason":"paused"}"#].to_vec())?
+    put(root, "delta", [r#"{"event":"pr","stage":"publish","pr":{"number":7,"url":"https://github.com/o/r/pull/7"}}"#, r#"{"event":"lane-overlap-decision","choice":"accept","mergeOrder":["delta","alpha"]}"#].to_vec())?
+    put(root, "died", [OPEN].to_vec())?
+    std.sys.write_text("$root/dt-died/died/task/run.pid", "999999999\n")?
+    put(root, "eps", [OPEN, r#"{"event":"verdict","sta"#].to_vec())?
+    put(root, "zeta", [OPEN].to_vec())?
+    std.sys.Fs.remove("$root/dt-zeta/zeta/task/journal.jsonl")?
+    put(root, "eta", [OPEN].to_vec())?
+    std.sys.Fs.remove("$root/dt-eta/eta/task/journal.jsonl")?
+    std.sys.Fs.make_dir_all("$root/dt-eta/eta/task/journal.jsonl")?
+    put(archive, "old", [r#"{"event":"check","check":"base-ci","state":"green","at":1,"repository":"github.com/o/r","base":"main"}"#, OPEN].to_vec())?
+    let link = std.sys.command("sh")
+    std.sys.arg(mut link, "-c")
+    std.sys.arg(mut link, "mkdir -p \"$0\" && rm \"$0/journal.jsonl\" 2>/dev/null; ln -s /etc/hostname \"$0/journal.jsonl\"")
+    std.sys.arg(mut link, "$root/dt-theta/theta/task")
+    put(root, "theta", [OPEN].to_vec())?
+    let _ = std.sys.Process.run_status(link)?
+}
+
+/// Runs the Node verb and the Blood verb on the same `home` and asserts the same exit code, stdout
+/// and stderr.
+fn same(home: str, verb: str, args: Vec<str>)
+needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl, crew.run_pid.ProbeIo, crew.wait.PollSleep }
+fails { std.sys.IoError, std.Malformed } {
+    let node = std.sys.command("node")
+    std.sys.arg(mut node, "../bin/crew.mjs")
+    std.sys.arg(mut node, verb)
+    for arg in args {
+        std.sys.arg(mut node, arg)
+    }
+    let env: Vec<str> = []
+    for (key, value) in std.sys.Env.vars() {
+        // `CREW_HOME` would run the Node verbs of another checkout.
+        if key != "CREW_HOME" { env.push("$key=$value") }
+    }
+    node.env = .Some(env)
+    let expected = std.sys.Process.run_status(node)?
+    std.sys.Stdio.CaptureControl.clear_stdout()
+    std.sys.Stdio.CaptureControl.clear_stderr()
+    let code = crew.native(verb, args)
+    assert expected.status is .Code
+    if expected.status is .Code { code: want } { assert code == want }
+    assert std.sys.Stdio.CaptureControl.stdout_text()? == expected.stdout
+    assert std.sys.Stdio.CaptureControl.stderr_text()? == expected.stderr
+}
+
+fn with_home(home: str) -> std.sys.EnvMap needs { std.sys.Env } fails { std.Malformed } {
+    std.sys.EnvMap.set(std.sys.Env.snapshot(), "HOME", home)?
+}
+
+test "crew lanes prints what the Node verb prints for the same lanes" {
+    let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
+    defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
+    let home = std.test.TempDir.path(dir).clone()
+    let env = provide { std.sys.SystemEnv } { with_home(home)? }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, crew.wait.PollSleep.Live, crew.run_pid.ProbeIo.Live } {
+        same(home, "lanes", ["--all"].to_vec())?
+        world(home)?
+        let none: Vec<str> = []
+        for args in [none, ["--all"].to_vec(), ["--json"].to_vec(), ["--all", "--json"].to_vec(), ["--bogus"].to_vec(), ["alpha"].to_vec()] {
+            same(home, "lanes", args)?
+        }
+    }
+}
+
+/// The listing of the lanes under `home`, where process 123 is dead, 124 alive and 125 unknown.
+fn listed(home: str, all: bool) -> Vec<crew.lane_source.Run>
+needs { std.sys.Fs, crew.run_pid.ProbeIo } fails { std.sys.IoError, crew.lane_source.Unreadable } {
+    std.sys.write_text("$home/signal-123", "3")?
+    std.sys.write_text("$home/signal-125", "1")?
+    let source = crew.lane_source.Source.new(home, false)
+    crew.lane_source.list(mut source, all)?
+}
+
+fn summary(runs: Vec<crew.lane_source.Run>, lane: str) -> str {
+    for run in runs {
+        if run.lane == lane {
+            return "${run.status}|${run.reason ?? ""}|${run.stop_summary ?? ""}|${run.stop_question ?? ""}"
+        }
+    }
+    "not listed"
+}
+
+const READY: str = r#"{"event":"finish-ready"}"#
+const BACK: str = r#"{"event":"finish-decision","choice":"return"}"#
+const BUILD: str = r#"{"event":"stage-start","stage":"build"}"#
+const PUBLISHED: str = r#"{"event":"pr","pr":{"url":"https://github.com/o/r/pull/7"}}"#
+const UNMEASURED: str = r#"{"event":"verdict","status":"stopped","reason":"seat-unmeasured"}"#
+
+test "a dead run lists as run-died and signals no seat" {
+    let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
+    defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
+    let home = std.test.TempDir.path(dir).clone()
+    provide { std.sys.SystemFs, crew.run_pid.ProbeIo.Scripted(home.clone()) } {
+        put("$home/.crew", "deadplan", [r#"{"event":"stage-start","stage":"plan"}"#].to_vec())?
+        std.sys.write_text("$home/.crew/dt-deadplan/deadplan/task/run.pid", "123\n")?
+        let runs = listed(home, false)?
+        assert line(runs[0]) == "deadplan | stopped | plan | run-died | not recorded | not archived"
+        assert row(runs[0]).get_view("seats") is .None
+    }
+}
+
+test "a run that died with no terminal row is run-died, and terminal tails and unproven pids are unchanged" {
+    let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
+    defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
+    let home = std.test.TempDir.path(dir).clone()
+    provide { std.sys.SystemFs, crew.run_pid.ProbeIo.Scripted(home.clone()) } {
+        for (lane, tail, pid, want) in [
+            ("stopped", UNMEASURED, "123", "stopped|seat-unmeasured||"),
+            ("pr", PUBLISHED, "123", "done|||"),
+            ("ready", READY, "123", "ready-for-operator|||"),
+            ("abandon", r#"{"event":"finish-decision","choice":"abandon"}"#, "123", "abandoned|||"),
+            ("return", BACK, "123", "stopped|run-died||"),
+            ("live", BUILD, "124", "running|||"),
+            ("unknown", BUILD, "125", "running|||"),
+            ("missing", BUILD, "", "running|||"),
+        ] {
+            put("$home/.crew", lane, [tail.clone(), r#"{"event":"stage-end"}"#].to_vec())?
+            if pid != "" { std.sys.write_text("$home/.crew/dt-$lane/$lane/task/run.pid", "$pid\n")? }
+            assert summary(listed(home, false)?, lane) == want
+        }
+    }
+}
+
+test "an archived lane with no terminal row is archived-without-terminal-row, and only --all lists it" {
+    let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
+    defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
+    let home = std.test.TempDir.path(dir).clone()
+    provide { std.sys.SystemFs, crew.run_pid.ProbeIo.Scripted(home.clone()) } {
+        put("$home/.crew-journal-archive", "delta", [r#"{"event":"check","check":"base-ci","state":"green","at":"2026-11-24T12:00:00.000Z"}"#, BUILD].to_vec())?
+        std.sys.write_text("$home/.crew-journal-archive/dt-delta/delta/task/run.pid", "123\n")?
+        assert listed(home, false)?.len() == 0
+        let runs = listed(home, true)?
+        assert summary(runs, "delta") == "stopped|archived-without-terminal-row||"
+        assert runs[0].base_ci.encode() == r#"{"state":"green","reason":null,"sha":null,"recorded_at":"2026-11-24T12:00:00.000Z","override":false}"#
+    }
+}
+
+test "a bogus flag or positional prints usage and exits 2" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, crew.run_pid.ProbeIo.Live } {
+        for arg in ["--bogus", "alpha"] {
+            std.sys.Stdio.CaptureControl.clear_stderr()
+            assert run([arg.clone()].to_vec()) == 2
+            assert std.sys.Stdio.CaptureControl.stderr_text()? == "usage: crew lanes [--all] [--json]\n"
+        }
+    }
+}
+
+test "a journal with an unreadable row flags its status and reports the count" {
+    let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
+    defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
+    let home = std.test.TempDir.path(dir).clone()
+    provide { std.sys.SystemFs, crew.run_pid.ProbeIo.Scripted(home.clone()) } {
+        put("$home/.crew", "eps", [r#"{"event":"stage-start","stage":"review"}"#, r#"{"event":"verdict","sta"#].to_vec())?
+        let runs = listed(home, false)?
+        assert line(runs[0]).starts_with("eps | running (journal has 1 unreadable rows) | ")
+        assert row(runs[0]).get("unreadable_rows")?.as_u64() == .Some(1)
+    }
+}
+
+test "a journal that cannot be read reports a null unreadable-row count with the read error" {
+    let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
+    defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
+    let home = std.test.TempDir.path(dir).clone()
+    provide { std.sys.SystemFs, crew.run_pid.ProbeIo.Scripted(home.clone()) } {
+        put("$home/.crew", "zeta", [BUILD].to_vec())?
+        std.sys.Fs.remove("$home/.crew/dt-zeta/zeta/task/journal.jsonl")?
+        let runs = listed(home, false)?
+        assert row(runs[0]).get("unreadable_rows")?.is_null()
+        assert runs[0].journal_error == .Some("task journal was not recorded")
+    }
+}
+
+test "a finish return preserves a concurrent stop in either order without reviving older stops" {
+    let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
+    defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
+    let home = std.test.TempDir.path(dir).clone()
+    let seat_stop = r#"{"event":"verdict","status":"stopped","reason":"seat-escalated","observation":{"envelope":{"summary":"Builder blocked"},"question":"Which?","lead":"Lead accepted"}}"#
+    let lead_stop = r#"{"event":"verdict","status":"stopped","reason":"lead-escalated","observation":{"question":"Which?","lead":{"summary":"Operator input needed"}}}"#
+    let asked = r#"{"event":"verdict","status":"stopped","reason":"lead-escalated","observation":{"question":"Which?"}}"#
+    let invalid = r#"{"event":"verdict","status":"stopped","reason":"invalid-input"}"#
+    provide { std.sys.SystemFs, crew.run_pid.ProbeIo.Scripted(home.clone()) } {
+        for (lane, rows, want) in [
+            ("lead-stop", [READY, BACK, lead_stop.clone(), r#"{"event":"stage-end"}"#].to_vec(), "stopped|lead-escalated|Operator input needed|Which?"),
+            ("seat-stop", [READY, seat_stop.clone(), BACK].to_vec(), "stopped|seat-escalated|Builder blocked|Which?"),
+            ("stop-first", [READY, UNMEASURED, BACK].to_vec(), "stopped|seat-unmeasured||"),
+            ("decision-first", [READY, BACK, UNMEASURED].to_vec(), "stopped|seat-unmeasured||"),
+            ("stop-after-ready", [lead_stop.clone(), READY, invalid].to_vec(), "stopped|invalid-input||"),
+            ("question-only", [asked].to_vec(), "stopped|lead-escalated||Which?"),
+            ("returned", [lead_stop.clone(), READY, BACK].to_vec(), "returned|||"),
+            ("run-before", [READY, lead_stop.clone(), BUILD, BACK].to_vec(), "running|||"),
+            ("run-after", [READY, BACK, seat_stop.clone(), BUILD].to_vec(), "running|||"),
+            ("done", [lead_stop.clone(), PUBLISHED].to_vec(), "done|||"),
+        ] {
+            put("$home/.crew", lane, rows.clone())?
+            assert summary(listed(home, false)?, lane) == want
+        }
+    }
+}
+
+test "a child started before its anchored return decision invalidates the previous ready state" {
+    let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
+    defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
+    let home = std.test.TempDir.path(dir).clone()
+    let anchored = r#"{"event":"finish-decision","choice":"return","launchedAt":1}"#
+    provide { std.sys.SystemFs, crew.run_pid.ProbeIo.Scripted(home.clone()) } {
+        for (lane, rows, want) in [
+            ("active", [READY, BUILD, anchored.clone()].to_vec(), "running|||"),
+            ("child-ready", [READY, BUILD, READY, anchored.clone()].to_vec(), "ready-for-operator|||"),
+            ("child-stopped", [READY, BUILD, UNMEASURED, anchored.clone()].to_vec(), "stopped|seat-unmeasured||"),
+        ] {
+            put("$home/.crew", lane, rows)?
+            assert summary(listed(home, false)?, lane) == want
+        }
+    }
+}

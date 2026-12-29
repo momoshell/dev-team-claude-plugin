@@ -34,7 +34,7 @@ Run them in this folder.
 | `blood test -k TEXT` | Only the tests whose name contains TEXT. Exit 2 means none matched |
 | `blood check` and `blood lint` | Once, before returning the work. Both must be clean |
 | `blood build` | Builds the `crew` binary |
-| `blood build crew.main -o /tmp/crew-blood && node testdata/dispatch-check.mjs /tmp/crew-blood` | The dispatch gate, run by hand on a built binary. It expects every verb to be refused as not ported, so porting a verb changes that verb's row in it |
+| `blood build crew.main -o /tmp/crew-blood && node testdata/dispatch-check.mjs /tmp/crew-blood` | The dispatch gate, run by hand on a built binary. It expects `lanes` and `wait` to run natively and every other verb to be refused as not ported, so porting a verb adds it to `PORTED` there |
 
 `npm test` at the repository root runs `blood check` and every Blood test through `test/blood.test.mjs`. It fails when a Blood test fails, is refused or is missing, and when `blood` is not installed. It does not run the dispatch gate.
 
@@ -73,7 +73,7 @@ Each line is a compile error or a failed run from writing the first 11 tests.
 - **`IoChild.abort` stops the whole process group**, not only the child.
 - **Writing to a child that already exited fails with `IoKind.BrokenPipe`.** Whether that happens depends on timing, so a test can pass for hours and then fail under load. Write through `crew.acp.write_open`, which reports it as closed.
 - **A bare number sometimes needs a type.** `let first = if a { 1 } else { 0 }` is refused as `untyped_literal`. Write `let first: u64 = ...`.
-- **There is no function to set a child's environment variable that the spike found.** Pass the value as an argument.
+- **To set a child's environment, assign `cmd.env = .Some(["KEY=value", ...].to_vec())`.** It replaces the whole environment, so copy `std.sys.Env.vars()` first when the child needs the rest.
 - **In a Node test double, read standard input with a `line` handler**, not `for await`. A loop body that waits for the next line never gets it.
 
 ## Not known yet

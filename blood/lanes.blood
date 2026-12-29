@@ -1,0 +1,201 @@
+/// `crew lanes [--all] [--json]`: list lean lanes from their journals, as `crew/lanes.mjs` does.
+namespace crew.lanes
+
+fn shown(value: Option<str>) -> str {
+    let s = value ?? ""
+    if s.is_empty() { "not recorded" } else { s.clone() }
+}
+
+/// The object `--json` prints for one lane.
+pub fn row(run: crew.lane_source.Run) -> std.json.Value {
+    let out = std.json.object()
+    out.push("lane", .Str { value: run.lane.clone() })
+    out.push("status", .Str { value: run.status.clone() })
+    out.push("latest_stage", optional(run.latest_stage))
+    out.push("reason", optional(run.reason))
+    out.push("stop_summary", optional(run.stop_summary))
+    out.push("stop_question", optional(run.stop_question))
+    out.push("pr", run.pr_url)
+    out.push("archived", .Bool { value: run.archived })
+    // Null when the journal itself could not be read: its rows were never counted.
+    let unreadable: std.json.Value = .Null
+    if run.journal_error is .None { unreadable = std.json.Value.from_u64(run.skipped) }
+    out.push("unreadable_rows", unreadable)
+    out.push("unreadable_rows_reason", optional(run.journal_error))
+    out.push("base_ci", run.base_ci)
+    if run.timed_out { out.push("warning", .Str { value: "fast-check timeout" }) }
+    if run.pause_requested { out.push("pause_requested", .Bool { value: true }) }
+    if run.merge_orders.len() > 0 {
+        let orders: Vec<str> = []
+        for order in run.merge_orders {
+            orders.push(order.encode())
+        }
+        out.push("merge_orders", parsed("[${std.text.join(orders, ",")}]"))
+    }
+    std.json.ObjectBuilder.finish(move out)
+}
+
+/// The value of `text`, which this program encoded.
+fn parsed(text: str) -> std.json.Value {
+    try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => .Null,
+    }
+}
+
+fn optional(value: Option<str>) -> std.json.Value {
+    if value is .Some(s) { .Str { value: s.clone() } } else { .Null }
+}
+
+fn order_text(order: std.json.Value) -> str {
+    let names: Vec<str> = []
+    for i in 0..order.len() {
+        if order.at_view(i) is .Some(item) {
+            names.push(if item.is_null() { "" } else if item.as_str() is .Some(s) { s.clone() } else { item.to_owned().encode() })
+        }
+    }
+    std.text.join(names, " -> ")
+}
+
+/// The text row of one lane.
+pub fn line(run: crew.lane_source.Run) -> str {
+    let status = shown(.Some(run.status.clone()))
+    if run.pause_requested { status = "$status (pause requested)" }
+    if run.journal_error is .None && run.skipped > 0 { status = "$status (journal has ${run.skipped} unreadable rows)" }
+    let url: Option<str> = .None
+    if run.pr_url.as_str() is .Some(s) { url = .Some(s.clone()) }
+    let archived = if run.archived { "archived" } else { "not archived" }
+    let out = "${run.lane} | $status | ${shown(run.latest_stage)} | ${shown(run.reason)} | ${shown(url)} | $archived"
+    if run.timed_out { out = "$out | Warning: fast-check timeout" }
+    for order in run.merge_orders {
+        out = "$out | merge order: ${order_text(order)}"
+    }
+    if run.chained { out = "$out | ${run.stop_summary ?? ""}" }
+    out
+}
+
+struct Base {
+    key: str
+    at: str
+    lane: str
+    repository: Option<str>
+    branch: Option<str>
+    snapshot: std.json.Value
+}
+
+struct Stop {
+    link: str
+    count: u64
+}
+
+/// The base CI lines that head the text listing (`crew/base-ci-summary.mjs`).
+fn base_ci_lines(runs: Vec<crew.lane_source.Run>) -> Vec<str> {
+    let bases: Vec<Base> = []
+    let stops: Vec<Stop> = []
+    for run in runs {
+        if !run.base_ci.is_null() {
+            let repository = run.base_repository ?? ""
+            let branch = run.base_branch ?? ""
+            let alone = if repository.is_empty() || branch.is_empty() { run.lane.clone() } else { "" }
+            let key = "[${std.json.encode(repository)},${std.json.encode(branch)},${std.json.encode(alone)}]"
+            let next = Base {
+                key, at: (crew.lane_core.text(run.base_ci, "recorded_at") ?? "").clone(), lane: run.lane.clone(),
+                repository: run.base_repository.clone(), branch: run.base_branch.clone(), snapshot: run.base_ci.clone(),
+            }
+            let found = false
+            for i in 0..bases.len() {
+                if bases[i].key != next.key { continue }
+                found = true
+                if next.at > bases[i].at {
+                    bases[i] = Base {
+                        key: next.key.clone(), at: next.at.clone(), lane: next.lane.clone(), repository: next.repository.clone(),
+                        branch: next.branch.clone(), snapshot: next.snapshot.clone(),
+                    }
+                }
+            }
+            if !found { bases.push(move next) }
+        }
+        for link in run.base_red_links {
+            let found = false
+            for i in 0..stops.len() {
+                if stops[i].link == link {
+                    found = true
+                    stops[i].count += 1
+                }
+            }
+            if !found { stops.push(Stop { link: link.clone(), count: 1 }) }
+        }
+    }
+    let out: Vec<str> = []
+    for base in bases {
+        let snapshot = base.snapshot.clone()
+        let reason = if crew.lane_core.text(snapshot, "reason") is .Some(r) { " ($r)" } else { "" }
+        let sha: Option<str> = .None
+        if crew.lane_core.text(snapshot, "sha") is .Some(full) {
+            let end = if full.len() > 8 { full.floor_char_boundary(8) } else { full.len() }
+            sha = .Some(full[0..end].clone())
+        }
+        out.push("Base CI ${shown(base.repository)} ${shown(base.branch)}: ${shown(crew.lane_core.text(snapshot, "state"))}$reason ${shown(sha)} (recorded by ${base.lane} at ${shown(crew.lane_core.text(snapshot, "recorded_at"))})")
+    }
+    for stop in stops {
+        let plural = if stop.count == 1 { "" } else { "s" }
+        out.push("ci-base-red: ${stop.count} lane$plural stopped | ${stop.link}")
+    }
+    out
+}
+
+/// Runs the verb on the lanes under `$HOME` and returns its exit code.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, crew.run_pid.ProbeIo } {
+    let all = false
+    let json = false
+    for arg in args {
+        if arg == "--all" {
+            all = true
+        } else if arg == "--json" {
+            json = true
+        } else {
+            std.sys.Stdio.eprintln("usage: crew lanes [--all] [--json]")
+            return 2
+        }
+    }
+    let .Some(home) = crew.lane_core.home() else {
+        std.sys.Stdio.eprintln("crew lanes: HOME is not set")
+        return 1
+    }
+    try {
+        let source = crew.lane_source.Source.new(home, false)
+        let runs = crew.lane_source.list(mut source, all)?
+        let out = std.bytes.Bytes.new()
+        if json {
+            let rows: Vec<str> = []
+            for one in runs {
+                rows.push(row(one).encode())
+            }
+            out.push_str(std.json.format_pretty("[${std.text.join(rows, ",")}]")?)
+            out.push_str("\n")
+        } else {
+            for line_text in base_ci_lines(runs) {
+                out.push_str("$line_text\n")
+            }
+            for one in runs {
+                out.push_str("${line(one)}\n")
+            }
+        }
+        std.sys.Stdio.write_out(out.view_of())?
+        0
+    } catch {
+        crew.lane_source.Unreadable { root, code } => {
+            std.sys.Stdio.eprintln("Error: lean root $root unreadable: $code")
+            1
+        },
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("crew lanes: io error at '$path'")
+            1
+        },
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("crew lanes: a journal value is too deep to print")
+            1
+        },
+    }
+}

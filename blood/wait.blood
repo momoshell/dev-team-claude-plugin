@@ -1,0 +1,102 @@
+/// `crew wait <lane> [<lane>...]`: block until a named lane is no longer running, print the row of
+/// each one that is not, and name the lanes still running. It writes nothing and starts no model.
+namespace crew.wait
+
+/// The pause between two samples.
+pub service PollSleep default PollSleep.Live {
+    fn pause(ms: u64);
+}
+
+pub layer PollSleep.Live: PollSleep needs { std.sys.Clock } {
+    fn pause(ms: u64) {
+        std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+    }
+}
+
+struct Sample {
+    lane: str
+    run: Option<crew.lane_source.Run>
+}
+
+/// Reads every named lane with a new `Source`, so no process check outlives its sample.
+fn sample(home: str, lanes: Vec<str>) -> Vec<Sample> needs { std.sys.Fs, crew.run_pid.ProbeIo } {
+    let source = crew.lane_source.Source.new(home, true)
+    let out: Vec<Sample> = []
+    for lane in lanes {
+        out.push(Sample { lane: lane.clone(), run: crew.lane_source.named(mut source, lane) })
+    }
+    out
+}
+
+fn all_active(samples: Vec<Sample>) -> bool {
+    for one in samples {
+        let .Some(run) = one.run else { return false }
+        if !run.active { return false }
+    }
+    true
+}
+
+fn report(samples: Vec<Sample>) -> str {
+    let lines: Vec<str> = []
+    let running: Vec<str> = []
+    for one in samples {
+        let .Some(run) = one.run else {
+            lines.push("${one.lane} | unknown | the lane can no longer be read")
+            continue
+        }
+        if run.active {
+            running.push(one.lane.clone())
+            continue
+        }
+        lines.push(crew.lanes.line(run))
+        if run.stop_question is .Some(question) { lines.push("question: $question") }
+        if run.stop_summary is .Some(summary) && !run.chained { lines.push("summary: $summary") }
+    }
+    let still = if running.len() > 0 { std.text.join(running, ", ") } else { "none" }
+    lines.push("Still running: $still")
+    let out = ""
+    for line in lines {
+        out = "$out${crew.lane_core.printable(line)}\n"
+    }
+    out
+}
+
+/// Runs the verb on the lanes under `$HOME` and returns its exit code.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, crew.run_pid.ProbeIo, PollSleep } {
+    let lanes: Vec<str> = []
+    let flag = false
+    for arg in args {
+        if arg.starts_with("-") { flag = true }
+        if !lanes.contains(arg) { lanes.push(arg.clone()) }
+    }
+    if lanes.len() == 0 || flag {
+        std.sys.Stdio.eprintln("usage: crew wait <lane> [<lane>…]")
+        return 2
+    }
+    let .Some(home) = crew.lane_core.home() else {
+        std.sys.Stdio.eprintln("crew wait: HOME is not set")
+        return 1
+    }
+    let samples = sample(home, lanes)
+    let unknown: Vec<str> = []
+    for one in samples {
+        if one.run is .None { unknown.push(one.lane.clone()) }
+    }
+    if unknown.len() > 0 {
+        std.sys.Stdio.eprintln("crew wait: no lane ${crew.lane_core.printable(std.text.join(unknown, ", "))}")
+        return 1
+    }
+    while all_active(samples) {
+        PollSleep.pause(1000)
+        samples = sample(home, lanes)
+    }
+    try {
+        std.sys.Stdio.write_out(report(samples))?
+        0
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("crew wait: io error at '$path'")
+            1
+        },
+    }
+}

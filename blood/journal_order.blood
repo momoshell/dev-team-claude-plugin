@@ -1,0 +1,69 @@
+/// Which journal rows carry lane state, as `crew/lean-journal-order.mjs` decides it.
+namespace crew.journal_order
+
+/// The events that carry no lane state.
+const STATELESS: [str; 11] = [
+    "base-proof-discard", "ci-progress", "conflict-prediction", "finish-uncommit", "lane-overlap-decision",
+    "lane-overlap-unreadable", "outward-scratch-discard", "run-end-command", "closeout-checkpoint",
+    "stage-end", "start-locator",
+]
+
+pub fn base_ci_check(row: std.json.Value) -> bool {
+    crew.lane_core.is(row, "event", "check") && crew.lane_core.is(row, "check", "base-ci")
+}
+
+fn stopped(row: std.json.Value) -> bool {
+    crew.lane_core.is(row, "event", "verdict") && crew.lane_core.is(row, "status", "stopped")
+}
+
+pub fn stateless(rows: Vec<std.json.Value>, index: u64) -> bool {
+    let .Some(event) = crew.lane_core.text(rows[index], "event") else { return true }
+    if event == "wave-label-failed" || base_ci_check(rows[index]) { return true }
+    for i in 0..STATELESS.len() {
+        if STATELESS[i] == event { return true }
+    }
+    if event != "check" { return false }
+    if crew.lane_core.is(rows[index], "check", "outward-warmup") { return true }
+    let at = index
+    while at > 0 {
+        at -= 1
+        if crew.lane_core.is(rows[at], "event", "stage-start") { break }
+        if stopped(rows[at]) { return true }
+    }
+    false
+}
+
+/// A detached return can write its own rows before its parent's decision reaches the journal.
+pub fn superseded_return(rows: Vec<std.json.Value>, index: u64) -> bool {
+    let row = rows[index].clone()
+    if !crew.lane_core.is(row, "event", "finish-decision") || !crew.lane_core.is(row, "choice", "return") { return false }
+    let .Some(launched) = crew.lane_core.safe_uint(row, "launchedAt") else { return false }
+    if launched > index { return false }
+    for i in launched..index {
+        let next = rows[i].clone()
+        if crew.lane_core.is(next, "event", "run-start") || crew.lane_core.is(next, "event", "stage-start")
+            || crew.lane_core.is(next, "event", "finish-ready") || stopped(next) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether the journal ends part way through a run.
+pub fn open_tail(rows: Vec<std.json.Value>) -> bool {
+    let i = rows.len()
+    while i > 0 {
+        i -= 1
+        if stateless(rows, i) || superseded_return(rows, i) { continue }
+        let last = rows[i].clone()
+        let event = crew.lane_core.text(last, "event") ?? ""
+        if event == "verdict" { return !(crew.lane_core.is(last, "status", "stopped") || crew.lane_core.is(last, "status", "done")) }
+        if event == "pr" {
+            let waiting = if last.get_view("awaitingCi") is .Some(flag) { flag.as_bool() == .Some(true) } else { false }
+            return waiting
+        }
+        if event == "finish-ready" { return false }
+        return !(event == "finish-decision" && !crew.lane_core.is(last, "choice", "return"))
+    }
+    false
+}

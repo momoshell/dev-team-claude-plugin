@@ -1,0 +1,71 @@
+namespace crew.wait
+
+/// Records each pause, and applies one change in place of sleeping: `path` gets `text`.
+layer PollSleep.Scripted(move log: str, move path: str, move text: str): PollSleep needs { std.sys.Fs, std.sys.Stdio } {
+    fn pause(ms: u64) {
+        crew.wait.noted("$log", ms, "$path", "$text")
+    }
+}
+
+fn noted(log: str, ms: u64, path: str, text: str) needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let before = if std.sys.Fs.exists(log)? { crew.lane_core.read_lossy(log)? } else { "" }
+        std.sys.write_text(log, "$before$ms\n")?
+        if text == "remove" { std.sys.Fs.remove_tree(path)? } else { std.sys.write_text(path, text)? }
+    } catch {
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("scripted pause: $kind") },
+    }
+}
+
+const OPEN: str = r#"{"event":"stage-start","stage":"build"}"#
+const STOPPED: str = r#"{"event":"stage-start","stage":"build"}
+{"event":"verdict","stage":"build","status":"stopped","reason":"needs-guidance","observation":{"question":"Which port?"}}
+"#
+
+test "crew wait prints what the Node verb prints for the same lanes" {
+    let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
+    defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
+    let home = std.test.TempDir.path(dir).clone()
+    let env = provide { std.sys.SystemEnv } { crew.lanes.with_home(home)? }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, PollSleep.Live, crew.run_pid.ProbeIo.Live } {
+        crew.lanes.world(home)?
+        let none: Vec<str> = []
+        for args in [["alpha", "beta", "gamma", "delta", "died", "old", "eps", "zeta", "alpha"].to_vec(), ["theta", "alpha", "eta"].to_vec(), ["alpha", "no\u{1b}pe", "beta", "Bad"].to_vec(), none, ["--all"].to_vec()] {
+            crew.lanes.same(home, "wait", args)?
+        }
+    }
+}
+
+test "crew wait prints every lane that settled in one poll and names the rest" {
+    let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
+    defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
+    let home = std.test.TempDir.path(dir).clone()
+    let env = provide { std.sys.SystemEnv } { crew.lanes.with_home(home)? }
+    let root = "$home/.crew"
+    provide { std.sys.SystemFs, std.sys.Env.Fixed(move env), std.sys.Stdio.Capture } {
+        for lane in ["alpha", "beta", "gamma"] {
+            crew.lanes.put(root, lane, [OPEN].to_vec())?
+        }
+        std.sys.write_text("$root/dt-alpha/alpha/task/run.pid", "12\n")?
+        // Only the process answer changes in the sleep, so the second sample must probe again.
+        provide { crew.run_pid.ProbeIo.Scripted(home.clone()), PollSleep.Scripted("$home/log", "$home/signal-12", "3") } {
+            assert run(["alpha", "beta", "gamma"].to_vec()) == 0
+        }
+        assert std.sys.Fs.read_text("$home/log")? == "1000\n"
+        let printed = std.sys.Stdio.CaptureControl.stdout_text()?
+        assert printed.starts_with("alpha | stopped | build | run-died | not recorded | not archived\n")
+        assert printed.ends_with("Still running: beta, gamma\n")
+
+        std.sys.Stdio.CaptureControl.clear_stdout()
+        provide { crew.run_pid.ProbeIo.Scripted(home.clone()), PollSleep.Scripted("$home/log2", "$root/dt-beta/beta/task/journal.jsonl", STOPPED.clone()) } {
+            assert run(["beta", "gamma"].to_vec()) == 0
+        }
+        assert std.sys.Stdio.CaptureControl.stdout_text()? == "beta | stopped | build | needs-guidance | not recorded | not archived\nquestion: Which port?\nStill running: gamma\n"
+
+        std.sys.Stdio.CaptureControl.clear_stdout()
+        provide { crew.run_pid.ProbeIo.Scripted(home.clone()), PollSleep.Scripted("$home/log3", "$root/dt-gamma", "remove") } {
+            assert run(["gamma"].to_vec()) == 0
+        }
+        assert std.sys.Stdio.CaptureControl.stdout_text()? == "gamma | unknown | the lane can no longer be read\nStill running: none\n"
+    }
+}

@@ -1,0 +1,16 @@
+namespace crew.lane_source
+
+test "a journal whose only row is a base-proof cleanup marker reads unknown, not running" {
+    let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
+    defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
+    let home = std.test.TempDir.path(dir).clone()
+    provide { std.sys.SystemFs, crew.run_pid.ProbeIo.Scripted(home.clone()) } {
+        crew.lanes.put("$home/.crew", "marker", [r#"{"event":"base-proof-discard","lane":"marker","stoppedFor":"seat-escalated"}"#].to_vec())?
+        std.sys.write_text("$home/.crew/dt-marker/marker/task/run.pid", "123\n")?
+        std.sys.write_text("$home/signal-123", "3")?
+        let source = Source.new(home, false)
+        let runs = list(mut source, false)?
+        assert runs.len() == 1
+        assert runs[0].status == "unknown" && !runs[0].active
+    }
+}

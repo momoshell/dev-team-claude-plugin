@@ -16,3 +16,96 @@ pub fn rows(path: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { std.s
     }
     out
 }
+
+/// What a tolerant read of a journal found. `error` says why the file itself could not be read.
+pub struct Read {
+    pub rows: Vec<std.json.Value>
+    pub skipped: u64
+    pub error: Option<str>
+}
+
+fn code(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "ENOENT",
+        .Denied => "EACCES",
+        .NotDir => "ENOTDIR",
+        .IsDir => "EISDIR",
+        .NotPermitted => "EPERM",
+        .Exists => "EEXIST",
+        .Invalid => "EINVAL",
+        .NotEmpty => "ENOTEMPTY",
+        .TimedOut => "ETIMEDOUT",
+        .BrokenPipe => "EPIPE",
+        .WouldBlock => "EAGAIN",
+        .Other { code } => std.os.Errno.name(std.os.Errno { code }),
+        _ => std.sys.IoKind.message(kind),
+    }
+}
+
+/// The name Node gives the failure of kind `kind`.
+pub fn error_code(kind: std.sys.IoKind) -> str {
+    code(kind)
+}
+
+/// Every object row of the journal in the lane at `dir`, as `crew/lean-source.mjs` reads it: a blank
+/// line is skipped, any other line that is not an object is counted, and a journal that resolves
+/// outside the lane is not read.
+pub fn read(dir: str) -> Read needs { std.sys.Fs } {
+    let path = std.path.join(dir, "task/journal.jsonl")
+    let out = Read { rows: [], skipped: 0, error: .None }
+    try {
+        if !crew.lane_core.within(dir, path) {
+            let _ = std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?
+            out.error = .Some("task journal resolves outside the lane")
+            return out
+        }
+        for line in crew.lane_core.read_lossy(path)?.split("\n") {
+            if line.trim().is_empty() { continue }
+            try {
+                let row = std.json.Value.parse(line)?
+                if row.is_object() { out.rows.push(row) } else { out.skipped += 1 }
+            } catch {
+                std.json.Bad { .. } => { out.skipped += 1 },
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            out.error = .Some(if kind is .NotFound { "task journal was not recorded" } else { "task journal unreadable: ${code(kind)}" })
+        },
+    }
+    out
+}
+
+/// The `at` of the first row, when it is a number. A first row longer than 8 KiB is unknown, except
+/// the base CI check, whose run list can be long.
+pub fn first_row_at(path: str) -> Option<f64> needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let bytes = std.bytes.Bytes.new()
+        let chunk = std.bytes.Bytes.new()
+        let limit: u64 = 8192
+        let at: u64 = 0
+        loop {
+            chunk.clear()
+            let count = std.sys.Fs.read_some(fd, mut chunk)?
+            bytes.push_bytes(chunk.view_of())
+            while at < bytes.len() && bytes.view_of()[at] != '\n' {
+                at += 1
+            }
+            if at > limit {
+                let prefix = r#"{"event":"check","check":"base-ci","#
+                if limit > 8192 || !std.sys.decode_utf8_lossy(bytes.view_of()[0..prefix.len()].to_vec()).starts_with(prefix) { return .None }
+                limit = 16777215
+            }
+            if at <= limit && (at < bytes.len() || count == 0) { break }
+        }
+        let line = std.sys.decode_utf8_lossy(bytes.view_of()[0..at].to_vec())
+        let row = std.json.Value.parse(line)?
+        let .Some(value) = row.get_view("at") else { return .None }
+        value.as_f64()
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.json.Bad { .. } => .None,
+    }
+}

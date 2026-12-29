@@ -1,6 +1,6 @@
 # Crew in Blood: port plan
 
-**Status (2026-12-29).** Decisions D1 to D5 are closed and phase 0 is done. F1 is merged: the `crew` binary passes every verb to Node. The other Blood code here is the spikes. The work is tracked in epic #2940.
+**Status (2026-12-29).** Decisions D1 to D5 are closed and phase 0 is done. F1 and F2 are in: `lanes` and `wait` run in Blood, and the `crew` binary passes every other verb to Node. The work is tracked in epic #2940.
 
 This plan moves the crew runtime from Node to [Blood](https://blood-lang.org/) on the branch `integration/blood`. Node crew on `main` stays the runtime until the last phase.
 

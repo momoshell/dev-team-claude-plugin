@@ -114,12 +114,15 @@ process.exitCode = 7
 
   // The system searches PATH: relative and empty entries, and on past an entry it cannot use.
   const tools = dir('cwd', 'tools')
-  symlinkSync(process.execPath, join(tools, 'node'))
-  for (const [path, at] of [['tools', cwd], ['./tools', cwd], ['', tools], [`${join(scratch, 'empty')}:`, tools],
-    [`${join(scratch, 'decoy')}:${join(scratch, 'empty')}:${copy}:${nodeDir}`, cwd]]) {
+  chmodSync(file(join(tools, 'node'), '#!/bin/sh\nexit 9\n'), 0o755)
+  for (const [path, at, status] of [['tools', cwd, 9], ['./tools', cwd, 9], ['', tools, 9], [`${join(scratch, 'empty')}:`, tools, 9],
+    [`${join(scratch, 'decoy')}:${join(scratch, 'empty')}:${copy}:${nodeDir}`, cwd, 7]]) {
     const out = run(binary, ['show'], { env: { CREW_HOME: echo, PATH: path }, at })
-    assert.equal(out.status, 7, `${path}: ${out.stderr}`)
+    assert.equal(out.status, status, `${path}: ${out.stderr}`)
   }
+
+  // An argument that is not UTF-8 is refused before node starts. A shell passes the raw byte.
+  refusal(run('/bin/sh', ['-c', '"$0" show "$(printf "\\377")"', binary], { env: { CREW_HOME: echo } }), 1, /^crew show: .* not UTF-8/)
 
   // An unset PATH never means the current folder.
   const stub = dir('stub')

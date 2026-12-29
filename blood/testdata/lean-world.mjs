@@ -44,6 +44,7 @@ function act(prompt) {
     }
     writeFileSync(work + '/a.txt', 'hello ' + nth + '\\n')
     const sh = (line) => spawnSync('sh', ['-c', line], { cwd: work })
+    if (mode === 'rework' && nth === 2) writeFileSync(work + '/late.txt', 'late\\n')
     if (mode === 'conflict' || mode === 'moved-base') sh('git clone -q -b trunk ../origin.git ../other && cd ../other && echo theirs > ' + (mode === 'conflict' ? 'a.txt' : 'b.txt') + ' && git add -A && git commit -qm theirs && git push -q origin trunk')
     if (mode === 'stray-protected') sh('mkdir -p guard && echo x > guard/x')
     if (mode === 'taken') sh('git push -q origin $(git commit-tree -p HEAD -m other HEAD^{tree}):refs/heads/lane')
@@ -55,6 +56,9 @@ function act(prompt) {
     if (mode === 'stop-returned') { ready(); return 'hold' }
   } else {
     if (mode === 'stray') writeFileSync(work + '/stray.txt', 'x')
+    // What the prescribed command shows this reviewer.
+    const [, tree] = /changed since tree ([0-9a-f]{40})/.exec(prompt) ?? []
+    if (tree) writeFileSync(task + '/delta', spawnSync('git', ['diff', '--name-status', tree], { cwd: work, encoding: 'utf8' }).stdout)
     const changes = mode === 'rounds' || mode === 'one-round' || (['rework', 'part-read'].includes(mode) && nth === 1)
     const findings = changes ? [{ id: 'F1', severity: 'must-fix', summary: 'greet better', location: 'a.txt:1', trigger: 'run it' }] : []
     envelope({ verdict: changes ? 'changes-needed' : 'pass', findings, closed: ['rework', 'part-read'].includes(mode) && nth === 2 ? [{ id: 'F1', evidence: 'fixed' }] : [], quality: [], requirements: [{ requirement: 'greet', status: 'met', evidence: 'read' }], failure_modes: [], coverage: { read: ['a.txt'], complete: mode !== 'part-read' || nth === 2 } })
@@ -207,6 +211,7 @@ for (const [mode, reason, turns, changes] of LANES) {
   if (mode === 'rework') {
     const [, tree] = /changed since tree ([0-9a-f]{40})\. Use git diff/.exec(lane.prompt('reviewer', 5)) ?? []
     assert.equal(lane.git(lane.work, 'show', `${tree}:a.txt`), 'hello 1', context())
+    assert.equal(readFileSync(join(lane.task, 'delta'), 'utf8'), 'M\ta.txt\nA\tlate.txt\n', context())
   }
   if (mode === 'part-read') assert.match(lane.prompt('reviewer', 5), /\n## Full review\n/, context())
   assert.deepEqual(rows[1].seats.builder, { agent: 'claude', model: 'anthropic/m', effort: 'low' }, context())

@@ -102,6 +102,12 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
     .Some(written.stdout.trim().clone())
 }
 
+/// Stages the build, so the `git diff <tree>` a reviewer is given shows the files it added.
+pub fn stage(at: Checkout) -> bool
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    git(at, ["add", "-A"]).status == "green"
+}
+
 /// `withoutIssueTokens`: prose can never close or reference an issue.
 pub fn without_issue_tokens(text: str) -> str {
     let parts = text.split("#")

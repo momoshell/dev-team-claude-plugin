@@ -413,6 +413,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         run.observation = crew.record_json.object([("raise", string("judge"))].to_vec())
         return failed(.SeatUnmeasured)
     }
+    if !crew.publish.stage(run.checkout) { return failed(.PathsUnmeasured) }
     let changed: Vec<std.json.Value> = []
     for path in paths { changed.push(string(path)) }
     request.push(("changedPaths", std.json.Value.List { items: changed.items }))

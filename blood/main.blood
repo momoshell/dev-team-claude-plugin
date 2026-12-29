@@ -114,7 +114,7 @@ needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, st
     crew.onboard.verb(argv, no_node, crew.calibration.Budgets.new()) ?? pass_through("onboard")
 }
 
-const USAGE: str = "usage: crew seat-turn REQUEST.json\n       crew pi-turn MESSAGE PROGRAM [ARG...]\n       crew hook readonly|turn|scout|gates|readgate|fff"
+const USAGE: str = "usage: crew seat-turn REQUEST.json\n       crew pi-turn MESSAGE PROGRAM [ARG...]\n       crew hook readonly|turn|scout|gates|readgate|fff|session-start"
 
 /// Where the seat's launch is built from: the runtime checkout, this folder and this environment.
 pub fn seat_host() -> crew.claude.Host needs { std.sys.Env, std.sys.Fs, std.sys.Process }
@@ -185,7 +185,7 @@ fails { std.sys.IoError } {
 /// forwarder loaded, and prints what the turn collected as one JSON line.
 /// `crew hook NAME` runs one Claude Code hook in place of its Node script; `readgate` and `fff` are
 /// the hooks of the read gate.
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc, crew.readgate.Inspect, crew.run_pid.ProbeIo, crew.wait.PollSleep, crew.run_died.WriteIo } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc, crew.readgate.Inspect, crew.run_pid.ProbeIo, crew.wait.PollSleep, crew.run_died.WriteIo, crew.onboard_record.Publish } {
     let raw = std.os.args_bytes()
     let verb = if raw.len() > 0 { std.sys.decode_utf8_lossy(raw[0].view_of().to_vec()) } else { "" }
     if verb == "hook" {
@@ -194,9 +194,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
             let hook: crew.claude_readgate.Hook = if name == "fff" { .Fff } else { .Readgate }
             return crew.claude_readgate.run(hook, crew.claude_readgate.environment())
         }
-        return crew.bridges.claude.hook.run(name)
+        return provide { std.sys.ProcSys } { crew.bridges.claude.hook.run(name) }
     }
-    if verb == "lanes" || verb == "wait" || verb == "pause" || verb == "steps" || verb == "record-pr" || verb == "leftovers" || verb == "inbox" || verb == "show" {
+    if verb == "lanes" || verb == "wait" || verb == "pause" || verb == "steps" || verb == "record-pr" || verb == "leftovers" || verb == "inbox" || verb == "show" || verb == "ci-checks" {
         let rest: Vec<str> = []
         for i in 1..raw.len() {
             rest.push(std.sys.decode_utf8_lossy(raw[i].view_of().to_vec()))
@@ -205,6 +205,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
         if verb == "pause" { return crew.pause.run(rest) }
         if verb == "record-pr" { return crew.record_pr.run(rest) }
         if verb == "leftovers" { return crew.leftovers.run(rest) }
+        if verb == "ci-checks" {
+            return provide { std.sys.ProcSys } { crew.ci_checks.run(rest, crew.ci_checks.Budgets.new()) }
+        }
         if verb == "inbox" {
             return provide { std.sys.Net.Live, std.sys.Poll.Live } { crew.inbox.run(rest) }
         }

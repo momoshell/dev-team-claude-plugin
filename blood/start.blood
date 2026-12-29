@@ -193,7 +193,7 @@ needs { std.sys.Fs } fails { Refused } {
         },
     }
     if raw is .Some(text) {
-        let .Some(settings) = crew.record_json.parse(text) else {
+        let .Some(settings) = crew.record_json.parse_read(text) else {
             fail refused("invalid JSON in $path for suiteLock: ${crew.show_json.json_fault(text)}")
         }
         if crew.record_json.fields(settings).is_none() { fail refused("$path must contain a JSON object for suiteLock") }

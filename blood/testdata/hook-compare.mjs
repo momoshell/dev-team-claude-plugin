@@ -13,6 +13,7 @@ import { tmpdir } from 'node:os'
 import { delimiter, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createHash } from 'node:crypto'
+import { projectHash } from '../../crew/onboard.mjs'
 
 const [binary, comparator] = process.argv.slice(2).map((path) => resolve(path))
 assert.ok(comparator, 'usage: <comparator> <built crew>, run in blood/')
@@ -31,13 +32,15 @@ const NODE = {
   turn: join(checkout, 'crew/adapters/claude-turn-hooks.mjs'),
   scout: join(checkout, 'crew/adapters/adapter-claude.mjs'),
   gates: join(checkout, 'hooks/crew-gates.mjs'),
+  'session-start': join(checkout, 'hooks/crew-gates.mjs'),
 }
 let folders = 0
 const folder = () => { const path = join(scratch, `f${++folders}`); mkdirSync(path); return path }
 
 function run(impl, name, input, env, cwd = scratch) {
   const blood = impl === 'blood'
-  const argv = blood ? ['hook', name] : [NODE[name], ...(name === 'gates' ? ['pre-tool-use'] : [])]
+  const event = { gates: 'pre-tool-use', 'session-start': 'session-start' }[name]
+  const argv = blood ? ['hook', name] : [NODE[name], ...(event ? [event] : [])]
   const base = { PATH: `${blood ? tripwire : dirname(process.execPath)}${delimiter}/usr/bin${delimiter}/bin`, HOME: join(scratch, 'user') }
   const all = Object.fromEntries(Object.entries({ ...base, ...env }).filter(([, value]) => value !== undefined))
   const out = spawnSync(blood ? binary : process.execPath, argv, { input, env: all, cwd, encoding: 'utf8', timeout: 120_000 })
@@ -156,7 +159,7 @@ function pair(name, label, steps, names = []) {
 }
 
 function names() {
-  for (const args of [['hook'], ['hook', ''], ['hook', 'nope'], ['hook', 'turn', 'extra'], ['hook', 'session-start']]) {
+  for (const args of [['hook'], ['hook', ''], ['hook', 'nope'], ['hook', 'turn', 'extra'], ['hook', 'session-stop']]) {
     const out = spawnSync(binary, args, { env: { PATH: tripwire }, input: '{}', encoding: 'utf8', timeout: 30_000 })
     assert.equal(out.status, 2, args.join(' '))
     assert.equal(out.stdout, '')
@@ -335,6 +338,35 @@ function scout() {
   }
 }
 
+function sessionStart() {
+  const project = { suite: 'npm test', proof: [] }
+  const hash = projectHash(project)
+  const setup = (dir, record) => {
+    const repo = join(dir, 'repo')
+    mkdirSync(repo)
+    for (const args of [['init', '-q'], ['remote', 'add', 'origin', 'https://github.com/O/R.git']]) assert.equal(spawnSync('git', args, { cwd: repo, env: { PATH: process.env.PATH, HOME: join(dir, 'home') } }).status, 0)
+    if (record !== undefined) {
+      const at = join(dir, 'home/.crew/projects/github.com/o/r')
+      mkdirSync(at, { recursive: true })
+      writeFileSync(join(at, 'project.json'), record)
+    }
+    return `"cwd":${JSON.stringify(repo)}`
+  }
+  const both = (label, record, make, env = {}) => pair('session-start', label, (dir, hook) => {
+    const call = setup(dir, record)
+    const out = hook(make(call, dir), { HOME: join(dir, 'home'), ...env })
+    // The rows that must speak do, so two silent hooks are not taken for agreement.
+    if (label === 'a stale record' || label === 'plain') assert.match(out.stdout, /this checkout is/)
+    if (label === 'a valid record') assert.equal(out.stdout, '')
+  })
+  const plain = (call) => `{${call}}`
+  for (const label of Object.keys(forms(''))) both(label, undefined, (call) => forms(call)[label])
+  both('a stale record', JSON.stringify({ ...project, onboarded: { hash: 'wrong' } }), plain)
+  both('a valid record', JSON.stringify({ ...project, onboarded: { hash } }), plain)
+  both('outside git', undefined, (call, dir) => JSON.stringify({ cwd: dir }))
+  for (const role of ['builder', '']) both(`CREW_ROLE ${role}`, undefined, plain, { CREW_ROLE: role })
+}
+
 function timing() {
   const command = `cat ${'some/file.txt '.repeat(20_000)}&& kill 1`
   const input = JSON.stringify({ tool_name: 'Bash', cwd: scratch, tool_input: { command } })
@@ -357,6 +389,7 @@ try {
   gates()
   turn()
   scout()
+  sessionStart()
   timing()
   assert.equal(existsSync(trip), false, 'a Blood hook started node')
   console.log('side-by-side rows:', JSON.stringify(compared))

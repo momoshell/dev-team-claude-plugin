@@ -1,12 +1,14 @@
-/// What `crew inbox` shows of `crew/ci-learning.mjs`: the pending suggestions of this machine's
-/// `suiteGate: ci` projects, and the cards a peer sends. Reads only.
+/// `crew/ci-learning.mjs` without `recordCiFailures`: the learning file, the step each of its rows
+/// belongs to, and what `crew inbox` shows of the pending suggestions of this machine's
+/// `suiteGate: ci` projects and of the cards a peer sends.
 namespace crew.ci_learning
 
-const FILE: str = "ci-learning.json"
+pub const FILE: str = "ci-learning.json"
 const CARD_TEXT: [str; 4] = ["project", "workflow", "job", "step"]
 
+/// The member `key` of `v` as `JSON.parse` reads it, a repeated key having its last value.
 fn member(v: std.json.Value, key: str) -> std.json.Value {
-    if v.get_view(key) is .Some(found) { found.to_owned() } else { .Null }
+    crew.record_json.get(v, key) ?? std.json.Value.Null
 }
 
 fn str_value(s: str) -> std.json.Value {
@@ -21,10 +23,31 @@ pub fn unread_card(project: str, error: str) -> std.json.Value {
     std.json.ObjectBuilder.finish(move out)
 }
 
-struct Step {
+/// The rows of one step that count towards a suggestion.
+struct Seen {
     id: str
     names: Vec<str>
     rows: Vec<std.json.Value>
+}
+
+/// One row for each recorded step (`learnedSteps`).
+pub struct Step {
+    pub id: str
+    /// Workflow, job and step.
+    pub names: Vec<str>
+    /// `accepted`, `dismissed` or "".
+    pub decision: str
+    pub lanes: u64
+    /// Lanes that failed after the decision.
+    pub since: u64
+    /// When it was accepted, which names its script.
+    pub accepted_at: f64
+    pub suggested: bool
+    pub tests_unknown: u64
+    pub seconds: std.json.Value
+    pub seconds_reason: std.json.Value
+    pub command: std.json.Value
+    pub command_reason: std.json.Value
 }
 
 fn step_id(project: str, names: Vec<str>) -> str {
@@ -38,17 +61,18 @@ fn step_id(project: str, names: Vec<str>) -> str {
 }
 
 /// `.None` when the file is not there. A link or other non-file is refused, never followed.
-fn record_text(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+fn record_text(path: str) -> Option<str> needs { std.sys.Fs } fails { crew.onboard_record.Failed, Refused } {
     try {
         if !(std.sys.Fs.lstat(path)?.kind is .File) { fail Refused { why: "$path is not a regular file" } }
-        .Some(crew.lane_core.read_lossy(path)?)
     } catch {
-        std.sys.IoError { kind: .NotFound, .. } => .None,
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        std.sys.IoError { kind, .. } => fail crew.onboard_record.Failed { message: crew.journal.fault(kind, "lstat", path) },
         _ => ?,
     }
+    .Some(crew.onboard_record.read_file(path)?)
 }
 
-struct Refused {
+pub struct Refused {
     why: str
 }
 
@@ -62,8 +86,8 @@ fn exists(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     }
 }
 
-/// The dismissed and observed rows of the learning file.
-fn learning(path: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+/// The learning file, or an empty one when there is none.
+pub fn learning(path: str) -> std.json.Value needs { std.sys.Fs } fails { crew.onboard_record.Failed, Refused } {
     let .Some(text) = record_text(path)? else { return empty() }
     let wrong = "$path is not a version 1 learning file"
     let value = try { std.json.Value.parse(text)? } catch {
@@ -80,21 +104,109 @@ fn learning(path: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.Io
 
 fn empty() -> std.json.Value {
     let out = std.json.object()
+    out.push("version", std.json.Value.from_u64(1))
     out.push("observations", std.json.Value.parse("[]") catch { std.json.Bad { .. } => .Null })
     out.push("dismissed", std.json.ObjectBuilder.finish(std.json.object()))
     std.json.ObjectBuilder.finish(move out)
 }
 
-fn accepted(fast_checks: std.json.Value) -> Vec<str> {
-    let out: Vec<str> = []
+/// Each accepted step and when, from its `fastChecks` entry.
+fn accepted(fast_checks: std.json.Value) -> Map<str, f64> {
+    let out: Map<str, f64> = Map.new()
     for i in 0..(if fast_checks.is_array() { fast_checks.len() } else { 0 }) {
         let .Some(entry) = fast_checks.at_view(i) else { continue }
         let .Some(text) = entry.as_str() else { continue }
-        let prefix = "bash {projectDir}/ci-check-"
-        if !text.starts_with(prefix) || !text.ends_with(".sh") { continue }
-        let tail = text[prefix.len()..text.len() - 3].clone()
-        let parts = tail.split("-")
-        if parts.len() == 2 && parts[0].len() == 16 { out.push(parts[0].clone()) }
+        let (id, at) = crew.onboard_record.accepted(text)
+        if id != "" { out.insert(id, at) }
+    }
+    out
+}
+
+fn lane_count(rows: Vec<std.json.Value>) -> u64 {
+    let lanes: Set<str> = Set.new()
+    for row in rows { let _ = lanes.insert(member(row, "lane").encode()) }
+    lanes.len()
+}
+
+/// The recorded steps of one project, in the order first recorded. A failure that listed failing
+/// tests never counts.
+pub fn steps(project: str, record: std.json.Value, fast_checks: std.json.Value) -> Vec<Step> {
+    let seen: Vec<Seen> = []
+    let rows = member(record, "observations")
+    for i in 0..rows.len() {
+        let .Some(view) = rows.at_view(i) else { continue }
+        let row = view.to_owned()
+        let names: Vec<str> = []
+        for key in ["workflow", "jobName", "step"] {
+            if crew.record_json.text(member(row, key)) is .Some(name) && name != "" { names.push(name.clone()) }
+        }
+        if names.len() != 3 { continue }
+        let id = step_id(project, names.clone())
+        let at = seen.len()
+        for j in 0..seen.len() {
+            if seen[j].id == id { at = j }
+        }
+        if at == seen.len() { seen.push(Seen { id, names, rows: [] }) }
+        if member(row, "tests").as_bool() != .Some(true) { seen[at].rows.push(row) }
+    }
+    let taken = accepted(fast_checks)
+    let dismissed = member(record, "dismissed")
+    let out: Vec<Step> = []
+    for step in seen {
+        let lanes: Vec<str> = []
+        let tests: Vec<std.json.Value> = []
+        for row in step.rows {
+            let lane = member(row, "lane").encode()
+            let answer = crew.record_json.get(row, "tests") ?? std.json.Value.Bool { value: false }
+            let known = false
+            for i in 0..lanes.len() {
+                if lanes[i] == lane {
+                    tests[i] = answer.clone()
+                    known = true
+                }
+            }
+            if !known {
+                lanes.push(lane)
+                tests.push(answer)
+            }
+        }
+        let unknown: u64 = 0
+        for answer in tests {
+            if answer.is_null() { unknown += 1 }
+        }
+        let decision = ""
+        let decided: Option<f64> = .None
+        let accepted_at: f64 = 0.0
+        if taken.lookup(step.id) is .Some(at) {
+            decision = "accepted"
+            accepted_at = at
+            decided = .Some(at)
+        } else if crew.record_json.get(dismissed, step.id) is .Some(at) {
+            decision = "dismissed"
+            decided = at.as_f64()
+        }
+        let since: Vec<std.json.Value> = []
+        if decided is .Some(cut) {
+            for row in step.rows {
+                if member(row, "at").as_f64() is .Some(at) && at > cut { since.push(row.clone()) }
+            }
+        }
+        let seconds = std.json.Value.Null
+        let command = std.json.Value.Null
+        let seconds_reason = str_value("no-qualifying-failure")
+        let command_reason = str_value("no-qualifying-failure")
+        if step.rows.len() > 0 {
+            let latest = step.rows[step.rows.len() - 1].clone()
+            seconds = member(latest, "seconds")
+            command = member(latest, "command")
+            seconds_reason = member(latest, "secondsReason")
+            command_reason = member(latest, "commandReason")
+        }
+        out.push(Step {
+            id: step.id.clone(), names: step.names.clone(), decision: decision.clone(), lanes: lanes.len(),
+            since: lane_count(since), accepted_at, suggested: decision == "" && lanes.len() >= 2, tests_unknown: unknown,
+            seconds, seconds_reason, command, command_reason,
+        })
     }
     out
 }
@@ -159,65 +271,22 @@ pub fn valid_card(found: std.json.Value) -> bool {
     }
 }
 
-/// The suggested steps of one project, in the order first recorded.
+/// The cards of the suggested steps of one project.
 fn suggested(project: str, record: std.json.Value, fast_checks: std.json.Value) -> Vec<std.json.Value> {
-    let steps: Vec<Step> = []
-    let rows = member(record, "observations")
-    for i in 0..rows.len() {
-        let .Some(view) = rows.at_view(i) else { continue }
-        let row = view.to_owned()
-        let names: Vec<str> = []
-        for key in ["workflow", "jobName", "step"] {
-            if crew.lane_core.text(row, key) is .Some(name) && name != "" { names.push(name.clone()) }
-        }
-        if names.len() != 3 { continue }
-        let id = step_id(project, names.clone())
-        let at = steps.len()
-        for j in 0..steps.len() {
-            if steps[j].id == id { at = j }
-        }
-        if at == steps.len() { steps.push(Step { id, names, rows: [] }) }
-        // A failure that listed failing tests never counts.
-        if member(row, "tests").as_bool() != .Some(true) { steps[at].rows.push(row) }
-    }
-    let taken = accepted(fast_checks)
     let out: Vec<std.json.Value> = []
-    for step in steps {
-        if taken.contains(step.id) || member(record, "dismissed").get_view(step.id) is .Some(_) { continue }
-        let lanes: Vec<str> = []
-        let tests: Vec<std.json.Value> = []
-        for row in step.rows {
-            let lane = member(row, "lane").encode()
-            let answer = if row.get_view("tests") is .Some(found) { found.to_owned() } else { std.json.Value.Bool { value: false } }
-            let seen = false
-            for i in 0..lanes.len() {
-                if lanes[i] == lane {
-                    tests[i] = answer.clone()
-                    seen = true
-                }
-            }
-            if !seen {
-                lanes.push(lane)
-                tests.push(answer)
-            }
-        }
-        if lanes.len() < 2 { continue }
-        let unknown: u64 = 0
-        for answer in tests {
-            if answer.is_null() { unknown += 1 }
-        }
-        let latest = step.rows[step.rows.len() - 1].clone()
+    for step in steps(project, record, fast_checks) {
+        if !step.suggested { continue }
         let found = std.json.object()
         found.push("project", str_value(project))
         found.push("workflow", str_value(step.names[0]))
         found.push("job", str_value(step.names[1]))
         found.push("step", str_value(step.names[2]))
         found.push("id", str_value(step.id))
-        found.push("lanes", std.json.Value.from_u64(lanes.len()))
-        found.push("seconds", member(latest, "seconds"))
-        found.push("testsUnknown", std.json.Value.from_u64(unknown))
-        found.push("command", member(latest, "command"))
-        found.push("commandReason", member(latest, "commandReason"))
+        found.push("lanes", std.json.Value.from_u64(step.lanes))
+        found.push("seconds", step.seconds.clone())
+        found.push("testsUnknown", std.json.Value.from_u64(step.tests_unknown))
+        found.push("command", step.command.clone())
+        found.push("commandReason", step.command_reason.clone())
         out.push(card(std.json.ObjectBuilder.finish(move found)))
     }
     out
@@ -257,9 +326,27 @@ pub fn suggestions(root: str) -> Vec<std.json.Value> needs { std.sys.Fs } {
                 }
             } catch {
                 Refused { why } => cards.push(unread_card(project, why)),
-                std.sys.IoError { kind, path } => cards.push(unread_card(project, "${crew.journal.error_code(kind)}: '$path'")),
+                crew.onboard_record.Failed { message } => cards.push(unread_card(project, message)),
+                // Only `exists` is left to fail with one.
+                std.sys.IoError { kind, path } => cards.push(unread_card(project, crew.journal.fault(kind, "lstat", path))),
             }
         }
     }
     cards
+}
+
+/// `replaceFile`: `text` staged beside `name`, private, and renamed over it.
+pub fn replace_file(dir: str, name: str, text: str)
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, crew.onboard_record.Publish }
+fails { crew.onboard_record.Failed } {
+    let temp = std.path.join(dir, ".$name.${std.sys.Process.pid()}-${std.sys.Clock.now()}.tmp")
+    let target = std.path.join(dir, name)
+    // A renamed temp is gone already, so this only removes what a failure left.
+    defer std.sys.Fs.remove(temp) ?? ()
+    crew.onboard_record.write_new(temp, text, 384u32)?
+    try {
+        crew.onboard_record.Publish.rename(temp, target)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail crew.onboard_record.Failed { message: crew.journal.fault(kind, "rename", "$temp' -> '$target") },
+    }
 }

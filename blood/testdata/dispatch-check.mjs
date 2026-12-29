@@ -6,10 +6,12 @@
 // journal, starts no lane and leaves nothing behind.
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { projectHash } from '../../crew/onboard.mjs'
 
 assert.ok(process.argv[2], 'usage: node dispatch-check.mjs <built crew>')
 const binary = resolve(process.argv[2])
@@ -48,7 +50,7 @@ const USAGE = [
   ['viz', '--bogus'], ['where', 'extra'], ['update', '--bogus'], ['update', '--force', '--force'],
 ]
 
-const PORTED = ['onboard', 'pause', 'lanes', 'wait', 'steps', 'record-pr', 'leftovers', 'inbox', 'show', 'start']
+const PORTED = ['onboard', 'pause', 'lanes', 'wait', 'steps', 'record-pr', 'leftovers', 'inbox', 'show', 'ci-checks', 'start']
 
 // A node that only records that it was started.
 const trip = join(scratch, 'tripped')
@@ -201,8 +203,106 @@ process.exitCode = 7
   const unset = spawnSync(binary, ['finish'], { cwd: stub, env: { HOME: base.HOME, CREW_HOME: echo }, input: '' })
   assert.notEqual(unset.status, 66, 'ran ./node with PATH unset')
 
+  await ciChecks()
   await signals()
   spikes()
+}
+
+// `text` as one word of shell text.
+const word = (text) => `'${text.replaceAll("'", "'\\''")}'`
+
+// `ci-checks` on a synthetic project found from the working directory: it lists as Node does, and
+// shows the whole script and its question while standard input is still open.
+async function ciChecks() {
+  const home = dir('ci-checks', 'home')
+  const repo = dir('ci-checks', 'repo')
+  const env = { ...noNode, PATH: `${noNode.PATH}${delimiter}/usr/bin${delimiter}/bin`, HOME: home }
+  for (const args of [['init', '-q'], ['-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-q', '--allow-empty', '-m', 'base'], ['remote', 'add', 'origin', 'https://github.com/O/R.git']]) {
+    assert.equal(run('git', args, { at: repo }).status, 0)
+  }
+  const record = join(home, '.crew/projects/github.com/o/r')
+  const project = { suite: 'npm test', proof: [], suiteGate: 'ci' }
+  file(join(record, 'project.json'), JSON.stringify({ ...project, onboarded: { hash: projectHash(project) } }))
+  const seen = (lane) => ({ lane, at: 1, workflow: 'CI', jobName: 'lint', step: 'Run lint', command: 'true', tests: false })
+  file(join(record, 'ci-learning.json'), JSON.stringify({ version: 1, observations: [seen('a'), seen('b')], dismissed: {} }))
+  const node = run(process.execPath, [join(checkout, 'bin/crew.mjs'), 'ci-checks', 'list'], { env: { HOME: home }, at: repo })
+  assert.equal(node.status, 0, String(node.stderr))
+  assert.deepEqual(run(binary, ['ci-checks', 'list'], { env, at: repo }), node)
+
+  const id = createHash('sha256').update(JSON.stringify(['o/r', 'CI', 'lint', 'Run lint'])).digest('hex').slice(0, 16)
+  const ran = join(scratch, 'ci-checks', 'ran')
+  const child = spawn(binary, ['ci-checks', 'accept', id, '--command', `: > ${word(ran)}`], { cwd: repo, env: { ...base, ...env }, stdio: ['pipe', 'pipe', 'pipe'] })
+  // `close`, not `exit`: the last of stderr can arrive after the child exits.
+  const ended = new Promise((done) => child.on('close', done))
+  const timer = setTimeout(() => child.kill('SIGKILL'), 10_000)
+  let out = ''
+  let err = ''
+  child.stderr.on('data', (text) => { err += text })
+  const asked = new Promise((done) => child.stdout.on('data', (text) => { out += text; if (out.endsWith('[y/N] ')) done(true) }))
+  assert.ok(await Promise.race([asked, ended.then(() => false)]), `no question before the answer: ${out}${err}`)
+  assert.ok(out.includes(`| : > ${word(ran)}\n`), `the preview does not show the command: ${out}`)
+  child.stdin.write('n\n')
+  assert.equal(await ended, 1, err)
+  clearTimeout(timer)
+  assert.match(err, /not confirmed/)
+  assert.equal(existsSync(ran), false)
+  child.stdin.destroy()
+  relativeScratch({ env, repo, record, id, project })
+}
+
+// The script's path is `TMPDIR` as it was given. A relative one is read from the launch folder when
+// the script is written and from the checkout when Bash opens it, so this needs a known launch folder.
+function relativeScratch({ env, repo, record, id, project }) {
+  const target = join(record, 'project.json')
+  const onboarded = (value) => JSON.stringify({ ...value, onboarded: { hash: projectHash(value) } })
+  const entries = () => readdirSync(record).sort()
+  const untimed = (out) => ({ ...out, ...Object.fromEntries(['stdout', 'stderr'].map((key) => [key, String(out[key])
+    .replace(/crew-proof-\w{6}/g, 'crew-proof-#').replace(/took [\d.]+s/g, 'took #s').replace(/(ci-check-\w{16})-\d+/g, '$1-#')])) })
+  const ran = join(scratch, 'ci-checks', 'ran')
+  const accept = (verb, tmp, at) => {
+    const [cmd, first] = verb === 'node' ? [process.execPath, [join(checkout, 'bin/crew.mjs')]] : [binary, []]
+    const out = run(cmd, [...first, 'ci-checks', 'accept', id, '--command', `: > ${word(ran)}`, '--checkout', repo], { env: { ...env, TMPDIR: tmp }, at, input: 'y\n' })
+    assert.deepEqual(readdirSync(at).filter((name) => name.startsWith('crew-proof-')), [], `${verb} ${tmp}: a scratch folder is left`)
+    assert.equal(String(run('git', ['worktree', 'list'], { at: repo }).stdout).trim().split('\n').length, 1, `${verb} ${tmp}: a checkout is left registered`)
+    return untimed(out)
+  }
+  const before = onboarded(project)
+  writeFileSync(target, before)
+  const folder = entries()
+
+  // Nothing is at the path from the checkout: Bash finds no script, in both.
+  const launch = dir('ci-checks', 'launch')
+  const missing = accept('node', '.', launch)
+  assert.equal(missing.status, 1, missing.stderr)
+  assert.match(missing.stderr, /exit 127[^]*crew-proof-#\/ci-check\.sh: No such file/)
+  assert.deepEqual(accept('blood', '.', launch), missing)
+  assert.equal(existsSync(ran), false)
+  assert.equal(readFileSync(target, 'utf8'), before)
+  assert.deepEqual(entries(), folder)
+
+  // Two levels up from the launch folder and from the checkout is one place: the script runs.
+  const deep = dir('ci-checks', 'deep', 'er')
+  const green = accept('node', '../..', deep)
+  assert.equal(green.status, 0, green.stderr)
+  for (const name of entries()) if (!folder.includes(name)) rmSync(join(record, name))
+  writeFileSync(target, before)
+  rmSync(ran)
+  assert.deepEqual(accept('blood', '../..', deep), green)
+  assert.equal(existsSync(ran), true)
+  assert.equal(entries().length, folder.length + 1)
+  for (const name of entries()) if (!folder.includes(name)) rmSync(join(record, name))
+  rmSync(ran)
+  assert.deepEqual(readdirSync(join(scratch, 'ci-checks')).filter((name) => name.startsWith('crew-proof-')), [])
+
+  // Setup leaves another script at that path: it is not the one shown, so it is not run.
+  file(join(record, 'setup.sh'), `d=$(basename "$(dirname "$PWD")")\nmkdir "$d"\nprintf '%s\\n' ${word(`: > ${word(ran)}`)} > "$d/ci-check.sh"\n`)
+  const planted = onboarded({ ...project, worktreeSetup: 'sh {projectDir}/setup.sh' })
+  writeFileSync(target, planted)
+  const other = accept('blood', '.', launch)
+  assert.equal(other.status, 1, other.stderr)
+  assert.match(other.stderr, /names another file in the scratch checkout, so the command was not run/)
+  assert.equal(existsSync(ran), false)
+  assert.equal(readFileSync(target, 'utf8'), planted)
 }
 
 // The pass-through replaces the Blood process, so a signal to its PID is a signal to Node.

@@ -142,6 +142,7 @@ needs { std.sys.Fs, std.sys.Clock, std.sys.Process, crew.run_pid.ProbeIo } {
         .None
     } catch {
         std.sys.IoError { kind, .. } => .Some("cannot write the snooze file: ${crew.journal.error_code(kind)}"),
+        crew.run_died.Unwritten { kind, .. } => .Some("cannot write the snooze file: ${crew.journal.error_code(kind)}"),
         std.json.Bad { .. } => .Some("cannot write the snooze file: a value is too deep"),
     }
 }

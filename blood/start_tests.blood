@@ -6,8 +6,9 @@ test "crew start matches Node files, refusals, and last-slot admission" {
         let dir = std.test.TempDir.new()?
         defer std.test.TempDir.close(move dir) ?? ()
         let root = std.test.TempDir.path(dir).clone()
-        let build = std.sys.command("blood")
-        for arg in ["build", "crew.main", "-o", "$root/crew"] { std.sys.arg(mut build, arg.clone()) }
+        // The suite also runs a Blood found under `~/.blood/bin`, which need not be on PATH.
+        let build = std.sys.command("sh")
+        for arg in ["-c", r#"PATH="$PATH:$HOME/.blood/bin" exec "${BLOOD_BIN:-blood}" build crew.main -o "$0""#, "$root/crew"] { std.sys.arg(mut build, arg.clone()) }
         let built = std.sys.Process.run_status(build)?
         assert built.status is .Code
         if built.status is .Code { code } { assert code == 0 }

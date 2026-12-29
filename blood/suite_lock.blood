@@ -117,6 +117,12 @@ fails { std.sys.IoError } {
     Seen { fence, holder: holder(record, path, host) }
 }
 
+/// The lock folder under what Git named. `..` is taken off before links are followed, as Node does.
+fn folder(cwd: str, said: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.normalize(if said.starts_with("/") { said.clone() } else { "$cwd/$said" })
+    "${std.sys.Fs.resolve(dir)?}/crew-suite-lock"
+}
+
 /// `<git common dir>/crew-suite-lock`, or why it could not be found.
 fn root(cwd: str, timeout_ms: u64) -> Option<str>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
@@ -129,8 +135,7 @@ fails { std.sys.IoError } {
     crew.child.end_if_stopped(move watcher, ran.stopped || ran.status == "cancelled")?
     let said = ran.stdout.trim().clone()
     if ran.status != "green" || said.is_empty() { return .None }
-    let dir = if said.starts_with("/") { said } else { "$cwd/$said" }
-    .Some("${std.sys.Fs.resolve(dir)?}/crew-suite-lock")
+    .Some(folder(cwd, said)?)
 }
 
 /// The record this process publishes. Node reads it as its own.

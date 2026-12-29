@@ -1,0 +1,43 @@
+namespace crew.lane_overlap
+
+fn rows(text: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for line in text.split("\n") { if crew.record_json.parse(line.clone()) is .Some(row) { out.push(row) } }
+    out
+}
+
+test "planned files meet a holder's files and folders both ways, once each, and an unusable path is reported" {
+    let s = State { timeout_ms: 1000, scope: ["src/a.js", "lib"].to_vec(), matches: [], unreadable: [] }
+    s.add("lane:p", ["./src/a.js", "lib/x", "libs/y", "src", "other"].to_vec(), "p diff", 0)
+    s.add("lane:p", ["src/a.js"].to_vec(), "PR #4 files", 4)
+    s.add("pr:9", ["../src/a.js", "lib/"].to_vec(), "PR #9 files", 9)
+    let found: Vec<str> = []
+    for pair in s.matches { found.push("${pair.holder} ${pair.path} ${pair.pr}") }
+    assert found == ["lane:p lib/x 0", "lane:p src/a.js 4", "pr:9 lib 9"].to_vec()
+    assert s.unreadable.len() == 1 && s.unreadable[0].source == "PR #9 files"
+    let asked = question("me", s.matches)
+    assert asked.contains("- lane:p (PR #4): \"src/a.js\"") && asked.contains("- pr:9: \"lib\"")
+    assert asked.contains("merge-order: lane:p pr:9 lane:me")
+}
+
+test "a peer's plan counts only from its last accepted return, and a return without its row is not trusted" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("overlap-plan-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let task = tmp.path()
+        let plan = r#"{"role":"planner","id":"p.planner.1","status":"done","summary":"s","details":{"plan_path":"/p","subject":"feat: x","files_in_scope":["lib/k"]}}"#
+        let accepted = "{\"event\":\"envelope\",\"role\":\"planner\",\"id\":\"p.planner.1\",\"defects\":[],\"error\":null,\"parsed\":$plan}"
+        // A turn that failed has an error object and is passed over.
+        let failed = "{\"event\":\"envelope\",\"role\":\"planner\",\"id\":\"p.planner.2\",\"defects\":[],\"error\":{\"message\":\"m\"},\"parsed\":${plan.replace("planner.1", "planner.2")}}"
+        std.sys.write_text("$task/planner-1.json", plan)?
+        let (why, scope) = recorded_scope(task, "p", rows("$accepted\n$failed"))
+        assert why == "" && scope == ["lib/k"].to_vec()
+        std.sys.write_text("$task/planner-3.json", plan)?
+        let (missing, _) = recorded_scope(task, "p", rows(accepted))
+        assert missing == "planner-3.json has no planner journal row"
+        std.sys.Fs.remove("$task/planner-3.json")?
+        std.sys.write_text("$task/planner-1.json", plan.replace("lib/k", "lib/other"))?
+        let (changed, _) = recorded_scope(task, "p", rows(accepted))
+        assert changed == "planner-1.json does not match a valid recorded return"
+    }
+}

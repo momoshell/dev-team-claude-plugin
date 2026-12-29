@@ -13,6 +13,7 @@ struct Rules {
     passed: u64
     committed: u64
     ending: Ending
+    repaired: bool = false
 }
 
 /// The order of a clean run, as the plan states it.
@@ -39,12 +40,12 @@ fn after(stage: Stage) -> Option<Stage> {
 }
 
 fn may_rework(stage: Stage) -> bool {
-    stage == .Build || stage == .FastCheck || stage == .Review
+    stage == .Build || stage == .FastCheck || stage == .Suite || stage == .Review
 }
 
-/// The seven steps that are not ported can only pass.
+/// The six steps that are not ported can only pass.
 fn passes_only(stage: Stage) -> bool {
-    stage == .Proof || stage == .Suite || stage == .SecondReview || stage == .OutwardCheck || stage == .Lead || stage == .Recheck || stage == .Ci
+    stage == .Proof || stage == .SecondReview || stage == .OutwardCheck || stage == .Lead || stage == .Recheck || stage == .Ci
 }
 
 /// Whether passing every remaining stage from `from` ends the run.
@@ -77,6 +78,11 @@ struct Lane { rounds: Rounds, rows: Vec<Row> }
 
 impl verify.Model<Rules, Event> for Lane {
     fn init(m: Self, mut out: Vec<Rules>) {
+        // A mechanical lane has no planner.
+        if m.rounds.mechanical {
+            out.push(Rules { at: .BaseFetch, planned: 0, built: 0, reviewed: 0, passed: 0, committed: 0, ending: .Open })
+            return
+        }
         out.push(Rules { at: .Plan, planned: 1, built: 0, reviewed: 0, passed: 0, committed: 0, ending: .Open })
     }
 
@@ -94,11 +100,30 @@ impl verify.Model<Rules, Event> for Lane {
                 let n = s
                 if s.at == .Review { n.passed = s.built }
                 if s.at == .Commit { n.committed = s.built }
+                if m.rounds.mechanical && s.at == .Suite {
+                    // No review: the suite's tree is the one committed.
+                    n.passed = s.built
+                    return .Some(goto(n, m.rounds, .Commit))
+                }
                 if after(s.at) is .Some(stage) { return .Some(goto(n, m.rounds, stage)) }
                 n.ending = .Pr
                 .Some(n)
             },
-            .Rework => if may_rework(s.at) { .Some(goto(s, m.rounds, .Build)) } else { .None },
+            .Rework => {
+                if !may_rework(s.at) { return .None }
+                if m.rounds.mechanical && s.at == .Suite {
+                    let n = s
+                    if s.repaired {
+                        n.ending = .Stopped { why: .ExitNonzero }
+                    } else {
+                        n.repaired = true
+                        n.at = .Build
+                        n.built += 1
+                    }
+                    return .Some(n)
+                }
+                .Some(goto(s, m.rounds, .Build))
+            },
             .Failed { why } => {
                 if passes_only(s.at) { return .None }
                 let n = s
@@ -115,7 +140,11 @@ impl verify.Model<Rules, Event> for Lane {
         if (s.at == .Publish || s.ending == .Pr) && (s.committed == 0 || s.committed != s.passed) {
             broken.push(verify.FailureId.invariant("publish", .Custom("publish without a commit")))
         }
-        if s.built > m.rounds.builder || s.reviewed > m.rounds.reviewer {
+        if m.rounds.mechanical && s.reviewed > 0 {
+            broken.push(verify.FailureId.invariant("mechanical", .Custom("a mechanical lane was reviewed")))
+        }
+        let extra: u64 = if s.repaired { 1 } else { 0 }
+        if s.built > m.rounds.builder + extra || s.reviewed > m.rounds.reviewer {
             broken.push(verify.FailureId.invariant("rounds", .Custom("round bound exceeded")))
         }
     }
@@ -128,7 +157,7 @@ fn disagreement(rounds: Rounds, rows: Vec<Row>) -> str {
     let queue: Vec<(Rules, State)> = []
     let inits: Vec<Rules> = []
     verify.Model.init(model, mut inits)
-    queue.push((inits[0], start()))
+    queue.push((inits[0], start(rounds)))
     let seen: Set<Rules> = Set.new()
     let events: Vec<Event> = [.Passed, .Rework, .Failed { why: .RunnerThrew }]
     let at: u64 = 0
@@ -167,6 +196,7 @@ test "thin lane dispatcher conforms to the independent model" {
         let found = verify.Spec.try_explore(verify.spec(Lane { rounds, rows: table() }), verify.ExploreOptions { name: "lane" })
         assert found.space.is_exhausted()
     }
+    assert disagreement(Rounds { builder: 1, mechanical: true }, table()) == ""
 }
 
 test "a stage transition changed to one the rules do not allow fails the model check" {

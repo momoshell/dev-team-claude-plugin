@@ -1,0 +1,485 @@
+/// `crew/lane-overlap.mjs`: the files a new plan names, compared with the other live lanes and the
+/// repository's open PRs. What cannot be read is reported and never hides a proved match.
+namespace crew.lane_overlap
+
+const PRS: str = "query($$owner: String!, $$name: String!, $$cursor: String) { repository(owner: $$owner, name: $$name) { pullRequests(states: OPEN, first: 100, after: $$cursor) { totalCount pageInfo { hasNextPage endCursor } nodes { number headRefName headRepository { nameWithOwner } } } } }"
+const FILES: str = "query($$owner: String!, $$name: String!, $$number: Int!, $$cursor: String) { repository(owner: $$owner, name: $$name) { pullRequest(number: $$number) { state changedFiles files(first: 100, after: $$cursor) { pageInfo { hasNextPage endCursor } nodes { path } } } } }"
+
+pub struct Budgets {
+    pub command_timeout_ms: u64 = 30000
+}
+
+pub struct Pair {
+    pub holder: str
+    pub path: str
+    /// 0 when the holder has no open PR.
+    pub pr: u64
+}
+
+pub struct Unreadable {
+    pub source: str
+    pub reason: std.json.Value
+}
+
+pub struct Found {
+    pub pairs: Vec<Pair>
+    pub unreadable: Vec<Unreadable>
+}
+
+struct Pr {
+    number: u64
+    branch: str
+    repo: str
+}
+
+struct State {
+    timeout_ms: u64
+    scope: Vec<str>
+    matches: Vec<Pair>
+    unreadable: Vec<Unreadable>
+}
+
+fn string(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+fn at(v: std.json.Value, key: str) -> std.json.Value {
+    crew.seat_value.at(v, key)
+}
+
+fn text(v: std.json.Value, key: str) -> str {
+    crew.lane_core.text(v, key) ?? ""
+}
+
+fn State.warn(mut s: State, source: str, reason: str) {
+    s.unreadable.push(Unreadable { source: source.clone(), reason: string(reason) })
+}
+
+fn relative(name: str) -> Option<str> {
+    if name.contains("\0") || name.contains("\u{FFFD}") { return .None }
+    let path = name.clone()
+    while path.starts_with("./") { path = path[2..path.len()].clone() }
+    while path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+    if path.is_empty() { return .None }
+    for part in path.split("/") { if part == "" || part == "." || part == ".." { return .None } }
+    .Some(path)
+}
+
+fn State.add(mut s: State, holder: str, paths: Vec<str>, source: str, pr: u64) {
+    let invalid = false
+    for name in paths {
+        let .Some(path) = relative(name) else {
+            invalid = true
+            continue
+        }
+        let shared: Vec<str> = []
+        for entry in s.scope {
+            if path == entry || path.starts_with("$entry/") { shared.push(path.clone()) } else if entry.starts_with("$path/") { shared.push(entry.clone()) }
+        }
+        for one in shared {
+            let kept: Vec<Pair> = []
+            for pair in s.matches {
+                if pair.holder != holder || pair.path != one { kept.push(Pair { holder: pair.holder.clone(), path: pair.path.clone(), pr: pair.pr }) }
+            }
+            kept.push(Pair { holder: holder.clone(), path: one.clone(), pr })
+            s.matches = kept
+        }
+    }
+    if invalid { s.warn(source, "contains an invalid repository path") }
+}
+
+/// The output of a green command, else why it is unreadable.
+fn command(timeout_ms: u64, cwd: str, program: str, args: Vec<str>) -> (bool, str)
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { std.sys.IoError } {
+    let watcher = crew.child.stop_signals()?
+    let ran = crew.checks.run(crew.checks.Spec { cwd: cwd.clone(), program: program.clone(), args: args.clone(), env: crew.checks.clean_env(), timeout_ms }, crew.checks.Controls.new(), watcher)
+    crew.child.end_if_stopped(move watcher, ran.stopped || ran.status == "cancelled")?
+    if ran.status == "green" { return (true, ran.stdout.clone()) }
+    let said = ran.stderr.trim().clone()
+    let why = if said.is_empty() { ran.reason.clone() } else if said.len() > 512 {
+        let end = 512
+        while !said.is_char_boundary(end) { end -= 1 }
+        said[0..end].clone()
+    } else { said }
+    (false, "$program ${args[if program == "git" { 1 } else { 0 }]}: $why")
+}
+
+fn git(timeout_ms: u64, cwd: str, args: Vec<str>) -> (bool, str)
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { std.sys.IoError } {
+    let all: Vec<str> = ["--no-optional-locks"].to_vec()
+    for one in args { all.push(one.clone()) }
+    command(timeout_ms, cwd, "git", all)?
+}
+
+fn repo_name(repo: str) -> bool {
+    let parts = repo.split("/")
+    if parts.len() != 2 { return false }
+    for part in parts {
+        if part.is_empty() { return false }
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            if !(std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '.' || b == '-') { return false }
+        }
+    }
+    true
+}
+
+/// The GitHub repository of `cwd`'s origin, or why it has none.
+fn repository(timeout_ms: u64, cwd: str) -> (bool, str)
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { std.sys.IoError } {
+    let (ok, said) = git(timeout_ms, cwd, ["remote", "get-url", "origin"].to_vec())?
+    if !ok { return (false, said) }
+    let repo = crew.onboard_record.github_repo(said.trim()) ?? ""
+    if !repo_name(repo) { return (false, "origin does not identify a github.com repository") }
+    (true, repo)
+}
+
+/// Every node of a paginated connection, `files` naming which. False when it is not whole, which
+/// is reported.
+fn pages(mut s: State, cwd: str, repo: str, source: str, number: u64, mut nodes: Vec<std.json.Value>) -> bool
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { std.sys.IoError } {
+    let parts = repo.split("/")
+    let cursors: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let cursor = ""
+    let count: i64 = -1
+    let defect = ""
+    loop {
+        let args: Vec<str> = ["api", "graphql", "--hostname", "github.com", "-f", "query=${if number == 0 { PRS } else { FILES }}", "-f", "owner=${parts[0]}", "-f", "name=${parts[1]}"].to_vec()
+        if number > 0 {
+            args.push("-F")
+            args.push("number=$number")
+        }
+        if !cursor.is_empty() {
+            args.push("-f")
+            args.push("cursor=$cursor")
+        }
+        let (ok, said) = command(s.timeout_ms, cwd, "gh", args)?
+        if !ok {
+            s.warn(source, said)
+            return false
+        }
+        let .Some(reply) = crew.record_json.parse(said) else {
+            s.warn(source, "the reply is not JSON")
+            return false
+        }
+        let errors = crew.seat_value.items(at(reply, "errors"))
+        if errors.len() > 0 {
+            s.warn(source, crew.lane_core.text(errors[0], "message") ?? "GraphQL returned errors")
+            return false
+        }
+        let data = at(at(reply, "data"), "repository")
+        let connection = if number == 0 { at(data, "pullRequests") } else { at(at(data, "pullRequest"), "files") }
+        let total = if number == 0 { crew.record_json.integer(at(connection, "totalCount")) } else { crew.record_json.integer(at(at(data, "pullRequest"), "changedFiles")) }
+        if crew.record_json.list(at(connection, "nodes")).is_none() || (number > 0 && text(at(data, "pullRequest"), "state") != "OPEN") {
+            s.warn(source, "missing page of results")
+            return false
+        }
+        let found = crew.seat_value.items(at(connection, "nodes"))
+        for node in found {
+            let key = if number == 0 {
+                let n = crew.record_json.integer(at(node, "number")) ?? 0
+                // A PR whose fork is gone has a null head repository; any other shape is unreadable.
+                let from = at(node, "headRepository")
+                let sound = if from.is_null() { crew.seat_value.has(node, "headRepository") } else { repo_name(text(from, "nameWithOwner")) }
+                if n > 0 && !text(node, "headRefName").is_empty() && sound { "$n" } else { "" }
+            } else { relative(text(node, "path")) ?? "" }
+            if key.is_empty() || !seen.insert(key) { defect = "invalid or repeated entries" } else { nodes.push(node.clone()) }
+        }
+        let now = total ?? -1
+        if now < 0 || (count >= 0 && count != now) { defect = "missing or changing entry count" }
+        count = now
+        let info = at(connection, "pageInfo")
+        let more = crew.record_json.boolean(at(info, "hasNextPage"))
+        if more == .Some(false) { break }
+        cursor = text(info, "endCursor")
+        if more != .Some(true) || cursor.is_empty() || cursors.contains(cursor) || found.len() == 0 {
+            s.warn(source, "missing or repeated pagination cursor")
+            return false
+        }
+        cursors.push(cursor.clone())
+    }
+    let got = nodes.len().to_i64()
+    if !defect.is_empty() || got != count {
+        s.warn(source, "incomplete results: ${if defect.is_empty() { "$got distinct entries, expected $count" } else { defect }}")
+        return false
+    }
+    true
+}
+
+/// The text of a regular file that, links followed, lies inside `dir`.
+fn read_inside(dir: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        if !(std.sys.Fs.stat(crew.lane_core.real(path)?)?.kind is .File) || !crew.lane_core.within(dir, path) { return .None }
+        .Some(crew.lane_core.read_lossy(path)?)
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+fn same(a: std.json.Value, b: std.json.Value) -> bool {
+    if crew.record_json.fields(a) is .Some(mine) {
+        let .Some(theirs) = crew.record_json.fields(b) else { return false }
+        if mine.len() != theirs.len() { return false }
+        for (key, value) in mine { if !crew.seat_value.has(b, key) || !same(value, at(b, key)) { return false } }
+        return true
+    }
+    if crew.record_json.list(a).is_some() {
+        if crew.record_json.list(b).is_none() { return false }
+        let mine = crew.seat_value.items(a)
+        let theirs = crew.seat_value.items(b)
+        if mine.len() != theirs.len() { return false }
+        for i in 0..mine.len() { if !same(mine[i], theirs[i]) { return false } }
+        return true
+    }
+    std.json.encode(a) == std.json.encode(b)
+}
+
+/// The `files_in_scope` of the peer's last accepted planner return, or why it cannot be trusted.
+fn recorded_scope(task: str, lane: str, rows: Vec<std.json.Value>) -> (str, Vec<str>) needs { std.sys.Fs } {
+    let numbers: Vec<u64> = []
+    let recorded: Vec<(u64, std.json.Value)> = []
+    let prefix = "$lane.planner."
+    for row in rows {
+        if text(row, "event") != "envelope" || text(row, "role") != "planner" { continue }
+        let id = crew.lane_core.text(row, "id") ?? text(at(row, "parsed"), "id")
+        let tail = if id.starts_with(prefix) { id[prefix.len()..id.len()].clone() } else { "" }
+        let n = if crew.lane_core.all_digits(tail) && !tail.starts_with("0") && tail.len() < 10 { std.num.parse_u64(tail) ?? 0 } else { 0 }
+        if n == 0 || crew.record_json.list(at(row, "defects")).is_none() { return ("invalid planner journal evidence", []) }
+        numbers.push(n)
+        recorded.push((n, row.clone()))
+    }
+    for name in crew.lane_core.dirs(task) {
+        if !name.starts_with("planner-") || !name.ends_with(".json") { continue }
+        let tail = name[8..name.len() - 5].clone()
+        if !crew.lane_core.all_digits(tail) || tail.starts_with("0") || tail.len() >= 10 { continue }
+        numbers.push(std.num.parse_u64(tail) ?? 0)
+    }
+    numbers.sort()
+    let i = numbers.len()
+    while i > 0 {
+        i -= 1
+        let n = numbers[i]
+        let file = "planner-$n.json"
+        let row: std.json.Value = .Null
+        for (k, v) in recorded { if k == n { row = v.clone() } }
+        if row.is_null() { return ("$file has no planner journal row", []) }
+        let parsed = at(row, "parsed")
+        if crew.seat_value.truthy(at(row, "error")) || crew.seat_value.items(at(row, "defects")).len() > 0 || text(parsed, "status") != "done" { continue }
+        let held = crew.record_json.parse(read_inside(task, "$task/$file") ?? "") ?? std.json.Value.Null
+        let options = crew.seat_protocol.Options { archived: true, prior: .Null, outward_review: false, outward_ids: .None }
+        if text(held, "id") != "$lane.planner.$n" || !same(parsed, held) || crew.seat_protocol.validate("planner", held, options).defects.len() > 0 {
+            return ("$file does not match a valid recorded return", [])
+        }
+        let listed = at(at(held, "details"), "files_in_scope")
+        if crew.record_json.list(listed).is_none() { return ("$file records no files_in_scope", []) }
+        let out: Vec<str> = []
+        for one in crew.seat_value.items(listed) { out.push(crew.seat_value.str_of(one) ?? "") }
+        return ("", out)
+    }
+    ("", [])
+}
+
+fn common_dir(timeout_ms: u64, cwd: str) -> Option<str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { std.sys.IoError } {
+    let (ok, said) = git(timeout_ms, cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"].to_vec())?
+    let dir = said.trim().clone()
+    if !ok || !dir.starts_with("/") { return .None }
+    try { .Some(std.sys.Fs.resolve(dir)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+fn commit_of(timeout_ms: u64, cwd: str, full: str) -> (bool, str)
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { std.sys.IoError } {
+    let (formed, why) = git(timeout_ms, cwd, ["check-ref-format", full.clone()].to_vec())?
+    if !formed { return (false, why) }
+    let (ok, said) = git(timeout_ms, cwd, ["rev-parse", "--verify", "--end-of-options", "$full^{commit}"].to_vec())?
+    if !ok { return (false, said) }
+    let oid = said.trim().clone()
+    if oid.len() != 40 && oid.len() != 64 { return (false, "no commit for $full") }
+    (true, oid)
+}
+
+/// The other live lanes: their plans and branch diffs, and which open PR is whose.
+fn peers(mut s: State, spec: std.json.Value, repo: str, prs: Vec<Pr>, complete: bool, mut holders: Vec<(u64, str)>)
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { std.sys.IoError } {
+    // `<root>/dt-<lane>/<lane>/task`.
+    let root = crew.seat_prompt.dirname(crew.seat_prompt.dirname(crew.seat_prompt.dirname(text(spec, "taskDir"))))
+    let entries: Vec<str> = []
+    try {
+        entries = crew.lane_core.sorted_names(root)?
+    } catch { std.sys.IoError { path, .. } => s.warn("live lane enumeration", "io error at '$path'") }
+    for entry in entries {
+        if !entry.starts_with("dt-") { continue }
+        let lane = entry[3..entry.len()].clone()
+        if !crew.lane_source.is_lane(lane) || lane == text(spec, "id") { continue }
+        let dir = "$root/$entry/$lane"
+        let task = "$dir/task"
+        let holder = "lane:$lane"
+        let there = try { std.sys.Fs.exists(dir)? } catch { std.sys.IoError { .. } => true }
+        if !there { continue }
+        if !crew.lane_core.is_dir(dir) || !crew.lane_core.within(root, dir) || !crew.lane_core.within(dir, task) {
+            s.warn("$holder identity", "invalid live lane directory")
+            continue
+        }
+        let peer = crew.record_json.parse(read_inside(dir, "$task/lean.json") ?? "") ?? std.json.Value.Null
+        let cwd = text(peer, "cwd")
+        if text(peer, "id") != lane || !cwd.starts_with("/") {
+            s.warn("$holder identity", "missing or invalid lane identity in lean.json")
+            continue
+        }
+        let rows: Vec<std.json.Value> = []
+        let broken = ""
+        if read_inside(dir, "$task/journal.jsonl") is .Some(journal) {
+            for line in journal.split("\n") {
+                if line.trim().is_empty() { continue }
+                let row = crew.record_json.parse(line.clone()) ?? std.json.Value.Null
+                if row.is_object() { rows.push(row) } else { broken = "invalid journal row" }
+            }
+        } else {
+            broken = "the journal is not a readable file inside the lane"
+        }
+        let status = crew.lane_source.journal_state(rows).status.clone()
+        if broken.is_empty() && status == "abandoned" { continue }
+        let recorded: std.json.Value = .Null
+        for row in rows { if text(row, "event") == "pr" { recorded = at(row, "pr") } }
+        let number = (crew.record_json.integer(at(recorded, "number")) ?? 0)
+        let known: u64 = if !repo.is_empty() && number > 0 && crew.onboard_record.lower(text(recorded, "url")) == crew.onboard_record.lower("https://github.com/$repo/pull/$number") { number.to_u64() } else { 0 }
+        let listed = false
+        for pr in prs { if pr.number == known { listed = true } }
+        if broken.is_empty() && status == "done" {
+            if listed { holders.push((known, holder.clone())) }
+            continue
+        }
+        let (has_repo, peer_repo) = if repo.is_empty() { (false, "") } else { repository(s.timeout_ms, cwd)? }
+        if has_repo {
+            if peer_repo != repo { continue }
+        } else if known == 0 {
+            // A missing GitHub origin does not blind checks against another worktree of this checkout.
+            let current = common_dir(s.timeout_ms, text(spec, "cwd"))?
+            let located: Option<str> = .None
+            for row in rows { if located.is_none() && text(row, "event") == "start-locator" { located = crew.lane_core.text(row, "commonDir") } }
+            if current.is_none() || (located != current && common_dir(s.timeout_ms, cwd)? != current) {
+                s.warn("$holder repository identity", "neither a shared Git common directory nor a canonical GitHub origin could be established")
+                continue
+            }
+        }
+        // Its recorded PR is no longer open.
+        if known > 0 && complete && !listed { continue }
+        let branch = text(peer, "branch")
+        let by_head: Vec<u64> = []
+        for pr in prs { if pr.repo == repo && pr.branch == branch { by_head.push(pr.number) } }
+        let pr: u64 = if listed { known } else if known == 0 && by_head.len() == 1 { by_head[0] } else { 0 }
+        if pr > 0 { holders.push((pr, holder.clone())) }
+        let plan_source = "$holder recorded plan"
+        if !broken.is_empty() {
+            s.warn(plan_source, broken)
+        } else {
+            let (why, scope) = recorded_scope(task, lane, rows)
+            if why.is_empty() { s.add(holder, scope, plan_source, pr) } else { s.warn(plan_source, why) }
+        }
+        let diff_source = "$holder branch diff"
+        let base = text(peer, "base")
+        if base.is_empty() || branch.is_empty() {
+            s.warn(diff_source, "missing recorded base or branch")
+            continue
+        }
+        let (has_base, from) = commit_of(s.timeout_ms, cwd, "refs/remotes/origin/$base")?
+        let (has_branch, to) = commit_of(s.timeout_ms, cwd, "refs/heads/$branch")?
+        if !has_base || !has_branch {
+            s.warn(diff_source, if has_base { to } else { from })
+            continue
+        }
+        // Peer path discovery leaves submodule handling to Git's configuration.
+        let (ok, diff) = git(s.timeout_ms, cwd, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-relative", "--name-only", "-z", "$from...$to", "--"].to_vec())?
+        if !ok {
+            s.warn(diff_source, diff)
+            continue
+        }
+        if !diff.is_empty() && !diff.ends_with("\0") { s.warn(diff_source, "truncated name-only output") }
+        let paths: Vec<str> = []
+        let parts = diff.split("\0")
+        for i in 0..parts.len() - 1 { paths.push(parts[i].clone()) }
+        s.add(holder, paths, diff_source, pr)
+    }
+}
+
+pub fn find(spec: std.json.Value, planned: Vec<str>, budgets: Budgets) -> Found
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { std.sys.IoError } {
+    let s = State { timeout_ms: budgets.command_timeout_ms, scope: [], matches: [], unreadable: [] }
+    let invalid = false
+    for name in planned {
+        if relative(name) is .Some(path) { s.scope.push(path) } else { invalid = true }
+    }
+    if invalid { s.warn("accepted plan scope", "contains a path that is not repo-relative or is not readable as UTF-8") }
+    let cwd = text(spec, "cwd")
+    let (has_repo, said) = repository(s.timeout_ms, cwd)?
+    let repo = if has_repo { said.clone() } else { "" }
+    if !has_repo { s.warn("open PR list", said) }
+    let prs: Vec<Pr> = []
+    let complete = false
+    if has_repo {
+        let nodes: Vec<std.json.Value> = []
+        complete = pages(mut s, cwd, repo, "open PR list", 0, mut nodes)?
+        for node in nodes {
+            let head = text(at(node, "headRepository"), "nameWithOwner")
+            prs.push(Pr { number: (crew.record_json.integer(at(node, "number")) ?? 0).to_u64(), branch: text(node, "headRefName"), repo: crew.onboard_record.lower(head) })
+        }
+    }
+    let holders: Vec<(u64, str)> = []
+    peers(mut s, spec, repo, prs, complete, mut holders)?
+    for pr in prs {
+        if pr.repo == repo && pr.branch == text(spec, "branch") { continue }
+        let holder = "pr:${pr.number}"
+        for (number, lane) in holders { if number == pr.number { holder = lane.clone() } }
+        let source = "PR #${pr.number} files"
+        let nodes: Vec<std.json.Value> = []
+        let _ = pages(mut s, cwd, repo, source, pr.number, mut nodes)?
+        let paths: Vec<str> = []
+        for node in nodes { paths.push(text(node, "path")) }
+        s.add(holder, paths, source, pr.number)
+    }
+    let keys: Vec<str> = []
+    for pair in s.matches { keys.push("${pair.holder}\0${pair.path}\0${pair.pr}") }
+    keys.sort()
+    let pairs: Vec<Pair> = []
+    for key in keys {
+        let parts = key.split("\0")
+        let pr = try { std.num.parse_u64(parts[2])? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+        pairs.push(Pair { holder: parts[0].clone(), path: parts[1].clone(), pr })
+    }
+    Found { pairs, unreadable: s.unreadable }
+}
+
+pub fn listed(pairs: Vec<Pair>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for pair in pairs {
+        let fields: Vec<(str, std.json.Value)> = [("holder", string(pair.holder)), ("path", string(pair.path))].to_vec()
+        if pair.pr > 0 { fields.push(("pr", std.json.Value.from_u64(pair.pr))) }
+        out.push(crew.record_json.object(fields))
+    }
+    .List { items: out.items }
+}
+
+/// Node's question to the operator.
+pub fn question(lane: str, pairs: Vec<Pair>) -> str {
+    let me = "lane:$lane"
+    let ids: Vec<str> = []
+    let lines: Vec<str> = ["Plan files overlap open work:"].to_vec()
+    for pair in pairs {
+        if !ids.contains(pair.holder) { ids.push(pair.holder.clone()) }
+        let pr = if pair.pr > 0 && pair.holder.starts_with("lane:") { " (PR #${pair.pr})" } else { "" }
+        lines.push("- ${pair.holder}$pr: ${std.json.encode(pair.path)}")
+    }
+    ids.push(me.clone())
+    lines.push("Choose Chain or Accept with a merge order. Run crew finish $lane --return <file> ($me is this lane).")
+    lines.push("For Chain, write `chain` on the first line. The lane stays stopped. After the named holders merge, send a new return file with ordinary guidance.")
+    lines.push("To accept, put all these IDs on the first line in the order they should merge (first to last), for example: merge-order: ${std.text.join(ids, " ")}")
+    lines.push("For Accept, put any guidance on subsequent lines. Crew does not merge PRs or create dependencies.")
+    std.text.join(lines, "\n")
+}

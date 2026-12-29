@@ -263,8 +263,8 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let def = crew.seat_prompt.Definition { source: seat.source.clone(), charters: seat.charters.clone(), body: seat.body.clone() }
     let do_not_flag = if role == "reviewer" { guidelines(lane) } else { "" }
     let wait: Option<i64> = if seat.agent == "claude" { .Some(seat.wait_s) } else { .None }
-    // The shared text is Node's, which runs both; this loop does not yet.
-    "${crew.seat_prompt.render(request, lane.spec, def, section, do_not_flag, seat.agent, wait, prior)}\nProof and suite do not run in this lane, whatever is said above: the PR lists them as not run.\n"
+    // The shared text is Node's, which also runs proof; this loop does not yet.
+    "${crew.seat_prompt.render(request, lane.spec, def, section, do_not_flag, seat.agent, wait, prior)}\nProof does not run in this lane, whatever is said above: the PR lists it as not run.\n"
 }
 
 /// Appends one journal row. A row that cannot be written is counted and never changes the outcome.
@@ -333,7 +333,7 @@ fails { std.sys.IoError } {
         prompt: .Some(prompt.clone()), session_file: session.clone(), turn_id: turn_id.clone(),
         return_path: return_path.clone(), brief_text: crew.lane_core.text(lane.spec, "brief"),
         plan_path: plan_path.clone(), brief_path: brief_path(lane),
-        partial_return_eligible: role == "builder", binaries: crew.record_json.object([]),
+        partial_return_eligible: role == "builder" && lane.tier != "mechanical", binaries: crew.record_json.object([]),
     }
     let result: std.json.Value = .Null
     let failure: Option<str> = .None
@@ -542,6 +542,9 @@ fails { std.sys.IoError, Unseated } {
         let after: Option<str> = if role == "builder" { crew.publish.snapshot(checkout(lane)) } else { .None }
         let changed: Option<bool> = if before is .Some(b) && after is .Some(a) { .Some(a != b) } else { .None }
         let read = read_return(role, turn_id, return_path, strings(prior))
+        if lane.tier == "mechanical" && role == "builder" && read.error.is_empty() && crew.lane_core.text(read.envelope, "status") == .Some("done") && !crew.seat_value.has(at(read.envelope, "details"), "subject") {
+            read.defects.push("details.subject is required on a mechanical lane for the commit and PR")
+        }
         let accepted = read.error.is_empty() && read.defects.is_empty()
         seat_row(mut lane, stage, seat, role, turn_id, ran, crew.lane_core.text(read.envelope, "status"), seconds, changed)
         let turn_error: std.json.Value = if ran.failure is .Some(w) { crew.record_json.object([("code", at(refused, "code")), ("message", string(w))].to_vec()) } else { .Null }

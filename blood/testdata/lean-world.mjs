@@ -52,7 +52,7 @@ function act(prompt) {
     if (mode === 'question') envelope({ summary: 'stuck', question: 'which?' }, 'escalate')
     else if (mode === 'silent') envelope({ summary: 'stuck' }, 'escalate')
     else if (mode === 'continue' && nth === 1) envelope({ summary: 'half' }, 'insufficient')
-    else envelope({ summary: 'added', tests: [], notes: 'built' })
+    else envelope({ summary: 'added', tests: [], notes: 'built', ...(mode.startsWith('mech') ? { subject: 'feat(greet): greet by hand' } : {}) })
     if (mode === 'stop-returned') { ready(); return 'hold' }
   } else {
     if (mode === 'stray') writeFileSync(work + '/stray.txt', 'x')
@@ -71,6 +71,33 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   if (held === 'hold') return
   replay.stdin.write(line + '\\n')
 }).on('close', () => replay.stdin.end())
+`
+
+// A Node suite run under the lock; its result is written to argv[1].
+const NODE_SUITE = `const { runSuite } = await import(${JSON.stringify(join(checkout, 'crew/checks.mjs'))})
+const [out, command, ...args] = process.argv.slice(1)
+const fs = await import('node:fs')
+// The lock's two-second poll marks this lane as queued.
+const later = setTimeout
+globalThis.setTimeout = (run, ms, ...rest) => { if (ms === 2000) fs.writeFileSync(out + '.queued', ''); return later(run, ms, ...rest) }
+const got = await runSuite({ cwd: process.cwd(), command, args, suiteLock: true, lane: 'node' })
+fs.writeFileSync(out, JSON.stringify(got))`
+
+// The project suite; its argument says how it behaves.
+const suiteSource = (task) => `const fs = require('node:fs')
+const task = ${JSON.stringify(task)}, how = process.argv[2]
+const said = fs.existsSync('a.txt') ? fs.readFileSync('a.txt', 'utf8') : ''
+const red = (line) => { console.log(line); process.exit(1) }
+if (how === 'red-once' && said.startsWith('hello 1')) red('test at test/greet.test.mjs:3:1\\n\\u2716 greets the reader (1ms)')
+if (how === 'red') red('not ok 1 - greets the reader')
+if (how === 'environment') red('ENVIRONMENT-BROKE')
+if (how === 'slow') setTimeout(() => {}, 30000)
+// A Node lane queues behind this turn.
+if (how === 'contended') {
+  require('node:child_process').spawn(process.execPath, ['--input-type=module', '-e', ${JSON.stringify(NODE_SUITE)}, task + '/node.json', 'true'], { detached: true, stdio: 'ignore' }).unref()
+  const until = Date.now() + 60000
+  const poll = setInterval(() => { if (fs.existsSync(task + '/node.json.queued') || Date.now() > until) clearInterval(poll) }, 20)
+}
 `
 
 const seat = { agent: 'claude', model: 'anthropic/m', effort: 'low', advisor: null }
@@ -93,6 +120,16 @@ else writeFileSync(open, JSON.stringify([{ number: 1, url: 'https://example.inva
   for (const name of ['claude-agent-acp', 'gh']) chmodSync(join(bin, name), 0o755)
   writeFileSync(join(bin, 'package.json'), '{"type":"commonjs"}')
   symlinkSync('/bin/sh', join(bin, 'claude'))
+  // Edits a tracked file once, at the first Git call after the suite stage ended.
+  if (mode === 'suite-late-edit') {
+    const real = spawnSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim()
+    writeFileSync(join(bin, 'git'), `#!/bin/sh
+root="\${0%/*}/.."
+if [ ! -e "$root/edited" ] && grep '"stage-end"' "$root/home/.crew/dt-lane/lane/task/journal.jsonl" 2>/dev/null | grep -q '"suite"'; then : > "$root/edited"; echo 'changed after suite' > "$root/work/a.txt"; fi
+exec '${real}' "$@"
+`)
+    chmodSync(join(bin, 'git'), 0o755)
+  }
   // A builder is refused where `fff-mcp` is not installed; the replayed seat never starts it.
   symlinkSync('/bin/sh', join(bin, 'fff-mcp'))
   writeFileSync(join(home, '.crew/settings.json'), '{"runEndCommand":"/usr/bin/true"}')
@@ -110,6 +147,7 @@ else writeFileSync(open, JSON.stringify([{ number: 1, url: 'https://example.inva
   git(work, 'checkout', '-q', '-b', 'trunk')
   writeFileSync(join(work, 'README.md'), 'x\n')
   writeFileSync(join(work, 'check.cjs'), mode === 'fast-differs' ? "const f = require('node:fs'); const said = f.existsSync('a.txt') ? f.readFileSync('a.txt', 'utf8') : 'hello 3'; if (!said.startsWith('hello 3')) { console.error(said + 'x'.repeat(3000)); process.exit(1) }\n" : "if (require('node:fs').existsSync('a.txt')) { console.error('greeting-broken'); process.exit(1) }\n")
+  writeFileSync(join(work, 'suite.cjs'), suiteSource(task))
   git(work, 'add', '-A')
   git(work, 'commit', '-q', '-m', 'base')
   git(work, 'push', '-q', 'origin', 'trunk')
@@ -152,7 +190,7 @@ else writeFileSync(open, JSON.stringify([{ number: 1, url: 'https://example.inva
   }
 
   const prompt = (role, n) => JSON.parse(readFileSync(join(task, `lean/${role}/lane.${role}.${n}.jsonl`), 'utf8').split('\n')[0]).text
-  return { prompt, root, origin, lean, rows, git, journal, readers, task, work, stop }
+  return { env, prompt, root, origin, lean, rows, git, journal, readers, task, work, stop }
 }
 
 // Every refusal comes before any seat runs.
@@ -237,10 +275,126 @@ for (const [mode, reason, turns, changes] of LANES) {
   const created = readFileSync(join(lane.root, 'gh.log'), 'utf8').trim().split('\n').map((line) => JSON.parse(line)).filter((args) => args[1] === 'create')
   assert.equal(created.length, 1)
   const body = created[0].join('\n')
-  for (const step of ['proof', 'suite', 'outward-check', 'recheck', 'ci', 'lead', 'second-review']) assert.match(body, new RegExp(`- ${step}: not run \\(step-not-ported\\)`))
+  for (const step of ['proof', 'outward-check', 'recheck', 'ci', 'lead', 'second-review']) assert.match(body, new RegExp(`- ${step}: not run \\(step-not-ported\\)`))
   assert.match(body, /\nHow: added\n/)
   assert.match(body, /Closes: #7/)
-  assert.deepEqual(rows.find((row) => row.event === 'stage-end' && row.stage === 'suite').outcome, { status: 'unmeasured', reason: 'step-not-ported' })
+  assert.match(body, /\n- Suite: not run \(no suite configured\)/)
+  assert.deepEqual(rows.find((row) => row.event === 'stage-end' && row.stage === 'suite').outcome, { status: 'unmeasured', reason: 'no-suite' })
+}
+
+const suite = (how, more = {}) => ({ suite: { command: 'node', args: ['suite.cjs', how], ...more } })
+const ran = (lane, changes) => {
+  const got = lane.lean(changes)
+  const rows = lane.rows()
+  const result = JSON.parse(got.stdout.trim().split('\n').at(-1) || '{}')
+  const checks = rows.filter((row) => row.check === 'suite')
+  const turns = rows.filter((row) => row.event === 'seat-turn').map((row) => row.role).join(' ')
+  const context = `${got.stderr}\n${got.stdout}\n${JSON.stringify(rows.filter((row) => ['check', 'envelope', 'stage-end', 'verdict'].includes(row.event)))}`
+  const made = () => readFileSync(join(lane.root, 'gh.log'), 'utf8').trim().split('\n').map((line) => JSON.parse(line)).filter((args) => args[1] === 'create')[0].join('\n')
+  return { rows, result, checks, turns, context, made }
+}
+const stopped = (lane, got, reason, turns) => {
+  assert.equal(got.result.reason, reason, got.context)
+  assert.equal(got.turns, turns, got.context)
+  assert.equal(lane.git(lane.origin, 'for-each-ref', 'refs/heads/lane'), '', got.context)
+}
+
+// Red goes back to the builder with the failing names and no review; the green run is what the PR says.
+{
+  const lane = world('suite-red-green')
+  const got = ran(lane, suite('red-once'))
+  assert.equal(got.result.reason, null, got.context)
+  assert.equal(got.turns, 'planner builder builder reviewer', got.context)
+  assert.deepEqual(got.checks.map((row) => row.result.status), ['red', 'green'], got.context)
+  assert.match(got.checks[0].outputFile, /^check-suite-\d+\.json$/)
+  const repair = lane.prompt('builder', 3)
+  for (const wanted of [/suite-repair/, /failingTests/, /greets the reader/, /test\/greet\.test\.mjs/, /node suite\.cjs red-once/]) assert.match(repair, wanted)
+  assert.match(got.made(), /\n- Suite: green; exit 0; node suite\.cjs red-once\./)
+  assert.match(lane.git(lane.origin, 'log', '-1', '--format=%B', 'lane'), /- Suite: green; exit 0; node suite\.cjs red-once\./)
+  lane.readers()
+}
+{
+  const lane = world('suite-env')
+  const got = ran(lane, { ...suite('environment'), environmentSignatures: ['ENVIRONMENT-BROKE'] })
+  stopped(lane, got, 'red-after-environment-rerun', 'planner builder')
+  assert.deepEqual(got.checks.map((row) => row.environmentSignature), [undefined, 'ENVIRONMENT-BROKE'], got.context)
+}
+{
+  const lane = world('suite-timeout')
+  const got = ran(lane, suite('slow', { timeoutMs: 500 }))
+  stopped(lane, got, 'timeout', 'planner builder')
+  assert.equal(got.checks.length, 1, got.context)
+}
+// A green suite that changed the tree is not what would be committed.
+{
+  const lane = world('suite-dirty')
+  stopped(lane, ran(lane, { suite: { command: 'touch', args: ['made.txt'] } }), 'dirty-worktree', 'planner builder')
+}
+// An edit after the green suite is not reviewed or committed as what the suite passed.
+{
+  const lane = world('suite-late-edit')
+  stopped(lane, ran(lane, suite('green')), 'dirty-worktree', 'planner builder')
+  assert.ok(existsSync(join(lane.root, 'edited')))
+}
+// Mechanical: no planner or reviewer, the builder's subject, one repair turn.
+{
+  const lane = world('mech-green')
+  const got = ran(lane, { tier: 'mechanical', ...suite('red-once') })
+  assert.equal(got.result.reason, null, got.context)
+  assert.equal(got.turns, 'builder builder', got.context)
+  assert.match(lane.git(lane.origin, 'log', '-1', '--format=%B', 'lane'), /^feat\(greet\): greet by hand\n[^]*\n## Measurements\n- proof: none, mechanical lane, not reviewed\n- Suite: green;/)
+  assert.match(got.made(), /not reviewed/)
+}
+{
+  const lane = world('mech-red')
+  stopped(lane, ran(lane, { tier: 'mechanical', ...suite('red') }), 'exit-nonzero', 'builder builder')
+}
+// One lock with Node, in both orders.
+{
+  const lane = world('lock-node-first')
+  // Node's lane holds the turn until this lane's builder has returned, and a little longer.
+  const script = 'touch "$1/held"; i=0; while ! grep -q \'"role":"builder"\' "$1/journal.jsonl" 2>/dev/null && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done; sleep 3'
+  spawn(process.execPath, ['--input-type=module', '-e', NODE_SUITE, join(lane.task, 'node.json'), 'sh', '-c', script, 'sh', lane.task], { cwd: lane.work, env: lane.env, stdio: 'ignore' })
+  for (let i = 0; i < 1000 && !existsSync(join(lane.task, 'held')); i++) await new Promise((done) => setTimeout(done, 20))
+  const got = ran(lane, { ...suite('green'), suiteLock: true })
+  assert.equal(got.result.reason, null, got.context)
+  // A turn that was had names no holder, in Node's rows as in these.
+  assert.ok(got.checks[0].result.suite_lock_wait_s > 1, got.context)
+  assert.equal(got.checks[0].result.suite_lock_slot, 1, got.context)
+}
+{
+  const lane = world('lock-blood-first')
+  const got = ran(lane, { ...suite('contended'), suiteLock: true })
+  assert.equal(got.result.reason, null, got.context)
+  const file = join(lane.task, 'node.json')
+  for (let i = 0; i < 500 && !existsSync(file); i++) await new Promise((done) => setTimeout(done, 20))
+  await new Promise((done) => setTimeout(done, 100))
+  const node = JSON.parse(readFileSync(file, 'utf8'))
+  assert.equal(node.status, 'green', JSON.stringify(node))
+  assert.ok(node.suite_lock_wait_s > 1, JSON.stringify(node))
+}
+{
+  const lane = world('lock-unusable')
+  writeFileSync(join(lane.work, '.git/crew-suite-lock'), '')
+  const got = ran(lane, { ...suite('green'), suiteLock: true })
+  stopped(lane, got, 'suite-lock-unavailable', 'planner builder')
+}
+// Another lane's branch changes a planned file.
+{
+  const lane = world('overlap')
+  lane.git(lane.work, 'checkout', '-q', '-b', 'other')
+  writeFileSync(join(lane.work, 'a.txt'), 'theirs\n')
+  lane.git(lane.work, 'add', 'a.txt')
+  lane.git(lane.work, 'commit', '-q', '-m', 'theirs')
+  lane.git(lane.work, 'checkout', '-q', 'lane')
+  const other = join(lane.task, '../../../dt-other/other/task')
+  mkdirSync(other, { recursive: true })
+  writeFileSync(join(other, 'lean.json'), JSON.stringify({ id: 'other', cwd: lane.work, base: 'trunk', branch: 'other' }))
+  writeFileSync(join(other, 'journal.jsonl'), '')
+  const got = ran(lane, { laneOverlapStop: true })
+  stopped(lane, got, 'lane-overlap', 'planner')
+  assert.match(JSON.stringify(got.rows), /merge-order: lane:other lane:lane/)
+  assert.equal(got.rows.find((row) => row.event === 'lane-overlap-unreadable')?.source, 'open PR list', got.context)
 }
 
 // A stop signal ends the lane where it is: no rerun, no retry, no review, nothing committed or pushed.

@@ -1,6 +1,6 @@
 # Crew in Blood: port plan
 
-**Status (2026-12-29).** Decisions D1 to D5 are closed. Phases 0 to 5 and 7 are built. In Blood: `lanes`, `wait`, `show`, `pause`, `steps`, `record-pr`, `leftovers` and `inbox` (F1 to F8), `onboard` with `--check` and `--seats` (F9, F13a), `ci-checks` and the `session-start` hook (F10), claude and pi seat turns with the pi `agent` tool (F11, F12, F27), `start` (F14a), the seat prompts and return checks (F14b), the claude hooks (F23, F24) and `serve`, which the visualizer server reads from (F28). F14, the thin lane loop, runs a build lane from plan to an open PR when `CREW_BLOOD_LOOP=1` is set; without it `start` launches the Node loop. No seat uses the Blood hooks until F29. `finish`, `closeout`, `update` and `where` are passed to Node. Next is the checkpoint after F14, the operator's decision. Three features are left out, see "Left out, kept for later". The work is tracked in epic #2940.
+**Status (2026-12-29).** Decisions D1 to D5 are closed. Phases 0 to 5 and 7 are built. In Blood: `lanes`, `wait`, `show`, `pause`, `steps`, `record-pr`, `leftovers` and `inbox` (F1 to F8), `onboard` with `--check` and `--seats` (F9, F13a), `ci-checks` and the `session-start` hook (F10), claude and pi seat turns with the pi `agent` tool (F11, F12, F27), `start` (F14a), the seat prompts and return checks (F14b), the claude hooks (F23, F24) and `serve`, which the visualizer server reads from (F28). F14, the thin lane loop, runs a build lane from plan to an open PR when `CREW_BLOOD_LOOP=1` is set; without it `start` launches the Node loop. No seat uses the Blood hooks until F29. `finish`, `closeout`, `update` and `where` are passed to Node. The operator decided at the checkpoint after F14 to go on (2026-12-29): F15 to F20 are built next, then F21 and F22, then phase 8. Three features are left out, see "Left out, kept for later". The work is tracked in epic #2940.
 
 This plan moves the crew runtime from Node to [Blood](https://blood-lang.org/) on the branch `integration/blood`. Node crew on `main` stays the runtime until the last phase.
 
@@ -203,7 +203,7 @@ A feature may start when its blockers are merged, regardless of phase.
 ## Checkpoints
 
 - **After F2.** F2, F9, F11, F23 and F24 start together after F1. If F2 stops at the round bound twice, stop and review before starting F3 to F8.
-- **After F14.** It is the first use of `pkg/verify` and the first loop in Blood. Decide then whether phases 6 to 8 go ahead.
+- **After F14.** It is the first use of `pkg/verify` and the first loop in Blood. Decide then whether phases 6 to 8 go ahead. **Decided 2026-12-29: go on with the whole plan.** The merge to `main` and the switch stay the operator's own confirmation after the 20-lane trial.
 - **After F30.** Decide to switch, keep both or drop.
 
 ## Drill steps

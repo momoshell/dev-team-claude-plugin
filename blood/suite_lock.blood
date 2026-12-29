@@ -117,10 +117,11 @@ fails { std.sys.IoError } {
     Seen { fence, holder: holder(record, path, host) }
 }
 
-/// The lock folder under what Git named. `..` is taken off before links are followed, as Node does.
+/// The lock folder under what Git named. `..` is taken off before links are followed, as Node does,
+/// and a folder that is not there fails: a new one would be a second lock.
 fn folder(cwd: str, said: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let dir = std.path.normalize(if said.starts_with("/") { said.clone() } else { "$cwd/$said" })
-    "${std.sys.Fs.resolve(dir)?}/crew-suite-lock"
+    "${crew.lane_core.real(dir)?}/crew-suite-lock"
 }
 
 /// `<git common dir>/crew-suite-lock`, or why it could not be found.

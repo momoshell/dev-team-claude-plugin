@@ -55,10 +55,26 @@ test "sibling worktrees share the slots, a third suite waits, and a released tur
             assert crew.seat_value.items(field(three, "suite_lock_holders")).len() == 2
             assert give_back(one)
             assert slot(ask("$root/b", 2, 5000)) == 1
-            // Node takes `..` off the path before it follows a link.
-            assert sh(root, "mkdir -p c/child c/.git && ln -s ../c/child a/alias")?
-            assert folder("$root/a", "alias/../.git")?.ends_with("/a/.git/crew-suite-lock")
             assert std.sys.Fs.exists("$root/a/.git/crew-suite-lock/1.json")? && std.sys.Fs.exists("$root/a/.git/crew-suite-lock/2.json")?
+        }
+    }
+}
+
+test "the lock folder is the one Node finds, and a folder that is not there is not made" {
+    provide { std.sys.Host } {
+        provide { std.sys.ProcSys, std.sys.Signals.Test, std.os.Libc } {
+            let tmp = std.r#test.TempDir.with_prefix("suite-folder-")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let root = tmp.path()
+            assert sh(root, "git init -q a && git init -q b && mkdir b/child a/away && ln -s ../b/child a/alias && ln -s ../../b/child a/away/alias")?
+            // `..` comes off before the link is followed: this is a's folder, not b's.
+            let patch = std.sys.EnvPatch.new().set("GIT_DIR", "$root/a/.git")?.set("GIT_COMMON_DIR", "$root/a/alias/../.git")?
+            provide { std.sys.Env.Overlay(patch) } { assert slot(ask("$root/a", 1, 5000)) == 1 }
+            assert std.sys.Fs.exists("$root/a/.git/crew-suite-lock/1.json")? && !std.sys.Fs.exists("$root/b/.git/crew-suite-lock")?
+            // Git finds b's folder here and Node none.
+            let away = std.sys.EnvPatch.new().set("GIT_DIR", "$root/a/.git")?.set("GIT_COMMON_DIR", "$root/a/away/alias/../.git")?
+            provide { std.sys.Env.Overlay(away) } { assert ask("$root/a", 1, 5000).reason == "suite-lock-unavailable" }
+            assert !std.sys.Fs.exists("$root/a/away/.git")?
         }
     }
 }
@@ -107,9 +123,9 @@ test "a turn is free only when it is released, or when its process and its proce
             // An epoch as large as Node reads is a turn, and one past that ends the queue.
             std.sys.write_text("$lock/9007199254740990.json", "{}")?
             assert state_of(lock) == "unknown"
-            std.sys.write_text("$lock/10000000000000000.json", gone)?
+            std.sys.write_text("$lock/18446744073709551616.json", gone)?
             assert state_of(lock).ends_with("suite lock epoch exhausted")
-            std.sys.Fs.remove("$lock/10000000000000000.json")?
+            std.sys.Fs.remove("$lock/18446744073709551616.json")?
             std.sys.write_text("$lock/9007199254740991.json", gone)?
             assert state_of(lock).ends_with("suite lock epoch exhausted")
             assert ask(root, 1, 5000).reason == "suite-lock-unavailable"

@@ -31,8 +31,10 @@ pub enum Stop {
     LeadUnavailable, SeatUnmeasured, AuthenticationFailed, SeatEscalated, EnvelopeRefused, NoProgress,
     HeadMoved, PathsUnmeasured, DirtyWorktree, BaseRed, RebaseConflict, CommitFailed, FetchFailed,
     PushFailed, PrFailed, RunnerThrew, RoundBound, LeadRefused, LeadEscalated,
-    Timeout, SpawnError, CleanupUnproven, OutputLimit, SuiteSignal, SuiteCancelled, InvalidInput,
-    SuiteLockTimeout, SuiteLockUnavailable, ExitNonzero, RedAfterEnvironmentRerun, LaneOverlap,
+    /// A proof or a suite that could not be measured, under its own reason.
+    Timeout, SpawnError, CleanupUnproven, OutputLimit, Signalled, Cancelled, InvalidInput, ExitNonzero,
+    ProofTimeout, BaseBuildUnmeasured, BaseReportMalformed, SetupFailed, InvalidProjectConfig, NotOnboarded,
+    SuiteLockTimeout, SuiteLockUnavailable, RedAfterEnvironmentRerun, LaneOverlap,
 }
 
 pub fn Stop.reason(why: Stop) -> str {
@@ -60,15 +62,42 @@ pub fn Stop.reason(why: Stop) -> str {
         .SpawnError => "spawn-error",
         .CleanupUnproven => "cleanup-unproven",
         .OutputLimit => "output-limit",
-        .SuiteSignal => "signal",
-        .SuiteCancelled => "cancelled",
+        .Signalled => "signal",
+        .Cancelled => "cancelled",
         .InvalidInput => "invalid-input",
         .SuiteLockTimeout => "suite-lock-timeout",
         .SuiteLockUnavailable => "suite-lock-unavailable",
         .ExitNonzero => "exit-nonzero",
         .RedAfterEnvironmentRerun => "red-after-environment-rerun",
         .LaneOverlap => "lane-overlap",
+        .ProofTimeout => "proof-timeout",
+        .BaseBuildUnmeasured => "base-build-unmeasured",
+        .BaseReportMalformed => "base-report-malformed",
+        .SetupFailed => "setup-failed",
+        .InvalidProjectConfig => "invalid-project-config",
+        .NotOnboarded => "not-onboarded",
     }
+}
+
+/// The stops only the proof stage takes.
+fn proof_stops() -> Vec<Stop> {
+    [Stop.ProofTimeout, Stop.CleanupUnproven, Stop.BaseBuildUnmeasured, Stop.BaseReportMalformed, Stop.SetupFailed, Stop.InvalidInput,
+        Stop.InvalidProjectConfig, Stop.NotOnboarded, Stop.Timeout, Stop.SpawnError, Stop.OutputLimit, Stop.Signalled, Stop.ExitNonzero, Stop.Cancelled].to_vec()
+}
+
+/// The stop a proof's reason ends the lane in.
+pub fn proof_stop(reason: str) -> Stop {
+    if reason == "base-red" { return .BaseRed }
+    for stop in proof_stops() {
+        if stop.reason() == reason { return stop }
+    }
+    .RunnerThrew
+}
+
+fn proof_row() -> Row {
+    let stops = proof_stops()
+    for stop in [Stop.BaseRed, Stop.NoProgress, Stop.RunnerThrew] { stops.push(stop) }
+    row(.Proof, "proof", .Some(.Suite), .Some(.Build), stops)
 }
 
 /// One row of the stage table.
@@ -105,10 +134,10 @@ pub fn table() -> Vec<Row> {
         row(.Plan, "plan", .Some(.BaseFetch), .None, seat_stops([.LaneOverlap])),
         row(.BaseFetch, "fetch", .Some(.BaseRebase), .None, [.FetchFailed, .RunnerThrew]),
         row(.BaseRebase, "rebase", .Some(.Build), .None, [.FetchFailed, .RebaseConflict, .DirtyWorktree, .RunnerThrew]),
-        row(.Build, "build", .Some(.FastCheck), .Some(.Build), seat_stops([.HeadMoved, .PathsUnmeasured, .DirtyWorktree, .RoundBound, .LaneOverlap, .Timeout, .SpawnError, .CleanupUnproven, .OutputLimit, .SuiteSignal, .SuiteCancelled, .ExitNonzero])),
+        row(.Build, "build", .Some(.FastCheck), .Some(.Build), seat_stops([.HeadMoved, .PathsUnmeasured, .DirtyWorktree, .RoundBound, .LaneOverlap, .Timeout, .SpawnError, .CleanupUnproven, .OutputLimit, .Signalled, .Cancelled, .ExitNonzero])),
         row(.FastCheck, "fast-check", .Some(.Proof), .Some(.Build), [.BaseRed, .NoProgress, .RunnerThrew]),
-        unported(.Proof, "proof", .Some(.Suite)),
-        row(.Suite, "suite", .Some(.Review), .Some(.Build), seat_stops([.HeadMoved, .LaneOverlap, .PathsUnmeasured, .DirtyWorktree, .Timeout, .SpawnError, .CleanupUnproven, .OutputLimit, .SuiteSignal, .SuiteCancelled, .InvalidInput, .SuiteLockTimeout, .SuiteLockUnavailable, .ExitNonzero, .RedAfterEnvironmentRerun])),
+        proof_row(),
+        row(.Suite, "suite", .Some(.Review), .Some(.Build), seat_stops([.HeadMoved, .LaneOverlap, .PathsUnmeasured, .DirtyWorktree, .Timeout, .SpawnError, .CleanupUnproven, .OutputLimit, .Signalled, .Cancelled, .InvalidInput, .SuiteLockTimeout, .SuiteLockUnavailable, .ExitNonzero, .RedAfterEnvironmentRerun])),
         row(.Review, "review", .Some(.SecondReview), .Some(.Build), seat_stops([.PathsUnmeasured, .DirtyWorktree, .RoundBound])),
         row(.SecondReview, "second-review", .Some(.OutwardCheck), .Some(.Build), seat_stops([.PathsUnmeasured, .DirtyWorktree, .RoundBound])),
         unported(.OutwardCheck, "outward-check", .Some(.Commit)),

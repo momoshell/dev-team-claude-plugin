@@ -1,6 +1,6 @@
 namespace crew.lean
 
-@timeout(ms: 240000)
+@timeout(ms: 480000)
 test "thin Blood lane opens one local PR and refuses unsupported runs" {
     provide { std.sys.Host } {
         let dir = std.test.TempDir.new()?
@@ -58,9 +58,9 @@ test "an early refusal journals one stopped verdict row, and none when the spec 
     }
 }
 
-test "the PR body states that proof did not run" {
+test "the PR body states which steps did not run" {
     let body = pr_body(admitted("")?, "", "", "feat: x", "", "", [], [], [], "")
-    assert body.contains("## Verification\n- proof: not run (step-not-ported)\n- outward-check: not run (step-not-ported)")
+    assert body.contains("## Verification\n- outward-check: not run (step-not-ported)")
 }
 
 test "the PR body carries no Acceptance block, even for a spec with acceptance ids" {

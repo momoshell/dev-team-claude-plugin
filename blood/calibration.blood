@@ -30,7 +30,8 @@ pub struct Report {
     rows: Vec<Row>
 }
 
-/// What it takes to run a command in a scratch worktree. `crew ci-checks accept` uses it too.
+/// What it takes to run a command in a scratch worktree. `crew ci-checks accept` and the proof step
+/// (`crew.proof`) use it too.
 pub struct Runner {
     pub checkout: str
     pub project_dir: str

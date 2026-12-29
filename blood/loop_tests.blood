@@ -4,7 +4,7 @@ test "an ended run takes no event, and the PR lists the steps that did not run" 
     let rows = table()
     let stopped = State { at: .Build, tier: .Build, owed: false, ending: .Stopped { why: .NoProgress } }
     assert step(rows, stopped, .Passed).is_none()
-    for name in ["proof", "outward-check", "recheck", "ci"] {
+    for name in ["outward-check", "recheck", "ci"] {
         assert verification().contains("- $name: not run (step-not-ported)")
     }
 }

@@ -265,8 +265,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let def = crew.seat_prompt.Definition { source: seat.source.clone(), charters: seat.charters.clone(), body: seat.body.clone() }
     let do_not_flag = if role == "reviewer" || role == "tech-lead" { guidelines(lane) } else { "" }
     let wait: Option<i64> = if seat.agent == "claude" { .Some(seat.wait_s) } else { .None }
-    // The shared text is Node's, which also runs proof; this loop does not yet.
-    "${crew.seat_prompt.render(request, lane.spec, def, section, do_not_flag, seat.agent, wait, prior)}\nProof does not run in this lane, whatever is said above: the PR lists it as not run.\n"
+    crew.seat_prompt.render(request, lane.spec, def, section, do_not_flag, seat.agent, wait, prior)
 }
 
 /// Appends one journal row. A row that cannot be written is counted and never changes the outcome.

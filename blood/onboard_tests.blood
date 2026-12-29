@@ -182,7 +182,7 @@ fn claimed(dir: str) -> bool
 needs { std.sys.Fs, std.sys.Process, crew.run_pid.ProbeIo }
 fails { std.sys.IoError } {
     try {
-        let _ = crew.onboard_record.claim(dir, 1)?
+        let _ = crew.onboard_record.claim(dir)?
         true
     } catch {
         crew.onboard_record.Failed { .. } => false,
@@ -223,7 +223,7 @@ test "a stop that arrives before the rename leaves the old record and no other f
             defer std.sys.Signals.close(move watcher)?
             std.sys.Signals.Test.inject(.Term)
             let said = try {
-                crew.onboard_record.write("$root/dir", root, value(HASH_INPUT), 1, watcher)?
+                crew.onboard_record.write("$root/dir", root, value(HASH_INPUT), watcher)?
                 "written"
             } catch {
                 crew.onboard_record.Failed { message } => message,

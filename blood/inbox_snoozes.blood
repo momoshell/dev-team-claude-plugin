@@ -1,0 +1,147 @@
+/// The snooze file `crew inbox` shares with `crew/inbox.mjs`: `{version: 1, snoozes: {id: {signature, until}}}`.
+namespace crew.inbox_snoozes
+
+const STORE: str = "inbox-snoozes.json"
+// A claim covers one read and one rename, so 100 tries 20 ms apart outlast any live holder.
+const CLAIM_TRIES: u64 = 100
+const CLAIM_WAIT_NS: i64 = 20000000
+
+/// The entries, or none and why the file must be left alone.
+pub struct Store {
+    pub ids: Vec<str>
+    pub entries: Vec<std.json.Value>
+    pub error: Option<str>
+}
+
+pub fn Store.find(s: Store, id: str) -> Option<std.json.Value> {
+    for i in 0..s.ids.len() {
+        if s.ids[i] == id { return .Some(s.entries[i].clone()) }
+    }
+    .None
+}
+
+pub fn signature(entry: std.json.Value) -> str {
+    crew.lane_core.text(entry, "signature") ?? ""
+}
+
+pub fn until(entry: std.json.Value) -> f64 {
+    let .Some(value) = entry.get_view("until") else { return 0.0 }
+    value.as_f64() ?? 0.0
+}
+
+fn valid(entry: std.json.Value) -> bool {
+    if crew.lane_core.text(entry, "signature") is .None { return false }
+    let .Some(value) = entry.get_view("until") else { return false }
+    let .Some(at) = value.as_f64() else { return false }
+    at >= -8640000000000000.0 && at <= 8640000000000000.0
+}
+
+fn nothing(error: Option<str>) -> Store {
+    Store { ids: [], entries: [], error: error.clone() }
+}
+
+pub fn read(root: str) -> Store needs { std.sys.Fs } {
+    let path = std.path.join(root, STORE)
+    try {
+        // A symlink or other non-file is left alone.
+        if !(std.sys.Fs.lstat(path)?.kind is .File) { return nothing(.Some("$path is not a regular file")) }
+        let value = std.json.Value.parse(crew.lane_core.read_lossy(path)?)?
+        let wrong = "$path is not a version 1 snooze file"
+        let version: Option<f64> = if value.get_view("version") is .Some(v) { v.as_f64() } else { .None }
+        if version != .Some(1.0) { return nothing(.Some(wrong)) }
+        let .Some(found) = value.get_view("snoozes") else { return nothing(.Some(wrong)) }
+        let .Object { keys, values } = found.to_owned() else { return nothing(.Some(wrong)) }
+        let out = nothing(.None)
+        for i in 0..keys.len() {
+            if !valid(values[i]) { return nothing(.Some(wrong)) }
+            out.ids.push(keys[i].clone())
+            out.entries.push(values[i].clone())
+        }
+        out
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => nothing(.None),
+        std.sys.IoError { kind, .. } => nothing(.Some("$path unreadable: ${crew.journal.error_code(kind)}")),
+        std.json.Bad { .. } => nothing(.Some("$path unreadable: invalid JSON")),
+    }
+}
+
+/// Atomic replace, keeping the entries still current at `now_ms`.
+fn write(root: str, store: Store, now_ms: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.json.Bad } {
+    let current = std.json.object()
+    for i in 0..store.ids.len() {
+        if until(store.entries[i]) > now_ms.to_f64() { current.push(store.ids[i].clone(), store.entries[i].clone()) }
+    }
+    let out = std.json.object()
+    out.push("version", std.json.Value.from_u64(1))
+    out.push("snoozes", std.json.ObjectBuilder.finish(move current))
+    let text = std.json.format_pretty(std.json.ObjectBuilder.finish(move out).encode())?
+    let temp = std.path.join(root, ".$STORE.${std.sys.Process.pid()}-${std.sys.Clock.now()}.tmp")
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), std.sys.OpenHow.CreateNew, 384)?
+    // A renamed temp is gone already, so this only removes what a failure left.
+    defer std.sys.Fs.remove(temp) ?? ()
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, "$text\n")?
+    std.sys.Fs.rename(temp, std.path.join(root, STORE))?
+}
+
+/// What one update does: set `id` to `entry`, or remove each of `drop` that still holds its entry.
+pub struct Change {
+    pub set: Option<(str, std.json.Value)>
+    pub remove: Option<str>
+    pub stale: Vec<(str, std.json.Value)>
+}
+
+pub fn same(a: Option<std.json.Value>, b: std.json.Value) -> bool {
+    let .Some(found) = a else { return false }
+    signature(found) == signature(b) && until(found) == until(b)
+}
+
+fn apply(store: Store, change: Change) -> Store {
+    let out = nothing(.None)
+    for i in 0..store.ids.len() {
+        let id = store.ids[i].clone()
+        let entry = store.entries[i].clone()
+        if change.remove == .Some(id.clone()) { continue }
+        let stale = false
+        for (other, was) in change.stale {
+            if other == id && same(.Some(entry.clone()), was) { stale = true }
+        }
+        if stale { continue }
+        if change.set is .Some((other, value)) && other == id { entry = value.clone() }
+        out.ids.push(id)
+        out.entries.push(entry)
+    }
+    if change.set is .Some((id, value)) && !out.ids.contains(id) {
+        out.ids.push(id.clone())
+        out.entries.push(value.clone())
+    }
+    out
+}
+
+/// The one way the file changes: read it, change it and replace it under a PID-owned claim. Returns why
+/// nothing was written.
+pub fn update(root: str, change: Change, now_ms: i64) -> Option<str>
+needs { std.sys.Fs, std.sys.Clock, std.sys.Process, crew.run_pid.ProbeIo } {
+    try {
+        std.sys.Fs.make_dir_all(root)?
+        let claim = ""
+        for attempt in 1..=CLAIM_TRIES {
+            if crew.run_died.claim(root, STORE)? is .Some(path) {
+                claim = path.clone()
+                break
+            }
+            if attempt < CLAIM_TRIES { std.sys.Clock.sleep(std.time.Duration { ns: CLAIM_WAIT_NS }) }
+        }
+        if claim == "" {
+            return .Some("cannot write the snooze file: ${std.path.join(root, "$STORE.claim")} is held by another snooze command")
+        }
+        defer std.sys.Fs.remove(claim) ?? ()
+        let store = read(root)
+        if store.error is .Some(error) { return .Some("$error; not overwriting it") }
+        write(root, apply(store, change), now_ms)?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some("cannot write the snooze file: ${crew.journal.error_code(kind)}"),
+        std.json.Bad { .. } => .Some("cannot write the snooze file: a value is too deep"),
+    }
+}

@@ -1,0 +1,114 @@
+namespace crew.bridges.claude.turn
+
+/// Runs one hook call as a seat would and returns what it printed.
+fn call(task: str, state: str, return_path: str, journal: str, payload: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let pairs: Vec<(str, str)> = [
+        ("CREW_CLAUDE_TURN_RETURN", return_path.clone()), ("CREW_CLAUDE_TURN_STATE", state.clone()),
+        ("CREW_CLAUDE_TURN_JOURNAL", journal.clone()), ("CREW_CLAUDE_TURN_WARN", "1"),
+    ]
+    let map = std.sys.EnvMap.from(pairs.view_of()) catch { std.Malformed { .. } => std.sys.EnvMap.empty() }
+    provide { std.sys.Env.Fixed(move map) } {
+        provide { std.sys.Stdio.Capture } {
+            run(.Some(payload.clone()))
+            std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "not UTF-8" }
+        }
+    }
+}
+
+fn event(name: str) -> str { "{\"hook_event_name\":\"$name\"}" }
+
+fn log(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !std.sys.Fs.exists(path)? { return "" }
+    std.sys.Fs.read_text(path)?
+}
+
+test "Claude protects an issued return without trapping the turn" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("claude turn hooks")?
+        defer std.r#test.TempDir.close(move dir)?
+        let task = std.sys.Fs.resolve(dir.path())?
+        let returned = "$task/builder-2.json"
+        let journal = "$task/journal.jsonl"
+        for name in ["a", "b", "c", "d", "e", "f"] { std.sys.Fs.make_dir_all("$task/$name")? }
+        let stop = event("Stop")
+        let batch = event("PostToolBatch")
+
+        // Missing exact return, twice: blocked once.
+        assert call(task, "$task/a", returned, journal, stop) == "$BLOCK\n"
+        assert call(task, "$task/a", returned, journal, stop) == ""
+        // Nothing is written outside an issued turn.
+        assert call(task, "", "", journal, stop) == ""
+        assert call(task, "", "", journal, batch) == ""
+        // The warning needs a ready mark, leaves a subagent's batch alone and is sent once.
+        assert call(task, "$task/b", returned, journal, batch) == ""
+        std.sys.Fs.write("$task/b/warning-ready", std.bytes.of_str(""))?
+        assert call(task, "$task/b", returned, journal, "{\"hook_event_name\":\"PostToolBatch\",\"agent_id\":\"scout-1\"}") == ""
+        assert !std.sys.Fs.exists("$task/b/warning-sent")?
+        assert log(journal)? == ""
+        assert call(task, "$task/b", returned, journal, batch) == "$WARNING\n"
+        assert call(task, "$task/b", returned, journal, batch) == ""
+        assert log(journal)?.contains("\"wait_warning\":\"sent\"}")
+        std.sys.Fs.remove(journal)?
+        // A journal that cannot be written does not stop the warning.
+        std.sys.Fs.write("$task/c/warning-ready", std.bytes.of_str(""))?
+        assert call(task, "$task/c", returned, "$task/c", batch) == "$WARNING\n"
+        // A ready mark that is a directory is no mark.
+        std.sys.Fs.make_dir_all("$task/d/warning-ready")?
+        assert call(task, "$task/d", returned, journal, batch) == ""
+        // A return path that cannot be checked lets the turn end, and Stop says why.
+        std.sys.Fs.write("$task/builder-1.json", std.bytes.of_str("{}"))?
+        assert call(task, "$task/e", "$task/builder-1.json/return.json", journal, stop) == ""
+        assert log(journal)?.contains("\"claude_turn_hook_failure\":{\"hook\":\"Stop\",\"reason\":")
+        std.sys.Fs.remove(journal)?
+        // A payload that is not JSON is journaled with no hook name.
+        assert call(task, "$task/e", returned, journal, "{") == ""
+        assert log(journal)?.contains("\"claude_turn_hook_failure\":{\"hook\":null,\"reason\":")
+        std.sys.Fs.remove(journal)?
+        // A state directory that is a file cannot claim the block.
+        assert call(task, "$task/builder-1.json", returned, journal, stop) == ""
+        assert log(journal)?.contains("\"hook\":\"Stop\"")
+        std.sys.Fs.remove(journal)?
+        // An exact return exists: neither the block nor the warning.
+        std.sys.Fs.write(returned, std.bytes.of_str("not an envelope yet"))?
+        std.sys.Fs.write("$task/f/warning-ready", std.bytes.of_str(""))?
+        assert call(task, "$task/f", returned, journal, stop) == ""
+        assert call(task, "$task/f", returned, journal, batch) == ""
+        assert log(journal)? == ""
+    }
+}
+
+test "warning output that fails is journaled as failed and not sent again" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("claude turn output")?
+        defer std.r#test.TempDir.close(move dir)?
+        let task = std.sys.Fs.resolve(dir.path())?
+        let returned = "$task/builder-2.json"
+        let journal = "$task/journal.jsonl"
+        std.sys.Fs.write("$task/warning-ready", std.bytes.of_str(""))?
+        let pairs: Vec<(str, str)> = [
+            ("CREW_CLAUDE_TURN_RETURN", returned.clone()), ("CREW_CLAUDE_TURN_STATE", task.clone()),
+            ("CREW_CLAUDE_TURN_JOURNAL", journal.clone()), ("CREW_CLAUDE_TURN_WARN", "1"),
+        ]
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from(pairs.view_of())?) } {
+            provide { std.sys.Stdio.BrokenPipe } {
+                run(.Some(event("PostToolBatch")))
+            }
+        }
+        assert log(journal)?.contains("\"wait_warning\":\"failed\"}")
+        assert call(task, task, returned, journal, event("PostToolBatch")) == ""
+    }
+}
+
+test "a seat that is not to be warned gets no warning" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("claude turn unwarned")?
+        defer std.r#test.TempDir.close(move dir)?
+        let task = std.sys.Fs.resolve(dir.path())?
+        std.sys.Fs.write("$task/warning-ready", std.bytes.of_str(""))?
+        let pairs: Vec<(str, str)> = [("CREW_CLAUDE_TURN_RETURN", "$task/r.json"), ("CREW_CLAUDE_TURN_STATE", task.clone()), ("CREW_CLAUDE_TURN_WARN", "0")]
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from(pairs.view_of())?) } {
+            run(.Some(event("PostToolBatch")))
+        }
+        assert !std.sys.Fs.exists("$task/warning-sent")?
+    }
+}

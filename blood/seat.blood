@@ -88,20 +88,12 @@ fn inside(root: Option<str>, path: str) -> bool {
     path.starts_with(if r.ends_with("/") { r.clone() } else { "$r/" })
 }
 
-fn digits(text: str) -> bool {
-    if text.is_empty() { return false }
-    for c in text.chars() {
-        if c < 48 || c > 57 { return false }
-    }
-    true
-}
-
 /// Whether `name`, already lower case, is a return file: `<role>-<n>.json`.
 fn is_return(name: str) -> bool {
     if !name.ends_with(".json") { return false }
     let stem = "${name[0..name.len() - 5]}"
     let parts = stem.split("-")
-    if parts.len() < 2 || !digits(parts[parts.len() - 1]) { return false }
+    if parts.len() < 2 || !crew.lane_core.all_digits(parts[parts.len() - 1]) { return false }
     let first = true
     for c in stem.chars() {
         let letter = c >= 97 && c <= 122
@@ -116,7 +108,7 @@ fn is_own_return(name: str, role: str) -> bool {
     let prefix = "${role.lower()}-"
     if !name.starts_with(prefix) || !name.ends_with(".json") { return false }
     let rest = name[prefix.len()..name.len() - 5]
-    digits("$rest")
+    crew.lane_core.all_digits("$rest")
 }
 
 /// Whether the canonical `target` may be written. Case is folded for the protected names, because
@@ -248,7 +240,7 @@ pub fn record(path: str, row: str) -> bool needs { std.sys.Fs } {
 
 const STALL_NS: u64 = 120000000000
 
-/// A shell command a seat asks to run, with what F23's check trusts about the seat.
+/// A shell command a seat asks to run, with what the check trusts about the seat.
 pub struct ShellAsk {
     pub command: str
     pub writes: str
@@ -256,6 +248,17 @@ pub struct ShellAsk {
     pub root: str
     /// The seat wrapper's PID.
     pub pid: u32
+}
+
+/// The check of a live seat: a `repo` seat may signal only its own processes, and any other seat
+/// gets the read-only list.
+pub fn shell_allowed(ask: ShellAsk) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let policy: crew.acp_permission.Policy = if ask.writes == "repo" {
+        .Signal { seat_pid: .Some(ask.pid.to_u64()), refuse_nested: true }
+    } else {
+        .ReadOnly { seat_root: .Some(ask.root.clone()), git_refusal: .None }
+    }
+    crew.acp_permission.check_shell(ask.command, policy).allowed
 }
 
 /// Why a turn did not come back. `reason` is Node's reason code, or empty.
@@ -445,8 +448,13 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { crew.claude.Refused, st
     let setup = std.sys.Clock.now() + 180000000000
     let hello = request(ctx, mut turn, mut wire, pipe, paths.exit.clone(), "initialize", crew.acp.INITIALIZE.clone(), check, setup)?
     accepted(hello, plan.role, "initialize")?
-    let version = if hello.get_view("result") is .Some(r) && r.get_view("protocolVersion") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
-    if version != 1 { fail crew.claude.refused("acp-protocol-mismatch", "acp seat ${plan.role} answered protocolVersion $version [acp-protocol-mismatch]") }
+    let version = "undefined"
+    let spoken = false
+    if hello.get_view("result") is .Some(r) && r.get_view("protocolVersion") is .Some(v) {
+        version = v.to_owned().encode()
+        spoken = v.as_f64() == .Some(1.0)
+    }
+    if !spoken { fail crew.claude.refused("acp-protocol-mismatch", "acp seat ${plan.role} answered protocolVersion $version [acp-protocol-mismatch]") }
     let opened = request(ctx, mut turn, mut wire, pipe, paths.exit.clone(), "session/new", launch.session_params.clone(), check, setup)?
     accepted(opened, plan.role, "session/new")?
     if opened.get_view("result") is .Some(r) && r.get_view("sessionId") is .Some(id) { turn.session_id = id.to_owned().encode() }

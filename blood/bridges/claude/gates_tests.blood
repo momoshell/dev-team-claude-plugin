@@ -1,0 +1,282 @@
+namespace crew.bridges.claude.gates
+
+/// A scratch home, a checkout with `.git` and a folder outside any checkout.
+struct Fixture { home: str, checkout: str, outside: str }
+
+fn fixture(base: str) -> Fixture needs { std.sys.Fs } fails { std.sys.IoError } {
+    let made = Fixture { home: "$base/home", checkout: "$base/repo", outside: "$base/outside" }
+    std.sys.Fs.make_dir_all(made.home)?
+    std.sys.Fs.make_dir_all("${made.checkout}/.git")?
+    std.sys.Fs.make_dir_all(made.outside)?
+    made
+}
+
+fn invoke(home: str, extra: (str, str), cwd: str, tool: str, field: str, value: str) -> Option<str>
+needs { std.sys.Fs, std.os.Libc } {
+    let pairs: Vec<(str, str)> = [("HOME", home.clone()), (extra.0.clone(), extra.1.clone())]
+    let map = std.sys.EnvMap.from(pairs.view_of()) catch { std.Malformed { .. } => std.sys.EnvMap.empty() }
+    let c = std.json.encode(cwd)
+    let v = std.json.encode(value)
+    let input = "{\"cwd\":$c,\"tool_name\":\"$tool\",\"tool_input\":{\"$field\":$v}}"
+    provide { std.sys.Env.Fixed(move map) } { pre_tool_use(input) }
+}
+
+fn denied(out: Option<str>, part: str) -> bool {
+    match out {
+        .Some(line) => line.contains("\"permissionDecision\":\"deny\"") && line.contains(part),
+        .None => false,
+    }
+}
+
+const NONE: (str, str) = ("UNUSED", "1")
+const SEAT: (str, str) = ("CREW_ROLE", "builder")
+
+test "PreToolUse denies crew start and finish that resolve to a crew without the onboarding and provenance checks" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("crew-gates")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = std.sys.Fs.resolve(dir.path())?
+        let at = fixture(base)?
+        let current = std.sys.Fs.resolve("..")?
+        let stale = "${at.home}/.claude/plugins/cache/dev-team/0.1.0"
+        std.sys.Fs.make_dir_all("$stale/bin")?
+        std.sys.Fs.make_dir_all("$stale/crew")?
+        let launcher = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$stale/bin/crew.mjs"), .CreateNew, 493)?
+        std.sys.Fs.close(move launcher)?
+        for verb in ["start", "finish"] {
+            std.sys.Fs.write("$stale/crew/$verb.mjs", std.bytes.of_str("// requireOnboarded askProvenance: old repository gates"))?
+        }
+        let path = "${at.home}/path"
+        std.sys.Fs.make_dir_all(path)?
+        std.sys.Fs.symlink("$stale/bin/crew.mjs", "$path/crew")?
+        let env = ("PATH", "$path:/usr/bin")
+        for command in [
+            "cd ${at.checkout} && node ~/.claude/plugins/cache/dev-team/0.1.0/bin/crew.mjs start ~/.crew/briefs/x.md",
+            "node $stale/crew/finish.mjs lane --accept",
+            "crew start x.md",
+            "CREW_HOME=$stale crew finish lane",
+        ] {
+            let wrong = if denied(invoke(at.home, env, at.checkout, "Bash", "command", command), stale) { "" } else { command.clone() }
+            assert wrong == ""
+        }
+        for command in [
+            "cd ${at.checkout} && node $current/bin/crew.mjs start x.md",
+            "node $current/bin/crew.mjs finish lane",
+            "node $stale/bin/crew.mjs lanes",
+            "node ${at.home}/missing/bin/crew.mjs start x.md",
+        ] {
+            let wrong = if invoke(at.home, env, at.checkout, "Bash", "command", command) is .None { "" } else { command.clone() }
+            assert wrong == ""
+        }
+        let start = "node $stale/bin/crew.mjs start x.md"
+        assert invoke(at.home, SEAT, at.checkout, "Bash", "command", start) is .None
+        assert invoke(at.home, env, at.outside, "Bash", "command", start) is .None
+    }
+}
+
+test "PreToolUse denies writes to transcripts and started brief snapshots and allows reads" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("crew-gates")?
+        defer std.r#test.TempDir.close(move dir)?
+        let at = fixture(std.sys.Fs.resolve(dir.path())?)?
+        let home = at.home.clone()
+        let projects = "$home/.claude/projects"
+        let started = "$home/.crew/briefs/started"
+        assert denied(invoke(home, NONE, at.checkout, "Write", "file_path", "$projects/p/s.jsonl"), projects)
+        assert denied(invoke(home, NONE, at.checkout, "Edit", "file_path", "$started/lane.md"), started)
+        let writes: Vec<(str, str)> = [
+            ("cd /repo && echo x >> ~/.claude/projects/p/s.jsonl", projects.clone()),
+            ("rm -f ~/.crew/briefs/started/lane.md", started.clone()),
+            ("cp /tmp/input ~/.crew/briefs/started/lane.md 2>/tmp/copy.log", started.clone()),
+            ("cd /tmp > ~/.crew/briefs/started/lane.md", started.clone()),
+            ("cd ~/.crew/briefs/started && sed -i '' s/a/b/ lane.md", started.clone()),
+        ]
+        for prefix in ["echo x>", "tee ", "touch ", "truncate ", "unlink ", "mv /tmp/x ", "cp /tmp/x ", "ln /tmp/x "] {
+            writes.push(("$prefix~/.claude/projects/p/s.jsonl", projects.clone()))
+        }
+        for row in writes {
+            let wrong = if denied(invoke(home, NONE, at.checkout, "Bash", "command", row.0), row.1) { "" } else { row.0.clone() }
+            assert wrong == ""
+        }
+        for command in ["cat ~/.claude/projects/p/s.jsonl | head -5", "cp ~/.claude/projects/p/s.jsonl /tmp/s.jsonl", "tee /tmp/transcript-copy < ~/.claude/projects/p/s.jsonl"] {
+            let wrong = if invoke(home, NONE, at.checkout, "Bash", "command", command) is .None { "" } else { command.clone() }
+            assert wrong == ""
+        }
+        assert invoke(home, NONE, at.checkout, "Write", "file_path", "$home/.crew/briefs/new-lane.md") is .None
+        assert invoke(home, SEAT, at.checkout, "Write", "file_path", "$projects/p/s.jsonl") is .None
+    }
+}
+
+test "PreToolUse allows Claude Code auto-memory writes beside the transcripts and still denies the transcripts" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("crew-gates")?
+        defer std.r#test.TempDir.close(move dir)?
+        let at = fixture(std.sys.Fs.resolve(dir.path())?)?
+        let home = at.home.clone()
+        let projects = "$home/.claude/projects"
+        let memory = "$projects/p/memory"
+        assert invoke(home, NONE, at.checkout, "Write", "file_path", "$memory/note.md") is .None
+        assert invoke(home, NONE, at.checkout, "Edit", "file_path", "$memory/MEMORY.md") is .None
+        assert invoke(home, NONE, at.checkout, "Bash", "command", "sed -i '' s/a/b/ ~/.claude/projects/p/memory/MEMORY.md") is .None
+        for path in ["$projects/p/s.jsonl", "$projects/memory/s.jsonl", "$projects/p/s/subagents/memory.jsonl"] {
+            assert denied(invoke(home, NONE, at.checkout, "Write", "file_path", path), projects)
+        }
+        std.sys.Fs.make_dir_all(memory)?
+        std.sys.Fs.write("$projects/p/s.jsonl", std.bytes.of_str(""))?
+        std.sys.Fs.symlink("$projects/p/s.jsonl", "$memory/pointer.jsonl")?
+        std.sys.Fs.symlink("$projects/p", "$memory/up")?
+        std.sys.Fs.make_dir_all("$projects/q/memory")?
+        std.sys.Fs.symlink("$projects/q/memory", "$memory/other")?
+        for command in ["echo x > ~/.claude/projects/p/memory/pointer.jsonl", "echo x > ~/.claude/projects/p/memory/up/s.jsonl", "echo x > ~/.claude/projects/p/memory/other/note.md"] {
+            assert denied(invoke(home, NONE, at.checkout, "Bash", "command", command), projects)
+        }
+        std.sys.Fs.symlink("$projects/p/new.jsonl", "$memory/ghost.jsonl")?
+        std.sys.Fs.symlink("$projects/p/gone", "$memory/ghostdir")?
+        for name in ["pointer.jsonl", "up/s.jsonl", "ghost.jsonl", "ghostdir/s.jsonl"] {
+            assert denied(invoke(home, NONE, at.checkout, "Write", "file_path", "$memory/$name"), projects)
+        }
+        assert invoke(home, NONE, at.checkout, "Write", "file_path", "$memory/new-note.md") is .None
+    }
+}
+
+test "PreToolUse denies writes landing in protected roots through symlinked dirs and dotdot segments" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("crew-gates")?
+        defer std.r#test.TempDir.close(move dir)?
+        let at = fixture(std.sys.Fs.resolve(dir.path())?)?
+        let home = at.home.clone()
+        let projects = "$home/.claude/projects"
+        let memory = "$projects/p/memory"
+        let elsewhere = "$home/elsewhere"
+        std.sys.Fs.make_dir_all(memory)?
+        std.sys.Fs.make_dir_all(elsewhere)?
+        std.sys.Fs.symlink("$projects/p", "$memory/up")?
+        std.sys.Fs.symlink("$projects/p/gone", "$memory/ghostdir")?
+        std.sys.Fs.make_dir_all("$projects/q/a/b/c")?
+        std.sys.Fs.make_dir_all("$projects/q/memory")?
+        std.sys.Fs.symlink("$projects/q/a/b/c", "$memory/link")?
+        std.sys.Fs.symlink("$projects/q/a/b", "$memory/link2")?
+        std.sys.Fs.symlink(elsewhere, "$memory/via")?
+        std.sys.Fs.symlink("../.claude/projects/p/evil2.jsonl", "$elsewhere/relghost2")?
+        std.sys.Fs.symlink("$projects/p/other.jsonl", "$elsewhere/transcript")?
+        std.sys.Fs.symlink("$home/.crew/briefs/started/lane.md", "$elsewhere/snapshot")?
+        std.sys.Fs.write("$elsewhere/outside-file", std.bytes.of_str("x"))?
+        std.sys.Fs.write("$projects/p/logical.jsonl", std.bytes.of_str("x"))?
+        std.sys.Fs.symlink("$elsewhere/outside-file", "$projects/p/s.jsonl")?
+        let files: Vec<str> = [
+            "$memory/up/../s.jsonl", "$memory/ghostdir/../new.jsonl", "$memory/via/relghost2", "$memory/link/../../../memory/note.md",
+            "$memory/link2/../../../q/memory/note.md", "$projects/p/./memory/link/../../../memory/note.md",
+        ]
+        for tool in ["Write", "Edit"] {
+            for file in files {
+                let wrong = if denied(invoke(home, NONE, at.checkout, tool, "file_path", file), "are protected") { "" } else { file.clone() }
+                assert wrong == ""
+            }
+        }
+        assert denied(invoke(home, NONE, at.checkout, "Write", "file_path", "$elsewhere/transcript"), "are protected")
+        assert denied(invoke(home, NONE, at.checkout, "Edit", "file_path", "$elsewhere/snapshot"), "are protected")
+        for command in [
+            "rm -f $projects/p/s.jsonl", "unlink $projects/p/s.jsonl",
+            "echo x > $memory/up/../s.jsonl", "echo x > $memory/ghostdir/../new.jsonl",
+            "echo x > $memory/link/../../../memory/note.md", "echo x > $memory/link2/../../../q/memory/note.md",
+            "cd $memory/link && echo x > ../../../memory/note.md", "cd $memory/up && echo x > ../memory/evil.md",
+            "cd $memory/up/.. && echo x > ../logical.jsonl", "cd $memory && cd up && echo x > ../memory/evil.md",
+        ] {
+            let wrong = if denied(invoke(home, NONE, at.checkout, "Bash", "command", command), "are protected") { "" } else { command.clone() }
+            assert wrong == ""
+        }
+    }
+}
+
+test "PreToolUse allows writes landing in the same project memory through a dangling dir and dotdot segment" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("crew-gates")?
+        defer std.r#test.TempDir.close(move dir)?
+        let at = fixture(std.sys.Fs.resolve(dir.path())?)?
+        let home = at.home.clone()
+        let projects = "$home/.claude/projects"
+        let memory = "$projects/p/memory"
+        std.sys.Fs.make_dir_all(memory)?
+        std.sys.Fs.symlink("$projects/p/gone", "$projects/ghostp")?
+        std.sys.Fs.make_dir_all("$projects/q/memory")?
+        std.sys.Fs.symlink("$projects/q/memory/back", "$memory/roundtrip")?
+        std.sys.Fs.symlink(memory, "$projects/q/memory/back")?
+        std.sys.Fs.write("$home/outside-file", std.bytes.of_str("x"))?
+        std.sys.Fs.symlink("$home/outside-file", "$memory/outside-link")?
+        assert invoke(home, NONE, at.checkout, "Write", "file_path", "$projects/ghostp/../memory/note.md") is .None
+        assert invoke(home, NONE, at.checkout, "Edit", "file_path", "$projects/ghostp/../memory/note.md") is .None
+        assert invoke(home, NONE, at.checkout, "Bash", "command", "echo x > $projects/ghostp/../memory/note.md") is .None
+        assert invoke(home, NONE, at.checkout, "Write", "file_path", "$memory/roundtrip/note.md") is .None
+        assert invoke(home, NONE, at.checkout, "Write", "file_path", "$projects/q/memory/../../p/memory/note.md") is .None
+        assert invoke(home, NONE, at.checkout, "Write", "file_path", "$memory/new-note.md") is .None
+        assert invoke(home, NONE, at.checkout, "Bash", "command", "unlink $memory/outside-link") is .None
+    }
+}
+
+test "PreToolUse stays silent from the first write target when HOME is unset" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("crew-gates")?
+        defer std.r#test.TempDir.close(move dir)?
+        let at = fixture(std.sys.Fs.resolve(dir.path())?)?
+        let stale = "${at.home}/stale"
+        std.sys.Fs.make_dir_all("$stale/crew")?
+        std.sys.Fs.write("$stale/crew/start.mjs", std.bytes.of_str("// old"))?
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()) } {
+            assert inspect_bash("CREW_HOME=$stale crew start x.md", at.checkout) is .Some(_)
+            assert inspect_bash("touch x && CREW_HOME=$stale crew start x.md", at.checkout) is .None
+            assert protected_root("${at.home}/.claude/projects/p/s.jsonl", at.checkout) is .None
+        }
+    }
+}
+
+test "PreToolUse passes over a crew on PATH that the calling user cannot run or resolve" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("crew-gates")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = std.sys.Fs.resolve(dir.path())?
+        let at = fixture(base)?
+        let current = "$base/current"
+        let stale = "$base/stale"
+        for dir in ["$current/bin", "$current/crew", "$stale/bin", "$stale/crew"] { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.Fs.write("$current/crew/start.mjs", std.bytes.of_str("// resolveProjectDir askProvenance"))?
+        std.sys.Fs.write("$stale/crew/start.mjs", std.bytes.of_str("// old"))?
+        let mine = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$current/bin/crew"), .CreateNew, 493)?
+        let raw = std.os.into_raw(move mine)
+        // 0655: everyone but the owner may execute it.
+        std.os.fchmod(raw, 429)?
+        let handle = std.os.DirFd.from_raw(raw)
+        std.os.DirFd.close(move handle)?
+        let theirs = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$stale/bin/crew"), .CreateNew, 493)?
+        std.sys.Fs.close(move theirs)?
+        let dangling = "$base/dangling"
+        std.sys.Fs.make_dir_all(dangling)?
+        std.sys.Fs.symlink("$base/nowhere", "$dangling/crew")?
+
+        let command = "crew start x.md"
+        let past = ("PATH", "$dangling:$stale/bin")
+        assert denied(invoke(at.home, past, at.checkout, "Bash", "command", command), stale)
+        let none = ("PATH", "$dangling:${at.outside}")
+        assert invoke(at.home, none, at.checkout, "Bash", "command", command) is .None
+
+        let here = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+        let bytes = std.bytes.of_str("$current/bin/crew")
+        let owner: Option<u32> = try {
+            .Some(std.sys.stat_uid(std.os.DirFd.fstatat_bytes(here, bytes.view_of(), 0)?))
+        } catch {
+            std.os.Errno { .. } => .None,
+        }
+        std.os.DirFd.into_raw(move here)
+        assert owner is .Some(_)
+        if owner == .Some(0) {
+            std.sys.Stdio.eprintln("skipped: root may execute a mode 0655 file")
+        } else {
+            let unusable = ("PATH", "$current/bin:$stale/bin")
+            assert denied(invoke(at.home, unusable, at.checkout, "Bash", "command", command), stale)
+        }
+        // A script path holding a line terminator is not a `crew/start.mjs` spelling to Node.
+        let odd = "$base/a\u{2028}b/crew"
+        std.sys.Fs.make_dir_all(odd)?
+        std.sys.Fs.write("$odd/start.mjs", std.bytes.of_str("// old"))?
+        assert invoke(at.home, NONE, at.checkout, "Bash", "command", "node '$odd/start.mjs'") is .None
+    }
+}

@@ -748,11 +748,11 @@ fn file_of(location: str) -> str {
     if n > 1 {
         let last = parts[n - 1].clone()
         let range = last.split("-")
-        if digits(last) {
+        if crew.lane_core.all_digits(last) {
             let cut = last.len() + 1
-            if n > 2 && digits(parts[n - 2].clone()) { cut += parts[n - 2].len() + 1 }
+            if n > 2 && crew.lane_core.all_digits(parts[n - 2].clone()) { cut += parts[n - 2].len() + 1 }
             file = location[0..location.len() - cut].clone()
-        } else if range.len() == 2 && digits(range[0].clone()) && digits(range[1].clone()) {
+        } else if range.len() == 2 && crew.lane_core.all_digits(range[0].clone()) && crew.lane_core.all_digits(range[1].clone()) {
             file = location[0..location.len() - last.len() - 1].clone()
         }
     }
@@ -760,14 +760,6 @@ fn file_of(location: str) -> str {
         file = tail(file, 2)
     }
     file
-}
-
-fn digits(s: str) -> bool {
-    if s.is_empty() { return false }
-    for i in 0..s.len() {
-        if !std.text.is_ascii_digit(s.byte(i)) { return false }
-    }
-    true
 }
 
 fn safe_path(file: str) -> bool {
@@ -949,24 +941,10 @@ needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio }
     }
 }
 
-/// `homedir()`: `HOME` even when empty, else the effective user's entry in `/etc/passwd`.
-// shortcut: a user only a name service knows has no line there.
+/// `homedir()`: `HOME` even when empty, else the account's folder.
 fn home() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     if std.sys.Env.var("HOME") is .Some(set) { return .Some(set.clone()) }
-    try {
-        let uid = ""
-        for line in crew.lane_core.read_lossy("/proc/self/status")?.split("\n") {
-            let fields = line.split("\t")
-            if fields.len() > 2 && fields[0] == "Uid:" { uid = fields[2].clone() }
-        }
-        for line in crew.lane_core.read_lossy("/etc/passwd")?.split("\n") {
-            let fields = line.split(":")
-            if fields.len() > 5 && fields[2] == uid { return .Some(fields[5].clone()) }
-        }
-        .None
-    } catch {
-        std.sys.IoError { .. } => .None,
-    }
+    try { crew.lane_core.account_home()? } catch { std.sys.IoError { .. } => .None }
 }
 
 /// `crew leftovers` as the operator runs it.

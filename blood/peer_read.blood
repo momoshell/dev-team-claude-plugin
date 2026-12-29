@@ -1,0 +1,381 @@
+/// The one bounded GET of `crew/peer-read.mjs`: a fixed path on a loopback origin in
+/// `DEVTEAM_VIZ_REMOTES`. No proxy, no redirect, no credential, and no name ever reaches a resolver.
+namespace crew.peer_read
+
+const MAX_BYTES: u64 = 4194304
+const MAX_HEADER: u64 = 65536
+const PAUSE_NS: i64 = 2000000
+
+pub struct Remote {
+    pub name: str
+    /// `localhost`, `::1` or a `127.` address.
+    pub host: str
+    pub port: u16
+}
+
+pub struct Remotes {
+    pub list: Vec<Remote>
+    pub error: Option<str>
+}
+
+/// A `127.` address as four decimal parts with no leading zero.
+fn loopback_v4(host: str) -> bool {
+    let parts = host.split(".")
+    if parts.len() != 4 || parts[0] != "127" { return false }
+    for part in parts {
+        if !crew.lane_core.all_digits(part) || part.len() > 3 || (part.len() > 1 && part.starts_with("0")) { return false }
+        let value: u64 = 0
+        for i in 0..part.len() {
+            value = value * 10 + (part.byte(i) - '0').to_u64()
+        }
+        if value > 255 { return false }
+    }
+    true
+}
+
+fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    out.to_str() ?? ""
+}
+
+fn entry(text: str) -> Option<Remote> {
+    let at = try { text.find("=http://")? } catch { NotFound => return .None }
+    let name = text[0..at].clone()
+    if name.is_empty() { return .None }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '_' || b == '-') { return .None }
+    }
+    let rest = text[at + 8..text.len()].clone()
+    if rest.ends_with("/") { rest = rest[0..rest.len() - 1].clone() }
+    let host = ""
+    let tail = ""
+    if rest.starts_with("[::1]") {
+        host = "::1"
+        tail = rest[5..rest.len()].clone()
+    } else {
+        let parts = rest.split(":")
+        if parts.len() > 2 { return .None }
+        host = parts[0].clone()
+        if parts.len() == 2 { tail = ":${parts[1]}" }
+        if host != "localhost" && !loopback_v4(host) { return .None }
+    }
+    let port: u64 = 80
+    if tail != "" {
+        if !tail.starts_with(":") { return .None }
+        let number = tail[1..tail.len()].clone()
+        if !crew.lane_core.all_digits(number) || number.len() > 5 { return .None }
+        port = 0
+        for i in 0..number.len() {
+            port = port * 10 + (number.byte(i) - '0').to_u64()
+        }
+    }
+    if port < 1 || port > 65535 { return .None }
+    .Some(Remote { name, host, port: port.to_u16() })
+}
+
+/// One bad entry leaves no peers at all.
+pub fn parse(text: str) -> Remotes {
+    let out = Remotes { list: [], error: .None }
+    if text.trim().is_empty() { return out }
+    for part in text.split(",") {
+        let one = part.trim().clone()
+        let .Some(remote) = entry(one) else {
+            return Remotes { list: [], error: .Some("DEVTEAM_VIZ_REMOTES entry ${std.json.encode(one)} must be name=http://<loopback host>[:port], the name using letters, digits, - and _") }
+        }
+        for other in out.list {
+            if other.name == remote.name {
+                return Remotes { list: [], error: .Some("DEVTEAM_VIZ_REMOTES entry ${std.json.encode(one)} repeats the name ${remote.name}") }
+            }
+        }
+        out.list.push(remote)
+    }
+    out
+}
+
+/// The numeric loopback addresses to try, in order.
+fn addresses(remote: Remote) -> Vec<std.sys.SocketAddr> {
+    let out: Vec<std.sys.SocketAddr> = []
+    if remote.host == "localhost" {
+        out.push(std.sys.SocketAddr.localhost(remote.port))
+        out.push(std.sys.SocketAddr.localhost_v6(remote.port))
+    } else if remote.host == "::1" {
+        out.push(std.sys.SocketAddr.localhost_v6(remote.port))
+    } else {
+        try {
+            out.push(std.sys.SocketAddr.parse_ip(remote.host, remote.port)?)
+        } catch {
+            std.Malformed { .. } => return [],
+        }
+    }
+    out
+}
+
+fn request(remote: Remote) -> std.bytes.Bytes {
+    let host = if remote.host == "::1" { "[::1]" } else { remote.host.clone() }
+    let port = if remote.port == 80 { "" } else { ":${remote.port}" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("GET /api/inbox HTTP/1.1\r\nHost: $host$port\r\nx-devteam-viz-local-only: 1\r\nConnection: close\r\n\r\n")
+    out
+}
+
+/// What one peer answered: a JSON object with its status, or why there is none.
+pub struct Reply {
+    pub status: u64
+    pub value: std.json.Value
+    pub error: Option<str>
+}
+
+fn failed(error: str) -> Reply {
+    Reply { status: 0, value: .Null, error: .Some(error.clone()) }
+}
+
+fn at_crlf(bytes: [u8], from: u64) -> Option<u64> {
+    let i = from
+    while i + 1 < bytes.len() {
+        if bytes[i] == '\r' && bytes[i + 1] == '\n' { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+fn text_of(bytes: [u8], from: u64, to: u64) -> str {
+    std.sys.decode_utf8_lossy(bytes[from..to].to_vec())
+}
+
+fn number(s: str, base: u64) -> Option<u64> {
+    if s.is_empty() || s.len() > 12 { return .None }
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let digit: u64 = if std.text.is_ascii_digit(b) {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a').to_u64() + 10
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A').to_u64() + 10
+        } else {
+            return .None
+        }
+        if digit >= base { return .None }
+        n = n * base + digit
+    }
+    .Some(n)
+}
+
+fn answer(status: u64, body: std.bytes.Bytes) -> Reply {
+    let wrong = if status == 200 { "unreadable reply" } else { "answered HTTP $status" }
+    try {
+        let value = std.json.Value.parse(std.sys.decode_utf8_lossy(body.view_of().to_vec()))?
+        if value.is_object() { Reply { status, value, error: .None } } else { failed(wrong) }
+    } catch {
+        std.json.Bad { .. } => failed(wrong),
+    }
+}
+
+/// The reply in `raw`, or `.None` while more is due. `ended` says the peer closed the connection.
+// shortcut: each call reads the framing from the start; keep a cursor if peers send many small chunks.
+fn framed(raw: [u8], ended: bool) -> Option<Reply> {
+    let cut = "the reply was cut off"
+    let large = "reply larger than $MAX_BYTES bytes"
+    let status: u64 = 0
+    let length: Option<u64> = .None
+    let chunked = false
+    let at: u64 = 0
+    loop {
+        let .Some(end) = at_crlf(raw, at) else {
+            if raw.len() > MAX_HEADER { return .Some(failed("request failed: HPE_HEADER_OVERFLOW")) }
+            return if ended { .Some(failed("request failed: ECONNRESET")) } else { .None }
+        }
+        let line = text_of(raw, at, end)
+        let first = at == 0
+        at = end + 2
+        if first {
+            let words = line.split(" ")
+            if !line.starts_with("HTTP/1.") || words.len() < 2 || words[1].len() != 3 { return .Some(failed("request failed: HPE_INVALID_CONSTANT")) }
+            status = number(words[1].clone(), 10) ?? 0
+            continue
+        }
+        if line.is_empty() { break }
+        let parts = line.split(":")
+        if parts.len() < 2 { continue }
+        let name = lower(parts[0])
+        let value = line[parts[0].len() + 1..line.len()].trim().clone()
+        if name == "content-length" { length = number(value, 10) }
+        if name == "transfer-encoding" && lower(value).ends_with("chunked") { chunked = true }
+    }
+    let body = std.bytes.Bytes.new()
+    if chunked {
+        loop {
+            let .Some(end) = at_crlf(raw, at) else { return if ended { .Some(failed(cut)) } else { .None } }
+            let line = text_of(raw, at, end)
+            let .Some(size) = number(line.split(";")[0].trim().clone(), 16) else { return .Some(failed(cut)) }
+            at = end + 2
+            if size == 0 { return .Some(answer(status, body)) }
+            if body.len() + size > MAX_BYTES { return .Some(failed(large)) }
+            if at + size + 2 > raw.len() { return if ended { .Some(failed(cut)) } else { .None } }
+            body.push_bytes(raw[at..at + size])
+            if raw[at + size] != '\r' || raw[at + size + 1] != '\n' { return .Some(failed(cut)) }
+            at += size + 2
+        }
+    }
+    let have = raw.len() - at
+    if length is .Some(want) {
+        if want > MAX_BYTES { return .Some(failed(large)) }
+        if have < want { return if ended { .Some(failed(cut)) } else { .None } }
+        body.push_bytes(raw[at..at + want])
+    } else {
+        if have > MAX_BYTES { return .Some(failed(large)) }
+        if !ended { return .None }
+        body.push_bytes(raw[at..raw.len()])
+    }
+    .Some(answer(status, body))
+}
+
+struct Flight {
+    addresses: Vec<std.sys.SocketAddr>
+    request: std.bytes.Bytes
+    next: u64
+    connected: bool
+    sent: u64
+    got: std.bytes.Bytes
+    deadline: u64
+    done: Option<Reply>
+}
+
+/// Opens the next address.
+fn open(address: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    match std.sys.Net.connect_start(address)? {
+        .Connected { fd } => {
+            try {
+                std.sys.Net.set_nonblocking(fd, true)?
+                fd
+            } catch {
+                std.sys.IoError { path, kind } => {
+                    std.sys.Net.close_quiet(move fd)
+                    fail std.sys.IoError { path, kind }
+                },
+            }
+        },
+        .InProgress { fd } => fd,
+    }
+}
+
+/// Whether the connect has finished. Fails with the connect's own error.
+fn connected(fd: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    let writable = std.sys.Interest.of(std.sys.InterestFlag.Writable)
+    std.sys.Poll.register_fd(mut poller, std.os.Fd.borrow(fd), std.sys.Token { raw: 0 }, writable)?
+    let events: Vec<std.sys.PollEvent> = []
+    if std.sys.Poll.wait(mut poller, mut events, .Some(0))? == 0 { return false }
+    std.sys.Net.connect_finish(fd)?
+    true
+}
+
+/// One step of one connection. True once `flight` has its reply.
+fn step(mut flight: Flight, fd: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    // A send before this is Linux-only: macOS refuses it with `ENOTCONN`.
+    if !flight.connected {
+        flight.connected = connected(fd)?
+        if !flight.connected { return false }
+    }
+    if flight.sent < flight.request.len() {
+        flight.sent += std.sys.Net.send_from(fd, flight.request, flight.sent)?
+        return false
+    }
+    let count = std.sys.Net.recv_upto(fd, mut flight.got, 65536)?
+    // Chunk framing may cost more than the body it carries.
+    let found: Option<Reply> = if flight.got.len() > MAX_BYTES * 2 {
+        .Some(failed("reply larger than $MAX_BYTES bytes"))
+    } else {
+        framed(flight.got.view_of(), count == 0)
+    }
+    let .Some(reply) = found else { return false }
+    flight.done = .Some(reply)
+    true
+}
+
+/// Moves every connection forward in turn until each has a reply.
+fn drive(mut flights: Vec<Flight>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let sockets: Vec<Option<std.os.Fd>> = std.Vec.new_linear()
+    for i in 0..flights.len() {
+        std.Vec.push_linear(mut sockets, .None)
+    }
+    loop {
+        let waiting = false
+        for i in 0..flights.len() {
+            if flights[i].done is .Some(_) { continue }
+            if std.sys.Clock.now() >= flights[i].deadline {
+                flights[i].done = .Some(failed("no complete reply"))
+                flights[i].next = flights[i].addresses.len() + 1
+            } else {
+                try {
+                    if sockets[i] is .None {
+                        let address = flights[i].addresses[flights[i].next]
+                        let opened = open(address)?
+                        release(std.mem.replace(mut sockets[i], Option.Some(move opened)))
+                    }
+                    if sockets[i] is .Some(fd) {
+                        if !step(mut flights[i], fd)? { waiting = true }
+                    }
+                } catch {
+                    std.sys.IoError { kind: .WouldBlock, .. } => { waiting = true },
+                    std.sys.IoError { kind, .. } => {
+                        flights[i].next += 1
+                        // Another address is tried only while nothing was answered.
+                        if flights[i].got.len() == 0 && flights[i].next < flights[i].addresses.len() {
+                            release(std.mem.replace(mut sockets[i], .None))
+                            flights[i].connected = false
+                            flights[i].sent = 0
+                            waiting = true
+                        } else {
+                            let code = crew.journal.error_code(kind)
+                            flights[i].done = .Some(failed(if flights[i].got.len() > 0 { "the reply was cut off" } else { "request failed: $code" }))
+                        }
+                    },
+                }
+            }
+            if flights[i].done is .Some(_) {
+                release(std.mem.replace(mut sockets[i], .None))
+            }
+        }
+        if !waiting { break }
+        std.sys.Clock.sleep(std.time.Duration { ns: PAUSE_NS })
+    }
+    std.Vec.drain_with(move sockets) { move slot => release(move slot) }
+}
+
+fn release(move slot: Option<std.os.Fd>) needs { std.sys.Net } {
+    match move slot {
+        .Some(fd) => std.sys.Net.close_quiet(move fd),
+        .None => (),
+    }
+}
+
+/// Every peer at once, each under its own deadline from connect to the last byte of the body. The
+/// replies are in the order of `remotes`.
+pub fn fetch(remotes: Vec<Remote>, timeout_ms: u64) -> Vec<Reply> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let flights: Vec<Flight> = []
+    let deadline = std.sys.Clock.now() + timeout_ms * 1000000
+    for remote in remotes {
+        let targets = addresses(remote)
+        let done: Option<Reply> = if targets.len() == 0 { .Some(failed("request failed: EINVAL")) } else { .None }
+        flights.push(Flight { addresses: targets, request: request(remote), next: 0, connected: false, sent: 0, got: std.bytes.Bytes.new(), deadline, done })
+    }
+    drive(mut flights)
+    let out: Vec<Reply> = []
+    for flight in flights {
+        let reply = flight.done.clone() ?? failed("no complete reply")
+        if reply.error == .Some("no complete reply") {
+            out.push(failed("no complete reply within ${crew.inbox_claude.seconds(timeout_ms)} seconds"))
+        } else {
+            out.push(reply)
+        }
+    }
+    out
+}

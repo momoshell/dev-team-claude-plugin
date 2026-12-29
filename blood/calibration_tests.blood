@@ -40,7 +40,7 @@ fails { std.sys.IoError } {
     let path = "${f.repo}/../draft.json"
     std.sys.Fs.write(path, std.bytes.of_str(draft))?
     let watcher = crew.child.stop_signals()?
-    let out = check(f.repo, path, f.dir, f.crew_root, Budgets.new(), 1, watcher)
+    let out = check(f.repo, path, f.dir, f.crew_root, Budgets.new(), watcher)
     std.sys.Signals.close(move watcher)?
     out
 }

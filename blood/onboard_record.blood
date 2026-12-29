@@ -466,16 +466,8 @@ fn read_or_empty(path: str) -> str needs { std.sys.Fs } {
     read ?? ""
 }
 
-fn digits(s: str) -> bool {
-    if s == "" { return false }
-    for i in 0..s.len() {
-        if s.byte(i) < '0' || s.byte(i) > '9' { return false }
-    }
-    true
-}
-
 fn number(s: str) -> Option<u64> {
-    if !digits(s) || s.len() > 16 { return .None }
+    if !crew.lane_core.all_digits(s) || s.len() > 16 { return .None }
     try {
         .Some(std.num.parse_u64(s)?)
     } catch {
@@ -484,49 +476,11 @@ fn number(s: str) -> Option<u64> {
     }
 }
 
-/// What a claim records of this process beside its pid and start: nothing off Linux.
-fn own_identity(pid: u64) -> str needs { crew.run_pid.ProbeIo } {
-    if !(crew.run_pid.ProbeIo.platform() is .Linux) { return "" }
-    match crew.run_pid.current(pid) {
-        .Known { boot, ticks } => " linux=$boot:$ticks",
-        _ => " linux=unknown",
-    }
-}
-
-/// Takes `ci-learning.claim` in `dir` without waiting, reclaiming only from a dead owner.
-/// Returns the claim's path, which the caller removes.
-pub fn claim(dir: str, started_ms: u64) -> str
+/// Takes `ci-learning.claim` in `dir`, which the caller removes.
+pub fn claim(dir: str) -> str
 needs { std.sys.Fs, std.sys.Process, crew.run_pid.ProbeIo }
 fails { Failed, std.sys.IoError } {
-    let path = "$dir/ci-learning.claim"
-    let held = "$path is held by another writer"
-    let pid = std.sys.Process.pid().to_u64()
-    let mine = "$pid $started_ms${own_identity(pid)}\n"
-    let taken = try {
-        create_new(path, mine)?
-        true
-    } catch {
-        std.sys.IoError { kind: .Exists, .. } => false,
-        _ => ?,
-    }
-    if taken { return path }
-    let text = read_or_empty(path)
-    let .Some(owner) = crew.run_pid.parse(text) else { fail Failed { message: held.clone() } }
-    if text == mine || crew.run_pid.probe(owner) != .Some(false) { fail Failed { message: held.clone() } }
-    let lock = "$dir/ci-learning.reclaim"
-    try {
-        create_new(lock, mine)?
-    } catch {
-        std.sys.IoError { .. } => fail Failed { message: held.clone() },
-    }
-    defer { let _ = remove_quiet(lock) }
-    if read_or_empty(path) != text || crew.run_pid.probe(owner) != .Some(false) { fail Failed { message: held.clone() } }
-    try {
-        std.sys.Fs.remove(path)?
-        create_new(path, mine)?
-    } catch {
-        std.sys.IoError { .. } => fail Failed { message: held.clone() },
-    }
+    let .Some(path) = crew.run_died.claim(dir, "ci-learning")? else { fail Failed { message: "$dir/ci-learning.claim is held by another writer" } }
     path
 }
 
@@ -600,14 +554,14 @@ pub fn record_text(project: std.json.Value) -> str {
 }
 
 /// Writes the record under the claim, staged beside it and renamed over it.
-pub fn write(dir: str, crew_root: str, project: std.json.Value, started_ms: u64, watcher: std.sys.SignalWatcher)
+pub fn write(dir: str, crew_root: str, project: std.json.Value, watcher: std.sys.SignalWatcher)
 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, crew.run_pid.ProbeIo }
 fails { Failed, Refusal, std.sys.IoError, std.Malformed } {
     let target = "$dir/project.json"
     require_project_directory(dir, crew_root)?
     let _ = regular_file(target)?
     std.sys.Fs.make_dir_all(dir)?
-    let held = claim(dir, started_ms)?
+    let held = claim(dir)?
     defer { let _ = remove_quiet(held) }
     let merged = keep_accepted(target, project)?
     let staged = "$dir/.onboard-${std.sys.Process.pid()}-${std.sys.Clock.now()}"

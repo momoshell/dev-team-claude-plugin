@@ -1,0 +1,1063 @@
+/// `hooks/shell-tokenizer.mjs`: the gates' three lexical policies, not a shell grammar.
+/// The scanner reads bytes; every character it acts on is ASCII, apart from the operator
+/// mode's Unicode whitespace. It returns what Node hands to its callbacks, in the same order,
+/// and the caller stops at its first refusal.
+namespace crew.shell_tokenizer
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Mode { ReadOnly, Signal, Operator }
+
+/// No end recorded for an expansion.
+pub const OPEN: u64 = 18446744073709551615
+
+/// An expansion inside a cooked word, as byte offsets into it.
+@derive(Copy)
+pub struct Span { start: u64, end: u64, operand: bool }
+
+/// One command word. Only the signal mode fills anything but `text`.
+/// `glob` is 0 for none, 1 for a wildcard and 2 for a brace.
+pub struct Word {
+    text: str
+    glob: u8
+    raw: str
+    protected_chars: Set<u64>
+    pattern_chars: Set<u64>
+    expansions: Vec<Span>
+    expands: bool
+    splits: bool
+}
+
+pub fn Word.plain(move text: str) -> Word {
+    let raw = text.clone()
+    Word { text, glob: 0, raw, protected_chars: Set.new(), pattern_chars: Set.new(), expansions: [], expands: false, splits: false }
+}
+
+pub enum Event {
+    Segment { words: Vec<Word>, start: u64, end: u64, literal: bool, piped: bool, non_command: bool }
+    Nested { body: str, source: Option<str>, arithmetic: bool }
+    /// Always the last event.
+    Fail { start: u64, end: u64, why: str }
+}
+
+pub fn one_of(set: str, c: u8) -> bool {
+    for i in 0..set.len() {
+        if set.byte(i) == c { return true }
+    }
+    false
+}
+
+/// The byte at `i`, or 0 past the end.
+pub fn at(t: [u8], i: u64) -> u8 { if i < t.len() { t[i] } else { 0 } }
+
+pub fn text_of(t: [u8], a: u64, b: u64) -> str {
+    let end = if b > t.len() { t.len() } else { b }
+    let from = if a > end { end } else { a }
+    std.sys.decode_utf8_lossy(t[from..end].to_vec())
+}
+
+pub fn starts_at(t: [u8], i: u64, prefix: str) -> bool {
+    if i + prefix.len() > t.len() { return false }
+    for j in 0..prefix.len() {
+        if t[i + j] != prefix.byte(j) { return false }
+    }
+    true
+}
+
+pub fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+pub fn is_alpha(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+pub fn is_word(c: u8) -> bool { is_alpha(c) || is_digit(c) || c == '_' }
+
+/// The width of the JavaScript `\s` character at `i`, or 0.
+pub fn space_width(t: [u8], i: u64) -> u64 {
+    let c = at(t, i)
+    if c == ' ' || (c >= 9 && c <= 13) { return 1 }
+    if c == 0xC2u8 && at(t, i + 1) == 0xA0u8 { return 2 }
+    let d = at(t, i + 1)
+    let e = at(t, i + 2)
+    if c == 0xE1u8 && d == 0x9Au8 && e == 0x80u8 { return 3 }
+    if c == 0xE2u8 && d == 0x80u8 && ((e >= 0x80u8 && e <= 0x8Au8) || e == 0xA8u8 || e == 0xA9u8 || e == 0xAFu8) { return 3 }
+    if c == 0xE2u8 && d == 0x81u8 && e == 0x9Fu8 { return 3 }
+    if c == 0xE3u8 && d == 0x80u8 && e == 0x80u8 { return 3 }
+    if c == 0xEFu8 && d == 0xBBu8 && e == 0xBFu8 { return 3 }
+    0
+}
+
+/// `String.prototype.trim`. Blood's `trim` keeps the `\v` and non-ASCII whitespace it removes.
+pub fn js_trim(text: str) -> str {
+    let raw = std.bytes.of_str(text)
+    let t = raw.view_of()
+    let from: u64 = 0
+    while space_width(t, from) > 0 { from += space_width(t, from) }
+    let end = from
+    let i = from
+    while i < t.len() {
+        let width = space_width(t, i)
+        if width > 0 {
+            i += width
+        } else {
+            i += 1
+            end = i
+        }
+    }
+    text_of(t, from, end)
+}
+
+/// Whether `text` holds a line terminator, which `.` in a JavaScript pattern does not match.
+pub fn line_break(text: str) -> bool {
+    text.contains("\n") || text.contains("\r") || text.contains("\u{2028}") || text.contains("\u{2029}")
+}
+
+/// Whether `text` opens with `NAME=`.
+pub fn assignment(text: str) -> bool {
+    if text.is_empty() || !(is_alpha(text.byte(0)) || text.byte(0) == '_') { return false }
+    for i in 1..text.len() {
+        let c = text.byte(i)
+        if c == '=' { return true }
+        if !is_word(c) { return false }
+    }
+    false
+}
+
+pub fn command_prefix(word: str) -> bool {
+    assignment(word) || word == "if" || word == "then" || word == "elif" || word == "else" ||
+        word == "while" || word == "until" || word == "do" || word == "!"
+}
+
+fn separator_width(c: u8, next: u8, mode: Mode) -> u64 {
+    if c == '|' || c == '&' {
+        return if next == c { 2 } else if c == '|' || mode == .Signal { 1 } else { 0 }
+    }
+    if c == ';' || (c == '\n' && mode != .ReadOnly) { 1 } else { 0 }
+}
+
+/// After a lexical refusal, read only as far as the segment boundary for the diagnostic.
+fn read_only_end(t: [u8], from: u64, open: u8) -> u64 {
+    let index = from
+    let quote = open
+    while index < t.len() {
+        let c = t[index]
+        if quote != 0 {
+            if c == '\\' && quote == '"' { index += 1 } else if c == quote { quote = 0 }
+        } else if c == '"' || c == '\'' {
+            quote = c
+        } else if separator_width(c, at(t, index + 1), .ReadOnly) > 0 {
+            break
+        }
+        index += 1
+    }
+    if index > t.len() { t.len() } else { index }
+}
+
+/// Only the simplest `{word}` is literal; everything else counts as a possible expansion.
+fn brace_expands(t: [u8], index: u64) -> bool {
+    let end = index + 1
+    while end < t.len() && end - index < 255 && is_word(t[end]) { end += 1 }
+    if end == index + 1 || at(t, end) != '}' { return true }
+    let j = end + 1
+    while j < t.len() {
+        let c = t[j]
+        if one_of(" \t\n;|&<>)", c) { return false }
+        if c == '$' && (j + 1 == t.len() || one_of(" \t\n;|&<>)", t[j + 1])) {
+            j += 1
+            continue
+        }
+        if one_of("{}'\"\\$$`(", c) { return true }
+        j += 1
+    }
+    false
+}
+
+struct Doc { delimiter: str, tabs: bool, expand: bool, end: u64, start: u64 }
+
+fn read_brace_heredoc(t: [u8], index: u64) -> Option<Doc> {
+    let end = index + 2
+    let tabs = at(t, end) == '-'
+    if tabs { end += 1 }
+    while at(t, end) == ' ' || at(t, end) == '\t' { end += 1 }
+    if at(t, end) == '#' { return .None }
+    let start = end
+    let delimiter = std.bytes.Bytes.new()
+    let quote: u8 = 0
+    while end < t.len() {
+        let c = t[end]
+        let next = at(t, end + 1)
+        let has_next = end + 1 < t.len()
+        if quote == 0 && one_of(" \t\n;|&<>()", c) { break }
+        if c == '\\' && (quote == 0 || (quote == '"' && has_next && one_of("\"\\$$`\n", next))) {
+            if !has_next { return .None }
+            if next != '\n' { delimiter.push_byte(next) }
+            end += 1
+        } else if quote != 0 && c == quote {
+            quote = 0
+        } else if quote == 0 && (c == '"' || c == '\'') {
+            quote = c
+        } else {
+            delimiter.push_byte(c)
+        }
+        end += 1
+    }
+    if quote != 0 || end == start { return .None }
+    .Some(Doc { delimiter: std.sys.decode_utf8_lossy(delimiter.view_of().to_vec()), tabs, expand: false, end, start: 0 })
+}
+
+struct Body { found: bool, body: str, end: u64 }
+
+fn read_heredoc_body(t: [u8], from: u64, delimiter: str, tabs: bool, capture: bool) -> Body {
+    let body = ""
+    let end = from
+    while end + 1 < t.len() {
+        let start = end + 1
+        let newline = start
+        while newline < t.len() && t[newline] != '\n' { newline += 1 }
+        end = newline
+        let first = start
+        if tabs {
+            while first < end && t[first] == '\t' { first += 1 }
+        }
+        let line = text_of(t, first, end)
+        if line == delimiter { return Body { found: true, body, end } }
+        if capture {
+            body.push(line)
+            body.push("\n")
+        }
+    }
+    Body { found: false, body, end }
+}
+
+/// Bash also has command substitutions starting with `$${ ` or `$${|`.
+fn opens_parameter(t: [u8], index: u64) -> bool {
+    at(t, index) == '$' && at(t, index + 1) == '{' && !(space_width(t, index + 2) > 0 || at(t, index + 2) == '|')
+}
+
+@derive(Copy)
+struct Param { quote: u8, start: u64, apostrophe_end: i64, span: u64 }
+
+fn next_apostrophe(t: [u8], from: u64) -> i64 {
+    let i = from
+    while i < t.len() {
+        if t[i] == '\'' { return i.to_i64() }
+        i += 1
+    }
+    -1
+}
+
+/// Some shells pair apostrophes when finding the expansion's end.
+fn parameter_quote(t: [u8], index: u64, mut frame: Param) -> bool {
+    let c = t[index]
+    let here = index.to_i64()
+    if c == '\'' && frame.apostrophe_end <= here {
+        frame.apostrophe_end = if frame.apostrophe_end == here { -1 } else { next_apostrophe(t, index + 1) }
+        if frame.apostrophe_end > here && index > 0 && t[index - 1] == '$' {
+            // ANSI-C quoting can skip a closing apostrophe that other shells see.
+            let closing = frame.apostrophe_end.to_u64()
+            let end = closing
+            while end > 0 && t[end - 1] == '\\' { end -= 1 }
+            if (closing - end) % 2 == 1 { return false }
+        }
+    }
+    frame.apostrophe_end <= here || (c != '}' && c != '"')
+}
+
+fn crosses_apostrophe(frame: Param, start: u64, end: i64) -> bool {
+    frame.apostrophe_end > start.to_i64() && frame.apostrophe_end <= end
+}
+
+struct Paren { quote: u8, word: bool, docs: Option<u64>, depth: u64, params: u64, opener: Option<u64> }
+
+/// The index that closes the substitution whose body starts at `from`, or -1 when shells disagree.
+fn read_substitution_end(t: [u8], from: u64, backtick: bool, arithmetic: bool) -> i64 {
+    let index = from
+    // Legacy backticks delimit the raw body, before its quotes and comments are read.
+    if backtick {
+        while index < t.len() {
+            if t[index] == '\\' { index += 1 } else if t[index] == '`' { break }
+            index += 1
+        }
+        return index.to_i64()
+    }
+    let quote: u8 = 0
+    let word = false
+    // Lists are shared between a `(` and what follows it, so they live in two tables.
+    let doc_lists: Vec<Vec<Doc>> = []
+    let param_lists: Vec<Vec<Param>> = []
+    doc_lists.push([])
+    param_lists.push([])
+    let docs: Option<u64> = if arithmetic { .None } else { .Some(0) }
+    let params: u64 = 0
+    let depth: u64 = 0
+    let parens: Vec<Paren> = []
+    while index < t.len() {
+        let c = t[index]
+        let next = at(t, index + 1)
+        if c == '\\' && quote != '\'' {
+            index += 1
+            if at(t, index) != '\n' { word = true }
+            index += 1
+            continue
+        }
+        // 'A' stands for ANSI-C quoting.
+        if quote == 'A' {
+            if c == '\'' { quote = 0 }
+            index += 1
+            continue
+        }
+        let count = param_lists[params].len()
+        let in_param = quote == 0 && count > 0
+        if in_param {
+            let frame = param_lists[params][count - 1]
+            let fine = parameter_quote(t, index, mut frame)
+            param_lists[params][count - 1] = frame
+            if !fine { return -1 }
+        }
+        if quote == 0 && !in_param && c == '$' && next == '\'' {
+            quote = 'A'
+            word = true
+            index += 2
+            continue
+        }
+        if quote != '\'' && c == '$' && next == '$' {
+            // Refuse double-quoted `$$$$(` because shells disagree on which quote closes.
+            if (quote == '"' || in_param) && at(t, index + 2) == '(' { return -1 }
+            word = true
+            index += 2
+            continue
+        }
+        if quote != '\'' && c == '`' {
+            let end = read_substitution_end(t, index + 1, true, false)
+            if in_param && crosses_apostrophe(param_lists[params][count - 1], index, end) { return -1 }
+            index = end.to_u64() + 1
+            word = true
+            continue
+        }
+        if ((c == '$' && quote != '\'') || (quote == 0 && count == 0 && (c == '<' || c == '>'))) && next == '(' {
+            parens.push(Paren { quote, word: true, docs, depth, params, opener: .Some(index) })
+            if c == '$' && at(t, index + 2) == '(' {
+                docs = .None
+            } else {
+                docs = .Some(doc_lists.len())
+                doc_lists.push([])
+            }
+            quote = 0
+            word = false
+            depth = 0
+            params = param_lists.len()
+            param_lists.push([])
+            index += 2
+            continue
+        }
+        if quote != '\'' && (quote == '"' || count > 0) && opens_parameter(t, index) {
+            param_lists[params].push(Param { quote, start: index, apostrophe_end: -1, span: 0 })
+            quote = 0
+            index += 2
+            continue
+        }
+        if quote != 0 {
+            if c == quote { quote = 0 }
+            index += 1
+            continue
+        }
+        if c == '"' || (c == '\'' && !in_param) {
+            quote = c
+            word = true
+            index += 1
+            continue
+        }
+        if in_param {
+            if c == '}' {
+                let closed = param_lists[params].pop() catch { std.NotFound { .. } => return -1 }
+                quote = closed.quote
+                let left = param_lists[params].len()
+                if left > 0 && crosses_apostrophe(param_lists[params][left - 1], closed.start, index.to_i64()) { return -1 }
+            }
+            index += 1
+            continue
+        }
+        if opens_parameter(t, index) {
+            depth += 1
+            word = true
+            index += 2
+            continue
+        }
+        if c == '}' && depth > 0 { depth -= 1 }
+        if c == '#' && !word && depth == 0 {
+            while index < t.len() && t[index] != '\n' { index += 1 }
+            if index >= t.len() { return t.len().to_i64() }
+            c = '\n'
+        }
+        if c == '\n' && docs is .Some(list) {
+            for n in 0..doc_lists[list].len() {
+                let found = read_heredoc_body(t, index, doc_lists[list][n].delimiter, doc_lists[list][n].tabs, false)
+                if found.found { index = found.end }
+            }
+            doc_lists[list].clear()
+        }
+        if docs is .Some(list) && c == '<' && next == '<' {
+            if at(t, index + 2) == '<' {
+                index += 3
+                word = false
+                continue
+            }
+            if read_brace_heredoc(t, index) is .Some(doc) {
+                index = doc.end
+                doc_lists[list].push(move doc)
+                word = true
+                continue
+            }
+        }
+        if c == ')' {
+            if parens.is_empty() { break }
+            let open = parens.pop() catch { std.NotFound { .. } => return -1 }
+            quote = open.quote
+            word = open.word
+            docs = open.docs
+            depth = open.depth
+            params = open.params
+            let left = param_lists[params].len()
+            if quote == 0 && left > 0 && open.opener is .Some(opener) {
+                if crosses_apostrophe(param_lists[params][left - 1], opener, index.to_i64()) { return -1 }
+            }
+        } else {
+            if c == '(' {
+                parens.push(Paren { quote, word: false, docs, depth, params, opener: .None })
+                depth = 0
+                // In ((...)), << is a shift, not a redirection.
+                if next == '(' { docs = .None }
+            }
+            word = !one_of(" \t\n;|&<>()", c)
+        }
+        index += 1
+    }
+    index.to_i64()
+}
+
+fn push_code_point(mut out: std.bytes.Bytes, value: u64) {
+    // A lone surrogate has no UTF-8 form; no signal name holds either.
+    let v = if value >= 0xD800 && value <= 0xDFFF { 0xFFFD } else { value }
+    if v < 0x80 {
+        out.push_byte(v.to_u8())
+    } else if v < 0x800 {
+        out.push_byte((0xC0 + v / 64).to_u8())
+        out.push_byte((0x80 + v % 64).to_u8())
+    } else if v < 0x10000 {
+        out.push_byte((0xE0 + v / 4096).to_u8())
+        out.push_byte((0x80 + (v / 64) % 64).to_u8())
+        out.push_byte((0x80 + v % 64).to_u8())
+    } else {
+        out.push_byte((0xF0 + v / 262144).to_u8())
+        out.push_byte((0x80 + (v / 4096) % 64).to_u8())
+        out.push_byte((0x80 + (v / 64) % 64).to_u8())
+        out.push_byte((0x80 + v % 64).to_u8())
+    }
+}
+
+fn hex_value(c: u8) -> Option<u64> {
+    if is_digit(c) { return .Some((c - '0').to_u64()) }
+    if c >= 'a' && c <= 'f' { return .Some((c - 'a').to_u64() + 10) }
+    if c >= 'A' && c <= 'F' { return .Some((c - 'A').to_u64() + 10) }
+    .None
+}
+
+/// Puts the ANSI-C escape at `i` in `out` and returns the index of its last byte.
+fn read_ansi_escape(t: [u8], i: u64, mut out: std.bytes.Bytes) -> u64 {
+    let c = at(t, i + 1)
+    let simple: u8 = if c == 'a' { 7 } else if c == 'b' { 8 } else if c == 'e' || c == 'E' { 27 } else if c == 'f' { 12 } else if c == 'n' { 10 } else if c == 'r' { 13 } else if c == 't' { 9 } else if c == 'v' { 11 } else if c == '\\' || c == '\'' || c == '"' || c == '?' { c } else { 0 }
+    if simple != 0 {
+        out.push_byte(simple)
+        return i + 1
+    }
+    if c == 'c' && i + 2 < t.len() {
+        let control = t[i + 2]
+        if control != '\'' && control != '\\' && control < 128 {
+            let upper: u8 = if control >= 'a' && control <= 'z' { control - 32 } else { control }
+            out.push_byte(if control == '?' { 127u8 } else { upper % 32 })
+            return i + 2
+        }
+    }
+    let octal = c >= '0' && c <= '7'
+    let most: u64 = if octal { 3 } else if c == 'x' { 2 } else if c == 'u' { 4 } else if c == 'U' { 8 } else { 0 }
+    let first = if octal { i + 1 } else { i + 2 }
+    let value: u64 = 0
+    let n: u64 = 0
+    while n < most && first + n < t.len() {
+        let .Some(digit) = hex_value(t[first + n]) else { break }
+        if octal && digit > 7 { break }
+        value = value * (if octal { 8 } else { 16 }) + digit
+        n += 1
+    }
+    let length = if n == 0 { 0 } else if octal { n } else { n + 1 }
+    if n > 0 {
+        if octal { value %= 256 }
+        if value <= 0x10FFFF {
+            push_code_point(mut out, value)
+            return i + length
+        }
+    }
+    let end = i + (if length == 0 { 1 } else { length })
+    let stop = if end + 1 > t.len() { t.len() } else { end + 1 }
+    out.push_bytes(t[i..stop])
+    end
+}
+
+struct Scan {
+    mode: Mode
+    brace_only: bool
+    arithmetic: bool
+    events: Vec<Event>
+    words: Vec<Word>
+    token: std.bytes.Bytes
+    started: bool
+    quote: u8
+    start: u64
+    literal: bool
+    glob: u8
+    piped: bool
+    redirect: bool
+    comment_start: Option<u64>
+    i: u64
+    token_start: u64
+    protected_chars: Set<u64>
+    pattern_chars: Set<u64>
+    expansions: Vec<Span>
+    expands: bool
+    splits: bool
+    pending_amp: bool
+    amp_redirect: bool
+    depth: u64
+    ansi_nul: bool
+    data_end: i64
+    condition: bool
+    failed: bool
+}
+
+fn Scan.add(mut s: Scan, value: [u8], protected_text: bool) {
+    if !s.started { s.token_start = s.i }
+    if s.mode == .Signal && protected_text {
+        for j in 0..value.len() {
+            if one_of("\\*?[]{}!,^:.-", value[j]) { s.protected_chars.insert(s.token.len() + j) }
+        }
+    }
+    s.token.push_bytes(value)
+    s.started = true
+}
+
+fn Scan.add_byte(mut s: Scan, c: u8, protected_text: bool) {
+    let one = [c].to_vec()
+    s.add(one.view_of(), protected_text)
+}
+
+fn Scan.add_text(mut s: Scan, value: str, protected_text: bool) {
+    let raw = std.bytes.of_str(value)
+    s.add(raw.view_of(), protected_text)
+}
+
+fn Scan.mark_expansion(mut s: Scan, end: u64, operand: bool) -> u64 {
+    s.expansions.push(Span { start: s.token.len(), end, operand })
+    s.expansions.len() - 1
+}
+
+fn Scan.reset_word(mut s: Scan) {
+    s.token.clear()
+    s.started = false
+    s.glob = 0
+    s.protected_chars = Set.new()
+    s.pattern_chars = Set.new()
+    s.expansions = []
+    s.expands = false
+    s.splits = false
+}
+
+fn Scan.raw_word(s: Scan, t: [u8]) -> str {
+    text_of(t, s.token_start, s.i).replace("\\\n", "")
+}
+
+fn Scan.finish(mut s: Scan, t: [u8], mut unquoted: Vec<(u64, u64)>) {
+    if s.started && !s.redirect {
+        // After `&>`, dash runs the next word as a command but never brace-expands it,
+        // and bash reads it as an argument, so a brace there cannot build a command word.
+        let text = std.sys.decode_utf8_lossy(s.token.view_of().to_vec())
+        let word = Word.plain(move text)
+        if s.mode == .Signal {
+            let raw = s.raw_word(t)
+            if s.condition && raw == "]]" {
+                s.condition = false
+                s.data_end = s.token_start.to_i64()
+            } else if !s.condition && !s.arithmetic && s.start.to_i64() > s.data_end && raw == "[[" {
+                let prefixes = true
+                for w in s.words {
+                    if !command_prefix(w.raw) { prefixes = false }
+                }
+                if prefixes { s.condition = true }
+            }
+            let second_empty = s.words.len() == 0 || (s.words.len() == 1 && word.text.is_empty()) || (s.words.len() > 1 && s.words[1].text.is_empty())
+            word.glob = if s.amp_redirect && second_empty && s.glob == 2 { 0 } else { s.glob }
+            word.raw = raw
+            word.protected_chars = s.protected_chars.clone()
+            word.pattern_chars = s.pattern_chars.clone()
+            word.expansions = s.expansions.clone()
+            word.expands = s.expands
+            word.splits = s.splits
+        }
+        s.words.push(move word)
+    }
+    if s.started { s.redirect = false }
+    s.reset_word()
+    unquoted.clear()
+}
+
+fn Scan.fail_at(mut s: Scan, start: u64, end: u64, why: str) {
+    s.events.push(.Fail { start, end, why: why.clone() })
+    s.failed = true
+}
+
+fn Scan.close(mut s: Scan, t: [u8], mut unquoted: Vec<(u64, u64)>, end: u64, pipe: bool) {
+    s.finish(t, mut unquoted)
+    if s.redirect && !s.brace_only {
+        s.fail_at(s.start, end, "")
+        return
+    }
+    s.redirect = false
+    let non_command = s.arithmetic || s.start.to_i64() <= s.data_end || s.condition
+    let words = std.mem.replace(mut s.words, [])
+    s.events.push(.Segment { words, start: s.start, end, literal: s.literal, piped: s.piped, non_command })
+    s.literal = true
+    s.piped = pipe
+    s.amp_redirect = s.pending_amp
+    s.pending_amp = false
+}
+
+/// The events of `text` under `mode`. `brace_only` and `arithmetic` apply to the signal mode.
+pub fn scan(text: str, mode: Mode, brace_only: bool, arithmetic: bool) -> Vec<Event> {
+    let raw = std.bytes.of_str(text)
+    let t = raw.view_of()
+    let read_only = mode == .ReadOnly
+    let signal = mode == .Signal
+    let operator = mode == .Operator
+    let s = Scan {
+        mode, brace_only: brace_only && signal, arithmetic, events: [], words: [], token: std.bytes.Bytes.new(),
+        started: false, quote: 0, start: 0, literal: true, glob: 0, piped: false, redirect: false,
+        comment_start: .None, i: 0, token_start: 0, protected_chars: Set.new(), pattern_chars: Set.new(),
+        expansions: [], expands: false, splits: false, pending_amp: false, amp_redirect: false, depth: 0,
+        ansi_nul: false, data_end: -1, condition: false, failed: false,
+    }
+    let heredocs: Vec<Doc> = []
+    let parameters: Vec<Param> = []
+    // Each unquoted parameter: its expansion and the braces open inside it.
+    let unquoted: Vec<(u64, u64)> = []
+    while s.i < t.len() && !s.failed {
+        let i = s.i
+        let c = t[i]
+        let next = at(t, i + 1)
+        let has_next = i + 1 < t.len()
+        if read_only {
+            // In double quotes the shell drops the backslash from these pairs and keeps the character.
+            if c == '\\' && s.quote == '"' && has_next && one_of("\"\\$$`", next) {
+                s.add_byte(next, true)
+                s.i += 2
+                continue
+            }
+            // A dollar before one of these cannot start an expansion, as in the regex "a$|b$".
+            let literal_dollar = c == '$' && s.quote == '"' && has_next && one_of("\"|) \\", next)
+            if ((c == '$' || c == '`') && s.quote != '\'' && !literal_dollar) ||
+                (c == '\\' && (s.quote == 0 || (s.quote == '"' && (!has_next || next == '\n' || next == '\r')))) {
+                s.fail_at(s.start, read_only_end(t, i, s.quote), "shell expansion or escape")
+                continue
+            }
+            if c == '\n' || c == '\r' {
+                s.fail_at(s.start, read_only_end(t, i, s.quote), "newline")
+                continue
+            }
+        }
+        if signal && c == '\\' && s.quote != '\'' {
+            if !has_next {
+                if s.brace_only { break }
+                s.fail_at(s.start, t.len(), "")
+                continue
+            }
+            if s.quote == 'A' {
+                let value = std.bytes.Bytes.new()
+                let end = read_ansi_escape(t, i, mut value)
+                if value.len() == 1 && value.view_of()[0] == 0 { s.ansi_nul = true }
+                if !s.ansi_nul { s.add(value.view_of(), true) }
+                s.i = end + 1
+            } else {
+                if next != '\n' { s.add_byte(next, true) }
+                s.i += 2
+            }
+            continue
+        }
+        if s.quote == 'A' {
+            if c == '\'' {
+                s.quote = 0
+                s.ansi_nul = false
+            } else if !s.ansi_nul {
+                s.add_byte(c, true)
+            }
+            s.i += 1
+            continue
+        }
+        // Joining here could expose an expansion opener that the lookahead would miss.
+        if signal && s.quote != '\'' && c == '$' && next == '\\' && at(t, i + 2) == '\n' {
+            s.fail_at(s.start, t.len(), "")
+            continue
+        }
+        let count = parameters.len()
+        let in_param = s.quote == 0 && count > 0
+        if in_param {
+            let frame = parameters[count - 1]
+            let fine = parameter_quote(t, i, mut frame)
+            parameters[count - 1] = frame
+            if !fine {
+                s.fail_at(s.start, t.len(), "")
+                continue
+            }
+        }
+        if signal && s.quote == 0 && !in_param && c == '$' && next == '\'' {
+            s.quote = 'A'
+            s.add_text("", true)
+            s.i += 2
+            continue
+        }
+        if (s.quote != 0 && c == s.quote) || (s.quote == 0 && (c == '"' || (c == '\'' && !in_param))) {
+            // The best-effort operator matcher skips unmatched quote characters.
+            if operator && s.quote == 0 {
+                let again = i + 1
+                while again < t.len() && t[again] != c { again += 1 }
+                if again >= t.len() {
+                    s.finish(t, mut unquoted)
+                    s.i += 1
+                    continue
+                }
+            }
+            s.quote = if s.quote != 0 { 0 } else { c }
+            if operator { s.add_byte(c, true) } else { s.add_text("", true) }
+            s.i += 1
+            continue
+        }
+        if signal && s.quote != '\'' && (c == '`' || (c == '$' && (is_word(next) || one_of("{(?!@*#$$-", next)))) {
+            s.expands = true
+            if s.quote == 0 && !in_param { s.splits = true }
+            if c == '$' {
+                let width: u64 = 0
+                if is_alpha(next) || next == '_' {
+                    width = 1
+                    while i + 1 + width < t.len() && is_word(t[i + 1 + width]) { width += 1 }
+                    width += 1
+                } else if is_digit(next) || one_of("?!@*#$$-", next) {
+                    width = 2
+                }
+                if width > 0 { s.mark_expansion(s.token.len() + width, false) }
+            }
+        }
+        if signal && s.quote != '\'' && c == '$' && next == '$' {
+            if (s.quote == '"' || in_param) && at(t, i + 2) == '(' {
+                s.fail_at(s.start, t.len(), "")
+                continue
+            }
+            s.add_text("$$$$", false)
+            s.i += 2
+            continue
+        }
+        let process_sub = s.brace_only && s.quote == 0 && count == 0 && next == '(' && (c == '<' || c == '>')
+        if process_sub || (signal && s.quote != '\'' && (c == '`' || (c == '$' && next == '('))) {
+            let backtick = c == '`'
+            let body_start = i + (if backtick { 1 } else { 2 })
+            let possible = c == '$' && at(t, body_start) == '('
+            let j = read_substitution_end(t, body_start, backtick, possible)
+            if j < 0 || (j.to_u64() >= t.len() && !s.brace_only) {
+                s.fail_at(s.start, t.len(), "")
+                continue
+            }
+            let end = j.to_u64()
+            let in_arithmetic = possible && at(t, end) == ')' && at(t, end - 1) == ')' &&
+                read_substitution_end(t, body_start + 1, false, true) == j - 1
+            s.events.push(.Nested { body: text_of(t, body_start, end), source: .None, arithmetic: in_arithmetic })
+            if in_param && crosses_apostrophe(parameters[count - 1], i, j) {
+                s.fail_at(s.start, t.len(), "")
+                continue
+            }
+            if !process_sub { s.mark_expansion(s.token.len() + end + 1 - i, false) }
+            let stop = if end + 1 > t.len() { t.len() } else { end + 1 }
+            s.add(t[i..stop], true)
+            s.i = end + 1
+            continue
+        }
+        // Quotes inside a double-quoted parameter expansion belong to that expansion.
+        if signal && s.quote != '\'' && (s.quote == '"' || count > 0) && opens_parameter(t, i) {
+            let span = s.mark_expansion(OPEN, false)
+            parameters.push(Param { quote: s.quote, start: i, apostrophe_end: -1, span })
+            s.quote = 0
+            s.add_text("$${", true)
+            s.i += 2
+            continue
+        }
+        if s.quote != 0 || in_param {
+            if in_param && c == '}' {
+                let closed = parameters.pop() catch { std.NotFound { .. } => break }
+                s.quote = closed.quote
+                if closed.span < s.expansions.len() { s.expansions[closed.span].end = s.token.len() + 1 }
+                let left = parameters.len()
+                if left > 0 && crosses_apostrophe(parameters[left - 1], closed.start, i.to_i64()) {
+                    s.fail_at(s.start, t.len(), "")
+                    continue
+                }
+            }
+            s.add_byte(c, true)
+            s.i += 1
+            continue
+        }
+        if signal && opens_parameter(t, i) {
+            s.depth += 1
+            let span = s.mark_expansion(OPEN, true)
+            unquoted.push((span, 0))
+            // The opening subscript bracket and the special [*] index are not globs.
+            let p = i + 2
+            if at(t, p) == '!' || at(t, p) == '#' { p += 1 }
+            let prefix: u64 = 0
+            if is_alpha(at(t, p)) || at(t, p) == '_' {
+                while is_word(at(t, p)) { p += 1 }
+                if at(t, p) == '[' {
+                    p += 1
+                    if at(t, p) == '*' && at(t, p + 1) == ']' { p += 1 }
+                    prefix = p - (i + 2)
+                }
+            }
+            let head = "$${"
+            head.push(text_of(t, i + 2, i + 2 + prefix))
+            s.add_text(head, true)
+            s.i += 2 + prefix
+            continue
+        }
+        if c == '}' && s.depth > 0 { s.depth -= 1 }
+        if !unquoted.is_empty() {
+            let last = unquoted.len() - 1
+            let (span, braces) = unquoted[last]
+            if c == '{' {
+                unquoted[last] = (span, braces + 1)
+            } else if c == '}' {
+                if braces > 0 {
+                    unquoted[last] = (span, braces - 1)
+                } else {
+                    unquoted.truncate(last)
+                    if span < s.expansions.len() { s.expansions[span].end = s.token.len() + 1 }
+                }
+            }
+        }
+        if s.brace_only && c == '&' && next == '>' {
+            s.finish(t, mut unquoted)
+            s.i += 1
+            continue
+        }
+        if signal && c == '&' && next == '>' { s.pending_amp = true }
+
+        // Braces in a word are not group delimiters (for example, crew/{*.mjs,loop.mjs}).
+        let group = signal && (c == '(' || c == ')' || (!s.started && (c == '{' || c == '}') &&
+            (!has_next || space_width(t, i + 1) > 0 || one_of(";|&<>()", next))))
+        let width: u64 = if group { 1 } else { separator_width(c, next, mode) }
+        if width > 0 {
+            let array = false
+            if signal && c == '(' && s.started {
+                let word = s.raw_word(t)
+                if word.len() > 1 && word.ends_with("=") && assignment(word) {
+                    let name = word.len() - 1
+                    if word.byte(name - 1) == '+' { name -= 1 }
+                    let plain = name > 0
+                    for k in 0..name {
+                        if !is_word(word.byte(k)) { plain = false }
+                    }
+                    array = plain
+                } else if word.ends_with("+=") {
+                    let plain = word.len() > 2 && (is_alpha(word.byte(0)) || word.byte(0) == '_')
+                    for k in 0..(word.len() - 2) {
+                        if !is_word(word.byte(k)) { plain = false }
+                    }
+                    array = plain
+                }
+            }
+            let double_paren = signal && c == '(' && next == '('
+            let end = s.comment_start ?? i
+            s.close(t, mut unquoted, end, signal && c == '|' && width == 1)
+            if s.failed { continue }
+            if signal {
+                if c == ';' || (c == '&' && width == 1) { s.condition = false }
+                if !s.arithmetic && !s.condition && i.to_i64() > s.data_end && (array || double_paren) {
+                    let found = read_substitution_end(t, i + (if array { 1 } else { 2 }), false, double_paren && !array)
+                    if found >= 0 {
+                        let close = found.to_u64()
+                        if at(t, close) == ')' && (array || at(t, close + 1) == ')') {
+                            s.data_end = found + (if array { 0 } else { 1 })
+                        }
+                    }
+                }
+            }
+            s.comment_start = .None
+            s.i += width - 1
+            if signal && c == '\n' {
+                let n: u64 = 0
+                while n < heredocs.len() && !s.failed {
+                    let capture = !s.brace_only && heredocs[n].expand
+                    let found = read_heredoc_body(t, s.i, heredocs[n].delimiter, heredocs[n].tabs, capture)
+                    if !found.found {
+                        // A suspected heredoc may be a shift. Keep scanning from the body start.
+                        if !s.brace_only { s.fail_at(heredocs[n].start, heredocs[n].end, "") }
+                    } else {
+                        s.i = found.end
+                        if capture {
+                            let quoted = std.bytes.Bytes.new()
+                            let b = std.bytes.of_str(found.body)
+                            let k: u64 = 0
+                            while k < b.len() {
+                                if b[k] == '\\' && k + 1 < b.len() {
+                                    quoted.push_byte('\\')
+                                    k += 1
+                                    quoted.push_byte(b[k])
+                                } else {
+                                    if b[k] == '"' { quoted.push_byte('\\') }
+                                    quoted.push_byte(b[k])
+                                }
+                                k += 1
+                            }
+                            let inner = std.sys.decode_utf8_lossy(quoted.view_of().to_vec())
+                            s.events.push(.Nested { body: "echo \"$inner\"", source: .Some(found.body.clone()), arithmetic: false })
+                        }
+                    }
+                    n += 1
+                }
+                heredocs.clear()
+                if s.failed { continue }
+            }
+            s.start = s.i + 1
+            s.i += 1
+            continue
+        }
+        if read_only {
+            if !s.started && c == '2' {
+                let skip: u64 = 0
+                for value in ["2>/dev/null", "2>&1"] {
+                    if skip == 0 && starts_at(t, i, value) {
+                        let after = i + value.len()
+                        if after >= t.len() || one_of("\t ;|&", t[after]) { skip = value.len() }
+                    }
+                }
+                if skip > 0 {
+                    s.i += skip
+                    continue
+                }
+            }
+            if one_of("&><(){}", c) {
+                s.fail_at(s.start, read_only_end(t, i, s.quote), "background, redirection, braces or grouping")
+                continue
+            }
+            if one_of("*?[", c) || (!s.started && (c == '~' || c == '#')) { s.literal = false }
+        }
+        if signal {
+            if c == '<' && next == '<' && at(t, i + 2) != '<' {
+                let found = if s.brace_only { read_brace_heredoc(t, i) } else { read_heredoc_opener(t, i) }
+                let .Some(doc) = found else {
+                    if !s.brace_only {
+                        s.fail_at(s.start, i + 2, "")
+                        continue
+                    }
+                    s.i += 2
+                    continue
+                }
+                doc.start = s.start
+                s.i = doc.end
+                heredocs.push(move doc)
+                continue
+            }
+            if c == '<' || c == '>' {
+                let digits = s.started
+                if digits {
+                    let word = s.raw_word(t)
+                    digits = !word.is_empty()
+                    for k in 0..word.len() {
+                        if !is_digit(word.byte(k)) { digits = false }
+                    }
+                }
+                if digits { s.reset_word() } else { s.finish(t, mut unquoted) }
+                if s.redirect && !s.brace_only {
+                    s.fail_at(s.start, i + 1, "")
+                    continue
+                }
+                s.redirect = true
+                if next == c || next == '&' || next == '|' { s.i += 1 }
+                s.i += 1
+                continue
+            }
+            if c == '#' && !s.started && s.depth == 0 {
+                s.comment_start = .Some(i)
+                let end = i
+                while end < t.len() && t[end] != '\n' { end += 1 }
+                if end >= t.len() { break }
+                s.i = end
+                continue
+            }
+            let pattern: u8 = if one_of("*?[", c) { 1 } else if c == '{' && (i == 0 || t[i - 1] != '$') && brace_expands(t, i) { 2 } else { 0 }
+            if pattern != 0 {
+                if s.glob != 1 { s.glob = pattern }
+                s.pattern_chars.insert(s.token.len())
+            }
+        }
+        if operator {
+            if c == '<' || c == '>' { s.finish(t, mut unquoted) }
+            if !s.started {
+                let end = i
+                while is_digit(at(t, end)) { end += 1 }
+                if at(t, end) == '>' || at(t, end) == '<' {
+                    if at(t, end) == '>' && at(t, end + 1) == '>' { end += 1 }
+                    s.words.push(Word.plain(text_of(t, i, end + 1)))
+                    s.i = end + 1
+                    continue
+                }
+            }
+            let space = space_width(t, i)
+            if c == '&' || space > 0 {
+                s.finish(t, mut unquoted)
+                s.i += if space > 0 { space } else { 1 }
+                continue
+            }
+        }
+        if c == ' ' || c == '\t' {
+            s.finish(t, mut unquoted)
+            s.i += 1
+            continue
+        }
+        s.add_byte(c, false)
+        s.i += 1
+    }
+    if !s.failed && !s.brace_only {
+        if s.quote != 0 || !parameters.is_empty() {
+            s.fail_at(s.start, t.len(), "unterminated quote")
+        } else if !heredocs.is_empty() {
+            s.fail_at(heredocs[0].start, heredocs[0].end, "")
+        }
+    }
+    if !s.failed {
+        let end = s.comment_start ?? t.len()
+        s.close(t, mut unquoted, end, false)
+    }
+    std.mem.replace(mut s.events, [])
+}
+
+/// `<<-? ['delim'|"delim"|delim]`, as the signal mode reads it outside brace-only text.
+fn read_heredoc_opener(t: [u8], index: u64) -> Option<Doc> {
+    let p = index + 2
+    let tabs = at(t, p) == '-'
+    if tabs { p += 1 }
+    while at(t, p) == ' ' || at(t, p) == '\t' { p += 1 }
+    let quote = at(t, p)
+    if quote == '\'' || quote == '"' {
+        let end = p + 1
+        while end < t.len() && t[end] != quote && t[end] != '\n' { end += 1 }
+        if end < t.len() && t[end] == quote && end > p + 1 {
+            return .Some(Doc { delimiter: text_of(t, p + 1, end), tabs, expand: false, end: end + 1, start: 0 })
+        }
+    }
+    // An unmatched quote is part of an unquoted delimiter, as in the Node pattern.
+    let end = p
+    while end < t.len() && space_width(t, end) == 0 && !one_of(";|&<>", t[end]) { end += 1 }
+    if end == p { return .None }
+    .Some(Doc { delimiter: text_of(t, p, end), tabs, expand: true, end, start: 0 })
+}

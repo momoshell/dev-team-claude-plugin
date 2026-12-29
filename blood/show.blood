@@ -82,27 +82,11 @@ fn join(a: str, b: str) -> str {
     if a.is_empty() { b.clone() } else { std.path.normalize(std.path.join(a, b)) }
 }
 
-/// The account's folder, from `/proc` and `/etc/passwd`.
-// shortcut: a system that keeps accounts elsewhere (macOS) needs `getpwuid_r`.
-fn account_home() -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
-    for line in crew.lane_core.read_lossy("/proc/self/status")?.split("\n") {
-        if !line.starts_with("Uid:") { continue }
-        // Real, effective, saved, filesystem: the effective one is the second.
-        let ids = line[4..line.len()].trim().replace("\t", " ").split(" ")
-        if ids.len() < 2 { continue }
-        for account in crew.lane_core.read_lossy("/etc/passwd")?.split("\n") {
-            let fields = account.split(":")
-            if fields.len() > 5 && fields[2] == ids[1] { return .Some(fields[5].clone()) }
-        }
-    }
-    .None
-}
-
 /// `os.homedir()`: `HOME` as it is set, even to nothing, else the account's folder.
 fn home() -> str needs { std.sys.Env, std.sys.Fs } fails { Refusal } {
     if std.sys.Env.var("HOME") is .Some(set) { return set.clone() }
     try {
-        let .Some(found) = account_home()? else { fail refusal("HOME is unset and this account has no home folder") }
+        let .Some(found) = crew.lane_core.account_home()? else { fail refusal("HOME is unset and this account has no home folder") }
         found
     } catch {
         std.sys.IoError { path, kind } => {
@@ -285,14 +269,6 @@ fn turn_order(a: Turn, b: Turn) -> std.Ordering {
     std.text.cmp(a.file, b.file)
 }
 
-fn all_digits(s: str) -> bool {
-    if s.is_empty() { return false }
-    for i in 0..s.len() {
-        if !std.text.is_ascii_digit(s.byte(i)) { return false }
-    }
-    true
-}
-
 fn decimal(s: str) -> f64 {
     try {
         std.num.parse_f64(s)?
@@ -309,7 +285,7 @@ fn session_file(name: str, file: str) -> Option<Turn> {
     let parts = id.split(".retry-")
     if parts.len() > 1 {
         let n = parts[parts.len() - 1].clone()
-        if all_digits(n) && !n.starts_with("0") {
+        if crew.lane_core.all_digits(n) && !n.starts_with("0") {
             retry = decimal(n)
             id = id[0..id.len() - n.len() - 7].clone()
         }
@@ -326,7 +302,7 @@ fn session_file(name: str, file: str) -> Option<Turn> {
     let dots = id.split(".")
     if dots.len() < 3 { return .None }
     let number = dots[dots.len() - 1].clone()
-    if !all_digits(number) || dots[dots.len() - 2] != name { return .None }
+    if !crew.lane_core.all_digits(number) || dots[dots.len() - 2] != name { return .None }
     let head = id.len() - number.len() - name.len() - 2
     if head == 0 { return .None }
     for i in 0..head {

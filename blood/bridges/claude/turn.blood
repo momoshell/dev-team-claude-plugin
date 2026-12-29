@@ -1,0 +1,105 @@
+/// `crew/adapters/claude-turn-hooks.mjs`: Stop is blocked once until the return is written,
+/// and one tool batch carries the wait warning. Every failure lets the turn go on.
+namespace crew.bridges.claude.turn
+
+const BLOCK: str = r#"{"decision":"block","reason":"Finish any running work and write the issued return file before ending this turn."}"#
+const WARNING: str = r#"{"hookSpecificOutput":{"hookEventName":"PostToolBatch","additionalContext":"Crew wait limit: 85% of this turn is used. Return now by writing the issued return file with status \"insufficient\"."}}"#
+
+/// Wall-clock milliseconds, as `Date.now()`.
+pub fn now_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1000000).to_u64() }
+
+/// Appends `{"at":..,<body>}` to the journal. A row that cannot be written never fails the hook.
+pub fn record(path: str, body: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if path.is_empty() { return }
+    try {
+        let at = now_ms()
+        crew.journal.append(path, std.json.Value.parse("{\"at\":$at,$body}")?)?
+    } catch {
+        std.sys.IoError { path: at, .. } => std.sys.Stdio.eprintln("crew hook: the journal row was not written at '$at'"),
+        std.json.Bad { .. } => std.sys.Stdio.eprintln("crew hook: the journal row is not JSON"),
+    }
+}
+
+/// Creates `path` exclusively with mode 0600. False when it already exists.
+pub fn claim(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384)?
+        std.sys.Fs.close(move fd)?
+        true
+    } catch {
+        std.sys.IoError { kind, path: at } => {
+            if kind != .Exists { fail std.sys.IoError { kind, path: at.clone() } }
+            false
+        },
+    }
+}
+
+fn missing(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        std.sys.Fs.lstat(path)?
+        false
+    } catch {
+        std.sys.IoError { kind, path: at } => {
+            if kind != .NotFound { fail std.sys.IoError { kind, path: at.clone() } }
+            true
+        },
+    }
+}
+
+fn hook(event: str, agent: str, return_path: str, state: str)
+needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock }
+fails { std.sys.IoError } {
+    if event == "Stop" {
+        if !missing(return_path)? || !claim(std.path.join(state, "stop-blocked"))? { return }
+        std.sys.Stdio.write_out("$BLOCK\n")?
+    } else if event == "PostToolBatch" {
+        // A subagent's batch is not the seat's own: it must not take the one warning.
+        if !agent.is_empty() || (std.sys.Env.var("CREW_CLAUDE_TURN_WARN") ?? "") != "1" { return }
+        if std.sys.Fs.lstat(std.path.join(state, "warning-ready"))?.kind != .File { return }
+        if !missing(return_path)? || !claim(std.path.join(state, "warning-sent"))? { return }
+        let journal = std.sys.Env.var("CREW_CLAUDE_TURN_JOURNAL") ?? ""
+        try {
+            std.sys.Stdio.write_out("$WARNING\n")?
+            record(journal, "\"wait_warning\":\"sent\"")
+        } catch {
+            std.sys.IoError { kind, path } => {
+                record(journal, "\"wait_warning\":\"failed\"")
+                fail std.sys.IoError { kind, path: path.clone() }
+            },
+        }
+    }
+}
+
+fn failure(event: Option<str>, reason: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let name: str = match event {
+        .Some(found) => std.json.encode(found),
+        .None => "null",
+    }
+    let why = std.json.encode(reason)
+    record(std.sys.Env.var("CREW_CLAUDE_TURN_JOURNAL") ?? "", "\"claude_turn_hook_failure\":{\"hook\":$name,\"reason\":$why}")
+}
+
+/// Handles one hook payload; `.None` is standard input that could not be read.
+pub fn run(payload: Option<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let return_path = std.sys.Env.var("CREW_CLAUDE_TURN_RETURN") ?? ""
+    let state = std.sys.Env.var("CREW_CLAUDE_TURN_STATE") ?? ""
+    if !return_path.starts_with("/") || !state.starts_with("/") { return }
+    let .Some(text) = payload else {
+        failure(.None, "Error: standard input could not be read")
+        return
+    }
+    let .Some(value) = crew.bridges.claude.hook.parsed(text) else {
+        failure(.None, "SyntaxError: the hook payload is not JSON")
+        return
+    }
+    let .Some(named) = value.get_view("hook_event_name") else { return }
+    let .Some(event) = named.as_str() else { return }
+    let agent = crew.bridges.claude.hook.text_field(value, "agent_id") ?? ""
+    try {
+        hook(event, agent, return_path, state)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if event == "Stop" { failure(.Some(event.clone()), "Error: ${crew.journal.error_code(kind)} at '$path'") }
+        },
+    }
+}

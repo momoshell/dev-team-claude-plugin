@@ -1,0 +1,416 @@
+namespace crew.acp_permission
+
+/// A failing row reads as its own text, which the empty command cannot be mistaken for.
+fn row_result(ok: bool, row: str) -> str { if ok { "passed" } else { "failed: $row" } }
+
+test "B1 read-only command allowlist accepts ten safe commands and pipelines" {
+    provide { std.sys.Host } {
+        let rows: Vec<(str, bool)> = [
+            ("git diff", true),
+            ("git log --oneline", true),
+            ("git show HEAD", true),
+            ("git status --short", true),
+            ("git blame file", true),
+            ("git rev-parse HEAD", true),
+            ("git ls-files", true),
+            ("git grep pattern", true),
+            ("grep -n pattern file", true),
+            ("rg pattern file", true),
+            ("pwd", true),
+            ("git --version", true),
+            ("which node", true),
+            ("sed -n '1,4p;9p;12,14p' file", true),
+            ("cat file", true),
+            ("head -n 2 file", true),
+            ("tail file", true),
+            ("wc -l file", true),
+            ("ls -la", true),
+            ("sed -n 1,4p file", true),
+            ("cat 'file name' | wc -l", true),
+            ("git diff | head -n 5", true),
+            ("git log -S'requireOnboarded' --oneline", true),
+            ("git log -SrequireOnboarded", true),
+            ("git log -G'OnboardRefusal' -p", true),
+            ("git log -n1 -SOK", true),
+            ("git log -S requireOnboarded", true),
+            ("git log -pSrequireOnboarded", true),
+            ("git diff --output-indicator-new=+", true),
+            ("echo hi", true),
+            ("git rev-list --filter=blob:none", true),
+            ("git log --output-indicator-new=+", true),
+            ("git log --output-indicator-old=-", true),
+            ("git log --output-indicator-context=.", true),
+            ("git log --o", false),
+            ("git log --output-indicator-new=+ --o", false),
+            ("git log --o x", false),
+            ("git log --output-indicator-new=+ --o x", false),
+            ("git log --o=x", false),
+            ("git log --output-indicator-new=+ --o=x", false),
+            ("git log --ou", false),
+            ("git log --output-indicator-new=+ --ou", false),
+            ("git log --ou x", false),
+            ("git log --output-indicator-new=+ --ou x", false),
+            ("git log --ou=x", false),
+            ("git log --output-indicator-new=+ --ou=x", false),
+            ("git log --out", false),
+            ("git log --output-indicator-new=+ --out", false),
+            ("git log --out x", false),
+            ("git log --output-indicator-new=+ --out x", false),
+            ("git log --out=x", false),
+            ("git log --output-indicator-new=+ --out=x", false),
+            ("git log --outp", false),
+            ("git log --output-indicator-new=+ --outp", false),
+            ("git log --outp x", false),
+            ("git log --output-indicator-new=+ --outp x", false),
+            ("git log --outp=x", false),
+            ("git log --output-indicator-new=+ --outp=x", false),
+            ("git log --outpu", false),
+            ("git log --output-indicator-new=+ --outpu", false),
+            ("git log --outpu x", false),
+            ("git log --output-indicator-new=+ --outpu x", false),
+            ("git log --outpu=x", false),
+            ("git log --output-indicator-new=+ --outpu=x", false),
+            ("git log --output", false),
+            ("git log --output-indicator-new=+ --output", false),
+            ("git log --output x", false),
+            ("git log --output-indicator-new=+ --output x", false),
+            ("git log --output=x", false),
+            ("git log --output-indicator-new=+ --output=x", false),
+            ("git log --output-indicator-new", false),
+            ("git log --output-indicator-old -", false),
+            ("git log --output-indicator-context .", false),
+            ("git rev-list --filter", false),
+            ("git rev-list --filter blob:none", false),
+            ("git rev-list --filter=blob:none --filters", false),
+        ]
+        for row in rows {
+            let got = check_shell(row.0, .ReadOnly { seat_root: .None, git_refusal: .None })
+            assert row_result(got.allowed == row.1 && (got.reason is .None) == row.1, row.0) == "passed"
+        }
+    }
+}
+
+test "B2 read-only command allowlist rejects unsafe commands and malformed syntax" {
+    provide { std.sys.Host } {
+        let rows: Vec<(str, bool)> = [
+            ("pwd x", false),
+            ("git --version x", false),
+            ("git --exec-path=x", false),
+            ("which -a node", false),
+            ("which ./x", false),
+            ("sed -n '1,4p;w x' file", false),
+            ("sed -n '1p;1e' file", false),
+            ("git push", false),
+            ("git diff --output=file", false),
+            ("git diff --ext-diff", false),
+            ("git diff -Ofoo", false),
+            ("git diff --open-files-in-pager=x", false),
+            ("git grep -lOrm foo", false),
+            ("git grep --open=rm foo", false),
+            ("git grep --open-files=rm foo", false),
+            ("rg --pre=cmd pattern", false),
+            ("rg --hostname-bin=./scripts/x foo", false),
+            ("sh -c true", false),
+            ("cat a > b", false),
+            ("| cat a", false),
+            ("cat a |", false),
+            ("cat a\\| wc", false),
+            ("cat $$HOME", false),
+            ("cat `pwd`", false),
+            ("cat \"unfinished", false),
+            ("sed -e s/a/b/ file", false),
+            ("git diff\\ > file", false),
+            ("cat a\ncat b", false),
+            ("cat a\rcat b", false),
+            ("cat (a)", false),
+            ("cat {a}", false),
+            ("", false),
+            (" ", false),
+            ("\n", false),
+        ]
+        for row in rows {
+            let got = check_shell(row.0, .ReadOnly { seat_root: .None, git_refusal: .None })
+            assert row_result(got.allowed == row.1 && (got.reason is .None) == row.1, row.0) == "passed"
+        }
+    }
+}
+
+test "RC1 chains of read-only commands are allowed" {
+    provide { std.sys.Host } {
+        let rows: Vec<(str, bool)> = [
+            ("git status --short && git diff --stat && git diff -- crew/loop.mjs", true),
+            ("git status&&git diff", true),
+            ("git status || git log", true),
+            ("git status;git show HEAD", true),
+            ("cat a && cat b | wc -l || cat c; ls", true),
+            ("git diff -- 'a;&&||.txt' && cat 'x > & ( )'", true),
+        ]
+        for row in rows {
+            let got = check_shell(row.0, .ReadOnly { seat_root: .None, git_refusal: .None })
+            assert row_result(got.allowed == row.1 && (got.reason is .None) == row.1, row.0) == "passed"
+        }
+    }
+}
+
+test "RC2 a chain with any non-read-only segment is refused" {
+    provide { std.sys.Host } {
+        let rows: Vec<(str, bool)> = [
+            ("git status && git push", false),
+            ("git push && git status", false),
+            ("git status || git push", false),
+            ("git status; git push", false),
+            ("git status && git diff --output=f && cat a", false),
+            ("git status | git push", false),
+            ("git status && rm x ; cat a", false),
+        ]
+        for row in rows {
+            let got = check_shell(row.0, .ReadOnly { seat_root: .None, git_refusal: .None })
+            assert row_result(got.allowed == row.1 && (got.reason is .None) == row.1, row.0) == "passed"
+        }
+    }
+}
+
+test "RC3 background, redirection, grouping, expansion and newlines in a chain stay refused" {
+    provide { std.sys.Host } {
+        let rows: Vec<(str, bool)> = [
+            ("git status && git diff &", false),
+            ("git status & git diff", false),
+            ("git status && cat a > b", false),
+            ("git status && cat < a", false),
+            ("git status && cat a 2>e", false),
+            ("git status && (git diff)", false),
+            ("git status && cat {a}", false),
+            ("git status && cat $$HOME", false),
+            ("git status && cat `pwd`", false),
+            ("git status && cat a\\ b", false),
+            ("git status && cat a\ncat b", false),
+            ("git status && cat \"a\nb\"", false),
+            ("&& git status", false),
+            ("git status &&", false),
+            ("git status ;; git diff", false),
+            ("git status &&& git diff", false),
+            ("git status ||| git diff", false),
+            ("git status && cat \"open", false),
+        ]
+        for row in rows {
+            let got = check_shell(row.0, .ReadOnly { seat_root: .None, git_refusal: .None })
+            assert row_result(got.allowed == row.1 && (got.reason is .None) == row.1, row.0) == "passed"
+        }
+    }
+}
+
+test "RC4 the refusal names the first non-read-only segment and not later ones" {
+    provide { std.sys.Host } {
+        let rows: Vec<(str, bool)> = [
+            ("git status && git reset --hard && rm -rf never", false),
+            ("git status || git reset --hard ; rm -rf never", false),
+            ("cat f | git reset --hard | rm -rf never", false),
+            ("git status && git diff --output=x && rm -rf never", false),
+            ("git status && cat a > b && rm -rf never", false),
+            ("git status && git reset --hard && cat $$HOME", false),
+            ("git status && cat a", true),
+        ]
+        for row in rows {
+            let got = check_shell(row.0, .ReadOnly { seat_root: .None, git_refusal: .None })
+            assert row_result(got.allowed == row.1 && (got.reason is .None) == row.1, row.0) == "passed"
+        }
+        for row in [
+            ("git status && git reset --hard && rm -rf never", "git reset --hard", "rm -rf never"),
+            ("git status || git reset --hard ; rm -rf never", "git reset --hard", "rm -rf never"),
+            ("cat f | git reset --hard | rm -rf never", "git reset --hard", "rm -rf never"),
+            ("git status && git diff --output=x && rm -rf never", "git diff --output=x", "rm -rf never"),
+            ("git status && cat a > b && rm -rf never", "cat a > b", "rm -rf never"),
+            ("git status && git reset --hard && cat $$HOME", "git reset --hard", "cat $$HOME"),
+        ] {
+            let reason = check_shell(row.0, .ReadOnly { seat_root: .None, git_refusal: .None }).reason ?? ""
+            assert reason.contains(row.1)
+            assert !reason.contains(row.2)
+        }
+    }
+}
+
+test "RD1 a backslash inside a quoted argument is allowed only where the shell keeps it literal" {
+    provide { std.sys.Host } {
+        let rows: Vec<(str, bool)> = [
+            ("grep -n \"a\\|b\" file", true),
+            ("grep -n 'a\\|b' file", true),
+            ("rg \"foo\\.bar\" crew", true),
+            ("git grep -n \"x\\|y\"", true),
+            ("cat '$$HOME'", true),
+            ("grep \"a\\\\b\" f", true),
+            ("grep \"a\\$$b\" f", true),
+            ("grep \"a\\\"b|c\" f | wc -l", true),
+            ("grep \"a\\`b\" f", true),
+            ("grep \"\\$$(rm x)\" f", true),
+            ("grep \"a$$|b$$\" f", true),
+            ("grep \"(a$$)\" f", true),
+            ("grep \"a$$\\|b\" f", true),
+            ("cat \"$$(rm x)\"", false),
+            ("cat \"`rm x`\"", false),
+            ("cat a\\ b", false),
+            ("cat \"x\\\" \"; rm -rf y; cat \"z\"", false),
+            ("cat \"x\\\\\"; rm -rf y; cat \"z\"", false),
+            ("cat \"\\\\$$HOME\"", false),
+            ("cat \"\\\\$$(rm x)\"", false),
+            ("cat \"\\\\`rm x`\"", false),
+            ("cat \"$$(rm x)$$\"", false),
+            ("grep 'a\\'; rm -rf y", false),
+            ("cat a$$", false),
+            ("jq \"\\$$ENV\" f", false),
+            ("git diff \"--output=\\$$f\"", false),
+            ("printf '%d' 'path[$$(id)]'", false),
+            ("printf \"%d\" \"path[\\$$(id)]\"", false),
+            ("printf '%s %x' a HOME", false),
+            ("printf '%5.2f' 1", false),
+            ("cat \"a\\\nb\"", false),
+            ("cat \"a\\\rb\"", false),
+            ("cat \"a\\", false),
+        ]
+        for row in rows {
+            let got = check_shell(row.0, .ReadOnly { seat_root: .None, git_refusal: .None })
+            assert row_result(got.allowed == row.1 && (got.reason is .None) == row.1, row.0) == "passed"
+        }
+    }
+}
+
+test "RD2 a cd with one directory argument may lead a read-only chain" {
+    provide { std.sys.Host } {
+        let rows: Vec<(str, bool)> = [
+            ("cd crew && grep -n x loop.mjs", true),
+            ("cd \"dir name\" && ls", true),
+            ("cd /tmp/w; git status --short", false),
+            ("cd x && rm y", false),
+            ("cd", false),
+            ("cd a b", false),
+            ("cd x; git push", false),
+            ("cd $$HOME && ls", false),
+            ("cd x > f", false),
+        ]
+        for row in rows {
+            let got = check_shell(row.0, .ReadOnly { seat_root: .None, git_refusal: .None })
+            assert row_result(got.allowed == row.1 && (got.reason is .None) == row.1, row.0) == "passed"
+        }
+    }
+}
+
+test "RD3 only exact 2>/dev/null and 2>&1 redirects are allowed on a read-only segment" {
+    provide { std.sys.Host } {
+        let rows: Vec<(str, bool)> = [
+            ("grep -rn x crew 2>/dev/null", true),
+            ("git log --oneline 2>&1 | head -n 5", true),
+            ("ls missing 2>/dev/null || ls", true),
+            ("cd crew && rg x 2>/dev/null && cat a", true),
+            ("cat a 2>file", false),
+            ("cat a 2> /dev/null", false),
+            ("cat a 2>>/dev/null", false),
+            ("cat a >/dev/null", false),
+            ("cat a 1>&2", false),
+            ("cat a 2>/dev/nullx", false),
+            ("cat a2>/dev/null", false),
+            ("cat a 2>&1 > f", false),
+            ("cat a 2>&1&", false),
+            ("rm x 2>/dev/null", false),
+            ("2>/dev/null", false),
+        ]
+        for row in rows {
+            let got = check_shell(row.0, .ReadOnly { seat_root: .None, git_refusal: .None })
+            assert row_result(got.allowed == row.1 && (got.reason is .None) == row.1, row.0) == "passed"
+        }
+    }
+}
+
+test "RD4 a command with a cd segment and a git segment is refused" {
+    provide { std.sys.Host } {
+        let rows: Vec<(str, bool)> = [
+            ("cd evil && git diff HEAD~1 HEAD", false),
+            ("cd x && git log -1", false),
+            ("cd x; git status", false),
+            ("git status && cd x && git grep y", false),
+            ("cd x | git status", false),
+            ("git status || cd x", false),
+            ("cd crew && grep -n x loop.mjs", true),
+            ("cd crew && sed -n 1,4p loop.mjs", true),
+        ]
+        for row in rows {
+            let got = check_shell(row.0, .ReadOnly { seat_root: .None, git_refusal: .None })
+            assert row_result(got.allowed == row.1 && (got.reason is .None) == row.1, row.0) == "passed"
+        }
+        for row in [
+            ("cd evil && git diff HEAD~1 HEAD", "git diff HEAD~1 HEAD", "git diff HEAD~1 HEAD"),
+            ("cd x && git log -1", "git log -1", "git log -1"),
+            ("cd x; git status", "git status", "git status"),
+            ("git status && cd x && git grep y", "cd x", "git status"),
+            ("cd x | git status", "git status", "git status"),
+            ("git status || cd x", "cd x", "git status"),
+        ] {
+            let reason = check_shell(row.0, .ReadOnly { seat_root: .None, git_refusal: .None }).reason ?? ""
+            assert reason.contains(row.1)
+            assert reason.contains(row.2)
+            assert reason.contains("git is not allowed in a command with cd")
+        }
+    }
+}
+
+test "RD5 sed -n refuses a file argument that starts with a dash" {
+    provide { std.sys.Host } {
+        let rows: Vec<(str, bool)> = [
+            ("sed -n 1p '-ew x'", false),
+            ("sed -n 1p '--expression=w x'", false),
+            ("sed -n 1p -e", false),
+            ("sed -n 1,4p file", true),
+        ]
+        for row in rows {
+            let got = check_shell(row.0, .ReadOnly { seat_root: .None, git_refusal: .None })
+            assert row_result(got.allowed == row.1 && (got.reason is .None) == row.1, row.0) == "passed"
+        }
+    }
+}
+
+test "permissionHandler allows only what permit approves and has no lead path" {
+    let offered: Vec<Choice> = [
+        Choice { kind: "reject_once", option_id: "reject" },
+        Choice { kind: "allow_once", option_id: "allow" },
+        Choice { kind: "allow_always", option_id: "always" },
+    ]
+    assert select_option(offered.view_of(), true) == .Some("allow")
+    assert select_option(offered.view_of(), false) == .Some("reject")
+    let once: Vec<Choice> = [Choice { kind: "reject_once", option_id: "no" }, Choice { kind: "allow_always", option_id: "all" }]
+    assert select_option(once.view_of(), true) == .Some("no")
+    let always: Vec<Choice> = [Choice { kind: "reject_always", option_id: "no" }]
+    assert select_option(always.view_of(), false) == .Some("no")
+    let none: Vec<Choice> = []
+    assert select_option(none.view_of(), true) is .None
+}
+
+test "jq filters are read with JavaScript whitespace skipped a whole character at a time" {
+    provide { std.sys.Host } {
+        let spaces = [
+            "\u{b}", "\u{a0}", "\u{1680}", "\u{2000}", "\u{2001}", "\u{2002}", "\u{2003}", "\u{2004}", "\u{2005}", "\u{2006}", "\u{2007}",
+            "\u{2008}", "\u{2009}", "\u{200a}", "\u{2028}", "\u{2029}", "\u{202f}", "\u{205f}", "\u{3000}", "\u{feff}",
+        ]
+        for space in spaces {
+            let rows: Vec<(str, bool)> = [
+                ("jq -n '$$${space}ENV'", false), ("jq -n '${space}'", false), ("jq '{${space}env}' f", true), ("jq '{a,${space}env}' f", true),
+            ]
+            for row in rows {
+                let got = check_shell(row.0, .ReadOnly { seat_root: .None, git_refusal: .None })
+                assert row_result(got.allowed == row.1, row.0) == "passed"
+            }
+        }
+    }
+}
+
+test "a value attached to an option holds no line terminator" {
+    provide { std.sys.Host } {
+        for end in ["\n", "\r", "\u{2028}", "\u{2029}"] {
+            for command in ["sort '-t${end}' f", "cut '-d${end}' -f1 f", "cut '--delimiter=${end}' -f1 f"] {
+                let got = check_shell(command, .ReadOnly { seat_root: .None, git_refusal: .None })
+                assert row_result(!got.allowed, command) == "passed"
+            }
+        }
+        for command in ["cut -d '\u{2028}' -f1 f", "cut -d '\u{2029}' -f1 f", "cut '-d\u{a0}' -f1 f"] {
+            let got = check_shell(command, .ReadOnly { seat_root: .None, git_refusal: .None })
+            assert row_result(got.allowed, command) == "passed"
+        }
+    }
+}

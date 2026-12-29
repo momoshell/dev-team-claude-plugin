@@ -116,7 +116,7 @@ needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys
     }
 }
 
-const USAGE: str = "usage: crew seat-turn REQUEST.json\n       crew pi-turn MESSAGE PROGRAM [ARG...]\n       crew hook readgate|fff"
+const USAGE: str = "usage: crew seat-turn REQUEST.json\n       crew pi-turn MESSAGE PROGRAM [ARG...]\n       crew hook readonly|turn|scout|gates|readgate|fff"
 
 /// Where the seat's launch is built from: the runtime checkout, this folder and this environment.
 fn seat_host() -> crew.claude.Host needs { std.sys.Env, std.sys.Fs, std.sys.Process }
@@ -150,13 +150,13 @@ fn report_teardown(outcome: str) needs { std.sys.Stdio } {
 }
 
 /// Runs the request in the file at `path` and prints the turn result, or why there is none, as one
-/// JSON line. Every shell command the agent asks about is refused until F23's check is connected.
+/// JSON line.
 fn seat_turn(path: str) -> u8
 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random }
 fails { std.sys.IoError } {
     try {
         let req = crew.claude.request(std.json.Value.parse(std.sys.Fs.read_text(path)?)?)?
-        let ran = crew.seat.run_acp_seat(req, seat_host()?, { _ => false })?
+        let ran = crew.seat.run_acp_seat(req, seat_host()?, { ask => crew.seat.shell_allowed(ask) })?
         report_teardown(ran.teardown)
         std.sys.Stdio.write_out("${ran.result}\n")?
         0
@@ -188,20 +188,20 @@ fails { std.sys.IoError } {
 /// `crew seat-turn REQUEST.json` runs one claude seat turn.
 /// `crew pi-turn MESSAGE PROGRAM [ARG...]` runs one turn of a pi started in RPC mode with the
 /// forwarder loaded, and prints what the turn collected as one JSON line.
-/// `crew hook readgate` and `crew hook fff` are the claude hooks of the read gate.
+/// `crew hook NAME` runs one Claude Code hook in place of its Node script; `readgate` and `fff` are
+/// the hooks of the read gate.
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc, crew.readgate.Inspect, crew.run_pid.ProbeIo, crew.wait.PollSleep, crew.run_died.WriteIo } {
     let raw = std.os.args_bytes()
     let verb = if raw.len() > 0 { std.sys.decode_utf8_lossy(raw[0].view_of().to_vec()) } else { "" }
     if verb == "hook" {
         let name = if raw.len() == 2 { std.sys.decode_utf8_lossy(raw[1].view_of().to_vec()) } else { "" }
-        if name != "readgate" && name != "fff" {
-            std.sys.Stdio.eprintln(USAGE)
-            return 2
+        if name == "readgate" || name == "fff" {
+            let hook: crew.claude_readgate.Hook = if name == "fff" { .Fff } else { .Readgate }
+            return crew.claude_readgate.run(hook, crew.claude_readgate.environment())
         }
-        let hook: crew.claude_readgate.Hook = if name == "fff" { .Fff } else { .Readgate }
-        return crew.claude_readgate.run(hook, crew.claude_readgate.environment())
+        return crew.bridges.claude.hook.run(name)
     }
-    if verb == "lanes" || verb == "wait" || verb == "pause" || verb == "show" || verb == "steps" || verb == "record-pr" || verb == "leftovers" {
+    if verb == "lanes" || verb == "wait" || verb == "pause" || verb == "steps" || verb == "record-pr" || verb == "leftovers" || verb == "inbox" || verb == "show" {
         let rest: Vec<str> = []
         for i in 1..raw.len() {
             rest.push(std.sys.decode_utf8_lossy(raw[i].view_of().to_vec()))
@@ -210,6 +210,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
         if verb == "pause" { return crew.pause.run(rest) }
         if verb == "record-pr" { return crew.record_pr.run(rest) }
         if verb == "leftovers" { return crew.leftovers.run(rest) }
+        if verb == "inbox" {
+            return provide { std.sys.Net.Live, std.sys.Poll.Live } { crew.inbox.run(rest) }
+        }
         return native(verb, rest)
     }
     if verb != "seat-turn" && verb != "pi-turn" {

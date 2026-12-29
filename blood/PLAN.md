@@ -24,18 +24,32 @@ The runtime is 94 source files and 26,912 lines under `crew/`, `bin/`, `hooks/`,
 | Runtime under `crew/` and `bin/`, without the pi extensions and the claude seat hooks | 20,418 | Port |
 | `hooks/` and the three claude seat hooks | 939 | Port as subcommands of the binary |
 | Visualizer server | 1,293 | Decide after phase 6 (decision D2) |
-| pi extensions in TypeScript | 4,130 | Stay. They run inside pi, which loads TypeScript |
+| pi extensions in TypeScript | 4,130 | Port. One forwarder file stays in TypeScript (see Agent bridges) |
 | `scripts/factory/prose-lint.mjs` | 132 | Stays. A skill runs it |
 | Svelte front end, skills, charters, docs | n/a | Stay |
 
-Node stays installed on every machine after the port, because `claude-agent-acp`, pi and the pi extensions are Node programs. The port removes Node from the crew runtime, not from the host.
+That is 25,487 lines to port, or 26,780 with the visualizer server.
 
-The pi extensions import 13 Node modules directly, among them `acp-permission`, `acp-signal`, `acp-client` and `protocols`. Those modules, and what they import, stay in Node for as long as an extension needs them. Decision D1 covers the permission gate, the part where two copies would be a risk.
+Node stays installed on every machine after the port, because `claude-agent-acp` and pi are Node programs. After cutover the only crew code that runs in Node is the pi forwarder.
+
+## Agent bridges
+
+Decided by momoshell on 2026-12-29 (decision D1): every rule and all logic live in Blood. An agent never loads crew logic into itself. Each agent gets one bridge, built for the way that agent lets outside code in. A new agent gets a new bridge. There is no generic plugin layer.
+
+| Agent | How it lets outside code in | Bridge |
+|---|---|---|
+| claude | Hooks are commands. Permission requests arrive over ACP | The hooks are subcommands of the binary and the runtime answers ACP. Nothing is loaded into the agent |
+| pi | Only an extension inside pi sees a tool call and can block it. pi 1.12.0 has no setting that runs a command on a tool call, and its RPC mode has no command to allow or refuse one | One forwarder extension in TypeScript. It sends each tool call, tool result and tool run to Blood and applies the answer. It holds no rule |
+| muse | Launch arguments and MCP servers | The launch spec and the MCP server are Blood |
+
+Bridges live under `blood/bridges/<agent>/`. The pi extensions today import 13 Node modules directly. With the forwarder none of them has to stay.
+
+Not built yet: the forwarder. Step 0.8 is its spike.
 
 ## Rules for every lane
 
 1. **On-disk formats do not change.** Journals, `lean.json`, the project record and session files keep their current shape, so a lane started by Node can be read by Blood and the reverse.
-2. **Node code is not edited before phase 8.** Port lanes add files under `blood/` only. `npm test` stays green on the branch.
+2. **Node code is not edited before phase 8.** Port lanes add files under `blood/` only, the pi forwarder included. `npm test` stays green on the branch.
 3. **Tests are written the standard Blood way.** Each case of the Node test file becomes a `test` block in a sibling `*_tests.blood` file. Use `provide` layers (`MemFs`, `Clock.Test`, `Stdio.Capture`, `Signals.Test`) unless the behaviour under test is the real process or file system. The PR body states how many Node cases were re-expressed out of how many, and lists each one left out with its reason.
 4. **Each verb has one comparison test.** It runs the Node verb and the Blood verb on the same synthetic lane directory and compares stdout, stderr and exit code.
 5. **`blood check` passes and `blood lint` reports no warning** other than `unwired_export` for code a later feature wires in.
@@ -56,6 +70,7 @@ This repository's project record has an empty `proof` array, so lanes here are g
 | 0.5 | A separate clone whose `origin/HEAD` points at `integration/blood` | `crew start --checkout <clone>` bases a lane on the branch. `crew start` reads the base from `origin/HEAD`, and a worktree shares that ref with the main checkout |
 | 0.6 | `blood/README.md`: the rules a seat needs before writing Blood, with the idioms the spike needed | A brief can cite it under `## Context` |
 | 0.7 | ADR for the port | Number taken from `docs/adr/README.md` at writing time |
+| 0.8 | pi bridge spike: Blood starts pi in RPC mode with a forwarder extension and answers its tool calls | In a real pi seat Blood refuses one Bash command, allows another and reads the turn's text and usage. The spike also chooses how the forwarder asks Blood: pi's RPC extension request on the same pipe, or a child process. If RPC mode cannot carry a seat turn, F12 keeps ACP inside pi and ports `acp-server.ts` as it is |
 
 ## Features
 
@@ -98,8 +113,8 @@ Each row is one lane and one feature an operator can use end to end. Shared code
 | # | Feature | Replaces | Gate line |
 |---|---|---|---|
 | F11 | A claude seat turn: start, prompt, permission answers from the read-only gate, usage row, teardown with group proof | `acp/seat` (720), `acp-client` (371), `acp-permission` (235), `acp-signal` (576), `adapter-claude` (331), `acp/grants`, `acp/group-proof`, `hooks/shell-tokenizer` (459) | Each recorded claude fixture replays to the same session file rows as Node |
-| F12 | A pi seat turn. The TypeScript extensions are started as they are today | `adapter-pi` (219), `pi/pi-child` (242), `pi/acp-bridge` (154) | Each recorded pi fixture replays to the same rows as Node |
-| F13 | A muse seat turn | `adapter-muse` (95) | Same launch spec as Node |
+| F12 | A pi seat turn through the pi bridge: Blood drives pi over its RPC mode, and the forwarder asks Blood for each permission answer. The other pi extensions load as they do today | `adapter-pi` (219), `pi/pi-child` (242), `pi/acp-bridge` (154), `acp-server.ts` (395) | A recorded pi turn replays to session file rows that Node `show` reads. One command is allowed or refused the same way in a claude seat and a pi seat |
+| F13 | A muse seat turn | `adapter-muse` (95), `mcp/crew-extras` | Same launch spec as Node |
 
 ### Phase 6: the lane loop
 
@@ -117,19 +132,24 @@ Each row is one lane and one feature an operator can use end to end. Shared code
 
 ### Phase 7: seat-side code and the visualizer
 
+Before a pi extension is ported, its brief names the seats that load it today. An extension no seat loads is not ported, and the operator is asked.
+
 | # | Feature | Replaces | Gate line |
 |---|---|---|---|
-| F23 | Hooks as subcommands of the binary | `hooks/` (721), `claude-readonly`, `claude-readgate`, `claude-turn-hooks` | Each hook gives the same decision as the Node hook on the Node test inputs |
-| F24 | The pi extensions ask the binary for the read-only decision (decision D1) | The Node copies of the gate used inside pi | One command is allowed or refused the same way in a claude seat and a pi seat |
-| F25 | Visualizer server (decision D2) | `visualizer/server` (1,293) | The existing server tests pass against the Blood server |
+| F23 | claude bridge: hooks as subcommands of the binary | `hooks/` (721), `claude-readonly`, `claude-readgate`, `claude-turn-hooks` | Each hook gives the same decision as the Node hook on the Node test inputs |
+| F24 | pi read gate in Blood, behind the forwarder | `readgate.ts` (775) | Same decision and same changed tool result as the extension on its test inputs |
+| F25 | pi skeleton read in Blood | `skeletonread.ts` (668) | Same skeleton as the extension on its test inputs |
+| F26 | pi advisor in Blood | `advisor.ts`, `advisor-diff.ts`, `advisor-redaction.ts` (1,578) | Same consult decision and same redacted text as the extension on its test inputs |
+| F27 | pi `agent` tool in Blood. The forwarder registers the tool and passes each call to Blood | `subagent.ts` (714) | A child pi run returns the same result and usage rows as the extension |
+| F28 | Visualizer server (decision D2) | `visualizer/server` (1,293) | The existing server tests pass against the Blood server |
 
 ### Phase 8: cutover
 
 | # | Feature | Gate line |
 |---|---|---|
-| F26 | `update` builds the binary and `where` reports it. Plugin manifests and CI ship it | `crew update` on a clean machine ends with a working `crew` |
-| F27 | Live trial: 20 lanes of this repository on the Blood runtime | Stops, rounds, tokens and lane time reported next to the last 20 Node lanes |
-| F28 | Delete the replaced Node modules and their tests, except those a pi extension still imports. Update the zero-dependency test, `README.md`, `crew/README.md`, `CLAUDE.md` and the skills. Merge to `main` | `CREW_BLOOD_STRICT=1` is the default and the suite is green |
+| F29 | `update` builds the binary and `where` reports it. Plugin manifests and CI ship it | `crew update` on a clean machine ends with a working `crew` |
+| F30 | Live trial: 20 lanes of this repository on the Blood runtime | Stops, rounds, tokens and lane time reported next to the last 20 Node lanes |
+| F31 | Delete the replaced Node modules and their tests. The pi forwarder is the only crew file left that an agent loads. Update the zero-dependency test, `README.md`, `crew/README.md`, `CLAUDE.md` and the skills. Merge to `main` | `CREW_BLOOD_STRICT=1` is the default and the suite is green |
 
 ## Order
 
@@ -141,21 +161,22 @@ A feature may start when its blockers are merged, regardless of phase.
 | F2, F9, F11 | F1 |
 | F3, F4, F5, F6, F7, F8 | F2 |
 | F10 | F9 |
-| F12, F13, F23 | F11 |
+| F13, F23 | F11 |
+| F12 | F11 and step 0.8 |
 | F14 | F2, F9, F11 |
 | F15 to F21 | F14 |
 | F22 | F21 |
-| F24 | F12, F23 |
-| F25 | F5 |
-| F26 | F14 to F23 |
-| F27 | F26 |
-| F28 | F27 |
+| F24 to F27 | F12 |
+| F28 | F5 |
+| F29 | F14 to F27 |
+| F30 | F29 |
+| F31 | F30 |
 
 ## Checkpoints
 
 - **After F2.** It is the first feature a seat writes in Blood. If it stops at the round bound twice, stop and review before starting F3 to F8.
 - **After F14.** It is the first use of `pkg/verify` and the first loop in Blood. Decide then whether phases 6 to 8 go ahead.
-- **After F27.** Decide to switch, keep both or drop.
+- **After F30.** Decide to switch, keep both or drop.
 
 ## Drill steps
 
@@ -166,20 +187,26 @@ The project record sets `verificationBoundary` to `drill`. The operator session 
 - Phase 6: one real lane from a brief to an open PR, then `finish` and `closeout` on it.
 - Phase 8: `crew update` on the second machine.
 
-## Decisions to close before filing
+## Decisions
+
+Closed:
+
+- **D1, 2026-12-29.** Everything lives in Blood, with one explicit bridge per agent. See Agent bridges.
+
+To close before filing:
 
 | # | Question | Recommendation |
 |---|---|---|
-| D1 | The read-only gate and the shell tokenizer are used by the runtime, the hooks and the pi extensions. Keep one copy in Blood that hooks and extensions call as a subcommand, or keep a Node copy for the seat side? | One copy in Blood. Two copies of a permission rule will drift |
 | D2 | Port the visualizer server? | Decide after phase 6. Nothing blocks on it |
 | D3 | While the port runs, does `main` keep taking crew changes? | Yes, with one catch-up lane per phase |
 | D4 | File an epic with one issue per feature, or start lanes from briefs alone? | An epic and issues, so each gate line has a home |
-| D5 | Name of the binary until cutover | `crew-blood`. It becomes `crew` in F28 |
+| D5 | Name of the binary until cutover | `crew-blood`. It becomes `crew` in F31 |
 
 ## Blind spots
 
 - Linux is unrun until step 0.4.
 - No seat has written Blood. Models were not trained on it, and claude seats run with project instruction files disabled, so the brief must carry the rules.
 - `pkg/verify` is untried here.
+- The pi forwarder is unbuilt until step 0.8. Gating a pi tool call depends on it, because pi offers no other way to block one.
 - A test that times out leaves the children it started running, when they are in their own process group.
 - Blood's ownership checker "still accepts some unsafe programs" (its `SECURITY.md`).

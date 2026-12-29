@@ -38,8 +38,7 @@ pub fn request(lane: str, dir: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
         let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, 0o666)?
         defer std.sys.Fs.close_quiet(move fd)
         created = true
-        // Every wall-clock reading is within the years `iso_text` writes.
-        let at = crew.lane_core.iso_text(std.sys.Clock.wall().ns / 1000000) ?? ""
+        let at = crew.lane_core.iso_text(std.sys.Clock.wall().ns / 1000000)
         std.sys.Fs.write_all(fd, "$at\n")?
     } catch {
         std.sys.IoError { kind: .NotFound, .. } => return refuse(lane, "is not running"),

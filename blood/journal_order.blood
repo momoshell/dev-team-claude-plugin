@@ -33,6 +33,17 @@ pub fn stateless(rows: Vec<std.json.Value>, index: u64) -> bool {
     false
 }
 
+/// Whether a finish pass launched at row `launched` goes on from a paused stop.
+pub fn resumes_pause(rows: Vec<std.json.Value>, launched: u64) -> bool {
+    let i = if launched < rows.len() { launched } else { rows.len() }
+    while i > 0 {
+        i -= 1
+        let row = rows[i].clone()
+        if crew.lane_core.is(row, "event", "finish-ready") || stopped(row) { return crew.lane_core.is(row, "reason", "paused") }
+    }
+    false
+}
+
 /// A detached return can write its own rows before its parent's decision reaches the journal.
 pub fn superseded_return(rows: Vec<std.json.Value>, index: u64) -> bool {
     let row = rows[index].clone()

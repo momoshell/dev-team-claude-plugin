@@ -1,6 +1,6 @@
-/// A read-only view of lean lanes, `~/.crew/dt-<lane>/<lane>/{crew.json,task/...}`: what
-/// `crew lanes` and `crew wait` print or decide on, and how `crew pause` finds a lane and its
-/// running invocation, from `crew/lean-source.mjs`. Nothing here writes or follows a path the lane's own files name.
+/// A read-only view of lean lanes, `~/.crew/dt-<lane>/<lane>/{crew.json,task/...}`: what the ported
+/// verbs print or decide on, from `crew/lean-source.mjs`. Nothing here writes or follows a path the
+/// lane's own files name.
 namespace crew.lane_source
 
 /// One lane as the two verbs see it.
@@ -162,12 +162,13 @@ fn lane_json(dir: str, file: str) -> Option<std.json.Value> needs { std.sys.Fs }
     crew.lane_core.read_value(path)
 }
 
-fn valid(lane: str, base: str, dir: str) -> bool needs { std.sys.Fs } {
-    if !crew.lane_core.is_dir(dir) || !crew.lane_core.within(base, dir) { return false }
-    let .Some(spec) = lane_json(dir, "task/lean.json") else { return false }
-    if !crew.lane_core.is(spec, "id", lane) { return false }
-    let .Some(crew_file) = lane_json(dir, "crew.json") else { return false }
-    members_ok(crew_file)
+/// The spec of the lane run in `dir`, or `.None` when the folder is not one.
+fn valid(lane: str, base: str, dir: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    if !crew.lane_core.is_dir(dir) || !crew.lane_core.within(base, dir) { return .None }
+    let .Some(spec) = lane_json(dir, "task/lean.json") else { return .None }
+    if !crew.lane_core.is(spec, "id", lane) { return .None }
+    let .Some(crew_file) = lane_json(dir, "crew.json") else { return .None }
+    if members_ok(crew_file) { .Some(spec) } else { .None }
 }
 
 /// The copy of `lane` that answers for it. `.None` for `archive_names` looks at the live copy only.
@@ -180,7 +181,7 @@ fn resolve_in(s: Source, lane: str, archive_names: Option<Vec<str>>) -> Option<F
         copies.push(Copy { base: s.root.clone(), dir: std.path.join(std.path.join(s.root, "dt-$lane"), lane), archived: false })
     }
     for copy in copies {
-        if valid(lane, copy.base, copy.dir) { return .Some(Found { lane: lane.clone(), dir: copy.dir.clone(), archived: copy.archived }) }
+        if valid(lane, copy.base, copy.dir) is .Some(_) { return .Some(Found { lane: lane.clone(), dir: copy.dir.clone(), archived: copy.archived }) }
     }
     .None
 }
@@ -221,21 +222,67 @@ fn add_name(mut names: Vec<str>, folder: str) {
     if name_like(lane, false) && !names.contains(lane) { names.push(lane) }
 }
 
+/// The names of every lane in either root, and the folders of the archive root.
+struct Names {
+    lanes: Vec<str>
+    archive: Vec<str>
+}
+
+/// The archive root is listed first, so its failure is the one reported.
+fn all_names(s: Source) -> Names needs { std.sys.Fs } fails { Unreadable } {
+    let archive_names = lane_names(s.archive)?
+    let names: Vec<str> = []
+    for entry in lane_names(s.root)? {
+        add_name(mut names, entry)
+    }
+    for entry in archive_names {
+        add_name(mut names, without_archive(entry))
+    }
+    names.sort()
+    Names { lanes: names, archive: archive_names }
+}
+
+/// One run of a lane as `crew steps` reads it.
+pub struct AnyRun {
+    pub lane: str
+    pub dir: str
+    pub archived: bool
+    pub spec: std.json.Value
+}
+
+fn real_path(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.resolve(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// Every valid run of every lane, each folder once.
+pub fn all_runs(s: Source) -> Vec<AnyRun> needs { std.sys.Fs } fails { Unreadable } {
+    let names = all_names(s)?
+    let seen: Vec<str> = []
+    let out: Vec<AnyRun> = []
+    for lane in names.lanes {
+        if !name_like(lane.clone(), false) { continue }
+        for copy in candidates(s, lane, names.archive) {
+            let .Some(spec) = valid(lane, copy.base, copy.dir) else { continue }
+            let .Some(real) = real_path(copy.dir) else { continue }
+            if seen.contains(real) { continue }
+            seen.push(real.clone())
+            out.push(AnyRun { lane: lane.clone(), dir: copy.dir.clone(), archived: copy.archived, spec })
+        }
+    }
+    out
+}
+
 /// The lanes the listing shows: live copies only, or every lane with `all`.
 pub fn list(mut s: Source, all: bool) -> Vec<Run> needs { std.sys.Fs, crew.run_pid.ProbeIo } fails { Unreadable } {
     let found: Vec<Found> = []
     if all {
-        let archive_names = lane_names(s.archive)?
-        let names: Vec<str> = []
-        for entry in lane_names(s.root)? {
-            add_name(mut names, entry)
-        }
-        for entry in archive_names {
-            add_name(mut names, without_archive(entry))
-        }
-        names.sort()
-        for lane in names {
-            if resolve_in(s, lane, .Some(archive_names.clone())) is .Some(one) { found.push(one) }
+        let names = all_names(s)?
+        for lane in names.lanes {
+            if resolve_in(s, lane, .Some(names.archive.clone())) is .Some(one) { found.push(one) }
         }
     } else {
         for entry in lane_names(s.root)? {

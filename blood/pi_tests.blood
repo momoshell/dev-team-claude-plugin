@@ -1,0 +1,56 @@
+namespace crew.pi
+
+fn double(mode: str) -> std.sys.Command {
+    let cmd = std.sys.command("node")
+    std.sys.arg(mut cmd, "testdata/pi-double.mjs")
+    std.sys.arg(mut cmd, mode)
+    cmd
+}
+
+fn question(text: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(text)?
+}
+
+test "a bash command with touch is refused and another is allowed" {
+    assert refusal(question(r#"{"tool":"bash","input":{"command":"touch x"}}"#)?) == .Some("crew refuses this command in a read-only seat")
+    assert refusal(question(r#"{"tool":"bash","input":{"command":"ls"}}"#)?) == .None
+}
+
+test "a tool that is not bash is allowed and a bash call without a command is refused" {
+    assert refusal(question(r#"{"tool":"read","input":{"path":"a"}}"#)?) == .None
+    assert refusal(question(r#"{"tool":"bash","input":{}}"#)?) == .Some("the bash call has no command")
+    assert refusal(question(r#"{"input":{}}"#)?) == .Some("the question names no tool")
+}
+
+test "a turn answers each forwarder question and collects text and usage until pi settles" {
+    provide { std.sys.Host } {
+        let child = std.sys.spawn_io(double("turn"), std.sys.SpawnOptions.piped())?
+        defer std.sys.IoChild.abort(move child)
+        let lines = crew.acp.Lines.new()
+        let t = turn(mut child, mut lines, "go", std.sys.Clock.now() + 20000000000)?
+        assert t.allowed == 1 && t.blocked == 1
+        assert t.text == "first:true second:false crew refuses this command in a read-only seat"
+        assert t.total_tokens == 130
+        assert !t.aborted
+    }
+}
+
+test "pi exiting before it settles closes the turn" {
+    provide { std.sys.Host } {
+        let child = std.sys.spawn_io(double("exit"), std.sys.SpawnOptions.piped())?
+        defer std.sys.IoChild.abort(move child)
+        let lines = crew.acp.Lines.new()
+        let closed = try { let _ = turn(mut child, mut lines, "go", std.sys.Clock.now() + 20000000000)?; false } catch { TurnError.Closed => true, _ => ? }
+        assert closed
+    }
+}
+
+test "a refused prompt command fails the turn" {
+    provide { std.sys.Host } {
+        let child = std.sys.spawn_io(double("refuse"), std.sys.SpawnOptions.piped())?
+        defer std.sys.IoChild.abort(move child)
+        let lines = crew.acp.Lines.new()
+        let refused = try { let _ = turn(mut child, mut lines, "go", std.sys.Clock.now() + 20000000000)?; false } catch { TurnError.Refused => true, _ => ? }
+        assert refused
+    }
+}

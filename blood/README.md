@@ -42,7 +42,7 @@ Run them in this folder.
 
 - One namespace per file: `acp.blood` is `crew.acp`. There are no imports. Write the full path of another namespace's item, such as `crew.acp.call` or `std.json.Value.parse`.
 - Tests go in the sibling file `<name>_tests.blood` as `test "what it proves" { ... }` blocks.
-- `testdata/` holds test doubles. `testdata/replay-agent.mjs` replays a recorded ACP fixture from `../test/fixtures/acp/` over standard input and output.
+- `testdata/` holds test doubles. `testdata/replay-agent.mjs` replays a recorded ACP fixture from `../test/fixtures/acp/` over standard input and output. `testdata/pi-double.mjs` stands in for pi in RPC mode.
 - A bridge for one agent goes in `bridges/<agent>/`.
 
 ## Rules for port work
@@ -68,6 +68,9 @@ Each line is a compile error or a failed run from writing the first 11 tests.
 - **A test that times out leaves its child processes running** when they are in their own process group. After a timeout, look for them and stop them.
 - **`read_stdout_within` appends** to the buffer it is given, returns 0 at end of input and fails with `TimedOut`.
 - **`IoChild.abort` stops the whole process group**, not only the child.
+- **A bare number sometimes needs a type.** `let first = if a { 1 } else { 0 }` is refused as `untyped_literal`. Write `let first: u64 = ...`.
+- **There is no function to set a child's environment variable that the spike found.** Pass the value as an argument.
+- **In a Node test double, read standard input with a `line` handler**, not `for await`. A loop body that waits for the next line never gets it.
 
 ## Not known yet
 

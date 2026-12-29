@@ -1,0 +1,114 @@
+/// The pi bridge: crew drives pi over its RPC mode and answers the forwarder's questions.
+/// The forwarder is `bridges/pi/forwarder.ts`.
+namespace crew.pi
+
+/// The title the forwarder gives each question about a tool call.
+pub const ASK: str = "crew.tool_call"
+
+/// Why a turn ended without settling.
+@derive(Copy, std.Eq, std.Show)
+pub enum TurnError {
+    /// pi closed stdout before the turn settled.
+    Closed
+    /// pi refused the prompt command.
+    Refused
+}
+
+/// What one turn collected.
+pub struct Turn {
+    /// The assistant's text, joined from its `text_delta` updates.
+    text: str
+    /// Tool calls the forwarder asked about and crew allowed.
+    allowed: u64
+    /// Tool calls the forwarder asked about and crew refused.
+    blocked: u64
+    /// The sum of `message.usage.totalTokens` over the messages that ended in the turn.
+    /// pi 1.12.0 reports usage there; its `message_update` usage stayed 0 in a live run.
+    total_tokens: u64
+    /// Whether pi reported the run as aborted.
+    aborted: bool
+}
+
+/// The text of field `key` in `frame`, or `.None` when it is absent or not text.
+pub fn field(frame: std.json.Value, key: str) -> Option<str> {
+    let .Some(v) = frame.get_view(key) else { return .None }
+    v.as_str()
+}
+
+/// The reason to refuse the tool call in `question`, or `.None` to allow it.
+/// A stand-in for the read-only gate: it refuses a bash command that contains `touch`.
+pub fn refusal(question: std.json.Value) -> Option<str> {
+    let .Some(tool) = field(question, "tool") else { return .Some("the question names no tool") }
+    if tool != "bash" { return .None }
+    let .Some(input) = question.get_view("input") else { return .Some("the bash call has no input") }
+    let .Some(command) = field(input.to_owned(), "command") else { return .Some("the bash call has no command") }
+    if command.contains("touch") { return .Some("crew refuses this command in a read-only seat") }
+    .None
+}
+
+/// The text a `message_update` frame adds, or `.None` when it adds none.
+pub fn delta(frame: std.json.Value) -> Option<str> {
+    let .Some(event) = frame.get_view("assistantMessageEvent") else { return .None }
+    let .Some(kind) = event.get_view("type") else { return .None }
+    if kind.as_str() != .Some("text_delta") { return .None }
+    let .Some(text) = event.get_view("delta") else { return .None }
+    text.as_str()
+}
+
+/// `message.usage.totalTokens` of a `message_end` frame, or 0 when it carries none.
+pub fn message_tokens(frame: std.json.Value) -> u64 {
+    let .Some(message) = frame.get_view("message") else { return 0 }
+    let .Some(usage) = message.get_view("usage") else { return 0 }
+    let .Some(total) = usage.get_view("totalTokens") else { return 0 }
+    total.as_u64() ?? 0
+}
+
+/// Sends `message` as a prompt to a pi running in RPC mode with the forwarder loaded.
+/// Answers each forwarder question and reads events until pi settles or `deadline_ns` passes.
+pub fn turn(mut child: std.sys.IoChild, mut lines: crew.acp.Lines, message: str, deadline_ns: u64) -> Turn
+needs { std.sys.Clock }
+fails { std.sys.IoError, std.json.Bad, std.Malformed, TurnError } {
+    child.write_all("{\"id\":\"prompt\",\"type\":\"prompt\",\"message\":${std.json.encode(message)}}\n")?
+    let chunk = std.bytes.Bytes.new()
+    let t = Turn { text: "", allowed: 0, blocked: 0, total_tokens: 0, aborted: false }
+    loop {
+        while lines.pop() is .Some(line) {
+            let frame = std.json.Value.parse(line)?
+            let kind = field(frame, "type") ?? ""
+            if kind == "response" {
+                if frame.get_view("success") is .Some(ok) {
+                    if ok.as_bool() == .Some(false) { fail .Refused }
+                }
+            }
+            if kind == "extension_ui_request" && field(frame, "method") == .Some("input") {
+                let id = field(frame, "id") ?? ""
+                if field(frame, "title") == .Some(ASK) {
+                    let question = std.json.Value.parse(field(frame, "placeholder") ?? "")?
+                    let verdict = "{\"allow\":true}"
+                    if refusal(question) is .Some(why) {
+                        verdict = "{\"allow\":false,\"reason\":${std.json.encode(why)}}"
+                        t.blocked += 1
+                    } else {
+                        t.allowed += 1
+                    }
+                    child.write_all("{\"type\":\"extension_ui_response\",\"id\":${std.json.encode(id)},\"value\":${std.json.encode(verdict)}}\n")?
+                } else {
+                    child.write_all("{\"type\":\"extension_ui_response\",\"id\":${std.json.encode(id)},\"cancelled\":true}\n")?
+                }
+            }
+            if kind == "message_update" {
+                if delta(frame) is .Some(more) { t.text.push(more) }
+            }
+            if kind == "message_end" { t.total_tokens += message_tokens(frame) }
+            if kind == "agent_settled" {
+                if frame.get_view("aborted") is .Some(a) { t.aborted = a.as_bool() ?? false }
+                return t
+            }
+        }
+        let now = std.sys.Clock.now()
+        let left = if now < deadline_ns { deadline_ns - now } else { 0 }
+        chunk.clear()
+        if child.read_stdout_within(mut chunk, left)? == 0 { fail .Closed }
+        lines.feed(chunk)?
+    }
+}

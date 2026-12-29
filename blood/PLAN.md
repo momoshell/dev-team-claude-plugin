@@ -1,6 +1,6 @@
 # Crew in Blood: port plan
 
-**Status (2026-12-29).** Proposed. The spike in this folder is the only Blood code. No lane has started.
+**Status (2026-12-29).** Decisions D1 to D5 are closed and phase 0 is done. The spikes in this folder are the only Blood code. No lane has started. The work is tracked in epic #2940.
 
 This plan moves the crew runtime from Node to [Blood](https://blood-lang.org/) on the branch `integration/blood`. Node crew on `main` stays the runtime until the last phase.
 
@@ -13,7 +13,15 @@ Measured on macOS arm64 with Blood 0.0.26, on the base `18f12b9f` (v0.46.0).
 - The binary is 538 KB and links only the system library. It starts in 4.5 ms (mean of 20 runs) against 106 ms for `node bin/crew.mjs`.
 - `npm test` on this branch with the spike present: 1,324 pass, 0 fail, 1 skipped.
 
-Not measured: anything on Linux, a seat writing Blood, `pkg/verify`, and a live turn that spends tokens.
+Added in phase 0, same day:
+
+- CI on ubuntu installs Blood 0.0.26 by archive digest and runs the suite with the Blood tests in it. The first Linux run passed every Blood test of that commit, 11 of 11, the signal and process-group tests included.
+- The pi bridge works in a live pi 1.12.0 seat. The binary started pi in RPC mode with `bridges/pi/forwarder.ts`, allowed `echo`, refused `touch` (the file was not created), read the answer text and 2,402 tokens, and left no pi process. The turn took 6.8 s.
+- The forwarder asks through pi's own RPC extension request on the same pipe. No socket and no extra process are needed, so `acp-server.ts` and `acp-bridge.mjs` have no Blood counterpart.
+- pi reports token usage on `message_end`. Its `message_update` usage stayed 0 in the live run.
+- `blood test` now passes 16 of 16.
+
+Not measured: a seat writing Blood, `pkg/verify`, a changed tool result or a registered tool through the forwarder, and more than one live pi turn.
 
 ## Scope
 
@@ -51,7 +59,7 @@ The message list is a contract. It starts with what the board uses today and gro
 
 Bridges live under `blood/bridges/<agent>/`. The pi extensions today import 13 Node modules directly. With the forwarder none of them has to stay.
 
-Not built yet: the forwarder. Step 0.8 is its spike.
+The forwarder exists as a spike that gates one tool call (step 0.8). F12 makes it the seat's real gate.
 
 ## Rules for every lane
 
@@ -70,14 +78,14 @@ This repository's project record has an empty `proof` array, so lanes here are g
 
 | Step | Work | Done when |
 |---|---|---|
-| 0.1 | Commit the spike and this plan | On `origin/integration/blood` |
+| 0.1 | Commit the spike and this plan | Done |
 | 0.2 | Pin `toolchain: "0.0.26"` in `package.blood` | Done |
-| 0.3 | `test/blood.test.mjs` runs `blood check` and `blood test --format=json` in `blood/` with `BLOOD_NO_VERDICT_CACHE=1` | `npm test` fails on a failed, refused or missing Blood test, and fails when `blood` is not installed |
-| 0.4 | CI installs Blood 0.0.26 from the release archive and checks its SHA-256 | The workflow is green on ubuntu. This is the first Linux run |
-| 0.5 | A separate clone whose `origin/HEAD` points at `integration/blood` | `crew start --checkout <clone>` bases a lane on the branch. `crew start` reads the base from `origin/HEAD`, and a worktree shares that ref with the main checkout |
-| 0.6 | `blood/README.md`: the rules a seat needs before writing Blood, with the idioms the spike needed | A brief can cite it under `## Context` |
-| 0.7 | ADR for the port | Number taken from `docs/adr/README.md` at writing time |
-| 0.8 | pi bridge spike: Blood starts pi in RPC mode with a forwarder extension and answers its tool calls | In a real pi seat Blood refuses one Bash command, allows another and reads the turn's text and usage. The spike also chooses how the forwarder asks Blood: pi's RPC extension request on the same pipe, or a child process. If RPC mode cannot carry a seat turn, F12 keeps ACP inside pi and ports `acp-server.ts` as it is |
+| 0.3 | `test/blood.test.mjs` runs `blood check` and `blood test --format=json` in `blood/` with `BLOOD_NO_VERDICT_CACHE=1` | Done. Checked by hand: it fails with no toolchain, with one failing Blood test and with a package that does not compile |
+| 0.4 | CI installs Blood 0.0.26 from the release archive and checks its SHA-256 | Done. Green on ubuntu |
+| 0.5 | A separate clone whose `origin/HEAD` points at `integration/blood` | Set up at `~/Dev/dev-team-blood` on the laptop. `crew start` reads the base from `origin/HEAD`, and a worktree shares that ref with the main checkout. Not yet proven: the first lane shows whether its PR targets the branch |
+| 0.6 | `blood/README.md`: the rules a seat needs before writing Blood, with the idioms the spike needed | Done |
+| 0.7 | ADR for the port | Done: ADR-061, proposed. `main`'s register does not list the number until the branch merges |
+| 0.8 | pi bridge spike: Blood starts pi in RPC mode with a forwarder extension and answers its tool calls | Done, see the spike results. The forwarder asks over pi's RPC extension request |
 
 ## Features
 
@@ -120,7 +128,7 @@ Each row is one lane and one feature an operator can use end to end. Shared code
 | # | Feature | Replaces | Gate line |
 |---|---|---|---|
 | F11 | A claude seat turn: start, prompt, permission answers from the read-only gate, usage row, teardown with group proof | `acp/seat` (720), `acp-client` (371), `acp-permission` (235), `acp-signal` (576), `adapter-claude` (331), `acp/grants`, `acp/group-proof`, `hooks/shell-tokenizer` (459) | Each recorded claude fixture replays to the same session file rows as Node |
-| F12 | A pi seat turn through the pi bridge: Blood drives pi over its RPC mode, and the forwarder asks Blood for each permission answer. The other pi extensions load as they do today | `adapter-pi` (219), `pi/pi-child` (242), `pi/acp-bridge` (154), `acp-server.ts` (395) | A recorded pi turn replays to session file rows that Node `show` reads. One command is allowed or refused the same way in a claude seat and a pi seat |
+| F12 | A pi seat turn through the pi bridge: Blood drives pi over its RPC mode, and the forwarder asks Blood for each permission answer, as the phase 0 spike does (`pi.blood`). The other pi extensions load as they do today | `adapter-pi` (219), `pi/pi-child` (242), `pi/acp-bridge` (154), `acp-server.ts` (395) | A recorded pi turn replays to session file rows that Node `show` reads. One command is allowed or refused the same way in a claude seat and a pi seat |
 | F13 | A muse seat turn | `adapter-muse` (95), `mcp/crew-extras` | Same launch spec as Node |
 
 ### Phase 6: the lane loop
@@ -204,10 +212,10 @@ The project record sets `verificationBoundary` to `drill`. The operator session 
 
 ## Blind spots
 
-- Linux is unrun until step 0.4.
+- Linux has run in CI only.
 - No seat has written Blood. Models were not trained on it, and claude seats run with project instruction files disabled, so the brief must carry the rules.
 - `pkg/verify` is untried here.
 - Blood has no ready-made file watcher that was found. The event stream may have to check the journals on a timer.
-- The pi forwarder is unbuilt until step 0.8. Gating a pi tool call depends on it, because pi offers no other way to block one.
+- The pi forwarder has run one live turn. Gating a pi tool call depends on it, because pi offers no other way to block one. A changed tool result and a registered tool have not been tried through it.
 - A test that times out leaves the children it started running, when they are in their own process group.
 - Blood's ownership checker "still accepts some unsafe programs" (its `SECURITY.md`).

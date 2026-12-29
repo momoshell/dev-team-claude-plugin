@@ -90,24 +90,33 @@ fn alternatives(pattern: str) -> Option<Vec<str>> {
     .Some(out)
 }
 
+/// Where `pattern` has a whole `**` segment.
+fn globstars(pattern: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let parts = pattern.split("/")
+    for i in 0..parts.len() {
+        if parts[i] == "**" { out.push(i) }
+    }
+    out
+}
+
 /// Whether `file` matches `pattern` as Node's `matchesGlob` says, or `.None` for a pattern form this
 /// does not support: literal segments, `*` within a segment, a whole `**` segment and `{a,b}` do. Two
 /// `**` with a dot name are refused, because Node's answer then depends on where the name falls.
 pub fn glob(pattern: str, file: str) -> Option<bool> needs { std.sys.Fs } {
     if pattern.starts_with("!") || pattern.starts_with("#") { return .None }
     let .Some(choices) = alternatives(pattern) else { return .None }
-    // Node simplifies alternatives together, so a `**` in one can change what a dot name in another matches.
-    if choices.len() > 1 {
-        let globstar = false
-        let dotted = false
-        for choice in choices {
-            for part in choice.split("/") {
-                if part == "**" { globstar = true }
-                if part.starts_with(".") { dotted = true }
-            }
+    // Node simplifies alternatives together. Their answers stay separate only when every one has its
+    // `**` in the same places and none has a dot name beside one.
+    let dotted = false
+    let first = globstars(choices[0])
+    for choice in choices {
+        if globstars(choice) != first { return .None }
+        for part in choice.split("/") {
+            if part.starts_with(".") { dotted = true }
         }
-        if globstar && dotted { return .None }
     }
+    if choices.len() > 1 && dotted && first.len() > 0 { return .None }
     let hit = false
     for choice in choices {
         let .Some(one) = plain_glob(choice, file) else { return .None }

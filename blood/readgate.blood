@@ -198,7 +198,7 @@ pub fn sha256_hex(raw: [u8]) -> str {
 }
 
 /// JavaScript's `\s`.
-fn is_space(c: u32) -> bool {
+pub fn is_space(c: u32) -> bool {
     (c >= 9 && c <= 13) || c == 32 || c == 160 || c == 5760 || (c >= 8192 && c <= 8202) || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288 || c == 65279
 }
 
@@ -211,7 +211,7 @@ fn codes(s: str) -> Vec<u32> {
     out
 }
 
-fn utf8_len(c: u32) -> u64 {
+pub fn utf8_len(c: u32) -> u64 {
     if c < 128 { 1 } else if c < 2048 { 2 } else if c < 65536 { 3 } else { 4 }
 }
 

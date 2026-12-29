@@ -1,6 +1,6 @@
-/// A read-only view of lean lanes, `~/.crew/dt-<lane>/<lane>/{crew.json,task/...}`: what
-/// `crew lanes` and `crew wait` print or decide on, from `crew/lean-source.mjs`, and the archived
-/// copies `crew leftovers` reads. Nothing here writes or follows a path the lane's own files name.
+/// A read-only view of lean lanes, `~/.crew/dt-<lane>/<lane>/{crew.json,task/...}`: what the ported
+/// verbs print or decide on, from `crew/lean-source.mjs`. Nothing here writes or follows a path the
+/// lane's own files name.
 namespace crew.lane_source
 
 /// One lane as the two verbs see it.
@@ -42,10 +42,11 @@ pub fn Source.new(home: str, inbox: bool) -> Source {
     Source { root: std.path.join(home, ".crew"), archive: std.path.join(home, ".crew-journal-archive"), inbox, probes: Map.new() }
 }
 
-struct Found {
-    lane: str
-    dir: str
-    archived: bool
+/// The copy of a lane that answers for it.
+pub struct Found {
+    pub lane: str
+    pub dir: str
+    pub archived: bool
 }
 
 struct Copy {
@@ -162,12 +163,13 @@ fn lane_json(dir: str, file: str) -> Option<std.json.Value> needs { std.sys.Fs }
     crew.lane_core.read_value(path)
 }
 
-fn valid(lane: str, base: str, dir: str) -> bool needs { std.sys.Fs } {
-    if !crew.lane_core.is_dir(dir) || !crew.lane_core.within(base, dir) { return false }
-    let .Some(spec) = lane_json(dir, "task/lean.json") else { return false }
-    if !crew.lane_core.is(spec, "id", lane) { return false }
-    let .Some(crew_file) = lane_json(dir, "crew.json") else { return false }
-    members_ok(crew_file)
+/// The spec of the lane run in `dir`, or `.None` when the folder is not one.
+fn valid(lane: str, base: str, dir: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    if !crew.lane_core.is_dir(dir) || !crew.lane_core.within(base, dir) { return .None }
+    let .Some(spec) = lane_json(dir, "task/lean.json") else { return .None }
+    if !crew.lane_core.is(spec, "id", lane) { return .None }
+    let .Some(crew_file) = lane_json(dir, "crew.json") else { return .None }
+    if members_ok(crew_file) { .Some(spec) } else { .None }
 }
 
 /// The copy of `lane` that answers for it. `.None` for `archive_names` looks at the live copy only.
@@ -180,9 +182,19 @@ fn resolve_in(s: Source, lane: str, archive_names: Option<Vec<str>>) -> Option<F
         copies.push(Copy { base: s.root.clone(), dir: std.path.join(std.path.join(s.root, "dt-$lane"), lane), archived: false })
     }
     for copy in copies {
-        if valid(lane, copy.base, copy.dir) { return .Some(Found { lane: lane.clone(), dir: copy.dir.clone(), archived: copy.archived }) }
+        if valid(lane, copy.base, copy.dir) is .Some(_) { return .Some(Found { lane: lane.clone(), dir: copy.dir.clone(), archived: copy.archived }) }
     }
     .None
+}
+
+/// Whether `lane` is a lean lane slug.
+pub fn is_lane(lane: str) -> bool {
+    name_like(lane, false)
+}
+
+/// The copy of `lane` a verb that takes a lane name acts on: the live one, else an archived one.
+pub fn resolve(s: Source, lane: str) -> Option<Found> needs { std.sys.Fs } {
+    resolve_in(s, lane, .Some(crew.lane_core.dirs(s.archive)))
 }
 
 /// Why a lane root could not be listed.
@@ -216,20 +228,66 @@ fn add_name(mut names: Vec<str>, folder: str) {
     if name_like(lane, false) && !names.contains(lane) { names.push(lane) }
 }
 
+/// The names of every lane in either root, and the folders of the archive root.
+struct Names {
+    lanes: Vec<str>
+    archive: Vec<str>
+}
+
+/// The archive root is listed first, so its failure is the one reported.
+fn all_names(s: Source) -> Names needs { std.sys.Fs } fails { Unreadable } {
+    let archive_names = lane_names(s.archive)?
+    let names: Vec<str> = []
+    for entry in lane_names(s.root)? {
+        add_name(mut names, entry)
+    }
+    for entry in archive_names {
+        add_name(mut names, without_archive(entry))
+    }
+    names.sort()
+    Names { lanes: names, archive: archive_names }
+}
+
+/// One run of a lane as `crew steps` reads it.
+pub struct AnyRun {
+    pub lane: str
+    pub dir: str
+    pub archived: bool
+    pub spec: std.json.Value
+}
+
+fn real_path(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.resolve(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// Every valid run of every lane, each folder once.
+pub fn all_runs(s: Source) -> Vec<AnyRun> needs { std.sys.Fs } fails { Unreadable } {
+    let names = all_names(s)?
+    let seen: Vec<str> = []
+    let out: Vec<AnyRun> = []
+    for lane in names.lanes {
+        if !name_like(lane.clone(), false) { continue }
+        for copy in candidates(s, lane, names.archive, true) {
+            let .Some(spec) = valid(lane, copy.base, copy.dir) else { continue }
+            let .Some(real) = real_path(copy.dir) else { continue }
+            if seen.contains(real) { continue }
+            seen.push(real.clone())
+            out.push(AnyRun { lane: lane.clone(), dir: copy.dir.clone(), archived: copy.archived, spec })
+        }
+    }
+    out
+}
+
 /// An archived copy of a lane, whatever it holds. `path` is `dir` with its links followed.
 pub struct Archived {
     pub lane: str
     pub dir: str
     pub path: str
     pub tier: Option<str>
-}
-
-fn real(path: str) -> Option<str> needs { std.sys.Fs } {
-    try {
-        .Some(std.sys.Fs.resolve(path)?)
-    } catch {
-        std.sys.IoError { .. } => .None,
-    }
 }
 
 /// The tier of the lane's spec, which an archive may lack.
@@ -248,24 +306,16 @@ fn spec_tier(path: str, lane: str) -> Option<str> needs { std.sys.Fs } {
 
 /// Every distinct archived copy, with or without a spec or members.
 pub fn archived_copies(s: Source) -> Vec<Archived> needs { std.sys.Fs } fails { Unreadable } {
-    let archive_names = lane_names(s.archive)?
-    let names: Vec<str> = []
-    for entry in lane_names(s.root)? {
-        add_name(mut names, entry)
-    }
-    for entry in archive_names {
-        add_name(mut names, without_archive(entry))
-    }
-    names.sort()
+    let names = all_names(s)?
     let seen: Vec<str> = []
-    for lane in names {
-        if real(std.path.join(std.path.join(s.root, "dt-$lane"), lane)) is .Some(live) { seen.push(live) }
+    for lane in names.lanes {
+        if real_path(std.path.join(std.path.join(s.root, "dt-$lane"), lane)) is .Some(live) { seen.push(live) }
     }
     let out: Vec<Archived> = []
-    for lane in names {
-        for copy in candidates(s, lane, archive_names, false) {
+    for lane in names.lanes {
+        for copy in candidates(s, lane, names.archive, false) {
             if !copy.archived || !crew.lane_core.is_dir(copy.dir) || !crew.lane_core.within(copy.base, copy.dir) { continue }
-            let .Some(path) = real(copy.dir) else { continue }
+            let .Some(path) = real_path(copy.dir) else { continue }
             if seen.contains(path) { continue }
             seen.push(path.clone())
             let tier = spec_tier(path, lane)
@@ -279,17 +329,9 @@ pub fn archived_copies(s: Source) -> Vec<Archived> needs { std.sys.Fs } fails { 
 pub fn list(mut s: Source, all: bool) -> Vec<Run> needs { std.sys.Fs, crew.run_pid.ProbeIo } fails { Unreadable } {
     let found: Vec<Found> = []
     if all {
-        let archive_names = lane_names(s.archive)?
-        let names: Vec<str> = []
-        for entry in lane_names(s.root)? {
-            add_name(mut names, entry)
-        }
-        for entry in archive_names {
-            add_name(mut names, without_archive(entry))
-        }
-        names.sort()
-        for lane in names {
-            if resolve_in(s, lane, .Some(archive_names.clone())) is .Some(one) { found.push(one) }
+        let names = all_names(s)?
+        for lane in names.lanes {
+            if resolve_in(s, lane, .Some(names.archive.clone())) is .Some(one) { found.push(one) }
         }
     } else {
         for entry in lane_names(s.root)? {
@@ -311,7 +353,7 @@ pub fn named(mut s: Source, lane: str) -> Option<Run> needs { std.sys.Fs, crew.r
     let run = if read_live(mut s, lane) is .Some(live) {
         live
     } else {
-        let .Some(found) = resolve_in(s, lane, .Some(crew.lane_core.dirs(s.archive))) else { return .None }
+        let .Some(found) = resolve(s, lane) else { return .None }
         summarize(mut s, found)
     }
     with_pause(s, mut run)
@@ -813,25 +855,28 @@ fn is_invocation(name: str) -> bool {
     true
 }
 
-/// Whether a pause was asked of the invocation the live process in `run.pid` owns.
-fn pause_asked(task: str) -> bool needs { std.sys.Fs, crew.run_pid.ProbeIo } {
-    let .Some(record) = record_at(std.path.join(task, "run.pid")) else { return false }
-    if crew.run_pid.probe(record) != .Some(true) { return false }
+/// The folder of the invocation the live process in `run.pid` owns, only while that process is
+/// proven alive.
+pub fn live_invocation(task: str) -> Option<str> needs { std.sys.Fs, crew.run_pid.ProbeIo } {
+    let .Some(record) = record_at(std.path.join(task, "run.pid")) else { return .None }
+    if crew.run_pid.probe(record) != .Some(true) { return .None }
     for name in crew.lane_core.dirs(task) {
         if !is_invocation(name) { continue }
         let dir = std.path.join(task, name)
         let .Some(owner) = crew.lane_core.read_value(std.path.join(dir, "invocation.json")) else { continue }
         if crew.lane_core.safe_uint(owner, "pid") != .Some(record.pid) { continue }
-        return !absent(std.path.join(dir, "request"))
+        return .Some(dir)
     }
-    false
+    .None
 }
 
 /// Not only running lanes: a resumed run is live before it journals its first stage.
 fn with_pause(s: Source, mut run: Run) needs { std.sys.Fs, crew.run_pid.ProbeIo } {
     if run.archived { return }
     // A live row whose copy just left is not answered from the archive.
-    if resolve_in(s, run.lane, .Some(crew.lane_core.dirs(s.archive))) is .Some(found) && !found.archived {
-        run.pause_requested = pause_asked(std.path.join(found.dir, "task"))
+    if resolve(s, run.lane) is .Some(found) && !found.archived {
+        if live_invocation(std.path.join(found.dir, "task")) is .Some(dir) {
+            run.pause_requested = !absent(std.path.join(dir, "request"))
+        }
     }
 }

@@ -1,0 +1,706 @@
+namespace crew.record_pr
+
+const URL1: str = "https://github.com/o/r/pull/12"
+const DEAD: str = "999999999\n"
+
+const START: str = r#"{"event":"stage-start","stage":"build"}"#
+const STOP: str = r#"{"event":"verdict","stage":"build","status":"stopped","reason":"x"}"#
+const END: str = r#"{"event":"stage-end","stage":"build"}"#
+const ABANDON: str = r#"{"event":"finish-decision","choice":"abandon"}"#
+const READY: str = r#"{"event":"finish-ready","stage":null,"at":2,"status":"ready-for-operator"}"#
+const DONE: str = r#"{"event":"verdict","stage":null,"status":"done","reason":null}"#
+const PUBLISH: str = r#"{"event":"stage-end","stage":"publish","outcome":{"status":"green","pr":{"number":73,"url":"https://github.com/o/r/pull/73"}}}"#
+const REVIEWED: str = r#"{"event":"verdict","status":"reviewed","role":"tech-lead","verdict":"pass","findings":[]}"#
+
+fn lines(rows: Vec<str>) -> str {
+    "${std.text.join(rows, "\n")}\n"
+}
+
+fn stopped_text() -> str {
+    lines([START, STOP, END].to_vec())
+}
+
+/// A lane under `root` with the folder `outer/leaf`, returning its task folder.
+fn put_at(root: str, outer: str, leaf: str, lane: str, text: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let task = "$root/$outer/$leaf/task"
+    std.sys.Fs.make_dir_all(task)?
+    std.sys.write_text("$task/../crew.json", r#"{"members":{"planner":{"agent":"pi"}}}"#)?
+    std.sys.write_text("$task/lean.json", "{\"id\":\"$lane\"}")?
+    std.sys.write_text("$task/journal.jsonl", text)?
+    task
+}
+
+fn put(home: str, lane: str, text: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    put_at("$home/.crew", "dt-$lane", lane, lane, text)?
+}
+
+fn text_of(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    crew.lane_core.read_lossy(path)?
+}
+
+/// Runs the Blood verb, returning its exit code, stdout and stderr.
+fn blood(lane: str, url: str) -> (u8, str, str)
+needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Stdio.CaptureControl, crew.run_pid.ProbeIo, crew.run_died.WriteIo }
+fails { std.Malformed } {
+    std.sys.Stdio.CaptureControl.clear_stdout()
+    std.sys.Stdio.CaptureControl.clear_stderr()
+    let code = run([lane.clone(), "--pr", url.clone()].to_vec())
+    (code, std.sys.Stdio.CaptureControl.stdout_text()?, std.sys.Stdio.CaptureControl.stderr_text()?)
+}
+
+fn node_command(home: str, args: Vec<str>) -> std.sys.Command needs { std.sys.Env } {
+    let cmd = std.sys.command("node")
+    for arg in args {
+        std.sys.arg(mut cmd, arg.clone())
+    }
+    let env: Vec<str> = ["HOME=$home"].to_vec()
+    for (key, value) in std.sys.Env.vars() {
+        // `CREW_HOME` would run the Node verbs of another checkout.
+        if key != "CREW_HOME" && key != "HOME" { env.push("$key=$value") }
+    }
+    cmd.env = .Some(env)
+    cmd
+}
+
+fn leading_digits(s: str) -> u64 {
+    let at: u64 = 0
+    while at < s.len() && std.text.is_ascii_digit(s.byte(at)) {
+        at += 1
+    }
+    at
+}
+
+fn number(s: str) -> i64 {
+    try { std.num.parse_i64(s[0..leading_digits(s)].clone())? } catch {
+        std.Malformed { .. } => -1,
+        std.Overflow { .. } => -1,
+    }
+}
+
+/// `text` with the times the command measured taken out. `unattributedMs` becomes the discovery
+/// time less itself, which is the last row's time.
+fn masked(text: str) -> str {
+    let out = text.clone()
+    for marker in [r#""reason":"run-died","at":"#, r#""actor":"operator","at":"#] {
+        let parts = out.split(marker)
+        out = parts[0].clone()
+        for i in 1..parts.len() {
+            let tail = parts[i].clone()
+            let at = number(tail)
+            let rest = tail[leading_digits(tail)..tail.len()].clone()
+            let measured = rest.split(r#""unattributedMs":"#)
+            if measured.len() == 2 && leading_digits(measured[1].clone()) > 0 {
+                let value = measured[1].clone()
+                rest = "${measured[0]}\"unattributedMs\":T-${at - number(value)}${value[leading_digits(value)..value.len()]}"
+            }
+            out = "$out${marker}T$rest"
+        }
+    }
+    out
+}
+
+struct Case {
+    name: str
+    text: str
+    pid: str
+    claim: str
+    claim_at: u64
+    url: str
+}
+
+fn case(name: str, rows: Vec<str>, pid: str) -> Case {
+    Case { name: name.clone(), text: lines(rows), pid: pid.clone(), claim: "", claim_at: 1, url: URL1 }
+}
+
+fn raw(name: str, text: str, url: str) -> Case {
+    Case { name: name.clone(), text: text.clone(), pid: "", claim: "", claim_at: 1, url: url.clone() }
+}
+
+/// Every branch of the output and of the rows appended.
+fn branches(own: str) -> Vec<Case> {
+    let live = "$own\n"
+    let finding = r#"{"event":"verdict","status":"reviewed","verdict":"changes-needed","findings":[{"severity":"must-fix","location":"a\u001b.js:1","summary":" bad\u2028 é "},{"severity":"should-fix","location":"b","summary":"c"},{"severity":"consider","location":"d","summary":"e"},{"severity":"nit","location":"d","summary":"e"}]}"#
+    let done_row = [START, PUBLISH, DONE].to_vec()
+    let held = case("claim-live", [START, STOP].to_vec(), "")
+    held.claim = live.clone()
+    let stale = case("claim-dead", [START, STOP].to_vec(), "")
+    stale.claim = DEAD
+    let torn = case("claim-torn", [START, STOP].to_vec(), "")
+    torn.claim = "?"
+    let tail_claim = case("tail-claim", [START].to_vec(), DEAD)
+    tail_claim.claim = live.clone()
+    let wrong = case("done-wrong-url", done_row.clone(), "")
+    let right = case("done-right-url", done_row.clone(), "")
+    right.url = "https://github.com/o/r/pull/73"
+    // The right URL, so only the live owner or the live claim can refuse.
+    let done_live = case("done-live", done_row.clone(), live)
+    done_live.url = right.url.clone()
+    let done_held = case("done-claim-live", done_row.clone(), "")
+    done_held.url = right.url.clone()
+    // The verdict is row 2.
+    done_held.claim = live.clone()
+    done_held.claim_at = 2
+    let out: Vec<Case> = [
+        case("stopped", [START, STOP, END].to_vec(), ""),
+        raw("no-newline", "$START\n$STOP", URL1),
+        raw("blank-lines", "\n$START\r\n  \n$STOP\n\n", URL1),
+        case("open", [START].to_vec(), ""),
+        case("open-live", [START].to_vec(), live),
+        case("open-unknown", [START].to_vec(), "$own linux=unknown\n"),
+        case("open-bad-pid", [START].to_vec(), "x\n"),
+        case("reviewed", [r#"{"event":"verdict","status":"reviewed"}"#].to_vec(), ""),
+        raw("empty", "", URL1),
+        raw("malformed", "$STOP\n{torn\n", URL1),
+        raw("scalar", "$STOP\n3\n", URL1),
+        raw("null", "$STOP\nnull\n", URL1),
+        case("stateless-only", [END].to_vec(), ""),
+        case("abandoned", [START, STOP, ABANDON].to_vec(), ""),
+        case("abandoned-dead", [START, ABANDON].to_vec(), DEAD),
+        case("has-pr", [r#"{"event":"pr"}"#, STOP].to_vec(), ""),
+        case("ready", [STOP, READY].to_vec(), ""),
+        case("ready-dead", [STOP, READY].to_vec(), "999999999 1000\n"),
+        case("ready-live", [STOP, READY].to_vec(), live),
+        case("ready-unknown", [STOP, READY].to_vec(), "$own linux=unknown\n"),
+        case("ready-bad-pid", [STOP, READY].to_vec(), "x\n"),
+        wrong,
+        right,
+        case("done-unpublished", [START, DONE].to_vec(), ""),
+        done_live,
+        done_held,
+        case("done-unsafe-url", [r#"{"event":"stage-end","stage":"publish","outcome":{"status":"green","pr":{"url":"nope"}}}"#, DONE].to_vec(), ""),
+        case("stopped-live", [START, STOP].to_vec(), live),
+        held,
+        stale,
+        torn,
+        tail_claim,
+        case("died", [START].to_vec(), DEAD),
+        case("died-times", [r#"{"event":"seat-turn","stage":"build","role":"builder","at":"2026-12-29T10:00:00.250+01:00"}"#].to_vec(), "999999999 1000 rebase linux=01234567-89ab-cdef-0123-456789abcdef:7\n"),
+        case("died-number", [r#"{"event":"run-start","stage":7,"role":"b\u2028\u007f\u0001","at":1.5e3}"#].to_vec(), "999999999 linux=unknown\n"),
+        case("died-fraction", [r#"{"event":"run-start","at":1000.5}"#].to_vec(), DEAD),
+        case("died-bad-time", [r#"{"event":"run-start","at":"2026-02-30"}"#].to_vec(), DEAD),
+        case("died-bool-time", [r#"{"event":"run-start","at":true}"#].to_vec(), DEAD),
+        case("died-null-time", [r#"{"event":"run-start","at":null}"#].to_vec(), DEAD),
+        case("died-future", [r#"{"event":"run-start","at":8000000000000000}"#].to_vec(), DEAD),
+        case("died-then-refuses", [r#"{"event":"pr","awaitingCi":true}"#].to_vec(), DEAD),
+        raw("died-no-newline", START, URL1),
+        case("review-both", [START, r#"{"event":"review-reused","role":"reviewer"}"#, finding, REVIEWED, STOP].to_vec(), ""),
+        case("review-lone-lead", [START, REVIEWED, STOP].to_vec(), ""),
+        case("review-before-build", [REVIEWED, START, STOP].to_vec(), ""),
+        case("review-malformed", [r#"{"event":"verdict","status":"reviewed","role":"other","findings":[{}]}"#, r#"{"event":"verdict","status":"reviewed","verdict":"pass"}"#, STOP].to_vec(), ""),
+    ].to_vec()
+    for url in ["http://github.com/o/r/pull/1", "https://github.com/o/r/pull/0", "https://github.com/o/r/pull/1/files", "https://github.com/o/r/pull/99999999999999999999", "https://github.com/o/r/pull/9007199254740993", "https://evil.example/o/r/pull/1", "https://github.com/../r/pull/12", "https://github.com/o/./pull/12", "https://github.com/o/../pull/12"] {
+        out.push(raw("bad-url", stopped_text(), url.clone()))
+    }
+    out
+}
+
+/// The lane's journal and the names in its task folder.
+fn left(task: str) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let journal = if std.sys.Fs.exists("$task/journal.jsonl")? { text_of("$task/journal.jsonl")? } else { "" }
+    (masked(journal), std.text.join(crew.lane_core.sorted_names(task)?, ","))
+}
+
+fn arrange(home: str, one: Case) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists("$home/.crew/dt-${one.name}")? { std.sys.Fs.remove_tree("$home/.crew/dt-${one.name}")? }
+    let task = put(home, one.name, one.text)?
+    if one.pid != "" { std.sys.write_text("$task/run.pid", one.pid)? }
+    if one.claim != "" {
+        // The stop is row 1; a dead tail claims the index after its one row.
+        std.sys.write_text("$task/finish-${one.claim_at}.claim", one.claim)?
+    }
+    task
+}
+
+test "crew record-pr matches Node output and journal bytes" {
+    let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
+    defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
+    let home = std.test.TempDir.path(dir).clone()
+    let env = provide { std.sys.SystemEnv } { std.sys.EnvMap.set(std.sys.Env.snapshot(), "HOME", home)? }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, std.os.Libc, crew.run_pid.ProbeIo.Live, crew.run_died.WriteIo.Live } {
+        let cases = branches("${std.sys.Process.pid()}")
+        for i in 0..cases.len() {
+            let name = cases[i].name.clone()
+            let url = cases[i].url.clone()
+            let task = arrange(home, cases[i])?
+            let node = std.sys.Process.run_status(node_command(home, ["../bin/crew.mjs", "record-pr", name.clone(), "--pr", url.clone()].to_vec()))?
+            let want = left(task)?
+            let _ = arrange(home, cases[i])?
+            let got = blood(name, url)?
+            assert node.status is .Code
+            if node.status is .Code { code: status } { assert got.0 == status }
+            assert got.1 == node.stdout
+            assert got.2 == node.stderr
+            let after = left(task)?
+            assert after.0 == want.0
+            assert after.1 == want.1
+        }
+        // Refusals that need a changed layout: each leaves the outside file as it was.
+        std.sys.write_text("$home/outside.jsonl", stopped_text())?
+        for (lane, change) in [("escaped", "ln -sf \"$$0/outside.jsonl\" journal.jsonl"), ("gone", "rm journal.jsonl"), ("folder", "rm journal.jsonl; mkdir journal.jsonl"), ("linked-pid", "ln -s journal.jsonl run.pid"), ("nameless", "rm lean.json")] {
+            let task = put(home, lane, lines([STOP, READY].to_vec()))?
+            let shell = std.sys.command("sh")
+            std.sys.arg(mut shell, "-c")
+            std.sys.arg(mut shell, "cd \"$$1\" && $change")
+            std.sys.arg(mut shell, "$home")
+            std.sys.arg(mut shell, "$task")
+            let _ = std.sys.Process.run_status(shell)?
+            let node = std.sys.Process.run_status(node_command(home, ["../bin/crew.mjs", "record-pr", lane.clone(), "--pr", URL1].to_vec()))?
+            let got = blood(lane.clone(), URL1)?
+            assert got.0 == 1
+            assert got.2 == node.stderr
+        }
+        for args in [["Bad_Lane", "--pr", URL1].to_vec(), ["missing", "--pr", URL1].to_vec(), ["a"].to_vec(), ["a", "--pr"].to_vec(), ["a", "--pr", URL1, "x"].to_vec(), ["a", "--bogus", URL1].to_vec(), ["-x", "--pr", URL1].to_vec()] {
+            let argv: Vec<str> = ["../bin/crew.mjs", "record-pr"].to_vec()
+            for arg in args {
+                argv.push(arg.clone())
+            }
+            let node = std.sys.Process.run_status(node_command(home, argv))?
+            std.sys.Stdio.CaptureControl.clear_stderr()
+            let code = run(args.clone())
+            assert node.status is .Code
+            if node.status is .Code { code: status } { assert code == status }
+            assert std.sys.Stdio.CaptureControl.stderr_text()? == node.stderr
+        }
+    }
+}
+
+/// The exit code and stderr for a lane holding `rows`, and the rows it appended.
+fn outcome(home: str, lane: str, rows: Vec<str>, pid: str) -> (u8, str, str)
+needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Stdio.CaptureControl, crew.run_pid.ProbeIo, crew.run_died.WriteIo }
+fails { std.sys.IoError, std.Malformed } {
+    let task = put(home, lane, lines(rows.clone()))?
+    if pid != "" { std.sys.write_text("$task/run.pid", pid)? }
+    let got = blood(lane, URL1)?
+    let after = text_of("$task/journal.jsonl")?
+    assert after.starts_with(lines(rows))
+    (got.0, got.2, after[lines(rows).len()..after.len()].clone())
+}
+
+test "record-pr names an abandoned lane as abandoned, not as not stopped (S3-9)" {
+    let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
+    defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
+    let home = std.test.TempDir.path(dir).clone()
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone())])?), std.sys.Stdio.Capture, std.os.Libc, crew.run_pid.ProbeIo.Live, crew.run_died.WriteIo.Live } {
+        let got = outcome(home, "abandoned", [START, STOP, END, ABANDON].to_vec(), "")?
+        assert got.0 == 1 && got.2 == ""
+        assert got.1.contains("crew finish --abandon") && !got.1.contains("not stopped")
+    }
+}
+
+test "HF1 appends exactly one operator pr row after the original bytes, live and archived" {
+    let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
+    defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
+    let home = std.test.TempDir.path(dir).clone()
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone())])?), std.sys.Stdio.Capture, std.os.Libc, crew.run_pid.ProbeIo.Live, crew.run_died.WriteIo.Live } {
+        let live = put(home, "a", stopped_text())?
+        let sibling = put_at("$home/.crew", "dt-b", "b.archive-2026-10-01", "b", stopped_text())?
+        let archived = put_at("$home/.crew-journal-archive", "dt-c", "c", "c", lines([START, REVIEWED, STOP, END].to_vec()))?
+        let bare = put(home, "d", "$START\n$STOP")?
+        let ready = put(home, "ready", lines([STOP, READY].to_vec()))?
+        std.sys.write_text("$ready/run.pid", "999999999 1000\n")?
+        for (lane, task) in [("a", live), ("b", sibling), ("c", archived), ("d", bare), ("ready", ready)] {
+            let before = text_of("$task/journal.jsonl")?
+            let got = blood(lane.clone(), URL1)?
+            assert got.0 == 0
+            if lane == "c" { assert got.1.contains("c: last review: tech-lead pass; no fresh reviewer verdict\n") && got.1.contains("(archived lane)") }
+            let after = text_of("$task/journal.jsonl")?
+            assert after.starts_with(before)
+            let added = after[before.len()..after.len()].trim().clone()
+            assert !added.contains("\n") && after.ends_with("\n")
+            assert added.starts_with("{\"event\":\"pr\",\"lane\":\"$lane\",\"stage\":\"operator\",\"actor\":\"operator\",\"at\":")
+            assert added.ends_with(",\"pr\":{\"number\":12,\"url\":\"$URL1\"}}")
+        }
+        let source = crew.lane_source.Source.new(home, false)
+        let listed = crew.lane_source.named(mut source, "ready")
+        assert listed is .Some(run) && run.status == "done" && run.pr_url.as_str() == .Some(URL1)
+    }
+}
+
+test "HF1 refuses open, reviewed, empty, torn, non-lean, missing lanes and bad arguments without writing" {
+    let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
+    defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
+    let home = std.test.TempDir.path(dir).clone()
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone())])?), std.sys.Stdio.Capture, std.os.Libc, crew.run_pid.ProbeIo.Live, crew.run_died.WriteIo.Live } {
+        for (lane, text) in [("open", "$START\n"), ("reviewed", "{\"event\":\"verdict\",\"status\":\"reviewed\"}\n"), ("empty", ""), ("torn", "${stopped_text()}{torn\n"), ("scalar", "${stopped_text()}3\n"), ("esc", stopped_text())] {
+            let task = put(home, lane.clone(), text.clone())?
+            if lane == "esc" {
+                std.sys.write_text("$home/outside.jsonl", text.clone())?
+                std.sys.Fs.remove("$task/journal.jsonl")?
+                std.sys.Fs.symlink("$home/outside.jsonl", "$task/journal.jsonl")?
+            }
+            let got = blood(lane.clone(), URL1)?
+            assert got.0 == 1
+            if lane == "torn" { assert got.2 == "crew record-pr: task journal has a malformed row; refusing to append\n" }
+            if lane == "scalar" { assert got.2 == "crew record-pr: task journal has a non-object row; refusing to append\n" }
+            assert text_of("$task/journal.jsonl")? == text
+        }
+        assert blood("missing", URL1)?.0 == 1
+        assert parse_url("https://github.com/o/../pull/12") is .None
+        assert run(["open"].to_vec()) == 2
+    }
+}
+
+test "HF1 an append failure is nonzero and the journal is unchanged" {
+    let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
+    defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
+    let home = std.test.TempDir.path(dir).clone()
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone())])?), std.sys.Stdio.Capture, crew.run_pid.ProbeIo.Live, WriteIo.Scripted(home.clone()) } {
+        let task = put(home, "a", stopped_text())?
+        std.sys.write_text("$home/fail-append", "1")?
+        let got = blood("a", URL1)?
+        assert got.0 == 1
+        assert got.2 == "crew record-pr: could not append to the task journal: EIO\n"
+        assert text_of("$task/journal.jsonl")? == stopped_text()
+        assert crew.lane_core.sorted_names(task)?.len() == 2
+    }
+}
+
+test "HF3 refuses any lane that already records a pr, whoever wrote it and wherever it sits" {
+    let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
+    defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
+    let home = std.test.TempDir.path(dir).clone()
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone())])?), std.sys.Stdio.Capture, std.os.Libc, crew.run_pid.ProbeIo.Live, crew.run_died.WriteIo.Live } {
+        assert blood("ctl", URL1)?.0 == 1
+        let control = put(home, "ctl", stopped_text())?
+        assert blood("ctl", URL1)?.0 == 0
+        let once = text_of("$control/journal.jsonl")?
+        let second = blood("ctl", URL1)?
+        assert second.0 == 1 && second.2.contains("already records")
+        assert text_of("$control/journal.jsonl")? == once
+        let n: u64 = 0
+        for actor in ["", ",\"actor\":\"loop\"", ",\"actor\":\"operator\""] {
+            let row = "{\"event\":\"pr\",\"pr\":{\"number\":3,\"url\":\"https://github.com/o/r/pull/3\"}$actor}"
+            for rows in [[START, STOP, END, row.clone()].to_vec(), [row.clone(), START, STOP, END].to_vec()] {
+                let got = outcome(home, "p$n", rows.clone(), "")?
+                assert got.0 == 1 && got.2 == ""
+                n += 1
+            }
+        }
+    }
+}
+
+fn joined(before: Vec<str>, after: Vec<str>) -> Vec<str> {
+    let out = before.clone()
+    for row in after {
+        out.push(row.clone())
+    }
+    out
+}
+
+/// `before`, the decision to return anchored at its end, and `after`. `late` writes it last.
+fn after_return(before: Vec<str>, after: Vec<str>, late: bool) -> Vec<str> {
+    let row = "{\"event\":\"finish-decision\",\"choice\":\"return\",\"launchedAt\":${before.len()}}"
+    let out = before.clone()
+    if !late { out.push(row.clone()) }
+    for one in after {
+        out.push(one.clone())
+    }
+    if late { out.push(row) }
+    out
+}
+
+/// The histories of `crew/journal-endings.test.mjs` with what `record-pr` does with each: `has-pr`,
+/// `append`, `not-stopped` or `abandoned`. `pid` is `dead`, `live` or nothing.
+const E_RUN_START: str = r#"{"event":"run-start","stage":null}"#
+const E_TURN: str = r#"{"event":"seat-turn","stage":"build","role":"builder"}"#
+const E_STOP: str = r#"{"event":"verdict","stage":"build","status":"stopped","reason":"seat-escalated"}"#
+const E_END: str = r#"{"event":"stage-end","stage":"build"}"#
+const E_PLAN: str = r#"{"event":"stage-start","stage":"plan"}"#
+const E_PR: str = r#"{"event":"pr","stage":null,"pr":{"number":73,"url":"https://github.com/o/r/pull/73"}}"#
+const E_PUBLISH_START: str = r#"{"event":"stage-start","stage":"publish"}"#
+const E_PUBLISH_END: str = r#"{"event":"stage-end","stage":"publish"}"#
+const E_CI: str = r#"{"event":"stage-start","stage":"ci"}"#
+const E_CHECK: str = r#"{"event":"check","stage":"ci","check":"ci","action":"wait"}"#
+const E_CI_END: str = r#"{"event":"stage-end","stage":"ci"}"#
+const E_ACCEPT: str = r#"{"event":"finish-decision","choice":"accept"}"#
+const E_REVIEW: str = r#"{"event":"stage-start","stage":"review"}"#
+const E_REVIEW_END: str = r#"{"event":"stage-end","stage":"review"}"#
+const E_OPERATOR: str = r#"{"event":"pr","stage":"operator","actor":"operator"}"#
+const E_BASE: str = r#"{"event":"check","check":"base-ci","state":"green"}"#
+const E_CAPTURE: str = r#"{"event":"closeout-checkpoint"}"#
+const E_NOTIFY: str = r#"{"event":"run-end-command"}"#
+
+fn endings() -> Vec<(str, Vec<str>, str, str)> {
+    let plan_stop = [E_RUN_START, E_PLAN, r#"{"event":"verdict","stage":"plan","status":"stopped","reason":"seat-escalated"}"#, r#"{"event":"stage-end","stage":"plan"}"#].to_vec()
+    let open = [E_RUN_START, START].to_vec()
+    let stopped = [E_RUN_START, START, E_STOP, E_END].to_vec()
+    let published = [E_RUN_START, START, E_END, E_PUBLISH_START, E_PUBLISH_END, E_PR].to_vec()
+    let awaiting = [E_RUN_START, START, E_END, E_PUBLISH_START, E_PUBLISH_END, r#"{"event":"pr","stage":null,"awaitingCi":true}"#, E_CI, r#"{"event":"ci-progress","stage":"ci"}"#].to_vec()
+    let ready: Vec<str> = [E_RUN_START, START, E_STOP, E_END, E_RUN_START, r#"{"event":"stage-start","stage":"rebase"}"#, r#"{"event":"stage-end","stage":"rebase"}"#, READY].to_vec()
+    let republish = [E_RUN_START, E_PUBLISH_START, E_PUBLISH_END, E_PR].to_vec()
+    let reready = [E_RUN_START, E_REVIEW, E_REVIEW_END, READY].to_vec()
+    let restop = [E_RUN_START, E_REVIEW, r#"{"event":"verdict","stage":"review","status":"stopped","reason":"lead-escalated"}"#, E_REVIEW_END].to_vec()
+    let suite = [E_RUN_START, r#"{"event":"stage-start","stage":"suite"}"#, E_REVIEW, r#"{"event":"verdict","stage":"review","status":"stopped","reason":"seat-escalated"}"#, E_REVIEW_END, r#"{"event":"check","stage":"suite","check":"suite"}"#, r#"{"event":"stage-end","stage":"suite"}"#].to_vec()
+
+    let none: Vec<str> = []
+    [
+        ("lane-mode publication", published.clone(), "", "has-pr"),
+        ("CI-mode done", joined(awaiting.clone(), [E_CHECK, E_CI_END, DONE].to_vec()), "", "has-pr"),
+        ("stopped before publication with in-flight check", suite.clone(), "", "append"),
+        ("CI-mode stopped after publication", joined(awaiting.clone(), [E_CHECK, E_CI_END, STOP].to_vec()), "", "has-pr"),
+        ("dead after a build turn", joined(open.clone(), [E_TURN].to_vec()), "dead", "append"),
+        ("dead awaiting CI", awaiting.clone(), "dead", "has-pr"),
+        ("finish ready", ready.clone(), "", "append"),
+        ("returned planning stop", after_return(plan_stop.clone(), none.clone(), false), "live", "not-stopped"),
+        ("returned post-build stop", after_return(stopped.clone(), none.clone(), false), "live", "not-stopped"),
+        ("returned from death", after_return(open.clone(), none.clone(), false), "live", "not-stopped"),
+        ("returned ready", after_return(ready.clone(), none.clone(), false), "live", "not-stopped"),
+        ("planning return then publication", after_return(plan_stop.clone(), republish.clone(), false), "", "has-pr"),
+        ("publication before parent return", after_return(plan_stop.clone(), republish.clone(), true), "", "has-pr"),
+        ("return then ready again", after_return(ready.clone(), reready.clone(), false), "", "append"),
+        ("ready again before parent return", after_return(ready.clone(), reready.clone(), true), "", "append"),
+        ("return then stopped again", after_return(ready.clone(), restop.clone(), false), "", "append"),
+        ("stopped again before parent return", after_return(ready.clone(), restop.clone(), true), "", "append"),
+        ("accepted ready", joined(ready.clone(), [E_PR, E_ACCEPT].to_vec()), "", "has-pr"),
+        ("abandoned stop", joined(stopped.clone(), [ABANDON].to_vec()), "", "abandoned"),
+        ("abandoned death", joined(open.clone(), [ABANDON].to_vec()), "dead", "abandoned"),
+        ("abandoned ready", joined(ready.clone(), [ABANDON].to_vec()), "", "abandoned"),
+        ("operator PR on stop", joined(stopped.clone(), [E_OPERATOR].to_vec()), "", "has-pr"),
+        ("operator PR on death", joined(open.clone(), [E_OPERATOR].to_vec()), "dead", "has-pr"),
+        ("operator PR on quiet ready", joined(ready.clone(), [E_OPERATOR].to_vec()), "", "has-pr"),
+        ("base-CI check without a run", [E_BASE].to_vec(), "", "not-stopped"),
+        ("checkpoint after stop", joined(stopped.clone(), [E_CAPTURE].to_vec()), "", "append"),
+        ("notification after stop", joined(stopped.clone(), [E_NOTIFY].to_vec()), "", "append"),
+        ("notification after publication", joined(published.clone(), [E_NOTIFY].to_vec()), "", "has-pr"),
+        ("notification after ready", joined(ready.clone(), [E_NOTIFY].to_vec()), "", "append"),
+    ].to_vec()
+}
+
+test "lane endings through journal readers: what record-pr appends for each" {
+    let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
+    defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
+    let home = std.test.TempDir.path(dir).clone()
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone())])?), std.sys.Stdio.Capture, std.os.Libc, crew.run_pid.ProbeIo.Live, crew.run_died.WriteIo.Live } {
+        let i: u64 = 0
+        for (name, rows, owner, want) in endings() {
+            i += 1
+            let pid = if owner == "dead" { DEAD } else if owner == "live" { "${std.sys.Process.pid()}\n" } else { "" }
+            let got = outcome(home, "e$i", rows, pid)?
+            let died = got.2.contains("\"reason\":\"run-died\"")
+            assert died == (owner == "dead" && name != "abandoned death" && name != "operator PR on death")
+            assert got.2.contains("\"actor\":\"operator\"") == (want == "append")
+            assert (got.0 == 0) == (want == "append")
+            if want == "has-pr" { assert got.1.contains("already records a pull request") }
+            if want == "not-stopped" { assert got.1.contains("is not stopped") }
+            if want == "abandoned" { assert got.1.contains("was abandoned") }
+        }
+    }
+}
+
+test "lane endings through journal readers: unproven owners and publication repair" {
+    let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
+    defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
+    let home = std.test.TempDir.path(dir).clone()
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone())])?), std.sys.Stdio.Capture, std.os.Libc, crew.run_pid.ProbeIo.Scripted(home.clone()), crew.run_died.WriteIo.Live } {
+        std.sys.write_text("$home/signal-4242", "3")?
+        std.sys.write_text("$home/signal-4244", "1")?
+        // The same identity and an unreadable one hold the lane; another identity is a reused pid.
+        std.sys.write_text("$home/_proc_self_status", "NSpid:\t1\n")?
+        std.sys.write_text("$home/_proc_sys_kernel_random_boot_id", "01234567-89ab-cdef-0123-456789abcdef\n")?
+        std.sys.write_text("$home/_proc_12_stat", "12 (a) S 1 1 1 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 1 0 777 100 1\n")?
+        for (lane, ticks, code) in [("same", "777", "1"), ("unknown", "", "1"), ("reused", "7", "0")] {
+            let pid = if ticks == "" { "12 linux=unknown\n" } else { "12 linux=01234567-89ab-cdef-0123-456789abcdef:$ticks\n" }
+            let got = outcome(home, lane.clone(), [START].to_vec(), pid)?
+            assert "${got.0}" == code
+        }
+        // The published URL, so only the owner can refuse.
+        for (lane, pid) in [("done-live", "4243\n"), ("done-unknown", "4244\n")] {
+            let rows = lines([START, PUBLISH, DONE].to_vec())
+            let task = put(home, lane, rows)?
+            std.sys.write_text("$task/run.pid", pid)?
+            let got = blood(lane, "https://github.com/o/r/pull/73")?
+            assert got.0 == 1 && got.2.contains("is not stopped")
+            assert text_of("$task/journal.jsonl")? == rows
+        }
+        assert outcome(home, "no-evidence", [START, DONE].to_vec(), "4242\n")?.0 == 1
+        let wrong = outcome(home, "wrong", [START, PUBLISH, DONE].to_vec(), "")?
+        assert wrong.0 == 1 && wrong.1.contains("use --pr https://github.com/o/r/pull/73")
+        for (lane, last) in [("fix-done", DONE), ("fix-stopped", STOP)] {
+            let _ = put(home, lane.clone(), lines([START, PUBLISH, last.clone()].to_vec()))?
+            assert blood(lane.clone(), "https://github.com/o/r/pull/73")?.0 == 0
+        }
+    }
+}
+
+test "a dead open tail remains recoverable after finish spawning fails" {
+    let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
+    defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
+    let home = std.test.TempDir.path(dir).clone()
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone())])?), std.sys.Stdio.Capture, std.os.Libc, crew.run_pid.ProbeIo.Live, crew.run_died.WriteIo.Live } {
+        // What a finish that could not spawn leaves: the open tail and the dead run's `run.pid`.
+        let got = outcome(home, "lane9", [START, r#"{"event":"verdict","status":"reviewed"}"#].to_vec(), DEAD)?
+        assert got.0 == 0
+        assert got.2.split("\n").len() == 3 && got.2.split("\n")[1].contains("\"event\":\"pr\"")
+    }
+}
+
+test "an open tail claimed by a live finish is refused" {
+    let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
+    defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
+    let home = std.test.TempDir.path(dir).clone()
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Stdio.Capture, std.os.Libc, crew.run_pid.ProbeIo.Live, crew.run_died.WriteIo.Live } {
+        let rows = lines([START, r#"{"event":"verdict","status":"reviewed"}"#].to_vec())
+        let task = put(home, "lane9", rows.clone())?
+        std.sys.write_text("$task/run.pid", DEAD)?
+        std.sys.write_text("$task/finish-2.claim", "${std.sys.Process.pid()}\n")?
+        std.sys.Stdio.CaptureControl.clear_stderr()
+        let refusal = try { record(home, "lane9", URL1)?.0 } catch {
+            crew.run_died.Refused { message } => { assert message.contains("not stopped"); false },
+        }
+        assert !refusal
+        assert text_of("$task/journal.jsonl")? == rows
+    }
+}
+
+test "a stop claimed by a returning finish is refused after a rebase conflict" {
+    let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
+    defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
+    let home = std.test.TempDir.path(dir).clone()
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone())])?), std.sys.Stdio.Capture, std.os.Libc, crew.run_pid.ProbeIo.Live, crew.run_died.WriteIo.Live } {
+        let rows = lines([START, r#"{"event":"verdict","status":"stopped","reason":"rebase-conflict"}"#, r#"{"event":"finish-uncommit"}"#].to_vec())
+        let task = put(home, "lane9", rows.clone())?
+        std.sys.write_text("$task/finish-1.claim", "${std.sys.Process.pid()}\n")?
+        let got = blood("lane9", URL1)?
+        assert got.0 == 1 && got.2.contains("not stopped")
+        assert text_of("$task/journal.jsonl")? == rows
+    }
+}
+
+/// `WriteIo` over the real file system that fails or interferes as the files in `dir` say:
+/// `fail-append` names the append that fails, `change` is added to the journal on the second read,
+/// `node-during-append` names a lane Node tries while Blood holds its claim, and `passwd` is the
+/// password database's home.
+layer WriteIo.Scripted(move dir: str): crew.run_died.WriteIo needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    fn now_ms() -> i64 {
+        1798556400000
+    }
+
+    fn read(path: str) -> str fails { std.sys.IoError } {
+        if crew.record_pr.counted("$dir/reads") == "2" {
+            let extra = crew.record_pr.told("$dir/change") ?? ""
+            if extra != "" { std.sys.write_text(path, "${crew.lane_core.read_lossy(path)?}$extra")? }
+        }
+        crew.lane_core.read_lossy(path)?
+    }
+
+    fn append(path: str, text: str, create: bool) -> Option<str> {
+        if crew.record_pr.told("$dir/fail-append") == .Some(crew.record_pr.counted("$dir/appends")) { return .Some("EIO") }
+        crew.record_pr.node_tries(dir)
+        try {
+            std.sys.write_text(path, "${crew.lane_core.read_lossy(path)?}$text")?
+            .None
+        } catch {
+            std.sys.IoError { .. } => .Some("EIO"),
+        }
+    }
+
+    fn passwd_home() -> Option<str> {
+        crew.record_pr.told("$dir/passwd")
+    }
+}
+
+/// The text of a control file, or `.None`.
+fn told(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(crew.lane_core.read_lossy(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// Counts the calls that name `path`, from 1.
+fn counted(path: str) -> str needs { std.sys.Fs } {
+    let n = "${number(told(path) ?? "0") + 1}"
+    let _ = try std.sys.write_text(path, n)
+    n
+}
+
+fn node_tries(dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let .Some(lane) = crew.record_pr.told("$dir/node-during-append") else { return }
+    let _ = try node_says(dir, lane)
+}
+
+fn node_says(dir: str, lane: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let out = std.sys.Process.run_status(node_command(dir, ["../bin/crew.mjs", "record-pr", lane.clone(), "--pr", URL1].to_vec()))?
+    std.sys.write_text("$dir/node-said", out.stderr)?
+}
+
+test "a change or a failure under the claim keeps only the death row, and a retry does not repeat it" {
+    let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
+    defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
+    let home = std.test.TempDir.path(dir).clone()
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone())])?), std.sys.Stdio.Capture, crew.run_pid.ProbeIo.Live, WriteIo.Scripted(home.clone()) } {
+        // The journal changes between the first read and the read under the claim.
+        for (lane, rows, pid) in [("moved", [START, STOP].to_vec(), ""), ("moved-tail", [START].to_vec(), DEAD)] {
+            std.sys.write_text("$home/reads", "0")?
+            std.sys.write_text("$home/change", "{\"event\":\"run-start\"}\n")?
+            let got = outcome(home, lane.clone(), rows.clone(), pid.clone())?
+            assert got.0 == 1 && got.1.contains("not stopped") && got.2 == "{\"event\":\"run-start\"}\n"
+        }
+        std.sys.Fs.remove("$home/change")?
+        // The first append fails: nothing is kept. The second fails: the death row is kept.
+        let task = put(home, "died", "$START\n")?
+        std.sys.write_text("$task/run.pid", DEAD)?
+        std.sys.write_text("$home/fail-append", "1")?
+        std.sys.write_text("$home/appends", "0")?
+        assert blood("died", URL1)?.0 == 1
+        assert text_of("$task/journal.jsonl")? == "$START\n"
+        std.sys.write_text("$home/fail-append", "2")?
+        std.sys.write_text("$home/appends", "0")?
+        assert blood("died", URL1)?.0 == 1
+        let death = text_of("$task/journal.jsonl")?
+        assert death.split("\n").len() == 3 && death.contains("\"reason\":\"run-died\",\"at\":1798556400000,")
+        assert blood("died", URL1)?.0 == 0
+        let done = text_of("$task/journal.jsonl")?
+        assert done.starts_with(death) && done.split("run-died").len() == 2
+        assert crew.lane_core.sorted_names(task)?.len() == 3
+    }
+}
+
+test "Node and Blood respect each other's claim" {
+    let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
+    defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
+    let home = std.test.TempDir.path(dir).clone()
+    let env = provide { std.sys.SystemEnv } { std.sys.EnvMap.set(std.sys.Env.snapshot(), "HOME", home)? }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, crew.run_pid.ProbeIo.Live, WriteIo.Scripted(home.clone()) } {
+        // Node tries while Blood holds the claim at its append.
+        let held = put(home, "blood-holds", stopped_text())?
+        std.sys.write_text("$home/node-during-append", "blood-holds")?
+        assert blood("blood-holds", URL1)?.0 == 0
+        std.sys.Fs.remove("$home/node-during-append")?
+        assert text_of("$home/node-said")?.contains("not stopped")
+        assert text_of("$held/journal.jsonl")?.split("\"event\":\"pr\"").len() == 2
+        assert crew.lane_core.sorted_names(held)?.len() == 2
+
+        // Blood tries while a live Node process holds the claim, and again once it is gone.
+        let task = put(home, "node-holds", stopped_text())?
+        let script = "import { claimStopFile } from '../crew/run-died.mjs'; import * as fs from 'node:fs'; import { probeAlive } from '../crew/run-pid.mjs'; claimStopFile({ ...fs, alive: probeAlive }, process.argv[1], 1, () => new Error('held'), (e) => e); console.log('claimed'); setInterval(() => {}, 1000)"
+        let cmd = node_command(home, ["--input-type=module", "-e", script, task.clone()].to_vec())
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        defer std.sys.IoChild.abort(move child)
+        let line = std.bytes.Bytes.new()
+        let _ = std.sys.IoChild.read_stdout_within(mut child, mut line, 20000000000)?
+        let refused = blood("node-holds", URL1)?
+        std.sys.Process.kill(std.sys.IoChild.pid(child).to_u64(), 9)?
+        let _ = std.sys.IoChild.wait_within(mut child, 20000000000)?
+        assert refused.0 == 1 && refused.2.contains("not stopped")
+        assert text_of("$task/journal.jsonl")? == stopped_text()
+        assert blood("node-holds", URL1)?.0 == 0
+        assert crew.lane_core.sorted_names(task)?.len() == 2
+    }
+}
+
+test "an unset HOME asks the password database, and an empty one is taken as it is" {
+    let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
+    defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
+    let home = std.test.TempDir.path(dir).clone()
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.Stdio.Capture, crew.run_pid.ProbeIo.Live, WriteIo.Scripted(home.clone()) } {
+        let _ = put(home, "a", stopped_text())?
+        assert blood("a", URL1)?.2 == "crew record-pr: HOME is not set\n"
+        std.sys.write_text("$home/passwd", home.clone())?
+        assert blood("a", URL1)?.0 == 0
+    }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "")])?), std.sys.Stdio.Capture, crew.run_pid.ProbeIo.Live, WriteIo.Scripted(home.clone()) } {
+        assert blood("no-such-lane-here", URL1)?.2 == "crew record-pr: no lean lane no-such-lane-here\n"
+    }
+}

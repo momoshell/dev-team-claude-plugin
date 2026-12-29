@@ -1,0 +1,38 @@
+namespace crew.group_proof
+
+// Real processes run on real time, so these waits cannot come from a test clock.
+fn settle() needs { std.sys.Clock } {
+    std.time.sleep(std.time.millis(200))
+}
+
+/// Whether `pid` still runs: a zombie or an absent process does not.
+fn running(pid: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let stat = "/proc/$pid/stat"
+    std.sys.Fs.exists(stat)? && !std.sys.Fs.read_text(stat)?.contains(") Z ")
+}
+
+test "a group whose leader ignores TERM and whose child left it is proven dead, child included" {
+    provide { std.sys.Host } {
+        provide { std.sys.ProcSys } {
+        provide { std.os.Libc } {
+            let dir = std.r#test.TempDir.with_prefix("crew-group")?
+            defer std.r#test.TempDir.close(move dir)?
+            let root = std.sys.Fs.resolve(dir.join(".")?)?
+            std.sys.write_text("$root/seat", "#!/bin/sh\ntrap '' TERM\nperl -MPOSIX -e 'setsid; exec q(sleep), 60' &\necho $$! > stray\nsleep 60\n")?
+            let chmod = std.sys.argv_command(["/bin/chmod", "+x", "$root/seat"])
+            let _ = std.sys.Process.run(chmod)?
+            let launch = crew.claude.Launch { program: "$root/seat", env: ["PATH=/usr/bin:/bin"], session_params: "{}", guidance: "" }
+            let paths = crew.seat_transport.paths(root.clone(), "builder")
+            let pid = crew.seat_transport.spawn(launch, root.clone(), root.clone(), paths)?
+            let pipe = crew.seat_transport.open_fifo(paths, "builder")?
+            defer std.os.close_quiet(move pipe)
+            while !std.sys.Fs.exists("$root/stray")? { settle() }
+            settle()
+            let proof = prove_dead(pid, paths.exit, std.sys.Fs.resolve("../crew/acp/darwin-process-identities.rb")?)
+            assert proof.dead
+            settle()
+            assert !running("${std.sys.Fs.read_text("$root/stray")?.trim()}")?
+        }
+        }
+    }
+}

@@ -1,4 +1,4 @@
-/// The helpers `crew lanes`, `crew wait` and `crew leftovers` share, as `crew/lane-core.mjs` has them.
+/// The helpers the ported verbs share, as `crew/lane-core.mjs` has them.
 namespace crew.lane_core
 
 /// The largest integer JavaScript holds exactly.
@@ -106,7 +106,8 @@ fn byte_is(s: str, at: u64, want: u8) -> bool {
     at < s.len() && s.byte(at) == want
 }
 
-fn days(year: i64, month: i64, day: i64) -> Option<i64> {
+/// The day number of a date, or `.None` when there is no such date.
+pub fn days(year: i64, month: i64, day: i64) -> Option<i64> {
     if month < 1 || month > 12 || day < 1 || day > 31 { return .None }
     let y = year.to_i32()
     let .Some(m) = std.time.Month.check(month.to_u8()) else { return .None }
@@ -182,14 +183,26 @@ fn pad(n: i64, width: u64) -> str {
 /// The row's time as `toISOString` writes it. An invalid time is unknown.
 pub fn row_time(row: std.json.Value) -> Option<str> {
     let .Some(ms) = journal_ms(row) else { return .None }
+    let text = iso_text(ms)
+    if text.starts_with("+") || text.starts_with("-") { .None } else { .Some(text) }
+}
+
+/// `ms`, which a journal time holds, as `toISOString` writes it: a year outside 0 to 9999 has a sign
+/// and six digits.
+pub fn iso_text(ms: i64) -> str {
     let day = ms / 86400000
     if ms - day * 86400000 < 0 { day -= 1 }
-    if day < std.time.CIVIL_MIN_DAY || day > std.time.CIVIL_MAX_DAY { return .None }
     let rest = ms - day * 86400000
     let date = std.time.civil_from_days(day)
     let year = date.year.to_i64()
-    if year < 0 || year > 9999 { return .None }
-    .Some("${pad(year, 4)}-${pad(date.month.to_i64(), 2)}-${pad(date.day.to_i64(), 2)}T${pad(rest / 3600000, 2)}:${pad(rest / 60000 % 60, 2)}:${pad(rest / 1000 % 60, 2)}.${pad(rest % 1000, 3)}Z")
+    let shown = if year >= 0 && year <= 9999 {
+        pad(year, 4)
+    } else if year < 0 {
+        "-${pad(0 - year, 6)}"
+    } else {
+        "+${pad(year, 6)}"
+    }
+    "$shown-${pad(date.month.to_i64(), 2)}-${pad(date.day.to_i64(), 2)}T${pad(rest / 3600000, 2)}:${pad(rest / 60000 % 60, 2)}:${pad(rest / 1000 % 60, 2)}.${pad(rest % 1000, 3)}Z"
 }
 
 /// Whether `c` is a control or format character, or a line or paragraph separator.
@@ -222,4 +235,92 @@ pub fn printable(value: str) -> str {
         at = next
     }
     out.to_str() ?? ""
+}
+
+/// What the last review of a lane said, as the lines a command prints.
+pub struct LastReview {
+    pub label: str
+    pub findings: Vec<str>
+    pub malformed: bool
+}
+
+fn reviewed(row: std.json.Value) -> bool {
+    is(row, "event", "verdict") && is(row, "status", "reviewed")
+}
+
+fn terminal_line(value: str) -> str {
+    printable(value).trim().clone()
+}
+
+/// The role of a review row. A row that records none is the reviewer's.
+fn role_of(row: std.json.Value) -> str {
+    let .Some(role) = row.get_view("role") else { return "reviewer" }
+    if role.is_null() { return "reviewer" }
+    role.as_str() ?? "\u{0}${role.to_owned().encode()}"
+}
+
+/// The latest review of each role since the last build started (`lastReviewedPoints`,
+/// `reviewLabel` and `findingLine` in `crew/lane-core.mjs`).
+pub fn last_review(rows: Vec<std.json.Value>) -> LastReview {
+    let i = rows.len()
+    while i > 0 && !reviewed(rows[i - 1]) {
+        i -= 1
+    }
+    let roles: Vec<str> = []
+    let latest: Vec<std.json.Value> = []
+    while i > 0 {
+        i -= 1
+        let row = rows[i].clone()
+        if is(row, "event", "stage-start") && is(row, "stage", "build") { break }
+        let role = role_of(row)
+        if reviewed(row) && !roles.contains(role) {
+            roles.push(role)
+            latest.push(row)
+        }
+    }
+    let labels: Vec<str> = []
+    let findings: Vec<str> = []
+    let malformed = false
+    let lone = roles.len() == 1
+    let only_role = ""
+    let k = roles.len()
+    while k > 0 {
+        k -= 1
+        let role = roles[k].clone()
+        let row = latest[k].clone()
+        let said = text(row, "verdict") ?? ""
+        let verdict = said == "pass" || said == "changes-needed"
+        let valid_role = role == "reviewer" || role == "tech-lead"
+        let shown_role = if valid_role { role.clone() } else { "unknown role" }
+        let prefix = if lone && shown_role == "reviewer" { "" } else { "$shown_role " }
+        let word = if verdict { said.clone() } else { "verdict unavailable" }
+        labels.push("$prefix$word")
+        only_role = shown_role
+        let listed = false
+        if row.get_view("findings") is .Some(raw) && raw.is_array() {
+            listed = true
+            for n in 0..raw.len() {
+                if !valid_role { malformed = true }
+                if !valid_role { continue }
+                let .Some(item) = raw.at_view(n) else { continue }
+                let finding = item.to_owned()
+                let severity = text(finding, "severity") ?? ""
+                let known = severity == "must-fix" || severity == "should-fix" || severity == "consider"
+                if known && text(finding, "location") is .Some(location) {
+                    if text(finding, "summary") is .Some(summary) {
+                        findings.push("$role $severity: ${terminal_line(location)} — ${terminal_line(summary)}")
+                        continue
+                    }
+                }
+                malformed = true
+            }
+        }
+        if !verdict || !listed || !valid_role { malformed = true }
+    }
+    let label = "never reviewed"
+    if labels.len() > 0 {
+        let alone = if lone && only_role != "reviewer" { "; no fresh reviewer verdict" } else { "" }
+        label = "last review: ${std.text.join(labels, ", ")}$alone"
+    }
+    LastReview { label, findings, malformed }
 }

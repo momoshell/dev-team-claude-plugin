@@ -1,0 +1,149 @@
+namespace crew.pause
+
+const INVOCATION: str = "task/pause-d2a74d7e-81d7-49f7-b10c-2b4d7736e569"
+
+/// Runs `script` in `dir` and returns what it printed.
+fn sh(dir: str, script: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "cd \"$$0\" && $script")
+    std.sys.arg(mut cmd, dir)
+    std.sys.Process.run_status(cmd)?.stdout.clone()
+}
+
+/// A fresh running lane `alpha` under `home`, owned by this process, then changed by `change`, which
+/// runs in the lane folder.
+fn scene(home: str, change: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let _ = sh(home, "rm -rf .crew .crew-journal-archive")?
+    let lane = "$home/.crew/dt-alpha/alpha"
+    let pid = std.sys.Process.pid()
+    std.sys.Fs.make_dir_all("$lane/$INVOCATION")?
+    std.sys.write_text("$lane/crew.json", r#"{"members":{"planner":{"agent":"pi"}}}"#)?
+    std.sys.write_text("$lane/task/lean.json", r#"{"id":"alpha"}"#)?
+    std.sys.write_text("$lane/task/journal.jsonl", "{\"event\":\"stage-start\",\"stage\":\"build\"}\n{\"event\":\"stage-end\",\"stage\":\"build\"}\nnot json\n")?
+    std.sys.write_text("$lane/task/run.pid", "$pid\n")?
+    std.sys.write_text("$lane/$INVOCATION/invocation.json", "{\"pid\":$pid}")?
+    let _ = sh(lane, change)?
+}
+
+/// Every file under `home` with its size, mode and time, and the journal's bytes.
+fn state(home: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    sh(home, "ls -lAR . && cat .crew*/dt-alpha/alpha*/task/journal.jsonl 2>/dev/null")?
+}
+
+/// Runs the Node command `verb` on the lanes under `$HOME` and returns its exit code and streams.
+fn node(verb: str, args: Vec<str>) -> (u8, str, str)
+needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let cmd = std.sys.command("node")
+    std.sys.arg(mut cmd, "../bin/crew.mjs")
+    std.sys.arg(mut cmd, verb)
+    for arg in args {
+        std.sys.arg(mut cmd, arg)
+    }
+    let env: Vec<str> = []
+    for (key, value) in std.sys.Env.vars() {
+        // `CREW_HOME` would run the Node verbs of another checkout.
+        if key != "CREW_HOME" { env.push("$key=$value") }
+    }
+    cmd.env = .Some(env)
+    let out = std.sys.Process.run_status(cmd)?
+    let code: u8 = if out.status is .Code { code } { code } else { 255 }
+    (code, out.stdout.clone(), out.stderr.clone())
+}
+
+/// The exit code and streams of what Blood printed since the last call.
+fn took(code: u8) -> (u8, str, str)
+needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let out = (code, std.sys.Stdio.CaptureControl.stdout_text()?, std.sys.Stdio.CaptureControl.stderr_text()?)
+    std.sys.Stdio.CaptureControl.clear_stdout()
+    std.sys.Stdio.CaptureControl.clear_stderr()
+    out
+}
+
+test "crew pause matches Node and leaves one invocation request" {
+    let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
+    defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
+    let home = std.test.TempDir.path(dir).clone()
+    let env = provide { std.sys.SystemEnv } { std.sys.EnvMap.set(std.sys.Env.snapshot(), "HOME", home)? }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, crew.run_pid.ProbeIo.Live } {
+        let alpha: Vec<str> = ["alpha"].to_vec()
+        let none: Vec<str> = []
+        let absent = "was not found"
+        let stopped = "is not running"
+        let pr = "already has a recorded PR"
+        for (args, change, want) in [
+            (none.clone(), "true", "usage:"),
+            (["alpha", "beta"].to_vec(), "true", "usage:"),
+            (["--all"].to_vec(), "true", "usage:"),
+            ([""].to_vec(), "true", absent.clone()),
+            (["nope"].to_vec(), "true", absent.clone()),
+            (alpha.clone(), "echo x > task/lean.json", absent.clone()),
+            (alpha.clone(), "mv ../alpha ../alpha.archive-1", "is archived"),
+            (alpha.clone(), "mkdir ../../../.crew-journal-archive && mv ../../../.crew/dt-alpha ../../../.crew-journal-archive/", "is archived"),
+            (alpha.clone(), "rm task/journal.jsonl", "cannot be read: task journal was not recorded"),
+            (alpha.clone(), "rm task/journal.jsonl && mkdir task/journal.jsonl", "cannot be read: task journal unreadable: EISDIR"),
+            (alpha.clone(), "echo x > ../outside && ln -sf ../../outside task/journal.jsonl", "cannot be read: task journal resolves outside the lane"),
+            (alpha.clone(), "printf '{\"event\":\"pr\"}\\n{\"event\":\"stage-start\"}\\n' > task/journal.jsonl && rm task/run.pid", pr.clone()),
+            (alpha.clone(), "echo '{\"event\":\"pr\",\"awaitingCi\":true}' >> task/journal.jsonl", pr.clone()),
+            (alpha.clone(), "rm task/run.pid", stopped.clone()),
+            (alpha.clone(), "echo x > task/run.pid", stopped.clone()),
+            (alpha.clone(), "echo 999999999 > task/run.pid", stopped.clone()),
+            // A start time that is not this process's leaves it unproven.
+            (alpha.clone(), r#"echo "$(cat task/run.pid) 1" > task/run.pid"#, stopped.clone()),
+            (alpha.clone(), "rm -r task/pause-*", stopped.clone()),
+            (alpha.clone(), "echo '{\"pid\":1}' > $INVOCATION/invocation.json", stopped.clone()),
+            (alpha.clone(), "echo '{' > $INVOCATION/invocation.json", stopped.clone()),
+            (alpha.clone(), "mv task/pause-* \"$$(echo task/pause-*).closed\"", stopped.clone()),
+        ] {
+            scene(home, change)?
+            let before = state(home)?
+            let expected = node("pause", args.clone())?
+            assert expected.2.contains(want)
+            assert took(run(args))? == expected
+            assert state(home)? == before
+        }
+
+        // The request, beside an archived copy that the live one is preferred over.
+        let change = "cp -r ../alpha ../alpha.archive-1"
+        let file = "$home/.crew/dt-alpha/alpha/$INVOCATION/request"
+        let journal = "$home/.crew/dt-alpha/alpha/task/journal.jsonl"
+        scene(home, change)?
+        let expected = node("pause", alpha)?
+        assert expected.0 == 0
+        let theirs = std.sys.Fs.read_text(file)?
+        let their_mode = std.sys.Fs.stat(file)?.mode
+        scene(home, change)?
+        let rows = std.sys.Fs.read_text(journal)?
+        let from = std.sys.Clock.wall().ns / 1000000
+        assert took(run(alpha))? == expected
+        let to = std.sys.Clock.wall().ns / 1000000
+        let ours = std.sys.Fs.read_text(file)?
+        assert ours.len() == theirs.len() && ours.ends_with("Z\n")
+        let .Some(at) = crew.lane_core.iso_ms(ours.trim().clone()) else { assert false }
+        assert at >= from && at <= to
+        assert std.sys.Fs.stat(file)?.mode == their_mode
+        assert std.sys.Fs.read_text(journal)? == rows
+
+        let listing = node("lanes", none)?
+        assert listing.1.contains("(pause requested)")
+        assert took(crew.lanes.run(none))? == listing
+
+        // A repeated request changes nothing.
+        std.sys.write_text(file, "first\n")?
+        let before = state(home)?
+        assert node("pause", alpha)? == expected
+        assert took(run(alpha))? == expected
+        assert state(home)? == before
+        assert std.sys.Fs.read_text(file)? == "first\n"
+
+        // The folder can go, or stop being one, between discovery and the write.
+        scene(home, "rm -r task/pause-*")?
+        let gone = node("pause", alpha)?
+        let folder = "$home/.crew/dt-alpha/alpha/$INVOCATION"
+        let before_gone = state(home)?
+        assert took(request("alpha", folder))? == gone
+        assert state(home)? == before_gone
+        std.sys.write_text(folder, "")?
+        assert took(request("alpha", folder))? == (1, "", "crew pause: cannot write $folder/request: ENOTDIR\n")
+    }
+}

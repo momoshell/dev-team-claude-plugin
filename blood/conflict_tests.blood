@@ -50,7 +50,7 @@ test "a second turn is only for a moved base, turns end at three, and an undo re
         let tried: Vec<Turns> = [Turns { taken: MAX_TURNS, base: "x" }, Turns { taken: 1, base: "onto" }].to_vec()
         let ledger = crew.lead.Ledger {}
         for turns in mut tried {
-            let ended = resolve(mut lane, at, mut turns, mut ledger, "onto", "a", .Null)?
+            let ended = resolve(mut lane, at, mut turns, mut ledger, "onto", ["a"].to_vec(), .Null)?
             assert why(ended) == "rebase-conflict"
         }
         let state = "git rev-parse HEAD; git status --porcelain; git diff --cached"

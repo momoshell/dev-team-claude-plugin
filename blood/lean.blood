@@ -1086,6 +1086,8 @@ fn proof(mut run: Run) -> crew.r#loop.Event
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
 fails { std.sys.IoError } {
     if run.named.len() == 0 || run.lock_only { return .Passed }
+    // As Node, no base is measured once the PR is open: an unproved test goes back to the builder.
+    if !run.pr.is_empty() && !run.base_checked.contains(run.start) { run.base_checked.push(run.start.clone()) }
     match crew.proof.stage(mut run.lane, proof_input(run), mut run.base_checked) ? {
         .Proved { measured, tests } => {
             take_proof(mut run, measured, tests, "the build.")
@@ -1517,8 +1519,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
     if !run.pr.is_empty() { return .Passed }
     let from = run.base.clone()
     let rebased = crew.publish.rebase(run.checkout)
-    let target = if rebased is .Onto { "" } else { crew.publish.onto(run.checkout) }
-    run.outcome = crew.recheck.rebase_result(rebased, target)
+    run.outcome = crew.recheck.rebase_result(rebased)
     match rebased {
         .Onto { head, onto } => {
             // Node records no base checks for the rebase before the build.
@@ -1532,12 +1533,14 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
             }
             .Passed
         },
-        .Refused { why, detail } => {
+        .Conflict { onto, conflicts } => {
             // Only the rebase of a lane commit offers the builder a turn.
-            if why == .RebaseConflict && !run.sha.is_empty() { return resolve(mut run, from, target, detail)? }
-            run.observation = if why == .RebaseConflict {
-                object([("onto", string(crew.publish.onto(run.checkout))), ("conflicts", listed(detail.split("\n").map({ path => path.clone() })))].to_vec())
-            } else if why == .DirtyWorktree {
+            if !run.sha.is_empty() { return resolve(mut run, from, onto, conflicts)? }
+            run.observation = object([("onto", string(onto)), ("conflicts", listed(conflicts))].to_vec())
+            failed(.RebaseConflict)
+        },
+        .Refused { why, detail } => {
+            run.observation = if why == .DirtyWorktree {
                 dirtied(run.checkout)
             } else {
                 object([("detail", string(detail))].to_vec())
@@ -1548,7 +1551,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
 }
 
 /// A publication rebase onto `onto` that conflicts: the builder resolves it on the lane branch.
-fn resolve(mut run: Run, from: str, onto: str, conflicts: str) -> crew.r#loop.Event
+fn resolve(mut run: Run, from: str, onto: str, conflicts: Vec<str>) -> crew.r#loop.Event
 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
 fails { std.sys.IoError, crew.lean_turn.Unseated } {
     // Node ends the failed rebase before the builder's turn.
@@ -1596,7 +1599,7 @@ fails { std.sys.IoError } {
     let body = pr_body(run.lane.spec, run.purpose, run.how, run.subject, run.notes, plan, crew.review.open_findings(run.reviews), crew.review.quality_lines(run.reviews), said, "task/builder-${run.notes_turn}.json")
     if !run.pr.is_empty() {
         // A CI repair: the same PR, one commit on the head it shows.
-        let refused = crew.publish.push_repair(run.checkout, run.sha, run.published, run.reviews.checked, run.pr_number, body)
+        let refused = crew.publish.push_repair(run.checkout, run.sha, run.published, run.reviews.checked, crew.publish.Pr { number: run.pr_number, url: run.pr.clone() }, body)
         // Only the body update follows a confirmed push.
         let pushed = if refused is .Some(why) { why.0 == .PrFailed } else { true }
         let detail = if refused is .Some(why) { why.1.clone() } else { "" }

@@ -52,7 +52,7 @@ fn outcome(status: str, reason: str) -> Vec<(str, std.json.Value)> {
 }
 
 /// A rebase onto `onto` as Node journals it: `crew finish` reads a green one's `head` and `onto`.
-pub fn rebase_result(rebased: crew.publish.Rebased, onto: str) -> std.json.Value {
+pub fn rebase_result(rebased: crew.publish.Rebased) -> std.json.Value {
     match rebased {
         .Onto { head, onto: on } => {
             let done = outcome("green", "")
@@ -60,14 +60,17 @@ pub fn rebase_result(rebased: crew.publish.Rebased, onto: str) -> std.json.Value
             done.push(("onto", string(on)))
             crew.record_json.object(done)
         },
+        .Conflict { onto: on, conflicts } => {
+            let done = outcome("red", crew.r#loop.Stop.RebaseConflict.reason())
+            let named: Vec<std.json.Value> = []
+            for path in conflicts { named.push(string(path)) }
+            done.push(("onto", string(on)))
+            done.push(("conflicts", .List { items: named.items }))
+            crew.record_json.object(done)
+        },
         .Refused { why, detail: said } => {
             let done = outcome("red", why.reason())
-            if why == .RebaseConflict {
-                let named: Vec<std.json.Value> = []
-                for path in said.split("\n") { named.push(string(path)) }
-                done.push(("onto", string(onto)))
-                done.push(("conflicts", .List { items: named.items }))
-            } else { done.push(("detail", string(said))) }
+            done.push(("detail", string(said)))
             crew.record_json.object(done)
         },
     }
@@ -76,7 +79,7 @@ pub fn rebase_result(rebased: crew.publish.Rebased, onto: str) -> std.json.Value
 pub enum Moved {
     Onto { onto: str, follow_up: std.json.Value }
     /// The rebase of the build, committed as `wip` when it is not empty, conflicts on these paths.
-    Conflict { wip: str, conflicts: str }
+    Conflict { wip: str, conflicts: Vec<str> }
     Refused { why: crew.r#loop.Stop, observation: std.json.Value }
 }
 
@@ -159,13 +162,11 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
         }
     }
     let rebased = crew.publish.rebase_onto(at, .Some(onto.clone()))
-    staged(mut lane, "rebase", rebase_result(rebased, onto))
+    staged(mut lane, "rebase", rebase_result(rebased))
     match rebased {
         .Onto { head, .. } => landed(mut lane, at, head, onto, .Null, false),
-        .Refused { why, detail: said } => {
-            if why == .RebaseConflict { return .Conflict { wip, conflicts: said.clone() } }
-            restore(mut lane, at, wip) ?? detail(why, said)
-        },
+        .Conflict { conflicts, .. } => .Conflict { wip, conflicts: conflicts.clone() },
+        .Refused { why, detail: said } => restore(mut lane, at, wip) ?? detail(why, said),
     }
 }
 

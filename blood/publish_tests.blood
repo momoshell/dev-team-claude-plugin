@@ -49,6 +49,7 @@ fn detail(made: Made) -> str {
 fn refusal(rebased: Rebased) -> (str, str) {
     match rebased {
         .Onto { .. } => ("", ""),
+        .Conflict { conflicts, .. } => ("rebase-conflict", std.text.join(conflicts, "\n")),
         .Refused { why, detail } => (why.reason(), detail.clone()),
     }
 }
@@ -206,7 +207,7 @@ test "rebase reports an ordinary failure as rebase-failed with nothing changed" 
     } }
 }
 
-test "a conflict names its paths as they are, one to a line" {
+test "a conflict names its paths as they are, and the commit it was measured on" {
     provide { std.sys.Host } { provide { std.sys.ProcSys, std.sys.Signals.Test } {
         let dir = std.test.TempDir.new()?
         defer std.test.TempDir.close(move dir) ?? ()
@@ -215,7 +216,11 @@ test "a conflict names its paths as they are, one to a line" {
         let _ = sh(at.cwd, "echo mine > c && echo mine > 'é b.txt' && git add -A && git commit -qm mine && git clone -q -b trunk ../origin.git ../other && cd ../other && echo theirs > c && echo theirs > 'é b.txt' && git add -A && git -c user.name=t -c user.email=t@example.invalid commit -qm theirs && git push -q origin trunk")?
         assert fetch(at)
         let before = state(at)?
-        assert refusal(rebase(at)) == ("rebase-conflict", "c\né b.txt")
+        let onto = sh(at.cwd, "git rev-parse refs/remotes/origin/trunk")?
+        // Another fetch may move the base while the rebase is aborted.
+        let moving = with_git(at, root, "case \"$$*\" in *--abort*) git update-ref refs/remotes/origin/trunk HEAD~1 ;; esac")?
+        assert rebase(moving) is .Conflict { onto: on, conflicts } && on == onto && conflicts.len() == 2 && conflicts[0] == "c" && conflicts[1] == "é b.txt"
+        assert sh(at.cwd, "git rev-parse refs/remotes/origin/trunk")? != onto
         assert state(at)? == before
     } }
 }
@@ -475,13 +480,13 @@ test "a repair is pushed only as one checked commit on the published head, and i
         let sha = head(at) ?? ""
         let tree = sh(at.cwd, "git rev-parse 'HEAD^{tree}'")?
         std.sys.write_text("$root/body", "{\"body\":\"other\"}")?
-        assert push_repair(at, sha, sha, tree, 1, "text") is .Some((why, _)) && why.reason() == "push-unmeasured"
+        assert push_repair(at, sha, sha, tree, Pr { number: 1, url: "https://github.com/o/r/pull/1" }, "text") is .Some((why, _)) && why.reason() == "push-unmeasured"
         assert sh(at.cwd, "git ls-remote origin refs/heads/lane")?.starts_with(parent)
         // A tree other than the checked one is refused as well.
-        assert push_repair(at, sha, parent, parent, 1, "text") is .Some((why, _)) && why.reason() == "push-unmeasured"
-        assert push_repair(at, sha, parent, tree, 1, "text") is .Some((why, _)) && why.reason() == "pr-unmeasured"
+        assert push_repair(at, sha, parent, parent, Pr { number: 1, url: "https://github.com/o/r/pull/1" }, "text") is .Some((why, _)) && why.reason() == "push-unmeasured"
+        assert push_repair(at, sha, parent, tree, Pr { number: 1, url: "https://github.com/o/r/pull/1" }, "text") is .Some((why, _)) && why.reason() == "pr-unmeasured"
         assert sh(at.cwd, "git ls-remote origin refs/heads/lane")?.starts_with(sha)
-        assert push_repair(at, sha, parent, tree, 1, "text") is .Some((why, _)) && why.reason() == "push-unmeasured"
+        assert push_repair(at, sha, parent, tree, Pr { number: 1, url: "https://github.com/o/r/pull/1" }, "text") is .Some((why, _)) && why.reason() == "push-unmeasured"
     } }
 }
 

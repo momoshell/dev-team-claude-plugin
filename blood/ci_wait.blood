@@ -9,7 +9,7 @@ pub const POLL_MS: u64 = 30000
 pub const GRACE_MS: u64 = 600000
 const MAX_STEP_COMMAND: u64 = 8192
 
-const QUERY: str = "query($$owner: String!, $$repo: String!, $$number: Int!, $$endCursor: String) { repository(owner: $$owner, name: $$repo) { pullRequest(number: $$number) { headRefOid baseRefName state mergeable commits(last: 1) { nodes { commit { oid statusCheckRollup { contexts(first: 100, after: $$endCursor) { pageInfo { hasNextPage endCursor } nodes { __typename ... on StatusContext { context state targetUrl createdAt isRequired(pullRequestNumber: $$number) } ... on CheckRun { name status conclusion detailsUrl startedAt completedAt isRequired(pullRequestNumber: $$number) checkSuite { app { slug } workflowRun { resourcePath event workflow { name } } } } } } } } } } } }"
+const QUERY: str = "query($$owner: String!, $$repo: String!, $$number: Int!, $$endCursor: String) { repository(owner: $$owner, name: $$repo) { pullRequest(number: $$number) { headRefOid baseRefName state mergeable commits(last: 1) { nodes { commit { oid statusCheckRollup { contexts(first: 100, after: $$endCursor) { pageInfo { hasNextPage endCursor } nodes { __typename ... on StatusContext { context state targetUrl createdAt isRequired(pullRequestNumber: $$number) } ... on CheckRun { name status conclusion detailsUrl startedAt completedAt isRequired(pullRequestNumber: $$number) checkSuite { app { slug } workflowRun { resourcePath event workflow { name } } } } } } } } } } } } }"
 
 pub struct Check {
     pub name: str
@@ -206,7 +206,7 @@ fn rank(bucket: str) -> u64 {
 /// The required checks of a rollup, the latest of each, `.None` when the rollup is malformed.
 fn required_rows(nodes: Vec<std.json.Value>, repo: str, mut jobs: Vec<str>) -> Option<Vec<Check>> {
     let keys: Vec<str> = []
-    let order: Vec<str> = []
+    let order: Vec<i64> = []
     let out: Vec<Check> = []
     for node in nodes {
         let .Some(required) = crew.record_json.boolean(at(node, "isRequired")) else { return .None }
@@ -224,9 +224,9 @@ fn required_rows(nodes: Vec<std.json.Value>, repo: str, mut jobs: Vec<str>) -> O
             else if state == "ERROR" || state == "FAILURE" || state == "TIMED_OUT" || state == "ACTION_REQUIRED" { "fail" }
             else if state == "CANCELLED" { "cancel" } else { "pending" }
         let key = if legacy { std.json.encode(string(name)) } else { "$name\0$workflow\0${text(run, "event")}\0${text(at(at(node, "checkSuite"), "app"), "slug")}" }
-        let stamp = when(at(node, if legacy { "createdAt" } else { "startedAt" }))
+        let stamp = crew.lane_core.iso_ms(when(at(node, if legacy { "createdAt" } else { "startedAt" })))
         // A queued replacement can lack its time: it is newer than a completed job.
-        let time = if stamp.is_empty() && bucket == "pending" { "~" } else { stamp }
+        let time = stamp ?? if bucket == "pending" { 9223372036854775807 } else { 0 }
         let row = Check { name, workflow, bucket: bucket.clone(), link: link.clone() }
         if !legacy {
             row.started = when(at(node, "startedAt"))
@@ -244,7 +244,7 @@ fn required_rows(nodes: Vec<std.json.Value>, repo: str, mut jobs: Vec<str>) -> O
             if keys[i] != key { continue }
             held = true
             if order[i] > time || (order[i] == time && rank(out[i].bucket) >= rank(row.bucket)) { break }
-            order[i] = time.clone()
+            order[i] = time
             out[i] = row.clone()
             break
         }

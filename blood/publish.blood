@@ -212,6 +212,8 @@ needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Si
 
 pub enum Rebased {
     Onto { head: str, onto: str }
+    /// The rebase onto `onto` conflicts on these paths. It was aborted, and the branch is where it was.
+    Conflict { onto: str, conflicts: Vec<str> }
     Refused { why: crew.r#loop.Stop, detail: str }
 }
 
@@ -269,10 +271,9 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
         let _ = git(at, ["reset", "--quiet", "--keep", before.clone()])
     }
     if head(at) != .Some(before.clone()) || !clean(at) { return not_rebased(.RunnerThrew, "cleanup-unproven") }
-    // One path to a line, without the quotes git puts around an unusual name.
     let conflicts: Vec<str> = []
     for path in listed.stdout.split("\0") { if !path.is_empty() { conflicts.push(path.clone()) } }
-    if listed.status == "green" && !conflicts.is_empty() { return not_rebased(.RebaseConflict, std.text.join(conflicts, "\n")) }
+    if listed.status == "green" && !conflicts.is_empty() { return .Conflict { onto: onto.clone(), conflicts } }
     not_rebased(.FetchFailed, out.stderr.trim().clone())
 }
 
@@ -417,9 +418,13 @@ needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Si
 }
 
 /// `pushCiRepair` and the body update: pushes `sha`, one checked commit on the published head, to
-/// the lane branch, then rewrites the PR body and reads it back.
-pub fn push_repair(at: Checkout, sha: str, parent: str, tree: str, number: u64, body: str) -> Option<(crew.r#loop.Stop, str)>
+/// the lane branch, then rewrites the body of the PR at `url` and reads it back. `gh`'s default
+/// repository can change after the PR opened, so both calls name the PR's own.
+pub fn push_repair(at: Checkout, sha: str, parent: str, tree: str, pr: Pr, body: str) -> Option<(crew.r#loop.Stop, str)>
 needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let number = pr.number
+    let .Some(named) = crew.ci_wait.repository(pr.url, number) else { return .Some((.PrFailed, "the PR URL names no repository")) }
+    let repo = "github.com/$named"
     if head(at) != .Some(sha.clone()) || read(at, ["symbolic-ref", "--short", "HEAD"]) != .Some(at.branch.clone()) || !clean(at) {
         return .Some((.DirtyWorktree, "the checkout is not clean on the expected branch and head"))
     }
@@ -430,8 +435,8 @@ needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Si
     if read(at, ["ls-remote", "origin", ref.clone()]) != .Some("$parent\t$ref") { return .Some((.PushFailed, "remote branch no longer names the published head")) }
     let pushed = git(at, ["push", "origin", "$sha:$ref"])
     if read(at, ["ls-remote", "origin", ref.clone()]) != .Some("$sha\t$ref") { return .Some((.PushFailed, unconfirmed(pushed))) }
-    if gh(at, ["pr", "edit", "$number", "--body", body.clone()]).status != "green" { return .Some((.PrFailed, "the PR body was not updated")) }
-    let viewed = gh(at, ["pr", "view", "$number", "--json", "body"])
+    if gh(at, ["pr", "edit", "$number", "--repo", repo.clone(), "--body", body.clone()]).status != "green" { return .Some((.PrFailed, "the PR body was not updated")) }
+    let viewed = gh(at, ["pr", "view", "$number", "--repo", repo.clone(), "--json", "body"])
     let found: Option<std.json.Value> = if viewed.status == "green" { crew.record_json.parse(viewed.stdout) } else { .None }
     let .Some(record) = found else { return .Some((.PrFailed, "the PR body was not confirmed")) }
     if member(record, "body") != body { return .Some((.PrFailed, "the PR body was not confirmed")) }

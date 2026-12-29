@@ -228,9 +228,10 @@ pub fn accept(mut lane: crew.lean_turn.Lane, at: crew.publish.Checkout, open: Op
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     if open.first { return .Done { head: open.head.clone(), follow_up: .Null } }
     let checked = crew.publish.rebase_onto(at, .Some(open.onto.clone()))
-    crew.recheck.staged(mut lane, "rebase", crew.recheck.rebase_result(checked, open.onto))
+    crew.recheck.staged(mut lane, "rebase", crew.recheck.rebase_result(checked))
     match checked {
         .Onto { head: now, .. } => .Done { head: now.clone(), follow_up: follow_up.clone() },
+        .Conflict { onto, conflicts } => stopped(.RebaseConflict, [("onto", string(onto)), ("conflicts", .List { items: conflicts.map({ path => string(path) }).items })].to_vec()),
         .Refused { why, detail } => stopped(why, [("detail", string(detail))].to_vec()),
     }
 }
@@ -294,11 +295,11 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
 /// Offers the builder a free turn to resolve the rebase of a clean checkout onto `onto`, then routes
 /// its return as `resolveConflict` and `routeResolvedConflict` do. `request` is what every builder
 /// turn hears.
-pub fn resolve(mut lane: crew.lean_turn.Lane, at: crew.publish.Checkout, mut turns: Turns, mut ledger: crew.lead.Ledger, onto: str, conflicts: str, request: std.json.Value) -> Resolved
+pub fn resolve(mut lane: crew.lean_turn.Lane, at: crew.publish.Checkout, mut turns: Turns, mut ledger: crew.lead.Ledger, onto: str, conflicts: Vec<str>, request: std.json.Value) -> Resolved
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
 fails { std.sys.IoError, crew.lean_turn.Unseated } {
     let named: Vec<std.json.Value> = []
-    for path in conflicts.split("\n") { named.push(string(path)) }
+    for path in conflicts { named.push(string(path)) }
     let paths: std.json.Value = .List { items: named.items }
     let seen: Vec<(str, std.json.Value)> = [("onto", string(onto)), ("conflicts", paths.clone())].to_vec()
     // A second turn is only for a base that moved again.
@@ -315,11 +316,17 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
     ledger.refunded = false
     let got = asked(mut lane, mut turns, request, [crew.record_json.object(conflict)].to_vec(), false)?
     let rebased = crew.publish.rebase_onto(at, .Some(onto.clone()))
-    crew.recheck.staged(mut lane, "rebase", crew.recheck.rebase_result(rebased, onto))
+    crew.recheck.staged(mut lane, "rebase", crew.recheck.rebase_result(rebased))
     let head = ""
+    let left = match rebased {
+        .Onto { .. } => (crew.r#loop.Stop.RebaseConflict, ""),
+        .Conflict { conflicts: still, .. } => (crew.r#loop.Stop.RebaseConflict, std.text.join(still, "\n")),
+        .Refused { why, detail } => (why, detail.clone()),
+    }
+    let (why, detail) = left
     match rebased {
         .Onto { head: now, .. } => { head = now.clone() },
-        .Refused { why, detail } => {
+        _ => {
             if detail == "cleanup-unproven" { return .Unproven { detail: detail.clone() } }
             if !undo(mut lane, at, before) { return stopped(.RunnerThrew, [("detail", string("cleanup-unproven"))].to_vec()) }
             let status = if got.envelope is .Some(envelope) { crew.lane_core.text(envelope, "status") ?? "" } else { "" }

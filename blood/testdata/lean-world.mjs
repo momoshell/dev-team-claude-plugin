@@ -68,7 +68,7 @@ function act(prompt) {
     if (mode === 'conflict-escalate' && onto) return void envelope({ summary: 'stuck', question: 'which?' }, 'escalate')
     if (mode === 'lead-again' && nth <= 2) return void envelope({ summary: 'stuck', question: 'which ' + nth + '?' }, 'escalate')
     writeFileSync(work + '/a.txt', 'hello ' + nth + '\\n')
-    if (mode.startsWith('late-lock')) spawnSync('sh', ['-c', 'sed -i s/^one$/ours/ package-lock.json'], { cwd: work })
+    if (mode.startsWith('late-lock')) writeFileSync(work + '/package-lock.json', readFileSync(work + '/package-lock.json', 'utf8').replace(/^one$/m, 'ours'))
     if (mode === 'split') { mkdirSync(work + '/lib'); writeFileSync(work + '/lib/b.txt', 'b\\n') }
     const sh = (line) => spawnSync('sh', ['-c', line], { cwd: work })
     if (mode === 'rework' && nth === 2) writeFileSync(work + '/late.txt', 'late\\n')
@@ -96,7 +96,7 @@ function act(prompt) {
     if (mode === 'stray') writeFileSync(work + '/stray.txt', 'x')
     // The base moves after the refresh and the prediction, so only the publication recheck sees it.
     if (['late-base', 'proof-late-base', 'late-conflict', 'absorbed'].includes(mode)) spawnSync('sh', ['-c', 'git clone -q -b trunk ../origin.git ../other && cd ../other && ' + (mode === 'absorbed' ? 'echo hello 1 > a.txt' : mode === 'late-conflict' ? 'echo theirs > a.txt' : 'echo theirs > b.txt') + ' && git add -A && git commit -qm theirs && git push -q origin trunk'], { cwd: work })
-    if (mode.startsWith('late-lock') && nth === 1) spawnSync('sh', ['-c', 'git clone -q -b trunk ../origin.git ../other && cd ../other && sed -i s/^nine$/theirs/ package-lock.json && git commit -qam theirs && git push -q origin trunk'], { cwd: work })
+    if (mode.startsWith('late-lock') && nth === 1) spawnSync('sh', ['-c', 'git clone -q -b trunk ../origin.git ../other && cd ../other && sed s/^nine$/theirs/ package-lock.json > next && mv next package-lock.json && git commit -qam theirs && git push -q origin trunk'], { cwd: work })
     // The base moves again during the lock-only review: the commit is published where it is.
     if (mode === 'late-lock' && nth === 2) spawnSync('sh', ['-c', 'cd ../other && echo again > b.txt && git add -A && git commit -qm again && git push -q origin trunk'], { cwd: work })
     // What the prescribed command shows this reviewer.
@@ -165,6 +165,9 @@ if (${JSON.stringify(mode.startsWith('ci-'))}) {
   else if (args[1] === 'create') { writeFileSync(root + '/first', head()); writeFileSync(open, JSON.stringify([{ number: 1, url, state: 'OPEN', headRefName: 'lane', baseRefName: 'trunk', isCrossRepository: false }])) }
   else if (args[1] === 'edit') writeFileSync(root + '/body', args[args.indexOf('--body') + 1])
   else if (args[1] === 'graphql') {
+    // GitHub refuses a query whose braces do not close.
+    const query = args.find((arg) => arg.startsWith('query='))
+    if (query.split('{').length !== query.split('}').length) { process.stderr.write('Expected NAME, actual: (none)'); process.exit(1) }
     const oid = head(), first = readFileSync(root + '/first', 'utf8')
     const red = mode === 'ci-base-red' || (mode === 'ci-repair' && oid === first) || (mode === 'ci-environment' && !rerun)
     const job = rerun ? 8 : 7
@@ -455,7 +458,10 @@ for (const [mode, reason, turns, changes] of LANES) {
   assert.match(lane.git(lane.origin, 'show', 'lane:a.txt'), ['resolved', 'resolved-silent', 'late-conflict'].includes(mode) ? /^hello both$/ : /^hello \d$/)
   // The committed tree is the one the last complete reviewer verdict read.
   const snapshot = rows.findLast((row) => row.event === 'verdict' && row.reviewerSnapshot)?.reviewerSnapshot
-  if (mode !== 'moved-base') assert.equal(snapshot?.tree, lane.git(lane.origin, 'rev-parse', 'lane^{tree}'), context())
+  const scope = rows.find((row) => row.event === 'recheck-scope' && row.review !== 'fresh')
+  if (scope) assert.equal(scope.rebased, lane.git(lane.origin, 'rev-parse', 'lane'), context())
+  const checked = scope && mode !== 'late-lock' ? lane.git(lane.work, 'rev-parse', `${scope.reviewed}^{tree}`) : lane.git(lane.origin, 'rev-parse', 'lane^{tree}')
+  if (mode !== 'moved-base') assert.equal(snapshot?.tree, checked, context())
   assert.equal(rows.some((row) => row.event === 'check' && row.check === 'checked-tree'), true, context())
   assert.equal(rows.some((row) => row.event === 'tier-raised' && row.to === 'judge' && row.reason === 'protected-path'), mode.endsWith('protected'), context())
   if (mode === 'judge') assert.equal(rows.filter((row) => row.event === 'verdict' && row.role === 'tech-lead').length, 2, context())

@@ -76,8 +76,8 @@ test "a listing cut before its last name ends leaves the scope unmeasured" {
 }
 
 test "a green rebase names its head and base, a conflict its paths" {
-    let green = rebase_result(.Onto { head: "h", onto: "o" }, "")
+    let green = rebase_result(.Onto { head: "h", onto: "o" })
     assert std.json.encode(green) == "{\"status\":\"green\",\"reason\":null,\"head\":\"h\",\"onto\":\"o\"}"
-    let red = rebase_result(.Refused { why: .RebaseConflict, detail: "a\nb" }, "o")
+    let red = rebase_result(.Conflict { onto: "o", conflicts: ["a", "b"].to_vec() })
     assert std.json.encode(red) == "{\"status\":\"red\",\"reason\":\"rebase-conflict\",\"onto\":\"o\",\"conflicts\":[\"a\",\"b\"]}"
 }

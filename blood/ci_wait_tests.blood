@@ -162,3 +162,21 @@ test "an unread rollup has no checks list, and a red wait that cannot go on is u
     let ended = unmeasured(mut fields, "PR head or target could not be reconfirmed")
     assert ended is .Stopped { why, observation } && why == .CiUnmeasured && text(observation, "status") == "unmeasured" && text(observation, "reason") == "ci-unmeasured"
 }
+
+test "the rollup query closes, and the latest run of a check wins whatever its time's precision" {
+    let depth: i64 = 0
+    for i in 0..QUERY.len() {
+        if QUERY.byte(i) == '{' { depth += 1 }
+        if QUERY.byte(i) == '}' { depth -= 1 }
+        assert depth >= 0
+    }
+    assert depth == 0
+    // A pass at :00Z is older than its replacement at :00.001Z.
+    let old = "{\"__typename\":\"CheckRun\",\"name\":\"test\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\",\"isRequired\":true,\"startedAt\":\"2026-01-01T00:00:00Z\",\"detailsUrl\":\"x\"}"
+    let new = "{\"__typename\":\"CheckRun\",\"name\":\"test\",\"status\":\"IN_PROGRESS\",\"conclusion\":null,\"isRequired\":true,\"startedAt\":\"2026-01-01T00:00:00.001Z\",\"detailsUrl\":\"x\"}"
+    for order in ["[$old,$new]", "[$new,$old]"] {
+        let jobs: Vec<str> = []
+        let .Some(rows) = required_rows(items(std.json.Value.parse(order)?), "o/r", mut jobs) else { assert false }
+        assert rows.len() == 1 && rows[0].bucket == "pending"
+    }
+}

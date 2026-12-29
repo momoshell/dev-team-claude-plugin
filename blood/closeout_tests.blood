@@ -1,0 +1,167 @@
+namespace crew.closeout
+
+/// Runs one case of `testdata/closeout-world.mjs`, numbered as in `crew/closeout.test.mjs`: Node and
+/// Blood on equal synthetic lanes.
+fn same(number: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    let dir = std.test.TempDir.new()?
+    defer std.test.TempDir.close(move dir) ?? ()
+    let world = std.sys.command("node")
+    for arg in ["testdata/closeout-world.mjs", "-", std.test.TempDir.path(dir).clone(), number.clone()] { std.sys.arg(mut world, arg.clone()) }
+    let ran = std.sys.Process.run_status(world)?
+    assert ran.stderr == ""
+    assert ran.status is .Code
+    if ran.status is .Code { code } { assert code == 0 }
+}
+
+@timeout(ms: 180000)
+test "closeout preserves journal refusal messages for malformed and non-object rows (#2324)" { provide { std.sys.Host } { same("1")? } }
+
+@timeout(ms: 180000)
+test "discard is not blocked by a claim whose pid now names a later process (S3-4)" { provide { std.sys.Host } { same("2")? } }
+
+@timeout(ms: 180000)
+test "discard ends a lane whose review stop is followed by the in-flight suite's rows (#2304)" { provide { std.sys.Host } { same("3")? } }
+
+@timeout(ms: 180000)
+test "discard ends an accepted lane whose published PR GitHub reports CLOSED" { provide { std.sys.Host } { same("4")? } }
+
+@timeout(ms: 180000)
+test "closeout with the worktree directory gone refuses a branch whose tip is not the merged PR head, with nothing archived" { provide { std.sys.Host } { same("5")? } }
+
+@timeout(ms: 180000)
+test "closeout with the worktree directory gone checks the branch tip against the merged head and deletes the branch" { provide { std.sys.Host } { same("6")? } }
+
+@timeout(ms: 180000)
+test "closeout with the worktree directory gone refuses when no checkout of the PR repository sits beside it" { provide { std.sys.Host } { same("7")? } }
+
+@timeout(ms: 180000)
+test "closeout skips an origin-less sibling and checks and deletes the branch" { provide { std.sys.Host } { same("8")? } }
+
+@timeout(ms: 180000)
+test "closeout refuses a failed origin probe even when another checkout matches" { provide { std.sys.Host } { same("9")? } }
+
+@timeout(ms: 180000)
+test "closeout retried after a failed move archives the lane, treating the absent worktree and branch as done" { provide { std.sys.Host } { same("10")? } }
+
+@timeout(ms: 180000)
+test "discard ends a lane with no journal whose run pid is absent or dead" { provide { std.sys.Host } { same("11")? } }
+
+@timeout(ms: 180000)
+test "discard ends a lane with only a base-ci row when its run pid is absent or dead" { provide { std.sys.Host } { same("12")? } }
+
+@timeout(ms: 180000)
+test "discard archives a prelaunch orphan only after proving the starter, registration and branch are gone" { provide { std.sys.Host } { same("13")? } }
+
+@timeout(ms: 180000)
+test "discard refuses a branch tip on neither a remote ref nor the base and prints the sha it deletes" { provide { std.sys.Host } { same("14")? } }
+
+@timeout(ms: 180000)
+test "a lane stopped in plan with no pull request is discarded: worktree and branch removed, lane archived, no gh call" { provide { std.sys.Host } { same("15")? } }
+
+@timeout(ms: 180000)
+test "a lane whose returned finish pass stopped is abandoned with crew finish and then discarded" { provide { std.sys.Host } { same("16")? } }
+
+@timeout(ms: 180000)
+test "a lane whose returned finish pass died is abandoned with crew finish and then discarded" { provide { std.sys.Host } { same("17")? } }
+
+@timeout(ms: 180000)
+test "closeout and discard hold the stop claim and refuse live owners" { provide { std.sys.Host } { same("18")? } }
+
+@timeout(ms: 180000)
+test "discard tears down a stopped or done lane whose recorded PR is closed unmerged" { provide { std.sys.Host } { same("19")? } }
+
+@timeout(ms: 180000)
+test "discard refuses a stopped lane whose recorded PR is not closed, with nothing changed" { provide { std.sys.Host } { same("20")? } }
+
+@timeout(ms: 180000)
+test "discard refuses a closed-PR lane when gh cannot prove the PR is closed, with nothing changed" { provide { std.sys.Host } { same("21")? } }
+
+@timeout(ms: 180000)
+test "discard of a closed-PR lane still refuses a finish record and a lane not proven stopped, with nothing changed" { provide { std.sys.Host } { same("22")? } }
+
+@timeout(ms: 180000)
+test "a dead run with no pull request and no stop verdict is discarded" { provide { std.sys.Host } { same("23")? } }
+
+@timeout(ms: 180000)
+test "discard of a dead run stops a proven live seat process group recorded under seat-runtime and names it" { provide { std.sys.Host } { same("24")? } }
+
+@timeout(ms: 180000)
+test "closeout leaves a reused pgid whose live leader is not the recorded seat alone and reports it unproven" { provide { std.sys.Host } { same("25")? } }
+
+@timeout(ms: 180000)
+test "closeout reports an unreadable seat-runtime entry as not proven instead of skipping it" { provide { std.sys.Host } { same("26")? } }
+
+@timeout(ms: 180000)
+test "closeout leaves a recorded pgid it cannot prove is the seat alone and reports it unproven" { provide { std.sys.Host } { same("27")? } }
+
+@timeout(ms: 180000)
+test "merged closeout stops a proven live seat process group recorded under seat-runtime and names it" { provide { std.sys.Host } { same("28")? } }
+
+@timeout(ms: 180000)
+test "merged closeout leaves a seat group whose marker owner is alive and reports it unproven" { provide { std.sys.Host } { same("29")? } }
+
+@timeout(ms: 180000)
+test "merged closeout leaves a seat group whose ps start time is outside the marker window and reports it unproven" { provide { std.sys.Host } { same("30")? } }
+
+@timeout(ms: 180000)
+test "discard refuses a lane whose recorded pid is still alive, with nothing changed" { provide { std.sys.Host } { same("31")? } }
+
+@timeout(ms: 180000)
+test "dirty discard prints a recoverable checkpoint before removing the worktree" { provide { std.sys.Host } { same("32")? } }
+
+@timeout(ms: 180000)
+test "discard refuses a lean.json naming another lane worktree, with nothing changed" { provide { std.sys.Host } { same("33")? } }
+
+@timeout(ms: 180000)
+test "closeout usage names --discard and bad discard usage exits 2" { provide { std.sys.Host } { same("34")? } }
+
+@timeout(ms: 180000)
+test "a dead run with no pull request is refused as run-died naming crew record-pr, with only its stop recorded" { provide { std.sys.Host } { same("35")? } }
+
+@timeout(ms: 180000)
+test "merged closeout lists open findings through CI settlement without duplicates" { provide { std.sys.Host } { same("36")? } }
+
+@timeout(ms: 180000)
+test "CL1-CL3 a merged clean lane loses worktree and branch and moves to the archive, in order" { provide { std.sys.Host } { same("37")? } }
+
+@timeout(ms: 180000)
+test "a lane archived before is closed out to the next free archive destination, keeping the previous archive" { provide { std.sys.Host } { same("38")? } }
+
+@timeout(ms: 180000)
+test "archive selection ignores older directory metadata changes" { provide { std.sys.Host } { same("39")? } }
+
+@timeout(ms: 180000)
+test "a discarded lane archived before is archived to a suffixed destination, keeping the previous archive" { provide { std.sys.Host } { same("40")? } }
+
+@timeout(ms: 180000)
+test "a third archive of one lane name takes the next free suffix and keeps both earlier archives" { provide { std.sys.Host } { same("41")? } }
+
+@timeout(ms: 180000)
+test "the move is the last effect: a failing rename happens after worktree and branch, and nothing is deleted" { provide { std.sys.Host } { same("42")? } }
+
+@timeout(ms: 180000)
+test "CL4 an unmerged PR is refused with nothing changed" { provide { std.sys.Host } { same("43")? } }
+
+@timeout(ms: 180000)
+test "an unmerged closeout does not signal a proven seat" { provide { std.sys.Host } { same("44")? } }
+
+@timeout(ms: 180000)
+test "CL5 a worktree with uncommitted changes is refused with nothing changed" { provide { std.sys.Host } { same("45")? } }
+
+@timeout(ms: 180000)
+test "bad usage exits 2; a missing lane or a journal with no pr row is refused with nothing changed" { provide { std.sys.Host } { same("46")? } }
+
+@timeout(ms: 180000)
+test "a lean.json naming another lane worktree is refused with nothing changed" { provide { std.sys.Host } { same("47")? } }
+
+@timeout(ms: 180000)
+test "a branch whose tip is not the merged PR head is refused with nothing changed" { provide { std.sys.Host } { same("48")? } }
+
+@timeout(ms: 180000)
+test "a merged PR from another repository is refused with nothing changed" { provide { std.sys.Host } { same("49")? } }
+
+@timeout(ms: 180000)
+test "an origin on a lookalike host is refused with nothing changed" { provide { std.sys.Host } { same("50")? } }
+
+@timeout(ms: 180000)
+test "https and ssh GitHub origins both match the PR repository" { provide { std.sys.Host } { same("51")? } }

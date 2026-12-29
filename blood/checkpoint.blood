@@ -1,7 +1,225 @@
-/// The checkpoint ref of a lane, from `crew/checkpoint.mjs`. The capture is a later feature.
+/// The checkpoint of a stopped lane, as `captureCheckpoint` of `crew/checkpoint.mjs` takes it: the
+/// whole worktree committed through a private index on `refs/crew/<lane>/checkpoint`, with no change
+/// to the lane's branch, index or files. POSIX only.
 namespace crew.checkpoint
+
+/// Node's limit on each Git operation of a capture.
+pub const GIT_MS: u64 = 10000
+
+const REPO_FILE: str = "checkpoint-repo.json"
 
 /// The ref that holds the checkpoint of `lane`, a lane name the caller has checked.
 pub fn checkpoint_ref(lane: str) -> str {
     "refs/crew/$lane/checkpoint"
+}
+
+/// Why a checkpoint could not be taken or read.
+pub struct Failed {
+    pub why: str
+    /// Git exited 1 and wrote nothing, which is how a quiet lookup says a ref is not there.
+    pub quiet: bool = false
+}
+
+struct Git {
+    cwd: str
+    ms: u64
+    /// Closeout's rules (`reuseFrom`): the repository the capture must be in, else empty.
+    reuse: str = ""
+}
+
+fn run(at: Git, program: str, args: Vec<str>, env: Vec<str>) -> crew.checks.Run
+needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { std.sys.IoError } {
+    let watcher = crew.child.stop_signals()?
+    let controls = crew.checks.Controls.new()
+    controls.raw_output = true
+    let out = crew.checks.run(crew.checks.Spec { cwd: at.cwd.clone(), program: program.clone(), args: args.clone(), env: env.clone(), timeout_ms: at.ms }, controls, watcher)
+    crew.child.end_if_stopped(move watcher, out.stopped || out.status == "cancelled")?
+    out
+}
+
+/// One Git operation on the private `index`, or on the live one when it is empty. `input` names a
+/// file given to Git as its standard input.
+fn git(at: Git, args: Vec<str>, index: str, input: str) -> crew.checks.Run
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { std.sys.IoError, Failed } {
+    let env = crew.checks.git_env()
+    if !index.is_empty() { env.push("GIT_INDEX_FILE=$index") }
+    let all: Vec<str> = ["--no-replace-objects", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.splitIndex=false", "-c", "user.name=crew", "-c", "user.email=crew@localhost"].to_vec()
+    for arg in args { all.push(arg.clone()) }
+    let program = "git"
+    if !input.is_empty() {
+        // The runner gives a command no input, so a shell opens the file for Git.
+        let wrapped: Vec<str> = ["-c", "exec git \"$$@\" < \"$$0\"", input.clone()].to_vec()
+        for arg in all { wrapped.push(arg.clone()) }
+        program = "sh"
+        all = wrapped
+    }
+    let out = run(at, program, all, env)?
+    if out.status != "green" {
+        let how = if !at.reuse.is_empty() && out.timed_out { "ETIMEDOUT" } else if out.code is .Some(code) && out.reason == "exit-nonzero" { "$code" } else { crew.checks.why(out) }
+        fail Failed { why: "git ${args[0]} failed ($how)", quiet: out.status == "red" && out.code == .Some(1u8) && out.raw.len() == 0 && out.stderr.is_empty() }
+    }
+    if !at.reuse.is_empty() && !out.stderr.is_empty() { fail Failed { why: "git ${args[0]}: ${out.stderr.trim()}" } }
+    out
+}
+
+fn line(at: Git, args: Vec<str>, index: str) -> str
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { std.sys.IoError, Failed } {
+    let out = git(at, args, index, "")?.stdout
+    if out.ends_with("\n") { out[0..out.len() - 1].clone() } else { out }
+}
+
+fn oid(text: str) -> bool {
+    crew.seat_value.hex(text, 40, 40) || crew.seat_value.hex(text, 64, 64)
+}
+
+/// The repository `checkpoint-repo.json` in `task_dir` names, `.None` when there is no such file.
+pub fn read_repo(task_dir: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, Failed } {
+    let path = std.path.join(task_dir, REPO_FILE)
+    try {
+        if !(std.sys.Fs.lstat(path)?.kind is .File) { fail Failed { why: "checkpoint repository locator is not a regular file" } }
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => { return .None },
+        _ => ?,
+    }
+    // Read apart from the parse, so that a file that cannot be read keeps its error.
+    let text = crew.lane_core.read_lossy(path)?
+    let found = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    let dir = crew.lane_core.text(found, "commonDir") ?? ""
+    if !dir.starts_with("/") || !std.path.is_normalized(dir) || crew.lane_core.real(dir)? != dir { fail Failed { why: "invalid checkpoint repository directory" } }
+    .Some(dir)
+}
+
+/// The index entries of `ls-files --stage -z`, every conflict stage turned into stage zero.
+fn collapsed(mut raw: Vec<u8>) -> Vec<u8> {
+    let start: u64 = 0
+    let tab = false
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b == 0 {
+            start = i + 1
+            tab = false
+        } else if b == '\t' && !tab {
+            tab = true
+            if i >= start + 2 && raw[i - 2] == ' ' && raw[i - 1] >= '1' && raw[i - 1] <= '3' { raw[i - 1] = '0' }
+        }
+    }
+    raw.clone()
+}
+
+/// A capture: the commit, or why there is none. A failed capture changes nothing about a stop.
+pub struct Captured {
+    pub checkpoint: Option<str>
+    pub reason: str
+}
+
+fn lane_tree(at: Git, lane: str, task_dir: str, temp: str, head: str, common: str, token: str) -> str
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { std.sys.IoError, std.os.Errno, Failed } {
+    let index = "$temp/index"
+    let _ = git(at, ["read-tree", head.clone()], index, "")?
+    // Staged additions, and HEAD paths staged for removal, are part of the worktree too.
+    let staged = git(at, ["ls-files", "--stage", "-z"], "", "")?.raw
+    if staged.len() > 0 {
+        std.sys.Fs.write("$temp/staged", collapsed(mut staged))?
+        let _ = git(at, ["update-index", "-z", "--index-info"], index, "$temp/staged")?
+    }
+    if at.reuse.is_empty() {
+        let _ = git(at, ["add", "-A"], index, "")?
+    } else {
+        let _ = git(at, ["add", "--sparse", "-A"], index, "")?
+        // Gitlinks record commits, not the files inside their worktrees.
+        for entry in git(at, ["ls-files", "--stage", "-z"], index, "")?.stdout.split("\0") {
+            if !entry.starts_with("160000 ") { continue }
+            let tab = try { entry.find("\t")? } catch { NotFound => continue }
+            let path = std.path.join(at.cwd, entry[tab + 1..entry.len()].clone())
+            if std.sys.Fs.exists(path)? && std.sys.Fs.list(path)?.len() > 0 { fail Failed { why: "checkpoint cannot save files inside $path" } }
+        }
+    }
+    let tree = line(at, ["write-tree"], index)?
+    if !oid(tree) { fail Failed { why: "worktree snapshot SHA is invalid" } }
+    let prior = ""
+    if !at.reuse.is_empty() {
+        let found = try {
+            line(at, ["rev-parse", "--verify", "--quiet", checkpoint_ref(lane)], "")?
+        } catch {
+            Failed { why, quiet } => if quiet { "" } else { fail Failed { why: why.clone() } },
+            _ => ?,
+        }
+        if !found.is_empty() {
+            if !oid(found) || line(at, ["cat-file", "-t", found.clone()], "")? != "commit" { fail Failed { why: "checkpoint ref does not name a commit" } }
+            if line(at, ["rev-parse", "--verify", "$found^{tree}"], "")? == tree { prior = found.clone() }
+        }
+    }
+    let commit = if !prior.is_empty() { prior.clone() } else {
+        line(at, ["commit-tree", tree.clone(), "--no-gpg-sign", "-p", head.clone(), "-m", "crew stop checkpoint $token"], index)?
+    };
+    if !oid(commit) { fail Failed { why: "checkpoint commit SHA is invalid" } }
+    if read_repo(task_dir)?.is_none() {
+        let locator = "$temp/$REPO_FILE"
+        {
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(locator), std.sys.OpenHow.CreateNew, 0o600)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, "{\"commonDir\":${std.json.encode(common)}}\n")?
+        }
+        // A link never replaces a locator that another capture put there first.
+        try {
+            std.os.link(locator, std.path.join(task_dir, REPO_FILE))?
+        } catch {
+            std.os.Errno { code } => { if code != 17 { fail std.os.Errno { code } } },
+        }
+    }
+    if read_repo(task_dir)? != .Some(common.clone()) { fail Failed { why: "checkpoint repository changed" } }
+    if prior.is_empty() {
+        let _ = git(at, ["update-ref", "--no-deref", "--create-reflog", "-m", "crew stop checkpoint", checkpoint_ref(lane), commit.clone()], "", "")?
+    }
+    commit
+}
+
+fn captured(lane: str, cwd: str, task_dir: str, ms: u64, reuse: str) -> str
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
+fails { std.sys.IoError, std.os.Errno, Failed } {
+    if !crew.lane_source.is_lane(lane) { fail Failed { why: "invalid checkpoint lane" } }
+    if !cwd.starts_with("/") { fail Failed { why: "checkpoint needs an absolute worktree path" } }
+    let root = crew.lane_core.real(cwd)?
+    if !root.ends_with("/dt-$lane") { fail Failed { why: "checkpoint needs the lane worktree" } }
+    let at = Git { cwd: root.clone(), ms, reuse: reuse.clone() }
+    let top = line(at, ["rev-parse", "--show-toplevel"], "")?
+    if !top.starts_with("/") || std.sys.Fs.resolve(top)? != root { fail Failed { why: "checkpoint needs the worktree root" } }
+    let head = line(at, ["rev-parse", "--verify", "HEAD^{commit}"], "")?
+    if !oid(head) { fail Failed { why: "checkpoint could not measure HEAD" } }
+    if !task_dir.starts_with("/") { fail Failed { why: "checkpoint needs an absolute task directory" } }
+    let task = std.sys.Fs.resolve(task_dir)?
+    if task == root || task.starts_with("$root/") { fail Failed { why: "checkpoint task directory is inside the worktree" } }
+    let common = std.sys.Fs.resolve(line(at, ["rev-parse", "--path-format=absolute", "--git-common-dir"], "")?)?
+    if !reuse.is_empty() && common != reuse { fail Failed { why: "checkpoint repository changed" } }
+    let token = std.Uuid.text(std.Uuid.v4()?)
+    let temp = "$task/.checkpoint-$token"
+    std.sys.Fs.create_dir_mode(temp, 0o700)?
+    defer {
+        // What is left behind does not change the capture.
+        let _ = try { std.sys.Fs.remove_tree(temp)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    lane_tree(at, lane, task, temp, head, common, token)?
+}
+
+/// Captures the worktree of `lane` at `cwd`. `git_ms` bounds each Git operation.
+pub fn capture(lane: str, cwd: str, task_dir: str, git_ms: u64) -> Captured
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals } {
+    capture_for_closeout("", lane, cwd, task_dir, git_ms)
+}
+
+/// `capture` with `reuseFrom`: the repository must be `expected_common_dir`, an unchanged tree keeps
+/// the last checkpoint, sparse paths are saved, and files inside a submodule are refused.
+pub fn capture_for_closeout(expected_common_dir: str, lane: str, cwd: str, task_dir: str, git_ms: u64) -> Captured
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals } {
+    try {
+        Captured { checkpoint: .Some(captured(lane, cwd, task_dir, git_ms, expected_common_dir)?), reason: "" }
+    } catch {
+        std.sys.IoError { kind, .. } => Captured { checkpoint: .None, reason: crew.journal.error_code(kind) },
+        std.os.Errno { code } => Captured { checkpoint: .None, reason: "system error $code" },
+        Failed { why } => Captured { checkpoint: .None, reason: why.clone() },
+    }
 }

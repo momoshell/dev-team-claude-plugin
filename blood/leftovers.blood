@@ -6,6 +6,8 @@ namespace crew.leftovers
 pub struct RunLimits {
     pub timeout_ns: u64
     pub max_stream_bytes: u64
+    /// False leaves the child in crew's process group, so that a terminal stop ends both.
+    pub own_group: bool = true
 }
 
 /// `RUN_OPTIONS` of `crew/lane-core.mjs`.
@@ -14,11 +16,14 @@ pub fn limits() -> RunLimits {
 }
 
 /// A finished child. `code` is Node's name for why it could not be run to its end.
-struct Ran {
-    ok: bool
-    stdout: str
-    quiet: bool
-    code: Option<str>
+pub struct Ran {
+    pub ok: bool
+    pub stdout: str
+    pub quiet: bool
+    pub code: Option<str>
+    pub stderr: str = ""
+    /// The exit status of a child that exited.
+    pub status: Option<u8> = .None
 }
 
 fn not_run(code: str) -> Ran {
@@ -49,7 +54,7 @@ fn locate(program: str, cwd: str, env: Vec<str>) -> Option<str> needs { std.sys.
     blocked
 }
 
-fn run_child(program: str, args: Vec<str>, cwd: str, env: Vec<str>, bounds: RunLimits) -> Ran
+pub fn run_child(program: str, args: Vec<str>, cwd: str, env: Vec<str>, bounds: RunLimits) -> Ran
 needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let .Some(found) = locate(program, cwd, env) else { return not_run("ENOENT") }
     let cmd = std.sys.command(found)
@@ -58,14 +63,21 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     }
     std.sys.in_dir(mut cmd, cwd)
     cmd.env = .Some(env.clone())
+    let options = std.sys.SpawnOptions.piped()
+    options.own_group = bounds.own_group
     try {
-        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        let child = std.sys.spawn_io(cmd, options)?
         defer std.sys.IoChild.abort(move child)
         child.close_stdin()
         collect(mut child, bounds)?
     } catch {
         std.sys.IoError { kind, .. } => not_run(crew.journal.error_code(kind)),
     }
+}
+
+/// A child stopped before its end, with what it had written.
+fn cut(code: str, out: std.bytes.Bytes, err: std.bytes.Bytes) -> Ran {
+    Ran { ok: false, stdout: std.sys.decode_utf8_lossy(out.view_of().to_vec()), quiet: err.len() == 0, code: .Some(code.clone()), stderr: std.sys.decode_utf8_lossy(err.view_of().to_vec()) }
 }
 
 /// Reads both streams in turn under one deadline.
@@ -76,7 +88,7 @@ fn collect(mut child: std.sys.IoChild, bounds: RunLimits) -> Ran needs { std.sys
     let out_done = false
     let err_done = false
     while !out_done || !err_done {
-        if std.sys.Clock.now() >= deadline { return not_run("ETIMEDOUT") }
+        if std.sys.Clock.now() >= deadline { return cut("ETIMEDOUT", out, err) }
         if !out_done {
             out_done = try {
                 child.read_stdout_within(mut out, 1000000)? == 0
@@ -93,14 +105,18 @@ fn collect(mut child: std.sys.IoChild, bounds: RunLimits) -> Ran needs { std.sys
                 _ => ?,
             }
         }
-        if out.len() > bounds.max_stream_bytes || err.len() > bounds.max_stream_bytes { return not_run("ENOBUFS") }
+        if out.len() > bounds.max_stream_bytes || err.len() > bounds.max_stream_bytes { return cut("ENOBUFS", out, err) }
     }
     let now = std.sys.Clock.now()
     let left: u64 = if now < deadline { deadline - now } else { 0 }
-    let .Some(exit) = child.wait_within(left)? else { return not_run("ETIMEDOUT") }
+    let .Some(exit) = child.wait_within(left)? else { return cut("ETIMEDOUT", out, err) }
     let ok = false
-    if exit is .Code { code } { ok = code == 0 }
-    Ran { ok, stdout: std.sys.decode_utf8_lossy(out.view_of().to_vec()), quiet: err.len() == 0, code: .None }
+    let status: Option<u8> = .None
+    if exit is .Code { code } {
+        ok = code == 0
+        status = .Some(code)
+    }
+    Ran { ok, stdout: std.sys.decode_utf8_lossy(out.view_of().to_vec()), quiet: err.len() == 0, code: .None, stderr: std.sys.decode_utf8_lossy(err.view_of().to_vec()), status }
 }
 
 /// The trimmed output of a child that must succeed.
@@ -138,7 +154,7 @@ fn git_env() -> Vec<str> needs { std.sys.Env } {
 }
 
 /// The environment of the history commands: pathspecs are taken as written.
-fn history_env() -> Vec<str> needs { std.sys.Env } {
+pub fn history_env() -> Vec<str> needs { std.sys.Env } {
     let env: Vec<str> = []
     for pair in git_env() {
         if !pair.starts_with("GIT_LITERAL_PATHSPECS=") && !pair.starts_with("GIT_ICASE_PATHSPECS=") { env.push(pair.clone()) }
@@ -148,7 +164,7 @@ fn history_env() -> Vec<str> needs { std.sys.Env } {
     env
 }
 
-fn lower(s: str) -> str {
+pub fn lower(s: str) -> str {
     let out = std.bytes.Bytes.new()
     for i in 0..s.len() {
         let b = s.byte(i)
@@ -157,12 +173,12 @@ fn lower(s: str) -> str {
     out.to_str() ?? ""
 }
 
-fn tail(s: str, from: u64) -> str {
+pub fn tail(s: str, from: u64) -> str {
     s[from..s.len()].clone()
 }
 
 /// `owner/repo` of a GitHub remote, in lower case.
-fn github_repo(remote: str) -> Option<str> {
+pub fn github_repo(remote: str) -> Option<str> {
     let path = ""
     if remote.starts_with("https://") {
         let rest = tail(remote, 8)
@@ -257,18 +273,18 @@ fn entry(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } fails { cre
     }
 }
 
-struct Receipt {
-    discarded: bool
-    destination: str
-    pr: Option<str>
-    head: Option<str>
+pub struct Receipt {
+    pub discarded: bool
+    pub destination: str
+    pub pr: Option<str>
+    pub head: Option<str>
 }
 
 /// `readCloseoutMode`, reading only inside the copy. The destination is compared, never followed.
-fn receipt(copy: crew.lane_source.Archived) -> Option<Receipt> needs { std.sys.Fs } fails { crew.published_points.Refused } {
-    let file = std.path.join(copy.dir, "task/closeout-mode.json")
+pub fn receipt(lane: str, dir: str) -> Option<Receipt> needs { std.sys.Fs } fails { crew.published_points.Refused } {
+    let file = std.path.join(dir, "task/closeout-mode.json")
     let .Some(kind) = entry(file)? else { return .None }
-    if !(kind is .File) || !crew.lane_core.within(copy.dir, file) { fail crew.published_points.Refused { message: "invalid closeout receipt file" } }
+    if !(kind is .File) || !crew.lane_core.within(dir, file) { fail crew.published_points.Refused { message: "invalid closeout receipt file" } }
     let text = try {
         crew.lane_core.read_lossy(file)?
     } catch {
@@ -280,7 +296,7 @@ fn receipt(copy: crew.lane_source.Archived) -> Option<Receipt> needs { std.sys.F
     let pr = crew.lane_core.text(row, "pr")
     let head = crew.lane_core.text(row, "headRefOid")
     let members: u64 = 3
-    let bad = !crew.lane_core.is(row, "lane", copy.lane) || !destination.starts_with("/") || !(mode == "merged" || mode == "discarded")
+    let bad = !crew.lane_core.is(row, "lane", lane) || !destination.starts_with("/") || !(mode == "merged" || mode == "discarded")
     if row.get_view("pr") is .Some(_) {
         members += 1
         if pr is .None { bad = true }
@@ -336,36 +352,13 @@ fn known_tier(tier: str) -> bool {
     tier == "mechanical" || tier == "build" || tier == "judge"
 }
 
-fn report_note(report: std.json.Value) -> Option<str> {
-    if crew.published_points.truthy(crew.published_points.get(report, "reason")) {
-        return .Some("Not measured: ${crew.lane_core.text(report, "reason") ?? ""}.")
-    }
-    let notes: Vec<str> = []
-    if crew.published_points.get(report, "dropped") is .Some(dropped) {
-        let count = crew.lane_core.safe_uint(dropped, "count") ?? 0
-        let reasons: Vec<str> = []
-        if crew.published_points.get(dropped, "reasons") is .Some(list) {
-            for i in 0..list.len() {
-                let .Some(why) = list.at_view(i) else { continue }
-                let text = why.as_str() ?? ""
-                if !reasons.contains(text) { reasons.push(text) }
-            }
-        }
-        notes.push("$count ${if count == 1 { "item" } else { "items" }} dropped: ${std.text.join(reasons, "; ")}.")
-    }
-    if crew.published_points.truthy(crew.published_points.get(report, "checksUnreadable")) {
-        notes.push("Outward checks were unreadable; non-doc items are unchecked.")
-    }
-    if notes.len() == 0 { .None } else { .Some(std.text.join(notes, " ")) }
-}
-
 /// One copy, in the order Node decides it. `known` says the copy's repository and time were read.
 fn judge(copy: crew.lane_source.Archived, w: Window) -> Outcome
 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let found: Option<Receipt> = .None
     let receipt_error: Option<str> = .None
     try {
-        found = receipt(copy)?
+        found = receipt(copy.lane, copy.dir)?
         if found is .Some(r) {
             if r.destination != copy.path { fail crew.published_points.Refused { message: "closeout receipt names a different archive copy" } }
         }
@@ -459,7 +452,7 @@ needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { crew.p
     if tier is .None { tier = rostered }
     let note: Option<str> = .None
     if points.report is .Some(report) {
-        note = report_note(report)
+        note = crew.open_point_text.report_note(report)
     } else if !points.hand_finished {
         let rank = if tier is .Some(name) { tier_rank(name) } else { 0 }
         if rank > 0 || raised {
@@ -473,122 +466,24 @@ needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { crew.p
     Outcome.Printable { lane: Lane { lane: copy.lane.clone(), at, url, points: points.clone(), note, head } }
 }
 
-/// Whether files changed on the default branch since a lane's head, asking Git once per question.
-struct History {
-    cwd: str
-    bounds: RunLimits
-    default_head: Option<str>
-    measured: bool
-    heads: Map<str, bool>
-}
-
-fn git(h: History, args: Vec<str>) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let all: Vec<str> = ["--no-replace-objects"].to_vec()
-    for a in args {
-        all.push(a.clone())
-    }
-    let out = run_child("git", all, h.cwd, history_env(), h.bounds)
-    if !out.ok || out.code is .Some(_) || !out.quiet { return .None }
-    .Some(crew.published_points.trim(out.stdout))
-}
-
-/// `location` without its `:line`, `:line:column` or `:from-to`, and without a leading `./`.
-fn file_of(location: str) -> str {
-    let file = location.clone()
-    let parts = location.split(":")
-    let n = parts.len()
-    if n > 1 {
-        let last = parts[n - 1].clone()
-        let range = last.split("-")
-        if crew.lane_core.all_digits(last) {
-            let cut = last.len() + 1
-            if n > 2 && crew.lane_core.all_digits(parts[n - 2].clone()) { cut += parts[n - 2].len() + 1 }
-            file = location[0..location.len() - cut].clone()
-        } else if range.len() == 2 && crew.lane_core.all_digits(range[0].clone()) && crew.lane_core.all_digits(range[1].clone()) {
-            file = location[0..location.len() - last.len() - 1].clone()
-        }
-    }
-    while file.starts_with("./") {
-        file = tail(file, 2)
-    }
-    file
-}
-
-fn safe_path(file: str) -> bool {
-    for c in file.chars() {
-        if c == 92 || c < 32 || (c >= 127 && c <= 159) || c == 65533 { return false }
-    }
-    for part in file.split("/") {
-        if part == "" || part == "." || part == ".." || lower(part) == ".git" { return false }
-    }
-    true
-}
-
-fn changed(mut h: History, head: Option<str>, location: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let file = file_of(location)
-    let .Some(from) = head else { return "unknown" }
-    if !crew.published_points.valid_oid(from) || !safe_path(file) { return "unknown" }
-    if !h.measured {
-        h.measured = true
-        if git(h, ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"].to_vec()) is .Some(name) {
-            if name.starts_with("refs/remotes/origin/") { h.default_head = git(h, ["rev-parse", "--verify", "$name^{commit}"].to_vec()) }
-        }
-    }
-    let .Some(to) = h.default_head.clone() else { return "unknown" }
-    if !crew.published_points.valid_oid(to) { return "unknown" }
-    if !h.heads.contains(from) {
-        let there = git(h, ["rev-parse", "--verify", "$from^{commit}"].to_vec()) == .Some(from.clone())
-        h.heads.insert(from.clone(), there)
-    }
-    if h.heads.lookup(from) != .Some(true) || git(h, ["cat-file", "-e", "$from:$file"].to_vec()) is .None { return "unknown" }
-    let .Some(hit) = git(h, ["log", "--no-show-signature", "-1", "--format=%H", "$from..$to", "--", ":(top,literal)$file"].to_vec()) else { return "unknown" }
-    if hit.is_empty() { "unchanged" } else if crew.published_points.valid_oid(hit) { "changed since" } else { "unknown" }
-}
-
-fn shown(v: std.json.Value, key: str) -> str {
-    crew.published_points.terminal(crew.lane_core.text(v, key) ?? "")
-}
-
-fn review_label(reviews: Vec<crew.published_points.Review>) -> str {
-    if reviews.len() == 0 { return "never reviewed" }
-    let lone = reviews.len() == 1
-    let parts: Vec<str> = []
-    for review in reviews {
-        let who = if lone && review.role == "reviewer" { "" } else { "${review.role} " }
-        parts.push("$who${review.verdict ?? "verdict unavailable"}")
-    }
-    let only = if lone && reviews[0].role != "reviewer" { "; no fresh reviewer verdict" } else { "" }
-    "last review: ${std.text.join(parts, ", ")}$only"
-}
-
 fn print(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("$line\n")?
 }
 
-fn render(lane: Lane, mut h: History)
+fn render(lane: Lane, mut h: crew.open_point_text.History)
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     let prefix = "${lane.lane} | ${lane.url} | "
     if lane.points.hand_finished {
-        print("${prefix}hand-finished (${review_label(lane.points.reviews)}; findings may have been fixed by hand)")?
+        print("${prefix}hand-finished (${crew.open_point_text.review_label(lane.points.reviews)}; findings may have been fixed by hand)")?
     }
     for point in lane.points.findings {
-        let f = point.finding.clone()
-        let past = changed(mut h, lane.head, crew.lane_core.text(f, "location") ?? "")
-        print("$prefix${crew.lane_core.text(f, "severity") ?? ""}: ${shown(f, "location")} — ${shown(f, "summary")} | ${point.role} | $past")?
+        let past = crew.open_point_text.changed(mut h, lane.head, crew.lane_core.text(point.finding, "location") ?? "")
+        print("$prefix${crew.open_point_text.finding_line(point, .Some(past))}")?
     }
     for point in lane.points.outward {
-        let item = point.item.clone()
-        let kind = crew.lane_core.text(item, "kind") ?? ""
-        let status = ""
-        if point.state is .Some(state) {
-            let cited = ""
-            if point.check is .Some(check) {
-                if crew.published_points.truthy(crew.published_points.get(check, "citation")) { cited = ": ${shown(check, "citation")}" }
-            }
-            status = " ($state$cited)"
-        }
-        let past = changed(mut h, lane.head, crew.lane_core.text(item, if kind == "docs" { "other" } else { "location" }) ?? "")
-        print("${prefix}outward $kind$status: ${shown(item, "location")} <> ${shown(item, "other")} — ${shown(item, "summary")} | reviewer | $past")?
+        let at = if crew.lane_core.text(point.item, "kind") == .Some("docs") { "other" } else { "location" }
+        let past = crew.open_point_text.changed(mut h, lane.head, crew.lane_core.text(point.item, at) ?? "")
+        print("$prefix${crew.open_point_text.outward_line(point, .Some(past))}")?
     }
     if lane.note is .Some(note) { print("${prefix}Outward review: $note")? }
     if lane.points.turns is .Some(turns) {
@@ -644,7 +539,7 @@ fails { std.sys.IoError, crew.lane_source.Unreadable } {
         order.push((lanes[i].at, i))
     }
     order.sort_by(newest)
-    let h = History { cwd: w.cwd.clone(), bounds: w.bounds.clone(), default_head: .None, measured: false, heads: Map.new() }
+    let h = crew.open_point_text.History { cwd: w.cwd.clone(), bounds: w.bounds.clone(), default_head: .None, measured: false, heads: Map.new() }
     let listed: u64 = 0
     let incomplete: u64 = 0
     for (at, i) in order {

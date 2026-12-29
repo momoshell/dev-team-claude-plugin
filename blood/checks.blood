@@ -80,6 +80,8 @@ pub struct Run {
     signal: Option<str> = .None
     /// Why a `spawn-error` could not start the command.
     error: str = ""
+    /// The bytes of standard output, kept only with `Controls.raw_output`.
+    raw: Vec<u8> = []
 }
 
 fn not_run(reason: str) -> Run {
@@ -382,6 +384,7 @@ fails { std.sys.IoError } {
         stdout: std.sys.decode_utf8_lossy(out.view_of().to_vec()),
         stderr: std.sys.decode_utf8_lossy(err.view_of().to_vec()),
         timed_out, unproven: !proven, stopped, signal,
+        raw: if controls.raw_output { out.view_of().to_vec() } else { [] },
     }
 }
 

@@ -193,7 +193,7 @@ fn encoded(record: crew.run_pid.Record) -> str {
 
 /// `n` as `JSON.stringify` writes it: a whole number has no fraction.
 // shortcut: a journal time is below 1e18; past that, or far below 1, the exponent forms may differ.
-fn js_number(n: f64) -> std.json.Value {
+pub fn js_number(n: f64) -> std.json.Value {
     if std.f64.abs(n) < 1.0e18 && std.f64.trunc(n) == n { std.json.Value.from_i64(n.to_i64()) } else { std.json.Value.from_f64(n) }
 }
 

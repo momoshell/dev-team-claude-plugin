@@ -378,7 +378,11 @@ fails { std.sys.IoError } {
     if commit == "" { return setup_failed("git commit-tree") }
     if scratch.trees.len() > 0 {
         let broken = put_back(mut scratch, r, watcher, mut rows)
-        if !broken.is_null() { return broken }
+        if scratch.trees[0].stopped { return if broken.is_null() { result("", "cancelled") } else { broken } }
+        // The last test broke the checkout, not this pass: it gets a new one.
+        if !broken.is_null() { drop(mut scratch, r, watcher, mut rows) }
+    }
+    if scratch.trees.len() > 0 {
         // Ignored files, so what setup and warmup made, stay.
         let moved = in_scratch(mut scratch.trees[0], scratch.trees[0].root.clone(), ["git", "-c", "core.hooksPath=/dev/null", "checkout", "--quiet", "--detach", commit.clone()].to_vec(), r, watcher, mut rows)
         if moved.status != "green" { return setup_failure(scratch.trees[0].keep, "git checkout", moved) }
@@ -389,7 +393,7 @@ fails { std.sys.IoError } {
         if added.status != "green" { return setup_failure(scratch.trees.len() > 0 && scratch.trees[0].keep, "git worktree add", added) }
         if text(project, "worktreeSetup") != "" {
             let argv = split(text(project, "worktreeSetup"), r.project_dir)
-            let ready = crew.calibration.in_tree(mut scratch.trees[0], argv.clone(), r.proof_ms, r, watcher)
+            let ready = crew.calibration.in_tree(mut scratch.trees[0], argv.clone(), r.budgets.setup_ms, r, watcher)
             noted(argv, ready, mut rows)
             rows.push(row("worktree-setup", ready, text(project, "worktreeSetup")))
             if ready.status != "green" { return setup_failure(scratch.trees[0].keep, "worktree setup", ready) }

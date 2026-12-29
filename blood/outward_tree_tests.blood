@@ -43,10 +43,12 @@ test "a checkout whose setup staged another tree measures nothing, and one still
         defer std.r#test.TempDir.close(move dir) ?? ()
         let root = std.r#test.TempDir.path(dir).clone()
         let repo = "$root/repo"
-        let (head, tree) = repository(repo, "echo x > extra && git add extra\n")?
+        let (head, tree) = repository(repo, "sleep 0.1 && echo x > extra && git add extra\n")?
         let r = crew.calibration.Runner.new(repo, "", crew.calibration.Budgets.new())
         r.prefix = "crew-outward"
         r.revision = head.clone()
+        // Setup has its own time limit, not a test's.
+        r.proof_ms = 1
         let watcher = crew.child.stop_signals()?
         defer std.sys.Signals.close(move watcher) ?? ()
         let rows: Vec<std.json.Value> = []
@@ -62,6 +64,12 @@ test "a checkout whose setup staged another tree measures nothing, and one still
         assert std.sys.Fs.exists("${kept.root}/setup.sh")? && text(at(rows[rows.len() - 1], "result"), "kept") == kept.root
         let warm = std.json.Value.parse("{\"outwardWarmup\":\"sh setup.sh\"}")?
         assert prepare(mut scratch, head, tree, warm, r, watcher, mut rows)?.is_null()
+        // What the last test did to the checkout does not cost the next pass its own.
+        let first = scratch.trees[0].root.clone()
+        std.sys.Fs.remove_tree(copy_of(scratch.trees[0]))?
+        scratch.used = true
+        assert prepare(mut scratch, head, tree, warm, r, watcher, mut rows)?.is_null()
+        assert scratch.trees.len() == 1 && scratch.trees[0].root != first && !std.sys.Fs.exists(first)?
         for found in rows { assert text(found, "check") != "outward-warmup" }
         kept.keep = false
         scratch.trees.push(kept)

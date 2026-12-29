@@ -527,7 +527,10 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
     if run.turns_fixing > 0 {
         for finding in run.kept {
             carried.push(text(finding, "id"))
-            earlier.push(finding.clone())
+            // The last review may have raised it to a must-fix.
+            let latest = finding.clone()
+            for newer in run.findings { if text(newer, "id") == text(finding, "id") { latest = newer.clone() } }
+            earlier.push(latest)
         }
     }
     for finding in run.findings { if !carried.contains(text(finding, "id")) { earlier.push(finding.clone()) } }

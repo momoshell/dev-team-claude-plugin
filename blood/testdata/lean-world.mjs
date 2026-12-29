@@ -84,9 +84,10 @@ function act(prompt) {
     // What the prescribed command shows this reviewer.
     const [, tree] = /changed since tree ([0-9a-f]{40})/.exec(prompt) ?? []
     if (tree) writeFileSync(task + '/delta', spawnSync('git', ['diff', '--name-status', tree], { cwd: work, encoding: 'utf8' }).stdout)
-    const changes = mode === 'rounds' || mode === 'one-round' || (['rework', 'part-read'].includes(mode) && nth === 1)
+    const changes = mode === 'rounds' || mode === 'one-round' || (['rework', 'part-read'].includes(mode) && nth === 1) || (mode === 'outward-raised' && nth === 3)
     // Under the cap mode each review raises a should-fix of its own, so one is always left to send.
     const findings = changes ? [{ id: 'F1', severity: 'must-fix', summary: 'greet better', location: 'a.txt:1', trigger: 'run it' }]
+      : mode === 'outward-raised' && nth === 1 ? [{ id: 'F1', severity: 'should-fix', summary: 'greet better', location: 'a.txt:1', trigger: 'run it' }]
       : mode === 'outward-cap' ? [{ id: 'S' + nth, severity: 'should-fix', summary: 'point ' + nth, location: 'a.txt:1', trigger: 'run it' }] : []
     envelope({ verdict: changes ? 'changes-needed' : 'pass', findings, closed: ['rework', 'part-read'].includes(mode) && nth === 2 ? [{ id: 'F1', evidence: 'fixed' }] : mode === 'outward-items' && nth === 3 ? [{ id: 'outward-doc-1', evidence: 'a.txt:1 says it' }] : [], quality: [], requirements: [{ requirement: 'greet', status: 'met', evidence: 'read' }], failure_modes: [], coverage: { read: ['a.txt'], complete: mode !== 'part-read' || nth === 2 } })
   }
@@ -201,6 +202,8 @@ const LANES = [
   ['outward-cap', null, 'planner builder reviewer reviewer builder reviewer builder reviewer builder reviewer'],
   ['outward-touched', 'dirty-worktree', 'planner builder reviewer reviewer builder reviewer'],
   ['outward-staged', 'dirty-worktree', 'planner builder reviewer reviewer builder reviewer'],
+  // A should-fix raised to a must-fix under its own id: the next review may not pass without closing it.
+  ['outward-raised', 'envelope-refused', 'planner builder reviewer reviewer builder reviewer builder reviewer reviewer'],
   ['outward-refused', null, 'planner builder reviewer reviewer'],
   ['repair', null, 'planner planner builder reviewer reviewer'],
   ['rework', null, 'planner builder reviewer builder reviewer reviewer'],

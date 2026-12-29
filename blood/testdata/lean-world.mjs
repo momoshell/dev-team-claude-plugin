@@ -445,7 +445,12 @@ assert.equal(seen.node.turns, `${seen.blood.turns} reviewer`)
   const ran = await pausedRun(lane, BLOOD, 'planner', BLOOD_PAUSE, {}, () => {
     rmSync(join(lane.work, 'README.md'))
     assert.equal(spawnSync('mkfifo', [join(lane.work, 'README.md')]).status, 0)
-    for (let i = 0; i < 41; i++) writeFileSync(join(lane.work, `shut-${i}`), '', { mode: 0 })
+    // Staged first: Git does not list an untracked pipe.
+    const pipes = Array.from({ length: 41 }, (_, i) => join(lane.work, `pipe-${i}`))
+    for (const pipe of pipes) writeFileSync(pipe, '')
+    lane.git(lane.work, 'add', '-A', '--', 'pipe-*')
+    for (const pipe of pipes) rmSync(pipe)
+    assert.equal(spawnSync('mkfifo', pipes).status, 0)
   })
   assert.equal(verdictOf(lane).reason, 'runner-threw', ran.out)
   assert.match(verdictOf(lane).observation.threw, /README\.md.*could not be resumed/)

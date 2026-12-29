@@ -474,7 +474,7 @@ test "a repair is pushed only as one checked commit on the published head, and i
         let dir = std.test.TempDir.new()?
         defer std.test.TempDir.close(move dir) ?? ()
         let root = std.test.TempDir.path(dir).clone()
-        let at = with_gh(checkout(root)?, root, "case \"$$2\" in edit) exit 0 ;; view) cat '$root/body'; exit 0 ;; esac")?
+        let at = with_gh(checkout(root)?, root, "case \"$$2 $$*\" in 'edit '*' --repo github.com/o/r '*) exit 0 ;; 'view '*' --repo github.com/o/r '*) cat '$root/body'; exit 0 ;; edit*|view*) exit 1 ;; esac")?
         let _ = sh(at.cwd, "git push -q origin lane && echo fix > c && git add c && git commit -qm fix")?
         let parent = sh(at.cwd, "git rev-parse HEAD^")?
         let sha = head(at) ?? ""

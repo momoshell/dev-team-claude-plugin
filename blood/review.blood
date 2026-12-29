@@ -114,7 +114,7 @@ fn strings(all: Vec<str>) -> std.json.Value {
 }
 
 /// A Git command as Node journals a check, with the output `crew finish` reads.
-fn evidence(ran: crew.checks.Run) -> std.json.Value {
+pub fn evidence(ran: crew.checks.Run) -> std.json.Value {
     let code: std.json.Value = if ran.code is .Some(c) { std.json.Value.from_i64(c.to_i64()) } else { .Null }
     let from = if ran.stderr.len() > 2000 { ran.stderr.len() - 2000 } else { 0 }
     while !ran.stderr.is_char_boundary(from) { from += 1 }

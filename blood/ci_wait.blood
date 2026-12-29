@@ -226,7 +226,8 @@ fn required_rows(nodes: Vec<std.json.Value>, repo: str, mut jobs: Vec<str>) -> O
         let key = if legacy { std.json.encode(string(name)) } else { "$name\0$workflow\0${text(run, "event")}\0${text(at(at(node, "checkSuite"), "app"), "slug")}" }
         let stamp = crew.lane_core.iso_ms(when(at(node, if legacy { "createdAt" } else { "startedAt" })))
         // A queued replacement can lack its time: it is newer than a completed job.
-        let time = stamp ?? if bucket == "pending" { 9223372036854775807 } else { 0 }
+        let time = stamp ?? 0
+        if time == 0 && bucket == "pending" { time = 9223372036854775807 }
         let row = Check { name, workflow, bucket: bucket.clone(), link: link.clone() }
         if !legacy {
             row.started = when(at(node, "startedAt"))

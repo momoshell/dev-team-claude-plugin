@@ -142,7 +142,8 @@ pub fn move_build(mut lane: crew.lean_turn.Lane, at: crew.publish.Checkout, onto
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     let unsettled = settled(mut lane, at, predicted)
     if unsettled is .Some(why) { return why }
-    if crew.publish.git(at, ["add", "-A"].to_vec()).status != "green" { return detail(.PathsUnmeasured, "the build could not be staged") }
+    let added = crew.publish.git(at, ["add", "-A"].to_vec())
+    if added.status != "green" { return .Refused { why: if crew.publish.busy(at) { .DirtyWorktree } else { .PathsUnmeasured }, observation: crew.review.evidence(added) } }
     let found_head = crew.publish.head(at)
     let .Some(head) = found_head else { return detail(.RunnerThrew, "HEAD could not be read") }
     let found_tree = crew.publish.snapshot(at)

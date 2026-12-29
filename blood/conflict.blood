@@ -327,7 +327,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
     match rebased {
         .Onto { head: now, .. } => { head = now.clone() },
         _ => {
-            if detail == "cleanup-unproven" { return .Unproven { detail: detail.clone() } }
+            if rebased is .Refused { .. } && detail == "cleanup-unproven" { return .Unproven { detail: detail.clone() } }
             if !undo(mut lane, at, before) { return stopped(.RunnerThrew, [("detail", string("cleanup-unproven"))].to_vec()) }
             let status = if got.envelope is .Some(envelope) { crew.lane_core.text(envelope, "status") ?? "" } else { "" }
             // What the turn returned when it was not `done`, else the rebase it left unfinished.

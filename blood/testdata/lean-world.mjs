@@ -20,6 +20,10 @@ replay.on('exit', (code) => process.exit(code ?? 1))
 function act(prompt) {
   const [, role, n] = /\\/(planner|builder|reviewer)-(\\d+)\\.json/.exec(prompt)
   const repaired = existsSync(task + '/asked')
+  // Turns are numbered over the lane; a seat acts on how many turns its own role has had.
+  const seen = task + '/count-' + role, ids = existsSync(seen) ? readFileSync(seen, 'utf8').split(' ') : []
+  if (!ids.includes(n)) { ids.push(n); writeFileSync(seen, ids.join(' ')) }
+  const nth = ids.indexOf(n) + 1
   const envelope = (details, status = 'done') => writeFileSync(task + '/' + role + '-' + n + '.json', JSON.stringify({ role, id: 'lane.' + role + '.' + n, status, summary: 'ok', details }))
   if (role === 'planner') {
     writeFileSync(task + '/plan.md', '# Plan\\n\\n## Drill steps\\n\\nRun it.\\n')
@@ -38,7 +42,7 @@ function act(prompt) {
       while (!existsSync(task + '/trapped')) spawnSync('sleep', ['0.02'])
       process.exit(3)
     }
-    writeFileSync(work + '/a.txt', 'hello ' + n + '\\n')
+    writeFileSync(work + '/a.txt', 'hello ' + nth + '\\n')
     const sh = (line) => spawnSync('sh', ['-c', line], { cwd: work })
     if (mode === 'conflict' || mode === 'moved-base') sh('git clone -q -b trunk ../origin.git ../other && cd ../other && echo theirs > ' + (mode === 'conflict' ? 'a.txt' : 'b.txt') + ' && git add -A && git commit -qm theirs && git push -q origin trunk')
     if (mode === 'stray-protected') sh('mkdir -p guard && echo x > guard/x')
@@ -46,14 +50,14 @@ function act(prompt) {
     if (mode === 'commits') { spawnSync('git', ['add', '-A'], { cwd: work }); spawnSync('git', ['commit', '-qm', 'seat'], { cwd: work }) }
     if (mode === 'question') envelope({ summary: 'stuck', question: 'which?' }, 'escalate')
     else if (mode === 'silent') envelope({ summary: 'stuck' }, 'escalate')
-    else if (mode === 'continue' && n === '1') envelope({ summary: 'half' }, 'insufficient')
+    else if (mode === 'continue' && nth === 1) envelope({ summary: 'half' }, 'insufficient')
     else envelope({ summary: 'added', tests: [], notes: 'built' })
     if (mode === 'stop-returned') { ready(); return 'hold' }
   } else {
     if (mode === 'stray') writeFileSync(work + '/stray.txt', 'x')
-    const changes = mode === 'rounds' || mode === 'one-round' || (mode === 'rework' && n === '1')
+    const changes = mode === 'rounds' || mode === 'one-round' || (mode === 'rework' && nth === 1)
     const findings = changes ? [{ id: 'F1', severity: 'must-fix', summary: 'greet better', location: 'a.txt:1', trigger: 'run it' }] : []
-    envelope({ verdict: changes ? 'changes-needed' : 'pass', findings, closed: mode === 'rework' && n === '2' ? [{ id: 'F1', evidence: 'fixed' }] : [], quality: [], requirements: [{ requirement: 'greet', status: 'met', evidence: 'read' }], failure_modes: [], coverage: { read: ['a.txt'], complete: true } })
+    envelope({ verdict: changes ? 'changes-needed' : 'pass', findings, closed: mode === 'rework' && nth === 2 ? [{ id: 'F1', evidence: 'fixed' }] : [], quality: [], requirements: [{ requirement: 'greet', status: 'met', evidence: 'read' }], failure_modes: [], coverage: { read: ['a.txt'], complete: true } })
   }
 }
 createInterface({ input: process.stdin }).on('line', (line) => {
@@ -85,7 +89,7 @@ else writeFileSync(open, JSON.stringify([{ number: 1, url: 'https://example.inva
   for (const name of ['claude-agent-acp', 'gh']) chmodSync(join(bin, name), 0o755)
   writeFileSync(join(bin, 'package.json'), '{"type":"commonjs"}')
   symlinkSync('/bin/sh', join(bin, 'claude'))
-  writeFileSync(join(home, '.crew/settings.json'), '{"runEndCommand":"/bin/true"}')
+  writeFileSync(join(home, '.crew/settings.json'), '{"runEndCommand":"/usr/bin/true"}')
   writeFileSync(join(task, '../crew.json'), '{"members":{"planner":{"agent":"claude","transport":"lean-acp"}}}')
 
   const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, HOME: home, CREW_HOME: checkout, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.invalid', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.invalid' }
@@ -99,12 +103,13 @@ else writeFileSync(open, JSON.stringify([{ number: 1, url: 'https://example.inva
   git(root, 'clone', '-q', origin, work)
   git(work, 'checkout', '-q', '-b', 'trunk')
   writeFileSync(join(work, 'README.md'), 'x\n')
+  writeFileSync(join(work, 'check.cjs'), "if (require('node:fs').existsSync('a.txt')) { console.error('greeting-broken'); process.exit(1) }\n")
   git(work, 'add', '-A')
   git(work, 'commit', '-q', '-m', 'base')
   git(work, 'push', '-q', 'origin', 'trunk')
   git(work, 'checkout', '-q', '-b', 'lane')
 
-  const spec = { id: 'lane', cwd: work, taskDir: task, tier: 'build', shape: 'standard', brief: 'Greet. Closes #7.', branch: 'lane', base: 'trunk', closes: [7], suiteGate: 'lane', roster: { overrides: { planner: seat, builder: seat, reviewer: seat } } }
+  const spec = { id: 'lane', cwd: work, taskDir: task, tier: 'build', shape: 'standard', brief: 'Greet. Closes #7.', source: 'issue 7', branch: 'lane', base: 'trunk', closes: [7], suiteGate: 'lane', roster: { overrides: { planner: seat, builder: seat, reviewer: seat } } }
   const specPath = join(root, 'lean.json')
   const lean = (changes = {}, flag = true) => {
     writeFileSync(specPath, JSON.stringify({ ...spec, ...changes }))
@@ -140,7 +145,8 @@ else writeFileSync(open, JSON.stringify([{ number: 1, url: 'https://example.inva
     return result
   }
 
-  return { root, origin, lean, rows, git, journal, readers, task, work, stop }
+  const prompt = (role, n) => JSON.parse(readFileSync(join(task, `lean/${role}/lane.${role}.${n}.jsonl`), 'utf8').split('\n')[0]).text
+  return { prompt, root, origin, lean, rows, git, journal, readers, task, work, stop }
 }
 
 // Every refusal comes before any seat runs.
@@ -164,7 +170,7 @@ const LANES = [
   ['commits', 'head-moved', 'planner builder'],
   ['stray', 'dirty-worktree', 'planner builder reviewer'],
   // A red fast check goes back to the builder, unless the base is red too.
-  ['fast-red', 'lead-unavailable', 'planner builder builder', { fastChecks: ['test ! -e a.txt'] }],
+  ['fast-red', 'no-progress', 'planner builder builder', { fastChecks: ['node check.cjs'] }],
   ['base-red', 'base-red', 'planner builder', { fastChecks: ['false'] }],
   // A protected path would raise the tier, which needs the unported second review.
   ['protected', 'seat-unmeasured', 'planner', { protectedPaths: ['a.txt'] }],
@@ -187,6 +193,12 @@ for (const [mode, reason, turns, changes] of LANES) {
   assert.equal(ran.status, reason === null ? 0 : 1, context())
   assert.equal(rows.filter((row) => row.event === 'seat-turn').map((row) => row.role).join(' '), turns, context())
   assert.equal(rows.at(-1).event, 'run-end-command', context())
+  assert.deepEqual(rows.slice(0, 2).map((row) => row.event), ['run-start', 'roster'], context())
+  // One number per turn over the whole lane, as Node counts; a repair or rerun keeps its turn's.
+  const issued = [...new Set(rows.filter((row) => row.event === 'seat-turn').map((row) => row.id))]
+  assert.deepEqual(issued.map((id) => Number(id.split('.').at(-1))), issued.map((_, i) => i + 1), context())
+  if (mode === 'fast-red') assert.match(lane.prompt('builder', 3), /greeting-broken/, context())
+  if (mode === 'rework') assert.match(lane.prompt('reviewer', 5), /## Delta review/, context())
   lane.readers()
   const pushed = lane.git(lane.origin, 'for-each-ref', 'refs/heads/lane')
   if (reason !== null) {
@@ -202,6 +214,7 @@ for (const [mode, reason, turns, changes] of LANES) {
   assert.equal(result.pr, 'https://example.invalid/pr/1')
   assert.match(lane.git(lane.origin, 'show', 'lane:a.txt'), /^hello \d$/)
   assert.equal(lane.git(lane.origin, 'rev-list', '--count', 'trunk..lane'), '1')
+  assert.match(lane.git(lane.origin, 'log', '-1', '--format=%B', 'lane'), /^feat\(greet\): add a greeting\n\nSource: "issue 7"\n\nCloses: #7$/)
   const created = readFileSync(join(lane.root, 'gh.log'), 'utf8').trim().split('\n').map((line) => JSON.parse(line)).filter((args) => args[1] === 'create')
   assert.equal(created.length, 1)
   const body = created[0].join('\n')
@@ -214,21 +227,21 @@ for (const [mode, reason, turns, changes] of LANES) {
 const held = (task) => existsSync(join(task, 'stop.ready'))
 // The refused turn's row is written just before the retry's sleep, where no watcher is open.
 const asleep = (task) => {
-  const session = join(task, 'lean/builder/lane.builder.1.jsonl')
+  const session = join(task, 'lean/builder/lane.builder.2.jsonl')
   return existsSync(session) && readFileSync(session, 'utf8').includes('"type":"turn"')
 }
 for (const [mode, ready, sessions] of [
-  ['stop-working', held, ['lane.builder.1.jsonl']],
-  ['stop-returned', held, ['lane.builder.1.jsonl']],
-  ['stop-rerun', held, ['lane.builder.1.jsonl', 'lane.builder.1.rerun.jsonl']],
-  ['stop-overloaded', asleep, ['lane.builder.1.jsonl']],
-  ['stop-teardown', null, ['lane.builder.1.jsonl']],
+  ['stop-working', held, ['lane.builder.2.jsonl']],
+  ['stop-returned', held, ['lane.builder.2.jsonl']],
+  ['stop-rerun', held, ['lane.builder.2.jsonl', 'lane.builder.2.rerun.jsonl']],
+  ['stop-overloaded', asleep, ['lane.builder.2.jsonl']],
+  ['stop-teardown', null, ['lane.builder.2.jsonl']],
 ]) {
   const lane = world(mode)
   assert.deepEqual(await lane.stop(ready), { status: null, signal: 'SIGTERM' }, mode)
   assert.deepEqual(readdirSync(join(lane.task, 'lean/builder')).filter((name) => name.endsWith('.jsonl')).sort(), sessions, mode)
   assert.equal(existsSync(join(lane.task, 'lean/reviewer')), false, mode)
-  assert.deepEqual(lane.rows().filter((row) => row.event === 'seat-turn' && row.role !== 'planner').map((row) => row.id), mode === 'stop-rerun' ? ['lane.builder.1'] : [], mode)
+  assert.deepEqual(lane.rows().filter((row) => row.event === 'seat-turn' && row.role !== 'planner').map((row) => row.id), mode === 'stop-rerun' ? ['lane.builder.2'] : [], mode)
   assert.equal(lane.git(lane.work, 'rev-list', '--count', 'trunk..lane'), '0', mode)
   assert.equal(lane.git(lane.origin, 'for-each-ref', 'refs/heads/lane'), '', mode)
 }

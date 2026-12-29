@@ -104,13 +104,14 @@ struct Run {
     gaps: Vec<str> = []
     /// Free builder turns taken, over the whole lane.
     progressed: u64 = 0
-    /// The last red fast check and the tree it ran on.
-    red: str = ""
+    /// Each red fast check with its output, so that a repeat stops the lane.
+    reds: Vec<str> = []
+    /// The builder's last turn, whose return file the PR names.
+    build_turn: u64 = 0
+    /// The tree the last review read, which the next one compares with.
+    reviewed: str = ""
     purpose: str = ""
     how: str = ""
-    planned: u64 = 0
-    built: u64 = 0
-    reviewed: u64 = 0
     /// The tree the reviewer passed.
     passed: str = ""
     sha: str = ""
@@ -184,8 +185,7 @@ fn protected(spec: std.json.Value, files: Vec<str>) -> bool {
 fn plan(mut run: Run) -> crew.r#loop.Event
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
 fails { std.sys.IoError, crew.lean_turn.Unseated } {
-    run.planned += 1
-    let got = crew.lean_turn.turn(mut run.lane, "plan", "planner", run.planned, crew.record_json.object(base_request(run)), .None)?
+    let got = crew.lean_turn.turn(mut run.lane, "plan", "planner", crew.record_json.object(base_request(run)), .None)?
     if got.stop is .Some(why) {
         run.observation = got.observation.clone()
         return failed(why)
@@ -221,7 +221,6 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
     loop {
         let .Some(head) = crew.publish.head(run.checkout) else { return failed(.HeadMoved) }
         let before = crew.publish.snapshot(run.checkout)
-        run.built += 1
         let request = base_request(run)
         request.push(("testsRequired", .Bool { value: crew.seat_value.items(run.tests).len() > 0 }))
         let scope: Vec<std.json.Value> = []
@@ -229,7 +228,8 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         request.push(("filesInScope", std.json.Value.List { items: scope.items }))
         let files: Option<Vec<str>> = .None
         if run.files is .Some(named) { files = .Some(named.clone()) }
-        let got = crew.lean_turn.turn(mut run.lane, "build", "builder", run.built, crew.record_json.object(request), files)?
+        let got = crew.lean_turn.turn(mut run.lane, "build", "builder", crew.record_json.object(request), files)?
+        run.build_turn = run.lane.turns
         if got.stop is .Some(why) {
             run.observation = got.observation.clone()
             return failed(why)
@@ -249,7 +249,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         if status == "done" {
             run.asked = []
             run.notes = text(details, "notes")
-            run.how = text(envelope, "summary")
+            run.how = text(details, "summary")
             run.report = crew.record_json.object([("tests", at(details, "tests")), ("notes", at(details, "notes"))].to_vec())
             return .Passed
         }
@@ -345,10 +345,24 @@ fails { std.sys.IoError } {
     (head, ran)
 }
 
+/// The end of what a command printed, as `suiteFailures` keeps it; empty when it printed nothing.
+// shortcut: the failing tests and files `suiteFailures` names from the output come with the suite step.
+pub fn output_tail(ran: crew.checks.Run) -> Vec<str> {
+    let between = if !ran.stdout.is_empty() && !ran.stderr.is_empty() && !ran.stdout.ends_with("\n") { "\n" } else { "" }
+    let output = "${ran.stdout}$between${ran.stderr}"
+    if output.is_empty() { return [] }
+    let from = if output.len() > 2000 { output.len() - 2000 } else { 0 }
+    while !output.is_char_boundary(from) { from += 1 }
+    [output[from..output.len()].clone()].to_vec()
+}
+
 fn fast_checks(mut run: Run) -> crew.r#loop.Event
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
 fails { std.sys.IoError } {
     run.gaps = []
+    let others: Vec<std.json.Value> = []
+    for item in run.feedback { if text(item, "id") != "fast-check" { others.push(item.clone()) } }
+    run.feedback = others
     for entry in crew.seat_value.items(at(run.lane.spec, "fastChecks")) {
         let command = crew.seat_value.str_of(entry) ?? ""
         let ran = check(run.lane.spec, command, run.lane.cwd)?
@@ -359,20 +373,27 @@ fails { std.sys.IoError } {
         let (onto, base) = on_base(mut run, command)?
         crew.lean_turn.row(mut run.lane, "check", .Some("fast-check"), [("check", string("base-fast-check")), ("onto", string(onto)), ("result", measured(base))].to_vec())
         if base.status == "red" {
-            let output = "${base.stdout}${base.stderr}"
-            let from = if output.len() > 4000 { output.len() - 4000 } else { 0 }
-            while !output.is_char_boundary(from) { from += 1 }
-            run.observation = object([("onto", string(onto)), ("command", string(command)), ("outputTail", string(output[from..output.len()].clone()))].to_vec())
+            run.observation = object([("onto", string(onto)), ("command", string(command)), ("outputTail", listed(output_tail(base)))].to_vec())
             return failed(.BaseRed)
         }
-        // The same failure over the same tree would only repeat.
-        let seen = "$command ${crew.publish.snapshot(run.checkout) ?? ""}"
-        if run.red == seen {
-            run.observation = object([("role", string("builder")), ("failure", string("fast-check")), ("command", string(command))].to_vec())
+        // A check that fails again with the same output is no progress.
+        let tail = output_tail(ran)
+        let found: Vec<(str, std.json.Value)> = [("command", string(command))].to_vec()
+        if tail.len() > 0 { found.push(("outputTail", listed(tail))) }
+        let failure: Vec<(str, std.json.Value)> = [("role", string("builder")), ("failure", string("fast-check"))].to_vec()
+        for (key, value) in found { failure.push((key.clone(), value.clone())) }
+        let seen = std.json.encode(object(failure))
+        if run.reds.contains(seen) {
+            run.observation = object(failure)
             return failed(.NoProgress)
         }
-        run.red = seen
-        run.feedback = ahead("fast-check", "Fast check failed: $command.", run.feedback)
+        run.reds.push(seen)
+        let named = command.replace("{projectDir}", crew.lane_core.text(run.lane.spec, "projectDir") ?? "{projectDir}")
+        let sent: Vec<(str, std.json.Value)> = [("id", string("fast-check")), ("severity", string("must-fix")), ("summary", string("Fast check failed: ${one_line(named, "")}.")), ("checkout", string(run.lane.cwd))].to_vec()
+        for (key, value) in found { sent.push((key.clone(), value.clone())) }
+        let feedback: Vec<std.json.Value> = [object(sent)].to_vec()
+        for item in run.feedback { feedback.push(item.clone()) }
+        run.feedback = feedback
         return .Rework
     }
     .Passed
@@ -382,7 +403,6 @@ fn review(mut run: Run) -> crew.r#loop.Event
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
 fails { std.sys.IoError, crew.lean_turn.Unseated } {
     let .Some(tree) = crew.publish.snapshot(run.checkout) else { return failed(.PathsUnmeasured) }
-    run.reviewed += 1
     let request = base_request(run)
     let files: Option<Vec<str>> = .None
     if run.files is .Some(named) { files = .Some(named.clone()) }
@@ -400,7 +420,8 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
     let earlier: Vec<std.json.Value> = []
     for finding in run.findings { earlier.push(finding.clone()) }
     crew.record_json.put(mut request, "feedback", std.json.Value.List { items: earlier.items })
-    let got = crew.lean_turn.turn(mut run.lane, "review", "reviewer", run.reviewed, crew.record_json.object(request), files)?
+    if !run.reviewed.is_empty() { request.push(("deltaReview", object([("baseTree", string(run.reviewed))].to_vec()))) }
+    let got = crew.lean_turn.turn(mut run.lane, "review", "reviewer", crew.record_json.object(request), files)?
     if got.stop is .Some(why) {
         run.observation = got.observation.clone()
         return failed(why)
@@ -414,6 +435,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         run.observation = dirtied(run.checkout)
         return failed(.DirtyWorktree)
     }
+    run.reviewed = tree.clone()
     let details = details_of(envelope)
     crew.lean_turn.row(mut run.lane, "verdict", .Some("review"), [("status", string("reviewed")), ("verdict", at(details, "verdict")), ("findings", at(details, "findings"))].to_vec())
     let replaced: Vec<str> = []
@@ -519,7 +541,7 @@ fails { std.sys.IoError } {
         run.observation = object([("paths", listed(paths)), ("busy", .Bool { value: false })].to_vec())
         return failed(.DirtyWorktree)
     }
-    let message = crew.publish.message(run.subject, "", closes(run.lane.spec))
+    let message = crew.publish.message(run.subject, "Source: ${std.json.encode(text(run.lane.spec, "source"))}", closes(run.lane.spec))
     match crew.publish.commit(run.checkout, run.passed, head, message) {
         .Commit { head } => {
             run.sha = head.clone()
@@ -559,7 +581,7 @@ fails { std.sys.IoError } {
     if run.sha.is_empty() { return failed(.PushFailed) }
     let plan = crew.lane_core.read_lossy(run.plan_path)?
     let title = crew.publish.without_issue_tokens(run.subject)
-    match crew.publish.publish(run.checkout, run.sha, title, pr_body(run.lane.spec, run.purpose, run.how, run.subject, run.notes, plan, run.kept, run.gaps, "task/builder-${run.built}.json")) {
+    match crew.publish.publish(run.checkout, run.sha, title, pr_body(run.lane.spec, run.purpose, run.how, run.subject, run.notes, plan, run.kept, run.gaps, "task/builder-${run.build_turn}.json")) {
         .Open { pr } => {
             run.pr = pr.url.clone()
             let found = crew.record_json.object([("number", std.json.Value.from_u64(pr.number)), ("url", string(pr.url)), ("state", string("OPEN")), ("headRefName", string(run.checkout.branch)), ("baseRefName", string(run.checkout.base))].to_vec())
@@ -638,6 +660,19 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         }
     }
     .Some("runner-threw")
+}
+
+/// The two rows that open a run: its id, and the seats of its tier.
+fn opened(mut lane: crew.lean_turn.Lane) needs { std.sys.Fs, std.sys.Clock } {
+    crew.lean_turn.row(mut lane, "run-start", .None, [("run_id", string(lane.id))].to_vec())
+    let seats: Vec<(str, std.json.Value)> = []
+    for role in ["lead", "planner", "builder", "reviewer"] {
+        // A tier can seat no lead.
+        let seat = try { crew.lean_turn.seated(lane, role, .None)? } catch { crew.lean_turn.Unseated { .. } => continue }
+        seats.push((role.clone(), object([("agent", string(seat.agent)), ("model", string(seat.model)), ("effort", string(seat.effort))].to_vec())))
+    }
+    let files = at(at(lane.spec, "roster"), "files")
+    crew.lean_turn.row(mut lane, "roster", .None, [("tier", string(lane.tier)), ("seats", object(seats)), ("files", if files.is_null() { listed([]) } else { files })].to_vec())
 }
 
 /// Every seat must be seatable before the first one runs. Returns the rounds each one may spend.
@@ -747,7 +782,10 @@ needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, st
         let task_dir = text(spec, "taskDir")
         let lane = lane_of(spec, root)
         let rounds = crew.r#loop.Rounds {}
-        try { rounds = seats(lane)? } catch {
+        try {
+            rounds = seats(lane)?
+            opened(mut lane)
+        } catch {
             crew.lean_turn.Unseated { why } => {
                 std.sys.Stdio.eprintln("crew lean: $why")
                 return refused(spec, "seat-unmeasured", why)?

@@ -11,6 +11,8 @@ pub struct Lane {
     pub task_dir: str
     pub tier: str
     pub journal: str
+    /// The turns issued so far. They are numbered over the whole lane, not per role.
+    pub turns: u64 = 0
     pub unwritten: u64 = 0
     pub journal_error: str = ""
 }
@@ -206,7 +208,7 @@ fn observe(path: str) -> crew.seat_memory.Observed needs { std.sys.Fs } {
 }
 
 /// The team memory section, empty when the role takes none or there is none.
-fn memory_section(mut lane: Lane, role: str, id: str) -> str
+fn memory_section(mut lane: Lane, stage: str, role: str, id: str) -> str
 needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let dir = std.sys.Env.var("CREW_MEMORY_DIR") ?? "${lane.cwd}/.claude/dev-team/memory"
     let index = observe("$dir/MEMORY.md")
@@ -229,7 +231,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
         }
         let omitted = found.dropped.len() - dropped.len()
         let reason = if found.reason.is_empty() { "empty" } else { found.reason.clone() }
-        row(mut lane, "memory-empty", .None, [("role", string(role)), ("id", string(id)), ("reason", string(reason)), ("dropped", .List { items: dropped.items }), ("dropped_omitted", std.json.Value.from_i64(omitted.to_i64()))].to_vec())
+        row(mut lane, "memory-empty", .Some(stage.clone()), [("role", string(role)), ("id", string(id)), ("reason", string(reason)), ("dropped", .List { items: dropped.items }), ("dropped_omitted", std.json.Value.from_i64(omitted.to_i64()))].to_vec())
     }
     section
 }
@@ -255,9 +257,9 @@ fn guidelines(lane: Lane) -> str needs { std.sys.Fs } {
     } catch { crew.seat_guidelines.Unreadable { .. } => crew.seat_guidelines.empty_statement() }
 }
 
-fn prompt_for(mut lane: Lane, seat: Seated, role: str, request: std.json.Value, prior: Option<crew.seat_prompt.Prior>) -> str
+fn prompt_for(mut lane: Lane, stage: str, seat: Seated, role: str, request: std.json.Value, prior: Option<crew.seat_prompt.Prior>) -> str
 needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    let section = if seat.memory && !crew.seat_value.has(request, "repair") && prior.is_none() { memory_section(mut lane, role, text(request, "id"))? } else { "" }
+    let section = if seat.memory && !crew.seat_value.has(request, "repair") && prior.is_none() { memory_section(mut lane, stage, role, text(request, "id"))? } else { "" }
     let def = crew.seat_prompt.Definition { source: seat.source.clone(), charters: seat.charters.clone(), body: seat.body.clone() }
     let do_not_flag = if role == "reviewer" { guidelines(lane) } else { "" }
     let wait: Option<i64> = if seat.agent == "claude" { .Some(seat.wait_s) } else { .None }
@@ -487,12 +489,14 @@ fn held(role: str, turn_id: str, why: crew.r#loop.Stop, error: Option<str>, read
     Turned { envelope: .None, stop: .Some(why), observation: seen }
 }
 
-/// Runs turn `number` of `role` to an accepted envelope: one repair turn for a refused envelope and
+/// Runs the lane's next turn, one of `role`, to an accepted envelope: one repair turn for a refused envelope and
 /// one rerun for a turn that failed without one, both under the same turn id.
-pub fn turn(mut lane: Lane, stage: str, role: str, number: u64, request: std.json.Value, files: Option<Vec<str>>) -> Turned
+pub fn turn(mut lane: Lane, stage: str, role: str, request: std.json.Value, files: Option<Vec<str>>) -> Turned
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
 fails { std.sys.IoError, Unseated } {
     let seat = seated(lane, role, files)?
+    lane.turns += 1
+    let number = lane.turns
     let turn_id = "${lane.id}.$role.$number"
     let return_path = "${lane.task_dir}/$role-$number.json"
     let asked: Vec<(str, std.json.Value)> = []
@@ -501,7 +505,7 @@ fails { std.sys.IoError, Unseated } {
     crew.record_json.put(mut asked, "id", string(turn_id))
     crew.record_json.put(mut asked, "returnPath", string(return_path))
     crew.record_json.put(mut asked, "tier", string(lane.tier))
-    let prompt = prompt_for(mut lane, seat, role, crew.record_json.object(asked.clone()), .None)?
+    let prompt = prompt_for(mut lane, stage, seat, role, crew.record_json.object(asked.clone()), .None)?
     let prior: Vec<str> = []
     if role == "reviewer" {
         for finding in crew.seat_value.items(at(request, "feedback")) {
@@ -556,7 +560,7 @@ fails { std.sys.IoError, Unseated } {
             rerun = true
             crew.record_json.put(mut asked, "rerun", crew.record_json.object([("error", string(why)), ("reason", string(if ran.reason.is_empty() { "turn-failed" } else { ran.reason.clone() }))].to_vec()))
             // The rerun repeats the prompt, and says so when the turn was cut at its wait limit.
-            prompt = prompt_for(mut lane, seat, role, crew.record_json.object(asked.clone()), .Some(crew.seat_prompt.Prior { prompt: prompt.clone(), wait_s: seat.wait_s }))?
+            prompt = prompt_for(mut lane, stage, seat, role, crew.record_json.object(asked.clone()), .Some(crew.seat_prompt.Prior { prompt: prompt.clone(), wait_s: seat.wait_s }))?
             stem = "$turn_id.rerun"
         } else {
             if read.ends is .Some(why) { return held(role, turn_id, why, why_not, read) }
@@ -565,7 +569,7 @@ fails { std.sys.IoError, Unseated } {
             let defects = read.defects.clone()
             if !read.error.is_empty() { defects.push(read.error.clone()) }
             crew.record_json.put(mut asked, "repair", crew.record_json.object([("defects", strings(defects))].to_vec()))
-            prompt = prompt_for(mut lane, seat, role, crew.record_json.object(asked.clone()), .None)?
+            prompt = prompt_for(mut lane, stage, seat, role, crew.record_json.object(asked.clone()), .None)?
             stem = "$turn_id.repair"
         }
     }

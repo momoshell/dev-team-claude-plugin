@@ -600,8 +600,8 @@ pub fn record_text(project: std.json.Value) -> str {
 }
 
 /// Writes the record under the claim, staged beside it and renamed over it.
-pub fn write(dir: str, crew_root: str, project: std.json.Value, started_ms: u64)
-needs { std.sys.Fs, std.sys.Process, std.sys.Clock, crew.run_pid.ProbeIo }
+pub fn write(dir: str, crew_root: str, project: std.json.Value, started_ms: u64, watcher: std.sys.SignalWatcher)
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, crew.run_pid.ProbeIo }
 fails { Failed, Refusal, std.sys.IoError, std.Malformed } {
     let target = "$dir/project.json"
     require_project_directory(dir, crew_root)?
@@ -613,6 +613,8 @@ fails { Failed, Refusal, std.sys.IoError, std.Malformed } {
     let staged = "$dir/.onboard-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
     defer { let _ = remove_quiet(staged) }
     create_new(staged, record_text(merged))?
+    // A stop that arrived while the claim's owner was probed ends the run without a new record.
+    if std.sys.Signals.wait(watcher, .Some(0))? is .Some(_) { fail Failed { message: "cancelled" } }
     std.sys.Fs.rename(staged, target)?
 }
 

@@ -199,6 +199,10 @@ test "a record claim is refused while its holder lives or is unreadable, and rec
             assert claimed(tmp.path())?
             // The claim just taken names this live process.
             assert !claimed(tmp.path())?
+            let other = "${std.sys.Process.pid()}\n"
+            put(path, other)?
+            assert !claimed(tmp.path())?
+            assert std.sys.Fs.read_text(path)? == other
             put(path, "not a claim\n")?
             assert !claimed(tmp.path())?
             put(path, "999999999 1\n")?

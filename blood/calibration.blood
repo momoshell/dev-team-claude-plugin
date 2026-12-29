@@ -65,8 +65,11 @@ struct Probe {
 
 const PENDING: str = "not-run"
 
+/// Far below the count at which Node drops alternatives.
+const MAX_ALTERNATIVES: u64 = 1000
+
 /// `pattern` with each `{a,b}` written out, or `.None` for a brace form this does not support:
-/// nested, unpaired, a `..` range, or a group with no comma.
+/// nested, unpaired, a `..` range, a group with no comma, or more than `MAX_ALTERNATIVES`.
 fn alternatives(pattern: str) -> Option<Vec<str>> {
     let pieces = pattern.split("{")
     let out = [pieces[0].clone()].to_vec()
@@ -76,9 +79,11 @@ fn alternatives(pattern: str) -> Option<Vec<str>> {
         if halves.len() != 2 || !halves[0].contains(",") || halves[0].contains("..") || pieces[i - 1].ends_with("$$") {
             return .None
         }
+        let choices = halves[0].split(",")
+        if out.len() * choices.len() > MAX_ALTERNATIVES { return .None }
         let next: Vec<str> = []
         for head in out {
-            for choice in halves[0].split(",") { next.push("$head$choice${halves[1]}") }
+            for choice in choices { next.push("$head$choice${halves[1]}") }
         }
         out = next
     }
@@ -91,6 +96,10 @@ fn alternatives(pattern: str) -> Option<Vec<str>> {
 pub fn glob(pattern: str, file: str) -> Option<bool> needs { std.sys.Fs } {
     if pattern.starts_with("!") || pattern.starts_with("#") { return .None }
     let .Some(choices) = alternatives(pattern) else { return .None }
+    // Node simplifies alternatives together, so one can change what another matches.
+    if choices.len() > 1 && pattern.contains("**") && (pattern.contains("/.") || pattern.contains("{.") || pattern.contains(",.") || pattern.starts_with(".")) {
+        return .None
+    }
     let hit = false
     for choice in choices {
         let .Some(one) = plain_glob(choice, file) else { return .None }
@@ -103,7 +112,8 @@ fn plain_glob(pattern: str, file: str) -> Option<bool> needs { std.sys.Fs } {
     for form in ["?", "[", "]", "\\", "@(", "+(", "!(", "*("] {
         if pattern.contains(form) { return .None }
     }
-    // Node ignores case in wildcard segments on macOS, and `lower` knows only ASCII letters.
+    // Node ignores case in wildcard segments on macOS, and `lower` knows only ASCII letters. Two other
+    // letters fold to an ASCII one: the Kelvin sign and the long s.
     let fold = try { !std.sys.Fs.exists("/proc/self/stat")? } catch { std.sys.IoError { .. } => false }
     let parts = pattern.split("/")
     let globstars: u64 = 0
@@ -112,7 +122,7 @@ fn plain_glob(pattern: str, file: str) -> Option<bool> needs { std.sys.Fs } {
         if part == "" || part == "." || part == ".." { return .None }
         if part == "**" { globstars += 1 }
         if part.starts_with(".") { dotted = true }
-        if fold && part.contains("*") && !part.is_ascii() { return .None }
+        if fold && part.contains("*") && (!part.is_ascii() || file.contains("\u{212a}") || file.contains("\u{17f}")) { return .None }
     }
     if globstars > 1 && dotted { return .None }
     .Some(path_match(parts, 0, file.split("/"), 0, fold))
@@ -540,7 +550,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
     try {
         // A stop that arrived during cleanup still ends the run without writing.
         if std.sys.Signals.wait(watcher, .Some(0))? is .Some(_) { fail crew.onboard_record.Failed { message: "cancelled" } }
-        crew.onboard_record.write(project_dir, crew_root, project, started_ms)?
+        crew.onboard_record.write(project_dir, crew_root, project, started_ms, watcher)?
     } catch {
         crew.onboard_record.Failed { message } => refuse(mut rows, message),
         crew.onboard_record.Refusal { message, .. } => refuse(mut rows, message),

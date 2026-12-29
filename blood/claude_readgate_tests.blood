@@ -265,7 +265,7 @@ test "A1 granted claude Bash search is refused with the fff replacement" {
         assert node("adapter-claude.mjs", env, payload)? == expected
         for raw in [
             "", "{bad", "null", "0", "[]", "\"x\"", "{}", "{\"tool_name\":\"Read\"}", "{\"tool_name\":\"Bash\"}",
-            "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"  \"}}", "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":3}}",
+            "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"  \"}}", "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"\\uFEFF\"}}", "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":3}}",
             "{\"toolName\":\"Bash\",\"toolInput\":{\"command\":\"find .\"}}", "{\"tool_name\":\"Bash\",\"input\":{\"command\":\"fd x\"}}",
             "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"ls\"}}", "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"echo $(rg x)\"}}",
         ] {

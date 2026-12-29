@@ -665,13 +665,16 @@ test "the search classifier keeps measured direct and wrapper forms closed" {
         ("xargs grep needle", "grep"), ("env rg needle", "rg"), ("command find .", "find"), ("cd src && rg needle", "rg"),
         ("cd src && grep -rn foo .", "grep"), ("cd src && find . -name x", "find"), ("cd src && fd x", "fd"),
         ("cd 'a b\\' && rg needle", "rg"), ("cd src\\ && rg needle", "rg"), ("cd \"a \\\" b\" && rg needle", "rg"),
+        ("cd 'a && rg x #' && fd x", "fd"),
     ] {
         let (command, program) = entry
         assert search_program(command) == .Some(program.clone())
     }
     for command in [
         "echo grep needle", "git -C src grep needle", "xargs -0 grep needle", "env FOO=bar rg needle", "command -- find .",
-        "cd src; rg needle", "cd src && rg needle && echo done", "grep \"unterminated", "",
+        "cd src; rg needle", "cd src && rg needle && echo done", "grep \"unterminated", "", "cd a\\\nb && rg needle",
+        // Every backslash here can be read two ways: trying each combination would never end.
+        "cd ${std.text.repeat("\\", 64)} x",
     ] {
         assert search_program(command) == .None
     }

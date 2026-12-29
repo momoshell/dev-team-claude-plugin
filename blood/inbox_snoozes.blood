@@ -120,13 +120,13 @@ fn apply(store: Store, change: Change) -> Store {
 
 /// The one way the file changes: read it, change it and replace it under a PID-owned claim. Returns why
 /// nothing was written.
-pub fn update(root: str, change: Change, now_ms: i64, started_at: i64) -> Option<str>
+pub fn update(root: str, change: Change, now_ms: i64) -> Option<str>
 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, crew.run_pid.ProbeIo } {
     try {
         std.sys.Fs.make_dir_all(root)?
         let claim = ""
         for attempt in 1..=CLAIM_TRIES {
-            if crew.run_died.claim(root, STORE, started_at)? is .Some(path) {
+            if crew.run_died.claim(root, STORE)? is .Some(path) {
                 claim = path.clone()
                 break
             }

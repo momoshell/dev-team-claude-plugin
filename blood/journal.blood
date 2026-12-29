@@ -17,13 +17,50 @@ pub fn rows(path: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { std.s
     out
 }
 
+/// A line of the journal a writer refuses to append after: `malformed` or `non-object`.
+pub struct BadRow {
+    pub kind: str
+}
+
+/// Every row of `text`, or the first line that is not blank and not an object, as
+/// `parseJournalRows` in `crew/lane-core.mjs` has it.
+pub fn parse_rows(text: str) -> Vec<std.json.Value> fails { BadRow } {
+    let out: Vec<std.json.Value> = []
+    for line in text.split("\n") {
+        if line.trim().is_empty() { continue }
+        let row = try { std.json.Value.parse(line)? } catch {
+            std.json.Bad { .. } => { fail BadRow { kind: "malformed" } },
+        }
+        if !row.is_object() { fail BadRow { kind: "non-object" } }
+        out.push(row)
+    }
+    out
+}
+
+/// Appends `text` to the file at `path` with one write, which is never retried. `create` makes the
+/// file when it is missing. `.Some` names why the text was not written whole.
+pub fn append_once(path: str, text: str, create: bool) -> Option<str> needs { std.os.Libc } {
+    let flags = std.os.O_WRONLY | std.os.O_APPEND | (if create { std.os.O_CREAT } else { 0 })
+    try {
+        let fd = std.os.open(path, flags, 438u32)?
+        defer std.os.close_quiet(move fd)
+        let borrowed = std.os.Fd.borrow(fd)
+        let written = std.os.Libc.write(std.os.BorrowedFd.raw_fd(borrowed), std.bytes.of_str(text).view_of())?
+        if written == text.len().to_i64() { .None } else { .Some("incomplete write") }
+    } catch {
+        std.os.Errno { code } => .Some(std.os.Errno.name(std.os.Errno { code })),
+    }
+}
+
 /// What a tolerant read of a journal found. `error` says why the file itself could not be read.
 pub struct Read {
     pub rows: Vec<std.json.Value>
     pub skipped: u64
-    pub error: Option<str>
-    /// The one-based file line of each row in `rows`.
+    /// The line in the file of each row, counted from one.
     pub lines: Vec<u64>
+    /// The line of the first row that was counted as skipped.
+    pub first_skipped: Option<u64>
+    pub error: Option<str>
 }
 
 fn code(kind: std.sys.IoKind) -> str {
@@ -49,12 +86,22 @@ pub fn error_code(kind: std.sys.IoKind) -> str {
     code(kind)
 }
 
+/// The JSON object on one line, if the line holds one.
+fn object_in(line: str) -> Option<std.json.Value> {
+    try {
+        let row = std.json.Value.parse(line)?
+        if row.is_object() { .Some(row) } else { .None }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
 /// Every object row of the journal in the lane at `dir`, as `crew/lean-source.mjs` reads it: a blank
 /// line is skipped, any other line that is not an object is counted, and a journal that resolves
 /// outside the lane is not read.
 pub fn read(dir: str) -> Read needs { std.sys.Fs } {
     let path = std.path.join(dir, "task/journal.jsonl")
-    let out = Read { rows: [], skipped: 0, error: .None, lines: [] }
+    let out = Read { rows: [], skipped: 0, lines: [], first_skipped: .None, error: .None }
     try {
         if !crew.lane_core.within(dir, path) {
             let _ = std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?
@@ -65,14 +112,12 @@ pub fn read(dir: str) -> Read needs { std.sys.Fs } {
         for line in crew.lane_core.read_lossy(path)?.split("\n") {
             number += 1
             if line.trim().is_empty() { continue }
-            try {
-                let row = std.json.Value.parse(line)?
-                if row.is_object() {
-                    out.rows.push(row)
-                    out.lines.push(number)
-                } else { out.skipped += 1 }
-            } catch {
-                std.json.Bad { .. } => { out.skipped += 1 },
+            if object_in(line) is .Some(row) {
+                out.rows.push(row)
+                out.lines.push(number)
+            } else {
+                out.skipped += 1
+                if out.first_skipped is .None { out.first_skipped = .Some(number) }
             }
         }
     } catch {

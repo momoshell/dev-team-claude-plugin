@@ -107,7 +107,7 @@ fn setup(env: Vec<str>) -> crew.inbox.Setup needs { std.sys.Clock } {
     for pair in env {
         if pair.starts_with("HOME=") { home = pair[5..pair.len()].clone() }
     }
-    crew.inbox.Setup { home, env: env.clone(), claude_timeout_ms: 2000, started_at: std.sys.Clock.wall().ns / 1000000 }
+    crew.inbox.Setup { home, env: env.clone(), claude_timeout_ms: 2000 }
 }
 
 /// Asserts that the Blood verb, run with `with`, does what Node did.

@@ -545,7 +545,7 @@ fn all_proven(rows: Vec<Row>) -> bool {
 }
 
 /// Calibrates the draft and, only when everything is proven and cleaned up, writes the record.
-pub fn check(checkout: str, draft: str, project_dir: str, crew_root: str, budgets: Budgets, started_ms: u64, watcher: std.sys.SignalWatcher) -> Report
+pub fn check(checkout: str, draft: str, project_dir: str, crew_root: str, budgets: Budgets, watcher: std.sys.SignalWatcher) -> Report
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, crew.run_pid.ProbeIo } {
     let rows: Vec<Row> = []
     let trees: Vec<Tree> = []
@@ -572,7 +572,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
     try {
         // A stop that arrived during cleanup still ends the run without writing.
         if std.sys.Signals.wait(watcher, .Some(0))? is .Some(_) { fail crew.onboard_record.Failed { message: "cancelled" } }
-        crew.onboard_record.write(project_dir, crew_root, project, started_ms, watcher)?
+        crew.onboard_record.write(project_dir, crew_root, project, watcher)?
     } catch {
         crew.onboard_record.Failed { message } => refuse(mut rows, message),
         crew.onboard_record.Refusal { message, .. } => refuse(mut rows, message),

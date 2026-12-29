@@ -1,6 +1,62 @@
-/// The claim file of `crew/run-died.mjs`: `<stem>.claim` names the process that holds it, and only a
-/// holder proven dead loses it.
+/// A run that died is recorded before anything is appended after it, under the claim files Node and
+/// Blood share, as `crew/run-died.mjs` does.
 namespace crew.run_died
+
+/// Why a command refuses, without its verb.
+pub struct Refused {
+    pub message: str
+}
+
+pub fn changed(lane: str) -> Refused {
+    Refused { message: "lane $lane is not stopped; stop it and let it go quiet first" }
+}
+
+pub fn unappended(code: str) -> Refused {
+    Refused { message: "could not append to the task journal: $code" }
+}
+
+/// What a journal writer asks of the machine.
+pub service WriteIo default WriteIo.Live {
+    /// Milliseconds since the epoch.
+    fn now_ms() -> i64;
+    fn read(path: str) -> str fails { std.sys.IoError };
+    /// One write at the end of the file, or `.Some` with why it failed.
+    fn append(path: str, text: str, create: bool) -> Option<str>;
+    /// The home folder of the effective user, for when `HOME` is unset.
+    fn passwd_home() -> Option<str>;
+}
+
+pub layer WriteIo.Live: WriteIo needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc } {
+    fn now_ms() -> i64 {
+        std.sys.Clock.wall().ns / 1000000
+    }
+
+    fn read(path: str) -> str fails { std.sys.IoError } {
+        crew.lane_core.read_lossy(path)?
+    }
+
+    fn append(path: str, text: str, create: bool) -> Option<str> {
+        crew.journal.append_once(path, text, create)
+    }
+
+    // The shell expands `~name` from the password database, as `os.homedir` reads it.
+    fn passwd_home() -> Option<str> {
+        let cmd = std.sys.command("sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "u=$$(id -un) && case $$u in *[!A-Za-z0-9._-]*) exit 1;; esac && eval \"printf %s ~$$u\"")
+        try {
+            let out = std.sys.Process.run_status(cmd)?
+            if out.status is .Code { code: 0 } && out.stdout.starts_with("/") { .Some(out.stdout.clone()) } else { .None }
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+    }
+}
+
+pub fn remove_quiet(path: str) needs { std.sys.Fs } {
+    // Nothing to do about a claim that cannot be removed: the next contender reclaims it.
+    let _ = try std.sys.Fs.remove(path)
+}
 
 /// Creates `path` holding `text`. False when something is already there.
 fn create(path: str, text: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -20,22 +76,168 @@ fn dead(text: str) -> bool needs { crew.run_pid.ProbeIo } {
     crew.run_pid.probe(record) == .Some(false)
 }
 
-/// The claim path once it is this process's, or `.None` when another holds it. `started_at` is when this
-/// process started, which a reader off Linux checks against the one `ps` reports.
-pub fn claim(dir: str, stem: str, started_at: i64) -> Option<str> needs { std.sys.Fs, std.sys.Process, crew.run_pid.ProbeIo } fails { std.sys.IoError } {
+/// Takes `<stem>.claim` in `dir` without waiting. Returns its path, or `.None` when another process
+/// holds it. Only a holder proven dead loses it, to one contender at a time.
+pub fn claim(dir: str, stem: str) -> Option<str>
+needs { std.sys.Fs, std.sys.Process, crew.run_pid.ProbeIo } fails { std.sys.IoError } {
     let path = std.path.join(dir, "$stem.claim")
-    let mine = crew.run_pid.own_record(std.sys.Process.pid().to_u64(), started_at)
+    let mine = crew.run_pid.own_record(std.sys.Process.pid().to_u64())
     if create(path, mine)? { return .Some(path) }
     try {
         let text = crew.lane_core.read_lossy(path)?
         if text == mine || !dead(text) { return .None }
         let lock = std.path.join(dir, "$stem.reclaim")
         if !create(lock, mine)? { return .None }
-        defer std.sys.Fs.remove(lock) ?? ()
+        defer crew.run_died.remove_quiet(lock)
         if crew.lane_core.read_lossy(path)? != text || !dead(text) { return .None }
         std.sys.Fs.remove(path)?
         if create(path, mine)? { .Some(path) } else { .None }
     } catch {
         std.sys.IoError { .. } => .None,
     }
+}
+
+/// Claims the journal index `at` of a stop, which may not be written yet, and returns the claim file.
+pub fn claim_stop(task: str, at: u64, lane: str) -> str
+needs { std.sys.Fs, std.sys.Process, crew.run_pid.ProbeIo } fails { Refused } {
+    let taken = try { claim(task, "finish-$at")? } catch {
+        std.sys.IoError { kind, .. } => { fail unappended(crew.journal.error_code(kind)) },
+    }
+    let .Some(path) = taken else { fail changed(lane) }
+    path
+}
+
+/// The record of the run that left the journal open and is proven dead.
+fn dead_run(rows: Vec<std.json.Value>, task: str) -> Option<crew.run_pid.Record> needs { std.sys.Fs, crew.run_pid.ProbeIo } {
+    if !crew.journal_order.open_tail(rows) { return .None }
+    try {
+        let .Some(record) = crew.run_pid.parse(crew.lane_core.read_lossy(std.path.join(task, "run.pid"))?) else { return .None }
+        if crew.run_pid.probe(record) == .Some(false) { .Some(record) } else { .None }
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+fn str_or_null(row: std.json.Value, key: str) -> std.json.Value {
+    if crew.lane_core.text(row, key) is .Some(s) { .Str { value: s.clone() } } else { .Null }
+}
+
+/// The members of a `run.pid` record, in the order `parsePidRecord` gives them.
+fn observed(mut out: std.json.ObjectBuilder, record: crew.run_pid.Record) {
+    out.push("pid", std.json.Value.from_u64(record.pid))
+    if record.started_at is .Some(at) {
+        out.push("startedAt", std.json.Value.from_i64(at))
+        if record.rebase { out.push("rebase", .Bool { value: true }) }
+    }
+    match record.identity.clone() {
+        .Absent => (),
+        .Unknown => out.push("linuxIdentity", .Null),
+        .Known { boot, ticks } => {
+            let identity = std.json.object()
+            identity.push("bootId", .Str { value: boot.clone() })
+            identity.push("ticks", .Str { value: ticks.clone() })
+            out.push("linuxIdentity", std.json.ObjectBuilder.finish(move identity))
+        },
+    }
+}
+
+fn encoded(record: crew.run_pid.Record) -> str {
+    let out = std.json.object()
+    observed(mut out, record)
+    std.json.ObjectBuilder.finish(move out).encode()
+}
+
+/// `n` as `JSON.stringify` writes it: a whole number has no fraction.
+// shortcut: a journal time is below 1e18; past that, or far below 1, the exponent forms may differ.
+fn js_number(n: f64) -> std.json.Value {
+    if std.f64.abs(n) < 1.0e18 && std.f64.trunc(n) == n { std.json.Value.from_i64(n.to_i64()) } else { std.json.Value.from_f64(n) }
+}
+
+/// The verdict of the dead run that owned `record`, found at `at`.
+fn verdict(lane: str, rows: Vec<std.json.Value>, record: crew.run_pid.Record, at: i64) -> std.json.Value {
+    let last = rows[rows.len() - 1].clone()
+    let previous = crew.lane_core.journal_ms(last)
+    let missing = true
+    let last_at: std.json.Value = .Null
+    if last.get_view("at") is .Some(value) && !value.is_null() {
+        missing = false
+        if value.as_str() is .Some(s) {
+            last_at = .Str { value: s.clone() }
+        } else if value.as_f64() is .Some(n) && std.f64.is_finite(n) {
+            last_at = js_number(n)
+        }
+    }
+    let unmeasured = ""
+    let unattributed: std.json.Value = .Null
+    if missing {
+        unmeasured = "missing-last-row-time"
+    } else if previous is .Some(then) {
+        if at > 8640000000000000 || at < -8640000000000000 {
+            unmeasured = "invalid-discovery-time"
+        } else if then > at {
+            unmeasured = "last-row-after-discovery"
+        } else {
+            unattributed = std.json.Value.from_i64(at - then)
+        }
+    } else {
+        unmeasured = "invalid-last-row-time"
+    }
+
+    let row = std.json.object()
+    row.push("index", std.json.Value.from_u64(rows.len() - 1))
+    row.push("event", str_or_null(last, "event"))
+    row.push("stage", str_or_null(last, "stage"))
+    row.push("role", str_or_null(last, "role"))
+    row.push("at", last_at)
+    let observation = std.json.object()
+    observed(mut observation, record)
+    observation.push("lastRow", std.json.ObjectBuilder.finish(move row))
+    observation.push("unattributedMs", unattributed)
+    if unmeasured != "" {
+        let why = std.json.object()
+        why.push("unattributedMs", .Str { value: unmeasured })
+        observation.push("unmeasured", std.json.ObjectBuilder.finish(move why))
+    }
+    let out = std.json.object()
+    out.push("event", .Str { value: "verdict" })
+    out.push("lane", .Str { value: lane.clone() })
+    out.push("stage", .Null)
+    out.push("status", .Str { value: "stopped" })
+    out.push("reason", .Str { value: "run-died" })
+    out.push("at", std.json.Value.from_i64(at))
+    out.push("observation", std.json.ObjectBuilder.finish(move observation))
+    std.json.ObjectBuilder.finish(move out)
+}
+
+/// A journal as a writer last saw it.
+pub struct Journal {
+    pub text: str
+    pub rows: Vec<std.json.Value>
+}
+
+/// The separator a new line needs after `text`.
+pub fn separator(text: str) -> str {
+    if text.ends_with("\n") { "" } else { "\n" }
+}
+
+/// Appends the `run-died` verdict when the journal ends in a run whose owner is proven dead, and
+/// returns the journal as it then is.
+pub fn record_dead(lane: str, task: str, path: str, seen: Journal) -> Journal
+needs { std.sys.Fs, std.sys.Process, crew.run_pid.ProbeIo, WriteIo } fails { Refused } {
+    let .Some(died) = dead_run(seen.rows, task) else { return seen.clone() }
+    let claim = claim_stop(task, seen.rows.len(), lane)?
+    defer crew.run_died.remove_quiet(claim)
+    let current = try { WriteIo.read(path)? } catch {
+        std.sys.IoError { kind, .. } => { fail unappended(crew.journal.error_code(kind)) },
+    }
+    // The parsed rows still describe the journal only if the bytes have not changed.
+    if current != seen.text { fail changed(lane) }
+    let .Some(confirmed) = dead_run(seen.rows, task) else { fail changed(lane) }
+    if encoded(confirmed) != encoded(died) { fail changed(lane) }
+    let row = verdict(lane, seen.rows, died, WriteIo.now_ms())
+    let suffix = "${separator(seen.text)}${row.encode()}\n"
+    if WriteIo.append(path, suffix, false) is .Some(code) { fail unappended(code) }
+    let rows = seen.rows.clone()
+    rows.push(row)
+    Journal { text: "${seen.text}$suffix", rows }
 }

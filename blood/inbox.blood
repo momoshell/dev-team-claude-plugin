@@ -47,8 +47,6 @@ pub struct Setup {
     pub home: str
     pub env: Vec<str>
     pub claude_timeout_ms: u64
-    /// When this process started, in milliseconds since the epoch, for a claim it takes.
-    pub started_at: i64
 }
 
 fn str_value(s: str) -> std.json.Value {
@@ -498,7 +496,7 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Clock, crew.run_pid.ProbeIo } {
         }
     }
     if stale.len() == 0 { return .None }
-    crew.inbox_snoozes.update(root, crew.inbox_snoozes.Change { set: .None, remove: .None, stale }, now, setup.started_at)
+    crew.inbox_snoozes.update(root, crew.inbox_snoozes.Change { set: .None, remove: .None, stale }, now)
 }
 
 fn iso(ms: i64) -> str {
@@ -804,7 +802,7 @@ needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, 
     entry.push("signature", str_value(matched[0].signature))
     entry.push("until", std.json.Value.from_i64(until))
     let change = crew.inbox_snoozes.Change { set: .Some((id.clone(), std.json.ObjectBuilder.finish(move entry))), remove: .None, stale: [] }
-    if crew.inbox_snoozes.update(root, change, now, setup.started_at) is .Some(failed) { return refuse(failed) }
+    if crew.inbox_snoozes.update(root, change, now) is .Some(failed) { return refuse(failed) }
     std.sys.Stdio.write_out("snoozed $id until ${iso(until)}\n")?
     0
 }
@@ -816,7 +814,7 @@ needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, crew.run_pid.
     if store.error is .Some(error) { return refuse("$error; not overwriting it") }
     if crew.inbox_snoozes.Store.find(store, id) is .None { return refuse("$id is not snoozed") }
     let change = crew.inbox_snoozes.Change { set: .None, remove: .Some(id.clone()), stale: [] }
-    if crew.inbox_snoozes.update(root, change, std.sys.Clock.wall().ns / 1000000, setup.started_at) is .Some(failed) { return refuse(failed) }
+    if crew.inbox_snoozes.update(root, change, std.sys.Clock.wall().ns / 1000000) is .Some(failed) { return refuse(failed) }
     std.sys.Stdio.write_out("unsnoozed $id\n")?
     0
 }
@@ -953,7 +951,6 @@ fn local_env(env: Vec<str>) -> Vec<str> needs { std.sys.Env, std.sys.Stdio, std.
 pub fn run(args: Vec<str>) -> u8
 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, crew.run_pid.ProbeIo } {
     // Taken first: a reader takes a claim whose start is over a minute off the process's own for dead.
-    let started_at = std.sys.Clock.wall().ns / 1000000
     // Before HOME: bad arguments are a usage error whatever the environment.
     if !usable(args) {
         std.sys.Stdio.eprintln(USAGE)
@@ -970,5 +967,5 @@ needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, 
     for pair in local_env(env) {
         env.push(pair.clone())
     }
-    run_with(Setup { home, env, claude_timeout_ms: 2000, started_at }, args)
+    run_with(Setup { home, env, claude_timeout_ms: 2000 }, args)
 }

@@ -1,0 +1,221 @@
+namespace crew.claude
+
+/// A request whose definition is the usual builder plus `extra` members.
+fn ask(agent: str, extra: str) -> Request fails { std.json.Bad } {
+    let base = "\"agent\":$agent,\"model\":\"anthropic/model-x\""
+    if !extra.contains("\"effort\"") { base.push(",\"effort\":\"high\"") }
+    request(std.json.Value.parse("{\"definition\":{$base$extra},\"cwd\":\"w\",\"taskDir\":\"t\",\"prompt\":\"\",\"sessionFile\":\"t/s.jsonl\",\"binaries\":{\"claudeAcp\":\"/bin/sh\",\"claude\":\"/bin/sh\"}}")?)?
+}
+
+fn host_at(base: str) -> Host needs { std.sys.Fs } fails { std.sys.IoError } {
+    Host { home: std.sys.Fs.resolve("..")?, base: base.clone(), env: [("PATH", "$base/bin"), ("CREW_ROLE", "ambient"), ("CREW_TASK_DIR", "ambient"), ("CREW_PI_AGENTS", "ambient"), ("CREW_ADVISOR_ENDPOINT", "ambient")] }
+}
+
+/// `base/bin` holds executable stand-ins for the commands preflight looks up.
+fn tools_at(base: str, names: [str]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$base/bin")?
+    std.sys.Fs.make_dir_all("$base/w")?
+    for name in names { std.sys.Fs.symlink("/bin/sh", "$base/bin/$name")? }
+}
+
+/// The refusal preflight gives, as `reason|message`, or empty when it accepts.
+fn verdict(req: Request, host: Host) -> str needs { std.sys.Fs } {
+    try {
+        let _ = preflight(req, host)?
+        ""
+    } catch {
+        Refused { reason, message } => "$reason|$message",
+    }
+}
+
+/// The launch of a builder with `extra` definition members: its environment, session params and guidance.
+fn launched(base: str, extra: str) -> Launch needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Refused } {
+    let host = host_at(base)?
+    let req = ask("\"claude\"", extra)?
+    std.sys.Fs.make_dir_all("$base/runtime")?
+    launch(preflight(req, host)?, req, host, "$base/runtime", "$base/t/journal.jsonl")?
+}
+
+fn option(launch: Launch, key: str) -> str fails { std.json.Bad } {
+    let json = std.json.Value.parse(launch.session_params)?
+    let .Some(meta) = json.get_view("_meta") else { return "" }
+    let .Some(claude) = meta.get_view("claudeCode") else { return "" }
+    let .Some(options) = claude.get_view("options") else { return "" }
+    if options.get_view(key) is .Some(v) { v.to_owned().encode() } else { "" }
+}
+
+fn has(launch: Launch, entry: str) -> bool {
+    for i in 0..launch.env.len() { if launch.env[i] == entry { return true } }
+    false
+}
+
+test "an unsupported agent or a malformed input is refused by name, never coerced" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("crew-claude")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = std.sys.Fs.resolve(dir.join(".")?)?
+        tools_at(base, ["node"])?
+        let host = host_at(base)?
+        for case in [
+            ("\"pi\"", "", "unsupported agent: pi"),
+            ("\"muse\"", "", "unsupported agent: muse"),
+            ("\"\"", "", "unsupported agent: undefined"),
+            ("null", "", "unsupported agent: undefined"),
+            ("\"claude\"", ",\"role\":\"wizard\"", "unknown role \"wizard\""),
+            ("\"claude\"", ",\"effort\":\"huge\"", "effort must be one of"),
+            ("\"claude\"", ",\"wait_s\":0", "wait_s must be a positive safe integer, got 0"),
+            ("\"claude\"", ",\"wait_s\":1.5", "wait_s must be a positive safe integer"),
+            ("\"claude\"", ",\"wait_s\":\"10\"", "wait_s must be a positive safe integer"),
+            ("\"claude\"", ",\"tools\":\"Read\"", "tools must be a list of nonempty strings"),
+            ("\"claude\"", ",\"tools\":[\" \"]", "tools must be a list of nonempty strings"),
+            ("\"claude\"", ",\"tools\":[]", "ACP_EMPTY_TOOLS|Claude seat requires at least one tool"),
+            ("\"claude\"", ",\"skills\":[\"no-such-skill\"]", "grant-unsupported|"),
+            ("\"claude\"", ",\"skills\":[\"../../x\"]", "grant-unsupported|"),
+            ("\"claude\"", ",\"extensions\":[\"lab\"]", "extension-missing|"),
+            ("\"claude\"", ",\"advisor\":{}", "grant-unsupported|"),
+            ("\"claude\"", ",\"extensions\":[\"subagent\",\"nope-7\"]", "unknown-grant|"),
+            ("\"claude\"", ",\"extensions\":[\"fff\"]", "extension-missing|"),
+        ] {
+            let got = verdict(ask(case.0, case.1)?, host)
+            assert got.contains(case.2)
+        }
+        assert verdict(ask("\"claude\"", "")?, host) == ""
+    }
+}
+
+test "a binary that cannot be resolved, or is relative, missing or not executable, is refused" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("crew-claude")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = std.sys.Fs.resolve(dir.join(".")?)?
+        tools_at(base, ["node"])?
+        std.sys.write_text("$base/plain", "x")?
+        for case in [
+            ("{}", "claude ACP binary \"claude-agent-acp\" was not found"),
+            ("{\"claudeAcp\":\"bin/x\"}", "claude ACP binary must be an absolute path"),
+            ("{\"claudeAcp\":\"$base/gone\"}", "is not an executable file"),
+            ("{\"claudeAcp\":\"$base\"}", "is not an executable file"),
+            ("{\"claudeAcp\":\"$base/plain\"}", "is not an executable file"),
+        ] {
+            let req = request(std.json.Value.parse("{\"definition\":{\"agent\":\"claude\",\"model\":\"anthropic/m\",\"effort\":\"low\"},\"cwd\":\"w\",\"prompt\":\"\",\"sessionFile\":\"s\",\"binaries\":${case.0}}")?)?
+            assert verdict(req, host_at(base)?).contains(case.1)
+        }
+        let relative = Host { home: std.sys.Fs.resolve("..")?, base: base.clone(), env: [("PATH", "bin")] }
+        assert verdict(ask("\"claude\"", "")?, relative).contains("\"node\" was not found on an absolute PATH directory")
+    }
+}
+
+test "every launch is model-stripped, strict about MCP, reads no settings and carries the role over ambient values" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("crew-claude")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = std.sys.Fs.resolve(dir.join(".")?)?
+        tools_at(base, ["node"])?
+        let got = launched(base, ",\"role\":\"builder\",\"writes\":\"repo\"")?
+        assert option(got, "model")? == "\"model-x\""
+        assert option(got, "settingSources")? == "[]"
+        assert option(got, "strictMcpConfig")? == "true"
+        assert option(got, "mcpServers")? == ""
+        assert option(got, "plugins")? == ""
+        assert option(got, "extraArgs")?.contains("\"effort\":\"high\"")
+        assert option(got, "disallowedTools")? == "[\"mcp__*\"]"
+        assert got.session_params.contains("\"append\"") || got.session_params.contains("\"systemPrompt\":\"")
+        assert has(got, "CREW_ROLE=builder")
+        for i in 0..got.env.len() { assert !got.env[i].starts_with("CREW_PI_AGENTS=") && !got.env[i].starts_with("CREW_ADVISOR") }
+        assert has(got, "CREW_TASK_DIR=$base/t")
+        assert has(got, "CREW_READ_ONLY=0")
+        assert has(got, "CREW_READ_ONLY_ROOT=$base/w")
+        assert has(got, "BASH_DEFAULT_TIMEOUT_MS=2400000")
+    }
+}
+
+test "a seat asks for every edit whatever its writes class, and only a repo seat runs Bash unasked" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("crew-claude")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = std.sys.Fs.resolve(dir.join(".")?)?
+        tools_at(base, ["node"])?
+        let repo = launched(base, ",\"writes\":\"repo\"")?
+        assert option(repo, "allowedTools")? == "[\"Read\",\"Glob\",\"Grep\",\"Bash\"]"
+        assert option(repo, "tools")? == "[\"Read\",\"Edit\",\"Write\",\"Glob\",\"Grep\",\"Bash\"]"
+        let task = launched(base, ",\"writes\":\"task-dir\",\"tools\":[\"Read\",\"Edit\",\"Bash\"]")?
+        assert option(task, "allowedTools")? == "[\"Read\"]"
+        assert option(task, "disallowedTools")? == "[\"Edit\",\"NotebookEdit\",\"mcp__*\"]"
+        assert option(task, "additionalDirectories")? == "[\"$base/t\"]"
+        assert has(task, "CREW_READ_ONLY=1")
+        let none = launched(base, "")?
+        assert option(none, "tools")? == "[\"Read\",\"Glob\",\"Grep\"]"
+        assert option(none, "additionalDirectories")? == "[]"
+    }
+}
+
+test "granted skills become one plugin with their support files, and fff and the scout add their tools" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("crew-claude")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = std.sys.Fs.resolve(dir.join(".")?)?
+        tools_at(base, ["node", "fff-mcp"])?
+        std.sys.Fs.make_dir_all("$base/w/own/ref")?
+        std.sys.write_text("$base/w/own/SKILL.md", "own")?
+        std.sys.write_text("$base/w/own/ref/a.md", "support")?
+        std.sys.write_text("$base/w/shared.md", "shared")?
+        std.sys.Fs.symlink("../../shared.md", "$base/w/own/ref/linked.md")?
+        std.sys.write_text("$base/w/own/run.sh", "#!/bin/sh\n")?
+        let _ = std.sys.Process.run(std.sys.argv_command(["/bin/chmod", "755", "$base/w/own/run.sh"]))?
+        let got = launched(base, ",\"role\":\"builder\",\"skills\":[\"own/SKILL.md\",\"code-less\"],\"extensions\":[\"fff\",\"subagent\"]")?
+        let root = "$base/runtime/claude-skills/builder"
+        assert std.sys.Fs.read_text("$root/skills/own/ref/a.md")? == "support"
+        assert std.sys.Fs.exists("$root/skills/code-less/SKILL.md")?
+        assert std.sys.Fs.read_text("$root/skills/own/ref/linked.md")? == "shared"
+        let ran = std.sys.Process.run(std.sys.argv_command(["$root/skills/own/run.sh"]))?
+        assert ran.status == .Code { code: 0 }
+        assert option(got, "plugins")? == "[{\"type\":\"local\",\"path\":\"$root\"}]"
+        assert option(got, "tools")?.ends_with("\"mcp__fff__find_files\",\"mcp__fff__grep\",\"mcp__fff__multi_grep\",\"Agent\",\"Skill\"]")
+        assert option(got, "mcpServers")? == "{\"fff\":{\"command\":\"$base/bin/fff-mcp\",\"args\":[]}}"
+        assert option(got, "disallowedTools")? == "[\"Glob\",\"Grep\"]"
+        assert option(got, "agents")?.starts_with("{\"scout\":")
+        assert has(got, "CREW_FFF=1")
+        assert has(got, "CREW_SCOUT=1")
+        assert verdict(ask("\"claude\"", ",\"skills\":[\"own/SKILL.md\",\"own/SKILL.md\"]")?, host_at(base)?).contains("duplicate skill name")
+    }
+}
+
+test "a readgate builder is handed its brief and plan, and an issued return is protected" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("crew-claude")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = std.sys.Fs.resolve(dir.join(".")?)?
+        tools_at(base, ["node"])?
+        std.sys.Fs.make_dir_all("$base/runtime")?
+        let host = host_at(base)?
+        let req = request(std.json.Value.parse("{\"definition\":{\"agent\":\"claude\",\"model\":\"anthropic/m\",\"effort\":\"low\",\"role\":\"builder\",\"extensions\":[\"readgate\"]},\"cwd\":\"w\",\"taskDir\":\"t\",\"prompt\":\"\",\"sessionFile\":\"t/s\",\"briefText\":\"the brief\",\"planPath\":\"plan.md\",\"returnPath\":\"$base/t/out.json\",\"partialReturnEligible\":true,\"binaries\":{\"claudeAcp\":\"/bin/sh\",\"claude\":\"/bin/sh\"}}")?)?
+        let got = launch(preflight(req, host)?, req, host, "$base/runtime", "$base/t/journal.jsonl")?
+        assert has(got, "CREW_READGATE_BRIEF=$base/runtime/brief.md")
+        assert has(got, "CREW_READGATE_PLAN=$base/t/plan.md")
+        assert std.sys.Fs.read_text("$base/runtime/brief.md")? == "the brief"
+        assert has(got, "CREW_CLAUDE_TURN_RETURN=$base/t/out.json")
+        assert has(got, "CREW_CLAUDE_TURN_WARN=1")
+        assert got.guidance.contains("Readgate is active")
+    }
+}
+
+test "a granted skill that cannot be copied refuses the launch" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("crew-claude")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = std.sys.Fs.resolve(dir.join(".")?)?
+        tools_at(base, ["node"])?
+        std.sys.Fs.make_dir_all("$base/w/own")?
+        std.sys.write_text("$base/w/own/SKILL.md", "own")?
+        std.sys.write_text("$base/w/own/secret", "x")?
+        let _ = std.sys.Process.run(std.sys.argv_command(["/bin/chmod", "000", "$base/w/own/secret"]))?
+        let refused = try {
+            let _ = launched(base, ",\"skills\":[\"own/SKILL.md\"]")?
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+            _ => ?,
+        }
+        assert refused
+    }
+}

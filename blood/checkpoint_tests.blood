@@ -46,6 +46,8 @@ test "a capture commits the whole worktree, conflicts and staged files included,
         assert collided.checkpoint.is_none() && collided.reason == "checkpoint repository changed"
         std.sys.write_text("$root/task/checkpoint-repo.json", "{\"commonDir\":\"$root/gone\"}\n")?
         assert capture("lane", work, "$root/task", GIT_MS).reason == "ENOENT"
+        std.sys.write_text("$root/task/checkpoint-repo.json", "{\"commonDir\":\"$root//gone\"}\n")?
+        assert capture("lane", work, "$root/task", GIT_MS).reason == "invalid checkpoint repository directory"
         assert capture("lane", "$root/gone/dt-lane", "$root/task", GIT_MS).reason == "ENOENT"
         assert capture("other", work, "$root/task", GIT_MS).reason == "checkpoint needs the lane worktree"
         assert capture("lane", work, "$work/.git", GIT_MS).reason == "checkpoint task directory is inside the worktree"

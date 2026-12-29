@@ -171,7 +171,8 @@ test "the cleanup after a close or an overflow is not charged to the deadline" {
     }
 }
 
-/// A clock 60 seconds ahead once the process `pid_file` names is reaped: the host slept as it ended.
+/// A clock that stands still until the process `pid_file` names is reaped, then is 60 seconds on: the
+/// host slept as it ended.
 layer std.sys.Clock.Woken(move pid_file: str): std.sys.Clock needs { std.sys.Clock, std.sys.Fs, std.sys.ProcSys } {
     fn now() -> u64 {
         let gone = try {
@@ -181,7 +182,7 @@ layer std.sys.Clock.Woken(move pid_file: str): std.sys.Clock needs { std.sys.Clo
             std.os.Errno { code } => code == 3,
             std.sys.IoError { .. } => false,
         }
-        std.sys.Clock.now() + if gone { 60000000000u64 } else { 0u64 }
+        if gone { 61000000000u64 } else { 1000000000u64 }
     }
     fn wall() -> std.time.Timestamp { std.sys.Clock.wall() }
     fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { std.sys.Clock.zone_offset(t)? }
@@ -194,8 +195,9 @@ test "host sleep as the command ended is credited, and does not time it out" {
             let dir = std.test.TempDir.new()?
             defer std.test.TempDir.close(move dir) ?? ()
             let file = "${std.test.TempDir.path(dir)}/pid"
-            // Its output closes first, so its end is all that the last sample can show.
-            let s = spec("/", "echo $$$$ > '$file'; exec >&- 2>&-; sleep 0.3; exit 3", 20000)
+            // Its output closes first, so its end is all that the last sample can show. The limit is under the
+            // one poll that is not given back, so a sample that could time it out would.
+            let s = spec("/", "echo $$$$ > '$file'; exec >&- 2>&-; sleep 0.3; exit 3", 20)
             provide { std.sys.Clock.Woken(file.clone()) } {
                 let controls = Controls.new()
                 controls.sleep_credit = true

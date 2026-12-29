@@ -314,6 +314,9 @@ function gitDouble(lane, body) {
   writeFileSync(join(lane.bin, 'git'), `#!/bin/sh\n${body}`)
   chmodSync(join(lane.bin, 'git'), 0o755)
 }
+// Lists the task folder when a checkpoint is committed: no pause invocation is open by then.
+const atCapture = (lane) => `*" commit-tree "*) ls '${lane.task}' > '${lane.task}/at-capture';;`
+const closedAtCapture = (lane) => assert.doesNotMatch(readFileSync(join(lane.task, 'at-capture'), 'utf8'), /^pause-[^.]*$/m)
 
 const seen = {}
 for (const [runtime, program, ask] of [['blood', BLOOD, NODE_PAUSE], ['node', NODE, BLOOD_PAUSE]]) {
@@ -339,7 +342,10 @@ for (const [runtime, program, ask] of [['blood', BLOOD, NODE_PAUSE], ['node', NO
     const first = resume(lane, 'first words'), built = readFileSync(join(lane.work, 'a.txt'), 'utf8')
     writeFileSync(join(lane.work, 'a.txt'), 'edited\n')
     const before = lane.rows().length
+    gitDouble(lane, `case " $* " in ${atCapture(lane)} esac\nexec '${REAL_GIT}' "$@"\n`)
     const ran = await launch(lane, program, first).ended
+    rmSync(join(lane.bin, 'git'))
+    closedAtCapture(lane)
     const added = lane.rows().slice(before)
     assert.deepEqual(added.map((row) => row.event), ['verdict', 'run-end-command'], ran.out)
     assert.deepEqual([added[0].reason, added[0].observation.changed, added[0].observation.unreadable, added[0].observation.continuation], ['paused', ['a.txt'], undefined, first.resume.continuation.slice(lane.task.length + 1)])
@@ -413,14 +419,14 @@ assert.equal(seen.node.turns, `${seen.blood.turns} reviewer`)
 }
 
 {
-  // A rebase that gives no answer says why. The pause invocation is closed before the stop's checkpoint is taken.
+  // A rebase that gives no answer says why.
   const lane = world('cont', 'rebase-signal', 'dt-lane')
-  gitDouble(lane, `case " $* " in *" rebase --abort "*) ;; *" rebase "*) kill -KILL $$;; *" commit-tree "*) ls '${lane.task}' > '${lane.task}/at-capture';; esac\nexec '${REAL_GIT}' "$@"\n`)
+  gitDouble(lane, `case " $* " in *" rebase --abort "*) ;; *" rebase "*) kill -KILL $$;; ${atCapture(lane)} esac\nexec '${REAL_GIT}' "$@"\n`)
   const ran = await launch(lane, BLOOD).ended
   const row = verdictOf(lane)
   assert.equal(row?.reason, 'rebase-failed', ran.out)
   assert.match(row.observation.detail, /^signal/)
-  assert.doesNotMatch(readFileSync(join(lane.task, 'at-capture'), 'utf8'), /^pause-[^.]*$/m)
+  closedAtCapture(lane)
 }
 
 // A recorded PR ends the pause: a request made while the PR was being opened is not taken.
@@ -439,9 +445,12 @@ assert.equal(seen.node.turns, `${seen.blood.turns} reviewer`)
   const ran = await pausedRun(lane, BLOOD, 'planner', BLOOD_PAUSE, {}, () => {
     rmSync(join(lane.work, 'README.md'))
     assert.equal(spawnSync('mkfifo', [join(lane.work, 'README.md')]).status, 0)
+    for (let i = 0; i < 41; i++) writeFileSync(join(lane.work, `shut-${i}`), '', { mode: 0 })
   })
   assert.equal(verdictOf(lane).reason, 'runner-threw', ran.out)
   assert.match(verdictOf(lane).observation.threw, /README\.md.*could not be resumed/)
+  // Node names 40 at most.
+  assert.equal(JSON.parse(/\[.*\]/.exec(verdictOf(lane).observation.threw)[0]).length, 40)
   assert.deepEqual(readdirSync(lane.task).filter((name) => name.startsWith('continuation-')), [])
   // A record Node wrote is named as Node's, before any seat, and the lane's last stop stays as it was.
   const before = lane.rows().length

@@ -256,6 +256,7 @@ for (const [mode, reason, turns, changes] of LANES) {
   assert.equal(rows.find((row) => row.event === 'memory-empty').stage, 'plan', context())
   lane.readers()
   const pushed = lane.git(lane.origin, 'for-each-ref', 'refs/heads/lane')
+  if (mode === 'outward-touched') assert.deepEqual(rows.find((row) => row.event === 'stage-end' && row.stage === 'outward-rerun').outcome, { status: 'unmeasured', reason }, context())
   if (reason !== null) {
     // A stopped lane opens no PR and ends in exactly one verdict. Only the publication stages can
     // stop with a commit made, and a remote branch someone else moved is left as it was.

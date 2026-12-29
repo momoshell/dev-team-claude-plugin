@@ -16,6 +16,8 @@ pub struct Ledger {
     /// Why the lead has no seat.
     pub no_lead: str = ""
     pub progressed: u64 = 0
+    /// The furthest phase entered: 0 build, 1 review, 2 recheck.
+    pub phase: u64 = 0
     /// Set once the builder's last turn has earned its refund.
     pub refunded: bool = false
     /// Non-done returns seen, so that the same one twice stops the lane.
@@ -76,6 +78,13 @@ pub fn Ledger.grant(mut l: Ledger, role: str) {
     l.set(role, b)
 }
 
+/// Enters a later phase of the lane, which gives the lead its rounds back once.
+pub fn Ledger.enter(mut l: Ledger, phase: u64) {
+    if phase <= l.phase { return }
+    l.phase = phase
+    l.lead.used = 0
+}
+
 /// Whether this role already gave this return.
 pub fn Ledger.repeats(mut l: Ledger, role: str, envelope: std.json.Value) -> bool {
     let seen = "$role\0${text(envelope, "status")}\0${std.json.encode(at(envelope, "details"))}"
@@ -131,7 +140,7 @@ pub fn ruling_items(l: Ledger) -> Vec<std.json.Value> {
 pub fn clear_rulings(mut lane: crew.lean_turn.Lane, mut l: Ledger) needs { std.sys.Fs, std.sys.Clock } {
     if l.rulings.len() == 0 { return }
     l.rulings = []
-    crew.lean_turn.row(mut lane, "lead-rulings", .None, [("rulings", list([]))].to_vec())
+    crew.lean_turn.row(mut lane, "lead-rulings", .Some("build"), [("rulings", list([]))].to_vec())
 }
 
 /// The evidence of a seat that could not go on: the role, why, and its held return.
@@ -168,6 +177,15 @@ fn about(held: Held, more: Vec<(str, std.json.Value)>) -> std.json.Value {
     let out: Vec<(str, std.json.Value)> = [("role", string(held.role)), ("reason", string(held.reason)), ("envelope", held.envelope.clone())].to_vec()
     for (key, value) in more { out.push((key.clone(), value.clone())) }
     object(out)
+}
+
+fn stopped(reason: str) -> Vec<(str, std.json.Value)> {
+    [("outcome", object([("status", string("stopped")), ("reason", string(reason))].to_vec()))].to_vec()
+}
+
+/// Node's evidence of a return given twice.
+pub fn repeated(role: str, envelope: std.json.Value) -> std.json.Value {
+    object([("role", string(role)), ("status", at(envelope, "status")), ("details", at(envelope, "details"))].to_vec())
 }
 
 /// The blocker a spent lead bound names.
@@ -209,7 +227,12 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
     for one in open { feedback.push(one.clone()) }
     let again: Option<std.json.Value> = .None
     loop {
-        if l.lead.spent() { return halt(.LeadEscalated, blocked(l, held, feedback)) }
+        if l.lead.spent() {
+            crew.lean_turn.row(mut lane, "stage-start", .Some("lead"), [])
+            crew.lean_turn.row(mut lane, "stage-end", .Some("lead"), stopped("lead-escalated"))
+            lane.stage = .Some("lead")
+            return halt(.LeadEscalated, blocked(l, held, feedback))
+        }
         let last = l.lead.used + 1 >= l.lead.cap
         l.lead.used += 1
         let targets: Vec<std.json.Value> = [string("builder"), string("planner")].to_vec()
@@ -219,10 +242,11 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         crew.lean_turn.row(mut lane, "stage-start", .Some("lead"), [])
         let request = object([("brief", string(text(lane.spec, "brief"))), ("planPath", string(plan_path)), ("feedback", list(given))].to_vec())
         let got = crew.lean_turn.turn(mut lane, "lead", "lead", request, .None)?
-        let ended: Vec<(str, std.json.Value)> = []
-        if got.stop is .None && got.envelope is .Some(accepted) { ended.push(("envelope", accepted.clone())) } else { ended.push(("status", string("stopped"))) }
-        crew.lean_turn.row(mut lane, "stage-end", .Some("lead"), [("outcome", object(ended))].to_vec())
+        let refused = if got.stop == .Some(crew.r#loop.Stop.AuthenticationFailed) { "authentication_failed" } else { "lead-refused" }
+        let ended = if got.stop is .None && got.envelope is .Some(accepted) { [("outcome", object([("envelope", accepted.clone())].to_vec()))].to_vec() } else { stopped(refused) }
+        crew.lean_turn.row(mut lane, "stage-end", .Some("lead"), ended)
         if got.stop is .Some(why) {
+            lane.stage = .Some("lead")
             return halt(if why == .AuthenticationFailed { why } else { .LeadRefused }, got.observation)
         }
         let .Some(envelope) = got.envelope else { return halt(.LeadRefused, about(held, [])) }
@@ -232,7 +256,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         let question = text(details, "question")
         // Only a done return is asked again; any other one escalates with what it said.
         let unasked = text(envelope, "status") == "done" && decision == "escalate" && crew.readgate.trim_space(question).is_empty()
-        if (text(envelope, "status") != "done" || unasked) && l.repeats("lead", envelope) { return halt(.NoProgress, about(held, [("lead", envelope.clone())].to_vec())) }
+        if (text(envelope, "status") != "done" || unasked) && l.repeats("lead", envelope) { return halt(.NoProgress, repeated("lead", envelope)) }
         if unasked {
             again = .Some(question_item())
             continue
@@ -253,7 +277,10 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
             l.lead.used -= 1
             l.progressed += 1
             l.refunded = true
-            crew.lean_turn.row(mut lane, "lead-bound-refund", .None, [("id", at(held.envelope, "id")), ("progressTurns", std.json.Value.from_u64(l.progressed))].to_vec())
+            let refund: Vec<(str, std.json.Value)> = []
+            if !held.envelope.is_null() { refund.push(("id", at(held.envelope, "id"))) }
+            refund.push(("progressTurns", std.json.Value.from_u64(l.progressed)))
+            crew.lean_turn.row(mut lane, "lead-bound-refund", .Some("build"), refund)
         }
         return .Bounce { target, summary: said }
     }
@@ -270,7 +297,7 @@ needs { std.sys.Fs, std.sys.Clock } {
         let rulings: Vec<str> = [summary.clone()].to_vec()
         for one in l.rulings { rulings.push(one.clone()) }
         l.rulings = rulings
-        crew.lean_turn.row(mut lane, "lead-rulings", .None, [("rulings", list(ruling_items(l)))].to_vec())
+        crew.lean_turn.row(mut lane, "lead-rulings", .Some("build"), [("rulings", list(ruling_items(l)))].to_vec())
     } else {
         out = ahead(item("lead-bounce", summary), out)
     }

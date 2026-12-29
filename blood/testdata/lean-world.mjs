@@ -26,7 +26,7 @@ function act(prompt) {
   const nth = ids.indexOf(n) + 1
   const envelope = (details, status = 'done') => writeFileSync(task + '/' + role + '-' + n + '.json', JSON.stringify({ role, id: 'lane.' + role + '.' + n, status, summary: 'ok', details }))
   if (role === 'lead') {
-    envelope(mode === 'replan' ? { decision: 'bounce', target: 'planner', instructions: 'plan the greeting' } : mode === 'lead-bounce' ? { decision: 'bounce', target: 'builder', instructions: 'say hello properly' } : { decision: 'escalate', question: 'which way?' })
+    envelope(mode === 'replan' ? { decision: 'bounce', target: 'planner', instructions: 'plan the greeting' } : ['lead-bounce', 'lead-again'].includes(mode) ? { decision: 'bounce', target: 'builder', instructions: 'say hello properly' } : { decision: 'escalate', question: 'which way?' })
   } else if (role === 'planner') {
     writeFileSync(task + '/plan.md', '# Plan\\n\\n## Drill steps\\n\\nRun it.\\n')
     const subject = mode === 'repair' && !repaired ? 'no type' : 'feat(greet): add a greeting'
@@ -44,6 +44,7 @@ function act(prompt) {
       while (!existsSync(task + '/trapped')) spawnSync('sleep', ['0.02'])
       process.exit(3)
     }
+    if (mode === 'lead-again' && nth <= 2) return void envelope({ summary: 'stuck', question: 'which ' + nth + '?' }, 'escalate')
     writeFileSync(work + '/a.txt', 'hello ' + nth + '\\n')
     if (mode === 'split') { mkdirSync(work + '/lib'); writeFileSync(work + '/lib/b.txt', 'b\\n') }
     const sh = (line) => spawnSync('sh', ['-c', line], { cwd: work })
@@ -62,9 +63,9 @@ function act(prompt) {
     // What the prescribed command shows this reviewer.
     const [, tree] = /changed since tree ([0-9a-f]{40})/.exec(prompt) ?? []
     if (tree) writeFileSync(task + '/delta', spawnSync('git', ['diff', '--name-status', tree], { cwd: work, encoding: 'utf8' }).stdout)
-    const changes = ['rounds', 'one-round', 'reserve'].includes(mode) || (mode === 'lead-bounce' && nth <= 2) || (['rework', 'part-read'].includes(mode) && nth === 1) || (mode === 'judge' && role === 'reviewer' && nth === 1) || (mode === 'reserve-judge' && (role === 'tech-lead' || nth === 1))
+    const changes = ['rounds', 'one-round', 'reserve'].includes(mode) || (mode === 'lead-bounce' && nth <= 2) || (['rework', 'part-read', 'lead-again'].includes(mode) && nth === 1) || (mode === 'judge' && role === 'reviewer' && nth === 1) || (mode === 'reserve-judge' && (role === 'tech-lead' || nth === 1))
     const findings = changes ? [{ id: 'F1', severity: 'must-fix', summary: 'greet better', location: 'a.txt:1', trigger: 'run it' }] : []
-    envelope({ verdict: changes ? 'changes-needed' : 'pass', findings, closed: (['rework', 'part-read'].includes(mode) && nth === 2) || (['judge', 'reserve-judge'].includes(mode) && role === 'reviewer' && nth === 2) || (mode === 'lead-bounce' && nth === 3) ? [{ id: 'F1', evidence: 'fixed' }] : [], quality: [], requirements: [{ requirement: 'greet', status: 'met', evidence: 'read' }], failure_modes: [], coverage: { read: ['a.txt'], complete: (mode !== 'part-read' || nth === 2) && !(mode === 'reserve-judge' && role === 'tech-lead' && nth === 1) } })
+    envelope({ verdict: changes ? 'changes-needed' : 'pass', findings, closed: (['rework', 'part-read', 'lead-again'].includes(mode) && nth === 2) || (['judge', 'reserve-judge'].includes(mode) && role === 'reviewer' && nth === 2) || (mode === 'lead-bounce' && nth === 3) ? [{ id: 'F1', evidence: 'fixed' }] : [], quality: [], requirements: [{ requirement: 'greet', status: 'met', evidence: 'read' }], failure_modes: [], coverage: { read: ['a.txt'], complete: (mode !== 'part-read' || nth === 2) && !(mode === 'reserve-judge' && role === 'tech-lead' && nth === 1) } })
   }
 }
 createInterface({ input: process.stdin }).on('line', (line) => {
@@ -182,10 +183,12 @@ const LANES = [
   // A spent builder asks the lead, which escalates here and bounces once below.
   ['rounds', 'lead-escalated', 'planner builder reviewer builder reviewer lead'],
   ['lead-bounce', null, 'planner builder reviewer builder reviewer lead builder reviewer'],
+  // The first review gives the lead its rounds back: it is asked a third time.
+  ['lead-again', null, 'planner builder lead builder lead builder reviewer lead builder reviewer'],
   ['question', 'lead-escalated', 'planner builder lead'],
-  // Both reviews run before the builder gets their findings.
   // A lead bounce to the planner replans, and the builder continues on the revised plan.
   ['replan', null, 'planner builder lead planner builder reviewer'],
+  // Both reviews run before the builder gets their findings.
   ['judge', null, 'planner builder reviewer tech-lead builder reviewer tech-lead', { tier: 'judge', roster: judged }],
   ['silent', 'no-progress', 'planner builder builder'],
   ['commits', 'head-moved', 'planner builder'],
@@ -224,6 +227,8 @@ for (const [mode, reason, turns, changes] of LANES) {
   // One number per turn over the whole lane, as Node counts; a repair or rerun keeps its turn's.
   const issued = [...new Set(rows.filter((row) => row.event === 'seat-turn').map((row) => row.id))]
   assert.deepEqual(issued.map((id) => Number(id.split('.').at(-1))), issued.map((_, i) => i + 1), context())
+  // A builder that goes on hears that once, ahead of what it was already told.
+  if (mode === 'continue') assert.match(lane.prompt('builder', 3), /\[\{"id":"builder-continue","summary":"Your insufficient names no plan gap/, context())
   if (mode === 'fast-red') assert.match(lane.prompt('builder', 3), /greeting-broken/, context())
   // A repeat review is given the tree the last one read, unless that one left paths unread.
   if (mode === 'rework') {
@@ -249,6 +254,8 @@ for (const [mode, reason, turns, changes] of LANES) {
     assert.equal(rows.some((row) => row.event === 'pr'), false, mode)
     assert.equal(rows.some((row) => row.event === 'commit'), ['conflict', 'taken', 'other-base'].includes(mode), mode)
     assert.equal(rows.filter((row) => row.status === 'stopped').length, 1, mode)
+    // The stop names the stage that was running, not the lead's, whose rows come last.
+    if (reason === 'lead-escalated') assert.equal(rows.find((row) => row.status === 'stopped').stage, 'build', mode)
     continue
   }
   assert.equal(result.pr, 'https://example.invalid/pr/1')

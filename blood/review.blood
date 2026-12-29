@@ -554,12 +554,13 @@ pub fn should_fix(s: Reviews, judge: bool) -> str {
     if out.is_empty() { "" } else { "## Should-fix$out" }
 }
 
-/// Adds one review's findings to what the builder is told.
+/// Adds one review's findings to what the builder is told. The considers stay in it, as in Node, for the
+/// lead; a builder's turn leaves them out.
 fn heard(mut s: Reviews, role: str, details: std.json.Value) {
-    for finding in items(details, "findings") { if text(finding, "severity") != "consider" { s.batch.push(finding.clone()) } }
+    for finding in items(details, "findings") { s.batch.push(finding.clone()) }
     let omitted = crew.record_json.integer(at(details, "findings_omitted")) ?? 0
     if omitted > 0 {
-        s.batch.push(object([("id", string("findings-omitted")), ("role", string(role)), ("count", std.json.Value.from_i64(omitted)), ("summary", string("The $role listed ${items(details, "findings").len()} findings and omitted $omitted more; fix the listed ones and check the same code for the omitted ones."))].to_vec()))
+        s.batch.push(object([("id", string("findings-omitted")), ("role", string(role)), ("count", std.json.Value.from_i64(omitted)), ("summary", string("The $role listed ${items(details, "findings").len()} findings and omitted $omitted more should-fix or consider findings, none a must-fix; fix the listed ones and check the same code for the omitted ones."))].to_vec()))
     }
 }
 
@@ -577,10 +578,11 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
     if passed == tree {
         s.reused = true
         crew.lean_turn.row(mut lane, "review-reused", .Some(stage.clone()), [("role", string(role)), ("tree", string(tree)), ("verdict", string("pass"))].to_vec())
-        let found = if second { list(s.tech.findings) } else { list(s.reviewer.findings) }
-        heard(mut s, role, object([("findings", found)].to_vec()))
+        let last = if second { at(s.tech.envelope, "details") } else { at(s.reviewer.envelope, "details") }
+        heard(mut s, role, last)
         return .Pass
     }
+    if !second { ledger.enter(1) }
     // What this seat still has to carry or close.
     let feedback: Vec<std.json.Value> = []
     let shown: Vec<str> = []
@@ -775,7 +777,7 @@ needs { std.sys.Fs, std.sys.Clock } {
     let row: Vec<(str, std.json.Value)> = [("from", string(from)), ("to", string(to)), ("reason", string(reason))].to_vec()
     for (key, value) in detail { row.push((key.clone(), value.clone())) }
     row.push(("seats", cells(lane)))
-    crew.lean_turn.row(mut lane, "tier-raised", .None, row)
+    crew.lean_turn.row(mut lane, "tier-raised", lane.stage.clone(), row)
     .None
 }
 

@@ -89,7 +89,7 @@ struct Run {
     notes: str = ""
     report: std.json.Value = .Null
     feedback: Vec<std.json.Value>
-    /// Heard by the builder turns of this build stage only, ahead of `feedback`.
+    /// Heard by the builder's next turn only, ahead of `feedback`.
     asked: Vec<std.json.Value>
     ledger: crew.lead.Ledger = .{}
     reviews: crew.review.Reviews = .{}
@@ -154,13 +154,6 @@ needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Si
     object([("base", string(base)), ("head", string(crew.publish.head(at_checkout) ?? ""))].to_vec())
 }
 
-/// A `must-fix` item of the loop's own, ahead of what was already heard.
-fn ahead(id: str, summary: str, items: Vec<std.json.Value>) -> Vec<std.json.Value> {
-    let out: Vec<std.json.Value> = [crew.record_json.object([("id", string(id)), ("severity", string("must-fix")), ("summary", string(summary))].to_vec())].to_vec()
-    for item in items { out.push(item.clone()) }
-    out
-}
-
 /// Node's `protectedPaths`: the files that are exact entries or lie in trees named with a trailing `/`.
 fn protected(spec: std.json.Value, files: Vec<str>) -> Vec<str> {
     let out: Vec<str> = []
@@ -185,6 +178,12 @@ fn copies(all: Vec<std.json.Value>) -> Vec<std.json.Value> {
     out
 }
 
+/// How a `replan` ended: any return but a done one stops the lane.
+fn ended_as(got: crew.lean_turn.Turned) -> std.json.Value {
+    if got.envelope is .Some(envelope) { if text(envelope, "status") == "done" { return object([("status", string("done"))].to_vec()) } }
+    object([("status", string("stopped")), ("reason", string(if got.stop is .Some(why) { why.reason() } else { "seat-escalated" }))].to_vec())
+}
+
 /// Gives the planner its turn in `stage`, inside its round bound, and adopts the plan it returns.
 fn planned(mut run: Run, stage: str, told: Vec<std.json.Value>) -> crew.r#loop.Event
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
@@ -205,7 +204,10 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
     let request: Vec<(str, std.json.Value)> = [("brief", string(text(run.lane.spec, "brief"))), ("planPath", string(run.plan_path)), ("feedback", std.json.Value.List { items: copies(feedback).items })].to_vec()
     if stage != "plan" { crew.lean_turn.row(mut run.lane, "stage-start", .Some(stage.clone()), []) }
     let got = crew.lean_turn.turn(mut run.lane, stage, "planner", crew.record_json.object(request), .None)?
-    if stage != "plan" { crew.lean_turn.row(mut run.lane, "stage-end", .Some(stage.clone()), [("outcome", object([("status", string(if got.stop.is_some() { "stopped" } else { "done" }))].to_vec()))].to_vec()) }
+    if stage != "plan" { crew.lean_turn.row(mut run.lane, "stage-end", .Some(stage.clone()), [("outcome", ended_as(got))].to_vec()) }
+    // A stop names the replan it happened in.
+    let outer = run.lane.stage.clone()
+    run.lane.stage = .Some(stage.clone())
     if got.stop is .Some(why) {
         run.observation = got.observation.clone()
         return failed(why)
@@ -216,6 +218,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         run.observation = held("planner", envelope)
         return failed(.SeatEscalated)
     }
+    run.lane.stage = outer
     if stage == "replan" { crew.lead.clear_rulings(mut run.lane, mut run.ledger) }
     let details = details_of(envelope)
     let named = text(details, "plan_path")
@@ -252,13 +255,7 @@ fn adopt(mut run: Run, envelope: std.json.Value) {
     run.report = crew.record_json.object([("tests", at(details, "tests")), ("notes", at(details, "notes"))].to_vec())
 }
 
-/// What this turn and earlier ones sent the builder.
-fn owed(run: Run) -> Vec<std.json.Value> {
-    let out: Vec<std.json.Value> = []
-    for item in run.asked { out.push(item.clone()) }
-    for item in run.feedback { out.push(item.clone()) }
-    out
-}
+const CONTINUE: str = "Your insufficient names no plan gap in details.gap and your turn changed the worktree: continue the same plan until its tasks are done, or return insufficient naming the gap in details.gap."
 
 fn build(mut run: Run) -> crew.r#loop.Event
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
@@ -283,9 +280,11 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
             let .Some(head) = crew.publish.head(run.checkout) else { return failed(.HeadMoved) }
             let before = crew.publish.snapshot(run.checkout)
             let sent: Vec<std.json.Value> = []
-            for item in crew.review.group_split(owed(run)) { if text(item, "severity") != "consider" { sent.push(item.clone()) } }
+            for item in run.asked { sent.push(item.clone()) }
+            for item in crew.review.group_split(copies(run.feedback)) { if text(item, "severity") != "consider" { sent.push(item.clone()) } }
             for item in crew.lead.ruling_items(run.ledger) { sent.push(item.clone()) }
             let request = base_request(run)
+            run.asked = []
             crew.record_json.put(mut request, "feedback", std.json.Value.List { items: sent.items })
             request.push(("testsRequired", .Bool { value: crew.seat_value.items(run.tests).len() > 0 }))
             let scope: Vec<std.json.Value> = []
@@ -318,18 +317,18 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
             }
             if status == "insufficient" && !crew.seat_value.truthy(at(details, "gap")) && run.changed && run.ledger.progressed < crew.lead.MAX_PROGRESS_TURNS {
                 run.ledger.progressed += 1
-                run.asked = ahead("builder-continue", "Continue the unfinished work: ${text(details, "summary")}", run.asked)
+                run.asked = [crew.lead.item("builder-continue", CONTINUE)].to_vec()
                 crew.lean_turn.row(mut run.lane, "builder-continue", .Some("build"), [("id", string(text(returned, "id"))), ("progressTurns", std.json.Value.from_u64(run.ledger.progressed))].to_vec())
                 free = true
                 continue
             }
             if run.ledger.repeats("builder", returned) {
-                run.observation = held("builder", returned)
+                run.observation = crew.lead.repeated("builder", returned)
                 return failed(.NoProgress)
             }
             // Node's retry spends a builder round.
             if status == "escalate" && !crew.seat_value.truthy(at(details, "question")) {
-                run.asked = ahead("escalate-no-question", "Name the decision needed from the operator in details.question.", run.asked)
+                run.asked = [crew.lead.question_item()].to_vec()
                 continue
             }
             why = status
@@ -337,7 +336,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
             progressed = run.changed
         }
         let blocked = crew.lead.Held { role: "builder", reason: why.clone(), envelope: envelope.clone(), last: run.built.clone(), reviewer: copies(run.reviews.reviewer.findings), tech: copies(run.reviews.tech.findings) }
-        match crew.lead.consult(mut run.lane, mut run.ledger, blocked, owed(run), progressed, run.plan_path)? {
+        match crew.lead.consult(mut run.lane, mut run.ledger, blocked, copies(run.feedback), progressed, run.plan_path)? {
             .Halt { why, observation } => {
                 run.observation = observation.clone()
                 return failed(why)
@@ -353,9 +352,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
                     let gap = object([("id", string("plan-gap")), ("role", string("builder")), ("envelope", shown), ("lead", string(summary))].to_vec())
                     let revised = planned(mut run, "replan", [gap].to_vec())?
                     if revised != .Passed { return revised }
-                    let next: Vec<std.json.Value> = [object([("id", string("plan-revised")), ("summary", string("The planner revised the plan at plan_path: continue on the revised plan.")), ("plan_path", string(run.plan_path))].to_vec())].to_vec()
-                    for item in run.asked { next.push(item.clone()) }
-                    run.asked = next
+                    run.asked = [object([("id", string("plan-revised")), ("summary", string("The planner revised the plan at plan_path: continue on the revised plan.")), ("plan_path", string(run.plan_path))].to_vec())].to_vec()
                     crew.lead.widen(mut run.ledger, "builder")
                 } else {
                     let _ = crew.lead.bounce(mut run.lane, mut run.ledger, "builder", summary, [])
@@ -710,6 +707,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         let row = crew.r#loop.find(rows, state.at)
         let name = rows[row].name.clone()
         let ported = rows[row].ported
+        run.lane.stage = .Some(name.clone())
         crew.lean_turn.row(mut run.lane, "stage-start", .Some(name.clone()), [])
         let event = handle(mut run, state.at)?
         let status = match event {
@@ -722,12 +720,14 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         // `crew finish` reads a review's closures from this row, ahead of its verdict.
         let reviewed = !run.reviews.accepted.is_null()
         if reviewed { fields.push(("envelope", run.reviews.accepted.clone())) }
-        // Lane views read a `status` ahead of the envelope, so only a stopped stage records one.
-        let went_on = !(event is .Failed { .. })
+        // Lane views read a `status` ahead of the envelope, so only a stopped stage records one. A spent
+        // bound stops the lane after its last review, which stands.
+        let went_on = !(event is .Failed { .. }) || event == .Failed { why: .RoundBound }
         let outcome: std.json.Value = if went_on && reviewed {
             crew.record_json.object([("envelope", run.reviews.accepted.clone())].to_vec())
         } else if went_on && run.reviews.reused {
-            crew.record_json.object([("reused", std.json.Value.Bool { value: true })].to_vec())
+            let stood = if name == "review" { run.reviews.reviewer.envelope.clone() } else { run.reviews.tech.envelope.clone() }
+            crew.record_json.object([("envelope", stood), ("reused", std.json.Value.Bool { value: true })].to_vec())
         } else if !reviewed && !ported {
             crew.r#loop.not_ported()
         } else {
@@ -895,7 +895,7 @@ needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, st
             },
         }
         if reason is .Some(why) {
-            crew.lean_turn.row(mut run.lane, "verdict", .None, [("status", string("stopped")), ("reason", string(why)), ("observation", run.observation.clone()), ("checkpoint", std.json.Value.Null), ("checkpointReason", string("checkpoint capture unmeasured"))].to_vec())
+            crew.lean_turn.row(mut run.lane, "verdict", run.lane.stage.clone(), [("status", string("stopped")), ("reason", string(why)), ("observation", run.observation.clone()), ("checkpoint", std.json.Value.Null), ("checkpointReason", string("checkpoint capture unmeasured"))].to_vec())
         }
         ended(mut run.lane, reason, run.pr)?
         } catch {

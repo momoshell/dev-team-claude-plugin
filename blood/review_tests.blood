@@ -110,3 +110,25 @@ test "a lane with no lead stops lead-unavailable, and a spent lead bound escalat
         }
     } }
 }
+
+test "a later phase gives the lead its rounds back once, and an earlier one never does" {
+    let l = crew.lead.Ledger {}
+    l.take("lead")
+    l.enter(1)
+    assert l.lead.used == 0
+    l.take("lead")
+    l.enter(1)
+    l.enter(0)
+    assert l.lead.used == 1
+    l.enter(2)
+    assert l.lead.used == 0
+}
+
+test "the batch keeps the considers for the lead and counts what a reviewer left out" {
+    let s = Reviews {}
+    let details = object([("findings", list([found("part-1", 1, "must-fix", "a:1"), found("part-1", 2, "consider", "a:2")].to_vec())), ("findings_omitted", std.json.Value.from_i64(2))].to_vec())
+    heard(mut s, "tech-lead", details)
+    assert s.batch.len() == 3
+    assert text(s.batch[1], "severity") == "consider"
+    assert text(s.batch[2], "summary") == "The tech-lead listed 2 findings and omitted 2 more should-fix or consider findings, none a must-fix; fix the listed ones and check the same code for the omitted ones."
+}

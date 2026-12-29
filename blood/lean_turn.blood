@@ -15,6 +15,8 @@ pub struct Lane {
     pub turns: u64 = 0
     pub unwritten: u64 = 0
     pub journal_error: str = ""
+    /// The loop stage that is running, which a raise and a stop name.
+    pub stage: Option<str> = .None
 }
 
 pub struct Turned {
@@ -420,7 +422,7 @@ fn read_return(role: str, turn_id: str, path: str, prior: std.json.Value) -> Rea
         let options = crew.seat_protocol.Options { archived: false, prior: prior.clone(), outward_review: false, outward_ids: .None }
         let checked = crew.seat_protocol.validate(role, value, options)
         let defects = checked.defects.clone()
-        if crew.lane_core.text(checked.envelope, "id") != .Some(turn_id.clone()) { defects.push("id is not the issued $turn_id") }
+        if crew.lane_core.text(checked.envelope, "id") != .Some(turn_id.clone()) { defects.push("id must be the issued id $turn_id") }
         if role == "planner" && crew.lane_core.text(at(checked.envelope, "details"), "plan_path") is .Some(named) && !plan_artifact(crew.seat_prompt.dirname(path), named) {
             defects.push("plan_path $named is not a file inside the task dir")
         }

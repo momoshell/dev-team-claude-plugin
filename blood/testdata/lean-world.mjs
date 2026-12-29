@@ -74,7 +74,7 @@ function act(prompt) {
     if (mode === 'rework' && nth === 2) writeFileSync(work + '/late.txt', 'late\\n')
     if (mode === 'symlink-kept' || (mode === 'symlink' && nth === 1)) sh('ln -sfn a.txt link')
     if (mode === 'symlink' && nth === 2) sh('rm link')
-    if (['conflict', 'conflict-escalate', 'resolved', 'resolved-escalate', 'resolved-silent', 'resolved-gap', 'moved-base', 'ci-moved'].includes(mode)) sh('git clone -q -b trunk ../origin.git ../other && cd ../other && echo theirs > ' + (mode.endsWith('moved-base') || mode === 'ci-moved' ? 'b.txt' : 'a.txt') + ' && git add -A && git commit -qm theirs && git push -q origin trunk')
+    if (['conflict', 'conflict-escalate', 'resolved', 'resolved-escalate', 'resolved-silent', 'resolved-gap', 'moved-base', 'proof-moved-base', 'ci-moved'].includes(mode)) sh('git clone -q -b trunk ../origin.git ../other && cd ../other && echo theirs > ' + (mode.endsWith('moved-base') || mode === 'ci-moved' ? 'b.txt' : 'a.txt') + ' && git add -A && git commit -qm theirs && git push -q origin trunk')
     // Work a restart has to discard: an edit of a tracked file, and a new one.
     if (['mech-gap', 'mech-guard'].includes(mode) && nth === 1) sh('echo x >> "$(git ls-files | head -1)"; echo x > left.txt')
     if (mode === 'stray-protected') sh('mkdir -p guard && echo x > guard/x')
@@ -95,7 +95,7 @@ function act(prompt) {
   } else {
     if (mode === 'stray') writeFileSync(work + '/stray.txt', 'x')
     // The base moves after the refresh and the prediction, so only the publication recheck sees it.
-    if (['late-base', 'late-conflict', 'absorbed'].includes(mode)) spawnSync('sh', ['-c', 'git clone -q -b trunk ../origin.git ../other && cd ../other && ' + (mode === 'absorbed' ? 'echo hello 1 > a.txt' : mode === 'late-conflict' ? 'echo theirs > a.txt' : 'echo theirs > b.txt') + ' && git add -A && git commit -qm theirs && git push -q origin trunk'], { cwd: work })
+    if (['late-base', 'proof-late-base', 'late-conflict', 'absorbed'].includes(mode)) spawnSync('sh', ['-c', 'git clone -q -b trunk ../origin.git ../other && cd ../other && ' + (mode === 'absorbed' ? 'echo hello 1 > a.txt' : mode === 'late-conflict' ? 'echo theirs > a.txt' : 'echo theirs > b.txt') + ' && git add -A && git commit -qm theirs && git push -q origin trunk'], { cwd: work })
     if (mode.startsWith('late-lock') && nth === 1) spawnSync('sh', ['-c', 'git clone -q -b trunk ../origin.git ../other && cd ../other && sed -i s/^nine$/theirs/ package-lock.json && git commit -qam theirs && git push -q origin trunk'], { cwd: work })
     // The base moves again during the lock-only review: the commit is published where it is.
     if (mode === 'late-lock' && nth === 2) spawnSync('sh', ['-c', 'cd ../other && echo again > b.txt && git add -A && git commit -qm again && git push -q origin trunk'], { cwd: work })
@@ -692,6 +692,9 @@ const outcome = (got) => ({ status: got.status, reason: got.reason ?? null, rows
 const entry = (more) => ({ project: { proof: [{ match: '*.test.mjs', run: 'node check.cjs {report}', ...more }] } })
 for (const [mode, reason, turns, checks, changes] of [
   ['proof', null, 'planner builder reviewer', [['green', null]]],
+  // The proof runs on the base the build moved to, and again when the commit is rebased.
+  ['proof-moved-base', null, 'planner builder reviewer', [['green', null]]],
+  ['proof-late-base', null, 'planner builder reviewer', [['green', null], ['green', null]]],
   ['proof-silent', 'no-progress', 'planner builder builder', []],
   ['proof-unproven', 'no-progress', 'planner builder builder', [['red', 'proof-unproven'], ['red', 'proof-unproven']]],
   ['proof-setup', 'setup-failed', 'planner builder', [['unmeasured', 'setup-failed']], { project: { proof: [], worktreeSetup: 'false' } }],
@@ -720,11 +723,12 @@ for (const [mode, reason, turns, checks, changes] of [
     assert.deepEqual(outcome(checked[0].result).rows, outcome(node).rows, context())
     assert.equal(checked[0].result.setupReason, node.setupReason, context())
   }
-  const said = { proof: 'red on the old source', 'proof-absent': 'test file absent on the old source (base-test-absent)' }[mode]
+  const said = { proof: 'red on the old source', 'proof-moved-base': 'red on the old source', 'proof-late-base': 'red on the old source', 'proof-absent': 'test file absent on the old source (base-test-absent)' }[mode]
   if (said) {
     assert.ok(lane.git(lane.origin, 'log', '-1', '--format=%B', 'lane').includes(`\n## Measurements\n- proof: a.test.mjs "greets": ${said}, green on the build\n`), context())
     const body = readFileSync(join(lane.root, 'gh.log'), 'utf8')
-    assert.ok(body.includes(`a.test.mjs: greets ${mode === 'proof' ? 'was red on the old source' : 'had its test file absent on the old source (base-test-absent)'}, green on the build.`), context())
+    assert.ok(body.includes(`a.test.mjs: greets ${mode !== 'proof-absent' ? 'was red on the old source' : 'had its test file absent on the old source (base-test-absent)'}, green on ${mode === 'proof-late-base' ? 'rebased commit ' : 'the build.'}`), context())
+    assert.equal(/, green on rebased commit [0-9a-f]{40} \(proof repeated against the new base\)\./.test(body), mode === 'proof-late-base', context())
   } else assert.equal(lane.git(lane.origin, 'for-each-ref', 'refs/heads/lane'), '', context())
 }
 

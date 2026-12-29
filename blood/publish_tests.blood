@@ -206,6 +206,20 @@ test "rebase reports an ordinary failure as rebase-failed with nothing changed" 
     } }
 }
 
+test "a conflict names its paths as they are, one to a line" {
+    provide { std.sys.Host } { provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let root = std.test.TempDir.path(dir).clone()
+        let at = checkout(root)?
+        let _ = sh(at.cwd, "echo mine > c && echo mine > 'é b.txt' && git add -A && git commit -qm mine && git clone -q -b trunk ../origin.git ../other && cd ../other && echo theirs > c && echo theirs > 'é b.txt' && git add -A && git -c user.name=t -c user.email=t@example.invalid commit -qm theirs && git push -q origin trunk")?
+        assert fetch(at)
+        let before = state(at)?
+        assert refusal(rebase(at)) == ("rebase-conflict", "c\né b.txt")
+        assert state(at)? == before
+    } }
+}
+
 test "rebase refuses a base that could be read as an option or is no ref name" {
     provide { std.sys.Host } { provide { std.sys.ProcSys, std.sys.Signals.Test } {
         let dir = std.test.TempDir.new()?

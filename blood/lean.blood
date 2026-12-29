@@ -1041,7 +1041,9 @@ fn checked_again(mut run: Run, scope: std.json.Value) -> crew.r#loop.Event {
 fn drop_proof_feedback(mut run: Run) {
     let others: Vec<std.json.Value> = []
     for item in run.feedback {
-        if text(item, "id") != "proof-no-tests" && text(item, "id") != "proof-unproven" { others.push(item.clone()) }
+        // A review finding has a location, and keeps its place whatever a reviewer calls it.
+        let owned = (text(item, "id") == "proof-no-tests" || text(item, "id") == "proof-unproven") && !crew.seat_value.has(item, "location")
+        if !owned { others.push(item.clone()) }
     }
     run.feedback = others
 }

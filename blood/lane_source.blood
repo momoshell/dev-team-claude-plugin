@@ -3,7 +3,7 @@
 /// lane's own files name.
 namespace crew.lane_source
 
-/// One lane as the two verbs see it.
+/// One lane as `crew lanes`, `crew inbox` and `crew wait` see it.
 pub struct Run {
     pub lane: str
     pub status: str
@@ -26,6 +26,13 @@ pub struct Run {
     pub chained: bool
     /// Whether `crew wait` still counts the lane as at work.
     pub active: bool
+    /// What follows is read by `crew inbox` alone. `worktree` is only compared, never opened.
+    pub running: bool
+    pub earlier: Option<str>
+    pub unlaunched: bool
+    pub worktree: Option<str>
+    /// Tells two stops or publications with the same text apart.
+    pub generation: Vec<std.json.Value>
 }
 
 /// The two lane roots, and the probes already made. A proof of death holds for one reading of the
@@ -37,7 +44,7 @@ pub struct Source {
     probes: Map<str, Option<bool>>
 }
 
-/// `inbox` asks for what `crew wait` decides on.
+/// `inbox` asks for what `crew wait` and `crew inbox` decide on.
 pub fn Source.new(home: str, inbox: bool) -> Source {
     Source { root: std.path.join(home, ".crew"), archive: std.path.join(home, ".crew-journal-archive"), inbox, probes: Map.new() }
 }
@@ -393,7 +400,8 @@ fn blank(lane: str) -> Run {
         lane: lane.clone(), status: "unknown", latest_stage: .None, reason: .None, stop_summary: .None,
         stop_question: .None, pr_url: .Null, archived: false, journal_error: .None, skipped: 0, base_ci: .Null,
         base_repository: .None, base_branch: .None, base_red_links: [], timed_out: false, pause_requested: false,
-        merge_orders: [], chained: false, active: false,
+        merge_orders: [], chained: false, active: false, running: false, earlier: .None, unlaunched: false,
+        worktree: .None, generation: [],
     }
 }
 
@@ -447,7 +455,62 @@ fn unread(mut s: Source, lane: str, dir: str) -> Run needs { std.sys.Fs, crew.ru
     run.journal_error = journal.error.clone()
     run.skipped = journal.skipped
     run.active = starting
+    run.running = starting
+    run.worktree = locator_worktree(journal.rows, lane)
+    let last = journal_state(journal.rows).last
+    run.generation = generation(journal, last, .None)
     run
+}
+
+fn member(row: std.json.Value, key: str) -> std.json.Value {
+    if row.get_view(key) is .Some(value) { value.to_owned() } else { .Null }
+}
+
+fn locator_worktree(rows: Vec<std.json.Value>, lane: str) -> Option<str> {
+    if !start_locator(rows, lane) { return .None }
+    let .Some(path) = crew.lane_core.text(rows[0], "worktree") else { return .None }
+    if std.path.is_abs(path) { .Some(path) } else { .None }
+}
+
+/// The raw generation tuple of `crew/lean-source.mjs`.
+fn generation(journal: crew.journal.Read, last: Option<u64>, launched: Option<crew.run_pid.Record>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    out.push(if journal.rows.len() > 0 { member(journal.rows[0], "at") } else { .Null })
+    let published_at: Option<u64> = .None
+    for i in 0..journal.rows.len() {
+        if published(journal.rows[i]) { published_at = .Some(i) }
+    }
+    for found in [last, published_at] {
+        if found is .Some(at) {
+            out.push(std.json.Value.from_u64(journal.lines[at]))
+            out.push(member(journal.rows[at], "at"))
+        } else {
+            out.push(.Null)
+            out.push(.Null)
+        }
+    }
+    if launched is .Some(record) {
+        out.push(std.json.Value.from_u64(record.pid))
+        out.push(if record.started_at is .Some(at) { std.json.Value.from_i64(at) } else { .Null })
+    } else {
+        out.push(.Null)
+        out.push(.Null)
+    }
+    out
+}
+
+/// Every live lane as `crew inbox` sees it. Archives are not listed.
+pub fn live(mut s: Source) -> Vec<Run> needs { std.sys.Fs, crew.run_pid.ProbeIo } fails { Unreadable } {
+    let out: Vec<Run> = []
+    for entry in lane_names(s.root)? {
+        if !entry.starts_with("dt-") { continue }
+        if read_live(mut s, entry[3..entry.len()].clone()) is .Some(found) {
+            let run = found
+            with_pause(s, mut run)
+            out.push(run)
+        }
+    }
+    out
 }
 
 fn record_at(path: str) -> Option<crew.run_pid.Record> needs { std.sys.Fs } {
@@ -787,6 +850,8 @@ fn summarize(mut s: Source, found: Found) -> Run needs { std.sys.Fs, crew.run_pi
     }
     // A launched run that died before it journaled a state row leaves the previous result standing.
     let launched_at_work = false
+    let launched: Option<crew.run_pid.Record> = .None
+    let earlier: Option<str> = .None
     if s.inbox && live && !running && (state.last is .Some(_) || start_locator(journal.rows, found.lane)) {
         if lane_record(found.dir) is .Some(record) {
             let newer_launch = true
@@ -797,7 +862,9 @@ fn summarize(mut s: Source, found: Found) -> Run needs { std.sys.Fs, crew.run_pi
                 }
             }
             if newer_launch {
+                launched = .Some(record.clone())
                 if alive(mut s, record) == .Some(false) {
+                    if state.last is .Some(_) && !crew.journal_order.open_tail(journal.rows) { earlier = .Some(status.clone()) }
                     status = "stopped"
                     reason = .Some("run-died")
                     died = true
@@ -807,7 +874,8 @@ fn summarize(mut s: Source, found: Found) -> Run needs { std.sys.Fs, crew.run_pi
             }
         }
     }
-    if s.inbox && live && running && never_launched(mut s, journal.rows, found) {
+    let unlaunched = s.inbox && live && running && never_launched(mut s, journal.rows, found)
+    if unlaunched {
         status = "unknown"
         reason = .Some("crew start launched no run")
         running = false
@@ -818,6 +886,17 @@ fn summarize(mut s: Source, found: Found) -> Run needs { std.sys.Fs, crew.run_pi
     run.journal_error = journal.error.clone()
     run.skipped = journal.skipped
     run.active = running || returning || launched_at_work
+    run.running = running
+    run.earlier = earlier
+    run.unlaunched = unlaunched
+    if s.inbox {
+        if lane_json(found.dir, "task/lean.json") is .Some(spec) {
+            if crew.lane_core.text(spec, "cwd") is .Some(path) && std.path.is_abs(path) { run.worktree = .Some(path.clone()) }
+        } else {
+            run.worktree = locator_worktree(journal.rows, found.lane)
+        }
+        run.generation = generation(journal, state.last, launched)
+    }
     annotate(mut run, journal.rows)
     run.latest_stage = latest_stage(journal.rows)
     if state.last is .Some(at) {

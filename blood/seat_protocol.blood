@@ -87,7 +87,7 @@ fn citation(s: str, outward: bool) -> bool {
         if a.len() > b.len() || (a.len() == b.len() && later(a, b)) { return false }
     }
     let path = s[0..s.len() - tail.len() - 1].clone()
-    !crew.seat_value.trim(path).is_empty() && !(outward && crew.seat_value.controls(path))
+    !crew.readgate.trim_space(path).is_empty() && !(outward && crew.seat_value.controls(path))
 }
 
 /// Whether `a` sorts after `b`, the two being of one length.
@@ -103,19 +103,6 @@ fn path_line(v: std.json.Value) -> bool {
     if !crew.seat_value.nonblank(v) || !citation(s, true) { return false }
     let parts = s.split(":")
     crew.seat_value.positive(parts[parts.len() - 1])
-}
-
-fn literal_relative(file: str) -> bool {
-    if file.is_empty() || file.starts_with("/") || file.contains("\\") || file.contains("\u{0}") { return false }
-    for part in file.split("/") {
-        if part.is_empty() || part == "." || part == ".." || part.len() == 4 && lower_git(part) { return false }
-    }
-    true
-}
-
-fn lower_git(part: str) -> bool {
-    let b = part.byte(0) == '.' && (part.byte(1) == 'g' || part.byte(1) == 'G')
-    b && (part.byte(2) == 'i' || part.byte(2) == 'I') && (part.byte(3) == 't' || part.byte(3) == 'T')
 }
 
 /// An object with exactly `keys`.
@@ -152,7 +139,7 @@ fn valid_repro(v: std.json.Value) -> bool {
     let title = crew.seat_value.at(v, "title")
     if !crew.seat_value.nonblank(file) || !crew.seat_value.nonblank(title) || !crew.seat_value.nonblank(crew.seat_value.at(v, "input")) { return false }
     let path = crew.seat_value.str_of(file) ?? ""
-    if !literal_relative(path) || crew.seat_value.controls(path) || path.contains("\u{fffd}") { return false }
+    if !crew.onboard_record.literal_relative(path) || crew.seat_value.controls(path) || path.contains("\u{fffd}") { return false }
     if (crew.seat_value.str_of(title) ?? "").contains("\u{0}") { return false }
     if crew.seat_value.get(v, "writer") is .Some(writer) { writer is .Null || path_line(writer) } else { false }
 }
@@ -488,7 +475,7 @@ fn indent(line: str, most: u64) -> u64 {
     let n: u64 = 0
     while i < line.len() && n < most {
         let (c, len) = crew.seat_value.scalar(line, i)
-        if !crew.seat_value.space(c) { break }
+        if !crew.readgate.is_space(c) { break }
         i += len
         n += 1
     }
@@ -517,7 +504,7 @@ fn heading_line(line: str) -> bool {
     let after = at + hashes
     if hashes < 1 || hashes > 2 || after >= line.len() { return false }
     let (c, _) = crew.seat_value.scalar(line, after)
-    crew.seat_value.space(c)
+    crew.readgate.is_space(c)
 }
 
 /// `markdownSection`: the first section under `heading`, or nothing.
@@ -528,12 +515,12 @@ pub fn section(body: str, heading: str) -> str {
     for line in body.split("\n") {
         let mark = fence_mark(line)
         if !fence.is_empty() {
-            if !mark.is_empty() && mark.byte(0) == fence.byte(0) && mark.len() >= fence.len() && crew.seat_value.trim(line) == mark { fence = "" }
+            if !mark.is_empty() && mark.byte(0) == fence.byte(0) && mark.len() >= fence.len() && crew.readgate.trim_space(line) == mark { fence = "" }
         } else if !mark.is_empty() {
             fence = mark.clone()
         } else if heading_line(line) {
             if open { return "${std.text.join(out, "\n")}\n" }
-            open = crew.seat_value.trim(line) == heading
+            open = crew.readgate.trim_space(line) == heading
         }
         if open { out.push(line.clone()) }
     }
@@ -601,7 +588,7 @@ fn subject(v: std.json.Value) -> bool {
     if at < s.len() && s.byte(at) == '!' { at += 1 }
     if at + 2 >= s.len() || s.byte(at) != ':' || s.byte(at + 1) != ' ' { return false }
     let rest = s[at + 2..s.len()].clone()
-    crew.seat_value.trim(rest) == rest
+    crew.readgate.trim_space(rest) == rest
 }
 
 /// What the rule for `key` says is wrong with `v`; `.None` when it passes or `key` has no rule.

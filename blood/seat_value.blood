@@ -65,11 +65,6 @@ pub fn one_of(v: std.json.Value, allowed: Vec<str>) -> bool {
     if str_of(v) is .Some(s) { allowed.contains(s) } else { false }
 }
 
-/// A character JavaScript's `\s` and `trim` take as white space.
-pub fn space(c: u32) -> bool {
-    (c >= 9 && c <= 13) || c == 32 || c == 160 || c == 5760 || (c >= 8192 && c <= 8202) || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288 || c == 65279
-}
-
 /// The code point at `i` and its length in bytes.
 pub fn scalar(s: str, i: u64) -> (u32, u64) {
     let d = std.text.decode_char(s, i)
@@ -93,19 +88,9 @@ pub fn trim_end(s: str) -> str {
     while i < s.len() {
         let (c, n) = scalar(s, i)
         i += n
-        if !space(c) { end = i }
+        if !crew.readgate.is_space(c) { end = i }
     }
     s[0..end].clone()
-}
-
-pub fn trim(s: str) -> str {
-    let i: u64 = 0
-    while i < s.len() {
-        let (c, n) = scalar(s, i)
-        if !space(c) { break }
-        i += n
-    }
-    trim_end(s[i..s.len()].clone())
 }
 
 /// `s.length`: UTF-16 units. A held code unit (U+FDD0 and four hex digits) is one.
@@ -136,7 +121,7 @@ pub fn nonempty(v: std.json.Value) -> bool {
 
 /// A string with something besides white space.
 pub fn nonblank(v: std.json.Value) -> bool {
-    if str_of(v) is .Some(s) { !trim(s).is_empty() } else { false }
+    if str_of(v) is .Some(s) { !crew.readgate.trim_space(s).is_empty() } else { false }
 }
 
 pub fn digits(s: str) -> bool {

@@ -41,22 +41,17 @@ fn nothing(reason: str) -> Extract {
     Extract { text: "", bytes: 0, included: [], dropped: [], reason: reason.clone() }
 }
 
-/// The segments of an absolute path with `.`, `..` and empty ones resolved.
-fn segments(path: str) -> Vec<str> {
-    let out: Vec<str> = []
-    for part in path.split("/") {
-        if part == ".." {
-            if out.len() > 0 { let _ = out.pop() catch { std.NotFound { .. } => break } }
-        } else if !part.is_empty() && part != "." {
-            out.push(part.clone())
-        }
-    }
-    out
-}
-
 /// `path.resolve(path)` of an absolute path.
 pub fn normalize(path: str) -> str {
-    "/${std.text.join(segments(path), "/")}"
+    crew.onboard_record.resolve("/", path)
+}
+
+fn segments(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in normalize(path).split("/") {
+        if !part.is_empty() { out.push(part.clone()) }
+    }
+    out
 }
 
 fn relative(from: str, to: str) -> str {
@@ -93,7 +88,7 @@ fn links(text: str) -> Vec<str> {
             let k = close + 2
             while k < text.len() && text.byte(k) != ')' {
                 let (c, n) = crew.seat_value.scalar(text, k)
-                if crew.seat_value.space(c) { break }
+                if crew.readgate.is_space(c) { break }
                 k += n
             }
             if k > close + 2 && k < text.len() && text.byte(k) == ')' {

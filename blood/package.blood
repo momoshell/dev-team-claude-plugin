@@ -1,0 +1,6 @@
+Package {
+    name: "crew"
+    version: "0.0.1"
+    entry: "crew.main"
+    toolchain: "0.0.26"
+}

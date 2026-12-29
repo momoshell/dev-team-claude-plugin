@@ -1,0 +1,27 @@
+/// Watching a child until it exits or the operator signals crew.
+namespace crew.child
+
+/// How a watched child ended.
+@derive(Copy, std.Eq, std.Show)
+pub enum Ended {
+    /// The child exited by itself.
+    Exited { exit: std.sys.Exit }
+    /// SIGINT, SIGTERM or SIGHUP reached crew first. The child may still be running.
+    Signalled { signal: std.sys.Signal }
+}
+
+/// The signals crew stops for. Open the watcher once, before any child starts.
+pub fn stop_signals() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { std.sys.IoError } {
+    std.sys.Signals.open([.Int, .Term, .Hup])?
+}
+
+/// Waits for `child` to exit or for a signal on `watcher`, whichever comes first.
+/// The caller owns `child`: `defer std.sys.IoChild.abort(move child)` kills its process group.
+pub fn watch(mut child: std.sys.IoChild, watcher: std.sys.SignalWatcher, poll_ns: u64) -> Ended
+needs { std.sys.Signals }
+fails { std.sys.IoError } {
+    loop {
+        if std.sys.Signals.wait(watcher, .Some(poll_ns))? is .Some(signal) { break .Signalled { signal } }
+        if child.try_wait()? is .Some(exit) { break .Exited { exit } }
+    }
+}

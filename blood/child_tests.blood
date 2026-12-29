@@ -1,0 +1,67 @@
+namespace crew.child
+
+fn alive(pid: u64) -> bool needs { std.sys.Process } {
+    try {
+        std.sys.Process.kill(pid, 0)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+}
+
+@derive(Copy)
+/// What one signalled run saw: how it ended, and the pids of the shell and of the `sleep` it started.
+struct Seen {
+    ended: Ended
+    leader: u64
+    grandchild: u64
+}
+
+/// Starts a shell with a background `sleep`, signals crew, and aborts the child on return.
+fn signalled_run() -> Seen
+needs { std.sys.Process, std.sys.Signals, std.sys.Signals.TestControl }
+fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let watcher = stop_signals()?
+    defer std.sys.Signals.close(move watcher)?
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "sleep 60 & echo $!; wait")
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    defer std.sys.IoChild.abort(move child)
+    let out = std.bytes.Bytes.new()
+    while !out.to_str()?.contains("\n") {
+        if child.read_stdout_within(mut out, 10000000000)? == 0 { break }
+    }
+    let grandchild = std.num.parse_u64(out.to_str()?.trim())?
+    let leader = child.pid().to_u64()
+    assert alive(grandchild) && alive(leader)
+    std.sys.Signals.Test.inject(.Term)
+    Seen { ended: watch(mut child, watcher, 20000000)?, leader, grandchild }
+}
+
+test "a child that exits by itself reports its exit" {
+    provide { std.sys.Host } {
+        let child = std.sys.spawn_io(std.sys.command("true"), std.sys.SpawnOptions.piped())?
+        defer std.sys.IoChild.abort(move child)
+        let watcher = stop_signals()?
+        defer std.sys.Signals.close(move watcher)?
+        assert watch(mut child, watcher, 20000000)? == .Exited { exit: .Code { code: 0 } }
+    }
+}
+
+test "after a signal, aborting the child kills its grandchild too" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Signals.Test } {
+        let seen = signalled_run()?
+        assert seen.ended == .Signalled { signal: .Term }
+        assert !alive(seen.leader)
+        let gone = false
+        for _ in 0..200 {
+            if !alive(seen.grandchild) {
+                gone = true
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        assert gone
+    }
+}

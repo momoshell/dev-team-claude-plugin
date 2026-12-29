@@ -1,0 +1,185 @@
+# Crew in Blood: port plan
+
+**Status (2026-12-29).** Proposed. The spike in this folder is the only Blood code. No lane has started.
+
+This plan moves the crew runtime from Node to [Blood](https://blood-lang.org/) on the branch `integration/blood`. Node crew on `main` stays the runtime until the last phase.
+
+## What the spike showed
+
+Measured on macOS arm64 with Blood 0.0.26, on the base `18f12b9f` (v0.46.0).
+
+- `blood test` passes 11 of 11. The tests cover line framing, request and response by id, a full recorded claude turn from `test/fixtures/acp/claude-turn.ndjson`, both recorded handshakes, a signal that ends with the child and its grandchild dead, and journal append and read.
+- The built binary completed a live `initialize` with the installed `claude-agent-acp` and left no process behind.
+- The binary is 538 KB and links only the system library. It starts in 4.5 ms (mean of 20 runs) against 106 ms for `node bin/crew.mjs`.
+- `npm test` on this branch with the spike present: 1,324 pass, 0 fail, 1 skipped.
+
+Not measured: anything on Linux, a seat writing Blood, `pkg/verify`, and a live turn that spends tokens.
+
+## Scope
+
+The runtime is 94 source files and 26,912 lines under `crew/`, `bin/`, `hooks/`, `scripts/` and `visualizer/server/`. Test files paired by name hold 20,144 lines.
+
+| Part | Lines | Plan |
+|---|---|---|
+| Runtime under `crew/` and `bin/`, without the pi extensions and the claude seat hooks | 20,418 | Port |
+| `hooks/` and the three claude seat hooks | 939 | Port as subcommands of the binary |
+| Visualizer server | 1,293 | Decide after phase 6 (decision D2) |
+| pi extensions in TypeScript | 4,130 | Stay. They run inside pi, which loads TypeScript |
+| `scripts/factory/prose-lint.mjs` | 132 | Stays. A skill runs it |
+| Svelte front end, skills, charters, docs | n/a | Stay |
+
+Node stays installed on every machine after the port, because `claude-agent-acp`, pi and the pi extensions are Node programs. The port removes Node from the crew runtime, not from the host.
+
+The pi extensions import 13 Node modules directly, among them `acp-permission`, `acp-signal`, `acp-client` and `protocols`. Those modules, and what they import, stay in Node for as long as an extension needs them. Decision D1 covers the permission gate, the part where two copies would be a risk.
+
+## Rules for every lane
+
+1. **On-disk formats do not change.** Journals, `lean.json`, the project record and session files keep their current shape, so a lane started by Node can be read by Blood and the reverse.
+2. **Node code is not edited before phase 8.** Port lanes add files under `blood/` only. `npm test` stays green on the branch.
+3. **Tests are written the standard Blood way.** Each case of the Node test file becomes a `test` block in a sibling `*_tests.blood` file. Use `provide` layers (`MemFs`, `Clock.Test`, `Stdio.Capture`, `Signals.Test`) unless the behaviour under test is the real process or file system. The PR body states how many Node cases were re-expressed out of how many, and lists each one left out with its reason.
+4. **Each verb has one comparison test.** It runs the Node verb and the Blood verb on the same synthetic lane directory and compares stdout, stderr and exit code.
+5. **`blood check` passes and `blood lint` reports no warning** other than `unwired_export` for code a later feature wires in.
+6. **No archived journal is committed.** The repository is public and the archive holds other projects' lanes. Comparison over the archive is a drill step.
+7. **The compiler stays at 0.0.26 inside a feature.** An upgrade is its own lane at a phase boundary, using `blood rewrite --to`. Five of the eight releases from 22 to 28 December had breaking changes.
+8. **`main` keeps shipping.** The port targets `18f12b9f`. At each phase boundary one catch-up lane ports what `main` changed under `crew/`, `bin/` and `hooks/` since the last catch-up (decision D3).
+
+This repository's project record has an empty `proof` array, so lanes here are gated by the project suite, not by per-test proof.
+
+## Phase 0: foundation (by hand, no lanes)
+
+| Step | Work | Done when |
+|---|---|---|
+| 0.1 | Commit the spike and this plan | On `origin/integration/blood` |
+| 0.2 | Pin `toolchain: "0.0.26"` in `package.blood` | Done |
+| 0.3 | `test/blood.test.mjs` runs `blood check` and `blood test --format=json` in `blood/` with `BLOOD_NO_VERDICT_CACHE=1` | `npm test` fails on a failed, refused or missing Blood test, and fails when `blood` is not installed |
+| 0.4 | CI installs Blood 0.0.26 from the release archive and checks its SHA-256 | The workflow is green on ubuntu. This is the first Linux run |
+| 0.5 | A separate clone whose `origin/HEAD` points at `integration/blood` | `crew start --checkout <clone>` bases a lane on the branch. `crew start` reads the base from `origin/HEAD`, and a worktree shares that ref with the main checkout |
+| 0.6 | `blood/README.md`: the rules a seat needs before writing Blood, with the idioms the spike needed | A brief can cite it under `## Context` |
+| 0.7 | ADR for the port | Number taken from `docs/adr/README.md` at writing time |
+
+## Features
+
+Each row is one lane and one feature an operator can use end to end. Shared code lands in the first feature that needs it. The lane planner derives the steps.
+
+"Replaces" names the Node modules whose behaviour moves, with their line counts on the base.
+
+### Phase 1: one binary, every verb
+
+| # | Feature | Replaces | Gate line |
+|---|---|---|---|
+| F1 | `crew-blood` accepts all 16 verbs. A ported verb runs in Blood. Every other verb is passed to `node bin/crew.mjs` with the same arguments, streams and exit code. `CREW_BLOOD_STRICT=1` refuses to pass through | `bin/crew.mjs` dispatch (158) | For each verb, usage errors match Node. In strict mode each unported verb is refused by name |
+
+### Phase 2: reading lanes
+
+| # | Feature | Replaces | Gate line |
+|---|---|---|---|
+| F2 | `lanes` and `wait` | `lean-source` (892), `lane-core` (317), `run-pid`, `pause-state`, `lean-journal-order`, `lanes`, `wait` | Same output as Node for a running, stopped, paused, done and unreadable lane |
+| F3 | `show` | `show` (312), `checkpoint` (137) | Same output as Node for each stop class in the Node tests |
+| F4 | `steps` | `steps` (260) | Same step table as Node |
+| F5 | `inbox` | `inbox` (476), `ci-learning` (166), `peer-read`, `run-died` | Same rows as Node, including the peer machine row when the peer is unreachable |
+| F6 | `leftovers` | `leftovers` (131) | Same open points as Node |
+
+### Phase 3: journal writers
+
+| # | Feature | Replaces | Gate line |
+|---|---|---|---|
+| F7 | `pause` | `pause` (39) | The journal row is byte-equal to Node's, and Node `lanes` shows the lane paused |
+| F8 | `record-pr` | `record-pr` (130) | The journal row is byte-equal to Node's |
+
+### Phase 4: project record and checks
+
+| # | Feature | Replaces | Gate line |
+|---|---|---|---|
+| F9 | `onboard`, with `--check` | `onboard` (381), the command runner and suite run in `checks` (1,363), probe runs in `proof` (986) | The stored record and hash are byte-equal to Node's for the same draft. A stale record is refused |
+| F10 | `ci-checks` | `ci-checks` (188) | Same suggestion as Node |
+
+### Phase 5: one seat turn
+
+| # | Feature | Replaces | Gate line |
+|---|---|---|---|
+| F11 | A claude seat turn: start, prompt, permission answers from the read-only gate, usage row, teardown with group proof | `acp/seat` (720), `acp-client` (371), `acp-permission` (235), `acp-signal` (576), `adapter-claude` (331), `acp/grants`, `acp/group-proof`, `hooks/shell-tokenizer` (459) | Each recorded claude fixture replays to the same session file rows as Node |
+| F12 | A pi seat turn. The TypeScript extensions are started as they are today | `adapter-pi` (219), `pi/pi-child` (242), `pi/acp-bridge` (154) | Each recorded pi fixture replays to the same rows as Node |
+| F13 | A muse seat turn | `adapter-muse` (95) | Same launch spec as Node |
+
+### Phase 6: the lane loop
+
+| # | Feature | Replaces | Gate line |
+|---|---|---|---|
+| F14 | `start`, thin: a brief goes from plan to an open PR on the build tier with planner, builder and reviewer. Proof, suite, outward check, recheck, CI wait, lead and second review are pass-through steps. The loop is written as a `pkg/verify` model and the code is checked against it | `start` (438), `lean` (466), the core of `loop` (3,169) | A scripted lane with replayed seats opens a PR against a local remote. A lane without the experiment flag is refused while any step is a pass-through |
+| F15 | Proof step | `proof` (rest) | Red on old source and green on the build is accepted. Both green-only exceptions are reported as such |
+| F16 | Suite step with suite lock and suite slots | `suite-lock` (156) | Two lanes never run the suite at once beyond the slot count |
+| F17 | Review rounds: review continuity, second review on judge lanes, lead escalation | `review-continuity` (231) | The round bound and each escalation stop match Node |
+| F18 | Outward check | `outward-check` (592) | Same findings rows as Node for the Node test cases |
+| F19 | Rebase, recheck and publish, with the `suiteGate: ci` wait and CI repair | rest of `checks`, `base-ci` | A moved base is rechecked. A conflict stops `rebase-conflict` |
+| F20 | Continuation: checkpoint, pause, resume after host sleep or a dead run | `loop-continuation` (220), `host-sleep` (80) | A killed run resumes at the recorded stage |
+| F21 | `finish` | `finish` (1,594) | `--accept`, `--return`, `--abandon` and `--rebase` each match Node on the Node test cases |
+| F22 | `closeout` | `closeout` (585), `reclaim` (349), `seat-reap` (117), `worktree-processes` (85) | A dirty worktree is refused. A clean one is removed and archived |
+
+### Phase 7: seat-side code and the visualizer
+
+| # | Feature | Replaces | Gate line |
+|---|---|---|---|
+| F23 | Hooks as subcommands of the binary | `hooks/` (721), `claude-readonly`, `claude-readgate`, `claude-turn-hooks` | Each hook gives the same decision as the Node hook on the Node test inputs |
+| F24 | The pi extensions ask the binary for the read-only decision (decision D1) | The Node copies of the gate used inside pi | One command is allowed or refused the same way in a claude seat and a pi seat |
+| F25 | Visualizer server (decision D2) | `visualizer/server` (1,293) | The existing server tests pass against the Blood server |
+
+### Phase 8: cutover
+
+| # | Feature | Gate line |
+|---|---|---|
+| F26 | `update` builds the binary and `where` reports it. Plugin manifests and CI ship it | `crew update` on a clean machine ends with a working `crew` |
+| F27 | Live trial: 20 lanes of this repository on the Blood runtime | Stops, rounds, tokens and lane time reported next to the last 20 Node lanes |
+| F28 | Delete the replaced Node modules and their tests, except those a pi extension still imports. Update the zero-dependency test, `README.md`, `crew/README.md`, `CLAUDE.md` and the skills. Merge to `main` | `CREW_BLOOD_STRICT=1` is the default and the suite is green |
+
+## Order
+
+A feature may start when its blockers are merged, regardless of phase.
+
+| Feature | Blocked by |
+|---|---|
+| F1 | Phase 0 |
+| F2, F9, F11 | F1 |
+| F3, F4, F5, F6, F7, F8 | F2 |
+| F10 | F9 |
+| F12, F13, F23 | F11 |
+| F14 | F2, F9, F11 |
+| F15 to F21 | F14 |
+| F22 | F21 |
+| F24 | F12, F23 |
+| F25 | F5 |
+| F26 | F14 to F23 |
+| F27 | F26 |
+| F28 | F27 |
+
+## Checkpoints
+
+- **After F2.** It is the first feature a seat writes in Blood. If it stops at the round bound twice, stop and review before starting F3 to F8.
+- **After F14.** It is the first use of `pkg/verify` and the first loop in Blood. Decide then whether phases 6 to 8 go ahead.
+- **After F27.** Decide to switch, keep both or drop.
+
+## Drill steps
+
+The project record sets `verificationBoundary` to `drill`. The operator session runs these on the PR branch before merge.
+
+- Phase 2: run each read verb in Node and Blood over every lane in the local journal archive and report the count that differ.
+- Phase 5: one live turn per adapter with a real model.
+- Phase 6: one real lane from a brief to an open PR, then `finish` and `closeout` on it.
+- Phase 8: `crew update` on the second machine.
+
+## Decisions to close before filing
+
+| # | Question | Recommendation |
+|---|---|---|
+| D1 | The read-only gate and the shell tokenizer are used by the runtime, the hooks and the pi extensions. Keep one copy in Blood that hooks and extensions call as a subcommand, or keep a Node copy for the seat side? | One copy in Blood. Two copies of a permission rule will drift |
+| D2 | Port the visualizer server? | Decide after phase 6. Nothing blocks on it |
+| D3 | While the port runs, does `main` keep taking crew changes? | Yes, with one catch-up lane per phase |
+| D4 | File an epic with one issue per feature, or start lanes from briefs alone? | An epic and issues, so each gate line has a home |
+| D5 | Name of the binary until cutover | `crew-blood`. It becomes `crew` in F28 |
+
+## Blind spots
+
+- Linux is unrun until step 0.4.
+- No seat has written Blood. Models were not trained on it, and claude seats run with project instruction files disabled, so the brief must carry the rules.
+- `pkg/verify` is untried here.
+- A test that times out leaves the children it started running, when they are in their own process group.
+- Blood's ownership checker "still accepts some unsafe programs" (its `SECURITY.md`).

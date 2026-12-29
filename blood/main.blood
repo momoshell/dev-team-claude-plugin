@@ -1,0 +1,38 @@
+/// The Blood crew spike. One verb so far.
+namespace crew
+
+/// `crew-blood handshake PROGRAM [ARG...]` prints the agent's `initialize` result as one JSON line.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    let args = std.os.args()
+    if args.len() < 2 || args[0] != "handshake" {
+        std.sys.Stdio.eprintln("usage: crew-blood handshake PROGRAM [ARG...]")
+        return 2
+    }
+    let cmd = std.sys.argv_command(args.slice(1, args.len()))
+    try {
+        let result = crew.acp.handshake(cmd, 120000000000)?
+        std.sys.Stdio.write_out("${result.encode()}\n")?
+        0
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("crew-blood handshake: io error at '$path'")
+            1
+        },
+        std.json.Bad { at, .. } => {
+            std.sys.Stdio.eprintln("crew-blood handshake: the agent wrote a line that is not JSON (byte $at)")
+            1
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("crew-blood handshake: the agent wrote a line that is not UTF-8")
+            1
+        },
+        crew.acp.CallError.Closed => {
+            std.sys.Stdio.eprintln("crew-blood handshake: the agent exited before answering initialize")
+            1
+        },
+        crew.acp.CallError.Refused => {
+            std.sys.Stdio.eprintln("crew-blood handshake: the agent answered initialize with an error")
+            1
+        },
+    }
+}

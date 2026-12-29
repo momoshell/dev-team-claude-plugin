@@ -1,0 +1,16 @@
+namespace crew.journal
+
+test "rows come back in the order they were appended" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("crew-journal")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("journal.jsonl")?
+        append(path, std.json.Value.parse(r#"{"event":"start","lane":"a"}"#)?)?
+        append(path, std.json.Value.parse(r#"{"event":"pr","pr":7}"#)?)?
+        let got = rows(path)?
+        assert got.len() == 2
+        assert got[0].get("event")?.as_str() == .Some("start")
+        assert got[1].get("pr")?.as_u64() == .Some(7)
+        assert std.sys.Fs.read_text(path)? == "{\"event\":\"start\",\"lane\":\"a\"}\n{\"event\":\"pr\",\"pr\":7}\n"
+    }
+}

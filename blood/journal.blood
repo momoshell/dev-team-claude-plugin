@@ -1,0 +1,18 @@
+/// The lane journal: one JSON object per line, appended and never rewritten.
+namespace crew.journal
+
+/// Appends `row` as one line to the journal at `path`, creating the file if needed.
+pub fn append(path: str, row: std.json.Value) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, "${row.encode()}\n")?
+}
+
+/// Every row of the journal at `path`, in file order. An empty line is skipped.
+pub fn rows(path: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let out: Vec<std.json.Value> = []
+    for line in std.sys.Fs.read_text(path)?.lines() {
+        if !line.is_empty() { out.push(std.json.Value.parse(line)?) }
+    }
+    out
+}

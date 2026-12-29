@@ -98,10 +98,9 @@ fn name_like(s: str, extra: bool) -> bool {
     true
 }
 
-/// Whether `s` is `dt-<lane>` itself (suffix 1), or a numbered archive of it.
-fn archive_suffix(s: str, lane: str) -> Option<f64> {
-    if s == "dt-$lane" { return .Some(1.0) }
-    let prefix = "dt-$lane.archive-"
+/// Whether `s` is a lane's own folder (suffix 1), or a numbered archive of it, which starts with `prefix`.
+fn archive_suffix(s: str, own: str, prefix: str) -> Option<f64> {
+    if s == own { return .Some(1.0) }
     if !s.starts_with(prefix) { return .None }
     let n = s[prefix.len()..s.len()].clone()
     if !positive(n) { return .None }
@@ -137,8 +136,10 @@ fn candidates(s: Source, lane: str, archive_names: Vec<str>, by_journal: bool) -
         let from_archive = r == 1
         let outer: Vec<Outer> = []
         if from_archive {
+            let own = "dt-$lane"
+            let numbered = "$own.archive-"
             for name in archive_names {
-                let .Some(suffix) = archive_suffix(name, lane) else { continue }
+                let .Some(suffix) = archive_suffix(name, own, numbered) else { continue }
                 let dir = std.path.join(std.path.join(roots[r], name), lane)
                 let path = std.path.join(dir, "task/journal.jsonl")
                 let at: Option<f64> = .None

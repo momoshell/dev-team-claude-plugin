@@ -727,3 +727,35 @@ test "phases and the run take their times from timestamped journal rows; undated
         }
     }
 }
+
+test "a remembered archived lane is read again when its files change, and forgotten when it goes" {
+    provide { std.sys.Host, std.sys.ProcSys, crew.run_pid.ProbeIo.Live } {
+        let dir = std.r#test.TempDir.with_prefix("crew-lane-view")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let archive = std.path.join(root, "archive")
+        lane(archive, "a", "{\"event\":\"verdict\",\"status\":\"stopped\",\"reason\":\"x\",\"at\":1000}\n")?
+        lane(archive, "b", "{\"event\":\"verdict\",\"status\":\"done\",\"at\":1000}\n")?
+        let board = Board.new(root, archive)
+        let every = Filters { mode: .None, status: .None, since: .None, until: .None }
+        let first = list_runs(mut board, every, 0)?
+        assert board.settled.lookup("$archive/dt-a/a").is_some()
+        // The same rows, whether read or remembered.
+        assert std.json.encode(list(first)) == std.json.encode(list(list_runs(mut board, every, 0)?))
+
+        crew.journal.append(std.path.join(archive, "dt-a/a/task/journal.jsonl"), std.json.Value.parse("{\"event\":\"pr\",\"actor\":\"operator\",\"pr\":{\"url\":\"u\"},\"at\":2000}")?)?
+        assert is(run_of(list_runs(mut board, every, 0)?, "a"), "status", "done")
+        put(archive, "dt-a/a/task/lean.json", "{\"id\":\"a\",\"tier\":\"judge\"}")?
+        assert is(run_of(list_runs(mut board, every, 0)?, "a"), "tier", "judge")
+        put(archive, "dt-a/a/crew.json", "{\"members\":{\"lead\":{\"agent\":\"pi\"}}}")?
+        assert each(run_of(list_runs(mut board, every, 0)?, "a"), "seats", "role") == ["\"lead\""].to_vec()
+
+        std.sys.Fs.remove_tree(std.path.join(archive, "dt-a"))?
+        assert list_runs(mut board, every, 0)?.len() == 1
+        assert board.settled.lookup("$archive/dt-a/a") is .None
+        // A lane that is not archived is never remembered.
+        lane(root, "c", "{\"event\":\"verdict\",\"status\":\"done\",\"at\":1000}\n")?
+        assert list_runs(mut board, every, 0)?.len() == 2
+        assert board.settled.lookup("$root/dt-c/c") is .None
+    }
+}

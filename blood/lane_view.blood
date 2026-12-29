@@ -10,29 +10,39 @@ pub struct Memo {
     seen: u64
 }
 
-/// The probes remembered between listings, and when the latest listing published into them began.
+/// What is remembered between listings, and when the latest listing published into it began.
 pub struct Kept {
     listed: u64
     probes: Map<str, Memo>
+    settled: Map<str, Settled>
 }
 
 pub fn Kept.new() -> Kept {
-    Kept { listed: 0, probes: Map.new() }
+    Kept { listed: 0, probes: Map.new(), settled: Map.new() }
 }
 
-/// Where the lanes are, and the probes the board remembers between requests. No lane is kept.
+/// The summary of an archived lane, and the state of the files it was made from.
+struct Settled {
+    stamp: str
+    /// As JSON text, a fraction of the memory of the value.
+    run: str
+}
+
+/// Where the lanes are, and what the board remembers between requests: the liveness probes, and the
+/// summaries of archived lanes, whose journals no longer change. A listing keeps only what it met.
 pub struct Board {
     pub root: str
     pub archive: str
     probes: Map<str, Memo>
     /// The probes asked for since the last listing began.
     asked: Vec<str>
+    settled: Map<str, Settled>
     /// When the last listing began, or 0 while there is none that read every lane.
     listed: u64
 }
 
 pub fn Board.new(root: str, archive: str) -> Board {
-    Board { root: root.clone(), archive: archive.clone(), probes: Map.new(), asked: [], listed: 0 }
+    Board { root: root.clone(), archive: archive.clone(), probes: Map.new(), asked: [], settled: Map.new(), listed: 0 }
 }
 
 fn copied(from: Map<str, Memo>) -> Map<str, Memo> {
@@ -43,19 +53,29 @@ fn copied(from: Map<str, Memo>) -> Map<str, Memo> {
     out
 }
 
-/// Takes over the probes another board of the same roots remembers.
-pub fn Board.recall(mut board: Board, kept: Kept) {
-    board.probes = copied(kept.probes)
+fn settled_in(from: Map<str, Settled>) -> Map<str, Settled> {
+    let out: Map<str, Settled> = Map.new()
+    for key in from.keys() {
+        if from.lookup(key) is .Some(one) { out.insert(key.clone(), Settled { stamp: one.stamp.clone(), run: one.run.clone() }) }
+    }
+    out
 }
 
-/// The probes this board remembers.
+/// Takes over what another board of the same roots remembers.
+pub fn Board.recall(mut board: Board, kept: Kept) {
+    board.probes = copied(kept.probes)
+    board.settled = settled_in(kept.settled)
+}
+
+/// What this board remembers.
 pub fn Board.memo(board: Board) -> Kept {
-    Kept { listed: board.listed, probes: copied(board.probes) }
+    Kept { listed: board.listed, probes: copied(board.probes), settled: settled_in(board.settled) }
 }
 
 /// What to remember after this board's listing, when others remembered `kept` meanwhile. A probe both
 /// hold is the proof of death or else the newer one. A probe one of them lacks is dropped only if the
-/// listing that lacks it began after the probe was last asked for.
+/// listing that lacks it began after the probe was last asked for. The summaries are those of the later
+/// listing.
 pub fn Board.merged(board: Board, kept: Kept) -> Kept {
     let out = board.memo().probes
     for key in board.probes.keys() {
@@ -73,7 +93,8 @@ pub fn Board.merged(board: Board, kept: Kept) -> Kept {
             out.insert(key.clone(), Memo { value: other.value, at: other.at, seen: other.seen })
         }
     }
-    Kept { listed: std.num.max(kept.listed, board.listed), probes: out }
+    let later = if board.listed >= kept.listed { settled_in(board.settled) } else { settled_in(kept.settled) }
+    Kept { listed: std.num.max(kept.listed, board.listed), probes: out, settled: later }
 }
 
 /// The filters of a run list. `since` and `until` are epoch milliseconds.
@@ -1167,6 +1188,39 @@ needs { std.sys.Fs, std.sys.Clock, crew.run_pid.ProbeIo } {
     std.json.ObjectBuilder.finish(move out)
 }
 
+/// The size and time of each file a summary is made from, or `.None` when one cannot be read.
+fn stamp_of(dir: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let out = ""
+        for name in ["task/journal.jsonl", "task/lean.json", "crew.json"] {
+            let stat = std.sys.Fs.stat(std.path.join(dir, name))?
+            out = "$out${stat.len}:${stat.modified.ns} "
+        }
+        .Some(out)
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+/// The summary of `found`: the remembered one while the lane is archived and its files are unchanged.
+/// A lane with a run whose process was probed is always read again.
+fn summary_of(mut board: Board, mut met: Map<str, Settled>, found: crew.lane_source.Found, now: i64) -> std.json.Value
+needs { std.sys.Fs, std.sys.Clock, crew.run_pid.ProbeIo } {
+    let stamp: Option<str> = if found.archived { stamp_of(found.dir) } else { .None }
+    let .Some(now_stamp) = stamp else { return summarize(mut board, found, now) }
+    if board.settled.lookup(found.dir) is .Some(kept) {
+        if kept.stamp == now_stamp {
+            let text = kept.run.clone()
+            met.insert(found.dir.clone(), Settled { stamp: now_stamp.clone(), run: text.clone() })
+            let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
+            if parsed is .Some(run) { return run }
+        }
+    }
+    let run = summarize(mut board, found, now)
+    if get(run, "running").as_bool() == .Some(false) && get(run, "process_alive").is_null() {
+        met.insert(found.dir.clone(), Settled { stamp: now_stamp, run: run.encode() })
+    }
+    run
+}
+
 /// Every lane the filters admit. A lane with no start time cannot be placed in a window.
 pub fn list_runs(mut board: Board, filters: Filters, now: i64) -> Vec<std.json.Value>
 needs { std.sys.Fs, std.sys.Clock, crew.run_pid.ProbeIo } fails { crew.lane_source.Unreadable } {
@@ -1175,8 +1229,9 @@ needs { std.sys.Fs, std.sys.Clock, crew.run_pid.ProbeIo } fails { crew.lane_sour
     board.asked = []
     // A listing that fails part of the way says nothing about the lanes it did not reach.
     board.listed = 0
+    let met: Map<str, Settled> = Map.new()
     for found in crew.lane_source.found_lanes(source(board), true)? {
-        let run = summarize(mut board, found, now)
+        let run = summary_of(mut board, mut met, found, now)
         if filters.mode is .Some(_) { continue }
         if filters.status is .Some(status) && !is(run, "status", status) { continue }
         if filters.since is .Some(_) || filters.until is .Some(_) {
@@ -1188,6 +1243,7 @@ needs { std.sys.Fs, std.sys.Clock, crew.run_pid.ProbeIo } fails { crew.lane_sour
         out.push(run)
     }
     forget_vanished(mut board)
+    board.settled = met
     board.listed = began
     out
 }

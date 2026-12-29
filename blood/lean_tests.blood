@@ -1,6 +1,6 @@
 namespace crew.lean
 
-@timeout(ms: 240000)
+@timeout(ms: 480000)
 test "thin Blood lane opens one local PR and refuses unsupported runs" {
     provide { std.sys.Host } {
         let dir = std.test.TempDir.new()?
@@ -55,11 +55,6 @@ test "an early refusal journals one stopped verdict row, and none when the spec 
         assert written.trim().split("\n").len() == 1
         assert written.contains("\"reason\":\"unsupported-shape\"") && written.contains("\"checkpoint\":null")
     }
-}
-
-test "an onboarded spec with no project snapshot is not-onboarded" {
-    let spec = crew.record_json.parse("{\"onboarded\":\"x\"}") ?? std.json.Value.Null
-    assert stale(spec) == .Some("not-onboarded: no saved project snapshot; restart the lane from its brief")
 }
 
 test "the PR body states which steps did not run" {

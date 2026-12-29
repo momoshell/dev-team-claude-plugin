@@ -55,7 +55,7 @@ function act(prompt) {
     else if (mode === 'silent') envelope({ summary: 'stuck' }, 'escalate')
     else if (mode === 'continue' && nth === 1) envelope({ summary: 'half' }, 'insufficient')
     else if (mode.startsWith('proof') && mode !== 'proof-silent') {
-      const body = mode === 'proof-unproven' ? 'assert.ok(true)' : mode === 'proof-timeout' ? 'return new Promise((done) => setTimeout(done, 60000))' : "assert.match(readFileSync(new URL('./a.txt', import.meta.url), 'utf8'), /^hello/)"
+      const body = mode.startsWith('proof-unproven') ? 'assert.ok(true)' : mode === 'proof-timeout' ? 'return new Promise((done) => setTimeout(done, 60000))' : "assert.match(readFileSync(new URL('./a.txt', import.meta.url), 'utf8'), /^hello/)"
       writeFileSync(work + '/a.test.mjs', "import test from 'node:test'\\nimport assert from 'node:assert/strict'\\nimport { readFileSync } from 'node:fs'\\ntest('greets', () => { " + body + " })\\n")
       envelope({ summary: 'added', tests: [{ file: 'a.test.mjs', title: 'greets' }], notes: 'built' , ...(mode === 'proof-mech' ? { subject: 'feat(greet): greet by hand' } : {}) })
     } else envelope({ summary: 'added', tests: [], notes: 'built', ...(mode.startsWith('mech') ? { subject: 'feat(greet): greet by hand' } : {}) })
@@ -135,6 +135,15 @@ exec '${real}' "$@"
 `)
     chmodSync(join(bin, 'git'), 0o755)
   }
+  // Holds the removal of the first scratch checkout, after the proof has measured everything.
+  if (mode === 'proof-unproven-stop') {
+    const real = spawnSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim()
+    writeFileSync(join(bin, 'git'), `#!/bin/sh
+case "$*" in *'worktree remove'*) : > '${task}/stop.ready'; sleep 1;; esac
+exec '${real}' "$@"
+`)
+    chmodSync(join(bin, 'git'), 0o755)
+  }
   // A builder is refused where `fff-mcp` is not installed; the replayed seat never starts it.
   symlinkSync('/bin/sh', join(bin, 'fff-mcp'))
   writeFileSync(join(home, '.crew/settings.json'), '{"runEndCommand":"/usr/bin/true"}')
@@ -208,6 +217,13 @@ for (const [changes, flag] of [[{}, false], [{ tier: 'judge' }, true], [{ suiteG
   assert.notEqual(refused.lean(changes, flag).status, 0)
   // Without the flag nothing is written; every other refusal is one stopped verdict and no seat.
   assert.deepEqual(refused.rows().slice(before).map((row) => [row.event, row.status]), flag ? [['verdict', 'stopped'], ['run-end-command', 'green']] : [])
+}
+
+const unstamped = { suite: 'true', proof: [] }
+for (const [project, reason] of [[undefined, 'not-onboarded'], [unstamped, 'not-onboarded'], [{ ...unstamped, onboarded: null }, 'onboarding-stale']]) {
+  const before = refused.rows().length
+  assert.notEqual(refused.lean({ onboarded: 'x', project }).status, 0)
+  assert.equal(refused.rows()[before].reason, reason)
 }
 
 // Mode, stop reason (null for an opened PR), seat turns by role.
@@ -471,6 +487,15 @@ for (const [mode, reason, turns, checks, changes] of [
   } else assert.equal(lane.git(lane.origin, 'for-each-ref', 'refs/heads/lane'), '', context())
 }
 
+// A stop signal while the scratch checkouts are removed changes no measured result.
+{
+  const lane = world('proof-unproven-stop')
+  assert.deepEqual(await lane.stop(held), { status: null, signal: 'SIGTERM' })
+  const checked = lane.rows().filter((row) => row.check === 'proof')
+  assert.deepEqual(checked.map((row) => [row.result.status, row.result.reason]), [['red', 'proof-unproven']], JSON.stringify(lane.rows().slice(-4)))
+  assert.equal(lane.git(lane.work, 'worktree', 'list').split('\n').length, 1)
+}
+
 // The proof and the suite in one lane: each build is proved before its suite, and both are in the commit and the PR.
 for (const [mode, tier, turns, steps] of [
   ['proof-build', 'build', 'planner builder builder reviewer', 'build proof suite suite-repair proof suite review'],
@@ -483,6 +508,6 @@ for (const [mode, tier, turns, steps] of [
   assert.equal(got.rows.filter((row) => row.event === 'stage-start' && ['build', 'suite-repair', 'proof', 'suite', 'review'].includes(row.stage)).map((row) => row.stage).join(' '), steps, got.context)
   const none = tier === 'mechanical' ? '\n- Review: none, mechanical lane, not reviewed.' : ''
   assert.ok(lane.git(lane.origin, 'log', '-1', '--format=%B', 'lane').includes(`\n## Measurements\n- proof: a.test.mjs "greets": red on the old source, green on the build\n- Suite: green; exit 0; node suite.cjs red-once.${none}\n`), got.context)
-  assert.match(got.made(), /greets was red on the old source, green on the build\.\n[^]*\n- Suite: green; exit 0;/, got.context)
+  assert.match(got.made(), /greets was red on the old source, green on the build\.\n(Review: none, mechanical lane, not reviewed\.\n)?- Suite: green; exit 0;/, got.context)
   assert.doesNotMatch(lane.prompt('builder', tier === 'build' ? 2 : 1), /does not run in this lane/, got.context)
 }

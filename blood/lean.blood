@@ -69,16 +69,16 @@ fn timed(project: std.json.Value, key: str, held: std.json.Value, otherwise: i64
     (crew.record_json.integer(at(project, key)) ?? otherwise) == (crew.record_json.integer(held) ?? 0)
 }
 
-/// `requireLaneProject`: why an onboarded spec's project snapshot no longer matches it.
-fn stale(spec: std.json.Value) -> Option<str> {
+/// `requireLaneProject`: why an onboarded spec's project snapshot no longer matches it, as a stop reason and its message.
+fn stale(spec: std.json.Value) -> Option<(str, str)> {
     if !crew.seat_value.has(spec, "onboarded") { return .None }
     let project = at(spec, "project")
     let restart = "; restart the lane from its brief"
-    if project.is_null() { return .Some("not-onboarded: no saved project snapshot$restart") }
+    if project.is_null() { return .Some(("not-onboarded", "not-onboarded: no saved project snapshot$restart")) }
     try {
         crew.onboard_record.validate_record(project, "lane project snapshot")?
     } catch {
-        crew.onboard_record.Refusal { .. } => { return .Some("lane project snapshot is invalid$restart") },
+        crew.onboard_record.Refusal { reason, .. } => { return .Some((reason.clone(), "lane project snapshot is invalid$restart")) },
     }
     let project_dir = text(spec, "projectDir")
     let suite = at(spec, "suite")
@@ -90,7 +90,7 @@ fn stale(spec: std.json.Value) -> Option<str> {
         && std.text.join(words, "\0") == std.text.join(argv, "\0")
         && timed(project, "suiteTimeoutMs", at(suite, "timeoutMs"), crew.start.SUITE_TIMEOUT_MS.to_i64())
         && timed(project, "proofTimeoutMs", at(spec, "proofTimeoutMs"), 120000)
-    if matches { .None } else { .Some("lane project snapshot does not match its saved record$restart") }
+    if matches { .None } else { .Some(("onboarding-stale", "lane project snapshot does not match its saved record$restart")) }
 }
 
 struct Run {
@@ -1038,9 +1038,9 @@ needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, st
             std.sys.Stdio.write_out(unread())?
             return 1
         }
-        if refusal(spec).is_none() && stale(spec) is .Some(why) {
+        if refusal(spec).is_none() && stale(spec) is .Some((reason, why)) {
             std.sys.Stdio.eprintln("crew lean: $why")
-            return refused(spec, if why.starts_with("not-onboarded: ") { "not-onboarded" } else { "onboarding-stale" }, why)?
+            return refused(spec, reason, why)?
         }
         if refusal(spec) is .Some(why) {
             std.sys.Stdio.eprintln("crew lean: $why")

@@ -332,6 +332,7 @@ fn spelled(root: str, path: str) -> bool needs { std.sys.Fs } {
         }
         true
     } catch {
+        // Git cannot add a new file from a folder it cannot list either.
         std.sys.IoError { .. } => false,
     }
 }
@@ -867,6 +868,8 @@ fails { std.sys.IoError } {
         Unmeasured { reason: why } => reason = why,
         std.sys.IoError { .. } => reason = "runner-threw",
     }
+    // What a stop signal cut short was not measured; one during the cleanup below changes no result.
+    if st.stopped && !reason.is_empty() { reason = "cancelled" }
     let kept = ""
     let detail = ""
     if dispose_all(st, mut scratch.trees, r, watcher) is .Some(left) {
@@ -876,8 +879,6 @@ fails { std.sys.IoError } {
     }
     let _ = heard(mut st, watcher)
     let stopped = st.stopped && kept.is_empty()
-    // What a stop signal cut short was not measured.
-    if stopped && !reason.is_empty() { reason = "cancelled" }
     std.sys.Signals.close(move watcher)?
     // An entry's own `setup` that failed has no reason of its own.
     let setup_reason = if reason == "setup-failed" { st.setup_reason.clone() } else { "" }

@@ -399,6 +399,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { crew.claude.Refused, st
 
 fn accepted(frame: std.json.Value, role: str, method: str) fails { crew.claude.Refused } {
     let .Some(error) = frame.get_view("error") else { return }
+    if error.is_null() { return }
     let message = if error.get_view("message") is .Some(m) { m.as_str() ?? "" } else { "" }
     let detail = ""
     if method == "session/new" {
@@ -419,7 +420,7 @@ fn result_of(ctx: Context, turn: Turn, frame: std.json.Value) -> str needs { std
     let usage = "null"
     let refusal = "null"
     let finished = false
-    if frame.get_view("error") is .Some(found) {
+    if frame.get_view("error") is .Some(found) && !found.is_null() {
         let error = found.to_owned()
         let kind = "null"
         let detail = ""

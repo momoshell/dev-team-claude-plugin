@@ -75,6 +75,8 @@ pub fn rebase_result(rebased: crew.publish.Rebased, onto: str) -> std.json.Value
 
 pub enum Moved {
     Onto { onto: str, follow_up: std.json.Value }
+    /// The rebase of the build, committed as `wip` when it is not empty, conflicts on these paths.
+    Conflict { wip: str, conflicts: str }
     Refused { why: crew.r#loop.Stop, observation: std.json.Value }
 }
 
@@ -86,10 +88,11 @@ fn detail(why: crew.r#loop.Stop, said: str) -> Moved {
     refused(why, [("detail", string(said))].to_vec())
 }
 
-/// Uncommits a build that is now on `onto`; a base that holds it already leaves nothing to do.
-fn landed(mut lane: crew.lean_turn.Lane, at: crew.publish.Checkout, head: str, onto: str, follow_up: std.json.Value) -> Moved
+/// Uncommits a build that is now on `onto`. A base that holds it already leaves nothing to do, unless
+/// the builder is still `owed` a turn.
+pub fn landed(mut lane: crew.lean_turn.Lane, at: crew.publish.Checkout, head: str, onto: str, follow_up: std.json.Value, owed: bool) -> Moved
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
-    if head == onto { return refused(.NothingToCommit, [("head", string(head)), ("onto", string(onto))].to_vec()) }
+    if head == onto && !owed { return refused(.NothingToCommit, [("head", string(head)), ("onto", string(onto))].to_vec()) }
     let reset = crew.publish.command(at, ["reset", "--soft", onto.clone()])
     staged(mut lane, "uncommit", crew.record_json.object(outcome(reset.status, reset.reason)))
     if reset.status != "green" { return detail(.RunnerThrew, "the build could not be uncommitted") }
@@ -130,14 +133,13 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
 }
 
 /// `moveBuild`: commits the uncommitted build, rebases it on `onto` and uncommits it there. A rebase
-/// that fails leaves the build as it was, uncommitted. A conflict is first offered to the builder.
-/// `predicted` is the staged tree a prediction read, empty on the refresh.
-pub fn move_build(mut lane: crew.lean_turn.Lane, at: crew.publish.Checkout, mut turns: crew.conflict.Turns, onto: str, predicted: str, request: std.json.Value) -> Moved
-needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
-fails { std.sys.IoError, crew.lean_turn.Unseated } {
+/// that fails leaves the build as it was, uncommitted. A conflict leaves it committed, for the
+/// builder's turn and then `landed` or `restore`. `predicted` is the staged tree a prediction read, empty on the refresh.
+pub fn move_build(mut lane: crew.lean_turn.Lane, at: crew.publish.Checkout, onto: str, predicted: str) -> Moved
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     let unsettled = settled(mut lane, at, predicted)
     if unsettled is .Some(why) { return why }
-    if !crew.publish.stage(at) { return detail(.PathsUnmeasured, "the build could not be staged") }
+    if crew.publish.git(at, ["add", "-A"].to_vec()).status != "green" { return detail(.PathsUnmeasured, "the build could not be staged") }
     let found_head = crew.publish.head(at)
     let .Some(head) = found_head else { return detail(.RunnerThrew, "HEAD could not be read") }
     let found_tree = crew.publish.snapshot(at)
@@ -156,41 +158,25 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
             .Refused { why, detail: said } => { return detail(why, said) },
         }
     }
-    let conflicts = ""
     let rebased = crew.publish.rebase_onto(at, .Some(onto.clone()))
     staged(mut lane, "rebase", rebase_result(rebased, onto))
-    let (why, seen) = match rebased {
-        .Onto { head, .. } => { return landed(mut lane, at, head, onto, .Null) },
+    match rebased {
+        .Onto { head, .. } => landed(mut lane, at, head, onto, .Null, false),
         .Refused { why, detail: said } => {
-            let seen: Vec<(str, std.json.Value)> = [("detail", string(said))].to_vec()
-            if why == .RebaseConflict {
-                conflicts = said.clone()
-                let named: Vec<std.json.Value> = []
-                for path in said.split("\n") { named.push(string(path)) }
-                seen = [("onto", string(onto)), ("conflicts", .List { items: named.items })].to_vec()
-            }
-            (why, seen)
+            if why == .RebaseConflict { return .Conflict { wip, conflicts: said.clone() } }
+            restore(mut lane, at, wip) ?? detail(why, said)
         },
     }
-    let stop = why
-    let observation = crew.record_json.object(seen)
-    if why == .RebaseConflict {
-        match crew.conflict.resolve(mut lane, at, mut turns, onto, conflicts, request)? {
-            .Done { head, follow_up } => { return landed(mut lane, at, head, onto, follow_up) },
-            .Unproven { detail: said } => { return detail(.RunnerThrew, said) },
-            .Stopped { why, observation: found } => {
-                stop = why
-                observation = found.clone()
-            },
-        }
-    }
-    // A finished resolution is kept where it is: only a build still on its wip commit is uncommitted.
-    if !wip.is_empty() && crew.publish.head(at) == .Some(wip.clone()) {
-        let restored = crew.publish.command(at, ["reset", "--soft", "$wip^"])
-        staged(mut lane, "uncommit", crew.record_json.object(outcome(restored.status, restored.reason)))
-        if restored.status != "green" { return detail(.RunnerThrew, "cleanup-unproven") }
-    }
-    .Refused { why: stop, observation }
+}
+
+/// Uncommits a build still on its `wip` commit; a finished resolution is kept where it is.
+pub fn restore(mut lane: crew.lean_turn.Lane, at: crew.publish.Checkout, wip: str) -> Option<Moved>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    if wip.is_empty() || crew.publish.head(at) != .Some(wip.clone()) { return .None }
+    let restored = crew.publish.command(at, ["reset", "--soft", "$wip^"])
+    staged(mut lane, "uncommit", crew.record_json.object(outcome(restored.status, restored.reason)))
+    if restored.status != "green" { return .Some(detail(.RunnerThrew, "cleanup-unproven")) }
+    .None
 }
 
 /// The commit before `commit`, empty when Git cannot say.

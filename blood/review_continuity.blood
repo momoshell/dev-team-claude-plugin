@@ -1,0 +1,543 @@
+/// `crew/review-continuity.mjs`: what changed in the lane since the last complete review, when the
+/// base may have moved in between. Every answer it cannot measure is a full review.
+namespace crew.review_continuity
+
+const DIFF_FLAGS: [str; 5] = ["--no-ext-diff", "--no-textconv", "--no-renames", "--no-relative", "--ignore-submodules=none"]
+
+/// A tree the reviewer read, and the base it was read against.
+@derive(std.Eq)
+pub struct Snapshot {
+    pub base: str
+    pub tree: str
+}
+
+pub fn Snapshot.json(s: Snapshot) -> std.json.Value {
+    crew.record_json.object([("base", string(s.base)), ("tree", string(s.tree))].to_vec())
+}
+
+fn string(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+fn number(n: i64) -> std.json.Value {
+    std.json.Value.from_i64(n)
+}
+
+fn oid(value: str) -> bool {
+    if value.len() != 40 && value.len() != 64 { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') { return false }
+    }
+    true
+}
+
+/// The NUL-ended records of an output.
+fn records(out: str) -> Option<Vec<str>> {
+    let all: Vec<str> = []
+    if out.is_empty() { return .Some(all) }
+    if !out.ends_with("\0") || out.contains("\u{FFFD}") { return .None }
+    let pieces = out.split("\0")
+    for i in 0..pieces.len() - 1 { all.push(pieces[i].clone()) }
+    .Some(all)
+}
+
+pub struct Stat {
+    pub path: str
+    pub added: i64
+    pub deleted: i64
+    pub binary: bool
+}
+
+fn Stat.json(s: Stat) -> std.json.Value {
+    let out: Vec<(str, std.json.Value)> = [("path", string(s.path)), ("added", number(s.added)), ("deleted", number(s.deleted))].to_vec()
+    if s.binary { out.push(("binary", .Bool { value: true })) }
+    crew.record_json.object(out)
+}
+
+fn count(value: str) -> Option<i64> {
+    let .Some(n) = crew.claude.number_of(value) else { return .None }
+    // Node's safe integers; anything larger is not a line count.
+    if n > 4503599627370495 { return .None }
+    .Some(n.to_i64())
+}
+
+/// `--numstat -z` output of a diff without renames.
+pub fn numstat(out: str) -> Option<Vec<Stat>> {
+    let .Some(entries) = records(out) else { return .None }
+    let all: Vec<Stat> = []
+    let seen: Set<str> = Set.new()
+    for entry in entries {
+        let pieces = entry.split("\t")
+        if pieces.len() < 3 { return .None }
+        let a = pieces[0].clone()
+        let d = pieces[1].clone()
+        let path = entry[a.len() + d.len() + 2..entry.len()].clone()
+        let binary = a == "-"
+        if binary != (d == "-") || path.is_empty() || !seen.insert(path.clone()) { return .None }
+        let added: i64 = 0
+        let deleted: i64 = 0
+        if !binary {
+            let .Some(plus) = count(a) else { return .None }
+            let .Some(minus) = count(d) else { return .None }
+            added = plus
+            deleted = minus
+        }
+        all.push(Stat { path, added, deleted, binary })
+    }
+    .Some(all)
+}
+
+struct Edit {
+    path: str
+    added: i64
+    deleted: i64
+    binary: bool
+    old_mode: str
+    new_mode: str
+    old_oid: str
+    new_oid: str
+}
+
+fn find(all: [Edit], path: str) -> Option<u64> {
+    for i in 0..all.len() {
+        if all[i].path == path { return .Some(i) }
+    }
+    .None
+}
+
+/// `--raw --no-abbrev --numstat -z`: modes and object IDs beside the weights.
+fn patch_stat(out: str) -> Option<Vec<Edit>> {
+    let .Some(entries) = records(out) else { return .None }
+    let raw: Vec<Edit> = []
+    let i: u64 = 0
+    while i < entries.len() && entries[i].starts_with(":") {
+        if i + 1 >= entries.len() { return .None }
+        let fields = entries[i][1..entries[i].len()].clone().split(" ")
+        let path = entries[i + 1].clone()
+        if fields.len() != 5 || fields[0].len() != 6 || fields[1].len() != 6 || !oid(fields[2]) || !oid(fields[3]) { return .None }
+        if fields[4] != "A" && fields[4] != "D" && fields[4] != "M" && fields[4] != "T" { return .None }
+        if path.is_empty() || find(raw.view_of(), path) is .Some(_) { return .None }
+        raw.push(Edit { path, added: 0, deleted: 0, binary: false, old_mode: fields[0].clone(), new_mode: fields[1].clone(), old_oid: fields[2].clone(), new_oid: fields[3].clone() })
+        i += 2
+    }
+    let rest = ""
+    for j in i..entries.len() {
+        rest.push(entries[j])
+        rest.push("\0")
+    }
+    let .Some(stats) = numstat(rest) else { return .None }
+    if stats.len() != raw.len() { return .None }
+    let all: Vec<Edit> = []
+    for s in stats {
+        let .Some(at) = find(raw.view_of(), s.path) else { return .None }
+        let e = raw[at]
+        all.push(Edit { path: s.path.clone(), added: s.added, deleted: s.deleted, binary: s.binary, old_mode: e.old_mode.clone(), new_mode: e.new_mode.clone(), old_oid: e.old_oid.clone(), new_oid: e.new_oid.clone() })
+    }
+    .Some(all)
+}
+
+struct Hunk {
+    old_at: i64
+    new_at: i64
+    old_count: i64
+    new_count: i64
+    removed: Vec<str>
+    inserted: Vec<str>
+}
+
+/// `-a[,b]` of a hunk header: where it starts and how many lines.
+fn span(value: str) -> Option<(i64, i64)> {
+    let pieces = value.split(",")
+    if pieces.len() > 2 { return .None }
+    let .Some(start) = count(pieces[0]) else { return .None }
+    if pieces.len() == 1 { return .Some((start, 1)) }
+    let .Some(n) = count(pieces[1]) else { return .None }
+    .Some((start, n))
+}
+
+fn header(line: str) -> Option<((i64, i64), (i64, i64))> {
+    if !line.starts_with("@@ -") { return .None }
+    let words = line.split(" ")
+    if words.len() < 4 || words[3] != "@@" || !words[2].starts_with("+") { return .None }
+    let .Some(before) = span(words[1][1..words[1].len()]) else { return .None }
+    let .Some(after) = span(words[2][1..words[2].len()]) else { return .None }
+    .Some((before, after))
+}
+
+fn whole(h: Hunk) -> bool {
+    h.removed.len().to_i64() == h.old_count && h.inserted.len().to_i64() == h.new_count
+}
+
+/// The hunks of a zero-context patch, counted against its numstat.
+fn zero_context(out: str, stat: Edit) -> Option<Vec<Hunk>> {
+    let hunks: Vec<Hunk> = []
+    if stat.added + stat.deleted == 0 { return .Some(hunks) }
+    if !out.starts_with("diff --git ") || !out.ends_with("\n") || out.contains("\u{FFFD}") { return .None }
+    let old_end: i64 = 0
+    let new_end: i64 = 0
+    let added: i64 = 0
+    let deleted: i64 = 0
+    let files: u64 = 0
+    let old_file = false
+    let new_file = false
+    // 0 none, 1 a removed line, 2 an inserted line.
+    let last: u64 = 0
+    let lines = out[0..out.len() - 1].clone().split("\n")
+    for line in lines {
+        if header(line) is .Some((before, after)) {
+            if !new_file || (hunks.len() > 0 && !whole(hunks[hunks.len() - 1])) { return .None }
+            let (old_start, old_count) = before
+            let (new_start, new_count) = after
+            let old_at = old_start - (if old_count != 0 { 1 } else { 0 })
+            let new_at = new_start - (if new_count != 0 { 1 } else { 0 })
+            if old_at < old_end || new_at < new_end || old_at - old_end != new_at - new_end || old_count + new_count == 0 { return .None }
+            hunks.push(Hunk { old_at, new_at, old_count, new_count, removed: [], inserted: [] })
+            old_end = old_at + old_count
+            new_end = new_at + new_count
+            last = 0
+            added += new_count
+            deleted += old_count
+        } else if hunks.len() > 0 {
+            let h = hunks.len() - 1
+            if line == "\\ No newline at end of file" && last != 0 {
+                if last == 1 {
+                    let n = hunks[h].removed.len() - 1
+                    let cut = hunks[h].removed[n][0..hunks[h].removed[n].len() - 1].clone()
+                    hunks[h].removed[n] = cut
+                } else {
+                    let n = hunks[h].inserted.len() - 1
+                    let cut = hunks[h].inserted[n][0..hunks[h].inserted[n].len() - 1].clone()
+                    hunks[h].inserted[n] = cut
+                }
+                last = 0
+            } else if line.starts_with("-") && hunks[h].inserted.len() == 0 {
+                hunks[h].removed.push("${line[1..line.len()]}\n")
+                last = 1
+            } else if line.starts_with("+") {
+                hunks[h].inserted.push("${line[1..line.len()]}\n")
+                last = 2
+            } else {
+                return .None
+            }
+        } else if line.starts_with("diff --git ") && files == 0 {
+            files += 1
+        } else if line.starts_with("--- ") && !old_file {
+            old_file = true
+        } else if line.starts_with("+++ ") && old_file && !new_file {
+            new_file = true
+        } else if old_file || !(line.starts_with("index ") || line.starts_with("new file mode ") || line.starts_with("deleted file mode ") || line.starts_with("old mode ") || line.starts_with("new mode ")) {
+            return .None
+        }
+    }
+    if hunks.len() == 0 || !whole(hunks[hunks.len() - 1]) || added != stat.added || deleted != stat.deleted { return .None }
+    .Some(hunks)
+}
+
+/// A gap between lines, carried over the base's change. Inside a base replacement it has no
+/// measured counterpart.
+fn translated(hunks: [Hunk], at: i64, right: bool) -> Option<i64> {
+    let lo: u64 = 0
+    let hi: u64 = hunks.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if hunks[mid].old_at <= at { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return .Some(at) }
+    let old_at = hunks[lo - 1].old_at
+    let new_at = hunks[lo - 1].new_at
+    let old_count = hunks[lo - 1].old_count
+    let new_count = hunks[lo - 1].new_count
+    if at == old_at { return .Some(new_at + (if old_count == 0 && right { new_count } else { 0 })) }
+    if at < old_at + old_count { return .None }
+    .Some(at + new_at + new_count - old_at - old_count)
+}
+
+fn common_insertions(a: [str], b: [str]) -> Option<i64> {
+    let first: u64 = 0
+    let i = a.len()
+    let j = b.len()
+    while first < i && first < j && a[first] == b[first] { first += 1 }
+    while first < i && first < j && a[i - 1] == b[j - 1] {
+        i -= 1
+        j -= 1
+    }
+    let edges = first + a.len() - i
+    // No quadratic time on large rewrites: the full review measures them.
+    if (i - first) * (j - first) > 1000000 { return .None }
+    if i == first || j == first { return .Some(edges.to_i64()) }
+    let row: Vec<u64> = []
+    for _ in 0..j - first + 1 { row.push(0u64) }
+    for x in first..i {
+        let diagonal: u64 = 0
+        for y in first..j {
+            let col = y - first + 1
+            let above = row[col]
+            row[col] = if a[x] == b[y] { diagonal + 1 } else if above > row[col - 1] { above } else { row[col - 1] }
+            diagonal = above
+        }
+    }
+    .Some((edges + row[row.len() - 1]).to_i64())
+}
+
+fn lane_weights(before: [Hunk], after: [Hunk], base: [Hunk]) -> Option<(i64, i64)> {
+    let added: i64 = 0
+    let deleted: i64 = 0
+    let removed: Map<i64, str> = Map.new()
+    let insertions: Vec<u64> = []
+    for k in 0..after.len() {
+        added += after[k].new_count
+        deleted += after[k].old_count
+        for n in 0..after[k].removed.len() { removed.insert(after[k].old_at + n.to_i64(), after[k].removed[n].clone()) }
+        if after[k].new_count != 0 { insertions.push(k) }
+    }
+    let matched: Set<u64> = Set.new()
+    let next: u64 = 0
+    for h in 0..before.len() {
+        added += before[h].new_count
+        deleted += before[h].old_count
+        let old_at = before[h].old_at
+        let old_count = before[h].old_count
+        if before[h].new_count != 0 {
+            let .Some(start) = translated(base, old_at, old_count != 0) else { return .None }
+            let .Some(end) = translated(base, old_at + old_count, old_count == 0) else { return .None }
+            while next < insertions.len() && after[insertions[next]].old_at + after[insertions[next]].old_count < start { next += 1 }
+            let peer: Option<u64> = .None
+            for p in next..insertions.len() {
+                let k = insertions[p]
+                let left = after[k].old_at
+                let right = left + after[k].old_count
+                if left > end { break }
+                // Touching replacements share no anchor; a point insertion can share a boundary.
+                if start < end && left < right && (right == start || left == end) { continue }
+                if peer.is_some() || matched.contains(k) || (start != left && end != right && !(start == end || left == right)) { return .None }
+                if start != left && start != right && end != left && end != right { return .None }
+                peer = .Some(k)
+            }
+            if peer is .Some(k) {
+                let .Some(common) = common_insertions(before[h].inserted.view_of(), after[k].inserted.view_of()) else { return .None }
+                added -= 2 * common
+                matched.insert(k)
+            }
+        }
+        for n in 0..before[h].removed.len() {
+            let at = old_at + n.to_i64()
+            let start = translated(base, at, true)
+            let end = translated(base, at + 1, false)
+            if start is .Some(from) && end is .Some(to) && to == from + 1 {
+                // Every line ends in "\n", so a missing one never matches.
+                if (removed.get(from) ?? "") == before[h].removed[n] { deleted -= 2 }
+            }
+        }
+    }
+    .Some((added, deleted))
+}
+
+fn mode_change(all: [Edit], path: str) -> str {
+    if find(all, path) is .Some(i) {
+        if all[i].old_mode != all[i].new_mode { return "${all[i].old_mode}-${all[i].new_mode}" }
+    }
+    ""
+}
+
+fn object_change(all: [Edit], path: str) -> str {
+    if find(all, path) is .Some(i) {
+        if all[i].old_oid != all[i].new_oid { return "${all[i].old_oid}-${all[i].new_oid}" }
+    }
+    ""
+}
+
+fn ranges(hunks: [Hunk]) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for k in 0..hunks.len() {
+        let one: Vec<std.json.Value> = [number(hunks[k].old_at), number(hunks[k].old_count), number(hunks[k].new_at), number(hunks[k].new_count)].to_vec()
+        out.push(std.json.Value.List { items: one.items })
+    }
+    .List { items: out.items }
+}
+
+fn listed(all: Vec<std.json.Value>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for one in all { out.push(one.clone()) }
+    .List { items: out.items }
+}
+
+pub struct Measured {
+    pub continuity: std.json.Value
+    /// The Git commands that did not come back green, as `(args, result)`.
+    pub failed: Vec<(Vec<str>, crew.checks.Run)>
+    /// The changed paths with their weights, `.None` for a full review.
+    pub paths: Option<Vec<Stat>>
+}
+
+struct Git {
+    at: crew.publish.Checkout
+    failed: Vec<(Vec<str>, crew.checks.Run)>
+}
+
+fn run(mut g: Git, args: Vec<str>) -> crew.checks.Run
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let out = crew.publish.git(g.at, args)
+    if out.status != "green" { g.failed.push((args.clone(), out.clone())) }
+    out
+}
+
+fn read(mut g: Git, args: Vec<str>) -> Option<str>
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let out = run(mut g, args)
+    if out.status != "green" { return .None }
+    .Some(out.stdout.clone())
+}
+
+fn diff(mut g: Git, from: str, to: str, flags: Vec<str>, path: Option<str>) -> Option<str>
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let args: Vec<str> = ["--literal-pathspecs", "diff"].to_vec()
+    for flag in DIFF_FLAGS { args.push(flag.clone()) }
+    for flag in ["--submodule=short", "--diff-algorithm=myers", "--no-indent-heuristic"] { args.push(flag.clone()) }
+    for flag in flags { args.push(flag.clone()) }
+    args.push(from.clone())
+    args.push(to.clone())
+    args.push("--")
+    if path is .Some(p) { args.push(p.clone()) }
+    read(mut g, args)
+}
+
+fn stat(mut g: Git, from: str, to: str) -> Option<Vec<Stat>>
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let .Some(out) = diff(mut g, from, to, ["--numstat", "-z"].to_vec(), .None) else { return .None }
+    numstat(out)
+}
+
+/// The paths of a continuity comparison, or why there is none.
+struct Compared {
+    reason: str = ""
+    paths: Vec<std.json.Value> = []
+    stats: Vec<Stat> = []
+    base_commits: Option<Vec<str>> = .None
+}
+
+fn unmeasured() -> Compared {
+    Compared { reason: "comparison-unmeasured" }
+}
+
+fn compare(mut g: Git, previous: Snapshot, current: Snapshot) -> Compared
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    for (id, kind) in [(previous.base.clone(), "commit"), (previous.tree.clone(), "tree"), (current.base.clone(), "commit"), (current.tree.clone(), "tree")] {
+        let found = run(mut g, ["cat-file", "-t", id.clone()].to_vec())
+        if found.status == "green" {
+            if found.stdout == "$kind\n" { continue }
+            if found.stdout == "blob\n" || found.stdout == "commit\n" || found.stdout == "tag\n" || found.stdout == "tree\n" { return Compared { reason: "object-unreadable" } }
+        } else if found.status == "red" && found.stderr == "fatal: git cat-file: could not get object info\n" {
+            return Compared { reason: "object-unreadable" }
+        }
+        return unmeasured()
+    }
+    let out = Compared {}
+    if previous.base == current.base {
+        let .Some(stats) = stat(mut g, previous.tree, current.tree) else { return unmeasured() }
+        for s in stats { out.paths.push(Stat.json(s)) }
+        out.stats = stats
+        return out
+    }
+    let .Some(log) = read(mut g, ["log", "--no-color", "--no-show-signature", "--format=%H", "${previous.base}..${current.base}", "--"].to_vec()) else { return unmeasured() }
+    if !log.is_empty() && !log.ends_with("\n") { return unmeasured() }
+    let commits: Vec<str> = []
+    if !log.is_empty() {
+        for line in log[0..log.len() - 1].clone().split("\n") {
+            if !oid(line) { return unmeasured() }
+            commits.push(line.clone())
+        }
+    }
+    let operands: Vec<(str, str)> = [(previous.base.clone(), previous.tree.clone()), (current.base.clone(), current.tree.clone()), (previous.base.clone(), current.base.clone())].to_vec()
+    let patches: Vec<Vec<Edit>> = []
+    for (from, to) in operands {
+        let .Some(raw) = diff(mut g, from, to, ["--raw", "--no-abbrev", "--numstat", "-z"].to_vec(), .None) else { return unmeasured() }
+        let .Some(patch) = patch_stat(raw) else { return unmeasured() }
+        patches.push(patch)
+    }
+    let names: Vec<str> = []
+    for k in 0..2u64 {
+        for e in patches[k] { if !names.contains(e.path) { names.push(e.path.clone()) } }
+    }
+    let direct: Option<Vec<Stat>> = .None
+    for path in names {
+        let old_at = find(patches[0].view_of(), path)
+        let new_at = find(patches[1].view_of(), path)
+        if find(patches[2].view_of(), path) is .None {
+            if old_at is .Some(o) && new_at is .Some(n) && patches[0][o].new_mode == patches[1][n].new_mode && patches[0][o].new_oid == patches[1][n].new_oid { continue }
+            if direct is .None { direct = stat(mut g, previous.tree, current.tree) }
+            let found = false
+            if direct is .Some(all) {
+                for s in all {
+                    if s.path == path {
+                        out.paths.push(Stat.json(s))
+                        out.stats.push(Stat { path: s.path.clone(), added: s.added, deleted: s.deleted, binary: s.binary })
+                        found = true
+                    }
+                }
+            }
+            if !found { return unmeasured() }
+            continue
+        }
+        let mode = mode_change(patches[0].view_of(), path) != mode_change(patches[1].view_of(), path)
+        let binary = false
+        for k in 0..3u64 { if find(patches[k].view_of(), path) is .Some(i) && patches[k][i].binary { binary = true } }
+        if binary {
+            for k in 0..2u64 { if find(patches[k].view_of(), path) is .Some(i) && patches[k][i].added + patches[k][i].deleted > 0 { return unmeasured() } }
+            if mode || object_change(patches[0].view_of(), path) != object_change(patches[1].view_of(), path) {
+                out.paths.push(crew.record_json.object([("path", string(path)), ("added", number(0)), ("deleted", number(0)), ("binary", .Bool { value: true }), ("mode", .Bool { value: mode })].to_vec()))
+                out.stats.push(Stat { path: path.clone(), added: 0, deleted: 0, binary: true })
+            }
+            continue
+        }
+        let hunks: Vec<Vec<Hunk>> = []
+        for k in 0..3u64 {
+            let measured: Vec<Hunk> = []
+            if find(patches[k].view_of(), path) is .Some(i) && patches[k][i].added + patches[k][i].deleted > 0 {
+                let (from, to) = (operands[k].0.clone(), operands[k].1.clone())
+                let flags: Vec<str> = ["--patch", "--unified=0", "--inter-hunk-context=0", "--no-color", "--line-prefix=", "--output-indicator-new=+", "--output-indicator-old=-"].to_vec()
+                let .Some(patch) = diff(mut g, from, to, flags, .Some(path.clone())) else { return unmeasured() }
+                let .Some(found) = zero_context(patch, patches[k][i]) else { return unmeasured() }
+                measured = found
+            }
+            hunks.push(measured)
+        }
+        let .Some((added, deleted)) = lane_weights(hunks[0].view_of(), hunks[1].view_of(), hunks[2].view_of()) else { return unmeasured() }
+        if mode || added != 0 || deleted != 0 {
+            out.paths.push(crew.record_json.object([("path", string(path)), ("added", number(added)), ("deleted", number(deleted)), ("mode", .Bool { value: mode }), ("before", ranges(hunks[0].view_of())), ("after", ranges(hunks[1].view_of())), ("upstream", ranges(hunks[2].view_of()))].to_vec()))
+            out.stats.push(Stat { path: path.clone(), added, deleted, binary: false })
+        }
+    }
+    out.base_commits = .Some(commits)
+    out
+}
+
+/// What the next review is told to read, given the last complete one.
+pub fn measure(at: crew.publish.Checkout, previous: Option<Snapshot>, current: Snapshot) -> Measured
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let g = Git { at: at.clone(), failed: [] }
+    let found: Compared = if previous is .Some(p) { compare(mut g, p, current) } else { Compared { reason: "no-snapshot" } }
+    let out: Vec<(str, std.json.Value)> = []
+    let paths: Option<Vec<Stat>> = .None
+    if previous is .Some(p) && found.reason.is_empty() {
+        out.push(("scope", string("continuity")))
+        out.push(("previous", Snapshot.json(p)))
+        out.push(("current", Snapshot.json(current)))
+        out.push(("paths", listed(found.paths)))
+        if found.base_commits is .Some(commits) {
+            let all: Vec<std.json.Value> = []
+            for c in commits { all.push(string(c)) }
+            out.push(("baseCommits", listed(all)))
+        }
+        let stats: Vec<Stat> = []
+        for s in found.stats { stats.push(Stat { path: s.path.clone(), added: s.added, deleted: s.deleted, binary: s.binary }) }
+        paths = .Some(stats)
+    } else {
+        out.push(("scope", string("full")))
+        out.push(("reason", string(found.reason)))
+        out.push(("current", Snapshot.json(current)))
+    }
+    let failed: Vec<(Vec<str>, crew.checks.Run)> = []
+    for (args, result) in g.failed { failed.push((args.clone(), result.clone())) }
+    Measured { continuity: crew.record_json.object(out), failed, paths }
+}

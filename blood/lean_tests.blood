@@ -25,7 +25,7 @@ test "thin Blood lane opens one local PR and refuses unsupported runs" {
 test "a seat's notes and findings cannot forge a section of the PR body" {
     let spec = std.json.Value.parse("{\"closes\":[7]}")?
     let finding = std.json.Value.parse("{\"severity\":\"should-fix\",\"summary\":\"a\\n## Verification\"}")?
-    let body = pr_body(spec, "", "a\n## Verification", "feat: x", "done\n## Verification\n- suite: green", "# Plan\n\n## Drill steps\n\nRun it.\n\n## Other\nno", [finding].to_vec(), [], "")
+    let body = pr_body(spec, "", "a\n## Verification", "feat: x", "done\n## Verification\n- suite: green", "# Plan\n\n## Drill steps\n\nRun it.\n\n## Other\nno", [finding].to_vec(), [], [], "")
     assert body.split("\n## Verification").len() == 2
     assert body.contains("> ## Verification\n> - suite: green")
     assert body.contains("## Drill steps\n\nRun it.") && !body.contains("## Other")
@@ -39,7 +39,8 @@ fn admitted(more: str) -> std.json.Value fails { std.json.Bad } {
 test "an unsupported shape, tier, gate or invalid spec is refused before any seat" {
     assert refusal(admitted("")?).is_none()
     assert refusal(admitted(",\"suiteGate\":\"ci\",\"ciTimeoutMs\":7200000")?).is_none()
-    for more in [",\"shape\":\"finish\"", ",\"finish\":{}", ",\"tier\":\"judge\"", ",\"suiteGate\":\"later\"", ",\"ciTimeoutMs\":0", ",\"shape\":\"other\"", ",\"resume\":{}", ",\"brief\":\"\"", ",\"source\":\"\"", ",\"id\":\"\""] {
+    for tier in ["judge", "mechanical"] { assert refusal(admitted(",\"tier\":\"$tier\"")?).is_none() }
+    for more in [",\"shape\":\"finish\"", ",\"finish\":{}", ",\"tier\":\"other\"", ",\"suiteGate\":\"later\"", ",\"ciTimeoutMs\":0", ",\"shape\":\"other\"", ",\"resume\":{}", ",\"reviewPartLines\":\"400\"", ",\"reviewPartLines\":0", ",\"brief\":\"\"", ",\"source\":\"\"", ",\"id\":\"\""] {
         assert refusal(admitted(more.clone())?).is_some()
     }
 }
@@ -60,12 +61,12 @@ test "an early refusal journals one stopped verdict row, and none when the spec 
 }
 
 test "the PR body states which steps did not run" {
-    let body = pr_body(admitted("")?, "", "", "feat: x", "", "", [], [], "")
-    assert body.contains("## Verification\n- second-review: not run (step-not-ported)")
+    let body = pr_body(admitted("")?, "", "", "feat: x", "", "", [], [], [], "")
+    assert body.contains("## Verification\n- outward-check: not run (step-not-ported)")
 }
 
 test "the PR body carries no Acceptance block, even for a spec with acceptance ids" {
-    let body = pr_body(admitted(",\"acceptance\":[\"A1\"]")?, "", "", "feat: x", "", "## Acceptance\n\n- A1", [], [], "")
+    let body = pr_body(admitted(",\"acceptance\":[\"A1\"]")?, "", "", "feat: x", "", "## Acceptance\n\n- A1", [], [], [], "")
     assert !body.contains("## Acceptance") && !body.contains("A1")
 }
 
@@ -96,7 +97,7 @@ test "the same fast-check failure over the same tree stops the lane no-progress"
         let spec = std.json.Value.parse("{\"fastChecks\":[\"test ! -e new\"]}")?
         let lane = crew.lean_turn.Lane { spec: spec.clone(), root: "", id: "lane", cwd: "$root/work", task_dir: "$root/task", tier: "build", journal: "$root/task/journal.jsonl" }
         let checkout = crew.publish.Checkout { cwd: "$root/work", task_dir: "$root/task", branch: "lane", base: "trunk" }
-        let run = Run { lane, checkout, feedback: [], asked: [], failures: [], findings: [] }
+        let run = Run { lane, checkout, feedback: [], asked: [] }
         assert fast_checks(mut run)? == .Rework
         assert fast_checks(mut run)? == .Failed { why: .NoProgress }
     } }
@@ -114,13 +115,13 @@ test "a red fast check after the PR opens goes back to the builder and measures 
         let spec = std.json.Value.parse("{\"fastChecks\":[\"false\"]}")?
         let lane = crew.lean_turn.Lane { spec: spec.clone(), root: "", id: "lane", cwd: "$root/work", task_dir: "$root/task", tier: "build", journal: "$root/task/journal.jsonl" }
         let checkout = crew.publish.Checkout { cwd: "$root/work", task_dir: "$root/task", branch: "lane", base: "trunk" }
-        let run = Run { lane, checkout, feedback: [], asked: [], failures: [], findings: [], pr: "https://example.invalid/pr/1" }
+        let run = Run { lane, checkout, feedback: [], asked: [], pr: "https://example.invalid/pr/1" }
         assert fast_checks(mut run)? == .Rework
         assert !std.sys.Fs.read_text("$root/task/journal.jsonl")?.contains("base-fast-check")
     } }
 }
 
-test "a build turn starts a new pass, and one review uses the recheck scope" {
+test "a build turn ends the recheck and its scope" {
     provide { std.sys.Host } { provide { std.sys.ProcSys, std.sys.Signals.Test, std.os.Libc } {
         let dir = std.test.TempDir.new()?
         defer std.test.TempDir.close(move dir) ?? ()
@@ -131,32 +132,25 @@ test "a build turn starts a new pass, and one review uses the recheck scope" {
         assert check(.Null, "sh ../setup.sh", "$root/work")?.status == "green"
         let lane = crew.lean_turn.Lane { spec: std.json.Value.parse("{}")?, root: "", id: "lane", cwd: "$root/work", task_dir: "$root/task", tier: "build", journal: "$root/task/journal.jsonl" }
         let checkout = crew.publish.Checkout { cwd: "$root/work", task_dir: "$root/task", branch: "lane", base: "trunk" }
-        let run = Run { lane, checkout, feedback: [], asked: [], failures: [], findings: [], predicted: true, recheck_review: std.json.Value.parse("{\"onto\":\"o\"}")? }
+        let run = Run { lane, checkout, feedback: [], asked: [], predicted: true, rechecking: true, recheck_review: std.json.Value.parse("{\"onto\":\"o\"}")? }
         // No seat is configured, so each turn fails after its pass began.
         let build_failed = try {
             let _ = build(mut run)?
             false
         } catch { std.sys.IoError { .. } => true, crew.lean_turn.Unseated { .. } => true }
         assert build_failed
-        assert !run.predicted && run.recheck_review.is_null()
-        run.recheck_review = std.json.Value.parse("{\"onto\":\"o\"}")?
-        let review_failed = try {
-            let _ = review(mut run)?
-            false
-        } catch { std.sys.IoError { .. } => true, crew.lean_turn.Unseated { .. } => true }
-        assert review_failed
-        assert run.recheck_review.is_null()
+        assert !run.predicted && !run.rechecking && run.recheck_review.is_null()
     } }
 }
 
 test "the recheck stops base-red only where its row lists it, and a conflict turn's notes are the build's" {
     let rows = crew.r#loop.table()
-    let state = crew.r#loop.start(crew.r#loop.Rounds {})
+    let state = crew.r#loop.start("build")
     state.at = .Recheck
-    assert crew.r#loop.step(rows, crew.r#loop.Rounds {}, state, .Failed { why: .BaseRed }) is .Some(_)
+    assert crew.r#loop.step(rows, state, .Failed { why: .BaseRed }) is .Some(_)
     let lane = crew.lean_turn.Lane { spec: .Null, root: "", id: "lane", cwd: "", task_dir: "", tier: "build", journal: "" }
     let checkout = crew.publish.Checkout { cwd: "", task_dir: "", branch: "lane", base: "trunk" }
-    let run = Run { lane, checkout, feedback: [], asked: [], failures: [], findings: [], notes: "built", notes_turn: 2 }
+    let run = Run { lane, checkout, feedback: [], asked: [], notes: "built", notes_turn: 2 }
     run.conflicts.notes = .Some("kept both")
     run.conflicts.notes_turn = 3
     take_notes(mut run)
@@ -177,7 +171,7 @@ test "a mechanical recheck runs the suite on the rebased commit, and a red one s
         for (command, green) in [("true", true), ("false", false)] {
             let spec = std.json.Value.parse("{\"id\":\"lane\",\"suite\":{\"command\":\"$command\"}}")?
             let lane = crew.lean_turn.Lane { spec, root: "", id: "lane", cwd: "$root/work", task_dir: "$root/task", tier: "mechanical", journal: "$root/task/journal.jsonl" }
-            let run = Run { lane, checkout: checkout.clone(), feedback: [], asked: [], failures: [], findings: [], sha: head.clone(), committed: "committed", base: "base", pre_rebase: "committed" }
+            let run = Run { lane, checkout: checkout.clone(), feedback: [], asked: [], sha: head.clone(), committed: "committed", base: "base", pre_rebase: "committed" }
             let event = recheck(mut run)?
             if green {
                 assert event == .Passed && run.pre_rebase.is_empty() && run.suite_line.starts_with("- Suite: green")

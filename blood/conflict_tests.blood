@@ -35,6 +35,7 @@ fn why(resolved: Resolved) -> str {
         .Stopped { why, .. } => why.reason(),
         .Done { .. } => "done",
         .Unproven { .. } => "unproven",
+        .Held { .. } => "held",
     }
 }
 
@@ -46,9 +47,10 @@ test "a second turn is only for a moved base, turns end at three, and an undo re
         let before = sh(root, "git init -q -b lane && git config user.name t && git config user.email t@example.invalid && echo a > a && git add a && git commit -qm base && git rev-parse HEAD")?
         let at = crew.publish.Checkout { cwd: root.clone(), task_dir: root.clone(), branch: "lane", base: "trunk" }
         let lane = crew.lean_turn.Lane { spec: .Null, root: root.clone(), id: "lane", cwd: root.clone(), task_dir: root.clone(), tier: "build", journal: "$root/.git/journal.jsonl" }
-        let tried: Vec<Turns> = [Turns { taken: MAX_TURNS, base: "x", progressed: 0 }, Turns { taken: 1, base: "onto", progressed: 0 }].to_vec()
+        let tried: Vec<Turns> = [Turns { taken: MAX_TURNS, base: "x" }, Turns { taken: 1, base: "onto" }].to_vec()
+        let ledger = crew.lead.Ledger {}
         for turns in mut tried {
-            let ended = resolve(mut lane, at, mut turns, "onto", "a", .Null)?
+            let ended = resolve(mut lane, at, mut turns, mut ledger, "onto", "a", .Null)?
             assert why(ended) == "rebase-conflict"
         }
         let state = "git rev-parse HEAD; git status --porcelain; git diff --cached"

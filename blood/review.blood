@@ -1,0 +1,854 @@
+/// The review step: the checked tree, the reviewer and the tech-lead over it, split review, what
+/// stays open for the PR, and the raise and restart of a tier.
+namespace crew.review
+
+/// A seat's last review.
+pub struct Side {
+    /// The findings of its last return, as it listed them.
+    pub findings: Vec<std.json.Value> = []
+    /// The tree it last passed, empty when its last verdict was not a pass.
+    pub passed: str = ""
+    /// Its last return and base. The tree is empty when that review left paths unread.
+    pub envelope: std.json.Value = .Null
+    pub tree: str = ""
+    pub base: str = ""
+}
+
+pub struct Point {
+    pub role: str
+    pub finding: std.json.Value
+}
+
+pub struct Quality {
+    pub key: str
+    pub role: str
+    pub item: std.json.Value
+}
+
+/// What the reviews of a lane have left. Plain data.
+pub struct Reviews {
+    pub reviewer: Side = .{}
+    pub tech: Side = .{}
+    /// The should-fixes no review has closed, oldest first.
+    pub open: Vec<Point> = []
+    pub consider: Vec<Point> = []
+    pub quality: Vec<Quality> = []
+    /// The tree the current batch reads.
+    pub checked: str = ""
+    /// The tree the last reviewer turn read in full, which the next one compares with.
+    pub reviewed: str = ""
+    /// The last complete reviewer snapshot.
+    pub snapshot: Option<crew.review_continuity.Snapshot> = .None
+    /// Set by a base move: the next review is told what changed in the lane since.
+    pub after_move: bool = false
+    pub reserve_spent: bool = false
+    /// The reserve round has not run. Its base is empty when the round before left paths unread.
+    pub reserve_pending: bool = false
+    pub reserve_base: str = ""
+    /// The turn's return and its `verdict` row, journaled with and after the stage's end.
+    pub accepted: std.json.Value = .Null
+    /// The stage reused a recorded pass, so it has no return of its own.
+    pub reused: bool = false
+    pub verdict: Vec<(str, std.json.Value)> = []
+    /// The reserve round was refused: the batch ends the lane.
+    pub bound: std.json.Value = .Null
+    /// What the current batch tells the builder, the reviewer's findings first.
+    pub batch: Vec<std.json.Value> = []
+    pub changes: bool = false
+}
+
+pub struct Input {
+    pub plan_path: str
+    pub files: Option<Vec<str>>
+    pub changed: Vec<str>
+    pub report: std.json.Value
+    /// The base the lane's commits are read against.
+    pub base: str
+    /// The review follows a publication recheck or a CI repair, and spends no round.
+    pub free: bool = false
+    /// It follows a recheck: nothing but `recheck`, its measured scope, narrows it.
+    pub rechecking: bool = false
+    pub recheck: std.json.Value = .Null
+}
+
+pub enum Outcome {
+    Pass
+    Changes
+    Halt { why: crew.r#loop.Stop, observation: std.json.Value }
+}
+
+fn halt(why: crew.r#loop.Stop, observation: std.json.Value) -> Outcome {
+    .Halt { why, observation: observation.clone() }
+}
+
+fn at(v: std.json.Value, key: str) -> std.json.Value {
+    crew.seat_value.at(v, key)
+}
+
+fn text(v: std.json.Value, key: str) -> str {
+    crew.lane_core.text(v, key) ?? ""
+}
+
+fn items(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    crew.seat_value.items(at(v, key))
+}
+
+fn string(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+fn object(fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    crew.record_json.object(fields)
+}
+
+fn list(all: Vec<std.json.Value>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for one in all { out.push(one.clone()) }
+    .List { items: out.items }
+}
+
+fn strings(all: Vec<str>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for one in all { out.push(string(one)) }
+    .List { items: out.items }
+}
+
+/// A Git command as Node journals a check, with the output `crew finish` reads.
+fn evidence(ran: crew.checks.Run) -> std.json.Value {
+    let code: std.json.Value = if ran.code is .Some(c) { std.json.Value.from_i64(c.to_i64()) } else { .Null }
+    let from = if ran.stderr.len() > 2000 { ran.stderr.len() - 2000 } else { 0 }
+    while !ran.stderr.is_char_boundary(from) { from += 1 }
+    let out: Vec<(str, std.json.Value)> = [("status", string(ran.status)), ("reason", if ran.reason.is_empty() { .Null } else { string(ran.reason) }), ("code", code), ("stderr", string(ran.stderr[from..ran.stderr.len()].clone())), ("timedOut", .Bool { value: ran.timed_out })].to_vec()
+    // A long output is left out whole: a cut one would read as evidence it is not.
+    if ran.stdout.len() <= 4000 { out.push(("stdout", string(ran.stdout))) }
+    out.push(("stdoutBytes", std.json.Value.from_u64(ran.stdout.len())))
+    object(out)
+}
+
+fn check_row(mut lane: crew.lean_turn.Lane, stage: str, check: str, result: std.json.Value) needs { std.sys.Fs, std.sys.Clock } {
+    crew.lean_turn.row(mut lane, "check", .Some(stage.clone()), [("check", string(check)), ("result", result.clone())].to_vec())
+}
+
+/// Stages the lane, new files included, and journals the tree every review of the batch reads.
+pub fn checked_tree(mut lane: crew.lean_turn.Lane, mut s: Reviews, checkout: crew.publish.Checkout) -> Option<std.json.Value>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    s.batch = []
+    s.changes = false
+    s.checked = ""
+    // A moved base needs a fresh review even when the lane's tree id is unchanged.
+    if s.after_move {
+        s.reviewer.passed = ""
+        s.tech.passed = ""
+    }
+    // Stages new files too, so the `git diff <tree>` a reviewer is given shows them.
+    let staged = crew.publish.git(checkout, ["add", "-A"].to_vec())
+    if staged.status != "green" { return .Some(evidence(staged)) }
+    crew.lean_turn.row(mut lane, "stage-start", .Some("checked-tree"), [])
+    let written = crew.publish.git(checkout, ["write-tree"].to_vec())
+    let result = evidence(written)
+    check_row(mut lane, "checked-tree", "checked-tree", result)
+    crew.lean_turn.row(mut lane, "stage-end", .Some("checked-tree"), [("outcome", result.clone())].to_vec())
+    let tree = written.stdout.trim().clone()
+    if written.status != "green" || tree.len() < 40 || crew.publish.snapshot(checkout) != .Some(tree.clone()) { return .Some(result) }
+    s.checked = tree
+    .None
+}
+
+fn test_path(path: str) -> bool {
+    let parts = path.split("/")
+    for i in 0..parts.len() - 1 { if parts[i] == "test" || parts[i] == "tests" || parts[i] == "__tests__" { return true } }
+    let name = parts[parts.len() - 1].clone()
+    name.contains(".test.") || name.contains(".spec.") || name.contains("_test.") || (name.starts_with("test_") && name.ends_with(".py"))
+}
+
+pub struct Part {
+    pub id: str
+    pub paths: Vec<str>
+}
+
+fn dirname(path: str) -> str {
+    let parts = path.split("/")
+    if parts.len() == 1 { return "." }
+    let out = parts[0].clone()
+    for i in 1..parts.len() - 1 { out.push("/${parts[i]}") }
+    out
+}
+
+fn flush(mut parts: Vec<Part>, mut paths: Vec<str>, mut used: u64) {
+    if paths.len() > 0 {
+        let taken: Vec<str> = []
+        for p in paths { taken.push(p.clone()) }
+        parts.push(Part { id: "part-${parts.len() + 1}", paths: taken })
+    }
+    paths = []
+    used = 0
+}
+
+/// `partitionReview`: no parts for a diff within `limit` changed lines outside test files.
+pub fn partition(stats: Vec<crew.review_continuity.Stat>, limit: u64) -> Vec<Part> {
+    let files: Vec<(str, str, u64)> = []
+    let total: u64 = 0
+    for stat in stats {
+        let changed = stat.added + stat.deleted
+        let weight: u64 = if test_path(stat.path) || changed < 0 { 0 } else { changed.to_u64() }
+        total += weight
+        files.push((dirname(stat.path), stat.path.clone(), weight))
+    }
+    let parts: Vec<Part> = []
+    if total <= limit { return parts }
+    let dirs: Vec<str> = []
+    for (dir, _, _) in files { if !dirs.contains(dir) { dirs.push(dir.clone()) } }
+    dirs.sort()
+    let paths: Vec<str> = []
+    let used: u64 = 0
+    for dir in dirs {
+        let weight: u64 = 0
+        let names: Vec<str> = []
+        for (d, path, lines) in files {
+            if d != dir { continue }
+            weight += lines
+            names.push(path.clone())
+        }
+        names.sort()
+        if weight <= limit && used + weight > limit { flush(mut parts, mut paths, mut used) }
+        for path in names {
+            let lines: u64 = 0
+            for (_, p, n) in files { if p == path { lines = n } }
+            if used + lines > limit { flush(mut parts, mut paths, mut used) }
+            paths.push(path.clone())
+            used += lines
+            if lines > limit { flush(mut parts, mut paths, mut used) }
+        }
+    }
+    flush(mut parts, mut paths, mut used)
+    parts
+}
+
+fn digits(value: str) -> bool {
+    !value.is_empty() && crew.claude.number_of(value) is .Some(_)
+}
+
+/// The assignment a split finding's id names.
+pub fn assignment_of(id: str) -> Option<str> {
+    let pieces = id.split("-")
+    let n = pieces.len()
+    let name = if n == 4 && pieces[0] == "part" && digits(pieces[1]) { "part-${pieces[1]}" } else if n == 3 && pieces[0] == "seam" { "seam" } else { return .None }
+    let hash = pieces[n - 1].clone()
+    if !digits(pieces[n - 2]) || hash.len() != 24 { return .None }
+    for i in 0..hash.len() {
+        let b = hash.byte(i)
+        if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') { return .None }
+    }
+    .Some(name)
+}
+
+/// A location without its `:line`, `:line:column` or `:line-line` end.
+fn location_file(location: str) -> str {
+    let parts = location.split(":")
+    parts[0].clone()
+}
+
+struct Span {
+    file: str
+    start: u64
+    end: u64
+}
+
+fn span(finding: std.json.Value) -> Option<Span> {
+    let location = crew.readgate.trim_space(text(finding, "location"))
+    let parts = location.split(":")
+    if parts[0].is_empty() || parts.len() > 3 { return .None }
+    let start: Option<u64> = .None
+    let end: Option<u64> = .None
+    if parts.len() > 1 {
+        let lines = parts[1].split("-")
+        start = crew.claude.number_of(lines[0])
+        end = if lines.len() == 2 { crew.claude.number_of(lines[1]) } else { crew.claude.number_of(lines[0]) }
+    }
+    if crew.record_json.integer(at(finding, "start_line")) is .Some(n) {
+        if n > 0 {
+            start = .Some(n.to_u64())
+            end = start
+        }
+    }
+    if crew.record_json.integer(at(finding, "end_line")) is .Some(n) { if n > 0 { end = .Some(n.to_u64()) } }
+    let .Some(first) = start else { return .None }
+    let .Some(last) = end else { return .None }
+    if first < 1 || last < first { return .None }
+    .Some(Span { file: parts[0].clone(), start: first, end: last })
+}
+
+fn root(roots: Vec<u64>, index: u64) -> u64 {
+    let i = index
+    while roots[i] != i { i = roots[i] }
+    i
+}
+
+/// `groupSplitFeedback`: findings of different assignments over the same lines reach the builder as
+/// one. The reviewer still carries and closes each id.
+pub fn group_split(feedback: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let roots: Vec<u64> = []
+    for i in 0..feedback.len() { roots.push(i) }
+    for i in 0..feedback.len() {
+        let .Some(mine) = assignment_of(text(feedback[i], "id")) else { continue }
+        let .Some(a) = span(feedback[i]) else { continue }
+        for j in 0..i {
+            let .Some(theirs) = assignment_of(text(feedback[j], "id")) else { continue }
+            let .Some(b) = span(feedback[j]) else { continue }
+            if mine == theirs || a.file != b.file || a.start > b.end || b.start > a.end { continue }
+            let x = root(roots, i)
+            let y = root(roots, j)
+            roots[if x > y { x } else { y }] = if x > y { y } else { x }
+        }
+    }
+    let out: Vec<std.json.Value> = []
+    for key in 0..feedback.len() {
+        let group: Vec<std.json.Value> = []
+        for i in 0..feedback.len() { if root(roots, i) == key { group.push(feedback[i].clone()) } }
+        if group.len() == 0 { continue }
+        if group.len() == 1 {
+            out.push(group[0].clone())
+            continue
+        }
+        let severity = "consider"
+        let lines: Vec<str> = []
+        for one in group {
+            if text(one, "severity") == "must-fix" { severity = "must-fix" }
+            if text(one, "severity") == "should-fix" && severity != "must-fix" { severity = "should-fix" }
+            lines.push("${text(one, "id")} (${text(one, "location")}): ${text(one, "summary")}")
+        }
+        out.push(object([("id", at(group[0], "id")), ("location", at(group[0], "location")), ("findings", list(group)), ("severity", string(severity)), ("summary", string(std.text.join(lines, "\n")))].to_vec()))
+    }
+    out
+}
+
+/// What one reviewer round came back with.
+struct Returned {
+    details: std.json.Value = .Null
+    envelope: std.json.Value = .Null
+    stop: Option<Outcome> = .None
+}
+
+fn took(mut lane: crew.lean_turn.Lane, stage: str, role: str, request: Vec<(str, std.json.Value)>, files: Option<Vec<str>>) -> Returned
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
+fails { std.sys.IoError, crew.lean_turn.Unseated } {
+    let got = crew.lean_turn.turn(mut lane, stage, role, object(request), files)?
+    if got.stop is .Some(why) { return Returned { stop: .Some(halt(why, got.observation)) } }
+    let .Some(envelope) = got.envelope else { return Returned { stop: .Some(halt(.RunnerThrew, .Null)) } }
+    if text(envelope, "status") != "done" {
+        let question = crew.lane_core.text(at(envelope, "details"), "question") ?? text(envelope, "summary")
+        return Returned { stop: .Some(halt(.SeatEscalated, object([("role", string(role)), ("reason", at(envelope, "status")), ("envelope", envelope.clone()), ("question", string(question))].to_vec()))) }
+    }
+    Returned { details: at(envelope, "details"), envelope: envelope.clone() }
+}
+
+fn copied_items(all: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for one in all { out.push(one.clone()) }
+    out
+}
+
+fn copied(fields: Vec<(str, std.json.Value)>) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    for (key, value) in fields { out.push((key.clone(), value.clone())) }
+    out
+}
+
+/// The parts and then the seam, one logical round, fused as Node's `splitReview` does.
+fn split(mut lane: crew.lean_turn.Lane, common: Vec<(str, std.json.Value)>, feedback: Vec<std.json.Value>, parts: Vec<Part>, range: Vec<(str, std.json.Value)>, files: Option<Vec<str>>) -> Returned
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
+fails { std.sys.IoError, crew.lean_turn.Unseated } {
+    let round = lane.turns + 1
+    let round_id = "${lane.id}.reviewer.$round"
+    let described: Vec<std.json.Value> = []
+    let ids: Vec<str> = []
+    for part in parts {
+        described.push(object([("id", string(part.id)), ("paths", strings(part.paths))].to_vec()))
+        ids.push(part.id.clone())
+    }
+    ids.push("seam")
+    let all: Vec<std.json.Value> = []
+    let findings: Vec<std.json.Value> = []
+    let summaries: Vec<str> = []
+    for n in 0..ids.len() {
+        let id = ids[n].clone()
+        let owned: Vec<std.json.Value> = []
+        let mine: Vec<str> = []
+        for one in feedback {
+            if text(one, "severity").is_empty() {
+                owned.push(one.clone())
+                continue
+            }
+            let owner = parts[0].id.clone()
+            if assignment_of(text(one, "id")) == .Some("seam") {
+                owner = "seam"
+            } else {
+                let location = text(one, "location")
+                for part in parts { if part.paths.contains(location) || part.paths.contains(location_file(location)) { owner = part.id.clone() } }
+            }
+            if owner == id {
+                owned.push(one.clone())
+                mine.push(text(one, "id"))
+            }
+        }
+        let assignment: Vec<(str, std.json.Value)> = [("id", string(id))].to_vec()
+        if id == "seam" { assignment.push(("parts", list(described))) } else { assignment.push(("paths", strings(parts[n].paths.clone()))) }
+        for (key, value) in range { assignment.push((key.clone(), value.clone())) }
+        assignment.push(("roundId", string(round_id)))
+        let request = copied(common)
+        request.push(("feedback", list(owned)))
+        request.push(("reviewAssignment", object(assignment)))
+        let got = took(mut lane, "review", "reviewer", request, copy_files(files))?
+        if got.stop.is_some() { return got }
+        for finding in items(got.details, "findings") {
+            if mine.contains(text(finding, "id")) {
+                findings.push(finding.clone())
+                continue
+            }
+            let hash = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text(finding, "id")).view_of()))
+            let fields = crew.record_json.fields(finding) ?? []
+            let renamed = copied(fields)
+            crew.record_json.put(mut renamed, "id", string("$id-$round-${hash[0..24]}"))
+            findings.push(object(renamed))
+        }
+        summaries.push(text(got.envelope, "summary"))
+        all.push(got.details.clone())
+    }
+    let changes = false
+    let complete = true
+    let omitted: i64 = 0
+    let closed: Vec<std.json.Value> = []
+    let quality: Vec<std.json.Value> = []
+    let requirements: Vec<std.json.Value> = []
+    let failure_modes: Vec<std.json.Value> = []
+    let read: Vec<str> = []
+    for details in all {
+        if text(details, "verdict") == "changes-needed" { changes = true }
+        if crew.record_json.boolean(at(at(details, "coverage"), "complete")) != .Some(true) { complete = false }
+        let more = crew.record_json.integer(at(details, "findings_omitted")) ?? 0
+        if more > 9007199254740991 - omitted {
+            return Returned { stop: .Some(halt(.EnvelopeRefused, object([("role", string("reviewer")), ("id", string(round_id)), ("defects", strings(["combined findings_omitted exceeds the safe integer range"].to_vec()))].to_vec()))) }
+        }
+        omitted += more
+        for one in items(details, "closed") { closed.push(one.clone()) }
+        for one in items(details, "quality") { if quality.len() < 3 { quality.push(one.clone()) } }
+        for one in items(details, "requirements") { requirements.push(one.clone()) }
+        for one in items(details, "failure_modes") { failure_modes.push(one.clone()) }
+        for one in items(at(details, "coverage"), "read") {
+            if crew.seat_value.str_of(one) is .Some(path) { if !read.contains(path) { read.push(path.clone()) } }
+        }
+    }
+    let details = object([("verdict", string(if changes { "changes-needed" } else { "pass" })), ("findings", list(findings)), ("closed", list(closed)), ("findings_omitted", std.json.Value.from_i64(omitted)), ("quality", list(quality)), ("requirements", list(requirements)), ("failure_modes", list(failure_modes)), ("coverage", object([("read", strings(read)), ("complete", .Bool { value: complete })].to_vec()))].to_vec())
+    let envelope = object([("role", string("reviewer")), ("id", string(round_id)), ("status", string("done")), ("summary", string(std.text.join(summaries, " "))), ("details", details.clone())].to_vec())
+    Returned { details, envelope }
+}
+
+fn copy_files(files: Option<Vec<str>>) -> Option<Vec<str>> {
+    if files is .Some(named) { return .Some(named.clone()) }
+    .None
+}
+
+/// No earlier pass is reused, and no earlier tech-lead review narrows the next one.
+pub fn Reviews.drop_passes(mut s: Reviews) {
+    s.reviewer.passed = ""
+    s.tech.passed = ""
+    s.tech.tree = ""
+}
+
+/// The base moved under the build: the next reviewer turn reads what changed in the lane since.
+pub fn Reviews.moved(mut s: Reviews) {
+    s.drop_passes()
+    s.reviewed = ""
+    s.reserve_base = ""
+    s.after_move = true
+}
+
+/// Every must-fix the last reviews left, then the open points.
+pub fn pending(s: Reviews) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for one in s.reviewer.findings { if text(one, "severity") == "must-fix" { out.push(one.clone()) } }
+    for one in s.tech.findings { if text(one, "severity") == "must-fix" { out.push(one.clone()) } }
+    for one in open_findings(s) { out.push(one.clone()) }
+    out
+}
+
+fn without(points: Vec<Point>, role: str, ids: Vec<str>) -> Vec<Point> {
+    let out: Vec<Point> = []
+    for p in points {
+        if p.role == role && ids.contains(text(p.finding, "id")) { continue }
+        out.push(Point { role: p.role.clone(), finding: p.finding.clone() })
+    }
+    out
+}
+
+/// `mergeReviewFindings` and `mergeQuality`.
+pub fn merge(mut s: Reviews, role: str, details: std.json.Value) {
+    let kept: Vec<Point> = []
+    for p in s.consider { if p.role != role { kept.push(Point { role: p.role.clone(), finding: p.finding.clone() }) } }
+    s.consider = kept
+    let closed: Vec<str> = []
+    for one in items(details, "closed") { closed.push(text(one, "id")) }
+    s.open = without(s.open, role, closed)
+    for finding in items(details, "findings") {
+        let severity = text(finding, "severity")
+        if severity != "should-fix" && severity != "consider" { continue }
+        let ids: Vec<str> = [text(finding, "id")].to_vec()
+        s.open = without(s.open, role, ids)
+        s.consider = without(s.consider, role, ids)
+        let point = Point { role: role.clone(), finding: finding.clone() }
+        if severity == "should-fix" { s.open.push(point) } else { s.consider.push(point) }
+    }
+    for item in items(details, "quality") {
+        let key = "${text(item, "class")}\0${text(item, "location")}"
+        let found = false
+        for i in 0..s.quality.len() {
+            if s.quality[i].key == key {
+                s.quality[i] = Quality { key: key.clone(), role: role.clone(), item: item.clone() }
+                found = true
+            }
+        }
+        if !found { s.quality.push(Quality { key, role: role.clone(), item: item.clone() }) }
+    }
+}
+
+fn line(value: str) -> str {
+    crew.readgate.trim_space(value.replace("\r", "\n").replace("\n", " "))
+}
+
+/// The findings the PR lists as open: the should-fixes, then the considers.
+pub fn open_findings(s: Reviews) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for p in s.open { out.push(p.finding.clone()) }
+    for p in s.consider { out.push(p.finding.clone()) }
+    out
+}
+
+fn first_sentence(summary: str) -> str {
+    let whole = line(summary)
+    let sentence = whole.split(". ")
+    let out = if sentence.len() > 1 { "${sentence[0]}." } else { whole }
+    if out.len() <= 200 { return out }
+    let end: u64 = 197
+    while !out.is_char_boundary(end) { end -= 1 }
+    "${out[0..end]}…"
+}
+
+/// The lines of `## Open points`, those at one location together.
+pub fn open_lines(open: Vec<std.json.Value>) -> Vec<str> {
+    let places: Vec<str> = []
+    for finding in open {
+        let place = line(text(finding, "location"))
+        if !places.contains(place) { places.push(place.clone()) }
+    }
+    let out: Vec<str> = []
+    for place in places {
+        let group: Vec<std.json.Value> = []
+        for finding in open { if line(text(finding, "location")) == place { group.push(finding.clone()) } }
+        for i in 0..group.len() {
+            let severity = text(group[i], "severity")
+            let id = line(text(group[i], "id"))
+            if i > 0 {
+                out.push("  also raised as $id ($severity): ${first_sentence(text(group[i], "summary"))}")
+            } else if group.len() > 1 {
+                out.push("- $severity $id: ${line(text(group[i], "summary"))} ($place)")
+            } else {
+                out.push("- $severity: ${line(text(group[i], "summary"))} ($place)")
+            }
+        }
+    }
+    out
+}
+
+pub fn quality_lines(s: Reviews) -> Vec<str> {
+    let out: Vec<str> = []
+    for q in s.quality {
+        let kind = text(q.item, "class")
+        let existing = if kind == "reuse" { " Existing: ${line(text(q.item, "existing"))}" } else { "" }
+        out.push("- ${q.role} ($kind): ${line(text(q.item, "location"))}: ${line(text(q.item, "summary"))} Better: ${line(text(q.item, "better"))}$existing")
+    }
+    out
+}
+
+/// The commit's `## Should-fix` part, empty when neither last review left one.
+pub fn should_fix(s: Reviews, judge: bool) -> str {
+    let out = ""
+    for finding in s.reviewer.findings {
+        if text(finding, "severity") == "should-fix" { out.push("\n- ${line(text(finding, "id"))} (reviewer) at ${line(text(finding, "location"))}: ${line(text(finding, "summary"))}") }
+    }
+    if judge {
+        for finding in s.tech.findings {
+            if text(finding, "severity") == "should-fix" { out.push("\n- ${line(text(finding, "id"))} (tech-lead) at ${line(text(finding, "location"))}: ${line(text(finding, "summary"))}") }
+        }
+    }
+    if out.is_empty() { "" } else { "## Should-fix$out" }
+}
+
+/// What a builder's turn reads of the feedback. A consider is left out before the grouping, or its id
+/// could name a blocker over the same lines.
+pub fn for_builder(feedback: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let owed: Vec<std.json.Value> = []
+    for item in feedback { if text(item, "severity") != "consider" { owed.push(item.clone()) } }
+    group_split(owed)
+}
+
+/// Adds one review's findings to what the builder is told. The considers stay in it, as in Node, for the
+/// lead; a builder's turn leaves them out.
+fn heard(mut s: Reviews, role: str, details: std.json.Value) {
+    for finding in items(details, "findings") { s.batch.push(finding.clone()) }
+    let omitted = crew.record_json.integer(at(details, "findings_omitted")) ?? 0
+    if omitted > 0 {
+        s.batch.push(object([("id", string("findings-omitted")), ("role", string(role)), ("count", std.json.Value.from_i64(omitted)), ("summary", string("The $role listed ${items(details, "findings").len()} findings and omitted $omitted more should-fix or consider findings, none a must-fix; fix the listed ones and check the same code for the omitted ones."))].to_vec()))
+    }
+}
+
+/// One seat's review of the checked tree. A pass of this very tree is reused without a turn.
+pub fn run(mut lane: crew.lean_turn.Lane, mut ledger: crew.lead.Ledger, mut s: Reviews, checkout: crew.publish.Checkout, role: str, input: Input) -> Outcome
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
+fails { std.sys.IoError, crew.lean_turn.Unseated } {
+    let second = role == "tech-lead"
+    let stage = if second { "second-review" } else { "review" }
+    let tree = s.checked.clone()
+    if crew.publish.snapshot(checkout) != .Some(tree.clone()) {
+        return halt(.DirtyWorktree, object([("paths", strings(crew.publish.dirty(checkout))), ("busy", .Bool { value: crew.publish.busy(checkout) })].to_vec()))
+    }
+    let passed = if second { s.tech.passed.clone() } else { s.reviewer.passed.clone() }
+    if passed == tree {
+        s.reused = true
+        crew.lean_turn.row(mut lane, "review-reused", .Some(stage.clone()), [("role", string(role)), ("tree", string(tree)), ("verdict", string("pass"))].to_vec())
+        let last = if second { at(s.tech.envelope, "details") } else { at(s.reviewer.envelope, "details") }
+        heard(mut s, role, last)
+        return .Pass
+    }
+    if !second { ledger.enter(1) }
+    // What this seat still has to carry or close.
+    let feedback: Vec<std.json.Value> = []
+    let shown: Vec<str> = []
+    for finding in (if second { s.tech.findings.view_of() } else { s.reviewer.findings.view_of() }) {
+        if text(finding, "severity") != "must-fix" { continue }
+        feedback.push(finding.clone())
+        shown.push(text(finding, "id"))
+    }
+    for p in s.open { if p.role == role && !shown.contains(text(p.finding, "id")) { feedback.push(p.finding.clone()) } }
+    while !input.free && ledger.bound(role).spent() {
+        let last = if second { s.tech.envelope.clone() } else { s.reviewer.envelope.clone() }
+        let held = crew.lead.Held { role: role.clone(), reason: "round-bound", last, reviewer: copied_items(s.reviewer.findings), tech: copied_items(s.tech.findings) }
+        match crew.lead.consult(mut lane, mut ledger, held, feedback, false, input.plan_path)? {
+            .Halt { why, observation } => { return halt(why, observation) },
+            .Bounce { summary, .. } => { feedback = crew.lead.bounce(mut lane, mut ledger, role, summary, feedback) },
+            .Accept => { crew.lead.widen(mut ledger, role) },
+        }
+    }
+    if !input.free { ledger.take(role) }
+    let reserve = !second && s.reserve_pending && !input.free
+    let common: Vec<(str, std.json.Value)> = [("brief", string(text(lane.spec, "brief"))), ("planPath", string(input.plan_path)), ("changedPaths", strings(input.changed)), ("builderReport", input.report.clone())].to_vec()
+    let current = crew.review_continuity.Snapshot { base: input.base.clone(), tree: tree.clone() }
+    let fix_only = reserve && !s.reserve_base.is_empty()
+    let narrowed = if second || input.rechecking { "" } else if fix_only { s.reserve_base.clone() } else { s.reviewed.clone() }
+    let continuity: std.json.Value = .Null
+    let measured: Option<Vec<crew.review_continuity.Stat>> = .None
+    if !second && s.after_move {
+        s.after_move = false
+        let previous: Option<crew.review_continuity.Snapshot> = .None
+        if s.snapshot is .Some(last) { previous = .Some(crew.review_continuity.Snapshot { base: last.base.clone(), tree: last.tree.clone() }) }
+        let compared = crew.review_continuity.measure(checkout, previous, current)
+        for (args, ran) in compared.failed {
+            crew.lean_turn.row(mut lane, "check", .Some(stage.clone()), [("check", string("review-continuity-git")), ("command", string("git")), ("args", strings(args)), ("result", evidence(ran))].to_vec())
+        }
+        continuity = compared.continuity.clone()
+        if compared.paths is .Some(found) {
+            let stats: Vec<crew.review_continuity.Stat> = []
+            for st in found { stats.push(crew.review_continuity.Stat { path: st.path.clone(), added: st.added, deleted: st.deleted, binary: st.binary }) }
+            measured = .Some(stats)
+        }
+        common.push(("reviewContinuity", continuity.clone()))
+        narrowed = ""
+    } else if !narrowed.is_empty() {
+        common.push((if fix_only { "reserveReview" } else { "deltaReview" }, object([("baseTree", string(narrowed))].to_vec())))
+    }
+    if !input.recheck.is_null() && continuity.is_null() { common.push(("recheckReview", input.recheck.clone())) }
+    if second && !input.rechecking && !s.tech.tree.is_empty() && s.tech.base == input.base {
+        common.push(("techLeadChangeReview", object([("baseTree", string(s.tech.tree))].to_vec())))
+    }
+    let parts: Vec<Part> = []
+    let range: Vec<(str, std.json.Value)> = []
+    let limit = crew.record_json.integer(at(lane.spec, "reviewPartLines"))
+    if !second && limit is .Some(_) {
+        let continued = !continuity.is_null()
+        let from = if continued { input.base.clone() } else if !narrowed.is_empty() { narrowed.clone() } else { input.base.clone() }
+        let unsized: std.json.Value = .Null
+        if text(continuity, "scope") != "continuity" {
+            let args: Vec<str> = ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-relative", "--ignore-submodules=none", "--numstat", "-z", from.clone(), tree.clone(), "--"].to_vec()
+            let ran = crew.publish.git(checkout, args)
+            unsized = evidence(ran)
+            check_row(mut lane, stage, "review-numstat", unsized)
+            if ran.status == "green" { measured = crew.review_continuity.numstat(ran.stdout) }
+        }
+        if measured is .Some(stats) {
+            let copy: Vec<crew.review_continuity.Stat> = []
+            for st in stats { copy.push(crew.review_continuity.Stat { path: st.path.clone(), added: st.added, deleted: st.deleted, binary: st.binary }) }
+            parts = partition(copy, (limit ?? 0).to_u64())
+        } else if !continued {
+            return halt(.PathsUnmeasured, unsized)
+        }
+        let previous = at(continuity, "previous")
+        let start = if text(previous, "base") == input.base { text(previous, "tree") } else { from }
+        range = [("base", string(start)), ("tree", string(tree)), ("wholeBase", string(input.base))].to_vec()
+    }
+    let got: Returned = if parts.len() > 1 {
+        split(mut lane, common, feedback, parts, range, copy_files(input.files))?
+    } else {
+        common.push(("feedback", list(feedback)))
+        took(mut lane, stage, role, common, copy_files(input.files))?
+    }
+    let details = got.details.clone()
+    if got.stop is .Some(stopped) {
+        return match stopped {
+            .Halt { why, observation } => halt(why, observation),
+            _ => halt(.RunnerThrew, .Null),
+        }
+    }
+    if crew.publish.snapshot(checkout) != .Some(tree.clone()) {
+        return halt(.DirtyWorktree, object([("paths", strings(crew.publish.dirty(checkout))), ("busy", .Bool { value: crew.publish.busy(checkout) })].to_vec()))
+    }
+    let covered = crew.record_json.boolean(at(at(details, "coverage"), "complete")) == .Some(true)
+    let row: Vec<(str, std.json.Value)> = [("status", string("reviewed"))].to_vec()
+    if second { row.push(("role", string(role))) }
+    row.push(("verdict", at(details, "verdict")))
+    row.push(("findings", at(details, "findings")))
+    if !second && covered { row.push(("reviewerSnapshot", current.json())) }
+    s.accepted = got.envelope.clone()
+    s.verdict = row
+    let pass = text(details, "verdict") == "pass"
+    let side = Side { findings: items(details, "findings"), passed: if pass { tree.clone() } else { "" }, envelope: got.envelope.clone(), tree: if covered { tree.clone() } else { "" }, base: input.base.clone() }
+    merge(mut s, role, details)
+    heard(mut s, role, details)
+    if !pass { s.changes = true }
+    if second {
+        s.tech = side
+    } else {
+        s.reviewer = side
+        // A review that left paths unread does not narrow the next one.
+        s.reviewed = if covered { tree.clone() } else { "" }
+        if covered { s.snapshot = .Some(crew.review_continuity.Snapshot { base: input.base.clone(), tree: tree.clone() }) }
+        if reserve {
+            s.reserve_pending = false
+            s.reserve_base = ""
+            if !pass { s.bound = object([("role", string(role)), ("reason", string("round-bound")), ("envelope", got.envelope.clone()), ("findings", list(s.reviewer.findings))].to_vec()) }
+        } else if !pass && !input.free && !s.reserve_spent && ledger.reviewer.spent() {
+            s.reserve_spent = true
+            s.reserve_pending = true
+            s.reserve_base = if covered { tree.clone() } else { "" }
+            ledger.reviewer.cap += 1
+        }
+    }
+    if pass { .Pass } else { .Changes }
+}
+
+/// The roster cells of every role this tier seats, as the `roster` and `tier-raised` rows list them.
+pub fn cells(lane: crew.lean_turn.Lane) -> std.json.Value needs { std.sys.Fs } {
+    let seats: Vec<(str, std.json.Value)> = []
+    for role in ["lead", "planner", "builder", "reviewer", "tech-lead"] {
+        // A tier need not seat every role.
+        let seat = try { crew.lean_turn.seated(lane, role, .None)? } catch { crew.lean_turn.Unseated { .. } => continue }
+        seats.push((role.clone(), object([("agent", string(seat.agent)), ("model", string(seat.model)), ("effort", string(seat.effort))].to_vec())))
+    }
+    object(seats)
+}
+
+/// The roles a tier cannot run without.
+pub fn required(tier: str) -> Vec<str> {
+    if tier == "mechanical" { return ["builder"].to_vec() }
+    let out: Vec<str> = ["planner", "builder", "reviewer"].to_vec()
+    if tier == "judge" { out.push("tech-lead") }
+    out
+}
+
+fn rank(tier: str) -> u64 {
+    match tier {
+        "judge" => 2,
+        "build" => 1,
+        _ => 0,
+    }
+}
+
+/// The bound of `role` at the lane's tier. An agent this loop cannot run is not seated.
+pub fn seat_rounds(lane: crew.lean_turn.Lane, role: str) -> u64 needs { std.sys.Fs } fails { crew.lean_turn.Unseated } {
+    let seat = crew.lean_turn.seated(lane, role, .None)?
+    if seat.agent != "claude" && seat.agent != "pi" { fail crew.lean_turn.Unseated { why: "$role: agent \"${seat.agent}\" has no Blood turn" } }
+    seat.rounds
+}
+
+/// Node's `raise` (ADR-055 §7): new seats, spent rounds kept and no incumbent bound widened.
+/// Returns the evidence of a tier that cannot be seated.
+pub fn raise(mut lane: crew.lean_turn.Lane, mut ledger: crew.lead.Ledger, reason: str, detail: Vec<(str, std.json.Value)>, to: str) -> Option<std.json.Value>
+needs { std.sys.Fs, std.sys.Clock } {
+    if rank(lane.tier) >= rank(to) { return .None }
+    let from = lane.tier.clone()
+    // Every seat is the new tier's; one the old tier already seated keeps its bound.
+    let needed = required(to)
+    for role in ["lead", "planner", "builder", "reviewer", "tech-lead"] {
+        let held = try {
+            let _ = seat_rounds(lane, role)?
+            true
+        } catch { crew.lean_turn.Unseated { .. } => false }
+        lane.tier = to.clone()
+        let error = ""
+        let rounds: Option<u64> = .None
+        try { rounds = .Some(seat_rounds(lane, role)?) } catch { crew.lean_turn.Unseated { why } => { error = why.clone() } }
+        lane.tier = from.clone()
+        if role == "lead" {
+            ledger.has_lead = rounds.is_some()
+            ledger.no_lead = error.clone()
+        }
+        let .Some(cap) = rounds else {
+            if !needed.contains(role) { continue }
+            let out: Vec<(str, std.json.Value)> = [("reason", string(reason))].to_vec()
+            if !error.is_empty() { out.push(("error", string(error))) }
+            return .Some(object(out))
+        }
+        if !held {
+            let b = ledger.bound(role)
+            b.cap = cap
+            ledger.set(role, b)
+        }
+    }
+    lane.tier = to.clone()
+    let row: Vec<(str, std.json.Value)> = [("from", string(from)), ("to", string(to)), ("reason", string(reason))].to_vec()
+    for (key, value) in detail { row.push((key.clone(), value.clone())) }
+    row.push(("seats", cells(lane)))
+    // Node names a stage only for a raise inside the build, after a replan or a protected change.
+    let inside = crew.lead.building(lane)
+    crew.lean_turn.row(mut lane, "tier-raised", inside, row)
+    .None
+}
+
+pub enum Restarted {
+    /// The build is gone: plan the raised lane, with this feedback.
+    Planner { feedback: Vec<std.json.Value> }
+    Halt { reason: str, observation: std.json.Value }
+}
+
+/// Node's `restart` of a mechanical lane (ADR-055 §7): the whole build is discarded before the
+/// planner runs. #2965 calls this from its mechanical tier.
+pub fn restart(mut lane: crew.lean_turn.Lane, mut ledger: crew.lead.Ledger, checkout: crew.publish.Checkout, build_start: str, to: str, reason: str, detail: Vec<(str, std.json.Value)>) -> Restarted
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let branch = crew.publish.git(checkout, ["symbolic-ref", "--short", "HEAD"].to_vec())
+    if branch.status != "green" || branch.stdout.trim() != checkout.branch {
+        return .Halt { reason: "dirty-worktree", observation: evidence(branch) }
+    }
+    let discards: Vec<Vec<str>> = [["reset", "--hard", build_start.clone()].to_vec(), ["clean", "-f", "-d"].to_vec()].to_vec()
+    for args in discards {
+        crew.lean_turn.row(mut lane, "stage-start", .Some("discard"), [])
+        let ran = crew.publish.git(checkout, args)
+        let result = evidence(ran)
+        check_row(mut lane, "discard", "discard", result)
+        crew.lean_turn.row(mut lane, "stage-end", .Some("discard"), [("outcome", result.clone())].to_vec())
+        if ran.status != "green" { return .Halt { reason: ran.reason.clone(), observation: result } }
+    }
+    crew.lead.clear_rulings(mut lane, mut ledger)
+    if raise(mut lane, mut ledger, reason, copied(detail), to) is .Some(seen) { return .Halt { reason: "seat-unmeasured", observation: seen } }
+    ledger.builder.used = 0
+    let item: Vec<(str, std.json.Value)> = [("id", string("mechanical-restart")), ("summary", string("The mechanical build was discarded; plan the restarted lane.")), ("reason", string(reason))].to_vec()
+    for (key, value) in detail { item.push((key.clone(), value.clone())) }
+    .Planner { feedback: [object(item)].to_vec() }
+}

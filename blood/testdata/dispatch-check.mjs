@@ -48,7 +48,7 @@ const USAGE = [
   ['viz', '--bogus'], ['where', 'extra'], ['update', '--bogus'], ['update', '--force', '--force'],
 ]
 
-const PORTED = ['lanes', 'wait']
+const PORTED = ['lanes', 'inbox', 'wait']
 
 // A node that only records that it was started.
 const trip = join(scratch, 'tripped')
@@ -85,6 +85,27 @@ async function main() {
     assert.equal(node.status, 0, String(node.stderr))
     assert.deepEqual(run(binary, args, { env: { ...noNode, ...env } }), node, args.join(' '))
   }
+  // `inbox` reads its sources without Node, and takes the checkout's `.env.local` under what is exported.
+  const stubs = dir('stubs')
+  chmodSync(file(join(stubs, 'claude'), "#!/bin/sh\necho '[]'\n"), 0o755)
+  const inbox = { ...noNode, PATH: `${stubs}${delimiter}${noNode.PATH}${delimiter}/usr/bin${delimiter}/bin`, HOME: join(scratch, 'ported') }
+  const listed = run(binary, ['inbox', '--json'], { env: inbox })
+  assert.equal(listed.status, 0, String(listed.stderr))
+  assert.ok(JSON.parse(listed.stdout).sources.every((source) => source.readable), String(listed.stdout))
+  const settings = dir('settings')
+  file(join(settings, '.env.local'), 'DEVTEAM_INBOX_REMOTE_TIMEOUT_MS=0\n')
+  refusal(run(binary, ['inbox'], { env: { ...inbox, CREW_HOME: settings } }), 2, /DEVTEAM_INBOX_REMOTE_TIMEOUT_MS/)
+  assert.equal(run(binary, ['inbox'], { env: { ...inbox, CREW_HOME: settings, DEVTEAM_INBOX_REMOTE_TIMEOUT_MS: '5' } }).status, 0)
+  assert.match(String(run(binary, ['inbox'], { env: { ...inbox, CREW_HOME: join(scratch, 'absent') } }).stderr), /\.env\.local was not read: no crew home at .*absent/)
+  // A `claude` that cannot be run is not reported as missing.
+  const blocked = dir('blocked')
+  file(join(blocked, 'claude'), '')
+  const unrunnable = { ...inbox, PATH: `${blocked}${delimiter}${noNode.PATH}` }
+  const reported = run(binary, ['inbox', '--json'], { env: unrunnable })
+  const byNode = run(process.execPath, [join(checkout, 'bin/crew.mjs'), 'inbox', '--json'], { env: { ...unrunnable, CREW_HOME: checkout } })
+  const reasons = (out) => JSON.parse(out.stdout).sources.map((source) => source.reason)
+  assert.deepEqual(reasons(reported), reasons(byNode))
+  assert.match(String(reported.stdout), /could not run: EACCES/)
   assert.equal(existsSync(trip), false, 'a ported verb started node')
 
   // Arguments, cwd, environment, stdin, both outputs and the exit code pass through.

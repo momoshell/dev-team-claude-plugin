@@ -22,6 +22,8 @@ pub struct Read {
     pub rows: Vec<std.json.Value>
     pub skipped: u64
     pub error: Option<str>
+    /// The one-based file line of each row in `rows`.
+    pub lines: Vec<u64>
 }
 
 fn code(kind: std.sys.IoKind) -> str {
@@ -52,18 +54,23 @@ pub fn error_code(kind: std.sys.IoKind) -> str {
 /// outside the lane is not read.
 pub fn read(dir: str) -> Read needs { std.sys.Fs } {
     let path = std.path.join(dir, "task/journal.jsonl")
-    let out = Read { rows: [], skipped: 0, error: .None }
+    let out = Read { rows: [], skipped: 0, error: .None, lines: [] }
     try {
         if !crew.lane_core.within(dir, path) {
             let _ = std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?
             out.error = .Some("task journal resolves outside the lane")
             return out
         }
+        let number: u64 = 0
         for line in crew.lane_core.read_lossy(path)?.split("\n") {
+            number += 1
             if line.trim().is_empty() { continue }
             try {
                 let row = std.json.Value.parse(line)?
-                if row.is_object() { out.rows.push(row) } else { out.skipped += 1 }
+                if row.is_object() {
+                    out.rows.push(row)
+                    out.lines.push(number)
+                } else { out.skipped += 1 }
             } catch {
                 std.json.Bad { .. } => { out.skipped += 1 },
             }

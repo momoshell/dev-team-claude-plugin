@@ -1,4 +1,4 @@
-/// The helpers `crew lanes` and `crew wait` share, as `crew/lane-core.mjs` has them.
+/// The helpers `crew lanes`, `crew inbox` and `crew wait` share, as `crew/lane-core.mjs` has them.
 namespace crew.lane_core
 
 /// The largest integer JavaScript holds exactly.

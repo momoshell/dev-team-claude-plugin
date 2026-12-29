@@ -1,0 +1,241 @@
+namespace crew.inbox
+
+/// A lane under `home` whose journal is `rows`.
+fn put(home: str, lane: str, rows: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let task = "$home/.crew/dt-$lane/$lane/task"
+    std.sys.Fs.make_dir_all(task)?
+    std.sys.write_text("$task/../crew.json", r#"{"members":{"planner":{"agent":"pi"}}}"#)?
+    std.sys.write_text("$task/lean.json", "{\"id\":\"$lane\",\"cwd\":\"/work/dt-$lane\"}")?
+    std.sys.write_text("$task/journal.jsonl", "${std.text.join(rows, "\n")}\n")?
+}
+
+/// Lanes, a `claude` stub and CI learning that reach each group of the output.
+fn world(home: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let open = r#"{"event":"stage-start","stage":"build","at":1}"#
+    put(home, "asks", [open.clone(), r#"{"event":"verdict","status":"stopped","reason":"escalate","at":2,"observation":{"question":"Which port é?","envelope":{"summary":"blocked"}}}"#].to_vec())?
+    put(home, "runs", [open.clone()].to_vec())?
+    put(home, "ready", [r#"{"event":"finish-ready","at":"2026-12-01T00:00:00.000Z"}"#].to_vec())?
+    put(home, "done", [r#"{"event":"pr","pr":{"url":"https://github.com/o/r/pull/7"}}"#].to_vec())?
+    put(home, "nopr", [r#"{"event":"verdict","status":"done"}"#].to_vec())?
+    put(home, "back", [r#"{"event":"finish-ready"}"#, r#"{"event":"finish-decision","choice":"return"}"#].to_vec())?
+    put(home, "broken", [open.clone(), "nonsense"].to_vec())?
+    std.sys.Fs.remove("$home/.crew/dt-broken/broken/task/journal.jsonl")?
+    std.sys.Fs.make_dir_all("$home/.crew/dt-new/new")?
+    put(home, "torn", [open.clone(), "nonsense"].to_vec())?
+    // A live run asked to pause, deaths with and without an earlier result, and a start that launched nothing.
+    let me = std.sys.Process.pid()
+    let later = "999999999 4102444800000\n"
+    put(home, "paused", [open.clone()].to_vec())?
+    let ask = "$home/.crew/dt-paused/paused/task/pause-00000000-0000-0000-0000-000000000000"
+    std.sys.Fs.make_dir_all(ask)?
+    std.sys.write_text("$ask/invocation.json", "{\"pid\":$me}")?
+    std.sys.write_text("$ask/request", "")?
+    std.sys.write_text("$home/.crew/dt-paused/paused/task/run.pid", "$me\n")?
+    put(home, "died", [open.clone()].to_vec())?
+    std.sys.write_text("$home/.crew/dt-died/died/task/run.pid", later)?
+    put(home, "again", [r#"{"event":"verdict","status":"done","at":3}"#].to_vec())?
+    std.sys.write_text("$home/.crew/dt-again/again/task/run.pid", later)?
+    put(home, "dropped", [r#"{"event":"finish-ready","at":"2026-12-01T00:00:00.000Z"}"#, r#"{"event":"finish-decision","choice":"abandon","at":"2026-12-01T00:00:01.000Z"}"#].to_vec())?
+    std.sys.write_text("$home/.crew/dt-dropped/dropped/task/run.pid", later)?
+    put(home, "never", [r#"{"event":"start-locator","lane":"never","pid":999999999,"startedAt":1}"#].to_vec())?
+    put(home, "brief", [open.clone(), r#"{"event":"verdict","status":"stopped","observation":{"envelope":{"summary":"only a summary"}}}"#].to_vec())?
+    put(home, "bare", [open.clone(), r#"{"event":"verdict","status":"stopped"}"#].to_vec())?
+    // Two lanes in one worktree, so a session there cannot be placed.
+    for lane in ["left", "right"] {
+        put(home, lane, [open.clone()].to_vec())?
+        std.sys.write_text("$home/.crew/dt-$lane/$lane/task/lean.json", "{\"id\":\"$lane\",\"cwd\":\"/work/shared\"}")?
+    }
+    std.sys.Fs.make_dir_all("$home/bin")?
+    std.sys.write_text("$home/sessions.json", r#"[{"kind":"interactive","status":"busy","sessionId":"both","cwd":"/work/shared"},{"kind":"interactive","status":"waiting","sessionId":"a b/c","waitingFor":"permission","cwd":"/tmp/x","startedAt":5},{"kind":"interactive","status":"busy","pid":7,"cwd":"/work/dt-runs"},{"kind":"background","state":"blocked","id":"bg","name":"night"},{"kind":"interactive","status":"idle","cwd":"/tmp/crew-proof-abc123/base"},{"state":"odd","status":"new","cwd":"/tmp/y"},{"kind":"interactive","status":"busy","sessionId":"twin"},{"kind":"interactive","status":"idle","sessionId":"twin"}]"#)?
+    std.sys.write_text("$home/bin/claude", "#!/bin/sh\ncat \"$home/sessions.json\"\n")?
+    let mode = std.sys.command("chmod")
+    std.sys.arg(mut mode, "755")
+    std.sys.arg(mut mode, "$home/bin/claude")
+    let _ = std.sys.Process.run_status(mode)?
+    let project = "$home/.crew/projects/github.com/o/r"
+    std.sys.Fs.make_dir_all(project)?
+    std.sys.write_text("$project/project.json", r#"{"suiteGate":"ci"}"#)?
+    let seen = r#"{"workflow":"ci","jobName":"test","step":"run","tests":null,"seconds":12,"command":"npm test","lane":"#
+    std.sys.write_text("$project/ci-learning.json", "{\"version\":1,\"observations\":[$seen\"a\"},$seen\"b\"}],\"dismissed\":{}}")?
+    let bare = "$home/.crew/projects/github.com/o/s"
+    std.sys.Fs.make_dir_all(bare)?
+    std.sys.write_text("$bare/project.json", r#"{"suiteGate":"ci"}"#)?
+    let unrun = r#"{"workflow":"ci","jobName":"lint","step":"run","tests":null,"seconds":null,"command":null,"commandReason":"log-not-read","lane":"#
+    std.sys.write_text("$bare/ci-learning.json", "{\"version\":1,\"observations\":[$unrun\"a\"},$unrun\"b\"}],\"dismissed\":{}}")?
+}
+
+fn pairs(home: str, remotes: str) -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = []
+    for (key, value) in std.sys.Env.vars() {
+        // `CREW_HOME` would run the Node verbs of another checkout.
+        if key == "PATH" { env.push("PATH=$home/bin:$value") } else if key != "HOME" && key != "CREW_HOME" && !key.starts_with("DEVTEAM_") { env.push("$key=$value") }
+    }
+    env.push("HOME=$home")
+    env.push("DEVTEAM_VIZ_REMOTES=$remotes")
+    env.push("DEVTEAM_INBOX_REMOTE_TIMEOUT_MS=2000")
+    env
+}
+
+/// Starts the loopback peers and returns the setting that names them.
+pub fn peers(log: str, names: str, mut into: std.bytes.Bytes) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("node")
+    std.sys.arg(mut cmd, "testdata/inbox-fixture.mjs")
+    std.sys.arg(mut cmd, log)
+    std.sys.arg(mut cmd, names)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })?
+    errdefer std.sys.IoChild.abort(move child)
+    loop {
+        if std.sys.IoChild.read_stdout_within(mut child, mut into, 20000000000)? == 0 { break }
+        if std.sys.decode_utf8_lossy(into.view_of().to_vec()).contains("\n") { break }
+    }
+    child
+}
+
+fn node(env: Vec<str>, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("node")
+    std.sys.arg(mut cmd, "../bin/crew.mjs")
+    std.sys.arg(mut cmd, "inbox")
+    for arg in args {
+        std.sys.arg(mut cmd, arg)
+    }
+    cmd.env = .Some(env.clone())
+    std.sys.Process.run_status(cmd)?
+}
+
+fn setup(env: Vec<str>) -> crew.inbox.Setup needs { std.sys.Clock } {
+    let home = ""
+    for pair in env {
+        if pair.starts_with("HOME=") { home = pair[5..pair.len()].clone() }
+    }
+    crew.inbox.Setup { home, env: env.clone(), claude_timeout_ms: 2000, started_at: std.sys.Clock.wall().ns / 1000000 }
+}
+
+/// Asserts that the Blood verb, run with `with`, does what Node did.
+fn matches(expected: std.sys.Output, with: crew.inbox.Setup, args: Vec<str>)
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Stdio.CaptureControl, crew.run_pid.ProbeIo }
+fails { std.Malformed } {
+    std.sys.Stdio.CaptureControl.clear_stdout()
+    std.sys.Stdio.CaptureControl.clear_stderr()
+    let code = crew.inbox.run_with(with, args)
+    assert expected.status is .Code
+    if expected.status is .Code { code: want } { assert code == want }
+    assert std.sys.Stdio.CaptureControl.stdout_text()? == expected.stdout
+    assert std.sys.Stdio.CaptureControl.stderr_text()? == expected.stderr
+}
+
+/// Runs the Node verb and the Blood verb with the same settings and asserts the same outcome.
+pub fn same(env: Vec<str>, args: Vec<str>)
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Stdio.CaptureControl, crew.run_pid.ProbeIo }
+fails { std.sys.IoError, std.Malformed } {
+    matches(node(env, args)?, setup(env), args)?
+}
+
+/// `--json` with a 100 ms `claude` deadline in both runtimes, which Node takes only as a dependency of `main`.
+fn same_deadline(env: Vec<str>)
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Stdio.CaptureControl, crew.run_pid.ProbeIo }
+fails { std.sys.IoError, std.Malformed } {
+    let cmd = std.sys.command("node")
+    std.sys.arg(mut cmd, "--input-type=module")
+    std.sys.arg(mut cmd, "-e")
+    std.sys.arg(mut cmd, "import { createClaudeReader, main } from '../crew/inbox.mjs'; process.exitCode = await main(['--json'], { readSessions: createClaudeReader({ timeoutMs: 100 }) })")
+    cmd.env = .Some(env.clone())
+    let with = setup(env)
+    with.claude_timeout_ms = 100
+    matches(std.sys.Process.run_status(cmd)?, with, ["--json"].to_vec())?
+}
+
+/// Whether the last Blood run printed `text`.
+fn printed(text: str) -> bool needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    std.sys.Stdio.CaptureControl.stdout_text()?.contains(text)
+}
+
+test "crew inbox matches Node on synthetic sources" {
+    let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
+    defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
+    let home = std.test.TempDir.path(dir).clone()
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Stdio.Capture, crew.run_pid.ProbeIo.Live } {
+        let alone = pairs(home, "")
+        world(home)?
+        let none: Vec<str> = []
+        same(alone, none)?
+        same(alone, ["--all"].to_vec())?
+        assert printed("journal has 1 unreadable rows")?
+        assert printed("no command recorded (log-not-read)")?
+        same(alone, ["--all", "--json"].to_vec())?
+        same(alone, ["--bogus"].to_vec())?
+        same(alone, ["snooze", ".local:lane:asks", "0m"].to_vec())?
+        same(alone, ["snooze", ".local:lane:runs", "1h"].to_vec())?
+        same(alone, ["snooze", "hall:lane:far", "1h"].to_vec())?
+        same(alone, ["unsnooze", ".local:lane:asks"].to_vec())?
+        same(pairs(home, "x=http://example.com"), ["--json"].to_vec())?
+        let line = std.bytes.Bytes.new()
+        let server = peers("$home/requests", "hall,gone", mut line)?
+        defer std.sys.IoChild.abort(move server)
+        let env = pairs(home, std.sys.decode_utf8_lossy(line.view_of().to_vec()).trim().clone())
+        same(env, ["--all"].to_vec())?
+        same(env, ["--all", "--json"].to_vec())?
+        // Each runtime reads the entries the other wrote, so the IDs and signatures agree.
+        for id in [".local:lane:asks", ".local:session:a%20b%2Fc", "hall:lane:far"] {
+            assert node(env, ["snooze", id.clone(), "1h"].to_vec())?.status is .Code { code: 0 }
+        }
+        same(env, ["--all"].to_vec())?
+        same(env, ["--all", "--json"].to_vec())?
+        assert crew.inbox.run_with(setup(env), ["unsnooze", ".local:lane:asks"].to_vec()) == 0
+        assert crew.inbox.run_with(setup(env), ["snooze", ".local:lane:asks", "1d"].to_vec()) == 0
+        same(env, ["--json"].to_vec())?
+        std.sys.write_text("$home/.crew/inbox-snoozes.json", r#"{"version":1,"snoozes":{".local:lane:asks":{"signature":"x","until":1}}}"#)?
+        same(env, ["--all", "--json"].to_vec())?
+        std.sys.write_text("$home/.crew/inbox-snoozes.json", r#"{"version":2}"#)?
+        same(env, ["--all"].to_vec())?
+        same(env, ["unsnooze", ".local:lane:asks"].to_vec())?
+        std.sys.Fs.remove("$home/.crew/inbox-snoozes.json")?
+        // A CI record that cannot be read, and a session that may be the seat of a lane with an unread worktree.
+        let bad = "$home/.crew/projects/github.com/o/t"
+        std.sys.Fs.make_dir_all(bad)?
+        std.sys.write_text("$bad/project.json", r#"{"suiteGate":"ci"}"#)?
+        std.sys.write_text("$bad/ci-learning.json", r#"{"version":2}"#)?
+        std.sys.write_text("$home/sessions.json", r#"[{"kind":"interactive","status":"busy","cwd":"/work/dt-new"}]"#)?
+        same(env, ["--all"].to_vec())?
+        assert printed("Unread: .local CI learning o/t: ")?
+        assert printed("may be crew seats")?
+        same(env, ["--json"].to_vec())?
+        // A home with nothing in it, first with every source read and then without the sessions.
+        let empty = "$home/empty"
+        std.sys.Fs.make_dir_all("$empty/bin")?
+        let quiet = pairs(empty, "")
+        for (stub, line) in [("echo '[]'", "Nothing needs you."), ("exit 3", "No item found that needs you in what could be read")] {
+            std.sys.write_text("$empty/bin/claude", "#!/bin/sh\n$stub\n")?
+            let mode = std.sys.command("chmod")
+            std.sys.arg(mut mode, "755")
+            std.sys.arg(mut mode, "$empty/bin/claude")
+            let _ = std.sys.Process.run_status(mode)?
+            same(quiet, ["--all"].to_vec())?
+            assert printed(line)?
+        }
+        std.sys.write_text("$home/bin/claude", "#!/bin/sh\nexec sleep 0.5\n")?
+        same_deadline(env)?
+        assert printed("did not answer within 0.1 seconds")?
+        for stub in ["exit 3", "echo nonsense", "head -c 1100000 /dev/zero"] {
+            std.sys.write_text("$home/bin/claude", "#!/bin/sh\n$stub\n")?
+            same(env, ["--json"].to_vec())?
+        }
+    }
+}
+
+test "crew inbox reads the configured peers without redirects" {
+    let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
+    defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
+    let home = std.test.TempDir.path(dir).clone()
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Stdio.Capture, crew.run_pid.ProbeIo.Live } {
+        world(home)?
+        let line = std.bytes.Bytes.new()
+        let server = peers("$home/requests", "hall,mute,moved,old,other,chunked,big,cut,junk,sick", mut line)?
+        defer std.sys.IoChild.abort(move server)
+        let env = pairs(home, std.sys.decode_utf8_lossy(line.view_of().to_vec()).trim().clone())
+        same(env, ["--all", "--json"].to_vec())?
+        let log = std.sys.Fs.read_text("$home/requests")?
+        // One request from each runtime for each peer, and none to where `moved` points.
+        assert log.lines().len() == 20
+        assert !log.contains("trap")
+    }
+}

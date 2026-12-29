@@ -193,6 +193,15 @@ pub fn current(pid: u64) -> Identity needs { ProbeIo } {
     .Known { boot: trimmed, ticks }
 }
 
+/// The `run.pid` text of this process, for a claim file.
+pub fn own_record(pid: u64, started_at: i64) -> str needs { ProbeIo } {
+    let identity = ""
+    if ProbeIo.platform() is .Linux {
+        identity = if current(pid) is .Known { boot, ticks } { " linux=$boot:$ticks" } else { " linux=unknown" }
+    }
+    "$pid $started_at$identity\n"
+}
+
 /// Milliseconds since the epoch of `lstart` in the C locale and UTC, as `Mon Dec 29 10:11:12 2026`.
 fn lstart_ms(text: str) -> Option<i64> {
     let parts: Vec<str> = []

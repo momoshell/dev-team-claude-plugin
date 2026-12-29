@@ -48,7 +48,7 @@ const USAGE = [
   ['viz', '--bogus'], ['where', 'extra'], ['update', '--bogus'], ['update', '--force', '--force'],
 ]
 
-const PORTED = ['lanes', 'wait']
+const PORTED = ['pause', 'lanes', 'wait']
 
 // A node that only records that it was started.
 const trip = join(scratch, 'tripped')
@@ -85,6 +85,20 @@ async function main() {
     assert.equal(node.status, 0, String(node.stderr))
     assert.deepEqual(run(binary, args, { env: { ...noNode, ...env } }), node, args.join(' '))
   }
+  // A pause of a lane this process stands for, which Node's listing then shows.
+  const live = dir('paused', '.crew', 'dt-one', 'one', 'task')
+  file(join(live, '..', 'crew.json'), '{"members":{"planner":{"agent":"pi"}}}')
+  file(join(live, 'lean.json'), '{"id":"one"}')
+  file(join(live, 'journal.jsonl'), '{"event":"stage-start","stage":"build"}\n')
+  file(join(live, 'run.pid'), `${process.pid}\n`)
+  const invocation = dir('paused', '.crew', 'dt-one', 'one', 'task', 'pause-00000000-0000-0000-0000-000000000000')
+  file(join(invocation, 'invocation.json'), JSON.stringify({ pid: process.pid }))
+  const paused = { HOME: join(scratch, 'paused') }
+  const asked = run(binary, ['pause', 'one'], { env: { ...noNode, ...paused } })
+  assert.equal(asked.status, 0, String(asked.stderr))
+  assert.match(readFileSync(join(invocation, 'request'), 'utf8'), /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z\n$/)
+  assert.deepEqual(run(process.execPath, [join(checkout, 'bin/crew.mjs'), 'pause', 'one'], { env: paused }), asked)
+  assert.match(String(run(process.execPath, [join(checkout, 'bin/crew.mjs'), 'lanes'], { env: paused }).stdout), /\(pause requested\)/)
   assert.equal(existsSync(trip), false, 'a ported verb started node')
 
   // Arguments, cwd, environment, stdin, both outputs and the exit code pass through.

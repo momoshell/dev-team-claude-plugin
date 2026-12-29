@@ -1,0 +1,418 @@
+namespace crew.seat_protocol
+
+/// A value written with single quotes, so the cases stay readable.
+fn j(text: str) -> std.json.Value {
+    crew.show_json.parse_seat(text.replace("'", "\"")) catch { crew.show_json.Bad { .. } => std.json.Value.Null }
+}
+
+fn roles_all() -> Vec<str> {
+    ["lead", "planner", "builder", "reviewer", "tech-lead"].to_vec()
+}
+
+/// The valid `details` of a role, as an object body.
+fn body(role: str) -> str {
+    if role == "planner" { return "'subject':'fix(crew): name the lane change','plan_path':'/task/plan.md','tests':[],'files_in_scope':['lib.mjs']" }
+    if role == "builder" { return "'summary':'Implemented the change.'" }
+    if role == "lead" { return "'decision':'accept'" }
+    "'verdict':'pass','findings':[],'quality':[],'requirements':[{'requirement':'build it','status':'met','evidence':'read it'}],'failure_modes':[],'coverage':{'read':['lib.mjs'],'complete':true}"
+}
+
+fn envelope(role: str, status: str, details: std.json.Value) -> std.json.Value {
+    let all = crew.seat_value.entries(j("{'role':'$role','id':'d1','status':'$status','summary':'Completed.'}"))
+    all.push(("details", details.clone()))
+    crew.record_json.object(all)
+}
+
+fn seed(role: str, status: str) -> std.json.Value {
+    envelope(role, status, j("{${body(role)}}"))
+}
+
+/// The seed of `role` with each key of `changes` set in its details.
+fn with(role: str, changes: str) -> std.json.Value {
+    let details = crew.seat_value.entries(j("{${body(role)}}"))
+    for (key, value) in crew.seat_value.entries(j(changes)) { crew.record_json.put(mut details, key, value) }
+    envelope(role, "done", crew.record_json.object(details))
+}
+
+/// The seed of `role` without one details key.
+fn missing(role: str, drop: str) -> std.json.Value {
+    let details = without(crew.seat_value.entries(j("{${body(role)}}")), drop)
+    envelope(role, "done", crew.record_json.object(details))
+}
+
+fn defects(role: str, v: std.json.Value) -> str {
+    std.text.join(validate(role, v, options()).defects, "\n")
+}
+
+fn archived() -> Options {
+    let o = options()
+    o.archived = true
+    o
+}
+
+fn archived_defects(role: str, v: std.json.Value) -> str {
+    std.text.join(validate(role, v, archived()).defects, "\n")
+}
+
+fn finding(extra: str) -> str {
+    let all = crew.seat_value.entries(j("{'id':'RV1-1','severity':'should-fix','location':'crew/protocols.mjs:1','summary':'Malformed input is accepted.'}"))
+    for (key, value) in crew.seat_value.entries(j("{$extra}")) { crew.record_json.put(mut all, key, value) }
+    crew.record_json.encode(crew.record_json.object(all), 0).replace("\"", "'")
+}
+
+fn review(role: str, verdict: str, findings: str) -> std.json.Value {
+    with(role, "{'verdict':'$verdict','findings':[$findings]}")
+}
+
+fn numbered(prefix: str, count: u64, severity: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..count { out.push(finding("'id':'$prefix$i','severity':'$severity','trigger':'x'")) }
+    out
+}
+
+test "P2 non-done decision seats sanitize placeholder and extra details" {
+    let cases: Vec<(str, str, str)> = [
+        ("planner", "'gap':'Missing rules','files_in_scope':[],'validation_lane':'','tests':[]", "'subject':'fix(crew): name the lane change','plan_path':'/task/missing.md'"),
+        ("planner", "'subject':'unrelated subject','judge':'two\\nlines'", "'tests':[{'file':'lib.test.mjs','title':'works'}],'files_in_scope':['lib.mjs'],'validation_lane':'node --test'"),
+        ("reviewer", "'decision':'accept','verdict':'maybe','findings':[${finding("'severity':'invalid'")}],'requirements':{},'coverage':{}", "'findings_omitted':0"),
+        ("tech-lead", "'findings':[${finding("'disposition':'auto-fix'")}],'closed':[{}],'failure_modes':[]", "'verdict':'changes-needed'"),
+        ("lead", "'section':'rules','notes':'blocked','target':'reviewer','instructions':''", "'decision':'escalate'"),
+        ("lead", "'target':''", "'decision':'bounce'")
+    ].to_vec()
+    for (role, discarded, kept) in cases {
+        for status in ["insufficient", "escalate"].to_vec() {
+            let value = envelope(role, status, j("{$discarded,$kept,'question':'Which rule applies?'}"))
+            let before = crew.record_json.encode(value, 0)
+            let o = options()
+            o.prior = j("['R1']")
+            let result = validate(role, value, o)
+            assert result.defects.len() == 0
+            let held = crew.seat_value.entries(crew.seat_value.at(result.envelope, "details"))
+            assert held.len() == crew.seat_value.entries(j("{$kept}")).len() + 1
+            assert (result.dropped.clone() ?? []).len() == crew.seat_value.entries(j("{$discarded}")).len()
+            assert crew.record_json.encode(value, 0) == before
+        }
+    }
+}
+
+test "P2 non-done decision seats discard invalid questions but require lead decisions" {
+    for role in ["planner", "reviewer", "tech-lead", "lead"].to_vec() {
+        let decision = if role == "lead" { "'decision':'escalate'," } else { "" }
+        for bad in ["''", "null", "1", "[]", "{}"].to_vec() {
+            let result = validate(role, envelope(role, "escalate", j("{$decision'question':$bad}")), options())
+            assert result.defects.len() == 0
+            assert std.text.join(result.dropped.clone() ?? [], ",") == "question"
+        }
+        for good in ["' '", "'Which way?'"].to_vec() {
+            let result = validate(role, envelope(role, "insufficient", j("{$decision'question':$good}")), options())
+            assert (result.dropped.clone() ?? []).len() == 0
+        }
+    }
+    for decision in ["", "'decision':'',", "'decision':null,", "'decision':'maybe',"].to_vec() {
+        let result = validate("lead", envelope("lead", "escalate", j("{$decision'notes':'blocked'}")), options())
+        assert std.text.join(result.dropped.clone() ?? [], ",") == "notes"
+        assert result.defects.len() == 1
+        assert result.defects[0].starts_with("details.decision ")
+    }
+}
+
+test "P2 a done planner return requires files_in_scope unless archived" {
+    assert defects("planner", missing("planner", "files_in_scope")).contains("details.files_in_scope is required")
+    assert archived_defects("planner", missing("planner", "files_in_scope")) == ""
+}
+
+test "P2 accepts every role and status without mutating the input, keeping strict returns identical" {
+    for role in roles_all() {
+        for status in ["done", "insufficient", "escalate"].to_vec() {
+            let value = seed(role, status)
+            let result = validate(role, value, options())
+            assert result.defects.len() == 0
+            if role == "builder" || status == "done" {
+                assert crew.record_json.encode(result.envelope, 0) == crew.record_json.encode(value, 0)
+                assert defects(role, with(role, "{'extra':'blocked','question':''}")).contains("details.")
+            }
+        }
+    }
+    for decision in ["'accept'", "'escalate'", "'bounce','target':'builder'"].to_vec() { assert defects("lead", envelope("lead", "done", j("{'decision':$decision}"))) == "" }
+    for role in ["reviewer", "tech-lead"].to_vec() {
+        assert defects(role, review(role, "changes-needed", finding("'severity':'must-fix','trigger':'input'"))) == ""
+        assert defects(role, review(role, "pass", "")) == ""
+    }
+}
+
+test "lead details accept a nonempty instructions field for the bounced seat" {
+    for target in ["builder", "planner"].to_vec() {
+        assert defects("lead", with("lead", "{'decision':'bounce','target':'$target','instructions':'fix R1'}")) == ""
+        for bad in ["''", "3"].to_vec() { assert defects("lead", with("lead", "{'decision':'bounce','target':'$target','instructions':$bad}")) == "details.instructions is a nonempty string" }
+    }
+}
+
+test "P2 planner details require tests, a list of {file, title}, except on an archived return" {
+    assert defects("planner", missing("planner", "tests")).contains("details.tests")
+    assert archived_defects("planner", missing("planner", "tests")) == ""
+    for bad in ["null", "{}", "[{'file':'','title':'x'}]", "[{'file':'x','title':''}]", "[{'file':'x','title':'y','extra':1}]"].to_vec() {
+        assert defects("planner", with("planner", "{'tests':$bad}")).contains("details.tests")
+        assert archived_defects("planner", with("planner", "{'tests':$bad}")).contains("details.tests")
+    }
+    assert defects("planner", seed("planner", "done")) == ""
+    assert archived_defects("planner", missing("planner", "subject")).contains("details.subject")
+}
+
+test "P2 a named test may list support files, a nonempty list of nonempty strings" {
+    for role in ["builder", "planner"].to_vec() {
+        for good in ["{'file':'x','title':'y'}", "{'file':'x','title':'y','support':['fixture.json']}"].to_vec() { assert defects(role, with(role, "{'tests':[$good]}")) == "" }
+        for bad in ["'extra':1", "'support':[]", "'support':'x'", "'support':['']", "'support':null"].to_vec() { assert defects(role, with(role, "{'tests':[{'file':'x','title':'y',$bad}]}")).contains("details.tests") }
+    }
+}
+
+test "P2 a lead bounce names its target, builder or planner, and any escalate may carry a question" {
+    for bad in ["", ",'target':''", ",'target':'reviewer'", ",'target':null"].to_vec() { assert defects("lead", envelope("lead", "done", j("{'decision':'bounce'$bad}"))).contains("details.target") }
+    for target in ["builder", "planner"].to_vec() { assert defects("lead", with("lead", "{'decision':'bounce','target':'$target'}")) == "" }
+    for role in roles_all() {
+        assert defects(role, with(role, "{'question':'Which decision?'}")) == ""
+        for bad in ["''", "null", "1"].to_vec() { assert defects(role, with(role, "{'question':$bad}")).contains("details.question") }
+    }
+}
+
+test "P2 refuses a status outside done, insufficient, escalate" {
+    for status in ["blocked", "ok", ""].to_vec() { assert defects("builder", seed("builder", status)).contains("status") }
+    for raw in ["null", "4"].to_vec() { assert defects("builder", j("{'role':'builder','id':'d1','status':$raw,'summary':'s','details':{'summary':'s'}}")).contains("status") }
+}
+
+test "P2 refuses a role that is not the expected one" {
+    assert defects("builder", seed("planner", "done")).contains("role must match")
+    assert defects("scout", seed("builder", "done")).contains("role")
+    let other = j("{'role':'scout','id':'d1','status':'done','summary':'s','details':{}}")
+    assert defects("scout", other).starts_with("role is one of")
+    let result = validate("__proto__", seed("builder", "done"), options())
+    assert crew.seat_value.is_text(crew.seat_value.at(result.envelope, "id"), "d1")
+}
+
+test "P2 planner details need no acceptance and may carry a one-line judge reason (PD3)" {
+    assert defects("planner", seed("planner", "done")) == ""
+    assert defects("planner", with("planner", "{'judge':'touches crew/loop.mjs'}")) == ""
+    for judge in ["''", "'a\\nb'", "5"].to_vec() { assert defects("planner", with("planner", "{'judge':$judge}")).contains("details.judge") }
+}
+
+test "P2 planner details may carry the context its builder arms read, and refuse it malformed" {
+    assert defects("planner", with("planner", "{'files_in_scope':['crew/a.mjs'],'validation_lane':'node --test crew/a.test.mjs'}")) == ""
+    assert defects("planner", seed("planner", "done")) == ""
+    let cases: Vec<(str, str)> = [("files_in_scope", "[]"), ("files_in_scope", "'a.mjs'"), ("files_in_scope", "['a.mjs','']"), ("files_in_scope", "[3]"), ("validation_lane", "''"), ("validation_lane", "5")].to_vec()
+    for (key, bad) in cases {
+        let found = validate("planner", with("planner", "{'$key':$bad}"), options()).defects
+        assert found.len() == 1
+        assert found[0].starts_with("details.$key")
+    }
+    for role in ["lead", "builder", "reviewer", "tech-lead"].to_vec() { assert defects(role, with(role, "{'files_in_scope':['a.mjs']}")).contains("details.files_in_scope is not a field") }
+}
+
+test "P2 planner subject is a conventional-commit subject of at most 72 characters" {
+    let accepted: Vec<str> = ["fix: x", "feat!: breaking change", "fix(crew)!: scoped breaking", "fix(a.b_c/d-e): scoped", "fix: ${"x".repeat(67)}", "fix: two  spaces inside"].to_vec()
+    for kind in subject_types() { accepted.push("$kind(crew): measured change") }
+    for one in accepted { assert defects("planner", with("planner", "{'subject':'$one'}")) == "" }
+    let refused: Vec<str> = ["''", "'plain summary'", "'unknown: summary'", "'Fix: capital type'", "'fix:'", "'fix: '", "'fix:summary'", "'fix : summary'", "'fix(): summary'", "'fix(-a): summary'", "'fix(a b): summary'", "'fix(a)(b): summary'", "'fix: summary '", "'fix:  leading space'", "' fix: summary'", "'fix: summary\\nnext'", "'fix: summary\\u0000'", "'fix: x\\ty'", "'fix: x\\u007f'", "'fix: ${"x".repeat(68)}'", "null", "7", "['fix: x']", "{'subject':'fix: x'}"].to_vec()
+    for one in refused { assert defects("planner", with("planner", "{'subject':$one}")).contains("details.subject ") }
+}
+
+test "P2 a refused subject names every accepted type" {
+    for role in ["planner", "builder"].to_vec() {
+        assert defects(role, with(role, "{'subject':'build(deps): bump undici'}")).contains("type one of chore, ci, crew, docs, feat, fix, merge, perf, refactor, revert, spike, test, wip, workflow")
+    }
+}
+
+test "legacy planner fields are accepted only from an archived return" {
+    let planner = with("planner", "{'acceptance':null,'gate_path':null,'gate_cmd':4,'mutations':'legacy'}")
+    for key in ["acceptance", "gate_path", "gate_cmd", "mutations"].to_vec() { assert defects("planner", planner).contains("details.$key is not a field of planner details") }
+    assert archived_defects("planner", planner) == ""
+    assert defects("builder", with("builder", "{'mutations':[]}")).contains("details.mutations is not a field")
+}
+
+test "P2 refuses a verdict or decision outside the closed lists" {
+    for role in ["reviewer", "tech-lead"].to_vec() { assert defects(role, review(role, "approved", "")).contains("details.verdict") }
+    assert defects("lead", with("lead", "{'decision':'retry'}")).contains("details.decision")
+    assert defects("builder", with("builder", "{'summary':''}")).contains("details.summary")
+}
+
+test "P2 refuses unknown top-level fields, including a parsed __proto__" {
+    for key in ["surprise", "assignment_id", "__proto__"].to_vec() {
+        assert defects("builder", j("{'role':'builder','id':'d1','status':'done','summary':'s','details':{'summary':'s'},'$key':true}")).contains("unknown field $key")
+    }
+}
+
+test "P2 malformed roots and common fields are refused without throwing" {
+    for role in roles_all() {
+        for input in ["null", "[]", "'json'", "7"].to_vec() {
+            let result = validate(role, j(input), options())
+            assert encode(result) == "{\"envelope\":null,\"defects\":[\"envelope is a JSON object\"]}"
+        }
+        for status in ["done", "insufficient", "escalate"].to_vec() {
+            let all = crew.seat_value.entries(seed(role, status))
+            for key in ["role", "id", "status", "summary", "details"].to_vec() { assert defects(role, crew.record_json.object(without(all, key))).contains("missing field $key") }
+            for key in ["id", "summary"].to_vec() {
+                for bad in ["''", "null", "5", "[]"].to_vec() {
+                    let changed = crew.seat_value.entries(seed(role, status))
+                    crew.record_json.put(mut changed, key, j(bad))
+                    assert defects(role, crew.record_json.object(changed)).contains(key)
+                }
+            }
+            for bad in ["null", "[]", "'details'", "5"].to_vec() { assert defects(role, envelope(role, status, j(bad))).contains("details is an object") }
+        }
+    }
+    assert validate("builder", j("{'role':'builder','id':'','status':'blocked','summary':'','details':{'summary':'s'}}"), options()).defects.len() >= 3
+}
+
+test "P2 role details are exactly the listed keys" {
+    for role in roles_all() {
+        for (key, _) in crew.seat_value.entries(j("{${body(role)}}")) { assert defects(role, missing(role, key)).contains("details.$key is required") }
+        assert defects(role, with(role, "{'surprise':true}")).contains("details.surprise is not a field")
+    }
+}
+
+test "P2 typed findings are accepted in every documented form" {
+    for role in ["reviewer", "tech-lead"].to_vec() {
+        for extra in ["", "'disposition':'no-op'", "'disposition':'ask-user'", "'disposition':'auto-fix','patch':'--- a/x'"].to_vec() { assert defects(role, review(role, "pass", finding(extra))) == "" }
+        for severity in severities() {
+            let verdict = if severity == "must-fix" { "changes-needed" } else { "pass" }
+            assert defects(role, review(role, verdict, finding("'severity':'$severity','trigger':'input'"))) == ""
+        }
+    }
+}
+
+test "P2 a changes-needed with only should-fix or consider findings is refused for reviewer and tech-lead" {
+    let want = "details.verdict is changes-needed but no finding is must-fix"
+    for role in ["reviewer", "tech-lead"].to_vec() {
+        let consider = finding("'severity':'consider'")
+        for list in [finding(""), consider, "", "$consider,${finding("'id':'RV1-2'")}"].to_vec() { assert defects(role, review(role, "changes-needed", list)) == want }
+        assert defects(role, review(role, "changes-needed", finding("'severity':'must-fix','trigger':'input'"))) == ""
+        assert archived_defects(role, review(role, "changes-needed", "")) == ""
+        for status in ["escalate", "insufficient"].to_vec() { assert defects(role, envelope(role, status, j("{'verdict':'changes-needed','findings':[]}"))) == "" }
+    }
+}
+
+test "P2 typed findings are refused by nested path" {
+    for role in ["reviewer", "tech-lead"].to_vec() {
+        let cases: Vec<(str, str)> = [
+            ("'x',null,[]", "details.findings[0] is an object"),
+            (finding("'severity':'critical'"), "details.findings[0].severity"),
+            (finding("'disposition':'apply'"), "details.findings[0].disposition"),
+            (finding("'id':'../escape'"), "details.findings[0].id"),
+            (finding("'id':'${"a".repeat(65)}'"), "details.findings[0].id"),
+            ("${finding("")},${finding("")}", "details.findings[1].id repeats"),
+            (finding("'location':''"), "details.findings[0].location"),
+            (finding("'summary':''"), "details.findings[0].summary"),
+            (finding("'disposition':'auto-fix'"), "details.findings[0].patch is required"),
+            (finding("'disposition':'auto-fix','patch':''"), "details.findings[0].patch"),
+            (finding("'disposition':'no-op','patch':'diff'"), "details.findings[0].patch is only allowed"),
+            (finding("'patch':'diff'"), "details.findings[0].patch is only allowed"),
+            (finding("'surprise':true"), "details.findings[0].surprise"),
+            ("${finding("")},${finding("'id':'ok','severity':'bad'")}", "details.findings[1].severity")
+        ].to_vec()
+        for (list, needle) in cases { assert defects(role, review(role, "changes-needed", list)).contains(needle) }
+        for bad in ["null", "{}"].to_vec() { assert defects(role, with(role, "{'findings':$bad}")).contains("details.findings") }
+        for key in ["id", "severity", "location", "summary"].to_vec() {
+            let entry = crew.record_json.object(without(crew.seat_value.entries(j(finding(""))), key))
+            assert defects(role, review(role, "changes-needed", crew.record_json.encode(entry, 0).replace("\"", "'"))).contains("details.findings[0].$key is required")
+        }
+        assert defects(role, review(role, "pass", finding("'severity':'must-fix'"))).contains("details.verdict is pass")
+    }
+}
+
+// The open-finding bookkeeping of the Node case (`mergeReviewFindings`) stays in Node.
+test "P2 tech-lead details take the reviewer shape and its rules" {
+    let role = "tech-lead"
+    assert defects(role, seed(role, "done")) == ""
+    for key in ["requirements", "failure_modes", "coverage"].to_vec() {
+        assert defects(role, missing(role, key)).contains("details.$key is required")
+        assert archived_defects(role, missing(role, key)) == ""
+    }
+    assert defects(role, review(role, "changes-needed", finding("'severity':'must-fix'"))).contains("trigger")
+    assert defects(role, review(role, "changes-needed", std.text.join(numbered("R", 6, "should-fix"), ","))).contains("five")
+    assert defects(role, with(role, "{'requirements':[{'requirement':'x','status':'unmet','evidence':'x'}]}")).contains("unmet")
+    assert defects(role, with(role, "{'coverage':{'read':['x'],'complete':false}}")).contains("incomplete")
+    let o = options()
+    o.prior = j("['T1']")
+    assert std.text.join(validate(role, seed(role, "done"), o).defects, "\n").contains("prior finding T1")
+    assert defects(role, review(role, "changes-needed", finding("'id':'T1','severity':'must-fix','trigger':'bad input'"))) == ""
+}
+
+test "P2 reviewer details require requirements, failure modes and coverage, except on an archived return" {
+    let reuse = "'id':'Q1','class':'reuse','location':'lib.mjs:12','summary':'Repeats the input guard','better':'Call checkInput'"
+    let shape = "'class':'shape','location':'lib.mjs:22','summary':'Mixes deciding and writing','better':'Extract chooseTarget'"
+    let existing = "{$reuse,'existing':'lib.mjs:3'}"
+    let three = "$existing,{'id':'Q2',$shape},{'id':'Q3',$shape}"
+    for role in ["reviewer", "tech-lead"].to_vec() {
+        for good in ["", three.clone(), "{$reuse,'existing':'lib.mjs:3-8'},{$reuse,'existing':'lib.mjs:3-3'}"].to_vec() { assert defects(role, with(role, "{'quality':[$good]}")) == "" }
+        let bad: Vec<str> = ["null", "[null]", "[$three,$existing]", "[{'id':'Q2','class':'style','location':'a','summary':'s','better':'b'}]", "[{'id':'Q2',$shape,'severity':'consider'}]", "[{'id':'Q2',$shape,'existing':'lib.mjs:3'}]", "[{$reuse}]"].to_vec()
+        for key in ["id", "location", "summary", "better"].to_vec() {
+            let item = crew.seat_value.entries(j("{'id':'Q2',$shape}"))
+            crew.record_json.put(mut item, key, j("' '"))
+            bad.push("[${crew.record_json.encode(crew.record_json.object(item), 0).replace("\"", "'")}]")
+        }
+        for where in ["guard.mjs", ":1", " :1", "guard.mjs:0", "guard.mjs:-1", "guard.mjs:1-0", "guard.mjs:20-5", "guard.mjs:9007199254740993-9007199254740992"].to_vec() { bad.push("[{$reuse,'existing':'$where'}]") }
+        for one in bad { assert defects(role, with(role, "{'quality':$one}")).contains("details.quality") }
+        assert defects(role, missing(role, "quality")).contains("details.quality is required")
+        assert archived_defects(role, missing(role, "quality")) == ""
+        assert defects(role, envelope(role, "escalate", j("{'verdict':'pass'}"))) == ""
+    }
+    for key in ["requirements", "failure_modes", "coverage"].to_vec() { assert defects("reviewer", missing("reviewer", key)).contains("details.$key is required") }
+    let mode = "'breaks':'x','where':'x','trigger':'x','tested':true,'covered':false"
+    let cases: Vec<(str, str)> = [("requirements", "[]"), ("requirements", "[{'requirement':'x','status':'wrong','evidence':'x'}]"), ("requirements", "[{'requirement':'x','status':'met','evidence':'x','extra':1}]"), ("failure_modes", "[{$mode},{$mode},{$mode},{$mode}]"), ("failure_modes", "[{$mode,'extra':1}]"), ("failure_modes", "[{'breaks':'x','where':'x','trigger':'x','tested':'yes','covered':false}]"), ("failure_modes", "[{'breaks':'x','where':'x','trigger':'','tested':true,'covered':false}]"), ("coverage", "{'read':[],'complete':true}"), ("coverage", "{'read':['x'],'complete':'yes'}"), ("coverage", "{'read':['x'],'complete':true,'extra':1}")].to_vec()
+    for (key, bad) in cases { assert defects("reviewer", with("reviewer", "{'$key':$bad}")).contains("details.$key") }
+    let old = envelope("reviewer", "done", j("{'verdict':'changes-needed','findings':[${std.text.join(numbered("R", 6, "must-fix"), ",")}]}"))
+    assert defects("reviewer", old) != ""
+    assert archived_defects("reviewer", old) == ""
+    assert defects("tech-lead", seed("tech-lead", "done")) == ""
+}
+
+test "P2 a reviewer pass carries no unmet requirement and follows a complete review" {
+    for change in ["'requirements':[{'requirement':'x','status':'unmet','evidence':'x'}]", "'coverage':{'read':['x'],'complete':false}"].to_vec() {
+        assert defects("reviewer", with("reviewer", "{$change}")).starts_with("details.verdict is pass")
+        assert defects("reviewer", with("reviewer", "{$change,'verdict':'changes-needed','findings':[${finding("'severity':'must-fix','trigger':'input'")}]}")) == ""
+    }
+}
+
+test "P2 review returns list every must-fix and cap only lesser findings" {
+    for severity in severities() {
+        assert defects("reviewer", review("reviewer", "changes-needed", finding("'severity':'$severity'"))).contains("details.findings[0].trigger") == (severity == "must-fix")
+    }
+    for role in ["reviewer", "tech-lead"].to_vec() {
+        let valid = "'severity':'must-fix','trigger':'x','uncertain':'x','start_line':1,'end_line':2"
+        assert defects(role, review(role, "changes-needed", finding(valid))) == ""
+        let cases: Vec<(str, str)> = [("trigger", "''"), ("uncertain", "null"), ("start_line", "0"), ("end_line", "9007199254740992")].to_vec()
+        for (key, bad) in cases { assert defects(role, review(role, "changes-needed", finding("$valid,'$key':$bad"))).contains("details.findings[0].$key") }
+        let listed = numbered("M", 6, "must-fix")
+        for one in numbered("L", 5, "consider") { listed.push(one.clone()) }
+        assert defects(role, review(role, "changes-needed", std.text.join(listed, ","))) == ""
+        listed.push(finding("'id':'L9','severity':'should-fix'"))
+        let over = std.text.join(listed, ",")
+        assert defects(role, review(role, "changes-needed", over)).contains("five should-fix and consider")
+        assert archived_defects(role, with(role, "{'verdict':'changes-needed','findings':[$over],'findings_omitted':1}")) == ""
+        for status in ["insufficient", "escalate"].to_vec() {
+            let result = validate(role, envelope(role, status, j("{'findings':[$over]}")), options())
+            assert crew.seat_value.items(crew.seat_value.at(crew.seat_value.at(result.envelope, "details"), "findings")).len() == 12
+        }
+    }
+    for bad in ["-1", "1.5", "9007199254740992"].to_vec() { assert defects("reviewer", with("reviewer", "{'findings_omitted':$bad}")).contains("details.findings_omitted") }
+    assert defects("reviewer", with("reviewer", "{'findings_omitted':1}")) == ""
+}
+
+test "a reviewer or tech-lead findings_omitted of 0 is accepted and means none were omitted (#2341)" {
+    for role in ["reviewer", "tech-lead"].to_vec() {
+        assert defects(role, with(role, "{'findings_omitted':0}")) == ""
+        for bad in ["-1", "1.5", "9007199254740992"].to_vec() { assert defects(role, with(role, "{'findings_omitted':$bad}")).contains("details.findings_omitted") }
+    }
+}
+
+test "a builder envelope carries the tests it names and its notes, refused when malformed" {
+    assert defects("builder", with("builder", "{'tests':[{'file':'crew/a.test.mjs','title':'a refuses b'}],'notes':'relied on the suite'}")) == ""
+    assert defects("builder", with("builder", "{'tests':[]}")) == ""
+    let cases: Vec<(str, str)> = [("tests", "'x'"), ("tests", "[{'file':'a.test.mjs'}]"), ("tests", "[{'file':'a.test.mjs','title':''}]"), ("tests", "[{'file':'a','title':'t','extra':1}]"), ("notes", "''"), ("notes", "7")].to_vec()
+    for (key, bad) in cases { assert defects("builder", with("builder", "{'$key':$bad}")).contains("details.$key") }
+}
+
+// The refusal of a repeated brief heading is the P1 parser's; this is the reading it guards.
+test "a repeated section is read once, the first" {
+    let got = section("## Context\n\n- one\n\n## Context\n\n- two\n", "## Context")
+    assert got.contains("one")
+    assert !got.contains("two")
+}

@@ -1,0 +1,23 @@
+namespace crew.seat_guidelines
+
+fn seen(path: str, text: str) -> Seen {
+    Seen { path: path.clone(), text: .Some(text.clone()), error: "" }
+}
+
+test "the nearest marked override wins, then the bundled list, then the empty statement" {
+    let list = "/r/crew/guidelines/review-do-not-flag.md"
+    let marked = load("/r/deep", "/b.md", [seen(list, "repo list\n"), Seen { path: "/r/.git", text: .None, error: "" }, seen("/b.md", "bundled\n")].to_vec())?
+    assert marked.text == "repo list\n"
+    assert (marked.source.clone() ?? "") == list
+    let unmarked = load("/r/deep", "/b.md", [seen(list, "repo list\n"), seen("/b.md", "bundled\n")].to_vec())?
+    assert unmarked.text == "bundled\n"
+    let none = load("/r", "/b.md", [])?
+    assert none.text == empty_statement()
+    assert none.source.is_none()
+}
+
+test "a chosen list that cannot be read is a failure, not an absent list" {
+    let failed = try { let _ = load("/r", "/b.md", [Seen { path: "/b.md", text: .None, error: "" }].to_vec())?
+        "" } catch { Unreadable { path, .. } => path }
+    assert failed == "/b.md"
+}

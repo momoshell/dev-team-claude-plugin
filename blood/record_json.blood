@@ -159,7 +159,8 @@ fn write(mut out: std.bytes.Bytes, v: std.json.Value, indent: u64, depth: u64) {
     } else {
         match v {
             // No record field holds any other number: the validators ask for safe integers.
-            .Number { value } => out.push_str(value.text),
+            // `show_json.parse_seat` holds a number past the range as `1e400`.
+            .Number { value } => out.push_str(if value.text == "1e400" || value.text == "-1e400" { "null" } else { value.text }),
             _ => out.push_str("null"),
         }
     }

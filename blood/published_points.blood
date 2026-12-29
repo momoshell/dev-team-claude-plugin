@@ -348,19 +348,11 @@ fn valid_rerun(v: std.json.Value) -> bool {
     oid_member(v, "tree") is .Some(_) && valid_run(with_member(v, "tree", .None))
 }
 
-fn literal_relative(file: str) -> bool {
-    if file.is_empty() || file.starts_with("/") || file.contains("\\") || file.contains("\0") { return false }
-    for part in file.split("/") {
-        if part == "" || part == "." || part == ".." || (part.len() == 4 && part.byte(0) == '.' && (part.byte(1) | 32) == 'g' && (part.byte(2) | 32) == 'i' && (part.byte(3) | 32) == 't') { return false }
-    }
-    true
-}
-
 fn valid_repro(v: std.json.Value) -> bool {
     let .Some(file) = non_blank(v, "file") else { return false }
     let .Some(title) = non_blank(v, "title") else { return false }
     if non_blank(v, "input") is .None { return false }
-    literal_relative(file) && !has_control(file) && !file.contains("\u{FFFD}") && !title.contains("\0")
+    crew.onboard_record.literal_relative(file) && !has_control(file) && !file.contains("\u{FFFD}") && !title.contains("\0")
         && (null_member(v, "writer") || path_line(v, "writer"))
 }
 

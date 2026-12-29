@@ -152,7 +152,7 @@ pub const MAX_TURNS: u64 = 3
 
 /// What one open-findings turn is sent.
 pub struct Batch {
-    /// The turn's feedback: open should-fixes, then in the first batch the docs items.
+    /// The turn's feedback: open should-fixes, then in the first batch the docs items and the owed ones.
     pub feedback: Vec<std.json.Value>
     /// The non-docs items the builder owes an answer for, each `{id, item}`.
     pub owed: Vec<std.json.Value>
@@ -200,6 +200,7 @@ pub fn batch(report: std.json.Value, kept: Vec<std.json.Value>, closed: Vec<str>
         let id = "outward-item-$at_item"
         while taken.contains(id) { id.push("_") }
         taken.push(id.clone())
+        out.feedback.push(extended(item, [("id", string(id)), ("outwardId", at(item, "id")), ("severity", string("should-fix"))].to_vec()))
         out.owed.push(crew.record_json.object([("id", string(id)), ("item", item.clone())].to_vec()))
     }
     out
@@ -308,5 +309,8 @@ pub fn context(owed: Vec<std.json.Value>, checks: std.json.Value) -> Vec<std.jso
 pub fn runner(spec: std.json.Value) -> str {
     let entries = at(at(spec, "project"), "proof")
     let dir = at(spec, "projectDir")
-    crew.record_json.object([("proof", if entries.is_null() { array([]) } else { entries }), ("projectDir", if dir.is_null() { string("") } else { dir }), ("instructions", string("Run from the checkout root. Choose a new test file for the first matching proof entry. Run build before adding the file, then setup and run, if configured. Split each command on whitespace before substituting {file}, {title}, {stem}, {report} (a fresh JUnit file outside the checkout), and {projectDir}. For an unmatched .js, .cjs or .mjs file use node --test -- <file>."))].to_vec()).encode()
+    let said: Vec<(str, std.json.Value)> = [("proof", if entries.is_null() { array([]) } else { entries })].to_vec()
+    if !dir.is_null() { said.push(("projectDir", dir)) }
+    said.push(("instructions", string("Run from the checkout root. Choose a new test file for the first matching proof entry. Run build before adding the file, then setup and run, if configured. Split each command on whitespace before substituting {file}, {title}, {stem}, {report} (a fresh JUnit file outside the checkout), and {projectDir}. For an unmatched .js, .cjs or .mjs file use node --test -- <file>.")))
+    crew.record_json.object(said).encode()
 }

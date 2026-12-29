@@ -503,6 +503,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         run.fix_review = false
         run.feedback = run.findings.map({ finding => finding.clone() })
         crew.lean_turn.row(mut run.lane, "review-reused", .Some("review"), [("role", string("reviewer")), ("tree", string(tree)), ("verdict", string("pass"))].to_vec())
+        run.outcome = object([("reused", std.json.Value.Bool { value: true })].to_vec())
         return .Passed
     }
     let request = base_request(run)
@@ -521,12 +522,16 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
     request.push(("builderReport", run.report.clone()))
     // The reviewer hears its own earlier findings, not what sent the builder back since.
     let earlier: Vec<std.json.Value> = []
-    for finding in run.findings { earlier.push(finding.clone()) }
+    let carried: Vec<str> = []
     // After an open-findings turn it also hears what was sent, which it has to close.
     if run.turns_fixing > 0 {
-        let held: Vec<str> = []
-        for finding in run.findings { held.push(text(finding, "id")) }
-        for finding in run.kept { if !held.contains(text(finding, "id")) { earlier.push(finding.clone()) } }
+        for finding in run.kept {
+            carried.push(text(finding, "id"))
+            earlier.push(finding.clone())
+        }
+    }
+    for finding in run.findings { if !carried.contains(text(finding, "id")) { earlier.push(finding.clone()) } }
+    if run.turns_fixing > 0 {
         for doc in crew.outward.docs_findings(run.outward, run.closed_docs) { earlier.push(doc.clone()) }
         for answer in run.answers { earlier.push(answer.clone()) }
     }
@@ -631,7 +636,8 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
     let .Some(outcome) = got.envelope else { return failed(.RunnerThrew) }
     run.outward = at(outcome, "report")
     run.outward_id = "${run.lane.id}.reviewer.${run.lane.turns}"
-    run.outcome = outcome
+    // As Node, the report is on the `envelope` row alone.
+    run.outcome = object([("status", at(outcome, "status")), ("reason", at(outcome, "reason"))].to_vec())
     run.initial = true
     if crew.publish.head(run.checkout) != .Some(head.clone()) {
         run.observation = moved(head, run.checkout)
@@ -645,10 +651,14 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
     .Passed
 }
 
+/// Node's `eligibleToFix`: a mechanical lane has no outward review, and a commit ends the open-findings turns.
+fn settled(run: Run) -> bool { run.lane.tier == "mechanical" || !run.sha.is_empty() }
+
 /// The scan, then an open-findings turn for as long as one is owed, three at most.
 fn outward(mut run: Run) -> crew.r#loop.Event
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
 fails { std.sys.IoError, crew.lean_turn.Unseated } {
+    if settled(run) { return .Passed }
     if run.outward.is_null() {
         let event = scan(mut run)?
         if event != .Passed { return event }
@@ -692,6 +702,10 @@ fails { std.sys.IoError } {
     let index = index_tree(mut run)?
     let files = crew.publish.snapshot(run.checkout)
     if head is .None || index.is_empty() || files is .None { return unguarded(mut run, .PathsUnmeasured) }
+    if index != run.passed || files != .Some(run.passed.clone()) {
+        run.observation = dirtied(run.checkout)
+        return unguarded(mut run, .DirtyWorktree)
+    }
     let base = head ?? ""
     let measured = crew.outward_tree.measure(checks, run.lane.spec, run.lane.task_dir, run.lane.cwd, base, run.passed)?
     for found in measured.rows {
@@ -701,8 +715,8 @@ fails { std.sys.IoError } {
         for (key, value) in crew.seat_value.entries(found) {
             if !setup || key != "check" { fields.push((key.clone(), value.clone())) }
         }
-        // Node's setup and warmup rows are of no stage, which the journal's order rules rest on.
-        let stage: Option<str> = if setup || text(found, "check") == "outward-warmup" { .None } else { .Some("outward-rerun") }
+        // Node's warmup row is of no stage, which the journal's order rules rest on.
+        let stage: Option<str> = if text(found, "check") == "outward-warmup" { .None } else { .Some("outward-rerun") }
         crew.lean_turn.row(mut run.lane, if setup { "worktree-setup" } else { "check" }, stage, fields)
     }
     // A stop signal takes effect only now, so that what was collected, a kept scratch too, is journaled.
@@ -730,12 +744,13 @@ fn unguarded(mut run: Run, why: crew.r#loop.Stop) -> crew.r#loop.Event needs { s
     failed(why)
 }
 
-/// The head's tree, read only when a saved rerun names one.
+/// The head's tree, read only when a saved test passed its rerun, as Node.
 fn published_tree(mut run: Run) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
 fails { std.sys.IoError } {
     let named = false
     for check in crew.seat_value.items(at(run.outward, "checks")) {
-        if !at(at(at(check, "repro"), "rerun"), "tree").is_null() { named = true }
+        let repro = at(check, "repro")
+        if text(at(repro, "initial"), "state") == "red" && text(at(repro, "rerun"), "state") == "green" { named = true }
     }
     if !named { return .None }
     let read = exec(run.lane.spec, ["git", "--no-replace-objects", "show", "-s", "--format=%T", run.sha.clone()].to_vec(), run.lane.cwd, SETUP_TIMEOUT_MS)?
@@ -924,7 +939,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         let name = rows[row].name.clone()
         let ported = rows[row].ported
         // Node runs the scan's stage once; later visits only decide whether another turn is owed.
-        let quiet = state.at == .OutwardCheck && !run.outward.is_null()
+        let quiet = state.at == .OutwardCheck && (settled(run) || !run.outward.is_null())
         let start: Vec<(str, std.json.Value)> = []
         if state.at == .Build && run.fixing {
             start.push(("openFindingsTurn", std.json.Value.from_u64(run.turns_fixing)))
@@ -935,7 +950,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         let event = handle(mut run, state.at)?
         let own = run.outcome.clone()
         run.outcome = .Null
-        let outcome: std.json.Value = if !own.is_null() && (event == .Passed || state.at == .OutwardCheck && event == .Rework) {
+        let outcome: std.json.Value = if !own.is_null() && (event == .Passed || state.at == .OutwardCheck) {
             own
         } else if !ported {
             crew.r#loop.not_ported()

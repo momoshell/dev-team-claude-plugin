@@ -201,6 +201,23 @@ pub fn seated(lane: Lane, role: str, files: Option<Vec<str>>) -> Seated needs { 
     }
 }
 
+/// Node's `definitionFor` for the outward scan: the reviewer's seat with the outward charter in place of its own.
+fn scanning(lane: Lane, seat: Seated) -> Seated needs { std.sys.Fs } fails { Unseated } {
+    let source = "${lane.root}/crew/agents/charters/outward.md"
+    let body = try { std.sys.Fs.read_text(source)? } catch {
+        std.sys.IoError { path, .. } => fail Unseated { why: "cannot read $path" },
+        std.Malformed { .. } => fail Unseated { why: "a definition file is not UTF-8" },
+    }
+    let own = seat.clone()
+    let fields = crew.seat_value.entries(seat.definition)
+    crew.record_json.put(mut fields, "body", string(body))
+    own.definition = crew.record_json.object(fields)
+    own.charters = charter_links(body, source)
+    own.source = source
+    own.body = body
+    own
+}
+
 fn observe(path: str) -> crew.seat_memory.Observed needs { std.sys.Fs } {
     let path = crew.seat_memory.normalize(path)
     let body: Option<str> = try { .Some(crew.lane_core.read_lossy(path)?) } catch { std.sys.IoError { .. } => .None }
@@ -521,6 +538,8 @@ pub fn turn(mut lane: Lane, stage: str, role: str, request: std.json.Value, file
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
 fails { std.sys.IoError, Unseated } {
     let seat = seated(lane, role, files)?
+    let outward = crew.record_json.boolean(at(request, "outwardReview")) == .Some(true)
+    if outward { seat = scanning(lane, seat)? }
     lane.turns += 1
     let number = lane.turns
     let turn_id = "${lane.id}.$role.$number"
@@ -539,7 +558,6 @@ fails { std.sys.IoError, Unseated } {
         }
     }
     let stem = turn_id.clone()
-    let outward = crew.record_json.boolean(at(request, "outwardReview")) == .Some(true)
     let repaired = false
     let rerun = false
     let attempts: u64 = 0

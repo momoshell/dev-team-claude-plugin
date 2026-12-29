@@ -278,9 +278,12 @@ for (const [mode, reason, turns, changes] of LANES) {
   const points = publishedOpenPoints(rows, 'build')
   assert.equal(points.outwardReport?.checksUnreadable, undefined, context())
   if (mode === 'outward-items') assert.deepEqual(points.outward, [], context())
-  assert.deepEqual(ended.report, scan.report, context())
+  assert.deepEqual(ended, mode === 'outward-refused' ? { status: 'unmeasured', reason: 'report-refused' } : { status: 'done', reason: null }, context())
   if (mode === 'outward-items') {
-    assert.deepEqual([ended.status, ended.report.docsIds, ended.report.dropped.count], ['done', ['outward-doc-1'], 1], context())
+    assert.deepEqual([scan.report.docsIds, scan.report.dropped.count], [['outward-doc-1'], 1], context())
+    // The scan has its own charter, and the builder's feedback holds every item it owes an answer for.
+    assert.match(lane.prompt('reviewer', 4), /^# Outward review\n/m, context())
+    assert.match(lane.prompt('builder', 5), /^\[\{"id":"outward-doc-1".*"id":"outward-item-1"/m, context())
     assert.match(body, /## Outward review\n\n- O1 \(reader, resolved\): a\.txt:1 <> README\.md:1: The reader point\.\n- D1 \(docs, resolved\): /, context())
     assert.match(body, /1 item dropped: /)
     assert.doesNotMatch(body, /## Open points/, context())
@@ -299,7 +302,6 @@ for (const [mode, reason, turns, changes] of LANES) {
   } else if (mode === 'outward-measured') {
     assert.match(body, /- L \(reader, left: item-wrong\).*\n- U \(reader, fixed without a test: no seam\).*\n- G \(reader, not reproduced, test green before the fix\).*\n- R \(reader, reproduced, not fixed\)/, context())
   } else if (mode === 'outward-refused') {
-    assert.deepEqual([ended.status, ended.reason], ['unmeasured', 'report-refused'], context())
     assert.match(body, /## Outward review\n\nNot measured: report-refused\./, context())
   } else if (mode === 'outward-held') {
     assert.match(body, /## Open points\n\n- outward docs: The docs point\./, context())

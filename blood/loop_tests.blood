@@ -2,9 +2,9 @@ namespace crew.r#loop
 
 test "an ended run takes no event, and the PR lists the steps that did not run" {
     let rows = table()
-    let stopped = State { at: .Build, judge: false, owed: false, ending: .Stopped { why: .NoProgress } }
+    let stopped = State { at: .Build, tier: .Build, owed: false, ending: .Stopped { why: .NoProgress } }
     assert step(rows, stopped, .Passed).is_none()
-    for name in ["proof", "suite", "outward-check", "recheck", "ci"] {
+    for name in ["proof", "outward-check", "recheck", "ci"] {
         assert verification().contains("- $name: not run (step-not-ported)")
     }
 }
@@ -13,7 +13,7 @@ test "a failed commit, fetch, rebase or publish stops every later effect with on
     let rows = table()
     let failures: Vec<(Stage, Stop)> = [(Stage.Commit, Stop.CommitFailed), (Stage.Fetch, Stop.FetchFailed), (Stage.Rebase, Stop.FetchFailed), (Stage.Publish, Stop.PushFailed), (Stage.Publish, Stop.PrFailed)].to_vec()
     for (stage, why) in failures {
-        let at = State { at: stage, judge: false, owed: false, ending: .Open }
+        let at = State { at: stage, tier: .Build, owed: false, ending: .Open }
         let .Some(ended) = step(rows, at, .Failed { why }) else {
             assert false
             return
@@ -27,7 +27,7 @@ test "a stage whose work throws still ends the lane runner-threw" {
     let rows = table()
     for r in rows {
         if !r.ported { continue }
-        let at = State { at: r.stage, judge: false, owed: false, ending: .Open }
+        let at = State { at: r.stage, tier: .Build, owed: false, ending: .Open }
         assert step(rows, at, .Failed { why: .RunnerThrew }).is_some()
     }
 }

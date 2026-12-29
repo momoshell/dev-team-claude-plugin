@@ -7,13 +7,18 @@ namespace crew.r#loop
 @derive(Copy, std.Eq, std.Hash, std.Show)
 struct Rules {
     at: Stage
-    judge: bool
+    tier: Tier
     built: u64
     passed: u64
     second: u64
     committed: u64
     ending: Ending
+    repaired: bool
 }
+
+/// One step of a run: how the stage ends, and the tier the lane was raised to during it.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+struct Act { event: Event, raise: Option<Tier> }
 
 /// The order of a clean run, as the plan states it.
 fn after(stage: Stage) -> Option<Stage> {
@@ -38,12 +43,12 @@ fn after(stage: Stage) -> Option<Stage> {
 }
 
 fn may_rework(stage: Stage) -> bool {
-    stage == .Build || stage == .FastCheck || stage == .Review || stage == .SecondReview
+    stage == .Build || stage == .FastCheck || stage == .Suite || stage == .Review || stage == .SecondReview
 }
 
 /// The steps that are not ported can only pass.
 fn passes_only(stage: Stage) -> bool {
-    stage == .Proof || stage == .Suite || stage == .OutwardCheck || stage == .Recheck || stage == .Ci
+    stage == .Proof || stage == .OutwardCheck || stage == .Recheck || stage == .Ci
 }
 
 /// Whether passing every remaining stage from `from` ends the run.
@@ -69,23 +74,41 @@ fn goto(s: Rules, stage: Stage) -> Rules {
     n
 }
 
-struct Lane { judge: bool, rows: Vec<Row> }
+/// The plan, the build and the check ahead of the suite can raise the tier. A mechanical lane has no
+/// plan stage, and a raise ahead of its suite discards the build, so another build follows.
+fn raises(s: Rules) -> Vec<Tier> {
+    match s.tier {
+        .Judge => [],
+        .Build => if s.at == .Plan || s.at == .Build || s.at == .Suite { [Tier.Judge].to_vec() } else { [] },
+        .Mechanical => if s.at == .Build { [Tier.Build, Tier.Judge].to_vec() } else if s.at == .Suite { [Tier.Judge].to_vec() } else { [] },
+    }
+}
 
-impl verify.Model<Rules, Event> for Lane {
+struct Lane { tier: Tier, rows: Vec<Row> }
+
+impl verify.Model<Rules, Act> for Lane {
     fn init(m: Self, mut out: Vec<Rules>) {
-        out.push(Rules { at: .Plan, judge: m.judge, built: 0, passed: 0, second: 0, committed: 0, ending: .Open })
+        // A mechanical lane has no planner.
+        let first: Stage = if m.tier == .Mechanical { .BaseFetch } else { .Plan }
+        out.push(Rules { at: first, tier: m.tier, built: 0, passed: 0, second: 0, committed: 0, repaired: false, ending: .Open })
     }
 
-    fn actions(m: Self, s: Rules, mut out: Vec<Event>) {
+    fn actions(m: Self, s: Rules, mut out: Vec<Act>) {
         if s.ending != .Open { return }
-        out.push(.Passed)
-        if may_rework(s.at) { out.push(.Rework) }
-        if !passes_only(s.at) { out.push(.Failed { why: .RunnerThrew }) }
+        out.push(Act { event: .Passed, raise: .None })
+        if may_rework(s.at) { out.push(Act { event: .Rework, raise: .None }) }
+        if !passes_only(s.at) { out.push(Act { event: .Failed { why: .RunnerThrew }, raise: .None }) }
+        for tier in raises(s) {
+            if s.tier != .Mechanical || s.at != .Suite { out.push(Act { event: .Passed, raise: .Some(tier) }) }
+            if may_rework(s.at) { out.push(Act { event: .Rework, raise: .Some(tier) }) }
+        }
     }
 
-    fn step(m: Self, s: Rules, a: Event) -> Option<Rules> {
-        if s.ending != .Open { return .None }
-        match a {
+    fn step(m: Self, was: Rules, a: Act) -> Option<Rules> {
+        if was.ending != .Open { return .None }
+        let s = was
+        if a.raise is .Some(tier) { s.tier = tier }
+        match a.event {
             .Passed => {
                 let n = s
                 if s.at == .Review { n.passed = s.built }
@@ -95,16 +118,28 @@ impl verify.Model<Rules, Event> for Lane {
                     if s.passed != s.built { return .Some(goto(n, .Build)) }
                 }
                 if s.at == .Commit { n.committed = s.built }
-                if s.at == .Review && !s.judge { return .Some(goto(n, .OutwardCheck)) }
+                if s.at == .Suite && s.tier == .Mechanical {
+                    // No review: the suite's tree is the one committed.
+                    n.passed = s.built
+                    return .Some(goto(n, .Commit))
+                }
+                if s.at == .Review && s.tier != .Judge { return .Some(goto(n, .OutwardCheck)) }
                 if after(s.at) is .Some(stage) { return .Some(goto(n, stage)) }
                 n.ending = .Pr
                 .Some(n)
             },
-            .Rework => if !may_rework(s.at) {
-                .None
-            } else if s.at == .Review && s.judge {
-                .Some(goto(s, .SecondReview))
-            } else {
+            .Rework => {
+                if !may_rework(s.at) { return .None }
+                if s.at == .Review && s.tier == .Judge { return .Some(goto(s, .SecondReview)) }
+                if s.at == .Suite && s.tier == .Mechanical {
+                    let n = s
+                    if s.repaired {
+                        n.ending = .Stopped { why: .ExitNonzero }
+                        return .Some(n)
+                    }
+                    n.repaired = true
+                    return .Some(goto(n, .Build))
+                }
                 .Some(goto(s, .Build))
             },
             .Failed { why } => {
@@ -117,8 +152,11 @@ impl verify.Model<Rules, Event> for Lane {
     }
 
     fn check(m: Self, s: Rules, mut broken: Vec<verify.FailureId>) {
-        if (s.at == .Commit || s.at == .Publish) && (s.passed != s.built || (s.judge && s.second != s.built)) {
+        if (s.at == .Commit || s.at == .Publish) && (s.passed != s.built || (s.tier == .Judge && s.second != s.built)) {
             broken.push(verify.FailureId.invariant("commit", .Custom("commit of a tree a seated reviewer did not pass")))
+        }
+        if s.tier == .Mechanical && (s.at == .Review || s.at == .SecondReview) {
+            broken.push(verify.FailureId.invariant("mechanical", .Custom("a mechanical lane was reviewed")))
         }
         if (s.at == .Publish || s.ending == .Pr) && (s.committed == 0 || s.committed != s.passed) {
             broken.push(verify.FailureId.invariant("publish", .Custom("publish without a commit")))
@@ -128,14 +166,13 @@ impl verify.Model<Rules, Event> for Lane {
 
 /// Runs every event the dispatcher could be offered in every state the rules reach, side by side
 /// with the dispatcher over `rows`. Returns the first disagreement, or "".
-fn disagreement(judge: bool, rows: Vec<Row>) -> str {
-    let model = Lane { judge, rows: rows.clone() }
+fn disagreement(tier: Tier, rows: Vec<Row>) -> str {
+    let model = Lane { tier, rows: rows.clone() }
     let queue: Vec<(Rules, State)> = []
     let inits: Vec<Rules> = []
     verify.Model.init(model, mut inits)
-    queue.push((inits[0], start(judge)))
+    queue.push((inits[0], start(if tier == .Mechanical { "mechanical" } else if tier == .Judge { "judge" } else { "build" })))
     let seen: Set<Rules> = Set.new()
-    let events: Vec<Event> = [.Passed, .Rework, .Failed { why: .RunnerThrew }]
     let at: u64 = 0
     while at < queue.len() {
         let (rule, real) = queue[at]
@@ -145,17 +182,27 @@ fn disagreement(judge: bool, rows: Vec<Row>) -> str {
         verify.Model.check(model, rule, mut broken)
         if !ends(rows, real) { return "${rule.at}: no ending is reachable" }
         if !broken.is_empty() { return "rule broken at ${rule.at}: ${verify.FailureId.text(broken[0].clone())}" }
-        for i in 0..events.len() {
-            let event = events[i]
-            let want = verify.Model.step(model, rule, event)
-            let got = step(rows, real, event)
+        let acts: Vec<Act> = [Act { event: .Passed, raise: .None }, Act { event: .Rework, raise: .None }, Act { event: .Failed { why: .RunnerThrew }, raise: .None }]
+        if rule.ending == .Open {
+            for tier in raises(rule) {
+                acts.push(Act { event: .Passed, raise: .Some(tier) })
+                acts.push(Act { event: .Rework, raise: .Some(tier) })
+            }
+        }
+        for act in acts {
+            let event = act.event
+            let want = verify.Model.step(model, rule, act)
+            // The driver hands the dispatcher the tier the stage left the lane on.
+            let now = real
+            if act.raise is .Some(tier) { now.tier = tier }
+            let got = step(rows, now, event)
             if want is .None {
                 if got is .Some(_) { return "${rule.at}: the dispatcher allows $event" }
                 continue
             }
             let .Some(w) = want else { continue }
             let .Some(g) = got else { return "${rule.at}: the dispatcher refuses $event" }
-            if g.at != w.at || g.ending != w.ending {
+            if g.at != w.at || g.ending != w.ending || g.tier != w.tier {
                 return "${rule.at} on $event: the dispatcher goes to ${g.at} ${g.ending}, the rules to ${w.at} ${w.ending}"
             }
             queue.push((w, g))
@@ -165,10 +212,10 @@ fn disagreement(judge: bool, rows: Vec<Row>) -> str {
 }
 
 test "thin lane dispatcher conforms to the independent model" {
-    for judge in [false, true] {
-        assert disagreement(judge, table()) == ""
+    for tier in [Tier.Mechanical, Tier.Build, Tier.Judge] {
+        assert disagreement(tier, table()) == ""
         // Every reachable state is explored, and each can still reach an ending.
-        let found = verify.Spec.try_explore(verify.spec(Lane { judge, rows: table() }), verify.ExploreOptions { name: "lane" })
+        let found = verify.Spec.try_explore(verify.spec(Lane { tier, rows: table() }), verify.ExploreOptions { name: "lane" })
         assert found.space.is_exhausted()
     }
 }
@@ -189,5 +236,5 @@ test "a stage transition changed to one the rules do not allow fails the model c
     let rows = table()
     let review = find(rows, .Review)
     rows[review].rework = .Some(.Commit)
-    assert disagreement(false, rows).starts_with("Stage.Review on Event.Rework")
+    assert disagreement(.Build, rows).starts_with("Stage.Review on Event.Rework")
 }

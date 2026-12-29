@@ -554,6 +554,14 @@ pub fn should_fix(s: Reviews, judge: bool) -> str {
     if out.is_empty() { "" } else { "## Should-fix$out" }
 }
 
+/// What a builder's turn reads of the feedback. A consider is left out before the grouping, or its id
+/// could name a blocker over the same lines.
+pub fn for_builder(feedback: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let owed: Vec<std.json.Value> = []
+    for item in feedback { if text(item, "severity") != "consider" { owed.push(item.clone()) } }
+    group_split(owed)
+}
+
 /// Adds one review's findings to what the builder is told. The considers stay in it, as in Node, for the
 /// lead; a builder's turn leaves them out.
 fn heard(mut s: Reviews, role: str, details: std.json.Value) {
@@ -719,6 +727,7 @@ pub fn cells(lane: crew.lean_turn.Lane) -> std.json.Value needs { std.sys.Fs } {
 
 /// The roles a tier cannot run without.
 pub fn required(tier: str) -> Vec<str> {
+    if tier == "mechanical" { return ["builder"].to_vec() }
     let out: Vec<str> = ["planner", "builder", "reviewer"].to_vec()
     if tier == "judge" { out.push("tech-lead") }
     out
@@ -778,7 +787,7 @@ needs { std.sys.Fs, std.sys.Clock } {
     for (key, value) in detail { row.push((key.clone(), value.clone())) }
     row.push(("seats", cells(lane)))
     // Node names a stage only for a raise inside the build, after a replan or a protected change.
-    let inside: Option<str> = if lane.stage == .Some("build") { lane.stage.clone() } else { .None }
+    let inside = crew.lead.building(lane)
     crew.lean_turn.row(mut lane, "tier-raised", inside, row)
     .None
 }

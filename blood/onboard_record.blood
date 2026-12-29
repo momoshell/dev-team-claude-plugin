@@ -203,12 +203,12 @@ fn text_of(v: Option<std.json.Value>) -> Option<str> {
 
 fn nonblank(v: Option<std.json.Value>) -> bool {
     let .Some(s) = text_of(v) else { return false }
-    s.trim() != ""
+    crew.readgate.trim_space(s) != ""
 }
 
 fn command(v: std.json.Value) -> bool {
     let .Some(s) = crew.record_json.text(v) else { return false }
-    s.trim() != "" && !s.contains("\u{0}")
+    crew.readgate.trim_space(s) != "" && !s.contains("\u{0}")
 }
 
 /// Every item is a non-blank string holding none of `banned`.
@@ -216,7 +216,7 @@ fn lines(v: std.json.Value, banned: [str]) -> bool {
     let .Some(items) = crew.record_json.list(v) else { return false }
     for item in items {
         let .Some(s) = crew.record_json.text(item) else { return false }
-        if s.trim() == "" { return false }
+        if crew.readgate.trim_space(s) == "" { return false }
         for bad in banned {
             if s.contains(bad) { return false }
         }
@@ -237,17 +237,20 @@ fn protected_paths(v: std.json.Value) -> bool {
     for item in items {
         let .Some(path) = crew.record_json.text(item) else { return false }
         let file = if path.ends_with("/") { path[0..path.len() - 1].clone() } else { path.clone() }
-        if file.trim() == "" || !literal_relative(file) { return false }
+        if crew.readgate.trim_space(file) == "" || !literal_relative(file) { return false }
         if file.contains("*") || file.contains("?") || file.contains("[") || file.contains("]") { return false }
     }
     true
 }
 
+pub fn entry_key(key: str) -> bool {
+    words(ENTRY_KEYS).contains(key)
+}
+
 fn valid_entry(e: std.json.Value) -> bool {
     let .Some(all) = crew.record_json.fields(e) else { return false }
-    let allowed = words(ENTRY_KEYS)
     for (key, value) in all {
-        if !allowed.contains(key) { return false }
+        if !entry_key(key) { return false }
         let ok = if key == "newTestFile" {
             crew.record_json.boolean(value).is_some()
         } else if key == "match" || key == "run" || key == "setup" || key == "list" {
@@ -256,7 +259,7 @@ fn valid_entry(e: std.json.Value) -> bool {
             command(value)
         } else {
             let name = crew.record_json.text(value) ?? ""
-            name.trim() != "" && !name.contains("/") && !name.contains("\\") && !name.contains("\u{0}")
+            crew.readgate.trim_space(name) != "" && !name.contains("/") && !name.contains("\\") && !name.contains("\u{0}")
                 && name != "." && name != ".."
         }
         if !ok { return false }
@@ -296,12 +299,14 @@ pub fn project_key(key: str) -> bool {
     key != "onboarded" && words(PROJECT_KEYS).contains(key)
 }
 
+fn quoted(s: str) -> str {
+    crew.record_json.encode(std.json.Value.Str { value: s.clone() }, 0)
+}
+
 /// A key as `JSON.stringify(key).slice(1, -1)` shows it.
 pub fn shown(key: str) -> str {
-    let out = std.bytes.Bytes.new()
-    crew.record_json.push_string(mut out, key)
-    let quoted = std.sys.decode_utf8_lossy(out.view_of().to_vec())
-    quoted[1..quoted.len() - 1].clone()
+    let text = quoted(key)
+    text[1..text.len() - 1].clone()
 }
 
 fn policy_of(p: std.json.Value, key: str, first: str, second: str) -> str {
@@ -336,7 +341,7 @@ pub fn valid_project(p: std.json.Value, record: bool) -> bool {
         if !valid_setting(key, value) { return false }
     }
     let suite = text_of(get(p, "suite")) ?? ""
-    if suite.trim() == "" || suite.contains("\"") || suite.contains("'") || suite.contains("\\") || suite.contains("\u{0}") {
+    if crew.readgate.trim_space(suite) == "" || suite.contains("\"") || suite.contains("'") || suite.contains("\\") || suite.contains("\u{0}") {
         return false
     }
     let .Some(proof) = get(p, "proof") else { return false }
@@ -349,18 +354,6 @@ pub fn valid_project(p: std.json.Value, record: bool) -> bool {
 
 fn field_of(e: std.json.Value, key: str) -> std.json.Value {
     get(e, key) ?? std.json.Value.Null
-}
-
-fn sha256(text: str) -> str {
-    let hex = "0123456789abcdef"
-    let digest = std.crypto.sha256(text)
-    let out = std.bytes.Bytes.new()
-    for i in 0..32 {
-        let b = digest[i].to_u64()
-        out.push_byte(hex.byte(b / 16))
-        out.push_byte(hex.byte(b % 16))
-    }
-    std.sys.decode_utf8_lossy(out.view_of().to_vec())
 }
 
 fn hash_with(p: std.json.Value, legacy: bool) -> str {
@@ -400,7 +393,7 @@ fn hash_with(p: std.json.Value, legacy: bool) -> str {
         out.push_str(",${crew.record_json.encode(setup, 0)}")
     }
     out.push_str("]")
-    sha256(std.sys.decode_utf8_lossy(out.view_of().to_vec()))
+    crew.readgate.sha256_hex(out.view_of())
 }
 
 /// `projectHash` of `crew/onboard.mjs`.
@@ -491,127 +484,24 @@ fn number(s: str) -> Option<u64> {
     }
 }
 
-/// `boot_id:ticks` of `pid`, or `.None` when Linux cannot say.
-fn identity(pid: u64) -> Option<str> needs { std.sys.Fs } {
-    let status = read_or_empty("/proc/self/status")
-    let single = false
-    for line in status.split("\n") {
-        if line.starts_with("NSpid:") {
-            single = digits(line[6..line.len()].trim().clone())
-        }
+/// What a claim records of this process beside its pid and start: nothing off Linux.
+fn own_identity(pid: u64) -> str needs { crew.run_pid.ProbeIo } {
+    if !(crew.run_pid.ProbeIo.platform() is .Linux) { return "" }
+    match crew.run_pid.current(pid) {
+        .Known { boot, ticks } => " linux=$boot:$ticks",
+        _ => " linux=unknown",
     }
-    if !single { return .None }
-    let boot = read_or_empty("/proc/sys/kernel/random/boot_id").trim().clone()
-    let stat = read_or_empty("/proc/$pid/stat")
-    // Field 22; comm may hold spaces and parentheses, so count from the last `)`.
-    let pieces = stat.split(")")
-    if boot == "" || pieces.len() < 2 { return .None }
-    let rest = pieces[pieces.len() - 1].trim().split(" ")
-    if rest.len() < 20 || !digits(rest[19].clone()) { return .None }
-    .Some("$boot:${rest[19]}")
-}
-
-/// What one claim file says of its owner.
-struct Owner {
-    pid: u64
-    started_ms: Option<u64>
-    /// `.None` with no identity field; `.Some("")` when the writer could not read one.
-    identity: Option<str>
-}
-
-fn parse_owner(text: str) -> Option<Owner> {
-    let line = if text.ends_with("\n") { text[0..text.len() - 1].clone() } else { text.clone() }
-    let parts = line.split(" ")
-    let .Some(pid) = number(parts[0].clone()) else { return .None }
-    if pid == 0 { return .None }
-    let owner = Owner { pid, started_ms: .None, identity: .None }
-    let at: u64 = 1
-    if at < parts.len() && number(parts[at].clone()) is .Some(started) {
-        owner.started_ms = .Some(started)
-        at += 1
-        if at < parts.len() && parts[at] == "rebase" { at += 1 }
-    }
-    if at < parts.len() {
-        let field = parts[at].clone()
-        if at + 1 != parts.len() || !field.starts_with("l") { return .None }
-        let value = after(field, "linux=") ?? ""
-        owner.identity = .Some(if value != "unknown" && text.ends_with("\n") { value } else { "" })
-    }
-    .Some(owner)
-}
-
-/// `ps -o lstart=` output (`Tue Dec 29 15:09:18 2026`, UTC) in epoch milliseconds.
-fn lstart_ms(text: str) -> Option<u64> {
-    let parts: Vec<str> = []
-    for part in text.trim().split(" ") {
-        if part != "" { parts.push(part.clone()) }
-    }
-    if parts.len() != 5 { return .None }
-    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"].to_vec()
-    let month: u64 = 0
-    for i in 0..months.len() {
-        if months[i] == parts[1] { month = i + 1 }
-    }
-    let clock = parts[3].split(":")
-    let .Some(day) = number(parts[2].clone()) else { return .None }
-    let .Some(year) = number(parts[4].clone()) else { return .None }
-    if month == 0 || clock.len() != 3 || year < 1970 { return .None }
-    let .Some(hour) = number(clock[0].clone()) else { return .None }
-    let .Some(minute) = number(clock[1].clone()) else { return .None }
-    let .Some(second) = number(clock[2].clone()) else { return .None }
-    // Days from 1970-01-01, counting years that start in March.
-    let y = if month <= 2 { year - 1 } else { year }
-    let m = if month > 2 { month - 3 } else { month + 9 }
-    let days = y * 365 + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + day - 1 - 719468
-    .Some((((days * 24 + hour) * 60 + minute) * 60 + second) * 1000)
-}
-
-/// `probeAlive` of `crew/run-pid.mjs`: `.Some(false)` only when the owner is positively gone.
-fn alive(owner: Owner, watcher: std.sys.SignalWatcher) -> Option<bool>
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
-    let seen: Option<bool> = try {
-        std.sys.Process.kill(owner.pid, 0)?
-        .Some(true)
-    } catch {
-        std.os.Errno { code } => if code == 3 { .Some(false) } else { .None },
-    }
-    if seen == .Some(false) { return seen }
-    let linux = read_or_empty("/proc/self/stat") != ""
-    if linux && owner.identity is .Some(recorded) {
-        if !recorded.contains(":") { return .None }
-        let .Some(current) = identity(owner.pid) else { return .None }
-        return if current == recorded { seen } else { .Some(false) }
-    }
-    if owner.started_ms is .Some(started) {
-        let env: Vec<str> = []
-        for (name, value) in std.sys.Env.vars() {
-            if name != "LC_ALL" && name != "TZ" { env.push("$name=$value") }
-        }
-        env.push("LC_ALL=C")
-        env.push("TZ=UTC0")
-        let run = crew.checks.run(crew.checks.Spec {
-            cwd: ".", program: "ps", args: ["-o", "lstart=", "-p", "${owner.pid}"].to_vec(), env, timeout_ms: 1000,
-        }, crew.checks.Controls.new(), watcher)
-        if run.status != "green" { return .None }
-        let .Some(start) = lstart_ms(run.stdout) else { return .None }
-        let apart = if start > started { start - started } else { started - start }
-        // A Linux host that slept moves `lstart`, so a mismatch there proves nothing.
-        if apart > 60000 { return if linux { .None } else { .Some(false) } }
-    }
-    seen
 }
 
 /// Takes `ci-learning.claim` in `dir` without waiting, reclaiming only from a dead owner.
 /// Returns the claim's path, which the caller removes.
-pub fn claim(dir: str, started_ms: u64, watcher: std.sys.SignalWatcher) -> str
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+pub fn claim(dir: str, started_ms: u64) -> str
+needs { std.sys.Fs, std.sys.Process, crew.run_pid.ProbeIo }
 fails { Failed, std.sys.IoError } {
     let path = "$dir/ci-learning.claim"
     let held = "$path is held by another writer"
     let pid = std.sys.Process.pid().to_u64()
-    let linux = read_or_empty("/proc/self/stat") != ""
-    let suffix = if linux { " linux=${identity(pid) ?? "unknown"}" } else { "" }
-    let mine = "$pid $started_ms$suffix\n"
+    let mine = "$pid $started_ms${own_identity(pid)}\n"
     let taken = try {
         create_new(path, mine)?
         true
@@ -621,8 +511,8 @@ fails { Failed, std.sys.IoError } {
     }
     if taken { return path }
     let text = read_or_empty(path)
-    let .Some(owner) = parse_owner(text) else { fail Failed { message: held.clone() } }
-    if text == mine || alive(owner, watcher) != .Some(false) { fail Failed { message: held.clone() } }
+    let .Some(owner) = crew.run_pid.parse(text) else { fail Failed { message: held.clone() } }
+    if text == mine || crew.run_pid.probe(owner) != .Some(false) { fail Failed { message: held.clone() } }
     let lock = "$dir/ci-learning.reclaim"
     try {
         create_new(lock, mine)?
@@ -630,7 +520,7 @@ fails { Failed, std.sys.IoError } {
         std.sys.IoError { .. } => fail Failed { message: held.clone() },
     }
     defer { let _ = remove_quiet(lock) }
-    if read_or_empty(path) != text || alive(owner, watcher) != .Some(false) { fail Failed { message: held.clone() } }
+    if read_or_empty(path) != text || crew.run_pid.probe(owner) != .Some(false) { fail Failed { message: held.clone() } }
     try {
         std.sys.Fs.remove(path)?
         create_new(path, mine)?
@@ -685,17 +575,11 @@ needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Refusal } {
     let have: Vec<str> = []
     for item in current { have.push(crew.record_json.text(item) ?? "") }
     let joined: Vec<str> = []
-    for item in have {
-        let out = std.bytes.Bytes.new()
-        crew.record_json.push_string(mut out, item)
-        joined.push(std.sys.decode_utf8_lossy(out.view_of().to_vec()))
-    }
+    for item in have { joined.push(quoted(item)) }
     let added = false
     for entry in entries {
         if !have.contains(entry) {
-            let out = std.bytes.Bytes.new()
-            crew.record_json.push_string(mut out, entry)
-            joined.push(std.sys.decode_utf8_lossy(out.view_of().to_vec()))
+            joined.push(quoted(entry))
             added = true
         }
     }
@@ -716,14 +600,14 @@ pub fn record_text(project: std.json.Value) -> str {
 }
 
 /// Writes the record under the claim, staged beside it and renamed over it.
-pub fn write(dir: str, crew_root: str, project: std.json.Value, started_ms: u64, watcher: std.sys.SignalWatcher)
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+pub fn write(dir: str, crew_root: str, project: std.json.Value, started_ms: u64)
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, crew.run_pid.ProbeIo }
 fails { Failed, Refusal, std.sys.IoError, std.Malformed } {
     let target = "$dir/project.json"
     require_project_directory(dir, crew_root)?
     let _ = regular_file(target)?
     std.sys.Fs.make_dir_all(dir)?
-    let held = claim(dir, started_ms, watcher)?
+    let held = claim(dir, started_ms)?
     defer { let _ = remove_quiet(held) }
     let merged = keep_accepted(target, project)?
     let staged = "$dir/.onboard-${std.sys.Process.pid()}-${std.sys.Clock.now()}"

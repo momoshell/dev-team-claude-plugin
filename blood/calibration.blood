@@ -65,19 +65,56 @@ struct Probe {
 
 const PENDING: str = "not-run"
 
-/// Whether `file` matches `pattern` as Node's `matchesGlob` says, or `.None` for a pattern form
-/// this does not support: literal segments, `*` within a segment and a whole `**` segment do.
+/// `pattern` with each `{a,b}` written out, or `.None` for a brace form this does not support:
+/// nested, unpaired, a `..` range, or a group with no comma.
+fn alternatives(pattern: str) -> Option<Vec<str>> {
+    let pieces = pattern.split("{")
+    let out = [pieces[0].clone()].to_vec()
+    if out[0].contains("}") { return .None }
+    for i in 1..pieces.len() {
+        let halves = pieces[i].split("}")
+        if halves.len() != 2 || !halves[0].contains(",") || halves[0].contains("..") || pieces[i - 1].ends_with("$$") {
+            return .None
+        }
+        let next: Vec<str> = []
+        for head in out {
+            for choice in halves[0].split(",") { next.push("$head$choice${halves[1]}") }
+        }
+        out = next
+    }
+    .Some(out)
+}
+
+/// Whether `file` matches `pattern` as Node's `matchesGlob` says, or `.None` for a pattern form this
+/// does not support: literal segments, `*` within a segment, a whole `**` segment and `{a,b}` do. Two
+/// `**` with a dot name are refused, because Node's answer then depends on where the name falls.
 pub fn glob(pattern: str, file: str) -> Option<bool> needs { std.sys.Fs } {
-    for form in ["?", "[", "]", "{", "}", "\\", "@(", "+(", "!(", "*("] {
+    if pattern.starts_with("!") || pattern.starts_with("#") { return .None }
+    let .Some(choices) = alternatives(pattern) else { return .None }
+    let hit = false
+    for choice in choices {
+        let .Some(one) = plain_glob(choice, file) else { return .None }
+        if one { hit = true }
+    }
+    .Some(hit)
+}
+
+fn plain_glob(pattern: str, file: str) -> Option<bool> needs { std.sys.Fs } {
+    for form in ["?", "[", "]", "\\", "@(", "+(", "!(", "*("] {
         if pattern.contains(form) { return .None }
     }
-    if pattern.starts_with("!") || pattern.starts_with("#") { return .None }
+    // Node ignores case in wildcard segments on macOS, and `lower` knows only ASCII letters.
+    let fold = try { !std.sys.Fs.exists("/proc/self/stat")? } catch { std.sys.IoError { .. } => false }
     let parts = pattern.split("/")
+    let globstars: u64 = 0
+    let dotted = false
     for part in parts {
         if part == "" || part == "." || part == ".." { return .None }
+        if part == "**" { globstars += 1 }
+        if part.starts_with(".") { dotted = true }
+        if fold && part.contains("*") && !part.is_ascii() { return .None }
     }
-    // Node ignores case in wildcard segments on macOS.
-    let fold = try { !std.sys.Fs.exists("/proc/self/stat")? } catch { std.sys.IoError { .. } => false }
+    if globstars > 1 && dotted { return .None }
     .Some(path_match(parts, 0, file.split("/"), 0, fold))
 }
 
@@ -147,10 +184,17 @@ fn expand(token: str, keys: Vec<str>, values: Vec<str>) -> str {
 /// A command's words with its `{tokens}` replaced. No shell reads them.
 pub fn words(text: str, keys: Vec<str>, values: Vec<str>) -> Vec<str> {
     let out: Vec<str> = []
-    let spaced = text.replace("\t", " ").replace("\n", " ").replace("\r", " ").replace("\u{b}", " ").replace("\u{c}", " ")
-    for word in spaced.split(" ") {
-        if word != "" { out.push(expand(word, keys, values)) }
+    let start: u64 = 0
+    let at: u64 = 0
+    for ch in text.chars() {
+        let next = at + crew.readgate.utf8_len(ch)
+        if crew.readgate.is_space(ch) {
+            if at > start { out.push(expand(text[start..at].clone(), keys, values)) }
+            start = next
+        }
+        at = next
     }
+    if at > start { out.push(expand(text[start..at].clone(), keys, values)) }
     out
 }
 
@@ -350,10 +394,9 @@ needs { std.sys.Fs } fails { crew.onboard_record.Failed } {
             fail crew.onboard_record.Failed { message: "unknown key ${crew.onboard_record.shown(key)}" }
         }
     }
-    let allowed = ["match", "run", "setup", "build", "list", "manifest", "newTestFile"].to_vec()
     for i in 0..entries.len() {
         for (key, _) in crew.record_json.fields(entries[i].clone()) ?? [] {
-            if !allowed.contains(key) {
+            if !crew.onboard_record.entry_key(key) {
                 fail crew.onboard_record.Failed { message: "unknown key proof[$i].${crew.onboard_record.shown(key)}" }
             }
         }
@@ -397,8 +440,8 @@ needs { std.sys.Fs } fails { crew.onboard_record.Failed } {
             pass: string(c, "pass"), fail_title: string(c, "fail"),
         }
         let bad = "invalid calibration for ${entries[i].pattern}"
-        if !crew.onboard_record.literal_relative(probe.file) || probe.text == "" || probe.pass.trim() == ""
-            || probe.fail_title.trim() == "" || probe.pass == probe.fail_title {
+        if !crew.onboard_record.literal_relative(probe.file) || probe.text == "" || crew.readgate.trim_space(probe.pass) == ""
+            || crew.readgate.trim_space(probe.fail_title) == "" || probe.pass == probe.fail_title {
             fail crew.onboard_record.Failed { message: bad }
         }
         // The probe's own entry must be the first that claims its file.
@@ -471,7 +514,7 @@ fn all_proven(rows: Vec<Row>) -> bool {
 
 /// Calibrates the draft and, only when everything is proven and cleaned up, writes the record.
 pub fn check(checkout: str, draft: str, project_dir: str, crew_root: str, budgets: Budgets, started_ms: u64, watcher: std.sys.SignalWatcher) -> Report
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, crew.run_pid.ProbeIo } {
     let rows: Vec<Row> = []
     let trees: Vec<Tree> = []
     let r = Runner { checkout: checkout.clone(), project_dir: project_dir.clone(), budgets, proof_ms: budgets.proof_ms }
@@ -497,7 +540,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
     try {
         // A stop that arrived during cleanup still ends the run without writing.
         if std.sys.Signals.wait(watcher, .Some(0))? is .Some(_) { fail crew.onboard_record.Failed { message: "cancelled" } }
-        crew.onboard_record.write(project_dir, crew_root, project, started_ms, watcher)?
+        crew.onboard_record.write(project_dir, crew_root, project, started_ms)?
     } catch {
         crew.onboard_record.Failed { message } => refuse(mut rows, message),
         crew.onboard_record.Refusal { message, .. } => refuse(mut rows, message),

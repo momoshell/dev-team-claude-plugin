@@ -173,6 +173,7 @@ fails { std.sys.IoError } {
     let timed_out = false
     let overflow = false
     let cancelled = false
+    let stopped = false
     let proven = false
     // 0 while the command runs, 1 after TERM, 2 after KILL.
     let phase: u64 = 0
@@ -211,6 +212,7 @@ fails { std.sys.IoError } {
             if closed || timed_out || overflow {
                 start = true
             } else if !controls.hold_stop && std.sys.Signals.wait(watcher, .Some(0))? is .Some(_) {
+                stopped = true
                 if !exited || group_state(controls.probe, pgid) == "live" {
                     cancelled = true
                     start = true
@@ -269,7 +271,7 @@ fails { std.sys.IoError } {
         status, reason, code,
         stdout: std.sys.decode_utf8_lossy(out.view_of().to_vec()),
         stderr: std.sys.decode_utf8_lossy(err.view_of().to_vec()),
-        timed_out, unproven: !proven, stopped: cancelled,
+        timed_out, unproven: !proven, stopped,
     }
 }
 

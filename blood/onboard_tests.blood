@@ -98,7 +98,7 @@ fn isolated(root: str) -> std.sys.EnvPatch fails { std.Malformed } {
 }
 
 fn run_verb(argv: Vec<str>, no_node: bool) -> u8
-needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, crew.run_pid.ProbeIo } {
     verb(argv, no_node, crew.calibration.Budgets.new())
 }
 
@@ -113,7 +113,7 @@ test "bare onboard directs invalid records to calibration and prints a valid one
         let project = r#"{"suite":"npm test","proof":[]}"#
         std.sys.Fs.make_dir_all("$repo/.crew")?
         provide { std.sys.Env.Overlay(isolated(root)?) } {
-            provide { std.sys.ProcSys, std.sys.Signals.Test } {
+            provide { std.sys.ProcSys, std.sys.Signals.Test, crew.run_pid.ProbeIo.Live } {
                 for (path, text, reason) in [
                     ("$repo/.crew/project.json", project.clone(), "not-onboarded"),
                     (target.clone(), sealed(project, "wrong"), "onboarding-stale"),
@@ -147,7 +147,7 @@ test "check prints the seat probe rows unchanged and stops with its status witho
         fixture(root, "crew onboard: seat x: unavailable: refused\n", 3)?
         put("$root/draft.json", r#"{"suite":"npm test","proof":[]}"#)?
         provide { std.sys.Env.Overlay(isolated(root)?) } {
-            provide { std.sys.ProcSys, std.sys.Signals.Test, std.sys.Stdio.Capture } {
+            provide { std.sys.ProcSys, std.sys.Signals.Test, std.sys.Stdio.Capture, crew.run_pid.ProbeIo.Live } {
                 assert run_verb(["--check", "$root/draft.json", "--checkout", "$root/repo"].to_vec(), false) == 3
                 assert std.sys.Stdio.Capture.stdout_text()? == "crew onboard: seat x: unavailable: refused\n"
             }
@@ -160,7 +160,7 @@ test "check prints the seat probe rows unchanged and stops with its status witho
 test "CREW_NO_NODE refuses check and seats by name" {
     provide { std.sys.Host } {
         for (argv, name) in [(["--check", "draft.json"].to_vec(), "onboard --check"), (["--seats"].to_vec(), "onboard --seats")] {
-            provide { std.sys.ProcSys, std.sys.Signals.Test, std.sys.Stdio.Capture } {
+            provide { std.sys.ProcSys, std.sys.Signals.Test, std.sys.Stdio.Capture, crew.run_pid.ProbeIo.Live } {
                 assert run_verb(argv.clone(), true) == 1
                 assert std.sys.Stdio.Capture.stderr_text()? == "crew ${name.clone()}: not ported to Blood, and CREW_NO_NODE=1 refuses to pass it to Node\n"
             }
@@ -179,12 +179,10 @@ test "a symlinked project record is refused" {
 }
 
 fn claimed(dir: str) -> bool
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+needs { std.sys.Fs, std.sys.Process, crew.run_pid.ProbeIo }
 fails { std.sys.IoError } {
-    let watcher = crew.child.stop_signals()?
-    defer std.sys.Signals.close(move watcher)?
     try {
-        let _ = crew.onboard_record.claim(dir, 1, watcher)?
+        let _ = crew.onboard_record.claim(dir, 1)?
         true
     } catch {
         crew.onboard_record.Failed { .. } => false,
@@ -194,7 +192,7 @@ fails { std.sys.IoError } {
 
 test "a record claim is refused while its holder lives or is unreadable, and reclaimed when it is dead" {
     provide { std.sys.Host } {
-        provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        provide { std.sys.ProcSys, std.sys.Signals.Test, crew.run_pid.ProbeIo.Live } {
             let tmp = std.r#test.TempDir.with_prefix("onboard-claim-")?
             defer std.r#test.TempDir.close(move tmp)?
             let path = tmp.join("ci-learning.claim")?
@@ -228,7 +226,7 @@ fails { std.sys.IoError } {
 
 /// Runs Node and then Blood on the same files and compares what each says and writes.
 fn compare(root: str, home: str, argv: Vec<str>)
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, crew.run_pid.ProbeIo }
 fails { std.sys.IoError, std.Malformed } {
     let target = "$root/home/.crew/projects/github.com/o/r/project.json"
     let had = std.sys.Fs.exists(target)?
@@ -255,7 +253,7 @@ fails { std.sys.IoError, std.Malformed } {
 
 test "onboard compares with Node on one synthetic checkout" {
     provide { std.sys.Host } {
-        provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        provide { std.sys.ProcSys, std.sys.Signals.Test, crew.run_pid.ProbeIo.Live } {
             let tmp = std.r#test.TempDir.with_prefix("onboard-compare-")?
             defer std.r#test.TempDir.close(move tmp)?
             let root = tmp.path()
@@ -270,7 +268,12 @@ test "onboard compares with Node on one synthetic checkout" {
             let entry = "{\"match\":\"probe/**\",\"run\":\"cp {file} {report}\",\"build\":\"git --version\",\"list\":\"git --version\",\"calibrate\":{\"file\":\"probe/p.xml\",\"text\":\"$probe\",\"pass\":\"passes\",\"fail\":\"fails\"}}"
             put("$root/green.json", "{\"suite\":\"npm test — é\",\"maxActiveLanes\":1e3,\"suiteLock\":true,\"builderChecks\":[\"a\\tb\"],\"worktreeSetup\":\"git --version\",\"proof\":[$entry]}")?
             put("$root/red.json", "{\"suite\":\"npm test\",\"proof\":[${entry.replace("\"pass\":\"passes\"", "\"pass\":\"absent\"")}]}")?
+            compare(root, home, [])?
             compare(root, home, ["--check", "$root/red.json"].to_vec())?
+            put("$root/unknown.json", r#"{"suite":"npm test","proof":[],"bogus":1}"#)?
+            compare(root, home, ["--check", "$root/unknown.json"].to_vec())?
+            put("$root/none.json", r#"{"suite":"npm test","proof":[]}"#)?
+            compare(root, home, ["--check", "$root/none.json"].to_vec())?
             // An accepted CI check in the record outlives a draft that lacks it.
             let target = "$root/home/.crew/projects/github.com/o/r/project.json"
             let kept = "bash {projectDir}/ci-check-0123456789abcdef-1.sh"

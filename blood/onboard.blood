@@ -153,7 +153,7 @@ needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys
 
 /// Runs the verb on the arguments after `onboard` and returns its exit code.
 pub fn verb(argv: Vec<str>, no_node: bool, budgets: crew.calibration.Budgets) -> u8
-needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, crew.run_pid.ProbeIo } {
     let started_ms = (std.sys.Clock.wall().ns / 1000000).to_u64()
     let cwd = try {
         std.sys.Fs.resolve(".")?
@@ -190,7 +190,7 @@ needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys
 }
 
 fn run(args: Args, cwd: str, budgets: crew.calibration.Budgets, started_ms: u64, watcher: std.sys.SignalWatcher) -> u8
-needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, crew.run_pid.ProbeIo } {
     let checkout = args.checkout.clone()
     if checkout == "" {
         let git = crew.checks.run(crew.checks.Spec {
@@ -207,7 +207,11 @@ needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys
         }
         checkout = git.stdout.trim().clone()
     }
-    let crew_root = crew.onboard_record.resolve(cwd, "${std.sys.Env.var("HOME") ?? ""}/.crew")
+    let .Some(home) = crew.lane_core.home() else {
+        std.sys.Stdio.eprintln("crew onboard: HOME is not set")
+        return 1
+    }
+    let crew_root = crew.onboard_record.resolve(cwd, "$home/.crew")
     let dir = ""
     try {
         dir = crew.onboard_record.project_dir(checkout, crew_root, 60000, watcher)?

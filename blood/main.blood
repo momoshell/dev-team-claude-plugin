@@ -92,7 +92,7 @@ needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, crew.run_pid.ProbeIo, crew.wait.
 
 /// `onboard` runs here. `--seats` is Node's own process, exactly as an unported verb is.
 fn onboard(no_node: bool) -> u8
-needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, crew.run_pid.ProbeIo } {
     let argv: Vec<str> = []
     try {
         let raw = std.os.args_bytes()

@@ -35,7 +35,7 @@ fn entry(dir_name: str, extra: str, text: str) -> str {
 }
 
 fn calibrated(f: Fx, draft: str) -> Report
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, crew.run_pid.ProbeIo }
 fails { std.sys.IoError } {
     let path = "${f.repo}/../draft.json"
     std.sys.Fs.write(path, std.bytes.of_str(draft))?
@@ -64,7 +64,7 @@ fn reload(f: Fx) -> bool needs { std.sys.Fs } {
 
 /// Green or red as expected, a record exactly when green, and one that reads back.
 fn expect(f: Fx, field: str, green: bool)
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, crew.run_pid.ProbeIo }
 fails { std.sys.IoError } {
     forget(f)?
     let got = calibrated(f, "{\"suite\":\"npm test\",\"proof\":[]$field}")?
@@ -75,7 +75,7 @@ fails { std.sys.IoError } {
 
 test "checkOnboarding records a valid builderChecks list and refuses a string, an empty or a multi-line entry and unknown keys without writing" {
     provide { std.sys.Host } {
-        provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        provide { std.sys.ProcSys, std.sys.Signals.Test, crew.run_pid.ProbeIo.Live } {
             let tmp = std.r#test.TempDir.with_prefix("cal-checks-")?
             defer std.r#test.TempDir.close(move tmp)?
             let f = fixture(tmp.path())?
@@ -100,7 +100,7 @@ test "checkOnboarding records a valid builderChecks list and refuses a string, a
 
 test "checkOnboarding records a configured proofTimeoutMs and maxActiveLanes and refuses an invalid one without writing it" {
     provide { std.sys.Host } {
-        provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        provide { std.sys.ProcSys, std.sys.Signals.Test, crew.run_pid.ProbeIo.Live } {
             let tmp = std.r#test.TempDir.with_prefix("cal-timeout-")?
             defer std.r#test.TempDir.close(move tmp)?
             let f = fixture(tmp.path())?
@@ -127,7 +127,7 @@ test "checkOnboarding records a configured proofTimeoutMs and maxActiveLanes and
 
 test "checkOnboarding records a configured suiteTimeoutMs and refuses an invalid one without writing it" {
     provide { std.sys.Host } {
-        provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        provide { std.sys.ProcSys, std.sys.Signals.Test, crew.run_pid.ProbeIo.Live } {
             let tmp = std.r#test.TempDir.with_prefix("cal-suite-")?
             defer std.r#test.TempDir.close(move tmp)?
             let f = fixture(tmp.path())?
@@ -140,7 +140,7 @@ test "checkOnboarding records a configured suiteTimeoutMs and refuses an invalid
 
 test "checkOnboarding records worktreeSetup, and a changed or added worktreeSetup reads onboarding-stale" {
     provide { std.sys.Host } {
-        provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        provide { std.sys.ProcSys, std.sys.Signals.Test, crew.run_pid.ProbeIo.Live } {
             let tmp = std.r#test.TempDir.with_prefix("cal-setup-")?
             defer std.r#test.TempDir.close(move tmp)?
             let f = fixture(tmp.path())?
@@ -165,7 +165,7 @@ test "checkOnboarding records worktreeSetup, and a changed or added worktreeSetu
 
 test "calibration isolates each build and its probes" {
     provide { std.sys.Host } {
-        provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        provide { std.sys.ProcSys, std.sys.Signals.Test, crew.run_pid.ProbeIo.Live } {
             let tmp = std.r#test.TempDir.with_prefix("cal-isolated-")?
             defer std.r#test.TempDir.close(move tmp)?
             let f = fixture(tmp.path())?
@@ -191,7 +191,7 @@ test "calibration isolates each build and its probes" {
 
 test "a worktree that cannot be removed is kept and reported as cleanup-unproven" {
     provide { std.sys.Host } {
-        provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        provide { std.sys.ProcSys, std.sys.Signals.Test, crew.run_pid.ProbeIo.Live } {
             let tmp = std.r#test.TempDir.with_prefix("cal-kept-")?
             defer std.r#test.TempDir.close(move tmp)?
             let f = fixture(tmp.path())?
@@ -214,7 +214,7 @@ test "a worktree that cannot be removed is kept and reported as cleanup-unproven
 
 test "a failed git worktree add is reported, runs no command and leaves no temp dir" {
     provide { std.sys.Host } {
-        provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        provide { std.sys.ProcSys, std.sys.Signals.Test, crew.run_pid.ProbeIo.Live } {
             let tmp = std.r#test.TempDir.with_prefix("cal-add-")?
             defer std.r#test.TempDir.close(move tmp)?
             let f = fixture(tmp.path())?
@@ -266,10 +266,11 @@ test "match globs agree with Node matchesGlob for the supported forms" {
             (".d/**", ".d/x", true), ("a/**/x", "a/.d/x", false), ("a.js", "A.js", false), ("*.js*", "a.js", true),
             ("a**", "ab", true), ("a**", "a/b", false), ("a*c", "abc", true), ("a/**/c", "a/b/c", true),
             ("a/**/c", "a/c", true), ("*", "a/b", false), ("**", "a/b", true), ("**/.a", ".a", true),
+            ("{a,b}/*.{js,ts}", "b/x.ts", true), ("{a,b}/*.{js,ts}", "c/x.ts", false), ("{a,b}*", ".a", false), ("{a/b,c}", "a/b", true),
         ] {
             assert glob(pattern.clone(), file.clone()) == .Some(want)
         }
-        for pattern in ["a?", "[ab]", "{a,b}", "!a", "#a", "./x.js", "a//b", "+(a)"] {
+        for pattern in ["a?", "[ab]", "{a}", "{a", "a}", "{a,{b,c}}", "{1..3}", "$${a,b}", "{a,}/b", "{?,b}", "**/a/**/.b", "!a", "#a", "./x.js", "a//b", "+(a)"] {
             assert glob(pattern.clone(), "a") == .None
         }
     }

@@ -31,6 +31,8 @@ pub enum Stop {
     LeadUnavailable, SeatUnmeasured, AuthenticationFailed, SeatEscalated, EnvelopeRefused, NoProgress,
     HeadMoved, PathsUnmeasured, DirtyWorktree, BaseRed, RebaseConflict, CommitFailed, FetchFailed,
     PushFailed, PrFailed, RunnerThrew,
+    Timeout, SpawnError, CleanupUnproven, OutputLimit, SuiteSignal, SuiteCancelled, InvalidInput,
+    SuiteLockTimeout, SuiteLockUnavailable, ExitNonzero, RedAfterEnvironmentRerun, LaneOverlap,
 }
 
 pub fn Stop.reason(why: Stop) -> str {
@@ -51,6 +53,18 @@ pub fn Stop.reason(why: Stop) -> str {
         .PushFailed => "push-unmeasured",
         .PrFailed => "pr-unmeasured",
         .RunnerThrew => "runner-threw",
+        .Timeout => "timeout",
+        .SpawnError => "spawn-error",
+        .CleanupUnproven => "cleanup-unproven",
+        .OutputLimit => "output-limit",
+        .SuiteSignal => "signal",
+        .SuiteCancelled => "cancelled",
+        .InvalidInput => "invalid-input",
+        .SuiteLockTimeout => "suite-lock-timeout",
+        .SuiteLockUnavailable => "suite-lock-unavailable",
+        .ExitNonzero => "exit-nonzero",
+        .RedAfterEnvironmentRerun => "red-after-environment-rerun",
+        .LaneOverlap => "lane-overlap",
     }
 }
 
@@ -91,13 +105,13 @@ fn seat_stops(more: Vec<Stop>) -> Vec<Stop> {
 /// The stage table.
 pub fn table() -> Vec<Row> {
     [
-        row(.Plan, "plan", .Some(.BaseFetch), .None, seat_stops([]), .Some(.Planner)),
+        row(.Plan, "plan", .Some(.BaseFetch), .None, seat_stops([.LaneOverlap]), .Some(.Planner)),
         row(.BaseFetch, "fetch", .Some(.BaseRebase), .None, [.FetchFailed, .RunnerThrew], .None),
         row(.BaseRebase, "rebase", .Some(.Build), .None, [.FetchFailed, .RebaseConflict, .DirtyWorktree, .RunnerThrew], .None),
         row(.Build, "build", .Some(.FastCheck), .Some(.Build), seat_stops([.HeadMoved, .PathsUnmeasured, .DirtyWorktree]), .Some(.Builder)),
         row(.FastCheck, "fast-check", .Some(.Proof), .Some(.Build), [.BaseRed, .NoProgress, .RunnerThrew], .None),
         unported(.Proof, "proof", .Some(.Suite)),
-        unported(.Suite, "suite", .Some(.Review)),
+        row(.Suite, "suite", .Some(.Review), .Some(.Build), [.SeatUnmeasured, .PathsUnmeasured, .DirtyWorktree, .Timeout, .SpawnError, .CleanupUnproven, .OutputLimit, .SuiteSignal, .SuiteCancelled, .InvalidInput, .SuiteLockTimeout, .SuiteLockUnavailable, .ExitNonzero, .RedAfterEnvironmentRerun, .RunnerThrew], .None),
         row(.Review, "review", .Some(.SecondReview), .Some(.Build), seat_stops([.PathsUnmeasured, .DirtyWorktree]), .Some(.Reviewer)),
         unported(.SecondReview, "second-review", .Some(.OutwardCheck)),
         unported(.OutwardCheck, "outward-check", .Some(.Lead)),
@@ -125,6 +139,8 @@ pub struct Rounds {
     pub planner: u64 = 2
     pub builder: u64 = 2
     pub reviewer: u64 = 2
+    /// Tier mechanical: builder only, and a red suite has its one repair turn whatever the bound.
+    pub mechanical: bool = false
 }
 
 @derive(Copy, std.Eq, std.Hash, std.Show)
@@ -142,20 +158,23 @@ pub struct State {
     pub built: u64
     pub reviewed: u64
     pub ending: Ending
+    /// A mechanical lane's one suite repair turn is taken.
+    pub repaired: bool = false
 }
 
-/// A run about to take its first planner turn.
-pub fn start() -> State {
+/// A run about to take its first planner turn, or on a mechanical lane its fetch.
+pub fn start(rounds: Rounds) -> State {
+    if rounds.mechanical { return State { at: .BaseFetch, planned: 0, built: 0, reviewed: 0, ending: .Open } }
     State { at: .Plan, planned: 1, built: 0, reviewed: 0, ending: .Open }
 }
 
 fn stopped(state: State, why: Stop) -> State {
-    State { at: state.at, planned: state.planned, built: state.built, reviewed: state.reviewed, ending: .Stopped { why } }
+    State { at: state.at, planned: state.planned, built: state.built, reviewed: state.reviewed, ending: .Stopped { why }, repaired: state.repaired }
 }
 
 /// Enters `stage`, spending its seat's round. A spent bound is where Node consults the lead.
 fn enter(rows: Vec<Row>, rounds: Rounds, state: State, stage: Stage) -> State {
-    let next = State { at: stage, planned: state.planned, built: state.built, reviewed: state.reviewed, ending: state.ending }
+    let next = State { at: stage, planned: state.planned, built: state.built, reviewed: state.reviewed, ending: state.ending, repaired: state.repaired }
     if rows[find(rows, stage)].seat is .Some(seat) {
         match seat {
             .Planner => {
@@ -182,11 +201,19 @@ pub fn step(rows: Vec<Row>, rounds: Rounds, state: State, event: Event) -> Optio
     let at = find(rows, state.at)
     match event {
         .Passed => {
+            // A mechanical lane is not reviewed.
+            if rounds.mechanical && state.at == .Suite { return .Some(enter(rows, rounds, state, .Commit)) }
             if rows[at].next is .Some(stage) { return .Some(enter(rows, rounds, state, stage)) }
-            .Some(State { at: state.at, planned: state.planned, built: state.built, reviewed: state.reviewed, ending: .Pr })
+            .Some(State { at: state.at, planned: state.planned, built: state.built, reviewed: state.reviewed, ending: .Pr, repaired: state.repaired })
         },
         .Rework => {
-            if rows[at].rework is .Some(stage) { return .Some(enter(rows, rounds, state, stage)) }
+            if rows[at].rework is .Some(stage) {
+                if rounds.mechanical && state.at == .Suite {
+                    if state.repaired { return .Some(stopped(state, .ExitNonzero)) }
+                    return .Some(State { at: stage, planned: state.planned, built: state.built + 1, reviewed: state.reviewed, ending: state.ending, repaired: true })
+                }
+                return .Some(enter(rows, rounds, state, stage))
+            }
             .None
         },
         .Failed { why } => {

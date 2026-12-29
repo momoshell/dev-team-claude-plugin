@@ -1,7 +1,7 @@
 # Architecture decision register
 
 Every ADR number this repo has ever minted, ratified or not. **Grep here before
-minting a new one** — the next free number is **061**.
+minting a new one** — the next free number is **062**.
 
 That instruction is the point of the file. ADR numbers are cited from shipped
 code as the authority for invariants (`crew/loop.mjs`), and those citations name *numbers,
@@ -88,6 +88,7 @@ not free.
 | 058 | Proof runners are project-declared; crew reads JUnit | accepted 2026-12-12, operator decision (#2760); proposed 2026-11-04 in the operator session | below |
 | 059 | Plugin hooks for the brief and onboarding gates; amends ADR-050 Amendment 1 | accepted 2026-12-12, operator decision (#2760); proposed 2026-11-04 by operator decision (issue #2195); `hooks/hooks.json` registers both hooks | [full document](adr-059-plugin-hooks-for-the-gates.md) |
 | 060 | Local roster overrides over committed defaults; amends ADR-052 | project layer moved out of the repository, 2026-12-14 (#2821); ratified 2026-11-11, operator decision, issue #2256; note: the availability probe (issue #2257) shipped in `crew/seat-probe.mjs` with `crew onboard --seats` | [full document](adr-060-local-roster-overrides.md) |
+| 061 | The crew runtime moves to Blood, with one bridge per agent | proposed 2026-12-29 on `integration/blood`, operator decisions of that day (epic #2940); the document is on that branch until it merges | `docs/adr/adr-061-crew-runtime-in-blood.md` on `integration/blood` |
 
 ### The 014–019 tangle, recorded so nobody re-derives it
 

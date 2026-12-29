@@ -198,7 +198,7 @@ The project record sets `verificationBoundary` to `drill`. The operator session 
 
 - **D1, 2026-12-29.** Everything lives in Blood, with one explicit bridge per agent. See Agent bridges.
 - **D5, 2026-12-29.** The binary is named `crew`. The name does not depend on the implementation.
-- **D4, 2026-12-29.** One epic, one epic and one milestone per phase, and one issue per feature, all filed on GitHub.
+- **D4, 2026-12-29.** One epic, one epic and one milestone per phase, and one issue per feature, all filed on GitHub. The epic is #2940. The phase epics are #2941 (phase 0) to #2949 (phase 8). The features are #2950 (F1) to #2980 (F31), in order. A PR into `integration/blood` does not close its issue, so each one is closed by hand at merge.
 - **D3, 2026-12-29.** `main` takes crew changes with no limit during the port. Everything is made ready on `integration/blood`. Measured on that day: 34 commits and 4,078 added source lines under `crew/`, `bin/` and `hooks/` in 7 days, with `loop.mjs` the most-changed file. If phase 6 cannot keep up with it, this decision is reopened at the F14 checkpoint.
 - **D2, 2026-12-29.** The visualizer server stays in Node and gets its data from the binary. A move to Blood can be looked at again after cutover.
 

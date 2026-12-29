@@ -250,7 +250,7 @@ test "rebase cleans up a rebase that was interrupted" {
         diverge(at, "c")?
         let before = state(at)?
         let broken = with_git(at, root, "case \"$$*\" in *--abort*) ;; *' rebase '*) git \"$$@\"; kill -TERM $$$$ ;; esac")?
-        assert rebase(broken) is .Refused { .. }
+        assert rebase(broken) is .Conflict { .. }
         assert state(at)? == before
     } }
 }

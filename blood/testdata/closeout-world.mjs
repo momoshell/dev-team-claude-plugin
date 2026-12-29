@@ -47,6 +47,8 @@ const stopped = { event: 'verdict', lane, at: 2, status: 'stopped', reason: 'x' 
 const gh = (view, code = 0) => { write(join(home, 'gh.out'), typeof view === 'string' ? view : JSON.stringify(view)); write(join(home, 'gh.code'), String(code)) }
 const head = () => git(checkout, 'rev-parse', `refs/heads/${lane}`)
 const deadPid = spawnSync('true').pid
+// macOS proves this process by its start time.
+const selfStarted = Math.floor(Date.now() - process.uptime() * 1000)
 const owned = []
 
 function build() {
@@ -158,9 +160,9 @@ const start = (command, args) => {
   spawnSync('sleep', ['0.2'])
   return pid
 }
-const seat = (change = {}, argument) => () => {
+const seat = (change = {}, argument, code = 'setInterval(() => {}, 1000)') => () => {
   const acp = join(laneDir, lane, 'seat-runtime/acp-seat-x/acp'), file = join(acp, 'builder/pgid')
-  const pid = start(process.execPath, ['-e', 'setInterval(() => {}, 1000)', argument ?? file])
+  const pid = start(process.execPath, ['-e', code, argument ?? file])
   const at = Date.now()
   write(file, `${pid}\n`)
   write(join(acp, '.builder.active.json'), JSON.stringify({ evidence: { kind: 'pgid', file }, pid, phase: 'running', dir: dirname(file), owner: { pid: deadPid, startedAt: at }, startedAt: at, at, ...change }))
@@ -225,7 +227,7 @@ const cases = {
   13() {
     compare('no locator', () => { bare(); rows({ event: 'worktree-setup' }) }, discard, /remove '<lane-worktree>'/)
     compare('orphan', () => { bare(); rows(locator()); orphaned() }, discard, /already absent/)
-    compare('starter alive', () => { bare(); rows(locator({ pid: process.pid })); orphaned() }, discard, /may still be starting/)
+    compare('starter alive', () => { bare(); rows(locator({ pid: process.pid, startedAt: selfStarted })); orphaned() }, discard, /may still be starting/)
     compare('pending', () => { bare(); rows(locator()); orphaned(); note('launch.pending', '') }, discard)
     compare('registered', () => { bare(); rows(locator()); git(checkout, 'update-ref', `refs/remotes/origin/${lane}`, head()) }, discard, /^0 discarded/)
     compare('branch only', () => { bare(); rows(locator()); git(checkout, 'worktree', 'remove', tree) }, discard)
@@ -263,9 +265,20 @@ const cases = {
     compare('unreadable runtime', () => symlinkSync('/nowhere', join(laneDir, lane, 'seat-runtime')), [lane], /not proven/)
     compare('unreadable pgid', () => mkdirSync(join(laneDir, lane, 'seat-runtime/acp-seat-x/acp/builder/pgid'), { recursive: true }), [lane], /not proven/)
   },
-  27() { seated(seat({ evidence: { kind: 'pgid', file: '/other' } }), /not proven stopped/, true); seated(seat({ phase: 'reserved' }), /not proven stopped/, true) },
+  27() {
+    seated(seat({ pid: deadPid }), /not proven stopped/, true)
+    // One group named by two seats, one of them without a marker.
+    seated(() => {
+      const after = seat()(), acp = join(laneDir, lane, 'seat-runtime/acp-seat-x/acp')
+      write(join(acp, 'planner/pgid'), readFileSync(join(acp, 'builder/pgid'), 'utf8'))
+      return after
+    }, /not proven stopped/, true)
+    seated(seat({ evidence: { kind: 'pgid', file: '/other' } }), /not proven stopped/, true)
+    seated(seat({ phase: 'reserved' }), /not proven stopped/, true)
+  },
   28() {
     seated(seat(), /stopped seat builder/, false)
+    seated(seat({}, undefined, 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000)'), /stopped seat builder/, false)
     // A seat that started just before the clocks went back, as `ps` prints it in local time.
     env.TZ = 'Europe/Budapest'
     const at = Date.parse('2026-10-24T23:30:00Z')
@@ -276,7 +289,11 @@ const cases = {
     env.TZ = 'UTC'
   },
   29() { seated(seat({ owner: { pid: process.pid, startedAt: 1 } }), /not proven stopped/, true) },
-  30() { seated(seat({ startedAt: 1, at: 2, owner: { pid: deadPid, startedAt: 1 } }), /not proven stopped/, true) },
+  30() {
+    seated(seat({ startedAt: 1, at: 2, owner: { pid: deadPid, startedAt: 1 } }), /not proven stopped/, true)
+    const later = Date.now() + 3600000
+    seated(seat({ startedAt: later, at: later, owner: { pid: deadPid, startedAt: later } }), /not proven stopped/, true)
+  },
   31() { compare('live pid', () => { rows(stopped); note('run.pid', `${process.pid}\n`) }, discard, /is not stopped/) },
   32() {
     compare('dirty', dirty, discard, /recover with git branch/)
@@ -287,15 +304,20 @@ const cases = {
       const program = join(tree, 'ignored-sleep')
       copyFileSync(realpathSync('/bin/sleep'), program); chmodSync(program, 0o755)
       const inside = start(program, ['30'])
+      // A program that ignores TERM, and one in a folder whose name only starts like the worktree's.
+      const stubborn = join(tree, 'ignored-node'), beside = `${tree}-other/sleep`
+      copyFileSync(process.execPath, stubborn); chmodSync(stubborn, 0o755)
+      mkdirSync(dirname(beside)); copyFileSync(program, beside); chmodSync(beside, 0o755)
+      const deaf = start(stubborn, ['-e', 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000)']), other = start(beside, ['30'])
       const visitor = Number(execFileSync('sh', ['-c', 'cd "$0" && { setsid sleep 30 >/dev/null 2>&1 & echo $!; }', tree], { encoding: 'utf8' }))
       owned.push(visitor); spawnSync('sleep', ['0.2'])
       return () => {
-        const after = [alive(inside), alive(visitor)]
-        if (after[1]) process.kill(visitor, 'SIGKILL')
+        const after = [inside, visitor, deaf, other].map(alive)
+        for (const pid of [visitor, other]) if (alive(pid)) process.kill(pid, 'SIGKILL')
         return after
       }
     }
-    assert.deepEqual(compare('worktree processes', processes, [lane], /cwd only, left running/).processes, [false, true])
+    assert.deepEqual(compare('worktree processes', processes, [lane], /cwd only, left running/).processes, [false, true, false, true])
   },
   33() { compare('other worktree, discard', () => { rows(stopped); note('lean.json', JSON.stringify({ id: lane, cwd: checkout })) }, discard, /is not dt-one/) },
   34() { for (const args of [[], ['--discard'], [lane, '--force'], [lane, '--discard', 'x']]) compare(`usage ${args}`, undefined, args, /^2 usage: crew closeout/) },

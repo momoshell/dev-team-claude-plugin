@@ -1,0 +1,16 @@
+namespace crew.provider_retry
+
+test "provider refusals wait on the ladder or the stated reset within both bounds" {
+    assert wait_ms(kind("server_error", ""), 0, 0, .None) == .Some(60000)
+    assert wait_ms(kind("overloaded", ""), 2, 0, .None) == .Some(900000)
+    assert wait_ms(.Server, 3, 0, .None) == .None
+    assert wait_ms(.RateLimit, 0, 0, .None) == .None
+    assert wait_ms(.RateLimit, 0, 0, .Some(1000)) == .Some(61000)
+    assert wait_ms(.RateLimit, 0, 0, .Some(TOTAL_WAIT_MS)) == .None
+    assert wait_ms(kind("authentication_failed", ""), 0, 0, .Some(1)) == .None
+    assert wait_ms(kind("other", ""), 0, 0, .None) == .None
+    let stated = stated_reset("You hit your limit, resets 12:05am (Europe/Belgrade)")
+    assert stated is .Some((at, zone)) && at == 5 && zone == "Europe/Belgrade"
+    assert stated_reset("limit reached").is_none()
+    assert until_ms(1439, 5) == 360000
+}

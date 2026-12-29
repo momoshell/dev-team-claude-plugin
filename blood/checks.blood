@@ -75,6 +75,8 @@ pub struct Run {
     unproven: bool
     /// A stop signal was taken off the watcher, whatever the status says.
     stopped: bool
+    /// The signal that ended the leader, as Node names it.
+    signal: Option<str> = .None
 }
 
 fn not_run(reason: str) -> Run {
@@ -211,6 +213,7 @@ fails { std.sys.IoError } {
     let out_open = true
     let err_open = true
     let code: Option<u8> = .None
+    let signal: Option<str> = .None
     let exited = false
     let size: u64 = 0
     let timed_out = false
@@ -253,6 +256,7 @@ fails { std.sys.IoError } {
         if !exited && child.try_wait()? is .Some(exit) {
             exited = true
             if exit is .Code { code: status } { code = .Some(status) }
+            if exit is .Signal { number } { signal = .Some(signal_name(number)) }
         }
         let closed = exited && !out_open && !err_open
         let now = std.sys.Clock.now()
@@ -329,8 +333,14 @@ fails { std.sys.IoError } {
         status, reason, code,
         stdout: std.sys.decode_utf8_lossy(out.view_of().to_vec()),
         stderr: std.sys.decode_utf8_lossy(err.view_of().to_vec()),
-        timed_out, unproven: !proven, stopped,
+        timed_out, unproven: !proven, stopped, signal,
     }
+}
+
+fn signal_name(number: u8) -> str {
+    let n = number.to_u64()
+    if n == 1 { "SIGHUP" } else if n == 2 { "SIGINT" } else if n == 6 { "SIGABRT" } else if n == 9 { "SIGKILL" }
+    else if n == 11 { "SIGSEGV" } else if n == 13 { "SIGPIPE" } else if n == 15 { "SIGTERM" } else { "SIG$n" }
 }
 
 /// The failure a row names: the reason, or the status when there is none.

@@ -1,0 +1,73 @@
+/// Which provider refusals a lane turn asks again after, and how long it waits first, as
+/// `crew/acp/provider.mjs` decides it. Nothing here reads a clock.
+namespace crew.provider_retry
+
+pub const MAX_ATTEMPTS: u64 = 3
+/// Five and a half hours in all: the provider's window is five, with margin.
+pub const TOTAL_WAIT_MS: u64 = 19800000
+/// Slack past a stated reset, for a clock a few seconds fast.
+const SETTLE_MS: u64 = 60000
+
+pub enum Kind {
+    RateLimit,
+    Authentication,
+    Server,
+    Unrouted,
+}
+
+pub fn kind(error_kind: str, message: str) -> Kind {
+    if error_kind == "pi-agent-error" {
+        if message == "WebSocket error" || message.starts_with("WebSocket idle timeout after ") { return .Server }
+        if message == "Codex error: Our servers are currently overloaded. Please try again later." { return .Server }
+        if message == "Codex error: The usage limit has been reached" { return .RateLimit }
+    }
+    if error_kind == "rate_limit" { return .RateLimit }
+    if error_kind == "overloaded" || error_kind == "server_error" { return .Server }
+    if error_kind == "authentication_failed" || error_kind == "oauth_org_not_allowed" || error_kind == "verification_required" || message == "log in to Muse before opening a session" { return .Authentication }
+    .Unrouted
+}
+
+/// The wait before asking again, `.None` when the lane gives up. `until_reset_ms` is how far off the
+/// reset a rate limit stated is, `.None` when it stated none the lane could read.
+pub fn wait_ms(kind: Kind, attempts: u64, waited_ms: u64, until_reset_ms: Option<u64>) -> Option<u64> {
+    if attempts >= MAX_ATTEMPTS { return .None }
+    let wait: u64 = match kind {
+        .Server => if attempts == 0 { 60000 } else if attempts == 1 { 300000 } else { 900000 },
+        .RateLimit => {
+            let .Some(until) = until_reset_ms else { return .None }
+            until + SETTLE_MS
+        },
+        .Authentication | .Unrouted => { return .None },
+    }
+    if waited_ms + wait > TOTAL_WAIT_MS { .None } else { .Some(wait) }
+}
+
+/// The wall-clock time in `... resets 3:05pm (Europe/Belgrade)`: minutes past midnight and the zone.
+pub fn stated_reset(message: str) -> Option<(u64, str)> {
+    let halves = message.split("resets ")
+    if halves.len() < 2 { return .None }
+    let tail = halves[1].split(")")[0].split(" (")
+    if tail.len() != 2 { return .None }
+    let time = tail[0]
+    let pm = time.ends_with("pm")
+    if !pm && !time.ends_with("am") { return .None }
+    let digits = time[0..time.len() - 2].clone()
+    let clock = digits.split(":")
+    let .Some(hour) = crew.claude.number_of(clock[0]) else { return .None }
+    let minute: u64 = 0
+    if clock.len() == 2 {
+        let .Some(m) = crew.claude.number_of(clock[1]) else { return .None }
+        minute = m
+    }
+    if hour < 1 || hour > 12 || minute > 59 || clock.len() > 2 { return .None }
+    let zone = tail[1].clone()
+    if zone.is_empty() || zone.contains(" ") { return .None }
+    .Some(((hour % 12 + if pm { 12 } else { 0 }) * 60 + minute, zone))
+}
+
+/// Milliseconds from `now` to the next `target`, both minutes past midnight in the same zone.
+// shortcut: ignores a clock change inside the window; resolve the zone's rules if a park lands early.
+pub fn until_ms(now: u64, target: u64) -> u64 {
+    let ahead = (target + 1440 - now) % 1440
+    (if ahead == 0 { 1440 } else { ahead }) * 60000
+}

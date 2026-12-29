@@ -4,7 +4,7 @@ namespace crew.start
 
 const USAGE: str = "usage: crew start <brief.md> [--checkout <dir>] [--allow-red-base]"
 const SETUP_TIMEOUT_MS: u64 = 600000
-const SUITE_TIMEOUT_MS: u64 = 1800000
+pub const SUITE_TIMEOUT_MS: u64 = 1800000
 
 /// The limits of one start.
 @derive(Copy)
@@ -698,8 +698,16 @@ fails { Refused } {
     } catch {
         std.sys.IoError { kind, .. } => { fail refused("cannot record launch intent $pending: ${code_of(kind)}; $recover") },
     }
-    let lean = std.path.join(host.crew_home, "crew/lean.mjs")
-    let .Some(pid) = crew.start_host.launch("node", [lean, spec_path.clone()].to_vec(), lane.worktree, log) else {
+    // The flag picks the Blood loop, this same executable; without it the Node loop runs.
+    let program = "node"
+    let entry = std.path.join(host.crew_home, "crew/lean.mjs")
+    if std.sys.Env.var("CREW_BLOOD_LOOP") == .Some("1") {
+        program = try { "${std.sys.Process.self_path()?}" } catch {
+            std.sys.IoError { .. } => fail refused("cannot launch lane $name; this executable's path is unreadable"),
+        }
+        entry = "lean"
+    }
+    let .Some(pid) = crew.start_host.launch(program, [entry, spec_path.clone()].to_vec(), lane.worktree, log) else {
         let cleanup = if clear_pending(pending) { recover.clone() } else { "$left; confirm no run is live, then $by_hand ($pending remains)" }
         fail refused("cannot launch lane $name; $cleanup")
     }

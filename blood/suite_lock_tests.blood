@@ -55,6 +55,9 @@ test "sibling worktrees share the slots, a third suite waits, and a released tur
             assert crew.seat_value.items(field(three, "suite_lock_holders")).len() == 2
             assert give_back(one)
             assert slot(ask("$root/b", 2, 5000)) == 1
+            // Node takes `..` off the path before it follows a link.
+            assert sh(root, "mkdir -p c/child c/.git && ln -s ../c/child a/alias")?
+            assert folder("$root/a", "alias/../.git")?.ends_with("/a/.git/crew-suite-lock")
             assert std.sys.Fs.exists("$root/a/.git/crew-suite-lock/1.json")? && std.sys.Fs.exists("$root/a/.git/crew-suite-lock/2.json")?
         }
     }
@@ -83,6 +86,7 @@ test "a turn is free only when it is released, or when its process and its proce
                 if !group.is_empty() { std.sys.write_text("$lock/1.json.group", group)? }
                 assert state_of(lock) == "unknown"
             }
+            assert ask(root, 1, 1500).reason == "suite-lock-timeout"
             // The holder is gone and the suite it started is not.
             let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }
             let cmd = std.sys.command("sleep")
@@ -91,6 +95,7 @@ test "a turn is free only when it is released, or when its process and its proce
             defer std.sys.IoChild.abort(move suite)
             std.sys.write_text("$lock/1.json.group", "{\"token\":\"t\",\"pgid\":${suite.pid()}}")?
             assert state_of(lock) == "live"
+            assert ask(root, 1, 1500).reason == "suite-lock-timeout"
             std.sys.write_text("$lock/1.json.group", "{\"token\":\"t\",\"pgid\":999999999}")?
             let next = ask(root, 1, 5000)
             assert slot(next) == 1
@@ -102,6 +107,9 @@ test "a turn is free only when it is released, or when its process and its proce
             // An epoch as large as Node reads is a turn, and one past that ends the queue.
             std.sys.write_text("$lock/9007199254740990.json", "{}")?
             assert state_of(lock) == "unknown"
+            std.sys.write_text("$lock/10000000000000000.json", gone)?
+            assert state_of(lock).ends_with("suite lock epoch exhausted")
+            std.sys.Fs.remove("$lock/10000000000000000.json")?
             std.sys.write_text("$lock/9007199254740991.json", gone)?
             assert state_of(lock).ends_with("suite lock epoch exhausted")
             assert ask(root, 1, 5000).reason == "suite-lock-unavailable"

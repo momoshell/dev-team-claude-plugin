@@ -487,6 +487,15 @@ test "a repair is pushed only as one checked commit on the published head, and i
         assert push_repair(at, sha, parent, tree, Pr { number: 1, url: "https://github.com/o/r/pull/1" }, "text") is .Some((why, _)) && why.reason() == "pr-unmeasured"
         assert sh(at.cwd, "git ls-remote origin refs/heads/lane")?.starts_with(sha)
         assert push_repair(at, sha, parent, tree, Pr { number: 1, url: "https://github.com/o/r/pull/1" }, "text") is .Some((why, _)) && why.reason() == "push-unmeasured"
+        // The next repair: a push that changed nothing is not one, whatever its exit code said.
+        let _ = sh(at.cwd, "echo again > c && git commit -qam again")?
+        let next = head(at) ?? ""
+        let made = sh(at.cwd, "git rev-parse 'HEAD^{tree}'")?
+        let idle = with_git(at, root, "[ \"$$1\" = push ] && exit 0")?
+        assert push_repair(idle, next, sha, made, Pr { number: 1, url: "https://github.com/o/r/pull/1" }, "text") is .Some((why, _)) && why.reason() == "push-unmeasured"
+        std.sys.write_text("$root/body", "{\"body\":\"text\"}")?
+        assert push_repair(at, next, sha, made, Pr { number: 1, url: "https://github.com/o/r/pull/1" }, "text").is_none()
+        assert sh(at.cwd, "git ls-remote origin refs/heads/lane")?.starts_with(next)
     } }
 }
 

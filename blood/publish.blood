@@ -63,7 +63,7 @@ needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Si
 
 /// A merge, pick, revert or rebase in progress, a held index lock or an unmerged path. A probe that
 /// fails counts as busy.
-pub fn busy(at: Checkout) -> bool
+fn busy(at: Checkout) -> bool
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     for marker in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "index.lock"] {
         let .Some(path) = read(at, ["rev-parse", "--path-format=absolute", "--git-path", marker.clone()]) else { return true }

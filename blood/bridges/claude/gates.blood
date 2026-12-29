@@ -1,0 +1,365 @@
+/// The pre-tool-use hook of `hooks/crew-gates.mjs`. It stays silent on any failure of its own.
+namespace crew.bridges.claude.gates
+
+/// `process.env.HOME` as a text replacement reads it, the word `undefined` when unset.
+fn home() -> str needs { std.sys.Env } { std.sys.Env.var("HOME") ?? "undefined" }
+
+/// Expands a leading `~` and every `$$HOME` or `$${HOME}`.
+fn expand(value: str) -> str needs { std.sys.Env } {
+    let place = home()
+    let text = if value == "~" || value.starts_with("~/") {
+        let raw = std.bytes.of_str(value)
+        let t = raw.view_of()
+        "$place${crew.shell_tokenizer.text_of(t, 1, t.len())}"
+    } else { value.clone() }
+    let raw = std.bytes.of_str(text)
+    let t = raw.view_of()
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        let width: u64 = if crew.shell_tokenizer.starts_at(t, i, "$${HOME}") {
+            7
+        } else if crew.shell_tokenizer.starts_at(t, i, "$$HOME") && !crew.shell_tokenizer.is_word(crew.shell_tokenizer.at(t, i + 5)) {
+            5
+        } else { 0 }
+        if width == 0 {
+            i += 1
+            continue
+        }
+        out.push(crew.shell_tokenizer.text_of(t, from, i))
+        out.push(place)
+        i += width
+        from = i
+    }
+    out.push(crew.shell_tokenizer.text_of(t, from, t.len()))
+    out
+}
+
+fn parent_of(path: str) -> str {
+    let .Some(up) = std.path.parent_view(path) else { return "/" }
+    let text = "$up"
+    if text.is_empty() { "/" } else { text }
+}
+
+fn base_of(path: str) -> str {
+    let last = ""
+    for part in path.split("/") {
+        if !part.is_empty() { last = part.clone() }
+    }
+    last
+}
+
+/// Where a write to `path` would land, following each symlink the way the kernel does. Every link
+/// taken is pushed to `links`. `.None` when it cannot be told.
+fn destination(path: str, mut links: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    let parts: Vec<str> = []
+    for part in path.split("/") { parts.push(part.clone()) }
+    let dir = "/"
+    let hops: u64 = 0
+    let i: u64 = 0
+    while i < parts.len() {
+        let part = parts[i].clone()
+        i += 1
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            dir = parent_of(dir)
+            continue
+        }
+        let next = std.path.join(dir, part)
+        let link = false
+        try {
+            link = std.sys.Fs.lstat(next)?.kind == .Symlink
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind == .NotFound || kind == .NotDir) { return .None }
+            },
+        }
+        if !link {
+            dir = next
+            continue
+        }
+        links.push("$next/")
+        hops += 1
+        if hops > 40 { return .None }
+        try {
+            let target = std.sys.Fs.read_link(next)?
+            if target.starts_with("/") { dir = "/" }
+            let rest: Vec<str> = []
+            for piece in target.split("/") { rest.push(piece.clone()) }
+            for k in i..parts.len() { rest.push(parts[k].clone()) }
+            parts = rest
+            i = 0
+        } catch {
+            std.sys.IoError { .. } => return .None,
+        }
+    }
+    .Some(dir)
+}
+
+/// `path.resolve(base, path)`: textual, no link is followed.
+fn lexical(base: str, path: str) -> str {
+    let joined = if path.starts_with("/") { path.clone() } else { "$base/$path" }
+    let out = std.path.normalize(joined)
+    let raw = std.bytes.of_str(out)
+    let t = raw.view_of()
+    let end = t.len()
+    while end > 1 && t[end - 1] == '/' { end -= 1 }
+    if end == 0 { "/" } else { crew.shell_tokenizer.text_of(t, 0, end) }
+}
+
+/// The project whose `memory` directory holds `path`, under `root`.
+fn memory_of(path: str, root: str) -> Option<str> {
+    let prefix = "$root/"
+    if !path.starts_with(prefix) { return .None }
+    let raw = std.bytes.of_str(path)
+    let t = raw.view_of()
+    let parts = crew.shell_tokenizer.text_of(t, prefix.len(), t.len()).split("/")
+    if parts.len() > 2 && parts[1] == "memory" { .Some(parts[0].clone()) } else { .None }
+}
+
+fn under(path: str, root: str) -> bool {
+    path == root || path.starts_with("$root/")
+}
+
+/// The protected root a write to `value` from `cwd` would reach.
+pub fn protected_root(value: str, cwd: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("HOME") is .None { return .None }
+    let target = expand(value)
+    let path = if target.starts_with("/") { target.clone() } else { "$cwd/$target" }
+    let place = home()
+    let projects = std.path.join(std.path.join(place, ".claude"), "projects")
+    let started = std.path.join(std.path.join(std.path.join(place, ".crew"), "briefs"), "started")
+    let links: Vec<str> = []
+    let ignored: Vec<str> = []
+    let .Some(projects_root) = destination(projects, mut ignored) else { return .None }
+    let .Some(landed) = destination(path, mut links) else { return .None }
+    // Auto-memory is Claude Code's own store. A memory path stays exempt only when it
+    // lands in its own project's memory, or outside every protected place.
+    let origin: Option<str> = .None
+    for link in links {
+        if origin is .None { origin = memory_of(link, projects_root) }
+    }
+    if origin is .None { origin = memory_of(lexical("/", path), projects) }
+    if origin is .None { origin = memory_of(path, projects) }
+    // `rm`/`mv` act on a final link itself, so the named entry is checked as well.
+    let candidates: Vec<str> = [landed.clone()]
+    if destination(parent_of(path), mut ignored) is .Some(parent) { candidates.push(std.path.join(parent, base_of(path))) }
+    let protected: Vec<str> = []
+    for candidate in candidates {
+        let own = memory_of(candidate, projects_root)
+        let exempt = false
+        if own is .Some(project) {
+            exempt = true
+            if origin is .Some(from) { exempt = from == project }
+        }
+        if !exempt { protected.push(candidate.clone()) }
+    }
+    for root in [projects, started] {
+        let .Some(resolved) = destination(root, mut ignored) else { continue }
+        for p in protected {
+            if under(p, resolved) { return .Some(root.clone()) }
+        }
+    }
+    .None
+}
+
+fn unquoted(text: str) -> str { text.replace("'", "").replace("\"", "") }
+
+/// `^\d*[<>]`
+fn redirect(word: str) -> bool {
+    let i: u64 = 0
+    while i < word.len() && crew.shell_tokenizer.is_digit(word.byte(i)) { i += 1 }
+    i < word.len() && (word.byte(i) == '<' || word.byte(i) == '>')
+}
+
+/// `accessSync(path, X_OK)`: whether the calling user may run the absolute `path`. No directory
+/// is opened, so a folder on `PATH` needs only search permission.
+fn executable(path: str) -> bool needs { std.os.Libc } {
+    let here = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    let raw = std.bytes.of_str(path)
+    let allowed = std.os.DirFd.access_bytes(here, raw.view_of(), 1)
+    // `AT_FDCWD` is no open file, so it is not closed.
+    std.os.DirFd.into_raw(move here)
+    allowed
+}
+
+/// The checkout a `crew start` or `crew finish` spelling would run from, and the verb.
+fn crew_home(words: [str], cwd: str, named: str) -> Option<(str, str)> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    if words.is_empty() { return .None }
+    let found: Option<str> = .None
+    let direct: Option<str> = .None
+    let verb = if words.len() > 1 { words[1].clone() } else { "" }
+    if words[0] == "crew" {
+        if !named.is_empty() {
+            if verb == "start" || verb == "finish" { return .Some((lexical(cwd, expand(named)), verb)) }
+            return .None
+        }
+        for dir in (std.sys.Env.var("PATH") ?? "").split(":") {
+            let candidate = lexical(lexical(cwd, dir), "crew")
+            // Like Node, pass over an entry this user cannot run or that resolves nowhere.
+            if executable(candidate) && crew.bridges.claude.hook.real(candidate) is .Some(real) {
+                found = .Some(real.clone())
+                break
+            }
+        }
+    } else if words[0] == "node" && words.len() > 1 && !words[1].is_empty() {
+        let path = lexical(cwd, expand(words[1]))
+        // Node's `^(.*)/crew/(start|finish)\.mjs$` matches no path that holds a line terminator.
+        for name in ["start", "finish"] {
+            if !crew.shell_tokenizer.line_break(path) && path.ends_with("/crew/$name.mjs") {
+                found = .Some(path.clone())
+                direct = .Some(name.clone())
+            }
+        }
+        if found is .None && path.ends_with("/bin/crew.mjs") { found = .Some(path.clone()) }
+        verb = if words.len() > 2 { words[2].clone() } else { "" }
+        if direct is .Some(name) {
+            verb = name.clone()
+        } else if !named.is_empty() && (verb == "start" || verb == "finish") {
+            return .Some((lexical(cwd, expand(named)), verb))
+        }
+    }
+    let .Some(program) = found else { return .None }
+    if !(verb == "start" || verb == "finish") { return .None }
+    try {
+        let real = std.sys.Fs.resolve(program)?
+        .Some((parent_of(parent_of(real)), verb.clone()))
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// The checkout to name when its `start`/`finish` lacks the required gates.
+fn stale_crew(words: [str], cwd: str, named: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let .Some(spelled) = crew_home(words, cwd, named) else { return .None }
+    let (root, verb) = move spelled
+    try {
+        let source = std.sys.decode_utf8_lossy(std.sys.Fs.read("$root/crew/$verb.mjs")?.view_of().to_vec())
+        let current = if verb == "start" {
+            source.contains("resolveProjectDir") && source.contains("askProvenance")
+        } else {
+            source.contains("requireLaneProject")
+        }
+        if current { .None } else { .Some(root.clone()) }
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// Why the shell command run from `from` is refused, or `.None`.
+pub fn inspect_bash(command: str, from: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let cwd = from.clone()
+    for event in crew.shell_tokenizer.scan(command, .Operator, false, false) {
+        match event {
+            .Segment { words: scanned, start, end, literal, piped, non_command } => {
+                let words: Vec<str> = []
+                let targets: Vec<str> = []
+                let i: u64 = 0
+                while i < scanned.len() {
+                    let text = scanned[i].text.clone()
+                    if redirect(text) {
+                        if text.contains(">") && i + 1 < scanned.len() && !scanned[i + 1].text.is_empty() {
+                            targets.push(unquoted(scanned[i + 1].text))
+                        }
+                        i += 2
+                    } else {
+                        words.push(unquoted(text))
+                        i += 1
+                    }
+                }
+                let named = std.sys.Env.var("CREW_HOME") ?? ""
+                let first: u64 = 0
+                while first < words.len() && crew.shell_tokenizer.assignment(words[first]) {
+                    if words[first].starts_with("CREW_HOME=") {
+                        let raw = std.bytes.of_str(words[first])
+                        let t = raw.view_of()
+                        named = crew.shell_tokenizer.text_of(t, 10, t.len())
+                    }
+                    first += 1
+                }
+                let argv: Vec<str> = []
+                for k in first..words.len() { argv.push(words[k].clone()) }
+                if stale_crew(argv.view_of(), cwd, named) is .Some(stale) {
+                    return .Some("crew at $stale lacks the required gates; run from the local checkout.")
+                }
+                if argv.is_empty() {
+                    if !targets.is_empty() && std.sys.Env.var("HOME") is .None { return .None }
+                    for target in targets {
+                        if protected_root(target, cwd) is .Some(root) { return .Some("Writes to $root are protected.") }
+                    }
+                    continue
+                }
+                let program = argv[0].clone()
+                let args: Vec<str> = []
+                for k in 1..argv.len() {
+                    if !argv[k].starts_with("-") { args.push(argv[k].clone()) }
+                }
+                if program == "tee" || program == "rm" || program == "mv" || program == "touch" || program == "truncate" || program == "unlink" {
+                    for arg in args { targets.push(arg.clone()) }
+                }
+                if (program == "cp" || program == "ln") && args.len() >= 2 { targets.push(args[args.len() - 1].clone()) }
+                if program == "sed" && args.len() >= 2 {
+                    let in_place = false
+                    for word in argv {
+                        if word.starts_with("-i") { in_place = true }
+                    }
+                    if in_place {
+                        for k in 1..args.len() { targets.push(args[k].clone()) }
+                    }
+                }
+                if !targets.is_empty() && std.sys.Env.var("HOME") is .None { return .None }
+                for target in targets {
+                    if protected_root(target, cwd) is .Some(root) { return .Some("Writes to $root are protected.") }
+                }
+                if program == "cd" && argv.len() > 1 && !argv[1].is_empty() { cwd = lexical(cwd, expand(argv[1])) }
+            },
+            .Nested { body, source, arithmetic } => {},
+            .Fail { start, end, why } => {},
+        }
+    }
+    .None
+}
+
+fn present(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// The nearest directory at or above `from` that holds `.git`.
+fn checkout_of(from: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = from.clone()
+    loop {
+        if present(std.path.join(dir, ".git")) { return .Some(dir) }
+        if dir == "/" { return .None }
+        let up = parent_of(dir)
+        dir = up
+    }
+}
+
+/// The line the gates hook prints for `payload`, or `.None` for silence.
+pub fn pre_tool_use(payload: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    if std.sys.Env.var("CREW_ROLE") is .Some(_) { return .None }
+    let .Some(value) = crew.bridges.claude.hook.parsed(payload) else { return .None }
+    let .Some(cwd) = crew.bridges.claude.hook.text_field(value, "cwd") else { return .None }
+    // A relative cwd names no checkout, as in Node.
+    if !cwd.starts_with("/") { return .None }
+    let at = lexical("/", cwd)
+    if checkout_of(at) is .None { return .None }
+    let .Some(tool) = crew.bridges.claude.hook.text_field(value, "tool_name") else { return .None }
+    let .Some(found) = value.get_view("tool_input") else { return .None }
+    let input = found.to_owned()
+    let reason: Option<str> = .None
+    if tool == "Write" || tool == "Edit" {
+        let .Some(file) = crew.bridges.claude.hook.text_field(input, "file_path") else { return .None }
+        if protected_root(file, cwd) is .Some(root) { reason = .Some("Writes to $root are protected.") }
+    } else if tool == "Bash" {
+        let .Some(command) = crew.bridges.claude.hook.text_field(input, "command") else { return .None }
+        reason = inspect_bash(command, cwd)
+    }
+    let .Some(why) = reason else { return .None }
+    .Some(crew.bridges.claude.hook.deny(why))
+}

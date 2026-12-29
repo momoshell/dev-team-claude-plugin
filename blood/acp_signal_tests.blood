@@ -1,0 +1,644 @@
+namespace crew.acp_signal
+
+const TABLE: str = "901 1 901\n902 901 901\n950 902 950\n951 950 950\n96587 1 96587\n96625 96587 950\n"
+
+fn verdict(command: str, root: Option<u64>, table: str, refuse_nested: bool) -> Option<str>
+needs { std.sys.Process, std.sys.Clock } {
+    refusal_with(command, root, .Fixed { text: table.clone() }, refuse_nested)
+}
+
+test "signalCommandResult classifies kill forms and leaves other commands alone, part 1" {
+    provide { std.sys.Host } {
+        let rows: Vec<(str, bool, str)> = [
+            ("kill 950 951", true, ""),
+            ("cd /tmp && kill 96587 96625", false, "kill 96587 96625"),
+            ("/bin/kill -9 950", true, ""),
+            ("kill -s TERM 950", true, ""),
+            ("kill -n 9 950", true, ""),
+            ("kill -n 9 96587", false, "kill -n 9 96587"),
+            ("kill -TERM 950", true, ""),
+            ("kill -0 950", true, ""),
+            ("kill -0 96587", false, "kill -0 96587"),
+            ("kill 0 %1 $$!", true, ""),
+            ("kill -l", true, ""),
+            ("kill -L", true, ""),
+            ("kill", true, ""),
+            ("kill -9 -901", true, ""),
+            ("kill -- -901", true, ""),
+            ("kill -9 -950", false, "kill -9 -950"),
+            ("kill -- -1", false, "kill -- -1"),
+            ("kill -9 -999", false, "kill -9 -999"),
+            ("kill 96587", false, "kill 96587"),
+            ("kill 999", false, "kill 999"),
+            ("pkill -f nextest", false, "pkill -f nextest"),
+            ("killall cargo", false, "killall cargo"),
+            ("ps ax | xargs kill", false, "xargs kill"),
+            ("printf '%s\\n' 96587 | xargs sh -c 'kill \"$$@\"' sh", false, "xargs sh -c 'kill \"$$@\"' sh"),
+            ("ps ax | kill 950", false, "kill 950"),
+            ("kill $$(pgrep nextest)", false, "kill $$(pgrep nextest)"),
+            ("kill $$PID", false, "kill $$PID"),
+            ("sh -c \"kill 96587\"", false, "kill 96587"),
+            ("bash -c 'kill 950'", true, ""),
+            ("echo $$(kill 96587)", false, "kill 96587"),
+            ("echo `kill 96587`", false, "kill 96587"),
+            ("grep -n kill f", true, ""),
+            ("git log --grep \"kill\"", true, ""),
+            ("git log -Skill", true, ""),
+            ("printf '%s' 'kill 1'", true, ""),
+            ("cat <<EOF\nkill 1\nEOF\necho done", true, ""),
+            ("cat <<'END-1'\nkill 1\nEND-1", true, ""),
+            ("echo \"kill", false, "echo \"kill"),
+            ("echo $$(kill 1", false, "echo $$(kill 1"),
+            ("VAR=x kill 96587", false, "VAR=x kill 96587"),
+            ("if true; then kill 96587; fi", false, "then kill 96587"),
+            ("(kill 96587)", false, "kill 96587"),
+            ("{ kill 96587; }", false, "kill 96587"),
+            ("if true; then kill 950; fi", true, ""),
+            ("(kill 950)", true, ""),
+            ("{ kill 950; }", true, ""),
+            ("cat <<EOF\n$$(kill 96587)\nEOF", false, "kill 96587"),
+            ("cat <<EOF\n`kill 96587`\nEOF", false, "kill 96587"),
+            ("cat <<'EOF'\n$$(kill 96587)\nEOF", true, ""),
+            ("cat <<EOF\n$$(kill 950)\nEOF", true, ""),
+            ("kill 950 2>/dev/null", true, ""),
+            ("kill 950 >/dev/null 2>&1", true, ""),
+            ("kill 96587 2>/dev/null", false, "kill 96587 2>/dev/null"),
+            ("kill 950 # stop our child", true, ""),
+            ("kill 96587 # foreign", false, "kill 96587"),
+            ("echo ok # comment\nkill 96587", false, "kill 96587"),
+            ("kill 950 \"#literal\"", false, "kill 950 \"#literal\""),
+            ("kill 950 \\#literal", false, "kill 950 \\#literal"),
+            ("echo 'kill #literal'", true, ""),
+            ("[ -f x ] && echo ok", true, ""),
+            ("[[ -f x ]] && echo ok", true, ""),
+            ("if [ -f x ]; then echo y; fi", true, ""),
+            ("cd x && [ -d y ]", true, ""),
+            ("test -f x", true, ""),
+            ("grep -rn kill crew", true, ""),
+            ("timeout 60 grep -rn kill crew", true, ""),
+            ("time grep kill f", true, ""),
+            ("env X=1 rg kill", true, ""),
+            ("xargs grep -l kill", true, ""),
+            ("nohup grep kill f", true, ""),
+            ("command -v kill", true, ""),
+            ("command -V kill", true, ""),
+            ("find . -name '*kill*'", true, ""),
+            ("timeout -k 2 -- 60 env -u X Y=1 grep kill f", true, ""),
+            ("xargs -n1 grep -l kill", true, ""),
+            ("xargs --eof=END --max-lines=1 grep kill", true, ""),
+            ("xargs --eof pkill grep", false, "xargs --eof pkill grep"),
+            ("echo 1 | xargs --eof pkill grep", false, "xargs --eof pkill grep"),
+            ("xargs --max-lines killall grep", false, "xargs --max-lines killall grep"),
+            ("xargs --eof kill grep 96587", false, "xargs --eof kill grep 96587"),
+            ("xargs --eof grep pkill", false, "xargs --eof grep pkill"),
+            ("xargs --max-lines grep c*t", false, "xargs --max-lines grep c*t"),
+            ("env -S'kill 96587'", false, "env -S'kill 96587'"),
+            ("env -vS'kill 96587'", false, "env -vS'kill 96587'"),
+            ("env -iS'kill 96587'", false, "env -iS'kill 96587'"),
+            ("env -0S'pkill node'", false, "env -0S'pkill node'"),
+            ("env -S'kill\\_96587'", false, "env -S'kill\\_96587'"),
+            ("env -S\"kill\\_96587\"", false, "env -S\"kill\\_96587\""),
+            ("env -S'\\_kill 96587'", false, "env -S'\\_kill 96587'"),
+            ("env -vS'kill\\_1'", false, "env -vS'kill\\_1'"),
+            ("env --split-string='kill\\_96587'", false, "env --split-string='kill\\_96587'"),
+            ("env --split-string 'kill\\_96587'", false, "env --split-string 'kill\\_96587'"),
+            ("timeout 5 sh -c \"env -Skill 96587\"", false, "timeout 5 sh -c \"env -Skill 96587\""),
+            ("env -S'env -Skill 96587'", false, "env -S'env -Skill 96587'"),
+            ("env -S'-Skill 96587'", false, "env -S'-Skill 96587'"),
+            ("find . -exec env -S'kill 96587' \\;", false, "find . -exec env -S'kill 96587' \\;"),
+            ("caffeinate env -S'kill 96587'", false, "caffeinate env -S'kill 96587'"),
+            ("timeout 5 kill 1", false, "timeout 5 kill 1"),
+            ("xargs kill", false, "xargs kill"),
+            ("sh -c 'kill 1'", false, "kill 1"),
+        ]
+        for row in rows {
+            let want: Option<str> = .None
+            if !row.1 {
+                let quoted = std.json.encode(row.2)
+                want = .Some("Refused segment: $quoted. $SIGNAL_REFUSAL")
+            }
+            let wrong = if verdict(row.0, .Some(901), TABLE, true) == want { "" } else { row.0.clone() }
+            assert wrong == ""
+        }
+    }
+}
+
+test "signalCommandResult classifies kill forms and leaves other commands alone, part 2" {
+    provide { std.sys.Host } {
+        let rows: Vec<(str, bool, str)> = [
+            ("command kill", false, "command kill"),
+            ("env X=1 timeout --signal=TERM 5 /bin/kill 950", false, "env X=1 timeout --signal=TERM 5 /bin/kill 950"),
+            ("find . -exec kill 1 {} +", false, "find . -exec kill 1 {} +"),
+            ("k[i]ll 1", false, "k[i]ll 1"),
+            ("timeout 5 /bin/k?ll 1", false, "timeout 5 /bin/k?ll 1"),
+            ("kill -9 96587", false, "kill -9 96587"),
+            ("{kill,-9} 96587", false, "{kill,-9} 96587"),
+            ("k{i,}ll 96587", false, "k{i,}ll 96587"),
+            ("cd /tmp && timeout 5 k{i,}ll 96587", false, "timeout 5 k{i,}ll 96587"),
+            ("xargs --max-lines k{i,}ll", false, "xargs --max-lines k{i,}ll"),
+            ("cat <<< x; k{i,}ll 96587", false, "k{i,}ll 96587"),
+            ("cat <(k{i,}ll 96587)", false, "k{i,}ll 96587"),
+            ("bash -c 'k{i,}ll 96587'", false, "k{i,}ll 96587"),
+            ("bash <<< 'kill 96587'", false, "bash <<<"),
+            ("echo {kill,-9}", true, ""),
+            ("'k{i,}ll' 96587", true, ""),
+            ("k\\{i,}ll 96587", true, ""),
+            ("$${cmd} 96587", true, ""),
+            ("xargs --max-lines echo {a,b}", true, ""),
+            ("cat <<< '{'", true, ""),
+            ("cat <<< {a,b}", true, ""),
+            ("diff <(ls a) {b,c}", true, ""),
+            ("echo {a,b} 1<>f", true, ""),
+            ("cat <<EOF\n{\"msg\":\"say \\\"hi\\\"\"}\nEOF", true, ""),
+            ("echo \"{", true, ""),
+            ("cat <<\\EOF\nhi\nEOF\ne{ch,}o ready", false, "e{ch,}o ready"),
+            ("cat <<E\"O\"F\n{\"a\":1}\nEOF\ne{ch,}o ready", false, "e{ch,}o ready"),
+            ("cat <<'E'OF\n{\"a\":1}\nEOF\ne{ch,}o ready", false, "e{ch,}o ready"),
+            ("(cat <<EOF)\n{\"a\":1}\nEOF\ne{ch,}o ready", false, "e{ch,}o ready"),
+            ("((x = 1 << 2))\ne{ch,}o ready", false, "e{ch,}o ready"),
+            ("&>/dev/null e{ch,}o ready", false, "&>/dev/null e{ch,}o ready"),
+            ("cat <<EOF\n\\\"$$(e{ch,}o ready)\\\"\nEOF", false, "e{ch,}o ready"),
+            ("cat <<\\EOF\n{\"a\":1}\nEOF", true, ""),
+            ("((x = 1 << 2))\necho {a,b}", true, ""),
+            ("mkdir -p &>/dev/null {a,b}", true, ""),
+            ("mkdir -p \"$$d\" &>/dev/null {a,b}", true, ""),
+            ("[[ $$x =~ ^(ab){2}$$ ]]", true, ""),
+            ("[[ a =~ a|b{2} ]]", true, ""),
+            ("if [[ $$x =~ ^(ab){2}$$ ]]; then echo ok; fi", true, ""),
+            ("echo \"$$d\" {} x{}", true, ""),
+            ("k{i$$(:),}ll 96587", false, "k{i$$(:),}ll 96587"),
+            ("k{i,$$(echo l)}ll 96587", false, "k{i,$$(echo l)}ll 96587"),
+            ("k{i,$$((1))}ll 96587", false, "k{i,$$((1))}ll 96587"),
+            ("k{$$(echo i,),}ll 96587", false, "k{$$(echo i,),}ll 96587"),
+            ("k{i,`echo l`}ll 96587", false, "k{i,`echo l`}ll 96587"),
+            ("k{i,$${x}}ll 96587", false, "k{i,$${x}}ll 96587"),
+            ("k{},i}ll 96587", false, "k{},i}ll 96587"),
+            ("{},kill} 96587", false, "{},kill} 96587"),
+            ("k{i}{,}ll 96587", false, "k{i}{,}ll 96587"),
+            ("{a..c} 96587", false, "{a..c} 96587"),
+            ("k{i,''}ll 96587", false, "k{i,''}ll 96587"),
+            ("k{i..i}ll 96587", false, "k{i..i}ll 96587"),
+            ("k{\"i\",}ll 96587", false, "k{\"i\",}ll 96587"),
+            ("echo \"$$d\" &>/dev/null; k{i,}ll 96587", false, "k{i,}ll 96587"),
+            ("echo \"$$d\" &>/dev/null k?ll 96587", false, ">/dev/null k?ll 96587"),
+            ("sh -c ': &>/dev/null kill 96587'", false, ">/dev/null kill 96587"),
+            ("[[ -n <(kill 96587) ]]", false, "[[ -n <"),
+            ("[[ ( x )]]; ( k{i,}ll 96587 )", false, "k{i,}ll 96587"),
+            ("cat <<EOF\n{\"body\":\"{\\\"query\\\":\\\"query(\\$$id:ID!){node}\\\"}\"}\nEOF", true, ""),
+            ("cat <(echo a # )  it's\n) ; k{i,}ll 96587 # '", false, "k{i,}ll 96587"),
+            ("cat <(echo a # x)\n) ; k{i,}ll 96587", false, "k{i,}ll 96587"),
+            ("cat <(echo a # it's\n)\necho {a,b}", true, ""),
+            ("echo $$(echo a # ) it's\n); e{ch,}o ready", false, "e{ch,}o ready"),
+            ("echo `echo a # it's` done", true, ""),
+            ("git commit -m \"$$(cat <<'EOF'\nfix(crew): close gate gaps (#2851)\nEOF\n)\"", true, ""),
+            ("cat <(cat <<E\n) it's\nE\n) ; e{ch,}o ready # '", false, "e{ch,}o ready"),
+            ("echo $$(echo $$#)", true, ""),
+            ("echo $$(echo $${x#y})", true, ""),
+            ("echo $$(echo a#b)", true, ""),
+            ("cat $${x:-<(kill 96587)}", false, "cat $${x:-<"),
+            ("$${x:-/bin/k?ll} 96587", false, "$${x:-/bin/k?ll} 96587"),
+            ("echo $$$${; kill 96587 #}", false, "kill 96587"),
+            ("echo $$$${ ; kill 96587 }", false, "kill 96587"),
+            ("echo \"$$$$(\" ; kill 96587 # \")\"", false, "echo \"$$$$(\" ; kill 96587 # \")\""),
+            ("x=$$(echo \"$$$$(\") ; kill 96587 # \")\" )", false, "x=$$(echo \"$$$$(\") ; kill 96587 # \")\" )"),
+            ("echo \"$$$$(echo '\"')\" ; kill -0 96587 # '", false, "echo \"$$$$(echo '\"')\" ; kill -0 96587 # '"),
+            ("echo \"$$$$(echo '\"')\" ; k{i,}ll 96587 # '", false, "echo \"$$$$(echo '\"')\" ; k{i,}ll 96587 # '"),
+            ("echo \"$$$$(echo '\"')\" ; /bin/k?ll 96587 # '", false, "echo \"$$$$(echo '\"')\" ; /bin/k?ll 96587 # '"),
+            ("echo \"$$$$(echo ok)\"", false, "echo \"$$$$(echo ok)\""),
+            ("echo \"$$$$$$(echo ok)\"", true, ""),
+            ("echo $${line%% #*}; k?ll 96587", false, "k?ll 96587"),
+            ("x=$$(echo $${line%% #*}); kill 96587", false, "kill 96587"),
+            ("x=$$(echo $${line%% #*})", true, ""),
+            ("exec k{i,}ll 96587", false, "exec k{i,}ll 96587"),
+            ("nice k{i,}ll 96587", false, "nice k{i,}ll 96587"),
+            ("nice -n 5 k{i,}ll 96587", false, "nice -n 5 k{i,}ll 96587"),
+            ("setsid k{i,}ll 96587", false, "setsid k{i,}ll 96587"),
+            ("builtin k{i,}ll 96587", false, "builtin k{i,}ll 96587"),
+            ("sudo k{i,}ll 96587", false, "sudo k{i,}ll 96587"),
+            ("exec k?ll 96587", false, "exec k?ll 96587"),
+            ("exec -a demo -- k?ll 96587", false, "exec -a demo -- k?ll 96587"),
+            ("sudo -nu root BUILD=1 setsid -f nice --adjustment=5 k?ll 96587", false, "sudo -nu root BUILD=1 setsid -f nice --adjustment=5 k?ll 96587"),
+            ("nice make", true, ""),
+            ("nice make -j{1,2}", true, ""),
+            ("exec echo {a,b}", true, ""),
+            ("setsid -f make", true, ""),
+            ("sudo [ -f /etc/foo ] && echo yes", true, ""),
+            ("env - e?ho ready", false, "env - e?ho ready"),
+            ("time X=1 k?ll 96587", false, "time X=1 k?ll 96587"),
+            ("timeout 5 k{i,}ll 96587", false, "timeout 5 k{i,}ll 96587"),
+        ]
+        for row in rows {
+            let want: Option<str> = .None
+            if !row.1 {
+                let quoted = std.json.encode(row.2)
+                want = .Some("Refused segment: $quoted. $SIGNAL_REFUSAL")
+            }
+            let wrong = if verdict(row.0, .Some(901), TABLE, true) == want { "" } else { row.0.clone() }
+            assert wrong == ""
+        }
+    }
+}
+
+test "signalCommandResult classifies kill forms and leaves other commands alone, part 3" {
+    provide { std.sys.Host } {
+        let rows: Vec<(str, bool, str)> = [
+            ("eval 'k{i,}ll 96587'", false, "k{i,}ll 96587"),
+            ("eval k{i,}ll 96587", false, "k{i,}ll 96587"),
+            ("eval -- 'k?ll 96587'", false, "k?ll 96587"),
+            ("eval 'k?ll 96587'", false, "k?ll 96587"),
+            ("eval echo {a,b}", true, ""),
+            ("eval \"$$(ssh-agent -s)\"", true, ""),
+            ("eval 'kill 950'", false, "eval 'kill 950'"),
+            ("eval \"$${cmds[0]}\"", true, ""),
+            ("eval \"$${cmds[@]}\"", true, ""),
+            ("eval \"$${cmds[0]}?\"", false, "$${cmds[0]}?"),
+            ("eval \"$${cmds[*]}\"", true, ""),
+            ("eval \"$${x[0]:-k?ll} 96587\"", false, "$${x[0]:-k?ll} 96587"),
+            ("find . -exec k?ll 96587 \\;", false, "find . -exec k?ll 96587 \\;"),
+            ("find . -execdir k?ll {} +", false, "find . -execdir k?ll {} +"),
+            ("find . -exec echo {} + -ok k?ll 96587 \\;", false, "find . -exec echo {} + -ok k?ll 96587 \\;"),
+            ("find . -okdir k?ll 96587 \\;", false, "find . -okdir k?ll 96587 \\;"),
+            ("find . -exec echo {} \\;", true, ""),
+            ("find . -name '-exec' -name 'k?ll'", true, ""),
+            ("find . -exec 'k?ll' {} +", true, ""),
+            ("doas k{i,}ll 96587", false, "doas k{i,}ll 96587"),
+            ("doas -u root k?ll 96587", false, "doas -u root k?ll 96587"),
+            ("chroot /rootfs k?ll 96587", false, "chroot /rootfs k?ll 96587"),
+            ("stdbuf -oL k?ll 96587", false, "stdbuf -oL k?ll 96587"),
+            ("ionice -c 3 k?ll 96587", false, "ionice -c 3 k?ll 96587"),
+            ("taskset -c 0 k?ll 96587", false, "taskset -c 0 k?ll 96587"),
+            ("caffeinate -i -t 2 k?ll 96587", false, "caffeinate -i -t 2 k?ll 96587"),
+            ("unshare --mount-proc=/proc k?ll 96587", false, "unshare --mount-proc=/proc k?ll 96587"),
+            ("nsenter -t 950 -m -- k?ll 96587", false, "nsenter -t 950 -m -- k?ll 96587"),
+            ("runuser -u root -- k?ll 96587", false, "runuser -u root -- k?ll 96587"),
+            ("su root -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("flock -n lock k?ll 96587", false, "flock -n lock k?ll 96587"),
+            ("flock lock -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("script --command='k?ll 96587' /dev/null", false, "k?ll 96587"),
+            ("script /dev/null k?ll 96587", false, "script /dev/null k?ll 96587"),
+            ("script /dev/null -q -c 'e?ho ready'", false, "e?ho ready"),
+            ("watch -n1 'k?ll 96587'", false, "k?ll 96587"),
+            ("watch -x k?ll 96587", false, "watch -x k?ll 96587"),
+            ("watch -x 'k?ll' 96587", true, ""),
+            ("trap 'k?ll 96587' EXIT", false, "k?ll 96587"),
+            ("alias demo='k?ll 96587'", false, "k?ll 96587"),
+            ("parallel k?ll ::: 96587", false, "k?ll"),
+            ("parallel 'e?ho {}' ::: ready", false, "e?ho {}"),
+            ("parallel 'echo {}' ::: ready", true, ""),
+            ("parallel {} ::: date", true, ""),
+            ("parallel 'k?l{}' ::: l", false, "k?l{}"),
+            ("parallel 'bash -c {}' ::: 'make a' 'make b'", true, ""),
+            ("timeout 5 bash -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("env \"$$k\" -0 1", true, ""),
+            ("env \"$$dir\"/sh -c 'e?ho ready'", true, ""),
+            ("find tests -name '*_test' -exec {} \\;", true, ""),
+            ("find . -exec sh -c '{} --help' \\;", false, "{} --help"),
+            ("find . -exec sh -c '\"$$1\" --help' sh {} \\;", true, ""),
+            ("find . -exec sh -c 'printf \"[%s]\\n\" {}' \\;", true, ""),
+            ("find demo -exec env 'LABEL=tag-{}' bash -c 'e{ch,}o \"$$LABEL\"' \\;", false, "e{ch,}o \"$$LABEL\""),
+            ("find . -exec k?l{} \\;", false, "find . -exec k?l{} \\;"),
+            ("unshare -mpR /rootfs k?ll 96587", false, "unshare -mpR /rootfs k?ll 96587"),
+            ("unshare -m k?ll 96587", false, "unshare -m k?ll 96587"),
+            ("env LABEL=a* k?ll 96587", false, "env LABEL=a* k?ll 96587"),
+            ("sudo LABEL={a,b} k?ll 96587", false, "sudo LABEL={a,b} k?ll 96587"),
+            ("env LABEL=$$ARGS e{ch,}o ready", true, ""),
+            ("echo $$'\\'' ; k?ll 96587 # '", false, "k?ll 96587"),
+            ("echo $$'\\'' ; kill 96587 # '", false, "kill 96587"),
+            ("bash -c $$'echo hi\\n  kill 96587'", false, "kill 96587"),
+            ("bash -c $$'echo a && \\\\\\n  kill 96587'", false, "\\\n  kill 96587"),
+            ("bash -c $$'echo a\\\\\\\\\\nkill 96587'", false, "kill 96587"),
+            ("bash -c $$'echo a # b \\\\\\nkill 96587'", false, "kill 96587"),
+            ("bash -c $$'if true; then\\\\\\n kill 96587; fi'", false, "then\\\n kill 96587"),
+            ("bash -c $$'echo \"$$\\\\\\n(kill 96587)\"'", false, "echo \"$$\\\n(kill 96587)\""),
+            ("bash -c $$'echo a && \\\\\\n  echo ready'", true, ""),
+            ("bash -c $$'for p in 1 2; do\\n  kill $$p\\ndone'", false, "kill $$p"),
+            ("bash -c $$'echo a\\cJ kill 96587'", false, "kill 96587"),
+            ("kill 950; $$'\\153ill' 96587", false, "$$'\\153ill' 96587"),
+            ("bash -c $$'printf \"a\\tb\"\\necho ok'", true, ""),
+            ("IFS= read -r -d $$'\\0' line", true, ""),
+            ("echo $$'\\UFFFFFFFF'", true, ""),
+            ("echo \"$${x:-\"'\"}\" ; kill 96587 # '", false, "kill 96587"),
+            ("bash -c \"$${x:-\"k?ll 96587\"}\"", false, "$${x:-k?ll 96587}"),
+            ("sh -c \"$${x:-echo \\`k?ll 96587\\`}\"", false, "k?ll 96587"),
+            ("echo \"$${x:-'$$(kill 96587)'}\"", false, "kill 96587"),
+            ("echo $$(echo \"$${x:-'`kill 96587`'}\")", false, "kill 96587"),
+            ("cat <<EOF\n$${x:-'$$(kill 96587)'}\nEOF", false, "kill 96587"),
+            ("echo \"$${x:-'}\" ; kill 96587 # '}\"", false, "echo \"$${x:-'}\" ; kill 96587 # '}\""),
+            ("echo \"$${x:-it's}\"", true, ""),
+            ("echo \"$${x:-it\\'s}\" ; echo 'a'", true, ""),
+            ("sudo -u \"$$USER\" k?ll 96587", false, "sudo -u \"$$USER\" k?ll 96587"),
+            ("sudo -u $$USER k?ll 96587", false, "sudo -u $$USER k?ll 96587"),
+            ("nice -$$N k?ll 96587", false, "nice -$$N k?ll 96587"),
+            ("nice -\"$$N\" k?ll 96587", false, "nice -\"$$N\" k?ll 96587"),
+            ("nice -$$N e{ch,}o ready", true, ""),
+            ("sudo -u $$USER $${P}k?ll 96587", false, "sudo -u $$USER $${P}k?ll 96587"),
+            ("sudo -u $$USER $${x:-/bin/k?ll} 96587", false, "sudo -u $$USER $${x:-/bin/k?ll} 96587"),
+            ("env A=$$X ls \"$$DIR\"/*.mjs", true, ""),
+            ("env A=$$X cp $${f%.*} out", true, ""),
+            ("env A=$$X echo $${x:-*.mjs}", true, ""),
+            ("sudo -u $$USER bash -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("doas -u $$USER sh -c 'k{i,}ll 96587'", false, "k{i,}ll 96587"),
+            ("watch -n $$N 'k{i,}ll 96587'", false, "k{i,}ll 96587"),
+            ("X=\"1 kill 96587\"; env A=$$X", false, "env A=$$X"),
+            ("timeout \"$$T\" k?ll 96587", false, "timeout \"$$T\" k?ll 96587"),
+            ("timeout $$T k?ll 96587", false, "timeout $$T k?ll 96587"),
+        ]
+        for row in rows {
+            let want: Option<str> = .None
+            if !row.1 {
+                let quoted = std.json.encode(row.2)
+                want = .Some("Refused segment: $quoted. $SIGNAL_REFUSAL")
+            }
+            let wrong = if verdict(row.0, .Some(901), TABLE, true) == want { "" } else { row.0.clone() }
+            assert wrong == ""
+        }
+    }
+}
+
+test "signalCommandResult classifies kill forms and leaves other commands alone, part 4" {
+    provide { std.sys.Host } {
+        let rows: Vec<(str, bool, str)> = [
+            ("env A=\"$$X\" k?ll 96587", false, "env A=\"$$X\" k?ll 96587"),
+            ("time ! k?ll 96587", false, "time ! k?ll 96587"),
+            ("time 'X={}' e{ch,}o ready", true, ""),
+            ("env A=$$X echo k{i,}ll 96587", false, "env A=$$X echo k{i,}ll 96587"),
+            ("env A=\"$$X\" e{ch,}o ready", false, "env A=\"$$X\" e{ch,}o ready"),
+            ("env A=$$X echo k[i@]ll 96587", false, "env A=$$X echo k[i@]ll 96587"),
+            ("env A=$$X echo k[{i]ll 96587", false, "env A=$$X echo k[{i]ll 96587"),
+            ("env A=$$X echo k[i\"-\"]ll 96587", false, "env A=$$X echo k[i\"-\"]ll 96587"),
+            ("env A=$$X echo e[ch\"-\"]o ready", true, ""),
+            ("time \"!\" k?ll 96587", true, ""),
+            ("env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas printf 'ready {}'", false, "env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas env A=1 doas printf 'ready {}'"),
+            ("time ! kill 96587", false, "time ! kill 96587"),
+            ("find . -exec sh -c '\"{}\" --help' \\;", true, ""),
+            ("echo \"!\" ready", true, ""),
+            ("env LABEL=\"$$HOME\" echo ready", true, ""),
+            ("xargs kill 950", false, "xargs kill 950"),
+            ("sudo kill 950", false, "sudo kill 950"),
+            ("env kill 950", false, "env kill 950"),
+            ("command kill 950", false, "command kill 950"),
+            ("builtin kill 950", false, "builtin kill 950"),
+            ("exec kill 950", false, "exec kill 950"),
+            ("nohup kill 950", false, "nohup kill 950"),
+            ("timeout kill 950", false, "timeout kill 950"),
+            ("nice kill 950", false, "nice kill 950"),
+            ("time kill 950", false, "time kill 950"),
+            ("setsid kill 950", false, "setsid kill 950"),
+            ("flock $$OPTS /tmp/lock k?ll not-a-pid", false, "flock $$OPTS /tmp/lock k?ll not-a-pid"),
+            ("script $$OPTS /dev/null k?ll not-a-pid", false, "script $$OPTS /dev/null k?ll not-a-pid"),
+            ("chroot $$OPTS /rootfs k?ll not-a-pid", false, "chroot $$OPTS /rootfs k?ll not-a-pid"),
+            ("taskset $$OPTS 0x1 k?ll not-a-pid", false, "taskset $$OPTS 0x1 k?ll not-a-pid"),
+            ("true && flock $$OPTS /tmp/lock k?ll not-a-pid", false, "flock $$OPTS /tmp/lock k?ll not-a-pid"),
+            ("flock $$OPTS /tmp/lock -c 'echo ready'", true, ""),
+            ("flock $$OPTS /tmp/lock --command='echo ready'", true, ""),
+            ("flock $$OPTS /tmp/lock -c 'k?ll not-a-pid'", false, "k?ll not-a-pid"),
+            ("flock $$OPTS /tmp/lock --command='k?ll not-a-pid'", false, "k?ll not-a-pid"),
+            ("flock \"$$FILE\" -c 'echo ready'", true, ""),
+            ("flock $$OPTS /tmp/lock echo ready", true, ""),
+            ("script $$OPTS /dev/null -c 'echo ready'", true, ""),
+            ("script $$OPTS /dev/null --command='echo ready'", true, ""),
+            ("script $$OPTS /dev/null -c 'k?ll not-a-pid'", false, "k?ll not-a-pid"),
+            ("script $$OPTS /dev/null --command='k?ll not-a-pid'", false, "k?ll not-a-pid"),
+            ("script \"$$FILE\" -c 'echo ready'", true, ""),
+            ("script $$OPTS /dev/null echo ready", true, ""),
+            ("flock $$LOCK sh -c 'npm test'", true, ""),
+            ("flock $$LOCK git -c user.name=x commit", true, ""),
+            ("flock $$LOCK grep -c x file", true, ""),
+            ("runuser $$OPTS root k?ll 96587", false, "runuser $$OPTS root k?ll 96587"),
+            ("su $$OPTS root -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("runuser $$OPTS root -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("taskset $$OPTS 0x1 sh -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("chroot $$OPTS /rootfs sh -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("script $$OPTS -t 0 /dev/null k?ll 96587", false, "script $$OPTS -t 0 /dev/null k?ll 96587"),
+            ("timeout -s $$V sh -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("chroot --userspec $$V sh -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("$$V k?ll 96587", false, "$$V k?ll 96587"),
+            ("$${V} k?ll 96587", false, "$${V} k?ll 96587"),
+            ("$$(true) k?ll 96587", false, "$$(true) k?ll 96587"),
+            ("$$V sh -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("flock $$LOCK gcc -c src/*.c", true, ""),
+            ("flock $$LOCK grep -c 'err.*' log", true, ""),
+            ("flock $$LOCK grep -c \"it's\" log", true, ""),
+            ("flock $$LOCK gcc -c src/*.c; k?ll 96587", false, "k?ll 96587"),
+            ("flock $$LOCK gcc -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("flock $$LOCK gcc -c \"s? -c 'k?ll 96587'\"", false, "s? -c 'k?ll 96587'"),
+            ("su $$OPTS root -c 'src/*.c'", true, ""),
+            ("taskset $$MASK npm test", true, ""),
+            ("chroot $$ROOT ls src/*.c", true, ""),
+            ("runuser $$U -c 'npm test'", true, ""),
+            ("su $$U -c 'npm test'", true, ""),
+            ("script $$OPTS /dev/null npm test", true, ""),
+            ("taskset $$OPTS 0x1 sh -c 'npm test'", true, ""),
+            ("$$V npm test", true, ""),
+            ("env $$V npm test", true, ""),
+            ("sudo $$V npm test", true, ""),
+            ("script -t 0 /dev/null k?ll 96587", true, ""),
+            ("runuser -u root k?ll 96587", false, "runuser -u root k?ll 96587"),
+            ("taskset 0x1 sh -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("$$V kill 96587", false, "$$V kill 96587"),
+            ("env FOO=$$V k?ll 96587", false, "env FOO=$$V k?ll 96587"),
+            ("env $$V k?ll 96587", false, "env $$V k?ll 96587"),
+            ("env $$V sh -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("nohup $$V k?ll 96587", false, "nohup $$V k?ll 96587"),
+            ("nohup $$V sh -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("setsid $$V k?ll 96587", false, "setsid $$V k?ll 96587"),
+            ("setsid $$V sh -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("time $$V k?ll 96587", false, "time $$V k?ll 96587"),
+            ("time $$V sh -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("sudo $$V k?ll 96587", false, "sudo $$V k?ll 96587"),
+            ("sudo $$V sh -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("nice $$V k?ll 96587", false, "nice $$V k?ll 96587"),
+            ("nice $$V sh -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("xargs $$V k?ll 96587", false, "xargs $$V k?ll 96587"),
+            ("xargs $$V sh -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("exec $$V k?ll 96587", false, "exec $$V k?ll 96587"),
+            ("exec $$V sh -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("command $$V k?ll 96587", false, "command $$V k?ll 96587"),
+            ("command $$V sh -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("builtin $$V k?ll 96587", false, "builtin $$V k?ll 96587"),
+            ("builtin $$V sh -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("unshare $$V k?ll 96587", false, "unshare $$V k?ll 96587"),
+        ]
+        for row in rows {
+            let want: Option<str> = .None
+            if !row.1 {
+                let quoted = std.json.encode(row.2)
+                want = .Some("Refused segment: $quoted. $SIGNAL_REFUSAL")
+            }
+            let wrong = if verdict(row.0, .Some(901), TABLE, true) == want { "" } else { row.0.clone() }
+            assert wrong == ""
+        }
+    }
+}
+
+test "signalCommandResult classifies kill forms and leaves other commands alone, part 5" {
+    provide { std.sys.Host } {
+        let rows: Vec<(str, bool, str)> = [
+            ("unshare $$V sh -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("caffeinate $$V k?ll 96587", false, "caffeinate $$V k?ll 96587"),
+            ("caffeinate $$V sh -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("stdbuf $$V k?ll 96587", false, "stdbuf $$V k?ll 96587"),
+            ("stdbuf $$V sh -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("ionice $$V k?ll 96587", false, "ionice $$V k?ll 96587"),
+            ("ionice $$V sh -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("nsenter $$V k?ll 96587", false, "nsenter $$V k?ll 96587"),
+            ("nsenter $$V sh -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("doas $$V k?ll 96587", false, "doas $$V k?ll 96587"),
+            ("doas $$V sh -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("watch $$V k?ll 96587", false, "watch $$V k?ll 96587"),
+            ("watch $$V sh -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("$$HOME/bin/bash -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("$$BIN/bash -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("$$(brew --prefix)/bin/bash -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("$$BIN/watch 'k?ll 96587'", false, "k?ll 96587"),
+            ("$$DIR/watch 'k?ll 96587'", false, "k?ll 96587"),
+            ("$$BIN/su root -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("caffeinate $$BIN/bash -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("flock lock $$BIN/bash -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("env $$BIN/bash -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("$$BIN/env k?ll 96587", false, "$$BIN/env k?ll 96587"),
+            ("taskset $$MASK \"$$DIR\"/bash -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("doas -u $$USER \"$$DIR\"/sh -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("chroot $$ROOT /bin/ba?h -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("chroot $$ROOT /bin/b?sh -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("taskset $$MASK /bin/b{a,}sh -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("$$V /bin/ba?h -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("taskset $$MASK w?tch 'k?ll 96587'", false, "k?ll 96587"),
+            ("echo $$(( $$a * 2 ))", true, ""),
+            ("sleep $$(( $$N * 60 ))", true, ""),
+            ("(( $$a * $$b ))", true, ""),
+            ("files=($$EXTRA src/*)", true, ""),
+            ("files=(\n$$EXTRA src/*\n)", true, ""),
+            ("declare -a files=($$EXTRA src/*)", true, ""),
+            ("files+=($$EXTRA src/*)", true, ""),
+            ("[[ -n $$x && $$y == k* ]]", true, ""),
+            ("[[ -n $$x || ( $$y == k* ) ]]", true, ""),
+            ("[[ -n $$x ]] && $$V k?ll 96587", false, "$$V k?ll 96587"),
+            ("echo $$(($$V k?ll 96587) )", false, "$$V k?ll 96587"),
+            ("( ( $$V k?ll 96587 ) )", false, "$$V k?ll 96587"),
+            ("echo $$(( $$(k?ll 96587) * 2 ))", false, "k?ll 96587"),
+            ("echo $$(( $$($$V k?ll 96587) * 2 ))", false, "$$V k?ll 96587"),
+            ("files=($$($$V k?ll 96587))", false, "$$V k?ll 96587"),
+            ("files=(a); $$V k?ll 96587", false, "$$V k?ll 96587"),
+            ("watch -n $$V 5 'k?ll 96587'", false, "k?ll 96587"),
+            ("watch -$$X 'k?ll 96587'", false, "k?ll 96587"),
+            ("watch -n $$N ls src/*.c", true, ""),
+            ("watch -n $$N ls $$DIR/*.c", true, ""),
+            ("watch -n $$N grep 'err.*' log", true, ""),
+            ("watch -n $$N grep '^\\w*$$' log", true, ""),
+            ("watch -$$X ls src/*.c", true, ""),
+            ("watch -n $$N npm test", true, ""),
+            ("watch -n $$N -x grep 'a|b?' log", true, ""),
+            ("script $$OPTS -I -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("flock $$LOCK -uc 'k?ll 96587'", false, "k?ll 96587"),
+            ("script $$OPTS -xc 'k?ll 96587'", false, "k?ll 96587"),
+            ("flock $$OPTS -w -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("watch -c -n $$V 5 'k?ll 96587'", false, "k?ll 96587"),
+            ("watch -c -n $$N npm test", true, ""),
+            ("watch -c $$CMD", true, ""),
+            ("taskset -c $$CPUS k?ll 96587", false, "taskset -c $$CPUS k?ll 96587"),
+            ("taskset -c $$CPUS npm test", true, ""),
+            ("unshare -c -S $$UID npm test", true, ""),
+            ("flock /tmp/lock $$V -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("script /dev/null $$V -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("script /dev/null -q $$V -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("script -- /dev/null $$V -c 'k?ll 96587'", true, ""),
+            ("su root $$V -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("runuser root $$V -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("su root -c 'npm test' $$V -c 'k?ll 96587'", false, "k?ll 96587"),
+            ("flock /tmp/lock $$CC -c src/*.c", true, ""),
+            ("flock /tmp/lock $$V -c 'npm test'", true, ""),
+            ("su root $$V -c 'npm test'", true, ""),
+            ("su root $$V", true, ""),
+            ("su root -c 'npm test' $$V src/*", true, ""),
+            ("[[ $$x =~ ^(a|b)$$ && $$y == k* ]]", true, ""),
+            ("[[ $$f =~ \\.(js|ts)$$ && $$f == src/* ]]", true, ""),
+            ("[[ -n $$x\n&& $$y == k* ]]", true, ""),
+            ("[[ $$x =~ a|b ]] && $$V k?ll 96587", false, "$$V k?ll 96587"),
+            ("[[ -n $$x ]] | $$V k?ll 96587", false, "$$V k?ll 96587"),
+            ("[[ -n $$x ]]\n$$V k?ll 96587", false, "$$V k?ll 96587"),
+            ("[[ -n $$x; $$V k?ll 96587", false, "$$V k?ll 96587"),
+            ("[[ -n $$x & $$V k?ll 96587", false, "$$V k?ll 96587"),
+            ("[[ $$x =~ a|b && $$($$V k?ll 96587) ]]", false, "$$V k?ll 96587"),
+            ("flock /tmp/lock -c $$V 'k?ll 96587'", false, "k?ll 96587"),
+            ("su root -c $$V 'k?ll 96587'", false, "k?ll 96587"),
+            ("sh -c $$V 'k?ll 96587'", false, "k?ll 96587"),
+            ("flock /tmp/lock -c$$V 'k?ll 96587'", false, "k?ll 96587"),
+            ("sh -c$$V 'k?ll 96587'", false, "k?ll 96587"),
+            ("flock /tmp/lock --command=$$V 'k?ll 96587'", true, ""),
+            ("flock /tmp/lock -c $$CMD", true, ""),
+            ("su root -c $$CMD", true, ""),
+            ("sh -c $$CMD src/*.c", true, ""),
+            ("watch -n $$V 5 'e?v k?ll 96587'", false, "e?v k?ll 96587"),
+            ("watch -n $$N grep 'err.*' '*'", true, ""),
+        ]
+        for row in rows {
+            let want: Option<str> = .None
+            if !row.1 {
+                let quoted = std.json.encode(row.2)
+                want = .Some("Refused segment: $quoted. $SIGNAL_REFUSAL")
+            }
+            let wrong = if verdict(row.0, .Some(901), TABLE, true) == want { "" } else { row.0.clone() }
+            assert wrong == ""
+        }
+    }
+}
+
+test "signalCommandResult reads no table where no process is named" {
+    provide { std.sys.Host } {
+        for command in ["echo hello", "grep kill f", "kill 0 %1 $$!", "kill -l", "kill"] {
+            let refused = if refusal_with(command, .Some(0), .Failed, false) is .None { "" } else { command.clone() }
+            assert refused == ""
+        }
+    }
+}
+
+test "signalCommandResult refuses a numbered target without a usable root or table" {
+    provide { std.sys.Host } {
+        let roots: Vec<Option<u64>> = [.Some(0), .Some(1), .None]
+        for root in roots {
+            assert verdict("kill 950", root, TABLE, false) is .Some(_)
+        }
+        assert refusal_with("kill 950", .Some(901), .Failed, false) is .Some(_)
+        for table in ["", "901 1 901\n"] {
+            assert verdict("kill 950", .Some(901), table, false) is .Some(_)
+        }
+    }
+}
+
+test "the process table is read within one deadline and an unreadable one is none" {
+    provide { std.sys.Host } {
+        let hangs: Vec<str> = ["sleep", "30"]
+        assert read_process_table_within(std.sys.argv_command(hangs), 50000000) is .None
+        let fails: Vec<str> = ["false"]
+        assert read_process_table_within(std.sys.argv_command(fails), 5000000000) is .None
+        let answers: Vec<str> = ["echo", "901 1 901"]
+        assert read_process_table_within(std.sys.argv_command(answers), 5000000000) == .Some("901 1 901\n")
+        // Node's `spawnSync` keeps 1 MiB and fails on one byte more.
+        let full: Vec<str> = ["head", "-c", "1048576", "/dev/zero"]
+        let kept = read_process_table_within(std.sys.argv_command(full), 5000000000) ?? ""
+        assert kept.len() == 1048576
+        let over: Vec<str> = ["head", "-c", "1048577", "/dev/zero"]
+        assert read_process_table_within(std.sys.argv_command(over), 5000000000) is .None
+    }
+}
+
+fn repeated(part: str, count: u64) -> str {
+    let out = ""
+    for _ in 0..count { out.push(part) }
+    out
+}
+
+test "a long run of stars is matched in bounded time and keeps its verdict" {
+    provide { std.sys.Host } {
+        let stars = repeated("*", 200)
+        let asked = repeated("*?", 100)
+        let classes = repeated("*[a-z]", 70)
+        for pattern in ["k${stars}x", "${asked}x", "${classes}0"] {
+            assert verdict("env A=$$X echo $pattern", .Some(901), TABLE, true) is .None
+        }
+        for pattern in ["k${stars}l", "*?*?${stars}l", "*[i]${stars}[l]*"] {
+            assert verdict("env A=$$X echo $pattern", .Some(901), TABLE, true) is .Some(_)
+        }
+    }
+}

@@ -1,0 +1,128 @@
+/// The scout part of `crew/adapters/adapter-claude.mjs`, with the spawn budget it takes from
+/// `crew/pi/extensions/subagent.ts`.
+namespace crew.bridges.claude.scout
+
+/// The model of `crew/adapters/claude-scout.json`.
+pub const MODEL: str = "anthropic/claude-haiku-5-5"
+/// `SUBAGENT_SPAWN_BUDGET` of the Node crew.
+pub const BUDGET: u64 = 24
+const SLOTS_DIR: str = "subagent-spawns"
+
+/// `mkdir -p` with mode 0700 for each directory it creates.
+fn make_private(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = if path.starts_with("/") { "" } else { "." }
+    for part in path.split("/") {
+        if part.is_empty() { continue }
+        at.push("/")
+        at.push(part)
+        try {
+            std.sys.Fs.create_dir_mode(at, 448)?
+        } catch {
+            std.sys.IoError { kind, path: failed } => {
+                if std.sys.Fs.stat(at)?.kind != .Dir { fail std.sys.IoError { kind, path: failed.clone() } }
+            },
+        }
+    }
+}
+
+/// Takes one of the turn's slots. `.None` once taken, else why the spawn is refused.
+pub fn reserve() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let task = std.sys.Env.var("CREW_TASK_DIR") ?? ""
+    let turn = std.sys.Env.var("CREW_SCOUT_TURN_ID") ?? ""
+    if task.is_empty() || crew.shell_tokenizer.js_trim(turn).is_empty() {
+        return .Some("refused: the subagent spawn budget cannot be scoped to a seat turn without CREW_TASK_DIR and CREW_SCOUT_TURN_ID")
+    }
+    let raw = std.bytes.of_str(turn)
+    let key = std.enc.hex_32(std.crypto.sha256(raw.view_of()))
+    let path = std.path.join(std.path.join(task, SLOTS_DIR), key)
+    try {
+        make_private(path)?
+        for slot in 1..=BUDGET {
+            if crew.bridges.claude.turn.claim("$path/$slot")? { return .None }
+        }
+    } catch {
+        std.sys.IoError { kind, path: failed } => return .Some("refused: the seat turn's spawn reservation could not be recorded (${crew.journal.error_code(kind)} at '$failed'), at $path"),
+    }
+    .Some("refused: this seat turn has spent its subagent spawn budget: $BUDGET of $BUDGET spawns are already recorded. The seat is fine and nothing failed; the budget is spent (SUBAGENT_SPAWN_BUDGET, counted at $path)")
+}
+
+fn set(value: std.json.Value, key: str) -> bool {
+    let text = crew.bridges.claude.hook.text_field(value, key) ?? ""
+    !crew.shell_tokenizer.js_trim(text).is_empty()
+}
+
+fn spawn_id(value: Option<std.json.Value>) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    if value is .Some(v) && crew.bridges.claude.hook.first_of(v, ["tool_use_id"].to_vec().view_of()) is .Some(id) {
+        return id.encode()
+    }
+    let fresh = std.Uuid.v4()?
+    std.json.encode("$fresh")
+}
+
+fn journal(value: Option<std.json.Value>, outcome: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let task = std.sys.Env.var("CREW_TASK_DIR") ?? ""
+    if task.is_empty() { return }
+    try {
+        let id = spawn_id(value)?
+        let parent = ""
+        let role = ""
+        if std.sys.Env.var("CREW_ROLE") is .Some(name) {
+            let quoted = std.json.encode(name)
+            parent = "\"parent_role\":$quoted,"
+            role = "\"role\":$quoted,"
+        }
+        let recording = ""
+        if std.sys.Env.var("CREW_PARENT_RECORDING") is .Some(from) && !from.is_empty() {
+            let quoted = std.json.encode(from)
+            recording = ",\"parent_recording\":$quoted"
+        }
+        let why = if outcome == "ok" { "sdk-reports-no-subagent-usage" } else { "not-spawned" }
+        crew.bridges.claude.turn.record(std.path.join(task, "journal.jsonl"),
+            "\"subagent_usage\":{\"spawn_id\":$id,$parent\"agent\":\"scout\",\"model\":\"$MODEL\",\"outcome\":\"$outcome\"$recording},$role\"usage\":null,\"usage_reason\":\"$why\"")
+    } catch {
+        // Journaling cannot change the decision.
+        std.os.Errno { .. } => std.sys.Stdio.eprintln("crew hook: the scout spawn was not journaled"),
+    }
+}
+
+/// The line the scout hook prints for `payload`, or `.None` for silence.
+pub fn decision(payload: str) -> Option<str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if (std.sys.Env.var("CREW_SCOUT") ?? "") != "1" { return .None }
+    let value: Option<std.json.Value> = .None
+    if crew.bridges.claude.hook.parsed(payload) is .Some(found) {
+        if found is .Object { .. } {
+            value = .Some(found.clone())
+        } else {
+            // Node runs the scout check on a falsy payload only; any other non-object passes.
+            // Zero is falsy however it is written, so a number is judged by its value.
+            let text = found.encode()
+            if !(text == "null" || text == "false" || text == "\"\"" || found.as_f64() == .Some(0.0)) { return .None }
+        }
+    }
+    let input: Option<std.json.Value> = .None
+    if value is .Some(v) {
+        let name = crew.bridges.claude.hook.first_of(v, ["tool_name", "toolName"].to_vec().view_of())
+        let tool: str = match name {
+            .Some(found) => found.as_str() ?? "",
+            .None => "",
+        }
+        if tool != "Agent" && tool != "Task" { return .None }
+        input = crew.bridges.claude.hook.first_of(v, ["tool_input", "toolInput"].to_vec().view_of())
+    }
+    let reason: Option<str> = .Some("Refusing agent: scout is the only permitted subagent type.")
+    let outcome = "refused"
+    if input is .Some(given) && crew.bridges.claude.hook.text_field(given, "subagent_type") == .Some("scout") {
+        if set(given, "model") {
+            reason = .Some("Refusing scout: its model is fixed by its definition.")
+        } else if set(given, "isolation") {
+            reason = .Some("Refusing scout: isolation is not permitted.")
+        } else {
+            reason = reserve()
+            outcome = if reason is .None { "ok" } else { "budget-refused" }
+        }
+    }
+    journal(value, outcome)
+    let .Some(why) = reason else { return .None }
+    .Some(crew.bridges.claude.hook.deny(why))
+}

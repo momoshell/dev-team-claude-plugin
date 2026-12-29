@@ -1,0 +1,1491 @@
+/// `crew/acp-signal.mjs`: whether a command may signal a process the seat did not start.
+///
+/// The gate refuses unquoted wildcard syntax, or any brace other than a plain `{word}`,
+/// in a command word; this is stricter than Bash. Lengths are counted in bytes, so a long
+/// non-ASCII text reaches a length bound, and its refusal, sooner than in Node.
+namespace crew.acp_signal
+
+pub const SIGNAL_REFUSAL: str = "refused: this command may signal a process your own commands did not start, or the gate could not check who started it. Stop only processes your own commands started, by a pid you can read."
+
+const MAX_HOPS: i64 = 64
+/// `spawnSync`'s default `maxBuffer`: a longer table is an error, not a table.
+const MAX_TABLE: u64 = 1048576
+/// The largest integer Node treats as exact.
+const SAFE: u64 = 9007199254740991
+
+/// Where the process rows come from. `Live` runs `ps`; the others are what tests feed the gate.
+pub enum Table {
+    Live
+    Fixed { text: str }
+    Failed
+}
+
+/// The output of `cmd`, or `.None` when it cannot start, fails, prints over 1 MiB or outlives
+/// `timeout_ns`.
+/// One monotonic deadline covers the reads and the wait; the child is stopped and reaped.
+pub fn read_process_table_within(cmd: std.sys.Command, timeout_ns: u64) -> Option<str>
+needs { std.sys.Process, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ns
+    try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        defer std.sys.IoChild.abort(move child)
+        child.close_stdin()
+        let out = std.bytes.Bytes.new()
+        let ended = false
+        while !ended {
+            let now = std.sys.Clock.now()
+            if now >= deadline { break }
+            if child.read_stdout_within(mut out, deadline - now)? == 0 { ended = true }
+            if out.len() > MAX_TABLE { break }
+        }
+        if !ended {
+            .None
+        } else {
+            let now = std.sys.Clock.now()
+            let left = if now < deadline { deadline - now } else { 0 }
+            if child.wait_within(left)? == .Some(.Code { code: 0 }) { .Some(out.to_str()?) } else { .None }
+        }
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+fn read_process_table() -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.argv_command(["ps", "-A", "-o", "pid=,ppid=,pgid="].to_vec())
+    read_process_table_within(cmd, 1000000000)
+}
+
+fn signal_names() -> Vec<str> { ["kill", "pkill", "killall"].to_vec() }
+
+fn shell_name(name: str) -> bool { name == "sh" || name == "bash" || name == "zsh" }
+
+fn shell_runner(name: str) -> bool { name == "flock" || name == "script" || name == "su" || name == "runuser" }
+
+fn shell_text_names() -> Vec<str> {
+    ["sh", "bash", "zsh", "flock", "script", "su", "runuser", "watch", "eval", "trap", "alias", "parallel"].to_vec()
+}
+
+fn wrapper_name(name: str) -> bool {
+    name == "builtin" || name == "command" || name == "exec" || name == "nice" || name == "setsid" ||
+        name == "sudo" || name == "env" || name == "nohup" || name == "time" || name == "timeout" || name == "xargs"
+}
+
+fn runner_name(name: str) -> bool {
+    name == "alias" || name == "parallel" || name == "trap" || name == "caffeinate" || name == "chroot" ||
+        name == "doas" || name == "flock" || name == "ionice" || name == "nsenter" || name == "script" ||
+        name == "stdbuf" || name == "su" || name == "runuser" || name == "taskset" || name == "unshare" || name == "watch"
+}
+
+fn watch_command_names() -> Vec<str> {
+    let names = signal_names()
+    for name in shell_text_names() { names.push(name.clone()) }
+    for name in ["builtin", "command", "exec", "nice", "setsid", "sudo", "env", "nohup", "time", "timeout", "xargs", "caffeinate", "chroot", "doas", "ionice", "nsenter", "stdbuf", "taskset", "unshare", "find"] {
+        names.push(name.clone())
+    }
+    names
+}
+
+/// A single short flag from `letters`, or one of the space-separated `longs`.
+fn listed(arg: str, letters: str, longs: str) -> bool {
+    if arg.len() == 2 && arg.byte(0) == '-' && crew.shell_tokenizer.one_of(letters, arg.byte(1)) { return true }
+    for long in longs.split(" ") {
+        if !long.is_empty() && long == arg { return true }
+    }
+    false
+}
+
+/// A cluster `-xyz` of the letters in `letters`.
+pub fn cluster(arg: str, letters: str) -> bool {
+    if arg.len() < 2 || arg.byte(0) != '-' { return false }
+    for i in 1..arg.len() {
+        if !crew.shell_tokenizer.one_of(letters, arg.byte(i)) { return false }
+    }
+    true
+}
+
+fn digits_from(text: str, from: u64) -> bool {
+    if from >= text.len() { return false }
+    for i in from..text.len() {
+        if !crew.shell_tokenizer.is_digit(text.byte(i)) { return false }
+    }
+    true
+}
+
+fn flag_option(name: str, o: str) -> bool {
+    match name {
+        "command" => o == "-p",
+        "exec" => o == "-c" || o == "-l",
+        "nice" => o.len() >= 2 && o.byte(0) == '-' && digits_from(o, if o.byte(1) == '+' || o.byte(1) == '-' { 2 } else { 1 }),
+        "setsid" => listed(o, "cfw", "--ctty --fork --wait"),
+        "sudo" => listed(o, "AbEHknPS", "--askpass --background --preserve-env --reset-timestamp --set-home --non-interactive --preserve-groups --stdin"),
+        "env" => listed(o, "i", "--ignore-environment"),
+        "time" => o == "-p",
+        "timeout" => listed(o, "v", "--verbose --foreground --preserve-status"),
+        "xargs" => cluster(o, "0prtx") || listed(o, "", "--no-run-if-empty --null --interactive --verbose --exit"),
+        "caffeinate" => listed(o, "dimsu", ""),
+        "chroot" => o == "--skip-chdir",
+        "doas" => o == "-n",
+        "flock" => listed(o, "Fnosx", "--no-fork --nonblock --close --shared --exclusive --verbose"),
+        "ionice" => listed(o, "t", "--ignore"),
+        "nsenter" => listed(o, "aeFZ", "--all --env --follow-context --no-fork --preserve-credentials"),
+        "script" => listed(o, "aefq", "--append --flush --quiet --return"),
+        "su" | "runuser" => listed(o, "flmpP", "--fast --login --preserve-environment --pty"),
+        "taskset" => listed(o, "c", "--cpu-list"),
+        "unshare" => listed(o, "cfrCimnptUu", "--fork --keep-caps --map-current-user --map-root-user --map-auto"),
+        "watch" => listed(o, "bcegptx", "--beep --color --errexit --chgexit --precise --no-title --exec"),
+        _ => false,
+    }
+}
+
+fn value_option(name: str, o: str) -> bool {
+    match name {
+        "exec" => o == "-a",
+        "nice" => listed(o, "n", "--adjustment"),
+        "sudo" => listed(o, "CDghpRrTtuU", "--close-from --chdir --group --host --prompt --chroot --role --command-timeout --type --user --other-user"),
+        "env" => listed(o, "u", "--unset"),
+        "timeout" => listed(o, "ks", "--kill-after --signal"),
+        "xargs" => listed(o, "aEdLnPs", "--arg-file --delimiter --max-args --max-procs --max-chars"),
+        "caffeinate" => listed(o, "tw", ""),
+        "chroot" => o == "--groups" || o == "--userspec",
+        "doas" => o == "-u",
+        "flock" => listed(o, "Ewc", "--conflict-exit-code --timeout --wait --command"),
+        "ionice" => listed(o, "cn", "--class --classdata"),
+        "nsenter" => listed(o, "tGSW", "--setgid --setuid --target --wdns"),
+        "script" => listed(o, "BcIOT", "--command --log-io --log-in --log-out --log-timing --logging-format --output-limit"),
+        "stdbuf" => listed(o, "ioe", "--input --output --error"),
+        "su" => listed(o, "cgsGw", "--command --session-command --group --shell --supp-group --whitelist-environment"),
+        "runuser" => listed(o, "cgsGwu", "--command --session-command --group --shell --supp-group --whitelist-environment --user"),
+        "unshare" => listed(o, "RSGw", "--map-group --map-groups --map-user --map-users --propagation --root --setgid --setuid --wd"),
+        "watch" => listed(o, "n", "--interval"),
+        _ => false,
+    }
+}
+
+/// An option whose value can only be attached.
+fn optional_option(name: str, o: str) -> bool {
+    match name {
+        "sudo" => o == "--preserve-env",
+        "nsenter" => listed(o, "CimnprTUuw", "--cgroup --ipc --mount --net --pid --root --time --user --uts --wd"),
+        "unshare" => listed(o, "", "--cgroup --ipc --kill-child --mount --mount-proc --net --pid --time --user --uts"),
+        "watch" => listed(o, "d", "--differences"),
+        _ => false,
+    }
+}
+
+fn word_edge(c: u8) -> bool { !(crew.shell_tokenizer.is_word(c) || c == '-') }
+
+/// `kill`, `pkill` or `killall` standing as a word of its own.
+pub fn signal_word(text: str) -> bool {
+    let raw = std.bytes.of_str(text)
+    let t = raw.view_of()
+    let names = signal_names()
+    for i in 0..t.len() {
+        if i > 0 && !word_edge(t[i - 1]) { continue }
+        for name in names {
+            if crew.shell_tokenizer.starts_at(t, i, name) && (i + name.len() == t.len() || word_edge(t[i + name.len()])) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// `env -S` and GNU `--split-string` split on `\_`, which the scan may already have unescaped.
+fn has_split_signal(text: str) -> bool {
+    let raw = std.bytes.of_str(text)
+    let t = raw.view_of()
+    let out = std.bytes.Bytes.new()
+    let changed = false
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t[i]
+        if c == '-' {
+            let p = i + 1
+            while p < t.len() && (t[p] == '0' || t[p] == 'i' || t[p] == 'v') { p += 1 }
+            if p < t.len() && t[p] == 'S' {
+                out.push_byte(' ')
+                changed = true
+                i = p + 1
+                continue
+            }
+            if crew.shell_tokenizer.starts_at(t, i, "--s") {
+                let q = i + 3
+                if q < t.len() && t[q] == 'p' {
+                    q += 1
+                    while q < t.len() && ((t[q] >= 'a' && t[q] <= 'z') || t[q] == '-') { q += 1 }
+                }
+                let matched = q < t.len() && t[q] == '='
+                if matched { q += 1 }
+                if matched || q >= t.len() || crew.shell_tokenizer.space_width(t, q) > 0 {
+                    out.push_byte(' ')
+                    changed = true
+                    i = q
+                    continue
+                }
+            }
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    if !changed { return false }
+    let split = std.sys.decode_utf8_lossy(out.view_of().to_vec())
+    signal_word(split.replace("\\_", " ").replace("_", " "))
+}
+
+fn find_action(arg: str) -> bool { arg == "-exec" || arg == "-execdir" || arg == "-ok" || arg == "-okdir" }
+
+/// The `find` predicates and output actions that take data even when it starts with a dash.
+fn find_operand(arg: str) -> bool {
+    if arg.len() < 2 || arg.byte(0) != '-' { return false }
+    for name in "amin Bmin cmin mmin atime Btime ctime mtime D context f flags fls fprint fprint0 fstype gid group lname name path regex wholename ilname iname ipath iregex iwholename inum links maxdepth mindepth newer anewer Bnewer cnewer mnewer perm printf samefile size type uid user used xtype".split(" ") {
+        if arg == "-$name" { return true }
+    }
+    for x in ["a", "B", "c", "m"] {
+        for y in ["a", "B", "c", "m", "t"] {
+            if arg == "-newer$x$y" { return true }
+        }
+    }
+    false
+}
+
+fn find_patterns_only(args: [crew.shell_tokenizer.Word]) -> bool {
+    for w in args {
+        if w.glob != 0 || find_action(w.text) || w.text.contains("{") || w.text.contains("}") { return false }
+    }
+    true
+}
+
+fn command_glob(w: crew.shell_tokenizer.Word) -> bool { w.glob != 0 && w.text != "[" && w.text != "[[" }
+
+fn expansion_text(text: str) -> bool { text.contains("$$") || text.contains("`") }
+
+fn basename(word: str) -> str {
+    let end = word.len()
+    while end > 0 && word.byte(end - 1) == '/' { end -= 1 }
+    let start = end
+    while start > 0 && word.byte(start - 1) != '/' { start -= 1 }
+    let raw = std.bytes.of_str(word)
+    crew.shell_tokenizer.text_of(raw.view_of(), start, end)
+}
+
+struct Brace { start: u64, end: u64, parts: Vec<str> }
+
+fn number_like(t: str) -> bool {
+    if t.is_empty() { return false }
+    digits_from(t, if t.byte(0) == '-' { 1 } else { 0 })
+}
+
+/// The first expandable brace and its alternatives (bash expands `k{},i}ll`).
+fn brace_alternatives(t: [u8]) -> Option<Brace> {
+    let start: u64 = 0
+    while start < t.len() {
+        if t[start] == '\\' {
+            start += 2
+            continue
+        }
+        if t[start] != '{' {
+            start += 1
+            continue
+        }
+        let depth: u64 = 0
+        let from = start + 1
+        let parts: Vec<str> = []
+        let end = from
+        while end < t.len() {
+            let c = t[end]
+            if c == '\\' {
+                end += 1
+            } else if c == '{' {
+                depth += 1
+            } else if c == '}' && depth > 0 {
+                depth -= 1
+            } else if c == ',' && depth == 0 {
+                parts.push(crew.shell_tokenizer.text_of(t, from, end))
+                from = end + 1
+            } else if c == '}' {
+                let last = crew.shell_tokenizer.text_of(t, from, end)
+                if !parts.is_empty() {
+                    parts.push(last)
+                    return .Some(Brace { start, end, parts })
+                }
+                let pieces = last.split("..")
+                if pieces.len() == 2 || pieces.len() == 3 {
+                    let a = pieces[0].clone()
+                    let b = pieces[1].clone()
+                    let a_letter = a.len() == 1 && crew.shell_tokenizer.is_alpha(a.byte(0))
+                    let b_letter = b.len() == 1 && crew.shell_tokenizer.is_alpha(b.byte(0))
+                    let shaped = (a_letter || number_like(a)) && (b_letter || number_like(b)) && (pieces.len() == 2 || number_like(pieces[2]))
+                    // A numeric range cannot supply any letter of a signal name.
+                    if shaped && number_like(a) && number_like(b) {
+                        parts.push(a)
+                        return .Some(Brace { start, end, parts })
+                    }
+                    if shaped && a_letter && b_letter {
+                        let stride: u64 = 0
+                        if pieces.len() == 3 {
+                            let step = std.bytes.of_str(pieces[2])
+                            for d in step {
+                                if d != '-' && stride < 1000 { stride = stride * 10 + (d - '0').to_u64() }
+                            }
+                        }
+                        if stride == 0 { stride = 1 }
+                        let first = a.byte(0).to_u64()
+                        let final = b.byte(0).to_u64()
+                        let j = first
+                        loop {
+                            let one = std.bytes.Bytes.new()
+                            one.push_byte(j.to_u8())
+                            parts.push(std.sys.decode_utf8_lossy(one.view_of().to_vec()))
+                            if first <= final {
+                                if j + stride > final { break }
+                                j += stride
+                            } else {
+                                if j < final + stride { break }
+                                j -= stride
+                            }
+                        }
+                        return .Some(Brace { start, end, parts })
+                    }
+                }
+            }
+            end += 1
+        }
+        start += 1
+    }
+    .None
+}
+
+/// The index of the `]` closing the class opened at `open`, as `signalGlob` recognises one.
+fn class_end(t: [u8], open: u64, negation: bool) -> Option<u64> {
+    let p = open + 1
+    if negation {
+        if !(crew.shell_tokenizer.at(t, p) == '!' || crew.shell_tokenizer.at(t, p) == '^') { return .None }
+        p += 1
+    }
+    if crew.shell_tokenizer.at(t, p) == ']' { p += 1 }
+    let items: u64 = 0
+    while p < t.len() && t[p] != ']' {
+        if t[p] == '\\' {
+            if p + 1 >= t.len() { return .None }
+            p += 2
+        } else if t[p] == '[' && crew.shell_tokenizer.at(t, p + 1) == ':' {
+            let q = p + 2
+            while q < t.len() && t[q] >= 'a' && t[q] <= 'z' { q += 1 }
+            p = if q > p + 2 && crew.shell_tokenizer.at(t, q) == ':' && crew.shell_tokenizer.at(t, q + 1) == ']' { q + 2 } else { p + 1 }
+        } else {
+            p += 1
+        }
+        items += 1
+    }
+    if items > 0 && p < t.len() { .Some(p) } else { .None }
+}
+
+/// One glob element: the lowercase names it accepts.
+struct Piece { star: bool, any: bool, negated: bool, ranges: Vec<(u8, u8)> }
+
+fn literal_piece(c: u8) -> Piece {
+    let ranges: Vec<(u8, u8)> = []
+    ranges.push((c, c))
+    Piece { star: false, any: false, negated: false, ranges }
+}
+
+/// The pieces of `signalGlob(pattern)`: `matchesGlob` treats backslashes as separators, so an
+/// escape or grouping character matches no signal name, and an ambiguous class matches any letter.
+fn pieces_of(t: [u8]) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t[i]
+        if c == '\\' {
+            out.push(literal_piece('='))
+            i += if i + 1 < t.len() { 2 } else { 1 }
+            continue
+        }
+        if c == '*' {
+            out.push(Piece { star: true, any: false, negated: false, ranges: [] })
+        } else if c == '?' {
+            out.push(Piece { star: false, any: true, negated: false, ranges: [] })
+        } else if c == '[' {
+            let end = class_end(t, i, true)
+            if end is .None { end = class_end(t, i, false) }
+            if end is .Some(close) {
+                let any = false
+                let inside: Vec<u8> = []
+                let p = i + 1
+                while p < close {
+                    if t[p] == '\\' {
+                        if crew.shell_tokenizer.one_of("[]\\!^:-", t[p + 1]) { any = true }
+                        p += 1
+                    } else if t[p] == '[' && crew.shell_tokenizer.at(t, p + 1) == ':' {
+                        any = true
+                    }
+                    inside.push(t[p])
+                    p += 1
+                }
+                let piece = Piece { star: false, any, negated: false, ranges: [] }
+                let k: u64 = 0
+                if !any && !inside.is_empty() && (inside[0] == '!' || inside[0] == '^') {
+                    piece.negated = true
+                    k = 1
+                }
+                while k < inside.len() {
+                    if k + 2 < inside.len() && inside[k + 1] == '-' {
+                        piece.ranges.push((inside[k], inside[k + 2]))
+                        k += 3
+                    } else {
+                        piece.ranges.push((inside[k], inside[k]))
+                        k += 1
+                    }
+                }
+                out.push(move piece)
+                i = close + 1
+                continue
+            }
+            out.push(literal_piece('['))
+        } else if crew.shell_tokenizer.one_of("{}()+@", c) {
+            out.push(literal_piece('='))
+        } else {
+            out.push(literal_piece(c))
+        }
+        i += 1
+    }
+    out
+}
+
+fn piece_accepts(p: Piece, c: u8) -> bool {
+    if p.any { return true }
+    let inside = false
+    for i in 0..p.ranges.len() {
+        let (a, b) = p.ranges[i]
+        if c >= a && c <= b { inside = true }
+    }
+    inside != p.negated
+}
+
+/// Whether `pieces` match the whole of `name`. Each piece turns the set of name positions reached
+/// so far into the next one, so the work is pieces times name length, however many stars there are.
+fn glob_matches(pieces: [Piece], name: str) -> bool {
+    let n = name.len()
+    // `reached[j]`: the pieces so far match the first `j` bytes.
+    let reached: Vec<bool> = [true]
+    for _ in 0..n { reached.push(false) }
+    for i in 0..pieces.len() {
+        let next: Vec<bool> = []
+        let any_before = false
+        for j in 0..=n {
+            if pieces[i].star {
+                any_before = any_before || reached[j]
+                next.push(any_before)
+            } else {
+                next.push(j > 0 && reached[j - 1] && piece_accepts(pieces[i], name.byte(j - 1)))
+            }
+        }
+        reached = next
+    }
+    reached[n]
+}
+
+/// The end of the `name`, `name[sub]`, digit or special parameter and its `-`, `=` or `+` operator.
+fn operand_prefix(t: [u8], from: u64, end: u64) -> Option<u64> {
+    let p = from
+    if p >= end { return .None }
+    let c = t[p]
+    if crew.shell_tokenizer.is_alpha(c) || c == '_' {
+        while p < end && crew.shell_tokenizer.is_word(t[p]) { p += 1 }
+        if p < end && t[p] == '[' {
+            let q = p + 1
+            while q < end && t[q] != ']' { q += 1 }
+            if q < end { p = q + 1 }
+        }
+    } else if crew.shell_tokenizer.is_digit(c) {
+        while p < end && crew.shell_tokenizer.is_digit(t[p]) { p += 1 }
+    } else if crew.shell_tokenizer.one_of("?!@*#$$-", c) {
+        p += 1
+    } else {
+        return .None
+    }
+    if p < end && t[p] == ':' { p += 1 }
+    if p < end && crew.shell_tokenizer.one_of("-=+", t[p]) { .Some(p + 1) } else { .None }
+}
+
+fn pattern_can_match(word: crew.shell_tokenizer.Word, names: [str]) -> bool {
+    if word.text.len() > 512 { return true }
+    let raw = std.bytes.of_str(word.text)
+    let t = raw.view_of()
+    let ranges: Vec<(u64, u64)> = []
+    ranges.push((0, t.len()))
+    let pending: Vec<str> = []
+    while !ranges.is_empty() {
+        let last = ranges.len() - 1
+        let (start, end) = ranges[last]
+        ranges.truncate(last)
+        let siblings = ranges.len()
+        let pattern = std.bytes.Bytes.new()
+        let active = false
+        let i = start
+        while i < end {
+            let found: Option<crew.shell_tokenizer.Span> = .None
+            for k in 0..word.expansions.len() {
+                if word.expansions[k].start == i { found = .Some(word.expansions[k]) }
+            }
+            if found is .Some(span) && span.end <= end {
+                if span.operand && operand_prefix(t, i + 2, span.end - 1) is .Some(from) {
+                    ranges.push((from, span.end - 1))
+                }
+                pattern.push_byte('*')
+                i = span.end
+                continue
+            }
+            let c = t[i]
+            if word.protected_chars.contains(i) || crew.shell_tokenizer.one_of("()+@", c) { pattern.push_byte('\\') }
+            if word.pattern_chars.contains(i) { active = true }
+            pattern.push_byte(c)
+            i += 1
+        }
+        // Match the surrounding pattern if it has syntax of its own. Otherwise
+        // only default, assignment and alternate operands can supply a pattern.
+        if active {
+            pending.push(std.sys.decode_utf8_lossy(pattern.view_of().to_vec()))
+            ranges.truncate(siblings)
+        }
+    }
+    // At most 256 patterns of 512 bytes, each matched in pieces times name length steps.
+    // Refuse if the suffix cannot be checked.
+    let count: u64 = 0
+    while !pending.is_empty() {
+        let pattern = pending.pop() catch { std.NotFound { .. } => break }
+        if count == 256 || pattern.len() > 512 { return true }
+        count += 1
+        let bytes = std.bytes.of_str(pattern)
+        let p = bytes.view_of()
+        if brace_alternatives(p) is .Some(brace) {
+            for part in brace.parts {
+                let next = crew.shell_tokenizer.text_of(p, 0, brace.start)
+                next.push(part)
+                next.push(crew.shell_tokenizer.text_of(p, brace.end + 1, p.len()))
+                pending.push(next)
+            }
+        } else if !pattern.ends_with("/") {
+            let cut = p.len()
+            while cut > 0 && p[cut - 1] != '/' { cut -= 1 }
+            let pieces = pieces_of(p[cut..p.len()])
+            for name in names {
+                if glob_matches(pieces.view_of(), name) { return true }
+            }
+        }
+    }
+    false
+}
+
+fn has_signal_arg(word: str) -> bool { signal_word(word) || has_split_signal(word) }
+
+fn any_signal_arg(args: [crew.shell_tokenizer.Word]) -> bool {
+    for w in args {
+        if has_signal_arg(w.text) { return true }
+    }
+    false
+}
+
+fn split_patterns_only(args: [crew.shell_tokenizer.Word], i: u64, signal_arg: bool) -> bool {
+    if signal_arg { return false }
+    let names = signal_names()
+    for j in (i + 1)..args.len() {
+        if args[j].glob != 0 && pattern_can_match(args[j], names.view_of()) { return false }
+    }
+    true
+}
+
+/// The index of the first `c` of a `-[^-]*?c(.+)` word.
+fn attached_c(word: str) -> Option<str> {
+    if word.len() < 3 || word.byte(0) != '-' { return .None }
+    for k in 1..(word.len() - 1) {
+        if word.byte(k) == 'c' {
+            let raw = std.bytes.of_str(word)
+            return .Some(crew.shell_tokenizer.text_of(raw.view_of(), k + 1, word.len()))
+        }
+        if word.byte(k) == '-' { break }
+    }
+    .None
+}
+
+fn unclosed(text: str, open: u8, close: u8) -> bool {
+    let found = false
+    for i in 0..text.len() {
+        if text.byte(i) == open { found = true } else if text.byte(i) == close { found = false }
+    }
+    found
+}
+
+fn payload_may_signal(text: str) -> bool {
+    // Can't rule out words supplied by an expansion, decoded from escapes or made by extglob.
+    if text.len() > 512 || text.contains("\\") || text.contains("`") { return true }
+    let raw = std.bytes.of_str(text)
+    let t = raw.view_of()
+    for i in 0..t.len() {
+        let next = crew.shell_tokenizer.at(t, i + 1)
+        if t[i] == '$' && (crew.shell_tokenizer.is_word(next) || crew.shell_tokenizer.one_of("'\"{(?!@*#$$-", next)) { return true }
+        if next == '(' && crew.shell_tokenizer.one_of("?*+@!", t[i]) { return true }
+    }
+    // Quotes can delimit embedded text or join parts of one word, so consider both readings.
+    let budget: i64 = 64
+    let chunks: Vec<str> = []
+    let chunk = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < t.len() {
+        let width = crew.shell_tokenizer.space_width(t, i)
+        if width > 0 || crew.shell_tokenizer.one_of(";|&<>()", t[i]) {
+            chunks.push(std.sys.decode_utf8_lossy(chunk.view_of().to_vec()))
+            chunk.clear()
+            i += if width > 0 { width } else { 1 }
+        } else {
+            chunk.push_byte(t[i])
+            i += 1
+        }
+    }
+    chunks.push(std.sys.decode_utf8_lossy(chunk.view_of().to_vec()))
+    for piece in chunks {
+        let parts: Vec<str> = []
+        for part in piece.replace("\"", "'").split("'") {
+            if !part.is_empty() { parts.push(part.clone()) }
+        }
+        for start in 0..parts.len() {
+            let word = ""
+            for end in start..parts.len() {
+                word.push(parts[end])
+                if signal_word(word) { return true }
+                // Shell text can also follow '=' or a short command option in the same word.
+                let candidates: Vec<str> = []
+                candidates.push(word.clone())
+                let after = word.split("=")
+                for k in 1..after.len() { candidates.push(after[k].clone()) }
+                if attached_c(word) is .Some(attached) { candidates.push(attached) }
+                for candidate in candidates {
+                    if candidate.is_empty() { continue }
+                    budget -= 1
+                    if budget < 0 || unclosed(candidate, '[', ']') || unclosed(candidate, '{', '}') { return true }
+                    let shaped = crew.shell_tokenizer.Word.plain(candidate.clone())
+                    for k in 0..candidate.len() {
+                        if crew.shell_tokenizer.one_of("*?[{", candidate.byte(k)) { shaped.pattern_chars.insert(k) }
+                    }
+                    if shaped.pattern_chars.len() > 0 {
+                        let names = signal_names()
+                        if pattern_can_match(shaped, names.view_of()) { return true }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+@derive(Copy)
+struct Row { ppid: u64, pgid: u64 }
+
+struct Gate {
+    root: Option<u64>
+    table: Table
+    refuse_nested: bool
+    has_signal: bool
+    brace_only: bool
+    loaded: bool
+    rows: Map<u64, Row>
+    pids: Vec<u64>
+    refused: Option<str>
+    parse_calls: u64
+    /// Strict passes, by lexical context and text, with the hops they had.
+    parsed: Map<str, i64>
+}
+
+fn parse_safe(text: str) -> Option<u64> {
+    if !digits_from(text, 0) { return .None }
+    let value: u64 = 0
+    for i in 0..text.len() {
+        value = value * 10 + (text.byte(i) - '0').to_u64()
+        if value > SAFE { return .None }
+    }
+    .Some(value)
+}
+
+/// `line` with each JavaScript whitespace character made one space.
+fn spaced(line: str) -> str {
+    let raw = std.bytes.of_str(line)
+    let t = raw.view_of()
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < t.len() {
+        let width = crew.shell_tokenizer.space_width(t, i)
+        out.push_byte(if width > 0 { ' ' } else { t[i] })
+        i += if width > 0 { width } else { 1 }
+    }
+    std.sys.decode_utf8_lossy(out.view_of().to_vec())
+}
+
+/// The rows of `ps -o pid=,ppid=,pgid=`, or false when any line is not three integers.
+fn load_rows(mut g: Gate, text: str) -> bool {
+    for line in crew.shell_tokenizer.js_trim(text).split("\n") {
+        let fields: Vec<u64> = []
+        for field in spaced(line).split(" ") {
+            if field.is_empty() { continue }
+            let .Some(value) = parse_safe(field) else { return false }
+            fields.push(value)
+        }
+        if fields.len() != 3 { return false }
+        if !g.rows.contains(fields[0]) { g.pids.push(fields[0]) }
+        g.rows.insert(fields[0], Row { ppid: fields[1], pgid: fields[2] })
+    }
+    true
+}
+
+fn owned(g: Gate, pid: u64, root: u64) -> bool {
+    let seen: Set<u64> = Set.new()
+    let current = pid
+    while current != root {
+        if current <= 1 || !seen.insert(current) { return false }
+        let .Some(row) = g.rows.lookup(current) else { return false }
+        current = row.ppid
+    }
+    true
+}
+
+fn check_targets(mut g: Gate, targets: [str]) -> bool needs { std.sys.Process, std.sys.Clock } {
+    if targets.is_empty() { return true }
+    let .Some(root) = g.root else { return false }
+    if root <= 1 || root > SAFE { return false }
+    if !g.loaded {
+        let text: Option<str> = match g.table {
+            .Live => read_process_table(),
+            .Fixed { text } => .Some(text.clone()),
+            .Failed => .None,
+        }
+        let .Some(found) = text else { return false }
+        if !load_rows(mut g, found) {
+            g.rows = Map.new()
+            g.pids = []
+            return false
+        }
+        g.loaded = true
+    }
+    if !g.rows.contains(root) { return false }
+    for target in targets {
+        let negative = target.starts_with("-")
+        let raw = std.bytes.of_str(target)
+        let digits = crew.shell_tokenizer.text_of(raw.view_of(), if negative { 1 } else { 0 }, target.len())
+        let .Some(n) = parse_safe(digits) else { return false }
+        if negative && n == 1 { return false }
+        if negative && n > 0 {
+            let members: u64 = 0
+            for pid in g.pids {
+                if g.rows.lookup(pid) is .Some(row) && row.pgid == n {
+                    if !owned(g, pid, root) { return false }
+                    members += 1
+                }
+            }
+            if members == 0 { return false }
+        } else if !g.rows.contains(n) || !owned(g, n, root) {
+            return false
+        }
+    }
+    true
+}
+
+fn shell_text_allowed(mut g: Gate, text: str, hops: i64, ambiguous: bool, extra_watch: bool) -> bool
+needs { std.sys.Process, std.sys.Clock } {
+    let saved = g.refused.clone()
+    if parse(mut g, text, hops, .None, false, extra_watch) { return true }
+    if !ambiguous || payload_may_signal(text) { return false }
+    g.refused = saved
+    true
+}
+
+fn shifted_payload_allowed(mut g: Gate, args: [crew.shell_tokenizer.Word], i: u64, hops: i64) -> bool
+needs { std.sys.Process, std.sys.Clock } {
+    for j in (i + 1)..args.len() {
+        if !args[j].splits && !args[j].text.starts_with("-") {
+            return shell_text_allowed(mut g, args[j].text, hops, true, false)
+        }
+    }
+    true
+}
+
+fn shifted_shell_allowed(mut g: Gate, args: [crew.shell_tokenizer.Word], i: u64, runner: str, hops: i64, plain_start: bool) -> bool
+needs { std.sys.Process, std.sys.Clock } {
+    let plain = plain_start
+    for j in (i + 1)..args.len() {
+        let word = args[j].text.clone()
+        if !word.starts_with("-") {
+            if !word.is_empty() && args[j].glob == 0 && !args[j].expands { plain = true }
+            continue
+        }
+        // Each flag could be an option even if a previous word could take it as a value.
+        if runner == "flock" || runner == "script" {
+            let text: Option<str> = .None
+            let attached = false
+            let equals = false
+            if word == "--command" {
+                if j + 1 < args.len() { text = .Some(args[j + 1].text.clone()) }
+            } else if word.starts_with("--command=") {
+                let raw = std.bytes.of_str(word)
+                text = .Some(crew.shell_tokenizer.text_of(raw.view_of(), 10, word.len()))
+                equals = true
+            } else if attached_c(word) is .Some(rest) {
+                text = .Some(rest)
+                attached = true
+            } else if word.len() >= 2 && word.byte(1) != '-' && word.ends_with("c") && no_dash_after_first(word) {
+                if j + 1 < args.len() { text = .Some(args[j + 1].text.clone()) }
+            } else {
+                continue
+            }
+            if text is .Some(value) && !shell_text_allowed(mut g, value, hops, plain, false) { return false }
+            let value_index = if attached { j } else { j + 1 }
+            if !equals && value_index < args.len() && args[value_index].splits && !shifted_payload_allowed(mut g, args, value_index, hops) { return false }
+        } else {
+            let seen: Map<str, str> = Map.new()
+            let result = skip_wrapper_options(args, j, runner, false, false, j + 1, mut seen,
+                false, { _now, _at, _shifts => .None },
+                true, { value, option, value_index =>
+                    let first = shell_text_allowed(mut g, value, hops, plain && option != "--session-command", false)
+                    first && (match value_index {
+                        .Some(index) => shifted_payload_allowed(mut g, args, index, hops),
+                        .None => true,
+                    })
+                })
+            if result == (Next.Verdict { ok: false }) { return false }
+        }
+    }
+    true
+}
+
+fn no_dash_after_first(word: str) -> bool {
+    for k in 1..word.len() {
+        if word.byte(k) == '-' { return false }
+    }
+    true
+}
+
+fn split_allowed(mut g: Gate, args: [crew.shell_tokenizer.Word], i: u64, signal_arg: bool, hops: i64, runner: Option<str>, shell_only: bool) -> bool
+needs { std.sys.Process, std.sys.Clock } {
+    if !shell_only && !split_patterns_only(args, i, signal_arg) { return false }
+    if runner is .Some(name) && !shifted_shell_allowed(mut g, args, i, name, hops, false) { return false }
+    if shell_only { return true }
+    let text_names = shell_text_names()
+    for j in (i + 1)..args.len() {
+        if command_glob(args[j]) {
+            if !pattern_can_match(args[j], text_names.view_of()) { continue }
+            for candidate in text_names {
+                let one: Vec<str> = []
+                one.push(candidate.clone())
+                if !pattern_can_match(args[j], one.view_of()) { continue }
+                let swapped: Vec<crew.shell_tokenizer.Word> = []
+                let head = args[j].clone()
+                head.text = candidate.clone()
+                head.glob = 0
+                swapped.push(move head)
+                for k in (j + 1)..args.len() { swapped.push(args[k].clone()) }
+                if !command_allowed(mut g, swapped.view_of(), hops, false, true, true, false) { return false }
+            }
+        } else if text_names.contains(basename(args[j].text)) {
+            if !command_allowed(mut g, args[j..args.len()], hops, false, true, true, false) { return false }
+        }
+    }
+    true
+}
+
+/// The next argument index, or a terminal verdict for a split, opaque option or lookup.
+@derive(Copy, std.Eq)
+enum Next { At { i: u64 }, Verdict { ok: bool } }
+
+fn skip_wrapper_options(
+    args: [crew.shell_tokenizer.Word], from: u64, name: str, signal_arg: bool, appends_args: bool, end: u64,
+    mut seen: Map<str, str>,
+    has_split: bool, on_split: (Map<str, str>, u64, bool) -> Option<bool>,
+    has_shell: bool, on_shell: (str, str, Option<u64>) -> bool,
+) -> Next {
+    let i = from
+    while i < end && i < args.len() && args[i].text.starts_with("-") && args[i].text != "-" {
+        let arg = args[i].text.clone()
+        if arg == "--" {
+            seen.insert("--", "")
+            return .At { i: i + 1 }
+        }
+        if name == "command" && (arg == "-v" || arg == "-V") { return .Verdict { ok: !signal_arg || !appends_args } }
+        if flag_option(name, arg) {
+            seen.insert(arg.clone(), "")
+            i += 1
+            continue
+        }
+        if name == "xargs" && (arg == "--eof" || arg == "--max-lines" || arg.starts_with("--eof=") || arg.starts_with("--max-lines=")) {
+            // Bare optional flags take no value. Keep refusals for signal words and ambiguous globs.
+            if !arg.contains("=") {
+                let wild = false
+                for j in (i + 1)..args.len() {
+                    if args[j].glob == 1 { wild = true }
+                }
+                if signal_arg || wild { return .Verdict { ok: false } }
+            }
+            if args[i].splits {
+                if has_split && on_split(seen, i, false) is .Some(verdict) { return .Verdict { ok: verdict } }
+            } else if args[i].glob != 0 {
+                return .Verdict { ok: !signal_arg }
+            }
+            i += 1
+            continue
+        }
+        let raw = std.bytes.of_str(arg)
+        let j: u64 = 1
+        while j < arg.len() {
+            let long = arg.starts_with("--")
+            let equals: u64 = 0
+            while equals < arg.len() && arg.byte(equals) != '=' { equals += 1 }
+            let option = if long { crew.shell_tokenizer.text_of(raw.view_of(), 0, equals) } else {
+                let short = "-"
+                short.push(crew.shell_tokenizer.text_of(raw.view_of(), j, j + 1))
+                short
+            }
+            let attached = if long { equals < arg.len() } else { j + 1 < arg.len() }
+            let optional_value = optional_option(name, option)
+            if value_option(name, option) || optional_value {
+                let payload = shell_runner(name) && (option == "-c" || option == "--command" || option == "--session-command")
+                let value: Option<str> = .None
+                if attached {
+                    value = .Some(crew.shell_tokenizer.text_of(raw.view_of(), if long { equals + 1 } else { j + 1 }, arg.len()))
+                } else if !optional_value {
+                    i += 1
+                    if i < args.len() { value = .Some(args[i].text.clone()) }
+                }
+                if !attached && !optional_value && value is .None { return .Verdict { ok: !signal_arg } }
+                let splits = i < args.len() && args[i].splits
+                if !splits && !payload && i < args.len() && args[i].glob != 0 && !has_shell { return .Verdict { ok: !signal_arg } }
+                let text = value ?? ""
+                seen.insert(if payload { "-c" } else { option.clone() }, text.clone())
+                let shifts = payload && !(long && attached) && splits
+                if payload && has_shell && !on_shell(text, option, if shifts { .Some(i) } else { .None }) { return .Verdict { ok: false } }
+                if splits && has_split && on_split(seen, i, shifts) is .Some(verdict) { return .Verdict { ok: verdict } }
+                break
+            }
+            if long || !flag_option(name, option) {
+                if has_shell { return .Verdict { ok: true } }  // The split walk already checked later patterns.
+                if args[i].splits && has_split { return .Verdict { ok: on_split(seen, i, false) ?? true } }
+                return .Verdict { ok: if args[i].expands { split_patterns_only(args, i, signal_arg) } else { !signal_arg } }
+            }
+            seen.insert(option, "")
+            j += 1
+        }
+        i += 1
+    }
+    .At { i }
+}
+
+fn wrapped_allowed(mut g: Gate, words: [crew.shell_tokenizer.Word], signal_arg: bool, start_hops: i64, checked: bool, non_command: bool) -> bool
+needs { std.sys.Process, std.sys.Clock } {
+    let i: u64 = 0
+    let appends_args = false
+    let hops = start_hops
+    let split_checked = checked
+    while i < words.len() {
+        if command_glob(words[i]) { return false }
+        let expands_command = !non_command && words[i].splits
+        if expands_command && !(split_checked || split_allowed(mut g, words, i, signal_arg, hops, .None, false)) { return false }
+        let text = words[i].text.clone()
+        if !expands_command && (words[i].glob != 0 || expansion_text(text) || text.contains("{") || text.contains("}")) { return !signal_arg }
+        if expands_command { split_checked = true }
+        let name = basename(text)
+        i += 1
+        if signal_word(name) { return false }
+        if !wrapper_name(name) {
+            if !signal_arg { return command_allowed(mut g, words[(i - 1)..words.len()], hops, false, true, split_checked, non_command) }
+            if name == "grep" { return true }
+            // rg and find are only known searches when their arguments cannot turn on execution.
+            if name == "rg" {
+                if appends_args { return false }
+                for k in i..words.len() {
+                    let arg = words[k].text.clone()
+                    if words[k].glob != 0 || arg.starts_with("--pre") || arg.starts_with("--host") || arg.contains("{") || arg.contains("}") { return false }
+                }
+                return true
+            }
+            return name == "find" && !appends_args && find_patterns_only(words[i..words.len()])
+        }
+        if hops <= 0 { return false }
+        hops -= 1
+        // These wrappers used to be opaque, including for literal signal arguments.
+        if signal_arg && (name == "builtin" || name == "exec" || name == "nice" || name == "setsid" || name == "sudo") { return false }
+        if name == "xargs" { appends_args = true }
+        let seen: Map<str, str> = Map.new()
+        let next = skip_wrapper_options(words, i, name, signal_arg, appends_args, words.len(), mut seen,
+            true, { _now, at, _shifts => .Some(split_checked || split_allowed(mut g, words, at, signal_arg, hops, .None, false)) },
+            false, { _value, _option, _value_index => true })
+        match next {
+            .Verdict { ok } => return ok,
+            .At { i: after } => i = after,
+        }
+        if name == "env" && i < words.len() && words[i].text == "-" { i += 1 }
+        if name == "env" || name == "sudo" || name == "time" {
+            // Glob and brace matches keep the NAME= prefix, so the word stays an assignment.
+            // A splitting expansion can shift where the wrapped command starts.
+            while i < words.len() {
+                if name == "time" && words[i].raw == "!" {
+                    i += 1
+                    continue
+                }
+                let candidate = if name == "time" { words[i].raw.clone() } else { words[i].text.clone() }
+                if !crew.shell_tokenizer.assignment(candidate) { break }
+                if words[i].splits { return split_checked || split_allowed(mut g, words, i, signal_arg, hops, .None, false) }
+                i += 1
+            }
+        }
+        if name == "timeout" {
+            if i < words.len() && words[i].splits { return split_checked || split_allowed(mut g, words, i, signal_arg, hops, .None, false) }
+            let glob = i < words.len() && words[i].glob != 0
+            let expands = i < words.len() && words[i].expands
+            let duration = if i < words.len() { duration_like(words[i].text) } else { false }
+            if glob || (!expands && !duration) { return !signal_arg }
+            i += 1
+        }
+    }
+    !signal_arg
+}
+
+/// `(\d+(\.\d*)?|\.\d+)[smhd]?`
+fn duration_like(text: str) -> bool {
+    let n = text.len()
+    if n > 0 && crew.shell_tokenizer.one_of("smhd", text.byte(n - 1)) { n -= 1 }
+    let digits: u64 = 0
+    let dots: u64 = 0
+    for i in 0..n {
+        let c = text.byte(i)
+        if crew.shell_tokenizer.is_digit(c) { digits += 1 } else if c == '.' { dots += 1 } else { return false }
+    }
+    digits > 0 && dots <= 1
+}
+
+struct Spot { watch_split: Option<u64>, verdict: Option<bool> }
+
+fn runner_allowed(mut g: Gate, name: str, args: [crew.shell_tokenizer.Word], hops: i64, shell_only: bool) -> bool
+needs { std.sys.Process, std.sys.Clock } {
+    if name == "eval" {
+        let from: u64 = if args.len() > 0 && args[0].text == "--" { 1 } else { 0 }
+        return parse(mut g, joined(args, from, args.len()), hops, .None, false, false)
+    }
+    if name == "find" { return find_allowed(mut g, args, hops, shell_only) }
+    let seen: Map<str, str> = Map.new()
+    let user_shell = name == "su" || name == "runuser"
+    let spot = Spot { watch_split: .None, verdict: .None }
+    let start: u64 = if user_shell && args.len() > 0 && args[0].text == "-" { 1 } else { 0 }
+    let first = skip_runner(mut g, args, start, name, mut seen, mut spot, hops, shell_only)
+    if name == "watch" {
+        if first == (Next.Verdict { ok: false }) { return false }
+        if first is .At { i } && i < args.len() && args[i].splits {
+            if on_split(mut g, args, name, seen, mut spot, i, false, hops, shell_only) == .Some(false) { return false }
+        }
+        if seen.contains("-x") || seen.contains("--exec") {
+            if spot.watch_split is .Some(at) { return true }
+            return match first {
+                .At { i } => argv_allowed(mut g, args, i, hops, shell_only),
+                .Verdict { ok } => ok,
+            }
+        }
+        if first is .At { i } && !parse(mut g, joined(args, i, args.len()), hops, .None, false, false) { return false }
+        if spot.watch_split is .Some(split) {
+            let i: Option<u64> = match first { .At { i } => .Some(i), .Verdict { ok } => .None }
+            for j in (split + 1)..args.len() {
+                // A trailing quoted wildcard is data after two fixed operands.
+                if j == args.len() - 1 && j > split + 2 && args[j].glob == 0 && wildcards_only(args[j].text) &&
+                    fixed_operand(args[j - 2]) && fixed_operand(args[j - 1]) { continue }
+                if i != .Some(j) && !shell_text_allowed(mut g, joined(args, j, args.len()), hops, true, true) { return false }
+            }
+        }
+        return true
+    }
+    let i: u64 = 0
+    match first {
+        .Verdict { ok } => return ok,
+        .At { i: after } => i = after,
+    }
+    if user_shell {
+        if name == "runuser" && (seen.contains("-u") || seen.contains("--user")) { return argv_allowed(mut g, args, i, hops, shell_only) }
+        if i < args.len() && args[i].splits { return on_split(mut g, args, name, seen, mut spot, i, false, hops, shell_only) ?? true }
+        let known = seen.contains("-c")
+        let split_verdict: Option<bool> = .None
+        // If the command is already known, check splits without replacing its text.
+        let next: Next = if known {
+            let scratch: Map<str, str> = Map.new()
+            skip_wrapper_options(args, i + 1, name, false, false, args.len(), mut scratch,
+                true, { _now, at, shifts =>
+                    let verdict = after_known_shell(mut g, args, name, seen, at, shifts, hops)
+                    split_verdict = .Some(verdict)
+                    .Some(verdict)
+                },
+                false, { _value, _option, _value_index => true })
+        } else {
+            skip_runner(mut g, args, i + 1, name, mut seen, mut spot, hops, shell_only)
+        }
+        match next {
+            .Verdict { ok } => {
+                if split_verdict is .Some(verdict) { return verdict }
+                return if known { seen_shell(mut g, name, seen, hops) } else { ok }
+            },
+            .At { i: after } => {
+                let user_argv = name == "runuser" && (seen.contains("-u") || seen.contains("--user"))
+                if !user_argv && after < args.len() && args[after].splits {
+                    return if seen.contains("-c") {
+                        after_known_shell(mut g, args, name, seen, after, false, hops)
+                    } else {
+                        on_split(mut g, args, name, seen, mut spot, after, false, hops, shell_only) ?? true
+                    }
+                }
+                return seen_shell(mut g, name, seen, hops)
+            },
+        }
+    }
+    let lock_or_log = name == "flock" || name == "script"
+    if (lock_or_log || name == "chroot" || name == "taskset") && i < args.len() && args[i].splits {
+        return on_split(mut g, args, name, seen, mut spot, i, false, hops, shell_only) ?? true
+    }
+    let after = i + 1
+    // util-linux script can take options after the log file; BSD script takes argv there.
+    let command_flag = after < args.len() && (args[after].text.starts_with("-c") || args[after].text == "--command" || args[after].text.starts_with("--command="))
+    if (name == "script" && !seen.contains("--")) || (name == "flock" && command_flag) {
+        match skip_runner(mut g, args, after, name, mut seen, mut spot, hops, shell_only) {
+            .Verdict { ok } => {
+                if !ok || !seen.contains("-c") { return ok }
+            },
+            .At { i: next } => after = next,
+        }
+    }
+    let glob = i < args.len() && args[i].glob != 0
+    if lock_or_log && !glob && after < args.len() && args[after].splits && !(name == "script" && seen.contains("--")) &&
+        !shifted_shell_allowed(mut g, args, after, name, hops, true) { return false }
+    if lock_or_log && seen.contains("-c") { return seen_shell(mut g, name, seen, hops) }
+    if lock_or_log || name == "chroot" || name == "taskset" {
+        if glob { return true }
+        if !argv_allowed(mut g, args, i + 1, hops, shell_only) { return false }
+        let splits = after < args.len() && args[after].splits
+        return after == i + 1 || !splits || argv_allowed(mut g, args, after, hops, shell_only)
+    }
+    if name == "trap" {
+        if args.len() < i + 2 { return true }
+        let action = args[i].text.clone()
+        return action == "-" || action.is_empty() || parse(mut g, action, hops, .None, false, false)
+    }
+    if name == "alias" {
+        for k in i..args.len() {
+            let arg = args[k].text.clone()
+            let equals: u64 = 0
+            while equals < arg.len() && arg.byte(equals) != '=' { equals += 1 }
+            if equals > 0 && equals < arg.len() {
+                let raw = std.bytes.of_str(arg)
+                if !parse(mut g, crew.shell_tokenizer.text_of(raw.view_of(), equals + 1, arg.len()), hops, .None, false, false) { return false }
+            }
+        }
+        return true
+    }
+    if name == "parallel" {
+        let end: Option<u64> = .None
+        for k in i..args.len() {
+            if args[k].text == ":::" || args[k].text == "::::" {
+                end = .Some(k)
+                break
+            }
+        }
+        let .Some(stop) = end else { return true }
+        if stop <= i { return true }
+        let template = joined(args, i, stop)
+        return parse(mut g, without_replacements(template), hops, .Some(template.clone()), false, false)
+    }
+    argv_allowed(mut g, args, i, hops, shell_only)
+}
+
+fn joined(args: [crew.shell_tokenizer.Word], from: u64, to: u64) -> str {
+    let out = ""
+    for k in from..to {
+        if k > from { out.push(" ") }
+        out.push(args[k].text)
+    }
+    out
+}
+
+fn wildcards_only(text: str) -> bool {
+    if text.is_empty() { return false }
+    for i in 0..text.len() {
+        if !(text.byte(i) == '*' || text.byte(i) == '?') { return false }
+    }
+    true
+}
+
+fn fixed_operand(w: crew.shell_tokenizer.Word) -> bool {
+    !w.text.is_empty() && !w.text.starts_with("-") && w.glob == 0 && !w.expands
+}
+
+/// `{}`, `{1}`, `{.}`, `{//}` and the like, each replaced by `_`.
+fn without_replacements(template: str) -> str {
+    let raw = std.bytes.of_str(template)
+    let t = raw.view_of()
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < t.len() {
+        if t[i] == '{' {
+            let p = i + 1
+            while p < t.len() && crew.shell_tokenizer.is_digit(t[p]) { p += 1 }
+            let mark = crew.shell_tokenizer.at(t, p)
+            if mark == '/' {
+                p += if crew.shell_tokenizer.at(t, p + 1) == '/' || crew.shell_tokenizer.at(t, p + 1) == '.' { 2 } else { 1 }
+            } else if mark == '.' || mark == '#' || mark == '%' {
+                p += 1
+            }
+            if crew.shell_tokenizer.at(t, p) == '}' {
+                out.push_byte('_')
+                i = p + 1
+                continue
+            }
+        }
+        out.push_byte(t[i])
+        i += 1
+    }
+    std.sys.decode_utf8_lossy(out.view_of().to_vec())
+}
+
+fn argv_allowed(mut g: Gate, args: [crew.shell_tokenizer.Word], start: u64, hops: i64, shell_only: bool) -> bool
+needs { std.sys.Process, std.sys.Clock } {
+    let from = if start > args.len() { args.len() } else { start }
+    shell_only || command_allowed(mut g, args[from..args.len()], hops, false, true, false, false)
+}
+
+fn seen_shell(mut g: Gate, name: str, seen: Map<str, str>, hops: i64) -> bool needs { std.sys.Process, std.sys.Clock } {
+    if !shell_runner(name) { return true }
+    let .Some(text) = seen.lookup("-c") else { return true }
+    parse(mut g, text, hops, .None, false, false)
+}
+
+fn after_known_shell(mut g: Gate, args: [crew.shell_tokenizer.Word], name: str, seen: Map<str, str>, at: u64, shifts: bool, hops: i64) -> bool
+needs { std.sys.Process, std.sys.Clock } {
+    seen_shell(mut g, name, seen, hops) && (!shifts || shifted_payload_allowed(mut g, args, at, hops)) &&
+        shifted_shell_allowed(mut g, args, at, name, hops, false)
+}
+
+/// The runner's split handler. `.None` lets the option walk go on.
+fn on_split(mut g: Gate, args: [crew.shell_tokenizer.Word], name: str, seen: Map<str, str>, mut spot: Spot, j: u64, shifts: bool, hops: i64, shell_only: bool) -> Option<bool>
+needs { std.sys.Process, std.sys.Clock } {
+    if spot.watch_split is .Some(at) { return .None }
+    let user_argv = name == "runuser" && (seen.contains("-u") || seen.contains("--user"))
+    let runner: Option<str> = if shell_runner(name) && !user_argv && !(name == "script" && seen.contains("--")) { .Some(name.clone()) } else { .None }
+    if !(user_argv || seen_shell(mut g, name, seen, hops)) || !split_allowed(mut g, args, j, false, hops, runner, shell_only) { return .Some(false) }
+    if !user_argv && shifts && !shifted_payload_allowed(mut g, args, j, hops) { return .Some(false) }
+    // A known watch option still leaves text to check in its default mode.
+    if name == "watch" {
+        spot.watch_split = .Some(j)
+        return .None
+    }
+    .Some(true)
+}
+
+/// `skipWrapperOptions` with the runner's split handler, which reads the options seen so far.
+fn skip_runner(mut g: Gate, args: [crew.shell_tokenizer.Word], from: u64, name: str, mut seen: Map<str, str>, mut spot: Spot, hops: i64, shell_only: bool) -> Next
+needs { std.sys.Process, std.sys.Clock } {
+    skip_wrapper_options(args, from, name, false, false, args.len(), mut seen,
+        true, { now, at, shifts => on_split(mut g, args, name, now, mut spot, at, shifts, hops, shell_only) },
+        false, { _value, _option, _value_index => true })
+}
+
+fn find_allowed(mut g: Gate, args: [crew.shell_tokenizer.Word], hops: i64, shell_only: bool) -> bool
+needs { std.sys.Process, std.sys.Clock } {
+    let i: u64 = 0
+    while i < args.len() {
+        if find_action(args[i].text) {
+            // Only exec and execdir accept the batched {} + form.
+            let start = i + 1
+            let plus = args[i].text.starts_with("-exec")
+            i = start
+            while i < args.len() && args[i].text != ";" {
+                if plus && args[i].text == "{}" && i + 1 < args.len() && args[i + 1].text == "+" {
+                    i += 1
+                    break
+                }
+                i += 1
+            }
+            // find puts each name into a {} word as one argument.
+            if i < args.len() {
+                let action: Vec<crew.shell_tokenizer.Word> = []
+                for k in start..i {
+                    action.push(if args[k].text == "{}" { crew.shell_tokenizer.Word.plain("_") } else { args[k].clone() })
+                }
+                if !command_allowed(mut g, action.view_of(), hops, false, true, false, false) { return false }
+            }
+        } else if args[i].text == "-fprintf" {
+            i += 2
+        } else if find_operand(args[i].text) {
+            i += 1
+        }
+        i += 1
+    }
+    true
+}
+
+fn command_allowed(mut g: Gate, words: [crew.shell_tokenizer.Word], hops: i64, piped: bool, argv: bool, shell_only: bool, non_command: bool) -> bool
+needs { std.sys.Process, std.sys.Clock } {
+    if words.is_empty() { return true }
+    if command_glob(words[0]) || (g.has_signal && expansion_text(words[0].text)) { return false }
+    let split = !non_command && words[0].splits
+    if split && !shell_only && !split_allowed(mut g, words, 0, false, hops, .None, false) { return false }
+    let name = basename(words[0].text)
+    if wrapper_name(name) || runner_name(name) || name == "eval" || name == "find" {
+        let args = words[1..words.len()]
+        // A splitting expansion can carry a signal word from elsewhere in the text.
+        if hops <= 0 { return false }
+        if g.has_signal {
+            for w in args {
+                if expansion_text(w.text) { return false }
+            }
+        }
+        let signal_arg = any_signal_arg(args)
+        if wrapper_name(name) { return wrapped_allowed(mut g, words, signal_arg, hops, shell_only || split, non_command) }
+        if signal_arg && g.refuse_nested { return name == "find" && find_patterns_only(args) }
+        return runner_allowed(mut g, name, args, hops - 1, shell_only)
+    }
+    if shell_name(name) {
+        for index in 1..words.len() {
+            let word = words[index].text.clone()
+            if word.len() < 2 || word.byte(0) != '-' || word.byte(1) == '-' && !word.contains("c") { continue }
+            if !dash_c(word) { continue }
+            let attached: Option<str> = if words[index].splits { attached_c(word) } else { .None }
+            let value_index = if attached is .Some(a) { index } else { index + 1 }
+            let text: Option<str> = match attached {
+                .Some(a) => .Some(a.clone()),
+                .None => if value_index < words.len() { .Some(words[value_index].text.clone()) } else { .None },
+            }
+            if text is .Some(value) {
+                if hops <= 0 || !parse(mut g, value, hops - 1, .None, false, false) { return false }
+                if words[value_index].splits && !shifted_payload_allowed(mut g, words, value_index, hops - 1) { return false }
+            }
+            break
+        }
+    }
+    // Runner argv retains its legacy literal policy; only shell segments check targets.
+    if argv { return true }
+    if name == "pkill" || name == "killall" { return false }
+    if name != "kill" { return true }
+    if piped { return false }
+    let n = words.len()
+    let i: u64 = 1
+    if i < n && (words[i].text == "-l" || words[i].text == "-L") { return n - i == 1 }
+    if i < n && words[i].text == "-1" && n - i == 1 { return false }
+    if i < n && (words[i].text == "-s" || words[i].text == "-n") {
+        if n - i < 2 { return false }
+        i += 2
+    } else if i < n && signal_flag(words[i].text) {
+        i += 1
+    }
+    if i < n && words[i].text == "--" { i += 1 }
+    let targets: Vec<str> = []
+    while i < n {
+        let arg = words[i].text.clone()
+        i += 1
+        if arg == "0" || arg == "$$!" || job_spec(arg) { continue }
+        if !number_like(arg) { return false }
+        targets.push(arg)
+    }
+    check_targets(mut g, targets.view_of())
+}
+
+/// `^-[^-]*c`
+fn dash_c(word: str) -> bool {
+    if word.len() < 2 || word.byte(0) != '-' { return false }
+    for k in 1..word.len() {
+        if word.byte(k) == 'c' { return true }
+        if word.byte(k) == '-' { return false }
+    }
+    false
+}
+
+/// `^-(?!-)[A-Za-z0-9]+$`
+fn signal_flag(word: str) -> bool {
+    if word.len() < 2 || word.byte(0) != '-' { return false }
+    for k in 1..word.len() {
+        let c = word.byte(k)
+        if !(crew.shell_tokenizer.is_alpha(c) || crew.shell_tokenizer.is_digit(c)) { return false }
+    }
+    true
+}
+
+/// `^%[^\s]+$`
+fn job_spec(word: str) -> bool {
+    if word.len() < 2 || word.byte(0) != '%' { return false }
+    let raw = std.bytes.of_str(word)
+    for k in 1..word.len() {
+        if crew.shell_tokenizer.space_width(raw.view_of(), k) > 0 { return false }
+    }
+    true
+}
+
+fn refuse(mut g: Gate, raw: str) -> bool {
+    if g.refused is .None { g.refused = .Some(crew.shell_tokenizer.js_trim(raw)) }
+    false
+}
+
+/// `original`, when given, is what a refusal names instead of the segment of `text`.
+fn parse(mut g: Gate, text: str, hops: i64, original: Option<str>, arithmetic: bool, extra_watch: bool) -> bool
+needs { std.sys.Process, std.sys.Clock } {
+    // Possible starts can rejoin the same shell text. Only reuse strict passes made with no
+    // more hops available, in the same lexical context.
+    g.parse_calls += 1
+    let call = g.parse_calls
+    let key = if arithmetic { "a" } else { "s" }
+    let cache = "$key$text"
+    if g.parsed.lookup(cache) is .Some(had) && had <= hops { return true }
+    let strict = true
+    let raw = std.bytes.of_str(text)
+    let t = raw.view_of()
+    let allowed = true
+    let watch_names = watch_command_names()
+    for event in crew.shell_tokenizer.scan(text, .Signal, g.brace_only, arithmetic) {
+        match event {
+            .Fail { start, end, why } => {
+                allowed = refuse(mut g, original ?? crew.shell_tokenizer.text_of(t, start, end))
+            },
+            .Nested { body, source, arithmetic: inside } => {
+                allowed = if hops > 0 {
+                    parse(mut g, body, hops - 1, source.clone(), inside, false)
+                } else {
+                    refuse(mut g, source.clone() ?? body.clone())
+                }
+            },
+            .Segment { words, start, end, literal, piped, non_command } => {
+                let i: u64 = 0
+                while i < words.len() && crew.shell_tokenizer.command_prefix(words[i].raw) { i += 1 }
+                if extra_watch && start == 0 && i < words.len() && command_glob(words[i]) && !pattern_can_match(words[i], watch_names.view_of()) {
+                    // An unrelated leading glob in an extra start can be data. Still check
+                    // any following shell segments, and don't cache this as a strict pass.
+                    strict = false
+                } else if !command_allowed(mut g, words[i..words.len()], hops, piped, false, false, non_command) {
+                    allowed = refuse(mut g, original ?? crew.shell_tokenizer.text_of(t, start, end))
+                }
+            },
+        }
+        if !allowed { break }
+    }
+    // Don't retain every flat watch suffix, but keep recursive passes for this verdict.
+    if allowed && strict && (!extra_watch || call != g.parse_calls) { g.parsed.insert(cache, hops) }
+    allowed
+}
+
+/// The refusal reason for `command`, or `.None` to allow it. `root` is the seat's pid; `.None`
+/// refuses every numbered target. `table` is read only when a target has to be checked.
+pub fn refusal_with(command: str, root: Option<u64>, move table: Table, refuse_nested: bool) -> Option<str>
+needs { std.sys.Process, std.sys.Clock } {
+    // The shell joins a backslash-newline before it reads words, so the gate does too.
+    let joined_command = command.replace("\\\n", "")
+    // Quotes and backslashes can split a signalling word.
+    let unquoted = joined_command.replace("'", "").replace("\"", "").replace("\\", "")
+    let has_signal = signal_word(unquoted) || has_split_signal(unquoted)
+    let brace_only = !has_signal && !joined_command.contains("$$") && !joined_command.contains("`") &&
+        !joined_command.contains("*") && !joined_command.contains("?") && !joined_command.contains("[")
+    // Each dispatch needs at least a two-character command name, even in reparsed text.
+    if brace_only && joined_command.len() < 2 * MAX_HOPS.to_u64() && !joined_command.contains("{") { return .None }
+    let g = Gate {
+        root, table, refuse_nested, has_signal, brace_only, loaded: false, rows: Map.new(), pids: [],
+        refused: .None, parse_calls: 0, parsed: Map.new(),
+    }
+    if parse(mut g, joined_command, MAX_HOPS, .None, false, false) { return .None }
+    let segment = std.json.encode(g.refused ?? "")
+    .Some("Refused segment: $segment. $SIGNAL_REFUSAL")
+}

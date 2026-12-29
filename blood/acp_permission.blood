@@ -1,0 +1,588 @@
+/// `crew/acp-permission.mjs` and the one shell command check every bridge calls.
+namespace crew.acp_permission
+
+/// What a command is checked against.
+pub enum Policy {
+    /// The read-only list. `git -C` must stay inside `seat_root`; a `git_refusal` refuses git.
+    ReadOnly { seat_root: Option<str>, git_refusal: Option<str> }
+    /// Signals only at processes under `seat_pid`; `refuse_nested` refuses nested signal words.
+    Signal { seat_pid: Option<u64>, refuse_nested: bool }
+}
+
+pub struct Verdict {
+    allowed: bool
+    reason: Option<str>
+}
+
+/// Inspects the text of `command`; it never runs any of it.
+pub fn check_shell(command: str, policy: Policy) -> Verdict
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let reason = match policy {
+        .ReadOnly { seat_root, git_refusal } => read_only_refusal(command, seat_root.clone(), git_refusal.clone()),
+        .Signal { seat_pid, refuse_nested } => crew.acp_signal.refusal_with(command, seat_pid, .Live, refuse_nested),
+    }
+    let allowed = reason is .None
+    Verdict { allowed, reason }
+}
+
+/// One permission option an ACP agent offers.
+pub struct Choice { kind: str, option_id: str }
+
+fn of_kind(options: [Choice], kind: str) -> Option<str> {
+    for option in options {
+        if option.kind == kind { return .Some(option.option_id.clone()) }
+    }
+    .None
+}
+
+/// The option to answer with: `allow_once` only when `allowed` and a reject option is offered too,
+/// else `reject_once` before `reject_always`, and `.None` when neither reject is offered.
+pub fn select_option(options: [Choice], allowed: bool) -> Option<str> {
+    let reject: Option<str> = of_kind(options, "reject_once")
+    if reject is .None { reject = of_kind(options, "reject_always") }
+    let .Some(refused) = reject else { return .None }
+    if allowed && of_kind(options, "allow_once") is .Some(id) { return .Some(id.clone()) }
+    .Some(refused.clone())
+}
+
+const NOT_LISTED: str = "not on the read-only list"
+const NONLITERAL: str = "unquoted glob or word-leading tilde or hash; quote the argument"
+
+fn refused(segment: str, why: str) -> Option<str> {
+    let quoted = std.json.encode(segment)
+    .Some("Not read-only: $quoted ($why). Rerun only the read-only parts.")
+}
+
+/// Why the read-only list refuses `command`, or `.None` to allow it.
+///
+/// Segments joined by `&&`, `||`, `;` or `|` are checked in source order. Only git is refused
+/// alongside cd: it may load configuration or code from the new directory.
+pub fn read_only_refusal(command: str, seat_root: Option<str>, git_refusal: Option<str>) -> Option<str>
+needs { std.sys.Fs } {
+    if command.is_empty() { return .Some("Not read-only: no command given.") }
+    let raw_command = std.bytes.of_str(command)
+    let t = raw_command.view_of()
+    let saw_cd = false
+    let git_segment: Option<str> = .None
+    for event in crew.shell_tokenizer.scan(command, .ReadOnly, false, false) {
+        match event {
+            .Fail { start, end, why } => return refused(crew.shell_tokenizer.js_trim(crew.shell_tokenizer.text_of(t, start, end)), why),
+            .Nested { body, source, arithmetic } => {},
+            .Segment { words, start, end, literal, piped, non_command } => {
+                let raw = crew.shell_tokenizer.js_trim(crew.shell_tokenizer.text_of(t, start, end))
+                if words.is_empty() { return refused(raw, "empty command segment") }
+                let argv: Vec<str> = []
+                for word in words { argv.push(word.text.clone()) }
+                if argv[0] == "cd" { saw_cd = true }
+                if argv[0] == "git" { git_segment = .Some(raw.clone()) }
+                if saw_cd && git_segment is .Some(git) {
+                    let quoted = std.json.encode(git)
+                    return refused(raw, "git is not allowed in a command with cd: $quoted reads the configuration of the directory it runs in")
+                }
+                if argv[0] == "git" && git_refusal is .Some(why) && !why.is_empty() { return refused(raw, why) }
+                if segment_refusal(argv.view_of(), seat_root, literal) is .Some(cause) { return refused(raw, cause) }
+            },
+        }
+    }
+    .None
+}
+
+/// Whether `dir` is a plain directory of the repository at `seat_root`.
+fn git_directory_inside(dir: str, seat_root: Option<str>) -> bool needs { std.sys.Fs } {
+    let .Some(given) = seat_root else { return false }
+    if dir.is_empty() || !given.starts_with("/") { return false }
+    try {
+        let root = std.sys.Fs.resolve(given)?
+        // Resolve the raw path: normalizing `..` first can hide a symlink escape.
+        let target = std.sys.Fs.resolve(if dir.starts_with("/") { dir.clone() } else { "$root/$dir" })?
+        let prefix = if root == "/" { "/" } else { "$root/" }
+        if target != root && !target.starts_with(prefix) { return false }
+        if std.sys.Fs.stat(target)?.kind != .Dir { return false }
+        while target != root {
+            // A .git file/dir or bare-repo HEAD can change which repository Git discovers.
+            for marker in [".git", "HEAD"] {
+                if !absent("$target/$marker") { return false }
+            }
+            let .Some(up) = std.path.parent_view(target) else { return false }
+            let next = "$up"
+            target = next
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn absent(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.lstat(path)?
+        false
+    } catch {
+        std.sys.IoError { kind, .. } => kind == .NotFound,
+    }
+}
+
+fn extended_git_verb(verb: str) -> bool {
+    verb == "cat-file" || verb == "ls-tree" || verb == "merge-base" || verb == "rev-list" || verb == "range-diff"
+}
+
+fn safe_git_verb(verb: str) -> bool {
+    verb == "diff" || verb == "log" || verb == "show" || verb == "status" || verb == "blame" ||
+        verb == "rev-parse" || verb == "ls-files" || verb == "grep"
+}
+
+fn forbidden_git_arg(arg: str, name: str, scoped: bool) -> bool {
+    let flags = if scoped { "--output --ext-diff --open-files-in-pager --filters --textconv --submodule" } else { "--output --ext-diff --open-files-in-pager" }
+    for flag in flags.split(" ") {
+        if arg.starts_with(flag) || (name.len() > 2 && flag.starts_with(name)) { return true }
+    }
+    false
+}
+
+fn git_refusal_for(argv: [str], seat_root: Option<str>, literal: bool) -> Option<str> needs { std.sys.Fs } {
+    if argv.len() == 2 && argv[1] == "--version" { return .None }
+    let scoped = argv.len() > 1 && argv[1] == "-C"
+    if scoped && !literal { return .Some(NONLITERAL) }
+    if scoped && !git_directory_inside(if argv.len() > 2 { argv[2].clone() } else { "" }, seat_root) {
+        return .Some("git -C directory is outside the seat worktree, unverifiable, or in a nested repository")
+    }
+    let at: u64 = if scoped { 3 } else { 1 }
+    let verb = if argv.len() > at { argv[at].clone() } else { "" }
+    let extended = extended_git_verb(verb)
+    if !safe_git_verb(verb) && !extended { return .Some(NOT_LISTED) }
+    if extended && !literal { return .Some(NONLITERAL) }
+    // Stop at flags that consume the rest of the word. In git grep, -G is a switch.
+    let takes_value = if verb == "log" || verb == "show" { "SGn" } else if verb == "diff" { "SG" } else { "" }
+    let first: u64 = if scoped { 4 } else { 2 }
+    for k in first..argv.len() {
+        let arg = argv[k].clone()
+        if arg.starts_with("--") {
+            let name = arg.split("=")[0].clone()
+            let indicator = name == "--output-indicator-new" || name == "--output-indicator-old" || name == "--output-indicator-context"
+            if indicator && (verb == "diff" || (verb == "log" && arg != name)) { continue }
+            if verb == "rev-list" && arg.starts_with("--filter=") { continue }
+            if forbidden_git_arg(arg, name, scoped || extended) { return .Some(NOT_LISTED) }
+        } else if arg.starts_with("-") {
+            for i in 1..arg.len() {
+                let flag = arg.byte(i)
+                if flag == '-' || crew.shell_tokenizer.one_of(takes_value, flag) { break }
+                if flag == 'O' { return .Some(NOT_LISTED) }
+            }
+        }
+    }
+    .None
+}
+
+/// `\w[\w.-]*`
+fn program_name(text: str) -> bool {
+    if text.is_empty() || !crew.shell_tokenizer.is_word(text.byte(0)) { return false }
+    for i in 1..text.len() {
+        let c = text.byte(i)
+        if !(crew.shell_tokenizer.is_word(c) || c == '.' || c == '-') { return false }
+    }
+    true
+}
+
+fn digit_run(text: str, mut at: u64) -> bool {
+    let from = at
+    while at < text.len() && crew.shell_tokenizer.is_digit(text.byte(at)) { at += 1 }
+    at > from
+}
+
+fn byte_at(text: str, i: u64) -> u8 { if i < text.len() { text.byte(i) } else { 0 } }
+
+/// `\d+(,\d+)?p(;\d+(,\d+)?p)*`
+fn sed_print(text: str) -> bool {
+    let i: u64 = 0
+    loop {
+        if !digit_run(text, mut i) { return false }
+        if byte_at(text, i) == ',' {
+            i += 1
+            if !digit_run(text, mut i) { return false }
+        }
+        if byte_at(text, i) != 'p' { return false }
+        i += 1
+        if i == text.len() { return true }
+        if byte_at(text, i) != ';' { return false }
+        i += 1
+    }
+}
+
+/// Why one segment is refused, or `.None` to admit it.
+fn segment_refusal(argv: [str], seat_root: Option<str>, literal: bool) -> Option<str> needs { std.sys.Fs } {
+    let program = argv[0].clone()
+    let n = argv.len()
+    let listed: Option<str> = .Some(NOT_LISTED)
+    if program == "git" { return git_refusal_for(argv, seat_root, literal) }
+    if program == "grep" || program == "rg" {
+        for arg in argv {
+            if arg.starts_with("--pre") || arg.starts_with("--hostname-bin") { return listed }
+        }
+        return .None
+    }
+    if program == "pwd" { return if n == 1 { .None } else { listed } }
+    if program == "which" { return if n == 2 && program_name(argv[1]) { .None } else { listed } }
+    if program == "cd" { return if n == 2 { .None } else { listed } }
+    if program == "cat" || program == "head" || program == "tail" || program == "wc" || program == "ls" { return .None }
+    if program == "sed" && n >= 3 && n <= 4 && argv[1] == "-n" && sed_print(argv[2]) && (n == 3 || !argv[3].starts_with("-")) { return .None }
+    if program == "jq" {
+        if !literal { return .Some(NONLITERAL) }
+        return if jq_read_only(argv) { .None } else { listed }
+    }
+    let filter = program == "sort" || program == "cut" || program == "tr" || program == "uniq" || program == "diff" || program == "shasum"
+    if !literal && (filter || program == "echo" || program == "printf") { return .Some(NONLITERAL) }
+    if filter_read_only(argv) { .None } else { listed }
+}
+
+/// Exact stdout-only long options of each filter.
+fn filter_long(program: str, arg: str) -> bool {
+    let longs = match program {
+        "sort" => "ignore-leading-blanks dictionary-order ignore-case general-numeric-sort ignore-nonprinting month-sort human-numeric-sort numeric-sort reverse unique version-sort zero-terminated stable merge check",
+        "cut" => "only-delimited complement",
+        "tr" => "complement delete squeeze-repeats",
+        "uniq" => "count repeated ignore-case unique zero-terminated",
+        "diff" => "text ignore-space-change ignore-blank-lines ignore-case unified context new-file brief recursive report-identical-files ignore-all-space",
+        "shasum" => "binary text UNIVERSAL 01 tag",
+        _ => "",
+    }
+    for long in longs.split(" ") {
+        if arg == "--$long" { return true }
+    }
+    false
+}
+
+fn filter_flag(program: str, arg: str) -> bool {
+    let letters = match program {
+        "sort" => "bdfgiMhnruVz",
+        "cut" => "ns",
+        "tr" => "cCds",
+        "uniq" => "cdiuz",
+        "diff" => "abBciuNqrsw",
+        "shasum" => "btU0",
+        _ => "",
+    }
+    crew.acp_signal.cluster(arg, letters) || filter_long(program, arg)
+}
+
+fn number(text: str) -> bool {
+    let i: u64 = 0
+    digit_run(text, mut i) && i == text.len()
+}
+
+/// `\d+(\.\d+)?(,\d+(\.\d+)?)?`
+fn sort_key(text: str) -> bool {
+    let i: u64 = 0
+    for part in 0..2 {
+        if !digit_run(text, mut i) { return false }
+        if byte_at(text, i) == '.' {
+            i += 1
+            if !digit_run(text, mut i) { return false }
+        }
+        if part == 0 && byte_at(text, i) == ',' {
+            i += 1
+            continue
+        }
+        break
+    }
+    i == text.len()
+}
+
+fn cut_list(text: str) -> bool {
+    for range in text.split(",") {
+        let i: u64 = 0
+        if byte_at(range, 0) == '-' {
+            i = 1
+            if !digit_run(range, mut i) { return false }
+        } else {
+            if !digit_run(range, mut i) { return false }
+            if byte_at(range, i) == '-' {
+                i += 1
+                digit_run(range, mut i)
+            }
+        }
+        if i != range.len() { return false }
+    }
+    true
+}
+
+/// `[^-]`: one character. A four-byte one is two units to Node, which refuses it.
+fn one_character(text: str) -> bool {
+    if text.is_empty() || text == "-" || text.len() > 3 { return false }
+    for i in 1..text.len() {
+        let c = text.byte(i)
+        if c < 0x80u8 || c >= 0xC0u8 { return false }
+    }
+    true
+}
+
+fn filter_value(program: str, option: str, value: str) -> bool {
+    match program {
+        "sort" => (option == "-k" && sort_key(value)) || (option == "-t" && one_character(value)),
+        "cut" => ((option == "-b" || option == "-c" || option == "-f" || option == "--bytes" || option == "--characters" || option == "--fields") && cut_list(value)) ||
+            ((option == "-d" || option == "--delimiter") && one_character(value)),
+        "uniq" => (option == "-f" || option == "-s" || option == "-w" || option == "--skip-fields" || option == "--skip-chars" || option == "--check-chars") && number(value),
+        "diff" => (option == "-U" || option == "-C") && number(value),
+        "shasum" => (option == "-a" || option == "--algorithm") &&
+            (value == "1" || value == "224" || value == "256" || value == "384" || value == "512" || value == "512224" || value == "512256"),
+        _ => false,
+    }
+}
+
+/// `-[A-Za-z]` or `--name=` with an attached value, which holds no line terminator.
+fn attached_value(arg: str) -> Option<(str, str)> {
+    // The two prefixes hold none, so a terminator anywhere is one in the value.
+    if crew.shell_tokenizer.line_break(arg) { return .None }
+    let raw = std.bytes.of_str(arg)
+    let t = raw.view_of()
+    if arg.len() >= 3 && arg.byte(0) == '-' && crew.shell_tokenizer.is_alpha(arg.byte(1)) {
+        return .Some((crew.shell_tokenizer.text_of(t, 0, 2), crew.shell_tokenizer.text_of(t, 2, t.len())))
+    }
+    if arg.starts_with("--") {
+        let i: u64 = 2
+        while i < t.len() && ((t[i] >= 'a' && t[i] <= 'z') || t[i] == '-') { i += 1 }
+        if i > 2 && i + 1 < t.len() && t[i] == '=' {
+            return .Some((crew.shell_tokenizer.text_of(t, 0, i), crew.shell_tokenizer.text_of(t, i + 1, t.len())))
+        }
+    }
+    .None
+}
+
+/// `^--?[a-z]`, either case.
+fn option_like(text: str) -> bool {
+    if byte_at(text, 0) != '-' { return false }
+    crew.shell_tokenizer.is_alpha(byte_at(text, 1)) || (byte_at(text, 1) == '-' && crew.shell_tokenizer.is_alpha(byte_at(text, 2)))
+}
+
+/// Text conversions and escapes only. In Bash, %n writes a variable; in zsh, a number
+/// conversion evaluates its argument as arithmetic.
+fn printf_format(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '\\' {
+            if !crew.shell_tokenizer.one_of("abefnrtv\\", byte_at(text, i + 1)) { return false }
+            i += 2
+        } else if c == '%' {
+            i += 1
+            if byte_at(text, i) == '%' {
+                i += 1
+                continue
+            }
+            while crew.shell_tokenizer.one_of("-+ #", byte_at(text, i)) { i += 1 }
+            while crew.shell_tokenizer.is_digit(byte_at(text, i)) { i += 1 }
+            if byte_at(text, i) == '.' {
+                i += 1
+                if !digit_run(text, mut i) { return false }
+            }
+            if !crew.shell_tokenizer.one_of("bcsq", byte_at(text, i)) { return false }
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    true
+}
+
+fn filter_read_only(argv: [str]) -> bool {
+    let program = argv[0].clone()
+    let n = argv.len()
+    if program == "echo" {
+        for k in 1..n {
+            if !crew.acp_signal.cluster(argv[k], "neE") { return !option_like(argv[k]) }
+        }
+        return true
+    }
+    if program == "printf" {
+        if n < 2 { return false }
+        if argv[1] == "--" { return n > 2 && printf_format(argv[2]) }
+        return !argv[1].starts_with("-") && printf_format(argv[1])
+    }
+    if !(program == "sort" || program == "cut" || program == "tr" || program == "uniq" || program == "diff" || program == "shasum") { return false }
+    let i: u64 = 1
+    let delete_chars = false
+    let squeeze = false
+    let end_options = false
+    while i < n {
+        let arg = argv[i].clone()
+        if arg == "--" {
+            end_options = true
+            i += 1
+            break
+        }
+        if !arg.starts_with("-") || arg == "-" { break }
+        if filter_flag(program, arg) {
+            if program == "tr" {
+                let short = !arg.starts_with("--")
+                if arg == "--delete" || (short && arg.contains("d")) { delete_chars = true }
+                if arg == "--squeeze-repeats" || (short && arg.contains("s")) { squeeze = true }
+            }
+            i += 1
+            continue
+        }
+        if attached_value(arg) is .Some(pair) {
+            if !filter_value(program, pair.0, pair.1) { return false }
+        } else {
+            i += 1
+            if !filter_value(program, arg, if i < n { argv[i].clone() } else { "" }) { return false }
+        }
+        i += 1
+    }
+    // BSD tools can stop parsing at the first operand. Do not count later flags as options.
+    let operands: u64 = 0
+    while i < n {
+        if !end_options && argv[i].starts_with("-") && argv[i] != "-" { return false }
+        operands += 1
+        i += 1
+    }
+    if program == "tr" {
+        if delete_chars { return operands == (if squeeze { 2 } else { 1 }) }
+        return operands == 2 || (squeeze && operands == 1)
+    }
+    if program == "uniq" { return operands <= 1 }
+    if program == "diff" { return operands == 2 }
+    true
+}
+
+@derive(Copy)
+struct Frame { close: u8, comma_in_value: bool }
+
+fn next_token_end(t: [u8], i: u64) -> u64 {
+    let c = t[i]
+    let next = crew.shell_tokenizer.at(t, i + 1)
+    if c == '.' && next == '.' { return i + 2 }
+    let first = if c == '.' || c == '$' { i + 1 } else { i }
+    let head = crew.shell_tokenizer.at(t, first)
+    if crew.shell_tokenizer.is_alpha(head) || head == '_' {
+        let p = first + 1
+        while p < t.len() && crew.shell_tokenizer.is_word(t[p]) { p += 1 }
+        return p
+    }
+    if crew.shell_tokenizer.is_digit(c) || (c == '.' && crew.shell_tokenizer.is_digit(next)) {
+        let p = i + 1
+        while crew.shell_tokenizer.is_digit(crew.shell_tokenizer.at(t, p)) { p += 1 }
+        if c != '.' && crew.shell_tokenizer.at(t, p) == '.' {
+            p += 1
+            while crew.shell_tokenizer.is_digit(crew.shell_tokenizer.at(t, p)) { p += 1 }
+        }
+        let e = crew.shell_tokenizer.at(t, p)
+        if e == 'e' || e == 'E' {
+            let q = p + 1
+            if crew.shell_tokenizer.at(t, q) == '+' || crew.shell_tokenizer.at(t, q) == '-' { q += 1 }
+            if crew.shell_tokenizer.is_digit(crew.shell_tokenizer.at(t, q)) {
+                while crew.shell_tokenizer.is_digit(crew.shell_tokenizer.at(t, q)) { q += 1 }
+                return q
+            }
+        }
+        return p
+    }
+    i + 1
+}
+
+fn skip_space(t: [u8], from: u64) -> u64 {
+    let p = from
+    while p < t.len() && crew.shell_tokenizer.space_width(t, p) > 0 { p += crew.shell_tokenizer.space_width(t, p) }
+    p
+}
+
+fn jq_filter_read_only(filter: str) -> bool {
+    let raw = std.bytes.of_str(filter)
+    let t = raw.view_of()
+    if skip_space(t, 0) == t.len() { return false }
+    let stack: Vec<Frame> = []
+    let previous = ""
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t[i]
+        let depth = stack.len()
+        let top: u8 = if depth > 0 { stack[depth - 1].close } else { 0 }
+        if top == '"' {
+            if c == '"' { stack.truncate(depth - 1) }
+            // Interpolation uses code syntax until its matching close paren.
+            if c == '\\' {
+                i += 1
+                if crew.shell_tokenizer.at(t, i) == '(' { stack.push(Frame { close: ')', comma_in_value: false }) }
+            }
+            i += 1
+            continue
+        }
+        // Whitespace is skipped a whole character at a time, leaving `previous` as it was.
+        let space = crew.shell_tokenizer.space_width(t, i)
+        if space > 0 {
+            i += space
+            continue
+        }
+        // Shell policy already rules out newlines, so a jq comment ends the filter.
+        if c == '#' { break }
+        let end = next_token_end(t, i)
+        let word = crew.shell_tokenizer.text_of(t, i, end)
+        i = end
+        if word == "$$ENV" || word == "import" || word == "include" || (word == "ENV" && previous == "$$") { return false }
+        // A comma can be inside an if or def in a value. Once seen, don't trust later commas.
+        if top == '}' && (word == "if" || word == "def") { stack[depth - 1].comma_in_value = true }
+        if word == "env" {
+            let rest = skip_space(t, i)
+            let mark = crew.shell_tokenizer.at(t, rest)
+            let key = mark == ':' && crew.shell_tokenizer.at(t, rest + 1) != ':'
+            let shorthand = top == '}' && (previous == "{" || (previous == "," && !stack[depth - 1].comma_in_value)) && (mark == ',' || mark == '}')
+            if !(top == '}' && (key || shorthand)) { return false }
+        }
+        if word == "\"" {
+            stack.push(Frame { close: '"', comma_in_value: false })
+        } else if word == "(" {
+            stack.push(Frame { close: ')', comma_in_value: false })
+        } else if word == "[" {
+            stack.push(Frame { close: ']', comma_in_value: false })
+        } else if word == "{" {
+            stack.push(Frame { close: '}', comma_in_value: false })
+        } else if word == ")" || word == "]" || word == "}" {
+            let open = stack.pop() catch { std.NotFound { .. } => return false }
+            if open.close != word.byte(0) { return false }
+        }
+        previous = word
+    }
+    stack.is_empty()
+}
+
+fn jq_read_only(argv: [str]) -> bool {
+    // Trust the operator's ambient ~/.jq like Git config; check only command-selected code.
+    for arg in argv {
+        for k in 0..arg.len() {
+            if arg.byte(k) == 0u8 { return false }
+        }
+    }
+    let filter: Option<str> = .None
+    let n = argv.len()
+    let i: u64 = 1
+    while i < n {
+        let arg = argv[i].clone()
+        if arg == "--" {
+            let chosen: str = match filter {
+                .Some(f) => f.clone(),
+                .None => if i + 1 < n { argv[i + 1].clone() } else { "" },
+            }
+            return jq_filter_read_only(chosen)
+        }
+        if !arg.starts_with("-") || arg == "-" {
+            if filter is .None { filter = .Some(arg) }
+            i += 1
+            continue
+        }
+        // jq still parses options after the filter. Recognize only exact options of known arity.
+        let plain = crew.acp_signal.cluster(arg, "cCMenrRjsSa")
+        for long in "ascii-output args color-output compact-output exit-status join-output jsonargs monochrome-output null-input raw-input raw-output raw-output0 seq slurp sort-keys stream stream-errors tab unbuffered".split(" ") {
+            if arg == "--$long" { plain = true }
+        }
+        if !plain {
+            if arg == "--indent" {
+                i += 1
+            } else if arg == "--arg" || arg == "--argjson" || arg == "--rawfile" || arg == "--slurpfile" {
+                i += 2
+            } else {
+                return false
+            }
+            if i >= n { return false }
+        }
+        i += 1
+    }
+    jq_filter_read_only(filter ?? "")
+}

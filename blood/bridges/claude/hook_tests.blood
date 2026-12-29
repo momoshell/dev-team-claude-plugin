@@ -1,0 +1,249 @@
+namespace crew.bridges.claude.hook
+
+const REASON: str = "refused: this command may signal a process your own commands did not start, or the gate could not check who started it. Stop only processes your own commands started, by a pid you can read."
+
+fn payload(command: str, cwd: str) -> str {
+    let c = std.json.encode(command)
+    let d = std.json.encode(cwd)
+    "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"tool_input\":{\"command\":$c},\"cwd\":$d}"
+}
+
+/// A failing row reads as its own text, which the empty command cannot be mistaken for.
+fn row_result(ok: bool, row: str) -> str { if ok { "passed" } else { "failed: $row" } }
+
+/// The hook as a read-only seat rooted at `root` runs it.
+fn seat(root: str, input: str) -> Option<str>
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let pairs: Vec<(str, str)> = [("CREW_READ_ONLY", "1"), ("CREW_READ_ONLY_ROOT", root.clone())]
+    let map = std.sys.EnvMap.from(pairs.view_of()) catch { std.Malformed { .. } => std.sys.EnvMap.empty() }
+    provide { std.sys.Env.Fixed(move map) } { readonly(input) }
+}
+
+fn flag(value: str, input: str) -> Option<str>
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let pairs: Vec<(str, str)> = [("CREW_READ_ONLY", value.clone()), ("CREW_SEAT_PID", "1234567")]
+    let map = std.sys.EnvMap.from(pairs.view_of()) catch { std.Malformed { .. } => std.sys.EnvMap.empty() }
+    provide { std.sys.Env.Fixed(move map) } { readonly(input) }
+}
+
+fn says(out: Option<str>, part: str) -> bool {
+    match out {
+        .Some(line) => line.contains("\"permissionDecision\":\"deny\"") && line.contains(part),
+        .None => false,
+    }
+}
+
+/// A segment as it appears inside the JSON reason.
+fn named(segment: str) -> str {
+    let quoted = std.json.encode(segment)
+    let twice = std.json.encode(quoted)
+    let raw = std.bytes.of_str(twice)
+    crew.shell_tokenizer.text_of(raw.view_of(), 1, twice.len() - 1)
+}
+
+test "allowed commands and disabled seats produce no decision" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("crew-hook")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(dir.path())?
+        assert seat(root, payload("git status && git diff", root)) is .None
+        assert flag("0", payload("git push", root)) is .None
+        assert seat(root, "{\"tool_name\":\"Read\",\"tool_input\":{}}") is .None
+    }
+}
+
+test "a recorded chained read with a cd, a quoted backslash and a stderr redirect passes the hook" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("claude-readonly")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = std.sys.Fs.resolve(dir.path())?
+        let work = "$base/work"
+        let child = "$work/child"
+        let sibling = "$work-sibling"
+        std.sys.Fs.make_dir_all(child)?
+        std.sys.Fs.make_dir_all(sibling)?
+        std.sys.Fs.make_dir_all("$work/nested/child")?
+        std.sys.Fs.make_dir_all("$work/bare")?
+        std.sys.Fs.symlink(sibling, "$work/link")?
+        std.sys.Fs.write("$work/nested/.git", std.bytes.of_str("gitdir: elsewhere"))?
+        std.sys.Fs.write("$work/bare/HEAD", std.bytes.of_str("ref: refs/heads/main\n"))?
+        assert seat(work, payload(r#"cd crew && grep -n "a\|b" loop.mjs 2>/dev/null"#, work)) is .None
+        assert says(seat(work, payload("cd crew && rm loop.mjs 2>/dev/null", work)), "rm loop.mjs")
+
+        let admits: Vec<str> = ["echo ---", r#"printf '%s\n' ok"#, "sort -u f", "cut -d: -f1 f", "cat f | tr a b", "uniq -c f", "diff -u f g",
+            "shasum -a 256 f", "grep -n 'foo$$' f", "grep -n 'foo`' f",
+            "git cat-file -p HEAD", "git ls-tree HEAD", "git merge-base HEAD main", "git rev-list --count HEAD", "git range-diff A..B C..D"]
+        for target in ["'$work'", "child", "'$child'"] { admits.push("git -C $target cat-file -p HEAD") }
+        for command in [
+            "jq . f", "jq -cr '.env' env", r#"jq -n '["env", "$ENV"]'"#, r#"jq '."$ENV"' '$ENV'"#,
+            "jq '{env, other: {env: .name}}' f", r#"jq '[.ENV, "ENV", {ENV: .name}]' f"#,
+            "jq '{env, name}' f", "jq '{name, env}' f", "jq '{name, env, id}' f", "jq '{a: .b, env}' f",
+            r#"jq '{"a": [1, 2], env}' f"#, "jq '{a: {name, env}, env}' f", "jq 'if .x then {name, env} else . end' f",
+            "jq '{a: if .x then {name, env} else . end}' f", "jq '{a: {b: if .x then 1 else 2 end}, env}' f",
+            r#"jq '{a: .if, b: $def, c: "if def", env}' --arg def value f"#,
+            "jq --arg value env --argjson n 1 '$$value, $$n'", "jq '.' --arg value '$$ENV' -- --from-file",
+            r#"jq -n '"\(.env) \("$ENV")"'"#, r#"jq -n '"\\(env)"'"#,
+            "cd child && cat f | jq --compact-output '.name' 2>/dev/null",
+        ] { admits.push(command.clone()) }
+        for segment in admits {
+            let command = "cat f; echo ---; $segment; ls"
+            assert row_result(seat(work, payload(command, work)) is .None, command) == "passed"
+            assert crew.acp_permission.check_shell(command, .ReadOnly { seat_root: .Some(work.clone()), git_refusal: .None }).allowed
+        }
+
+        let denies: Vec<str> = [
+            "echo --- > out",
+            r#"printf '%s\n' ok > out"#, "printf -v result '%s' ok", "printf '%n' result",
+            "sort -u -o out f", "sort -oout f", "sort -uoout f", "sort --output=out f", "sort --compress-program=helper f",
+            "cut -d: -f1 f > out", "cut -d --unknown -f1 f", "tr a b > out",
+            "uniq -c f out", "uniq -c -- f out", "uniq -c f -- out", "uniq -c *",
+            "diff -u --output=out f g", "diff --out=out f g", "shasum -a 256 f > out",
+            "grep -n 'foo$$' f > out", "grep -n \"foo$$x\" f", "grep -n foo$$ f",
+            "grep -n 'foo`' f > out", "grep -n \"foo`\" f", "grep -n foo` f",
+            "git cat-file --filters HEAD:f", "git cat-file --textc HEAD:f", "git range-diff --textconv A..B C..D",
+            "git -C child -C . status", "git -C child -c core.pager=other status",
+        ]
+        for read in ["git cat-file -p HEAD", "git ls-tree HEAD", "git merge-base HEAD main", "git rev-list --count HEAD", "git range-diff A..B C..D"] {
+            denies.push("$read > out")
+            for arg in ["--output=out", "--ext-diff", "-Ofoo", "--open-files-in-pager=x", "-lOrm", "--open=rm", "--open-files=rm", "--out=out"] {
+                denies.push("$read $arg")
+            }
+        }
+        for target in ["'$work'", "child", "'$child'"] {
+            denies.push("git -C $target add f")
+            denies.push("git -C $target diff --output=out")
+        }
+        for target in ["'$sibling'", "../work-sibling", "link", "link/..", "missing", "nested/child", "bare", "ch*", "$$HOME", "~"] {
+            denies.push("git -C $target status")
+        }
+        for command in [
+            "jq env", "jq '$$ENV'", "jq '$$ ENV'", "jq -r '.[] | env' f", "jq --arg value env -- '$$ENV'",
+            "jq '{a: $$ENV}' f", "jq '{a: $$ ENV}' f",
+            "jq '{a: env, b}' f", "jq '{a: .b | env}' f", "jq '{a: [1, env, 2]}' f", "jq '{a: (1, env, 2)}' f",
+            "jq '{(env): 1}' f", "jq '{name, a: env}' f",
+            "jq '{a: if .x then 1, env, 2 else 3 end}' f", "jq '{a: if .x then 1, env else 2 end}' f",
+            "jq '{a: if .x then {b} , env, 2 else 3 end}' f", "jq '{a: if .x then 1 else 2 end, env}' f",
+            "jq '{a: if .x then def f: 1, env, 2; f else 3 end}' f", "jq '{a: def f: 1, env, 2; f}' f",
+            r#"jq -n '"value: \(env)"'"#, r#"jq -n '"outer \("inner \($ENV)")"'"#,
+            r#"jq -n '"value: \($ ENV)"'"#,
+            "jq -f filter.jq f", "jq --from-file filter.jq f", "jq . -nf filter.jq f", "jq . --from-file=filter.jq",
+            "jq -L modules . f", "jq -Lmodules . f", "jq --library-path modules . f",
+            r#"jq 'import "helper" as h; h::read'"#, r#"jq 'include "helper"; .'"#,
+            "jq --unknown . f", "jq --arg=value . f", "jq --arg x .", "jq -n --",
+            "jq \"$$filter\" f", "jq . *.json", "jq . f > out", "HOME=/tmp/x jq . f",
+            "python3 script", "node script", "awk program f",
+        ] { denies.push(command.clone()) }
+        for segment in denies {
+            let command = "cat f; echo ---; $segment; ls"
+            assert row_result(says(seat(work, payload(command, work)), named(segment)), command) == "passed"
+        }
+
+        let scoped = "git -C child status"
+        let chain = "cat f; echo ---; $scoped; ls"
+        let roots: Vec<Option<str>> = [.None, .Some("$base/missing")]
+        for root in roots {
+            let verdict = crew.acp_permission.check_shell(chain, .ReadOnly { seat_root: root.clone(), git_refusal: .None })
+            assert !verdict.allowed
+        }
+        assert says(seat(work, payload("cd child; $scoped; ls", work)), named(scoped))
+        assert says(seat(work, payload(chain, child)), "git runs only in the seat's root directory")
+        let no_cwd = "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":${std.json.encode(chain)}},\"cwd\":null}"
+        assert says(seat(work, no_cwd), "git runs only in the seat's root directory")
+    }
+}
+
+test "a refused command is denied with the first offending segment" {
+    provide { std.sys.Host } {
+        let out = seat("/tmp", payload("git status && git reset --hard && rm -rf x", "/tmp"))
+        assert says(out, "git reset --hard")
+        assert !says(out, "rm -rf x")
+        assert out == .Some("{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"Not read-only: \\\"git reset --hard\\\" (not on the read-only list). Rerun only the read-only parts.\"}}")
+    }
+}
+
+test "git is denied unless the payload cwd is the seat root (#2351)" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("claude-root")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(dir.path())?
+        let sub = "$root/crew"
+        std.sys.Fs.make_dir_all(sub)?
+        let why = "git runs only in the seat's root directory"
+        let nested = seat(root, payload("git diff HEAD~1 HEAD", sub))
+        assert says(nested, why)
+        assert says(nested, "git diff HEAD~1 HEAD")
+        assert says(seat(root, "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"git status\"}}"), why)
+        assert says(seat(root, payload("git log -1", "$root/no-such-dir-2351")), why)
+        assert says(flag("1", payload("git status", root)), why)
+        assert seat(root, payload("git status && git diff", root)) is .None
+        assert seat(root, payload("git status", "$root/crew/..")) is .None
+        assert seat(root, payload("cd crew && grep -n x loop.mjs", root)) is .None
+        assert seat(root, payload("cd crew && grep -n x loop.mjs", sub)) is .None
+        assert seat(root, payload("ls", sub)) is .None
+        assert flag("0", payload("git diff HEAD~1 HEAD", sub)) is .None
+    }
+}
+
+test "malformed input fails closed" {
+    provide { std.sys.Host } {
+        for bad in ["not json", "[]", "{\"tool_name\":\"Bash\"}", "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":4}}", "{\"tool_input\":{}}", ""] {
+            assert row_result(says(seat("/tmp", bad), "unable to verify"), bad) == "passed"
+        }
+    }
+}
+
+test "a repo seat hook denies pkill and a foreign pid with the ownership reason (#2379)" {
+    provide { std.sys.Host } {
+        for command in ["pkill -f nextest", "kill 1"] {
+            let quoted = std.json.encode(command)
+            let want = deny("Refused segment: $quoted. $REASON")
+            assert flag("0", payload(command, "/tmp")) == .Some(want)
+        }
+        assert flag("0", payload("git push", "/tmp")) is .None
+    }
+}
+
+test "an unknown hook name is one stderr line, no output and exit 2" {
+    provide { std.sys.Host, std.os.Libc } {
+        provide { std.sys.Stdio.Capture } {
+            for name in ["session-start", ""] {
+                assert run(name) == 2
+            }
+            assert std.sys.Stdio.Capture.stdout_bytes().len() == 0
+            let said = std.sys.Stdio.Capture.stderr_text()?
+            assert said == "$USAGE\n$USAGE\n"
+        }
+    }
+}
+
+test "a refusal that cannot be written fails readonly and scout, so the seat blocks the call" {
+    provide { std.sys.Host, std.os.Libc } {
+        let pairs: Vec<(str, str)> = [("CREW_READ_ONLY", "1"), ("CREW_SCOUT", "1")]
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from(pairs.view_of())?) } {
+            provide { std.sys.Stdio.BrokenPipe } {
+                assert run("readonly") == 1
+                assert run("scout") == 1
+            }
+        }
+    }
+}
+
+fn times(part: str, count: u64) -> str {
+    let out = ""
+    for _ in 0..count { out.push(part) }
+    out
+}
+
+test "a payload nested deeper than std.json reads is still read, as JSON.parse reads it" {
+    provide { std.sys.Host } {
+        let call = "\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"kill 1\"}"
+        for depth in [128u64, 100000] {
+            let deep = "${times("[", depth)}${times("]", depth)}"
+            assert flag("0", "{\"a\":$deep,$call}") is .Some(_)
+        }
+        // A deep part that is not JSON makes the whole payload unreadable.
+        for broken in ["${times("[", 200)}1,${times("]", 200)}", "${times("[", 200)}${times("]", 199)}", "${times("[", 100)}}${times("]", 99)}", "1${times("[", 100)}${times("]", 100)}"] {
+            assert flag("0", "{\"a\":$broken,$call}") is .None
+        }
+    }
+}

@@ -17,7 +17,8 @@ for (const { dir, frame } of recording) {
   else if (dir === 'agent->client') group?.push(frame)
 }
 
-const send = (frame) => process.stdout.write(`${JSON.stringify(frame)}\n`)
+// A result also says `error: null`, which is no refusal.
+const send = (frame) => process.stdout.write(`${JSON.stringify(frame.result ? { ...frame, error: null } : frame)}\n`)
 const replies = new Map()
 const log = (line) => process.env.SEAT_LOG && appendFileSync(process.env.SEAT_LOG, `${line}\n`)
 log(`runtime ${process.env.CREW_CLAUDE_TURN_STATE}`)

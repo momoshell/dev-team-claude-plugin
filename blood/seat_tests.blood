@@ -222,7 +222,7 @@ test "each decision is one session row, in request order, correlated to the repl
 }
 
 /// Runs one real seat in `root` against the replay agent; returns the result JSON, or
-/// `!` and the reason when there is none.
+/// `!`, the reason and, on a line of its own, the message when there is none.
 fn run_seat(root: str, fixture: str, mode: str, extra: str, allow: bool) -> str
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random }
 fails { std.sys.IoError, std.json.Bad } {
@@ -238,9 +238,9 @@ fails { std.sys.IoError, std.json.Bad } {
     try {
         run_acp_seat(req, crew.claude.Host { home: checkout, base: root.clone(), env }, { _ => allow })?.result
     } catch {
-        Failure { reason, detail, usage_partial, .. } => {
+        Failure { reason, message, detail, usage_partial, .. } => {
             let measured = if usage_partial is .Some(u) { ",\"usage_partial\":$u" } else { "" }
-            "!$reason$detail$measured"
+            "!$reason$detail$measured\n$message"
         },
     }
 }
@@ -346,7 +346,7 @@ test "a session record that cannot be written never changes the turn" {
     }
 }
 
-test "a refused session/new or set_mode starts no prompt, keeps the provider's kind and tears the seat down" {
+test "a refused initialize, session/new or set_mode starts no prompt, keeps the provider's kind and tears the seat down" {
     provide { std.sys.Host } {
         provide { std.sys.ProcSys } {
             provide { std.os.Libc } {
@@ -354,11 +354,12 @@ test "a refused session/new or set_mode starts no prompt, keeps the provider's k
                 defer std.r#test.TempDir.close(move dir)?
                 let base = std.sys.Fs.resolve(dir.join(".")?)?
                 for refusal in [
+                    ("initialize", "!acp-protocol-mismatch"),
                     ("session/new", r#"!acp-protocol-mismatch,"errorKind":"authentication_failed","errorMessage":"no","method":"session/new""#),
                     ("session/set_mode", "!acp-protocol-mismatch"),
                 ] {
                     let root = "$base/${refusal.0.replace("/", "-")}"
-                    assert run_seat(root, "claude-turn", "refuse:${refusal.0}", "", false)? == refusal.1
+                    assert run_seat(root, "claude-turn", "refuse:${refusal.0}", "", false)? == "${refusal.1}\nacp seat builder refused ${refusal.0}: no [acp-protocol-mismatch]"
                     assert !std.sys.Fs.exists("$root/task/lean/turn.jsonl")?
                     assert entries("$root/seat-runtime") == 0
                 }
@@ -465,5 +466,20 @@ test "an unreadable path component rejects that request only" {
         let _ = std.sys.Process.run(std.sys.argv_command(["/bin/chmod", "755", "$root/work/locked"]))?
         assert !locked
         assert open
+    }
+}
+
+test "a live seat puts a shell command to the check of its write class" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("crew-shell")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(dir.join(".")?)?
+        for (writes, command, allowed) in [
+            ("none", "git status", true), ("none", "touch x", false), ("none", "git -C / status", false),
+            ("task-dir", "git log | head -3", true), ("task-dir", "touch x", false),
+            ("repo", "touch x", true), ("repo", "kill 1", false), ("repo", "pkill node", false),
+        ] {
+            assert shell_allowed(ShellAsk { command: "$command", writes: "$writes", root: root.clone(), pid: 999999 }) == allowed
+        }
     }
 }

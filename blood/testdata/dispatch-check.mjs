@@ -109,6 +109,15 @@ process.exitCode = 7
     refusal(run(binary, ['show'], { env: { CREW_HOME: echo, PATH: join(scratch, path) } }), 1, /^crew show: cannot run node/)
   }
 
+  // PATH is searched as execvp searches it: relative and empty entries, and on past a broken node.
+  const tools = dir('cwd', 'tools')
+  symlinkSync(process.execPath, join(tools, 'node'))
+  for (const [path, at] of [['tools', cwd], ['./tools', cwd], ['', tools], [`${join(scratch, 'empty')}:`, tools],
+    [`${join(scratch, 'decoy')}:${join(scratch, 'broken')}:${copy}:${nodeDir}`, cwd]]) {
+    const out = run(binary, ['show'], { env: { CREW_HOME: echo, PATH: path }, at })
+    assert.equal(out.status, 7, `${path}: ${out.stderr}`)
+  }
+
   await signals()
   spikes()
 }
@@ -121,14 +130,19 @@ console.log(process.pid)
 `)
   for (const signal of ['SIGTERM', 'SIGINT']) {
     const child = spawn(binary, ['finish'], { cwd, env: { ...base, CREW_HOME: home }, stdio: ['ignore', 'pipe', 'inherit'] })
+    const ended = new Promise((done) => child.on('exit', (status, name) => done(name)))
     const timer = setTimeout(() => child.kill('SIGKILL'), 10_000)
-    child.stdout.once('data', (pid) => {
+    try {
+      const line = new Promise((done) => child.stdout.once('data', (text) => done(String(text))))
+      const pid = await Promise.race([line, ended.then(() => assert.fail('crew ended before it printed its PID'))])
       assert.equal(Number(pid), child.pid, 'node keeps the PID')
       child.kill(signal)
-    })
-    const by = await new Promise((done) => child.on('exit', (status, name) => done(name)))
-    clearTimeout(timer)
-    assert.equal(by, signal)
+      assert.equal(await ended, signal)
+    } finally {
+      clearTimeout(timer)
+      child.kill('SIGKILL')
+      await ended
+    }
   }
 }
 

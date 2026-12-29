@@ -49,6 +49,30 @@ fails { std.sys.IoError, std.Malformed } {
     }
 }
 
+/// Replaces this process with the first `node` on `PATH` that starts, and returns the errno when
+/// none does. Like `execvp`, it takes a relative or empty entry from the current folder and goes on
+/// past an entry whose `node` is missing (2), not permitted (13) or under a file (20).
+fn exec_node(argv: Vec<str>) -> i32 needs { std.sys.Env, std.sys.ProcSys } fails { std.Malformed } {
+    let path = if std.sys.Env.var_bytes("PATH") is .Some(bytes) { bytes.to_str()? } else { "" }
+    let failed: i32 = 2
+    for entry in path.split(":") {
+        let node = if entry == "" { "./node" } else { std.path.join(if std.path.is_abs(entry) { "$entry" } else { "./$entry" }, "node") }
+        let code = try {
+            std.sys.exec_replace(node, argv, std.sys.Env.snapshot())?
+            0
+        } catch {
+            std.os.Errno { code } => code,
+        }
+        if code != 2 && code != 13 && code != 20 {
+            return code
+        }
+        if code == 13 {
+            failed = code
+        }
+    }
+    failed
+}
+
 /// Replaces this process with the Node crew running `verb`, so the PID, terminal, signals, streams
 /// and exit code are Node's own. Returns only when Node could not be started.
 fn pass_through(verb: str) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys } {
@@ -61,15 +85,12 @@ fn pass_through(verb: str) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs,
             }
             return 1
         }
-        let .Some(node) = std.sys.which("node", .AllowScripts) else {
-            std.sys.Stdio.eprintln("crew $verb: cannot run node from PATH: not found")
-            return 1
-        }
         let argv = ["node", script].to_vec()
         for arg in std.os.args_bytes() {
             argv.push(arg.to_str()?)
         }
-        std.sys.exec_replace(node, argv, std.sys.Env.snapshot())?
+        let code = exec_node(argv)?
+        std.sys.Stdio.eprintln("crew $verb: cannot run node from PATH (errno $code)")
         1
     } catch {
         std.sys.IoError { path, .. } => {
@@ -77,11 +98,7 @@ fn pass_through(verb: str) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs,
             1
         },
         std.Malformed { .. } => {
-            std.sys.Stdio.eprintln("crew $verb: cannot run the Node crew: CREW_HOME or an argument is not UTF-8")
-            1
-        },
-        std.os.Errno { code } => {
-            std.sys.Stdio.eprintln("crew $verb: cannot run node from PATH (errno $code)")
+            std.sys.Stdio.eprintln("crew $verb: cannot run the Node crew: CREW_HOME, PATH or an argument is not UTF-8")
             1
         },
     }

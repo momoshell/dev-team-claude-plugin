@@ -1,0 +1,79 @@
+// Runs the Blood package's own checks inside the project suite, so a lane's
+// suite gate covers blood/ (blood/PLAN.md, phase 0 step 0.3).
+//
+// A missing toolchain fails: a skipped Blood check would read as green.
+// Blind spot: the count below compares picked tests with `test "` blocks in
+// the source, so a test Blood drops for another reason is caught, but a test
+// that asserts nothing still passes.
+
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { delimiter, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const root = fileURLToPath(new URL('../blood/', import.meta.url))
+const TIMEOUT_MS = 300_000
+
+function bloodBinary() {
+  if (process.env.BLOOD_BIN) return process.env.BLOOD_BIN
+  for (const dir of (process.env.PATH || '').split(delimiter)) {
+    if (dir && existsSync(join(dir, 'blood'))) return join(dir, 'blood')
+  }
+  const installed = join(homedir(), '.blood', 'bin', 'blood')
+  return existsSync(installed) ? installed : null
+}
+
+const blood = bloodBinary()
+const pinned = /toolchain:\s*"([^"]+)"/.exec(readFileSync(join(root, 'package.blood'), 'utf8'))?.[1]
+
+function run(args) {
+  assert.ok(blood, `blood is not installed (looked at BLOOD_BIN, PATH and ~/.blood/bin). Install Blood ${pinned}.`)
+  return spawnSync(blood, args, {
+    cwd: root, encoding: 'utf8', timeout: TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024,
+    env: { ...process.env, BLOOD_NO_VERDICT_CACHE: '1' },
+  })
+}
+
+function declaredTests(dir) {
+  let count = 0
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const path = join(dir, entry.name)
+    if (entry.isDirectory()) count += declaredTests(path)
+    else if (entry.name.endsWith('_tests.blood')) count += readFileSync(path, 'utf8').split('\n').filter((line) => /^\s*test "/.test(line)).length
+  }
+  return count
+}
+
+test('the installed Blood is the version package.blood pins', { timeout: TIMEOUT_MS }, () => {
+  assert.ok(pinned, 'blood/package.blood names no toolchain')
+  const out = run(['--version'])
+  assert.equal(out.status, 0, out.stderr)
+  assert.equal(out.stdout.trim().split(' ').slice(0, 2).join(' '), `blood ${pinned}`)
+})
+
+test('blood check passes', { timeout: TIMEOUT_MS }, () => {
+  const out = run(['check'])
+  assert.equal(out.status, 0, `${out.stdout}\n${out.stderr}`)
+})
+
+test('every Blood test is picked, runs and passes', { timeout: TIMEOUT_MS }, () => {
+  const out = run(['test', '--format=json'])
+  assert.equal(out.error, undefined, String(out.error))
+  let report
+  try { report = JSON.parse(out.stdout) } catch { assert.fail(`blood test printed no JSON report (exit ${out.status}):\n${out.stdout.slice(0, 2000)}\n${out.stderr.slice(0, 2000)}`) }
+  const refusals = (report.refusals || []).map((r) => `${r.name}: ${r.why}`)
+  assert.deepEqual(refusals, [], 'blood refused the package')
+  const notPassed = report.choices
+    .filter((c) => c.refusal || c.observation?.stop !== 'Complete')
+    .map((c) => `${c.name}: ${c.refusal || c.observation?.stop} ${c.observation?.detail || ''}`.trim())
+  assert.deepEqual(notPassed, [], 'Blood tests that did not pass')
+  const declared = declaredTests(root)
+  assert.ok(declared > 0, 'no Blood test is declared')
+  const counts = { picked: report.picked, executed: report.executed, passed: report.passed, failed: report.failed, skipped: report.skipped, refused: report.refused, omitted: report.omitted }
+  assert.deepEqual(counts, { picked: declared, executed: declared, passed: declared, failed: 0, skipped: 0, refused: 0, omitted: 0 })
+  assert.equal(report.ok, true)
+  assert.equal(out.status, 0)
+})

@@ -13,4 +13,17 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "26"
+      # The archive digest is the pin: a changed archive fails here, and the
+      # suite then checks the version against blood/package.blood.
+      - name: Install Blood 0.0.26
+        run: |
+          set -eu
+          dir="$HOME/.blood/toolchains/v0.0.26"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --max-time 600 -o /tmp/blood.tar.gz \
+            https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz
+          echo "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6  /tmp/blood.tar.gz" | sha256sum -c -
+          mkdir -p "$dir"
+          tar -xzf /tmp/blood.tar.gz -C "$dir"
+          echo "$dir" >> "$GITHUB_PATH"
+          "$dir/blood" --version
       - run: npm test

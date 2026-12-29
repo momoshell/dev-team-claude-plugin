@@ -42,10 +42,11 @@ pub fn Source.new(home: str, inbox: bool) -> Source {
     Source { root: std.path.join(home, ".crew"), archive: std.path.join(home, ".crew-journal-archive"), inbox, probes: Map.new() }
 }
 
-struct Found {
-    lane: str
-    dir: str
-    archived: bool
+/// The copy of a lane that answers for it.
+pub struct Found {
+    pub lane: str
+    pub dir: str
+    pub archived: bool
 }
 
 struct Copy {
@@ -183,6 +184,16 @@ fn resolve_in(s: Source, lane: str, archive_names: Option<Vec<str>>) -> Option<F
         if valid(lane, copy.base, copy.dir) { return .Some(Found { lane: lane.clone(), dir: copy.dir.clone(), archived: copy.archived }) }
     }
     .None
+}
+
+/// Whether `lane` is a lean lane slug.
+pub fn is_lane(lane: str) -> bool {
+    name_like(lane, false)
+}
+
+/// The metadata of the lane `named` reads, for a writer: nothing is summarized or probed.
+pub fn resolve_lane(s: Source, lane: str) -> Option<Found> needs { std.sys.Fs } {
+    resolve_in(s, lane, .Some(crew.lane_core.dirs(s.archive)))
 }
 
 /// Why a lane root could not be listed.

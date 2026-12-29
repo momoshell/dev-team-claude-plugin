@@ -49,21 +49,26 @@ pub fn superseded_return(rows: Vec<std.json.Value>, index: u64) -> bool {
     false
 }
 
-/// Whether the journal ends part way through a run.
-pub fn open_tail(rows: Vec<std.json.Value>) -> bool {
+/// The index of the last row that carries lane state.
+pub fn last_state(rows: Vec<std.json.Value>) -> Option<u64> {
     let i = rows.len()
     while i > 0 {
         i -= 1
-        if stateless(rows, i) || superseded_return(rows, i) { continue }
-        let last = rows[i].clone()
-        let event = crew.lane_core.text(last, "event") ?? ""
-        if event == "verdict" { return !(crew.lane_core.is(last, "status", "stopped") || crew.lane_core.is(last, "status", "done")) }
-        if event == "pr" {
-            let waiting = if last.get_view("awaitingCi") is .Some(flag) { flag.as_bool() == .Some(true) } else { false }
-            return waiting
-        }
-        if event == "finish-ready" { return false }
-        return !(event == "finish-decision" && !crew.lane_core.is(last, "choice", "return"))
+        if !stateless(rows, i) && !superseded_return(rows, i) { return .Some(i) }
     }
-    false
+    .None
+}
+
+/// Whether the journal ends part way through a run.
+pub fn open_tail(rows: Vec<std.json.Value>) -> bool {
+    let .Some(at) = last_state(rows) else { return false }
+    let last = rows[at].clone()
+    let event = crew.lane_core.text(last, "event") ?? ""
+    if event == "verdict" { return !(crew.lane_core.is(last, "status", "stopped") || crew.lane_core.is(last, "status", "done")) }
+    if event == "pr" {
+        let waiting = if last.get_view("awaitingCi") is .Some(flag) { flag.as_bool() == .Some(true) } else { false }
+        return waiting
+    }
+    if event == "finish-ready" { return false }
+    !(event == "finish-decision" && !crew.lane_core.is(last, "choice", "return"))
 }

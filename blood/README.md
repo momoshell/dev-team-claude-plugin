@@ -1,0 +1,76 @@
+# The crew runtime in Blood
+
+This folder holds the port of the crew runtime to the Blood language. The plan is `PLAN.md`. The work is tracked in epic #2940.
+
+Read this file before writing Blood here. Models were not trained on Blood, so do not write it from memory.
+
+## Toolchain
+
+- Version 0.0.26, pinned in `package.blood`. Do not upgrade it inside a feature.
+- The binary is `blood`. If it is not on `PATH`, it is at `~/.blood/bin/blood`.
+- The language is pre-alpha. Five of its eight releases from 22 to 28 December 2026 had breaking changes.
+
+## Where to read the language
+
+The toolchain ships its own documentation. Read it there; it matches the pinned version.
+
+| Need | Read |
+|---|---|
+| Syntax, a "write this, not that" table, everyday signatures | `~/.blood/toolchains/v0.0.26/share/skill/SKILL.md` |
+| One topic: `effects`, `ownership`, `testing`, `traps`, `packages`, `style` | `~/.blood/toolchains/v0.0.26/share/guide/<topic>.md`, or `blood guide <topic>` |
+| The exact signature of a standard library function | Search `share/skill/std.sig` for its name |
+| The same for a package such as `jsonrpc` or `verify` | Search `share/skill/pkg.sig` |
+
+Check a signature in `std.sig` before calling a function. A guessed name costs a compile round.
+
+## Commands
+
+Run them in this folder.
+
+| Command | Use |
+|---|---|
+| `blood test` | The inner loop. It compiles what the tests reach and runs them |
+| `blood test -k TEXT` | Only the tests whose name contains TEXT. Exit 2 means none matched |
+| `blood check` and `blood lint` | Once, before returning the work. Both must be clean |
+| `blood build` | Builds the `crew` binary |
+
+`npm test` at the repository root runs `blood check` and every Blood test through `test/blood.test.mjs`. It fails when a Blood test fails, is refused or is missing, and when `blood` is not installed.
+
+`blood test` caches verdicts. A cached pass is not a fresh run. Set `BLOOD_NO_VERDICT_CACHE=1` to run everything.
+
+## Layout
+
+- One namespace per file: `acp.blood` is `crew.acp`. There are no imports. Write the full path of another namespace's item, such as `crew.acp.call` or `std.json.Value.parse`.
+- Tests go in the sibling file `<name>_tests.blood` as `test "what it proves" { ... }` blocks.
+- `testdata/` holds test doubles. `testdata/replay-agent.mjs` replays a recorded ACP fixture from `../test/fixtures/acp/` over standard input and output.
+- A bridge for one agent goes in `bridges/<agent>/`.
+
+## Rules for port work
+
+1. Add files under `blood/` only. Do not edit Node code.
+2. On-disk formats do not change: journals, `lean.json`, the project record and session files.
+3. Each case of the Node test file becomes a `test` block. The PR body states how many cases were re-expressed out of how many, and lists each one left out with its reason.
+4. Use `provide` layers for tests (`std.sys.MemFs`, `std.sys.Clock.Test`, `std.sys.Stdio.Capture`, `std.sys.Signals.Test`) unless the behaviour under test is the real process or file system.
+5. Commit no archived lane journal. Fixtures are synthetic.
+6. `blood lint` may report `unwired_export` for code a later feature wires in. Any other warning is fixed.
+
+## What the spike ran into
+
+Each line is a compile error or a failed run from writing the first 11 tests.
+
+- **A linear value must be consumed on every exit path.** A child process (`std.sys.IoChild`) and a `TempDir` are linear. If a `?` can exit before the value is consumed, the compiler reports `linear_not_consumed`. Put the cleanup in a `defer` right after creating the value: `defer std.sys.IoChild.abort(move child)`.
+- **Do not `move` a value after an `errdefer` that moves it.** The compiler reports `use_after_move`. Let the caller own the value and pass it as `mut`.
+- **`try` takes one failure type.** For a call that can fail in more than one way, write `try { ... } catch { MyError.X => value, _ => ? }`.
+- **A catch arm that swallows every error is a lint warning** (`silent_catch`). Rethrow with `_ => ?`.
+- **`get_view` returns a view.** To keep a JSON value, call `.to_owned()` on it, not `.clone()`.
+- **Name each layer in `provide`.** `provide { std.sys.Host, std.sys.Signals.Test }` is refused as `ambiguous_provider`. List the layers one by one.
+- **Open a signal watcher before anything can send the signal.** A signal that arrives before `std.sys.Signals.open` is lost, and the loop waiting for it never ends.
+- **A test that times out leaves its child processes running** when they are in their own process group. After a timeout, look for them and stop them.
+- **`read_stdout_within` appends** to the buffer it is given, returns 0 at end of input and fails with `TimedOut`.
+- **`IoChild.abort` stops the whole process group**, not only the child.
+
+## Not known yet
+
+- Nothing here has run on Linux outside CI.
+- `pkg/verify` is untried in this folder.
+- Whether a read-only seat can run `blood guide`. If it cannot, it reads the files under `share/guide/`.

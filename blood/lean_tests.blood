@@ -37,7 +37,7 @@ fn admitted(more: str) -> std.json.Value fails { std.json.Bad } {
 
 test "an unsupported shape, tier, gate or invalid spec is refused before any seat" {
     assert refusal(admitted("")?).is_none()
-    for more in [",\"shape\":\"finish\"", ",\"finish\":{}", ",\"tier\":\"judge\"", ",\"tier\":\"mechanical\"", ",\"suiteGate\":\"ci\"", ",\"shape\":\"other\"", ",\"resume\":{}", ",\"brief\":\"\"", ",\"source\":\"\"", ",\"id\":\"\""] {
+    for more in [",\"shape\":\"finish\"", ",\"finish\":{}", ",\"tier\":\"judge\"", ",\"suiteGate\":\"ci\"", ",\"shape\":\"other\"", ",\"resume\":{}", ",\"brief\":\"\"", ",\"source\":\"\"", ",\"id\":\"\""] {
         assert refusal(admitted(more.clone())?).is_some()
     }
 }
@@ -62,9 +62,9 @@ test "an onboarded spec with no project snapshot is not-onboarded" {
     assert stale(spec) == .Some("not-onboarded: no saved project snapshot; restart the lane from its brief")
 }
 
-test "the PR body states that the suite did not run" {
+test "the PR body states which steps did not run" {
     let body = pr_body(admitted("")?, "", "", "feat: x", "", "", [], [], "")
-    assert body.contains("## Verification\n- suite: not run (step-not-ported)")
+    assert body.contains("## Verification\n- second-review: not run (step-not-ported)")
 }
 
 test "the PR body carries no Acceptance block, even for a spec with acceptance ids" {

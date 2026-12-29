@@ -1,0 +1,22 @@
+namespace crew.failures
+
+test "a red run names its tests and files in every runner's form, whatever stream they are on" {
+    let out = "✖ greets (1.5ms)\n✖ failing tests:\ntest at test/a.mjs:3:1\n  location: '/x/b.mjs:4:1'\r\nnot ok 2 - tap name\nok 3 - fine\ntest mod::case ... FAILED\ntest mod::other ... ok\n"
+    let err = "FAIL [   1.2s] (3/9) pack::case\nFAIL src/c.test.ts > group > leaf\n× crossed 12ms\n× crossed 12ms"
+    let found = of(out, err)
+    assert found.tests == ["greets", "tap name", "mod::case", "pack::case", "group > leaf", "crossed"].to_vec()
+    assert found.files == ["test/a.mjs:3:1", "/x/b.mjs:4:1", "src/c.test.ts"].to_vec()
+    assert found.tail == ["$out$err"].to_vec()
+    assert of("", "").tail.is_empty()
+}
+
+test "names past forty are counted, and an early failure line leads a tail that would cut it off" {
+    let lines: Vec<str> = []
+    for i in 0..45 { lines.push("not ok $i - case $i") }
+    let found = of(std.text.join(lines, "\n"), "")
+    assert found.tests.len() == 40 && found.tests_omitted == 5
+    let long = of("✖ first\n${"x".repeat(5000)}\nlast", "")
+    assert long.tail.len() == 1
+    let tail = long.tail[0].clone()
+    assert tail.starts_with("✖ first\n") && tail.ends_with("\nlast") && units(tail) == 2000
+}

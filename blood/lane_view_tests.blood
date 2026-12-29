@@ -765,7 +765,7 @@ test "a remembered archived lane is read again when its files change, and forgot
         let journal = "$archive/dt-a/a/task/journal.jsonl"
         let old = std.sys.Fs.stat(journal)?
         std.sys.write_text("$journal.new", std.sys.Fs.read_text(journal)?.replace("\"y\"", "\"z\""))?
-        std.sys.Fs.set_times("$journal.new", old.modified, old.modified)?
+        std.sys.Fs.set_times("$journal.new", .At { value: old.modified }, .At { value: old.modified })?
         let new = std.sys.Fs.stat("$journal.new")?
         assert old.len == new.len && old.modified.ns == new.modified.ns
         std.sys.Fs.rename("$journal.new", journal)?

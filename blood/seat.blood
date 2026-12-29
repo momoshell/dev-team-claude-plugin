@@ -335,7 +335,7 @@ pub fn partial(update: std.json.Value) -> Option<str> {
 }
 
 fn deliver(ctx: Context, mut turn: Turn, mut wire: crew.seat_transport.Wire, pipe: std.os.Fd, frame: std.json.Value, check: ShellAsk -> bool, setup_deadline: u64)
-needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { crew.claude.Refused, std.json.Bad } {
+needs { crew.seat_transport.Stop, std.os.Libc, std.sys.Fs, std.sys.Clock } fails { crew.claude.Refused, std.json.Bad } {
     let method = text_of(frame, "method")
     if method.is_none() {
         if frame.get_view("id") is .Some(id) && id.as_u64() == .Some(turn.waiting) { turn.response = .Some(frame.encode()) }
@@ -377,7 +377,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { crew.claude.Refused, st
 }
 
 fn pump(ctx: Context, mut turn: Turn, mut wire: crew.seat_transport.Wire, pipe: std.os.Fd, check: ShellAsk -> bool, setup_deadline: u64)
-needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { crew.claude.Refused, std.json.Bad, std.sys.IoError } {
+needs { crew.seat_transport.Stop, std.os.Libc, std.sys.Fs, std.sys.Clock } fails { crew.claude.Refused, std.json.Bad, std.sys.IoError } {
     let batch = crew.seat_transport.pump(mut wire, ctx.stream.clone())?
     for i in 0..batch.len() {
         deliver(ctx, mut turn, mut wire, pipe, batch[i].frame.clone(), check, setup_deadline)?
@@ -391,7 +391,7 @@ pub fn seen(path: str) -> bool needs { std.sys.Fs } {
 
 /// Sends one setup request and returns its response frame, within the shared setup deadline.
 fn request(ctx: Context, mut turn: Turn, mut wire: crew.seat_transport.Wire, pipe: std.os.Fd, exit: str, method: str, params: str, check: ShellAsk -> bool, deadline: u64) -> std.json.Value
-needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { crew.claude.Refused, std.json.Bad, std.sys.IoError } {
+needs { crew.seat_transport.Stop, std.os.Libc, std.sys.Fs, std.sys.Clock } fails { crew.claude.Refused, std.json.Bad, std.sys.IoError } {
     wire.seq += 1
     turn.waiting = wire.seq
     turn.response = .None
@@ -400,6 +400,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { crew.claude.Refused, st
         let exited = seen(exit)
         pump(ctx, mut turn, mut wire, pipe, check, deadline)?
         if turn.response is .Some(found) { return std.json.Value.parse(found)? }
+        crew.seat_transport.unstopped()?
         if exited { fail crew.claude.refused("acp-seat-closed", "acp seat ${ctx.seat.role} exited before answering $method [acp-seat-closed]") }
         if std.sys.Clock.now() >= deadline { fail crew.claude.refused("acp-request-timeout", "acp seat ${ctx.seat.role} did not answer $method [acp-request-timeout]") }
         std.time.sleep(std.time.millis(25))
@@ -454,7 +455,7 @@ pub fn result_of(role: str, journal: Option<str>, usage_partial: Option<str>, fr
 
 /// Initializes the session and runs the one prompt until it answers or a bound cuts it.
 fn converse(ctx: Context, mut turn: Turn, mut wire: crew.seat_transport.Wire, pipe: std.os.Fd, paths: crew.seat_transport.Paths, plan: crew.claude.Plan, launch: crew.claude.Launch, prompt: str, runtime: str, warn: bool, check: ShellAsk -> bool) -> str
-needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { crew.claude.Refused, std.json.Bad, std.sys.IoError } {
+needs { crew.seat_transport.Stop, std.os.Libc, std.sys.Fs, std.sys.Clock } fails { crew.claude.Refused, std.json.Bad, std.sys.IoError } {
     let setup = std.sys.Clock.now() + 180000000000
     let hello = request(ctx, mut turn, mut wire, pipe, paths.exit.clone(), "initialize", crew.acp.INITIALIZE.clone(), check, setup)?
     accepted(hello, plan.role, "initialize")?
@@ -486,6 +487,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { crew.claude.Refused, st
     let warning = warn
     let failed: Option<crew.claude.Refused> = .None
     while std.sys.Clock.now() - started < budget {
+        crew.seat_transport.unstopped()?
         if !std.sys.Fs.exists(runtime)? {
             fail crew.claude.refused("acp-seat-runtime-missing", "${plan.role} runtime $runtime disappeared mid-turn (acp-seat-runtime-missing)")
         }
@@ -513,6 +515,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { crew.claude.Refused, st
         crew.seat_transport.send(mut wire, pipe, "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":${turn.session_id}}}", std.u64.MAX)?
     } catch {
         // No torn frame can precede this: every failed write has already ended the turn.
+        crew.claude.Refused { reason: "acp-session-cancelled", message, .. } => fail crew.claude.refused("acp-session-cancelled", message),
         crew.claude.Refused { reason, .. } => note(ctx.journal, "acp_cancel_failed", "{\"role\":${std.json.encode(plan.role)},\"reason\":${std.json.encode(reason)},\"bytesWritten\":${wire.torn}}"),
     }
     if failed is .Some(stall) { fail crew.claude.refused(stall.reason.clone(), stall.message.clone()) }
@@ -568,10 +571,33 @@ struct Planned {
 pub fn run_acp_seat(req: crew.claude.Request, host: crew.claude.Host, check: ShellAsk -> bool) -> Ran
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
 fails { Failure } {
+    // A seat and its children lead their own groups, so a stop must not end crew until they are torn
+    // down: the watcher closes after that.
+    let watcher = try { crew.child.stop_signals()? } catch {
+        std.sys.IoError { .. } => fail Failure { reason: "", message: "cannot watch for stop signals", usage_partial: .None },
+    }
+    let ran: Result<Ran, Failure> = try {
+        provide { crew.seat_transport.Stop.Watching(watcher) } { .Ok(run_controlled(req, host, .None, check)?) }
+    } catch {
+        Failure { reason, message, usage_partial, detail, teardown, left } => .Err(Failure { reason: reason.clone(), message: message.clone(), usage_partial: usage_partial.clone(), detail: detail.clone(), teardown: teardown.clone(), left: left.clone() }),
+    }
+    let stopped = crew.start.close_watcher(move watcher)
+    match ran {
+        .Err(failure) => fail failure,
+        .Ok(turn) => {
+            if stopped { fail Failure { reason: "acp-session-cancelled", message: "the seat was stopped by a signal [acp-session-cancelled]", usage_partial: .None, teardown: turn.teardown.clone(), left: turn.left.clone() } }
+            turn
+        },
+    }
+}
+
+/// `run_acp_seat` that a `Stop` can end. With `scratch`, the runtime goes under it.
+pub fn run_controlled(req: crew.claude.Request, host: crew.claude.Host, scratch: Option<str>, check: ShellAsk -> bool) -> Ran
+needs { crew.seat_transport.Stop, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random }
+fails { Failure } {
     let usage_partial: Option<str> = .None
     let ended = "not-started"
     let survivors: Vec<str> = []
-    let stopped = false
     let result = try {
         let agent = if req.definition.is_object() { crew.claude.text(req.definition, "agent") ?? "" } else { "" }
         let claude_plan: Option<crew.claude.Plan> = .None
@@ -585,6 +611,7 @@ fails { Failure } {
         }
         let root = std.sys.temp_dir_for(std.path.host_flavor())
         if plan.task_dir is .Some(dir) { root = "${std.path.parent_view(dir) ?? "/"}/seat-runtime" }
+        if scratch is .Some(under) { root = under.clone() }
         let runtime = crew.seat_transport.make_runtime(root)?
         let spawned = false
         defer { if !spawned { let _ = remove_runtime(runtime.clone()) } }
@@ -606,15 +633,7 @@ fails { Failure } {
         let program = launch.program.clone()
         let seat_env = launch.env.clone()
         let tmp = std.sys.temp_dir_for(std.path.host_flavor())
-        // A pi seat's children lead their own groups, so a stop must not end crew until they and the
-        // seat are torn down: the watcher closes after the teardown below.
-        let watcher: Option<std.sys.SignalWatcher> = if pi_plan is .Some(_) { .Some(crew.child.stop_signals()?) } else { .None }
-        defer {
-            match move watcher {
-                .Some(w) => stopped = crew.start.close_watcher(move w),
-                .None => {},
-            }
-        }
+        crew.seat_transport.unstopped()?
         let pid = crew.seat_transport.spawn(launch, plan.workdir.clone(), runtime.clone(), paths)?
         spawned = true
         let ctx = Context {
@@ -652,11 +671,7 @@ fails { Failure } {
                     })
                 }
                 defer { orphans = crew.pi.stop_agents(mut talk) }
-                if watcher is .Some(w) {
-                    crew.pi.converse(mut talk, mut wire, pipe, "${req.prompt.clone() ?? ""}${launch.guidance}", w)?
-                } else {
-                    fail crew.claude.refused("", "a pi seat has no stop watcher")
-                }
+                crew.pi.converse(mut talk, mut wire, pipe, "${req.prompt.clone() ?? ""}${launch.guidance}")?
                 }
             } else {
                 let .Some(p) = claude_plan else { fail crew.claude.refused("", "definition must be an object") }
@@ -671,6 +686,5 @@ fails { Failure } {
         std.sys.IoError { path, .. } => fail Failure { reason: "", message: "io error at '$path'", usage_partial: usage_partial.clone(), teardown: ended.clone(), left: std.text.join(survivors.clone(), ", ") },
         std.os.Errno { code } => fail Failure { reason: "", message: "system error $code", usage_partial: usage_partial.clone(), teardown: ended.clone(), left: std.text.join(survivors.clone(), ", ") },
     }
-    if stopped { fail Failure { reason: "acp-session-cancelled", message: "the seat was stopped by a signal (acp-session-cancelled)", usage_partial, teardown: ended, left: std.text.join(survivors, ", ") } }
     Ran { result, teardown: ended, left: std.text.join(survivors, ", ") }
 }

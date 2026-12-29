@@ -17,6 +17,29 @@ pub struct Paths {
     pub marker: str
 }
 
+/// Whether crew was told to stop. It is asked inside every wait of a seat turn; a `true` is a
+/// signal taken off the watcher, so whoever hears it must fail the turn.
+pub service Stop {
+    fn stopped() -> bool;
+}
+
+/// A turn nobody stops.
+pub layer Stop.Never: Stop {
+    fn stopped() -> bool { false }
+}
+
+pub layer Stop.Watching(watcher: view std.sys.SignalWatcher): Stop needs { std.sys.Signals } {
+    fn stopped() -> bool {
+        try {
+            std.sys.Signals.wait(watcher, .Some(0))?.is_some()
+        } catch { std.sys.IoError { .. } => true }
+    }
+}
+
+pub fn unstopped() needs { Stop } fails { crew.claude.Refused } {
+    if Stop.stopped() { fail acp("acp-session-cancelled", "the seat was stopped by a signal") }
+}
+
 /// One complete frame from the agent.
 pub struct Frame {
     pub frame: std.json.Value
@@ -170,9 +193,10 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { crew.claude.Refused
 }
 
 /// Opens the command FIFO for reading and writing without blocking, once the wrapper has made it.
-pub fn open_fifo(paths: Paths, role: str) -> std.os.Fd needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { crew.claude.Refused } {
+pub fn open_fifo(paths: Paths, role: str) -> std.os.Fd needs { std.os.Libc, std.sys.Fs, std.sys.Clock, Stop } fails { crew.claude.Refused } {
     let deadline = std.sys.Clock.now() + FIFO_NS
     loop {
+        unstopped()?
         let there = try { std.sys.Fs.exists(paths.fifo)? } catch { std.sys.IoError { .. } => false }
         if there {
             let opened: Option<std.os.Fd> = try {
@@ -191,7 +215,7 @@ pub fn open_fifo(paths: Paths, role: str) -> std.os.Fd needs { std.os.Libc, std.
 }
 
 /// Writes one LF-terminated frame within its own deadline and the setup's, if any.
-pub fn send(mut wire: Wire, pipe: std.os.Fd, frame: str, setup_deadline: u64) needs { std.os.Libc, std.sys.Clock } fails { crew.claude.Refused } {
+pub fn send(mut wire: Wire, pipe: std.os.Fd, frame: str, setup_deadline: u64) needs { std.os.Libc, std.sys.Clock, Stop } fails { crew.claude.Refused } {
     if wire.torn > 0 { fail acp("acp-prompt-write-timeout", "acp seat ${wire.role} holds a torn frame (${wire.torn} bytes); no further frame can be written") }
     let bytes = std.bytes.of_str("$frame\n")
     let written: u64 = 0
@@ -205,6 +229,13 @@ pub fn send(mut wire: Wire, pipe: std.os.Fd, frame: str, setup_deadline: u64) ne
         if now >= deadline {
             wire.torn = written
             fail acp("acp-prompt-write-timeout", "acp seat ${wire.role} could not write a complete prompt frame")
+        }
+        // Only a blocked write asks: a courtesy frame that goes straight out takes no signal.
+        if written > 0 || now > deadline - WRITE_NS + 25000000 {
+            if Stop.stopped() {
+                wire.torn = written
+                fail acp("acp-session-cancelled", "the seat was stopped by a signal")
+            }
         }
         try {
             let count = std.os.Libc.write(pipe.borrow().raw_fd(), bytes.view_of()[written..bytes.len()])?

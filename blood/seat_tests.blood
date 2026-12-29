@@ -700,7 +700,7 @@ fn granted_request(root: str, checkout: str, wait_s: u64) -> str needs { std.sys
     plain.replace("\"wait_s\":60", "\"wait_s\":$wait_s,\"extensions\":[\"subagent\"]").replace("\"prompt\":\"hi\"", "\"prompt\":\"hi\",\"turnId\":\"t1\",\"partialReturnEligible\":true,\"returnPath\":\"$root/task/r.json\"")
 }
 
-/// The journal rows holding `key`, without their times and ids.
+/// The journal rows holding `key`, sorted, without their times and ids: Node appends them out of order.
 fn child_rows(path: str, key: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let out: Vec<str> = []
     for line in std.sys.Fs.read_text(path)?.lines() {
@@ -713,6 +713,7 @@ fn child_rows(path: str, key: str) -> str needs { std.sys.Fs } fails { std.sys.I
         }
         out.push(text)
     }
+    out.sort()
     std.text.join(out, "\n")
 }
 

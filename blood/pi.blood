@@ -618,7 +618,7 @@ pub fn sleep_fields(t: SeatTiming) -> str {
 }
 
 fn pump(mut talk: Talk, mut wire: crew.seat_transport.Wire, pipe: std.os.Fd, setup: u64)
-needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, crew.readgate.Inspect }
+needs { crew.seat_transport.Stop, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, crew.readgate.Inspect }
 fails { crew.claude.Refused, std.json.Bad, std.sys.IoError } {
     let batch = crew.seat_transport.pump(mut wire, "${std.path.parent_view(talk.seating.exit) ?? ""}/stream.jsonl")?
     for i in 0..batch.len() {
@@ -629,7 +629,7 @@ fails { crew.claude.Refused, std.json.Bad, std.sys.IoError } {
 
 /// Sends the finished `agent` answers and the steering owed.
 fn flush(mut talk: Talk, mut wire: crew.seat_transport.Wire, pipe: std.os.Fd, setup: u64)
-needs { std.os.Libc, std.sys.Clock } fails { crew.claude.Refused } {
+needs { crew.seat_transport.Stop, std.os.Libc, std.sys.Clock } fails { crew.claude.Refused } {
     let replies = crew.pi_agent.take_replies(mut talk.agents)
     for i in 0..replies.len() { crew.seat_transport.send(mut wire, pipe, answered(replies[i].0.clone(), replies[i].1.clone()), setup)? }
     let owed = talk.outbox.clone()
@@ -644,8 +644,8 @@ fn unrefused(talk: Talk) fails { crew.claude.Refused } {
 }
 
 /// Waits for pi and its forwarder, runs the one prompt and returns the turn result, or cuts it.
-pub fn converse(mut talk: Talk, mut wire: crew.seat_transport.Wire, pipe: std.os.Fd, prompt: str, watcher: std.sys.SignalWatcher) -> str
-needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, crew.readgate.Inspect }
+pub fn converse(mut talk: Talk, mut wire: crew.seat_transport.Wire, pipe: std.os.Fd, prompt: str) -> str
+needs { crew.seat_transport.Stop, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, crew.readgate.Inspect }
 fails { crew.claude.Refused, std.json.Bad, std.sys.IoError } {
     let role = talk.seating.role.clone()
     let setup = std.sys.Clock.now() + READY_NS
@@ -656,8 +656,8 @@ fails { crew.claude.Refused, std.json.Bad, std.sys.IoError } {
         pump(mut talk, mut wire, pipe, setup)?
         unrefused(talk)?
         if talk.ready && talk.session_id.is_some() { break }
+        crew.seat_transport.unstopped()?
         if exited { fail crew.claude.refused("acp-seat-closed", "acp seat $role exited before it was ready [acp-seat-closed]") }
-        if std.sys.Signals.wait(watcher, .Some(0))?.is_some() { fail crew.claude.refused("acp-session-cancelled", "$role was stopped by a signal (acp-session-cancelled)") }
         if std.sys.Clock.now() >= setup { fail crew.claude.refused("acp-request-timeout", "acp seat $role did not report a session and its forwarder [acp-request-timeout]") }
         std.time.sleep(std.time.millis(25))
     }
@@ -675,6 +675,7 @@ fails { crew.claude.Refused, std.json.Bad, std.sys.IoError } {
         // A suspended host does not make an edit grant silent.
         if talk.granted_at != 0 { talk.granted_at += clock.credited - slept }
         if used >= clock.budget { break }
+        crew.seat_transport.unstopped()?
         if !std.sys.Fs.exists(talk.seating.runtime)? {
             fail crew.claude.Refused { reason: "acp-seat-runtime-missing", message: "$role runtime ${talk.seating.runtime} disappeared mid-turn (acp-seat-runtime-missing)", detail: sleep_fields(clock) }
         }
@@ -685,9 +686,6 @@ fails { crew.claude.Refused, std.json.Bad, std.sys.IoError } {
         let exited = crew.seat.seen(talk.seating.exit)
         pump(mut talk, mut wire, pipe, std.u64.MAX)?
         unrefused(talk)?
-        if std.sys.Signals.wait(watcher, .Some(0))?.is_some() {
-            fail crew.claude.Refused { reason: "acp-session-cancelled", message: "$role was stopped by a signal (acp-session-cancelled)", detail: sleep_fields(clock) }
-        }
         crew.pi_agent.tick(mut talk.agents, std.sys.Clock.now())
         flush(mut talk, mut wire, pipe, std.u64.MAX)?
         let after = std.sys.Clock.now()
@@ -711,6 +709,7 @@ fails { crew.claude.Refused, std.json.Bad, std.sys.IoError } {
     try {
         crew.seat_transport.send(mut wire, pipe, "{\"type\":\"abort\"}", std.u64.MAX)?
     } catch {
+        crew.claude.Refused { reason: "acp-session-cancelled", message, .. } => fail crew.claude.refused("acp-session-cancelled", message),
         crew.claude.Refused { reason, .. } => crew.seat.note(talk.seating.journal, "acp_cancel_failed", "{\"role\":${std.json.encode(role)},\"reason\":${std.json.encode(reason)},\"bytesWritten\":${wire.torn}}"),
     }
     if stalled != 0 { fail crew.claude.Refused { reason: "acp-permission-stall", message: "$role produced no non-usage update for ${stalled}s after an edit permission grant (acp-permission-stall)", detail: sleep_fields(clock) } }

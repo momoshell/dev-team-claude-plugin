@@ -52,7 +52,7 @@ test "a pi grant that cannot be honoured is refused with Node's reason" {
             ("builder", ",\"extensions\":[\"passive\"]", "grant-unsupported adapter-pi: unknown-registering-extension"),
             ("builder", ",\"skills\":\"s\"", "skills must be a list of skill names or paths"),
             ("builder", ",\"skills\":[\"\"]", "skill must be a nonempty string"),
-            ("builder", ",\"skills\":[\"missing\"]", "is not a file"),
+            ("builder", ",\"skills\":[\"missing\"]", "ENOENT: no such file or directory, stat "),
             ("builder", ",\"extensions\":[\"fff\",\"subagent\",\"readgate\"],\"skills\":[\"s\"]", ""),
         ] {
             let got = refusal(root, "$role", "$extra")?

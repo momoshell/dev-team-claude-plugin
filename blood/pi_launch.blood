@@ -53,13 +53,12 @@ pub fn provider_of(name: str) -> Option<str> {
     .None
 }
 
-fn is_file(path: str) -> bool needs { std.sys.Fs } {
-    try { std.sys.Fs.stat(crew.lane_core.real(path)?)?.kind == std.sys.FileKind.File } catch { std.sys.IoError { .. } => false }
-}
-
 fn skill(name: str, host: crew.claude.Host, workdir: str) -> str needs { std.sys.Fs } fails { crew.claude.Refused } {
     let path = crew.claude.skill_path(name, host, workdir)?
-    if !is_file(path) { fail refused("", "granted skill ${std.json.encode(path)} is not a file") }
+    let file = try {
+        std.sys.Fs.stat(crew.lane_core.real(path)?)?.kind == std.sys.FileKind.File
+    } catch { std.sys.IoError { kind, .. } => fail refused("", crew.show_json.fs_fault(kind, "stat", path)) }
+    if !file { fail refused("", "granted skill ${std.json.encode(path)} is not a file") }
     path
 }
 
@@ -73,14 +72,16 @@ fn advisor_cell(advisor: std.json.Value) -> Option<Cell> {
 }
 
 /// The registered scout as `CREW_PI_AGENTS` carries it, after the checks Node makes on its definition.
-fn scout(role: str, host: crew.claude.Host) -> str needs { std.sys.Fs } fails { crew.claude.Refused } {
+pub fn scout(role: str, host: crew.claude.Host) -> str needs { std.sys.Fs } fails { crew.claude.Refused } {
     let path = std.path.join(host.home, "crew/pi/agents/scout.json")
     let bad = "seat $role agent definition scout expected"
-    let raw = try { std.sys.Fs.read_text(path)? } catch {
-        std.sys.IoError { .. } => fail refused("agent-def-invalid", "$bad a readable JSON definition, found unreadable, at $path"),
-        std.Malformed { .. } => fail refused("agent-def-invalid", "$bad a readable JSON definition, found unreadable, at $path"),
+    let raw = try { crew.lane_core.read_lossy(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            let call = if crew.journal.error_code(kind) == "EISDIR" { "read" } else { "open" }
+            fail refused("agent-def-invalid", "$bad a readable JSON definition, found unreadable (${crew.show_json.fs_fault(kind, call, path)}), at $path")
+        },
     }
-    let def = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => fail refused("agent-def-invalid", "$bad parseable JSON, found unparseable, at $path") }
+    let def = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => fail refused("agent-def-invalid", "$bad parseable JSON, found unparseable (${crew.show_json.json_fault(raw.clone())}), at $path") }
     if (crew.claude.text(def, "name") ?? "") != "scout" {
         let named = if def.get_view("name") is .Some(v) { v.to_owned().encode() } else if def.is_object() || def.is_array() { "undefined" } else { def.encode() }
         fail refused("agent-def-invalid", "$bad name \"scout\", found name $named, at $path")
@@ -102,35 +103,42 @@ fn agent_config(role: str, host: crew.claude.Host, workdir: str) -> AgentConfig 
     let base_dir = crew.claude.absolute(host.base, given ?? "${crew.claude.env_of(host.env, "HOME") ?? "/"}/.pi/agent")
     let settings = "{}"
     let names: Vec<str> = []
+    let file = std.path.join(base_dir, "settings.json")
+    let call = "open"
+    let at = file.clone()
+    let raw = ""
     try {
-        let file = std.path.join(base_dir, "settings.json")
         if std.sys.Fs.exists(file)? {
-            let parsed = std.json.Value.parse(std.sys.Fs.read_text(file)?)?
+            raw = crew.lane_core.read_lossy(file)?
+            let parsed = std.json.Value.parse(raw)?
             if !parsed.is_object() { fail refused("grant-unsupported", "$failed settings.json must contain an object") }
             settings = parsed.encode()
         }
+        call = "scandir"
+        at = base_dir.clone()
         if std.sys.Fs.exists(base_dir)? {
             for entry in std.sys.Fs.list(base_dir)? { names.push(entry.name.clone()) }
         }
     } catch {
-        std.sys.IoError { path, .. } => fail refused("grant-unsupported", "$failed cannot read $path"),
-        std.json.Bad { .. } => fail refused("grant-unsupported", "$failed settings.json is not JSON"),
-        std.Malformed { .. } => fail refused("grant-unsupported", "$failed settings.json is not UTF-8"),
+        std.sys.IoError { kind, .. } => fail refused("grant-unsupported", "$failed ${crew.show_json.fs_fault(kind, call, at)}"),
+        std.json.Bad { .. } => fail refused("grant-unsupported", "$failed ${crew.show_json.json_fault(raw.clone())}"),
         _ => ?,
     }
     AgentConfig { base_dir, settings, names }
 }
 
-/// Every check that comes before a pi seat: a refusal here starts no process and writes nothing.
-pub fn preflight(req: crew.claude.Request, host: crew.claude.Host) -> Plan needs { std.sys.Fs } fails { crew.claude.Refused } {
-    let shared = crew.claude.common(req, host)?
-    let role = shared.role.clone()
-    let workdir = shared.workdir.clone()
-    let .Some(mapped) = provider_of(shared.provider) else {
-        fail refused("", "adapter-pi: no pi provider for roster provider \"${shared.provider}\" (known: openai, anthropic, meta) — refusing a guessed passthrough: pi synthesizes phantom models on narrowed lookups")
-    }
-    let pi = crew.claude.binary("pi", req.binaries, "pi", "pi", host.env)?
+/// What a pi seat is granted, resolved without writing or looking for the seat's binary.
+pub struct Grants {
+    fff: Option<str>
+    readgate: bool
+    extensions: Vec<str>
+    agents: Option<str>
+    skills: Vec<str>
+    advisor: Option<Cell>
+    agent_config: Option<AgentConfig>
+}
 
+pub fn grants(req: crew.claude.Request, host: crew.claude.Host, role: str, workdir: str) -> Grants needs { std.sys.Fs } fails { crew.claude.Refused } {
     let skills_refusal = "skills must be a list of skill names or paths"
     let names = crew.claude.list(req.definition, "skills", skills_refusal)?
     let extensions_refusal = "extensions must be a list of extension names"
@@ -183,6 +191,20 @@ pub fn preflight(req: crew.claude.Request, host: crew.claude.Host) -> Plan needs
     if advisor.is_some() { crew.claude.push_new(mut extensions, std.path.join(host.home, ADVISOR)) }
     let config: Option<AgentConfig> = .None
     if fff.is_some() { config = .Some(agent_config(role, host, workdir)?) }
+    Grants { fff, readgate, extensions, agents, skills, advisor, agent_config: config }
+}
+
+/// Every check that comes before a pi seat: a refusal here starts no process and writes nothing.
+pub fn preflight(req: crew.claude.Request, host: crew.claude.Host) -> Plan needs { std.sys.Fs } fails { crew.claude.Refused } {
+    let shared = crew.claude.common(req, host)?
+    let role = shared.role.clone()
+    let workdir = shared.workdir.clone()
+    let .Some(mapped) = provider_of(shared.provider) else {
+        fail refused("", "adapter-pi: no pi provider for roster provider \"${shared.provider}\" (known: openai, anthropic, meta) — refusing a guessed passthrough: pi synthesizes phantom models on narrowed lookups")
+    }
+    let pi = crew.claude.binary("pi", req.binaries, "pi", "pi", host.env)?
+
+    let Grants { fff, readgate, extensions, agents, skills, advisor, agent_config: config } = grants(req, host, role, workdir)?
     let task_dir: Option<str> = .None
     if !req.task_dir.is_empty() { task_dir = .Some(crew.claude.absolute(host.base, req.task_dir)) }
     if advisor is .Some(cell) { write_manifest(role, task_dir.clone(), cell)? }

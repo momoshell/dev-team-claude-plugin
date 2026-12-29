@@ -170,11 +170,13 @@ fn prepare(grant: Grant, question: std.json.Value, mut call: Call) -> Option<str
     }
     if path.is_empty() { return .Some("refused: that agent is not granted to this seat; allowed: $allowed") }
 
-    let raw = try { std.sys.Fs.read_text(path)? } catch {
-        std.sys.IoError { kind, .. } => return .Some("refused: expected a readable JSON definition, found unreadable (${crew.journal.error_code(kind)}), at $path"),
-        std.Malformed { .. } => return .Some("refused: expected a readable JSON definition, found unreadable (not UTF-8), at $path"),
+    let raw = try { crew.lane_core.read_lossy(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            let step = if crew.journal.error_code(kind) == "EISDIR" { "read" } else { "open" }
+            return .Some("refused: expected a readable JSON definition, found unreadable (${crew.show_json.fs_fault(kind, step, path)}), at $path")
+        },
     }
-    let def = try { std.json.Value.parse(raw)? } catch { std.json.Bad { at, .. } => return .Some("refused: expected parseable JSON, found unparseable (byte $at), at $path") }
+    let def = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => return .Some("refused: expected parseable JSON, found unparseable (${crew.show_json.json_fault(raw.clone())}), at $path") }
     if crew.claude.text(def, "name") != .Some(name.clone()) {
         let found = if def.get_view("name") is .Some(v) { v.to_owned().encode() } else { "undefined" }
         return .Some("refused: expected name ${std.json.encode(name)}, found name $found, at $path")
@@ -310,7 +312,7 @@ fn child_env(env: Vec<str>) -> Vec<str> {
     let out: Vec<str> = []
     for i in 0..env.len() {
         let one = env[i].clone()
-        if one.starts_with("$AGENTS_ENV=") || one.starts_with("CREW_PI_AGENT_TOOL=") || one.starts_with("$DEPTH_ENV=") { continue }
+        if one.starts_with("CREW_PI_AGENT") || one.starts_with("$DEPTH_ENV=") { continue }
         out.push(one)
     }
     out.push("$DEPTH_ENV=1")
@@ -350,7 +352,7 @@ fn spawn(grant: Grant, call: Call, dir: str) -> Result<u32, str> needs { std.sys
         std.sys.IoError { kind, .. } => return .Err("refused: the spawn failed (${crew.journal.error_code(kind)})"),
         crew.claude.Refused { message, .. } => return .Err("refused: the spawn failed ($message)"),
     }
-    let wrapper = r#"p=$1; o=$2; e=$3; shift 3; trap ':' TERM INT; printf '%s' $$ >"$p.tmp"; mv "$p.tmp" "$p"; "$@" >"$o" 2>"$e"; s=$?; trap - TERM INT; [ "$s" -gt 128 ] && kill -"$((s-128))" $$; exit "$s""#
+    let wrapper = r#"p=$1; o=$2; e=$3; shift 3; trap ':' TERM INT; printf '%s' $$ >"$p.tmp"; mv "$p.tmp" "$p"; "$@" >"$o" 2>"$e"; s=$?; trap - TERM INT; case "$s" in 129|130|131|134|137|139|141|143) kill -"$((s-128))" $$ ;; esac; exit "$s""#
     let argv: Vec<str> = ["/bin/sh", "-c", wrapper, "sh", record.pgid.clone(), "$dir/stdout", "$dir/stderr", grant.program.clone()]
     let args = child_args(call, prompt_file)
     for i in 0..args.len() { argv.push(args[i].clone()) }

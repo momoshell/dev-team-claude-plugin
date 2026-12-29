@@ -1,0 +1,778 @@
+/// A read-only view of lean lanes, `~/.crew/dt-<lane>/<lane>/{crew.json,task/...}`: what
+/// `crew lanes` and `crew wait` print or decide on, from `crew/lean-source.mjs`. Nothing here writes
+/// or follows a path the lane's own files name.
+namespace crew.lane_source
+
+/// One lane as the two verbs see it.
+pub struct Run {
+    pub lane: str
+    pub status: str
+    pub latest_stage: Option<str>
+    pub reason: Option<str>
+    pub stop_summary: Option<str>
+    pub stop_question: Option<str>
+    pub pr_url: std.json.Value
+    pub archived: bool
+    pub journal_error: Option<str>
+    pub skipped: u64
+    /// The last base CI check, as the object the listing prints, or null.
+    pub base_ci: std.json.Value
+    pub base_repository: Option<str>
+    pub base_branch: Option<str>
+    pub base_red_links: Vec<str>
+    pub timed_out: bool
+    pub pause_requested: bool
+    pub merge_orders: Vec<std.json.Value>
+    pub chained: bool
+    /// Whether `crew wait` still counts the lane as at work.
+    pub active: bool
+}
+
+/// The two lane roots, and the probes already made. A proof of death holds for one reading of the
+/// lanes, so each sample makes its own `Source`.
+pub struct Source {
+    root: str
+    archive: str
+    inbox: bool
+    probes: Map<str, Option<bool>>
+}
+
+/// `inbox` asks for what `crew wait` decides on.
+pub fn Source.new(home: str, inbox: bool) -> Source {
+    Source { root: std.path.join(home, ".crew"), archive: std.path.join(home, ".crew-journal-archive"), inbox, probes: Map.new() }
+}
+
+struct Found {
+    lane: str
+    dir: str
+    archived: bool
+}
+
+struct Copy {
+    base: str
+    dir: str
+    archived: bool
+}
+
+struct Outer {
+    name: str
+    at: Option<f64>
+    suffix: u64
+}
+
+fn name_like(s: str, extra: bool) -> bool {
+    if s.is_empty() || s.len() > 63 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let plain = std.text.is_ascii_digit(b) || std.text.is_ascii_lower(b) || (extra && std.text.is_ascii_upper(b))
+        if !plain && (i == 0 || !(b == '-' || (extra && b == '_'))) { return false }
+    }
+    true
+}
+
+/// Whether `s` is `dt-<lane>` itself (suffix 1), or a numbered archive of it.
+fn archive_suffix(s: str, lane: str) -> Option<u64> {
+    if s == "dt-$lane" { return .Some(1) }
+    let prefix = "dt-$lane.archive-"
+    if !s.starts_with(prefix) { return .None }
+    positive(s[prefix.len()..s.len()].clone())
+}
+
+/// A decimal number with no leading zero.
+fn positive(s: str) -> Option<u64> {
+    if s.is_empty() || s.starts_with("0") { return .None }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) { return .None }
+    }
+    try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+/// Newer first row first; a higher suffix breaks a tie and orders unknown times.
+fn newer(a: Outer, b: Outer) -> std.Ordering {
+    let x = a.at ?? -1.0e308
+    let y = b.at ?? -1.0e308
+    if x > y { return .Less }
+    if x < y { return .Greater }
+    if a.suffix > b.suffix { return .Less }
+    if a.suffix < b.suffix { return .Greater }
+    .Equal
+}
+
+fn copy_at(base: str, holder: str, name: str, archived: bool) -> Copy {
+    Copy { base: base.clone(), dir: std.path.join(holder, name), archived }
+}
+
+/// Live lanes and their sibling archives come first, followed by the newest closeout archive.
+fn candidates(s: Source, lane: str, archive_names: Vec<str>) -> Vec<Copy> needs { std.sys.Fs } {
+    let out: Vec<Copy> = []
+    let prefix = "$lane.archive-"
+    let roots: Vec<str> = [s.root.clone(), s.archive.clone()].to_vec()
+    for r in 0..roots.len() {
+        let from_archive = r == 1
+        let outer: Vec<Outer> = []
+        if from_archive {
+            for name in archive_names {
+                let .Some(suffix) = archive_suffix(name, lane) else { continue }
+                let dir = std.path.join(std.path.join(roots[r], name), lane)
+                let path = std.path.join(dir, "task/journal.jsonl")
+                let at: Option<f64> = .None
+                if crew.lane_core.within(roots[r], dir) && crew.lane_core.within(dir, path) { at = crew.journal.first_row_at(path) }
+                outer.push(Outer { name: name.clone(), at, suffix })
+            }
+            outer.sort_by(newer)
+        } else {
+            outer.push(Outer { name: "dt-$lane", at: .None, suffix: 1 })
+        }
+        for entry in outer {
+            let holder = std.path.join(roots[r], entry.name)
+            let names: Vec<str> = [lane.clone()].to_vec()
+            let siblings = crew.lane_core.dirs(holder)
+            let i = siblings.len()
+            while i > 0 {
+                i -= 1
+                if siblings[i].starts_with(prefix) { names.push(siblings[i].clone()) }
+            }
+            for name in names {
+                out.push(copy_at(roots[r], holder, name, name != lane || from_archive))
+            }
+        }
+    }
+    out
+}
+
+fn members_ok(crew_file: std.json.Value) -> bool {
+    let .Some(members) = crew_file.get_view("members") else { return false }
+    let .Object { keys, values } = members.to_owned() else { return false }
+    if keys.len() == 0 { return false }
+    for i in 0..keys.len() {
+        if !name_like(keys[i].clone(), true) || !values[i].is_object() { return false }
+    }
+    true
+}
+
+/// A lane file is read only when it resolves inside the lane.
+fn lane_json(dir: str, file: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let path = std.path.join(dir, file)
+    if !crew.lane_core.within(dir, path) { return .None }
+    crew.lane_core.read_value(path)
+}
+
+fn valid(lane: str, base: str, dir: str) -> bool needs { std.sys.Fs } {
+    if !crew.lane_core.is_dir(dir) || !crew.lane_core.within(base, dir) { return false }
+    let .Some(spec) = lane_json(dir, "task/lean.json") else { return false }
+    if !crew.lane_core.is(spec, "id", lane) { return false }
+    let .Some(crew_file) = lane_json(dir, "crew.json") else { return false }
+    members_ok(crew_file)
+}
+
+/// The copy of `lane` that answers for it. `.None` for `archive_names` looks at the live copy only.
+fn resolve_in(s: Source, lane: str, archive_names: Option<Vec<str>>) -> Option<Found> needs { std.sys.Fs } {
+    if !name_like(lane, false) { return .None }
+    let copies: Vec<Copy> = []
+    if archive_names is .Some(names) {
+        copies = candidates(s, lane, names)
+    } else {
+        copies.push(Copy { base: s.root.clone(), dir: std.path.join(std.path.join(s.root, "dt-$lane"), lane), archived: false })
+    }
+    for copy in copies {
+        if valid(lane, copy.base, copy.dir) { return .Some(Found { lane: lane.clone(), dir: copy.dir.clone(), archived: copy.archived }) }
+    }
+    .None
+}
+
+/// Why a lane root could not be listed.
+pub struct Unreadable {
+    pub root: str
+    pub code: str
+}
+
+/// A root that does not exist holds no lanes; any other failure is reported.
+fn lane_names(base: str) -> Vec<str> needs { std.sys.Fs } fails { Unreadable } {
+    try {
+        crew.lane_core.sorted_names(base)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => [],
+        std.sys.IoError { kind, .. } => { fail Unreadable { root: base.clone(), code: crew.journal.error_code(kind) } },
+    }
+}
+
+fn without_archive(name: str) -> str {
+    let parts = name.split(".archive-")
+    if parts.len() < 2 { return name.clone() }
+    let tail = parts[parts.len() - 1].clone()
+    if positive(tail) is .None { return name.clone() }
+    name[0..name.len() - tail.len() - 9].clone()
+}
+
+/// Adds the lane a `dt-<lane>` folder name holds, once.
+fn add_name(mut names: Vec<str>, folder: str) {
+    if !folder.starts_with("dt-") { return }
+    let lane = folder[3..folder.len()].clone()
+    if name_like(lane, false) && !names.contains(lane) { names.push(lane) }
+}
+
+/// The lanes the listing shows: live copies only, or every lane with `all`.
+pub fn list(mut s: Source, all: bool) -> Vec<Run> needs { std.sys.Fs, crew.run_pid.ProbeIo } fails { Unreadable } {
+    let found: Vec<Found> = []
+    if all {
+        let archive_names = lane_names(s.archive)?
+        let names: Vec<str> = []
+        for entry in lane_names(s.root)? {
+            add_name(mut names, entry)
+        }
+        for entry in archive_names {
+            add_name(mut names, without_archive(entry))
+        }
+        names.sort()
+        for lane in names {
+            if resolve_in(s, lane, .Some(archive_names.clone())) is .Some(one) { found.push(one) }
+        }
+    } else {
+        for entry in lane_names(s.root)? {
+            if !entry.starts_with("dt-") { continue }
+            if resolve_in(s, entry[3..entry.len()].clone(), .None) is .Some(one) { found.push(one) }
+        }
+    }
+    let out: Vec<Run> = []
+    for one in found {
+        let run = summarize(mut s, one)
+        with_pause(s, mut run)
+        out.push(run)
+    }
+    out
+}
+
+/// One lane by name: its live copy, else its newest archived one.
+pub fn named(mut s: Source, lane: str) -> Option<Run> needs { std.sys.Fs, crew.run_pid.ProbeIo } {
+    let run = if read_live(mut s, lane) is .Some(live) {
+        live
+    } else {
+        let .Some(found) = resolve_in(s, lane, .Some(crew.lane_core.dirs(s.archive))) else { return .None }
+        summarize(mut s, found)
+    }
+    with_pause(s, mut run)
+    .Some(run)
+}
+
+/// A live lane folder, even one whose metadata is unreadable. `.None` only when it is proven absent.
+fn live_dir(s: Source, lane: str) -> Option<str> needs { std.sys.Fs } {
+    if !name_like(lane, false) { return .None }
+    let dir = std.path.join(std.path.join(s.root, "dt-$lane"), lane)
+    try {
+        if !(std.sys.Fs.stat(std.sys.Fs.resolve(dir)?)?.kind is .Dir) { return .None }
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        std.sys.IoError { kind: .NotDir, .. } => return .None,
+        std.sys.IoError { .. } => return .Some(dir),
+    }
+    if crew.lane_core.within(s.root, dir) { .Some(dir) } else { .None }
+}
+
+fn read_one(mut s: Source, lane: str, dir: str) -> Run needs { std.sys.Fs, crew.run_pid.ProbeIo } {
+    if resolve_in(s, lane, .None) is .Some(found) { summarize(mut s, found) } else { unread(mut s, lane, dir) }
+}
+
+/// The live copy of a lane. `.None` when there is none, or when it is gone by the time it is read.
+fn read_live(mut s: Source, lane: str) -> Option<Run> needs { std.sys.Fs, crew.run_pid.ProbeIo } {
+    let .Some(dir) = live_dir(s, lane) else { return .None }
+    let run = read_one(mut s, lane, dir)
+    // A run can write its last row and exit between the journal read and the probe. The proof of
+    // death is remembered, so a second read sees the journal as that run left it.
+    if run.reason == .Some("run-died") { run = read_one(mut s, lane, dir) }
+    if live_dir(s, lane) is .Some(_) { .Some(run) } else { .None }
+}
+
+fn blank(lane: str) -> Run {
+    Run {
+        lane: lane.clone(), status: "unknown", latest_stage: .None, reason: .None, stop_summary: .None,
+        stop_question: .None, pr_url: .Null, archived: false, journal_error: .None, skipped: 0, base_ci: .Null,
+        base_repository: .None, base_branch: .None, base_red_links: [], timed_out: false, pause_requested: false,
+        merge_orders: [], chained: false, active: false,
+    }
+}
+
+/// The row `crew start` writes before the lane has a spec.
+fn start_locator(rows: Vec<std.json.Value>, lane: str) -> bool {
+    rows.len() > 0 && crew.lane_core.is(rows[0], "event", "start-locator") && crew.lane_core.is(rows[0], "lane", lane)
+}
+
+/// Probes once for each record in one reading of the lanes.
+fn alive(mut s: Source, record: crew.run_pid.Record) -> Option<bool> needs { crew.run_pid.ProbeIo } {
+    let identity = match record.identity.clone() {
+        .Absent => "absent",
+        .Unknown => "unknown",
+        .Known { boot, ticks } => "$boot:$ticks",
+    }
+    let started = if record.started_at is .Some(at) { "$at" } else { "" }
+    let key = "${record.pid}:$started:$identity"
+    if s.probes.lookup(key) is .Some(known) { return known }
+    let value = crew.run_pid.probe(record)
+    s.probes.insert(key, value)
+    value
+}
+
+/// The process a `start-locator` row names.
+fn locator_record(row: std.json.Value) -> Option<crew.run_pid.Record> {
+    let .Some(pid) = crew.lane_core.safe_uint(row, "pid") else { return .None }
+    if pid == 0 { return .None }
+    let started_at: Option<i64> = if crew.lane_core.safe_uint(row, "startedAt") is .Some(at) { .Some(at.to_i64()) } else { .None }
+    let identity: crew.run_pid.Identity = .Absent
+    if row.get_view("linuxIdentity") is .Some(value) {
+        identity = .Unknown
+        if crew.lane_core.text(value.to_owned(), "bootId") is .Some(boot) {
+            if crew.lane_core.text(value.to_owned(), "ticks") is .Some(ticks) {
+                identity = .Known { boot: boot.clone(), ticks: ticks.clone() }
+            }
+        }
+    }
+    .Some(crew.run_pid.Record { pid, started_at, identity })
+}
+
+/// A live lane whose spec or members cannot be read: being started, or in need of the operator.
+fn unread(mut s: Source, lane: str, dir: str) -> Run needs { std.sys.Fs, crew.run_pid.ProbeIo } {
+    let journal = crew.journal.read(dir)
+    let starting = false
+    if start_locator(journal.rows, lane) {
+        if locator_record(journal.rows[0]) is .Some(record) { starting = alive(mut s, record) == .Some(true) }
+    }
+    let run = blank(lane)
+    run.status = if starting { "running" } else { "unknown" }
+    run.reason = if starting { .None } else { .Some("lane metadata is missing or unreadable") }
+    run.journal_error = journal.error.clone()
+    run.skipped = journal.skipped
+    run.active = starting
+    run
+}
+
+fn record_at(path: str) -> Option<crew.run_pid.Record> needs { std.sys.Fs } {
+    try {
+        crew.run_pid.parse(crew.lane_core.read_lossy(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+fn lane_record(dir: str) -> Option<crew.run_pid.Record> needs { std.sys.Fs } {
+    let path = std.path.join(dir, "task/run.pid")
+    if crew.lane_core.within(dir, path) { record_at(path) } else { .None }
+}
+
+/// Whether nothing is at `path`, not even a dangling link.
+fn absent(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.stat(path)?
+        false
+    } catch {
+        std.sys.IoError { kind, .. } => kind is .NotFound,
+    }
+}
+
+/// `crew start` that cannot launch leaves rows that read as running, with a dead starter.
+fn never_launched(mut s: Source, rows: Vec<std.json.Value>, found: Found) -> bool needs { std.sys.Fs, crew.run_pid.ProbeIo } {
+    if !start_locator(rows, found.lane) { return false }
+    for i in 1..rows.len() {
+        let event = crew.lane_core.text(rows[i], "event") ?? ""
+        if event != "worktree-setup" && event != "closeout-checkpoint" && !crew.journal_order.base_ci_check(rows[i]) { return false }
+    }
+    if crew.lane_core.safe_uint(rows[0], "startedAt") is .None { return false }
+    let .Some(record) = locator_record(rows[0]) else { return false }
+    if alive(mut s, record) != .Some(false) { return false }
+    // The starter writes run.pid before it clears launch.pending: look for them in the reverse order.
+    absent(std.path.join(found.dir, "task/launch.pending")) && absent(std.path.join(found.dir, "task/run.pid"))
+}
+
+/// The state a journal records, before what the process table adds.
+struct State {
+    /// The index of the row that decides the state.
+    last: Option<u64>
+    status: str
+    reason: Option<str>
+    running: bool
+}
+
+fn stopped_row(row: std.json.Value) -> bool {
+    crew.lane_core.is(row, "event", "verdict") && crew.lane_core.is(row, "status", "stopped")
+}
+
+/// Whether the `pr` value of `row` is an object.
+fn published(row: std.json.Value) -> bool {
+    if !crew.lane_core.is(row, "event", "pr") { return false }
+    let .Some(pr) = row.get_view("pr") else { return false }
+    pr.is_object()
+}
+
+fn journal_state(rows: Vec<std.json.Value>) -> State {
+    let none: Option<u64> = .None
+    let last = none
+    let fallback = none
+    let ready = none
+    let terminal = none
+    let tail = none
+    for i in 0..rows.len() {
+        let event = crew.lane_core.text(rows[i], "event") ?? ""
+        let stateless = crew.journal_order.stateless(rows, i)
+        let superseded = crew.journal_order.superseded_return(rows, i)
+        if !stateless && !superseded { last = .Some(i) }
+        if event != "ci-progress" && event != "start-locator" && event != "closeout-checkpoint" && event != "base-proof-discard" && !crew.journal_order.base_ci_check(rows[i]) { fallback = .Some(i) }
+        if !stateless && event != "finish-decision" { tail = .Some(i) }
+        if event == "finish-ready" { ready = .Some(i) }
+        if event == "finish-ready" || (event == "finish-decision" && !superseded) { terminal = .Some(i) }
+    }
+    if last is .None { last = fallback }
+    // `crew finish --accept` appends a `pr` row then a `finish-decision` row, and a returned finish can
+    // start or stop before its parent records the decision.
+    if last is .Some(at) {
+        if crew.lane_core.is(rows[at], "event", "finish-decision") {
+            if tail is .Some(t) {
+                let after_ready = if ready is .Some(r) { t > r } else { true }
+                if (published(rows[t]) && after_ready)
+                    || (crew.lane_core.is(rows[at], "choice", "return") && ready is .Some(_) && after_ready) {
+                    last = .Some(t)
+                }
+            }
+        }
+    }
+    let .Some(at) = last else { return State { last, status: "unknown", reason: .None, running: false } }
+    let row = rows[at].clone()
+    let out = State { last, status: "unknown", reason: .None, running: false }
+    if terminal is .Some(t) {
+        if crew.lane_core.is(rows[t], "event", "finish-ready") && !(stopped_row(row) && at > t) {
+            let overtaken = false
+            for i in t + 1..rows.len() {
+                if published(rows[i]) && crew.lane_core.is(rows[i], "actor", "operator") { overtaken = true }
+                if crew.journal_order.superseded_return(rows, i) {
+                    if crew.lane_core.safe_uint(rows[i], "launchedAt") is .Some(launched) {
+                        if launched > t { overtaken = true }
+                    }
+                }
+            }
+            if !overtaken {
+                out.status = "ready-for-operator"
+                return out
+            }
+        }
+        if crew.lane_core.is(rows[t], "choice", "abandon") {
+            out.status = "abandoned"
+            return out
+        }
+        if crew.lane_core.is(rows[t], "choice", "return") {
+            let from = if ready is .Some(r) { r + 1 } else { t + 1 }
+            let resumed = false
+            for i in from..rows.len() {
+                if crew.lane_core.is(rows[i], "event", "stage-start") || stopped_row(rows[i]) { resumed = true }
+            }
+            if !resumed {
+                out.status = "returned"
+                return out
+            }
+        }
+    }
+    if crew.lane_core.is(row, "event", "verdict") {
+        let status = crew.lane_core.non_empty(row, "status")
+        out.reason = if status is .None { .Some("final verdict records no status") } else { crew.lane_core.text(row, "reason") }
+        out.status = status ?? "unknown"
+        out.running = out.status == "reviewed"
+    } else if published(row) && !(if row.get_view("awaitingCi") is .Some(flag) { flag.as_bool() == .Some(true) } else { false }) {
+        out.status = "done"
+    } else {
+        out.status = "running"
+        out.running = true
+    }
+    out
+}
+
+/// The summary and question of a stop.
+fn stop_details(mut run: Run, row: std.json.Value) {
+    let .Some(observation) = row.get_view("observation") else { return }
+    run.stop_question = crew.lane_core.non_empty(observation.to_owned(), "question")
+    let envelope = if observation.get_view("lead") is .Some(lead) && lead.is_object() {
+        lead.to_owned()
+    } else if observation.get_view("envelope") is .Some(found) {
+        found.to_owned()
+    } else {
+        return
+    }
+    run.stop_summary = crew.lane_core.non_empty(envelope, "summary")
+}
+
+/// The guidance for a lane stopped on an overlap whose holders it was chained behind.
+fn chain_guidance(rows: Vec<std.json.Value>, stop: u64) -> Option<str> {
+    let i = rows.len()
+    while i > stop + 1 {
+        i -= 1
+        if !crew.lane_core.is(rows[i], "event", "lane-overlap-decision") || crew.lane_core.safe_uint(rows[i], "stopAt") != .Some(stop) { continue }
+        if !crew.lane_core.is(rows[i], "choice", "chain") { return .None }
+        let at = if crew.lane_core.row_time(rows[i]) is .Some(time) { " at $time" } else { "" }
+        return .Some("Chain recorded$at; after the holders merge, return with ordinary guidance.")
+    }
+    .None
+}
+
+fn run_link(link: str) -> bool {
+    if !link.starts_with("https://github.com/") { return false }
+    let tail = link[19..link.len()].clone()
+    let parts = tail.split("/")
+    if parts.len() != 5 || parts[2] != "actions" || parts[3] != "runs" || positive_digits(parts[4].clone()) == false { return false }
+    for i in 0..2 {
+        let part = parts[i].clone()
+        if part.is_empty() { return false }
+        for j in 0..part.len() {
+            let b = part.byte(j)
+            if !(std.text.is_ascii_alnum(b) || b == '_' || b == '.' || b == '-') { return false }
+        }
+    }
+    true
+}
+
+fn positive_digits(s: str) -> bool {
+    if s.is_empty() || s.starts_with("0") { return false }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+fn add_link(mut links: Vec<str>, v: std.json.Value) {
+    let .Some(link) = crew.lane_core.text(v, "baseLink") else { return }
+    if run_link(link) && !links.contains(link) { links.push(link.clone()) }
+}
+
+/// The base branch runs a `ci-base-red` stop names.
+fn base_red_links(rows: Vec<std.json.Value>, last: u64) -> Vec<str> {
+    let links: Vec<str> = []
+    if !crew.lane_core.is(rows[last], "event", "verdict") { return links }
+    let .Some(found) = rows[last].get_view("observation") else { return links }
+    let observation = found.to_owned()
+    add_link(mut links, observation)
+    let .Some(head) = crew.lane_core.non_empty(observation, "head") else { return links }
+    // The other matches from this wait, not from earlier waits on the same head.
+    let i = last
+    while i > 0 {
+        i -= 1
+        let row = rows[i].clone()
+        if !crew.lane_core.is(row, "stage", "ci") { continue }
+        if crew.lane_core.is(row, "event", "stage-start") { break }
+        if !crew.lane_core.is(row, "event", "check") || !crew.lane_core.is(row, "check", "ci") { continue }
+        let action = if row.get_view("action") is .Some(a) { a.to_owned() } else { std.json.Value.Null }
+        if action.is_null() || action.as_str() == .Some("wait") { break }
+        if action.as_str() == .Some("base-comparison") && crew.lane_core.is(row, "head", head) {
+            if row.get_view("result") is .Some(result) {
+                let value = result.to_owned()
+                if crew.lane_core.is(value, "reason", "ci-base-red") && crew.lane_core.is(value, "comparison", "same") { add_link(mut links, value) }
+            }
+        }
+    }
+    links
+}
+
+/// The innermost stage still open, else the last one a row named.
+fn latest_stage(rows: Vec<std.json.Value>) -> Option<str> {
+    let open: Vec<str> = []
+    let latest: Option<str> = .None
+    for row in rows {
+        if crew.lane_core.is(row, "event", "start-locator") || crew.journal_order.base_ci_check(row) { continue }
+        let .Some(stage) = crew.lane_core.non_empty(row, "stage") else { continue }
+        if !crew.lane_core.is(row, "event", "ci-progress") { latest = .Some(stage.clone()) }
+        if crew.lane_core.is(row, "event", "stage-start") {
+            open.push(stage.clone())
+        } else if crew.lane_core.is(row, "event", "stage-end") {
+            let i = open.len()
+            while i > 0 {
+                i -= 1
+                if open[i] == stage {
+                    let _ = std.Vec.remove(mut open, i) ?? ""
+                    break
+                }
+            }
+        }
+    }
+    if open.len() > 0 { .Some(open[open.len() - 1].clone()) } else { latest }
+}
+
+fn or_null(value: Option<str>) -> std.json.Value {
+    if value is .Some(s) { .Str { value: s.clone() } } else { .Null }
+}
+
+/// What the rows say beside the lane's state.
+fn annotate(mut run: Run, rows: Vec<std.json.Value>) {
+    let base: Option<u64> = .None
+    let pr: Option<u64> = .None
+    for i in 0..rows.len() {
+        let row = rows[i].clone()
+        if crew.journal_order.base_ci_check(row) { base = .Some(i) }
+        if published(row) { pr = .Some(i) }
+        if crew.lane_core.is(row, "event", "check") && crew.lane_core.is(row, "check", "fast-check") {
+            if row.get_view("result") is .Some(result) {
+                let value = result.to_owned()
+                if crew.lane_core.is(value, "status", "unmeasured") && crew.lane_core.is(value, "reason", "timeout") { run.timed_out = true }
+            }
+        }
+        if crew.lane_core.is(row, "event", "lane-overlap-decision") && crew.lane_core.is(row, "choice", "accept") {
+            if row.get_view("mergeOrder") is .Some(order) && order.is_array() { run.merge_orders.push(order.to_owned()) }
+        }
+    }
+    if pr is .Some(i) {
+        if rows[i].get_view("pr") is .Some(found) {
+            if found.get_view("url") is .Some(url) { run.pr_url = url.to_owned() }
+        }
+    }
+    if base is .Some(i) {
+        let row = rows[i].clone()
+        let out = std.json.object()
+        out.push("state", or_null(crew.lane_core.non_empty(row, "state")))
+        out.push("reason", or_null(crew.lane_core.non_empty(row, "reason")))
+        out.push("sha", or_null(crew.lane_core.non_empty(row, "baseCommit")))
+        out.push("recorded_at", or_null(crew.lane_core.row_time(row)))
+        let overridden = if row.get_view("override") is .Some(flag) { flag.as_bool() == .Some(true) } else { false }
+        out.push("override", .Bool { value: overridden })
+        run.base_ci = std.json.ObjectBuilder.finish(move out)
+        run.base_repository = crew.lane_core.non_empty(row, "repository")
+        run.base_branch = crew.lane_core.non_empty(row, "base")
+    }
+}
+
+fn summarize(mut s: Source, found: Found) -> Run needs { std.sys.Fs, crew.run_pid.ProbeIo } {
+    let journal = crew.journal.read(found.dir)
+    let failed = journal.error is .Some(_)
+    let live = !found.archived && !failed
+    // `crew wait` reads no run into rows that carry no state.
+    let stated = !s.inbox
+    for i in 0..journal.rows.len() {
+        if !stated && !crew.journal_order.stateless(journal.rows, i) { stated = true }
+    }
+    let state = journal_state(if stated { journal.rows.clone() } else { [] })
+    let status = state.status.clone()
+    let reason = state.reason.clone()
+    let running = state.running
+    let stopped_by_row = status == "stopped"
+    if failed || state.last is .None {
+        reason = if journal.error is .Some(error) { .Some(error.clone()) } else if journal.rows.len() > 0 {
+            .Some("task journal has no state rows")
+        } else if journal.skipped > 0 {
+            .Some("task journal has no readable rows")
+        } else {
+            .Some("task journal is empty")
+        }
+    }
+    if found.archived && running {
+        status = "stopped"
+        reason = .Some("archived-without-terminal-row")
+        running = false
+    }
+    let died = false
+    if live && crew.journal_order.open_tail(journal.rows) {
+        if lane_record(found.dir) is .Some(record) { died = alive(mut s, record) == .Some(false) }
+    }
+    if died {
+        status = "stopped"
+        reason = .Some("run-died")
+        running = false
+    }
+    // A returned run can start stages before its parent records the decision.
+    let returning = false
+    if s.inbox && live && status == "ready-for-operator" && crew.journal_order.open_tail(journal.rows) {
+        for row in journal.rows {
+            if crew.lane_core.is(row, "event", "finish-ready") {
+                returning = false
+            } else if crew.lane_core.is(row, "event", "run-start") || crew.lane_core.is(row, "event", "stage-start") {
+                returning = true
+            }
+        }
+    }
+    // A launched run that died before it journaled a state row leaves the previous result standing.
+    let launched_at_work = false
+    if s.inbox && live && !running && (state.last is .Some(_) || start_locator(journal.rows, found.lane)) {
+        if lane_record(found.dir) is .Some(record) {
+            let newer_launch = true
+            if state.last is .Some(at) && status != "returned" {
+                newer_launch = false
+                if record.started_at is .Some(started) {
+                    if crew.lane_core.journal_ms(journal.rows[at]) is .Some(last_at) { newer_launch = started > last_at }
+                }
+            }
+            if newer_launch {
+                if alive(mut s, record) == .Some(false) {
+                    status = "stopped"
+                    reason = .Some("run-died")
+                    died = true
+                } else {
+                    launched_at_work = true
+                }
+            }
+        }
+    }
+    if s.inbox && live && running && never_launched(mut s, journal.rows, found) {
+        status = "unknown"
+        reason = .Some("crew start launched no run")
+        running = false
+    }
+
+    let run = blank(found.lane)
+    run.archived = found.archived
+    run.journal_error = journal.error.clone()
+    run.skipped = journal.skipped
+    run.active = running || returning || launched_at_work
+    annotate(mut run, journal.rows)
+    run.latest_stage = latest_stage(journal.rows)
+    if state.last is .Some(at) {
+        if stopped_by_row && !died { stop_details(mut run, journal.rows[at]) }
+        if status == "stopped" && reason == .Some("lane-overlap") {
+            if stopped_row(journal.rows[at]) && crew.lane_core.is(journal.rows[at], "reason", "lane-overlap") {
+                if chain_guidance(journal.rows, at) is .Some(guidance) {
+                    run.stop_summary = .Some(guidance)
+                    run.stop_question = .None
+                    run.chained = true
+                }
+            }
+        }
+        if status == "stopped" && reason == .Some("ci-base-red") { run.base_red_links = base_red_links(journal.rows, at) }
+        // A pause inside nested stages leaves the outer one unfinished; its verdict names the last one that finished.
+        if status == "stopped" && reason == .Some("paused") {
+            if crew.lane_core.text(journal.rows[at], "stage") is .Some(stage) { run.latest_stage = .Some(stage.clone()) }
+        }
+    }
+    run.status = status
+    run.reason = reason
+    run
+}
+
+fn is_invocation(name: str) -> bool {
+    if name.len() != 42 || !name.starts_with("pause-") { return false }
+    for i in 6..42 {
+        let b = name.byte(i)
+        if i == 14 || i == 19 || i == 24 || i == 29 {
+            if b != '-' { return false }
+        } else if !(std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f')) {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether a pause was asked of the invocation the live process in `run.pid` owns.
+fn pause_asked(task: str) -> bool needs { std.sys.Fs, crew.run_pid.ProbeIo } {
+    let .Some(record) = record_at(std.path.join(task, "run.pid")) else { return false }
+    if crew.run_pid.probe(record) != .Some(true) { return false }
+    for name in crew.lane_core.dirs(task) {
+        if !is_invocation(name) { continue }
+        let dir = std.path.join(task, name)
+        let .Some(owner) = crew.lane_core.read_value(std.path.join(dir, "invocation.json")) else { continue }
+        if crew.lane_core.safe_uint(owner, "pid") != .Some(record.pid) { continue }
+        return !absent(std.path.join(dir, "request"))
+    }
+    false
+}
+
+/// Not only running lanes: a resumed run is live before it journals its first stage.
+fn with_pause(s: Source, mut run: Run) needs { std.sys.Fs, crew.run_pid.ProbeIo } {
+    if run.archived { return }
+    // A live row whose copy just left is not answered from the archive.
+    if resolve_in(s, run.lane, .Some(crew.lane_core.dirs(s.archive))) is .Some(found) && !found.archived {
+        run.pause_requested = pause_asked(std.path.join(found.dir, "task"))
+    }
+}

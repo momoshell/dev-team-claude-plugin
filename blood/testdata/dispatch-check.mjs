@@ -48,19 +48,22 @@ const USAGE = [
   ['viz', '--bogus'], ['where', 'extra'], ['update', '--bogus'], ['update', '--force', '--force'],
 ]
 
+const PORTED = ['lanes', 'wait']
+
 // A node that only records that it was started.
 const trip = join(scratch, 'tripped')
 chmodSync(file(join(dir('tripwire'), 'node'), `#!/bin/sh\n: > '${trip}'\n`), 0o755)
 const noNode = { CREW_HOME: checkout, PATH: join(scratch, 'tripwire'), CREW_NO_NODE: '1' }
 
 async function main() {
-  // Usage errors are Node's own, and CREW_NO_NODE=1 refuses each verb by name.
+  // Usage errors match Node's, and CREW_NO_NODE=1 refuses by name each verb that is not in PORTED.
   assert.deepEqual([...new Set(USAGE.map(([verb]) => verb))], VERBS)
   for (const args of USAGE) {
     const node = run(process.execPath, [join(checkout, 'bin/crew.mjs'), ...args], { env: { CREW_HOME: checkout } })
     assert.equal(node.status, 2, `${args}: ${node.stderr}`)
     assert.deepEqual(run(binary, args, { env: { CREW_HOME: checkout } }), node, args.join(' '))
-    refusal(run(binary, args, { env: noNode }), 1, new RegExp(`^crew ${args[0]}: not ported`))
+    if (PORTED.includes(args[0])) assert.deepEqual(run(binary, args, { env: noNode }), node, args.join(' '))
+    else refusal(run(binary, args, { env: noNode }), 1, new RegExp(`^crew ${args[0]}: not ported`))
   }
   for (const args of [[], [''], ['boot'], ['a"b\\c\n\t\r\b\f\u0001\u001f\u007f é \u2028']]) {
     const node = run(process.execPath, [join(checkout, 'bin/crew.mjs'), ...args], { env: { CREW_HOME: checkout } })
@@ -70,6 +73,19 @@ async function main() {
     }
   }
   assert.equal(existsSync(trip), false, 'a refusal started node')
+
+  // The ported verbs read a settled lane without Node.
+  const task = dir('ported', '.crew', 'dt-one', 'one', 'task')
+  file(join(task, '..', 'crew.json'), '{"members":{"planner":{"agent":"pi"}}}')
+  file(join(task, 'lean.json'), '{"id":"one"}')
+  file(join(task, 'journal.jsonl'), '{"event":"verdict","stage":"build","status":"done"}\n')
+  for (const args of [['lanes'], ['wait', 'one']]) {
+    const env = { HOME: join(scratch, 'ported') }
+    const node = run(process.execPath, [join(checkout, 'bin/crew.mjs'), ...args], { env })
+    assert.equal(node.status, 0, String(node.stderr))
+    assert.deepEqual(run(binary, args, { env: { ...noNode, ...env } }), node, args.join(' '))
+  }
+  assert.equal(existsSync(trip), false, 'a ported verb started node')
 
   // Arguments, cwd, environment, stdin, both outputs and the exit code pass through.
   const echo = dir('echo')

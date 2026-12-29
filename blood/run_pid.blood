@@ -1,0 +1,234 @@
+/// Whether the process a lane recorded is still running, by the rules of `crew/run-pid.mjs`: alive,
+/// dead and unknown are three answers, and only signal 0 is ever sent.
+namespace crew.run_pid
+
+/// Allows for whole-second `lstart` and a delayed boot of Node.
+const START_TOLERANCE_MS: i64 = 60000
+const PS_TIMEOUT_MS: u64 = 1000
+
+/// What the platform answers about a process.
+pub service ProbeIo default ProbeIo.Live {
+    fn platform() -> std.os.Os;
+    /// The errno of sending signal 0 to `pid`, or 0 when it was accepted.
+    fn signal(pid: u64) -> i32;
+    /// The text of a proc file, or `.None` when it cannot be read.
+    fn proc(path: str) -> Option<str>;
+    /// What `ps -o lstart= -p PID` printed, or `.None` when it failed or ran out of time.
+    fn ps(pid: u64, timeout_ms: u64) -> Option<str>;
+}
+
+pub layer ProbeIo.Live: ProbeIo needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    fn platform() -> std.os.Os {
+        std.os.target()
+    }
+
+    fn signal(pid: u64) -> i32 {
+        try {
+            std.sys.Process.kill(pid, 0)?
+            0
+        } catch {
+            std.os.Errno { code } => code,
+        }
+    }
+
+    fn proc(path: str) -> Option<str> {
+        try {
+            .Some(crew.lane_core.read_lossy(path)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+    }
+
+    fn ps(pid: u64, timeout_ms: u64) -> Option<str> {
+        let cmd = std.sys.command("ps")
+        std.sys.arg(mut cmd, "-o")
+        std.sys.arg(mut cmd, "lstart=")
+        std.sys.arg(mut cmd, "-p")
+        std.sys.arg(mut cmd, "$pid")
+        let env: Vec<str> = ["LC_ALL=C", "TZ=UTC0"].to_vec()
+        for (key, value) in std.sys.Env.vars() {
+            if key != "LC_ALL" && key != "TZ" { env.push("$key=$value") }
+        }
+        cmd.env = .Some(env)
+        std.sys.timeout(mut cmd, timeout_ms * 1000000)
+        try {
+            let out = std.sys.Process.run_status(cmd)?
+            if !out.timed_out && out.status is .Code { code: 0 } { .Some(out.stdout.clone()) } else { .None }
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+    }
+}
+
+/// The Linux identity of a record: none off Linux and in older records, unknown when Linux could
+/// not read one.
+pub enum Identity {
+    Absent
+    Unknown
+    Known { boot: str, ticks: str }
+}
+
+pub struct Record {
+    pub pid: u64
+    pub started_at: Option<i64>
+    pub identity: Identity
+}
+
+fn all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+fn safe(s: str) -> Option<u64> {
+    let n = try { std.num.parse_u64(s)? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if n <= crew.lane_core.MAX_SAFE { .Some(n) } else { .None }
+}
+
+fn digit_run(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() && std.text.is_ascii_digit(text.byte(at)) {
+        at += 1
+    }
+    at
+}
+
+fn is_hex_dash(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') || b == '-') { return false }
+    }
+    true
+}
+
+/// The text of `run.pid`. A Linux suffix counts only with its newline: a short write can stop
+/// partway through the ticks.
+pub fn parse(text: str) -> Option<Record> {
+    let end = digit_run(text, 0)
+    if end == 0 { return .None }
+    let .Some(pid) = safe(text[0..end].clone()) else { return .None }
+    if pid == 0 { return .None }
+    let at = end
+    let started_at: Option<i64> = .None
+    if at + 1 < text.len() && text.byte(at) == ' ' && std.text.is_ascii_digit(text.byte(at + 1)) {
+        let stop = digit_run(text, at + 1)
+        let .Some(n) = safe(text[at + 1..stop].clone()) else { return .None }
+        started_at = .Some(n.to_i64())
+        at = stop
+        if text[at..text.len()].clone().starts_with(" rebase") { at += 7 }
+    }
+    let rest = text[at..text.len()].clone()
+    if rest == "" || rest == "\n" { return .Some(Record { pid, started_at, identity: .Absent }) }
+    if rest.starts_with(" linux=") && rest.ends_with("\n") {
+        let value = rest[7..rest.len() - 1].clone()
+        if value == "unknown" { return .Some(Record { pid, started_at, identity: .Unknown }) }
+        let parts = value.split(":")
+        if parts.len() == 2 && is_hex_dash(parts[0].clone()) && all_digits(parts[1].clone()) {
+            return .Some(Record { pid, started_at, identity: .Known { boot: parts[0].clone(), ticks: parts[1].clone() } })
+        }
+    }
+    if rest == " " || (rest.starts_with(" l") && !rest.contains("\n")) {
+        return .Some(Record { pid, started_at, identity: .Unknown })
+    }
+    .None
+}
+
+fn is_boot_id(s: str) -> bool {
+    if s.len() != 36 || !is_hex_dash(s) { return false }
+    for i in 0..s.len() {
+        if (s.byte(i) == '-') != (i == 8 || i == 13 || i == 18 || i == 23) { return false }
+    }
+    true
+}
+
+/// Whether `status` holds one `NSpid` entry: procfs and `kill` then number processes alike.
+fn one_namespace(status: str) -> bool {
+    for line in status.split("\n") {
+        if !line.starts_with("NSpid:") { continue }
+        let value = line[6..line.len()].clone()
+        if !(value.starts_with(" ") || value.starts_with("\t")) { return false }
+        let at: u64 = 0
+        while at < value.len() && (value.byte(at) == ' ' || value.byte(at) == '\t') {
+            at += 1
+        }
+        return all_digits(value[at..value.len()].clone())
+    }
+    false
+}
+
+/// Field 22 of a proc stat line. comm (field 2) may hold spaces and parentheses, so the fields are
+/// counted from the last `)`.
+fn stat_ticks(stat: str) -> Option<str> {
+    let head = digit_run(stat, 0)
+    if head == 0 || !stat[head..stat.len()].clone().starts_with(" (") { return .None }
+    let parts = stat.split(") ")
+    if parts.len() < 2 { return .None }
+    let fields = parts[parts.len() - 1].split(" ")
+    // State, 18 numbers, the ticks and at least one more field.
+    if fields.len() < 21 || fields[0].len() != 1 { return .None }
+    for i in 1..19 {
+        let field = fields[i].clone()
+        let number = if field.starts_with("-") { field[1..field.len()].clone() } else { field }
+        if !all_digits(number) { return .None }
+    }
+    if !all_digits(fields[19].clone()) { return .None }
+    .Some(fields[19].clone())
+}
+
+fn current(pid: u64) -> Identity needs { ProbeIo } {
+    let .Some(status) = ProbeIo.proc("/proc/self/status") else { return .Unknown }
+    if !one_namespace(status) { return .Unknown }
+    let .Some(boot) = ProbeIo.proc("/proc/sys/kernel/random/boot_id") else { return .Unknown }
+    let .Some(stat) = ProbeIo.proc("/proc/$pid/stat") else { return .Unknown }
+    let .Some(ticks) = stat_ticks(stat) else { return .Unknown }
+    let trimmed = boot.trim().clone()
+    if !is_boot_id(trimmed) { return .Unknown }
+    .Known { boot: trimmed, ticks }
+}
+
+/// Milliseconds since the epoch of `lstart` in the C locale and UTC, as `Mon Dec 29 10:11:12 2026`.
+fn lstart_ms(text: str) -> Option<i64> {
+    let parts: Vec<str> = []
+    for part in text.trim().split(" ") {
+        if !part.is_empty() { parts.push(part.clone()) }
+    }
+    if parts.len() != 5 || parts[1].len() != 3 { return .None }
+    let months = "JanFebMarAprMayJunJulAugSepOctNovDec"
+    let at = try { months.find(parts[1])? } catch { NotFound => return .None }
+    if at % 3 != 0 { return .None }
+    let month = at / 3 + 1
+    let day = if parts[2].len() == 1 { "0${parts[2]}" } else { parts[2].clone() }
+    let mm = if month < 10 { "0$month" } else { "$month" }
+    crew.lane_core.iso_ms("${parts[4]}-$mm-${day}T${parts[3]}Z")
+}
+
+/// `.Some(true)` alive, `.Some(false)` proven dead, `.None` unknown.
+pub fn probe(record: Record) -> Option<bool> needs { ProbeIo } {
+    // ESRCH.
+    let errno = ProbeIo.signal(record.pid)
+    if errno == 3 { return .Some(false) }
+    let alive: Option<bool> = if errno == 0 { .Some(true) } else { .None }
+    let linux = ProbeIo.platform() is .Linux
+    if linux && !(record.identity is .Absent) {
+        let .Known { boot, ticks } = record.identity.clone() else { return .None }
+        if !is_boot_id(boot) || !all_digits(ticks) { return .None }
+        return match current(record.pid) {
+            .Known { boot: now_boot, ticks: now_ticks } => if now_boot == boot && now_ticks == ticks { alive } else { .Some(false) },
+            _ => .None,
+        }
+    }
+    if record.started_at is .Some(started) {
+        let .Some(out) = ProbeIo.ps(record.pid, PS_TIMEOUT_MS) else { return .None }
+        let .Some(start) = lstart_ms(out) else { return .None }
+        let apart = if start > started { start - started } else { started - start }
+        // A Linux host that slept moves `lstart`, so a mismatch there proves nothing.
+        if apart > START_TOLERANCE_MS { return if linux { .None } else { .Some(false) } }
+    }
+    alive
+}

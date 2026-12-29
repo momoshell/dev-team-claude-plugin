@@ -1,0 +1,102 @@
+namespace crew.run_pid
+
+/// Answers from files in `dir`: `signal-PID`, `platform`, `ps`, and a proc file under its path with
+/// each `/` as `_`. A `ps` call records the time it was allowed in `ps-budget`.
+layer ProbeIo.Scripted(move dir: str): ProbeIo needs { std.sys.Fs } {
+    fn platform() -> std.os.Os {
+        let macos: std.os.Os = .MacOs
+        let linux: std.os.Os = .Linux
+        if crew.run_pid.scripted("$dir/platform") == .Some("macos") { macos } else { linux }
+    }
+
+    fn signal(pid: u64) -> i32 {
+        let code = crew.run_pid.scripted("$dir/signal-$pid") ?? "0"
+        try {
+            std.num.parse_i64(code)?.to_i32()
+        } catch {
+            std.Malformed { .. } => 0,
+            std.Overflow { .. } => 0,
+        }
+    }
+
+    fn proc(path: str) -> Option<str> {
+        crew.run_pid.scripted("$dir/${path.replace("/", "_")}")
+    }
+
+    fn ps(pid: u64, timeout_ms: u64) -> Option<str> {
+        try {
+            std.sys.write_text("$dir/ps-budget", "$timeout_ms")?
+        } catch {
+            std.sys.IoError { .. } => return .None,
+        }
+        crew.run_pid.scripted("$dir/ps")
+    }
+}
+
+fn scripted(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(crew.lane_core.read_lossy(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+const BOOT: str = "01234567-89ab-cdef-0123-456789abcdef"
+
+fn say(value: Option<bool>) -> str {
+    if value == .Some(true) { "alive" } else if value == .Some(false) { "dead" } else { "unknown" }
+}
+
+test "a pid record keeps legacy, rebase, known, unknown and short forms apart" {
+    let .Some(legacy) = parse("12\n") else { assert false }
+    assert legacy.started_at is .None && legacy.identity is .Absent
+    let .Some(rebase) = parse("12 100 rebase linux=$BOOT:7\n") else { assert false }
+    assert rebase.started_at == .Some(100) && rebase.identity is .Known
+    let .Some(unknown) = parse("12 100 linux=unknown\n") else { assert false }
+    assert unknown.identity is .Unknown
+    let .Some(short) = parse("12 100 linux=$BOOT:7") else { assert false }
+    assert short.identity is .Unknown
+    for bad in ["", "0\n", "12\nx", "12 100 linux=zz\n", "-1\n"] {
+        assert parse(bad) is .None
+    }
+}
+
+fn known(boot: str, ticks: str) -> str needs { ProbeIo } {
+    say(probe(Record { pid: 12, started_at: .None, identity: .Known { boot: boot.clone(), ticks: ticks.clone() } }))
+}
+
+test "the probe tells alive, dead and unknown apart by the platform's rules" {
+    let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
+    defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }
+    let at = std.test.TempDir.path(dir).clone()
+    provide { std.sys.SystemFs } {
+        std.sys.write_text("$at/_proc_self_status", "Name:\tx\nNSpid:\t12\n")?
+        std.sys.write_text("$at/_proc_sys_kernel_random_boot_id", "$BOOT\n")?
+        std.sys.write_text("$at/_proc_12_stat", "12 (a) b) S 1 1 1 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 1 0 777 100 1\n")?
+        provide { ProbeIo.Scripted(at.clone()) } {
+            assert known(BOOT, "777") == "alive"
+            assert known(BOOT, "778") == "dead"
+            assert known("11111111-89ab-cdef-0123-456789abcdef", "777") == "dead"
+            assert say(probe(Record { pid: 12, started_at: .None, identity: .Unknown })) == "unknown"
+            std.sys.write_text("$at/_proc_self_status", "NSpid:\t12\t1\n")?
+            assert known(BOOT, "777") == "unknown"
+            std.sys.write_text("$at/signal-12", "1")?
+            assert say(probe(Record { pid: 12, started_at: .None, identity: .Absent })) == "unknown"
+            std.sys.write_text("$at/signal-12", "3")?
+            assert known(BOOT, "777") == "dead"
+            std.sys.write_text("$at/signal-12", "0")?
+
+            // `ps` that fails or runs out of time proves nothing.
+            let timed = Record { pid: 12, started_at: .Some(1798538400000), identity: .Absent }
+            assert say(probe(timed)) == "unknown"
+            assert std.sys.Fs.read_text("$at/ps-budget")? == "1000"
+            std.sys.write_text("$at/ps", "Tue Dec 29 10:01:00 2026\n")?
+            assert say(probe(timed)) == "alive"
+            let late = Record { pid: 12, started_at: .Some(1798538399999), identity: .Absent }
+            assert say(probe(late)) == "unknown"
+            std.sys.write_text("$at/platform", "macos")?
+            assert say(probe(timed)) == "alive"
+            assert say(probe(late)) == "dead"
+        }
+    }
+}

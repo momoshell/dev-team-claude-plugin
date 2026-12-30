@@ -1061,12 +1061,12 @@ fn proved(rows: Vec<TestRow>) -> Outcome {
 }
 
 /// The PR's lines for every test proved in the lane, as Node's: `current` are the keys the last
-/// build's proof proved. `none` stands where no test was ever proved.
-pub fn described(proved: Vec<(str, str)>, current: Vec<str>, none: str) -> Vec<str> {
+/// build's proof proved, each `green_on`. `none` stands where no test was ever proved.
+pub fn described(proved: Vec<(str, str)>, current: Vec<str>, none: str, green_on: str) -> Vec<str> {
     if proved.len() == 0 { return [none.clone()].to_vec() }
     let out: Vec<str> = []
     for (key, line) in proved {
-        out.push("$line${if current.contains(key) { "the build." } else { "an earlier build turn; the last build turn did not name it." }}")
+        out.push(if current.contains(key) { "$line$green_on" } else { "${line}an earlier build turn; the last build turn did not name it." })
     }
     out
 }

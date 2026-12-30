@@ -93,6 +93,9 @@ pub fn Ledger.repeats(mut l: Ledger, role: str, envelope: std.json.Value) -> boo
     false
 }
 
+/// What a builder that is not finished and names no plan gap hears next.
+pub const CONTINUE: str = "Your insufficient names no plan gap in details.gap and your turn changed the worktree: continue the same plan until its tasks are done, or return insufficient naming the gap in details.gap."
+
 fn at(v: std.json.Value, key: str) -> std.json.Value {
     crew.seat_value.at(v, key)
 }

@@ -39,7 +39,7 @@ pub struct Reviews {
     pub reviewed: str = ""
     /// The last complete reviewer snapshot.
     pub snapshot: Option<crew.review_continuity.Snapshot> = .None
-    /// Set by a base move (#2968): the next review is told what changed in the lane since.
+    /// Set by a base move: the next review is told what changed in the lane since.
     pub after_move: bool = false
     pub reserve_spent: bool = false
     /// The reserve round has not run. Its base is empty when the round before left paths unread.
@@ -64,6 +64,11 @@ pub struct Input {
     pub report: std.json.Value
     /// The base the lane's commits are read against.
     pub base: str
+    /// The review follows a publication recheck or a CI repair, and spends no round.
+    pub free: bool = false
+    /// It follows a recheck: nothing but `recheck`, its measured scope, narrows it.
+    pub rechecking: bool = false
+    pub recheck: std.json.Value = .Null
 }
 
 pub enum Outcome {
@@ -109,7 +114,7 @@ fn strings(all: Vec<str>) -> std.json.Value {
 }
 
 /// A Git command as Node journals a check, with the output `crew finish` reads.
-fn evidence(ran: crew.checks.Run) -> std.json.Value {
+pub fn evidence(ran: crew.checks.Run) -> std.json.Value {
     let code: std.json.Value = if ran.code is .Some(c) { std.json.Value.from_i64(c.to_i64()) } else { .Null }
     let from = if ran.stderr.len() > 2000 { ran.stderr.len() - 2000 } else { 0 }
     while !ran.stderr.is_char_boundary(from) { from += 1 }
@@ -443,6 +448,30 @@ fn copy_files(files: Option<Vec<str>>) -> Option<Vec<str>> {
     .None
 }
 
+/// No earlier pass is reused, and no earlier tech-lead review narrows the next one.
+pub fn Reviews.drop_passes(mut s: Reviews) {
+    s.reviewer.passed = ""
+    s.tech.passed = ""
+    s.tech.tree = ""
+}
+
+/// The base moved under the build: the next reviewer turn reads what changed in the lane since.
+pub fn Reviews.moved(mut s: Reviews) {
+    s.drop_passes()
+    s.reviewed = ""
+    s.reserve_base = ""
+    s.after_move = true
+}
+
+/// Every must-fix the last reviews left, then the open points.
+pub fn pending(s: Reviews) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for one in s.reviewer.findings { if text(one, "severity") == "must-fix" { out.push(one.clone()) } }
+    for one in s.tech.findings { if text(one, "severity") == "must-fix" { out.push(one.clone()) } }
+    for one in open_findings(s) { out.push(one.clone()) }
+    out
+}
+
 fn without(points: Vec<Point>, role: str, ids: Vec<str>) -> Vec<Point> {
     let out: Vec<Point> = []
     for p in points {
@@ -600,7 +629,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         shown.push(text(finding, "id"))
     }
     for p in s.open { if p.role == role && !shown.contains(text(p.finding, "id")) { feedback.push(p.finding.clone()) } }
-    while ledger.bound(role).spent() {
+    while !input.free && ledger.bound(role).spent() {
         let last = if second { s.tech.envelope.clone() } else { s.reviewer.envelope.clone() }
         let held = crew.lead.Held { role: role.clone(), reason: "round-bound", last, reviewer: copied_items(s.reviewer.findings), tech: copied_items(s.tech.findings) }
         match crew.lead.consult(mut lane, mut ledger, held, feedback, false, input.plan_path)? {
@@ -609,12 +638,12 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
             .Accept => { crew.lead.widen(mut ledger, role) },
         }
     }
-    ledger.take(role)
-    let reserve = !second && s.reserve_pending
+    if !input.free { ledger.take(role) }
+    let reserve = !second && s.reserve_pending && !input.free
     let common: Vec<(str, std.json.Value)> = [("brief", string(text(lane.spec, "brief"))), ("planPath", string(input.plan_path)), ("changedPaths", strings(input.changed)), ("builderReport", input.report.clone())].to_vec()
     let current = crew.review_continuity.Snapshot { base: input.base.clone(), tree: tree.clone() }
     let fix_only = reserve && !s.reserve_base.is_empty()
-    let narrowed = if second { "" } else if fix_only { s.reserve_base.clone() } else { s.reviewed.clone() }
+    let narrowed = if second || input.rechecking { "" } else if fix_only { s.reserve_base.clone() } else { s.reviewed.clone() }
     let continuity: std.json.Value = .Null
     let measured: Option<Vec<crew.review_continuity.Stat>> = .None
     if !second && s.after_move {
@@ -636,7 +665,8 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
     } else if !narrowed.is_empty() {
         common.push((if fix_only { "reserveReview" } else { "deltaReview" }, object([("baseTree", string(narrowed))].to_vec())))
     }
-    if second && !s.tech.tree.is_empty() && s.tech.base == input.base {
+    if !input.recheck.is_null() && continuity.is_null() { common.push(("recheckReview", input.recheck.clone())) }
+    if second && !input.rechecking && !s.tech.tree.is_empty() && s.tech.base == input.base {
         common.push(("techLeadChangeReview", object([("baseTree", string(s.tech.tree))].to_vec())))
     }
     let parts: Vec<Part> = []
@@ -704,7 +734,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
             s.reserve_pending = false
             s.reserve_base = ""
             if !pass { s.bound = object([("role", string(role)), ("reason", string("round-bound")), ("envelope", got.envelope.clone()), ("findings", list(s.reviewer.findings))].to_vec()) }
-        } else if !pass && !s.reserve_spent && ledger.reviewer.spent() {
+        } else if !pass && !input.free && !s.reserve_spent && ledger.reviewer.spent() {
             s.reserve_spent = true
             s.reserve_pending = true
             s.reserve_base = if covered { tree.clone() } else { "" }

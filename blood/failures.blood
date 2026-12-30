@@ -257,7 +257,8 @@ fn first(all: Vec<str>, max: u64) -> Vec<str> {
 }
 
 /// What one run printed, its standard output then its standard error.
-pub fn of(stdout: str, stderr: str) -> Failures {
+/// `max` bounds the names listed; the rest are counted.
+pub fn of(stdout: str, stderr: str, max: u64 = LIST_MAX) -> Failures {
     let between = if !stdout.is_empty() && !stderr.is_empty() && !stdout.ends_with("\n") { "\n" } else { "" }
     let out = "$stdout$between$stderr"
     let found = Found { tests: [], files: [], seen_tests: Set.new(), seen_files: Set.new() }
@@ -274,9 +275,9 @@ pub fn of(stdout: str, stderr: str) -> Failures {
     let kept: Vec<str> = []
     if !ended.is_empty() { kept.push(ended) }
     Failures {
-        tests: first(found.tests, LIST_MAX), files: first(found.files, LIST_MAX),
-        tests_omitted: if found.tests.len() > LIST_MAX { found.tests.len() - LIST_MAX } else { 0 },
-        files_omitted: if found.files.len() > LIST_MAX { found.files.len() - LIST_MAX } else { 0 },
+        tests: first(found.tests, max), files: first(found.files, max),
+        tests_omitted: if found.tests.len() > max { found.tests.len() - max } else { 0 },
+        files_omitted: if found.files.len() > max { found.files.len() - max } else { 0 },
         tail: kept,
     }
 }

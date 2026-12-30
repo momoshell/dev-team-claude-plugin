@@ -26,9 +26,11 @@ fn after(stage: Stage) -> Option<Stage> {
         .Plan => .Some(.BaseFetch),
         .BaseFetch => .Some(.BaseRebase),
         .BaseRebase => .Some(.Build),
-        .Build => .Some(.FastCheck),
+        .Build => .Some(.Refresh),
+        .Refresh => .Some(.FastCheck),
         .FastCheck => .Some(.Proof),
-        .Proof => .Some(.Suite),
+        .Proof => .Some(.Predict),
+        .Predict => .Some(.Suite),
         .Suite => .Some(.Review),
         .Review => .Some(.SecondReview),
         .SecondReview => .Some(.OutwardCheck),
@@ -43,12 +45,25 @@ fn after(stage: Stage) -> Option<Stage> {
 }
 
 fn may_rework(stage: Stage) -> bool {
+    // A conflict turn that ends in a plan gap leaves the moved build to the builder.
+    if stage == .Refresh || stage == .Predict || stage == .Rebase { return true }
     stage == .Build || stage == .FastCheck || stage == .Proof || stage == .Suite || stage == .Review || stage == .SecondReview
 }
 
-/// The steps that are not ported can only pass.
+/// A moved base sends the lane back to its checks, from the prediction and the recheck only; a red
+/// required check sends it back to the builder. A publication recheck does not repeat the fast checks.
+fn again(stage: Stage) -> Option<Stage> {
+    match stage {
+        .Predict => .Some(.FastCheck),
+        .Recheck => .Some(.Proof),
+        .Ci => .Some(.Build),
+        _ => .None,
+    }
+}
+
+/// The step that is not ported can only pass.
 fn passes_only(stage: Stage) -> bool {
-    stage == .OutwardCheck || stage == .Recheck || stage == .Ci
+    stage == .OutwardCheck
 }
 
 /// Whether passing every remaining stage from `from` ends the run.
@@ -74,14 +89,22 @@ fn goto(s: Rules, stage: Stage) -> Rules {
     n
 }
 
-/// The plan, the build and the check ahead of the suite can raise the tier. A mechanical lane has no
-/// plan stage, and a raise ahead of its suite discards the build, so another build follows.
+/// The plan, the build, a conflict turn and the check ahead of the suite can raise the tier. A
+/// mechanical lane has no plan stage.
 fn raises(s: Rules) -> Vec<Tier> {
+    let conflict = s.at == .Refresh || s.at == .Predict || s.at == .Rebase
     match s.tier {
         .Judge => [],
-        .Build => if s.at == .Plan || s.at == .Build || s.at == .Suite { [Tier.Judge].to_vec() } else { [] },
-        .Mechanical => if s.at == .Build { [Tier.Build, Tier.Judge].to_vec() } else if s.at == .Suite { [Tier.Judge].to_vec() } else { [] },
+        .Build => if s.at == .Plan || s.at == .Build || conflict { [Tier.Judge].to_vec() } else { [] },
+        .Mechanical => if s.at == .Build || conflict { [Tier.Build, Tier.Judge].to_vec() } else { [] },
     }
+}
+
+/// Whether a raised lane may go on without another build. A mechanical one raised ahead of its suite
+/// is built again, and a commit is always reviewed again at its new tier (`crew.recheck.route`), which
+/// the dispatcher cannot see.
+fn passes_raised(s: Rules) -> bool {
+    s.at != .Rebase && (s.tier != .Mechanical || s.at != .Predict)
 }
 
 struct Lane { tier: Tier, rows: Vec<Row> }
@@ -98,8 +121,9 @@ impl verify.Model<Rules, Act> for Lane {
         out.push(Act { event: .Passed, raise: .None })
         if may_rework(s.at) { out.push(Act { event: .Rework, raise: .None }) }
         if !passes_only(s.at) { out.push(Act { event: .Failed { why: .RunnerThrew }, raise: .None }) }
+        if again(s.at) is .Some(_) { out.push(Act { event: .Again, raise: .None }) }
         for tier in raises(s) {
-            if s.tier != .Mechanical || s.at != .Suite { out.push(Act { event: .Passed, raise: .Some(tier) }) }
+            if passes_raised(s) { out.push(Act { event: .Passed, raise: .Some(tier) }) }
             if may_rework(s.at) { out.push(Act { event: .Rework, raise: .Some(tier) }) }
         }
     }
@@ -142,6 +166,15 @@ impl verify.Model<Rules, Act> for Lane {
                 }
                 .Some(goto(s, .Build))
             },
+            .Again => {
+                let .Some(stage) = again(s.at) else { return .None }
+                let n = s
+                // The build sits on another base, or is replaced: every seat reads it again.
+                n.passed = 0
+                n.second = 0
+                n.committed = 0
+                .Some(goto(n, stage))
+            },
             .Failed { why } => {
                 if passes_only(s.at) { return .None }
                 let n = s
@@ -182,10 +215,10 @@ fn disagreement(tier: Tier, rows: Vec<Row>) -> str {
         verify.Model.check(model, rule, mut broken)
         if !ends(rows, real) { return "${rule.at}: no ending is reachable" }
         if !broken.is_empty() { return "rule broken at ${rule.at}: ${verify.FailureId.text(broken[0].clone())}" }
-        let acts: Vec<Act> = [Act { event: .Passed, raise: .None }, Act { event: .Rework, raise: .None }, Act { event: .Failed { why: .RunnerThrew }, raise: .None }]
+        let acts: Vec<Act> = [Act { event: .Passed, raise: .None }, Act { event: .Rework, raise: .None }, Act { event: .Again, raise: .None }, Act { event: .Failed { why: .RunnerThrew }, raise: .None }]
         if rule.ending == .Open {
             for tier in raises(rule) {
-                acts.push(Act { event: .Passed, raise: .Some(tier) })
+                if passes_raised(rule) { acts.push(Act { event: .Passed, raise: .Some(tier) }) }
                 acts.push(Act { event: .Rework, raise: .Some(tier) })
             }
         }

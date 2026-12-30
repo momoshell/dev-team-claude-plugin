@@ -910,8 +910,8 @@ test "a proved test is named on one line, as Node names it" {
     let .Proved { measured, tests } = proved([row].to_vec()) else { assert false; return }
     assert measured == ["- proof: a.test.mjs \"says  two words\": red on the old source, green on the build"].to_vec()
     let (key, line) = tests[0]
-    assert described([(key.clone(), line.clone())].to_vec(), [key.clone()].to_vec(), "none") == ["- a.test.mjs: says  two words was red on the old source, green on the build."].to_vec()
-    assert described([(key.clone(), line.clone())].to_vec(), [], "none") == ["- a.test.mjs: says  two words was red on the old source, green on an earlier build turn; the last build turn did not name it."].to_vec()
+    assert described([(key.clone(), line.clone())].to_vec(), [key.clone()].to_vec(), "none", "the build.") == ["- a.test.mjs: says  two words was red on the old source, green on the build."].to_vec()
+    assert described([(key.clone(), line.clone())].to_vec(), [], "none", "the build.") == ["- a.test.mjs: says  two words was red on the old source, green on an earlier build turn; the last build turn did not name it."].to_vec()
 }
 
 test "a body that fails on the build too does not prove, though the old source is red" {

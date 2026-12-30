@@ -10,7 +10,7 @@ pub const DEFAULT_ROUNDS: u64 = 2
 /// build; `Fetch` and `Rebase` carry the same names after the commit.
 @derive(Copy, std.Eq, std.Hash, std.Show)
 pub enum Stage {
-    Plan, BaseFetch, BaseRebase, Build, FastCheck, Proof, Suite, Review, SecondReview, OutwardCheck,
+    Plan, BaseFetch, BaseRebase, Build, Refresh, FastCheck, Proof, Suite, Predict, Review, SecondReview, OutwardCheck,
     Commit, Fetch, Rebase, Recheck, Publish, Ci,
 }
 
@@ -21,6 +21,8 @@ pub enum Event {
     Passed
     /// The builder has to change its work.
     Rework
+    /// The base moved under the build, so its checks run again.
+    Again
     /// The lane cannot go on; the reason is one of the stage's stops.
     Failed { why: Stop }
 }
@@ -30,7 +32,9 @@ pub enum Event {
 pub enum Stop {
     LeadUnavailable, SeatUnmeasured, AuthenticationFailed, SeatEscalated, EnvelopeRefused, NoProgress,
     HeadMoved, PathsUnmeasured, DirtyWorktree, BaseRed, RebaseConflict, CommitFailed, FetchFailed,
-    PushFailed, PrFailed, RunnerThrew, RoundBound, LeadRefused, LeadEscalated,
+    PushFailed, PrFailed, RunnerThrew, NothingToCommit, RecheckBound, CiRed, CiTimeout, CiUnmeasured,
+    CiNoRequiredChecks, CiBaseRed, RoundBound, ProofUnproven,
+    LeadRefused, LeadEscalated, RaiseNeedsPlan,
     /// A proof or a suite that could not be measured, under its own reason.
     Timeout, SpawnError, CleanupUnproven, OutputLimit, Signalled, Cancelled, InvalidInput, ExitNonzero,
     ProofTimeout, BaseBuildUnmeasured, BaseReportMalformed, SetupFailed, InvalidProjectConfig, NotOnboarded,
@@ -55,9 +59,18 @@ pub fn Stop.reason(why: Stop) -> str {
         .PushFailed => "push-unmeasured",
         .PrFailed => "pr-unmeasured",
         .RunnerThrew => "runner-threw",
+        .NothingToCommit => "nothing-to-commit",
+        .ProofUnproven => "proof-unproven",
+        .RecheckBound => "recheck-bound",
+        .CiRed => "ci-red",
+        .CiTimeout => "ci-timeout",
+        .CiUnmeasured => "ci-unmeasured",
+        .CiNoRequiredChecks => "ci-no-required-checks",
+        .CiBaseRed => "ci-base-red",
         .RoundBound => "round-bound",
         .LeadRefused => "lead-refused",
         .LeadEscalated => "lead-escalated",
+        .RaiseNeedsPlan => "raise-needs-plan",
         .Timeout => "timeout",
         .SpawnError => "spawn-error",
         .CleanupUnproven => "cleanup-unproven",
@@ -97,7 +110,7 @@ pub fn proof_stop(reason: str) -> Stop {
 fn proof_row() -> Row {
     let stops = proof_stops()
     for stop in [Stop.BaseRed, Stop.NoProgress, Stop.RunnerThrew] { stops.push(stop) }
-    row(.Proof, "proof", .Some(.Suite), .Some(.Build), stops)
+    row(.Proof, "proof", .Some(.Predict), .Some(.Build), stops)
 }
 
 /// One row of the stage table.
@@ -112,10 +125,19 @@ pub struct Row {
     pub stops: Vec<Stop>
     /// False for a step that is not ported: it says so and passes.
     pub ported: bool
+    /// Where the checks run again; `.None` when the stage cannot ask for that.
+    pub again: Option<Stage> = .None
+    /// True for a step that writes its own journal rows, under Node's names, and no stage rows.
+    pub silent: bool = false
 }
 
 fn row(stage: Stage, name: str, next: Option<Stage>, rework: Option<Stage>, stops: Vec<Stop>) -> Row {
     Row { stage, name: name.clone(), next, rework, stops: stops.clone(), ported: true }
+}
+
+/// A step that writes its own rows, after which the lane may go back to its checks.
+fn moving(stage: Stage, name: str, next: Option<Stage>, rework: Option<Stage>, again: Option<Stage>, stops: Vec<Stop>) -> Row {
+    Row { stage, name: name.clone(), next, rework, stops: stops.clone(), ported: true, again, silent: true }
 }
 
 fn unported(stage: Stage, name: str, next: Option<Stage>) -> Row {
@@ -128,25 +150,48 @@ fn seat_stops(more: Vec<Stop>) -> Vec<Stop> {
     out
 }
 
+/// What can stop a step in which the builder, the lead and the planner may each take a turn.
+fn turn_stops(more: Vec<Stop>) -> Vec<Stop> {
+    let out = seat_stops([.HeadMoved, .PathsUnmeasured, .DirtyWorktree, .RoundBound, .LaneOverlap, .RaiseNeedsPlan, .Timeout, .SpawnError, .CleanupUnproven, .OutputLimit, .Signalled, .Cancelled, .ExitNonzero])
+    for stop in more { out.push(stop) }
+    out
+}
+
+fn recheck_stops() -> Vec<Stop> {
+    let out = suite_stops([.RecheckBound, .NothingToCommit, .ProofUnproven, .BaseRed, .DirtyWorktree, .RunnerThrew])
+    for stop in proof_stops() { out.push(stop) }
+    out
+}
+
+/// The stops of a suite run, which the recheck of a mechanical lane takes too.
+fn suite_stops(more: Vec<Stop>) -> Vec<Stop> {
+    let out: Vec<Stop> = [.Timeout, .SpawnError, .CleanupUnproven, .OutputLimit, .Signalled, .Cancelled, .InvalidInput, .SuiteLockTimeout, .SuiteLockUnavailable, .ExitNonzero, .RedAfterEnvironmentRerun, .RunnerThrew]
+    for stop in more { out.push(stop) }
+    out
+}
+
 /// The stage table.
 pub fn table() -> Vec<Row> {
+    let on_move: Vec<Stop> = turn_stops([.FetchFailed, .RebaseConflict, .CommitFailed, .NothingToCommit])
     [
         row(.Plan, "plan", .Some(.BaseFetch), .None, seat_stops([.LaneOverlap])),
         row(.BaseFetch, "fetch", .Some(.BaseRebase), .None, [.FetchFailed, .RunnerThrew]),
         row(.BaseRebase, "rebase", .Some(.Build), .None, [.FetchFailed, .RebaseConflict, .DirtyWorktree, .RunnerThrew]),
-        row(.Build, "build", .Some(.FastCheck), .Some(.Build), seat_stops([.HeadMoved, .PathsUnmeasured, .DirtyWorktree, .RoundBound, .LaneOverlap, .Timeout, .SpawnError, .CleanupUnproven, .OutputLimit, .Signalled, .Cancelled, .ExitNonzero])),
+        row(.Build, "build", .Some(.Refresh), .Some(.Build), turn_stops([])),
+        moving(.Refresh, "refresh", .Some(.FastCheck), .Some(.Build), .None, on_move),
         row(.FastCheck, "fast-check", .Some(.Proof), .Some(.Build), [.BaseRed, .NoProgress, .RunnerThrew]),
         proof_row(),
-        row(.Suite, "suite", .Some(.Review), .Some(.Build), seat_stops([.HeadMoved, .LaneOverlap, .PathsUnmeasured, .DirtyWorktree, .Timeout, .SpawnError, .CleanupUnproven, .OutputLimit, .Signalled, .Cancelled, .InvalidInput, .SuiteLockTimeout, .SuiteLockUnavailable, .ExitNonzero, .RedAfterEnvironmentRerun])),
+        moving(.Predict, "predict", .Some(.Suite), .Some(.Build), .Some(.FastCheck), on_move),
+        row(.Suite, "suite", .Some(.Review), .Some(.Build), suite_stops([.DirtyWorktree])),
         row(.Review, "review", .Some(.SecondReview), .Some(.Build), seat_stops([.PathsUnmeasured, .DirtyWorktree, .RoundBound])),
         row(.SecondReview, "second-review", .Some(.OutwardCheck), .Some(.Build), seat_stops([.PathsUnmeasured, .DirtyWorktree, .RoundBound])),
         unported(.OutwardCheck, "outward-check", .Some(.Commit)),
-        row(.Commit, "commit", .Some(.Fetch), .None, [.PathsUnmeasured, .DirtyWorktree, .CommitFailed, .RunnerThrew]),
+        row(.Commit, "commit", .Some(.Fetch), .None, [.PathsUnmeasured, .DirtyWorktree, .CommitFailed, .NothingToCommit, .RunnerThrew]),
         row(.Fetch, "fetch", .Some(.Rebase), .None, [.FetchFailed, .RunnerThrew]),
-        row(.Rebase, "rebase", .Some(.Recheck), .None, [.FetchFailed, .RebaseConflict, .DirtyWorktree, .PathsUnmeasured, .RunnerThrew]),
-        unported(.Recheck, "recheck", .Some(.Publish)),
+        row(.Rebase, "rebase", .Some(.Recheck), .Some(.Build), on_move),
+        moving(.Recheck, "recheck", .Some(.Publish), .None, .Some(.Proof), recheck_stops()),
         row(.Publish, "publish", .Some(.Ci), .None, [.PushFailed, .PrFailed, .DirtyWorktree, .RunnerThrew]),
-        unported(.Ci, "ci", .None),
+        moving(.Ci, "ci", .None, .None, .Some(.Build), [.CiRed, .CiTimeout, .CiUnmeasured, .CiNoRequiredChecks, .CiBaseRed, .RedAfterEnvironmentRerun, .DirtyWorktree, .RunnerThrew]),
     ]
 }
 
@@ -186,6 +231,11 @@ pub struct State {
     pub ending: Ending
     /// A mechanical lane's one suite repair turn is taken.
     pub repaired: bool = false
+    /// Set after a publication recheck: the review that follows spends no round.
+    pub free: bool = false
+    /// Set by a CI repair: its turn and the next review spend no round, whatever sends the build
+    /// back in between.
+    pub ci: bool = false
 }
 
 /// The first stage of a run: the plan, or on a mechanical lane the fetch.
@@ -224,6 +274,10 @@ pub fn step(rows: Vec<Row>, state: State, event: Event) -> Option<State> {
                 return .Some(State { at: .Build, tier: state.tier, owed: false, repaired: true, ending: state.ending })
             }
             if rows[at].rework is .Some(stage) { return .Some(to(state, stage, false)) }
+            .None
+        },
+        .Again => {
+            if rows[at].again is .Some(stage) { return .Some(to(state, stage, false)) }
             .None
         },
         .Failed { why } => {

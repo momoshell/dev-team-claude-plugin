@@ -487,14 +487,6 @@ pub fn owes(checks: std.json.Value) -> bool {
     false
 }
 
-/// Whether every saved test still to measure was saved with the lane at `head`.
-pub fn based_on(checks: std.json.Value, head: str) -> bool {
-    for check in crew.seat_value.items(checks) {
-        if due(check) && text(at(check, "repro"), "base") != head { return false }
-    }
-    true
-}
-
 /// `crew/proof-reporter.mjs` of the crew home.
 fn reporter() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     try {

@@ -449,7 +449,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
     // A CI repair is one turn and spends no round.
     let repair = run.ci_repairing
     run.ci_repairing = false
-    // An open-findings stage spends no round, however many turns it takes.
+    // An open-findings turn spends no round.
     let fixing = run.fixing
     run.fixing = false
     // As Node, no build follows a spent reserve: no review is left to read it.
@@ -483,9 +483,12 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         let progressed = false
         if !free && run.ledger.builder.spent() {
             progressed = run.changed && !run.ledger.refunded
+            // The retry that was to hear this is not taken, and the lead's ruling replaces it.
+            if run.asked.len() == 1 && text(run.asked[0], "id") == "escalate-no-question" { run.asked = [] }
         } else {
             if !free { run.ledger.take("builder") }
-            free = fixing
+            // Only the first attempt is free: a retry spends a round, or goes to the lead without one.
+            free = false
             run.changed = false
             run.ledger.refunded = false
             let .Some(head) = crew.publish.head(run.checkout) else { return failed(.HeadMoved) }
@@ -1572,8 +1575,9 @@ fails { std.sys.IoError } {
     let index = index_tree(run)
     let files = crew.publish.snapshot(run.checkout)
     if head is .None || index.is_empty() || files is .None { return unguarded(mut run, .PathsUnmeasured) }
-    let base = head ?? ""
-    if !crew.outward_tree.based_on(checks, base) {
+    // The tests were saved on the build's base, which a resolved conflict has since moved.
+    let base = run.start.clone()
+    if head != .Some(base.clone()) {
         run.observation = moved(base, run.checkout)
         return unguarded(mut run, .HeadMoved)
     }

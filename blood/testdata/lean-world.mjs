@@ -53,9 +53,12 @@ function act(prompt) {
     if (mode === 'outward-held' && nth === 2) return void envelope({ summary: 'nothing to do' }, 'insufficient')
     // It owes answers and gives none: the lead sends it on.
     if (mode === 'outward-lead' && nth === 2) return void envelope({ summary: 'nothing to do' }, 'insufficient')
+    if (mode === 'outward-question' && nth === 2) return void envelope({ summary: 'stuck' }, 'escalate')
     const owed = [...prompt.matchAll(/^(\{"id":"outward-item-.*)$/gm)].map((found) => JSON.parse(found[1]))
     for (const { candidate } of owed) writeFileSync(candidate, ['outward-items', 'outward-lead', 'outward-judge'].includes(mode)
       ? "import test from 'node:test'\\nimport assert from 'node:assert'\\nimport { readFileSync } from 'node:fs'\\ntest('greets', () => assert.equal(readFileSync('a.txt', 'utf8'), 'hello 2\\\\n'))\\n"
+      // Red before the fix, and green on the fix and on the base it is moved to.
+      : mode === 'outward-rebased' ? "import test from 'node:test'\\nimport assert from 'node:assert'\\nimport { readFileSync } from 'node:fs'\\ntest('greets', () => assert.match(readFileSync('a.txt', 'utf8'), /^hello (2|both)/))\\n"
       // A saved test that writes into the lane, which the guard stops.
       : mode === 'outward-touched' ? "import test from 'node:test'\\nimport { writeFileSync } from 'node:fs'\\ntest('greets', () => writeFileSync(" + JSON.stringify(work + '/stray') + ", 'x'))\\n"
       // One that is still running when the lane is told to stop.
@@ -72,7 +75,7 @@ function act(prompt) {
     }
     // The turn after the resolution names one of the two tests the build named.
     if (mode === 'proof-renamed' && prompt.includes('"rebase-resolved"')) return void envelope({ summary: 'resolved', tests: [{ file: 'a.test.mjs', title: 'greets' }], notes: 'kept both' })
-    if ((mode.startsWith('resolved') || ['late-conflict', 'proof-renamed'].includes(mode)) && onto) {
+    if ((mode.startsWith('resolved') || ['late-conflict', 'proof-renamed', 'outward-rebased'].includes(mode)) && onto) {
       spawnSync('sh', ['-c', 'git rebase ' + onto + ' || { echo hello both > a.txt && git add a.txt && GIT_EDITOR=true git rebase --continue; }'], { cwd: work })
       if (mode === 'resolved-escalate') envelope({ summary: 'stuck', question: 'which?' }, 'escalate')
       else if (['resolved-silent', 'proof-renamed'].includes(mode)) envelope({ summary: 'stuck' }, 'escalate')
@@ -83,7 +86,10 @@ function act(prompt) {
     // A conflict turn that leaves the rebase undone and asks.
     if (mode === 'conflict-escalate' && onto) return void envelope({ summary: 'stuck', question: 'which?' }, 'escalate')
     if (mode === 'lead-again' && nth <= 2) return void envelope({ summary: 'stuck', question: 'which ' + nth + '?' }, 'escalate')
-    writeFileSync(work + '/a.txt', 'hello ' + nth + '\\n')
+    // An answer without an edit: the tree is the one the first review passed.
+    if (mode !== 'outward-answered' || nth === 1) writeFileSync(work + '/a.txt', 'hello ' + nth + '\\n')
+    // The base moves in a conflict while the builder answers.
+    if (mode === 'outward-rebased' && owed.length) spawnSync('sh', ['-c', 'git clone -q -b trunk ../origin.git ../other && cd ../other && echo theirs > a.txt && git add -A && git commit -qm theirs && git push -q origin trunk'], { cwd: work })
     if (mode.startsWith('late-lock')) writeFileSync(work + '/package-lock.json', readFileSync(work + '/package-lock.json', 'utf8').replace(/^one$/m, 'ours'))
     if (mode === 'split') { mkdirSync(work + '/lib'); writeFileSync(work + '/lib/b.txt', 'b\\n') }
     if (owed.length && mode === 'outward-measured') {
@@ -119,7 +125,7 @@ function act(prompt) {
     if (mode === 'stop-returned') { ready(); return 'hold' }
   } else if (prompt.includes('Use status done for a completed report')) {
     const item = (id, kind) => ({ id, kind, location: 'a.txt:1', other: 'README.md:1', summary: 'The ' + kind + ' point. Closes #7.', fix: 'say it' })
-    envelope(mode === 'outward-held' ? { items: [item('D1', 'docs')] } : ['outward-items', 'outward-judge', 'outward-lead', 'outward-touched', 'outward-staged'].includes(mode) || mode === 'outward-signal' ? { items: [item('O1', 'reader'), item('D1', 'docs'), { id: 'bad' }] } : mode === 'outward-measured' ? { items: ['L', 'U', 'G', 'R'].map((id) => item(id, 'reader')) } : mode === 'outward-refused' ? { items: {} } : { items: [] })
+    envelope(mode === 'outward-held' ? { items: [item('D1', 'docs')] } : ['outward-items', 'outward-judge', 'outward-lead', 'outward-touched', 'outward-staged', 'outward-answered', 'outward-question', 'outward-rebased'].includes(mode) || mode === 'outward-signal' ? { items: [item('O1', 'reader'), item('D1', 'docs'), { id: 'bad' }] } : mode === 'outward-measured' ? { items: ['L', 'U', 'G', 'R'].map((id) => item(id, 'reader')) } : mode === 'outward-refused' ? { items: {} } : { items: [] })
   } else {
     if (mode === 'stray') writeFileSync(work + '/stray.txt', 'x')
     // A review that commits, and one whose change is only staged, which no snapshot shows.
@@ -372,6 +378,10 @@ const LANES = [
   ['outward-judge', null, 'planner builder reviewer tech-lead builder reviewer tech-lead', { tier: 'judge', roster: judged }],
   // A first return that changed nothing but owes answers goes to the lead, and its next turn is free too.
   ['outward-lead', null, 'planner builder reviewer builder lead builder reviewer', { roster: { overrides: { planner: seat, builder: { ...seat, rounds: 1 }, reviewer: { ...seat, rounds: 1 } } } }],
+  // Only the turn itself is free: with no round left its retry is the lead's to decide.
+  ['outward-question', 'lead-escalated', 'planner builder reviewer builder lead', { roster: { overrides: { planner: seat, builder: { ...seat, rounds: 1 }, reviewer: { ...seat, rounds: 1 } } } }],
+  ['outward-answered', null, 'planner builder reviewer builder reviewer'],
+  ['outward-rebased', null, 'planner builder reviewer builder builder reviewer'],
   ['outward-measured', null, 'planner builder reviewer builder reviewer'],
   ['outward-held', null, 'planner builder reviewer builder'],
   ['outward-cap', null, 'planner builder reviewer builder reviewer builder reviewer builder reviewer'],
@@ -507,7 +517,7 @@ for (const [mode, reason, turns, changes] of LANES) {
     continue
   }
   assert.equal(result.pr, 'https://example.invalid/pr/1')
-  assert.match(lane.git(lane.origin, 'show', 'lane:a.txt'), ['resolved', 'resolved-silent', 'late-conflict'].includes(mode) ? /^hello both$/ : /^hello \d$/)
+  assert.match(lane.git(lane.origin, 'show', 'lane:a.txt'), ['resolved', 'resolved-silent', 'late-conflict', 'outward-rebased'].includes(mode) ? /^hello both$/ : /^hello \d$/)
   // The committed tree is the one the last complete reviewer verdict read.
   const snapshot = rows.findLast((row) => row.event === 'verdict' && row.reviewerSnapshot)?.reviewerSnapshot
   const scope = rows.find((row) => row.event === 'recheck-scope' && row.review !== 'fresh')
@@ -574,6 +584,12 @@ for (const [mode, reason, turns, changes] of LANES) {
     assert.match(lane.prompt('lead', 6), /"id":"open-findings-incomplete"/, context())
     assert.match(lane.prompt('builder', 7), /"id":"open-findings-incomplete".*"id":"lead-bounce"/, context())
     assert.match(lane.prompt('builder', 7), /outward-candidate-7-1/, context())
+  } else if (mode === 'outward-answered') {
+    // The answer is reviewed although the tree already passed.
+    assert.match(lane.prompt('reviewer', 6), /"builderAnswer":\{"result":"fixed"/, context())
+    assert.equal(rows.some((row) => row.event === 'review-reused'), false, context())
+  } else if (mode === 'outward-rebased') {
+    assert.match(body, /- O1 \(reader, resolved\): /, context())
   } else if (mode === 'outward-measured') {
     assert.match(body, /- L \(reader, left: item-wrong\).*\n- U \(reader, fixed without a test: no seam\).*\n- G \(reader, not reproduced, test green before the fix\).*\n- R \(reader, reproduced, not fixed\)/, context())
   } else if (mode === 'outward-refused') {
@@ -581,7 +597,7 @@ for (const [mode, reason, turns, changes] of LANES) {
   } else if (mode === 'outward-held') {
     assert.match(body, /## Open points\n\n- outward docs: The docs point\./, context())
   } else assert.match(body, /## Outward review\n\nNo items\./, context())
-  const fixes = { 'outward-items': 1, 'outward-judge': 1, 'outward-lead': 1, 'outward-measured': 1, 'outward-held': 1, 'outward-cap': 3 }[mode] ?? 0
+  const fixes = { 'outward-items': 1, 'outward-judge': 1, 'outward-lead': 1, 'outward-measured': 1, 'outward-answered': 1, 'outward-rebased': 1, 'outward-held': 1, 'outward-cap': 3 }[mode] ?? 0
   assert.deepEqual(rows.find((row) => row.event === 'commit').openFixes, { turns: fixes, boundEnded: mode === 'outward-cap' }, context())
   assert.match(body, new RegExp(`\nOpen-findings turns: ${fixes}\\.`), context())
   assert.match(body, /Closes: #7/)

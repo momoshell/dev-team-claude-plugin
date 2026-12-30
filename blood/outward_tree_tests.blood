@@ -108,7 +108,6 @@ test "each saved test meets the checkout as setup left it, ignored files include
         let last = "{\"answer\":\"fixed\",\"repro\":{\"file\":\"fixed.sh\",\"title\":\"t\",\"artifact\":\"fixed.bin\",\"sha256\":\"$good\",\"tree\":\"$tree\",\"base\":\"$head\"}}"
         let check = "{\"answer\":\"fixed\",\"repro\":{\"file\":\"probe.sh\",\"title\":\"t\",\"artifact\":\"saved.bin\",\"sha256\":\"$digest\",\"tree\":\"$tree\",\"base\":\"$head\"}}"
         let checks = std.json.Value.parse("[$check,$check,$last]")?
-        assert based_on(checks, head) && !based_on(checks, after)
         let spec = std.json.Value.parse("{\"projectDir\":\"\",\"project\":{\"worktreeSetup\":\"sh setup.sh\",\"outwardWarmup\":\"sh warm.sh\",\"proof\":[{\"match\":\"*.sh\",\"run\":\"sh {file} {report}\"}]}}")?
         let measured = measure(checks, spec, root, repo, head, after)?
         let said = measured.checks.encode()

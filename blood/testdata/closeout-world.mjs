@@ -107,6 +107,26 @@ const SLOW = `exec perl -MFcntl -e 'pipe R, W; fcntl W, F_SETFL, O_WRONLY | O_NO
   unless ($pid = fork) { close R; open STDOUT, ">&W"; close W; exec @ARGV } close W; sleep 1; $out .= $part while sysread R, $part, 65536;
   waitpid $pid, 0; $code = $? & 127 || $? >> 8; $out =~ s/^x+//; print $out; exit $code' "$@"`
 
+// One that runs it with both outputs in one full pipe, and reads only once $SETTLED holds. When it does not hold
+// after 15 seconds, a file appears in the worktree before and after room for one more line.
+const STALLED = `exec perl -MFcntl -e 'pipe R, W; fcntl W, F_SETFL, O_WRONLY | O_NONBLOCK; 1 while syswrite W, "x" x 512;
+  fcntl W, F_SETFL, O_WRONLY if $ENV{BLOCKING}; unless ($pid = fork) { close R; open STDOUT, ">&W"; open STDERR, ">&W"; close W; exec @ARGV } close W;
+  for (1 .. 150) { last if $settled = !system $ENV{SETTLED}; select undef, undef, undef, 0.1 }
+  unless ($settled) { system "touch \\"$ENV{TREE}/early\\""; sysread R, $part, 512; sleep 2; $late = !system "touch \\"$ENV{TREE}/late\\"" }
+  $out .= $part while sysread R, $part, 65536; waitpid $pid, 0; $code = $? >> 8; $out =~ s/^x+//; print $settled ? "settled " : $late ? "late " : "waited ", $out; exit $code' "$@" 2>/dev/null`
+// Runs Blood alone: Node waits in the middle on some systems. No claim is left while the output waits, and every
+// file that was in the worktree is in the last checkpoint.
+function stalled(name, setup, args, when, expect) {
+  for (const BLOCKING of ['', '1']) {
+    build(); setup?.()
+    const SETTLED = `${when} && ! find '${laneDir}' '${archive}' -name 'finish-*' 2>/dev/null | grep -q .`
+    const result = spawnSync('sh', ['-c', STALLED, 'sh', binary, 'closeout', ...args], { cwd: scratch, env: { ...env, BLOCKING, SETTLED, TREE: tree }, encoding: 'utf8', timeout: 60000 })
+    const kept = [...result.stdout.matchAll(/checkpoint ([0-9a-f]{40}): recover/g)].map((match) => quiet(checkout, 'ls-tree', '-r', '--name-only', match[1])).at(-1) ?? ''
+    if (!existsSync(tree) && /^late/.test(result.stdout)) assert.match(kept, /^late$/m, `${name}: a file was lost`)
+    assert.match(`${result.status} ${result.stdout}`, expect, name)
+  }
+}
+
 // `setup` returns, when it starts processes, a function that reports what became of them.
 function compare(name, setup = () => {}, args = [lane], expect = null, wrap = null) {
   const seen = [[process.execPath, [crew, 'closeout']], [binary, ['closeout']]].map(([program, first]) => {
@@ -572,6 +592,18 @@ const cases = {
     }
     assert.deepEqual(compare('worktree processes', processes, [lane], /cwd only, left running/).processes, [false, false, true, true, true])
   },
+  55() {
+    // Output that has to wait does not stop the work or keep the claim.
+    stalled('stalled discard', dirty, discard, `[ -d '${archive}/dt-${lane}' ]`, /^0 settled checkpoint .*\ndiscarded/)
+    stalled('stalled plain', undefined, [lane], `[ -d '${archive}/dt-${lane}' ]`, /^0 settled closed out[^]*Open considers/)
+    const failing = then(dirty, changedAt('*"branch -D"*', `touch '${home}/failed'; exit 1`))
+    stalled('stalled failure', failing, discard, `[ -e '${home}/failed' ]`, /^1 settled checkpoint .*\ncrew closeout: .*branch -D/)
+    // A failure half way still says first what was done.
+    compare('failure half way', then(failing, () => {
+      const program = join(tree, 'ignored-node'); copyFileSync(process.execPath, program); chmodSync(program, 0o755)
+      const pid = startNode(program, ''); return () => end(pid)
+    }), discard, /^1 checkpoint .*\nstopped process .*\ncrew closeout: .*branch -D/, 'exec "$@" 2>&1')
+  },
 }
 
 const ahead = () => {
@@ -584,7 +616,7 @@ const ahead = () => {
 
 async function all() {
   // The longest first, so that none is left alone at the end.
-  const long = ['32', '53', '13', '18', '48', '28', '52', '36']
+  const long = ['32', '55', '53', '13', '18', '48', '28', '52', '36']
   const left = [...long, ...Object.keys(cases).filter((number) => !long.includes(number))], failed = []
   const next = async () => {
     for (let number; (number = left.shift());) await new Promise((done) => {

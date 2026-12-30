@@ -30,12 +30,6 @@ fn put(line: str, err: bool) -> bool needs { std.sys.Stdio, std.os.Libc } {
     true
 }
 
-fn told(line: str) -> bool needs { std.sys.Stdio, std.os.Libc } { put(line, false) }
-
-fn say(line: str) needs { std.sys.Stdio, std.os.Libc } {
-    let _ = told(line)
-}
-
 fn complain(line: str) -> bool needs { std.sys.Stdio, std.os.Libc } { put(line, true) }
 
 /// What a lane closeout works on.
@@ -52,11 +46,15 @@ struct Ctx {
     lane_ref: str
 }
 
-/// The stop claim, so that it is removed on every path.
+/// What every path must finish: the stop claim to remove, and the lines to print.
 struct Held {
     claim: str = ""
-    moved: bool = false
+    /// What was done so far. It is printed when the work is over and the claim is gone: a full pipe would
+    /// otherwise stop closeout between a checkpoint and the removal it covers.
+    lines: Vec<str> = []
 }
+
+fn Held.say(mut held: Held, line: str) { held.lines.push(line.clone()) }
 
 fn code_of(kind: std.sys.IoKind) -> str {
     crew.journal.error_code(kind)
@@ -807,13 +805,13 @@ fn prepare_archive(c: Ctx, archive: str, worktree: str, absent: bool) needs { st
     }
 }
 
-/// Takes the checkpoint of a dirty worktree and prints how to recover it, once per commit.
-fn save(c: Ctx, worktree: str, common: str, last: str) -> str
+/// Takes the checkpoint of a dirty worktree and says how to recover it, once per commit.
+fn save(c: Ctx, worktree: str, common: str, last: str, mut held: Held) -> str
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio } fails { crew.run_died.Refused } {
     let task = real_or(c.task)?
     let taken = crew.checkpoint.capture_for_closeout(common, c.lane, worktree, task, crew.checkpoint.GIT_MS)
     let .Some(saved) = taken.checkpoint else { fail refuse("cannot checkpoint dirty worktree: ${taken.reason}") }
-    if saved != last { say("checkpoint $saved: recover with git branch <name> $saved before Git collects it") }
+    if saved != last { held.say("checkpoint $saved: recover with git branch <name> $saved before Git collects it") }
     saved.clone()
 }
 
@@ -821,12 +819,12 @@ fn printable(path: str) -> str {
     crew.record_pr.flat(path)
 }
 
-fn stop_processes(worktree: str) needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, crew.run_pid.ProbeIo } {
+fn stop_processes(worktree: str, mut held: Held) needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, crew.run_pid.ProbeIo } {
     let found = crew.worktree_processes.reap(worktree)
-    for p in found.stopped { say("stopped process PID ${p.pid}: ${printable(p.path)}") }
-    for p in found.unproven { say("process PID ${p.pid}: ${printable(p.path)}: not proven stopped") }
-    for p in found.cwd_only { say("process PID ${p.pid}: cwd only, left running: ${printable(p.path)}") }
-    if !found.cwds_checked { say("working directories not checked") }
+    for p in found.stopped { held.say("stopped process PID ${p.pid}: ${printable(p.path)}") }
+    for p in found.unproven { held.say("process PID ${p.pid}: ${printable(p.path)}: not proven stopped") }
+    for p in found.cwd_only { held.say("process PID ${p.pid}: cwd only, left running: ${printable(p.path)}") }
+    if !found.cwds_checked { held.say("working directories not checked") }
 }
 
 fn delete_ref(git: Git, common: str, lane: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock } fails { crew.run_died.Refused } {
@@ -926,13 +924,12 @@ fn pr_view(c_url: str, fields: str) -> std.json.Value needs { std.sys.Fs, std.sy
     try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => { fail refuse("gh pr view returned unparseable output") } }
 }
 
-/// False when the last line could not be written.
-fn print_points(points: crew.published_points.Points, head: str, repo: Vec<str>) -> bool
+fn print_points(points: crew.published_points.Points, head: str, repo: Vec<str>, mut held: Held)
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio } {
     let h = crew.open_point_text.History { cwd: ".", repo: repo.clone(), bounds: crew.leftovers.limits(), default_head: .None, measured: false, heads: Map.new() }
     let from: Option<str> = points.head.clone()
     if from is .None && !head.is_empty() { from = .Some(head.clone()) }
-    if points.hand_finished { say("hand-finished (${crew.open_point_text.review_label(points.reviews)}; findings may have been fixed by hand)") }
+    if points.hand_finished { held.say("hand-finished (${crew.open_point_text.review_label(points.reviews)}; findings may have been fixed by hand)") }
     let considers: u64 = 0
     for point in points.findings {
         let severity = text(point.finding, "severity")
@@ -940,19 +937,18 @@ needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, 
         if !points.hand_finished && severity != "should-fix" { continue }
         let past: Option<str> = .None
         if points.hand_finished { past = .Some(crew.open_point_text.changed(mut h, from, text(point.finding, "location"))) }
-        say(crew.open_point_text.finding_line(point, past))
+        held.say(crew.open_point_text.finding_line(point, past))
     }
-    for point in points.outward { say(crew.open_point_text.outward_line(point, .None)) }
-    if points.report is .Some(report) && crew.open_point_text.report_note(report) is .Some(note) { say("Outward review: $note") }
+    for point in points.outward { held.say(crew.open_point_text.outward_line(point, .None)) }
+    if points.report is .Some(report) && crew.open_point_text.report_note(report) is .Some(note) { held.say("Outward review: $note") }
     if points.turns is .Some(turns) {
-        say("Open-findings turns: $turns.${if points.bound_ended { " The three-turn cap ended fixing." } else { "" }}")
+        held.say("Open-findings turns: $turns.${if points.bound_ended { " The three-turn cap ended fixing." } else { "" }}")
     }
-    told(if points.malformed { "Open consider count unavailable: some last review data could not be read" } else { "Open considers: $considers" })
+    held.say(if points.malformed { "Open consider count unavailable: some last review data could not be read" } else { "Open considers: $considers" })
 }
 
-/// Closes the lane and prints what was done. `home` holds `.crew` and `.crew-journal-archive`. False when
-/// the lane is closed and nobody could read the last line.
-fn close(lane: str, discard: bool, home: str, mut held: Held) -> bool
+/// Closes the lane and leaves in `held` what was done. `home` holds `.crew` and `.crew-journal-archive`.
+fn close(lane: str, discard: bool, home: str, mut held: Held)
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, crew.run_pid.ProbeIo, crew.run_died.WriteIo }
 fails { crew.run_died.Refused } {
     if !crew.lane_source.is_lane(lane) { fail refuse("lane must be a lean lane slug") }
@@ -1124,7 +1120,7 @@ fails { crew.run_died.Refused } {
 
     let check = Check { lane: lane.clone(), worktree: worktree.clone(), task: task.clone(), base: base.clone(), pr_url: pr_url.clone(), pr_number, merged: merged.clone(), shown, partial, absent, orphan: is_orphan, recover_dirty, locator_common: text(locator, "commonDir") }
     let verified = verify(git, check, receipt)?
-    if !verified.diagnostic.is_empty() { say(verified.diagnostic) }
+    if !verified.diagnostic.is_empty() { held.say(verified.diagnostic) }
     let tip = verified.tip.clone()
     if verified.behind is .Some(_) { tip = fast_forward(git, check, verified.tip)? }
 
@@ -1141,11 +1137,11 @@ fails { crew.run_died.Refused } {
     if !is_orphan { stage_mode(c, pr_url, merged)? }
 
     let saved = ""
-    if verified.force { saved = save(c, worktree, verified.common, "")? }
+    if verified.force { saved = save(c, worktree, verified.common, "", mut held)? }
     if !verified.approval.is_empty() {
         if create_private(receipt, verified.approval) is .Some(code) { fail refuse("cannot record partial closeout receipt: $code") }
     }
-    if !absent { stop_processes(worktree) }
+    if !absent { stop_processes(worktree, mut held) }
     let seats = crew.seat_reap.Reaped { stopped: [], unproven: [] }
     if !is_orphan {
         // With no crew home there is no helper: /dev/null prints no table, so on Darwin the sweep reports it unreadable.
@@ -1156,7 +1152,7 @@ fails { crew.run_died.Refused } {
         seats = crew.seat_reap.reap(dir, helper)
     }
     if verified.force {
-        saved = save(c, worktree, verified.common, saved)?
+        saved = save(c, worktree, verified.common, saved, mut held)?
         let row = "{\"event\":\"closeout-checkpoint\",\"lane\":${std.json.encode(lane)},\"at\":${crew.run_died.WriteIo.now_ms()},\"checkpoint\":\"$saved\"}"
         let before = (seen ?? "").clone()
         if read_regular(journal) != .Some(before.clone()) { fail unsaved("task journal changed") }
@@ -1185,35 +1181,34 @@ fails { crew.run_died.Refused } {
     try { std.sys.Fs.rename(lane_dir, archived)? } catch {
         std.sys.IoError { kind, .. } => { fail unmoved(lane_dir, archived, code_of(kind)) },
     }
-    held.moved = true
+    // The claim moved with the lane.
+    if !held.claim.is_empty() {
+        crew.run_died.remove_quiet(std.path.join(std.path.join(std.path.join(archived, base_name(dir)), "task"), base_name(held.claim)))
+        held.claim = ""
+    }
 
     let removal = if !absent { "removed $worktree, deleted branch $lane (was $tip)" }
         else if verified.branch == "deleted" { "worktree $worktree already absent; deleted branch $lane (was $tip)" }
         else if verified.branch == "absent" { "worktree $worktree and branch $lane already absent" }
         else { "worktree $worktree already absent; branch $lane not checked" }
-    let read = told("${if discard { "discarded" } else { "closed out" }} $lane: $removal, archived to $archived; checkpoint ref $outcome")
+    held.say("${if discard { "discarded" } else { "closed out" }} $lane: $removal, archived to $archived; checkpoint ref $outcome")
     for seat in seats.stopped {
         let unswept = if seat.unswept.is_empty() { "" } else { "; shell commands outside the seat's group were not checked and may still be running (${seat.unswept})" }
-        read = told("stopped seat ${seat.role} pgid ${seat.pgid ?? 0}$unswept")
+        held.say("stopped seat ${seat.role} pgid ${seat.pgid ?? 0}$unswept")
     }
     for seat in seats.unproven {
         let group = if seat.pgid is .Some(pgid) { " pgid ${if seat.shown.is_empty() { "$pgid" } else { seat.shown.clone() }}" } else { "" }
-        read = told("seat ${seat.role}$group: not proven stopped")
+        held.say("seat ${seat.role}$group: not proven stopped")
     }
     if !discard {
         if points is .Some(found_points) {
             let repo = if !verified.history.is_empty() { verified.history.clone() } else { verified.repo.clone() }
-            read = print_points(found_points, merged, repo)
+            print_points(found_points, merged, repo, mut held)
         } else {
             let why = if replay.is_empty() { "" } else { ": ${crew.published_points.terminal(replay)}" }
-            read = told("Open points unavailable$why")
+            held.say("Open points unavailable$why")
         }
     }
-    // The claim moved with the lane.
-    if !held.claim.is_empty() {
-        crew.run_died.remove_quiet(std.path.join(std.path.join(std.path.join(archived, base_name(dir)), "task"), base_name(held.claim)))
-    }
-    read
 }
 
 /// The verb.
@@ -1230,11 +1225,18 @@ needs { crew.run_pid.ProbeIo, crew.run_died.WriteIo, std.os.Libc, std.sys.Env, s
     }
     let held = Held {}
     let trouble = try {
-        if close(args[0], args.len() == 2, home, mut held)? { "" } else { "the lane is closed, but its output could not be written" }
+        close(args[0], args.len() == 2, home, mut held)?
+        ""
     } catch {
         crew.run_died.Refused { message } => crew.record_pr.flat(message),
     }
     if !held.claim.is_empty() { crew.run_died.remove_quiet(held.claim) }
+    for line in held.lines {
+        if !put(line, false) {
+            if trouble.is_empty() { trouble = "the lane is closed, but its output could not be written" }
+            break
+        }
+    }
     if trouble.is_empty() { return 0 }
     let _ = complain("crew closeout: $trouble")
     1

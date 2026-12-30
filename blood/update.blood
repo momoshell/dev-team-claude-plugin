@@ -434,6 +434,26 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Stoppe
     counted(home, canonical(home), [std.sys.Process.pid().to_u64(), parent_pid(host, linux)?].to_vec(), matched, images)
 }
 
+/// `busy` for a look after the first one: a hook that runs for a moment is given time to end.
+fn still_busy(host: Host, home: str) -> Vec<str>
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Stopped } {
+    let running = busy(host, home)?
+    for _ in 0..10 {
+        if running.is_empty() { break }
+        std.sys.Clock.sleep(std.time.nanos(100000000))
+        running = busy(host, home)?
+    }
+    running
+}
+
+/// Says which processes hold `update` back.
+fn held(home: str, running: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    let lines: Vec<str> = []
+    for i in 0..running.len() { lines.push("  ${running[i]}") }
+    std.sys.Stdio.eprintln("crew update: ${running.len()} process(es) run from $home; updating would change code under them:\n${std.text.join(lines, "\n")}\nStop them, or pass --force.")
+    1
+}
+
 /// `rebuildPlan`: whether `npm ci` and `viz:build` are owed.
 fn rebuild_plan(changed: Vec<str>, has_modules: bool, has_dist: bool) -> (bool, bool) {
     let install = changed.contains("package-lock.json") || changed.contains("package.json") || !has_modules
@@ -570,7 +590,7 @@ fn fresh(stem: str, target: Option<str>) -> str needs { std.sys.Fs } fails { std
 fn export(host: Host, home: str, commit: str, folder: str)
 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Stopped } {
     let own = with_var(raw(host), "GIT_INDEX_FILE", "$folder/index")
-    let quiet = ["-c", "core.hooksPath=/dev/null", "-c", "core.sparseCheckout=false"]
+    let quiet = ["-c", "core.hooksPath=/dev/null", "-c", "core.sparseCheckout=false", "-c", "core.autocrlf=false", "-c", "core.attributesFile=/dev/null"]
     for step in [["read-tree", "$commit:blood"].to_vec(), ["checkout-index", "-a", "--prefix=$folder/src/"].to_vec()] {
         let args: Vec<str> = []
         for i in 0..quiet.len() { args.push("${quiet[i]}") }
@@ -580,8 +600,8 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Stoppe
 }
 
 /// Builds `bin/crew` from the files of `commit`, in a new folder beside it: runs the binary once,
-/// then renames it and its record into place.
-fn build(host: Host, home: str, blood: str, commit: str)
+/// then renames it and its record into place, unless something started from the home meanwhile.
+fn build(host: Host, home: str, blood: str, commit: str, force: bool)
 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Stopped } {
     let binary = std.path.join(home, "bin/crew")
     let shown = "blood build crew.main"
@@ -605,6 +625,10 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Stoppe
         if broken(host, home, staged) is .Some(why) { fail stopped("$shown: the new binary does not run: $why") }
         let .Some(hash) = hash_of(staged) else { fail stopped("$shown: the new binary cannot be read") }
         std.sys.write_text("$folder/crew.commit", "$commit $hash\n")?
+        if !force {
+            let started = still_busy(host, home)?
+            if !started.is_empty() { fail stopped("${started.len()} process(es) started from $home during the build, such as ${one_line(started[0])}; bin/crew was not replaced. Run update again once they end, or pass --force.") }
+        }
         std.sys.Fs.rename(staged, binary)?
         std.sys.Fs.rename("$folder/crew.commit", "$binary.commit")?
     } catch {
@@ -686,12 +710,18 @@ fn link(host: Host, home: str) -> str needs { std.sys.Fs, std.sys.Process, crew.
         loop {
             if entry(path)? is .Some(kind) {
                 if kind != std.sys.FileKind.Symlink { return left }
-                if std.sys.Fs.read_link(path)? == target { return "" }
+                let seen = std.sys.Fs.read_link(path)?
+                if seen == target { return "" }
                 // A dangling link still names its home through the folder it points into.
                 let .Some(real) = followed(path) else { return left }
                 if !real.starts_with("${canonical(home)}/") { return left }
-                let staged = fresh("$path.${std.sys.Process.pid()}", .Some(target))?
+                let staged = fresh("$path.${std.sys.Process.pid()}", .Some(target.clone()))?
                 errdefer crew.run_died.remove_quiet(staged)
+                // Another program may have put its own link here since; that one is decided on anew.
+                if entry(path)? != .Some(std.sys.FileKind.Symlink) || std.sys.Fs.read_link(path)? != seen {
+                    crew.run_died.remove_quiet(staged)
+                    continue
+                }
                 std.sys.Fs.rename(staged, path)?
                 return ""
             }
@@ -734,18 +764,20 @@ needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, 
         return 1
     }
     let running = busy(host, home)?
-    if !running.is_empty() && !force {
-        let lines: Vec<str> = []
-        for i in 0..running.len() { lines.push("  ${running[i]}") }
-        std.sys.Stdio.eprintln("crew update: ${running.len()} process(es) run from $home; updating would change code under them:\n${std.text.join(lines, "\n")}\nStop them, or pass --force.")
-        return 1
-    }
+    if !running.is_empty() && !force { return held(home, running) }
     let _ = git(host, home, ["fetch", "--quiet", "origin"].to_vec())?
     // The toolchain is checked before the home moves, and the home moves to the commit that was
     // checked, though another fetch may move `origin/main` meanwhile.
     let target = git(host, home, ["rev-parse", "origin/main"].to_vec())?
-    let blood = fetched_toolchain(host, home, target)?
     let from = git(host, home, ["rev-parse", "HEAD"].to_vec())?
+    // The commit the home ends on: its own when that already holds `target`.
+    let ahead = git(host, home, ["rev-list", "--count", "$from..$target"].to_vec())? == "0"
+    let blood = fetched_toolchain(host, home, if ahead { from.clone() } else { target.clone() })?
+    // The fetch may have taken minutes, so what started meanwhile is looked for before the home moves.
+    if !force {
+        let started = still_busy(host, home)?
+        if !started.is_empty() { return held(home, started) }
+    }
     let _ = git_as(host, home, ["merge", "--ff-only", "--quiet", target.clone()].to_vec(), "git merge --ff-only --quiet origin/main")?
     let to = git(host, home, ["rev-parse", "HEAD"].to_vec())?
     let changed: Vec<str> = []
@@ -755,7 +787,7 @@ needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, 
     if install { npm(host, home, ["ci", "--silent"].to_vec())? }
     if viz { npm(host, home, ["run", "-s", "viz:build"].to_vec())? }
     if blood is .Some(compiler) {
-        if !current(host, home, std.path.join(home, "bin/crew"), to) { build(host, home, compiler, to)? }
+        if !current(host, home, std.path.join(home, "bin/crew"), to) { build(host, home, compiler, to, force)? }
         let _ = say(link(host, home)?)
     }
     if !running.is_empty() { let _ = say("crew update: --force used; restart the processes listed above to pick up the update\n") }

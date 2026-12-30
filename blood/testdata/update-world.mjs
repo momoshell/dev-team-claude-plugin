@@ -53,7 +53,9 @@ function world(name, files = { README: 'one\n' }) {
   git(home, 'checkout', '-qb', 'stable')
   put(home, { 'node_modules/.keep': '', 'visualizer/web/dist/index.html': '' })
   script(join(bin, 'npm'), 'echo "$*" >> "$NPM_LOG"')
-  script(join(bin, 'blood'), `if [ "$1" = --version ]; then
+  script(join(bin, 'blood'), `# What another program does meanwhile, told \$1.
+if [ -e "$MEANWHILE" ]; then . "$MEANWHILE"; fi
+if [ "$1" = --version ]; then
   # Stands in for another fetch that moves origin/main while the version is probed.
   if [ -e "$MOVE_TO" ]; then git -C "$CREW_HOME" update-ref refs/remotes/origin/main "$(cat "$MOVE_TO")"; fi
   echo "blood ${PIN} (stand-in)"; exit 0
@@ -68,7 +70,7 @@ cp "$CREW_UNDER_TEST" "$4"`)
   const env = {
     ...gitEnv, PATH: `${bin}:${process.env.PATH}`, HOME: user, CREW_HOME: home, BLOOD_BIN: join(bin, 'blood'),
     NPM_LOG: join(root, 'npm.log'), FAIL_BUILD: join(root, 'fail-build'), CREW_UNDER_TEST: binary,
-    MOVE_TO: join(root, 'move-to'), SEEN: join(root, 'seen'), FAIL_SMOKE: join(root, 'fail-smoke'), MOVE_HEAD: join(root, 'move-head'),
+    MOVE_TO: join(root, 'move-to'), SEEN: join(root, 'seen'), FAIL_SMOKE: join(root, 'fail-smoke'), MEANWHILE: join(root, 'meanwhile'), MOVE_HEAD: join(root, 'move-head'),
   }
   const push = (changes, message = 'more') => {
     put(seed, changes)
@@ -192,7 +194,7 @@ function install() {
   out = run(binary, ['update'], w)
   assert.equal(out.status, 1)
   assert.equal(out.stderr, 'crew update: blood build crew.main: boom\n')
-  assert.deepEqual(readFileSync(built), old)
+  assert.ok(readFileSync(built).equals(old), 'bin/crew changed')
   assert.equal(record(), recorded)
   assert.deepEqual(staging(), [])
   rmSync(w.env.FAIL_BUILD)
@@ -205,7 +207,7 @@ function install() {
     writeFileSync(w.env.FAIL_SMOKE, `${body}\n`)
     out = run(binary, ['update'], w)
     assert.equal(out.stderr, `crew update: blood build crew.main: the new binary does not run: where: ${why}\n`)
-    assert.deepEqual(readFileSync(built), old)
+    assert.ok(readFileSync(built).equals(old), 'bin/crew changed')
     assert.deepEqual(staging(), [])
   }
   rmSync(w.env.FAIL_SMOKE)
@@ -295,7 +297,43 @@ function install() {
   out = run(binary, ['update'], w)
   assert.equal(out.status, 0, out.stderr)
   assert.equal(record(), `${w.head()} ${hash()}\n`)
+  // The compiler it needs is the one its own commit pins.
+  put(w.home, { 'blood/package.blood': manifest('9.9.9') })
+  git(w.home, 'commit', '-qam', 'ahead with another pin')
+  out = run(binary, ['update'], w)
+  assert.match(out.stderr, /^crew update: needs Blood 9\.9\.9; found /)
   git(w.home, 'reset', '-q', '--hard', 'origin/main')
+
+  // Something starts from the home while the toolchain is probed, then while it compiles.
+  const pid = join(w.root, 'pid')
+  put(w.home, { 'idle.sh': 'sleep 30\n:\n' })
+  for (const [when, said] of [['--version', /1 process\(es\) run from ROOT\/home; updating would change code/], ['build', /1 process\(es\) started from ROOT\/home during the build, such as \d+ sh ROOT\/home\/idle\.sh; bin\/crew was not replaced/]]) {
+    w.push({ 'blood/other': `during ${when}\n` })
+    const [head, was] = [w.head(), readFileSync(built)]
+    writeFileSync(w.env.MEANWHILE, `if [ "$1" = ${when} ]; then sh "$CREW_HOME/idle.sh" > /dev/null 2>&1 & echo $! > '${pid}'; fi\n`)
+    out = run(binary, ['update'], w)
+    const started = Number(readFileSync(pid, 'utf8'))
+    assert.ok(started > 1, out.stderr)
+    process.kill(started, 'SIGKILL')
+    rmSync(w.env.MEANWHILE)
+    assert.equal(out.status, 1)
+    assert.match(out.stderr, said)
+    assert.equal(w.head() === head, when === '--version')
+    assert.ok(readFileSync(built).equals(was), 'bin/crew changed')
+    assert.deepEqual(staging(), [])
+    out = run(binary, ['update'], w)
+    assert.equal(out.status, 0, out.stderr)
+    assert.equal(record(), `${w.head()} ${hash()}\n`)
+  }
+
+  // Line endings the user asked Git for do not reach the compiler.
+  git(w.home, 'config', 'core.autocrlf', 'true')
+  w.push({ 'blood/new': 'plain\n' })
+  out = run(binary, ['update'], w)
+  assert.equal(out.status, 0, out.stderr)
+  assert.equal(seen(), listed.replace('committed', 'plain'))
+  git(w.home, 'config', '--unset', 'core.autocrlf')
+  git(w.home, 'checkout', '-q', 'blood')
 
   // A record that cannot be published after the binary was: not recorded, and built again.
   rmSync(`${built}.commit`)

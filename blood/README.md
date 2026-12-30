@@ -63,7 +63,7 @@ cd blood && blood build crew.main -o /tmp/crew-first
 CREW_HOME=.. /tmp/crew-first update
 ```
 
-`update` fast-forwards `stable` to `origin/main`, runs `npm ci` and the web build when they are owed, builds `bin/crew`, records its commit in `bin/crew.commit` and links `~/.local/bin/crew` to it. It compiles the committed files of `blood/`, exported to a new `bin/.crew-build-*` folder, so an edited or untracked file in the checkout is not built. It leaves alone a `~/.local/bin/crew` that is not a link into this checkout, such as a Node launcher script. Move that file away and run `update` again. Put `~/.local/bin` on `PATH`.
+`update` fast-forwards `stable` to `origin/main`, runs `npm ci` and the web build when they are owed, builds `bin/crew`, records its commit in `bin/crew.commit` and links `~/.local/bin/crew` to it. It compiles the committed files of `blood/`, exported to a new `bin/.crew-build-*` folder, so an edited or untracked file in the checkout is not built. It looks for processes that run from the checkout before the fetch, before the checkout moves and before `bin/crew` is replaced, and stops when it finds one, unless `--force` is given. `crew wait` and `crew inbox` do not count. It leaves alone a `~/.local/bin/crew` that is not a link into this checkout, such as a Node launcher script. Move that file away and run `update` again. Put `~/.local/bin` on `PATH`.
 
 To go back to Node, point the link at the launcher of the same checkout: `ln -sfn ~/dev-team/bin/crew.mjs ~/.local/bin/crew`. Node's `update` leaves that link alone; `bin/crew update` takes it again.
 

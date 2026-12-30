@@ -797,10 +797,12 @@ if (mine()) {
 }
 // These suites wait for the review's mark, so the review beside each has always started from the clean tree.
 const besideReview = (lane, then) => ({ suite: { command: 'sh', args: ['-c', 'touch "$1/suite.ready"; i=0; while [ ! -e "$1/review.ready" ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done; ' + then, 'sh', lane.task] } })
-// A green suite that changed the tree is not what would be committed.
+// A green suite that changed the tree is not what would be committed. The review has already passed here.
 if (mine()) {
   const lane = world('beside-dirty')
-  stopped(lane, ran(lane, besideReview(lane, 'touch made.txt')), 'dirty-worktree', 'planner builder reviewer')
+  const got = ran(lane, besideReview(lane, `i=0; while ! grep '"stage-end"' "$1/journal.jsonl" | grep -q '"stage":"review"' && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done; touch made.txt`))
+  stopped(lane, got, 'dirty-worktree', 'planner builder reviewer')
+  assert.equal(got.rows.findLast((row) => row.event === 'verdict').stage, 'suite', got.context)
 }
 // A red suite that committed moved the lane: no build, restart or review goes on from its commit.
 if (mine()) {
@@ -935,6 +937,8 @@ if (mine()) {
   const stop = rows.findLast((row) => row.event === 'verdict' && row.status === 'stopped')
   assert.equal(stop?.stage, 'second-review', context)
   assert.notEqual(stop.reason, 'runner-threw', context)
+  // What failed is still named on its own stage.
+  assert.match(rows.find((row) => row.event === 'stage-end' && row.stage === 'review').outcome.threw, /lane\.reviewer\.3\.jsonl$/, context)
 }
 // The lead turn of a spent seat fails inside the pair: the other review is still recorded.
 if (mine()) {
@@ -1455,13 +1459,14 @@ for (const how of ['meet', 'stop', 'held']) {
   assert.equal(lane.git(lane.work, 'worktree', 'list').split('\n').length, 1, how)
 }
 
-// A warmed checkout with no saved test to run is removed.
+// A review with nothing to test does not wait for the warm-up beside it, and its checkout is removed.
 if (mine()) {
   const lane = world('pr', 'warm-unused')
-  writeFileSync(join(lane.root, 'warm.sh'), 'true\n')
+  writeFileSync(join(lane.task, 'warm.mode'), 'meet')
+  writeFileSync(join(lane.root, 'warm.sh'), `: > '${join(lane.task, 'warm.ready')}'\nexec sleep 40\n`)
   const got = ran(lane, { projectDir: lane.root, project: { proof: [], outwardWarmup: 'sh {projectDir}/warm.sh' } })
   assert.equal(got.result.reason, null, got.context)
-  assert.equal(got.rows.filter((row) => row.check === 'outward-warmup').length, 1, got.context)
+  assert.deepEqual(got.rows.filter((row) => row.check === 'outward-warmup').map((row) => [row.kept, row.discardReason]), [[false, 'cancelled']], got.context)
   assert.equal(lane.git(lane.work, 'worktree', 'list').split('\n').length, 1, got.context)
 }
 

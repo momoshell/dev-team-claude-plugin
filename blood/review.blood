@@ -880,17 +880,21 @@ struct Work {
     ends: bool
 }
 
+/// The outcome of a stage whose piece failed. Another piece's stop can take the verdict, so what failed is kept here.
+pub fn threw(what: str) -> std.json.Value {
+    object([("status", string("stopped")), ("reason", string("runner-threw")), ("threw", string(what))].to_vec())
+}
+
 /// Node's `stage` writes a seat's `stage-end` row when its turn ends, whatever still runs beside it.
 fn turn_over(mut lane: crew.lean_turn.Lane, stage: str, sent: Sent) needs { std.sys.Fs, std.sys.Clock } {
-    let threw: Vec<(str, std.json.Value)> = [("status", string("stopped")), ("reason", string("runner-threw"))].to_vec()
     let outcome = match sent {
         .Came { got } => match got.stop {
             .Some(.Halt { why, .. }) => object([("status", string("stopped")), ("reason", string(why.reason()))].to_vec()),
-            .Some(_) => object(threw),
+            .Some(_) => object([("status", string("stopped")), ("reason", string("runner-threw"))].to_vec()),
             .None => object([("envelope", got.envelope.clone())].to_vec()),
         },
-        .Unseated { .. } => object(threw),
-        .Io { .. } => object(threw),
+        .Unseated { why } => threw(why),
+        .Io { path } => threw(path),
     }
     crew.lean_turn.row(mut lane, "stage-end", .Some(stage.clone()), [("outcome", outcome)].to_vec())
 }

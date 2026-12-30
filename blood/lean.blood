@@ -781,6 +781,12 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
     outward_rows(mut run, rows, .None)
 }
 
+/// Whether an outward `report` has an item the builder could answer with a test.
+fn testable(report: std.json.Value) -> bool {
+    for item in crew.seat_value.items(at(report, "items")) { if text(item, "kind") != "docs" { return true } }
+    false
+}
+
 /// The outward review's turn, with the checkout for its saved tests made ready meanwhile.
 fn warming_turn(mut run: Run, head: str, tree: str, request: std.json.Value, files: Option<Vec<str>>) -> crew.lean_turn.Turned
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
@@ -802,12 +808,12 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         }
         let listening = fork { crew.child.listen(stop, over) }
         let turned = provide { std.sys.Signals.Piece(stop, never) } { turn_beside(mut run, "outward-review", "reviewer", request, files) }
-        // A turn that stops the lane does not wait for the warm-up.
-        let halted = match turned {
-            .Came { turn } => turn.stop.is_some(),
+        // Neither a turn that stops the lane nor a review with nothing to test waits for the warm-up.
+        let unused = match turned {
+            .Came { turn } => if turn.envelope is .Some(outcome) { !testable(at(outcome, "report")) } else { true },
             _ => true,
         }
-        if halted { crew.child.raise(cancel) }
+        if unused { crew.child.raise(cancel) }
         let early = std.tasks.Task.join_ok(move warming)
         crew.child.raise(over)
         (early, turned, std.tasks.Task.join_ok(move listening))
@@ -2103,9 +2109,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         return failed(.DirtyWorktree)
     }
     // With nothing the builder could answer with a test, the warmed checkout has no use.
-    let tested = false
-    for item in crew.seat_value.items(at(run.outward, "items")) { if text(item, "kind") != "docs" { tested = true } }
-    if !tested { drop_warmed(mut run) }
+    if !testable(run.outward) { drop_warmed(mut run) }
     .Passed
 }
 
@@ -2685,7 +2689,7 @@ needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, 
             .Some(.Green { .. }) => object([("status", string("done"))].to_vec()),
             .Some(.Red { ran }) => object([("status", string(ran.status)), ("reason", string(ran.reason))].to_vec()),
             .Some(.Unmeasured { ran, .. }) => object([("status", string(ran.status)), ("reason", string(ran.reason))].to_vec()),
-            .None => object([("status", string("stopped")), ("reason", string("runner-threw"))].to_vec()),
+            .None => crew.review.threw(path),
         }
         crew.lean_turn.row(mut lane, "stage-end", .Some("suite"), [("outcome", row)].to_vec())
     }
@@ -2764,6 +2768,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
     let .Some(outcome) = tested.outcome else {
         // As Node, the review's stop is taken ahead of the suite's failure.
         if event is .Failed { .. } && !spent { return crew.r#loop.beside(.Passed, event) }
+        run.lane.stage = .Some("suite")
         fail std.sys.IoError { path: tested.path.clone(), kind: .Other { code: 0 } }
     }
     let cancelled = if outcome is .Unmeasured { ran, .. } { ran.status == "cancelled" } else { false }
@@ -2838,6 +2843,8 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         let found = crew.review.settle(mut run.lane, mut run.ledger, mut run.reviews, run.checkout, first)?
         // Beside a seat that threw, neither is the batch's last.
         event = reviewed(mut run, "reviewer", found)
+    } else if thrown is .Some(failure) {
+        run.outcome = crew.review.threw("${failure.unseated}${failure.path}")
     }
     stage_over(mut run, .Review, "review", first_journaled, event)
     let seen = run.observation.clone()
@@ -2846,6 +2853,8 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         let found = crew.review.settle(mut run.lane, mut run.ledger, mut run.reviews, run.checkout, second)?
         // After a stop, Node takes nothing more from the reviews: only the last one's tail changes the lane.
         later = reviewed(mut run, if event is .Failed { .. } || thrown is .Some(_) { "reviewer" } else { "tech-lead" }, found)
+    } else if second is .Threw { unseated, path, .. } {
+        run.outcome = crew.review.threw("$unseated$path")
     }
     stage_over(mut run, .SecondReview, "second-review", second_journaled, later)
     // The last row is the second review's, which a pause names.

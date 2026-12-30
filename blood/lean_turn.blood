@@ -201,6 +201,23 @@ pub fn seated(lane: Lane, role: str, files: Option<Vec<str>>) -> Seated needs { 
     }
 }
 
+/// Node's `definitionFor` for the outward scan: the reviewer's seat with the outward charter in place of its own.
+fn scanning(lane: Lane, seat: Seated) -> Seated needs { std.sys.Fs } fails { Unseated } {
+    let source = "${lane.root}/crew/agents/charters/outward.md"
+    let body = try { std.sys.Fs.read_text(source)? } catch {
+        std.sys.IoError { path, .. } => fail Unseated { why: "cannot read $path" },
+        std.Malformed { .. } => fail Unseated { why: "a definition file is not UTF-8" },
+    }
+    let own = seat.clone()
+    let fields = crew.seat_value.entries(seat.definition)
+    crew.record_json.put(mut fields, "body", string(body))
+    own.definition = crew.record_json.object(fields)
+    own.charters = charter_links(body, source)
+    own.source = source
+    own.body = body
+    own
+}
+
 fn observe(path: str) -> crew.seat_memory.Observed needs { std.sys.Fs } {
     let path = crew.seat_memory.normalize(path)
     let body: Option<str> = try { .Some(crew.lane_core.read_lossy(path)?) } catch { std.sys.IoError { .. } => .None }
@@ -379,6 +396,10 @@ struct Read {
     envelope: std.json.Value
     defects: Vec<str>
     dropped: Vec<str>
+    /// The return as the seat wrote it, before any item was dropped.
+    raw: std.json.Value = .Null
+    /// Why the outward scan's invalid items were dropped.
+    drops: Option<Vec<str>> = .None
     error: str
     /// The stop of a return that no repair turn can mend.
     ends: Option<crew.r#loop.Stop>
@@ -408,8 +429,15 @@ fn plan_artifact(task_dir: str, named: str) -> bool needs { std.sys.Fs } {
     } catch { std.sys.IoError { .. } => false }
 }
 
+/// The ids a builder turn owes answers for, `.None` when it owes none.
+fn owed_ids(owed: std.json.Value) -> Option<Vec<str>> {
+    let ids: Vec<str> = []
+    for entry in crew.seat_value.items(owed) { ids.push(text(entry, "id")) }
+    if ids.len() == 0 { .None } else { .Some(ids) }
+}
+
 /// `prior` lists the must-fix ids of the earlier review, which a re-review has to carry or close.
-fn read_return(role: str, turn_id: str, path: str, prior: std.json.Value) -> Read needs { std.sys.Fs } {
+fn read_return(role: str, turn_id: str, path: str, prior: std.json.Value, outward_review: bool, owed: std.json.Value = .Null, reserved: std.json.Value = .Null) -> Read needs { std.sys.Fs } {
     let object = false
     try {
         let raw = std.sys.Fs.read_text(path)?
@@ -418,16 +446,26 @@ fn read_return(role: str, turn_id: str, path: str, prior: std.json.Value) -> Rea
         }
         object = crew.readgate.trim_space(raw).starts_with("{")
         let value = crew.show_json.parse_seat(raw)?
-        let options = crew.seat_protocol.Options { archived: false, prior: prior.clone(), outward_review: false, outward_ids: .None }
+        let options = crew.seat_protocol.Options { archived: false, prior: prior.clone(), outward_review, outward_ids: owed_ids(owed) }
         let checked = crew.seat_protocol.validate(role, value, options)
         let defects = checked.defects.clone()
         if crew.lane_core.text(checked.envelope, "id") != .Some(turn_id.clone()) { defects.push("id must be the issued id $turn_id") }
         if role == "planner" && crew.lane_core.text(at(checked.envelope, "details"), "plan_path") is .Some(named) && !plan_artifact(crew.seat_prompt.dirname(path), named) {
             defects.push("plan_path $named is not a file inside the task dir")
         }
+        if role == "reviewer" {
+            let docs: Vec<str> = []
+            for one in crew.seat_value.items(reserved) { docs.push(crew.seat_value.str_of(one) ?? "") }
+            for finding in crew.seat_value.items(at(at(checked.envelope, "details"), "findings")) {
+                let id = text(finding, "id")
+                if docs.contains(id) { defects.push("finding $id is reserved for outward docs; close it with evidence or omit it") }
+            }
+        }
         let dropped: Vec<str> = []
         if checked.dropped is .Some(d) { dropped = d.clone() }
-        Read { envelope: checked.envelope.clone(), defects, dropped, error: "", ends: .None }
+        let drops: Option<Vec<str>> = .None
+        if checked.outward_drops is .Some(why) { drops = .Some(why.clone()) }
+        Read { envelope: checked.envelope.clone(), raw: value.clone(), defects, dropped, drops, error: "", ends: .None }
     } catch {
         std.sys.IoError { kind, .. } => Read { envelope: .Null, defects: [], dropped: [], error: if kind is .NotFound { "no return file" } else { "return file unreadable" }, ends: .Some(.SeatUnmeasured) },
         crew.show_json.Bad { .. } => Read { envelope: .Null, defects: [], dropped: [], error: "return file is not JSON", ends: if object { .None } else { .Some(.EnvelopeRefused) } },
@@ -446,7 +484,7 @@ fn measured(mut fields: Vec<(str, std.json.Value)>, mut unmeasured: Vec<(str, st
     fields.push((key.clone(), value.clone()))
 }
 
-fn seat_row(mut lane: Lane, stage: str, seat: Seated, role: str, turn_id: str, ran: Ran, status: Option<str>, seconds: u64, changed: Option<bool>)
+fn seat_row(mut lane: Lane, stage: str, seat: Seated, role: str, turn_id: str, ran: Ran, status: Option<str>, seconds: u64, changed: Option<bool>, fixing: bool)
 needs { std.sys.Fs, std.sys.Clock } {
     let fields: Vec<(str, std.json.Value)> = [("role", string(role)), ("id", string(turn_id)), ("agent", string(seat.agent)), ("model", string(seat.model)), ("effort", string(seat.effort))].to_vec()
     let unmeasured: Vec<(str, std.json.Value)> = []
@@ -460,6 +498,8 @@ needs { std.sys.Fs, std.sys.Clock } {
     measured(mut fields, mut unmeasured, "worktree_changed", if changed is .Some(c) { .Bool { value: c } } else { .Null }, if role == "builder" { "worktree-unmeasured" } else { "not-repo-seat" })
     for (key, value) in ran.extra { fields.push((key.clone(), value.clone())) }
     fields.push(("unmeasured", crew.record_json.object(unmeasured)))
+    // `crew steps` names the trigger of an open-findings turn by this.
+    if fixing { fields.push(("openFindingsFix", .Bool { value: true })) }
     row(mut lane, "seat-turn", .Some(stage.clone()), fields)
 }
 
@@ -491,11 +531,15 @@ fn held(role: str, turn_id: str, why: crew.r#loop.Stop, error: Option<str>, read
 }
 
 /// Runs the lane's next turn, one of `role`, to an accepted envelope: one repair turn for a refused envelope and
-/// one rerun for a turn that failed without one, both under the same turn id.
+/// one rerun for a turn that failed without one, both under the same turn id. A request with `outwardReview`
+/// takes its first final attempt as it is: the envelope returned is Node's stage outcome, never a stop.
 pub fn turn(mut lane: Lane, stage: str, role: str, request: std.json.Value, files: Option<Vec<str>>) -> Turned
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
 fails { std.sys.IoError, Unseated } {
     let seat = seated(lane, role, files)?
+    let outward = crew.record_json.boolean(at(request, "outwardReview")) == .Some(true)
+    if outward { seat = scanning(lane, seat)? }
+    let fixing = crew.record_json.boolean(at(request, "openFindingsFix")) == .Some(true)
     lane.turns += 1
     let number = lane.turns
     let turn_id = "${lane.id}.$role.$number"
@@ -542,7 +586,7 @@ fails { std.sys.IoError, Unseated } {
         let seconds = (std.sys.Clock.now() - started) / 1000000000
         let after: Option<str> = if role == "builder" { crew.publish.snapshot(checkout(lane)) } else { .None }
         let changed: Option<bool> = if before is .Some(b) && after is .Some(a) { .Some(a != b) } else { .None }
-        let read = read_return(role, turn_id, return_path, strings(prior))
+        let read = read_return(role, turn_id, return_path, strings(prior), outward, at(at(request, "outwardBatch"), "items"), at(request, "reservedIds"))
         // Node's split defect: a part or seam closes only what its own feedback named.
         if crew.seat_value.has(request, "reviewAssignment") && read.error.is_empty() && read.defects.is_empty() && crew.lane_core.text(read.envelope, "status") == .Some("done") {
             let given: Vec<str> = []
@@ -556,9 +600,26 @@ fails { std.sys.IoError, Unseated } {
             read.defects.push("details.subject is required on a mechanical lane for the commit and PR")
         }
         let accepted = read.error.is_empty() && read.defects.is_empty()
-        seat_row(mut lane, stage, seat, role, turn_id, ran, crew.lane_core.text(read.envelope, "status"), seconds, changed)
+        seat_row(mut lane, stage, seat, role, turn_id, ran, crew.lane_core.text(read.envelope, "status"), seconds, changed, fixing)
         let turn_error: std.json.Value = if ran.failure is .Some(w) { crew.record_json.object([("code", at(refused, "code")), ("message", string(w))].to_vec()) } else { .Null }
         let enveloped: Vec<(str, std.json.Value)> = [("role", string(role)), ("id", string(turn_id)), ("returnPath", string(return_path)), ("parsed", read.envelope.clone()), ("dropped", strings(read.dropped.clone())), ("defects", strings(read.defects.clone())), ("error", if read.error.is_empty() { .Null } else { string(read.error) }), ("turnError", turn_error)].to_vec()
+        if outward {
+            let authentication = kind is .Authentication || !ran.detail.is_null() && crew.provider_retry.kind(text(ran.detail, "errorKind"), text(ran.detail, "errorMessage")) is .Authentication
+            let why = crew.outward.failure(authentication, ran.reason, ran.failure.is_some(), read.error, read.defects.is_empty())
+            let drops: Vec<str> = []
+            if read.drops is .Some(all) { for one in all { drops.push(one.clone()) } }
+            let taken: Vec<str> = []
+            for one in crew.seat_value.items(at(request, "takenIds")) { taken.push(crew.seat_value.str_of(one) ?? "") }
+            let outcome = crew.outward.outcome(why, read.envelope, drops, taken)
+            // Node's readers validate `parsed` again and hold the report to what that drops.
+            crew.record_json.put(mut enveloped, "parsed", read.raw.clone())
+            enveloped.push(("counted", .Bool { value: false }))
+            enveloped.push(("outwardReview", .Bool { value: true }))
+            enveloped.push(("report", at(outcome, "report")))
+            row(mut lane, "envelope", .Some(stage.clone()), enveloped)
+            return Turned { envelope: .Some(outcome), stop: .None }
+        }
+        if fixing || crew.record_json.boolean(at(request, "counted")) == .Some(false) { enveloped.push(("counted", .Bool { value: false })) }
         if crew.seat_value.has(request, "reviewAssignment") { enveloped.push(("reviewAssignment", at(request, "reviewAssignment"))) }
         if crew.seat_value.has(request, "reviewContinuity") {
             // The row names what kind of review this was; the paths stay in the prompt.

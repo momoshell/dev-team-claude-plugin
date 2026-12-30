@@ -4,12 +4,9 @@ namespace crew.lean
 
 pub const USAGE: str = "usage: crew lean <spec.json>"
 
-/// Whether this process may run the Blood loop: while any step is pass-through, only when asked to.
+/// Whether this process may run the Blood loop: until the switch to Blood, only when asked to.
 pub fn allowed(flag: Option<str>) -> bool {
-    for row in crew.r#loop.table() {
-        if !row.ported { return flag == .Some("1") }
-    }
-    true
+    flag == .Some("1")
 }
 
 fn string(s: str) -> std.json.Value {
@@ -126,7 +123,7 @@ struct Run {
     recheck_lines: Vec<str> = []
     /// Each red fast check with its output, so that a repeat stops the lane.
     reds: Vec<str> = []
-    /// The builder turn whose return file holds `notes`.
+    /// The builder turn whose return file holds `notes`, 0 for the notes of several turns.
     notes_turn: u64 = 0
     /// What the running stage's end row says when that is not the event alone, `.Null` for none.
     outcome: std.json.Value = .Null
@@ -181,6 +178,21 @@ struct Run {
     ci_repairing: bool = false
     /// A CI repair's review has not run yet.
     ci_review: bool = false
+    /// The outward scan's report with the builder's checks folded in, `.Null` before the scan, and the
+    /// scan's turn id.
+    outward: std.json.Value = .Null
+    outward_id: str = ""
+    /// The scan's items have not been sent to the builder yet.
+    initial: bool = false
+    /// The open-findings turns taken, and whether the cap ended them.
+    turns_fixing: u64 = 0
+    bound_ended: bool = false
+    /// The next build stage is an open-findings turn, which owes an answer for each of `owed`.
+    fixing: bool = false
+    owed: Vec<std.json.Value> = []
+    /// Its review has not run yet. That review reads `answers`.
+    fix_review: bool = false
+    answers: Vec<std.json.Value> = []
 }
 
 fn ci_gate(run: Run) -> bool {
@@ -357,14 +369,56 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
 
 /// Takes the builder's `done` return, or one the lead accepts. A symlink it added, or a build that
 /// has to name a test and names none, goes back.
-fn taken(mut run: Run, envelope: std.json.Value) -> crew.r#loop.Event
+fn taken(mut run: Run, envelope: std.json.Value, fixing: bool) -> crew.r#loop.Event
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     run.asked = []
     run.repairing = false
-    adopt_build(mut run, envelope)
+    if fixing { fixed(mut run, envelope) }
+    adopt_build(mut run, envelope, fixing && text(envelope, "status") == "done")
     let checked = linked(mut run)
     if checked != .Passed { return checked }
     untested(mut run) ?? .Passed
+}
+
+/// Folds an open-findings return into the outward report, and says so on the build's `stage-end`.
+fn fixed(mut run: Run, envelope: std.json.Value)
+needs { std.sys.Fs } {
+    let outcome: Vec<(str, std.json.Value)> = [("status", string("done")), ("openFindingsFix", .Bool { value: true })].to_vec()
+    if run.owed.len() > 0 {
+        // The checked tree is still the one from before this fix.
+        let checks = crew.outward.checks(envelope, run.owed, run.lane.task_dir, run.lane.turns, run.reviews.checked, run.start)
+        run.outward = crew.outward.answered(run.outward, checks)
+        run.answers = crew.outward.context(run.owed, checks)
+        outcome.push(("outward", object([("outwardId", string(run.outward_id)), ("checks", checks)].to_vec())))
+        let ids: Vec<std.json.Value> = []
+        for one in run.owed { ids.push(at(one, "id")) }
+        outcome.push(("reproIds", std.json.Value.List { items: ids.items }))
+    }
+    run.outcome = object(outcome)
+}
+
+/// Node keeps the notes of every builder turn before the PR, whatever its status. An open-findings turn
+/// adds what a done return says to them.
+fn take_builder_notes(mut run: Run, returned: std.json.Value, fixing: bool) {
+    if !run.pr.is_empty() { return }
+    let notes = text(details_of(returned), "notes")
+    if fixing && (text(returned, "status") != "done" || crew.readgate.trim_space(notes).is_empty()) { return }
+    if fixing && !crew.readgate.trim_space(run.notes).is_empty() {
+        run.notes = "${run.notes}\n\n$notes"
+        run.notes_turn = 0
+    } else {
+        run.notes = notes
+        run.notes_turn = run.lane.turns
+    }
+}
+
+/// What the next builder turn is told of the outward items it owes answers for.
+fn owed_batch(run: Run) -> std.json.Value {
+    let entries: Vec<std.json.Value> = []
+    for i in 0..run.owed.len() {
+        entries.push(object([("id", at(run.owed[i], "id")), ("item", at(run.owed[i], "item")), ("candidate", string(crew.outward.candidate(run.lane.task_dir, run.lane.turns + 1, i)))].to_vec()))
+    }
+    object([("runner", string(crew.outward.runner(run.lane.spec))), ("items", std.json.Value.List { items: entries.items })].to_vec())
 }
 
 /// Compares the planned files with open lanes and PRs. True when some of them overlap.
@@ -395,20 +449,45 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
     // A CI repair is one turn and spends no round.
     let repair = run.ci_repairing
     run.ci_repairing = false
+    // An open-findings turn spends no round.
+    let fixing = run.fixing
+    run.fixing = false
     // As Node, no build follows a spent reserve: no review is left to read it.
-    if !repair && run.reviews.reserve_spent && run.ledger.reviewer.spent() {
-        run.observation = object([("role", string("reviewer")), ("reason", string("round-bound")), ("findings", std.json.Value.List { items: copies(run.reviews.reviewer.findings).items }), ("feedback", std.json.Value.List { items: copies(run.feedback).items })].to_vec())
+    if !repair && !fixing && run.reviews.reserve_spent && run.ledger.reviewer.spent() {
+        let broken = false
+        for item in run.feedback { if run.fix_review && ["fast-check", "proof-unproven", "proof-no-tests", "worktree-symlink"].to_vec().contains(text(item, "id")) { broken = true } }
+        let who: Vec<(str, std.json.Value)> = [("role", string(if broken { "builder" } else { "reviewer" }))].to_vec()
+        if broken { who.push(("cause", string("open-findings-fix"))) }
+        for (key, value) in [("reason", string("round-bound")), ("findings", std.json.Value.List { items: copies(run.reviews.reviewer.findings).items }), ("feedback", std.json.Value.List { items: copies(run.feedback).items })] { who.push((key.clone(), value.clone())) }
+        run.observation = object(who)
         return failed(.RoundBound)
     }
-    let free = repair
+    let free = repair || fixing
+    // The open findings are sent once. Later turns of the stage hear what the first one left undone.
+    let batch: Vec<std.json.Value> = []
+    let given: Vec<std.json.Value> = []
+    let heard: Vec<std.json.Value> = []
+    let first = fixing
+    if fixing {
+        batch = copies(run.feedback)
+        heard = copies(batch)
+        run.feedback = []
+        run.initial = false
+        run.fix_review = true
+        run.answers = []
+        run.reviews.pending = []
+    }
     loop {
         let why: str = "round-bound"
         let envelope: std.json.Value = .Null
         let progressed = false
         if !free && run.ledger.builder.spent() {
             progressed = run.changed && !run.ledger.refunded
+            // The retry that was to hear this is not taken, and the lead's ruling replaces it.
+            if run.asked.len() == 1 && text(run.asked[0], "id") == "escalate-no-question" { run.asked = [] }
         } else {
             if !free { run.ledger.take("builder") }
+            // Only the first attempt is free: a retry spends a round, or goes to the lead without one.
             free = false
             run.changed = false
             run.ledger.refunded = false
@@ -421,17 +500,15 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
                 return failed(.HeadMoved)
             }
             let before = crew.publish.snapshot(run.checkout)
-            let request = builder_request(run, run.asked, run.feedback)
+            let request = builder_request(run, run.asked, if fixing { copies(heard) } else { copies(run.feedback) })
             run.asked = []
+            if fixing { request.push(("openFindingsFix", .Bool { value: true })) }
+            if fixing && run.owed.len() > 0 { request.push(("outwardBatch", owed_batch(run))) }
             if repair { request.push(("partialReturnEligible", .Bool { value: false })) }
             let files: Option<Vec<str>> = .None
             if run.files is .Some(named) { files = .Some(named.clone()) }
             let got = crew.lean_turn.turn(mut run.lane, stage, "builder", crew.record_json.object(request), files)?
-            // As Node, every accepted turn before the PR replaces the notes, whatever its status.
-            if got.envelope is .Some(said) && run.pr.is_empty() {
-                run.notes = text(details_of(said), "notes")
-                run.notes_turn = run.lane.turns
-            }
+            if got.envelope is .Some(said) { take_builder_notes(mut run, said, fixing) }
             if got.stop is .Some(stop) {
                 run.observation = got.observation.clone()
                 return failed(stop)
@@ -450,7 +527,20 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
             run.built = returned.clone()
             let details = details_of(returned)
             let status = text(returned, "status")
-            if status == "done" { return taken(mut run, returned) }
+            let untouched = status == "insufficient" && !crew.seat_value.truthy(at(details, "gap")) && !run.changed
+            if first && untouched && run.owed.len() == 0 {
+                // Only an unchanged first return with no answer owed keeps the checked build.
+                run.outcome = object([("skippedOpenFindings", string(text(returned, "id")))].to_vec())
+                return .Passed
+            }
+            if status == "done" { return taken(mut run, returned, fixing) }
+            if first {
+                // Outward items are not in the feedback and each is still owed, so only the rest is not reworked.
+                let rest = if run.owed.len() > 0 { ". Every item under \"Outward items to answer\" still needs its test, fix and answer. Do not take a second pass over the other open findings." } else { "; do not take a second pass over the open findings." }
+                given = [object([("id", string("open-findings-incomplete")), ("summary", string("Resolve the blocker from the unfinished builder return$rest")), ("envelope", returned.clone())].to_vec())].to_vec()
+            }
+            first = false
+            heard = copies(given)
             // Node's repair turn is one turn: only a question for the operator is a decision.
             if repair {
                 let asked = status == "escalate" && crew.seat_value.truthy(at(details, "question"))
@@ -460,6 +550,12 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
             if status == "insufficient" && !crew.seat_value.truthy(at(details, "gap")) && !mechanical(run) && run.changed && run.ledger.progressed < crew.lead.MAX_PROGRESS_TURNS {
                 run.ledger.progressed += 1
                 run.asked = [crew.lead.item("builder-continue", crew.lead.CONTINUE)].to_vec()
+                if fixing {
+                    let left = crew.seat_value.entries(given[0])
+                    crew.record_json.put(mut left, "summary", string("Finish the listed open findings you have not fixed yet."))
+                    heard = [object(left)].to_vec()
+                    for item in batch { heard.push(item.clone()) }
+                }
                 crew.lean_turn.row(mut run.lane, "builder-continue", .Some(stage.clone()), [("id", string(text(returned, "id"))), ("progressTurns", std.json.Value.from_u64(run.ledger.progressed))].to_vec())
                 free = true
                 continue
@@ -483,13 +579,13 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
             envelope = returned.clone()
             progressed = run.changed
         }
-        let blocked = crew.lead.Held { role: "builder", reason: why.clone(), envelope: envelope.clone(), last: run.built.clone(), reviewer: copies(run.reviews.reviewer.findings), tech: copies(run.reviews.tech.findings) }
-        match crew.lead.consult(mut run.lane, mut run.ledger, blocked, copies(run.feedback), progressed, run.plan_path)? {
+        let blocked = crew.lead.Held { role: "builder", reason: why.clone(), envelope: envelope.clone(), last: run.built.clone(), reviewer: copies(run.reviews.reviewer.findings), tech: copies(run.reviews.tech.findings), owes: fixing && run.owed.len() > 0 }
+        match crew.lead.consult(mut run.lane, mut run.ledger, blocked, if fixing { copies(given) } else { copies(run.feedback) }, progressed, run.plan_path)? {
             .Halt { why, observation } => {
                 run.observation = observation.clone()
                 return failed(why)
             },
-            .Accept => return taken(mut run, envelope),
+            .Accept => return taken(mut run, envelope, fixing),
             .Bounce { target, summary } => {
                 let shown = if envelope.is_null() { run.built.clone() } else { envelope.clone() }
                 if target == "planner" && mechanical(run) {
@@ -578,12 +674,16 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
     .Rework
 }
 
-/// Node's `adoptBuild`: a later turn's report stands for the build.
-fn adopt_build(mut run: Run, envelope: std.json.Value) {
+/// Node's `adoptBuild`: a later turn's report stands for the build. An open-findings turn's summary is
+/// `joined` to the one before it.
+fn adopt_build(mut run: Run, envelope: std.json.Value, joined: bool) {
     if envelope.is_null() { return }
     let details = details_of(envelope)
     // A CI repair keeps what the PR already says of the build.
-    if run.pr.is_empty() { run.how = text(details, "summary") }
+    if run.pr.is_empty() {
+        let said = text(details, "summary")
+        run.how = if joined && !run.how.is_empty() { "${run.how} — $said" } else { said }
+    }
     if mechanical(run) { run.subject = text(details, "subject") }
     run.report = object([("tests", at(details, "tests")), ("notes", at(details, "notes"))].to_vec())
     // An earlier turn's names never stand in for this build.
@@ -754,7 +854,7 @@ fn onward(mut run: Run, follow_up: std.json.Value, feedback: Option<Vec<std.json
         return .Rework
     }
     if follow_up.is_null() { return then }
-    adopt_build(mut run, follow_up)
+    adopt_build(mut run, follow_up, false)
     untested(mut run) ?? then
 }
 
@@ -1366,7 +1466,8 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
     if run.files is .Some(named) { files = .Some(named.clone()) }
     let input = crew.review.Input {
         plan_path: run.plan_path.clone(), files, changed: paths, report: run.report.clone(), base: run.start.clone(),
-        free: run.rechecking || run.ci_review, rechecking: run.rechecking, recheck: run.recheck_review.clone(),
+        free: run.rechecking || run.ci_review || run.fix_review, rechecking: run.rechecking, recheck: run.recheck_review.clone(),
+        fixing: run.fix_review, outward: run.outward.clone(), answers: copies(run.answers), novel: run.committed.is_empty() && !run.outward.is_null(),
     }
     let found = crew.review.run(mut run.lane, mut run.ledger, mut run.reviews, run.checkout, role, input)?
     let passed = match found {
@@ -1381,7 +1482,10 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         // One batch uses the scope, whatever its verdict.
         run.rechecking = false
         run.ci_review = false
+        run.fix_review = false
         run.recheck_review = .Null
+        // A review that asked for changes has not settled the answers.
+        if !run.reviews.changes { run.answers = [] }
         if !run.reviews.bound.is_null() {
             run.observation = run.reviews.bound.clone()
             return failed(.RoundBound)
@@ -1391,6 +1495,149 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         if run.reviews.changes && run.lock_only { if uncommit(mut run) is .Some(event) { return event } }
     }
     if passed { .Passed } else { .Rework }
+}
+
+/// The one uncounted outward review, after every review passed and before the commit.
+fn scan(mut run: Run) -> crew.r#loop.Event
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
+fails { std.sys.IoError, crew.lean_turn.Unseated } {
+    let tree = run.reviews.checked.clone()
+    let .Some(head) = crew.publish.head(run.checkout) else { return could_not(mut run, "the lane head could not be read", .HeadMoved) }
+    let .Some(paths) = crew.publish.changed(run.checkout, tree) else { return could_not(mut run, "the changed paths could not be read", .PathsUnmeasured) }
+    let ids: Vec<str> = []
+    for finding in run.reviews.reviewer.findings { ids.push(text(finding, "id")) }
+    for p in run.reviews.open { if p.role == "reviewer" { ids.push(text(p.finding, "id")) } }
+    for p in run.reviews.consider { if p.role == "reviewer" { ids.push(text(p.finding, "id")) } }
+    let request = object([("brief", string(text(run.lane.spec, "brief"))), ("planPath", string(run.plan_path)), ("feedback", listed([])), ("outwardReview", .Bool { value: true }), ("changedPaths", listed(paths)), ("takenIds", listed(ids))].to_vec())
+    let files: Option<Vec<str>> = .None
+    if run.files is .Some(named) { files = .Some(named.clone()) }
+    // The snapshot cannot see a change that is only staged.
+    let index = index_tree(run)
+    if index.is_empty() { return could_not(mut run, "the index could not be read", .PathsUnmeasured) }
+    let got = crew.lean_turn.turn(mut run.lane, "outward-review", "reviewer", request, files)?
+    let .Some(outcome) = got.envelope else { return failed(.RunnerThrew) }
+    run.outward = at(outcome, "report")
+    run.outward_id = "${run.lane.id}.reviewer.${run.lane.turns}"
+    // As Node, the report is on the `envelope` row alone.
+    run.outcome = object([("status", at(outcome, "status")), ("reason", at(outcome, "reason"))].to_vec())
+    run.initial = true
+    if crew.publish.head(run.checkout) != .Some(head.clone()) {
+        run.observation = moved(head, run.checkout)
+        return failed(.HeadMoved)
+    }
+    if crew.publish.snapshot(run.checkout) != .Some(tree) || index_tree(run) != index {
+        run.observation = dirtied(run.checkout)
+        return failed(.DirtyWorktree)
+    }
+    .Passed
+}
+
+/// The scan, then an open-findings turn for as long as one is owed, three at most. A mechanical lane
+/// never comes here.
+fn outward(mut run: Run) -> crew.r#loop.Event
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
+fails { std.sys.IoError, crew.lean_turn.Unseated } {
+    // Node's `eligibleToFix`: a commit ends the turns, so a recheck or a CI repair starts none.
+    if !run.committed.is_empty() { return .Passed }
+    if run.outward.is_null() {
+        let event = scan(mut run)?
+        if event != .Passed { return event }
+    }
+    if !run.initial && !crew.review.raised_since(run.reviews) { return rerun(mut run)? }
+    let batch = crew.outward.batch(run.outward, crew.review.sent_open(run.reviews), run.reviews.closed_docs, run.initial)
+    if batch.feedback.len() == 0 { return rerun(mut run)? }
+    if run.turns_fixing == crew.outward.MAX_TURNS {
+        run.bound_ended = true
+        return rerun(mut run)?
+    }
+    run.turns_fixing += 1
+    run.fixing = true
+    run.feedback = copies(batch.feedback)
+    run.owed = copies(batch.owed)
+    .Rework
+}
+
+/// The index of the lane's checkout as a tree, empty when it cannot be written.
+fn index_tree(run: Run) -> str needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let written = crew.publish.git(run.checkout, ["write-tree"].to_vec())
+    if written.status == "green" { written.stdout.trim().clone() } else { "" }
+}
+
+/// Measures the saved tests once no batch is left to send, and proves the lane was not touched.
+fn rerun(mut run: Run) -> crew.r#loop.Event
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { std.sys.IoError } {
+    let checks = at(run.outward, "checks")
+    if !crew.outward_tree.owes(checks) { return .Passed }
+    crew.lean_turn.row(mut run.lane, "stage-start", .Some("outward-rerun"), [])
+    let tree = run.reviews.checked.clone()
+    let head = crew.publish.head(run.checkout)
+    let index = index_tree(run)
+    let files = crew.publish.snapshot(run.checkout)
+    if head is .None || index.is_empty() || files is .None { return unguarded(mut run, .PathsUnmeasured) }
+    // The tests were saved on the build's base, which a resolved conflict has since moved.
+    let base = run.start.clone()
+    if head != .Some(base.clone()) {
+        run.observation = moved(base, run.checkout)
+        return unguarded(mut run, .HeadMoved)
+    }
+    if index != tree || files != .Some(tree.clone()) {
+        run.observation = dirtied(run.checkout)
+        return unguarded(mut run, .DirtyWorktree)
+    }
+    let measured = crew.outward_tree.measure(checks, run.lane.spec, run.lane.task_dir, run.lane.cwd, base, tree)?
+    for found in measured.rows {
+        // Node's setup row is an event of its own, not a check.
+        let name = text(found, "check")
+        let setup = name == "worktree-setup"
+        let fields: Vec<(str, std.json.Value)> = []
+        for (key, value) in crew.seat_value.entries(found) {
+            if key == "streams" {
+                for (kept, file) in crew.proof.retain_output(run.lane.task_dir, name, value) { fields.push((kept.clone(), file.clone())) }
+            } else if !setup || key != "check" {
+                fields.push((key.clone(), value.clone()))
+            }
+        }
+        // Node's warmup row is of no stage, which the journal's order rules rest on.
+        let stage: Option<str> = if name == "outward-warmup" { .None } else { .Some("outward-rerun") }
+        crew.lean_turn.row(mut run.lane, if setup { "worktree-setup" } else { "check" }, stage, fields)
+    }
+    // A stop signal takes effect only now, so that what was collected, a kept scratch too, is journaled.
+    if measured.stopped { crew.child.end_now() }
+    let now = crew.publish.head(run.checkout)
+    let staged = index_tree(run)
+    let after = crew.publish.snapshot(run.checkout)
+    if now is .None || staged.is_empty() || after is .None { return unguarded(mut run, .PathsUnmeasured) }
+    if now != head {
+        run.observation = moved(base, run.checkout)
+        return unguarded(mut run, .HeadMoved)
+    }
+    if after != files || staged != index {
+        run.observation = dirtied(run.checkout)
+        return unguarded(mut run, .DirtyWorktree)
+    }
+    crew.lean_turn.row(mut run.lane, "stage-end", .Some("outward-rerun"), [("outcome", object([("status", string("done")), ("reason", .Null), ("outwardId", string(run.outward_id)), ("checks", measured.checks.clone())].to_vec()))].to_vec())
+    run.outward = crew.outward.answered(run.outward, measured.checks)
+    .Passed
+}
+
+/// Ends the rerun stage unmeasured: the lane could not be shown untouched.
+fn unguarded(mut run: Run, why: crew.r#loop.Stop) -> crew.r#loop.Event needs { std.sys.Fs, std.sys.Clock } {
+    crew.lean_turn.row(mut run.lane, "stage-end", .Some("outward-rerun"), [("outcome", object([("status", string("unmeasured")), ("reason", string(why.reason()))].to_vec()))].to_vec())
+    failed(why)
+}
+
+/// The head's tree, read only when a saved test passed its rerun, as Node.
+fn published_tree(mut run: Run) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let named = false
+    for check in crew.seat_value.items(at(run.outward, "checks")) {
+        let repro = at(check, "repro")
+        if text(at(repro, "initial"), "state") == "red" && text(at(repro, "rerun"), "state") == "green" { named = true }
+    }
+    if !named { return .None }
+    let read = crew.publish.git(run.checkout, ["--no-replace-objects", "show", "-s", "--format=%T", run.sha.clone()].to_vec())
+    crew.lean_turn.row(mut run.lane, "check", .Some("publish"), [("check", string("outward-published-tree")), ("head", string(run.sha)), ("result", crew.review.evidence(read))].to_vec())
+    if read.status == "green" { .Some(read.stdout.trim().clone()) } else { .None }
 }
 
 /// The plan's section under `heading`, empty when it has none.
@@ -1417,12 +1664,14 @@ fn one_line(said: str, otherwise: str) -> str {
     crew.publish.without_issue_tokens(chosen)
 }
 
-pub fn pr_body(spec: std.json.Value, purpose: str, how: str, subject: str, notes: str, plan: str, open: Vec<std.json.Value>, quality: Vec<str>, gaps: Vec<str>, notes_file: str) -> str {
+/// The PR's text. `outward` is the outward review's part and `items` what it reported.
+pub fn pr_body(spec: std.json.Value, purpose: str, how: str, subject: str, notes: str, plan: str, open: Vec<std.json.Value>, quality: Vec<str>, gaps: Vec<str>, notes_file: str, outward: str = "", items: Vec<std.json.Value> = []) -> str {
     // One line each, so a seat's words cannot forge a section.
     let parts: Vec<str> = ["## Summary\n\nPurpose: ${one_line(purpose, subject)}\nHow: ${one_line(how, subject)}"].to_vec()
-    let checked = crew.r#loop.verification()
+    let checked = "## Verification"
     for gap in gaps { checked.push("\n${crew.publish.without_issue_tokens(gap)}") }
     parts.push(checked)
+    if !outward.is_empty() { parts.push(outward.clone()) }
     for heading in ["## Drill steps", "## Follow-ups"] {
         let found = section(plan, heading)
         if !found.is_empty() { parts.push(crew.publish.without_issue_tokens(found)) }
@@ -1437,7 +1686,7 @@ pub fn pr_body(spec: std.json.Value, purpose: str, how: str, subject: str, notes
         parts.push("## Builder notes\n\n> ${crew.publish.without_issue_tokens(capped).replace("\n", "\n> ")}")
         if notes.len() > 1500 { parts.push("Builder notes were cut. Full notes: `$notes_file`.") }
     }
-    for (heading, lines) in [("## Open points", crew.review.open_lines(open)), ("## Quality", quality.clone())] {
+    for (heading, lines) in [("## Open points", crew.review.open_lines(open, items)), ("## Quality", quality.clone())] {
         if lines.len() == 0 { continue }
         let kept: Vec<str> = []
         for one in lines { kept.push(crew.publish.without_issue_tokens(one)) }
@@ -1501,7 +1750,10 @@ fails { std.sys.IoError } {
             run.sha = head.clone()
             run.committed = head.clone()
             run.outcome = object([("status", string("green")), ("reason", .Null), ("head", string(head))].to_vec())
-            crew.lean_turn.row(mut run.lane, "commit", .Some("commit"), [("head", string(head))].to_vec())
+            let row: Vec<(str, std.json.Value)> = [("head", string(head))].to_vec()
+            // `crew finish` and closeout count the open-findings turns from here.
+            if !run.outward.is_null() { row.push(("openFixes", object([("turns", std.json.Value.from_u64(run.turns_fixing)), ("boundEnded", .Bool { value: run.bound_ended })].to_vec()))) }
+            crew.lean_turn.row(mut run.lane, "commit", .Some("commit"), row)
             .Passed
         },
         .Refused { why, detail } => {
@@ -1596,7 +1848,17 @@ fails { std.sys.IoError } {
     for line in suite_lines(run) { said.push(line.clone()) }
     if !ci_gate(run) && !crew.seat_value.has(run.lane.spec, "suite") { said.push("- Suite: not run (no suite configured)") }
     let title = crew.publish.without_issue_tokens(run.subject)
-    let body = pr_body(run.lane.spec, run.purpose, run.how, run.subject, run.notes, plan, crew.review.open_findings(run.reviews), crew.review.quality_lines(run.reviews), said, "task/builder-${run.notes_turn}.json")
+    let open: Vec<std.json.Value> = []
+    for p in run.reviews.open { open.push(p.finding.clone()) }
+    for doc in crew.outward.docs_findings(run.outward, run.reviews.closed_docs) { open.push(doc.clone()) }
+    for p in run.reviews.consider { open.push(p.finding.clone()) }
+    let outward = ""
+    if !run.outward.is_null() {
+        let tree = published_tree(mut run)
+        outward = "${crew.outward.section(run.outward, run.reviews.closed_docs, tree)}\n\nOpen-findings turns: ${run.turns_fixing}.${if run.bound_ended { " The three-turn cap ended fixing." } else { "" }}"
+    }
+    let notes_file = if run.notes_turn == 0 { "task/journal.jsonl" } else { "task/builder-${run.notes_turn}.json" }
+    let body = pr_body(run.lane.spec, run.purpose, run.how, run.subject, run.notes, plan, open, crew.review.quality_lines(run.reviews), said, notes_file, outward, crew.seat_value.items(at(run.outward, "items")))
     if !run.pr.is_empty() {
         // A CI repair: the same PR, one commit on the head it shows.
         let refused = crew.publish.push_repair(run.checkout, run.sha, run.published, run.reviews.checked, crew.publish.Pr { number: run.pr_number, url: run.pr.clone() }, body)
@@ -1720,7 +1982,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         .Publish => publish(mut run)?,
         .Ci => ci(mut run),
         .Proof => proof(mut run)?,
-        .OutwardCheck => .Passed,
+        .OutwardCheck => outward(mut run)?,
     }
 }
 
@@ -1733,7 +1995,6 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
     loop {
         let row = crew.r#loop.find(rows, state.at)
         let name = if state.at == .Build { build_stage(run) } else { rows[row].name.clone() }
-        let ported = rows[row].ported
         // A lock-only commit is on its base already: Node goes straight to publication.
         let on_base = run.carried && (state.at == .Fetch || state.at == .Rebase)
         // A CI repair goes from its commit to its push with no fetch or rebase.
@@ -1741,11 +2002,17 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         // The ci gate skips the lane's suite by design, so no stage says it was not run.
         let silent = rows[row].silent || carried || state.at == .Suite && (ci_gate(run) || run.lock_only)
         // The proof writes its own stage rows, one pair per attempt, and none when no test is named.
-        let own = silent || state.at == .Proof
+        // The scan is one stage: later visits only decide whether another open-findings turn is owed.
+        let own = silent || state.at == .Proof || state.at == .OutwardCheck && !run.outward.is_null()
+        let entry: Vec<(str, std.json.Value)> = []
+        if state.at == .Build && run.fixing {
+            entry.push(("openFindingsTurn", std.json.Value.from_u64(run.turns_fixing)))
+            if run.owed.len() > 0 { entry.push(("owesAnswers", .Bool { value: true })) }
+        }
         // Node judges these after their stage has ended, so a stop there names none.
         let seated = state.at == .Plan || state.at == .Build || state.at == .FastCheck || state.at == .Suite || state.at == .Review || state.at == .SecondReview
         run.lane.stage = if seated { .Some(name.clone()) } else { .None }
-        if !own { crew.lean_turn.row(mut run.lane, "stage-start", .Some(name.clone()), []) }
+        if !own { crew.lean_turn.row(mut run.lane, "stage-start", .Some(name.clone()), entry) }
         let event = if on_base { crew.r#loop.Event.Passed } else { handle(mut run, state.at)? }
         if state.at == .Rebase { run.carried = false }
         let status = match event {
@@ -1769,8 +2036,6 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         } else if went_on && run.reviews.reused {
             let stood = if name == "review" { run.reviews.reviewer.envelope.clone() } else { run.reviews.tech.envelope.clone() }
             crew.record_json.object([("envelope", stood), ("reused", std.json.Value.Bool { value: true })].to_vec())
-        } else if !reviewed && !ported {
-            crew.r#loop.not_ported()
         } else if state.at == .Suite && event == .Passed && !crew.seat_value.has(run.lane.spec, "suite") {
             object([("status", string("unmeasured")), ("reason", string("no-suite"))].to_vec())
         } else {
@@ -1895,7 +2160,7 @@ needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, st
         return 2
     }
     if !allowed(std.sys.Env.var("CREW_BLOOD_LOOP")) {
-        std.sys.Stdio.eprintln("crew lean: the Blood loop has pass-through steps; set CREW_BLOOD_LOOP=1 to run it")
+        std.sys.Stdio.eprintln("crew lean: Node still runs the lanes; set CREW_BLOOD_LOOP=1 to run this one in Blood")
         return 2
     }
     try {

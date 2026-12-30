@@ -1,0 +1,30 @@
+namespace crew.outward
+
+test "the first batch tags open should-fixes, adds docs items and owes every other item" {
+    let report = std.json.Value.parse("{\"items\":[{\"id\":\"O1\",\"kind\":\"reader\"},{\"id\":\"D1\",\"kind\":\"docs\"},{\"id\":\"O2\",\"kind\":\"order\"}],\"docsIds\":[\"outward-doc-1\"]}")?
+    let kept = [std.json.Value.parse("{\"id\":\"outward-item-1\",\"severity\":\"should-fix\",\"role\":\"reviewer\"}")?].to_vec()
+    let first = batch(report, kept, [], true)
+    assert first.feedback.len() == 4 && text(first.feedback[0], "role") == "reviewer" && text(first.feedback[3], "id") == "outward-item-2" && text(first.feedback[3], "severity") == "should-fix"
+    assert first.owed.len() == 2
+    assert text(first.owed[0], "id") == "outward-item-1_" && text(first.owed[1], "id") == "outward-item-2"
+    let again = batch(report, kept, [], false)
+    assert again.feedback.len() == 1 && again.owed.len() == 0
+}
+
+test "an item is resolved only by a test red before the fix and green after it on the published tree" {
+    for (before, after, tree, wanted) in [("red", "green", "T", true), ("green", "green", "T", false), ("red", "red", "T", false), ("red", "green", "other", false), ("red", "green", "", false)] {
+        let report = std.json.Value.parse("{\"docsIds\":[],\"items\":[{\"id\":\"O1\",\"kind\":\"reader\"}],\"checks\":[{\"answer\":\"fixed\",\"repro\":{\"initial\":{\"state\":\"$before\"},\"rerun\":{\"state\":\"$after\",\"tree\":\"T\"}}}]}")?
+        let published: Option<str> = if tree == "" { .None } else { .Some(tree.clone()) }
+        let points = crew.published_points.outward_points(report, [], published)
+        assert points.len() == 1 && points[0].resolved == wanted
+    }
+}
+
+test "a refused report is unmeasured and an accepted one numbers its docs items past taken ids" {
+    let envelope = std.json.Value.parse("{\"details\":{\"items\":[{\"kind\":\"docs\"}]}}")?
+    let refused = outcome(.Some("report-refused"), envelope, [], [])
+    assert text(refused, "status") == "unmeasured" && text(refused, "reason") == "report-refused"
+    let accepted = outcome(.None, envelope, [], ["outward-doc-1"].to_vec())
+    assert text(accepted, "status") == "done"
+    assert accepted.encode().contains("\"docsIds\":[\"outward-doc-2\"]")
+}

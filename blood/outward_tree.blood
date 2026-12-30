@@ -1,0 +1,547 @@
+/// The measured reruns of `crew/outward-check.mjs`: code runs each saved test on the tree from
+/// before the fix, then on the checked tree. Unlike Node it uses one scratch checkout, set up and warmed
+/// once and then moved to the second tree, and everything runs one after another.
+namespace crew.outward_tree
+
+/// The report's checks with what was measured, and the `check` rows to journal.
+pub struct Measured {
+    checks: std.json.Value
+    rows: Vec<std.json.Value>
+    /// A stop signal came: the caller journals the rows, then ends the process.
+    stopped: bool
+}
+
+fn at(v: std.json.Value, a: str) -> std.json.Value { crew.record_json.get(v, a) ?? .Null }
+
+fn text(v: std.json.Value, key: str) -> str {
+    if at(v, key) is .Str { value } { value } else { "" }
+}
+
+fn string(value: str) -> std.json.Value { .Str { value: value.clone() } }
+
+/// `value` with `key` set.
+fn with(value: std.json.Value, key: str, set: std.json.Value) -> std.json.Value {
+    let out: Vec<(str, std.json.Value)> = []
+    for (name, old) in crew.seat_value.entries(value) {
+        if name != key { out.push((name.clone(), old.clone())) }
+    }
+    out.push((key.clone(), set.clone()))
+    crew.record_json.object(out)
+}
+
+fn result(state: str, reason: str) -> std.json.Value {
+    crew.record_json.object([("state", if state == "" { std.json.Value.Null } else { string(state) }), ("reason", if reason == "" { std.json.Value.Null } else { string(reason) })].to_vec())
+}
+
+fn setup_failed(detail: str) -> std.json.Value {
+    with(result("", "setup-failed"), "detail", string(detail))
+}
+
+/// Node's `setupFailure`: a command that may still run is the cause, whatever it was doing.
+fn setup_failure(keep: bool, phase: str, run: crew.checks.Run) -> std.json.Value {
+    if keep { result("", "cleanup-unproven") } else { setup_failed("$phase: ${crew.checks.why(run)}") }
+}
+
+/// A command's result as Node journals it, with the tail of each stream.
+fn journaled(run: crew.checks.Run) -> std.json.Value {
+    let code: std.json.Value = if run.code is .Some(c) { std.json.Value.from_i64(c.to_i64()) } else { .Null }
+    let out: Vec<(str, std.json.Value)> = [("status", string(run.status)), ("reason", if run.reason == "" { std.json.Value.Null } else { string(run.reason) }), ("code", code)].to_vec()
+    for (name, stream) in [("stdout", run.stdout.clone()), ("stderr", run.stderr.clone())] {
+        let from = if stream.len() > 4096 { stream.len() - 4096 } else { 0 }
+        while !stream.is_char_boundary(from) { from += 1 }
+        out.push((name.clone(), string(stream[from..stream.len()].clone())))
+        out.push(("${name}Bytes", std.json.Value.from_u64(stream.len())))
+    }
+    crew.record_json.object(out)
+}
+
+/// The whole output of a run, which the caller writes to a file and names in the row.
+fn streams(run: crew.checks.Run) -> std.json.Value {
+    crew.record_json.object([("stdout", string(run.stdout)), ("stderr", string(run.stderr))].to_vec())
+}
+
+/// A command's `check` row.
+fn command_row(check: str, argv: Vec<str>, run: crew.checks.Run) -> std.json.Value {
+    let args: Vec<std.json.Value> = []
+    for i in 1..argv.len() { args.push(string(argv[i])) }
+    crew.record_json.object([("check", string(check)), ("command", string(argv[0])), ("args", .List { items: args.items }), ("result", journaled(run)), ("streams", streams(run))].to_vec())
+}
+
+/// Node's `outward-command` row, for a scratch command that is not green.
+fn noted(argv: Vec<str>, run: crew.checks.Run, mut rows: Vec<std.json.Value>) {
+    if run.status != "green" && argv.len() > 0 { rows.push(command_row("outward-command", argv, run)) }
+}
+
+fn row(check: str, run: crew.checks.Run, command: str) -> std.json.Value {
+    crew.record_json.object([("check", string(check)), ("command", string(command)), ("status", string(run.status)), ("reason", if run.reason == "" { std.json.Value.Null } else { string(run.reason) })].to_vec())
+}
+
+fn finished(run: crew.checks.Run) -> bool { run.status == "green" || run.status == "red" }
+
+/// No symlink anywhere on the way, and nothing outside the checkout or inside `.git`.
+fn safe(root: str, file: str) -> bool needs { std.sys.Fs } {
+    if file == "" || file.starts_with("/") || file.starts_with("-") { return false }
+    let path = root.clone()
+    let parts = file.split("/")
+    for i in 0..parts.len() {
+        if parts[i] == "" || parts[i] == "." || parts[i] == ".." || parts[i] == ".git" { return false }
+        path = "$path/${parts[i]}"
+        try {
+            let kind = crew.onboard_record.entry_kind(path)?
+            if kind is .Some(found) {
+                if found is .Symlink || (i + 1 < parts.len()) != (found is .Dir) { return false }
+            }
+        } catch {
+            std.sys.IoError { .. } => { return false },
+        }
+    }
+    true
+}
+
+/// The saved bytes, when they are still the ones that were hashed.
+fn saved(task_dir: str, repro: std.json.Value) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try {
+        let path = "$task_dir/${text(repro, "artifact")}"
+        let found = std.sys.Fs.lstat(path)?
+        if !(found.kind is .File) || found.nlink != 1 { return .None }
+        let bytes = std.sys.Fs.read(path)?
+        if std.enc.hex_32(std.crypto.sha256(bytes.view_of())) != text(repro, "sha256") { return .None }
+        .Some(bytes)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+fn decoded(line: str) -> Option<std.json.Value> {
+    try {
+        let value: std.json.Value = std.json.decode(line)?
+        .Some(value)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+fn resolved(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(crew.lane_core.real(path)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+fn unnamed(why: str) -> std.json.Value {
+    with(result("", "named-test-unmeasured"), "testReason", string(why))
+}
+
+/// Node's `matchesGlob` itself, for the pattern forms `crew.calibration.glob` does not read.
+fn node_glob(pattern: str, file: str, r: crew.calibration.Runner, watcher: std.sys.SignalWatcher) -> Option<bool>
+needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let run = plain(r.checkout, ["node", "-e", "process.stdout.write(String(require('node:path').matchesGlob(process.argv[1], process.argv[2])))", "--", file.clone(), pattern.clone()].to_vec(), r, watcher)
+    if run.status != "green" { return .None }
+    if run.stdout == "true" { .Some(true) } else if run.stdout == "false" { .Some(false) } else { .None }
+}
+
+/// The events of `crew/proof-reporter.mjs` that are the named test, as `testState` reads them.
+fn node_state(output: str, root: str, file: str, title: str) -> std.json.Value needs { std.sys.Fs } {
+    let hits: Vec<std.json.Value> = []
+    for line in output.split("\n") {
+        let .Some(event) = decoded(line) else { continue }
+        let named = text(event, "file")
+        if text(event, "name") == title && named != "" && resolved(named) == .Some("$root/$file") { hits.push(event) }
+    }
+    if hits.len() != 1 { return unnamed(if hits.len() == 0 { "missing" } else { "ambiguous" }) }
+    let event = hits[0].clone()
+    for (mark, why) in [("skip", "skipped"), ("todo", "todo")] {
+        if at(event, mark) is .Bool { value: marked } && marked { return unnamed(why.clone()) }
+    }
+    if text(event, "type") == "test:pass" { return result("green", "") }
+    if text(event, "type") == "test:fail" && text(event, "failureType") == "testCodeFailure" { return result("red", "") }
+    let failed = text(event, "failureType")
+    unnamed(if failed == "hookFailed" { "hook-failed" } else if failed == "cancelledByParent" { "cancelled" } else { "not-body-failure" })
+}
+
+fn junit_state(path: str, title: str) -> std.json.Value needs { std.sys.Fs } {
+    try {
+        let .Some(cases) = crew.junit.cases(std.sys.Fs.read_text(path)?) else { return result("", "no-report") }
+        let found = crew.junit.state(cases, title)
+        if found == "red" || found == "green" { return result(found, "") }
+        unnamed(found)
+    } catch {
+        std.sys.IoError { .. } => result("", "no-report"),
+        std.Malformed { .. } => result("", "no-report"),
+    }
+}
+
+fn split(command: str, project_dir: str) -> Vec<str> {
+    crew.calibration.words(command, ["projectDir"].to_vec(), [project_dir.clone()].to_vec())
+}
+
+/// Whether `path` is a single-link file that already holds exactly `bytes`.
+fn holds(path: str, bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
+    try {
+        let found = std.sys.Fs.lstat(path)?
+        found.kind is .File && found.nlink == 1 && std.crypto.sha256(std.sys.Fs.read(path)?) == std.crypto.sha256(bytes)
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Writes the saved test into `tree` and runs it by the first proof entry that matches its file.
+fn one(mut tree: crew.calibration.Tree, repro: std.json.Value, task_dir: str, retained: bool, project: std.json.Value, report: str, script: str, r: crew.calibration.Runner, watcher: std.sys.SignalWatcher, mut rows: Vec<std.json.Value>) -> std.json.Value
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { std.sys.IoError } {
+    let file = text(repro, "file")
+    let title = text(repro, "title")
+    let entry: std.json.Value = .Null
+    for candidate in crew.seat_value.items(at(project, "proof")) {
+        let pattern = text(candidate, "match")
+        let known = crew.calibration.glob(pattern, file)
+        if known is .None { known = node_glob(pattern, file, r, watcher) }
+        let .Some(hit) = known else { return result("", "unsupported-runner") }
+        if hit {
+            entry = candidate.clone()
+            break
+        }
+    }
+    let node = entry.is_null()
+    if node && !(file.ends_with(".js") || file.ends_with(".cjs") || file.ends_with(".mjs")) { return result("", "unsupported-runner") }
+    let .Some(bytes) = saved(task_dir, repro) else { return result("", "artifact-failed") }
+    if !safe(tree.root, file) { return result("", "unsafe-path") }
+    if node && script == "" { return result("", "runner-failed") }
+    if text(entry, "build") != "" {
+        let argv = split(text(entry, "build"), r.project_dir)
+        let built = crew.calibration.in_tree(mut tree, argv.clone(), r.proof_ms, r, watcher)
+        noted(argv, built, mut rows)
+        if built.status != "green" { return setup_failure(tree.keep, "repro build", built) }
+    }
+    // The lane may keep the test, so the checked tree may already hold these exact bytes.
+    let path = "${tree.root}/$file"
+    if !safe(tree.root, file) { return result("", "unsafe-path") }
+    let present = std.sys.Fs.exists(path)?
+    if present && !(retained && holds(path, bytes)) { return result("", "unsafe-path") }
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? tree.root.clone())?
+    if !present { std.sys.Fs.write(path, bytes)? }
+    if text(entry, "setup") != "" {
+        let argv = split(text(entry, "setup"), r.project_dir)
+        let ready = crew.calibration.in_tree(mut tree, argv.clone(), r.proof_ms, r, watcher)
+        noted(argv, ready, mut rows)
+        if ready.status != "green" { return setup_failure(tree.keep, "repro setup", ready) }
+    }
+    if tree.keep { return result("", "cleanup-unproven") }
+    if !safe(tree.root, file) || !holds(path, bytes) { return result("", "artifact-failed") }
+    let argv: Vec<str> = []
+    if node {
+        for word in ["node", "--test", "--test-reporter=$script", "--test-reporter-destination=stdout", "--", file.clone()] { argv.push(word.clone()) }
+    } else {
+        let parts = file.split("/")
+        let base = parts[parts.len() - 1].clone()
+        let dots = base.split(".")
+        let stem = if dots.len() > 1 && !(dots.len() == 2 && dots[0] == "") { base[0..base.len() - dots[dots.len() - 1].len() - 1].clone() } else { base.clone() }
+        argv = crew.calibration.words(text(entry, "run"), ["file", "title", "stem", "report", "projectDir"].to_vec(), [file.clone(), title.clone(), stem, report.clone(), r.project_dir.clone()].to_vec())
+    }
+    let run = crew.calibration.in_tree(mut tree, argv.clone(), r.proof_ms, r, watcher)
+    let got = if run.unproven {
+        result("", "cleanup-unproven")
+    } else if !finished(run) {
+        result("", "runner-failed")
+    } else if node {
+        node_state(run.stdout, tree.root, file, title)
+    } else {
+        junit_state(report, title)
+    }
+    // As Node, only a run that measured nothing is journaled.
+    let why = text(got, "testReason")
+    let kept: Vec<(str, std.json.Value)> = []
+    for (key, value) in crew.seat_value.entries(got) {
+        if key != "testReason" { kept.push((key.clone(), value.clone())) }
+    }
+    let measured = crew.record_json.object(kept)
+    if at(measured, "state").is_null() {
+        let found = with(command_row("outward-test", argv, run), "measurementReason", at(measured, "reason"))
+        rows.push(if why == "" { found } else { with(found, "testReason", string(why)) })
+    }
+    measured
+}
+
+/// Node's `outward-warmup` row. An empty `discard` is a warmup that was kept.
+fn warmed(run: crew.checks.Run, command: str, seconds: std.json.Value, discard: str) -> std.json.Value {
+    let out = with(row("outward-warmup", run, command), "seconds", seconds)
+    out = with(out, "kept", .Bool { value: discard == "" })
+    out = with(out, "discardReason", if discard == "" { std.json.Value.Null } else { string(discard) })
+    if run.status == "green" { return out }
+    // A warmup that never ran has no output.
+    if seconds.is_null() { return with(with(out, "result", crew.record_json.object([("status", string(run.status)), ("reason", string(run.reason))].to_vec())), "streams", .Null) }
+    with(with(out, "result", journaled(run)), "streams", streams(run))
+}
+
+/// Runs `cp -a` or a `git` command in `dir`.
+fn plain(dir: str, argv: Vec<str>, r: crew.calibration.Runner, watcher: std.sys.SignalWatcher) -> crew.checks.Run
+needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    // A stop signal stays on the watcher, so that the scratch is still removed before it takes effect.
+    let controls = r.budgets.controls
+    controls.hold_stop = true
+    crew.checks.run(crew.checks.Spec {
+        cwd: dir.clone(), program: argv[0].clone(), args: argv[1..argv.len()].to_vec(), env: r.env.clone(), timeout_ms: r.budgets.setup_ms,
+    }, controls, watcher)
+}
+
+/// `plain` for the scratch `tree`, which is retired when a process of the command may still run.
+fn in_scratch(mut tree: crew.calibration.Tree, dir: str, argv: Vec<str>, r: crew.calibration.Runner, watcher: std.sys.SignalWatcher, mut rows: Vec<std.json.Value>) -> crew.checks.Run
+needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let run = plain(dir, argv.clone(), r, watcher)
+    noted(argv, run, mut rows)
+    if run.unproven { tree.keep = true }
+    if run.stopped { tree.stopped = true }
+    run
+}
+
+/// Puts the checkout back as the copy at `from`, ignored files included, on a detached `commit`.
+fn restore(mut tree: crew.calibration.Tree, from: str, commit: str, r: crew.calibration.Runner, watcher: std.sys.SignalWatcher, mut rows: Vec<std.json.Value>) -> bool
+needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    try {
+        std.sys.Fs.remove_tree(tree.root)?
+    } catch {
+        std.sys.IoError { .. } => { return false },
+    }
+    if in_scratch(mut tree, tree.tmp.clone(), ["cp", "-a", from.clone(), tree.root.clone()].to_vec(), r, watcher, mut rows).status != "green" { return false }
+    // `--no-deref` never moves a branch, even if a command attached HEAD.
+    if in_scratch(mut tree, tree.root.clone(), ["git", "update-ref", "--no-deref", "HEAD", commit.clone()].to_vec(), r, watcher, mut rows).status != "green" { return false }
+    in_scratch(mut tree, tree.root.clone(), ["git", "read-tree", "HEAD"].to_vec(), r, watcher, mut rows).status == "green"
+}
+
+/// HEAD, the index, what is not ignored and how tracked files differ, `.None` when unreadable.
+fn state(mut tree: crew.calibration.Tree, r: crew.calibration.Runner, watcher: std.sys.SignalWatcher, mut rows: Vec<std.json.Value>) -> Option<str>
+needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let reads = [["git", "rev-parse", "HEAD"].to_vec(), ["git", "write-tree"].to_vec(),
+        ["git", "status", "--porcelain", "--untracked-files=all"].to_vec(), ["git", "diff", "--no-ext-diff", "--binary", "HEAD"].to_vec()]
+    let out: Vec<str> = []
+    for argv in reads {
+        let run = in_scratch(mut tree, tree.root.clone(), argv.clone(), r, watcher, mut rows)
+        if run.status != "green" { return .None }
+        out.push(run.stdout.clone())
+    }
+    .Some(std.text.join(out, "\0"))
+}
+
+/// Runs `outwardWarmup`, kept only when it is green and changed ignored files alone. Returns why the
+/// checkout cannot be tested in, `.Null` when it can.
+fn warm(mut tree: crew.calibration.Tree, command: str, commit: str, r: crew.calibration.Runner, watcher: std.sys.SignalWatcher, mut rows: Vec<std.json.Value>) -> std.json.Value
+needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let copy = "${tree.tmp}/before-warmup"
+    let before = state(mut tree, r, watcher, mut rows)
+    if before is .None || in_scratch(mut tree, tree.tmp.clone(), ["cp", "-a", tree.root.clone(), copy.clone()].to_vec(), r, watcher, mut rows).status != "green" {
+        // A partial copy goes; a copy that may still be writing is left to the retired checkout.
+        if !tree.keep { std.sys.Fs.remove_tree(copy) ?? () }
+        let not_run = crew.checks.Run { status: "unmeasured", reason: "checkpoint-failed", code: .None, stdout: "", stderr: "", timed_out: false, unproven: false, stopped: false }
+        rows.push(warmed(not_run, command, .Null, if tree.keep { "cleanup-unproven" } else { "checkpoint-failed" }))
+        return if tree.keep { result("", "cleanup-unproven") } else { .Null }
+    }
+    let began = std.sys.Clock.now()
+    let run = crew.calibration.in_tree(mut tree, split(command, r.project_dir), r.proof_ms, r, watcher)
+    let seconds = std.json.Value.from_u64((std.sys.Clock.now() - began) / 1000000000)
+    let discard = ""
+    let broken: std.json.Value = .Null
+    if tree.stopped {
+        discard = "cancelled"
+    } else if !tree.keep {
+        if run.status != "green" {
+            discard = if run.reason == "" { "runner-failed" } else { run.reason.clone() }
+        } else if state(mut tree, r, watcher, mut rows) != before {
+            discard = "scratch-changed"
+        }
+        if discard != "" && !restore(mut tree, copy, commit, r, watcher, mut rows) { broken = result("", "unsafe-path") }
+    }
+    if tree.keep {
+        discard = "cleanup-unproven"
+        broken = result("", "cleanup-unproven")
+    }
+    rows.push(warmed(run, command, seconds, discard))
+    broken
+}
+
+/// The scratch checkout of a rerun, which both passes use.
+struct Scratch {
+    /// At most one: a checkout that cannot be used any more is disposed of and replaced.
+    trees: Vec<crew.calibration.Tree> = []
+    /// A test ran since the checkout was last as setup left it, for `commit`.
+    used: bool = false
+    commit: str = ""
+    /// A warmup whose cleanup was not proved does not run again.
+    cold: bool = false
+    stopped: bool = false
+}
+
+/// The copy a used checkout is put back from.
+fn copy_of(tree: crew.calibration.Tree) -> str { "${tree.tmp}/saved" }
+
+fn put_back(mut scratch: Scratch, r: crew.calibration.Runner, watcher: std.sys.SignalWatcher, mut rows: Vec<std.json.Value>) -> std.json.Value
+needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    if !scratch.used { return .Null }
+    scratch.used = false
+    if restore(mut scratch.trees[0], copy_of(scratch.trees[0]), scratch.commit, r, watcher, mut rows) { return .Null }
+    result("", if scratch.trees[0].keep { "cleanup-unproven" } else { "unsafe-path" })
+}
+
+/// Makes the scratch a checkout of `commit`, new or moved from the tree before. Returns why it cannot be
+/// tested in, `.Null` when it can: the tests must see the tree they are said to be about.
+fn prepare(mut scratch: Scratch, commit: str, tree_id: str, project: std.json.Value, r: crew.calibration.Runner, watcher: std.sys.SignalWatcher, mut rows: Vec<std.json.Value>) -> std.json.Value
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { std.sys.IoError } {
+    if commit == "" { return setup_failed("git commit-tree") }
+    if scratch.trees.len() > 0 {
+        let broken = put_back(mut scratch, r, watcher, mut rows)
+        if scratch.trees[0].stopped { return if broken.is_null() { result("", "cancelled") } else { broken } }
+        // The last test broke the checkout, not this pass: it gets a new one.
+        if !broken.is_null() { drop(mut scratch, r, watcher, mut rows) }
+    }
+    if scratch.trees.len() > 0 {
+        // Ignored files, so what setup and warmup made, stay.
+        let moved = in_scratch(mut scratch.trees[0], scratch.trees[0].root.clone(), ["git", "-c", "core.hooksPath=/dev/null", "checkout", "--quiet", "--detach", commit.clone()].to_vec(), r, watcher, mut rows)
+        if moved.status != "green" { return setup_failure(scratch.trees[0].keep, "git checkout", moved) }
+        std.sys.Fs.remove_tree(copy_of(scratch.trees[0]))?
+    } else {
+        let added = crew.calibration.add(mut scratch.trees, r, watcher)?
+        noted(["git", "worktree", "add"].to_vec(), added, mut rows)
+        if added.status != "green" { return setup_failure(scratch.trees.len() > 0 && scratch.trees[0].keep, "git worktree add", added) }
+        if text(project, "worktreeSetup") != "" {
+            let argv = split(text(project, "worktreeSetup"), r.project_dir)
+            let ready = crew.calibration.in_tree(mut scratch.trees[0], argv.clone(), r.budgets.setup_ms, r, watcher)
+            noted(argv, ready, mut rows)
+            rows.push(row("worktree-setup", ready, text(project, "worktreeSetup")))
+            if ready.status != "green" { return setup_failure(scratch.trees[0].keep, "worktree setup", ready) }
+        }
+        if text(project, "outwardWarmup") != "" && !scratch.cold {
+            let broken = warm(mut scratch.trees[0], text(project, "outwardWarmup"), commit, r, watcher, mut rows)
+            if scratch.trees[0].keep { scratch.cold = true }
+            if !broken.is_null() { return broken }
+        }
+    }
+    for (argv, wanted, phase) in [(["git", "rev-parse", "HEAD"].to_vec(), commit.clone(), "scratch HEAD differs from prepared commit"), (["git", "write-tree"].to_vec(), tree_id.clone(), "scratch index differs from checked tree")] {
+        let read = in_scratch(mut scratch.trees[0], scratch.trees[0].root.clone(), argv.clone(), r, watcher, mut rows)
+        if read.status != "green" { return setup_failure(scratch.trees[0].keep, "read scratch state", read) }
+        if crew.readgate.trim_space(read.stdout) != wanted { return setup_failed(phase) }
+    }
+    let copied = in_scratch(mut scratch.trees[0], scratch.trees[0].tmp.clone(), ["cp", "-a", scratch.trees[0].root.clone(), copy_of(scratch.trees[0])].to_vec(), r, watcher, mut rows)
+    if copied.status != "green" { return setup_failure(scratch.trees[0].keep, "snapshot scratch inputs", copied) }
+    scratch.commit = commit.clone()
+    .Null
+}
+
+/// Removes the checkout, or says in an `outward-cleanup` row where it was kept.
+fn drop(mut scratch: Scratch, r: crew.calibration.Runner, watcher: std.sys.SignalWatcher, mut rows: Vec<std.json.Value>)
+needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    for tree in scratch.trees {
+        if tree.stopped { scratch.stopped = true }
+        if crew.calibration.dispose(tree, r, watcher) is .Some((why, kept)) {
+            let left = crew.record_json.object([("status", string("unmeasured")), ("reason", string("cleanup-unproven")), ("kept", string(kept)), ("detail", string(why))].to_vec())
+            rows.push(crew.record_json.object([("check", string("outward-cleanup")), ("result", left)].to_vec()))
+        }
+    }
+    scratch.trees = []
+    scratch.used = false
+}
+
+/// Runs the checks at `which` on `commit`, one after another. A checkout that cannot be used gives every
+/// check left its reason, and is gone when the next pass starts.
+fn batch(mut scratch: Scratch, mut checks: Vec<std.json.Value>, which: Vec<u64>, side: str, commit: str, tree_id: str, project: std.json.Value, task_dir: str, script: str, r: crew.calibration.Runner, watcher: std.sys.SignalWatcher, mut rows: Vec<std.json.Value>)
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let own = r
+    own.revision = commit.clone()
+    let broken = try { prepare(mut scratch, commit, tree_id, project, own, watcher, mut rows)? } catch {
+        std.sys.IoError { .. } => if scratch.trees.len() > 0 && scratch.trees[0].keep { result("", "cleanup-unproven") } else { setup_failed("scratch I/O") },
+    }
+    for i in which {
+        if scratch.trees.len() > 0 && scratch.trees[0].stopped { break }
+        if broken.is_null() { broken = put_back(mut scratch, own, watcher, mut rows) }
+        let repro = at(checks[i], "repro")
+        let got = broken.clone()
+        if got.is_null() {
+            scratch.used = true
+            got = try { one(mut scratch.trees[0], repro, task_dir, side == "rerun", project, "${scratch.trees[0].tmp}/report-$side-$i.xml", script, own, watcher, mut rows)? } catch {
+                std.sys.IoError { .. } => result("", "runner-failed"),
+            }
+            if scratch.trees[0].keep {
+                broken = result("", "cleanup-unproven")
+                got = broken.clone()
+            }
+        }
+        if side == "rerun" { got = with(got, "tree", string(tree_id)) }
+        checks[i] = with(checks[i], "repro", with(repro, side, got))
+    }
+    if !broken.is_null() { drop(mut scratch, own, watcher, mut rows) }
+}
+
+/// A commit of `tree` on `base`, which no ref names.
+fn commit_of(tree: str, base: str, r: crew.calibration.Runner, watcher: std.sys.SignalWatcher, mut rows: Vec<std.json.Value>) -> str
+needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let argv = ["git", "-c", "user.name=crew", "-c", "user.email=crew@localhost", "commit-tree", tree.clone(), "-p", base.clone(), "-m", "outward"].to_vec()
+    let made = plain(r.checkout, argv.clone(), r, watcher)
+    noted(argv, made, mut rows)
+    if made.status == "green" { crew.readgate.trim_space(made.stdout) } else { "" }
+}
+
+fn due(check: std.json.Value) -> bool {
+    let repro = at(check, "repro")
+    text(repro, "artifact") != "" && at(repro, "rerun").is_null()
+}
+
+/// Whether a check still has a saved test that no rerun has measured.
+pub fn owes(checks: std.json.Value) -> bool {
+    for check in crew.seat_value.items(checks) { if due(check) { return true } }
+    false
+}
+
+/// `crew/proof-reporter.mjs` of the crew home.
+fn reporter() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    try {
+        let .Some(found) = crew.node_script()? else { return .None }
+        let home = found[0..found.len() - "bin/crew.mjs".len()].clone()
+        resolved("${home}crew/proof-reporter.mjs")
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// Measures every saved test: first on its pre-fix tree, then each again on `tree`, whose parent is
+/// `head`. A stop signal is left until the scratch is gone and is then the caller's to act on.
+pub fn measure(checks: std.json.Value, spec: std.json.Value, task_dir: str, checkout: str, head: str, tree: str) -> Measured
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { std.sys.IoError } {
+    let out: Vec<std.json.Value> = []
+    for check in crew.seat_value.items(checks) { out.push(check.clone()) }
+    let rows: Vec<std.json.Value> = []
+    let project = at(spec, "project")
+    let budgets = crew.calibration.Budgets.new()
+    let r = crew.calibration.Runner.new(checkout, text(spec, "projectDir"), budgets)
+    r.prefix = "crew-outward"
+    // Every lane command sees its own lane's name, never one the caller inherited.
+    let env: Vec<str> = []
+    for entry in r.env {
+        if !entry.starts_with("CREW_LANE=") { env.push(entry.clone()) }
+    }
+    env.push("CREW_LANE=${text(spec, "id")}")
+    r.env = env
+    if crew.record_json.integer(at(project, "proofTimeoutMs")) is .Some(limit) { r.proof_ms = limit.to_u64() }
+    let script = reporter() ?? ""
+    let watcher = crew.child.stop_signals()?
+    let all: Vec<u64> = []
+    let first: Vec<u64> = []
+    for i in 0..out.len() {
+        if !due(out[i]) { continue }
+        all.push(i)
+        if at(at(out[i], "repro"), "initial").is_null() { first.push(i) }
+    }
+    let scratch = Scratch {}
+    // Every saved test comes from the first batch, so they share one pre-fix tree.
+    if first.len() > 0 {
+        let repro = at(out[first[0]], "repro")
+        let before = commit_of(text(repro, "tree"), text(repro, "base"), r, watcher, mut rows)
+        batch(mut scratch, mut out, first, "initial", before, text(repro, "tree"), project, task_dir, script, r, watcher, mut rows)
+    }
+    let halted = scratch.stopped || scratch.trees.len() > 0 && scratch.trees[0].stopped
+    if all.len() > 0 && !halted {
+        let checked = commit_of(tree, head, r, watcher, mut rows)
+        batch(mut scratch, mut out, all, "rerun", checked, tree, project, task_dir, script, r, watcher, mut rows)
+    }
+    drop(mut scratch, r, watcher, mut rows)
+    let pending = try { std.sys.Signals.wait(watcher, .Some(0))?.is_some() } catch { std.sys.IoError { .. } => true }
+    std.sys.Signals.close(move watcher)?
+    Measured { checks: .List { items: out.items }, rows, stopped: scratch.stopped || pending }
+}

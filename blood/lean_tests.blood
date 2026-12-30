@@ -60,9 +60,12 @@ test "an early refusal journals one stopped verdict row, and none when the spec 
     }
 }
 
-test "the PR body states which steps did not run" {
-    let body = pr_body(admitted("")?, "", "", "feat: x", "", "", [], [], [], "")
-    assert body.contains("## Verification\n- outward-check: not run (step-not-ported)")
+test "open points at one place are listed together and name the outward item there" {
+    let open = [std.json.Value.parse("{\"id\":\"S1\",\"severity\":\"should-fix\",\"location\":\"a:1\",\"summary\":\"First. More.\"}")?, std.json.Value.parse("{\"id\":\"outward-doc-1\",\"outwardId\":\"D1\",\"severity\":\"should-fix\",\"location\":\"a:1\",\"summary\":\"Say it. More.\"}")?].to_vec()
+    let items = [std.json.Value.parse("{\"id\":\"D1\",\"kind\":\"docs\",\"location\":\"a:1\"}")?].to_vec()
+    let body = pr_body(admitted("")?, "", "", "feat: x", "", "", open, [], [], "", "## Outward review\n\n- D1", items)
+    assert body.contains("- should-fix S1 (also outward D1, a:1): First.\n  also raised as D1 (outward docs): Say it.")
+    assert body.contains("## Verification\n\n## Outward review")
 }
 
 test "the PR body carries no Acceptance block, even for a spec with acceptance ids" {

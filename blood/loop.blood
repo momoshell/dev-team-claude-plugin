@@ -17,7 +17,7 @@ pub enum Stage {
 /// What a stage's handler found.
 @derive(Copy, std.Eq, std.Hash, std.Show)
 pub enum Event {
-    /// The stage is done, or is not ported and did not run.
+    /// The stage is done.
     Passed
     /// The builder has to change its work.
     Rework
@@ -123,8 +123,6 @@ pub struct Row {
     /// Where a rework goes; `.None` when the stage cannot ask for one.
     pub rework: Option<Stage>
     pub stops: Vec<Stop>
-    /// False for a step that is not ported: it says so and passes.
-    pub ported: bool
     /// Where the checks run again; `.None` when the stage cannot ask for that.
     pub again: Option<Stage> = .None
     /// True for a step that writes its own journal rows, under Node's names, and no stage rows.
@@ -132,16 +130,12 @@ pub struct Row {
 }
 
 fn row(stage: Stage, name: str, next: Option<Stage>, rework: Option<Stage>, stops: Vec<Stop>) -> Row {
-    Row { stage, name: name.clone(), next, rework, stops: stops.clone(), ported: true }
+    Row { stage, name: name.clone(), next, rework, stops: stops.clone() }
 }
 
 /// A step that writes its own rows, after which the lane may go back to its checks.
 fn moving(stage: Stage, name: str, next: Option<Stage>, rework: Option<Stage>, again: Option<Stage>, stops: Vec<Stop>) -> Row {
-    Row { stage, name: name.clone(), next, rework, stops: stops.clone(), ported: true, again, silent: true }
-}
-
-fn unported(stage: Stage, name: str, next: Option<Stage>) -> Row {
-    Row { stage, name: name.clone(), next, rework: .None, stops: [], ported: false }
+    Row { stage, name: name.clone(), next, rework, stops: stops.clone(), again, silent: true }
 }
 
 fn seat_stops(more: Vec<Stop>) -> Vec<Stop> {
@@ -183,9 +177,9 @@ pub fn table() -> Vec<Row> {
         proof_row(),
         moving(.Predict, "predict", .Some(.Suite), .Some(.Build), .Some(.FastCheck), on_move),
         row(.Suite, "suite", .Some(.Review), .Some(.Build), suite_stops([.DirtyWorktree])),
-        row(.Review, "review", .Some(.SecondReview), .Some(.Build), seat_stops([.PathsUnmeasured, .DirtyWorktree, .RoundBound])),
-        row(.SecondReview, "second-review", .Some(.OutwardCheck), .Some(.Build), seat_stops([.PathsUnmeasured, .DirtyWorktree, .RoundBound])),
-        unported(.OutwardCheck, "outward-check", .Some(.Commit)),
+        row(.Review, "review", .Some(.SecondReview), .Some(.Build), seat_stops([.HeadMoved, .PathsUnmeasured, .DirtyWorktree, .RoundBound])),
+        row(.SecondReview, "second-review", .Some(.OutwardCheck), .Some(.Build), seat_stops([.HeadMoved, .PathsUnmeasured, .DirtyWorktree, .RoundBound])),
+        row(.OutwardCheck, "outward-review", .Some(.Commit), .Some(.Build), [.HeadMoved, .PathsUnmeasured, .DirtyWorktree, .RunnerThrew]),
         row(.Commit, "commit", .Some(.Fetch), .None, [.PathsUnmeasured, .DirtyWorktree, .CommitFailed, .NothingToCommit, .RunnerThrew]),
         row(.Fetch, "fetch", .Some(.Rebase), .None, [.FetchFailed, .RunnerThrew]),
         row(.Rebase, "rebase", .Some(.Recheck), .Some(.Build), on_move),
@@ -231,11 +225,6 @@ pub struct State {
     pub ending: Ending
     /// A mechanical lane's one suite repair turn is taken.
     pub repaired: bool = false
-    /// Set after a publication recheck: the review that follows spends no round.
-    pub free: bool = false
-    /// Set by a CI repair: its turn and the next review spend no round, whatever sends the build
-    /// back in between.
-    pub ci: bool = false
 }
 
 /// The first stage of a run: the plan, or on a mechanical lane the fetch.
@@ -285,21 +274,4 @@ pub fn step(rows: Vec<Row>, state: State, event: Event) -> Option<State> {
             .Some(ended(state, .Stopped { why }))
         },
     }
-}
-
-/// The outcome row of a step that is not ported.
-pub fn not_ported() -> std.json.Value {
-    let out = std.json.object()
-    out.push("status", std.json.Value.Str { value: "unmeasured" })
-    out.push("reason", std.json.Value.Str { value: "step-not-ported" })
-    out.finish()
-}
-
-/// The `## Verification` lines of the PR body: every step the loop did not run.
-pub fn verification() -> str {
-    let lines = "## Verification"
-    for r in table() {
-        if !r.ported { lines.push("\n- ${r.name}: not run (step-not-ported)") }
-    }
-    lines
 }

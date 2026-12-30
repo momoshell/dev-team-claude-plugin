@@ -1,0 +1,305 @@
+/// The outward review's report and what the PR says of it, as `crew/loop.mjs` and `crew/lane-core.mjs`
+/// have them.
+namespace crew.outward
+
+fn string(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+fn at(v: std.json.Value, key: str) -> std.json.Value {
+    crew.seat_value.at(v, key)
+}
+
+fn array(move all: Vec<std.json.Value>) -> std.json.Value {
+    .List { items: all.items }
+}
+
+fn text(v: std.json.Value, key: str) -> str {
+    crew.lane_core.text(v, key) ?? ""
+}
+
+/// Node's `outwardFailure`: why a scan is unmeasured, `.None` when its report stands. `cut` is the
+/// failed turn's reason code and `error` what reading the return file said.
+pub fn failure(authentication: bool, cut: str, turn_failed: bool, error: str, clean: bool) -> Option<str> {
+    if authentication { return .Some("authentication-failed") }
+    if cut == "acp-seat-refused" { return .Some("turn-refused") }
+    if cut == "acp-seat-deadline" || cut == "acp-permission-stall" { return .Some("turn-timeout") }
+    if turn_failed { return .Some("turn-failed") }
+    if error == "no return file" || error == "return file unreadable" { return .Some("return-unreadable") }
+    if error == "the seat returned an empty file" { return .Some("return-empty") }
+    if !error.is_empty() { return .Some("return-invalid-json") }
+    if !clean { return .Some("report-refused") }
+    .None
+}
+
+/// Node's `outwardOutcome`: the stage's outcome. A docs item gets an id no open reviewer finding in
+/// `taken` has, so that a closure names it alone.
+pub fn outcome(why: Option<str>, envelope: std.json.Value, dropped: Vec<str>, taken: Vec<str>) -> std.json.Value {
+    let report: Vec<(str, std.json.Value)> = []
+    let status = "done"
+    let reason: std.json.Value = .Null
+    if why is .Some(said) {
+        status = "unmeasured"
+        reason = string(said)
+        report.push(("items", .Null))
+        report.push(("reason", string(said)))
+        report.push(("docsIds", array([])))
+    } else {
+        let items = at(at(envelope, "details"), "items")
+        let ids: Vec<std.json.Value> = []
+        let next: u64 = 0
+        for item in crew.seat_value.items(items) {
+            if text(item, "kind") != "docs" { continue }
+            loop {
+                next += 1
+                if !taken.contains("outward-doc-$next") { break }
+            }
+            ids.push(string("outward-doc-$next"))
+        }
+        report.push(("items", items))
+        report.push(("reason", .Null))
+        report.push(("docsIds", array(move ids)))
+        if dropped.len() > 0 {
+            let reasons: Vec<std.json.Value> = []
+            for one in dropped { reasons.push(string(one)) }
+            report.push(("dropped", crew.record_json.object([("count", std.json.Value.from_u64(dropped.len())), ("reasons", array(move reasons))].to_vec())))
+        }
+    }
+    crew.record_json.object([("status", string(status)), ("reason", reason), ("report", crew.record_json.object(report))].to_vec())
+}
+
+/// Node's `oneLine`: each run of white space that holds a line break becomes one space.
+fn one_line(said: str) -> str {
+    let lines: Vec<str> = []
+    for line in said.replace("\r", "\n").split("\n") {
+        let trimmed = crew.published_points.trim(line)
+        if !trimmed.is_empty() { lines.push(trimmed) }
+    }
+    std.text.join(lines, " ")
+}
+
+/// Node's `firstSentence`, cut at 200 characters as they will be published.
+pub fn first_sentence(summary: str) -> str {
+    let line = one_line(summary)
+    let first = line.split(". ")[0].clone()
+    let sentence = if first.len() < line.len() { "$first." } else { line.clone() }
+    let published = crew.publish.without_issue_tokens(sentence)
+    let count: u64 = 0
+    for _ in published.chars() { count += 1 }
+    if count <= 200 { return sentence }
+    let cut = ""
+    let kept: u64 = 0
+    for c in published.chars() {
+        if kept == 199 { break }
+        cut.push_char(c)
+        kept += 1
+    }
+    "$cut…"
+}
+
+/// Node's `outwardReportNote` for a scan's report.
+fn note(report: std.json.Value) -> Option<str> {
+    if crew.lane_core.text(report, "reason") is .Some(why) { return .Some("Not measured: $why.") }
+    let dropped = at(report, "dropped")
+    if dropped.is_null() { return .None }
+    let count = crew.record_json.integer(at(dropped, "count")) ?? 0
+    let reasons: Vec<str> = []
+    for one in crew.seat_value.items(at(dropped, "reasons")) {
+        let said = crew.seat_value.str_of(one) ?? ""
+        if !reasons.contains(said) { reasons.push(said.clone()) }
+    }
+    .Some("$count ${if count == 1 { "item" } else { "items" }} dropped: ${std.text.join(reasons, "; ")}.")
+}
+
+/// The `## Outward review` section of the PR body. `closed` lists the docs ids a reviewer closed and
+/// `tree` is the published one, when it was measured.
+pub fn section(report: std.json.Value, closed: Vec<str>, tree: Option<str>) -> str {
+    let lines: Vec<str> = ["## Outward review", ""].to_vec()
+    if !at(report, "items").is_null() {
+        let points = crew.published_points.outward_points(report, closed, tree)
+        if points.len() == 0 { lines.push("No items.") }
+        for point in points {
+            let item = point.item.clone()
+            let named = "${one_line(text(item, "id"))} (${text(item, "kind")}"
+            let locations = "${one_line(text(item, "location"))} <> ${one_line(text(item, "other"))}"
+            if point.resolved {
+                lines.push("- $named, resolved): $locations: ${first_sentence(text(item, "summary"))}")
+                continue
+            }
+            let state = if point.state is .Some(said) { ", $said" } else { "" }
+            let citation = if point.check is .Some(check) { text(check, "citation") } else { "" }
+            let cited = if citation.is_empty() { citation } else { "${one_line(citation)}: " }
+            lines.push("- $named$state): $cited$locations: ${one_line(text(item, "summary"))} Fix: ${one_line(text(item, "fix"))}")
+        }
+    }
+    if note(report) is .Some(said) { lines.push(said) }
+    crew.publish.without_issue_tokens(std.text.join(lines, "\n"))
+}
+
+/// Node's `MAX_OPEN_FINDINGS_TURNS`.
+pub const MAX_TURNS: u64 = 3
+
+/// What one open-findings turn is sent.
+pub struct Batch {
+    /// The turn's feedback: open should-fixes, then in the first batch the docs items and the owed ones.
+    pub feedback: Vec<std.json.Value>
+    /// The non-docs items the builder owes an answer for, each `{id, item}`.
+    pub owed: Vec<std.json.Value>
+}
+
+fn member(mut all: Vec<(str, std.json.Value)>, key: str, value: std.json.Value) {
+    crew.record_json.put(mut all, key, value)
+}
+
+fn extended(item: std.json.Value, more: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let all = crew.seat_value.entries(item)
+    for (key, value) in more { member(mut all, key, value.clone()) }
+    crew.record_json.object(all)
+}
+
+/// The docs items no reviewer closed, as findings under the ids a closure names.
+pub fn docs_findings(report: std.json.Value, closed: Vec<str>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if report.is_null() { return out }
+    let ids = crew.seat_value.items(at(report, "docsIds"))
+    let doc: u64 = 0
+    for item in crew.seat_value.items(at(report, "items")) {
+        if text(item, "kind") != "docs" { continue }
+        let id = if doc < ids.len() { crew.seat_value.str_of(ids[doc]) ?? "" } else { "" }
+        doc += 1
+        if closed.contains(id) { continue }
+        out.push(extended(item, [("id", string(id)), ("outwardId", at(item, "id")), ("location", at(item, "other")), ("changed", at(item, "location")), ("severity", string("should-fix"))].to_vec()))
+    }
+    out
+}
+
+/// The batch after a review: every open should-fix in `kept`, each with its role, and in the first batch each docs item and
+/// every other item as an owed answer, under an id nothing else in the batch has.
+pub fn batch(report: std.json.Value, kept: Vec<std.json.Value>, closed: Vec<str>, initial: bool) -> Batch {
+    let out = Batch { feedback: [], owed: [] }
+    for finding in kept { out.feedback.push(finding.clone()) }
+    if !initial { return out }
+    for doc in docs_findings(report, closed) { out.feedback.push(doc.clone()) }
+    let taken: Vec<str> = []
+    for one in out.feedback { taken.push(text(one, "id")) }
+    let at_item: u64 = 0
+    for item in crew.seat_value.items(at(report, "items")) {
+        if text(item, "kind") == "docs" { continue }
+        at_item += 1
+        let id = "outward-item-$at_item"
+        while taken.contains(id) { id.push("_") }
+        taken.push(id.clone())
+        out.feedback.push(extended(item, [("id", string(id)), ("outwardId", at(item, "id")), ("severity", string("should-fix"))].to_vec()))
+        out.owed.push(crew.record_json.object([("id", string(id)), ("item", item.clone())].to_vec()))
+    }
+    out
+}
+
+fn slot(turn: u64, index: u64) -> str {
+    "$turn-${index + 1}"
+}
+
+/// Where a builder of turn `turn` saves the test of the item at `index`.
+pub fn candidate(task_dir: str, turn: u64, index: u64) -> str {
+    "$task_dir/outward-candidate-${slot(turn, index)}"
+}
+
+/// Code, not the builder's word, keeps the test: the bytes of the latest issued candidate, a regular
+/// file with one link, frozen once and hashed. Only an absent path steps back to an earlier turn's.
+fn freeze(task_dir: str, turn: u64, index: u64) -> Option<(str, str)> needs { std.sys.Fs } {
+    let from = turn
+    while from > 0 {
+        let path = candidate(task_dir, from, index)
+        try {
+            let found = std.sys.Fs.lstat(path)?
+            if !(found.kind is .File) || found.nlink != 1 { return .None }
+            let bytes = std.sys.Fs.read(path)?
+            let artifact = "outward-repro-${slot(turn, index)}.bin"
+            crew.onboard_record.create_new("$task_dir/$artifact", bytes.view_of())?
+            return .Some((artifact, std.enc.hex_32(std.crypto.sha256(bytes.view_of()))))
+        } catch {
+            std.sys.IoError { kind: .NotFound, .. } => { from -= 1 },
+            std.sys.IoError { .. } => { return .None },
+        }
+    }
+    .None
+}
+
+/// The checks of a builder's answers, in the items' order. `tree` and `base` name the tree from
+/// before the fix.
+pub fn checks(envelope: std.json.Value, owed: Vec<std.json.Value>, task_dir: str, turn: u64, tree: str, base: str) -> std.json.Value
+needs { std.sys.Fs } {
+    let answers = crew.seat_value.items(at(at(envelope, "details"), "outwardAnswers"))
+    let out: Vec<std.json.Value> = []
+    for i in 0..owed.len() {
+        let id = text(owed[i], "id")
+        for answer in answers {
+            if text(answer, "id") != id { continue }
+            let said: Vec<(str, std.json.Value)> = []
+            for (key, value) in crew.seat_value.entries(answer) {
+                if key != "id" && key != "result" { said.push((key.clone(), value.clone())) }
+            }
+            let check: Vec<(str, std.json.Value)> = [("answer", at(answer, "result")), ("turnId", at(envelope, "id"))].to_vec()
+            if text(answer, "result") != "fixed" {
+                for (key, value) in said { check.push((key.clone(), value.clone())) }
+            } else {
+                if freeze(task_dir, turn, i) is .Some((artifact, sha256)) {
+                    said.push(("artifact", string(artifact)))
+                    said.push(("sha256", string(sha256)))
+                    // A later tree may already hold the fix, so it is never used in an unknown one's place.
+                    if tree.is_empty() {
+                        said.push(("initial", unmeasured("pre-fix-tree-unknown")))
+                    } else {
+                        said.push(("tree", string(tree)))
+                        said.push(("base", string(base)))
+                    }
+                } else {
+                    said.push(("initial", unmeasured("artifact-failed")))
+                }
+                check.push(("repro", crew.record_json.object(said)))
+            }
+            out.push(crew.record_json.object(check))
+            break
+        }
+    }
+    array(move out)
+}
+
+fn unmeasured(reason: str) -> std.json.Value {
+    crew.record_json.object([("state", std.json.Value.Null), ("reason", string(reason))].to_vec())
+}
+
+/// The report with the builder's checks folded in.
+pub fn answered(report: std.json.Value, checks: std.json.Value) -> std.json.Value {
+    extended(report, [("checks", checks.clone())].to_vec())
+}
+
+/// What the next reviewer hears of the builder's answers. It gets no saved-test handle.
+pub fn context(owed: Vec<std.json.Value>, checks: std.json.Value) -> Vec<std.json.Value> {
+    let listed = crew.seat_value.items(checks)
+    let out: Vec<std.json.Value> = []
+    for i in 0..owed.len() {
+        if i >= listed.len() { break }
+        let said: Vec<(str, std.json.Value)> = [("result", at(listed[i], "answer"))].to_vec()
+        for (key, value) in crew.seat_value.entries(listed[i]) {
+            if key == "reason" || key == "writer" || key == "citation" { said.push((key.clone(), value.clone())) }
+        }
+        for key in ["file", "title", "input", "writer"] {
+            let found = at(at(listed[i], "repro"), key)
+            if !found.is_null() { said.push((key.clone(), found)) }
+        }
+        let item = at(owed[i], "item")
+        out.push(extended(item, [("id", at(owed[i], "id")), ("outwardId", at(item, "id")), ("contextOnly", .Bool { value: true }), ("builderAnswer", crew.record_json.object(said))].to_vec()))
+    }
+    out
+}
+
+/// Node's `outwardRunner`: what a builder is told of how its saved test will be run.
+pub fn runner(spec: std.json.Value) -> str {
+    let entries = at(at(spec, "project"), "proof")
+    let dir = at(spec, "projectDir")
+    let said: Vec<(str, std.json.Value)> = [("proof", if entries.is_null() { array([]) } else { entries })].to_vec()
+    if !dir.is_null() { said.push(("projectDir", dir)) }
+    said.push(("instructions", string("Run from the checkout root. Choose a new test file for the first matching proof entry. Run build before adding the file, then setup and run, if configured. Split each command on whitespace before substituting {file}, {title}, {stem}, {report} (a fresh JUnit file outside the checkout), and {projectDir}. For an unmatched .js, .cjs or .mjs file use node --test -- <file>.")))
+    crew.record_json.object(said).encode()
+}

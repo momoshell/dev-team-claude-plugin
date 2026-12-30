@@ -1,0 +1,102 @@
+namespace crew.continuation
+
+fn sh(dir: str, script: str) needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
+    let watcher = crew.child.stop_signals()?
+    let out = crew.checks.run(crew.checks.Spec { cwd: dir.clone(), program: "sh", args: ["-ec", script.clone()].to_vec(), env: crew.checks.git_env(), timeout_ms: 60000 }, crew.checks.Controls.new(), watcher)
+    crew.child.end_if_stopped(move watcher, false)?
+    assert out.status == "green"
+}
+
+@timeout(ms: 180000)
+test "every change to the checkout of a paused lane is named, and the restored checkout is the recorded one" {
+    provide { std.sys.Host } { provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let root = std.test.TempDir.path(dir).clone()
+        sh(root, "git init -q -b lane . && git config user.name t && git config user.email t@example.invalid && echo one > a && echo one > hidden && echo one > run && ln -s a link && git add -A && git commit -qm base && git update-index --assume-unchanged hidden && echo new > untracked")?
+        let ms: u64 = 60000
+        let .Some(before) = checkout(root, ms) else { assert false; return }
+        assert before.unreadable.len() == 0
+        assert drift(root, before, ms).is_none()
+        for (change, restore, path) in [
+            ("echo two > a", "echo one > a", "a"),
+            ("echo two > hidden", "echo one > hidden", "hidden"),
+            ("chmod +x run", "chmod -x run", "run"),
+            ("echo two > untracked", "echo new > untracked", "untracked"),
+            ("ln -sfn run link", "ln -sfn a link", "link"),
+            ("echo two > a && git add a && echo one > a", "git add a", "a"),
+            (": > extra && git add -N extra", "git rm -q --cached extra && rm extra", "extra"),
+            ("mkdir sub && git init -q sub && echo x > sub/f", "rm -rf sub", "sub/"),
+        ] {
+            sh(root, change.clone())?
+            let .Some(found) = drift(root, before, ms) else { assert false; return }
+            assert found.changed.contains(path.clone())
+            sh(root, restore.clone())?
+            assert drift(root, before, ms).is_none()
+        }
+        // Another branch at the same commit changes no path.
+        sh(root, "git checkout -q -b other")?
+        let .Some(moved) = drift(root, before, ms) else { assert false; return }
+        assert moved.changed.len() == 0 && moved.unreadable.is_none()
+        sh(root, "git checkout -q lane")?
+        // A target that is not UTF-8 cannot be compared, so it is never taken as unchanged.
+        sh(root, "ln -sfn \"$$(printf 'a\\377')\" link")?
+        let .Some(raw) = drift(root, before, ms) else { assert false; return }
+        assert raw.unreadable == .Some(["link"].to_vec())
+        sh(root, "ln -sfn a link && mkfifo pipe")?
+        sh(root, "rm pipe && rm untracked && mkfifo untracked")?
+        sh(root, "rm untracked && echo new > untracked && mv a saved && mkfifo a")?
+        let .Some(unread) = drift(root, before, ms) else { assert false; return }
+        assert unread.unreadable == .Some(["a"].to_vec())
+        sh(root, "rm a && mv saved a && mv .git .hidden")?
+        let .Some(blind) = drift(root, before, ms) else { assert false; return }
+        assert blind.changed.len() == 0 && blind.unreadable == .Some([])
+    } }
+}
+
+test "only a version 1 Blood record of this lane is read, and a Node record is refused by name" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let task = std.test.TempDir.path(dir).clone()
+        let token = "01234567-89ab-4cde-a012-3456789abcde"
+        let path = "$task/${record_name(token)}"
+        for (body, want) in [
+            ("{\"version\":2,\"lane\":\"lane\",\"cwd\":\"/w\"}", "version 1"),
+            ("{\"version\":1,\"lane\":\"other\",\"cwd\":\"/w\"}", "another lane"),
+            ("{\"version\":1,\"lane\":\"lane\",\"cwd\":\"/x\"}", "another lane"),
+            ("nonsense", "not a pause record"),
+            ("{\"version\":1,\"lane\":\"lane\",\"cwd\":\"/w\"}", ""),
+        ] {
+            std.sys.write_text(path, body.clone())?
+            let why = try {
+                let _ = read(path, task, "lane", "/w")?
+                ""
+            } catch { Refused { why } => why.clone() }
+            assert if want == "" { why == "" } else { why.contains(want.clone()) }
+        }
+        for bad in ["$task/continuation-$token.bin", "/elsewhere/${record_name(token)}"] {
+            let why = try {
+                let _ = read(bad.clone(), task, "lane", "/w")?
+                ""
+            } catch { Refused { why } => why.clone() }
+            assert why.contains(if bad.ends_with(".bin") { "written by Node" } else { "no pause record" })
+        }
+    }
+}
+
+test "opening an invocation retires the earlier ones, and a closed one takes no request" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let task = std.test.TempDir.path(dir).clone()
+        let first = open(task)
+        assert !requested(first)
+        std.sys.write_text("${first.dir}/request", "now\n")?
+        assert requested(first)
+        let second = open(task)
+        assert !std.sys.Fs.exists(first.dir)? && !requested(second)
+        close(second)
+        assert !std.sys.Fs.exists(second.dir)? && !std.sys.Fs.exists("${second.dir}.closed")?
+    }
+}

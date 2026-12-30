@@ -35,12 +35,16 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
     .Some(out)
 }
 
-/// The rows Node writes for one of its sub-stages.
-pub fn staged(mut lane: crew.lean_turn.Lane, name: str, result: std.json.Value) needs { std.sys.Fs, std.sys.Clock } {
+/// The rows Node writes for one of its sub-stages, with the host sleep given back to the checkout's
+/// commands since the last row.
+pub fn staged(mut lane: crew.lean_turn.Lane, at: crew.publish.Checkout, name: str, result: std.json.Value) needs { std.sys.Fs, std.sys.Clock } {
     let named: std.json.Value = .Str { value: name.clone() }
     crew.lean_turn.row(mut lane, "stage-start", .Some(name.clone()), [])
-    crew.lean_turn.row(mut lane, "check", .Some(name.clone()), [("check", named), ("result", result.clone())].to_vec())
-    crew.lean_turn.row(mut lane, "stage-end", .Some(name.clone()), [("outcome", result.clone())].to_vec())
+    let fields = crew.record_json.fields(result) ?? []
+    for (key, value) in crew.publish.take_credit(at) { fields.push((key.clone(), value.clone())) }
+    let all = crew.record_json.object(fields)
+    crew.lean_turn.row(mut lane, "check", .Some(name.clone()), [("check", named), ("result", all.clone())].to_vec())
+    crew.lean_turn.row(mut lane, "stage-end", .Some(name.clone()), [("outcome", all)].to_vec())
 }
 
 fn string(s: str) -> std.json.Value {
@@ -97,7 +101,7 @@ pub fn landed(mut lane: crew.lean_turn.Lane, at: crew.publish.Checkout, head: st
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     if head == onto && !owed { return refused(.NothingToCommit, [("head", string(head)), ("onto", string(onto))].to_vec()) }
     let reset = crew.publish.command(at, ["reset", "--soft", onto.clone()])
-    staged(mut lane, "uncommit", crew.record_json.object(outcome(reset.status, reset.reason)))
+    staged(mut lane, at, "uncommit", crew.record_json.object(outcome(reset.status, reset.reason)))
     if reset.status != "green" { return detail(.RunnerThrew, "the build could not be uncommitted") }
     .Onto { onto: onto.clone(), follow_up: follow_up.clone() }
 }
@@ -130,7 +134,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
     let args: Vec<str> = ["--literal-pathspecs", "rm", "--cached", "--quiet", "--ignore-unmatch", "--"].to_vec()
     for path in dropped { args.push(path.clone()) }
     let ran = crew.publish.command(at, args)
-    staged(mut lane, "base-unstage", crew.record_json.object(outcome(ran.status, ran.reason)))
+    staged(mut lane, at, "base-unstage", crew.record_json.object(outcome(ran.status, ran.reason)))
     if ran.status != "green" { return .Some(detail(.RunnerThrew, "an added-then-deleted entry could not be unstaged")) }
     .None
 }
@@ -157,13 +161,13 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
                 wip = head.clone()
                 let done = outcome("green", "")
                 done.push(("head", string(head)))
-                staged(mut lane, "base-commit", crew.record_json.object(done))
+                staged(mut lane, at, "base-commit", crew.record_json.object(done))
             },
             .Refused { why, detail: said } => { return detail(why, said) },
         }
     }
     let rebased = crew.publish.rebase_onto(at, .Some(onto.clone()))
-    staged(mut lane, "rebase", rebase_result(rebased))
+    staged(mut lane, at, "rebase", rebase_result(rebased))
     match rebased {
         .Onto { head, .. } => landed(mut lane, at, head, onto, .Null, false),
         .Conflict { conflicts, .. } => .Conflict { wip, conflicts: conflicts.clone() },
@@ -176,7 +180,7 @@ pub fn restore(mut lane: crew.lean_turn.Lane, at: crew.publish.Checkout, wip: st
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     if wip.is_empty() || crew.publish.head(at) != .Some(wip.clone()) { return .None }
     let restored = crew.publish.command(at, ["reset", "--soft", "$wip^"])
-    staged(mut lane, "uncommit", crew.record_json.object(outcome(restored.status, restored.reason)))
+    staged(mut lane, at, "uncommit", crew.record_json.object(outcome(restored.status, restored.reason)))
     if restored.status != "green" { return .Some(detail(.RunnerThrew, "cleanup-unproven")) }
     .None
 }

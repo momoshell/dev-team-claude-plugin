@@ -1,7 +1,7 @@
 /// The command runner: `runSuite` of `crew/checks.mjs`. `run` is without the lock and `run_gated`
 /// runs a suite that holds a turn; the queue and slots are `crew.suite_lock`. Host
-/// sleep credit is off unless `Controls.sleep_credit` is set, and the credited time is not
-/// reported. A command runs in its own process group with bounded output and time, and the
+/// sleep credit is off unless `Controls.sleep_credit` is set; `Run` then says what was given back.
+/// A command runs in its own process group with bounded output and time, and the
 /// group is proved gone before the run is reported as measured. POSIX only.
 namespace crew.checks
 
@@ -52,10 +52,18 @@ pub struct Deadline {
     pub at: u64
     pub last: u64
     pub credit: bool
+    /// The time given back so far.
+    pub slept: u64 = 0
+    /// The clock went backwards, so no more time is given back and the total is unknown.
+    pub lost: bool = false
 }
 
 pub fn Deadline.expired(mut d: Deadline, now: u64) -> bool {
-    if d.credit && now > d.last + SUSPEND_GAP_NS { d.at += now - d.last - POLL_NS }
+    if d.credit && now < d.last { d.lost = true }
+    if d.credit && !d.lost && now > d.last + SUSPEND_GAP_NS {
+        d.at += now - d.last - POLL_NS
+        d.slept += now - d.last - POLL_NS
+    }
     d.last = now
     now >= d.at
 }
@@ -78,6 +86,11 @@ pub struct Run {
     stopped: bool
     /// The signal that ended the leader, as Node names it.
     signal: Option<str> = .None
+    /// Host sleep given back to the deadline, and whether the clock could not measure it.
+    slept_ns: u64 = 0
+    clock_lost: bool = false
+    /// The bytes of standard output, kept only with `Controls.raw_output`.
+    raw: Vec<u8> = []
     /// Why a `spawn-error` could not start the command.
     error: str = ""
 }
@@ -309,7 +322,11 @@ fails { std.sys.IoError } {
         let closed = exited && !out_open && !err_open
         let now = std.sys.Clock.now()
         // A cancellation leaves the deadline running until it is back in phase 0.
-        if phase == 0 && (closed || overflow) { timing = false }
+        if timing && phase == 0 && (closed || overflow) {
+            // One last sample: a command that ended while the host slept is given that time back, too.
+            let _ = deadline.expired(now)
+            timing = false
+        }
         if timing && deadline.expired(now) { timed_out = true }
         let start = false
         if phase == 0 {
@@ -382,6 +399,8 @@ fails { std.sys.IoError } {
         stdout: std.sys.decode_utf8_lossy(out.view_of().to_vec()),
         stderr: std.sys.decode_utf8_lossy(err.view_of().to_vec()),
         timed_out, unproven: !proven, stopped, signal,
+        slept_ns: deadline.slept, clock_lost: deadline.lost,
+        raw: if controls.raw_output { out.view_of().to_vec() } else { [] },
     }
 }
 

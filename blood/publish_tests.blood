@@ -581,3 +581,16 @@ test "an ignored file that collides past a long listing still refuses the rebase
         assert sh(at.cwd, "cat zz.tmp")? == "precious"
     } }
 }
+
+test "the credit of a checkout's commands is summed, reported once, and null when a clock was lost" {
+    let at = Checkout { cwd: "/w", task_dir: "/t", branch: "lane", base: "trunk" }
+    let ran = crew.checks.Run { status: "green", reason: "", code: .None, stdout: "", stderr: "", timed_out: false, unproven: false, stopped: false, slept_ns: 7000000000 }
+    add_credit(at, ran)
+    add_credit(at, ran)
+    assert crew.record_json.encode(crew.record_json.object(take_credit(at)), 0) == "{\"sleep_credited_s\":14}"
+    assert take_credit(at).len() == 0
+    add_credit(at, ran)
+    add_credit(at, crew.checks.Run { status: "green", reason: "", code: .None, stdout: "", stderr: "", timed_out: false, unproven: false, stopped: false, clock_lost: true })
+    assert crew.record_json.encode(crew.record_json.object(take_credit(at)), 0) == "{\"sleep_credited_s\":null,\"sleep_credit_reason\":\"clock-unavailable\"}"
+    assert take_credit(at).len() == 0
+}

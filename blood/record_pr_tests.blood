@@ -211,6 +211,7 @@ fn arrange(home: str, one: Case) -> str needs { std.sys.Fs } fails { std.sys.IoE
     task
 }
 
+@timeout(ms: 120000)
 test "crew record-pr matches Node output and journal bytes" {
     let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
     defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }

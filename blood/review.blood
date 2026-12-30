@@ -3,6 +3,7 @@
 namespace crew.review
 
 /// A seat's last review.
+@derive(std.Json)
 pub struct Side {
     /// The findings of its last return, as it listed them.
     pub findings: Vec<std.json.Value> = []
@@ -14,18 +15,21 @@ pub struct Side {
     pub base: str = ""
 }
 
+@derive(std.Json)
 pub struct Point {
     pub role: str
     pub finding: std.json.Value
 }
 
+@derive(std.Json)
 pub struct Quality {
     pub key: str
     pub role: str
     pub item: std.json.Value
 }
 
-/// What the reviews of a lane have left. Plain data.
+/// What the reviews of a lane have left. Plain data, which a pause record holds whole.
+@derive(std.Json)
 pub struct Reviews {
     pub reviewer: Side = .{}
     pub tech: Side = .{}
@@ -49,7 +53,7 @@ pub struct Reviews {
     pub accepted: std.json.Value = .Null
     /// The stage reused a recorded pass, so it has no return of its own.
     pub reused: bool = false
-    pub verdict: Vec<(str, std.json.Value)> = []
+    pub verdict: std.json.Value = .Null
     /// The reserve round was refused: the batch ends the lane.
     pub bound: std.json.Value = .Null
     /// What the current batch tells the builder, the reviewer's findings first.
@@ -157,7 +161,9 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
     if staged.status != "green" { return .Some(evidence(staged)) }
     crew.lean_turn.row(mut lane, "stage-start", .Some("checked-tree"), [])
     let written = crew.publish.git(checkout, ["write-tree"].to_vec())
-    let result = evidence(written)
+    let measured = crew.record_json.fields(evidence(written)) ?? []
+    for (key, value) in crew.publish.take_credit(checkout) { measured.push((key.clone(), value.clone())) }
+    let result = object(measured)
     check_row(mut lane, "checked-tree", "checked-tree", result)
     crew.lean_turn.row(mut lane, "stage-end", .Some("checked-tree"), [("outcome", result.clone())].to_vec())
     let tree = written.stdout.trim().clone()
@@ -789,7 +795,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
     if input.fixing { row.push(("counted", .Bool { value: false })) }
     if !second && covered { row.push(("reviewerSnapshot", current.json())) }
     s.accepted = got.envelope.clone()
-    s.verdict = row
+    s.verdict = object(row)
     let pass = text(details, "verdict") == "pass"
     let side = Side { findings: items(details, "findings"), passed: if pass { tree.clone() } else { "" }, envelope: got.envelope.clone(), tree: if covered { tree.clone() } else { "" }, base: input.base.clone() }
     track(mut s, role, details, input)

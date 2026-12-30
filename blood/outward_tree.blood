@@ -52,6 +52,7 @@ fn journaled(run: crew.checks.Run) -> std.json.Value {
         out.push((name.clone(), string(stream[from..stream.len()].clone())))
         out.push(("${name}Bytes", std.json.Value.from_u64(stream.len())))
     }
+    for (key, value) in crew.host_sleep.fields(run.slept_ns, run.clock_lost) { out.push((key.clone(), value.clone())) }
     crew.record_json.object(out)
 }
 
@@ -426,9 +427,9 @@ fails { std.sys.IoError } {
 /// Removes the checkout, or says in an `outward-cleanup` row where it was kept.
 fn drop(mut scratch: Scratch, r: crew.calibration.Runner, watcher: std.sys.SignalWatcher, mut rows: Vec<std.json.Value>)
 needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
-    for tree in scratch.trees {
-        if tree.stopped { scratch.stopped = true }
-        if crew.calibration.dispose(tree, r, watcher) is .Some((why, kept)) {
+    for i in 0..scratch.trees.len() {
+        if scratch.trees[i].stopped { scratch.stopped = true }
+        if crew.calibration.dispose(mut scratch.trees[i], r, watcher) is .Some((why, kept)) {
             let left = crew.record_json.object([("status", string("unmeasured")), ("reason", string("cleanup-unproven")), ("kept", string(kept)), ("detail", string(why))].to_vec())
             rows.push(crew.record_json.object([("check", string("outward-cleanup")), ("result", left)].to_vec()))
         }

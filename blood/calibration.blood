@@ -16,7 +16,9 @@ pub struct Budgets {
 }
 
 pub fn Budgets.new() -> Budgets {
-    Budgets { git_ms: 120000, setup_ms: 600000, proof_ms: 120000, controls: crew.checks.Controls.new() }
+    let controls = crew.checks.Controls.new()
+    controls.sleep_credit = true
+    Budgets { git_ms: 120000, setup_ms: 600000, proof_ms: 120000, controls }
 }
 
 /// One row of the report. An empty `reason` is `proven`.
@@ -65,6 +67,9 @@ pub struct Tree {
     pub keep: bool
     /// A stop signal reached a command here: nothing more is started.
     pub stopped: bool
+    /// The host sleep given back to its removal, as `crew.checks.Run` has it.
+    pub slept_ns: u64 = 0
+    pub clock_lost: bool = false
 }
 
 /// The proof entry being calibrated.
@@ -351,15 +356,21 @@ pub fn registered(text: str, path: str) -> Option<bool> {
     .Some(found)
 }
 
+fn credit(mut tree: Tree, ran: crew.checks.Run) {
+    tree.slept_ns += ran.slept_ns
+    if ran.clock_lost { tree.clock_lost = true }
+}
+
 /// Removes one scratch tree. Returns why and the path that was kept when that is not proven. Git's
 /// registration goes first: nothing is deleted under a tree Git still lists.
-pub fn dispose(tree: Tree, r: Runner, watcher: std.sys.SignalWatcher) -> Option<(str, str)>
+pub fn dispose(mut tree: Tree, r: Runner, watcher: std.sys.SignalWatcher) -> Option<(str, str)>
 needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     let kept = tree.root.clone()
     if tree.keep { return .Some(("command cleanup unproven", kept)) }
     let listed = tree.added
     if !listed {
         let list = command(r.checkout, ["git", "worktree", "list", "--porcelain", "-z"].to_vec(), r.budgets.git_ms, to_the_end(r.budgets), r.env, watcher)
+        credit(mut tree, list)
         let found: Option<bool> = .None
         if list.status == "green" { found = registered(list.stdout, kept) }
         let .Some(known) = found else {
@@ -370,6 +381,7 @@ needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Sig
     if listed {
         let argv = ["git", "worktree", "remove", "--force", "--force", kept.clone()].to_vec()
         let removed = command(r.checkout, argv, r.budgets.git_ms, to_the_end(r.budgets), r.env, watcher)
+        credit(mut tree, removed)
         if removed.status != "green" { return .Some((crew.checks.why(removed), kept)) }
     }
     try {
@@ -613,7 +625,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
         std.sys.IoError { path, kind } => refuse(mut rows, "io error at ${crew.onboard_record.io_text(path, kind)}"),
     }
     for i in 0..trees.len() {
-        if dispose(trees[i], r, watcher) is .Some(left) {
+        if dispose(mut trees[i], r, watcher) is .Some(left) {
             rows.push(Row { pattern: "cleanup", reason: "cleanup-unproven: ${left.0}; kept ${left.1}" })
         }
     }

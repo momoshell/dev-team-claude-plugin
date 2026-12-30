@@ -5,7 +5,8 @@ namespace crew.lead
 /// Free builder turns and lead refunds, shared over the lane (ADR-055 §12).
 pub const MAX_PROGRESS_TURNS: u64 = 6
 
-/// What the lane has spent and heard. Plain data.
+/// What the lane has spent and heard. Plain data, which a pause record holds whole.
+@derive(std.Json)
 pub struct Ledger {
     pub planner: Bound = .{}
     pub builder: Bound = .{}
@@ -31,7 +32,7 @@ pub struct Ledger {
 }
 
 /// The logical turns of a seat: taken and allowed.
-@derive(Copy)
+@derive(Copy, std.Json)
 pub struct Bound {
     pub used: u64 = 0
     pub cap: u64 = 2

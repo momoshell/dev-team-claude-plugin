@@ -41,7 +41,7 @@ pub fn refusal(spec: std.json.Value) -> Option<str> {
     let shape = text(spec, "shape")
     if shape == "finish" || crew.seat_value.has(spec, "finish") { return .Some("shape finish is not ported to the Blood loop") }
     if shape != "standard" { return .Some("unsupported shape \"$shape\"") }
-    if crew.seat_value.has(spec, "resume") { return .Some("a paused run's continuation is not ported to the Blood loop") }
+    if crew.seat_value.has(spec, "resume") && text(at(spec, "resume"), "continuation").is_empty() { return .Some("invalid spec: resume needs a continuation") }
     for key in ["fastChecks", "fastChecksTimeoutMs", "proofTimeoutMs", "protectedPaths", "laneOverlapStop", "reviewPartLines", "environmentSignatures", "suiteLock", "suiteSlots", "suiteGate", "ciTimeoutMs"] {
         if crew.seat_value.has(spec, key) && !crew.onboard_record.valid_setting(key, at(spec, key)) { return .Some("invalid spec: $key is malformed") }
     }
@@ -83,6 +83,9 @@ fn stale(spec: std.json.Value) -> Option<(str, str)> {
     if matches { .None } else { .Some(("onboarding-stale", "lane project snapshot does not match its saved record$restart")) }
 }
 
+/// One lane's run. A pause record holds every field: the derive writes each one, `Lane` and
+/// `Checkout` say what they leave to the resume's spec, and `resumed` refuses a record that lacks one.
+@derive(std.Json)
 struct Run {
     lane: crew.lean_turn.Lane
     checkout: crew.publish.Checkout
@@ -99,7 +102,7 @@ struct Run {
     measured_proof: Vec<str> = []
     described_proof: Vec<str> = []
     /// Every test proved in the lane, as `crew.proof.described` reads it.
-    proved: Vec<(str, str)> = []
+    proved: Vec<crew.proof.Shown> = []
     /// The tests of the last green proof.
     proved_last: Vec<str> = []
     /// The commits whose fast checks a proof has already run.
@@ -166,6 +169,10 @@ struct Run {
     lock_only: bool = false
     /// The lock-only commit is already on its base: Node publishes it with no second commit or rebase.
     carried: bool = false
+    /// The commit before the lock-only one: the suite ran on it.
+    lock_from: str = ""
+    /// The base moved while a lock-only commit was checked in a paused run: it is rebased again.
+    stale: bool = false
     /// The open PR, for the CI wait and its repairs.
     pr_number: u64 = 0
     /// The head the PR shows, and the one it replaced.
@@ -193,6 +200,96 @@ struct Run {
     /// Its review has not run yet. That review reads `answers`.
     fix_review: bool = false
     answers: Vec<std.json.Value> = []
+}
+
+/// The file a pause writes.
+@derive(std.Json)
+struct Record {
+    version: i64
+    lane: str
+    cwd: str
+    state: crew.r#loop.State
+    /// The JSON of the `Run`.
+    @std.Json(raw)
+    run: str
+    checkout: crew.continuation.Checkout
+}
+
+/// The record a resume spec names, and its run: a key this crew does not find, or does not know,
+/// refuses it.
+fn resumed(lane: crew.lean_turn.Lane) -> (Record, Run) needs { std.sys.Fs } fails { crew.continuation.Refused } {
+    let said = crew.continuation.read(text(at(lane.spec, "resume"), "continuation"), lane.task_dir, lane.id, lane.cwd)?
+    let .Some(found) = whole(said) else { fail crew.continuation.Refused { why: "the pause record is not whole, or another version of crew wrote it" } }
+    found
+}
+
+fn whole(said: str) -> Option<(Record, Run)> {
+    try {
+        let found: Record = std.json.decode(said)?
+        let run: Run = std.json.decode(found.run)?
+        // A missing field takes its default and an unknown one is skipped; either shows here.
+        if std.json.encode(found) != said || std.json.encode(run) != found.run { return .None }
+        .Some((found, run))
+    } catch { std.json.Bad { .. } => .None }
+}
+
+/// The evidence of a `paused` stop, as Node names it.
+fn paused_at(run: Run, next: str, name: str) -> Vec<(str, std.json.Value)> {
+    [("lastStage", if run.lane.ended is .Some(stage) { string(stage) } else { std.json.Value.Null }), ("nextStage", string(next)), ("continuation", string(name))].to_vec()
+}
+
+/// Stops the run `paused` with its record written; `runner-threw` when it could not be resumed.
+fn pause(mut run: Run, state: crew.r#loop.State, next: str, token: str) -> str
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let checkout = crew.continuation.checkout(run.lane.cwd, run.checkout.command_ms)
+    let .Some(found) = checkout else { return unpausable(mut run, "the checkout cannot be read") }
+    if found.unreadable.len() > 0 {
+        return unpausable(mut run, "the checkout cannot be read (${std.json.encode(crew.continuation.capped(found.unreadable))})")
+    }
+    let said = std.json.encode(Record { version: crew.continuation.VERSION, lane: run.lane.id.clone(), cwd: run.lane.cwd.clone(), state, run: std.json.encode(run), checkout: found })
+    if whole(said).is_none() { return unpausable(mut run, "the run cannot be written") }
+    try {
+        let name = crew.continuation.write(run.lane.task_dir, token, said)?
+        run.observation = object(paused_at(run, next, name))
+        "paused"
+    } catch {
+        std.sys.IoError { path, .. } => {
+            run.observation = object([("threw", string("io error at '$path'"))].to_vec())
+            "runner-threw"
+        },
+    }
+}
+
+fn unpausable(mut run: Run, why: str) -> str {
+    run.observation = object([("threw", string("$why, so a pause could not be resumed"))].to_vec())
+    "runner-threw"
+}
+
+/// The stage a pause before `at` names, as Node's rows have it. `.None` when the step is skipped or
+/// does nothing, so the request waits for the next one.
+fn boundary(run: Run, at: crew.r#loop.Stage) -> Option<str> {
+    let on_base = run.carried && (at == .Fetch || at == .Rebase)
+    let idle = match at {
+        .Refresh => run.refreshed,
+        .Proof => run.named.len() == 0 || run.lock_only,
+        .Suite => ci_gate(run) || run.lock_only,
+        .Commit => run.lock_only,
+        .Recheck => run.sha == run.committed,
+        // Later visits only decide what is owed; a commit ends the turns.
+        .OutwardCheck => !run.outward.is_null() || !run.committed.is_empty(),
+        _ => on_base,
+    }
+    if idle { return .None }
+    .Some(match at {
+        .Refresh => "fetch",
+        .Predict => "checked-tree",
+        _ => stage_name(run, at),
+    })
+}
+
+fn stage_name(run: Run, at: crew.r#loop.Stage) -> str {
+    let rows = crew.r#loop.table()
+    if at == .Build { build_stage(run) } else { rows[crew.r#loop.find(rows, at)].name.clone() }
 }
 
 fn ci_gate(run: Run) -> bool {
@@ -865,7 +962,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
     if run.refreshed { return .Passed }
     run.refreshed = true
     let failure = crew.publish.fetch_failure(run.checkout)
-    crew.recheck.staged(mut run.lane, "fetch", if failure is .Some(ran) { measured(ran) } else { object([("status", string("green"))].to_vec()) })
+    crew.recheck.staged(mut run.lane, run.checkout, "fetch", if failure is .Some(ran) { measured_run(ran) } else { object([("status", string("green"))].to_vec()) })
     if failure is .Some(ran) {
         run.observation = object([("reason", string(ran.reason)), ("stderr", string(ran.stderr.trim().clone()))].to_vec())
         return failed(.FetchFailed)
@@ -917,8 +1014,8 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
                 run.sha = ""
             }
             // What was proved against the old base is proved again.
-            let kept: Vec<(str, str)> = []
-            for (key, line) in run.proved { if !run.proved_last.contains(key) { kept.push((key.clone(), line.clone())) } }
+            let kept: Vec<crew.proof.Shown> = []
+            for one in run.proved { if !run.proved_last.contains(one.key) { kept.push(one.clone()) } }
             run.proved = kept
             run.predicted = true
             onward(mut run, follow_up, feedback, .Again)
@@ -930,7 +1027,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
 fn uncommit(mut run: Run) -> Option<crew.r#loop.Event>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     let reset = crew.publish.command(run.checkout, ["reset", "--soft", run.base.clone()])
-    crew.recheck.staged(mut run.lane, "uncommit", measured_run(reset))
+    crew.recheck.staged(mut run.lane, run.checkout, "uncommit", measured_run(reset))
     if reset.status != "green" { return .Some(could_not(mut run, "git reset --soft failed: ${reset.reason} ${reset.stderr.trim()}", .RunnerThrew)) }
     run.lock_only = false
     run.sha = ""
@@ -1161,21 +1258,20 @@ fn proof_input(run: Run) -> crew.proof.Input {
 }
 
 /// Takes the lines of a green proof; `green_on` ends each PR line of a test it proved.
-fn take_proof(mut run: Run, measured: Vec<str>, tests: Vec<(str, str)>, green_on: str) {
+fn take_proof(mut run: Run, measured: Vec<str>, tests: Vec<crew.proof.Shown>, green_on: str) {
     drop_proof_feedback(mut run)
     run.measured_proof = measured.clone()
     let current: Vec<str> = []
-    for (key, line) in tests {
-        current.push(key.clone())
+    for one in tests {
+        current.push(one.key.clone())
         let seen = false
         for i in 0..run.proved.len() {
-            let (other, _) = run.proved[i]
-            if other == key {
-                run.proved[i] = (key.clone(), line.clone())
+            if run.proved[i].key == one.key {
+                run.proved[i] = one.clone()
                 seen = true
             }
         }
-        if !seen { run.proved.push((key.clone(), line.clone())) }
+        if !seen { run.proved.push(one.clone()) }
     }
     run.proved_last = current.clone()
     run.described_proof = crew.proof.described(run.proved, current, "Proof: unmeasured.", green_on)
@@ -1249,6 +1345,12 @@ fn unrun(reason: str) -> crew.checks.Run {
     crew.checks.Run { status: "unmeasured", reason: reason.clone(), code: .None, stdout: "", stderr: "", timed_out: false, unproven: false, stopped: false }
 }
 
+/// `addSleepCredit`: the row of `run` keeps the credit of an earlier run it stands for.
+pub fn credit(mut run: crew.checks.Run, earlier: crew.checks.Run) {
+    run.slept_ns += earlier.slept_ns
+    run.clock_lost = run.clock_lost || earlier.clock_lost
+}
+
 /// Runs `argv` in `dir` as a lane command, once more when it times out.
 fn exec(spec: std.json.Value, argv: Vec<str>, dir: str, timeout_ms: u64) -> crew.checks.Run
 needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
@@ -1259,14 +1361,19 @@ fails { std.sys.IoError } {
         if !entry.starts_with("CREW_LANE=") { env.push(entry.clone()) }
     }
     env.push("CREW_LANE=${text(spec, "id")}")
-    let attempt: u64 = 0
+    let first: Option<crew.checks.Run> = .None
     loop {
         let watcher = crew.child.stop_signals()?
+        let controls = crew.checks.Controls.new()
+        controls.sleep_credit = true
         let ran = crew.checks.run(crew.checks.Spec { cwd: dir.clone(), program: argv[0].clone(), args: argv[1..argv.len()].to_vec(), env: env.clone(), timeout_ms },
-            crew.checks.Controls.new(), watcher)
+            controls, watcher)
         crew.child.end_if_stopped(move watcher, ran.stopped || ran.status == "cancelled")?
-        attempt += 1
-        if ran.timed_out && attempt < 2 { continue }
+        if ran.timed_out && first.is_none() {
+            first = .Some(ran)
+            continue
+        }
+        if first is .Some(earlier) { credit(mut ran, earlier) }
         return ran
     }
     unrun("runner-threw")
@@ -1274,9 +1381,12 @@ fails { std.sys.IoError } {
 
 /// A check run as Node journals it.
 fn measured(ran: crew.checks.Run) -> std.json.Value {
-    measured_run(ran)
+    let out = crew.record_json.fields(measured_run(ran)) ?? []
+    for (key, value) in crew.host_sleep.fields(ran.slept_ns, ran.clock_lost) { out.push((key.clone(), value.clone())) }
+    object(out)
 }
 
+/// The same for a Git command of the lane's checkout, whose credit `crew.recheck.staged` adds.
 fn measured_run(ran: crew.checks.Run) -> std.json.Value {
     let code: std.json.Value = if ran.code is .Some(c) { std.json.Value.from_i64(c.to_i64()) } else { .Null }
     object([("status", string(ran.status)), ("reason", if ran.reason.is_empty() { .Null } else { string(ran.reason) }), ("code", code), ("timedOut", .Bool { value: ran.timed_out }), ("signal", if ran.signal is .Some(name) { string(name) } else { .Null })].to_vec())
@@ -1397,7 +1507,7 @@ fails { std.sys.IoError } {
             run.repairing = true
             .Rework
         },
-        .Unmeasured { ran, after_environment, signature } => suite_unmeasured(mut run, ran, after_environment, signature),
+        .Unmeasured { ran, after, signature } => suite_unmeasured(mut run, ran, after, signature),
     }
 }
 
@@ -1410,13 +1520,23 @@ fn suite_passed(mut run: Run, code: u8, signature: str, revision: str) {
     run.pre_rebase = ""
 }
 
-fn suite_unmeasured(mut run: Run, ran: crew.suite.Ran, after_environment: bool, signature: str) -> crew.r#loop.Event {
-    run.observation = ran.result.clone()
-    if after_environment {
-        run.observation = object([("stage", string("suite")), ("result", ran.result.clone()), ("environmentSignature", string(signature))].to_vec())
-        return failed(.RedAfterEnvironmentRerun)
+fn suite_unmeasured(mut run: Run, ran: crew.suite.Ran, after: crew.suite.Rerun, signature: str) -> crew.r#loop.Event {
+    let seen: Vec<(str, std.json.Value)> = [("stage", string("suite")), ("result", ran.result.clone())].to_vec()
+    match after {
+        .Environment => {
+            seen.push(("environmentSignature", string(signature)))
+            run.observation = object(seen)
+            failed(.RedAfterEnvironmentRerun)
+        },
+        .Sleep => {
+            run.observation = object(seen)
+            failed(.RedAfterSleep)
+        },
+        .None => {
+            run.observation = ran.result.clone()
+            failed(suite_stop(ran.reason))
+        },
     }
-    failed(suite_stop(ran.reason))
 }
 
 /// A mechanical lane has no review: the suite runs again on the rebased commit.
@@ -1440,9 +1560,9 @@ fails { std.sys.IoError } {
             run.observation = ran.result.clone()
             failed(suite_stop(ran.reason))
         },
-        .Unmeasured { ran, after_environment, signature } => {
+        .Unmeasured { ran, after, signature } => {
             suite_ended(mut run, ran.status, ran.reason, ran.code)
-            suite_unmeasured(mut run, ran, after_environment, signature)
+            suite_unmeasured(mut run, ran, after, signature)
         },
     }
 }
@@ -1616,7 +1736,9 @@ fails { std.sys.IoError } {
         run.observation = dirtied(run.checkout)
         return unguarded(mut run, .DirtyWorktree)
     }
-    crew.lean_turn.row(mut run.lane, "stage-end", .Some("outward-rerun"), [("outcome", object([("status", string("done")), ("reason", .Null), ("outwardId", string(run.outward_id)), ("checks", measured.checks.clone())].to_vec()))].to_vec())
+    // The guard's Git reads have no row of their own, and a pause may come before the next one.
+    let outcome = object([("status", string("done")), ("reason", .Null), ("outwardId", string(run.outward_id)), ("checks", measured.checks.clone())].to_vec())
+    crew.lean_turn.row(mut run.lane, "stage-end", .Some("outward-rerun"), [("outcome", slept(outcome, crew.publish.take_credit(run.checkout)))].to_vec())
     run.outward = crew.outward.answered(run.outward, measured.checks)
     .Passed
 }
@@ -1729,7 +1851,12 @@ fails { std.sys.IoError } {
     if run.lock_only {
         // The reviewed tree is the commit already made.
         run.lock_only = false
+        if run.stale {
+            run.stale = false
+            return .Passed
+        }
         run.carried = true
+        run.lock_from = run.committed.clone()
         run.committed = run.sha.clone()
         return .Passed
     }
@@ -1766,7 +1893,8 @@ fails { std.sys.IoError } {
 fn rebase(mut run: Run) -> crew.r#loop.Event
 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
 fails { std.sys.IoError, crew.lean_turn.Unseated } {
-    run.resolved = false
+    // A second publication rebase, of a run resumed on a moved base, still carries the resolution.
+    if run.sha == run.committed { run.resolved = false }
     // A CI repair is pushed on the published head: no fetch or rebase follows its commit.
     if !run.pr.is_empty() { return .Passed }
     let from = run.base.clone()
@@ -1780,7 +1908,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
                 run.start = head.clone()
             } else {
                 adopt(mut run, from, onto)
-                if head != run.sha { run.pre_rebase = run.sha.clone() }
+                if head != run.sha && run.pre_rebase.is_empty() { run.pre_rebase = run.sha.clone() }
                 run.sha = head.clone()
             }
             .Passed
@@ -1891,7 +2019,9 @@ fails { std.sys.IoError } {
             let fields: Vec<(str, std.json.Value)> = [("pr", found.clone())].to_vec()
             if ci_gate(run) { fields.push(("awaitingCi", .Bool { value: true })) }
             // Readers look before the `pr` row for the green stage that holds the PR and its head.
-            crew.lean_turn.row(mut run.lane, "stage-end", .Some("publish"), [("outcome", object([("status", string("green")), ("reason", .Null), ("pr", found.clone()), ("head", string(run.sha))].to_vec()))].to_vec())
+            let opened: Vec<(str, std.json.Value)> = [("status", string("green")), ("reason", .Null), ("pr", found.clone()), ("head", string(run.sha))].to_vec()
+            for (key, value) in crew.publish.take_credit(run.checkout) { opened.push((key.clone(), value.clone())) }
+            crew.lean_turn.row(mut run.lane, "stage-end", .Some("publish"), [("outcome", object(opened))].to_vec())
             run.ended = true
             crew.lean_turn.row(mut run.lane, "pr", .None, fields)
             if crew.lane_core.text(run.lane.spec, "wave") is .Some(wave) {
@@ -1986,13 +2116,25 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
     }
 }
 
-/// Runs the lane to its ending: `.None` with an open PR, else the stop reason.
-fn drive(mut run: Run) -> Option<str>
+/// `value` with the sleep given back to the lane's Git and `gh` commands, when it is an object.
+fn slept(value: std.json.Value, given: Vec<(str, std.json.Value)>) -> std.json.Value {
+    if given.len() == 0 { return value.clone() }
+    let .Some(all) = crew.record_json.fields(value) else { return value.clone() }
+    for (key, credit) in given { crew.record_json.put(mut all, key, credit) }
+    object(all)
+}
+
+/// Runs the lane from `start` to its ending: `.None` with an open PR, else the stop reason. A pause
+/// request on `invocation` is taken before a stage.
+fn drive(mut run: Run, start: crew.r#loop.State, invocation: crew.continuation.Invocation) -> Option<str>
 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, crew.run_pid.ProbeIo, crew.onboard_record.Publish }
 fails { std.sys.IoError, crew.lean_turn.Unseated } {
     let rows = crew.r#loop.table()
-    let state = crew.r#loop.start(run.lane.tier)
+    let state = start
     loop {
+        if boundary(run, state.at) is .Some(next) && crew.continuation.requested(invocation) && crew.r#loop.pause(state).is_some() {
+            return .Some(pause(mut run, state, next, invocation.token))
+        }
         let row = crew.r#loop.find(rows, state.at)
         let name = if state.at == .Build { build_stage(run) } else { rows[row].name.clone() }
         // A lock-only commit is on its base already: Node goes straight to publication.
@@ -2015,6 +2157,12 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         if !own { crew.lean_turn.row(mut run.lane, "stage-start", .Some(name.clone()), entry) }
         let event = if on_base { crew.r#loop.Event.Passed } else { handle(mut run, state.at)? }
         if state.at == .Rebase { run.carried = false }
+        // A recorded PR leaves only the CI wait, so a request no longer applies.
+        if !run.pr.is_empty() { crew.continuation.close(invocation) }
+        let halted = event is .Failed { .. }
+        // A step with no row of its own here leaves the credit to the next one, unless the lane stops.
+        let given: Vec<(str, std.json.Value)> = if halted || !own && !run.ended { crew.publish.take_credit(run.checkout) } else { [] }
+        if halted { run.observation = slept(run.observation, given) }
         let status = match event {
             .Passed => "done",
             .Rework => "rework",
@@ -2042,13 +2190,11 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
             crew.record_json.object(fields)
         }
         run.reviews.reused = false
-        if !own && !run.ended { crew.lean_turn.row(mut run.lane, "stage-end", .Some(name.clone()), [("outcome", outcome)].to_vec()) }
+        if !own && !run.ended { crew.lean_turn.row(mut run.lane, "stage-end", .Some(name.clone()), [("outcome", slept(outcome, given))].to_vec()) }
         run.outcome = .Null
         run.ended = false
         if reviewed {
-            let verdict: Vec<(str, std.json.Value)> = []
-            for (key, value) in run.reviews.verdict { verdict.push((key.clone(), value.clone())) }
-            crew.lean_turn.row(mut run.lane, "verdict", .Some(name.clone()), verdict)
+            crew.lean_turn.row(mut run.lane, "verdict", .Some(name.clone()), crew.record_json.fields(run.reviews.verdict) ?? [])
             run.reviews.accepted = .Null
         }
         // A raise in this stage changes what follows it.
@@ -2071,6 +2217,19 @@ fn opened(mut lane: crew.lean_turn.Lane) needs { std.sys.Fs, std.sys.Clock } {
     crew.lean_turn.row(mut lane, "roster", .None, [("tier", string(lane.tier)), ("seats", crew.review.cells(lane)), ("files", if files.is_null() { listed([]) } else { files })].to_vec())
 }
 
+/// The run a resume goes on with: all that the paused one `held`, on the lane and the checkout of
+/// the resume's spec.
+fn goes_on(fresh: Run, move held: Run) -> Run {
+    let run = held
+    let lane = fresh.lane.clone()
+    lane.resume(run.lane)
+    let words = text(at(lane.spec, "resume"), "guidance")
+    if !words.trim().is_empty() { lane.guidance.push(words) }
+    run.lane = lane
+    run.checkout = fresh.checkout.twin()
+    run
+}
+
 /// Every seat must be seatable before the first one runs. Returns the rounds each one may spend.
 fn seats(lane: crew.lean_turn.Lane) -> crew.lead.Ledger needs { std.sys.Fs } fails { crew.lean_turn.Unseated } {
     let ledger = crew.lead.Ledger {}
@@ -2090,14 +2249,29 @@ fn seats(lane: crew.lean_turn.Lane) -> crew.lead.Ledger needs { std.sys.Fs } fai
     ledger
 }
 
+/// The one verdict row of a stopped run, with the checkpoint of its worktree.
+fn verdict(mut lane: crew.lean_turn.Lane, reason: str, observation: std.json.Value, stage: Option<str>)
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals } {
+    let captured = crew.checkpoint.capture(lane.id, text(lane.spec, "cwd"), lane.task_dir, crew.checkpoint.GIT_MS)
+    let fields: Vec<(str, std.json.Value)> = [("status", string("stopped")), ("reason", string(reason)), ("observation", observation.clone())].to_vec()
+    if captured.checkpoint is .Some(commit) {
+        fields.push(("checkpoint", string(commit)))
+    } else {
+        fields.push(("checkpoint", std.json.Value.Null))
+        fields.push(("checkpointReason", string(captured.reason)))
+    }
+    crew.lean_turn.row(mut lane, "verdict", stage, fields)
+}
+
 /// The one verdict row of a lane refused before any seat ran, when the spec names its lane and task
 /// directory.
-fn refused_row(spec: std.json.Value, reason: str, why: str) needs { std.sys.Fs, std.sys.Clock } {
+fn refused_row(spec: std.json.Value, reason: str, why: str)
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals } {
     let id = text(spec, "id")
     let task_dir = text(spec, "taskDir")
     if id.is_empty() || task_dir.is_empty() { return }
     let lane = crew.lean_turn.Lane { spec: spec.clone(), root: "", id: id.clone(), cwd: "", task_dir: task_dir.clone(), tier: "", journal: "$task_dir/journal.jsonl" }
-    crew.lean_turn.row(mut lane, "verdict", .None, [("status", string("stopped")), ("reason", string(reason)), ("observation", crew.record_json.object([("message", string(why))].to_vec())), ("checkpoint", std.json.Value.Null), ("checkpointReason", string("checkpoint capture unmeasured"))].to_vec())
+    verdict(mut lane, reason, crew.record_json.object([("message", string(why))].to_vec()), .None)
 }
 
 fn result_line(status: str, reason: Option<str>, pr: str, unwritten: u64, error: str) -> str {
@@ -2145,7 +2319,7 @@ fails { std.sys.IoError } {
 }
 
 fn refused(spec: std.json.Value, reason: str, why: str) -> u8
-needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
 fails { std.sys.IoError } {
     refused_row(spec, reason, why)
     let lane = lane_of(spec, "")
@@ -2184,17 +2358,72 @@ needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, st
         let ledger = crew.lead.Ledger {}
         try {
             ledger = seats(lane)?
-            opened(mut lane)
         } catch {
             crew.lean_turn.Unseated { why } => {
                 std.sys.Stdio.eprintln("crew lean: $why")
                 return refused(spec, "seat-unmeasured", why)?
             },
         }
-        let checkout = crew.publish.Checkout { cwd: text(spec, "cwd"), task_dir: task_dir.clone(), branch: text(spec, "branch"), base: text(spec, "base") }
+        let resuming = crew.seat_value.has(spec, "resume")
+        let checkout = crew.publish.Checkout { cwd: text(spec, "cwd"), task_dir: task_dir.clone(), branch: text(spec, "branch"), base: text(spec, "base"), explicit_base: resuming }
         let run = Run { lane, checkout, feedback: [], asked: [], ledger }
+        let state = crew.r#loop.start(run.lane.tier)
+        let before: Option<crew.continuation.Checkout> = .None
+        if resuming {
+            try {
+                let (record, held) = resumed(run.lane)?
+                state = record.state
+                before = .Some(record.checkout.clone())
+                run = goes_on(run, move held)
+            } catch {
+                crew.continuation.Refused { why, node } => {
+                    std.sys.Stdio.eprintln("crew lean: $why")
+                    // No verdict for Node's record: its `crew finish` resumes only a lane whose last stop is `paused`.
+                    if node {
+                        let kept = lane_of(spec, "")
+                        return ended(mut kept, .Some("invalid-input"), "")?
+                    }
+                    return refused(spec, "invalid-input", why)?
+                },
+            }
+        }
+        // A resumed run keeps its run id and seats: they were written once.
+        if !resuming { opened(mut run.lane) }
+        let invocation = crew.continuation.open(task_dir)
+        defer crew.continuation.close(invocation)
+        // Before any live work: a checkout that changed keeps its edits, and the lane stays paused.
+        if before is .Some(paused) {
+            if crew.continuation.drift(run.lane.cwd, paused, run.checkout.command_ms) is .Some(found) {
+                let record = text(at(spec, "resume"), "continuation")
+                let seen = paused_at(run, boundary(run, state.at) ?? stage_name(run, state.at), record[task_dir.len() + 1..record.len()].clone())
+                seen.push(("changed", listed(found.changed)))
+                if found.unreadable is .Some(named) { seen.push(("unreadable", listed(named))) }
+                std.sys.Stdio.eprintln("crew lean: ${crew.continuation.described(found, paused)}")
+                crew.continuation.close(invocation)
+                let stage = run.lane.ended.clone()
+                verdict(mut run.lane, "paused", object(seen), stage)
+                return ended(mut run.lane, .Some("paused"), "")?
+            }
+            // A base that moved while the lane was paused is taken in before anything is published.
+            let fetched = crew.publish.fetch(run.checkout)
+            if state.at == .Rebase || state.at == .Recheck || state.at == .Publish {
+                let current = fetched && (state.at == .Rebase || crew.publish.holds_base(run.checkout))
+                if !current {
+                    state.at = .Fetch
+                    // A lock-only commit is no longer on its base either. The suite ran on the commit before
+                    // it, so the next recheck starts there.
+                    run.carried = false
+                    if !run.lock_from.is_empty() {
+                        run.committed = run.lock_from.clone()
+                        run.lock_from = ""
+                    }
+                }
+            } else if run.lock_only {
+                run.stale = !fetched || !crew.publish.holds_base(run.checkout)
+            }
+        }
         // A stage that cannot go on still ends the run with one verdict.
-        let reason: Option<str> = try { drive(mut run)? } catch {
+        let reason: Option<str> = try { drive(mut run, state, invocation)? } catch {
             std.sys.IoError { path, .. } => {
                 run.observation = crew.record_json.object([("detail", string("io error at '$path'"))].to_vec())
                 .Some("runner-threw")
@@ -2204,10 +2433,12 @@ needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, st
                 .Some("runner-threw")
             },
         }
+        // Before the checkpoint, so a request made while it is taken is refused.
+        crew.continuation.close(invocation)
         if reason is .Some(why) {
             // Node files a red base under the check that found it, whichever step ran it.
-            let found: Option<str> = if why == "base-red" { .Some("base-fast-check") } else { run.lane.stage.clone() }
-            crew.lean_turn.row(mut run.lane, "verdict", found, [("status", string("stopped")), ("reason", string(why)), ("observation", run.observation.clone()), ("checkpoint", std.json.Value.Null), ("checkpointReason", string("checkpoint capture unmeasured"))].to_vec())
+            let found: Option<str> = if why == "base-red" { .Some("base-fast-check") } else if why == "paused" { run.lane.ended.clone() } else { run.lane.stage.clone() }
+            verdict(mut run.lane, why, run.observation, found)
         }
         ended(mut run.lane, reason, run.pr)?
         } catch {

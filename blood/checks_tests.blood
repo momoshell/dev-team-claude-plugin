@@ -1,7 +1,7 @@
 namespace crew.checks
 
-/// A clock for tests that run real commands: a wait under one second is really waited, and a longer
-/// one is over at once. `std.sys.Clock.Test` never waits, so the polls of a command that has closed
+/// A clock for tests that run real commands: a wait under 50 ms is really waited, and a longer one is
+/// over at once. `std.sys.Clock.Test` never waits, so the polls of a command that has closed
 /// its output but not ended use up that command's time limit within milliseconds.
 pub layer std.sys.Clock.Skipping: std.sys.Clock needs { std.sys.Clock } {
     let skipped: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
@@ -11,7 +11,7 @@ pub layer std.sys.Clock.Skipping: std.sys.Clock needs { std.sys.Clock } {
     fn wall() -> std.time.Timestamp { std.sys.Clock.wall() }
     fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { std.sys.Clock.zone_offset(t)? }
     fn sleep(d: std.time.Duration) {
-        if d.ns < 1000000000 {
+        if d.ns < 50000000 {
             std.sys.Clock.sleep(d)
         } else {
             std.sync.Shared.with_mutex<u64, ()>(skipped, |mut ns: u64| { ns += d.ns.to_u64() })
@@ -185,6 +185,44 @@ test "the cleanup after a close or an overflow is not charged to the deadline" {
             for script in ["true", "printf abc; exec sleep 30"] {
                 let got = once(spec("/", script.clone(), 1000), controls)?
                 assert got.reason == "cleanup-unproven" && !got.timed_out
+            }
+        }
+    }
+}
+
+/// A clock that stands still until the process `pid_file` names is reaped, then is 60 seconds on: the
+/// host slept as it ended.
+layer std.sys.Clock.Woken(move pid_file: str): std.sys.Clock needs { std.sys.Clock, std.sys.Fs, std.sys.ProcSys } {
+    fn now() -> u64 {
+        let gone = try {
+            let _ = std.sys.ProcSys.send_signal(std.num.parse_i32(crew.lane_core.read_lossy(pid_file)?.trim()) ?? 0, 0)?
+            false
+        } catch {
+            std.os.Errno { code } => code == 3,
+            std.sys.IoError { .. } => false,
+        }
+        if gone { 61000000000u64 } else { 1000000000u64 }
+    }
+    fn wall() -> std.time.Timestamp { std.sys.Clock.wall() }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { std.sys.Clock.zone_offset(t)? }
+    fn sleep(d: std.time.Duration) { std.sys.Clock.sleep(d) }
+}
+
+test "host sleep as the command ended is credited, and does not time it out" {
+    provide { std.sys.Host } {
+        provide { std.sys.ProcSys, std.sys.Signals.Test } {
+            let dir = std.test.TempDir.new()?
+            defer std.test.TempDir.close(move dir) ?? ()
+            let file = "${std.test.TempDir.path(dir)}/pid"
+            // Its output closes first, so its end is all that the last sample can show. The limit is under the
+            // one poll that is not given back, so a sample that could time it out would.
+            let s = spec("/", "echo $$$$ > '$file'; exec >&- 2>&-; sleep 0.3; exit 3", 20)
+            provide { std.sys.Clock.Woken(file.clone()) } {
+                let controls = Controls.new()
+                controls.sleep_credit = true
+                let ran = once(s, controls)?
+                assert ran.reason == "exit-nonzero" && !ran.timed_out
+                assert ran.slept_ns > 59000000000 && ran.slept_ns < 61000000000
             }
         }
     }

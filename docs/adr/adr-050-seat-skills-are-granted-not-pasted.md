@@ -240,3 +240,9 @@ separate selections. The selector returns only skill paths. The runtime does not
 write the `seat-skills` row or record the matching rule for each skill; the
 attribution promised in section 1 and used in section 4 is retired. ADR-059's
 crew gate hooks are unchanged.
+
+## Amendment: The map selects skills for Blood files (2026-12-30)
+
+Since #3024 the map also selects `code-less` for `*.blood`. For test files named
+`*_tests.blood` it selects `test-economy` for the builder and `test-strength`
+for the reviewer and tech-lead. The dated 2026-11-01 decision above is unchanged.

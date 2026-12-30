@@ -2759,11 +2759,15 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         .Io { path } => fail std.sys.IoError { path: path.clone(), kind: .Other { code: 0 } },
     }
     stage_over(mut run, .Review, "review", true, event)
-    let .Some(outcome) = tested.outcome else { fail std.sys.IoError { path: tested.path.clone(), kind: .Other { code: 0 } } }
-    let cancelled = if outcome is .Unmeasured { ran, .. } { ran.status == "cancelled" } else { false }
-    let unmeasured = outcome is .Unmeasured { .. }
     // A spent reserve is no halt of the review: Node judges it after the suite's own stop.
     let spent = event == .Failed { why: .RoundBound } && !run.reviews.bound.is_null()
+    let .Some(outcome) = tested.outcome else {
+        // As Node, the review's stop is taken ahead of the suite's failure.
+        if event is .Failed { .. } && !spent { return crew.r#loop.beside(.Passed, event) }
+        fail std.sys.IoError { path: tested.path.clone(), kind: .Other { code: 0 } }
+    }
+    let cancelled = if outcome is .Unmeasured { ran, .. } { ran.status == "cancelled" } else { false }
+    let unmeasured = outcome is .Unmeasured { .. }
     let half = crew.r#loop.review_half(event, spent, unmeasured && !cancelled)
     let suite: crew.r#loop.Event = .Passed
     // The review's stop stands, and a suite cancelled for it says nothing.
@@ -2825,10 +2829,12 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
     let thrown: Option<Thrown> = .None
     if second is .Threw { unseated, path, .. } { thrown = .Some(Thrown { unseated: unseated.clone(), path: path.clone(), stage: "second-review" }) }
     if first is .Threw { unseated, path, .. } { thrown = .Some(Thrown { unseated: unseated.clone(), path: path.clone(), stage: "review" }) }
+    let first_threw = first is .Threw { .. }
+    let second_threw = second is .Threw { .. }
     let first_journaled = first.journaled()
     let second_journaled = second.journaled()
     let event: crew.r#loop.Event = failed(.RunnerThrew)
-    if !(first is .Threw { .. }) {
+    if !first_threw {
         let found = crew.review.settle(mut run.lane, mut run.ledger, mut run.reviews, run.checkout, first)?
         // Beside a seat that threw, neither is the batch's last.
         event = reviewed(mut run, "reviewer", found)
@@ -2836,7 +2842,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
     stage_over(mut run, .Review, "review", first_journaled, event)
     let seen = run.observation.clone()
     let later: crew.r#loop.Event = failed(.RunnerThrew)
-    if !(second is .Threw { .. }) {
+    if !second_threw {
         let found = crew.review.settle(mut run.lane, mut run.ledger, mut run.reviews, run.checkout, second)?
         // After a stop, Node takes nothing more from the reviews: only the last one's tail changes the lane.
         later = reviewed(mut run, if event is .Failed { .. } || thrown is .Some(_) { "reviewer" } else { "tech-lead" }, found)
@@ -2844,7 +2850,12 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
     stage_over(mut run, .SecondReview, "second-review", second_journaled, later)
     // The last row is the second review's, which a pause names.
     run.lane.ended = .Some("second-review")
-    if thrown is .Some(failure) {
+    // As Node, a seat that stopped the lane is taken ahead of the other seat's failure.
+    if second_threw && !first_threw && event is .Failed { .. } {
+        later = .Passed
+    } else if first_threw && !second_threw && later is .Failed { .. } {
+        event = .Passed
+    } else if thrown is .Some(failure) {
         run.lane.stage = .Some(failure.stage.clone())
         if !failure.unseated.is_empty() { fail crew.lean_turn.Unseated { why: failure.unseated.clone() } }
         fail std.sys.IoError { path: failure.path.clone(), kind: .Other { code: 0 } }

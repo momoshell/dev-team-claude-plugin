@@ -183,7 +183,7 @@ function act(prompt) {
         spawnSync('sleep', ['0.02'])
       }
     }
-    if (mode === 'pair-halt' && role === 'tech-lead') process.exit(3)
+    if (['pair-halt', 'pair-halt-threw'].includes(mode) && role === 'tech-lead') process.exit(3)
     if (mode === 'pair-stop') { writeFileSync(task + '/pid-' + role, String(process.pid)); return 'hold' }
     // The review beside the suite: each side writes its mark and waits for the other's.
     if (mode.startsWith('beside') && nth === 1) {
@@ -327,7 +327,7 @@ else {
   writeFileSync(join(bin, 'package.json'), '{"type":"commonjs"}')
   symlinkSync('/bin/sh', join(bin, 'claude'))
   // Edits a tracked file once, at the first Git call after the suite stage ended.
-  if (mode === 'suite-late-edit') {
+  if (mode === 'beside-late-edit') {
     const real = spawnSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim()
     writeFileSync(join(bin, 'git'), `#!/bin/sh
 root="\${0%/*}/.."
@@ -795,20 +795,22 @@ if (mine()) {
   stopped(lane, got, 'timeout', 'planner builder reviewer')
   assert.equal(got.checks.length, 1, got.context)
 }
+// These suites wait for the review's mark, so the review beside each has always started from the clean tree.
+const besideReview = (lane, then) => ({ suite: { command: 'sh', args: ['-c', 'touch "$1/suite.ready"; i=0; while [ ! -e "$1/review.ready" ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done; ' + then, 'sh', lane.task] } })
 // A green suite that changed the tree is not what would be committed.
 if (mine()) {
-  const lane = world('suite-dirty')
-  stopped(lane, ran(lane, { suite: { command: 'touch', args: ['made.txt'] } }), 'dirty-worktree', 'planner builder')
+  const lane = world('beside-dirty')
+  stopped(lane, ran(lane, besideReview(lane, 'touch made.txt')), 'dirty-worktree', 'planner builder reviewer')
 }
 // A red suite that committed moved the lane: no build, restart or review goes on from its commit.
 if (mine()) {
-  const lane = world('suite-commits')
-  stopped(lane, ran(lane, { suite: { command: 'sh', args: ['-c', 'git commit -qm suite; exit 1'] } }), 'head-moved', 'planner builder reviewer')
+  const lane = world('beside-commits')
+  stopped(lane, ran(lane, besideReview(lane, 'git commit -qm suite; exit 1')), 'head-moved', 'planner builder reviewer')
 }
 // An edit after the green suite is not committed as what the suite passed; its review ran beside it.
 if (mine()) {
-  const lane = world('suite-late-edit')
-  stopped(lane, ran(lane, suite('green')), 'dirty-worktree', 'planner builder reviewer')
+  const lane = world('beside-late-edit')
+  stopped(lane, ran(lane, suite('beside')), 'dirty-worktree', 'planner builder reviewer')
   assert.ok(existsSync(join(lane.root, 'edited')))
 }
 // Mechanical: no planner or reviewer, the builder's subject, one repair turn.
@@ -920,6 +922,19 @@ if (mine()) {
   assert.notEqual(ran.status, 0, context)
   assert.equal(rows.at(-2).stage, 'second-review', context)
   assert.deepEqual(rows.filter((row) => row.event === 'stage-end' && ['review', 'second-review'].includes(row.stage)).map((row) => row.stage), ['review', 'second-review'], context)
+}
+// One review ends in an I/O error and the other stops the lane: as Node, the stop names the seat that stopped.
+if (mine()) {
+  const lane = world('pair-halt-threw')
+  // The reviewer's turn finds its session file already there.
+  const task = join(scratch, 'pair-halt-threw/home/.crew/dt-lane/lane/task')
+  mkdirSync(join(task, 'lean/reviewer'), { recursive: true })
+  writeFileSync(join(task, 'lean/reviewer/lane.reviewer.3.jsonl'), '')
+  const ran = lane.lean({ tier: 'judge', roster: judged })
+  const rows = lane.rows(), context = `${ran.stderr}\n${ran.stdout}\n${JSON.stringify(rows.slice(-8))}`
+  const stop = rows.findLast((row) => row.event === 'verdict' && row.status === 'stopped')
+  assert.equal(stop?.stage, 'second-review', context)
+  assert.notEqual(stop.reason, 'runner-threw', context)
 }
 // The lead turn of a spent seat fails inside the pair: the other review is still recorded.
 if (mine()) {

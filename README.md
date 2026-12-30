@@ -73,7 +73,7 @@ There are two ways to use it:
 
 - **Skills only.** Nothing else to set up. The knowledge skills (`pr-review`,
   `qa-test-writing`, `test-economy`, `test-strength`, `backend-node`, `frontend-svelte`, `ui-design`, `ux`, `code-less`, `prose-plain`)
-  work in any repo. Most repos stop here. The plugin registers the crew gate hooks (ADR-059); they do nothing outside a git checkout or in a crew seat.
+  work in any repo. Most repos stop here. The plugin registers the crew gate hooks (ADR-059); they do nothing outside a git checkout, in a crew seat, or without the Blood `crew` on `PATH`.
 - **The crew runtime.** Lanes need one clone of this repo and Node 26 or newer
   (`engines` in `package.json`). Claude seats need Claude Code 2.1.295 or later.
   Lanes keep their state under `~/.crew`.
@@ -83,10 +83,12 @@ There are two ways to use it:
   multiplexer is needed.
 
 You do not need the operator's pinned worktree or a `crew` launcher on your
-PATH (`bin/crew.mjs`). Both are the operator's own setup for running lanes from
-a frozen copy. A clone run with `node bin/crew.mjs` is enough.
+PATH (`bin/crew.mjs`) to run lanes. Both are the operator's own setup for running
+lanes from a frozen copy. A clone run with `node bin/crew.mjs` is enough. The
+plugin's gate hooks are the exception: they gate nothing without the Blood `crew`
+on `PATH`.
 
-An optional operator setup keeps a stable worktree at ~/Dev/dev-team-stable installed user-scope through a local link-mode marketplace, with ~/.local/bin/crew linked to its bin/crew.mjs; `crew update`, which fast-forwards that home to origin/main, rebuilds what changed, and refuses unless it is on branch stable and clean and, without --force, runs no process other than `crew wait` or `crew inbox`.
+An optional operator setup keeps a stable worktree at ~/Dev/dev-team-stable installed user-scope through a local link-mode marketplace, with ~/.local/bin/crew linked to its bin/crew.mjs on a Node install, or to the built bin/crew after a Blood `crew update`; `crew update` fast-forwards that home to origin/main, rebuilds what changed, and refuses unless it is on branch stable and clean and, without --force, runs no process other than `crew wait` or `crew inbox`. The Blood update also needs the pinned Blood toolchain: see `blood/README.md`, Install and update, for it and for the switch from Node.
 
 [`skills/crew-onboard/`](skills/crew-onboard/SKILL.md) covers the rest:
 deciding what a target can use, and profiling and ratifying a foreign checkout
@@ -121,7 +123,8 @@ before its first lane.
 - **`bin/crew.mjs`** — the crew launcher: start, show, record-pr, finish,
   closeout, lanes, inbox, wait, leftovers, steps, viz, where, update, onboard.
 - **`hooks/`** — the skill-map selector (`hooks/skill-gate.mjs`) and the
-  crew gate hooks (`hooks/crew-gates.mjs`, ADR-059).
+  crew gate hooks (ADR-059): `hooks/hooks.json` runs `crew hook session-start`
+  and `crew hook gates`, and `hooks/crew-gates.mjs` is the Node version.
 - **`visualizer/`** — the local visualizer over lane journals (see Visualizer
   below).
 - **`docs/`** — the live design record: [`docs/adr/`](docs/adr/) is the

@@ -85,7 +85,8 @@ struct Scene {
     rerun_fails_too: bool = true
 }
 
-/// The `gh` of a scene: a rerun moves the run to attempt 2 and job 8.
+/// The `gh` of a scene: a rerun moves the run to attempt 2 and job 8. The first read of the PR ends
+/// a moment after it closed its output, as on a loaded machine.
 fn double(root: str, scene: Scene) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let job = "{\"__typename\":\"CheckRun\",\"name\":\"test\",\"status\":\"COMPLETED\",\"conclusion\":\"${scene.conclusion}\",\"isRequired\":true,\"startedAt\":\"2026-01-01T00:00:00Z\",\"completedAt\":\"2026-01-01T00:01:00Z\",\"detailsUrl\":\"https://github.com/o/r/actions/runs/5/job/JOB\",\"checkSuite\":{\"app\":{\"slug\":\"github-actions\"},\"workflowRun\":{\"resourcePath\":\"/o/r/actions/runs/5\",\"event\":\"pull_request\",\"workflow\":{\"name\":\"CI\"}}}}"
     let pull = "{\"data\":{\"repository\":{\"pullRequest\":{\"headRefOid\":\"HEAD\",\"baseRefName\":\"${scene.base}\",\"state\":\"OPEN\",\"mergeable\":\"MERGEABLE\",\"commits\":{\"nodes\":[{\"commit\":{\"oid\":\"HEAD\",\"statusCheckRollup\":{\"contexts\":{\"pageInfo\":{${scene.page}},\"nodes\":[${if scene.contexts { job } else { "" }}]}}}}]}}}}}"
@@ -94,7 +95,7 @@ fn double(root: str, scene: Scene) needs { std.sys.Fs, std.sys.Process } fails {
     std.sys.write_text("$root/steps", "{\"steps\":[${if scene.step.is_empty() { "" } else { "{\"name\":\"${scene.step}\",\"conclusion\":\"failure\"}" }}]}")?
     let listed = if scene.pushed.is_empty() { "[]" } else { "[{\"databaseId\":4,\"attempt\":1,\"headBranch\":\"trunk\",\"event\":\"push\",\"status\":\"completed\",\"conclusion\":\"${scene.pushed}\"}]" }
     std.sys.write_text("$root/listed", listed)?
-    let script = "#!/bin/sh\ncd '$root'\nn=7; a=1; [ -f rerun ] && n=8 && a=2\ncase \"$$1 $$2\" in\n'api graphql') reads=$$(cat reads 2>/dev/null || echo 0); echo $$((reads+1)) > reads; h=${scene.head}; [ \"$$reads\" -lt ${scene.stale_reads} ] && h=p; sed \"s/HEAD/$$h/g; s/JOB/$$n/g\" pull ;;\n'api '*) cat steps ;;\n'pr view') echo '{\"headRefOid\":\"h\",\"baseRefName\":\"trunk\",\"state\":\"OPEN\"}' ;;\n'run rerun') : > rerun ;;\n'run list') cat listed ;;\n*) case \"$$*\" in *--log*) printf 'test\\tRun tests\\t2026-01-01T00:00:30Z ${scene.log}\\n' ;; *) sed \"s/JOB/$$n/g; s/ATTEMPT/$$a/g\" jobs ;; esac ;;\nesac\n"
+    let script = "#!/bin/sh\ncd '$root'\nn=7; a=1; [ -f rerun ] && n=8 && a=2\ncase \"$$1 $$2\" in\n'api graphql') reads=$$(cat reads 2>/dev/null || echo 0); echo $$((reads+1)) > reads; h=${scene.head}; [ \"$$reads\" -lt ${scene.stale_reads} ] && h=p; sed \"s/HEAD/$$h/g; s/JOB/$$n/g\" pull; if [ \"$$reads\" -eq 0 ]; then exec >&- 2>&-; sleep 0.05; fi ;;\n'api '*) cat steps ;;\n'pr view') echo '{\"headRefOid\":\"h\",\"baseRefName\":\"trunk\",\"state\":\"OPEN\"}' ;;\n'run rerun') : > rerun ;;\n'run list') cat listed ;;\n*) case \"$$*\" in *--log*) printf 'test\\tRun tests\\t2026-01-01T00:00:30Z ${scene.log}\\n' ;; *) sed \"s/JOB/$$n/g; s/ATTEMPT/$$a/g\" jobs ;; esac ;;\nesac\n"
     std.sys.write_text("$root/gh", script)?
     let chmod = std.sys.command("chmod")
     for arg in ["+x", "$root/gh"] { std.sys.arg(mut chmod, arg) }
@@ -120,7 +121,7 @@ fails { std.sys.IoError, std.json.Bad } {
 }
 
 test "a wait over gh reads an unmeasured rollup, a stale head, red checks and their base" {
-    provide { std.sys.Host, crew.run_pid.ProbeIo.Live, crew.onboard_record.Publish.Live } { provide { std.sys.ProcSys, std.sys.Signals.Test, std.sys.Clock.Test } {
+    provide { std.sys.Host, crew.run_pid.ProbeIo.Live, crew.onboard_record.Publish.Live } { provide { std.sys.ProcSys, std.sys.Signals.Test, std.sys.Clock.Skipping } {
         assert ran(Scene { conclusion: "SUCCESS" }, "{}")? == "green"
         assert ran(Scene { contexts: false }, "{}")? == "ci-no-required-checks "
         assert ran(Scene { base: "other" }, "{}")? == "ci-unmeasured pr-head-or-target-changed"
@@ -143,7 +144,7 @@ test "a wait over gh reads an unmeasured rollup, a stale head, red checks and th
 }
 
 test "an onboarded project's record is written from the wait" {
-    provide { std.sys.Host, crew.run_pid.ProbeIo.Live, crew.onboard_record.Publish.Live } { provide { std.sys.ProcSys, std.sys.Signals.Test, std.sys.Clock.Test } {
+    provide { std.sys.Host, crew.run_pid.ProbeIo.Live, crew.onboard_record.Publish.Live } { provide { std.sys.ProcSys, std.sys.Signals.Test, std.sys.Clock.Skipping } {
         let dir = std.test.TempDir.new()?
         defer std.test.TempDir.close(move dir) ?? ()
         let project = std.test.TempDir.path(dir).clone()

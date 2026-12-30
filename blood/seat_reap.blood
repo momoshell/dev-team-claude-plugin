@@ -179,6 +179,7 @@ fn month_in(word: str) -> Option<u64> {
 /// the day, then the clock and the year.
 fn local_ms(first: str, second: str, third: str, fourth: str) -> Option<i64> needs { std.sys.Clock } {
     let day_first = crew.lane_core.all_digits(first)
+    if day_first && second.ends_with("/") { return .None }
     let year_first = crew.lane_core.all_digits(third)
     let n = month_in(if day_first { second } else { first })?
     let day = if day_first { first.clone() } else { second.clone() }

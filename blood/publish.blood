@@ -15,15 +15,59 @@ pub struct Checkout {
     /// The programs run, so a test can stand a double in for either.
     pub git: str = "git"
     pub gh: str = "gh"
+    /// Fetch the base by name, so a restricted refspec cannot leave its tracking ref stale.
+    pub explicit_base: bool = false
+    /// Host sleep given back to the commands run here since `take_credit`.
+    pub slept_ns: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    pub clock_lost: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+}
+
+/// A pause record holds no checkout: a resume makes it again from its spec, and no credit waits then.
+impl std.Json for Checkout {
+    fn to_json(_x: Checkout, mut out: [u8], mut at: u64) { std.Json.to_json("", mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Checkout fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Checkout fails { std.json.Bad } {
+        let _: str = std.Json.from_json_at(bytes, mut at, depth)?
+        Checkout { cwd: "", task_dir: "", branch: "", base: "" }
+    }
+    fn absent() -> Checkout fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "Checkout", found: .Missing } }
+}
+
+/// The same checkout with no credit of its own.
+pub fn Checkout.twin(at: Checkout) -> Checkout {
+    Checkout { cwd: at.cwd.clone(), task_dir: at.task_dir.clone(), branch: at.branch.clone(), base: at.base.clone(), command_ms: at.command_ms, git: at.git.clone(), gh: at.gh.clone(), explicit_base: at.explicit_base }
+}
+
+/// Moves the credit of a `twin` back to `at`.
+pub fn Checkout.repay(at: Checkout, twin: Checkout) {
+    let _ = at.slept_ns.fetch_add(twin.slept_ns.load(.Relaxed), .Relaxed)
+    if twin.clock_lost.load(.Relaxed) { at.clock_lost.store(true, .Relaxed) }
+}
+
+/// The row members for the credit not yet reported, which this reports.
+pub fn take_credit(at: Checkout) -> Vec<(str, std.json.Value)> {
+    let given = crew.host_sleep.fields(at.slept_ns.load(.Relaxed), at.clock_lost.load(.Relaxed))
+    at.slept_ns.store(0u64, .Relaxed)
+    at.clock_lost.store(false, .Relaxed)
+    given
+}
+
+/// Keeps the host sleep given back to one command until `take_credit`.
+fn add_credit(at: Checkout, out: crew.checks.Run) {
+    let _ = at.slept_ns.fetch_add(out.slept_ns, .Relaxed)
+    if out.clock_lost { at.clock_lost.store(true, .Relaxed) }
 }
 
 fn run(at: Checkout, program: str, args: Vec<str>, env: Vec<str>) -> crew.checks.Run
 needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     try {
         let watcher = crew.child.stop_signals()?
+        let controls = crew.checks.Controls.new()
+        controls.sleep_credit = true
         let out = crew.checks.run(crew.checks.Spec { cwd: at.cwd.clone(), program: program.clone(), args: args.clone(), env: env.clone(), timeout_ms: at.command_ms },
-            crew.checks.Controls.new(), watcher)
+            controls, watcher)
         crew.child.end_if_stopped(move watcher, out.stopped || out.status == "cancelled")?
+        add_credit(at, out)
         out
     } catch {
         std.sys.IoError { .. } => crew.checks.Run { status: "unmeasured", reason: "spawn-error", code: .None, stdout: "", stderr: "", timed_out: false, unproven: false, stopped: false },
@@ -205,9 +249,11 @@ fn retry_ms(out: crew.checks.Run, attempt: u64) -> Option<u64> {
 /// fetch that worked, else the last run of it.
 pub fn fetch_failure(at: Checkout) -> Option<crew.checks.Run>
 needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let args: Vec<str> = ["fetch", "origin"].to_vec()
+    if at.explicit_base { args = ["fetch", "--refmap=", "origin", "+refs/heads/${at.base}:refs/remotes/origin/${at.base}"].to_vec() }
     let attempt: u64 = 1
     loop {
-        let out = git(at, ["fetch", "origin"])
+        let out = git(at, args)
         if out.status == "green" { return .None }
         let .Some(wait) = retry_ms(out, attempt) else { return .Some(out) }
         std.sys.Clock.sleep(std.time.nanos(wait * 1000000))
@@ -242,6 +288,12 @@ needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Si
         }
     }
     .Some(false)
+}
+
+/// Whether HEAD already holds the fetched `origin/<base>`. An unmeasured answer is no.
+pub fn holds_base(at: Checkout) -> bool
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    git(at, ["merge-base", "--is-ancestor", "refs/remotes/origin/${at.base}", "HEAD"]).status == "green"
 }
 
 /// Rebases the clean lane branch on the fetched `origin/<base>`, resolved once. A conflict is
@@ -279,7 +331,8 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
     let conflicts: Vec<str> = []
     for path in listed.stdout.split("\0") { if !path.is_empty() { conflicts.push(path.clone()) } }
     if listed.status == "green" && !conflicts.is_empty() { return .Conflict { onto: onto.clone(), conflicts } }
-    not_rebased(.FetchFailed, out.stderr.trim().clone())
+    // A run that gave no answer says why, as Node's run does.
+    not_rebased(.FetchFailed, if out.status == "red" { out.stderr.trim().clone() } else { "${out.reason} ${out.stderr}".trim().clone() })
 }
 
 pub struct Pr {

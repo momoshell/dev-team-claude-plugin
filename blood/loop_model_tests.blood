@@ -266,3 +266,15 @@ test "a stage transition changed to one the rules do not allow fails the model c
     rows[review].rework = .Some(.Commit)
     assert disagreement(.Build, rows).starts_with("Stage.Review on Event.Rework")
 }
+
+test "a pause is taken before any stage of an open run but the CI wait, and spends no round" {
+    for row in table() {
+        let state = State { at: row.stage, tier: .Judge, owed: true, repaired: true, ending: .Open }
+        let paused = pause(state)
+        assert paused.is_none() == (row.stage == .Ci)
+        if paused is .Some(next) {
+            assert next == State { at: row.stage, tier: .Judge, owed: true, repaired: true, ending: .Stopped { why: .Paused } }
+            assert pause(next).is_none()
+        }
+    }
+}

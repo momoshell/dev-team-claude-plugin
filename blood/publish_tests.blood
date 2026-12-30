@@ -456,17 +456,17 @@ test "a commit message keeps issue tokens to its closes lines" {
 }
 
 test "three ref-lock fetch failures stop after the third attempt" {
-    provide { std.sys.Host } { provide { std.sys.ProcSys, std.sys.Signals.Test, std.sys.Clock.Test } {
+    provide { std.sys.Host } { provide { std.sys.ProcSys, std.sys.Signals.Test, std.sys.Clock.Skipping } {
         let dir = std.test.TempDir.new()?
         defer std.test.TempDir.close(move dir) ?? ()
         let root = std.test.TempDir.path(dir).clone()
         let at = checkout(root)?
-        let locked = with_git(at, root, "echo \"$$1\" >> '$root/git.log'; echo 'error: cannot lock ref' >&2; exit 1")?
+        let locked = with_git(at, root, "echo \"$$1\" >> '$root/git.log'; echo 'error: cannot lock ref' >&2; exec >&- 2>&-; sleep 0.05; exit 1")?
+        let began = std.sys.Clock.now()
         assert !fetch(locked)
         assert sh(root, "cat git.log")? == "fetch\nfetch\nfetch"
-        // Each poll of a running Git also moves this clock, by more the slower the machine is, so it
-        // shows only that no wait was left out. The waits themselves are read below.
-        assert std.sys.Clock.Test.reading() >= 3000000000
+        // Both waits, and the time the commands took. The waits themselves are read below.
+        assert std.sys.Clock.now() - began >= 3000000000
         let failed = git(locked, ["fetch", "origin"])
         assert retry_ms(failed, 1) == .Some(1000) && retry_ms(failed, 2) == .Some(2000) && retry_ms(failed, 3).is_none()
         let gone = with_git(at, root, "echo 'fatal: no such remote' >&2; exit 1")?
@@ -580,4 +580,17 @@ test "an ignored file that collides past a long listing still refuses the rebase
         assert refusal(rebase(at)).0 == "dirty-worktree"
         assert sh(at.cwd, "cat zz.tmp")? == "precious"
     } }
+}
+
+test "the credit of a checkout's commands is summed, reported once, and null when a clock was lost" {
+    let at = Checkout { cwd: "/w", task_dir: "/t", branch: "lane", base: "trunk" }
+    let ran = crew.checks.Run { status: "green", reason: "", code: .None, stdout: "", stderr: "", timed_out: false, unproven: false, stopped: false, slept_ns: 7000000000 }
+    add_credit(at, ran)
+    add_credit(at, ran)
+    assert crew.record_json.encode(crew.record_json.object(take_credit(at)), 0) == "{\"sleep_credited_s\":14}"
+    assert take_credit(at).len() == 0
+    add_credit(at, ran)
+    add_credit(at, crew.checks.Run { status: "green", reason: "", code: .None, stdout: "", stderr: "", timed_out: false, unproven: false, stopped: false, clock_lost: true })
+    assert crew.record_json.encode(crew.record_json.object(take_credit(at)), 0) == "{\"sleep_credited_s\":null,\"sleep_credit_reason\":\"clock-unavailable\"}"
+    assert take_credit(at).len() == 0
 }

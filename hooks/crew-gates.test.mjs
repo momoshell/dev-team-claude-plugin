@@ -18,8 +18,9 @@ function run(event, input, env) {
   assert.ok(hooks?.length, `${event} is registered`)
   const entry = event === 'PreToolUse' ? hooks.find(hook => hook.matcher === 'Bash|Write|Edit') : hooks[0]
   assert.ok(entry?.hooks[0]?.command, `${event} command is registered`)
-  const command = entry.hooks[0].command.replaceAll('${CLAUDE_PLUGIN_ROOT}', ROOT)
-  const result = spawnSync('sh', ['-c', command], { input: JSON.stringify(input), env, encoding: 'utf8' })
+  // The registered command runs Blood's `crew hook`; these cases drive Node's gate itself.
+  const arg = event === 'PreToolUse' ? 'pre-tool-use' : 'session-start'
+  const result = spawnSync('node', [join(ROOT, 'hooks/crew-gates.mjs'), arg], { input: JSON.stringify(input), env, encoding: 'utf8' })
   assert.equal(result.status, 0, result.stderr)
   assert.equal(result.stderr, '')
   return result.stdout

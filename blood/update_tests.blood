@@ -1,0 +1,416 @@
+/// The `where` and `update` cases of `bin/crew.test.mjs`, then the busy count and the world that
+/// compares a built crew with Node.
+namespace crew.update
+
+fn shell(script: str, at: str) needs { std.sys.Process, std.sys.Clock } {
+    let ran = crew.start_host.run("sh", ["-c", script.clone(), at.clone()].to_vec(), "", .None, 60000, 9)
+    assert ran.status == 0
+}
+
+/// A seed repository, its bare `origin` and a home on `stable` cloned from it, under `root`.
+fn git_home(root: str) needs { std.sys.Process, std.sys.Clock } {
+    shell(r#"set -e; export GIT_CONFIG_GLOBAL=/dev/null GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid
+cd "$0"; git init -q -b main seed; echo one > seed/README; git -C seed add -A; git -C seed commit -qm one
+git init -q --bare -b main origin.git; git -C seed push -q ../origin.git main; git clone -q origin.git home; git -C home checkout -qb stable
+mkdir -p home/node_modules home/visualizer/web/dist user; : > home/visualizer/web/dist/index.html"#, root)
+}
+
+fn advance(root: str) needs { std.sys.Process, std.sys.Clock } {
+    shell(r#"cd "$0"; echo two > seed/README; GIT_CONFIG_GLOBAL=/dev/null git -C seed -c user.name=t -c user.email=t@example.invalid commit -qam two; git -C seed push -q ../origin.git main"#, root)
+}
+
+fn head(root: str, at: str) -> str needs { std.sys.Process, std.sys.Clock } {
+    let ran = crew.start_host.run("git", ["-C", "$root/$at", "rev-parse", "HEAD"].to_vec(), "", .None, 20000, 9)
+    assert ran.status == 0
+    "${ran.stdout.trim()}"
+}
+
+/// An executable `name` in `$root/bin` that runs `body`.
+fn shim(root: str, name: str, body: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/bin")?
+    crew.seat_hooks.script("$root/bin/$name", body, "755")
+}
+
+/// A `name` in `$root/bin` that writes more than a command may.
+fn flood(root: str, name: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    shim(root, name, "head -c 20000000 /dev/zero")?
+}
+
+struct Out {
+    code: u8
+    stdout: str
+    stderr: str
+}
+
+fn host_at(root: str, path: str, budgets: Budgets) -> Host {
+    let env: Vec<(str, str)> = [("CREW_HOME", "$root/home"), ("HOME", "$root/user"), ("PATH", path.clone())].to_vec()
+    Host { env, cwd: root.clone(), program: "$root/home/bin/crew", budgets }
+}
+
+/// A run whose PATH has `$root/bin` first.
+fn host_of(root: str, budgets: Budgets) -> Host needs { std.sys.Env } {
+    let path = std.sys.Env.var("PATH") ?? ""
+    host_at(root, "$root/bin:$path", budgets)
+}
+
+fn crew_run(root: str, verb: str, args: Vec<str>) -> Out
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, crew.run_died.WriteIo } fails { std.sys.IoError, std.Malformed } {
+    ran_as(host_of(root, Budgets {}), verb, args)?
+}
+
+fn ran_as(host: Host, verb: str, args: Vec<str>) -> Out
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, crew.run_died.WriteIo } fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        let code = run(verb, args, host)
+        Out { code, stdout: std.sys.Stdio.CaptureControl.stdout_text()?, stderr: std.sys.Stdio.CaptureControl.stderr_text()? }
+    }
+}
+
+fn one_line_only(text: str) -> bool { text.ends_with("\n") && text.split("\n").len() == 2 }
+
+test "a git step whose output overflows is reported as exceeded output, not a git failure" {
+    provide { std.sys.Host, std.os.Libc, crew.run_died.WriteIo.Live } {
+        let dir = std.r#test.TempDir.with_prefix("crew-update-git")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(dir.join(".")?)?
+        std.sys.Fs.make_dir_all("$root/home")?
+        flood(root, "git")?
+        let out = crew_run(root, "where", [])?
+        assert out.code == 1
+        assert out.stderr == "crew where: git log -1 --format=%h %s: output exceeded 16777216 bytes\n"
+    }
+}
+
+test "update refuses when pgrep cannot run, rather than reading it as no processes" {
+    provide { std.sys.Host, std.os.Libc, crew.run_died.WriteIo.Live } {
+        let dir = std.r#test.TempDir.with_prefix("crew-update-pgrep")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(dir.join(".")?)?
+        git_home(root)
+        advance(root)
+        let before = head(root, "home")
+        flood(root, "pgrep")?
+        let out = crew_run(root, "update", ["--force"].to_vec())?
+        assert out.code == 1
+        assert out.stderr.starts_with("crew update: pgrep -") && out.stderr.contains(": output exceeded ")
+        assert one_line_only(out.stderr)
+        assert head(root, "home") == before
+    }
+}
+
+test "update plans a web rebuild for a shared visualizer change" {
+    let (_, build) = rebuild_plan(["visualizer/shared/agent-files.js"].to_vec(), true, true)
+    assert build
+}
+
+test "update fast-forwards stable to origin/main and reports the range, and moves nothing off stable or with local changes" {
+    provide { std.sys.Host, std.os.Libc, crew.run_died.WriteIo.Live } {
+        let dir = std.r#test.TempDir.with_prefix("crew-update-ff")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(dir.join(".")?)?
+        git_home(root)
+        let from = head(root, "home")
+        advance(root)
+
+        for args in [["extra"].to_vec(), ["--bogus"].to_vec(), ["--force", "--force"].to_vec()] {
+            for verb in ["where", "update"] {
+                let out = crew_run(root, "$verb", args)?
+                assert out.code == 2
+                assert out.stderr.starts_with("usage: crew ")
+                assert out.stdout == ""
+            }
+        }
+        shell(r#"git -C "$0/home" checkout -q main"#, root)
+        let off = crew_run(root, "update", [])?
+        assert off.code == 1 && off.stderr.contains("is on main, not stable")
+        shell(r#"git -C "$0/home" checkout -q stable; echo edited > "$0/home/README""#, root)
+        let local = crew_run(root, "update", [])?
+        assert local.code == 1 && local.stderr.contains("has local changes")
+        assert head(root, "home") == from
+
+        shell(r#"git -C "$0/home" checkout -q README"#, root)
+        let out = crew_run(root, "update", [])?
+        assert out.code == 0
+        let to = head(root, "origin.git")
+        assert head(root, "home") == to
+        assert out.stdout == "crew update: ${from[0..8]}..${to[0..8]}\n"
+    }
+}
+
+test "update refuses while a process runs from the home, and --force goes ahead" {
+    provide { std.sys.Host, std.os.Libc, crew.run_died.WriteIo.Live } {
+        let dir = std.r#test.TempDir.with_prefix("crew-update-busy")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(dir.join(".")?)?
+        git_home(root)
+        std.sys.write_text("$root/home/idle.sh", "sleep 60\n:\n")?
+        let cmd = std.sys.command("sh")
+        std.sys.arg(mut cmd, "$root/home/idle.sh")
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+        defer std.sys.IoChild.abort(move child)
+        let held = crew_run(root, "update", [])?
+        assert held.code == 1
+        assert held.stderr.contains(" process(es) run from $root/home;")
+        assert held.stderr.contains("\n  ${child.pid()} ")
+        let forced = crew_run(root, "update", ["--force"].to_vec())?
+        assert forced.code == 0
+        assert forced.stdout.contains("--force used")
+
+        // A process whose command line does not name the home is found by its executable. macOS
+        // lists only processes named `crew`, so this stand-in is found on Linux alone.
+        if std.sys.Fs.exists("/proc/self/stat")? {
+            shell(r#"cp "$(command -v dash || command -v sh)" "$0/home/bin-shell""#, root)
+            let linked = std.sys.command("sh")
+            for arg in ["-c", r#"cd "$0" && exec ./bin-shell -c ': > ready; read line'"#, "$root/home"] { std.sys.arg(mut linked, arg.clone()) }
+            let image = std.sys.spawn_io(linked, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+            defer std.sys.IoChild.abort(move image)
+            shell(r#"while [ ! -f "$0/home/ready" ]; do sleep 0.02; done"#, root)
+            assert crew_run(root, "update", [])?.stderr.contains("\n  ${image.pid()} ./bin-shell -c ")
+        }
+    }
+}
+
+test "a failed git step in update prints one crew update line" {
+    provide { std.sys.Host, std.os.Libc, crew.run_died.WriteIo.Live } {
+        let dir = std.r#test.TempDir.with_prefix("crew-update-fetch")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(dir.join(".")?)?
+        git_home(root)
+        shell(r#"git -C "$0/home" remote set-url origin "$0/missing.git""#, root)
+        let out = crew_run(root, "update", ["--force"].to_vec())?
+        assert out.code == 1
+        assert out.stderr.starts_with("crew update: git fetch")
+        assert one_line_only(out.stderr)
+    }
+}
+
+fn at(pid: u64, exe: str, verb: str) -> Image { Image { pid, exe: exe.clone(), argv: ["crew", verb.clone()].to_vec() } }
+
+test "the busy check counts lane processes and leaves out itself, the launcher, wait and inbox" {
+    let images = [
+        at(1, "/real/home/bin/crew", "update"),
+        at(5, "/real/home/bin/crew", "wait"),
+        at(6, "/real/home/bin/crew (deleted)", "inbox"),
+        at(7, "/real/home/bin/crew (deleted)", "serve"),
+        at(8, "/elsewhere/crew", "serve"),
+        at(9, "/real/home/bin/crew", "hook"),
+    ].to_vec()
+    let matched = [
+        "2 sh -c /home/bin/crew update",
+        "5 /home/bin/crew wait",
+        "11 node /home/bin/crew.mjs update",
+        "12 node /home/crew/wait.mjs",
+        "13 node /home/crew/inbox.mjs",
+        "14 node /home/crew/lean.mjs",
+        "9 /home/bin/crew hook gates",
+        "",
+    ].to_vec()
+    let found = counted("/home", "/real/home", [1u64, 2].to_vec(), matched, images)
+    assert std.text.join(found, "\n") == "14 node /home/crew/lean.mjs\n9 /home/bin/crew hook gates\n7 crew serve"
+}
+
+test "the macOS scan counts any txt file under the home, and a process ps cannot read" {
+    provide { std.sys.Host, std.os.Libc, crew.run_died.WriteIo.Live } {
+        let dir = std.r#test.TempDir.with_prefix("crew-update-darwin")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(dir.join(".")?)?
+        // A live process, whose first file is a library, and one that does not exist.
+        let live = std.sys.Process.pid()
+        shim(root, "pgrep", "exit 1")?
+        shim(root, "lsof", "printf 'p$live\\nftxt\\nn/usr/lib/dyld\\nftxt\\nn/home/bin/crew\\np4194305\\nftxt\\nn/home/bin/crew\\n'")?
+        for (ps, line) in [("echo crew serve", "crew serve"), ("exit 1", "(its command could not be read)")] {
+            // The gone process is skipped only when `ps` fails for it.
+            shim(root, "ps", "case \"$$3\" in 4194305) exit 1;; esac; $ps")?
+            let found = counted("/home", "/home", [], [], darwin_images(host_of(root, Budgets {}))?)
+            assert std.text.join(found, "\n") == "$live $line"
+        }
+        // `ps` joins arguments with spaces, so a verb is read only after a start that is shown to be
+        // the executable: its `comm` or a `txt` file.
+        for (args, comm, txt, left_out) in [
+            ("/h/Dev Team/bin/crew wait lane", "", "/h/Dev Team/bin/crew", true),
+            ("/u/.local/bin/crew inbox", "/u/.local/bin/crew", "/home/bin/crew", true),
+            ("/Users/Dev wait Team/bin/crew serve", "/Users/Dev wait Team/bin/crew", "/Users/Dev wait Team/bin/crew", false),
+            ("/opt/x y/crew wait", "crew", "/home/bin/crew", false),
+        ] {
+            shim(root, "lsof", "printf 'p$live\\nftxt\\nn$txt\\n'")?
+            shim(root, "ps", "case \"$$5\" in args=) echo '$args';; comm=) echo '$comm';; esac")?
+            let found = counted("/nowhere", "", [], [], darwin_images(host_of(root, Budgets {}))?)
+            assert found.len() == if left_out { 0u64 } else { 1u64 }
+        }
+        // A scan that cannot run, or that leaves out a `crew` that runs, is a failure. One that names
+        // nothing because its processes ended is an empty one.
+        let one = "echo $live"
+        let left = "lsof: its listing leaves out a running crew process"
+        let dead = "4194305"
+        for (pgrep, lsof, ps, said) in [
+            ("exit 1", "echo broken >&2; exit 1", "echo S", "lsof: broken (exit status 1)"),
+            ("echo bad >&2; exit 2", "exit 1", "echo S", "pgrep ^crew: bad (exit status 2)"),
+            ("exit 1", "printf 'p$live\\nftxt\\n'", "echo S", "$left"),
+            ("exit 1", "printf 'p$live\\nftxt\\nn\\n'", "echo S", "$left"),
+            ("$one", "exit 0", "echo S", "$left"),
+            ("$one", "exit 1", "exit 1", "$left"),
+            ("$one", "exit 0", "echo Z", "0 images"),
+            ("echo $dead", "exit 0", "echo S", "0 images"),
+            ("exit 1", "exit 0", "echo S", "0 images"),
+            ("exit 1", "exit 1", "echo S", "0 images"),
+            // The first listing is empty and the second is whole.
+            ("$one", "[ -e \"$root/again\" ] && printf 'p$live\\nn/home/bin/crew\\n'; : > \"$root/again\"", "echo S", "1 images"),
+            // The first scan complains about a process that ended.
+            ("$one", "if [ -e \"$root/late\" ]; then printf 'p$live\\nn/home/bin/crew\\n'; else : > \"$root/late\"; echo 'PID 7: Input/output error' >&2; exit 1; fi", "echo S", "1 images"),
+        ] {
+            shim(root, "pgrep", "$pgrep")?
+            shim(root, "lsof", "$lsof")?
+            shim(root, "ps", "$ps")?
+            let got = try { "${darwin_images(host_of(root, Budgets {}))?.len()} images" } catch { Stopped { why } => why.clone() }
+            assert got == "$said"
+        }
+    }
+}
+
+test "update sets only a link that leads to the crew of the home" {
+    provide { std.sys.Host, std.os.Libc, crew.run_died.WriteIo.Live } {
+        let dir = std.r#test.TempDir.with_prefix("crew-update-link")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(dir.join(".")?)?
+        shell(r#"set -e; cd "$0"; mkdir -p home/bin other/bin other/sub user/.local/bin; : > home/bin/crew; : > other/bin/crew
+ln -s "$0/other/sub" home/jump; ln -s "$0/other/bin/crew" home/hop; ln -s bin home/in; ln -s loop home/loop"#, root)
+        let at = "$root/user/.local/bin/crew"
+        for (to, ours) in [
+            ("$root/home/jump/../bin/crew", false),
+            ("$root/home/hop", false),
+            ("$root/home/gone/../bin/crew", false),
+            ("$root/home/bin/crew/../crew", false),
+            ("$root/home/loop/crew", false),
+            ("$root/home/gone/crew", false),
+            // Node's launcher, reached through a link and not there.
+            ("$root/home/in/crew.mjs", true),
+            ("../../../home/in/../bin/crew", true),
+        ] {
+            shell("ln -sfn '$to' \"$$0/user/.local/bin/crew\"", root)
+            let said = link(host_of(root, Budgets {}), "$root/home")?
+            assert said.ends_with("left alone\n") == !ours && said.is_empty() == ours
+            assert std.sys.Fs.read_link(at)? == if ours { "$root/home/bin/crew" } else { "$to" }
+        }
+        // `new/..` is not there at the first look and is once the folders are made: what is found
+        // then is decided on, not replaced.
+        shell(r#"rm "$0/user/.local/bin/crew"; echo mine > "$0/user/.local/bin/crew""#, root)
+        let late = with_var(host_of(root, Budgets {}), "HOME", "$root/user/new/..")
+        assert link(late, "$root/home")?.ends_with("left alone\n")
+        assert std.sys.Fs.read_text(at)? == "mine\n"
+    }
+}
+
+test "a command that ignores SIGTERM does not hang update" {
+    provide { std.sys.Host, std.os.Libc, crew.run_died.WriteIo.Live } {
+        let dir = std.r#test.TempDir.with_prefix("crew-update-hung")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(dir.join(".")?)?
+        git_home(root)
+        shell(r#"cd "$0/seed"; mkdir blood; printf 'package {\n    toolchain: "0.0.26",\n}\n' > blood/package.blood; git add -A; GIT_CONFIG_GLOBAL=/dev/null git -c user.name=t -c user.email=t@example.invalid commit -qm blood; git push -q ../origin.git main"#, root)
+        let before = head(root, "home")
+        for (name, budgets, said) in [
+            ("blood", Budgets { probe_ms: 300 }, "crew update: needs Blood 0.0.26; found $root/bin/blood that could not be run: --version: timed out after 300 ms"),
+            ("pgrep", Budgets { scan_ms: 300 }, "crew update: pgrep -"),
+            ("git", Budgets { git_ms: 300, grace_ms: 200 }, "crew update: git rev-parse --abbrev-ref HEAD: timed out after 300 ms"),
+        ] {
+            shim(root, "$name", "trap '' TERM; exec sleep 30")?
+            let started = std.sys.Clock.now()
+            let out = ran_as(host_of(root, budgets), "update", ["--force"].to_vec())?
+            assert std.sys.Clock.now() - started < 10000000000u64
+            assert out.code == 1
+            assert out.stderr.starts_with("$said") && out.stderr.contains("timed out after 300 ms")
+            assert one_line_only(out.stderr)
+            std.sys.Fs.remove("$root/bin/$name")?
+            assert head(root, "home") == before
+        }
+    }
+}
+
+test "a git that cannot be executed is passed over, as Node's lookup does" {
+    provide { std.sys.Host, std.os.Libc, crew.run_died.WriteIo.Live } {
+        let dir = std.r#test.TempDir.with_prefix("crew-update-path")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(dir.join(".")?)?
+        git_home(root)
+        std.sys.Fs.make_dir_all("$root/bin")?
+        // With 641 others may execute it and the user who owns it may not; root may run either.
+        let me = crew.start_host.run("id", ["-u"].to_vec(), "", .None, 20000, 9)
+        let modes = if me.stdout.trim() == "0" { ["644"].to_vec() } else { ["644", "641"].to_vec() }
+        for mode in modes {
+            crew.seat_hooks.script("$root/bin/git", "exit 1", "$mode")
+            assert crew_run(root, "where", [])?.code == 0
+            let only = ran_as(host_at(root, "$root/bin", Budgets {}), "where", [])?
+            assert only.code == 1
+            assert only.stderr == "crew where: git log -1 --format=%h %s: spawnSync git EACCES\n"
+        }
+    }
+}
+
+test "with no PATH the system's folders are searched, and with no HOME the account's folder is home" {
+    provide { std.sys.Host, std.os.Libc, crew.run_died.WriteIo.Live } {
+        let dir = std.r#test.TempDir.with_prefix("crew-update-unset")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(dir.join(".")?)?
+        git_home(root)
+        // The folder the run starts in has its own `git`.
+        crew.seat_hooks.script("$root/git", "exit 1", "755")
+        let env: Vec<(str, str)> = [("CREW_HOME", "$root/home"), ("HOME", "$root/user")].to_vec()
+        let host = Host { env, cwd: root.clone(), program: "$root/home/bin/crew", budgets: Budgets {} }
+        assert ran_as(host, "where", [])?.code == 0
+        assert program(with_var(host, "PATH", ""), "git", root) == .Some("$root/git")
+        assert user_home(with_var(host, "HOME", "")) == .Some("")
+        // A made-up account, and only the folder is read: a run with no HOME would link into it.
+        let unset = Host { env: [], cwd: root.clone(), program: "crew", budgets: Budgets {} }
+        provide { std.sim.SimDisk() } {
+            provide { std.sys.SimFs } {
+                provide { crew.run_died.WriteIo.Looked("/home/looked") } {
+                    // With no `/proc`, as on macOS, the system's lookup answers.
+                    assert user_home(unset) == .Some("/home/looked")
+                    for folder in ["/proc/self", "/etc"] { std.sys.Fs.make_dir_all(folder)? }
+                    std.sys.write_text("/proc/self/status", "Uid:\t1000\t1001\t1001\t1001\n")?
+                    std.sys.write_text("/etc/passwd", "a:x:1001:1::/home/listed:/bin/sh\n")?
+                    assert user_home(unset) == .Some("/home/listed")
+                    std.sys.write_text("/etc/passwd", "a:x:1000:1::/home/other:/bin/sh\n")?
+                    assert user_home(unset) == .Some("/home/looked")
+                }
+            }
+        }
+    }
+}
+
+test "a link in a path is followed before the `..` after it, and a command's PATH starts where it does" {
+    provide { std.sys.Host, std.os.Libc, crew.run_died.WriteIo.Live } {
+        let dir = std.r#test.TempDir.with_prefix("crew-update-order")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(dir.join(".")?)?
+        shell(r#"set -e; cd "$0"; mkdir -p home/bin home/tools alice/sub work; ln -s "$0/alice/sub" work/jump
+for v in 9:alice 8:work; do printf '#!/bin/sh\necho blood %s\n' "${v%:*}" > "${v#*:}/blood"; chmod 755 "${v#*:}/blood"; done
+for f in home/npm home/tools/npm alice/npm npm; do printf '#!/bin/sh\n' > "$f"; chmod 755 "$f"; done"#, root)
+        let env: Vec<(str, str)> = [("HOME", "$root/work/jump/.."), ("BLOOD_BIN", "jump/../blood"), ("PATH", ":/nowhere")].to_vec()
+        let host = Host { env, cwd: "$root/work", program: "$root/home/bin/crew", budgets: Budgets {} }
+        assert link(host, "$root/home")? == ""
+        assert std.sys.Fs.read_link("$root/alice/.local/bin/crew")? == "$root/home/bin/crew"
+        assert !std.sys.Fs.exists("$root/work/.local")?
+        assert toolchain(host, "9")? == "$root/work/jump/../blood"
+        assert program(host, "npm", "$root/home") == .Some("$root/home/npm")
+        assert program(with_var(host, "PATH", "tools"), "npm", "$root/home") == .Some("$root/home/tools/npm")
+        assert program(with_var(host, "PATH", "jump/..:$root/home"), "npm", "$root/work") == .Some("$root/work/jump/../npm")
+        // The compiler's lookup skips an empty entry, as `test/blood.test.mjs` does.
+        assert compiler_file(with_var(host, "PATH", ":$root/alice"), "blood") == .Some("$root/alice/blood")
+    }
+}
+
+@timeout(ms: 180000)
+test "where and update answer as Node does, and update builds and links a binary that runs" {
+    provide { std.sys.Host, std.os.Libc, crew.run_died.WriteIo.Live } {
+        let dir = std.r#test.TempDir.with_prefix("crew-update-world")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(dir.join(".")?)?
+        let bin = crew.seat_hooks.built_crew(root)?
+        let world = std.sys.command("node")
+        for arg in ["testdata/update-world.mjs", bin.clone(), root.clone()] { std.sys.arg(mut world, arg.clone()) }
+        let ran = std.sys.Process.run_status(world)?
+        assert ran.status is .Code
+        if ran.status is .Code { code } { assert code == 0 }
+    }
+}

@@ -140,9 +140,11 @@ async function seat() {
     }
   })
   if (process.env.SEAT_LOG) {
-    // The launch as both runtimes should give it: the gate extension and the runtime folder differ by design.
+    // The launch as both runtimes should give it: the gate extension and the runtime folder differ by design,
+    // and only Node names its hook script.
+    const NODE_HOOK = ['CREW_READ_ONLY_NODE', 'CREW_READ_ONLY_HOOK']
     const args = process.argv.slice(2).map((arg) => arg === loaded ? 'GATE' : arg.replace(/\S*acp-seat-[^/]+/, 'RUNTIME'))
-    const env = Object.entries(process.env).filter(([key]) => /^(CREW_|PI_CODING)/.test(key) && !['CREW_SEAT_PID', 'CREW_ACP_SOCKET'].includes(key))
+    const env = Object.entries(process.env).filter(([key]) => /^(CREW_|PI_CODING)/.test(key) && !['CREW_SEAT_PID', 'CREW_ACP_SOCKET', ...NODE_HOOK].includes(key))
     const root = process.env.CREW_READ_ONLY_ROOT.replace(/\/work$/, '')
     writeFileSync(`${process.env.SEAT_LOG}.launch`, JSON.stringify({ args, env: env.sort() }).replaceAll(root, 'ROOT'))
   }

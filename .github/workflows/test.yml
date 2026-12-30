@@ -27,3 +27,15 @@ jobs:
           echo "$dir" >> "$GITHUB_PATH"
           "$dir/blood" --version
       - run: npm test
+      - name: Gate the built crew
+        working-directory: blood
+        run: |
+          set -eu
+          blood build crew.main -o "$RUNNER_TEMP/crew"
+          blood build crew.hook_compare.main -o "$RUNNER_TEMP/hook-compare"
+          node testdata/dispatch-check.mjs "$RUNNER_TEMP/crew"
+          "$RUNNER_TEMP/hook-compare" "$RUNNER_TEMP/crew"
+      # From a clean home with no `crew`, the steps of blood/README.md end with one that runs.
+      - name: First install from a clean home
+        working-directory: blood
+        run: node testdata/update-world.mjs "$RUNNER_TEMP/crew" "$RUNNER_TEMP" --real

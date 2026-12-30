@@ -461,10 +461,10 @@ if (group === 'report') {
   const spec = JSON.parse(readFileSync(join(own.task, 'resume.json'), 'utf8'))
   assert.deepEqual(spec.resume, { continuation: join(own.task, record), guidance: 'keep going\n' })
   assert.equal(existsSync(join(own.task, 'finish.json')), false)
-  // The Blood loop is the child: it reads resume.json and, until it can continue a pause, says so.
+  // The Blood loop is the child, and this record has no `state` for it. `lean-world.mjs` returns a whole pause.
   const log = join(own.home, '.crew/briefs/started/lane9.run.log')
   for (let waited = 0; !readFileSync(log, 'utf8') && waited < 5000; waited += 20) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20)
-  assert.match(readFileSync(log, 'utf8'), /continuation is not ported/)
+  assert.match(readFileSync(log, 'utf8'), /^crew lean: /)
 } else if (group === 'rebase') {
   const planner = { role: 'planner', id: 'lane9.planner.1', status: 'done', summary: 'planned', details: { subject: 'fix(x): y', plan_path: 'plan.md', files_in_scope: ['a.txt'], tests: [] } }
   const builder = { role: 'builder', id: 'lane9.builder.1', status: 'done', summary: 'built it', details: { summary: 'does x', subject: 'fix(x): y', notes: 'note' } }

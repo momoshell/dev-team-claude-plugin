@@ -1,0 +1,120 @@
+namespace crew.seat_hooks
+
+/// `crew.main` built into `dir`, for the seats whose shell check runs it. Built once per `dir`.
+fn built_crew(dir: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let path = "$dir/crew-bin"
+    if std.sys.Fs.exists(path)? { return path }
+    // The suite also runs a Blood found under `~/.blood/bin`, which need not be on PATH.
+    let build = std.sys.command("sh")
+    for arg in ["-c", r#"PATH="$PATH:$HOME/.blood/bin" exec "${BLOOD_BIN:-blood}" build crew.main -o "$0""#, path.clone()] { std.sys.arg(mut build, arg.clone()) }
+    let built = std.sys.Process.run_status(build)?
+    assert built.status is .Code
+    if built.status is .Code { code } { assert code == 0 }
+    path
+}
+
+/// An executable script at `path` that runs `body`.
+fn script(path: str, body: str, mode: str) needs { std.sys.Process, std.sys.Clock } {
+    let made = crew.start_host.run("sh", ["-c", r#"printf '#!/bin/sh\n%s\n' "$1" > "$0" && chmod "$2" "$0""#, path.clone(), body.clone(), mode.clone()].to_vec(), "", .None, 20000, 9)
+    assert made.status == 0
+}
+
+/// The command of the read-only hook in the settings of a seat that runs `crew`, with its `onFailure`.
+fn readonly_hook(bin: str) -> (str, str) fails { std.json.Bad } {
+    let parsed = std.json.Value.parse(settings(bin))?
+    let before = crew.pi.member(crew.pi.member(parsed, "hooks"), "PreToolUse")
+    let .Some(found) = before.at_view(1) else { return ("", "") }
+    let .Some(hook) = crew.pi.member(found.to_owned(), "hooks").at_view(0) else { return ("", "") }
+    let hook = hook.to_owned()
+    (crew.pi.member(hook, "command").as_str() ?? "", crew.pi.member(hook, "onFailure").as_str() ?? "")
+}
+
+/// The payload of a Bash call for `command`, made in `root`.
+fn bash(root: str, command: str) -> str {
+    "{\"tool_name\":\"Bash\",\"cwd\":${std.json.encode(root)},\"tool_input\":{\"command\":${std.json.encode(command)}}}"
+}
+
+/// Runs the Claude read-only hook on `payload` as a seat of `mode` would, its root `root`.
+fn asked(bin: str, root: str, mode: str, payload: str) -> crew.start_host.Ran
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.json.Bad } {
+    let (hook, on_failure) = readonly_hook(bin)?
+    assert on_failure == "block"
+    std.sys.write_text("$root/payload", payload)?
+    let env: Vec<str> = ["PATH=/usr/bin:/bin", "CREW_READ_ONLY=$mode", "CREW_READ_ONLY_ROOT=$root", "HOOK=$hook", "PAYLOAD=$root/payload"].to_vec()
+    crew.start_host.run("sh", ["-c", r#"sh -c "$HOOK" < "$PAYLOAD""#].to_vec(), root, .Some(env), 60000, 9)
+}
+
+test "a seat whose crew is missing or broken has its shell commands refused" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("crew-seat-hooks")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(dir.join(".")?)?
+        // A folder whose name needs quoting in a shell.
+        let bin = "$root/it's here"
+        std.sys.Fs.make_dir_all(bin)?
+        script("$bin/plain", "echo crew-allow", "644")
+        script("$bin/crash", "kill -9 $$$$", "755")
+        script("$bin/silent", "exit 0", "755")
+        script("$bin/junk", "echo '{}'", "755")
+        script("$bin/failed", "echo crew-allow; exit 1", "755")
+        script("$bin/extra", "echo crew-allow extra", "755")
+        script("$bin/twice", "echo crew-allow; echo crew-allow", "755")
+        script("$bin/cut-allow", "printf crew-all", "755")
+        script("$bin/cut-deny", "printf crew-de", "755")
+        script("$bin/cut-json", "printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",'", "755")
+        for name in ["missing", "plain", "crash", "silent", "junk", "failed", "extra", "twice", "cut-allow", "cut-deny", "cut-json"] {
+            for (mode, writes) in [("0", "repo"), ("1", "none")] {
+                // Exit 2 blocks the call; nothing on stdout grants it.
+                let ran = asked("$bin/$name", root, "$mode", bash(root, "git status"))?
+                assert ran.status == 2
+                assert ran.stdout == ""
+                assert ran.stderr.contains("could not be run")
+                let ask = crew.seat.ShellAsk { command: "git status", writes: "$writes", root: root.clone(), pid: std.sys.Process.pid() }
+                assert shell_refusal("$bin/$name", ask, 20000) is .Some(_)
+            }
+        }
+
+        script("$bin/hung", "exec sleep 30", "755")
+        let hung = crew.seat.ShellAsk { command: "git status", writes: "none", root: root.clone(), pid: std.sys.Process.pid() }
+        assert shell_refusal("$bin/hung", hung, 300) is .Some(_)
+
+        let real = built_crew(bin)?
+        for (mode, writes, command, refused) in [
+            ("1", "none", "git status", ""),
+            ("1", "none", "git status &&\ntouch x", "touch"),
+            ("0", "repo", "touch x", ""),
+            ("0", "repo", "pkill node", "pkill"),
+        ] {
+            let ran = asked(real, root, "$mode", bash(root, "$command"))?
+            assert ran.status == if refused == "" { 0i64 } else { 2i64 }
+            assert ran.stdout == ""
+            // The seat reads the policy's own reason.
+            assert ran.stderr.contains("$refused") && !ran.stderr.contains("could not be run")
+            assert ran.stderr.is_empty() == (refused == "")
+            let ask = crew.seat.ShellAsk { command: "$command", writes: "$writes", root: root.clone(), pid: std.sys.Process.pid() }
+            assert (shell_refusal(real, ask, 20000) is .None) == (refused == "")
+        }
+        // Only a Bash call with a command is checked, so only that can be allowed.
+        for payload in [
+            "not json",
+            "{\"tool_name\":\"Bash\",\"tool_input\":{}}",
+            "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":1}}",
+            "{\"tool_name\":\"Read\",\"tool_input\":{\"command\":\"git status\"}}",
+        ] {
+            for mode in ["0", "1"] {
+                let ran = asked(real, root, "$mode", "$payload")?
+                assert ran.status == 2
+                assert ran.stdout == ""
+                assert !ran.stderr.is_empty()
+            }
+        }
+        // A command longer than one argument may be is still read whole.
+        let long = "echo ${"é".repeat(100000)}; touch x"
+        let ask = crew.seat.ShellAsk { command: long, writes: "none", root: root.clone(), pid: std.sys.Process.pid() }
+        assert (shell_refusal(real, ask, 20000) ?? "").contains("touch")
+        // With no time left nothing is started.
+        script("$bin/mark", ": > \"$root/marked\"; echo crew-allow", "755")
+        assert shell_refusal("$bin/mark", ask, 0) is .Some(_)
+        assert !std.sys.Fs.exists("$root/marked")?
+    }
+}

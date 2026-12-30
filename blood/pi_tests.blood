@@ -76,13 +76,19 @@ test "a prompt to a pi that already exited closes the turn, not a broken pipe" {
 /// A pi talk in `root` that has its session and, when `prompting`, its prompt in flight.
 fn talking(root: str, writes: str, reads: bool) -> Talk
 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, crew.readgate.Inspect } fails { std.json.Bad } {
+    talking_as(root, writes, reads, "$root/crew-bin", [])?
+}
+
+/// `talking`, with the `crew` its host names.
+fn talking_as(root: str, writes: str, reads: bool, bin: str, env: Vec<(str, str)>) -> Talk
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, crew.readgate.Inspect } fails { std.json.Bad } {
     let req = crew.claude.request(std.json.Value.parse("{\"turnId\":\"turn\"}")?)?
     let seat = crew.seat.Seat { role: "builder", writes: writes.clone(), roots: crew.seat.roots("$root/work", .Some("$root/task")) }
     let seating = Seating {
         role: "builder", writes: writes.clone(), seat, session_file: "$root/turn.jsonl", journal: .Some("$root/journal.jsonl"),
         exit: "$root/exit", runtime: root.clone(), pid: std.sys.Process.pid(), wait_s: 60, warn: false,
     }
-    let t = talk(move seating, crew.readgate.new(gate_config("$root/work", .None, false, [])), reads, req, crew.claude.Host { home: root.clone(), base: root.clone(), env: [] })
+    let t = talk(move seating, crew.readgate.new(gate_config("$root/work", .None, false, [])), reads, req, crew.claude.Host { home: root.clone(), base: root.clone(), env: env.clone(), crew: bin.clone() })
     feed(mut t, r#"{"type":"response","id":"state","success":true,"data":{"sessionId":"s"}}"#)?
     t.prompting = true
     t
@@ -141,6 +147,19 @@ test "a read-only pi seat is refused writes and unsafe shell, and every seat is 
             let root = std.sys.Fs.resolve(dir.join(".")?)?
             std.sys.Fs.make_dir_all("$root/work")?
             std.sys.Fs.make_dir_all("$root/task")?
+            // The `crew` that checks is settled when the seat is set up, not at each check.
+            assert talking(root, "none", false)?.crew == "$root/crew-bin"
+            assert talking_as(root, "none", false, "", [])?.crew == crew.seat_hooks.pinned("")?
+            // A check's limit is one the forwarder would take for its own.
+            for (given, ms) in [("9007199254740991", 9007199254740991u64), ("9007199254740992", 300000u64), ("1e3", 1000u64), (" 1000.0 ", 1000u64), ("0x3e8", 1000u64), ("0b101", 5u64), ("0b1000000000000", 4096u64), ("0x1fffffffffffff", 9007199254740991u64), ("0x20000000000000", 300000u64), ("1000.5", 300000u64), ("-1", 300000u64), ("0xg", 300000u64)] {
+                let env: Vec<(str, str)> = [("CREW_ACP_PERMISSION_TIMEOUT_MS", "$given")].to_vec()
+                assert talking_as(root, "none", false, "", env)?.check_ms == ms
+            }
+            // With no `crew` to ask, a command pi would run is refused and granted nothing.
+            let t = talking(root, "none", false)?
+            assert feed(mut t, ui("crew.tool_call", "{\"id\":\"c\",\"tool\":\"bash\",\"input\":{\"command\":\"git status\"}}"))?.contains("\\\"allow\\\":false")
+            assert !std.sys.Fs.exists("$root/turn.jsonl")?
+            let _ = crew.seat_hooks.built_crew(root)?
             for (writes, tool, input, allowed) in [
                 ("none", "bash", "{\"command\":\"git status\"}", true),
                 ("none", "bash", "{\"command\":\"git status && touch x\"}", false),
@@ -165,6 +184,38 @@ test "a read-only pi seat is refused writes and unsafe shell, and every seat is 
             t.cut = true
             assert feed(mut t, ui("crew.tool_call", "{\"id\":\"c\",\"tool\":\"read\",\"input\":{}}"))?.contains("ACP prompt cancelled")
             assert feed(mut t, ui("crew.tool_call", "not json"))?.contains("\\\"allow\\\":false")
+        }
+    }
+}
+
+test "a hung shell check ends the pi turn at its deadline, and is not read as a host sleep" {
+    provide { std.sys.Host } {
+        provide { crew.readgate.Inspect.Real } {
+            let dir = std.r#test.TempDir.with_prefix("crew-pi-talk")?
+            defer std.r#test.TempDir.close(move dir)?
+            let root = std.sys.Fs.resolve(dir.join(".")?)?
+            crew.seat_hooks.script("$root/crew-bin", "echo started >> '$root/starts'; exec sleep 60", "755")
+            let t = talking(root, "repo", false)?
+            // 0.9 s of the wait are left, so the check is held to that: time for the stand-in to
+            // start on a busy machine.
+            let now = std.sys.Clock.now()
+            t.clock = timing(now - 59100000000u64, 60)
+            t.clock.last = now
+            t.granted_at = now
+            for _ in 0..2 {
+                assert feed(mut t, ui("crew.tool_call", "{\"id\":\"c\",\"tool\":\"bash\",\"input\":{\"command\":\"git status\"}}"))?.contains("\\\"allow\\\":false")
+            }
+            let after = std.sys.Clock.now()
+            // Far under the 60 s the stand-in sleeps; the single start and the cut are the proof.
+            assert after - now < 30000000000u64
+            assert std.sys.Fs.read_text("$root/starts")?.lines().len() == 1
+            // The edit stall leaves out the whole check, past the cap the turn is charged.
+            assert t.granted_at > t.clock.last
+            // A later look, over 5 s from the seeded sample and under 5 s from the end of the check:
+            // only a check counted as work leaves no gap to credit.
+            let later = now + 5100000000u64
+            assert poll_at(mut t.clock, Look { now: later, sample: .Some(later) }) == .Cut
+            assert sleep_fields(t.clock) == ""
         }
     }
 }
@@ -211,6 +262,11 @@ test "the pi wait credits a host sleep and ranks the answer, the cut, an exit an
     let t = timing(0, 3)
     assert poll_at(mut t, Look { now: 3600 * second, sample: .Some(3600 * second) }) == .Wait
     assert sleep_fields(t) == ",\"sleep_credited_s\":3599.975"
+    // A check is work up to its cap; the host slept through the time past it.
+    let checked = timing(0, 60)
+    worked(mut checked, 3610 * second, 10 * second)
+    assert poll_at(mut checked, Look { now: 3610 * second, sample: .Some(3610 * second) }) == .Wait
+    assert sleep_fields(checked) == ",\"sleep_credited_s\":3599.975"
     let blind = timing(0, 1)
     assert poll_at(mut blind, Look { now: second, sample: .None }) == .Cut
     assert sleep_fields(blind) == ",\"sleep_credited_s\":null,\"sleep_credit_reason\":\"clock-unavailable\""

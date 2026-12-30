@@ -32,3 +32,8 @@ returns/
 crew/pi/auth.json
 crew/pi/models-store.json
 crew/pi/bin/
+
+# The Blood crew that `crew update` builds, and its build record
+/bin/crew
+/bin/crew.commit
+/bin/.crew-build-*

@@ -433,10 +433,6 @@ needs { std.sys.Fs } fails { std.sys.IoError, crew.claude.Refused } {
     crew.claude.set(mut vars, "CREW_PARENT_RECORDING", session[session.len() - 1].clone())
     crew.claude.set(mut vars, "CREW_READ_ONLY", if plan.writes == "repo" { "0" } else { "1" })
     crew.claude.set(mut vars, "CREW_READ_ONLY_ROOT", plan.workdir)
-    let found = crew.claude.on_path("node", host.env) ?? "node"
-    let node = try { crew.lane_core.real(found)? } catch { std.sys.IoError { .. } => found.clone() }
-    crew.claude.set(mut vars, "CREW_READ_ONLY_NODE", node)
-    crew.claude.set(mut vars, "CREW_READ_ONLY_HOOK", std.path.join(host.home, "crew/adapters/claude-readonly.mjs"))
     crew.claude.set(mut vars, "CREW_ACP_WAIT_S", "${plan.wait_s}")
     crew.claude.set(mut vars, "CREW_ACP_PARTIAL_RETURN_ELIGIBLE", if req.partial_return_eligible { "1" } else { "0" })
     let builder = plan.role == "builder"

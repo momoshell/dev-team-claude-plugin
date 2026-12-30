@@ -151,6 +151,11 @@ pub struct Talk {
     brief: Option<str>
     plan: Option<str>
     turn_id: str
+    /// The `crew` that checks the seat's shell commands, and the longest one check may take.
+    crew: str
+    check_ms: u64
+    /// The turn's wait, which each check is also held to.
+    clock: SeatTiming
     session_id: Option<str>
     ready: bool
     /// Whether pi's run began, after which a refused command no longer ends the turn.
@@ -188,13 +193,41 @@ struct Nudge {
     sent: bool = false
 }
 
-pub fn talk(move seating: Seating, move gate: crew.readgate.Gate, reads: bool, req: crew.claude.Request, host: crew.claude.Host) -> Talk {
+/// How long the forwarder waits for an answer unless told otherwise.
+const CHECK_MS: u64 = 300000
+
+/// JavaScript's largest safe integer.
+const SAFE_MAX: u64 = 9007199254740991
+
+/// The forwarder's reading of the limit it is given: any spelling JavaScript's `Number` takes, when
+/// that is a positive safe integer, else `CHECK_MS`.
+fn check_limit(given: str) -> u64 {
+    let text = "${given.trim()}"
+    let prefix = if text.len() > 2 && text.is_char_boundary(2) { "${text[0..2]}" } else { "" }
+    let radix: u64 = match prefix { "0x" | "0X" => 16, "0o" | "0O" => 8, "0b" | "0B" => 2, _ => 10 }
+    let value = if radix == 10 {
+        try { std.num.parse_f64(text)? } catch { std.Malformed { .. } => 0.0 }
+    } else {
+        (crew.peer_read.digits("${text[2..text.len()]}", radix, SAFE_MAX) ?? 0).to_f64()
+    }
+    if value >= 1.0 && value <= SAFE_MAX.to_f64() && value.to_u64().to_f64() == value { value.to_u64() } else { CHECK_MS }
+}
+
+pub fn talk(move seating: Seating, move gate: crew.readgate.Gate, reads: bool, req: crew.claude.Request, host: crew.claude.Host) -> Talk
+needs { std.sys.Process, std.sys.Clock } {
     let builder = seating.role == "builder"
+    let check_ms: u64 = CHECK_MS
+    for i in 0..host.env.len() {
+        if host.env[i].0 == "CREW_ACP_PERMISSION_TIMEOUT_MS" { check_ms = check_limit(host.env[i].1) }
+    }
+    let clock = timing(std.sys.Clock.now(), seating.wait_s)
+    // Pinned once for the seat. With no path to pin, nothing runs there and every command is refused.
+    let pinned = try { crew.seat_hooks.pinned(host.crew)? } catch { std.sys.IoError { .. } => "/dev/null" }
     Talk {
         seating, gate, reads,
         brief: if builder && req.brief_path != "" { .Some(req.brief_path.clone()) } else { .None },
         plan: if builder && req.plan_path != "" { .Some(req.plan_path.clone()) } else { .None },
-        turn_id: req.turn_id.clone(), session_id: .None, ready: false, started: false, refused: .None, prompting: false, cut: false, usage_partial: .None,
+        turn_id: req.turn_id.clone(), crew: pinned, check_ms, clock, session_id: .None, ready: false, started: false, refused: .None, prompting: false, cut: false, usage_partial: .None,
         running: .Some([0, 0, 0, 0]), total: [0, 0, 0, 0], counted: false, spoiled: false,
         stop: .None, error: .None, outcome: .None, compacting: .None, granted_at: 0, done: .None,
         agents: crew.pi_agent.idle(), nudge: Nudge { dirs: [] }, outbox: [],
@@ -306,6 +339,23 @@ fn request_of(question: std.json.Value) -> crew.readgate.Request {
     }
 }
 
+/// The check of a shell command, held to what is left of the turn's wait.
+fn shell_refused(mut talk: Talk, ask: crew.seat.ShellAsk) -> Option<str>
+needs { std.sys.Process, std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    // Read on a copy: the loop's own looks credit a sleep and move the stall with it.
+    let seen = talk.clock
+    let used = spent(mut seen, started, .Some(started))
+    let left = if seen.budget > used { (seen.budget - used) / 1000000 } else { 0 }
+    let cap = std.num.min(talk.check_ms, left)
+    let refusal = crew.seat_hooks.shell_refusal(talk.crew, ask, cap)
+    let took = std.sys.Clock.now() - started
+    worked(mut talk.clock, took, cap * 1000000)
+    // Nor is the seat silent after an edit grant while crew checks, a sleep in that time included.
+    if talk.granted_at != 0 { talk.granted_at += took }
+    refusal
+}
+
 /// Why the tool call in `question` is refused, `.None` to allow it. A gated call is put to the same
 /// checks a claude seat's is and recorded as a permission row; then the read gate judges it.
 fn judge(mut talk: Talk, question: std.json.Value) -> Option<str>
@@ -317,8 +367,8 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Clock, crew.readgate.Inspect } fail
         let kind = kind_of(tool)
         if kind == "execute" {
             let command = field(member(question, "input"), "command") ?? ""
-            let verdict = crew.seat.shell_verdict(crew.seat.ShellAsk { command, writes: talk.seating.writes.clone(), root: talk.seating.seat.roots.work.clone() ?? "", pid: talk.seating.pid })
-            if !verdict.allowed { return .Some(verdict.reason ?? "ACP permission rejected") }
+            let ask = crew.seat.ShellAsk { command, writes: talk.seating.writes.clone(), root: talk.seating.seat.roots.work.clone() ?? "", pid: talk.seating.pid }
+            if shell_refused(mut talk, ask) is .Some(reason) { return .Some(reason) }
         }
         let params = std.json.Value.parse("{\"sessionId\":${std.json.encode(session)},\"toolCall\":{\"toolCallId\":${value_of(question, "id")},\"title\":${std.json.encode(tool)},\"kind\":\"$kind\",\"status\":\"pending\",\"rawInput\":${value_of(question, "input")}},\"options\":[{\"optionId\":\"allow_once\",\"name\":\"Allow once\",\"kind\":\"allow_once\"},{\"optionId\":\"reject_once\",\"name\":\"Reject\",\"kind\":\"reject_once\"}]}")?
         // A command reaches here only after the check above allowed it.
@@ -600,6 +650,12 @@ pub fn spent(mut t: SeatTiming, now: u64, sample: Option<u64>) -> u64 {
     if gone > t.credited { gone - t.credited } else { 0 }
 }
 
+/// Marks `took` spent waiting on a check as work, so that it is not read as the host asleep. A
+/// check is held to `cap`, so time past it is a sleep and is still credited.
+pub fn worked(mut t: SeatTiming, took: u64, cap: u64) {
+    t.last += std.num.min(took, cap)
+}
+
 /// A settled answer outranks the cut, the cut outranks an exit, and an exit outranks a stall.
 pub fn poll_at(mut t: SeatTiming, look: Look) -> Step {
     let used = spent(mut t, look.now, look.sample)
@@ -665,23 +721,23 @@ fails { crew.claude.Refused, std.json.Bad, std.sys.IoError } {
     }
 
     let wait_s = talk.seating.wait_s
-    let clock = timing(std.sys.Clock.now(), wait_s)
+    talk.clock = timing(std.sys.Clock.now(), wait_s)
     talk.prompting = true
     crew.seat_transport.send(mut wire, pipe, host("{\"op\":\"prompt\",\"text\":${std.json.encode(prompt)}}"), std.u64.MAX)?
     let warning = talk.seating.warn
     let stalled: u64 = 0
     loop {
         let now = std.sys.Clock.now()
-        let slept = clock.credited
-        let used = spent(mut clock, now, .Some(now))
+        let slept = talk.clock.credited
+        let used = spent(mut talk.clock, now, .Some(now))
         // A suspended host does not make an edit grant silent.
-        if talk.granted_at != 0 { talk.granted_at += clock.credited - slept }
-        if used >= clock.budget { break }
+        if talk.granted_at != 0 { talk.granted_at += talk.clock.credited - slept }
+        if used >= talk.clock.budget { break }
         crew.seat_transport.unstopped()?
         if !std.sys.Fs.exists(talk.seating.runtime)? {
-            fail crew.claude.Refused { reason: "acp-seat-runtime-missing", message: "$role runtime ${talk.seating.runtime} disappeared mid-turn (acp-seat-runtime-missing)", detail: sleep_fields(clock) }
+            fail crew.claude.Refused { reason: "acp-seat-runtime-missing", message: "$role runtime ${talk.seating.runtime} disappeared mid-turn (acp-seat-runtime-missing)", detail: sleep_fields(talk.clock) }
         }
-        if warning && used >= clock.budget / 100 * 85 {
+        if warning && used >= talk.clock.budget / 100 * 85 {
             crew.seat_transport.send(mut wire, pipe, host("{\"op\":\"warn\",\"text\":${std.json.encode(RETURN_NOW)}}"), std.u64.MAX)?
             warning = false
         }
@@ -691,13 +747,13 @@ fails { crew.claude.Refused, std.json.Bad, std.sys.IoError } {
         crew.pi_agent.tick(mut talk.agents, std.sys.Clock.now())
         flush(mut talk, mut wire, pipe, std.u64.MAX)?
         let after = std.sys.Clock.now()
-        match poll_at(mut clock, Look { now: after, sample: .Some(after), settled: talk.done.is_some(), exited, granted_at: talk.granted_at }) {
+        match poll_at(mut talk.clock, Look { now: after, sample: .Some(after), settled: talk.done.is_some(), exited, granted_at: talk.granted_at }) {
             .Answer => {
                 let result = crew.seat.result_of(role, talk.seating.journal, talk.usage_partial, std.json.Value.parse(talk.done.clone() ?? "")?)?
-                return "${result[0..result.len() - 1]}${sleep_fields(clock)}}"
+                return "${result[0..result.len() - 1]}${sleep_fields(talk.clock)}}"
             },
             .Cut => break,
-            .Closed => fail crew.claude.Refused { reason: "acp-seat-closed", message: "$role exited before answering (acp-seat-closed)", detail: sleep_fields(clock) },
+            .Closed => fail crew.claude.Refused { reason: "acp-seat-closed", message: "$role exited before answering (acp-seat-closed)", detail: sleep_fields(talk.clock) },
             .Stalled(silence) => {
                 stalled = silence
                 crew.seat.note(talk.seating.journal, "acp_permission_stall", "{\"role\":${std.json.encode(role)},\"tool\":\"edit\",\"permission_at\":${std.sys.Clock.wall().ns / 1000000 - (stalled * 1000).to_i64()},\"silence_s\":$stalled}")
@@ -714,6 +770,6 @@ fails { crew.claude.Refused, std.json.Bad, std.sys.IoError } {
         crew.claude.Refused { reason: "acp-session-cancelled", message, .. } => fail crew.claude.refused("acp-session-cancelled", message),
         crew.claude.Refused { reason, .. } => crew.seat.note(talk.seating.journal, "acp_cancel_failed", "{\"role\":${std.json.encode(role)},\"reason\":${std.json.encode(reason)},\"bytesWritten\":${wire.torn}}"),
     }
-    if stalled != 0 { fail crew.claude.Refused { reason: "acp-permission-stall", message: "$role produced no non-usage update for ${stalled}s after an edit permission grant (acp-permission-stall)", detail: sleep_fields(clock) } }
-    fail crew.claude.Refused { reason: "acp-seat-deadline", message: "$role produced no answer within ${wait_s}s (acp-seat-deadline)", detail: sleep_fields(clock) }
+    if stalled != 0 { fail crew.claude.Refused { reason: "acp-permission-stall", message: "$role produced no non-usage update for ${stalled}s after an edit permission grant (acp-permission-stall)", detail: sleep_fields(talk.clock) } }
+    fail crew.claude.Refused { reason: "acp-seat-deadline", message: "$role produced no answer within ${wait_s}s (acp-seat-deadline)", detail: sleep_fields(talk.clock) }
 }

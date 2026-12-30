@@ -12,8 +12,13 @@ test "a missing path has no real path and is inside nothing" {
         assert within(root, "$root/link")
         for name in ["gone", "dangling", "gone/..", "there/x"] {
             assert !within(root, "$root/$name")
-            let found = try { real("$root/$name")? } catch { std.sys.IoError { .. } => "" }
-            assert found == ""
+            let missing = try {
+                real("$root/$name")?
+                false
+            } catch {
+                std.sys.IoError { .. } => true,
+            }
+            assert missing
         }
     }
 }

@@ -8,7 +8,7 @@ pub const DEFAULT_ROUNDS: u64 = 2
 
 /// The stages in the order of a clean run. `BaseFetch` and `BaseRebase` are the two before the
 /// build; `Fetch` and `Rebase` carry the same names after the commit.
-@derive(Copy, std.Eq, std.Hash, std.Show)
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
 pub enum Stage {
     Plan, BaseFetch, BaseRebase, Build, Refresh, FastCheck, Proof, Suite, Predict, Review, SecondReview, OutwardCheck,
     Commit, Fetch, Rebase, Recheck, Publish, Ci,
@@ -28,7 +28,7 @@ pub enum Event {
 }
 
 /// Node's stop reasons that this loop can end in.
-@derive(Copy, std.Eq, std.Hash, std.Show)
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
 pub enum Stop {
     LeadUnavailable, SeatUnmeasured, AuthenticationFailed, SeatEscalated, EnvelopeRefused, NoProgress,
     HeadMoved, PathsUnmeasured, DirtyWorktree, BaseRed, RebaseConflict, CommitFailed, FetchFailed,
@@ -38,7 +38,9 @@ pub enum Stop {
     /// A proof or a suite that could not be measured, under its own reason.
     Timeout, SpawnError, CleanupUnproven, OutputLimit, Signalled, Cancelled, InvalidInput, ExitNonzero,
     ProofTimeout, BaseBuildUnmeasured, BaseReportMalformed, SetupFailed, InvalidProjectConfig, NotOnboarded,
-    SuiteLockTimeout, SuiteLockUnavailable, RedAfterEnvironmentRerun, LaneOverlap,
+    SuiteLockTimeout, SuiteLockUnavailable, RedAfterEnvironmentRerun, RedAfterSleep, LaneOverlap,
+    /// `crew pause` asked for it, before the stage the state names.
+    Paused,
 }
 
 pub fn Stop.reason(why: Stop) -> str {
@@ -59,6 +61,8 @@ pub fn Stop.reason(why: Stop) -> str {
         .PushFailed => "push-unmeasured",
         .PrFailed => "pr-unmeasured",
         .RunnerThrew => "runner-threw",
+        .Paused => "paused",
+        .RedAfterSleep => "red-after-sleep-rerun",
         .NothingToCommit => "nothing-to-commit",
         .ProofUnproven => "proof-unproven",
         .RecheckBound => "recheck-bound",
@@ -94,7 +98,7 @@ pub fn Stop.reason(why: Stop) -> str {
 
 /// The stops only the proof stage takes.
 fn proof_stops() -> Vec<Stop> {
-    [Stop.ProofTimeout, Stop.CleanupUnproven, Stop.BaseBuildUnmeasured, Stop.BaseReportMalformed, Stop.SetupFailed, Stop.InvalidInput,
+    [Stop.ProofTimeout, Stop.RedAfterSleep, Stop.CleanupUnproven, Stop.BaseBuildUnmeasured, Stop.BaseReportMalformed, Stop.SetupFailed, Stop.InvalidInput,
         Stop.InvalidProjectConfig, Stop.NotOnboarded, Stop.Timeout, Stop.SpawnError, Stop.OutputLimit, Stop.Signalled, Stop.ExitNonzero, Stop.Cancelled].to_vec()
 }
 
@@ -159,7 +163,7 @@ fn recheck_stops() -> Vec<Stop> {
 
 /// The stops of a suite run, which the recheck of a mechanical lane takes too.
 fn suite_stops(more: Vec<Stop>) -> Vec<Stop> {
-    let out: Vec<Stop> = [.Timeout, .SpawnError, .CleanupUnproven, .OutputLimit, .Signalled, .Cancelled, .InvalidInput, .SuiteLockTimeout, .SuiteLockUnavailable, .ExitNonzero, .RedAfterEnvironmentRerun, .RunnerThrew]
+    let out: Vec<Stop> = [.Timeout, .SpawnError, .CleanupUnproven, .OutputLimit, .Signalled, .Cancelled, .InvalidInput, .SuiteLockTimeout, .SuiteLockUnavailable, .ExitNonzero, .RedAfterEnvironmentRerun, .RedAfterSleep, .RunnerThrew]
     for stop in more { out.push(stop) }
     out
 }
@@ -197,14 +201,14 @@ pub fn find(rows: Vec<Row>, stage: Stage) -> u64 {
     rows.len()
 }
 
-@derive(Copy, std.Eq, std.Hash, std.Show)
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
 pub enum Ending {
     Open
     Pr
     Stopped { why: Stop }
 }
 
-@derive(Copy, std.Eq, std.Hash, std.Show)
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
 pub enum Tier { Mechanical, Build, Judge }
 
 pub fn tier_of(name: str) -> Tier {
@@ -217,7 +221,7 @@ pub fn tier_of(name: str) -> Tier {
 
 /// Where a run is: the stage it is in, the tier that decides its reviews, whether the first review of
 /// this batch asked for changes, and how it ended. The seats' rounds are `crew.lead`'s.
-@derive(Copy, std.Eq, std.Hash, std.Show)
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
 pub struct State {
     pub at: Stage
     pub tier: Tier
@@ -274,4 +278,11 @@ pub fn step(rows: Vec<Row>, state: State, event: Event) -> Option<State> {
             .Some(ended(state, .Stopped { why }))
         },
     }
+}
+
+/// The state after a pause request taken before `state.at`. `.None` when the run has ended, or
+/// only the CI wait of an open PR is left, which cannot be paused. No round is spent.
+pub fn pause(state: State) -> Option<State> {
+    if state.ending != .Open || state.at == .Ci { return .None }
+    .Some(ended(state, .Stopped { why: .Paused }))
 }

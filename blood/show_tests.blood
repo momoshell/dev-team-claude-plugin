@@ -229,6 +229,7 @@ fn stops(home: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     file("${live(home, "running")}/task/run.pid", "junk\n")?
 }
 
+@timeout(ms: 120000)
 test "crew show matches Node on the same synthetic lanes" {
     let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
     defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }

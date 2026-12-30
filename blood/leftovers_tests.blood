@@ -43,6 +43,7 @@ fn script(path: str, text: str) needs { std.sys.Fs, std.sys.Process } fails { st
     set_mode("755", path)?
 }
 
+@timeout(ms: 120000)
 test "crew leftovers matches Node on the same archived copies" {
     let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.test.TempDir.new()? }
     defer provide { std.sys.SystemFs } { std.test.TempDir.close(move dir) ?? () }

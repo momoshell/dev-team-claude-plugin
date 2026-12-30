@@ -1268,18 +1268,19 @@ fn write_to(path: str, text: str) -> Option<str> needs { std.sys.Fs } {
     }
 }
 
-/// The environment of a resumed run: this one without what redirects Git, and both pathspec modes off.
-fn resume_env() -> Vec<str> needs { std.sys.Env } {
-    let dropped = ["GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_NAMESPACE",
-        "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_QUARANTINE_PATH", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS",
-        "GIT_CONFIG_COUNT", "GIT_SHALLOW_FILE", "GIT_GRAFT_FILE", "GIT_GLOB_PATHSPECS", "GIT_ICASE_PATHSPECS", "CREW_BLOOD_LOOP"].to_vec()
+/// The environment of a launched run: this one without what redirects Git, so the run works in the checkout this
+/// verb just checked. A resumed pause also has both pathspec modes off and stays in the Blood loop.
+fn run_env(resumed: bool) -> Vec<str> needs { std.sys.Env } {
+    let own = ["GIT_GLOB_PATHSPECS", "GIT_ICASE_PATHSPECS", "CREW_BLOOD_LOOP"].to_vec()
     let out: Vec<str> = []
     for (name, value) in std.sys.Env.vars() {
-        if !dropped.contains(name) { out.push("$name=$value") }
+        if !crew.checks.redirects_git(name) && !(resumed && own.contains(name)) { out.push("$name=$value") }
     }
-    out.push("GIT_GLOB_PATHSPECS=0")
-    out.push("GIT_ICASE_PATHSPECS=0")
-    out.push("CREW_BLOOD_LOOP=1")
+    if resumed {
+        out.push("GIT_GLOB_PATHSPECS=0")
+        out.push("GIT_ICASE_PATHSPECS=0")
+        out.push("CREW_BLOOD_LOOP=1")
+    }
     out
 }
 
@@ -1302,12 +1303,11 @@ needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, 
     // Resolved before anything is written: once `run.pid` is gone only a failed start restores it.
     let program = "node"
     let entry = ""
-    let env: Option<Vec<str>> = .None
+    let env = run_env(run.resume.is_some())
     try {
         if run.resume.is_some() {
             program = "${std.sys.Process.self_path()?}"
             entry = "lean"
-            env = .Some(resume_env())
         } else {
             let .Some(script) = crew.node_script()? else { fail refusal("finish-unreadable", "cannot find the Node loop to launch") }
             let bin = std.path.parent_view(crew.lane_core.real(script)?).map({ move p => "$p" }) ?? "/"
@@ -1328,7 +1328,7 @@ needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, 
     } catch {
         std.sys.IoError { kind, .. } => { fail refusal("finish-unreadable", "cannot launch lane $id: ${crew.journal.error_code(kind)}") },
     }
-    let .Some(pid) = crew.start_host.launch(program, [entry, spec_path.clone()].to_vec(), cwd, log, env) else {
+    let .Some(pid) = crew.start_host.launch(program, [entry, spec_path.clone()].to_vec(), cwd, log, .Some(env)) else {
         if !run.recovery.is_empty() && write_to(run_pid, run.recovery).is_some() { warn_pid() }
         fail refusal("finish-unreadable", "cannot launch lane $id")
     }
@@ -1574,7 +1574,9 @@ needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.ProcSys, std.sys.Process
         value = crew.published_points.set_member(value, "recoveredStopAt", std.json.Value.from_u64(std.num.min(answer.recovered ?? stop_at, stop_at)))
     }
     let claim = stop_claim(lane, stop_at)?
-    errdefer crew.run_died.remove_quiet(claim)
+    // `launch_run` releases the claim it is handed; a second removal could take another decision's.
+    let handed = false
+    defer drop_unless(claim, handed)
     // A previous claimant may have finished while this call was probing the remote.
     require_unchanged(lane, "claiming its stop")?
     require_worktree(lane.spec)?
@@ -1599,6 +1601,7 @@ needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.ProcSys, std.sys.Process
         append(lane.journal, crew.record_json.object(row), "finish-uncommit")?
     }
     if died { reap_seats(lane.task, helper) }
+    handed = true
     launch_run(lane, Launch { finish: value, claim: claim.clone(), decision: .Some(answer.decision.clone()), recovery, dropped: spec.dropped })?
 }
 
@@ -2394,10 +2397,12 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys, std.sys.Process
     let slot = admit(lane)?
     defer release(slot)
     let claim = stop_claim(lane, last)?
-    errdefer crew.run_died.remove_quiet(claim)
+    let handed = false
+    defer drop_unless(claim, handed)
     require_unchanged(lane, "claiming its publication")?
     if !quiet(pid) { fail refusal("finish-running", "lane $name's previous run is not proven quiet") }
     if !unavailable.is_empty() { say("crew finish: plan unavailable: $unavailable; the conflict builder gets the brief only") }
+    handed = true
     launch_run(lane, Launch { finish, claim: claim.clone(), decision: .None, recovery: "", dropped })?
 }
 

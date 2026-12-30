@@ -21,7 +21,7 @@ const home = join(scratch, 'crew-home')
 for (const part of ['bin', 'crew', 'package.json']) cpSync(join(repo, part), join(home, part), { recursive: true })
 writeFileSync(join(home, 'crew/lean.mjs'), `import { writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
-writeFileSync(join(process.env.HOME, 'ran'), JSON.stringify([basename(process.argv[2]), process.cwd(), process.env.GIT_GLOB_PATHSPECS ?? null]))
+writeFileSync(join(process.env.HOME, 'ran'), JSON.stringify([basename(process.argv[2]), process.cwd(), process.env.GIT_GLOB_PATHSPECS ?? null, process.env.GIT_DIR ?? null, process.env.GIT_INDEX_FILE ?? null]))
 `)
 
 const stop = (reason = 'round-bound', more = {}) => ({ event: 'verdict', stage: 'review', status: 'stopped', reason, observation: {}, ...more })
@@ -263,6 +263,7 @@ if (group === 'report') {
   writeFileSync(guide, 'keep going\n')
   const go = (status, pattern) => back(status, pattern, guide)
   compare('stopped', on(stopped), [go(0, /stop=round-bound findings=\d/)])
+  compare('finding tagged for the tech lead', on([...built, ...review('reviewer', 'review', [{ ...finding('T1', 'must-fix'), role: 'tech-lead' }]), stop('round-bound')]), [go(0, /findings=1/)])
   compare('ready', on([...stopped, { event: 'finish-ready', reviewRounds: 1 }], { files: { ...plan, 'finish-report.json': '{}' } }), [go(0, /stop=round-bound/)])
   compare('rounds spent', on([...stopped, { event: 'finish-ready', reviewRounds: 3 }]), [go(1, /finish-rounds-spent/)])
   compare('no guidance', on(stopped), [back(1, /cannot read the guidance file/, '/nonexistent')])
@@ -334,6 +335,17 @@ if (group === 'report') {
     compare(name, on(committed, { git: true, setup: (w) => { git(join(w.root, 'worktree'), ...args) } }), [go(1, /finish-committed/)])
   }
   const readyRows = [...stopped, { event: 'finish-ready', reviewRounds: 2 }]
+  // The claim file of a recorded decision can be gone; its row still decides.
+  for (const [name, rows] of [['stop', stopped], ['ready', readyRows]]) {
+    compare(`decided ${name}`, on([...rows, { event: 'finish-decision', choice: 'abandon', at: 1 }]), [go(1, /finish-decided/)])
+  }
+  compare('run no longer dead', on([...history, stop('run-died', { stage: null, observation: { pid: process.pid } })], { files: { ...plan, ...live } }), [go(1, /no longer proven dead/)])
+  // `git ls-remote` is the last thing a return of a committed build does before its claim.
+  compare('journal changed under it', on(committed, { git: true, setup: (w) => {
+    const real = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim()
+    writeFileSync(join(w.root, 'bin/git'), `#!/bin/sh\ncase "$*" in *ls-remote*) echo '{"event":"stage-start","stage":"build"}' >> '${join(w.task, 'journal.jsonl')}';; esac\nexec '${real}' "$@"\n`)
+    chmodSync(join(w.root, 'bin/git'), 0o755)
+  } }), [go(1, /changed while claiming its stop/)])
   const at = readyRows.length - 1
   for (const [name, files, status] of [
     ['dead owner', { [`finish-decision-${at}.claim`]: `${dead}\n` }, 0],
@@ -355,10 +367,21 @@ if (group === 'report') {
   const lost = world(join(scratch, 'no-loop'), on(history, { files: { ...plan, ...died } }))
   assert.match(finish(lost, 'blood', ['lane9', '--return', guide], { CREW_HOME: '/nonexistent' }).stderr, /finish-unreadable/)
   assert.equal(readFileSync(join(lost.task, 'run.pid'), 'utf8'), died['run.pid'], 'run.pid survives a loop that is not found')
-  const kept = world(join(scratch, 'no-row'), on(readyRows))
-  chmodSync(join(kept.task, 'journal.jsonl'), 0o444)
-  assert.match(finish(kept, 'blood', ['lane9', '--return', guide]).stderr, /cannot record the decision|the decision/)
-  assert.ok(existsSync(join(kept.task, `finish-decision-${at}.claim`)), 'the claim of a started run stays')
+  const pointed = world(join(scratch, 'pointed'), on(committed, { git: true }))
+  const decoy = join(pointed.root, 'decoy')
+  mkdirSync(decoy)
+  git(decoy, 'init', '-q')
+  const cleaned = finish(pointed, 'blood', ['lane9', '--return', guide], { GIT_DIR: join(decoy, '.git'), GIT_INDEX_FILE: join(decoy, 'index') })
+  assert.equal(cleaned.status, 0, cleaned.stderr)
+  for (let waited = 0; !existsSync(join(pointed.home, 'ran')) && waited < 5000; waited += 20) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20)
+  assert.deepEqual(JSON.parse(readFileSync(join(pointed.home, 'ran'), 'utf8')), ['finish.json', join(pointed.root, 'worktree'), null, null, null], 'the run works in the checkout this verb reset, whatever repository the shell names')
+  assert.equal(git(join(pointed.root, 'worktree'), 'rev-parse', 'HEAD'), git(join(pointed.root, 'worktree'), 'rev-parse', 'main'))
+  for (const [name, rows, row] of [['ready', readyRows, at], ['stopped', stopped, stopped.length - 1]]) {
+    const kept = world(join(scratch, `no-row-${name}`), on(rows))
+    chmodSync(join(kept.task, 'journal.jsonl'), 0o444)
+    assert.match(finish(kept, 'blood', ['lane9', '--return', guide]).stderr, /cannot record the decision|the decision/)
+    assert.ok(existsSync(join(kept.task, `finish-decision-${row}.claim`)), `the claim of a started run stays: ${name}`)
+  }
   const locator = (w, pid = process.pid) => {
     const peer = join(w.home, '.crew/dt-peer/peer/task')
     mkdirSync(peer, { recursive: true })
@@ -461,6 +484,7 @@ if (group === 'report') {
   compare('not done', on([...whole, stop()]), go(1, /finish-not-done/))
   compare('no PR', on([...build, done]), go(1, /no measured pull request identity/))
   compare('running', on([...whole, started], {}, { files: { ...files, ...live } }), go(1, /finish-running/))
+  compare('done but alive', on(whole, {}, { files: { ...files, ...live } }), go(1, /not proven quiet/))
   compare('usage', { rows: [] }, [[['lane9', '--nope'], 2, /usage: crew finish/]])
 } else {
   const abandon = (status, pattern) => [[['lane9', '--abandon'], status, pattern]]
@@ -473,6 +497,7 @@ if (group === 'report') {
   compare('published', { rows: [stop(), pr] }, abandon(1, /finish-published/))
   compare('claimed', { rows: [stop()], files: { 'finish-decision-0.claim': `${process.pid}\n` } }, abandon(1, /finish-decided/))
   compare('unrecorded pid', { rows: [stop(), started] }, abandon(1, /finish-running/))
+  compare('run no longer dead', { rows: [started, stop('run-died', { observation: { pid: process.pid } })], files: live }, abandon(1, /no longer proven dead/))
   compare('reused pid', { rows: [stop()], files: { 'finish-decision-0.claim': `${process.pid} 1 linux=00000000-0000-0000-0000-000000000000:1\n` } }, abandon(0, /abandoned/))
   compare('locked claim', { rows: [stop()], files: { 'finish-decision-0.claim': `${dead}\n`, 'finish-decision-0.reclaim': `${process.pid}\n` } }, abandon(1, /finish-decided/))
   const seats = []

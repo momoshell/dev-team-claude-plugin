@@ -925,6 +925,9 @@ fn found_in(entries: Vec<Entry>) -> Vec<std.json.Value> {
 struct Imported {
     roles: Vec<str>
     findings: Vec<std.json.Value>
+    /// How many seats have open findings, and the last of them. A finding may name a role other than its seat's.
+    seats: u64
+    seat: str
 }
 
 struct Latest {
@@ -1012,7 +1015,7 @@ fn finish_findings(rows: Vec<std.json.Value>, before: u64, judge: bool, review_s
             only = one.role.clone()
         }
     }
-    let out = Imported { roles: [], findings: [] }
+    let out = Imported { roles: [], findings: [], seats: open, seat: only.clone() }
     for one in latest {
         for finding in one.findings {
             let tagged = text(finding, "role") == .Some("tech-lead") || (open > 1 && one.role == "tech-lead")
@@ -1207,23 +1210,17 @@ fn open_findings(state: State) -> std.json.Value {
 pub fn carried(rows: Vec<std.json.Value>, before: u64, judge: bool, start: u64, published_rebase: bool) -> Carried fails { Refused } {
     let initial = finish_findings(rows, before, judge, start)
     let prefix = rows.slice(0, before)
-    let lead_only = initial.findings.len() > 0
-    let both = false
-    for role in initial.roles {
-        if role != "tech-lead" { lead_only = false }
-        if role != initial.roles[0] { both = true }
-    }
     let blocking: Vec<std.json.Value> = []
     let retained: u64 = 0
     for i in 0..initial.findings.len() {
         let finding = initial.findings[i].clone()
         if finding_id(finding) is .None { retained += 1 }
-        let tag = both && initial.roles[i] == "tech-lead"
+        let tag = initial.seats > 1 && initial.roles[i] == "tech-lead"
         blocking.push(if tag { with_member(finding, "role", .Some(text_value("tech-lead"))) } else { finding })
     }
     let out = Carried { members: [], dropped: 0 }
     out.members.push(("findings", list_value(blocking)))
-    if lead_only { out.members.push(("findingsRole", text_value("tech-lead"))) }
+    if initial.seats == 1 && initial.seat == "tech-lead" { out.members.push(("findingsRole", text_value("tech-lead"))) }
     if published_rebase { return out }
     let history = open_history(prefix, start)?
     out.dropped = if history.dropped > retained { history.dropped - retained } else { 0 }

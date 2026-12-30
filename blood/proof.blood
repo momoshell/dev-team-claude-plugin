@@ -1,0 +1,1195 @@
+/// The proof step: `proveTests` of `crew/proof.mjs` and `proofRun` of `crew/loop.mjs`. A named test
+/// is accepted when it is red on the old source and green on the build, or green on the build with
+/// the old source writing no report because its package or test file is absent there. Every side is
+/// measured each time, one command after another.
+namespace crew.proof
+
+const DEFAULT_TIMEOUT_MS: u64 = 120000
+/// Node's `JOURNAL_OUTPUT_TAIL`.
+const OUTPUT_TAIL: u64 = 4096
+const GLOB_SCRIPT: str = "process.stdout.write(String(require('node:path').matchesGlob(process.argv[1], process.argv[2])))"
+
+/// What one lane's proof needs. All of it is plain data.
+pub struct Input {
+    /// The lane's worktree, which is the build side.
+    pub cwd: str
+    /// The old source: a revision, normally the builder's starting commit.
+    pub base: str
+    pub tests: Vec<std.json.Value>
+    pub spec: std.json.Value
+    /// The crew checkout, which holds `crew/proof-reporter.mjs`.
+    pub root: str
+}
+
+pub struct Side {
+    /// `green`, `red`, or empty when the side was not measured.
+    pub state: str
+    pub reason: str
+    pub nearest: Option<Vec<str>> = .None
+    pub report_bytes: Option<u64> = .None
+    pub report_head: str = ""
+}
+
+pub struct TestRow {
+    pub file: str
+    pub title: str
+    /// The test file and its `support` files.
+    paths: Vec<str>
+    pub base: Side
+    pub build: Side
+    pub proven: bool
+    pub reason: str
+}
+
+struct Entry {
+    pattern: str
+    run: str
+    setup: str
+    build: str
+    list: str
+    manifest: str
+    new_test_file: bool
+}
+
+struct Config {
+    entries: Vec<Entry>
+    worktree_setup: str
+    project_dir: str
+    has_project_dir: bool
+}
+
+/// What the commands of one attempt left behind.
+struct State {
+    env: Vec<str>
+    timeout_ms: u64
+    stdout: str = ""
+    stderr: str = ""
+    captured: bool = false
+    base_ns: Option<u64> = .None
+    build_ns: Option<u64> = .None
+    unproven: bool = false
+    /// The scratch checkout that owns the command whose cleanup is unproven; empty when none does.
+    unproven_root: str = ""
+    stopped: bool = false
+    /// The `worktree-setup` rows, in order.
+    setups: Vec<std.json.Value>
+    /// Why `worktreeSetup` left a checkout unusable.
+    setup_reason: str = ""
+}
+
+/// One attempt. An empty `reason` is green.
+pub struct Attempt {
+    pub status: str
+    pub reason: str
+    pub rows: Vec<TestRow>
+    pub builds: Vec<std.json.Value>
+    pub stdout: Option<str>
+    pub stderr: Option<str>
+    pub kept: str
+    pub detail: str
+    pub base_ns: Option<u64>
+    pub build_ns: Option<u64>
+    pub setups: Vec<std.json.Value>
+    /// Node's `setupReason`: why `worktreeSetup` failed, empty when it did not.
+    pub setup_reason: str
+    /// A stop signal was taken and every scratch checkout is gone.
+    pub stopped: bool
+    /// The budget every unproven test ran out of, when nothing else was wrong.
+    pub timed_out_ms: Option<u64> = .None
+}
+
+fn string(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+fn or_null(s: str) -> std.json.Value {
+    if s.is_empty() { .Null } else { string(s) }
+}
+
+fn at(v: std.json.Value, key: str) -> std.json.Value {
+    crew.seat_value.at(v, key)
+}
+
+fn text(v: std.json.Value, key: str) -> str {
+    crew.lane_core.text(v, key) ?? ""
+}
+
+fn object(fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    crew.record_json.object(fields)
+}
+
+fn listed(all: Vec<std.json.Value>) -> std.json.Value {
+    .List { items: all.map({ v => v.clone() }).items }
+}
+
+fn number(n: u64) -> std.json.Value {
+    std.json.Value.from_u64(n)
+}
+
+fn timeout_of(spec: std.json.Value) -> u64 {
+    (crew.record_json.integer(at(spec, "proofTimeoutMs")) ?? 120000).to_u64()
+}
+
+fn has_nul(s: str) -> bool {
+    s.contains("\u{0}")
+}
+
+fn blank(s: str) -> bool {
+    crew.readgate.trim_space(s).is_empty()
+}
+
+/// Node's `validProofEntry`.
+fn entry_of(e: std.json.Value) -> Option<Entry> {
+    let .Some(fields) = crew.record_json.fields(e) else { return .None }
+    let out = Entry { pattern: "", run: "", setup: "", build: "", list: "", manifest: "", new_test_file: false }
+    for (key, value) in fields {
+        if key == "newTestFile" {
+            let .Some(flag) = crew.record_json.boolean(value) else { return .None }
+            out.new_test_file = flag
+            continue
+        }
+        let .Some(said) = crew.record_json.text(value) else { return .None }
+        if blank(said) { return .None }
+        if key == "match" {
+            out.pattern = said.clone()
+        } else if key == "run" {
+            out.run = said.clone()
+        } else if key == "setup" {
+            out.setup = said.clone()
+        } else if key == "build" && !has_nul(said) {
+            out.build = said.clone()
+        } else if key == "list" {
+            out.list = said.clone()
+        } else if key == "manifest" && !said.contains("/") && !said.contains("\\") && !has_nul(said) && said != "." && said != ".." {
+            out.manifest = said.clone()
+        } else {
+            return .None
+        }
+    }
+    if out.pattern.is_empty() || out.run.is_empty() { return .None }
+    .Some(out)
+}
+
+/// Node's `proofConfig`: the lane's project snapshot, or why it cannot be used.
+fn config(spec: std.json.Value) -> Config fails { Unmeasured } {
+    let empty = Config { entries: [], worktree_setup: "", project_dir: "", has_project_dir: false }
+    let onboarded = crew.seat_value.has(spec, "onboarded")
+    let project = at(spec, "project")
+    if onboarded && project.is_null() { fail Unmeasured { reason: "not-onboarded" } }
+    if !crew.seat_value.has(spec, "project") { return empty }
+    let bad = "invalid-project-config"
+    let .Some(raw) = crew.record_json.list(at(project, "proof")) else { fail Unmeasured { reason: bad } }
+    for one in raw {
+        let .Some(entry) = entry_of(one) else { fail Unmeasured { reason: bad } }
+        empty.entries.push(entry)
+    }
+    for key in ["worktreeSetup", "outwardWarmup"] {
+        if !crew.seat_value.has(project, key) { continue }
+        let said = text(project, key)
+        if blank(said) || has_nul(said) { fail Unmeasured { reason: bad } }
+    }
+    empty.worktree_setup = text(project, "worktreeSetup")
+    if crew.seat_value.has(spec, "projectDir") {
+        let dir = text(spec, "projectDir")
+        if !crew.onboard_record.valid_project_dir(dir) { fail Unmeasured { reason: bad } }
+        empty.project_dir = dir
+        empty.has_project_dir = true
+    } else if onboarded {
+        fail Unmeasured { reason: bad }
+    }
+    empty
+}
+
+struct Unmeasured {
+    reason: str
+}
+
+fn command_words(command: str, config: Config) -> Vec<str> {
+    if config.has_project_dir {
+        crew.calibration.words(command, ["projectDir"].to_vec(), [config.project_dir.clone()].to_vec())
+    } else {
+        crew.calibration.words(command, [], [])
+    }
+}
+
+fn entry_words(command: str, config: Config, row: TestRow, report: str) -> Vec<str> {
+    let parts = row.file.split("/")
+    let name = parts[parts.len() - 1].clone()
+    let dots = name.split(".")
+    let stem = name.clone()
+    if dots.len() > 1 && !(dots.len() == 2 && dots[0] == "") {
+        stem = name[0..name.len() - dots[dots.len() - 1].len() - 1].clone()
+    }
+    let keys = ["file", "title", "report", "stem"].to_vec()
+    let values = [row.file.clone(), row.title.clone(), report.clone(), stem].to_vec()
+    if config.has_project_dir {
+        keys.push("projectDir")
+        values.push(config.project_dir.clone())
+    }
+    crew.calibration.words(command, keys, values)
+}
+
+/// Takes a stop signal that is waiting.
+fn heard(mut st: State, watcher: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    if !st.stopped {
+        st.stopped = try { std.sys.Signals.wait(watcher, .Some(0))?.is_some() } catch { std.sys.IoError { .. } => true }
+    }
+    st.stopped
+}
+
+fn capture(mut st: State, ran: crew.checks.Run) {
+    if ran.reason == "spawn-error" || ran.reason == "invalid-input" { return }
+    st.captured = true
+    st.stdout.push(ran.stdout)
+    st.stderr.push(ran.stderr)
+}
+
+/// One command, its output not kept. None starts after a stop signal or an unproven cleanup.
+/// `owner` is the scratch checkout it belongs to, wherever it runs.
+fn spawned(mut st: State, owner: str, dir: str, argv: Vec<str>, timeout_ms: u64, watcher: std.sys.SignalWatcher) -> crew.checks.Run
+needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    if st.unproven { return crew.lean.unrun("cleanup-unproven") }
+    if heard(mut st, watcher) { return crew.lean.unrun("cancelled") }
+    let program = if argv.len() > 0 { argv[0].clone() } else { "" }
+    let args = if argv.len() > 0 { argv.slice(1, argv.len()) } else { [] }
+    let ran = crew.checks.run(crew.checks.Spec { cwd: dir.clone(), program, args, env: st.env.clone(), timeout_ms }, crew.checks.Controls.new(), watcher)
+    if ran.unproven {
+        st.unproven = true
+        st.unproven_root = owner.clone()
+    }
+    if ran.stopped { st.stopped = true }
+    ran
+}
+
+/// One measured command of the attempt.
+fn exec(mut st: State, owner: str, dir: str, argv: Vec<str>, timeout_ms: u64, watcher: std.sys.SignalWatcher) -> crew.checks.Run
+needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let ran = spawned(mut st, owner, dir, argv, timeout_ms, watcher)
+    capture(mut st, ran)
+    ran
+}
+
+/// `exec` with its time added to the old-source or the build side.
+fn timed(mut st: State, old: bool, owner: str, dir: str, argv: Vec<str>, timeout_ms: u64, watcher: std.sys.SignalWatcher) -> crew.checks.Run
+needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let started = std.sys.Clock.now()
+    let ran = exec(mut st, owner, dir, argv, timeout_ms, watcher)
+    let spent = std.sys.Clock.now() - started
+    if old { st.base_ns = .Some((st.base_ns ?? 0) + spent) } else { st.build_ns = .Some((st.build_ns ?? 0) + spent) }
+    ran
+}
+
+/// `file` against a `match` pattern as Node's `matchesGlob` says; Node is asked about the forms
+/// `crew.calibration.glob` leaves out. A stop signal taken meanwhile stays in `st`.
+fn matches(mut st: State, pattern: str, file: str, watcher: std.sys.SignalWatcher) -> bool
+needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { Unmeasured } {
+    if crew.calibration.glob(pattern, file) is .Some(hit) { return hit }
+    let ran = spawned(mut st, "", ".", ["node", "-e", GLOB_SCRIPT, "--", file.clone(), pattern.clone()].to_vec(), DEFAULT_TIMEOUT_MS, watcher)
+    if heard(mut st, watcher) { fail Unmeasured { reason: "cancelled" } }
+    if ran.status != "green" { fail Unmeasured { reason: "runner-threw" } }
+    ran.stdout == "true"
+}
+
+/// Node's `safePath`: no symlinked parent, and a regular file at the end.
+fn safe_path(root: str, file: str, required: bool) -> bool needs { std.sys.Fs } {
+    let path = root.clone()
+    let parts = file.split("/")
+    try {
+        for i in 0..parts.len() {
+            path = "$path/${parts[i]}"
+            let .Some(kind) = crew.onboard_record.entry_kind(path)? else { return !required }
+            if i + 1 == parts.len() {
+                if !(kind is .File) { return false }
+            } else if !(kind is .Dir) {
+                return false
+            }
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn path_reason(input: Input, root: str, row: TestRow, has_entry: bool) -> str needs { std.sys.Fs } {
+    if !has_entry && !(row.file.ends_with(".js") || row.file.ends_with(".mjs") || row.file.ends_with(".cjs")) { return "unsupported-runner" }
+    for path in row.paths {
+        if !crew.onboard_record.literal_relative(path) || !safe_path(input.cwd, path, true) || !safe_path(root, path, false) { return "unsafe-path" }
+    }
+    ""
+}
+
+/// Whether every part of `path` is spelled as on disk. A file system that ignores case finds a file
+/// under another spelling too, and `std.sys.Fs.resolve` keeps the spelling it was asked for.
+fn spelled(root: str, path: str) -> bool needs { std.sys.Fs } {
+    let dir = root.clone()
+    try {
+        for part in path.split("/") {
+            let found = false
+            for entry in std.sys.Fs.list(dir)? { if entry.name == part { found = true } }
+            if !found { return false }
+            dir = "$dir/$part"
+        }
+        true
+    } catch {
+        // Git cannot add a new file from a folder it cannot list either.
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Whether `path` is verifiably absent from the old source's tree, never from a checkout.
+fn commit_absent(mut st: State, input: Input, commit: str, path: str, watcher: std.sys.SignalWatcher) -> bool
+needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    if !safe_path(input.cwd, path, true) { return false }
+    if !spelled(input.cwd, path) { return false }
+    let timeout = st.timeout_ms
+    let ran = timed(mut st, true, "", input.cwd, ["git", "--no-replace-objects", "--literal-pathspecs", "ls-tree", "--full-tree", "--name-only", commit.clone(), "--", path.clone()].to_vec(), timeout, watcher)
+    ran.status == "green" && ran.stdout.is_empty()
+}
+
+/// The nearest manifest above the test file is absent from the old source.
+fn package_absent(mut st: State, input: Input, commit: str, file: str, manifest: str, watcher: std.sys.SignalWatcher) -> bool
+needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let parts = file.split("/")
+    let depth = parts.len()
+    while depth > 0 {
+        depth -= 1
+        let path = if depth == 0 { "$manifest" } else { "${std.text.join(parts.slice(0, depth), "/")}/$manifest" }
+        try {
+            if crew.onboard_record.entry_kind("${input.cwd}/$path")? is .Some(_) { return commit_absent(mut st, input, commit, path, watcher) }
+        } catch {
+            std.sys.IoError { .. } => return false,
+        }
+    }
+    false
+}
+
+fn unmeasured_side(reason: str) -> Side {
+    Side { state: "", reason: reason.clone() }
+}
+
+fn state_of(outcomes: Vec<str>) -> Side {
+    if outcomes.len() == 0 { return unmeasured_side("missing") }
+    if outcomes.len() > 1 { return unmeasured_side("ambiguous") }
+    let one = outcomes[0].clone()
+    if one == "green" || one == "red" { Side { state: one, reason: "" } } else { unmeasured_side(one) }
+}
+
+fn titles(c: crew.junit.Case) -> Vec<str> {
+    let out: Vec<str> = [c.name.clone()].to_vec()
+    if !c.classname.is_empty() {
+        out.push("${c.classname}.${c.name}")
+        out.push("${c.classname}::${c.name}")
+    }
+    out
+}
+
+fn chars(s: str) -> Vec<std.text.Char> {
+    let out: Vec<std.text.Char> = []
+    for c in std.text.chars(s) { out.push(c) }
+    out
+}
+
+/// The candidate that shares the longest ending with `title`, then the fewest edits.
+pub fn nearest(candidates: Vec<str>, title: str) -> Vec<str> {
+    let want = chars(title)
+    let best: Vec<str> = []
+    let best_suffix: u64 = 0
+    let best_distance: u64 = 0
+    for candidate in candidates {
+        let got = chars(candidate)
+        let suffix: u64 = 0
+        while suffix < want.len() && suffix < got.len() && want[want.len() - 1 - suffix] == got[got.len() - 1 - suffix] { suffix += 1 }
+        let distances: Vec<u64> = []
+        for i in 0..want.len() + 1 { distances.push(i) }
+        for i in 0..got.len() {
+            let next: Vec<u64> = [i + 1].to_vec()
+            for j in 0..want.len() {
+                let swap = distances[j] + if got[i] == want[j] { 0u64 } else { 1u64 }
+                next.push(std.num.min(std.num.min(next[j] + 1, distances[j + 1] + 1), swap))
+            }
+            distances = next
+        }
+        let distance = distances[want.len()]
+        if best.len() == 0 || suffix > best_suffix || (suffix == best_suffix && distance < best_distance) {
+            best = [candidate.clone()].to_vec()
+            best_suffix = suffix
+            best_distance = distance
+        }
+    }
+    best
+}
+
+struct Report {
+    /// The bytes, when a report could be read.
+    xml: Option<str>
+    size: u64
+    cases: Option<Vec<crew.junit.Case>>
+    /// Nothing is at the report's path; a failed read is not this.
+    missing: bool
+}
+
+fn read_report(path: str) -> Report needs { std.sys.Fs } {
+    try {
+        let bytes = std.sys.Fs.read(path)?
+        let lossy = std.sys.decode_utf8_lossy(bytes.clone())
+        // Invalid UTF-8 gives no cases.
+        let valid = std.bytes.of_str(lossy).len() == bytes.len()
+        let cases: Option<Vec<crew.junit.Case>> = if valid { crew.junit.cases(lossy) } else { .None }
+        Report { xml: .Some(lossy), size: bytes.len(), cases, missing: false }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            // A dangling link also reads as not found, but the runner did leave something there.
+            let gone = kind == .NotFound && try { crew.onboard_record.entry_kind(path)?.is_none() } catch { std.sys.IoError { .. } => false }
+            Report { xml: .None, size: 0, cases: .None, missing: gone }
+        },
+    }
+}
+
+fn head_of(said: str) -> str {
+    let taken: u64 = 0
+    let end: u64 = 0
+    for c in said.chars() {
+        if taken == 500 { break }
+        taken += 1
+        end += crew.readgate.utf8_len(c)
+    }
+    said[0..end].clone()
+}
+
+fn finished(ran: crew.checks.Run) -> bool {
+    ran.status == "green" || ran.status == "red"
+}
+
+/// Where one entry row runs a side.
+struct Place {
+    root: str
+    report: str
+    copied: Vec<str>
+}
+
+fn runner_side(mut st: State, old: bool, input: Input, config: Config, k: u64, row: TestRow, place: Place, commit: str, watcher: std.sys.SignalWatcher) -> (Side, str)
+needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let dir = if old { place.root.clone() } else { input.cwd.clone() }
+    let timeout = st.timeout_ms
+    let ran = timed(mut st, old, place.root, dir, entry_words(config.entries[k].run, config, row, place.report), timeout, watcher)
+    if !finished(ran) { return (unmeasured_side(ran.reason), ran.reason.clone()) }
+    let report = read_report(place.report)
+    if old && ran.status == "green" && report.xml is .Some(xml) && report.cases.is_none() {
+        return (Side { state: "", reason: "base-report-malformed", report_bytes: .Some(report.size), report_head: head_of(xml) }, "")
+    }
+    let hits: Vec<str> = []
+    let candidates: Vec<str> = []
+    if report.cases is .Some(cases) {
+        for c in cases {
+            let names = titles(c)
+            if names.contains(row.title) { hits.push(c.outcome.clone()) }
+            for name in names { candidates.push(name.clone()) }
+        }
+    }
+    let empty = if report.cases is .Some(cases) { cases.len() == 0 } else { false }
+    let listing: Option<crew.checks.Run> = .None
+    if (report.xml.is_none() || empty) && !config.entries[k].list.is_empty() {
+        listing = .Some(timed(mut st, old, place.root, dir, entry_words(config.entries[k].list, config, row, place.report), timeout, watcher))
+    }
+    let listed_green = false
+    if listing is .Some(said) {
+        listed_green = said.status == "green"
+        if candidates.len() == 0 && listed_green {
+            for line in said.stdout.split("\n") {
+                let name = crew.readgate.trim_space(line)
+                if !name.is_empty() { candidates.push(name) }
+            }
+        }
+    }
+    if hits.len() > 0 { return (state_of(hits), "") }
+    if report.cases.is_some() || (report.xml.is_none() && (ran.status == "green" || (ran.status == "red" && listed_green))) {
+        return (Side { state: "", reason: "title-unmatched", nearest: .Some(nearest(candidates, row.title)) }, "")
+    }
+    if !old { return (unmeasured_side("no-report"), "") }
+    if report.missing && !config.entries[k].manifest.is_empty() && package_absent(mut st, input, commit, row.file, config.entries[k].manifest, watcher) {
+        return (unmeasured_side("base-package-absent"), "")
+    }
+    if report.missing && config.entries[k].new_test_file && commit_absent(mut st, input, commit, row.file, watcher) {
+        return (unmeasured_side("base-test-absent"), "")
+    }
+    for path in row.paths { if ran.stdout.contains(path) || ran.stderr.contains(path) { return (unmeasured_side("base-test-uncompilable"), "") } }
+    for path in place.copied { if ran.stdout.contains(path) || ran.stderr.contains(path) { return (unmeasured_side("base-does-not-build"), "") } }
+    (unmeasured_side("base-build-unmeasured"), "")
+}
+
+struct Heard {
+    outcomes: Vec<str>
+    place: (i64, i64)
+    unresolved: bool
+}
+
+/// The reporter's events that are this test, in `dir`.
+fn node_hits(events: Vec<std.json.Value>, dir: str, row: TestRow) -> Heard needs { std.sys.Fs } {
+    let out = Heard { outcomes: [], place: (-1, -1), unresolved: false }
+    for event in events {
+        if text(event, "name") != row.title || crew.lane_core.text(event, "name").is_none() { continue }
+        let .Some(file) = crew.lane_core.text(event, "file") else { continue }
+        try {
+            let root = crew.lane_core.real(dir)?
+            if crew.lane_core.real(file)? != "$root/${row.file}" { continue }
+        } catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue,
+            std.sys.IoError { kind: .NotDir, .. } => continue,
+            std.sys.IoError { .. } => {
+                out.unresolved = true
+                continue
+            },
+        }
+        let kind = text(event, "type")
+        let failure = text(event, "failureType")
+        out.outcomes.push(if crew.seat_value.truthy(at(event, "skip")) {
+            "skipped"
+        } else if crew.seat_value.truthy(at(event, "todo")) {
+            "todo"
+        } else if kind == "test:pass" {
+            "green"
+        } else if kind == "test:fail" && failure == "testCodeFailure" {
+            "red"
+        } else if failure == "hookFailed" {
+            "hook-failed"
+        } else if failure == "cancelledByParent" {
+            "cancelled"
+        } else {
+            "not-body-failure"
+        })
+        out.place = (crew.record_json.integer(at(event, "line")) ?? -1, crew.record_json.integer(at(event, "column")) ?? -1)
+    }
+    out
+}
+
+/// The files no entry claims, under Node's own runner: one run per file and side.
+fn node_rows(mut st: State, input: Input, root: str, mut rows: Vec<TestRow>, pending: Vec<u64>, watcher: std.sys.SignalWatcher)
+needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let files: Vec<str> = []
+    for i in pending { if !files.contains(rows[i].file) { files.push(rows[i].file.clone()) } }
+    for file in files {
+        let group: Vec<u64> = []
+        for i in pending { if rows[i].file == file { group.push(i) } }
+        let places: Vec<(i64, i64)> = []
+        for _ in 0..group.len() * 2 { places.push((-1, -1)) }
+        for side in 0u64..2 {
+            let old = side == 0
+            let dir = if old { "$root" } else { "${input.cwd}" }
+            let target = if file.starts_with("-") { "./$file" } else { "$file" }
+            let timeout = st.timeout_ms
+            let ran = timed(mut st, old, root, dir, ["node", "--test", "--test-reporter=${input.root}/crew/proof-reporter.mjs", "--test-reporter-destination=stdout", target].to_vec(), timeout, watcher)
+            let events: Vec<std.json.Value> = []
+            let unread = false
+            for line in ran.stdout.split("\n") {
+                if crew.record_json.parse(line) is .Some(event) { events.push(event) } else if !blank(line) { unread = true }
+            }
+            for g in 0..group.len() {
+                let i = group[g]
+                let got = if !finished(ran) {
+                    if rows[i].reason.is_empty() { rows[i].reason = ran.reason.clone() }
+                    unmeasured_side(ran.reason)
+                } else {
+                    let found = node_hits(events, dir, rows[i])
+                    if found.unresolved || unread {
+                        unmeasured_side("ambiguous")
+                    } else {
+                        if found.outcomes.len() == 1 { places[side * group.len() + g] = found.place }
+                        state_of(found.outcomes)
+                    }
+                }
+                if old { rows[i].base = got } else { rows[i].build = got }
+            }
+        }
+        for g in 0..group.len() {
+            let i = group[g]
+            if !rows[i].reason.is_empty() { continue }
+            let same = places[g].0 >= 0 && places[g].1 >= 0 && places[g] == places[group.len() + g]
+            rows[i].proven = rows[i].base.state == "red" && rows[i].build.state == "green" && same
+            rows[i].reason = if rows[i].proven { "" } else if rows[i].base.state != "red" { "proof-not-red-on-base" } else { "proof-not-green" }
+        }
+    }
+}
+
+fn old_proved(side: Side) -> bool {
+    side.state == "red" || side.reason == "base-package-absent" || side.reason == "base-test-absent"
+}
+
+/// Adds one scratch checkout of `revision`; its index in `trees`, or why there is none.
+fn checkout_of(mut st: State, mut trees: Vec<crew.calibration.Tree>, cwd: str, revision: str, watcher: std.sys.SignalWatcher) -> u64
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
+fails { std.sys.IoError, Unmeasured } {
+    if heard(mut st, watcher) { fail Unmeasured { reason: "cancelled" } }
+    let r = runner(st, cwd, revision)
+    let k = trees.len()
+    let started = std.sys.Clock.now()
+    let added = crew.calibration.add(mut trees, r, watcher)?
+    st.base_ns = .Some((st.base_ns ?? 0) + (std.sys.Clock.now() - started))
+    capture(mut st, added)
+    if added.unproven {
+        st.unproven = true
+        st.unproven_root = trees[k].root.clone()
+    }
+    if added.status != "green" { fail Unmeasured { reason: added.reason.clone() } }
+    if heard(mut st, watcher) { fail Unmeasured { reason: "cancelled" } }
+    k
+}
+
+fn random_hex(bytes: u64) -> str needs { std.sys.Random, std.sys.Clock } {
+    try { std.text.to_hex(std.sys.Random.bytes(bytes)?.view_of().to_vec()) } catch { std.os.Errno { .. } => "${std.sys.Clock.now()}" }
+}
+
+fn runner(st: State, cwd: str, revision: str) -> crew.calibration.Runner needs { std.sys.Env, std.sys.Random, std.sys.Clock } {
+    let budgets = crew.calibration.Budgets.new()
+    budgets.git_ms = st.timeout_ms
+    let r = crew.calibration.Runner.new(cwd, "", budgets)
+    r.env = st.env.clone()
+    r.prefix = "crew-proof"
+    r.suffix = random_hex(3)
+    r.leaf = "base"
+    r.git_options = ["--no-replace-objects"].to_vec()
+    r.revision = revision.clone()
+    r
+}
+
+/// Runs the project's `worktreeSetup` in a checkout. Returns why the checkout is not usable.
+fn set_up(mut st: State, config: Config, root: str, watcher: std.sys.SignalWatcher) -> str
+needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    if config.worktree_setup.is_empty() { return "" }
+    let ran = timed(mut st, true, root, root, command_words(config.worktree_setup, config), crew.calibration.Budgets.new().setup_ms, watcher)
+    let reason = if ran.status == "green" { "" } else { ran.reason.clone() }
+    st.setups.push(object([("command", string(config.worktree_setup)), ("status", string(ran.status)), ("reason", or_null(reason))].to_vec()))
+    if ran.status == "green" && !st.unproven { return "" }
+    st.setup_reason = if reason.is_empty() { "cleanup-unproven" } else { reason }
+    "setup-failed"
+}
+
+/// Every scratch checkout this attempt made, and where each entry's rows run.
+struct Scratch {
+    trees: Vec<crew.calibration.Tree>
+}
+
+fn copy_in(input: Input, root: str, row: TestRow) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for path in row.paths {
+        let dest = "$root/$path"
+        std.sys.Fs.make_dir_all(std.path.parent(dest) ?? "$root")?
+        let _ = std.sys.Fs.copy_file("${input.cwd}/$path", dest)?
+    }
+}
+
+/// Removes every scratch checkout, keeping the one that owns an unproven command. Returns why one
+/// is still there and its path: that owner's before any other.
+fn dispose_all(st: State, mut trees: Vec<crew.calibration.Tree>, r: crew.calibration.Runner, watcher: std.sys.SignalWatcher) -> Option<(str, str)>
+needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let why: Option<(str, str)> = .None
+    for i in 0..trees.len() {
+        if st.unproven && trees[i].root == st.unproven_root { trees[i].keep = true }
+        if crew.calibration.dispose(trees[i], r, watcher) is .Some(left) {
+            if why.is_none() || trees[i].keep { why = .Some(left) }
+        }
+    }
+    why
+}
+
+fn root_of(built: Vec<(u64, str)>, claim: Option<u64>) -> str {
+    let found = ""
+    for (k, root) in built { if claim == .Some(k) { found = root.clone() } }
+    found
+}
+
+/// Builds, copies, runs and judges. Returns the attempt's status and reason.
+fn measure(mut st: State, mut scratch: Scratch, input: Input, config: Config, claimed: Vec<Option<u64>>, commit: str, mut rows: Vec<TestRow>, mut builds: Vec<std.json.Value>, watcher: std.sys.SignalWatcher) -> str
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
+fails { std.sys.IoError, Unmeasured } {
+    // The checkout of each entry that builds, and why one could not be set up.
+    let built: Vec<(u64, str)> = []
+    let failed_setup: Vec<u64> = []
+    for k in 0..config.entries.len() {
+        if config.entries[k].build.is_empty() || !claimed.contains(.Some(k)) { continue }
+        if st.unproven || heard(mut st, watcher) { break }
+        let tree = checkout_of(mut st, mut scratch.trees, input.cwd, commit, watcher)?
+        let root = scratch.trees[tree].root.clone()
+        let runnable = false
+        for i in 0..rows.len() {
+            if claimed[i] == .Some(k) && path_reason(input, root, rows[i], true).is_empty() { runnable = true }
+        }
+        // With no runnable test there is nothing to build for; the rows are refused below.
+        if runnable {
+            if !set_up(mut st, config, root, watcher).is_empty() {
+                failed_setup.push(k)
+                continue
+            }
+            let timeout = st.timeout_ms
+            let ran = timed(mut st, true, root, root, command_words(config.entries[k].build, config), timeout, watcher)
+            let status = if finished(ran) { ran.status.clone() } else { "unmeasured" }
+            builds.push(object([("entry", number(k)), ("status", string(status)), ("reason", if status == "green" { .Null } else { string(ran.reason) })].to_vec()))
+            if status != "green" || st.unproven { continue }
+        }
+        built.push((k, root))
+    }
+    if st.unproven { return "cleanup-unproven" }
+    let fallback = ""
+    let complete = true
+    for claim in claimed { if root_of(built, claim).is_empty() { complete = false } }
+    if !complete {
+        let tree = checkout_of(mut st, mut scratch.trees, input.cwd, commit, watcher)?
+        fallback = scratch.trees[tree].root.clone()
+        // A build that failed sends every row to the one plain checkout.
+        for i in 0..rows.len() {
+            if claimed[i] is .Some(k) && !config.entries[k].build.is_empty() && root_of(built, claimed[i]).is_empty()
+                && path_reason(input, fallback, rows[i], true).is_empty() {
+                built = []
+            }
+        }
+        let needs_setup = false
+        let failed = false
+        for i in 0..rows.len() {
+            if root_of(built, claimed[i]).is_empty() && path_reason(input, fallback, rows[i], claimed[i].is_some()).is_empty() {
+                needs_setup = true
+                if claimed[i] is .Some(k) && failed_setup.contains(k) { failed = true }
+            }
+        }
+        if failed || (needs_setup && !set_up(mut st, config, fallback, watcher).is_empty()) { return "setup-failed" }
+    }
+    let homes: Vec<str> = []
+    let copied: Vec<(str, str)> = []
+    let entry_setups: Vec<(u64, str)> = []
+    for i in 0..rows.len() {
+        let own = root_of(built, claimed[i])
+        let home = if own.is_empty() { fallback.clone() } else { own }
+        homes.push(home.clone())
+        rows[i].reason = path_reason(input, home, rows[i], claimed[i].is_some())
+        if !rows[i].reason.is_empty() { continue }
+        if claimed[i] is .Some(k) && !config.entries[k].setup.is_empty() {
+            let seen = false
+            for (other, _) in entry_setups { if other == k { seen = true } }
+            if !seen { entry_setups.push((k, home.clone())) }
+        }
+        copy_in(input, home, rows[i])?
+        for path in rows[i].paths { copied.push((home.clone(), path.clone())) }
+    }
+    for (k, home) in entry_setups {
+        let timeout = st.timeout_ms
+        let ran = timed(mut st, true, home, home, command_words(config.entries[k].setup, config), timeout, watcher)
+        if ran.status != "green" { return if ran.status == "red" { "setup-failed" } else { ran.reason.clone() } }
+    }
+    let plain: Vec<u64> = []
+    for i in 0..rows.len() {
+        if !rows[i].reason.is_empty() { continue }
+        let .Some(k) = claimed[i] else {
+            plain.push(i)
+            continue
+        }
+        let home = homes[i].clone()
+        let mine: Vec<str> = []
+        for (root, path) in copied { if root == home { mine.push(path.clone()) } }
+        let tmp = std.path.parent(home) ?? home.clone()
+        for side in 0u64..2 {
+            let old = side == 0
+            let place = Place { root: home.clone(), report: "$tmp/report-$i-$side.xml", copied: mine.clone() }
+            let (got, cut_short) = runner_side(mut st, old, input, config, k, rows[i], place, commit, watcher)
+            // A command that did not finish is the row's own failure.
+            if rows[i].reason.is_empty() { rows[i].reason = cut_short }
+            if old { rows[i].base = got } else { rows[i].build = got }
+        }
+        if !rows[i].reason.is_empty() { continue }
+        rows[i].proven = old_proved(rows[i].base) && rows[i].build.state == "green"
+        rows[i].reason = if rows[i].proven { "" } else if !old_proved(rows[i].base) { "proof-not-red-on-base" } else { "proof-not-green" }
+    }
+    node_rows(mut st, input, fallback, mut rows, plain, watcher)
+    if st.unproven { return "cleanup-unproven" }
+    for row in rows { if !row.proven { return "proof-unproven" } }
+    ""
+}
+
+fn tests_of(tests: Vec<std.json.Value>) -> Vec<TestRow> fails { Unmeasured } {
+    let out: Vec<TestRow> = []
+    let bad = "invalid-input"
+    if tests.len() == 0 { fail Unmeasured { reason: bad } }
+    for one_test in tests {
+        let file = text(one_test, "file")
+        let title = text(one_test, "title")
+        if file.is_empty() || title.is_empty() { fail Unmeasured { reason: bad } }
+        let paths: Vec<str> = [file.clone()].to_vec()
+        if crew.seat_value.has(one_test, "support") {
+            let support = crew.seat_value.items(at(one_test, "support"))
+            if support.len() == 0 { fail Unmeasured { reason: bad } }
+            for one in support {
+                let path = crew.seat_value.str_of(one) ?? ""
+                if path.is_empty() { fail Unmeasured { reason: bad } }
+                paths.push(path.clone())
+            }
+        }
+        out.push(TestRow { file, title, paths, base: unmeasured_side("not-run"), build: unmeasured_side("not-run"), proven: false, reason: "" })
+    }
+    out
+}
+
+/// One attempt at `input`, with `timeout_ms` for each command. The scratch checkouts are gone when
+/// it returns, or their path is in `kept`.
+pub fn prove(input: Input, timeout_ms: u64) -> Attempt
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
+fails { std.sys.IoError } {
+    let env: Vec<str> = []
+    for entry in crew.checks.clean_env() {
+        if !entry.starts_with("CREW_LANE=") { env.push(entry.clone()) }
+    }
+    env.push("CREW_LANE=${text(input.spec, "id")}")
+    let st = State { env, timeout_ms, setups: [] }
+    let rows: Vec<TestRow> = []
+    let builds: Vec<std.json.Value> = []
+    let scratch = Scratch { trees: [] }
+    let r = runner(st, input.cwd, input.base)
+    let watcher = crew.child.stop_signals()?
+    let reason = ""
+    try {
+        let found = config(input.spec)?
+        if input.cwd.is_empty() || input.base.is_empty() || input.base.starts_with("-") { fail Unmeasured { reason: "invalid-input" } }
+        rows = tests_of(input.tests)?
+        let claimed: Vec<Option<u64>> = []
+        for row in rows {
+            let claim: Option<u64> = .None
+            for k in 0..found.entries.len() {
+                if matches(mut st, found.entries[k].pattern, row.file, watcher)? {
+                    claim = .Some(k)
+                    break
+                }
+            }
+            claimed.push(claim)
+        }
+        // Resolving the revision is no part of the measured output.
+        let commit = input.base.clone()
+        if !crew.published_points.valid_oid(commit) {
+            let resolved = spawned(mut st, "", input.cwd, ["git", "--no-replace-objects", "rev-parse", "--verify", "--end-of-options", "${input.base}^{commit}"].to_vec(), timeout_ms, watcher)
+            if resolved.status == "green" { commit = resolved.stdout.trim().clone() }
+        }
+        reason = measure(mut st, mut scratch, input, found, claimed, commit, mut rows, mut builds, watcher)?
+    } catch {
+        Unmeasured { reason: why } => reason = why,
+        std.sys.IoError { .. } => reason = "runner-threw",
+    }
+    // What a stop signal cut short was not measured; one during the cleanup below changes no result.
+    if st.stopped && !reason.is_empty() { reason = "cancelled" }
+    let kept = ""
+    let detail = ""
+    if dispose_all(st, mut scratch.trees, r, watcher) is .Some(left) {
+        reason = "cleanup-unproven"
+        detail = left.0.clone()
+        kept = left.1.clone()
+    }
+    let _ = heard(mut st, watcher)
+    let stopped = st.stopped && kept.is_empty()
+    std.sys.Signals.close(move watcher)?
+    // An entry's own `setup` that failed has no reason of its own.
+    let setup_reason = if reason == "setup-failed" { st.setup_reason.clone() } else { "" }
+    let status = if reason.is_empty() { "green" } else if reason == "proof-unproven" { "red" } else { "unmeasured" }
+    Attempt {
+        status, reason, rows, builds,
+        stdout: if st.captured { .Some(st.stdout.clone()) } else { .None },
+        stderr: if st.captured { .Some(st.stderr.clone()) } else { .None },
+        kept, detail, base_ns: st.base_ns, build_ns: st.build_ns, setups: st.setups.map({ v => v.clone() }), stopped, setup_reason,
+    }
+}
+
+fn side_value(side: Side) -> std.json.Value {
+    let out: Vec<(str, std.json.Value)> = [("state", or_null(side.state)), ("reason", or_null(side.reason))].to_vec()
+    if side.nearest is .Some(near) {
+        let items: Vec<std.json.Value> = []
+        for one in near { items.push(string(one)) }
+        out.push(("nearest", listed(items)))
+    }
+    if side.report_bytes is .Some(size) {
+        out.push(("reportBytes", number(size)))
+        out.push(("reportHead", string(side.report_head)))
+    }
+    object(out)
+}
+
+fn row_value(row: TestRow) -> std.json.Value {
+    object([("file", string(row.file)), ("title", string(row.title)), ("base", side_value(row.base)), ("build", side_value(row.build)), ("proven", .Bool { value: row.proven }), ("reason", or_null(row.reason)), ("oldSource", string(if row.base.reason == "not-run" { "not-run" } else { "measured" }))].to_vec())
+}
+
+fn tail(said: str) -> str {
+    let from = if said.len() > OUTPUT_TAIL { said.len() - OUTPUT_TAIL } else { 0 }
+    while !said.is_char_boundary(from) { from += 1 }
+    said[from..said.len()].clone()
+}
+
+/// The attempt as Node journals it: streams cut to their tail.
+fn result_value(got: Attempt, streams: bool) -> std.json.Value {
+    let out: Vec<(str, std.json.Value)> = [("status", string(got.status)), ("reason", or_null(got.reason))].to_vec()
+    if !got.setup_reason.is_empty() { out.push(("setupReason", string(got.setup_reason))) }
+    out.push(("rows", listed(got.rows.map({ row => row_value(row) }))))
+    if got.builds.len() > 0 { out.push(("build", listed(got.builds))) }
+    if !got.kept.is_empty() {
+        out.push(("kept", string(got.kept)))
+        out.push(("detail", string(got.detail)))
+    }
+    if streams && got.status != "green" {
+        for (key, stream) in [("stdout", got.stdout.clone()), ("stderr", got.stderr.clone())] {
+            if stream is .Some(said) {
+                out.push((key.clone(), string(tail(said))))
+                out.push(("${key}Bytes", number(said.len())))
+            } else {
+                out.push((key.clone(), .Null))
+            }
+        }
+    }
+    if got.timed_out_ms is .Some(budget) { out.push(("proofTimeoutMs", number(budget))) }
+    object(out)
+}
+
+/// Writes the whole streams of a run that is not green beside the journal.
+fn retain(task_dir: str, got: Attempt) -> Vec<(str, std.json.Value)> needs { std.sys.Fs } {
+    if got.stdout.is_none() && got.stderr.is_none() { return retain_output(task_dir, "proof", .Null) }
+    retain_output(task_dir, "proof", object([("stdout", if got.stdout is .Some(said) { string(said) } else { std.json.Value.Null }), ("stderr", if got.stderr is .Some(said) { string(said) } else { std.json.Value.Null })].to_vec()))
+}
+
+/// Node's `retainCheckOutput`: `streams` in a file of its own, `.Null` for a run that returned none.
+pub fn retain_output(task_dir: str, name: str, streams: std.json.Value) -> Vec<(str, std.json.Value)> needs { std.sys.Fs } {
+    if streams.is_null() {
+        return [("outputFile", std.json.Value.Null), ("outputError", object([("code", string("output-uncaptured")), ("message", string("the runner returned no output streams"))].to_vec()))].to_vec()
+    }
+    let n: u64 = 1
+    loop {
+        let file = "check-$name-$n.json"
+        try {
+            crew.onboard_record.create_new("$task_dir/$file", std.bytes.of_str(crew.record_json.encode(streams, 0)))?
+            return [("outputFile", string(file))].to_vec()
+        } catch {
+            std.sys.IoError { kind: .Exists, .. } => n += 1,
+            std.sys.IoError { kind, path } => return [("outputFile", std.json.Value.Null), ("outputError", object([("code", std.json.Value.Null), ("message", string(crew.onboard_record.io_text(path, kind)))].to_vec()))].to_vec(),
+        }
+    }
+    []
+}
+
+fn seconds(ns: Option<u64>) -> std.json.Value {
+    if ns is .Some(n) { std.json.Value.from_f64(n.to_f64() / 1000000000.0) } else { .Null }
+}
+
+/// One attempt with its rows: `worktree-setup`, then the `check` row.
+fn attempt(mut lane: crew.lean_turn.Lane, input: Input, timeout_ms: u64, more: Vec<(str, std.json.Value)>) -> Attempt
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
+fails { std.sys.IoError } {
+    let id = random_hex(16)
+    let started = std.sys.Clock.now()
+    let got = prove(input, timeout_ms)?
+    settle(mut got, timeout_ms)
+    let elapsed = std.sys.Clock.now() - started
+    for fields in got.setups { crew.lean_turn.row(mut lane, "worktree-setup", .Some("proof"), crew.record_json.fields(fields) ?? []) }
+    let fields: Vec<(str, std.json.Value)> = [("check", string("proof")), ("result", result_value(got, true)), ("seconds", seconds(.Some(elapsed)))].to_vec()
+    if got.status != "green" {
+        for (key, value) in retain(lane.task_dir, got) { fields.push((key.clone(), value.clone())) }
+    }
+    for (key, value) in more { fields.push((key.clone(), value.clone())) }
+    fields.push(("proofId", string(id)))
+    fields.push(("baseSeconds", seconds(got.base_ns)))
+    fields.push(("buildSeconds", seconds(got.build_ns)))
+    crew.lean_turn.row(mut lane, "check", .Some("proof"), fields)
+    // The checkouts are gone and the row is written: now the signal ends the lane.
+    if got.stopped { crew.child.end_now() }
+    got
+}
+
+fn only_timed_out(got: Attempt) -> bool {
+    if got.reason != "proof-unproven" { return false }
+    let any = false
+    for row in got.rows {
+        if row.proven { continue }
+        any = true
+        let timed = (row.base.reason == "timeout" && row.base.state.is_empty()) || (row.build.reason == "timeout" && row.build.state.is_empty())
+        if row.reason != "timeout" || row.build.state == "red" || !timed { return false }
+    }
+    any
+}
+
+fn base_unmeasured(reason: str) -> bool {
+    reason == "base-build-unmeasured" || reason == "base-report-malformed"
+}
+
+/// The reason to report when every unproven row is green on the build and unmeasured on the old source.
+fn unmeasured_base(got: Attempt) -> str {
+    if got.reason != "proof-unproven" { return "" }
+    let any = false
+    let malformed = true
+    for row in got.rows {
+        if row.proven { continue }
+        any = true
+        if !(base_unmeasured(row.base.reason) && row.base.state.is_empty() && row.build.state == "green") { return "" }
+        if row.base.reason != "base-report-malformed" { malformed = false }
+    }
+    if !any { "" } else if malformed { "base-report-malformed" } else { "base-build-unmeasured" }
+}
+
+/// Node's reading of an unproven attempt that measured nothing a builder can fix: the old source
+/// could not be measured though the build is green, or every unproven test only timed out.
+fn settle(mut got: Attempt, timeout_ms: u64) {
+    let reason = unmeasured_base(got).clone()
+    if !reason.is_empty() {
+        got.status = "unmeasured"
+        got.reason = reason
+    } else if only_timed_out(got) {
+        got.status = "unmeasured"
+        got.reason = "proof-timeout"
+        got.timed_out_ms = .Some(timeout_ms)
+    }
+}
+
+/// What the proof stage found.
+pub enum Outcome {
+    /// Accepted: the commit's `## Measurements` lines and the PR's lines.
+    /// `tests` pairs each proved test's key with its PR line, up to what it was green on.
+    Proved { measured: Vec<str>, tests: Vec<(str, str)> }
+    /// The builder has to change its work; `tests` are the unproven rows.
+    Unproven { tests: std.json.Value }
+    Stopped { reason: str, observation: std.json.Value }
+}
+
+fn proved(rows: Vec<TestRow>) -> Outcome {
+    let measured: Vec<str> = []
+    let tests: Vec<(str, str)> = []
+    for row in rows {
+        let title = crew.published_points.one_line(row.title)
+        let file = crew.published_points.one_line(row.file)
+        let (short, long) = if row.base.reason == "base-package-absent" {
+            ("package absent on the old source (base-package-absent)", "had its package absent on the old source (base-package-absent)")
+        } else if row.base.reason == "base-test-absent" {
+            ("test file absent on the old source (base-test-absent)", "had its test file absent on the old source (base-test-absent)")
+        } else {
+            ("red on the old source", "was red on the old source")
+        }
+        measured.push("- proof: ${row.file} ${std.json.encode(title)}: $short, green on the build")
+        tests.push(("${row.file}\0${row.title}", "- $file: $title $long, green on "))
+    }
+    .Proved { measured, tests }
+}
+
+/// The PR's lines for every test proved in the lane, as Node's: `current` are the keys the last
+/// build's proof proved, each `green_on`. `none` stands where no test was ever proved.
+pub fn described(proved: Vec<(str, str)>, current: Vec<str>, none: str, green_on: str) -> Vec<str> {
+    if proved.len() == 0 { return [none.clone()].to_vec() }
+    let out: Vec<str> = []
+    for (key, line) in proved {
+        out.push(if current.contains(key) { "$line$green_on" } else { "${line}an earlier build turn; the last build turn did not name it." })
+    }
+    out
+}
+
+/// The lane's fast checks on the base, set up first, to the first that is not green.
+fn base_check(mut lane: crew.lean_turn.Lane, input: Input) -> Option<Outcome>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
+fails { std.sys.IoError } {
+    let commands: Vec<str> = []
+    for one in crew.seat_value.items(at(input.spec, "fastChecks")) { commands.push(crew.seat_value.str_of(one) ?? "") }
+    if commands.len() == 0 { return .None }
+    crew.lean_turn.row(mut lane, "stage-start", .Some("base-fast-check"), [])
+    let limit = (crew.record_json.integer(at(input.spec, "fastChecksTimeoutMs")) ?? 600000).to_u64()
+    let env: Vec<str> = []
+    for entry in crew.checks.clean_env() {
+        if !entry.starts_with("CREW_LANE=") { env.push(entry.clone()) }
+    }
+    env.push("CREW_LANE=${lane.id}")
+    let st = State { env, timeout_ms: limit, setups: [] }
+    let scratch = Scratch { trees: [] }
+    let r = runner(st, input.cwd, input.base)
+    let watcher = crew.child.stop_signals()?
+    let status = "green"
+    let reason = ""
+    let failed = ""
+    let tail_lines: Vec<str> = []
+    try {
+        let found = config(input.spec)?
+        let tree = checkout_of(mut st, mut scratch.trees, input.cwd, input.base, watcher)?
+        let root = scratch.trees[tree].root.clone()
+        if !set_up(mut st, found, root, watcher).is_empty() { fail Unmeasured { reason: "setup-failed" } }
+        // As a fast check on the build, which knows the folder without a project record too.
+        found.project_dir = text(input.spec, "projectDir")
+        found.has_project_dir = true
+        for command in commands {
+            let ran = exec(mut st, root, root, command_words(command, found), limit, watcher)
+            if ran.status == "green" { continue }
+            status = ran.status.clone()
+            reason = ran.reason.clone()
+            failed = command.clone()
+            tail_lines = crew.lean.output_tail(ran)
+            break
+        }
+    } catch {
+        Unmeasured { reason: why } => {
+            status = "unmeasured"
+            reason = why
+        },
+        std.sys.IoError { .. } => {
+            status = "unmeasured"
+            reason = "runner-threw"
+        },
+    }
+    let kept = ""
+    if dispose_all(st, mut scratch.trees, r, watcher) is .Some(left) { kept = left.1.clone() }
+    let _ = heard(mut st, watcher)
+    std.sys.Signals.close(move watcher)?
+    let tails = listed(tail_lines.map({ line => string(line) }))
+    let result: Vec<(str, std.json.Value)> = [("status", string(status)), ("reason", or_null(reason))].to_vec()
+    if !failed.is_empty() {
+        result.push(("command", string(failed)))
+        result.push(("outputTail", tails.clone()))
+    }
+    if !kept.is_empty() { result = [("status", string("unmeasured")), ("reason", string("cleanup-unproven")), ("kept", string(kept))].to_vec() }
+    for fields in st.setups { crew.lean_turn.row(mut lane, "worktree-setup", .Some("base-fast-check"), crew.record_json.fields(fields) ?? []) }
+    crew.lean_turn.row(mut lane, "check", .Some("base-fast-check"), [("check", string("base-fast-check")), ("onto", string(input.base)), ("result", object(result))].to_vec())
+    crew.lean_turn.row(mut lane, "stage-end", .Some("base-fast-check"), [("outcome", object(result))].to_vec())
+    if st.stopped { crew.child.end_now() }
+    // Only a red base stops the lane: a checkout that could not be removed is named in the row.
+    if status != "red" || !kept.is_empty() { return .None }
+    .Some(.Stopped { reason: "base-red", observation: object([("onto", string(input.base)), ("command", string(failed)), ("outputTail", tails)].to_vec()) })
+}
+
+/// Node's `checkBaseFailure`: the fast checks on the base, once for each commit in `base_checked`
+/// whether a fast check or the proof asks. `.Some` is the stop.
+pub fn base_failure(mut lane: crew.lean_turn.Lane, input: Input, mut base_checked: Vec<str>) -> Option<Outcome>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
+fails { std.sys.IoError } {
+    if base_checked.contains(input.base) { return .None }
+    base_checked.push(input.base.clone())
+    base_check(mut lane, input)?
+}
+
+/// The proof stage of a lane: an attempt, one more with twice the time when every unproven test
+/// only timed out, then the base's fast checks when the old source could not be
+/// measured. It writes the stage rows itself.
+pub fn stage(mut lane: crew.lean_turn.Lane, input: Input, mut base_checked: Vec<str>) -> Outcome
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
+fails { std.sys.IoError } {
+    let budget = timeout_of(input.spec)
+    crew.lean_turn.row(mut lane, "stage-start", .Some("proof"), [])
+    let got = attempt(mut lane, input, budget, [])?
+    if got.reason == "proof-timeout" {
+        crew.lean_turn.row(mut lane, "stage-end", .Some("proof"), [("outcome", result_value(got, false))].to_vec())
+        let longer = std.num.min(budget * 2, crew.checks.MAX_TIMEOUT_MS)
+        crew.lean_turn.row(mut lane, "stage-start", .Some("proof"), [])
+        got = attempt(mut lane, input, longer, [("retryOfTimeoutMs", number(budget)), ("timeoutMs", number(longer))].to_vec())?
+    }
+    crew.lean_turn.row(mut lane, "stage-end", .Some("proof"), [("outcome", result_value(got, false))].to_vec())
+    if got.reason.is_empty() { return proved(got.rows) }
+    let silent = got.reason == "proof-unproven"
+    for row in got.rows {
+        if !row.proven && !(row.build.state.is_empty() && row.build.reason == "no-report") { silent = false }
+    }
+    if silent || base_unmeasured(got.reason) {
+        if base_failure(mut lane, input, mut base_checked)? is .Some(outcome) { return outcome }
+    }
+    if got.reason == "proof-unproven" {
+        let tests: Vec<std.json.Value> = []
+        for row in got.rows {
+            if !row.proven { tests.push(object([("file", string(row.file)), ("title", string(row.title)), ("base", side_value(row.base)), ("build", side_value(row.build)), ("reason", or_null(row.reason))].to_vec())) }
+        }
+        return .Unproven { tests: listed(tests) }
+    }
+    .Stopped { reason: got.reason.clone(), observation: result_value(got, true) }
+}
+
+/// Node's `testsRequired`: a plan with no `tests` list, or a nonempty one.
+pub fn requires_tests(planned: std.json.Value) -> bool {
+    if crew.record_json.list(planned) is .Some(all) { all.len() > 0 } else { true }
+}

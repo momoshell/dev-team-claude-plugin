@@ -191,7 +191,7 @@ pub fn terminal(value: str) -> str {
 }
 
 /// Each run of white space that holds a line break becomes one space.
-fn one_line(value: str) -> str {
+pub fn one_line(value: str) -> str {
     let out = ""
     let run = ""
     let at: u64 = 0

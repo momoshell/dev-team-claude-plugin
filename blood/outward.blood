@@ -79,7 +79,7 @@ fn one_line(said: str) -> str {
 }
 
 /// Node's `firstSentence`, cut at 200 characters as they will be published.
-fn first_sentence(summary: str) -> str {
+pub fn first_sentence(summary: str) -> str {
     let line = one_line(summary)
     let first = line.split(". ")[0].clone()
     let sentence = if first.len() < line.len() { "$first." } else { line.clone() }
@@ -136,17 +136,6 @@ pub fn section(report: std.json.Value, closed: Vec<str>, tree: Option<str>) -> s
     crew.publish.without_issue_tokens(std.text.join(lines, "\n"))
 }
 
-/// The open-points lines of the docs items no reviewer closed.
-pub fn open_docs(report: std.json.Value, closed: Vec<str>) -> Vec<str> {
-    let out: Vec<str> = []
-    if report.is_null() { return out }
-    for point in crew.published_points.outward_points(report, closed, .None) {
-        if point.resolved || text(point.item, "kind") != "docs" { continue }
-        out.push(crew.publish.without_issue_tokens("- outward docs: ${one_line(text(point.item, "summary"))} (${one_line(text(point.item, "other"))})"))
-    }
-    out
-}
-
 /// Node's `MAX_OPEN_FINDINGS_TURNS`.
 pub const MAX_TURNS: u64 = 3
 
@@ -184,11 +173,11 @@ pub fn docs_findings(report: std.json.Value, closed: Vec<str>) -> Vec<std.json.V
     out
 }
 
-/// The batch after a review: every open should-fix in `kept`, and in the first batch each docs item and
+/// The batch after a review: every open should-fix in `kept`, each with its role, and in the first batch each docs item and
 /// every other item as an owed answer, under an id nothing else in the batch has.
 pub fn batch(report: std.json.Value, kept: Vec<std.json.Value>, closed: Vec<str>, initial: bool) -> Batch {
     let out = Batch { feedback: [], owed: [] }
-    for finding in kept { out.feedback.push(extended(finding, [("role", string("reviewer"))].to_vec())) }
+    for finding in kept { out.feedback.push(finding.clone()) }
     if !initial { return out }
     for doc in docs_findings(report, closed) { out.feedback.push(doc.clone()) }
     let taken: Vec<str> = []

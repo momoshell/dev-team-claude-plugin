@@ -195,11 +195,11 @@ A feature may start when its blockers are merged, regardless of phase.
 | F14 | F2, F9, F11, F14a, F14b |
 | F15 to F21 | F14 |
 | F20a | F15 to F20 |
-| F22 | F21 |
+| F22 | F20, for its checkpoint. Started before F20 is merged, merged after it |
 | F27 | F12 |
 | F28 | F5 |
-| F29 | F14 to F27 |
-| F30 | F20a, F29 |
+| F29 | F23, F24. Started early, merged after F20 |
+| F30 | F14 to F29 |
 | F31 | F30 |
 
 ## Checkpoints

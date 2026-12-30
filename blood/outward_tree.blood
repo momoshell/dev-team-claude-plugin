@@ -55,11 +55,16 @@ fn journaled(run: crew.checks.Run) -> std.json.Value {
     crew.record_json.object(out)
 }
 
+/// The whole output of a run, which the caller writes to a file and names in the row.
+fn streams(run: crew.checks.Run) -> std.json.Value {
+    crew.record_json.object([("stdout", string(run.stdout)), ("stderr", string(run.stderr))].to_vec())
+}
+
 /// A command's `check` row.
 fn command_row(check: str, argv: Vec<str>, run: crew.checks.Run) -> std.json.Value {
     let args: Vec<std.json.Value> = []
     for i in 1..argv.len() { args.push(string(argv[i])) }
-    crew.record_json.object([("check", string(check)), ("command", string(argv[0])), ("args", .List { items: args.items }), ("result", journaled(run))].to_vec())
+    crew.record_json.object([("check", string(check)), ("command", string(argv[0])), ("args", .List { items: args.items }), ("result", journaled(run)), ("streams", streams(run))].to_vec())
 }
 
 /// Node's `outward-command` row, for a scratch command that is not green.
@@ -259,7 +264,10 @@ fn warmed(run: crew.checks.Run, command: str, seconds: std.json.Value, discard: 
     let out = with(row("outward-warmup", run, command), "seconds", seconds)
     out = with(out, "kept", .Bool { value: discard == "" })
     out = with(out, "discardReason", if discard == "" { std.json.Value.Null } else { string(discard) })
-    if run.status == "green" { out } else { with(out, "result", crew.record_json.object([("status", string(run.status)), ("reason", string(run.reason))].to_vec())) }
+    if run.status == "green" { return out }
+    // A warmup that never ran has no output.
+    if seconds.is_null() { return with(with(out, "result", crew.record_json.object([("status", string(run.status)), ("reason", string(run.reason))].to_vec())), "streams", .Null) }
+    with(with(out, "result", journaled(run)), "streams", streams(run))
 }
 
 /// Runs `cp -a` or a `git` command in `dir`.

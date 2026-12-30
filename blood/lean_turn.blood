@@ -15,8 +15,8 @@ pub struct Lane {
     pub turns: u64 = 0
     pub unwritten: u64 = 0
     pub journal_error: str = ""
-    /// The turn being run is of an open-findings turn, which Node journals as not counted.
-    pub uncounted: bool = false
+    /// The loop stage that is running, which a stop names.
+    pub stage: Option<str> = .None
 }
 
 pub struct Turned {
@@ -280,10 +280,9 @@ fn prompt_for(mut lane: Lane, stage: str, seat: Seated, role: str, request: std.
 needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let section = if seat.memory && !crew.seat_value.has(request, "repair") && prior.is_none() { memory_section(mut lane, stage, role, text(request, "id"))? } else { "" }
     let def = crew.seat_prompt.Definition { source: seat.source.clone(), charters: seat.charters.clone(), body: seat.body.clone() }
-    let do_not_flag = if role == "reviewer" { guidelines(lane) } else { "" }
+    let do_not_flag = if role == "reviewer" || role == "tech-lead" { guidelines(lane) } else { "" }
     let wait: Option<i64> = if seat.agent == "claude" { .Some(seat.wait_s) } else { .None }
-    // The shared text is Node's, which runs both; this loop does not yet.
-    "${crew.seat_prompt.render(request, lane.spec, def, section, do_not_flag, seat.agent, wait, prior)}\nProof and suite do not run in this lane, whatever is said above: the PR lists them as not run.\n"
+    crew.seat_prompt.render(request, lane.spec, def, section, do_not_flag, seat.agent, wait, prior)
 }
 
 /// Appends one journal row. A row that cannot be written is counted and never changes the outcome.
@@ -340,7 +339,7 @@ fn brief_path(lane: Lane) -> str {
 }
 
 /// Runs the seat once over `prompt`, recording the prompt and turn rows of its session file.
-fn run_once(lane: Lane, seat: Seated, role: str, turn_id: str, stem: str, prompt: str, return_path: str, plan_path: str) -> Ran
+fn run_once(lane: Lane, seat: Seated, role: str, turn_id: str, stem: str, prompt: str, return_path: str, plan_path: str, early: bool) -> Ran
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
 fails { std.sys.IoError } {
     let dir = "${lane.task_dir}/lean/$role"
@@ -352,7 +351,7 @@ fails { std.sys.IoError } {
         prompt: .Some(prompt.clone()), session_file: session.clone(), turn_id: turn_id.clone(),
         return_path: return_path.clone(), brief_text: crew.lane_core.text(lane.spec, "brief"),
         plan_path: plan_path.clone(), brief_path: brief_path(lane),
-        partial_return_eligible: role == "builder", binaries: crew.record_json.object([]),
+        partial_return_eligible: early && role == "builder" && lane.tier != "mechanical", binaries: crew.record_json.object([]),
     }
     let result: std.json.Value = .Null
     let failure: Option<str> = .None
@@ -450,7 +449,7 @@ fn read_return(role: str, turn_id: str, path: str, prior: std.json.Value, outwar
         let options = crew.seat_protocol.Options { archived: false, prior: prior.clone(), outward_review, outward_ids: owed_ids(owed) }
         let checked = crew.seat_protocol.validate(role, value, options)
         let defects = checked.defects.clone()
-        if crew.lane_core.text(checked.envelope, "id") != .Some(turn_id.clone()) { defects.push("id is not the issued $turn_id") }
+        if crew.lane_core.text(checked.envelope, "id") != .Some(turn_id.clone()) { defects.push("id must be the issued id $turn_id") }
         if role == "planner" && crew.lane_core.text(at(checked.envelope, "details"), "plan_path") is .Some(named) && !plan_artifact(crew.seat_prompt.dirname(path), named) {
             defects.push("plan_path $named is not a file inside the task dir")
         }
@@ -485,7 +484,7 @@ fn measured(mut fields: Vec<(str, std.json.Value)>, mut unmeasured: Vec<(str, st
     fields.push((key.clone(), value.clone()))
 }
 
-fn seat_row(mut lane: Lane, stage: str, seat: Seated, role: str, turn_id: str, ran: Ran, status: Option<str>, seconds: u64, changed: Option<bool>)
+fn seat_row(mut lane: Lane, stage: str, seat: Seated, role: str, turn_id: str, ran: Ran, status: Option<str>, seconds: u64, changed: Option<bool>, fixing: bool)
 needs { std.sys.Fs, std.sys.Clock } {
     let fields: Vec<(str, std.json.Value)> = [("role", string(role)), ("id", string(turn_id)), ("agent", string(seat.agent)), ("model", string(seat.model)), ("effort", string(seat.effort))].to_vec()
     let unmeasured: Vec<(str, std.json.Value)> = []
@@ -500,7 +499,7 @@ needs { std.sys.Fs, std.sys.Clock } {
     for (key, value) in ran.extra { fields.push((key.clone(), value.clone())) }
     fields.push(("unmeasured", crew.record_json.object(unmeasured)))
     // `crew steps` names the trigger of an open-findings turn by this.
-    if role == "builder" && lane.uncounted { fields.push(("openFindingsFix", .Bool { value: true })) }
+    if fixing { fields.push(("openFindingsFix", .Bool { value: true })) }
     row(mut lane, "seat-turn", .Some(stage.clone()), fields)
 }
 
@@ -540,6 +539,7 @@ fails { std.sys.IoError, Unseated } {
     let seat = seated(lane, role, files)?
     let outward = crew.record_json.boolean(at(request, "outwardReview")) == .Some(true)
     if outward { seat = scanning(lane, seat)? }
+    let fixing = crew.record_json.boolean(at(request, "openFindingsFix")) == .Some(true)
     lane.turns += 1
     let number = lane.turns
     let turn_id = "${lane.id}.$role.$number"
@@ -552,7 +552,7 @@ fails { std.sys.IoError, Unseated } {
     crew.record_json.put(mut asked, "tier", string(lane.tier))
     let prompt = prompt_for(mut lane, stage, seat, role, crew.record_json.object(asked.clone()), .None)?
     let prior: Vec<str> = []
-    if role == "reviewer" {
+    if role == "reviewer" || role == "tech-lead" {
         for finding in crew.seat_value.items(at(request, "feedback")) {
             if text(finding, "severity") == "must-fix" { prior.push(text(finding, "id")) }
         }
@@ -567,7 +567,7 @@ fails { std.sys.IoError, Unseated } {
     let started = std.sys.Clock.now()
     loop {
         if role == "builder" && before.is_none() { before = crew.publish.snapshot(checkout(lane)) }
-        let ran = run_once(lane, seat, role, turn_id, stem, prompt, return_path, text(request, "planPath"))?
+        let ran = run_once(lane, seat, role, turn_id, stem, prompt, return_path, text(request, "planPath"), crew.record_json.boolean(at(request, "partialReturnEligible")) != .Some(false))?
         let refused = at(ran.result, "refusal")
         let message = text(refused, "errorMessage")
         let kind = crew.provider_retry.kind(text(refused, "errorKind"), message)
@@ -587,10 +587,22 @@ fails { std.sys.IoError, Unseated } {
         let after: Option<str> = if role == "builder" { crew.publish.snapshot(checkout(lane)) } else { .None }
         let changed: Option<bool> = if before is .Some(b) && after is .Some(a) { .Some(a != b) } else { .None }
         let read = read_return(role, turn_id, return_path, strings(prior), outward, at(at(request, "outwardBatch"), "items"), at(request, "reservedIds"))
+        // Node's split defect: a part or seam closes only what its own feedback named.
+        if crew.seat_value.has(request, "reviewAssignment") && read.error.is_empty() && read.defects.is_empty() && crew.lane_core.text(read.envelope, "status") == .Some("done") {
+            let given: Vec<str> = []
+            for item in crew.seat_value.items(at(request, "feedback")) { if !text(item, "severity").is_empty() { given.push(text(item, "id")) } }
+            for one in crew.seat_value.items(at(at(read.envelope, "details"), "closed")) {
+                let id = text(one, "id")
+                if !given.contains(id) { read.defects.push("closed finding $id is not in this assignment's feedback") }
+            }
+        }
+        if lane.tier == "mechanical" && role == "builder" && read.error.is_empty() && crew.lane_core.text(read.envelope, "status") == .Some("done") && !crew.seat_value.has(at(read.envelope, "details"), "subject") {
+            read.defects.push("details.subject is required on a mechanical lane for the commit and PR")
+        }
         let accepted = read.error.is_empty() && read.defects.is_empty()
-        seat_row(mut lane, stage, seat, role, turn_id, ran, crew.lane_core.text(read.envelope, "status"), seconds, changed)
+        seat_row(mut lane, stage, seat, role, turn_id, ran, crew.lane_core.text(read.envelope, "status"), seconds, changed, fixing)
         let turn_error: std.json.Value = if ran.failure is .Some(w) { crew.record_json.object([("code", at(refused, "code")), ("message", string(w))].to_vec()) } else { .Null }
-        let seen: Vec<(str, std.json.Value)> = [("role", string(role)), ("id", string(turn_id)), ("returnPath", string(return_path)), ("parsed", read.envelope.clone()), ("dropped", strings(read.dropped.clone())), ("defects", strings(read.defects.clone())), ("error", if read.error.is_empty() { .Null } else { string(read.error) }), ("turnError", turn_error)].to_vec()
+        let enveloped: Vec<(str, std.json.Value)> = [("role", string(role)), ("id", string(turn_id)), ("returnPath", string(return_path)), ("parsed", read.envelope.clone()), ("dropped", strings(read.dropped.clone())), ("defects", strings(read.defects.clone())), ("error", if read.error.is_empty() { .Null } else { string(read.error) }), ("turnError", turn_error)].to_vec()
         if outward {
             let authentication = kind is .Authentication || !ran.detail.is_null() && crew.provider_retry.kind(text(ran.detail, "errorKind"), text(ran.detail, "errorMessage")) is .Authentication
             let why = crew.outward.failure(authentication, ran.reason, ran.failure.is_some(), read.error, read.defects.is_empty())
@@ -600,15 +612,27 @@ fails { std.sys.IoError, Unseated } {
             for one in crew.seat_value.items(at(request, "takenIds")) { taken.push(crew.seat_value.str_of(one) ?? "") }
             let outcome = crew.outward.outcome(why, read.envelope, drops, taken)
             // Node's readers validate `parsed` again and hold the report to what that drops.
-            crew.record_json.put(mut seen, "parsed", read.raw.clone())
-            seen.push(("counted", .Bool { value: false }))
-            seen.push(("outwardReview", .Bool { value: true }))
-            seen.push(("report", at(outcome, "report")))
-            row(mut lane, "envelope", .Some(stage.clone()), seen)
+            crew.record_json.put(mut enveloped, "parsed", read.raw.clone())
+            enveloped.push(("counted", .Bool { value: false }))
+            enveloped.push(("outwardReview", .Bool { value: true }))
+            enveloped.push(("report", at(outcome, "report")))
+            row(mut lane, "envelope", .Some(stage.clone()), enveloped)
             return Turned { envelope: .Some(outcome), stop: .None }
         }
-        if lane.uncounted { seen.push(("counted", .Bool { value: false })) }
-        row(mut lane, "envelope", .Some(stage.clone()), seen)
+        if fixing || crew.record_json.boolean(at(request, "counted")) == .Some(false) { enveloped.push(("counted", .Bool { value: false })) }
+        if crew.seat_value.has(request, "reviewAssignment") { enveloped.push(("reviewAssignment", at(request, "reviewAssignment"))) }
+        if crew.seat_value.has(request, "reviewContinuity") {
+            // The row names what kind of review this was; the paths stay in the prompt.
+            let continuity = at(request, "reviewContinuity")
+            let kept: Vec<(str, std.json.Value)> = [("scope", at(continuity, "scope"))].to_vec()
+            if !text(continuity, "reason").is_empty() { kept.push(("reason", at(continuity, "reason"))) }
+            enveloped.push(("reviewContinuity", crew.record_json.object(kept)))
+        }
+        // `crew finish` takes a conflict return for the build only when it is marked.
+        if accepted && text(read.envelope, "status") == "done" && crew.record_json.boolean(at(request, "conflictFollowUp")) == .Some(true) {
+            enveloped.push(("conflictFollowUp", .Bool { value: true }))
+        }
+        row(mut lane, "envelope", .Some(stage.clone()), enveloped)
         if accepted { return Turned { envelope: .Some(read.envelope.clone()), stop: .None } }
         before = .None
         started = std.sys.Clock.now()

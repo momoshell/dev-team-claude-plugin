@@ -371,7 +371,7 @@ function spikes() {
     assert.equal(out.status, 2)
     assert.match(String(out.stderr), /^usage: crew seat-turn/)
   }
-  // `lean` is Blood's own verb, refused without its flag while a step is pass-through.
+  // `lean` is Blood's own verb, refused without its flag.
   for (const [args, pattern] of [[['lean'], /^usage: crew lean <spec\.json>/], [['lean', 'spec.json'], /set CREW_BLOOD_LOOP=1/]]) {
     const out = run(binary, args, { env: { ...env, CREW_HOME: checkout } })
     assert.equal(out.status, 2, String(out.stderr))

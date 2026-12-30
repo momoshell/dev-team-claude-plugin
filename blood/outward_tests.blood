@@ -2,7 +2,7 @@ namespace crew.outward
 
 test "the first batch tags open should-fixes, adds docs items and owes every other item" {
     let report = std.json.Value.parse("{\"items\":[{\"id\":\"O1\",\"kind\":\"reader\"},{\"id\":\"D1\",\"kind\":\"docs\"},{\"id\":\"O2\",\"kind\":\"order\"}],\"docsIds\":[\"outward-doc-1\"]}")?
-    let kept = [std.json.Value.parse("{\"id\":\"outward-item-1\",\"severity\":\"should-fix\"}")?].to_vec()
+    let kept = [std.json.Value.parse("{\"id\":\"outward-item-1\",\"severity\":\"should-fix\",\"role\":\"reviewer\"}")?].to_vec()
     let first = batch(report, kept, [], true)
     assert first.feedback.len() == 4 && text(first.feedback[0], "role") == "reviewer" && text(first.feedback[3], "id") == "outward-item-2" && text(first.feedback[3], "severity") == "should-fix"
     assert first.owed.len() == 2

@@ -467,7 +467,10 @@ if (group === 'report') {
   const elsewhere = join(own.root, 'elsewhere')
   const resumed = finish(own, 'blood', ['lane9', '--return', guide], { GIT_DIR: elsewhere, GIT_WORK_TREE: elsewhere, GIT_INDEX_FILE: elsewhere })
   assert.equal(resumed.status, 0, resumed.stderr)
-  assert.deepEqual(readFileSync(journal, 'utf8').trimEnd().split('\n').slice(-2).map((line) => JSON.parse(line).event), ['verdict', 'finish-decision'])
+  // The run it started may already have written a row of its own, before or after the decision.
+  const after = readFileSync(journal, 'utf8').trimEnd().split('\n').map((line) => JSON.parse(line))
+  assert.equal(after[built.length].reason, 'paused')
+  assert.equal(after.filter((one) => one.event === 'finish-decision').length, 1)
   const spec = JSON.parse(readFileSync(join(own.task, 'resume.json'), 'utf8'))
   assert.deepEqual(spec.resume, { continuation: join(own.task, record), guidance: 'keep going\n' })
   assert.equal(existsSync(join(own.task, 'finish.json')), false)

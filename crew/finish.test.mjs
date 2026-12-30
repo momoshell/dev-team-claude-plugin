@@ -92,7 +92,7 @@ test('finish skips scalar journal rows and refuses malformed rows (#2324)', () =
   }
 })
 
-test('bare crew finish reports a published lane as published and an abandoned lane as abandoned (S3-7)', async () => {
+test('crew finish preserves journal row boundaries and reads the lane again', async (t) => {
   for (const kind of ['published', 'abandoned stop', 'abandoned ready']) {
     const r = kind === 'abandoned stop' ? null : ready(kind === 'published' ? [{ event: 'finish-decision', choice: 'accept' }, { event: 'pr', pr: PR }] : [{ event: 'finish-decision', choice: 'abandon' }])
     const f = r?.f ?? fixture({ rows: [{ event: 'verdict', status: 'stopped', reason: 'x' }, { event: 'finish-decision', choice: 'abandon' }] })
@@ -103,6 +103,126 @@ test('bare crew finish reports a published lane as published and an abandoned la
       assert.ok(logs.includes(kind === 'published' ? `crew finish: lane=lane9 published ${PR.url}` : 'crew finish: lane=lane9 abandoned'))
       assert.doesNotMatch(errors.join(''), /finish-running/)
     } finally { cleanup(f) }
+  }
+
+  // Each command runs on a terminated journal, on the same one without its last LF, and on that one with a full disk.
+  const stop = { event: 'verdict', stage: 'build', status: 'stopped', reason: 'lead-escalated' }
+  const escalated = [{ event: 'stage-start', stage: 'build' }, { event: 'verdict', status: 'stopped', stage: 'review', reason: 'seat-escalated' }]
+  const stopped = () => ({ f: fixture({ rows: [{ event: 'run-start' }, builderRow, stop] }) })
+  const committed = 'a'.repeat(40), gitCalls = []
+  const green = (stdout) => ({ status: 'green', code: 0, reason: null, stdout, stderr: '' })
+  const cases = [
+    ['abandon stop', 'abandon', stopped, 'abandoned'],
+    ['abandon ready', 'abandon', ready, 'abandoned'],
+    ['accept', 'accept', () => {
+      const r = ready([], { spec: { wave: 'w1' } })
+      return { ...r, deps: { ...r.deps, run: async (spec) => (spec.args[0] === 'api' ? { ...green(''), status: 'red', code: 1, reason: 'exit' } : r.deps.run(spec)) } }
+    }, `published ${PR.url}`],
+    ['return stop', 'return', stopped, 'stop=seat-escalated'],
+    ['return ready', 'return', ready, 'stop=seat-escalated'],
+    ['return planning stop', 'return', () => ({ f: fixture({ builder: false, rows: [{ event: 'stage-start', stage: 'plan' },
+      { event: 'envelope', role: 'planner', id: PLANNER.id, parsed: PLANNER, defects: [], error: null }, { ...stop, stage: null }] }) }), 'stop=seat-escalated'],
+    ['return paused', 'return', () => {
+      const f = fixture({ rows: [{ ...stop, reason: 'paused', observation: { continuation: 'continuation-t.bin' } }] })
+      git(f.cwd, 'init', '-qb', 'lane9'); git(f.cwd, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'base', '--allow-empty')
+      writeContinuation(f.taskDir, 't', { log: [], stages: [], jumps: [], guidance: [], pausedStage: 'build', spec: { id: 'lane9', cwd: f.cwd }, checkout: checkoutState(f.cwd) })
+      return { f }
+    }, 'stop=seat-escalated'],
+    ['return uncommit', 'return', () => ({
+      f: fixture({ rows: [{ event: 'run-start' }, builderRow, { event: 'commit', head: committed }, { ...stop, stage: 'rebase' }] }),
+      deps: { git: (_cwd, args) => { gitCalls.push(args[0]); return green(args[0] === 'rev-parse' ? committed : args[0] === 'symbolic-ref' ? 'lane9' : '') } },
+    }), 'stop=seat-escalated'],
+    ['rebase', 'rebase', () => {
+      const pr = { ...PR, headRefName: 'lane9', baseRefName: 'main' }
+      const f = fixture({ rows: [{ event: 'run-start' }, { event: 'verdict', status: 'done' }, { event: 'pr', lane: 'lane9', stage: 'operator', actor: 'operator', at: 1, pr }] })
+      git(f.cwd, 'init', '-qb', 'lane9'); git(f.cwd, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'base', '--allow-empty')
+      git(f.cwd, 'remote', 'add', 'origin', 'https://github.com/o/r.git')
+      const live = { ...pr, state: 'OPEN', mergeable: 'CONFLICTING', headRefOid: git(f.cwd, 'rev-parse', 'HEAD').trim(), isCrossRepository: false }
+      return { f, deps: { run: async ({ cwd, command, args }) => {
+        if (command === 'gh') return green(JSON.stringify(live))
+        const ran = spawnSync(command, args, { cwd, encoding: 'utf8' })
+        return ran.status === 0 ? green(ran.stdout) : { ...green(ran.stdout), status: 'red', code: ran.status, reason: 'exit' }
+      } } }
+    }, `published ${PR.url}`, [{ event: 'run-start' }, { event: 'verdict', status: 'done' }]],
+  ]
+  for (const [name, choice, make, report, child = escalated] of cases) {
+    const results = {}
+    for (const mode of ['ended', 'unended', 'full']) {
+      const made = make(), { f } = made
+      t.after(() => cleanup(f))
+      const journal = join(f.taskDir, 'journal.jsonl'), guidance = join(f.base, 'guidance'), specPath = join(f.taskDir, 'lean.json')
+      writeFileSync(specPath, JSON.stringify({ ...JSON.parse(readFileSync(specPath, 'utf8')), taskDir: f.taskDir }))
+      writeFileSync(guidance, 'answer')
+      if (mode !== 'ended') writeFileSync(journal, readFileSync(journal, 'utf8').slice(0, -1))
+      const before = readFileSync(journal, 'utf8'), boundaries = []
+      gitCalls.length = 0
+      const deps = { ...made.deps, crewRoot: f.root, platform: 'linux', alive: () => false, now: () => 1000, log: () => {},
+        openPullRequest: async () => { boundaries.push(readFileSync(journal, 'utf8')); return { status: 'green', reason: null, pr: PR } },
+        spawnDetached: () => {
+          boundaries.push(readFileSync(journal, 'utf8'))
+          appendFileSync(journal, child.map((row) => `${JSON.stringify(row)}\n`).join(''))
+          return 4242
+        },
+      }
+      if (mode === 'full') deps.appendFileSync = (path, data, ...rest) => {
+        if (data === '\n') throw Object.assign(new Error('disk full'), { code: 'ENOSPC' })
+        return appendFileSync(path, data, ...rest)
+      }
+      let failure = null
+      const stderr = process.stderr.write, errors = []
+      process.stderr.write = (chunk) => { errors.push(String(chunk)); return true }
+      try {
+        if (choice === 'rebase') assert.equal(await main(['lane9', '--rebase'], deps), mode === 'full' ? 1 : 0, errors.join(''))
+        else failure = await reasonOf(decideFinish({ lane: 'lane9', root: f.root, choice, file: choice === 'return' ? guidance : undefined, deps }))
+      } finally { process.stderr.write = stderr }
+      if (mode === 'full') {
+        if (choice === 'rebase') assert.match(errors.join(''), /finish-unreadable/)
+        else assert.equal(failure, 'finish-unreadable', name)
+        assert.equal(readFileSync(journal, 'utf8'), before, name)
+        assert.deepEqual([boundaries, gitCalls.includes('reset'), readdirSync(f.taskDir).filter((file) => file.endsWith('.claim'))], [[], false, []], name)
+        continue
+      }
+      assert.equal(failure, null, name)
+      results[mode] = { boundaries, journal: readFileSync(journal, 'utf8') }
+      if (mode === 'ended') continue
+      assert.deepEqual(results.unended, results.ended, name)
+      // Equal results alone would also pass if neither run launched.
+      if (choice === 'rebase') assert.deepEqual(results.unended.boundaries, [`${before}\n`], name)
+      const lines = results.unended.journal.split('\n')
+      assert.equal(lines.pop(), '', name)
+      for (const line of lines) assert.doesNotThrow(() => JSON.parse(line), name)
+      if (name === 'return uncommit') assert.deepEqual([gitCalls.includes('reset'), lines.filter((line) => JSON.parse(line).event === 'finish-uncommit').length], [true, 1])
+      if (name === 'accept') assert.equal(JSON.parse(lines.at(-1)).event, 'wave-label-failed')
+      if (name === 'return planning stop') assert.equal(JSON.parse(readFileSync(join(f.taskDir, 'finish.json'), 'utf8')).finish.planning.entry, 'lead')
+      if (name === 'return paused') assert.equal(existsSync(join(f.taskDir, 'resume.json')), true)
+      const logs = []
+      assert.equal(await main(['lane9'], { ...deps, log: (line) => logs.push(line) }), 0, name)
+      assert.ok(logs.includes(`crew finish: lane=lane9 ${report}`), `${name}: ${logs.join('\n')}`)
+    }
+  }
+
+  // A refusal before the line is ended leaves the journal's bytes alone.
+  for (const [kind, reason] of [['torn', 'finish-unreadable'], ['moved head', 'finish-head-moved'], ['changed under claim', 'finish-running'], ['changed during head probe', 'finish-running']]) {
+    const r = ready()
+    t.after(() => cleanup(r.f))
+    const journal = join(r.f.taskDir, 'journal.jsonl'), notes = join(r.f.base, 'notes')
+    let expected = `${readFileSync(journal, 'utf8')}${kind === 'torn' ? '{torn' : '{"event":"note"}'}`
+    writeFileSync(journal, expected)
+    writeFileSync(notes, 'ok')
+    const deps = { ...r.deps }
+    if (kind === 'moved head') deps.run = async () => ({ status: 'green', stdout: 'c'.repeat(40) })
+    if (kind === 'changed during head probe') deps.run = async (spec) => {
+      expected += '\n{"event":"note"}'
+      writeFileSync(journal, expected)
+      return r.deps.run(spec)
+    }
+    if (kind === 'changed under claim') deps.readFileSync = (path, ...args) => {
+      if (path === notes) { expected += '\n{"event":"note"}'; writeFileSync(journal, expected) }
+      return readFileSync(path, ...args)
+    }
+    assert.equal(await reasonOf(decideFinish({ lane: 'lane9', root: r.f.root, choice: 'accept', file: notes, deps })), reason, kind)
+    assert.equal(readFileSync(journal, 'utf8'), expected, kind)
+    assert.equal(r.published.length, 0, kind)
   }
 })
 

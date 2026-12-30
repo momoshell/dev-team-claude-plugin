@@ -283,6 +283,17 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
             }
             return provide { std.sys.ProcSys } { lean(rest) }
         }
+        if verb == "finish" {
+            let rest: Vec<str> = []
+            for i in 1..raw.len() {
+                rest.push(std.sys.decode_utf8_lossy(raw[i].view_of().to_vec()))
+            }
+            if crew.finish.parse_args(rest) is .Some(command) {
+                return provide { std.sys.ProcSys } { crew.finish.run(command) }
+            }
+            std.sys.Stdio.eprintln(crew.finish.usage())
+            return 2
+        }
         if refuse(verb, no_node) is .Some(code) {
             return code
         }

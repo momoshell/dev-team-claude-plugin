@@ -1,5 +1,7 @@
 /// The open points a published PR left, replayed from the lane journal alone, as
-/// `publishedOpenPoints` in `crew/finish.mjs` does. It knows nothing of the command that prints them.
+/// `publishedOpenPoints` in `crew/finish.mjs` does. It also replays
+/// what a new finish pass carries and the body seed of a published rebase, for `crew.finish`. It knows
+/// nothing of the command that prints them.
 namespace crew.published_points
 
 /// A refusal to replay, with the text Node gives it.
@@ -144,13 +146,28 @@ fn same_opt(a: Option<std.json.Value>, b: Option<std.json.Value>) -> bool {
 }
 
 /// `v` without the member `key`, and with `value` under it when one is given.
-fn with_member(v: std.json.Value, key: str, value: Option<std.json.Value>) -> std.json.Value {
+pub fn with_member(v: std.json.Value, key: str, value: Option<std.json.Value>) -> std.json.Value {
     let parts: Vec<str> = []
     for name in keys_of(v) {
         if name == key { continue }
         if get(v, name) is .Some(got) { parts.push("${std.json.encode(name)}:${got.encode()}") }
     }
     if value is .Some(new) { parts.push("${std.json.encode(key)}:${new.encode()}") }
+    try {
+        std.json.Value.parse("{${std.text.join(parts, ",")}}")?
+    } catch {
+        std.json.Bad { .. } => .Null,
+    }
+}
+
+/// `with_member` that keeps a replaced key in its place, as a JavaScript spread does.
+pub fn set_member(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    if get(v, key) is .None { return with_member(v, key, .Some(value.clone())) }
+    let parts: Vec<str> = []
+    let replacement = value.encode()
+    for name in keys_of(v) {
+        if name == key { parts.push("${std.json.encode(name)}:$replacement") } else { parts.push("${std.json.encode(name)}:${(get(v, name) ?? .Null).encode()}") }
+    }
     try {
         std.json.Value.parse("{${std.text.join(parts, ",")}}")?
     } catch {
@@ -783,6 +800,7 @@ struct Verdict {
     role: str
     findings: Vec<std.json.Value>
     closed: Vec<std.json.Value>
+    quality: Vec<std.json.Value>
     matched: bool
 }
 
@@ -817,7 +835,8 @@ fn journal_review(row: std.json.Value, mut pending: Pending) -> Option<Verdict> 
         let own = get(row, "findings") ?? .Null
         if !own.is_null() && !own.is_array() { return .None }
         let closed = items_of(member(review.clone(), "closed"))
-        return .Some(Verdict { role, findings: items_of(.Some(own)), closed, matched: review is .Some(_) })
+        let quality = items_of(member(review.clone(), "quality"))
+        return .Some(Verdict { role, findings: items_of(.Some(own)), closed, quality, matched: review is .Some(_) })
     }
     .None
 }
@@ -906,6 +925,9 @@ fn found_in(entries: Vec<Entry>) -> Vec<std.json.Value> {
 struct Imported {
     roles: Vec<str>
     findings: Vec<std.json.Value>
+    /// How many seats have open findings, and the last of them. A finding may name a role other than its seat's.
+    seats: u64
+    seat: str
 }
 
 struct Latest {
@@ -993,7 +1015,7 @@ fn finish_findings(rows: Vec<std.json.Value>, before: u64, judge: bool, review_s
             only = one.role.clone()
         }
     }
-    let out = Imported { roles: [], findings: [] }
+    let out = Imported { roles: [], findings: [], seats: open, seat: only.clone() }
     for one in latest {
         for finding in one.findings {
             let tagged = text(finding, "role") == .Some("tech-lead") || (open > 1 && one.role == "tech-lead")
@@ -1041,8 +1063,13 @@ fn green_tree(row: std.json.Value) -> Option<str> {
     .Some(trim(out))
 }
 
-/// The findings of the tech lead's last pass on one tree, or `.None` without such a pass.
-fn finish_tech_lead_pass(rows: Vec<std.json.Value>) -> Option<Vec<std.json.Value>> {
+/// The tree and findings of the tech lead's last pass, or `.None` without such a pass.
+struct LeadPass {
+    tree: str
+    findings: Vec<std.json.Value>
+}
+
+fn finish_tech_lead_pass(rows: Vec<std.json.Value>) -> Option<LeadPass> {
     let checked: Option<str> = .None
     let second: Option<str> = .None
     let details: Option<std.json.Value> = .None
@@ -1082,12 +1109,12 @@ fn finish_tech_lead_pass(rows: Vec<std.json.Value>) -> Option<Vec<std.json.Value
             details = .None
         }
     }
-    if pass_tree is .None { return .None }
+    let .Some(tree) = pass_tree else { return .None }
     let out = found_in(state.open)
     for f in found_in(state.consider) {
         out.push(f.clone())
     }
-    .Some(out)
+    .Some(LeadPass { tree, findings: out })
 }
 
 /// The outward review a finish pass started from: what `finishOpenHistory` seeds of it.
@@ -1140,6 +1167,296 @@ fn outward_history(rows: Vec<std.json.Value>) -> (Seen, Vec<str>) fails { Refuse
     }
     if seen.report is .Some(report) { seen.report = .Some(without_reruns(report)) }
     (seen, state.closed_docs.clone())
+}
+
+// ---- what a new finish pass carries ----
+
+/// The blocking feedback, carries and open history a finish pass starts from, as the members of its
+/// finish spec, and how many findings without a usable ID they drop.
+pub struct Carried {
+    members: Vec<(str, std.json.Value)>
+    dropped: u64
+}
+
+/// Where the reviews of the finish passes begin in the first `before` rows.
+pub fn review_start(rows: Vec<std.json.Value>, before: u64, recovered_stop_at: u64) -> u64 {
+    std.num.min(finish_review_start(rows, before), recovered_stop_at)
+}
+
+fn list_value(items: Vec<std.json.Value>) -> std.json.Value {
+    let parts: Vec<str> = []
+    for item in items { parts.push(item.encode()) }
+    try {
+        std.json.Value.parse("[${std.text.join(parts, ",")}]")?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+}
+
+fn text_value(value: str) -> std.json.Value {
+    .Str { value: value.clone() }
+}
+
+fn lacking_ids(findings: Vec<std.json.Value>) -> u64 {
+    findings.len() - valid_ids(findings.clone()).len()
+}
+
+fn open_findings(state: State) -> std.json.Value {
+    list_value(found_in(state.open))
+}
+
+/// The fields `finishFor` takes from the `before` rows of the journal. A published rebase carries the
+/// blocking findings alone.
+pub fn carried(rows: Vec<std.json.Value>, before: u64, judge: bool, start: u64, published_rebase: bool) -> Carried fails { Refused } {
+    let initial = finish_findings(rows, before, judge, start)
+    let prefix = rows.slice(0, before)
+    let blocking: Vec<std.json.Value> = []
+    let retained: u64 = 0
+    for i in 0..initial.findings.len() {
+        let finding = initial.findings[i].clone()
+        if finding_id(finding) is .None { retained += 1 }
+        let tag = initial.seats > 1 && initial.roles[i] == "tech-lead"
+        blocking.push(if tag { with_member(finding, "role", .Some(text_value("tech-lead"))) } else { finding })
+    }
+    let out = Carried { members: [], dropped: 0 }
+    out.members.push(("findings", list_value(blocking)))
+    if initial.seats == 1 && initial.seat == "tech-lead" { out.members.push(("findingsRole", text_value("tech-lead"))) }
+    if published_rebase { return out }
+    let history = open_history(prefix, start)?
+    out.dropped = if history.dropped > retained { history.dropped - retained } else { 0 }
+    for (key, value) in history.members { out.members.push((key.clone(), value.clone())) }
+    let reviewer = finish_should_fixes(prefix, "reviewer", initial)
+    if reviewer.len() > 0 { out.members.push(("reviewerShouldFixes", list_value(reviewer))) }
+    if finish_tech_lead_pass(prefix) is .Some(pass) {
+        out.members.push(("techLeadPassTree", text_value(pass.tree)))
+        if pass.findings.len() > 0 { out.members.push(("techLeadPassFindings", list_value(pass.findings.clone()))) }
+    } else {
+        let lead = finish_should_fixes(prefix, "tech-lead", initial)
+        if lead.len() > 0 { out.members.push(("techLeadShouldFixes", list_value(lead))) }
+    }
+    out
+}
+
+/// One seat's must-fix findings of its last verdict.
+struct Prior {
+    role: str
+    findings: Vec<std.json.Value>
+}
+
+/// A review verdict a seat owes on the repros a fix batch sent.
+struct Owed {
+    role: str
+    passed: bool
+}
+
+fn all_passed(owed: Vec<Owed>) -> bool {
+    for one in owed {
+        if !one.passed { return false }
+    }
+    owed.len() > 0
+}
+
+fn owe(mut owed: Vec<Owed>, role: str, passed: bool) {
+    for i in 0..owed.len() {
+        if owed[i].role == role {
+            owed[i] = Owed { role: role.clone(), passed }
+            return
+        }
+    }
+    owed.push(Owed { role: role.clone(), passed })
+}
+
+fn has_id(findings: Vec<std.json.Value>, id: str, must_only: bool) -> bool {
+    for f in findings {
+        if text(f, "id") == .Some(id.clone()) && (!must_only || is(f, "severity", "must-fix")) { return true }
+    }
+    false
+}
+
+/// `trackOpenFindings`: the new should-fixes no open point or blocker already stands for.
+fn track(mut pending: Vec<str>, state: State, role: str, prior: Vec<std.json.Value>, findings: Vec<std.json.Value>, closed: Vec<std.json.Value>, novel: bool) {
+    if novel {
+        for finding in findings {
+            let id = text(finding, "id") ?? ""
+            let key = "$role:$id"
+            let open = false
+            for e in state.open {
+                if e.key == key { open = true }
+            }
+            if is(finding, "severity", "should-fix") && !open && !has_id(prior, id, true) && !pending.contains(key) { pending.push(key.clone()) }
+        }
+    }
+    for entry in closed {
+        let gone = "$role:${text(entry, "id") ?? ""}"
+        let kept: Vec<str> = []
+        for key in pending {
+            if key != gone { kept.push(key.clone()) }
+        }
+        pending = kept
+    }
+}
+
+/// `finishOpenHistory`: open-findings turns, unsent should-fixes and the outward review's seed.
+fn open_history(rows: Vec<std.json.Value>, start: u64) -> Carried fails { Refused } {
+    let logical = no_pending()
+    let prior: Vec<Prior> = []
+    let pending: Vec<str> = []
+    let owed: Vec<Owed> = []
+    let state = new_state()
+    let turns: u64 = 0
+    let bound = false
+    let marked = false
+    let measured = false
+    let imported = false
+    let batch = false
+    let dropped: u64 = 0
+    let seen = Seen { report: .None, id: .None }
+    let repro_ids: Option<std.json.Value> = .None
+    let checked: Option<str> = .None
+    // Unset until the pending batch is first sent; empty when no tree was read before that.
+    let batch_tree: Option<str> = .None
+    for index in 0..rows.len() {
+        let row = rows[index].clone()
+        if index >= start && (index == start || event(row, "finish-ready") || boundary_stop(row)) { imported = true }
+        if stage_start(row, "base-paths") {
+            if seen.report is .Some(report) { seen.report = .Some(without_reruns(report)) }
+        }
+        if event(row, "check") && is(row, "check", "checked-tree") {
+            if green_tree(row) is .Some(tree) { checked = .Some(tree.clone()) }
+        }
+        if batch && batch_tree is .None && stage_start(row, "build") && truthy(get(row, "openFindingsTurn")) {
+            let tree = checked.clone() ?? ""
+            batch_tree = .Some(if valid_oid(tree) { tree.clone() } else { "" })
+        }
+        let ordinal: u64 = 0
+        if stage_start(row, "build") {
+            marked = false
+            ordinal = crew.lane_core.safe_uint(row, "openFindingsTurn") ?? 0
+        }
+        let completed = false
+        if event(row, "stage-end") && is(row, "stage", "build") {
+            let outcome = get(row, "outcome") ?? .Null
+            completed = is_true(outcome, "openFindingsFix") || text(outcome, "skippedOpenFindings") is .Some(_)
+        }
+        let legacy = completed || (event(row, "seat-turn") && is(row, "stage", "build") && is_true(row, "openFindingsFix"))
+        if !marked && (legacy || (ordinal > 0 && ordinal <= 3)) {
+            turns = if legacy { std.num.min(3, turns + 1) } else { std.num.max(turns, ordinal) }
+            marked = true
+        }
+        if completed {
+            // The initial batch runs after checking non-doc items, even if no repro was admitted.
+            if batch {
+                seen_replay(mut seen, row)
+                seen_missing(mut seen)
+            }
+            // Keep the IDs the builder received, including any suffixes added to avoid collisions.
+            repro_ids = .None
+            if batch && truthy(member(seen.report.clone(), "checks")) { repro_ids = member(get(row, "outcome"), "reproIds") }
+            owed = []
+            batch = false
+            batch_tree = .None
+            pending = []
+        }
+        if event(row, "commit") {
+            repro_ids = .None
+            if open_fixes(row) is .Some((count, ended)) {
+                measured = true
+                turns = std.num.max(turns, count)
+                bound = bound || ended
+            }
+            // An uncapped commit follows the initial checks, even if no batch was sent.
+            if !bound {
+                seen_missing(mut seen)
+                batch = false
+                batch_tree = .None
+            }
+        }
+        if event(row, "envelope") && is_true(row, "outwardReview") {
+            let record = review_record(row)?
+            seen = Seen { report: .Some(record.report), id: record.id }
+            batch = true
+            batch_tree = .None
+            repro_ids = .None
+            state.closed_docs = []
+        } else if seen.report is .Some(_) {
+            seen_replay(mut seen, row)
+            if truthy(member(seen.report.clone(), "checksUnreadable")) { repro_ids = .None }
+        }
+        let verdict = journal_review(row, mut logical)
+        if repro_ids is .Some(_) {
+            // Checked at a round boundary: a reused pass can be journaled while the other seat starts.
+            if publication_start(row) || stage_start(row, "checked-tree") {
+                if all_passed(owed) { repro_ids = .None }
+                owed = []
+            }
+            if stage_start(row, "review") { owe(mut owed, "reviewer", false) }
+            if stage_start(row, "second-review") { owe(mut owed, "tech-lead", false) }
+            let matched = if verdict is .Some(v) { v.matched } else { false }
+            if matched || event(row, "review-reused") { owe(mut owed, role_of(row), is(row, "verdict", "pass")) }
+        }
+        if verdict is .Some(v) {
+            let role = v.role.clone()
+            dropped += lacking_ids(v.findings.clone())
+            let findings = valid_ids(v.findings.clone())
+            let closed: Vec<std.json.Value> = []
+            for c in v.closed {
+                if finding_id(c) is .Some(_) { closed.push(c.clone()) }
+            }
+            let feedback: Vec<std.json.Value> = []
+            // The first finish reviewer gets both seats' blocking findings; the second seat gets neither.
+            let all = imported && role == "reviewer"
+            let kept: Vec<Prior> = []
+            for p in prior {
+                if all || p.role == role {
+                    for f in p.findings { feedback.push(f.clone()) }
+                }
+                if !all && p.role != role { kept.push(p.clone()) }
+            }
+            if all { imported = false }
+            let next: Vec<std.json.Value> = []
+            if imported && role == "tech-lead" && feedback.len() > 0 {
+                next = feedback
+                feedback = []
+            }
+            if is(row, "verdict", "changes-needed") {
+                for f in findings {
+                    if is(f, "severity", "must-fix") { next.push(f.clone()) }
+                }
+            }
+            kept.push(Prior { role: role.clone(), findings: next })
+            prior = kept
+            track(mut pending, state, role, feedback, findings, closed, seen.report is .Some(_) || turns > 0)
+            merge(mut state, role, findings, closed, false, seen.report.clone(), [], false)
+        } else if event(row, "review-reused") && is(row, "role", "tech-lead") && is(row, "verdict", "pass") && is_list(get(row, "findings")) {
+            let all = items_of(get(row, "findings"))
+            dropped += lacking_ids(all.clone())
+            merge(mut state, "tech-lead", valid_ids(all), [], true, .None, [], false)
+        }
+    }
+    let out = Carried { members: [], dropped }
+    if turns > 0 || measured {
+        out.members.push(("openFixes", crew.record_json.object([
+            ("turns", std.json.Value.from_u64(turns)), ("boundEnded", std.json.Value.Bool { value: bound }),
+        ].to_vec())))
+    }
+    if pending.len() > 0 {
+        let keys: Vec<std.json.Value> = []
+        for key in pending { keys.push(text_value(key)) }
+        out.members.push(("pendingOpenFindings", list_value(keys)))
+    }
+    if seen.report is .Some(report) {
+        let seed: Vec<(str, std.json.Value)> = []
+        if seen.id is .Some(id) { seed.push(("id", id.clone())) }
+        seed.push(("report", without_reruns(report)))
+        let docs: Vec<std.json.Value> = []
+        for id in state.closed_docs { docs.push(text_value(id)) }
+        seed.push(("closedDocs", list_value(docs)))
+        seed.push(("batchPending", std.json.Value.Bool { value: batch }))
+        if batch_tree is .Some(tree) { seed.push(("batchTree", if tree.is_empty() { std.json.Value.Null } else { text_value(tree) })) }
+        if repro_ids is .Some(ids) && !all_passed(owed) { seed.push(("reproIds", ids.clone())) }
+        out.members.push(("outwardSeed", crew.record_json.object(seed)))
+    }
+    out
 }
 
 // ---- hand finished ----
@@ -1263,16 +1580,22 @@ struct Body {
     seen: Seen
     open_fixes: Option<(u64, bool)>
     head: Option<str>
+    fixes: std.json.Value
+    notes: Vec<std.json.Value>
+    quality: Vec<crew.seat_protocol.Quality>
+    /// Each source row with findings that have no usable ID, and how many.
+    dropped: Vec<(u64, u64)>
 }
 
-/// `publishedBodySeed` as closeout's archive reading runs it. CI repairs belong to the publication
+/// `publishedBodySeed`; `archive` is closeout's reading of it. CI repairs belong to the publication
 /// they settled.
-fn body_seed(rows: Vec<std.json.Value>, publication: u64, repaired: bool, tier: Option<str>) -> Body fails { Refused } {
+fn body_seed(rows: Vec<std.json.Value>, publication: u64, repaired: bool, tier: Option<str>, archive: bool) -> Body fails { Refused } {
     let original: u64 = 0
     for i in 0..rows.len() {
         if same_pr_row(rows, i, publication, repaired) && !is_true(rows[i], "rebased") { original = i }
     }
-    let out = Body { state: new_state(), seen: Seen { report: .None, id: .None }, open_fixes: .None, head: .None }
+    let out = Body { state: new_state(), seen: Seen { report: .None, id: .None }, open_fixes: .None, head: .None,
+        fixes: .Null, notes: [], quality: [], dropped: [] }
     let previous_end: Option<u64> = .None
     let next_import: u64 = 0
     for at in original..rows.len() {
@@ -1302,7 +1625,7 @@ fn body_seed(rows: Vec<std.json.Value>, publication: u64, repaired: bool, tier: 
             end = settled ?? at
             if settled is .Some(i) { ci_done = is(rows[i], "status", "done") }
         }
-        let reading_body = at == publication && !ci_done
+        let reading_body = archive && at == publication && !ci_done
         if !reading_body && awaiting && !ci_done { continue }
         let ready: Option<u64> = .None
         if !repaired && !is_true(pr, "rebased") && is(pr, "stage", "publish") {
@@ -1341,6 +1664,14 @@ fn body_seed(rows: Vec<std.json.Value>, publication: u64, repaired: bool, tier: 
             }
             start = resumed ?? (base_paths ?? start)
             let prefix = rows.slice(0, start)
+            // Node counts the drops of every review verdict before the pass, as its carries read them.
+            for i in 0..start {
+                let row = rows[i].clone()
+                let verdict = reviewed_verdict(row) && (role_of(row) == "reviewer" || role_of(row) == "tech-lead")
+                if verdict || (event(row, "review-reused") && is(row, "role", "tech-lead")) {
+                    note_dropped(mut out.dropped, i, items_of(get(row, "findings")))
+                }
+            }
             let committed = false
             for i in start..ready_at {
                 if event(rows[i], "commit") && open_fixes(rows[i]) is .Some(_) { committed = true }
@@ -1381,8 +1712,8 @@ fn body_seed(rows: Vec<std.json.Value>, publication: u64, repaired: bool, tier: 
             let reviewer = finish_should_fixes(prefix, "reviewer", initial)
             let pass = finish_tech_lead_pass(prefix)
             let lead: Vec<std.json.Value> = []
-            if pass is .Some(findings) {
-                for f in findings {
+            if pass is .Some(found) {
+                for f in found.findings {
                     if is(f, "severity", "should-fix") { lead.push(f.clone()) }
                 }
             } else {
@@ -1406,7 +1737,7 @@ fn body_seed(rows: Vec<std.json.Value>, publication: u64, repaired: bool, tier: 
         if last_push is .None && is_true(pr, "rebased") { later_edit = body_edit }
         let through = end
         if reading_body { through = last_push ?? (ready ?? (later_edit ?? at)) }
-        if at == publication {
+        if archive && at == publication {
             let publish: Option<std.json.Value> = .None
             let publish_at: u64 = 0
             if repaired {
@@ -1448,8 +1779,19 @@ fn body_seed(rows: Vec<std.json.Value>, publication: u64, repaired: bool, tier: 
         let check_started = false
         for i in start..through + 1 {
             let row = rows[i].clone()
-            if event(row, "commit") && open_fixes(row) is .Some(found) { out.open_fixes = .Some(found) }
+            if event(row, "commit") && open_fixes(row) is .Some(found) {
+                out.open_fixes = .Some(found)
+                out.fixes = get(row, "openFixes") ?? .Null
+            }
             if journal_review(row, mut logical) is .Some(v) {
+                note_dropped(mut out.dropped, i, v.findings)
+                if !archive {
+                    let kept: Vec<std.json.Value> = []
+                    for item in v.quality {
+                        if crew.seat_protocol.valid_quality(item) { kept.push(item.clone()) }
+                    }
+                    crew.seat_protocol.merge_quality(mut out.quality, v.role, kept)
+                }
                 merge(mut out.state, v.role, valid_ids(v.findings), v.closed, false, out.seen.report.clone(), [], false)
                 if ready is .Some(ready_at) && i < ready_at && v.role == "reviewer" {
                     for closure in v.closed {
@@ -1464,6 +1806,7 @@ fn body_seed(rows: Vec<std.json.Value>, publication: u64, repaired: bool, tier: 
                 fail Refused { message: "the journal has an invalid review verdict" }
             } else if ready is .Some(ready_at) && i < ready_at && event(row, "review-reused") && is(row, "role", "tech-lead") && is(row, "verdict", "pass") {
                 if is_list(get(row, "findings")) {
+                    note_dropped(mut out.dropped, i, items_of(get(row, "findings")))
                     merge(mut out.state, "tech-lead", valid_ids(items_of(get(row, "findings"))), [], false, out.seen.report.clone(), [], false)
                 }
             } else if event(row, "envelope") && is_true(row, "outwardReview") {
@@ -1488,6 +1831,18 @@ fn body_seed(rows: Vec<std.json.Value>, publication: u64, repaired: bool, tier: 
             }
         }
         if check_started { seen_missing(mut out.seen) }
+        if archive { continue }
+        let ready_notes: std.json.Value = .Null
+        if ready is .Some(i) { ready_notes = get(rows[i], "builderNotes") ?? .Null }
+        if non_blank(ready_notes, "text") is .Some(_) {
+            out.notes.push(ready_notes)
+        } else {
+            let rebased = is_true(pr, "rebased")
+            let stop = if rebased { through + 1 } else { std.num.min(at, through + 1) }
+            let range: Vec<std.json.Value> = []
+            for i in start..stop { range.push(rows[i].clone()) }
+            for note in publication_notes(range, rebased) { out.notes.push(note.clone()) }
+        }
     }
     out
 }
@@ -1506,6 +1861,98 @@ fn resumes_pause(rows: Vec<std.json.Value>, launched: u64) -> bool {
         if event(row, "finish-ready") || (event(row, "verdict") && is(row, "status", "stopped")) { return is(row, "reason", "paused") }
     }
     false
+}
+
+/// Counts a row's drops once, however many replays read it.
+fn note_dropped(mut dropped: Vec<(u64, u64)>, row: u64, findings: Vec<std.json.Value>) {
+    for (seen, _) in dropped {
+        if seen == row { return }
+    }
+    let lacking = lacking_ids(findings)
+    if lacking > 0 { dropped.push((row, lacking)) }
+}
+
+fn dropped_total(dropped: Vec<(u64, u64)>) -> u64 {
+    let total: u64 = 0
+    for (_, count) in dropped { total += count }
+    total
+}
+
+/// `validBuilderReturn`.
+pub fn valid_builder(row: std.json.Value) -> bool {
+    let parsed = get(row, "parsed") ?? .Null
+    let defects = get(row, "defects") ?? .Null
+    let id = text(row, "id")
+    let options = crew.seat_protocol.Options { archived: true, prior: std.json.Value.Null, outward_review: false, outward_ids: .None }
+    id is .Some(_) && id == text(parsed, "id") && !truthy(get(row, "error")) && defects.is_array() && defects.len() == 0
+        && crew.seat_protocol.validate("builder", parsed, options).defects.len() == 0
+}
+
+fn publication_notes(rows: Vec<std.json.Value>, rebased: bool) -> Vec<std.json.Value> {
+    let skipped: Vec<str> = []
+    for row in rows {
+        if event(row, "stage-end") && is(row, "stage", "build") && text(get(row, "outcome") ?? .Null, "skippedOpenFindings") is .Some(id) {
+            skipped.push(id.clone())
+        }
+    }
+    let notes: Vec<std.json.Value> = []
+    for row in rows {
+        if !event(row, "envelope") || !is(row, "role", "builder") || !valid_builder(row) || skipped.contains(text(row, "id") ?? "") { continue }
+        let parsed = get(row, "parsed") ?? .Null
+        let parts = (text(row, "id") ?? "").split(".")
+        let note: Option<std.json.Value> = .None
+        if parts.len() > 2 && parts[parts.len() - 2] == "builder" && natural(parts[parts.len() - 1].clone())
+            && non_blank(get(parsed, "details") ?? .Null, "notes") is .Some(_) {
+            let turn = parts[parts.len() - 1].clone()
+            note = .Some(crew.record_json.object([("text", member(get(parsed, "details"), "notes") ?? .Null),
+                ("file", text_value("task/builder-$turn.json"))].to_vec()))
+        }
+        let open_turn = is(row, "stage", "build") && get(row, "counted") is .Some(counted) && counted.as_bool() == .Some(false)
+        if rebased || open_turn {
+            if note is .Some(found) && (rebased || is(parsed, "status", "done")) { notes.push(found.clone()) }
+        } else {
+            // A conflict return can replace notes without replacing the checked build.
+            notes = []
+            if note is .Some(found) { notes.push(found.clone()) }
+        }
+    }
+    notes
+}
+
+/// What a published rebase carries into the PR body, and how many findings without a usable ID it drops.
+pub struct Seed {
+    value: Option<std.json.Value>
+    dropped: u64
+}
+
+pub fn published_body_seed(rows: Vec<std.json.Value>, publication: u64, tier: Option<str>) -> Seed fails { Refused } {
+    let body = body_seed(rows, publication, false, tier, false)?
+    let entries: Vec<Entry> = body.state.open.clone()
+    for e in body.state.consider { entries.push(e.clone()) }
+    let findings: Vec<std.json.Value> = []
+    for e in entries { findings.push(crew.record_json.object([("role", text_value(e.role)), ("finding", e.finding.clone())].to_vec())) }
+    let reviewed = !findings.is_empty() || !body.notes.is_empty() || !body.quality.is_empty()
+    if !reviewed && body.seen.report is .None && body.fixes.is_null() { return Seed { value: .None, dropped: dropped_total(body.dropped) } }
+    let out: Vec<(str, std.json.Value)> = [("findings", list_value(findings)), ("notes", list_value(body.notes.clone()))].to_vec()
+    if !body.quality.is_empty() {
+        let seats: Vec<str> = []
+        for q in body.quality { if !seats.contains(q.role) { seats.push(q.role.clone()) } }
+        let by_seat: Vec<(str, std.json.Value)> = []
+        for seat in seats {
+            let items: Vec<std.json.Value> = []
+            for q in body.quality { if q.role == seat { items.push(q.item.clone()) } }
+            by_seat.push((seat.clone(), list_value(items)))
+        }
+        out.push(("quality", crew.record_json.object(by_seat)))
+    }
+    if !body.fixes.is_null() { out.push(("openFixes", body.fixes.clone())) }
+    if body.seen.report is .Some(report) {
+        let docs: Vec<std.json.Value> = []
+        for id in body.state.closed_docs { docs.push(text_value(id)) }
+        out.push(("outward", report.clone()))
+        out.push(("closedDocs", list_value(docs)))
+    }
+    Seed { value: .Some(crew.record_json.object(out)), dropped: dropped_total(body.dropped) }
 }
 
 // ---- outward items ----
@@ -1616,7 +2063,7 @@ pub fn published_open_points(rows: Vec<std.json.Value>, tier: Option<str>) -> Op
         return .Some(out)
     }
     // Replay from the publish stage, not from the operator row written after CI.
-    let body = body_seed(rows, repaired ?? at, repaired is .Some(_), tier)?
+    let body = body_seed(rows, repaired ?? at, repaired is .Some(_), tier, true)?
     let out = empty_points()
     out.head = body.head.clone()
     let entries: Vec<Entry> = body.state.open.clone()

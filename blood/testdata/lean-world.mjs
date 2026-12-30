@@ -846,6 +846,18 @@ async function pausedRun(lane, program, held, ask, changes, during = () => {}) {
 const verdictOf = (lane) => lane.rows().filter((row) => row.event === 'verdict' && row.status === 'stopped').at(-1)
 const rolesOf = (lane) => [...new Map(lane.rows().filter((row) => row.event === 'seat-turn' && row.stage !== 'outward-review').map((row) => [row.id, row.role])).values()].join(' ')
 const resume = (lane, guidance) => ({ resume: { continuation: join(lane.task, verdictOf(lane).observation.continuation), guidance } })
+// Resumes a pause as the operator does, in the runtime that paused, and waits for the run it starts.
+async function returned(lane, runtime, guidance) {
+  if (runtime === 'node') return launch(lane, NODE, resume(lane, guidance)).ended
+  const words = join(lane.root, 'words.txt')
+  writeFileSync(words, guidance)
+  const said = verb(lane, [crew, 'finish', 'lane', '--return', words])
+  assert.equal(said.status, 0, said.stderr)
+  const pid = Number(readFileSync(join(lane.task, 'run.pid'), 'utf8').split(' ')[0])
+  await until(() => { try { process.kill(pid, 0) } catch { return true } }, 'the returned run never ended')
+  const out = readFileSync(join(lane.env.HOME, '.crew/briefs/started/lane.run.log'), 'utf8')
+  return { status: /"status":"done"/.test(out) ? 0 : 1, out }
+}
 const invocations = (lane) => readdirSync(lane.task).filter((name) => name.startsWith('pause-'))
 function moveBase(lane, file = 'b.txt') {
   const other = join(lane.root, 'other')
@@ -913,7 +925,7 @@ if (mine()) {
     // The base moves while the lane is paused, under a refspec that does not fetch it.
     moveBase(lane)
     lane.git(lane.work, 'config', 'remote.origin.fetch', '+refs/heads/lane*:refs/remotes/origin/lane*')
-    const ran = await launch(lane, program, resume(lane, 'second words')).ended
+    const ran = await returned(lane, runtime, 'second words')
     assert.equal(ran.status, 0, `${runtime}: ${ran.out}`)
     for (const words of [/first words/, /second words/]) assert.match(lane.prompt('builder', 4), words, runtime)
     lane.git(lane.origin, 'merge-base', '--is-ancestor', 'trunk', 'lane')

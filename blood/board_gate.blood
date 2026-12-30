@@ -1,0 +1,26 @@
+/// The board setup with a chosen `gh` time limit, run by hand in `blood/` and never wired into
+/// `crew`:
+///
+///     blood build crew.board_gate.main -o <gate>
+///     <gate> <limit ms> [--boards | --board <draft.json>] [--checkout <dir>]
+namespace crew.board_gate
+
+pub fn main() -> u8
+needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, std.sys.Random, crew.run_pid.ProbeIo } {
+    let args = std.os.args()
+    let limit = try {
+        std.num.parse_u64(if args.len() == 0 { "" } else { args[0].clone() })?
+    } catch {
+        std.Malformed { .. } => 0,
+        std.Overflow { .. } => 0,
+    }
+    if limit == 0 {
+        std.sys.Stdio.eprintln("usage: board-gate <limit ms> [onboard flags]")
+        return 2
+    }
+    let rest: Vec<str> = []
+    for i in 1..args.len() { rest.push(args[i].clone()) }
+    let budget = crew.board.Budget.new()
+    budget.ms = limit
+    crew.onboard.verb_with_board_budget(rest, true, crew.calibration.Budgets.new(), budget) ?? 1
+}

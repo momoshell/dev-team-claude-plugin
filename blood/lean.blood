@@ -83,14 +83,15 @@ pub fn lane_project_defect(spec: std.json.Value) -> Option<Stale> {
     }
     let project_dir = text(spec, "projectDir")
     let suite = at(spec, "suite")
+    let args = at(suite, "args")
     let argv: Vec<str> = [text(suite, "command")].to_vec()
-    for one in crew.seat_value.items(at(suite, "args")) { argv.push(crew.seat_value.str_of(one) ?? "") }
+    for one in crew.seat_value.items(args) { argv.push(crew.seat_value.str_of(one) ?? "") }
     let words = crew.calibration.words(text(project, "suite"), ["projectDir"].to_vec(), [project_dir.clone()].to_vec())
     let field = if crew.lane_core.text(at(project, "onboarded"), "hash") != crew.lane_core.text(spec, "onboarded") {
         "hash"
     } else if !crew.onboard_record.valid_project_dir(project_dir) {
         "projectDir"
-    } else if std.text.join(words, "\0") != std.text.join(argv, "\0") {
+    } else if !(args.is_null() || args.is_array()) || words != argv {
         "suite"
     } else if !timed(project, "suiteTimeoutMs", at(suite, "timeoutMs"), crew.start.SUITE_TIMEOUT_MS.to_i64()) {
         "suiteTimeoutMs"

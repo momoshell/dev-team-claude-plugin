@@ -19,9 +19,11 @@ const dead = spawnSync(process.execPath, ['-e', '']).pid
 // A crew home whose loop only records how it was started: a return launches it detached.
 const home = join(scratch, 'crew-home')
 for (const part of ['bin', 'crew', 'package.json']) cpSync(join(repo, part), join(home, part), { recursive: true })
-writeFileSync(join(home, 'crew/lean.mjs'), `import { writeFileSync } from 'node:fs'
+writeFileSync(join(home, 'crew/lean.mjs'), `import { renameSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
-writeFileSync(join(process.env.HOME, 'ran'), JSON.stringify([basename(process.argv[2]), process.cwd(), process.env.GIT_GLOB_PATHSPECS ?? null, process.env.GIT_DIR ?? null, process.env.GIT_INDEX_FILE ?? null]))
+const ran = join(process.env.HOME, 'ran')
+writeFileSync(ran + '.part', JSON.stringify([basename(process.argv[2]), process.cwd(), process.env.GIT_GLOB_PATHSPECS ?? null, process.env.GIT_DIR ?? null, process.env.GIT_INDEX_FILE ?? null]))
+renameSync(ran + '.part', ran)
 `)
 
 const stop = (reason = 'round-bound', more = {}) => ({ event: 'verdict', stage: 'review', status: 'stopped', reason, observation: {}, ...more })
@@ -77,6 +79,7 @@ const args = process.argv.slice(2)
 const at = ${JSON.stringify(join(root, 'gh.json'))}
 const state = JSON.parse(fs.readFileSync(at))
 fs.appendFileSync(at + '.calls', JSON.stringify(args) + '\\n')
+if (process.env.GIT_DIR) fs.appendFileSync(at + '.redirected', process.env.GIT_DIR)
 const pr = { number: 4, url: 'https://github.com/o/r/pull/4', state: 'OPEN', headRefName: 'lane9', baseRefName: 'main', isCrossRepository: false }
 const body = () => args[args.indexOf('--body') + 1]
 if (args[0] === 'api') {
@@ -227,6 +230,18 @@ if (group === 'report') {
   for (const [name, rows, status, pattern] of rounds) compare(name, on({ rows: [started, ...rows, measured], spec: onboarded }), accept(status, pattern))
   compare('suite over budget', on({ rows: [started, check('suite'), check('suite', { timeoutMs: 1001 }), check('proof'), measured], spec: onboarded }), accept(1, /saved suiteTimeoutMs/))
   compare('hash only', on({ spec: { ...spec, onboarded: 'hash' } }), accept(1, /not-onboarded/))
+  const bare = { ...record, suite: 'npm' }
+  const bareSpec = { ...onboarded, onboarded: projectHash(bare), project: { ...bare, onboarded: { hash: projectHash(bare) } } }
+  for (const [name, args, status, pattern] of [['no', undefined, 0, /published/], ['object', {}, 1, /saved suite;/], ['text', 'x', 1, /saved suite;/]]) {
+    compare(`${name} suite args`, on({ spec: { ...bareSpec, suite: { command: 'npm', args, timeoutMs: 1000 } } }), accept(status, pattern))
+  }
+  // Blood alone: Node's own Git reads follow the variable and refuse.
+  const pointed = world(join(scratch, 'pointed'), on({}))
+  const elsewhere = join(pointed.root, 'elsewhere')
+  mkdirSync(elsewhere)
+  git(elsewhere, 'init', '-q')
+  assert.match(finish(pointed, 'blood', ['lane9', '--accept'], { GIT_DIR: join(elsewhere, '.git') }).stdout, /published/)
+  assert.equal(existsSync(join(pointed.root, 'gh.json.redirected')), false, 'gh works in the lane checkout, as the push does')
   compare('hash mismatch', on({ spec: { ...onboarded, onboarded: 'a'.repeat(64) } }), accept(1, /onboarding-stale/))
   for (const [field, change] of [['suite', { suite: 'npm run ci' }], ['suiteTimeoutMs', { suiteTimeoutMs: 1 }], ['proofTimeoutMs', { proofTimeoutMs: 1 }]]) {
     const revised = { ...record, ...change }
@@ -440,10 +455,10 @@ if (group === 'report') {
   const spec = JSON.parse(readFileSync(join(own.task, 'resume.json'), 'utf8'))
   assert.deepEqual(spec.resume, { continuation: join(own.task, record), guidance: 'keep going\n' })
   assert.equal(existsSync(join(own.task, 'finish.json')), false)
-  // The Blood loop is the child: it reads resume.json and, until it can continue a pause, says so.
+  // The Blood loop is the child. This home holds no skills, so it stops before any seat.
   const log = join(own.home, '.crew/briefs/started/lane9.run.log')
   for (let waited = 0; !readFileSync(log, 'utf8') && waited < 5000; waited += 20) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20)
-  assert.match(readFileSync(log, 'utf8'), /continuation is not ported/)
+  assert.match(readFileSync(log, 'utf8'), /^crew lean: /)
 } else if (group === 'rebase') {
   const planner = { role: 'planner', id: 'lane9.planner.1', status: 'done', summary: 'planned', details: { subject: 'fix(x): y', plan_path: 'plan.md', files_in_scope: ['a.txt'], tests: [] } }
   const builder = { role: 'builder', id: 'lane9.builder.1', status: 'done', summary: 'built it', details: { summary: 'does x', subject: 'fix(x): y', notes: 'note' } }

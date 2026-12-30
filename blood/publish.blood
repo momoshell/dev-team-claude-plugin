@@ -36,10 +36,11 @@ needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Si
     run(at, at.git, args, crew.checks.git_env())
 }
 
-/// A `gh` command of the lane's checkout, with the checkout's bounds.
+/// A `gh` command of the lane's checkout, with the checkout's bounds. `gh` asks Git which repository it is in, so its
+/// environment names no other one either.
 pub fn gh(at: Checkout, args: Vec<str>) -> crew.checks.Run
 needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
-    run(at, at.gh, args, crew.checks.clean_env())
+    run(at, at.gh, args, crew.ci_checks.command_env())
 }
 
 /// The trimmed output of a Git command that came back green.
@@ -304,7 +305,7 @@ fn member(v: std.json.Value, key: str) -> str {
 /// The open PRs of the lane branch, each with its base. `.None` is unknown, never "no PR".
 pub fn open_prs(at: Checkout) -> Option<Vec<(Pr, str)>>
 needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
-    let listed = run(at, at.gh, ["pr", "list", "--state", "open", "--head", at.branch.clone(), "--json", "number,url,state,headRefName,baseRefName,isCrossRepository"], crew.checks.clean_env())
+    let listed = run(at, at.gh, ["pr", "list", "--state", "open", "--head", at.branch.clone(), "--json", "number,url,state,headRefName,baseRefName,isCrossRepository"], crew.ci_checks.command_env())
     if listed.status != "green" { return .None }
     let .Some(value) = crew.record_json.parse(listed.stdout) else { return .None }
     let .Some(records) = crew.record_json.list(value) else { return .None }
@@ -340,13 +341,13 @@ needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Si
     let confirmed_ms = std.sys.Clock.now() / 1000000
     if existing.len() == 1 {
         let number = "${existing[0].0.number}"
-        if run(at, at.gh, ["pr", "edit", number.clone(), "--body", body.clone()], crew.checks.clean_env()).status != "green" { return unpublished(.PrFailed, "the PR body was not updated") }
-        let viewed = run(at, at.gh, ["pr", "view", number.clone(), "--json", "body"], crew.checks.clean_env())
+        if run(at, at.gh, ["pr", "edit", number.clone(), "--body", body.clone()], crew.ci_checks.command_env()).status != "green" { return unpublished(.PrFailed, "the PR body was not updated") }
+        let viewed = run(at, at.gh, ["pr", "view", number.clone(), "--json", "body"], crew.ci_checks.command_env())
         let found: Option<std.json.Value> = if viewed.status == "green" { crew.record_json.parse(viewed.stdout) } else { .None }
         let .Some(record) = found else { return unpublished(.PrFailed, "the PR body was not confirmed") }
         if member(record, "body") != body { return unpublished(.PrFailed, "the PR body was not confirmed") }
     } else {
-        let _ = run(at, at.gh, ["pr", "create", "--base", at.base.clone(), "--head", at.branch.clone(), "--title", without_issue_tokens(title), "--body", body.clone()], crew.checks.clean_env())
+        let _ = run(at, at.gh, ["pr", "create", "--base", at.base.clone(), "--head", at.branch.clone(), "--title", without_issue_tokens(title), "--body", body.clone()], crew.ci_checks.command_env())
     }
     let .Some(confirmed) = open_prs(at) else { return unpublished(.PrFailed, "pr-unmeasured") }
     if confirmed.len() != 1 || confirmed[0].1 != at.base { return unpublished(.PrFailed, "the PR was not confirmed") }
@@ -398,20 +399,20 @@ needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Si
     let api = ["api", "--hostname", "github.com"]
     let call: Vec<str> = api.to_vec()
     call.push("repos/$repo/labels/wave%3A$wave")
-    let found = run(at, at.gh, call, crew.checks.clean_env())
+    let found = run(at, at.gh, call, crew.ci_checks.command_env())
     let not_created: Option<str> = .None
     if found.status != "green" {
         if found.status != "red" || !found.stderr.contains("HTTP 404") { return .Some(label_failure(label, "lookup", label_reason(found, ""))) }
         // A create never overwrites: an existing label keeps its colour and description.
         let create: Vec<str> = api.to_vec()
         for one in ["repos/$repo/labels", "-f", "name=$label", "-f", "color=ededed"] { create.push(one.clone()) }
-        let created = run(at, at.gh, create, crew.checks.clean_env())
+        let created = run(at, at.gh, create, crew.ci_checks.command_env())
         if created.status != "green" { not_created = .Some(label_reason(created, "")) }
     }
     // POST adds to the PR's labels; it replaces none. A confirmed add also settles a lost create race.
     let add: Vec<str> = api.to_vec()
     for one in ["repos/$repo/issues/${pr.number}/labels", "-f", "labels[]=$label"] { add.push(one.clone()) }
-    let added = run(at, at.gh, add, crew.checks.clean_env())
+    let added = run(at, at.gh, add, crew.ci_checks.command_env())
     let labels: Option<std.json.Value> = if added.status == "green" { crew.record_json.parse(added.stdout) } else { .None }
     if labels is .Some(value) && crew.record_json.list(value) is .Some(listed) {
         for entry in listed { if member(entry, "name").lower() == label { return .None } }

@@ -163,6 +163,7 @@ Before a pi extension is ported, its brief names the seats that load it today. A
 | # | Feature | Gate line |
 |---|---|---|
 | F29 | `update` builds the binary and `where` reports it. Plugin manifests and CI ship it. `update`'s busy check exempts a `wait` or `inbox` that runs in Blood | `crew update` on a clean machine ends with a working `crew` |
+| F29a | Task board: assign the lane's issue, move its card and read both back. The Blood twin of #3015, which adds it to Node on `main` | For the same scenario, Node and Blood send the same `gh` calls and append the same rows |
 | F30 | Live trial: 20 lanes of this repository on the Blood runtime | Stops, rounds, tokens and lane time reported next to the last 20 Node lanes |
 | F31 | Delete the replaced Node modules and their tests. The pi forwarder is the only crew file left that an agent loads. Update the zero-dependency test, `README.md`, `crew/README.md`, `CLAUDE.md` and the skills. Merge to `main` | The pass-through to Node is deleted and the suite is green |
 
@@ -199,7 +200,8 @@ A feature may start when its blockers are merged, regardless of phase.
 | F27 | F12 |
 | F28 | F5 |
 | F29 | F23, F24. Started early, merged after F20 |
-| F30 | F14 to F29 |
+| F29a | F20a, F21, and #3015 merged from `main` into this branch |
+| F30 | F14 to F29a |
 | F31 | F30 |
 
 ## Checkpoints
@@ -221,7 +223,7 @@ The project record sets `verificationBoundary` to `drill`. The operator session 
 
 - **D1, 2026-12-29.** Everything lives in Blood, with one explicit bridge per agent. See Agent bridges.
 - **D5, 2026-12-29.** The binary is named `crew`. The name does not depend on the implementation.
-- **D4, 2026-12-29.** One epic, one epic and one milestone per phase, and one issue per feature, all filed on GitHub. The epic is #2940. The phase epics are #2941 (phase 0) to #2949 (phase 8). The features are #2950 (F1) to #2980 (F31), in order. F20a, added on 2026-12-29, is #3004. A PR into `integration/blood` does not close its issue, so each one is closed by hand at merge.
+- **D4, 2026-12-29.** One epic, one epic and one milestone per phase, and one issue per feature, all filed on GitHub. The epic is #2940. The phase epics are #2941 (phase 0) to #2949 (phase 8). The features are #2950 (F1) to #2980 (F31), in order. F20a, added on 2026-12-29, is #3004. F29a, added on 2026-12-30, is #3016. A PR into `integration/blood` does not close its issue, so each one is closed by hand at merge.
 - **D3, 2026-12-29.** `main` takes crew changes with no limit during the port. Everything is made ready on `integration/blood`. Measured on that day: 34 commits and 4,078 added source lines under `crew/`, `bin/` and `hooks/` in 7 days, with `loop.mjs` the most-changed file. If phase 6 cannot keep up with it, this decision is reopened at the F14 checkpoint.
 - **D2, 2026-12-29.** The visualizer server stays in Node and gets its data from the binary. A move to Blood can be looked at again after cutover.
 

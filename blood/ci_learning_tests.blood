@@ -1,0 +1,48 @@
+namespace crew.ci_learning
+
+test "a lane records a job once, and a file it cannot read is only reported" {
+    provide { std.sys.Host, crew.run_pid.ProbeIo.Live, crew.onboard_record.Publish.Live } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let root = std.test.TempDir.path(dir).clone()
+        let row = std.json.Value.parse("{\"lane\":\"a\",\"job\":\"7\",\"jobName\":\"test\"}")?
+        let rows: Vec<std.json.Value> = [row].to_vec()
+        assert record_failures(root, rows).is_none()
+        assert record_failures(root, rows).is_none()
+        let held = std.sys.Fs.read_text("$root/$FILE")?
+        assert held == "{\"version\":1,\"observations\":[{\"lane\":\"a\",\"job\":\"7\",\"jobName\":\"test\"}],\"dismissed\":{}}\n"
+        std.sys.write_text("$root/$FILE", "no")?
+        assert record_failures(root, rows).is_some()
+    }
+}
+
+test "a long history drops its oldest unread row, and a held claim writes nothing" {
+    provide { std.sys.Host, crew.run_pid.ProbeIo.Live, crew.onboard_record.Publish.Live } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let root = std.test.TempDir.path(dir).clone()
+        let rows: Vec<std.json.Value> = []
+        for i in 0..201 { rows.push(std.json.Value.parse("{\"lane\":\"a\",\"job\":\"j$i\"}")?) }
+        assert record_failures(root, rows).is_none()
+        let held = std.sys.Fs.read_text("$root/$FILE")?
+        assert !held.contains("\"j0\"") && held.contains("\"j1\"") && held.contains("\"j200\"")
+        let claim = crew.onboard_record.claim(root)?
+        let more: Vec<std.json.Value> = [std.json.Value.parse("{\"lane\":\"b\",\"job\":\"9\"}")?].to_vec()
+        assert record_failures(root, more) is .Some(why) && why.contains("held by another writer")
+        assert std.sys.Fs.read_text("$root/$FILE")? == held
+        crew.run_died.remove_quiet(claim)
+    }
+}
+
+test "a long history keeps the command of a step's latest row only" {
+    provide { std.sys.Host, crew.run_pid.ProbeIo.Live, crew.onboard_record.Publish.Live } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let root = std.test.TempDir.path(dir).clone()
+        let rows: Vec<std.json.Value> = []
+        for i in 0..201 { rows.push(std.json.Value.parse("{\"lane\":\"l$i\",\"job\":\"j$i\",\"workflow\":\"CI\",\"jobName\":\"test\",\"step\":\"Run\",\"command\":\"cmd$i\"}")?) }
+        assert record_failures(root, rows).is_none()
+        let held = std.sys.Fs.read_text("$root/$FILE")?
+        assert held.contains("\"cmd200\"") && !held.contains("\"cmd199\"") && held.contains("\"compacted\"")
+    }
+}

@@ -1,0 +1,185 @@
+namespace crew.ci_wait
+
+fn pending(bucket: str) -> Seen {
+    let rows: Vec<Check> = [Check { name: "test", workflow: "CI", bucket: bucket.clone(), link: "" }].to_vec()
+    Seen { jobs: [], rows: .Some(rows) }
+}
+
+fn none() -> Seen {
+    let rows: Vec<Check> = []
+    Seen { jobs: [], rows: .Some(rows) }
+}
+
+fn said(step: Step) -> str {
+    match step {
+        .Green => "green",
+        .Settle => "settle",
+        .Stop { reason, detail } => "$reason $detail",
+        .Sleep { until_ms } => "sleep $until_ms",
+    }
+}
+
+fn polled(timeout_ms: u64, grace_ms: u64, at: u64, seen: Seen) -> str {
+    let wait = Wait { timeout_ms, grace_ms }
+    said(poll_step(mut wait, at, at, seen))
+}
+
+test "a wait polls every 30 seconds, shortened at the grace and at the deadline" {
+    assert polled(3600000, 600000, 0, pending("pending")) == "sleep 30000"
+    assert polled(3600000, 600000, 590000, none()) == "sleep 600000"
+    assert polled(3600000, 600000, 600000, none()) == "ci-no-required-checks "
+    assert polled(1500, 600000, 0, pending("pending")) == "sleep 1500"
+    assert polled(1500, 600000, 1500, pending("pending")) == "ci-timeout "
+    // A limit over one hour is honoured as it is.
+    assert polled(7200000, 600000, 3600000, pending("pending")) == "sleep 3630000"
+}
+
+test "a read decides green, a settled rollup, a conflicting PR and a changed head" {
+    assert polled(3600000, 0, 0, pending("pass")) == "green"
+    assert polled(3600000, 0, 0, pending("fail")) == "settle"
+    let conflicting = none()
+    conflicting.conflicting = true
+    assert polled(3600000, 0, 0, conflicting) == "ci-unmeasured pr-conflicting"
+    assert polled(3600000, 0, 0, Seen { jobs: [], changed: .Some("abc") }) == "ci-unmeasured pr-head-or-target-changed"
+}
+
+test "a step's script is read from its log, or the reason it cannot be" {
+    let stamp = "job\tRun tests\t2026-01-01T00:00:00Z "
+    let log = "$stamp##[group]Run npm test\n${stamp}npm test\n${stamp}shell: bash\n$stamp##[endgroup]\n$stamp##[error]Process completed with exit code 1.\n"
+    let (command, why) = step_command(log, "Run tests")
+    assert command == "npm test" && why.is_empty()
+    let (missing, reason) = step_command("${stamp}hello\n", "Run tests")
+    assert missing.is_empty() && reason == "no-exit-error"
+}
+
+test "a closed or unopened PR, an unrefreshed rerun and a stale head are read as Node reads them" {
+    let shut = pending("pass")
+    shut.closed = true
+    shut.open = false
+    assert polled(3600000, 0, 0, shut) == "ci-unmeasured pr-not-open"
+    let stale = pending("pass")
+    stale.refreshed = false
+    assert polled(3600000, 0, 0, stale) == "sleep 30000"
+    // A head still catching up is read again at the end of the grace.
+    let behind = Seen { jobs: [], catching_up: true }
+    assert polled(3600000, 10000, 0, behind) == "sleep 10000"
+    // After a rerun an empty rollup is not "no required checks".
+    let wait = Wait { timeout_ms: 3600000, grace_ms: 0, reruns: true }
+    assert said(poll_step(mut wait, 0, 0, none())) == "sleep 30000"
+}
+
+/// What one run of `gh` doubles: the required check, the failed job's log and the base's push run.
+struct Scene {
+    base: str = "trunk"
+    page: str = "\"hasNextPage\": false, \"endCursor\": null"
+    conclusion: str = "FAILURE"
+    step: str = ""
+    log: str = "assertion broke"
+    /// The base's newest completed push run, or none.
+    pushed: str = "success"
+    head: str = "h"
+    stale_reads: u64 = 0
+    repairs: u64 = 0
+    grace_ms: u64 = 0
+    contexts: bool = true
+    rerun_fails_too: bool = true
+}
+
+/// The `gh` of a scene: a rerun moves the run to attempt 2 and job 8. The first read of the PR ends
+/// a moment after it closed its output, as on a loaded machine.
+fn double(root: str, scene: Scene) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let job = "{\"__typename\":\"CheckRun\",\"name\":\"test\",\"status\":\"COMPLETED\",\"conclusion\":\"${scene.conclusion}\",\"isRequired\":true,\"startedAt\":\"2026-01-01T00:00:00Z\",\"completedAt\":\"2026-01-01T00:01:00Z\",\"detailsUrl\":\"https://github.com/o/r/actions/runs/5/job/JOB\",\"checkSuite\":{\"app\":{\"slug\":\"github-actions\"},\"workflowRun\":{\"resourcePath\":\"/o/r/actions/runs/5\",\"event\":\"pull_request\",\"workflow\":{\"name\":\"CI\"}}}}"
+    let pull = "{\"data\":{\"repository\":{\"pullRequest\":{\"headRefOid\":\"HEAD\",\"baseRefName\":\"${scene.base}\",\"state\":\"OPEN\",\"mergeable\":\"MERGEABLE\",\"commits\":{\"nodes\":[{\"commit\":{\"oid\":\"HEAD\",\"statusCheckRollup\":{\"contexts\":{\"pageInfo\":{${scene.page}},\"nodes\":[${if scene.contexts { job } else { "" }}]}}}}]}}}}}"
+    std.sys.write_text("$root/pull", pull)?
+    std.sys.write_text("$root/jobs", "{\"attempt\":ATTEMPT,\"status\":\"completed\",\"workflowDatabaseId\":3,\"jobs\":[{\"databaseId\":JOB,\"name\":\"test\",\"status\":\"completed\",\"conclusion\":\"failure\",\"steps\":[]}]}")?
+    std.sys.write_text("$root/steps", "{\"steps\":[${if scene.step.is_empty() { "" } else { "{\"name\":\"${scene.step}\",\"conclusion\":\"failure\"}" }}]}")?
+    let listed = if scene.pushed.is_empty() { "[]" } else { "[{\"databaseId\":4,\"attempt\":1,\"headBranch\":\"trunk\",\"event\":\"push\",\"status\":\"completed\",\"conclusion\":\"${scene.pushed}\"}]" }
+    std.sys.write_text("$root/listed", listed)?
+    let script = "#!/bin/sh\ncd '$root'\nn=7; a=1; [ -f rerun ] && n=8 && a=2\ncase \"$$1 $$2\" in\n'api graphql') reads=$$(cat reads 2>/dev/null || echo 0); echo $$((reads+1)) > reads; h=${scene.head}; [ \"$$reads\" -lt ${scene.stale_reads} ] && h=p; sed \"s/HEAD/$$h/g; s/JOB/$$n/g\" pull; if [ \"$$reads\" -eq 0 ]; then exec >&- 2>&-; sleep 0.05; fi ;;\n'api '*) cat steps ;;\n'pr view') echo '{\"headRefOid\":\"h\",\"baseRefName\":\"trunk\",\"state\":\"OPEN\"}' ;;\n'run rerun') : > rerun ;;\n'run list') cat listed ;;\n*) case \"$$*\" in *--log*) printf 'test\\tRun tests\\t2026-01-01T00:00:30Z ${scene.log}\\n' ;; *) sed \"s/JOB/$$n/g; s/ATTEMPT/$$a/g\" jobs ;; esac ;;\nesac\n"
+    std.sys.write_text("$root/gh", script)?
+    let chmod = std.sys.command("chmod")
+    for arg in ["+x", "$root/gh"] { std.sys.arg(mut chmod, arg) }
+    let _ = std.sys.Process.run_status(chmod)?
+}
+
+/// How the wait over `scene` ends: `green`, `repair`, or the stop and its detail.
+fn ran(scene: Scene, spec: str) -> str
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, crew.run_pid.ProbeIo, crew.onboard_record.Publish }
+fails { std.sys.IoError, std.json.Bad } {
+    let dir = std.test.TempDir.new()?
+    defer std.test.TempDir.close(move dir) ?? ()
+    let root = std.test.TempDir.path(dir).clone()
+    let ask = Ask { head: "h", parent: "p", number: 1, url: "https://github.com/o/r/pull/1", grace_ms: scene.grace_ms, repairs: scene.repairs }
+    double(root, scene)?
+    let lane = crew.lean_turn.Lane { spec: std.json.Value.parse(spec)?, root: "", id: "lane", cwd: root.clone(), task_dir: root.clone(), tier: "build", journal: "$root/journal.jsonl" }
+    let at = crew.publish.Checkout { cwd: root.clone(), task_dir: root.clone(), branch: "lane", base: "trunk", gh: "$root/gh" }
+    match run(mut lane, at, ask).outcome {
+        .Green => "green",
+        .Repair { .. } => "repair",
+        .Stopped { why, observation } => "${why.reason()} ${crew.lane_core.text(observation, "detail") ?? ""}",
+    }
+}
+
+test "a wait over gh reads an unmeasured rollup, a stale head, red checks and their base" {
+    provide { std.sys.Host, crew.run_pid.ProbeIo.Live, crew.onboard_record.Publish.Live } { provide { std.sys.ProcSys, std.sys.Signals.Test, std.sys.Clock.Skipping } {
+        assert ran(Scene { conclusion: "SUCCESS" }, "{}")? == "green"
+        assert ran(Scene { contexts: false }, "{}")? == "ci-no-required-checks "
+        assert ran(Scene { base: "other" }, "{}")? == "ci-unmeasured pr-head-or-target-changed"
+        assert ran(Scene { head: "x" }, "{}")? == "ci-unmeasured pr-head-or-target-changed"
+        // A malformed or cyclic page is a read error, retried until the deadline.
+        assert ran(Scene { page: "\"hasNextPage\": true" }, "{}")? == "ci-timeout "
+        assert ran(Scene { page: "\"hasNextPage\": true, \"endCursor\": \"c\"" }, "{}")? == "ci-timeout "
+        // The replaced head is waited out within the grace, and is a change past it.
+        assert ran(Scene { conclusion: "SUCCESS", stale_reads: 1, grace_ms: 60000 }, "{}")? == "green"
+        assert ran(Scene { conclusion: "SUCCESS", stale_reads: 1 }, "{}")? == "ci-unmeasured pr-head-or-target-changed"
+        // A cancelled job is red only with a failed step.
+        assert ran(Scene { conclusion: "CANCELLED" }, "{}")?.starts_with("ci-unmeasured")
+        assert ran(Scene { conclusion: "CANCELLED", step: "Run tests" }, "{}")? == "repair"
+        assert ran(Scene { log: "runner lost" }, "{\"environmentSignatures\":[\"runner lost\"]}")? == "red-after-environment-rerun "
+        assert ran(Scene { pushed: "failure" }, "{}")? == "ci-base-red "
+        assert ran(Scene { pushed: "success" }, "{}")? == "repair"
+        assert ran(Scene { pushed: "" }, "{}")? == "repair"
+        assert ran(Scene { repairs: MAX_CI_REPAIRS }, "{}")? == "ci-red "
+    } }
+}
+
+test "an onboarded project's record is written from the wait" {
+    provide { std.sys.Host, crew.run_pid.ProbeIo.Live, crew.onboard_record.Publish.Live } { provide { std.sys.ProcSys, std.sys.Signals.Test, std.sys.Clock.Skipping } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let project = std.test.TempDir.path(dir).clone()
+        assert ran(Scene { repairs: MAX_CI_REPAIRS }, "{\"onboarded\":{},\"projectDir\":\"$project\"}")? == "ci-red "
+        assert std.sys.Fs.read_text("$project/${crew.ci_learning.FILE}")?.contains("\"jobName\":\"test\"")
+    } }
+}
+
+test "an unread rollup has no checks list, and a red wait that cannot go on is unmeasured" {
+    let rows: Vec<Check> = []
+    let unread = object(waited_value(Waited { status: "unmeasured", reason: "ci-timeout", checks: rows.clone(), unread: true }, "h"))
+    assert at(unread, "checks").is_null()
+    let none = object(waited_value(Waited { status: "unmeasured", reason: "ci-no-required-checks", checks: rows.clone() }, "h"))
+    assert !at(none, "checks").is_null()
+    let fields: Vec<(str, std.json.Value)> = [("status", string("red"))].to_vec()
+    let ended = unmeasured(mut fields, "PR head or target could not be reconfirmed")
+    assert ended is .Stopped { why, observation } && why == .CiUnmeasured && text(observation, "status") == "unmeasured" && text(observation, "reason") == "ci-unmeasured"
+}
+
+test "the rollup query closes, and the latest run of a check wins whatever its time's precision" {
+    let depth: i64 = 0
+    for i in 0..QUERY.len() {
+        if QUERY.byte(i) == '{' { depth += 1 }
+        if QUERY.byte(i) == '}' { depth -= 1 }
+        assert depth >= 0
+    }
+    assert depth == 0
+    // A pass at :00Z is older than its replacement at :00.001Z.
+    let old = "{\"__typename\":\"CheckRun\",\"name\":\"test\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\",\"isRequired\":true,\"startedAt\":\"2026-01-01T00:00:00Z\",\"detailsUrl\":\"x\"}"
+    let new = "{\"__typename\":\"CheckRun\",\"name\":\"test\",\"status\":\"IN_PROGRESS\",\"conclusion\":null,\"isRequired\":true,\"startedAt\":\"2026-01-01T00:00:00.001Z\",\"detailsUrl\":\"x\"}"
+    // GitHub gives a queued run the zero time.
+    let queued = new.replace("2026-01-01T00:00:00.001Z", "1970-01-01T00:00:00Z")
+    for order in ["[$old,$new]", "[$new,$old]", "[$old,$queued]", "[$queued,$old]"] {
+        let jobs: Vec<str> = []
+        let .Some(rows) = required_rows(items(std.json.Value.parse(order)?), "o/r", mut jobs) else { assert false }
+        assert rows.len() == 1 && rows[0].bucket == "pending"
+    }
+}

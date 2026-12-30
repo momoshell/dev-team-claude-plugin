@@ -1,0 +1,1099 @@
+/// The `suiteGate: ci` wait and the diagnosis of red checks, after `waitForRequiredChecks`,
+/// `ciActions` and `diagnoseCi` of `crew/checks.mjs`. Failing test names are read by `crew.failures`.
+namespace crew.ci_wait
+
+pub const MAX_CI_REPAIRS: u64 = 2
+pub const DEFAULT_TIMEOUT_MS: u64 = 3600000
+pub const POLL_MS: u64 = 30000
+/// How long a PR may report no required check, or still report the head it replaced.
+pub const GRACE_MS: u64 = 600000
+const MAX_STEP_COMMAND: u64 = 8192
+
+const QUERY: str = "query($$owner: String!, $$repo: String!, $$number: Int!, $$endCursor: String) { repository(owner: $$owner, name: $$repo) { pullRequest(number: $$number) { headRefOid baseRefName state mergeable commits(last: 1) { nodes { commit { oid statusCheckRollup { contexts(first: 100, after: $$endCursor) { pageInfo { hasNextPage endCursor } nodes { __typename ... on StatusContext { context state targetUrl createdAt isRequired(pullRequestNumber: $$number) } ... on CheckRun { name status conclusion detailsUrl startedAt completedAt isRequired(pullRequestNumber: $$number) checkSuite { app { slug } workflowRun { resourcePath event workflow { name } } } } } } } } } } } } }"
+
+pub struct Check {
+    pub name: str
+    pub workflow: str
+    pub bucket: str
+    pub link: str
+    pub run: str = ""
+    pub job: str = ""
+    pub started: str = ""
+    pub completed: str = ""
+    /// A cancelled job with a failed step.
+    pub promoted: bool = false
+    pub required: bool = true
+    pub failed_step: str = ""
+}
+
+pub struct Rerun {
+    pub run: str
+    pub attempt: i64
+    pub failed: Vec<Check>
+}
+
+/// One read of the PR's required checks.
+pub struct Seen {
+    /// The head GitHub names, when the PR is no longer the one waited for.
+    pub changed: Option<str> = .None
+    pub rows: Option<Vec<Check>> = .None
+    /// The jobs the required rollup names.
+    pub jobs: Vec<str>
+    pub conflicting: bool = false
+    pub open: bool = true
+    pub closed: bool = false
+    pub catching_up: bool = false
+    pub error: str = ""
+    /// Every re-run job has its new attempt in the rows.
+    pub refreshed: bool = true
+}
+
+@derive(Copy)
+pub struct Wait {
+    pub timeout_ms: u64
+    pub grace_ms: u64
+    pub reruns: bool = false
+    pub reported: bool = false
+}
+
+pub enum Step {
+    Green
+    /// Every check has ended and not all passed.
+    Settle
+    Stop { reason: str, detail: str }
+    Sleep { until_ms: u64 }
+}
+
+fn ended(reason: str, detail: str) -> Step {
+    .Stop { reason: reason.clone(), detail: detail.clone() }
+}
+
+/// What to do with one read. Times are milliseconds since the wait began; `polled_ms` is when the
+/// read started.
+pub fn poll_step(mut wait: Wait, polled_ms: u64, now_ms: u64, seen: Seen) -> Step {
+    if seen.changed is .Some(_) { return ended("ci-unmeasured", "pr-head-or-target-changed") }
+    let reported_rows = false
+    if seen.rows is .Some(rows) {
+        reported_rows = true
+        if rows.len() > 0 { wait.reported = true }
+        let passed = rows.len() > 0
+        let pending = false
+        for row in rows {
+            if row.bucket != "pass" && row.bucket != "skipping" { passed = false }
+            if row.bucket == "pending" { pending = true }
+        }
+        if !seen.closed && seen.refreshed && passed { return .Green }
+        if !seen.open { return ended("ci-unmeasured", "pr-not-open") }
+        if seen.refreshed && rows.len() > 0 && !pending { return .Settle }
+    }
+    if now_ms >= wait.timeout_ms { return ended("ci-timeout", "") }
+    let unreported = reported_rows && !wait.reported && !wait.reruns
+    if unreported && now_ms >= wait.grace_ms {
+        return if seen.conflicting { ended("ci-unmeasured", "pr-conflicting") } else { ended("ci-no-required-checks", "") }
+    }
+    let next = polled_ms + POLL_MS
+    if next > wait.timeout_ms { next = wait.timeout_ms }
+    if (seen.catching_up || unreported) && next > wait.grace_ms { next = wait.grace_ms }
+    .Sleep { until_ms: next }
+}
+
+fn string(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+fn object(fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    crew.record_json.object(fields)
+}
+
+fn at(v: std.json.Value, key: str) -> std.json.Value {
+    crew.seat_value.at(v, key)
+}
+
+fn text(v: std.json.Value, key: str) -> str {
+    crew.lane_core.text(v, key) ?? ""
+}
+
+fn items(v: std.json.Value) -> Vec<std.json.Value> {
+    crew.seat_value.items(v)
+}
+
+fn number(v: std.json.Value, key: str) -> i64 {
+    crew.record_json.integer(at(v, key)) ?? 0
+}
+
+fn or_null(s: str) -> std.json.Value {
+    if s.is_empty() { .Null } else { string(s) }
+}
+
+pub fn failed_action(conclusion: str) -> bool {
+    conclusion == "failure" || conclusion == "action_required" || conclusion == "startup_failure" || conclusion == "timed_out"
+}
+
+/// `owner/repo` of a github.com PR URL that names `number`.
+pub fn repository(url: str, number: u64) -> Option<str> {
+    if !url.starts_with("https://github.com/") { return .None }
+    let parts: Vec<str> = []
+    let path = url[19..url.len()].clone()
+    for part in path.split("/") { parts.push(part.clone()) }
+    if parts.len() != 4 || parts[2] != "pull" || parts[3] != "$number" { return .None }
+    for i in 0..2 { if parts[i].is_empty() || parts[i] == "." || parts[i] == ".." { return .None } }
+    .Some("${parts[0]}/${parts[1]}")
+}
+
+fn bounded(checkout: crew.publish.Checkout, command_ms: u64) -> crew.publish.Checkout {
+    crew.publish.Checkout { cwd: checkout.cwd.clone(), task_dir: checkout.task_dir.clone(), branch: checkout.branch.clone(), base: checkout.base.clone(), command_ms, git: checkout.git.clone(), gh: checkout.gh.clone() }
+}
+
+fn gh(checkout: crew.publish.Checkout, args: Vec<str>, budget_ms: u64) -> crew.checks.Run
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    crew.publish.gh(bounded(checkout, budget_ms), args)
+}
+
+fn read_json(ran: crew.checks.Run) -> std.json.Value {
+    if ran.status != "green" { return .Null }
+    crew.record_json.parse(ran.stdout) ?? std.json.Value.Null
+}
+
+fn times(c: Check) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = [("startedAt", or_null(c.started))].to_vec()
+    if c.started.is_empty() { out.push(("startedAtReason", string("not-reported"))) }
+    out.push(("completedAt", or_null(c.completed)))
+    if c.completed.is_empty() { out.push(("completedAtReason", string("not-reported"))) }
+    out
+}
+
+fn check_value(c: Check) -> std.json.Value {
+    let out: Vec<(str, std.json.Value)> = [("name", string(c.name)), ("workflow", string(c.workflow)), ("bucket", string(c.bucket)), ("link", string(c.link))].to_vec()
+    for (key, value) in times(c) { out.push((key.clone(), value.clone())) }
+    if !c.run.is_empty() {
+        out.push(("run", string(c.run)))
+        out.push(("job", string(c.job)))
+    }
+    if !c.required { out.push(("required", .Bool { value: false })) }
+    if c.promoted || !c.required {
+        out.push(("originalBucket", string(if c.promoted { "cancel" } else { "fail" })))
+        out.push(("failedStep", string(c.failed_step)))
+    }
+    object(out)
+}
+
+fn check_values(checks: Vec<Check>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for check in checks { out.push(check_value(check)) }
+    .List { items: out.items }
+}
+
+fn when(value: std.json.Value) -> str {
+    let said = crew.record_json.text(value) ?? ""
+    if crew.lane_core.iso_ms(said) is .Some(_) { said } else { "" }
+}
+
+/// The run and job of an Actions job link of `repo`.
+fn job_link(link: str, repo: str) -> Option<(str, str)> {
+    let prefix = "https://github.com/$repo/actions/runs/"
+    if link.len() <= prefix.len() || link[0..prefix.len()].lower() != prefix.lower() { return .None }
+    let parts: Vec<str> = []
+    let path = link[prefix.len()..link.len()].clone()
+    for part in path.split("/") { parts.push(part.clone()) }
+    if parts.len() != 3 || parts[1] != "job" || !crew.lane_core.all_digits(parts[0]) || !crew.lane_core.all_digits(parts[2]) { return .None }
+    .Some((parts[0].clone(), parts[2].clone()))
+}
+
+fn rank(bucket: str) -> u64 {
+    if bucket == "pass" { 0 } else if bucket == "skipping" { 1 } else if bucket == "cancel" { 2 } else if bucket == "fail" { 3 } else { 4 }
+}
+
+/// The required checks of a rollup, the latest of each, `.None` when the rollup is malformed.
+fn required_rows(nodes: Vec<std.json.Value>, repo: str, mut jobs: Vec<str>) -> Option<Vec<Check>> {
+    let keys: Vec<str> = []
+    let order: Vec<i64> = []
+    let out: Vec<Check> = []
+    for node in nodes {
+        let .Some(required) = crew.record_json.boolean(at(node, "isRequired")) else { return .None }
+        if !required { continue }
+        let kind = text(node, "__typename")
+        let legacy = kind == "StatusContext"
+        if !legacy && kind != "CheckRun" { return .None }
+        let name = text(node, if legacy { "context" } else { "name" })
+        let run = at(at(node, "checkSuite"), "workflowRun")
+        let workflow = text(at(run, "workflow"), "name")
+        let state = if legacy { text(node, "state") } else if text(node, "status") == "COMPLETED" { text(node, "conclusion") } else { text(node, "status") }
+        let link = text(node, if legacy { "targetUrl" } else { "detailsUrl" })
+        if name.is_empty() || state.is_empty() { return .None }
+        let bucket = if state == "SUCCESS" { "pass" } else if state == "SKIPPED" || state == "NEUTRAL" { "skipping" }
+            else if state == "ERROR" || state == "FAILURE" || state == "TIMED_OUT" || state == "ACTION_REQUIRED" { "fail" }
+            else if state == "CANCELLED" { "cancel" } else { "pending" }
+        let key = if legacy { std.json.encode(string(name)) } else { "$name\0$workflow\0${text(run, "event")}\0${text(at(at(node, "checkSuite"), "app"), "slug")}" }
+        let stamp = crew.lane_core.iso_ms(when(at(node, if legacy { "createdAt" } else { "startedAt" })))
+        // A queued replacement can lack its time: it is newer than a completed job.
+        let time = stamp ?? 0
+        if time == 0 && bucket == "pending" { time = 9223372036854775807 }
+        let row = Check { name, workflow, bucket: bucket.clone(), link: link.clone() }
+        if !legacy {
+            row.started = when(at(node, "startedAt"))
+            row.completed = when(at(node, "completedAt"))
+        }
+        if job_link(link, repo) is .Some(found) {
+            if "/$repo/actions/runs/${found.0}".lower() == text(run, "resourcePath").lower() {
+                jobs.push(found.1.clone())
+                row.run = found.0.clone()
+                row.job = found.1.clone()
+            }
+        }
+        let held = false
+        for i in 0..keys.len() {
+            if keys[i] != key { continue }
+            held = true
+            if order[i] > time || (order[i] == time && rank(out[i].bucket) >= rank(row.bucket)) { break }
+            order[i] = time
+            out[i] = row.clone()
+            break
+        }
+        if !held {
+            keys.push(key)
+            order.push(time)
+            out.push(row)
+        }
+    }
+    .Some(out)
+}
+
+struct Target {
+    checkout: crew.publish.Checkout
+    repo: str
+    number: u64
+    head: str
+    parent: str
+    grace_ms: u64
+}
+
+fn unread(error: str) -> Seen {
+    Seen { jobs: [], error: error.clone() }
+}
+
+fn observe(target: Target, awake_ms: u64, budget_ms: u64) -> Seen
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let nodes: Vec<std.json.Value> = []
+    let cursors: Vec<str> = []
+    let cursor = ""
+    let owner_name: Vec<str> = []
+    for part in target.repo.split("/") { owner_name.push(part.clone()) }
+    let seen = Seen { jobs: [] }
+    loop {
+        let args: Vec<str> = ["api", "graphql", "--hostname", "github.com", "-f", "query=$QUERY", "-f", "owner=${owner_name[0]}", "-f", "repo=${owner_name[1]}", "-F", "number=${target.number}"].to_vec()
+        if !cursor.is_empty() {
+            args.push("-f")
+            args.push("endCursor=$cursor")
+        }
+        let ran = gh(target.checkout, args, budget_ms)
+        let response = read_json(ran)
+        let pull = at(at(at(response, "data"), "repository"), "pullRequest")
+        let commits = items(at(at(pull, "commits"), "nodes"))
+        let commit = if commits.len() > 0 { at(commits[0], "commit") } else { std.json.Value.Null }
+        let shown = text(pull, "headRefOid")
+        let checked = text(commit, "oid")
+        if shown.is_empty() || checked.is_empty() || items(at(response, "errors")).len() > 0 {
+            let said = ran.stderr.trim().clone()
+            return unread(if !said.is_empty() { said } else if !ran.reason.is_empty() { ran.reason } else { "required check data unavailable" })
+        }
+        let state = text(pull, "state")
+        if text(pull, "baseRefName") != target.checkout.base || !(state == "OPEN" || state == "MERGED" || state == "CLOSED") {
+            return Seen { jobs: [], changed: .Some(shown) }
+        }
+        if shown != target.head || checked != target.head {
+            // The remote branch is confirmed, but GitHub may still show the replaced commit.
+            let stale = (shown == target.head || shown == target.parent) && (checked == target.head || checked == target.parent)
+            if state == "OPEN" && awake_ms < target.grace_ms && stale { return Seen { jobs: [], catching_up: true, error: "PR still reports the replaced head" } }
+            return Seen { jobs: [], changed: .Some(shown) }
+        }
+        if state != "OPEN" { seen.open = false }
+        if state == "CLOSED" { seen.closed = true }
+        seen.conflicting = text(pull, "mergeable") == "CONFLICTING"
+        let rollup = at(commit, "statusCheckRollup")
+        if rollup.is_null() && cursor.is_empty() { break }
+        let contexts = at(rollup, "contexts")
+        let page = crew.record_json.list(at(contexts, "nodes"))
+        let more = crew.record_json.boolean(at(at(contexts, "pageInfo"), "hasNextPage"))
+        let .Some(found) = page else { return unread("malformed required check rollup") }
+        let .Some(next) = more else { return unread("malformed required check rollup") }
+        for node in found { nodes.push(node.clone()) }
+        if !next { break }
+        cursor = text(at(contexts, "pageInfo"), "endCursor")
+        if cursor.is_empty() || cursors.contains(cursor) { return unread("malformed required check cursor") }
+        cursors.push(cursor.clone())
+    }
+    let jobs: Vec<str> = []
+    let rows = required_rows(nodes, target.repo, mut jobs)
+    if rows is .None { return unread("malformed required checks") }
+    seen.rows = rows
+    seen.jobs = jobs
+    seen
+}
+
+fn read_run(target: Target, run: str, fields: str, attempt: i64, budget_ms: u64) -> std.json.Value
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let args: Vec<str> = ["run", "view", run.clone()].to_vec()
+    if attempt > 0 {
+        args.push("--attempt")
+        args.push("$attempt")
+    }
+    for one in ["--json", fields.clone(), "-R", "github.com/${target.repo}"] { args.push(one.clone()) }
+    read_json(gh(target.checkout, args, budget_ms))
+}
+
+fn job_id(job: std.json.Value) -> str {
+    let id = number(job, "databaseId")
+    if id > 0 { "$id" } else { "" }
+}
+
+fn failed_step(steps: std.json.Value) -> str {
+    for step in items(steps) {
+        if text(step, "conclusion") == "failure" && !text(step, "name").trim().is_empty() { return text(step, "name") }
+    }
+    ""
+}
+
+fn timed(mut check: Check, job: std.json.Value) {
+    check.started = when(at(job, "startedAt"))
+    check.completed = when(at(job, "completedAt"))
+}
+
+fn job_url(target: Target, run: str, job: str) -> str {
+    "https://github.com/${target.repo}/actions/runs/$run/job/$job"
+}
+
+/// Puts the re-run attempts' jobs in the rows' place. False while the rows do not show them yet.
+/// A stale row of the run is answered by its job in the new attempt.
+fn replaced(mut rows: Vec<Check>, rerun: Rerun, jobs: Vec<std.json.Value>, mut required: Vec<str>, repo: str) -> bool {
+    let fresh: Vec<str> = []
+    let unresolved: Vec<Check> = []
+    for old in rerun.failed {
+        let found = ""
+        if old.required {
+            for row in rows { if row.name == old.name && row.workflow == old.workflow && row.run == old.run { found = row.job.clone() } }
+        }
+        if found.is_empty() || found == old.job { unresolved.push(old.clone()) } else { fresh.push(found) }
+    }
+    let stale: Vec<u64> = []
+    for i in 0..rows.len() {
+        if rows[i].run == rerun.run && (rows[i].bucket == "cancel" || rows[i].bucket == "fail") && !fresh.contains(rows[i].job) { stale.push(i) }
+    }
+    if unresolved.len() == 0 && stale.len() == 0 { return true }
+    if jobs.len() == 0 { return false }
+    for job in jobs {
+        if job_id(job).is_empty() || text(job, "status") != "completed" || text(job, "name").is_empty() || text(job, "conclusion").is_empty() { return false }
+    }
+    for old in unresolved {
+        let proven = false
+        if old.required {
+            for row in rows { if row.name == old.name && row.workflow == old.workflow && row.run == old.run && (row.bucket == "cancel" || row.bucket == "fail") { proven = true } }
+        } else {
+            for job in jobs { if job_id(job) != old.job && text(job, "name") == old.name { proven = true } }
+        }
+        if !proven { return false }
+    }
+    for i in stale {
+        let same = false
+        for job in jobs { if job_id(job) == rows[i].job { same = true } }
+        if same { continue }
+        let chosen: Option<std.json.Value> = .None
+        for job in jobs {
+            if text(job, "name") != rows[i].name { continue }
+            let conclusion = text(job, "conclusion")
+            // Only the required rollup can go green.
+            if conclusion == "success" || conclusion == "skipped" || conclusion == "neutral" { return false }
+            if chosen is .None || failed_action(conclusion) { chosen = .Some(job.clone()) }
+        }
+        if chosen is .Some(job) {
+            let id = job_id(job)
+            required.push(id.clone())
+            let row = rows[i].clone()
+            row.bucket = if failed_action(text(job, "conclusion")) { "fail" } else { "cancel" }
+            row.link = "https://github.com/$repo/actions/runs/${row.run}/job/$id"
+            row.job = id
+            timed(mut row, job)
+            rows[i] = row
+        }
+    }
+    true
+}
+
+/// The end of a settled rollup: a cancelled job with a failed step is a failure.
+fn settle(target: Target, mut rows: Vec<Check>, required: Vec<str>, budget_ms: u64) -> bool
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    for i in 0..rows.len() {
+        if rows[i].bucket != "cancel" || rows[i].job.is_empty() { continue }
+        let found = read_json(gh(target.checkout, ["api", "repos/${target.repo}/actions/jobs/${rows[i].job}", "--hostname", "github.com"].to_vec(), budget_ms))
+        let step = failed_step(at(found, "steps"))
+        if step.is_empty() { continue }
+        let row = rows[i].clone()
+        row.bucket = "fail"
+        row.promoted = true
+        row.failed_step = step
+        rows[i] = row
+    }
+    for row in rows { if row.bucket == "fail" { return true } }
+    let runs: Vec<(str, str)> = []
+    for row in rows {
+        if row.bucket == "cancel" && !row.run.is_empty() { runs.push((row.run.clone(), row.workflow.clone())) }
+    }
+    let read: Vec<str> = []
+    let added = false
+    for (run, workflow) in runs {
+        if read.contains(run) { continue }
+        read.push(run.clone())
+        for candidate in items(at(read_run(target, run, "jobs", 0, budget_ms), "jobs")) {
+            let job = job_id(candidate)
+            let conclusion = text(candidate, "conclusion")
+            let step = failed_step(at(candidate, "steps"))
+            if job.is_empty() || required.contains(job) || step.is_empty() || !(conclusion == "cancelled" || conclusion == "failure") { continue }
+            let row = Check { name: text(candidate, "name"), workflow: workflow.clone(), bucket: "fail", link: job_url(target, run, job), run: run.clone(), job: job.clone(), required: false, failed_step: step, promoted: conclusion == "cancelled" }
+            timed(mut row, candidate)
+            rows.push(row)
+            added = true
+        }
+    }
+    added
+}
+
+struct Waited {
+    status: str
+    reason: str = ""
+    detail: str = ""
+    observed: str = ""
+    last_error: str = ""
+    checks: Vec<Check>
+    /// No rollup of this head was read, which is not a PR with no checks.
+    unread: bool = false
+}
+
+fn waited_value(found: Waited, head: str) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = [("status", string(found.status)), ("reason", or_null(found.reason)), ("head", string(head)), ("checks", if found.unread { .Null } else { check_values(found.checks) })].to_vec()
+    if !found.detail.is_empty() { out.push(("detail", string(found.detail))) }
+    if !found.observed.is_empty() { out.push(("observedHead", string(found.observed))) }
+    if !found.last_error.is_empty() { out.push(("lastReadError", string(found.last_error))) }
+    out
+}
+
+fn snapshot(rows: Vec<Check>) -> str {
+    let out: Vec<str> = []
+    for c in rows { out.push("${c.name}\0${c.workflow}\0${c.bucket}\0${c.run}\0${c.job}\0${c.started}\0${c.completed}") }
+    out.sort()
+    std.text.join(out, "\n")
+}
+
+/// The limit of one read inside the wait: one poll, never past the deadline.
+fn read_ms(began: u64, timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    let spent = (std.sys.Clock.now() - began) / 1000000
+    let left = if spent < timeout_ms { timeout_ms - spent } else { 1 }
+    if left < POLL_MS { left } else { POLL_MS }
+}
+
+fn wait_checks(mut lane: crew.lean_turn.Lane, target: Target, timeout_ms: u64, reruns: Vec<Rerun>) -> Waited
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let began = std.sys.Clock.now()
+    let wait = Wait { timeout_ms, grace_ms: target.grace_ms, reruns: reruns.len() > 0 }
+    let checks: Vec<Check> = []
+    let last_error = ""
+    let unread = true
+    // No reading was reported yet; one with no checks is reported too.
+    let reported = "unread"
+    loop {
+        let polled = (std.sys.Clock.now() - began) / 1000000
+        if polled >= timeout_ms { break }
+        let attempts: Vec<i64> = []
+        let landed = true
+        for rerun in reruns {
+            let found = read_run(target, rerun.run, "attempt,status", 0, read_ms(began, timeout_ms))
+            let attempt = number(found, "attempt")
+            if text(found, "status") == "completed" && attempt > rerun.attempt { attempts.push(attempt) } else { landed = false }
+        }
+        let budget = timeout_ms - polled
+        let seen = observe(target, polled, if budget < POLL_MS { budget } else { POLL_MS })
+        if !seen.error.is_empty() { last_error = seen.error.clone() }
+        let settled: Vec<Check> = []
+        if seen.rows is .Some(rows) {
+            for row in rows { settled.push(row.clone()) }
+            checks = settled.clone()
+            unread = false
+            let now = snapshot(rows)
+            if now != reported {
+                reported = now
+                crew.lean_turn.row(mut lane, "ci-progress", .Some("ci"), [("head", string(target.head)), ("checks", check_values(rows))].to_vec())
+            }
+        }
+        if landed && seen.rows is .Some(_) {
+            for i in 0..reruns.len() {
+                let found = read_run(target, reruns[i].run, "jobs", attempts[i], read_ms(began, timeout_ms))
+                let jobs = items(at(found, "jobs"))
+                if !replaced(mut settled, reruns[i], jobs, mut seen.jobs, target.repo) {
+                    if crew.record_json.list(at(found, "jobs")) is .None { last_error = "could not read jobs for run ${reruns[i].run}, attempt ${attempts[i]}" }
+                    landed = false
+                    break
+                }
+            }
+        }
+        seen.refreshed = landed
+        if seen.rows is .Some(_) { seen.rows = .Some(settled.clone()) }
+        let observed = if seen.changed is .Some(other) { other.clone() } else { "" }
+        let elapsed = (std.sys.Clock.now() - began) / 1000000
+        match poll_step(mut wait, polled, elapsed, seen) {
+            .Green => { return Waited { status: "green", checks } },
+            .Settle => {
+                let red = settle(target, mut settled, seen.jobs, read_ms(began, timeout_ms))
+                return Waited { status: if red { "red" } else { "unmeasured" }, reason: if red { "ci-red" } else { "ci-unmeasured" }, checks: settled }
+            },
+            .Stop { reason, detail } => {
+                if !observed.is_empty() {
+                    checks = []
+                    unread = true
+                }
+                return Waited { status: "unmeasured", reason: reason.clone(), detail: detail.clone(), observed, last_error: if reason == "ci-timeout" { last_error } else { "" }, checks, unread }
+            },
+            .Sleep { until_ms } => {
+                let now = (std.sys.Clock.now() - began) / 1000000
+                if until_ms > now { std.sys.Clock.sleep(std.time.nanos((until_ms - now) * 1000000)) }
+            },
+        }
+    }
+    Waited { status: "unmeasured", reason: "ci-timeout", last_error, checks, unread }
+}
+
+/// `text` without terminal escapes and control characters; tabs and newlines stay.
+pub fn cleaned(said: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < said.len() {
+        let c = said.byte(i)
+        if c == 27 {
+            i += 1
+            if i >= said.len() { break }
+            let kind = said.byte(i)
+            if kind == '[' {
+                i += 1
+                while i < said.len() && !(said.byte(i) >= '@' && said.byte(i) <= '~') { i += 1 }
+            } else if kind == ']' || kind == 'P' || kind == '^' || kind == '_' || kind == 'X' {
+                while i < said.len() && said.byte(i) != 7 && !(said.byte(i) == 27 && i + 1 < said.len() && said.byte(i + 1) == '\\') { i += 1 }
+                if i < said.len() && said.byte(i) == 27 { i += 1 }
+            } else {
+                while i < said.len() && said.byte(i) >= ' ' && said.byte(i) <= '/' { i += 1 }
+            }
+            i += 1
+            continue
+        }
+        // U+0080 to U+009F.
+        if c == 0xC2 && i + 1 < said.len() && said.byte(i + 1) <= 0x9F {
+            i += 2
+            continue
+        }
+        let next = i + 1
+        while next < said.len() && !said.is_char_boundary(next) { next += 1 }
+        if c == '\t' || c == '\n' || (c >= ' ' && c != 127) { out.push_str(said[i..next]) }
+        i = next
+    }
+    out.to_str() ?? ""
+}
+
+/// A log line without the job, step and time `gh` puts before it.
+fn unprefixed(line: str) -> str {
+    let parts: Vec<str> = []
+    for part in line.split("\t") { parts.push(part.clone()) }
+    if parts.len() < 3 { return line.clone() }
+    let rest = std.text.join(parts[2..parts.len()].to_vec(), "\t")
+    let space = rest.len()
+    for i in 0..rest.len() {
+        if rest.byte(i) == ' ' {
+            space = i
+            break
+        }
+    }
+    let stamp = rest[0..space].clone()
+    if !stamp.ends_with("Z") || crew.lane_core.iso_ms(stamp) is .None { return line.clone() }
+    if space < rest.len() { rest[space + 1..rest.len()].clone() } else { "" }
+}
+
+struct Log {
+    /// The reply as `gh` sent it.
+    raw: str
+    output: str
+}
+
+fn job_log(target: Target, run: str, args: Vec<str>, step: str) -> Option<Log>
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let call: Vec<str> = ["run", "view", run.clone()].to_vec()
+    for one in args { call.push(one.clone()) }
+    call.push("-R")
+    call.push("github.com/${target.repo}")
+    let ran = gh(target.checkout, call, 120000)
+    if ran.status != "green" { return .None }
+    let clean = cleaned(ran.stdout)
+    let selected: Vec<str> = []
+    if !step.is_empty() {
+        for line in clean.split("\n") {
+            let parts: Vec<str> = []
+            for part in line.split("\t") { parts.push(part.clone()) }
+            if parts.len() >= 3 && parts[1] == step { selected.push(line.clone()) }
+        }
+    }
+    let chosen = if selected.len() > 0 { std.text.join(selected, "\n") } else { clean }
+    let lines: Vec<str> = []
+    for line in chosen.split("\n") { lines.push(unprefixed(line)) }
+    let output = std.text.join(lines, "\n")
+    if output.trim().is_empty() { return .None }
+    .Some(Log { raw: ran.stdout.clone(), output })
+}
+
+fn script_line(line: str) -> str {
+    let open = "\u{1b}[36;1m"
+    let close = "\u{1b}[0m"
+    if line.starts_with(open) && line.ends_with(close) && line.len() >= open.len() + close.len() {
+        line[open.len()..line.len() - close.len()].clone()
+    } else {
+        line.clone()
+    }
+}
+
+fn no_command(reason: str) -> (str, str) {
+    ("", reason.clone())
+}
+
+/// `stepCommand`: the failed step's `run:` script as CI ran it, or why there is none.
+pub fn step_command(log: str, step: str) -> (str, str) {
+    if log.trim().is_empty() { return no_command("empty-log") }
+    let raw: Vec<str> = []
+    for line in log.split("\n") { raw.push(line.clone()) }
+    if raw.len() > 0 && raw[raw.len() - 1].is_empty() { raw = raw[0..raw.len() - 1].to_vec() }
+    let returns = true
+    for line in raw { if !line.ends_with("\r") { returns = false } }
+    // Each framed line keeps its place in the log, so a gap in the chosen block shows.
+    let labels: Vec<str> = []
+    let texts: Vec<str> = []
+    let places: Vec<u64> = []
+    let framed: Vec<bool> = []
+    for i in 0..raw.len() {
+        if returns { raw[i] = raw[i][0..raw[i].len() - 1].clone() }
+        let parts: Vec<str> = []
+        for part in raw[i].split("\t") { parts.push(part.clone()) }
+        let is_framed = false
+        if parts.len() >= 3 {
+            let body = unprefixed(raw[i].replace("\t\u{FEFF}", "\t"))
+            if body != raw[i].replace("\t\u{FEFF}", "\t") {
+                is_framed = true
+                labels.push(parts[1].clone())
+                texts.push(body)
+                places.push(i)
+            }
+        }
+        framed.push(is_framed)
+    }
+    let named = false
+    for label in labels { if label == step { named = true } }
+    if !step.is_empty() && named {
+        let t: Vec<str> = []
+        let p: Vec<u64> = []
+        for i in 0..labels.len() {
+            if labels[i] != step { continue }
+            t.push(texts[i].clone())
+            p.push(places[i])
+        }
+        texts = t
+        places = p
+    } else {
+        for label in labels { if label != "UNKNOWN STEP" { return no_command(if step.is_empty() { "no-failed-step" } else { "ambiguous-step-labels" }) } }
+    }
+    let exit_mark = "##[error]Process completed with exit code"
+    let run_mark = "##[group]Run "
+    let exit = texts.len()
+    for i in 0..texts.len() {
+        if texts[i].starts_with(exit_mark) {
+            exit = i
+            break
+        }
+    }
+    if exit == texts.len() { return no_command("no-exit-error") }
+    let start = exit
+    for i in 0..exit { if texts[i].starts_with(run_mark) { start = i } }
+    if start == exit { return no_command("no-run-group") }
+    let end = texts.len()
+    for i in start..texts.len() {
+        if texts[i] == "##[endgroup]" {
+            end = i
+            break
+        }
+    }
+    if end == texts.len() || end > exit { return no_command("incomplete-log") }
+    let from = places[start]
+    if places[end] - from != end - start { return no_command("incomplete-log") }
+    // A left-out header or exit error means another block may be the one that failed.
+    for at in 0..places[exit] {
+        if places.contains(at) { continue }
+        let hides = if raw[at].contains(exit_mark) { at > from || !framed[at] } else { at > from && raw[at].contains(run_mark) }
+        if hides { return no_command("incomplete-log") }
+    }
+    let shell = end
+    for i in start + 1..end { if texts[i].starts_with("shell: ") { shell = i } }
+    if shell == end { return no_command("not-a-script") }
+    let script: Vec<str> = []
+    for i in start + 1..shell { script.push(script_line(texts[i])) }
+    let command = std.text.join(script, "\n")
+    if command.trim().is_empty() { return no_command("not-a-script") }
+    for line in script {
+        let plain = line.replace("\t", " ")
+        if crew.lane_core.printable(plain) != plain { return no_command("unsafe-text") }
+    }
+    if command.len() > MAX_STEP_COMMAND { return no_command("too-long") }
+    (command, "")
+}
+
+pub struct Ask {
+    pub head: str
+    pub parent: str
+    pub number: u64
+    pub url: str
+    pub grace_ms: u64
+    /// The repairs pushed so far.
+    pub repairs: u64
+}
+
+pub enum Outcome {
+    Green
+    Repair { checks: std.json.Value }
+    Stopped { why: crew.r#loop.Stop, observation: std.json.Value }
+}
+
+pub struct Ended {
+    pub outcome: Outcome
+    /// Why the project's CI learning record was not written, empty when it was.
+    pub learning_error: str
+    /// The wait that came out green, `.Null` otherwise.
+    pub green: std.json.Value
+}
+
+fn stop_of(reason: str) -> crew.r#loop.Stop {
+    if reason == "ci-timeout" { .CiTimeout } else if reason == "ci-no-required-checks" { .CiNoRequiredChecks }
+    else if reason == "ci-base-red" { .CiBaseRed } else if reason == "red-after-environment-rerun" { .RedAfterEnvironmentRerun }
+    else if reason == "ci-red" { .CiRed } else { .CiUnmeasured }
+}
+
+fn stopped(reason: str, mut fields: Vec<(str, std.json.Value)>) -> Outcome {
+    crew.record_json.put(mut fields, "reason", string(reason))
+    .Stopped { why: stop_of(reason), observation: object(fields) }
+}
+
+/// The stop of a red wait that could not go on: Node reports it unmeasured, not red.
+fn unmeasured(mut fields: Vec<(str, std.json.Value)>, detail: str) -> Outcome {
+    crew.record_json.put(mut fields, "status", string("unmeasured"))
+    crew.record_json.put(mut fields, "detail", string(detail))
+    stopped("ci-unmeasured", mut fields)
+}
+
+/// A `check: ci` row. `took_ns` is how long the call ran.
+fn called(mut lane: crew.lean_turn.Lane, result: std.json.Value, began: u64, more: Vec<(str, std.json.Value)>)
+needs { std.sys.Fs, std.sys.Clock } {
+    let seconds = (std.sys.Clock.now() - began) / 1000000
+    let fields: Vec<(str, std.json.Value)> = [("check", string("ci")), ("result", result.clone()), ("seconds", std.json.Value.from_f64(seconds.to_f64() / 1000.0))].to_vec()
+    for (key, value) in more { fields.push((key.clone(), value.clone())) }
+    crew.lean_turn.row(mut lane, "check", .Some("ci"), fields)
+}
+
+fn confirmed(target: Target) -> bool
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let read = read_json(gh(target.checkout, ["pr", "view", "${target.number}", "--json", "headRefOid,baseRefName,state", "-R", "github.com/${target.repo}"].to_vec(), 120000))
+    text(read, "headRefOid") == target.head && text(read, "baseRefName") == target.checkout.base && text(read, "state") == "OPEN"
+}
+
+struct Failure {
+    check: Check
+    raw: Option<str>
+    output: Option<str>
+    signature: str = ""
+    /// The failing names and the end of the log, empty when it was not read or named none.
+    named: crew.failures.Failures = crew.failures.Failures {}
+}
+
+struct Compared {
+    status: str
+    reason: str
+    comparison: str
+    link: str = ""
+}
+
+fn compared_value(c: Compared) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = [("status", string(c.status)), ("reason", or_null(c.reason)), ("comparison", string(c.comparison))].to_vec()
+    if !c.link.is_empty() { out.push(("baseLink", string(c.link))) }
+    out
+}
+
+fn unknown(link: str) -> Compared {
+    Compared { status: "unmeasured", reason: "ci-unmeasured", comparison: "unmeasured", link: link.clone() }
+}
+
+/// Whether the newest completed base push run of the check's workflow failed the same job.
+/// The base failed the same way when it names every failing test of this log, or, for a log with no
+/// names, when its job of the same name is red.
+fn compare(target: Target, check: Check, available: bool, tests: Vec<str>) -> Compared
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let workflow = if check.run.is_empty() { 0 } else { number(read_run(target, check.run, "attempt,status,workflowDatabaseId,jobs", 0, crew.checks.DEFAULT_TIMEOUT_MS), "workflowDatabaseId") }
+    if workflow <= 0 { return unknown("") }
+    let listed = read_json(gh(target.checkout, ["run", "list", "--workflow", "$workflow", "--branch", target.checkout.base.clone(), "--event", "push", "--status", "completed", "--limit", "20", "--all", "--json", "databaseId,attempt,headBranch,event,status,conclusion", "-R", "github.com/${target.repo}"].to_vec(), 120000))
+    let rows = items(listed)
+    // A cancelled run says nothing about the base.
+    let index = rows.len()
+    for i in 0..rows.len() {
+        if text(rows[i], "conclusion") != "cancelled" {
+            index = i
+            break
+        }
+    }
+    if index == rows.len() { return unknown("") }
+    let row = rows[index].clone()
+    let conclusion = text(row, "conclusion")
+    if index > 0 && failed_action(conclusion) { return unknown("") }
+    let id = number(row, "databaseId")
+    let attempt = number(row, "attempt")
+    if id <= 0 || attempt <= 0 || text(row, "headBranch") != target.checkout.base || text(row, "event") != "push" || text(row, "status") != "completed" || conclusion.is_empty() { return unknown("") }
+    let link = "https://github.com/${target.repo}/actions/runs/$id"
+    let matches = false
+    if failed_action(conclusion) && !available { return unknown(link) }
+    if failed_action(conclusion) && tests.len() > 0 {
+        let args: Vec<str> = ["--log-failed", "--attempt", "$attempt"].to_vec()
+        let .Some(log) = job_log(target, "$id", args, "") else { return unknown(link) }
+        let base_names = crew.failures.of(log.output, "", EVERY_NAME).tests
+        matches = true
+        for name in tests { if !base_names.contains(name) { matches = false } }
+    } else if failed_action(conclusion) {
+        let jobs = crew.record_json.list(at(read_run(target, "$id", "jobs", attempt, crew.checks.DEFAULT_TIMEOUT_MS), "jobs"))
+        let .Some(found) = jobs else { return unknown(link) }
+        for job in found {
+            if text(job, "name").is_empty() || text(job, "conclusion").is_empty() { return unknown(link) }
+            if failed_action(text(job, "conclusion")) && text(job, "name") == check.name { matches = true }
+        }
+    }
+    if matches { Compared { status: "unmeasured", reason: "ci-base-red", comparison: "same", link } } else { Compared { status: "green", reason: "", comparison: "different", link } }
+}
+
+fn job_of(target: Target, check: Check) -> std.json.Value
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    if check.run.is_empty() { return .Null }
+    for job in items(at(read_run(target, check.run, "attempt,status,workflowDatabaseId,jobs", 0, crew.checks.DEFAULT_TIMEOUT_MS), "jobs")) {
+        if job_id(job) == check.job { return job.clone() }
+    }
+    .Null
+}
+
+fn step_of(check: Check, job: std.json.Value) -> str {
+    if check.failed_step.is_empty() { failed_step(at(job, "steps")) } else { check.failed_step.clone() }
+}
+
+/// What a red job teaches the project, as one learning row.
+fn observation(target: Target, failure: Failure, lane: str, now_ms: i64) -> std.json.Value
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let check = failure.check.clone()
+    let unlinked = if check.run.is_empty() { "no-verified-run" } else { "" }
+    let job = job_of(target, check)
+    let step = step_of(check, job)
+    let seconds = std.json.Value.Null
+    for entry in items(at(job, "steps")) {
+        if step.is_empty() || text(entry, "name") != step || text(entry, "conclusion") != "failure" { continue }
+        let started = crew.lane_core.iso_ms(text(entry, "startedAt")) ?? 0
+        let done = crew.lane_core.iso_ms(text(entry, "completedAt")) ?? 0
+        // GitHub reports a step it never timed as year 1.
+        if started > 0 && done >= started { seconds = std.json.Value.from_f64((done - started).to_f64() / 1000.0) }
+        break
+    }
+    let out: Vec<(str, std.json.Value)> = [("lane", string(lane)), ("at", std.json.Value.from_i64(now_ms)), ("run", or_null(check.run)), ("job", or_null(check.job)), ("workflow", or_null(check.workflow)), ("jobName", string(check.name)), ("link", or_null(check.link)), ("step", or_null(step))].to_vec()
+    if !unlinked.is_empty() {
+        out.push(("runReason", string(unlinked)))
+        out.push(("jobReason", string(unlinked)))
+        out.push(("head", string(target.head)))
+        for (key, value) in times(check) { out.push((key.clone(), value.clone())) }
+    }
+    if check.workflow.is_empty() { out.push(("workflowReason", string("not-reported"))) }
+    if check.link.is_empty() { out.push(("linkReason", string("not-reported"))) }
+    out.push(("stepReason", if !step.is_empty() { .Null } else if !unlinked.is_empty() { string(unlinked) } else { string(if job.is_null() { "job-unreadable" } else { "no-failed-step" }) }))
+    let (command, why) = if !unlinked.is_empty() { no_command(unlinked) } else if failure.raw is .Some(raw) { step_command(raw, step) } else { no_command("log-unavailable") }
+    out.push(("command", or_null(command)))
+    out.push(("commandReason", or_null(why)))
+    let untimed = seconds.is_null()
+    out.push(("seconds", seconds))
+    out.push(("secondsReason", if !untimed { .Null } else { string(if !unlinked.is_empty() { unlinked } else { "not-reported" }) }))
+    if failure.output is .Some(_) {
+        out.push(("tests", .Bool { value: failure.named.tests.len() > 0 }))
+    } else {
+        out.push(("tests", .Null))
+        out.push(("testsReason", string(if !unlinked.is_empty() { unlinked } else { "log-unavailable" })))
+    }
+    object(out)
+}
+
+/// No bound: a base comparison reads every name.
+const EVERY_NAME: u64 = 1000000
+
+/// The first `LIST_MAX` of `all`, as a repair turn is sent them.
+fn names(all: Vec<str>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for one in all {
+        if out.len() < crew.failures.LIST_MAX { out.push(string(one)) }
+    }
+    .List { items: out.items }
+}
+
+/// Waits for the required checks of `ask.head` and says what the red ones mean.
+pub fn run(mut lane: crew.lean_turn.Lane, checkout: crew.publish.Checkout, ask: Ask) -> Ended
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, crew.run_pid.ProbeIo, crew.onboard_record.Publish } {
+    let error = ""
+    let green: std.json.Value = .Null
+    let outcome = diagnose(mut lane, checkout, ask, mut error, mut green)
+    Ended { outcome, learning_error: error, green }
+}
+
+fn diagnose(mut lane: crew.lean_turn.Lane, checkout: crew.publish.Checkout, ask: Ask, mut error: str, mut green: std.json.Value) -> Outcome
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, crew.run_pid.ProbeIo, crew.onboard_record.Publish } {
+    let found_repo = repository(ask.url, ask.number)
+    let .Some(repo) = found_repo else {
+        let bad: Vec<(str, std.json.Value)> = []
+        return unmeasured(mut bad, "invalid-input")
+    }
+    let target = Target { checkout: bounded(checkout, checkout.command_ms), repo, number: ask.number, head: ask.head.clone(), parent: ask.parent.clone(), grace_ms: ask.grace_ms }
+    let spec = lane.spec.clone()
+    let timeout = number(spec, "ciTimeoutMs")
+    let timeout_ms = if timeout > 0 { timeout.to_u64() } else { DEFAULT_TIMEOUT_MS }
+    let project = text(spec, "projectDir")
+    let learns = crew.seat_value.has(spec, "onboarded") && !project.is_empty()
+    let reruns: Vec<Rerun> = []
+    let environment = ""
+    loop {
+        let began = std.sys.Clock.now()
+        let found = wait_checks(mut lane, target, timeout_ms, reruns)
+        let ci = waited_value(found, ask.head)
+        let waited: Vec<(str, std.json.Value)> = [("action", string("wait"))].to_vec()
+        if !environment.is_empty() { waited.push(("environmentSignature", string(environment))) }
+        called(mut lane, object(ci), began, waited)
+        if found.status == "green" {
+            green = object(ci)
+            return .Green
+        }
+        if found.reason != "ci-red" { return stopped(found.reason, mut ci) }
+        let failures: Vec<Failure> = []
+        for check in found.checks {
+            if check.bucket != "fail" { continue }
+            let args: Vec<str> = [if check.promoted { "--log" } else { "--log-failed" }, "--job", check.job.clone()].to_vec()
+            let log = if check.run.is_empty() { Option<Log>.None } else { job_log(target, check.run, args, if check.promoted { check.failed_step } else { "" }) }
+            let failure = Failure { check: check.clone(), raw: .None, output: .None }
+            if log is .Some(read) {
+                failure.raw = .Some(read.raw.clone())
+                failure.output = .Some(read.output.clone())
+                failure.named = crew.failures.of(read.output, "", EVERY_NAME)
+                for entry in items(at(spec, "environmentSignatures")) {
+                    let signature = crew.seat_value.str_of(entry) ?? ""
+                    if failure.signature.is_empty() && !signature.is_empty() && read.output.contains(signature) { failure.signature = signature }
+                }
+            }
+            failures.push(failure)
+        }
+        let repeated = ""
+        for failure in failures { if repeated.is_empty() { repeated = failure.signature.clone() } }
+        // Before the rerun: the next attempt replaces these jobs.
+        let same: Vec<str> = []
+        if !repeated.is_empty() || ask.repairs >= MAX_CI_REPAIRS {
+            if learns {
+                // Where no gate decision compares with the base, this lookup is for the record only.
+                for failure in failures { if compare(target, failure.check, failure.output.is_some(), failure.named.tests).comparison == "same" { same.push(failure.check.job.clone()) } }
+                learn(target, failures, same, lane.id, project, mut error)
+            }
+        }
+        if !repeated.is_empty() {
+            if reruns.len() > 0 {
+                crew.record_json.put(mut ci, "environmentSignature", string(repeated))
+                return stopped("red-after-environment-rerun", mut ci)
+            }
+            environment = repeated
+            let done: Vec<str> = []
+            for failure in failures {
+                if failure.signature.is_empty() || done.contains(failure.check.run) { continue }
+                let id = failure.check.run.clone()
+                done.push(id.clone())
+                let jobs: Vec<Check> = []
+                for other in found.checks { if other.bucket == "fail" && other.run == id { jobs.push(other.clone()) } }
+                let began = std.sys.Clock.now()
+                let latest = read_run(target, id, "attempt,status,workflowDatabaseId,jobs", 0, crew.checks.DEFAULT_TIMEOUT_MS)
+                let attempt = number(latest, "attempt")
+                let detail = ""
+                let present = text(latest, "status") == "completed" && attempt > 0
+                for job in jobs {
+                    let held = false
+                    for other in items(at(latest, "jobs")) { if job_id(other) == job.job { held = true } }
+                    if !held { present = false }
+                }
+                if !present {
+                    detail = "failed jobs are not confirmed on the latest run attempt"
+                } else if !confirmed(target) {
+                    detail = "PR head or target could not be reconfirmed"
+                } else {
+                    let ran = gh(target.checkout, ["run", "rerun", id.clone(), "--failed", "-R", "github.com/${target.repo}"].to_vec(), 120000)
+                    if ran.status != "green" { detail = ran.reason.clone() }
+                }
+                let result: Vec<(str, std.json.Value)> = if detail.is_empty() {
+                    [("status", string("green")), ("reason", .Null), ("previousAttempt", std.json.Value.from_i64(attempt))].to_vec()
+                } else {
+                    [("status", string("unmeasured")), ("reason", string("ci-unmeasured")), ("detail", string(detail))].to_vec()
+                }
+                called(mut lane, object(result), began, [("action", string("rerun")), ("head", string(ask.head)), ("run", string(id)), ("environmentSignature", string(failure.signature))].to_vec())
+                if !detail.is_empty() {
+                    return unmeasured(mut ci, detail)
+                }
+                reruns.push(Rerun { run: id, attempt, failed: jobs })
+            }
+            continue
+        }
+        if ask.repairs >= MAX_CI_REPAIRS { return stopped("ci-red", mut ci) }
+        let base_red: Option<Vec<(str, std.json.Value)>> = .None
+        for failure in failures {
+            let began = std.sys.Clock.now()
+            let result = compare(target, failure.check, failure.output.is_some(), failure.named.tests)
+            called(mut lane, object(compared_value(result)), began, [("action", string("base-comparison")), ("head", string(ask.head)), ("name", string(failure.check.name)), ("link", string(failure.check.link))].to_vec())
+            if result.reason != "ci-base-red" { continue }
+            same.push(failure.check.job.clone())
+            if base_red is .None {
+                let fields = ci.clone()
+                for (key, value) in compared_value(result) { crew.record_json.put(mut fields, key, value) }
+                crew.record_json.put(mut fields, "name", string(failure.check.name))
+                crew.record_json.put(mut fields, "link", string(failure.check.link))
+                base_red = .Some(fields)
+            }
+        }
+        if learns { learn(target, failures, same, lane.id, project, mut error) }
+        if base_red is .Some(fields) {
+            let red = fields.clone()
+            return stopped("ci-base-red", mut red)
+        }
+        if !confirmed(target) {
+            return unmeasured(mut ci, "PR head or target could not be reconfirmed")
+        }
+        let sent: Vec<std.json.Value> = []
+        for failure in failures {
+            let step = step_of(failure.check, job_of(target, failure.check))
+            let fields: Vec<(str, std.json.Value)> = [("name", string(failure.check.name)), ("link", string(failure.check.link)), ("failedStep", string(if step.is_empty() { "unavailable" } else { crew.lane_core.printable(step) })), ("failingTests", names(failure.named.tests)), ("failingFiles", names(failure.named.files))].to_vec()
+            if failure.output is .Some(_) {
+                fields.push(("outputTail", names(failure.named.tail)))
+            } else {
+                fields.push(("diagnostic", string("Failed log unavailable.")))
+            }
+            sent.push(object(fields))
+        }
+        return .Repair { checks: .List { items: sent.items } }
+    }
+    let none: Vec<(str, std.json.Value)> = [("status", string("unmeasured"))].to_vec()
+    stopped("ci-unmeasured", mut none)
+}
+
+fn learn(target: Target, failures: Vec<Failure>, same: Vec<str>, lane: str, project: str, mut error: str)
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, crew.run_pid.ProbeIo, crew.onboard_record.Publish } {
+    let now_ms = (std.sys.Clock.wall().ns / 1000000).to_u64().to_i64()
+    let rows: Vec<std.json.Value> = []
+    for failure in failures {
+        if same.contains(failure.check.job) { continue }
+        rows.push(observation(target, failure, lane, now_ms))
+    }
+    if crew.ci_learning.record_failures(project, rows) is .Some(why) { error = why }
+}

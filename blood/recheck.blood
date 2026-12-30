@@ -1,0 +1,310 @@
+/// A base that moves under a lane, after `crew/loop.mjs`: the symlinks a build may not add, the move
+/// of an uncommitted build onto a new base, and what a rebased commit shares with that base.
+namespace crew.recheck
+
+pub const MAX_RECHECKS: u64 = 3
+
+/// The changed worktree paths that are now symlinks, sorted. `.None` when Git cannot say. A modified
+/// or renamed entry alone may already have been a link, so only added and retyped ones count.
+pub fn links(at: crew.publish.Checkout) -> Option<Vec<str>>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let listed = crew.publish.command(at, ["status", "--porcelain=v1", "--untracked-files=all", "-z"])
+    if listed.status != "green" { return .None }
+    let out: Vec<str> = []
+    let source = false
+    for entry in listed.stdout.split("\0") {
+        // A rename or copy is followed by the path it came from.
+        if source {
+            source = false
+            continue
+        }
+        if entry.len() < 4 { continue }
+        let x = entry.byte(0)
+        let y = entry.byte(1)
+        if x == 'R' || x == 'C' { source = true }
+        if y == 'D' || !(x == 'T' || x == 'A' || x == '?' || y == 'T' || y == 'A' || y == '?') { continue }
+        let path = entry[3..entry.len()].clone()
+        try {
+            if std.sys.Fs.lstat("${at.cwd}/$path")?.kind == .Symlink { out.push(path) }
+        } catch {
+            // A path that is gone or cannot be read is not a link the build added.
+            std.sys.IoError { .. } => continue,
+        }
+    }
+    out.sort()
+    .Some(out)
+}
+
+/// The rows Node writes for one of its sub-stages.
+pub fn staged(mut lane: crew.lean_turn.Lane, name: str, result: std.json.Value) needs { std.sys.Fs, std.sys.Clock } {
+    let named: std.json.Value = .Str { value: name.clone() }
+    crew.lean_turn.row(mut lane, "stage-start", .Some(name.clone()), [])
+    crew.lean_turn.row(mut lane, "check", .Some(name.clone()), [("check", named), ("result", result.clone())].to_vec())
+    crew.lean_turn.row(mut lane, "stage-end", .Some(name.clone()), [("outcome", result.clone())].to_vec())
+}
+
+fn string(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+fn outcome(status: str, reason: str) -> Vec<(str, std.json.Value)> {
+    [("status", string(status)), ("reason", if reason.is_empty() { .Null } else { string(reason) })].to_vec()
+}
+
+/// A rebase onto `onto` as Node journals it: `crew finish` reads a green one's `head` and `onto`.
+pub fn rebase_result(rebased: crew.publish.Rebased) -> std.json.Value {
+    match rebased {
+        .Onto { head, onto: on } => {
+            let done = outcome("green", "")
+            done.push(("head", string(head)))
+            done.push(("onto", string(on)))
+            crew.record_json.object(done)
+        },
+        .Conflict { onto: on, conflicts } => {
+            let done = outcome("red", crew.r#loop.Stop.RebaseConflict.reason())
+            let named: Vec<std.json.Value> = []
+            for path in conflicts { named.push(string(path)) }
+            done.push(("onto", string(on)))
+            done.push(("conflicts", .List { items: named.items }))
+            crew.record_json.object(done)
+        },
+        .Refused { why, detail: said } => {
+            let done = outcome("red", why.reason())
+            done.push(("detail", string(said)))
+            crew.record_json.object(done)
+        },
+    }
+}
+
+pub enum Moved {
+    Onto { onto: str, follow_up: std.json.Value }
+    /// The rebase of the build, committed as `wip` when it is not empty, conflicts on these paths.
+    Conflict { wip: str, conflicts: Vec<str> }
+    Refused { why: crew.r#loop.Stop, observation: std.json.Value }
+}
+
+fn refused(why: crew.r#loop.Stop, fields: Vec<(str, std.json.Value)>) -> Moved {
+    .Refused { why, observation: crew.record_json.object(fields) }
+}
+
+fn detail(why: crew.r#loop.Stop, said: str) -> Moved {
+    refused(why, [("detail", string(said))].to_vec())
+}
+
+/// Uncommits a build that is now on `onto`. A base that holds it already leaves nothing to do, unless
+/// the builder is still `owed` a turn.
+pub fn landed(mut lane: crew.lean_turn.Lane, at: crew.publish.Checkout, head: str, onto: str, follow_up: std.json.Value, owed: bool) -> Moved
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    if head == onto && !owed { return refused(.NothingToCommit, [("head", string(head)), ("onto", string(onto))].to_vec()) }
+    let reset = crew.publish.command(at, ["reset", "--soft", onto.clone()])
+    staged(mut lane, "uncommit", crew.record_json.object(outcome(reset.status, reset.reason)))
+    if reset.status != "green" { return detail(.RunnerThrew, "the build could not be uncommitted") }
+    .Onto { onto: onto.clone(), follow_up: follow_up.clone() }
+}
+
+/// Before the snapshot: nothing may have been edited since a `predicted` tree was staged, and an
+/// added-then-deleted entry leaves the index. `.Some` is why the move cannot go on.
+fn settled(mut lane: crew.lean_turn.Lane, at: crew.publish.Checkout, predicted: str) -> Option<Moved>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let listed = crew.publish.command(at, ["status", "--porcelain=v1", "--untracked-files=all", "-z"])
+    if listed.status != "green" { return .Some(detail(.PathsUnmeasured, "the worktree status could not be read")) }
+    let dropped: Vec<str> = []
+    let edited = false
+    let source = false
+    for entry in listed.stdout.split("\0") {
+        if source {
+            source = false
+            continue
+        }
+        if entry.len() < 4 { continue }
+        let x = entry.byte(0)
+        if x == 'R' || x == 'C' { source = true }
+        if entry[0..2] == "AD" { dropped.push(entry[3..entry.len()].clone()) }
+        else if entry.byte(1) != ' ' { edited = true }
+    }
+    if !predicted.is_empty() {
+        let written = crew.publish.command(at, ["write-tree"])
+        if edited || written.stdout.trim() != predicted { return .Some(detail(.DirtyWorktree, "the worktree changed after the prediction")) }
+    }
+    if dropped.len() == 0 { return .None }
+    let args: Vec<str> = ["--literal-pathspecs", "rm", "--cached", "--quiet", "--ignore-unmatch", "--"].to_vec()
+    for path in dropped { args.push(path.clone()) }
+    let ran = crew.publish.command(at, args)
+    staged(mut lane, "base-unstage", crew.record_json.object(outcome(ran.status, ran.reason)))
+    if ran.status != "green" { return .Some(detail(.RunnerThrew, "an added-then-deleted entry could not be unstaged")) }
+    .None
+}
+
+/// `moveBuild`: commits the uncommitted build, rebases it on `onto` and uncommits it there. A rebase
+/// that fails leaves the build as it was, uncommitted. A conflict leaves it committed, for the
+/// builder's turn and then `landed` or `restore`. `predicted` is the staged tree a prediction read, empty on the refresh.
+pub fn move_build(mut lane: crew.lean_turn.Lane, at: crew.publish.Checkout, onto: str, predicted: str) -> Moved
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let unsettled = settled(mut lane, at, predicted)
+    if unsettled is .Some(why) { return why }
+    let added = crew.publish.git(at, ["add", "-A"].to_vec())
+    if added.status != "green" { return .Refused { why: .PathsUnmeasured, observation: crew.review.evidence(added) } }
+    let found_head = crew.publish.head(at)
+    let .Some(head) = found_head else { return detail(.RunnerThrew, "HEAD could not be read") }
+    let found_tree = crew.publish.snapshot(at)
+    let .Some(tree) = found_tree else { return detail(.PathsUnmeasured, "the worktree could not be read") }
+    let held = crew.publish.changed(at, tree)
+    let .Some(paths) = held else { return detail(.PathsUnmeasured, "the changed paths could not be read") }
+    let wip = ""
+    if paths.len() > 0 {
+        match crew.publish.commit(at, tree, head, "wip: crew pre-check base") {
+            .Commit { head } => {
+                wip = head.clone()
+                let done = outcome("green", "")
+                done.push(("head", string(head)))
+                staged(mut lane, "base-commit", crew.record_json.object(done))
+            },
+            .Refused { why, detail: said } => { return detail(why, said) },
+        }
+    }
+    let rebased = crew.publish.rebase_onto(at, .Some(onto.clone()))
+    staged(mut lane, "rebase", rebase_result(rebased))
+    match rebased {
+        .Onto { head, .. } => landed(mut lane, at, head, onto, .Null, false),
+        .Conflict { conflicts, .. } => .Conflict { wip, conflicts: conflicts.clone() },
+        .Refused { why, detail: said } => restore(mut lane, at, wip) ?? detail(why, said),
+    }
+}
+
+/// Uncommits a build still on its `wip` commit; a finished resolution is kept where it is.
+pub fn restore(mut lane: crew.lean_turn.Lane, at: crew.publish.Checkout, wip: str) -> Option<Moved>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    if wip.is_empty() || crew.publish.head(at) != .Some(wip.clone()) { return .None }
+    let restored = crew.publish.command(at, ["reset", "--soft", "$wip^"])
+    staged(mut lane, "uncommit", crew.record_json.object(outcome(restored.status, restored.reason)))
+    if restored.status != "green" { return .Some(detail(.RunnerThrew, "cleanup-unproven")) }
+    .None
+}
+
+/// The commit before `commit`, empty when Git cannot say.
+pub fn parent(at: crew.publish.Checkout, commit: str) -> str
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let found = crew.publish.command(at, ["rev-parse", "--verify", "--quiet", "$commit^"])
+    if found.status == "green" { found.stdout.trim().clone() } else { "" }
+}
+
+/// What a rebased lane shares with the base that moved under it.
+@derive(Copy)
+pub enum Scope {
+    Disjoint
+    Shared
+    Unmeasured
+}
+
+/// The paths between two commits, `.None` when the list cannot be trusted.
+fn paths(at: crew.publish.Checkout, from: str, to: str) -> Option<Vec<str>>
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    if from.is_empty() || to.is_empty() { return .None }
+    let diff = crew.publish.command(at, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-relative", "--ignore-submodules=none", "--name-only", "-z", from.clone(), to.clone(), "--"])
+    if diff.status != "green" || (!diff.stdout.is_empty() && !diff.stdout.ends_with("\0")) { return .None }
+    let out: Vec<str> = []
+    for name in diff.stdout.split("\0") {
+        // A replacement character may hide a different path.
+        if name.contains("\u{FFFD}") { return .None }
+        if !name.is_empty() { out.push(name.clone()) }
+    }
+    .Some(out)
+}
+
+/// The four commits a recheck compares: the build before and after its rebase, over both bases.
+pub struct Ends {
+    pub old_base: str
+    pub committed: str
+    pub onto: str
+    pub rebased: str
+}
+
+/// Disjoint only when the lane still changes the same paths and the base changed none of them.
+pub fn scope(at: crew.publish.Checkout, ends: Ends) -> Scope
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let first = paths(at, ends.old_base, ends.committed)
+    let second = paths(at, ends.onto, ends.rebased)
+    let third = paths(at, ends.old_base, ends.onto)
+    let .Some(before) = first else { return .Unmeasured }
+    let .Some(after) = second else { return .Unmeasured }
+    let .Some(base) = third else { return .Unmeasured }
+    if before.len() != after.len() { return .Shared }
+    for path in before { if !after.contains(path) || base.contains(path) { return .Shared } }
+    .Disjoint
+}
+
+const LOCK_FILES: [str; 12] = ["Cargo.lock", "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb", "go.sum", "poetry.lock", "uv.lock", "Gemfile.lock", "composer.lock"]
+
+/// The paths a shared scope shares, when the lane changes the same paths and they are all lock
+/// files; else `.None`.
+pub fn lock_shared(at: crew.publish.Checkout, ends: Ends) -> Option<(Vec<str>, Vec<str>)>
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let first = paths(at, ends.old_base, ends.committed)
+    let second = paths(at, ends.onto, ends.rebased)
+    let third = paths(at, ends.old_base, ends.onto)
+    let .Some(before) = first else { return .None }
+    let .Some(after) = second else { return .None }
+    let .Some(base) = third else { return .None }
+    if before.len() != after.len() { return .None }
+    let shared: Vec<str> = []
+    for path in before {
+        if !after.contains(path) { return .None }
+        if !base.contains(path) { continue }
+        let name = ""
+        for part in path.split("/") { name = part.clone() }
+        let lock = false
+        for i in 0..LOCK_FILES.len() { if LOCK_FILES[i] == name { lock = true } }
+        if !lock { return .None }
+        shared.push(path.clone())
+    }
+    if shared.len() == 0 { .None } else { .Some((shared, after.clone())) }
+}
+
+/// What a rebased lane must do before it may publish.
+@derive(Copy)
+pub enum Review {
+    Skipped
+    Scoped
+    Full
+    Fresh
+}
+
+@derive(Copy)
+pub struct Facts {
+    pub mechanical: bool
+    pub ci: bool
+    pub scope: Scope
+    pub head_changed: bool
+    pub rechecks: u64
+    pub resolved: bool
+    /// Only lock files are shared, and the project has fast checks.
+    pub lock_only: bool
+}
+
+@derive(Copy)
+pub struct Route {
+    /// The proof runs on the rebased commit.
+    pub prove: bool = false
+    pub suite: bool = false
+    pub fast: bool = false
+    pub review: Review = .Skipped
+    /// The build is uncommitted and checked again.
+    pub uncommit: bool = false
+    /// A `recheck-scope` row is written.
+    pub row: bool = false
+    /// The recheck this needs is one too many.
+    pub bound: bool = false
+}
+
+/// `crew/loop.mjs`'s choice after the publication rebase.
+pub fn route(facts: Facts) -> Route {
+    if !facts.head_changed { return Route {} }
+    if facts.mechanical { return Route { prove: true, suite: !facts.ci } }
+    if facts.scope is .Disjoint && !facts.resolved { return Route { prove: true, row: true } }
+    let spent = facts.rechecks >= MAX_RECHECKS
+    if facts.scope is .Shared && facts.lock_only && !facts.resolved && !spent {
+        return Route { prove: true, fast: true, review: .Scoped, row: true }
+    }
+    let review: Review = if facts.resolved { .Fresh } else if facts.scope is .Unmeasured { .Full } else { .Scoped }
+    Route { prove: true, suite: !facts.ci, review, uncommit: !spent, row: true, bound: spent }
+}

@@ -1,0 +1,339 @@
+/// Node's round bounds and lead consultation: who has a turn left, and what the lead decides when a
+/// seat has none or a builder cannot go on.
+namespace crew.lead
+
+/// Free builder turns and lead refunds, shared over the lane (ADR-055 §12).
+pub const MAX_PROGRESS_TURNS: u64 = 6
+
+/// What the lane has spent and heard. Plain data.
+pub struct Ledger {
+    pub planner: Bound = .{}
+    pub builder: Bound = .{}
+    pub reviewer: Bound = .{}
+    pub tech_lead: Bound = .{}
+    pub lead: Bound = .{}
+    pub has_lead: bool = false
+    /// Why the lead has no seat.
+    pub no_lead: str = ""
+    pub progressed: u64 = 0
+    /// The furthest phase entered: 0 build, 1 review, 2 recheck.
+    pub phase: u64 = 0
+    /// Set once the builder's last turn has earned its refund.
+    pub refunded: bool = false
+    /// Non-done returns seen, so that the same one twice stops the lane.
+    pub failures: Vec<str> = []
+    /// The must-fix items of the last consultation.
+    pub carried: Vec<str> = []
+    /// The lead's bounces to the builder, newest first.
+    pub rulings: Vec<str> = []
+    /// The last lead return.
+    pub ruled: std.json.Value = .Null
+}
+
+/// The logical turns of a seat: taken and allowed.
+@derive(Copy)
+pub struct Bound {
+    pub used: u64 = 0
+    pub cap: u64 = 2
+}
+
+pub fn Bound.spent(b: Bound) -> bool {
+    b.used >= b.cap
+}
+
+/// One more turn, widening the bound only when it is spent.
+fn Bound.grant(mut b: Bound) {
+    if b.cap < b.used + 1 { b.cap = b.used + 1 }
+}
+
+pub fn Ledger.bound(l: Ledger, role: str) -> Bound {
+    match role {
+        "planner" => l.planner,
+        "builder" => l.builder,
+        "reviewer" => l.reviewer,
+        "tech-lead" => l.tech_lead,
+        _ => l.lead,
+    }
+}
+
+pub fn Ledger.set(mut l: Ledger, role: str, b: Bound) {
+    match role {
+        "planner" => { l.planner = b },
+        "builder" => { l.builder = b },
+        "reviewer" => { l.reviewer = b },
+        "tech-lead" => { l.tech_lead = b },
+        _ => { l.lead = b },
+    }
+}
+
+pub fn Ledger.take(mut l: Ledger, role: str) {
+    let b = l.bound(role)
+    b.used += 1
+    l.set(role, b)
+}
+
+pub fn Ledger.grant(mut l: Ledger, role: str) {
+    let b = l.bound(role)
+    b.grant()
+    l.set(role, b)
+}
+
+/// Enters a later phase of the lane, which gives the lead its rounds back once.
+pub fn Ledger.enter(mut l: Ledger, phase: u64) {
+    if phase <= l.phase { return }
+    l.phase = phase
+    l.lead.used = 0
+}
+
+/// Whether this role already gave this return.
+pub fn Ledger.repeats(mut l: Ledger, role: str, envelope: std.json.Value) -> bool {
+    let seen = "$role\0${text(envelope, "status")}\0${std.json.encode(at(envelope, "details"))}"
+    if l.failures.contains(seen) { return true }
+    l.failures.push(seen)
+    false
+}
+
+/// What a builder that is not finished and names no plan gap hears next.
+pub const CONTINUE: str = "Your insufficient names no plan gap in details.gap and your turn changed the worktree: continue the same plan until its tasks are done, or return insufficient naming the gap in details.gap."
+
+fn at(v: std.json.Value, key: str) -> std.json.Value {
+    crew.seat_value.at(v, key)
+}
+
+fn text(v: std.json.Value, key: str) -> str {
+    crew.lane_core.text(v, key) ?? ""
+}
+
+fn string(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+fn object(fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    crew.record_json.object(fields)
+}
+
+fn list(items: Vec<std.json.Value>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for item in items { out.push(item.clone()) }
+    .List { items: out.items }
+}
+
+pub fn item(id: str, summary: str) -> std.json.Value {
+    object([("id", string(id)), ("summary", string(summary))].to_vec())
+}
+
+fn ahead(first: std.json.Value, items: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = [first.clone()].to_vec()
+    for one in items { out.push(one.clone()) }
+    out
+}
+
+pub fn question_item() -> std.json.Value {
+    item("escalate-no-question", "Name the decision needed from the operator in details.question.")
+}
+
+/// The rulings as items of a builder's feedback, and as the `lead-rulings` row lists them.
+pub fn ruling_items(l: Ledger) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for summary in l.rulings { out.push(item("lead-bounce", summary)) }
+    out
+}
+
+/// The build stage the lane is in, which these rows name, or `.None` outside one.
+pub fn building(lane: crew.lean_turn.Lane) -> Option<str> {
+    if lane.stage == .Some("build") || lane.stage == .Some("suite-repair") { lane.stage.clone() } else { .None }
+}
+
+/// Forgets the rulings, as a revised plan or a discarded build does.
+pub fn clear_rulings(mut lane: crew.lean_turn.Lane, mut l: Ledger) needs { std.sys.Fs, std.sys.Clock } {
+    if l.rulings.len() == 0 { return }
+    l.rulings = []
+    crew.lean_turn.row(mut lane, "lead-rulings", building(lane), [("rulings", list([]))].to_vec())
+}
+
+/// The evidence of a seat that could not go on: the role, why, and its held return.
+pub struct Held {
+    pub role: str
+    pub reason: str
+    pub envelope: std.json.Value = .Null
+    /// That seat's last return, which the lead reads when nothing is held.
+    pub last: std.json.Value = .Null
+    /// The last findings of the two reviews, which say who owns an open must-fix.
+    pub reviewer: Vec<std.json.Value> = []
+    pub tech: Vec<std.json.Value> = []
+    /// The builder owes an answer for every outward item, which no held return gives.
+    pub owes: bool = false
+}
+
+fn among(all: Vec<std.json.Value>, one: std.json.Value) -> bool {
+    let wanted = std.json.encode(one)
+    for other in all { if std.json.encode(other) == wanted { return true } }
+    false
+}
+
+pub enum Consulted {
+    /// The builder's held return stands.
+    Accept
+    /// One more turn for `target`, with what the lead said.
+    Bounce { target: str, summary: str }
+    Halt { why: crew.r#loop.Stop, observation: std.json.Value }
+}
+
+fn halt(why: crew.r#loop.Stop, observation: std.json.Value) -> Consulted {
+    .Halt { why, observation: observation.clone() }
+}
+
+fn about(held: Held, more: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let out: Vec<(str, std.json.Value)> = [("role", string(held.role)), ("reason", string(held.reason)), ("envelope", held.envelope.clone())].to_vec()
+    for (key, value) in more { out.push((key.clone(), value.clone())) }
+    object(out)
+}
+
+fn stopped(reason: str) -> Vec<(str, std.json.Value)> {
+    [("outcome", object([("status", string("stopped")), ("reason", string(reason))].to_vec()))].to_vec()
+}
+
+/// Node's evidence of a return given twice.
+pub fn repeated(role: str, envelope: std.json.Value) -> std.json.Value {
+    object([("role", string(role)), ("status", at(envelope, "status")), ("details", at(envelope, "details"))].to_vec())
+}
+
+/// The blocker a spent lead bound names.
+fn blocked(l: Ledger, held: Held, open: Vec<std.json.Value>) -> std.json.Value {
+    let findings: Vec<str> = []
+    for one in open {
+        let said = text(one, "summary")
+        if !said.is_empty() { findings.push(said) }
+    }
+    let current = text(held.envelope, "summary")
+    let envelope = if held.envelope.is_null() { held.last.clone() } else { held.envelope.clone() }
+    let returned = text(envelope, "summary")
+    let blocker = if !current.is_empty() { current } else if !findings.is_empty() { std.text.join(findings, "; ") } else if !returned.is_empty() { "last return: $returned" } else { "no envelope" }
+    let decision = text(at(l.ruled, "details"), "decision")
+    let earlier = if decision.is_empty() { "" } else { " Earlier lead decision: $decision ${text(at(l.ruled, "details"), "target")} ${text(l.ruled, "summary")}." }
+    let question = "How should ${held.role} resolve ${held.reason}: $blocker?$earlier".replace("\n", " ")
+    object([("role", string(held.role)), ("reason", string(held.reason)), ("envelope", envelope), ("feedback", list(open)), ("lead", l.ruled.clone()), ("bound", string("lead")), ("question", string(question))].to_vec())
+}
+
+/// Asks the lead about `held`, inside the seat's round. `open` is what that seat was told.
+pub fn consult(mut lane: crew.lean_turn.Lane, mut l: Ledger, held: Held, open: Vec<std.json.Value>, progressed: bool, plan_path: str) -> Consulted
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
+fails { std.sys.IoError, crew.lean_turn.Unseated } {
+    if !l.has_lead {
+        let why: Vec<(str, std.json.Value)> = []
+        if !l.no_lead.is_empty() { why.push(("error", string(l.no_lead))) }
+        return halt(.LeadUnavailable, about(held, why))
+    }
+    let must: Vec<str> = []
+    for one in open {
+        if text(one, "severity") != "must-fix" { continue }
+        let owner = if among(held.tech, one) { "tech-lead" } else if among(held.reviewer, one) { "reviewer" } else { "loop" }
+        must.push("$owner\0${text(one, "id")}")
+    }
+    let carried = false
+    for key in must { if l.carried.contains(key) { carried = true } }
+    l.carried = must
+    let feedback: Vec<std.json.Value> = []
+    for one in open { feedback.push(one.clone()) }
+    // An escalation without a question is asked again inside the same lead stage.
+    let again: Option<std.json.Value> = .None
+    loop {
+        if again is .None { crew.lean_turn.row(mut lane, "stage-start", .Some("lead"), []) }
+        if l.lead.spent() {
+            crew.lean_turn.row(mut lane, "stage-end", .Some("lead"), stopped("lead-escalated"))
+            lane.stage = .Some("lead")
+            return halt(.LeadEscalated, blocked(l, held, feedback))
+        }
+        let last = l.lead.used + 1 >= l.lead.cap
+        l.lead.used += 1
+        let targets: Vec<std.json.Value> = [string("builder"), string("planner")].to_vec()
+        let asked = object([("role", string(held.role)), ("reason", string(held.reason)), ("envelope", if held.envelope.is_null() { held.last.clone() } else { held.envelope.clone() }), ("held", held.envelope.clone()), ("feedback", list(feedback)), ("last", .Bool { value: last }), ("targets", list(targets))].to_vec())
+        let given: Vec<std.json.Value> = [asked].to_vec()
+        if again is .Some(first) { given = ahead(first, given) }
+        again = .None
+        let request = object([("brief", string(text(lane.spec, "brief"))), ("planPath", string(plan_path)), ("feedback", list(given))].to_vec())
+        let got = crew.lean_turn.turn(mut lane, "lead", "lead", request, .None)?
+        let refused = if got.stop == .Some(crew.r#loop.Stop.AuthenticationFailed) { "authentication_failed" } else { "lead-refused" }
+        if got.stop is .Some(_) || got.envelope is .None { crew.lean_turn.row(mut lane, "stage-end", .Some("lead"), stopped(refused)) }
+        if got.stop is .Some(why) {
+            lane.stage = .Some("lead")
+            return halt(if why == .AuthenticationFailed { why } else { .LeadRefused }, got.observation)
+        }
+        let .Some(envelope) = got.envelope else { return halt(.LeadRefused, about(held, [])) }
+        l.ruled = envelope.clone()
+        let details = at(envelope, "details")
+        let decision = text(details, "decision")
+        let question = text(details, "question")
+        // Only a done return is asked again; any other one escalates with what it said.
+        let unasked = text(envelope, "status") == "done" && decision == "escalate" && crew.readgate.trim_space(question).is_empty()
+        if (text(envelope, "status") != "done" || unasked) && l.repeats("lead", envelope) {
+            crew.lean_turn.row(mut lane, "stage-end", .Some("lead"), stopped("no-progress"))
+            lane.stage = .Some("lead")
+            return halt(.NoProgress, repeated("lead", envelope))
+        }
+        if unasked {
+            again = .Some(question_item())
+            continue
+        }
+        crew.lean_turn.row(mut lane, "stage-end", .Some("lead"), [("outcome", object([("envelope", envelope.clone())].to_vec()))].to_vec())
+        let said = crew.lane_core.text(details, "instructions") ?? text(envelope, "summary")
+        if decision == "escalate" { return halt(.LeadEscalated, about(held, [("lead", envelope.clone()), ("question", string(if crew.readgate.trim_space(question).is_empty() { text(envelope, "summary") } else { question }))].to_vec())) }
+        if decision == "accept" {
+            if held.envelope.is_null() || held.role != "builder" { return .Bounce { target: held.role.clone(), summary: said } }
+            if held.owes {
+                feedback = ahead(item("accept-owes-answers", "This batch owes an answer for every outward item and only a done return with all of them completes it: bounce to a permitted target, or escalate with a question."), feedback)
+                continue
+            }
+            if held.reason == "insufficient" {
+                feedback = ahead(item("accept-insufficient", "Route the builder insufficient to builder or planner, or escalate with a question."), feedback)
+                continue
+            }
+            // A mechanical lane has no plan or review to carry an unfinished build.
+            if lane.tier == "mechanical" && text(held.envelope, "status") != "done" {
+                let asked = at(at(held.envelope, "details"), "question")
+                return halt(.SeatEscalated, about(held, [("question", asked), ("lead", string(said))].to_vec()))
+            }
+            return .Accept
+        }
+        if decision != "bounce" { return halt(.LeadRefused, about(held, [("lead", envelope.clone())].to_vec())) }
+        let target = text(details, "target")
+        if target == "builder" && held.role == "builder" && progressed && !(held.reason == "round-bound" && carried) && l.progressed < MAX_PROGRESS_TURNS {
+            l.lead.used -= 1
+            l.progressed += 1
+            l.refunded = true
+            let refund: Vec<(str, std.json.Value)> = []
+            if !held.envelope.is_null() { refund.push(("id", at(held.envelope, "id"))) }
+            refund.push(("progressTurns", std.json.Value.from_u64(l.progressed)))
+            crew.lean_turn.row(mut lane, "lead-bound-refund", building(lane), refund)
+        }
+        return .Bounce { target, summary: said }
+    }
+    halt(.RunnerThrew, .Null)
+}
+
+/// What a bounce does to the bounced seat: a builder keeps it as a ruling, any other seat hears it
+/// ahead of `given`, and each gets one more turn. A planner bounce is replanned by the caller.
+pub fn bounce(mut lane: crew.lean_turn.Lane, mut l: Ledger, role: str, summary: str, given: Vec<std.json.Value>) -> Vec<std.json.Value>
+needs { std.sys.Fs, std.sys.Clock } {
+    let out: Vec<std.json.Value> = []
+    for one in given { out.push(one.clone()) }
+    if role == "builder" {
+        let rulings: Vec<str> = [summary.clone()].to_vec()
+        for one in l.rulings { rulings.push(one.clone()) }
+        l.rulings = rulings
+        crew.lean_turn.row(mut lane, "lead-rulings", building(lane), [("rulings", list(ruling_items(l)))].to_vec())
+    } else {
+        out = ahead(item("lead-bounce", summary), out)
+    }
+    widen(mut l, role)
+    out
+}
+
+/// One more turn for `role`, and for a builder one more for each review of it.
+pub fn widen(mut l: Ledger, role: str) {
+    l.grant(role)
+    if role == "builder" {
+        l.grant("reviewer")
+        l.grant("tech-lead")
+    }
+}

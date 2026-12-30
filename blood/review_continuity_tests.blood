@@ -1,0 +1,48 @@
+namespace crew.review_continuity
+
+test "continuity is measured over a rebased lane, and an unusable snapshot falls back to a full review" {
+    provide { std.sys.Host } { provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let root = std.test.TempDir.path(dir).clone()
+        std.sys.write_text("$root/setup.sh", "set -e\ncd \"$$1\"\nexport GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid\ngit init -q -b main work && cd work && git config core.filemode true && mkdir lib cli\nprintf 'header\\nold\\nspacer\\nlast\\n' > lib/a.mjs; echo old > cli/b.mjs; printf '\\0old' > cli/bytes.bin; echo '#!/bin/sh' > lib/tool.sh; echo obsolete > lib/deleted.test.mjs\ngit add . && git commit -qm base && git rev-parse HEAD | tr -d '\\n' > ../base\ngit switch -qc old-lane\nprintf 'header\\nkept\\nspacer\\nlast\\n' > lib/a.mjs; printf 'the\\nlarge\\nlane\\npatch\\n' > cli/b.mjs; rm lib/deleted.test.mjs\ngit add -A && git commit -qm reviewed && git rev-parse 'HEAD^{tree}' | tr -d '\\n' > ../old\ngit switch -q main\nprintf 'upstream\\nheader\\nold\\nspacer\\nlast\\n' > lib/a.mjs; echo 'base only' > upstream.txt; rm lib/deleted.test.mjs\ngit add -A && git commit -qm 'new base' && git rev-parse HEAD | tr -d '\\n' > ../onto\ngit switch -qc new-lane\nprintf 'upstream\\nheader\\nkept\\nspacer\\nresolved\\n' > lib/a.mjs; printf 'the\\nlarge\\nlane\\npatch\\nextra\\n' > cli/b.mjs; printf '\\0new' > cli/bytes.bin; chmod 755 lib/tool.sh\ngit add -A && git commit -qm resolved && git rev-parse 'HEAD^{tree}' | tr -d '\\n' > ../tree\n")?
+        let setup = std.sys.command("sh")
+        for arg in ["$root/setup.sh", "$root"] { std.sys.arg(mut setup, arg) }
+        assert std.sys.Process.run_status(setup)?.stderr == ""
+        let base = std.sys.Fs.read_text("$root/base")?
+        let old = std.sys.Fs.read_text("$root/old")?
+        let onto = std.sys.Fs.read_text("$root/onto")?
+        let tree = std.sys.Fs.read_text("$root/tree")?
+        let at = crew.publish.Checkout { cwd: "$root/work", task_dir: root.clone(), branch: "new-lane", base: "main" }
+        let current = Snapshot { base: onto.clone(), tree: tree.clone() }
+
+        let measured = measure(at, .Some(Snapshot { base: base.clone(), tree: old.clone() }), current)
+        let said = std.json.encode(measured.continuity)
+        assert said.contains("\"scope\":\"continuity\"") && said.contains("\"baseCommits\":[\"$onto\"]")
+        assert measured.paths.is_some()
+        let lines: Vec<str> = []
+        if measured.paths is .Some(stats) { for s in stats { lines.push("${s.path} ${s.added} ${s.deleted}") } }
+        lines.sort()
+        assert lines == ["cli/b.mjs 1 0", "cli/bytes.bin 0 0", "lib/a.mjs 1 1", "lib/deleted.test.mjs 0 1", "lib/tool.sh 0 0"].to_vec()
+
+        let none = measure(at, .None, current)
+        assert std.json.encode(none.continuity).contains("\"reason\":\"no-snapshot\"")
+        assert none.paths.is_none()
+        let gone = measure(at, .Some(Snapshot { base: base.clone(), tree: "0000000000000000000000000000000000000000" }), current)
+        assert std.json.encode(gone.continuity).contains("\"reason\":\"object-unreadable\"")
+        let blob = measure(at, .Some(Snapshot { base: base.clone(), tree: base.clone() }), current)
+        assert std.json.encode(blob.continuity).contains("\"reason\":\"object-unreadable\"")
+
+        // A comparison Git cannot make, or one it answers short, falls back and keeps the evidence.
+        for (name, answer) in [("failed", "exit 1"), ("short", "printf '1\\t1\\tlib/a.mjs'; exit 0")] {
+            std.sys.write_text("$root/$name", "#!/bin/sh\ncase \"$$*\" in *--raw*) $answer;; esac\nexec git \"$$@\"\n")?
+            let chmod = std.sys.command("chmod")
+            for arg in ["755", "$root/$name"] { std.sys.arg(mut chmod, arg) }
+            assert std.sys.Process.run_status(chmod)?.stderr == ""
+            let doubled = crew.publish.Checkout { cwd: "$root/work", task_dir: root.clone(), branch: "new-lane", base: "main", git: "$root/$name" }
+            let fallen = measure(doubled, .Some(Snapshot { base: base.clone(), tree: old.clone() }), current)
+            assert std.json.encode(fallen.continuity).contains("\"reason\":\"comparison-unmeasured\"")
+            assert fallen.paths.is_none()
+        }
+    } }
+}

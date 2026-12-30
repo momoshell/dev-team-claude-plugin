@@ -1556,6 +1556,12 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
 /// Takes the lane commit off the build again, which then sits uncommitted on its base.
 fn uncommit(mut run: Run) -> Option<crew.r#loop.Event>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    // On another branch, one a check switched to, the reset would move that branch and not the lane's.
+    let on = crew.publish.command(run.checkout, ["symbolic-ref", "--short", "HEAD"])
+    if on.status != "green" || on.stdout.trim() != run.checkout.branch {
+        run.observation = dirtied(run.checkout)
+        return .Some(failed(.DirtyWorktree))
+    }
     let reset = crew.publish.command(run.checkout, ["reset", "--soft", run.base.clone()])
     crew.recheck.staged(mut run.lane, run.checkout, "uncommit", measured_run(reset))
     if reset.status != "green" { return .Some(could_not(mut run, "git reset --soft failed: ${reset.reason} ${reset.stderr.trim()}", .RunnerThrew)) }

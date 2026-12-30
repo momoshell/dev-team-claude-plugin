@@ -151,12 +151,10 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
     let own = ""
     for n in 0..100 {
         let dir = "${at.task_dir}/.publish-index.$n"
-        try {
-            std.sys.Fs.create_dir_mode(dir, 0o700)?
+        let made = try { std.sys.Fs.create_dir_mode(dir, 0o700)?; true } catch { std.sys.IoError { .. } => false }
+        if made {
             own = dir
             break
-        } catch {
-            std.sys.IoError { .. } => {},
         }
     }
     if own.is_empty() { return .None }

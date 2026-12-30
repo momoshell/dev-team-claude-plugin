@@ -521,7 +521,7 @@ for (const [project, reason] of whole ? [[undefined, 'not-onboarded'], [unstampe
 if (!part) {
   const failed = []
   await Promise.all(['1', '2', '3', '4'].map((name) => new Promise((done) => {
-    execFile(process.execPath, [fileURLToPath(import.meta.url), crew, scratch, asked ?? ''], { maxBuffer: 1 << 26, env: { ...process.env, WORLD_WORKER: name } }, (error, out, err) => { if (error) failed.push(out + err); done() })
+    execFile(process.execPath, [fileURLToPath(import.meta.url), crew, scratch, asked ?? ''], { maxBuffer: 1 << 26, env: { ...process.env, WORLD_WORKER: name } }, (error, out, err) => { if (error) failed.push(out + err); else for (const line of out.split('\n')) if (line.startsWith('not measured')) console.log(line); done() })
   })))
   if (wanted !== undefined && !existsSync(join(scratch, 'claim-0'))) failed.push(`no scenario for case '${wanted}'`)
   if (failed.length) console.error(failed.join('\n'))
@@ -1660,6 +1660,27 @@ exec '${shim}-late' "$@"
   assert.deepEqual(got, wanted, `republish-${name}:\nBLOOD ${context}\nNODE ${nodes}`)
   // A replaced head went out under a lease on the old one.
   if (got.replaced && name !== 'head-raced') assert.match(got.pushes.join('\n'), /--force-with-lease=\S*OLD/, name)
+}
+
+// A check that leaves the checkout on a new branch at the lane's own commit: that branch is not reset.
+// Node resets it. The first case switches in a red suite, the second in a fast check after the base went back.
+if (mine('republish')) for (const [name, mode, file, more] of [
+  ['red-suite', 'republish-conflict', 'a.txt', { suite: { command: 'sh', args: ['../switch.sh'] } }],
+  ['fast-check', 'republish-clean', 'b.txt', { fastChecks: ['sh ../fast.sh'], suite: { command: 'sh', args: ['../back.sh'] } }],
+]) {
+  const lane = world(mode, `republish-branch-${name}`)
+  if (name === 'fast-check') moveBase(lane, 'seeded.txt')
+  const first = lane.lean()
+  assert.equal(first.status, 0, `${name}: ${first.stdout}`)
+  moveBase(lane, file)
+  writeFileSync(join(lane.root, 'switch.sh'), 'git switch -q -c side && git rev-parse side > ../side && exit 1\n')
+  writeFileSync(join(lane.root, 'fast.sh'), 'touch made.txt; [ ! -e ../went ] || { git switch -q -c side && git rev-parse side > ../side && touch extra.txt; }\n')
+  writeFileSync(join(lane.root, 'back.sh'), `'${REAL_GIT}' push -q -f origin origin/trunk~2:refs/heads/trunk && touch ../went\n`)
+  writeFileSync(join(lane.root, 'down'), '')
+  writeFileSync(join(lane.task, 'lean.json'), JSON.stringify({ ...lane.spec, ...suite('green'), ...more }))
+  const ran = lane.lean(nodeVerb(lane, ['lane', '--rebase']))
+  assert.equal(JSON.parse(ran.stdout.trim().split('\n').at(-1)).reason, 'dirty-worktree', `${name}: ${ran.stdout}`)
+  assert.equal(lane.git(lane.work, 'rev-parse', 'side'), readFileSync(join(lane.root, 'side'), 'utf8').trim(), name)
 }
 
 // A carried body seed Node's verb cannot write is refused by both loops, before any seat.

@@ -39,12 +39,12 @@ const PIN = '0.0.26'
 const manifest = (pin) => `package {\n    name: "crew",\n    toolchain: "${pin}",\n}\n`
 
 /// A seed repository, its bare `origin` and a home on `stable` cloned from it.
-function world(name, files = { README: 'one\n' }) {
+function world(name, files = { README: 'one\n' }, format = 'sha1') {
   const root = join(scratch, name)
   const [seed, origin, home, user, bin] = ['seed', 'origin.git', 'home', 'user', 'bin'].map((part) => join(root, part))
   mkdirSync(seed, { recursive: true })
   mkdirSync(user)
-  git(seed, 'init', '-q', '-b', 'main')
+  git(seed, 'init', '-q', '-b', 'main', `--object-format=${format}`)
   put(seed, files)
   git(seed, 'add', '-A')
   git(seed, 'commit', '-qm', 'one')
@@ -352,6 +352,15 @@ function install() {
     git(w.home, 'rm', '-rq', '--cached', '.')
     git(w.home, 'reset', '-q', '--hard')
   }
+  // Nor do the commit's own attributes change them.
+  for (const [attribute, text] of [['text eol=crlf', 'committed\n'], ['ident', '$Id$ committed\n'], ['working-tree-encoding=ISO-8859-1', 'committed \u00e9\n']]) {
+    const latin = attribute.startsWith('working')
+    w.push({ 'blood/.gitattributes': `new ${attribute}\n`, 'blood/new': Buffer.from(text, latin ? 'latin1' : 'utf8') })
+    out = run(binary, ['update'], w)
+    assert.equal(out.status, 0, `${attribute}: ${out.stderr}`)
+    assert.equal(seen(), listed.replace('committed\n', text), attribute)
+  }
+  w.push({ 'blood/.gitattributes': '', 'blood/new': 'committed\n' })
   // Nor does a hook of the user's run for the export.
   git(w.home, 'config', 'core.hooksPath', dirname(hook))
   w.push({ 'blood/other': 'hooks\n' })
@@ -374,6 +383,27 @@ function install() {
   assert.equal(w.head(), git(w.seed, 'rev-parse', 'HEAD'))
   assert.equal(seen(), listed)
   assert.equal(record(), `${w.head()} ${hash()}\n`)
+
+  // A home whose objects are named by SHA-256 is built and recorded as any other.
+  const wide = world('sha256', { 'blood/package.blood': manifest(PIN), 'blood/new': 'wide\n' }, 'sha256')
+  out = run(binary, ['update'], wide)
+  assert.equal(out.status, 0, out.stderr)
+  assert.ok(readFileSync(join(wide.home, 'bin/crew.commit'), 'utf8').startsWith(`${wide.head()} `))
+  assert.ok(readFileSync(wide.env.SEEN, 'utf8').endsWith('wide\n'))
+
+  // A pipe where the record or the binary should be is not waited on.
+  for (const name of ['crew.commit', 'crew']) {
+    const path = join(wide.home, 'bin', name)
+    const kept = readFileSync(path)
+    rmSync(path)
+    assert.equal(spawnSync('mkfifo', [path]).status, 0)
+    const asked = spawnSync(binary, ['where'], { env: wide.env, encoding: 'utf8', timeout: 20000 })
+    assert.equal(asked.status, 0, `where waited on ${name}`)
+    assert.ok(asked.stdout.endsWith('bin/crew commit not recorded\n'), asked.stdout)
+    rmSync(path)
+    writeFileSync(path, kept)
+    chmodSync(path, 0o755)
+  }
 
   // An installed binary that no longer runs is built again, though its record is right.
   writeFileSync(built, '#!/bin/sh\nexit 1\n')

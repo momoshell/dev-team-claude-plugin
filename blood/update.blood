@@ -150,9 +150,14 @@ pub fn crew_home(host: Host) -> str needs { std.sys.Fs } fails { Stopped } {
     }
 }
 
+/// The bytes of the regular file `path` leads to; anything else is an error, never a wait.
+fn file_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read_regular_bounded_nofollow(canonical(path), 1073741824)?.view_of().to_vec()
+}
+
 fn hash_of(path: str) -> Option<str> needs { std.sys.Fs } {
     try {
-        .Some(crew.readgate.sha256_hex(std.sys.Fs.read(path)?.view_of()))
+        .Some(crew.readgate.sha256_hex(file_bytes(path)?))
     } catch {
         std.sys.IoError { .. } => .None,
     }
@@ -160,9 +165,8 @@ fn hash_of(path: str) -> Option<str> needs { std.sys.Fs } {
 
 /// The commit the binary at `binary` was built from: the one recorded for exactly its bytes.
 fn built_from(binary: str) -> Option<str> needs { std.sys.Fs } {
-    let record = try { std.sys.Fs.read_text("$binary.commit")? } catch {
+    let record = try { std.sys.decode_utf8_lossy(file_bytes("$binary.commit")?) } catch {
         std.sys.IoError { .. } => return .None,
-        std.Malformed { .. } => return .None,
     }
     let parts = "${record.trim()}".split(" ")
     if parts.len() != 2 || !crew.published_points.valid_oid(parts[0]) || hash_of(binary) != .Some(parts[1].clone()) { return .None }
@@ -589,9 +593,9 @@ fn fresh(stem: str, target: Option<str>) -> str needs { std.sys.Fs } fails { std
 }
 
 /// Writes the files of `commit:blood` under `folder/src` as they are committed. A Git folder of
-/// this run's own shares only the home's objects, and no setting or attribute of the home, the
-/// user or the system is read, so none of those can change what is compiled. The objects are
-/// trusted: Git does not check one against its name when it reads it.
+/// this run's own shares only the home's objects and reads no setting or attribute of the home, the
+/// user or the system. Its own attributes, which outrank those in the commit, turn every conversion
+/// off. The objects are trusted: Git does not check one against its name when it reads it.
 fn export(host: Host, home: str, commit: str, folder: str)
 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Stopped, std.sys.IoError } {
     let src = "$folder/src"
@@ -600,10 +604,13 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Stoppe
         ("HOME", folder.clone()), ("XDG_CONFIG_HOME", folder.clone()),
         ("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_ATTR_NOSYSTEM", "1"),
         ("GIT_DIR", "$folder/git"), ("GIT_WORK_TREE", src.clone()), ("GIT_OBJECT_DIRECTORY", objects),
+        ("GIT_DEFAULT_HASH", git(host, home, ["rev-parse", "--show-object-format"].to_vec())?),
     ].to_vec()
     if crew.claude.env_of(host.env, "PATH") is .Some(path) { env.push(("PATH", path.clone())) }
     let own = Host { env, cwd: host.cwd.clone(), program: host.program.clone(), budgets: host.budgets }
     std.sys.Fs.create_dir_mode(src, 0o700)?
+    std.sys.Fs.make_dir_all("$folder/git/info")?
+    std.sys.write_text("$folder/git/info/attributes", "* -text -ident !filter !working-tree-encoding\n")?
     for step in [["init", "--quiet", "--template="].to_vec(), ["read-tree", "$commit:blood"].to_vec(), ["checkout-index", "-a"].to_vec()] {
         let args: Vec<str> = []
         for arg in step { args.push(arg.clone()) }

@@ -39,6 +39,8 @@ pub enum Stop {
     Timeout, SpawnError, CleanupUnproven, OutputLimit, Signalled, Cancelled, InvalidInput, ExitNonzero,
     ProofTimeout, BaseBuildUnmeasured, BaseReportMalformed, SetupFailed, InvalidProjectConfig, NotOnboarded,
     SuiteLockTimeout, SuiteLockUnavailable, RedAfterEnvironmentRerun, RedAfterSleep, LaneOverlap,
+    /// A publication that does not sit on its recorded base.
+    InvalidRemoteData,
     /// `crew pause` asked for it, before the stage the state names.
     Paused,
 }
@@ -62,6 +64,7 @@ pub fn Stop.reason(why: Stop) -> str {
         .PrFailed => "pr-unmeasured",
         .RunnerThrew => "runner-threw",
         .Paused => "paused",
+        .InvalidRemoteData => "invalid-remote-data",
         .RedAfterSleep => "red-after-sleep-rerun",
         .NothingToCommit => "nothing-to-commit",
         .ProofUnproven => "proof-unproven",
@@ -156,7 +159,7 @@ fn turn_stops(more: Vec<Stop>) -> Vec<Stop> {
 }
 
 fn recheck_stops() -> Vec<Stop> {
-    let out = suite_stops([.RecheckBound, .NothingToCommit, .ProofUnproven, .BaseRed, .DirtyWorktree, .RunnerThrew])
+    let out = suite_stops([.RecheckBound, .NothingToCommit, .ProofUnproven, .BaseRed, .DirtyWorktree, .PathsUnmeasured, .RunnerThrew])
     for stop in proof_stops() { out.push(stop) }
     out
 }
@@ -174,7 +177,8 @@ pub fn table() -> Vec<Row> {
     [
         row(.Plan, "plan", .Some(.BaseFetch), .None, seat_stops([.LaneOverlap])),
         row(.BaseFetch, "fetch", .Some(.BaseRebase), .None, [.FetchFailed, .RunnerThrew]),
-        row(.BaseRebase, "rebase", .Some(.Build), .None, [.FetchFailed, .RebaseConflict, .DirtyWorktree, .RunnerThrew]),
+        // Regenerating a conflict may stop with its command's own reason.
+        row(.BaseRebase, "rebase", .Some(.Build), .None, [.FetchFailed, .RebaseConflict, .DirtyWorktree, .PathsUnmeasured, .RunnerThrew, .ExitNonzero, .Timeout, .SpawnError, .CleanupUnproven, .OutputLimit, .Signalled, .Cancelled]),
         row(.Build, "build", .Some(.Refresh), .Some(.Build), turn_stops([])),
         moving(.Refresh, "refresh", .Some(.FastCheck), .Some(.Build), .None, on_move),
         row(.FastCheck, "fast-check", .Some(.Proof), .Some(.Build), [.BaseRed, .NoProgress, .CleanupUnproven, .RunnerThrew]),
@@ -191,6 +195,70 @@ pub fn table() -> Vec<Row> {
         row(.Publish, "publish", .Some(.Ci), .None, [.PushFailed, .PrFailed, .DirtyWorktree, .RunnerThrew]),
         moving(.Ci, "ci", .None, .None, .Some(.Build), [.CiRed, .CiTimeout, .CiUnmeasured, .CiNoRequiredChecks, .CiBaseRed, .RedAfterEnvironmentRerun, .DirtyWorktree, .RunnerThrew]),
     ]
+}
+
+/// The table of a finish of a held build: its review comes before its suite, and nothing is published.
+pub fn finish_table() -> Vec<Row> {
+    let rows = table()
+    for i in 0..rows.len() {
+        match rows[i].stage {
+            // The held build is moved uncommitted, which may take a conflict turn.
+            .BaseRebase => { rows[i].stops = turn_stops([.FetchFailed, .RebaseConflict, .CommitFailed, .NothingToCommit]) },
+            // A held build with a symlink takes a builder turn before the fetch.
+            .BaseFetch => {
+                rows[i].stops = turn_stops([.FetchFailed, .NoProgress, .InvalidInput])
+                raising(mut rows[i])
+            },
+            .Fetch => { command_stops(mut rows[i]) },
+            .Predict => { rows[i].next = .Some(.Review) },
+            .SecondReview => { rows[i].next = .Some(.Suite) },
+            .Suite => { rows[i].next = .Some(.OutwardCheck) },
+            .Recheck => { rows[i].next = .None },
+            _ => {},
+        }
+    }
+    rows
+}
+
+/// A finish or a rebase stops a failed fetch or check with the command's own reason.
+fn command_stops(mut row: Row) {
+    for stop in [Stop.ExitNonzero, Stop.Timeout, Stop.SpawnError, Stop.CleanupUnproven, Stop.OutputLimit, Stop.Signalled, Stop.Cancelled] { row.stops.push(stop) }
+}
+
+/// A protected path in its scope raises a finish or a rebase at its first stage.
+fn raising(mut row: Row) {
+    for stop in [Stop.RaiseNeedsPlan, Stop.SeatUnmeasured] { row.stops.push(stop) }
+}
+
+/// The table of a `--rebase`: the published commit is rebased and rechecked, with no plan and no
+/// outward scan.
+pub fn republish_table() -> Vec<Row> {
+    let rows = table()
+    for i in 0..rows.len() {
+        match rows[i].stage {
+            .BaseFetch => {
+                rows[i].name = "republish-checkout"
+                rows[i].next = .Some(.Fetch)
+                rows[i].stops = [Stop.PushFailed, .PrFailed, .DirtyWorktree, .InvalidInput, .InvalidRemoteData, .RunnerThrew].to_vec()
+                raising(mut rows[i])
+            },
+            .Rebase => { rows[i].stops = turn_stops([.FetchFailed, .RebaseConflict, .CommitFailed, .NothingToCommit]) },
+            .Fetch => { command_stops(mut rows[i]) },
+            // A rebase also stops on a fast check it could not measure.
+            .FastCheck => { command_stops(mut rows[i]) },
+            .SecondReview => { rows[i].next = .Some(.Commit) },
+            // The wait ends by rewriting the body, which GitHub may not take.
+            .Ci => { rows[i].stops.push(Stop.PrFailed) },
+            .Recheck => {
+                let stops = recheck_stops()
+                // A check that wrote may have moved the head, or left the links a second time.
+                for stop in [Stop.PushFailed, Stop.ExitNonzero, Stop.HeadMoved, Stop.NoProgress] { stops.push(stop) }
+                rows[i].stops = stops
+            },
+            _ => {},
+        }
+    }
+    rows
 }
 
 pub fn find(rows: Vec<Row>, stage: Stage) -> u64 {
@@ -255,7 +323,7 @@ pub fn step(rows: Vec<Row>, state: State, event: Event) -> Option<State> {
             // The second review runs whatever the first found; the builder hears both after it.
             if state.at == .SecondReview && state.owed { return .Some(to(state, .Build, false)) }
             // Only tier judge takes the second review, and a mechanical lane is not reviewed.
-            if state.at == .Review && state.tier != .Judge { return .Some(to(state, .OutwardCheck, false)) }
+            if state.at == .Review && state.tier != .Judge { return .Some(to(state, rows[find(rows, .SecondReview)].next ?? .OutwardCheck, false)) }
             if state.at == .Suite && state.tier == .Mechanical { return .Some(to(state, .Commit, false)) }
             if rows[at].next is .Some(stage) { return .Some(to(state, stage, state.owed)) }
             .Some(ended(state, .Pr))

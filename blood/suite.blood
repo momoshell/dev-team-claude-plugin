@@ -196,6 +196,7 @@ fails { std.sys.IoError } {
     for (key, value) in measured { result.push((key.clone(), value.clone())) }
     let row: Vec<(str, std.json.Value)> = [("check", string("suite")), ("result", crew.record_json.object(result.clone())), ("seconds", std.json.Value.from_f64(seconds))].to_vec()
     if ran.status != "green" { retain(mut row, lane.task_dir, ran) }
+    for (key, value) in crew.lean_turn.budget_row(lane.spec, at(at(lane.spec, "suite"), "timeoutMs")) { row.push((key.clone(), value.clone())) }
     if !triggered.is_empty() { row.push(("environmentSignature", string(triggered))) }
     crew.lean_turn.row(mut lane, "check", .Some("suite"), row)
     Ran { status: ran.status.clone(), reason: ran.reason.clone(), code: ran.code, stdout: ran.stdout.clone(), stderr: ran.stderr.clone(), result: crew.record_json.object(result), slept_ns: ran.slept_ns, clock_lost: ran.clock_lost }

@@ -1958,12 +1958,13 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
 fails { std.sys.IoError } {
     let budget = timeout_of(input.spec)
     crew.lean_turn.row(mut lane, "stage-start", .Some("proof"), [])
-    let got = attempt(mut lane, input, budget, [], mut cache, mut prepared)?
+    let saved = crew.record_json.get(input.spec, "proofTimeoutMs") ?? .Null
+    let got = attempt(mut lane, input, budget, crew.lean_turn.budget_row(input.spec, saved), mut cache, mut prepared)?
     if crew.child.ending() { return stopped_short() }
     if crew.host_sleep.reruns(got.status == "red" || base_unmeasured(got.reason), got.slept_ns, got.clock_lost) {
         crew.lean_turn.row(mut lane, "stage-end", .Some("proof"), [("outcome", result_value(got, false))].to_vec())
         crew.lean_turn.row(mut lane, "stage-start", .Some("proof"), [])
-        got = attempt(mut lane, input, budget, [], mut cache, mut prepared)?
+        got = attempt(mut lane, input, budget, crew.lean_turn.budget_row(input.spec, saved), mut cache, mut prepared)?
         if crew.child.ending() { return stopped_short() }
         if got.status == "red" {
             crew.lean_turn.row(mut lane, "stage-end", .Some("proof"), [("outcome", result_value(got, false))].to_vec())

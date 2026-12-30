@@ -63,9 +63,17 @@ pub struct Reviews {
     pub pending: Vec<str> = []
     /// The outward docs ids the reviewer closed with evidence.
     pub closed_docs: Vec<str> = []
+    /// The tech lead has been shown a finish's imported blockers.
+    @std.Json(omit_empty)
+    pub blockers_shown: Option<bool> = .None
+    /// The base moved, so a pass imported for the old one no longer stands.
+    @std.Json(omit_empty)
+    pub passes_dropped: Option<bool> = .None
 }
 
 pub struct Input {
+    /// The base a rebase's reviewers are told.
+    pub review_base: str = ""
     pub plan_path: str
     pub files: Option<Vec<str>>
     pub changed: Vec<str>
@@ -77,6 +85,8 @@ pub struct Input {
     /// It follows a recheck: nothing but `recheck`, its measured scope, narrows it.
     pub rechecking: bool = false
     pub recheck: std.json.Value = .Null
+    /// A rebase that took a conflict turn reuses no pass for the rest of its run.
+    pub no_reuse: bool = false
     /// It reads an open-findings turn, which Node journals as not counted.
     pub fixing: bool = false
     /// The outward report, `.Null` before the scan.
@@ -85,6 +95,8 @@ pub struct Input {
     pub answers: Vec<std.json.Value> = []
     /// A should-fix raised now can still be sent to the builder.
     pub novel: bool = false
+    /// The findings a finish imported for the tech lead, shown to it once as context.
+    pub blockers: Vec<std.json.Value> = []
 }
 
 pub enum Outcome {
@@ -302,16 +314,24 @@ fn root(roots: Vec<u64>, index: u64) -> u64 {
     i
 }
 
+/// An imported tech-lead finding has no split assignment, even under an id that reads as one.
+fn assigned_to(finding: std.json.Value, tech: Vec<std.json.Value>) -> Option<str> {
+    for one in tech {
+        if text(one, "id") == text(finding, "id") && text(one, "role") == text(finding, "role") && text(one, "location") == text(finding, "location") && text(one, "summary") == text(finding, "summary") { return .None }
+    }
+    assignment_of(text(finding, "id"))
+}
+
 /// `groupSplitFeedback`: findings of different assignments over the same lines reach the builder as
 /// one. The reviewer still carries and closes each id.
-pub fn group_split(feedback: Vec<std.json.Value>) -> Vec<std.json.Value> {
+pub fn group_split(feedback: Vec<std.json.Value>, tech: Vec<std.json.Value>) -> Vec<std.json.Value> {
     let roots: Vec<u64> = []
     for i in 0..feedback.len() { roots.push(i) }
     for i in 0..feedback.len() {
-        let .Some(mine) = assignment_of(text(feedback[i], "id")) else { continue }
+        let .Some(mine) = assigned_to(feedback[i], tech) else { continue }
         let .Some(a) = span(feedback[i]) else { continue }
         for j in 0..i {
-            let .Some(theirs) = assignment_of(text(feedback[j], "id")) else { continue }
+            let .Some(theirs) = assigned_to(feedback[j], tech) else { continue }
             let .Some(b) = span(feedback[j]) else { continue }
             if mine == theirs || a.file != b.file || a.start > b.end || b.start > a.end { continue }
             let x = root(roots, i)
@@ -340,6 +360,20 @@ pub fn group_split(feedback: Vec<std.json.Value>) -> Vec<std.json.Value> {
     out
 }
 
+/// Node's `hiddenShouldFixIds`: the return without its closures of `hidden`, the points whose ID a
+/// blocker in the prompt took. The journal keeps the raw one.
+fn unhidden(envelope: std.json.Value, hidden: Vec<str>) -> std.json.Value {
+    let details = at(envelope, "details")
+    let closed: Vec<std.json.Value> = []
+    for one in items(details, "closed") { if !hidden.contains(text(one, "id")) { closed.push(one.clone()) } }
+    if closed.len() == items(details, "closed").len() { return envelope.clone() }
+    let kept = crew.record_json.fields(details) ?? []
+    crew.record_json.put(mut kept, "closed", list(closed))
+    let fields = crew.record_json.fields(envelope) ?? []
+    crew.record_json.put(mut fields, "details", object(kept))
+    object(fields)
+}
+
 /// What one reviewer round came back with.
 struct Returned {
     details: std.json.Value = .Null
@@ -347,7 +381,7 @@ struct Returned {
     stop: Option<Outcome> = .None
 }
 
-fn took(mut lane: crew.lean_turn.Lane, stage: str, role: str, request: Vec<(str, std.json.Value)>, files: Option<Vec<str>>) -> Returned
+fn took(mut lane: crew.lean_turn.Lane, stage: str, role: str, request: Vec<(str, std.json.Value)>, files: Option<Vec<str>>, hidden: Vec<str>) -> Returned
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
 fails { std.sys.IoError, crew.lean_turn.Unseated } {
     let got = crew.lean_turn.turn(mut lane, stage, role, object(request), files)?
@@ -357,7 +391,8 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         let question = crew.lane_core.text(at(envelope, "details"), "question") ?? text(envelope, "summary")
         return Returned { stop: .Some(halt(.SeatEscalated, object([("role", string(role)), ("reason", at(envelope, "status")), ("envelope", envelope.clone()), ("question", string(question))].to_vec()))) }
     }
-    Returned { details: at(envelope, "details"), envelope: envelope.clone() }
+    let logical = unhidden(envelope, hidden)
+    Returned { details: at(logical, "details"), envelope: logical.clone() }
 }
 
 fn copied_items(all: Vec<std.json.Value>) -> Vec<std.json.Value> {
@@ -496,6 +531,7 @@ fn copy_files(files: Option<Vec<str>>) -> Option<Vec<str>> {
 
 /// No earlier pass is reused, and no earlier tech-lead review narrows the next one.
 pub fn Reviews.drop_passes(mut s: Reviews) {
+    s.passes_dropped = .Some(true)
     s.reviewer.passed = ""
     s.tech.passed = ""
     s.tech.tree = ""
@@ -528,10 +564,12 @@ fn without(points: Vec<Point>, role: str, ids: Vec<str>) -> Vec<Point> {
 }
 
 /// `mergeReviewFindings` and `mergeQuality`.
-pub fn merge(mut s: Reviews, role: str, details: std.json.Value) {
-    let kept: Vec<Point> = []
-    for p in s.consider { if p.role != role { kept.push(Point { role: p.role.clone(), finding: p.finding.clone() }) } }
-    s.consider = kept
+pub fn merge(mut s: Reviews, role: str, details: std.json.Value, seed: bool = false) {
+    if !seed {
+        let kept: Vec<Point> = []
+        for p in s.consider { if p.role != role { kept.push(Point { role: p.role.clone(), finding: p.finding.clone() }) } }
+        s.consider = kept
+    }
     let closed: Vec<str> = []
     for one in items(details, "closed") { closed.push(text(one, "id")) }
     s.open = without(s.open, role, closed)
@@ -680,10 +718,10 @@ pub fn should_fix(s: Reviews, judge: bool) -> str {
 
 /// What a builder's turn reads of the feedback. A consider is left out before the grouping, or its id
 /// could name a blocker over the same lines.
-pub fn for_builder(feedback: Vec<std.json.Value>) -> Vec<std.json.Value> {
+pub fn for_builder(feedback: Vec<std.json.Value>, tech: Vec<std.json.Value>) -> Vec<std.json.Value> {
     let owed: Vec<std.json.Value> = []
     for item in feedback { if text(item, "severity") != "consider" { owed.push(item.clone()) } }
-    group_split(owed)
+    group_split(owed, tech)
 }
 
 /// Adds one review's findings to what the builder is told. The considers stay in it, as in Node, for the
@@ -696,6 +734,11 @@ fn heard(mut s: Reviews, role: str, details: std.json.Value) {
     }
 }
 
+/// Neither a finish's tech lead nor its uncounted reviewer turns spend a round.
+fn uncounted(lane: view crew.lean_turn.Lane, second: bool, fixing: bool, free: bool) -> bool {
+    fixing || crew.lean_turn.fixed_plan(lane.spec) && at(at(lane.spec, "finish"), "republish").is_null() && (second || free)
+}
+
 /// A seat's turn that is ready to be taken.
 pub struct Pending {
     role: str
@@ -705,6 +748,8 @@ pub struct Pending {
     reserve: bool
     current: crew.review_continuity.Snapshot
     input: Input
+    /// The open points this turn's prompt hid behind a blocker of the same ID.
+    hidden: Vec<str>
     /// One request, or one for every assignment of a split review.
     requests: Vec<std.json.Value>
     split: Option<Split> = .None
@@ -716,6 +761,13 @@ enum Prepared {
     Ready { pending: Pending }
     /// A turn ahead of the seat's own failed, as `Seen.Threw` says it.
     Threw { unseated: str, path: str }
+}
+
+/// Node's bar to reusing a pass: a builder's answer in the context. A check seat's repro is heard by
+/// the seats that run, but owes no review.
+fn builder_answered(context: Vec<std.json.Value>) -> bool {
+    for one in context { if crew.seat_value.has(one, "builderAnswer") { return true } }
+    false
 }
 
 /// Everything ahead of a seat's turn, the lead's decision over a spent bound included.
@@ -730,7 +782,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
     }
     let passed = if second { s.tech.passed.clone() } else { s.reviewer.passed.clone() }
     // A builder's answers are owed a fresh review, even on a tree that passed.
-    if passed == tree && input.answers.len() == 0 {
+    if passed == tree && !builder_answered(input.answers) && !input.no_reuse {
         return .Reused { role: role.clone(), tree: tree.clone() }
     }
     if !second && !input.fixing { ledger.enter(1) }
@@ -747,6 +799,11 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
     for one in input.answers { feedback.push(one.clone()) }
     while !input.free && ledger.bound(role).spent() {
         let last = if second { s.tech.envelope.clone() } else { s.reviewer.envelope.clone() }
+        // A finish or a rebase gives each review one turn, so a spent bound asks no lead.
+        let finish = at(lane.spec, "finish")
+        if !finish.is_null() && at(finish, "planning").is_null() {
+            return .Over { outcome: halt(.RoundBound, object([("role", string(role)), ("reason", string("round-bound")), ("envelope", .Null)].to_vec())) }
+        }
         let held = crew.lead.Held { role: role.clone(), reason: "round-bound", last, reviewer: copied_items(s.reviewer.findings), tech: copied_items(s.tech.findings) }
         match crew.lead.consult(mut lane, mut ledger, held, asked_of(feedback), false, input.plan_path)? {
             .Halt { why, observation } => { return .Over { outcome: halt(why, observation) } },
@@ -757,14 +814,18 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
     if !input.free { ledger.take(role) }
     let reserve = !second && s.reserve_pending && !input.free
     let common: Vec<(str, std.json.Value)> = [("brief", string(text(lane.spec, "brief"))), ("planPath", string(input.plan_path)), ("changedPaths", strings(input.changed)), ("builderReport", input.report.clone())].to_vec()
-    if input.fixing { common.push(("counted", .Bool { value: false })) }
+    let fixed = crew.lean_turn.fixed_plan(lane.spec)
+    let republished = !at(at(lane.spec, "finish"), "republish").is_null()
+    if uncounted(lane, second, input.fixing, input.free) { common.push(("counted", .Bool { value: false })) }
+    if republished { common.push(("reviewBase", string(input.review_base))) }
     if !second && !input.outward.is_null() { common.push(("reservedIds", at(input.outward, "docsIds"))) }
     let current = crew.review_continuity.Snapshot { base: input.base.clone(), tree: tree.clone() }
     let fix_only = reserve && !s.reserve_base.is_empty()
     let narrowed = if second || input.rechecking { "" } else if fix_only { s.reserve_base.clone() } else { s.reviewed.clone() }
     let continuity: std.json.Value = .Null
     let measured: Option<Vec<crew.review_continuity.Stat>> = .None
-    if !second && s.after_move {
+    // A fixed plan measures continuity on every review but a publishing recheck.
+    if !second && (s.after_move || (fixed && !input.rechecking)) {
         s.after_move = false
         let previous: Option<crew.review_continuity.Snapshot> = .None
         if s.snapshot is .Some(last) { previous = .Some(crew.review_continuity.Snapshot { base: last.base.clone(), tree: last.tree.clone() }) }
@@ -812,6 +873,18 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         let start = if text(previous, "base") == input.base { text(previous, "tree") } else { from }
         range = [("base", string(start)), ("tree", string(tree)), ("wholeBase", string(input.base))].to_vec()
     }
+    if second && input.blockers.len() > 0 && s.blockers_shown is .None {
+        common.push(("importedBlockers", list(input.blockers)))
+        s.blockers_shown = .Some(true)
+    }
+    let hidden: Vec<str> = []
+    if !second && fixed && !republished {
+        for p in s.open {
+            let id = text(p.finding, "id")
+            if p.role != role { continue }
+            for one in feedback { if text(one, "severity") == "must-fix" && text(one, "id") == id { hidden.push(id.clone()) } }
+        }
+    }
     let head = crew.publish.head(checkout)
     let split: Option<Split> = .None
     let requests: Vec<std.json.Value> = []
@@ -823,7 +896,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         common.push(("feedback", list(feedback)))
         requests.push(object(common))
     }
-    .Ready { pending: Pending { role: role.clone(), stage: stage.clone(), tree, head, reserve, current, input, requests, split } }
+    .Ready { pending: Pending { role: role.clone(), stage: stage.clone(), tree, head, reserve, current, input, hidden, requests, split } }
 }
 
 /// What a seat's turn came to, before the loop takes anything from it.
@@ -876,6 +949,7 @@ struct Work {
     role: str
     request: std.json.Value
     files: Option<Vec<str>>
+    hidden: Vec<str>
     /// The stop flag, where this turn's end is its stage's end.
     ends: bool
 }
@@ -909,7 +983,7 @@ needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, 
     let role = work.role.clone()
     let request = work.request.clone()
     let files = copy_files(work.files)
-    let sent: Sent = try { .Came { got: took(mut lane, stage, role, crew.record_json.fields(request) ?? [], files)? } } catch {
+    let sent: Sent = try { .Came { got: took(mut lane, stage, role, crew.record_json.fields(request) ?? [], files, work.hidden.map({ id => id.clone() }))? } } catch {
         crew.lean_turn.Unseated { why } => .Unseated { why: why.clone() },
         std.sys.IoError { path, .. } => .Io { path: path.clone() },
     }
@@ -929,7 +1003,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
     let results: Vec<Took> = []
     if count == 1 {
         for one in ready {
-            let sent: Sent = try { .Came { got: took(mut lane, one.stage, one.role, crew.record_json.fields(one.requests[0]) ?? [], copy_files(one.input.files))? } } catch {
+            let sent: Sent = try { .Came { got: took(mut lane, one.stage, one.role, crew.record_json.fields(one.requests[0]) ?? [], copy_files(one.input.files), one.hidden.map({ id => id.clone() }))? } } catch {
                 crew.lean_turn.Unseated { why } => .Unseated { why: why.clone() },
                 std.sys.IoError { path, .. } => .Io { path: path.clone() },
             }
@@ -952,7 +1026,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
                     tier: lane.tier.clone(), journal: lane.journal.clone(), turns: lane.turns, guidance: lane.guidance.clone(),
                 }
                 lane.turns += 1
-                works.push(Work { lane: second, stage: one.stage.clone(), role: one.role.clone(), request: request.clone(), files: copy_files(one.input.files), ends: ends && one.requests.len() == 1 })
+                works.push(Work { lane: second, stage: one.stage.clone(), role: one.role.clone(), request: request.clone(), files: copy_files(one.input.files), hidden: one.hidden.map({ id => id.clone() }), ends: ends && one.requests.len() == 1 })
             }
         }
         let told = scope {
@@ -1006,8 +1080,8 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
 pub fn pair(mut lane: crew.lean_turn.Lane, mut ledger: crew.lead.Ledger, mut s: Reviews, checkout: crew.publish.Checkout, move first: Input, move second: Input, stop: std.sync.Shared<std.sync.Atomic<bool>>, listening: bool) -> (Seen, Seen)
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
 fails { std.sys.IoError, crew.lean_turn.Unseated } {
-    let late_first = !first.free && (s.reviewer.passed != s.checked || first.answers.len() > 0) && ledger.bound("reviewer").spent()
-    let late_second = !first.free && (s.tech.passed != s.checked || first.answers.len() > 0) && ledger.bound("tech-lead").spent()
+    let late_first = !first.free && (s.reviewer.passed != s.checked || builder_answered(first.answers)) && ledger.bound("reviewer").spent()
+    let late_second = !first.free && (s.tech.passed != s.checked || builder_answered(first.answers)) && ledger.bound("tech-lead").spent()
     let ready: Vec<Pending> = []
     let found_first: Option<Seen> = .None
     let found_second: Option<Seen> = .None
@@ -1075,7 +1149,9 @@ pub fn copy_input(input: Input) -> Input {
     for path in input.changed { changed.push(path.clone()) }
     let answers: Vec<std.json.Value> = []
     for one in input.answers { answers.push(one.clone()) }
-    Input { plan_path: input.plan_path.clone(), files: copy_files(input.files), changed, report: input.report.clone(), base: input.base.clone(), free: input.free, rechecking: input.rechecking, recheck: input.recheck.clone(), fixing: input.fixing, outward: input.outward.clone(), answers, novel: input.novel }
+    let blockers: Vec<std.json.Value> = []
+    for one in input.blockers { blockers.push(one.clone()) }
+    Input { plan_path: input.plan_path.clone(), files: copy_files(input.files), changed, report: input.report.clone(), base: input.base.clone(), free: input.free, rechecking: input.rechecking, recheck: input.recheck.clone(), fixing: input.fixing, outward: input.outward.clone(), answers, novel: input.novel, blockers, review_base: input.review_base.clone(), no_reuse: input.no_reuse }
 }
 
 /// Takes what a seat's turn came to into the lane.
@@ -1087,8 +1163,17 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
         .Reused { role, tree, .. } => {
             s.reused = true
             let second = role == "tech-lead"
-            crew.lean_turn.row(mut lane, "review-reused", .Some(if second { "second-review" } else { "review" }), [("role", string(role)), ("tree", string(tree)), ("verdict", string("pass"))].to_vec())
             let last = if second { at(s.tech.envelope, "details") } else { at(s.reviewer.envelope, "details") }
+            let row: Vec<(str, std.json.Value)> = [("role", string(role)), ("tree", string(tree)), ("verdict", string("pass"))].to_vec()
+            // An imported pass has no status of its own until it is reused, once: its points join the open ones.
+            if second && !crew.seat_value.has(s.tech.envelope, "status") {
+                if items(last, "findings").len() > 0 {
+                    merge(mut s, role, last, true)
+                    row.push(("findings", at(last, "findings")))
+                }
+                s.tech.envelope = object([("status", string("done")), ("details", last.clone())].to_vec())
+            }
+            crew.lean_turn.row(mut lane, "review-reused", .Some(if second { "second-review" } else { "review" }), row)
             heard(mut s, role, last)
             return .Pass
         },
@@ -1124,7 +1209,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
     if second { row.push(("role", string(role))) }
     row.push(("verdict", at(details, "verdict")))
     row.push(("findings", at(details, "findings")))
-    if input.fixing { row.push(("counted", .Bool { value: false })) }
+    if uncounted(lane, second, input.fixing, input.free) { row.push(("counted", .Bool { value: false })) }
     if !second && covered { row.push(("reviewerSnapshot", current.json())) }
     s.accepted = got.envelope.clone()
     s.verdict = object(row)
@@ -1172,7 +1257,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
 
 /// The one extra reviewer turn of a lane whose last bounded review left work for the builder.
 pub fn reserve_turn(mut s: Reviews, mut ledger: crew.lead.Ledger) {
-    if s.reserve_spent || !ledger.reviewer.spent() { return }
+    if ledger.fixed == .Some(true) || s.reserve_spent || !ledger.reviewer.spent() { return }
     s.reserve_spent = true
     s.reserve_pending = true
     s.reserve_base = s.reviewer.tree.clone()
@@ -1220,11 +1305,15 @@ needs { std.sys.Fs, std.sys.Clock } {
     if rank(lane.tier) >= rank(to) { return .None }
     let from = lane.tier.clone()
     // Every seat is the new tier's; one the old tier already seated keeps its bound.
-    let needed = required(to)
+    let needed = crew.lean.finish_roles(lane.spec, to) ?? required(to)
     for role in ["lead", "planner", "builder", "reviewer", "tech-lead"] {
         let held = try {
             let _ = seat_rounds(lane, role)?
             true
+        } catch { crew.lean_turn.Unseated { .. } => false }
+        // Node's rule for a tech lead the old tier seats without rounds of its own, on a rebase.
+        let unsaved = try {
+            !crew.lean_turn.seated(lane, role, .None)?.saved
         } catch { crew.lean_turn.Unseated { .. } => false }
         lane.tier = to.clone()
         let error = ""
@@ -1244,6 +1333,14 @@ needs { std.sys.Fs, std.sys.Clock } {
         if !held {
             let b = ledger.bound(role)
             b.cap = cap
+            // A finish's new tech lead has its reviewer's rounds, a rebase's a fresh three.
+            if role == "tech-lead" && ledger.fixed == .Some(true) {
+                b.cap = if at(at(lane.spec, "finish"), "republish").is_null() { ledger.reviewer.cap } else { 3 }
+            }
+            ledger.set(role, b)
+        } else if role == "tech-lead" && unsaved && ledger.fixed == .Some(true) && !at(at(lane.spec, "finish"), "republish").is_null() {
+            let b = ledger.bound(role)
+            b.cap = 3
             ledger.set(role, b)
         }
     }

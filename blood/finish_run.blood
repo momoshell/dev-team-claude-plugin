@@ -1,0 +1,861 @@
+/// What `crew.lean` does with a spec of `shape: finish`, as `crew/loop.mjs` does.
+namespace crew.lean
+
+fn planning_of(spec: std.json.Value) -> std.json.Value {
+    at(at(spec, "finish"), "planning")
+}
+
+fn count(v: std.json.Value) -> bool {
+    (crew.record_json.integer(v) ?? -1) >= 0
+}
+
+fn strings(v: std.json.Value) -> bool {
+    if crew.record_json.list(v).is_none() { return false }
+    for one in crew.seat_value.items(v) {
+        if (crew.record_json.text(one) ?? "").is_empty() { return false }
+    }
+    true
+}
+
+fn optional(v: std.json.Value, key: str, sound: fn(std.json.Value) -> bool) -> bool {
+    !crew.seat_value.has(v, key) || sound(at(v, key))
+}
+
+/// An envelope of `role` that the archived reader takes.
+fn archived(role: str, envelope: std.json.Value) -> bool {
+    let options = crew.seat_protocol.options()
+    options.archived = true
+    crew.seat_protocol.validate(role, envelope, options).defects.len() == 0
+}
+
+fn open_finding(role: str, finding: std.json.Value) -> bool {
+    let severity = text(finding, "severity")
+    if severity != "should-fix" && severity != "consider" { return false }
+    let details = object([("verdict", string("pass")), ("findings", std.json.Value.List { items: [finding.clone()].to_vec().items })].to_vec())
+    archived(role, object([("role", string(role)), ("id", string("seed")), ("status", string("done")), ("summary", string("Open point")), ("details", details)].to_vec()))
+}
+
+fn should_fixes(fin: std.json.Value, key: str, role: str) -> bool {
+    if !crew.seat_value.has(fin, key) { return true }
+    if crew.record_json.list(at(fin, key)).is_none() { return false }
+    for finding in crew.seat_value.items(at(fin, key)) {
+        if text(finding, "severity") != "should-fix" || !open_finding(role, finding) { return false }
+    }
+    true
+}
+
+/// Why a spec of `shape: finish` is refused, as Node's `invalid-input`.
+fn finish_refusal(spec: std.json.Value) -> Option<str> {
+    let fin = at(spec, "finish")
+    let planning = planning_of(spec)
+    if text(at(spec, "suite"), "command").is_empty() { return .Some("invalid spec: a finish needs suite.command") }
+    if !planning.is_null() {
+        let entry = text(planning, "entry")
+        let plan = at(planning, "plan")
+        let sound = crew.seat_value.plain_object(planning) && (entry == "planner" || entry == "lead")
+            && crew.seat_value.plain_object(at(planning, "planner")) && crew.record_json.text(at(fin, "guidance")).is_some()
+            && (entry != "lead" || (archived("planner", plan) && text(plan, "status") == "done"))
+        if !sound { return .Some("invalid spec: finish.planning is malformed") }
+    }
+    let plan_path = at(fin, "planPath")
+    if !crew.seat_value.plain_object(fin) || !(crew.seat_value.has(fin, "planPath") && (plan_path.is_null() || !text(fin, "planPath").is_empty()))
+        || crew.record_json.list(at(fin, "findings")).is_none() || text(at(fin, "stop"), "reason").is_empty()
+        || !count(at(fin, "turnOffset")) { return .Some("invalid spec: finish is malformed") }
+    if crew.seat_value.has(spec, "roster") && !roster_sound(at(spec, "roster")) { return .Some("invalid spec: roster is malformed") }
+    if crew.seat_value.has(spec, "generated") && !crew.regenerate.sound(at(spec, "generated")) { return .Some("invalid spec: generated is malformed") }
+    if crew.seat_value.has(fin, "findingsRole") && text(fin, "findingsRole") != "tech-lead" { return .Some("invalid spec: finish.findingsRole is malformed") }
+    if !should_fixes(fin, "reviewerShouldFixes", "reviewer") || !should_fixes(fin, "techLeadShouldFixes", "tech-lead") { return .Some("invalid spec: finish should-fixes are malformed") }
+    if !optional(fin, "priorReviewRounds", { v => count(v) }) || !optional(fin, "testsRequired", { v => crew.record_json.boolean(v).is_some() })
+        || !optional(fin, "guidance", { v => crew.record_json.text(v).is_some() }) { return .Some("invalid spec: finish is malformed") }
+    if crew.seat_value.has(fin, "filesInScope") && !at(fin, "filesInScope").is_null() && !strings(at(fin, "filesInScope")) { return .Some("invalid spec: finish.filesInScope is malformed") }
+    if crew.seat_value.has(fin, "rulings") {
+        let sound = crew.record_json.list(at(fin, "rulings")).is_some()
+        for ruling in crew.seat_value.items(at(fin, "rulings")) {
+            if !crew.seat_value.plain_object(ruling) || text(ruling, "summary").is_empty() { sound = false }
+        }
+        if !sound { return .Some("invalid spec: finish.rulings is malformed") }
+    }
+    if !planning.is_null() {
+        if crew.seat_value.has(fin, "republish") { return .Some("invalid spec: finish.republish has a planning return") }
+        return carried_refusal(fin)
+    }
+    if !by_hand(spec) && text(fin, "subject").is_empty() { return .Some("invalid spec: finish.subject is malformed") }
+    if crew.seat_value.has(fin, "republish") && !republish_sound(at(fin, "republish")) { return .Some("invalid spec: finish.republish is malformed") }
+    carried_refusal(fin)
+}
+
+fn run_cell(v: std.json.Value) -> bool {
+    if !crew.seat_value.plain_object(v) { return false }
+    for key in ["agent", "model", "effort", "advisor"] { if !crew.seat_value.has(v, key) { return false } }
+    true
+}
+
+/// Node's `rosterSound`.
+fn roster_sound(roster: std.json.Value) -> bool {
+    let overrides = at(roster, "overrides")
+    if !crew.seat_value.plain_object(roster) || !crew.seat_value.plain_object(overrides) || crew.record_json.list(at(roster, "files")).is_none() { return false }
+    for (role, entry) in crew.seat_value.entries(overrides) {
+        if !crew.agents.ROLES.to_vec().contains(role) || crew.agents.run_override_defects(role, entry).len() > 0 { return false }
+    }
+    if crew.seat_value.has(roster, "snapshot") {
+        let snapshot = at(roster, "snapshot")
+        if !crew.seat_value.plain_object(snapshot) { return false }
+        for (role, _) in crew.seat_value.entries(snapshot) { if !crew.agents.ROLES.to_vec().contains(role.clone()) { return false } }
+        for role in crew.agents.ROLES {
+            let entry = at(snapshot, role)
+            let tiers = at(entry, "tiers")
+            if !run_cell(entry) || !crew.seat_value.plain_object(tiers) || crew.agents.run_override_defects(role, entry).len() > 0 { return false }
+            for tier in ["mechanical", "build", "judge"] {
+                if !crew.seat_value.has(tiers, tier) || !(at(tiers, tier).is_null() || run_cell(at(tiers, tier))) { return false }
+            }
+        }
+    }
+    for file in crew.seat_value.items(at(roster, "files")) {
+        let sum = text(file, "sha256")
+        if !["personal", "project"].to_vec().contains(text(file, "layer")) || text(file, "path").is_empty() || sum.len() != 64 { return false }
+        for i in 0..sum.len() {
+            let b = sum.byte(i)
+            if !(std.text.is_ascii_digit(b) || (b >= 97 && b <= 102)) { return false }
+        }
+    }
+    true
+}
+
+/// Unique non-blank strings, which `sound` also takes.
+fn unique(v: std.json.Value, sound: str -> bool) -> bool {
+    if !strings(v) { return false }
+    let seen: Vec<str> = []
+    for one in crew.seat_value.items(v) {
+        let found = crew.record_json.text(one) ?? ""
+        if seen.contains(found) || !sound(found) { return false }
+        seen.push(found)
+    }
+    true
+}
+
+fn role_key(key: str) -> bool {
+    let parts = key.split(":")
+    parts.len() == 2 && ["reviewer", "tech-lead"].to_vec().contains(parts[0]) && crew.seat_protocol.finding_id(string(parts[1]))
+}
+
+/// `outward-repro-<n>` or `outward-item-<n>`, with any `_` suffix.
+fn repro_id(id: str) -> bool {
+    let body = id.clone()
+    while body.ends_with("_") { body = body[0..body.len() - 1].clone() }
+    for prefix in ["outward-repro-", "outward-item-"] {
+        if body.starts_with(prefix) { return crew.seat_value.positive(body[prefix.len()..body.len()].clone()) }
+    }
+    false
+}
+
+/// Where a published note came from.
+fn note_file(file: str) -> bool {
+    if file == "task/journal.jsonl" { return true }
+    if !file.starts_with("task/builder-") || !file.ends_with(".json") || file.len() <= 18 { return false }
+    let number = file[13..file.len() - 5].clone()
+    for i in 0..number.len() { if !std.text.is_ascii_digit(number.byte(i)) { return false } }
+    true
+}
+
+fn open_fixes_sound(v: std.json.Value) -> bool {
+    let turns = crew.record_json.integer(at(v, "turns")) ?? -1
+    let cap = crew.outward.MAX_TURNS.to_i64()
+    let .Some(ended) = crew.record_json.boolean(at(v, "boundEnded")) else { return false }
+    turns >= 0 && turns <= cap && (!ended || turns == cap)
+}
+
+/// The builder's answers to the outward items, and the check seats' confirmed repros, are review context.
+fn contextual(check: std.json.Value) -> bool {
+    crew.seat_value.has(check, "answer") || (text(check, "verdict") == "reproduced" && !at(at(check, "repro"), "writer").is_null())
+}
+
+fn outward_seed_sound(seed: std.json.Value) -> bool {
+    let report = at(seed, "report")
+    let docs: Vec<str> = []
+    for one in crew.seat_value.items(at(report, "docsIds")) { docs.push(crew.record_json.text(one) ?? "") }
+    let .Some(pending) = crew.record_json.boolean(at(seed, "batchPending")) else { return false }
+    let tree = at(seed, "batchTree")
+    let answered: u64 = 0
+    for check in crew.seat_value.items(at(report, "checks")) { if contextual(check) { answered += 1 } }
+    crew.seat_value.plain_object(seed) && !text(seed, "id").is_empty() && crew.published_points.valid_report(report)
+        && unique(at(seed, "closedDocs"), { id => docs.contains(id) })
+        && (!crew.seat_value.has(seed, "batchTree") || (pending && (tree.is_null() || oid(seed, "batchTree"))))
+        && (!crew.seat_value.has(seed, "reproIds") || (!pending && unique(at(seed, "reproIds"), { id => repro_id(id) })
+            && crew.seat_value.items(at(seed, "reproIds")).len() == answered))
+}
+
+fn malformed(key: str) -> Option<str> {
+    .Some("invalid spec: finish.$key is malformed")
+}
+
+/// What the stopped lane's open-findings turns, outward scan, tech-lead pass and overlap choice left.
+fn carried_refusal(fin: std.json.Value) -> Option<str> {
+    if !optional(fin, "openFixes", { v => open_fixes_sound(v) }) { return malformed("openFixes") }
+    if !optional(fin, "pendingOpenFindings", { v => unique(v, { key => role_key(key) }) }) { return malformed("pendingOpenFindings") }
+    if !optional(fin, "outwardSeed", { v => outward_seed_sound(v) }) { return malformed("outwardSeed") }
+    if crew.seat_value.has(fin, "overlapAccepted") {
+        let sound = crew.record_json.list(at(fin, "overlapAccepted")).is_some()
+        for pair in crew.seat_value.items(at(fin, "overlapAccepted")) {
+            if text(pair, "holder").is_empty() || text(pair, "path").is_empty() { sound = false }
+        }
+        if !sound { return malformed("overlapAccepted") }
+    }
+    if crew.seat_value.has(fin, "techLeadPassTree") && !oid(fin, "techLeadPassTree") { return malformed("techLeadPassTree") }
+    if crew.seat_value.has(fin, "techLeadPassFindings") {
+        let sound = crew.seat_value.has(fin, "techLeadPassTree") && crew.record_json.list(at(fin, "techLeadPassFindings")).is_some()
+        for finding in crew.seat_value.items(at(fin, "techLeadPassFindings")) { if !open_finding("tech-lead", finding) { sound = false } }
+        if !sound { return malformed("techLeadPassFindings") }
+    }
+    // Node's check seats are retired, so their spent budget is only checked.
+    if !optional(fin, "checksSpent", { v => count(v) && (crew.record_json.integer(v) ?? 0) <= 5 }) { return malformed("checksSpent") }
+    .None
+}
+
+/// The open-findings turns, the outward scan and the answers still owed a review.
+fn seeded_fixing(mut run: Run, fin: std.json.Value) {
+    let fixes = at(fin, "openFixes")
+    run.turns_fixing = (crew.record_json.integer(at(fixes, "turns")) ?? 0).to_u64()
+    run.bound_ended = crew.record_json.boolean(at(fixes, "boundEnded")) == .Some(true)
+    for key in crew.seat_value.items(at(fin, "pendingOpenFindings")) { run.reviews.pending.push(crew.record_json.text(key) ?? "") }
+    let seed = at(fin, "outwardSeed")
+    if seed.is_null() { return }
+    let report = at(seed, "report")
+    run.outward = report.clone()
+    run.outward_id = text(seed, "id")
+    run.initial = crew.record_json.boolean(at(seed, "batchPending")) == .Some(true)
+    for one in crew.seat_value.items(at(seed, "closedDocs")) { run.reviews.closed_docs.push(crew.record_json.text(one) ?? "") }
+    let ids = crew.seat_value.items(at(seed, "reproIds"))
+    if ids.len() == 0 { return }
+    let items: Vec<std.json.Value> = []
+    for item in crew.seat_value.items(at(report, "items")) { if text(item, "kind") != "docs" { items.push(item.clone()) } }
+    let checks = crew.seat_value.items(at(report, "checks"))
+    let owed: Vec<std.json.Value> = []
+    let answered: Vec<std.json.Value> = []
+    for i in 0..checks.len() {
+        if i >= items.len() || owed.len() >= ids.len() || !contextual(checks[i]) { continue }
+        owed.push(object([("id", ids[owed.len()].clone()), ("item", items[i].clone())].to_vec()))
+        answered.push(checks[i].clone())
+    }
+    let said = crew.outward.context(owed, std.json.Value.List { items: copies(answered).items })
+    let shown: Vec<std.json.Value> = []
+    for i in 0..said.len() { shown.push(if crew.seat_value.has(answered[i], "answer") { said[i].clone() } else { retired(run.lane.task_dir, owed[i], answered[i]) }) }
+    run.answers = shown
+}
+
+/// A repro the retired checker seats confirmed is shown with its saved test, as Node's `outwardContext`.
+fn retired(task_dir: str, owed: std.json.Value, check: std.json.Value) -> std.json.Value {
+    let repro = at(check, "repro")
+    let file = text(repro, "artifact")
+    let saved: Vec<(str, std.json.Value)> = [("artifact", string(if file.starts_with("/") { file.clone() } else { "$task_dir/$file" }))].to_vec()
+    for key in ["file", "title", "input", "writer"] { if crew.seat_value.has(repro, key) { saved.push((key.clone(), at(repro, key))) } }
+    let item = at(owed, "item")
+    let out: Vec<(str, std.json.Value)> = []
+    for (key, value) in crew.seat_value.entries(item) { out.push((key.clone(), value.clone())) }
+    crew.record_json.put(mut out, "id", at(owed, "id"))
+    crew.record_json.put(mut out, "outwardId", at(item, "id"))
+    crew.record_json.put(mut out, "contextOnly", .Bool { value: true })
+    crew.record_json.put(mut out, "repro", object(saved))
+    object(out)
+}
+
+/// The stopped lane's tech-lead pass, taken once, where this run has no tech-lead review of its own.
+fn import_pass(mut run: Run) {
+    let fin = at(run.lane.spec, "finish")
+    let tree = text(fin, "techLeadPassTree")
+    if tree.is_empty() || run.reviews.passes_dropped is .Some(_) || !run.reviews.tech.envelope.is_null() { return }
+    let found = at(fin, "techLeadPassFindings")
+    let details = object([("verdict", string("pass")), ("findings", if found.is_null() { listed([]) } else { found })].to_vec())
+    run.reviews.tech.envelope = object([("details", details)].to_vec())
+    run.reviews.tech.passed = tree
+}
+
+fn oid(v: std.json.Value, key: str) -> bool {
+    crew.published_points.valid_oid(text(v, key))
+}
+
+/// The open points and notes a publication's replayed journal seeds its rebase with.
+fn seed_sound(seed: std.json.Value) -> bool {
+    if !crew.seat_value.plain_object(seed) || crew.record_json.list(at(seed, "findings")).is_none() || crew.record_json.list(at(seed, "notes")).is_none() { return false }
+    for entry in crew.seat_value.items(at(seed, "findings")) {
+        let role = text(entry, "role")
+        if !["reviewer", "tech-lead"].to_vec().contains(role) || !open_finding(role, at(entry, "finding")) { return false }
+    }
+    for note in crew.seat_value.items(at(seed, "notes")) {
+        if crew.readgate.trim_space(text(note, "text")).is_empty() || !note_file(text(note, "file")) { return false }
+    }
+    if crew.seat_value.has(seed, "outward") && !crew.published_points.valid_report(at(seed, "outward")) { return false }
+    if !optional(seed, "openFixes", { v => open_fixes_sound(v) }) { return false }
+    let docs: Vec<str> = []
+    for one in crew.seat_value.items(at(at(seed, "outward"), "docsIds")) { docs.push(crew.record_json.text(one) ?? "") }
+    for entry in crew.seat_value.items(at(seed, "findings")) {
+        if text(entry, "role") == "reviewer" && docs.contains(text(at(entry, "finding"), "id")) { return false }
+    }
+    if crew.seat_value.has(seed, "quality") {
+        if !crew.seat_value.plain_object(at(seed, "quality")) { return false }
+        for (role, held) in crew.seat_value.entries(at(seed, "quality")) {
+            if role != "reviewer" && role != "tech-lead" || crew.record_json.list(held).is_none() { return false }
+            for item in crew.seat_value.items(held) { if !crew.seat_protocol.valid_quality(item) { return false } }
+        }
+    }
+    !crew.seat_value.has(seed, "closedDocs") || unique(at(seed, "closedDocs"), { id => docs.contains(id) })
+}
+
+fn republish_sound(given: std.json.Value) -> bool {
+    let pr = at(given, "pr")
+    if !crew.seat_value.plain_object(given) || (crew.record_json.integer(at(pr, "number")) ?? 0) <= 0 || text(pr, "url").is_empty() || !oid(given, "expectedHead") { return false }
+    if crew.seat_value.has(given, "handFinished") {
+        for (key, _) in crew.seat_value.entries(given) { if !["handFinished", "pr", "expectedHead"].to_vec().contains(key) { return false } }
+        return crew.record_json.boolean(at(given, "handFinished")) == .Some(true)
+    }
+    let summary = string(text(given, "builderSummary"))
+    let details = object([("summary", summary.clone()), ("tests", at(given, "tests"))].to_vec())
+    oid(given, "onto") && text(given, "onto") != text(given, "expectedHead") && crew.record_json.boolean(at(given, "reviewed")).is_some()
+        && !text(given, "buildId").is_empty() && !text(given, "builderSummary").is_empty() && crew.record_json.list(at(given, "tests")).is_some()
+        && archived("builder", object([("role", string("builder")), ("id", at(given, "buildId")), ("status", string("done")), ("summary", summary), ("details", details)].to_vec()))
+        && optional(given, "bodySeed", { v => seed_sound(v) })
+}
+
+fn republish_of(spec: std.json.Value) -> std.json.Value {
+    at(at(spec, "finish"), "republish")
+}
+
+/// Whether the run is a `--rebase` of a published lane.
+fn republishing(spec: std.json.Value) -> bool {
+    !republish_of(spec).is_null()
+}
+
+/// A lane finished by hand: the builder only for conflicts, no proof or review, and its PR body stays.
+fn by_hand(spec: std.json.Value) -> bool {
+    crew.record_json.boolean(at(republish_of(spec), "handFinished")) == .Some(true)
+}
+
+/// Whether the run finishes a held build.
+fn handed(spec: std.json.Value) -> bool {
+    !at(spec, "finish").is_null() && planning_of(spec).is_null() && !republishing(spec)
+}
+
+/// Whether the lane's work is a commit reviewed as it stands: the rebased publication.
+fn kept(run: Run) -> bool {
+    republishing(run.lane.spec) && !run.sha.is_empty() && run.pr.is_empty()
+}
+
+fn prior_rounds(spec: std.json.Value) -> u64 {
+    (crew.record_json.integer(at(at(spec, "finish"), "priorReviewRounds")) ?? 0).to_u64()
+}
+
+/// The roles a finish spec's lane has to seat, `.None` for any other lane's.
+pub fn finish_roles(spec: std.json.Value, tier: str) -> Option<Vec<str>> {
+    if by_hand(spec) { return .Some(["builder"].to_vec()) }
+    if republishing(spec) { return .Some(if tier == "judge" { ["builder", "reviewer", "tech-lead"].to_vec() } else { ["builder", "reviewer"].to_vec() }) }
+    // A held build takes a tech lead only where the roster resolves one.
+    if handed(spec) { return .Some(["builder", "reviewer"].to_vec()) }
+    if planning_of(spec).is_null() { return .None }
+    // A mechanical lane's planning return still plans.
+    .Some(crew.review.required(if tier == "mechanical" { "build" } else { tier }))
+}
+
+/// The most of one output stream a later seat reads.
+const SUITE_TAIL_MAX: u64 = 2000
+
+/// Node's `promptObservation`: a stopped observation without a review's quality list, long output clipped.
+fn prompt_observation(value: std.json.Value) -> std.json.Value {
+    if crew.record_json.list(value).is_some() {
+        let out: Vec<std.json.Value> = []
+        for one in crew.seat_value.items(value) { out.push(prompt_observation(one)) }
+        return .List { items: out.items }
+    }
+    let .Some(found) = crew.record_json.fields(value) else { return value.clone() }
+    let stdout = text(value, "stdout")
+    let stderr = text(value, "stderr")
+    let clip = stdout.len() > SUITE_TAIL_MAX || stderr.len() > SUITE_TAIL_MAX
+    let role = text(value, "role")
+    let out: Vec<(str, std.json.Value)> = []
+    for (key, held) in found {
+        if clip && (key == "stdout" || key == "stderr") { continue }
+        if key == "details" && (role == "reviewer" || role == "tech-lead") && crew.record_json.fields(held).is_some() {
+            let kept: Vec<(str, std.json.Value)> = []
+            for (name, one) in crew.seat_value.entries(held) { if name != "quality" { kept.push((name.clone(), prompt_observation(one))) } }
+            out.push((key.clone(), object(kept)))
+            continue
+        }
+        out.push((key.clone(), prompt_observation(held)))
+    }
+    if clip {
+        for (key, one) in diagnostics(stdout, stderr) { crew.record_json.put(mut out, key, one) }
+    }
+    object(out)
+}
+
+/// What the planner and the lead hear after their own items until a plan stands.
+fn entry_items(spec: std.json.Value) -> Vec<std.json.Value> {
+    let planning = planning_of(spec)
+    if planning.is_null() { return [] }
+    let history = object([("id", string("planning-resume")), ("summary", string("Resume the stopped planning attempt in this lane. The operator guidance answers the previous stop; the brief is unchanged. Previous planner evidence and the stopped lead question follow.")), ("planner", at(planning, "planner")), ("observation", prompt_observation(at(planning, "observation")))].to_vec())
+    let out: Vec<std.json.Value> = []
+    if crew.lean_turn.finish_words(spec) is .Some(words) { out.push(words) }
+    out.push(history)
+    out
+}
+
+/// Takes over what the spec of a finish holds of the stopped lane.
+fn seeded(mut run: Run) {
+    let spec = run.lane.spec.clone()
+    let fin = at(spec, "finish")
+    if fin.is_null() { return }
+    run.lane.turns = (crew.record_json.integer(at(fin, "turnOffset")) ?? 0).to_u64()
+    run.plan_path = text(fin, "planPath")
+    for ruling in crew.seat_value.items(at(fin, "rulings")) { run.ledger.rulings.push(text(ruling, "summary")) }
+    let stop = at(fin, "stop")
+    if !republishing(spec) {
+        run.feedback.push(object([("id", string("finish-stop")), ("summary", string("The previous lane stopped with the given reason and observation.")), ("reason", at(stop, "reason")), ("observation", prompt_observation(at(stop, "observation")))].to_vec()))
+        if crew.lean_turn.finish_words(spec) is .Some(words) { run.feedback.push(words) }
+    }
+    for finding in crew.seat_value.items(at(fin, "findings")) { run.feedback.push(finding.clone()) }
+    if !republishing(spec) { seeded_fixing(mut run, fin) }
+    if !planning_of(spec).is_null() { return }
+    run.subject = text(fin, "subject")
+    run.purpose = text(fin, "planSummary")
+    if !at(fin, "filesInScope").is_null() && crew.seat_value.has(fin, "filesInScope") {
+        let named: Vec<str> = []
+        for one in crew.seat_value.items(at(fin, "filesInScope")) { named.push(crew.record_json.text(one) ?? "") }
+        run.files = .Some(named)
+    }
+    // The first review of a finish is told what changed since the stopped lane's last one.
+    let snapshot = at(fin, "reviewerSnapshot")
+    if crew.published_points.valid_oid(text(snapshot, "base")) && crew.published_points.valid_oid(text(snapshot, "tree")) {
+        run.reviews.snapshot = .Some(crew.review_continuity.Snapshot { base: text(snapshot, "base"), tree: text(snapshot, "tree") })
+    }
+    for finding in crew.seat_value.items(at(fin, "findings")) {
+        // As Node, the reviewer reads every imported blocker; what stays open is its owner's.
+        run.reviews.reviewer.findings.push(finding.clone())
+        seed_point(mut run, finding_role(fin, finding), finding)
+    }
+    for finding in crew.seat_value.items(at(fin, "reviewerShouldFixes")) { seed_point(mut run, "reviewer", finding) }
+    for finding in crew.seat_value.items(at(fin, "techLeadShouldFixes")) { seed_point(mut run, "tech-lead", finding) }
+    if !republishing(spec) {
+        for finding in crew.seat_value.items(at(fin, "techLeadPassFindings")) {
+            if text(finding, "severity") == "should-fix" { seed_point(mut run, "tech-lead", finding) }
+        }
+    }
+    if republishing(spec) { seeded_publication(mut run) }
+}
+
+/// Node's `finishFindingRole`.
+fn finding_role(fin: std.json.Value, finding: std.json.Value) -> str {
+    if text(finding, "role") == "tech-lead" || text(fin, "findingsRole") == "tech-lead" { "tech-lead" } else { "reviewer" }
+}
+
+/// The imported findings the tech lead owns.
+pub fn tech_imported(spec: std.json.Value) -> Vec<std.json.Value> {
+    let fin = at(spec, "finish")
+    let out: Vec<std.json.Value> = []
+    if !handed(spec) { return out }
+    for finding in crew.seat_value.items(at(fin, "findings")) { if finding_role(fin, finding) == "tech-lead" { out.push(finding.clone()) } }
+    out
+}
+
+/// An imported should-fix or consider stays open for its role until a review closes it.
+fn seed_point(mut run: Run, role: str, finding: std.json.Value) {
+    let severity = text(finding, "severity")
+    if severity != "should-fix" && severity != "consider" { return }
+    let held = if severity == "should-fix" { run.reviews.open.view_of() } else { run.reviews.consider.view_of() }
+    for p in held { if p.role == role && text(p.finding, "id") == text(finding, "id") { return } }
+    let point = crew.review.Point { role: role.clone(), finding: finding.clone() }
+    if severity == "should-fix" { run.reviews.open.push(point) } else { run.reviews.consider.push(point) }
+}
+
+/// What the published lane left: its build, its open points and what its PR body said.
+fn seeded_publication(mut run: Run) {
+    let given = republish_of(run.lane.spec)
+    for one in crew.seat_value.items(at(given, "tests")) { run.named.push(one.clone()) }
+    run.how = text(given, "builderSummary")
+    run.build_id = text(given, "buildId")
+    run.reviewed = crew.record_json.boolean(at(given, "reviewed"))
+    run.report = object([("tests", at(given, "tests")), ("notes", .Null)].to_vec())
+    let seed = at(given, "bodySeed")
+    for entry in crew.seat_value.items(at(seed, "findings")) {
+        let finding = at(entry, "finding")
+        let point = crew.review.Point { role: text(entry, "role"), finding: finding.clone() }
+        if text(finding, "severity") == "should-fix" { run.reviews.open.push(point) } else { run.reviews.consider.push(point) }
+    }
+    for role in ["reviewer", "tech-lead"] {
+        for item in crew.seat_value.items(at(at(seed, "quality"), role)) {
+            run.reviews.quality.push(crew.review.Quality { key: "${text(item, "class")}\0${text(item, "location")}", role: role.clone(), item: item.clone() })
+        }
+    }
+    run.outward = at(seed, "outward")
+    for one in crew.seat_value.items(at(seed, "closedDocs")) { run.reviews.closed_docs.push(crew.record_json.text(one) ?? "") }
+    let fixes = at(seed, "openFixes")
+    run.turns_fixing = (crew.record_json.integer(at(fixes, "turns")) ?? 0).to_u64()
+    run.bound_ended = crew.record_json.boolean(at(fixes, "boundEnded")) == .Some(true)
+    let notes: Vec<str> = []
+    for note in crew.seat_value.items(at(seed, "notes")) { notes.push(text(note, "text")) }
+    run.notes = std.text.join(notes, "\n\n")
+}
+
+fn published_pr(spec: std.json.Value) -> crew.publish.Pr {
+    let pr = at(republish_of(spec), "pr")
+    crew.publish.Pr { number: (crew.record_json.integer(at(pr, "number")) ?? 0).to_u64(), url: text(pr, "url") }
+}
+
+/// The first move of a rebase: the checkout, origin and the PR still name the publication.
+fn republish_checkout(mut run: Run) -> crew.r#loop.Event
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let given = republish_of(run.lane.spec)
+    let expected = text(given, "expectedHead")
+    let onto = text(given, "onto")
+    // The recorded PR must agree with the lane before anything is read.
+    let found: Option<(crew.r#loop.Stop, str)> = if crew.publish.names_refs(at(given, "pr"), run.checkout.branch, run.checkout.base) {
+        crew.publish.check_republish(run.checkout, published_pr(run.lane.spec), expected, expected, onto)
+    } else {
+        .Some((.InvalidInput, "the recorded PR names another branch or base"))
+    }
+    let why: str = if found is .Some(refusal) { refusal.0.reason() } else { "" }
+    let detail: str = if found is .Some(refusal) { refusal.1.clone() } else { "" }
+    let result = object([("status", string(if found is .None { "green" } else { "unmeasured" })), ("reason", if found is .None { .Null } else { string(why) }), ("detail", string(detail))].to_vec())
+    crew.lean_turn.row(mut run.lane, "check", .Some("republish-checkout"), [("check", string("republish-checkout")), ("result", result.clone())].to_vec())
+    run.outcome = result.clone()
+    if found is .Some(refusal) {
+        run.observation = result
+        return failed(refusal.0)
+    }
+    // A hand publication has no onto; a conflict turn still reads its plan.
+    if by_hand(run.lane.spec) && !run.plan_path.is_empty() && !crew.lean_turn.plan_artifact(run.lane.task_dir, run.plan_path) {
+        run.observation = object([("defect", string("details.plan_path must be an existing regular file inside the task dir: ${run.plan_path}"))].to_vec())
+        return failed(.InvalidInput)
+    }
+    run.base = onto.clone()
+    run.start = onto.clone()
+    run.sha = expected.clone()
+    run.committed = expected.clone()
+    run.refreshed = true
+    .Passed
+}
+
+/// The configured fast checks on the rebased commit: `.Some` ends the recheck. `on_base` asks the
+/// base about a red one.
+fn republish_checks(mut run: Run, on_base: bool = true) -> Option<crew.r#loop.Event>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
+fails { std.sys.IoError } {
+    for entry in crew.seat_value.items(at(run.lane.spec, "fastChecks")) {
+        let command = crew.seat_value.str_of(entry) ?? ""
+        let ran = fast_check(mut run, command)?
+        if ran.status == "green" { continue }
+        if on_base && ran.status == "red" && crew.proof.base_failure(mut run.lane, proof_input(run), mut run.base_checked)? is .Some(.Stopped { reason, observation }) {
+            run.observation = observation
+            return .Some(failed(crew.r#loop.proof_stop(reason)))
+        }
+        run.observation = measured(ran)
+        return .Some(failed(suite_stop(ran.reason)))
+    }
+    .None
+}
+
+/// Node's `checkRebasedTree`: `.None` when the checkout is clean on the rebased commit.
+fn rebased_tree(mut run: Run) -> Option<crew.r#loop.Event>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let left = crew.recheck.changes(run.checkout)
+    let .Some(entries) = left else { return .Some(could_not(mut run, "the worktree status could not be read or names an unsafe path", .PathsUnmeasured)) }
+    if entries.len() > 0 || crew.publish.head(run.checkout) != .Some(run.sha.clone()) {
+        run.observation = dirtied(run.checkout)
+        return .Some(failed(.DirtyWorktree))
+    }
+    .None
+}
+
+/// The recheck of a rebase: what the moved publication owes before it replaces the PR's head.
+fn republished(mut run: Run) -> crew.r#loop.Event
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
+fails { std.sys.IoError } {
+    let given = republish_of(run.lane.spec)
+    if run.sha == text(given, "expectedHead") {
+        run.observation = object([("detail", string("rebase did not produce a replacement head"))].to_vec())
+        return failed(.PushFailed)
+    }
+    if run.sha == run.base {
+        run.observation = object([("head", string(run.sha)), ("onto", string(run.base)), ("committed", string(run.committed))].to_vec())
+        return failed(.NothingToCommit)
+    }
+    // Reviewed, and the base has not moved since. A commit the fast checks have not passed on, a new
+    // build's, is checked before it replaces the head.
+    // A base moved back leaves the commit as it is and still changes what the PR holds.
+    if run.sha == run.committed && (!run.pr.is_empty() || run.moved_from.is_empty() || run.moved_from == run.base) {
+        if !run.pr.is_empty() || run.checked_head == run.sha { return .Passed }
+        if republish_checks(mut run, false)? is .Some(event) { return event }
+        return rebased_tree(mut run) ?? .Passed
+    }
+    run.recheck_lines = []
+    // The base the lane was last on. Rewritten history leaves nothing to compare.
+    let old_base = if run.moved_from.is_empty() { text(given, "onto") } else { run.moved_from.clone() }
+    if republish_checks(mut run, !by_hand(run.lane.spec))? is .Some(event) { return event }
+    let left = crew.recheck.changes(run.checkout)
+    let .Some(entries) = left else { return could_not(mut run, "the worktree status could not be read or names an unsafe path", .PathsUnmeasured) }
+    let wrote = entries.len() > 0
+    if crew.publish.head(run.checkout) != .Some(run.sha.clone()) {
+        run.observation = dirtied(run.checkout)
+        return failed(if wrote { .HeadMoved } else { .DirtyWorktree })
+    }
+    if !wrote { run.checked_head = run.sha.clone() }
+    // A link a check added stops the recheck before anything is uncommitted, with no builder turn
+    // (crew/loop.mjs:2934-2945). A hand lane stops on any write further down.
+    if wrote && !by_hand(run.lane.spec) {
+        let seen = dirtied(run.checkout)
+        let event = linked(mut run)
+        if event == .Rework {
+            run.observation = seen
+            return failed(.DirtyWorktree)
+        }
+        if event != .Passed { return event }
+    }
+    let owes_suite = !ci_gate(run) && crew.seat_value.has(run.lane.spec, "suite")
+    if by_hand(run.lane.spec) {
+        if owes_suite {
+            let event = recheck_suite(mut run)?
+            if event != .Passed { return event }
+        }
+        // A hand lane reviews nothing, so what a check wrote stops it once the suite has run.
+        if rebased_tree(mut run) is .Some(event) { return event }
+        run.committed = run.sha.clone()
+        return .Passed
+    }
+    let generated = run.checkout.regenerated.load(.Relaxed)
+    let kept_base = crew.publish.git(run.checkout, ["merge-base", "--is-ancestor", old_base.clone(), run.base.clone()].to_vec()).status == "green"
+    // After any conflict turn of this rebase, no earlier review compares.
+    let reviewed = run.reviewed == .Some(true) && run.conflicts.taken == 0
+    let comparable = reviewed && !wrote && !generated && kept_base
+    let found: crew.recheck.Scope = if comparable { crew.recheck.scope(run.checkout, ends_of(run, old_base)) } else { .Unmeasured }
+    let fields = scope_fields(run)
+    fields.push(("oldBase", string(old_base)))
+    if found is .Disjoint {
+        match reprove(mut run)? {
+            .Passed => {
+                let row: Vec<(str, std.json.Value)> = [("scope", string("measured")), ("review", string("skipped")), ("reason", string("clean-disjoint"))].to_vec()
+                for (key, value) in fields { row.push((key.clone(), value.clone())) }
+                crew.lean_turn.row(mut run.lane, "recheck-scope", .None, row)
+                if owes_suite {
+                    let event = recheck_suite(mut run)?
+                    if event != .Passed { return event }
+                }
+                run.recheck_lines.push("- Carried the review from ${run.committed} on $old_base: the clean rebase shared no path with the base changes.")
+                run.committed = run.sha.clone()
+                run.reviewed = .Some(false)
+                return .Passed
+            },
+            .Rework => { run.observation = .Null },
+            other => { return other },
+        }
+    }
+    let narrowed = !(found is .Unmeasured) && !(found is .Disjoint)
+    // Only lock files are shared: the named tests are proved again and the commit gets a scoped review.
+    if narrowed && run.rechecks < crew.recheck.MAX_RECHECKS && crew.seat_value.items(at(run.lane.spec, "fastChecks")).len() > 0 {
+        if crew.recheck.lock_shared(run.checkout, ends_of(run, old_base)) is .Some(shared) {
+            match lock_checks(mut run)? {
+                .Green => {
+                    let row: Vec<(str, std.json.Value)> = [("scope", string("measured")), ("review", string("scoped")), ("reason", string("lockfile-only")), ("shared", listed(shared.0))].to_vec()
+                    if ci_gate(run) { row.push(("suite", string("skipped"))) }
+                    for (key, value) in fields { row.push((key.clone(), value.clone())) }
+                    crew.lean_turn.row(mut run.lane, "recheck-scope", .None, row)
+                    run.lock_only = true
+                    run.reviewed = .Some(false)
+                    run.reviews.drop_passes()
+                    return checked_again(mut run, object(fields))
+                },
+                .Ended { why } => { return failed(why) },
+                _ => {},
+            }
+        }
+    }
+    // Node measures the paths of a rebase it has no comparable review for, and says why it narrows nothing.
+    let measured = if comparable { !(found is .Unmeasured) } else { !(crew.recheck.scope(run.checkout, ends_of(run, old_base)) is .Unmeasured) }
+    let row: Vec<(str, std.json.Value)> = [("scope", string(if measured { "measured" } else { "unmeasured" })), ("review", string(if run.resolved { "fresh" } else if narrowed { "scoped" } else { "full" }))].to_vec()
+    row.push(("reason", if wrote { string("fast-check-write") } else if !measured { string("scope-unmeasured") } else if !reviewed || !kept_base { string("no-comparable-review") } else if generated { string("generated-conflict") } else { .Null }))
+    for (key, value) in fields { row.push((key.clone(), value.clone())) }
+    crew.lean_turn.row(mut run.lane, "recheck-scope", .None, row)
+    if run.rechecks >= crew.recheck.MAX_RECHECKS {
+        run.observation = object([("rechecks", std.json.Value.from_u64(run.rechecks)), ("head", string(run.sha)), ("onto", string(run.base)), ("committed", string(run.committed))].to_vec())
+        return failed(.RecheckBound)
+    }
+    // What a check wrote is reviewed with the commit, uncommitted on its base.
+    if wrote && uncommit(mut run) is .Some(event) { return event }
+    run.rechecks += 1
+    run.recheck_review = if narrowed { object(fields) } else { .Null }
+    run.reviews.drop_passes()
+    run.reviews.reviewed = ""
+    run.reviewed = .Some(false)
+    // Node's publishing recheck: the review of the moved commit measures no continuity.
+    run.rechecking = true
+    run.ledger.enter(2)
+    .Again
+}
+
+/// Node's verification lines of a rebase, ahead of the proof and the suite.
+fn republish_lines(run: Run) -> Vec<str> {
+    let said: Vec<str> = ["- Re-published commit ${run.sha} on base ${run.base}."].to_vec()
+    if run.recheck_lines.len() > 0 {
+        for line in run.recheck_lines { said.push(line.clone()) }
+    } else {
+        let kind = if run.scoped_review == .Some(true) { "Scoped review" } else { "Review" }
+        said.push("- $kind on ${run.sha}: pass (${if run.lane.tier == "judge" { "reviewer and tech-lead" } else { "reviewer" }}).")
+    }
+    for entry in crew.seat_value.items(at(run.lane.spec, "fastChecks")) {
+        said.push("- Fast check on the build for ${run.sha}: green; ${one_line(crew.seat_value.str_of(entry) ?? "", "")}.")
+    }
+    if ci_gate(run) { said.push("- Required PR checks on ${run.sha}: awaiting confirmation.") }
+    if run.proved_last.len() == 0 { said.push("Proof: no test was named for this build.") }
+    said
+}
+
+/// Writes a republished body; `.Some` is the stop when GitHub did not take it.
+fn rewrite_body(mut run: Run, number: u64, url: str, body: str) -> Option<crew.r#loop.Event>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let repo = "github.com/${crew.ci_wait.repository(url, number) ?? ""}"
+    let edited = crew.publish.edit_body(run.checkout, number, repo, body)
+    let result = object([("status", string(if edited is .None { "green" } else { "unmeasured" })), ("reason", if edited is .None { .Null } else { string("pr-unmeasured") })].to_vec())
+    crew.lean_turn.row(mut run.lane, "check", .Some("publish"), [("check", string("pr-body")), ("result", result)].to_vec())
+    let .Some(found) = edited else { return .None }
+    run.observation = object([("detail", string(found.1))].to_vec())
+    .Some(failed(found.0))
+}
+
+/// Once the required checks are green, a republished body says so.
+fn confirmed(mut run: Run) -> Option<crew.r#loop.Event>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+{
+    let line = "\n- Required PR checks on ${run.published}: "
+    let body = body_of(mut run).replace("${line}awaiting confirmation.", "${line}green.")
+    rewrite_body(mut run, run.pr_number, run.pr.clone(), body)
+}
+
+/// Replaces the PR's head under its lease, rewrites the body, then records the publication.
+fn replace(mut run: Run) -> crew.r#loop.Event
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+{
+    let given = republish_of(run.lane.spec)
+    let expected = text(given, "expectedHead")
+    let pr = published_pr(run.lane.spec)
+    let number = pr.number
+    let url = pr.url.clone()
+    // Read before the push: a body that cannot be built replaces nothing.
+    let body = if by_hand(run.lane.spec) { "" } else { body_of(mut run) }
+    let refused = crew.publish.push_republish(run.checkout, run.sha, expected, pr)
+    let why: str = if refused is .Some(found) { found.0.reason() } else { "" }
+    let push = object([("status", string(if refused is .None { "green" } else { "unmeasured" })), ("reason", if refused is .None { .Null } else { string(why) }), ("head", string(run.sha)), ("parent", string(expected))].to_vec())
+    crew.lean_turn.row(mut run.lane, "check", .Some("publish"), [("check", string("push")), ("result", push.clone())].to_vec())
+    run.outcome = push
+    if refused is .Some(found) {
+        run.observation = object([("detail", string(found.1))].to_vec())
+        return failed(found.0)
+    }
+    if !by_hand(run.lane.spec) && rewrite_body(mut run, number, url, body) is .Some(event) { return event }
+    run.pr = url.clone()
+    run.pr_number = number
+    run.published = run.sha.clone()
+    run.replaced = expected.clone()
+    run.pushed_at = std.sys.Clock.now() / 1000000
+    let named = object([("number", std.json.Value.from_u64(number)), ("url", string(url)), ("state", string("OPEN")), ("headRefName", string(run.checkout.branch)), ("baseRefName", string(run.checkout.base))].to_vec())
+    let opened: Vec<(str, std.json.Value)> = [("status", string("green")), ("reason", .Null), ("pr", named.clone()), ("head", string(run.sha))].to_vec()
+    for (key, value) in crew.publish.take_credit(run.checkout) { opened.push((key.clone(), value.clone())) }
+    crew.lean_turn.row(mut run.lane, "stage-end", .Some("publish"), [("outcome", object(opened))].to_vec())
+    run.ended = true
+    let fields: Vec<(str, std.json.Value)> = [("pr", named), ("rebased", .Bool { value: true })].to_vec()
+    for (key, value) in publication_evidence(run) { fields.push((key.clone(), value.clone())) }
+    if ci_gate(run) { fields.push(("awaitingCi", .Bool { value: true })) }
+    crew.lean_turn.row(mut run.lane, "pr", .None, fields)
+    .Passed
+}
+
+/// The first move of a held build, which takes its uncommitted work to the fetched base.
+fn taken_over(mut run: Run) -> crew.r#loop.Event
+needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
+fails { std.sys.IoError, crew.lean_turn.Unseated } {
+    let onto = crew.publish.onto(run.checkout)
+    if onto.is_empty() { return could_not(mut run, "the base commit could not be read", .RunnerThrew) }
+    match move_build(mut run, onto, "", false)? {
+        .Ended { event } => event,
+        .On { follow_up, feedback, .. } => {
+            // A builder the lead sent back hears the resolution ahead of the finish's own list (crew/loop.mjs:1958).
+            if feedback is .Some(items) { run.feedback = copies(items) }
+            run.base = onto.clone()
+            run.start = onto.clone()
+            // Only the stopped lane's last review, when the spec holds it, has something to carry over.
+            run.reviews.after_move = run.reviews.snapshot.is_some()
+            // Node keeps the saved tech-lead pass over this first move.
+            run.reviews.passes_dropped = .None
+            if !follow_up.is_null() { adopt_build(mut run, follow_up, false) }
+            .Passed
+        },
+    }
+}
+
+/// What a finish run adds to its commit: why the lane stopped and what this run's reviews said.
+fn finish_record(run: Run) -> str {
+    let stop = at(at(run.lane.spec, "finish"), "stop")
+    let seen = at(stop, "observation")
+    let lines: Vec<str> = ["## Finish", "- Stop: ${crew.published_points.one_line(text(stop, "reason"))}${if seen.is_null() { "" } else { ": ${crew.published_points.one_line(std.json.encode(seen))}" }}"].to_vec()
+    if run.finish_reviews.is_empty() { lines.push("- Reviews: unmeasured.") }
+    let nth: u64 = 0
+    for r in run.finish_reviews {
+        nth += 1
+        let said: Vec<str> = []
+        for f in crew.seat_value.items(at(r, "findings")) { said.push("${crew.published_points.one_line(text(f, "id"))} (${crew.published_points.one_line(text(f, "severity"))}) at ${crew.published_points.one_line(text(f, "location"))}: ${crew.published_points.one_line(text(f, "summary"))}") }
+        let found = if said.is_empty() { "none" } else { std.text.join(said, "; ") }
+        lines.push("- Review $nth${if text(r, "role") == "tech-lead" { " (tech-lead)" } else { "" }}: ${crew.published_points.one_line(text(r, "verdict"))}; findings: $found")
+    }
+    std.text.join(lines, "\n")
+}
+
+/// The same for the PR's text, in two sentences.
+fn finish_summary(run: Run) -> str {
+    let fin = at(run.lane.spec, "finish")
+    let carried = if at(fin, "outwardSeed").is_null() { " This report covers only this finish run." } else { " The outward review was carried forward from an earlier run." }
+    let count = run.finish_reviews.len()
+    let verdict = if count == 0 { "" } else { crew.published_points.one_line(text(run.finish_reviews[count - 1], "verdict")) }
+    "The lane stopped with reason ${crew.published_points.one_line(text(at(fin, "stop"), "reason"))}.$carried\n$count ${if count == 1 { "review" } else { "reviews" }} in this finish run; final verdict: ${if verdict.is_empty() { "unmeasured" } else { verdict }}."
+}
+
+/// The report the deciding session reads instead of the journal, then the `finish-ready` row. A run that
+/// cannot write it is not ready.
+fn ready(mut run: Run)
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { std.sys.IoError } {
+    let stop = at(at(run.lane.spec, "finish"), "stop")
+    // The head the run measured: a later one in the checkout is not ready.
+    let head = run.sha.clone()
+    let body = body_of(mut run, true)
+    let rounds = std.json.Value.from_u64(prior_rounds(run.lane.spec) + run.ledger.reviewer.used)
+    let report = object([("schema", string("finish-report/1")), ("lane", string(run.lane.id)), ("stop", object([("reason", at(stop, "reason")), ("observation", at(stop, "observation"))].to_vec())), ("subject", string(run.subject)), ("body", string(body)), ("head", string(head)), ("reviewRounds", rounds.clone()), ("reviews", std.json.Value.List { items: copies(run.finish_reviews).items }), ("measurements", listed(measurements(run)))].to_vec())
+    std.sys.write_text("${run.lane.task_dir}/finish-report.json", "${std.json.encode(report)}\n")?
+    let fields: Vec<(str, std.json.Value)> = [("status", string("ready-for-operator")), ("head", string(head)), ("subject", string(run.subject)), ("body", string(body)), ("reviewRounds", rounds)].to_vec()
+    if crew.seat_value.has(run.lane.spec, "onboarded") { fields.push(("proofChecked", .Bool { value: run.named.len() > 0 })) }
+    if !run.notes.is_empty() { fields.push(("builderNotes", object([("text", string(run.notes)), ("file", string(notes_file(run)))].to_vec()))) }
+    crew.lean_turn.row(mut run.lane, "finish-ready", .None, fields)
+}
+
+/// A planning return by way of the lead, who keeps the held plan or sends the planner back.
+fn reopened(mut run: Run) -> crew.r#loop.Event
+needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
+fails { std.sys.IoError, crew.lean_turn.Unseated } {
+    let planning = planning_of(run.lane.spec)
+    let plan = at(planning, "plan")
+    run.lane.stage = .None
+    let held = crew.lead.Held { role: "planner", reason: text(at(at(run.lane.spec, "finish"), "stop"), "reason"), envelope: plan.clone() }
+    match crew.lead.consult(mut run.lane, mut run.ledger, held, [], false, run.plan_path, entry_items(run.lane.spec))? {
+        .Halt { why, observation } => {
+            run.observation = observation.clone()
+            failed(why)
+        },
+        .Accept => {
+            crew.lean_turn.row(mut run.lane, "stage-start", .Some("plan"), [])
+            run.lane.stage = .Some("plan")
+            let event = adopted(mut run, "plan", plan)?
+            crew.lean_turn.row(mut run.lane, "stage-end", .Some("plan"), [("outcome", object([("envelope", plan.clone())].to_vec()))].to_vec())
+            event
+        },
+        .Bounce { summary, .. } => planned(mut run, "plan", [crew.lead.item("lead-bounce", summary)].to_vec())?,
+    }
+}
+
+/// Whether the lane's plan stage is still the lead's to open.
+fn by_lead(run: Run) -> bool {
+    run.files.is_none() && text(planning_of(run.lane.spec), "entry") == "lead"
+}

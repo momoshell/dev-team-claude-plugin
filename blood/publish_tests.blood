@@ -97,6 +97,17 @@ test "a snapshot sees an edit of the same size made in the second the file was s
     } }
 }
 
+test "a snapshot leaves a file of the task folder that it did not write" {
+    provide { std.sys.Host } { provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let at = checkout(std.test.TempDir.path(dir).clone())?
+        let _ = sh(at.task_dir, "echo mine > .publish-index && mkdir .publish-index.0 && echo mine > .publish-index.0/index")?
+        assert snapshot(at) is .Some(_)
+        assert sh(at.task_dir, "cat .publish-index .publish-index.0/index | tr '\n' ' '; ls -d .publish-index*  | tr '\n' ' '")? == "mine mine .publish-index .publish-index.0"
+    } }
+}
+
 test "commit refuses an unchanged tree without staging or committing" {
     provide { std.sys.Host } { provide { std.sys.ProcSys, std.sys.Signals.Test } {
         let dir = std.test.TempDir.new()?
@@ -430,6 +441,42 @@ test "rebase does not run when the ignored or base paths cannot be listed" {
             assert rebase(broken) is .Refused { .. }
             assert state(at)? == before
         }
+    } }
+}
+
+/// `at` regenerating `dist/` with a command that writes nothing.
+fn generating(at: Checkout, git: str) -> Checkout {
+    let generated = crew.record_json.parse("{\"paths\":[\"dist/\"],\"command\":\"true\",\"args\":[]}") ?? std.json.Value.Null
+    Checkout { cwd: at.cwd.clone(), task_dir: at.task_dir.clone(), branch: at.branch.clone(), base: at.base.clone(), git: git.clone(), generated }
+}
+
+test "a generated checkout does not rebase when its lane commits cannot be counted" {
+    provide { std.sys.Host } { provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let root = std.test.TempDir.path(dir).clone()
+        let at = checkout(root)?
+        diverge(at, "b")?
+        let before = state(at)?
+        for answer in ["exit 1", "echo nope; exit 0"] {
+            let broken = with_git(at, root, "case \"$$*\" in *'rev-list --count'*) $answer ;; esac")?
+            assert refusal(rebase(generating(at, broken.git))).0 == "rebase-failed"
+            assert state(at)? == before
+        }
+    } }
+}
+
+test "a tab in a generated path is not read as the base's stage" {
+    provide { std.sys.Host } { provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let root = std.test.TempDir.path(dir).clone()
+        let at = checkout(root)?
+        // The base deletes what the lane changed, so the conflict has no stage 2.
+        let _ = sh(at.cwd, "mkdir dist && echo one > 'dist/item 2\tcopy' && git add dist && git commit -qm dist && git push -q origin lane:trunk && echo mine > 'dist/item 2\tcopy' && git commit -qam mine && git clone -q -b trunk ../origin.git ../other && cd ../other && git rm -q -r dist && git -c user.name=t -c user.email=t@example.invalid commit -qm gone && git push -q origin trunk")?
+        assert fetch(at)
+        assert refusal(rebase(generating(at, "git"))).0 == ""
+        assert sh(at.cwd, "ls dist 2>/dev/null; true")? == ""
     } }
 }
 

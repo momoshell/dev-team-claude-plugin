@@ -34,7 +34,6 @@ fn why(resolved: Resolved) -> str {
     match resolved {
         .Stopped { why, .. } => why.reason(),
         .Done { .. } => "done",
-        .Unproven { .. } => "unproven",
         .Held { .. } => "held",
     }
 }

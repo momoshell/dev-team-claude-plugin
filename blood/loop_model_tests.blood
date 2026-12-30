@@ -103,12 +103,13 @@ fn passes_raised(s: Rules) -> bool {
     s.at != .Rebase && (s.tier != .Mechanical || s.at != .Predict)
 }
 
-struct Lane { tier: Tier, rows: Vec<Row> }
+/// `finish` is a finish of a held build: reviewed before its suite, with no plan and no commit.
+struct Lane { tier: Tier, rows: Vec<Row>, finish: bool = false }
 
 impl verify.Model<Rules, Act> for Lane {
     fn init(m: Self, mut out: Vec<Rules>) {
         // A mechanical lane has no planner.
-        let first: Stage = if m.tier == .Mechanical { .BaseFetch } else { .Plan }
+        let first: Stage = if m.tier == .Mechanical || m.finish { .BaseFetch } else { .Plan }
         out.push(Rules { at: first, tier: m.tier, built: 0, passed: 0, second: 0, committed: 0, repaired: false, ending: .Open })
     }
 
@@ -118,6 +119,8 @@ impl verify.Model<Rules, Act> for Lane {
         if may_rework(s.at) { out.push(Act { event: .Rework, raise: .None }) }
         out.push(Act { event: .Failed { why: .RunnerThrew }, raise: .None })
         if again(s.at) is .Some(_) { out.push(Act { event: .Again, raise: .None }) }
+        // A finish is reviewed by its one reviewer whatever the lane is raised to.
+        if m.finish { return }
         for tier in raises(s) {
             if passes_raised(s) { out.push(Act { event: .Passed, raise: .Some(tier) }) }
             if may_rework(s.at) { out.push(Act { event: .Rework, raise: .Some(tier) }) }
@@ -136,6 +139,13 @@ impl verify.Model<Rules, Act> for Lane {
                     n.second = s.built
                     // The first seat asked for changes, so this build is not committed.
                     if s.passed != s.built { return .Some(goto(n, .Build)) }
+                }
+                if m.finish && s.at == .Review { return .Some(goto(n, .Suite)) }
+                if m.finish && s.at == .Suite { return .Some(goto(n, .OutwardCheck)) }
+                if m.finish && s.at == .Predict { return .Some(goto(n, .Review)) }
+                if m.finish && s.at == .Recheck {
+                    n.ending = .Pr
+                    return .Some(n)
                 }
                 if s.at == .Commit { n.committed = s.built }
                 if s.at == .Suite && s.tier == .Mechanical {
@@ -186,7 +196,11 @@ impl verify.Model<Rules, Act> for Lane {
         if s.tier == .Mechanical && (s.at == .Review || s.at == .SecondReview) {
             broken.push(verify.FailureId.invariant("mechanical", .Custom("a mechanical lane was reviewed")))
         }
-        if (s.at == .Publish || s.ending == .Pr) && (s.committed == 0 || s.committed != s.passed) {
+        if m.finish {
+            if s.ending == .Pr && (s.built == 0 || s.passed != s.built) { broken.push(verify.FailureId.invariant("ready", .Custom("ready with a build the reviewer did not pass"))) }
+            if s.ending == .Pr && s.committed != s.passed { broken.push(verify.FailureId.invariant("ready", .Custom("ready without a commit"))) }
+            if s.at == .Publish { broken.push(verify.FailureId.invariant("finish", .Custom("a finish published"))) }
+        } else if (s.at == .Publish || s.ending == .Pr) && (s.committed == 0 || s.committed != s.passed) {
             broken.push(verify.FailureId.invariant("publish", .Custom("publish without a commit")))
         }
     }
@@ -194,12 +208,14 @@ impl verify.Model<Rules, Act> for Lane {
 
 /// Runs every event the dispatcher could be offered in every state the rules reach, side by side
 /// with the dispatcher over `rows`. Returns the first disagreement, or "".
-fn disagreement(tier: Tier, rows: Vec<Row>) -> str {
-    let model = Lane { tier, rows: rows.clone() }
+fn disagreement(tier: Tier, rows: Vec<Row>, finish: bool = false) -> str {
+    let model = Lane { tier, rows: rows.clone(), finish }
     let queue: Vec<(Rules, State)> = []
     let inits: Vec<Rules> = []
     verify.Model.init(model, mut inits)
-    queue.push((inits[0], start(if tier == .Mechanical { "mechanical" } else if tier == .Judge { "judge" } else { "build" })))
+    let first = start(if tier == .Mechanical { "mechanical" } else if tier == .Judge { "judge" } else { "build" })
+    if finish { first.at = .BaseFetch }
+    queue.push((inits[0], first))
     let seen: Set<Rules> = Set.new()
     let at: u64 = 0
     while at < queue.len() {
@@ -211,7 +227,7 @@ fn disagreement(tier: Tier, rows: Vec<Row>) -> str {
         if !ends(rows, real) { return "${rule.at}: no ending is reachable" }
         if !broken.is_empty() { return "rule broken at ${rule.at}: ${verify.FailureId.text(broken[0].clone())}" }
         let acts: Vec<Act> = [Act { event: .Passed, raise: .None }, Act { event: .Rework, raise: .None }, Act { event: .Again, raise: .None }, Act { event: .Failed { why: .RunnerThrew }, raise: .None }]
-        if rule.ending == .Open {
+        if rule.ending == .Open && !finish {
             for tier in raises(rule) {
                 if passes_raised(rule) { acts.push(Act { event: .Passed, raise: .Some(tier) }) }
                 acts.push(Act { event: .Rework, raise: .Some(tier) })
@@ -246,6 +262,12 @@ test "thin lane dispatcher conforms to the independent model" {
         let found = verify.Spec.try_explore(verify.spec(Lane { tier, rows: table() }), verify.ExploreOptions { name: "lane" })
         assert found.space.is_exhausted()
     }
+}
+
+test "a finish of a held build is reviewed before its suite and ends committed, unpublished" {
+    assert disagreement(.Build, finish_table(), true) == ""
+    let found = verify.Spec.try_explore(verify.spec(Lane { tier: .Build, rows: finish_table(), finish: true }), verify.ExploreOptions { name: "finish" })
+    assert found.space.is_exhausted()
 }
 
 test "a spent seat takes no third turn until its bound is widened once" {

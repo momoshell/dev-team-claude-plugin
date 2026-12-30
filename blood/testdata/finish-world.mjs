@@ -404,6 +404,13 @@ if (group === 'report') {
   assert.equal(finish(odd, 'raw', ['lane9', '--return', guide]).status, 0)
   for (let waited = 0; !existsSync(join(odd.home, 'ran')) && waited < 5000; waited += 20) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20)
   assert.deepEqual(JSON.parse(readFileSync(join(odd.home, 'ran'), 'utf8')).slice(-2), [null, true], 'the run keeps a PATH and loses a Git redirect that are not UTF-8')
+  // Under the flag `finish.json` goes to this executable's `lean`, which refuses this synthetic spec before any seat.
+  const flagged = world(join(scratch, 'flagged'), on(stopped))
+  assert.equal(finish(flagged, 'blood', ['lane9', '--return', guide], { CREW_BLOOD_LOOP: '1' }).status, 0)
+  const refusedLog = join(flagged.home, '.crew/briefs/started/lane9.run.log')
+  for (let waited = 0; !readFileSync(refusedLog, 'utf8') && waited < 5000; waited += 20) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20)
+  assert.match(readFileSync(refusedLog, 'utf8'), /^crew lean: invalid spec: /)
+  assert.equal(existsSync(join(flagged.home, 'ran')), false, 'the Node loop is not started')
   for (const [name, rows, row] of [['ready', readyRows, at], ['stopped', stopped, stopped.length - 1]]) {
     const kept = world(join(scratch, `no-row-${name}`), on(rows))
     chmodSync(join(kept.task, 'journal.jsonl'), 0o444)

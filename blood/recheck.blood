@@ -4,28 +4,76 @@ namespace crew.recheck
 
 pub const MAX_RECHECKS: u64 = 3
 
+/// One record of `git status --porcelain=v1 -z`.
+pub struct Change {
+    pub x: u8
+    pub y: u8
+    pub path: str
+    /// Where a renamed or copied entry came from, else empty.
+    pub from: str
+}
+
+fn coded(c: u8) -> bool {
+    let codes = " MTADRCU?!"
+    for i in 0..codes.len() { if codes.byte(i) == c { return true } }
+    false
+}
+
+fn safe(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") || path.contains("\\") { return false }
+    path.split("/").all({ part => !part.is_empty() && part != "." && part != ".." && crew.onboard_record.lower(part) != ".git" })
+}
+
+/// Node's `parseChangedPaths`: `.None` when the status is cut short, mis-framed or names an unsafe
+/// path. A U+FFFD is left to the callers that refuse it.
+pub fn parse_changes(stdout: str) -> Option<Vec<Change>> {
+    let out: Vec<Change> = []
+    if stdout.is_empty() { return .Some(out) }
+    if !stdout.ends_with("\0") { return .None }
+    let parts = stdout.split("\0")
+    let i: u64 = 0
+    // The last part is what follows the final NUL.
+    while i + 1 < parts.len() {
+        let entry = parts[i]
+        i += 1
+        if entry.len() < 4 || entry.byte(2) != ' ' { return .None }
+        let x = entry.byte(0)
+        let y = entry.byte(1)
+        if !coded(x) || !coded(y) { return .None }
+        let path = entry[3..entry.len()].clone()
+        let from = ""
+        if x == 'R' || x == 'C' || y == 'R' || y == 'C' {
+            if i + 1 >= parts.len() { return .None }
+            from = parts[i].clone()
+            i += 1
+            if !safe(from) { return .None }
+        }
+        if !safe(path) { return .None }
+        out.push(Change { x, y, path, from })
+    }
+    .Some(out)
+}
+
+/// What the worktree holds that HEAD does not; `.None` when that cannot be read or trusted.
+pub fn changes(at: crew.publish.Checkout) -> Option<Vec<Change>>
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let listed = crew.publish.command(at, ["status", "--porcelain=v1", "--untracked-files=all", "-z"])
+    if listed.status != "green" { return .None }
+    parse_changes(listed.stdout)
+}
+
 /// The changed worktree paths that are now symlinks, sorted. `.None` when Git cannot say. A modified
 /// or renamed entry alone may already have been a link, so only added and retyped ones count.
 pub fn links(at: crew.publish.Checkout) -> Option<Vec<str>>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
-    let listed = crew.publish.command(at, ["status", "--porcelain=v1", "--untracked-files=all", "-z"])
-    if listed.status != "green" { return .None }
+    let .Some(entries) = changes(at) else { return .None }
     let out: Vec<str> = []
-    let source = false
-    for entry in listed.stdout.split("\0") {
-        // A rename or copy is followed by the path it came from.
-        if source {
-            source = false
-            continue
-        }
-        if entry.len() < 4 { continue }
-        let x = entry.byte(0)
-        let y = entry.byte(1)
-        if x == 'R' || x == 'C' { source = true }
+    for entry in entries {
+        let x = entry.x
+        let y = entry.y
         if y == 'D' || !(x == 'T' || x == 'A' || x == '?' || y == 'T' || y == 'A' || y == '?') { continue }
-        let path = entry[3..entry.len()].clone()
         try {
-            if std.sys.Fs.lstat("${at.cwd}/$path")?.kind == .Symlink { out.push(path) }
+            if std.sys.Fs.lstat("${at.cwd}/${entry.path}")?.kind == .Symlink { out.push(entry.path.clone()) }
         } catch {
             // A path that is gone or cannot be read is not a link the build added.
             std.sys.IoError { .. } => continue,
@@ -95,14 +143,16 @@ fn detail(why: crew.r#loop.Stop, said: str) -> Moved {
     refused(why, [("detail", string(said))].to_vec())
 }
 
-/// Uncommits a build that is now on `onto`. A base that holds it already leaves nothing to do, unless
-/// the builder is still `owed` a turn.
-pub fn landed(mut lane: crew.lean_turn.Lane, at: crew.publish.Checkout, head: str, onto: str, follow_up: std.json.Value, owed: bool) -> Moved
+/// Uncommits a build that is now on `onto`. `stop_if_empty` is for a move that checks a build before going on:
+/// a base that holds it already leaves nothing to do, unless the builder is still owed a turn.
+pub fn landed(mut lane: crew.lean_turn.Lane, at: crew.publish.Checkout, wip: str, head: str, onto: str, follow_up: std.json.Value, stop_if_empty: bool) -> Moved
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
-    if head == onto && !owed { return refused(.NothingToCommit, [("head", string(head)), ("onto", string(onto))].to_vec()) }
-    let reset = crew.publish.command(at, ["reset", "--soft", onto.clone()])
-    staged(mut lane, at, "uncommit", crew.record_json.object(outcome(reset.status, reset.reason)))
-    if reset.status != "green" { return detail(.RunnerThrew, "the build could not be uncommitted") }
+    if stop_if_empty && head == onto { return refused(.NothingToCommit, [("head", string(head)), ("onto", string(onto))].to_vec()) }
+    if !wip.is_empty() || head != onto {
+        let reset = crew.publish.command(at, ["reset", "--soft", onto.clone()])
+        staged(mut lane, at, "uncommit", crew.record_json.object(outcome(reset.status, reset.reason)))
+        if reset.status != "green" { return detail(.RunnerThrew, "the build could not be uncommitted") }
+    }
     .Onto { onto: onto.clone(), follow_up: follow_up.clone() }
 }
 
@@ -110,21 +160,15 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
 /// added-then-deleted entry leaves the index. `.Some` is why the move cannot go on.
 fn settled(mut lane: crew.lean_turn.Lane, at: crew.publish.Checkout, predicted: str) -> Option<Moved>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
-    let listed = crew.publish.command(at, ["status", "--porcelain=v1", "--untracked-files=all", "-z"])
-    if listed.status != "green" { return .Some(detail(.PathsUnmeasured, "the worktree status could not be read")) }
+    let found = changes(at)
+    let .Some(entries) = found else { return .Some(detail(.PathsUnmeasured, "the worktree status could not be read or names an unsafe path")) }
     let dropped: Vec<str> = []
     let edited = false
-    let source = false
-    for entry in listed.stdout.split("\0") {
-        if source {
-            source = false
-            continue
-        }
-        if entry.len() < 4 { continue }
-        let x = entry.byte(0)
-        if x == 'R' || x == 'C' { source = true }
-        if entry[0..2] == "AD" { dropped.push(entry[3..entry.len()].clone()) }
-        else if entry.byte(1) != ' ' { edited = true }
+    for entry in entries {
+        // A replacement character may stand for bytes Git would not take back (crew/loop.mjs:1763).
+        if entry.path.contains("\u{FFFD}") || entry.from.contains("\u{FFFD}") { return .Some(detail(.PathsUnmeasured, "a changed path is not UTF-8")) }
+        if entry.x == 'A' && entry.y == 'D' { dropped.push(entry.path.clone()) }
+        else if entry.y != ' ' { edited = true }
     }
     if !predicted.is_empty() {
         let written = crew.publish.command(at, ["write-tree"])
@@ -142,12 +186,10 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
 /// `moveBuild`: commits the uncommitted build, rebases it on `onto` and uncommits it there. A rebase
 /// that fails leaves the build as it was, uncommitted. A conflict leaves it committed, for the
 /// builder's turn and then `landed` or `restore`. `predicted` is the staged tree a prediction read, empty on the refresh.
-pub fn move_build(mut lane: crew.lean_turn.Lane, at: crew.publish.Checkout, onto: str, predicted: str) -> Moved
+pub fn move_build(mut lane: crew.lean_turn.Lane, at: crew.publish.Checkout, onto: str, predicted: str, precheck: bool) -> Moved
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     let unsettled = settled(mut lane, at, predicted)
     if unsettled is .Some(why) { return why }
-    let added = crew.publish.git(at, ["add", "-A"].to_vec())
-    if added.status != "green" { return .Refused { why: .PathsUnmeasured, observation: crew.review.evidence(added) } }
     let found_head = crew.publish.head(at)
     let .Some(head) = found_head else { return detail(.RunnerThrew, "HEAD could not be read") }
     let found_tree = crew.publish.snapshot(at)
@@ -156,7 +198,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
     let .Some(paths) = held else { return detail(.PathsUnmeasured, "the changed paths could not be read") }
     let wip = ""
     if paths.len() > 0 {
-        match crew.publish.commit(at, tree, head, "wip: crew pre-check base") {
+        match crew.publish.commit(at, tree, head, if precheck { "wip: crew pre-check base" } else { "wip: crew finish base" }) {
             .Commit { head } => {
                 wip = head.clone()
                 let done = outcome("green", "")
@@ -165,22 +207,30 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
             },
             .Refused { why, detail: said } => { return detail(why, said) },
         }
+    } else {
+        // Nothing to commit. The live index is staged only here: a commit that fails leaves it as it was.
+        let added = crew.publish.git(at, ["add", "-A"].to_vec())
+        if added.status != "green" { return .Refused { why: .PathsUnmeasured, observation: crew.review.evidence(added) } }
     }
     let rebased = crew.publish.rebase_onto(at, .Some(onto.clone()))
     staged(mut lane, at, "rebase", rebase_result(rebased))
     match rebased {
-        .Onto { head, .. } => landed(mut lane, at, head, onto, .Null, false),
+        .Onto { head, .. } => landed(mut lane, at, wip, head, onto, .Null, precheck),
         .Conflict { conflicts, .. } => .Conflict { wip, conflicts: conflicts.clone() },
-        .Refused { why, detail: said } => restore(mut lane, at, wip) ?? detail(why, said),
+        .Refused { why, detail: said } => {
+            // An unproven checkout is left as it is (crew/loop.mjs:1784).
+            if why == .CleanupUnproven { return detail(why, said) }
+            restore(mut lane, at, wip, precheck) ?? detail(why, said)
+        },
     }
 }
 
 /// Uncommits a build still on its `wip` commit; a finished resolution is kept where it is.
-pub fn restore(mut lane: crew.lean_turn.Lane, at: crew.publish.Checkout, wip: str) -> Option<Moved>
+pub fn restore(mut lane: crew.lean_turn.Lane, at: crew.publish.Checkout, wip: str, precheck: bool) -> Option<Moved>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     if wip.is_empty() || crew.publish.head(at) != .Some(wip.clone()) { return .None }
     let restored = crew.publish.command(at, ["reset", "--soft", "$wip^"])
-    staged(mut lane, at, "uncommit", crew.record_json.object(outcome(restored.status, restored.reason)))
+    staged(mut lane, at, if precheck { "uncommit" } else { "base-restore" }, crew.record_json.object(outcome(restored.status, restored.reason)))
     if restored.status != "green" { return .Some(detail(.RunnerThrew, "cleanup-unproven")) }
     .None
 }

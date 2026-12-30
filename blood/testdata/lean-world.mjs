@@ -902,6 +902,34 @@ assert.deepEqual(seen.blood.stops, seen.node.stops)
 assert.deepEqual([seen.blood.next, seen.node.next], [['fetch', 'build'], ['build-paths', 'build']])
 assert.equal(seen.node.turns, seen.blood.turns)
 
+// Paused before the outward scan and again with its answers owed, while the base moves: the scan and the
+// builder hear the guidance, the items are sent once and the saved test is measured on the build's base.
+const outwardSeen = {}
+for (const [runtime, program, ask] of [['blood', BLOOD, NODE_PAUSE], ['node', NODE, BLOOD_PAUSE]]) {
+  const lane = world('outward-items', `cont-outward-${runtime}`, 'dt-lane')
+  const stops = [], next = []
+  const note = (ran) => {
+    assert.equal(verdictOf(lane)?.reason, 'paused', `${runtime}: ${ran.out}`)
+    stops.push([verdictOf(lane).observation.lastStage, rolesOf(lane)])
+    next.push(verdictOf(lane).observation.nextStage)
+  }
+  note(await pausedRun(lane, program, 'reviewer', ask))
+  note(await pausedRun(lane, program, 'reviewer', ask, resume(lane, 'first words')))
+  assert.match(lane.prompt('reviewer', 4), /first words/, runtime)
+  moveBase(lane)
+  const ran = await launch(lane, program, resume(lane, 'second words')).ended
+  assert.equal(ran.status, 0, `${runtime}: ${ran.out}`)
+  // Node names its own step for the changed paths, as above.
+  assert.deepEqual(next, ['outward-review', runtime === 'blood' ? 'build' : 'paths'])
+  for (const words of [/first words/, /second words/, /"id":"outward-item-1"/]) assert.match(lane.prompt('builder', 5), words, runtime)
+  lane.git(lane.origin, 'merge-base', '--is-ancestor', 'trunk', 'lane')
+  const rows = lane.rows(), ends = (stage) => rows.filter((row) => row.event === 'stage-end' && row.stage === stage)
+  const { repro } = ends('outward-rerun').at(-1).outcome.checks.find((check) => check.repro)
+  outwardSeen[runtime] = { stops, turns: rolesOf(lane), scans: ends('outward-review').length, fixes: ends('build').filter((row) => row.outcome.openFindingsFix).length, reruns: ends('outward-rerun').length, repro: [repro.initial.state, repro.rerun.state] }
+}
+assert.deepEqual(outwardSeen.blood, outwardSeen.node)
+assert.deepEqual([outwardSeen.blood.scans, outwardSeen.blood.fixes, outwardSeen.blood.reruns, outwardSeen.blood.repro], [1, 1, 1, ['red', 'green']])
+
 // A request taken after the last rebase: the resumed run takes the moved base in before publishing,
 // also when that rebase had moved the commit already. The PR names the commit the suite ran on.
 for (const moved of [false, true]) {

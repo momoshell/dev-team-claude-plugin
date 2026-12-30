@@ -62,6 +62,8 @@ const scan = (documents, sources) => {
           (file === 'docs/conventions.md' && path === 'spec-lint.mjs')) continue
       // The lane spec and onboarding output live outside the tree; migration inputs may not exist here.
       if (!citation[2] && (path === 'task/lean.json' ||
+          (path === 'board.json' && ['crew/README.md', 'skills/crew-onboard/SKILL.md', 'skills/crew-recovery/SKILL.md', 'skills/lane-brief/SKILL.md'].includes(file)) ||
+          (path === 'task/board.jsonl' && ['crew/README.md', 'skills/crew-recovery/SKILL.md'].includes(file)) ||
           (['.crew/project.json', '.crew/agents.json'].includes(path) && ['crew/README.md', 'skills/crew-onboard/SKILL.md'].includes(file)) ||
           (path === 'project.json' && file === 'skills/crew-onboard/SKILL.md'))) continue
       // These are Git refs, example-project paths or import specifiers, not repo paths.

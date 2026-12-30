@@ -76,7 +76,7 @@ async function reapGroup(child, probe, isClosed, reapSleep) {
   return until(REAP_SETTLE_MS)
 }
 
-export async function runSuite({ cwd, command, args = [], timeoutMs = DEFAULT_TIMEOUT_MS, suiteLock = false, suiteSlots = 1, lane, signal } = {}, deps = {}) {
+export async function runSuite({ cwd, command, args = [], timeoutMs = DEFAULT_TIMEOUT_MS, suiteLock = false, suiteSlots = 1, lane, signal, env: added } = {}, deps = {}) {
   if (process.platform === 'win32') return Promise.resolve(unmeasured('unsupported-platform'))
   const valid = typeof cwd === 'string' && cwd !== '' && typeof command === 'string' && command !== ''
     && Array.isArray(args) && args.every((arg) => typeof arg === 'string')
@@ -101,7 +101,7 @@ export async function runSuite({ cwd, command, args = [], timeoutMs = DEFAULT_TI
   const result = await new Promise((resolveRun) => {
     let child
     try {
-      const env = cleanEnv()
+      const env = { ...cleanEnv(), ...added }
       if (lane !== undefined) env.CREW_LANE = lane
       const launch = lock ? lock.command(command, args) : { command, args }
       child = spawn(launch.command, launch.args, { cwd, detached: true, stdio: lock ? ['pipe', 'pipe', 'pipe', 'ipc'] : ['ignore', 'pipe', 'pipe'], env })

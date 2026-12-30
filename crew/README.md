@@ -6,7 +6,7 @@ and records it ([ADR-052](../docs/adr/adr-052-agents-do-the-work.md)).
 plan, superseded by this README.
 
 ```
-crew onboard [--check <draft.json> | --seats] [--checkout <dir>] # migrate, calibrate or probe seats
+crew onboard [--check <draft.json> | --seats | --boards | --board <draft.json>] [--checkout <dir>] # migrate, calibrate, probe seats or set up a board
 crew start <brief.md> [--checkout <dir>] [--allow-red-base] # worktree + journal + a detached lane
 crew lanes [--all] [--json]                          # list lanes from their journals
 crew inbox [--all] [--json]                          # what needs the operator, here and on each peer
@@ -761,6 +761,41 @@ Local roster files layer project `~/.crew/projects/github.com/<owner>/<repo>/age
 
 A frontmatter tier override replaces only the fields it names and keeps a raw override model id exactly as written, with no namespace translation. A provider failure does not reseat the seat on another cell: the retry ladder in `crew/acp/provider.mjs` backs off and retries, and once the retry bound is exhausted the lane stops with the provider failure named.
 
+### Project board and assignee
+
+Crew can assign a lane's issue and move its card on a GitHub project board. It is off until `board.json` sits beside the project record in `~/.crew/projects/github.com/<owner>/<repo>/`. With no file, crew makes no `gh` call for it, writes nothing and prints nothing.
+
+```json
+{
+  "assignee": "@me",
+  "project": { "owner": "octo-org", "number": 5, "field": "Status" },
+  "columns": { "started": "In progress", "review": "In review", "stopped": "Blocked", "done": "Done" }
+}
+```
+
+`assignee` is a login or `@me` (the default, the account `gh` uses on that machine). `project` and `columns` come together; without both, crew only assigns. `field` defaults to `Status`, and each column may be left out. Unknown keys, wrong types and a symbolic link make the file invalid: crew warns and the lane goes on. Crew reads the file at each move, so a correction reaches running lanes. Set it up with `crew onboard --boards` (reads only, proposes a file) and `crew onboard --board <draft.json>` (checks the draft against GitHub, then writes it). Neither recalibrates the project record.
+
+The issue is the brief's `closes`. With `closes: null` and `source: issue N`, issue N gets the `started` move only. It is always in the repository the project directory names. When the number names a pull request or an issue moved elsewhere, crew writes nothing and warns `wrong-issue`.
+
+| Move | When |
+|---|---|
+| `started`, and the assignment | The run that `crew start` or `crew finish --return` launched makes it first, beside its first stage. Not on a `chain` answer or `--rebase` |
+| `review` | The PR is recorded: by the loop (beside the CI wait), `finish --accept` or `record-pr` |
+| `stopped` | A run ends `stopped` for any reason but `paused`, or `finish --abandon` |
+| `done` | `crew closeout` archived a merged lane and the issue is closed |
+
+Assigning adds the login and removes nobody. A missing card is added. A closed issue gets no move but `done`, and an open issue gets no `done`. `review` and `stopped` leave a card in the `done` column; `started` moves it when the issue is open. Archived cards are left alone.
+
+One run makes its moves one after another, so a run that stops while `started` is still under way ends with its card in the `stopped` column. The run ends only when its last move has ended or run out of time. No move looks at other lanes, processes, claims or journals.
+
+Crew rereads the issue's state and the card before each column write, and reads the issue and card back after. A column that differs is written once more. A move gets 20 seconds in all and never changes an exit code, verdict, journal or PR. Every `gh` call, `crew onboard` included, gets `GH_REPO=<owner>/<repo>` of the lane's repository, so a `gh` wrapper that picks the account by repository picks the right one.
+
+Each attempt is one row in `task/board.jsonl`, with the wanted value, the value read and a reason for each of the assignment and the column. The run writes the lines of its own moves to its log. `finish --accept`, `finish --abandon`, `record-pr` and `closeout` print one line, and `crew show <lane>` warns while the latest attempt failed, or when it cannot read the log.
+
+Assigning needs the `repo` scope. Boards need `project` too (`read:project` is not enough): run `gh auth refresh -s project`.
+
+Not seen: another lane for the same issue, on this machine or another (when one of them stops, the card can show the stopped column while the other still runs); an earlier run of the same lane (a stopped run can still be finishing its `stopped` move when a quick `crew finish --return` launches the next run, so the card can show the stopped column while the returned run works); a run that is killed (its card stays until a later `finish --return`, `finish --accept`, `finish --abandon`, `record-pr` or, after a merge, plain `closeout` moves it; bare `crew finish` and `closeout --discard` move nothing, so move a discarded lane's card by hand, or run `finish --abandon` first where it is accepted); and a change someone or a GitHub workflow makes after the read-back.
+
 ## Runtime feature map
 | Feature | Where it lives | ADR | Doc |
 |---|---|---|---|
@@ -1218,6 +1253,7 @@ ending, add a row with each reader's expected result in
 - `lane-overlap.mjs`: measure overlap with peer lanes and open PRs.
 - `loop-continuation.mjs`: record stage results, replay them on resume and compare a paused checkout.
 - `memory-md.mjs`: read Markdown memory and its linked files within a byte budget.
+- `board.mjs`: assign a lane's issue and move its card, and set up `board.json`.
 - `onboard.mjs`: validate project settings and calibrate proof runners.
 - `pause-state.mjs`: read and write a lane's pause request.
 - `proof-reporter.mjs`: emit Node test events for proof.

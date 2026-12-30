@@ -529,6 +529,25 @@ are not checked.
 
 Before discarding a closed PR, check whether the worktree is the only copy of the build.
 
+## Board warnings
+
+With a `board.json`, `crew show <lane>` prints `board: warning:` while the
+lane's latest board attempt failed, and `board log unreadable` when it cannot
+read `task/board.jsonl`. A warning never explains a stop: the lane's result is
+unaffected. `task/board.jsonl` has the wanted value, the value read and the
+reason. For a permission reason, run `gh auth refresh -s project` as the named
+account. Fix `board.json` with `crew onboard --board`; the next move rereads it.
+Crew does not repeat a failed move. A later move writes only its own column, and
+only a start or `finish --return` assigns, so after fixing the cause set a
+missing assignee or column by hand.
+
+A killed run moves nothing. Its card stays until a later `finish --return`,
+`finish --accept`, `finish --abandon`, `record-pr` or, after a merge, plain
+`closeout` moves it. Bare `crew finish` and `closeout --discard` move nothing, so
+move a discarded lane's card by hand, or run `finish --abandon` first where it is
+accepted. Another lane for the same issue is not seen, so one that stops can put
+the card in the stopped column while the other still runs.
+
 ## Delegate a hand finish or fix
 
 Give each subagent one lane or one PR. Brief it to commit the build or wanted

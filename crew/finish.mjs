@@ -39,11 +39,12 @@
 // (the first attempt's budget for a verified automatic proof retry).
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, closeSync, constants, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
+import { moveBoard } from './board.mjs'
 import { DIRTY_PATHS_MAX, FINISH_REVIEW_ROUNDS, applyWaveLabel, checkRepublish, composeLanePrBody, openPullRequest, proofRetryTimeoutMs, runSuite, validTimeout, withoutIssueTokens } from './checks.mjs'
 import { HEX_OID, LANE, RUN_OPTIONS, buildHow, describeError, finishFindingRole, isObject, lastReviewedPoints, MAX_OPEN_FINDINGS_TURNS, mergeReviewFindings, openPointLine, orderedFindings, outwardPoints, parseJournalRows, resumesPause, sleepSync, techLeadSeedFindings, trackOpenFindings, validOid, validOpenFindings, within } from './lane-core.mjs'
 import { checkoutDrift, readContinuation } from './loop-continuation.mjs'
@@ -127,6 +128,15 @@ function requireUnchanged(d, lane, crewRoot, loaded, what) {
   const current = loadLane(d, lane, crewRoot)
   if (!isDeepStrictEqual(current, loaded)) throw new FinishRefusal('finish-running', `lane ${lane} changed while ${what}`)
   return current
+}
+
+// Ends the journal's last line before this command, or the run it launches, appends after it. Call it under a claim,
+// after the lane was checked unchanged: `text` must still be the file's bytes.
+function endJournalLine(d, { lane, journal, text }) {
+  if (text.endsWith('\n')) return
+  try { d.appendFileSync(journal, '\n', { flag: constants.O_WRONLY | constants.O_APPEND }) } catch (error) {
+    throw new FinishRefusal('finish-unreadable', `cannot end the last line of lane ${lane}'s journal: ${error?.code ?? error?.message}`)
+  }
 }
 
 function requireLaneLocation(crewRoot, { lane, journal, spec, taskDir }) {
@@ -733,6 +743,9 @@ export function finishLane({ lane, root, deps = {}, guidance, priorReviewRounds 
       if (local?.status !== 'green' || String(local.stdout ?? '').trim() !== undo.head) throw new FinishRefusal('finish-committed', `lane ${lane}'s committed build is not the checkout HEAD`)
       // The reset moves whichever branch is checked out: another branch at the same commit must never be reset.
       if (!onLaneBranch(d, spec)) throw new FinishRefusal('finish-committed', `lane ${lane}'s checkout is not on its branch ${spec.branch}`)
+    }
+    endJournalLine(d, loaded)
+    if (standing) {
       if (d.git(spec.cwd, ['reset', '--soft', undo.onto])?.status !== 'green') throw new FinishRefusal('finish-committed', `lane ${lane}'s committed build could not be reset`)
       try { d.appendFileSync(join(taskDir, 'journal.jsonl'), `${JSON.stringify({ event: 'finish-uncommit', lane, at: d.now(), ...undo })}\n`) } catch (error) {
         throw new FinishRefusal('finish-unreadable', `cannot record finish-uncommit for lane ${lane}: ${error?.code ?? error?.message}`)
@@ -930,10 +943,15 @@ export async function decideFinish({ lane, root, choice, file, deps = {} }) {
     decisionState(current, choice, d)
     release = await admitFinish(d, crewRoot, current, 'admitting its return')
   }
+  let result
   try {
-    return await decideLoadedFinish(d, crewRoot, current, choice, file, classification, project)
+    result = await decideLoadedFinish(d, crewRoot, current, choice, file, classification, project)
   } finally { release?.() }
+  if (result.choice === 'abandon') await finishMove(d, 'stopped', current.spec)
+  return result
 }
+
+const finishMove = (d, move, spec) => moveBoard(move, spec, { deps: d.boardDeps, log: (line) => d.log(`crew finish: ${line}`) })
 
 // The paused run goes on from its record: no finish pass, no new round budget.
 function resumePausedLane(d, crewRoot, loaded, stopAt, notes) {
@@ -965,6 +983,13 @@ function resumePausedLane(d, crewRoot, loaded, stopAt, notes) {
   try {
     requireUnchanged(d, lane, crewRoot, loaded, 'claiming its decision')
     const stopClaim = claimStop(d, lane, taskDir, stopAt)
+    try {
+      requireUnchanged(d, lane, crewRoot, loaded, 'claiming its stop')
+      endJournalLine(d, loaded)
+    } catch (error) {
+      releaseClaim(d, stopClaim)
+      throw error
+    }
     const started = launch(d, { crewRoot, taskDir, spec, claim: stopClaim, decisionClaim: claim,
       resume: { ...record.spec, resume: { continuation, guidance: notes } },
       finish: { stop: { reason: 'paused' }, findings: [] }, drops: findingDrops() })
@@ -1011,7 +1036,9 @@ function returnStoppedLane(d, crewRoot, loaded, stopAt, file, { guidance, notesE
       if (overlap.record) {
         const row = { event: 'lane-overlap-decision', lane, at: d.now(), ...overlap.record }
         const suffix = `${loaded.text.endsWith('\n') ? '' : '\n'}${JSON.stringify(row)}\n`
-        d.appendFileSync(loaded.journal, suffix)
+        try { d.appendFileSync(loaded.journal, suffix) } catch (error) {
+          throw new FinishRefusal('finish-unreadable', `cannot record the overlap decision for lane ${lane}: ${error?.code ?? error?.message}`)
+        }
         expected = { ...loaded, text: loaded.text + suffix, rows: [...rows, row] }
       }
       if (overlap.choice === 'chain') {
@@ -1042,6 +1069,7 @@ function abandonStoppedLane(d, crewRoot, loaded, stopAt) {
       requireDeadRecovery(d, lane, taskDir, rows[stopAt])
       reapDeadRunSeats(d, taskDir)
     }
+    endJournalLine(d, loaded)
     d.appendFileSync(join(taskDir, 'journal.jsonl'), `${JSON.stringify(decisionRow(d, loaded, 'abandon'))}\n`)
   } catch (error) {
     releaseClaim(d, claim)
@@ -1081,7 +1109,8 @@ function verifyAcceptChecks({ lane, spec, rows }, readyAt) {
   }
 }
 
-function launchReadyReturn(d, crewRoot, { lane, taskDir, spec, rows, recordedTier }, { readyAt, stopped, priorReviewRounds, recoveredStopAt, reviewStart, notes, claim }) {
+function launchReadyReturn(d, crewRoot, loaded, { readyAt, stopped, priorReviewRounds, recoveredStopAt, reviewStart, notes, claim }) {
+  const { lane, taskDir, spec, rows, recordedTier } = loaded
   // Use the first pass's spec with new guidance and the review rounds already spent.
   const plan = planFor(d, lane, taskDir, recordedTier, rows)
   const drops = findingDrops()
@@ -1098,7 +1127,15 @@ function launchReadyReturn(d, crewRoot, { lane, taskDir, spec, rows, recordedTie
   const report = d.existsSync(reportPath) ? d.readFileSync(reportPath, 'utf8') : null
   d.rmSync(reportPath, { force: true })
   try {
-    return launch(d, { crewRoot, taskDir, spec, finish, claim: claimStop(d, lane, taskDir, readyAt), decisionClaim: claim, drops })
+    const stopClaim = claimStop(d, lane, taskDir, readyAt)
+    try {
+      requireUnchanged(d, lane, crewRoot, loaded, 'claiming its stop')
+      endJournalLine(d, loaded)
+    } catch (error) {
+      releaseClaim(d, stopClaim)
+      throw error
+    }
+    return launch(d, { crewRoot, taskDir, spec, finish, claim: stopClaim, decisionClaim: claim, drops })
   } catch (error) {
     if (report !== null) try { d.writeFileSync(reportPath, report) } catch { /* the launch error is the one reported */ }
     throw error
@@ -1142,6 +1179,7 @@ async function decideLoadedFinish(d, crewRoot, current, choice, file, { chainSto
     const decision = () => d.appendFileSync(journal, `${JSON.stringify(decisionRow(d, loaded, choice, notes, project))}\n`)
 
     if (choice === 'abandon') {
+      endJournalLine(d, loaded)
       decision()
       d.log(`crew finish: lane=${lane} abandoned`)
       return { lane, choice }
@@ -1156,13 +1194,17 @@ async function decideLoadedFinish(d, crewRoot, current, choice, file, { chainSto
       // openPullRequest has no expected head, so a HEAD that is unreadable or different publishes nothing.
       const head = await d.run({ cwd: spec.cwd, command: 'git', args: ['rev-parse', 'HEAD'], timeoutMs: 60_000 })
       if (head?.status !== 'green' || String(head.stdout ?? '').trim() !== ready.head) throw new FinishRefusal('finish-head-moved', `lane ${lane}'s checkout is not measured at the finish run's head ${ready.head}; nothing was published`)
+      // crew record-pr takes no decision claim, so it can record a PR while HEAD is read.
+      requireUnchanged(d, lane, crewRoot, loaded, 'measuring its head')
+      endJournalLine(d, loaded)
       const published = await d.openPullRequest({ cwd: spec.cwd, branch: spec.branch, base: spec.base, title: ready.subject, ...prBody })
       if (published?.status !== 'green' || !isObject(published.pr)) throw new FinishRefusal('finish-publish', `the pull request did not open: ${published?.reason ?? 'unmeasured'}`)
       // A reused PR has its own text; apply the same issue-token rewriting as openPullRequest.
       const edited = await d.run({ cwd: spec.cwd, command: 'gh', args: ['pr', 'edit', String(published.pr.number), '--title', withoutIssueTokens(ready.subject), '--body', composeLanePrBody({ ...prBody, refs: [] })], timeoutMs: 60_000 })
       if (edited?.status !== 'green') throw new FinishRefusal('finish-publish', `the pull request ${published.pr.number} (${published.pr.url ?? 'no url'}) is open but could not be updated with the measured text, and is not recorded: ${edited?.reason ?? 'unmeasured'}`)
       d.appendFileSync(journal, `${JSON.stringify({ event: 'pr', lane, stage: 'publish', at: d.now(), pr: published.pr })}\n`)
-      decision()
+      // The PR is recorded, so the card moves even when recording the decision fails; nothing else would move it.
+      try { decision() } finally { await finishMove(d, 'review', spec) }
       const failed = await applyWaveLabel({ cwd: spec.cwd, pr: published.pr, wave: spec.wave }, { run: d.run })
       if (failed) try { d.appendFileSync(journal, `${JSON.stringify({ event: 'wave-label-failed', lane, stage: 'publish', at: d.now(), ...failed, pr: published.pr.number })}\n`) } catch (error) {
         // The PR is open and recorded, so this is said instead of thrown: without the row, `crew show` cannot report it.
@@ -1551,6 +1593,7 @@ async function republishLane(lane, deps) {
       requireUnchanged(d, lane, crewRoot, loaded, 'claiming its publication')
       requireQuiet()
       if (planUnavailable) d.log(`crew finish: plan unavailable: ${planUnavailable}; the conflict builder gets the brief only`)
+      endJournalLine(d, loaded)
       return launch(d, { crewRoot, taskDir, spec, finish, claim, drops })
     } catch (error) {
       releaseClaim(d, claim)

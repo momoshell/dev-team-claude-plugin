@@ -14,6 +14,7 @@ import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseWorktrees } from './active-lanes.mjs'
+import { laneSpec, moveBoard } from './board.mjs'
 import { captureCheckpoint, checkpointGitEnv, checkpointRef, readCheckpointRepo } from './checkpoint.mjs'
 import { publishedOpenPoints } from './finish.mjs'
 import { CLOSEOUT_MODE_FILE, createLeanSource, journalState, readCloseoutMode } from './lean-source.mjs'
@@ -254,7 +255,7 @@ function closeoutLane({ lane, discard = false, root = join(homedir(), '.crew'), 
     const { checkpointOutcome, reaped } = reapAndRemove({ lane, dir, worktree, taskDir, receipt, journal, text, absent, orphanSource, ...verified, readRegular, append, alive, kill, run, sleep, now, processIdentityIO, stdout, git, env })
     archiveLane({ laneDir, archivedDir, orphanSource, orphanRepo, worktree, receipt, starterStopped, checkOwners, journal, journalBytes, notStopped, rename })
     moved = true
-    return { lane, pr, worktree, archivedDir, absent, tip: verified.tip, branch: verified.branch, checkpointOutcome, ...reaped, points, history, replayError }
+    return { lane, pr, worktree, taskDir: join(archivedDir, basename(dir), 'task'), archivedDir, absent, tip: verified.tip, branch: verified.branch, checkpointOutcome, ...reaped, points, history, replayError }
   } finally {
     if (claim) {
       rmSync(claim, { force: true })
@@ -571,6 +572,7 @@ export function main(argv = process.argv.slice(2), deps = {}) {
         if (points.malformed) d.stdout('Open consider count unavailable: some last review data could not be read\n')
         else d.stdout(`Open considers: ${points.findings.filter(({ finding }) => finding.severity === 'consider').length}\n`)
       }
+      d.onMerged?.(done)
     }
     return 0
   } catch (error) {
@@ -580,6 +582,17 @@ export function main(argv = process.argv.slice(2), deps = {}) {
   }
 }
 
+// `main` stays synchronous; the CLI then makes the one bounded board move on the archived lane.
+export async function cli(argv = process.argv.slice(2), deps = {}) {
+  let merged
+  const code = main(argv, { ...deps, onMerged: (done) => { merged = done } })
+  if (merged) {
+    await moveBoard('done', laneSpec(merged.taskDir), { deps: deps.boardDeps,
+      log: (line) => (deps.stdout ?? ((text) => process.stdout.write(text)))(`crew closeout: ${line}\n`) })
+  }
+  return code
+}
+
 if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
-  process.exitCode = main()
+  process.exitCode = await cli()
 }

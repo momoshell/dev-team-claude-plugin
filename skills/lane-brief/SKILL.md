@@ -29,6 +29,9 @@ reports the number it reached, and missing it alone does not block the PR.
    request, quote the operator's words verbatim,
    one whole message per quoted block; do not use excerpts or combine messages. When provenance is
    measured, `askProvenance` in `crew/brief-provenance.mjs` checks each block against a typed or queued message.
+   Keep one behaviour per lane. If the issue lists parts that could each be merged and tested alone, propose
+   the split to the operator, then file and start each part as its own lane. If the parts need each other, keep
+   them in one lane and say why in the issue. This guides how the issue is written; no seat stops on size.
 2. Fetch origin, then check premises on the base branch (`git grep`, `git show origin/main:<path>`, a quick run).
    Leave unchecked premises out or mark them unmeasured in the issue. A decision or measured answer on the
    issue must leave no behaviour undefined: when it adds or changes a setting, state its default and what
@@ -82,6 +85,12 @@ reports the number it reached, and missing it alone does not block the PR.
    copy is `node crew/start.mjs <brief>`. In `ci` mode, `base-red` refuses before creating a worktree.
    Use `--allow-red-base` only for a lane that fixes the base. Start does not wait for running checks;
    `crew lanes` shows the newest base CI state a lane recorded, not live CI.
+   When the project has a `board.json`, crew assigns the issue in `closes` and moves its card into the columns
+   the file names (a file without `project` and `columns` only assigns). With `closes: null` and `source: issue N`,
+   crew assigns issue N and makes the `started` move only, so its later columns are the operator's to decide.
+   The launched run makes that move itself. Don't do by hand what crew does. A `board: warning:` in
+   `crew show <lane>` does not stop the lane; report it. Crew does not repeat a failed move, so after the cause is
+   fixed the missing assignee or column is set by hand.
    After start succeeds, don't check the lane periodically. Once the batch is started, run one `crew wait <lane> [<lane>…]` in the background naming every lane in it, without waiting for a watch request.
    It returns when the first of them is no longer running (waiting for CI counts as running), prints the row of every named lane that has settled and names the lanes still running. Report the PR, stop reason, or pending decision as applicable, then start one `crew wait` again for the lanes still running.
    For a stopped lane, refer to `crew-recovery`; don't resume it on your own.

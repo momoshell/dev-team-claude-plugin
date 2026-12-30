@@ -40,6 +40,7 @@ import { openInvocation } from './pause-state.mjs'
 import {
   CHECK_REASONS, DIRTY_PATHS_MAX, FINISH_REVIEW_ROUNDS, applyWaveLabel, checkRepublish, ciActions, commitChanges, diagnoseCi, openPullRequest, parseStatus, predictConflict, proofRetryTimeoutMs, pushCiRepair, pushRepublish, rebaseBranch, retryRefLock, runSuite, updateRepublishedBody, validFastChecks, validGenerated, validReviewPartLines, validSuiteSlots, validTimeout, waitForRequiredChecks, withoutIssueTokens,
 } from './checks.mjs'
+import { moveBoard } from './board.mjs'
 import { recordCiFailures } from './ci-learning.mjs'
 import { HEX_OID, buildHow, describeError as describe, finishFindingRole, GIT_STATUS_ARGS, gitRepoState, isObject as object, MAX_OPEN_FINDINGS_TURNS, mergeReviewFindings, oneLine, openFindingsLine, openPointLine, orderedFindings, outwardPoints, outwardReportNote, parseJournalRows, passedRerun, REPO_VIOLATIONS, REVIEW_DIFF_FLAGS, techLeadSeedFindings, trackOpenFindings, validOid, validOpenFindings } from './lane-core.mjs'
 import { readLaneOverlap } from './lane-overlap.mjs'
@@ -600,8 +601,18 @@ function classifyHeld({ role, held, hold, singleTurn, ciRepair, isFinish, fixedP
   return 'consult'
 }
 
+// Board moves fail open and are bounded. One run's moves go one after another, so a stop lands after `started`,
+// and the run ends only when its last move has.
 export async function runLoop(spec, deps = {}) {
   if (!spec || typeof spec !== 'object' || Array.isArray(spec)) return refusal('invalid-input')
+  let moves = Promise.resolve()
+  const boardMove = (move) => { moves = moves.then(() => moveBoard(move, spec, { deps: deps.boardDeps, log: (line) => deps.log?.(`crew: ${line}`) })) }
+  // Not awaited, so it delays no stage. A rebase only republishes, so it has no `started`.
+  if (!spec.finish?.republish) boardMove('started')
+  try { return await runStages(spec, deps, boardMove) } finally { await moves }
+}
+
+async function runStages(spec, deps, boardMove) {
   const checkpoint = async () => {
     try {
       const capture = deps.captureCheckpoint ?? captureCheckpoint
@@ -624,6 +635,7 @@ export async function runLoop(spec, deps = {}) {
       try { detail = describe(error) } catch { detail = { code: null, message: 'unprintable error' } }
       return { ...result, journal: { unwritten: 1, error: detail } }
     }
+    boardMove('stopped')
     return result
   }
   if (spec.shape !== 'standard' && spec.shape !== 'finish') return early('unsupported-shape')
@@ -954,11 +966,15 @@ export async function runLoop(spec, deps = {}) {
   const emit = async (event, fields) => {
     let at
     try { at = d.now() } catch {}
-    try { await journal({ event, lane: spec.id, stage: context.getStore() ?? null, ...fields, at }) } catch (error) {
+    try {
+      await journal({ event, lane: spec.id, stage: context.getStore() ?? null, ...fields, at })
+      return true
+    } catch (error) {
       unwritten++
       if (journalError === null) {
         try { journalError = describe(error) } catch { journalError = { code: null, message: 'unprintable error' } }
       }
+      return false
     }
   }
   const recordBaseCi = async (onto) => {
@@ -1012,7 +1028,8 @@ export async function runLoop(spec, deps = {}) {
     await parkScratchTermination()
     const cleanup = await discardBaseProof(closed)
     const stopReason = cleanup?.reason ?? closed
-    await emit('verdict', { status: 'stopped', reason: stopReason, observation: cleanup ? { ...cleanup, stoppedFor: closed, observation } : observation, stage, ...await checkpoint() })
+    const recorded = await emit('verdict', { status: 'stopped', reason: stopReason, observation: cleanup ? { ...cleanup, stoppedFor: closed, observation } : observation, stage, ...await checkpoint() })
+    if (recorded && stopReason !== 'paused') boardMove('stopped')
     return refusal(stopReason)
   }
   const stopBaseRed = (failure) => stop('base-red', failure, BASE_FAST_CHECK)
@@ -3097,7 +3114,8 @@ export async function runLoop(spec, deps = {}) {
     }
     // Only the CI wait is left once the PR is recorded, so a pending request is dropped with it.
     if (firstPush) invocation?.close()
-    if (firstPush) await emit('pr', { pr: published.pr, ...(republish ? { rebased: true, ...publicationEvidence() } : {}), ...(ciGate ? { awaitingCi: true } : {}) })
+    const prRecorded = firstPush && await emit('pr', { pr: published.pr, ...(republish ? { rebased: true, ...publicationEvidence() } : {}), ...(ciGate ? { awaitingCi: true } : {}) })
+    if (prRecorded && !republish) boardMove('review')
     // Runs beside the CI wait and is drained on the way out; its time and outcome reach neither.
     if (firstPush && !republish && spec.wave !== undefined) {
       const { number } = published.pr

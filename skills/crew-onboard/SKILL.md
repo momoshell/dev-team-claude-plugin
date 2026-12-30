@@ -380,5 +380,23 @@ reports it as invalid, calibrate one.
    lane saved only a hash, restart it from its brief. Inspection, abandon and
    closeout still work on such a lane.
 
+## Setting up the project board (optional)
+
+`board.json` in the project directory makes crew assign a lane's issue and move
+its card. `crew/README.md`, "Project board and assignee", has the format and the
+moves. No calibration is involved, and `project.json` stays as it is.
+
+1. Run `crew onboard --boards --checkout <dir>`. It reads only: the linked
+   boards with their columns, the signed-in account, whether its token may write
+   boards, and a proposed `board.json` per board. Columns it cannot match by name
+   are left out.
+2. Show the operator the proposal and ask them to confirm or change the board,
+   the assignee and the four columns. Never pick a mapping for them.
+3. Write the confirmed draft outside the checkout and run
+   `crew onboard --board <draft.json> --checkout <dir>`. It refuses, writing
+   nothing, on a missing board or column, a login that cannot be assigned, or a
+   token without the `project` scope (`gh auth refresh -s project`). Permission
+   it cannot measure is reported as unmeasured and does not refuse.
+
 `crew` on `PATH` is a launcher you set up; installing the plugin does not add
 one. Without it, run `node <dev-team clone>/bin/crew.mjs` with the same verbs.

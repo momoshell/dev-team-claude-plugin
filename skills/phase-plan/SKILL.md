@@ -27,8 +27,10 @@ description: Use when planning a phase, milestone or epic into lanes.
      mechanisms the offline proof needs. Use the optional `note` as project
      context. Do not file a separate feature for live proof.
 
-   If the feature has independent lists of deliverables, such as measurements
-   and fault scenarios, check whether to split along that boundary.
+   Keep one behaviour per lane. When a task lists parts that could each be
+   merged and tested alone, such as measurements and fault scenarios, file each
+   part as its own task. When the parts need each other, keep them together and
+   say why in the issue.
 
    Keep the production change the source design asks for in the lane. Read
    `baseGaps` separately in the same external record. Unset means

@@ -12,7 +12,7 @@ const MANIFEST = 'hooks/hooks.json'
 const MAP_PATH = 'skills/skill-map.json'
 const ROOT = new URL('..', import.meta.url).pathname
 // A hook of an installed `crew`; its output is forwarded only when it exits 0.
-const crewHook = (name) => `out=$(crew hook ${name} 2>/dev/null && printf x) || exit 0; printf '%s' "\${out%x}"`
+const crewHook = (name) => `out=$(crew hook ${name} 2>/dev/null && printf x) || exit 0; case $out in '{'*) printf '%s' "\${out%x}";; esac`
 const ids = ['code-less', 'backend-node', 'qa-test-writing', 'frontend-svelte', 'ui-design', 'ux']
 const pathRules = [
   { when: { paths: ['crew/**/*.mjs', 'crew/**/*.ts', 'scripts/**/*.mjs', 'hooks/**/*.mjs', 'test/**/*.mjs', 'skills/**/*.mjs', 'visualizer/**/*.mjs', 'visualizer/**/*.js', 'visualizer/**/*.svelte'] }, skills: ['dev-team:code-less'] },
@@ -162,6 +162,8 @@ test('GH1 the plugin hook manifest registers only the crew gates', () => {
   const registered = (event) => hooks[event].flatMap((entry) => entry.hooks.map((hook) => hook.command))
   assert.deepEqual(registered('SessionStart'), [crewHook('session-start')])
   assert.deepEqual(registered('PreToolUse'), [crewHook('gates')])
+  // A crew that hangs holds a call for the timeout, in seconds, and then lets it through.
+  for (const hook of Object.values(hooks).flatMap((event) => event.flatMap((entry) => entry.hooks))) assert.deepEqual([hook.timeout, hook.onFailure], [5, 'continue'])
 })
 test('GH3 each plugin hook command is silent without a working crew and forwards what a hook answers', () => {
   const commands = Object.values(JSON.parse(readFileSync(join(ROOT, MANIFEST), 'utf8')).hooks).flatMap((event) => event.flatMap((entry) => entry.hooks.map((hook) => hook.command)))
@@ -171,12 +173,15 @@ test('GH3 each plugin hook command is silent without a working crew and forwards
     ['a hook that fails', 'echo partial; exit 1', ''],
     ['a hook that crashes', 'echo partial; kill -9 $$', ''],
     ['a deny', `printf '%s\\n\\n' '{"permissionDecision":"deny"}'`, '{"permissionDecision":"deny"}\n\n'],
+    ["another program's output", 'echo unrelated', ''],
+    ['a crew that hangs', 'exec /bin/sleep 5', null],
   ]) {
     const bin = scratchDir('crew-hook-bin-')
     if (body !== null) writeFileSync(join(bin, 'crew'), `#!/bin/sh\n${body}\n`, { mode: 0o755 })
     for (const command of commands) {
-      const result = spawnSync('/bin/sh', ['-c', command], { input: '{}', env: { PATH: bin }, encoding: 'utf8' })
-      assert.deepEqual([result.status, result.stdout, result.stderr], [0, answer, ''], name)
+      // Claude Code cancels a hook at its timeout and drops its output; here it had written none.
+      const result = spawnSync('/bin/sh', ['-c', command], { input: '{}', env: { PATH: bin }, encoding: 'utf8', ...(answer === null && { timeout: 300 }) })
+      assert.deepEqual([result.status, result.stdout, result.stderr], answer === null ? [null, '', ''] : [0, answer, ''], name)
     }
   }
 })

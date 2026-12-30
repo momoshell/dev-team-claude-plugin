@@ -326,14 +326,70 @@ function install() {
     assert.equal(record(), `${w.head()} ${hash()}\n`)
   }
 
-  // Line endings the user asked Git for do not reach the compiler.
-  git(w.home, 'config', 'core.autocrlf', 'true')
-  w.push({ 'blood/new': 'plain\n' })
+  // The compiler gets the committed bytes, whatever Git is told by the checkout's
+  // attributes, tracked or not, by its settings, or by the user's own files.
+  const filter = [['filter.f.smudge', 'sed s/committed/filtered/'], ['filter.f.clean', 'sed s/filtered/committed/']]
+  const asUser = { GIT_CONFIG_GLOBAL: undefined, XDG_CONFIG_HOME: undefined }
+  const hook = join(w.root, 'hooks/post-index-change')
+  script(hook, 'echo hooked > "$SEEN.hooked"')
+  for (const [i, [name, settings, home, user]] of [
+    ['info/attributes', filter, { '.git/info/attributes': 'new filter=f\n' }, {}],
+    ['an untracked .gitattributes', [], { '.gitattributes': 'new text eol=crlf\n' }, {}],
+    ["the user's line endings", [], {}, { '.gitconfig': '[core]\n\tautocrlf = true\n' }],
+    ["the user's attributes", [], {}, { '.config/git/attributes': 'new text eol=crlf\n' }],
+    ['a sparse checkout', [['core.sparseCheckout', 'true']], { '.git/info/sparse-checkout': '/*\n!/new\n' }, {}],
+  ].entries()) {
+    for (const [key, value] of settings) git(w.home, 'config', key, value)
+    put(w.home, home)
+    put(w.user, user)
+    w.push({ 'blood/other': `attributes ${i}\n` })
+    out = run(binary, ['update'], w, asUser)
+    assert.equal(out.status, 0, `${name}: ${out.stderr}`)
+    assert.equal(seen(), listed, name)
+    for (const file of Object.keys(home)) rmSync(join(w.home, file))
+    for (const file of Object.keys(user)) rmSync(join(w.user, file))
+    for (const [key] of settings) git(w.home, 'config', '--unset', key)
+    git(w.home, 'rm', '-rq', '--cached', '.')
+    git(w.home, 'reset', '-q', '--hard')
+  }
+  // Nor does a hook of the user's run for the export.
+  git(w.home, 'config', 'core.hooksPath', dirname(hook))
+  w.push({ 'blood/other': 'hooks\n' })
+  script(join(w.root, 'bin/npm'), 'rm -f "$SEEN.hooked"')
+  w.push({ 'package.json': '{  }\n' })
   out = run(binary, ['update'], w)
   assert.equal(out.status, 0, out.stderr)
-  assert.equal(seen(), listed.replace('committed', 'plain'))
-  git(w.home, 'config', '--unset', 'core.autocrlf')
-  git(w.home, 'checkout', '-q', 'blood')
+  assert.equal(existsSync(`${w.env.SEEN}.hooked`), false)
+  git(w.home, 'config', '--unset', 'core.hooksPath')
+
+  // A caller's Git folder does not stand in for the home's, as it does in Node.
+  const other = world('elsewhere')
+  other.push({ 'blood/package.blood': manifest(PIN), 'blood/new': 'elsewhere\n' })
+  const redirect = { GIT_DIR: join(other.home, '.git'), GIT_WORK_TREE: other.home }
+  const told = spawnSync(binary, ['where'], { env: { ...w.env, ...redirect }, encoding: 'utf8' })
+  assert.ok(told.stdout.includes(`\nhead    ${git(w.home, 'log', '-1', '--format=%h')} `), told.stdout)
+  w.push({ 'blood/other': 'redirected\n' })
+  out = run(binary, ['update'], w, redirect)
+  assert.equal(out.status, 0, out.stderr)
+  assert.equal(w.head(), git(w.seed, 'rev-parse', 'HEAD'))
+  assert.equal(seen(), listed)
+  assert.equal(record(), `${w.head()} ${hash()}\n`)
+
+  // An installed binary that no longer runs is built again, though its record is right.
+  writeFileSync(built, '#!/bin/sh\nexit 1\n')
+  writeFileSync(`${built}.commit`, `${w.head()} ${hash()}\n`)
+  out = run(binary, ['update'], w)
+  assert.equal(out.status, 0, out.stderr)
+  assert.ok(readFileSync(built).equals(readFileSync(binary)), 'a broken bin/crew was kept')
+
+  // The folder of a killed update goes once its process has; a running one's and other names stay.
+  const gone = spawnSync('true').pid
+  put(w.home, Object.fromEntries([`${gone}-0`, `${process.pid}-0`, `${gone}-x-0`].map((name) => [`bin/.crew-build-${name}/src/a`, ''])))
+  w.push({ 'blood/other': 'swept\n' })
+  out = run(binary, ['update'], w)
+  assert.equal(out.status, 0, out.stderr)
+  assert.deepEqual(staging().sort(), [`.crew-build-${gone}-x-0`, `.crew-build-${process.pid}-0`].sort())
+  for (const name of staging()) rmSync(join(w.home, 'bin', name), { recursive: true })
 
   // A record that cannot be published after the binary was: not recorded, and built again.
   rmSync(`${built}.commit`)
@@ -349,7 +405,7 @@ function install() {
   assert.equal(out.status, 0, out.stderr)
   assert.equal(record(), `${w.head()} ${hash()}\n`)
 
-  // Names another run left behind, the first this one would take, survive a failed and a good build.
+  // Names already there, the first this run would take, survive a failed and a good build.
   const stale = 'mkdir "$CREW_HOME/bin/.crew-build-$$-0" && ln -s stale "$HOME/.local/bin/crew.$$-0" && exec "$0" update'
   writeFileSync(w.env.FAIL_BUILD, 'boom\n')
   w.push({ 'blood/other': 'd\n' })
@@ -361,26 +417,30 @@ function install() {
   out = run('sh', ['-c', stale, binary], w)
   assert.equal(out.status, 0, out.stderr)
   assert.equal(record(), `${w.head()} ${hash()}\n`)
-  assert.equal(staging().length, 2)
-  assert.ok(staging().includes(first))
+  // That first run has ended, so its folder is gone.
+  assert.equal(staging().length, 1)
+  assert.ok(!staging().includes(first))
   assert.equal(readlinkSync(link), built)
   const names = readdirSync(dirname(link)).filter((name) => name !== 'crew')
   assert.equal(names.length, 2)
   assert.ok(names.every((name) => readlinkSync(join(dirname(link), name)) === 'stale'))
 
   // A link to somewhere else and a file of the user's own are left alone.
-  for (const arrange of [() => symlinkSync('/usr/bin/true', link), () => writeFileSync(link, 'mine\n')]) {
+  // So is one into a checkout that only lies inside this home.
+  put(w.home, { 'wt/bin/crew.mjs': '' })
+  for (const arrange of [() => symlinkSync('/usr/bin/true', link), () => symlinkSync(join(w.home, 'wt/bin/crew.mjs'), link), () => writeFileSync(link, 'mine\n')]) {
     rmSync(link)
     arrange()
     const was = lstatSync(link).ino
     out = run(binary, ['update'], w)
     assert.equal(out.status, 0, out.stderr)
-    assert.ok(out.stdout.endsWith('crew update: ROOT/user/.local/bin/crew is not a link into ROOT/home; left alone\n'), out.stdout)
+    assert.ok(out.stdout.endsWith('crew update: ROOT/user/.local/bin/crew is not a link to the crew of ROOT/home; left alone\n'), out.stdout)
     assert.equal(lstatSync(link).ino, was)
   }
-  // A link into this home that dangles is set again.
+  // Node's link is taken over, though the launcher it names is gone.
   rmSync(link)
-  symlinkSync(join(w.home, 'gone/crew'), link)
+  symlinkSync(join(w.home, 'bin/crew.mjs'), link)
+  assert.equal(existsSync(link), false)
   assert.equal(run(binary, ['update'], w).status, 0)
   assert.equal(readlinkSync(link), built)
 }

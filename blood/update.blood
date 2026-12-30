@@ -325,13 +325,15 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Stoppe
 /// listing, so each process seen before it must be named in it or be gone, else the scan is repeated.
 fn darwin_files(host: Host) -> Vec<(u64, str)>
 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Stopped } {
+    let why = ""
     for scan in 0..SCANS {
         if scan > 0 { std.sys.Clock.sleep(std.time.nanos(50000000)) }
         let before = named_crew(host)?
         let listed = capture(host, "lsof", ["-w", "-n", "-P", "-a", "-c", "crew", "-d", "txt", "-Fpn"].to_vec(), host.cwd, host.budgets.scan_ms, "lsof")?
-        // lsof answers 1 when nothing matches.
+        // lsof answers 1 when nothing matches, and also complains when a process ends as it is read.
         if listed.status != 0 && !(listed.status == 1 && listed.stderr.trim().is_empty()) {
-            fail stopped("lsof: ${one_line(listed.stderr)} (${ended(listed)})")
+            why = "lsof: ${one_line(listed.stderr)} (${ended(listed)})"
+            continue
         }
         for line in listed.stdout.split("\n") {
             let pid: u64 = try { std.num.parse_u64("${if line.starts_with("p") { "${line[1..line.len()]}" } else { "0" }}")? } catch {
@@ -348,8 +350,9 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Stoppe
             if !named && still_runs(host, pid)? { unread = true }
         }
         if !unread { return found }
+        why = "lsof: its listing leaves out a running crew process"
     }
-    fail stopped("lsof: its listing leaves out a running crew process")
+    fail stopped(why)
 }
 
 fn darwin_images(host: Host) -> Vec<Image>
@@ -585,19 +588,44 @@ fn fresh(stem: str, target: Option<str>) -> str needs { std.sys.Fs } fails { std
     }
 }
 
-/// Writes the files of `commit:blood` under `folder/src`, through an index of this run's own. The
-/// working folder and the home's index are not read, and no hook runs.
+/// Writes the files of `commit:blood` under `folder/src` as they are committed. A Git folder of
+/// this run's own shares only the home's objects, and no setting or attribute of the home, the
+/// user or the system is read, so none can change what is compiled.
 fn export(host: Host, home: str, commit: str, folder: str)
-needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Stopped } {
-    let own = with_var(raw(host), "GIT_INDEX_FILE", "$folder/index")
-    let quiet = ["-c", "core.hooksPath=/dev/null", "-c", "core.sparseCheckout=false", "-c", "core.autocrlf=false", "-c", "core.attributesFile=/dev/null"]
-    for step in [["read-tree", "$commit:blood"].to_vec(), ["checkout-index", "-a", "--prefix=$folder/src/"].to_vec()] {
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Stopped, std.sys.IoError } {
+    let src = "$folder/src"
+    let objects = against(home, git(host, home, ["rev-parse", "--git-path", "objects"].to_vec())?)
+    let env: Vec<(str, str)> = [
+        ("HOME", folder.clone()), ("XDG_CONFIG_HOME", folder.clone()),
+        ("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_ATTR_NOSYSTEM", "1"),
+        ("GIT_DIR", "$folder/git"), ("GIT_WORK_TREE", src.clone()), ("GIT_OBJECT_DIRECTORY", objects),
+    ].to_vec()
+    if crew.claude.env_of(host.env, "PATH") is .Some(path) { env.push(("PATH", path.clone())) }
+    let own = Host { env, cwd: host.cwd.clone(), program: host.program.clone(), budgets: host.budgets }
+    std.sys.Fs.create_dir_mode(src, 0o700)?
+    for step in [["init", "--quiet", "--template="].to_vec(), ["read-tree", "$commit:blood"].to_vec(), ["checkout-index", "-a"].to_vec()] {
         let args: Vec<str> = []
-        for i in 0..quiet.len() { args.push("${quiet[i]}") }
         for arg in step { args.push(arg.clone()) }
-        let _ = git_as(own, home, args, "git ${std.text.join(step.clone(), " ")}")?
+        let _ = git(own, src, args)?
     }
 }
+
+/// Removes the build folders in `bin` that a killed `update` left: those whose process is gone.
+fn sweep(bin: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    for found in std.sys.Fs.list(bin)? {
+        if !found.name.starts_with(BUILD) { continue }
+        let parts = "${found.name[BUILD.len()..found.name.len()]}".split("-")
+        let pid: u64 = try { std.num.parse_u64(parts[0].clone())? } catch {
+            std.Malformed { .. } => 0,
+            std.Overflow { .. } => 0,
+        }
+        let path = std.path.join(bin, found.name)
+        if parts.len() == 2 && pid != 0 && gone(pid) && entry(path)? == .Some(std.sys.FileKind.Dir) { std.sys.Fs.remove_tree(path)? }
+    }
+}
+
+/// How the name of a build folder starts; its process and a number follow.
+const BUILD: str = ".crew-build-"
 
 /// Builds `bin/crew` from the files of `commit`, in a new folder beside it: runs the binary once,
 /// then renames it and its record into place, unless something started from the home meanwhile.
@@ -606,8 +634,10 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Stoppe
     let binary = std.path.join(home, "bin/crew")
     let shown = "blood build crew.main"
     try {
-        std.sys.Fs.make_dir_all(std.path.join(home, "bin"))?
-        let folder = fresh(std.path.join(home, "bin/.crew-build-${std.sys.Process.pid()}"), .None)?
+        let bin = std.path.join(home, "bin")
+        std.sys.Fs.make_dir_all(bin)?
+        sweep(bin)?
+        let folder = fresh(std.path.join(bin, "$BUILD${std.sys.Process.pid()}"), .None)?
         defer std.sys.Fs.remove_tree(folder) ?? ()
         export(host, home, commit, folder)?
         let staged = "$folder/crew"
@@ -698,14 +728,14 @@ fn queue(mut todo: Vec<str>, path: str) {
     for i in 0..parts.len() { todo.push("${parts[parts.len() - 1 - i]}") }
 }
 
-/// Sets `~/.local/bin/crew` to the home's binary when nothing is there or a link into this home
-/// is. Anything else is left alone; the line that says so is returned.
+/// Sets `~/.local/bin/crew` to the home's binary when nothing is there or a link to this home's
+/// `crew`, Node's or Blood's. Anything else is left alone; the line that says so is returned.
 fn link(host: Host, home: str) -> str needs { std.sys.Fs, std.sys.Process, crew.run_died.WriteIo } fails { Stopped } {
     let user = user_home(host) ?? ""
     if user.is_empty() { return "crew update: HOME is not set; no link was made\n" }
     let path = against(host.cwd, "$user/.local/bin/crew")
     let target = std.path.join(home, "bin/crew")
-    let left = "crew update: $path is not a link into $home; left alone\n"
+    let left = "crew update: $path is not a link to the crew of $home; left alone\n"
     try {
         loop {
             if entry(path)? is .Some(kind) {
@@ -714,7 +744,8 @@ fn link(host: Host, home: str) -> str needs { std.sys.Fs, std.sys.Process, crew.
                 if seen == target { return "" }
                 // A dangling link still names its home through the folder it points into.
                 let .Some(real) = followed(path) else { return left }
-                if !real.starts_with("${canonical(home)}/") { return left }
+                let own = canonical(home)
+                if real != "$own/bin/crew.mjs" && real != "$own/bin/crew" { return left }
                 let staged = fresh("$path.${std.sys.Process.pid()}", .Some(target.clone()))?
                 errdefer crew.run_died.remove_quiet(staged)
                 // Another program may have put its own link here since; that one is decided on anew.
@@ -822,7 +853,10 @@ needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, 
 pub fn verb(name: str, args: Vec<str>) -> u8
 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, crew.run_died.WriteIo } {
     try {
-        let host = Host { env: std.sys.Env.vars(), cwd: std.sys.Fs.resolve(".")?, program: std.sys.Process.self_path()?, budgets: Budgets {} }
+        // A caller's own Git folder, such as a hook's, must not stand in for the home's.
+        let env: Vec<(str, str)> = []
+        for (key, value) in std.sys.Env.vars() { if !crew.checks.redirects_git(key) { env.push((key.clone(), value.clone())) } }
+        let host = Host { env, cwd: std.sys.Fs.resolve(".")?, program: std.sys.Process.self_path()?, budgets: Budgets {} }
         run(name, args, host)
     } catch {
         std.sys.IoError { path, .. } => {

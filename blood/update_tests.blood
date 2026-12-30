@@ -255,6 +255,8 @@ test "the macOS scan counts any txt file under the home, and a process ps cannot
             ("exit 1", "exit 1", "echo S", "0 images"),
             // The first listing is empty and the second is whole.
             ("$one", "[ -e \"$root/again\" ] && printf 'p$live\\nn/home/bin/crew\\n'; : > \"$root/again\"", "echo S", "1 images"),
+            // The first scan complains about a process that ended.
+            ("$one", "if [ -e \"$root/late\" ]; then printf 'p$live\\nn/home/bin/crew\\n'; else : > \"$root/late\"; echo 'PID 7: Input/output error' >&2; exit 1; fi", "echo S", "1 images"),
         ] {
             shim(root, "pgrep", "$pgrep")?
             shim(root, "lsof", "$lsof")?

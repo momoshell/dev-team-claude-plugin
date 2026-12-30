@@ -129,8 +129,8 @@ function written(w) {
 function finish(w, runtime, args, more = {}, input = 'from stdin\n') {
   args = args.map((arg) => arg === 'NOTES' ? join(w.task, 'n.txt') : arg)
   const [file, argv] = runtime === 'node' ? [process.execPath, [join(home, 'bin/crew.mjs'), 'finish', ...args]]
-    // `raw` is Blood under a PATH with a byte that is not UTF-8.
-    : runtime === 'raw' ? ['/bin/sh', ['-c', 'PATH="$PATH:/$(printf "\\377")" exec "$0" "$@"', binary, 'finish', ...args]] : [binary, ['finish', ...args]]
+    // `raw` is Blood under a PATH and a Git redirect with a byte that is not UTF-8.
+    : runtime === 'raw' ? ['/bin/sh', ['-c', 'byte="$(printf "\\377")"; PATH="$PATH:/$byte" GIT_INDEX_FILE="/$byte" exec "$0" "$@"', binary, 'finish', ...args]] : [binary, ['finish', ...args]]
   const env = { HOME: w.home, PATH: [join(w.root, 'bin'), dirname(process.execPath), process.env.PATH].join(delimiter), GIT_CONFIG_GLOBAL: '/dev/null', CREW_NO_NODE: '1', CREW_HOME: home, NODE_TEST_CONTEXT: '1', ...more }
   const out = spawnSync(file, argv, { env, input, encoding: 'utf8', timeout: 20_000 })
   return { status: out.status, stdout: normalise(w, out.stdout), stderr: normalise(w, out.stderr) }
@@ -396,7 +396,7 @@ if (group === 'report') {
   const odd = world(join(scratch, 'odd-path'), on(stopped))
   assert.equal(finish(odd, 'raw', ['lane9', '--return', guide]).status, 0)
   for (let waited = 0; !existsSync(join(odd.home, 'ran')) && waited < 5000; waited += 20) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20)
-  assert.equal(JSON.parse(readFileSync(join(odd.home, 'ran'), 'utf8')).at(-1), true, 'the run keeps a PATH that is not UTF-8')
+  assert.deepEqual(JSON.parse(readFileSync(join(odd.home, 'ran'), 'utf8')).slice(-2), [null, true], 'the run keeps a PATH and loses a Git redirect that are not UTF-8')
   for (const [name, rows, row] of [['ready', readyRows, at], ['stopped', stopped, stopped.length - 1]]) {
     const kept = world(join(scratch, `no-row-${name}`), on(rows))
     chmodSync(join(kept.task, 'journal.jsonl'), 0o444)

@@ -1268,27 +1268,19 @@ fn write_to(path: str, text: str) -> Option<str> needs { std.sys.Fs } {
     }
 }
 
-/// The environment of a launched run: this one without what redirects Git, so the run works in the checkout this
-/// verb just checked. A resumed pause also has both pathspec modes off and stays in the Blood loop.
-/// `.None` inherits, which also keeps a variable that is not UTF-8.
-fn run_env(resumed: bool) -> Option<Vec<str>> needs { std.sys.Env } {
-    let own = ["GIT_GLOB_PATHSPECS", "GIT_ICASE_PATHSPECS", "CREW_BLOOD_LOOP"].to_vec()
+/// The `env` arguments that start a launched run: this environment without what redirects Git, so the run works in
+/// the checkout this verb just checked. A resumed pause also has both pathspec modes off and stays in the Blood loop.
+/// `env` drops by name, so a value that is not UTF-8 is neither read nor lost.
+fn run_env(resumed: bool) -> Vec<str> {
     let out: Vec<str> = []
-    let changed = resumed
-    for (name, value) in std.sys.Env.vars() {
-        if crew.checks.redirects_git(name) {
-            changed = true
-        } else if !(resumed && own.contains(name)) {
-            out.push("$name=$value")
-        }
+    for name in crew.checks.git_redirects() {
+        out.push("-u")
+        out.push(name.clone())
     }
-    if !changed { return .None }
     if resumed {
-        out.push("GIT_GLOB_PATHSPECS=0")
-        out.push("GIT_ICASE_PATHSPECS=0")
-        out.push("CREW_BLOOD_LOOP=1")
+        for pair in ["GIT_GLOB_PATHSPECS=0", "GIT_ICASE_PATHSPECS=0", "CREW_BLOOD_LOOP=1"] { out.push(pair.clone()) }
     }
-    .Some(out)
+    out
 }
 
 fn launch_run(lane: Loaded, run: Launch)
@@ -1310,12 +1302,16 @@ needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, 
     // Resolved before anything is written: once `run.pid` is gone only a failed start restores it.
     let program = "node"
     let entry = ""
-    let env = run_env(run.resume.is_some())
     try {
         if run.resume.is_some() {
             program = "${std.sys.Process.self_path()?}"
             entry = "lean"
         } else {
+            // `env` would start and only then find no Node. A PATH that is not UTF-8 cannot be looked through.
+            let vars = std.sys.Env.vars()
+            if std.sys.Env.var("PATH").is_some() && crew.claude.on_path(program, vars).is_none() {
+                fail refusal("finish-unreadable", "cannot launch lane $id")
+            }
             let .Some(script) = crew.node_script()? else { fail refusal("finish-unreadable", "cannot find the Node loop to launch") }
             let bin = std.path.parent_view(crew.lane_core.real(script)?).map({ move p => "$p" }) ?? "/"
             entry = std.path.join(std.path.parent_view(bin).map({ move p => "$p" }) ?? "/", "crew/lean.mjs")
@@ -1335,7 +1331,9 @@ needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, 
     } catch {
         std.sys.IoError { kind, .. } => { fail refusal("finish-unreadable", "cannot launch lane $id: ${crew.journal.error_code(kind)}") },
     }
-    let .Some(pid) = crew.start_host.launch(program, [entry, spec_path.clone()].to_vec(), cwd, log, env) else {
+    let args = run_env(run.resume.is_some())
+    for arg in [program, entry, spec_path.clone()] { args.push(arg.clone()) }
+    let .Some(pid) = crew.start_host.launch("/usr/bin/env", args, cwd, log) else {
         if !run.recovery.is_empty() && write_to(run_pid, run.recovery).is_some() { warn_pid() }
         fail refusal("finish-unreadable", "cannot launch lane $id")
     }

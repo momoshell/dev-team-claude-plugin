@@ -2,6 +2,8 @@
 // crew — run the deployed crew from any folder.
 //
 //   crew onboard [--check <draft.json> | --seats] [--checkout <dir>]
+//   crew onboard --boards [--checkout <dir>]        list the linked project boards and propose a board.json; reads only
+//   crew onboard --board <draft.json> [--checkout <dir>]  check a board.json against GitHub, then write it
 //   crew start <brief.md> [--checkout <dir>] [--allow-red-base]  run crew/start.mjs: start a lane from a P1 brief (ADR-052)
 //   crew show <lane> [<role>] [--json]  read a lane's recorded sessions (crew/show.mjs)
 //   crew record-pr <lane> --pr <url>  record a hand-opened PR or repair a missing PR row (crew/record-pr.mjs)

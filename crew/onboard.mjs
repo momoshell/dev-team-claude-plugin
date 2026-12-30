@@ -5,6 +5,7 @@ import { constants, copyFileSync, lstatSync, mkdirSync, readFileSync, realpathSy
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, matchesGlob, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { installBoard, listBoards } from './board.mjs'
 import { CI_TIMEOUT_DEFAULT_MS, literalRelative, runSuite, validFastChecks, validReviewPartLines, validSuiteSlots, validTimeout } from './checks.mjs'
 import { acceptedSteps, checkEntry, checkScript, withClaim } from './ci-learning.mjs'
 import { githubRepo, RUN_OPTIONS } from './lane-core.mjs'
@@ -339,14 +340,15 @@ function migrateProject(checkout, projectDir, write) {
 }
 
 export async function main(argv = process.argv.slice(2), deps = {}) {
-  let draft, checkout, seats = false, bad = false
+  let draft, checkout, board, seats = false, boards = false, bad = false
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i]
     if (flag === '--seats') { if (seats) bad = true; seats = true; continue }
-    if (!['--check', '--checkout'].includes(flag) || !argv[i + 1] || argv[i + 1].startsWith('-') || (flag === '--check' ? draft : checkout)) { bad = true; break }
-    if (flag === '--check') draft = resolve(argv[++i]); else checkout = resolve(argv[++i])
+    if (flag === '--boards') { if (boards) bad = true; boards = true; continue }
+    if (!['--check', '--checkout', '--board'].includes(flag) || !argv[i + 1] || argv[i + 1].startsWith('-') || { '--check': draft, '--checkout': checkout, '--board': board }[flag]) { bad = true; break }
+    if (flag === '--check') draft = resolve(argv[++i]); else if (flag === '--board') board = resolve(argv[++i]); else checkout = resolve(argv[++i])
   }
-  if (bad || (draft && seats)) { process.stderr.write('usage: crew onboard [--check <draft.json> | --seats] [--checkout <dir>]\n'); return 2 }
+  if (bad || [draft, seats, boards, board].filter(Boolean).length > 1) { process.stderr.write('usage: crew onboard [--check <draft.json> | --seats | --boards | --board <draft.json>] [--checkout <dir>]\n'); return 2 }
   if (!checkout) {
     const git = await runSuite({ cwd: process.cwd(), command: 'git', args: ['rev-parse', '--show-toplevel'] })
     if (git.status !== 'green') { process.stderr.write('crew onboard: not inside a git checkout; pass --checkout <dir>\n'); return 1 }
@@ -357,6 +359,9 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
   let projectDir, cells
   try {
     projectDir = resolveProjectDir(checkout, crewRoot, deps.spawnSync)
+    const say = (text) => write(`crew onboard: ${text}`)
+    if (boards) return await listBoards({ projectDir, write: say, deps: deps.boardDeps })
+    if (board) return await installBoard({ projectDir, draft: board, write: say, deps: deps.boardDeps })
     if (!draft && !seats) return migrateProject(checkout, projectDir, write)
   } catch (error) { write(`crew onboard: ${error.message}\n`); return 1 }
   try {

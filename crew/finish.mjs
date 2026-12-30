@@ -44,6 +44,7 @@ import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
+import { moveBoard } from './board.mjs'
 import { DIRTY_PATHS_MAX, FINISH_REVIEW_ROUNDS, applyWaveLabel, checkRepublish, composeLanePrBody, openPullRequest, proofRetryTimeoutMs, runSuite, validTimeout, withoutIssueTokens } from './checks.mjs'
 import { HEX_OID, LANE, RUN_OPTIONS, buildHow, describeError, finishFindingRole, isObject, lastReviewedPoints, MAX_OPEN_FINDINGS_TURNS, mergeReviewFindings, openPointLine, orderedFindings, outwardPoints, parseJournalRows, resumesPause, sleepSync, techLeadSeedFindings, trackOpenFindings, validOid, validOpenFindings, within } from './lane-core.mjs'
 import { checkoutDrift, readContinuation } from './loop-continuation.mjs'
@@ -942,10 +943,15 @@ export async function decideFinish({ lane, root, choice, file, deps = {} }) {
     decisionState(current, choice, d)
     release = await admitFinish(d, crewRoot, current, 'admitting its return')
   }
+  let result
   try {
-    return await decideLoadedFinish(d, crewRoot, current, choice, file, classification, project)
+    result = await decideLoadedFinish(d, crewRoot, current, choice, file, classification, project)
   } finally { release?.() }
+  if (result.choice === 'abandon') await finishMove(d, 'stopped', current.spec)
+  return result
 }
+
+const finishMove = (d, move, spec) => moveBoard(move, spec, { deps: d.boardDeps, log: (line) => d.log(`crew finish: ${line}`) })
 
 // The paused run goes on from its record: no finish pass, no new round budget.
 function resumePausedLane(d, crewRoot, loaded, stopAt, notes) {
@@ -1197,7 +1203,8 @@ async function decideLoadedFinish(d, crewRoot, current, choice, file, { chainSto
       const edited = await d.run({ cwd: spec.cwd, command: 'gh', args: ['pr', 'edit', String(published.pr.number), '--title', withoutIssueTokens(ready.subject), '--body', composeLanePrBody({ ...prBody, refs: [] })], timeoutMs: 60_000 })
       if (edited?.status !== 'green') throw new FinishRefusal('finish-publish', `the pull request ${published.pr.number} (${published.pr.url ?? 'no url'}) is open but could not be updated with the measured text, and is not recorded: ${edited?.reason ?? 'unmeasured'}`)
       d.appendFileSync(journal, `${JSON.stringify({ event: 'pr', lane, stage: 'publish', at: d.now(), pr: published.pr })}\n`)
-      decision()
+      // The PR is recorded, so the card moves even when recording the decision fails; nothing else would move it.
+      try { decision() } finally { await finishMove(d, 'review', spec) }
       const failed = await applyWaveLabel({ cwd: spec.cwd, pr: published.pr, wave: spec.wave }, { run: d.run })
       if (failed) try { d.appendFileSync(journal, `${JSON.stringify({ event: 'wave-label-failed', lane, stage: 'publish', at: d.now(), ...failed, pr: published.pr.number })}\n`) } catch (error) {
         // The PR is open and recorded, so this is said instead of thrown: without the row, `crew show` cannot report it.

@@ -264,6 +264,71 @@ function fakes({ brief = BRIEF, project = projectFile(), origin = 'git@github.co
 }
 
 const effects = (calls) => calls.filter(([kind]) => ['spawn', 'detached', 'mkdir', 'write'].includes(kind))
+
+test('a run reads the project board mapping, writes only to the bound issue and names its repository to gh', async (t) => {
+  // The two GraphQL reads by their whole text; a REST read is one path with no method or field flag.
+  const BOARD_READ = 'query=query($owner:String!,$number:Int!,$field:String!){repositoryOwner(login:$owner){... on ProjectV2Owner{projectV2(number:$number){id field(name:$field){... on ProjectV2SingleSelectField{id options{id name}}}}}}}'
+  const CARD_READ = 'query=query($issue:ID!,$field:String!,$after:String){node(id:$issue){... on Issue{state projectItems(first:50,includeArchived:true,after:$after){pageInfo{hasNextPage endCursor} nodes{id isArchived project{id} fieldValueByName(name:$field){... on ProjectV2ItemFieldSingleSelectValue{name}}}}}}}'
+  const isRead = (args) => args[0] === 'graphql' ? args.some((arg) => arg === BOARD_READ || arg === CARD_READ) : args.length === 1 && !args[0].startsWith('-')
+  // A fake `gh` executable on PATH, so the environment is read where a wrapper reads it. Its log is its state.
+  function fakeGh(fs, { log, wanted, BOARD_READ, CARD_READ }) {
+    const args = process.argv.slice(2)
+    const earlier = fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line).args) : []
+    fs.appendFileSync(log, `${JSON.stringify({ args: args.slice(3), repo: process.env.GH_REPO ?? null })}\n`)
+    const posted = earlier.some((call) => call.includes('POST'))
+    const column = earlier.some((call) => call.some((arg) => arg.includes('updateProjectV2ItemFieldValue'))) ? 'In progress' : null
+    const green = (body) => process.stdout.write(JSON.stringify(body))
+    const issue = (...logins) => green({ state: 'open', node_id: 'I1', number: 1961, repository_url: 'https://api.github.com/repos/O/R', assignees: logins.map((login) => ({ login })) })
+    const card = { id: 'C', isArchived: false, project: { id: 'P' }, fieldValueByName: column && { name: column } }
+    const query = args.find((arg) => arg.startsWith('query=')) ?? ''
+    if (args[3] === 'user') green({ login: 'signed-in' })
+    // The POST's own answer differs from the later read, so only a real read-back passes.
+    else if (args.includes('POST')) issue()
+    else if (args.length === 4 && args[3] === 'repos/o/r/issues/1961') issue('someone-else', ...(posted ? [wanted] : []))
+    else if (query === BOARD_READ) green({ data: { repositoryOwner: { projectV2: { id: 'P', field: { id: 'F', options: [{ id: 'O', name: 'In progress' }] } } } } })
+    else if (query.includes('updateProjectV2ItemFieldValue')) green({ data: {} })
+    else if (query === CARD_READ) green({ data: { node: { state: 'OPEN', projectItems: { pageInfo: { hasNextPage: false }, nodes: args.includes('issue=I1') ? [card] : [] } } } })
+    else { process.stderr.write('unexpected request'); process.exitCode = 1 }
+  }
+  const { PATH, GH_REPO } = process.env
+  t.after(() => {
+    process.env.PATH = PATH
+    if (GH_REPO === undefined) delete process.env.GH_REPO; else process.env.GH_REPO = GH_REPO
+  })
+  process.env.GH_REPO = 'inherited/other'
+  // A named login, then the signed-in account, which `gh` is asked for.
+  for (const [assignee, wanted] of [['named-login', 'named-login'], ['@me', 'signed-in']]) {
+    const rows = [], configs = [], root = scratchDir('board-'), log = join(root, 'gh.jsonl')
+    writeFileSync(join(root, 'gh'), `#!${process.execPath}\n;(${fakeGh})(require('node:fs'), ${JSON.stringify({ log, wanted, BOARD_READ, CARD_READ })})\n`, { mode: 0o755 })
+    // Only the fake's directory: a fake that cannot execute must not fall through to an installed, signed-in `gh`.
+    process.env.PATH = root
+    const boardDeps = {
+      readConfig: (path) => { configs.push(path); return JSON.stringify({ assignee, project: { owner: 'board-owner', number: 5 }, columns: { started: 'In progress' } }) },
+      appendRow: (path, line) => rows.push([path, JSON.parse(line)]),
+    }
+    const f = leanFixture({ loopDeps: { boardDeps } })
+    const projectDir = join(root, 'projects', 'github.com', 'o', 'r')
+    mkdirSync(projectDir, { recursive: true })
+    Object.assign(f.spec, { projectDir, source: 'issue 1962', closes: [1961] })
+    await f.go()
+    const calls = existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line)) : []
+    const gh = calls.map((call) => call.args)
+    // Everything that is not a known read is a write, whatever its method.
+    const mutations = gh.filter((args) => !isRead(args)).map((args) => args.filter((arg) => !arg.startsWith('query=')))
+    assert.deepEqual(mutations, [
+      ['-X', 'POST', 'repos/o/r/issues/1961/assignees', '-f', `assignees[]=${wanted}`],
+      ['graphql', '-f', '-f', 'project=P', '-f', 'item=C', '-f', 'field=F', '-f', 'option=O'],
+    ])
+    assert.ok(gh.some((args) => args.includes('owner=board-owner') && args.includes('number=5')))
+    assert.equal(gh.some((args) => args[0] === 'user'), assignee === '@me')
+    assert.deepEqual(calls.map((call) => call.repo), gh.map(() => 'o/r'))
+    assert.deepEqual([...new Set(configs)], [`${projectDir}/board.json`])
+    const [[path, row]] = rows
+    assert.equal(path, join(f.spec.taskDir, 'board.jsonl'))
+    assert.deepEqual([row.issue, row.assignment, row.column], [1961,
+      { wanted, read: ['someone-else', wanted], reason: null }, { wanted: 'In progress', read: 'In progress', reason: null }])
+  }
+})
 const written = (calls, suffix) => calls.find(([kind, path]) => kind === 'write' && path.endsWith(suffix))
 const spawned = (calls, verb) => calls.find(([kind, , args]) => (kind === 'spawn' || kind === 'detached') && args.includes(verb))
 

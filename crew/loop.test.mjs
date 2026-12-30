@@ -1711,8 +1711,9 @@ test('the loop imports only its pinned modules and only the lean bridge imports 
   const dir = fileURLToPath(new URL('.', import.meta.url))
   const source = readFileSync(join(dir, 'loop.mjs'), 'utf8')
   const specifiers = [...source.matchAll(/^(?:import|} from|export [^\n]* from)[^'\n]*'([^']+)'/gm)].map((m) => m[1]).sort()
-  assert.deepEqual(specifiers, ['./agents.mjs', './base-ci.mjs', './checkpoint.mjs', './checks.mjs', './ci-learning.mjs', './lane-core.mjs', './lane-overlap.mjs', './loop-continuation.mjs', './onboard.mjs', './outward-check.mjs', './pause-state.mjs', './proof.mjs', './protocols.mjs', './review-continuity.mjs', 'node:async_hooks', 'node:crypto', 'node:fs/promises', 'node:path', 'node:util'])
+  assert.deepEqual(specifiers, ['./agents.mjs', './base-ci.mjs', './board.mjs', './checkpoint.mjs', './checks.mjs', './ci-learning.mjs', './lane-core.mjs', './lane-overlap.mjs', './loop-continuation.mjs', './onboard.mjs', './outward-check.mjs', './pause-state.mjs', './proof.mjs', './protocols.mjs', './review-continuity.mjs', 'node:async_hooks', 'node:crypto', 'node:fs/promises', 'node:path', 'node:util'])
   for (const [file, expected] of [
+    ['board.mjs', ['./checks.mjs', './lane-core.mjs', './protocols.mjs', 'node:crypto', 'node:fs', 'node:path', 'node:timers/promises']],
     ['lane-overlap.mjs', ['./lane-core.mjs', './lean-source.mjs', './protocols.mjs', 'node:fs', 'node:path', 'node:util']],
     ['lean-source.mjs', ['./checks.mjs', './lane-core.mjs', './lean-journal-order.mjs', './protocols.mjs', './run-pid.mjs', 'node:fs', 'node:path']],
     ['lean-journal-order.mjs', []],

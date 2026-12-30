@@ -1,7 +1,7 @@
 // The world of Blood lanes: a bare origin, a `gh` double and an ACP agent that does each seat's
 // work from the prompt it is sent, over the replayed claude recording. A lane's mode says what its seats do. Argv: CREW_BINARY SCRATCH.
 import { publishedOpenPoints } from '../../crew/finish.mjs'
-import { spawn, spawnSync } from 'node:child_process'
+import { execFile, spawn, spawnSync } from 'node:child_process'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
@@ -349,8 +349,9 @@ function owned(rows, lane) {
 }
 
 // Every refusal comes before any seat runs.
-const refused = world('refused')
-for (const [changes, flag] of [[{}, false], [{ suiteGate: 'later' }, true], [{ shape: 'finish' }, true], [{ roster: { overrides: { planner: { agent: 'muse', model: 'meta/m' } } } }, true]]) {
+const part = process.argv[4]
+const refused = part ? null : world('refused')
+for (const [changes, flag] of part ? [] : [[{}, false], [{ suiteGate: 'later' }, true], [{ shape: 'finish' }, true], [{ roster: { overrides: { planner: { agent: 'muse', model: 'meta/m' } } } }, true]]) {
   const before = refused.rows().length
   assert.notEqual(refused.lean(changes, flag).status, 0)
   // Without the flag nothing is written; every other refusal is one stopped verdict and no seat.
@@ -359,10 +360,29 @@ for (const [changes, flag] of [[{}, false], [{ suiteGate: 'later' }, true], [{ s
 
 const judged = { overrides: { planner: seat, builder: seat, reviewer: seat, 'tech-lead': { ...seat, tiers: { judge: seat } } } }
 const unstamped = { suite: 'true', proof: [] }
-for (const [project, reason] of [[undefined, 'not-onboarded'], [unstamped, 'not-onboarded'], [{ ...unstamped, onboarded: null }, 'onboarding-stale']]) {
+for (const [project, reason] of part ? [] : [[undefined, 'not-onboarded'], [unstamped, 'not-onboarded'], [{ ...unstamped, onboarded: null }, 'onboarding-stale']]) {
   const before = refused.rows().length
   assert.notEqual(refused.lean({ onboarded: 'x', project }).status, 0)
   assert.equal(refused.rows()[before].reason, reason)
+}
+// The lanes are independent, so four processes share them: each takes the next one that none has claimed.
+if (!part) {
+  const failed = []
+  await Promise.all(['1', '2', '3', '4'].map((name) => new Promise((done) => {
+    execFile(process.execPath, [fileURLToPath(import.meta.url), crew, scratch, name], { maxBuffer: 1 << 26 }, (error, out, err) => { if (error) failed.push(out + err); done() })
+  })))
+  if (failed.length) console.error(failed.join('\n'))
+  process.exit(failed.length ? 1 : 0)
+}
+let lanes = 0
+const mine = () => {
+  try {
+    mkdirSync(join(scratch, `claim-${lanes++}`))
+    return true
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error
+    return false
+  }
 }
 
 // The scenarios that guard one of this step's stops or rows. The others belong to earlier steps.
@@ -470,6 +490,7 @@ const LANES = [
   ['other-base', 'pr-unmeasured', 'planner builder reviewer'],
 ]
 for (const [mode, reason, turns, changes] of LANES) {
+  if (!mine()) continue
   const lane = world(mode)
   const ran = lane.lean(changes)
   const rows = lane.rows()
@@ -656,7 +677,7 @@ const stopped = (lane, got, reason, turns) => {
 }
 
 // Red goes back to the builder with the failing names and no review; the green run is what the PR says.
-{
+if (mine()) {
   const lane = world('suite-red-green')
   const got = ran(lane, suite('red-once'))
   assert.equal(got.result.reason, null, got.context)
@@ -669,36 +690,36 @@ const stopped = (lane, got, reason, turns) => {
   assert.match(lane.git(lane.origin, 'log', '-1', '--format=%B', 'lane'), /- Suite: green; exit 0; node suite\.cjs red-once\./)
   lane.readers()
 }
-{
+if (mine()) {
   const lane = world('suite-env')
   const got = ran(lane, { ...suite('environment'), environmentSignatures: ['ENVIRONMENT-BROKE'] })
   stopped(lane, got, 'red-after-environment-rerun', 'planner builder')
   assert.deepEqual(got.checks.map((row) => row.environmentSignature), [undefined, 'ENVIRONMENT-BROKE'], got.context)
 }
-{
+if (mine()) {
   const lane = world('suite-timeout')
   const got = ran(lane, suite('slow', { timeoutMs: 500 }))
   stopped(lane, got, 'timeout', 'planner builder')
   assert.equal(got.checks.length, 1, got.context)
 }
 // A green suite that changed the tree is not what would be committed.
-{
+if (mine()) {
   const lane = world('suite-dirty')
   stopped(lane, ran(lane, { suite: { command: 'touch', args: ['made.txt'] } }), 'dirty-worktree', 'planner builder')
 }
 // A red suite that committed moved the lane: no build, restart or review goes on from its commit.
-{
+if (mine()) {
   const lane = world('suite-commits')
   stopped(lane, ran(lane, { suite: { command: 'sh', args: ['-c', 'git commit -qm suite; exit 1'] } }), 'head-moved', 'planner builder')
 }
 // An edit after the green suite is not reviewed or committed as what the suite passed.
-{
+if (mine()) {
   const lane = world('suite-late-edit')
   stopped(lane, ran(lane, suite('green')), 'dirty-worktree', 'planner builder')
   assert.ok(existsSync(join(lane.root, 'edited')))
 }
 // Mechanical: no planner or reviewer, the builder's subject, one repair turn.
-{
+if (mine()) {
   const lane = world('mech-green')
   const got = ran(lane, { tier: 'mechanical', ...suite('red-once') })
   assert.equal(got.result.reason, null, got.context)
@@ -706,7 +727,7 @@ const stopped = (lane, got, reason, turns) => {
   assert.match(lane.git(lane.origin, 'log', '-1', '--format=%B', 'lane'), /^feat\(greet\): greet by hand\n[^]*\n## Measurements\n- proof: none, mechanical lane, not reviewed\n- Suite: green;/)
   assert.match(got.made(), /not reviewed/)
 }
-{
+if (mine()) {
   const lane = world('mech-red')
   stopped(lane, ran(lane, { tier: 'mechanical', ...suite('red') }), 'exit-nonzero', 'builder builder')
 }
@@ -715,6 +736,7 @@ for (const [mode, more, turns, tier] of [
   ['mech-gap', {}, 'builder planner builder reviewer', 'build'],
   ['mech-guard', { protectedPaths: ['a.txt'] }, 'builder planner builder reviewer tech-lead', 'judge'],
 ]) {
+  if (!mine()) continue
   const lane = world(mode)
   const got = ran(lane, { tier: 'mechanical', roster: judged, ...suite('green'), ...more })
   assert.equal(got.result.reason, null, got.context)
@@ -726,7 +748,7 @@ for (const [mode, more, turns, tier] of [
   assert.doesNotMatch(got.made(), /not reviewed/)
 }
 // On a judge lane both reviews wait for a green suite, and the builder hears the suite alone.
-{
+if (mine()) {
   const lane = world('judge-red')
   const got = ran(lane, { tier: 'judge', roster: judged, ...suite('red-once') })
   assert.equal(got.result.reason, null, got.context)
@@ -735,7 +757,7 @@ for (const [mode, more, turns, tier] of [
   assert.match(order, /fast-check checked-tree suite review second-review outward-review commit/, got.context)
 }
 // One lock with Node, in both orders.
-{
+if (mine()) {
   const lane = world('lock-node-first')
   // Node's lane holds the turn until this lane's builder has returned, and a little longer.
   const script = 'touch "$1/held"; i=0; while ! grep -q \'"role":"builder"\' "$1/journal.jsonl" 2>/dev/null && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done; sleep 3'
@@ -747,7 +769,7 @@ for (const [mode, more, turns, tier] of [
   assert.ok(got.checks[0].result.suite_lock_wait_s > 1, got.context)
   assert.equal(got.checks[0].result.suite_lock_slot, 1, got.context)
 }
-{
+if (mine()) {
   const lane = world('lock-blood-first')
   const got = ran(lane, { ...suite('contended'), suiteLock: true })
   assert.equal(got.result.reason, null, got.context)
@@ -758,14 +780,14 @@ for (const [mode, more, turns, tier] of [
   assert.equal(node.status, 'green', JSON.stringify(node))
   assert.ok(node.suite_lock_wait_s > 1, JSON.stringify(node))
 }
-{
+if (mine()) {
   const lane = world('lock-unusable')
   writeFileSync(join(lane.work, '.git/crew-suite-lock'), '')
   const got = ran(lane, { ...suite('green'), suiteLock: true })
   stopped(lane, got, 'suite-lock-unavailable', 'planner builder')
 }
 // Another lane's branch changes a planned file.
-{
+if (mine()) {
   const lane = world('overlap')
   lane.git(lane.work, 'checkout', '-q', '-b', 'other')
   writeFileSync(join(lane.work, 'a.txt'), 'theirs\n')
@@ -844,95 +866,106 @@ function gitDouble(lane, body) {
 const atCapture = (lane) => `*" commit-tree "*) ls '${lane.task}' > '${lane.task}/at-capture';;`
 const closedAtCapture = (lane) => assert.doesNotMatch(readFileSync(join(lane.task, 'at-capture'), 'utf8'), /^pause-[^.]*$/m)
 
-const seen = {}
-for (const [runtime, program, ask] of [['blood', BLOOD, NODE_PAUSE], ['node', NODE, BLOOD_PAUSE]]) {
-  const lane = world('rework', `cont-${runtime}`, 'dt-lane')
-  const stops = [], next = []
-  const note = (ran) => {
-    const row = verdictOf(lane)
-    assert.equal(row?.reason, 'paused', `${runtime}: ${ran.out}\n${JSON.stringify(row)}`)
-    assert.match(row.checkpoint ?? '', /^[0-9a-f]{40}$/, `${runtime}: ${row.checkpointReason}`)
-    assert.equal(lane.git(lane.work, 'rev-parse', 'refs/crew/lane/checkpoint'), row.checkpoint)
-    assert.deepEqual(invocations(lane), [], runtime)
-    stops.push([row.observation.lastStage, row.stage, rolesOf(lane)])
-    next.push(row.observation.nextStage)
+if (mine()) {
+  const seen = {}
+  for (const [runtime, program, ask] of [['blood', BLOOD, NODE_PAUSE], ['node', NODE, BLOOD_PAUSE]]) {
+    const lane = world('rework', `cont-${runtime}`, 'dt-lane')
+    const stops = [], next = []
+    const note = (ran) => {
+      const row = verdictOf(lane)
+      assert.equal(row?.reason, 'paused', `${runtime}: ${ran.out}\n${JSON.stringify(row)}`)
+      assert.match(row.checkpoint ?? '', /^[0-9a-f]{40}$/, `${runtime}: ${row.checkpointReason}`)
+      assert.equal(lane.git(lane.work, 'rev-parse', 'refs/crew/lane/checkpoint'), row.checkpoint)
+      assert.deepEqual(invocations(lane), [], runtime)
+      stops.push([row.observation.lastStage, row.stage, rolesOf(lane)])
+      next.push(row.observation.nextStage)
+    }
+    note(await pausedRun(lane, program, 'builder', ask))
+    // A changed checkout stays paused and starts no seat; Node's finish refuses Blood's record.
+    if (runtime === 'blood') {
+      const notes = join(lane.root, 'notes.txt')
+      writeFileSync(notes, 'go on\n')
+      const returned = verb(lane, [process.execPath, join(checkout, 'bin/crew.mjs'), 'finish', 'lane', '--return', notes])
+      assert.notEqual(returned.status, 0)
+      assert.match(returned.stderr + returned.stdout, /cannot read lane lane's pause record/)
+      const first = resume(lane, 'first words'), built = readFileSync(join(lane.work, 'a.txt'), 'utf8')
+      writeFileSync(join(lane.work, 'a.txt'), 'edited\n')
+      const before = lane.rows().length
+      gitDouble(lane, `case " $* " in ${atCapture(lane)} esac\nexec '${REAL_GIT}' "$@"\n`)
+      const ran = await launch(lane, program, first).ended
+      rmSync(join(lane.bin, 'git'))
+      closedAtCapture(lane)
+      const added = lane.rows().slice(before)
+      assert.deepEqual(added.map((row) => row.event), ['verdict', 'run-end-command'], ran.out)
+      assert.deepEqual([added[0].reason, added[0].observation.changed, added[0].observation.unreadable, added[0].observation.continuation], ['paused', ['a.txt'], undefined, first.resume.continuation.slice(lane.task.length + 1)])
+      assert.match(ran.out, /changed while it was paused; changed paths: .*a\.txt.*Restore it/)
+      assert.equal(readFileSync(join(lane.work, 'a.txt'), 'utf8'), 'edited\n')
+      writeFileSync(join(lane.work, 'a.txt'), built)
+      // Another branch at the same commit changes no path, so only the line says what to restore.
+      const head = lane.git(lane.work, 'rev-parse', 'HEAD')
+      lane.git(lane.work, 'checkout', '-q', '-b', 'elsewhere')
+      const moved = await launch(lane, program, first).ended
+      assert.ok(moved.out.includes(`(branch or HEAD). Restore it, on refs/heads/lane at ${head}`), moved.out)
+      lane.git(lane.work, 'checkout', '-q', 'lane')
+    }
+    note(await pausedRun(lane, program, 'reviewer', ask, resume(lane, 'first words')))
+    assert.match(lane.prompt('reviewer', 3), /first words/, runtime)
+    // The base moves while the lane is paused, under a refspec that does not fetch it.
+    moveBase(lane)
+    lane.git(lane.work, 'config', 'remote.origin.fetch', '+refs/heads/lane*:refs/remotes/origin/lane*')
+    const ran = await launch(lane, program, resume(lane, 'second words')).ended
+    assert.equal(ran.status, 0, `${runtime}: ${ran.out}`)
+    for (const words of [/first words/, /second words/]) assert.match(lane.prompt('builder', 4), words, runtime)
+    lane.git(lane.origin, 'merge-base', '--is-ancestor', 'trunk', 'lane')
+    assert.equal(lane.rows().filter((row) => row.event === 'run-start').length, 1, runtime)
+    seen[runtime] = { stops, next, turns: rolesOf(lane) }
+    assert.equal(lane.rows().filter((row) => row.event === 'stage-start' && row.stage === 'outward-review').length, 1, runtime)
   }
-  note(await pausedRun(lane, program, 'builder', ask))
-  // A changed checkout stays paused and starts no seat; Node's finish refuses Blood's record.
-  if (runtime === 'blood') {
-    const notes = join(lane.root, 'notes.txt')
-    writeFileSync(notes, 'go on\n')
-    const returned = verb(lane, [process.execPath, join(checkout, 'bin/crew.mjs'), 'finish', 'lane', '--return', notes])
-    assert.notEqual(returned.status, 0)
-    assert.match(returned.stderr + returned.stdout, /cannot read lane lane's pause record/)
-    const first = resume(lane, 'first words'), built = readFileSync(join(lane.work, 'a.txt'), 'utf8')
-    writeFileSync(join(lane.work, 'a.txt'), 'edited\n')
-    const before = lane.rows().length
-    gitDouble(lane, `case " $* " in ${atCapture(lane)} esac\nexec '${REAL_GIT}' "$@"\n`)
-    const ran = await launch(lane, program, first).ended
-    rmSync(join(lane.bin, 'git'))
-    closedAtCapture(lane)
-    const added = lane.rows().slice(before)
-    assert.deepEqual(added.map((row) => row.event), ['verdict', 'run-end-command'], ran.out)
-    assert.deepEqual([added[0].reason, added[0].observation.changed, added[0].observation.unreadable, added[0].observation.continuation], ['paused', ['a.txt'], undefined, first.resume.continuation.slice(lane.task.length + 1)])
-    assert.match(ran.out, /changed while it was paused; changed paths: .*a\.txt.*Restore it/)
-    assert.equal(readFileSync(join(lane.work, 'a.txt'), 'utf8'), 'edited\n')
-    writeFileSync(join(lane.work, 'a.txt'), built)
-    // Another branch at the same commit changes no path, so only the line says what to restore.
-    const head = lane.git(lane.work, 'rev-parse', 'HEAD')
-    lane.git(lane.work, 'checkout', '-q', '-b', 'elsewhere')
-    const moved = await launch(lane, program, first).ended
-    assert.ok(moved.out.includes(`(branch or HEAD). Restore it, on refs/heads/lane at ${head}`), moved.out)
-    lane.git(lane.work, 'checkout', '-q', 'lane')
-  }
-  note(await pausedRun(lane, program, 'reviewer', ask, resume(lane, 'first words')))
-  assert.match(lane.prompt('reviewer', 3), /first words/, runtime)
-  // The base moves while the lane is paused, under a refspec that does not fetch it.
-  moveBase(lane)
-  lane.git(lane.work, 'config', 'remote.origin.fetch', '+refs/heads/lane*:refs/remotes/origin/lane*')
-  const ran = await launch(lane, program, resume(lane, 'second words')).ended
-  assert.equal(ran.status, 0, `${runtime}: ${ran.out}`)
-  for (const words of [/first words/, /second words/]) assert.match(lane.prompt('builder', 4), words, runtime)
-  lane.git(lane.origin, 'merge-base', '--is-ancestor', 'trunk', 'lane')
-  assert.equal(lane.rows().filter((row) => row.event === 'run-start').length, 1, runtime)
-  seen[runtime] = { stops, next, turns: rolesOf(lane) }
+  // The same pauses after the same turns, so no turn is repeated. Blood has no `build-paths` stage.
+  assert.deepEqual(seen.blood.stops, seen.node.stops)
+  assert.deepEqual([seen.blood.next, seen.node.next], [['fetch', 'build'], ['build-paths', 'build']])
+  assert.equal(seen.node.turns, seen.blood.turns)
 }
-// The same pauses after the same turns, so no turn is repeated. Blood has no `build-paths` stage.
-assert.deepEqual(seen.blood.stops, seen.node.stops)
-assert.deepEqual([seen.blood.next, seen.node.next], [['fetch', 'build'], ['build-paths', 'build']])
-assert.equal(seen.node.turns, seen.blood.turns)
 
 // Paused before the outward scan and again with its answers owed, while the base moves: the scan and the
 // builder hear the guidance, the items are sent once and the saved test is measured on the build's base.
-const outwardSeen = {}
-for (const [runtime, program, ask] of [['blood', BLOOD, NODE_PAUSE], ['node', NODE, BLOOD_PAUSE]]) {
-  const lane = world('outward-items', `cont-outward-${runtime}`, 'dt-lane')
-  const stops = [], next = []
-  const note = (ran) => {
-    assert.equal(verdictOf(lane)?.reason, 'paused', `${runtime}: ${ran.out}`)
-    stops.push([verdictOf(lane).observation.lastStage, rolesOf(lane)])
-    next.push(verdictOf(lane).observation.nextStage)
+if (mine()) {
+  const outwardSeen = {}
+  for (const [runtime, program, ask] of [['blood', BLOOD, NODE_PAUSE], ['node', NODE, BLOOD_PAUSE]]) {
+    const lane = world('outward-items', `cont-outward-${runtime}`, 'dt-lane')
+    // Each commit made without a branch, to see what the saved test's trees sit on.
+    gitDouble(lane, `case " $* " in *" commit-tree "*) echo "$*" >> '${lane.root}/commits';; esac\nexec '${REAL_GIT}' "$@"\n`)
+    const base = lane.git(lane.work, 'rev-parse', 'origin/trunk')
+    const stops = [], next = []
+    const note = (ran) => {
+      assert.equal(verdictOf(lane)?.reason, 'paused', `${runtime}: ${ran.out}`)
+      stops.push([verdictOf(lane).observation.lastStage, rolesOf(lane)])
+      next.push(verdictOf(lane).observation.nextStage)
+    }
+    note(await pausedRun(lane, program, 'reviewer', ask))
+    note(await pausedRun(lane, program, 'reviewer', ask, resume(lane, 'first words')))
+    assert.match(lane.prompt('reviewer', 4), /first words/, runtime)
+    moveBase(lane)
+    const ran = await launch(lane, program, resume(lane, 'second words')).ended
+    assert.equal(ran.status, 0, `${runtime}: ${ran.out}`)
+    // Node names its own step for the changed paths, as above.
+    assert.deepEqual(next, ['outward-review', runtime === 'blood' ? 'build' : 'paths'])
+    for (const words of [/first words/, /second words/, /"id":"outward-item-1"/]) assert.match(lane.prompt('builder', 5), words, runtime)
+    lane.git(lane.origin, 'merge-base', '--is-ancestor', 'trunk', 'lane')
+    const parents = readFileSync(join(lane.root, 'commits'), 'utf8').trim().split('\n').filter((line) => / -m (crew )?outward/.test(line)).map((line) => / -p (\S+)/.exec(line)[1])
+    assert.deepEqual([...new Set(parents)], [base], runtime)
+    const rows = lane.rows(), ends = (stage) => rows.filter((row) => row.event === 'stage-end' && row.stage === stage)
+    const measured = ends('outward-rerun').at(-1).outcome, { repro } = measured.checks.find((check) => check.repro)
+    outwardSeen[runtime] = { stops, turns: rolesOf(lane), scans: ends('outward-review').length, fixes: ends('build').filter((row) => row.outcome.openFindingsFix).length, reruns: ends('outward-rerun').length, id: measured.outwardId, repro: [repro.initial.state, repro.rerun.state] }
   }
-  note(await pausedRun(lane, program, 'reviewer', ask))
-  note(await pausedRun(lane, program, 'reviewer', ask, resume(lane, 'first words')))
-  assert.match(lane.prompt('reviewer', 4), /first words/, runtime)
-  moveBase(lane)
-  const ran = await launch(lane, program, resume(lane, 'second words')).ended
-  assert.equal(ran.status, 0, `${runtime}: ${ran.out}`)
-  // Node names its own step for the changed paths, as above.
-  assert.deepEqual(next, ['outward-review', runtime === 'blood' ? 'build' : 'paths'])
-  for (const words of [/first words/, /second words/, /"id":"outward-item-1"/]) assert.match(lane.prompt('builder', 5), words, runtime)
-  lane.git(lane.origin, 'merge-base', '--is-ancestor', 'trunk', 'lane')
-  const rows = lane.rows(), ends = (stage) => rows.filter((row) => row.event === 'stage-end' && row.stage === stage)
-  const measured = ends('outward-rerun').at(-1).outcome, { repro } = measured.checks.find((check) => check.repro)
-  outwardSeen[runtime] = { stops, turns: rolesOf(lane), scans: ends('outward-review').length, fixes: ends('build').filter((row) => row.outcome.openFindingsFix).length, reruns: ends('outward-rerun').length, id: measured.outwardId, repro: [repro.initial.state, repro.rerun.state] }
+  assert.deepEqual(outwardSeen.blood, outwardSeen.node)
+  assert.deepEqual([outwardSeen.blood.scans, outwardSeen.blood.fixes, outwardSeen.blood.reruns, outwardSeen.blood.id, outwardSeen.blood.repro], [1, 1, 1, 'lane.reviewer.4', ['red', 'green']])
 }
-assert.deepEqual(outwardSeen.blood, outwardSeen.node)
-assert.deepEqual([outwardSeen.blood.scans, outwardSeen.blood.fixes, outwardSeen.blood.reruns, outwardSeen.blood.id, outwardSeen.blood.repro], [1, 1, 1, 'lane.reviewer.4', ['red', 'green']])
 
 // A request taken after the last rebase: the resumed run takes the moved base in before publishing,
 // also when that rebase had moved the commit already. The PR names the commit the suite ran on.
 for (const moved of [false, true]) {
+  if (!mine()) continue
   const lane = world('cont', `cont-late-${moved}`, 'dt-lane')
   // Once `late` exists, the next rebase raises the request.
   gitDouble(lane, `'${REAL_GIT}' "$@"; code=$?\ncase " $* " in *" rebase "*) [ -f '${lane.task}/late' ] && for d in '${lane.task}'/pause-*; do : > "$d/request"; done;; esac\nexit $code\n`)
@@ -957,6 +990,7 @@ for (const moved of [false, true]) {
 // Paused after a lock-only commit was reviewed, and the base moves again: the recheck starts over at
 // the commit the suite ran on, so the PR claims that commit and no other.
 for (const [stage, asked, count] of [['review', '"event":"recheck-scope"', 1], ['publish', '"event":"seat-turn".*"role":"reviewer"', 3]]) {
+  if (!mine()) continue
   const lane = world('late-lock', `cont-lock-${stage}`, 'dt-lane')
   const changes = { fastChecks: ['true'] }
   // Once the journal has `count` such rows, the next Git command raises the request.
@@ -974,7 +1008,7 @@ for (const [stage, asked, count] of [['review', '"event":"recheck-scope"', 1], [
 
 // Paused between the last fetch and the last rebase, then resumed where the base cannot be fetched:
 // nothing is rebased on the old base or published.
-{
+if (mine()) {
   const lane = world('cont', 'cont-unfetched', 'dt-lane')
   // Once `late` exists the next fetch raises the request; once `offline` exists every fetch fails.
   gitDouble(lane, `case " $* " in *" fetch "*) [ -f '${lane.task}/offline' ] && exit 1;; esac\n'${REAL_GIT}' "$@"; code=$?\ncase " $* " in *" fetch "*) [ -f '${lane.task}/late' ] && for d in '${lane.task}'/pause-*; do : > "$d/request"; done;; esac\nexit $code\n`)
@@ -993,7 +1027,7 @@ for (const [stage, asked, count] of [['review', '"event":"recheck-scope"', 1], [
   assert.equal(lane.git(lane.origin, 'for-each-ref', 'refs/heads/lane'), '')
 }
 
-{
+if (mine()) {
   // A rebase that gives no answer says why.
   const lane = world('cont', 'rebase-signal', 'dt-lane')
   gitDouble(lane, `case " $* " in *" rebase --abort "*) ;; *" rebase "*) kill -KILL $$;; ${atCapture(lane)} esac\nexec '${REAL_GIT}' "$@"\n`)
@@ -1005,7 +1039,7 @@ for (const [stage, asked, count] of [['review', '"event":"recheck-scope"', 1], [
 }
 
 // A recorded PR ends the pause: a request made while the PR was being opened is not taken.
-{
+if (mine()) {
   const lane = world('cont', 'cont-published', 'dt-lane')
   const ran = await pausedRun(lane, BLOOD, 'gh', BLOOD_PAUSE)
   assert.equal(ran.status, 0, ran.out)
@@ -1015,7 +1049,7 @@ for (const [stage, asked, count] of [['review', '"event":"recheck-scope"', 1], [
 }
 
 // A checkout that cannot be read cannot be paused.
-{
+if (mine()) {
   const lane = world('cont', 'cont-unreadable', 'dt-lane')
   const ran = await pausedRun(lane, BLOOD, 'planner', BLOOD_PAUSE, {}, () => {
     rmSync(join(lane.work, 'README.md'))
@@ -1040,7 +1074,7 @@ for (const [stage, asked, count] of [['review', '"event":"recheck-scope"', 1], [
 }
 
 // A killed run is recorded `run-died` by the readers, as on Node, and leaves nothing to resume.
-{
+if (mine()) {
   const lane = world('cont', 'cont-killed', 'dt-lane')
   writeFileSync(join(lane.task, 'hold-builder'), '')
   const run = launch(lane, BLOOD)
@@ -1071,6 +1105,7 @@ const CI_LANES = [
   ['ci-timeout', 'ci-timeout', 'planner builder reviewer', ['wait'], { ciTimeoutMs: 1500 }],
 ]
 for (const [mode, reason, turns, actions, changes] of CI_LANES) {
+  if (!mine()) continue
   const lane = world(mode)
   const ran = lane.lean({ suiteGate: 'ci', ...changes })
   const rows = lane.rows()
@@ -1097,6 +1132,7 @@ for (const [mode, ready, sessions] of [
   ['stop-overloaded', asleep, ['lane.builder.2.jsonl']],
   ['stop-teardown', null, ['lane.builder.2.jsonl']],
 ]) {
+  if (!mine()) continue
   const lane = world(mode)
   assert.deepEqual(await lane.stop(ready), { status: null, signal: 'SIGTERM' }, mode)
   assert.deepEqual(readdirSync(join(lane.task, 'lean/builder')).filter((name) => name.endsWith('.jsonl')).sort(), sessions, mode)
@@ -1107,7 +1143,7 @@ for (const [mode, ready, sessions] of [
 }
 
 // A stop signal during a saved test ends the lane only after its scratch checkout is gone.
-{
+if (mine()) {
   const lane = world('outward-signal')
   const ended = await lane.stop((task) => existsSync(join(task, 'stop.ready')))
   assert.ok(existsSync(join(lane.task, 'stop.ready')), 'the saved test ran')
@@ -1135,6 +1171,7 @@ for (const [mode, reason, turns, checks, changes] of [
   ['proof-unmeasured', 'base-build-unmeasured', 'planner builder', [['unmeasured', 'base-build-unmeasured']], entry()],
   ['proof-base-red', 'base-red', 'planner builder', [['unmeasured', 'base-build-unmeasured']], { ...entry(), fastChecks: ['test -f a.txt'] }],
 ]) {
+  if (!mine()) continue
   const lane = world(mode)
   const ran = lane.lean(changes)
   const rows = lane.rows()
@@ -1168,7 +1205,7 @@ for (const [mode, reason, turns, checks, changes] of [
 }
 
 // A stop signal while the scratch checkouts are removed changes no measured result.
-{
+if (mine()) {
   const lane = world('proof-unproven-stop')
   assert.deepEqual(await lane.stop(held), { status: null, signal: 'SIGTERM' })
   const checked = lane.rows().filter((row) => row.check === 'proof')
@@ -1179,6 +1216,7 @@ for (const [mode, reason, turns, checks, changes] of [
 // The base is checked once for a red fast check and a proof that measured nothing. A checkout Git does not
 // remove is named in the row and does not stop the lane.
 for (const mode of ['proof-base-once', 'proof-base-kept']) {
+  if (!mine()) continue
   const lane = world(mode)
   writeFileSync(join(lane.root, 'fast.sh'), "! grep -qs 'hello 1' a.txt\n")
   const got = ran(lane, { ...entry(), projectDir: lane.root, fastChecks: ['sh {projectDir}/fast.sh'] })
@@ -1196,6 +1234,7 @@ for (const [mode, tier, turns, steps] of [
   // The repair names no test: the first build's name does not stand in for it.
   ['proof-mech-dropped', 'mechanical', 'builder builder', 'build proof suite suite-repair suite'],
 ]) {
+  if (!mine()) continue
   const lane = world(mode)
   const got = ran(lane, { tier, ...suite('red-once'), ...(tier === 'judge' ? { roster: judged } : {}) })
   assert.equal(got.result.reason, null, got.context)

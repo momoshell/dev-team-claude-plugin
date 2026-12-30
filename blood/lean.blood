@@ -1736,7 +1736,9 @@ fails { std.sys.IoError } {
         run.observation = dirtied(run.checkout)
         return unguarded(mut run, .DirtyWorktree)
     }
-    crew.lean_turn.row(mut run.lane, "stage-end", .Some("outward-rerun"), [("outcome", object([("status", string("done")), ("reason", .Null), ("outwardId", string(run.outward_id)), ("checks", measured.checks.clone())].to_vec()))].to_vec())
+    // The guard's Git reads have no row of their own, and a pause may come before the next one.
+    let outcome = object([("status", string("done")), ("reason", .Null), ("outwardId", string(run.outward_id)), ("checks", measured.checks.clone())].to_vec())
+    crew.lean_turn.row(mut run.lane, "stage-end", .Some("outward-rerun"), [("outcome", slept(outcome, crew.publish.take_credit(run.checkout)))].to_vec())
     run.outward = crew.outward.answered(run.outward, measured.checks)
     .Passed
 }

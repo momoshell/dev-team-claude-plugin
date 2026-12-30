@@ -924,11 +924,11 @@ for (const [runtime, program, ask] of [['blood', BLOOD, NODE_PAUSE], ['node', NO
   for (const words of [/first words/, /second words/, /"id":"outward-item-1"/]) assert.match(lane.prompt('builder', 5), words, runtime)
   lane.git(lane.origin, 'merge-base', '--is-ancestor', 'trunk', 'lane')
   const rows = lane.rows(), ends = (stage) => rows.filter((row) => row.event === 'stage-end' && row.stage === stage)
-  const { repro } = ends('outward-rerun').at(-1).outcome.checks.find((check) => check.repro)
-  outwardSeen[runtime] = { stops, turns: rolesOf(lane), scans: ends('outward-review').length, fixes: ends('build').filter((row) => row.outcome.openFindingsFix).length, reruns: ends('outward-rerun').length, repro: [repro.initial.state, repro.rerun.state] }
+  const measured = ends('outward-rerun').at(-1).outcome, { repro } = measured.checks.find((check) => check.repro)
+  outwardSeen[runtime] = { stops, turns: rolesOf(lane), scans: ends('outward-review').length, fixes: ends('build').filter((row) => row.outcome.openFindingsFix).length, reruns: ends('outward-rerun').length, id: measured.outwardId, repro: [repro.initial.state, repro.rerun.state] }
 }
 assert.deepEqual(outwardSeen.blood, outwardSeen.node)
-assert.deepEqual([outwardSeen.blood.scans, outwardSeen.blood.fixes, outwardSeen.blood.reruns, outwardSeen.blood.repro], [1, 1, 1, ['red', 'green']])
+assert.deepEqual([outwardSeen.blood.scans, outwardSeen.blood.fixes, outwardSeen.blood.reruns, outwardSeen.blood.id, outwardSeen.blood.repro], [1, 1, 1, 'lane.reviewer.4', ['red', 'green']])
 
 // A request taken after the last rebase: the resumed run takes the moved base in before publishing,
 // also when that rebase had moved the commit already. The PR names the commit the suite ran on.

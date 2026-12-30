@@ -256,8 +256,6 @@ fn unpausable(mut run: Run, why: str) -> str {
 /// The stage a pause before `at` names, as Node's rows have it. `.None` when the step is skipped or
 /// does nothing, so the request waits for the next one.
 fn boundary(run: Run, at: crew.r#loop.Stage) -> Option<str> {
-    // A recorded PR leaves only the CI wait, so a request no longer applies.
-    if !run.pr.is_empty() { return .None }
     let on_base = run.carried && (at == .Fetch || at == .Rebase)
     let idle = match at {
         .Refresh => run.refreshed,
@@ -1888,6 +1886,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         if !own { crew.lean_turn.row(mut run.lane, "stage-start", .Some(name.clone()), []) }
         let event = if on_base { crew.r#loop.Event.Passed } else { handle(mut run, state.at)? }
         if state.at == .Rebase { run.carried = false }
+        // A recorded PR leaves only the CI wait, so a request no longer applies.
         if !run.pr.is_empty() { crew.continuation.close(invocation) }
         let halted = event is .Failed { .. }
         // A step with no row of its own here leaves the credit to the next one, unless the lane stops.

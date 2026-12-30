@@ -7,7 +7,8 @@
 // or writes a file.
 //
 // Lean ACP seats record JSONL under task/lean/<role>/<lane>.<role>.<turn>[.repair][.rerun][.retry-N].jsonl.
-import { readFileSync, readdirSync, realpathSync, statSync } from 'node:fs'
+import { boardWarning, readLog } from './board.mjs'
+import { lstatSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -245,6 +246,16 @@ export function showLane({ lane, role, json = false, deps = {} }) {
     if (rows.some(fastCheckTimedOut)) heading += `Warning: ${FAST_CHECK_TIMEOUT_WARNING}\n\n`
     const unlabeled = rows.findLast((row) => row.event === 'wave-label-failed')
     if (unlabeled) heading += `Warning: PR ${unlabeled.pr} label ${unlabeled.label} failed at ${unlabeled.operation}: ${unlabeled.reason}\n\n`
+    let board = null
+    const boardPath = join(taskDir, 'board.jsonl')
+    try {
+      // Contain before reading: readLog refuses a link only at the last component. A missing log also fails within(); lstatSync then throws ENOENT.
+      board = !within(crewDir, boardPath) && lstatSync(boardPath) ? 'board log unreadable: outside the lane' : boardWarning(readLog(boardPath))
+    } catch (error) {
+      // Only a missing log is quiet: an unreadable one must not look like no failed attempt.
+      if (error?.code !== 'ENOENT') board = `board log unreadable: ${error?.code ?? error?.message}`
+    }
+    if (board) heading += `Warning: ${board}\n\n`
     const hasSha = (row) => typeof row.checkpoint === 'string' && HEX_OID.test(row.checkpoint)
     const captures = rows.filter((row) => (row.event === 'verdict' && row.status === 'stopped' && Object.hasOwn(row, 'checkpoint'))
       || (row.event === 'closeout-checkpoint' && hasSha(row)))

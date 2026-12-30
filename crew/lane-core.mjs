@@ -19,6 +19,11 @@ export const LANE = /^[a-z0-9][a-z0-9-]{0,62}$/
 export const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
 export const oneLine = (value) => String(value ?? '').replace(/\s*[\r\n]+\s*/g, ' ').trim()
 export const terminalLine = (value) => String(value ?? '').replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, ' ').trim()
+// A reader that closes the pipe raises its error after the write returns, so the handler stays installed.
+const ignoreStdoutError = () => {}
+export function guardStdout() {
+  if (!process.stdout.listeners('error').includes(ignoreStdoutError)) process.stdout.on('error', ignoreStdoutError)
+}
 export const openPointLine = (f) => `- ${f.outwardId ? 'outward docs' : f.severity}: ${oneLine(f.summary)} (${oneLine(f.location)})`
 export const MAX_OPEN_FINDINGS_TURNS = 3
 export const validOpenFindings = (value) => isObject(value) && Number.isSafeInteger(value.turns)

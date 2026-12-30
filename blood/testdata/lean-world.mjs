@@ -1,7 +1,9 @@
 // The world of Blood lanes: a bare origin, a `gh` double and an ACP agent that does each seat's
 // work from the prompt it is sent, over the replayed claude recording. A lane's mode says what its seats do. Argv: CREW_BINARY SCRATCH.
+import { publishedOpenPoints } from '../../crew/finish.mjs'
 import { spawn, spawnSync } from 'node:child_process'
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -32,7 +34,7 @@ function act(prompt) {
   }
   const envelope = (details, status = 'done') => writeFileSync(task + '/' + role + '-' + n + '.json', JSON.stringify({ role, id: 'lane.' + role + '.' + n, status, summary: 'ok', details }))
   if (role === 'lead') {
-    envelope(mode === 'replan' ? { decision: 'bounce', target: 'planner', instructions: 'plan the greeting' } : ['lead-bounce', 'lead-again', 'continue'].includes(mode) ? { decision: 'bounce', target: 'builder', instructions: 'say hello properly' } : { decision: 'escalate', question: 'which way?' })
+    envelope(mode === 'outward-accept' && nth === 1 ? { decision: 'accept', instructions: 'leave it' } : mode === 'replan' ? { decision: 'bounce', target: 'planner', instructions: 'plan the greeting' } : ['lead-bounce', 'lead-again', 'continue', 'outward-lead', 'outward-accept'].includes(mode) ? { decision: 'bounce', target: 'builder', instructions: 'say hello properly' } : { decision: 'escalate', question: 'which way?' })
   } else if (role === 'planner') {
     writeFileSync(task + '/planned-on', spawnSync('git', ['status', '--porcelain'], { cwd: work, encoding: 'utf8' }).stdout)
     writeFileSync(task + '/plan.md', '# Plan\\n\\n## Drill steps\\n\\nRun it.\\n')
@@ -52,6 +54,22 @@ function act(prompt) {
       while (!existsSync(task + '/trapped')) spawnSync('sleep', ['0.02'])
       process.exit(3)
     }
+    // An open-findings turn: a saved test and an answer for each owed item, or a first return that changed nothing.
+    if (mode === 'outward-held' && nth === 2) return void envelope({ summary: 'nothing to do' }, 'insufficient')
+    // It owes answers and gives none: the lead sends it on.
+    if (mode === 'outward-lead' && nth === 2) return void envelope({ summary: 'nothing to do' }, 'insufficient')
+    if (mode === 'outward-accept' && nth === 2) return void envelope({ summary: 'stuck', question: 'which?' }, 'escalate')
+    if (mode === 'outward-question' && nth === 2) return void envelope({ summary: 'stuck' }, 'escalate')
+    const owed = [...prompt.matchAll(/^(\{"id":"outward-item-.*)$/gm)].map((found) => JSON.parse(found[1]))
+    for (const { candidate } of owed) writeFileSync(candidate, ['outward-items', 'outward-lead', 'outward-accept', 'outward-judge'].includes(mode)
+      ? "import test from 'node:test'\\nimport assert from 'node:assert'\\nimport { readFileSync } from 'node:fs'\\ntest('greets', () => assert.equal(readFileSync('a.txt', 'utf8'), 'hello 2\\\\n'))\\n"
+      // Red before the fix, and green on the fix and on the base it is moved to.
+      : mode === 'outward-rebased' ? "import test from 'node:test'\\nimport assert from 'node:assert'\\nimport { readFileSync } from 'node:fs'\\ntest('greets', () => assert.match(readFileSync('a.txt', 'utf8'), /^hello (2|both)/))\\n"
+      // A saved test that writes into the lane, which the guard stops.
+      : mode === 'outward-touched' ? "import test from 'node:test'\\nimport { writeFileSync } from 'node:fs'\\ntest('greets', () => writeFileSync(" + JSON.stringify(work + '/stray') + ", 'x'))\\n"
+      // One that is still running when the lane is told to stop.
+      : mode === 'outward-signal' ? "import test from 'node:test'\\nimport { writeFileSync } from 'node:fs'\\ntest('greets', async () => { writeFileSync(" + JSON.stringify(task + '/stop.ready') + ", ''); await new Promise((done) => setTimeout(done, 30000)) })\\n"
+      : 'saved test\\n')
     // A conflict turn: finish the rebase the way the prompt names it, keeping the lane's line.
     const onto = /git log HEAD\\.\\.([0-9a-f]{40})/.exec(prompt)?.[1]
     // resolved-silent is asked again after the rebase: it leaves an edit half made, then commits it.
@@ -63,7 +81,7 @@ function act(prompt) {
     }
     // The turn after the resolution names one of the two tests the build named.
     if (mode === 'proof-renamed' && prompt.includes('"rebase-resolved"')) return void envelope({ summary: 'resolved', tests: [{ file: 'a.test.mjs', title: 'greets' }], notes: 'kept both' })
-    if ((mode.startsWith('resolved') || ['late-conflict', 'proof-renamed'].includes(mode)) && onto) {
+    if ((mode.startsWith('resolved') || ['late-conflict', 'late-raised', 'proof-renamed', 'outward-rebased'].includes(mode)) && onto) {
       spawnSync('sh', ['-c', 'git rebase ' + onto + ' || { echo hello both > a.txt && git add a.txt && GIT_EDITOR=true git rebase --continue; }'], { cwd: work })
       if (mode === 'resolved-escalate') envelope({ summary: 'stuck', question: 'which?' }, 'escalate')
       else if (['resolved-silent', 'proof-renamed'].includes(mode)) envelope({ summary: 'stuck' }, 'escalate')
@@ -74,9 +92,19 @@ function act(prompt) {
     // A conflict turn that leaves the rebase undone and asks.
     if (mode === 'conflict-escalate' && onto) return void envelope({ summary: 'stuck', question: 'which?' }, 'escalate')
     if (mode === 'lead-again' && nth <= 2) return void envelope({ summary: 'stuck', question: 'which ' + nth + '?' }, 'escalate')
-    writeFileSync(work + '/a.txt', 'hello ' + nth + '\\n')
+    // An answer without an edit: the tree is the one the first review passed.
+    if (mode !== 'outward-answered' || nth === 1) writeFileSync(work + '/a.txt', 'hello ' + nth + '\\n')
+    // The base moves in a conflict while the builder answers.
+    if (mode === 'outward-rebased' && owed.length) spawnSync('sh', ['-c', 'git clone -q -b trunk ../origin.git ../other && cd ../other && echo theirs > a.txt && git add -A && git commit -qm theirs && git push -q origin trunk'], { cwd: work })
     if (mode.startsWith('late-lock')) writeFileSync(work + '/package-lock.json', readFileSync(work + '/package-lock.json', 'utf8').replace(/^one$/m, 'ours'))
     if (mode === 'split') { mkdirSync(work + '/lib'); writeFileSync(work + '/lib/b.txt', 'b\\n') }
+    if (owed.length && mode === 'outward-measured') {
+      // One item left, one without a test, one whose test is green before the fix and one still red after it.
+      for (const [at, pass] of [[2, true], [3, false]]) writeFileSync(owed[at].candidate, "import test from 'node:test'\\nimport assert from 'node:assert'\\ntest('t', () => assert.ok(" + pass + "))\\n")
+      const answers = [{ result: 'left', reason: 'item-wrong', citation: 'a.txt:1' }, { result: 'untested', reason: 'no seam', writer: 'a.txt:1' }, ...['g', 'r'].map((name) => ({ result: 'fixed', file: name + '.test.mjs', title: 't', input: 'run it', writer: 'a.txt:1' }))]
+      return void envelope({ summary: 'answered', tests: [], notes: 'built', outwardAnswers: owed.map(({ id }, at) => ({ id, ...answers[at] })) })
+    }
+    if (owed.length) return void envelope({ summary: 'fixed it', tests: [], notes: 'built', outwardAnswers: owed.map(({ id }) => ({ id, result: 'fixed', file: 'o.test.mjs', title: 'greets', input: 'run it', writer: 'a.txt:1' })) })
     const sh = (line) => spawnSync('sh', ['-c', line], { cwd: work })
     if (mode === 'rework' && nth === 2) writeFileSync(work + '/late.txt', 'late\\n')
     if (mode === 'symlink-kept' || (mode === 'symlink' && nth === 1)) sh('ln -sfn a.txt link')
@@ -101,19 +129,28 @@ function act(prompt) {
       envelope({ summary: 'added', tests: mode === 'proof-mech-dropped' && nth > 1 ? [] : mode === 'proof-renamed' ? [{ file: 'a.test.mjs', title: 'greets' }, { file: 'a.test.mjs', title: 'greets too' }] : [{ file: 'a.test.mjs', title: 'greets' }], notes: 'built' , ...(mode.startsWith('proof-mech') ? { subject: 'feat(greet): greet by hand' } : {}) })
     } else envelope({ summary: 'added', tests: [], notes: 'built', ...(mode.startsWith('mech') ? { subject: 'feat(greet): greet by hand' } : {}) })
     if (mode === 'stop-returned') { ready(); return 'hold' }
+  } else if (prompt.includes('Use status done for a completed report')) {
+    const item = (id, kind) => ({ id, kind, location: 'a.txt:1', other: 'README.md:1', summary: 'The ' + kind + ' point. Closes #7.', fix: 'say it' })
+    envelope(mode === 'outward-held' ? { items: [item('D1', 'docs')] } : ['outward-items', 'outward-judge', 'outward-lead', 'outward-accept', 'outward-touched', 'outward-staged', 'outward-answered', 'outward-question', 'outward-rebased'].includes(mode) || mode === 'outward-signal' ? { items: [item('O1', 'reader'), item('D1', 'docs'), { id: 'bad' }] } : mode === 'outward-measured' ? { items: ['L', 'U', 'G', 'R'].map((id) => item(id, 'reader')) } : mode === 'outward-refused' ? { items: {} } : { items: [] })
   } else {
     if (mode === 'stray') writeFileSync(work + '/stray.txt', 'x')
+    // A review that commits, and one whose change is only staged, which no snapshot shows.
+    if (mode === 'review-commits') spawnSync('git', ['commit', '-q', '--allow-empty', '-m', 'seat'], { cwd: work })
+    if (mode === 'outward-staged' && nth === 3) spawnSync('git', ['rm', '-q', '--cached', 'a.txt'], { cwd: work })
     // The base moves after the refresh and the prediction, so only the publication recheck sees it.
-    if (['late-base', 'proof-late-base', 'late-conflict', 'absorbed'].includes(mode)) spawnSync('sh', ['-c', 'git clone -q -b trunk ../origin.git ../other && cd ../other && ' + (mode === 'absorbed' ? 'echo hello 1 > a.txt' : mode === 'late-conflict' ? 'echo theirs > a.txt' : 'echo theirs > b.txt') + ' && git add -A && git commit -qm theirs && git push -q origin trunk'], { cwd: work })
+    if (['late-base', 'proof-late-base', 'late-conflict', 'late-raised', 'absorbed'].includes(mode)) spawnSync('sh', ['-c', 'git clone -q -b trunk ../origin.git ../other && cd ../other && ' + (mode === 'absorbed' ? 'echo hello 1 > a.txt' : ['late-conflict', 'late-raised'].includes(mode) ? 'echo theirs > a.txt' : 'echo theirs > b.txt') + ' && git add -A && git commit -qm theirs && git push -q origin trunk'], { cwd: work })
     if (mode.startsWith('late-lock') && nth === 1) spawnSync('sh', ['-c', 'git clone -q -b trunk ../origin.git ../other && cd ../other && sed s/^nine$/theirs/ package-lock.json > next && mv next package-lock.json && git commit -qam theirs && git push -q origin trunk'], { cwd: work })
     // The base moves again during the lock-only review: the commit is published where it is.
-    if (mode === 'late-lock' && nth === 2) spawnSync('sh', ['-c', 'cd ../other && echo again > b.txt && git add -A && git commit -qm again && git push -q origin trunk'], { cwd: work })
+    if (mode === 'late-lock' && nth === 3) spawnSync('sh', ['-c', 'cd ../other && echo again > b.txt && git add -A && git commit -qm again && git push -q origin trunk'], { cwd: work })
     // What the prescribed command shows this reviewer.
     const [, tree] = /changed since tree ([0-9a-f]{40})/.exec(prompt) ?? []
     if (tree) writeFileSync(task + '/delta', spawnSync('git', ['diff', '--name-status', tree], { cwd: work, encoding: 'utf8' }).stdout)
-    const changes = ['rounds', 'one-round', 'reserve'].includes(mode) || (mode === 'lead-bounce' && nth <= 2) || (['rework', 'part-read', 'lead-again'].includes(mode) && nth === 1) || (mode === 'judge' && role === 'reviewer' && nth === 1) || (mode === 'reserve-judge' && (role === 'tech-lead' || nth === 1))
-    const findings = changes ? [{ id: 'F1', severity: 'must-fix', summary: 'greet better', location: 'a.txt:1', trigger: 'run it' }] : []
-    envelope({ verdict: changes ? 'changes-needed' : 'pass', findings, closed: (['rework', 'part-read', 'lead-again'].includes(mode) && nth === 2) || (['judge', 'reserve-judge'].includes(mode) && role === 'reviewer' && nth === 2) || (mode === 'lead-bounce' && nth === 3) ? [{ id: 'F1', evidence: 'fixed' }] : [], quality: [], requirements: [{ requirement: 'greet', status: 'met', evidence: 'read' }], failure_modes: [], coverage: { read: ['a.txt'], complete: (mode !== 'part-read' || nth === 2) && !(mode === 'reserve-judge' && role === 'tech-lead' && nth === 1) } })
+    const changes = ['rounds', 'one-round', 'reserve'].includes(mode) || (mode === 'lead-bounce' && nth <= 2) || (['rework', 'part-read', 'lead-again'].includes(mode) && nth === 1) || (mode === 'judge' && role === 'reviewer' && nth === 1) || (mode === 'reserve-judge' && (role === 'tech-lead' || nth === 1)) || (mode === 'outward-raised' && nth === 3)
+    // Under the cap mode each review raises a should-fix of its own, so one is always left to send.
+    const findings = changes ? [{ id: 'F1', severity: 'must-fix', summary: 'greet better', location: 'a.txt:1', trigger: 'run it' }]
+      : (mode === 'outward-raised' && nth === 1) || (mode === 'late-raised' && nth === 3) ? [{ id: 'F1', severity: 'should-fix', summary: 'greet better', location: 'a.txt:1', trigger: 'run it' }]
+      : mode === 'outward-cap' || (mode === 'outward-once' && [1, 3].includes(nth)) ? [{ id: 'S' + nth, severity: 'should-fix', summary: 'point ' + nth, location: 'a.txt:1', trigger: 'run it' }] : []
+    envelope({ verdict: changes ? 'changes-needed' : 'pass', findings, closed: (['rework', 'part-read', 'lead-again'].includes(mode) && nth === 2) || (['judge', 'reserve-judge'].includes(mode) && role === 'reviewer' && nth === 2) || (mode === 'lead-bounce' && nth === 3) ? [{ id: 'F1', evidence: 'fixed' }] : role === 'reviewer' && ['outward-items', 'outward-lead', 'outward-judge'].includes(mode) && nth === 3 ? [{ id: 'outward-doc-1', evidence: 'a.txt:1 says it' }] : [], quality: [], requirements: [{ requirement: 'greet', status: 'met', evidence: 'read' }], failure_modes: [], coverage: { read: ['a.txt'], complete: (mode !== 'part-read' || nth === 2) && !(mode === 'reserve-judge' && role === 'tech-lead' && nth === 1) } })
   }
 }
 createInterface({ input: process.stdin }).on('line', (line) => {
@@ -329,7 +366,7 @@ for (const [project, reason] of [[undefined, 'not-onboarded'], [unstamped, 'not-
 }
 
 // The scenarios that guard one of this step's stops or rows. The others belong to earlier steps.
-const OWNED_LANES = ['pr', 'moved-base', 'conflict', 'conflict-escalate', 'resolved', 'resolved-escalate', 'resolved-silent', 'resolved-gap', 'late-base', 'late-conflict', 'late-lock', 'late-lock-red', 'absorbed', 'taken', 'other-base']
+const OWNED_LANES = ['pr', 'moved-base', 'conflict', 'conflict-escalate', 'resolved', 'resolved-escalate', 'resolved-silent', 'resolved-gap', 'late-base', 'late-conflict', 'late-raised', 'late-lock', 'late-lock-red', 'absorbed', 'taken', 'other-base']
 // The rows, stage names and stops this step owns are Node's on the same scenario. Allowed
 // differences, each removed by `owned` and no other:
 // - `push-unmeasured`, `pr-unmeasured`: Blood's observation is `detail`, Node's the command result.
@@ -342,9 +379,34 @@ function compare(mode, changes, ran, rows, lane) {
   assert.deepEqual(a, b, `${mode}: ${node.stderr}\n${node.stdout}`)
 }
 
+// The seat turns by role. Every reviewed lane takes one outward scan, which is left out.
+const turnsOf = (rows) => rows.filter((row) => row.event === 'seat-turn' && row.stage !== 'outward-review').map((row) => row.role).join(' ')
+
 // Mode, stop reason (null for an opened PR), seat turns by role.
 const LANES = [
   ['pr', null, 'planner builder reviewer'],
+  // The batch, its free build and free review, with the builder and reviewer already out of rounds.
+  ['outward-items', null, 'planner builder reviewer builder reviewer', { roster: { overrides: { planner: seat, builder: { ...seat, rounds: 1 }, reviewer: { ...seat, rounds: 1 } } } }],
+  // Both reviews read the turn, and neither is counted.
+  ['outward-judge', null, 'planner builder reviewer tech-lead builder reviewer tech-lead', { tier: 'judge', roster: judged }],
+  // A first return that changed nothing but owes answers goes to the lead, and its bounce grants the next turn.
+  ['outward-lead', null, 'planner builder reviewer builder lead builder reviewer', { roster: { overrides: { planner: seat, builder: { ...seat, rounds: 1 }, reviewer: { ...seat, rounds: 1 } } } }],
+  // The lead may not accept a return that still owes answers.
+  ['outward-accept', null, 'planner builder reviewer builder lead lead builder reviewer'],
+  // Only the turn itself is free: with no round left its retry is the lead's to decide.
+  ['outward-question', 'lead-escalated', 'planner builder reviewer builder lead', { roster: { overrides: { planner: seat, builder: { ...seat, rounds: 1 }, reviewer: { ...seat, rounds: 1 } } } }],
+  ['outward-answered', null, 'planner builder reviewer builder reviewer'],
+  ['outward-rebased', null, 'planner builder reviewer builder builder reviewer'],
+  ['outward-measured', null, 'planner builder reviewer builder reviewer'],
+  ['outward-held', null, 'planner builder reviewer builder'],
+  ['outward-cap', null, 'planner builder reviewer builder reviewer builder reviewer builder reviewer'],
+  // A should-fix is sent once: one nobody closes stays open on the PR and starts no further turn.
+  ['outward-once', null, 'planner builder reviewer builder reviewer builder reviewer'],
+  ['outward-touched', 'dirty-worktree', 'planner builder reviewer builder reviewer'],
+  ['outward-staged', 'dirty-worktree', 'planner builder reviewer builder reviewer'],
+  // A should-fix raised to a must-fix under its own id: the next review may not pass without closing it.
+  ['outward-raised', 'envelope-refused', 'planner builder reviewer builder reviewer builder reviewer reviewer'],
+  ['outward-refused', null, 'planner builder reviewer'],
   ['repair', null, 'planner planner builder reviewer'],
   ['rework', null, 'planner builder reviewer builder reviewer'],
   // A tier override can seat the tech-lead; the roster row names it.
@@ -397,6 +459,8 @@ const LANES = [
   ['symlink-kept', 'no-progress', 'planner builder builder'],
   ['late-base', null, 'planner builder reviewer'],
   ['late-conflict', null, 'planner builder reviewer builder reviewer'],
+  // A finding of the review after the commit is a point on the PR, never an open-findings turn.
+  ['late-raised', null, 'planner builder reviewer builder reviewer'],
   // Only a lock file is shared: the commit gets the fast checks and a scoped review, and no suite.
   ['late-lock', null, 'planner builder reviewer reviewer', { fastChecks: ['true'], roster: { overrides: { planner: seat, builder: seat, reviewer: { ...seat, rounds: 1 } } } }],
   // The lock-only fast check is red on the new base too.
@@ -413,7 +477,7 @@ for (const [mode, reason, turns, changes] of LANES) {
   const result = JSON.parse(ran.stdout.trim().split('\n').at(-1) || '{}')
   assert.equal(result.reason, reason, context())
   assert.equal(ran.status, reason === null ? 0 : 1, context())
-  assert.equal(rows.filter((row) => row.event === 'seat-turn').map((row) => row.role).join(' '), turns, context())
+  assert.equal(turnsOf(rows), turns, context())
   assert.equal(rows.at(-1).event, 'run-end-command', context())
   assert.deepEqual(rows.slice(0, 2).map((row) => row.event), ['run-start', 'roster'], context())
   // One number per turn over the whole lane, as Node counts; a repair or rerun keeps its turn's.
@@ -440,11 +504,11 @@ for (const [mode, reason, turns, changes] of LANES) {
   if (mode === 'reserve-judge') assert.doesNotMatch(lane.prompt('tech-lead', 7), /\n## Tech-lead change review\n/, context())
   // The judge tier's own roster raises the builder's effort.
   assert.deepEqual(rows[1].seats.builder, { agent: 'claude', model: 'anthropic/m', effort: mode.endsWith('judge') ? 'xhigh' : 'low' }, context())
-  assert.deepEqual(Object.keys(rows[1].seats), ['lead', 'planner', 'builder', 'reviewer', ...(['part-read', 'judge', 'reserve-judge'].includes(mode) ? ['tech-lead'] : [])], context())
+  assert.deepEqual(Object.keys(rows[1].seats), ['lead', 'planner', 'builder', 'reviewer', ...(['part-read', 'judge', 'reserve-judge', 'outward-judge'].includes(mode) ? ['tech-lead'] : [])], context())
   assert.equal(rows.find((row) => row.event === 'memory-empty').stage, 'plan', context())
   // A moved base is rebased before the review, or rechecked before publishing.
   const moves = rows.filter((row) => ['pre-check-base-move', 'recheck-scope'].includes(row.event)).map((row) => [row.event, row.review])
-  assert.deepEqual(moves, ['moved-base', 'resolved', 'resolved-silent'].includes(mode) ? [['pre-check-base-move', 'fresh']] : mode === 'late-base' ? [['recheck-scope', 'skipped']] : mode === 'late-conflict' ? [['recheck-scope', 'fresh']] : mode === 'late-lock' ? [['recheck-scope', 'scoped']] : [], context())
+  assert.deepEqual(moves, ['moved-base', 'resolved', 'resolved-silent'].includes(mode) ? [['pre-check-base-move', 'fresh']] : mode === 'late-base' ? [['recheck-scope', 'skipped']] : ['late-conflict', 'late-raised'].includes(mode) ? [['recheck-scope', 'fresh']] : mode === 'late-lock' ? [['recheck-scope', 'scoped']] : [], context())
   assert.equal(rows.some((row) => row.check === 'base-ci'), false, context())
   if (turns.includes('reviewer')) assert.equal(rows.find((row) => row.event === 'conflict-prediction').result, 'clean', context())
   lane.readers()
@@ -457,6 +521,7 @@ for (const [mode, reason, turns, changes] of LANES) {
     assert.equal(readFileSync(join(lane.work, 'a.txt'), 'utf8'), 'hello 1\n', context())
   }
   const pushed = lane.git(lane.origin, 'for-each-ref', 'refs/heads/lane')
+  if (mode === 'outward-touched') assert.deepEqual(rows.find((row) => row.event === 'stage-end' && row.stage === 'outward-rerun').outcome, { status: 'unmeasured', reason }, context())
   if (reason !== null) {
     // A stopped lane opens no PR and ends in exactly one verdict. Only the publication stages can
     // stop with a commit made, and a remote branch someone else moved is left as it was.
@@ -471,7 +536,7 @@ for (const [mode, reason, turns, changes] of LANES) {
     continue
   }
   assert.equal(result.pr, 'https://example.invalid/pr/1')
-  assert.match(lane.git(lane.origin, 'show', 'lane:a.txt'), ['resolved', 'resolved-silent', 'late-conflict'].includes(mode) ? /^hello both$/ : /^hello \d$/)
+  assert.match(lane.git(lane.origin, 'show', 'lane:a.txt'), ['resolved', 'resolved-silent', 'late-conflict', 'late-raised', 'outward-rebased'].includes(mode) ? /^hello both$/ : /^hello \d$/)
   // The committed tree is the one the last complete reviewer verdict read.
   const snapshot = rows.findLast((row) => row.event === 'verdict' && row.reviewerSnapshot)?.reviewerSnapshot
   const scope = rows.find((row) => row.event === 'recheck-scope' && row.review !== 'fresh')
@@ -482,7 +547,7 @@ for (const [mode, reason, turns, changes] of LANES) {
   assert.equal(rows.some((row) => row.event === 'tier-raised' && row.to === 'judge' && row.reason === 'protected-path'), mode.endsWith('protected'), context())
   if (mode === 'judge') assert.equal(rows.filter((row) => row.event === 'verdict' && row.role === 'tech-lead').length, 2, context())
   if (mode === 'split') {
-    const assigned = rows.filter((row) => row.event === 'envelope' && row.role === 'reviewer').map((row) => row.reviewAssignment)
+    const assigned = rows.filter((row) => row.event === 'envelope' && row.reviewAssignment).map((row) => row.reviewAssignment)
     assert.deepEqual(assigned.map((one) => one.id), ['part-1', 'part-2', 'seam'], context())
     assert.equal(new Set(assigned.map((one) => one.roundId)).size, 1, context())
     assert.equal(rows.filter((row) => row.event === 'verdict' && row.status === 'reviewed').length, 1, context())
@@ -490,17 +555,78 @@ for (const [mode, reason, turns, changes] of LANES) {
   if (mode === 'replan') assert.equal(rows.some((row) => row.event === 'stage-end' && row.stage === 'replan'), true, context())
   if (mode === 'lead-bounce') assert.equal(rows.some((row) => row.event === 'lead-rulings'), true, context())
   assert.equal(lane.git(lane.origin, 'rev-list', '--count', 'trunk..lane'), '1')
-  assert.match(lane.git(lane.origin, 'log', '-1', '--format=%B', 'lane'), /^feat\(greet\): add a greeting\n\nSource: "issue 7"\n\n## Measurements\n- proof: none, no criterion is machine-checked\n\nCloses: #7$/)
+  assert.match(lane.git(lane.origin, 'log', '-1', '--format=%B', 'lane'), /^feat\(greet\): add a greeting\n\nSource: "issue 7"\n\n## Measurements\n- proof: none, no criterion is machine-checked\n(\n## Should-fix\n- (S5 \(reviewer\) at a\.txt:1: point 5|F1 \(reviewer\) at a\.txt:1: greet better)\n)?\nCloses: #7$/)
   const created = readFileSync(join(lane.root, 'gh.log'), 'utf8').trim().split('\n').map((line) => JSON.parse(line)).filter((args) => args[1] === 'create')
   assert.equal(created.length, 1)
   const body = created[0].join('\n')
-  for (const step of ['outward-check']) assert.match(body, new RegExp(`- ${step}: not run \\(step-not-ported\\)`))
-  // A follow-up after a conflict is the builder's latest account of the build.
-  assert.match(body, mode === 'resolved-silent' ? /\nHow: resolved\n/ : /\nHow: added\n/)
+  assert.doesNotMatch(body, /step-not-ported/)
+  // A follow-up after a conflict is the builder's latest account of the build; an open-findings turn adds to it.
+  assert.match(body, mode === 'resolved-silent' ? /\nHow: resolved\n/ : /\nHow: added(\n| — )/)
   assert.match(body, /Proof: no criterion is machine-checked\./)
+  // The scan is one uncounted reviewer turn whose report the PR shows.
+  const scan = rows.find((row) => row.event === 'envelope' && row.outwardReview)
+  const ended = rows.find((row) => row.event === 'stage-end' && row.stage === 'outward-review').outcome
+  assert.equal(scan.counted, false, context())
+  // No recheck, CI repair or later turn scans again.
+  assert.equal(rows.filter((row) => row.event === 'stage-start' && row.stage === 'outward-review').length, 1, context())
+  // Node's journal reader takes the report, its checks and the published tree.
+  const points = publishedOpenPoints(rows, 'build')
+  assert.equal(points.outwardReport?.checksUnreadable, undefined, context())
+  if (mode === 'outward-items') assert.deepEqual(points.outward, [], context())
+  assert.deepEqual(ended, mode === 'outward-refused' ? { status: 'unmeasured', reason: 'report-refused' } : { status: 'done', reason: null }, context())
+  if (mode === 'outward-items') {
+    assert.deepEqual([scan.report.docsIds, scan.report.dropped.count], [['outward-doc-1'], 1], context())
+    // The scan has its own charter, and the builder's feedback holds every item it owes an answer for.
+    assert.match(lane.prompt('reviewer', 4), /^# Outward review\n/m, context())
+    assert.match(lane.prompt('builder', 5), /^\[\{"id":"outward-doc-1".*"id":"outward-item-1"/m, context())
+    assert.match(body, /## Outward review\n\n- O1 \(reader, resolved\): a\.txt:1 <> README\.md:1: The reader point\.\n- D1 \(docs, resolved\): /, context())
+    assert.match(body, /1 item dropped: /)
+    assert.doesNotMatch(body, /## Open points/, context())
+    // The saved bytes are frozen under the issued turn, with their digest.
+    const answered = rows.find((row) => row.event === 'stage-end' && row.outcome.openFindingsFix).outcome.outward
+    const { artifact, sha256 } = answered.checks[0].repro
+    assert.equal(artifact, 'outward-repro-5-1.bin', context())
+    assert.equal(sha256, createHash('sha256').update(readFileSync(join(lane.task, artifact))).digest('hex'), context())
+    assert.equal(answered.outwardId, 'lane.reviewer.4', context())
+    // Red on the tree before the fix, green on the checked tree, measured by code.
+    const rerun = rows.find((row) => row.event === 'stage-end' && row.stage === 'outward-rerun').outcome
+    const { initial, rerun: after } = rerun.checks[0].repro
+    assert.deepEqual([rerun.status, initial.state, after.state], ['done', 'red', 'green'], context())
+    assert.equal(rows.filter((row) => row.check === 'outward-published-tree').length, 1, context())
+    assert.deepEqual(rows.filter((row) => row.openFindingsTurn).map((row) => [row.stage, row.openFindingsTurn, row.owesAnswers]), [['build', 1, true]], context())
+  } else if (mode === 'outward-judge') {
+    const uncounted = rows.filter((row) => row.event === 'verdict' && row.counted === false).map((row) => row.role ?? 'reviewer')
+    assert.deepEqual(uncounted, ['reviewer', 'tech-lead'], context())
+    for (const role of ['reviewer', 'tech-lead']) assert.match(lane.prompt(role, role === 'reviewer' ? 7 : 8), /"builderAnswer":\{"result":"fixed"/, context())
+    assert.doesNotMatch(lane.prompt('tech-lead', 8), /outward-doc-1/, context())
+  } else if (mode === 'outward-lead') {
+    assert.match(lane.prompt('lead', 6), /"id":"open-findings-incomplete"/, context())
+    assert.match(lane.prompt('builder', 7), /"id":"open-findings-incomplete".*"id":"lead-bounce"/, context())
+    assert.match(lane.prompt('builder', 7), /outward-candidate-7-1/, context())
+  } else if (mode === 'outward-accept') {
+    assert.match(lane.prompt('lead', 7), /"id":"accept-owes-answers"/, context())
+  } else if (mode === 'outward-once') {
+    for (const at of [1, 3]) assert.ok(body.includes('point ' + at), context())
+  } else if (mode === 'outward-answered') {
+    // The answer is reviewed although the tree already passed.
+    assert.match(lane.prompt('reviewer', 6), /"builderAnswer":\{"result":"fixed"/, context())
+    assert.equal(rows.some((row) => row.event === 'review-reused'), false, context())
+  } else if (mode === 'outward-rebased') {
+    assert.match(body, /- O1 \(reader, resolved\): /, context())
+  } else if (mode === 'outward-measured') {
+    assert.match(body, /- L \(reader, left: item-wrong\).*\n- U \(reader, fixed without a test: no seam\).*\n- G \(reader, not reproduced, test green before the fix\).*\n- R \(reader, reproduced, not fixed\)/, context())
+  } else if (mode === 'outward-refused') {
+    assert.match(body, /## Outward review\n\nNot measured: report-refused\./, context())
+  } else if (mode === 'outward-held') {
+    assert.match(body, /## Open points\n\n- outward docs: The docs point\./, context())
+  } else assert.match(body, /## Outward review\n\nNo items\./, context())
+  const fixes = { 'outward-items': 1, 'outward-judge': 1, 'outward-lead': 1, 'outward-accept': 1, 'outward-once': 2, 'outward-measured': 1, 'outward-answered': 1, 'outward-rebased': 1, 'outward-held': 1, 'outward-cap': 3 }[mode] ?? 0
+  assert.deepEqual(rows.find((row) => row.event === 'commit').openFixes, { turns: fixes, boundEnded: mode === 'outward-cap' }, context())
+  assert.match(body, new RegExp(`\nOpen-findings turns: ${fixes}\\.`), context())
   assert.match(body, /Closes: #7/)
   // A conflict turn's notes are the build's.
   if (mode === 'resolved') assert.match(body, /> kept both/)
+  if (mode === 'late-raised') assert.match(body, /\n- should-fix: greet better \(a\.txt:1\)\n/)
   // `crew finish` undoes a rebased commit from the last green `rebase` outcome.
   if (mode === 'late-base' || mode === 'late-lock') {
     const last = rows.filter((row) => row.event === 'stage-end' && row.stage === 'rebase').at(-1).outcome
@@ -518,7 +644,7 @@ const ran = (lane, changes) => {
   const rows = lane.rows()
   const result = JSON.parse(got.stdout.trim().split('\n').at(-1) || '{}')
   const checks = rows.filter((row) => row.check === 'suite')
-  const turns = rows.filter((row) => row.event === 'seat-turn').map((row) => row.role).join(' ')
+  const turns = turnsOf(rows)
   const context = `${got.stderr}\n${got.stdout}\n${JSON.stringify(rows.filter((row) => ['check', 'envelope', 'stage-end', 'verdict'].includes(row.event)))}`
   const made = () => readFileSync(join(lane.root, 'gh.log'), 'utf8').trim().split('\n').map((line) => JSON.parse(line)).filter((args) => args[1] === 'create')[0].join('\n')
   return { rows, result, checks, turns, context, made }
@@ -606,7 +732,7 @@ for (const [mode, more, turns, tier] of [
   assert.equal(got.result.reason, null, got.context)
   assert.equal(got.turns, 'planner builder builder reviewer tech-lead', got.context)
   const order = got.rows.filter((row) => row.event === 'stage-start').map((row) => row.stage).join(' ')
-  assert.match(order, /fast-check checked-tree suite review second-review outward-check commit/, got.context)
+  assert.match(order, /fast-check checked-tree suite review second-review outward-review commit/, got.context)
 }
 // One lock with Node, in both orders.
 {
@@ -696,7 +822,7 @@ async function pausedRun(lane, program, held, ask, changes, during = () => {}) {
   return run.ended
 }
 const verdictOf = (lane) => lane.rows().filter((row) => row.event === 'verdict' && row.status === 'stopped').at(-1)
-const turnsOf = (lane) => [...new Map(lane.rows().filter((row) => row.event === 'seat-turn').map((row) => [row.id, row.role])).values()].join(' ')
+const rolesOf = (lane) => [...new Map(lane.rows().filter((row) => row.event === 'seat-turn' && row.stage !== 'outward-review').map((row) => [row.id, row.role])).values()].join(' ')
 const resume = (lane, guidance) => ({ resume: { continuation: join(lane.task, verdictOf(lane).observation.continuation), guidance } })
 const invocations = (lane) => readdirSync(lane.task).filter((name) => name.startsWith('pause-'))
 function moveBase(lane, file = 'b.txt') {
@@ -728,7 +854,7 @@ for (const [runtime, program, ask] of [['blood', BLOOD, NODE_PAUSE], ['node', NO
     assert.match(row.checkpoint ?? '', /^[0-9a-f]{40}$/, `${runtime}: ${row.checkpointReason}`)
     assert.equal(lane.git(lane.work, 'rev-parse', 'refs/crew/lane/checkpoint'), row.checkpoint)
     assert.deepEqual(invocations(lane), [], runtime)
-    stops.push([row.observation.lastStage, row.stage, turnsOf(lane)])
+    stops.push([row.observation.lastStage, row.stage, rolesOf(lane)])
     next.push(row.observation.nextStage)
   }
   note(await pausedRun(lane, program, 'builder', ask))
@@ -769,13 +895,12 @@ for (const [runtime, program, ask] of [['blood', BLOOD, NODE_PAUSE], ['node', NO
   for (const words of [/first words/, /second words/]) assert.match(lane.prompt('builder', 4), words, runtime)
   lane.git(lane.origin, 'merge-base', '--is-ancestor', 'trunk', 'lane')
   assert.equal(lane.rows().filter((row) => row.event === 'run-start').length, 1, runtime)
-  seen[runtime] = { stops, next, turns: turnsOf(lane) }
+  seen[runtime] = { stops, next, turns: rolesOf(lane) }
 }
-// The same pauses after the same turns, so no turn is repeated. Blood has no `build-paths` stage, and
-// Node's outward review is its one turn more.
+// The same pauses after the same turns, so no turn is repeated. Blood has no `build-paths` stage.
 assert.deepEqual(seen.blood.stops, seen.node.stops)
 assert.deepEqual([seen.blood.next, seen.node.next], [['fetch', 'build'], ['build-paths', 'build']])
-assert.equal(seen.node.turns, `${seen.blood.turns} reviewer`)
+assert.equal(seen.node.turns, seen.blood.turns)
 
 // A request taken after the last rebase: the resumed run takes the moved base in before publishing,
 // also when that rebase had moved the commit already. The PR names the commit the suite ran on.
@@ -796,20 +921,21 @@ for (const moved of [false, true]) {
   const ran = await launch(lane, BLOOD, resume(lane)).ended
   assert.equal(ran.status, 0, ran.out)
   lane.git(lane.origin, 'merge-base', '--is-ancestor', 'trunk', 'lane')
-  assert.equal(turnsOf(lane), 'planner builder reviewer')
+  assert.equal(rolesOf(lane), 'planner builder reviewer')
   const committed = lane.rows().find((row) => row.event === 'commit').head
   assert.ok(readFileSync(join(lane.root, 'gh.log'), 'utf8').includes(`Suite on pre-rebase commit ${committed}: green`))
 }
 
 // Paused after a lock-only commit was reviewed, and the base moves again: the recheck starts over at
 // the commit the suite ran on, so the PR claims that commit and no other.
-for (const [stage, asked] of [['outward-check', '"event":"seat-turn".*"role":"reviewer"'], ['publish', '"event":"stage-start".*"stage":"outward-check"']]) {
+for (const [stage, asked, count] of [['review', '"event":"recheck-scope"', 1], ['publish', '"event":"seat-turn".*"role":"reviewer"', 3]]) {
   const lane = world('late-lock', `cont-lock-${stage}`, 'dt-lane')
   const changes = { fastChecks: ['true'] }
-  // Once the journal has the second such row, the next Git command raises the request.
-  gitDouble(lane, `[ ! -f '${lane.task}/asked' ] && [ "$(grep -c '${asked}' '${lane.task}/journal.jsonl')" -ge 2 ] && : > '${lane.task}/asked' && for d in '${lane.task}'/pause-*; do : > "$d/request"; done\nexec '${REAL_GIT}' "$@"\n`)
+  // Once the journal has `count` such rows, the next Git command raises the request.
+  gitDouble(lane, `[ ! -f '${lane.task}/asked' ] && [ "$(grep -c '${asked}' '${lane.task}/journal.jsonl')" -ge ${count} ] && : > '${lane.task}/asked' && for d in '${lane.task}'/pause-*; do : > "$d/request"; done\nexec '${REAL_GIT}' "$@"\n`)
   const stopped = await launch(lane, BLOOD, changes).ended
   assert.equal(verdictOf(lane)?.observation.nextStage, stage, stopped.out)
+  moveBase(lane)
   const ran = await launch(lane, BLOOD, { ...changes, ...resume(lane) }).ended
   assert.equal(ran.status, 0, ran.out)
   lane.git(lane.origin, 'merge-base', '--is-ancestor', 'trunk', 'lane')
@@ -922,7 +1048,7 @@ for (const [mode, reason, turns, actions, changes] of CI_LANES) {
   const rows = lane.rows()
   const context = () => `${mode}: ${ran.stderr}\n${ran.stdout}\n${JSON.stringify(rows.filter((row) => ['check', 'stage-end', 'verdict'].includes(row.event)))}`
   assert.equal(JSON.parse(ran.stdout.trim().split('\n').at(-1) || '{}').reason, reason, context())
-  assert.equal(rows.filter((row) => row.event === 'seat-turn').map((row) => row.role).join(' '), turns, context())
+  assert.equal(turnsOf(rows), turns, context())
   assert.deepEqual(rows.filter((row) => row.check === 'ci').map((row) => row.action), actions, context())
   assert.deepEqual(rows.filter((row) => row.event === 'pr').map((row) => row.awaitingCi), [true], context())
   assert.deepEqual(rows.filter((row) => row.event === 'verdict' && row.status !== 'reviewed').map((row) => [row.status, row.reason]), [[reason === null ? 'done' : 'stopped', reason]], context())
@@ -931,7 +1057,7 @@ for (const [mode, reason, turns, actions, changes] of CI_LANES) {
   // A repair is one more commit on the same PR branch, with its body read back.
   assert.equal(lane.git(lane.origin, 'rev-list', '--count', 'trunk..lane'), mode === 'ci-repair' ? '2' : '1', context())
   assert.equal(existsSync(join(lane.root, 'body')), mode === 'ci-repair', context())
-  if (mode === 'ci-repair') assert.match(lane.prompt('builder', 4), /assertion broke/, context())
+  if (mode === 'ci-repair') assert.match(lane.prompt('builder', 5), /assertion broke/, context())
   lane.readers()
   compare(mode, { suiteGate: 'ci', ...changes }, ran, rows, lane)
 }
@@ -950,6 +1076,16 @@ for (const [mode, ready, sessions] of [
   assert.deepEqual(lane.rows().filter((row) => row.event === 'seat-turn' && row.role !== 'planner').map((row) => row.id), mode === 'stop-rerun' ? ['lane.builder.2'] : [], mode)
   assert.equal(lane.git(lane.work, 'rev-list', '--count', 'trunk..lane'), '0', mode)
   assert.equal(lane.git(lane.origin, 'for-each-ref', 'refs/heads/lane'), '', mode)
+}
+
+// A stop signal during a saved test ends the lane only after its scratch checkout is gone.
+{
+  const lane = world('outward-signal')
+  const ended = await lane.stop((task) => existsSync(join(task, 'stop.ready')))
+  assert.ok(existsSync(join(lane.task, 'stop.ready')), 'the saved test ran')
+  assert.notEqual(ended.status, 0)
+  assert.equal(lane.git(lane.work, 'worktree', 'list').split('\n').length, 1)
+  assert.equal(lane.rows().some((row) => row.event === 'commit'), false)
 }
 
 // The proof step. Where an attempt ran, Node's `proveTests` over the same worktree reads the same rows;
@@ -976,7 +1112,7 @@ for (const [mode, reason, turns, checks, changes] of [
   const rows = lane.rows()
   const context = () => `${mode}: ${ran.stderr}\n${ran.stdout}\n${JSON.stringify(rows.filter((row) => ['check', 'stage-end', 'verdict'].includes(row.event)))}`
   assert.equal(JSON.parse(ran.stdout.trim().split('\n').at(-1) || '{}').reason, reason, context())
-  assert.equal(rows.filter((row) => row.event === 'seat-turn').map((row) => row.role).join(' '), turns, context())
+  assert.equal(turnsOf(rows), turns, context())
   const checked = rows.filter((row) => row.event === 'check' && row.check === 'proof')
   assert.deepEqual(checked.map((row) => [row.result.status, row.result.reason]), checks, context())
   assert.equal(rows.findLast((row) => row.event === 'verdict').stage, reason === 'base-red' ? 'base-fast-check' : reason === null ? 'review' : null, context())

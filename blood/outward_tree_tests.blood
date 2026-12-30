@@ -1,0 +1,124 @@
+namespace crew.outward_tree
+
+/// Fails as a red test once it has found the checkout as setup left it, then dirties it.
+const PROBE: str = r#"
+[ "$(cat cache/a)" = base ] && [ "$(cat tracked)" = base ] && [ ! -e added ] && [ -e cache/w ] && [ "$(git log -1 --format=%s)" != moved ] || exit 1
+printf '<testsuite><testcase name="t"><failure/></testcase></testsuite>' > "$1"
+echo edit > cache/a; echo edit > tracked; : > added
+git -c user.name=t -c user.email=t@example.invalid commit -qam moved
+exit 1
+"#
+
+/// Red before the fix, green after it: it reads the tree it is run on.
+const FIXED: str = r#"
+if [ "$(cat side)" = new ]; then said=; else said='<failure/>'; fi
+printf '<testsuite><testcase name="t">%s</testcase></testsuite>' "$said" > "$1"
+[ -z "$said" ]
+"#
+
+fn git(repo: str, args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, std.sys.Nonzero } {
+    let command = std.sys.command("git")
+    for arg in ["-c", "user.name=t", "-c", "user.email=t@example.invalid"] { std.sys.arg(mut command, arg.clone()) }
+    for arg in args { std.sys.arg(mut command, arg.clone()) }
+    std.sys.in_dir(mut command, repo)
+    let ran = std.sys.Process.run(command)?
+    crew.readgate.trim_space(ran.stdout.clone())
+}
+
+/// A repository of one commit whose `setup.sh` is `setup`; its head and tree.
+fn repository(repo: str, setup: str) -> (str, str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.sys.Nonzero } {
+    std.sys.Fs.make_dir_all(repo)?
+    let _ = git(repo, ["init", "-q"].to_vec())?
+    std.sys.Fs.write("$repo/.gitignore", std.bytes.of_str("/cache/\n"))?
+    std.sys.Fs.write("$repo/setup.sh", std.bytes.of_str(setup))?
+    let _ = git(repo, ["add", "."].to_vec())?
+    let _ = git(repo, ["commit", "-qm", "base"].to_vec())?
+    (git(repo, ["rev-parse", "HEAD"].to_vec())?, git(repo, ["rev-parse", "HEAD^{tree}"].to_vec())?)
+}
+
+@timeout(ms: 60000)
+test "a checkout whose setup staged another tree measures nothing, and one still in use is kept" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("crew-outward-scratch")?
+        defer std.r#test.TempDir.close(move dir) ?? ()
+        let root = std.r#test.TempDir.path(dir).clone()
+        let repo = "$root/repo"
+        let (head, tree) = repository(repo, "sleep 0.1 && echo x > extra && git add extra\n")?
+        let r = crew.calibration.Runner.new(repo, "", crew.calibration.Budgets.new())
+        r.prefix = "crew-outward"
+        r.revision = head.clone()
+        // Setup has its own time limit, not a test's.
+        r.proof_ms = 1
+        let watcher = crew.child.stop_signals()?
+        defer std.sys.Signals.close(move watcher) ?? ()
+        let rows: Vec<std.json.Value> = []
+        let staged = std.json.Value.parse("{\"worktreeSetup\":\"sh setup.sh\"}")?
+        let scratch = Scratch {}
+        let why = prepare(mut scratch, head, tree, staged, r, watcher, mut rows)?
+        assert text(why, "detail") == "scratch index differs from checked tree"
+        // A command of this checkout may still run, so it is kept and named, and the next one stays cold.
+        scratch.trees[0].keep = true
+        scratch.cold = true
+        let kept = scratch.trees[0].clone()
+        drop(mut scratch, r, watcher, mut rows)
+        assert std.sys.Fs.exists("${kept.root}/setup.sh")? && text(at(rows[rows.len() - 1], "result"), "kept") == kept.root
+        let warm = std.json.Value.parse("{\"outwardWarmup\":\"sh setup.sh\"}")?
+        assert prepare(mut scratch, head, tree, warm, r, watcher, mut rows)?.is_null()
+        // What the last test did to the checkout does not cost the next pass its own.
+        let first = scratch.trees[0].root.clone()
+        std.sys.Fs.remove_tree(copy_of(scratch.trees[0]))?
+        scratch.used = true
+        assert prepare(mut scratch, head, tree, warm, r, watcher, mut rows)?.is_null()
+        assert scratch.trees.len() == 1 && scratch.trees[0].root != first && !std.sys.Fs.exists(first)?
+        for found in rows { assert text(found, "check") != "outward-warmup" }
+        kept.keep = false
+        scratch.trees.push(kept)
+        drop(mut scratch, r, watcher, mut rows)
+        assert git(repo, ["worktree", "list"].to_vec())?.split("\n").len() == 1
+    }
+}
+
+// Node's "outward scratch reuses only stable file digests", as far as restoring between tests goes:
+// this checkout copies a saved tree, so it has no digests to reuse.
+@timeout(ms: 120000)
+test "each saved test meets the checkout as setup left it, ignored files included" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("crew-outward-tree")?
+        defer std.r#test.TempDir.close(move dir) ?? ()
+        let root = std.r#test.TempDir.path(dir).clone()
+        let repo = "$root/repo"
+        std.sys.Fs.make_dir_all(repo)?
+        let _ = git(repo, ["init", "-q"].to_vec())?
+        std.sys.Fs.write("$repo/.gitignore", std.bytes.of_str("/cache/\nadded\n"))?
+        std.sys.Fs.write("$repo/tracked", std.bytes.of_str("base\n"))?
+        std.sys.Fs.write("$repo/setup.sh", std.bytes.of_str("mkdir cache && echo base > cache/a\n"))?
+        std.sys.Fs.write("$repo/warm.sh", std.bytes.of_str(": > cache/w\n"))?
+        std.sys.Fs.write("$repo/side", std.bytes.of_str("old\n"))?
+        let _ = git(repo, ["add", "."].to_vec())?
+        let _ = git(repo, ["commit", "-qm", "base"].to_vec())?
+        let head = git(repo, ["rev-parse", "HEAD"].to_vec())?
+        let tree = git(repo, ["rev-parse", "HEAD^{tree}"].to_vec())?
+        std.sys.Fs.write("$root/saved.bin", std.bytes.of_str(PROBE))?
+        let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(PROBE)))
+        std.sys.Fs.write("$repo/side", std.bytes.of_str("new\n"))?
+        let _ = git(repo, ["add", "."].to_vec())?
+        let after = git(repo, ["write-tree"].to_vec())?
+        std.sys.Fs.write("$root/fixed.bin", std.bytes.of_str(FIXED))?
+        let good = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(FIXED)))
+        let last = "{\"answer\":\"fixed\",\"repro\":{\"file\":\"fixed.sh\",\"title\":\"t\",\"artifact\":\"fixed.bin\",\"sha256\":\"$good\",\"tree\":\"$tree\",\"base\":\"$head\"}}"
+        let check = "{\"answer\":\"fixed\",\"repro\":{\"file\":\"probe.sh\",\"title\":\"t\",\"artifact\":\"saved.bin\",\"sha256\":\"$digest\",\"tree\":\"$tree\",\"base\":\"$head\"}}"
+        let checks = std.json.Value.parse("[$check,$check,$last]")?
+        let spec = std.json.Value.parse("{\"projectDir\":\"\",\"project\":{\"worktreeSetup\":\"sh setup.sh\",\"outwardWarmup\":\"sh warm.sh\",\"proof\":[{\"match\":\"*.sh\",\"run\":\"sh {file} {report}\"}]}}")?
+        let measured = measure(checks, spec, root, repo, head, after)?
+        let said = measured.checks.encode()
+        // Both are red on both trees, which a checkout one of them left dirty would not give.
+        let journaled: std.json.Value = .List { items: measured.rows.clone().items }
+        // One checkout, moved to the second tree: setup and warmup run once.
+        assert journaled.encode().split("\"check\":\"outward-warmup\"").len() == 2
+        assert journaled.encode().split("\"check\":\"worktree-setup\"").len() == 2
+        assert said.split("\"state\":\"red\"").len() == 6
+        assert said.split("\"state\":\"green\"").len() == 2 && said.ends_with("\"tree\":\"$after\"}}}]")
+        assert git(repo, ["status", "--porcelain"].to_vec())? == "M  side"
+        assert git(repo, ["worktree", "list"].to_vec())?.split("\n").len() == 1
+    }
+}

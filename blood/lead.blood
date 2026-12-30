@@ -162,6 +162,8 @@ pub struct Held {
     /// The last findings of the two reviews, which say who owns an open must-fix.
     pub reviewer: Vec<std.json.Value> = []
     pub tech: Vec<std.json.Value> = []
+    /// The builder owes an answer for every outward item, which no held return gives.
+    pub owes: bool = false
 }
 
 fn among(all: Vec<std.json.Value>, one: std.json.Value) -> bool {
@@ -279,6 +281,10 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         if decision == "escalate" { return halt(.LeadEscalated, about(held, [("lead", envelope.clone()), ("question", string(if crew.readgate.trim_space(question).is_empty() { text(envelope, "summary") } else { question }))].to_vec())) }
         if decision == "accept" {
             if held.envelope.is_null() || held.role != "builder" { return .Bounce { target: held.role.clone(), summary: said } }
+            if held.owes {
+                feedback = ahead(item("accept-owes-answers", "This batch owes an answer for every outward item and only a done return with all of them completes it: bounce to a permitted target, or escalate with a question."), feedback)
+                continue
+            }
             if held.reason == "insufficient" {
                 feedback = ahead(item("accept-insufficient", "Route the builder insufficient to builder or planner, or escalate with a question."), feedback)
                 continue

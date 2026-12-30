@@ -960,15 +960,20 @@ fn result_value(got: Attempt, streams: bool) -> std.json.Value {
 
 /// Writes the whole streams of a run that is not green beside the journal.
 fn retain(task_dir: str, got: Attempt) -> Vec<(str, std.json.Value)> needs { std.sys.Fs } {
-    if got.stdout.is_none() && got.stderr.is_none() {
+    if got.stdout.is_none() && got.stderr.is_none() { return retain_output(task_dir, "proof", .Null) }
+    retain_output(task_dir, "proof", object([("stdout", if got.stdout is .Some(said) { string(said) } else { std.json.Value.Null }), ("stderr", if got.stderr is .Some(said) { string(said) } else { std.json.Value.Null })].to_vec()))
+}
+
+/// Node's `retainCheckOutput`: `streams` in a file of its own, `.Null` for a run that returned none.
+pub fn retain_output(task_dir: str, name: str, streams: std.json.Value) -> Vec<(str, std.json.Value)> needs { std.sys.Fs } {
+    if streams.is_null() {
         return [("outputFile", std.json.Value.Null), ("outputError", object([("code", string("output-uncaptured")), ("message", string("the runner returned no output streams"))].to_vec()))].to_vec()
     }
-    let body = object([("stdout", if got.stdout is .Some(said) { string(said) } else { std.json.Value.Null }), ("stderr", if got.stderr is .Some(said) { string(said) } else { std.json.Value.Null })].to_vec())
     let n: u64 = 1
     loop {
-        let file = "check-proof-$n.json"
+        let file = "check-$name-$n.json"
         try {
-            crew.onboard_record.create_new("$task_dir/$file", std.bytes.of_str(crew.record_json.encode(body, 0)))?
+            crew.onboard_record.create_new("$task_dir/$file", std.bytes.of_str(crew.record_json.encode(streams, 0)))?
             return [("outputFile", string(file))].to_vec()
         } catch {
             std.sys.IoError { kind: .Exists, .. } => n += 1,

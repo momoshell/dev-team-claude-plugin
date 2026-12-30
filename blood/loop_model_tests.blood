@@ -45,9 +45,10 @@ fn after(stage: Stage) -> Option<Stage> {
 }
 
 fn may_rework(stage: Stage) -> bool {
-    // A conflict turn that ends in a plan gap leaves the moved build to the builder.
+    // A conflict turn that ends in a plan gap leaves the moved build to the builder. The outward check
+    // sends an open-findings turn.
     if stage == .Refresh || stage == .Predict || stage == .Rebase { return true }
-    stage == .Build || stage == .FastCheck || stage == .Proof || stage == .Suite || stage == .Review || stage == .SecondReview
+    stage == .Build || stage == .FastCheck || stage == .Proof || stage == .Suite || stage == .Review || stage == .SecondReview || stage == .OutwardCheck
 }
 
 /// A moved base sends the lane back to its checks, from the prediction and the recheck only; a red
@@ -59,11 +60,6 @@ fn again(stage: Stage) -> Option<Stage> {
         .Ci => .Some(.Build),
         _ => .None,
     }
-}
-
-/// The step that is not ported can only pass.
-fn passes_only(stage: Stage) -> bool {
-    stage == .OutwardCheck
 }
 
 /// Whether passing every remaining stage from `from` ends the run.
@@ -120,7 +116,7 @@ impl verify.Model<Rules, Act> for Lane {
         if s.ending != .Open { return }
         out.push(Act { event: .Passed, raise: .None })
         if may_rework(s.at) { out.push(Act { event: .Rework, raise: .None }) }
-        if !passes_only(s.at) { out.push(Act { event: .Failed { why: .RunnerThrew }, raise: .None }) }
+        out.push(Act { event: .Failed { why: .RunnerThrew }, raise: .None })
         if again(s.at) is .Some(_) { out.push(Act { event: .Again, raise: .None }) }
         for tier in raises(s) {
             if passes_raised(s) { out.push(Act { event: .Passed, raise: .Some(tier) }) }
@@ -176,7 +172,6 @@ impl verify.Model<Rules, Act> for Lane {
                 .Some(goto(n, stage))
             },
             .Failed { why } => {
-                if passes_only(s.at) { return .None }
                 let n = s
                 n.ending = .Stopped { why }
                 .Some(n)

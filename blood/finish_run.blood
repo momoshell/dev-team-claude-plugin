@@ -578,7 +578,8 @@ fails { std.sys.IoError } {
     }
     // Reviewed, and the base has not moved since. A commit the fast checks have not passed on, a new
     // build's, is checked before it replaces the head.
-    if run.sha == run.committed {
+    // A base moved back leaves the commit as it is and still changes what the PR holds.
+    if run.sha == run.committed && (!run.pr.is_empty() || run.moved_from.is_empty() || run.moved_from == run.base) {
         if !run.pr.is_empty() || run.checked_head == run.sha { return .Passed }
         if republish_checks(mut run, false)? is .Some(event) { return event }
         return rebased_tree(mut run) ?? .Passed

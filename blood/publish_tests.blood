@@ -97,6 +97,17 @@ test "a snapshot sees an edit of the same size made in the second the file was s
     } }
 }
 
+test "a snapshot leaves a file of the task folder that it did not write" {
+    provide { std.sys.Host } { provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let at = checkout(std.test.TempDir.path(dir).clone())?
+        let _ = sh(at.task_dir, "echo mine > .publish-index && mkdir .publish-index.0 && echo mine > .publish-index.0/index")?
+        assert snapshot(at) is .Some(_)
+        assert sh(at.task_dir, "cat .publish-index .publish-index.0/index | tr '\n' ' '; ls -d .publish-index*  | tr '\n' ' '")? == "mine mine .publish-index .publish-index.0"
+    } }
+}
+
 test "commit refuses an unchanged tree without staging or committing" {
     provide { std.sys.Host } { provide { std.sys.ProcSys, std.sys.Signals.Test } {
         let dir = std.test.TempDir.new()?

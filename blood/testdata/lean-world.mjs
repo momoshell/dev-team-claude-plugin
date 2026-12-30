@@ -1186,6 +1186,13 @@ const SAVED = { suite: 'node suite.cjs green', proof: [], suiteTimeoutMs: 600000
 // Node runs a judge finish's two reviews side by side; this base has no helper for that, so their turns are compared as a set.
 // A mechanical lane seats no lead of its own.
 const mechLead = { files: [], overrides: { planner: seat, builder: seat, reviewer: seat, lead: { ...seat, tiers: { mechanical: seat } } } }
+// macOS refuses such a name with EILSEQ.
+const RAW_NAMES = (() => {
+  try { writeFileSync(Buffer.concat([Buffer.from(scratch + '/raw-'), Buffer.from([255])]), ''); return true } catch (error) {
+    if (error.code !== 'EILSEQ') throw error
+    return false
+  }
+})()
 for (const [title, name, how, changes = {}, more = {}] of [
   ['report', 'green', {}],
   ['first-red', 'suite-repaired', { how: 'red-second' }],
@@ -1317,6 +1324,10 @@ for (const [title, name, how, changes = {}, more = {}] of [
   ['summaries', 'red-summaries', { mode: 'mech-finish', mech: true }],
 ]) {
   if (!mine(title)) continue
+  if (name === 'held-not-utf8' && !RAW_NAMES) {
+    console.log('not measured: held-not-utf8, this file system refuses a name that is not UTF-8')
+    continue
+  }
   const [blood, node] = ['blood', 'node'].map((runtime) => {
     const at = heldBuild(`finish-${runtime}-${name}`, how)
     // The held lane alone ran its check twice, before any finish.
@@ -1341,6 +1352,8 @@ for (const [title, name, how, changes = {}, more = {}] of [
     // The mechanical finish builder may return in part, as any finish builder may.
     if (runtime === 'blood' && name === 'mech-bare-return') assert.equal(readFileSync(join(at.lane.task, 'warned-builder'), 'utf8').trim().split('\n').at(-1), '1', name)
     if (name === 'fast-timeout-spent') assert.equal(readFileSync(join(at.lane.root, 'fast-runs'), 'utf8'), 'xx', runtime)
+    // `turnsOf` leaves the outward review out, so a mechanical lane's missing one is checked here.
+    if (how.mech && !more?.protectedPaths) assert.ok(!at.lane.rows().slice(at.stopped).some((row) => row.stage === 'outward-review'), `${name} ${runtime}: a mechanical finish took an outward review`)
     if (name === 'ruled') assert.match(readFileSync(join(at.lane.task, 'heard-builder'), 'utf8'), /keep the greeting short/, runtime)
     if (name === 'outside-plan') assert.doesNotMatch(readFileSync(join(at.lane.task, 'finish-report.json'), 'utf8'), /OUTSIDE THE TASK/, runtime)
     // The base moved under the review: the moved commit is reviewed again, uncounted, and the suite runs again.
@@ -1367,6 +1380,18 @@ for (const [title, name, how, changes = {}, more = {}] of [
     for (const found of [got, wanted]) found.turns = found.turns.split(' ').sort().join(' ')
   }
   assert.deepEqual(got, wanted, `${name}:\nBLOOD ${context}\nNODE ${nodes}`)
+}
+
+// The held build's commit fails: what was staged and what was edited since are both still there.
+if (mine('ref-lock')) for (const runtime of ['blood', 'node']) {
+  const { lane, spec } = heldBuild(`finish-${runtime}-staged-kept`, { moved: 'b.txt' })
+  writeFileSync(join(lane.work, 'a.txt'), 'staged\n')
+  lane.git(lane.work, 'add', 'a.txt')
+  writeFileSync(join(lane.work, 'a.txt'), 'edited since\n')
+  writeFileSync(join(lane.work, '.git/refs/heads/lane.lock'), '')
+  const ran = runtime === 'blood' ? lane.lean(spec) : lane.node(spec)
+  assert.equal(JSON.parse(ran.stdout.trim().split('\n').at(-1)).reason, 'commit-failed', runtime)
+  assert.deepEqual([lane.git(lane.work, 'show', ':a.txt'), readFileSync(join(lane.work, 'a.txt'), 'utf8')], ['staged', 'edited since\n'], runtime)
 }
 
 // A spec Node's verb cannot write is refused by both loops with the same verdict, before any seat.
@@ -1538,6 +1563,26 @@ exec '${shim}-body' "$@"
   // The fast check passes at entry and cannot be measured on the CI repair's turn.
   ['republish', 'fast-unmeasured-repair', 'republish-ci-red', 'b.txt', { suiteGate: 'ci', ciTimeoutMs: 30000, fastChecks: [`node -e setTimeout(String,require('fs').readFileSync('a.txt','utf8').includes('2')?60000:0)`], fastChecksTimeoutMs: 5000 }],
   ['republish', 'ci-closed-in-repair', 'republish-ci-closed', 'b.txt', { suiteGate: 'ci', ciTimeoutMs: 30000 }],
+  // The red suite leaves the checkout on another branch: its commit is not reset away.
+  ['republish', 'suite-switches-branch', 'republish-conflict', 'a.txt', { tier: 'judge', roster: judged, suite: { command: 'sh', args: ['-c', 'git switch -q side && git diff --exit-code lane -- a.txt'] } }, (lane) => {
+    lane.git(lane.work, 'branch', 'side', lane.git(lane.work, 'commit-tree', '-p', 'origin/trunk', '-m', 'side work', 'origin/trunk^{tree}'))
+  }],
+  // Another commit lands on the lane after its review and its suite, before the replacement is pushed.
+  ['republish', 'commit-after-review', 'republish-as-mech', 'c.txt', { tier: 'mechanical' }, (lane) => {
+    const shim = join(lane.bin, 'git'), seen = lane.rows().length, since = `tail -n +${seen + 1} '${lane.journal}'`
+    cpSync(shim, shim + '-late')
+    writeFileSync(shim, `#!/bin/sh
+case " $* " in *" status "*)
+  if [ ! -e '${lane.root}/late' ] && ${since} | grep '"event":"verdict"' | grep -q '"reviewed"' && ${since} | grep '"stage-end"' | grep -q '"stage":"suite"'; then
+    : > '${lane.root}/late'; echo late >> '${lane.work}/a.txt'; '${REAL_GIT}' -C '${lane.work}' commit -qam late
+  fi ;;
+esac
+exec '${shim}-late' "$@"
+`)
+    chmodSync(shim, 0o755)
+  }],
+  // The base goes back while the build is reviewed: the PR now holds a protected file the base had.
+  ['republish', 'base-goes-back', 'republish-clean', 'b.txt', { protectedPaths: ['seeded.txt'], roster: judged, fastChecks: ['touch made.txt'], suite: { command: 'sh', args: ['../back.sh'] } }, (lane) => writeFileSync(join(lane.root, 'back.sh'), `'${REAL_GIT}' push -q -f origin origin/trunk~2:refs/heads/trunk\n`)],
   // The base the lane was published on is rewritten away: nothing to scope a review against.
   ['republish', 'rewritten-base', 'republish-clean', 'b.txt', {}, (lane) => {
     const other = join(lane.root, 'other')
@@ -1551,8 +1596,8 @@ exec '${shim}-body' "$@"
   if (!mine(title)) continue
   const [blood, node] = ['blood', 'node'].map((runtime) => {
     const lane = world(mode, `republish-${runtime}-${name}`)
-    if (name === 'rewritten-base') moveBase(lane, 'seeded.txt')
-    const first = lane.lean(['conflict-explained', 'ci-repaired', 'judge', 'judge-conflict', 'mechanical', 'twice-ci-green', 'twice-ci-repaired', 'twice-hand-ci-green', 'fast-unmeasured-repair', 'ci-closed-in-repair'].includes(name) ? more : {})
+    if (['rewritten-base', 'base-goes-back'].includes(name)) moveBase(lane, 'seeded.txt')
+    const first = lane.lean(name === 'suite-switches-branch' ? { tier: 'judge', roster: judged } : ['conflict-explained', 'ci-repaired', 'judge', 'judge-conflict', 'commit-after-review', 'mechanical', 'twice-ci-green', 'twice-ci-repaired', 'twice-hand-ci-green', 'fast-unmeasured-repair', 'ci-closed-in-repair'].includes(name) ? more : {})
     assert.equal(first.status, 0, `${name}: ${first.stderr}\n${first.stdout}`)
     // The operator's own publication, which a later republication is read back from.
     const byHand = () => { if (mode.startsWith('republish-hand')) appendFileSync(join(lane.task, 'journal.jsonl'), JSON.stringify({ at: Date.now(), event: 'pr', lane: 'lane', stage: 'operator', actor: 'operator', pr: lane.rows().findLast((row) => row.event === 'pr').pr, head: lane.git(lane.origin, 'rev-parse', 'lane') }) + '\n') }

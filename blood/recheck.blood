@@ -190,8 +190,6 @@ pub fn move_build(mut lane: crew.lean_turn.Lane, at: crew.publish.Checkout, onto
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     let unsettled = settled(mut lane, at, predicted)
     if unsettled is .Some(why) { return why }
-    let added = crew.publish.git(at, ["add", "-A"].to_vec())
-    if added.status != "green" { return .Refused { why: .PathsUnmeasured, observation: crew.review.evidence(added) } }
     let found_head = crew.publish.head(at)
     let .Some(head) = found_head else { return detail(.RunnerThrew, "HEAD could not be read") }
     let found_tree = crew.publish.snapshot(at)
@@ -209,6 +207,10 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
             },
             .Refused { why, detail: said } => { return detail(why, said) },
         }
+    } else {
+        // Nothing to commit. The live index is staged only here: a commit that fails leaves it as it was.
+        let added = crew.publish.git(at, ["add", "-A"].to_vec())
+        if added.status != "green" { return .Refused { why: .PathsUnmeasured, observation: crew.review.evidence(added) } }
     }
     let rebased = crew.publish.rebase_onto(at, .Some(onto.clone()))
     staged(mut lane, at, "rebase", rebase_result(rebased))

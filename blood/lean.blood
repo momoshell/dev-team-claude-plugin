@@ -357,8 +357,8 @@ fn boundary(run: Run, at: crew.r#loop.Stage) -> Option<str> {
         .Suite => ci_gate(run) || run.lock_only && !republishing(run.lane.spec),
         .Commit => run.lock_only,
         .Recheck => run.sha == run.committed,
-        // Later visits only decide what is owed; a commit ends the turns.
-        .OutwardCheck => !run.outward.is_null() || !run.committed.is_empty(),
+        // Later visits only decide what is owed; a commit ends the turns, and a mechanical lane takes none.
+        .OutwardCheck => !run.outward.is_null() || !run.committed.is_empty() || run.lane.tier == "mechanical",
         _ => on_base,
     }
     if idle { return .None }
@@ -1001,7 +1001,11 @@ fn build(mut run: Run) -> crew.r#loop.Event
 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
 fails { std.sys.IoError, crew.lean_turn.Unseated } {
     // A builder sent back to a rebased publication works over it uncommitted, on its base.
-    if kept(run) && uncommit(mut run) is .Some(event) { return event }
+    if kept(run) {
+        // Node's `repairCandidate`: a check may have moved the checkout, and a reset there would drop another branch's commit.
+        if rebased_tree(mut run) is .Some(event) { return event }
+        if uncommit(mut run) is .Some(event) { return event }
+    }
     let stage = build_stage(run)
     // Node's prediction and recheck scope last one pass, and a rebuilt tree starts a new one.
     run.predicted = false
@@ -2353,8 +2357,9 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
 fn outward(mut run: Run) -> crew.r#loop.Event
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
 fails { std.sys.IoError, crew.lean_turn.Unseated } {
-    // Node's `eligibleToFix`: a commit ends the turns, so a recheck or a CI repair starts none.
-    if !run.committed.is_empty() { return .Passed }
+    // Node's `eligibleToFix`: a commit ends the turns, so a recheck or a CI repair starts none. A
+    // mechanical lane has no outward review, also when a finish has it reviewed.
+    if !run.committed.is_empty() || run.lane.tier == "mechanical" { return .Passed }
     if run.outward.is_null() {
         let event = scan(mut run)?
         if event != .Passed { return event }
@@ -2625,8 +2630,8 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
     if crew.recheck.changes(run.checkout) is .None { return could_not(mut run, "the worktree status could not be read or names an unsafe path", .PathsUnmeasured) }
     let from = run.base.clone()
     if republishing(run.lane.spec) { run.moved_from = from.clone() }
-    // A hand-finished lane is rebased from the head the run holds, and from no other.
-    let rebased = crew.publish.rebase(run.checkout, if by_hand(run.lane.spec) { run.sha.clone() } else { "" })
+    // A republication is rebased from the head the run holds, which was checked, and from no other.
+    let rebased = crew.publish.rebase(run.checkout, if republishing(run.lane.spec) { run.sha.clone() } else { "" })
     run.outcome = crew.recheck.rebase_result(rebased)
     match rebased {
         .Onto { head, onto } => {
@@ -3278,7 +3283,8 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
     let silent = rows[row].silent || carried || state.at == .Suite && (ci_gate(run) || run.lock_only && !republishing(run.lane.spec))
     // The proof writes its own stage rows, one pair per attempt, and none when no test is named.
     // The scan is one stage: later visits only decide whether another open-findings turn is owed.
-    let own = silent || state.at == .Proof || state.at == .OutwardCheck && !run.outward.is_null() || state.at == .Plan && by_lead(run)
+    let own = silent || state.at == .Proof || state.at == .Plan && by_lead(run)
+        || state.at == .OutwardCheck && (!run.outward.is_null() || run.lane.tier == "mechanical")
     let entry: Vec<(str, std.json.Value)> = []
     if state.at == .Build && run.fixing {
         entry.push(("openFindingsTurn", std.json.Value.from_u64(run.turns_fixing)))

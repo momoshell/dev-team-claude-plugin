@@ -147,7 +147,20 @@ needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Si
 pub fn snapshot(at: Checkout) -> Option<str>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     let .Some(live) = read(at, ["rev-parse", "--path-format=absolute", "--git-path", "index"]) else { return .None }
-    let index = "${at.task_dir}/.publish-index"
+    // A folder of its own, made by this call and no other, so nothing found there is overwritten or removed.
+    let own = ""
+    for n in 0..100 {
+        let dir = "${at.task_dir}/.publish-index.$n"
+        try {
+            std.sys.Fs.create_dir_mode(dir, 0o700)?
+            own = dir
+            break
+        } catch {
+            std.sys.IoError { .. } => {},
+        }
+    }
+    if own.is_empty() { return .None }
+    let index = "$own/index"
     try {
         // The copy keeps the time of the index: Git reads a file again when its time is not before that,
         // and would otherwise miss an edit of the same size made in the second the file was staged.
@@ -155,14 +168,17 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
         let _ = std.sys.Fs.copy_file(live, index)?
         std.sys.Fs.set_times(index, .Omit, .At { value: from.modified })?
     } catch {
-        std.sys.IoError { .. } => { return .None },
+        std.sys.IoError { .. } => {
+            std.sys.Fs.remove_tree(own) ?? ()
+            return .None
+        },
     }
     let env = crew.checks.git_env()
     env.push("GIT_INDEX_FILE=$index")
     let added = run(at, at.git, ["add", "-A"], env)
     let written = run(at, at.git, ["write-tree"], env)
     try {
-        std.sys.Fs.remove(index)?
+        std.sys.Fs.remove_tree(own)?
     } catch {
         std.sys.IoError { .. } => { return .None },
     }

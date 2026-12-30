@@ -50,7 +50,7 @@ const USAGE = [
   ['viz', '--bogus'], ['where', 'extra'], ['update', '--bogus'], ['update', '--force', '--force'],
 ]
 
-const PORTED = ['onboard', 'pause', 'lanes', 'wait', 'steps', 'record-pr', 'leftovers', 'inbox', 'show', 'ci-checks', 'start']
+const PORTED = ['closeout', 'onboard', 'pause', 'lanes', 'wait', 'steps', 'record-pr', 'leftovers', 'inbox', 'show', 'ci-checks', 'start']
 
 // A node that only records that it was started.
 const trip = join(scratch, 'tripped')

@@ -43,7 +43,7 @@ pub fn parse_url(url: str) -> Option<Pr> {
 }
 
 /// The last green publish stage that names a pull request.
-fn publication(rows: Vec<std.json.Value>) -> Option<std.json.Value> {
+pub fn publication(rows: Vec<std.json.Value>) -> Option<std.json.Value> {
     let i = rows.len()
     while i > 0 {
         i -= 1
@@ -180,7 +180,7 @@ needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, crew.run_pid.ProbeIo, crew.r
 }
 
 /// The text of a refusal on one line: each run of control characters becomes one space.
-fn flat(message: str) -> str {
+pub fn flat(message: str) -> str {
     let out = std.bytes.Bytes.new()
     let blanked = false
     let at: u64 = 0

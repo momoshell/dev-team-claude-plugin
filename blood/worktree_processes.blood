@@ -1,0 +1,155 @@
+/// Stops the processes whose executable is inside a worktree, as `crew/worktree-processes.mjs` does.
+/// A process whose only link is its working directory is named and left running. POSIX only.
+namespace crew.worktree_processes
+
+const GRACE_NS: u64 = 5000000000
+
+pub struct Found {
+    pub pid: u64
+    /// The executable, or the working directory of a `cwd_only` process.
+    pub path: str
+}
+
+pub struct Reaped {
+    pub stopped: Vec<Found>
+    pub unproven: Vec<Found>
+    pub cwd_only: Vec<Found>
+    pub cwds_checked: bool
+}
+
+fn real(path: str) -> str needs { std.sys.Fs } {
+    crew.lane_core.real(path) ?? ""
+}
+
+fn output(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let program = args[0].clone()
+    let rest: Vec<str> = []
+    for i in 1..args.len() { rest.push(args[i].clone()) }
+    let out = crew.leftovers.run_child(program, rest, ".", crew.leftovers.process_env(), crew.leftovers.RunLimits { timeout_ns: 2000000000, max_stream_bytes: 4194304 })
+    if out.ok { out.stdout.clone() } else { "" }
+}
+
+/// The executables `ps` names on Darwin.
+fn mac_executables(select: Vec<str>) -> Vec<Found> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let args: Vec<str> = ["/bin/ps"].to_vec()
+    for arg in select { args.push(arg.clone()) }
+    args.push("-o")
+    args.push("pid=,comm=")
+    let out: Vec<Found> = []
+    for line in output(args).split("\n") {
+        let trimmed = "${line.trim()}"
+        let parts = trimmed.split(" ")
+        if parts.len() < 2 || !crew.lane_core.all_digits(parts[0].clone()) { continue }
+        let path = "${trimmed[parts[0].len()..trimmed.len()].trim()}"
+        let pid = try { std.num.parse_u64(parts[0].clone())? } catch {
+            std.Malformed { .. } => continue,
+            std.Overflow { .. } => continue,
+        }
+        if path.starts_with("/") { out.push(Found { pid, path: real(path) }) }
+    }
+    out
+}
+
+fn mac_cwds() -> Vec<Found> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let out: Vec<Found> = []
+    let pid: u64 = 0
+    for field in output(["/usr/sbin/lsof", "-nP", "-d", "cwd", "-F0pn"].to_vec()).split("\0") {
+        let entry = "${field.trim()}"
+        if entry.len() < 2 { continue }
+        let value = entry[1..entry.len()].clone()
+        if entry.starts_with("p") {
+            pid = try { std.num.parse_u64(value)? } catch {
+                std.Malformed { .. } => 0,
+                std.Overflow { .. } => 0,
+            }
+        }
+        if entry.starts_with("n") && pid > 0 && value.starts_with("/") { out.push(Found { pid, path: real(value) }) }
+    }
+    out
+}
+
+fn of(list: Vec<Found>, pid: u64) -> str {
+    for found in list {
+        if found.pid == pid { return found.path.clone() }
+    }
+    ""
+}
+
+fn alive(pid: u64) -> Option<bool> needs { crew.run_pid.ProbeIo } {
+    crew.run_pid.probe(crew.run_pid.Record { pid, started_at: .None, identity: .Absent, rebase: false })
+}
+
+/// The executable of `pid` as read now.
+fn executable(pid: u64, linux: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if linux { real("/proc/$pid/exe") } else { of(mac_executables(["-ww", "-p", "$pid"].to_vec()), pid) }
+}
+
+fn inside(root: str, path: str) -> bool {
+    !root.is_empty() && !path.is_empty() && (path == root || path.starts_with("$root/"))
+}
+
+pub fn reap(worktree: str) -> Reaped
+needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, crew.run_pid.ProbeIo } {
+    let root = real(worktree)
+    let own = std.sys.Process.pid().to_u64()
+    let platform = crew.run_pid.ProbeIo.platform()
+    let linux = platform is .Linux
+    let matches: Vec<Found> = []
+    let cwd_only: Vec<Found> = []
+    let cwds_checked = false
+    if !root.is_empty() && linux {
+        for name in crew.lane_core.dirs("/proc") {
+            if !crew.lane_core.all_digits(name) { continue }
+            let pid = try { std.num.parse_u64(name)? } catch {
+                std.Malformed { .. } => continue,
+                std.Overflow { .. } => continue,
+            }
+            let cwd = real("/proc/$pid/cwd")
+            if !cwd.is_empty() { cwds_checked = true }
+            if pid == 0 || pid == own { continue }
+            let exe = real("/proc/$pid/exe")
+            if inside(root, exe) { matches.push(Found { pid, path: exe }) } else if !exe.is_empty() && inside(root, cwd) { cwd_only.push(Found { pid, path: cwd }) }
+        }
+    } else if !root.is_empty() && platform is .MacOs {
+        let executables = mac_executables(["-axww"].to_vec())
+        let cwds = mac_cwds()
+        for found in cwds {
+            if !found.path.is_empty() { cwds_checked = true }
+        }
+        for found in executables {
+            if found.pid == 0 || found.pid == own { continue }
+            let cwd = of(cwds, found.pid)
+            if inside(root, found.path) { matches.push(found.clone()) } else if !found.path.is_empty() && inside(root, cwd) { cwd_only.push(Found { pid: found.pid, path: cwd }) }
+        }
+    }
+    // Missing executable evidence never authorizes a signal. The exact path is read again before each
+    // one; the OS can still reuse a PID between that read and the signal.
+    let pending = matches.clone()
+    for signal in [15i32, 9i32] {
+        let signalled: Vec<Found> = []
+        for found in pending {
+            if executable(found.pid, linux) != found.path { continue }
+            // Delivery alone proves nothing: the probe below does.
+            let _ = try { std.sys.ProcSys.send_signal(found.pid.to_i32(), signal)?; true } catch { std.os.Errno { .. } => false }
+            signalled.push(found.clone())
+        }
+        pending = signalled
+        let deadline = std.sys.Clock.now() + GRACE_NS
+        let poll: u64 = 0
+        while pending.len() > 0 && poll <= 200 && std.sys.Clock.now() < deadline {
+            let left: Vec<Found> = []
+            for found in pending {
+                if alive(found.pid) == .Some(true) { left.push(found.clone()) }
+            }
+            pending = left
+            if pending.len() > 0 { std.time.sleep(std.time.millis(25)) }
+            poll += 1
+        }
+    }
+    let stopped: Vec<Found> = []
+    let unproven: Vec<Found> = []
+    for found in matches {
+        if alive(found.pid) == .Some(false) { stopped.push(found.clone()) } else { unproven.push(found.clone()) }
+    }
+    Reaped { stopped, unproven, cwd_only, cwds_checked }
+}

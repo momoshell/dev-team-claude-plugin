@@ -226,12 +226,15 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
         }
         return provide { std.tasks.PoolTasks, std.sys.ProcSys } { crew.serve.run(rest) }
     }
-    if verb == "lanes" || verb == "wait" || verb == "pause" || verb == "steps" || verb == "record-pr" || verb == "leftovers" || verb == "inbox" || verb == "show" || verb == "ci-checks" {
+    if verb == "lanes" || verb == "wait" || verb == "pause" || verb == "steps" || verb == "record-pr" || verb == "leftovers" || verb == "inbox" || verb == "show" || verb == "ci-checks" || verb == "closeout" {
         let rest: Vec<str> = []
         for i in 1..raw.len() {
             rest.push(std.sys.decode_utf8_lossy(raw[i].view_of().to_vec()))
         }
         if verb == "steps" { return crew.steps.run(rest) }
+        if verb == "closeout" {
+            return provide { std.sys.ProcSys } { crew.closeout.run(rest) }
+        }
         if verb == "pause" { return crew.pause.run(rest) }
         if verb == "record-pr" { return crew.record_pr.run(rest) }
         if verb == "leftovers" { return crew.leftovers.run(rest) }

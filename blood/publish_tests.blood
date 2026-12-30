@@ -464,8 +464,13 @@ test "three ref-lock fetch failures stop after the third attempt" {
         let locked = with_git(at, root, "echo \"$$1\" >> '$root/git.log'; echo 'error: cannot lock ref' >&2; exit 1")?
         assert !fetch(locked)
         assert sh(root, "cat git.log")? == "fetch\nfetch\nfetch"
-        // One second, then two. Waiting for a slow Git moves the same clock a little.
-        assert std.sys.Clock.Test.reading() / 1000000000 == 3
+        // Each poll of a running Git also moves this clock, by more the slower the machine is, so it
+        // shows only that no wait was left out. The waits themselves are read below.
+        assert std.sys.Clock.Test.reading() >= 3000000000
+        let failed = git(locked, ["fetch", "origin"])
+        assert retry_ms(failed, 1) == .Some(1000) && retry_ms(failed, 2) == .Some(2000) && retry_ms(failed, 3).is_none()
+        let gone = with_git(at, root, "echo 'fatal: no such remote' >&2; exit 1")?
+        assert retry_ms(git(gone, ["fetch", "origin"]), 1).is_none()
     } }
 }
 

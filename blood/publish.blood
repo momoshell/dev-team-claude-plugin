@@ -194,20 +194,24 @@ needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Si
     fetch_failure(at).is_none()
 }
 
+/// How long `retryRefLock` waits after failed run `attempt`; `.None` when that run is the last.
+fn retry_ms(out: crew.checks.Run, attempt: u64) -> Option<u64> {
+    let locked = out.status == "red" && out.reason == "exit-nonzero" && (out.stderr.contains("cannot lock ref") || out.stderr.contains("unable to update local ref"))
+    if locked && attempt < 3 { .Some(attempt * 1000) } else { .None }
+}
+
 /// `git fetch origin`, retried as `retryRefLock` does when another writer holds a ref. `.None` is a
 /// fetch that worked, else the last run of it.
 pub fn fetch_failure(at: Checkout) -> Option<crew.checks.Run>
 needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
-    let last: Option<crew.checks.Run> = .None
-    for attempt in 1u64..=3u64 {
+    let attempt: u64 = 1
+    loop {
         let out = git(at, ["fetch", "origin"])
         if out.status == "green" { return .None }
-        let locked = out.reason == "exit-nonzero" && (out.stderr.contains("cannot lock ref") || out.stderr.contains("unable to update local ref"))
-        last = .Some(out)
-        if !locked || attempt == 3 { break }
-        std.sys.Clock.sleep(std.time.nanos(attempt * 1000000000))
+        let .Some(wait) = retry_ms(out, attempt) else { return .Some(out) }
+        std.sys.Clock.sleep(std.time.nanos(wait * 1000000))
+        attempt += 1
     }
-    last
 }
 
 pub enum Rebased {

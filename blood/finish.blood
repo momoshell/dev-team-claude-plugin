@@ -374,6 +374,16 @@ needs { crew.run_died.WriteIo } fails { Refusal } {
     }
 }
 
+/// Ends the journal's last line when its newline is missing, so the next row, here or in a launched
+/// run, gets a line of its own. Called under a claim, on the journal as last read.
+fn end_line(lane: Loaded) needs { crew.run_died.WriteIo } fails { Refusal } {
+    let end = crew.run_died.separator(lane.text)
+    if end.is_empty() { return }
+    if crew.run_died.WriteIo.append(lane.journal, end, true) is .Some(code) {
+        fail refusal("finish-unreadable", "cannot end the last line of the lane journal: $code")
+    }
+}
+
 fn string(value: str) -> std.json.Value {
     .Str { value: value.clone() }
 }
@@ -495,8 +505,10 @@ needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.ProcSys, std.sys.Process
         require_unchanged(loaded, "claiming its stop")?
         if !still_dead(loaded, rows[at]) { fail refusal("finish-running", "lane $lane's run is no longer proven dead") }
         reap_seats(loaded.task, helper)
+        end_line(loaded)?
         append_decision(loaded, "abandon", .None)?
     } else {
+        end_line(loaded)?
         append_decision(loaded, "abandon", .None)?
     }
     say("crew finish: lane=$lane abandoned")
@@ -776,6 +788,7 @@ needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.ProcSys, std.sys.Process
         fail refusal("finish-head-moved", "lane $lane's checkout is not measured at the finish run's head ${measured_head ?? "undefined"}; nothing was published")
     }
     let composed = pr_body(body, trailers(loaded.spec)?, member(ready, "builderNotes"))
+    end_line(loaded)?
     at.command_ms = 120000
     let pr = open_pull_request(at, title.clone(), composed)?
     at.command_ms = 60000
@@ -1590,6 +1603,7 @@ needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.ProcSys, std.sys.Process
         if !still_dead(lane, stop) { fail refusal("finish-running", "lane $name's run is no longer proven dead") }
         recovery = read(std.path.join(lane.task, "run.pid"), "run.pid")?
     }
+    end_line(lane)?
     if undo is .Some(back) {
         let cwd = crew.lane_core.text(lane.spec, "cwd") ?? ""
         if git_said(cwd, lane.task, ["rev-parse", "HEAD"].to_vec()) != .Some(back.head.clone()) {
@@ -1645,6 +1659,7 @@ needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, 
     let notes = notes_of(file)?
     require_unchanged(lane, "claiming its decision")?
     require_worktree(lane.spec)?
+    end_line(lane)?
     let plan = plan_for(lane)?
     let spec = finish_for(lane, Pass { stop, before: ready_at, plan, start, carry_reviewer: true })?
     let value = crew.record_json.object(spec.members.clone())
@@ -1764,6 +1779,7 @@ needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.ProcSys, std.sys.Process
     let finish = crew.record_json.object([("stop", crew.record_json.object([("reason", string("paused"))].to_vec())),
         ("findings", std.json.Value.parse("[]") catch { std.json.Bad { .. } => std.json.Value.Null })].to_vec())
     let spec = crew.published_points.set_member(own, "resume", resume)
+    end_line(lane)?
     launch_run(lane, Launch { finish, resume: .Some(spec), claim: stop_claim(lane, stop_at)?, decision: .Some(claim.clone()) })?
     launched = true
     record_return(lane, notes)?
@@ -2407,6 +2423,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys, std.sys.Process
     require_unchanged(lane, "claiming its publication")?
     if !quiet(pid) { fail refusal("finish-running", "lane $name's previous run is not proven quiet") }
     if !unavailable.is_empty() { say("crew finish: plan unavailable: $unavailable; the conflict builder gets the brief only") }
+    end_line(lane)?
     handed = true
     launch_run(lane, Launch { finish, claim: claim.clone(), decision: .None, recovery: "", dropped })?
 }

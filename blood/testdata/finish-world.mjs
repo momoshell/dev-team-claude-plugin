@@ -142,6 +142,7 @@ function compare(name, options, steps) {
   const dir = join(scratch, `${at++}`)
   const [node, blood] = ['n', 'b'].map((side) => world(join(dir, side), options))
   for (const w of [node, blood]) w.secrets = options.setup?.(w)
+  if (options.cut) writeFileSync(join(blood.task, 'journal.jsonl'), readFileSync(join(blood.task, 'journal.jsonl'), 'utf8').slice(0, -1))
   for (const [args, status, pattern] of steps) {
     const want = finish(node, 'node', args, {}, options.input)
     const got = finish(blood, 'blood', args, {}, options.input)
@@ -157,6 +158,12 @@ function compare(name, options, steps) {
     }
     assert.deepEqual(written(blood), written(node), `${name}: files`)
   }
+}
+
+// Also with a journal whose last newline is missing: Blood then writes what Node does on a whole one.
+function compareCut(name, options, steps) {
+  compare(name, options, steps)
+  compare(`${name}, last newline missing`, { ...options, cut: true }, steps)
 }
 
 const died = { 'run.pid': `${dead}\n` }
@@ -209,8 +216,8 @@ if (group === 'report') {
   compare('notes', on({ files: { 'n.txt': 'operator says #9\n' } }), accept(1, /cannot read the notes file/, '--notes', '/nonexistent'))
   compare('edit fails', on({ gh: { open: false, editFails: true } }), accept(1, /is open but could not be updated/))
   compare('reused edit fails', on({ gh: { open: true, editFails: true } }), accept(1, /did not open/))
-  compare('wave', on({ spec: { ...spec, wave: 'w1' } }), accept(0, /published/))
-  compare('wave fails', on({ spec: { ...spec, wave: 'w1' }, gh: { labelFails: true } }), accept(0, /published/))
+  compareCut('wave', on({ spec: { ...spec, wave: 'w1' } }), accept(0, /published/))
+  compareCut('wave fails', on({ spec: { ...spec, wave: 'w1' }, gh: { labelFails: true } }), accept(0, /published/))
   compare('moved head', on({ rows: [started, { ...measured, head: '0'.repeat(40) }] }), accept(1, /finish-head-moved/))
   compare('unmeasured', on({ rows: [started, { event: 'finish-ready' }] }), accept(1, /carries no measured/))
   compare('not ready', on({ rows: [started, stop()] }), accept(1, /finish-not-ready/))
@@ -279,24 +286,24 @@ if (group === 'report') {
   const guide = join(scratch, 'guide.txt')
   writeFileSync(guide, 'keep going\n')
   const go = (status, pattern) => back(status, pattern, guide)
-  compare('stopped', on(stopped), [go(0, /stop=round-bound findings=\d/)])
+  compareCut('stopped', on(stopped), [go(0, /stop=round-bound findings=\d/)])
   compare('finding tagged for the tech lead', on([...built, ...review('reviewer', 'review', [{ ...finding('T1', 'must-fix'), role: 'tech-lead' }]), stop('round-bound')]), [go(0, /findings=1/)])
-  compare('ready', on([...stopped, { event: 'finish-ready', reviewRounds: 1 }], { files: { ...plan, 'finish-report.json': '{}' } }), [go(0, /stop=round-bound/)])
+  compareCut('ready', on([...stopped, { event: 'finish-ready', reviewRounds: 1 }], { files: { ...plan, 'finish-report.json': '{}' } }), [go(0, /stop=round-bound/)])
   compare('rounds spent', on([...stopped, { event: 'finish-ready', reviewRounds: 3 }]), [go(1, /finish-rounds-spent/)])
   compare('no guidance', on(stopped), [back(1, /cannot read the guidance file/, '/nonexistent')])
   compare('no build', on([started, row(planner), { event: 'stage-start', stage: 'build' }, stop()]), [go(1, /finish-no-build/)])
   compare('published', on([...stopped, pr]), [go(1, /finish-published/)])
   compare('running', on([started], { files: { ...plan, ...live } }), [go(1, /finish-running/)])
   compare('no worktree', on(stopped, { worktree: false }), [go(1, /finish-worktree/)])
-  compare('dead run', on(history, { files: { ...plan, ...died } }), [go(0, /stop=run-died/)])
-  compare('planning', { rows: [started, { event: 'stage-start', stage: 'plan' }, stop('lead-escalated', { stage: 'plan' })] }, [go(0, /stop=lead-escalated/)])
-  compare('committed', on([...stopped.slice(0, -1), { event: 'commit', head: 'HEAD_OID' }, stop()], { git: true }), [go(0, /stop=round-bound/)])
+  compareCut('dead run', on(history, { files: { ...plan, ...died } }), [go(0, /stop=run-died/)])
+  compareCut('planning', { rows: [started, { event: 'stage-start', stage: 'plan' }, stop('lead-escalated', { stage: 'plan' })] }, [go(0, /stop=lead-escalated/)])
+  compareCut('committed', on([...stopped.slice(0, -1), { event: 'commit', head: 'HEAD_OID' }, stop()], { git: true }), [go(0, /stop=round-bound/)])
   compare('moved commit', on([...built, { event: 'commit', head: '0'.repeat(40) }, stop()], { git: true }), [go(1, /finish-committed/)])
   const overlap = [...built, stop('lane-overlap', { observation: { pairs: [{ holder: 'pr:3', path: 'a.txt' }], question: 'merge order?' } })]
   const say = (name, text) => { const path = join(scratch, name); writeFileSync(path, text); return path }
-  compare('overlap chain', on(overlap, { spec: { laneOverlapStop: true } }), [back(0, /stays stopped/, say('chain', 'chain\n')), back(0, /stays stopped/, say('chain', 'chain\n'))])
+  compareCut('overlap chain', on(overlap, { spec: { laneOverlapStop: true } }), [back(0, /stays stopped/, say('chain', 'chain\n')), back(0, /stays stopped/, say('chain', 'chain\n'))])
   compare('overlap unanswered', on(overlap), [go(1, /merge order\?/)])
-  compare('overlap order', on(overlap), [back(0, /stop=lane-overlap/, say('order', 'merge-order: pr:3 lane:lane9\n'))])
+  compareCut('overlap order', on(overlap), [back(0, /stop=lane-overlap/, say('order', 'merge-order: pr:3 lane:lane9\n'))])
   const second = { ...planner, id: 'lane9.planner.2', details: { ...planner.details, subject: 'fix(x): newer' } }
   const newer = { ...plan, 'planner-2.json': JSON.stringify(second) }
   compare('latest plan', on([...stopped.slice(0, -1), row(second), stop()], { files: newer }), [go(0, /stop=round-bound/)])
@@ -448,6 +455,8 @@ if (group === 'report') {
   const staged = git(cwd, 'ls-files', '-v', '--stage')
   const held = `${staged.split('\t')[0]}\n100644 ${createHash('sha256').update('b\n').digest('hex')}\n`
   const checkout = { head: `${own.head}\nrefs/heads/lane9`, paths: [{ path: 'a.txt', held }], unreadable: [] }
+  const journal = join(own.task, 'journal.jsonl')
+  writeFileSync(journal, readFileSync(journal, 'utf8').slice(0, -1))
   writeFileSync(join(own.task, record), JSON.stringify({ version: 1, lane: 'lane9', cwd, checkout }))
   writeFileSync(join(cwd, 'a.txt'), 'drifted\n')
   const drifted = written(own)
@@ -458,6 +467,10 @@ if (group === 'report') {
   const elsewhere = join(own.root, 'elsewhere')
   const resumed = finish(own, 'blood', ['lane9', '--return', guide], { GIT_DIR: elsewhere, GIT_WORK_TREE: elsewhere, GIT_INDEX_FILE: elsewhere })
   assert.equal(resumed.status, 0, resumed.stderr)
+  // The run it started may already have written a row of its own, before or after the decision.
+  const after = readFileSync(journal, 'utf8').trimEnd().split('\n').map((line) => JSON.parse(line))
+  assert.equal(after[built.length].reason, 'paused')
+  assert.equal(after.filter((one) => one.event === 'finish-decision').length, 1)
   const spec = JSON.parse(readFileSync(join(own.task, 'resume.json'), 'utf8'))
   assert.deepEqual(spec.resume, { continuation: join(own.task, record), guidance: 'keep going\n' })
   assert.equal(existsSync(join(own.task, 'finish.json')), false)
@@ -483,11 +496,11 @@ if (group === 'report') {
   const whole = [...build, ...reviews, head, rebased, published, made]
   const on = (rows, gh = {}, more = {}) => ({ rows, files, git: true, gh: { conflicting: 'CONFLICTING', ...gh }, ...more })
   const go = (status, pattern) => [[['lane9', '--rebase'], status, pattern]]
-  compare('published', on(whole), go(0, /rebase=https/))
+  compareCut('published', on(whole), go(0, /rebase=https/))
   compare('unreviewed', on([...build, head, rebased, published, made]), go(0, /rebase=https/))
   compare('row says rebased', on([...build, ...reviews, { ...made, rebased: true, head: 'HEAD_OID', onto: 'ONTO_OID', buildId: 'lane9.builder.1', builderSummary: 'sum', reviewed: true }]), go(0, /rebase=https/))
   compare('awaiting CI', on([...build, ...reviews, head, rebased, published, { ...made, awaitingCi: true }, { event: 'check', check: 'ci', action: 'wait', result: { status: 'green', head: 'HEAD_OID' } }, done]), go(0, /rebase=https/))
-  compare('hand finished', on([...build, { ...pr, actor: 'operator', stage: 'operator' }]), go(0, /rebase=https/))
+  compareCut('hand finished', on([...build, { ...pr, actor: 'operator', stage: 'operator' }]), go(0, /rebase=https/))
   compare('dirty', on(whole, {}, { dirty: true }), go(1, /finish-head-moved/))
   compare('moved', on([...build, head, { ...rebased, outcome: { ...rebased.outcome, head: '1'.repeat(40) } }, { ...published, outcome: { ...published.outcome, head: '1'.repeat(40) } }, made]), go(1, /finish-head-moved/))
   compare('plan gone', on(whole, {}, { files: { 'planner-1.json': files['planner-1.json'] } }), go(1, /finish-premise/))
@@ -509,10 +522,11 @@ if (group === 'report') {
   compare('usage', { rows: [] }, [[['lane9', '--nope'], 2, /usage: crew finish/]])
 } else {
   const abandon = (status, pattern) => [[['lane9', '--abandon'], status, pattern]]
-  compare('stopped', { rows: [started, stop()] }, [...abandon(0, /abandoned/), ...abandon(1, /finish-decided/), [['lane9'], 0, /abandoned/]])
-  compare('ready', { rows: [started, ready] }, [...abandon(0, /abandoned/), ...abandon(1, /finish-decided/)])
+  compareCut('stopped', { rows: [started, stop()] }, [...abandon(0, /abandoned/), ...abandon(1, /finish-decided/), [['lane9'], 0, /abandoned/]])
+  compareCut('ready', { rows: [started, ready] }, [...abandon(0, /abandoned/), ...abandon(1, /finish-decided/)])
   compare('no worktree', { rows: [stop()], worktree: false }, abandon(0, /abandoned/))
-  compare('dead run', { rows: [started], files: died }, abandon(0, /abandoned/))
+  compareCut('dead run', { rows: [started], files: died }, abandon(0, /abandoned/))
+  compareCut('recorded dead run', { rows: [started, stop('run-died', { observation: { pid: dead } })], files: died }, abandon(0, /abandoned/))
   compare('running', { rows: [started], files: live }, abandon(1, /finish-running/))
   compare('never stopped', { rows: [] }, abandon(1, /finish-not-ready/))
   compare('published', { rows: [stop(), pr] }, abandon(1, /finish-published/))

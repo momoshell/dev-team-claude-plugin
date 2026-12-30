@@ -1,7 +1,8 @@
 /// The proof step: `proveTests` of `crew/proof.mjs` and `proofRun` of `crew/loop.mjs`. A named test
 /// is accepted when it is red on the old source and green on the build, or green on the build with
-/// the old source writing no report because its package or test file is absent there. Every side is
-/// measured each time, one command after another.
+/// the old source writing no report because its package or test file is absent there. Commands run one
+/// after another. A lane reuses an old-source result whose key still matches; the build side is
+/// measured each time.
 namespace crew.proof
 
 const DEFAULT_TIMEOUT_MS: u64 = 120000
@@ -39,6 +40,72 @@ pub struct TestRow {
     pub build: Side
     pub proven: bool
     pub reason: str
+    /// Why a reuse was refused, or the result was not kept: Node's `oldSourceReason`.
+    pub old_reason: str = ""
+    /// `not-run` or `reused`; empty leaves it to the old side's reason.
+    pub old_source: str = ""
+    pub measured_by: str = ""
+}
+
+/// An old-source result that may be reused while its key holds. It lives only as long as the run.
+@derive(std.Json)
+pub struct Evidence {
+    key: str
+    state: str
+    reason: str
+    /// Where the Node runner found the test.
+    line: i64
+    column: i64
+    proof_id: str
+}
+
+/// What one row's old-source result depends on. An empty `key` cannot be reused.
+struct Keyed {
+    key: str = ""
+    refused: str = ""
+    args: Vec<str> = []
+    /// The digest of the project's scripts, where a command could reach them.
+    scripts: Option<str> = .None
+}
+
+/// The reuse side of one attempt: what was looked up, found and is to be kept.
+struct Reuse {
+    keys: Vec<Keyed>
+    hits: Vec<Option<Evidence>>
+    fresh: Vec<(u64, Evidence)>
+    proof_id: str
+}
+
+/// One build entry's old-source checkout, prepared beside the builder. An empty `status` ran no build.
+@derive(std.Json)
+pub struct Built {
+    entry: u64
+    tree: crew.calibration.Tree
+    failed_setup: bool = false
+    status: str = ""
+    reason: str = ""
+}
+
+/// The old source's builds on `base`, held until the proof takes them over or they are discarded.
+@derive(std.Json)
+pub struct Prepared {
+    pub base: str
+    built: Vec<Built>
+    /// The `worktree-setup` rows its caller writes.
+    pub setups: Vec<std.json.Value>
+    setup_reason: str
+    stdout: str
+    stderr: str
+    captured: bool
+    base_ns: Option<u64>
+    slept_ns: u64
+    clock_lost: bool
+    /// The digest of the project's scripts before any build ran.
+    scripts: str
+    /// The checkout that owns a command whose cleanup is unproven.
+    unproven_root: str
+    /// Whether only the entries of named tests were built.
+    pub filtered: bool
 }
 
 struct Entry {
@@ -74,10 +141,20 @@ struct State {
     /// The host sleep given back to every command, as `crew.checks.Run` has it.
     slept_ns: u64 = 0
     clock_lost: bool = false
+    /// The report folder of the rows that have no scratch checkout.
+    bare: str = ""
     /// The `worktree-setup` rows, in order.
     setups: Vec<std.json.Value>
     /// Why `worktreeSetup` left a checkout unusable.
     setup_reason: str = ""
+    /// Set while results may be kept: commands in a scratch checkout are checked for paths out of it.
+    project_dir: Option<str> = .None
+    /// The digest of the project's scripts before the prepared builds taken over ran.
+    scripts: str = ""
+    /// The scratch checkouts where a command could name a path no key covers.
+    uncovered: Vec<str> = []
+    /// The old source's test listing did not finish, so its verdict is not kept.
+    unlisted: bool = false
 }
 
 /// One attempt. An empty `reason` is green.
@@ -132,7 +209,7 @@ fn number(n: u64) -> std.json.Value {
     std.json.Value.from_u64(n)
 }
 
-fn timeout_of(spec: std.json.Value) -> u64 {
+pub fn timeout_of(spec: std.json.Value) -> u64 {
     (crew.record_json.integer(at(spec, "proofTimeoutMs")) ?? 120000).to_u64()
 }
 
@@ -277,7 +354,13 @@ needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
 
 /// One measured command of the attempt.
 fn exec(mut st: State, owner: str, dir: str, argv: Vec<str>, timeout_ms: u64, watcher: std.sys.SignalWatcher) -> crew.checks.Run
-needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    if st.project_dir is .Some(project) {
+        let reporter = argv.len() > 2 && argv[1] == "--test" && argv[2].ends_with("/crew/proof-reporter.mjs")
+        if !owner.is_empty() && dir == owner && !reporter && !st.uncovered.contains(owner) && !resolves_inside(owner, project, argv) {
+            st.uncovered.push(owner.clone())
+        }
+    }
     let ran = spawned(mut st, owner, dir, argv, timeout_ms, watcher)
     capture(mut st, ran)
     ran
@@ -285,7 +368,7 @@ needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
 
 /// `exec` with its time added to the old-source or the build side.
 fn timed(mut st: State, old: bool, owner: str, dir: str, argv: Vec<str>, timeout_ms: u64, watcher: std.sys.SignalWatcher) -> crew.checks.Run
-needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     let started = std.sys.Clock.now()
     let ran = exec(mut st, owner, dir, argv, timeout_ms, watcher)
     let spent = std.sys.Clock.now() - started
@@ -504,7 +587,10 @@ needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Sig
     let empty = if report.cases is .Some(cases) { cases.len() == 0 } else { false }
     let listing: Option<crew.checks.Run> = .None
     if (report.xml.is_none() || empty) && !config.entries[k].list.is_empty() {
-        listing = .Some(timed(mut st, old, place.root, dir, entry_words(config.entries[k].list, config, row, place.report), timeout, watcher))
+        let said = timed(mut st, old, place.root, dir, entry_words(config.entries[k].list, config, row, place.report), timeout, watcher)
+        // What the listing would have said is unknown, so no verdict that rests on it is kept.
+        if old && !finished(said) { st.unlisted = true }
+        listing = .Some(said)
     }
     let listed_green = false
     if listing is .Some(said) {
@@ -578,7 +664,7 @@ fn node_hits(events: Vec<std.json.Value>, dir: str, row: TestRow) -> Heard needs
 }
 
 /// The files no entry claims, under Node's own runner: one run per file and side.
-fn node_rows(mut st: State, input: Input, root: str, mut rows: Vec<TestRow>, pending: Vec<u64>, watcher: std.sys.SignalWatcher)
+fn node_rows(mut st: State, input: Input, root: str, mut rows: Vec<TestRow>, pending: Vec<u64>, hits: Vec<Option<Evidence>>, mut kept_at: Vec<(u64, i64, i64)>, watcher: std.sys.SignalWatcher)
 needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     let files: Vec<str> = []
     for i in pending { if !files.contains(rows[i].file) { files.push(rows[i].file.clone()) } }
@@ -587,8 +673,14 @@ needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Sig
         for i in pending { if rows[i].file == file { group.push(i) } }
         let places: Vec<(i64, i64)> = []
         for _ in 0..group.len() * 2 { places.push((-1, -1)) }
+        let measured = false
+        for g in 0..group.len() {
+            if hits[group[g]] is .Some(found) { places[g] = (found.line, found.column) } else { measured = true }
+        }
         for side in 0u64..2 {
             let old = side == 0
+            if old && !measured { continue }
+            let refused = st.unproven
             let dir = if old { "$root" } else { "${input.cwd}" }
             let target = if file.starts_with("-") { "./$file" } else { "$file" }
             let timeout = st.timeout_ms
@@ -600,6 +692,8 @@ needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Sig
             }
             for g in 0..group.len() {
                 let i = group[g]
+                if old && hits[i].is_some() { continue }
+                if old && refused { rows[i].old_source = "not-run" }
                 let got = if !finished(ran) {
                     if rows[i].reason.is_empty() { rows[i].reason = ran.reason.clone() }
                     unmeasured_side(ran.reason)
@@ -621,6 +715,7 @@ needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Sig
             let same = places[g].0 >= 0 && places[g].1 >= 0 && places[g] == places[group.len() + g]
             rows[i].proven = rows[i].base.state == "red" && rows[i].build.state == "green" && same
             rows[i].reason = if rows[i].proven { "" } else if rows[i].base.state != "red" { "proof-not-red-on-base" } else { "proof-not-green" }
+            if hits[i].is_none() { kept_at.push((i, places[g].0, places[g].1)) }
         }
     }
 }
@@ -669,7 +764,7 @@ fn runner(st: State, cwd: str, revision: str) -> crew.calibration.Runner needs {
 
 /// Runs the project's `worktreeSetup` in a checkout. Returns why the checkout is not usable.
 fn set_up(mut st: State, config: Config, root: str, watcher: std.sys.SignalWatcher) -> str
-needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     if config.worktree_setup.is_empty() { return "" }
     let ran = timed(mut st, true, root, root, command_words(config.worktree_setup, config), crew.calibration.Budgets.new().setup_ms, watcher)
     let reason = if ran.status == "green" { "" } else { ran.reason.clone() }
@@ -677,6 +772,10 @@ needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     if ran.status == "green" && !st.unproven { return "" }
     st.setup_reason = if reason.is_empty() { "cleanup-unproven" } else { reason }
     "setup-failed"
+}
+
+fn build_row(k: u64, status: str, reason: str) -> std.json.Value {
+    object([("entry", number(k)), ("status", string(status)), ("reason", if status == "green" { .Null } else { string(reason) })].to_vec())
 }
 
 /// Every scratch checkout this attempt made, and where each entry's rows run.
@@ -715,20 +814,45 @@ fn root_of(built: Vec<(u64, str)>, claim: Option<u64>) -> str {
 }
 
 /// Builds, copies, runs and judges. Returns the attempt's status and reason.
-fn measure(mut st: State, mut scratch: Scratch, input: Input, config: Config, claimed: Vec<Option<u64>>, commit: str, mut rows: Vec<TestRow>, mut builds: Vec<std.json.Value>, watcher: std.sys.SignalWatcher) -> str
+fn measure(mut st: State, mut scratch: Scratch, mut reuse: Reuse, input: Input, config: Config, claimed: Vec<Option<u64>>, commit: str, mut rows: Vec<TestRow>, mut builds: Vec<std.json.Value>, warm: Vec<(u64, str, bool, str, str)>, watcher: std.sys.SignalWatcher) -> str
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
 fails { std.sys.IoError, Unmeasured } {
+    for i in 0..rows.len() {
+        if reuse.hits[i] is .Some(found) {
+            rows[i].base = Side { state: found.state.clone(), reason: found.reason.clone() }
+            rows[i].old_source = "reused"
+            rows[i].measured_by = found.proof_id.clone()
+        }
+    }
+    // The project's scripts as they were before any build ran.
+    let prebuilt: Option<str> = .None
+    if warm.len() > 0 && !st.scripts.is_empty() { prebuilt = .Some(st.scripts.clone()) }
+    for claim in claimed {
+        if claim is .Some(k) && !config.entries[k].build.is_empty() && prebuilt.is_none() { prebuilt = .Some(script_digest(config) ?? "") }
+    }
     // The checkout of each entry that builds, and why one could not be set up.
     let built: Vec<(u64, str)> = []
     let failed_setup: Vec<u64> = []
     for k in 0..config.entries.len() {
-        if config.entries[k].build.is_empty() || !claimed.contains(.Some(k)) { continue }
+        let wanted = false
+        for i in 0..rows.len() { if claimed[i] == .Some(k) && reuse.hits[i].is_none() { wanted = true } }
+        if config.entries[k].build.is_empty() || !wanted { continue }
+        // A prepared entry is not built again, whatever its build came to.
+        let prepared = false
+        for (entry, root, failed, status, why) in warm {
+            if entry != k { continue }
+            prepared = true
+            if failed { failed_setup.push(k) }
+            if !status.is_empty() { builds.push(build_row(k, status, why)) }
+            if status == "green" { built.push((k, root.clone())) }
+        }
+        if prepared { continue }
         if st.unproven || heard(mut st, watcher) { break }
         let tree = checkout_of(mut st, mut scratch.trees, input.cwd, commit, watcher)?
         let root = scratch.trees[tree].root.clone()
         let runnable = false
         for i in 0..rows.len() {
-            if claimed[i] == .Some(k) && path_reason(input, root, rows[i], true).is_empty() { runnable = true }
+            if claimed[i] == .Some(k) && reuse.hits[i].is_none() && path_reason(input, root, rows[i], true).is_empty() { runnable = true }
         }
         // With no runnable test there is nothing to build for; the rows are refused below.
         if runnable {
@@ -739,29 +863,53 @@ fails { std.sys.IoError, Unmeasured } {
             let timeout = st.timeout_ms
             let ran = timed(mut st, true, root, root, command_words(config.entries[k].build, config), timeout, watcher)
             let status = if finished(ran) { ran.status.clone() } else { "unmeasured" }
-            builds.push(object([("entry", number(k)), ("status", string(status)), ("reason", if status == "green" { .Null } else { string(ran.reason) })].to_vec()))
+            builds.push(build_row(k, status, ran.reason))
             if status != "green" || st.unproven { continue }
         }
         built.push((k, root))
     }
     if st.unproven { return "cleanup-unproven" }
+    // As Node's `rowHomes`: a build entry with no miss has no checkout, and its rows' files stay out
+    // of the shared one.
+    let homeless: Vec<bool> = []
+    for i in 0..rows.len() {
+        let none = false
+        if claimed[i] is .Some(k) && !config.entries[k].build.is_empty() {
+            none = true
+            for j in 0..rows.len() { if claimed[j] == .Some(k) && reuse.hits[j].is_none() { none = false } }
+        }
+        homeless.push(none)
+    }
     let fallback = ""
     let complete = true
-    for claim in claimed { if root_of(built, claim).is_empty() { complete = false } }
+    for i in 0..rows.len() { if reuse.hits[i].is_none() && root_of(built, claimed[i]).is_empty() { complete = false } }
     if !complete {
         let tree = checkout_of(mut st, mut scratch.trees, input.cwd, commit, watcher)?
         fallback = scratch.trees[tree].root.clone()
         // A build that failed sends every row to the one plain checkout.
+        let missed = false
         for i in 0..rows.len() {
-            if claimed[i] is .Some(k) && !config.entries[k].build.is_empty() && root_of(built, claimed[i]).is_empty()
+            if reuse.hits[i].is_none() && claimed[i] is .Some(k) && !config.entries[k].build.is_empty() && root_of(built, claimed[i]).is_empty()
                 && path_reason(input, fallback, rows[i], true).is_empty() {
-                built = []
+                missed = true
+            }
+        }
+        if missed {
+            built = []
+            // No reused result there was measured beside these files: measure those rows again.
+            for i in 0..rows.len() {
+                if reuse.hits[i].is_none() || homeless[i] { continue }
+                reuse.hits[i] = .None
+                rows[i].base = unmeasured_side("not-run")
+                rows[i].old_source = ""
+                rows[i].measured_by = ""
+                if rows[i].old_reason.is_empty() { rows[i].old_reason = "prebuild-failed" }
             }
         }
         let needs_setup = false
         let failed = false
         for i in 0..rows.len() {
-            if root_of(built, claimed[i]).is_empty() && path_reason(input, fallback, rows[i], claimed[i].is_some()).is_empty() {
+            if !homeless[i] && root_of(built, claimed[i]).is_empty() && path_reason(input, fallback, rows[i], claimed[i].is_some()).is_empty() {
                 needs_setup = true
                 if claimed[i] is .Some(k) && failed_setup.contains(k) { failed = true }
             }
@@ -773,8 +921,14 @@ fails { std.sys.IoError, Unmeasured } {
     let entry_setups: Vec<(u64, str)> = []
     for i in 0..rows.len() {
         let own = root_of(built, claimed[i])
-        let home = if own.is_empty() { fallback.clone() } else { own }
+        let home = if homeless[i] { "" } else if own.is_empty() { fallback.clone() } else { own }
         homes.push(home.clone())
+        // A reused row with no checkout of its own runs its build side only; its path is still
+        // checked, against the lane's checkout.
+        if home.is_empty() {
+            rows[i].reason = path_reason(input, input.cwd, rows[i], claimed[i].is_some())
+            continue
+        }
         rows[i].reason = path_reason(input, home, rows[i], claimed[i].is_some())
         if !rows[i].reason.is_empty() { continue }
         if claimed[i] is .Some(k) && !config.entries[k].setup.is_empty() {
@@ -791,6 +945,8 @@ fails { std.sys.IoError, Unmeasured } {
         if ran.status != "green" { return if ran.status == "red" { "setup-failed" } else { ran.reason.clone() } }
     }
     let plain: Vec<u64> = []
+    // The rows measured on the old source that may be kept, with where the Node runner found them.
+    let kept_at: Vec<(u64, i64, i64)> = []
     for i in 0..rows.len() {
         if !rows[i].reason.is_empty() { continue }
         let .Some(k) = claimed[i] else {
@@ -801,19 +957,33 @@ fails { std.sys.IoError, Unmeasured } {
         let mine: Vec<str> = []
         for (root, path) in copied { if root == home { mine.push(path.clone()) } }
         let tmp = std.path.parent(home) ?? home.clone()
+        if home.is_empty() {
+            if st.bare.is_empty() {
+                let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/crew-proof-reports-${random_hex(8)}"
+                std.sys.Fs.make_dir_all(dir)?
+                st.bare = dir
+            }
+            tmp = st.bare.clone()
+        }
         for side in 0u64..2 {
             let old = side == 0
+            if old && reuse.hits[i].is_some() { continue }
+            if old && st.unproven { rows[i].old_source = "not-run" }
+            st.unlisted = false
             let place = Place { root: home.clone(), report: "$tmp/report-$i-$side.xml", copied: mine.clone() }
             let (got, cut_short) = runner_side(mut st, old, input, config, k, rows[i], place, commit, watcher)
             // A command that did not finish is the row's own failure.
             if rows[i].reason.is_empty() { rows[i].reason = cut_short }
             if old { rows[i].base = got } else { rows[i].build = got }
+            if old && !st.unlisted { kept_at.push((i, -1, -1)) }
         }
         if !rows[i].reason.is_empty() { continue }
         rows[i].proven = old_proved(rows[i].base) && rows[i].build.state == "green"
         rows[i].reason = if rows[i].proven { "" } else if !old_proved(rows[i].base) { "proof-not-red-on-base" } else { "proof-not-green" }
     }
-    node_rows(mut st, input, fallback, mut rows, plain, watcher)
+    node_rows(mut st, input, fallback, mut rows, plain, reuse.hits, mut kept_at, watcher)
+    remember(mut st, mut reuse, input, config, claimed, commit, mut rows, homes, fallback, prebuilt, kept_at)
+    if !st.bare.is_empty() && !st.unproven { let _ = try std.sys.Fs.remove_tree(st.bare) }
     if st.unproven { return "cleanup-unproven" }
     for row in rows { if !row.proven { return "proof-unproven" } }
     ""
@@ -842,17 +1012,579 @@ fn tests_of(tests: Vec<std.json.Value>) -> Vec<TestRow> fails { Unmeasured } {
     out
 }
 
-/// One attempt at `input`, with `timeout_ms` for each command. The scratch checkouts are gone when
-/// it returns, or their path is in `kept`.
-pub fn prove(input: Input, timeout_ms: u64) -> Attempt
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
-fails { std.sys.IoError } {
+/// Takes what still matches the bytes it was looked up with. `prove_keeping` keeps it once the attempt
+/// is over.
+fn remember(mut st: State, mut reuse: Reuse, input: Input, config: Config, claimed: Vec<Option<u64>>, commit: str, mut rows: Vec<TestRow>, homes: Vec<str>, fallback: str, prebuilt: Option<str>, kept_at: Vec<(u64, i64, i64)>)
+needs { std.sys.Fs } {
+    // A build entry's row in the shared checkout put files there that its key does not account for.
+    let degraded = false
+    for i in 0..homes.len() {
+        if !fallback.is_empty() && homes[i] == fallback && claimed[i] is .Some(k) && !config.entries[k].build.is_empty() { degraded = true }
+    }
+    let now: Option<Vec<Keyed>> = .None
+    for (i, line, column) in kept_at {
+        if reuse.keys[i].key.is_empty() || homes[i].is_empty() || !old_proved(rows[i].base) { continue }
+        if now.is_none() { now = .Some(evidence_keys(input, config, claimed, commit, rows)) }
+        let same = false
+        let refused = ""
+        if now is .Some(again) {
+            same = again[i].key == reuse.keys[i].key
+            refused = again[i].refused.clone()
+        }
+        let why = if !same {
+            refused
+        } else if degraded && homes[i] == fallback {
+            "prebuild-failed"
+        } else if reuse.keys[i].scripts is .Some(used) && prebuilt is .Some(before) && before != used {
+            "prebuild-scripts-changed"
+        } else if st.uncovered.contains(homes[i]) || !resolves_inside(homes[i], config.project_dir, reuse.keys[i].args) {
+            "path-not-covered"
+        } else {
+            ""
+        }
+        if !why.is_empty() {
+            if rows[i].old_reason.is_empty() { rows[i].old_reason = why }
+        } else if same {
+            reuse.fresh.push((i, Evidence { key: reuse.keys[i].key.clone(), state: rows[i].base.state.clone(), reason: rows[i].base.reason.clone(), line, column, proof_id: reuse.proof_id.clone() }))
+        }
+    }
+}
+
+/// Stand-ins for the two arguments only the run knows. No real argument holds NUL.
+const PROJECT_MARK: str = "\u{0}\u{1}"
+const REPORT_MARK: str = "\u{0}\u{2}"
+/// Each name costs a filesystem probe, so both the names of one argument and one check's lookups are limited.
+const MAX_PATH_NAMES: u64 = 10000
+
+/// Whether `c` continues a path name. Whitespace does: inside an argument it is only data.
+fn name_char(c: u32) -> bool {
+    (c < 0xd800 && std.text.is_alphanumeric(std.text.Char(c))) || c == '_' || c == '.' || c == '-' || c == ' ' || (c >= 9 && c <= 13)
+}
+
+fn chars_of(said: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in said.chars() {
+        let u: u32 = c
+        out.push(u)
+    }
+    out
+}
+
+/// Node's `UNCOVERED`: an expanded argument that cannot be shown to stay inside the checkout or
+/// projectDir. A letter `is_alphanumeric` does not know only refuses more.
+fn uncovered(arg: str) -> bool {
+    let all = chars_of(arg)
+    let n = all.len()
+    for i in 0..n {
+        let c = all[i]
+        let project = c == 0 && i + 1 < n && all[i + 1] == 1
+        if c == '/' {
+            let continues = i > 0 && (name_char(all[i - 1]) || all[i - 1] == ')' || all[i - 1] == ']'
+                || (i > 1 && all[i - 2] == 0 && (all[i - 1] == 1 || all[i - 1] == 2)))
+            if !continues { return true }
+        }
+        // An option word running into a path.
+        if i == 0 && c == '-' {
+            let j: u64 = 1
+            while j < n && name_char(all[j]) { j += 1 }
+            if j < n && all[j] == '/' { return true }
+        }
+        // A `..` segment, or `~`.
+        let start = i == 0 || !name_char(all[i - 1])
+        if start && c == '~' { return true }
+        if start && c == '.' && i + 1 < n && all[i + 1] == '.' && (i + 2 >= n || !name_char(all[i + 2])) { return true }
+        if project {
+            if i + 2 < n && all[i + 2] != '/' { return true }
+            let letter = i == 2 && all[0] == '-' && ((all[1] >= 'a' && all[1] <= 'z') || (all[1] >= 'A' && all[1] <= 'Z'))
+            let marked = i > 0 && (all[i - 1] == '=' || all[i - 1] == ':' || all[i - 1] == ',' || all[i - 1] == '\'' || all[i - 1] == '"')
+            if i > 0 && !letter && !marked { return true }
+        }
+    }
+    false
+}
+
+/// Whether a path can start after `before`, with or without a leading `./`.
+fn path_start(before: str) -> bool {
+    let all = chars_of(before)
+    let n = all.len()
+    if n == 0 || (!name_char(all[n - 1]) && all[n - 1] != '/') { return true }
+    before.ends_with("./") && (n == 2 || (!name_char(all[n - 3]) && all[n - 3] != '/'))
+}
+
+fn before_name(rest: str) -> bool {
+    for c in rest.chars() {
+        let u: u32 = c
+        return name_char(u)
+    }
+    false
+}
+
+/// Whether an argument spells a link's path, or a path through it. A link whose name is not ASCII
+/// counts as named by every argument: crew cannot normalize the two spellings here.
+fn names_link(arg: str, link: str) -> bool {
+    if link.len() != chars_of(link).len() { return true }
+    let said = crew.onboard_record.lower(arg)
+    while said.contains("/./") { said = said.replace("/./", "/") }
+    for i in 0..said.len() {
+        if !said.is_char_boundary(i) || !said[i..said.len()].starts_with(link) { continue }
+        if (said.starts_with("-") || path_start(said[0..i].clone())) && !before_name(said[i + link.len()..said.len()].clone()) { return true }
+    }
+    false
+}
+
+/// Node's `resolvesInside`: every path an argument can name resolves, in the checkout, inside it or
+/// projectDir. A link setup installed is in no commit, and elsewhere no key holds the bytes.
+fn resolves_inside(root: str, project_dir: str, args: Vec<str>) -> bool needs { std.sys.Fs } {
+    let dirs: Vec<str> = []
+    for dir in [root.clone(), project_dir.clone()] {
+        if dir.is_empty() { continue }
+        if (try crew.lane_core.real(dir)) is .Ok(found) { dirs.push(found.clone()) }
+    }
+    let seen: std.Set<str> = std.Set.new()
+    let names: Vec<str> = []
+    for arg in args {
+        let starts: Vec<u64> = []
+        let ends: Vec<u64> = []
+        for i in 0..arg.len() + 1 {
+            if !arg.is_char_boundary(i) { continue }
+            if arg.starts_with("-") || path_start(arg[0..i].clone()) { starts.push(i) }
+            if !before_name(arg[i..arg.len()].clone()) { ends.push(i) }
+        }
+        if starts.len() * ends.len() > MAX_PATH_NAMES { return false }
+        for start in starts {
+            for end in ends {
+                if end <= start { continue }
+                let path = arg[start..end].clone()
+                // Absolute and marked paths are the argument check's to judge.
+                if !path.starts_with("/") && !path.contains("\u{0}") && seen.insert(path.clone()) { names.push(path) }
+            }
+        }
+    }
+    // A directory named from another one counts too, so the list grows while it is walked.
+    let from: Vec<str> = [root.clone()].to_vec()
+    let lookups: u64 = 0
+    let next: u64 = 0
+    while next < from.len() {
+        let base = from[next].clone()
+        next += 1
+        for name in names {
+            lookups += 1
+            if lookups > MAX_PATH_NAMES { return false }
+            let path = std.path.normalize("$base/$name")
+            if !inside(dirs, path) { return false }
+            if (try std.sys.Fs.stat(path)) is .Ok(seen_at) && seen_at.kind is .Dir && (try crew.lane_core.real(path)) is .Ok(found) {
+                if !from.contains(found) { from.push(found.clone()) }
+            }
+        }
+    }
+    true
+}
+
+fn inside(dirs: Vec<str>, path: str) -> bool needs { std.sys.Fs } {
+    if (try crew.lane_core.real(path)) is .Ok(target) {
+        for dir in dirs { if target == dir || target.starts_with("$dir/") { return true } }
+    }
+    // Unresolved is fine only when there is no link to follow.
+    try { !(std.sys.Fs.lstat(path)?.kind is .Symlink) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => true,
+        std.sys.IoError { kind: .NotDir, .. } => true,
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// The permission bits too: the copy into a checkout and the commands run there both see them.
+fn file_digest(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mode = std.sys.Fs.stat(path)?.mode & 0o7777u16
+    "$mode:${std.enc.hex_32(std.crypto.sha256(std.sys.Fs.read(path)?.view_of()))}"
+}
+
+/// crew writes these into projectDir itself: its CI history, not project scripts.
+fn crew_record(name: str) -> bool {
+    name == "ci-learning.json" || name == "ci-learning.claim" || name == "ci-learning.reclaim"
+        || (name.starts_with(".ci-learning.json.") && name.ends_with(".tmp") && name.len() > 22)
+}
+
+/// Every file under `dir`, as `name\0digest`. A link or other non-file fails.
+fn scripts_under(dir: str, prefix: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, Unmeasured } {
+    for entry in std.sys.Fs.list(dir)? {
+        let path = "$dir/${entry.name}"
+        let name = "$prefix${entry.name}"
+        if entry.kind is .Dir {
+            scripts_under(path, "$name/", mut out)?
+        } else if !crew_record(name) {
+            if !(entry.kind is .File) { fail Unmeasured { reason: "not a regular file" } }
+            out.push("$name\u{0}${file_digest(path)?}")
+        }
+    }
+}
+
+/// The digest of the project's scripts, "none" without a projectDir; `.None` when unreadable.
+fn script_digest(config: Config) -> Option<str> needs { std.sys.Fs } {
+    if !config.has_project_dir { return .Some("none") }
+    let files: Vec<str> = []
+    try { scripts_under(config.project_dir, "", mut files)? } catch {
+        std.sys.IoError { .. } => return .None,
+        Unmeasured { .. } => return .None,
+    }
+    files.sort()
+    .Some(std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(files)).view_of())))
+}
+
+fn sorted_unique(all: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for one in all { if !out.contains(one) { out.push(one.clone()) } }
+    out.sort()
+    out
+}
+
+fn scripts_key(scripts: Option<str>) -> str {
+    if scripts is .Some(digest) { return digest.clone() }
+    ""
+}
+
+/// Node's `evidenceKeys`: everything each test's old-source result depends on by name. When that cannot
+/// be read or covered there is no key, so the row is measured, and `refused` says why.
+fn evidence_keys(input: Input, config: Config, claimed: Vec<Option<u64>>, commit: str, rows: Vec<TestRow>) -> Vec<Keyed>
+needs { std.sys.Fs } {
+    // A build entry has its own old-source checkout (group); every other row shares -1. -2 is in none.
+    let groups: Vec<i64> = []
+    let files: Vec<Vec<str>> = []
+    let out: Vec<Keyed> = []
+    let unreadable: Vec<i64> = []
+    for i in 0..rows.len() {
+        let group: i64 = -1
+        if claimed[i] is .Some(k) && !config.entries[k].build.is_empty() { group = k.to_i64() }
+        let one = Keyed {}
+        let mine: Vec<str> = []
+        if !path_reason(input, input.cwd, rows[i], claimed[i].is_some()).is_empty() {
+            group = -2
+        } else if !crew.published_points.valid_oid(commit) {
+            group = -2
+            one.refused = "base-unresolved"
+        } else {
+            try {
+                for path in rows[i].paths { mine.push("$path\u{0}${file_digest("${input.cwd}/$path")?}") }
+            } catch {
+                std.sys.IoError { .. } => {
+                    one.refused = "inputs-unreadable"
+                    unreadable.push(group)
+                },
+            }
+        }
+        groups.push(group)
+        files.push(mine)
+        out.push(one)
+    }
+    // Read once, and only for a row that has a command to run.
+    let scripts: Option<Option<str>> = .None
+    for i in 0..rows.len() {
+        // An unreadable row may still be copied later, so no key can say what its checkout holds.
+        if unreadable.contains(groups[i]) {
+            out[i].refused = "inputs-unreadable"
+            continue
+        }
+        if groups[i] == -2 || !out[i].refused.is_empty() { continue }
+        let overlay: Vec<str> = []
+        let setups: Vec<str> = []
+        for j in 0..rows.len() {
+            if groups[j] != groups[i] || !out[j].refused.is_empty() && out[j].refused == "base-unresolved" { continue }
+            for one in files[j] { overlay.push(one.clone()) }
+            if claimed[j] is .Some(k) && !config.entries[k].setup.is_empty() { setups.push(config.entries[k].setup.clone()) }
+        }
+        let shared_setups = sorted_unique(setups)
+        let plain: Vec<str> = []
+        if !config.worktree_setup.is_empty() { plain.push(config.worktree_setup.clone()) }
+        for one in shared_setups { plain.push(one.clone()) }
+        let templated: Vec<str> = []
+        let entry: Vec<str> = []
+        if claimed[i] is .Some(k) {
+            let e = config.entries[k]
+            if !e.build.is_empty() { plain.push(e.build.clone()) }
+            templated.push(e.run.clone())
+            if !e.list.is_empty() { templated.push(e.list.clone()) }
+            entry = [e.pattern.clone(), e.run.clone(), e.setup.clone(), e.build.clone(), e.list.clone(), e.manifest.clone(), "${e.new_test_file}"].to_vec()
+        }
+        // A shell expands these into paths the arguments do not show.
+        let expands = false
+        for one in plain { if one.contains("$") || one.contains("`") { expands = true } }
+        for one in templated { if one.contains("$") || one.contains("`") { expands = true } }
+        if expands {
+            out[i].refused = "command-expands"
+            continue
+        }
+        // Each argument as the real run expands it.
+        let place = Config { entries: [], worktree_setup: "", project_dir: PROJECT_MARK, has_project_dir: config.has_project_dir }
+        let args: Vec<str> = []
+        for one in plain { for word in command_words(one, place) { args.push(word.clone()) } }
+        for one in templated { for word in entry_words(one, place, rows[i], REPORT_MARK) { args.push(word.clone()) } }
+        let bad = false
+        for one in args { if uncovered(one) { bad = true } }
+        if bad {
+            out[i].refused = "path-not-covered"
+            continue
+        }
+        // With no command of the project's to run, nothing under projectDir can reach the result.
+        if plain.len() + templated.len() > 0 {
+            if scripts.is_none() { scripts = .Some(script_digest(config)) }
+            if scripts is .Some(read) {
+                let .Some(digest) = read else {
+                    out[i].refused = "project-dir-unreadable"
+                    continue
+                }
+                out[i].scripts = .Some(digest.clone())
+            }
+        }
+        let parts: Vec<str> = [commit.clone(), rows[i].file.clone(), rows[i].title.clone(), std.json.encode(files[i]), std.json.encode(sorted_unique(overlay)), std.json.encode(shared_setups), std.json.encode(entry), config.worktree_setup.clone(), "${config.has_project_dir}", config.project_dir.clone(), scripts_key(out[i].scripts)].to_vec()
+        out[i].key = std.json.encode(parts)
+        out[i].args = args
+    }
+    out
+}
+
+/// The paths of the commit's tracked links, `.None` when they cannot be listed.
+fn tracked_links(mut st: State, cwd: str, commit: str, watcher: std.sys.SignalWatcher) -> Option<Vec<str>>
+needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let timeout = st.timeout_ms
+    // The listing names every file of the commit, so it stays out of the captured output.
+    let ran = spawned(mut st, "", cwd, ["git", "--no-replace-objects", "ls-tree", "-r", "--full-tree", "-z", commit.clone()].to_vec(), timeout, watcher)
+    if ran.status != "green" { return .None }
+    let out: Vec<str> = []
+    for line in ran.stdout.split("\u{0}") {
+        if !line.starts_with("120000 ") { continue }
+        try { out.push(crew.onboard_record.lower(line[line.find("\t")? + 1..line.len()].clone())) } catch { NotFound => return .None }
+    }
+    .Some(out)
+}
+
+/// Node's `reusableEvidence`: the one hit classifier.
+fn reusable(mut st: State, mut reuse: Reuse, cache: Vec<Evidence>, input: Input, config: Config, claimed: Vec<Option<u64>>, commit: str, rows: Vec<TestRow>, watcher: std.sys.SignalWatcher)
+needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let listed: Option<Option<Vec<str>>> = .None
+    for i in 0..rows.len() {
+        let found: Option<Evidence> = .None
+        for one in cache {
+            if !reuse.keys[i].key.is_empty() && one.key == reuse.keys[i].key {
+                found = .Some(Evidence { key: one.key.clone(), state: one.state.clone(), reason: one.reason.clone(), line: one.line, column: one.column, proof_id: one.proof_id.clone() })
+            }
+        }
+        let .Some(hit) = found else { continue }
+        if listed.is_none() { listed = .Some(tracked_links(mut st, input.cwd, commit, watcher)) }
+        if listed is .Some(links) {
+            if links is .Some(all) {
+                for arg in reuse.keys[i].args {
+                    for link in all { if names_link(arg, link) { reuse.keys[i].refused = "tracked-link" } }
+                }
+            } else {
+                reuse.keys[i].refused = "links-unlisted"
+            }
+        }
+        if !reuse.keys[i].refused.is_empty() { continue }
+        // A manifest added since the measurement can change which one the absence is about.
+        let confirmed = if hit.reason == "base-package-absent" {
+            claimed[i] is .Some(k) && package_absent(mut st, input, commit, rows[i].file, config.entries[k].manifest, watcher)
+        } else if hit.reason == "base-test-absent" {
+            commit_absent(mut st, input, commit, rows[i].file, watcher)
+        } else {
+            true
+        }
+        if !confirmed {
+            reuse.keys[i].refused = "absence-unconfirmed"
+            continue
+        }
+        reuse.hits[i] = .Some(hit)
+    }
+}
+
+fn state(input: Input, timeout_ms: u64) -> State needs { std.sys.Env } {
     let env: Vec<str> = []
     for entry in crew.checks.clean_env() {
         if !entry.starts_with("CREW_LANE=") { env.push(entry.clone()) }
     }
     env.push("CREW_LANE=${text(input.spec, "id")}")
-    let st = State { env, timeout_ms, setups: [] }
+    State { env, timeout_ms, setups: [] }
+}
+
+/// Whether the project has a proof entry with a `build`, so there is something to prepare.
+pub fn prebuilds(spec: std.json.Value) -> bool {
+    try {
+        for entry in config(spec)?.entries { if !entry.build.is_empty() { return true } }
+        false
+    } catch { Unmeasured { .. } => false }
+}
+
+/// Whether `cache` holds an old-source result measured on `base`.
+pub fn measured_on(cache: Vec<Evidence>, base: str) -> bool {
+    for one in cache { if one.key.starts_with("[\"$base\"") { return true } }
+    false
+}
+
+/// The entries with a `build` that claim a test of `input` with no reusable result in `cache`: every
+/// entry with a `build` when that cannot be told.
+pub fn missing_builds(input: Input, timeout_ms: u64, cache: Vec<Evidence>) -> Vec<u64>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals } {
+    let out: Vec<u64> = []
+    try {
+        let found = config(input.spec)?
+        try {
+            let st = state(input, timeout_ms)
+            let watcher = crew.child.stop_signals()?
+            try {
+                let rows = tests_of(input.tests)?
+                let claimed = claims(mut st, found, rows, watcher)?
+                let reuse = Reuse { keys: evidence_keys(input, found, claimed, input.base, rows), hits: [], fresh: [], proof_id: "" }
+                for _ in 0..rows.len() { reuse.hits.push(.None) }
+                st.project_dir = .Some(found.project_dir.clone())
+                reusable(mut st, mut reuse, cache, input, found, claimed, input.base, rows, watcher)
+                for i in 0..rows.len() {
+                    if reuse.hits[i].is_none() && claimed[i] is .Some(k) && !found.entries[k].build.is_empty() && !out.contains(k) { out.push(k) }
+                }
+            } catch {
+                Unmeasured { .. } => out = all_builds(found),
+            }
+            std.sys.Signals.close(move watcher)?
+        } catch { std.sys.IoError { .. } => out = all_builds(found) }
+    } catch { Unmeasured { .. } => out = [] }
+    out
+}
+
+fn all_builds(found: Config) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in 0..found.entries.len() { if !found.entries[k].build.is_empty() { out.push(k) } }
+    out
+}
+
+/// The entry that claims each row's file.
+fn claims(mut st: State, found: Config, rows: Vec<TestRow>, watcher: std.sys.SignalWatcher) -> Vec<Option<u64>>
+needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { Unmeasured } {
+    let claimed: Vec<Option<u64>> = []
+    for row in rows {
+        let claim: Option<u64> = .None
+        for k in 0..found.entries.len() {
+            if matches(mut st, found.entries[k].pattern, row.file, watcher)? {
+                claim = .Some(k)
+                break
+            }
+        }
+        claimed.push(claim)
+    }
+    claimed
+}
+
+/// Node's `prepareBaseProof`: builds the old source of every entry with a `build`, or of those in
+/// `only`, one after the other, until a stop or a cancel is heard.
+pub fn prepare(input: Input, timeout_ms: u64, only: Option<Vec<u64>>) -> Prepared
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals } {
+    let st = state(input, timeout_ms)
+    let trees: Vec<crew.calibration.Tree> = []
+    // What each tree's entry came to, in the order of `trees`.
+    let made: Vec<(u64, bool, str, str)> = []
+    let scripts = ""
+    try {
+        let watcher = crew.child.stop_signals()?
+        try {
+            let found = config(input.spec)?
+            if crew.published_points.valid_oid(input.base) {
+                for k in 0..found.entries.len() {
+                    if only is .Some(named) && !named.contains(k) { continue }
+                    if found.entries[k].build.is_empty() || st.unproven || heard(mut st, watcher) { continue }
+                    if scripts.is_empty() { scripts = script_digest(found) ?? "" }
+                    let failed_setup = false
+                    let status = ""
+                    let reason = ""
+                    try {
+                        let tree = checkout_of(mut st, mut trees, input.cwd, input.base, watcher)?
+                        let root = trees[tree].root.clone()
+                        if !set_up(mut st, found, root, watcher).is_empty() {
+                            failed_setup = true
+                        } else {
+                            let ran = timed(mut st, true, root, root, command_words(found.entries[k].build, found), timeout_ms, watcher)
+                            status = if finished(ran) { ran.status.clone() } else { "unmeasured" }
+                            reason = ran.reason.clone()
+                        }
+                    } catch {
+                        // The entry has no build: the proof measures its rows in the plain checkout.
+                        Unmeasured { reason: why } => reason = why.clone(),
+                        std.sys.IoError { .. } => reason = "runner-threw",
+                    }
+                    while made.len() < trees.len() { made.push((k, failed_setup, status.clone(), reason.clone())) }
+                }
+            }
+        } catch { Unmeasured { .. } => scripts = "" }
+        std.sys.Signals.close(move watcher)?
+    } catch { std.sys.IoError { .. } => scripts = "" }
+    let built: Vec<Built> = []
+    while (try trees.pop()) is .Ok(tree) {
+        let (entry, failed_setup, status, reason) = made[trees.len()].clone()
+        if st.unproven && tree.root == st.unproven_root { tree.keep = true }
+        built.push(Built { entry, tree, failed_setup, status, reason })
+    }
+    built.reverse()
+    Prepared {
+        base: input.base.clone(), built, setups: st.setups.map({ v => v.clone() }), setup_reason: st.setup_reason.clone(), stdout: st.stdout.clone(),
+        stderr: st.stderr.clone(), captured: st.captured, base_ns: st.base_ns, slept_ns: st.slept_ns, clock_lost: st.clock_lost, scripts,
+        unproven_root: if st.unproven { st.unproven_root.clone() } else { "" },
+        filtered: only.is_some(),
+    }
+}
+
+/// Moves what `prepared` holds into `trees`, which dispose of it. On `commit`, the builds a row still
+/// needs are the proof's own: their output, time and state join the attempt. Returns those builds as
+/// entry, root, whether its setup failed, build status and reason.
+fn take_over(mut st: State, mut trees: Vec<crew.calibration.Tree>, mut prepared: Vec<Prepared>, commit: str, hits: Vec<Option<Evidence>>) -> Vec<(u64, str, bool, str, str)> {
+    let out: Vec<(u64, str, bool, str, str)> = []
+    while (try prepared.pop()) is .Ok(warm) {
+        let Prepared { base, built, setup_reason, stdout, stderr, captured, base_ns, slept_ns, clock_lost, unproven_root, scripts, setups: _, filtered: _ } = warm
+        let missed = false
+        for hit in hits { if hit.is_none() { missed = true } }
+        let used = base == commit && missed
+        if used {
+            st.scripts = scripts
+            st.stdout = "$stdout${st.stdout}"
+            st.stderr = "$stderr${st.stderr}"
+            st.captured = st.captured || captured
+            if base_ns is .Some(spent) { st.base_ns = .Some((st.base_ns ?? 0) + spent) }
+            st.slept_ns += slept_ns
+            st.clock_lost = st.clock_lost || clock_lost
+            if st.setup_reason.is_empty() { st.setup_reason = setup_reason }
+            if !unproven_root.is_empty() {
+                st.unproven = true
+                st.unproven_root = unproven_root
+            }
+        }
+        while (try built.pop()) is .Ok(one) {
+            let Built { entry, tree, failed_setup, status, reason } = one
+            if used { out.push((entry, tree.root.clone(), failed_setup, status, reason)) }
+            trees.push(tree)
+        }
+    }
+    out
+}
+
+/// Drops the prepared checkouts. Returns why one is still there and its path.
+pub fn discard(mut prepared: Vec<Prepared>, input: Input) -> Option<(str, str)>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals } {
+    if prepared.len() == 0 { return .None }
+    let st = state(input, timeout_of(input.spec))
+    let trees: Vec<crew.calibration.Tree> = []
+    let _ = take_over(mut st, mut trees, mut prepared, "", [])
+    let r = runner(st, input.cwd, input.base)
+    try {
+        let watcher = crew.child.stop_signals()?
+        let left = dispose_all(mut st, mut trees, r, watcher)
+        std.sys.Signals.close(move watcher)?
+        left
+    } catch { std.sys.IoError { .. } => .Some(("cleanup could not be started", trees[0].root.clone())) }
+}
+
+/// One attempt at `input`, with `timeout_ms` for each command. The scratch checkouts are gone when it
+/// returns, or their path is in `kept`. It reuses the old-source results in `cache` and keeps this
+/// attempt's under `proof_id`.
+pub fn prove_keeping(input: Input, timeout_ms: u64, proof_id: str, mut cache: Vec<Evidence>, mut prepared: Vec<Prepared>) -> Attempt
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
+fails { std.sys.IoError } {
+    let reuse = Reuse { keys: [], hits: [], fresh: [], proof_id: proof_id.clone() }
+    let st = state(input, timeout_ms)
     let rows: Vec<TestRow> = []
     let builds: Vec<std.json.Value> = []
     let scratch = Scratch { trees: [] }
@@ -863,24 +1595,20 @@ fails { std.sys.IoError } {
         let found = config(input.spec)?
         if input.cwd.is_empty() || input.base.is_empty() || input.base.starts_with("-") { fail Unmeasured { reason: "invalid-input" } }
         rows = tests_of(input.tests)?
-        let claimed: Vec<Option<u64>> = []
-        for row in rows {
-            let claim: Option<u64> = .None
-            for k in 0..found.entries.len() {
-                if matches(mut st, found.entries[k].pattern, row.file, watcher)? {
-                    claim = .Some(k)
-                    break
-                }
-            }
-            claimed.push(claim)
-        }
+        let claimed = claims(mut st, found, rows, watcher)?
         // Resolving the revision is no part of the measured output.
         let commit = input.base.clone()
         if !crew.published_points.valid_oid(commit) {
             let resolved = spawned(mut st, "", input.cwd, ["git", "--no-replace-objects", "rev-parse", "--verify", "--end-of-options", "${input.base}^{commit}"].to_vec(), timeout_ms, watcher)
             if resolved.status == "green" { commit = resolved.stdout.trim().clone() }
         }
-        reason = measure(mut st, mut scratch, input, found, claimed, commit, mut rows, mut builds, watcher)?
+        st.project_dir = .Some(found.project_dir.clone())
+        reuse.keys = evidence_keys(input, found, claimed, commit, rows)
+        for _ in 0..rows.len() { reuse.hits.push(.None) }
+        reusable(mut st, mut reuse, cache, input, found, claimed, commit, rows, watcher)
+        for i in 0..rows.len() { rows[i].old_reason = reuse.keys[i].refused.clone() }
+        let warm = take_over(mut st, mut scratch.trees, mut prepared, commit, reuse.hits)
+        reason = measure(mut st, mut scratch, mut reuse, input, found, claimed, commit, mut rows, mut builds, warm, watcher)?
     } catch {
         Unmeasured { reason: why } => reason = why,
         std.sys.IoError { .. } => reason = "runner-threw",
@@ -889,13 +1617,38 @@ fails { std.sys.IoError } {
     if st.stopped && !reason.is_empty() { reason = "cancelled" }
     let kept = ""
     let detail = ""
+    // What no row took over is dropped with the rest.
+    let _ = take_over(mut st, mut scratch.trees, mut prepared, "", reuse.hits)
     if dispose_all(mut st, mut scratch.trees, r, watcher) is .Some(left) {
         reason = "cleanup-unproven"
         detail = left.0.clone()
         kept = left.1.clone()
     }
+    if kept.is_empty() && st.unproven && !st.bare.is_empty() {
+        kept = st.bare.clone()
+        detail = "command cleanup unproven"
+    }
+    // Only now is the attempt's sleep credit final, builds and cleanup included. A result measured across
+    // host sleep, or with no clock to tell, is not kept: the sleep re-run measures it again.
+    let slept = crew.host_sleep.fields(st.slept_ns, st.clock_lost).len() > 0
+    for (i, evidence) in reuse.fresh {
+        if slept {
+            if rows[i].old_reason.is_empty() { rows[i].old_reason = "sleep-credited" }
+        } else if reason.is_empty() || reason == "proof-unproven" {
+            let replaced = false
+            for n in 0..cache.len() {
+                if cache[n].key == evidence.key {
+                    cache[n] = Evidence { key: evidence.key.clone(), state: evidence.state.clone(), reason: evidence.reason.clone(), line: evidence.line, column: evidence.column, proof_id: evidence.proof_id.clone() }
+                    replaced = true
+                }
+            }
+            if !replaced { cache.push(Evidence { key: evidence.key.clone(), state: evidence.state.clone(), reason: evidence.reason.clone(), line: evidence.line, column: evidence.column, proof_id: evidence.proof_id.clone() }) }
+        }
+    }
     let _ = heard(mut st, watcher)
-    let stopped = st.stopped && kept.is_empty()
+    // A checkout Git did not remove stops the lane by itself. After any other attempt a signal that
+    // was taken still ends it, when the row names a checkout kept for an unproven command too.
+    let stopped = st.stopped && reason != "cleanup-unproven"
     std.sys.Signals.close(move watcher)?
     // An entry's own `setup` that failed has no reason of its own.
     let setup_reason = if reason == "setup-failed" { st.setup_reason.clone() } else { "" }
@@ -924,7 +1677,11 @@ fn side_value(side: Side) -> std.json.Value {
 }
 
 fn row_value(row: TestRow) -> std.json.Value {
-    object([("file", string(row.file)), ("title", string(row.title)), ("base", side_value(row.base)), ("build", side_value(row.build)), ("proven", .Bool { value: row.proven }), ("reason", or_null(row.reason)), ("oldSource", string(if row.base.reason == "not-run" { "not-run" } else { "measured" }))].to_vec())
+    let out: Vec<(str, std.json.Value)> = [("file", string(row.file)), ("title", string(row.title)), ("base", side_value(row.base)), ("build", side_value(row.build)), ("proven", .Bool { value: row.proven }), ("reason", or_null(row.reason))].to_vec()
+    if !row.old_reason.is_empty() { out.push(("oldSourceReason", string(row.old_reason))) }
+    out.push(("oldSource", string(if !row.old_source.is_empty() { row.old_source.clone() } else if row.base.reason == "not-run" { "not-run" } else { "measured" })))
+    if !row.measured_by.is_empty() { out.push(("measuredBy", string(row.measured_by))) }
+    object(out)
 }
 
 fn tail(said: str) -> str {
@@ -988,12 +1745,12 @@ fn seconds(ns: Option<u64>) -> std.json.Value {
 }
 
 /// One attempt with its rows: `worktree-setup`, then the `check` row.
-fn attempt(mut lane: crew.lean_turn.Lane, input: Input, timeout_ms: u64, more: Vec<(str, std.json.Value)>) -> Attempt
+fn attempt(mut lane: crew.lean_turn.Lane, input: Input, timeout_ms: u64, more: Vec<(str, std.json.Value)>, mut cache: Vec<Evidence>, mut prepared: Vec<Prepared>) -> Attempt
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
 fails { std.sys.IoError } {
     let id = random_hex(16)
     let started = std.sys.Clock.now()
-    let got = prove(input, timeout_ms)?
+    let got = prove_keeping(input, timeout_ms, id, mut cache, mut prepared)?
     settle(mut got, timeout_ms)
     let elapsed = std.sys.Clock.now() - started
     for fields in got.setups { crew.lean_turn.row(mut lane, "worktree-setup", .Some("proof"), crew.record_json.fields(fields) ?? []) }
@@ -1007,7 +1764,7 @@ fails { std.sys.IoError } {
     fields.push(("buildSeconds", seconds(got.build_ns)))
     crew.lean_turn.row(mut lane, "check", .Some("proof"), fields)
     // The checkouts are gone and the row is written: now the signal ends the lane.
-    if got.stopped { crew.child.end_now() }
+    if got.stopped && crew.child.piece() == .Alone { crew.child.end_now() }
     got
 }
 
@@ -1085,8 +1842,9 @@ fn proved(rows: Vec<TestRow>) -> Outcome {
         } else {
             ("red on the old source", "was red on the old source")
         }
-        measured.push("- proof: ${row.file} ${std.json.encode(title)}: $short, green on the build")
-        tests.push(Shown { key: "${row.file}\0${row.title}", line: "- $file: $title $long, green on " })
+        let reused = if row.old_source == "reused" { " (result reused from an earlier proof in this run)" } else { "" }
+        measured.push("- proof: ${row.file} ${std.json.encode(title)}: $short$reused, green on the build")
+        tests.push(Shown { key: "${row.file}\0${row.title}", line: "- $file: $title $long$reused, green on " })
     }
     .Proved { measured, tests }
 }
@@ -1166,10 +1924,18 @@ fails { std.sys.IoError } {
     for fields in st.setups { crew.lean_turn.row(mut lane, "worktree-setup", .Some("base-fast-check"), crew.record_json.fields(fields) ?? []) }
     crew.lean_turn.row(mut lane, "check", .Some("base-fast-check"), [("check", string("base-fast-check")), ("onto", string(input.base)), ("result", object(result))].to_vec())
     crew.lean_turn.row(mut lane, "stage-end", .Some("base-fast-check"), [("outcome", object(result))].to_vec())
-    if st.stopped { crew.child.end_now() }
+    if st.stopped {
+        if crew.child.piece() == .Alone { crew.child.end_now() }
+        return .Some(stopped_short())
+    }
     // Only a red base stops the lane: a checkout that could not be removed is named in the row.
     if status != "red" || !kept.is_empty() { return .None }
     .Some(.Stopped { reason: "base-red", observation: object([("onto", string(input.base)), ("command", string(failed)), ("outputTail", tails)].to_vec()) })
+}
+
+/// What a stage comes to in a piece that was told to end: nothing more is started.
+fn stopped_short() -> Outcome {
+    .Stopped { reason: "cancelled", observation: .Null }
 }
 
 /// Node's `checkBaseFailure`: the fast checks on the base, once for each commit in `base_checked`
@@ -1177,6 +1943,7 @@ fails { std.sys.IoError } {
 pub fn base_failure(mut lane: crew.lean_turn.Lane, input: Input, mut base_checked: Vec<str>) -> Option<Outcome>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
 fails { std.sys.IoError } {
+    if crew.child.ending() { return .Some(stopped_short()) }
     if base_checked.contains(input.base) { return .None }
     base_checked.push(input.base.clone())
     base_check(mut lane, input)?
@@ -1186,16 +1953,18 @@ fails { std.sys.IoError } {
 /// more with twice the time when every unproven test
 /// only timed out, then the base's fast checks when the old source could not be
 /// measured. It writes the stage rows itself.
-pub fn stage(mut lane: crew.lean_turn.Lane, input: Input, mut base_checked: Vec<str>) -> Outcome
+pub fn stage(mut lane: crew.lean_turn.Lane, input: Input, mut base_checked: Vec<str>, mut cache: Vec<Evidence>, mut prepared: Vec<Prepared>) -> Outcome
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
 fails { std.sys.IoError } {
     let budget = timeout_of(input.spec)
     crew.lean_turn.row(mut lane, "stage-start", .Some("proof"), [])
-    let got = attempt(mut lane, input, budget, [])?
+    let got = attempt(mut lane, input, budget, [], mut cache, mut prepared)?
+    if crew.child.ending() { return stopped_short() }
     if crew.host_sleep.reruns(got.status == "red" || base_unmeasured(got.reason), got.slept_ns, got.clock_lost) {
         crew.lean_turn.row(mut lane, "stage-end", .Some("proof"), [("outcome", result_value(got, false))].to_vec())
         crew.lean_turn.row(mut lane, "stage-start", .Some("proof"), [])
-        got = attempt(mut lane, input, budget, [])?
+        got = attempt(mut lane, input, budget, [], mut cache, mut prepared)?
+        if crew.child.ending() { return stopped_short() }
         if got.status == "red" {
             crew.lean_turn.row(mut lane, "stage-end", .Some("proof"), [("outcome", result_value(got, false))].to_vec())
             return .Stopped { reason: "red-after-sleep-rerun", observation: object([("stage", string("proof")), ("result", result_value(got, true))].to_vec()) }
@@ -1205,8 +1974,9 @@ fails { std.sys.IoError } {
         crew.lean_turn.row(mut lane, "stage-end", .Some("proof"), [("outcome", result_value(got, false))].to_vec())
         let longer = std.num.min(budget * 2, crew.checks.MAX_TIMEOUT_MS)
         crew.lean_turn.row(mut lane, "stage-start", .Some("proof"), [])
-        got = attempt(mut lane, input, longer, [("retryOfTimeoutMs", number(budget)), ("timeoutMs", number(longer))].to_vec())?
+        got = attempt(mut lane, input, longer, [("retryOfTimeoutMs", number(budget)), ("timeoutMs", number(longer))].to_vec(), mut cache, mut prepared)?
     }
+    if crew.child.ending() { return stopped_short() }
     crew.lean_turn.row(mut lane, "stage-end", .Some("proof"), [("outcome", result_value(got, false))].to_vec())
     if got.reason.is_empty() { return proved(got.rows) }
     let silent = got.reason == "proof-unproven"

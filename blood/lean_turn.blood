@@ -417,7 +417,8 @@ fails { std.sys.IoError } {
     } catch {
         crew.seat.Failure { reason, message, usage_partial, detail: members, .. } => {
             // The seat is torn down and its watcher closed: nothing is read, journalled or rerun.
-            if reason == "acp-session-cancelled" { crew.child.end_now() }
+            // In a piece of an overlap the owner ends the process.
+            if reason == "acp-session-cancelled" && crew.child.piece() == .Alone { crew.child.end_now() }
             if members.starts_with(",") { detail = crew.record_json.parse("{${members[1..members.len()]}}") ?? std.json.Value.Null }
             if usage_partial is .Some(measured) { partial = crew.record_json.parse(measured) ?? std.json.Value.Null }
             failure = .Some("$reason $message")
@@ -576,6 +577,18 @@ fails { std.sys.IoError } {
     .Some(crew.provider_retry.until_ms(hour * 60 + minute, target))
 }
 
+/// Waits out a provider's retry delay. False when the piece of an overlap it runs in was told to end.
+fn backoff(ns: u64) -> bool needs { std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
+    if crew.child.piece() == .Alone {
+        std.sys.Clock.sleep(std.time.nanos(ns))
+        return true
+    }
+    let watcher = crew.child.stop_signals()?
+    let ended = try { std.sys.Signals.wait(watcher, .Some(ns))?.is_some() } catch { std.sys.IoError { .. } => true }
+    std.sys.Signals.close(move watcher)?
+    !ended
+}
+
 /// The stop of a turn with no accepted envelope, with what it saw.
 fn held(role: str, turn_id: str, why: crew.r#loop.Stop, error: Option<str>, read: Read) -> Turned {
     let seen = crew.record_json.object([("role", string(role)), ("id", string(turn_id)), ("reason", string(why.reason())), ("error", if error is .Some(w) { string(w) } else { .Null }), ("defects", strings(read.defects.clone())), ("envelope", read.envelope.clone())].to_vec())
@@ -588,6 +601,8 @@ fn held(role: str, turn_id: str, why: crew.r#loop.Stop, error: Option<str>, read
 pub fn turn(mut lane: Lane, stage: str, role: str, request: std.json.Value, files: Option<Vec<str>>) -> Turned
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
 fails { std.sys.IoError, Unseated } {
+    // A piece that was told to end starts no turn.
+    if crew.child.ending() { return Turned { envelope: .None, stop: .Some(.Cancelled) } }
     let seat = seated(lane, role, files)?
     let outward = crew.record_json.boolean(at(request, "outwardReview")) == .Some(true)
     if outward { seat = scanning(lane, seat)? }
@@ -620,13 +635,17 @@ fails { std.sys.IoError, Unseated } {
     loop {
         if role == "builder" && before.is_none() { before = crew.publish.snapshot(checkout(lane)) }
         let ran = run_once(lane, seat, role, turn_id, stem, prompt, return_path, text(request, "planPath"), crew.record_json.boolean(at(request, "partialReturnEligible")) != .Some(false))?
+        // A stopped turn of an overlap is not read, journalled or rerun.
+        if ran.reason == "acp-session-cancelled" {
+            return Turned { envelope: .None, stop: .Some(.Cancelled) }
+        }
         let refused = at(ran.result, "refusal")
         let message = text(refused, "errorMessage")
         let kind = crew.provider_retry.kind(text(refused, "errorKind"), message)
         if !refused.is_null() {
             let reset: Option<u64> = if kind is .RateLimit { until_reset(text(refused, "message"))? } else { .None }
             if crew.provider_retry.wait_ms(kind, attempts, waited, reset) is .Some(wait) {
-                std.sys.Clock.sleep(std.time.nanos(wait * 1000000))
+                if !backoff(wait * 1000000)? { return Turned { envelope: .None, stop: .Some(.Cancelled) } }
                 attempts += 1
                 waited += wait
                 // The refused attempt's envelope was never earned.

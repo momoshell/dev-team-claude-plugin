@@ -249,7 +249,7 @@ test "a build turn ends the recheck and its scope" {
         let run = Run { lane, checkout, start: crew.publish.head(checkout) ?? "", feedback: [], asked: [], predicted: true, rechecking: true, recheck_review: std.json.Value.parse("{\"onto\":\"o\"}")? }
         // No seat is configured, so each turn fails after its pass began.
         let build_failed = try {
-            let _ = build(mut run)?
+            let _ = provide { std.tasks.PoolTasks } { build(mut run)? }
             false
         } catch { std.sys.IoError { .. } => true, crew.lean_turn.Unseated { .. } => true }
         assert build_failed

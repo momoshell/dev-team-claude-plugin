@@ -372,10 +372,16 @@ fn copied(fields: Vec<(str, std.json.Value)>) -> Vec<(str, std.json.Value)> {
     out
 }
 
-/// The parts and then the seam, one logical round, fused as Node's `splitReview` does.
-fn split(mut lane: crew.lean_turn.Lane, common: Vec<(str, std.json.Value)>, feedback: Vec<std.json.Value>, parts: Vec<Part>, range: Vec<(str, std.json.Value)>, files: Option<Vec<str>>) -> Returned
-needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
-fails { std.sys.IoError, crew.lean_turn.Unseated } {
+/// The requests of a split review: the parts and then the seam, one logical round.
+struct Split {
+    round: u64
+    round_id: str
+    ids: Vec<str>
+    /// The findings each assignment already owned, whose ids it keeps.
+    mine: Vec<Vec<str>>
+}
+
+fn assigned(lane: crew.lean_turn.Lane, common: Vec<(str, std.json.Value)>, feedback: Vec<std.json.Value>, parts: Vec<Part>, range: Vec<(str, std.json.Value)>) -> (Split, Vec<std.json.Value>) {
     let round = lane.turns + 1
     let round_id = "${lane.id}.reviewer.$round"
     let described: Vec<std.json.Value> = []
@@ -385,9 +391,8 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         ids.push(part.id.clone())
     }
     ids.push("seam")
-    let all: Vec<std.json.Value> = []
-    let findings: Vec<std.json.Value> = []
-    let summaries: Vec<str> = []
+    let owners: Vec<Vec<str>> = []
+    let requests: Vec<std.json.Value> = []
     for n in 0..ids.len() {
         let id = ids[n].clone()
         let owned: Vec<std.json.Value> = []
@@ -416,10 +421,33 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         let request = copied(common)
         request.push(("feedback", list(owned)))
         request.push(("reviewAssignment", object(assignment)))
-        let got = took(mut lane, "review", "reviewer", request, copy_files(files))?
-        if got.stop.is_some() { return got }
-        for finding in items(got.details, "findings") {
-            if mine.contains(text(finding, "id")) {
+        requests.push(object(request))
+        owners.push(mine)
+    }
+    (Split { round, round_id, ids, mine: owners }, requests)
+}
+
+/// Fuses what the assignments returned, in their order, as Node's `splitReview` does.
+fn fused(split: Split, got: Vec<Returned>) -> Returned {
+    let all: Vec<std.json.Value> = []
+    let findings: Vec<std.json.Value> = []
+    let summaries: Vec<str> = []
+    let round = split.round
+    let round_id = split.round_id.clone()
+    // Every assignment has run by now; the first one that stopped decides.
+    // A halt is recorded at once in Node; a held or escalated return waits for every assignment.
+    for held in [false, true] {
+        for one in got {
+            if one.stop is .Some(why) {
+                let waits = why is .Halt { why: .SeatEscalated, .. } || why is .Halt { why: .EnvelopeRefused, .. }
+                if waits == held { return Returned { stop: .Some(why.clone()) } }
+            }
+        }
+    }
+    for n in 0..got.len() {
+        let id = split.ids[n].clone()
+        for finding in items(got[n].details, "findings") {
+            if split.mine[n].contains(text(finding, "id")) {
                 findings.push(finding.clone())
                 continue
             }
@@ -429,8 +457,8 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
             crew.record_json.put(mut renamed, "id", string("$id-$round-${hash[0..24]}"))
             findings.push(object(renamed))
         }
-        summaries.push(text(got.envelope, "summary"))
-        all.push(got.details.clone())
+        summaries.push(text(got[n].envelope, "summary"))
+        all.push(got[n].details.clone())
     }
     let changes = false
     let complete = true
@@ -668,24 +696,42 @@ fn heard(mut s: Reviews, role: str, details: std.json.Value) {
     }
 }
 
-/// One seat's review of the checked tree. A pass of this very tree is reused without a turn.
-pub fn run(mut lane: crew.lean_turn.Lane, mut ledger: crew.lead.Ledger, mut s: Reviews, checkout: crew.publish.Checkout, role: str, input: Input) -> Outcome
+/// A seat's turn that is ready to be taken.
+pub struct Pending {
+    role: str
+    stage: str
+    tree: str
+    head: Option<str>
+    reserve: bool
+    current: crew.review_continuity.Snapshot
+    input: Input
+    /// One request, or one for every assignment of a split review.
+    requests: Vec<std.json.Value>
+    split: Option<Split> = .None
+}
+
+enum Prepared {
+    Over { outcome: Outcome }
+    Reused { role: str, tree: str }
+    Ready { pending: Pending }
+    /// A turn ahead of the seat's own failed, as `Seen.Threw` says it.
+    Threw { unseated: str, path: str }
+}
+
+/// Everything ahead of a seat's turn, the lead's decision over a spent bound included.
+fn prepare(mut lane: crew.lean_turn.Lane, mut ledger: crew.lead.Ledger, mut s: Reviews, checkout: crew.publish.Checkout, role: str, move input: Input) -> Prepared
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
 fails { std.sys.IoError, crew.lean_turn.Unseated } {
     let second = role == "tech-lead"
     let stage = if second { "second-review" } else { "review" }
     let tree = s.checked.clone()
     if crew.publish.snapshot(checkout) != .Some(tree.clone()) {
-        return halt(.DirtyWorktree, object([("paths", strings(crew.publish.dirty(checkout))), ("busy", .Bool { value: crew.publish.busy(checkout) })].to_vec()))
+        return .Over { outcome: halt(.DirtyWorktree, object([("paths", strings(crew.publish.dirty(checkout))), ("busy", .Bool { value: crew.publish.busy(checkout) })].to_vec())) }
     }
     let passed = if second { s.tech.passed.clone() } else { s.reviewer.passed.clone() }
     // A builder's answers are owed a fresh review, even on a tree that passed.
     if passed == tree && input.answers.len() == 0 {
-        s.reused = true
-        crew.lean_turn.row(mut lane, "review-reused", .Some(stage.clone()), [("role", string(role)), ("tree", string(tree)), ("verdict", string("pass"))].to_vec())
-        let last = if second { at(s.tech.envelope, "details") } else { at(s.reviewer.envelope, "details") }
-        heard(mut s, role, last)
-        return .Pass
+        return .Reused { role: role.clone(), tree: tree.clone() }
     }
     if !second && !input.fixing { ledger.enter(1) }
     // What this seat still has to carry or close.
@@ -703,7 +749,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         let last = if second { s.tech.envelope.clone() } else { s.reviewer.envelope.clone() }
         let held = crew.lead.Held { role: role.clone(), reason: "round-bound", last, reviewer: copied_items(s.reviewer.findings), tech: copied_items(s.tech.findings) }
         match crew.lead.consult(mut lane, mut ledger, held, asked_of(feedback), false, input.plan_path)? {
-            .Halt { why, observation } => { return halt(why, observation) },
+            .Halt { why, observation } => { return .Over { outcome: halt(why, observation) } },
             .Bounce { summary, .. } => { feedback = crew.lead.bounce(mut lane, mut ledger, role, summary, feedback) },
             .Accept => { crew.lead.widen(mut ledger, role) },
         }
@@ -760,19 +806,305 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
             for st in stats { copy.push(crew.review_continuity.Stat { path: st.path.clone(), added: st.added, deleted: st.deleted, binary: st.binary }) }
             parts = partition(copy, (limit ?? 0).to_u64())
         } else if !continued {
-            return halt(.PathsUnmeasured, unsized)
+            return .Over { outcome: halt(.PathsUnmeasured, unsized) }
         }
         let previous = at(continuity, "previous")
         let start = if text(previous, "base") == input.base { text(previous, "tree") } else { from }
         range = [("base", string(start)), ("tree", string(tree)), ("wholeBase", string(input.base))].to_vec()
     }
     let head = crew.publish.head(checkout)
-    let got: Returned = if parts.len() > 1 {
-        split(mut lane, common, feedback, parts, range, copy_files(input.files))?
+    let split: Option<Split> = .None
+    let requests: Vec<std.json.Value> = []
+    if parts.len() > 1 {
+        let (plan, asked) = assigned(lane, common, feedback, parts, range)
+        split = .Some(plan)
+        requests = asked
     } else {
         common.push(("feedback", list(feedback)))
-        took(mut lane, stage, role, common, copy_files(input.files))?
+        requests.push(object(common))
     }
+    .Ready { pending: Pending { role: role.clone(), stage: stage.clone(), tree, head, reserve, current, input, requests, split } }
+}
+
+/// What a seat's turn came to, before the loop takes anything from it.
+pub enum Seen {
+    Over { outcome: Outcome, at: u64 }
+    Reused { role: str, tree: str, at: u64 }
+    Came { pending: Pending, got: Returned, at: u64 }
+    /// A turn failed: `unseated` says why, else `path` is where the I/O did. `journaled` as below.
+    Threw { role: str, journaled: bool, unseated: str, path: str, at: u64 }
+}
+
+/// Whether `send` has written this seat's `stage-end` row: its one turn of a pair was its whole stage.
+pub fn Seen.journaled(seen: Seen) -> bool {
+    match seen {
+        .Came { pending, .. } => pending.requests.len() == 1,
+        .Threw { journaled, .. } => journaled,
+        .Over { .. } => false,
+        .Reused { .. } => false,
+    }
+}
+
+/// Its place among the turns that ran side by side, in the order they ended.
+pub fn Seen.ended(seen: Seen) -> u64 {
+    match seen {
+        .Over { at, .. } => at,
+        .Reused { at, .. } => at,
+        .Came { at, .. } => at,
+        .Threw { at, .. } => at,
+    }
+}
+
+/// How one turn of an overlap came out. A failure is raised once every turn has ended.
+enum Sent {
+    Came { got: Returned }
+    Unseated { why: str }
+    Io { path: str }
+}
+
+struct Took {
+    sent: Sent
+    at: u64
+    unwritten: u64
+    journal_error: str
+}
+
+/// What one turn of an overlap needs of its own.
+struct Work {
+    lane: crew.lean_turn.Lane
+    stage: str
+    role: str
+    request: std.json.Value
+    files: Option<Vec<str>>
+    /// The stop flag, where this turn's end is its stage's end.
+    ends: bool
+}
+
+/// The outcome of a stage whose piece failed. Another piece's stop can take the verdict, so what failed is kept here.
+pub fn threw(what: str) -> std.json.Value {
+    object([("status", string("stopped")), ("reason", string("runner-threw")), ("threw", string(what))].to_vec())
+}
+
+/// Node's `stage` writes a seat's `stage-end` row when its turn ends, whatever still runs beside it.
+fn turn_over(mut lane: crew.lean_turn.Lane, stage: str, sent: Sent) needs { std.sys.Fs, std.sys.Clock } {
+    let outcome = match sent {
+        .Came { got } => match got.stop {
+            .Some(.Halt { why, .. }) => object([("status", string("stopped")), ("reason", string(why.reason()))].to_vec()),
+            .Some(_) => object([("status", string("stopped")), ("reason", string("runner-threw"))].to_vec()),
+            .None => object([("envelope", got.envelope.clone())].to_vec()),
+        },
+        .Unseated { why } => threw(why),
+        .Io { path } => threw(path),
+    }
+    crew.lean_turn.row(mut lane, "stage-end", .Some(stage.clone()), [("outcome", outcome)].to_vec())
+}
+
+fn taken(work: view Work, order: std.sync.Shared<std.sync.Atomic<u64>>) -> Took
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals } {
+    let lane = crew.lean_turn.Lane {
+        spec: work.lane.spec.clone(), root: work.lane.root.clone(), id: work.lane.id.clone(), cwd: work.lane.cwd.clone(), task_dir: work.lane.task_dir.clone(),
+        tier: work.lane.tier.clone(), journal: work.lane.journal.clone(), turns: work.lane.turns, stage: .Some(work.stage.clone()), guidance: work.lane.guidance.clone(),
+    }
+    let stage = work.stage.clone()
+    let role = work.role.clone()
+    let request = work.request.clone()
+    let files = copy_files(work.files)
+    let sent: Sent = try { .Came { got: took(mut lane, stage, role, crew.record_json.fields(request) ?? [], files)? } } catch {
+        crew.lean_turn.Unseated { why } => .Unseated { why: why.clone() },
+        std.sys.IoError { path, .. } => .Io { path: path.clone() },
+    }
+    if work.ends && !crew.child.ending() { turn_over(mut lane, work.stage.clone(), sent) }
+    let at = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(order, |cell: std.sync.Atomic<u64>| -> u64 { cell.fetch_add(1, .SeqCst) })
+    Took { sent, at: at + 1, unwritten: lane.unwritten, journal_error: lane.journal_error.clone() }
+}
+
+/// Takes the turns of `ready` side by side, or the only one where it is. Their numbers are given out
+/// in their order. With `listening` this thread's caller has no owner of the stop signals, so this
+/// call is it: the process ends only once every turn is over.
+fn send(mut lane: crew.lean_turn.Lane, move ready: Vec<Pending>, stop: std.sync.Shared<std.sync.Atomic<bool>>, listening: bool, after: u64, ends: bool) -> Vec<Seen>
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
+fails { std.sys.IoError, crew.lean_turn.Unseated } {
+    let count = 0u64
+    for one in ready { count += one.requests.len() }
+    let results: Vec<Took> = []
+    if count == 1 {
+        for one in ready {
+            let sent: Sent = try { .Came { got: took(mut lane, one.stage, one.role, crew.record_json.fields(one.requests[0]) ?? [], copy_files(one.input.files))? } } catch {
+                crew.lean_turn.Unseated { why } => .Unseated { why: why.clone() },
+                std.sys.IoError { path, .. } => .Io { path: path.clone() },
+            }
+            if ends && !crew.child.ending() { turn_over(mut lane, one.stage.clone(), sent) }
+            results.push(Took { sent, at: 1, unwritten: 0, journal_error: "" })
+        }
+    } else if count > 1 {
+        let environ = std.sys.Env.snapshot()
+        let host = std.sys.Env.hostname()?
+        // Unused where an outer owner listens: `end_if_stopped` only closes it there.
+        let owner = crew.child.stop_signals()?
+        let never = std.sync.Shared.new_atomic<bool>(false)
+        let over = std.sync.Shared.new_atomic<bool>(false)
+        let order = std.sync.Shared.new_atomic<u64>(0)
+        let works: Vec<Work> = []
+        for one in ready {
+            for request in one.requests {
+                let second = crew.lean_turn.Lane {
+                    spec: lane.spec.clone(), root: lane.root.clone(), id: lane.id.clone(), cwd: lane.cwd.clone(), task_dir: lane.task_dir.clone(),
+                    tier: lane.tier.clone(), journal: lane.journal.clone(), turns: lane.turns, guidance: lane.guidance.clone(),
+                }
+                lane.turns += 1
+                works.push(Work { lane: second, stage: one.stage.clone(), role: one.role.clone(), request: request.clone(), files: copy_files(one.input.files), ends: ends && one.requests.len() == 1 })
+            }
+        }
+        let told = scope {
+            let listener = fork { if listening { crew.child.listen(stop, over) } else { false } }
+            let tasks: Vec<std.tasks.Task<Took, std.tasks.NoError>> = []
+            for i in 0..works.len() {
+                tasks.push(fork { provide { std.sys.Env.Copied(environ.clone(), host.clone()), std.sys.Signals.Piece(stop, never) } { taken(works[i], order) } })
+            }
+            for task in move tasks { results.push(std.tasks.Task.join_ok(move task)) }
+            crew.child.raise(over)
+            std.tasks.Task.join_ok(move listener)
+        }
+        std.sync.Shared.release_atomic(move never)
+        std.sync.Shared.release_atomic(move over)
+        std.sync.Shared.release_atomic(move order)
+        crew.child.end_if_stopped(move owner, told)?
+    }
+    let out: Vec<Seen> = []
+    let used = 0u64
+    for one in move ready {
+        let got: Vec<Returned> = []
+        let last = 0u64
+        let unseated = ""
+        let path: Option<str> = .None
+        for _ in one.requests {
+            let result = results[used].clone()
+            used += 1
+            lane.unwritten += result.unwritten
+            if !result.journal_error.is_empty() { lane.journal_error = result.journal_error.clone() }
+            if result.at > last { last = result.at }
+            match result.sent {
+                .Came { got: came } => { got.push(came) },
+                .Unseated { why } => { if unseated.is_empty() && path is .None { unseated = why.clone() } },
+                .Io { path: at_path } => { if unseated.is_empty() && path is .None { path = .Some(at_path.clone()) } },
+            }
+        }
+        // Raised by `settle`, once every seat's turn is in.
+        if !unseated.is_empty() || path is .Some(_) {
+            let journaled = one.requests.len() == 1
+            out.push(.Threw { role: one.role.clone(), journaled, unseated, path: path ?? "", at: after + last })
+            continue
+        }
+        let fused_from: Returned = if one.split is .Some(plan) { fused(plan, got) } else { got[0].clone() }
+        out.push(.Came { pending: one, got: fused_from, at: after + last })
+    }
+    out
+}
+
+/// Both reviews of a judge lane side by side, for the standard loop and a finish pass. A seat that
+/// needs the lead waits until the other's first turn is in, and is not asked about once that one stopped.
+pub fn pair(mut lane: crew.lean_turn.Lane, mut ledger: crew.lead.Ledger, mut s: Reviews, checkout: crew.publish.Checkout, move first: Input, move second: Input, stop: std.sync.Shared<std.sync.Atomic<bool>>, listening: bool) -> (Seen, Seen)
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
+fails { std.sys.IoError, crew.lean_turn.Unseated } {
+    let late_first = !first.free && (s.reviewer.passed != s.checked || first.answers.len() > 0) && ledger.bound("reviewer").spent()
+    let late_second = !first.free && (s.tech.passed != s.checked || first.answers.len() > 0) && ledger.bound("tech-lead").spent()
+    let ready: Vec<Pending> = []
+    let found_first: Option<Seen> = .None
+    let found_second: Option<Seen> = .None
+    let stopped: Option<Outcome> = .None
+    for late in [false, true] {
+        if late_first == late && stopped.is_none() {
+            let asked: Prepared = try { prepare(mut lane, mut ledger, mut s, checkout, "reviewer", copy_input(first))? } catch {
+                crew.lean_turn.Unseated { why } => .Threw { unseated: why.clone(), path: "" },
+                std.sys.IoError { path, .. } => .Threw { unseated: "", path: path.clone() },
+            }
+            match asked {
+                .Over { outcome } => {
+                    stopped = .Some(outcome.clone())
+                    found_first = .Some(.Over { outcome, at: if late { 1000 } else { 0 } })
+                },
+                .Reused { role, tree } => { found_first = .Some(.Reused { role, tree, at: 0 }) },
+                .Ready { pending } => { ready.push(pending) },
+                // Its stage's end is not written yet.
+                .Threw { unseated, path } => {
+                    stopped = .Some(.Changes)
+                    found_first = .Some(.Threw { role: "reviewer", journaled: false, unseated, path, at: if late { 1000 } else { 0 } })
+                },
+            }
+        }
+        if late_second == late && stopped.is_none() {
+            let asked: Prepared = try { prepare(mut lane, mut ledger, mut s, checkout, "tech-lead", copy_input(second))? } catch {
+                crew.lean_turn.Unseated { why } => .Threw { unseated: why.clone(), path: "" },
+                std.sys.IoError { path, .. } => .Threw { unseated: "", path: path.clone() },
+            }
+            match asked {
+                .Over { outcome } => {
+                    stopped = .Some(outcome.clone())
+                    found_second = .Some(.Over { outcome, at: if late { 1000 } else { 0 } })
+                },
+                .Reused { role, tree } => { found_second = .Some(.Reused { role, tree, at: 0 }) },
+                .Ready { pending } => { ready.push(pending) },
+                // Its stage's end is not written yet.
+                .Threw { unseated, path } => {
+                    stopped = .Some(.Changes)
+                    found_second = .Some(.Threw { role: "tech-lead", journaled: false, unseated, path, at: if late { 1000 } else { 0 } })
+                },
+            }
+        }
+        let sent = send(mut lane, ready, stop, listening, if late { 1000 } else { 0 }, true)?
+        ready = []
+        for one in sent {
+            if one is .Threw { role, .. } {
+                // Nothing more is asked: the failure is raised once both seats are settled.
+                if stopped.is_none() { stopped = .Some(.Changes) }
+                if role == "reviewer" { found_first = .Some(one.clone()) } else { found_second = .Some(one.clone()) }
+            }
+            if one is .Came { got, pending, .. } {
+                if got.stop is .Some(why) && stopped.is_none() { stopped = .Some(why.clone()) }
+                if pending.role == "reviewer" { found_first = .Some(one.clone()) } else { found_second = .Some(one.clone()) }
+            }
+        }
+    }
+    // A seat that was never asked stands as the other's stop.
+    let skipped: Seen = .Over { outcome: stopped ?? .Changes, at: 2000 }
+    (found_first ?? skipped.clone(), found_second ?? skipped)
+}
+
+pub fn copy_input(input: Input) -> Input {
+    let changed: Vec<str> = []
+    for path in input.changed { changed.push(path.clone()) }
+    let answers: Vec<std.json.Value> = []
+    for one in input.answers { answers.push(one.clone()) }
+    Input { plan_path: input.plan_path.clone(), files: copy_files(input.files), changed, report: input.report.clone(), base: input.base.clone(), free: input.free, rechecking: input.rechecking, recheck: input.recheck.clone(), fixing: input.fixing, outward: input.outward.clone(), answers, novel: input.novel }
+}
+
+/// Takes what a seat's turn came to into the lane.
+pub fn settle(mut lane: crew.lean_turn.Lane, mut ledger: crew.lead.Ledger, mut s: Reviews, checkout: crew.publish.Checkout, move seen: Seen) -> Outcome
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, crew.lean_turn.Unseated }
+{
+    let (pending, got) = match seen {
+        .Over { outcome, .. } => return outcome,
+        .Reused { role, tree, .. } => {
+            s.reused = true
+            let second = role == "tech-lead"
+            crew.lean_turn.row(mut lane, "review-reused", .Some(if second { "second-review" } else { "review" }), [("role", string(role)), ("tree", string(tree)), ("verdict", string("pass"))].to_vec())
+            let last = if second { at(s.tech.envelope, "details") } else { at(s.reviewer.envelope, "details") }
+            heard(mut s, role, last)
+            return .Pass
+        },
+        .Came { pending, got, .. } => (pending, got),
+        .Threw { unseated, path, .. } => {
+            if !unseated.is_empty() { fail crew.lean_turn.Unseated { why: unseated.clone() } }
+            fail std.sys.IoError { path: path.clone(), kind: .Other { code: 0 } }
+        },
+    }
+    let role = pending.role.clone()
+    let second = role == "tech-lead"
+    let tree = pending.tree.clone()
+    let head = pending.head.clone()
+    let reserve = pending.reserve
+    let current = pending.current.clone()
+    let input = copy_input(pending.input)
     let details = got.details.clone()
     if got.stop is .Some(stopped) {
         return match stopped {
@@ -813,14 +1145,38 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
             s.reserve_pending = false
             s.reserve_base = ""
             if !pass { s.bound = object([("role", string(role)), ("reason", string("round-bound")), ("envelope", got.envelope.clone()), ("findings", list(s.reviewer.findings))].to_vec()) }
-        } else if !pass && !input.free && !s.reserve_spent && ledger.reviewer.spent() {
-            s.reserve_spent = true
-            s.reserve_pending = true
-            s.reserve_base = if covered { tree.clone() } else { "" }
-            ledger.reviewer.cap += 1
+        } else if !pass && !input.free {
+            reserve_turn(mut s, mut ledger)
         }
     }
     if pass { .Pass } else { .Changes }
+}
+
+
+/// One seat's review of the checked tree. A pass of this very tree is reused without a turn.
+pub fn run(mut lane: crew.lean_turn.Lane, mut ledger: crew.lead.Ledger, mut s: Reviews, checkout: crew.publish.Checkout, role: str, move input: Input, stop: std.sync.Shared<std.sync.Atomic<bool>>, listening: bool) -> Outcome
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
+fails { std.sys.IoError, crew.lean_turn.Unseated } {
+    let seen: Seen = match prepare(mut lane, mut ledger, mut s, checkout, role, input)? {
+        .Over { outcome } => return outcome,
+        .Reused { role: who, tree } => .Reused { role: who, tree, at: 0 },
+        // `prepare` raises its own failure here.
+        .Threw { .. } => return halt(.RunnerThrew, .Null),
+        .Ready { pending } => {
+            let sent = send(mut lane, [pending].to_vec(), stop, listening, 0, false)?
+            sent[0].clone()
+        },
+    }
+    settle(mut lane, mut ledger, mut s, checkout, seen)?
+}
+
+/// The one extra reviewer turn of a lane whose last bounded review left work for the builder.
+pub fn reserve_turn(mut s: Reviews, mut ledger: crew.lead.Ledger) {
+    if s.reserve_spent || !ledger.reviewer.spent() { return }
+    s.reserve_spent = true
+    s.reserve_pending = true
+    s.reserve_base = s.reviewer.tree.clone()
+    ledger.reviewer.cap += 1
 }
 
 /// The roster cells of every role this tier seats, as the `roster` and `tier-raised` rows list them.

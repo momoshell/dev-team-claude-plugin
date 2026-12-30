@@ -132,7 +132,7 @@ fails { std.sys.IoError, crew.claude.Refused } {
 }
 
 fn lean(args: Vec<str>) -> u8
-needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, crew.run_pid.ProbeIo, crew.onboard_record.Publish } {
+needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, crew.run_pid.ProbeIo, crew.onboard_record.Publish, std.tasks.Tasks } {
     try {
         crew.lean.verb(args, seat_host()?.home.clone())
     } catch {
@@ -281,7 +281,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
             for i in 1..raw.len() {
                 rest.push(std.sys.decode_utf8_lossy(raw[i].view_of().to_vec()))
             }
-            return provide { std.sys.ProcSys } { lean(rest) }
+            return provide { std.tasks.PoolTasks, std.sys.ProcSys } { lean(rest) }
         }
         if verb == "finish" {
             let rest: Vec<str> = []

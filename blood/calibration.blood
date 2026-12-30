@@ -60,6 +60,7 @@ pub fn Runner.new(checkout: str, project_dir: str, budgets: Budgets) -> Runner n
 }
 
 /// A scratch worktree. `keep` once a command's cleanup is unproven: nothing is deleted then.
+@derive(std.Json)
 pub struct Tree {
     pub tmp: str
     pub root: str

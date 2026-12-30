@@ -220,6 +220,7 @@ fn blocked(l: Ledger, held: Held, open: Vec<std.json.Value>) -> std.json.Value {
 pub fn consult(mut lane: crew.lean_turn.Lane, mut l: Ledger, held: Held, open: Vec<std.json.Value>, progressed: bool, plan_path: str) -> Consulted
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
 fails { std.sys.IoError, crew.lean_turn.Unseated } {
+    if crew.child.ending() { return halt(.Cancelled, .Null) }
     if !l.has_lead {
         let why: Vec<(str, std.json.Value)> = []
         if !l.no_lead.is_empty() { why.push(("error", string(l.no_lead))) }

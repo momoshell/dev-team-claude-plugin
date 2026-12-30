@@ -278,3 +278,84 @@ test "a pause is taken before any stage of an open run but the CI wait, and spen
         }
     }
 }
+
+test "a suite beside its review ends as the review's stop, the suite's, a rebuild or the review's pass" {
+    let rows = table()
+    let events = [Event.Passed, .Rework, .Failed { why: .RunnerThrew }]
+    for suite in events {
+        for review in events {
+            let state: State = State { at: .Suite, tier: .Build, owed: false, repaired: false, ending: .Open }
+            for event in beside(suite, review) {
+                let .Some(next) = step(rows, state, event) else {
+                    assert state.ending != .Open
+                    break
+                }
+                state = next
+            }
+            let stopped = state.ending != .Open
+            assert stopped == (review is .Failed { .. } || suite is .Failed { .. })
+            if !stopped {
+                assert state.at == (if suite == .Rework || review == .Rework { Stage.Build } else { Stage.OutwardCheck })
+            }
+        }
+    }
+}
+
+test "two reviews side by side end as the first stop, a rebuild or the outward check" {
+    let rows = table()
+    let halt = Event.Failed { why: .RunnerThrew }
+    let events = [Event.Passed, .Rework, halt]
+    for review in events {
+        for second in events {
+            for second_first in [false, true] {
+                let state: State = State { at: .Review, tier: .Judge, owed: false, repaired: false, ending: .Open }
+                for event in both(review, second, second_first) {
+                    let .Some(next) = step(rows, state, event) else {
+                        assert false
+                        break
+                    }
+                    state = next
+                }
+                let stopped = state.ending != .Open
+                assert stopped == (review == halt || second == halt)
+                if stopped {
+                    let first = if review == halt && (second != halt || !second_first) { Stage.Review } else { Stage.SecondReview }
+                    assert state.at == first
+                } else {
+                    assert state.at == (if review == .Rework || second == .Rework { Stage.Build } else { Stage.OutwardCheck })
+                }
+            }
+        }
+    }
+}
+
+test "every stage that can drop a prepared checkout stops as cleanup-unproven" {
+    let rows = table()
+    // A builder turn, the fast checks, the proof, and a replan or raise from a conflict turn or a check.
+    let drops: Vec<Stage> = [.Build, .Refresh, .FastCheck, .Proof, .Predict, .Rebase, .Recheck]
+    for stage in drops {
+        let state: State = State { at: stage, tier: .Judge, owed: false, repaired: false, ending: .Open }
+        let next = step(rows, state, .Failed { why: .CleanupUnproven })
+        let .Some(got) = next else {
+            assert false
+            continue
+        }
+        assert got.ending == .Stopped { why: .CleanupUnproven } && got.at == stage
+    }
+}
+
+test "a spent reserve halts its review only when the suite beside it did not end unmeasured by itself" {
+    let spent = Event.Failed { why: .RoundBound }
+    assert review_half(spent, true, true) == .Rework
+    assert review_half(spent, true, false) == spent
+    assert review_half(spent, false, true) == spent
+    for review in [Event.Passed, .Rework] { assert review_half(review, false, true) == review }
+    // The suite's own stop then ends the lane; a cancelled or green suite leaves the review's.
+    let rows = table()
+    let state: State = State { at: .Suite, tier: .Build, owed: false, repaired: false, ending: .Open }
+    for event in beside(.Failed { why: .Timeout }, review_half(spent, true, true)) {
+        let .Some(next) = step(rows, state, event) else { break }
+        state = next
+    }
+    assert state.ending == .Stopped { why: .Timeout }
+}

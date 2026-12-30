@@ -2,21 +2,23 @@
 //
 //   blood build crew.main -o /tmp/crew-blood && node testdata/dispatch-check.mjs /tmp/crew-blood
 //
+// `node --test testdata/dispatch-check.mjs` runs only the board install check, on a binary it builds.
+//
 // Everything runs in a temporary folder with fake crew homes. It reads no
 // journal, starts no lane and leaves nothing behind.
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join, resolve } from 'node:path'
+import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { projectHash } from '../../crew/onboard.mjs'
 
-assert.ok(process.argv[2], 'usage: node dispatch-check.mjs <built crew>')
-const binary = resolve(process.argv[2])
+const binary = process.argv[2] ? resolve(process.argv[2]) : ''
 const checkout = fileURLToPath(new URL('../../', import.meta.url))
-const scratch = mkdtempSync(join(tmpdir(), 'crew-dispatch-'))
+const scratch = realpathSync(mkdtempSync(join(tmpdir(), 'crew-dispatch-')))
 const nodeDir = dirname(process.execPath)
 
 function dir(...parts) {
@@ -387,9 +389,269 @@ function spikes() {
   assert.equal(JSON.parse(turn.stdout).aborted, false)
 }
 
-try {
-  await main()
-  console.log('dispatch check: ok')
-} finally {
-  rmSync(scratch, { recursive: true, force: true })
+// --- Board setup: `onboard --boards` and `--board`, beside Node on one scripted `gh`. ---
+
+// Answers each `gh api` call from `scenario.json` beside its folder and traces what it was asked.
+const FAKE_GH = `#!${process.execPath}
+const fs = require('node:fs'), path = require('node:path')
+const root = path.dirname(__dirname)
+const scenario = JSON.parse(fs.readFileSync(path.join(root, 'scenario.json')))
+const argv = process.argv.slice(2), rest = argv.slice(3)
+const value = (name) => argv.find((arg) => arg.startsWith(name + '='))?.slice(name.length + 1)
+let key = rest[0] === '-i' ? 'user' : rest[0].startsWith('repos/') ? 'assignee' : 'board'
+if (rest[0] === 'graphql' && value('query').includes('projectsV2(first')) key = 'linked'
+if (rest[0] === 'graphql' && value('query').includes('node(id:$project)')) key = 'fields:' + value('project')
+if (value('after') !== undefined) key += '@' + value('after')
+fs.appendFileSync(path.join(root, 'trace.jsonl'), JSON.stringify({ key, argv, repo: process.env.GH_REPO, cwd: process.cwd() }) + '\\n')
+const reply = scenario[key] ?? { status: 9, err: 'unscripted ' + key }
+if (reply.mkdir) fs.mkdirSync(reply.mkdir, { recursive: true })
+const answer = () => {
+  process.stdout.write(reply.out ?? '')
+  process.stderr.write(reply.err ?? '')
+  process.exitCode = reply.status ?? 0
+}
+if (reply.hang) {
+  process.on('SIGTERM', () => {})
+  const child = require('node:child_process').spawn('/bin/sleep', ['60'], { stdio: 'inherit' })
+  fs.writeFileSync(path.join(root, 'hung.json'), JSON.stringify([process.pid, child.pid]))
+  setInterval(() => {}, 1000)
+} else setTimeout(answer, reply.delay ?? 0)
+`
+
+const account = (scopes = 'repo, project', login = 'me') => ({ out: `HTTP/2.0 200 OK\r\n${scopes === null ? '' : `X-Oauth-Scopes: ${scopes}\r\n`}\r\n${JSON.stringify({ login })}` })
+const data = (value) => ({ out: JSON.stringify({ data: value }) })
+const gqlError = (...types) => ({ status: 1, out: JSON.stringify({ errors: types.map((type) => ({ type })) }) })
+const page = (nodes, next) => ({ nodes, pageInfo: { hasNextPage: Boolean(next), endCursor: next ?? null } })
+const project = (id, number, title, closed = false, owner = 'o') => ({ id, number, title, closed, owner: { login: owner } })
+const linked = (nodes, next) => data({ repository: { projectsV2: page(nodes, next) } })
+const single = (name, ...options) => ({ name, options: options.map((option) => ({ name: option })) })
+const fields = (nodes, next) => data({ node: { fields: page(nodes, next) } })
+const boardAnswer = (field = { id: 'F', options: [{ id: '1', name: 'In progress' }, { id: '2', name: 'Done' }] }) => data({ repositoryOwner: { projectV2: { id: 'P', field } } })
+const FULL = { project: { owner: 'o', number: 3 }, columns: { started: 'In progress', done: 'Done' } }
+const OK = { user: account(), assignee: {}, board: boardAnswer() }
+const oneBoard = { linked: linked([project('A', 3, 'Board')]), 'fields:A': fields([single('Status', 'In progress', 'Done'), {}]) }
+
+// A scratch checkout, home, scripted `gh` and project record folder.
+function boardWorld(root) {
+  const at = (...parts) => join(root, ...parts)
+  const repo = at('repo'), home = at('home'), record = at('home/.crew/projects/github.com/o/r')
+  for (const path of [repo, home, at('shims'), at('bare')]) mkdirSync(path, { recursive: true })
+  writeFileSync(at('shims/gh'), FAKE_GH, { mode: 0o755 })
+  const git = String(spawnSync('/bin/sh', ['-c', 'command -v git']).stdout).trim()
+  symlinkSync(git, at('bare/git'))
+  for (const args of [['init', '-q'], ['remote', 'add', 'origin', 'https://github.com/O/R.git']]) assert.equal(spawnSync(git, args, { cwd: repo }).status, 0)
+  const env = { PATH: `${at('shims')}${delimiter}${nodeDir}${delimiter}/usr/bin${delimiter}/bin`, HOME: home, CREW_HOME: checkout, DEVTEAM_VIZ_REMOTES: '' }
+  return { at, repo, home, record, env }
+}
+
+function tree(path, out = {}) {
+  if (!existsSync(path)) return out
+  const stat = lstatSync(path)
+  out[path] = [stat.mode, stat.isFile() ? readFileSync(path, 'utf8') : null]
+  if (stat.isDirectory()) for (const name of readdirSync(path).sort()) tree(join(path, name), out)
+  return out
+}
+
+// Runs one side from a clean home and returns everything it can be told apart by.
+function boardSide(world, command, { args, scenario = {}, draft, before, env = {}, at = world.repo }) {
+  rmSync(world.home, { recursive: true, force: true })
+  mkdirSync(world.home, { recursive: true })
+  for (const name of ['trace.jsonl', 'hung.json']) rmSync(world.at(name), { force: true })
+  writeFileSync(world.at('scenario.json'), JSON.stringify(typeof scenario === 'function' ? scenario(world) : scenario))
+  rmSync(world.at('draft.json'), { recursive: true, force: true })
+  if (draft !== undefined && draft !== null) writeFileSync(world.at('draft.json'), typeof draft === 'string' ? draft : JSON.stringify(draft))
+  before?.(world)
+  const started = Date.now()
+  const out = spawnSync(command[0], [...command.slice(1), ...args], { cwd: at, env: { ...world.env, ...env }, timeout: 40_000 })
+  assert.equal(out.error, undefined, String(out.error))
+  const took = Date.now() - started
+  const calls = existsSync(world.at('trace.jsonl')) ? readFileSync(world.at('trace.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line)) : []
+  const files = tree(join(world.home, '.crew'))
+  assert.deepEqual(Object.keys(files).filter((path) => path.includes('/.board-')), [], 'a staged file is left')
+  if (existsSync(world.at('hung.json'))) {
+    const [leader, child] = JSON.parse(readFileSync(world.at('hung.json')))
+    for (const pid of [-leader, leader, child]) assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' }, `process ${pid} is left`)
+  }
+  return { took, seen: { status: out.status, stdout: String(out.stdout), stderr: String(out.stderr), calls, files } }
+}
+
+const nodeOnboard = [process.execPath, join(checkout, 'bin/crew.mjs'), 'onboard']
+const bloodOnboard = (built) => [built, 'onboard']
+
+const seedBoard = (text) => (world) => file(join(world.record, 'board.json'), text)
+const BOARDS = ['--boards']
+const BOARD = ['--board', '../draft.json']
+
+function setupRows() {
+  const rows = []
+  const add = (name, row) => rows.push([name, row])
+  const list = (name, scenario, more) => add(name, { args: BOARDS, scenario, ...more })
+  const install = (name, scenario, draft = FULL, more) => add(name, { args: BOARD, scenario, draft, ...more })
+  for (const args of [['--board'], ['--board', '-x'], ['--board', ''], ['--boards', '--boards'], ['--board', 'a', '--board', 'b'], ['--boards', '--board', 'a'], ['--boards', '--check', 'a']]) add(args.join(' '), { args })
+  add('no checkout', { args: BOARDS, at: '/' })
+  list('explicit checkout', { user: account(), ...oneBoard }, { args: ['--boards', '--checkout', 'repo'], at: undefined })
+  for (const [name, env] of [['whitespace home', { HOME: 'a b' }], ['empty home', { HOME: '' }]]) list(name, {}, { env })
+  list('a file above the project', {}, { before: (world) => file(join(world.home, '.crew/projects'), '') })
+  list('a link above the project', {}, { before: (world) => { mkdirSync(join(world.home, '.crew')); symlinkSync(world.repo, join(world.home, '.crew/projects')) } })
+
+  // Drafts and targets that are refused before any `gh` call.
+  install('no draft', OK, null)
+  for (const draft of ['', '{', '{"a":}', '[]', 'null', { extra: 1 }, { 'a\u001b[1mb': 1 }, { assignee: null }, { assignee: '-x' }, { assignee: 'a b' }, { project: FULL.project }, { columns: {} },
+    { project: [], columns: {} }, { project: { owner: 'o', number: 3, x: 1 }, columns: {} }, { project: { owner: '', number: 3 }, columns: {} },
+    ...[0, -1, 1.5, '3', 9007199254740992].map((number) => ({ project: { owner: 'o', number }, columns: {} })),
+    { project: { ...FULL.project, field: ' ' }, columns: {} }, { project: { ...FULL.project, field: 'a\u0007' }, columns: {} },
+    { project: FULL.project, columns: [] }, { project: FULL.project, columns: { other: 'x' } }, { project: FULL.project, columns: { done: 2 } }]) install(`draft ${JSON.stringify(draft)}`, OK, draft)
+  install('a directory draft', OK, null, { before: (world) => mkdirSync(world.at('draft.json')) })
+  install('a directory target', OK, FULL, { before: (world) => mkdirSync(join(world.record, 'board.json'), { recursive: true }) })
+  install('a linked target', OK, FULL, { before: (world) => { mkdirSync(world.record, { recursive: true }); symlinkSync(world.at('draft.json'), join(world.record, 'board.json')) } })
+  install('a pipe target', OK, FULL, { before: (world) => { mkdirSync(world.record, { recursive: true }); assert.equal(spawnSync('mkfifo', [join(world.record, 'board.json')]).status, 0) } })
+
+  // Installs.
+  install('clean install', OK)
+  install('replaces an invalid file', OK, FULL, { before: seedBoard('not json') })
+  install('assignment only, default', { user: account(null), assignee: {} }, {})
+  install('assignment only, no scope', { user: account('repo'), assignee: {} }, { assignee: '@me' })
+  install('explicit bot login and 1e0', OK, '{"assignee":"x-y[bot]","project":{"number":3e0,"owner":"o","field":"Status"},"columns":{"done":"Done"}}')
+
+  // Refusals from GitHub, with and without a file to keep.
+  const refuse = (name, scenario, draft) => {
+    install(name, scenario, draft)
+    install(`${name}, kept`, scenario, draft, { before: seedBoard('{"assignee":"old"}\n') })
+  }
+  refuse('no project scope', { ...OK, user: account('repo, read:project') })
+  refuse('empty scopes', { ...OK, user: account('') })
+  for (const [name, user] of [['fails', { status: 1 }], ['no body', { out: 'HTTP/2.0 200 OK' }], ['bad json', { out: 'H\n\n{' }], ['bad login', account('project', 'a b')]]) refuse(`user ${name}`, { user })
+  refuse('not assignable', { ...OK, assignee: { status: 1, err: 'gh: Not Found (HTTP 404)' } }, { ...FULL, assignee: 'other' })
+  refuse('assignee unchecked', { ...OK, assignee: { status: 1, err: 'HTTP 500' } })
+  refuse('no board', { ...OK, board: data({ repositoryOwner: { projectV2: null } }), ...oneBoard })
+  refuse('board not found', { ...OK, board: gqlError('NOT_FOUND'), linked: linked([]) })
+  refuse('no field', { ...OK, board: boardAnswer(null), ...oneBoard }, { ...FULL, project: { ...FULL.project, field: 'Stage\u2028x' } })
+  refuse('no columns', OK, { ...FULL, columns: { started: 'in progress', review: 'In review', done: 'Done' } })
+  refuse('incomplete alternatives', { ...OK, board: boardAnswer(null), linked: linked([project('A', 3, 'Board'), project('B', 4, 'Two')]), 'fields:A': { status: 1 }, 'fields:B': fields([single('Status', 'x')]) })
+  refuse('listing fails', { ...OK, board: boardAnswer(null), linked: { status: 1 } })
+
+  // `gh` failures, on both commands.
+  for (const [name, board] of [['failed', { status: 1 }], ['not json', { out: 'x' }], ['no data', { out: '{}' }], ['list data', data([])], ['not found', gqlError('NOT_FOUND')],
+    ['mixed errors', gqlError('NOT_FOUND', 'OTHER')], ['scopes', gqlError('INSUFFICIENT_SCOPES')], ['forbidden', gqlError('FORBIDDEN')]]) {
+    refuse(`board ${name}`, { ...OK, board, linked: linked([]) })
+    list(`linked ${name}`, { user: account(), linked: board })
+  }
+  list('forbidden, denied', { user: account('repo'), linked: gqlError('FORBIDDEN') })
+  list('forbidden, unmeasured', { user: account(null), linked: gqlError('FORBIDDEN') })
+  list('gh missing', {}, { env: { PATH: 'MISSING' } })
+  install('gh missing on install', {}, FULL, { env: { PATH: 'MISSING' } })
+  list('nothing linked', { user: account(), linked: linked([]) })
+  list('closed only', { user: account('repo'), linked: linked([project('A', 3, 'Old', true)]), 'fields:A': fields([single('Status', 'Done')]) })
+  list('proposals', {
+    user: account(null),
+    linked: linked([project('A', 3, 'Mixed\u001b[2J  case')], 'c1'),
+    'linked@c1': linked([project('B', 4, 'No status'), project('C', 5, 'Empty')]),
+    'fields:A': fields([single('STATUS', 'in PROGRESS', 'In review', 'blocked', 'DONE', 'a\u2028\u{e0001}b')], 'f1'),
+    'fields:A@f1': fields([single('Other\u202e', 'x')]),
+    'fields:B': fields([single('Stage', 'Done')]),
+    'fields:C': fields([single('Status')]),
+  })
+  list('bad cursor', { user: account(), linked: data({ repository: { projectsV2: { nodes: [], pageInfo: { hasNextPage: true } } } }) })
+  list('endless pages', Object.fromEntries([['user', account()], ['linked', linked([], 'c')], ['linked@c', linked([], 'c')]]))
+  list('no owner and a failed board', { user: account(), linked: linked([{ id: 'A', number: 1, title: 't' }, project('B', 2, 'u')]), 'fields:B': fields([single('Status', 'Done')]) })
+  list('scope stops the list', { user: account(), linked: linked([project('A', 3, 'a'), project('B', 4, 'b')]), 'fields:A': gqlError('INSUFFICIENT_SCOPES') })
+  // The last `gh` puts a folder where the file goes, after the target was checked.
+  install('publish fails', (world) => ({ ...OK, board: { ...boardAnswer(), mkdir: join(world.record, 'board.json') } }))
+  return rows
+}
+
+// The rename error names the staged file, whose name each run draws.
+const unstaged = (seen) => ({ ...seen, stdout: seen.stdout.replace(/\.board-[0-9a-f-]+/g, '.board-#') })
+
+function setupGate(built, gate) {
+  const world = boardWorld(dir('board'))
+  const prepared = (row) => {
+    const env = { ...row.env }
+    if (env.PATH === 'MISSING') env.PATH = world.at('bare')
+    if (env.HOME === 'a b') env.HOME = world.at('a b')
+    return { ...row, env, at: row.at === undefined && 'at' in row ? world.at() : row.at }
+  }
+  const compare = (name, row, node = nodeOnboard, blood = bloodOnboard(built)) => {
+    const want = boardSide(world, node, prepared(row))
+    const got = boardSide(world, blood, prepared(row))
+    assert.deepEqual(unstaged(got.seen), unstaged(want.seen), name)
+    return got
+  }
+  // Node runs itself by its own path, so `gh-missing` needs no `node` on PATH.
+  for (const [name, row] of setupRows()) compare(name, row, nodeOnboard, [built, 'onboard'])
+
+  // A hang, against a short limit: Node's test seam and Blood's gate entry.
+  const limit = 3000
+  const short = [process.execPath, '-e', `import(${JSON.stringify(join(checkout, 'crew/onboard.mjs'))}).then(async (m) => { process.exitCode = await m.main(process.argv.slice(2), { boardDeps: { moveBudgetMs: ${limit} } }) })`, '.']
+  const hang = { hang: true }
+  const late = { ...account(), delay: 2000 }
+  for (const [name, row] of [
+    ['account hangs', { args: BOARDS, scenario: { user: hang } }],
+    ['list hangs late', { args: BOARDS, scenario: { user: late, linked: hang } }],
+    ['fields hang', { args: BOARDS, scenario: { user: account(), linked: linked([project('A', 1, 'a'), project('B', 2, 'b')]), 'fields:A': hang } }],
+    ['assignee hangs late', { args: BOARD, draft: FULL, scenario: { user: late, assignee: hang } }],
+    ['lookup hangs', { args: BOARD, draft: FULL, scenario: { ...OK, board: hang } }],
+    ['alternatives hang', { args: BOARD, draft: FULL, scenario: { ...OK, board: boardAnswer(null), linked: hang } }],
+    ['probe hangs', { args: BOARDS, scenario: { user: hang, linked: gqlError('FORBIDDEN') } }],
+  ]) {
+    const got = compare(name, row, short, [gate, String(limit)])
+    assert.ok(got.took >= limit && got.took < limit + 1500, `${name}: ${got.took}ms`)
+    assert.match(got.seen.stdout, /timeout/, name)
+  }
+  // The public flags, at the 20 s default.
+  for (const row of [{ args: BOARDS, scenario: { user: hang } }, { args: BOARD, draft: FULL, scenario: { user: hang } }]) {
+    const got = compare('default limit', row)
+    assert.ok(got.took >= 20_000 && got.took < 22_000, `${got.took}ms`)
+  }
+}
+
+// Under `node --test`: builds this tree's `crew` and proves what an install may write.
+function installProof() {
+  const built = join(scratch, 'crew')
+  const out = spawnSync('blood', ['build', 'crew.main', '-o', built], { cwd: join(checkout, 'blood') })
+  assert.equal(out.status, 0, `${out.error ?? ''}${out.stdout}${out.stderr}`)
+  const world = boardWorld(dir('proof'))
+  const config = file(join(world.record, 'project.json'), '{}\n')
+  const roster = file(join(world.record, 'agents.json'), '{}\n')
+  const kept = () => [readFileSync(config, 'utf8'), readFileSync(roster, 'utf8')]
+  const install = (command, scenario) => {
+    writeFileSync(world.at('scenario.json'), JSON.stringify(scenario))
+    const run = spawnSync(command[0], [...command.slice(1), ...BOARD], { cwd: world.repo, env: { ...world.env, ...(command === nodeOnboard ? {} : { CREW_NO_NODE: '1' }) }, timeout: 30_000 })
+    return { status: run.status, stdout: String(run.stdout), stderr: String(run.stderr), files: tree(world.record) }
+  }
+  writeFileSync(world.at('draft.json'), JSON.stringify(FULL))
+  const refused = { ...OK, user: account('repo') }
+  const target = join(world.record, 'board.json')
+  const node = install(nodeOnboard, OK)
+  assert.equal(node.status, 0, node.stderr)
+  rmSync(target)
+  assert.deepEqual(install(bloodOnboard(built), OK), node)
+  assert.equal(readFileSync(target, 'utf8'), `${JSON.stringify(FULL, null, 2)}\n`)
+  writeFileSync(target, '{"assignee":"old"}\n')
+  const again = install(bloodOnboard(built), refused)
+  assert.equal(again.status, 1, again.stdout)
+  assert.equal(readFileSync(target, 'utf8'), '{"assignee":"old"}\n')
+  assert.deepEqual(again, install(nodeOnboard, refused))
+  assert.deepEqual(kept(), ['{}\n', '{}\n'])
+}
+
+if (process.argv[2]) {
+  try {
+    await main()
+    const gate = join(scratch, 'board-gate')
+    const out = spawnSync('blood', ['build', 'crew.board_gate.main', '-o', gate], { cwd: join(checkout, 'blood') })
+    assert.equal(out.status, 0, `${out.error ?? ''}${out.stdout}${out.stderr}`)
+    setupGate(binary, gate)
+    console.log('dispatch check: ok')
+  } finally {
+    rmSync(scratch, { recursive: true, force: true })
+  }
+} else {
+  test('Blood onboard validates before replacing board.json', () => {
+    try {
+      installProof()
+    } finally {
+      rmSync(scratch, { recursive: true, force: true })
+    }
+  })
 }

@@ -1,0 +1,570 @@
+/// The project board setup of `crew/board.mjs`: `board.json` and `crew onboard --boards` and
+/// `--board <draft.json>`. Moving cards and `task/board.jsonl` are not ported.
+namespace crew.board
+
+pub const BOARD_FILE: str = "board.json"
+pub const MOVES: [str; 4] = ["started", "review", "stopped", "done"]
+/// A field's reason is null on success, a skip, or a failure. Only a failure is a warning.
+pub const SKIPS: [str; 7] = ["not-this-move", "no-board", "no-column", "issue-closed", "issue-open", "card-done", "card-archived"]
+pub const FAILURES: [str; 12] = ["mismatch", "timeout", "gh-missing", "gh-failed", "bad-answer", "no-project-scope", "invalid-config", "board-missing", "field-missing", "column-missing", "card-missing", "wrong-issue"]
+
+const SCOPE_COMMAND: str = "gh auth refresh -s project"
+const STOPPED: str = "stopped by a signal"
+const BUDGET_MS: u64 = 20000
+// shortcut: 20 pages of 50 bounds an issue on 1000 boards; raise it if one is ever on more.
+const MAX_PAGES: u64 = 20
+const PROPOSED: [str; 4] = ["In progress", "In review", "Blocked", "Done"]
+
+const BOARD_QUERY: str = r#"query($owner:String!,$number:Int!,$field:String!){repositoryOwner(login:$owner){... on ProjectV2Owner{projectV2(number:$number){id field(name:$field){... on ProjectV2SingleSelectField{id options{id name}}}}}}}"#
+const LINKED_QUERY: str = r#"query($owner:String!,$repo:String!,$after:String){repository(owner:$owner,name:$repo){projectsV2(first:50,after:$after){pageInfo{hasNextPage endCursor} nodes{id number title closed owner{... on Organization{login} ... on User{login}}}}}}"#
+const FIELDS_QUERY: str = r#"query($project:ID!,$after:String){node(id:$project){... on ProjectV2{fields(first:50,after:$after){pageInfo{hasNextPage endCursor} nodes{... on ProjectV2SingleSelectField{name options{name}}}}}}}"#
+
+/// The time all `gh` calls of one command share, and how their process groups are probed. Only the
+/// hand-run gate changes either.
+@derive(Copy)
+pub struct Budget {
+    ms: u64
+    probe: crew.checks.Probe
+}
+
+pub fn Budget.new() -> Budget {
+    Budget { ms: BUDGET_MS, probe: .Real }
+}
+
+/// Why a `gh` call gave nothing to use. `reason` is one of `FAILURES`.
+struct Fault {
+    reason: str
+}
+
+// --- `board.json` ---
+
+fn refused(message: str) -> crew.onboard_record.Failed {
+    crew.onboard_record.Failed { message: message.clone() }
+}
+
+fn get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    crew.record_json.get(v, key)
+}
+
+/// `a?.b?.c` of a value that may be missing.
+fn at(v: Option<std.json.Value>, keys: [str]) -> Option<std.json.Value> {
+    let out = v.clone()
+    for key in keys {
+        let .Some(value) = out.clone() else { return .None }
+        out = get(value, key)
+    }
+    out
+}
+
+fn text_of(v: Option<std.json.Value>) -> Option<str> {
+    let .Some(value) = v else { return .None }
+    crew.record_json.text(value)
+}
+
+fn list_of(v: Option<std.json.Value>) -> Option<Vec<std.json.Value>> {
+    let .Some(value) = v else { return .None }
+    crew.record_json.list(value)
+}
+
+fn is_login(v: Option<std.json.Value>) -> bool {
+    let .Some(s) = text_of(v) else { return false }
+    let name = if s.ends_with("[bot]") { s[0..s.len() - 5].clone() } else { s.clone() }
+    if name == "" { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let word = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !word && (i == 0 || (b != '_' && b != '-')) { return false }
+    }
+    true
+}
+
+fn is_name(v: Option<std.json.Value>) -> bool {
+    let .Some(s) = text_of(v) else { return false }
+    for ch in s.chars() {
+        let c: u32 = ch
+        if c < 32 || (c >= 127 && c <= 159) { return false }
+    }
+    crew.readgate.trim_space(s) != ""
+}
+
+fn only(value: std.json.Value, keys: [str], what: str) fails { crew.onboard_record.Failed } {
+    let .Some(all) = crew.record_json.fields(value) else { fail refused("$what must be an object") }
+    for (key, _) in all {
+        let known = false
+        for allowed in keys { if allowed == key { known = true } }
+        if !known { fail refused("unknown key ${crew.published_points.terminal(key)} in $what") }
+    }
+}
+
+/// `parseBoard`: the draft as it was written, with no default filled in.
+pub fn parse_board(source: str) -> std.json.Value fails { crew.onboard_record.Failed } {
+    let .Some(config) = crew.record_json.parse(source) else { fail refused(crew.show_json.json_fault(source)) }
+    only(config, ["assignee", "project", "columns"], BOARD_FILE)?
+    let assignee = get(config, "assignee")
+    if assignee.is_some() && text_of(assignee) != .Some("@me") && !is_login(assignee) { fail refused("assignee must be a GitHub login or @me") }
+    let project = get(config, "project")
+    let columns = get(config, "columns")
+    if project.is_none() != columns.is_none() { fail refused("project and columns come together or are both absent") }
+    if project is .Some(p) {
+        only(p, ["owner", "number", "field"], "project")?
+        if !is_login(get(p, "owner")) { fail refused("project.owner must be a GitHub login") }
+        let number: i64 = match get(p, "number") {
+            .Some(value) => crew.record_json.integer(value) ?? 0,
+            .None => 0,
+        }
+        if number <= 0 { fail refused("project.number must be a positive integer") }
+        let field = get(p, "field")
+        if field.is_some() && !is_name(field) { fail refused("project.field must be a non-empty string") }
+        if columns is .Some(c) {
+            only(c, MOVES, "columns")?
+            for (_, name) in crew.record_json.fields(c) ?? [] {
+                if !is_name(.Some(name.clone())) { fail refused("every column must be a non-empty string") }
+            }
+        }
+    }
+    config
+}
+
+/// The text of the `board.json` at `path`, or `.None` when there is none, which is the whole opt-out.
+/// Anything but a regular file is refused.
+pub fn read_board_file(path: str) -> Option<str> needs { std.sys.Fs } fails { crew.onboard_record.Failed } {
+    try {
+        let .Some(kind) = crew.onboard_record.entry_kind(path)? else { return .None }
+        if !(kind is .File) { fail refused("$path must be a regular file with no symbolic links") }
+        .Some(crew.lane_core.read_regular(path)?)
+    } catch {
+        crew.onboard_record.Failed { message } => fail refused(message),
+        std.sys.IoError { kind, .. } => fail refused(crew.journal.fault(kind, "open", path)),
+    }
+}
+
+// --- `gh` ---
+
+/// The `gh` calls of one command: one deadline for all of them.
+struct Gh {
+    cwd: str
+    env: Vec<str>
+    until_ns: u64
+    probe: crew.checks.Probe
+    /// A stop signal was taken: nothing more is run or written.
+    stopped: bool
+}
+
+/// `gh api --hostname github.com <args>`. Nothing starts after the deadline, and a late answer is dropped.
+fn run(mut gh: Gh, args: Vec<str>, watcher: std.sys.SignalWatcher) -> crew.checks.Run
+needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { Fault } {
+    let now = std.sys.Clock.now()
+    if now >= gh.until_ns { fail Fault { reason: "timeout" } }
+    if gh.stopped { fail Fault { reason: "gh-failed" } }
+    let full = ["api", "--hostname", "github.com"].to_vec()
+    for arg in args { full.push(arg.clone()) }
+    let got = crew.checks.run_until(crew.checks.Spec {
+        cwd: gh.cwd.clone(), program: "gh", args: full, env: gh.env.clone(), timeout_ms: (gh.until_ns - now + 999999) / 1000000,
+    }, crew.checks.Controls { output_cap: crew.checks.OUTPUT_LIMIT_BYTES, probe: gh.probe, hold_stop: false }, gh.until_ns, watcher)
+    if got.stopped { gh.stopped = true }
+    if std.sys.Clock.now() >= gh.until_ns || got.reason == "timeout" { fail Fault { reason: "timeout" } }
+    if got.reason == "spawn-error" { fail Fault { reason: "gh-missing" } }
+    got
+}
+
+/// The signed-in account and whether its token may write boards: `yes`, `no`, or `unmeasured` for
+/// a token that lists no scopes.
+fn read_access(mut gh: Gh, watcher: std.sys.SignalWatcher) -> (str, str)
+needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { Fault } {
+    let got = run(mut gh, ["-i", "user"].to_vec(), watcher)?
+    if got.status != "green" { fail Fault { reason: "gh-failed" } }
+    let text = std.text.join(got.stdout.split("\r\n"), "\n")
+    let parts = text.split("\n\n")
+    let body: Vec<str> = []
+    for i in 1..parts.len() { body.push(parts[i].clone()) }
+    let user = crew.record_json.parse(std.text.join(body, "\n\n"))
+    let login = at(user, ["login"])
+    if !is_login(login) { fail Fault { reason: "bad-answer" } }
+    let write = "unmeasured"
+    for line in std.text.join(parts[0].split("\r"), "\n").split("\n") {
+        if crew.onboard_record.lower(line).starts_with("x-oauth-scopes:") {
+            write = "no"
+            for scope in line["x-oauth-scopes:".len()..line.len()].clone().split(",") {
+                if crew.readgate.trim_space(scope) == "project" { write = "yes" }
+            }
+            break
+        }
+    }
+    (text_of(login) ?? "", write.clone())
+}
+
+/// The `data` of a query. GraphQL reports its errors on stdout, beside a nonzero exit.
+/// `variables` are `gh`'s own field flags.
+fn graphql(mut gh: Gh, query: str, variables: Vec<str>, watcher: std.sys.SignalWatcher) -> std.json.Value
+needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { Fault } {
+    let args = ["graphql", "-f", "query=$query"].to_vec()
+    for flag in variables { args.push(flag.clone()) }
+    let got = run(mut gh, args, watcher)?
+    let body = crew.record_json.parse(got.stdout)
+    let errors = list_of(at(body, ["errors"])) ?? []
+    if errors.len() > 0 {
+        let forbidden = false
+        let missing = true
+        for error in errors {
+            let kind = text_of(get(error, "type")) ?? ""
+            if kind == "INSUFFICIENT_SCOPES" { fail Fault { reason: "no-project-scope" } }
+            if kind == "FORBIDDEN" { forbidden = true }
+            if kind != "NOT_FOUND" { missing = false }
+        }
+        // A denied write says only FORBIDDEN, which has other causes: the account's scopes must show it.
+        if forbidden {
+            let denied = false
+            try {
+                let (_, write) = read_access(mut gh, watcher)?
+                denied = write == "no"
+            } catch {
+                Fault { reason } => if reason == "timeout" { fail Fault { reason: "timeout" } },
+            }
+            if denied { fail Fault { reason: "no-project-scope" } }
+        }
+        fail Fault { reason: if missing { "board-missing" } else { "gh-failed" } }
+    }
+    if got.status != "green" { fail Fault { reason: "gh-failed" } }
+    let .Some(data) = at(body, ["data"]) else { fail Fault { reason: "bad-answer" } }
+    if crew.record_json.fields(data).is_none() { fail Fault { reason: "bad-answer" } }
+    data
+}
+
+/// Every node of the connection at `path` in the answer. A page that cannot be followed fails the
+/// whole read.
+fn all_pages(mut gh: Gh, query: str, variables: Vec<str>, path: [str], watcher: std.sys.SignalWatcher) -> Vec<std.json.Value>
+needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { Fault } {
+    let all: Vec<std.json.Value> = []
+    let after: Option<str> = .None
+    for _ in 0..MAX_PAGES {
+        let flags = variables.clone()
+        if after is .Some(cursor) {
+            flags.push("-f")
+            flags.push("after=$cursor")
+        }
+        let found = at(.Some(graphql(mut gh, query, flags, watcher)?), path)
+        let .Some(nodes) = list_of(at(found, ["nodes"])) else { fail Fault { reason: "bad-answer" } }
+        for node in nodes { all.push(node.clone()) }
+        let more: Option<bool> = match at(found, ["pageInfo", "hasNextPage"]) {
+            .Some(value) => crew.record_json.boolean(value),
+            .None => .None,
+        }
+        if more == .Some(false) { return all }
+        after = text_of(at(found, ["pageInfo", "endCursor"]))
+        if more != .Some(true) || after.is_none() { fail Fault { reason: "bad-answer" } }
+    }
+    fail Fault { reason: "bad-answer" }
+}
+
+// --- Setup ---
+
+/// JSON that is safe on a terminal and parses back to the same names.
+fn printable(value: std.json.Value, indent: u64) -> str {
+    let json = crew.record_json.encode(value, indent)
+    let out = ""
+    let start: u64 = 0
+    let at: u64 = 0
+    for ch in json.chars() {
+        let c: u32 = ch
+        let next = at + crew.readgate.utf8_len(c)
+        if c != 9 && c != 10 && crew.lane_core.unprintable(c) {
+            out.push(json[start..at])
+            let units: Vec<u32> = if c < 65536 { [c].to_vec() } else { [0xD800 + (c - 65536) / 1024, 0xDC00 + (c - 65536) % 1024].to_vec() }
+            for unit in units { out.push("\\u${std.text.to_hex([(unit / 256).to_u8(), (unit % 256).to_u8()].to_vec())}") }
+            start = next
+        }
+        at = next
+    }
+    out.push(json[start..json.len()])
+    out
+}
+
+fn quoted(name: str) -> str {
+    printable(std.json.Value.Str { value: name.clone() }, 0)
+}
+
+fn names(list: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for name in list { out.push(quoted(name)) }
+    std.text.join(out, " | ")
+}
+
+fn option_names(options: Vec<std.json.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    for option in options { out.push(text_of(get(option, "name")) ?? "") }
+    out
+}
+
+/// A value as a template string shows it.
+fn shown(v: Option<std.json.Value>) -> str {
+    let .Some(value) = v else { return "undefined" }
+    crew.record_json.text(value) ?? crew.record_json.encode(value, 0)
+}
+
+/// A single-select field of a board and its options.
+struct Field {
+    name: str
+    options: Vec<str>
+}
+
+fn proposed(draft: Vec<(str, std.json.Value)>) -> str {
+    "proposed $BOARD_FILE:\n${printable(crew.record_json.object(draft), 2)}\n"
+}
+
+fn assignee_only() -> Vec<(str, std.json.Value)> {
+    [("assignee", std.json.Value.Str { value: "@me" })].to_vec()
+}
+
+fn proposal(owner: str, number: Option<std.json.Value>, fields: Vec<Field>) -> Vec<(str, std.json.Value)> {
+    let draft = assignee_only()
+    for field in fields {
+        if crew.onboard_record.lower(field.name) != "status" { continue }
+        let columns: Vec<(str, std.json.Value)> = []
+        for i in 0..4u64 {
+            for option in field.options {
+                if crew.onboard_record.lower(option) == crew.onboard_record.lower(PROPOSED[i].clone()) {
+                    columns.push((MOVES[i].clone(), std.json.Value.Str { value: option.clone() }))
+                    break
+                }
+            }
+        }
+        let project: Vec<(str, std.json.Value)> = [("owner", std.json.Value.Str { value: owner.clone() })].to_vec()
+        if number is .Some(value) { project.push(("number", value.clone())) }
+        project.push(("field", std.json.Value.Str { value: field.name.clone() }))
+        draft.push(("project", crew.record_json.object(project)))
+        draft.push(("columns", crew.record_json.object(columns)))
+        break
+    }
+    draft
+}
+
+/// How the linked boards are shown: printed as each is read, or gathered for a refusal.
+struct Listing {
+    /// Print each board with its proposal as it is read.
+    live: bool
+    lines: Vec<str>
+    linked: u64
+    open: u64
+}
+
+fn show_board(mut gh: Gh, mut out: Listing, node: std.json.Value, watcher: std.sys.SignalWatcher)
+needs { std.sys.Stdio, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { Fault } {
+    let owner = text_of(at(.Some(node.clone()), ["owner", "login"])) ?? ""
+    if owner == "" { fail Fault { reason: "bad-answer" } }
+    let id: Vec<str> = []
+    if text_of(get(node, "id")) is .Some(project) {
+        id.push("-f")
+        id.push("project=$project")
+    }
+    let fields: Vec<Field> = []
+    for field in all_pages(mut gh, FIELDS_QUERY, id, ["node", "fields"], watcher)? {
+        let name = text_of(get(field, "name")) ?? ""
+        let .Some(options) = list_of(get(field, "options")) else { continue }
+        if name != "" { fields.push(Field { name, options: option_names(options) }) }
+    }
+    let number = get(node, "number")
+    let title = crew.published_points.terminal(text_of(get(node, "title")) ?? "")
+    let closed = at(.Some(node.clone()), ["closed"])
+    let is_closed = closed is .Some(value) && crew.record_json.boolean(value) == .Some(true)
+    let lines = ["board $owner #${shown(number)} $title${if is_closed { " (closed)" } else { "" }}"].to_vec()
+    for field in fields { lines.push("  ${quoted(field.name)}: ${names(field.options)}") }
+    let block = std.text.join(lines, "\n")
+    if !is_closed { out.open += 1 }
+    if out.live {
+        say("$block\n${if is_closed { "" } else { proposed(proposal(owner, number, fields)) }}")
+    } else {
+        out.lines.push(block)
+    }
+}
+
+fn say(text: str) needs { std.sys.Stdio } {
+    let _ = crew.onboard.say("crew onboard: $text")
+}
+
+/// Shows each linked board. One board that cannot be read does not hide the next; the list then
+/// fails as incomplete.
+fn linked_boards(mut gh: Gh, repo: str, mut out: Listing, watcher: std.sys.SignalWatcher)
+needs { std.sys.Stdio, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { Fault } {
+    let parts = repo.split("/")
+    let variables = ["-f", "owner=${parts[0]}", "-f", "repo=${parts[1]}"].to_vec()
+    let projects = all_pages(mut gh, LINKED_QUERY, variables, ["repository", "projectsV2"], watcher)?
+    out.linked = projects.len()
+    let missed = ""
+    for node in projects {
+        try {
+            show_board(mut gh, mut out, node, watcher)?
+        } catch {
+            Fault { reason } => {
+                // A stop ends the listing at once; the caller names it.
+                if gh.stopped { fail Fault { reason } }
+                missed = reason.clone()
+                let owner = crew.published_points.terminal(text_of(at(.Some(node.clone()), ["owner", "login"])) ?? "(unknown owner)")
+                let title = crew.published_points.terminal(text_of(at(.Some(node.clone()), ["title"])) ?? "")
+                let line = "board $owner #${shown(at(.Some(node.clone()), ["number"]))} $title: cannot read its fields: $reason"
+                if out.live { say("$line\n") } else { out.lines.push(line) }
+                // Nothing more can be read without time or permission.
+                if reason == "timeout" || reason == "no-project-scope" { break }
+            },
+        }
+    }
+    if missed != "" { fail Fault { reason: missed } }
+}
+
+fn scope_hint(reason: str) -> str {
+    if reason == "no-project-scope" { "; run $SCOPE_COMMAND" } else { "" }
+}
+
+fn permission(login: str, write: str) needs { std.sys.Stdio } {
+    say("account $login; board write permission: $write${if write == "no" { " (run $SCOPE_COMMAND)" } else { "" }}\n")
+}
+
+/// The client of the project at `dir`, whose last two names are its repository. `GH_REPO` names it
+/// for every call.
+fn client(dir: str, cwd: str, budget: Budget) -> (Gh, str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let parts = dir.split("/")
+    let repo = "${parts[parts.len() - 2]}/${parts[parts.len() - 1]}"
+    let env: Vec<str> = []
+    for entry in crew.checks.clean_env() {
+        if !entry.starts_with("GH_REPO=") { env.push(entry.clone()) }
+    }
+    env.push("GH_REPO=$repo")
+    // A missing project directory cannot be a working directory.
+    let there = try { std.sys.Fs.exists(dir)? } catch { std.sys.IoError { .. } => false }
+    (Gh { cwd: if there { dir.clone() } else { cwd.clone() }, env, until_ns: std.sys.Clock.now() + budget.ms * 1000000, probe: budget.probe, stopped: false }, repo)
+}
+
+/// `crew onboard --boards`. Reads only.
+pub fn list_boards(dir: str, cwd: str, budget: Budget, watcher: std.sys.SignalWatcher) -> u8
+needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let (gh, repo) = client(dir, cwd, budget)
+    try {
+        let (login, write) = read_access(mut gh, watcher)?
+        permission(login, write)
+        let out = Listing { live: true, lines: [], linked: 0, open: 0 }
+        linked_boards(mut gh, repo, mut out, watcher)?
+        if out.open == 0 { say("${if out.linked > 0 { "" } else { "no board is linked to $repo\n" }}${proposed(assignee_only())}") }
+        0
+    } catch {
+        Fault { reason } => {
+            let why = if gh.stopped { STOPPED.clone() } else { "$reason${scope_hint(reason)}" }
+            say("cannot list every board of $repo: $why\n")
+            1
+        },
+    }
+}
+
+fn check_draft(mut gh: Gh, repo: str, config: std.json.Value, watcher: std.sys.SignalWatcher)
+needs { std.sys.Stdio, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { Fault, crew.onboard_record.Failed } {
+    let (login, write) = read_access(mut gh, watcher)?
+    permission(login, write)
+    let wanted = text_of(get(config, "assignee")) ?? "@me"
+    let assignee = if wanted == "@me" { login.clone() } else { wanted }
+    let assignable = run(mut gh, ["repos/$repo/assignees/$assignee"].to_vec(), watcher)?
+    if assignable.status != "green" {
+        if "${assignable.stderr}${assignable.stdout}".contains("HTTP 404") { fail refused("$assignee cannot be assigned in $repo") }
+        fail refused("cannot check that $assignee can be assigned in $repo")
+    }
+    let .Some(project) = get(config, "project") else { return }
+    if write == "no" { fail refused("account $login has no project permission; run $SCOPE_COMMAND") }
+    let owner = text_of(get(project, "owner")) ?? ""
+    let number: i64 = match get(project, "number") {
+        .Some(value) => crew.record_json.integer(value) ?? 0,
+        .None => 0,
+    }
+    let field = text_of(get(project, "field")) ?? "Status"
+    let board: Option<std.json.Value> = .None
+    try {
+        let data = graphql(mut gh, BOARD_QUERY, ["-f", "owner=$owner", "-F", "number=$number", "-f", "field=$field"].to_vec(), watcher)?
+        board = at(.Some(data), ["repositoryOwner", "projectV2"])
+    } catch {
+        Fault { reason } => if reason != "board-missing" { fail Fault { reason } },
+    }
+    if board is .Some(value) && crew.record_json.fields(value).is_none() { board = .None }
+    let has_field = (text_of(at(board, ["field", "id"])) ?? "") != ""
+    let options = option_names(list_of(at(board, ["field", "options"])) ?? [])
+    let missing: Vec<str> = []
+    for (_, column) in crew.record_json.fields(get(config, "columns") ?? std.json.Value.Null) ?? [] {
+        let name = crew.record_json.text(column) ?? ""
+        if !options.contains(name) { missing.push(name) }
+    }
+    if has_field && missing.len() == 0 { return }
+    let out = Listing { live: false, lines: [], linked: 0, open: 0 }
+    let linked = ""
+    try {
+        linked_boards(mut gh, repo, mut out, watcher)?
+        linked = if out.lines.len() == 0 { "no linked board" } else { std.text.join(out.lines, "\n") }
+    } catch {
+        Fault { reason } => {
+            out.lines.push("could not be listed in full ($reason)")
+            linked = std.text.join(out.lines, "\n")
+        },
+    }
+    if board.is_none() { fail refused("board $owner #$number does not exist; linked boards:\n$linked") }
+    if !has_field { fail refused("board $owner #$number has no single-select field ${quoted(field)}; linked boards:\n$linked") }
+    fail refused("field ${quoted(field)} has no column ${names(missing)}; it has ${names(options)}")
+}
+
+/// Stages the file beside its target and renames it over, so the target is whole or untouched.
+fn publish(dir: str, target: str, text: str) needs { std.sys.Fs, std.sys.Random } fails { crew.onboard_record.Failed } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        std.sys.IoError { path, kind } => fail refused(crew.journal.fault(kind, "mkdir", path)),
+    }
+    let staged = try {
+        "$dir/.board-${std.text.to_hex(std.sys.Random.bytes(16)?.view_of().to_vec())}"
+    } catch {
+        std.os.Errno { code } => fail refused("cannot name a staging file: system error $code"),
+    }
+    // The name is this run's own draw, so what a failed create or write leaves there is removed.
+    defer { crew.run_died.remove_quiet(staged) }
+    crew.onboard_record.write_new(staged, std.bytes.of_str(text), 0o600)?
+    try {
+        std.sys.Fs.rename(staged, target)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            fail refused("${crew.journal.bare_fault(kind, "rename")} '$staged' -> '$target'")
+        },
+    }
+}
+
+/// `crew onboard --board <draft.json>`: checks the draft against GitHub, then replaces `board.json`
+/// in one step.
+pub fn install_board(dir: str, cwd: str, draft: str, budget: Budget, watcher: std.sys.SignalWatcher) -> u8
+needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, std.sys.Random } {
+    let (gh, repo) = client(dir, cwd, budget)
+    let target = "$dir/$BOARD_FILE"
+    try {
+        let config = parse_board(crew.onboard_record.read_file(draft)?)?
+        let _ = read_board_file(target)?
+        check_draft(mut gh, repo, config, watcher)?
+        // A stop still waiting after the last `gh` ends the run without writing, too.
+        let waiting = try {
+            std.sys.Signals.wait(watcher, .Some(0))?.is_some()
+        } catch {
+            std.sys.IoError { .. } => true,
+        }
+        if gh.stopped || waiting { fail refused(STOPPED.clone()) }
+        publish(dir, target, "${crew.record_json.encode(config, 2)}\n")?
+        say("wrote $target\n")
+        0
+    } catch {
+        Fault { reason } => {
+            let why = if gh.stopped { STOPPED.clone() } else { "$reason${scope_hint(reason)}" }
+            say("refused: $why; nothing was written\n")
+            1
+        },
+        crew.onboard_record.Failed { message } => {
+            let why = if gh.stopped { STOPPED.clone() } else { message }
+            say("refused: $why; nothing was written\n")
+            1
+        },
+    }
+}

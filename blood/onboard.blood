@@ -1,7 +1,7 @@
 /// `crew onboard [--check <draft.json> | --seats | --boards | --board <draft.json>] [--checkout <dir>]`.
 /// `--seats`, and the probe ahead of `--check`, play a real turn on every claude and pi seat. A roster
-/// with a muse seat goes to Node whole, as muse turns are not in Blood. So do `--boards` and `--board`,
-/// until the task board is ported.
+/// with a muse seat goes to Node whole, as muse turns are not in Blood. `--boards` and `--board` are
+/// `crew.board`.
 namespace crew.onboard
 
 const USAGE: str = "usage: crew onboard [--check <draft.json> | --seats | --boards | --board <draft.json>] [--checkout <dir>]"
@@ -139,6 +139,12 @@ needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, st
 /// whole command line is to be run by Node.
 pub fn verb(argv: Vec<str>, no_node: bool, budgets: crew.calibration.Budgets) -> Option<u8>
 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, std.sys.Random, crew.run_pid.ProbeIo } {
+    verb_with_board_budget(argv, no_node, budgets, crew.board.Budget.new())
+}
+
+/// `verb` with the `gh` limits of the board setup given, for the hand-run board gate.
+pub fn verb_with_board_budget(argv: Vec<str>, no_node: bool, budgets: crew.calibration.Budgets, board: crew.board.Budget) -> Option<u8>
+needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, std.sys.Random, crew.run_pid.ProbeIo } {
     let cwd = try {
         std.sys.Fs.resolve(".")?
     } catch {
@@ -148,14 +154,9 @@ needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, st
         std.sys.Stdio.eprintln(USAGE)
         return .Some(2)
     }
-    if args.boards || args.board != "" {
-        if !no_node { return .None }
-        std.sys.Stdio.eprintln("crew onboard ${if args.boards { "--boards" } else { "--board" }}: the task board is not ported to Blood, and CREW_NO_NODE=1 refuses to pass the run to Node")
-        return .Some(1)
-    }
     try {
         let watcher = crew.child.stop_signals()?
-        let code = run(args, cwd, no_node, budgets, watcher)
+        let code = run(args, cwd, no_node, budgets, board, watcher)
         std.sys.Signals.close(move watcher)?
         code
     } catch {
@@ -166,7 +167,7 @@ needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, st
     }
 }
 
-fn run(args: Args, cwd: str, no_node: bool, budgets: crew.calibration.Budgets, watcher: std.sys.SignalWatcher) -> Option<u8>
+fn run(args: Args, cwd: str, no_node: bool, budgets: crew.calibration.Budgets, board: crew.board.Budget, watcher: std.sys.SignalWatcher) -> Option<u8>
 needs { std.os.Libc, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, crew.run_pid.ProbeIo } {
     let checkout = args.checkout.clone()
     if checkout == "" {
@@ -184,14 +185,19 @@ needs { std.os.Libc, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Fs, std
         }
         checkout = git.stdout.trim().clone()
     }
-    let .Some(home) = crew.lane_core.home() else {
+    let setup = args.boards || args.board != ""
+    // The board setup takes the home Node takes, when `HOME` is empty or unset too.
+    let found = if setup { provide { crew.run_died.WriteIo.Live } { crew.run_died.node_home() } } else { crew.lane_core.home() }
+    let .Some(home) = found else {
         std.sys.Stdio.eprintln("crew onboard: HOME is not set")
         return .Some(1)
     }
-    let crew_root = crew.onboard_record.resolve(cwd, "$home/.crew")
+    let crew_root = crew.onboard_record.resolve(cwd, if home == "" { ".crew" } else { "$home/.crew" })
     let dir = ""
     try {
         dir = crew.onboard_record.project_dir(checkout, crew_root, 60000, watcher)?
+        if args.boards { return .Some(crew.board.list_boards(dir, cwd, board, watcher)) }
+        if args.board != "" { return .Some(crew.board.install_board(dir, cwd, args.board, board, watcher)) }
         if args.draft == "" && !args.seats {
             let ok = crew.onboard_record.migrate(checkout, dir)?
             return .Some(if ok { 0 } else { 1 })

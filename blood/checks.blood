@@ -198,6 +198,13 @@ fn whole_len(bytes: std.bytes.Bytes) -> u64 {
 /// Runs `spec`. A stop signal on `watcher` cancels it, unless `controls.hold_stop` is set.
 pub fn run(spec: Spec, controls: Controls, watcher: std.sys.SignalWatcher) -> Run
 needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    run_until(spec, controls, 0, watcher)
+}
+
+/// `run` whose group is also killed, with no TERM grace, at `hard_deadline_ns` on the monotonic
+/// clock. 0 sets none.
+pub fn run_until(spec: Spec, controls: Controls, hard_deadline_ns: u64, watcher: std.sys.SignalWatcher) -> Run
+needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     if spec.cwd == "" || spec.program == "" || spec.timeout_ms == 0 || spec.timeout_ms > MAX_TIMEOUT_MS {
         return not_run("invalid-input")
     }
@@ -212,7 +219,7 @@ needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
         let child = std.sys.spawn_io(cmd, options)?
         defer std.sys.IoChild.abort(move child)
         try {
-            supervise(mut child, spec.timeout_ms, controls, watcher)?
+            supervise(mut child, spec.timeout_ms, controls, hard_deadline_ns, watcher)?
         } catch {
             // The command started and was not watched to its end, so nothing proves its group gone.
             std.sys.IoError { .. } => Run {
@@ -251,7 +258,7 @@ needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Sig
             },
         }
         try {
-            let ran = supervise(mut child, spec.timeout_ms, controls, watcher)?
+            let ran = supervise(mut child, spec.timeout_ms, controls, 0, watcher)?
             if unopened is .Some(where_to) && !ran.unproven { unstarted(where_to) } else { ran }
         } catch {
             std.sys.IoError { .. } => Run {
@@ -264,7 +271,7 @@ needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Sig
     }
 }
 
-fn supervise(mut child: std.sys.IoChild, timeout_ms: u64, controls: Controls, watcher: std.sys.SignalWatcher) -> Run
+fn supervise(mut child: std.sys.IoChild, timeout_ms: u64, controls: Controls, hard_deadline_ns: u64, watcher: std.sys.SignalWatcher) -> Run
 needs { std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
 fails { std.sys.IoError } {
     let pgid = child.pid().to_u64().to_i32()
@@ -292,6 +299,7 @@ fails { std.sys.IoError } {
     // 0 while the command runs, 1 after TERM, 2 after KILL.
     let phase: u64 = 0
     let until: u64 = 0
+    let killed = false
     let started = std.sys.Clock.now()
     let deadline = Deadline { at: started + timeout_ms * 1000000, last: started, credit: controls.sleep_credit }
     loop {
@@ -332,6 +340,14 @@ fails { std.sys.IoError } {
         }
         if timing && deadline.expired(now) { timed_out = true }
         let start = false
+        if !killed && hard_deadline_ns != 0 && now >= hard_deadline_ns {
+            killed = true
+            timed_out = true
+            by_cancel = false
+            let _ = signal_group(pgid, 9)
+            phase = 2
+            until = now + REAP_SETTLE_NS
+        }
         if phase == 0 {
             if closed && group_state(controls.probe, pgid) == "dead" {
                 proven = true

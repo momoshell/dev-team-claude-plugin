@@ -1,20 +1,193 @@
 namespace crew.lean
 
+// One run of `testdata/lean-world.mjs`: `all`, or the finish scenarios of one Node test title.
+fn world_run(key: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let dir = std.test.TempDir.new()?
+    defer std.test.TempDir.close(move dir) ?? ()
+    let root = std.test.TempDir.path(dir).clone()
+    let bin = crew.seat_hooks.built_crew(root)?
+    std.sys.Fs.make_dir_all("$root/world")?
+    let world = std.sys.command("node")
+    for arg in ["testdata/lean-world.mjs", bin.clone(), "$root/world", key.clone()] { std.sys.arg(mut world, arg) }
+    let ran = std.sys.Process.run_status(world)?
+    assert ran.stderr == ""
+    assert ran.status is .Code
+    if ran.status is .Code { code } { assert code == 0 }
+}
+
 @timeout(ms: 480000)
 test "thin Blood lane opens one local PR and refuses unsupported runs" {
-    provide { std.sys.Host } {
-        let dir = std.test.TempDir.new()?
-        defer std.test.TempDir.close(move dir) ?? ()
-        let root = std.test.TempDir.path(dir).clone()
-        let bin = crew.seat_hooks.built_crew(root)?
-        std.sys.Fs.make_dir_all("$root/world")?
-        let world = std.sys.command("node")
-        for arg in ["testdata/lean-world.mjs", bin.clone(), "$root/world"] { std.sys.arg(mut world, arg.clone()) }
-        let ran = std.sys.Process.run_status(world)?
-        assert ran.stderr == ""
-        assert ran.status is .Code
-        if ran.status is .Code { code } { assert code == 0 }
-    }
+    provide { std.sys.Host } { world_run("all")? }
+}
+
+@timeout(ms: 480000)
+test "a tier raise and a finish run seat the roster recorded at start" {
+    provide { std.sys.Host } { world_run("roster")? }
+}
+
+@timeout(ms: 480000)
+test "every rebase the loop runs carries the spec generated declaration, none when the spec has none, and a malformed declaration is refused" {
+    provide { std.sys.Host } { world_run("generated")? }
+}
+
+@timeout(ms: 480000)
+test "a builder insufficient on build and judge goes to the lead with its envelope, and the lead routes it to the builder, the planner or the operator" {
+    provide { std.sys.Host } { world_run("insufficient")? }
+}
+
+@timeout(ms: 480000)
+test "plan-revised, mechanical-restart, finish-stop and finish-return feedback carry a summary (#2296)" {
+    provide { std.sys.Host } { world_run("summaries")? }
+}
+
+@timeout(ms: 480000)
+test "from round 2 the reviewer hears the earlier findings, and a return that drops one is refused" {
+    provide { std.sys.Host } { world_run("earlier-findings")? }
+}
+
+@timeout(ms: 480000)
+test "a lead accept releases only a valid non-done envelope and never an exhausted bound" {
+    provide { std.sys.Host } { world_run("lead-accept")? }
+}
+
+@timeout(ms: 480000)
+test "a finish pass journals saved budgets and retries proof once without reading current policy" {
+    provide { std.sys.Host } { world_run("saved-budgets")? }
+}
+
+@timeout(ms: 480000)
+test "a finish first red repairs immediately unless a sleep-credited re-run passes" {
+    provide { std.sys.Host } { world_run("first-red")? }
+}
+
+@timeout(ms: 480000)
+test "a finish red after repair stops without an unchanged-tree retry" {
+    provide { std.sys.Host } { world_run("red-after-repair")? }
+}
+
+@timeout(ms: 480000)
+test "an unmeasured post-repair suite or non-done finish repair stops without publication" {
+    provide { std.sys.Host } { world_run("unmeasured-repair")? }
+}
+
+@timeout(ms: 480000)
+test "three ref-lock fetch failures stop with the last attempt (#2400)" {
+    provide { std.sys.Host } { world_run("ref-lock")? }
+}
+
+@timeout(ms: 480000)
+test "an unsupported shape, invalid input or unsound seam is refused before dependency effects" {
+    provide { std.sys.Host } { world_run("refused-input")? }
+}
+
+@timeout(ms: 480000)
+test "a stopped review round preserves findings and checkpoints only after the suite ends (#2655)" {
+    provide { std.sys.Host } { world_run("stopped-round")? }
+}
+
+@timeout(ms: 480000)
+test "a finish consult distinguishes imported tech-lead findings from reviewer findings with the same id (#2375)" {
+    provide { std.sys.Host } { world_run("tech-findings")? }
+}
+
+@timeout(ms: 480000)
+test "a finish run builder receives the lead rulings from its finish spec (#2341)" {
+    provide { std.sys.Host } { world_run("rulings")? }
+}
+
+@timeout(ms: 480000)
+test "a pre-build planning return resumes planning and publishes without accept" {
+    provide { std.sys.Host } { world_run("planning")? }
+}
+
+@timeout(ms: 480000)
+test "a committed finish-ready return after conflict resolution proves against the rebase base and ends with one commit (#2399)" {
+    provide { std.sys.Host } { world_run("committed-return")? }
+}
+
+@timeout(ms: 480000)
+test "a published rebase replaces only the journal-leased PR head" {
+    provide { std.sys.Host } { world_run("republish")? }
+}
+
+@timeout(ms: 480000)
+test "a finish run whose base rebase conflicts stops, names the conflicting paths and leaves the build uncommitted" {
+    provide { std.sys.Host } { world_run("base-conflict-stop")? }
+}
+
+@timeout(ms: 480000)
+test "an uncounted finish review that asks for changes with the cap spent stops round-bound with its findings and no builder turn (#2374)" {
+    provide { std.sys.Host } { world_run("cap-spent")? }
+}
+
+@timeout(ms: 480000)
+test "a mechanical finish whose diff reaches a protected path stops raise-needs-plan before the raise or the review" {
+    provide { std.sys.Host } { world_run("mechanical-protected")? }
+}
+
+@timeout(ms: 480000)
+test "finish without named tests reports unmeasured proof and standard reports each test" {
+    provide { std.sys.Host } { world_run("no-named-tests")? }
+}
+
+@timeout(ms: 480000)
+test "a finish lead bounce to the planner is asked again with no planner to route to, and a last consult stops for the operator without another builder turn" {
+    provide { std.sys.Host } { world_run("no-planner")? }
+}
+
+@timeout(ms: 480000)
+test "a green finish run writes a fused report and a finish-ready row with the measured subject and body; a return pass keeps the cap (FD1, FD2, FD7)" {
+    provide { std.sys.Host } { world_run("report")? }
+}
+
+@timeout(ms: 480000)
+test "a finish review or finish suite-repair escalate with a question stops seat-escalated with that question and no lead consult (S1-4)" {
+    provide { std.sys.Host } { world_run("escalate")? }
+}
+
+@timeout(ms: 480000)
+test "an early refusal journals one stopped verdict row with its reason, and none when the spec names no lane or task dir (D5)" {
+    provide { std.sys.Host } { world_run("early-refusal")? }
+}
+
+@timeout(ms: 480000)
+test "a reviewer findings_omitted count reaches the builder fix turn (S6-12)" {
+    provide { std.sys.Host } { world_run("omitted")? }
+}
+
+@timeout(ms: 480000)
+test "a clean disjoint publishing rebase publishes after proof without repeating the suite or reviews (#2532)" {
+    provide { std.sys.Host } { world_run("disjoint-rebase")? }
+}
+
+@timeout(ms: 480000)
+test "a failed conflict turn is undone and a second publishing conflict gets a turn only on a moved base" {
+    provide { std.sys.Host } { world_run("conflict-follow-up")? }
+}
+
+@timeout(ms: 480000)
+test "a finish run whose suite or review changes the checked tree stops before it commits and reports nothing ready" {
+    provide { std.sys.Host } { world_run("changed-tree")? }
+}
+
+@timeout(ms: 480000)
+test "the PR body states proof and suite honestly when no test is named, the lane is mechanical, or proof is unmeasured" {
+    provide { std.sys.Host } { world_run("body-honest")? }
+}
+
+@timeout(ms: 480000)
+test "a finish tech-lead prompt shows imported blockers as context, also one with a malformed ID (#2853)" {
+    provide { std.sys.Host } { world_run("imported-blockers")? }
+}
+
+@timeout(ms: 480000)
+test "pause and return preserve the builder's uncommitted changes" {
+    provide { std.sys.Host } { world_run("pause")? }
+}
+
+@timeout(ms: 480000)
+test "a batch resent by crew finish is measured on the tree from before it was first sent" {
+    provide { std.sys.Host } { world_run("resent-batch")? }
 }
 
 test "a seat's notes and findings cannot forge a section of the PR body" {
@@ -74,7 +247,10 @@ test "a fast check that times out is run once more and stays unmeasured" {
         defer std.test.TempDir.close(move dir) ?? ()
         let root = std.test.TempDir.path(dir).clone()
         std.sys.write_text("$root/slow.sh", "echo x >> ran\nexec sleep 30\n")?
-        let status = check(admitted(",\"fastChecksTimeoutMs\":2000")?, "sh slow.sh", root)?.status
+        let lane = crew.lean_turn.Lane { spec: admitted(",\"fastChecksTimeoutMs\":2000")?, root: "", id: "lane", cwd: root.clone(), task_dir: root.clone(), tier: "build", journal: "$root/journal.jsonl" }
+        let checkout = crew.publish.Checkout { cwd: root.clone(), task_dir: root.clone(), branch: "lane", base: "trunk" }
+        let run = Run { lane, checkout, feedback: [], asked: [] }
+        let status = fast_check(mut run, "sh slow.sh")?.status
         assert status == "unmeasured" || status == "red"
         assert std.sys.Fs.read_text("$root/ran")? == "x\nx\n"
         std.sys.write_text("$root/killed.sh", "kill -KILL $$$$\n")?
@@ -171,24 +347,23 @@ test "a resumed run keeps its state on the lane and the checkout of its new spec
     assert run.passed == "tree" && run.lane.guidance == ["first", "go on"].to_vec()
 }
 
-fn slept_run(slept_s: u64, clock_lost: bool) -> crew.checks.Run {
-    crew.checks.Run { status: "green", reason: "", code: .None, stdout: "", stderr: "", timed_out: false, unproven: false, stopped: false, slept_ns: slept_s * 1000000000, clock_lost }
-}
-
-test "a rerun's row keeps the credit of the run it stands for, on a green run too" {
-    let cases: Vec<(u64, bool, u64, bool, str)> = [
-        (7u64, false, 0u64, false, ",\"sleep_credited_s\":7"),
-        (0u64, false, 9u64, false, ",\"sleep_credited_s\":9"),
-        (7u64, false, 9u64, false, ",\"sleep_credited_s\":16"),
-        (7u64, true, 9u64, false, ",\"sleep_credited_s\":null,\"sleep_credit_reason\":\"clock-unavailable\""),
-        (7u64, false, 9u64, true, ",\"sleep_credited_s\":null,\"sleep_credit_reason\":\"clock-unavailable\""),
-        (0u64, false, 0u64, false, ""),
+test "a check's row carries the credit of its own run" {
+    let cases: Vec<(u64, bool, str)> = [
+        (9u64, false, ",\"sleep_credited_s\":9"),
+        (0u64, true, ",\"sleep_credited_s\":null,\"sleep_credit_reason\":\"clock-unavailable\""),
+        (0u64, false, ""),
     ].to_vec()
-    for (first_s, first_lost, then_s, then_lost, members) in cases {
-        let ran = slept_run(then_s, then_lost)
-        credit(mut ran, slept_run(first_s, first_lost))
+    for (slept_s, clock_lost, members) in cases {
+        let ran = crew.checks.Run { status: "green", reason: "", code: .None, stdout: "", stderr: "", timed_out: false, unproven: false, stopped: false, slept_ns: slept_s * 1000000000, clock_lost }
         assert crew.record_json.encode(measured(ran), 0) == "{\"status\":\"green\",\"reason\":null,\"code\":null,\"timedOut\":false,\"signal\":null$members}"
     }
+}
+
+test "a check whose deadline left its process group unproven is not run again" {
+    let ran = crew.checks.Run { status: "unmeasured", reason: "cleanup-unproven", code: .None, stdout: "", stderr: "", timed_out: true, unproven: true, stopped: false }
+    assert !timed_out_check(measured(ran))
+    ran.reason = "timeout"
+    assert timed_out_check(measured(ran))
 }
 
 test "the credit joins what a stage says, and nothing joins what is not an object" {
@@ -298,5 +473,52 @@ test "a mechanical recheck runs the suite on the rebased commit, and a red one s
             assert journal.contains("\"event\":\"stage-start\",\"lane\":\"lane\",\"stage\":\"suite\"")
             assert journal.contains("\"event\":\"stage-end\",\"lane\":\"lane\",\"stage\":\"suite\",\"outcome\":{\"status\":\"$status\"")
         }
+    } }
+}
+
+test "a pause record saved before this change comes back whole" {
+    provide { std.sys.Host } {
+        let said = std.sys.Fs.read_text("testdata/pause-base-record.json")?
+        assert whole(said.trim().clone()).is_some()
+    }
+}
+
+/// A repo on branch `lane` with `origin/trunk` under its first commit, then one commit more for each of `names`.
+fn lane_repo(root: str, names: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
+    std.sys.write_text("$root/setup.sh", "git init -q -b lane . && git config user.name t && git config user.email t@example.invalid && git commit -qm base --allow-empty && git update-ref refs/remotes/origin/trunk HEAD && for name in $names; do git commit -qm $$name --allow-empty && git rev-parse HEAD > ../$$name; done\n")?
+    std.sys.Fs.make_dir_all("$root/work")?
+    std.sys.Fs.make_dir_all("$root/task")?
+    assert check(.Null, "sh ../setup.sh", "$root/work")?.status == "green"
+}
+
+test "a finish reports the head it measured, not one the checkout moved to" {
+    provide { std.sys.Host } { provide { std.sys.ProcSys, std.sys.Signals.Test, std.os.Libc } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let root = std.test.TempDir.path(dir).clone()
+        lane_repo(root, "measured later")?
+        let measured = std.sys.Fs.read_text("$root/measured")?.trim().clone()
+        let spec = std.json.Value.parse("{\"id\":\"lane\",\"shape\":\"finish\",\"finish\":{\"stop\":{\"reason\":\"x\"}}}")?
+        let lane = crew.lean_turn.Lane { spec, root: "", id: "lane", cwd: "$root/work", task_dir: "$root/task", tier: "build", journal: "$root/task/journal.jsonl" }
+        let checkout = crew.publish.Checkout { cwd: "$root/work", task_dir: "$root/task", branch: "lane", base: "trunk" }
+        let run = Run { lane, checkout, feedback: [], asked: [], sha: measured.clone() }
+        ready(mut run)?
+        assert std.sys.Fs.read_text("$root/task/journal.jsonl")?.contains("\"head\":\"$measured\"")
+        assert std.sys.Fs.read_text("$root/task/finish-report.json")?.contains("\"head\":\"$measured\"")
+    } }
+}
+
+test "a hand-finished rebase refuses a checkout that moved off the head it holds" {
+    provide { std.sys.Host } { provide { std.sys.ProcSys, std.sys.Signals.Test, std.os.Libc } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let root = std.test.TempDir.path(dir).clone()
+        lane_repo(root, "held later")?
+        let held = std.sys.Fs.read_text("$root/held")?.trim().clone()
+        let spec = std.json.Value.parse("{\"id\":\"lane\",\"shape\":\"finish\",\"finish\":{\"republish\":{\"handFinished\":true}}}")?
+        let lane = crew.lean_turn.Lane { spec, root: "", id: "lane", cwd: "$root/work", task_dir: "$root/task", tier: "build", journal: "$root/task/journal.jsonl" }
+        let checkout = crew.publish.Checkout { cwd: "$root/work", task_dir: "$root/task", branch: "lane", base: "trunk" }
+        let run = Run { lane, checkout, feedback: [], asked: [], sha: held, committed: "published" }
+        assert rebase(mut run)? == failed(.DirtyWorktree)
     } }
 }

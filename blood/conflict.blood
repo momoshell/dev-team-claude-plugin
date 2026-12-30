@@ -83,6 +83,16 @@ pub struct Turns {
     /// The notes of the last accepted turn that the lane has not taken, and that turn's number.
     pub notes: Option<str> = .None
     pub notes_turn: u64 = 0
+    /// Those of the turns before it that the lane has not taken either.
+    @std.Json(omit_empty)
+    pub earlier: Vec<Note> = []
+}
+
+/// What one turn's return said, and that turn's number.
+@derive(std.Json)
+pub struct Note {
+    pub said: str
+    pub turn: u64
 }
 
 pub enum Resolved {
@@ -91,8 +101,6 @@ pub enum Resolved {
     Done { head: str, follow_up: std.json.Value }
     /// The lane stops.
     Stopped { why: crew.r#loop.Stop, observation: std.json.Value }
-    /// The rebase check could not prove the checkout, so nothing in it may be reset.
-    Unproven { detail: str }
     /// The rebase is complete, and the lead has to rule on what the builder returned over it.
     Held { open: Open }
 }
@@ -177,6 +185,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
     if follow_up { crew.record_json.put(mut fields, "conflictFollowUp", .Bool { value: true }) }
     let got = crew.lean_turn.turn(mut lane, "conflict", "builder", crew.record_json.object(fields), scope)?
     if got.envelope is .Some(envelope) {
+        if turns.notes is .Some(said) { turns.earlier.push(Note { said: said.clone(), turn: turns.notes_turn }) }
         turns.notes = .Some(crew.lane_core.text(crew.seat_value.at(envelope, "details"), "notes") ?? "")
         turns.notes_turn = lane.turns
     }
@@ -228,7 +237,9 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
 pub fn accept(mut lane: crew.lean_turn.Lane, at: crew.publish.Checkout, open: Open, follow_up: std.json.Value) -> Resolved
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     if open.first { return .Done { head: open.head.clone(), follow_up: .Null } }
-    let checked = crew.publish.rebase_onto(at, .Some(open.onto.clone()))
+    // Pinned to the head the turn left, as Node pins it.
+    let .Some(local) = crew.publish.head(at) else { return stopped(.RunnerThrew, [("detail", string("HEAD could not be read"))].to_vec()) }
+    let checked = crew.publish.rebase_onto(at, .Some(open.onto.clone()), local)
     crew.recheck.staged(mut lane, at, "rebase", crew.recheck.rebase_result(checked))
     match checked {
         .Onto { head: now, .. } => .Done { head: now.clone(), follow_up: follow_up.clone() },
@@ -272,7 +283,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         let extra: Option<std.json.Value> = .None
         if status == "done" {
             return accept(mut lane, at, open, envelope)
-        } else if status == "insufficient" && !crew.seat_value.truthy(crew.seat_value.at(details, "gap")) && open.changed && lane.tier != "mechanical" && ledger.progressed < crew.lead.MAX_PROGRESS_TURNS {
+        } else if status == "insufficient" && !crew.seat_value.truthy(crew.seat_value.at(details, "gap")) && open.changed && (lane.tier != "mechanical" || crew.lean_turn.finish_pass(lane.spec)) && ledger.progressed < crew.lead.MAX_PROGRESS_TURNS {
             ledger.progressed += 1
             crew.lean_turn.row(mut lane, "builder-continue", .None, [("id", string(crew.lane_core.text(envelope, "id") ?? "")), ("progressTurns", std.json.Value.from_u64(ledger.progressed))].to_vec())
             extra = .Some(crew.lead.item("builder-continue", crew.lead.CONTINUE))
@@ -296,7 +307,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
 /// Offers the builder a free turn to resolve the rebase of a clean checkout onto `onto`, then routes
 /// its return as `resolveConflict` and `routeResolvedConflict` do. `request` is what every builder
 /// turn hears.
-pub fn resolve(mut lane: crew.lean_turn.Lane, at: crew.publish.Checkout, mut turns: Turns, mut ledger: crew.lead.Ledger, onto: str, conflicts: Vec<str>, request: std.json.Value) -> Resolved
+pub fn resolve(mut lane: crew.lean_turn.Lane, at: crew.publish.Checkout, mut turns: Turns, mut ledger: crew.lead.Ledger, onto: str, conflicts: Vec<str>, request: std.json.Value, held: str = "") -> Resolved
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
 fails { std.sys.IoError, crew.lean_turn.Unseated } {
     let named: Vec<std.json.Value> = []
@@ -307,12 +318,20 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
     if turns.taken >= MAX_TURNS || turns.taken > 0 && turns.base == onto { return stopped(.RebaseConflict, seen) }
     let found = crew.publish.head(at)
     let .Some(before) = found else { return stopped(.RunnerThrew, seen) }
+    if !held.is_empty() && before != held { return stopped(.HeadMoved, [("head", string(before)), ("expectedHead", string(held))].to_vec()) }
     turns.taken += 1
     turns.base = onto.clone()
     let about: Vec<(str, std.json.Value)> = [("checkout", string(at.cwd)), ("base", string(at.base)), ("onto", string(onto)), ("conflicts", paths.clone())].to_vec()
     let conflict: Vec<(str, std.json.Value)> = [("id", string("rebase-conflict")), ("severity", string("must-fix"))].to_vec()
     for (key, value) in about { conflict.push((key.clone(), value.clone())) }
-    conflict.push(("summary", string("Rebase ${at.cwd} onto $onto and resolve conflicts in ${std.json.encode(paths)}. Inspect the base-side commits with `git log HEAD..$onto` before rebasing. Keep both sides unless they contradict. Complete the rebase, leave a clean tree, and record what you resolved in details.notes.")))
+    // A republication's builder is also told what a merge of the two sides alone would get wrong.
+    let again = if crew.record_json.get(lane.spec, "finish") is .Some(fin) && crew.record_json.get(fin, "republish") is .Some(_) {
+        let regenerate = if crew.record_json.get(lane.spec, "generated") is .Some(g) {
+            "Regenerate ${std.json.encode(crew.record_json.get(g, "paths") ?? .Null)} with ${std.json.encode(crew.record_json.get(g, "command") ?? .Null)}; never hand-merge generated files. "
+        } else { "" }
+        "Recompute count ratchets from both sides. $regenerate"
+    } else { "" }
+    conflict.push(("summary", string("Rebase ${at.cwd} onto $onto and resolve conflicts in ${std.json.encode(paths)}. Inspect the base-side commits with `git log HEAD..$onto` before rebasing. Keep both sides unless they contradict. ${again}Complete the rebase, leave a clean tree, and record what you resolved in details.notes.")))
     let state = uncommitted(at)
     ledger.refunded = false
     let got = asked(mut lane, mut turns, request, [crew.record_json.object(conflict)].to_vec(), false)?
@@ -328,7 +347,11 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
     match rebased {
         .Onto { head: now, .. } => { head = now.clone() },
         _ => {
-            if rebased is .Refused { .. } && detail == "cleanup-unproven" { return .Unproven { detail: detail.clone() } }
+            // Nothing undoes, resets or cleans a checkout that is not proven (crew/loop.mjs:1726).
+            if why == .CleanupUnproven {
+                seen.push(("detail", string(detail)))
+                return stopped(why, seen)
+            }
             if !undo(mut lane, at, before) { return stopped(.RunnerThrew, [("detail", string("cleanup-unproven"))].to_vec()) }
             let status = if got.envelope is .Some(envelope) { crew.lane_core.text(envelope, "status") ?? "" } else { "" }
             // What the turn returned when it was not `done`, else the rebase it left unfinished.

@@ -57,13 +57,26 @@ pub fn Lane.resume(mut lane: Lane, kept: Lane) {
     lane.guidance = kept.guidance.clone()
 }
 
-/// The operator's words ahead of what a seat hears, as Node's `guided`.
+/// The guidance a finish spec holds, as the item every seat hears.
+pub fn finish_words(spec: std.json.Value) -> Option<std.json.Value> {
+    let fin = at(spec, "finish")
+    let .Some(words) = crew.record_json.text(at(fin, "guidance")) else { return .None }
+    let kind = if at(fin, "planning").is_null() { "finish run" } else { "resumed lane" }
+    .Some(crew.record_json.object([("id", string("finish-return")), ("summary", string("The operator supplied guidance for this $kind. It stands for the whole $kind and outranks the plan and a lead ruling where they differ.")), ("guidance", string(words))].to_vec()))
+}
+
+/// The operator's words ahead of what a seat hears, as Node's `guided` and `withGuidance`.
 fn guided(lane: Lane, request: std.json.Value) -> std.json.Value {
-    if lane.guidance.len() == 0 { return request.clone() }
+    let spec_words = finish_words(lane.spec)
+    // The outward scan hears the brief alone, and a request that places the words itself keeps them there.
+    if crew.record_json.boolean(at(request, "outwardReview")) == .Some(true) { spec_words = .None }
+    for item in crew.seat_value.items(at(request, "feedback")) { if text(item, "id") == "finish-return" { spec_words = .None } }
+    if lane.guidance.len() == 0 && spec_words.is_none() { return request.clone() }
     let out: Vec<std.json.Value> = []
     for words in lane.guidance {
         out.push(crew.record_json.object([("id", string("pause-return")), ("summary", string("The operator supplied guidance when resuming this paused lane. It stands for the rest of the run and outranks the plan and a lead ruling where they differ.")), ("guidance", string(words))].to_vec()))
     }
+    if spec_words is .Some(item) { out.push(item) }
     for item in crew.seat_value.items(at(request, "feedback")) { out.push(item.clone()) }
     let fields = crew.record_json.fields(request) ?? []
     crew.record_json.put(mut fields, "feedback", .List { items: out.items })
@@ -91,6 +104,8 @@ pub struct Seated {
     pub body: str
     /// The logical turns this seat may spend.
     pub rounds: u64
+    /// The roster or definition names them; otherwise they are the default.
+    pub saved: bool = false
 }
 
 /// A definition that cannot be seated, found before any seat runs.
@@ -242,6 +257,7 @@ pub fn seated(lane: Lane, role: str, files: Option<Vec<str>>) -> Seated needs { 
             charters: charter_links(body, source),
             source, body,
             rounds: (crew.record_json.integer(at(fields, "rounds")) ?? crew.r#loop.DEFAULT_ROUNDS.to_i64()).to_u64(),
+            saved: crew.seat_value.has(fields, "rounds"),
         }
     } catch {
         crew.agents.Refused { message, .. } => fail Unseated { why: message.clone() },
@@ -336,6 +352,14 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     crew.seat_prompt.render(request, lane.spec, def, section, do_not_flag, seat.agent, wait, prior)
 }
 
+/// Node's `budgetRow`: an onboarded finish names the saved budget on its check rows, which
+/// `--accept` compares.
+pub fn budget_row(spec: std.json.Value, budget: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    if crew.lane_core.is(spec, "shape", "finish") && crew.seat_value.has(spec, "onboarded") && !budget.is_null() { out.push(("timeoutMs", budget.clone())) }
+    out
+}
+
 /// Appends one journal row. A row that cannot be written is counted and never changes the outcome.
 pub fn row(mut lane: Lane, event: str, stage: Option<str>, fields: Vec<(str, std.json.Value)>) needs { std.sys.Fs, std.sys.Clock } {
     if event == "stage-end" { lane.ended = stage.clone() }
@@ -403,7 +427,7 @@ fails { std.sys.IoError } {
         prompt: .Some(prompt.clone()), session_file: session.clone(), turn_id: turn_id.clone(),
         return_path: return_path.clone(), brief_text: crew.lane_core.text(lane.spec, "brief"),
         plan_path: plan_path.clone(), brief_path: brief_path(lane),
-        partial_return_eligible: early && role == "builder" && lane.tier != "mechanical", binaries: crew.record_json.object([]),
+        partial_return_eligible: early && role == "builder" && (lane.tier != "mechanical" || (fixed_plan(lane.spec) && at(at(lane.spec, "finish"), "republish").is_null())), binaries: crew.record_json.object([]),
     }
     let result: std.json.Value = .Null
     let failure: Option<str> = .None
@@ -473,8 +497,19 @@ pub fn planned_path(task_dir: str, named: str) -> str {
     if named.starts_with("/") { named.clone() } else { "$task_dir/$named" }
 }
 
+/// A finish of a held build or a rebase: Node's `fixedPlan`.
+pub fn fixed_plan(spec: std.json.Value) -> bool {
+    let fin = at(spec, "finish")
+    !fin.is_null() && at(fin, "planning").is_null()
+}
+
+/// A finish of a held build: Node's `isFinish`, a fixed plan that is not a rebase.
+pub fn finish_pass(spec: std.json.Value) -> bool {
+    fixed_plan(spec) && at(at(spec, "finish"), "republish").is_null()
+}
+
 /// Node's `planArtifact`: a regular file that, links followed, lies inside the task dir.
-fn plan_artifact(task_dir: str, named: str) -> bool needs { std.sys.Fs } {
+pub fn plan_artifact(task_dir: str, named: str) -> bool needs { std.sys.Fs } {
     let path = planned_path(task_dir, named)
     if !is_file(path) { return false }
     try {
@@ -667,7 +702,7 @@ fails { std.sys.IoError, Unseated } {
                 if !given.contains(id) { read.defects.push("closed finding $id is not in this assignment's feedback") }
             }
         }
-        if lane.tier == "mechanical" && role == "builder" && read.error.is_empty() && crew.lane_core.text(read.envelope, "status") == .Some("done") && !crew.seat_value.has(at(read.envelope, "details"), "subject") {
+        if lane.tier == "mechanical" && !fixed_plan(lane.spec) && role == "builder" && read.error.is_empty() && crew.lane_core.text(read.envelope, "status") == .Some("done") && !crew.seat_value.has(at(read.envelope, "details"), "subject") {
             read.defects.push("details.subject is required on a mechanical lane for the commit and PR")
         }
         let accepted = read.error.is_empty() && read.defects.is_empty()

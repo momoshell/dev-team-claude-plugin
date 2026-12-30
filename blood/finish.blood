@@ -1,6 +1,6 @@
 /// `crew finish`, as `crew/finish.mjs` does it: the stop report, `--accept`, `--return`, `--abandon`
-/// and `--rebase`. A return or rebase writes `finish.json` for Node's loop; a return from a Blood pause
-/// writes `resume.json` for the Blood one.
+/// and `--rebase`. A return or rebase writes `finish.json` for the loop `crew start` would launch; a return
+/// from a Blood pause writes `resume.json` for the Blood one.
 namespace crew.finish
 
 /// Why the verb refuses: `reason` is one of `FINISH_REASONS` in `crew/finish.mjs`.
@@ -1316,7 +1316,8 @@ needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, 
     let program = "node"
     let entry = ""
     try {
-        if run.resume.is_some() {
+        // A finish.json takes the loop `crew start` would; a pause stays in the runtime that paused.
+        if run.resume.is_some() || std.sys.Env.var("CREW_BLOOD_LOOP") == .Some("1") {
             program = "${std.sys.Process.self_path()?}"
             entry = "lean"
         } else {
@@ -2290,8 +2291,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
     let number = crew.lane_core.safe_uint(pr, "number") ?? 0
     let .Some(parsed) = crew.record_pr.parse_url(url) else { fail pr_refused("invalid-input") }
     if parsed.number != number || parsed.url != url || branch == base || unsafe_name(branch) || unsafe_name(base)
-        || (pr.get_view("headRefName").is_some() && crew.lane_core.text(pr, "headRefName") != .Some(branch.clone()))
-        || (pr.get_view("baseRefName").is_some() && crew.lane_core.text(pr, "baseRefName") != .Some(base.clone())) { fail pr_refused("invalid-input") }
+        || !crew.publish.names_refs(pr, branch, base) { fail pr_refused("invalid-input") }
     let parts = url.split("/")
     let owner = "${parts[3]}/${parts[4]}"
     for name in [branch.clone(), base.clone()] {

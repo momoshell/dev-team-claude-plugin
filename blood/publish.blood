@@ -17,6 +17,10 @@ pub struct Checkout {
     pub gh: str = "gh"
     /// Fetch the base by name, so a restricted refspec cannot leave its tracking ref stale.
     pub explicit_base: bool = false
+    /// The project's `generated` entry on a finish: a rebase regenerates conflicts in the paths it
+    /// declares. `regenerated` then says one did.
+    pub generated: std.json.Value = .Null
+    pub regenerated: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
     /// Host sleep given back to the commands run here since `take_credit`.
     pub slept_ns: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     pub clock_lost: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
@@ -35,11 +39,12 @@ impl std.Json for Checkout {
 
 /// The same checkout with no credit of its own.
 pub fn Checkout.twin(at: Checkout) -> Checkout {
-    Checkout { cwd: at.cwd.clone(), task_dir: at.task_dir.clone(), branch: at.branch.clone(), base: at.base.clone(), command_ms: at.command_ms, git: at.git.clone(), gh: at.gh.clone(), explicit_base: at.explicit_base }
+    Checkout { cwd: at.cwd.clone(), task_dir: at.task_dir.clone(), branch: at.branch.clone(), base: at.base.clone(), command_ms: at.command_ms, git: at.git.clone(), gh: at.gh.clone(), explicit_base: at.explicit_base, generated: at.generated.clone() }
 }
 
 /// Moves the credit of a `twin` back to `at`.
 pub fn Checkout.repay(at: Checkout, twin: Checkout) {
+    if twin.regenerated.load(.Relaxed) { at.regenerated.store(true, .Relaxed) }
     let _ = at.slept_ns.fetch_add(twin.slept_ns.load(.Relaxed), .Relaxed)
     if twin.clock_lost.load(.Relaxed) { at.clock_lost.store(true, .Relaxed) }
 }
@@ -106,11 +111,11 @@ needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Si
     read(at, ["status", "--porcelain=v1", "--untracked-files=all"]) == .Some("")
 }
 
-/// A merge, pick, revert or rebase in progress, a held index lock or an unmerged path. A probe that
-/// fails counts as busy.
-fn busy(at: Checkout) -> bool
+/// A merge, pick, revert or rebase in progress, a held index or HEAD lock or an unmerged path. A
+/// probe that fails counts as busy.
+pub fn busy(at: Checkout) -> bool
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
-    for marker in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "index.lock"] {
+    for marker in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "index.lock", "HEAD.lock"] {
         let .Some(path) = read(at, ["rev-parse", "--path-format=absolute", "--git-path", marker.clone()]) else { return true }
         try {
             if std.sys.Fs.exists(path)? { return true }
@@ -129,9 +134,9 @@ needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Si
 
 /// The paths `tree` changes against HEAD, which before the commit is the lane's measured base; the
 /// shared `origin/<base>` ref may have moved since. `.None` when Git cannot say.
-pub fn changed(at: Checkout, tree: str) -> Option<Vec<str>>
+pub fn changed(at: Checkout, tree: str, from: str = "HEAD") -> Option<Vec<str>>
 needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
-    let listed = git(at, ["diff", "--name-only", "--no-renames", "-z", "HEAD", tree.clone()])
+    let listed = git(at, ["diff", "--name-only", "--no-renames", "-z", from.clone(), tree.clone()])
     if listed.status != "green" { return .None }
     let out: Vec<str> = []
     for path in listed.stdout.split("\0") { if !path.is_empty() { out.push(path.clone()) } }
@@ -249,13 +254,23 @@ fn retry_ms(out: crew.checks.Run, attempt: u64) -> Option<u64> {
 /// fetch that worked, else the last run of it.
 pub fn fetch_failure(at: Checkout) -> Option<crew.checks.Run>
 needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let failure: Option<crew.checks.Run> = .None
+    for one in fetch_attempts(at) { failure = if one.status == "green" { Option.None } else { Option.Some(one.clone()) } }
+    failure
+}
+
+/// Every run of one fetch, the last of which decides it.
+pub fn fetch_attempts(at: Checkout) -> Vec<crew.checks.Run>
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let ran: Vec<crew.checks.Run> = []
     let args: Vec<str> = ["fetch", "origin"].to_vec()
     if at.explicit_base { args = ["fetch", "--refmap=", "origin", "+refs/heads/${at.base}:refs/remotes/origin/${at.base}"].to_vec() }
     let attempt: u64 = 1
     loop {
         let out = git(at, args)
-        if out.status == "green" { return .None }
-        let .Some(wait) = retry_ms(out, attempt) else { return .Some(out) }
+        let again: Option<u64> = if out.status == "green" { .None } else { retry_ms(out, attempt) }
+        ran.push(out)
+        let .Some(wait) = again else { return ran }
         std.sys.Clock.sleep(std.time.nanos(wait * 1000000))
         attempt += 1
     }
@@ -270,6 +285,17 @@ pub enum Rebased {
 
 fn not_rebased(why: crew.r#loop.Stop, detail: str) -> Rebased {
     .Refused { why, detail: detail.clone() }
+}
+
+/// Whether `rev-list --count` answered with a number.
+fn counted(said: Option<str>) -> bool {
+    try {
+        let _ = (said ?? "").parse_u64()?
+        true
+    } catch {
+        std.Overflow { .. } => false,
+        std.Malformed { .. } => false,
+    }
 }
 
 /// An ignored file the base tracks can be overwritten by a rebase, and an abort does not bring it
@@ -297,21 +323,24 @@ needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Si
 }
 
 /// Rebases the clean lane branch on the fetched `origin/<base>`, resolved once. A conflict is
-/// undone and reported; no hook runs and nothing is regenerated.
-pub fn rebase(at: Checkout) -> Rebased
+/// undone and reported, unless the checkout regenerates it; no hook runs.
+pub fn rebase(at: Checkout, expected: str = "") -> Rebased
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
-    rebase_onto(at, .None)
+    rebase_onto(at, .None, expected)
 }
 
 /// `rebase` onto a commit already measured, so another lane's fetch cannot move it in between.
-pub fn rebase_onto(at: Checkout, pinned: Option<str>) -> Rebased
+pub fn rebase_onto(at: Checkout, pinned: Option<str>, expected: str = "") -> Rebased
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     let .Some(before) = head(at) else { return not_rebased(.RunnerThrew, "HEAD could not be read") }
+    if !expected.is_empty() && before != expected { return not_rebased(.DirtyWorktree, "checkout moved before rebase") }
     if read(at, ["symbolic-ref", "--short", "HEAD"]) != .Some(at.branch.clone()) || !clean(at) || busy(at) { return not_rebased(.DirtyWorktree, "the checkout is not clean on the lane branch") }
     let target = if pinned is .Some(oid) { "$oid^{commit}" } else { "refs/remotes/origin/${at.base}^{commit}" }
     let .Some(onto) = read(at, ["rev-parse", "--verify", "--quiet", target]) else { return not_rebased(.FetchFailed, "the base has no remote-tracking branch") }
     if collides(at, onto) != .Some(false) { return not_rebased(.DirtyWorktree, "ignored files the base tracks would be overwritten, or could not be listed") }
     let ahead = read(at, ["rev-list", "--count", "$onto..$before"])
+    // The count bounds the stops a regeneration passes, so it is read before anything moves.
+    if !at.generated.is_null() && !counted(ahead) { return not_rebased(.FetchFailed, "lane commits could not be counted") }
     let out = git(at, ["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false", "-c", "rebase.autoStash=false", "rebase", onto.clone()])
     if out.status == "green" {
         let .Some(after) = head(at) else { return not_rebased(.RunnerThrew, "HEAD could not be read") }
@@ -321,13 +350,22 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
         if ahead != .Some("0") && after != onto && read(at, ["rev-list", "--count", "$onto..$after"]) != ahead { return not_rebased(.RunnerThrew, "the rebase dropped a lane commit") }
         return .Onto { head: after, onto: onto.clone() }
     }
+    if !at.generated.is_null() && out.status == "red" {
+        if crew.regenerate.conflicts(at, before, onto, ahead) is .Some(done) {
+            return match done {
+                .Adopted { head } => .Onto { head: head.clone(), onto: onto.clone() },
+                .Undeclared { paths } => .Conflict { onto: onto.clone(), conflicts: paths.clone() },
+                .Failed { why, detail } => not_rebased(why, detail),
+            }
+        }
+    }
     let listed = git(at, ["diff", "--name-only", "-z", "--diff-filter=U"])
     let _ = git(at, ["rebase", "--abort"])
     // A rebase that finished and still reported failure leaves nothing to abort: put the branch back.
     if head(at) != .Some(before.clone()) && clean(at) && !busy(at) && read(at, ["symbolic-ref", "--short", "HEAD"]) == .Some(at.branch.clone()) {
         let _ = git(at, ["reset", "--quiet", "--keep", before.clone()])
     }
-    if head(at) != .Some(before.clone()) || !clean(at) { return not_rebased(.RunnerThrew, "cleanup-unproven") }
+    if head(at) != .Some(before.clone()) || !clean(at) { return not_rebased(.CleanupUnproven, "cleanup-unproven") }
     let conflicts: Vec<str> = []
     for path in listed.stdout.split("\0") { if !path.is_empty() { conflicts.push(path.clone()) } }
     if listed.status == "green" && !conflicts.is_empty() { return .Conflict { onto: onto.clone(), conflicts } }
@@ -493,10 +531,75 @@ needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Si
     if read(at, ["ls-remote", "origin", ref.clone()]) != .Some("$parent\t$ref") { return .Some((.PushFailed, "remote branch no longer names the published head")) }
     let pushed = git(at, ["push", "origin", "$sha:$ref"])
     if read(at, ["ls-remote", "origin", ref.clone()]) != .Some("$sha\t$ref") { return .Some((.PushFailed, unconfirmed(pushed))) }
+    edit_body(at, number, repo, body)
+}
+
+/// Rewrites the body of PR `number` of `repo` and reads it back.
+pub fn edit_body(at: Checkout, number: u64, repo: str, body: str) -> Option<(crew.r#loop.Stop, str)>
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     if gh(at, ["pr", "edit", "$number", "--repo", repo.clone(), "--body", body.clone()]).status != "green" { return .Some((.PrFailed, "the PR body was not updated")) }
     let viewed = gh(at, ["pr", "view", "$number", "--repo", repo.clone(), "--json", "body"])
     let found: Option<std.json.Value> = if viewed.status == "green" { crew.record_json.parse(viewed.stdout) } else { .None }
     let .Some(record) = found else { return .Some((.PrFailed, "the PR body was not confirmed")) }
     if member(record, "body") != body { return .Some((.PrFailed, "the PR body was not confirmed")) }
+    .None
+}
+
+/// Whether the ref names `pr` records, where it records them, are the lane's branch and base.
+pub fn names_refs(pr: std.json.Value, branch: str, base: str) -> bool {
+    (!crew.seat_value.has(pr, "headRefName") || member(pr, "headRefName") == branch)
+        && (!crew.seat_value.has(pr, "baseRefName") || member(pr, "baseRefName") == base)
+}
+
+/// `checkRepublish`: the clean checkout on `head`, origin and the open PR all name the publication
+/// whose head is `expected`. `onto` is empty when no base is recorded. `.Some` is why not.
+pub fn check_republish(at: Checkout, pr: Pr, expected: str, head_now: str, onto: str) -> Option<(crew.r#loop.Stop, str)>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let number = pr.number
+    let .Some(named) = crew.ci_wait.repository(pr.url, number) else { return .Some((.InvalidInput, "the PR URL names no repository")) }
+    let valid = crew.published_points.valid_oid(expected) && crew.published_points.valid_oid(head_now) && at.branch != at.base
+    if !valid || git(at, ["check-ref-format", "--branch", at.branch.clone()]).status != "green" || git(at, ["check-ref-format", "--branch", at.base.clone()]).status != "green" {
+        return .Some((.InvalidInput, "the publication is malformed"))
+    }
+    if head(at) != .Some(head_now.clone()) || read(at, ["symbolic-ref", "--short", "HEAD"]) != .Some(at.branch.clone()) || !clean(at) || busy(at) {
+        return .Some((.DirtyWorktree, "checkout is not clean on the expected branch and head"))
+    }
+    if !onto.is_empty() && (!crew.published_points.valid_oid(onto) || git(at, ["merge-base", "--is-ancestor", onto.clone(), expected.clone()]).status != "green") {
+        return .Some((.InvalidRemoteData, "published head is not proven on its recorded base"))
+    }
+    for args in [["remote", "get-url", "--all", "origin"].to_vec(), ["remote", "get-url", "--push", "--all", "origin"].to_vec()] {
+        let listed = git(at, args)
+        let remote = if listed.status == "green" { crew.onboard_record.github_repo(listed.stdout.trim().clone()) ?? "" } else { "" }
+        if remote.lower() != named.lower() { return .Some((.PrFailed, "origin does not name the recorded PR repository")) }
+    }
+    let viewed = gh(at, ["pr", "view", "$number", "--repo", "github.com/$named", "--json", "number,url,state,mergeable,headRefName,headRefOid,baseRefName,isCrossRepository"])
+    let found: Option<std.json.Value> = if viewed.status == "green" { crew.record_json.parse(viewed.stdout) } else { .None }
+    let mismatch = "live PR identity, branch, base or head does not match the publication"
+    let .Some(live) = found else { return .Some((.PrFailed, mismatch)) }
+    let same = if crew.record_json.get(live, "number") is .Some(n) { crew.record_json.integer(n) == .Some(number.to_i64()) } else { false }
+    let own = if crew.record_json.get(live, "isCrossRepository") is .Some(cross) { crew.record_json.boolean(cross) == .Some(false) } else { false }
+    if !same || !own || member(live, "url") != pr.url || member(live, "headRefName") != at.branch || member(live, "baseRefName") != at.base || member(live, "headRefOid") != expected {
+        return .Some((.PrFailed, mismatch))
+    }
+    if member(live, "state") != "OPEN" { return .Some((.PrFailed, "PR is not open")) }
+    .None
+}
+
+/// `pushRepublish`: the one writer that replaces a published branch, under a lease on `expected`. The
+/// replacement is read back.
+pub fn push_republish(at: Checkout, sha: str, expected: str, pr: Pr) -> Option<(crew.r#loop.Stop, str)>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    if sha == expected { return .Some((.PushFailed, "rebase did not produce a replacement head")) }
+    if check_republish(at, pr, expected, sha, "") is .Some(why) { return .Some((why.0, why.1.clone())) }
+    let ref = "refs/heads/${at.branch}"
+    let pushed = git(at, ["push", "--porcelain", "--force-with-lease=$ref:$expected", "origin", "$sha:$ref"])
+    if pushed.status != "green" { return .Some((.PushFailed, pushed.stderr.trim().clone())) }
+    // An up-to-date push bypasses the lease: only a reported update of this ref counts.
+    let replaced = false
+    for line in pushed.stdout.split("\n") {
+        if (line.starts_with("+\t") || line.starts_with(" \t")) && line[2..line.len()].starts_with("$sha:$ref\t") { replaced = true }
+    }
+    if !replaced { return .Some((.PushFailed, "git did not report replacing the leased ref")) }
+    if read(at, ["ls-remote", "origin", ref.clone()]) != .Some("$sha\t$ref") { return .Some((.PushFailed, "replacement head was not confirmed on origin")) }
     .None
 }

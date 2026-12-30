@@ -1,0 +1,286 @@
+/// `regenerateConflicts` of `crew/checks.mjs`: a rebase stopped only in declared generated files keeps
+/// the base's copy, and the project's command writes them again in a scratch checkout.
+namespace crew.regenerate
+
+pub enum Done {
+    /// The lane is on `head`, regenerated.
+    Adopted { head: str }
+    /// A conflict the command cannot settle. The checkout is as it was.
+    Undeclared { paths: Vec<str> }
+    Failed { why: crew.r#loop.Stop, detail: str }
+}
+
+fn at_key(v: std.json.Value, key: str) -> std.json.Value {
+    crew.record_json.get(v, key) ?? .Null
+}
+
+/// `validGenerated`.
+pub fn sound(given: std.json.Value) -> bool {
+    let paths = crew.seat_value.items(at_key(given, "paths"))
+    let command = crew.record_json.text(at_key(given, "command")) ?? ""
+    let ok = paths.len() > 0 && crew.record_json.list(at_key(given, "args")).is_some()
+        && !command.trim().is_empty() && !command.contains("\u{0}")
+        && (!crew.seat_value.has(given, "timeoutMs") || crew.onboard_record.valid_setting("suiteTimeoutMs", at_key(given, "timeoutMs")))
+    for one in paths {
+        let path = crew.record_json.text(one) ?? ""
+        let file = if path.ends_with("/") { path[0..path.len() - 1].clone() } else { path.clone() }
+        if !crew.onboard_record.literal_relative(file) || path.contains("*") || path.contains("?") || path.contains("[") || path.contains("]") { ok = false }
+    }
+    for one in crew.seat_value.items(at_key(given, "args")) {
+        let .Some(arg) = crew.record_json.text(one) else {
+            ok = false
+            continue
+        }
+        if arg.contains("\u{0}") { ok = false }
+    }
+    ok
+}
+
+fn declared(given: std.json.Value, path: str) -> bool {
+    for one in crew.seat_value.items(at_key(given, "paths")) {
+        let entry = crew.record_json.text(one) ?? ""
+        if (entry.ends_with("/") && path.starts_with(entry)) || path == entry { return true }
+    }
+    false
+}
+
+/// Whether an `ls-files --unmerged` record is the base's copy: the stage ends the header, ahead of the path.
+fn base_stage(entry: str) -> bool {
+    let parts = entry.split("\t")
+    parts.len() > 1 && parts[0].ends_with(" 2")
+}
+
+fn git(at: crew.publish.Checkout, args: Vec<str>) -> crew.checks.Run
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    crew.publish.git(at, args)
+}
+
+/// `git` with no hook, signature or editor, as a rebase or a commit here runs.
+fn quiet(at: crew.publish.Checkout, args: Vec<str>) -> crew.checks.Run
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let all: Vec<str> = ["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false", "-c", "core.editor=true"].to_vec()
+    for arg in args { all.push(arg.clone()) }
+    git(at, all)
+}
+
+fn names(at: crew.publish.Checkout, args: Vec<str>) -> Option<Vec<str>>
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let listed = git(at, args)
+    if listed.status != "green" { return .None }
+    let out: Vec<str> = []
+    for path in listed.stdout.split("\0") { if !path.is_empty() { out.push(path.clone()) } }
+    .Some(out)
+}
+
+fn unmerged(at: crew.publish.Checkout) -> Option<Vec<str>>
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    names(at, ["diff", "--name-only", "--diff-filter=U", "-z"].to_vec())
+}
+
+/// The changed paths of a status with no rename pairs.
+fn changed(at: crew.publish.Checkout) -> Option<Vec<str>>
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let .Some(entries) = names(at, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"].to_vec()) else { return .None }
+    let out: Vec<str> = []
+    for entry in entries { out.push(entry[3..entry.len()].clone()) }
+    .Some(out)
+}
+
+/// Node's `rebase-failed`: a scratch checkout nothing may be committed from.
+fn unproven(detail: str) -> Done {
+    .Failed { why: .FetchFailed, detail: detail.clone() }
+}
+
+/// Node's `notGreen`: a red command is `rebase-failed`, and one that was not measured keeps its reason.
+fn not_green(ran: crew.checks.Run, detail: str) -> Done {
+    if ran.status == "red" { return unproven(detail) }
+    .Failed { why: crew.lean.suite_stop(ran.reason), detail: detail.clone() }
+}
+
+fn cleanup_unproven() -> Done {
+    .Failed { why: .CleanupUnproven, detail: "cleanup-unproven" }
+}
+
+/// `.None` where the rebase stopped on no conflict: the ordinary handling takes it.
+pub fn conflicts(at: crew.publish.Checkout, before: str, onto: str, ahead: Option<str>) -> Option<Done>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let stopped: Vec<str> = []
+    let done = resolve(at, mut stopped, ahead)
+    if done is .None && stopped.len() == 0 { return .None }
+    let ended: Done = if done is .Some(refused) { refused } else { regenerated(at, before, onto, stopped) }
+    if ended is .Adopted { .. } {
+        at.regenerated.store(true, .Relaxed)
+        return .Some(ended)
+    }
+    // The command never ran in this checkout, so reset and clean leave its ignored files alone.
+    let _ = git(at, ["rebase", "--abort"])
+    let _ = git(at, ["reset", "--quiet", "--hard", before.clone()])
+    let _ = git(at, ["clean", "--quiet", "-f", "-d"])
+    if crew.publish.head(at) != .Some(before.clone()) || !crew.publish.clean(at) { return .Some(cleanup_unproven()) }
+    .Some(ended)
+}
+
+/// Passes every stop whose conflicts are all declared. `.Some` says why it could not.
+fn resolve(at: crew.publish.Checkout, mut stopped: Vec<str>, ahead: Option<str>) -> Option<Done>
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let limit = (ahead ?? "0").parse_u64() ?? 0
+    let outcome: Option<crew.checks.Run> = .None
+    for _ in 0..limit {
+        if outcome is .Some(ran) && ran.status != "red" { break }
+        let .Some(paths) = unmerged(at) else { return .Some(unproven("the conflict list could not be read")) }
+        if paths.len() == 0 { break }
+        let all = true
+        for path in paths {
+            if !stopped.contains(path) { stopped.push(path.clone()) }
+            if !declared(at.generated, path) { all = false }
+        }
+        if !all { return .Some(.Undeclared { paths }) }
+        for path in paths {
+            let stages = git(at, ["--literal-pathspecs", "ls-files", "--unmerged", "-z", "--", path.clone()])
+            if stages.status != "green" { return .Some(not_green(stages, "the conflict stages could not be read")) }
+            let ours = false
+            for entry in stages.stdout.split("\0") { if base_stage(entry) { ours = true } }
+            if ours {
+                let taken = git(at, ["--literal-pathspecs", "checkout", "--ours", "--", path.clone()])
+                if taken.status != "green" { return .Some(not_green(taken, "the base copy could not be taken")) }
+            }
+            let staged = git(at, if ours { ["--literal-pathspecs", "add", "--", path.clone()].to_vec() } else { ["--literal-pathspecs", "rm", "-f", "--ignore-unmatch", "--", path.clone()].to_vec() })
+            if staged.status != "green" { return .Some(not_green(staged, "the base copy could not be staged")) }
+        }
+        let ran = quiet(at, ["rebase", "--continue"].to_vec())
+        // A commit left empty by taking the base copy is skipped.
+        if ran.status == "red" && unmerged(at) == .Some([]) && git(at, ["diff", "--cached", "--quiet"]).status == "green" {
+            ran = quiet(at, ["rebase", "--skip"].to_vec())
+        }
+        outcome = .Some(ran)
+    }
+    if stopped.len() == 0 { return .None }
+    let .Some(ran) = outcome else { return .Some(unproven("the rebase did not finish")) }
+    if ran.status != "green" { return .Some(not_green(ran, "the rebase did not finish")) }
+    .None
+}
+
+fn regenerated(at: crew.publish.Checkout, before: str, onto: str, stopped: Vec<str>) -> Done
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let .Some(rebased) = crew.publish.head(at) else { return unproven("HEAD could not be read") }
+    let tree = "${at.task_dir}/crew-regenerate-${std.sys.Clock.now()}"
+    let added = quiet(at, ["worktree", "add", "--quiet", "--detach", tree.clone(), rebased.clone()].to_vec())
+    let made: Result<str, Done> = if added.status == "green" {
+        inside(crew.publish.Checkout { cwd: tree.clone(), task_dir: at.task_dir.clone(), branch: at.branch.clone(), base: at.base.clone(), command_ms: at.command_ms, git: at.git.clone(), generated: at.generated.clone() }, before, onto, rebased, stopped)
+    } else {
+        .Err(not_green(added, "the scratch checkout could not be added"))
+    }
+    let _ = git(at, ["worktree", "remove", "--force", tree.clone()])
+    let _ = git(at, ["worktree", "prune"])
+    let left = git(at, ["worktree", "list", "--porcelain"])
+    if left.status != "green" || left.stdout.contains(tree) { return cleanup_unproven() }
+    match made {
+        .Ok(head) => adopt(at, onto, rebased, head),
+        .Err(refused) => refused,
+    }
+}
+
+/// Node's `/^(?:<<<<<<<|>>>>>>>)/m` over the bytes: a line also starts after CR, U+2028 and U+2029.
+fn marked(bytes: Vec<u8>) -> bool {
+    let size = bytes.len()
+    for i in 0..size {
+        if i + 7 > size { break }
+        let first = bytes[i]
+        if first != 60u8 && first != 62u8 { continue }
+        let starts = i == 0 || bytes[i - 1] == 10u8 || bytes[i - 1] == 13u8
+            || (i >= 3 && bytes[i - 3] == 226u8 && bytes[i - 2] == 128u8 && (bytes[i - 1] == 168u8 || bytes[i - 1] == 169u8))
+        if !starts { continue }
+        let whole = true
+        for j in 1..7 { if bytes[i + j] != first { whole = false } }
+        if whole { return true }
+    }
+    false
+}
+
+/// Runs the command in the scratch checkout and commits what it wrote. `.Ok` is the new head.
+fn inside(tree: crew.publish.Checkout, before: str, onto: str, rebased: str, stopped: Vec<str>) -> Result<str, Done>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let args: Vec<str> = []
+    for one in crew.seat_value.items(at_key(tree.generated, "args")) { args.push(crew.record_json.text(one) ?? "") }
+    let limit = (crew.record_json.integer(at_key(tree.generated, "timeoutMs")) ?? 120000).to_u64()
+    let command = crew.record_json.text(at_key(tree.generated, "command")) ?? ""
+    let ran = run(tree.cwd, command, args, limit)
+    if ran.status != "green" { return .Err(if ran.status == "red" { .Undeclared { paths: stopped.clone() } } else { not_green(ran, "the regenerate command was not measured") }) }
+    if crew.publish.head(tree) != .Some(rebased.clone()) { return .Err(unproven("the regenerate command moved the head")) }
+    // The commit below must move no branch: an attached or busy scratch checkout is refused.
+    if git(tree, ["rev-parse", "--abbrev-ref", "HEAD"]).stdout.trim() != "HEAD" || crew.publish.busy(tree) { return .Err(unproven("regenerated paths could not be listed")) }
+    let .Some(written) = changed(tree) else { return .Err(unproven("regenerated paths could not be listed")) }
+    for path in written { if !declared(tree.generated, path) { return .Err(.Undeclared { paths: stopped.clone() }) } }
+    // A command may have force-staged ignored output; leave it in the disposable tree.
+    let .Some(staged) = names(tree, ["diff", "--cached", "--no-renames", "--name-only", "-z", "--diff-filter=A"].to_vec()) else { return .Err(unproven("regenerated paths could not be listed")) }
+    for path in staged {
+        let ignored = git(tree, ["check-ignore", "--no-index", "-q", "--", path.clone()])
+        if ignored.status == "green" {
+            let unstaged = git(tree, ["--literal-pathspecs", "reset", "-q", "HEAD", "--", path.clone()])
+            if unstaged.status != "green" { return .Err(not_green(unstaged, "ignored output could not be unstaged")) }
+        } else if ignored.status != "red" || ignored.code != .Some(1u8) { return .Err(not_green(ignored, "ignored output could not be unstaged")) }
+    }
+    let .Some(kept) = changed(tree) else { return .Err(unproven("regenerated paths could not be listed")) }
+    let checked: Vec<str> = []
+    for path in stopped { checked.push(path.clone()) }
+    for path in kept { checked.push(path.clone()) }
+    for path in checked {
+        try {
+            let file = "${tree.cwd}/$path"
+            if std.sys.Fs.lstat(file)?.kind is .File && marked(std.sys.Fs.read(file)?.view_of().to_vec()) { return .Err(.Undeclared { paths: stopped.clone() }) }
+        } catch {
+            std.sys.IoError { kind, .. } => { if !(kind is .NotFound) { return .Err(unproven("cannot read $path")) } },
+        }
+    }
+    if kept.len() > 0 {
+        let commit: Vec<str> = if rebased == onto { ["commit", "--quiet", "-C", before.clone()].to_vec() } else { ["commit", "--quiet", "--amend", "--no-edit"].to_vec() }
+        let added = git(tree, ["add", "-A", "--", "."])
+        let ended = if added.status == "green" { quiet(tree, commit) } else { added }
+        if ended.status != "green" { return .Err(not_green(ended, "the regenerated files could not be committed")) }
+    }
+    let .Some(head) = crew.publish.head(tree) else { return .Err(unproven("regenerated head could not be read")) }
+    .Ok(head)
+}
+
+/// Moves the lane to the regenerated commit, over no file of its own that Git does not track.
+fn adopt(at: crew.publish.Checkout, onto: str, rebased: str, head: str) -> Done
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let listed = git(at, ["diff-tree", "-r", "--name-only", "-z", "--diff-filter=A", rebased.clone(), head.clone()])
+    if listed.status != "green" { return not_green(listed, "regenerated paths could not be listed") }
+    // A file or link of the checkout's own may stand at the path or above it, ignored or not.
+    for path in listed.stdout.split("\0") {
+        if path.is_empty() { continue }
+        let parts = path.split("/")
+        let seen = at.cwd.clone()
+        for i in 0..parts.len() {
+            seen = "$seen/${parts[i]}"
+            try {
+                if !(std.sys.Fs.lstat(seen)?.kind is .Dir) || i + 1 == parts.len() { return .Failed { why: .DirtyWorktree, detail: "a regenerated file is already in the checkout: $path" } }
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    if !(kind is .NotFound) { return unproven("cannot inspect $path") }
+                    break
+                },
+            }
+        }
+    }
+    let kept = git(at, ["reset", "--quiet", "--keep", head.clone()])
+    if kept.status != "green" { return not_green(kept, "the regenerated checkout could not be proven clean and on its base") }
+    if crew.publish.head(at) != .Some(head.clone()) || !crew.publish.clean(at)
+        || git(at, ["merge-base", "--is-ancestor", onto.clone(), head.clone()]).status != "green" {
+        return unproven("the regenerated checkout could not be proven clean and on its base")
+    }
+    .Adopted { head: head.clone() }
+}
+
+fn run(dir: str, program: str, args: Vec<str>, timeout_ms: u64) -> crew.checks.Run
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    try {
+        let watcher = crew.child.stop_signals()?
+        let out = crew.checks.run(crew.checks.Spec { cwd: dir.clone(), program: program.clone(), args: args.clone(), env: crew.checks.clean_env(), timeout_ms }, crew.checks.Controls.new(), watcher)
+        crew.child.end_if_stopped(move watcher, out.stopped || out.status == "cancelled")?
+        out
+    } catch {
+        std.sys.IoError { .. } => crew.checks.Run { status: "unmeasured", reason: "spawn-error", code: .None, stdout: "", stderr: "", timed_out: false, unproven: false, stopped: false },
+    }
+}

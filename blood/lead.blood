@@ -29,6 +29,9 @@ pub struct Ledger {
     pub rulings: Vec<str> = []
     /// The last lead return.
     pub ruled: std.json.Value = .Null
+    /// A finish or a rebase: no reserve round, and a builder's extra turn brings no review with it.
+    @std.Json(omit_empty)
+    pub fixed: Option<bool> = .None
 }
 
 /// The logical turns of a seat: taken and allowed.
@@ -217,7 +220,8 @@ fn blocked(l: Ledger, held: Held, open: Vec<std.json.Value>) -> std.json.Value {
 }
 
 /// Asks the lead about `held`, inside the seat's round. `open` is what that seat was told.
-pub fn consult(mut lane: crew.lean_turn.Lane, mut l: Ledger, held: Held, open: Vec<std.json.Value>, progressed: bool, plan_path: str) -> Consulted
+/// `after` is heard behind the question itself.
+pub fn consult(mut lane: crew.lean_turn.Lane, mut l: Ledger, held: Held, open: Vec<std.json.Value>, progressed: bool, plan_path: str, after: Vec<std.json.Value> = [], routed: bool = false) -> Consulted
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
 fails { std.sys.IoError, crew.lean_turn.Unseated } {
     if crew.child.ending() { return halt(.Cancelled, .Null) }
@@ -227,11 +231,18 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         return halt(.LeadUnavailable, about(held, why))
     }
     let must: Vec<str> = []
+    let imported = crew.lean.tech_imported(lane.spec)
     for one in open {
         if text(one, "severity") != "must-fix" { continue }
-        let owner = if among(held.tech, one) { "tech-lead" } else if among(held.reviewer, one) { "reviewer" } else { "loop" }
+        let owner = if among(held.tech, one) || among(imported, one) { "tech-lead" } else if among(held.reviewer, one) { "reviewer" } else { "loop" }
         must.push("$owner\0${text(one, "id")}")
     }
+    // A finish of a held build seats no planner, so only the builder can be bounced to.
+    let finish = at(lane.spec, "finish")
+    let no_planner = !finish.is_null() && at(finish, "planning").is_null()
+    // Node lifts the two accept stops only for a finish pass, not for a rebase.
+    let finishing = crew.lean_turn.finish_pass(lane.spec)
+    let require_route = routed || !open.is_empty() && text(open[0], "id") == "open-findings-incomplete"
     let carried = false
     for key in must { if l.carried.contains(key) { carried = true } }
     l.carried = must
@@ -248,11 +259,12 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         }
         let last = l.lead.used + 1 >= l.lead.cap
         l.lead.used += 1
-        let targets: Vec<std.json.Value> = [string("builder"), string("planner")].to_vec()
+        let targets: Vec<std.json.Value> = if no_planner { [string("builder")].to_vec() } else { [string("builder"), string("planner")].to_vec() }
         let asked = object([("role", string(held.role)), ("reason", string(held.reason)), ("envelope", if held.envelope.is_null() { held.last.clone() } else { held.envelope.clone() }), ("held", held.envelope.clone()), ("feedback", list(feedback)), ("last", .Bool { value: last }), ("targets", list(targets))].to_vec())
         let given: Vec<std.json.Value> = [asked].to_vec()
         if again is .Some(first) { given = ahead(first, given) }
         again = .None
+        for one in after { given.push(one.clone()) }
         let request = object([("brief", string(text(lane.spec, "brief"))), ("planPath", string(plan_path)), ("feedback", list(given))].to_vec())
         let got = crew.lean_turn.turn(mut lane, "lead", "lead", request, .None)?
         let refused = if got.stop == .Some(crew.r#loop.Stop.AuthenticationFailed) { "authentication_failed" } else { "lead-refused" }
@@ -281,17 +293,19 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         let said = crew.lane_core.text(details, "instructions") ?? text(envelope, "summary")
         if decision == "escalate" { return halt(.LeadEscalated, about(held, [("lead", envelope.clone()), ("question", string(if crew.readgate.trim_space(question).is_empty() { text(envelope, "summary") } else { question }))].to_vec())) }
         if decision == "accept" {
-            if held.envelope.is_null() || held.role != "builder" { return .Bounce { target: held.role.clone(), summary: said } }
+            // A planning return holds a plan the lead may keep.
+            let kept_plan = held.role == "planner" && text(held.envelope, "status") == "done"
+            if held.envelope.is_null() || held.role != "builder" && !kept_plan { return .Bounce { target: held.role.clone(), summary: said } }
             if held.owes {
                 feedback = ahead(item("accept-owes-answers", "This batch owes an answer for every outward item and only a done return with all of them completes it: bounce to a permitted target, or escalate with a question."), feedback)
                 continue
             }
-            if held.reason == "insufficient" {
+            if held.reason == "insufficient" && (require_route || !finishing && lane.tier != "mechanical") {
                 feedback = ahead(item("accept-insufficient", "Route the builder insufficient to builder or planner, or escalate with a question."), feedback)
                 continue
             }
             // A mechanical lane has no plan or review to carry an unfinished build.
-            if lane.tier == "mechanical" && text(held.envelope, "status") != "done" {
+            if lane.tier == "mechanical" && !finishing && text(held.envelope, "status") != "done" {
                 let asked = at(at(held.envelope, "details"), "question")
                 return halt(.SeatEscalated, about(held, [("question", asked), ("lead", string(said))].to_vec()))
             }
@@ -299,6 +313,10 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         }
         if decision != "bounce" { return halt(.LeadRefused, about(held, [("lead", envelope.clone())].to_vec())) }
         let target = text(details, "target")
+        if no_planner && held.role == "builder" && target == "planner" {
+            feedback = ahead(item("finish-no-planner", "A finish run has no planner: bounce to builder with instructions it can apply, or escalate naming the plan gap in details.question."), feedback)
+            continue
+        }
         if target == "builder" && held.role == "builder" && progressed && !(held.reason == "round-bound" && carried) && l.progressed < MAX_PROGRESS_TURNS {
             l.lead.used -= 1
             l.progressed += 1
@@ -334,7 +352,7 @@ needs { std.sys.Fs, std.sys.Clock } {
 /// One more turn for `role`, and for a builder one more for each review of it.
 pub fn widen(mut l: Ledger, role: str) {
     l.grant(role)
-    if role == "builder" {
+    if role == "builder" && l.fixed != .Some(true) {
         l.grant("reviewer")
         l.grant("tech-lead")
     }

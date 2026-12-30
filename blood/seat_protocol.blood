@@ -61,7 +61,7 @@ fn review_role(role: str) -> bool {
     role == "reviewer" || role == "tech-lead"
 }
 
-fn finding_id(v: std.json.Value) -> bool {
+pub fn finding_id(v: std.json.Value) -> bool {
     let .Some(s) = crew.seat_value.str_of(v) else { return false }
     if s.is_empty() || s.len() > 64 { return false }
     for i in 0..s.len() {

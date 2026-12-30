@@ -146,7 +146,7 @@ fn field_defects(fields: Vec<(str, std.json.Value)>, prefix: str, mut out: Vec<s
     }
 }
 
-fn run_override_defects(role: str, entry: std.json.Value) -> Vec<str> {
+pub fn run_override_defects(role: str, entry: std.json.Value) -> Vec<str> {
     let out: Vec<str> = []
     let .Some(all) = crew.record_json.fields(entry) else {
         out.push("$role is an object")

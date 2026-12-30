@@ -512,7 +512,7 @@ fn docs_ids(report: std.json.Value) -> Vec<str> {
     out
 }
 
-fn valid_report(report: std.json.Value) -> bool {
+pub fn valid_report(report: std.json.Value) -> bool {
     if !report.is_object() || !is_list(get(report, "docsIds")) { return false }
     let partial = has(report, "dropped")
     let checked = has(report, "checks")

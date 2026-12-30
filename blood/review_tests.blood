@@ -28,12 +28,15 @@ test "findings two parts raised over the same lines reach the builder as one ite
         found("seam", 1, "must-fix", "cli/b.mjs:14:2"),
         found("seam", 2, "must-fix", "cli/b.mjs:15"),
     ].to_vec()
-    let out = group_split(all)
+    let out = group_split(all, Vec<std.json.Value>.new())
     assert out.len() == 5
     assert text(out[0], "severity") == "must-fix"
     let group = crew.seat_value.items(at(out[0], "findings"))
     assert group.len() == 3
     assert text(group[1], "location") == "cli/b.mjs:12-14" && text(group[2], "location") == "cli/b.mjs:14:2"
+    // An imported tech-lead finding stays on its own, whatever its id reads as.
+    let split = group_split([found("part-1", 2, "must-fix", "cli/b.mjs:40"), found("part-2", 1, "must-fix", "cli/b.mjs:40")].to_vec(), [found("part-2", 1, "must-fix", "cli/b.mjs:40")].to_vec())
+    assert split.len() == 2
 }
 
 test "a mechanical restart discards the build and plans again, and a failed discard plans nothing" {
@@ -134,7 +137,7 @@ test "the batch keeps the considers for the lead and counts what a reviewer left
 }
 
 test "a consider over the same lines as a blocker never reaches the builder in its place" {
-    let out = for_builder([found("part-1", 1, "consider", "cli/b.mjs:12"), found("seam", 1, "must-fix", "cli/b.mjs:12")].to_vec())
+    let out = for_builder([found("part-1", 1, "consider", "cli/b.mjs:12"), found("seam", 1, "must-fix", "cli/b.mjs:12")].to_vec(), Vec<std.json.Value>.new())
     assert out.len() == 1
     assert text(out[0], "id") == "seam-1-000000000000000000000000"
 }

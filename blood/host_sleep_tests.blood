@@ -1,23 +1,15 @@
 namespace crew.host_sleep
 
-fn ran(slept_s: u64, clock_lost: bool) -> crew.checks.Run {
-    crew.checks.Run { status: "red", reason: "exit-nonzero", code: .None, stdout: "", stderr: "", timed_out: false, unproven: false, stopped: false, slept_ns: slept_s * 1000000000, clock_lost }
-}
-
-test "a red run given back 30 seconds runs once more, and red again stops" {
-    assert after_sleep(true, false, ran(30, false), false) == .Rerun
-    assert after_sleep(false, true, ran(30, false), false) == .Rerun
-    assert after_sleep(true, false, ran(29, false), false) == .Keep
-    assert after_sleep(true, false, ran(60, true), false) == .Keep
-    assert after_sleep(false, false, ran(60, false), false) == .Keep
-    assert after_sleep(true, false, ran(0, false), true) == .Stop
-    assert after_sleep(false, false, ran(90, false), true) == .Keep
+test "a red run given back 30 seconds runs once more" {
+    let s: u64 = 1000000000
+    assert reruns(true, 30 * s, false) && !reruns(true, 29 * s, false)
+    assert !reruns(true, 60 * s, true) && !reruns(false, 60 * s, false)
 }
 
 test "a row carries the credit, nothing for none, and null when the clock went backwards" {
-    assert fields(ran(0, false)).len() == 0
-    assert std.json.encode(crew.record_json.object(fields(ran(7, false)))) == "{\"sleep_credited_s\":7.0}" || crew.record_json.encode(crew.record_json.object(fields(ran(7, false))), 0) == "{\"sleep_credited_s\":7}"
-    assert crew.record_json.encode(crew.record_json.object(fields(ran(60, true))), 0) == "{\"sleep_credited_s\":null,\"sleep_credit_reason\":\"clock-unavailable\"}"
+    assert fields(0, false).len() == 0
+    assert std.json.encode(crew.record_json.object(fields(7000000000, false))) == "{\"sleep_credited_s\":7.0}" || crew.record_json.encode(crew.record_json.object(fields(7000000000, false)), 0) == "{\"sleep_credited_s\":7}"
+    assert crew.record_json.encode(crew.record_json.object(fields(60000000000, true)), 0) == "{\"sleep_credited_s\":null,\"sleep_credit_reason\":\"clock-unavailable\"}"
     let back = crew.checks.Deadline { at: 100000000000, last: 50000000000, credit: true }
     assert !crew.checks.Deadline.expired(mut back, 40000000000)
     assert back.lost && back.slept == 0

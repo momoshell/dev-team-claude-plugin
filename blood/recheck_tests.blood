@@ -1,0 +1,83 @@
+namespace crew.recheck
+
+/// Runs `script` in `dir` and returns its trimmed output.
+fn sh(dir: str, script: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command("sh")
+    for arg in ["-c", "cd '$dir' && $script"] { std.sys.arg(mut command, arg) }
+    let ran = std.sys.Process.run_status(command)?
+    ran.stdout.trim().clone()
+}
+
+test "only links the build adds or changes are named, and only shared lock files allow a scoped recheck" {
+    provide { std.sys.Host } { provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let root = std.test.TempDir.path(dir).clone()
+        let at = crew.publish.Checkout { cwd: root.clone(), task_dir: root.clone(), branch: "lane", base: "trunk" }
+        let base = sh(root, "git init -q -b lane && git config user.name t && git config user.email t@example.invalid && echo a > a && echo l > yarn.lock && ln -s a old && git add . && git commit -qm base && git rev-parse HEAD")?
+        let _ = sh(root, "ln -s a added && rm a && ln -s yarn.lock a")?
+        let found = links(at) ?? []
+        assert found.len() == 2 && found[0] == "a" && found[1] == "added"
+        let built = sh(root, "git checkout -q -- a && rm added && echo mine >> yarn.lock && git commit -qam built && git rev-parse HEAD")?
+        let onto = sh(root, "git checkout -q -b up $base && echo theirs > yarn.lock && git commit -qam up && git rev-parse HEAD")?
+        let rebased = sh(root, "echo both > yarn.lock && git commit -qam rebased && git rev-parse HEAD")?
+        let ends = Ends { old_base: base.clone(), committed: built.clone(), onto: onto.clone(), rebased: rebased.clone() }
+        assert lock_shared(at, ends) is .Some((shared, _)) && shared.len() == 1 && shared[0] == "yarn.lock"
+        let again = Ends { old_base: base.clone(), committed: built.clone(), onto: onto.clone(), rebased: rebased.clone() }
+        assert crew.recheck.scope(at, again) is .Shared
+        let unread = Ends { old_base: base.clone(), committed: "0000000000000000000000000000000000000000", onto: onto.clone(), rebased: rebased.clone() }
+        assert crew.recheck.scope(at, unread) is .Unmeasured
+    } }
+}
+
+fn took(r: Route) -> str {
+    let review = match r.review { .Skipped => "none", .Scoped => "scoped", .Full => "full", .Fresh => "fresh" }
+    let out = review.clone()
+    if r.prove { out = "$out prove" }
+    if r.suite { out = "$out suite" }
+    if r.fast { out = "$out fast" }
+    if r.uncommit { out = "$out uncommit" }
+    if r.row { out = "$out row" }
+    if r.bound { out = "$out bound" }
+    out
+}
+
+priv fn routed(scope: Scope, ci: bool, mechanical: bool, rechecks: u64, resolved: bool, lock_only: bool) -> str {
+    took(route(Facts { mechanical, ci, scope, head_changed: true, rechecks, resolved, lock_only }))
+}
+
+test "every recheck route names what must run" {
+    assert took(route(Facts { mechanical: false, ci: false, scope: .Shared, head_changed: false, rechecks: 0, resolved: false, lock_only: false })) == "none"
+    assert routed(.Disjoint, false, false, 0, false, false) == "none prove row"
+    // A disjoint carry still publishes at the bound.
+    assert routed(.Disjoint, false, false, MAX_RECHECKS, false, false) == "none prove row"
+    assert routed(.Shared, false, false, 0, false, false) == "scoped prove suite uncommit row"
+    assert routed(.Shared, true, false, 0, false, false) == "scoped prove uncommit row"
+    assert routed(.Shared, false, false, 0, false, true) == "scoped prove fast row"
+    assert routed(.Unmeasured, false, false, 0, false, false) == "full prove suite uncommit row"
+    assert routed(.Disjoint, false, false, 0, true, false) == "fresh prove suite uncommit row"
+    assert routed(.Shared, false, false, 0, true, true) == "fresh prove suite uncommit row"
+    // The fourth counted recheck is one too many.
+    assert routed(.Shared, false, false, MAX_RECHECKS, false, true) == "scoped prove suite row bound"
+    assert routed(.Shared, false, true, 0, false, false) == "none prove suite"
+    assert routed(.Shared, true, true, 0, false, false) == "none prove"
+}
+
+test "a listing cut before its last name ends leaves the scope unmeasured" {
+    provide { std.sys.Host } { provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let root = std.test.TempDir.path(dir).clone()
+        std.sys.write_text("$root/git", "#!/bin/sh\nprintf 'a\\0b'\n")?
+        let _ = sh(root, "chmod +x git")?
+        let at = crew.publish.Checkout { cwd: root.clone(), task_dir: root.clone(), branch: "lane", base: "trunk", git: "$root/git" }
+        assert crew.recheck.scope(at, Ends { old_base: "a", committed: "b", onto: "c", rebased: "d" }) is .Unmeasured
+    } }
+}
+
+test "a green rebase names its head and base, a conflict its paths" {
+    let green = rebase_result(.Onto { head: "h", onto: "o" })
+    assert std.json.encode(green) == "{\"status\":\"green\",\"reason\":null,\"head\":\"h\",\"onto\":\"o\"}"
+    let red = rebase_result(.Conflict { onto: "o", conflicts: ["a", "b"].to_vec() })
+    assert std.json.encode(red) == "{\"status\":\"red\",\"reason\":\"rebase-conflict\",\"onto\":\"o\",\"conflicts\":[\"a\",\"b\"]}"
+}

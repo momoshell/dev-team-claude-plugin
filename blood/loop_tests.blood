@@ -1,24 +1,10 @@
 namespace crew.r#loop
 
-/// Where `events` leave a run, one stage-table step each.
-fn ending_of(events: Vec<Event>) -> Ending {
+test "an ended run takes no event, and the PR lists the steps that did not run" {
     let rows = table()
-    let state = start()
-    for i in 0..events.len() {
-        let .Some(next) = step(rows, Rounds {}, state, events[i]) else { return .Open }
-        state = next
-    }
-    state.ending
-}
-
-test "a lane out of builder rounds stops lead-unavailable and takes no event after its ending" {
-    // plan, fetch, rebase, then a build the fast check keeps sending back.
-    let events: Vec<Event> = [Event.Passed, Event.Passed, Event.Passed, Event.Passed, Event.Rework, Event.Passed, Event.Rework].to_vec()
-    assert ending_of(events) is .Stopped { why } && why.reason() == "lead-unavailable"
-    let rows = table()
-    let stopped = State { at: .Build, planned: 1, built: 1, reviewed: 0, ending: .Stopped { why: .NoProgress } }
-    assert step(rows, Rounds {}, stopped, .Passed).is_none()
-    for name in ["proof", "suite", "second-review", "outward-check", "lead", "recheck", "ci"] {
+    let stopped = State { at: .Build, tier: .Build, owed: false, ending: .Stopped { why: .NoProgress } }
+    assert step(rows, stopped, .Passed).is_none()
+    for name in ["outward-check"] {
         assert verification().contains("- $name: not run (step-not-ported)")
     }
 }
@@ -27,13 +13,13 @@ test "a failed commit, fetch, rebase or publish stops every later effect with on
     let rows = table()
     let failures: Vec<(Stage, Stop)> = [(Stage.Commit, Stop.CommitFailed), (Stage.Fetch, Stop.FetchFailed), (Stage.Rebase, Stop.FetchFailed), (Stage.Publish, Stop.PushFailed), (Stage.Publish, Stop.PrFailed)].to_vec()
     for (stage, why) in failures {
-        let at = State { at: stage, planned: 1, built: 1, reviewed: 1, ending: .Open }
-        let .Some(ended) = step(rows, Rounds {}, at, .Failed { why }) else {
+        let at = State { at: stage, tier: .Build, owed: false, ending: .Open }
+        let .Some(ended) = step(rows, at, .Failed { why }) else {
             assert false
             return
         }
         assert ended.ending == .Stopped { why }
-        assert step(rows, Rounds {}, ended, .Passed).is_none()
+        assert step(rows, ended, .Passed).is_none()
     }
 }
 
@@ -41,7 +27,7 @@ test "a stage whose work throws still ends the lane runner-threw" {
     let rows = table()
     for r in rows {
         if !r.ported { continue }
-        let at = State { at: r.stage, planned: 1, built: 1, reviewed: 1, ending: .Open }
-        assert step(rows, Rounds {}, at, .Failed { why: .RunnerThrew }).is_some()
+        let at = State { at: r.stage, tier: .Build, owed: false, ending: .Open }
+        assert step(rows, at, .Failed { why: .RunnerThrew }).is_some()
     }
 }

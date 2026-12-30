@@ -1,0 +1,211 @@
+/// The suite step: the project's command on the staged candidate, behind the suite lock when the
+/// lane takes it, with its `check` rows as Node writes them.
+namespace crew.suite
+
+/// Node's `JOURNAL_OUTPUT_TAIL`.
+const JOURNAL_TAIL: u64 = 4096
+
+/// What one attempt measured.
+pub struct Ran {
+    pub status: str
+    /// Empty when green.
+    pub reason: str
+    pub code: Option<u8>
+    pub stdout: str
+    pub stderr: str
+    /// The result as the `check` row has it.
+    pub result: std.json.Value = .Null
+    /// The host sleep given back to it, as `crew.checks.Run` has it.
+    pub slept_ns: u64 = 0
+    pub clock_lost: bool = false
+}
+
+/// The re-run after which a suite is red again.
+@derive(Copy, std.Eq)
+pub enum Rerun { None, Sleep, Environment }
+
+pub enum Outcome {
+    /// `signature` is the environment signature a green re-run followed, else empty.
+    Green { code: u8, signature: str }
+    Red { ran: Ran }
+    /// The lane cannot go on. `after` when the one re-run was red again, `.Environment` with its
+    /// signature.
+    Unmeasured { ran: Ran, after: Rerun, signature: str }
+}
+
+fn string(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+fn at(v: std.json.Value, key: str) -> std.json.Value {
+    crew.seat_value.at(v, key)
+}
+
+/// `spec.suite`'s command and arguments.
+pub fn argv(spec: std.json.Value) -> Vec<str> {
+    let suite = at(spec, "suite")
+    let out: Vec<str> = [crew.lane_core.text(suite, "command") ?? ""].to_vec()
+    for one in crew.seat_value.items(at(suite, "args")) { out.push(crew.seat_value.str_of(one) ?? "") }
+    out
+}
+
+/// The command on one line, as the PR, the commit and the repair turn name it.
+pub fn command(spec: std.json.Value) -> str {
+    std.text.join(argv(spec), " ").replace("\n", " ")
+}
+
+fn slots(spec: std.json.Value) -> Option<u64> {
+    if !crew.seat_value.has(spec, "suiteSlots") { return .Some(1) }
+    let value = at(spec, "suiteSlots")
+    if !crew.onboard_record.valid_setting("suiteSlots", value) { return .None }
+    .Some((crew.record_json.integer(value) ?? 1).to_u64())
+}
+
+/// The first configured environment signature either stream holds.
+fn signature(spec: std.json.Value, ran: Ran) -> str {
+    if ran.status != "red" || ran.reason != "exit-nonzero" { return "" }
+    for entry in crew.seat_value.items(at(spec, "environmentSignatures")) {
+        let wanted = crew.seat_value.str_of(entry) ?? ""
+        if !wanted.is_empty() && (ran.stdout.contains(wanted) || ran.stderr.contains(wanted)) { return wanted }
+    }
+    ""
+}
+
+fn unmeasured(reason: str) -> Ran {
+    Ran { status: "unmeasured", reason: reason.clone(), code: .None, stdout: "", stderr: "" }
+}
+
+fn end_of(text: str) -> str {
+    let from = if text.len() > JOURNAL_TAIL { text.len() - JOURNAL_TAIL } else { 0 }
+    while !text.is_char_boundary(from) { from += 1 }
+    text[from..text.len()].clone()
+}
+
+/// Writes the whole output beside the journal under a name no earlier attempt took.
+fn retain(mut row: Vec<(str, std.json.Value)>, task_dir: str, ran: Ran) needs { std.sys.Fs } {
+    let body = std.json.encode(crew.record_json.object([("stdout", string(ran.stdout)), ("stderr", string(ran.stderr))].to_vec()))
+    for n in 1u64..1000 {
+        let file = "check-suite-$n.json"
+        let path = "$task_dir/$file"
+        try {
+            if std.sys.Fs.exists(path)? { continue }
+            crew.onboard_record.create_new(path, std.bytes.of_str(body).view_of())?
+            row.push(("outputFile", string(file)))
+            return
+        } catch {
+            std.sys.IoError { .. } => { break },
+        }
+    }
+    row.push(("outputFile", .Null))
+    row.push(("outputError", crew.record_json.object([("code", std.json.Value.Null), ("message", string("the output could not be written"))].to_vec())))
+}
+
+/// Runs the command once: the turn in the queue, the command, the release.
+fn once(spec: std.json.Value, cwd: str, mut result: Vec<(str, std.json.Value)>) -> Ran
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { std.sys.IoError } {
+    let words = argv(spec)
+    let lane = crew.lane_core.text(spec, "id") ?? ""
+    let timeout: i64 = crew.record_json.integer(at(at(spec, "suite"), "timeoutMs")) ?? crew.checks.DEFAULT_TIMEOUT_MS.to_i64()
+    let .Some(count) = slots(spec) else { return unmeasured("invalid-input") }
+    if words[0].is_empty() || timeout <= 0 || timeout > crew.checks.MAX_TIMEOUT_MS.to_i64() { return unmeasured("invalid-input") }
+    let locked = crew.record_json.boolean(at(spec, "suiteLock")) == .Some(true)
+    let held: Option<crew.suite_lock.Held> = .None
+    let wait: Vec<(str, std.json.Value)> = []
+    if locked {
+        let taken = crew.suite_lock.acquire(cwd, lane, count, crew.suite_lock.Budgets {})
+        for (key, value) in taken.fields { wait.push((key.clone(), value.clone())) }
+        if taken.held is .Some(turn) {
+            held = .Some(crew.suite_lock.Held { path: turn.path.clone(), token: turn.token.clone() })
+        } else {
+            for (key, value) in wait { result.push((key.clone(), value.clone())) }
+            if !taken.error.is_empty() { result.push(("error", crew.record_json.object([("code", std.json.Value.Null), ("message", string(taken.error))].to_vec()))) }
+            return unmeasured(taken.reason)
+        }
+    }
+    let env: Vec<str> = []
+    for entry in crew.checks.clean_env() {
+        if !entry.starts_with("CREW_LANE=") { env.push(entry.clone()) }
+    }
+    env.push("CREW_LANE=$lane")
+    let program = if locked { std.sys.Process.self_path()? } else { words[0].clone() }
+    let args: Vec<str> = []
+    let errfile = "${crew.lane_core.text(spec, "taskDir") ?? cwd}/.suite-spawn-error-${std.sys.Clock.wall().ns}"
+    if locked { for one in ["suite-gate", errfile.clone()] { args.push(one.clone()) } }
+    for i in (if locked { 0u64 } else { 1u64 })..words.len() { args.push(words[i].clone()) }
+    let command = crew.checks.Spec { cwd: cwd.clone(), program, args, env, timeout_ms: timeout.to_u64() }
+    let watcher = crew.child.stop_signals()?
+    let controls = crew.checks.Controls.new()
+    controls.sleep_credit = true
+    let ran = if locked {
+        let turn: Option<crew.suite_lock.Held> = if held is .Some(h) { .Some(crew.suite_lock.Held { path: h.path.clone(), token: h.token.clone() }) } else { .None }
+        crew.checks.run_gated(command, controls, watcher, turn)
+    } else {
+        crew.checks.run(command, controls, watcher)
+    }
+    // A turn whose cleanup is not proved is kept: a contender must prove the group dead itself.
+    if !ran.unproven && held is .Some(turn) { let _ = crew.suite_lock.release(turn) }
+    crew.child.end_if_stopped(move watcher, ran.stopped || ran.status == "cancelled")?
+    let status = ran.status.clone()
+    let reason = ran.reason.clone()
+    let code = ran.code
+    let error = ran.error.clone()
+    if locked && std.sys.Fs.exists(errfile)? {
+        try { error = "cannot run ${std.sys.Fs.read_text(errfile)?}" } catch {
+            std.Malformed { .. } => { error = "cannot run ${words[0]}" },
+            _ => ?,
+        }
+        std.sys.Fs.remove(errfile)?
+        status = "unmeasured"
+        reason = "spawn-error"
+        code = .None
+    }
+    result.push(("timedOut", .Bool { value: ran.timed_out }))
+    result.push(("signal", if ran.signal is .Some(name) { string(name) } else { .Null }))
+    result.push(("cleanup", string(if ran.unproven { "unproven" } else { "proven" })))
+    for (key, value) in wait { result.push((key.clone(), value.clone())) }
+    for (key, value) in crew.host_sleep.fields(ran.slept_ns, ran.clock_lost) { result.push((key.clone(), value.clone())) }
+    if !error.is_empty() { result.push(("error", crew.record_json.object([("code", std.json.Value.Null), ("message", string(error))].to_vec()))) }
+    Ran { status, reason, code, stdout: ran.stdout.clone(), stderr: ran.stderr.clone(), slept_ns: ran.slept_ns, clock_lost: ran.clock_lost }
+}
+
+/// One attempt and its row. `triggered` is the signature that asked for it.
+fn attempt(mut lane: crew.lean_turn.Lane, triggered: str) -> Ran
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { std.sys.IoError } {
+    let started = std.sys.Clock.now()
+    let measured: Vec<(str, std.json.Value)> = []
+    let ran = once(lane.spec, lane.cwd, mut measured)?
+    let seconds = (std.sys.Clock.now() - started).to_f64() / 1000000000.0
+    let result: Vec<(str, std.json.Value)> = [("status", string(ran.status)), ("reason", if ran.reason.is_empty() { .Null } else { string(ran.reason) }), ("code", if ran.code is .Some(c) { std.json.Value.from_u64(c.to_u64()) } else { .Null }), ("stdout", string(end_of(ran.stdout))), ("stdoutBytes", std.json.Value.from_u64(ran.stdout.len())), ("stderr", string(end_of(ran.stderr))), ("stderrBytes", std.json.Value.from_u64(ran.stderr.len()))].to_vec()
+    for (key, value) in measured { result.push((key.clone(), value.clone())) }
+    let row: Vec<(str, std.json.Value)> = [("check", string("suite")), ("result", crew.record_json.object(result.clone())), ("seconds", std.json.Value.from_f64(seconds))].to_vec()
+    if ran.status != "green" { retain(mut row, lane.task_dir, ran) }
+    if !triggered.is_empty() { row.push(("environmentSignature", string(triggered))) }
+    crew.lean_turn.row(mut lane, "check", .Some("suite"), row)
+    Ran { status: ran.status.clone(), reason: ran.reason.clone(), code: ran.code, stdout: ran.stdout.clone(), stderr: ran.stderr.clone(), result: crew.record_json.object(result), slept_ns: ran.slept_ns, clock_lost: ran.clock_lost }
+}
+
+/// The step. A red run that was given back enough host sleep, or else one with an environment
+/// signature, runs once more; nothing else is run again.
+pub fn run(mut lane: crew.lean_turn.Lane) -> Outcome
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { std.sys.IoError } {
+    let ran = attempt(mut lane, "")?
+    if crew.host_sleep.reruns(ran.status == "red", ran.slept_ns, ran.clock_lost) {
+        ran = attempt(mut lane, "")?
+        if ran.status == "green" { return .Green { code: ran.code ?? 0, signature: "" } }
+        let after: Rerun = if ran.status == "red" { .Sleep } else { .None }
+        return .Unmeasured { ran, after, signature: "" }
+    }
+    let triggered = signature(lane.spec, ran)
+    let repeated = ""
+    if !triggered.is_empty() {
+        ran = attempt(mut lane, triggered)?
+        repeated = signature(lane.spec, ran)
+    }
+    if !repeated.is_empty() { return .Unmeasured { ran, after: .Environment, signature: repeated } }
+    if ran.status == "green" { return .Green { code: ran.code ?? 0, signature: triggered } }
+    if ran.status == "red" { return .Red { ran } }
+    .Unmeasured { ran, after: .None, signature: "" }
+}

@@ -1,0 +1,134 @@
+namespace crew.suite_lock
+
+fn sh(dir: str, script: str) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("sh")
+    for arg in ["-c", script.clone()] { std.sys.arg(mut cmd, arg) }
+    std.sys.in_dir(mut cmd, dir)
+    std.sys.Process.run_status(cmd)?.status == .Code { code: 0 }
+}
+
+/// The state of the turn on disk, or why the folder cannot be read.
+fn state_of(lock: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.ProcSys, crew.run_pid.ProbeIo } {
+    try {
+        crew.lane_core.text(observe(lock, std.sys.Env.hostname()?)?.holder, "state") ?? ""
+    } catch { std.sys.IoError { path, .. } => path }
+}
+
+/// Asks for a turn and gives up after `wait_ms`.
+fn ask(cwd: str, slots: u64, wait_ms: u64) -> Taken
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    acquire(cwd, "lane", slots, Budgets { wait_ms, poll_ms: 20 })
+}
+
+fn field(taken: Taken, key: str) -> std.json.Value {
+    crew.seat_value.at(crew.record_json.object(taken.fields.clone()), key)
+}
+
+fn slot(taken: Taken) -> i64 {
+    crew.record_json.integer(field(taken, "suite_lock_slot")) ?? 0
+}
+
+fn holder_state(taken: Taken) -> str {
+    crew.lane_core.text(field(taken, "suite_lock_holder"), "state") ?? ""
+}
+
+fn give_back(taken: Taken) -> bool needs { std.sys.Fs } {
+    if taken.held is .Some(turn) { release(turn) } else { false }
+}
+
+test "sibling worktrees share the slots, a third suite waits, and a released turn is taken by a new epoch" {
+    provide { std.sys.Host } {
+        provide { std.sys.ProcSys, std.sys.Signals.Test, std.os.Libc } {
+            let tmp = std.r#test.TempDir.with_prefix("suite-slots-")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let root = tmp.path()
+            assert sh(root, "git init -q a && cd a && git -c user.name=t -c user.email=t@e commit -q --allow-empty -m x && git worktree add -q ../b")?
+            let one = ask("$root/a", 2, 5000)
+            assert slot(one) == 1
+            // A lane that knows one slot sees only the first, which is taken.
+            let alone = ask("$root/b", 1, 1500)
+            assert alone.reason == "suite-lock-timeout" && holder_state(alone) == "live"
+            let two = ask("$root/b", 2, 5000)
+            assert slot(two) == 2
+            let three = ask("$root/a", 2, 1500)
+            assert three.reason == "suite-lock-timeout" && three.held.is_none()
+            assert crew.seat_value.items(field(three, "suite_lock_holders")).len() == 2
+            assert give_back(one)
+            assert slot(ask("$root/b", 2, 5000)) == 1
+            assert std.sys.Fs.exists("$root/a/.git/crew-suite-lock/1.json")? && std.sys.Fs.exists("$root/a/.git/crew-suite-lock/2.json")?
+        }
+    }
+}
+
+test "the lock folder is the one Node finds, and a folder that is not there is not made" {
+    provide { std.sys.Host } {
+        provide { std.sys.ProcSys, std.sys.Signals.Test, std.os.Libc } {
+            let tmp = std.r#test.TempDir.with_prefix("suite-folder-")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let root = tmp.path()
+            assert sh(root, "git init -q a && git init -q b && mkdir b/child a/away && ln -s ../b/child a/alias && ln -s ../../b/child a/away/alias")?
+            // `..` comes off before the link is followed: this is a's folder, not b's.
+            let patch = std.sys.EnvPatch.new().set("GIT_DIR", "$root/a/.git")?.set("GIT_COMMON_DIR", "$root/a/alias/../.git")?
+            provide { std.sys.Env.Overlay(patch) } { assert slot(ask("$root/a", 1, 5000)) == 1 }
+            assert std.sys.Fs.exists("$root/a/.git/crew-suite-lock/1.json")? && !std.sys.Fs.exists("$root/b/.git/crew-suite-lock")?
+            // Git finds b's folder here and Node none.
+            let away = std.sys.EnvPatch.new().set("GIT_DIR", "$root/a/.git")?.set("GIT_COMMON_DIR", "$root/a/away/alias/../.git")?
+            provide { std.sys.Env.Overlay(away) } { assert ask("$root/a", 1, 5000).reason == "suite-lock-unavailable" }
+            assert !std.sys.Fs.exists("$root/a/away/.git")?
+        }
+    }
+}
+
+test "a turn is free only when it is released, or when its process and its process group are both gone" {
+    provide { std.sys.Host } {
+        provide { std.sys.ProcSys, std.sys.Signals.Test, std.os.Libc, crew.run_pid.ProbeIo.Live } {
+            let tmp = std.r#test.TempDir.with_prefix("suite-holder-")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let root = tmp.path()
+            assert sh(root, "git init -q")?
+            let lock = "$root/.git/crew-suite-lock"
+            std.sys.Fs.make_dir_all(lock)?
+            let host = std.sys.Env.hostname()?
+            let gone = "{\"token\":\"t\",\"pid\":999999999,\"startedAt\":1,\"host\":\"$host\",\"lane\":\"old\"}"
+            let blocked = [
+                ("not json", ""),
+                (gone.replace(host, "elsewhere-$host"), ""),
+                (gone.replace("999999999", "1"), ""),
+                (gone.clone(), "not json"),
+                (gone.clone(), "{\"token\":\"other\",\"pgid\":999999999}"),
+            ]
+            for (record, group) in blocked {
+                std.sys.write_text("$lock/1.json", record)?
+                if !group.is_empty() { std.sys.write_text("$lock/1.json.group", group)? }
+                assert state_of(lock) == "unknown"
+            }
+            assert ask(root, 1, 1500).reason == "suite-lock-timeout"
+            // The holder is gone and the suite it started is not.
+            let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }
+            let cmd = std.sys.command("sleep")
+            std.sys.arg(mut cmd, "60")
+            let suite = std.sys.spawn_io(cmd, options)?
+            defer std.sys.IoChild.abort(move suite)
+            std.sys.write_text("$lock/1.json.group", "{\"token\":\"t\",\"pgid\":${suite.pid()}}")?
+            assert state_of(lock) == "live"
+            assert ask(root, 1, 1500).reason == "suite-lock-timeout"
+            std.sys.write_text("$lock/1.json.group", "{\"token\":\"t\",\"pgid\":999999999}")?
+            let next = ask(root, 1, 5000)
+            assert slot(next) == 1
+            assert std.sys.Fs.exists("$lock/2.json")?
+            // With no group on disk the gate never started a suite.
+            assert give_back(next)
+            std.sys.write_text("$lock/3.json", gone)?
+            assert slot(ask(root, 1, 5000)) == 1
+            // An epoch as large as Node reads is a turn, and one past that ends the queue.
+            std.sys.write_text("$lock/9007199254740990.json", "{}")?
+            assert state_of(lock) == "unknown"
+            std.sys.write_text("$lock/18446744073709551616.json", gone)?
+            assert state_of(lock).ends_with("suite lock epoch exhausted")
+            std.sys.Fs.remove("$lock/18446744073709551616.json")?
+            std.sys.write_text("$lock/9007199254740991.json", gone)?
+            assert state_of(lock).ends_with("suite lock epoch exhausted")
+            assert ask(root, 1, 5000).reason == "suite-lock-unavailable"
+        }
+    }
+}

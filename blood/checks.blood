@@ -1,5 +1,7 @@
-/// The command runner: `runSuite` of `crew/checks.mjs`, without the suite lock and slots. Host
-/// sleep credit is off unless `Controls.sleep_credit` is set; `Run` then says what was given back. A command runs in its own process group with bounded output and time, and the
+/// The command runner: `runSuite` of `crew/checks.mjs`. `run` is without the lock and `run_gated`
+/// runs a suite that holds a turn; the queue and slots are `crew.suite_lock`. Host
+/// sleep credit is off unless `Controls.sleep_credit` is set; `Run` then says what was given back.
+/// A command runs in its own process group with bounded output and time, and the
 /// group is proved gone before the run is reported as measured. POSIX only.
 namespace crew.checks
 
@@ -89,10 +91,18 @@ pub struct Run {
     clock_lost: bool = false
     /// The bytes of standard output, kept only with `Controls.raw_output`.
     raw: Vec<u8> = []
+    /// Why a `spawn-error` could not start the command.
+    error: str = ""
 }
 
 fn not_run(reason: str) -> Run {
     Run { status: "unmeasured", reason: reason.clone(), code: .None, stdout: "", stderr: "", timed_out: false, unproven: false, stopped: false }
+}
+
+fn unstarted(path: str) -> Run {
+    let r = not_run("spawn-error")
+    r.error = "io error at '$path'"
+    r
 }
 
 /// The environment `runSuite` gives a command.
@@ -129,7 +139,7 @@ pub fn git_env() -> Vec<str> needs { std.sys.Env } {
 }
 
 /// `live`, `dead` or `unknown`. Only ESRCH proves the group dead: EPERM is a live group.
-fn group_state(probe: Probe, pgid: i32) -> str needs { std.sys.ProcSys } {
+pub fn group_state(probe: Probe, pgid: i32) -> str needs { std.sys.ProcSys } {
     if pgid <= 1 { return "unknown" }
     let code: i32 = match probe {
         .Fails { errno } => errno,
@@ -208,7 +218,46 @@ needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
             },
         }
     } catch {
-        std.sys.IoError { .. } => not_run("spawn-error"),
+        std.sys.IoError { path, .. } => unstarted(path),
+    }
+}
+
+/// `run` for a suite behind the `crew suite-gate` in `spec`: the group of `held` is published before
+/// the gate is let go.
+pub fn run_gated(spec: Spec, controls: Controls, watcher: std.sys.SignalWatcher, held: Option<crew.suite_lock.Held>) -> Run
+needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    if spec.cwd == "" || spec.timeout_ms == 0 || spec.timeout_ms > MAX_TIMEOUT_MS { return not_run("invalid-input") }
+    let cmd = std.sys.command(spec.program)
+    for arg in spec.args { std.sys.arg(mut cmd, arg) }
+    std.sys.in_dir(mut cmd, spec.cwd)
+    cmd.env = .Some(spec.env.clone())
+    let options = std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
+    }
+    try {
+        let child = std.sys.spawn_io(cmd, options)?
+        defer std.sys.IoChild.abort(move child)
+        let unopened: Option<str> = .None
+        try {
+            crew.suite_lock.open_gate(mut child, held)?
+        } catch {
+            // A closed input ends the gate with nothing run.
+            std.sys.IoError { path, .. } => {
+                unopened = .Some(path.clone())
+                std.sys.IoChild.close_stdin(mut child)
+            },
+        }
+        try {
+            let ran = supervise(mut child, spec.timeout_ms, controls, watcher)?
+            if unopened is .Some(where_to) && !ran.unproven { unstarted(where_to) } else { ran }
+        } catch {
+            std.sys.IoError { .. } => Run {
+                status: "unmeasured", reason: "cleanup-unproven", code: .None, stdout: "", stderr: "",
+                timed_out: false, unproven: true, stopped: false,
+            },
+        }
+    } catch {
+        std.sys.IoError { path, .. } => unstarted(path),
     }
 }
 

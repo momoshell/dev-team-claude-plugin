@@ -1,0 +1,353 @@
+/// `predictConflict` of `crew/checks.mjs`: whether a tree would merge into the fetched base, measured
+/// without touching the lane branch, the index or the worktree.
+namespace crew.conflict
+
+fn string(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+fn missed(step: str, reason: str, onto: str) -> std.json.Value {
+    crew.record_json.object([("onto", if onto.is_empty() { std.json.Value.Null } else { string(onto) }), ("result", string("unmeasured")), ("step", string(step)), ("reason", string(reason))].to_vec())
+}
+
+fn oid(s: str) -> bool {
+    if s.len() != 40 && s.len() != 64 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+/// A merged path Git may name in a conflict: relative, whole and outside `.git`.
+fn plain(path: str) -> bool {
+    if path.contains("\u{FFFD}") { return false }
+    for part in path.split("/") {
+        if part.is_empty() || part == "." || part == ".." || part.lower() == ".git" { return false }
+    }
+    true
+}
+
+/// The fields of the `conflict-prediction` row: `clean`, `conflict` or `unmeasured`.
+pub fn predict(at: crew.publish.Checkout, tree: str) -> std.json.Value
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    if !oid(tree) { return missed("input", "invalid-input", "") }
+    let bad = crew.publish.command(at, ["check-ref-format", "--branch", at.base.clone()])
+    if bad.status != "green" { return missed("check-ref-format", bad.reason, "") }
+    let ref = "refs/remotes/origin/${at.base}"
+    // A successful default fetch need not update this ref, so the branch is named.
+    let fetched = crew.publish.command(at, ["fetch", "--refmap=", "origin", "+refs/heads/${at.base}:$ref"])
+    let attempt: u64 = 1
+    while attempt < 3 && fetched.reason == "exit-nonzero" && (fetched.stderr.contains("cannot lock ref") || fetched.stderr.contains("unable to update local ref")) {
+        std.sys.Clock.sleep(std.time.nanos(attempt * 1000000000))
+        fetched = crew.publish.command(at, ["fetch", "--refmap=", "origin", "+refs/heads/${at.base}:$ref"])
+        attempt += 1
+    }
+    if fetched.status != "green" { return missed("fetch", fetched.reason, "") }
+    let resolved = crew.publish.command(at, ["rev-parse", "--verify", "$ref^{commit}"])
+    if resolved.status != "green" { return missed("rev-parse", resolved.reason, "") }
+    let onto = resolved.stdout.trim().clone()
+    if !oid(onto) { return missed("rev-parse", "invalid-remote-data", "") }
+    let commit = crew.publish.command(at, ["commit-tree", "--no-gpg-sign", tree.clone(), "-p", "HEAD", "-m", "crew conflict prediction"])
+    if commit.status != "green" { return missed("commit-tree", commit.reason, onto) }
+    let head = commit.stdout.trim().clone()
+    if !oid(head) { return missed("commit-tree", "invalid-remote-data", onto) }
+    let merge = crew.publish.command(at, ["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", onto.clone(), head])
+    let conflict = merge.status == "red" && merge.reason == "exit-nonzero" && merge.code == .Some(1) && merge.signal.is_none() && !merge.timed_out
+    if merge.status != "green" && !conflict { return missed("merge-tree", merge.reason, onto) }
+    let parts = merge.stdout.split("\0")
+    // NUL framing ends the last name, so the split leaves one empty part after it.
+    let framed = merge.stdout.ends_with("\0") && parts.len() >= 2 && parts[0].len() == onto.len() && oid(parts[0].clone())
+    let conflicts: Vec<std.json.Value> = []
+    let sound = framed
+    if framed {
+        for i in 1..parts.len() - 1 {
+            if !plain(parts[i].clone()) { sound = false }
+            conflicts.push(string(parts[i].clone()))
+        }
+    }
+    if !sound || conflict != (conflicts.len() > 0) { return missed("merge-tree", "invalid-remote-data", onto) }
+    let fields: Vec<(str, std.json.Value)> = [("onto", string(onto)), ("result", string(if conflict { "conflict" } else { "clean" }))].to_vec()
+    if conflict { fields.push(("conflicts", .List { items: conflicts.items })) }
+    crew.record_json.object(fields)
+}
+
+/// Node's `MAX_CONFLICT_TURNS`.
+pub const MAX_TURNS: u64 = 3
+
+/// The conflict turns a lane has taken and the base the last one was for.
+@derive(std.Json)
+pub struct Turns {
+    pub taken: u64 = 0
+    pub base: str = ""
+    /// The notes of the last accepted turn that the lane has not taken, and that turn's number.
+    pub notes: Option<str> = .None
+    pub notes_turn: u64 = 0
+}
+
+pub enum Resolved {
+    /// The rebase is complete; `head` is the lane branch on `onto`, `follow_up` the envelope of a
+    /// later turn that committed more work there, else `.Null`.
+    Done { head: str, follow_up: std.json.Value }
+    /// The lane stops.
+    Stopped { why: crew.r#loop.Stop, observation: std.json.Value }
+    /// The rebase check could not prove the checkout, so nothing in it may be reset.
+    Unproven { detail: str }
+    /// The rebase is complete, and the lead has to rule on what the builder returned over it.
+    Held { open: Open }
+}
+
+/// A finished rebase whose builder is not done.
+pub struct Open {
+    pub head: str
+    pub onto: str
+    /// What a later turn hears ahead of the request's feedback.
+    pub given: Vec<std.json.Value>
+    /// Why the builder cannot go on: its return's status, or `round-bound` with no envelope.
+    pub reason: str = ""
+    pub envelope: std.json.Value = .Null
+    /// The builder's last return.
+    pub last: std.json.Value = .Null
+    /// No turn followed the resolution's own.
+    pub first: bool = true
+    /// The last turn changed the worktree.
+    pub changed: bool = false
+}
+
+pub fn Open.twin(o: Open) -> Open {
+    let given: Vec<std.json.Value> = []
+    for one in o.given { given.push(one.clone()) }
+    Open { head: o.head.clone(), onto: o.onto.clone(), given, reason: o.reason.clone(), envelope: o.envelope.clone(), last: o.last.clone(), first: o.first, changed: o.changed }
+}
+
+fn stopped(why: crew.r#loop.Stop, fields: Vec<(str, std.json.Value)>) -> Resolved {
+    .Stopped { why, observation: crew.record_json.object(fields) }
+}
+
+/// Node's rows for one command of the undo, or for the rebase it measures after a turn.
+fn measured(mut lane: crew.lean_turn.Lane, at: crew.publish.Checkout, name: str, status: str, reason: str) needs { std.sys.Fs, std.sys.Clock } {
+    let fields: Vec<(str, std.json.Value)> = [("status", string(status)), ("reason", if reason.is_empty() { std.json.Value.Null } else { string(reason) })].to_vec()
+    crew.recheck.staged(mut lane, at, name, crew.record_json.object(fields))
+}
+
+/// Puts the checkout back at `before`, the clean head from before the builder's turn. Nothing is
+/// reset unless the lane branch is the one checked out.
+fn undo(mut lane: crew.lean_turn.Lane, at: crew.publish.Checkout, before: str) -> bool
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    // There is nothing to abort when the builder left no rebase behind.
+    let aborted = crew.publish.command(at, ["rebase", "--abort"])
+    measured(mut lane, at, "conflict-undo", aborted.status, aborted.reason)
+    let branch = crew.publish.command(at, ["symbolic-ref", "--short", "HEAD"])
+    if branch.status != "green" || branch.stdout.trim() != at.branch { return false }
+    for args in [["reset", "--hard", before.clone()].to_vec(), ["clean", "-f", "-d"].to_vec()] {
+        let ran = crew.publish.command(at, args)
+        measured(mut lane, at, "conflict-undo", ran.status, ran.reason)
+        if ran.status != "green" { return false }
+    }
+    crew.publish.head(at) == .Some(before.clone())
+}
+
+/// What Node compares to say a turn changed the worktree: its uncommitted state, not its tree. A
+/// rebase that leaves a clean tree has changed nothing.
+fn uncommitted(at: crew.publish.Checkout) -> Option<str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    if crew.publish.clean(at) { return .Some("") }
+    // No listed path means the status itself could not be read.
+    if crew.publish.dirty(at).len() == 0 { return .None }
+    crew.publish.snapshot(at)
+}
+
+/// One `conflict` builder turn over `items`, ahead of what every builder turn hears.
+fn asked(mut lane: crew.lean_turn.Lane, mut turns: Turns, request: std.json.Value, items: Vec<std.json.Value>, follow_up: bool) -> crew.lean_turn.Turned
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
+fails { std.sys.IoError, crew.lean_turn.Unseated } {
+    let fields: Vec<(str, std.json.Value)> = crew.record_json.fields(request) ?? []
+    let feedback: Vec<std.json.Value> = []
+    for item in items { feedback.push(item.clone()) }
+    for earlier in crew.seat_value.items(crew.seat_value.at(request, "feedback")) { feedback.push(earlier.clone()) }
+    crew.record_json.put(mut fields, "feedback", .List { items: feedback.items })
+    // A held turn gets no wait-limit warning to return early on.
+    crew.record_json.put(mut fields, "partialReturnEligible", .Bool { value: false })
+    crew.lean_turn.row(mut lane, "stage-start", .Some("conflict"), [])
+    let files: Vec<str> = []
+    for file in crew.seat_value.items(crew.seat_value.at(request, "filesInScope")) {
+        if crew.seat_value.str_of(file) is .Some(path) { files.push(path.clone()) }
+    }
+    let scope: Option<Vec<str>> = if files.len() > 0 { .Some(files) } else { .None }
+    if follow_up { crew.record_json.put(mut fields, "conflictFollowUp", .Bool { value: true }) }
+    let got = crew.lean_turn.turn(mut lane, "conflict", "builder", crew.record_json.object(fields), scope)?
+    if got.envelope is .Some(envelope) {
+        turns.notes = .Some(crew.lane_core.text(crew.seat_value.at(envelope, "details"), "notes") ?? "")
+        turns.notes_turn = lane.turns
+    }
+    // Node ends a seat's stage with its envelope, held with its reason when it is not `done`.
+    let outcome: Vec<(str, std.json.Value)> = if got.envelope is .Some(envelope) {
+        let status = crew.lane_core.text(envelope, "status") ?? ""
+        let fields: Vec<(str, std.json.Value)> = [("envelope", envelope.clone())].to_vec()
+        if status == "done" { fields } else {
+            fields.push(("reason", string(status)))
+            [("held", crew.record_json.object(fields))].to_vec()
+        }
+    } else { [("status", string("unmeasured"))].to_vec() }
+    crew.lean_turn.row(mut lane, "stage-end", .Some("conflict"), [("outcome", crew.record_json.object(outcome))].to_vec())
+    got
+}
+
+/// Takes a builder's round for its next turn; false when none is left.
+fn took(mut ledger: crew.lead.Ledger) -> bool {
+    if ledger.builder.spent() { return false }
+    ledger.take("builder")
+    true
+}
+
+/// A later turn over the finished rebase, which has to commit its work there.
+fn follow(mut lane: crew.lean_turn.Lane, at: crew.publish.Checkout, mut turns: Turns, mut ledger: crew.lead.Ledger, request: std.json.Value, mut open: Open, extra: Option<std.json.Value>) -> crew.lean_turn.Turned
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
+fails { std.sys.IoError, crew.lean_turn.Unseated } {
+    let items: Vec<std.json.Value> = []
+    if extra is .Some(first) { items.push(first.clone()) }
+    for one in open.given {
+        if crew.lane_core.text(one, "id") != .Some("rebase-resolved") {
+            items.push(one.clone())
+            continue
+        }
+        let fields = crew.record_json.fields(one) ?? []
+        crew.record_json.put(mut fields, "summary", string("${crew.lane_core.text(one, "summary") ?? ""} Commit any follow-up work on the rebased HEAD before returning."))
+        items.push(crew.record_json.object(fields))
+    }
+    let start = uncommitted(at)
+    ledger.refunded = false
+    let got = asked(mut lane, mut turns, request, items, true)?
+    open.changed = start != uncommitted(at)
+    open.first = false
+    got
+}
+
+/// The resolution stands: a later turn's work is first checked against the same base, without
+/// undoing the resolution. `follow_up` is that turn's `done` return.
+pub fn accept(mut lane: crew.lean_turn.Lane, at: crew.publish.Checkout, open: Open, follow_up: std.json.Value) -> Resolved
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    if open.first { return .Done { head: open.head.clone(), follow_up: .Null } }
+    let checked = crew.publish.rebase_onto(at, .Some(open.onto.clone()))
+    crew.recheck.staged(mut lane, at, "rebase", crew.recheck.rebase_result(checked))
+    match checked {
+        .Onto { head: now, .. } => .Done { head: now.clone(), follow_up: follow_up.clone() },
+        .Conflict { onto, conflicts } => stopped(.RebaseConflict, [("onto", string(onto)), ("conflicts", .List { items: conflicts.map({ path => string(path) }).items })].to_vec()),
+        .Refused { why, detail } => stopped(why, [("detail", string(detail))].to_vec()),
+    }
+}
+
+/// One more turn after the lead sent the builder back.
+pub fn again(mut lane: crew.lean_turn.Lane, at: crew.publish.Checkout, mut turns: Turns, mut ledger: crew.lead.Ledger, request: std.json.Value, held: Open) -> Resolved
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
+fails { std.sys.IoError, crew.lean_turn.Unseated } {
+    let open = held.twin()
+    if !took(mut ledger) { return spent(open) }
+    let got = follow(mut lane, at, mut turns, mut ledger, request, mut open, .None)?
+    route(mut lane, at, mut turns, mut ledger, request, mut open, mut got)?
+}
+
+fn spent(open: Open) -> Resolved {
+    let held = open.twin()
+    held.reason = "round-bound"
+    held.envelope = .Null
+    .Held { open: held }
+}
+
+/// Node's `routeResolvedConflict`, up to what the lead decides.
+fn route(mut lane: crew.lean_turn.Lane, at: crew.publish.Checkout, mut turns: Turns, mut ledger: crew.lead.Ledger, request: std.json.Value, mut open: Open, mut got: crew.lean_turn.Turned) -> Resolved
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
+fails { std.sys.IoError, crew.lean_turn.Unseated } {
+    loop {
+        let .Some(envelope) = got.envelope else {
+            // The first turn's resolution stands without an envelope.
+            if open.first { return .Done { head: open.head.clone(), follow_up: .Null } }
+            return .Stopped { why: got.stop ?? .RunnerThrew, observation: got.observation.clone() }
+        }
+        let status = crew.lane_core.text(envelope, "status") ?? ""
+        let details = crew.seat_value.at(envelope, "details")
+        open.reason = status.clone()
+        open.envelope = envelope.clone()
+        open.last = envelope.clone()
+        let extra: Option<std.json.Value> = .None
+        if status == "done" {
+            return accept(mut lane, at, open, envelope)
+        } else if status == "insufficient" && !crew.seat_value.truthy(crew.seat_value.at(details, "gap")) && open.changed && lane.tier != "mechanical" && ledger.progressed < crew.lead.MAX_PROGRESS_TURNS {
+            ledger.progressed += 1
+            crew.lean_turn.row(mut lane, "builder-continue", .None, [("id", string(crew.lane_core.text(envelope, "id") ?? "")), ("progressTurns", std.json.Value.from_u64(ledger.progressed))].to_vec())
+            extra = .Some(crew.lead.item("builder-continue", crew.lead.CONTINUE))
+        } else if status == "escalate" && crew.readgate.trim_space(crew.lane_core.text(details, "question") ?? "").is_empty() {
+            if ledger.repeats("builder", envelope) { return .Stopped { why: .NoProgress, observation: crew.lead.repeated("builder", envelope) } }
+            // Node's retry spends a builder round.
+            if !took(mut ledger) { return spent(open) }
+            extra = .Some(crew.lead.question_item())
+        } else if status == "escalate" {
+            return stopped(.SeatEscalated, [("role", string("builder")), ("reason", string(status)), ("envelope", envelope.clone()), ("question", crew.seat_value.at(details, "question"))].to_vec())
+        } else if open.first && status != "insufficient" {
+            return .Done { head: open.head.clone(), follow_up: .Null }
+        } else {
+            return .Held { open: open.twin() }
+        }
+        got = follow(mut lane, at, mut turns, mut ledger, request, mut open, extra)?
+    }
+    stopped(.RunnerThrew, [])
+}
+
+/// Offers the builder a free turn to resolve the rebase of a clean checkout onto `onto`, then routes
+/// its return as `resolveConflict` and `routeResolvedConflict` do. `request` is what every builder
+/// turn hears.
+pub fn resolve(mut lane: crew.lean_turn.Lane, at: crew.publish.Checkout, mut turns: Turns, mut ledger: crew.lead.Ledger, onto: str, conflicts: Vec<str>, request: std.json.Value) -> Resolved
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
+fails { std.sys.IoError, crew.lean_turn.Unseated } {
+    let named: Vec<std.json.Value> = []
+    for path in conflicts { named.push(string(path)) }
+    let paths: std.json.Value = .List { items: named.items }
+    let seen: Vec<(str, std.json.Value)> = [("onto", string(onto)), ("conflicts", paths.clone())].to_vec()
+    // A second turn is only for a base that moved again.
+    if turns.taken >= MAX_TURNS || turns.taken > 0 && turns.base == onto { return stopped(.RebaseConflict, seen) }
+    let found = crew.publish.head(at)
+    let .Some(before) = found else { return stopped(.RunnerThrew, seen) }
+    turns.taken += 1
+    turns.base = onto.clone()
+    let about: Vec<(str, std.json.Value)> = [("checkout", string(at.cwd)), ("base", string(at.base)), ("onto", string(onto)), ("conflicts", paths.clone())].to_vec()
+    let conflict: Vec<(str, std.json.Value)> = [("id", string("rebase-conflict")), ("severity", string("must-fix"))].to_vec()
+    for (key, value) in about { conflict.push((key.clone(), value.clone())) }
+    conflict.push(("summary", string("Rebase ${at.cwd} onto $onto and resolve conflicts in ${std.json.encode(paths)}. Inspect the base-side commits with `git log HEAD..$onto` before rebasing. Keep both sides unless they contradict. Complete the rebase, leave a clean tree, and record what you resolved in details.notes.")))
+    let state = uncommitted(at)
+    ledger.refunded = false
+    let got = asked(mut lane, mut turns, request, [crew.record_json.object(conflict)].to_vec(), false)?
+    let rebased = crew.publish.rebase_onto(at, .Some(onto.clone()))
+    crew.recheck.staged(mut lane, at, "rebase", crew.recheck.rebase_result(rebased))
+    let head = ""
+    let left = match rebased {
+        .Onto { .. } => (crew.r#loop.Stop.RebaseConflict, ""),
+        .Conflict { conflicts: still, .. } => (crew.r#loop.Stop.RebaseConflict, std.text.join(still, "\n")),
+        .Refused { why, detail } => (why, detail.clone()),
+    }
+    let (why, detail) = left
+    match rebased {
+        .Onto { head: now, .. } => { head = now.clone() },
+        _ => {
+            if rebased is .Refused { .. } && detail == "cleanup-unproven" { return .Unproven { detail: detail.clone() } }
+            if !undo(mut lane, at, before) { return stopped(.RunnerThrew, [("detail", string("cleanup-unproven"))].to_vec()) }
+            let status = if got.envelope is .Some(envelope) { crew.lane_core.text(envelope, "status") ?? "" } else { "" }
+            // What the turn returned when it was not `done`, else the rebase it left unfinished.
+            let turn: std.json.Value = if got.envelope is .Some(envelope) {
+                if status == "done" {
+                    crew.record_json.object([("status", string("red")), ("reason", string(why.reason())), ("detail", string(detail))].to_vec())
+                } else {
+                    crew.record_json.object([("reason", string(status)), ("envelope", envelope.clone())].to_vec())
+                }
+            } else { got.observation.clone() }
+            seen.push(("status", string("red")))
+            seen.push(("reason", string("rebase-conflict")))
+            seen.push(("turn", turn))
+            return stopped(if got.stop == .Some(.AuthenticationFailed) { .AuthenticationFailed } else { .RebaseConflict }, seen)
+        },
+    }
+    let resolved: Vec<(str, std.json.Value)> = [("id", string("rebase-resolved"))].to_vec()
+    for (key, value) in about { resolved.push((key.clone(), value.clone())) }
+    resolved.push(("summary", string("The rebase onto $onto is complete. Keep the conflict resolution in the current tree and leave it clean.")))
+    let open = Open { head, onto: onto.clone(), given: [crew.record_json.object(resolved)].to_vec(), changed: state != uncommitted(at) }
+    route(mut lane, at, mut turns, mut ledger, request, mut open, mut got)?
+}

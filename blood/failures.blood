@@ -1,0 +1,283 @@
+/// `suiteFailures` of `crew/loop.mjs`: the tests and files a red run names, and the end of what it
+/// printed. Lengths are UTF-16 units, as Node counts them.
+namespace crew.failures
+
+pub const LIST_MAX: u64 = 40
+const TAIL_MAX: u64 = 2000
+const PREFIX_MAX: u64 = 1250
+
+pub struct Failures {
+    pub tests: Vec<str> = []
+    pub files: Vec<str> = []
+    pub tests_omitted: u64 = 0
+    pub files_omitted: u64 = 0
+    /// Empty when nothing was printed.
+    pub tail: Vec<str> = []
+}
+
+fn units(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i).to_u64()
+        if b >= 240 { n += 2 } else if b < 128 || b >= 192 { n += 1 }
+    }
+    n
+}
+
+/// The last `want` units of `s`, cut on a whole character.
+fn last(s: str, want: u64) -> str {
+    let n: u64 = 0
+    let from = s.len()
+    while from > 0 {
+        let at = from - 1
+        while at > 0 && !s.is_char_boundary(at) { at -= 1 }
+        let add: u64 = if s.byte(at).to_u64() >= 240 { 2 } else { 1 }
+        if n + add > want { break }
+        n += add
+        from = at
+    }
+    s[from..s.len()].clone()
+}
+
+fn space(b: u8) -> bool {
+    let n = b.to_u64()
+    n == 32 || n == 9 || n == 13 || n == 12 || n == 11
+}
+
+fn lead(s: str) -> str {
+    let at: u64 = 0
+    while at < s.len() && space(s.byte(at)) { at += 1 }
+    s[at..s.len()].clone()
+}
+
+fn trail(s: str) -> str {
+    let end = s.len()
+    while end > 0 && space(s.byte(end - 1)) { end -= 1 }
+    s[0..end].clone()
+}
+
+/// What follows `word` and at least one blank.
+fn after_word(s: str, word: str) -> Option<str> {
+    if !s.starts_with(word) || s.len() <= word.len() || !space(s.byte(word.len())) { return .None }
+    .Some(lead(s[word.len()..s.len()].clone()))
+}
+
+/// `\d+(\.\d+)?`, whole.
+fn number(s: str) -> bool {
+    let parts = s.split(".")
+    if parts.len() > 2 { return false }
+    for part in parts { if !crew.lane_core.all_digits(part.clone()) { return false } }
+    true
+}
+
+/// Where the last ` (` of `s` starts.
+fn last_open(s: str) -> Option<u64> {
+    let at = s.len()
+    while at > 1 {
+        at -= 1
+        if s.byte(at) == '(' && space(s.byte(at - 1)) { return .Some(at) }
+    }
+    .None
+}
+
+/// Node's ` (12.5ms)` after a spec name.
+fn without_millis(s: str) -> str {
+    if !s.ends_with("ms)") { return s.clone() }
+    let .Some(open) = last_open(s) else { return s.clone() }
+    if !number(s[open + 1..s.len() - 3].clone()) { return s.clone() }
+    let kept = trail(s[0..open].clone())
+    if kept.is_empty() { s.clone() } else { kept }
+}
+
+/// Vitest's duration after a cross: ` 12ms`, ` (1.5 s)`, ` (3ms`.
+fn without_duration(s: str) -> str {
+    let body = if s.ends_with(")") { s[0..s.len() - 1].clone() } else { s.clone() }
+    let unit: u64 = if body.ends_with("ms") { 2 } else if body.ends_with("s") { 1 } else { return s.clone() }
+    let head = trail(body[0..body.len() - unit].clone())
+    let at = head.len()
+    while at > 0 && (std.text.is_ascii_digit(head.byte(at - 1)) || head.byte(at - 1) == '.') { at -= 1 }
+    if !number(head[at..head.len()].clone()) { return s.clone() }
+    let before = head[0..at].clone()
+    if before.ends_with("(") { before = before[0..before.len() - 1].clone() }
+    if before.is_empty() || !space(before.byte(before.len() - 1)) { return s.clone() }
+    let kept = trail(before)
+    if kept.is_empty() { s.clone() } else { kept }
+}
+
+/// The name after nextest's `[ 1.2s]`.
+fn nextest(rest: str) -> Option<str> {
+    if !rest.starts_with("[") { return .None }
+    let close = rest.split("]")
+    if close.len() < 2 { return .None }
+    let time = lead(close[0][1..close[0].len()].clone())
+    if !time.ends_with("s") || !number(time[0..time.len() - 1].clone()) { return .None }
+    let after = rest[close[0].len() + 1..rest.len()].clone()
+    if after.is_empty() || !space(after.byte(0)) { return .None }
+    let name = lead(after)
+    if name.starts_with("(") {
+        let parts = name.split(")")
+        let inside = parts[0][1..parts[0].len()].clone()
+        let count = inside.split("/")
+        if parts.len() > 1 && count.len() == 2 && crew.lane_core.all_digits(count[0].clone()) && crew.lane_core.all_digits(count[1].clone()) {
+            let left = name[parts[0].len() + 1..name.len()].clone()
+            if !left.is_empty() && space(left.byte(0)) { name = lead(left) }
+        }
+    }
+    let kept = trail(name)
+    if kept.is_empty() { .None } else { .Some(kept) }
+}
+
+fn add(mut into: Vec<str>, mut seen: Set<str>, value: str) {
+    if seen.insert(value.clone()) { into.push(value.clone()) }
+}
+
+struct Found {
+    tests: Vec<str>
+    files: Vec<str>
+    seen_tests: Set<str>
+    seen_files: Set<str>
+}
+
+fn Found.test(mut f: Found, name: str) {
+    add(mut f.tests, mut f.seen_tests, name)
+}
+
+fn Found.file(mut f: Found, name: str) {
+    add(mut f.files, mut f.seen_files, name)
+}
+
+/// Reads one line. True when it names a failing test, which the tail then keeps.
+fn read_line(mut found: Found, line: str) -> bool {
+    let t = trail(lead(line))
+    if after_word(t, "test") is .Some(rest) {
+        if after_word(rest, "at") is .Some(where) && !where.is_empty() && where.split(" ").len() == 1 && where.split("\t").len() == 1 {
+            found.file(where)
+            return false
+        }
+    }
+    if t.starts_with("location:") {
+        let value = lead(t[9..t.len()].clone())
+        if value.starts_with("'") || value.starts_with("\"") { value = value[1..value.len()].clone() }
+        if value.ends_with("'") || value.ends_with("\"") { value = value[0..value.len() - 1].clone() }
+        value = trail(value)
+        if !value.is_empty() && !value.contains("'") && !value.contains("\"") {
+            found.file(value)
+            return false
+        }
+    }
+    if after_word(t, "✖") is .Some(rest) {
+        let name = without_millis(rest)
+        if !name.is_empty() && name != "failing tests" && name != "failing tests:" {
+            found.test(name)
+            return true
+        }
+    }
+    if after_word(t, "not") is .Some(rest) && after_word(rest, "ok") is .Some(numbered) {
+        let at: u64 = 0
+        while at < numbered.len() && std.text.is_ascii_digit(numbered.byte(at)) { at += 1 }
+        if at > 0 {
+            let name = lead(numbered[at..numbered.len()].clone())
+            if name.starts_with("-") { name = lead(name[1..name.len()].clone()) }
+            if !name.is_empty() {
+                found.test(name)
+                return true
+            }
+        }
+    }
+    if after_word(t, "FAIL") is .Some(rest) && nextest(rest) is .Some(name) {
+        found.test(name)
+        return true
+    }
+    if after_word(t, "test") is .Some(rest) && rest.ends_with("FAILED") {
+        let head = rest[0..rest.len() - 6].clone()
+        if !head.is_empty() && space(head.byte(head.len() - 1)) {
+            head = trail(head)
+            if head.ends_with("...") {
+                let name = head[0..head.len() - 3].clone()
+                if !name.is_empty() && space(name.byte(name.len() - 1)) {
+                    found.test(trail(name))
+                    return true
+                }
+            }
+        }
+    }
+    if after_word(t, "FAIL") is .Some(rest) {
+        let parts = rest.split(" > ")
+        if parts.len() > 1 {
+            found.file(trail(parts[0].clone()))
+            found.test(lead(rest[parts[0].len() + 3..rest.len()].clone()))
+            return true
+        }
+    }
+    if after_word(t, "×") is .Some(rest) {
+        let name = without_duration(rest)
+        if !name.is_empty() {
+            found.test(name)
+            return true
+        }
+    }
+    false
+}
+
+/// The end of `out`, led by the failure lines it would cut off.
+fn tail(out: str, failures: Vec<str>) -> str {
+    let longest = PREFIX_MAX
+    for line in failures { if units(line) > longest { longest = units(line) } }
+    let budget = if longest < TAIL_MAX - 1 { longest } else { TAIL_MAX - 1 }
+    let kept = Set.new()
+    let prefix = ""
+    let used: u64 = 0
+    loop {
+        let added = false
+        for line in failures {
+            let joint: u64 = if prefix.is_empty() { 0 } else { 1 }
+            if kept.contains(line.clone()) || used + joint + units(line) > budget { continue }
+            let trailing = last(out, TAIL_MAX - (if prefix.is_empty() { 0 } else { used + 1 }))
+            if trailing.contains(line) { continue }
+            if !prefix.is_empty() { prefix.push("\n") }
+            prefix.push(line)
+            used += joint + units(line)
+            let _ = kept.insert(line.clone())
+            added = true
+        }
+        if !added { break }
+    }
+    if prefix.is_empty() { return last(out, TAIL_MAX) }
+    let remaining = TAIL_MAX - used - 1
+    "$prefix\n${last(out, remaining)}"
+}
+
+fn first(all: Vec<str>, max: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for one in all {
+        if out.len() == max { break }
+        out.push(one.clone())
+    }
+    out
+}
+
+/// What one run printed, its standard output then its standard error.
+/// `max` bounds the names listed; the rest are counted.
+pub fn of(stdout: str, stderr: str, max: u64 = LIST_MAX) -> Failures {
+    let between = if !stdout.is_empty() && !stderr.is_empty() && !stdout.ends_with("\n") { "\n" } else { "" }
+    let out = "$stdout$between$stderr"
+    let found = Found { tests: [], files: [], seen_tests: Set.new(), seen_files: Set.new() }
+    let long = units(out) > TAIL_MAX
+    let failures: Vec<str> = []
+    let seen = Set.new()
+    for line in out.split("\n") {
+        if read_line(mut found, line.clone()) && long {
+            let kept = if line.ends_with("\r") { line[0..line.len() - 1].clone() } else { line.clone() }
+            add(mut failures, mut seen, kept)
+        }
+    }
+    let ended = tail(out, failures)
+    let kept: Vec<str> = []
+    if !ended.is_empty() { kept.push(ended) }
+    Failures {
+        tests: first(found.tests, max), files: first(found.files, max),
+        tests_omitted: if found.tests.len() > max { found.tests.len() - max } else { 0 },
+        files_omitted: if found.files.len() > max { found.files.len() - max } else { 0 },
+        tail: kept,
+    }
+}

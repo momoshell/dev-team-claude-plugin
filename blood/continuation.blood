@@ -59,12 +59,20 @@ pub fn close(at: Invocation) needs { std.sys.Fs } {
     if !at.dir.is_empty() { retire(at.dir) }
 }
 
+/// What Git and the file system say of one path.
+@derive(std.Json)
+pub struct Held {
+    pub path: str
+    pub held: str
+}
+
 /// What a resume must find unchanged: the commit and the ref it is on, and for each tracked or
 /// nonignored untracked path its index entries, status, mode and content.
+@derive(std.Json)
 pub struct Checkout {
     pub head: str
     /// Sorted by path.
-    pub paths: Vec<(str, str)>
+    pub paths: Vec<Held>
     /// What could not be read exactly.
     pub unreadable: Vec<str>
 }
@@ -123,7 +131,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
             let .Some(inner) = checkout(file, ms) else { return .None }
             if inner.unreadable.len() > 0 { return .None }
             let all = inner.head.clone()
-            for (path, held) in inner.paths { all.push("\0$path\0$held") }
+            for one in inner.paths { all.push("\0${one.path}\0${one.held}") }
             return .Some("repository ${std.enc.hex_32(std.crypto.sha256(all))}")
         }
         if !(found.kind is .File) { return .None }
@@ -169,14 +177,14 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
         let names: Vec<str> = []
         for (name, _) in paths.entries() { names.push(name.clone()) }
         names.sort()
-        let all: Vec<(str, str)> = []
+        let all: Vec<Held> = []
         for name in names {
             let held = if entry("$root/$name", filemode, ms) is .Some(found) { found } else {
                 unreadable.push(name.clone())
                 "unreadable"
             }
             add(mut paths, name, held)
-            all.push((name.clone(), paths.get(name) ?? ""))
+            all.push(Held { path: name.clone(), held: paths.get(name) ?? "" })
         }
         let .Some(verified) = git(at, ["rev-parse", "--verify", "-q", "HEAD"], true, mut unreadable)? else { return .None }
         let head = ""
@@ -230,15 +238,15 @@ pub fn drift(cwd: str, paused: Checkout, ms: u64) -> Option<Drift>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     let .Some(found) = checkout(cwd, ms) else { return .Some(Drift { changed: [], unreadable: .Some([]) }) }
     let before: std.Map<str, str> = std.Map.new()
-    for (path, held) in paused.paths { before.insert(path.clone(), held.clone()) }
+    for one in paused.paths { before.insert(one.path.clone(), one.held.clone()) }
     let changed: Vec<str> = []
-    for (path, held) in found.paths {
-        let same = if before.contains_str(path) { (before.get(path) ?? "") == held } else { false }
-        if !same { changed.push(path.clone()) }
+    for one in found.paths {
+        let same = if before.contains_str(one.path) { (before.get(one.path) ?? "") == one.held } else { false }
+        if !same { changed.push(one.path.clone()) }
     }
     let now: Vec<str> = []
-    for (path, _) in found.paths { now.push(path.clone()) }
-    for (path, _) in paused.paths { if !now.contains(path) { changed.push(path.clone()) } }
+    for one in found.paths { now.push(one.path.clone()) }
+    for one in paused.paths { if !now.contains(one.path) { changed.push(one.path.clone()) } }
     changed.sort()
     let unreadable: Option<Vec<str>> = .None
     if found.unreadable.len() > 0 {
@@ -257,9 +265,9 @@ pub fn record_name(token: str) -> str {
 }
 
 /// Writes the record beside its name first, so a reader never sees half of one.
-pub fn write(task_dir: str, token: str, record: std.json.Value) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn write(task_dir: str, token: str, record: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let name = record_name(token)
-    std.sys.write_text("$task_dir/$name.tmp", crew.record_json.encode(record, 0))?
+    std.sys.write_text("$task_dir/$name.tmp", record)?
     std.sys.Fs.rename("$task_dir/$name.tmp", "$task_dir/$name")?
     name
 }
@@ -271,8 +279,9 @@ pub struct Refused {
     pub node: bool = false
 }
 
-/// The record at `path`, which must be a file of the lane's own task dir and version `VERSION`.
-pub fn read(path: str, task_dir: str, lane: str, cwd: str) -> std.json.Value
+/// The text of the record at `path`, which must be a file of the lane's own task dir and version
+/// `VERSION`.
+pub fn read(path: str, task_dir: str, lane: str, cwd: str) -> str
 needs { std.sys.Fs } fails { Refused } {
     let pieces = path.split("/")
     let name = pieces[pieces.len() - 1].clone()
@@ -290,5 +299,5 @@ needs { std.sys.Fs } fails { Refused } {
     if crew.lane_core.text(record, "lane") != .Some(lane.clone()) || crew.lane_core.text(record, "cwd") != .Some(cwd.clone()) {
         fail Refused { why: "the pause record belongs to another lane" }
     }
-    record
+    text
 }

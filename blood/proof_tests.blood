@@ -1,0 +1,934 @@
+namespace crew.proof
+
+// Node's cases of `crew/proof.test.mjs` over real repositories. Scripts are JavaScript a `node` runs.
+
+fn sh(dir: str, script: str) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("sh")
+    for arg in ["-c", script.clone()] { std.sys.arg(mut cmd, arg) }
+    std.sys.in_dir(mut cmd, dir)
+    std.sys.Process.run_status(cmd)?.status == .Code { code: 0 }
+}
+
+fn put(dir: str, file: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$dir/$file"
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "$dir")?
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+fn init(dir: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    assert sh(dir, "git init -q")?
+}
+
+fn commit(dir: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    assert sh(dir, "git add -A && git -c user.name=t -c user.email=t@e commit -q --allow-empty -m base")?
+}
+
+/// A JUnit suite of the given cases.
+fn suite(cases: str) -> str { "<testsuite>$cases</testsuite>" }
+
+fn named(name: str) -> str { "<testcase name=\"$name\"/>" }
+
+fn failing(name: str) -> str { "<testcase name=\"$name\"><failure/></testcase>" }
+
+/// A runner that copies the test file to the report.
+const COPY: str = "import { copyFileSync } from 'node:fs'; copyFileSync(process.argv[2], process.argv[3])\n"
+
+const BROKEN: str = "process.exit(1)\n"
+
+fn want(file: str, title: str) -> str { "{\"file\":\"$file\",\"title\":\"$title\"}" }
+
+fn run(cwd: str, project: str, tests: str, ms: u64) -> Attempt
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
+fails { std.sys.IoError } {
+    let spec = if project.is_empty() { "{\"id\":\"t\"}" } else { "{\"id\":\"t\",\"project\":$project,\"projectDir\":\"$cwd\"}" }
+    let said = crew.record_json.parse(spec) ?? std.json.Value.Null
+    let all = crew.record_json.list(crew.record_json.parse("[$tests]") ?? std.json.Value.Null) ?? []
+    assert !said.is_null() && all.len() > 0
+    prove(Input { cwd: "$cwd", base: "HEAD", tests: all, spec: said, root: std.sys.Fs.resolve("..")? }, ms)?
+}
+
+/// `state/reason`, either empty when Node's is null.
+fn said(side: Side) -> str { "${side.state}/${side.reason}" }
+
+fn entry(extra: str) -> str { "{\"proof\":[{\"match\":\"**/*.xml\",\"run\":\"node run.mjs {file} {report}\"$extra}]}" }
+
+/// A repository whose base runner is `old` and whose build runner copies the report.
+fn built(dir: str, old: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    init(dir)?
+    put(dir, "run.mjs", old)?
+    commit(dir)?
+    put(dir, "run.mjs", COPY)?
+}
+
+test "a body failure on the old source and a pass on the build proves the test" {
+    provide { std.sys.Host } {
+      provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let d = "${std.test.TempDir.path(dir)}/repo"
+        init(d)?
+        put(d, "lib/add.mjs", "export const add = () => 0\n")?
+        let head = "import test from 'node:test'\nimport assert from 'node:assert/strict'\nimport { add } from './add.mjs'\ntest('add is a function', () => assert.equal(typeof add, 'function'))\n"
+        put(d, "lib/add.test.mjs", head)?
+        commit(d)?
+        assert sh(d, "git rev-parse HEAD > ../base")?
+        put(d, "lib/add.mjs", "export const add = () => 1\n")?
+        // A replacement ref must not stand in for the old source.
+        assert sh(d, "git add lib/add.mjs && git -c user.name=t -c user.email=t@e commit -qm next && git replace $(cat ../base) HEAD && git reset -q --soft $(cat ../base)")?
+        put(d, "lib/add.test.mjs", "${head}test('add returns one', () => assert.equal(add(), 1))\n")?
+        let got = run(d, "", "${want("lib/add.test.mjs", "add returns one")},${want("lib/add.test.mjs", "add is a function")}", 60000)?
+        assert got.status == "red"
+        assert said(got.rows[0].base) == "red/"
+        assert said(got.rows[0].build) == "green/"
+        assert got.rows[0].proven
+        assert got.rows[1].reason == "proof-not-red-on-base"
+      }
+    }
+}
+
+test "a configured runner proves a TypeScript test from its JUnit report" {
+    provide { std.sys.Host } {
+      provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let d = "${std.test.TempDir.path(dir)}/repo"
+        init(d)?
+        put(d, "lib/add.ts", "export const add = () => 0\n")?
+        commit(d)?
+        put(d, "lib/add.ts", "export const add = () => 1\n")?
+        put(d, "lib/add.test.ts", "import test from 'node:test'\nimport assert from 'node:assert/strict'\nimport { add } from './add.ts'\ntest('add is a function', () => assert.equal(typeof add, 'function'))\ntest('add returns one', () => assert.equal(add(), 1))\n")?
+        put(d, "lib/hook.test.ts", "import test, { beforeEach } from 'node:test'\nimport assert from 'node:assert/strict'\nimport { add } from './add.ts'\nbeforeEach(() => assert.equal(add(), 1))\ntest('empty', () => {})\n")?
+        let project = "{\"proof\":[{\"match\":\"**/*.test.ts\",\"run\":\"node --test --test-reporter=junit --test-reporter-destination={report} {file}\"}]}"
+        let got = run(d, project, "${want("lib/add.test.ts", "add returns one")},${want("lib/add.test.ts", "add is a function")},${want("lib/hook.test.ts", "empty")}", 60000)?
+        assert got.status == "red"
+        assert got.rows[0].proven
+        assert got.rows[1].reason == "proof-not-red-on-base"
+        assert said(got.rows[2].base) == "/hook-failed"
+        assert said(got.rows[2].build) == "green/"
+      }
+    }
+}
+
+@timeout(ms: 60000)
+test "a timed-out runner row is unmeasured on its own and the remaining rows are still proven" {
+    provide { std.sys.Host } {
+      provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let d = "${std.test.TempDir.path(dir)}/repo"
+        init(d)?
+        put(d, "runner.mjs", "import { readFileSync, writeFileSync } from 'node:fs'\nconst v = readFileSync('v', 'utf8')\nif (process.argv[2] === 'hang' && v === 'base') setInterval(() => {}, 1000)\nelse writeFileSync(process.argv[3], '<testsuite><testcase name=\"' + process.argv[2] + '\">' + (v === 'base' ? '<failure/>' : '') + '</testcase></testsuite>')\n")?
+        put(d, "v", "base")?
+        commit(d)?
+        put(d, "v", "build")?
+        put(d, "test.xml", "<testsuite/>")?
+        let got = run(d, "{\"proof\":[{\"match\":\"*.xml\",\"run\":\"node runner.mjs {title} {report}\"}]}", "${want("test.xml", "hang")},${want("test.xml", "works")}", 3000)?
+        assert got.reason == "proof-unproven"
+        assert said(got.rows[0].base) == "/timeout"
+        assert said(got.rows[0].build) == "green/"
+        assert got.rows[0].reason == "timeout"
+        assert got.rows[1].proven
+        assert only_timed_out(got)
+      }
+    }
+}
+
+test "JUnit failure, pass, error, skip, absence and duplicates map to the node proof states" {
+    provide { std.sys.Host } {
+      provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let d = "${std.test.TempDir.path(dir)}/repo"
+        init(d)?
+        commit(d)?
+        put(d, "tests/report.xml", suite("<testcase classname=\"t.a\" name=\"fails\"><failure/></testcase><testcase name=\"passes\"/><testcase name=\"errors\"><error/></testcase><testcase name=\"skips\"><skipped/></testcase>${named("twice")}${named("twice")}<!-- ${named("hidden")} -->"))?
+        let titles = ["t.a.fails", "passes", "errors", "skips", "absent", "twice", "hidden"].to_vec()
+        let tests = std.text.join(titles.map({ one => want("tests/report.xml", one) }), ",")
+        let got = run(d, "{\"proof\":[{\"match\":\"**/*.xml\",\"run\":\"cp {file} {report}\"}]}", tests, 60000)?
+        let states = ["red/", "green/", "/not-body-failure", "/skipped", "/title-unmatched", "/ambiguous", "/title-unmatched"]
+        for i in 0..states.len() { assert said(got.rows[i].base) == states[i] }
+      }
+    }
+}
+
+test "a report with no matching title is title-unmatched with its nearest name on both sides" {
+    provide { std.sys.Host } {
+      provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let d = "${std.test.TempDir.path(dir)}/repo"
+        assert nearest(["unrelated", "registry::wiring_tests::works"].to_vec(), "wiring_tests::works") == ["registry::wiring_tests::works"].to_vec()
+        assert nearest(["xabc", "yabc", "abcde"].to_vec(), "zabc") == ["xabc"].to_vec()
+        assert nearest(["longabc", "xabc"].to_vec(), "zabc") == ["xabc"].to_vec()
+        init(d)?
+        commit(d)?
+        put(d, "tests/report.xml", suite("<error message=\"load failed\"/>${named("other")}"))?
+        let got = run(d, "{\"proof\":[{\"match\":\"**/*.xml\",\"run\":\"cp {file} {report}\"}]}", want("tests/report.xml", "works"), 60000)?
+        for side in [got.rows[0].base.clone(), got.rows[0].build.clone()] {
+            assert said(side) == "/title-unmatched"
+            assert side.nearest == .Some(["other"].to_vec())
+        }
+      }
+    }
+}
+
+test "a file-level failure with no matching row is title-unmatched on both sides" {
+    provide { std.sys.Host } {
+      provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let d = "${std.test.TempDir.path(dir)}/repo"
+        init(d)?
+        commit(d)?
+        put(d, "tests/report.xml", "<testsuite><failure>load failed</failure></testsuite>")?
+        let got = run(d, "{\"proof\":[{\"match\":\"**/*.xml\",\"run\":\"cp {file} {report}\"}]}", want("tests/report.xml", "works"), 60000)?
+        assert said(got.rows[0].base) == "/title-unmatched"
+        assert said(got.rows[0].build) == "/title-unmatched"
+      }
+    }
+}
+
+test "quoted testcase attributes cannot create a false proof" {
+    provide { std.sys.Host } {
+      provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let d = "${std.test.TempDir.path(dir)}/repo"
+        init(d)?
+        put(d, "test.xml", suite("<testcase classname=\"x name='works'\" name=\"other\"/>"))?
+        commit(d)?
+        let got = run(d, "{\"proof\":[{\"match\":\"*.xml\",\"run\":\"cp {file} {report}\"}]}", want("test.xml", "works"), 60000)?
+        assert said(got.rows[0].base) == "/title-unmatched"
+        assert !got.rows[0].proven
+      }
+    }
+}
+
+test "a runner that selects no test and writes no report is title-unmatched on both sides" {
+    provide { std.sys.Host } {
+      provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let d = "${std.test.TempDir.path(dir)}/repo"
+        init(d)?
+        put(d, "run.mjs", "process.exit(0)\n")?
+        put(d, "list.mjs", "console.log('app::works')\n")?
+        commit(d)?
+        put(d, "test.xml", "")?
+        let got = run(d, entry(",\"list\":\"node list.mjs\""), want("test.xml", "works"), 60000)?
+        for side in [got.rows[0].base.clone(), got.rows[0].build.clone()] {
+            assert said(side) == "/title-unmatched"
+            assert side.nearest == .Some(["app::works"].to_vec())
+        }
+      }
+    }
+}
+
+test "a report with zero test cases is title-unmatched on both sides with nearest from the list" {
+    provide { std.sys.Host } {
+      provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let d = "${std.test.TempDir.path(dir)}/repo"
+        init(d)?
+        put(d, "run.mjs", "import { writeFileSync } from 'node:fs'; writeFileSync(process.argv[3], '<testsuite/>')\n")?
+        commit(d)?
+        put(d, "test.xml", "")?
+        let got = run(d, entry(""), want("test.xml", "works"), 60000)?
+        assert said(got.rows[0].base) == "/title-unmatched"
+        assert said(got.rows[0].build) == "/title-unmatched"
+        put(d, "run.mjs", "import { writeFileSync } from 'node:fs'; writeFileSync(process.argv[3], 'not xml')\n")?
+        commit(d)?
+        let malformed = run(d, entry(""), want("test.xml", "works"), 60000)?
+        assert said(malformed.rows[0].base) == "/base-report-malformed"
+        assert malformed.rows[0].base.report_bytes == .Some(7)
+        assert malformed.rows[0].base.report_head == "not xml"
+      }
+    }
+}
+
+test "a no-report run is title-unmatched with a successful list and unmeasured on base with a failing list" {
+    provide { std.sys.Host } {
+      provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let d = "${std.test.TempDir.path(dir)}/repo"
+        built(d, BROKEN)?
+        put(d, "run.mjs", BROKEN)?
+        put(d, "list.mjs", "console.log(' unrelated \\n  app::wiring::works  ')\n")?
+        put(d, "test.xml", "")?
+        let listed = run(d, entry(",\"list\":\"node {projectDir}/list.mjs\""), want("test.xml", "wiring::works"), 60000)?
+        assert said(listed.rows[0].base) == "/title-unmatched"
+        assert listed.rows[0].base.nearest == .Some(["app::wiring::works"].to_vec())
+        put(d, "list.mjs", BROKEN)?
+        let failed = run(d, entry(",\"list\":\"node {projectDir}/list.mjs\""), want("test.xml", "wiring::works"), 60000)?
+        assert said(failed.rows[0].base) == "/base-build-unmeasured"
+        assert said(failed.rows[0].build) == "/no-report"
+      }
+    }
+}
+
+test "a blank list in a proof entry is unmeasured invalid-project-config" {
+    provide { std.sys.Host } {
+      provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let d = "${std.test.TempDir.path(dir)}/repo"
+        init(d)?
+        commit(d)?
+        for extra in [",\"list\":\"\"", ",\"list\":\"  \"", ",\"list\":null", ",\"list\":1"] {
+            let got = run(d, entry(extra), want("test.xml", "works"), 60000)?
+            assert got.status == "unmeasured"
+            assert got.reason == "invalid-project-config"
+        }
+      }
+    }
+}
+
+test "a failed base run that names a copied test path is base-test-uncompilable for that test and base-does-not-build for its sibling" {
+    provide { std.sys.Host } {
+      provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let d = "${std.test.TempDir.path(dir)}/repo"
+        built(d, "console.error('error: cannot find function in ' + process.cwd() + '/tests/new.xml'); process.exit(1)\n")?
+        put(d, "tests/new.xml", suite(named("works")))?
+        put(d, "tests/old.xml", suite(named("works")))?
+        let got = run(d, entry(""), "${want("tests/new.xml", "works")},${want("tests/old.xml", "works")}", 60000)?
+        assert said(got.rows[0].base) == "/base-test-uncompilable"
+        assert said(got.rows[1].base) == "/base-does-not-build"
+        for row in got.rows { assert said(row.build) == "green/" && !row.proven && row.reason == "proof-not-red-on-base" }
+      }
+    }
+}
+
+test "a failed base run without a report or named path is base-build-unmeasured, not red" {
+    provide { std.sys.Host } {
+      provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let d = "${std.test.TempDir.path(dir)}/repo"
+        built(d, BROKEN)?
+        put(d, "tests/report.xml", suite(named("works")))?
+        let got = run(d, entry(""), want("tests/report.xml", "works"), 60000)?
+        assert said(got.rows[0].base) == "/base-build-unmeasured"
+        assert said(got.rows[0].build) == "green/"
+        put(d, "tests/report.xml", "<testsuite><testcase name=\"works\"/>")?
+        let truncated = run(d, entry(""), want("tests/report.xml", "works"), 60000)?
+        assert said(truncated.rows[0].build) == "/no-report"
+      }
+    }
+}
+
+test "a new test file in an existing package is proven as base-test-absent when its entry opts in with newTestFile" {
+    provide { std.sys.Host } {
+      provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let d = "${std.test.TempDir.path(dir)}/repo"
+        built(d, BROKEN)?
+        put(d, "crates/a/pkg.json", "{}")?
+        assert sh(d, "git add crates && git -c user.name=t -c user.email=t@e commit -qm pkg")?
+        let project = entry(",\"manifest\":\"pkg.json\",\"newTestFile\":true")
+        let tests = want("crates/a/tests/m.xml", "works")
+        put(d, "crates/a/tests/m.xml", suite(named("works")))?
+        let got = run(d, project, tests, 60000)?
+        assert said(got.rows[0].base) == "/base-test-absent"
+        assert said(got.rows[0].build) == "green/"
+        assert got.rows[0].proven && got.status == "green"
+      }
+    }
+}
+
+test "a base-test-absent row whose build side is red or has no report stays unproven" {
+    provide { std.sys.Host } {
+      provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let d = "${std.test.TempDir.path(dir)}/repo"
+        built(d, BROKEN)?
+        put(d, "crates/a/pkg.json", "{}")?
+        assert sh(d, "git add crates && git -c user.name=t -c user.email=t@e commit -qm pkg")?
+        let project = entry(",\"manifest\":\"pkg.json\",\"newTestFile\":true")
+        let tests = want("crates/a/tests/m.xml", "works")
+        put(d, "crates/a/tests/m.xml", suite(failing("works")))?
+        let red = run(d, project, tests, 60000)?
+        put(d, "run.mjs", BROKEN)?
+        let silent = run(d, project, tests, 60000)?
+        for got in [red, silent] {
+            assert got.rows[0].base.reason == "base-test-absent"
+            assert !got.rows[0].proven && got.rows[0].reason == "proof-not-green"
+        }
+      }
+    }
+}
+
+test "a proof entry whose newTestFile is not a boolean is invalid-project-config" {
+    provide { std.sys.Host } {
+      provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let d = "${std.test.TempDir.path(dir)}/repo"
+        init(d)?
+        commit(d)?
+        for extra in [",\"newTestFile\":\"yes\"", ",\"newTestFile\":1", ",\"newTestFile\":null"] {
+            let got = run(d, entry(extra), want("test.xml", "works"), 60000)?
+            assert got.status == "unmeasured"
+            assert got.reason == "invalid-project-config"
+        }
+      }
+    }
+}
+
+test "newTestFile does not prove an existing test file on a failed base run without diagnostics" {
+    provide { std.sys.Host } {
+      provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let d = "${std.test.TempDir.path(dir)}/repo"
+        built(d, BROKEN)?
+        put(d, "tests/m.xml", "{}")?
+        assert sh(d, "git add tests/m.xml && git -c user.name=t -c user.email=t@e commit -qm present")?
+        put(d, "tests/m.xml", suite(named("works")))?
+        let got = run(d, entry(",\"newTestFile\":true"), want("tests/m.xml", "works"), 60000)?
+        assert said(got.rows[0].base) == "/base-build-unmeasured"
+        assert !got.rows[0].proven
+      }
+    }
+}
+
+test "a new test file without newTestFile stays unproven on a failed base run without diagnostics" {
+    provide { std.sys.Host } {
+      provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let d = "${std.test.TempDir.path(dir)}/repo"
+        built(d, BROKEN)?
+        put(d, "other", "{}")?
+        assert sh(d, "git add other && git -c user.name=t -c user.email=t@e commit -qm present")?
+        put(d, "tests/m.xml", suite(named("works")))?
+        let got = run(d, entry(""), want("tests/m.xml", "works"), 60000)?
+        assert said(got.rows[0].base) == "/base-build-unmeasured"
+        assert !got.rows[0].proven
+      }
+    }
+}
+
+test "a differently cased test file does not prove an existing file absent" {
+    provide { std.sys.Host } {
+      provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let d = "${std.test.TempDir.path(dir)}/repo"
+        built(d, BROKEN)?
+        put(d, "tests/m.xml", "<testsuite/>")?
+        assert sh(d, "git add tests && git -c user.name=t -c user.email=t@e commit -qm present")?
+        let got = run(d, entry(",\"newTestFile\":true"), want("tests/M.xml", "works"), 60000)?
+        assert got.rows[0].base.reason != "base-test-absent"
+        assert !got.rows[0].proven
+      }
+    }
+}
+
+test "a test in a package the build adds is proven as base-package-absent when the old-source commit lacks its manifest" {
+    provide { std.sys.Host } {
+      provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let d = "${std.test.TempDir.path(dir)}/repo"
+        built(d, BROKEN)?
+        put(d, "crates/new/pkg.json", "{}")?
+        put(d, "crates/new/tests/x.xml", suite(named("works")))?
+        let project = entry(",\"manifest\":\"pkg.json\"")
+        let tests = want("crates/new/tests/x.xml", "works")
+        let got = run(d, project, tests, 60000)?
+        assert said(got.rows[0].base) == "/base-package-absent"
+        assert got.rows[0].proven && got.status == "green"
+        assert sh(d, "rm crates/new/pkg.json && echo {} > pkg.json && ln -s ../../pkg.json crates/new/pkg.json")?
+        let linked = run(d, project, tests, 60000)?
+        assert said(linked.rows[0].base) == "/base-build-unmeasured"
+      }
+    }
+}
+
+test "a new package manifest listed in support still reads base-package-absent" {
+    provide { std.sys.Host } {
+      provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let d = "${std.test.TempDir.path(dir)}/repo"
+        built(d, BROKEN)?
+        put(d, "crates/new/pkg.json", "{}")?
+        put(d, "crates/new/tests/x.xml", suite(named("works")))?
+        let project = entry(",\"manifest\":\"pkg.json\"")
+        let got = run(d, project, "{\"file\":\"crates/new/tests/x.xml\",\"title\":\"works\",\"support\":[\"crates/new/pkg.json\"]}", 60000)?
+        assert said(got.rows[0].base) == "/base-package-absent"
+        assert got.rows[0].proven
+      }
+    }
+}
+
+test "a proof entry whose manifest is not a bare file name is invalid-project-config" {
+    provide { std.sys.Host } {
+      provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let d = "${std.test.TempDir.path(dir)}/repo"
+        init(d)?
+        commit(d)?
+        for extra in [",\"manifest\":\"../pkg.json\"", ",\"manifest\":\"\"", ",\"manifest\":\".\"", ",\"manifest\":\"..\"", ",\"manifest\":\"x/y\"", ",\"manifest\":null", ",\"manifest\":1"] {
+            let got = run(d, entry(extra), want("test.xml", "works"), 60000)?
+            assert got.status == "unmeasured"
+            assert got.reason == "invalid-project-config"
+        }
+      }
+    }
+}
+
+test "a differently cased manifest does not prove a broken package absent" {
+    provide { std.sys.Host } {
+      provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let d = "${std.test.TempDir.path(dir)}/repo"
+        built(d, BROKEN)?
+        put(d, "crates/new/pkg.json", "{}")?
+        assert sh(d, "git add crates && git -c user.name=t -c user.email=t@e commit -qm present")?
+        put(d, "crates/new/tests/x.xml", suite(named("works")))?
+        let got = run(d, entry(",\"manifest\":\"PKG.json\""), want("crates/new/tests/x.xml", "works"), 60000)?
+        assert said(got.rows[0].base) == "/base-build-unmeasured"
+        assert !got.rows[0].proven
+      }
+    }
+}
+
+test "a missing build manifest does not prove a package absent" {
+    provide { std.sys.Host } {
+      provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let d = "${std.test.TempDir.path(dir)}/repo"
+        built(d, BROKEN)?
+        put(d, "crates/new/pkg.json", "{}")?
+        put(d, "crates/new/tests/x.xml", suite(named("works")))?
+        let project = entry(",\"manifest\":\"pkg.json\"")
+        let tests = want("crates/new/tests/x.xml", "works")
+        assert sh(d, "rm crates/new/pkg.json")?
+        let got = run(d, project, tests, 60000)?
+        assert said(got.rows[0].base) == "/base-build-unmeasured"
+        assert !got.rows[0].proven
+      }
+    }
+}
+
+test "a package present on the old source stays unproven on a failed base run without diagnostics" {
+    provide { std.sys.Host } {
+      provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let d = "${std.test.TempDir.path(dir)}/repo"
+        built(d, BROKEN)?
+        put(d, "crates/new/pkg.json", "{}")?
+        assert sh(d, "git add crates/new/pkg.json && git -c user.name=t -c user.email=t@e commit -qm present")?
+        put(d, "crates/new/tests/x.xml", suite(named("works")))?
+        let got = run(d, entry(",\"manifest\":\"pkg.json\""), want("crates/new/tests/x.xml", "works"), 60000)?
+        assert said(got.rows[0].base) == "/base-build-unmeasured"
+        assert !got.rows[0].proven
+      }
+    }
+}
+
+test "an absent package without a manifest key stays unproven on a failed base run without diagnostics" {
+    provide { std.sys.Host } {
+      provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let d = "${std.test.TempDir.path(dir)}/repo"
+        built(d, BROKEN)?
+        put(d, "crates/new/pkg.json", "{}")?
+        put(d, "crates/new/tests/x.xml", suite(named("works")))?
+        let tests = want("crates/new/tests/x.xml", "works")
+        let got = run(d, entry(""), tests, 60000)?
+        assert said(got.rows[0].base) == "/base-build-unmeasured"
+        assert !got.rows[0].proven
+      }
+    }
+}
+
+test "an absent package whose build side is red or has no report stays unproven" {
+    provide { std.sys.Host } {
+      provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let d = "${std.test.TempDir.path(dir)}/repo"
+        built(d, BROKEN)?
+        put(d, "crates/new/pkg.json", "{}")?
+        put(d, "crates/new/tests/x.xml", suite(named("works")))?
+        let project = entry(",\"manifest\":\"pkg.json\"")
+        let tests = want("crates/new/tests/x.xml", "works")
+        put(d, "crates/new/tests/x.xml", suite(failing("works")))?
+        let red = run(d, project, tests, 60000)?
+        put(d, "run.mjs", BROKEN)?
+        let silent = run(d, project, tests, 60000)?
+        for got in [red, silent] {
+            assert got.rows[0].base.reason == "base-package-absent"
+            assert !got.rows[0].proven && got.rows[0].reason == "proof-not-green"
+        }
+      }
+    }
+}
+
+test "setup runs in the old-source worktree before the runner and a failing setup is unmeasured" {
+    provide { std.sys.Host } {
+      provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let d = "${std.test.TempDir.path(dir)}/repo"
+        init(d)?
+        put(d, "setup.mjs", "import { writeFileSync } from 'node:fs'; writeFileSync('ready', 'yes')\n")?
+        put(d, "run.mjs", "import { readFileSync, copyFileSync } from 'node:fs'; readFileSync('ready'); copyFileSync(process.argv[2], process.argv[3])\n")?
+        commit(d)?
+        put(d, "ready", "build")?
+        put(d, "tests/report.xml", suite(named("works")))?
+        let tests = want("tests/report.xml", "works")
+        let got = run(d, entry(",\"setup\":\"node setup.mjs\""), tests, 60000)?
+        assert said(got.rows[0].base) == "green/"
+        assert sh(d, "test $(cat ready) = build")?
+        let failed = run(d, "{\"worktreeSetup\":\"node -e process.exit(1)\",\"proof\":[{\"match\":\"**/*.xml\",\"run\":\"cp {file} {report}\"}]}", tests, 60000)?
+        assert failed.status == "unmeasured"
+        assert failed.reason == "setup-failed"
+        assert failed.setup_reason == "exit-nonzero"
+        assert failed.setups.len() == 1
+        assert std.json.encode(result_value(failed, false)).contains("\"setupReason\":\"exit-nonzero\"")
+        assert sh(d, "test $(git worktree list | wc -l) = 1")?
+      }
+    }
+}
+
+test "an invalid project config is unmeasured invalid-project-config" {
+    provide { std.sys.Host } {
+      provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let d = "${std.test.TempDir.path(dir)}/repo"
+        init(d)?
+        commit(d)?
+        for project in ["{\"proof\":[{\"match\":\"**/*.xml\"}]}", "{\"proof\":null}", "{\"proof\":[{\"match\":\" \",\"run\":\"echo\"}]}", "{\"proof\":[{\"match\":\"*\",\"run\":\"echo\",\"setup\":\" \"}]}"] {
+            let got = run(d, project, want("x.xml", "x"), 60000)?
+            assert got.status == "unmeasured"
+            assert got.reason == "invalid-project-config"
+        }
+      }
+    }
+}
+
+test "a named test's support files are copied to the old source, so a missing fixture never supplies the red" {
+    provide { std.sys.Host } {
+      provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let d = "${std.test.TempDir.path(dir)}/repo"
+        init(d)?
+        put(d, "add.mjs", "export const mul = () => 0\n")?
+        commit(d)?
+        put(d, "add.mjs", "export const mul = (a, b) => a * b\n")?
+        put(d, "fixtures/golden.json", "{\"sum\":5,\"product\":6}")?
+        put(d, "add.test.mjs", "import test from 'node:test'\nimport assert from 'node:assert/strict'\nimport { readFileSync } from 'node:fs'\nimport { mul } from './add.mjs'\nconst golden = () => JSON.parse(readFileSync(new URL('./fixtures/golden.json', import.meta.url)))\ntest('sum', () => assert.equal(golden().sum, 5))\ntest('mul', () => assert.equal(mul(2, 3), golden().product))\n")?
+        let support = "\"support\":[\"fixtures/golden.json\"]"
+        let tests = "{\"file\":\"add.test.mjs\",\"title\":\"sum\",$support},{\"file\":\"add.test.mjs\",\"title\":\"mul\",$support}"
+        let got = run(d, "", tests, 60000)?
+        assert said(got.rows[0].base) == "green/"
+        assert got.rows[0].reason == "proof-not-red-on-base"
+        assert got.rows[1].proven
+      }
+    }
+}
+
+test "unsafe or missing support paths are refused per row and a malformed support list is invalid input" {
+    provide { std.sys.Host } {
+      provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let d = "${std.test.TempDir.path(dir)}/repo"
+        init(d)?
+        commit(d)?
+        put(d, "actual.json", "{}")?
+        assert sh(d, "ln -s actual.json link.json")?
+        put(d, "test.mjs", "import test from 'node:test'; test('x', () => {})\n")?
+        for support in ["\"../outside.json\"", "\"missing.json\"", "\"link.json\"", "\"actual.json\",\"missing.json\""] {
+            let got = run(d, "", "{\"file\":\"test.mjs\",\"title\":\"x\",\"support\":[$support]}", 60000)?
+            assert got.rows[0].reason == "unsafe-path"
+        }
+        for support in ["[]", "\"x\"", "[\"\"]"] {
+            let got = run(d, "", "{\"file\":\"test.mjs\",\"title\":\"x\",\"support\":$support}", 60000)?
+            assert got.status == "unmeasured"
+            assert got.reason == "invalid-input"
+        }
+      }
+    }
+}
+
+test "a test that only needs a git checkout is not proven by the old source lacking one" {
+    provide { std.sys.Host } {
+      provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let d = "${std.test.TempDir.path(dir)}/repo"
+        init(d)?
+        commit(d)?
+        put(d, "a.test.mjs", "import test from 'node:test'\nimport assert from 'node:assert/strict'\nimport { existsSync } from 'node:fs'\ntest('runs', () => assert.ok(existsSync('.git')))\n")?
+        let got = run(d, "", want("a.test.mjs", "runs"), 60000)?
+        assert said(got.rows[0].base) == "green/"
+        assert got.rows[0].reason == "proof-not-red-on-base"
+      }
+    }
+}
+
+test "an old-source test that locks its worktree is still removed" {
+    provide { std.sys.Host } {
+      provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let d = "${std.test.TempDir.path(dir)}/repo"
+        init(d)?
+        commit(d)?
+        put(d, "a.test.mjs", "import test from 'node:test'\nimport { execFileSync } from 'node:child_process'\ntest('locks', () => { try { execFileSync('git', ['worktree', 'lock', process.cwd()]) } catch {} })\n")?
+        let got = run(d, "", want("a.test.mjs", "locks"), 60000)?
+        assert got.reason != "cleanup-unproven"
+        assert sh(d, "test $(git worktree list | wc -l) = 1")?
+      }
+    }
+}
+
+test "a worktree that cannot be removed is kept and reported as cleanup-unproven" {
+    provide { std.sys.Host } {
+      provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let d = "${std.test.TempDir.path(dir)}/repo"
+        init(d)?
+        commit(d)?
+        put(d, "a.test.mjs", "import test from 'node:test'\nimport { statSync, rmSync } from 'node:fs'\ntest('kept', () => { if (statSync('.git').isFile()) rmSync('.git') })\n")?
+        let got = run(d, "", want("a.test.mjs", "kept"), 60000)?
+        assert got.reason == "cleanup-unproven"
+        assert got.kept.ends_with("/base")
+        assert sh(d, "rm -rf \"$(dirname '${got.kept}')\" && git worktree prune --expire now")?
+      }
+    }
+}
+
+test "static and dynamic import failures on the old source are unproven" {
+    provide { std.sys.Host } {
+      provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let d = "${std.test.TempDir.path(dir)}/repo"
+        init(d)?
+        commit(d)?
+        put(d, "new.mjs", "export const value = 1\n")?
+        put(d, "static.test.mjs", "import test from 'node:test'\nimport './new.mjs'\ntest('static', () => {})\n")?
+        put(d, "dynamic.test.mjs", "import test from 'node:test'\ntest('dynamic', async () => { await import('./new.mjs') })\n")?
+        let got = run(d, "", "${want("static.test.mjs", "static")},${want("dynamic.test.mjs", "dynamic")}", 60000)?
+        assert got.status == "red"
+        for row in got.rows { assert !row.proven && row.reason == "proof-not-red-on-base" && said(row.build) == "green/" }
+      }
+    }
+}
+
+test "testState takes only the events and classifies them without a matcher" {
+    assert said(state_of(["green"].to_vec())) == "green/"
+    assert said(state_of(["red"].to_vec())) == "red/"
+}
+
+test "testState refuses missing, ambiguous, skipped, todo, hook and cancelled results" {
+    let none: Vec<str> = []
+    assert said(state_of(none)) == "/missing"
+    assert said(state_of(["green", "green"].to_vec())) == "/ambiguous"
+    for one in ["skipped", "todo", "hook-failed", "cancelled"] { assert said(state_of([one.clone()].to_vec())) == "/$one" }
+}
+
+test "unsupported runners and symlinked paths are refused without outside writes" {
+    provide { std.sys.Host } {
+      provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let d = "${std.test.TempDir.path(dir)}/repo"
+        init(d)?
+        assert sh(d, "mkdir ../outside && ln -s ../outside parent")?
+        commit(d)?
+        assert sh(d, "rm parent")?
+        put(d, "parent/a.xml", suite(named("works")))?
+        let got = run(d, "{\"proof\":[{\"match\":\"parent/**\",\"run\":\"cp {file} {report}\"}]}", want("parent/a.xml", "works"), 60000)?
+        assert got.rows[0].reason == "unsafe-path"
+        assert sh(d, "test -z \"$(ls -A ../outside)\"")?
+      }
+    }
+}
+
+test "the same title at a different line on the old source does not prove" {
+    provide { std.sys.Host } {
+      provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let d = "${std.test.TempDir.path(dir)}/repo"
+        init(d)?
+        put(d, "v.mjs", "export const v = 1\n")?
+        commit(d)?
+        put(d, "v.mjs", "export const v = 2\n")?
+        put(d, "v.test.mjs", "import test from 'node:test'\nimport assert from 'node:assert/strict'\nimport { v } from './v.mjs'\ntest(v === 1 ? 'x' : 'y', () => assert.equal(v, 2))\ntest(v === 2 ? 'x' : 'z', () => {})\n")?
+        let got = run(d, "", want("v.test.mjs", "x"), 60000)?
+        assert got.reason == "proof-unproven"
+        assert said(got.rows[0].base) == "red/" && said(got.rows[0].build) == "green/" && !got.rows[0].proven
+      }
+    }
+}
+
+@timeout(ms: 60000)
+test "a timed-out test file is unmeasured on its own rows and rows in other files are still proven" {
+    provide { std.sys.Host } {
+      provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let d = "${std.test.TempDir.path(dir)}/repo"
+        init(d)?
+        put(d, "v.mjs", "export const v = 'base'\n")?
+        commit(d)?
+        put(d, "v.mjs", "export const v = 'build'\n")?
+        put(d, "v.test.mjs", "import test from 'node:test'\nimport { v } from './v.mjs'\ntest('hang', async () => { if (v === 'base') { setInterval(() => {}, 1000); await new Promise(() => {}) } })\n")?
+        put(d, "other.test.mjs", "import test from 'node:test'\nimport assert from 'node:assert/strict'\nimport { v } from './v.mjs'\ntest('works', () => assert.equal(v, 'build'))\n")?
+        let got = run(d, "", "${want("v.test.mjs", "hang")},${want("other.test.mjs", "works")}", 3000)?
+        assert got.reason == "proof-unproven"
+        assert said(got.rows[0].base) == "/timeout" && got.rows[0].reason == "timeout"
+        assert got.rows[1].proven
+      }
+    }
+}
+
+test "a failed git worktree add is unmeasured, runs no test and leaves no temp dir" {
+    provide { std.sys.Host } {
+      provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let d = "${std.test.TempDir.path(dir)}/repo"
+        init(d)?
+        let got = run(d, "", want("x.test.mjs", "x"), 5000)?
+        // No commit, so `HEAD` names nothing to check out.
+        assert got.status == "unmeasured"
+        assert got.reason == "exit-nonzero"
+        assert said(got.rows[0].base) == "/not-run"
+      }
+    }
+}
+
+test "failed proofs retain captured output from Node runners, configured runners and setup (#2410)" {
+    provide { std.sys.Host } {
+      provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let d = "${std.test.TempDir.path(dir)}/repo"
+        init(d)?
+        commit(d)?
+        put(d, "a.test.mjs", "import test from 'node:test'\ntest('works', () => {})\n")?
+        let got = run(d, "", want("a.test.mjs", "works"), 60000)?
+        assert got.status == "red"
+        assert got.stdout is .Some(out) && out.contains("works")
+        let failed = run(d, "{\"worktreeSetup\":\"node -e console.log(7);process.exit(1)\",\"proof\":[]}", want("a.test.mjs", "works"), 60000)?
+        assert failed.stdout is .Some(said_out) && said_out.contains("7")
+      }
+    }
+}
+
+/// Leaves a child holding this process's output, and records it with the checkout that owns it.
+const HELD: str = "import { spawn } from 'node:child_process'\nimport { writeFileSync } from 'node:fs'\nexport function hold(file, owner, out = 'inherit') {\n  const child = spawn('sleep', ['40'], { detached: true, stdio: ['ignore', out, 'ignore'] })\n  child.unref()\n  writeFileSync(file, child.pid + ' ' + owner + '\\n')\n}\n"
+
+/// Whether only the checkout recorded in `../held` is left, and `got` names it. Ends the held child
+/// and removes that checkout.
+fn only_owner_kept(d: str, got: Attempt) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let ok = sh(d, "read pid owner < ../held && test \"$$owner\" = '${got.kept}' && test -d \"$$owner\" && test $$(git worktree list | wc -l) = 2")?
+    assert sh(d, "read pid owner < ../held && kill $$pid && rm -rf \"$$(dirname \"$$owner\")\" && git worktree prune --expire now")?
+    ok && got.reason == "cleanup-unproven" && !got.detail.is_empty()
+}
+
+test "an unproven run command on the build keeps the checkout that owns it" {
+    provide { std.sys.Host } {
+      provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let d = "${std.test.TempDir.path(dir)}/repo"
+        init(d)?
+        put(d, "held.mjs", HELD)?
+        put(d, "run.mjs", "import { statSync, writeFileSync } from 'node:fs'\nimport { dirname } from 'node:path'\nimport { hold } from './held.mjs'\nwriteFileSync(process.argv[2], '<testsuite><testcase name=\"x\"/></testsuite>')\nif (statSync('.git').isDirectory()) hold('../held', dirname(process.argv[2]) + '/base', 'inherit')\n")?
+        commit(d)?
+        put(d, "t.xml", "<testsuite/>")?
+        let got = run(d, "{\"proof\":[{\"match\":\"*.xml\",\"run\":\"node run.mjs {report}\"}]}", want("t.xml", "x"), 8000)?
+        assert only_owner_kept(d, got)?
+      }
+    }
+}
+
+test "an unproven Node test on the build keeps the checkout that owns it" {
+    provide { std.sys.Host } {
+      provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let d = "${std.test.TempDir.path(dir)}/repo"
+        init(d)?
+        // Only Linux lets a test open its runner's output; elsewhere there is nothing to hold.
+        if crew.onboard_record.entry_kind("/proc/self")?.is_none() { return }
+        put(d, "held.mjs", HELD)?
+        commit(d)?
+        // The runner holds the pipes, so the child takes the runner's output, not the test's.
+        put(d, "a.test.mjs", "import test from 'node:test'\nimport { openSync, readFileSync, statSync, writeFileSync } from 'node:fs'\nimport { hold } from './held.mjs'\ntest('x', () => {\n  if (!statSync('.git').isDirectory()) return writeFileSync('$d/../owner', process.cwd())\n  hold('../held', readFileSync('../owner', 'utf8'), openSync('/proc/' + process.ppid + '/fd/1', 'w'))\n})\n")?
+        let got = run(d, "", want("a.test.mjs", "x"), 8000)?
+        assert only_owner_kept(d, got)?
+      }
+    }
+}
+
+test "of two entries that build only the owner of the unproven command is kept" {
+    provide { std.sys.Host } {
+      provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let d = "${std.test.TempDir.path(dir)}/repo"
+        init(d)?
+        put(d, "held.mjs", HELD)?
+        put(d, "build.mjs", "import { hold } from './held.mjs'\nhold(process.argv[2], process.cwd())\n")?
+        commit(d)?
+        put(d, "a/t.xml", "<testsuite/>")?
+        put(d, "b/t.xml", "<testsuite/>")?
+        let project = "{\"proof\":[{\"match\":\"a/*.xml\",\"run\":\"cp {file} {report}\",\"build\":\"true\"},{\"match\":\"b/*.xml\",\"run\":\"cp {file} {report}\",\"build\":\"node build.mjs {projectDir}/../held\"}]}"
+        let got = run(d, project, "${want("a/t.xml", "x")},${want("b/t.xml", "x")}", 8000)?
+        assert only_owner_kept(d, got)?
+      }
+    }
+}
+
+test "a proved test is named on one line, as Node names it" {
+    let row = TestRow { file: "a.test.mjs", title: "says  two\r\n   words ", paths: [], base: Side { state: "red", reason: "" }, build: Side { state: "green", reason: "" }, proven: true, reason: "" }
+    let .Proved { measured, tests } = proved([row].to_vec()) else { assert false; return }
+    assert measured == ["- proof: a.test.mjs \"says  two words\": red on the old source, green on the build"].to_vec()
+    let key = tests[0].key.clone()
+    assert described(tests, [key.clone()].to_vec(), "none", "the build.") == ["- a.test.mjs: says  two words was red on the old source, green on the build."].to_vec()
+    assert described(tests, [], "none", "the build.") == ["- a.test.mjs: says  two words was red on the old source, green on an earlier build turn; the last build turn did not name it."].to_vec()
+}
+
+test "a body that fails on the build too does not prove, though the old source is red" {
+    provide { std.sys.Host } {
+      provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let d = "${std.test.TempDir.path(dir)}/repo"
+        init(d)?
+        commit(d)?
+        put(d, "a.test.mjs", "import test from 'node:test'\ntest('fails', () => { throw new Error('no') })\n")?
+        let got = run(d, "", want("a.test.mjs", "fails"), 60000)?
+        assert said(got.rows[0].base) == "red/"
+        assert said(got.rows[0].build) == "red/"
+        assert !got.rows[0].proven
+        assert got.rows[0].reason == "proof-not-green"
+        assert got.reason == "proof-unproven"
+      }
+    }
+}

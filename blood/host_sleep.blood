@@ -1,0 +1,22 @@
+/// What a lane does with the host sleep its commands were given back, after `crew/host-sleep.mjs`
+/// and `withCheckRerun` of `crew/loop.mjs`.
+namespace crew.host_sleep
+
+/// A red proof or suite that was given back this much runs once more.
+pub const RERUN_NS: u64 = 30000000000
+
+/// The members a row gets for what its commands were given back: nothing when that is nothing.
+pub fn fields(slept_ns: u64, clock_lost: bool) -> Vec<(str, std.json.Value)> {
+    if clock_lost {
+        return [("sleep_credited_s", std.json.Value.Null), ("sleep_credit_reason", std.json.Value.Str { value: "clock-unavailable" })].to_vec()
+    }
+    if slept_ns == 0 { return [] }
+    // Node's seconds are milliseconds over a thousand.
+    [("sleep_credited_s", std.json.Value.from_f64((slept_ns / 1000000).to_f64() / 1000.0))].to_vec()
+}
+
+/// Whether a proof or suite runs its one more time: it was red, or a proof whose base could not be
+/// measured, and enough sleep was given back. Red again, the lane stops `red-after-sleep-rerun`.
+pub fn reruns(failed: bool, slept_ns: u64, clock_lost: bool) -> bool {
+    failed && !clock_lost && slept_ns >= RERUN_NS
+}

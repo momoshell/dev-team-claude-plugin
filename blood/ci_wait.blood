@@ -141,12 +141,17 @@ pub fn repository(url: str, number: u64) -> Option<str> {
 }
 
 fn bounded(checkout: crew.publish.Checkout, command_ms: u64) -> crew.publish.Checkout {
-    crew.publish.Checkout { cwd: checkout.cwd.clone(), task_dir: checkout.task_dir.clone(), branch: checkout.branch.clone(), base: checkout.base.clone(), command_ms, git: checkout.git.clone(), gh: checkout.gh.clone() }
+    let at = checkout.twin()
+    at.command_ms = command_ms
+    at
 }
 
 fn gh(checkout: crew.publish.Checkout, args: Vec<str>, budget_ms: u64) -> crew.checks.Run
 needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
-    crew.publish.gh(bounded(checkout, budget_ms), args)
+    let at = bounded(checkout, budget_ms)
+    let out = crew.publish.gh(at, args)
+    checkout.repay(at)
+    out
 }
 
 fn read_json(ran: crew.checks.Run) -> std.json.Value {
@@ -465,6 +470,9 @@ struct Waited {
     checks: Vec<Check>
     /// No rollup of this head was read, which is not a PR with no checks.
     unread: bool = false
+    /// Host sleep given back, as `crew.checks.Run` has it.
+    slept_ns: u64 = 0
+    clock_lost: bool = false
 }
 
 fn waited_value(found: Waited, head: str) -> Vec<(str, std.json.Value)> {
@@ -472,6 +480,9 @@ fn waited_value(found: Waited, head: str) -> Vec<(str, std.json.Value)> {
     if !found.detail.is_empty() { out.push(("detail", string(found.detail))) }
     if !found.observed.is_empty() { out.push(("observedHead", string(found.observed))) }
     if !found.last_error.is_empty() { out.push(("lastReadError", string(found.last_error))) }
+    // As Node, the wait says so when nothing was given back.
+    if found.slept_ns == 0 && !found.clock_lost { out.push(("sleep_credited_s", std.json.Value.from_i64(0))) }
+    for (key, value) in crew.host_sleep.fields(found.slept_ns, found.clock_lost) { out.push((key.clone(), value.clone())) }
     out
 }
 
@@ -482,16 +493,58 @@ fn snapshot(rows: Vec<Check>) -> str {
     std.text.join(out, "\n")
 }
 
+/// The clock of one wait. Time the host slept through, in a command or between two reads, is not
+/// waited time.
+struct Awake {
+    began: u64
+    /// Host sleep between two reads; that of the commands is on the target's checkout.
+    slept_ns: u64 = 0
+    lost: bool = false
+}
+
+fn slept(clock: Awake, target: Target) -> u64 {
+    clock.slept_ns + target.checkout.slept_ns.load(.Relaxed)
+}
+
+/// Milliseconds awake since the wait began.
+fn awake_ms(clock: Awake, target: Target) -> u64 needs { std.sys.Clock } {
+    let spent = std.sys.Clock.now() - clock.began
+    let away = slept(clock, target)
+    if spent > away { (spent - away) / 1000000 } else { 0 }
+}
+
+/// Sleeps `ms` awake milliseconds, in slices so that a gap between two of them shows.
+fn nap(mut clock: Awake, ms: u64) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let deadline = crew.checks.Deadline { at: now + ms * 1000000, last: now, credit: true }
+    while !deadline.expired(std.sys.Clock.now()) {
+        let left = deadline.at - deadline.last
+        std.sys.Clock.sleep(std.time.nanos(if left < 1000000000 { left } else { 1000000000 }))
+    }
+    clock.slept_ns += deadline.slept
+    if deadline.lost { clock.lost = true }
+}
+
 /// The limit of one read inside the wait: one poll, never past the deadline.
-fn read_ms(began: u64, timeout_ms: u64) -> u64 needs { std.sys.Clock } {
-    let spent = (std.sys.Clock.now() - began) / 1000000
+fn read_ms(clock: Awake, target: Target, timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    let spent = awake_ms(clock, target)
     let left = if spent < timeout_ms { timeout_ms - spent } else { 1 }
     if left < POLL_MS { left } else { POLL_MS }
 }
 
 fn wait_checks(mut lane: crew.lean_turn.Lane, target: Target, timeout_ms: u64, reruns: Vec<Rerun>) -> Waited
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
-    let began = std.sys.Clock.now()
+    // What the commands before this wait were given back is not this wait's.
+    let _ = crew.publish.take_credit(target.checkout)
+    let clock = Awake { began: std.sys.Clock.now() }
+    let found = waiting(mut lane, target, timeout_ms, reruns, mut clock)
+    found.slept_ns = slept(clock, target)
+    found.clock_lost = clock.lost || target.checkout.clock_lost.load(.Relaxed)
+    found
+}
+
+fn waiting(mut lane: crew.lean_turn.Lane, target: Target, timeout_ms: u64, reruns: Vec<Rerun>, mut clock: Awake) -> Waited
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     let wait = Wait { timeout_ms, grace_ms: target.grace_ms, reruns: reruns.len() > 0 }
     let checks: Vec<Check> = []
     let last_error = ""
@@ -499,12 +552,12 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
     // No reading was reported yet; one with no checks is reported too.
     let reported = "unread"
     loop {
-        let polled = (std.sys.Clock.now() - began) / 1000000
+        let polled = awake_ms(clock, target)
         if polled >= timeout_ms { break }
         let attempts: Vec<i64> = []
         let landed = true
         for rerun in reruns {
-            let found = read_run(target, rerun.run, "attempt,status", 0, read_ms(began, timeout_ms))
+            let found = read_run(target, rerun.run, "attempt,status", 0, read_ms(clock, target, timeout_ms))
             let attempt = number(found, "attempt")
             if text(found, "status") == "completed" && attempt > rerun.attempt { attempts.push(attempt) } else { landed = false }
         }
@@ -524,7 +577,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
         }
         if landed && seen.rows is .Some(_) {
             for i in 0..reruns.len() {
-                let found = read_run(target, reruns[i].run, "jobs", attempts[i], read_ms(began, timeout_ms))
+                let found = read_run(target, reruns[i].run, "jobs", attempts[i], read_ms(clock, target, timeout_ms))
                 let jobs = items(at(found, "jobs"))
                 if !replaced(mut settled, reruns[i], jobs, mut seen.jobs, target.repo) {
                     if crew.record_json.list(at(found, "jobs")) is .None { last_error = "could not read jobs for run ${reruns[i].run}, attempt ${attempts[i]}" }
@@ -536,11 +589,11 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
         seen.refreshed = landed
         if seen.rows is .Some(_) { seen.rows = .Some(settled.clone()) }
         let observed = if seen.changed is .Some(other) { other.clone() } else { "" }
-        let elapsed = (std.sys.Clock.now() - began) / 1000000
+        let elapsed = awake_ms(clock, target)
         match poll_step(mut wait, polled, elapsed, seen) {
             .Green => { return Waited { status: "green", checks } },
             .Settle => {
-                let red = settle(target, mut settled, seen.jobs, read_ms(began, timeout_ms))
+                let red = settle(target, mut settled, seen.jobs, read_ms(clock, target, timeout_ms))
                 return Waited { status: if red { "red" } else { "unmeasured" }, reason: if red { "ci-red" } else { "ci-unmeasured" }, checks: settled }
             },
             .Stop { reason, detail } => {
@@ -551,8 +604,8 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
                 return Waited { status: "unmeasured", reason: reason.clone(), detail: detail.clone(), observed, last_error: if reason == "ci-timeout" { last_error } else { "" }, checks, unread }
             },
             .Sleep { until_ms } => {
-                let now = (std.sys.Clock.now() - began) / 1000000
-                if until_ms > now { std.sys.Clock.sleep(std.time.nanos((until_ms - now) * 1000000)) }
+                let now = awake_ms(clock, target)
+                if until_ms > now { nap(mut clock, until_ms - now) }
             },
         }
     }

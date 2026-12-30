@@ -604,6 +604,23 @@ const cases = {
       const pid = startNode(program, ''); return () => end(pid)
     }), discard, /^1 checkpoint .*\nstopped process .*\ncrew closeout: .*branch -D/, 'exec "$@" 2>&1')
   },
+  56() {
+    // A paused lane: its record and its pause request go into the archive with the rest.
+    const id = '01234567-89ab-4def-8123-456789abcdef'
+    const paused = { ...stopped, stage: 'review', reason: 'paused', observation: { continuation: `continuation-${id}.json`, next: 'review' } }
+    const kept = (closed = '') => () => {
+      note(`continuation-${id}.json`, JSON.stringify({ version: 1, lane, cwd: tree }))
+      note(`pause-${id}${closed}/invocation.json`, JSON.stringify({ pid: deadPid })); note(`pause-${id}${closed}/request`, '')
+    }
+    const archived = (seen) => assert.ok(seen.archive.some((name) => name.includes(`continuation-${id}.json: `)), 'the pause record is archived')
+    archived(compare('paused', then(journal({ event: 'operator-pause', stage: 'review' }, paused), kept('.closed')), discard, /^0 discarded/))
+    archived(compare('paused and dirty', then(dirty, journal(paused), kept()), discard, /^0 checkpoint [^]*\ndiscarded/))
+    compare('paused, merged by hand', then(journal(paused), kept()), [lane], /^1 /)
+    // A run that died while a pause was asked for.
+    archived(compare('pause asked, run died', then(journal({ event: 'stage-start', stage: 'build', at: 1 }), kept(), () => note('run.pid', `${deadPid}\n`)), discard, /^0 discarded/))
+    // The open-findings turns of the published build.
+    compare('open findings', journal({ event: 'run-start', lane }, { event: 'commit', sha: 'a'.repeat(40), openFixes: { turns: 3, boundEnded: true } }, pr, done), [lane], /^0 [^]*Open-findings turns: 3\. The three-turn cap ended fixing\./)
+  },
 }
 
 const ahead = () => {

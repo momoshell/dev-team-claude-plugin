@@ -17,6 +17,57 @@ pub struct Lane {
     pub journal_error: str = ""
     /// The loop stage that is running, which a stop names.
     pub stage: Option<str> = .None
+    /// The stage whose end was journalled last, which a pause names.
+    pub ended: Option<str> = .None
+    /// What the operator said at each resume, for every later seat turn.
+    pub guidance: Vec<str> = []
+}
+
+/// What a pause record holds of a lane. The rest comes from the spec of the resume, or is counted
+/// for one process.
+@derive(std.Json)
+struct Kept {
+    tier: str
+    turns: u64
+    stage: Option<str>
+    ended: Option<str>
+    guidance: Vec<str>
+}
+
+impl std.Json for Lane {
+    fn to_json(x: Lane, mut out: [u8], mut at: u64) {
+        // With no `..`, so a new field does not compile until it is kept or left out by name.
+        let Lane { spec: _, root: _, id: _, cwd: _, task_dir: _, tier, journal: _, turns, unwritten: _, journal_error: _, stage, ended, guidance } = x
+        std.Json.to_json(Kept { tier: tier.clone(), turns, stage: stage.clone(), ended: ended.clone(), guidance: guidance.clone() }, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Lane fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Lane fails { std.json.Bad } {
+        let kept: Kept = std.Json.from_json_at(bytes, mut at, depth)?
+        Lane { spec: .Null, root: "", id: "", cwd: "", task_dir: "", tier: kept.tier.clone(), journal: "", turns: kept.turns, stage: kept.stage.clone(), ended: kept.ended.clone(), guidance: kept.guidance.clone() }
+    }
+    fn absent() -> Lane fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "Lane", found: .Missing } }
+}
+
+/// `lane` of a resume's spec, with what the paused run had `kept`.
+pub fn Lane.resume(mut lane: Lane, kept: Lane) {
+    lane.tier = kept.tier.clone()
+    lane.turns = kept.turns
+    lane.stage = kept.stage.clone()
+    lane.ended = kept.ended.clone()
+    lane.guidance = kept.guidance.clone()
+}
+
+/// The operator's words ahead of what a seat hears, as Node's `guided`.
+fn guided(lane: Lane, request: std.json.Value) -> std.json.Value {
+    if lane.guidance.len() == 0 { return request.clone() }
+    let out: Vec<std.json.Value> = []
+    for words in lane.guidance {
+        out.push(crew.record_json.object([("id", string("pause-return")), ("summary", string("The operator supplied guidance when resuming this paused lane. It stands for the rest of the run and outranks the plan and a lead ruling where they differ.")), ("guidance", string(words))].to_vec()))
+    }
+    for item in crew.seat_value.items(at(request, "feedback")) { out.push(item.clone()) }
+    let fields = crew.record_json.fields(request) ?? []
+    crew.record_json.put(mut fields, "feedback", .List { items: out.items })
+    crew.record_json.object(fields)
 }
 
 pub struct Turned {
@@ -287,6 +338,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
 
 /// Appends one journal row. A row that cannot be written is counted and never changes the outcome.
 pub fn row(mut lane: Lane, event: str, stage: Option<str>, fields: Vec<(str, std.json.Value)>) needs { std.sys.Fs, std.sys.Clock } {
+    if event == "stage-end" { lane.ended = stage.clone() }
     let all: Vec<(str, std.json.Value)> = [("event", string(event)), ("lane", string(lane.id))].to_vec()
     all.push(("stage", if stage is .Some(name) { string(name) } else { .Null }))
     for (key, value) in fields { all.push((key.clone(), value.clone())) }
@@ -545,7 +597,7 @@ fails { std.sys.IoError, Unseated } {
     let turn_id = "${lane.id}.$role.$number"
     let return_path = "${lane.task_dir}/$role-$number.json"
     let asked: Vec<(str, std.json.Value)> = []
-    if crew.record_json.fields(request) is .Some(found) { asked = found.clone() }
+    if crew.record_json.fields(guided(lane, request)) is .Some(found) { asked = found.clone() }
     crew.record_json.put(mut asked, "role", string(role))
     crew.record_json.put(mut asked, "id", string(turn_id))
     crew.record_json.put(mut asked, "returnPath", string(return_path))

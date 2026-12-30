@@ -76,6 +76,7 @@ needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Si
 pub const MAX_TURNS: u64 = 3
 
 /// The conflict turns a lane has taken and the base the last one was for.
+@derive(std.Json)
 pub struct Turns {
     pub taken: u64 = 0
     pub base: str = ""
@@ -124,9 +125,9 @@ fn stopped(why: crew.r#loop.Stop, fields: Vec<(str, std.json.Value)>) -> Resolve
 }
 
 /// Node's rows for one command of the undo, or for the rebase it measures after a turn.
-fn measured(mut lane: crew.lean_turn.Lane, name: str, status: str, reason: str) needs { std.sys.Fs, std.sys.Clock } {
+fn measured(mut lane: crew.lean_turn.Lane, at: crew.publish.Checkout, name: str, status: str, reason: str) needs { std.sys.Fs, std.sys.Clock } {
     let fields: Vec<(str, std.json.Value)> = [("status", string(status)), ("reason", if reason.is_empty() { std.json.Value.Null } else { string(reason) })].to_vec()
-    crew.recheck.staged(mut lane, name, crew.record_json.object(fields))
+    crew.recheck.staged(mut lane, at, name, crew.record_json.object(fields))
 }
 
 /// Puts the checkout back at `before`, the clean head from before the builder's turn. Nothing is
@@ -135,12 +136,12 @@ fn undo(mut lane: crew.lean_turn.Lane, at: crew.publish.Checkout, before: str) -
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     // There is nothing to abort when the builder left no rebase behind.
     let aborted = crew.publish.command(at, ["rebase", "--abort"])
-    measured(mut lane, "conflict-undo", aborted.status, aborted.reason)
+    measured(mut lane, at, "conflict-undo", aborted.status, aborted.reason)
     let branch = crew.publish.command(at, ["symbolic-ref", "--short", "HEAD"])
     if branch.status != "green" || branch.stdout.trim() != at.branch { return false }
     for args in [["reset", "--hard", before.clone()].to_vec(), ["clean", "-f", "-d"].to_vec()] {
         let ran = crew.publish.command(at, args)
-        measured(mut lane, "conflict-undo", ran.status, ran.reason)
+        measured(mut lane, at, "conflict-undo", ran.status, ran.reason)
         if ran.status != "green" { return false }
     }
     crew.publish.head(at) == .Some(before.clone())
@@ -228,7 +229,7 @@ pub fn accept(mut lane: crew.lean_turn.Lane, at: crew.publish.Checkout, open: Op
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     if open.first { return .Done { head: open.head.clone(), follow_up: .Null } }
     let checked = crew.publish.rebase_onto(at, .Some(open.onto.clone()))
-    crew.recheck.staged(mut lane, "rebase", crew.recheck.rebase_result(checked))
+    crew.recheck.staged(mut lane, at, "rebase", crew.recheck.rebase_result(checked))
     match checked {
         .Onto { head: now, .. } => .Done { head: now.clone(), follow_up: follow_up.clone() },
         .Conflict { onto, conflicts } => stopped(.RebaseConflict, [("onto", string(onto)), ("conflicts", .List { items: conflicts.map({ path => string(path) }).items })].to_vec()),
@@ -316,7 +317,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
     ledger.refunded = false
     let got = asked(mut lane, mut turns, request, [crew.record_json.object(conflict)].to_vec(), false)?
     let rebased = crew.publish.rebase_onto(at, .Some(onto.clone()))
-    crew.recheck.staged(mut lane, "rebase", crew.recheck.rebase_result(rebased))
+    crew.recheck.staged(mut lane, at, "rebase", crew.recheck.rebase_result(rebased))
     let head = ""
     let left = match rebased {
         .Onto { .. } => (crew.r#loop.Stop.RebaseConflict, ""),

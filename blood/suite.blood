@@ -15,14 +15,22 @@ pub struct Ran {
     pub stderr: str
     /// The result as the `check` row has it.
     pub result: std.json.Value = .Null
+    /// The host sleep given back to it, as `crew.checks.Run` has it.
+    pub slept_ns: u64 = 0
+    pub clock_lost: bool = false
 }
+
+/// The re-run after which a suite is red again.
+@derive(Copy, std.Eq)
+pub enum Rerun { None, Sleep, Environment }
 
 pub enum Outcome {
     /// `signature` is the environment signature a green re-run followed, else empty.
     Green { code: u8, signature: str }
     Red { ran: Ran }
-    /// The lane cannot go on. `after_environment` when the re-run was environment-red again.
-    Unmeasured { ran: Ran, after_environment: bool, signature: str }
+    /// The lane cannot go on. `after` when the one re-run was red again, `.Environment` with its
+    /// signature.
+    Unmeasured { ran: Ran, after: Rerun, signature: str }
 }
 
 fn string(s: str) -> std.json.Value {
@@ -127,11 +135,13 @@ fails { std.sys.IoError } {
     for i in (if locked { 0u64 } else { 1u64 })..words.len() { args.push(words[i].clone()) }
     let command = crew.checks.Spec { cwd: cwd.clone(), program, args, env, timeout_ms: timeout.to_u64() }
     let watcher = crew.child.stop_signals()?
+    let controls = crew.checks.Controls.new()
+    controls.sleep_credit = true
     let ran = if locked {
         let turn: Option<crew.suite_lock.Held> = if held is .Some(h) { .Some(crew.suite_lock.Held { path: h.path.clone(), token: h.token.clone() }) } else { .None }
-        crew.checks.run_gated(command, crew.checks.Controls.new(), watcher, turn)
+        crew.checks.run_gated(command, controls, watcher, turn)
     } else {
-        crew.checks.run(command, crew.checks.Controls.new(), watcher)
+        crew.checks.run(command, controls, watcher)
     }
     // A turn whose cleanup is not proved is kept: a contender must prove the group dead itself.
     if !ran.unproven && held is .Some(turn) { let _ = crew.suite_lock.release(turn) }
@@ -154,8 +164,9 @@ fails { std.sys.IoError } {
     result.push(("signal", if ran.signal is .Some(name) { string(name) } else { .Null }))
     result.push(("cleanup", string(if ran.unproven { "unproven" } else { "proven" })))
     for (key, value) in wait { result.push((key.clone(), value.clone())) }
+    for (key, value) in crew.host_sleep.fields(ran.slept_ns, ran.clock_lost) { result.push((key.clone(), value.clone())) }
     if !error.is_empty() { result.push(("error", crew.record_json.object([("code", std.json.Value.Null), ("message", string(error))].to_vec()))) }
-    Ran { status, reason, code, stdout: ran.stdout.clone(), stderr: ran.stderr.clone() }
+    Ran { status, reason, code, stdout: ran.stdout.clone(), stderr: ran.stderr.clone(), slept_ns: ran.slept_ns, clock_lost: ran.clock_lost }
 }
 
 /// One attempt and its row. `triggered` is the signature that asked for it.
@@ -172,22 +183,29 @@ fails { std.sys.IoError } {
     if ran.status != "green" { retain(mut row, lane.task_dir, ran) }
     if !triggered.is_empty() { row.push(("environmentSignature", string(triggered))) }
     crew.lean_turn.row(mut lane, "check", .Some("suite"), row)
-    Ran { status: ran.status.clone(), reason: ran.reason.clone(), code: ran.code, stdout: ran.stdout.clone(), stderr: ran.stderr.clone(), result: crew.record_json.object(result) }
+    Ran { status: ran.status.clone(), reason: ran.reason.clone(), code: ran.code, stdout: ran.stdout.clone(), stderr: ran.stderr.clone(), result: crew.record_json.object(result), slept_ns: ran.slept_ns, clock_lost: ran.clock_lost }
 }
 
-/// The step. A red run with an environment signature runs once more; nothing else is run again.
+/// The step. A red run that was given back enough host sleep, or else one with an environment
+/// signature, runs once more; nothing else is run again.
 pub fn run(mut lane: crew.lean_turn.Lane) -> Outcome
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
 fails { std.sys.IoError } {
     let ran = attempt(mut lane, "")?
+    if crew.host_sleep.reruns(ran.status == "red", ran.slept_ns, ran.clock_lost) {
+        ran = attempt(mut lane, "")?
+        if ran.status == "green" { return .Green { code: ran.code ?? 0, signature: "" } }
+        let after: Rerun = if ran.status == "red" { .Sleep } else { .None }
+        return .Unmeasured { ran, after, signature: "" }
+    }
     let triggered = signature(lane.spec, ran)
     let repeated = ""
     if !triggered.is_empty() {
         ran = attempt(mut lane, triggered)?
         repeated = signature(lane.spec, ran)
     }
-    if !repeated.is_empty() { return .Unmeasured { ran, after_environment: true, signature: repeated } }
+    if !repeated.is_empty() { return .Unmeasured { ran, after: .Environment, signature: repeated } }
     if ran.status == "green" { return .Green { code: ran.code ?? 0, signature: triggered } }
     if ran.status == "red" { return .Red { ran } }
-    .Unmeasured { ran, after_environment: false, signature: "" }
+    .Unmeasured { ran, after: .None, signature: "" }
 }

@@ -5,7 +5,7 @@ namespace crew.review_continuity
 const DIFF_FLAGS: [str; 5] = ["--no-ext-diff", "--no-textconv", "--no-renames", "--no-relative", "--ignore-submodules=none"]
 
 /// A tree the reviewer read, and the base it was read against.
-@derive(std.Eq)
+@derive(std.Eq, std.Json)
 pub struct Snapshot {
     pub base: str
     pub tree: str
@@ -515,8 +515,9 @@ needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Si
 /// What the next review is told to read, given the last complete one.
 pub fn measure(at: crew.publish.Checkout, previous: Option<Snapshot>, current: Snapshot) -> Measured
 needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
-    let g = Git { at: at.clone(), failed: [] }
+    let g = Git { at: at.twin(), failed: [] }
     let found: Compared = if previous is .Some(p) { compare(mut g, p, current) } else { Compared { reason: "no-snapshot" } }
+    at.repay(g.at)
     let out: Vec<(str, std.json.Value)> = []
     let paths: Option<Vec<Stat>> = .None
     if previous is .Some(p) && found.reason.is_empty() {

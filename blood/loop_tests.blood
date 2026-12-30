@@ -1,12 +1,9 @@
 namespace crew.r#loop
 
-test "an ended run takes no event, and the PR lists the steps that did not run" {
+test "an ended run takes no event" {
     let rows = table()
     let stopped = State { at: .Build, tier: .Build, owed: false, ending: .Stopped { why: .NoProgress } }
     assert step(rows, stopped, .Passed).is_none()
-    for name in ["outward-check", "recheck", "ci"] {
-        assert verification().contains("- $name: not run (step-not-ported)")
-    }
 }
 
 test "a failed commit, fetch, rebase or publish stops every later effect with one reason" {
@@ -26,7 +23,6 @@ test "a failed commit, fetch, rebase or publish stops every later effect with on
 test "a stage whose work throws still ends the lane runner-threw" {
     let rows = table()
     for r in rows {
-        if !r.ported { continue }
         let at = State { at: r.stage, tier: .Build, owed: false, ending: .Open }
         assert step(rows, at, .Failed { why: .RunnerThrew }).is_some()
     }

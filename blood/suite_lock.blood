@@ -185,12 +185,11 @@ fails { std.sys.IoError } {
 struct Waited {
     started: u64
     deadline: crew.checks.Deadline
-    first: u64
 }
 
 fn Waited.fields(w: Waited, now: u64) -> Vec<(str, std.json.Value)> {
     let out: Vec<(str, std.json.Value)> = [("suite_lock_wait_s", std.json.Value.from_f64((now - w.started).to_f64() / 1000000000.0))].to_vec()
-    if w.deadline.at > w.first { out.push(("suite_lock_sleep_credited_s", std.json.Value.from_f64((w.deadline.at - w.first).to_f64() / 1000000000.0))) }
+    for (key, value) in crew.host_sleep.fields(w.deadline.slept, w.deadline.lost) { out.push(("suite_lock_$key", value.clone())) }
     out
 }
 
@@ -200,7 +199,7 @@ pub fn acquire(cwd: str, lane: str, slots: u64, budgets: Budgets) -> Taken
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     let started = std.sys.Clock.now()
     let until = started + budgets.wait_ms * 1000000
-    let waited = Waited { started, deadline: crew.checks.Deadline { at: until, last: started, credit: true }, first: until }
+    let waited = Waited { started, deadline: crew.checks.Deadline { at: until, last: started, credit: true } }
     let holders: Vec<std.json.Value> = []
     for _ in 0..slots { holders.push(std.json.Value.Null) }
     try {

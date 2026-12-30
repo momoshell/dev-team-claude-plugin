@@ -203,31 +203,70 @@ pub fn own_identity() -> Option<str> needs { std.sys.Fs, std.sys.Process } {
 }
 
 /// The descendants recorded before the SIGKILL, or why none could be: `unswept` is then not empty.
-struct Sweep {
-    unswept: str = ""
-    strays: Vec<(i32, str)>
+pub struct Sweep {
+    pub unswept: str = ""
+    pub strays: Vec<(i32, str)>
 }
 
-/// What the group kill may miss: descendants outside the group, which the kill would reparent out
-/// of reach. Recorded before the SIGKILL, signalled after it. `parent` anchors the group number: a
-/// process found under the leader's PID must still be our unreaped child.
-fn record_descendants(pgid: i32, parent: i32, helper: str) -> Sweep needs { std.sys.Fs, std.sys.Process } {
-    let rows = snapshot(helper)
-    let again = snapshot(helper)
-    let out: Vec<(i32, str)> = []
-    if rows.is_empty() || again.is_empty() { return Sweep { unswept: "unreadable-table", strays: out } }
+/// The anchor of an unreaped child: a process found under the leader's PID must still be it.
+fn child_leads(rows: Vec<Row>, again: Vec<Row>, pgid: i32, parent: i32) -> bool {
     for table in [0u64, 1u64] {
         let seen = if table == 0u64 { index_of(rows, pgid) } else { index_of(again, pgid) }
         if seen is .Some(i) {
             let leader_parent = if table == 0u64 { rows[i].ppid } else { again[i].ppid }
             let leader_group = if table == 0u64 { rows[i].pgid } else { again[i].pgid }
-            if leader_parent != parent || leader_group != pgid { return Sweep { unswept: "unproven-leader", strays: out } }
+            if leader_parent != parent || leader_group != pgid { return false }
         }
     }
+    true
+}
+
+/// The anchor of a group whose leader this process verified: a member older than this process was
+/// there then too, so the number still names that group, even once the leader has exited.
+fn witnessed(rows: Vec<Row>, again: Vec<Row>, pgid: i32, own: i32) -> bool {
+    let .Some(at) = index_of(rows, own) else { return false }
+    let since = rows[at].started
+    for table in [0u64, 1u64] {
+        let seen = if table == 0u64 { index_of(rows, pgid) } else { index_of(again, pgid) }
+        if seen is .Some(i) {
+            let group = if table == 0u64 { rows[i].pgid } else { again[i].pgid }
+            let started = if table == 0u64 { rows[i].started } else { again[i].started }
+            if group != pgid || started >= since { return false }
+        }
+    }
+    for i in 0..rows.len() {
+        if rows[i].pgid != pgid || rows[i].started >= since { continue }
+        let .Some(j) = index_of(again, rows[i].pid) else { continue }
+        if again[j].identity == rows[i].identity && again[j].pgid == pgid { return true }
+    }
+    false
+}
+
+/// What the group kill may miss: descendants outside the group, which the kill would reparent out
+/// of reach. Recorded before the SIGKILL, signalled after it. `parent` anchors the group number to
+/// our unreaped child; without one a witnessed member anchors it.
+pub fn record_descendants(pgid: i32, parent: Option<i32>, helper: str) -> Sweep needs { std.sys.Fs, std.sys.Process } {
+    let rows = snapshot(helper)
+    let again = snapshot(helper)
+    let out: Vec<(i32, str)> = []
+    if rows.is_empty() || again.is_empty() { return Sweep { unswept: "unreadable-table", strays: out } }
+    let anchored = if parent is .Some(p) { child_leads(rows, again, pgid, p) } else { witnessed(rows, again, pgid, number("${std.sys.Process.pid()}")) }
+    if !anchored { return Sweep { unswept: "unproven-leader", strays: out } }
     for i in 0..rows.len() {
         if rows[i].pid != pgid && descends(rows, again, i, pgid) { out.push((rows[i].pid, rows[i].identity.clone())) }
     }
     Sweep { strays: out }
+}
+
+/// Signals each recorded process that still reads as it did, and returns how many were signalled.
+pub fn sweep_strays(sweep: Sweep, helper: str) -> u64 needs { std.sys.ProcSys, std.sys.Fs, std.sys.Process } {
+    let signalled: u64 = 0
+    for i in 0..sweep.strays.len() {
+        // Each pid is signalled only while it still reads as the recorded process.
+        let now = snapshot(helper)
+        if held(now, sweep.strays[i].0, sweep.strays[i].1.clone()) && signal(sweep.strays[i].0, SIGKILL) == 0i32 { signalled += 1 }
+    }
+    signalled
 }
 
 /// TERM, five seconds of grace, KILL, five more of proof. Only ESRCH or an all-zombie group counts.
@@ -241,14 +280,9 @@ needs { std.sys.ProcSys, std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let _ = signal(0i32 - pgid, SIGTERM)
     let graced = bounded(pgid, exit_marker, GRACE_NS)
     if graced.dead { return graced }
-    let sweep = record_descendants(pgid, number("${std.sys.Process.pid()}"), helper)
+    let sweep = record_descendants(pgid, .Some(number("${std.sys.Process.pid()}")), helper)
     let proof = if signal(0i32 - pgid, SIGKILL) == ESRCH { Proof { dead: true, reason: "signal-esrch" } } else { bounded(pgid, exit_marker, KILL_PROOF_NS) }
-    let signalled: u64 = 0
-    for i in 0..sweep.strays.len() {
-        // Each pid is signalled only while it still reads as the recorded process.
-        let now = snapshot(helper)
-        if held(now, sweep.strays[i].0, sweep.strays[i].1.clone()) && signal(sweep.strays[i].0, SIGKILL) == 0i32 { signalled += 1 }
-    }
+    let signalled = sweep_strays(sweep, helper)
     let recorded = sweep.strays.len()
     let descendants = if sweep.unswept.is_empty() {
         "{\"recorded\":$recorded,\"signalled\":$signalled,\"skipped\":${recorded - signalled}}"

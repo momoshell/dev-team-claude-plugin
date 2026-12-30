@@ -21,6 +21,7 @@ pub struct Outward {
     pub item: std.json.Value
     pub check: Option<std.json.Value>
     pub state: Option<str>
+    pub resolved: bool
 }
 
 pub struct Points {
@@ -1532,8 +1533,8 @@ fn rerun_state(repro: std.json.Value, resolved: bool, stale: Option<str>) -> str
     "not fixed"
 }
 
-/// The items of the report that are still open.
-fn open_outward(report: std.json.Value, closed: Vec<str>, tree: Option<str>) -> Vec<Outward> {
+/// Node's `outwardPoints`: every item of the report with its check, its state and whether it is resolved.
+pub fn outward_points(report: std.json.Value, closed: Vec<str>, tree: Option<str>) -> Vec<Outward> {
     let ids = docs_ids(report)
     let checks = items_of(get(report, "checks"))
     let doc: u64 = 0
@@ -1561,7 +1562,6 @@ fn open_outward(report: std.json.Value, closed: Vec<str>, tree: Option<str>) -> 
             }
         }
         let resolved = if docs { closed.contains(id) } else { passed && stale is .None }
-        if resolved { continue }
         let state: Option<str> = .None
         if check is .Some(c) {
             if truthy(get(c, "answer")) {
@@ -1578,7 +1578,7 @@ fn open_outward(report: std.json.Value, closed: Vec<str>, tree: Option<str>) -> 
             // An unchecked item with readable checks is one no builder answered.
             state = .Some("not answered by the builder")
         }
-        out.push(Outward { item: item.clone(), check, state })
+        out.push(Outward { item: item.clone(), check, state, resolved })
     }
     out
 }
@@ -1645,7 +1645,11 @@ pub fn published_open_points(rows: Vec<std.json.Value>, tier: Option<str>) -> Op
                 }
             }
         }
-        out.outward = open_outward(report, body.state.closed_docs, tree)
+        let open: Vec<Outward> = []
+        for point in outward_points(report, body.state.closed_docs, tree) {
+            if !point.resolved { open.push(Outward { item: point.item.clone(), check: point.check.clone(), state: point.state.clone(), resolved: false }) }
+        }
+        out.outward = open
         out.report = .Some(report)
     }
     .Some(out)

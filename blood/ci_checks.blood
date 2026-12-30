@@ -22,7 +22,6 @@ pub struct Budgets {
 
 pub fn Budgets.new() -> Budgets {
     let trees = crew.calibration.Budgets.new()
-    trees.controls.sleep_credit = true
     Budgets { origin_ms: 60000, check_ms: 120000, trees }
 }
 
@@ -463,7 +462,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock
         std.sys.IoError { path, kind } => checked.failure = shown("${crew.journal.error_code(kind)}: '$path'"),
     }
     for i in 0..trees.len() {
-        if crew.calibration.dispose(trees[i], r, watcher) is .Some(left) && checked.failure == "" {
+        if crew.calibration.dispose(mut trees[i], r, watcher) is .Some(left) && checked.failure == "" {
             checked.failure = "the scratch checkout could not be removed: ${shown(left.1)}"
         }
     }

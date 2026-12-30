@@ -382,13 +382,18 @@ function install() {
   assert.equal(out.status, 0, out.stderr)
   assert.ok(readFileSync(built).equals(readFileSync(binary)), 'a broken bin/crew was kept')
 
-  // The folder of a killed update goes once its process has; a running one's and other names stay.
+  // The folder of a killed update goes once its process has; a running one's and other names stay,
+  // and one that cannot be removed does not stop the build.
   const gone = spawnSync('true').pid
-  put(w.home, Object.fromEntries([`${gone}-0`, `${process.pid}-0`, `${gone}-x-0`].map((name) => [`bin/.crew-build-${name}/src/a`, ''])))
+  const kept = [`${process.pid}-0`, `${gone}-x-0`, `${gone}-mine`, `${gone}-1`].map((name) => `.crew-build-${name}`)
+  put(w.home, Object.fromEntries([`.crew-build-${gone}-0`, ...kept].map((name) => [`bin/${name}/src/a`, ''])))
+  const stuck = join(w.home, 'bin', kept[3], 'src')
+  chmodSync(stuck, 0o500)
   w.push({ 'blood/other': 'swept\n' })
   out = run(binary, ['update'], w)
   assert.equal(out.status, 0, out.stderr)
-  assert.deepEqual(staging().sort(), [`.crew-build-${gone}-x-0`, `.crew-build-${process.pid}-0`].sort())
+  chmodSync(stuck, 0o700)
+  assert.deepEqual(staging().sort(), kept.sort())
   for (const name of staging()) rmSync(join(w.home, 'bin', name), { recursive: true })
 
   // A record that cannot be published after the binary was: not recorded, and built again.

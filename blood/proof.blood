@@ -71,6 +71,9 @@ struct State {
     /// The scratch checkout that owns the command whose cleanup is unproven; empty when none does.
     unproven_root: str = ""
     stopped: bool = false
+    /// The host sleep given back to every command, as `crew.checks.Run` has it.
+    slept_ns: u64 = 0
+    clock_lost: bool = false
     /// The `worktree-setup` rows, in order.
     setups: Vec<std.json.Value>
     /// Why `worktreeSetup` left a checkout unusable.
@@ -96,6 +99,9 @@ pub struct Attempt {
     pub stopped: bool
     /// The budget every unproven test ran out of, when nothing else was wrong.
     pub timed_out_ms: Option<u64> = .None
+    /// The host sleep given back to its commands, as `crew.checks.Run` has it.
+    pub slept_ns: u64 = 0
+    pub clock_lost: bool = false
 }
 
 fn string(s: str) -> std.json.Value {
@@ -244,6 +250,11 @@ fn capture(mut st: State, ran: crew.checks.Run) {
     st.stderr.push(ran.stderr)
 }
 
+fn credit(mut st: State, ran: crew.checks.Run) {
+    st.slept_ns += ran.slept_ns
+    if ran.clock_lost { st.clock_lost = true }
+}
+
 /// One command, its output not kept. None starts after a stop signal or an unproven cleanup.
 /// `owner` is the scratch checkout it belongs to, wherever it runs.
 fn spawned(mut st: State, owner: str, dir: str, argv: Vec<str>, timeout_ms: u64, watcher: std.sys.SignalWatcher) -> crew.checks.Run
@@ -252,7 +263,10 @@ needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     if heard(mut st, watcher) { return crew.lean.unrun("cancelled") }
     let program = if argv.len() > 0 { argv[0].clone() } else { "" }
     let args = if argv.len() > 0 { argv.slice(1, argv.len()) } else { [] }
-    let ran = crew.checks.run(crew.checks.Spec { cwd: dir.clone(), program, args, env: st.env.clone(), timeout_ms }, crew.checks.Controls.new(), watcher)
+    let controls = crew.checks.Controls.new()
+    controls.sleep_credit = true
+    let ran = crew.checks.run(crew.checks.Spec { cwd: dir.clone(), program, args, env: st.env.clone(), timeout_ms }, controls, watcher)
+    credit(mut st, ran)
     if ran.unproven {
         st.unproven = true
         st.unproven_root = owner.clone()
@@ -626,6 +640,7 @@ fails { std.sys.IoError, Unmeasured } {
     let added = crew.calibration.add(mut trees, r, watcher)?
     st.base_ns = .Some((st.base_ns ?? 0) + (std.sys.Clock.now() - started))
     capture(mut st, added)
+    credit(mut st, added)
     if added.unproven {
         st.unproven = true
         st.unproven_root = trees[k].root.clone()
@@ -679,14 +694,16 @@ fn copy_in(input: Input, root: str, row: TestRow) needs { std.sys.Fs } fails { s
 
 /// Removes every scratch checkout, keeping the one that owns an unproven command. Returns why one
 /// is still there and its path: that owner's before any other.
-fn dispose_all(st: State, mut trees: Vec<crew.calibration.Tree>, r: crew.calibration.Runner, watcher: std.sys.SignalWatcher) -> Option<(str, str)>
+fn dispose_all(mut st: State, mut trees: Vec<crew.calibration.Tree>, r: crew.calibration.Runner, watcher: std.sys.SignalWatcher) -> Option<(str, str)>
 needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     let why: Option<(str, str)> = .None
     for i in 0..trees.len() {
         if st.unproven && trees[i].root == st.unproven_root { trees[i].keep = true }
-        if crew.calibration.dispose(trees[i], r, watcher) is .Some(left) {
+        if crew.calibration.dispose(mut trees[i], r, watcher) is .Some(left) {
             if why.is_none() || trees[i].keep { why = .Some(left) }
         }
+        st.slept_ns += trees[i].slept_ns
+        if trees[i].clock_lost { st.clock_lost = true }
     }
     why
 }
@@ -872,7 +889,7 @@ fails { std.sys.IoError } {
     if st.stopped && !reason.is_empty() { reason = "cancelled" }
     let kept = ""
     let detail = ""
-    if dispose_all(st, mut scratch.trees, r, watcher) is .Some(left) {
+    if dispose_all(mut st, mut scratch.trees, r, watcher) is .Some(left) {
         reason = "cleanup-unproven"
         detail = left.0.clone()
         kept = left.1.clone()
@@ -888,6 +905,7 @@ fails { std.sys.IoError } {
         stdout: if st.captured { .Some(st.stdout.clone()) } else { .None },
         stderr: if st.captured { .Some(st.stderr.clone()) } else { .None },
         kept, detail, base_ns: st.base_ns, build_ns: st.build_ns, setups: st.setups.map({ v => v.clone() }), stopped, setup_reason,
+        slept_ns: st.slept_ns, clock_lost: st.clock_lost,
     }
 }
 
@@ -936,20 +954,26 @@ fn result_value(got: Attempt, streams: bool) -> std.json.Value {
         }
     }
     if got.timed_out_ms is .Some(budget) { out.push(("proofTimeoutMs", number(budget))) }
+    for (key, value) in crew.host_sleep.fields(got.slept_ns, got.clock_lost) { out.push((key.clone(), value.clone())) }
     object(out)
 }
 
 /// Writes the whole streams of a run that is not green beside the journal.
 fn retain(task_dir: str, got: Attempt) -> Vec<(str, std.json.Value)> needs { std.sys.Fs } {
-    if got.stdout.is_none() && got.stderr.is_none() {
+    if got.stdout.is_none() && got.stderr.is_none() { return retain_output(task_dir, "proof", .Null) }
+    retain_output(task_dir, "proof", object([("stdout", if got.stdout is .Some(said) { string(said) } else { std.json.Value.Null }), ("stderr", if got.stderr is .Some(said) { string(said) } else { std.json.Value.Null })].to_vec()))
+}
+
+/// Node's `retainCheckOutput`: `streams` in a file of its own, `.Null` for a run that returned none.
+pub fn retain_output(task_dir: str, name: str, streams: std.json.Value) -> Vec<(str, std.json.Value)> needs { std.sys.Fs } {
+    if streams.is_null() {
         return [("outputFile", std.json.Value.Null), ("outputError", object([("code", string("output-uncaptured")), ("message", string("the runner returned no output streams"))].to_vec()))].to_vec()
     }
-    let body = object([("stdout", if got.stdout is .Some(said) { string(said) } else { std.json.Value.Null }), ("stderr", if got.stderr is .Some(said) { string(said) } else { std.json.Value.Null })].to_vec())
     let n: u64 = 1
     loop {
-        let file = "check-proof-$n.json"
+        let file = "check-$name-$n.json"
         try {
-            crew.onboard_record.create_new("$task_dir/$file", std.bytes.of_str(crew.record_json.encode(body, 0)))?
+            crew.onboard_record.create_new("$task_dir/$file", std.bytes.of_str(crew.record_json.encode(streams, 0)))?
             return [("outputFile", string(file))].to_vec()
         } catch {
             std.sys.IoError { kind: .Exists, .. } => n += 1,
@@ -1031,11 +1055,18 @@ fn settle(mut got: Attempt, timeout_ms: u64) {
     }
 }
 
+/// A proved test: its key, and its PR line up to what it was green on.
+@derive(std.Json)
+pub struct Shown {
+    pub key: str
+    pub line: str
+}
+
 /// What the proof stage found.
 pub enum Outcome {
     /// Accepted: the commit's `## Measurements` lines and the PR's lines.
     /// `tests` pairs each proved test's key with its PR line, up to what it was green on.
-    Proved { measured: Vec<str>, tests: Vec<(str, str)> }
+    Proved { measured: Vec<str>, tests: Vec<Shown> }
     /// The builder has to change its work; `tests` are the unproven rows.
     Unproven { tests: std.json.Value }
     Stopped { reason: str, observation: std.json.Value }
@@ -1043,7 +1074,7 @@ pub enum Outcome {
 
 fn proved(rows: Vec<TestRow>) -> Outcome {
     let measured: Vec<str> = []
-    let tests: Vec<(str, str)> = []
+    let tests: Vec<Shown> = []
     for row in rows {
         let title = crew.published_points.one_line(row.title)
         let file = crew.published_points.one_line(row.file)
@@ -1055,18 +1086,18 @@ fn proved(rows: Vec<TestRow>) -> Outcome {
             ("red on the old source", "was red on the old source")
         }
         measured.push("- proof: ${row.file} ${std.json.encode(title)}: $short, green on the build")
-        tests.push(("${row.file}\0${row.title}", "- $file: $title $long, green on "))
+        tests.push(Shown { key: "${row.file}\0${row.title}", line: "- $file: $title $long, green on " })
     }
     .Proved { measured, tests }
 }
 
 /// The PR's lines for every test proved in the lane, as Node's: `current` are the keys the last
-/// build's proof proved. `none` stands where no test was ever proved.
-pub fn described(proved: Vec<(str, str)>, current: Vec<str>, none: str) -> Vec<str> {
+/// build's proof proved, each `green_on`. `none` stands where no test was ever proved.
+pub fn described(proved: Vec<Shown>, current: Vec<str>, none: str, green_on: str) -> Vec<str> {
     if proved.len() == 0 { return [none.clone()].to_vec() }
     let out: Vec<str> = []
-    for (key, line) in proved {
-        out.push("$line${if current.contains(key) { "the build." } else { "an earlier build turn; the last build turn did not name it." }}")
+    for one in proved {
+        out.push(if current.contains(one.key) { "${one.line}$green_on" } else { "${one.line}an earlier build turn; the last build turn did not name it." })
     }
     out
 }
@@ -1121,7 +1152,7 @@ fails { std.sys.IoError } {
         },
     }
     let kept = ""
-    if dispose_all(st, mut scratch.trees, r, watcher) is .Some(left) { kept = left.1.clone() }
+    if dispose_all(mut st, mut scratch.trees, r, watcher) is .Some(left) { kept = left.1.clone() }
     let _ = heard(mut st, watcher)
     std.sys.Signals.close(move watcher)?
     let tails = listed(tail_lines.map({ line => string(line) }))
@@ -1131,6 +1162,7 @@ fails { std.sys.IoError } {
         result.push(("outputTail", tails.clone()))
     }
     if !kept.is_empty() { result = [("status", string("unmeasured")), ("reason", string("cleanup-unproven")), ("kept", string(kept))].to_vec() }
+    for (key, value) in crew.host_sleep.fields(st.slept_ns, st.clock_lost) { result.push((key.clone(), value.clone())) }
     for fields in st.setups { crew.lean_turn.row(mut lane, "worktree-setup", .Some("base-fast-check"), crew.record_json.fields(fields) ?? []) }
     crew.lean_turn.row(mut lane, "check", .Some("base-fast-check"), [("check", string("base-fast-check")), ("onto", string(input.base)), ("result", object(result))].to_vec())
     crew.lean_turn.row(mut lane, "stage-end", .Some("base-fast-check"), [("outcome", object(result))].to_vec())
@@ -1150,7 +1182,8 @@ fails { std.sys.IoError } {
     base_check(mut lane, input)?
 }
 
-/// The proof stage of a lane: an attempt, one more with twice the time when every unproven test
+/// The proof stage of a lane: an attempt, one more when it slept through enough of a red one, one
+/// more with twice the time when every unproven test
 /// only timed out, then the base's fast checks when the old source could not be
 /// measured. It writes the stage rows itself.
 pub fn stage(mut lane: crew.lean_turn.Lane, input: Input, mut base_checked: Vec<str>) -> Outcome
@@ -1159,6 +1192,15 @@ fails { std.sys.IoError } {
     let budget = timeout_of(input.spec)
     crew.lean_turn.row(mut lane, "stage-start", .Some("proof"), [])
     let got = attempt(mut lane, input, budget, [])?
+    if crew.host_sleep.reruns(got.status == "red" || base_unmeasured(got.reason), got.slept_ns, got.clock_lost) {
+        crew.lean_turn.row(mut lane, "stage-end", .Some("proof"), [("outcome", result_value(got, false))].to_vec())
+        crew.lean_turn.row(mut lane, "stage-start", .Some("proof"), [])
+        got = attempt(mut lane, input, budget, [])?
+        if got.status == "red" {
+            crew.lean_turn.row(mut lane, "stage-end", .Some("proof"), [("outcome", result_value(got, false))].to_vec())
+            return .Stopped { reason: "red-after-sleep-rerun", observation: object([("stage", string("proof")), ("result", result_value(got, true))].to_vec()) }
+        }
+    }
     if got.reason == "proof-timeout" {
         crew.lean_turn.row(mut lane, "stage-end", .Some("proof"), [("outcome", result_value(got, false))].to_vec())
         let longer = std.num.min(budget * 2, crew.checks.MAX_TIMEOUT_MS)

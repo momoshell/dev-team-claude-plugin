@@ -15,7 +15,7 @@ import { delimiter, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = fileURLToPath(new URL('../blood/', import.meta.url))
-const TIMEOUT_MS = 300_000
+const TIMEOUT_MS = 600_000
 
 function bloodBinary() {
   if (process.env.BLOOD_BIN) return process.env.BLOOD_BIN

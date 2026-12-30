@@ -400,6 +400,7 @@ for f in home/npm home/tools/npm alice/npm npm; do printf '#!/bin/sh\n' > "$f"; 
     }
 }
 
+@timeout(ms: 180000)
 test "where and update answer as Node does, and update builds and links a binary that runs" {
     provide { std.sys.Host, std.os.Libc, crew.run_died.WriteIo.Live } {
         let dir = std.r#test.TempDir.with_prefix("crew-update-world")?

@@ -1,0 +1,123 @@
+namespace crew.seat_reap
+
+// The marker-consumer cases of `crew/reclaim.test.mjs`: what the store calls busy or unresolvable,
+// the reaper names as unproven and does not signal. No group here is signalled.
+
+/// No process has this group.
+const NOBODY: i64 = 999999999
+
+fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    std.sys.write_text(path, text)?
+}
+
+fn acp(dir: str) -> str { std.path.join(dir, "seat-runtime/acp-seat-x/acp") }
+
+/// A running marker of seat `a`, whose group is `pid` and whose owner is `owner`.
+fn marker(dir: str, pid: i64, owner: i64, extra: str) -> str {
+    r#"{"evidence":{"kind":"pgid","file":"${acp(dir)}/a/pgid"},"pid":$pid,"phase":"running","dir":"${acp(dir)}/a","owner":{"pid":$owner,"startedAt":1$extra},"startedAt":1,"at":2}"#
+}
+
+/// Writes the PGID file and marker of seat `a`, reaps, and asserts one unproven seat and none stopped.
+fn unproven(dir: str, pgid: str, text: Option<str>)
+needs { std.sys.Fs, std.sys.Env, std.sys.ProcSys, std.sys.Process, std.sys.Clock, crew.run_pid.ProbeIo } fails { std.sys.IoError } {
+    put("${acp(dir)}/a/pgid", pgid)?
+    if text is .Some(body) { put("${acp(dir)}/.a.active.json", body.clone())? }
+    let reaped = reap(dir, "")
+    assert reaped.stopped.len() == 0
+    assert reaped.unproven.len() == 1
+}
+
+fn unproven_in_scratch(pgid: str, text: Option<str>) needs { std.sys.Host, std.sys.ProcSys, crew.run_pid.ProbeIo } fails { std.sys.IoError } {
+    let tmp = std.test.TempDir.new()?
+    defer std.test.TempDir.close(move tmp) ?? ()
+    let dir = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?
+    unproven(dir, pgid, text)?
+}
+
+/// A group this test starts, with a marker built from its pid: it stays unproven and alive.
+fn left_alive(live_owner: bool, extra: str) needs { std.sys.Host, std.sys.ProcSys, crew.run_pid.ProbeIo } fails { std.sys.IoError, std.Malformed, std.Overflow, std.os.Errno } {
+    let tmp = std.test.TempDir.new()?
+    defer std.test.TempDir.close(move tmp) ?? ()
+    let dir = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?
+    let start = std.sys.command("node")
+    for arg in ["-e", "const c = require('node:child_process').spawn('sleep', ['30'], { detached: true, stdio: 'ignore' }); console.log(c.pid); c.unref()"] { std.sys.arg(mut start, arg.clone()) }
+    let ran = std.sys.Process.run_status(start)?
+    let pid = std.num.parse_u64("${ran.stdout.trim()}")?.to_i64()
+    defer { let _ = std.sys.ProcSys.send_signal(pid.to_i32(), 9i32) ?? 0i32 }
+    let owner = if live_owner { pid } else { NOBODY }
+    unproven(dir, "$pid", .Some(marker(dir, pid, owner, extra.clone())))?
+    let _ = std.sys.ProcSys.send_signal(pid.to_i32(), 0i32)?
+}
+
+test "reserve refuses a legacy d<N> marker with a canonical exit as unresolvable" { provide { std.sys.Host, std.sys.ProcSys, crew.run_pid.ProbeIo.Live } {
+    unproven_in_scratch("$NOBODY", .Some(r#"{"role":"a","id":"d1","phase":"running","ownerPid":999999999,"exit":"/nowhere/exit"}"#))?
+} }
+
+test "a marker path that cannot be read is unresolvable, not free" { provide { std.sys.Host, std.sys.ProcSys, crew.run_pid.ProbeIo.Live } {
+    let tmp = std.test.TempDir.new()?
+    defer std.test.TempDir.close(move tmp) ?? ()
+    let dir = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?
+    std.sys.Fs.make_dir_all("${acp(dir)}/.a.active.json")?
+    unproven(dir, "$NOBODY", .None)?
+} }
+
+test "malformed marker bytes are unresolvable" { provide { std.sys.Host, std.sys.ProcSys, crew.run_pid.ProbeIo.Live } {
+    unproven_in_scratch("$NOBODY", .Some("{not json"))?
+} }
+
+test "a marker containing literal null is unresolvable" { provide { std.sys.Host, std.sys.ProcSys, crew.run_pid.ProbeIo.Live } {
+    unproven_in_scratch("$NOBODY", .Some("null"))?
+} }
+
+test "running marker owned by this supervisor is busy" { provide { std.sys.Host, std.sys.ProcSys, crew.run_pid.ProbeIo.Live } {
+    left_alive(true, "")?
+} }
+
+test "unknown evidence does not override a live owner" { provide { std.sys.Host, std.sys.ProcSys, crew.run_pid.ProbeIo.Live } {
+    left_alive(true, "")?
+    // An owner whose recorded identity cannot be compared is not proven dead either.
+    left_alive(true, r#","linuxIdentity":{}"#)?
+} }
+
+test "unregistered evidence is unknown" { provide { std.sys.Host, std.sys.ProcSys, crew.run_pid.ProbeIo.Live } {
+    unproven_in_scratch("$NOBODY", .Some(r#"{"evidence":{"kind":"none"},"pid":999999999,"phase":"running"}"#))?
+} }
+
+test "alive pgid evidence under the acp policy makes reserve busy" { provide { std.sys.Host, std.sys.ProcSys, crew.run_pid.ProbeIo.Live } {
+    // The owner is gone and the marker is whole, but the leader's command does not name the seat.
+    left_alive(false, "")?
+} }
+
+test "a pgid no process can have is unproven, even with a whole marker" { provide { std.sys.Host, std.sys.ProcSys, crew.run_pid.ProbeIo.Live } {
+    let tmp = std.test.TempDir.new()?
+    defer std.test.TempDir.close(move tmp) ?? ()
+    let dir = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?
+    for pgid in [2147483649i64, 4294967297, 9999999999] { unproven(dir, "$pgid", .Some(marker(dir, pgid, NOBODY, "")))? }
+} }
+
+test "invalid pgid values are unknown" { provide { std.sys.Host, std.sys.ProcSys, crew.run_pid.ProbeIo.Live } {
+    for value in ["0", "-1", "1.5", "9007199254740992", ""] {
+        unproven_in_scratch(value.clone(), .None)?
+    }
+} }
+
+test "a start time is read in every order and form that JavaScript reads" { provide { std.sys.Host } {
+    let texts: Vec<str> = [
+        "Wed Dec 30 10:10:32 2026", "Wed 30 Dec 10:10:32 2026", "wo 30 dec. 10:10:32 2026", "Sa Dec. 30 10:10:32 2026",
+        "lör 30 december 2026 10:10:32", "x December 30 2026 10:10:32", "Mar 3 feb. 2026 09:02:05", "dt. 3 març 09:02:05 2026",
+        "x 3 mayıs 09:02:05 2026", "ti 3 marraskuuta 09:02:05 2026", "x 1/ 3 09:02:05 2026", "x 12/ 3 09:02:05 2026",
+        "x 13/ 3 09:02:05 2026", "x 13 12/ 09:02:05 2026", "sam. 3 févr. 09:02:05 2026", "za 3 okt. 09:02:05 2026", "x 3 de 09:02:05 2026", "x 3 xdec 09:02:05 2026",
+        "x 3 dec.x 09:02:05 2026", "x 3 anf 09:02:05 2026", "x 0 dec 09:02:05 2026",
+    ].to_vec()
+    let node = std.sys.command("node")
+    std.sys.arg(mut node, "-e")
+    std.sys.arg(mut node, "for (const text of process.argv.slice(1)) console.log(Date.parse(text))")
+    for text in texts { std.sys.arg(mut node, text.clone()) }
+    let expected = std.sys.Process.run_status(node)?.stdout.split("\n")
+    for i in 0..texts.len() {
+        let w = texts[i].split(" ")
+        let ours = if local_ms(w[1].clone(), w[2].clone(), w[3].clone(), w[4].clone()) is .Some(ms) { "$ms" } else { "NaN" }
+        assert "${texts[i]}: $ours" == "${texts[i]}: ${expected[i]}"
+    }
+} }

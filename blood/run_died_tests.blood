@@ -1,0 +1,76 @@
+namespace crew.run_died
+
+/// Every process is dead, and the first question about one runs `swap.sh` in `dir`: what happens between
+/// two reads of the same file.
+layer ProbeIo.Swapping(move dir: str): crew.run_pid.ProbeIo needs { std.sys.Process } {
+    fn platform() -> std.os.Os { std.os.target() }
+
+    fn signal(_pid: u64) -> i32 {
+        let sh = std.sys.command("sh")
+        for arg in ["-c", "mv swap.sh swapped.sh 2>/dev/null && sh swapped.sh"] { std.sys.arg(mut sh, arg.clone()) }
+        std.sys.in_dir(mut sh, dir)
+        let _ = try { std.sys.Process.run_status(sh)?; true } catch { std.sys.IoError { .. } => false }
+        std.os.ESRCH
+    }
+
+    fn proc(_path: str) -> Option<str> { .None }
+
+    fn ps(_pid: u64, _timeout_ms: u64) -> Option<str> { .None }
+}
+
+/// Shell text that puts a link to the same bytes, or a FIFO, in the place of `name`.
+fn swap(name: str, fifo: bool) -> str {
+    "mv $name saved; ${if fifo { "mkfifo $name" } else { "ln -s saved $name" }}"
+}
+
+fn link_at(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.lstat(path)?.kind is .Symlink }
+
+@timeout(ms: 30000)
+test "a claim that stops being a regular file between two reads is not reclaimed" { provide { std.sys.Host } {
+    for fifo in [false, true] {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move tmp) ?? ()
+        let dir = std.test.TempDir.path(tmp).clone()
+        std.sys.write_text("$dir/finish-1.claim", "4242\n")?
+        std.sys.write_text("$dir/swap.sh", swap("finish-1.claim", fifo))?
+        provide { ProbeIo.Swapping(dir.clone()) } {
+            assert claim_as(dir, "finish-1", true)? is .None
+            assert crew.lane_core.read_regular("$dir/saved")? == "4242\n"
+            // The first read refuses it too.
+            assert claim_as(dir, "finish-1", true)? is .None
+            if !fifo {
+                assert link_at("$dir/finish-1.claim")?
+                // `crew record-pr` follows the link, as Node does there.
+                assert claim(dir, "finish-1")? is .Some(_)
+            }
+        }
+    }
+} }
+
+@timeout(ms: 30000)
+test "the end of a dead run is recorded only while run.pid and the journal stay regular files" { provide { std.sys.Host, crew.run_died.WriteIo.Live } {
+    let text = "{\"event\":\"stage-start\",\"stage\":\"build\",\"at\":1}\n"
+    let seen = Journal { text: text.clone(), rows: crew.journal.parse_rows(text)? }
+    for name in ["run.pid", "journal.jsonl"] {
+        for fifo in [false, true] {
+            let tmp = std.test.TempDir.new()?
+            defer std.test.TempDir.close(move tmp) ?? ()
+            let dir = std.test.TempDir.path(tmp).clone()
+            let journal = "$dir/journal.jsonl"
+            std.sys.write_text("$dir/run.pid", "4242\n")?
+            std.sys.write_text(journal, text)?
+            std.sys.write_text("$dir/swap.sh", swap(name, fifo))?
+            provide { ProbeIo.Swapping(dir.clone()) } {
+                let refused = try {
+                    let _ = record_dead_as("one", dir, journal, seen, true)?
+                    false
+                } catch { Refused { .. } => true }
+                assert refused
+                if !fifo {
+                    assert crew.lane_core.read_lossy(journal)? == text
+                    assert record_dead("one", dir, journal, seen)?.rows.len() == 2
+                }
+            }
+        }
+    }
+} }

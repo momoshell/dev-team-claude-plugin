@@ -1,0 +1,16 @@
+namespace crew.host_sleep
+
+test "a red run given back 30 seconds runs once more" {
+    let s: u64 = 1000000000
+    assert reruns(true, 30 * s, false) && !reruns(true, 29 * s, false)
+    assert !reruns(true, 60 * s, true) && !reruns(false, 60 * s, false)
+}
+
+test "a row carries the credit, nothing for none, and null when the clock went backwards" {
+    assert fields(0, false).len() == 0
+    assert std.json.encode(crew.record_json.object(fields(7000000000, false))) == "{\"sleep_credited_s\":7.0}" || crew.record_json.encode(crew.record_json.object(fields(7000000000, false)), 0) == "{\"sleep_credited_s\":7}"
+    assert crew.record_json.encode(crew.record_json.object(fields(60000000000, true)), 0) == "{\"sleep_credited_s\":null,\"sleep_credit_reason\":\"clock-unavailable\"}"
+    let back = crew.checks.Deadline { at: 100000000000, last: 50000000000, credit: true }
+    assert !crew.checks.Deadline.expired(mut back, 40000000000)
+    assert back.lost && back.slept == 0
+}

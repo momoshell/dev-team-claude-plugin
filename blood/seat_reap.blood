@@ -1,0 +1,343 @@
+/// Stops the seat groups a lane left behind, as `crew/seat-reap.mjs` does. A group is signalled only
+/// with its marker, a dead owner and a leader whose command and start time fit the marker. POSIX only.
+namespace crew.seat_reap
+
+const GRACE_NS: u64 = 5000000000
+
+pub struct Seat {
+    pub role: str
+    pub pgid: Option<i64>
+    /// What Node prints for `pgid` when the file holds no group number; empty otherwise.
+    pub shown: str = ""
+    /// Why the shell commands outside the group were not checked; empty when they were.
+    pub unswept: str = ""
+}
+
+pub struct Reaped {
+    pub stopped: Vec<Seat>
+    pub unproven: Vec<Seat>
+}
+
+struct Marker {
+    started: f64
+    owner_started: f64
+    at: f64
+    dir: str
+    reap_descendants: bool
+}
+
+struct Record {
+    role: str
+    pgid: i64
+    shown: str
+    file: str
+    marker: Option<Marker>
+}
+
+struct Listed {
+    names: Vec<str>
+    unreadable: bool
+}
+
+fn missing(path: str) -> Option<bool> needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.lstat(path)?
+        .Some(false)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .Some(true),
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+fn list(dir: str, path: str) -> Listed needs { std.sys.Fs } {
+    if missing(path) == .Some(true) { return Listed { names: [], unreadable: false } }
+    if !crew.lane_core.within(dir, path) { return Listed { names: [], unreadable: true } }
+    try {
+        Listed { names: crew.lane_core.sorted_names(path)?, unreadable: false }
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => Listed { names: [], unreadable: false },
+        std.sys.IoError { .. } => Listed { names: [], unreadable: true },
+    }
+}
+
+struct Group {
+    pgid: i64
+    shown: str = ""
+}
+
+/// `String(Number(text))` of a text that is no group number.
+// shortcut: hex, octal and binary texts print NaN where Node prints their value; the launch shell writes only `$$`.
+fn printed(text: str) -> str {
+    try {
+        let n = std.num.parse_f64(text)?
+        if std.f64.is_finite(n) { crew.run_died.js_number(n).encode() } else if text == "Infinity" || text == "-Infinity" { text.clone() } else { "NaN" }
+    } catch {
+        std.Malformed { .. } => "NaN",
+    }
+}
+
+/// `Number(text.trim())` of a PGID file; `.None` when it cannot be read, 0 when it is no group number.
+fn group_in(file: str) -> Option<Group> needs { std.sys.Fs } {
+    try {
+        let text = crew.shell_tokenizer.js_trim(crew.lane_core.read_lossy(file)?)
+        if text.is_empty() { return .Some(Group { pgid: 0, shown: "0" }) }
+        for i in 0..text.len() {
+            // `Number` also takes a sign, a fraction and an exponent; of the words it only knows `Infinity`.
+            let c = text.byte(i)
+            if !crew.shell_tokenizer.is_digit(c) && c != '+' && c != '-' && c != '.' && c != 'e' && c != 'E' { return .Some(Group { pgid: 0, shown: printed(text) }) }
+        }
+        let n = std.num.parse_f64(text)?
+        if !std.f64.is_finite(n) || std.f64.trunc(n) != n || std.f64.abs(n) > 9007199254740991.0 { return .Some(Group { pgid: 0, shown: printed(text) }) }
+        .Some(Group { pgid: n.to_i64() })
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .Some(Group { pgid: 0, shown: "NaN" }),
+    }
+}
+
+fn number(v: std.json.Value, key: str) -> Option<f64> {
+    let .Some(found) = v.get_view(key) else { return .None }
+    let n = found.as_f64()?
+    if std.f64.is_finite(n) { .Some(n) } else { .None }
+}
+
+fn object(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(found) { found.to_owned() } else { .Null }
+}
+
+/// The marker of a running seat whose owner is proven dead.
+fn marker_of(dir: str, marker_file: str, file: str, pgid: i64) -> Option<Marker> needs { std.sys.Fs, crew.run_pid.ProbeIo } {
+    if !crew.lane_core.within(dir, marker_file) { return .None }
+    let marker = crew.lane_core.read_value(marker_file)?
+    let evidence = object(marker, "evidence")
+    let owner = object(marker, "owner")
+    let parent = std.path.parent(file) ?? ""
+    if !crew.lane_core.is(evidence, "kind", "pgid") || !crew.lane_core.is(evidence, "file", file) || number(marker, "pid") != .Some(pgid.to_f64())
+        || !crew.lane_core.is(marker, "phase", "running") || !crew.lane_core.is(marker, "dir", parent) { return .None }
+    let pid = crew.lane_core.safe_uint(owner, "pid")?
+    if pid == 0 { return .None }
+    let started = number(marker, "startedAt")?
+    let owner_started = number(owner, "startedAt")?
+    let at = number(marker, "at")?
+    let process_started: Option<i64> = .None
+    if owner.get_view("processStartedAt") is .Some(_) {
+        let n = crew.lane_core.safe_uint(owner, "processStartedAt")?
+        if n == 0 { return .None }
+        process_started = .Some(n.to_i64())
+    }
+    let identity: crew.run_pid.Identity = .Absent
+    if owner.get_view("linuxIdentity") is .Some(_) {
+        let found = object(owner, "linuxIdentity")
+        identity = .Unknown
+        if crew.lane_core.text(found, "bootId") is .Some(boot) {
+            if crew.lane_core.text(found, "ticks") is .Some(ticks) { identity = .Known { boot: boot.clone(), ticks: ticks.clone() } }
+        }
+    }
+    if crew.run_pid.probe(crew.run_pid.Record { pid, started_at: process_started, identity, rebase: false }) != .Some(false) { return .None }
+    let reap_descendants = if marker.get_view("reapDescendants") is .Some(flag) { flag.to_owned().encode() == "true" } else { false }
+    .Some(Marker { started, owner_started, at, dir: parent.clone(), reap_descendants })
+}
+
+/// `alive`, `dead` or `unknown`, from the PGID file and signal 0.
+fn probe(record: Record) -> str needs { std.sys.Fs, std.sys.ProcSys } {
+    let .Some(found) = group_in(record.file) else { return "unknown" }
+    let pgid = found.pgid
+    if pgid <= 1 || pgid != record.pgid { return "unknown" }
+    let code = signal(pgid, 0i32)
+    if code == 0i32 || code == 1i32 { "alive" } else if code == 3i32 { "dead" } else { "unknown" }
+}
+
+/// Signals the group and returns the errno, or 0. A number no process can have is `EINVAL`.
+fn signal(pgid: i64, sig: i32) -> i32 needs { std.sys.ProcSys } {
+    if pgid > 2147483648 { return 22i32 }
+    try {
+        let _ = std.sys.ProcSys.send_signal((0 - pgid).to_i32(), sig)?
+        0i32
+    } catch { std.os.Errno { code } => code }
+}
+
+/// The month a word names for JavaScript: its first three letters count, and more letters and one dot may follow. `1/` is
+/// January.
+fn month_in(word: str) -> Option<u64> {
+    if word.ends_with("/") {
+        for n in 1..13 {
+            if word == "$n/" || word == "0$n/" { return .Some(n) }
+        }
+        return .None
+    }
+    let end = if word.ends_with(".") { word.len() - 1 } else { word.len() }
+    if end < 3 { return .None }
+    for i in 0..end {
+        let c = word.byte(i)
+        if !crew.shell_tokenizer.is_alpha(c) && (i < 3 || c < 128) { return .None }
+    }
+    let at = try { "janfebmaraprmayjunjulaugsepoctnovdec".find(word[0..3].lower())? } catch { NotFound => return .None }
+    if at % 3 == 0 { .Some(at / 3 + 1) } else { .None }
+}
+
+/// `Date.parse` of the four words of an `lstart` after its weekday. The locale decides the order: the month and
+/// the day, then the clock and the year.
+fn local_ms(first: str, second: str, third: str, fourth: str) -> Option<i64> needs { std.sys.Clock } {
+    let day_first = crew.lane_core.all_digits(first)
+    if day_first && second.ends_with("/") { return .None }
+    let year_first = crew.lane_core.all_digits(third)
+    let n = month_in(if day_first { second } else { first })?
+    let day = if day_first { first.clone() } else { second.clone() }
+    let clock = if year_first { fourth.clone() } else { third.clone() }
+    let year = if year_first { third.clone() } else { fourth.clone() }
+    let mm = if n < 10 { "0$n" } else { "$n" }
+    let dd = if day.len() == 1 { "0$day" } else { day.clone() }
+    let ms = crew.lane_core.iso_ms("$year-$mm-${dd}T${clock}Z")?
+    // Around a clock change JavaScript reads the time with the offset from before it, unless only the later one fits.
+    let before = offset_ms(ms - 86400000)?
+    let after = offset_ms(ms + 86400000)?
+    if offset_ms(ms - before)? != before && offset_ms(ms - after)? == after { .Some(ms - after) } else { .Some(ms - before) }
+}
+
+/// What the local clock is ahead of UTC at `ms`.
+fn offset_ms(ms: i64) -> Option<i64> needs { std.sys.Clock } {
+    try { .Some(std.sys.Clock.zone_offset(std.time.Timestamp { ns: ms * 1000000 })? * 1000) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Whether `ps` shows the group's leader with the command and a start time the marker allows.
+fn leads(record: Record, marker: Marker) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let args: Vec<str> = ["-ww", "-o", "pid=,pgid=,lstart=,command=", "-p", "${record.pgid}"].to_vec()
+    let out = crew.leftovers.run_child("ps", args, ".", crew.leftovers.process_env(), crew.leftovers.RunLimits { timeout_ns: 1000000000, max_stream_bytes: 1048576 })
+    if !out.ok { return false }
+    for line in out.stdout.split("\n") {
+        let parts: Vec<str> = []
+        for part in "${line.trim()}".split(" ") {
+            if !part.is_empty() { parts.push(part.clone()) }
+        }
+        if parts.len() < 8 || parts[0] != "${record.pgid}" || parts[1] != "${record.pgid}" { continue }
+        let .Some(start) = local_ms(parts[3].clone(), parts[4].clone(), parts[5].clone(), parts[6].clone()) else { continue }
+        let words: Vec<str> = []
+        for i in 7..parts.len() { words.push(parts[i].clone()) }
+        let command = std.text.join(words, " ")
+        let first = if marker.started < marker.owner_started { marker.started } else { marker.owner_started }
+        if start.to_f64() >= first - 2000.0 && start.to_f64() <= marker.at + 2000.0 && (command.contains(record.file) || command.contains(marker.dir)) { return true }
+    }
+    false
+}
+
+/// TERM, then KILL, each with five seconds of grace. Returns the last state and the unswept reason.
+fn end(record: Record, marker: Marker, helper: str) -> (str, str)
+needs { std.sys.Fs, std.sys.ProcSys, std.sys.Process, std.sys.Clock } {
+    let state = "alive"
+    let strays: Vec<(i32, str)> = []
+    let sweep = crew.group_proof.Sweep { strays }
+    let swept = false
+    for sig in [15i32, 9i32] {
+        // A Claude seat runs shell commands in their own groups: record them before the group kill orphans them.
+        if sig == 9i32 && marker.reap_descendants {
+            sweep = crew.group_proof.record_descendants(record.pgid.to_i32(), .None, helper)
+            swept = true
+        }
+        if signal(record.pgid, sig) == 3i32 {
+            state = "dead"
+            break
+        }
+        let deadline = std.sys.Clock.now() + GRACE_NS
+        let poll: u64 = 0
+        while poll <= 200 && std.sys.Clock.now() < deadline {
+            state = probe(record)
+            if state != "alive" { break }
+            std.time.sleep(std.time.millis(25))
+            poll += 1
+        }
+        if state != "alive" { break }
+    }
+    let unswept = sweep.unswept.clone()
+    if swept && unswept.is_empty() {
+        let _ = crew.group_proof.sweep_strays(sweep, helper)
+    }
+    (state, unswept)
+}
+
+fn unreadable(path: str) -> Seat {
+    Seat { role: path.clone(), pgid: .None }
+}
+
+/// Stops every seat of the lane in `dir` that it can prove, and names what it cannot. `helper` is
+/// Darwin's process-identity reader.
+pub fn reap(dir: str, helper: str) -> Reaped
+needs { std.sys.Fs, std.sys.Env, std.sys.ProcSys, std.sys.Process, std.sys.Clock, crew.run_pid.ProbeIo } {
+    let stopped: Vec<Seat> = []
+    let unproven: Vec<Seat> = []
+    let records: Vec<Record> = []
+    let runtime = std.path.join(dir, "seat-runtime")
+    let seats = list(dir, runtime)
+    if seats.unreadable { unproven.push(unreadable(runtime)) }
+    for seat in seats.names {
+        if !seat.starts_with("acp-seat-") { continue }
+        let seat_dir = std.path.join(runtime, seat)
+        let gone = missing(seat_dir)
+        if gone == .Some(true) { continue }
+        if gone is .None || !crew.lane_core.within(dir, seat_dir) {
+            unproven.push(unreadable(seat_dir))
+            continue
+        }
+        let acp = std.path.join(seat_dir, "acp")
+        let roles = list(dir, acp)
+        if roles.unreadable { unproven.push(unreadable(acp)) }
+        for role in roles.names {
+            if role.starts_with(".") { continue }
+            let file = std.path.join(std.path.join(acp, role), "pgid")
+            let marker_file = std.path.join(acp, ".$role.active.json")
+            let there = missing(file)
+            if there == .Some(true) { continue }
+            if there is .None { unproven.push(unreadable(file)) }
+            if there is .None { continue }
+            if !crew.lane_core.within(dir, file) {
+                unproven.push(unreadable(file))
+                continue
+            }
+            let .Some(group) = group_in(file) else {
+                unproven.push(unreadable(file))
+                continue
+            }
+            let pgid = group.pgid
+            let marker: Option<Marker> = if pgid > 1 { marker_of(dir, marker_file, file, pgid) } else { .None }
+            records.push(Record { role: role.clone(), pgid, shown: group.shown.clone(), file, marker })
+        }
+    }
+    let seen: Vec<i64> = []
+    for record in records {
+        if record.pgid > 1 {
+            if seen.contains(record.pgid) { continue }
+            seen.push(record.pgid)
+        }
+        let all_valid = true
+        for other in records {
+            if record.pgid > 1 && other.pgid == record.pgid && other.marker is .None { all_valid = false }
+        }
+        let named = Seat { role: record.role.clone(), pgid: .Some(record.pgid), shown: record.shown.clone() }
+        let .Some(marker) = record.marker.clone() else {
+            unproven.push(named)
+            continue
+        }
+        if !all_valid {
+            unproven.push(named)
+            continue
+        }
+        let state = probe(record)
+        if state == "dead" { continue }
+        if state != "alive" || !leads(record, marker) {
+            unproven.push(named)
+            continue
+        }
+        state = probe(record)
+        if state == "dead" { continue }
+        if state != "alive" {
+            unproven.push(named)
+            continue
+        }
+        let (ended, unswept) = end(record, marker, helper)
+        if ended == "dead" {
+            stopped.push(Seat { role: record.role.clone(), pgid: .Some(record.pgid), unswept })
+        } else {
+            unproven.push(named)
+        }
+    }
+    Reaped { stopped, unproven }
+}

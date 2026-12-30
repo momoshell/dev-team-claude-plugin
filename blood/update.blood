@@ -590,7 +590,8 @@ fn fresh(stem: str, target: Option<str>) -> str needs { std.sys.Fs } fails { std
 
 /// Writes the files of `commit:blood` under `folder/src` as they are committed. A Git folder of
 /// this run's own shares only the home's objects, and no setting or attribute of the home, the
-/// user or the system is read, so none can change what is compiled.
+/// user or the system is read, so none of those can change what is compiled. The objects are
+/// trusted: Git does not check one against its name when it reads it.
 fn export(host: Host, home: str, commit: str, folder: str)
 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Stopped, std.sys.IoError } {
     let src = "$folder/src"
@@ -610,17 +611,23 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Stoppe
     }
 }
 
-/// Removes the build folders in `bin` that a killed `update` left: those whose process is gone.
+/// Removes the build folders in `bin` that a killed `update` left: those whose process is gone. One
+/// that cannot be removed stays, since the next build takes a name of its own.
 fn sweep(bin: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     for found in std.sys.Fs.list(bin)? {
         if !found.name.starts_with(BUILD) { continue }
         let parts = "${found.name[BUILD.len()..found.name.len()]}".split("-")
-        let pid: u64 = try { std.num.parse_u64(parts[0].clone())? } catch {
-            std.Malformed { .. } => 0,
-            std.Overflow { .. } => 0,
-        }
+        if parts.len() != 2 || number(parts[1].clone()).is_none() { continue }
+        let .Some(pid) = number(parts[0].clone()) else { continue }
         let path = std.path.join(bin, found.name)
-        if parts.len() == 2 && pid != 0 && gone(pid) && entry(path)? == .Some(std.sys.FileKind.Dir) { std.sys.Fs.remove_tree(path)? }
+        if pid != 0 && gone(pid) && entry(path)? == .Some(std.sys.FileKind.Dir) { std.sys.Fs.remove_tree(path) ?? () }
+    }
+}
+
+fn number(text: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(text)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
     }
 }
 

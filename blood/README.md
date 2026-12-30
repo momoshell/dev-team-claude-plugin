@@ -38,7 +38,7 @@ Run them in this folder.
 | `blood build crew.hook_compare.main -o /tmp/hook-compare && /tmp/hook-compare /tmp/crew-blood` | The hook gate, run by hand against the same built binary. It runs the Node tests that reach the shell check and compares the Node hooks with `crew hook` |
 | `DEVTEAM_CREW_BIN=/tmp/crew-blood node testdata/visualizer-compare.mjs <base checkout>` | The visualizer comparison, run by hand on a built binary. It runs the server of the base checkout and of this one on the same synthetic crew root and compares every API route, except for times |
 
-`npm test` at the repository root runs `blood check` and every Blood test through `test/blood.test.mjs`. Before the tests start, `testdata/visualizer-setup.mjs` builds this checkout's `crew` binary for the visualizer tests and ignores a `DEVTEAM_CREW_BIN` from the shell. `npm test` fails when that build fails, when a Blood test fails, is refused or is missing, and when `blood` is not installed. It does not run the dispatch gate, the hook gate or the visualizer comparison. CI runs the two gates and the first install above in steps of their own.
+`npm test` at the repository root runs `blood check` and every Blood test through `test/blood.test.mjs`. Before the tests start, `testdata/visualizer-setup.mjs` builds this checkout's `crew` binary for the visualizer tests and ignores a `DEVTEAM_CREW_BIN` from the shell. `npm test` fails when that build fails, when a Blood test fails, is refused or is missing, and when `blood` is not installed. It does not run the dispatch gate, the hook gate or the visualizer comparison. CI runs the two gates and the first install below in steps of their own.
 
 `blood test` caches verdicts. A cached pass is not a fresh run. Set `BLOOD_NO_VERDICT_CACHE=1` to run everything.
 
@@ -64,6 +64,8 @@ CREW_HOME=.. /tmp/crew-first update
 ```
 
 `update` fast-forwards `stable` to `origin/main`, runs `npm ci` and the web build when they are owed, builds `bin/crew`, records its commit in `bin/crew.commit` and links `~/.local/bin/crew` to it. It compiles the committed files of `blood/`, exported to a new `bin/.crew-build-*` folder, so an edited or untracked file in the checkout is not built. It leaves alone a `~/.local/bin/crew` that is not a link into this checkout, such as a Node launcher script. Move that file away and run `update` again. Put `~/.local/bin` on `PATH`.
+
+To go back to Node, point the link at the launcher of the same checkout: `ln -sfn ~/dev-team/bin/crew.mjs ~/.local/bin/crew`. Node's `update` leaves that link alone; `bin/crew update` takes it again.
 
 `crew where` prints the home, branch, head and the commit of the built binary. The home is `CREW_HOME`, else the checkout the program lives in.
 

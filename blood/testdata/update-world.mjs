@@ -9,10 +9,10 @@ import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { appendFileSync, chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-const [binary, at, mode] = process.argv.slice(2)
+const [binary, at, mode] = process.argv.slice(2).map((arg) => arg.startsWith('--') ? arg : resolve(arg))
 assert.ok(binary && at, 'usage: update-world.mjs <crew> <scratch> [--real]')
 const checkout = join(dirname(fileURLToPath(import.meta.url)), '../..')
 const scratch = realpathSync(mkdtempSync(join(at, 'update-world-')))
@@ -60,8 +60,8 @@ function world(name, files = { README: 'one\n' }) {
 fi
 # What the compiler was given: the names in its folder and the text of \`new\`.
 { ls; if [ -e new ]; then cat new; fi; } > "$SEEN"
-if [ -e "$FAIL_BUILD" ]; then echo "boom" >&2; exit 1; fi
-if [ -e "$FAIL_SMOKE" ]; then printf '#!/bin/sh\\nexit 1\\n' > "$4"; chmod +x "$4"; exit 0; fi
+if [ -e "$FAIL_BUILD" ]; then cat "$FAIL_BUILD" >&2; exit 1; fi
+if [ -e "$FAIL_SMOKE" ]; then { echo '#!/bin/sh'; cat "$FAIL_SMOKE"; } > "$4"; chmod +x "$4"; exit 0; fi
 # Stands in for a commit made on the home while it compiles.
 if [ -e "$MOVE_HEAD" ]; then git -C "$CREW_HOME" commit -q --allow-empty -m meanwhile; fi
 cp "$CREW_UNDER_TEST" "$4"`)
@@ -181,7 +181,7 @@ function install() {
   assert.equal(git(w.home, 'status', '--porcelain', '--untracked-files=no'), '')
 
   // Nothing under blood/ changed, so nothing is built: a build would fail.
-  writeFileSync(w.env.FAIL_BUILD, '')
+  writeFileSync(w.env.FAIL_BUILD, 'boom\n')
   w.push({ README: 'two\n' })
   out = run(binary, ['update'], w)
   assert.equal(out.status, 0, out.stderr)
@@ -196,11 +196,18 @@ function install() {
   assert.equal(record(), recorded)
   assert.deepEqual(staging(), [])
   rmSync(w.env.FAIL_BUILD)
-  writeFileSync(w.env.FAIL_SMOKE, '')
+  // A compiler that says nothing, and a binary that runs but fails or is killed.
+  writeFileSync(w.env.FAIL_BUILD, '')
   out = run(binary, ['update'], w)
-  assert.equal(out.stderr, 'crew update: blood build crew.main: the new binary does not run: where: exit status 1\n')
-  assert.deepEqual(readFileSync(built), old)
-  assert.deepEqual(staging(), [])
+  assert.equal(out.stderr, 'crew update: blood build crew.main: it failed and printed nothing\n')
+  rmSync(w.env.FAIL_BUILD)
+  for (const [body, why] of [['exit 1', 'exit status 1'], ['kill -9 $$', 'ended by SIGKILL']]) {
+    writeFileSync(w.env.FAIL_SMOKE, `${body}\n`)
+    out = run(binary, ['update'], w)
+    assert.equal(out.stderr, `crew update: blood build crew.main: the new binary does not run: where: ${why}\n`)
+    assert.deepEqual(readFileSync(built), old)
+    assert.deepEqual(staging(), [])
+  }
   rmSync(w.env.FAIL_SMOKE)
 
   // A local replacement of the built commit's tree does not hide the build that is still owed.
@@ -306,7 +313,7 @@ function install() {
 
   // Names another run left behind, the first this one would take, survive a failed and a good build.
   const stale = 'mkdir "$CREW_HOME/bin/.crew-build-$$-0" && ln -s stale "$HOME/.local/bin/crew.$$-0" && exec "$0" update'
-  writeFileSync(w.env.FAIL_BUILD, '')
+  writeFileSync(w.env.FAIL_BUILD, 'boom\n')
   w.push({ 'blood/other': 'd\n' })
   assert.equal(run('sh', ['-c', stale, binary], w).status, 1)
   const [first] = staging()

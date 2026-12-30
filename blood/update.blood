@@ -112,6 +112,11 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Stoppe
     ran
 }
 
+/// How a command that did not answer 0 ended.
+fn ended(ran: crew.start_host.Ran) -> str {
+    if ran.signal.is_empty() { "exit status ${ran.status}" } else { "ended by ${ran.signal}" }
+}
+
 fn git(host: Host, home: str, args: Vec<str>) -> str
 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Stopped } {
     let shown = "git ${std.text.join(args.clone(), " ")}"
@@ -288,19 +293,69 @@ pub fn lsof_images(text: str) -> Vec<(u64, str)> {
     out
 }
 
+/// How often a macOS scan is taken before a process it cannot read stops `update`.
+const SCANS: u64 = 10
+
+/// The running processes of this user whose name starts with `crew`. One that has ended and waits
+/// for its parent runs nothing.
+fn named_crew(host: Host) -> Vec<u64>
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Stopped } {
+    let ran = capture(host, "pgrep", ["^crew"].to_vec(), host.cwd, host.budgets.scan_ms, "pgrep ^crew")?
+    if ran.status != 0 && ran.status != 1 { fail stopped("pgrep ^crew: ${one_line(ran.stderr)} (${ended(ran)})") }
+    let out: Vec<u64> = []
+    for line in ran.stdout.split("\n") {
+        let pid: u64 = try { std.num.parse_u64("${line.trim()}")? } catch {
+            std.Malformed { .. } => 0,
+            std.Overflow { .. } => 0,
+        }
+        if pid != 0 && !out.contains(pid) { out.push(pid) }
+    }
+    out
+}
+
+/// Whether `pid` still runs as this user.
+fn still_runs(host: Host, pid: u64) -> bool
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Stopped } {
+    if crew.run_pid.signal_errno(pid) != 0 { return false }
+    let state = capture(host, "ps", ["-o", "stat=", "-p", "$pid"].to_vec(), host.cwd, host.budgets.scan_ms, "ps")?
+    !(state.status == 0 && state.stdout.trim().starts_with("Z"))
+}
+
+/// The `txt` files `lsof` names. A `crew` that starts or ends during the scan can empty the whole
+/// listing, so each process seen before it must be named in it or be gone, else the scan is repeated.
+fn darwin_files(host: Host) -> Vec<(u64, str)>
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Stopped } {
+    for scan in 0..SCANS {
+        if scan > 0 { std.sys.Clock.sleep(std.time.nanos(50000000)) }
+        let before = named_crew(host)?
+        let listed = capture(host, "lsof", ["-w", "-n", "-P", "-a", "-c", "crew", "-d", "txt", "-Fpn"].to_vec(), host.cwd, host.budgets.scan_ms, "lsof")?
+        // lsof answers 1 when nothing matches.
+        if listed.status != 0 && !(listed.status == 1 && listed.stderr.trim().is_empty()) {
+            fail stopped("lsof: ${one_line(listed.stderr)} (${ended(listed)})")
+        }
+        for line in listed.stdout.split("\n") {
+            let pid: u64 = try { std.num.parse_u64("${if line.starts_with("p") { "${line[1..line.len()]}" } else { "0" }}")? } catch {
+                std.Malformed { .. } => 0,
+                std.Overflow { .. } => 0,
+            }
+            if pid != 0 && !before.contains(pid) { before.push(pid) }
+        }
+        let found = lsof_images(listed.stdout)
+        let unread = false
+        for pid in before {
+            let named = false
+            for i in 0..found.len() { if found[i].0 == pid { named = true } }
+            if !named && still_runs(host, pid)? { unread = true }
+        }
+        if !unread { return found }
+    }
+    fail stopped("lsof: its listing leaves out a running crew process")
+}
+
 fn darwin_images(host: Host) -> Vec<Image>
 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Stopped } {
-    let listed = capture(host, "lsof", ["-w", "-n", "-P", "-a", "-c", "crew", "-d", "txt", "-Fpn"].to_vec(), host.cwd, host.budgets.scan_ms, "lsof")?
-    // lsof answers 1 when nothing matches.
-    if listed.status != 0 && !(listed.status == 1 && listed.stderr.trim().is_empty()) {
-        fail stopped("lsof: ${one_line(listed.stderr)} (status ${listed.status})")
-    }
     let out: Vec<Image> = []
-    let found = lsof_images(listed.stdout)
-    // Only a silent 1 says that nothing matched. Any other listing that names no file is unreadable.
-    if found.is_empty() && !(listed.status == 1 && listed.stdout.trim().is_empty()) {
-        fail stopped("lsof: its listing names no process file")
-    }
+    let found = darwin_files(host)?
     let pid: u64 = 0
     let argv: Option<Vec<str>> = .None
     for i in 0..found.len() {
@@ -373,7 +428,7 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Stoppe
         matched = ran.stdout.split("\n")
     } else if ran.status != 1 {
         let why = "${ran.stderr.trim()}"
-        fail stopped("$shown: ${if why.is_empty() { "exit status ${ran.status}" } else { why }}")
+        fail stopped("$shown: ${if why.is_empty() { ended(ran) } else { why }}")
     }
     let images = if linux { linux_images()? } else { darwin_images(host)? }
     counted(home, canonical(home), [std.sys.Process.pid().to_u64(), parent_pid(host, linux)?].to_vec(), matched, images)
@@ -426,7 +481,7 @@ fn toolchain(host: Host, pin: str) -> str needs { std.sys.Fs, std.sys.Process, s
     }
     let version = try {
         let ran = capture(host, path, ["--version"].to_vec(), host.cwd, host.budgets.probe_ms, "--version")?
-        if ran.status != 0 { fail stopped("--version: exit status ${ran.status}") }
+        if ran.status != 0 { fail stopped("--version: ${ended(ran)}") }
         let said = words("${ran.stdout.trim()}")
         if said.len() < 2 { fail stopped("--version: ${one_line(ran.stdout)}") }
         "${said[0]} ${said[1]}"
@@ -473,7 +528,7 @@ fn broken(host: Host, home: str, path: str) -> Option<str> needs { std.sys.Fs, s
         let ran = capture(probe, path, ["where"].to_vec(), host.cwd, host.budgets.probe_ms, "where")?
         if ran.status != 0 {
             let said = clipped(ran.stderr)
-            .Some("where: exit status ${ran.status}${if said.is_empty() { "" } else { ": " }}$said")
+            .Some("where: ${ended(ran)}${if said.is_empty() { "" } else { ": " }}$said")
         } else if !ran.stdout.starts_with("home    $home\n") {
             .Some("where: unexpected output: ${clipped(ran.stdout)}")
         } else {
@@ -544,7 +599,8 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Stoppe
         cmd.stderr = .Capture
         let ran = std.sys.Process.run_status(cmd)?
         if ran.status != (std.sys.Exit.Code { code: 0 }) {
-            fail stopped("$shown: ${clipped("${ran.stderr}\n${ran.stdout}")}")
+            let said = clipped("${ran.stderr}\n${ran.stdout}")
+            fail stopped("$shown: ${if said.is_empty() { "it failed and printed nothing" } else { said }}")
         }
         if broken(host, home, staged) is .Some(why) { fail stopped("$shown: the new binary does not run: $why") }
         let .Some(hash) = hash_of(staged) else { fail stopped("$shown: the new binary cannot be read") }

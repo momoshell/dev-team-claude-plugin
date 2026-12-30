@@ -216,6 +216,7 @@ test "the macOS scan counts any txt file under the home, and a process ps cannot
         let root = std.sys.Fs.resolve(dir.join(".")?)?
         // A live process, whose first file is a library, and one that does not exist.
         let live = std.sys.Process.pid()
+        shim(root, "pgrep", "exit 1")?
         shim(root, "lsof", "printf 'p$live\\nftxt\\nn/usr/lib/dyld\\nftxt\\nn/home/bin/crew\\np4194305\\nftxt\\nn/home/bin/crew\\n'")?
         for (ps, line) in [("echo crew serve", "crew serve"), ("exit 1", "(its command could not be read)")] {
             // The gone process is skipped only when `ps` fails for it.
@@ -236,15 +237,28 @@ test "the macOS scan counts any txt file under the home, and a process ps cannot
             let found = counted("/nowhere", "", [], [], darwin_images(host_of(root, Budgets {}))?)
             assert found.len() == if left_out { 0u64 } else { 1u64 }
         }
-        // A scan that cannot run or be read is a failure; only a silent 1 is an empty one.
-        for (lsof, said) in [
-            ("echo broken >&2; exit 1", "lsof: broken (status 1)"),
-            ("printf 'p$live\\nftxt\\n'", "lsof: its listing names no process file"),
-            ("printf 'p$live\\nftxt\\nn\\n'", "lsof: its listing names no process file"),
-            ("exit 0", "lsof: its listing names no process file"),
-            ("exit 1", "0 images"),
+        // A scan that cannot run, or that leaves out a `crew` that runs, is a failure. One that names
+        // nothing because its processes ended is an empty one.
+        let one = "echo $live"
+        let left = "lsof: its listing leaves out a running crew process"
+        let dead = "4194305"
+        for (pgrep, lsof, ps, said) in [
+            ("exit 1", "echo broken >&2; exit 1", "echo S", "lsof: broken (exit status 1)"),
+            ("echo bad >&2; exit 2", "exit 1", "echo S", "pgrep ^crew: bad (exit status 2)"),
+            ("exit 1", "printf 'p$live\\nftxt\\n'", "echo S", "$left"),
+            ("exit 1", "printf 'p$live\\nftxt\\nn\\n'", "echo S", "$left"),
+            ("$one", "exit 0", "echo S", "$left"),
+            ("$one", "exit 1", "exit 1", "$left"),
+            ("$one", "exit 0", "echo Z", "0 images"),
+            ("echo $dead", "exit 0", "echo S", "0 images"),
+            ("exit 1", "exit 0", "echo S", "0 images"),
+            ("exit 1", "exit 1", "echo S", "0 images"),
+            // The first listing is empty and the second is whole.
+            ("$one", "[ -e \"$root/again\" ] && printf 'p$live\\nn/home/bin/crew\\n'; : > \"$root/again\"", "echo S", "1 images"),
         ] {
+            shim(root, "pgrep", "$pgrep")?
             shim(root, "lsof", "$lsof")?
+            shim(root, "ps", "$ps")?
             let got = try { "${darwin_images(host_of(root, Budgets {}))?.len()} images" } catch { Stopped { why } => why.clone() }
             assert got == "$said"
         }

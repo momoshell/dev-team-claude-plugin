@@ -56,10 +56,12 @@ function act(prompt) {
       spawnSync('sh', ['-c', 'git add -A && git commit -qm more'], { cwd: work })
       return void envelope({ summary: 'resolved', tests: [], notes: 'kept both' })
     }
-    if ((mode.startsWith('resolved') || mode === 'late-conflict') && onto) {
+    // The turn after the resolution names one of the two tests the build named.
+    if (mode === 'proof-renamed' && prompt.includes('"rebase-resolved"')) return void envelope({ summary: 'resolved', tests: [{ file: 'a.test.mjs', title: 'greets' }], notes: 'kept both' })
+    if ((mode.startsWith('resolved') || ['late-conflict', 'proof-renamed'].includes(mode)) && onto) {
       spawnSync('sh', ['-c', 'git rebase ' + onto + ' || { echo hello both > a.txt && git add a.txt && GIT_EDITOR=true git rebase --continue; }'], { cwd: work })
       if (mode === 'resolved-escalate') envelope({ summary: 'stuck', question: 'which?' }, 'escalate')
-      else if (mode === 'resolved-silent') envelope({ summary: 'stuck' }, 'escalate')
+      else if (['resolved-silent', 'proof-renamed'].includes(mode)) envelope({ summary: 'stuck' }, 'escalate')
       else if (mode === 'resolved-gap') envelope({ summary: 'half', gap: 'the plan misses a file' }, 'insufficient')
       else envelope({ summary: 'resolved', tests: [], notes: 'kept both' })
       return
@@ -77,6 +79,8 @@ function act(prompt) {
     if (['conflict', 'conflict-escalate', 'resolved', 'resolved-escalate', 'resolved-silent', 'resolved-gap', 'moved-base', 'proof-moved-base', 'ci-moved'].includes(mode)) sh('git clone -q -b trunk ../origin.git ../other && cd ../other && echo theirs > ' + (mode.endsWith('moved-base') || mode === 'ci-moved' ? 'b.txt' : 'a.txt') + ' && git add -A && git commit -qm theirs && git push -q origin trunk')
     // Work a restart has to discard: an edit of a tracked file, and a new one.
     if (['mech-gap', 'mech-guard'].includes(mode) && nth === 1) sh('echo x >> "$(git ls-files | head -1)"; echo x > left.txt')
+    // The fast check moves the base once, between the proof's refresh and the prediction.
+    if (mode === 'proof-renamed') writeFileSync(work + '/../theirs.sh', '[ -d ../other ] && exit 0\\ngit clone -q -b trunk ../origin.git ../other && cd ../other && echo theirs > a.txt && git add -A && git -c user.name=t -c user.email=t@example.invalid commit -qm theirs && git push -q origin trunk\\n')
     if (mode === 'stray-protected') sh('mkdir -p guard && echo x > guard/x')
     if (mode === 'taken') sh('git push -q origin $(git commit-tree -p HEAD -m other HEAD^{tree}):refs/heads/lane')
     if (mode === 'commits') { spawnSync('git', ['add', '-A'], { cwd: work }); spawnSync('git', ['commit', '-qm', 'seat'], { cwd: work }) }
@@ -88,8 +92,8 @@ function act(prompt) {
     else if (mode === 'mech-gap' && nth === 1) envelope({ summary: 'half', gap: 'which greeting' }, 'insufficient')
     else if (mode.startsWith('proof') && mode !== 'proof-silent') {
       const body = mode.startsWith('proof-unproven') ? 'assert.ok(true)' : mode === 'proof-timeout' ? 'return new Promise((done) => setTimeout(done, 60000))' : "assert.match(readFileSync(new URL('./a.txt', import.meta.url), 'utf8'), /^hello/)"
-      writeFileSync(work + '/a.test.mjs', "import test from 'node:test'\\nimport assert from 'node:assert/strict'\\nimport { readFileSync } from 'node:fs'\\ntest('greets', () => { " + body + " })\\n")
-      envelope({ summary: 'added', tests: mode === 'proof-mech-dropped' && nth > 1 ? [] : [{ file: 'a.test.mjs', title: 'greets' }], notes: 'built' , ...(mode.startsWith('proof-mech') ? { subject: 'feat(greet): greet by hand' } : {}) })
+      writeFileSync(work + '/a.test.mjs', "import test from 'node:test'\\nimport assert from 'node:assert/strict'\\nimport { readFileSync } from 'node:fs'\\ntest('greets', () => { " + body + " })\\n" + (mode === 'proof-renamed' ? "test('greets too', () => { " + body + " })\\n" : ''))
+      envelope({ summary: 'added', tests: mode === 'proof-mech-dropped' && nth > 1 ? [] : mode === 'proof-renamed' ? [{ file: 'a.test.mjs', title: 'greets' }, { file: 'a.test.mjs', title: 'greets too' }] : [{ file: 'a.test.mjs', title: 'greets' }], notes: 'built' , ...(mode.startsWith('proof-mech') ? { subject: 'feat(greet): greet by hand' } : {}) })
     } else envelope({ summary: 'added', tests: [], notes: 'built', ...(mode.startsWith('mech') ? { subject: 'feat(greet): greet by hand' } : {}) })
     if (mode === 'stop-returned') { ready(); return 'hold' }
   } else {
@@ -702,6 +706,8 @@ for (const [mode, reason, turns, checks, changes] of [
   // The proof runs on the base the build moved to, and again when the commit is rebased.
   ['proof-moved-base', null, 'planner builder reviewer', [['green', null]]],
   ['proof-late-base', null, 'planner builder reviewer', [['green', null], ['green', null]]],
+  // What was proved on the base before a conflict, and is not named again, is no longer claimed.
+  ['proof-renamed', null, 'planner builder builder builder reviewer', [['green', null], ['green', null]], { fastChecks: ['sh ../theirs.sh'] }],
   ['proof-silent', 'no-progress', 'planner builder builder', []],
   ['proof-unproven', 'no-progress', 'planner builder builder', [['red', 'proof-unproven'], ['red', 'proof-unproven']]],
   ['proof-setup', 'setup-failed', 'planner builder', [['unmeasured', 'setup-failed']], { project: { proof: [], worktreeSetup: 'false' } }],
@@ -727,13 +733,16 @@ for (const [mode, reason, turns, checks, changes] of [
     assert.match(shown, /Test: .*greets/, context())
   } else if (checks.length) {
     const node = await proveTests({ cwd: lane.work, base: lane.git(lane.work, 'rev-parse', 'trunk'), tests: [{ file: 'a.test.mjs', title: 'greets' }], lane: 'lane', ...changes, ...changes?.project })
-    assert.deepEqual(outcome(checked[0].result).rows, outcome(node).rows, context())
+    // Node proves the last build's names.
+    const last = mode === 'proof-renamed' ? checked.at(-1) : checked[0]
+    assert.deepEqual(outcome(last.result).rows, outcome(node).rows, context())
     assert.equal(checked[0].result.setupReason, node.setupReason, context())
   }
-  const said = { proof: 'red on the old source', 'proof-moved-base': 'red on the old source', 'proof-late-base': 'red on the old source', 'proof-absent': 'test file absent on the old source (base-test-absent)' }[mode]
+  const said = { proof: 'red on the old source', 'proof-moved-base': 'red on the old source', 'proof-late-base': 'red on the old source', 'proof-renamed': 'red on the old source', 'proof-absent': 'test file absent on the old source (base-test-absent)' }[mode]
   if (said) {
     assert.ok(lane.git(lane.origin, 'log', '-1', '--format=%B', 'lane').includes(`\n## Measurements\n- proof: a.test.mjs "greets": ${said}, green on the build\n`), context())
     const body = readFileSync(join(lane.root, 'gh.log'), 'utf8')
+    assert.ok(!body.includes('greets too'), context())
     assert.ok(body.includes(`a.test.mjs: greets ${mode !== 'proof-absent' ? 'was red on the old source' : 'had its test file absent on the old source (base-test-absent)'}, green on ${mode === 'proof-late-base' ? 'rebased commit ' : 'the build.'}`), context())
     assert.equal(/, green on rebased commit [0-9a-f]{40} \(proof repeated against the new base\)\./.test(body), mode === 'proof-late-base', context())
   } else assert.equal(lane.git(lane.origin, 'for-each-ref', 'refs/heads/lane'), '', context())

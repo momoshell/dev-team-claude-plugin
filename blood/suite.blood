@@ -100,6 +100,15 @@ fn retain(mut row: Vec<(str, std.json.Value)>, task_dir: str, ran: Ran) needs { 
     row.push(("outputError", crew.record_json.object([("code", std.json.Value.Null), ("message", string("the output could not be written"))].to_vec())))
 }
 
+/// A suite cancelled before its command ran.
+fn unlaunched(wait: Vec<(str, std.json.Value)>, mut result: Vec<(str, std.json.Value)>) -> Ran {
+    result.push(("timedOut", .Bool { value: false }))
+    result.push(("signal", .Null))
+    result.push(("cleanup", string("proven")))
+    for (key, value) in wait { result.push((key.clone(), value.clone())) }
+    Ran { status: "cancelled", reason: "cancelled", code: .None, stdout: "", stderr: "" }
+}
+
 /// Runs the command once: the turn in the queue, the command, the release.
 fn once(spec: std.json.Value, cwd: str, mut result: Vec<(str, std.json.Value)>) -> Ran
 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
@@ -118,10 +127,16 @@ fails { std.sys.IoError } {
         if taken.held is .Some(turn) {
             held = .Some(crew.suite_lock.Held { path: turn.path.clone(), token: turn.token.clone() })
         } else {
+            if taken.reason == "cancelled" { return unlaunched(wait, mut result) }
             for (key, value) in wait { result.push((key.clone(), value.clone())) }
             if !taken.error.is_empty() { result.push(("error", crew.record_json.object([("code", std.json.Value.Null), ("message", string(taken.error))].to_vec()))) }
             return unmeasured(taken.reason)
         }
+    }
+    // Cancelled while waiting, or just as the turn was taken: it is given back with nothing launched.
+    if crew.child.piece() == .Ending {
+        if held is .Some(turn) { let _ = crew.suite_lock.release(turn) }
+        return unlaunched(wait, mut result)
     }
     let env: Vec<str> = []
     for entry in crew.checks.clean_env() {

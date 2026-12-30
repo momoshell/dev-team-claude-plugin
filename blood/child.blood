@@ -19,6 +19,11 @@ pub fn stop_signals() -> std.sys.SignalWatcher needs { std.sys.Signals } fails {
 /// have with no watcher open: a lane must not go on from a command that was stopped.
 pub fn end_if_stopped(move watcher: std.sys.SignalWatcher, stopped: bool)
 needs { std.sys.Signals, std.sys.Process } fails { std.sys.IoError } {
+    // A piece of an overlap never ends the process: the owner does, once every piece is gone.
+    if piece() != .Alone {
+        std.sys.Signals.close(move watcher)?
+        return
+    }
     let pending = try { std.sys.Signals.wait(watcher, .Some(0))?.is_some() } catch { std.sys.IoError { .. } => true }
     std.sys.Signals.close(move watcher)?
     if stopped || pending { end_now() }
@@ -44,4 +49,112 @@ fails { std.sys.IoError } {
         if std.sys.Signals.wait(watcher, .Some(poll_ns))? is .Some(signal) { break .Signalled { signal } }
         if child.try_wait()? is .Some(exit) { break .Exited { exit } }
     }
+}
+
+/// The timeout no real wait asks for: `Signals.Piece` answers it with a signal no real wait of it
+/// could, so the code can tell that an owner holds the signals.
+const OWNER_PROBE_NS: u64 = 1
+
+/// Whether this code runs in a piece of an overlap, and if so whether it was told to end.
+@derive(Copy, std.Eq, std.Show)
+pub enum Piece { Alone, Running, Ending }
+
+/// It watches `SIGQUIT` alone, so asking takes no stop signal away from anyone.
+pub fn piece() -> Piece needs { std.sys.Signals } {
+    try {
+        let probe = std.sys.Signals.open([std.sys.Signal.Quit].to_vec())?
+        let found = probed(probe)
+        std.sys.Signals.close(move probe)?
+        found
+    } catch { std.sys.IoError { .. } => .Alone }
+}
+
+fn probed(probe: view std.sys.SignalWatcher) -> Piece needs { std.sys.Signals } {
+    try {
+        if std.sys.Signals.wait(probe, .Some(OWNER_PROBE_NS))? != .Some(.Quit) { return .Alone }
+        if std.sys.Signals.wait(probe, .Some(0))?.is_some() { .Ending } else { .Running }
+    } catch { std.sys.IoError { .. } => .Alone }
+}
+
+/// Whether the owner of the stop signals has told this piece to end, so that it starts nothing new.
+pub fn ending() -> bool needs { std.sys.Signals } {
+    piece() == .Ending
+}
+
+/// Raises a flag of an overlap, which its pieces read through `Signals.Piece`.
+pub fn raise(flag: std.sync.Shared<std.sync.Atomic<bool>>) {
+    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(flag, |cell: std.sync.Atomic<bool>| { cell.store(true, .SeqCst) })
+}
+
+pub fn told(flag: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with<std.sync.Atomic<bool>, bool>(flag, |cell: std.sync.Atomic<bool>| -> bool { cell.load(.SeqCst) })
+}
+
+/// The signals of one piece of an overlap. Its watchers answer from what the owner published:
+/// `stop` is the operator's signal and `cancel` ends this piece alone. Only the owner reads the
+/// real signal.
+pub layer std.sys.Signals.Piece(stop: std.sync.Shared<std.sync.Atomic<bool>>, cancel: std.sync.Shared<std.sync.Atomic<bool>>): std.sys.Signals needs { std.sys.Signals, std.sys.Clock } {
+    fn open(signals: std.Vec<std.sys.Signal>) -> std.sys.SignalWatcher fails { std.sys.IoError } {
+        std.sys.Signals.open(signals)?
+    }
+    fn close(move watcher: std.sys.SignalWatcher) fails { std.sys.IoError } {
+        std.sys.Signals.close(move watcher)?
+    }
+    fn poll_fd(watcher: view std.sys.SignalWatcher) -> Option<std.os.BorrowedFd> {
+        std.sys.Signals.poll_fd(watcher)
+    }
+    fn try_recv(watcher: std.sys.SignalWatcher) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        if told(stop) || told(cancel) { .Some(.Term) } else { .None }
+    }
+    fn wait(watcher: std.sys.SignalWatcher, timeout_ns: Option<u64>) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        if timeout_ns == .Some(OWNER_PROBE_NS) { return .Some(.Quit) }
+        let left = timeout_ns ?? 18446744073709551615
+        loop {
+            if told(stop) || told(cancel) { return .Some(.Term) }
+            if left == 0 { return .None }
+            let step = if left < 25000000 { left } else { 25000000u64 }
+            std.sys.Clock.sleep(std.time.nanos(step))
+            left -= step
+        }
+        .None
+    }
+}
+
+/// The environment of a piece that runs on a worker, which the live one does not serve: a copy
+/// taken before the fork.
+pub layer std.sys.Env.Copied(move map: std.sys.EnvMap, host: str): std.sys.Env {
+    fn var(name: str) -> std.Option<str> { map.get(name) }
+    fn var_bytes(name: str) -> std.Option<std.bytes.Bytes> { map.get_bytes(name) }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { map.entries_bytes() }
+    fn arg(_i: u64) -> std.Option<str> { std.Option.None }
+    fn arg_bytes(_i: u64) -> std.Option<std.bytes.Bytes> { std.Option.None }
+    fn hostname() -> str fails { std.sys.IoError } { host.clone() }
+}
+
+/// Reads the operator's stop signal for every piece of an overlap until the last of them is `over`.
+/// Returns whether one came.
+pub fn listen(stop: std.sync.Shared<std.sync.Atomic<bool>>, over: std.sync.Shared<std.sync.Atomic<bool>>) -> bool
+needs { std.sys.Signals } {
+    // A watcher is not shareable, so this thread opens its own. The owner's, opened before any child,
+    // is never read while the pieces run: it holds the signals back from the other threads.
+    try {
+        let watcher = stop_signals()?
+        let heard = hear(watcher, stop, over)
+        std.sys.Signals.close(move watcher)?
+        heard
+    } catch { std.sys.IoError { .. } => { raise(stop)
+        true
+    } }
+}
+
+fn hear(owner: view std.sys.SignalWatcher, stop: std.sync.Shared<std.sync.Atomic<bool>>, over: std.sync.Shared<std.sync.Atomic<bool>>) -> bool
+needs { std.sys.Signals } {
+    let heard = false
+    while !told(over) {
+        if try { std.sys.Signals.wait(owner, .Some(25000000))?.is_some() } catch { std.sys.IoError { .. } => true } {
+            heard = true
+            raise(stop)
+        }
+    }
+    heard
 }

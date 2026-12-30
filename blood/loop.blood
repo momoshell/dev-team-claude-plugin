@@ -177,7 +177,7 @@ pub fn table() -> Vec<Row> {
         row(.BaseRebase, "rebase", .Some(.Build), .None, [.FetchFailed, .RebaseConflict, .DirtyWorktree, .RunnerThrew]),
         row(.Build, "build", .Some(.Refresh), .Some(.Build), turn_stops([])),
         moving(.Refresh, "refresh", .Some(.FastCheck), .Some(.Build), .None, on_move),
-        row(.FastCheck, "fast-check", .Some(.Proof), .Some(.Build), [.BaseRed, .NoProgress, .RunnerThrew]),
+        row(.FastCheck, "fast-check", .Some(.Proof), .Some(.Build), [.BaseRed, .NoProgress, .CleanupUnproven, .RunnerThrew]),
         proof_row(),
         moving(.Predict, "predict", .Some(.Suite), .Some(.Build), .Some(.FastCheck), on_move),
         row(.Suite, "suite", .Some(.Review), .Some(.Build), suite_stops([.DirtyWorktree])),
@@ -278,6 +278,30 @@ pub fn step(rows: Vec<Row>, state: State, event: Event) -> Option<State> {
             .Some(ended(state, .Stopped { why }))
         },
     }
+}
+
+/// The events the dispatcher takes, in order, for a suite and a review that ran side by side from
+/// `.Suite`. A review that stopped wins over the suite, then a suite that did, then a red suite. A
+/// suite cancelled for a review that asked for changes is passed in as `.Passed`.
+pub fn beside(suite: Event, review: Event) -> Vec<Event> {
+    if review is .Failed { .. } { return [Event.Passed, review].to_vec() }
+    if suite != .Passed { return [suite].to_vec() }
+    [Event.Passed, review].to_vec()
+}
+
+/// The review event `beside` is asked with. A review that `spent` the last reserve round did not halt:
+/// beside a suite that ended `unmeasured` by itself it counts as changes asked for, and the suite's
+/// stop wins.
+pub fn review_half(review: Event, spent: bool, unmeasured: bool) -> Event {
+    if spent && unmeasured { .Rework } else { review }
+}
+
+/// The events the dispatcher takes, in order, for the two reviews of a judge lane run side by side
+/// from `.Review`. A stop wins over the other seat's result; of two stops, the one that came first.
+pub fn both(review: Event, second: Event, second_first: bool) -> Vec<Event> {
+    if review is .Failed { .. } && (!(second is .Failed { .. }) || !second_first) { return [review].to_vec() }
+    if second is .Failed { .. } { return [Event.Passed, second].to_vec() }
+    [review, second].to_vec()
 }
 
 /// The state after a pause request taken before `state.at`. `.None` when the run has ended, or

@@ -45,7 +45,8 @@ fails { std.sys.IoError } {
     let said = crew.record_json.parse(spec) ?? std.json.Value.Null
     let all = crew.record_json.list(crew.record_json.parse("[$tests]") ?? std.json.Value.Null) ?? []
     assert !said.is_null() && all.len() > 0
-    prove(Input { cwd: "$cwd", base: "HEAD", tests: all, spec: said, root: std.sys.Fs.resolve("..")? }, ms)?
+    let none: Vec<Evidence> = []
+    prove_keeping(Input { cwd: "$cwd", base: "HEAD", tests: all, spec: said, root: std.sys.Fs.resolve("..")? }, ms, "", mut none, mut [])?
 }
 
 /// `state/reason`, either empty when Node's is null.
@@ -337,6 +338,16 @@ test "a new test file in an existing package is proven as base-test-absent when 
         assert said(got.rows[0].base) == "/base-test-absent"
         assert said(got.rows[0].build) == "green/"
         assert got.rows[0].proven && got.status == "green"
+        // An absence is reused while the commit still shows it.
+        std.sys.Fs.make_dir_all("$d/../project")?
+        let cache: Vec<Evidence> = []
+        let spec = crew.record_json.parse("{\"id\":\"t\",\"project\":$project,\"projectDir\":\"$d/../project\"}") ?? std.json.Value.Null
+        for id in ["one", "two"] {
+            let all = crew.record_json.list(crew.record_json.parse("[$tests]") ?? std.json.Value.Null) ?? []
+            let again = prove_keeping(Input { cwd: "$d", base: "HEAD", tests: all, spec: spec.clone(), root: std.sys.Fs.resolve("..")? }, 60000, id, mut cache, mut [])?
+            assert said(again.rows[0].base) == "/base-test-absent" && again.rows[0].proven
+            if id == "two" { assert "${again.rows[0].old_reason}|${again.rows[0].old_source}" == "|reused" }
+        }
       }
     }
 }
@@ -929,6 +940,134 @@ test "a body that fails on the build too does not prove, though the old source i
         assert !got.rows[0].proven
         assert got.rows[0].reason == "proof-not-green"
         assert got.reason == "proof-unproven"
+      }
+    }
+}
+
+test "an old-source result is reused only while its key and refusals allow" {
+    provide { std.sys.Host } {
+      provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let d = "${std.test.TempDir.path(dir)}/repo"
+        std.sys.Fs.make_dir_all("$d/../project")?
+        built(d, "import { writeFileSync } from 'node:fs'; writeFileSync(process.argv[3], '<testsuite><testcase name=\"works\"><failure/></testcase></testsuite>')\n")?
+        put(d, "t.xml", suite(named("works")))?
+        let cache: Vec<Evidence> = []
+        let project = entry("")
+        let first = run_keeping(d, project, "one", mut cache)?
+        assert first.rows[0].proven && first.rows[0].old_source == ""
+        let again = run_keeping(d, project, "two", mut cache)?
+        assert again.rows[0].proven && again.rows[0].old_source == "reused" && again.rows[0].measured_by == "one"
+        assert again.base_ns.is_none() && again.build_ns.is_some()
+        put(d, "t.xml", suite("${named("works")}${named("more")}"))?
+        assert run_keeping(d, project, "three", mut cache)?.rows[0].old_source == ""
+        let shelled = run_keeping(d, entry(",\"setup\":\"true $$HOME\""), "four", mut cache)?
+        assert shelled.rows[0].old_reason == "command-expands"
+        assert run_keeping(d, entry(",\"setup\":\"true ../out\""), "outside", mut cache)?.rows[0].old_reason == "path-not-covered"
+        // A link the commit tracks pins where it points, not the bytes a command runs through it.
+        assert sh(d, "ln -s run.mjs alias && git add alias && git -c user.name=t -c user.email=t@e commit -qm link")?
+        let aliased = entry(",\"setup\":\"true alias\"")
+        let _ = run_keeping(d, aliased, "five", mut cache)?
+        let linked = run_keeping(d, aliased, "six", mut cache)?
+        assert linked.rows[0].old_reason == "tracked-link" && linked.rows[0].old_source == ""
+        // A row whose test cannot be read has no key, and a result measured across host sleep is not kept.
+        assert sh(d, "chmod 000 t.xml")?
+        assert run_keeping(d, project, "unread", mut cache)?.rows[0].old_reason == "inputs-unreadable"
+        assert sh(d, "chmod 644 t.xml")?
+        put(d, "t.xml", suite("${named("works")}${named("asleep")}"))?
+        let kept = cache.len()
+        provide { std.sys.Clock.Jumping } {
+            assert run_keeping(d, entry(",\"setup\":\"sleep 0.5\""), "asleep", mut cache)?.rows[0].old_reason == "sleep-credited"
+        }
+        assert cache.len() == kept
+        std.sys.Fs.remove_tree("$d/../project")?
+        assert run_keeping(d, project, "seven", mut cache)?.rows[0].old_reason == "project-dir-unreadable"
+      }
+    }
+}
+
+/// Every reading of the clock is ten seconds after the one before, as if the host had slept.
+pub layer std.sys.Clock.Jumping: std.sys.Clock needs { std.sys.Clock } {
+    let jumped: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn now() -> u64 {
+        std.sys.Clock.now() + std.sync.Shared.with_mutex<u64, u64>(jumped, |mut ns: u64| -> u64 {
+            ns += 10000000000
+            ns
+        })
+    }
+    fn wall() -> std.time.Timestamp { std.sys.Clock.wall() }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { std.sys.Clock.zone_offset(t)? }
+    fn sleep(d: std.time.Duration) { std.sys.Clock.sleep(d) }
+}
+
+fn run_keeping(cwd: str, project: str, id: str, mut cache: Vec<Evidence>) -> Attempt
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
+fails { std.sys.IoError } {
+    keeping(cwd, project, want("t.xml", "works"), id, mut cache)?
+}
+
+fn keeping(cwd: str, project: str, named_tests: str, id: str, mut cache: Vec<Evidence>) -> Attempt
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
+fails { std.sys.IoError } {
+    let spec = crew.record_json.parse("{\"id\":\"t\",\"project\":$project,\"projectDir\":\"$cwd/../project\"}") ?? std.json.Value.Null
+    let tests = crew.record_json.list(crew.record_json.parse("[$named_tests]") ?? std.json.Value.Null) ?? []
+    assert !spec.is_null() && tests.len() > 0
+    prove_keeping(Input { cwd: "$cwd", base: "HEAD", tests, spec, root: std.sys.Fs.resolve("..")? }, 60000, id, mut cache, mut [])?
+}
+
+/// Old source whose runner fails every test, a build that leaves `out` and a setup that reads it.
+fn prebuilt(dir: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/../project")?
+    init(dir)?
+    put(dir, "run.mjs", "import { writeFileSync } from 'node:fs'; writeFileSync(process.argv[3], '<testsuite><testcase name=\"works\"><failure/></testcase></testsuite>')\n")?
+    put(dir, "build.mjs", "import { writeFileSync } from 'node:fs'; writeFileSync('out', 'built')\n")?
+    put(dir, "setup.mjs", "import { readFileSync } from 'node:fs'; readFileSync('out')\n")?
+    commit(dir)?
+    put(dir, "run.mjs", COPY)?
+    put(dir, "t.xml", suite(named("works")))?
+    put(dir, "p.txt", suite(named("works")))?
+}
+
+fn entries(first: str, second: str) -> str {
+    "{\"proof\":[{\"match\":\"**/*.xml\",\"run\":\"node run.mjs {file} {report}\"$first},{\"match\":\"**/*.txt\",\"run\":\"node run.mjs {file} {report}\"$second}]}"
+}
+
+test "a reused row of a build entry needs no checkout, so its setup does not run beside a changed row" {
+    provide { std.sys.Host } {
+      provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let d = "${std.test.TempDir.path(dir)}/repo"
+        prebuilt(d)?
+        let project = entries(",\"build\":\"node build.mjs\",\"setup\":\"node setup.mjs\"", "")
+        let tests = "${want("t.xml", "works")},${want("p.txt", "works")}"
+        let cache: Vec<Evidence> = []
+        let first = keeping(d, project, tests, "one", mut cache)?
+        assert first.rows[0].proven && first.rows[1].proven
+        put(d, "p.txt", suite("${named("works")}${named("more")}"))?
+        let again = keeping(d, project, tests, "two", mut cache)?
+        assert again.reason != "setup-failed" && again.rows[0].old_source == "reused" && again.rows[1].proven
+        let third = keeping(d, project, tests, "three", mut cache)?
+        assert third.rows[1].old_source == "reused"
+      }
+    }
+}
+
+test "a build entry whose build fails leaves another entry's reused row reused" {
+    provide { std.sys.Host } {
+      provide { std.sys.ProcSys, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir) ?? ()
+        let d = "${std.test.TempDir.path(dir)}/repo"
+        prebuilt(d)?
+        let project = entries(",\"build\":\"node build.mjs\"", ",\"build\":\"node -e process.exit(1)\"")
+        let cache: Vec<Evidence> = []
+        assert keeping(d, project, want("t.xml", "works"), "one", mut cache)?.rows[0].proven
+        let both = keeping(d, project, "${want("t.xml", "works")},${want("p.txt", "works")}", "two", mut cache)?
+        assert both.rows[0].old_source == "reused" && both.rows[0].proven
+        let built = std.json.encode(result_value(both, false))
+        assert built.contains("\"entry\":1,\"status\":\"red\"")
       }
     }
 }

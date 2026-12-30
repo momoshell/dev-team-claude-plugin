@@ -142,6 +142,23 @@ struct Run {
     proved_last: Vec<str> = []
     /// The commits whose fast checks a proof has already run.
     base_checked: Vec<str> = []
+    /// The old-source results this run may reuse. A pause record holds none.
+    @std.Json(omit_empty)
+    evidence: Vec<crew.proof.Evidence> = []
+    /// The old source's build prepared beside a builder turn, at most one. A pause record holds none.
+    @std.Json(omit_empty)
+    prepared: Vec<crew.proof.Prepared> = []
+    /// The base a move put the build on, until the fast checks prepare its old source. A pause record
+    /// holds none.
+    @std.Json(omit_empty)
+    preparing: Vec<str> = []
+    /// The outward checkout warmed beside the review, at most one. A pause record holds none.
+    @std.Json(omit_empty)
+    warmed: Vec<crew.outward_tree.Scratch> = []
+    /// Node's `warmupCleanupUnproven`, under its name: no later checkout of this run or of its
+    /// resumed runs starts a warmup.
+    @std.Json(omit_empty)
+    warmupCleanupUnproven: Option<bool> = .None
     notes: str = ""
     report: std.json.Value = .Null
     feedback: Vec<std.json.Value>
@@ -276,6 +293,8 @@ fn paused_at(run: Run, next: str, name: str) -> Vec<(str, std.json.Value)> {
 /// Stops the run `paused` with its record written; `runner-threw` when it could not be resumed.
 fn pause(mut run: Run, state: crew.r#loop.State, next: str, token: str) -> str
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    run.evidence = []
+    run.preparing = []
     let checkout = crew.continuation.checkout(run.lane.cwd, run.checkout.command_ms)
     let .Some(found) = checkout else { return unpausable(mut run, "the checkout cannot be read") }
     if found.unreadable.len() > 0 {
@@ -570,8 +589,344 @@ fails { std.sys.IoError } {
     true
 }
 
+/// Drops the prepared old source. Returns why a checkout is still there and its path.
+fn drop_prepared(mut run: Run) -> Option<(str, str)>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals } {
+    if run.prepared.len() == 0 { return .None }
+    let input = proof_input(run)
+    crew.proof.discard(mut run.prepared, input)
+}
+
+/// What the lane stops with when a prepared checkout could not be removed; `stopped_for` is the stop
+/// it replaces, empty for none.
+fn unremoved(left: (str, str), stopped_for: str, observation: std.json.Value) -> std.json.Value {
+    let out: Vec<(str, std.json.Value)> = [("status", string("unmeasured")), ("reason", string("cleanup-unproven")), ("detail", string(left.0)), ("kept", string(left.1))].to_vec()
+    if !stopped_for.is_empty() {
+        out.push(("stoppedFor", string(stopped_for)))
+        out.push(("observation", observation.clone()))
+    }
+    object(out)
+}
+
+/// The builder turn beside a preparation, held until the prepared old source is in.
+enum Turned {
+    Came { turn: crew.lean_turn.Turned }
+    Unseated { why: str }
+    Io { path: str }
+}
+
+fn turn_beside(mut run: Run, stage: str, role: str, request: std.json.Value, files: Option<Vec<str>>) -> Turned
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals } {
+    try { .Came { turn: crew.lean_turn.turn(mut run.lane, stage, role, request, files)? } } catch {
+        crew.lean_turn.Unseated { why } => .Unseated { why: why.clone() },
+        std.sys.IoError { path, .. } => .Io { path: path.clone() },
+    }
+}
+
+/// What the lane does while the old source is built.
+enum Job {
+    Build { request: std.json.Value, files: Option<Vec<str>> }
+    Checks
+}
+
+/// How a `Job` came out.
+enum Done {
+    Build { out: Turned }
+    Checked { event: crew.r#loop.Event }
+    Io { path: str }
+}
+
+/// Runs `job` while the old source of the entries in `only`, or of every entry, is built. A turn that
+/// stops the lane, or a check that does not pass, cancels the build.
+fn prepare_beside(mut run: Run, stage: str, only: Option<Vec<u64>>, job: Job) -> Done
+needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
+fails { std.sys.IoError } {
+    let checking = job is .Checks
+    let input = proof_input(run)
+    let timeout = crew.proof.timeout_of(run.lane.spec)
+    let environ = std.sys.Env.snapshot()
+    let host = std.sys.Env.hostname()?
+    let owner = crew.child.stop_signals()?
+    let stop = std.sync.Shared.new_atomic<bool>(false)
+    let cancel = std.sync.Shared.new_atomic<bool>(false)
+    let never = std.sync.Shared.new_atomic<bool>(false)
+    let over = std.sync.Shared.new_atomic<bool>(false)
+    let done = std.sync.Shared.new_atomic<bool>(false)
+    let (warm, out, told) = scope {
+        let building = fork {
+            let warm = provide { std.sys.Env.Copied(environ.clone(), host.clone()), std.sys.Signals.Piece(stop, cancel) } { crew.proof.prepare(input, timeout, only) }
+            // A build a stop signal cut short was still pending.
+            if !crew.child.told(stop) { crew.child.raise(done) }
+            warm
+        }
+        let listening = fork { crew.child.listen(stop, over) }
+        let out: Done = provide { std.sys.Signals.Piece(stop, never) } {
+            match job {
+                .Build { request, files } => .Build { out: turn_beside(mut run, stage, "builder", request, files) },
+                .Checks => try { .Checked { event: fast_checks(mut run)? } } catch { std.sys.IoError { path, .. } => .Io { path: path.clone() } },
+            }
+        }
+        // What stops the lane, or sends the build back, does not wait for the old source.
+        let cut = false
+        let stopped_for = ""
+        match out {
+            .Build { out: turned } => match turned {
+                .Came { turn } => if turn.stop is .Some(why) {
+                    cut = true
+                    stopped_for = why.reason()
+                },
+                _ => {
+                    cut = true
+                    stopped_for = "runner-threw"
+                },
+            },
+            .Checked { event } => {
+                cut = event != .Passed
+                if event is .Failed { why } { stopped_for = why.reason() }
+            },
+            .Io { .. } => {
+                cut = true
+                stopped_for = "runner-threw"
+            },
+        }
+        if cut {
+            if !crew.child.told(done) {
+                let fields: Vec<(str, std.json.Value)> = []
+                if !stopped_for.is_empty() { fields.push(("stoppedFor", string(stopped_for))) }
+                crew.lean_turn.row(mut run.lane, "base-proof-discard", .Some(stage.clone()), fields)
+            }
+            crew.child.raise(cancel)
+        }
+        let warm = std.tasks.Task.join_ok(move building)
+        crew.child.raise(over)
+        (warm, out, std.tasks.Task.join_ok(move listening))
+    }
+    std.sync.Shared.release_atomic(move stop)
+    std.sync.Shared.release_atomic(move cancel)
+    std.sync.Shared.release_atomic(move never)
+    std.sync.Shared.release_atomic(move over)
+    std.sync.Shared.release_atomic(move done)
+    for fields in warm.setups { crew.lean_turn.row(mut run.lane, "worktree-setup", .Some(stage.clone()), crew.record_json.fields(fields) ?? []) }
+    run.prepared.push(warm)
+    crew.child.end_if_stopped(move owner, told)?
+    // Under an outer owner the process goes on to here, and that owner drops what is held.
+    if told {
+        return if checking { .Checked { event: failed(.Cancelled) } } else { .Build { out: .Came { turn: crew.lean_turn.Turned { envelope: .None, stop: .Some(.Cancelled) } } } }
+    }
+    // A build of named tests only is of no use to the builder turn that follows a red check.
+    if out is .Checked { event } && event != .Passed {
+        if drop_prepared(mut run) is .Some(left) {
+            run.observation = unremoved(left, if event is .Failed { why } { why.reason() } else { "" }, run.observation)
+            return .Checked { event: failed(.CleanupUnproven) }
+        }
+    }
+    out
+}
+
+/// A builder turn, with the old source built meanwhile where no result for that base can be reused.
+fn builder_turn(mut run: Run, stage: str, request: std.json.Value, files: Option<Vec<str>>) -> crew.lean_turn.Turned
+needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
+fails { std.sys.IoError, crew.lean_turn.Unseated } {
+    // One prepared on another base, or for named tests only, is of no use to this turn.
+    if run.prepared.len() > 0 && (run.prepared[0].base != run.start || run.prepared[0].filtered) {
+        if drop_prepared(mut run) is .Some(left) {
+            return crew.lean_turn.Turned { envelope: .None, stop: .Some(.CleanupUnproven), observation: unremoved(left, "", .Null) }
+        }
+    }
+    if run.prepared.len() > 0 || !crew.proof.prebuilds(run.lane.spec) || crew.proof.measured_on(run.evidence, run.start) {
+        return crew.lean_turn.turn(mut run.lane, stage, "builder", request, files)?
+    }
+    match prepare_beside(mut run, stage, .None, .Build { request: request.clone(), files: files.clone() })? {
+        .Build { out } => match out {
+            .Came { turn } => turn,
+            .Unseated { why } => fail crew.lean_turn.Unseated { why: why.clone() },
+            .Io { path } => fail std.sys.IoError { path: path.clone(), kind: .Other { code: 0 } },
+        },
+        .Io { path } => fail std.sys.IoError { path: path.clone(), kind: .Other { code: 0 } },
+        .Checked { .. } => crew.lean_turn.Turned { envelope: .None, stop: .Some(.RunnerThrew) },
+    }
+}
+
+/// The fast checks. After a base move with named tests the old source of the tests with no reusable
+/// result is built on the new base meanwhile.
+fn fast_step(mut run: Run) -> crew.r#loop.Event
+needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
+fails { std.sys.IoError } {
+    let moved = run.preparing.len() > 0
+    run.preparing = []
+    // With no `build` there is nothing to prepare, and no owner holds the signals for `missing_builds`.
+    if !moved || run.named.len() == 0 || crew.seat_value.items(at(run.lane.spec, "fastChecks")).len() == 0 || !crew.proof.prebuilds(run.lane.spec) { return fast_checks(mut run)? }
+    // What was prepared on the old base is dropped first.
+    if drop_prepared(mut run) is .Some(left) {
+        run.observation = unremoved(left, "", .Null)
+        return failed(.CleanupUnproven)
+    }
+    let only = crew.proof.missing_builds(proof_input(run), crew.proof.timeout_of(run.lane.spec), run.evidence)
+    // A stop heard meanwhile starts neither a preparation nor a check.
+    if crew.child.ending() { return failed(.Cancelled) }
+    if only.len() == 0 { return fast_checks(mut run)? }
+    match prepare_beside(mut run, "fast-check", .Some(only), .Checks)? {
+        .Checked { event } => event,
+        .Io { path } => fail std.sys.IoError { path: path.clone(), kind: .Other { code: 0 } },
+        .Build { .. } => failed(.RunnerThrew),
+    }
+}
+
+/// Removes the warmed outward checkout.
+fn drop_warmed(mut run: Run)
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    if run.warmed.len() == 0 { return }
+    if crew.outward_tree.unproven(run.warmed) { run.warmupCleanupUnproven = .Some(true) }
+    let rows = crew.outward_tree.discard(mut run.warmed, run.lane.spec, run.lane.cwd)
+    outward_rows(mut run, rows, .None)
+}
+
+/// The outward review's turn, with the checkout for its saved tests made ready meanwhile.
+fn warming_turn(mut run: Run, head: str, tree: str, request: std.json.Value, files: Option<Vec<str>>) -> crew.lean_turn.Turned
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
+fails { std.sys.IoError, crew.lean_turn.Unseated } {
+    let environ = std.sys.Env.snapshot()
+    let host = std.sys.Env.hostname()?
+    let spec = run.lane.spec.clone()
+    let cwd = run.lane.cwd.clone()
+    let base = head.clone()
+    let checked = tree.clone()
+    let owner = crew.child.stop_signals()?
+    let stop = std.sync.Shared.new_atomic<bool>(false)
+    let cancel = std.sync.Shared.new_atomic<bool>(false)
+    let never = std.sync.Shared.new_atomic<bool>(false)
+    let over = std.sync.Shared.new_atomic<bool>(false)
+    let (early, turned, told) = scope {
+        let warming = fork {
+            provide { std.sys.Env.Copied(environ.clone(), host.clone()), std.sys.Signals.Piece(stop, cancel) } { crew.outward_tree.warm_up(spec, cwd, base, checked) }
+        }
+        let listening = fork { crew.child.listen(stop, over) }
+        let turned = provide { std.sys.Signals.Piece(stop, never) } { turn_beside(mut run, "outward-review", "reviewer", request, files) }
+        // A turn that stops the lane does not wait for the warm-up.
+        let halted = match turned {
+            .Came { turn } => turn.stop.is_some(),
+            _ => true,
+        }
+        if halted { crew.child.raise(cancel) }
+        let early = std.tasks.Task.join_ok(move warming)
+        crew.child.raise(over)
+        (early, turned, std.tasks.Task.join_ok(move listening))
+    }
+    std.sync.Shared.release_atomic(move stop)
+    std.sync.Shared.release_atomic(move cancel)
+    std.sync.Shared.release_atomic(move never)
+    std.sync.Shared.release_atomic(move over)
+    outward_rows(mut run, early.rows, .Some("outward-review"))
+    if crew.outward_tree.unproven(early.held) { run.warmupCleanupUnproven = .Some(true) }
+    for scratch in early.held { run.warmed.push(scratch.clone()) }
+    crew.child.end_if_stopped(move owner, told)?
+    // Under an outer owner the process goes on to here, and that owner drops what is held.
+    if told { return crew.lean_turn.Turned { envelope: .None, stop: .Some(.Cancelled) } }
+    match turned {
+        .Came { turn } => turn,
+        .Unseated { why } => fail crew.lean_turn.Unseated { why: why.clone() },
+        .Io { path } => fail std.sys.IoError { path: path.clone(), kind: .Other { code: 0 } },
+    }
+}
+
+/// Whether a checkout is held, or the step at `at` can come to hold one.
+fn may_hold(run: Run, stage: crew.r#loop.Stage) -> bool {
+    run.prepared.len() > 0 || run.warmed.len() > 0
+        || stage == .Build && crew.proof.prebuilds(run.lane.spec)
+        || stage == .FastCheck && run.preparing.len() > 0 && crew.proof.prebuilds(run.lane.spec)
+        || stage == .OutwardCheck && text(at(run.lane.spec, "project"), "outwardWarmup") != ""
+}
+
+/// Where one step left the run.
+enum Went {
+    On { state: crew.r#loop.State }
+    Ended { reason: Option<str> }
+    Unseated { why: str }
+    Io { path: str }
+}
+
+/// Drops every checkout held. One that cannot be removed replaces the reason the lane stops with.
+fn drop_held(mut run: Run, reason: Option<str>) -> Option<str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals } {
+    drop_warmed(mut run)
+    if drop_prepared(mut run) is .Some(left) {
+        run.observation = unremoved(left, reason ?? "", run.observation)
+        return .Some("cleanup-unproven")
+    }
+    reason.clone()
+}
+
+/// The steps while a checkout can be held, under this thread's owner of the stop signals: a stop
+/// ends the process only after the checkouts are gone, between two steps too.
+fn owned(mut run: Run, start: crew.r#loop.State, invocation: crew.continuation.Invocation) -> Went
+needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks, crew.run_pid.ProbeIo, crew.onboard_record.Publish }
+fails { std.sys.IoError } {
+    let owner = crew.child.stop_signals()?
+    let stop = std.sync.Shared.new_atomic<bool>(false)
+    let never = std.sync.Shared.new_atomic<bool>(false)
+    let over = std.sync.Shared.new_atomic<bool>(false)
+    let (went, told) = scope {
+        let listening = fork { crew.child.listen(stop, over) }
+        let went: Went = provide { std.sys.Signals.Piece(stop, never) } {
+            try {
+                let state = start
+                loop {
+                    match advance(mut run, state, invocation)? {
+                        .On { state: next } => {
+                            state = next
+                            if crew.child.ending() || !may_hold(run, state.at) { break .On { state } }
+                        },
+                        other => { break other },
+                    }
+                }
+            } catch {
+                crew.lean_turn.Unseated { why } => .Unseated { why: why.clone() },
+                std.sys.IoError { path, .. } => .Io { path: path.clone() },
+            }
+        }
+        crew.child.raise(over)
+        (went, std.tasks.Task.join_ok(move listening))
+    }
+    // A run that ends here, or was told to stop, drops what it holds while this owner still holds
+    // the signals back: no command of the cleanup ends the process.
+    if told || !(went is .On { .. }) {
+        provide { std.sys.Signals.Piece(never, never) } {
+            match went {
+                .Ended { reason } => went = .Ended { reason: drop_held(mut run, reason) },
+                .On { .. } => { let _ = drop_held(mut run, .None) },
+                // As `verb` words a step that threw, so a checkout left behind replaces that stop.
+                .Io { path } => {
+                    run.observation = object([("detail", string("io error at '$path'"))].to_vec())
+                    let reason = drop_held(mut run, .Some("runner-threw"))
+                    if reason != .Some("runner-threw") { went = .Ended { reason } }
+                },
+                .Unseated { why } => {
+                    run.observation = object([("detail", string(why))].to_vec())
+                    let reason = drop_held(mut run, .Some("runner-threw"))
+                    if reason != .Some("runner-threw") { went = .Ended { reason } }
+                },
+            }
+        }
+    }
+    std.sync.Shared.release_atomic(move stop)
+    std.sync.Shared.release_atomic(move never)
+    std.sync.Shared.release_atomic(move over)
+    crew.child.end_if_stopped(move owner, told)?
+    went
+}
+
+/// The events of the step at `stage`: two when both of a judge lane's reviews, or the suite and the
+/// review, run side by side.
+fn stepped(mut run: Run, stage: crew.r#loop.Stage) -> Vec<crew.r#loop.Event>
+needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks, crew.run_pid.ProbeIo, crew.onboard_record.Publish }
+fails { std.sys.IoError, crew.lean_turn.Unseated } {
+    if stage == .Review && run.lane.tier == "judge" { return both_reviews(mut run)? }
+    if stage == .Suite && side_by_side(run) { return suite_beside_review(mut run)? }
+    [handle(mut run, stage)?].to_vec()
+}
+
 fn build(mut run: Run) -> crew.r#loop.Event
-needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
+needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
 fails { std.sys.IoError, crew.lean_turn.Unseated } {
     let stage = build_stage(run)
     // Node's prediction and recheck scope last one pass, and a rebuilt tree starts a new one.
@@ -639,7 +994,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
             if repair { request.push(("partialReturnEligible", .Bool { value: false })) }
             let files: Option<Vec<str>> = .None
             if run.files is .Some(named) { files = .Some(named.clone()) }
-            let got = crew.lean_turn.turn(mut run.lane, stage, "builder", crew.record_json.object(request), files)?
+            let got = builder_turn(mut run, stage, crew.record_json.object(request), files)?
             if got.envelope is .Some(said) { take_builder_notes(mut run, said, fixing) }
             if got.stop is .Some(stop) {
                 run.observation = got.observation.clone()
@@ -747,6 +1102,11 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         return .None
     }
     run.ledger.grant("planner")
+    run.evidence = []
+    if drop_prepared(mut run) is .Some(left) {
+        run.observation = unremoved(left, "", .Null)
+        return .Some(failed(.CleanupUnproven))
+    }
     let gap = object([("id", string("plan-gap")), ("role", string("builder")), ("envelope", shown.clone()), ("lead", string(summary))].to_vec())
     let revised = planned(mut run, "replan", [gap].to_vec())?
     if revised == .Passed { crew.lead.widen(mut run.ledger, "builder") }
@@ -780,6 +1140,11 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
             run.suite_reds = 0
             run.proved = []
             run.named = []
+            run.evidence = []
+            if drop_prepared(mut run) is .Some(left) {
+                run.observation = unremoved(left, "", .Null)
+                return .Some(failed(.CleanupUnproven))
+            }
             let outcome = planned(mut run, "plan", feedback)?
             if outcome == .Passed { .None } else { .Some(outcome) }
         },
@@ -1012,7 +1377,9 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
             let reviewed = !mechanical(run)
             crew.lean_turn.row(mut run.lane, "pre-check-base-move", .None, [("from", string(from)), ("onto", string(onto)), ("review", string(if reviewed { "fresh" } else { "none" })), ("counted", .Bool { value: reviewed })].to_vec())
             adopt(mut run, from, onto)
-            onward(mut run, follow_up, feedback, .Passed)
+            let event = onward(mut run, follow_up, feedback, .Passed)
+            if event == .Passed && run.named.len() > 0 { run.preparing = [onto.clone()].to_vec() }
+            event
         },
     }
 }
@@ -1053,7 +1420,9 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
             for one in run.proved { if !run.proved_last.contains(one.key) { kept.push(one.clone()) } }
             run.proved = kept
             run.predicted = true
-            onward(mut run, follow_up, feedback, .Again)
+            let event = onward(mut run, follow_up, feedback, .Again)
+            if event == .Again && run.named.len() > 0 { run.preparing = [onto.clone()].to_vec() }
+            event
         },
     }
 }
@@ -1137,6 +1506,7 @@ fails { std.sys.IoError } {
     if crew.publish.head(run.checkout) != .Some(run.sha.clone()) || !crew.publish.clean(run.checkout) { return .Red }
     for entry in crew.seat_value.items(at(run.lane.spec, "fastChecks")) {
         let command = crew.seat_value.str_of(entry) ?? ""
+        if crew.child.ending() { return .Ended { why: .Cancelled } }
         let ran = check(run.lane.spec, command, run.lane.cwd)?
         crew.lean_turn.row(mut run.lane, "check", .Some("fast-check"), [("check", string("fast-check")), ("command", string(command)), ("result", measured(ran))].to_vec())
         let wrote = crew.publish.head(run.checkout) != .Some(run.sha.clone()) || !crew.publish.clean(run.checkout)
@@ -1316,10 +1686,16 @@ fn take_proof(mut run: Run, measured: Vec<str>, tests: Vec<crew.proof.Shown>, gr
 fn proof(mut run: Run) -> crew.r#loop.Event
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
 fails { std.sys.IoError } {
-    if run.named.len() == 0 || run.lock_only { return .Passed }
+    if run.named.len() == 0 || run.lock_only {
+        if drop_prepared(mut run) is .Some(left) {
+            run.observation = unremoved(left, "", .Null)
+            return failed(.CleanupUnproven)
+        }
+        return .Passed
+    }
     // As Node, no base is measured once the PR is open: an unproved test goes back to the builder.
     if !run.pr.is_empty() && !run.base_checked.contains(run.start) { run.base_checked.push(run.start.clone()) }
-    match crew.proof.stage(mut run.lane, proof_input(run), mut run.base_checked) ? {
+    match crew.proof.stage(mut run.lane, proof_input(run), mut run.base_checked, mut run.evidence, mut run.prepared) ? {
         .Proved { measured, tests } => {
             take_proof(mut run, measured, tests, "the build.")
             .Passed
@@ -1349,7 +1725,7 @@ fn reprove(mut run: Run) -> crew.r#loop.Event
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
 fails { std.sys.IoError } {
     if run.named.len() == 0 { return .Passed }
-    match crew.proof.stage(mut run.lane, proof_input(run), mut run.base_checked) ? {
+    match crew.proof.stage(mut run.lane, proof_input(run), mut run.base_checked, mut run.evidence, mut run.prepared) ? {
         .Proved { measured, tests } => {
             let on = if mechanical(run) { "the build." } else { "rebased commit ${run.sha} (proof repeated against the new base)." }
             take_proof(mut run, measured, tests, on)
@@ -1404,7 +1780,7 @@ fails { std.sys.IoError } {
         let ran = crew.checks.run(crew.checks.Spec { cwd: dir.clone(), program: argv[0].clone(), args: argv[1..argv.len()].to_vec(), env: env.clone(), timeout_ms },
             controls, watcher)
         crew.child.end_if_stopped(move watcher, ran.stopped || ran.status == "cancelled")?
-        if ran.timed_out && first.is_none() {
+        if ran.timed_out && first.is_none() && !crew.child.ending() {
             first = .Some(ran)
             continue
         }
@@ -1451,6 +1827,7 @@ fails { std.sys.IoError } {
     run.feedback = others
     for entry in crew.seat_value.items(at(run.lane.spec, "fastChecks")) {
         let command = crew.seat_value.str_of(entry) ?? ""
+        if crew.child.ending() { return failed(.Cancelled) }
         let ran = check(run.lane.spec, command, run.lane.cwd)?
         crew.lean_turn.row(mut run.lane, "check", .Some("fast-check"), [("check", string("fast-check")), ("command", string(command)), ("result", measured(ran))].to_vec())
         // An unmeasured check stays unmeasured: it sends nothing back and is not called green.
@@ -1516,6 +1893,12 @@ fails { std.sys.IoError } {
         return .Passed
     }
     let outcome = crew.suite.run(mut run.lane)?
+    suite_returned(mut run, outcome, head, tree)
+}
+
+/// What the loop makes of the suite's `outcome` on `tree` at `head`.
+fn suite_returned(mut run: Run, outcome: crew.suite.Outcome, head: Option<str>, tree: str) -> crew.r#loop.Event
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     let command = crew.suite.command(run.lane.spec)
     match outcome {
         .Green { code, signature } => {
@@ -1607,24 +1990,55 @@ fn suite_ended(mut run: Run, status: str, reason: str, code: Option<u8>) needs {
     crew.lean_turn.row(mut run.lane, "stage-end", .Some("suite"), [("outcome", object(outcome))].to_vec())
 }
 
-/// One seat's part of a review batch, on the checked tree. The batch's last decides the round bound.
-fn review(mut run: Run, role: str) -> crew.r#loop.Event
-needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
-fails { std.sys.IoError, crew.lean_turn.Unseated } {
-    let .Some(tree) = crew.publish.snapshot(run.checkout) else { return could_not(mut run, "the lane tree could not be read", .PathsUnmeasured) }
-    let .Some(paths) = touched(run, tree) else { return could_not(mut run, "the changed paths could not be read", .PathsUnmeasured) }
+/// What a review reads of the checked tree; the event that ends the stage where it cannot be read.
+enum Asked {
+    Input { input: crew.review.Input }
+    Ended { event: crew.r#loop.Event }
+}
+
+fn asked_review(mut run: Run) -> Asked
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let .Some(tree) = crew.publish.snapshot(run.checkout) else { return .Ended { event: could_not(mut run, "the lane tree could not be read", .PathsUnmeasured) } }
+    let .Some(paths) = touched(run, tree) else { return .Ended { event: could_not(mut run, "the changed paths could not be read", .PathsUnmeasured) } }
     if tree != run.reviews.checked {
         run.observation = dirtied(run.checkout)
-        return failed(.DirtyWorktree)
+        return .Ended { event: failed(.DirtyWorktree) }
     }
     let files: Option<Vec<str>> = .None
     if run.files is .Some(named) { files = .Some(named.clone()) }
-    let input = crew.review.Input {
+    .Input { input: crew.review.Input {
         plan_path: run.plan_path.clone(), files, changed: paths, report: run.report.clone(), base: run.start.clone(),
         free: run.rechecking || run.ci_review || run.fix_review, rechecking: run.rechecking, recheck: run.recheck_review.clone(),
         fixing: run.fix_review, outward: run.outward.clone(), answers: copies(run.answers), novel: run.committed.is_empty() && !run.outward.is_null(),
+    } }
+}
+
+/// One seat's part of a review batch, on the checked tree.
+fn review(mut run: Run, role: str) -> crew.r#loop.Event
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
+fails { std.sys.IoError, crew.lean_turn.Unseated } {
+    let stop = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move stop)
+    review_under(mut run, role, stop, true)?
+}
+
+/// `review` under the stop flag of an overlap; `listening` when no outer owner hears the signals.
+/// Both are for a split review, whose assignments run side by side.
+fn review_under(mut run: Run, role: str, stop: std.sync.Shared<std.sync.Atomic<bool>>, listening: bool) -> crew.r#loop.Event
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
+fails { std.sys.IoError, crew.lean_turn.Unseated } {
+    match asked_review(mut run) {
+        .Ended { event } => event,
+        .Input { input } => {
+            let found = crew.review.run(mut run.lane, mut run.ledger, mut run.reviews, run.checkout, role, input, stop, listening)?
+            reviewed(mut run, role, found)
+        },
     }
-    let found = crew.review.run(mut run.lane, mut run.ledger, mut run.reviews, run.checkout, role, input)?
+}
+
+/// What the loop makes of a seat's review. The batch's last decides the round bound.
+fn reviewed(mut run: Run, role: str, found: crew.review.Outcome) -> crew.r#loop.Event
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     let passed = match found {
         .Halt { why, observation } => {
             run.observation = observation.clone()
@@ -1654,7 +2068,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
 
 /// The one uncounted outward review, after every review passed and before the commit.
 fn scan(mut run: Run) -> crew.r#loop.Event
-needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
 fails { std.sys.IoError, crew.lean_turn.Unseated } {
     let tree = run.reviews.checked.clone()
     let .Some(head) = crew.publish.head(run.checkout) else { return could_not(mut run, "the lane head could not be read", .HeadMoved) }
@@ -1669,7 +2083,11 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
     // The snapshot cannot see a change that is only staged.
     let index = index_tree(run)
     if index.is_empty() { return could_not(mut run, "the index could not be read", .PathsUnmeasured) }
-    let got = crew.lean_turn.turn(mut run.lane, "outward-review", "reviewer", request, files)?
+    let got = if text(at(run.lane.spec, "project"), "outwardWarmup") != "" && run.warmed.len() == 0 && run.warmupCleanupUnproven is .None {
+        warming_turn(mut run, head, tree, request, files)?
+    } else {
+        crew.lean_turn.turn(mut run.lane, "outward-review", "reviewer", request, files)?
+    }
     let .Some(outcome) = got.envelope else { return failed(.RunnerThrew) }
     run.outward = at(outcome, "report")
     run.outward_id = "${run.lane.id}.reviewer.${run.lane.turns}"
@@ -1684,13 +2102,17 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         run.observation = dirtied(run.checkout)
         return failed(.DirtyWorktree)
     }
+    // With nothing the builder could answer with a test, the warmed checkout has no use.
+    let tested = false
+    for item in crew.seat_value.items(at(run.outward, "items")) { if text(item, "kind") != "docs" { tested = true } }
+    if !tested { drop_warmed(mut run) }
     .Passed
 }
 
 /// The scan, then an open-findings turn for as long as one is owed, three at most. A mechanical lane
 /// never comes here.
 fn outward(mut run: Run) -> crew.r#loop.Event
-needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals }
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
 fails { std.sys.IoError, crew.lean_turn.Unseated } {
     // Node's `eligibleToFix`: a commit ends the turns, so a recheck or a CI repair starts none.
     if !run.committed.is_empty() { return .Passed }
@@ -1718,12 +2140,35 @@ fn index_tree(run: Run) -> str needs { std.sys.Env, std.sys.Process, std.sys.Pro
     if written.status == "green" { written.stdout.trim().clone() } else { "" }
 }
 
+/// Journals the rows the outward checkouts left, under `stage`.
+fn outward_rows(mut run: Run, rows: Vec<std.json.Value>, stage: Option<str>) needs { std.sys.Fs, std.sys.Clock } {
+    for found in rows {
+        // Node's setup row is an event of its own, not a check.
+        let name = text(found, "check")
+        let setup = name == "worktree-setup"
+        let fields: Vec<(str, std.json.Value)> = []
+        for (key, value) in crew.seat_value.entries(found) {
+            if key == "streams" {
+                for (kept, file) in crew.proof.retain_output(run.lane.task_dir, name, value) { fields.push((kept.clone(), file.clone())) }
+            } else if !setup || key != "check" {
+                fields.push((key.clone(), value.clone()))
+            }
+        }
+        // Node's warmup row is of no stage, which the journal's order rules rest on.
+        let under: Option<str> = if name == "outward-warmup" { .None } else { stage }
+        crew.lean_turn.row(mut run.lane, if setup { "worktree-setup" } else { "check" }, under, fields)
+    }
+}
+
 /// Measures the saved tests once no batch is left to send, and proves the lane was not touched.
 fn rerun(mut run: Run) -> crew.r#loop.Event
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, std.tasks.Tasks }
 fails { std.sys.IoError } {
     let checks = at(run.outward, "checks")
-    if !crew.outward_tree.owes(checks) { return .Passed }
+    if !crew.outward_tree.owes(checks) {
+        drop_warmed(mut run)
+        return .Passed
+    }
     crew.lean_turn.row(mut run.lane, "stage-start", .Some("outward-rerun"), [])
     let tree = run.reviews.checked.clone()
     let head = crew.publish.head(run.checkout)
@@ -1740,25 +2185,15 @@ fails { std.sys.IoError } {
         run.observation = dirtied(run.checkout)
         return unguarded(mut run, .DirtyWorktree)
     }
-    let measured = crew.outward_tree.measure(checks, run.lane.spec, run.lane.task_dir, run.lane.cwd, base, tree)?
-    for found in measured.rows {
-        // Node's setup row is an event of its own, not a check.
-        let name = text(found, "check")
-        let setup = name == "worktree-setup"
-        let fields: Vec<(str, std.json.Value)> = []
-        for (key, value) in crew.seat_value.entries(found) {
-            if key == "streams" {
-                for (kept, file) in crew.proof.retain_output(run.lane.task_dir, name, value) { fields.push((kept.clone(), file.clone())) }
-            } else if !setup || key != "check" {
-                fields.push((key.clone(), value.clone()))
-            }
-        }
-        // Node's warmup row is of no stage, which the journal's order rules rest on.
-        let stage: Option<str> = if name == "outward-warmup" { .None } else { .Some("outward-rerun") }
-        crew.lean_turn.row(mut run.lane, if setup { "worktree-setup" } else { "check" }, stage, fields)
-    }
+    if run.warmupCleanupUnproven is .Some(_) && run.warmed.len() == 0 { run.warmed.push(crew.outward_tree.cold()) }
+    let measured = crew.outward_tree.measure(checks, run.lane.spec, run.lane.task_dir, run.lane.cwd, base, tree, mut run.warmed)?
+    if measured.cold { run.warmupCleanupUnproven = .Some(true) }
+    outward_rows(mut run, measured.rows, .Some("outward-rerun"))
     // A stop signal takes effect only now, so that what was collected, a kept scratch too, is journaled.
-    if measured.stopped { crew.child.end_now() }
+    if measured.stopped {
+        if crew.child.piece() == .Alone { crew.child.end_now() }
+        return failed(.Cancelled)
+    }
     let now = crew.publish.head(run.checkout)
     let staged = index_tree(run)
     let after = crew.publish.snapshot(run.checkout)
@@ -1770,6 +2205,10 @@ fails { std.sys.IoError } {
     if after != files || staged != index {
         run.observation = dirtied(run.checkout)
         return unguarded(mut run, .DirtyWorktree)
+    }
+    // A change that was undone again still leaves results of a touched lane.
+    if !measured.touched.is_empty() {
+        return unguarded(mut run, if measured.touched == "head-moved" { .HeadMoved } else if measured.touched == "dirty-worktree" { .DirtyWorktree } else { .PathsUnmeasured })
     }
     // The guard's Git reads have no row of their own, and a pause may come before the next one.
     let outcome = object([("status", string("done")), ("reason", .Null), ("outwardId", string(run.outward_id)), ("checks", measured.checks.clone())].to_vec())
@@ -2129,7 +2568,7 @@ needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Si
 }
 
 fn handle(mut run: Run, stage: crew.r#loop.Stage) -> crew.r#loop.Event
-needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, crew.run_pid.ProbeIo, crew.onboard_record.Publish }
+needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks, crew.run_pid.ProbeIo, crew.onboard_record.Publish }
 fails { std.sys.IoError, crew.lean_turn.Unseated } {
     match stage {
         .Plan => planned(mut run, "plan", [])?,
@@ -2139,7 +2578,7 @@ fails { std.sys.IoError, crew.lean_turn.Unseated } {
         .Refresh => refresh(mut run)?,
         .Predict => predict(mut run)?,
         .Recheck => recheck(mut run)?,
-        .FastCheck => fast_checks(mut run)?,
+        .FastCheck => fast_step(mut run)?,
         .Suite => suite(mut run)?,
         .Review => review(mut run, "reviewer")?,
         .SecondReview => review(mut run, "tech-lead")?,
@@ -2159,87 +2598,355 @@ fn slept(value: std.json.Value, given: Vec<(str, std.json.Value)>) -> std.json.V
     object(all)
 }
 
-/// Runs the lane from `start` to its ending: `.None` with an open PR, else the stop reason. A pause
-/// request on `invocation` is taken before a stage.
-fn drive(mut run: Run, start: crew.r#loop.State, invocation: crew.continuation.Invocation) -> Option<str>
-needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, crew.run_pid.ProbeIo, crew.onboard_record.Publish }
+/// The `stage-end` row of a stage that came to `event`, with the sleep its commands were given.
+fn end_row(mut run: Run, stage: crew.r#loop.Stage, name: str, own: bool, event: crew.r#loop.Event)
+needs { std.sys.Fs, std.sys.Clock } {
+    let halted = event is .Failed { .. }
+    // A step with no row of its own here leaves the credit to the next one, unless the lane stops.
+    let given: Vec<(str, std.json.Value)> = if halted || !own && !run.ended { crew.publish.take_credit(run.checkout) } else { [] }
+    if halted { run.observation = slept(run.observation, given) }
+    let status = match event {
+        .Passed => "done",
+        .Rework => "rework",
+        .Again => "again",
+        .Failed { .. } => "stopped",
+    }
+    let fields: Vec<(str, std.json.Value)> = [("status", string(status))].to_vec()
+    if event is .Failed { why } { fields.push(("reason", string(why.reason()))) }
+    // `crew finish` reads a review's closures from this row, ahead of its verdict.
+    let reviewed = !run.reviews.accepted.is_null()
+    if reviewed { fields.push(("envelope", run.reviews.accepted.clone())) }
+    // Lane views read a `status` ahead of the envelope, so only a stopped stage records one. A spent
+    // bound stops the lane after its last review, which stands.
+    let went_on = !(event is .Failed { .. }) || event == .Failed { why: .RoundBound }
+    let outcome: std.json.Value = if !run.outcome.is_null() {
+        run.outcome.clone()
+    } else if went_on && reviewed {
+        crew.record_json.object([("envelope", run.reviews.accepted.clone())].to_vec())
+    } else if went_on && run.reviews.reused {
+        let stood = if name == "review" { run.reviews.reviewer.envelope.clone() } else { run.reviews.tech.envelope.clone() }
+        crew.record_json.object([("envelope", stood), ("reused", std.json.Value.Bool { value: true })].to_vec())
+    } else if stage == .Suite && event == .Passed && !crew.seat_value.has(run.lane.spec, "suite") {
+        object([("status", string("unmeasured")), ("reason", string("no-suite"))].to_vec())
+    } else {
+        crew.record_json.object(fields)
+    }
+    if !own && !run.ended { crew.lean_turn.row(mut run.lane, "stage-end", .Some(name.clone()), [("outcome", slept(outcome, given))].to_vec()) }
+}
+
+/// The end of one stage that came to `event`: its end row and a review's verdict row.
+fn stage_over(mut run: Run, stage: crew.r#loop.Stage, name: str, own: bool, event: crew.r#loop.Event)
+needs { std.sys.Fs, std.sys.Clock } {
+    end_row(mut run, stage, name, own, event)
+    let reviewed = !run.reviews.accepted.is_null()
+    run.reviews.reused = false
+    run.outcome = .Null
+    run.ended = false
+    if reviewed {
+        crew.lean_turn.row(mut run.lane, "verdict", .Some(name.clone()), crew.record_json.fields(run.reviews.verdict) ?? [])
+        run.reviews.accepted = .Null
+    }
+}
+
+/// A build lane in `lane` mode runs its suite beside its review. A recheck that skips the suite and the
+/// `ci` gate have the review alone.
+fn side_by_side(run: Run) -> bool {
+    run.lane.tier == "build" && !run.lock_only && !ci_gate(run) && crew.seat_value.has(run.lane.spec, "suite")
+}
+
+/// The lane of a second piece of work: its rows go to the same journal, and what it could not write
+/// is counted apart until the pieces are joined.
+fn second_lane(lane: view crew.lean_turn.Lane, stage: str) -> crew.lean_turn.Lane {
+    crew.lean_turn.Lane {
+        spec: lane.spec.clone(), root: lane.root.clone(), id: lane.id.clone(), cwd: lane.cwd.clone(), task_dir: lane.task_dir.clone(),
+        tier: lane.tier.clone(), journal: lane.journal.clone(), turns: lane.turns, stage: .Some(stage.clone()),
+    }
+}
+
+/// How the suite of a side by side pair came out, with what its lane could not write.
+struct SuiteSide {
+    /// `.None` when its I/O failed at `path`.
+    outcome: Option<crew.suite.Outcome>
+    path: str
+    unwritten: u64
+    journal_error: str
+}
+
+/// The suite of a side by side pair. It writes its own `stage-end` row, saying how the suite itself
+/// ended, unless the lane is being stopped.
+fn suite_piece(shared: view crew.lean_turn.Lane, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> SuiteSide
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let lane = second_lane(shared, "suite")
+    let outcome: Option<crew.suite.Outcome> = .None
+    let path = ""
+    try { outcome = .Some(crew.suite.run(mut lane)?) } catch { std.sys.IoError { path: at_path, .. } => path = at_path.clone() }
+    if !crew.child.told(stop) {
+        let row: std.json.Value = match outcome {
+            .Some(.Green { .. }) => object([("status", string("done"))].to_vec()),
+            .Some(.Red { ran }) => object([("status", string(ran.status)), ("reason", string(ran.reason))].to_vec()),
+            .Some(.Unmeasured { ran, .. }) => object([("status", string(ran.status)), ("reason", string(ran.reason))].to_vec()),
+            .None => object([("status", string("stopped")), ("reason", string("runner-threw"))].to_vec()),
+        }
+        crew.lean_turn.row(mut lane, "stage-end", .Some("suite"), [("outcome", row)].to_vec())
+    }
+    SuiteSide { outcome, path, unwritten: lane.unwritten, journal_error: lane.journal_error.clone() }
+}
+
+/// How the review of a side by side pair came out, held until the suite is over.
+enum Reviewed {
+    Came { event: crew.r#loop.Event }
+    Unseated { why: str }
+    Io { path: str }
+}
+
+/// The review of a side by side pair. A stop, a failure or a request for changes cancels the suite.
+fn review_beside(mut run: Run, stop: std.sync.Shared<std.sync.Atomic<bool>>, cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> Reviewed
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks } {
+    let found: Reviewed = try { .Came { event: review_under(mut run, "reviewer", stop, false)? } } catch {
+        crew.lean_turn.Unseated { why } => .Unseated { why: why.clone() },
+        std.sys.IoError { path, .. } => .Io { path: path.clone() },
+    }
+    if !(found is .Came { event: .Passed }) { crew.child.raise(cancel) }
+    found
+}
+
+/// The suite and the review of the checked tree, run together. Returns the events the dispatcher
+/// takes. This thread alone watches for a stop signal: the process ends once both pieces are over.
+fn suite_beside_review(mut run: Run) -> Vec<crew.r#loop.Event>
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
+fails { std.sys.IoError, crew.lean_turn.Unseated } {
+    crew.lean_turn.row(mut run.lane, "stage-start", .Some("suite"), [])
+    crew.lean_turn.row(mut run.lane, "stage-start", .Some("review"), [])
+    run.lane.stage = .Some("review")
+    let head = crew.publish.head(run.checkout)
+    let tree = run.reviews.checked.clone()
+    let free = run.rechecking || run.ci_review || run.fix_review
+    let second = second_lane(run.lane, "suite")
+    let environ = std.sys.Env.snapshot()
+    let host = std.sys.Env.hostname()?
+    let owner = crew.child.stop_signals()?
+    let stop = std.sync.Shared.new_atomic<bool>(false)
+    let cancel = std.sync.Shared.new_atomic<bool>(false)
+    let never = std.sync.Shared.new_atomic<bool>(false)
+    let over = std.sync.Shared.new_atomic<bool>(false)
+    let (tested, reviewed, told) = scope {
+        let testing = fork { provide { std.sys.Env.Copied(environ.clone(), host.clone()), std.sys.Signals.Piece(stop, cancel) } { suite_piece(second, stop) } }
+        let listening = fork { crew.child.listen(stop, over) }
+        // The review changes the run, so it stays on this thread.
+        let reviewed = provide { std.sys.Signals.Piece(stop, never) } { review_beside(mut run, stop, cancel) }
+        if !crew.child.told(stop) {
+            let came: crew.r#loop.Event = if reviewed is .Came { event } { event } else { failed(.RunnerThrew) }
+            end_row(mut run, .Review, "review", false, came)
+        }
+        // The listener outlives the suite, which still has to hear a stop.
+        let tested = std.tasks.Task.join_ok(move testing)
+        crew.child.raise(over)
+        (tested, reviewed, std.tasks.Task.join_ok(move listening))
+    }
+    std.sync.Shared.release_atomic(move stop)
+    std.sync.Shared.release_atomic(move cancel)
+    std.sync.Shared.release_atomic(move never)
+    std.sync.Shared.release_atomic(move over)
+    crew.child.end_if_stopped(move owner, told)?
+    if told { return [failed(.Cancelled)].to_vec() }
+    // A failure of either piece is raised once both are accounted for.
+    run.lane.unwritten += tested.unwritten
+    if !tested.journal_error.is_empty() { run.lane.journal_error = tested.journal_error.clone() }
+    let fresh = !run.reviews.reused
+    let event = match reviewed {
+        .Came { event } => event,
+        .Unseated { why } => fail crew.lean_turn.Unseated { why: why.clone() },
+        .Io { path } => fail std.sys.IoError { path: path.clone(), kind: .Other { code: 0 } },
+    }
+    stage_over(mut run, .Review, "review", true, event)
+    let .Some(outcome) = tested.outcome else { fail std.sys.IoError { path: tested.path.clone(), kind: .Other { code: 0 } } }
+    let cancelled = if outcome is .Unmeasured { ran, .. } { ran.status == "cancelled" } else { false }
+    let unmeasured = outcome is .Unmeasured { .. }
+    // A spent reserve is no halt of the review: Node judges it after the suite's own stop.
+    let spent = event == .Failed { why: .RoundBound } && !run.reviews.bound.is_null()
+    let half = crew.r#loop.review_half(event, spent, unmeasured && !cancelled)
+    let suite: crew.r#loop.Event = .Passed
+    // The review's stop stands, and a suite cancelled for it says nothing.
+    if !(cancelled && half != .Passed) && !(half is .Failed { .. }) {
+        // The builder hears the review's findings ahead of the suite's, and none of a review that passed.
+        let red = outcome is .Red { .. }
+        let findings: Vec<std.json.Value> = []
+        if red {
+            if half == .Rework { findings = copies(run.feedback) }
+            run.feedback = []
+        }
+        suite = suite_returned(mut run, outcome, head, tree)
+        if red {
+            for one in run.feedback { findings.push(one.clone()) }
+            run.feedback = findings
+            if fresh && !free { crew.review.reserve_turn(mut run.reviews, mut run.ledger) }
+        }
+    }
+    if suite is .Failed { .. } && !(half is .Failed { .. }) { run.lane.stage = .Some("suite") }
+    stage_over(mut run, .Suite, "suite", true, suite)
+    crew.r#loop.beside(suite, half)
+}
+
+/// A judge seat's turn that failed, held until both seats are settled.
+struct Thrown {
+    unseated: str
+    path: str
+    stage: str
+}
+
+/// Both reviews of a judge lane, run side by side. Returns the events the dispatcher takes: the stop
+/// of the turn that ended first wins, after both stages have ended.
+fn both_reviews(mut run: Run) -> Vec<crew.r#loop.Event>
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
+fails { std.sys.IoError, crew.lean_turn.Unseated } {
+    crew.lean_turn.row(mut run.lane, "stage-start", .Some("review"), [])
+    crew.lean_turn.row(mut run.lane, "stage-start", .Some("second-review"), [])
+    run.lane.stage = .Some("review")
+    let input: crew.review.Input = match asked_review(mut run) {
+        .Ended { event } => {
+            stage_over(mut run, .Review, "review", false, event)
+            stage_over(mut run, .SecondReview, "second-review", false, event)
+            return [event].to_vec()
+        },
+        .Input { input } => input,
+    }
+    // One read of the tree serves both seats.
+    let other = crew.review.copy_input(input)
+    let stop = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move stop)
+    let (first, second) = crew.review.pair(mut run.lane, mut run.ledger, mut run.reviews, run.checkout, input, other, stop, true)?
+    if crew.child.ending() { return [failed(.Cancelled)].to_vec() }
+    let first_at = first.ended()
+    let second_at = second.ended()
+    // A stop the lead stage made names it, and not the review that asked.
+    let led = run.lane.stage is .Some(at_lead) && at_lead == "lead"
+    let first_stage = if led && first is .Over { .. } { "lead" } else { "review" }
+    let second_stage = if led && second is .Over { .. } { "lead" } else { "second-review" }
+    let thrown: Option<Thrown> = .None
+    if second is .Threw { unseated, path, .. } { thrown = .Some(Thrown { unseated: unseated.clone(), path: path.clone(), stage: "second-review" }) }
+    if first is .Threw { unseated, path, .. } { thrown = .Some(Thrown { unseated: unseated.clone(), path: path.clone(), stage: "review" }) }
+    let first_journaled = first.journaled()
+    let second_journaled = second.journaled()
+    let event: crew.r#loop.Event = failed(.RunnerThrew)
+    if !(first is .Threw { .. }) {
+        let found = crew.review.settle(mut run.lane, mut run.ledger, mut run.reviews, run.checkout, first)?
+        // Beside a seat that threw, neither is the batch's last.
+        event = reviewed(mut run, "reviewer", found)
+    }
+    stage_over(mut run, .Review, "review", first_journaled, event)
+    let seen = run.observation.clone()
+    let later: crew.r#loop.Event = failed(.RunnerThrew)
+    if !(second is .Threw { .. }) {
+        let found = crew.review.settle(mut run.lane, mut run.ledger, mut run.reviews, run.checkout, second)?
+        // After a stop, Node takes nothing more from the reviews: only the last one's tail changes the lane.
+        later = reviewed(mut run, if event is .Failed { .. } || thrown is .Some(_) { "reviewer" } else { "tech-lead" }, found)
+    }
+    stage_over(mut run, .SecondReview, "second-review", second_journaled, later)
+    // The last row is the second review's, which a pause names.
+    run.lane.ended = .Some("second-review")
+    if thrown is .Some(failure) {
+        run.lane.stage = .Some(failure.stage.clone())
+        if !failure.unseated.is_empty() { fail crew.lean_turn.Unseated { why: failure.unseated.clone() } }
+        fail std.sys.IoError { path: failure.path.clone(), kind: .Other { code: 0 } }
+    }
+    let events = crew.r#loop.both(event, later, second_at < first_at)
+    // The stop names the stage and carries what it saw of the seat that stopped first.
+    if events.len() == 1 {
+        run.observation = seen
+        run.lane.stage = .Some(first_stage)
+    } else if later is .Failed { .. } {
+        run.lane.stage = .Some(second_stage)
+    }
+    events
+}
+
+/// One step of the run: the stage at `start`, or the pause taken ahead of it.
+fn advance(mut run: Run, start: crew.r#loop.State, invocation: crew.continuation.Invocation) -> Went
+needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, crew.run_pid.ProbeIo, crew.onboard_record.Publish, std.tasks.Tasks }
 fails { std.sys.IoError, crew.lean_turn.Unseated } {
     let rows = crew.r#loop.table()
     let state = start
-    loop {
-        if boundary(run, state.at) is .Some(next) && crew.continuation.requested(invocation) && crew.r#loop.pause(state).is_some() {
-            return .Some(pause(mut run, state, next, invocation.token))
+    if boundary(run, state.at) is .Some(next) && crew.continuation.requested(invocation) && crew.r#loop.pause(state).is_some() {
+        drop_warmed(mut run)
+        if drop_prepared(mut run) is .Some(left) {
+            run.observation = unremoved(left, "paused", .Null)
+            return .Ended { reason: .Some("cleanup-unproven") }
         }
-        let row = crew.r#loop.find(rows, state.at)
-        let name = if state.at == .Build { build_stage(run) } else { rows[row].name.clone() }
-        // A lock-only commit is on its base already: Node goes straight to publication.
-        let on_base = run.carried && (state.at == .Fetch || state.at == .Rebase)
-        // A CI repair goes from its commit to its push with no fetch or rebase.
-        let carried = state.at == .Commit && run.lock_only || on_base || !run.pr.is_empty() && (state.at == .Fetch || state.at == .Rebase)
-        // The ci gate skips the lane's suite by design, so no stage says it was not run.
-        let silent = rows[row].silent || carried || state.at == .Suite && (ci_gate(run) || run.lock_only)
-        // The proof writes its own stage rows, one pair per attempt, and none when no test is named.
-        // The scan is one stage: later visits only decide whether another open-findings turn is owed.
-        let own = silent || state.at == .Proof || state.at == .OutwardCheck && !run.outward.is_null()
-        let entry: Vec<(str, std.json.Value)> = []
-        if state.at == .Build && run.fixing {
-            entry.push(("openFindingsTurn", std.json.Value.from_u64(run.turns_fixing)))
-            if run.owed.len() > 0 { entry.push(("owesAnswers", .Bool { value: true })) }
-        }
-        // Node judges these after their stage has ended, so a stop there names none.
-        let seated = state.at == .Plan || state.at == .Build || state.at == .FastCheck || state.at == .Suite || state.at == .Review || state.at == .SecondReview
-        run.lane.stage = if seated { .Some(name.clone()) } else { .None }
-        if !own { crew.lean_turn.row(mut run.lane, "stage-start", .Some(name.clone()), entry) }
-        let event = if on_base { crew.r#loop.Event.Passed } else { handle(mut run, state.at)? }
-        if state.at == .Rebase { run.carried = false }
+        return .Ended { reason: .Some(pause(mut run, state, next, invocation.token)) }
+    }
+    let pair = state.at == .Review && run.lane.tier == "judge"
+    if pair || state.at == .Suite && side_by_side(run) {
+        // Either overlap ends the process on a stop, so a warmed checkout needs an owner above it.
+        let events = stepped(mut run, state.at)?
+        // A step a stop cut short has no verdict: the owner above ends the process.
+        if crew.child.ending() { return .Ended { reason: .Some("cancelled") } }
         // A recorded PR leaves only the CI wait, so a request no longer applies.
         if !run.pr.is_empty() { crew.continuation.close(invocation) }
-        let halted = event is .Failed { .. }
-        // A step with no row of its own here leaves the credit to the next one, unless the lane stops.
-        let given: Vec<(str, std.json.Value)> = if halted || !own && !run.ended { crew.publish.take_credit(run.checkout) } else { [] }
-        if halted { run.observation = slept(run.observation, given) }
-        let status = match event {
-            .Passed => "done",
-            .Rework => "rework",
-            .Again => "again",
-            .Failed { .. } => "stopped",
+        for event in events {
+            let now = crew.r#loop.State { at: state.at, tier: crew.r#loop.tier_of(run.lane.tier), repaired: state.repaired, owed: state.owed, ending: state.ending }
+            let .Some(next) = crew.r#loop.step(rows, now, event) else { return .Ended { reason: .Some("runner-threw") } }
+            state = next
         }
-        let fields: Vec<(str, std.json.Value)> = [("status", string(status))].to_vec()
-        if event is .Failed { why } { fields.push(("reason", string(why.reason()))) }
-        // `crew finish` reads a review's closures from this row, ahead of its verdict.
-        let reviewed = !run.reviews.accepted.is_null()
-        if reviewed { fields.push(("envelope", run.reviews.accepted.clone())) }
-        // Lane views read a `status` ahead of the envelope, so only a stopped stage records one. A spent
-        // bound stops the lane after its last review, which stands.
-        let went_on = !(event is .Failed { .. }) || event == .Failed { why: .RoundBound }
-        let outcome: std.json.Value = if !run.outcome.is_null() {
-            run.outcome.clone()
-        } else if went_on && reviewed {
-            crew.record_json.object([("envelope", run.reviews.accepted.clone())].to_vec())
-        } else if went_on && run.reviews.reused {
-            let stood = if name == "review" { run.reviews.reviewer.envelope.clone() } else { run.reviews.tech.envelope.clone() }
-            crew.record_json.object([("envelope", stood), ("reused", std.json.Value.Bool { value: true })].to_vec())
-        } else if state.at == .Suite && event == .Passed && !crew.seat_value.has(run.lane.spec, "suite") {
-            object([("status", string("unmeasured")), ("reason", string("no-suite"))].to_vec())
-        } else {
-            crew.record_json.object(fields)
-        }
-        run.reviews.reused = false
-        if !own && !run.ended { crew.lean_turn.row(mut run.lane, "stage-end", .Some(name.clone()), [("outcome", slept(outcome, given))].to_vec()) }
-        run.outcome = .Null
-        run.ended = false
-        if reviewed {
-            crew.lean_turn.row(mut run.lane, "verdict", .Some(name.clone()), crew.record_json.fields(run.reviews.verdict) ?? [])
-            run.reviews.accepted = .Null
-        }
-        // A raise in this stage changes what follows it.
-        let now = crew.r#loop.State { at: state.at, tier: crew.r#loop.tier_of(run.lane.tier), repaired: state.repaired, owed: state.owed, ending: state.ending }
-        let .Some(next) = crew.r#loop.step(rows, now, event) else { return .Some("runner-threw") }
-        state = next
         match state.ending {
-            .Open => {},
-            .Pr => { return .None },
-            .Stopped { why } => { return .Some(why.reason()) },
+            .Open => { return .On { state } },
+            .Pr => { return .Ended { reason: .None } },
+            .Stopped { why } => { return .Ended { reason: .Some(why.reason()) } },
+        }
+    }
+    let row = crew.r#loop.find(rows, state.at)
+    let name = if state.at == .Build { build_stage(run) } else { rows[row].name.clone() }
+    // A lock-only commit is on its base already: Node goes straight to publication.
+    let on_base = run.carried && (state.at == .Fetch || state.at == .Rebase)
+    // A CI repair goes from its commit to its push with no fetch or rebase.
+    let carried = state.at == .Commit && run.lock_only || on_base || !run.pr.is_empty() && (state.at == .Fetch || state.at == .Rebase)
+    // The ci gate skips the lane's suite by design, so no stage says it was not run.
+    let silent = rows[row].silent || carried || state.at == .Suite && (ci_gate(run) || run.lock_only)
+    // The proof writes its own stage rows, one pair per attempt, and none when no test is named.
+    // The scan is one stage: later visits only decide whether another open-findings turn is owed.
+    let own = silent || state.at == .Proof || state.at == .OutwardCheck && !run.outward.is_null()
+    let entry: Vec<(str, std.json.Value)> = []
+    if state.at == .Build && run.fixing {
+        entry.push(("openFindingsTurn", std.json.Value.from_u64(run.turns_fixing)))
+        if run.owed.len() > 0 { entry.push(("owesAnswers", .Bool { value: true })) }
+    }
+    // Node judges these after their stage has ended, so a stop there names none.
+    let seated = state.at == .Plan || state.at == .Build || state.at == .FastCheck || state.at == .Suite || state.at == .Review || state.at == .SecondReview
+    run.lane.stage = if seated { .Some(name.clone()) } else { .None }
+    if !own { crew.lean_turn.row(mut run.lane, "stage-start", .Some(name.clone()), entry) }
+    let event = if on_base {
+        crew.r#loop.Event.Passed
+    } else {
+        handle(mut run, state.at)?
+    }
+    if crew.child.ending() { return .Ended { reason: .Some("cancelled") } }
+    if state.at == .Rebase { run.carried = false }
+    // A recorded PR leaves only the CI wait, so a request no longer applies.
+    if !run.pr.is_empty() { crew.continuation.close(invocation) }
+    stage_over(mut run, state.at, name, own, event)
+    // A raise in this stage changes what follows it.
+    let now = crew.r#loop.State { at: state.at, tier: crew.r#loop.tier_of(run.lane.tier), repaired: state.repaired, owed: state.owed, ending: state.ending }
+    let .Some(next) = crew.r#loop.step(rows, now, event) else { return .Ended { reason: .Some("runner-threw") } }
+    state = next
+    match state.ending {
+        .Open => .On { state },
+        .Pr => .Ended { reason: .None },
+        .Stopped { why } => .Ended { reason: .Some(why.reason()) },
+    }
+}
+
+/// Runs the lane from `start` to its ending: `.None` with an open PR, else the stop reason. A pause
+/// request on `invocation` is taken before a stage.
+fn drive(mut run: Run, start: crew.r#loop.State, invocation: crew.continuation.Invocation) -> Option<str>
+needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, crew.run_pid.ProbeIo, crew.onboard_record.Publish, std.tasks.Tasks }
+fails { std.sys.IoError, crew.lean_turn.Unseated } {
+    let state = start
+    loop {
+        let went = if may_hold(run, state.at) { owned(mut run, state, invocation)? } else { advance(mut run, state, invocation)? }
+        match went {
+            .On { state: next } => { state = next },
+            .Ended { reason } => { return reason },
+            .Unseated { why } => { fail crew.lean_turn.Unseated { why: why.clone() } },
+            .Io { path } => { fail std.sys.IoError { path: path.clone(), kind: .Other { code: 0 } } },
         }
     }
     .Some("runner-threw")
@@ -2363,7 +3070,7 @@ fails { std.sys.IoError } {
 
 /// `crew lean <spec.json>` with the crew checkout at `root`.
 pub fn verb(args: Vec<str>, root: str) -> u8
-needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, crew.run_pid.ProbeIo, crew.onboard_record.Publish } {
+needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, crew.run_pid.ProbeIo, crew.onboard_record.Publish, std.tasks.Tasks } {
     if args.len() != 1 || args[0].starts_with("--") {
         std.sys.Stdio.eprintln(USAGE)
         return 2
@@ -2470,6 +3177,7 @@ needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, st
         }
         // Before the checkpoint, so a request made while it is taken is refused.
         crew.continuation.close(invocation)
+        reason = drop_held(mut run, reason)
         if reason is .Some(why) {
             // Node files a red base under the check that found it, whichever step ran it.
             let found: Option<str> = if why == "base-red" { .Some("base-fast-check") } else if why == "paused" { run.lane.ended.clone() } else { run.lane.stage.clone() }

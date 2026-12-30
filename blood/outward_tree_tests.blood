@@ -16,6 +16,13 @@ printf '<testsuite><testcase name="t">%s</testcase></testsuite>' "$said" > "$1"
 [ -z "$said" ]
 "#
 
+/// Removes the copy its checkout is restored from.
+const LOSE: str = r#"
+rm -rf ../saved
+printf '<testsuite><testcase name="t"><failure/></testcase></testsuite>' > "$1"
+exit 1
+"#
+
 fn git(repo: str, args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, std.sys.Nonzero } {
     let command = std.sys.command("git")
     for arg in ["-c", "user.name=t", "-c", "user.email=t@example.invalid"] { std.sys.arg(mut command, arg.clone()) }
@@ -109,16 +116,107 @@ test "each saved test meets the checkout as setup left it, ignored files include
         let check = "{\"answer\":\"fixed\",\"repro\":{\"file\":\"probe.sh\",\"title\":\"t\",\"artifact\":\"saved.bin\",\"sha256\":\"$digest\",\"tree\":\"$tree\",\"base\":\"$head\"}}"
         let checks = std.json.Value.parse("[$check,$check,$last]")?
         let spec = std.json.Value.parse("{\"projectDir\":\"\",\"project\":{\"worktreeSetup\":\"sh setup.sh\",\"outwardWarmup\":\"sh warm.sh\",\"proof\":[{\"match\":\"*.sh\",\"run\":\"sh {file} {report}\"}]}}")?
-        let measured = measure(checks, spec, root, repo, head, after)?
+        let measured = provide { std.tasks.PoolTasks } { measure(checks, spec, root, repo, head, after, mut [])? }
         let said = measured.checks.encode()
         // Both are red on both trees, which a checkout one of them left dirty would not give.
         let journaled: std.json.Value = .List { items: measured.rows.clone().items }
-        // One checkout, moved to the second tree: setup and warmup run once.
-        assert journaled.encode().split("\"check\":\"outward-warmup\"").len() == 2
-        assert journaled.encode().split("\"check\":\"worktree-setup\"").len() == 2
+        // Two checkouts, each moved to the second tree: each runs setup and warmup once.
+        assert journaled.encode().split("\"check\":\"outward-warmup\"").len() == 3
+        assert journaled.encode().split("\"check\":\"worktree-setup\"").len() == 3
         assert said.split("\"state\":\"red\"").len() == 6
         assert said.split("\"state\":\"green\"").len() == 2 && said.ends_with("\"tree\":\"$after\"}}}]")
         assert git(repo, ["status", "--porcelain"].to_vec())? == "M  side"
+        assert git(repo, ["worktree", "list"].to_vec())?.split("\n").len() == 1
+    }
+}
+
+// The first checkout is set up before the second is begun, so the second is the one that finds the mark.
+@timeout(ms: 120000)
+test "a second checkout that cannot be set up is journaled and the first measures every test" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("crew-outward-peer")?
+        defer std.r#test.TempDir.close(move dir) ?? ()
+        let root = std.r#test.TempDir.path(dir).clone()
+        let repo = "$root/repo"
+        std.sys.Fs.make_dir_all(repo)?
+        let _ = git(repo, ["init", "-q"].to_vec())?
+        std.sys.Fs.write("$repo/setup.sh", std.bytes.of_str("mkdir \"$1\"\n"))?
+        std.sys.Fs.write("$repo/side", std.bytes.of_str("new\n"))?
+        let _ = git(repo, ["add", "."].to_vec())?
+        let _ = git(repo, ["commit", "-qm", "base"].to_vec())?
+        let head = git(repo, ["rev-parse", "HEAD"].to_vec())?
+        let tree = git(repo, ["rev-parse", "HEAD^{tree}"].to_vec())?
+        std.sys.Fs.write("$root/fixed.bin", std.bytes.of_str(FIXED))?
+        let good = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(FIXED)))
+        let check = "{\"answer\":\"fixed\",\"repro\":{\"file\":\"fixed.sh\",\"title\":\"t\",\"artifact\":\"fixed.bin\",\"sha256\":\"$good\",\"tree\":\"$tree\",\"base\":\"$head\"}}"
+        let checks = std.json.Value.parse("[$check,$check]")?
+        let spec = std.json.Value.parse("{\"projectDir\":\"\",\"project\":{\"worktreeSetup\":\"sh setup.sh $root/once\",\"proof\":[{\"match\":\"*.sh\",\"run\":\"sh {file} {report}\"}]}}")?
+        let measured = provide { std.tasks.PoolTasks } { measure(checks, spec, root, repo, head, tree, mut [])? }
+        let journaled: std.json.Value = .List { items: measured.rows.clone().items }
+        assert journaled.encode().contains("\"check\":\"outward-peer-unavailable\"")
+        // Both tests, on both trees.
+        assert measured.checks.encode().split("\"state\":\"green\"").len() == 5
+        assert git(repo, ["worktree", "list"].to_vec())?.split("\n").len() == 1
+    }
+}
+
+// The first test removes the copy its checkout is put back from, so that checkout is lost to the pass.
+@timeout(ms: 120000)
+test "a lost checkout leaves the tests nobody claimed to the other one" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("crew-outward-lost")?
+        defer std.r#test.TempDir.close(move dir) ?? ()
+        let root = std.r#test.TempDir.path(dir).clone()
+        let repo = "$root/repo"
+        std.sys.Fs.make_dir_all(repo)?
+        let _ = git(repo, ["init", "-q"].to_vec())?
+        std.sys.Fs.write("$repo/side", std.bytes.of_str("new\n"))?
+        let _ = git(repo, ["add", "."].to_vec())?
+        let _ = git(repo, ["commit", "-qm", "base"].to_vec())?
+        let head = git(repo, ["rev-parse", "HEAD"].to_vec())?
+        let tree = git(repo, ["rev-parse", "HEAD^{tree}"].to_vec())?
+        std.sys.Fs.write("$root/lose.bin", std.bytes.of_str(LOSE))?
+        std.sys.Fs.write("$root/fixed.bin", std.bytes.of_str(FIXED))?
+        let lose = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(LOSE)))
+        let good = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(FIXED)))
+        let first = "{\"answer\":\"fixed\",\"repro\":{\"file\":\"lose.sh\",\"title\":\"t\",\"artifact\":\"lose.bin\",\"sha256\":\"$lose\",\"tree\":\"$tree\",\"base\":\"$head\"}}"
+        let check = "{\"answer\":\"fixed\",\"repro\":{\"file\":\"fixed.sh\",\"title\":\"t\",\"artifact\":\"fixed.bin\",\"sha256\":\"$good\",\"tree\":\"$tree\",\"base\":\"$head\"}}"
+        let checks = std.json.Value.parse("[$first,$check,$check]")?
+        let spec = std.json.Value.parse("{\"projectDir\":\"\",\"project\":{\"proof\":[{\"match\":\"*.sh\",\"run\":\"sh {file} {report}\"}]}}")?
+        let measured = provide { std.tasks.PoolTasks } { measure(checks, spec, root, repo, head, tree, mut [])? }
+        // Every test is measured on both passes: the one that loses its checkout red, the others green.
+        let said = measured.checks.encode()
+        assert said.split("\"state\":\"red\"").len() == 3 && said.split("\"state\":\"green\"").len() == 5
+        assert git(repo, ["worktree", "list"].to_vec())?.split("\n").len() == 1
+    }
+}
+
+// The second setup never ends by itself, so the pass ends only if it is cancelled.
+@timeout(ms: 120000)
+test "a second checkout still being set up is cancelled once nothing is left to claim" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("crew-outward-cancel")?
+        defer std.r#test.TempDir.close(move dir) ?? ()
+        let root = std.r#test.TempDir.path(dir).clone()
+        let repo = "$root/repo"
+        std.sys.Fs.make_dir_all(repo)?
+        let _ = git(repo, ["init", "-q"].to_vec())?
+        std.sys.Fs.write("$repo/setup.sh", std.bytes.of_str("mkdir \"$1\" || exec tail -f /dev/null\n"))?
+        std.sys.Fs.write("$repo/side", std.bytes.of_str("new\n"))?
+        let _ = git(repo, ["add", "."].to_vec())?
+        let _ = git(repo, ["commit", "-qm", "base"].to_vec())?
+        let head = git(repo, ["rev-parse", "HEAD"].to_vec())?
+        let tree = git(repo, ["rev-parse", "HEAD^{tree}"].to_vec())?
+        std.sys.Fs.write("$root/fixed.bin", std.bytes.of_str(FIXED))?
+        let good = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(FIXED)))
+        let check = "{\"answer\":\"fixed\",\"repro\":{\"file\":\"fixed.sh\",\"title\":\"t\",\"artifact\":\"fixed.bin\",\"sha256\":\"$good\",\"tree\":\"$tree\",\"base\":\"$head\",\"initial\":{\"state\":\"red\"}}}"
+        let checks = std.json.Value.parse("[$check,$check]")?
+        let spec = std.json.Value.parse("{\"projectDir\":\"\",\"project\":{\"worktreeSetup\":\"sh setup.sh $root/once\",\"proof\":[{\"match\":\"*.sh\",\"run\":\"sh {file} {report}\"}]}}")?
+        let measured = provide { std.tasks.PoolTasks } { measure(checks, spec, root, repo, head, tree, mut [])? }
+        let journaled: std.json.Value = .List { items: measured.rows.clone().items }
+        assert !journaled.encode().contains("outward-peer-unavailable") && !journaled.encode().contains("outward-cleanup")
+        // Both tests, on the checked tree.
+        assert measured.checks.encode().split("\"state\":\"green\"").len() == 3
         assert git(repo, ["worktree", "list"].to_vec())?.split("\n").len() == 1
     }
 }

@@ -218,6 +218,7 @@ needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, 
 fails { std.sys.IoError } {
     let host = std.sys.Env.hostname()?
     let .Some(base) = root(cwd, budgets.git_timeout_ms)? else {
+        if crew.child.piece() == .Ending { return cancelled(mut waited) }
         return Taken { held: .None, reason: "suite-lock-unavailable", fields: waited.fields(std.sys.Clock.now()), error: "the Git common directory could not be measured" }
     }
     // Slot 1 is the folder itself, which older runners use alone.
@@ -225,6 +226,8 @@ fails { std.sys.IoError } {
     for i in 1..holders.len() { dirs.push("$base/${i + 1}") }
     for dir in dirs { std.sys.Fs.make_dir_all(dir)? }
     loop {
+        // A cancelled suite takes no turn. Alone, a stop signal ends the process in `nap`.
+        if crew.child.piece() == .Ending { return cancelled(mut waited) }
         for i in 0..dirs.len() {
             if waited.deadline.expired(std.sys.Clock.now()) { break }
             let seen = observe(dirs[i], host)?
@@ -261,7 +264,11 @@ fails { std.sys.IoError } {
     Taken { held: .None, reason: "suite-lock-timeout", fields }
 }
 
-/// Waits `pause`, unless a stop signal ends the process first.
+fn cancelled(mut waited: Waited) -> Taken needs { std.sys.Clock } {
+    Taken { held: .None, reason: "cancelled", fields: waited.fields(std.sys.Clock.now()) }
+}
+
+/// Waits `pause`, unless a stop signal ends the process first. In a piece of an overlap it returns.
 fn nap(pause: u64) needs { std.sys.Process, std.sys.Signals } fails { std.sys.IoError } {
     let watcher = crew.child.stop_signals()?
     let stopped = try {

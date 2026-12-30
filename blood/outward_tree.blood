@@ -1,6 +1,6 @@
 /// The measured reruns of `crew/outward-check.mjs`: code runs each saved test on the tree from
-/// before the fix, then on the checked tree. Unlike Node it uses one scratch checkout, set up and warmed
-/// once and then moved to the second tree, and everything runs one after another.
+/// before the fix, then on the checked tree. Like Node it uses up to two scratch checkouts, each set up and warmed
+/// once and then moved to the second tree.
 namespace crew.outward_tree
 
 /// The report's checks with what was measured, and the `check` rows to journal.
@@ -9,6 +9,10 @@ pub struct Measured {
     rows: Vec<std.json.Value>
     /// A stop signal came: the caller journals the rows, then ends the process.
     stopped: bool
+    /// Why the lane's checkout was found touched between two tests, empty when it was not.
+    touched: str
+    /// A warmup's cleanup was not proved.
+    cold: bool
 }
 
 fn at(v: std.json.Value, a: str) -> std.json.Value { crew.record_json.get(v, a) ?? .Null }
@@ -356,8 +360,10 @@ needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Sig
     broken
 }
 
-/// The scratch checkout of a rerun, which both passes use.
-struct Scratch {
+/// The scratch checkout of a rerun, which both passes use. One warmed early is held by the lane until
+/// then; no pause record holds it.
+@derive(std.Json)
+pub struct Scratch {
     /// At most one: a checkout that cannot be used any more is disposed of and replaced.
     trees: Vec<crew.calibration.Tree> = []
     /// A test ran since the checkout was last as setup left it, for `commit`.
@@ -366,6 +372,40 @@ struct Scratch {
     /// A warmup whose cleanup was not proved does not run again.
     cold: bool = false
     stopped: bool = false
+}
+
+struct Guard {
+    head: str = ""
+    tree: str = ""
+    /// `git status` as first read.
+    status: str = ""
+    seen: bool = false
+    /// Why the checkout was found touched. It stays once set, and no test runs after it.
+    broken: str = ""
+}
+
+/// Whether HEAD, the index and the files of the lane's checkout are still those that were checked. Read
+/// before and after each test, as Node, so that no result of a touched lane is kept.
+fn guarded(mut guard: Guard, r: crew.calibration.Runner, watcher: std.sys.SignalWatcher) -> bool
+needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    if guard.broken != "" { return false }
+    let head = plain(r.checkout, ["git", "rev-parse", "HEAD"].to_vec(), r, watcher)
+    let index = plain(r.checkout, ["git", "write-tree"].to_vec(), r, watcher)
+    let status = plain(r.checkout, ["git", "status", "--porcelain", "--untracked-files=all"].to_vec(), r, watcher)
+    // A stop signal cancels the reads and is the caller's to act on.
+    if head.stopped || index.stopped || status.stopped { return true }
+    if head.status != "green" || index.status != "green" || status.status != "green" {
+        guard.broken = "paths-unmeasured"
+    } else if crew.readgate.trim_space(head.stdout) != guard.head {
+        guard.broken = "head-moved"
+    } else if crew.readgate.trim_space(index.stdout) != guard.tree || guard.seen && status.stdout != guard.status {
+        guard.broken = "dirty-worktree"
+    }
+    if !guard.seen {
+        guard.seen = true
+        guard.status = status.stdout.clone()
+    }
+    guard.broken == ""
 }
 
 /// The copy a used checkout is put back from.
@@ -438,34 +478,180 @@ needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Sig
     scratch.used = false
 }
 
-/// Runs the checks at `which` on `commit`, one after another. A checkout that cannot be used gives every
-/// check left its reason, and is gone when the next pass starts.
-fn batch(mut scratch: Scratch, mut checks: Vec<std.json.Value>, which: Vec<u64>, side: str, commit: str, tree_id: str, project: std.json.Value, task_dir: str, script: str, r: crew.calibration.Runner, watcher: std.sys.SignalWatcher, mut rows: Vec<std.json.Value>)
+/// Makes `scratch` ready for a pass. `.Null` when it can be tested in.
+fn ready(mut scratch: Scratch, commit: str, tree_id: str, project: std.json.Value, r: crew.calibration.Runner, watcher: std.sys.SignalWatcher, mut rows: Vec<std.json.Value>) -> std.json.Value
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
-    let own = r
-    own.revision = commit.clone()
-    let broken = try { prepare(mut scratch, commit, tree_id, project, own, watcher, mut rows)? } catch {
+    try { prepare(mut scratch, commit, tree_id, project, r, watcher, mut rows)? } catch {
         std.sys.IoError { .. } => if scratch.trees.len() > 0 && scratch.trees[0].keep { result("", "cleanup-unproven") } else { setup_failed("scratch I/O") },
     }
-    for i in which {
-        if scratch.trees.len() > 0 && scratch.trees[0].stopped { break }
-        if broken.is_null() { broken = put_back(mut scratch, own, watcher, mut rows) }
+}
+
+/// What the checkouts of a pass share: the next unclaimed place and the guard of the lane's checkout.
+struct Queue {
+    next: u64 = 0
+    guard: Guard
+}
+
+fn untouched(queue: std.sync.Shared<std.sync.Mutex<Queue>>, r: crew.calibration.Runner, watcher: std.sys.SignalWatcher) -> bool
+needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    std.sync.Shared.with_mutex<Queue, bool>(queue, |mut q: Queue| -> bool { guarded(mut q.guard, r, watcher) })
+}
+
+fn claim(queue: std.sync.Shared<std.sync.Mutex<Queue>>) -> u64 {
+    std.sync.Shared.with_mutex<Queue, u64>(queue, |mut q: Queue| -> u64 {
+        let at = q.next
+        q.next += 1
+        at
+    })
+}
+
+/// What one checkout measured of a pass. `lost` says why it cannot go on, `.Null` when it can.
+struct Worked {
+    got: Vec<(u64, std.json.Value)> = []
+    lost: std.json.Value = .Null
+}
+
+/// Runs the checks at `which` that this checkout claims, until none is left or it is lost.
+fn batch(mut scratch: Scratch, checks: Vec<std.json.Value>, which: Vec<u64>, side: str, tree_id: str, project: std.json.Value, task_dir: str, script: str, r: crew.calibration.Runner, watcher: std.sys.SignalWatcher, queue: std.sync.Shared<std.sync.Mutex<Queue>>, drained: std.sync.Shared<std.sync.Atomic<bool>>, last: bool, mut rows: Vec<std.json.Value>) -> Worked
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let out = Worked {}
+    loop {
+        if scratch.trees.len() == 0 || scratch.trees[0].stopped || !untouched(queue, r, watcher) { break }
+        out.lost = put_back(mut scratch, r, watcher, mut rows)
+        if !out.lost.is_null() { break }
+        let place = claim(queue)
+        if place >= which.len() { break }
+        // No pass needs a checkout that is still being prepared once the last place is taken.
+        if last && place + 1 == which.len() { crew.child.raise(drained) }
+        let i = which[place]
         let repro = at(checks[i], "repro")
-        let got = broken.clone()
-        if got.is_null() {
-            scratch.used = true
-            got = try { one(mut scratch.trees[0], repro, task_dir, side == "rerun", project, "${scratch.trees[0].tmp}/report-$side-$i.xml", script, own, watcher, mut rows)? } catch {
-                std.sys.IoError { .. } => result("", "runner-failed"),
-            }
-            if scratch.trees[0].keep {
-                broken = result("", "cleanup-unproven")
-                got = broken.clone()
-            }
+        scratch.used = true
+        let got = try { one(mut scratch.trees[0], repro, task_dir, side == "rerun", project, "${scratch.trees[0].tmp}/report-$side-$i.xml", script, r, watcher, mut rows)? } catch {
+            std.sys.IoError { .. } => result("", "runner-failed"),
         }
-        if side == "rerun" { got = with(got, "tree", string(tree_id)) }
-        checks[i] = with(checks[i], "repro", with(repro, side, got))
+        if scratch.trees[0].keep {
+            out.lost = result("", "cleanup-unproven")
+            got = out.lost.clone()
+        }
+        if !untouched(queue, r, watcher) { break }
+        out.got.push((i, got))
+        if !out.lost.is_null() { break }
     }
-    if !broken.is_null() { drop(mut scratch, own, watcher, mut rows) }
+    out
+}
+
+/// The second checkout of a pass, as its worker leaves it.
+struct Peer {
+    scratch: Scratch
+    worked: Worked
+    rows: Vec<std.json.Value>
+}
+
+/// Measures the checks at `which` on `commit` from one queue, on up to two checkouts. The first is made
+/// ready before the second is begun, and does not wait for it. A test left over when both are lost
+/// takes their reason.
+fn pass(mut scratch: Scratch, mut peers: Vec<Scratch>, mut checks: Vec<std.json.Value>, which: Vec<u64>, side: str, last: bool, commit: str, tree_id: str, project: std.json.Value, task_dir: str, script: str, r: crew.calibration.Runner, watcher: std.sys.SignalWatcher, queue: std.sync.Shared<std.sync.Mutex<Queue>>, mut rows: Vec<std.json.Value>)
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, std.tasks.Tasks } {
+    let own = r
+    own.revision = commit.clone()
+    std.sync.Shared.with_mutex<Queue, ()>(queue, |mut q: Queue| { q.next = 0 })
+    let environ = std.sys.Env.snapshot()
+    let host = try { std.sys.Env.hostname()? } catch { std.sys.IoError { .. } => "localhost" }
+    let drained = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move drained)
+    let lost = ready(mut scratch, commit, tree_id, project, own, watcher, mut rows)
+    let got: Vec<(u64, std.json.Value)> = []
+    // A warm-up of unproved cleanup may still run, so no second checkout is made beside it.
+    if which.len() < 2 || scratch.cold || !lost.is_null() && peers.len() == 0 {
+        if lost.is_null() {
+            let worked = batch(mut scratch, checks, which, side, tree_id, project, task_dir, script, own, watcher, queue, drained, last, mut rows)
+            for found in worked.got { got.push(found.clone()) }
+            lost = worked.lost.clone()
+        }
+    } else {
+        // The worker goes on a copy and hands it back.
+        let second = match try peers.pop() {
+            .Ok(kept) => kept,
+            .Err(_) => Scratch {},
+        }
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        let never = std.sync.Shared.new_atomic<bool>(false)
+        let over = std.sync.Shared.new_atomic<bool>(false)
+        let other_runner = own
+        let (peer, told) = scope {
+            let working = fork {
+                let found = Peer { scratch: second.clone(), worked: Worked {}, rows: [] }
+                provide { std.sys.Env.Copied(environ.clone(), host.clone()) } {
+                    // Only the preparation is cancelled once nothing is left to claim, never a test.
+                    provide { std.sys.Signals.Piece(stop, drained) } {
+                        try {
+                            let mine = crew.child.stop_signals()?
+                            found.worked.lost = ready(mut found.scratch, commit, tree_id, project, other_runner, mine, mut found.rows)
+                            if !found.worked.lost.is_null() && !crew.child.told(drained) && !crew.child.told(stop) {
+                                let why = with(found.worked.lost, "status", string("unmeasured"))
+                                found.rows.push(crew.record_json.object([("check", string("outward-peer-unavailable")), ("result", why)].to_vec()))
+                            }
+                            std.sys.Signals.close(move mine)?
+                        } catch { std.sys.IoError { .. } => found.worked.lost = result("", "runner-failed") }
+                    }
+                    if found.worked.lost.is_null() {
+                        provide { std.sys.Signals.Piece(stop, never) } {
+                            try {
+                                let mine = crew.child.stop_signals()?
+                                found.worked = batch(mut found.scratch, checks, which, side, tree_id, project, task_dir, script, other_runner, mine, queue, drained, last, mut found.rows)
+                                std.sys.Signals.close(move mine)?
+                            } catch { std.sys.IoError { .. } => found.worked.lost = result("", "runner-failed") }
+                        }
+                    }
+                }
+                found
+            }
+            let listening = fork { crew.child.listen(stop, over) }
+            if lost.is_null() {
+                provide { std.sys.Signals.Piece(stop, never) } {
+                    try {
+                        let mine = crew.child.stop_signals()?
+                        let worked = batch(mut scratch, checks, which, side, tree_id, project, task_dir, script, own, mine, queue, drained, last, mut rows)
+                        for found in worked.got { got.push(found.clone()) }
+                        lost = worked.lost.clone()
+                        std.sys.Signals.close(move mine)?
+                    } catch { std.sys.IoError { .. } => lost = result("", "runner-failed") }
+                }
+            }
+            let peer = std.tasks.Task.join_ok(move working)
+            crew.child.raise(over)
+            (peer, std.tasks.Task.join_ok(move listening))
+        }
+        std.sync.Shared.release_atomic(move stop)
+        std.sync.Shared.release_atomic(move never)
+        std.sync.Shared.release_atomic(move over)
+        for found in peer.rows { rows.push(found.clone()) }
+        for found in peer.worked.got { got.push(found.clone()) }
+        // A warmup of unproved cleanup on either checkout keeps every later pass to one.
+        if peer.scratch.cold { scratch.cold = true }
+        if !peer.worked.lost.is_null() && text(lost, "reason") != "cleanup-unproven" && !lost.is_null() { lost = peer.worked.lost.clone() }
+        // A checkout that is lost or was cancelled because nothing was left for it goes now.
+        let kept = peer.scratch.clone()
+        if !peer.worked.lost.is_null() || kept.trees.len() == 0 || kept.trees[0].stopped {
+            drop(mut kept, own, watcher, mut rows)
+            kept.stopped = false
+        }
+        if told { scratch.stopped = true }
+        peers.push(kept)
+    }
+    if !lost.is_null() {
+        drop(mut scratch, own, watcher, mut rows)
+        // What no checkout is left to claim.
+        loop {
+            let place = claim(queue)
+            if place >= which.len() { break }
+            got.push((which[place], lost.clone()))
+        }
+    }
+    for (i, found) in got {
+        let value = if side == "rerun" { with(found, "tree", string(tree_id)) } else { found.clone() }
+        checks[i] = with(checks[i], "repro", with(at(checks[i], "repro"), side, value))
+    }
 }
 
 /// A commit of `tree` on `base`, which no ref names.
@@ -500,14 +686,8 @@ fn reporter() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } 
     }
 }
 
-/// Measures every saved test: first on its pre-fix tree, then each again on `tree`, whose parent is
-/// `head`. A stop signal is left until the scratch is gone and is then the caller's to act on.
-pub fn measure(checks: std.json.Value, spec: std.json.Value, task_dir: str, checkout: str, head: str, tree: str) -> Measured
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
-fails { std.sys.IoError } {
-    let out: Vec<std.json.Value> = []
-    for check in crew.seat_value.items(checks) { out.push(check.clone()) }
-    let rows: Vec<std.json.Value> = []
+/// How the commands in a scratch checkout run.
+fn runner(spec: std.json.Value, checkout: str) -> crew.calibration.Runner needs { std.sys.Env } {
     let project = at(spec, "project")
     let budgets = crew.calibration.Budgets.new()
     let r = crew.calibration.Runner.new(checkout, text(spec, "projectDir"), budgets)
@@ -520,6 +700,77 @@ fails { std.sys.IoError } {
     env.push("CREW_LANE=${text(spec, "id")}")
     r.env = env
     if crew.record_json.integer(at(project, "proofTimeoutMs")) is .Some(limit) { r.proof_ms = limit.to_u64() }
+    r
+}
+
+/// A first checkout that runs no warmup.
+pub fn cold() -> Scratch { Scratch { cold: true } }
+
+/// Whether a warmup of one of these was of unproved cleanup.
+pub fn unproven(held: Vec<Scratch>) -> bool {
+    for scratch in held { if scratch.cold { return true } }
+    false
+}
+
+/// The first checkout, made ready beside the outward review.
+pub struct Early {
+    /// At most one, empty when nothing was begun.
+    held: Vec<Scratch> = []
+    rows: Vec<std.json.Value> = []
+}
+
+/// Makes the checkout of `tree`, whose parent is `head`, ready: added, set up and warmed. One that
+/// cannot be used is removed and measured anew later; one a stop or cancel cut short is the caller's
+/// to discard.
+pub fn warm_up(spec: std.json.Value, checkout: str, head: str, tree: str) -> Early
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let early = Early {}
+    try {
+        let watcher = crew.child.stop_signals()?
+        let r = runner(spec, checkout)
+        let commit = commit_of(tree, head, r, watcher, mut early.rows)
+        let own = r
+        own.revision = commit.clone()
+        let scratch = Scratch {}
+        let lost = ready(mut scratch, commit, tree, at(spec, "project"), own, watcher, mut early.rows)
+        let cut = scratch.trees.len() > 0 && scratch.trees[0].stopped
+        if !lost.is_null() && !cut { drop(mut scratch, own, watcher, mut early.rows) }
+        early.held.push(scratch)
+        std.sys.Signals.close(move watcher)?
+    } catch { std.sys.IoError { .. } => {
+        let not_run = crew.checks.Run { status: "unmeasured", reason: "runner-failed", code: .None, stdout: "", stderr: "", timed_out: false, unproven: false, stopped: false }
+        early.rows.push(warmed(not_run, text(at(spec, "project"), "outwardWarmup"), .Null, "runner-failed"))
+    } }
+    early
+}
+
+/// Removes a held checkout. Returns the rows that say where one was kept.
+pub fn discard(mut held: Vec<Scratch>, spec: std.json.Value, checkout: str) -> Vec<std.json.Value>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let rows: Vec<std.json.Value> = []
+    try {
+        let watcher = crew.child.stop_signals()?
+        let r = runner(spec, checkout)
+        for i in 0..held.len() { drop(mut held[i], r, watcher, mut rows) }
+        std.sys.Signals.close(move watcher)?
+    } catch { std.sys.IoError { .. } => {
+        let left = crew.record_json.object([("status", string("unmeasured")), ("reason", string("cleanup-unproven"))].to_vec())
+        rows.push(crew.record_json.object([("check", string("outward-cleanup")), ("result", left)].to_vec()))
+    } }
+    held.clear()
+    rows
+}
+
+/// Measures every saved test: first on its pre-fix tree, then each again on `tree`, whose parent is
+/// `head`. A stop signal is left until the scratch is gone and is then the caller's to act on.
+pub fn measure(checks: std.json.Value, spec: std.json.Value, task_dir: str, checkout: str, head: str, tree: str, mut held: Vec<Scratch>) -> Measured
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, std.tasks.Tasks }
+fails { std.sys.IoError } {
+    let out: Vec<std.json.Value> = []
+    for check in crew.seat_value.items(checks) { out.push(check.clone()) }
+    let rows: Vec<std.json.Value> = []
+    let project = at(spec, "project")
+    let r = runner(spec, checkout)
     let script = reporter() ?? ""
     let watcher = crew.child.stop_signals()?
     let all: Vec<u64> = []
@@ -529,20 +780,32 @@ fails { std.sys.IoError } {
         all.push(i)
         if at(at(out[i], "repro"), "initial").is_null() { first.push(i) }
     }
-    let scratch = Scratch {}
+    let scratch = match try held.pop() {
+        .Ok(early) => early,
+        .Err(_) => Scratch {},
+    }
+    let peers: Vec<Scratch> = []
+    let queue = std.sync.Shared.new_mutex<Queue>(Queue { guard: Guard { head: head.clone(), tree: tree.clone() } })
     // Every saved test comes from the first batch, so they share one pre-fix tree.
-    if first.len() > 0 {
+    if first.len() > 0 && untouched(queue, r, watcher) {
         let repro = at(out[first[0]], "repro")
         let before = commit_of(text(repro, "tree"), text(repro, "base"), r, watcher, mut rows)
-        batch(mut scratch, mut out, first, "initial", before, text(repro, "tree"), project, task_dir, script, r, watcher, mut rows)
+        pass(mut scratch, mut peers, mut out, first, "initial", false, before, text(repro, "tree"), project, task_dir, script, r, watcher, queue, mut rows)
     }
     let halted = scratch.stopped || scratch.trees.len() > 0 && scratch.trees[0].stopped
-    if all.len() > 0 && !halted {
+    if all.len() > 0 && !halted && untouched(queue, r, watcher) {
         let checked = commit_of(tree, head, r, watcher, mut rows)
-        batch(mut scratch, mut out, all, "rerun", checked, tree, project, task_dir, script, r, watcher, mut rows)
+        pass(mut scratch, mut peers, mut out, all, "rerun", true, checked, tree, project, task_dir, script, r, watcher, queue, mut rows)
     }
+    let cold = scratch.cold
     drop(mut scratch, r, watcher, mut rows)
+    for i in 0..peers.len() {
+        drop(mut peers[i], r, watcher, mut rows)
+        if peers[i].stopped { scratch.stopped = true }
+    }
+    let touched = std.sync.Shared.with_mutex<Queue, str>(queue, |mut q: Queue| -> str { q.guard.broken.clone() })
+    std.sync.Shared.release_mutex(move queue)
     let pending = try { std.sys.Signals.wait(watcher, .Some(0))?.is_some() } catch { std.sys.IoError { .. } => true }
     std.sys.Signals.close(move watcher)?
-    Measured { checks: .List { items: out.items }, rows, stopped: scratch.stopped || pending }
+    Measured { checks: .List { items: out.items }, rows, stopped: scratch.stopped || pending, touched, cold }
 }

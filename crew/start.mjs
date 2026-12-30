@@ -12,7 +12,7 @@ import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSyn
 import { homedir } from 'node:os'
 import { basename, dirname, join, posix, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { GIT_STATUS_ARGS, LANE, RUN_OPTIONS } from './lane-core.mjs'
+import { GIT_STATUS_ARGS, guardStdout, LANE, RUN_OPTIONS } from './lane-core.mjs'
 import { runSuite } from './checks.mjs'
 import { failedBaseRun, readBaseCi } from './base-ci.mjs'
 import { ISSUE_SOURCE, parseBrief, TIERS } from './protocols.mjs'
@@ -51,11 +51,9 @@ export function runBrief(text, closes, ask = null, title = null, references = []
   return `# Task\n${closes ? `<!-- crew:bound-issue #${closes} -->\n` : ''}\n${text}`
 }
 
-// Keep the handler installed for errors emitted after the write (or main) returns.
-const ignoreStdoutError = () => {}
 function logStdout(line) {
   try {
-    if (!process.stdout.listeners('error').includes(ignoreStdoutError)) process.stdout.on('error', ignoreStdoutError)
+    guardStdout()
     process.stdout.write(`${line}\n`)
   } catch { /* Printing is best-effort. */ }
 }

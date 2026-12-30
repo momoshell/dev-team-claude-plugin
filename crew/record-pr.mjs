@@ -4,8 +4,9 @@
 // A done lane must have publish evidence. Quiet stopped and ready lanes can also record a PR.
 import { appendFileSync, lstatSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { laneSpec, moveBoard } from './board.mjs'
 import { createLeanSource } from './lean-source.mjs'
 import { stateless, supersededReturn } from './lean-journal-order.mjs'
 import { LANE, findingLine, isObject, lastReviewedPoints, parseJournalRows, reviewLabel, within } from './lane-core.mjs'
@@ -117,6 +118,7 @@ export function main(argv = process.argv.slice(2), deps = {}) {
       if (review.malformed) d.stderr('crew record-pr: some last review data could not be read\n')
     } })
     d.stdout(`recorded operator-written pr #${done.pr.number} for ${lane}${done.archived ? ' (archived lane)' : ''}\n`)
+    d.onRecorded?.(done)
     return 0
   } catch (error) {
     if (!(error instanceof RecordPrRefusal)) throw error
@@ -125,6 +127,17 @@ export function main(argv = process.argv.slice(2), deps = {}) {
   }
 }
 
+// `main` stays synchronous; the CLI then makes the one bounded board move.
+export async function cli(argv = process.argv.slice(2), deps = {}) {
+  let recorded
+  const code = main(argv, { ...deps, onRecorded: (done) => { recorded = done } })
+  if (recorded) {
+    await moveBoard('review', laneSpec(dirname(recorded.journal)), { deps: deps.boardDeps,
+      log: (line) => (deps.stdout ?? ((text) => process.stdout.write(text)))(`crew record-pr: ${line}\n`) })
+  }
+  return code
+}
+
 if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
-  process.exitCode = main()
+  process.exitCode = await cli()
 }

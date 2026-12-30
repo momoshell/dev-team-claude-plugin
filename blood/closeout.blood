@@ -10,14 +10,33 @@ fn refuse(message: str) -> crew.run_died.Refused {
     crew.run_died.Refused { message: message.clone() }
 }
 
-/// Prints a line. False when nobody can read it: that does not stop a removal that is under way.
-fn told(line: str) -> bool needs { std.sys.Stdio } {
-    try { std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str("$line\n").view_of())?; true } catch { std.sys.IoError { .. } => false }
+/// Writes a line. False when nobody can read it: that does not stop a removal that is under way. A pipe that
+/// takes no more is waited for. `poll` promises room for 512 bytes, so no part is written twice.
+fn put(line: str, err: bool) -> bool needs { std.sys.Stdio, std.os.Libc } {
+    let text = std.bytes.of_str("$line\n")
+    let all = text.view_of()
+    let from: u64 = 0
+    while from < all.len() {
+        let to = if all.len() - from > 512 { from + 512 } else { all.len() }
+        let ready = std.os.poll_batch(if err { 2i32 } else { 1i32 }, std.os.POLLOUT)
+        let _ = try { std.os.Libc.poll(mut ready, std.ffi.CNfds.from_u64(1), -1)? } catch { std.os.Errno { .. } => 0i32 }
+        try {
+            if err { std.sys.Stdio.write_err_bytes_no_sigpipe(all[from..to])? } else { std.sys.Stdio.write_out_no_sigpipe(all[from..to])? }
+            from = to
+        } catch {
+            std.sys.IoError { kind, .. } => if !(kind is .WouldBlock) { return false },
+        }
+    }
+    true
 }
 
-fn say(line: str) needs { std.sys.Stdio } {
+fn told(line: str) -> bool needs { std.sys.Stdio, std.os.Libc } { put(line, false) }
+
+fn say(line: str) needs { std.sys.Stdio, std.os.Libc } {
     let _ = told(line)
 }
+
+fn complain(line: str) -> bool needs { std.sys.Stdio, std.os.Libc } { put(line, true) }
 
 /// What a lane closeout works on.
 struct Ctx {
@@ -64,8 +83,7 @@ fn is_file(path: str) -> bool needs { std.sys.Fs } fails { crew.run_died.Refused
 /// The text of a regular file.
 fn read_regular(path: str) -> Option<str> needs { std.sys.Fs } {
     try {
-        if !(std.sys.Fs.lstat(path)?.kind is .File) { return .None }
-        .Some(crew.lane_core.read_lossy(path)?)
+        .Some(crew.lane_core.read_regular(path)?)
     } catch {
         std.sys.IoError { .. } => .None,
     }
@@ -803,7 +821,7 @@ fn printable(path: str) -> str {
     crew.record_pr.flat(path)
 }
 
-fn stop_processes(worktree: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, crew.run_pid.ProbeIo } {
+fn stop_processes(worktree: str) needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, crew.run_pid.ProbeIo } {
     let found = crew.worktree_processes.reap(worktree)
     for p in found.stopped { say("stopped process PID ${p.pid}: ${printable(p.path)}") }
     for p in found.unproven { say("process PID ${p.pid}: ${printable(p.path)}: not proven stopped") }
@@ -856,21 +874,6 @@ needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock
     ref_missing(run_git(git, joined(repo, ["rev-parse", "--verify", "--quiet", lane_ref.clone()].to_vec())))
 }
 
-/// Whether `name` in the lane's task folder is a regular file or is not there. Node takes a stop claim or reads
-/// `run.pid` only then: a link could name another lane's dead process, and a FIFO would block.
-fn plain_or_absent(task: str, name: str) -> bool needs { std.sys.Fs } {
-    try {
-        std.sys.Fs.lstat(std.path.join(task, name))?.kind is .File
-    } catch {
-        std.sys.IoError { kind, .. } => kind is .NotFound,
-    }
-}
-
-/// `deadRun` over a regular `run.pid`.
-fn run_dead(dir: str, rows: Vec<std.json.Value>) -> bool needs { std.sys.Fs, crew.run_pid.ProbeIo } {
-    plain_or_absent(std.path.join(dir, "task"), "run.pid") && crew.lane_source.dead_run(dir, rows)
-}
-
 /// Every `run.pid` and other claim must name a process proven dead.
 fn check_owners(c: Ctx, claim: str, orphan: bool) needs { std.sys.Fs, crew.run_pid.ProbeIo } fails { crew.run_died.Refused } {
     let gone = refuse("lane ${c.lane} is not stopped")
@@ -902,8 +905,7 @@ fn claim_quiet(c: Ctx, stop_at: i64, seen: Option<str>, orphan: bool, mut held: 
 needs { std.sys.Fs, std.sys.Process, crew.run_pid.ProbeIo } fails { crew.run_died.Refused } {
     let gone = refuse("lane ${c.lane} is not stopped")
     if !orphan {
-        if !plain_or_absent(c.task, "finish-$stop_at.claim") { fail gone }
-        let taken = try { crew.run_died.claim(c.task, "finish-$stop_at")? } catch {
+        let taken = try { crew.run_died.claim_as(c.task, "finish-$stop_at", true)? } catch {
             std.sys.IoError { .. } => { fail gone },
             crew.run_died.Unwritten { .. } => { fail gone },
         }
@@ -926,7 +928,7 @@ fn pr_view(c_url: str, fields: str) -> std.json.Value needs { std.sys.Fs, std.sy
 
 /// False when the last line could not be written.
 fn print_points(points: crew.published_points.Points, head: str, repo: Vec<str>) -> bool
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio } {
+needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio } {
     let h = crew.open_point_text.History { cwd: ".", repo: repo.clone(), bounds: crew.leftovers.limits(), default_head: .None, measured: false, heads: Map.new() }
     let from: Option<str> = points.head.clone()
     if from is .None && !head.is_empty() { from = .Some(head.clone()) }
@@ -978,7 +980,7 @@ fails { crew.run_died.Refused } {
     let seen: Option<str> = .None
     if stat(journal)? is .Some(kind) {
         if !(kind.kind is .File) || !crew.lane_core.within(dir, journal) { fail refuse("task journal is not a contained regular file") }
-        try { seen = .Some(crew.lane_core.read_lossy(journal)?) } catch {
+        try { seen = .Some(crew.lane_core.read_regular(journal)?) } catch {
             std.sys.IoError { kind, .. } => { fail refuse("task journal unreadable: ${code_of(kind)}") },
         }
     } else if !discard || journal_only {
@@ -1038,11 +1040,9 @@ fails { crew.run_died.Refused } {
         }
     }
     let is_orphan = orphan.is_some()
-    // `record_dead` itself follows a link and reads any file.
-    if !is_orphan && seen is .Some(body) && run_dead(dir, rows) {
-        if !plain_or_absent(task, "finish-${rows.len()}.claim") { fail refuse("lane $lane is not stopped") }
+    if !is_orphan && seen is .Some(body) {
         try {
-            let after = crew.run_died.record_dead(lane, task, journal, crew.run_died.Journal { text: body.clone(), rows: rows.clone() })?
+            let after = crew.run_died.record_dead_as(lane, task, journal, crew.run_died.Journal { text: body.clone(), rows: rows.clone() }, true)?
             seen = .Some(after.text.clone())
             rows = after.rows.clone()
         } catch {
@@ -1082,11 +1082,11 @@ fails { crew.run_died.Refused } {
         }
         // A legacy operator PR can follow an open dead run. Only its prefix counts for eligibility.
         let stop_rows = first_rows(rows, history.stop_end)
-        let died = run_dead(dir, stop_rows)
+        let died = crew.run_died.dead_run(stop_rows, task, true).is_some()
         let ending = discard_ending(rows, lane, partial, located, history, died)?
         recover_dirty = ending.recover_dirty
         claim_quiet(c, ending.stop_at, seen, is_orphan, mut held)?
-        if died && !run_dead(dir, stop_rows) { fail refuse("lane $lane is not stopped") }
+        if died && !crew.run_died.dead_run(stop_rows, task, true).is_some() { fail refuse("lane $lane is not stopped") }
         if partial && !starter_stopped(locator, pending)? {
             let tail = if stat(pending)?.is_some() { advice.clone() } else { "" }
             fail refuse("lane $lane may still be starting$tail")
@@ -1221,25 +1221,21 @@ pub fn run(args: Vec<str>) -> u8
 needs { crew.run_pid.ProbeIo, crew.run_died.WriteIo, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio } {
     let usable = (args.len() == 1 || (args.len() == 2 && args[1] == "--discard")) && !args[0].is_empty() && !args[0].starts_with("-")
     if !usable {
-        std.sys.Stdio.eprintln(USAGE)
-        return 2
+        // Node dies of the write error with 1.
+        return if complain(USAGE) { 2 } else { 1 }
     }
     let .Some(home) = crew.run_died.node_home() else {
-        std.sys.Stdio.eprintln("crew closeout: no home folder")
+        let _ = complain("crew closeout: no home folder")
         return 1
     }
     let held = Held {}
-    let code: u8 = try {
-        if close(args[0], args.len() == 2, home, mut held)? { 0 } else {
-            std.sys.Stdio.eprintln("crew closeout: the lane is closed, but its output could not be written")
-            1
-        }
+    let trouble = try {
+        if close(args[0], args.len() == 2, home, mut held)? { "" } else { "the lane is closed, but its output could not be written" }
     } catch {
-        crew.run_died.Refused { message } => {
-            std.sys.Stdio.eprintln("crew closeout: ${crew.record_pr.flat(message)}")
-            1
-        },
+        crew.run_died.Refused { message } => crew.record_pr.flat(message),
     }
     if !held.claim.is_empty() { crew.run_died.remove_quiet(held.claim) }
-    code
+    if trouble.is_empty() { return 0 }
+    let _ = complain("crew closeout: $trouble")
+    1
 }

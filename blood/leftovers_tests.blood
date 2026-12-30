@@ -144,6 +144,13 @@ test "a child that may write gets SIGTERM at its limit, and SIGKILL only when it
     let loud = run_writer("sh", ["-c", "trap 'echo cut > loud; exit 1' TERM; echo 12345; while :; do sleep 0.05; done"].to_vec(), at, process_env(), RunLimits { timeout_ns: 20000000000, max_stream_bytes: 2, own_group: false })
     assert loud.code == .Some("ENOBUFS")
     assert crew.lane_core.read_lossy(std.path.join(at, "loud"))? == "cut\n"
+    let deaf = "trap '' TERM; echo $$$$ > pid; while :; do sleep 0.05; done"
+    let from = std.sys.Clock.now()
+    let stayed = run_writer("sh", ["-c", deaf].to_vec(), at, process_env(), RunLimits { timeout_ns: 500000000, max_stream_bytes: 1048576, own_group: false, grace_ns: 500000000 })
+    assert stayed.code == .Some("ETIMEDOUT")
+    assert std.sys.Clock.now() - from < 8000000000
+    let pid = std.num.parse_u64("${crew.lane_core.read_lossy(std.path.join(at, "pid"))?.trim()}")?
+    assert (try { std.sys.ProcSys.send_signal(pid.to_i32(), 0i32)?; 0i32 } catch { std.os.Errno { code } => code }) == std.os.ESRCH
     let gone = run_writer("sh", ["-c", "exit 3"].to_vec(), at, process_env(), bounds)
     assert gone.code is .None
     assert gone.status == .Some(3u8)

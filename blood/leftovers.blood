@@ -8,6 +8,8 @@ pub struct RunLimits {
     pub max_stream_bytes: u64
     /// False leaves the child in crew's process group, so that a terminal stop ends both.
     pub own_group: bool = true
+    /// How long a child that got SIGTERM has before SIGKILL.
+    pub grace_ns: u64 = 10000000000
 }
 
 /// `RUN_OPTIONS` of `crew/lane-core.mjs`.
@@ -83,7 +85,7 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
 }
 
 /// Runs a child that may write. One that passes its limits gets SIGTERM, as from Node's `spawnSync`, so that
-/// Git removes its lock files, and is killed only when it is still there ten seconds later.
+/// Git removes its lock files, and is killed only when it is still there after the grace.
 pub fn run_writer(program: str, args: Vec<str>, cwd: str, env: Vec<str>, bounds: RunLimits) -> Ran
 needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock } {
     let .Some(found) = locate(program, cwd, env) else { return not_run("ENOENT") }
@@ -94,7 +96,7 @@ needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock } {
         if ran.code.is_some() {
             // A child that has already gone needs no signal.
             let _ = try { std.sys.ProcSys.send_signal(child.pid().to_i32(), 15i32)?; true } catch { std.os.Errno { .. } => false }
-            let _ = child.wait_within(10000000000)?
+            let _ = child.wait_within(bounds.grace_ns)?
         }
         ran
     } catch {
@@ -314,7 +316,7 @@ pub fn receipt(lane: str, dir: str) -> Option<Receipt> needs { std.sys.Fs } fail
     let .Some(kind) = entry(file)? else { return .None }
     if !(kind is .File) || !crew.lane_core.within(dir, file) { fail crew.published_points.Refused { message: "invalid closeout receipt file" } }
     let text = try {
-        crew.lane_core.read_lossy(file)?
+        crew.lane_core.read_regular(file)?
     } catch {
         std.sys.IoError { kind, .. } => { fail crew.published_points.Refused { message: crew.journal.fault(kind, "open", file) } },
     }

@@ -85,7 +85,7 @@ pub fn read_repo(task_dir: str) -> Option<str> needs { std.sys.Fs } fails { std.
         _ => ?,
     }
     // Read apart from the parse, so that a file that cannot be read keeps its error.
-    let text = crew.lane_core.read_lossy(path)?
+    let text = crew.lane_core.read_regular(path)?
     let found = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => std.json.Value.Null }
     let dir = crew.lane_core.text(found, "commonDir") ?? ""
     if !dir.starts_with("/") || !std.path.is_normalized(dir) || crew.lane_core.real(dir)? != dir { fail Failed { why: "invalid checkpoint repository directory" } }

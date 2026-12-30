@@ -99,18 +99,23 @@ function observe(result) {
   return { ...JSON.parse(text.replace(/(\\*"(?:at|unattributedMs)\\*": ?)\d{6,}/g, '$1<now>').replace(/(PID|pgid) \d+/g, '$1 <n>')), contents }
 }
 
-// Runs a command whose standard output is a pipe that nobody reads.
+// Shell texts that run a command with a standard output, or both outputs, that nobody reads.
 const UNREAD = 'rm -f pipe; mkfifo pipe; exec 3<>pipe 4>pipe 3<&-; exec "$@" >&4 4>&-'
+const ALL_UNREAD = UNREAD.replace('>&4 ', '>&4 2>&4 ')
+// One that runs it with a full pipe that does not block, and starts to read after a second.
+const SLOW = `exec perl -MFcntl -e 'pipe R, W; fcntl W, F_SETFL, O_WRONLY | O_NONBLOCK; 1 while syswrite W, "x" x 512;
+  unless ($pid = fork) { close R; open STDOUT, ">&W"; close W; exec @ARGV } close W; sleep 1; $out .= $part while sysread R, $part, 65536;
+  waitpid $pid, 0; $code = $? & 127 || $? >> 8; $out =~ s/^x+//; print $out; exit $code' "$@"`
 
 // `setup` returns, when it starts processes, a function that reports what became of them.
-function compare(name, setup = () => {}, args = [lane], expect = null, unread = false) {
+function compare(name, setup = () => {}, args = [lane], expect = null, wrap = null) {
   const seen = [[process.execPath, [crew, 'closeout']], [binary, ['closeout']]].map(([program, first]) => {
     build()
     const after = setup()
     const options = { cwd: scratch, env, encoding: 'utf8', timeout: 30000 }
-    const result = unread ? spawnSync('sh', ['-c', UNREAD, 'sh', program, ...first, ...args], options) : spawnSync(program, [...first, ...args], options)
+    const result = wrap ? spawnSync('sh', ['-c', wrap, 'sh', program, ...first, ...args], options) : spawnSync(program, [...first, ...args], options)
     // Node adds the stack of its write error.
-    if (unread) result.stderr = ''
+    if (wrap === UNREAD) result.stderr = ''
     const processes = typeof after === 'function' ? after() : undefined
     return { ...observe(result), processes }
   })
@@ -322,6 +327,13 @@ const cases = {
       rows(open, legacy); closed(); note('run.pid', `${process.pid} 5\n`)
       write(join(home, 'bin/ps'), `#!/bin/sh\n[ -e '${task}/finish-1.claim' ] && echo ${process.pid} > '${task}/run.pid'\nexec /bin/ps "$@"\n`); chmodSync(join(home, 'bin/ps'), 0o755)
     }, discard, /is not stopped/)
+    // Nor can the claim become another kind of file between two reads: `ps` runs in between on macOS.
+    if (process.platform === 'darwin') for (const [name, make] of [['link', 'ln -s "$saved" "$f"'], ['FIFO', 'mkfifo "$f"']]) {
+      compare(`claim becomes a ${name}`, () => {
+        note('finish-1.claim', `${process.pid} 5\n`)
+        write(join(home, 'bin/ps'), `#!/bin/sh\nf='${task}/finish-1.claim' saved='${home}/saved'\ncase "$*" in *${process.pid}*) [ -e "$saved" ] || { mv "$f" "$saved"; ${make}; };; esac\nexec /bin/ps "$@"\n`); chmodSync(join(home, 'bin/ps'), 0o755)
+      }, [lane], /is not stopped/)
+    }
     for (const file of ['finish-3.claim', 'finish-3.reclaim']) compare(file, () => { rows(stopped, pr); closed(); note(file, `${process.pid}\n`) }, discard)
     compare('unreadable claim', () => note('finish-9.claim', 'junk'), [lane], /is not stopped/)
     compare('stale claim', () => note('finish-9.claim', `${deadPid}\n`), [lane], /^0 closed out/)
@@ -393,6 +405,8 @@ const cases = {
     began('Sun Mar 29 02:30:00 2026', '2026-03-29T01:30:00Z', /stopped seat builder/, false)
     began('Sun Mar 29 03:30:00 2026', '2026-03-29T01:30:00Z', /stopped seat builder/, false)
     began('Sun 25 Oct 01:30:00 2026', '2026-10-24T23:30:00Z', /stopped seat builder/, false)
+    began('zo 25 oct. 01:30:00 2026', '2026-10-24T23:30:00Z', /stopped seat builder/, false)
+    began('sön 25 oct. 2026 01:30:00', '2026-10-24T23:30:00Z', /stopped seat builder/, false)
     began('zo 25 okt 01:30:00 2026', '2026-10-24T23:30:00Z', /not proven stopped/, true)
     env.TZ = 'UTC'
   },
@@ -414,11 +428,14 @@ const cases = {
     compare('other repository', then(dirty, () => { git(home, 'clone', '-q', checkout, 'copy'); git(join(home, 'copy'), 'worktree', 'add', '-q', '-B', lane, join(home, 'spare'), `origin/${lane}`) },
       changedAt('*"ls-files --stage"*', `cp '${home}/spare/.git' '${tree}/.git'`, 1)), discard, /checkpoint repository changed/)
     compare('other repository named', then(dirty, () => { git(home, 'init', '-q', 'copy'); note('checkpoint-repo.json', JSON.stringify({ commonDir: join(home, 'copy/.git') })) }), discard, /checkpoint repository changed/)
-    // Nobody reads the output: the work goes on, and the exit code says so.
-    for (const [name, setup, args] of [['discard', dirty, discard], ['plain', undefined, [lane]], ['refused', then(dirty, unpush), discard]]) {
-      const seen = compare(`unread ${name}`, setup, args, /^1 /, true)
+    // Nobody reads the output: the work goes on, the claim goes, and the exit code says so.
+    for (const wrap of [UNREAD, ALL_UNREAD]) for (const [name, setup, args] of [['discard', dirty, discard], ['plain', undefined, [lane]], ['refused', then(dirty, unpush), discard]]) {
+      const seen = compare(`unread ${name}`, setup, args, /^1 /, wrap)
       assert.equal(seen.archive.length > 0, name !== 'refused', name)
     }
+    compare('unread usage', undefined, [lane, '--x'], /^1 /, ALL_UNREAD)
+    // A reader that is only slow gets every line.
+    compare('slow reader', dirty, discard, /^0 checkpoint [^]*\ndiscarded/, SLOW)
     compare('dirty, no newline', () => { dirty(); note('journal.jsonl', JSON.stringify(stopped)) }, discard, /recover with git branch/)
     compare('files in a gitlink', () => { rows(stopped); git(tree, 'update-index', '--add', '--cacheinfo', `160000,${head()},sub`); write(join(tree, 'sub/inside'), 'x') }, discard, /cannot save files inside/)
   },

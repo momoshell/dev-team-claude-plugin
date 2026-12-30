@@ -174,3 +174,12 @@ test "a seat's start time is read as JavaScript reads it, around a clock change 
 
 @timeout(ms: 180000)
 test "closeout stops only the programs that run from the worktree" { provide { std.sys.Host } { same("54")? } }
+
+test "closeout ends a program at its limit with SIGTERM, so that Git removes its lock files" { provide { std.sys.Host, std.sys.ProcSys } {
+    let dir = std.test.TempDir.new()?
+    defer std.test.TempDir.close(move dir) ?? ()
+    let at = std.test.TempDir.path(dir).clone()
+    let ran = exec("sh", ["-c", "trap 'echo tidied > done; exit 1' TERM; while :; do sleep 0.05; done"].to_vec(), at, crew.leftovers.process_env(), 500000000)
+    assert ran.code == .Some("ETIMEDOUT")
+    assert crew.lane_core.read_lossy(std.path.join(at, "done"))? == "tidied\n"
+} }

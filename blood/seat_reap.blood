@@ -156,14 +156,34 @@ fn signal(pgid: i64, sig: i32) -> i32 needs { std.sys.ProcSys } {
     } catch { std.os.Errno { code } => code }
 }
 
-/// `Date.parse` of an `lstart`: `Dec 29`, or `29 Dec` in a day-first locale, then the clock and the year.
-fn local_ms(first: str, second: str, clock: str, year: str) -> Option<i64> needs { std.sys.Clock } {
+/// The month a word names for JavaScript: its first three letters count, and more letters and one dot may follow. `1/` is
+/// January.
+fn month_in(word: str) -> Option<u64> {
+    if word.ends_with("/") {
+        for n in 1..13 {
+            if word == "$n/" || word == "0$n/" { return .Some(n) }
+        }
+        return .None
+    }
+    let end = if word.ends_with(".") { word.len() - 1 } else { word.len() }
+    if end < 3 { return .None }
+    for i in 0..end {
+        let c = word.byte(i)
+        if !crew.shell_tokenizer.is_alpha(c) && (i < 3 || c < 128) { return .None }
+    }
+    let at = try { "janfebmaraprmayjunjulaugsepoctnovdec".find(word[0..3].lower())? } catch { NotFound => return .None }
+    if at % 3 == 0 { .Some(at / 3 + 1) } else { .None }
+}
+
+/// `Date.parse` of the four words of an `lstart` after its weekday. The locale decides the order: the month and
+/// the day, then the clock and the year.
+fn local_ms(first: str, second: str, third: str, fourth: str) -> Option<i64> needs { std.sys.Clock } {
     let day_first = crew.lane_core.all_digits(first)
-    let month = if day_first { second.lower() } else { first.lower() }
+    let year_first = crew.lane_core.all_digits(third)
+    let n = month_in(if day_first { second } else { first })?
     let day = if day_first { first.clone() } else { second.clone() }
-    let at = try { "janfebmaraprmayjunjulaugsepoctnovdec".find(month)? } catch { NotFound => return .None }
-    if month.len() != 3 || at % 3 != 0 { return .None }
-    let n = at / 3 + 1
+    let clock = if year_first { fourth.clone() } else { third.clone() }
+    let year = if year_first { third.clone() } else { fourth.clone() }
     let mm = if n < 10 { "0$n" } else { "$n" }
     let dd = if day.len() == 1 { "0$day" } else { day.clone() }
     let ms = crew.lane_core.iso_ms("$year-$mm-${dd}T${clock}Z")?

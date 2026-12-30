@@ -22,7 +22,7 @@ for (const part of ['bin', 'crew', 'package.json']) cpSync(join(repo, part), joi
 writeFileSync(join(home, 'crew/lean.mjs'), `import { renameSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 const ran = join(process.env.HOME, 'ran')
-writeFileSync(ran + '.part', JSON.stringify([basename(process.argv[2]), process.cwd(), process.env.GIT_GLOB_PATHSPECS ?? null, process.env.GIT_DIR ?? null, process.env.GIT_INDEX_FILE ?? null]))
+writeFileSync(ran + '.part', JSON.stringify([basename(process.argv[2]), process.cwd(), process.env.GIT_GLOB_PATHSPECS ?? null, process.env.GIT_DIR ?? null, process.env.GIT_INDEX_FILE ?? null, Boolean(process.env.PATH)]))
 renameSync(ran + '.part', ran)
 `)
 
@@ -128,7 +128,9 @@ function written(w) {
 
 function finish(w, runtime, args, more = {}, input = 'from stdin\n') {
   args = args.map((arg) => arg === 'NOTES' ? join(w.task, 'n.txt') : arg)
-  const [file, argv] = runtime === 'node' ? [process.execPath, [join(home, 'bin/crew.mjs'), 'finish', ...args]] : [binary, ['finish', ...args]]
+  const [file, argv] = runtime === 'node' ? [process.execPath, [join(home, 'bin/crew.mjs'), 'finish', ...args]]
+    // `raw` is Blood under a PATH with a byte that is not UTF-8.
+    : runtime === 'raw' ? ['/bin/sh', ['-c', 'PATH="$PATH:/$(printf "\\377")" exec "$0" "$@"', binary, 'finish', ...args]] : [binary, ['finish', ...args]]
   const env = { HOME: w.home, PATH: [join(w.root, 'bin'), dirname(process.execPath), process.env.PATH].join(delimiter), GIT_CONFIG_GLOBAL: '/dev/null', CREW_NO_NODE: '1', CREW_HOME: home, NODE_TEST_CONTEXT: '1', ...more }
   const out = spawnSync(file, argv, { env, input, encoding: 'utf8', timeout: 20_000 })
   return { status: out.status, stdout: normalise(w, out.stdout), stderr: normalise(w, out.stderr) }
@@ -389,8 +391,12 @@ if (group === 'report') {
   const cleaned = finish(pointed, 'blood', ['lane9', '--return', guide], { GIT_DIR: join(decoy, '.git'), GIT_INDEX_FILE: join(decoy, 'index') })
   assert.equal(cleaned.status, 0, cleaned.stderr)
   for (let waited = 0; !existsSync(join(pointed.home, 'ran')) && waited < 5000; waited += 20) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20)
-  assert.deepEqual(JSON.parse(readFileSync(join(pointed.home, 'ran'), 'utf8')), ['finish.json', join(pointed.root, 'worktree'), null, null, null], 'the run works in the checkout this verb reset, whatever repository the shell names')
+  assert.deepEqual(JSON.parse(readFileSync(join(pointed.home, 'ran'), 'utf8')), ['finish.json', join(pointed.root, 'worktree'), null, null, null, true], 'the run works in the checkout this verb reset, whatever repository the shell names')
   assert.equal(git(join(pointed.root, 'worktree'), 'rev-parse', 'HEAD'), git(join(pointed.root, 'worktree'), 'rev-parse', 'main'))
+  const odd = world(join(scratch, 'odd-path'), on(stopped))
+  assert.equal(finish(odd, 'raw', ['lane9', '--return', guide]).status, 0)
+  for (let waited = 0; !existsSync(join(odd.home, 'ran')) && waited < 5000; waited += 20) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20)
+  assert.equal(JSON.parse(readFileSync(join(odd.home, 'ran'), 'utf8')).at(-1), true, 'the run keeps a PATH that is not UTF-8')
   for (const [name, rows, row] of [['ready', readyRows, at], ['stopped', stopped, stopped.length - 1]]) {
     const kept = world(join(scratch, `no-row-${name}`), on(rows))
     chmodSync(join(kept.task, 'journal.jsonl'), 0o444)
@@ -455,10 +461,10 @@ if (group === 'report') {
   const spec = JSON.parse(readFileSync(join(own.task, 'resume.json'), 'utf8'))
   assert.deepEqual(spec.resume, { continuation: join(own.task, record), guidance: 'keep going\n' })
   assert.equal(existsSync(join(own.task, 'finish.json')), false)
-  // The Blood loop is the child. This home holds no skills, so it stops before any seat.
+  // The Blood loop is the child: it reads resume.json and, until it can continue a pause, says so.
   const log = join(own.home, '.crew/briefs/started/lane9.run.log')
   for (let waited = 0; !readFileSync(log, 'utf8') && waited < 5000; waited += 20) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20)
-  assert.match(readFileSync(log, 'utf8'), /^crew lean: /)
+  assert.match(readFileSync(log, 'utf8'), /continuation is not ported/)
 } else if (group === 'rebase') {
   const planner = { role: 'planner', id: 'lane9.planner.1', status: 'done', summary: 'planned', details: { subject: 'fix(x): y', plan_path: 'plan.md', files_in_scope: ['a.txt'], tests: [] } }
   const builder = { role: 'builder', id: 'lane9.builder.1', status: 'done', summary: 'built it', details: { summary: 'does x', subject: 'fix(x): y', notes: 'note' } }

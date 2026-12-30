@@ -1,0 +1,44 @@
+namespace crew.finish
+
+/// Builds `crew` and runs one group of `testdata/finish-world.mjs`.
+fn world(group: str) needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
+    let dir = std.test.TempDir.new()?
+    defer std.test.TempDir.close(move dir) ?? ()
+    let root = std.test.TempDir.path(dir).clone()
+    // The suite also runs a Blood found under `~/.blood/bin`, which need not be on PATH.
+    let build = std.sys.command("sh")
+    for arg in ["-c", r#"PATH="$PATH:$HOME/.blood/bin" exec "${BLOOD_BIN:-blood}" build crew.main -o "$0""#, "$root/crew"] { std.sys.arg(mut build, arg.clone()) }
+    let built = std.sys.Process.run_status(build)?
+    assert built.status is .Code
+    if built.status is .Code { code } { assert code == 0 }
+    std.sys.Fs.make_dir_all("$root/worlds")?
+    let node = std.sys.command("node")
+    for arg in ["testdata/finish-world.mjs", "$root/crew", "$root/worlds", group.clone()] { std.sys.arg(mut node, arg.clone()) }
+    let ran = std.sys.Process.run_status(node)?
+    assert ran.stderr == ""
+}
+
+@timeout(ms: 180000)
+test "crew finish report matches Node" {
+    provide { std.sys.Host } { world("report")? }
+}
+
+@timeout(ms: 180000)
+test "crew finish --abandon matches Node" {
+    provide { std.sys.Host } { world("abandon")? }
+}
+
+@timeout(ms: 180000)
+test "crew finish --accept matches Node" {
+    provide { std.sys.Host } { world("accept")? }
+}
+
+@timeout(ms: 180000)
+test "crew finish --return matches Node" {
+    provide { std.sys.Host } { world("return")? }
+}
+
+@timeout(ms: 180000)
+test "crew finish --rebase matches Node" {
+    provide { std.sys.Host } { world("rebase")? }
+}

@@ -59,28 +59,62 @@ fn timed(project: std.json.Value, key: str, held: std.json.Value, otherwise: i64
     (crew.record_json.integer(at(project, key)) ?? otherwise) == (crew.record_json.integer(held) ?? 0)
 }
 
-/// `requireLaneProject`: why an onboarded spec's project snapshot no longer matches it, as a stop reason and its message.
-fn stale(spec: std.json.Value) -> Option<(str, str)> {
+/// Why an onboarded spec's project snapshot no longer holds. `field` names the value that differs,
+/// and is empty for a missing or invalid snapshot.
+pub struct Stale {
+    pub reason: str
+    pub detail: str
+    pub field: str = ""
+}
+
+fn outdated(reason: str, detail: str, field: str) -> Option<Stale> {
+    .Some(Stale { reason: reason.clone(), detail: "$detail; restart the lane from its brief", field: field.clone() })
+}
+
+/// `requireLaneProject` of `crew/onboard.mjs`.
+pub fn lane_project_defect(spec: std.json.Value) -> Option<Stale> {
     if !crew.seat_value.has(spec, "onboarded") { return .None }
     let project = at(spec, "project")
-    let restart = "; restart the lane from its brief"
-    if project.is_null() { return .Some(("not-onboarded", "not-onboarded: no saved project snapshot$restart")) }
+    if project.is_null() { return outdated("not-onboarded", "no saved project snapshot", "") }
     try {
         crew.onboard_record.validate_record(project, "lane project snapshot")?
     } catch {
-        crew.onboard_record.Refusal { reason, .. } => { return .Some((reason.clone(), "lane project snapshot is invalid$restart")) },
+        crew.onboard_record.Refusal { reason, .. } => { return outdated(reason, "lane project snapshot is invalid", "") },
     }
     let project_dir = text(spec, "projectDir")
     let suite = at(spec, "suite")
     let argv: Vec<str> = [text(suite, "command")].to_vec()
     for one in crew.seat_value.items(at(suite, "args")) { argv.push(crew.seat_value.str_of(one) ?? "") }
     let words = crew.calibration.words(text(project, "suite"), ["projectDir"].to_vec(), [project_dir.clone()].to_vec())
-    let matches = crew.lane_core.text(at(project, "onboarded"), "hash") == crew.lane_core.text(spec, "onboarded")
-        && crew.onboard_record.valid_project_dir(project_dir)
-        && std.text.join(words, "\0") == std.text.join(argv, "\0")
-        && timed(project, "suiteTimeoutMs", at(suite, "timeoutMs"), crew.start.SUITE_TIMEOUT_MS.to_i64())
-        && timed(project, "proofTimeoutMs", at(spec, "proofTimeoutMs"), 120000)
-    if matches { .None } else { .Some(("onboarding-stale", "lane project snapshot does not match its saved record$restart")) }
+    let field = if crew.lane_core.text(at(project, "onboarded"), "hash") != crew.lane_core.text(spec, "onboarded") {
+        "hash"
+    } else if !crew.onboard_record.valid_project_dir(project_dir) {
+        "projectDir"
+    } else if std.text.join(words, "\0") != std.text.join(argv, "\0") {
+        "suite"
+    } else if !timed(project, "suiteTimeoutMs", at(suite, "timeoutMs"), crew.start.SUITE_TIMEOUT_MS.to_i64()) {
+        "suiteTimeoutMs"
+    } else if !timed(project, "proofTimeoutMs", at(spec, "proofTimeoutMs"), 120000) {
+        "proofTimeoutMs"
+    } else {
+        ""
+    };
+    if field == "" { return .None }
+    outdated("onboarding-stale", "lane project snapshot does not match its saved $field", field)
+}
+
+/// `lane_project_defect` as the loop's stop reason and message.
+fn stale(spec: std.json.Value) -> Option<(str, str)> {
+    let .Some(found) = lane_project_defect(spec) else { return .None }
+    // The loop names no field, and prefixes only a missing snapshot with its reason.
+    let detail = if found.field != "" {
+        "lane project snapshot does not match its saved record; restart the lane from its brief"
+    } else if at(spec, "project").is_null() {
+        "not-onboarded: ${found.detail}"
+    } else {
+        found.detail.clone()
+    };
+    .Some((found.reason.clone(), detail))
 }
 
 struct Run {

@@ -1,0 +1,2499 @@
+/// `crew finish`, as `crew/finish.mjs` does it: the stop report, `--accept`, `--return`, `--abandon`
+/// and `--rebase`. A return or rebase writes `finish.json` for Node's loop; a return from a Blood pause
+/// writes `resume.json` for the Blood one.
+namespace crew.finish
+
+/// Why the verb refuses: `reason` is one of `FINISH_REASONS` in `crew/finish.mjs`.
+pub struct Refusal {
+    pub reason: str
+    pub message: str
+}
+
+fn refusal(reason: str, message: str) -> Refusal {
+    Refusal { reason: reason.clone(), message: message.clone() }
+}
+
+/// A command line this file answers.
+pub struct Command {
+    pub lane: str
+    /// Empty for the report, else `abandon`, `accept`, `return` or `rebase`.
+    pub choice: str
+    pub notes: Option<str> = .None
+}
+
+/// The command line of `crew finish`, or `.None` when it is none of its forms.
+pub fn parse_args(args: Vec<str>) -> Option<Command> {
+    if args.is_empty() || args[0].starts_with("--") { return .None }
+    let lane = args[0].clone()
+    if args.len() == 1 { return .Some(Command { lane, choice: "" }) }
+    if args.len() == 2 && args[1] == "--abandon" { return .Some(Command { lane, choice: "abandon" }) }
+    if args.len() == 2 && args[1] == "--rebase" { return .Some(Command { lane, choice: "rebase" }) }
+    if args.len() == 2 && args[1] == "--accept" { return .Some(Command { lane, choice: "accept" }) }
+    if args.len() == 3 && args[1] == "--return" && !args[2].starts_with("--") {
+        return .Some(Command { lane, choice: "return", notes: .Some(args[2].clone()) })
+    }
+    if args.len() == 4 && args[1] == "--accept" && args[2] == "--notes" && !args[3].starts_with("--") {
+        return .Some(Command { lane, choice: "accept", notes: .Some(args[3].clone()) })
+    }
+    .None
+}
+
+/// The lane's spec and journal rows.
+struct Loaded {
+    lane: str
+    root: str
+    task: str
+    journal: str
+    text: str
+    spec: std.json.Value
+    rows: Vec<std.json.Value>
+    /// The tier the spec records, before any raise the journal holds.
+    recorded_tier: str
+}
+
+fn read(path: str, what: str) -> str needs { std.sys.Fs } fails { Refusal } {
+    try { crew.lane_core.read_lossy(path)? } catch {
+        std.sys.IoError { kind, .. } => { fail refusal("finish-unreadable", "cannot read $what: ${crew.journal.error_code(kind)}") },
+    }
+}
+
+fn load(root: str, lane: str) -> Loaded needs { std.sys.Fs } fails { Refusal } {
+    if !crew.lane_source.is_lane(lane) {
+        fail refusal("finish-unreadable", "${(std.json.Value.Str { value: lane.clone() }).encode()} is not a lane name")
+    }
+    let task = std.path.join(std.path.join(std.path.join(root, "dt-$lane"), lane), "task")
+    let spec_path = std.path.join(task, "lean.json")
+    let source = read(spec_path, "the lane spec $spec_path")?
+    // Node names V8's parse error here, which has no equivalent.
+    let spec: std.json.Value = try { std.json.Value.parse(source)? } catch {
+        std.json.Bad { .. } => { fail refusal("finish-unreadable", "cannot read the lane spec $spec_path: invalid JSON") },
+    }
+    let journal = std.path.join(task, "journal.jsonl")
+    let text = read(journal, "the lane journal")?
+    let rows: Vec<std.json.Value> = []
+    for line in text.split("\n") {
+        if line.trim().is_empty() { continue }
+        let row = try { std.json.Value.parse(line)? } catch {
+            std.json.Bad { .. } => { fail refusal("finish-unreadable", "the lane journal has a malformed row") },
+        }
+        // A scalar row is skipped, as Node skips it.
+        if row.is_object() { rows.push(row) }
+    }
+    let recorded_tier = crew.lane_core.text(spec, "tier") ?? ""
+    // ADR-055 §7: a recorded raise survives a finish run.
+    let tier = recorded_tier.clone()
+    for row in rows {
+        let to = crew.lane_core.text(row, "to") ?? ""
+        if crew.lane_core.is(row, "event", "tier-raised") && rank(to) > rank(tier) { tier = to.clone() }
+    }
+    if tier != recorded_tier { spec = crew.published_points.set_member(spec, "tier", string(tier)) }
+    Loaded { lane: lane.clone(), root: root.clone(), task, journal, text, spec, rows, recorded_tier }
+}
+
+fn rank(tier: str) -> u64 {
+    if tier == "mechanical" { 1 } else if tier == "build" { 2 } else if tier == "judge" { 3 } else { 0 }
+}
+
+/// Nothing may have changed the lane since `seen` was read.
+fn require_unchanged(seen: Loaded, what: str) needs { std.sys.Fs } fails { Refusal } {
+    let now = load(seen.root, seen.lane)?
+    if now.text != seen.text || now.spec.encode() != seen.spec.encode() {
+        fail refusal("finish-running", "lane ${seen.lane} changed while $what")
+    }
+}
+
+/// The spec must name the lane, and its journal stay inside it.
+fn check_location(seen: Loaded) needs { std.sys.Fs } fails { Refusal } {
+    let lane = seen.lane.clone()
+    if crew.lane_core.text(seen.spec, "id") != .Some(lane.clone()) {
+        fail refusal("finish-unreadable", "lane $lane's spec does not match its journal location")
+    }
+    let parent = std.path.parent_view(seen.task).map({ move p => "$p" }) ?? "/"
+    if !crew.lane_core.within(seen.root, seen.task) || !crew.lane_core.within(parent, seen.task) || !crew.lane_core.within(parent, seen.journal) {
+        fail refusal("finish-unreadable", "the lane journal resolves outside the lane")
+    }
+}
+
+fn require_project(lane: Loaded) needs { std.sys.Fs } fails { Refusal } {
+    if crew.lean.lane_project_defect(lane.spec) is .Some(stale) { fail refusal(stale.reason, stale.detail) }
+}
+
+/// Appends the `run-died` stop when the open run is proven dead.
+fn record_end(seen: Loaded) -> Loaded
+needs { std.sys.Fs, std.sys.Process, crew.run_pid.ProbeIo, crew.run_died.WriteIo } fails { Refusal } {
+    check_location(seen)?
+    let lane = seen.lane.clone()
+    let journal = crew.run_died.Journal { text: seen.text.clone(), rows: seen.rows.clone() }
+    let after = try { crew.run_died.record_dead(lane, seen.task, seen.journal, journal)? } catch {
+        crew.run_died.Refused { message } => {
+            let prefix = "could not append to the task journal: "
+            if message.starts_with(prefix) {
+                fail refusal("finish-unreadable", "cannot record run-died in the lane journal: ${message[prefix.len()..message.len()]}")
+            }
+            // A claim another process holds is still there; one this call took is gone by now.
+            let claim = std.path.join(seen.task, "finish-${seen.rows.len()}.claim")
+            if there(claim) { fail refusal("finish-running", "lane $lane may still be running; claim $claim") }
+            fail refusal("finish-running", "lane $lane changed while recording its stop")
+        },
+    }
+    Loaded {
+        lane, root: seen.root.clone(), task: seen.task.clone(), journal: seen.journal.clone(),
+        text: after.text.clone(), spec: seen.spec.clone(), rows: after.rows.clone(), recorded_tier: seen.recorded_tier.clone(),
+    }
+}
+
+fn there(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Where the lane stands, and whether its open run is proven dead.
+struct Activity {
+    state: crew.lane_source.State
+    ready: Option<u64>
+    active: bool
+    recovering: bool
+}
+
+fn activity(lane: Loaded, accept: bool, probe: bool) -> Activity needs { std.sys.Fs, crew.run_pid.ProbeIo } fails { Refusal } {
+    let rows = lane.rows.clone()
+    let state = crew.lane_source.journal_state(rows)
+    let ready: Option<u64> = .None
+    let published = false
+    for i in 0..rows.len() {
+        if crew.lane_core.is(rows[i], "event", "finish-ready") { ready = .Some(i) }
+        if crew.lane_core.is(rows[i], "event", "pr") { published = true }
+    }
+    let active = state.running || state.status == "returned"
+    if !active && state.status == "ready-for-operator" {
+        let from = if ready is .Some(at) { at + 1 } else { 0 }
+        for i in from..rows.len() {
+            if crew.lane_core.is(rows[i], "event", "run-start") || crew.lane_core.is(rows[i], "event", "stage-start") { active = true }
+        }
+    }
+    let recovering = active && probe && crew.run_died.dead_run(rows, lane.task, false).is_some()
+    // A publication the loop made and did not record.
+    if !published && !accept {
+        let i = rows.len()
+        while i > 0 {
+            i -= 1
+            let row = rows[i].clone()
+            if !crew.lane_core.is(row, "event", "stage-end") || !crew.lane_core.is(row, "stage", "publish") { continue }
+            let .Some(outcome) = row.get_view("outcome") else { continue }
+            if !crew.lane_core.is(outcome.to_owned(), "status", "green") { continue }
+            let .Some(pr) = outcome.get_view("pr") else { continue }
+            if !pr.is_object() { continue }
+            let name = lane.lane.clone()
+            if active && !recovering { fail refusal("finish-running", "lane $name has an open run and run.pid did not prove it dead") }
+            fail refusal("finish-published", repair_message(name, pr.to_owned()))
+        }
+    }
+    Activity { state, ready, active, recovering }
+}
+
+fn repair_message(lane: str, pr: std.json.Value) -> str {
+    let parsed: Option<crew.record_pr.Pr> = if crew.lane_core.text(pr, "url") is .Some(url) { crew.record_pr.parse_url(url) } else { .None }
+    let number: Option<u64> = .None
+    let url = "<url>"
+    if parsed is .Some(found) {
+        number = .Some(found.number)
+        url = found.url.clone()
+    } else {
+        number = crew.lane_core.safe_uint(pr, "number")
+    }
+    let identity = ""
+    if number is .Some(n) && n > 0 { identity = " #$n" }
+    "lane $lane published a pull request$identity but did not record it; run crew record-pr $lane --pr $url"
+}
+
+fn require_worktree(spec: std.json.Value) needs { std.sys.Fs } fails { Refusal } {
+    let cwd = crew.lane_core.text(spec, "cwd")
+    if cwd is .Some(path) && crew.lane_core.is_dir(path) { return }
+    fail refusal("finish-worktree", "the lane worktree ${cwd ?? "undefined"} does not exist")
+}
+
+fn say(line: str) needs { std.sys.Stdio } {
+    // A line that cannot be written changes nothing on disk.
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$line\n").view_of())
+}
+
+/// `JSON` text of a member as a template prints it.
+fn shown(row: std.json.Value, key: str) -> str {
+    let .Some(value) = row.get_view(key) else { return "undefined" }
+    if value.as_str() is .Some(s) { "$s" } else { value.to_owned().encode() }
+}
+
+/// The report: what the lane stopped on. It starts nothing.
+fn report(root: str, lane: str)
+needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, crew.run_pid.ProbeIo, crew.run_died.WriteIo } fails { Refusal } {
+    let loaded = record_end(load(root, lane)?)?
+    let seen = activity(loaded, false, false)?
+    require_worktree(loaded.spec)?
+    let rows = loaded.rows.clone()
+    let pr: Option<u64> = .None
+    for i in 0..rows.len() {
+        if crew.lane_core.is(rows[i], "event", "pr") { pr = .Some(i) }
+    }
+    let url: Option<str> = .None
+    if pr is .Some(at) {
+        let row = rows[at].clone()
+        let object = false
+        if row.get_view("pr") is .Some(value) {
+            object = value.is_object()
+            url = crew.lane_core.text(value.to_owned(), "url").map({ move s => "$s" })
+        }
+        let waiting = if row.get_view("awaitingCi") is .Some(flag) { flag.as_bool() == .Some(true) } else { false }
+        if seen.state.status == "done" || (seen.state.last == .Some(at) && object && !waiting) {
+            say("crew finish: lane=$lane published ${url ?? ""}")
+            return
+        }
+    }
+    let row: std.json.Value = if seen.state.last is .Some(at) { rows[at].clone() } else { .Null }
+    if crew.lane_core.is(row, "event", "finish-decision") && crew.lane_core.is(row, "choice", "abandon") {
+        say("crew finish: lane=$lane abandoned")
+        return
+    }
+    if crew.lane_core.is(row, "event", "finish-ready") {
+        say("crew finish: lane=$lane stop=finish-ready")
+        return
+    }
+    if !(crew.lane_core.is(row, "event", "verdict") && crew.lane_core.is(row, "status", "stopped")) {
+        for other in rows {
+            if crew.lane_core.is(other, "event", "verdict") && crew.lane_core.is(other, "status", "stopped") {
+                fail refusal("finish-running", "lane $lane has run again since it stopped")
+            }
+        }
+        fail refusal("finish-premise", "lane $lane has not stopped")
+    }
+    let reason = shown(row, "reason")
+    let checkpoint = ""
+    if row.get_view("checkpoint") is .Some(value) {
+        checkpoint = if value.is_null() {
+            " checkpoint=failed (${crew.lane_core.text(row, "checkpointReason") ?? "reason not recorded"})"
+        } else {
+            " checkpoint=${shown(row, "checkpoint")}"
+        }
+    }
+    let link = ""
+    if url is .Some(found) && !found.is_empty() { link = " $found" }
+    say("crew finish: lane=$lane stop=$reason$link$checkpoint")
+    let observation: std.json.Value = if row.get_view("observation") is .Some(value) { value.to_owned() } else { .Null }
+    let cause = if reason == "cleanup-unproven" { crew.lane_core.text(observation, "stoppedFor") ?? "" } else { reason.clone() }
+    if cause == "seat-escalated" || cause == "lead-escalated" {
+        let inner: std.json.Value = .Null
+        if reason == cause {
+            inner = observation
+        } else if observation.get_view("observation") is .Some(value) {
+            inner = value.to_owned()
+        }
+        let envelope: std.json.Value = .Null
+        if inner.get_view("lead") is .Some(lead) && lead.is_object() {
+            envelope = lead.to_owned()
+        } else if inner.get_view("envelope") is .Some(found) {
+            envelope = found.to_owned()
+        }
+        if crew.lane_core.non_empty(envelope, "summary") is .Some(summary) { say("Summary: $summary") }
+        if crew.lane_core.non_empty(inner, "question") is .Some(question) { say("Question:\n$question") }
+    } else if reason == "lane-overlap" {
+        let at = seen.state.last ?? 0
+        if crew.lane_source.chain_guidance(rows, at) is .Some(chain) {
+            say("$chain")
+        } else if crew.lane_core.text(observation, "question") is .Some(question) {
+            say("Question:\n$question")
+        }
+    }
+}
+
+fn quiet(path: str) -> bool needs { std.sys.Fs, crew.run_pid.ProbeIo } {
+    try {
+        let .Some(record) = crew.run_pid.parse(crew.lane_core.read_lossy(path)?) else { return false }
+        crew.run_pid.probe(record) == .Some(false)
+    } catch {
+        std.sys.IoError { kind, .. } => kind is .NotFound,
+    }
+}
+
+/// Creates `path` holding `text`; false when it cannot be made.
+fn create(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.CreateNew)?
+        if crew.run_died.write_close(move fd, text) is .Some(_) {
+            crew.run_died.remove_quiet(path)
+            return false
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// One decision per stop or ready row. A claim is taken over only from a holder proven dead whose run,
+/// as the stop claim records it, is quiet too.
+fn claim_decision(lane: Loaded, at: u64) -> str
+needs { std.sys.Fs, std.sys.Process, crew.run_pid.ProbeIo } fails { Refusal } {
+    let name = lane.lane.clone()
+    let claim = std.path.join(lane.task, "finish-decision-$at.claim")
+    let mine = crew.run_pid.own_record(std.sys.Process.pid().to_u64())
+    let held = refusal("finish-decided", "lane $name has a decision in progress or already made on this finish run; claim $claim")
+    try {
+        let fd = std.sys.Fs.open(claim, std.sys.OpenHow.CreateNew)?
+        if crew.run_died.write_close(move fd, mine) is .Some((kind, _)) {
+            crew.run_died.remove_quiet(claim)
+            fail refusal("finish-unreadable", "cannot claim a decision on lane $name: ${crew.journal.error_code(kind)}")
+        }
+        return claim
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .Exists) { fail refusal("finish-unreadable", "cannot claim a decision on lane $name: ${crew.journal.error_code(kind)}") }
+        },
+        _ => ?,
+    }
+    try {
+        let text = crew.lane_core.read_lossy(claim)?
+        let .Some(record) = crew.run_pid.parse(text) else { fail held }
+        if text == mine || crew.run_pid.probe(record) != .Some(false) { fail held }
+        let lock = std.path.join(lane.task, "finish-decision-$at.reclaim")
+        if !create(lock, mine) { fail held }
+        defer crew.run_died.remove_quiet(lock)
+        if crew.lane_core.read_lossy(claim)? != text || crew.run_pid.probe(record) != .Some(false)
+            || !quiet(std.path.join(lane.task, "finish-$at.claim")) { fail held }
+        std.sys.Fs.remove(claim)?
+        if !create(claim, mine) { fail held }
+        claim
+    } catch {
+        std.sys.IoError { .. } => { fail held },
+        _ => ?,
+    }
+}
+
+fn append(path: str, row: std.json.Value, what: str)
+needs { crew.run_died.WriteIo } fails { Refusal } {
+    if crew.run_died.WriteIo.append(path, "${row.encode()}\n", true) is .Some(code) {
+        fail refusal("finish-unreadable", "cannot record $what in the lane journal: $code")
+    }
+}
+
+fn string(value: str) -> std.json.Value {
+    .Str { value: value.clone() }
+}
+
+fn member(value: std.json.Value, key: str) -> std.json.Value {
+    if value.get_view(key) is .Some(found) { found.to_owned() } else { .Null }
+}
+
+fn append_decision(lane: Loaded, choice: str, notes: Option<str>)
+needs { crew.run_died.WriteIo } fails { Refusal } {
+    let row = std.json.object()
+    row.push("event", string("finish-decision"))
+    row.push("lane", string(lane.lane))
+    row.push("choice", string(choice))
+    row.push("at", std.json.Value.from_i64(crew.run_died.WriteIo.now_ms()))
+    row.push("notesSha256", if notes is .Some(text) { string(crew.readgate.sha256_hex(std.bytes.of_str(text).view_of())) } else { .Null })
+    if choice == "accept" && lane.spec.get_view("onboarded").is_some() {
+        let onboarding = std.json.object()
+        onboarding.push("start", member(lane.spec, "onboarded"))
+        onboarding.push("finish", member(member(member(lane.spec, "project"), "onboarded"), "hash"))
+        row.push("onboarding", std.json.ObjectBuilder.finish(move onboarding))
+    }
+    append(lane.journal, std.json.ObjectBuilder.finish(move row), "the decision")?
+}
+
+/// Whether `run.pid` still proves dead the run the `run-died` stop recorded.
+fn still_dead(lane: Loaded, stop: std.json.Value) -> bool needs { std.sys.Fs, crew.run_pid.ProbeIo } {
+    let observation: std.json.Value = if stop.get_view("observation") is .Some(value) { value.to_owned() } else { .Null }
+    try {
+        let .Some(record) = crew.run_pid.parse(crew.lane_core.read_lossy(std.path.join(lane.task, "run.pid"))?) else { return false }
+        if crew.lane_core.safe_uint(observation, "pid") != .Some(record.pid) { return false }
+        let started: Option<i64> = if observation.get_view("startedAt") is .Some(value) { value.as_i64() } else { .None }
+        if started != record.started_at { return false }
+        let same = match record.identity.clone() {
+            .Absent => observation.get_view("linuxIdentity").is_none(),
+            .Unknown => if observation.get_view("linuxIdentity") is .Some(value) { value.is_null() } else { false },
+            .Known { boot, ticks } => if observation.get_view("linuxIdentity") is .Some(value) {
+                crew.lane_core.text(value.to_owned(), "bootId") == .Some(boot) && crew.lane_core.text(value.to_owned(), "ticks") == .Some(ticks)
+            } else {
+                false
+            },
+        }
+        same && crew.run_pid.probe(record) == .Some(false)
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn reap_seats(task: str, helper: str)
+needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.ProcSys, std.sys.Process, std.sys.Clock, crew.run_pid.ProbeIo } {
+    let dir = std.path.parent_view(task).map({ move p => "$p" }) ?? "/"
+    let reaped = crew.seat_reap.reap(dir, helper)
+    for seat in reaped.stopped {
+        let group = if seat.shown.is_empty() { if seat.pgid is .Some(n) { "$n" } else { "null" } } else { seat.shown.clone() }
+        let unswept = if seat.unswept.is_empty() { "" } else { "; shell commands outside the seat's group were not checked and may still be running (${seat.unswept})" }
+        say("stopped seat ${seat.role} pgid $group$unswept")
+    }
+    for seat in reaped.unproven {
+        let group = if !seat.shown.is_empty() { " pgid ${seat.shown}" } else if seat.pgid is .Some(n) { " pgid $n" } else { "" }
+        say("seat ${seat.role}$group: not proven stopped")
+    }
+}
+
+/// `--abandon`: ends a stopped, dead or ready lane unpublished. It never needs the project record.
+fn abandon(root: str, lane: str, helper: str)
+needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.ProcSys, std.sys.Process, std.sys.Clock, crew.run_pid.ProbeIo, crew.run_died.WriteIo } fails { Refusal } {
+    let loaded = record_end(load(root, lane)?)?
+    let seen = activity(loaded, false, false)?
+    let rows = loaded.rows.clone()
+    let published = false
+    let stop: Option<u64> = .None
+    for i in 0..rows.len() {
+        if crew.lane_core.is(rows[i], "event", "pr") { published = true }
+        if crew.lane_core.is(rows[i], "event", "verdict") && crew.lane_core.is(rows[i], "status", "stopped") { stop = .Some(i) }
+    }
+    if published {
+        fail refusal("finish-published", "lane $lane already has a recorded PR; close the PR before discarding the lane or fix the branch by hand")
+    }
+    if seen.active { fail refusal("finish-running", "lane $lane has an open run and run.pid did not prove it dead") }
+    let ready = seen.ready
+    // The row this decision settles: the last stop, when it follows the last ready row.
+    let on_stop = false
+    let at: u64 = 0
+    if stop is .Some(s) && (ready is .None || s > (ready ?? 0)) {
+        at = s
+        on_stop = true
+    } else if ready is .Some(r) {
+        at = r
+    } else {
+        fail refusal("finish-not-ready", "lane $lane's last run did not end finish-ready")
+    }
+    for i in at + 1..rows.len() {
+        let row = rows[i].clone()
+        if !crew.lane_core.is(row, "event", "finish-decision") { continue }
+        // A decision that names no launch keeps its place in time.
+        if row.get_view("launchedAt") is .Some(value) && !((value.as_f64() ?? 0.0) > at.to_f64()) { continue }
+        let which = if on_stop { "stop" } else { "finish run" }
+        fail refusal("finish-decided", "lane $lane already has a decision on this $which")
+    }
+    for i in at + 1..rows.len() {
+        let started = crew.lane_core.is(rows[i], "event", "stage-start")
+        if on_stop && (started || crew.lane_core.is(rows[i], "event", "finish-ready")) {
+            fail refusal("finish-running", "lane $lane has run again since it stopped")
+        }
+        if !on_stop && started { fail refusal("finish-not-ready", "lane $lane's last run did not end finish-ready") }
+    }
+    let claim = claim_decision(loaded, at)?
+    // The claim stays once the decision is recorded.
+    errdefer crew.run_died.remove_quiet(claim)
+    require_unchanged(loaded, "claiming its decision")?
+    if on_stop && crew.lane_core.is(rows[at], "reason", "run-died") {
+        let stop_claim = try { crew.run_died.claim_stop(loaded.task, at, lane)? } catch {
+            crew.run_died.Refused { message } => {
+                let why = claim_refused(loaded, at, message)
+                fail why
+            },
+        }
+        defer crew.run_died.remove_quiet(stop_claim)
+        require_unchanged(loaded, "claiming its stop")?
+        if !still_dead(loaded, rows[at]) { fail refusal("finish-running", "lane $lane's run is no longer proven dead") }
+        reap_seats(loaded.task, helper)
+        append_decision(loaded, "abandon", .None)?
+    } else {
+        append_decision(loaded, "abandon", .None)?
+    }
+    say("crew finish: lane=$lane abandoned")
+}
+
+/// The checks of the round that wrote the ready row must be green at the budgets the lane saved.
+fn verify_checks(lane: Loaded, ready_at: u64) fails { Refusal } {
+    let rows = lane.rows.clone()
+    let name = lane.lane.clone()
+    let from: u64 = 0
+    for i in 0..ready_at {
+        let row = rows[i].clone()
+        let boundary = crew.lane_core.is(row, "event", "finish-ready")
+            || (crew.lane_core.is(row, "event", "verdict") && crew.lane_core.is(row, "status", "stopped") && !crew.lane_core.is(row, "reason", "paused"))
+        let rebuilt = false
+        for stage in ["base-paths", "build", "suite-repair", "uncommit"] {
+            if crew.lane_core.is(row, "event", "stage-start") && crew.lane_core.is(row, "stage", stage) { rebuilt = true }
+        }
+        if boundary || rebuilt { from = i + 1 }
+    }
+    let ci = crew.lane_core.is(lane.spec, "suiteGate", "ci")
+    let checks: Vec<str> = if ci { ["proof"].to_vec() } else { ["suite", "proof"].to_vec() }
+    for check in checks {
+        let found: Option<u64> = .None
+        let proof_started = false
+        for i in from..ready_at {
+            if crew.lane_core.is(rows[i], "event", "check") && crew.lane_core.is(rows[i], "check", check) { found = .Some(i) }
+            if crew.lane_core.is(rows[i], "event", "stage-start") && crew.lane_core.is(rows[i], "stage", "proof") { proof_started = true }
+        }
+        let skipped = if rows[ready_at].get_view("proofChecked") is .Some(flag) { flag.as_bool() == .Some(false) } else { false }
+        if check == "proof" && found is .None && skipped && !proof_started { continue }
+        let stale = refusal("onboarding-stale", "lane $name's finish checks do not verify the saved ${check}TimeoutMs budget; run another finish pass")
+        let .Some(at) = found else { fail stale }
+        let row = rows[at].clone()
+        let budget: std.json.Value = if check == "proof" { member(lane.spec, "proofTimeoutMs") } else { member(member(lane.spec, "suite"), "timeoutMs") }
+        let timeout = member(row, "timeoutMs")
+        if check == "proof" && row.get_view("retryOfTimeoutMs").is_some() {
+            if !paired_retry(rows, from, at, name) { fail stale }
+            timeout = member(row, "retryOfTimeoutMs")
+        }
+        if crew.lane_core.text(row, "lane") != .Some(name.clone()) || crew.lane_core.text(member(row, "result"), "status") != .Some("green") || timeout.encode() != budget.encode() { fail stale }
+    }
+}
+
+/// Whether the proof row at `at` is the automatic retry of the timed-out proof just before it.
+fn paired_retry(rows: Vec<std.json.Value>, from: u64, at: u64, lane: str) -> bool {
+    let MAX_TIMEOUT_MS: u64 = 2147483647
+    let row = rows[at].clone()
+    let .Some(original) = crew.lane_core.safe_uint(row, "retryOfTimeoutMs") else { return false }
+    if original == 0 || original > MAX_TIMEOUT_MS { return false }
+    let doubled = if original > MAX_TIMEOUT_MS / 2 { MAX_TIMEOUT_MS } else { original * 2 }
+    if crew.lane_core.safe_uint(row, "timeoutMs") != .Some(doubled) { return false }
+    let prior: Option<u64> = .None
+    for i in from..at {
+        if crew.lane_core.is(rows[i], "event", "check") { prior = .Some(i) }
+    }
+    let .Some(before) = prior else { return false }
+    let first = rows[before].clone()
+    let result = member(first, "result")
+    let tests = crew.seat_value.items(member(member(row, "result"), "rows"))
+    let timed_out = crew.seat_value.items(member(result, "rows"))
+    if crew.lane_core.text(row, "lane") != .Some(lane.clone()) || crew.lane_core.text(first, "lane") != .Some(lane.clone())
+        || !crew.lane_core.is(first, "check", "proof") || crew.lane_core.safe_uint(first, "timeoutMs") != .Some(original)
+        || !crew.lane_core.is(result, "status", "unmeasured") || !crew.lane_core.is(result, "reason", "proof-timeout")
+        || crew.lane_core.safe_uint(result, "proofTimeoutMs") != .Some(original)
+        || tests.is_empty() || timed_out.len() != tests.len() { return false }
+    for i in 0..tests.len() {
+        let proven = if tests[i].get_view("proven") is .Some(flag) { flag.as_bool() == .Some(true) } else { false }
+        if !proven || member(tests[i], "file").encode() != member(timed_out[i], "file").encode() || member(tests[i], "title").encode() != member(timed_out[i], "title").encode() { return false }
+    }
+    true
+}
+
+/// A PR step that did not come back green: a red command is `fallback`, anything else its own reason.
+fn why(ran: crew.checks.Run, fallback: str) -> str {
+    if ran.status == "red" || ran.reason.is_empty() { fallback.clone() } else { ran.reason.clone() }
+}
+
+fn not_opened(reason: str) -> Refusal {
+    refusal("finish-publish", "the pull request did not open: $reason")
+}
+
+/// A name Git itself accepts as a branch, so it can never be read as an option.
+fn branch_name(at: crew.publish.Checkout, name: str)
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } fails { Refusal } {
+    let safe = !name.is_empty() && !name.starts_with("-")
+    for i in 0..name.len() {
+        if name.byte(i) <= 32 || name.byte(i) == 127 { safe = false }
+    }
+    if !safe { fail not_opened("invalid-input") }
+    let checked = crew.publish.git(at, ["check-ref-format", "refs/heads/$name"])
+    if checked.status != "green" { fail not_opened(if checked.status == "red" { "invalid-input" } else { checked.reason.clone() }) }
+}
+
+fn remote_head(at: crew.publish.Checkout, ref: str) -> Option<str>
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let listed = crew.publish.git(at, ["ls-remote", "--heads", "origin", ref.clone()])
+    if listed.status != "green" { return .None }
+    for line in listed.stdout.split("\n") {
+        if line.is_empty() { continue }
+        let parts = line.split("\t")
+        return if parts.len() > 1 && parts[1] == ref { .Some(parts[0].clone()) } else { .None }
+    }
+    .Some("")
+}
+
+/// `openPullRequest` of `crew/checks.mjs`: pushes the lane branch, never forced, and opens its PR or
+/// takes the one already open. Every claim is read back.
+fn open_pull_request(at: crew.publish.Checkout, title: str, body: str) -> crew.publish.Pr
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } fails { Refusal } {
+    if at.cwd.is_empty() || title.trim().is_empty() || title.contains("\n") || title.contains("\r") || title.contains("\0") || at.branch == at.base {
+        fail not_opened("invalid-input")
+    }
+    branch_name(at, at.branch)?
+    branch_name(at, at.base)?
+    let head = crew.publish.git(at, ["rev-parse", "HEAD"])
+    let current = crew.publish.git(at, ["symbolic-ref", "--short", "HEAD"])
+    if head.status != "green" { fail not_opened(why(head, "push-unmeasured")) }
+    if current.status != "green" { fail not_opened(why(current, "push-unmeasured")) }
+    if current.stdout.trim() != at.branch { fail not_opened("invalid-input") }
+    let sha = head.stdout.trim().clone()
+    let .Some(existing) = crew.publish.open_prs(at) else { fail not_opened("pr-unmeasured") }
+    if existing.len() > 1 || (existing.len() == 1 && existing[0].1 != at.base) { fail not_opened("pr-unmeasured") }
+    let ref = "refs/heads/${at.branch}"
+    let remote = remote_head(at, ref)
+    if remote != .Some(sha.clone()) {
+        let _ = crew.publish.git(at, ["push", "origin", "HEAD:$ref"])
+        remote = remote_head(at, ref)
+    }
+    if remote != .Some(sha.clone()) { fail not_opened("push-unmeasured") }
+    if existing.len() == 1 {
+        let number = "${existing[0].0.number}"
+        let edited = crew.publish.gh(at, ["pr", "edit", number.clone(), "--body", body.clone()])
+        if edited.status != "green" { fail not_opened(why(edited, "pr-unmeasured")) }
+        let viewed = crew.publish.gh(at, ["pr", "view", number.clone(), "--json", "body"])
+        let found: Option<std.json.Value> = if viewed.status == "green" { crew.record_json.parse(viewed.stdout) } else { .None }
+        let .Some(record) = found else { fail not_opened("pr-unmeasured") }
+        if crew.lane_core.text(record, "body") != .Some(body.clone()) { fail not_opened("pr-unmeasured") }
+        return crew.publish.Pr { number: existing[0].0.number, url: existing[0].0.url.clone() }
+    }
+    let _ = crew.publish.gh(at, ["pr", "create", "--base", at.base.clone(), "--head", at.branch.clone(), "--title", crew.publish.without_issue_tokens(title), "--body", body.clone()])
+    let .Some(confirmed) = crew.publish.open_prs(at) else { fail not_opened("pr-unmeasured") }
+    if confirmed.len() != 1 || confirmed[0].1 != at.base { fail not_opened("pr-unmeasured") }
+    crew.publish.Pr { number: confirmed[0].0.number, url: confirmed[0].0.url.clone() }
+}
+
+/// The first `limit` code points of `text`.
+fn prefix(text: str, limit: u64) -> str {
+    let end: u64 = 0
+    let count: u64 = 0
+    while end < text.len() && count < limit {
+        end += 1
+        while end < text.len() && !text.is_char_boundary(end) { end += 1 }
+        count += 1
+    }
+    text[0..end].clone()
+}
+
+fn points(text: str) -> u64 {
+    let count: u64 = 0
+    for i in 0..text.len() {
+        if text.is_char_boundary(i) { count += 1 }
+    }
+    count
+}
+
+fn blocks(parts: Vec<str>) -> str {
+    std.text.join(parts.filter { part => !part.is_empty() }, "\n\n")
+}
+
+/// `composeLanePrBody` of `crew/checks.mjs`: issue numbers appear only on the trailer lines.
+fn pr_body(body: str, closes: str, builder_notes: std.json.Value) -> str {
+    let prose = crew.publish.without_issue_tokens(body)
+    let .Some(text) = crew.lane_core.non_empty(builder_notes, "text") else { return blocks([prose, closes.clone()].to_vec()) }
+    let heading = "## Builder notes"
+    let notes = crew.publish.without_issue_tokens(text)
+    let used = points(blocks([prose.clone(), heading.clone(), closes.clone()].to_vec())) + 2
+    let room: u64 = if used < 65536 { 65536 - used } else { 0 }
+    let limit: u64 = 1500
+    if points(notes) <= (if limit < room { limit } else { room }) {
+        return blocks([prose, blocks([heading.clone(), notes].to_vec()), closes.clone()].to_vec())
+    }
+    let file = crew.lane_core.text(builder_notes, "file") ?? "undefined"
+    let cut = crew.publish.without_issue_tokens("Builder notes were cut. Full notes: `$file`.")
+    let taken = points(cut) + 2
+    let left: u64 = if room > taken { room - taken } else { 0 }
+    let start = prefix(notes, if limit < left { limit } else { left })
+    // The full notes are searched even when the budget cuts through a fence.
+    let fence: Option<u64> = .None
+    for i in 0..notes.len() {
+        if notes.is_char_boundary(i) && i + 3 <= notes.len() && notes.is_char_boundary(i + 3) && (notes[i..i + 3] == "```" || notes[i..i + 3] == "~~~") {
+            fence = .Some(i)
+            break
+        }
+    }
+    if fence is .Some(at) {
+        let keep: u64 = 0
+        for i in 0..at + 1 {
+            if i < notes.len() && (notes.byte(i) == '\n' || notes.byte(i) == '\r') { keep = i + 1 }
+        }
+        if keep < start.len() { start = start[0..keep].clone() }
+    }
+    blocks([prose, blocks([heading.clone(), start, cut].to_vec()), closes.clone()].to_vec())
+}
+
+fn trailers(spec: std.json.Value) -> str fails { Refusal } {
+    let closes = member(spec, "closes")
+    if closes.is_null() { return "" }
+    if crew.record_json.list(closes).is_none() { fail not_opened("invalid-input") }
+    let seen: Vec<i64> = []
+    let lines: Vec<str> = []
+    for one in crew.seat_value.items(closes) {
+        let .Some(number) = crew.record_json.integer(one) else { fail not_opened("invalid-input") }
+        if number <= 0 { fail not_opened("invalid-input") }
+        if seen.contains(number) { continue }
+        seen.push(number)
+        lines.push("Closes: #$number")
+    }
+    std.text.join(lines, "\n")
+}
+
+/// `--accept`: publishes the PR a ready finish pass measured.
+fn accept(root: str, lane: str, notes_file: Option<str>)
+needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.ProcSys, std.sys.Process, std.sys.Clock, std.sys.Signals, crew.run_pid.ProbeIo, crew.run_died.WriteIo } fails { Refusal } {
+    let current = load(root, lane)?
+    require_project(current)?
+    let loaded = record_end(current)?
+    let seen = activity(loaded, true, false)?
+    let rows = loaded.rows.clone()
+    let published = false
+    let stop: Option<u64> = .None
+    for i in 0..rows.len() {
+        if crew.lane_core.is(rows[i], "event", "pr") { published = true }
+        if crew.lane_core.is(rows[i], "event", "verdict") && crew.lane_core.is(rows[i], "status", "stopped") { stop = .Some(i) }
+    }
+    if published && !seen.active {
+        fail refusal("finish-published", "lane $lane already has a recorded PR; close the PR before discarding the lane or fix the branch by hand")
+    }
+    if seen.active { fail refusal("finish-running", "lane $lane has an open run and run.pid did not prove it dead") }
+    let not_ready = refusal("finish-not-ready", "lane $lane's last run did not end finish-ready")
+    let .Some(ready_at) = seen.ready else { fail not_ready }
+    if stop is .Some(s) && s > ready_at { fail not_ready }
+    for i in ready_at + 1..rows.len() {
+        if crew.lane_core.is(rows[i], "event", "stage-start") { fail not_ready }
+    }
+    for i in ready_at + 1..rows.len() {
+        let row = rows[i].clone()
+        if !crew.lane_core.is(row, "event", "finish-decision") { continue }
+        if row.get_view("launchedAt") is .Some(value) && !((value.as_f64() ?? 0.0) > ready_at.to_f64()) { continue }
+        fail refusal("finish-decided", "lane $lane already has a decision on this finish run")
+    }
+    if loaded.spec.get_view("onboarded").is_some() { verify_checks(loaded, ready_at)? }
+    let claim = claim_decision(loaded, ready_at)?
+    errdefer crew.run_died.remove_quiet(claim)
+    let notes: Option<str> = .None
+    if notes_file is .Some(file) {
+        notes = .Some(read(file, "the notes file $file")?)
+    }
+    require_unchanged(loaded, "claiming its decision")?
+    require_worktree(loaded.spec)?
+    let ready = rows[ready_at].clone()
+    let subject = crew.lane_core.text(ready, "subject")
+    let measured = crew.lane_core.text(ready, "body")
+    let .Some(title) = subject else { fail refusal("finish-not-ready", "lane $lane's finish-ready row carries no measured subject and body") }
+    let .Some(found_body) = measured else { fail refusal("finish-not-ready", "lane $lane's finish-ready row carries no measured subject and body") }
+    let body = found_body.clone()
+    if notes is .Some(text) { body.push("\n\n## Operator notes\n\n$text") }
+    let at = crew.publish.Checkout {
+        cwd: crew.lane_core.text(loaded.spec, "cwd") ?? "", task_dir: loaded.task.clone(),
+        branch: crew.lane_core.text(loaded.spec, "branch") ?? "", base: crew.lane_core.text(loaded.spec, "base") ?? "",
+        command_ms: 60000,
+    }
+    let want = crew.lane_core.text(ready, "head")
+    let head = crew.publish.git(at, ["rev-parse", "HEAD"])
+    let measured_head: Option<str> = want.map({ move h => "$h" })
+    if head.status != "green" || Option.Some(head.stdout.trim().clone()) != measured_head {
+        fail refusal("finish-head-moved", "lane $lane's checkout is not measured at the finish run's head ${measured_head ?? "undefined"}; nothing was published")
+    }
+    let composed = pr_body(body, trailers(loaded.spec)?, member(ready, "builderNotes"))
+    at.command_ms = 120000
+    let pr = open_pull_request(at, title.clone(), composed)?
+    at.command_ms = 60000
+    let edited = crew.publish.gh(at, ["pr", "edit", "${pr.number}", "--title", crew.publish.without_issue_tokens(title), "--body", composed.clone()])
+    if edited.status != "green" {
+        let reason = if edited.reason.is_empty() { "unmeasured" } else { edited.reason.clone() }
+        fail refusal("finish-publish", "the pull request ${pr.number} (${pr.url}) is open but could not be updated with the measured text, and is not recorded: $reason")
+    }
+    let object = crew.record_json.object([
+        ("number", std.json.Value.from_u64(pr.number)), ("url", string(pr.url)), ("state", string("OPEN")),
+        ("headRefName", string(at.branch)), ("baseRefName", string(at.base)),
+    ].to_vec())
+    let row = std.json.object()
+    row.push("event", string("pr"))
+    row.push("lane", string(lane))
+    row.push("stage", string("publish"))
+    row.push("at", std.json.Value.from_i64(crew.run_died.WriteIo.now_ms()))
+    row.push("pr", object.clone())
+    append(loaded.journal, std.json.ObjectBuilder.finish(move row), "the pull request")?
+    append_decision(loaded, "accept", notes)?
+    if crew.lane_core.text(loaded.spec, "wave") is .Some(wave) {
+        if crew.publish.apply_wave_label(at, pr, wave.clone()) is .Some(fields) {
+            let failed = std.json.object()
+            failed.push("event", string("wave-label-failed"))
+            failed.push("lane", string(lane))
+            failed.push("stage", string("publish"))
+            failed.push("at", std.json.Value.from_i64(crew.run_died.WriteIo.now_ms()))
+            let named = crew.record_json.object(fields.clone())
+            for (key, value) in fields { failed.push(key, value) }
+            failed.push("pr", std.json.Value.from_u64(pr.number))
+            let line = "${std.json.ObjectBuilder.finish(move failed).encode()}\n"
+            if crew.run_died.WriteIo.append(loaded.journal, line, true) is .Some(code) {
+                let label = crew.lane_core.text(named, "label") ?? ""
+                let operation = crew.lane_core.text(named, "operation") ?? ""
+                let reason = crew.lane_core.text(named, "reason") ?? ""
+                say("crew finish: lane=$lane label $label failed at $operation: $reason; not recorded in the journal: $code")
+            }
+        }
+    }
+    let parent = std.path.parent_view(root).map({ move p => "$p" }) ?? "/"
+    crew.run_end_command.run(crew.run_end_command.Ended {
+        lane: lane.clone(), cwd: at.cwd.clone(), journal: loaded.journal.clone(), ending: "pr", payload: pr.url.clone(),
+    }, parent, crew.run_end_command.TIMEOUT_MS)
+    say("crew finish: lane=$lane published ${pr.url}")
+}
+
+// ---- --return ----
+
+const FINISH_REVIEW_ROUNDS: u64 = 3
+const MAX_OUTWARD_CHECKS: u64 = 5
+
+fn event(row: std.json.Value, name: str) -> bool {
+    crew.lane_core.is(row, "event", name)
+}
+
+fn started(row: std.json.Value, stages: Vec<str>) -> bool {
+    event(row, "stage-start") && stages.contains(crew.lane_core.text(row, "stage") ?? "")
+}
+
+fn stop_row(row: std.json.Value) -> bool {
+    event(row, "verdict") && crew.lane_core.is(row, "status", "stopped")
+}
+
+fn boundary_stop(row: std.json.Value) -> bool {
+    stop_row(row) && !crew.lane_core.is(row, "reason", "paused")
+}
+
+fn build_evidence(row: std.json.Value) -> bool {
+    crew.lane_core.is(row, "role", "builder") || started(row, ["build", "conflict", "review", "suite", "commit"].to_vec())
+}
+
+fn last_stage(rows: Vec<std.json.Value>, before: u64) -> Option<str> {
+    let out: Option<str> = .None
+    for i in 0..before {
+        if event(rows[i], "stage-start") { out = .Some(crew.lane_core.text(rows[i], "stage") ?? "") }
+    }
+    out
+}
+
+fn last_stop(rows: Vec<std.json.Value>, before: u64) -> Option<u64> {
+    let out: Option<u64> = .None
+    for i in 0..before {
+        if stop_row(rows[i]) { out = .Some(i) }
+    }
+    out
+}
+
+fn count_of(rows: Vec<std.json.Value>, key: str) -> Option<u64> {
+    if rows.len() == 0 { return .None }
+    crew.lane_core.safe_uint(rows[0], key)
+}
+
+fn green_stage(row: std.json.Value, stage: str) -> bool {
+    event(row, "stage-end") && crew.lane_core.is(row, "stage", stage) && crew.lane_core.is(member(row, "outcome"), "status", "green")
+}
+
+/// Verdicts or reviewer assignments from `from` up to `to`, whichever is more.
+fn review_count(rows: Vec<std.json.Value>, from: u64, to: u64) -> u64 {
+    let verdicts: u64 = 0
+    let rounds: Vec<str> = []
+    for i in from..to {
+        let row = rows[i].clone()
+        if member(row, "counted").as_bool() == .Some(false) { continue }
+        if event(row, "verdict") && crew.lane_core.is(row, "status", "reviewed") && !crew.lane_core.is(row, "role", "tech-lead") { verdicts += 1 }
+        if event(row, "envelope") && crew.lane_core.is(row, "role", "reviewer") {
+            let round = crew.lane_core.text(member(row, "reviewAssignment"), "roundId") ?? crew.lane_core.text(row, "id") ?? "row $i"
+            if !rounds.contains(round) { rounds.push(round.clone()) }
+        }
+    }
+    std.num.max(verdicts, rounds.len())
+}
+
+fn task_names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { Refusal } {
+    let out: Vec<str> = []
+    try {
+        for entry in std.sys.Fs.list(dir)? { out.push(entry.name.clone()) }
+    } catch {
+        std.sys.IoError { kind, .. } => { fail refusal("finish-unreadable", "cannot read $dir: ${crew.journal.error_code(kind)}") },
+    }
+    out
+}
+
+/// The `n` of a `<role>-<n>.json` return.
+fn return_number(name: str, role: str) -> Option<u64> {
+    let prefix = "$role-"
+    if !name.starts_with(prefix) || !name.ends_with(".json") || name.len() <= prefix.len() + 5 { return .None }
+    decimal(name[prefix.len()..name.len() - 5].clone())
+}
+
+fn decimal(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > 15 { return .None }
+    let n: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < 48u8 || c > 57u8 { return .None }
+        n = n * 10 + (c - 48u8).to_u64()
+    }
+    .Some(n)
+}
+
+/// The turn an ID or a return file name carries, with its role.
+fn issued(value: str) -> Option<(str, u64)> {
+    let parts = value.split(".")
+    let roles = ["planner", "builder", "reviewer", "tech-lead", "lead"].to_vec()
+    for i in 1..parts.len() {
+        if i + 1 < parts.len() && roles.contains(parts[i]) && decimal(parts[i + 1].clone()) is .Some(n) {
+            if n > 0 { return .Some((parts[i].clone(), n)) }
+            return .None
+        }
+    }
+    for role in roles {
+        if return_number(value, role) is .Some(n) && n > 0 { return .Some((role.clone(), n)) }
+    }
+    .None
+}
+
+fn checker_id(id: str) -> bool {
+    let parts = id.split(".")
+    parts.len() >= 3 && parts[parts.len() - 2] == "reviewer" && !parts[parts.len() - 1].starts_with("0") && decimal(parts[parts.len() - 1].clone()).is_some()
+}
+
+struct Turns {
+    offset: u64
+    planner: u64
+    checks: u64
+}
+
+fn note(mut turns: Turns, value: str) {
+    if issued(value) is .Some((role, n)) {
+        turns.offset = std.num.max(turns.offset, n)
+        if role == "planner" { turns.planner = std.num.max(turns.planner, n) }
+    }
+}
+
+/// Repairs repeat envelope rows; issued IDs and files also survive a missing journal write.
+fn issued_turns(task: str, rows: Vec<std.json.Value>) -> Turns needs { std.sys.Fs } fails { Refusal } {
+    let turns = Turns { offset: 0, planner: 0, checks: 0 }
+    for row in rows {
+        if event(row, "envelope") { turns.offset += 1 }
+    }
+    let checks: Vec<str> = []
+    for row in rows {
+        note(mut turns, crew.lane_core.text(row, "id") ?? crew.lane_core.text(member(row, "parsed"), "id") ?? "")
+        let marked: Vec<str> = []
+        if member(row, "outwardCheck").as_bool() == .Some(true) {
+            marked.push(crew.lane_core.text(row, "id") ?? "")
+        } else if event(row, "stage-end") && (crew.lane_core.is(row, "stage", "outward-check") || crew.lane_core.is(row, "stage", "outward-rerun")) {
+            for check in crew.seat_value.items(member(member(row, "outcome"), "checks")) {
+                marked.push(crew.lane_core.text(check, "turnId") ?? "")
+            }
+        }
+        for id in marked {
+            if checker_id(id) {
+                if !checks.contains(id) { checks.push(id.clone()) }
+                note(mut turns, id)
+            }
+        }
+    }
+    for name in task_names(task)? { note(mut turns, name) }
+    for role in ["lead", "planner", "builder", "reviewer", "tech-lead"] {
+        let dir = std.path.join(std.path.join(task, "lean"), role)
+        if !there(dir) { continue }
+        for name in task_names(dir)? {
+            note(mut turns, name)
+            if role != "reviewer" || !name.ends_with(".jsonl") || !checker_id(name[0..name.len() - 6].clone()) { continue }
+            // A damaged header might have issued a checker, so it is charged.
+            let charged = try {
+                let header = std.json.Value.parse(crew.lane_core.read_lossy(std.path.join(dir, name))?.split("\n")[0].clone())?
+                !(crew.lane_core.is(header, "type", "prompt") && crew.lane_core.text(header, "text").is_some() && member(header, "outwardCheck").as_bool() != .Some(true))
+            } catch {
+                std.sys.IoError { .. } => true,
+                std.json.Bad { .. } => true,
+            }
+            let id = name[0..name.len() - 6].clone()
+            if charged && !checks.contains(id) { checks.push(id) }
+        }
+    }
+    turns.checks = std.num.min(MAX_OUTWARD_CHECKS, checks.len())
+    turns
+}
+
+fn archived() -> crew.seat_protocol.Options {
+    crew.seat_protocol.Options { archived: true, prior: std.json.Value.Null, outward_review: false, outward_ids: .None }
+}
+
+/// The members of a finish spec its plan supplies.
+struct Plan {
+    members: Vec<(str, std.json.Value)>
+}
+
+fn plan_members(details: std.json.Value, summary: Option<str>) -> Plan {
+    let out = Plan { members: [] }
+    if details.get_view("plan_path") is .Some(path) { out.members.push(("planPath", path.to_owned())) }
+    if details.get_view("subject") is .Some(subject) { out.members.push(("subject", subject.to_owned())) }
+    out.members.push(("filesInScope", member(details, "files_in_scope")))
+    let tests = member(details, "tests")
+    let no_plan = if details.get_view("plan_path") is .Some(path) { path.is_null() } else { false }
+    let required = !no_plan && (!tests.is_array() || tests.len() > 0)
+    out.members.push(("testsRequired", std.json.Value.Bool { value: required }))
+    if summary is .Some(text) && !text.is_empty() { out.members.push(("planSummary", string(text))) }
+    out
+}
+
+/// A hand-finished lane with no usable plan.
+fn no_plan() -> Plan {
+    plan_members(crew.record_json.object([("plan_path", std.json.Value.Null)].to_vec()), .None)
+}
+
+fn planner_number(row: std.json.Value) -> Option<u64> {
+    let id = crew.lane_core.text(row, "id") ?? crew.lane_core.text(member(row, "parsed"), "id") ?? ""
+    let parts = id.split(".")
+    if parts.len() < 3 || parts[parts.len() - 2] != "planner" { return .None }
+    decimal(parts[parts.len() - 1].clone())
+}
+
+fn accepted_planner(row: std.json.Value) -> bool {
+    let parsed = member(row, "parsed")
+    let defects = member(row, "defects")
+    defects.is_array() && defects.len() == 0 && !crew.published_points.truthy(row.get_view("error").map({ move v => v.to_owned() }))
+        && crew.lane_core.is(parsed, "status", "done")
+}
+
+fn plan_for(lane: Loaded) -> Plan needs { std.sys.Fs } fails { Refusal } {
+    let name = lane.lane.clone()
+    let names = task_names(lane.task)?
+    let recorded: u64 = 0
+    let accepted: Vec<u64> = []
+    let mentioned: Vec<u64> = []
+    for row in lane.rows {
+        if !event(row, "envelope") || !crew.lane_core.is(row, "role", "planner") { continue }
+        recorded += 1
+        if planner_number(row) is .Some(n) {
+            mentioned.push(n)
+            if accepted_planner(row) { accepted.push(n) }
+        }
+    }
+    let files: Vec<u64> = []
+    for file in names {
+        if return_number(file, "planner") is .Some(n) && n > 0 { files.push(n) }
+    }
+    if lane.recorded_tier == "mechanical" && files.len() == 0 && recorded == 0 {
+        let builder: std.json.Value = .Null
+        for row in lane.rows {
+            let parsed = member(row, "parsed")
+            let defects = member(row, "defects")
+            if event(row, "envelope") && crew.lane_core.is(row, "role", "builder") && !crew.lane_core.is(row, "stage", "conflict")
+                && defects.is_array() && defects.len() == 0 && !crew.published_points.truthy(row.get_view("error").map({ move v => v.to_owned() }))
+                && crew.lane_core.is(parsed, "status", "done") && crew.lane_core.text(parsed, "id") == crew.lane_core.text(row, "id")
+                && crew.lane_core.non_empty(member(parsed, "details"), "subject").is_some() {
+                builder = parsed
+            }
+        }
+        if builder.is_null() { fail refusal("finish-premise", "lane $name has no builder subject") }
+        let subject = member(member(builder, "details"), "subject")
+        return Plan { members: [("planPath", std.json.Value.Null), ("subject", subject), ("filesInScope", std.json.Value.Null),
+            ("testsRequired", std.json.Value.Bool { value: false })].to_vec() }
+    }
+    if files.len() == 0 { fail refusal("finish-premise", "lane $name has no planner return") }
+    files.sort()
+    let i = files.len()
+    while i > 0 {
+        i -= 1
+        let n = files[i]
+        // A file the journal records as refused is never read: it may not even be JSON.
+        if recorded > 0 && mentioned.contains(n) && !accepted.contains(n) { continue }
+        let path = std.path.join(lane.task, "planner-$n.json")
+        let source = read(path, "the planner return $path")?
+        let value: std.json.Value = try { std.json.Value.parse(source)? } catch {
+            std.json.Bad { .. } => { fail refusal("finish-unreadable", "cannot read the planner return $path: invalid JSON") },
+        }
+        let checked = crew.seat_protocol.validate("planner", value, archived())
+        if checked.defects.len() > 0 || !crew.lane_core.is(checked.envelope, "status", "done") { continue }
+        if accepted.contains(n) {
+            return plan_members(member(checked.envelope, "details"), crew.lane_core.text(checked.envelope, "summary"))
+        }
+        if !mentioned.contains(n) {
+            fail refusal("finish-premise", "the planner return planner-$n.json has no journal row, so whether it was accepted is unknown")
+        }
+    }
+    fail refusal("finish-premise", "lane $name has no accepted planner return")
+}
+
+/// What a planning attempt that never built reopens: the `planning` member and its turn offset.
+struct Planning {
+    value: std.json.Value
+    plan: std.json.Value
+    offset: u64
+}
+
+fn planning_return(lane: Loaded, stop: std.json.Value, stop_at: u64) -> Option<Planning> needs { std.sys.Fs } fails { Refusal } {
+    let rows = lane.rows.clone()
+    for i in 0..stop_at {
+        if build_evidence(rows[i]) { return .None }
+    }
+    for name in task_names(lane.task)? {
+        if return_number(name, "builder").is_some() { return .None }
+    }
+    let sessions = std.path.join(std.path.join(lane.task, "lean"), "builder")
+    if there(sessions) && task_names(sessions)?.len() > 0 { return .None }
+    let plan_at: Option<u64> = .None
+    for i in 0..stop_at {
+        if started(rows[i], ["plan", "replan"].to_vec()) { plan_at = .Some(i) }
+    }
+    if plan_at is .None && !crew.lane_core.is(stop, "stage", "plan") { return .None }
+    let latest = last_stage(rows, stop_at) ?? ""
+    let stopped_in = crew.lane_core.text(stop, "stage") ?? latest.clone()
+    if !["plan", "replan", "lead"].to_vec().contains(stopped_in) {
+        // A planning continuation can stop on its initial fetch or rebase before it has a build.
+        if !["fetch", "rebase"].to_vec().contains(stopped_in) { return .None }
+        let was = try {
+            let value = std.json.Value.parse(crew.lane_core.read_lossy(std.path.join(lane.task, "finish.json"))?)?
+            crew.published_points.truthy(.Some(member(member(value, "finish"), "planning")))
+        } catch {
+            std.sys.IoError { .. } => false,
+            std.json.Bad { .. } => false,
+        }
+        if !was { return .None }
+    }
+    let turns = issued_turns(lane.task, rows)?
+    let n = turns.planner
+    let recorded: std.json.Value = .Null
+    let recorded_at: u64 = 0
+    for i in 0..stop_at {
+        let row = rows[i].clone()
+        if event(row, "envelope") && crew.lane_core.is(row, "role", "planner") && (crew.lane_core.text(row, "id") ?? "").ends_with(".planner.$n") {
+            recorded = row
+            recorded_at = i
+        }
+    }
+    let return_path: std.json.Value = .Null
+    let parsed: std.json.Value = .Null
+    let error: std.json.Value = .Null
+    if n > 0 {
+        let path = std.path.join(lane.task, "planner-$n.json")
+        return_path = string(path)
+        try {
+            parsed = std.json.Value.parse(crew.lane_core.read_lossy(path)?)?
+        } catch {
+            std.sys.IoError { kind, .. } => { error = string(crew.journal.error_code(kind)) },
+            std.json.Bad { .. } => { error = string("invalid JSON") },
+        }
+    }
+    let checked = crew.seat_protocol.validate("planner", parsed, archived())
+    let accepted = !recorded.is_null() && recorded_at >= (plan_at ?? 0) && accepted_planner(recorded)
+        && crew.lane_core.text(parsed, "id") == crew.lane_core.text(recorded, "id") && checked.defects.len() == 0
+        && crew.lane_core.is(parsed, "status", "done") && member(recorded, "parsed").encode() == parsed.encode()
+    let lead = crew.lane_core.is(stop, "reason", "lead-escalated") || crew.lane_core.is(stop, "stage", "lead") || latest == "lead"
+    let defects: std.json.Value = member(recorded, "defects")
+    if defects.is_null() {
+        let listed: Vec<str> = []
+        for one in checked.defects { listed.push((string(one)).encode()) }
+        defects = std.json.Value.parse("[${std.text.join(listed, ",")}]") catch { std.json.Bad { .. } => std.json.Value.Null }
+    }
+    if error.is_null() && !member(recorded, "error").is_null() { error = member(recorded, "error") }
+    let planner = crew.record_json.object([("returnPath", return_path), ("parsed", parsed.clone()), ("defects", defects), ("error", error)].to_vec())
+    let value = crew.record_json.object([
+        ("entry", string(if accepted && lead { "lead" } else { "planner" })), ("plan", if accepted { parsed.clone() } else { std.json.Value.Null }),
+        ("planner", planner), ("observation", member(stop, "observation")),
+    ].to_vec())
+    let plan: std.json.Value = if accepted { parsed } else { .Null }
+    .Some(Planning { value, plan, offset: turns.offset })
+}
+
+/// What a finish spec is made from, beyond the lane.
+struct Pass {
+    stop: std.json.Value
+    before: u64
+    plan: Plan
+    start: u64
+    carry_reviewer: bool
+}
+
+struct Spec {
+    members: Vec<(str, std.json.Value)>
+    dropped: u64
+}
+
+fn finish_for(lane: Loaded, pass: Pass) -> Spec needs { std.sys.Fs } fails { Refusal } {
+    let rows = lane.rows.clone()
+    let turns = issued_turns(lane.task, rows)?
+    let rulings: std.json.Value = .Null
+    let snapshot: std.json.Value = .Null
+    for i in 0..pass.before {
+        let row = rows[i].clone()
+        if event(row, "lead-rulings") { rulings = member(row, "rulings") }
+        let verdict = crew.lane_core.text(row, "verdict") ?? ""
+        let reviewer = row.get_view("role").is_none() || crew.lane_core.is(row, "role", "reviewer")
+        if pass.carry_reviewer && event(row, "verdict") && crew.lane_core.is(row, "status", "reviewed") && reviewer
+            && (verdict == "pass" || verdict == "changes-needed") && row.get_view("reviewerSnapshot").is_some() {
+            snapshot = member(row, "reviewerSnapshot")
+        }
+    }
+    let judge = crew.lane_core.text(lane.spec, "tier") == .Some("judge")
+    let published = crew.lane_core.is(pass.stop, "reason", "published-rebase")
+    let carried = try { crew.published_points.carried(rows, pass.before, judge, pass.start, published)? } catch {
+        crew.published_points.Refused { message } => { fail refusal("finish-unreadable", message) },
+    }
+    let out = Spec { members: [], dropped: carried.dropped }
+    for (key, value) in pass.plan.members { out.members.push((key.clone(), value.clone())) }
+    out.members.push(("stop", crew.record_json.object([("reason", member(pass.stop, "reason")), ("observation", member(pass.stop, "observation"))].to_vec())))
+    let snapped = false
+    let base = crew.lane_core.text(snapshot, "base") ?? ""
+    let tree = crew.lane_core.text(snapshot, "tree") ?? ""
+    let valid = crew.published_points.valid_oid(base) && crew.published_points.valid_oid(tree)
+    for (key, value) in carried.members {
+        if !snapped && valid && key != "findings" && key != "findingsRole" {
+            out.members.push(("reviewerSnapshot", crew.record_json.object([("base", string(base)), ("tree", string(tree))].to_vec())))
+            snapped = true
+        }
+        out.members.push((key.clone(), value.clone()))
+    }
+    if !snapped && valid { out.members.push(("reviewerSnapshot", crew.record_json.object([("base", string(base)), ("tree", string(tree))].to_vec()))) }
+    if rulings.is_array() && rulings.len() > 0 { out.members.push(("rulings", rulings)) }
+    if member(lane.spec, "laneOverlapStop").as_bool() == .Some(true) {
+        let pairs: Vec<str> = []
+        for i in 0..rows.len() {
+            let row = rows[i].clone()
+            if (i < pass.before || crew.lane_core.safe_uint(row, "stopAt") == .Some(pass.before)) && event(row, "lane-overlap-decision")
+                && crew.lane_core.is(row, "choice", "accept") {
+                for pair in crew.seat_value.items(member(row, "pairs")) { pairs.push(pair.encode()) }
+            }
+        }
+        if pairs.len() > 0 {
+            let value: std.json.Value = std.json.Value.parse("[${std.text.join(pairs, ",")}]") catch { std.json.Bad { .. } => std.json.Value.Null }
+            out.members.push(("overlapAccepted", value))
+        }
+    }
+    out.members.push(("turnOffset", std.json.Value.from_u64(turns.offset)))
+    out.members.push(("checksSpent", std.json.Value.from_u64(turns.checks)))
+    out
+}
+
+/// What to run: a finish spec, or a paused run's own spec and environment.
+struct Launch {
+    finish: std.json.Value
+    resume: Option<std.json.Value> = .None
+    claim: str
+    decision: Option<str> = .None
+    /// The dead run's `run.pid` record, put back when the launch fails.
+    recovery: str = ""
+    dropped: u64 = 0
+}
+
+fn write_to(path: str, text: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        std.sys.write_text(path, text)?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some(crew.journal.error_code(kind)),
+    }
+}
+
+/// The environment of a resumed run: this one without what redirects Git, and both pathspec modes off.
+fn resume_env() -> Vec<str> needs { std.sys.Env } {
+    let dropped = ["GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_NAMESPACE",
+        "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_QUARANTINE_PATH", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT", "GIT_SHALLOW_FILE", "GIT_GRAFT_FILE", "GIT_GLOB_PATHSPECS", "GIT_ICASE_PATHSPECS", "CREW_BLOOD_LOOP"].to_vec()
+    let out: Vec<str> = []
+    for (name, value) in std.sys.Env.vars() {
+        if !dropped.contains(name) { out.push("$name=$value") }
+    }
+    out.push("GIT_GLOB_PATHSPECS=0")
+    out.push("GIT_ICASE_PATHSPECS=0")
+    out.push("CREW_BLOOD_LOOP=1")
+    out
+}
+
+fn launch_run(lane: Loaded, run: Launch)
+needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, crew.run_pid.ProbeIo, crew.run_died.WriteIo } fails { Refusal } {
+    let task = lane.task.clone()
+    let spec_path = std.path.join(task, if run.resume.is_some() { "resume.json" } else { "finish.json" })
+    let folder = std.path.join(lane.root, "briefs/started")
+    let id = crew.lane_core.text(lane.spec, "id") ?? ""
+    let log = std.path.join(folder, "$id.run.log")
+    let cwd = crew.lane_core.text(lane.spec, "cwd") ?? ""
+    let claim = run.claim.clone()
+    errdefer crew.run_died.remove_quiet(claim)
+    let document = if run.resume is .Some(own) {
+        own.clone()
+    } else {
+        let shaped = crew.published_points.set_member(lane.spec, "shape", string("finish"))
+        crew.published_points.set_member(shaped, "finish", run.finish.clone())
+    }
+    // Resolved before anything is written: once `run.pid` is gone only a failed start restores it.
+    let program = "node"
+    let entry = ""
+    let env: Option<Vec<str>> = .None
+    try {
+        if run.resume.is_some() {
+            program = "${std.sys.Process.self_path()?}"
+            entry = "lean"
+            env = .Some(resume_env())
+        } else {
+            let .Some(script) = crew.node_script()? else { fail refusal("finish-unreadable", "cannot find the Node loop to launch") }
+            let bin = std.path.parent_view(crew.lane_core.real(script)?).map({ move p => "$p" }) ?? "/"
+            entry = std.path.join(std.path.parent_view(bin).map({ move p => "$p" }) ?? "/", "crew/lean.mjs")
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => { fail refusal("finish-unreadable", "cannot launch lane $id: ${crew.journal.error_code(kind)}") },
+        std.Malformed { .. } => { fail refusal("finish-unreadable", "cannot launch lane $id: this executable's path is unreadable") },
+        Refusal { reason, message } => { fail Refusal { reason, message } },
+    }
+    let run_pid = std.path.join(task, "run.pid")
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.write_text(spec_path, "${crew.record_json.encode(document, 2)}\n")?
+        // Until the child PID is recorded, the stop claim must not prove only the launcher dead.
+        std.sys.write_text(claim, "launch pending\n")?
+        if there(run_pid) { std.sys.Fs.remove(run_pid)? }
+    } catch {
+        std.sys.IoError { kind, .. } => { fail refusal("finish-unreadable", "cannot launch lane $id: ${crew.journal.error_code(kind)}") },
+    }
+    let .Some(pid) = crew.start_host.launch(program, [entry, spec_path.clone()].to_vec(), cwd, log, env) else {
+        if !run.recovery.is_empty() && write_to(run_pid, run.recovery).is_some() { warn_pid() }
+        fail refusal("finish-unreadable", "cannot launch lane $id")
+    }
+    let record = "$pid ${crew.run_died.WriteIo.now_ms()}"
+    if crew.run_pid.ProbeIo.platform() is .Linux {
+        record = match crew.run_pid.current(pid) {
+            .Known { boot, ticks } => "$record linux=$boot:$ticks",
+            _ => "$record linux=unknown",
+        }
+    }
+    // The detached run may already be active, so a claim that cannot take its identity stays.
+    // A rebase's claim says so; `run.pid` does not.
+    let claimed = if member(run.finish, "republish").is_null() { record.clone() } else {
+        let parts = record.split(" ")
+        if parts.len() > 2 { "${parts[0]} ${parts[1]} rebase ${parts[2]}" } else { "$record rebase" }
+    }
+    let _ = write_to(claim, "$claimed\n")
+    if run.decision is .Some(path) { let _ = write_to(path, "$claimed\n") }
+    if write_to(run_pid, "$record\n").is_some() {
+        crew.run_died.remove_quiet(run_pid)
+        warn_pid()
+    }
+    crew.start_host.hold_idle_sleep(pid)
+    let stop = member(run.finish, "stop")
+    let target = member(run.finish, "republish")
+    if target.is_null() {
+        say("crew finish: lane=$id stop=${shown(stop, "reason")} findings=${member(run.finish, "findings").len()} pid=$pid")
+    } else {
+        say("crew finish: lane=$id rebase=${shown(member(target, "pr"), "url")} pid=$pid")
+    }
+    say("  worktree $cwd")
+    say("  log      $log")
+    say("  spec     $spec_path")
+    if run.dropped > 0 {
+        let noun = if run.dropped == 1 { "finding with a malformed ID" } else { "findings with malformed IDs" }
+        say("crew finish: ${run.dropped} $noun ignored")
+    }
+}
+
+fn warn_pid() needs { std.sys.Stdio } {
+    say("crew finish: run pid not recorded; finish, record-pr and closeout cannot prove this run dead")
+}
+
+/// Why the stop claim at `at` was not taken: a claim file that cannot be made names no live run.
+fn claim_refused(lane: Loaded, at: u64, message: str) -> Refusal {
+    let name = lane.lane.clone()
+    let prefix = "could not append to the task journal: "
+    if message.starts_with(prefix) { return refusal("finish-unreadable", "cannot claim lane $name: ${message[prefix.len()..message.len()]}") }
+    let path = std.path.join(lane.task, "finish-$at.claim")
+    refusal("finish-running", "lane $name may still be running; claim $path")
+}
+
+fn stop_claim(lane: Loaded, at: u64) -> str needs { std.sys.Fs, std.sys.Process, crew.run_pid.ProbeIo } fails { Refusal } {
+    let name = lane.lane.clone()
+    try { crew.run_died.claim_stop(lane.task, at, name)? } catch {
+        crew.run_died.Refused { message } => {
+            let why = claim_refused(lane, at, message)
+            fail why
+        },
+    }
+}
+
+fn notes_of(file: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { Refusal } {
+    if file != "-" { return read(file, "the guidance file $file")? }
+    let into = std.bytes.Bytes.new()
+    try {
+        while std.sys.Stdio.read_in(mut into)? > 0 {}
+    } catch {
+        std.sys.IoError { kind, .. } => { fail refusal("finish-unreadable", "cannot read stdin: ${crew.journal.error_code(kind)}") },
+    }
+    if into.len() == 0 { fail refusal("finish-unreadable", "stdin is empty") }
+    std.sys.decode_utf8_lossy(into.view_of().to_vec())
+}
+
+/// Keeps the guidance beside the journal and records the decision, after the run is launched.
+fn record_return(lane: Loaded, notes: str) needs { std.sys.Fs, crew.run_died.WriteIo } fails { Refusal } {
+    let kept: std.json.Value = .Null
+    let failed: std.json.Value = .Null
+    let n: u64 = 1
+    loop {
+        let file = "return-notes-$n.txt"
+        try {
+            crew.onboard_record.create_new(std.path.join(lane.task, file), std.bytes.of_str(notes).view_of())?
+            kept = string(file)
+            break
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .Exists {
+                    n += 1
+                    continue
+                }
+                let code = crew.journal.error_code(kind)
+                failed = crew.record_json.object([("code", string(code)), ("message", string(code))].to_vec())
+                break
+            },
+        }
+    }
+    let row: Vec<(str, std.json.Value)> = [("event", string("finish-decision")), ("lane", string(lane.lane)), ("choice", string("return")),
+        ("at", std.json.Value.from_i64(crew.run_died.WriteIo.now_ms())), ("launchedAt", std.json.Value.from_u64(lane.rows.len())),
+        ("notesSha256", string(crew.readgate.sha256_hex(std.bytes.of_str(notes).view_of()))), ("notesFile", kept)].to_vec()
+    if !failed.is_null() { row.push(("notesError", failed)) }
+    append(lane.journal, crew.record_json.object(row), "the decision")?
+}
+
+fn git_said(cwd: str, task: str, args: Vec<str>) -> Option<str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    git_within(cwd, task, args, 60000)
+}
+
+fn git_within(cwd: str, task: str, args: Vec<str>, ms: u64) -> Option<str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let at = crew.publish.Checkout { cwd: cwd.clone(), task_dir: task.clone(), branch: "", base: "", command_ms: ms }
+    let ran = crew.publish.git(at, args)
+    if ran.status == "green" { .Some(ran.stdout.trim().clone()) } else { .None }
+}
+
+/// The soft reset that returns a committed, unpublished build to its base.
+struct Undo {
+    head: str
+    onto: str
+    committed: str = ""
+}
+
+fn on_branch(lane: Loaded) -> bool
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let cwd = crew.lane_core.text(lane.spec, "cwd") ?? ""
+    let found = git_said(cwd, lane.task, ["symbolic-ref", "--quiet", "--short", "HEAD"].to_vec())
+    found is .Some(name) && crew.lane_core.text(lane.spec, "branch") == .Some(name.clone())
+}
+
+fn undo_of(lane: Loaded, stop_at: u64) -> Option<Undo>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } fails { Refusal } {
+    let rows = lane.rows.clone()
+    let name = lane.lane.clone()
+    let commit: Option<u64> = .None
+    for i in 0..rows.len() {
+        if event(rows[i], "commit") { commit = .Some(i) }
+    }
+    let .Some(at) = commit else { return .None }
+    for i in at + 1..rows.len() {
+        if event(rows[i], "finish-uncommit") || green_stage(rows[i], "uncommit") { return .None }
+    }
+    let head = crew.lane_core.text(rows[at], "head") ?? ""
+    let cwd = crew.lane_core.text(lane.spec, "cwd") ?? ""
+    let now = git_said(cwd, lane.task, ["rev-parse", "HEAD"].to_vec())
+    let rebased: std.json.Value = .Null
+    for i in at + 1..stop_at {
+        if green_stage(rows[i], "rebase") { rebased = member(rows[i], "outcome") }
+    }
+    let undo: Option<Undo> = .None
+    if now is .Some(found) && !head.is_empty() {
+        let moved = crew.lane_core.text(rebased, "head") ?? ""
+        let onto = crew.lane_core.text(rebased, "onto") ?? ""
+        if found == head {
+            undo = .Some(Undo { head: head.clone(), onto: "$head^" })
+        } else if !moved.is_empty() && !onto.is_empty() && found == moved {
+            if git_said(cwd, lane.task, ["rev-parse", "$found^"].to_vec()) != .Some(onto.clone()) {
+                fail refusal("finish-committed", "lane $name's rebased build is not one commit on its rebase base")
+            }
+            undo = .Some(Undo { head: moved.clone(), onto: onto.clone(), committed: head.clone() })
+        }
+    }
+    if undo is .None { fail refusal("finish-committed", "lane $name's committed build is not the checkout HEAD") }
+    let branch = crew.lane_core.text(lane.spec, "branch") ?? "undefined"
+    if !on_branch(lane) { fail refusal("finish-committed", "lane $name's checkout is not on its branch $branch") }
+    if git_said(cwd, lane.task, ["ls-remote", "--heads", "origin", "refs/heads/$branch"].to_vec()) != .Some("") {
+        fail refusal("finish-committed", "lane $name's remote branch exists or could not be checked")
+    }
+    undo
+}
+
+fn has_build(lane: Loaded) -> bool {
+    for row in lane.rows {
+        let defects = member(row, "defects")
+        let parsed = member(row, "parsed")
+        let status = crew.lane_core.text(parsed, "status") ?? ""
+        if event(row, "envelope") && crew.lane_core.is(row, "role", "builder") && defects.is_array() && defects.len() == 0
+            && !crew.published_points.truthy(row.get_view("error").map({ move v => v.to_owned() }))
+            && ["done", "insufficient", "escalate"].to_vec().contains(status)
+            && crew.lane_core.text(parsed, "id") == crew.lane_core.text(row, "id")
+            && crew.seat_protocol.validate("builder", parsed, archived()).defects.len() == 0 {
+            return true
+        }
+    }
+    false
+}
+
+/// A stop's finish pass, or its planning resumed.
+struct Answer {
+    guidance: str
+    rounds: u64
+    recovered: Option<u64>
+    decision: str
+}
+
+fn finish_stopped(lane: Loaded, answer: Answer, helper: str)
+needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.ProcSys, std.sys.Process, std.sys.Clock, std.sys.Signals, crew.run_pid.ProbeIo, crew.run_died.WriteIo } fails { Refusal } {
+    let rows = lane.rows.clone()
+    let name = lane.lane.clone()
+    let _ = activity(lane, false, false)?
+    require_worktree(lane.spec)?
+    let .Some(stop_at) = last_stop(rows, rows.len()) else { fail refusal("finish-premise", "lane $name has not stopped") }
+    let stop = rows[stop_at].clone()
+    // A stop the loop writes after a stage closed carries no stage, so it is the last one started.
+    let stopped_in = last_stage(rows, stop_at) ?? crew.lane_core.text(stop, "stage") ?? ""
+    let planning = planning_return(lane, stop, stop_at)?
+    let built = false
+    for i in 0..stop_at {
+        if build_evidence(rows[i]) { built = true }
+    }
+    let overlap_after = crew.lane_core.is(stop, "reason", "lane-overlap") && built
+    let early = crew.lane_core.is(stop, "stage", "plan") || crew.lane_core.is(stop, "stage", "baseline") || stopped_in == "plan" || stopped_in == "baseline"
+    if planning is .None && !overlap_after && early { fail refusal("finish-premise", "lane $name stopped in the $stopped_in stage, before any build") }
+    let died = crew.lane_core.is(stop, "reason", "run-died")
+    for i in stop_at + 1..rows.len() {
+        if event(rows[i], "stage-start") || event(rows[i], "finish-ready") { fail refusal("finish-running", "lane $name has run again since it stopped") }
+    }
+    for row in rows {
+        if event(row, "pr") { fail refusal("finish-published", "lane $name already has a recorded PR") }
+    }
+    let undo = undo_of(lane, stop_at)?
+    if planning is .None && !has_build(lane) { fail refusal("finish-no-build", "lane $name has no schema-valid builder envelope in its journal") }
+    let start = crew.published_points.review_start(rows, stop_at, answer.recovered ?? stop_at)
+    let plan = if planning is .Some(found) {
+        if found.plan.is_null() {
+            plan_members(crew.record_json.object([("subject", std.json.Value.Null), ("plan_path", std.json.Value.Null)].to_vec()), .None)
+        } else {
+            plan_members(member(found.plan, "details"), crew.lane_core.text(found.plan, "summary"))
+        }
+    } else {
+        plan_for(lane)?
+    }
+    let spec = finish_for(lane, Pass { stop: stop.clone(), before: stop_at, plan, start, carry_reviewer: planning is .None })?
+    let members = spec.members.clone()
+    let value = crew.record_json.object(members)
+    if planning is .Some(found) {
+        value = crew.published_points.set_member(value, "planning", found.value.clone())
+        value = crew.published_points.set_member(value, "turnOffset", std.json.Value.from_u64(found.offset))
+    }
+    value = crew.published_points.set_member(value, "guidance", string(answer.guidance))
+    value = crew.published_points.set_member(value, "priorReviewRounds", std.json.Value.from_u64(answer.rounds))
+    if planning is .None && (died || answer.recovered.is_some()) {
+        value = crew.published_points.set_member(value, "recoveredStopAt", std.json.Value.from_u64(std.num.min(answer.recovered ?? stop_at, stop_at)))
+    }
+    let claim = stop_claim(lane, stop_at)?
+    errdefer crew.run_died.remove_quiet(claim)
+    // A previous claimant may have finished while this call was probing the remote.
+    require_unchanged(lane, "claiming its stop")?
+    require_worktree(lane.spec)?
+    let recovery = ""
+    if died {
+        if !still_dead(lane, stop) { fail refusal("finish-running", "lane $name's run is no longer proven dead") }
+        recovery = read(std.path.join(lane.task, "run.pid"), "run.pid")?
+    }
+    if undo is .Some(back) {
+        let cwd = crew.lane_core.text(lane.spec, "cwd") ?? ""
+        if git_said(cwd, lane.task, ["rev-parse", "HEAD"].to_vec()) != .Some(back.head.clone()) {
+            fail refusal("finish-committed", "lane $name's committed build is not the checkout HEAD")
+        }
+        // The reset moves whichever branch is checked out: another branch must never be reset.
+        if !on_branch(lane) { fail refusal("finish-committed", "lane $name's checkout is not on its branch ${shown(lane.spec, "branch")}") }
+        if git_said(cwd, lane.task, ["reset", "--soft", back.onto.clone()].to_vec()) is .None {
+            fail refusal("finish-committed", "lane $name's committed build could not be reset")
+        }
+        let row: Vec<(str, std.json.Value)> = [("event", string("finish-uncommit")), ("lane", string(name)),
+            ("at", std.json.Value.from_i64(crew.run_died.WriteIo.now_ms())), ("head", string(back.head)), ("onto", string(back.onto))].to_vec()
+        if !back.committed.is_empty() { row.push(("committed", string(back.committed))) }
+        append(lane.journal, crew.record_json.object(row), "finish-uncommit")?
+    }
+    if died { reap_seats(lane.task, helper) }
+    launch_run(lane, Launch { finish: value, claim: claim.clone(), decision: .Some(answer.decision.clone()), recovery, dropped: spec.dropped })?
+}
+
+/// A ready lane goes through another finish pass, on the first pass's spec with new guidance.
+fn return_ready(lane: Loaded, ready_at: u64, file: str)
+needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, crew.run_pid.ProbeIo, crew.run_died.WriteIo } fails { Refusal } {
+    let rows = lane.rows.clone()
+    let name = lane.lane.clone()
+    let stop: std.json.Value = .Null
+    for i in 0..ready_at {
+        if boundary_stop(rows[i]) { stop = rows[i].clone() }
+    }
+    let recovered: Option<u64> = .None
+    try {
+        let previous = member(std.json.Value.parse(crew.lane_core.read_lossy(std.path.join(lane.task, "finish.json"))?)?, "finish")
+        let at = crew.lane_core.safe_uint(previous, "recoveredStopAt")
+        if crew.lane_core.is(member(previous, "stop"), "reason", "run-died") && at is .Some(n) && n <= ready_at {
+            recovered = at
+            // Older finish specs were launched without a journaled death stop.
+            if !crew.lane_core.is(stop, "reason", "run-died") {
+                stop = crew.record_json.object([("reason", string("run-died")), ("observation", member(member(previous, "stop"), "observation"))].to_vec())
+            }
+        }
+    } catch {
+        // Older finishes may have no spec.
+        std.sys.IoError { .. } => { recovered = .None },
+        std.json.Bad { .. } => { recovered = .None },
+    }
+    if stop.is_null() { fail refusal("finish-premise", "lane $name has no stop before its finish-ready row") }
+    let start = crew.published_points.review_start(rows, ready_at, recovered ?? ready_at)
+    let rounds = std.num.max(review_count(rows, start, ready_at), crew.lane_core.safe_uint(rows[ready_at], "reviewRounds") ?? 0)
+    if rounds >= FINISH_REVIEW_ROUNDS { fail refusal("finish-rounds-spent", "lane $name has spent its finish review rounds") }
+    let claim = claim_decision(lane, ready_at)?
+    let launched = false
+    defer drop_unless(claim, launched)
+    let notes = notes_of(file)?
+    require_unchanged(lane, "claiming its decision")?
+    require_worktree(lane.spec)?
+    let plan = plan_for(lane)?
+    let spec = finish_for(lane, Pass { stop, before: ready_at, plan, start, carry_reviewer: true })?
+    let value = crew.record_json.object(spec.members.clone())
+    if recovered is .Some(at) { value = crew.published_points.set_member(value, "recoveredStopAt", std.json.Value.from_u64(at)) }
+    value = crew.published_points.set_member(value, "guidance", string(notes))
+    value = crew.published_points.set_member(value, "priorReviewRounds", std.json.Value.from_u64(rounds))
+    // The ready pass's report no longer describes the lane; it is put back if the launch fails.
+    let report_path = std.path.join(lane.task, "finish-report.json")
+    let report: Option<str> = .None
+    if there(report_path) { report = .Some(read(report_path, "the finish report")?) }
+    try {
+        if report.is_some() { std.sys.Fs.remove(report_path)? }
+    } catch {
+        std.sys.IoError { kind, .. } => { fail refusal("finish-unreadable", "cannot retire the finish report: ${crew.journal.error_code(kind)}") },
+    }
+    try {
+        launch_run(lane, Launch { finish: value, claim: stop_claim(lane, ready_at)?, decision: .Some(claim.clone()), dropped: spec.dropped })?
+    } catch {
+        Refusal { reason, message } => {
+            if report is .Some(text) { let _ = write_to(report_path, text) }
+            fail Refusal { reason, message }
+        },
+    }
+    launched = true
+    record_return(lane, notes)?
+}
+
+/// Every path `now` holds otherwise than `paused` recorded, sorted.
+fn differing(paused: crew.continuation.Checkout, now: crew.continuation.Checkout) -> Vec<str> {
+    let before: std.Map<str, str> = std.Map.new()
+    for one in paused.paths { before.insert(one.path.clone(), one.held.clone()) }
+    let seen: Vec<str> = []
+    let out: Vec<str> = []
+    for one in now.paths {
+        seen.push(one.path.clone())
+        if !before.contains_str(one.path) || (before.get(one.path) ?? "") != one.held { out.push(one.path.clone()) }
+    }
+    for one in paused.paths { if !seen.contains(one.path) { out.push(one.path.clone()) } }
+    out.sort()
+    out
+}
+
+/// The first `PATHS_MAX` of `paths` and how many more there are, or nothing for none.
+fn listed(kind: str, paths: Vec<str>) -> str {
+    if paths.is_empty() { return "" }
+    let text = "; $kind paths: ${std.json.encode(crew.continuation.capped(paths.clone()))}"
+    if paths.len() > crew.continuation.PATHS_MAX { text.push(" and ${paths.len() - crew.continuation.PATHS_MAX} more") }
+    text
+}
+
+/// The paused run goes on from its record: no finish pass, no new round budget.
+fn resume_paused(lane: Loaded, stop_at: u64, notes: str)
+needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.ProcSys, std.sys.Process, std.sys.Clock, std.sys.Signals, crew.run_pid.ProbeIo, crew.run_died.WriteIo } fails { Refusal } {
+    let rows = lane.rows.clone()
+    let name = lane.lane.clone()
+    for i in stop_at + 1..rows.len() {
+        if event(rows[i], "stage-start") || event(rows[i], "finish-ready") { fail refusal("finish-running", "lane $name has run again since it stopped") }
+    }
+    for row in rows {
+        if event(row, "pr") { fail refusal("finish-published", "lane $name already has a recorded PR") }
+    }
+    let cwd = crew.lane_core.text(lane.spec, "cwd") ?? ""
+    let file = crew.lane_core.text(member(rows[stop_at], "observation"), "continuation") ?? ""
+    let parts = file.split("/")
+    let path = std.path.join(lane.task, parts[parts.len() - 1].clone())
+    let record_text = try { crew.continuation.read(path, lane.task, name, cwd)? } catch {
+        crew.continuation.Refused { why, node } => {
+            if node { fail refusal("finish-unreadable", "lane $name was paused by Node; resume it with Node's crew finish $name --return <file>") }
+            fail refusal("finish-unreadable", "cannot read lane $name's pause record: $why")
+        },
+    }
+    let .Some(record) = crew.record_json.parse(record_text) else { fail refusal("finish-unreadable", "cannot read lane $name's pause record: invalid JSON") }
+    let own = member(record, "spec")
+    if own.is_null() {
+        own = try { std.json.Value.parse(read(std.path.join(lane.task, "lean.json"), "the lane spec")?)? } catch {
+            std.json.Bad { .. } => { fail refusal("finish-unreadable", "cannot read lane $name's pause record: invalid lane spec") },
+            Refusal { reason, message } => { fail Refusal { reason, message } },
+        }
+    }
+    if crew.lane_core.text(own, "id") != .Some(name.clone()) || crew.lane_core.text(own, "cwd") != .Some(cwd.clone()) {
+        fail refusal("finish-unreadable", "cannot read lane $name's pause record: it belongs to another lane")
+    }
+    let paused: crew.continuation.Checkout = try { std.json.decode(member(record, "checkout").encode())? } catch {
+        std.json.Bad { .. } => { fail refusal("finish-unreadable", "cannot read lane $name's pause record: it records no checkout") },
+    }
+    require_worktree(lane.spec)?
+    // The resumed run keeps its results and runs its Git steps, so the checkout must be as it paused.
+    if crew.continuation.drift(cwd, paused, 60000) is .Some(found) {
+        let what = if found.unreadable.is_some() { "cannot be read" } else { "changed while it was paused" }
+        let text = "lane $name's checkout $what"
+        if found.moved { text.push(" (branch or HEAD)") }
+        let unreadable: Vec<str> = []
+        if found.unreadable is .Some(named) { unreadable = named.clone() }
+        let changed = found.changed.clone()
+        // `drift` cuts its lists, so the totals come from the checkout itself.
+        if crew.continuation.checkout(cwd, 60000) is .Some(now) {
+            unreadable = now.unreadable.clone()
+            unreadable.sort()
+            changed = differing(paused, now)
+        }
+        let others: Vec<str> = []
+        for one in changed {
+            if !unreadable.contains(one) { others.push(one.clone()) }
+        }
+        text.push(listed("unreadable", unreadable))
+        text.push(listed("changed", others))
+        let head = paused.head.split("\n")
+        let oid = head[0].clone()
+        let ref = if head.len() > 1 { head[1].clone() } else { "undefined" }
+        fail refusal("finish-worktree", "$text. Restore it, on $ref at $oid, and return it again")
+    }
+    let claim = claim_decision(lane, stop_at)?
+    let launched = false
+    defer drop_unless(claim, launched)
+    require_unchanged(lane, "claiming its decision")?
+    let resume = crew.record_json.object([("continuation", string(path)), ("guidance", string(notes))].to_vec())
+    let finish = crew.record_json.object([("stop", crew.record_json.object([("reason", string("paused"))].to_vec())),
+        ("findings", std.json.Value.parse("[]") catch { std.json.Bad { .. } => std.json.Value.Null })].to_vec())
+    let spec = crew.published_points.set_member(own, "resume", resume)
+    launch_run(lane, Launch { finish, resume: .Some(spec), claim: stop_claim(lane, stop_at)?, decision: .Some(claim.clone()) })?
+    launched = true
+    record_return(lane, notes)?
+}
+
+fn first_line(notes: str) -> str {
+    notes.split("\n")[0].trim().clone()
+}
+
+/// How guidance answers an overlap stop: `chain` keeps the stop, `accept` names the merge order.
+struct Overlap {
+    chain: bool
+    guidance: str
+    record: std.json.Value
+}
+
+fn overlap_answer(lane: Loaded, stop_at: u64, notes: str) -> Option<Overlap> fails { Refusal } {
+    let rows = lane.rows.clone()
+    let stop = rows[stop_at].clone()
+    if !crew.lane_core.is(stop, "reason", "lane-overlap") { return .None }
+    let observation = member(stop, "observation")
+    let pairs = member(observation, "pairs")
+    let me = "lane:${lane.lane}"
+    let ids: Vec<str> = [me.clone()].to_vec()
+    let valid = pairs.is_array() && pairs.len() > 0
+    for pair in crew.seat_value.items(pairs) {
+        let holder = crew.lane_core.text(pair, "holder") ?? ""
+        let named = (holder.starts_with("lane:") && crew.lane_source.is_lane(holder[5..holder.len()].clone()))
+            || (holder.starts_with("pr:") && !holder.starts_with("pr:0") && decimal(holder[3..holder.len()].clone()).is_some())
+        if crew.lane_core.non_empty(pair, "path").is_none() || holder == me || !named { valid = false }
+        if !ids.contains(holder) { ids.push(holder.clone()) }
+    }
+    if !valid { fail refusal("finish-unreadable", "the overlap stop has invalid holder or path evidence") }
+    let previous: std.json.Value = .Null
+    for i in 0..rows.len() {
+        let row = rows[i].clone()
+        if event(row, "lane-overlap-decision") && crew.lane_core.safe_uint(row, "stopAt") == .Some(stop_at) { previous = row }
+    }
+    let asked = crew.lane_core.text(observation, "question") ?? "provide chain or a complete merge-order on the first line"
+    let line = first_line(notes)
+    let guidance = notes.clone()
+    if !previous.is_null() && line != "chain" && !line.starts_with("merge-order:") {
+        // An ordinary return releases Chain.
+        if !crew.lane_core.is(previous, "choice", "accept") { return .None }
+        let order: Vec<str> = []
+        for one in crew.seat_value.items(member(previous, "mergeOrder")) { order.push(one.as_str().map({ move s => "$s" }) ?? "") }
+        if order.len() == 0 { fail refusal("finish-unreadable", asked) }
+        line = "merge-order: ${std.text.join(order, " ")}"
+        guidance = "$line\n$notes"
+    }
+    let choice = "chain"
+    let order: Vec<str> = []
+    if line.starts_with("merge-order:") {
+        choice = "accept"
+        let named = line[12..line.len()].clone()
+        let spaced = named.replace("\t", " ")
+        for one in spaced.split(" ") {
+            if !one.is_empty() { order.push(one.clone()) }
+        }
+        let complete = order.len() == ids.len()
+        for id in ids {
+            if !order.contains(id) { complete = false }
+        }
+        if !complete { fail refusal("finish-unreadable", asked) }
+    } else if line != "chain" {
+        fail refusal("finish-unreadable", asked)
+    }
+    let replaces = member(lane.spec, "laneOverlapStop").as_bool() == .Some(true) && crew.lane_core.is(previous, "choice", "chain") && choice == "accept"
+    let listed: Vec<str> = []
+    for one in order { listed.push((string(one)).encode()) }
+    let merge_order: std.json.Value = std.json.Value.parse("[${std.text.join(listed, ",")}]") catch { std.json.Bad { .. } => std.json.Value.Null }
+    if !previous.is_null() && !replaces
+        && (!crew.lane_core.is(previous, "choice", choice) || (choice == "accept" && member(previous, "mergeOrder").encode() != merge_order.encode())) {
+        fail refusal("finish-decided", "the overlap decision was already recorded; send ordinary guidance to continue")
+    }
+    let record: std.json.Value = .Null
+    if previous.is_null() || replaces {
+        let row: Vec<(str, std.json.Value)> = [("event", string("lane-overlap-decision")), ("lane", string(lane.lane)),
+            ("at", std.json.Value.Null), ("choice", string(choice)), ("stopAt", std.json.Value.from_u64(stop_at)), ("pairs", pairs)].to_vec()
+        if choice == "accept" { row.push(("mergeOrder", merge_order)) }
+        record = crew.record_json.object(row)
+    }
+    .Some(Overlap { chain: choice == "chain", guidance, record })
+}
+
+fn return_stopped(lane: Loaded, stop_at: u64, notes: str, helper: str)
+needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.ProcSys, std.sys.Process, std.sys.Clock, std.sys.Signals, crew.run_pid.ProbeIo, crew.run_died.WriteIo } fails { Refusal } {
+    let rows = lane.rows.clone()
+    let name = lane.lane.clone()
+    if crew.lane_core.is(rows[stop_at], "reason", "paused") {
+        resume_paused(lane, stop_at, notes)?
+        return
+    }
+    let overlap = overlap_answer(lane, stop_at, notes)?
+    let recovered: Option<u64> = .None
+    let previous_path = std.path.join(lane.task, "finish.json")
+    if there(previous_path) {
+        let source = read(previous_path, "the previous finish spec")?
+        let value: std.json.Value = try { std.json.Value.parse(source)? } catch {
+            std.json.Bad { .. } => { fail refusal("finish-unreadable", "cannot read the previous finish spec: invalid JSON") },
+        }
+        let previous = member(value, "finish")
+        let at = crew.lane_core.safe_uint(previous, "recoveredStopAt")
+        if !previous.is_object() || (previous.get_view("recoveredStopAt").is_some() && (at is .None || (at ?? 0) > stop_at)) {
+            fail refusal("finish-unreadable", "lane $name has invalid recovery metadata")
+        }
+        if !crew.published_points.truthy(previous.get_view("planning").map({ move v => v.to_owned() })) { recovered = at }
+    }
+    let from = crew.published_points.review_start(rows, stop_at, recovered ?? stop_at)
+    let rounds = review_count(rows, from, stop_at)
+    for i in from..stop_at {
+        if event(rows[i], "finish-ready") && crew.lane_core.safe_uint(rows[i], "reviewRounds") is .Some(n) {
+            rounds = std.num.max(rounds, n + review_count(rows, i + 1, stop_at))
+        }
+    }
+    let chain = if overlap is .Some(found) { found.chain } else { false }
+    if !chain && rounds >= FINISH_REVIEW_ROUNDS { fail refusal("finish-rounds-spent", "lane $name has spent its finish review rounds") }
+    let claim = claim_decision(lane, stop_at)?
+    let launched = false
+    // Chain and failed launches leave the ordinary return claim free.
+    defer drop_unless(claim, launched)
+    let expected = load(lane.root, lane.lane)?
+    require_unchanged(lane, "claiming its decision")?
+    let guidance = notes.clone()
+    if overlap is .Some(found) {
+        require_unchanged(expected, "claiming its decision")?
+        require_worktree(expected.spec)?
+        guidance = found.guidance.clone()
+        if !found.record.is_null() {
+            let row = crew.published_points.set_member(found.record, "at", std.json.Value.from_i64(crew.run_died.WriteIo.now_ms()))
+            let lead = if expected.text.ends_with("\n") { "" } else { "\n" }
+            let suffix = "$lead${row.encode()}\n"
+            if crew.run_died.WriteIo.append(expected.journal, suffix, true) is .Some(code) {
+                fail refusal("finish-unreadable", "cannot record the overlap decision in the lane journal: $code")
+            }
+            expected = load(expected.root, expected.lane)?
+        }
+        if found.chain {
+            say("crew finish: lane=$name stays stopped. After the named holders merge, run crew finish $name --return <file> with ordinary guidance.")
+            return
+        }
+    }
+    finish_stopped(expected, Answer { guidance, rounds, recovered, decision: claim.clone() }, helper)?
+    launched = true
+    record_return(expected, notes)?
+}
+
+fn drop_unless(claim: str, launched: bool) needs { std.sys.Fs } {
+    if !launched { crew.run_died.remove_quiet(claim) }
+}
+
+/// A return takes a slot under the project's cap before it runs.
+fn admit(lane: Loaded) -> Option<i32>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, std.os.Libc, crew.run_pid.ProbeIo } fails { Refusal } {
+    let limit = crew.lane_core.safe_uint(member(lane.spec, "project"), "maxActiveLanes")
+    if limit is .None { return .None }
+    let cwd = crew.lane_core.text(lane.spec, "cwd") ?? ""
+    if !cwd.starts_with("/") { return .None }
+    let common = git_said(cwd, lane.task, ["rev-parse", "--path-format=absolute", "--git-common-dir"].to_vec()) ?? ""
+    // Legacy lanes without a resolvable project stay on the old path.
+    if common.is_empty() && lane.rows.len() > 0 && event(lane.rows[0], "start-locator") && crew.lane_core.text(lane.rows[0], "worktree") == .Some(cwd.clone()) {
+        common = crew.lane_core.text(lane.rows[0], "commonDir") ?? ""
+    }
+    if common.is_empty() { return .None }
+    let found: Option<str> = try { .Some(crew.lane_core.real(common)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(resolved) = found else { return .None }
+    let held = try {
+        crew.active_lanes.admit(lane.root, resolved, limit, crew.active_lanes.Budgets.new(), crew.start_host.Git.new(), lane.lane)?
+    } catch {
+        crew.active_lanes.Refused { reason, message } => {
+            let code = if reason == "max-active-lanes" { reason.clone() } else if reason == "lane-admission-busy" { reason.clone() } else { "finish-unreadable" }
+            // The shared gate prefixes its own reason; Node's message is the text alone.
+            let prefix = "$reason: "
+            fail refusal(code, message[prefix.len()..].clone())
+        },
+    }
+    held
+}
+
+/// `--return`: answers a stop, or sends a ready lane through another finish pass.
+fn give_back(root: str, lane: str, file: str, helper: str)
+needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.ProcSys, std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc, crew.run_pid.ProbeIo, crew.run_died.WriteIo } fails { Refusal } {
+    let current = load(root, lane)?
+    require_project(current)?
+    // An overlap answered with `chain` keeps its stop and takes no slot.
+    let early: Option<str> = .None
+    let failed: Option<Refusal> = .None
+    let chained = false
+    let state = crew.lane_source.journal_state(current.rows)
+    if member(current.spec, "laneOverlapStop").as_bool() == .Some(true) && state.status == "stopped" && state.last is .Some(at)
+        && crew.lane_core.is(current.rows[at], "reason", "lane-overlap") {
+        try {
+            let text = notes_of(file)?
+            chained = first_line(text) == "chain"
+            early = .Some(text)
+        } catch {
+            Refusal { reason, message } => { failed = .Some(Refusal { reason, message }) },
+        }
+    }
+    let slot: Option<i32> = .None
+    defer release(slot)
+    if !chained {
+        check_location(current)?
+        state_of(current, true)?
+        slot = admit(current)?
+        if slot is .Some(_) { require_unchanged(current, "admitting its return")? }
+    }
+    let loaded = record_end(current)?
+    let decided = state_of(loaded, false)?
+    if decided.on_stop {
+        let notes = if early is .Some(text) {
+            text.clone()
+        } else if failed is .Some(why) {
+            fail Refusal { reason: why.reason.clone(), message: why.message.clone() }
+        } else {
+            notes_of(file)?
+        }
+        return_stopped(loaded, decided.at, notes, helper)?
+    } else {
+        return_ready(loaded, decided.at, file)?
+    }
+}
+
+fn release(slot: Option<i32>) needs { std.os.Libc } {
+    if slot is .Some(fd) { crew.active_lanes.unlock(fd) }
+}
+
+/// Which row a return settles.
+struct Decided {
+    on_stop: bool
+    at: u64
+}
+
+// ---- --rebase ----
+
+struct Evidence {
+    members: Vec<(str, std.json.Value)>
+}
+
+fn unproven() -> Refusal {
+    refusal("finish-rebase-evidence", "the journal does not prove the published head, base and accepted build")
+}
+
+fn outcome_of(row: std.json.Value) -> std.json.Value { member(row, "outcome") }
+
+fn flag(row: std.json.Value, key: str) -> bool {
+    member(row, key).as_bool() == .Some(true)
+}
+
+fn skipped_fix(row: std.json.Value) -> Option<str> {
+    if !event(row, "stage-end") || !crew.lane_core.is(row, "stage", "build") { return .None }
+    crew.lane_core.text(outcome_of(row), "skippedOpenFindings")
+}
+
+fn build_stage(row: std.json.Value) -> bool {
+    ["build", "suite-repair", "ci-repair"].to_vec().contains(crew.lane_core.text(row, "stage") ?? "")
+}
+
+fn conflict_builder(row: std.json.Value) -> bool {
+    crew.lane_core.is(row, "stage", "conflict") && flag(row, "conflictFollowUp") && event(row, "envelope") && crew.lane_core.is(row, "role", "builder")
+}
+
+fn builder_row(row: std.json.Value) -> bool {
+    conflict_builder(row) || (build_stage(row) && event(row, "envelope") && crew.lane_core.is(row, "role", "builder"))
+}
+
+fn done_builder(row: std.json.Value) -> bool {
+    crew.lane_core.is(member(row, "parsed"), "status", "done") && crew.published_points.valid_builder(row)
+}
+
+fn open_turn(row: std.json.Value) -> bool {
+    crew.lane_core.is(row, "stage", "build") && member(row, "counted").as_bool() == .Some(false)
+}
+
+/// The builder return before `history[..]`'s end that still stands, as an index into `rows`.
+fn builder_before(rows: Vec<std.json.Value>, history: Vec<u64>, conflict_only: bool) -> Option<u64> fails { Refusal } {
+    let held = history.clone()
+    // A measured no-op left the preceding build in force. Skip only its completed stage.
+    loop {
+        let skipped: Option<u64> = .None
+        for j in 0..held.len() { if skipped_fix(rows[held[j]]) is .Some(_) { skipped = .Some(j) } }
+        let .Some(at) = skipped else { break }
+        let id = skipped_fix(rows[held[at]]) ?? ""
+        let from: Option<u64> = .None
+        for j in 0..at { if started(rows[held[j]], ["build"].to_vec()) { from = .Some(j) } }
+        let .Some(first) = from else { fail unproven() }
+        let attempt: std.json.Value = .Null
+        for j in first + 1..at {
+            let row = rows[held[j]].clone()
+            if event(row, "envelope") && crew.lane_core.is(row, "stage", "build") && crew.lane_core.is(row, "role", "builder") { attempt = row }
+        }
+        let parsed = member(attempt, "parsed")
+        if crew.lane_core.text(attempt, "id") != .Some(id) || !open_turn(attempt) || !crew.published_points.valid_builder(attempt)
+            || !crew.lane_core.is(parsed, "status", "insufficient") || crew.published_points.truthy(.Some(member(member(parsed, "details"), "gap"))) {
+            fail unproven()
+        }
+        let kept: Vec<u64> = []
+        for j in 0..held.len() { if j < first || j > at { kept.push(held[j] + 0) } }
+        held = kept
+    }
+    let found: Option<u64> = .None
+    for j in 0..held.len() {
+        let row = rows[held[j]].clone()
+        if (conflict_only && conflict_builder(row)) || (!conflict_only && builder_row(row)) { found = .Some(j) }
+    }
+    let .Some(at) = found else { return .None }
+    for j in at + 1..held.len() {
+        let row = rows[held[j]].clone()
+        if build_stage(row) && event(row, "stage-start") { fail unproven() }
+    }
+    .Some(held[at] + 0)
+}
+
+fn indexes(from: u64, to: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in from..to { out.push(i) }
+    out
+}
+
+fn last_of(rows: Vec<std.json.Value>, from: u64, to: u64, name: str, key: str, want: str) -> Option<u64> {
+    let out: Option<u64> = .None
+    for i in from..to {
+        if event(rows[i], name) && (key.is_empty() || crew.lane_core.is(rows[i], key, want)) { out = .Some(i) }
+    }
+    out
+}
+
+/// `precedingBuild`: the done build an open-findings turn started from.
+fn preceding_build(rows: Vec<std.json.Value>, fix: u64) -> Option<u64> {
+    let start: u64 = 0
+    let stage: Option<u64> = .None
+    for i in 0..fix {
+        let row = rows[i].clone()
+        if event(row, "run-start") || event(row, "finish-ready") || boundary_stop(row) || started(row, ["discard", "republish-checkout"].to_vec())
+            || event(row, "pr") { start = i + 1 }
+        if started(row, ["build"].to_vec()) { stage = .Some(i) }
+    }
+    let .Some(to) = stage else { return .None }
+    if to <= start { return .None }
+    let out: Option<u64> = .None
+    for i in start..to {
+        if builder_row(rows[i]) && done_builder(rows[i]) { out = .Some(i) }
+    }
+    out
+}
+
+/// `publishedBuild`: the lease and build evidence of one publication, read from its own rows.
+fn published_build(rows: Vec<std.json.Value>, last: u64, pr_at: u64, tier: str) -> Evidence fails { Refusal } {
+    let pr_row = rows[pr_at].clone()
+    if crew.lane_core.is(pr_row, "actor", "operator") || flag(pr_row, "handFinished") { fail unproven() }
+    let accepted = last == pr_at && crew.lane_core.is(pr_row, "stage", "publish")
+        && last_of(rows, pr_at + 1, rows.len(), "finish-decision", "choice", "accept") is .Some(_)
+    let ready: Option<u64> = if accepted { last_of(rows, 0, pr_at, "finish-ready", "", "") } else { .None }
+    let rebase_at = last_of(rows, 0, pr_at, "stage-end", "stage", "rebase")
+    let publish_at = last_of(rows, 0, pr_at, "stage-end", "stage", "publish")
+    let rebase: std.json.Value = if rebase_at is .Some(i) { outcome_of(rows[i]) } else { .Null }
+    let published: std.json.Value = if publish_at is .Some(i) { outcome_of(rows[i]) } else { .Null }
+    let commit_at = last_of(rows, 0, pr_at, "commit", "", "")
+    let explicit = flag(pr_row, "rebased")
+    let green = crew.lane_core.is(rebase, "status", "green")
+    if !explicit {
+        let .Some(commit) = commit_at else { fail unproven() }
+        if (rebase_at ?? 0) <= commit || !green { fail unproven() }
+    }
+    if !explicit && ready is .None {
+        let pr = member(pr_row, "pr")
+        let own = member(published, "pr")
+        if (publish_at ?? 0) <= (rebase_at ?? 0) || !crew.lane_core.is(published, "status", "green")
+            || crew.lane_core.text(own, "url") != crew.lane_core.text(pr, "url") || crew.lane_core.safe_uint(own, "number") != crew.lane_core.safe_uint(pr, "number") {
+            fail unproven()
+        }
+    }
+    if ready is .Some(at) {
+        if !green || crew.lane_core.text(rebase, "head") != crew.lane_core.text(rows[at], "head") { fail unproven() }
+        for i in at + 1..pr_at { if event(rows[i], "stage-start") { fail unproven() } }
+    }
+    let original: Option<str> = .None
+    if explicit {
+        original = crew.lane_core.text(pr_row, "head")
+    } else {
+        if ready is .Some(at) { original = crew.lane_core.text(rows[at], "head") }
+        if original is .None { original = crew.lane_core.text(published, "head") }
+        if original is .None { original = crew.lane_core.text(rebase, "head") }
+        if ready is .None && published.get_view("head").is_some() && crew.lane_core.text(published, "head") != crew.lane_core.text(rebase, "head") { fail unproven() }
+    }
+    let onto = if explicit { crew.lane_core.text(pr_row, "onto") } else { crew.lane_core.text(rebase, "onto") }
+    let original_head = original ?? ""
+    let head = original_head.clone()
+    let build_id = member(pr_row, "buildId")
+    if flag(pr_row, "awaitingCi") {
+        let wait: std.json.Value = .Null
+        let push: std.json.Value = .Null
+        for i in pr_at + 1..last + 1 {
+            let row = rows[i].clone()
+            if !event(row, "check") { continue }
+            if crew.lane_core.is(row, "check", "ci") && crew.lane_core.is(row, "action", "wait") { wait = member(row, "result") }
+            if crew.lane_core.is(row, "check", "push") { push = member(row, "result") }
+        }
+        let pushed = if push.is_null() { original_head.clone() } else { crew.lane_core.text(push, "head") ?? original_head.clone() }
+        if !crew.lane_core.is(rows[last], "status", "done") || !crew.lane_core.is(wait, "status", "green")
+            || (!push.is_null() && !crew.lane_core.is(push, "status", "green")) || crew.lane_core.text(wait, "head") != .Some(pushed.clone()) { fail unproven() }
+        head = pushed
+        if explicit {
+            if crew.lane_core.text(rows[last], "head") != .Some(head.clone()) || crew.lane_core.text(rows[last], "onto") != onto { fail unproven() }
+            build_id = member(rows[last], "buildId")
+        }
+    } else if last != pr_at {
+        fail unproven()
+    }
+    let base = onto ?? ""
+    if !crew.published_points.valid_oid(original_head) || !crew.published_points.valid_oid(head) || !crew.published_points.valid_oid(base) || head == base { fail unproven() }
+    let repaired = head != original_head
+    let in_tail = repaired && !explicit
+    let tail_commit = last_of(rows, pr_at + 1, last + 1, "commit", "", "")
+    if in_tail {
+        let .Some(i) = tail_commit else { fail unproven() }
+        if crew.lane_core.text(rows[i], "head") != .Some(head.clone()) { fail unproven() }
+    }
+    let build: u64 = 0
+    let first: u64 = 0
+    if explicit {
+        let found: Option<u64> = .None
+        for i in 0..rows.len() {
+            if builder_row(rows[i]) && crew.lane_core.text(rows[i], "id") == build_id.as_str().map({ move s => "$s" }) { found = .Some(i) }
+        }
+        let .Some(i) = found else { fail unproven() }
+        build = i
+        first = i
+    } else {
+        let commit = commit_at ?? 0
+        let .Some(i) = builder_before(rows, indexes(0, commit), false)? else { fail unproven() }
+        first = i
+        // A mechanical lane can publish the adopted follow-up without another commit row.
+        if tier == "mechanical" && ready is .None {
+            if builder_before(rows, indexes(commit + 1, rebase_at ?? 0), true)? is .Some(follow) { first = follow }
+        }
+        build = first
+        if repaired {
+            let .Some(late) = builder_before(rows, indexes(pr_at + 1, tail_commit ?? 0), false)? else { fail unproven() }
+            build = late
+        }
+    }
+    if !done_builder(rows[build]) || !done_builder(rows[first]) { fail unproven() }
+    let reviewed = flag(rows[last], "reviewed")
+    if !explicit {
+        let scope = last_of(rows, 0, pr_at, "recheck-scope", "", "")
+        let carried = !repaired && if scope is .Some(i) { crew.lane_core.is(rows[i], "reason", "clean-disjoint") } else { false }
+        reviewed = !carried
+        let roles: Vec<str> = ["reviewer"].to_vec()
+        if tier == "judge" && ready is .None { roles.push("tech-lead") }
+        let end = if in_tail { last + 1 } else { pr_at }
+        for role in roles {
+            let verdict: std.json.Value = .Null
+            for i in build + 1..end {
+                let row = rows[i].clone()
+                if (event(row, "review-reused") || (event(row, "verdict") && crew.lane_core.is(row, "status", "reviewed")))
+                    && (crew.lane_core.text(row, "role") ?? "reviewer") == role { verdict = member(row, "verdict") }
+            }
+            if verdict.as_str() != .Some("pass") { reviewed = false }
+        }
+    }
+    let prose: Vec<u64> = [first + 0].to_vec()
+    let prior = first
+    while open_turn(rows[prior]) {
+        let .Some(found) = preceding_build(rows, prior) else { break }
+        prior = found
+        prose.push(found)
+    }
+    let summary = crew.lane_core.text(pr_row, "builderSummary") ?? ""
+    if !explicit || summary.is_empty() {
+        let parts: Vec<str> = []
+        let j = prose.len()
+        while j > 0 {
+            j -= 1
+            let parsed = member(rows[prose[j]], "parsed")
+            let text = crew.published_points.one_line(crew.lane_core.text(member(parsed, "details"), "summary") ?? "")
+            if text.is_empty() { text = crew.published_points.one_line(crew.lane_core.text(parsed, "summary") ?? "") }
+            if !text.is_empty() { parts.push(text.clone()) }
+        }
+        summary = std.text.join(parts, " — ")
+    }
+    let tests = member(member(member(rows[build], "parsed"), "details"), "tests")
+    if tests.is_null() { tests = std.json.Value.parse("[]") catch { std.json.Bad { .. } => std.json.Value.Null } }
+    Evidence { members: [("expectedHead", string(head)), ("onto", string(base)), ("reviewed", std.json.Value.Bool { value: reviewed }),
+        ("buildId", member(rows[build], "id")), ("tests", tests), ("builderSummary", string(summary))].to_vec() }
+}
+
+fn unsafe_name(name: str) -> bool {
+    if name.is_empty() || name.starts_with("-") { return true }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b <= 32 || b == 127 { return true }
+    }
+    false
+}
+
+fn pr_refused(detail: str) -> Refusal { refusal("finish-rebase-pr", detail) }
+
+/// `checkRepublish` as `--rebase` calls it: the clean checkout, `origin` and the live pull request
+/// all match the publication. `lease` is `.None` for a hand-finished one, which pins the checkout HEAD.
+/// Returns the checked PR and that head.
+fn check_republish(lane: Loaded, pr: std.json.Value, lease: Option<str>, onto: Option<str>) -> (std.json.Value, str)
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } fails { Refusal } {
+    let cwd = crew.lane_core.text(lane.spec, "cwd") ?? ""
+    let branch = crew.lane_core.text(lane.spec, "branch") ?? ""
+    let base = crew.lane_core.text(lane.spec, "base") ?? ""
+    let url = crew.lane_core.text(pr, "url") ?? ""
+    let number = crew.lane_core.safe_uint(pr, "number") ?? 0
+    let .Some(parsed) = crew.record_pr.parse_url(url) else { fail pr_refused("invalid-input") }
+    if parsed.number != number || parsed.url != url || branch == base || unsafe_name(branch) || unsafe_name(base)
+        || (pr.get_view("headRefName").is_some() && crew.lane_core.text(pr, "headRefName") != .Some(branch.clone()))
+        || (pr.get_view("baseRefName").is_some() && crew.lane_core.text(pr, "baseRefName") != .Some(base.clone())) { fail pr_refused("invalid-input") }
+    let parts = url.split("/")
+    let owner = "${parts[3]}/${parts[4]}"
+    for name in [branch.clone(), base.clone()] {
+        if git_within(cwd, lane.task, ["check-ref-format", "refs/heads/$name"].to_vec(), 120000) is .None { fail pr_refused("invalid-input") }
+    }
+    let dirty = refusal("finish-head-moved", "checkout is not clean on the expected branch and head")
+    let head = git_within(cwd, lane.task, ["rev-parse", "HEAD"].to_vec(), 120000) ?? ""
+    if (lease is .Some(want) && want != head) || !crew.published_points.valid_oid(head)
+        || git_within(cwd, lane.task, ["rev-parse", "--abbrev-ref", "HEAD"].to_vec(), 120000) != .Some(branch.clone())
+        || git_within(cwd, lane.task, ["--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all"].to_vec(), 120000) != .Some("")
+        || git_within(cwd, lane.task, ["ls-files", "--unmerged"].to_vec(), 120000) != .Some("") { fail dirty }
+    for marker in ["index.lock", "HEAD.lock", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"] {
+        let .Some(path) = git_within(cwd, lane.task, ["rev-parse", "--path-format=absolute", "--git-path", marker.clone()].to_vec(), 120000) else { fail dirty }
+        if there(path) { fail dirty }
+    }
+    if onto is .Some(on) && git_within(cwd, lane.task, ["merge-base", "--is-ancestor", on.clone(), head.clone()].to_vec(), 120000) is .None {
+        fail refusal("finish-rebase-evidence", "published head is not proven on its recorded base")
+    }
+    let lower = owner.lower()
+    for flags in [["remote", "get-url", "--all", "origin"].to_vec(), ["remote", "get-url", "--push", "--all", "origin"].to_vec()] {
+        let remote = git_within(cwd, lane.task, flags.clone(), 120000) ?? ""
+        if crew.onboard_record.github_repo(remote) != .Some(lower.clone()) { fail pr_refused("origin does not name the recorded PR repository") }
+    }
+    let at = crew.publish.Checkout { cwd: cwd.clone(), branch: branch.clone(), base: base.clone(), git: "git", gh: "gh", command_ms: 120000, task_dir: lane.task.clone() }
+    let ran = crew.publish.gh(at, ["pr", "view", "$number", "--repo", "github.com/$owner", "--json", "number,url,state,mergeable,headRefName,headRefOid,baseRefName,isCrossRepository"].to_vec())
+    let live: std.json.Value = .Null
+    if ran.status == "green" {
+        live = std.json.Value.parse(ran.stdout) catch { std.json.Bad { .. } => std.json.Value.Null }
+    }
+    if crew.lane_core.safe_uint(live, "number") != .Some(number) || crew.lane_core.text(live, "url") != .Some(url.clone())
+        || member(live, "isCrossRepository").as_bool() != .Some(false) || crew.lane_core.text(live, "headRefName") != .Some(branch.clone())
+        || crew.lane_core.text(live, "baseRefName") != .Some(base.clone()) || crew.lane_core.text(live, "headRefOid") != .Some(head.clone()) {
+        fail pr_refused("live PR identity, branch, base or head does not match the publication")
+    }
+    if !crew.lane_core.is(live, "state", "OPEN") || !crew.lane_core.is(live, "mergeable", "CONFLICTING") { fail pr_refused("PR is not open and conflicting") }
+    let checked = crew.record_json.object([("number", member(live, "number")), ("url", member(live, "url")), ("state", member(live, "state")),
+        ("headRefName", string(branch)), ("baseRefName", string(base))].to_vec())
+    (checked, head)
+}
+
+fn republish(root: str, name: str)
+needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys, std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc, crew.run_pid.ProbeIo, crew.run_died.WriteIo } fails { Refusal } {
+    let initial = load(root, name)?
+    if crew.lane_core.text(initial.spec, "id") != .Some(name.clone()) || crew.lane_core.text(initial.spec, "taskDir") != .Some(initial.task.clone()) {
+        fail refusal("finish-unreadable", "lane $name's spec does not match its journal location")
+    }
+    require_project(initial)?
+    let lane = record_end(initial)?
+    let rows = lane.rows.clone()
+    let state = crew.lane_source.journal_state(rows)
+    let pid = std.path.join(lane.task, "run.pid")
+    if state.running { fail refusal("finish-running", "lane $name has an open run and run.pid did not prove it dead") }
+    if state.status != "done" { fail refusal("finish-not-done", "lane $name's last run did not end done (${state.status})") }
+    if !quiet(pid) { fail refusal("finish-running", "lane $name's previous run is not proven quiet") }
+    let publication_at = last_of(rows, 0, rows.len(), "pr", "", "")
+    let publication: std.json.Value = if publication_at is .Some(i) { rows[i].clone() } else { .Null }
+    let recorded = member(publication, "pr")
+    if !recorded.is_object() || crew.lane_core.text(recorded, "url") is .None || crew.lane_core.safe_uint(recorded, "number") is .None {
+        fail refusal("finish-rebase-evidence", "lane $name has no measured pull request identity")
+    }
+    require_worktree(lane.spec)?
+    let pr_at = publication_at ?? 0
+    let last = state.last ?? pr_at
+    let origin = pr_at
+    if flag(publication, "handFinished") {
+        for j in 0..rows.len() { if event(rows[j], "pr") && !flag(rows[j], "handFinished") { origin = j } }
+    }
+    let first = rows[origin].clone()
+    let hand = crew.lane_core.is(first, "actor", "operator") && crew.lane_core.text(member(first, "pr"), "url") == crew.lane_core.text(recorded, "url")
+        && crew.lane_core.safe_uint(member(first, "pr"), "number") == crew.lane_core.safe_uint(recorded, "number")
+        && (origin == pr_at || flag(publication, "rebased"))
+    let evidence: Vec<(str, std.json.Value)> = []
+    if !hand { evidence = published_build(rows, last, pr_at, crew.lane_core.text(lane.spec, "tier") ?? "")?.members.clone() }
+    let unavailable = ""
+    let plan = no_plan()
+    if hand {
+        let accepted: std.json.Value = .Null
+        for row in rows { if event(row, "envelope") && crew.lane_core.is(row, "role", "planner") && accepted_planner(row) { accepted = row.clone() } }
+        if !accepted.is_null() {
+            let checked = crew.seat_protocol.validate("planner", member(accepted, "parsed"), archived())
+            if checked.defects.len() > 0 {
+                unavailable = "invalid accepted planner return (${crew.published_points.one_line(checked.defects[0].clone())})"
+            } else {
+                plan = plan_members(member(checked.envelope, "details"), .None)
+            }
+        }
+    } else {
+        plan = plan_for(lane)?
+    }
+    for (key, value) in plan.members {
+        if key != "planPath" || value.is_null() { continue }
+        let file = std.path.join(lane.task, value.as_str() ?? "")
+        let ok = crew.lane_core.within(lane.task, file) && there(file) && !crew.lane_core.is_dir(file)
+        if ok { continue }
+        if !hand { fail refusal("finish-premise", "lane $name's accepted plan is not an accessible file in the task directory") }
+        unavailable = "accepted plan is not an accessible file in the task directory"
+    }
+    if hand && !unavailable.is_empty() { plan = no_plan() }
+    let stop = crew.record_json.object([("reason", string("published-rebase"))].to_vec())
+    let spec = finish_for(lane, Pass { stop, before: rows.len(), plan, start: rows.len(), carry_reviewer: !hand })?
+    let finish = crew.published_points.set_member(crew.record_json.object(spec.members.clone()), "findings", std.json.Value.parse("[]") catch { std.json.Bad { .. } => std.json.Value.Null })
+    let lease: Option<str> = .None
+    let onto: Option<str> = .None
+    for (key, value) in evidence {
+        if key == "expectedHead" { lease = value.as_str().map({ move s => "$s" }) }
+        if key == "onto" { onto = value.as_str().map({ move s => "$s" }) }
+    }
+    let (pr, head) = check_republish(lane, recorded, lease, onto)?
+    let dropped: u64 = 0
+    let republished: Vec<(str, std.json.Value)> = [("pr", pr)].to_vec()
+    if hand {
+        finish = crew.published_points.set_member(finish, "testsRequired", std.json.Value.Bool { value: false })
+        republished.push(("handFinished", std.json.Value.Bool { value: true }))
+        republished.push(("expectedHead", string(head)))
+    } else {
+        for (key, value) in evidence { republished.push((key.clone(), value.clone())) }
+        let seed = try { crew.published_points.published_body_seed(rows, pr_at, crew.lane_core.text(lane.spec, "tier"))? } catch {
+            crew.published_points.Refused { message } => { fail refusal("finish-rebase-evidence", message) },
+        }
+        dropped = seed.dropped
+        if seed.value is .Some(value) { republished.push(("bodySeed", value.clone())) }
+    }
+    finish = crew.published_points.set_member(finish, "republish", crew.record_json.object(republished))
+    let slot = admit(lane)?
+    defer release(slot)
+    let claim = stop_claim(lane, last)?
+    errdefer crew.run_died.remove_quiet(claim)
+    require_unchanged(lane, "claiming its publication")?
+    if !quiet(pid) { fail refusal("finish-running", "lane $name's previous run is not proven quiet") }
+    if !unavailable.is_empty() { say("crew finish: plan unavailable: $unavailable; the conflict builder gets the brief only") }
+    launch_run(lane, Launch { finish, claim: claim.clone(), decision: .None, recovery: "", dropped })?
+}
+
+fn state_of(lane: Loaded, probe: bool) -> Decided needs { std.sys.Fs, crew.run_pid.ProbeIo } fails { Refusal } {
+    let rows = lane.rows.clone()
+    let name = lane.lane.clone()
+    let seen = activity(lane, false, probe)?
+    let published = false
+    for row in rows {
+        if event(row, "pr") { published = true }
+    }
+    if published && (!seen.active || seen.recovering) {
+        fail refusal("finish-published", "lane $name already has a recorded PR; close the PR before discarding the lane or fix the branch by hand")
+    }
+    if seen.recovering { return Decided { on_stop: true, at: rows.len() } }
+    if seen.active { fail refusal("finish-running", "lane $name has an open run and run.pid did not prove it dead") }
+    let ready = seen.ready
+    let stop = last_stop(rows, rows.len())
+    let done = seen.state.status == "done"
+    let on_stop = stop is .Some(s) && (ready is .None || s > (ready ?? 0)) && !done
+    let at: u64 = 0
+    if on_stop {
+        at = stop ?? 0
+    } else {
+        let after = false
+        if ready is .Some(r) {
+            at = r
+            if stop is .Some(s) && s > r { after = true }
+            for i in r + 1..rows.len() {
+                if event(rows[i], "stage-start") { after = true }
+            }
+        }
+        if done || ready is .None || after { fail refusal("finish-not-ready", "lane $name's last run did not end finish-ready") }
+    }
+    for i in at + 1..rows.len() {
+        let row = rows[i].clone()
+        if !event(row, "finish-decision") { continue }
+        // A decision that names no launch keeps its place in time.
+        if row.get_view("launchedAt") is .Some(value) && !((value.as_f64() ?? 0.0) > at.to_f64()) { continue }
+        let which = if on_stop { "stop" } else { "finish run" }
+        fail refusal("finish-decided", "lane $name already has a decision on this $which")
+    }
+    Decided { on_stop, at }
+}
+
+/// What a command line that is no form of `crew finish` is told.
+pub fn usage() -> str {
+    "usage: crew finish <lane> [--accept [--notes <file>] | --return <file|-> | --abandon | --rebase]\nUse --return - to read guidance from stdin."
+}
+
+/// Runs a parsed command against the lanes of `root` and returns its exit code. `helper` is Darwin's
+/// process-identity reader.
+pub fn run_at(command: Command, root: str, helper: str) -> u8
+needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.ProcSys, std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc, crew.run_pid.ProbeIo, crew.run_died.WriteIo } {
+    try {
+        if command.choice == "accept" {
+            accept(root, command.lane, command.notes.clone())?
+        } else if command.choice == "return" {
+            give_back(root, command.lane, command.notes ?? "", helper)?
+        } else if command.choice == "rebase" {
+            republish(root, command.lane)?
+        } else if command.choice == "abandon" {
+            abandon(root, command.lane, helper)?
+        } else {
+            report(root, command.lane)?
+        }
+        0
+    } catch {
+        Refusal { reason, message } => {
+            std.sys.Stdio.eprintln("crew finish: $reason: $message")
+            1
+        },
+    }
+}
+
+/// Darwin's process-identity reader under the crew home, or "" where there is none: the reap then
+/// says it proved no descendants.
+fn identity_reader() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let missing = ""
+    try {
+        let .Some(script) = crew.node_script()? else { return missing }
+        let bin = std.path.parent_view(crew.lane_core.real(script)?).map({ move p => "$p" }) ?? "/"
+        let crew_home = std.path.parent_view(bin).map({ move p => "$p" }) ?? "/"
+        std.path.join(crew_home, "crew/acp/darwin-process-identities.rb")
+    } catch {
+        std.sys.IoError { .. } => missing.clone(),
+        std.Malformed { .. } => missing.clone(),
+    }
+}
+
+/// `run_at` on the account's own lanes.
+pub fn run(command: Command) -> u8
+needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.ProcSys, std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc, crew.run_pid.ProbeIo, crew.run_died.WriteIo } {
+    let .Some(home) = crew.run_died.node_home() else {
+        std.sys.Stdio.eprintln("crew finish: HOME is not set")
+        return 1
+    }
+    run_at(command, std.path.join(home, ".crew"), identity_reader())
+}

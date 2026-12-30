@@ -118,20 +118,31 @@ fn dead(text: str) -> bool needs { crew.run_pid.ProbeIo } {
     crew.run_pid.probe(record) == .Some(false)
 }
 
+fn read_as(path: str, regular: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if regular { crew.lane_core.read_regular(path)? } else { crew.lane_core.read_lossy(path)? }
+}
+
 /// Takes `<stem>.claim` in `dir` without waiting. Returns its path, or `.None` when another process
 /// holds it. Only a holder proven dead loses it, to one contender at a time.
 pub fn claim(dir: str, stem: str) -> Option<str>
+needs { std.sys.Fs, std.sys.Process, crew.run_pid.ProbeIo } fails { std.sys.IoError, Unwritten } {
+    claim_as(dir, stem, false)?
+}
+
+/// `claim`. With `regular` only a regular file names a holder, at each read: closeout deletes the lane
+/// after it, so a link to another lane's dead process must not count.
+pub fn claim_as(dir: str, stem: str, regular: bool) -> Option<str>
 needs { std.sys.Fs, std.sys.Process, crew.run_pid.ProbeIo } fails { std.sys.IoError, Unwritten } {
     let path = std.path.join(dir, "$stem.claim")
     let mine = crew.run_pid.own_record(std.sys.Process.pid().to_u64())
     if create(path, mine)? { return .Some(path) }
     try {
-        let text = crew.lane_core.read_lossy(path)?
+        let text = read_as(path, regular)?
         if text == mine || !dead(text) { return .None }
         let lock = std.path.join(dir, "$stem.reclaim")
         if !create(lock, mine)? { return .None }
         defer crew.run_died.remove_quiet(lock)
-        if crew.lane_core.read_lossy(path)? != text || !dead(text) { return .None }
+        if read_as(path, regular)? != text || !dead(text) { return .None }
         std.sys.Fs.remove(path)?
         if create(path, mine)? { .Some(path) } else { .None }
     } catch {
@@ -143,7 +154,12 @@ needs { std.sys.Fs, std.sys.Process, crew.run_pid.ProbeIo } fails { std.sys.IoEr
 /// Claims the journal index `at` of a stop, which may not be written yet, and returns the claim file.
 pub fn claim_stop(task: str, at: u64, lane: str) -> str
 needs { std.sys.Fs, std.sys.Process, crew.run_pid.ProbeIo } fails { Refused } {
-    let taken = try { claim(task, "finish-$at")? } catch {
+    claim_stop_as(task, at, lane, false)?
+}
+
+fn claim_stop_as(task: str, at: u64, lane: str, regular: bool) -> str
+needs { std.sys.Fs, std.sys.Process, crew.run_pid.ProbeIo } fails { Refused } {
+    let taken = try { claim_as(task, "finish-$at", regular)? } catch {
         std.sys.IoError { kind, .. } => { fail unappended(crew.journal.error_code(kind)) },
         Unwritten { kind, .. } => { fail unappended(crew.journal.error_code(kind)) },
     }
@@ -152,10 +168,10 @@ needs { std.sys.Fs, std.sys.Process, crew.run_pid.ProbeIo } fails { Refused } {
 }
 
 /// The record of the run that left the journal open and is proven dead.
-fn dead_run(rows: Vec<std.json.Value>, task: str) -> Option<crew.run_pid.Record> needs { std.sys.Fs, crew.run_pid.ProbeIo } {
+pub fn dead_run(rows: Vec<std.json.Value>, task: str, regular: bool) -> Option<crew.run_pid.Record> needs { std.sys.Fs, crew.run_pid.ProbeIo } {
     if !crew.journal_order.open_tail(rows) { return .None }
     try {
-        let .Some(record) = crew.run_pid.parse(crew.lane_core.read_lossy(std.path.join(task, "run.pid"))?) else { return .None }
+        let .Some(record) = crew.run_pid.parse(read_as(std.path.join(task, "run.pid"), regular)?) else { return .None }
         if crew.run_pid.probe(record) == .Some(false) { .Some(record) } else { .None }
     } catch {
         std.sys.IoError { .. } => .None,
@@ -193,7 +209,7 @@ fn encoded(record: crew.run_pid.Record) -> str {
 
 /// `n` as `JSON.stringify` writes it: a whole number has no fraction.
 // shortcut: a journal time is below 1e18; past that, or far below 1, the exponent forms may differ.
-fn js_number(n: f64) -> std.json.Value {
+pub fn js_number(n: f64) -> std.json.Value {
     if std.f64.abs(n) < 1.0e18 && std.f64.trunc(n) == n { std.json.Value.from_i64(n.to_i64()) } else { std.json.Value.from_f64(n) }
 }
 
@@ -268,15 +284,21 @@ pub fn separator(text: str) -> str {
 /// returns the journal as it then is.
 pub fn record_dead(lane: str, task: str, path: str, seen: Journal) -> Journal
 needs { std.sys.Fs, std.sys.Process, crew.run_pid.ProbeIo, WriteIo } fails { Refused } {
-    let .Some(died) = dead_run(seen.rows, task) else { return seen.clone() }
-    let claim = claim_stop(task, seen.rows.len(), lane)?
+    record_dead_as(lane, task, path, seen, false)?
+}
+
+/// `record_dead`. With `regular` it reads the journal, `run.pid` and a claim only when they are regular files.
+pub fn record_dead_as(lane: str, task: str, path: str, seen: Journal, regular: bool) -> Journal
+needs { std.sys.Fs, std.sys.Process, crew.run_pid.ProbeIo, WriteIo } fails { Refused } {
+    let .Some(died) = dead_run(seen.rows, task, regular) else { return seen.clone() }
+    let claim = claim_stop_as(task, seen.rows.len(), lane, regular)?
     defer crew.run_died.remove_quiet(claim)
-    let current = try { WriteIo.read(path)? } catch {
+    let current = try { if regular { crew.lane_core.read_regular(path)? } else { WriteIo.read(path)? } } catch {
         std.sys.IoError { kind, .. } => { fail unappended(crew.journal.error_code(kind)) },
     }
     // The parsed rows still describe the journal only if the bytes have not changed.
     if current != seen.text { fail changed(lane) }
-    let .Some(confirmed) = dead_run(seen.rows, task) else { fail changed(lane) }
+    let .Some(confirmed) = dead_run(seen.rows, task, regular) else { fail changed(lane) }
     if encoded(confirmed) != encoded(died) { fail changed(lane) }
     let row = verdict(lane, seen.rows, died, WriteIo.now_ms())
     let suffix = "${separator(seen.text)}${row.encode()}\n"

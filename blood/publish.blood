@@ -302,7 +302,7 @@ fn member(v: std.json.Value, key: str) -> str {
 }
 
 /// The open PRs of the lane branch, each with its base. `.None` is unknown, never "no PR".
-fn open_prs(at: Checkout) -> Option<Vec<(Pr, str)>>
+pub fn open_prs(at: Checkout) -> Option<Vec<(Pr, str)>>
 needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
     let listed = run(at, at.gh, ["pr", "list", "--state", "open", "--head", at.branch.clone(), "--json", "number,url,state,headRefName,baseRefName,isCrossRepository"], crew.checks.clean_env())
     if listed.status != "green" { return .None }

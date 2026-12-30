@@ -131,8 +131,9 @@ pub fn git(limits: Git, args: Vec<str>) -> Ran needs { std.sys.Env, std.sys.Proc
 }
 
 /// Starts `program` detached in `cwd`, both outputs appended to `log`, and gives its PID.
-pub fn launch(program: str, args: Vec<str>, cwd: str, log: str) -> Option<u64> needs { std.sys.Process } {
+pub fn launch(program: str, args: Vec<str>, cwd: str, log: str, env: Option<Vec<str>> = .None) -> Option<u64> needs { std.sys.Process } {
     let cmd = std.sys.command(program)
+    if env is .Some(pairs) { cmd.env = .Some(pairs.clone()) }
     for arg in args { std.sys.arg(mut cmd, arg) }
     std.sys.in_dir(mut cmd, cwd)
     let options = std.sys.SpawnOptions {

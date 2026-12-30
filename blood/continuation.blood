@@ -1,0 +1,303 @@
+/// Pause and resume: the invocation folder `crew pause` writes into, the checkout a resume must find
+/// unchanged and the record file, after `crew/pause-state.mjs` and `crew/loop-continuation.mjs`.
+/// The record is Blood's own: Node's holds V8 values, so each runtime resumes only its own lanes.
+namespace crew.continuation
+
+pub const VERSION: i64 = 1
+
+/// Node's `DIRTY_PATHS_MAX`: the paths a stop names.
+pub const PATHS_MAX: u64 = 40
+
+/// The invocation of one run. `dir` is empty where the task dir cannot hold a request.
+pub struct Invocation {
+    pub dir: str = ""
+    pub token: str = ""
+}
+
+fn is_invocation(name: str) -> bool {
+    crew.lane_source.is_invocation(if name.ends_with(".closed") { name[0..name.len() - 7].clone() } else { name.clone() })
+}
+
+/// The rename is the handoff: a request written after it finds no folder and is refused.
+fn retire(dir: str) needs { std.sys.Fs } {
+    // A later run removes what this one could not.
+    let _ = try {
+        let closed = if dir.ends_with(".closed") { dir.clone() } else { "$dir.closed" }
+        if closed != dir { std.sys.Fs.rename(dir, closed)? }
+        std.sys.Fs.remove_tree(closed)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// A fresh invocation folder owned by this process, the earlier ones removed.
+pub fn open(task_dir: str) -> Invocation needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+    try {
+        for name in crew.lane_core.dirs(task_dir) {
+            if is_invocation(name) { retire("$task_dir/$name") }
+        }
+        let token = std.Uuid.text(std.Uuid.v4()?)
+        let dir = "$task_dir/pause-$token"
+        std.sys.Fs.create_dir_mode(dir, 0o777)?
+        std.sys.write_text("$dir/invocation.json", "{\"pid\":${std.sys.Process.pid()}}")?
+        Invocation { dir, token }
+    } catch {
+        std.sys.IoError { .. } => Invocation {},
+        std.os.Errno { .. } => Invocation {},
+    }
+}
+
+pub fn requested(at: Invocation) -> bool needs { std.sys.Fs } {
+    if at.dir.is_empty() { return false }
+    try {
+        std.sys.Fs.exists("${at.dir}/request")?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn close(at: Invocation) needs { std.sys.Fs } {
+    if !at.dir.is_empty() { retire(at.dir) }
+}
+
+/// What Git and the file system say of one path.
+@derive(std.Json)
+pub struct Held {
+    pub path: str
+    pub held: str
+}
+
+/// What a resume must find unchanged: the commit and the ref it is on, and for each tracked or
+/// nonignored untracked path its index entries, status, mode and content.
+@derive(std.Json)
+pub struct Checkout {
+    pub head: str
+    /// Sorted by path.
+    pub paths: Vec<Held>
+    /// What could not be read exactly.
+    pub unreadable: Vec<str>
+}
+
+struct Probe {
+    cwd: str
+    ms: u64
+}
+
+/// `.None` when Git did not exit 0, or 1 where `accept_one` is set and then the text is empty.
+/// Anything Git says on standard error may be something it left out, so it is noted.
+fn git(at: Probe, args: Vec<str>, accept_one: bool, mut notes: Vec<str>) -> Option<str>
+needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals }
+fails { std.sys.IoError } {
+    let all: Vec<str> = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-C", at.cwd.clone()].to_vec()
+    for arg in args { all.push(arg.clone()) }
+    let watcher = crew.child.stop_signals()?
+    let out = crew.checks.run(crew.checks.Spec { cwd: at.cwd.clone(), program: "git", args: all, env: crew.checks.git_env(), timeout_ms: at.ms },
+        crew.checks.Controls.new(), watcher)
+    crew.child.end_if_stopped(move watcher, out.stopped || out.status == "cancelled")?
+    if !out.stderr.is_empty() {
+        let said = out.stderr.trim().replace("\n", " ")
+        let end = if said.len() > 200 { 200u64 } else { said.len() }
+        while !said.is_char_boundary(end) { end -= 1 }
+        notes.push("git ${args[0]}: ${said[0..end]}")
+    }
+    if out.status == "green" { return .Some(out.stdout.clone()) }
+    if accept_one && out.status == "red" && out.code == .Some(1) { return .Some("") }
+    .None
+}
+
+fn without_newline(text: str) -> str {
+    if text.ends_with("\n") { text[0..text.len() - 1].clone() } else { text.clone() }
+}
+
+fn lossy(name: str) -> bool {
+    name.contains("\u{FFFD}")
+}
+
+/// What `git add` would take from one path of the worktree, `.None` when that cannot be read
+/// exactly.
+fn entry(file: str, filemode: bool, ms: u64) -> Option<str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    if lossy(file) { return .None }
+    try {
+        let found = std.sys.Fs.lstat(file)?
+        if found.kind is .Symlink { return .Some("120000 ${std.sys.Fs.read_link(file)?}") }
+        if found.kind is .Dir {
+            // A submodule or nested repository has its own commit and files.
+            try {
+                let _ = std.sys.Fs.lstat("$file/.git")?
+            } catch {
+                std.sys.IoError { kind: .NotFound, .. } => { return .Some("directory") },
+                _ => ?,
+            }
+            let .Some(inner) = checkout(file, ms) else { return .None }
+            if inner.unreadable.len() > 0 { return .None }
+            let all = inner.head.clone()
+            for one in inner.paths { all.push("\0${one.path}\0${one.held}") }
+            return .Some("repository ${std.enc.hex_32(std.crypto.sha256(all))}")
+        }
+        if !(found.kind is .File) { return .None }
+        let mode = if filemode && (found.mode & 0o100u16) != 0u16 { "100755" } else { "100644" }
+        .Some("$mode ${crew.readgate.sha256_hex(std.sys.Fs.read(file)?.view_of())}")
+    } catch {
+        // A tracked file under a directory that is now a file is missing, too.
+        std.sys.IoError { kind, .. } => if kind is .NotFound || crew.journal.error_code(kind) == "ENOTDIR" { .Some("missing") } else { .None },
+    }
+}
+
+fn add(mut paths: std.Map<str, str>, path: str, held: str) {
+    let before = paths.get(path) ?? ""
+    paths.insert(path.clone(), "$before$held\n")
+}
+
+/// `checkoutState`: `.None` when Git cannot measure `cwd`. `ms` bounds each Git operation.
+pub fn checkout(cwd: str, ms: u64) -> Option<Checkout>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    try {
+        let at = Probe { cwd: cwd.clone(), ms }
+        let unreadable: Vec<str> = []
+        let paths: std.Map<str, str> = std.Map.new()
+        let .Some(top) = git(at, ["rev-parse", "--show-toplevel"], false, mut unreadable)? else { return .None }
+        let root = without_newline(top)
+        // With an empty or invalid `.git`, Git answers for an enclosing repository.
+        if std.sys.Fs.resolve(root)? != std.sys.Fs.resolve(cwd)? { return .None }
+        let .Some(mode) = git(at, ["config", "--type=bool", "--default=true", "core.filemode"], false, mut unreadable)? else { return .None }
+        let filemode = mode.trim() == "true"
+        let .Some(staged) = git(at, ["ls-files", "-z", "-v", "--stage", "--full-name"], false, mut unreadable)? else { return .None }
+        for record in staged.split("\0") {
+            if record.is_empty() { continue }
+            let pieces = record.split("\t")
+            if pieces.len() < 2 { return .None }
+            add(mut paths, record[pieces[0].len() + 1..record.len()].clone(), pieces[0].clone())
+        }
+        let .Some(status) = git(at, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"], false, mut unreadable)? else { return .None }
+        for record in status.split("\0") {
+            if record.is_empty() { continue }
+            if record.len() < 4 { return .None }
+            add(mut paths, record[3..record.len()].clone(), record[0..2].clone())
+        }
+        let names: Vec<str> = []
+        for (name, _) in paths.entries() { names.push(name.clone()) }
+        names.sort()
+        let all: Vec<Held> = []
+        for name in names {
+            let held = if entry("$root/$name", filemode, ms) is .Some(found) { found } else {
+                unreadable.push(name.clone())
+                "unreadable"
+            }
+            add(mut paths, name, held)
+            all.push(Held { path: name.clone(), held: paths.get(name) ?? "" })
+        }
+        let .Some(verified) = git(at, ["rev-parse", "--verify", "-q", "HEAD"], true, mut unreadable)? else { return .None }
+        let head = ""
+        if !verified.is_empty() {
+            let .Some(named) = git(at, ["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"], false, mut unreadable)? else { return .None }
+            head = without_newline(named)
+        } else {
+            // Unborn only when the ref HEAD names is not there at all.
+            let .Some(named) = git(at, ["symbolic-ref", "HEAD"], false, mut unreadable)? else { return .None }
+            let ref = without_newline(named)
+            if git(at, ["for-each-ref", ref.clone()], false, mut unreadable)? != .Some("") { return .None }
+            head = "unborn\n$ref"
+        }
+        if lossy(head) { unreadable.push(head.clone()) }
+        .Some(Checkout { head, paths: all, unreadable })
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// What differs from the checkout a pause recorded.
+pub struct Drift {
+    pub changed: Vec<str>
+    /// `.None` when the whole checkout was read; empty when Git could not measure it at all.
+    pub unreadable: Option<Vec<str>>
+    /// The branch or HEAD differs.
+    pub moved: bool = false
+}
+
+/// Why the resume is refused and what to restore, as Node's `crew finish` words it.
+pub fn described(found: Drift, paused: Checkout) -> str {
+    let what = if found.unreadable.is_some() { "cannot be read" } else { "changed while it was paused" }
+    let out = "the checkout $what"
+    if found.moved { out.push(" (branch or HEAD)") }
+    if found.unreadable is .Some(named) && named.len() > 0 { out.push("; unreadable paths: ${std.json.encode(named)}") }
+    if found.changed.len() > 0 { out.push("; changed paths: ${std.json.encode(found.changed)}") }
+    let head = paused.head.split("\n")
+    if head.len() == 2 { out.push(". Restore it, on ${head[1]} at ${head[0]}, and resume again") }
+    out
+}
+
+/// At most `PATHS_MAX` of `all`.
+pub fn capped(all: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for one in all { if out.len() < PATHS_MAX { out.push(one.clone()) } }
+    out
+}
+
+/// `checkoutDrift`: `.None` when `cwd` is as `paused` recorded it.
+pub fn drift(cwd: str, paused: Checkout, ms: u64) -> Option<Drift>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals } {
+    let .Some(found) = checkout(cwd, ms) else { return .Some(Drift { changed: [], unreadable: .Some([]) }) }
+    let before: std.Map<str, str> = std.Map.new()
+    for one in paused.paths { before.insert(one.path.clone(), one.held.clone()) }
+    let changed: Vec<str> = []
+    for one in found.paths {
+        let same = if before.contains_str(one.path) { (before.get(one.path) ?? "") == one.held } else { false }
+        if !same { changed.push(one.path.clone()) }
+    }
+    let now: Vec<str> = []
+    for one in found.paths { now.push(one.path.clone()) }
+    for one in paused.paths { if !now.contains(one.path) { changed.push(one.path.clone()) } }
+    changed.sort()
+    let unreadable: Option<Vec<str>> = .None
+    if found.unreadable.len() > 0 {
+        let named: Vec<str> = []
+        for one in found.unreadable { named.push(one.clone()) }
+        named.sort()
+        unreadable = .Some(capped(named))
+    }
+    if found.head == paused.head && changed.len() == 0 && unreadable.is_none() { return .None }
+    .Some(Drift { changed: capped(changed), unreadable, moved: found.head != paused.head })
+}
+
+/// The record file of the pause invocation `token`.
+pub fn record_name(token: str) -> str {
+    "continuation-$token.json"
+}
+
+/// Writes the record beside its name first, so a reader never sees half of one.
+pub fn write(task_dir: str, token: str, record: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let name = record_name(token)
+    std.sys.write_text("$task_dir/$name.tmp", record)?
+    std.sys.Fs.rename("$task_dir/$name.tmp", "$task_dir/$name")?
+    name
+}
+
+/// A record that cannot be resumed from.
+pub struct Refused {
+    pub why: str
+    /// The record is one Node wrote.
+    pub node: bool = false
+}
+
+/// The text of the record at `path`, which must be a file of the lane's own task dir and version
+/// `VERSION`.
+pub fn read(path: str, task_dir: str, lane: str, cwd: str) -> str
+needs { std.sys.Fs } fails { Refused } {
+    let pieces = path.split("/")
+    let name = pieces[pieces.len() - 1].clone()
+    let node = "the pause record was written by Node; resume it with Node's crew finish"
+    if name.ends_with(".bin") { fail Refused { why: node, node: true } }
+    let named = name.starts_with("continuation-") && name.ends_with(".json") && crew.lane_source.is_invocation("pause-${name[13..name.len() - 5]}")
+    if !named || path != "$task_dir/$name" { fail Refused { why: "resume names no pause record of this lane" } }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail Refused { why: "cannot read the pause record: ${crew.journal.error_code(kind)}" },
+        // A record Node wrote is not text.
+        std.Malformed { .. } => fail Refused { why: node, node: true },
+    }
+    let .Some(record) = crew.record_json.parse(text) else { fail Refused { why: "$name is not a pause record" } }
+    if crew.record_json.integer(crew.seat_value.at(record, "version")) != .Some(VERSION) { fail Refused { why: "$name is not a version $VERSION pause record" } }
+    if crew.lane_core.text(record, "lane") != .Some(lane.clone()) || crew.lane_core.text(record, "cwd") != .Some(cwd.clone()) {
+        fail Refused { why: "the pause record belongs to another lane" }
+    }
+    text
+}

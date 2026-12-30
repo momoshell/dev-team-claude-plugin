@@ -107,7 +107,7 @@ test "a start time is read in every order and form that JavaScript reads" { prov
         "Wed Dec 30 10:10:32 2026", "Wed 30 Dec 10:10:32 2026", "wo 30 dec. 10:10:32 2026", "Sa Dec. 30 10:10:32 2026",
         "lör 30 december 2026 10:10:32", "x December 30 2026 10:10:32", "Mar 3 feb. 2026 09:02:05", "dt. 3 març 09:02:05 2026",
         "x 3 mayıs 09:02:05 2026", "ti 3 marraskuuta 09:02:05 2026", "x 1/ 3 09:02:05 2026", "x 12/ 3 09:02:05 2026",
-        "x 13/ 3 09:02:05 2026", "x 3 12/ 09:02:05 2026", "sam. 3 févr. 09:02:05 2026", "za 3 okt. 09:02:05 2026", "x 3 de 09:02:05 2026", "x 3 xdec 09:02:05 2026",
+        "x 13/ 3 09:02:05 2026", "x 13 12/ 09:02:05 2026", "sam. 3 févr. 09:02:05 2026", "za 3 okt. 09:02:05 2026", "x 3 de 09:02:05 2026", "x 3 xdec 09:02:05 2026",
         "x 3 dec.x 09:02:05 2026", "x 3 anf 09:02:05 2026", "x 0 dec 09:02:05 2026",
     ].to_vec()
     let node = std.sys.command("node")

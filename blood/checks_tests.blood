@@ -1,7 +1,7 @@
 namespace crew.checks
 
-/// A clock for tests that run real commands: a wait under 50 ms is really waited, and a longer
-/// one is over at once. `std.sys.Clock.Test` never waits, so the polls of a command that has closed
+/// A clock for tests that run real commands: a wait under 50 ms is really waited, and a longer one is
+/// over at once. `std.sys.Clock.Test` never waits, so the polls of a command that has closed
 /// its output but not ended use up that command's time limit within milliseconds.
 pub layer std.sys.Clock.Skipping: std.sys.Clock needs { std.sys.Clock } {
     let skipped: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)

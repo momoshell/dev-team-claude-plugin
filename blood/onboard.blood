@@ -1,19 +1,22 @@
-/// `crew onboard [--check <draft.json> | --seats] [--checkout <dir>]`. `--seats`, and the probe ahead
-/// of `--check`, play a real turn on every claude and pi seat. A roster with a muse seat goes to Node
-/// whole, as muse turns are not in Blood.
+/// `crew onboard [--check <draft.json> | --seats | --boards | --board <draft.json>] [--checkout <dir>]`.
+/// `--seats`, and the probe ahead of `--check`, play a real turn on every claude and pi seat. A roster
+/// with a muse seat goes to Node whole, as muse turns are not in Blood. So do `--boards` and `--board`,
+/// until the task board is ported.
 namespace crew.onboard
 
-const USAGE: str = "usage: crew onboard [--check <draft.json> | --seats] [--checkout <dir>]"
+const USAGE: str = "usage: crew onboard [--check <draft.json> | --seats | --boards | --board <draft.json>] [--checkout <dir>]"
 
-/// A parsed command line. An empty `draft` or `checkout` was not given.
+/// A parsed command line. An empty `draft`, `checkout` or `board` was not given.
 struct Args {
     draft: str
     checkout: str
+    board: str
     seats: bool
+    boards: bool
 }
 
 fn parse(argv: Vec<str>, cwd: str) -> Option<Args> {
-    let out = Args { draft: "", checkout: "", seats: false }
+    let out = Args { draft: "", checkout: "", board: "", seats: false, boards: false }
     let i: u64 = 0
     while i < argv.len() {
         let flag = argv[i].clone()
@@ -23,15 +26,23 @@ fn parse(argv: Vec<str>, cwd: str) -> Option<Args> {
             i += 1
             continue
         }
-        if (flag != "--check" && flag != "--checkout") || i + 1 >= argv.len() { return .None }
+        if flag == "--boards" {
+            if out.boards { return .None }
+            out.boards = true
+            i += 1
+            continue
+        }
+        if (flag != "--check" && flag != "--checkout" && flag != "--board") || i + 1 >= argv.len() { return .None }
         let value = argv[i + 1].clone()
-        let taken = if flag == "--check" { out.draft != "" } else { out.checkout != "" }
+        let taken = if flag == "--check" { out.draft != "" } else if flag == "--board" { out.board != "" } else { out.checkout != "" }
         if value == "" || value.starts_with("-") || taken { return .None }
         let path = crew.onboard_record.resolve(cwd, value)
-        if flag == "--check" { out.draft = path } else { out.checkout = path }
+        if flag == "--check" { out.draft = path } else if flag == "--board" { out.board = path } else { out.checkout = path }
         i += 2
     }
-    if out.draft != "" && out.seats { return .None }
+    let modes: u64 = 0
+    for chosen in [out.draft != "", out.seats, out.boards, out.board != ""] { if chosen { modes += 1 } }
+    if modes > 1 { return .None }
     .Some(out)
 }
 
@@ -136,6 +147,11 @@ needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, st
     let .Some(args) = parse(argv, cwd) else {
         std.sys.Stdio.eprintln(USAGE)
         return .Some(2)
+    }
+    if args.boards || args.board != "" {
+        if !no_node { return .None }
+        std.sys.Stdio.eprintln("crew onboard ${if args.boards { "--boards" } else { "--board" }}: the task board is not ported to Blood, and CREW_NO_NODE=1 refuses to pass the run to Node")
+        return .Some(1)
     }
     try {
         let watcher = crew.child.stop_signals()?
